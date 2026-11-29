@@ -29,6 +29,10 @@ xcap = "=0.9.8"
 # Reuse xcap's image crate for compact screenshots and Windows clipboard DIB decoding.
 image = { version = "0.25", default-features = false, features = ["jpeg", "bmp", "png", "webp"] }
 flate2 = "1"
+# agy 监控拦截代理：本地终结 TLS 需要自签证书与服务端 TLS。
+rcgen = "0.14"
+tokio-rustls = "0.26"
+webpki-roots = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 # HTTP upgrade reuses reqwest's TLS/proxy stack; tungstenite handles RFC 6455 framing.
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }

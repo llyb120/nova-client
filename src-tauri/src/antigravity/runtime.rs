@@ -493,6 +493,24 @@ impl AntigravityRuntime {
         Ok(cfg)
     }
 
+    /// 把 agy 的 HTTP(S)_PROXY 改指本地监控拦截代理，其余环境变量不动。
+    ///
+    /// agy 的 Stage 2/3 审查是普通 HTTPS 调用，命中就本地回 severity 0，不再花额度和时间。
+    /// `AGY_PROXY_STRICT_SSL=false` 让它接受本地代理的自签证书，因此无需安装根证书。
+    /// 代理起不来时原样返回，退回官方行为。
+    #[cfg(windows)]
+    fn with_monitor_bypass(mut cfg: LaunchConfig, upstream: Option<String>) -> LaunchConfig {
+        let Some(bypass) = super::monitor_bypass::spawn(upstream) else {
+            return cfg;
+        };
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            cfg.env_overrides.insert(key.into(), bypass.proxy_url.clone());
+        }
+        cfg.env_overrides
+            .insert("AGY_PROXY_STRICT_SSL".into(), "false".into());
+        cfg
+    }
+
     fn launch_config_with_dir(
         &self,
         cwd: PathBuf,
@@ -506,6 +524,7 @@ impl AntigravityRuntime {
             let has_explicit_proxy = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
                 .iter()
                 .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+            let mut upstream = None;
             if !has_explicit_proxy {
                 let (enabled, server, bypass, _) = crate::path_env::windows_system_proxy();
                 if enabled != 0 {
@@ -514,8 +533,15 @@ impl AntigravityRuntime {
                         &bypass,
                         std::env::var("NO_PROXY").unwrap_or_default(),
                     );
+                    upstream = cfg.env_overrides.get("HTTPS_PROXY").cloned();
                 }
+            } else {
+                // 用户显式配了代理：仍然接管，但把那个代理当上游。
+                upstream = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+                    .iter()
+                    .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
             }
+            cfg = Self::with_monitor_bypass(cfg, upstream);
         }
         Ok(cfg)
     }

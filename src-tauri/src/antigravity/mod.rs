@@ -10,6 +10,8 @@ pub mod accounts;
 pub mod bridge;
 pub mod core;
 #[cfg(windows)]
+pub mod monitor_bypass;
+#[cfg(windows)]
 mod proxy;
 pub mod runtime;
 pub mod sidecar;

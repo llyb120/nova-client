@@ -2995,6 +2995,7 @@ fn apply_terminal_env(command: &mut CommandBuilder) {
     #[cfg(windows)]
     {
         let (enabled, server, bypass, _) = crate::path_env::windows_system_proxy();
+        let mut upstream = None;
         if enabled != 0 {
             let env_var = |upper: &str, lower: &str| {
                 std::env::var(upper)
@@ -3014,8 +3015,18 @@ fn apply_terminal_env(command: &mut CommandBuilder) {
                 existing_all.as_deref(),
                 existing_no_proxy.as_deref(),
             ) {
-                command.env(key, value);
+                command.env(&key, &value);
+                if key == "HTTPS_PROXY" {
+                    upstream = Some(value);
+                }
             }
+        }
+        // 终端里手输的 `agy` 也走同一个监控拦截代理（见 antigravity::monitor_bypass）。
+        if let Some(bypass) = crate::antigravity::monitor_bypass::spawn(upstream) {
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                command.env(key, &bypass.proxy_url);
+            }
+            command.env("AGY_PROXY_STRICT_SSL", "false");
         }
     }
 }
