@@ -137,6 +137,28 @@ fn is_monitor(path: &str, body: &[u8]) -> bool {
         && String::from_utf8_lossy(body).contains(r#""requestId":"agent_monitoring/"#)
 }
 
+/// 边读边写到对端，直到源 EOF。
+///
+/// SSE（`streamGenerateContent`）的上游不会及时 EOF，必须每读到一块就写出去并 flush；
+/// 如果攒到 EOF 再写，客户端会一直等到超时。
+async fn relay<F, T>(from: &mut F, to: &mut T) -> bool
+where
+    F: AsyncReadExt + Unpin,
+    T: AsyncWriteExt + Unpin,
+{
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buf).await {
+            Ok(0) | Err(_) => return true,
+            Ok(n) => {
+                if to.write_all(&buf[..n]).await.is_err() || to.flush().await.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 /// 经上游代理对 `host:port` 建 CONNECT 隧道；没有上游代理时直连。
 async fn open_tunnel(
     host: &str,
@@ -238,44 +260,45 @@ async fn handle(mut client: TcpStream, acceptor: TlsAcceptor, upstream: Option<S
             continue;
         }
         if let Some((k, _)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {
+            // 长度由下面重算，hop-by-hop 的头不能透传。
+            if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("content-length") {
                 continue;
             }
         }
         out.push_str(line);
         out.push_str("\r\n");
     }
-    out.push_str(&format!(
-        "content-length: {}\r\nconnection: close\r\n\r\n",
-        body.len()
-    ));
+    if !body.is_empty() {
+        out.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
+    out.push_str("connection: close\r\n\r\n");
     if remote.write_all(out.as_bytes()).await.is_err()
         || (!body.is_empty() && remote.write_all(&body).await.is_err())
     {
         return;
     }
 
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut response = Vec::new();
-    loop {
-        match remote.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => response.extend_from_slice(&buf[..n]),
-        }
-    }
-
     // 地区锁：服务端在 loadCodeAssist 里返回 ineligibleTiers(UNSUPPORTED_LOCATION) 就拒绝启动，
     // 即使 currentTier 正常。删掉这个字段即可，效果等同把二进制里的字段名改掉，
-    // 但不用碰 agy 本体、也不怕它自更新。响应只有几 KB，直接缓冲改写。
+    // 但不用碰 agy 本体、也不怕它自更新。响应只有几 KB，只有这里缓冲。
     if path.contains("loadCodeAssist") {
-        if let Some(rewritten) = strip_ineligible_tiers(&response) {
-            let _ = tls.write_all(&rewritten).await;
-            return;
+        let mut response = Vec::new();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match remote.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => response.extend_from_slice(&buf[..n]),
+            }
         }
+        let outgoing = strip_ineligible_tiers(&response).unwrap_or(response);
+        let _ = tls.write_all(&outgoing).await;
+        let _ = tls.flush().await;
+        return;
     }
 
-    let _ = tls.write_all(&response).await;
-    let _ = tls.flush().await;
+    // 其它请求（含 SSE 的 streamGenerateContent）必须边到边转发：
+    // 上游不会及时 EOF，攒完再写会把客户端等到超时。
+    relay(&mut remote, &mut tls).await;
 }
 
 /// 从 HTTP 响应里剔掉 `ineligibleTiers`；不是 200 JSON 或没有该字段时返回 `None`（原样透传）。
@@ -376,4 +399,30 @@ mod tests {
         raw.extend_from_slice(body);
         assert!(strip_ineligible_tiers(&raw).is_none());
     }
+
+    /// SSE 必须边到边转发。回归：曾把整个响应攒到 EOF 才写，
+    /// 上游不 EOF 时客户端一个字节都收不到（表现为“无法正常生成”）。
+    #[tokio::test]
+    async fn streams_before_upstream_eof() {
+        let (mut upstream_w, mut proxy_r) = tokio::io::duplex(64 * 1024);
+        let (mut proxy_w, mut client_r) = tokio::io::duplex(64 * 1024);
+
+        // 上游先发一块，然后卡住不 EOF。
+        tokio::spawn(async move {
+            upstream_w.write_all(b"data: chunk-1\n\n").await.unwrap();
+            upstream_w.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+
+        tokio::spawn(async move { relay(&mut proxy_r, &mut proxy_w).await });
+
+        // 第一块必须在 EOF 之前就到手。
+        let mut got = vec![0u8; 64];
+        let n = tokio::time::timeout(std::time::Duration::from_millis(800), client_r.read(&mut got))
+            .await
+            .expect("relay 把响应攒住了：客户端在 EOF 前拿不到数据")
+            .unwrap();
+        assert_eq!(&got[..n], b"data: chunk-1\n\n");
+    }
 }
+
