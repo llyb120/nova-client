@@ -1391,6 +1391,7 @@ export async function createThread(
   worktree = false,
   worktreeBranch = "",
   worktreeBase = "",
+  worktreePrompt?: PromptDraft,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const t = await api.createThread(
@@ -1430,6 +1431,12 @@ export async function createThread(
   void refreshThreads();
   void refreshProjects();
   void ensureModelOptions(storedAgentKind);
+  if (worktreePrompt) {
+    // 只看创建结果：后台建树失败也会清除标记，但不能因此把首条提示词发到源仓库。
+    const { text, images } = worktreePrompt;
+    if (t.worktree) stashWorktreePrompt(t.id, text, images);
+    else await sendPromptTo(t.id, text, images);
+  }
   return t.id;
 }
 
@@ -2512,7 +2519,7 @@ function flushWorktreePrompt(threadId: string) {
   });
 }
 
-export function stashWorktreePrompt(
+function stashWorktreePrompt(
   threadId: string,
   text: string,
   images: PromptImage[],

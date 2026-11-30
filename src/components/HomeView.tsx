@@ -29,7 +29,6 @@ import {
   sendPrompt,
   setHeadlessBrowserEnabled,
   state,
-  stashWorktreePrompt,
   takePendingNewSessionSeed,
   assertBuiltinPrompt,
 } from "../store";
@@ -601,10 +600,9 @@ export function HomeView() {
         );
         await sendPrompt(prompt, images);
       } else if (wtOn) {
-        // 本地 worktree：后台创建、界面立即进入会话，就绪后再自动补发首条提示词。
         // 先校验 /fire，避免建完 worktree 才因语法错误失败。
         assertBuiltinPrompt(t, images);
-        const id = await createThread(
+        await createThread(
           cwd(),
           agentKind(),
           model(),
@@ -614,8 +612,8 @@ export function HomeView() {
           true,
           branch,
           base,
+          { text: prompt, images },
         );
-        stashWorktreePrompt(id, prompt, images);
       } else {
         const ephemeral = opts.ephemeral ?? false;
         // 乐观进入聊天页：消息立即上屏，后台建会话并补发，失败回退。
@@ -1149,10 +1147,8 @@ export function HomeView() {
             </div>
             <div class="modal-body">
               <p class="field-hint">
-                在独立工作目录中执行，不影响
-                {roaming() ? "对方的主工作区" : "当前主工作区"}
-                正在进行的任务。填新分支名 = 基于所选分支切新分支；留空 =
-                直接使用所选分支（不能是已检出的分支）。
+                填写新分支名会基于所选分支创建独立工作目录；留空则直接使用所选分支。
+                {!roaming() && "当前目录已在所选分支时，直接在当前目录执行，不创建 worktree。"}
               </p>
               <label class="field">
                 <span class="field-label">新分支名（可留空）</span>

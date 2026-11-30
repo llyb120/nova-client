@@ -1759,25 +1759,24 @@ async fn create_thread(
     if !simple {
         thread.auto_scene = auto_scene.as_deref().and_then(settings::Scene::parse).map(|s| s.key().into());
     }
-    // worktree：在独立工作目录 + 分支中执行，不动主工作区。
-    // 大仓库 `git worktree add` 很慢，改为后台创建：会话先落库返回、前端立即进入，
-    // 就绪后再把 cwd 切到 worktree 并由前端补发首条提示词，避免卡住界面。
-    if worktree.unwrap_or(false) {
-        // 同步快速预检（失败立即返回，不产生半成品会话）
-        if !gitwt::is_repo(&cwd) {
-            return Err(format!("不是 git 仓库，无法创建 worktree：{cwd}"));
-        }
-        // worktree 操作统一从主工作区发起；若 cwd 本身是目标链接 worktree，直接复用而不重复检出。
+    let branch = worktree_branch.as_deref().unwrap_or("").trim();
+    let base = worktree_base.as_deref().unwrap_or("").trim();
+    let worktree_requested = worktree.unwrap_or(false);
+    if worktree_requested && !gitwt::is_repo(&cwd) {
+        return Err(format!("不是 git 仓库，无法创建 worktree：{cwd}"));
+    }
+    let use_current = worktree_requested && gitwt::uses_current_checkout(&cwd, branch, base);
+    if use_current {
+        thread.push_system(
+            format!("当前工作目录已在分支 {base}，直接使用，不创建 worktree"),
+            "info",
+        );
+    }
+    // 大仓库 `git worktree add` 很慢：会话先落库返回，就绪后再切换 cwd 并补发首条提示词。
+    if worktree_requested && !use_current {
         let repo = gitwt::project_root(&cwd)?;
-        let branch = worktree_branch
-            .as_deref()
-            .map(|s| s.trim())
-            .unwrap_or("")
-            .to_string();
-        let base = worktree_base
-            .as_deref()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        let branch = branch.to_owned();
+        let base = base.to_owned();
         let requested_branch = if branch.is_empty() { &base } else { &branch };
         if let Some((worktree, adopted)) = reuse_worktree(
             state.inner(),

@@ -159,6 +159,11 @@ pub fn current_branch(dir: &str) -> String {
     run(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default()
 }
 
+/// 仅在直接使用已有分支时复用所选目录，分支名沿用选择器的 Git 缩写格式。
+pub fn uses_current_checkout(dir: &str, new_branch: &str, base: &str) -> bool {
+    new_branch.is_empty() && !base.is_empty() && current_branch(dir) == base
+}
+
 /// 创建 worktree：
 /// - branch 非空：在 repo 上基于 base（commit-ish，空则用 HEAD）新建分支 branch，检出到 path；
 /// - branch 空：不新建分支，直接把 base（已有分支/commit-ish）检出到 path。
@@ -285,6 +290,45 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn reuses_only_the_branch_checked_out_in_the_selected_directory() {
+        use super::uses_current_checkout;
+
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        let linked = temp.path().join("linked");
+        let nested = main.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        git(&main, &["init", "-qb", "main"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        let linked_dir = linked.to_string_lossy();
+        git(&main, &["worktree", "add", "-qb", "feature", &linked_dir]);
+
+        let dir = nested.to_string_lossy();
+        assert!(uses_current_checkout(&dir, "", "main"));
+        assert!(uses_current_checkout(&linked_dir, "", "feature"));
+        assert!(!uses_current_checkout(&dir, "", "feature"));
+        assert!(!uses_current_checkout(&dir, "topic", "main"));
+        assert!(!uses_current_checkout(&dir, "", "HEAD"));
+        git(&main, &["checkout", "--detach", "-q"]);
+        assert!(!uses_current_checkout(&dir, "", "main"));
+        assert!(!uses_current_checkout(&dir, "", ""));
     }
 
     #[test]

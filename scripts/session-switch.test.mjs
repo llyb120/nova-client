@@ -11,6 +11,38 @@ const store = readFileSync(new URL("../src/store.ts", import.meta.url), "utf8");
 const sidebar = readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
 const js = (source) => transformSync(source, { loader: "ts", target: "esnext" }).code;
 
+test("worktree 首条提示词按创建结果路由，不因后台建树失败发到源目录", async () => {
+  const start = store.slice(store.indexOf("export async function createThread("), store.indexOf("export async function createTerminalThread("));
+  const pending = store.slice(store.indexOf("const pendingWorktreePrompts ="), store.indexOf("export async function sendPromptTo("));
+  const branch = { repo: "repo", path: "linked", branch: "topic" };
+  for (const [worktree, cwd, latestWorktree, latestCwd, expectedCwd] of [
+    [undefined, "repo", undefined, "repo", "repo"],
+    [branch, "linked", branch, "linked", "linked"],
+    [branch, "repo", undefined, "repo", undefined],
+  ]) {
+    const sent = [];
+    const noop = () => {};
+    const thread = { id: "session", cwd, worktree, agentKind: "lyra" };
+    const deps = {
+      api: {
+        createThread: async () => thread,
+        getThread: async () => ({ ...thread, cwd: latestCwd, worktree: latestWorktree }),
+      },
+      isSupportedAgentKind: () => true,
+      rememberThreadSnapshot: noop, applyPendingPreset: noop, reportActivity: noop,
+      lastUsed: { setMode: noop, setReasoningEffort: noop },
+      flush: fn => fn(), setState: fn => fn({ running: {} }),
+      refreshThreads: noop, refreshProjects: noop, ensureModelOptions: noop,
+      sendPromptTo: async (id, text, images) => sent.push({ id, text, images, cwd: latestCwd }),
+    };
+    const createThread = new Function(...Object.keys(deps), `${js(`${start.replace("export ", "")}\n${pending}`)}; return createThread;`)(...Object.values(deps));
+    const draft = { text: "one prompt", images: [] };
+    await createThread("repo", "lyra", "", "build", "", false, true, "", "topic", draft);
+    await new Promise(setImmediate);
+    assert.deepEqual(sent, expectedCwd ? [{ id: "session", ...draft, cwd: expectedCwd }] : []);
+  }
+});
+
 test("Composer 带上下文用量重新挂载时先初始化模型依赖，保留本地和漫游用量更新", () => {
   const file = ts.createSourceFile("Composer.tsx", readFileSync(new URL("../src/components/Composer.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "Composer");
