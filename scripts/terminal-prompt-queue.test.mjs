@@ -9,7 +9,7 @@ const bundled = await build({
     contents: `
       export * from './src/terminalPromptQueue';
       export { state, setState } from './src/store';
-      export { getTerminalGroup } from './src/terminalSessions';
+      export { getTerminalGroup, sentInputs } from './src/terminalSessions';
       export { flush } from 'solid-js';
     `,
   },
@@ -167,5 +167,117 @@ test("terminal prompt queue supports FIFO auto-dispatch, steer (Alt+M), hold, wi
     mod.setTerminalQueueViewBusy(tid, false);
     mod.clearTerminalPromptQueue(tid);
     unregister();
+  }
+});
+
+test("background fallback dispatch holds remaining queued items until running transitions instead of dumping all at once", async () => {
+  const tid = "term-bg-thread";
+  mod.sentInputs.length = 0;
+
+  try {
+    // 1. Thread is running while view is NOT mounted (user switched away).
+    mod.setState((s) => {
+      s.running[tid] = true;
+    });
+    mod.flush();
+
+    mod.enqueueTerminalPrompt(tid, "bg first", [], "bg-1");
+    mod.enqueueTerminalPrompt(tid, "bg second", [], "bg-2");
+    mod.enqueueTerminalPrompt(tid, "bg third", [], "bg-3");
+    mod.flush();
+    await new Promise(setImmediate);
+    assert.equal(mod.sentInputs.length, 0);
+
+    // 2. Turn finishes in background -> ONLY bg-1 dispatches; bg-2 & bg-3 MUST wait in queue!
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.flush();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    assert.deepEqual(
+      mod.sentInputs.map((x) => x.payload),
+      ["bg first"],
+    );
+    assert.deepEqual(
+      mod.terminalQueuedPrompts().map((i) => i.id),
+      ["bg-2", "bg-3"],
+    );
+    assert.equal(mod.isTerminalPromptPendingStart(tid), true);
+
+    // 3. Backend acknowledges running=true -> pendingStart clears, running holds bg-2 & bg-3.
+    mod.setState((s) => {
+      s.running[tid] = true;
+    });
+    mod.flush();
+    await new Promise(setImmediate);
+    assert.equal(mod.isTerminalPromptPendingStart(tid), false);
+    assert.equal(mod.sentInputs.length, 1);
+
+    // 4. Turn finishes -> ONLY bg-2 dispatches; bg-3 still waits.
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.flush();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.deepEqual(
+      mod.sentInputs.map((x) => x.payload),
+      ["bg first", "bg second"],
+    );
+    assert.deepEqual(
+      mod.terminalQueuedPrompts().map((i) => i.id),
+      ["bg-3"],
+    );
+  } finally {
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.clearTerminalPromptQueue(tid);
+    mod.flush();
+  }
+});
+
+test("switching away from a view before backend running catches up preserves pendingStart and does not drop queued items", async () => {
+  const tid = "term-switch-thread";
+  mod.sentInputs.length = 0;
+
+  try {
+    // View sent a prompt optimistically (viewBusy + pendingStart) before state.running[tid] turned true.
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.setTerminalQueueViewBusy(tid, true);
+    mod.markTerminalPromptDispatched(tid, 120);
+    mod.enqueueTerminalPrompt(tid, "queued after send", [], "sw-1");
+    mod.flush();
+    await new Promise(setImmediate);
+    assert.equal(mod.sentInputs.length, 0);
+
+    // Simulate TerminalSessionView unmount on thread switch: clear viewBusy with preservePendingStart.
+    mod.setTerminalQueueViewBusy(tid, false, { preservePendingStart: true });
+    mod.flush();
+    await new Promise(setImmediate);
+
+    // Queued item must NOT dump immediately on unmount!
+    assert.equal(mod.sentInputs.length, 0);
+    assert.deepEqual(
+      mod.terminalQueuedPrompts().map((i) => i.id),
+      ["sw-1"],
+    );
+
+    // If backend running never arrived, pendingStart auto-heals after timeout and dispatches cleanly.
+    await new Promise((r) => setTimeout(r, 160));
+    mod.flush();
+    await new Promise(setImmediate);
+    assert.deepEqual(
+      mod.sentInputs.map((x) => x.payload),
+      ["queued after send"],
+    );
+    assert.equal(mod.terminalQueuedPrompts().length, 0);
+  } finally {
+    mod.clearTerminalPromptQueue(tid);
+    mod.flush();
   }
 });

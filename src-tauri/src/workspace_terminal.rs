@@ -2992,6 +2992,10 @@ fn terminal_proxy_env(
 fn apply_terminal_env(command: &mut CommandBuilder) {
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    // xterm.js 按 1 列渲染 ○ / ● / … / 框线等 East Asian Ambiguous 符号；
+    // 中文 Windows（CP 936 / zh-CN）下 Go 的 go-runewidth（BubbleTea / agy）默认按 2 列估算，
+    // 统一置 0 可避免窄栏内联重绘时行宽与光标列位漂移导致的覆盖乱码。
+    command.env("RUNEWIDTH_EASTASIAN", "0");
     #[cfg(windows)]
     {
         let (enabled, server, bypass, _) = crate::path_env::windows_system_proxy();

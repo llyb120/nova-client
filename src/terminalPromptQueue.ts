@@ -25,16 +25,66 @@ const [terminalQueueFailedIds, setTerminalQueueFailedIds] = createSignal<Set<str
 const [terminalQueueHeldThreadIds, setTerminalQueueHeldThreadIds] = createSignal<Set<string>>(new Set());
 /** 前台视图刚乐观发送或正在运行中的线程集合，防止后端running未同步前连发下一条。 */
 const [terminalQueueBusyThreads, setTerminalQueueBusyThreads] = createSignal<Set<string>>(new Set());
+/** 刚向终端提交了一条提示词、正在等待后端 running 置位的线程集合（跨视图切换保留，并带超时自愈）。 */
+const [terminalQueuePendingStartThreads, setTerminalQueuePendingStartThreads] = createSignal<Set<string>>(new Set());
 
 export {
   terminalQueuedPrompts,
   terminalQueueDispatchingIds,
   terminalQueueFailedIds,
   terminalQueueHeldThreadIds,
+  terminalQueuePendingStartThreads,
 };
 
 const viewDispatchers = new Map<string, TerminalQueueDispatcher>();
 const inFlight = new Set<string>();
+const pendingStartTimers = new Map<string, ReturnType<typeof setTimeout>>();
+export const TERMINAL_QUEUE_PENDING_START_MS = 4000;
+
+export function isTerminalPromptPendingStart(threadId: string | null | undefined): boolean {
+  if (!threadId) return false;
+  return terminalQueuePendingStartThreads().has(threadId);
+}
+
+export function clearTerminalPromptDispatched(threadId: string | null | undefined): void {
+  if (!threadId) return;
+  const timer = pendingStartTimers.get(threadId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingStartTimers.delete(threadId);
+  }
+  setTerminalQueuePendingStartThreads((ids) => {
+    if (!ids.has(threadId)) return ids;
+    const next = new Set(ids);
+    next.delete(threadId);
+    return next;
+  });
+}
+
+export function markTerminalPromptDispatched(
+  threadId: string | null | undefined,
+  timeoutMs = TERMINAL_QUEUE_PENDING_START_MS,
+): void {
+  if (!threadId) return;
+  const prevTimer = pendingStartTimers.get(threadId);
+  if (prevTimer !== undefined) clearTimeout(prevTimer);
+  setTerminalQueuePendingStartThreads((ids) => {
+    if (ids.has(threadId)) return ids;
+    const next = new Set(ids);
+    next.add(threadId);
+    return next;
+  });
+  const timer = setTimeout(() => {
+    pendingStartTimers.delete(threadId);
+    setTerminalQueuePendingStartThreads((ids) => {
+      if (!ids.has(threadId)) return ids;
+      const next = new Set(ids);
+      next.delete(threadId);
+      return next;
+    });
+  }, Math.max(50, timeoutMs));
+  pendingStartTimers.set(threadId, timer);
+}
 
 export function registerTerminalQueueDispatcher(
   threadId: string,
@@ -48,20 +98,29 @@ export function registerTerminalQueueDispatcher(
   };
 }
 
-export function setTerminalQueueViewBusy(threadId: string | null | undefined, busy: boolean): void {
+export function setTerminalQueueViewBusy(
+  threadId: string | null | undefined,
+  busy: boolean,
+  options?: { preservePendingStart?: boolean },
+): void {
   if (!threadId) return;
+  let wasBusy = false;
   setTerminalQueueBusyThreads((ids) => {
-    const has = ids.has(threadId);
-    if (has === busy) return ids;
+    wasBusy = ids.has(threadId);
+    if (wasBusy === busy) return ids;
     const next = new Set(ids);
     if (busy) next.add(threadId);
     else next.delete(threadId);
     return next;
   });
+  if (!busy && wasBusy && !options?.preservePendingStart) {
+    clearTerminalPromptDispatched(threadId);
+  }
 }
 
 export function holdTerminalPromptQueue(threadId: string | null | undefined): void {
   if (!threadId) return;
+  clearTerminalPromptDispatched(threadId);
   setTerminalQueueHeldThreadIds((ids) => {
     if (ids.has(threadId)) return ids;
     const next = new Set(ids);
@@ -151,6 +210,7 @@ export function clearTerminalPromptQueue(threadId: string): void {
       return changed ? next : ids;
     });
   }
+  clearTerminalPromptDispatched(threadId);
   releaseTerminalPromptQueue(threadId);
 }
 
@@ -197,7 +257,7 @@ async function fallbackDispatchTerminalItem(
   const payload = formatTerminalPromptWithPaths(item.text, paths);
   if (!payload) return false;
   const isDevin = untrack(
-    () => state.threads.find((t) => t.id === item.threadId)?.terminalConfig?.mode === "devin",
+    () => state.threads?.find((t) => t.id === item.threadId)?.terminalConfig?.mode === "devin",
   );
   const submitMode: boolean | "steer" =
     steerNow && !isDevin && untrack(() => !!state.running[item.threadId]) ? "steer" : true;
@@ -224,18 +284,25 @@ export async function dispatchTerminalQueuedPrompt(
     );
     void api.setPromptQueuePending(item.threadId, hasMore);
     const dispatcher = viewDispatchers.get(item.threadId);
+    const wasRunning = untrack(() => !!state.running[item.threadId]);
     const ok = dispatcher
       ? await dispatcher(item, steerNow)
       : await fallbackDispatchTerminalItem(item, steerNow);
     if (!ok) {
       setTerminalQueueFailedIds((ids) => new Set(ids).add(item.id));
+      void api.setPromptQueuePending(item.threadId, true);
       return false;
+    }
+    if (!steerNow || !wasRunning) {
+      // 无论前台还是后台投递，发送后在后端 running 置位前先占位，防止后续队列条目被瞬间连续倾泻。
+      markTerminalPromptDispatched(item.threadId);
     }
     setTerminalQueuedPrompts((items) => items.filter((queued) => queued.id !== item.id));
     return true;
   } catch (error) {
     console.error("发送终端排队提示词失败", error);
     setTerminalQueueFailedIds((ids) => new Set(ids).add(item.id));
+    void api.setPromptQueuePending(item.threadId, true);
     return false;
   } finally {
     inFlight.delete(item.id);
@@ -250,18 +317,39 @@ export async function dispatchTerminalQueuedPrompt(
 /** 任意终端 CLI 会话回合结束后按 FIFO 自动投递；支持后台运行中的终端标签。 */
 function startTerminalPromptQueueDispatcher() {
   createRoot(() => {
+    // 后端确认进入 running 后释放乐观等待占位，由真实 running 状态接管阻塞。
+    createEffect(() => {
+      const pending = terminalQueuePendingStartThreads();
+      const started: string[] = [];
+      for (const tid of pending) {
+        if (state.running[tid]) started.push(tid);
+      }
+      return started;
+    }, (started) => {
+      if (started.length === 0) return;
+      untrack(() => {
+        for (const tid of started) clearTerminalPromptDispatched(tid);
+      });
+    });
+
     createEffect(() => {
       const items = terminalQueuedPrompts();
       const held = terminalQueueHeldThreadIds();
       const dispatching = terminalQueueDispatchingIds();
       const failed = terminalQueueFailedIds();
       const busyThreads = terminalQueueBusyThreads();
+      const pendingStart = terminalQueuePendingStartThreads();
       const seenThreads = new Set<string>();
       const ready: TerminalQueuedPrompt[] = [];
 
       for (const item of items) {
         if (seenThreads.has(item.threadId)) continue;
-        if (held.has(item.threadId) || state.running[item.threadId] || busyThreads.has(item.threadId)) {
+        if (
+          held.has(item.threadId) ||
+          state.running[item.threadId] ||
+          busyThreads.has(item.threadId) ||
+          pendingStart.has(item.threadId)
+        ) {
           seenThreads.add(item.threadId);
           continue;
         }

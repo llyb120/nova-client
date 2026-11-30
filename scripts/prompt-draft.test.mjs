@@ -104,6 +104,37 @@ test("terminal sends wait for text writes before committing and don't submit a f
   fail = true;
   assert.equal(await send(tab, "failed prompt", { submit: true }), false);
   assert.deepEqual(written, ["hello", "\r"]);
+
+  // A tab with writeErrorSeq is not permanently bricked by an earlier unrelated transient error.
+  const tabWithSeq = {
+    status: () => "running",
+    error: () => "stale clipboard error",
+    writeErrorSeq: 0,
+    terminal: { options: {}, modes: {} },
+    input: Promise.resolve(),
+    sendBytes(data) {
+      this.input = this.input.then(() => {
+        written.push(new TextDecoder().decode(data));
+      });
+    },
+  };
+  assert.equal(await send(tabWithSeq, "after transient err", { submit: true }), true);
+  assert.deepEqual(written.slice(-2), ["after transient err", "\r"]);
+
+  // If a write error occurs during the send itself, writeErrorSeq advances and send returns false.
+  const tabFailingWrite = {
+    status: () => "running",
+    error: () => "",
+    writeErrorSeq: 0,
+    terminal: { options: {}, modes: {} },
+    input: Promise.resolve(),
+    sendBytes() {
+      this.input = this.input.then(() => {
+        this.writeErrorSeq += 1;
+      });
+    },
+  };
+  assert.equal(await send(tabFailingWrite, "boom", { submit: true }), false);
 });
 
 test("a forwarded AGY draft waits for CLI readiness, attempts only once and survives a failed send", async () => {

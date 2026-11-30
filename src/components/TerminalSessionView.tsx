@@ -24,6 +24,8 @@ import {
   dispatchTerminalQueuedPrompt,
   enqueueTerminalPrompt,
   holdTerminalPromptQueue,
+  isTerminalPromptPendingStart,
+  markTerminalPromptDispatched,
   registerTerminalQueueDispatcher,
   releaseTerminalPromptQueue,
   removeTerminalQueuedPrompt,
@@ -127,9 +129,11 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const [touchedAskKey, setTouchedAskKey] = createSignal<string | null>(null);
   let workspaceRef: HTMLDivElement | undefined;
   let terminalBodyRef: HTMLDivElement | undefined;
+  let viewDisposed = false;
   let turnRequestSeq = 0;
   let optimisticSeq = 0;
   let optimisticPruneTimer: number | undefined;
+  let optimisticStaleTimer: number | undefined;
   let askSubmitTimer: number | undefined;
   let stopSplitDrag: (() => void) | undefined;
   let lastSentPrompt: {
@@ -138,6 +142,17 @@ export default function TerminalSessionView(props: { threadId: string }) {
     sentAt: number;
     diagnostics: ReturnType<TerminalTab["getInputDiagnostics"]>;
   } | null = null;
+
+  const clearOptimisticTimers = () => {
+    if (optimisticPruneTimer !== undefined) {
+      window.clearTimeout(optimisticPruneTimer);
+      optimisticPruneTimer = undefined;
+    }
+    if (optimisticStaleTimer !== undefined) {
+      window.clearTimeout(optimisticStaleTimer);
+      optimisticStaleTimer = undefined;
+    }
+  };
 
   const pruneOptimisticForThread = (tid: string, turns: AgyTurn[]) => {
     setOptimisticByThread((prev) => {
@@ -161,12 +176,59 @@ export default function TerminalSessionView(props: { threadId: string }) {
     });
   };
 
-  onCleanup(() => {
-    stopSplitDrag?.();
-    if (optimisticPruneTimer !== undefined) {
-      window.clearTimeout(optimisticPruneTimer);
+  const scheduleOptimisticPrune = (tid: string, delayMs = 1500) => {
+    if (optimisticPruneTimer !== undefined) window.clearTimeout(optimisticPruneTimer);
+    optimisticPruneTimer = window.setTimeout(() => {
       optimisticPruneTimer = undefined;
-    }
+      if (!viewDisposed) clearOptimisticForThread(tid);
+    }, delayMs);
+  };
+
+  const scheduleOptimisticStaleFallback = (tid: string, delayMs = 6000) => {
+    if (optimisticStaleTimer !== undefined) window.clearTimeout(optimisticStaleTimer);
+    optimisticStaleTimer = window.setTimeout(() => {
+      optimisticStaleTimer = undefined;
+      if (viewDisposed || untrack(() => props.threadId) !== tid) return;
+      if (!isRunningAgyPhase(untrack(agyPhase)) && !untrack(() => !!state.running[tid])) {
+        clearOptimisticForThread(tid);
+      }
+    }, delayMs);
+  };
+
+  const syncCliPhaseFromBackend = (tid: string) => {
+    void api.getTerminalCliPhase(tid)
+      .then((phase) => {
+        if (viewDisposed || untrack(() => props.threadId) !== tid) return;
+        const prev = untrack(agyPhase);
+        if (!phase) {
+          if (!untrack(() => !!state.running[tid])) {
+            setAgyPhase(null);
+            if (isRunningAgyPhase(prev)) scheduleOptimisticPrune(tid);
+          }
+          return;
+        }
+        if (phase === "idle" || phase === "working" || phase === "tool_use" || phase === "reviewing" || phase === "error") {
+          if (isRunningAgyPhase(phase)) {
+            clearOptimisticTimers();
+          } else if (isRunningAgyPhase(prev)) {
+            scheduleOptimisticPrune(tid);
+          }
+          setAgyPhase(phase);
+          if (phase === "idle") {
+            const tab = untrack(activeTerminalTab);
+            if (tab) setIdleSessionId(tab.id);
+          } else {
+            setIdleSessionId(undefined);
+          }
+        }
+      })
+      .catch(() => {});
+  };
+
+  onCleanup(() => {
+    viewDisposed = true;
+    stopSplitDrag?.();
+    clearOptimisticTimers();
     if (askSubmitTimer !== undefined) {
       window.clearTimeout(askSubmitTimer);
       askSubmitTimer = undefined;
@@ -179,24 +241,30 @@ export default function TerminalSessionView(props: { threadId: string }) {
       const running = untrack(() => !!state.running[tid]);
       setAgyPhase(running ? "working" : null);
       setCompletedOnce(false);
-      void api.getTerminalCliPhase(tid)
-        .then((phase) => {
-          if (props.threadId !== tid) return;
-          if (!phase) {
-            if (!untrack(() => !!state.running[tid])) {
-              setAgyPhase(null);
-            }
-            return;
-          }
-          if (phase === "idle" || phase === "working" || phase === "tool_use" || phase === "reviewing" || phase === "error") {
-            setAgyPhase(phase);
-            if (phase === "idle") {
-              const tab = untrack(activeTerminalTab);
-              if (tab) setIdleSessionId(tab.id);
-            }
-          }
-        })
-        .catch(() => {});
+      syncCliPhaseFromBackend(tid);
+    },
+  );
+
+  // 兜底同步全局 acp:turn 驱动的 state.running：即使视图切换挂载时漏掉了 terminal:agy-state，
+  // 也不会让 agyPhase 永久卡在 working、导致后续消息全部进队列或误发 Alt+M。
+  createEffect(
+    () => [props.threadId, !!state.running[props.threadId]] as const,
+    ([tid, running], prev) => {
+      if (running) {
+        clearOptimisticTimers();
+        if (!isRunningAgyPhase(untrack(agyPhase))) {
+          setCompletedOnce(false);
+          setIdleSessionId(undefined);
+          setAgyPhase("working");
+        }
+        return;
+      }
+      if (prev && prev[0] === tid && prev[1]) {
+        if (isRunningAgyPhase(untrack(agyPhase))) {
+          scheduleOptimisticPrune(tid);
+        }
+        syncCliPhaseFromBackend(tid);
+      }
     },
   );
 
@@ -270,35 +338,29 @@ export default function TerminalSessionView(props: { threadId: string }) {
         const prev = untrack(agyPhase);
         if (isRunningAgyPhase(next)) {
           setCompletedOnce(false);
-          if (optimisticPruneTimer !== undefined) {
-            window.clearTimeout(optimisticPruneTimer);
-            optimisticPruneTimer = undefined;
-          }
+          clearOptimisticTimers();
         } else if (next === "idle" && isRunningAgyPhase(prev)) {
           setCompletedOnce(true);
           if (untrack(isAgySession)) {
             void refreshAntigravityQuota(false, untrack(agyAccountId));
           }
-          if (optimisticPruneTimer !== undefined) window.clearTimeout(optimisticPruneTimer);
-          optimisticPruneTimer = window.setTimeout(() => {
-            optimisticPruneTimer = undefined;
-            if (!disposed) clearOptimisticForThread(tid);
-          }, 1500);
+          scheduleOptimisticPrune(tid);
         } else if (next === "error") {
           setCompletedOnce(false);
-          if (optimisticPruneTimer !== undefined) window.clearTimeout(optimisticPruneTimer);
-          optimisticPruneTimer = window.setTimeout(() => {
-            optimisticPruneTimer = undefined;
-            if (!disposed) clearOptimisticForThread(tid);
-          }, 1500);
+          scheduleOptimisticPrune(tid);
         }
         setIdleSessionId(next === "idle" ? event.payload.sessionId : undefined);
         setAgyPhase(next);
       },
     )
       .then((dispose) => {
-        if (disposed) dispose();
-        else unlistenState = dispose;
+        if (disposed) {
+          dispose();
+        } else {
+          unlistenState = dispose;
+          // listen 注册期间可能刚好错过了回合结束事件，注册完成后立刻向后端补同步一次。
+          syncCliPhaseFromBackend(untrack(() => props.threadId));
+        }
       })
       .catch(() => {});
     void listen<{ threadId: string; conversationId: string; turns: AgyTurn[] }>(
@@ -457,20 +519,35 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const displayedTurns = () =>
     mergeAgyTurnsWithOptimistic(agyTurns(), optimisticByThread()[props.threadId] ?? []);
   const hasPendingOptimistic = () => pendingOptimistic().length > 0;
-  const canStop = () => isRunningAgyPhase(agyPhase()) || hasPendingOptimistic();
+  const isActuallyRunning = () =>
+    isRunningAgyPhase(agyPhase()) || !!state.running[props.threadId];
+  const canStop = () => isActuallyRunning() || hasPendingOptimistic();
+  const isComposerRunning = () => canStop() || isTerminalPromptPendingStart(props.threadId);
   const currentQueuedPrompts = () =>
     terminalQueuedPrompts().filter((item) => item.threadId === props.threadId);
   const currentQueueHeld = () => terminalQueueHeldThreadIds().has(props.threadId);
 
+  let lastBusyThreadId = untrack(() => props.threadId);
   createEffect(
     () => [props.threadId, canStop()] as const,
     ([tid, busy]) => {
+      if (lastBusyThreadId && lastBusyThreadId !== tid) {
+        setTerminalQueueViewBusy(lastBusyThreadId, false, { preservePendingStart: true });
+      }
+      lastBusyThreadId = tid;
       setTerminalQueueViewBusy(tid, busy);
-      return () => {
-        setTerminalQueueViewBusy(tid, false);
-      };
     },
   );
+  onCleanup(() => {
+    const tid = lastBusyThreadId || untrack(() => props.threadId);
+    const wasBusy = untrack(canStop);
+    setTerminalQueueViewBusy(tid, false, { preservePendingStart: true });
+    // 切换会话卸载视图时，若仍处于刚发送未收到后端 running 的空档，交接给跨视图占位锁，
+    // 避免卸载清理瞬间触发后台队列倾泻。
+    if (wasBusy && !untrack(() => !!state.running[tid])) {
+      markTerminalPromptDispatched(tid);
+    }
+  });
   const activePendingAsk = () => findActivePendingAgyAsk(displayedTurns());
   const activeAskKey = () => {
     const ask = activePendingAsk();
@@ -559,7 +636,6 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const deadline = Date.now() + 6000;
     while (Date.now() < deadline) {
       if (
-        props.threadId !== tid ||
         tab.disposed ||
         tab.status() === "exited" ||
         tab.status() === "error" ||
@@ -567,10 +643,14 @@ export default function TerminalSessionView(props: { threadId: string }) {
       ) {
         return false;
       }
+      if (viewDisposed || props.threadId !== tid) {
+        // 视图在等待启动就绪期间被切换卸载：改用 PTY 输出静默兜底，避免卡死 6s 或误判失败。
+        return waitForTerminalIdleSettle(tab, { minDelayMs: 120, quietMs: 120, maxWaitMs: 800 });
+      }
       if (isAgyStartupSettled(tab)) return true;
       await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
     }
-    return !tab.disposed && tab.status() === "running" && props.threadId === tid;
+    return !tab.disposed && tab.status() === "running";
   };
 
   const sendPayloadToTerminal = async (
@@ -586,6 +666,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
     }
     const agy = isCliSession();
     const shouldSubmit = submitMode !== false;
+    const isSteer = submitMode === "steer";
     const timestamp = Date.now();
     const realLen = untrack(() => agyTurns().length);
     const trackDrop = agy && shouldSubmit && !payload.trim().startsWith("/");
@@ -604,25 +685,31 @@ export default function TerminalSessionView(props: { threadId: string }) {
     if (!sent && trackDrop && lastSentPrompt?.sentAt === timestamp) {
       lastSentPrompt = null;
     }
-    if (sent && agy && shouldSubmit && props.threadId === tid && !payload.trim().startsWith("/")) {
-      setTerminalQueueViewBusy(tid, true);
-      setOptimisticByThread((prev) => {
-        const current = reconcileOptimisticTurns(untrack(agyTurns), prev[tid] ?? []);
-        const last = current[current.length - 1];
-        const baseTurnCount = Math.max(realLen, last ? last.baseTurnCount + 1 : 0);
-        return {
-          ...prev,
-          [tid]: [
-            ...current,
-            {
-              id: ++optimisticSeq,
-              prompt: payload,
-              timestamp,
-              baseTurnCount,
-            },
-          ],
-        };
-      });
+    if (sent && agy && shouldSubmit && !payload.trim().startsWith("/")) {
+      if (!isSteer) {
+        markTerminalPromptDispatched(tid);
+      }
+      if (!viewDisposed && props.threadId === tid && !isSteer) {
+        setTerminalQueueViewBusy(tid, true);
+        setOptimisticByThread((prev) => {
+          const current = reconcileOptimisticTurns(untrack(agyTurns), prev[tid] ?? []);
+          const last = current[current.length - 1];
+          const baseTurnCount = Math.max(realLen, last ? last.baseTurnCount + 1 : 0);
+          return {
+            ...prev,
+            [tid]: [
+              ...current,
+              {
+                id: ++optimisticSeq,
+                prompt: payload,
+                timestamp,
+                baseTurnCount,
+              },
+            ],
+          };
+        });
+        scheduleOptimisticStaleFallback(tid);
+      }
     }
     return sent;
   };
@@ -647,8 +734,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
     }
     const payload = formatTerminalPromptWithPaths(item.text, paths);
     if (!payload) return false;
+    // 仅在 CLI 真实运行中才使用 Alt+M 引导；空闲或仅残留乐观占位时必须用普通 Enter 提交。
     const submitMode: boolean | "steer" =
-      steerNow && untrack(isAgySession) && untrack(canStop) ? "steer" : true;
+      steerNow && untrack(isAgySession) && untrack(isActuallyRunning) ? "steer" : true;
     return sendPayloadToTerminal(payload, submitMode);
   };
 
@@ -916,8 +1004,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   autoSendState={autoSendState()}
                   terminalReady={terminalReady()}
                   waitingAsk={!!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error"}
-                  running={canStop()}
-                  supportsSteer={isAgySession()}
+                  running={isComposerRunning()}
+                  supportsSteer={isAgySession() && isActuallyRunning()}
                   queuedItems={currentQueuedPrompts()}
                   queueHeld={currentQueueHeld()}
                   dispatchingQueueIds={terminalQueueDispatchingIds()}

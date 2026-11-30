@@ -214,6 +214,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     lastResizeAt: 0,
     lastCancelAt: 0,
     lastControlReplyAt: 0,
+    writeErrorSeq: 0,
     markCancelSent() {
       tab.lastCancelAt = Date.now();
     },
@@ -334,6 +335,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
           await terminalApi.resize(tab.id, cols, rows);
           ptySize = { cols, rows };
           tab.lastResizeAt = Date.now();
+          if (status() === "running" && error()) setError("");
         } catch (error) {
           if (!tab.disposed && !terminal.options.disableStdin) setError(String(error));
           if (cols === terminal.cols && rows === terminal.rows) break;
@@ -347,7 +349,11 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   tab.host.className = "workspace-terminal-instance";
   const send = (data: Uint8Array) => {
     if (tab.disposed || status() === "exited" || status() === "error") return;
-    if (tab.queuedInput + data.length > 1024 * 1024) { setError("输入队列已满，请分段粘贴。"); return; }
+    if (tab.queuedInput + data.length > 1024 * 1024) {
+      tab.writeErrorSeq += 1;
+      setError("输入队列已满，请分段粘贴。");
+      return;
+    }
     const kind = classifyTerminalOutboundBytes(data);
     if (kind === "bareEsc") tab.lastCancelAt = Date.now();
     else if (kind === "controlReply") tab.lastControlReplyAt = Date.now();
@@ -373,7 +379,11 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       }
       for (let offset = 0; offset < data.length && !tab.disposed; offset += 32768)
         await terminalApi.write(tab.id, Array.from(data.subarray(offset, offset + 32768)));
-    }).catch(error => { if (!tab.disposed && status() !== "exited") setError(String(error)); })
+      if (!tab.disposed && status() === "running" && error()) setError("");
+    }).catch(error => {
+      tab.writeErrorSeq += 1;
+      if (!tab.disposed && status() !== "exited") setError(String(error));
+    })
       .finally(() => { tab.queuedInput -= data.length; });
   };
   tab.sendBytes = send;
@@ -601,7 +611,14 @@ export async function sendTerminalInput(
   options?: { submit?: boolean | "steer"; useTerminalPaste?: boolean; skipTx?: boolean },
 ): Promise<boolean> {
   const execute = async () => {
-    const ready = () => !tab.disposed && tab.status() === "running" && !tab.terminal.options.disableStdin && !tab.error();
+    // 仅以本次写入期间是否产生新 write 错误判失败，避免历史偶发剪贴板/resize 报错永久锁死后续发送。
+    const hasWriteSeq = typeof tab.writeErrorSeq === "number";
+    const startWriteErrorSeq = hasWriteSeq ? tab.writeErrorSeq : 0;
+    const ready = () =>
+      !tab.disposed &&
+      tab.status() === "running" &&
+      !tab.terminal.options.disableStdin &&
+      (hasWriteSeq ? tab.writeErrorSeq === startWriteErrorSeq : !tab.error());
     if (!ready()) return false;
     if (!options?.skipTx && tab.awaitWriteGuard) {
       await tab.awaitWriteGuard();
@@ -670,8 +687,13 @@ export async function sendTerminalKeySteps(
   steps: TerminalKeyStep[],
 ): Promise<boolean> {
   return tab.runInputTx(async () => {
+    const hasWriteSeq = typeof tab.writeErrorSeq === "number";
+    const startWriteErrorSeq = hasWriteSeq ? tab.writeErrorSeq : 0;
     const ready = () =>
-      !tab.disposed && tab.status() === "running" && !tab.terminal.options.disableStdin && !tab.error();
+      !tab.disposed &&
+      tab.status() === "running" &&
+      !tab.terminal.options.disableStdin &&
+      (hasWriteSeq ? tab.writeErrorSeq === startWriteErrorSeq : !tab.error());
     if (!ready()) return false;
     await tab.awaitWriteGuard();
     if (!ready()) return false;
