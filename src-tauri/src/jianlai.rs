@@ -159,9 +159,7 @@ struct Snapshot {
     primary_scroll: Option<(String, i32, i32)>,
 }
 
-use crate::visual_guard::Delivered;
-#[cfg(test)]
-use crate::visual_guard::changed_tiles;
+use crate::visual_guard::{changed_tiles, Delivered};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
