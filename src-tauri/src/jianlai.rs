@@ -535,6 +535,25 @@ fn overlay_region(surface: &Surface, pixels: (u32, u32), bounds: Option<crate::t
     (left < right && top < bottom).then_some(crate::visual_guard::PixelRect { left, top, right, bottom })
 }
 
+const SETTLE_INTERVAL: Duration = Duration::from_millis(140);
+const SETTLE_MAX_SAMPLES: usize = 4;
+const SETTLE_NOISE_TILES: usize = 2;
+
+fn union_pixel_rect(
+    a: Option<crate::visual_guard::PixelRect>,
+    b: Option<crate::visual_guard::PixelRect>,
+) -> Option<crate::visual_guard::PixelRect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(crate::visual_guard::PixelRect {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        }),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Capture once; animations and loading indicators are for the model to interpret, not a wait gate.
 fn sample_image(grab: impl FnOnce() -> Result<xcap::image::RgbaImage>, desktop_surface: Option<&Surface>)
     -> Result<(xcap::image::RgbaImage, Value, Option<crate::taskbar_status::Rect>)> {
@@ -548,16 +567,83 @@ fn sample_image(grab: impl FnOnce() -> Result<xcap::image::RgbaImage>, desktop_s
     Ok((image, report, overlay))
 }
 
+/// Short post-action settle sampling: catches asynchronous UI transitions (e.g. chat pane switches
+/// or async search dropdowns) without stalling on carets, spinners, or full-screen video.
+fn sample_settled_with(
+    mut grab: impl FnMut() -> Result<xcap::image::RgbaImage>,
+    desktop_surface: Option<&Surface>,
+    interval: Duration,
+    max_samples: usize,
+    mut sleep_fn: impl FnMut(Duration),
+) -> Result<(xcap::image::RgbaImage, Value, Option<crate::taskbar_status::Rect>)> {
+    let started = Instant::now();
+    let max_samples = max_samples.max(2);
+    let relevant_overlay = || desktop_surface.and_then(|s| overlay_on_surface(s, overlay_bounds(true)));
+    let mut grab_one = || {
+        let overlay = relevant_overlay();
+        let image = grab()?;
+        let overlay = overlay.filter(|bounds| Some(*bounds) == relevant_overlay());
+        Ok::<_, String>((image, overlay))
+    };
+
+    let (mut prev, mut prev_overlay) = grab_one()?;
+    let mut last_changed = 0usize;
+    for sample in 2..=max_samples {
+        sleep_fn(interval);
+        let (curr, curr_overlay) = grab_one()?;
+        let exclude = desktop_surface.and_then(|s| {
+            let r1 = overlay_region(s, prev.dimensions(), prev_overlay);
+            let r2 = overlay_region(s, curr.dimensions(), curr_overlay);
+            union_pixel_rect(r1, r2)
+        });
+        let changed = changed_tiles(&prev, &curr, exclude)
+            .map(|tiles| tiles.into_iter().filter(|&c| c).count())
+            .unwrap_or(usize::MAX);
+        last_changed = changed;
+        prev = curr;
+        prev_overlay = curr_overlay;
+        if changed <= SETTLE_NOISE_TILES {
+            let report = json!({
+                "status": "settled",
+                "samples": sample,
+                "elapsedMs": started.elapsed().as_millis(),
+                "changedTiles": changed,
+            });
+            return Ok((prev, report, prev_overlay));
+        }
+    }
+    let report = json!({
+        "status": "timed_out",
+        "samples": max_samples,
+        "elapsedMs": started.elapsed().as_millis(),
+        "changedTiles": last_changed,
+    });
+    Ok((prev, report, prev_overlay))
+}
+
+fn sample_frame(
+    grab: impl FnMut() -> Result<xcap::image::RgbaImage>,
+    desktop_surface: Option<&Surface>,
+    settle: bool,
+) -> Result<(xcap::image::RgbaImage, Value, Option<crate::taskbar_status::Rect>)> {
+    if settle {
+        sample_settled_with(grab, desktop_surface, SETTLE_INTERVAL, SETTLE_MAX_SAMPLES, std::thread::sleep)
+    } else {
+        sample_image(grab, desktop_surface)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CaptureOpts<'a> {
     controls: bool,
     filter: Option<&'a str>,
     max_items: Option<usize>,
+    settle: bool,
 }
 
 impl Default for CaptureOpts<'_> {
     fn default() -> Self {
-        Self { controls: true, filter: None, max_items: None }
+        Self { controls: true, filter: None, max_items: None, settle: false }
     }
 }
 
@@ -710,13 +796,14 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
     let sequence = OBSERVATION_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let folder = shot_folder(owner, "desktop-shots");
     std::fs::create_dir_all(&folder).map_err(err)?;
-    let before = foreground()?;
+    let mut before = foreground()?;
     let cursor_before = cursor_position();
     let nova_bounds = if !bg && region.is_none() { nova_regions::visible() } else { Vec::new() };
 
     // Overlap fast cached Windows UIA pass (<=150ms budget) with screenshot capture and resize.
+    // When settling after an action, defer starting UIA until the settled frame lands so badges match it.
     #[cfg(windows)]
-    let uia_target = (!bg && opts.controls)
+    let mut uia_target = (!bg && opts.controls && !opts.settle)
         .then(|| uia_target_hwnd(requested_window, before))
         .flatten();
     #[cfg(windows)]
@@ -738,7 +825,13 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
     #[cfg(windows)]
     let mut next_control_id: u32 = 1;
 
-    let mut save = |surface: Surface, image: xcap::image::RgbaImage, stability: Value, overlay, desktop_capture| -> Result<()> {
+    let mut save = |surface: Surface, image: xcap::image::RgbaImage, stability: Value, overlay, desktop_capture, current_fg: Option<(u32, u32)>| -> Result<()> {
+        #[cfg(windows)]
+        if !bg && opts.controls && uia_pending.is_none() && uia_report.is_none() {
+            uia_target = uia_target_hwnd(requested_window, current_fg);
+            uia_pending = uia_target
+                .and_then(|hwnd| uia::start_fast(hwnd, opts.max_items.unwrap_or(70), opts.filter).ok());
+        }
         let captured_at = chrono::Utc::now().to_rfc3339();
         if surface.width == 0 || surface.height == 0 || image.width() == 0 || image.height() == 0 {
             return Err("截图范围为空".into());
@@ -936,7 +1029,7 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
         let som_sig: Option<u64> = None;
 
         let cursor = cursor_before.filter(|p| Some(*p) == cursor_position())
-            .filter(|_| window_id.is_none() || before.map(|f| f.0) == window_id)
+            .filter(|_| window_id.is_none() || current_fg.map(|f| f.0) == window_id)
             .and_then(|p| mark_cursor(&mut image, &surface, original_pixels, region, p));
         let encode_started = Instant::now();
         let mut entry = json!({"imageId":image_id,"width":image.width(),"height":image.height(),
@@ -966,19 +1059,19 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
         let surface = window_surface(&w)?;
         let capture_started = Instant::now();
         // Only explicit isolated background mode can capture a window, never ordinary desktop input.
-        let (image, stability, overlay) = sample_image(|| w.capture_image().map_err(err), None)?;
+        let (image, stability, overlay) = sample_frame(|| w.capture_image().map_err(err), None, opts.settle)?;
         capture_ms += capture_started.elapsed().as_millis();
         if window_surface(&w)? != surface {
             return Err("截图期间窗口移动，请重新截图".into());
         }
-        save(surface, image, stability, overlay, false)?;
+        save(surface, image, stability, overlay, false, before)?;
     } else if bg {
         // Linux 座席：像素来自私有 X 服务器；xcap 只读进程的 DISPLAY，不能用于它。
         let surface = background::seat_surface()?;
         let capture_started = Instant::now();
-        let (image, stability, overlay) = sample_image(background::seat_grab, None)?;
+        let (image, stability, overlay) = sample_frame(background::seat_grab, None, opts.settle)?;
         capture_ms += capture_started.elapsed().as_millis();
-        save(surface, image, stability, overlay, false)?;
+        save(surface, image, stability, overlay, false, before)?;
     } else {
         let monitors = Monitor::all().map_err(err)?;
         if monitors.is_empty() || monitors.len() > 16 {
@@ -988,14 +1081,25 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
             let surface = monitor_surface(&m)?;
             if monitor_id.is_some_and(|id| id != surface.id) { continue; }
             let capture_started = Instant::now();
-            let (image, stability, overlay) = sample_image(|| {
-                if foreground()? != before || monitor_surface(&m)? != surface {
+            let mut settled_fg = before;
+            let (image, stability, overlay) = sample_frame(|| {
+                let fg_start = foreground()?;
+                if (!opts.settle && fg_start != before) || monitor_surface(&m)? != surface {
                     return Err("取样期间屏幕或焦点改变，请重新截图".into());
                 }
-                capture_monitor(&m)
-            }, Some(&surface))?;
+                let frame = capture_monitor(&m)?;
+                let fg_end = foreground()?;
+                if fg_end != fg_start {
+                    return Err("取样期间屏幕或焦点改变，请重新截图".into());
+                }
+                settled_fg = fg_end;
+                Ok(frame)
+            }, Some(&surface), opts.settle)?;
+            if opts.settle {
+                before = settled_fg;
+            }
             capture_ms += capture_started.elapsed().as_millis();
-            save(surface, image, stability, overlay, true)?;
+            save(surface, image, stability, overlay, true, before)?;
         }
         if shots.is_empty() { return Err("显示器不存在，请重新截图".into()); }
     }
@@ -1843,7 +1947,7 @@ fn post_background(shot: &Shot, a: &Action) -> Result<()> {
     background::post(pid, shot.surface.id, at, to, a)
 }
 
-pub(crate) const COMPLETION_GUIDANCE: &str = "截图只采一帧，不等待画面稳定；动图/视频不妨碍已就绪目标的操作，目标仍在加载或过渡时由模型决定显式wait后再观察。速度优先：用最新截图（含动作自动反馈）核对用户要求的结果；证据已满足目标就立即汇报并结束，禁止再截图、查状态、等待或二次确认；verification=unverified不要求额外检查。仅有明确未完成证据时才做一次针对性复查；没有新信息就如实报告未确认项，不轮询、不重放输入。";
+pub(crate) const COMPLETION_GUIDANCE: &str = "主动截图只采一帧，交互动作后反馈会做短窗口收敛采样（≤4帧、忽略光标等局部微动），避免拍到应用切换中的过渡帧；若目标仍在较慢加载中由模型显式wait后再观察。速度优先：用最新截图（含动作自动反馈）核对用户要求的结果；证据已满足目标就立即汇报并结束，禁止再截图、查状态、等待或二次确认；verification=unverified不要求额外检查。仅有明确未完成证据时才做一次针对性复查；没有新信息就如实报告未确认项，不轮询、不重放输入。";
 
 /// `source_point` 的逆：屏幕物理像素 → 该 shot 的原始像素。
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2208,7 +2312,7 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 if foreground()? != Some((id, target.pid().map_err(err)?)) {
                     return Err("系统未允许激活该窗口；请观察当前桌面，不要重复激活或发送按键".into());
                 }
-                let mut result = capture(&owner, Some(id), None, None, max_edge, CaptureOpts::default(), &mut state)?;
+                let mut result = capture(&owner, Some(id), None, None, max_edge, CaptureOpts { settle: true, ..CaptureOpts::default() }, &mut state)?;
                 result["activated"] = json!(true);
                 Ok(result)
             }
@@ -2258,6 +2362,7 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 controls: request.controls.unwrap_or(true),
                 filter: request.filter.as_deref(),
                 max_items: request.max_items,
+                settle: false,
             };
             let mut result = capture(&owner, wid, mid, region, max_edge, opts, &mut state)?;
             result["notes"] = json!(request.notes);
@@ -2501,7 +2606,16 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 result["executedNotice"] = json!(notice);
             }
             if failure.is_some() || request.feedback.as_deref() != Some("none") {
-                observe(&owner, feedback_window, monitor_id, request.feedback.as_deref() == Some("desktop"), max_edge, &mut state, &mut result);
+                observe_with_settle(
+                    &owner,
+                    feedback_window,
+                    monitor_id,
+                    request.feedback.as_deref() == Some("desktop"),
+                    max_edge,
+                    should_settle_after(&actions, completed),
+                    &mut state,
+                    &mut result,
+                );
             }
             if direct {
                 // 输入节拍和反馈截图后再读真实前台，检测应用收到点击后是否自行激活。
@@ -2521,18 +2635,29 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
         _ => Err("未知剑来操作；可用：windows/screenshot/act/activate/recall/run/experience_search/experience_save/experience_feedback，切窗用activate+windowId".into()),
     }
 }
+fn should_settle_after(actions: &[Action], completed: usize) -> bool {
+    actions.iter().take(completed).any(|a| {
+        matches!(a.action.as_str(), "click" | "double_click" | "press" | "dismiss" | "type")
+    })
+}
+
 // Feedback stays on the input image's monitor, never on whichever popup gained focus.
 fn observe(owner: &str, previous_window: Option<u32>, monitor_id: Option<u32>, desktop: bool, max_edge: u32, state: &mut Option<Snapshot>, result: &mut Value) {
+    observe_with_settle(owner, previous_window, monitor_id, desktop, max_edge, false, state, result);
+}
+
+fn observe_with_settle(owner: &str, previous_window: Option<u32>, monitor_id: Option<u32>, desktop: bool, max_edge: u32, settle: bool, state: &mut Option<Snapshot>, result: &mut Value) {
+    let opts = CaptureOpts { settle, ..CaptureOpts::default() };
     if background::active() {
         // 后台没有「前台」可跟随：始终重拍同一目标（macOS 的同一窗口 / Linux 座席桌面），不回退到用户的桌面。
-        match capture(owner, previous_window, None, None, max_edge, CaptureOpts::default(), state) {
+        match capture(owner, previous_window, None, None, max_edge, opts, state) {
             Ok(value) => result.as_object_mut().unwrap().extend(value.as_object().unwrap().clone()),
             Err(e) => result["observationError"] = json!(e),
         }
         return;
     }
     let monitor_id = if desktop { None } else { monitor_id };
-    let observation = capture(owner, None, monitor_id, None, max_edge, CaptureOpts::default(), state);
+    let observation = capture(owner, None, monitor_id, None, max_edge, opts, state);
     match observation {
         Ok(value) => result.as_object_mut().unwrap().extend(value.as_object().unwrap().clone()),
         Err(e) => result["observationError"] = json!(e),
@@ -2836,6 +2961,8 @@ mod tests {
     fn app_rules_only_follow_the_observed_app() {
         let pack = app_rules("Excel.exe", "销售表 - Excel").expect("表格类规则");
         assert!(pack["rules"].as_array().unwrap().iter().any(|r| r.as_str().unwrap_or_default().contains("名称框")));
+        let chat = app_rules("WXWork.exe", "企业微信").expect("聊天类规则");
+        assert!(chat["rules"].as_array().unwrap().iter().any(|r| r.as_str().unwrap_or_default().contains("不要传 submit=true")));
         assert!(app_rules("explorer.exe", "文档").is_some());
         assert!(app_rules("SomeInternalTool.exe", "面板").is_none(), "没写规则的应用不追加提示词");
     }
@@ -2914,6 +3041,68 @@ mod tests {
         assert_eq!(result["inputAttempted"], false);
         assert!(result["error"].is_string());
         assert_eq!(result["notes"], "unverified notes");
+    }
+    #[test]
+    fn post_action_settle_waits_for_async_ui_switch_and_bounds_video_motion() {
+        use xcap::image::{Rgba, RgbaImage};
+        let transition = RgbaImage::from_pixel(128, 128, Rgba([255, 255, 255, 255]));
+        let switched = RgbaImage::from_pixel(128, 128, Rgba([20, 20, 20, 255]));
+        let mut caret = switched.clone();
+        caret.put_pixel(40, 5, Rgba([255, 255, 255, 255]));
+
+        // 1) Async UI transition: frame 1 is half-rendered, frame 2 switches, frame 3 stabilizes.
+        let mut seq = [transition.clone(), switched.clone(), switched.clone()].into_iter();
+        let mut sleeps = 0;
+        let (frame, report, _) = sample_settled_with(
+            || Ok(seq.next().unwrap()),
+            None,
+            Duration::from_millis(140),
+            4,
+            |_| sleeps += 1,
+        ).unwrap();
+        assert_eq!(frame, switched);
+        assert_eq!(report["status"], "settled");
+        assert_eq!(report["samples"], 3);
+        assert_eq!(sleeps, 2);
+
+        // 2) Blinking caret (<=2 changed tiles) settles on the second sample without extra waiting.
+        let mut caret_seq = [switched.clone(), caret.clone()].into_iter();
+        let (frame, report, _) = sample_settled_with(
+            || Ok(caret_seq.next().unwrap()),
+            None,
+            Duration::from_millis(140),
+            4,
+            |_| {},
+        ).unwrap();
+        assert_eq!(frame, caret);
+        assert_eq!(report["status"], "settled");
+        assert_eq!(report["samples"], 2);
+        assert_eq!(report["changedTiles"], 1);
+
+        // 3) Full-screen continuous motion stops at max_samples with timed_out and returns latest frame.
+        let mut ticks = 0usize;
+        let (frame, report, _) = sample_settled_with(
+            || {
+                ticks += 1;
+                Ok(if ticks % 2 == 1 { transition.clone() } else { switched.clone() })
+            },
+            None,
+            Duration::from_millis(140),
+            4,
+            |_| {},
+        ).unwrap();
+        assert_eq!(ticks, 4);
+        assert_eq!(frame, switched);
+        assert_eq!(report["status"], "timed_out");
+        assert_eq!(report["samples"], 4);
+
+        // 4) Action gating: interactive UI actions settle; pure move/wait/scroll stay single-frame.
+        let parse = |v: Value| serde_json::from_value::<Vec<Action>>(v).unwrap();
+        assert!(should_settle_after(&parse(json!([{"action":"click","x":1,"y":1}])), 1));
+        assert!(should_settle_after(&parse(json!([{"action":"type","text":"hi"}])), 1));
+        assert!(should_settle_after(&parse(json!([{"action":"press","key":"Enter"}])), 1));
+        assert!(!should_settle_after(&parse(json!([{"action":"move","x":1,"y":1},{"action":"wait","ms":50},{"action":"scroll","delta":3}])), 3));
+        assert!(!should_settle_after(&parse(json!([{"action":"click","x":1,"y":1}])), 0));
     }
     #[cfg(windows)]
     #[test]

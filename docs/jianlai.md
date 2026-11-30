@@ -58,7 +58,7 @@ jianlai_act({imageId:"对应图片",actions:[{action:"click",x:180,y:90},{action
 
 ## 观察与结果验证
 
-所有观察（主动截图、动作反馈、滚动中间帧及失败恢复）均只采一帧，不再等待画面稳定；动图、视频、加载圈不会触发反复取样或2秒稳定超时。保留 images[].stability 字段，固定 status=not_checked、samples=1，elapsedMs 记录单次采样耗时。单次系统抓屏耗时仍取决于平台，无法中断；feedback=none 仍不取图。
+主动观察（`jianlai_view`、`jianlai_windows(list)`、滚动中间帧及无输入动作）只采一帧（`stability.status=not_checked`、`samples=1`）。交互动作（`click`/`double_click`/`press`/`dismiss`/`type`）及 `activate` 后的反馈截图启用短窗口收敛采样（每 140ms 复采，最多 4 帧，忽略 ≤2 个 32×32 格的闪烁光标/微动）：画面静止时 2 帧即返回 `status=settled`，应用正在切换面板或异步加载结果时自动等到收敛帧，全屏动画/视频则达上限后直接返回最新帧（`status=timed_out`），不会触发旧版 2 秒稳定超时。单次系统抓屏耗时仍取决于平台，无法中断；`feedback=none` 仍不取图。
 
 保留基本输入节拍：批次末尾的非 move/wait 动作后固定留300ms给应用绘制及异步剪贴板更新，不随动画延长；后接显式wait时不重复等待。纯move无额外等待，悬停菜单等需要时用move + wait。模型根据目标是否已就绪决定继续还是显式wait后观察；无关动画不等于未就绪，静止画面也不等于加载完成。不因反馈暂未变化而重放输入。
 
