@@ -22,3 +22,42 @@ pub use accounts::{
 };
 pub use core::quota::AntigravityQuotaSnapshot;
 pub use runtime::AntigravityRuntime;
+
+fn supports_file_token_storage(version: &str) -> bool {
+    let parts: Vec<_> = version.trim().split('.').collect();
+    let [major, minor, patch] = parts.as_slice() else { return false };
+    match (major.parse::<u64>(), minor.parse::<u64>(), patch.parse::<u64>()) {
+        (Ok(major), Ok(minor), Ok(patch)) => (major, minor, patch) >= (1, 5, 18),
+        _ => false,
+    }
+}
+
+pub(crate) fn require_agy_file_token_support(program: &std::path::Path, on_failure: &str) -> Result<(), String> {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let version = command.arg("--version").output().map_err(|_| "无法验证反重力 CLI 版本")?;
+    if version.status.success() && supports_file_token_storage(&String::from_utf8_lossy(&version.stdout)) {
+        Ok(())
+    } else {
+        Err(format!("反重力终端账号隔离需要 agy 1.5.18 或更高版本，{on_failure}。"))
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::supports_file_token_storage;
+
+    #[test]
+    fn file_token_storage_minimum_version() {
+        for version in ["1.5.18\r\n", "1.5.20", "1.10.0", "2.0.0"] {
+            assert!(supports_file_token_storage(version), "{version}");
+        }
+        for version in ["1.5.9", "1.5.17", "1.4.100", "", "1.6", "1.5.18-rc1", "2.0.0.0"] {
+            assert!(!supports_file_token_storage(version), "{version}");
+        }
+    }
+}

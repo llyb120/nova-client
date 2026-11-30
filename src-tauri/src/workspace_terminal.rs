@@ -3113,22 +3113,6 @@ fn resolve_agy_program_with_unlock(
     }
 }
 
-fn require_agy_terminal_account_support(program: &Path) -> Result<(), String> {
-    // shortcut: 文件凭据开关和格式只核对过 1.5.18，验证新版后再放开，不能静默回落到系统凭据。
-    let mut command = std::process::Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let version = command.arg("--version").output().map_err(|_| "无法验证反重力 CLI 版本")?;
-    if version.status.success() && String::from_utf8_lossy(&version.stdout).trim() == "1.5.18" {
-        Ok(())
-    } else {
-        Err("反重力终端账号隔离目前仅支持 agy 1.5.18，未启动终端以避免串号。".into())
-    }
-}
-
 fn apply_agy_account_env(command: &mut CommandBuilder, home: &Path) {
     command.env("HOME", home);
     #[cfg(windows)]
@@ -3486,7 +3470,7 @@ pub async fn terminal_create(
         let antigravity = state.antigravity.clone();
         let (account_id, home) = tauri::async_runtime::spawn_blocking(move || {
             for program in &programs {
-                require_agy_terminal_account_support(program)?;
+                crate::antigravity::require_agy_file_token_support(program, "未启动终端以避免串号")?;
             }
             let account_id = match account_id {
                 Some(id) => id,

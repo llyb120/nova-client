@@ -614,7 +614,9 @@ impl AntigravityRuntime {
         let program = self.resolve_cli_program()?;
         let isolated_home = if let Some(req_id) = requested {
             let program_check = program.clone();
-            tokio::task::spawn_blocking(move || require_agy_file_token_support(&program_check))
+            tokio::task::spawn_blocking(move || {
+                super::require_agy_file_token_support(program_check.as_ref(), "暂无法独立查询该账号用量")
+            })
                 .await
                 .map_err(|e| format!("验证反重力 CLI 版本失败：{e}"))??;
             Some(self.accounts.prepare_terminal_home(req_id)?)
@@ -3178,24 +3180,6 @@ fn derive_title(text: &str, has_images: bool) -> String {
         "[图片]".into()
     } else {
         "新会话".into()
-    }
-}
-
-fn require_agy_file_token_support(program: &str) -> Result<(), String> {
-    let mut command = std::process::Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let version = command
-        .arg("--version")
-        .output()
-        .map_err(|_| "无法验证反重力 CLI 版本")?;
-    if version.status.success() && String::from_utf8_lossy(&version.stdout).trim() == "1.5.18" {
-        Ok(())
-    } else {
-        Err("反重力终端账号隔离目前仅支持 agy 1.5.18，暂无法独立查询该账号用量。".into())
     }
 }
 
