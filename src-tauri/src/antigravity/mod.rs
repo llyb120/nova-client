@@ -23,6 +23,10 @@ pub use accounts::{
 pub use core::quota::AntigravityQuotaSnapshot;
 pub use runtime::AntigravityRuntime;
 
+// agy 的后台更新器会另起一个不受 Nova 隐藏窗口标志控制的版本检查进程。
+#[cfg(windows)]
+pub(crate) const DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
 fn supports_file_token_storage(version: &str) -> bool {
     let parts: Vec<_> = version.trim().split('.').collect();
     let [major, minor, patch] = parts.as_slice() else { return false };

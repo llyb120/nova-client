@@ -3116,7 +3116,10 @@ fn resolve_agy_program_with_unlock(
 fn apply_agy_account_env(command: &mut CommandBuilder, home: &Path) {
     command.env("HOME", home);
     #[cfg(windows)]
-    command.env("USERPROFILE", home);
+    {
+        command.env("USERPROFILE", home);
+        command.env(crate::antigravity::DISABLE_AUTO_UPDATE_ENV, "true");
+    }
     command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true");
     command.env_remove("AGY_ADC_AUTH");
     command.env_remove("AGY_LLM_GATEWAY_URL");

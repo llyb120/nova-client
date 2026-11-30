@@ -669,7 +669,8 @@ impl AntigravityRuntime {
         #[cfg(unix)]
         cmd.process_group(0);
         #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
+        cmd.env(super::DISABLE_AUTO_UPDATE_ENV, "true")
+            .creation_flags(0x0800_0000);
 
         let child = cmd
             .spawn()
