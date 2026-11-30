@@ -2210,22 +2210,22 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                   <select
                                     class="field-input"
                                     aria-label="反重力 CLI 启动模型"
-                                    value={item().model}
                                     onChange={(e) =>
                                       updateTerminalMenuItem(index, {
                                         model: e.currentTarget.value,
                                       })
                                     }
                                   >
-                                    <option value="">跟随 agy 默认模型</option>
+                                    {/* 异步刷新会替换选项，选中状态要随选项一起恢复。 */}
+                                    <option value="" selected={!item().model}>跟随 agy 默认模型</option>
                                     <Show when={item().model && !antigravityModels().some((m) => m.value === item().model)}>
-                                      <option value={item().model}>{item().model}</option>
+                                      <option value={item().model} selected>{item().model}</option>
                                     </Show>
                                     <For each={antigravityGroupedModels()}>
                                       {(group) => (
                                         <optgroup label={group.group}>
                                           <For each={group.items}>
-                                            {(opt) => <option value={opt.value}>{opt.label}</option>}
+                                            {(opt) => <option value={opt.value} selected={opt.value === item().model}>{opt.label}</option>}
                                           </For>
                                         </optgroup>
                                       )}

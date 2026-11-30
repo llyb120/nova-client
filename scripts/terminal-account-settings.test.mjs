@@ -3,7 +3,7 @@ import { access, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { chromium } from 'playwright-core';
 
-// Real settings form, synthetic account metadata and a mocked settings save.
+// Real settings form with mocked account/model discovery and settings save.
 const name = `terminal-account-settings-${process.pid}`;
 let server, browser;
 try {
@@ -18,20 +18,23 @@ import './src/app.css';
 const accounts = ['alice', 'bob'].map(id => ({ id, label:id, email:id+'@example.test', authMethod:'oauth-personal' }));
 const snap = ids => ({ accounts:accounts.filter(a => ids.includes(a.id)).map(a => ({...a})), activeAccountId:'alice', credentialSupported:true });
 const [open, setOpen] = createSignal(true);
-let loadAccounts;
+const modelOptions = ids => ({ configOptions:[{ id:'model', options:ids.map(id => ({ value:id, name:'Model '+id })) }], modes:null });
+let loadAccounts, loadModels;
 let saved;
 let switches = 0;
 api.listAntigravityAccounts = () => new Promise(resolve => { loadAccounts = resolve; });
-api.getModelOptions = async () => ({ configOptions:[], modes:null });
+api.getModelOptions = () => new Promise(resolve => { loadModels = resolve; });
 api.setSettings = async settings => { saved = structuredClone(settings.terminalMenuItems); };
 api.switchAntigravityAccount = async () => { switches++; };
 flush(() => setState(s => { s.settings = { simpleMode:true, terminalMenuItems:[
-  { id:'first', name:'AGY 1', mode:'antigravity', agyAccountId:'alice', command:'', shell:'', args:[] },
+  { id:'first', name:'AGY 1', mode:'antigravity', agyAccountId:'alice', model:'pro', command:'', shell:'', args:[] },
   { id:'second', name:'AGY 2', mode:'antigravity', command:'', shell:'', args:[] },
 ] }; }));
 window.fixture = {
-  loaded: () => !!loadAccounts,
+  loaded: () => !!loadAccounts && !!loadModels,
   resolveAccounts: () => loadAccounts(snap(['alice', 'bob'])),
+  resolveModels: () => loadModels(modelOptions(['flash', 'pro'])),
+  refreshModels: ids => flush(() => setState(s => { s.modelOptions.antigravity = modelOptions(ids); })),
   refresh: ids => flush(() => setState(s => { s.antigravityAccounts = snap(ids); })),
   reopen: () => setOpen(true),
   saved: () => saved,
@@ -73,8 +76,20 @@ render(() => <Show when={open()}><SettingsModal onClose={() => setOpen(false)}/>
   await page.goto(`http://127.0.0.1:${port}/${name}.html`, { waitUntil:'domcontentloaded' });
   const fields = page.getByLabel('反重力 CLI 登录账号', { exact:true });
   const first = fields.first(), second = fields.nth(1);
+  const models = page.getByLabel('反重力 CLI 启动模型', { exact:true });
   await page.waitForFunction(() => window.fixture?.loaded());
   assert.equal(await first.inputValue(), 'alice');
+  assert.equal(await models.first().inputValue(), 'pro', 'show the saved model before discovery completes');
+  await page.evaluate(() => window.fixture.resolveModels());
+  await models.first().locator('option', { hasText:'Model pro' }).waitFor({ state:'attached' });
+  assert.equal(await models.first().inputValue(), 'pro', 'retain selection when discovery replaces the fallback option');
+  await models.first().selectOption('flash');
+  await models.nth(1).selectOption('pro');
+  await page.evaluate(() => window.fixture.refreshModels(['pro']));
+  assert.equal(await models.first().inputValue(), 'flash', 'do not fall back to default when a model goes missing');
+  await page.evaluate(() => window.fixture.refreshModels(['flash', 'pro']));
+  assert.equal(await models.first().inputValue(), 'flash', 'retain selection after refresh');
+  await models.nth(1).selectOption('');
   await page.evaluate(() => window.fixture.resolveAccounts());
   await first.locator('option', { hasText:'bob@example.test' }).waitFor({ state:'attached' });
   assert.equal(await first.inputValue(), 'alice', 'keep the saved choice when accounts finish loading');
@@ -92,13 +107,16 @@ render(() => <Show when={open()}><SettingsModal onClose={() => setOpen(false)}/>
   const saved = await page.evaluate(() => window.fixture.saved());
   assert.equal(saved[0].agyAccountId, 'bob');
   assert.equal(saved[1].agyAccountId, undefined);
+  assert.deepEqual(saved.map(item => item.model), ['flash', '']);
   await fields.first().waitFor({ state:'hidden' });
   await page.evaluate(() => window.fixture.reopen());
   assert.equal(await first.inputValue(), 'bob');
   assert.equal(await second.inputValue(), '');
+  assert.equal(await models.first().inputValue(), 'flash', 'show the saved model when reopening with a cached list');
+  assert.equal(await models.nth(1).inputValue(), '');
   assert.equal(await page.evaluate(() => window.fixture.switches()), 0, 'editing terminal presets must not switch global accounts');
   assert.deepEqual(errors, []);
-  console.log('Terminal account settings: selection survives refresh and save without switching the global login');
+  console.log('Terminal settings: account and model selections survive refresh and save without switching the global login');
 } finally {
   await browser?.close();
   server?.kill();
