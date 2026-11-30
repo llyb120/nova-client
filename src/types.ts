@@ -126,6 +126,14 @@ export interface AgyTurn {
   backgroundTasks?: AgyBackgroundTask[];
 }
 
+export interface AgyTerminalHandoffResult {
+  thread: Thread;
+  handoffPath: string;
+  prompt: string;
+  turnCount: number;
+  artifactCount: number;
+}
+
 /** 项目选择器里的一条最近项目；worktree 非空表示该目录是某次会话创建的 git worktree */
 export interface ProjectEntry {
   path: string;

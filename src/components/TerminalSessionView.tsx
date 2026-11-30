@@ -47,6 +47,7 @@ import {
 } from "../terminalSessions";
 import type { AgyAskBlock, AgyTurn } from "../types";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
+import { TerminalAgyHandoffPicker } from "./TerminalAgyHandoffPicker";
 import {
   isRunningAgyPhase,
   TerminalAgyConversation,
@@ -990,6 +991,11 @@ export default function TerminalSessionView(props: { threadId: string }) {
           </div>
           <div class="chat-actions">
             <Show when={isAgySession()}>
+              <TerminalAgyHandoffPicker
+                threadId={props.threadId}
+                currentAccountId={agyAccountId()}
+                model={agyModel()}
+              />
               <AntigravityQuotaBadge model={agyModel()} accountId={agyAccountId()} />
             </Show>
             <Show when={isCliSession()}>

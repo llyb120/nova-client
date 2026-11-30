@@ -4475,6 +4475,583 @@ pub fn save_terminal_attachments(
     require_main(&webview)?;
     save_remote_terminal_attachments(attachments)
 }
+
+const HANDOFF_DIR_NAME: &str = "terminal-agy-handoffs";
+const HANDOFF_MAX_ARTIFACTS: usize = 4;
+const HANDOFF_ARTIFACT_MAX_BYTES: usize = 16 * 1024;
+const HANDOFF_ARTIFACT_MAX_CHARS: usize = 4_000;
+const HANDOFF_RECENT_TURNS: usize = 6;
+const HANDOFF_RECENT_PROMPT_CHARS: usize = 2_400;
+const HANDOFF_RECENT_RESPONSE_CHARS: usize = 3_600;
+const HANDOFF_OLDER_PROMPT_CHARS: usize = 600;
+const HANDOFF_OLDER_RESPONSE_CHARS: usize = 900;
+const HANDOFF_TOTAL_TURN_BUDGET_CHARS: usize = 28_000;
+const HANDOFF_GIT_STATUS_MAX_LINES: usize = 40;
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyTerminalHandoffResult {
+    pub thread: crate::threads::Thread,
+    pub handoff_path: String,
+    pub prompt: String,
+    pub turn_count: usize,
+    pub artifact_count: usize,
+}
+
+fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if max_chars == 0 || trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{}\n…（内容过长已截断）", prefix.trim_end())
+}
+
+fn sanitize_handoff_text(
+    input: &str,
+    config_dir: &Path,
+    source_account_id: Option<&str>,
+) -> String {
+    let mut out = crate::antigravity::core::process::redact_stderr(input);
+    let mut sensitive_prefixes: Vec<String> = Vec::new();
+    if let Some(account_id) = source_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(home) = terminal_account_home(config_dir, account_id) {
+            sensitive_prefixes.push(home.to_string_lossy().into_owned());
+            if let Ok(canon) = dunce::canonicalize(&home) {
+                sensitive_prefixes.push(canon.to_string_lossy().into_owned());
+            }
+        }
+        sensitive_prefixes.push(format!("terminal-agy-profiles/{account_id}"));
+        sensitive_prefixes.push(format!("terminal-agy-profiles\\{account_id}"));
+    }
+    let mut expanded: Vec<String> = Vec::new();
+    for p in sensitive_prefixes {
+        let forward = p.replace('\\', "/");
+        let backward = p.replace('/', "\\");
+        for candidate in [p, forward, backward] {
+            if !candidate.is_empty() && !expanded.iter().any(|e| e == &candidate) {
+                expanded.push(candidate);
+            }
+        }
+    }
+    // 先替换更长的绝对路径，再替换相对路径片段，避免残留前缀。
+    expanded.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for prefix in expanded {
+        if out.contains(&prefix) {
+            out = out.replace(&prefix, "<previous-account-profile>");
+        }
+    }
+    out
+}
+
+fn collect_agy_brain_artifacts(cli_dir: &Path, conv_id: &str) -> Vec<(String, String)> {
+    let brain_dir = cli_dir.join("brain").join(conv_id);
+    let Ok(entries) = std::fs::read_dir(&brain_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.contains(".resolved") {
+            continue;
+        }
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        candidates.push((mtime, name, path));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut artifacts = Vec::new();
+    for (_, name, path) in candidates.into_iter().take(HANDOFF_MAX_ARTIFACTS) {
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut buf = vec![0u8; HANDOFF_ARTIFACT_MAX_BYTES + 1];
+        let Ok(read_len) = file.read(&mut buf) else {
+            continue;
+        };
+        buf.truncate(read_len.min(HANDOFF_ARTIFACT_MAX_BYTES));
+        let text = String::from_utf8_lossy(&buf).trim().to_string();
+        if !text.is_empty() {
+            artifacts.push((name, text));
+        }
+    }
+    artifacts
+}
+
+fn read_git_status_summary(cwd: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(cwd)
+        .args(["status", "--short", "--branch"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    if lines.len() > HANDOFF_GIT_STATUS_MAX_LINES {
+        let mut kept = lines[..HANDOFF_GIT_STATUS_MAX_LINES].join("\n");
+        kept.push_str(&format!(
+            "\n…（其余 {} 行已省略）",
+            lines.len() - HANDOFF_GIT_STATUS_MAX_LINES
+        ));
+        Some(kept)
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn format_agy_turn_response_text(turn: &AgyTurn) -> Option<String> {
+    if !turn.responses.is_empty() {
+        let joined = turn
+            .responses
+            .iter()
+            .map(|r| r.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !joined.is_empty() {
+            return Some(joined);
+        }
+    }
+    turn.response
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+fn format_agy_turn_asks(turn: &AgyTurn) -> Option<String> {
+    if turn.asks.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for ask in &turn.asks {
+        for q in &ask.questions {
+            let answer = if q.skipped {
+                "（已跳过）".to_string()
+            } else if !q.answers.is_empty() {
+                q.answers.join("、")
+            } else if let Some(raw) = ask.raw_answer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                raw.to_string()
+            } else {
+                match ask.status {
+                    AgyAskStatus::Pending => "（等待用户确认）".to_string(),
+                    AgyAskStatus::Cancelled => "（已取消）".to_string(),
+                    AgyAskStatus::Answered => "（已回答）".to_string(),
+                }
+            };
+            lines.push(format!("- 问：{} -> 答：{}", q.question.trim(), answer));
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn render_agy_handoff_markdown(
+    source_title: &str,
+    cwd: &str,
+    turns: &[AgyTurn],
+    artifacts: &[(String, String)],
+    git_status: Option<&str>,
+    extra_note: Option<&str>,
+    config_dir: &Path,
+    source_account_id: Option<&str>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string();
+    let title = if source_title.trim().is_empty() {
+        "Antigravity 终端会话"
+    } else {
+        source_title.trim()
+    };
+
+    sections.push(format!(
+        "# Antigravity 终端会话交接文档\n\n\
+         - **原会话标题**：{title}\n\
+         - **工作目录**：`{cwd}`\n\
+         - **交接时间**：{now}\n\
+         - **已记录对话轮数**：{}\n\n\
+         > 你正在接替上一账号继续处理本工作区的任务。请以当前磁盘上的最新代码与文件为准，接着未完成的步骤推进，已完成的内容无需重复。",
+        turns.len()
+    ));
+
+    if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("## 用户附加交接说明\n\n{note}"));
+    }
+
+    if let Some(status) = git_status.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("## 当前工作区 Git 状态\n\n```text\n{status}\n```"));
+    }
+
+    if !artifacts.is_empty() {
+        let mut block = String::from("## 原会话文档产物");
+        for (name, content) in artifacts {
+            let body = truncate_chars_with_ellipsis(content, HANDOFF_ARTIFACT_MAX_CHARS);
+            block.push_str(&format!("\n\n### {name}\n\n{body}"));
+        }
+        sections.push(block);
+    }
+
+    if turns.is_empty() {
+        sections.push(
+            "## 历史对话记录\n\n原会话尚无已落盘的对话记录，请结合当前工作区代码状态直接开始。"
+                .to_string(),
+        );
+    } else {
+        let total = turns.len();
+        let recent_start = total.saturating_sub(HANDOFF_RECENT_TURNS);
+        // 优先保留首轮目标与最近若干轮完整内容，并在总字符预算内按顺序拼装。
+        let mut rendered_turns: Vec<(usize, String)> = Vec::with_capacity(total);
+        for (idx, turn) in turns.iter().enumerate() {
+            let is_priority = idx == 0 || idx >= recent_start;
+            let prompt_limit = if is_priority {
+                HANDOFF_RECENT_PROMPT_CHARS
+            } else {
+                HANDOFF_OLDER_PROMPT_CHARS
+            };
+            let response_limit = if is_priority {
+                HANDOFF_RECENT_RESPONSE_CHARS
+            } else {
+                HANDOFF_OLDER_RESPONSE_CHARS
+            };
+            let mut item = format!(
+                "### 第 {} 轮\n\n**用户：**\n{}",
+                idx + 1,
+                truncate_chars_with_ellipsis(&turn.prompt, prompt_limit)
+            );
+            if let Some(asks) = format_agy_turn_asks(turn) {
+                item.push_str(&format!("\n\n**交互确认：**\n{asks}"));
+            }
+            if let Some(resp) = format_agy_turn_response_text(turn) {
+                item.push_str(&format!(
+                    "\n\n**助手：**\n{}",
+                    truncate_chars_with_ellipsis(&resp, response_limit)
+                ));
+            } else if idx + 1 == total {
+                item.push_str(
+                    "\n\n**助手：**\n（上一账号在本轮尚未完成回复或已中断，请直接接着本轮需求继续完成。）",
+                );
+            }
+            rendered_turns.push((idx, item));
+        }
+
+        // 先按倒序确保最新轮次和首轮入选，剩余预算留给中间较近的轮次。
+        let mut selected = vec![false; total];
+        let mut used_chars = 0usize;
+        let mut order: Vec<usize> = (recent_start..total).rev().collect();
+        if recent_start > 0 {
+            order.push(0);
+            order.extend((1..recent_start).rev());
+        }
+        for idx in order {
+            let len = rendered_turns[idx].1.chars().count();
+            let must_keep = idx + 1 == total;
+            if must_keep || used_chars + len <= HANDOFF_TOTAL_TURN_BUDGET_CHARS {
+                selected[idx] = true;
+                used_chars += len;
+            }
+        }
+
+        let mut history_block = String::from("## 历史对话记录");
+        let mut skipped_run = 0usize;
+        for (idx, body) in rendered_turns {
+            if selected[idx] {
+                if skipped_run > 0 {
+                    history_block.push_str(&format!(
+                        "\n\n> *（中间省略 {skipped_run} 轮较早对话以控制上下文长度）*"
+                    ));
+                    skipped_run = 0;
+                }
+                history_block.push_str("\n\n");
+                history_block.push_str(&body);
+            } else {
+                skipped_run += 1;
+            }
+        }
+        if skipped_run > 0 {
+            history_block.push_str(&format!(
+                "\n\n> *（省略 {skipped_run} 轮对话）*"
+            ));
+        }
+        sections.push(history_block);
+    }
+
+    let raw = sections.join("\n\n");
+    sanitize_handoff_text(&raw, config_dir, source_account_id)
+}
+
+fn handoff_thread_title(source_title: &str) -> String {
+    let trimmed = source_title.trim();
+    if trimmed.is_empty() {
+        return "Antigravity · 接力".to_string();
+    }
+    if trimmed.ends_with(" · 接力") || trimmed.ends_with("· 接力") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} · 接力")
+    }
+}
+
+fn sanitize_single_line_note(note: &str) -> String {
+    note.chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else if c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn build_agy_handoff_prompt(
+    handoff_path: &Path,
+    extra_note: Option<&str>,
+    has_turns: bool,
+) -> String {
+    let path_str = handoff_path.to_string_lossy();
+    let quoted_path = if path_str.chars().any(char::is_whitespace) {
+        format!("\"{path_str}\"")
+    } else {
+        path_str.into_owned()
+    };
+    let mut prompt = if has_turns {
+        format!(
+            "请先阅读交接文档 {quoted_path} 了解此前会话的上下文、已完成工作与未完成事项，再结合当前工作区最新代码状态直接接着继续推进；已完成的工作无需重复。"
+        )
+    } else {
+        format!(
+            "请先阅读交接文档 {quoted_path} 了解当前工作区状态，然后协助继续处理当前任务。"
+        )
+    };
+    if let Some(note) = extra_note.map(sanitize_single_line_note).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!("\n补充要求：{note}"));
+    }
+    prompt
+}
+
+fn write_handoff_markdown_file(
+    config_dir: &Path,
+    thread_id: &str,
+    content: &str,
+) -> Result<PathBuf, String> {
+    let dir = config_dir.join(HANDOFF_DIR_NAME);
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.create(&dir)
+        .map_err(|e| format!("创建交接文档目录失败：{e}"))?;
+    let path = dir.join(format!("{thread_id}.md"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|e| format!("创建交接文档失败：{e}"))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("写入交接文档失败：{e}"))?;
+    Ok(path)
+}
+
+fn build_handoff_terminal_config(
+    source_cfg: Option<&crate::threads::TerminalSessionConfig>,
+    target_account_id: String,
+) -> crate::threads::TerminalSessionConfig {
+    match source_cfg {
+        Some(cfg) if cfg.mode == crate::settings::TerminalMenuMode::Command => {
+            crate::threads::TerminalSessionConfig {
+                mode: crate::settings::TerminalMenuMode::Command,
+                bypass_permissions: cfg.bypass_permissions,
+                model: String::new(),
+                agy_account_id: Some(target_account_id),
+                unlock_region: cfg.unlock_region,
+                init_command: cfg.init_command.clone(),
+                shell: cfg.shell.clone(),
+                args: cfg.args.clone(),
+            }
+        }
+        Some(cfg) => crate::threads::TerminalSessionConfig {
+            mode: crate::settings::TerminalMenuMode::Antigravity,
+            bypass_permissions: cfg.bypass_permissions,
+            model: cfg.model.trim().to_string(),
+            agy_account_id: Some(target_account_id),
+            unlock_region: cfg.unlock_region,
+            init_command: String::new(),
+            shell: String::new(),
+            args: Vec::new(),
+        },
+        None => crate::threads::TerminalSessionConfig {
+            mode: crate::settings::TerminalMenuMode::Antigravity,
+            bypass_permissions: true,
+            model: String::new(),
+            agy_account_id: Some(target_account_id),
+            unlock_region: false,
+            init_command: String::new(),
+            shell: String::new(),
+            args: Vec::new(),
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn handoff_agy_terminal_thread(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    source_thread_id: String,
+    target_account_id: String,
+    extra_note: Option<String>,
+) -> Result<AgyTerminalHandoffResult, String> {
+    require_main(&webview)?;
+    let target_account_id = target_account_id.trim().to_string();
+    uuid::Uuid::parse_str(&target_account_id).map_err(|_| "无效的目标反重力账号标识")?;
+
+    let source = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store
+            .get(&source_thread_id)
+            .cloned()
+            .ok_or("源终端会话不存在")?
+    };
+    if !is_agy_terminal_thread(&source) {
+        return Err("仅支持从 Antigravity 终端会话发起换号接力".into());
+    }
+    if !Path::new(&source.cwd).is_dir() {
+        return Err(format!("原会话工作目录不存在：{}", source.cwd));
+    }
+    let source_account_id = source
+        .terminal_config
+        .as_ref()
+        .and_then(|cfg| cfg.agy_account_id.clone());
+    if source_account_id.as_deref() == Some(target_account_id.as_str()) {
+        return Err("目标账号与当前会话账号相同，请选择其他账号".into());
+    }
+
+    let mut new_thread = crate::threads::Thread::new(
+        source.cwd.clone(),
+        crate::threads::AgentKind::Lyra,
+        None,
+        None,
+        None,
+        false,
+    );
+    new_thread.terminal_thread = true;
+    new_thread.title = handoff_thread_title(&source.title);
+    new_thread.title_locked = true;
+    new_thread.terminal_config = Some(build_handoff_terminal_config(
+        source.terminal_config.as_ref(),
+        target_account_id.clone(),
+    ));
+    new_thread.worktree = source.worktree.clone().or_else(|| {
+        let worktrees = state.worktrees.lock().ok()?;
+        worktrees
+            .worktrees
+            .iter()
+            .find(|w| w.path == source.cwd)
+            .map(|wt| crate::threads::Worktree {
+                repo: wt.repo.clone(),
+                path: wt.path.clone(),
+                branch: wt.branch.clone(),
+            })
+    });
+
+    let antigravity = state.antigravity.clone();
+    let config_dir = state.config_dir.clone();
+    let new_thread_id = new_thread.id.clone();
+    let extra_note_clone = extra_note.clone();
+    let target_for_prepare = target_account_id.clone();
+    let (handoff_path, turn_count, artifact_count) = tauri::async_runtime::spawn_blocking(move || {
+        // 先验证并准备目标账号的独立目录与凭据，确保新会话可直接启动。
+        antigravity.prepare_terminal_account_home(&target_for_prepare)?;
+
+        let turns = agy_turns_for_thread_ref(&config_dir, &source);
+        let artifacts = match agy_history_path(&config_dir, &source) {
+            Ok(Some((cli_dir, cid))) => collect_agy_brain_artifacts(&cli_dir, &cid),
+            _ => Vec::new(),
+        };
+        let git_status = read_git_status_summary(Path::new(&source.cwd));
+        let markdown = render_agy_handoff_markdown(
+            &source.title,
+            &source.cwd,
+            &turns,
+            &artifacts,
+            git_status.as_deref(),
+            extra_note_clone.as_deref(),
+            &config_dir,
+            source_account_id.as_deref(),
+        );
+        let path = write_handoff_markdown_file(&config_dir, &new_thread_id, &markdown)?;
+        Ok::<_, String>((path, turns.len(), artifacts.len()))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let prompt = build_agy_handoff_prompt(&handoff_path, extra_note.as_deref(), turn_count > 0);
+    let project_dir = new_thread
+        .worktree
+        .as_ref()
+        .map(|wt| wt.repo.clone())
+        .unwrap_or_else(|| new_thread.cwd.clone());
+    {
+        let mut store = state.store.lock().map_err(|e| e.to_string())?;
+        store.threads.push(new_thread.clone());
+        store.save();
+    }
+    if !project_dir.contains(crate::SCRATCH_MARK) {
+        state.projects.lock().unwrap().touch(&project_dir);
+        state.relay.publish_folders();
+    }
+    let _ = app.emit(crate::acp::EV_THREADS, serde_json::json!({}));
+
+    Ok(AgyTerminalHandoffResult {
+        thread: new_thread,
+        handoff_path: handoff_path.to_string_lossy().into_owned(),
+        prompt,
+        turn_count,
+        artifact_count,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5830,5 +6407,122 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         let t2_turns = cache.turns_for_thread(root.path(), &t2);
         let t2_hit = crate::threads::search_cli_thread(&t2, &t2_turns, "仅 history", 5).unwrap();
         assert_eq!(t2_hit.hits[0].item_id, crate::threads::cli_turn_user_item_id(1));
+    }
+
+    #[test]
+    fn agy_handoff_markdown_sanitizes_profile_and_secrets_and_collects_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let src_acc = uuid::Uuid::new_v4().to_string();
+        let dst_acc = uuid::Uuid::new_v4().to_string();
+        let cid = uuid::Uuid::new_v4().to_string();
+        let home = terminal_account_home(root.path(), &src_acc).unwrap();
+        let cli_dir = terminal_cli_dir(&home);
+        let brain_dir = cli_dir.join("brain").join(&cid);
+        std::fs::create_dir_all(brain_dir.join(".system_generated")).unwrap();
+        std::fs::write(brain_dir.join("implementation_plan.md"), "# 计划\n完成换号接力").unwrap();
+        std::fs::write(brain_dir.join("implementation_plan.md.resolved.0"), "old backup").unwrap();
+        std::fs::write(brain_dir.join(".hidden.md"), "hidden").unwrap();
+        std::fs::write(brain_dir.join("notes.txt"), "not markdown").unwrap();
+
+        let artifacts = collect_agy_brain_artifacts(&cli_dir, &cid);
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].0, "implementation_plan.md");
+
+        let leaked_path = home.join(".gemini").join("antigravity-cli").join("brain");
+        let turns = vec![
+            AgyTurn {
+                index: 1,
+                prompt: format!(
+                    "读取 {} 并处理 Authorization: Bearer ya29.secret_token_value_123456",
+                    leaked_path.display()
+                ),
+                images: Vec::new(),
+                prompt_timestamp: 1000,
+                response: Some("已完成第一步分析".into()),
+                response_timestamp: Some(2000),
+                model: None,
+                responses: vec![AgyTurnResponse {
+                    step_index: 2,
+                    text: "已完成第一步分析".into(),
+                    timestamp: Some(2000),
+                    model: None,
+                }],
+                asks: vec![AgyAskBlock {
+                    id: "ask-1".into(),
+                    step_index: 1,
+                    preamble: None,
+                    questions: vec![AgyAskQuestion {
+                        question: "选哪种方案？".into(),
+                        options: vec!["方案1".into(), "方案2".into()],
+                        is_multi_select: false,
+                        answers: vec!["方案2".into()],
+                        skipped: false,
+                    }],
+                    status: AgyAskStatus::Answered,
+                    raw_answer: None,
+                    timestamp: Some(1500),
+                }],
+                background_tasks: Vec::new(),
+            },
+            AgyTurn {
+                index: 2,
+                prompt: "继续写单测".into(),
+                images: Vec::new(),
+                prompt_timestamp: 3000,
+                response: None,
+                response_timestamp: None,
+                model: None,
+                responses: Vec::new(),
+                asks: Vec::new(),
+                background_tasks: Vec::new(),
+            },
+        ];
+
+        let md = render_agy_handoff_markdown(
+            "修复登录流程",
+            "D:/repo",
+            &turns,
+            &artifacts,
+            Some("## main\n M src/auth.rs"),
+            Some("优先补齐回归测试"),
+            root.path(),
+            Some(&src_acc),
+        );
+        assert!(md.contains("优先补齐回归测试"));
+        assert!(md.contains("M src/auth.rs"));
+        assert!(md.contains("implementation_plan.md"));
+        assert!(md.contains("问：选哪种方案？ -> 答：方案2"));
+        assert!(md.contains("上一账号在本轮尚未完成回复或已中断"));
+        assert!(!md.contains(&src_acc), "source account id must be redacted");
+        assert!(!md.contains("ya29.secret_token_value_123456"), "oauth token must be redacted");
+        assert!(md.contains("<previous-account-profile>"));
+
+        let written = write_handoff_markdown_file(root.path(), "thread-new", &md).unwrap();
+        assert!(written.is_file());
+        let prompt = build_agy_handoff_prompt(&written, Some("优先\t补测试\n并验证"), true);
+        assert!(!prompt.trim_start().starts_with('/'));
+        assert!(!prompt.contains('\t'));
+        assert!(prompt.contains("补充要求：优先 补测试 并验证"));
+
+        assert_eq!(handoff_thread_title("修复登录"), "修复登录 · 接力");
+        assert_eq!(handoff_thread_title("修复登录 · 接力"), "修复登录 · 接力");
+        assert_eq!(handoff_thread_title("   "), "Antigravity · 接力");
+
+        let src_cfg = crate::threads::TerminalSessionConfig {
+            mode: crate::settings::TerminalMenuMode::Antigravity,
+            bypass_permissions: false,
+            model: "gemini-3".into(),
+            agy_account_id: Some(src_acc),
+            unlock_region: true,
+            init_command: String::new(),
+            shell: String::new(),
+            args: Vec::new(),
+        };
+        let next_cfg = build_handoff_terminal_config(Some(&src_cfg), dst_acc.clone());
+        assert_eq!(next_cfg.mode, crate::settings::TerminalMenuMode::Antigravity);
+        assert!(!next_cfg.bypass_permissions);
+        assert_eq!(next_cfg.model, "gemini-3");
+        assert!(next_cfg.unlock_region);
+        assert_eq!(next_cfg.agy_account_id.as_deref(), Some(dst_acc.as_str()));
     }
 }

@@ -5516,6 +5516,7 @@ pub fn run() {
             workspace_terminal::get_agy_terminal_turns,
             workspace_terminal::get_terminal_cli_phase,
             workspace_terminal::save_terminal_attachments,
+            workspace_terminal::handoff_agy_terminal_thread,
             browser::chrome_browser_ui,
             browser::chrome_dependency_status,
             browser::headless_browser_view,

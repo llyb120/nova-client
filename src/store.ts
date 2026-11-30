@@ -1529,6 +1529,73 @@ export function isPendingThreadId(id: string | null | undefined): boolean {
   return !!id && id.startsWith(PENDING_THREAD_PREFIX);
 }
 
+export async function handoffAgyTerminalThread(
+  sourceThreadId: string,
+  targetAccountId: string,
+  extraNote?: string,
+): Promise<string> {
+  const result = await api.handoffAgyTerminalThread(
+    sourceThreadId,
+    targetAccountId,
+    extraNote?.trim() || null,
+  );
+  const t = result.thread;
+  const isAgyMode = t.terminalConfig?.mode === "antigravity";
+  if (result.prompt) {
+    saveSessionDraft(terminalDraftKey(t.id), result.prompt, [], isAgyMode);
+  }
+  rememberThreadSnapshot(t);
+  const meta: ThreadMeta = {
+    id: t.id,
+    title: t.title,
+    cwd: t.cwd,
+    agentKind: t.agentKind,
+    model: t.model ?? null,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    running: false,
+    ephemeral: !!t.ephemeral,
+    starred: !!t.starred,
+    unreadTurns: 0,
+    worktree: t.worktree ?? null,
+    terminalThread: true,
+    terminalConfig: t.terminalConfig ?? null,
+  };
+  flush(() => setState(s => {
+    if (!s.threads.some(item => item.id === t.id)) {
+      s.threads.unshift(meta);
+    }
+    Object.assign(s, {
+      expanded: {},
+      view: "home",
+      currentId: t.id,
+      items: [],
+      plan: null,
+      proposedPlan: null,
+      cwd: t.cwd,
+      title: t.title,
+      agentKind: t.agentKind,
+      model: "",
+      mode: "",
+      reasoningEffort: "",
+      roamingPeer: null,
+      loadingThread: false,
+      liveUsage: null,
+    });
+    s.running[t.id] = false;
+  }));
+  const targetAcc = state.antigravityAccounts?.accounts.find((acc) => acc.id === targetAccountId);
+  const accName = targetAcc?.label?.trim() || targetAcc?.email?.trim() || "新账号";
+  const detail = result.turnCount > 0
+    ? `已带入 ${result.turnCount} 轮对话${result.artifactCount > 0 ? `与 ${result.artifactCount} 份文档` : ""}`
+    : "已生成当前工作区交接文档";
+  showToast(`已新建 ${accName} 接力会话（${detail}）`);
+  reportActivity(true);
+  void refreshThreads();
+  void refreshProjects();
+  return t.id;
+}
+
 /**
  * 任务链运行态：active 包含运行中或有待发提示词的整条父子链；
  * rootCount 只统计运行中的任务链，不把队列等待计入。

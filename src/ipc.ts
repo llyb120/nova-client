@@ -3,6 +3,7 @@ import type { ExclusiveChatIdentity } from "./components/ExclusiveChatMark";
 import type {
   Achievement,
   AgentKind,
+  AgyTerminalHandoffResult,
   AgyTurn,
   AgyUserPrompt,
   AntigravityAccountsExportResult,
@@ -229,6 +230,16 @@ export const api = {
     invoke<ModelOptions>("get_devin_terminal_models", { refresh }),
   saveTerminalAttachments: (attachments: PromptImage[]) =>
     invoke<string[]>("save_terminal_attachments", { attachments }),
+  handoffAgyTerminalThread: (
+    sourceThreadId: string,
+    targetAccountId: string,
+    extraNote?: string | null,
+  ) =>
+    invoke<AgyTerminalHandoffResult>("handoff_agy_terminal_thread", {
+      sourceThreadId,
+      targetAccountId,
+      extraNote: extraNote ?? null,
+    }),
   deleteThread: (threadId: string) => invoke<void>("delete_thread", { threadId }),
   deleteThreads: (threadIds: string[]) => invoke<number>("delete_threads", { threadIds }),
   deleteProjectThreads: (threadIds: string[]) =>
