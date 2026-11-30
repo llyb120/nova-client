@@ -455,6 +455,10 @@ fn resolve_shell_and_args(
 pub struct TerminalCreateResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub init_command: Option<String>,
+    /// 该会话启用了 TUI altscreen（如反重力 CLI 的 `altScreenMode: "always"`）。
+    /// Windows ConPTY 会吞掉 `\x1b[?1049h` 与 `\x1b[?1000h`，前端据此禁用冗余 scrollback 并在无原生鼠标追踪时桥接滚轮。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alt_screen: bool,
 }
 
 const AGY_LOG_ENV_VAR: &str = "NOVA_AGY_LOG_FILE";
@@ -3930,6 +3934,7 @@ pub async fn terminal_create(
         .await
         .map_err(|e| e.to_string())??;
 
+        let alt_screen = effective_settings.is_some();
         if let Some(tid) = thread_id {
             let bind_conversation = allow_resume.unwrap_or(false) || !has_saved_agy_id;
             if let Ok(session) = manager.get(&id) {
@@ -3956,7 +3961,10 @@ pub async fn terminal_create(
                 let _ = std::fs::remove_file(sp);
             }
         }
-        return Ok(TerminalCreateResult { init_command: None });
+        return Ok(TerminalCreateResult {
+            init_command: None,
+            alt_screen,
+        });
     }
 
     let devin_cli_root = devin_cli_dir();
@@ -4009,7 +4017,10 @@ pub async fn terminal_create(
                 );
             }
         }
-        return Ok(TerminalCreateResult { init_command: None });
+        return Ok(TerminalCreateResult {
+            init_command: None,
+            alt_screen: false,
+        });
     }
 
     let agy_env_ref = shell_env_ref(&shell, AGY_LOG_ENV_VAR);
@@ -4112,6 +4123,7 @@ pub async fn terminal_create(
     .await
     .map_err(|e| e.to_string())??;
 
+    let alt_screen = agy_settings_path.is_some();
     if let (Some(tid), Some(log_path)) = (thread_id.as_ref(), agy_log_path) {
         let bind_conversation = allow_resume.unwrap_or(false) || !has_saved_agy_id;
         if let Ok(session) = manager.get(&id) {
@@ -4149,6 +4161,7 @@ pub async fn terminal_create(
     }
     Ok(TerminalCreateResult {
         init_command: effective_init,
+        alt_screen,
     })
 }
 #[tauri::command]

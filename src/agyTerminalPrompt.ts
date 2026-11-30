@@ -451,3 +451,42 @@ export function parseCliTurnItemId(
   if (offset === 0) return { turnIndex, kind: "user" };
   return { turnIndex, kind: "response", responseIndex: offset - 1 };
 }
+
+/**
+ * Windows ConPTY（尤其是 Windows 10 inbox conhost）会吞掉 `\x1b[?1049h` 与 `\x1b[?1000h` 鼠标追踪，
+ * 导致 altscreen 下的 agy 无法收到原生 SGR 滚轮事件。此时将滚轮累计换算为 agy 的半页翻页快捷键
+ * `Shift+Up` (`\x1b[1;2A`) / `Shift+Down` (`\x1b[1;2B`)。
+ */
+export const ALT_SCREEN_WHEEL_STEP_PX = 80;
+export const ALT_SCREEN_WHEEL_IDLE_MS = 250;
+export const ALT_SCREEN_WHEEL_MAX_BURST = 3;
+export const ALT_SCREEN_SCROLL_UP_BYTES = new Uint8Array([0x1b, 0x5b, 0x31, 0x3b, 0x32, 0x41]);
+export const ALT_SCREEN_SCROLL_DOWN_BYTES = new Uint8Array([0x1b, 0x5b, 0x31, 0x3b, 0x32, 0x42]);
+
+export interface AltScreenWheelState {
+  accumPx: number;
+  lastAt: number;
+}
+
+export function consumeAltScreenWheelDelta(
+  state: AltScreenWheelState,
+  event: { deltaY: number; deltaMode?: number; now: number },
+): number {
+  const { deltaY, deltaMode = 0, now } = event;
+  if (!Number.isFinite(deltaY) || deltaY === 0) return 0;
+  const deltaPx = deltaMode === 1 ? deltaY * 32 : deltaMode === 2 ? deltaY * 320 : deltaY;
+  if (now - state.lastAt > ALT_SCREEN_WHEEL_IDLE_MS || state.accumPx * deltaPx < 0) {
+    state.accumPx = 0;
+  }
+  state.lastAt = now;
+  state.accumPx += deltaPx;
+  const rawSteps = Math.trunc(state.accumPx / ALT_SCREEN_WHEEL_STEP_PX);
+  if (rawSteps === 0) return 0;
+  const clamped = Math.max(-ALT_SCREEN_WHEEL_MAX_BURST, Math.min(ALT_SCREEN_WHEEL_MAX_BURST, rawSteps));
+  if (clamped !== rawSteps) {
+    state.accumPx = 0;
+  } else {
+    state.accumPx -= clamped * ALT_SCREEN_WHEEL_STEP_PX;
+  }
+  return clamped;
+}

@@ -1122,6 +1122,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
               threadId={props.threadId}
               cwd={cwd()}
               initCommand={initCommand()}
+              altScreen={isAgySession()}
               autoFocus={!showWorldline()}
               statusSummary={isAgyMode() ? agyStatusSummary() : isDevinMode() ? devinStatusSummary() : undefined}
               agentStateLabel={agentState()?.label}

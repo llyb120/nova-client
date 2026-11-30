@@ -318,6 +318,54 @@ async function assertAgyWorldlineLayout() {
   await page.evaluate(()=>window.termTest.revealSearch({threadId:'agy-layout',itemId:100002,query:'第二段结论'}));
   await page.waitForFunction(()=>document.querySelector('[data-item-id="100002"]')?.classList.contains('transcript-search-hit'));
   assert.equal(await userHit.evaluate(el=>el.classList.contains('transcript-search-hit')),false,'moving to another hit should clear the previous hit outline');
+
+  // Alt-screen AGY terminal disables xterm scrollback/native scrollbar and bridges wheel to Shift+Up/Down when ConPTY strips mouse tracking.
+  const altState = await page.evaluate(async () => {
+    const id = window.termTest.id();
+    const tab = window.termTest.tab(id);
+    const lines = Array.from({ length: 120 }, (_, i) => `AltScreen redraw line ${i + 1}`).join('\r\n');
+    window.termTest.send(id, { type: 'data', data: Array.from(new TextEncoder().encode(lines)) });
+    await new Promise(resolve => tab.terminal.write('', resolve));
+    const host = document.querySelector('.workspace-terminal-instance');
+    const viewport = host?.querySelector('.xterm-viewport');
+    return {
+      hasClass: !!host?.classList.contains('alt-screen'),
+      scrollback: tab.terminal.options.scrollback,
+      baseY: tab.terminal.buffer.active.baseY,
+      overflowY: viewport ? getComputedStyle(viewport).overflowY : '',
+      mouseTrackingMode: tab.terminal.modes.mouseTrackingMode,
+    };
+  });
+  assert.equal(altState.hasClass, true, 'AGY altscreen terminal should carry .alt-screen class');
+  assert.equal(altState.scrollback, 0, 'AGY altscreen terminal must disable normal-buffer scrollback');
+  assert.equal(altState.baseY, 0, 'ConPTY redraws must not leak scrollback rows in altscreen mode');
+  assert.equal(altState.overflowY, 'hidden', 'native xterm scrollbar must stay hidden in altscreen mode');
+  assert.equal(altState.mouseTrackingMode, 'none');
+
+  const writesBeforeWheel = await page.evaluate(() => window.termTest.writes.length);
+  const termBox = await terminal.boundingBox();
+  await page.mouse.move(termBox.x + termBox.width / 2, termBox.y + termBox.height / 2);
+  await page.mouse.wheel(0, -100);
+  await page.mouse.wheel(0, 100);
+  await page.waitForFunction((n) => window.termTest.writes.length >= n + 2, writesBeforeWheel);
+  const wheelWrites = await page.evaluate((n) => window.termTest.writes.slice(n).map((w) => w.data), writesBeforeWheel);
+  assert.deepEqual(wheelWrites.slice(0, 2), [
+    [0x1b, 0x5b, 0x31, 0x3b, 0x32, 0x41],
+    [0x1b, 0x5b, 0x31, 0x3b, 0x32, 0x42],
+  ], 'wheel without native mouse tracking should bridge to Shift+Up / Shift+Down');
+
+  // Once native SGR mouse tracking is enabled by a modern PTY, wheel bridge must yield to xterm.js native SGR wheel.
+  const writesBeforeNativeMouse = await page.evaluate(async () => {
+    const id = window.termTest.id();
+    const tab = window.termTest.tab(id);
+    window.termTest.send(id, { type: 'data', data: Array.from(new TextEncoder().encode('\x1b[?1000h\x1b[?1006h')) });
+    await new Promise(resolve => tab.terminal.write('', resolve));
+    return window.termTest.writes.length;
+  });
+  await page.mouse.wheel(0, -100);
+  await page.waitForFunction((n) => window.termTest.writes.length > n, writesBeforeNativeMouse);
+  const nativeWheel = await page.evaluate((n) => window.termTest.writes.slice(n).map((w) => new TextDecoder().decode(new Uint8Array(w.data))), writesBeforeNativeMouse);
+  assert.ok(nativeWheel.every((s) => !s.includes('\x1b[1;2A')), 'native mouse tracking must not duplicate Shift+Up fallback');
 }
 try {
   await writeFile(`${name}.html`,`<div id="root"></div><script type="module" src="/${name}.tsx"></script>`);

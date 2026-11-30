@@ -37,6 +37,7 @@ export default function WorkspaceTerminal(props: {
   threadId?: string;
   cwd: string;
   initCommand?: string;
+  altScreen?: boolean;
   autoFocus?: boolean;
   statusSummary?: string;
   agentStateLabel?: string;
@@ -62,6 +63,7 @@ export default function WorkspaceTerminal(props: {
   const tabOptions = () => ({
     initCommand: props.initCommand,
     fontSize: props.fontSize,
+    altScreen: props.altScreen,
   });
   const add = (allowResume = false) => {
     if (group.tabs().length > 0) return;
@@ -82,6 +84,11 @@ export default function WorkspaceTerminal(props: {
   };
   createEffect(() => props.fontSize, size => {
     if (typeof size === "number" && Number.isFinite(size)) untrack(() => setTerminalGroupFontSize(group, size));
+  });
+  createEffect(() => !!props.altScreen, enabled => {
+    if (enabled) untrack(() => {
+      for (const tab of group.tabs()) if (!tab.disposed && !tab.altScreen) tab.setAltScreen(true);
+    });
   });
   const initSummary = () => {
     if (props.statusSummary) return props.statusSummary;

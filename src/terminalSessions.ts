@@ -4,15 +4,19 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { createSignal, untrack } from "solid-js";
 import {
+  ALT_SCREEN_SCROLL_DOWN_BYTES,
+  ALT_SCREEN_SCROLL_UP_BYTES,
   buildAgyAskKeySteps,
   buildAgyAskSkipSteps,
   classifyTerminalOutboundBytes,
   computeTerminalWriteGuardDelayMs,
+  consumeAltScreenWheelDelta,
   encodeSoftMultilineTerminalChunks,
   findActivePendingAgyAsk,
   TERMINAL_CONTROL_REPLY_GUARD_MS,
   TERMINAL_ESC_GUARD_MS,
   type AgyAskSubmissionItem,
+  type AltScreenWheelState,
   type TerminalKeyStep,
 } from "./agyTerminalPrompt";
 import { api } from "./ipc";
@@ -35,7 +39,7 @@ export const terminalApi = {
     initCommand?: string | null,
     allowResume?: boolean,
   ) =>
-    invoke<{ initCommand?: string } | void>("terminal_create", {
+    invoke<{ initCommand?: string; altScreen?: boolean } | void>("terminal_create", {
       id,
       threadId,
       cwd,
@@ -66,6 +70,7 @@ export type CreateTerminalTabOptions = {
   initCommand?: string;
   fontSize?: number;
   allowResume?: boolean;
+  altScreen?: boolean;
 };
 
 const clampFontSize = (n?: number) =>
@@ -185,7 +190,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     rescaleOverlappingGlyphs: true,
     drawBoldTextInBrightColors: false,
     macOptionIsMeta: true,
-    scrollback: 5000,
+    scrollback: options?.altScreen ? 0 : 5000,
     screenReaderMode: false,
     minimumContrastRatio: TERMINAL_MIN_CONTRAST[themeMode],
     // Apply before open(): neither the initial frame nor retained tabs inherit stale theme colors.
@@ -204,6 +209,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     initCommand: normalizedInit,
     effectiveInitCommand: normalizedInit,
     allowResume: !!options?.allowResume,
+    altScreen: !!options?.altScreen,
     initSent: false,
     initTimer: undefined as ReturnType<typeof setTimeout> | undefined,
     opened: false, disposed: false, ready: undefined as Promise<void> | undefined,
@@ -290,6 +296,17 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       }, 0);
     },
     sendBytes: (_data: Uint8Array) => {},
+    setAltScreen(enabled: boolean) {
+      if (tab.disposed) return;
+      tab.altScreen = enabled;
+      tab.host.classList.toggle("alt-screen", enabled);
+      const targetScrollback = enabled ? 0 : 5000;
+      if (terminal.options.scrollback !== targetScrollback) {
+        terminal.options.scrollback = targetScrollback;
+        if (enabled) terminal.scrollToBottom();
+      }
+      if (tab.opened) fitTerminal(tab);
+    },
     scheduleInitCommand(delayMs: number) {
       if (!tab.effectiveInitCommand || tab.initSent || tab.disposed) return;
       if (tab.initTimer !== undefined) clearTimeout(tab.initTimer);
@@ -316,6 +333,9 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       if (tab.disposed || terminal.options.disableStdin) return;
       if (created && typeof created.initCommand === "string") {
         tab.effectiveInitCommand = normalizeInitCommand(created.initCommand);
+      }
+      if (created?.altScreen && !tab.altScreen) {
+        tab.setAltScreen(true);
       }
       ptySize = { cols, rows };
       setStatus("running");
@@ -346,7 +366,9 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     });
     return resizePromise;
   }
-  tab.host.className = "workspace-terminal-instance";
+  tab.host.className = tab.altScreen
+    ? "workspace-terminal-instance alt-screen"
+    : "workspace-terminal-instance";
   const send = (data: Uint8Array) => {
     if (tab.disposed || status() === "exited" || status() === "error") return;
     if (tab.queuedInput + data.length > 1024 * 1024) {
@@ -563,8 +585,39 @@ export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus 
     if (autoFocus && !document.hidden && !tab.disposed) tab.terminal.focus();
   });
   const scheduleFit = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(fit); };
+  const wheelState: AltScreenWheelState = { accumPx: 0, lastAt: 0 };
+  const onAltScreenWheel = (event: WheelEvent) => {
+    if (
+      !tab.altScreen ||
+      tab.disposed ||
+      tab.status() !== "running" ||
+      tab.terminal.options.disableStdin ||
+      tab.terminal.modes.mouseTrackingMode !== "none" ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      Math.abs(event.deltaY) === 0 ||
+      Math.abs(event.deltaY) < Math.abs(event.deltaX)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const steps = consumeAltScreenWheelDelta(wheelState, {
+      deltaY: event.deltaY,
+      deltaMode: event.deltaMode,
+      now: Date.now(),
+    });
+    if (steps === 0) return;
+    const seq = steps < 0 ? ALT_SCREEN_SCROLL_UP_BYTES : ALT_SCREEN_SCROLL_DOWN_BYTES;
+    const count = Math.abs(steps);
+    for (let i = 0; i < count; i += 1) {
+      tab.sendBytes(seq);
+    }
+  };
   const observer = new ResizeObserver(scheduleFit);
   observer.observe(tab.host);
+  tab.host.addEventListener("wheel", onAltScreenWheel, { passive: false, capture: true });
   parent.addEventListener("scroll", resetHorizontalScroll);
   tab.host.addEventListener("scroll", resetHorizontalScroll);
   document.addEventListener("visibilitychange", scheduleFit);
@@ -582,6 +635,7 @@ export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus 
     detached = true;
     cancelAnimationFrame(frame);
     observer.disconnect();
+    tab.host.removeEventListener("wheel", onAltScreenWheel, { capture: true });
     parent.removeEventListener("scroll", resetHorizontalScroll);
     tab.host.removeEventListener("scroll", resetHorizontalScroll);
     document.removeEventListener("visibilitychange", scheduleFit);

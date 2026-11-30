@@ -485,3 +485,36 @@ test("CLI turn search item IDs encode and decode user prompts and segmented resp
   assert.equal(parseCliTurnItemId(42), null);
   assert.equal(parseCliTurnItemId(-1), null);
 });
+
+test("consumeAltScreenWheelDelta accumulates trackpad deltas, resets on reversal/idle, and caps bursts", () => {
+  const {
+    ALT_SCREEN_SCROLL_UP_BYTES,
+    ALT_SCREEN_SCROLL_DOWN_BYTES,
+    classifyTerminalOutboundBytes,
+    consumeAltScreenWheelDelta,
+  } = loadModule(new Map());
+
+  assert.deepEqual([...ALT_SCREEN_SCROLL_UP_BYTES], [0x1b, 0x5b, 0x31, 0x3b, 0x32, 0x41]);
+  assert.deepEqual([...ALT_SCREEN_SCROLL_DOWN_BYTES], [0x1b, 0x5b, 0x31, 0x3b, 0x32, 0x42]);
+  assert.equal(classifyTerminalOutboundBytes(ALT_SCREEN_SCROLL_UP_BYTES), "controlKey");
+  assert.equal(classifyTerminalOutboundBytes(ALT_SCREEN_SCROLL_DOWN_BYTES), "controlKey");
+
+  const state = { accumPx: 0, lastAt: 0 };
+  // Sub-threshold trackpad events accumulate across ticks.
+  assert.equal(consumeAltScreenWheelDelta(state, { deltaY: -45, now: 1000 }), 0);
+  assert.equal(consumeAltScreenWheelDelta(state, { deltaY: -45, now: 1050 }), -1);
+  assert.equal(state.accumPx, -10);
+
+  // Direction reversal discards prior remainder.
+  assert.equal(consumeAltScreenWheelDelta(state, { deltaY: 90, now: 1100 }), 1);
+  assert.equal(state.accumPx, 10);
+
+  // Idle gap resets stale remainder.
+  assert.equal(consumeAltScreenWheelDelta(state, { deltaY: 75, now: 2000 }), 0);
+  assert.equal(state.accumPx, 75);
+
+  // Line mode and burst clamping.
+  assert.equal(consumeAltScreenWheelDelta(state, { deltaY: 3, deltaMode: 1, now: 2050 }), 2);
+  assert.equal(consumeAltScreenWheelDelta(state, { deltaY: -9999, now: 2100 }), -3);
+  assert.equal(state.accumPx, 0);
+});
