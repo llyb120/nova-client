@@ -6,7 +6,7 @@ use regex::Regex;
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
 };
@@ -1191,6 +1191,44 @@ fn read_agy_user_prompts(history_path: &Path, conv_id: &str) -> Vec<AgyUserPromp
     prompts
 }
 
+fn read_agy_user_prompts_by_conversation(
+    history_path: &Path,
+) -> HashMap<String, Vec<AgyUserPrompt>> {
+    let Ok(file) = std::fs::File::open(history_path) else {
+        return HashMap::new();
+    };
+    let mut by_conv: HashMap<String, Vec<AgyUserPrompt>> = HashMap::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(cid) = val["conversationId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if val["type"].as_str() == Some("slash_command") {
+            continue;
+        }
+        let Some(display) = val["display"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if display.starts_with('/') {
+            continue;
+        }
+        let timestamp = val["timestamp"].as_i64().unwrap_or(0);
+        let list = by_conv.entry(cid.to_ascii_lowercase()).or_default();
+        list.push(AgyUserPrompt {
+            index: list.len() + 1,
+            text: display.to_string(),
+            timestamp,
+        });
+    }
+    by_conv
+}
+
 fn parse_rfc3339_ms(raw: Option<&str>) -> i64 {
     raw.and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
         .map(|dt| dt.timestamp_millis())
@@ -1628,12 +1666,22 @@ fn reconcile_agy_turns_with_live_task_count(turns: &mut [AgyTurn], live_task_cou
 }
 
 fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
-    let Ok(text) = std::fs::read_to_string(transcript_path) else {
+    read_agy_transcript_turns_inner(transcript_path, true)
+}
+
+fn read_agy_transcript_turns_inner(transcript_path: &Path, include_aux: bool) -> Vec<AgyTurn> {
+    let Ok(file) = std::fs::File::open(transcript_path) else {
         return Vec::new();
     };
     let mut turns: Vec<AgyTurn> = Vec::new();
-    for (line_idx, line) in text.lines().enumerate() {
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+    for (line_idx, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
+        if !include_aux
+            && !line.contains("\"USER_INPUT\"")
+            && !line.contains("\"PLANNER_RESPONSE\"")
+        {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         let step_type = val["type"].as_str().unwrap_or("");
@@ -1644,17 +1692,19 @@ fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
             if prompt.trim().is_empty() && images.is_empty() {
                 continue;
             }
-            if let Some(prev) = turns.last_mut() {
-                for ask in &mut prev.asks {
-                    if ask.status == AgyAskStatus::Pending {
-                        ask.status = AgyAskStatus::Cancelled;
+            if include_aux {
+                if let Some(prev) = turns.last_mut() {
+                    for ask in &mut prev.asks {
+                        if ask.status == AgyAskStatus::Pending {
+                            ask.status = AgyAskStatus::Cancelled;
+                        }
                     }
                 }
             }
             turns.push(AgyTurn {
                 index: turns.len() + 1,
                 prompt,
-                images,
+                images: if include_aux { images } else { Vec::new() },
                 prompt_timestamp: parse_rfc3339_ms(val["created_at"].as_str()),
                 response: None,
                 response_timestamp: None,
@@ -1666,6 +1716,9 @@ fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
             continue;
         }
         if step_type == "SYSTEM_MESSAGE" {
+            if !include_aux {
+                continue;
+            }
             let raw_content = val["content"].as_str().unwrap_or("");
             for (task_id, status) in parse_agy_background_task_settlements(step_type, raw_content) {
                 settle_agy_background_task(&mut turns, &task_id, status);
@@ -1674,59 +1727,63 @@ fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
         }
         if step_type == "PLANNER_RESPONSE" && source == "MODEL" {
             let step_index = val["step_index"].as_u64().unwrap_or(line_idx as u64);
-            if let Some(last) = turns.last_mut() {
-                for ask in &mut last.asks {
-                    if ask.step_index < step_index && ask.status == AgyAskStatus::Pending {
-                        ask.status = AgyAskStatus::Answered;
+            if include_aux {
+                if let Some(last) = turns.last_mut() {
+                    for ask in &mut last.asks {
+                        if ask.step_index < step_index && ask.status == AgyAskStatus::Pending {
+                            ask.status = AgyAskStatus::Answered;
+                        }
                     }
                 }
             }
             let tool_calls = val["tool_calls"].as_array();
             let has_tool_calls = tool_calls.is_some_and(|arr| !arr.is_empty());
-            if let (Some(calls), Some(last)) = (tool_calls, turns.last_mut()) {
-                let ask_calls: Vec<(usize, Vec<AgyAskQuestion>)> = calls
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(call_idx, tc)| {
-                        let name = tc["name"].as_str()?;
-                        if !is_ask_question_tool_name(name) {
-                            return None;
-                        }
-                        let questions = parse_ask_question_tool_call(tc)?;
-                        Some((call_idx, questions))
-                    })
-                    .collect();
-                if !ask_calls.is_empty() {
-                    let preamble = val["content"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let ts = parse_rfc3339_ms(val["created_at"].as_str());
-                    let timestamp = (ts > 0).then_some(ts);
-                    let multi_call = ask_calls.len() > 1;
-                    for (call_idx, questions) in ask_calls {
-                        let id = if multi_call {
-                            format!("{step_index}:{call_idx}")
-                        } else {
-                            step_index.to_string()
-                        };
-                        if let Some(existing) = last.asks.iter_mut().find(|a| a.id == id) {
-                            if existing.status == AgyAskStatus::Pending {
-                                existing.preamble = preamble.clone();
-                                existing.questions = questions;
-                                existing.timestamp = timestamp;
+            if include_aux {
+                if let (Some(calls), Some(last)) = (tool_calls, turns.last_mut()) {
+                    let ask_calls: Vec<(usize, Vec<AgyAskQuestion>)> = calls
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(call_idx, tc)| {
+                            let name = tc["name"].as_str()?;
+                            if !is_ask_question_tool_name(name) {
+                                return None;
                             }
-                        } else {
-                            last.asks.push(AgyAskBlock {
-                                id,
-                                step_index,
-                                preamble: preamble.clone(),
-                                questions,
-                                status: AgyAskStatus::Pending,
-                                raw_answer: None,
-                                timestamp,
-                            });
+                            let questions = parse_ask_question_tool_call(tc)?;
+                            Some((call_idx, questions))
+                        })
+                        .collect();
+                    if !ask_calls.is_empty() {
+                        let preamble = val["content"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let ts = parse_rfc3339_ms(val["created_at"].as_str());
+                        let timestamp = (ts > 0).then_some(ts);
+                        let multi_call = ask_calls.len() > 1;
+                        for (call_idx, questions) in ask_calls {
+                            let id = if multi_call {
+                                format!("{step_index}:{call_idx}")
+                            } else {
+                                step_index.to_string()
+                            };
+                            if let Some(existing) = last.asks.iter_mut().find(|a| a.id == id) {
+                                if existing.status == AgyAskStatus::Pending {
+                                    existing.preamble = preamble.clone();
+                                    existing.questions = questions;
+                                    existing.timestamp = timestamp;
+                                }
+                            } else {
+                                last.asks.push(AgyAskBlock {
+                                    id,
+                                    step_index,
+                                    preamble: preamble.clone(),
+                                    questions,
+                                    status: AgyAskStatus::Pending,
+                                    raw_answer: None,
+                                    timestamp,
+                                });
+                            }
                         }
                     }
                 }
@@ -1764,6 +1821,9 @@ fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
                 last.response_timestamp = resp_ts;
                 last.model = model;
             }
+            continue;
+        }
+        if !include_aux {
             continue;
         }
         if step_type == "ASK_QUESTION" {
@@ -1885,9 +1945,10 @@ fn normalize_prompt_for_dedup(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn read_agy_turns(cli_dir: &Path, conv_id: &str) -> Vec<AgyTurn> {
-    let mut turns = read_agy_transcript_turns(&agy_transcript_path(cli_dir, conv_id));
-    let history = read_agy_user_prompts(&cli_dir.join("history.jsonl"), conv_id);
+fn merge_agy_transcript_and_history(
+    mut turns: Vec<AgyTurn>,
+    history: Vec<AgyUserPrompt>,
+) -> Vec<AgyTurn> {
     if turns.is_empty() {
         return history
             .into_iter()
@@ -1942,6 +2003,12 @@ fn read_agy_turns(cli_dir: &Path, conv_id: &str) -> Vec<AgyTurn> {
         });
     }
     turns
+}
+
+fn read_agy_turns(cli_dir: &Path, conv_id: &str) -> Vec<AgyTurn> {
+    let turns = read_agy_transcript_turns(&agy_transcript_path(cli_dir, conv_id));
+    let history = read_agy_user_prompts(&cli_dir.join("history.jsonl"), conv_id);
+    merge_agy_transcript_and_history(turns, history)
 }
 
 fn apply_agy_thread_update(
@@ -4289,6 +4356,52 @@ pub(crate) fn agy_turns_for_thread_ref(
     }
 }
 
+/// 单次会话搜索内复用的 CLI 轮次读取缓存（按账号目录仅解析一次 history.jsonl，避免重复磁盘扫描）。
+#[derive(Default)]
+pub(crate) struct CliTurnsSearchCache {
+    agy_history: HashMap<PathBuf, HashMap<String, Vec<AgyUserPrompt>>>,
+    devin_dir: Option<Option<PathBuf>>,
+}
+
+impl CliTurnsSearchCache {
+    pub(crate) fn turns_for_thread(
+        &mut self,
+        config_dir: &Path,
+        thread: &crate::threads::Thread,
+    ) -> Vec<AgyTurn> {
+        match terminal_cli_kind(thread) {
+            Some(TerminalCliKind::Antigravity) => match agy_history_path(config_dir, thread) {
+                Ok(Some((dir, cid))) => {
+                    let turns = read_agy_transcript_turns_inner(
+                        &agy_transcript_path(&dir, &cid),
+                        false,
+                    );
+                    let by_conv = self.agy_history.entry(dir.clone()).or_insert_with(|| {
+                        read_agy_user_prompts_by_conversation(&dir.join("history.jsonl"))
+                    });
+                    let history = by_conv
+                        .get(&cid.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_default();
+                    merge_agy_transcript_and_history(turns, history)
+                }
+                _ => Vec::new(),
+            },
+            Some(TerminalCliKind::Devin) => {
+                let Some(sid) = thread.devin_session_id.as_deref() else {
+                    return Vec::new();
+                };
+                let dir = self.devin_dir.get_or_insert_with(devin_cli_dir);
+                let Some(dir) = dir.as_deref() else {
+                    return Vec::new();
+                };
+                read_devin_turns(dir, sid)
+            }
+            None => Vec::new(),
+        }
+    }
+}
+
 pub(crate) fn agy_turns_for_thread(state: &AppState, thread_id: &str) -> Vec<AgyTurn> {
     let snapshot = {
         let Ok(store) = state.store.lock() else {
@@ -5620,5 +5733,102 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         assert_eq!(turns[0].asks.len(), 1);
         assert_eq!(turns[0].asks[0].status, AgyAskStatus::Answered);
         assert_eq!(turns[0].asks[0].questions[0].answers, vec!["Rust 后端"]);
+    }
+
+    #[test]
+    fn cli_turns_search_cache_matches_full_reader_and_skips_aux() {
+        let root = tempfile::tempdir().unwrap();
+        let account_id = uuid::Uuid::new_v4().to_string();
+        let cli_dir = terminal_cli_dir(&terminal_account_home(root.path(), &account_id).unwrap());
+        let cid1 = uuid::Uuid::new_v4().to_string();
+        let cid2 = uuid::Uuid::new_v4().to_string();
+
+        let logs_dir = cli_dir
+            .join("brain")
+            .join(&cid1)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("transcript_full.jsonl"),
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-26T06:00:00Z\",\"content\":\"<USER_REQUEST>\\n排查 webhook 签名失败\\n</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-26T06:00:01Z\",\"thinking\":\"secret-thinking-token\",\"content\":\"正在读取\",\"tool_calls\":[{\"name\":\"read_file\"}]}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"created_at\":\"2026-11-26T06:00:02Z\",\"content\":\"secret-tool-output-token\"}\n",
+                "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-26T06:00:03Z\",\"model\":\"gemini-4\",\"content\":\"定位到 webhook 时间戳容差问题\"}\n",
+                "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-26T06:00:06Z\",\"model\":\"gemini-4\",\"content\":\"已修复签名校验逻辑\"}\n"
+            ),
+        )
+        .unwrap();
+        let pending_ts = parse_rfc3339_ms(Some("2026-11-26T06:05:00Z"));
+        std::fs::write(
+            cli_dir.join("history.jsonl"),
+            format!(
+                concat!(
+                    "{{\"display\":\"排查 webhook 签名失败\",\"timestamp\":{t0},\"conversationId\":\"{cid1}\"}}\n",
+                    "{{\"display\":\"再补一个单测\",\"timestamp\":{t1},\"conversationId\":\"{cid1}\"}}\n",
+                    "{{\"display\":\"第二条仅 history 会话的提问\",\"timestamp\":{t1},\"conversationId\":\"{cid2}\"}}\n"
+                ),
+                t0 = parse_rfc3339_ms(Some("2026-11-26T06:00:00Z")),
+                t1 = pending_ts,
+                cid1 = cid1,
+                cid2 = cid2,
+            ),
+        )
+        .unwrap();
+
+        let make_agy_thread = |cid: String| {
+            let mut t = crate::threads::Thread::new(
+                ".".into(),
+                crate::threads::AgentKind::Lyra,
+                None,
+                None,
+                None,
+                false,
+            );
+            t.terminal_thread = true;
+            t.terminal_config = Some(crate::threads::TerminalSessionConfig {
+                mode: crate::settings::TerminalMenuMode::Antigravity,
+                agy_account_id: Some(account_id.clone()),
+                ..Default::default()
+            });
+            t.agy_conversation_id = Some(cid);
+            t
+        };
+
+        let t1 = make_agy_thread(cid1);
+        let t2 = make_agy_thread(cid2);
+
+        let full_turns = agy_turns_for_thread_ref(root.path(), &t1);
+        let mut cache = CliTurnsSearchCache::default();
+        let cached_turns = cache.turns_for_thread(root.path(), &t1);
+
+        assert_eq!(cached_turns.len(), full_turns.len());
+        for (a, b) in cached_turns.iter().zip(full_turns.iter()) {
+            assert_eq!(a.index, b.index);
+            assert_eq!(a.prompt, b.prompt);
+            assert_eq!(a.prompt_timestamp, b.prompt_timestamp);
+            assert_eq!(a.response, b.response);
+            assert_eq!(a.responses, b.responses);
+        }
+
+        let webhook_hit = crate::threads::search_cli_thread(&t1, &cached_turns, "webhook", 5).unwrap();
+        assert_eq!(webhook_hit.total, 2);
+        assert_eq!(
+            webhook_hit.hits.iter().map(|h| h.item_id).collect::<Vec<_>>(),
+            vec![
+                crate::threads::cli_turn_user_item_id(1),
+                crate::threads::cli_turn_response_item_id(1, 0),
+            ]
+        );
+        let pending_hit = crate::threads::search_cli_thread(&t1, &cached_turns, "单测", 5).unwrap();
+        assert_eq!(pending_hit.hits[0].item_id, crate::threads::cli_turn_user_item_id(2));
+        assert!(crate::threads::search_cli_thread(&t1, &cached_turns, "secret-thinking-token", 5).is_none());
+        assert!(crate::threads::search_cli_thread(&t1, &cached_turns, "secret-tool-output-token", 5).is_none());
+
+        // Second conversation under the same account reuses cached history.jsonl.
+        let t2_turns = cache.turns_for_thread(root.path(), &t2);
+        let t2_hit = crate::threads::search_cli_thread(&t2, &t2_turns, "仅 history", 5).unwrap();
+        assert_eq!(t2_hit.hits[0].item_id, crate::threads::cli_turn_user_item_id(1));
     }
 }

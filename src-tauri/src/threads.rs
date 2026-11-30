@@ -1077,8 +1077,27 @@ pub struct ThreadSearch {
     pub total: usize,
 }
 
-/// 会话搜索：只匹配标题、用户输入和助手正文（含中间分段结论），不含思考与工具。
-pub fn search_thread(thread: &Thread, query: &str, max_hits: usize) -> Option<ThreadSearch> {
+/// CLI 终端会话（如反重力 CLI、Devin CLI）搜索命中 item_id 编码步长：
+/// 用户输入为 `turn_index * CLI_TURN_ITEM_STRIDE`，第 `r_idx` 段回复为 `+ 1 + r_idx`。
+pub const CLI_TURN_ITEM_STRIDE: u64 = 100_000;
+
+pub fn cli_turn_user_item_id(turn_index: usize) -> u64 {
+    (turn_index as u64).saturating_mul(CLI_TURN_ITEM_STRIDE)
+}
+
+pub fn cli_turn_response_item_id(turn_index: usize, response_index: usize) -> u64 {
+    cli_turn_user_item_id(turn_index)
+        .saturating_add(1)
+        .saturating_add((response_index as u64).min(CLI_TURN_ITEM_STRIDE - 2))
+}
+
+pub fn search_thread_entries<'a>(
+    thread_id: &str,
+    title: &str,
+    entries: impl IntoIterator<Item = (u64, &'a str)>,
+    query: &str,
+    max_hits: usize,
+) -> Option<ThreadSearch> {
     // 逐字符折叠大小写，保证与原文字符一一对应，便于截取摘要。
     let fold = |s: &str| -> Vec<char> {
         s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
@@ -1101,18 +1120,58 @@ pub fn search_thread(thread: &Thread, query: &str, max_hits: usize) -> Option<Th
             if end < chars.len() { "…" } else { "" }
         ))
     };
-    let title_hit = find(&thread.title).is_some();
+    let title_hit = find(title).is_some();
     let mut hits = Vec::new();
     let mut total = 0;
-    for item in &thread.items {
-        let (Item::User { id, text, .. } | Item::Assistant { id, text, .. }) = item else { continue };
+    for (item_id, text) in entries {
         let Some(snippet) = find(text) else { continue };
         total += 1;
         if hits.len() < max_hits {
-            hits.push(SearchHit { item_id: *id, snippet });
+            hits.push(SearchHit { item_id, snippet });
         }
     }
-    (title_hit || total > 0).then(|| ThreadSearch { thread_id: thread.id.clone(), title_hit, hits, total })
+    (title_hit || total > 0).then(|| ThreadSearch {
+        thread_id: thread_id.to_string(),
+        title_hit,
+        hits,
+        total,
+    })
+}
+
+/// 会话搜索：只匹配标题、用户输入和助手正文（含中间分段结论），不含思考与工具。
+pub fn search_thread(thread: &Thread, query: &str, max_hits: usize) -> Option<ThreadSearch> {
+    let entries = thread.items.iter().filter_map(|item| match item {
+        Item::User { id, text, .. } | Item::Assistant { id, text, .. } => Some((*id, text.as_str())),
+        _ => None,
+    });
+    search_thread_entries(&thread.id, &thread.title, entries, query, max_hits)
+}
+
+/// CLI 终端会话搜索（反重力 CLI / Devin CLI 等）：匹配标题、用户输入和助手分段/最终结论。
+pub fn search_cli_thread(
+    thread: &Thread,
+    turns: &[crate::workspace_terminal::AgyTurn],
+    query: &str,
+    max_hits: usize,
+) -> Option<ThreadSearch> {
+    let mut entries: Vec<(u64, &str)> = Vec::new();
+    for turn in turns {
+        if !turn.prompt.is_empty() {
+            entries.push((cli_turn_user_item_id(turn.index), turn.prompt.as_str()));
+        }
+        if !turn.responses.is_empty() {
+            for (r_idx, resp) in turn.responses.iter().enumerate() {
+                if !resp.text.is_empty() {
+                    entries.push((cli_turn_response_item_id(turn.index, r_idx), resp.text.as_str()));
+                }
+            }
+        } else if let Some(resp) = turn.response.as_deref() {
+            if !resp.is_empty() {
+                entries.push((cli_turn_response_item_id(turn.index, 0), resp));
+            }
+        }
+    }
+    search_thread_entries(&thread.id, &thread.title, entries, query, max_hits)
 }
 
 #[test]
@@ -1131,6 +1190,81 @@ fn search_snippet_skips_thoughts_and_tools() {
     assert_eq!(search_thread(&thread, "nginx", 1).map(|r| (r.total, r.hits.len())), Some((2, 1)));
     assert!(snippets("secret").is_none());
     assert!(snippets("  ").is_none());
+}
+
+#[test]
+fn search_cli_thread_matches_title_prompts_and_segmented_responses() {
+    use crate::workspace_terminal::{AgyTurn, AgyTurnResponse};
+
+    let mut thread = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+    thread.terminal_thread = true;
+    thread.title = "Antigravity CLI 排查".into();
+    let turns = vec![
+        AgyTurn {
+            index: 1,
+            prompt: "帮我检查 Redis 连接池超时".into(),
+            images: Vec::new(),
+            prompt_timestamp: 100,
+            response: Some("最终结论：Redis 超时已修复".into()),
+            response_timestamp: Some(120),
+            model: Some("gemini-4".into()),
+            responses: vec![
+                AgyTurnResponse {
+                    step_index: 3,
+                    text: "中间结论：连接池上限太小".into(),
+                    timestamp: Some(110),
+                    model: Some("gemini-4".into()),
+                },
+                AgyTurnResponse {
+                    step_index: 6,
+                    text: "最终结论：Redis 超时已修复".into(),
+                    timestamp: Some(120),
+                    model: Some("gemini-4".into()),
+                },
+            ],
+            asks: Vec::new(),
+            background_tasks: Vec::new(),
+        },
+        AgyTurn {
+            index: 2,
+            prompt: "顺便看下日志".into(),
+            images: Vec::new(),
+            prompt_timestamp: 200,
+            response: Some("fallback response: redis ok".into()),
+            response_timestamp: Some(210),
+            model: None,
+            responses: Vec::new(),
+            asks: Vec::new(),
+            background_tasks: Vec::new(),
+        },
+    ];
+
+    let title_only = search_cli_thread(&thread, &turns, "antigravity", 5).unwrap();
+    assert!(title_only.title_hit);
+    assert_eq!(title_only.total, 0);
+    assert!(title_only.hits.is_empty());
+
+    let redis = search_cli_thread(&thread, &turns, "REDIS", 5).unwrap();
+    assert!(!redis.title_hit);
+    assert_eq!(redis.total, 3);
+    assert_eq!(
+        redis.hits.iter().map(|h| h.item_id).collect::<Vec<_>>(),
+        vec![
+            cli_turn_user_item_id(1),
+            cli_turn_response_item_id(1, 1),
+            cli_turn_response_item_id(2, 0),
+        ]
+    );
+
+    let mid = search_cli_thread(&thread, &turns, "连接池上限", 5).unwrap();
+    assert_eq!(mid.total, 1);
+    assert_eq!(mid.hits[0].item_id, cli_turn_response_item_id(1, 0));
+
+    let capped = search_cli_thread(&thread, &turns, "redis", 2).unwrap();
+    assert_eq!(capped.total, 3);
+    assert_eq!(capped.hits.len(), 2);
+
+    assert!(search_cli_thread(&thread, &turns, "  ", 5).is_none());
 }
 
 #[derive(Serialize, Clone, Debug)]

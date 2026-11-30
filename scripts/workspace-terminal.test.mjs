@@ -305,6 +305,19 @@ async function assertAgyWorldlineLayout() {
   await page.evaluate(()=>window.termTest.toggle());
   await worldline.waitFor();
   assert.equal(await input.inputValue(),'保留这个草稿');
+
+  // Search reveal on a collapsed worldline should reopen it, unfold long prompts, and highlight the target item.
+  await worldline.getByRole('button',{name:'收起世界线分屏'}).click();
+  await worldline.waitFor({state:'hidden'});
+  await page.evaluate(()=>window.termTest.revealSearch({threadId:'agy-layout',itemId:100000,query:'搜索关键字'}));
+  await worldline.waitFor();
+  const userHit=worldline.locator('[data-item-id="100000"]');
+  await page.waitForFunction(()=>document.querySelector('[data-item-id="100000"]')?.classList.contains('transcript-search-hit'));
+  assert.equal(await userHit.locator('.terminal-agy-user-text').evaluate(el=>el.classList.contains('folded')),false,'revealing a folded CLI prompt should expand it');
+
+  await page.evaluate(()=>window.termTest.revealSearch({threadId:'agy-layout',itemId:100002,query:'第二段结论'}));
+  await page.waitForFunction(()=>document.querySelector('[data-item-id="100002"]')?.classList.contains('transcript-search-hit'));
+  assert.equal(await userHit.evaluate(el=>el.classList.contains('transcript-search-hit')),false,'moving to another hit should clear the previous hit outline');
 }
 try {
   await writeFile(`${name}.html`,`<div id="root"></div><script type="module" src="/${name}.tsx"></script>`);
@@ -316,7 +329,7 @@ import WorkspaceTerminal from './src/components/WorkspaceTerminal';
 import TerminalSessionView from './src/components/TerminalSessionView';
 import { getTerminalGroup, terminalApi, closeTerminalTab, sendTerminalCancel, sendTerminalInput } from './src/terminalSessions';
 import { api } from './src/ipc';
-import { setState } from './src/store';
+import { setSearchReveal, setState } from './src/store';
 import './src/app.css';
 const created=[],closed=[],writes=[],resized=[],acknowledged=[];
 const channels=new Map(),pending=new Map();
@@ -336,7 +349,17 @@ terminalApi.resize=async(id,cols,rows)=>{
 };
 terminalApi.ack=async(id,bytes)=>{acknowledged.push({id,bytes});};
 terminalApi.close=async id=>{closed.push(id);};
-api.getAgyTerminalTurns=async()=>[];
+api.getAgyTerminalTurns=async(tid)=>tid==='agy-layout'?[{
+  index:1,
+  prompt:'第一行\\n第二行\\n第三行\\n第四行\\n第五行\\n第六行\\n第七行包含 搜索关键字 用于校验展开与高亮',
+  promptTimestamp:1700000000000,
+  response:'第二段结论：定位完成',
+  responseTimestamp:1700000005000,
+  responses:[
+    {stepIndex:1,text:'第一段播报：正在排查',timestamp:1700000002000},
+    {stepIndex:2,text:'第二段结论：定位完成',timestamp:1700000005000},
+  ],
+}]:[];
 flush(() => setState(s => {
   Object.assign(s, {currentId:'a',cwd:'/project/a',theme:'ink-light',items:[]});
   s.threads.push({id:'agy-layout',title:'Antigravity',cwd:'/project/agy-layout',agentKind:'lyra',
@@ -358,6 +381,7 @@ window.termTest={created,closed,writes,resized,acknowledged,
  toggle:()=>setOpen(v=>!v),
  setFontSize,
  setInitCommand,
+ revealSearch:hit=>{setSearchReveal(hit);},
  rewriteInit:cmd=>{rewrittenInit=cmd;},
  defer:()=>{deferred=true;},fail:()=>{fail=true;},resolve:id=>{pending.get(id)();pending.delete(id);},
  paste:text=>active().terminal.paste(text),

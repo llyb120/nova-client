@@ -951,15 +951,56 @@ fn price_session(state: State<'_, AppState>, model: String, parts: Vec<usage::Pr
 /// 按更新时间倒序返回命中会话及每个会话的前几条命中摘要；异步命令避免在主线程扫描全部历史。
 #[tauri::command]
 async fn search_threads(state: State<'_, AppState>, query: String) -> Result<Vec<threads::ThreadSearch>, String> {
-    let store = state.store.lock().unwrap();
-    let mut hits: Vec<&threads::Thread> = store.threads.iter()
-        .filter(|t| !t.experience_thread && !t.employee_thread)
-        .collect();
-    hits.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(hits.into_iter()
-        .filter_map(|t| threads::search_thread(t, &query, 5))
-        .take(50)
-        .collect())
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    enum Candidate {
+        Hit(threads::ThreadSearch),
+        Cli(threads::Thread),
+    }
+    let config_dir = state.config_dir.clone();
+    let candidates: Vec<Candidate> = {
+        let store = state.store.lock().unwrap();
+        let mut threads_sorted: Vec<&threads::Thread> = store.threads.iter()
+            .filter(|t| !t.experience_thread && !t.employee_thread)
+            .collect();
+        threads_sorted.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let mut out = Vec::new();
+        let mut ready_hits = 0usize;
+        for t in threads_sorted {
+            if workspace_terminal::is_cli_terminal_thread(t) {
+                out.push(Candidate::Cli(t.clone()));
+            } else if let Some(hit) = threads::search_thread(t, &query, 5) {
+                out.push(Candidate::Hit(hit));
+                ready_hits += 1;
+                if ready_hits >= 50 {
+                    break;
+                }
+            }
+        }
+        out
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut cache = workspace_terminal::CliTurnsSearchCache::default();
+        let mut results = Vec::new();
+        for candidate in candidates {
+            if results.len() >= 50 {
+                break;
+            }
+            match candidate {
+                Candidate::Hit(hit) => results.push(hit),
+                Candidate::Cli(thread) => {
+                    let turns = cache.turns_for_thread(&config_dir, &thread);
+                    if let Some(hit) = threads::search_cli_thread(&thread, &turns, &query, 5) {
+                        results.push(hit);
+                    }
+                }
+            }
+        }
+        results
+    })
+    .await
+    .map_err(|e| format!("搜索会话失败: {e}"))
 }
 
 fn thread_metas(state: &AppState) -> Vec<ThreadMeta> {

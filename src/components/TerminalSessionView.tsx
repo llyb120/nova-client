@@ -20,7 +20,7 @@ import {
 } from "../agyTerminalPrompt";
 import { api } from "../ipc";
 import { hasTerminalDraft } from "../promptDraft";
-import { modelChoices, refreshAntigravityQuota, refreshThreads, setState, showToast, state } from "../store";
+import { modelChoices, refreshAntigravityQuota, refreshThreads, searchReveal, setSearchReveal, setState, showToast, state } from "../store";
 import {
   dispatchTerminalQueuedPrompt,
   enqueueTerminalPrompt,
@@ -47,7 +47,12 @@ import {
 } from "../terminalSessions";
 import type { AgyAskBlock, AgyTurn } from "../types";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
-import { isRunningAgyPhase, TerminalAgyConversation, type AgyAgentPhase } from "./TerminalAgyConversation";
+import {
+  isRunningAgyPhase,
+  TerminalAgyConversation,
+  type AgyAgentPhase,
+  type TerminalAgyConversationHandle,
+} from "./TerminalAgyConversation";
 import { TerminalComposer } from "./TerminalComposer";
 import { TitleBarPortal } from "./TitleBar";
 import { TypewriterText } from "./TypewriterText";
@@ -125,6 +130,13 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const [draggingSplit, setDraggingSplit] = createSignal(false);
   const [dragPreviewRatio, setDragPreviewRatio] = createSignal<number | null>(null);
   const [agyTurns, setAgyTurns] = createSignal<AgyTurn[]>([]);
+  const [turnsLoadedThreadId, setTurnsLoadedThreadId] = createSignal<string | null>(null);
+  let convRef: TerminalAgyConversationHandle | null = null;
+  const [convEpoch, setConvEpoch] = createSignal(0);
+  const bindConvHandle = (handle: TerminalAgyConversationHandle | null) => {
+    convRef = handle;
+    if (handle) setConvEpoch((n) => n + 1);
+  };
   const [optimisticByThread, setOptimisticByThread] = createSignal<Record<string, OptimisticAgyTurn[]>>({});
   const [worldlineHintTurn, setWorldlineHintTurn] = createSignal(0);
   const [submittingAskKey, setSubmittingAskKey] = createSignal<string | null>(null);
@@ -292,19 +304,53 @@ export default function TerminalSessionView(props: { threadId: string }) {
     ([tid, , cli]) => {
       if (!cli) {
         setAgyTurns([]);
+        setTurnsLoadedThreadId(null);
         return;
       }
+      setTurnsLoadedThreadId((prev) => (prev === tid ? prev : null));
       const seq = ++turnRequestSeq;
       void api.getAgyTerminalTurns(tid)
         .then((turns) => {
           if (seq !== turnRequestSeq || props.threadId !== tid) return;
           setAgyTurns(turns);
+          setTurnsLoadedThreadId(tid);
           pruneOptimisticForThread(tid, turns);
         })
         .catch(() => {
           if (seq !== turnRequestSeq || props.threadId !== tid) return;
           setAgyTurns([]);
+          setTurnsLoadedThreadId(tid);
         });
+    },
+  );
+
+  // 会话搜索点击命中：自动展开世界线分屏，待目标 CLI 会话轮次加载完成后滚动并高亮命中内容。
+  createEffect(
+    () => {
+      const hit = searchReveal();
+      if (!hit || hit.threadId !== props.threadId || !isCliSession()) return null;
+      return {
+        hit,
+        open: splitOpen(),
+        epoch: convEpoch(),
+        loaded: turnsLoadedThreadId() === props.threadId,
+      };
+    },
+    (target) => {
+      if (!target) return;
+      if (!target.open) {
+        setSplitOpen(true);
+        return;
+      }
+      const handle = convRef;
+      if (!handle || !target.loaded) return;
+      setSearchReveal(null);
+      const { hit } = target;
+      queueMicrotask(() => {
+        if (props.threadId === hit.threadId && handle === convRef) {
+          handle.revealMatch(hit.itemId, hit.query);
+        }
+      });
     },
   );
 
@@ -406,6 +452,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
           lastSentPrompt = null;
         }
         setAgyTurns(nextTurns);
+        setTurnsLoadedThreadId(tid);
         pruneOptimisticForThread(tid, nextTurns);
       },
     )
@@ -1014,6 +1061,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   onFocusTerminal={handleFocusTerminal}
                   onStop={handleStop}
                   onCollapse={() => setSplitOpen(false)}
+                  onHandle={bindConvHandle}
                 />
               </Show>
               <div class={["terminal-composer-dock", { "is-agy": isCliSession() }]}>

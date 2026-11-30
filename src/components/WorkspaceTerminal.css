@@ -176,6 +176,15 @@
   scrollbar-width: thin;
   scrollbar-color: var(--scroll) transparent;
 }
+.terminal-agy-feed ::highlight(transcript-search) {
+  color: inherit;
+  background: color-mix(in srgb, var(--yellow) 50%, transparent);
+}
+.terminal-agy-feed .transcript-search-hit {
+  outline: 1px solid color-mix(in srgb, var(--yellow) 45%, transparent);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
 .terminal-agy-empty {
   margin: auto;
   max-width: 340px;

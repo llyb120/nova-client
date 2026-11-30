@@ -1,14 +1,24 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { message } from "@tauri-apps/plugin-dialog";
-import { createEffect, createSignal, For, onCleanup, Show, untrack } from "solid-js";
-import type { AgyAskSubmissionItem } from "../agyTerminalPrompt";
+import { createEffect, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import {
+  cliTurnResponseItemId,
+  cliTurnUserItemId,
+  parseCliTurnItemId,
+  type AgyAskSubmissionItem,
+} from "../agyTerminalPrompt";
 import { api } from "../ipc";
 import type { AgyAskBlock, AgyTurn } from "../types";
+import type { MarkdownRevealDetail } from "./LongMarkdown";
 import { Markdown } from "./Markdown";
 import { TerminalAgyAskCard } from "./TerminalAgyAskCard";
 import { IconCheck, IconChevron, IconCopy, IconStopwatch } from "./icons";
 
 export type AgyAgentPhase = "idle" | "working" | "tool_use" | "reviewing" | "error";
+
+export interface TerminalAgyConversationHandle {
+  revealMatch(itemId: number, query: string): void;
+}
 
 export function isRunningAgyPhase(phase: AgyAgentPhase | null): boolean {
   return phase === "working" || phase === "tool_use" || phase === "reviewing";
@@ -74,6 +84,7 @@ export function TerminalAgyConversation(props: {
   onFocusTerminal?: () => void;
   onStop?: () => void;
   onCollapse: () => void;
+  onHandle?: (handle: TerminalAgyConversationHandle | null) => void;
 }) {
   const cliLabel = () => props.cliLabel ?? "反重力 CLI";
   const [stickToBottom, setStickToBottom] = createSignal(true);
@@ -81,9 +92,105 @@ export function TerminalAgyConversation(props: {
   const [copiedKey, setCopiedKey] = createSignal<string | null>(null);
   let feedRef: HTMLDivElement | undefined;
   let copyTimer: number | undefined;
+  let revealFrame = 0;
+  let searchPinned = false;
+  let expectedScrollTop: number | undefined;
+
+  type HighlightRegistry = { set(name: string, value: unknown): void; delete(name: string): void };
+  const highlightRegistry = () => (CSS as typeof CSS & { highlights?: HighlightRegistry }).highlights;
+
+  const releaseSearchPins = () => {
+    if (!searchPinned || !feedRef) return;
+    searchPinned = false;
+    for (const virtual of feedRef.querySelectorAll<HTMLElement>("[data-markdown-virtual]")) {
+      virtual.dispatchEvent(new CustomEvent("markdown-reveal", { detail: { query: "" } }));
+    }
+  };
+
+  const clearSearchHighlight = () => {
+    if (revealFrame) {
+      cancelAnimationFrame(revealFrame);
+      revealFrame = 0;
+    }
+    releaseSearchPins();
+    highlightRegistry()?.delete("transcript-search");
+    feedRef?.querySelectorAll(".transcript-search-hit").forEach((el) => el.classList.remove("transcript-search-hit"));
+  };
+
+  const revealMatch = (itemId: number, query: string) => {
+    if (!query) return;
+    clearSearchHighlight();
+    setStickToBottom(false);
+    const parsed = parseCliTurnItemId(itemId);
+    if (parsed?.kind === "user") {
+      setExpandedPrompts((prev) => (prev[parsed.turnIndex] ? prev : { ...prev, [parsed.turnIndex]: true }));
+    }
+    const apply = () => {
+      revealFrame = 0;
+      const feed = feedRef;
+      if (!feed) return;
+      const element = feed.querySelector<HTMLElement>(`[data-item-id="${itemId}"]`);
+      if (!element) return;
+      for (const virtual of element.querySelectorAll<HTMLElement>("[data-markdown-virtual]")) {
+        const detail: MarkdownRevealDetail = { query };
+        virtual.dispatchEvent(new CustomEvent("markdown-reveal", { detail }));
+        searchPinned = true;
+      }
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT, {
+        acceptNode: (node) =>
+          node.parentElement?.closest("button, textarea, .terminal-agy-answer-foot")
+            ? NodeFilter.FILTER_REJECT
+            : NodeFilter.FILTER_ACCEPT,
+      });
+      const ranges: Range[] = [];
+      const nodes: { node: Node; start: number; end: number }[] = [];
+      let node: Node | null;
+      let text = "";
+      while ((node = walker.nextNode())) {
+        const start = text.length;
+        text += node.textContent ?? "";
+        nodes.push({ node, start, end: text.length });
+      }
+      const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+      let nodeIndex = 0;
+      for (const hit of text.matchAll(pattern)) {
+        const pos = hit.index;
+        const length = hit[0].length;
+        while (nodeIndex < nodes.length && nodes[nodeIndex].end <= pos) nodeIndex++;
+        const start = nodes[nodeIndex];
+        let endIndex = nodeIndex;
+        while (endIndex < nodes.length && nodes[endIndex].end < pos + length) endIndex++;
+        const end = nodes[endIndex];
+        if (!start || !end) break;
+        const range = document.createRange();
+        range.setStart(start.node, pos - start.start);
+        range.setEnd(end.node, pos + length - end.start);
+        ranges.push(range);
+      }
+      const registry = highlightRegistry();
+      const ctor = (window as unknown as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight;
+      registry?.delete("transcript-search");
+      if (ctor && ranges.length) registry?.set("transcript-search", new ctor(...ranges));
+      element.classList.add("transcript-search-hit");
+      const rect = ranges[0]?.getBoundingClientRect() ?? element.getBoundingClientRect();
+      const feedRect = feed.getBoundingClientRect();
+      const nextTop = Math.max(0, feed.scrollTop + rect.top - feedRect.top - 32);
+      expectedScrollTop = nextTop;
+      feed.scrollTop = nextTop;
+    };
+    revealFrame = requestAnimationFrame(apply);
+  };
+
+  onSettled(() => {
+    props.onHandle?.({ revealMatch });
+    return () => {
+      props.onHandle?.(null);
+    };
+  });
 
   onCleanup(() => {
     if (copyTimer !== undefined) window.clearTimeout(copyTimer);
+    clearSearchHighlight();
   });
 
   const scrollToBottom = (smooth = false) => {
@@ -99,9 +206,12 @@ export function TerminalAgyConversation(props: {
   createEffect(
     () => props.threadId,
     () => {
+      clearSearchHighlight();
       setExpandedPrompts({});
       setStickToBottom(true);
-      queueMicrotask(() => scrollToBottom(false));
+      queueMicrotask(() => {
+        if (untrack(stickToBottom)) scrollToBottom(false);
+      });
     },
   );
 
@@ -126,7 +236,14 @@ export function TerminalAgyConversation(props: {
 
   const onFeedScroll = () => {
     if (!feedRef) return;
-    const distanceToBottom = feedRef.scrollHeight - feedRef.scrollTop - feedRef.clientHeight;
+    const top = feedRef.scrollTop;
+    if (expectedScrollTop !== undefined && Math.abs(top - expectedScrollTop) <= 2) {
+      expectedScrollTop = undefined;
+      return;
+    }
+    expectedScrollTop = undefined;
+    releaseSearchPins();
+    const distanceToBottom = feedRef.scrollHeight - top - feedRef.clientHeight;
     setStickToBottom(distanceToBottom < 48);
   };
 
@@ -231,7 +348,7 @@ export function TerminalAgyConversation(props: {
                           </Show>
                         </div>
                         <div class="ht-bubble-wrap terminal-agy-bubble-wrap">
-                          <div class="ht-user-bubble terminal-agy-bubble">
+                          <div class="ht-user-bubble terminal-agy-bubble" data-item-id={cliTurnUserItemId(turn.index)}>
                             <Show when={(turn.images?.length ?? 0) > 0}>
                               <div class="ht-bubble-images terminal-agy-images">
                                 <For each={turn.images}>
@@ -360,7 +477,7 @@ export function TerminalAgyConversation(props: {
                             const itemCopyKey = `a:${turn.index}:${item.stepIndex}:${rIdx()}`;
                             const itemCopied = () => copiedKey() === itemCopyKey;
                             return (
-                              <div class="terminal-agy-answer-body">
+                              <div class="terminal-agy-answer-body" data-item-id={cliTurnResponseItemId(turn.index, rIdx())}>
                                 <Markdown text={item.text} markFiles />
                                 <div class="terminal-agy-answer-foot">
                                   <Show when={formatTurnTime(item.timestamp)}>

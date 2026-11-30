@@ -458,3 +458,30 @@ test("deriveAgyBackgroundTasks preserves cross-turn running tasks and reconciles
   assert.equal(fallback[0].running, true);
   assert.equal(fallback[0].shortId, "后台");
 });
+
+test("CLI turn search item IDs encode and decode user prompts and segmented responses without collisions", () => {
+  const {
+    CLI_TURN_ITEM_STRIDE,
+    cliTurnUserItemId,
+    cliTurnResponseItemId,
+    parseCliTurnItemId,
+  } = loadModule(new Map());
+
+  assert.equal(CLI_TURN_ITEM_STRIDE, 100_000);
+  const u1 = cliTurnUserItemId(1);
+  const r10 = cliTurnResponseItemId(1, 0);
+  const r11 = cliTurnResponseItemId(1, 1);
+  const u2 = cliTurnUserItemId(2);
+  assert.equal(u1, 100_000);
+  assert.equal(r10, 100_001);
+  assert.equal(r11, 100_002);
+  assert.equal(u2, 200_000);
+
+  assert.deepEqual(parseCliTurnItemId(u1), { turnIndex: 1, kind: "user" });
+  assert.deepEqual(parseCliTurnItemId(r10), { turnIndex: 1, kind: "response", responseIndex: 0 });
+  assert.deepEqual(parseCliTurnItemId(r11), { turnIndex: 1, kind: "response", responseIndex: 1 });
+  assert.deepEqual(parseCliTurnItemId(u2), { turnIndex: 2, kind: "user" });
+  assert.equal(parseCliTurnItemId(0), null);
+  assert.equal(parseCliTurnItemId(42), null);
+  assert.equal(parseCliTurnItemId(-1), null);
+});

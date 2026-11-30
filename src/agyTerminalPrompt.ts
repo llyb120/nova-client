@@ -426,3 +426,28 @@ export function deriveAgyBackgroundTasks(
       a.id.localeCompare(b.id),
   );
 }
+
+/** 与后端 threads::CLI_TURN_ITEM_STRIDE 保持一致，用于 CLI 终端会话搜索命中定位。 */
+export const CLI_TURN_ITEM_STRIDE = 100_000;
+
+export function cliTurnUserItemId(turnIndex: number): number {
+  return turnIndex * CLI_TURN_ITEM_STRIDE;
+}
+
+export function cliTurnResponseItemId(turnIndex: number, responseIndex: number): number {
+  const safeIdx = Math.min(Math.max(0, Math.floor(responseIndex)), CLI_TURN_ITEM_STRIDE - 2);
+  return turnIndex * CLI_TURN_ITEM_STRIDE + 1 + safeIdx;
+}
+
+export function parseCliTurnItemId(
+  itemId: number,
+):
+  | { turnIndex: number; kind: "user" }
+  | { turnIndex: number; kind: "response"; responseIndex: number }
+  | null {
+  if (!Number.isSafeInteger(itemId) || itemId < CLI_TURN_ITEM_STRIDE) return null;
+  const turnIndex = Math.floor(itemId / CLI_TURN_ITEM_STRIDE);
+  const offset = itemId % CLI_TURN_ITEM_STRIDE;
+  if (offset === 0) return { turnIndex, kind: "user" };
+  return { turnIndex, kind: "response", responseIndex: offset - 1 };
+}

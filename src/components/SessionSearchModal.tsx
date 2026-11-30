@@ -2,10 +2,24 @@ import { createSignal, For, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { api } from "../ipc";
 import { setSearchReveal, state } from "../store";
+import type { ThreadMeta } from "../types";
 import { agentLabel, agentShort } from "../utils";
 import { IconSearch } from "./icons";
 
 type Result = Awaited<ReturnType<typeof api.searchThreads>>[number];
+
+function threadBadge(t: ThreadMeta): { cls: string; label: string; title: string } {
+  if (t.terminalThread) {
+    if (t.terminalConfig?.mode === "antigravity" || !!t.terminalConfig?.agyAccountId || !!t.agyConversationId) {
+      return { cls: "terminal", label: "反重力 CLI", title: "反重力 CLI" };
+    }
+    if (t.terminalConfig?.mode === "devin" || !!t.devinSessionId) {
+      return { cls: "terminal", label: "Devin CLI", title: "Devin CLI" };
+    }
+    return { cls: "terminal", label: "终端", title: "终端会话" };
+  }
+  return { cls: t.agentKind, label: agentShort(t.agentKind), title: agentLabel(t.agentKind) };
+}
 
 /** 把 text 中与 query 相同（忽略大小写）的片段包成 <mark>。 */
 function highlight(text: string, query: string) {
@@ -63,7 +77,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     const q = query().trim();
     props.onClose();
     await props.onOpen(threadId);
-    if (itemId != null) setSearchReveal({ threadId, itemId, query: q });
+    setSearchReveal(itemId != null ? { threadId, itemId, query: q } : null);
   };
 
   return (
@@ -89,18 +103,21 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
           <Show when={!query().trim()}>
             <div class="session-search-section">最近会话</div>
             <For each={recent()}>
-              {(t) => (
-                <button type="button" class="session-search-recent" onClick={() => void open(t.id)}>
-                  <span class={`thread-agent ${t.terminalThread ? "terminal" : t.agentKind}`} title={t.terminalThread ? "终端会话" : agentLabel(t.agentKind)}>
-                    {t.terminalThread ? "终端" : agentShort(t.agentKind)}
-                  </span>
-                  <span class="session-search-recent-main">
-                    <span class="session-search-title-text">{t.title || "未命名会话"}</span>
-                    <span class="session-search-recent-cwd">{t.cwd.split(/[\\/]/).filter(Boolean).pop() ?? t.cwd}</span>
-                  </span>
-                  <span class="session-search-count">{fmtTime(t.updatedAt)}</span>
-                </button>
-              )}
+              {(t) => {
+                const badge = () => threadBadge(t);
+                return (
+                  <button type="button" class="session-search-recent" onClick={() => void open(t.id)}>
+                    <span class={`thread-agent ${badge().cls}`} title={badge().title}>
+                      {badge().label}
+                    </span>
+                    <span class="session-search-recent-main">
+                      <span class="session-search-title-text">{t.title || "未命名会话"}</span>
+                      <span class="session-search-recent-cwd">{t.cwd.split(/[\\/]/).filter(Boolean).pop() ?? t.cwd}</span>
+                    </span>
+                    <span class="session-search-count">{fmtTime(t.updatedAt)}</span>
+                  </button>
+                );
+              }}
             </For>
           </Show>
           <For
@@ -114,11 +131,14 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
                 <div class="session-search-thread">
                   <button type="button" class="session-search-title" onClick={() => void open(r.threadId)}>
                     <Show when={meta()}>
-                      {(m) => (
-                        <span class={`thread-agent ${m().terminalThread ? "terminal" : m().agentKind}`} title={m().terminalThread ? "终端会话" : agentLabel(m().agentKind)}>
-                          {m().terminalThread ? "终端" : agentShort(m().agentKind)}
-                        </span>
-                      )}
+                      {(m) => {
+                        const badge = () => threadBadge(m());
+                        return (
+                          <span class={`thread-agent ${badge().cls}`} title={badge().title}>
+                            {badge().label}
+                          </span>
+                        );
+                      }}
                     </Show>
                     <span class="session-search-title-text">
                       {r.titleHit ? highlight(title(), query().trim()) : title()}
