@@ -1998,6 +1998,7 @@ mod tests {
                 model: Some("gemini-4-neon-high".into()),
                 responses: Vec::new(),
                 asks: Vec::new(),
+                background_tasks: Vec::new(),
             }],
             phase: Some("idle".into()),
             terminal_ready: true,

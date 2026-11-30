@@ -1,11 +1,12 @@
 import { listen } from "@tauri-apps/api/event";
 import { message } from "@tauri-apps/plugin-dialog";
-import { createEffect, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
 import {
   buildAgyAskKeySteps,
   buildAgyAskSkipSteps,
   clampAgySplitRatio,
   DEFAULT_AGY_SPLIT_RATIO,
+  deriveAgyBackgroundTasks,
   detectDroppedFirstChar,
   findActivePendingAgyAsk,
   formatTerminalPromptWithPaths,
@@ -113,6 +114,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const [draft, setDraft] = createSignal("");
   const [starUpdating, setStarUpdating] = createSignal(false);
   const [agyPhase, setAgyPhase] = createSignal<AgyAgentPhase | null>(null);
+  const [agyLiveTaskCount, setAgyLiveTaskCount] = createSignal<number | null>(null);
   const [idleSessionId, setIdleSessionId] = createSignal<string>();
   const [settledIdleSessionId, setSettledIdleSessionId] = createSignal<string>();
   const [terminalInteracted, setTerminalInteracted] = createSignal(false);
@@ -240,6 +242,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
     (tid) => {
       const running = untrack(() => !!state.running[tid]);
       setAgyPhase(running ? "working" : null);
+      setAgyLiveTaskCount(null);
       setCompletedOnce(false);
       syncCliPhaseFromBackend(tid);
     },
@@ -329,13 +332,16 @@ export default function TerminalSessionView(props: { threadId: string }) {
     terminalBody?.addEventListener("pointerdown", cancelAutoSend, true);
     let unlistenState: (() => void) | undefined;
     let unlistenTurns: (() => void) | undefined;
-    void listen<{ threadId: string; sessionId: string; state: AgyAgentPhase }>(
+    void listen<{ threadId: string; sessionId: string; state: AgyAgentPhase; taskCount?: number }>(
       "terminal:agy-state",
       (event) => {
         if (disposed || event.payload.threadId !== props.threadId) return;
         const tid = event.payload.threadId;
         const next = event.payload.state;
         const prev = untrack(agyPhase);
+        if (typeof event.payload.taskCount === "number" && Number.isFinite(event.payload.taskCount)) {
+          setAgyLiveTaskCount(Math.max(0, Math.floor(event.payload.taskCount)));
+        }
         if (isRunningAgyPhase(next)) {
           setCompletedOnce(false);
           clearOptimisticTimers();
@@ -748,6 +754,21 @@ export default function TerminalSessionView(props: { threadId: string }) {
     },
   );
 
+  const agyBackgroundTasks = createMemo(() =>
+    isAgySession()
+      ? deriveAgyBackgroundTasks(agyTurns(), {
+          running: isComposerRunning(),
+          terminalReady: terminalReady(),
+          liveTaskCount: agyLiveTaskCount(),
+        })
+      : [],
+  );
+
+  const handleOpenBackgroundTasks = () => {
+    handleFocusTerminal();
+    void sendPayloadToTerminal("/tasks", true);
+  };
+
   const handleStop = () => {
     const tab = activeTerminalTab();
     if (!tab) return;
@@ -1006,6 +1027,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   waitingAsk={!!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error"}
                   running={isComposerRunning()}
                   supportsSteer={isAgySession() && isActuallyRunning()}
+                  backgroundTasks={agyBackgroundTasks()}
+                  onOpenTasks={isAgySession() ? handleOpenBackgroundTasks : undefined}
                   queuedItems={currentQueuedPrompts()}
                   queueHeld={currentQueueHeld()}
                   dispatchingQueueIds={terminalQueueDispatchingIds()}

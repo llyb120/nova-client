@@ -174,6 +174,7 @@ struct AgySessionState {
     cli_kind: TerminalCliKind,
     phase: AgyAgentPhase,
     started_at: Option<i64>,
+    task_count: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -196,6 +197,18 @@ impl TerminalManager {
             .map(|s| s.phase)
             .reduce(AgyAgentPhase::max_phase)
     }
+    pub fn thread_task_count(&self, thread_id: &str) -> Option<u64> {
+        let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saw_any = false;
+        let mut total = 0u64;
+        for s in states.values().filter(|s| s.thread_id == thread_id) {
+            if let Some(count) = s.task_count {
+                saw_any = true;
+                total = total.saturating_add(count);
+            }
+        }
+        saw_any.then_some(total)
+    }
     pub fn thread_started_at(&self, thread_id: &str) -> Option<i64> {
         let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
         states
@@ -210,13 +223,16 @@ impl TerminalManager {
         thread_id: &str,
         cli_kind: TerminalCliKind,
         phase: AgyAgentPhase,
-    ) -> (bool, bool, bool) {
+        task_count_update: Option<u64>,
+    ) -> (bool, bool, bool, Option<u64>) {
         let mut states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
         let was_running = states
             .values()
             .any(|s| s.thread_id == thread_id && s.phase.is_running());
         let prev = states.get(session_id).cloned();
-        let phase_changed = prev.as_ref().map(|s| s.phase) != Some(phase);
+        let next_task_count = task_count_update.or_else(|| prev.as_ref().and_then(|s| s.task_count));
+        let changed = prev.as_ref().map(|s| s.phase) != Some(phase)
+            || prev.as_ref().and_then(|s| s.task_count) != next_task_count;
         let started_at = if phase.is_running() {
             prev.and_then(|s| s.started_at)
                 .or_else(|| Some(crate::threads::now_ms()))
@@ -230,12 +246,13 @@ impl TerminalManager {
                 cli_kind,
                 phase,
                 started_at,
+                task_count: next_task_count,
             },
         );
         let now_running = states
             .values()
             .any(|s| s.thread_id == thread_id && s.phase.is_running());
-        (was_running, now_running, phase_changed)
+        (was_running, now_running, changed, next_task_count)
     }
     fn remove_session_agy_state(&self, session_id: &str) -> Option<(String, TerminalCliKind, bool, bool)> {
         let mut states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
@@ -249,25 +266,27 @@ impl TerminalManager {
             .any(|s| s.thread_id == prev.thread_id && s.phase.is_running());
         Some((prev.thread_id, prev.cli_kind, was_running, now_running))
     }
-    fn apply_cli_phase(
+    fn apply_cli_phase_with_tasks(
         &self,
         app: &AppHandle,
         session_id: &str,
         thread_id: &str,
         cli_kind: TerminalCliKind,
         phase: AgyAgentPhase,
+        task_count_update: Option<u64>,
     ) {
-        let (was_running, now_running, phase_changed) =
-            self.set_session_agy_phase(session_id, thread_id, cli_kind, phase);
-        if phase_changed {
-            let _ = app.emit(
-                EV_TERMINAL_AGY_STATE,
-                serde_json::json!({
-                    "threadId": thread_id,
-                    "sessionId": session_id,
-                    "state": phase.as_str(),
-                }),
-            );
+        let (was_running, now_running, changed, task_count) =
+            self.set_session_agy_phase(session_id, thread_id, cli_kind, phase, task_count_update);
+        if changed {
+            let mut payload = serde_json::json!({
+                "threadId": thread_id,
+                "sessionId": session_id,
+                "state": phase.as_str(),
+            });
+            if let Some(count) = task_count {
+                payload["taskCount"] = serde_json::json!(count);
+            }
+            let _ = app.emit(EV_TERMINAL_AGY_STATE, payload);
         }
         if was_running != now_running {
             let stop_reason = if now_running {
@@ -280,8 +299,35 @@ impl TerminalManager {
             emit_agy_turn_transition(app, thread_id, cli_kind, now_running, stop_reason);
         }
     }
+    fn apply_cli_phase(
+        &self,
+        app: &AppHandle,
+        session_id: &str,
+        thread_id: &str,
+        cli_kind: TerminalCliKind,
+        phase: AgyAgentPhase,
+    ) {
+        self.apply_cli_phase_with_tasks(app, session_id, thread_id, cli_kind, phase, None);
+    }
     fn apply_agy_phase(&self, app: &AppHandle, session_id: &str, thread_id: &str, phase: AgyAgentPhase) {
         self.apply_cli_phase(app, session_id, thread_id, TerminalCliKind::Antigravity, phase);
+    }
+    fn apply_agy_phase_with_tasks(
+        &self,
+        app: &AppHandle,
+        session_id: &str,
+        thread_id: &str,
+        phase: AgyAgentPhase,
+        task_count: u64,
+    ) {
+        self.apply_cli_phase_with_tasks(
+            app,
+            session_id,
+            thread_id,
+            TerminalCliKind::Antigravity,
+            phase,
+            Some(task_count),
+        );
     }
     fn clear_agy_session(&self, app: &AppHandle, session_id: &str) {
         let Some((thread_id, cli_kind, was_running, now_running)) =
@@ -293,12 +339,14 @@ impl TerminalManager {
             .thread_phase(&thread_id)
             .map(|p| p.as_str())
             .unwrap_or("idle");
+        let fallback_task_count = self.thread_task_count(&thread_id).unwrap_or(0);
         let _ = app.emit(
             EV_TERMINAL_AGY_STATE,
             serde_json::json!({
                 "threadId": &thread_id,
                 "sessionId": session_id,
                 "state": fallback_state,
+                "taskCount": fallback_task_count,
             }),
         );
         if was_running && !now_running {
@@ -475,6 +523,19 @@ pub struct AgyTurnResponse {
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct AgyBackgroundTask {
+    pub id: String,
+    pub short_id: String,
+    pub command: String,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct AgyTurn {
     pub index: usize,
     pub prompt: String,
@@ -491,6 +552,8 @@ pub struct AgyTurn {
     pub responses: Vec<AgyTurnResponse>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<AgyAskBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<AgyBackgroundTask>,
 }
 
 /// Antigravity CLI `title` 状态回调子模式（`nova --agy-state-sink`）：
@@ -639,7 +702,10 @@ fn write_agy_settings_file(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    // 使用 agy 的 full screen (altscreen) 渲染模式，避免内联滚动回写与 Windows ConPTY/xterm.js
+    // 缓冲不同步导致的重复行与行内覆盖错位；鼠标滚轮滚动与框选复制均由 agy altscreen 原生接管。
     let payload = serde_json::json!({
+        "altScreenMode": "always",
         "title": {
             "type": "command",
             "command": agy_title_command_value(),
@@ -1402,6 +1468,165 @@ fn apply_ask_question_step_result(ask: &mut AgyAskBlock, status_str: &str, raw_c
     }
 }
 
+fn is_valid_agy_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains('%')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ':' | '.'))
+}
+
+fn agy_background_task_short_id(id: &str) -> String {
+    let tail = id.rsplit('/').next().unwrap_or(id).trim();
+    if let Some(num) = tail.strip_prefix("task-") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return num.to_string();
+        }
+    }
+    tail.to_string()
+}
+
+fn parse_agy_background_task_start(
+    cleaned: &str,
+    step_status: &str,
+    created_at: Option<i64>,
+) -> Option<AgyBackgroundTask> {
+    const PREFIX: &str = "Tool is running as a background task with task id:";
+    let mut lines = cleaned.lines();
+    let first = lines.next()?.trim();
+    let rest = first.strip_prefix(PREFIX)?.trim();
+    let id = rest.split_whitespace().next()?.trim();
+    if !is_valid_agy_task_id(id) {
+        return None;
+    }
+    let mut command = String::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("Log output:") || trimmed.starts_with("Log output:") {
+            break;
+        }
+        if let Some(desc) = trimmed.strip_prefix("Task Description:") {
+            command = desc.trim().to_string();
+            break;
+        }
+    }
+    let terminal_status = match step_status {
+        "CANCELED" | "CANCELLED" | "CORTEX_STEP_STATUS_CANCELED" | "CORTEX_STEP_STATUS_CANCELLED" => {
+            Some("cancelled")
+        }
+        "ERROR" | "FAILED" | "CORTEX_STEP_STATUS_ERROR" => Some("failed"),
+        _ => None,
+    };
+    Some(AgyBackgroundTask {
+        id: id.to_string(),
+        short_id: agy_background_task_short_id(id),
+        command,
+        running: terminal_status.is_none(),
+        started_at: created_at,
+        status: Some(terminal_status.unwrap_or("running").to_string()),
+    })
+}
+
+fn parse_agy_background_task_settlements(
+    step_type: &str,
+    raw_content: &str,
+) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    if step_type == "SYSTEM_MESSAGE" {
+        let mut cursor = raw_content;
+        while let Some(idx) = cursor.find("Task id \"") {
+            let after = &cursor[idx + "Task id \"".len()..];
+            let Some(end_quote) = after.find('"') else {
+                break;
+            };
+            let id = after[..end_quote].trim();
+            let tail = after[end_quote + 1..].trim_start();
+            if is_valid_agy_task_id(id) {
+                let tail_lower = tail
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if tail_lower.starts_with("was canceled") || tail_lower.starts_with("was cancelled") {
+                    out.push((id.to_string(), "cancelled"));
+                } else if tail_lower.starts_with("failed") {
+                    out.push((id.to_string(), "failed"));
+                } else if tail_lower.starts_with("finished") {
+                    out.push((id.to_string(), "completed"));
+                }
+            }
+            cursor = &after[end_quote + 1..];
+        }
+        return out;
+    }
+    if step_type == "GENERIC" {
+        let cleaned = strip_agy_step_metadata_header(raw_content);
+        let first = cleaned.lines().next().unwrap_or("").trim();
+        if let Some(after_quote) = first.strip_prefix("Task \"") {
+            if let Some(end_quote) = after_quote.find('"') {
+                let id = after_quote[..end_quote].trim();
+                let tail = after_quote[end_quote + 1..].trim().to_ascii_lowercase();
+                if is_valid_agy_task_id(id)
+                    && (tail.starts_with("cancelled")
+                        || tail.starts_with("canceled")
+                        || tail.starts_with("killed"))
+                {
+                    out.push((id.to_string(), "cancelled"));
+                }
+            }
+        } else if let Some(id_rest) = first.strip_prefix("Task:") {
+            let id = id_rest.trim();
+            if is_valid_agy_task_id(id) {
+                for line in cleaned.lines().skip(1).take(4) {
+                    if let Some(status_raw) = line.trim().strip_prefix("Status:") {
+                        let status = status_raw.trim().to_ascii_uppercase();
+                        match status.as_str() {
+                            "COMPLETED" | "DONE" | "FINISHED" | "EXITED" => {
+                                out.push((id.to_string(), "completed"));
+                            }
+                            "CANCELLED" | "CANCELED" | "KILLED" => {
+                                out.push((id.to_string(), "cancelled"));
+                            }
+                            "FAILED" | "ERROR" => {
+                                out.push((id.to_string(), "failed"));
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn settle_agy_background_task(turns: &mut [AgyTurn], task_id: &str, status: &str) {
+    for turn in turns.iter_mut().rev() {
+        if let Some(task) = turn.background_tasks.iter_mut().find(|t| t.id == task_id) {
+            task.running = false;
+            task.status = Some(status.to_string());
+            return;
+        }
+    }
+}
+
+fn reconcile_agy_turns_with_live_task_count(turns: &mut [AgyTurn], live_task_count: Option<u64>) {
+    if live_task_count == Some(0) {
+        for turn in turns.iter_mut() {
+            for task in &mut turn.background_tasks {
+                if task.running {
+                    task.running = false;
+                    if task.status.as_deref() == Some("running") || task.status.is_none() {
+                        task.status = Some("completed".to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
     let Ok(text) = std::fs::read_to_string(transcript_path) else {
         return Vec::new();
@@ -1436,7 +1661,15 @@ fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
                 model: None,
                 responses: Vec::new(),
                 asks: Vec::new(),
+                background_tasks: Vec::new(),
             });
+            continue;
+        }
+        if step_type == "SYSTEM_MESSAGE" {
+            let raw_content = val["content"].as_str().unwrap_or("");
+            for (task_id, status) in parse_agy_background_task_settlements(step_type, raw_content) {
+                settle_agy_background_task(&mut turns, &task_id, status);
+            }
             continue;
         }
         if step_type == "PLANNER_RESPONSE" && source == "MODEL" {
@@ -1561,6 +1794,37 @@ fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
             continue;
         }
         if step_type == "GENERIC" {
+            let status_str = val["status"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            let raw_content = val["content"].as_str().unwrap_or("");
+            let cleaned = strip_agy_step_metadata_header(raw_content);
+            let ts = parse_rfc3339_ms(val["created_at"].as_str());
+            let created_at = (ts > 0).then_some(ts);
+            if let Some(bg_task) = parse_agy_background_task_start(&cleaned, &status_str, created_at) {
+                if let Some(last) = turns.last_mut() {
+                    if let Some(existing) = last.background_tasks.iter_mut().find(|t| t.id == bg_task.id) {
+                        if !bg_task.command.is_empty() {
+                            existing.command = bg_task.command;
+                        }
+                        if existing.started_at.is_none() {
+                            existing.started_at = bg_task.started_at;
+                        }
+                        if !bg_task.running {
+                            existing.running = false;
+                            existing.status = bg_task.status;
+                        }
+                    } else {
+                        last.background_tasks.push(bg_task);
+                    }
+                }
+            } else {
+                for (task_id, status) in parse_agy_background_task_settlements(step_type, raw_content) {
+                    settle_agy_background_task(&mut turns, &task_id, status);
+                }
+            }
             let Some(last) = turns.last_mut() else {
                 continue;
             };
@@ -1573,13 +1837,6 @@ fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
                 continue;
             };
             let ask = &mut last.asks[target_idx];
-            let status_str = val["status"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
-            let raw_content = val["content"].as_str().unwrap_or("");
-            let cleaned = strip_agy_step_metadata_header(raw_content);
             let total_q = ask.questions.len();
             let has_answer_prefix = cleaned
                 .lines()
@@ -1644,6 +1901,7 @@ fn read_agy_turns(cli_dir: &Path, conv_id: &str) -> Vec<AgyTurn> {
                 model: None,
                 responses: Vec::new(),
                 asks: Vec::new(),
+                background_tasks: Vec::new(),
             })
             .collect();
     }
@@ -1680,6 +1938,7 @@ fn read_agy_turns(cli_dir: &Path, conv_id: &str) -> Vec<AgyTurn> {
             model: None,
             responses: Vec::new(),
             asks: Vec::new(),
+            background_tasks: Vec::new(),
         });
     }
     turns
@@ -2159,6 +2418,7 @@ fn read_devin_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
                 model: None,
                 responses: Vec::new(),
                 asks: Vec::new(),
+                background_tasks: Vec::new(),
             });
             continue;
         }
@@ -2667,6 +2927,7 @@ fn spawn_agy_session_watcher(
         let mut prompt_title_applied = false;
         let mut summary_title_applied = false;
         let mut last_state_text: Option<String> = None;
+        let mut last_task_count: Option<u64> = None;
         let mut last_history_stamp: Option<(Option<std::time::SystemTime>, u64)> = None;
         let mut last_transcript_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)> = None;
         let mut last_prompts: Option<Vec<AgyUserPrompt>> = None;
@@ -2674,14 +2935,25 @@ fn spawn_agy_session_watcher(
 
         loop {
             let closing = session.is_closed();
+            let mut task_count_changed = false;
             if let Some(ref sp) = state_path {
                 if let Ok(text) = std::fs::read_to_string(sp) {
                     if closing || last_state_text.as_deref() != Some(text.as_str()) {
                         last_state_text = Some(text.clone());
                         if let Some(snap) = parse_agy_state_snapshot(&text) {
+                            if last_task_count != Some(snap.task_count) {
+                                last_task_count = Some(snap.task_count);
+                                task_count_changed = true;
+                            }
                             if let Some(phase) = snap.phase {
                                 seen_any_phase = true;
-                                manager.apply_agy_phase(&app, &session_id, &thread_id, phase);
+                                manager.apply_agy_phase_with_tasks(
+                                    &app,
+                                    &session_id,
+                                    &thread_id,
+                                    phase,
+                                    snap.task_count,
+                                );
                             }
                             if let Some(quota_obj) = snap.quota.as_ref() {
                                 if let Some(quota_snap) =
@@ -2852,11 +3124,13 @@ fn spawn_agy_session_watcher(
                     .map(|meta| (transcript_path.clone(), meta.modified().ok(), meta.len()));
                 if closing
                     || history_changed
+                    || task_count_changed
                     || last_turns.is_none()
                     || last_transcript_stamp != transcript_stamp
                 {
                     last_transcript_stamp = transcript_stamp;
-                    let turns = read_agy_turns(dir, cid);
+                    let mut turns = read_agy_turns(dir, cid);
+                    reconcile_agy_turns_with_live_task_count(&mut turns, last_task_count);
                     if last_turns.as_ref() != Some(&turns) {
                         let _ = app.emit(
                             EV_TERMINAL_AGY_TURNS,
@@ -3919,9 +4193,12 @@ pub fn get_agy_terminal_prompts(
 #[tauri::command]
 pub fn get_agy_terminal_turns(
     state: State<'_, AppState>,
+    manager: State<'_, TerminalManager>,
     thread_id: String,
 ) -> Result<Vec<AgyTurn>, String> {
-    Ok(agy_turns_for_thread(&state, &thread_id))
+    let mut turns = agy_turns_for_thread(&state, &thread_id);
+    reconcile_agy_turns_with_live_task_count(&mut turns, manager.thread_task_count(&thread_id));
+    Ok(turns)
 }
 
 #[tauri::command]
@@ -4878,6 +5155,113 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
     }
 
     #[test]
+    fn write_agy_settings_file_enables_alt_screen_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.settings.json");
+        write_agy_settings_file(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(val["altScreenMode"], "always");
+        assert_eq!(val["title"]["type"], "command");
+    }
+
+    #[test]
+    fn read_agy_transcript_turns_tracks_background_tasks_and_ignores_stdout_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcript.jsonl");
+        let lines = [
+            serde_json::json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-11-30T08:56:40Z",
+                "content": "<USER_REQUEST>\n排查告警\n</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-11-30T08:57:01Z",
+                "content": "Created At: 2026-11-30T16:57:01+08:00\nTool is running as a background task with task id: conv-1/task-5\nTask Description: git status; rg -n confirm\nTask logs are available at: file:///tmp/task-5.log\nLog output:\nOn branch master"
+            }),
+            serde_json::json!({
+                "step_index": 8,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-30T08:57:20Z",
+                "content": "Created At: 2026-11-30T16:57:20+08:00\nCompleted At: 2026-11-30T16:57:21+08:00\nCommand exited with code 0.\n\nCommand output:\nTool is running as a background task with task id: fake/task-99\nTask Description: should be ignored"
+            }),
+            serde_json::json!({
+                "step_index": 10,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-11-30T09:06:28Z",
+                "content": "<USER_REQUEST>\n优化\n</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 12,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-11-30T09:06:35Z",
+                "content": "Created At: 2026-11-30T17:06:35+08:00\nTool is running as a background task with task id: conv-1/task-12\nTask Description: npm run check\nLog output:"
+            }),
+            serde_json::json!({
+                "step_index": 13,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-11-30T09:06:50Z",
+                "content": "<SYSTEM_MESSAGE>\n[Message] sender=conv-1/task-12 content=Task id \"conv-1/task-12\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"
+            }),
+            serde_json::json!({
+                "step_index": 15,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-11-30T09:07:00Z",
+                "content": "Created At: 2026-11-30T17:07:00+08:00\nTool is running as a background task with task id: conv-1/task-15\nTask Description: long search\nLog output:"
+            }),
+            serde_json::json!({
+                "step_index": 16,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-30T09:07:10Z",
+                "content": "Created At: 2026-11-30T17:07:10+08:00\nCompleted At: 2026-11-30T17:07:10+08:00\nTask \"conv-1/task-15\" cancelled."
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        let mut turns = read_agy_transcript_turns(&transcript);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].background_tasks.len(), 1);
+        assert_eq!(turns[0].background_tasks[0].id, "conv-1/task-5");
+        assert_eq!(turns[0].background_tasks[0].short_id, "5");
+        assert_eq!(turns[0].background_tasks[0].command, "git status; rg -n confirm");
+        assert!(turns[0].background_tasks[0].running);
+        assert_eq!(turns[0].background_tasks[0].status.as_deref(), Some("running"));
+
+        assert_eq!(turns[1].background_tasks.len(), 2);
+        assert_eq!(turns[1].background_tasks[0].id, "conv-1/task-12");
+        assert!(!turns[1].background_tasks[0].running);
+        assert_eq!(turns[1].background_tasks[0].status.as_deref(), Some("completed"));
+        assert_eq!(turns[1].background_tasks[1].id, "conv-1/task-15");
+        assert!(!turns[1].background_tasks[1].running);
+        assert_eq!(turns[1].background_tasks[1].status.as_deref(), Some("cancelled"));
+
+        reconcile_agy_turns_with_live_task_count(&mut turns, Some(0));
+        assert!(!turns[0].background_tasks[0].running);
+        assert_eq!(turns[0].background_tasks[0].status.as_deref(), Some("completed"));
+    }
+
+    #[test]
     fn terminal_manager_tracks_multi_session_agy_running_state() {
         let manager = TerminalManager::default();
         assert!(!manager.is_thread_running("t1"));
@@ -4886,33 +5270,36 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
 
         // Initial idle never reports a running transition.
         assert_eq!(
-            manager.set_session_agy_phase("s1", "t1", TerminalCliKind::Antigravity, AgyAgentPhase::Idle),
-            (false, false, true)
+            manager.set_session_agy_phase("s1", "t1", TerminalCliKind::Antigravity, AgyAgentPhase::Idle, Some(0)),
+            (false, false, true, Some(0))
         );
         assert!(!manager.is_thread_running("t1"));
+        assert_eq!(manager.thread_task_count("t1"), Some(0));
 
         // s1 starts working.
         assert_eq!(
-            manager.set_session_agy_phase("s1", "t1", TerminalCliKind::Antigravity, AgyAgentPhase::Working),
-            (false, true, true)
+            manager.set_session_agy_phase("s1", "t1", TerminalCliKind::Antigravity, AgyAgentPhase::Working, Some(1)),
+            (false, true, true, Some(1))
         );
         assert!(manager.is_thread_running("t1"));
         assert_eq!(manager.thread_phase("t1"), Some(AgyAgentPhase::Working));
+        assert_eq!(manager.thread_task_count("t1"), Some(1));
         let started_s1 = manager.thread_started_at("t1").expect("started_at set");
 
         // s2 enters reviewing -> higher priority phase wins, running stays true.
         assert_eq!(
-            manager.set_session_agy_phase("s2", "t1", TerminalCliKind::Antigravity, AgyAgentPhase::Reviewing),
-            (true, true, true)
+            manager.set_session_agy_phase("s2", "t1", TerminalCliKind::Antigravity, AgyAgentPhase::Reviewing, None),
+            (true, true, true, None)
         );
         assert_eq!(manager.thread_phase("t1"), Some(AgyAgentPhase::Reviewing));
 
-        // s1 transitions to ToolUse -> preserves its started_at.
+        // s1 transitions to ToolUse -> preserves its started_at and task_count.
         assert_eq!(
-            manager.set_session_agy_phase("s1", "t1", TerminalCliKind::Antigravity, AgyAgentPhase::ToolUse),
-            (true, true, true)
+            manager.set_session_agy_phase("s1", "t1", TerminalCliKind::Antigravity, AgyAgentPhase::ToolUse, None),
+            (true, true, true, Some(1))
         );
         assert_eq!(manager.thread_started_at("t1"), Some(started_s1));
+        assert_eq!(manager.thread_task_count("t1"), Some(1));
 
         // Removing s2 while s1 is still ToolUse keeps thread running.
         assert_eq!(

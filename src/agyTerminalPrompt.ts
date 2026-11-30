@@ -1,4 +1,4 @@
-import type { AgyAskBlock, AgyAskQuestion, AgyTurn } from "./types";
+import type { AgyAskBlock, AgyAskQuestion, AgyBackgroundTask, AgyTurn } from "./types";
 
 const SPLIT_RATIO_KEY = "nova:agy-split-ratio";
 export const DEFAULT_AGY_SPLIT_RATIO = 2 / 3;
@@ -323,4 +323,106 @@ export function buildAgyAskKeySteps(
     }
   }
   return steps;
+}
+
+export interface DerivedAgyBackgroundTask {
+  id: string;
+  shortId: string;
+  command: string;
+  running: boolean;
+  startedAt: number | null;
+  status: "running" | "completed" | "cancelled" | "failed";
+}
+
+function normalizeAgyBackgroundStatus(
+  raw: string | null | undefined,
+  running: boolean,
+): DerivedAgyBackgroundTask["status"] {
+  if (running) return "running";
+  if (raw === "cancelled" || raw === "canceled") return "cancelled";
+  if (raw === "failed" || raw === "error") return "failed";
+  return "completed";
+}
+
+/**
+ * 汇总 Antigravity CLI 会话当前需要展示的后台任务（参考 Nova 原生后台任务面板规则）：
+ * - 任何仍在运行中的后台任务即使跨轮次也会保持显示；
+ * - 仅在会话运行中或仍有运行中后台任务时，附带展示最近一轮已结束的后台任务供展开查看；
+ * - 若终端已退出或实时状态快照明确汇报 `taskCount === 0`，自动收敛掉残留的运行中状态；
+ * - 若实时状态快照汇报的运行中任务数大于 transcript 已落盘数（例如 Ctrl+B 刚转入后台），
+ *   补充占位条目，确保面板与终端底部状态栏同步可见。
+ */
+export function deriveAgyBackgroundTasks(
+  turns: readonly AgyTurn[],
+  options: {
+    running: boolean;
+    terminalReady: boolean;
+    liveTaskCount?: number | null;
+  },
+): DerivedAgyBackgroundTask[] {
+  const byId = new Map<string, { task: DerivedAgyBackgroundTask; turnIndex: number }>();
+  const lastTurnIdx = turns.length - 1;
+  const forceSettled = !options.terminalReady || options.liveTaskCount === 0;
+
+  for (let i = 0; i < turns.length; i += 1) {
+    const list: readonly AgyBackgroundTask[] = turns[i]?.backgroundTasks ?? [];
+    for (const raw of list) {
+      if (!raw?.id) continue;
+      const isRunning = !forceSettled && !!raw.running;
+      const shortId = (raw.shortId || raw.id.split("/").pop() || raw.id).trim();
+      const startedAt =
+        typeof raw.startedAt === "number" && Number.isFinite(raw.startedAt) && raw.startedAt > 0
+          ? raw.startedAt
+          : null;
+      byId.set(raw.id, {
+        turnIndex: i,
+        task: {
+          id: raw.id,
+          shortId,
+          command: (raw.command ?? "").trim(),
+          running: isRunning,
+          startedAt,
+          status: normalizeAgyBackgroundStatus(raw.status, isRunning),
+        },
+      });
+    }
+  }
+
+  const runningEntries: DerivedAgyBackgroundTask[] = [];
+  const latestTurnFinished: DerivedAgyBackgroundTask[] = [];
+  for (const entry of byId.values()) {
+    if (entry.task.running) {
+      runningEntries.push(entry.task);
+    } else if (entry.turnIndex === lastTurnIdx) {
+      latestTurnFinished.push(entry.task);
+    }
+  }
+
+  const liveCount =
+    options.terminalReady && typeof options.liveTaskCount === "number" && options.liveTaskCount > 0
+      ? Math.floor(options.liveTaskCount)
+      : 0;
+  if (liveCount > runningEntries.length) {
+    const missing = liveCount - runningEntries.length;
+    for (let i = 0; i < missing; i += 1) {
+      const idx = i + 1;
+      runningEntries.push({
+        id: `live-bg-${idx}`,
+        shortId: missing === 1 ? "后台" : `后台${idx}`,
+        command: "后台任务运行中（点击管理在终端打开 /tasks）",
+        running: true,
+        startedAt: null,
+        status: "running",
+      });
+    }
+  }
+
+  const showFinished = options.running || runningEntries.length > 0;
+  const merged = showFinished ? [...runningEntries, ...latestTurnFinished] : [];
+  return merged.sort(
+    (a, b) =>
+      Number(b.running) - Number(a.running) ||
+      (a.startedAt ?? Number.MAX_SAFE_INTEGER) - (b.startedAt ?? Number.MAX_SAFE_INTEGER) ||
+      a.id.localeCompare(b.id),
+  );
 }

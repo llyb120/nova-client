@@ -390,6 +390,23 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   terminal.onData(data => send(new TextEncoder().encode(data)));
   terminal.onBinary(data => send(Uint8Array.from(data, char => char.charCodeAt(0))));
   terminal.onResize(() => { void syncPtySize(); });
+  // Write-only OSC 52 clipboard handler so altscreen TUIs (e.g. agy) can copy text via terminal escape sequences.
+  terminal.parser.registerOscHandler(52, (data) => {
+    const sep = data.indexOf(";");
+    if (sep < 0) return false;
+    const payload = data.slice(sep + 1).trim();
+    if (!payload || payload === "?" || !navigator.clipboard?.writeText) return false;
+    try {
+      const binary = atob(payload);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      const text = new TextDecoder("utf-8").decode(bytes);
+      void navigator.clipboard.writeText(text).catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  });
   terminal.attachCustomKeyEventHandler(event => {
     if (event.defaultPrevented) return false;
     // Never intercept IME composition keys (e.g. CJK input Enter/Backspace/candidates).

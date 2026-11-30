@@ -1,6 +1,6 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { createEffect, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
-import { formatTerminalPromptWithPaths } from "../agyTerminalPrompt";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { formatTerminalPromptWithPaths, type DerivedAgyBackgroundTask } from "../agyTerminalPrompt";
 import { api } from "../ipc";
 import { clipboardFiles, MAX_ATTACHMENT_BYTES } from "../pasteAttachments";
 import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFilePaths";
@@ -12,7 +12,8 @@ import {
 } from "../terminalPromptQueue";
 import type { PromptImage } from "../types";
 import { createImageAttachments, fileToAttachment, ImageAttachmentStrip } from "./ImageAttachmentStrip";
-import { IconFile, IconPaperclip, IconSend, IconStop, IconUndo } from "./icons";
+import { IconChevron, IconFile, IconPaperclip, IconSend, IconStop, IconTerminal, IconUndo } from "./icons";
+import { fmtDuration } from "./TurnGroup";
 
 export function TerminalComposer(props: {
   threadId: string;
@@ -24,6 +25,8 @@ export function TerminalComposer(props: {
   waitingAsk?: boolean;
   running?: boolean;
   supportsSteer?: boolean;
+  backgroundTasks?: DerivedAgyBackgroundTask[];
+  onOpenTasks?: () => void;
   queuedItems?: TerminalQueuedPrompt[];
   queueHeld?: boolean;
   dispatchingQueueIds?: Set<string>;
@@ -40,11 +43,30 @@ export function TerminalComposer(props: {
   const [text, setText] = createSignal(initialDraft?.text ?? "");
   const [sending, setSending] = createSignal(false);
   const [autoPending, setAutoPending] = createSignal(false);
+  const [showFinishedTasks, setShowFinishedTasks] = createSignal(false);
+  const [runClock, setRunClock] = createSignal(Date.now());
   let disposed = false;
   let textareaRef: HTMLTextAreaElement | undefined;
   let resizeFrame: number | undefined;
   let pasteAsPaths = false;
   let pastePathsSeq = 0;
+
+  const background = () => props.backgroundTasks ?? [];
+  const backgroundRunning = createMemo(() => background().filter((task) => task.running).length);
+  const backgroundHidden = createMemo(() => background().length - backgroundRunning());
+  const visibleBackground = createMemo(() =>
+    background().filter((task) => task.running || showFinishedTasks()),
+  );
+
+  createEffect(
+    () => backgroundRunning() > 0,
+    (active) => {
+      if (!active) return;
+      setRunClock(Date.now());
+      const timer = window.setInterval(() => setRunClock(Date.now()), 1_000);
+      return () => window.clearInterval(timer);
+    },
+  );
 
   const attach = createImageAttachments({ enableFileDrop: true });
   onSettled(() => {
@@ -75,6 +97,7 @@ export function TerminalComposer(props: {
     (nextId, prevId) => {
       if (!nextId || prevId === undefined || nextId === prevId) return;
       setAutoPending(false);
+      setShowFinishedTasks(false);
       saveSessionDraft(terminalDraftKey(draftThreadId), text(), attach.images());
       draftThreadId = nextId;
       const draft = takeSessionDraft(terminalDraftKey(nextId));
@@ -326,6 +349,62 @@ export function TerminalComposer(props: {
 
   return (
     <div class="terminal-composer-stack">
+      <Show when={background().length > 0}>
+        <section class="background-tasks" aria-label="后台任务">
+          <div class="background-tasks-head">
+            <span class="background-tasks-title">后台任务</span>
+            <span class="background-tasks-count">
+              {backgroundRunning() ? `${backgroundRunning()} 运行中` : "全部已结束"}
+            </span>
+            <Show when={backgroundHidden() > 0}>
+              <button
+                type="button"
+                class="background-tasks-toggle"
+                aria-expanded={showFinishedTasks() ? "true" : "false"}
+                onClick={() => setShowFinishedTasks(!showFinishedTasks())}
+              >
+                {showFinishedTasks() ? "收起" : "查看已结束"} {backgroundHidden()}
+                <IconChevron size={12} open={showFinishedTasks()} />
+              </button>
+            </Show>
+          </div>
+          <Show when={visibleBackground().length > 0}>
+            <div class="background-tasks-list">
+              <For each={visibleBackground()}>
+                {(task) => (
+                  <div class={["background-tasks-row", { running: task.running }]}>
+                    <span class="background-tasks-command" title={task.command}>
+                      {task.command || "（命令未记录）"}
+                    </span>
+                    <span class="background-tasks-meta">
+                      {task.running
+                        ? task.startedAt == null
+                          ? "运行中"
+                          : `运行 ${fmtDuration(Math.max(0, runClock() - task.startedAt)) || "0s"}`
+                        : task.status === "cancelled"
+                          ? "已停止"
+                          : task.status === "failed"
+                            ? "已失败"
+                            : "已结束"} · #{task.shortId}
+                    </span>
+                    <Show when={task.running && props.onOpenTasks && props.terminalReady}>
+                      <button
+                        type="button"
+                        class="background-tasks-stop"
+                        title="在右侧终端打开 /tasks 查看或停止后台任务"
+                        aria-label={`在终端管理后台任务 ${task.shortId}`}
+                        onClick={() => props.onOpenTasks?.()}
+                      >
+                        <IconTerminal size={12} />管理
+                      </button>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+        </section>
+      </Show>
       <Show when={queuedCount() > 0}>
         <div class="prompt-queue" aria-label="待发送提示词">
           <div class="prompt-queue-head">

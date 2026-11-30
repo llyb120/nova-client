@@ -104,6 +104,15 @@ export interface AgyTurnResponse {
   model?: string | null;
 }
 
+export interface AgyBackgroundTask {
+  id: string;
+  shortId: string;
+  command: string;
+  running: boolean;
+  startedAt?: number | null;
+  status?: string | null;
+}
+
 export interface AgyTurn {
   index: number;
   prompt: string;
@@ -114,6 +123,7 @@ export interface AgyTurn {
   model?: string | null;
   responses?: AgyTurnResponse[];
   asks?: AgyAskBlock[];
+  backgroundTasks?: AgyBackgroundTask[];
 }
 
 /** 项目选择器里的一条最近项目；worktree 非空表示该目录是某次会话创建的 git worktree */

@@ -385,3 +385,76 @@ test("detectDroppedFirstChar detects missing leading Unicode code point only", (
   assert.equal(detectDroppedFirstChar("单", ""), false);
   assert.equal(detectDroppedFirstChar("hello", "world"), false);
 });
+
+test("deriveAgyBackgroundTasks preserves cross-turn running tasks and reconciles live task count", () => {
+  const { deriveAgyBackgroundTasks } = loadModule(new Map());
+  const turns = [
+    {
+      index: 1,
+      prompt: "排查问题",
+      promptTimestamp: 1000,
+      backgroundTasks: [
+        {
+          id: "conv/task-5",
+          shortId: "5",
+          command: "git status; rg -n confirm",
+          running: true,
+          startedAt: 1500,
+          status: "running",
+        },
+        {
+          id: "conv/task-6",
+          shortId: "6",
+          command: "old finished task",
+          running: false,
+          startedAt: 1600,
+          status: "completed",
+        },
+      ],
+    },
+    {
+      index: 2,
+      prompt: "优化",
+      promptTimestamp: 2000,
+      backgroundTasks: [
+        {
+          id: "conv/task-12",
+          shortId: "12",
+          command: "npm run check",
+          running: false,
+          startedAt: 2500,
+          status: "completed",
+        },
+      ],
+    },
+  ];
+
+  // Turn 1 running task persists across turns, latest-turn finished task is included for toggle, old turn finished task is omitted.
+  const active = deriveAgyBackgroundTasks(turns, { running: false, terminalReady: true, liveTaskCount: 1 });
+  assert.deepEqual(
+    active.map((t) => [t.id, t.running, t.status]),
+    [
+      ["conv/task-5", true, "running"],
+      ["conv/task-12", false, "completed"],
+    ],
+  );
+
+  // Live taskCount=0 reconciles running tasks to finished, and when idle hides the panel.
+  assert.deepEqual(
+    deriveAgyBackgroundTasks(turns, { running: false, terminalReady: true, liveTaskCount: 0 }),
+    [],
+  );
+
+  // While turn is running and liveTaskCount=0, latest-turn finished task remains visible under toggle.
+  const whileRunning = deriveAgyBackgroundTasks(turns, { running: true, terminalReady: true, liveTaskCount: 0 });
+  assert.deepEqual(
+    whileRunning.map((t) => [t.id, t.running]),
+    [["conv/task-12", false]],
+  );
+
+  // When terminal reports liveTaskCount > transcript running count (e.g. Ctrl+B before flush), synthesize fallback row.
+  const fallback = deriveAgyBackgroundTasks([], { running: true, terminalReady: true, liveTaskCount: 1 });
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].running, true);
+  assert.equal(fallback[0].shortId, "后台");
+});
