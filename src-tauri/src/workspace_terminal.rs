@@ -20,6 +20,7 @@ const INPUT_LIMIT: usize = 64 * 1024;
 const WATCHER_ACTIVE_POLL_MS: u64 = 250;
 const WATCHER_IDLE_POLL_MS: u64 = 1500;
 const WATCHER_IDLE_BACKOFF_TICKS: u32 = 8;
+const AGY_MODEL_READY_MAX_WAIT_SECS: u64 = 45;
 const DEVIN_LOG_DISCOVER_EMPTY_SECS: u64 = 1;
 const DEVIN_LOG_DISCOVER_TRACKED_SECS: u64 = 10;
 const DEVIN_LOG_DISCOVER_IDLE_SECS: u64 = 30;
@@ -3182,6 +3183,91 @@ fn spawn_devin_session_watcher(
     });
 }
 
+/// `agy` 冷启动时在 ~100ms 就会打印 `CLI ready for user input`（且 statusline 提前写出 `agent_state: "idle"`），
+/// 但此时后台 OAuth + `fetchAvailableModels` 尚未返回，传给 `--model` 的模型名会被暂时忽略；
+/// 若在此空窗期抢发首条提示词，会直接报错 `plan model not specified`。
+/// 本门控在检测到模型尚未就绪时暂缓首个 `Idle` 广播，直至后台真正同步模型（或兜底超时）再放行。
+#[derive(Debug)]
+struct AgyStartupModelGate {
+    expect_model_override: bool,
+    saw_model_unready: bool,
+    model_ready: bool,
+    deferred_idle: bool,
+    started_at: std::time::Instant,
+}
+
+impl AgyStartupModelGate {
+    fn new(expect_model_override: bool, started_at: std::time::Instant) -> Self {
+        Self {
+            expect_model_override,
+            saw_model_unready: false,
+            model_ready: false,
+            deferred_idle: false,
+            started_at,
+        }
+    }
+
+    fn observe_log(&mut self, text: &str) {
+        for line in text.lines() {
+            if line.contains("skipping fetchAvailableModels")
+                || line.contains("failed to apply model override:")
+                || line.contains("Failed to resolve model flag ")
+            {
+                self.saw_model_unready = true;
+                self.model_ready = false;
+            }
+            if line.contains("Propagating selected model override to backend:") {
+                self.model_ready = true;
+            } else if !self.expect_model_override
+                && line.contains("fetchAvailableModels Trace:")
+                && !line.contains("Failed to make code assist backend request")
+            {
+                self.model_ready = true;
+            } else if line.contains("Forwarding user message to conversation ")
+                || line.contains("Forwarding mid-turn user message immediately to conversation ")
+                || line.contains("Surfacing ask_question at step ")
+            {
+                self.model_ready = true;
+            }
+        }
+    }
+
+    fn is_holding_idle(&self, now: std::time::Instant) -> bool {
+        if self.model_ready {
+            return false;
+        }
+        if !self.expect_model_override && !self.saw_model_unready {
+            return false;
+        }
+        now.saturating_duration_since(self.started_at)
+            < std::time::Duration::from_secs(AGY_MODEL_READY_MAX_WAIT_SECS)
+    }
+
+    fn filter_phase(
+        &mut self,
+        phase: AgyAgentPhase,
+        now: std::time::Instant,
+    ) -> Option<AgyAgentPhase> {
+        if phase == AgyAgentPhase::Idle && self.is_holding_idle(now) {
+            self.deferred_idle = true;
+            return None;
+        }
+        if phase != AgyAgentPhase::Idle {
+            self.model_ready = true;
+            self.deferred_idle = false;
+        }
+        Some(phase)
+    }
+
+    fn release_deferred_idle(&mut self, now: std::time::Instant) -> bool {
+        if self.deferred_idle && !self.is_holding_idle(now) {
+            self.deferred_idle = false;
+            return true;
+        }
+        false
+    }
+}
+
 fn spawn_agy_session_watcher(
     app: AppHandle,
     manager: TerminalManager,
@@ -3195,6 +3281,7 @@ fn spawn_agy_session_watcher(
     account_id: Option<String>,
     initial_conv_id: Option<String>,
     bind_conversation: bool,
+    expect_model_override: bool,
 ) {
     tauri::async_runtime::spawn(async move {
         let mut offset = 0u64;
@@ -3202,6 +3289,7 @@ fn spawn_agy_session_watcher(
         let mut active_conv_id = initial_conv_id;
         let mut current_phase: Option<AgyAgentPhase> = None;
         let mut seen_any_phase = false;
+        let mut model_gate = AgyStartupModelGate::new(expect_model_override, std::time::Instant::now());
         let mut prompt_title_applied = false;
         let mut summary_title_applied = false;
         let mut last_state_stamp: Option<(Option<std::time::SystemTime>, u64)> = None;
@@ -3219,9 +3307,83 @@ fn spawn_agy_session_watcher(
             tokio::pin!(wake);
             wake.as_mut().enable();
 
+            let now = std::time::Instant::now();
             let closing = session.is_closed();
             let mut had_activity = false;
             let mut task_count_changed = false;
+
+            // 先消费日志再消费 state.json，确保冷启动首帧先观察到 `skipping fetchAvailableModels` /
+            // `failed to apply model override`，不会被提前写出的 `agent_state: "idle"` 绕过模型门控。
+            if let Ok(meta) = std::fs::metadata(&log_path) {
+                if meta.len() < offset {
+                    offset = 0;
+                    carry.clear();
+                }
+                if meta.len() > offset {
+                    if let Ok(mut file) = std::fs::File::open(&log_path) {
+                        if file.seek(SeekFrom::Start(offset)).is_ok() {
+                            let mut chunk = Vec::new();
+                            if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
+                                offset += chunk.len() as u64;
+                                had_activity = true;
+                                session.touch_activity();
+                                carry.extend_from_slice(&chunk);
+                                let complete_end = if closing {
+                                    carry.len()
+                                } else {
+                                    carry
+                                        .iter()
+                                        .rposition(|&b| b == b'\n')
+                                        .map(|i| i + 1)
+                                        .unwrap_or(0)
+                                };
+                                if complete_end > 0 {
+                                    let text = String::from_utf8_lossy(&carry[..complete_end])
+                                        .into_owned();
+                                    carry.drain(..complete_end);
+                                    model_gate.observe_log(&text);
+                                    if let Some(phase) =
+                                        extract_agy_log_phase_signal(&text, seen_any_phase)
+                                    {
+                                        if let Some(effective) = model_gate.filter_phase(phase, now) {
+                                            seen_any_phase = true;
+                                            current_phase = Some(effective);
+                                            manager.apply_agy_phase(
+                                                &app,
+                                                &session_id,
+                                                &thread_id,
+                                                effective,
+                                            );
+                                        }
+                                    }
+                                    if bind_conversation {
+                                        for cid in extract_agy_conversation_ids(&text) {
+                                            if active_conv_id.as_deref() != Some(cid.as_str()) {
+                                                active_conv_id = Some(cid.clone());
+                                                prompt_title_applied = false;
+                                                summary_title_applied = false;
+                                                last_annotation_stamp = None;
+                                                last_history_stamp = None;
+                                                last_transcript_stamp = None;
+                                                last_prompts = None;
+                                                last_turns = None;
+                                                apply_agy_thread_update(
+                                                    &app,
+                                                    &thread_id,
+                                                    Some(&cid),
+                                                    None,
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Some(ref sp) = state_path {
                 let state_stamp = std::fs::metadata(sp)
                     .ok()
@@ -3240,18 +3402,20 @@ fn spawn_agy_session_watcher(
                                     task_count_changed = true;
                                 }
                                 if let Some(phase) = snap.phase {
-                                    seen_any_phase = true;
-                                    current_phase = Some(phase);
-                                    if phase.is_running() || snap.task_count > 0 {
-                                        session.touch_activity();
+                                    if let Some(effective) = model_gate.filter_phase(phase, now) {
+                                        seen_any_phase = true;
+                                        current_phase = Some(effective);
+                                        if effective.is_running() || snap.task_count > 0 {
+                                            session.touch_activity();
+                                        }
+                                        manager.apply_agy_phase_with_tasks(
+                                            &app,
+                                            &session_id,
+                                            &thread_id,
+                                            effective,
+                                            snap.task_count,
+                                        );
                                     }
-                                    manager.apply_agy_phase_with_tasks(
-                                        &app,
-                                        &session_id,
-                                        &thread_id,
-                                        phase,
-                                        snap.task_count,
-                                    );
                                 }
                                 if let Some(quota_obj) = snap.quota.as_ref() {
                                     if let Some(quota_snap) =
@@ -3306,71 +3470,16 @@ fn spawn_agy_session_watcher(
                 }
             }
 
-            if let Ok(meta) = std::fs::metadata(&log_path) {
-                if meta.len() < offset {
-                    offset = 0;
-                    carry.clear();
-                }
-                if meta.len() > offset {
-                    if let Ok(mut file) = std::fs::File::open(&log_path) {
-                        if file.seek(SeekFrom::Start(offset)).is_ok() {
-                            let mut chunk = Vec::new();
-                            if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
-                                offset += chunk.len() as u64;
-                                had_activity = true;
-                                session.touch_activity();
-                                carry.extend_from_slice(&chunk);
-                                let complete_end = if closing {
-                                    carry.len()
-                                } else {
-                                    carry
-                                        .iter()
-                                        .rposition(|&b| b == b'\n')
-                                        .map(|i| i + 1)
-                                        .unwrap_or(0)
-                                };
-                                if complete_end > 0 {
-                                    let text = String::from_utf8_lossy(&carry[..complete_end])
-                                        .into_owned();
-                                    carry.drain(..complete_end);
-                                    if let Some(phase) =
-                                        extract_agy_log_phase_signal(&text, seen_any_phase)
-                                    {
-                                        seen_any_phase = true;
-                                        current_phase = Some(phase);
-                                        manager.apply_agy_phase(
-                                            &app,
-                                            &session_id,
-                                            &thread_id,
-                                            phase,
-                                        );
-                                    }
-                                    if bind_conversation {
-                                        for cid in extract_agy_conversation_ids(&text) {
-                                            if active_conv_id.as_deref() != Some(cid.as_str()) {
-                                                active_conv_id = Some(cid.clone());
-                                                prompt_title_applied = false;
-                                                summary_title_applied = false;
-                                                last_annotation_stamp = None;
-                                                last_history_stamp = None;
-                                                last_transcript_stamp = None;
-                                                last_prompts = None;
-                                                last_turns = None;
-                                                apply_agy_thread_update(
-                                                    &app,
-                                                    &thread_id,
-                                                    Some(&cid),
-                                                    None,
-                                                    false,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if !closing && current_phase.is_none() && model_gate.release_deferred_idle(now) {
+                seen_any_phase = true;
+                current_phase = Some(AgyAgentPhase::Idle);
+                manager.apply_agy_phase_with_tasks(
+                    &app,
+                    &session_id,
+                    &thread_id,
+                    AgyAgentPhase::Idle,
+                    last_task_count.unwrap_or(0),
+                );
             }
 
             if bind_conversation {
@@ -3485,6 +3594,7 @@ fn spawn_agy_session_watcher(
                 break;
             }
             let busy = had_activity
+                || model_gate.is_holding_idle(now)
                 || current_phase.is_some_and(AgyAgentPhase::is_running)
                 || last_task_count.unwrap_or(0) > 0;
             if busy {
@@ -4240,6 +4350,7 @@ pub async fn terminal_create(
         let alt_screen = effective_settings.is_some();
         if let Some(tid) = thread_id {
             let bind_conversation = allow_resume.unwrap_or(false) || !has_saved_agy_id;
+            let expect_model_override = agy_model.is_some();
             if let Ok(session) = manager.get(&id) {
                 spawn_agy_session_watcher(
                     app,
@@ -4254,6 +4365,7 @@ pub async fn terminal_create(
                     agy_account_id,
                     resume_id,
                     bind_conversation,
+                    expect_model_override,
                 );
             }
         } else {
@@ -4440,6 +4552,9 @@ pub async fn terminal_create(
     let alt_screen = agy_settings_path.is_some();
     if let (Some(tid), Some(log_path)) = (thread_id.as_ref(), agy_log_path) {
         let bind_conversation = allow_resume.unwrap_or(false) || !has_saved_agy_id;
+        let expect_model_override = effective_init
+            .as_deref()
+            .is_some_and(|s| s.contains("--model"));
         if let Ok(session) = manager.get(&id) {
             spawn_agy_session_watcher(
                 app,
@@ -4454,6 +4569,7 @@ pub async fn terminal_create(
                 agy_account_id,
                 resume_id,
                 bind_conversation,
+                expect_model_override,
             );
         }
     } else if let (Some(tid), Some(program)) = (thread_id, devin_watch_program) {
@@ -6987,5 +7103,65 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         assert_eq!(entry_busy.task_count, 2);
 
         manager.close_all();
+    }
+
+    #[test]
+    fn agy_startup_model_gate_holds_idle_until_model_override_propagates_or_times_out() {
+        let t0 = std::time::Instant::now();
+        let mut gate = AgyStartupModelGate::new(true, t0);
+        assert!(gate.is_holding_idle(t0));
+
+        // 模拟真实冷启动：先跳过 fetchAvailableModels，--model 暂时识别失败，紧接着打印 CLI ready
+        gate.observe_log(
+            "I1201 16:11:13.481 71 model_configs.go:234] Auth mode is unspecified, skipping fetchAvailableModels and returning empty response\n\
+             E1201 16:11:13.534 1 common.go:384] failed to apply model override: failed to resolve model: model gemini-4-neon-high is not recognized as a known model or custom model in settings\n\
+             CLI ready for user input\n",
+        );
+        assert_eq!(gate.filter_phase(AgyAgentPhase::Idle, t0 + std::time::Duration::from_millis(120)), None);
+        assert!(!gate.release_deferred_idle(t0 + std::time::Duration::from_secs(5)));
+
+        // 网络抖动时收到 fetchAvailableModels Trace 但紧接着 Failed to resolve model flag：仍不能放行
+        gate.observe_log(
+            "I1201 16:11:53.266 92 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels Trace: 0xa2af5203\n\
+             W1201 16:11:53.355 92 model_config_manager.go:97] Failed to resolve model flag gemini-4-neon-high: model gemini-4-neon-high is not recognized\n",
+        );
+        assert!(gate.is_holding_idle(t0 + std::time::Duration::from_secs(10)));
+        assert!(!gate.release_deferred_idle(t0 + std::time::Duration::from_secs(10)));
+
+        // 真正同步到后端模型后立即放行暂缓的 Idle
+        gate.observe_log(
+            "I1201 16:13:56.184 1173 model_config_manager.go:375] Propagating selected model override to backend: label=\"Gemini 4 Neon (High)\"\n",
+        );
+        assert!(!gate.is_holding_idle(t0 + std::time::Duration::from_secs(11)));
+        assert!(gate.release_deferred_idle(t0 + std::time::Duration::from_secs(11)));
+        assert!(!gate.release_deferred_idle(t0 + std::time::Duration::from_secs(11)));
+
+        // 未传 --model 但日志出现 skipping fetchAvailableModels 时，也等待 fetchAvailableModels Trace
+        let mut default_gate = AgyStartupModelGate::new(false, t0);
+        assert!(!default_gate.is_holding_idle(t0));
+        default_gate.observe_log("Auth mode is unspecified, skipping fetchAvailableModels\n");
+        assert!(default_gate.is_holding_idle(t0 + std::time::Duration::from_secs(1)));
+        assert_eq!(default_gate.filter_phase(AgyAgentPhase::Idle, t0 + std::time::Duration::from_secs(1)), None);
+        default_gate.observe_log("URL: https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels Trace: 0x123\n");
+        assert!(default_gate.release_deferred_idle(t0 + std::time::Duration::from_secs(2)));
+
+        // 离线或持续失败时，超过兜底超时自动放行，不永久卡死
+        let mut timeout_gate = AgyStartupModelGate::new(true, t0);
+        assert_eq!(timeout_gate.filter_phase(AgyAgentPhase::Idle, t0 + std::time::Duration::from_secs(1)), None);
+        assert!(!timeout_gate.release_deferred_idle(
+            t0 + std::time::Duration::from_secs(AGY_MODEL_READY_MAX_WAIT_SECS - 1)
+        ));
+        assert!(timeout_gate.release_deferred_idle(
+            t0 + std::time::Duration::from_secs(AGY_MODEL_READY_MAX_WAIT_SECS)
+        ));
+
+        // 若期间用户已直接发消息进入 Working，立即放行并解除门控
+        let mut direct_gate = AgyStartupModelGate::new(true, t0);
+        assert_eq!(direct_gate.filter_phase(AgyAgentPhase::Idle, t0), None);
+        assert_eq!(
+            direct_gate.filter_phase(AgyAgentPhase::Working, t0 + std::time::Duration::from_secs(1)),
+            Some(AgyAgentPhase::Working)
+        );
+        assert!(!direct_gate.is_holding_idle(t0 + std::time::Duration::from_secs(1)));
     }
 }

@@ -75,7 +75,7 @@ export function TerminalComposer(props: {
     if (untrack(() => props.autoFocus)) textareaRef?.focus({ preventScroll: true });
     if (!initialDraft?.autoSend) return;
     setAutoPending(true);
-    const timer = window.setTimeout(() => setAutoPending(false), 15_000);
+    const timer = window.setTimeout(() => setAutoPending(false), 45_000);
     return () => window.clearTimeout(timer);
   });
 
@@ -186,7 +186,7 @@ export function TerminalComposer(props: {
       autoSubmit &&
       !fromHome &&
       props.agy &&
-      props.running &&
+      (props.running || props.starting) &&
       props.onEnqueue &&
       !currentText.trimStart().startsWith("/")
     ) {
@@ -253,7 +253,7 @@ export function TerminalComposer(props: {
     if (props.agy && e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       const firstQueued = props.queuedItems?.[0];
-      if (empty() && firstQueued && props.terminalReady && (!props.running || props.supportsSteer)) {
+      if (empty() && firstQueued && props.terminalReady && !props.starting && (!props.running || props.supportsSteer)) {
         props.onSendQueuedNow?.(firstQueued, !!props.running);
         return;
       }

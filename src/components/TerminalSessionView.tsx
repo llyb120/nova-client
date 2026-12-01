@@ -595,6 +595,13 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const hasPendingOptimistic = () => pendingOptimistic().length > 0;
   const isActuallyRunning = () =>
     isRunningAgyPhase(agyPhase()) || !!state.running[props.threadId];
+  const isAgyModelStarting = () =>
+    isAgyMode() &&
+    activeTerminalTab()?.status() === "running" &&
+    agyPhase() === null &&
+    !state.running[props.threadId];
+  const isAgyStarting = () =>
+    isAgyMode() && (activeTerminalTab()?.status() === "starting" || isAgyModelStarting());
   const canStop = () => isActuallyRunning() || hasPendingOptimistic();
   const isComposerRunning = () => canStop() || isTerminalPromptPendingStart(props.threadId);
   const currentQueuedPrompts = () =>
@@ -603,7 +610,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
 
   let lastBusyThreadId = untrack(() => props.threadId);
   createEffect(
-    () => [props.threadId, canStop()] as const,
+    () => [props.threadId, canStop() || isAgyStarting()] as const,
     ([tid, busy]) => {
       if (lastBusyThreadId && lastBusyThreadId !== tid) {
         setTerminalQueueViewBusy(lastBusyThreadId, false, { preservePendingStart: true });
@@ -844,7 +851,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
           ? { label: "已完成", tone: "done" }
           : { label: "空闲", tone: "idle" };
       default:
-        return { label: "空闲", tone: "idle" };
+        return isAgyModelStarting()
+          ? { label: "加载模型中…", tone: "waiting" }
+          : { label: "空闲", tone: "idle" };
     }
   };
 
@@ -1078,7 +1087,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   cliLabel={cliDisplayName()}
                   autoFocus={showWorldline()}
                   autoSendState={autoSendState()}
-                  starting={isAgyMode() && activeTerminalTab()?.status() === "starting"}
+                  starting={isAgyStarting()}
                   terminalReady={terminalReady()}
                   waitingAsk={!!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error"}
                   running={isComposerRunning()}

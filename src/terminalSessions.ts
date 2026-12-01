@@ -917,7 +917,7 @@ async function waitForAgyIdleOrTimeout(
   threadId: string,
   sessionId: string,
   tab: TerminalTab,
-  timeoutMs = 20_000,
+  timeoutMs = 45_000,
 ): Promise<boolean> {
   return await new Promise<boolean>((resolve) => {
     let settled = false;
@@ -962,7 +962,7 @@ export async function dispatchRemoteTerminalSend(
   let idlePromise: Promise<boolean> | undefined;
   if (!tab) {
     tab = createTerminalTab(group, threadId, cwd, { allowResume: true, fontSize });
-    idlePromise = waitForAgyIdleOrTimeout(threadId, tab.id, tab, 20_000);
+    idlePromise = waitForAgyIdleOrTimeout(threadId, tab.id, tab, 45_000);
   }
   await ensureTerminalTabStarted(tab);
   if (tab.disposed || tab.status() !== "running") {
