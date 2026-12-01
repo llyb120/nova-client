@@ -183,6 +183,28 @@ pub(crate) async fn export_cookies(app: &AppHandle) -> Result<Vec<Value>, String
     Ok(res["cookies"].as_array().cloned().unwrap_or_default())
 }
 
+pub(crate) async fn export_origin_storage(app: &AppHandle, origin: &str) -> Result<Vec<Vec<String>>, String> {
+    let res = request(app, "origin_storage_export", json!({ "origin": origin })).await?;
+    let pairs = res["pairs"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let pair = item.as_array()?;
+                    if pair.len() != 2 {
+                        return None;
+                    }
+                    Some(vec![
+                        pair[0].as_str()?.to_string(),
+                        pair[1].as_str()?.to_string(),
+                    ])
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(pairs)
+}
+
 pub(crate) async fn import_cookies(app: &AppHandle, cookies: &[Value]) -> Result<usize, String> {
     if cookies.is_empty() {
         return Ok(0);

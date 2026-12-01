@@ -959,26 +959,121 @@ async function executeCommand(op, args = {}) {
     const view = args.viewOpts ? await doView(tab, args.viewOpts).catch(() => null) : null;
     return { tabTag, tabs, view };
   }
+  async function withCookieSession(fn) {
+    // 1. Reuse an already-attached tab if any (zero new debugger attach / zero DevTools conflict).
+    for (const tabId of attached) {
+      try {
+        return await fn(tabId);
+      } catch {}
+    }
+    // 2. Prefer a disposable background about:blank tab so we never collide with DevTools on user tabs.
+    let tempTab = null;
+    try {
+      tempTab = await chrome.tabs.create({ url: 'about:blank', active: false });
+      await chrome.debugger.attach({ tabId: tempTab.id }, '1.3');
+      try {
+        return await fn(tempTab.id);
+      } finally {
+        await chrome.debugger.detach({ tabId: tempTab.id }).catch(() => {});
+      }
+    } catch {
+      // Fallback below if creating/attaching a temp tab is unavailable (e.g. no normal window).
+    } finally {
+      if (tempTab?.id) await chrome.tabs.remove(tempTab.id).catch(() => {});
+    }
+    // 3. Fallback: try existing permitted tabs (non-active first to avoid disturbing active/DevTools tabs).
+    const tabs = (await chrome.tabs.query({})).filter(t => permittedUrl(t.url));
+    tabs.sort((a, b) => Number(a.active) - Number(b.active));
+    let lastErr;
+    for (const tab of tabs) {
+      try {
+        await chrome.debugger.attach({ tabId: tab.id }, '1.3');
+        try {
+          return await fn(tab.id);
+        } finally {
+          await chrome.debugger.detach({ tabId: tab.id }).catch(() => {});
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || Error('没有可用于同步 Cookie 的标签页');
+  }
+  async function setCookiesResilient(tabId, cookies) {
+    if (!cookies.length) return 0;
+    try {
+      await cdp(tabId, 'Storage.setCookies', { cookies });
+      return cookies.length;
+    } catch {
+      try {
+        await cdp(tabId, 'Network.setCookies', { cookies });
+        return cookies.length;
+      } catch (err) {
+        if (cookies.length === 1) return 0;
+        const mid = Math.floor(cookies.length / 2);
+        const left = await setCookiesResilient(tabId, cookies.slice(0, mid));
+        const right = await setCookiesResilient(tabId, cookies.slice(mid));
+        return left + right;
+      }
+    }
+  }
   if (op === 'cookies_export') {
-    const tabs = await chrome.tabs.query({});
-    let tab = tabs.find(t => permittedUrl(t.url) && t.active) || tabs.find(t => permittedUrl(t.url));
-    if (!tab) tab = await chrome.tabs.create({ url: 'about:blank', active: false });
-    await attach(tab, false);
-    await cdp(tab.id, 'Network.enable', {}).catch(() => {});
-    const res = await cdp(tab.id, 'Network.getAllCookies', {});
-    return { cookies: res?.cookies || [] };
+    const cookies = await withCookieSession(async tabId => {
+      try {
+        const res = await cdp(tabId, 'Storage.getCookies', {});
+        if (Array.isArray(res?.cookies)) return res.cookies;
+      } catch {}
+      await cdp(tabId, 'Network.enable', {}).catch(() => {});
+      const res = await cdp(tabId, 'Network.getAllCookies', {});
+      return res?.cookies || [];
+    });
+    return { cookies };
   }
   if (op === 'cookies_import') {
-    const tabs = await chrome.tabs.query({});
-    let tab = tabs.find(t => permittedUrl(t.url) && t.active) || tabs.find(t => permittedUrl(t.url));
-    if (!tab) tab = await chrome.tabs.create({ url: 'about:blank', active: false });
-    await attach(tab, false);
-    await cdp(tab.id, 'Network.enable', {}).catch(() => {});
     const cookies = Array.isArray(args.cookies) ? args.cookies : [];
-    for (let i = 0; i < cookies.length; i += 500) {
-      await cdp(tab.id, 'Network.setCookies', { cookies: cookies.slice(i, i + 500) });
+    if (!cookies.length) return { count: 0 };
+    const count = await withCookieSession(async tabId => {
+      let imported = 0;
+      for (let i = 0; i < cookies.length; i += 200) {
+        imported += await setCookiesResilient(tabId, cookies.slice(i, i + 200));
+      }
+      return imported;
+    });
+    return { count };
+  }
+  if (op === 'origin_storage_export') {
+    const targetOrigin = typeof args.origin === 'string' ? args.origin.trim() : '';
+    if (!targetOrigin) return { pairs: [] };
+    const tabs = (await chrome.tabs.query({})).filter(t => {
+      try { return Boolean(t.url) && new URL(t.url).origin === targetOrigin; } catch { return false; }
+    });
+    // Prefer active tab of that origin, then most recently accessed.
+    tabs.sort((a, b) => (Number(b.active) - Number(a.active)) || ((b.lastAccessed || 0) - (a.lastAccessed || 0)));
+    // 1. Prefer content script messaging (zero debugger attach, works even when DevTools is open!).
+    for (const tab of tabs) {
+      try {
+        const reply = await chrome.tabs.sendMessage(tab.id, { type: 'nova-storage-export' });
+        if (reply?.ok && Array.isArray(reply.pairs)) {
+          return { pairs: reply.pairs };
+        }
+      } catch {}
     }
-    return { count: cookies.length };
+    // 2. Fallback: lightweight debugger eval on an unoccupied tab of that origin.
+    const expr = `(() => { const p = []; let n = 0; for (let i = 0; i < localStorage.length && p.length < 200; i++) { const k = localStorage.key(i); const v = k != null ? localStorage.getItem(k) : null; if (typeof k === 'string' && typeof v === 'string' && n + k.length + v.length <= 524288) { n += k.length + v.length; p.push([k, v]); } } return JSON.stringify(p); })()`;
+    for (const tab of tabs) {
+      const already = attached.has(tab.id);
+      try {
+        if (!already) await chrome.debugger.attach({ tabId: tab.id }, '1.3');
+        try {
+          const res = await cdp(tab.id, 'Runtime.evaluate', { expression: expr, returnByValue: true });
+          const pairs = JSON.parse(res?.result?.value || '[]');
+          if (Array.isArray(pairs)) return { pairs };
+        } finally {
+          if (!already) await chrome.debugger.detach({ tabId: tab.id }).catch(() => {});
+        }
+      } catch {}
+    }
+    return { pairs: [] };
   }
 
   const tab = await resolveTag(args.tabTag);
