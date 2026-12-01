@@ -588,7 +588,7 @@ impl AntigravityRuntime {
         let program = self.resolve_cli_program()?;
         let isolated_home = if let Some(req_id) = requested {
             let program_check = program.clone();
-            tokio::task::spawn_blocking(move || require_agy_file_token_support(&program_check))
+            tokio::task::spawn_blocking(move || require_agy_file_token_support(program_check.as_ref()))
                 .await
                 .map_err(|e| format!("验证反重力 CLI 版本失败：{e}"))??;
             Some(self.accounts.prepare_terminal_home(req_id)?)
@@ -3155,7 +3155,13 @@ fn derive_title(text: &str, has_images: bool) -> String {
     }
 }
 
-fn require_agy_file_token_support(program: &str) -> Result<(), String> {
+const MIN_FILE_TOKEN_VERSION: semver::Version = semver::Version::new(1, 5, 18);
+
+fn supports_agy_file_tokens(version: &str) -> bool {
+    semver::Version::parse(version.trim()).is_ok_and(|v| v >= MIN_FILE_TOKEN_VERSION)
+}
+
+pub(crate) fn require_agy_file_token_support(program: &std::path::Path) -> Result<(), String> {
     let mut command = std::process::Command::new(program);
     #[cfg(windows)]
     {
@@ -3166,10 +3172,21 @@ fn require_agy_file_token_support(program: &str) -> Result<(), String> {
         .arg("--version")
         .output()
         .map_err(|_| "无法验证反重力 CLI 版本")?;
-    if version.status.success() && String::from_utf8_lossy(&version.stdout).trim() == "1.5.18" {
+    if version.status.success() && supports_agy_file_tokens(&String::from_utf8_lossy(&version.stdout)) {
         Ok(())
     } else {
-        Err("反重力终端账号隔离目前仅支持 agy 1.5.18，暂无法独立查询该账号用量。".into())
+        Err(format!("反重力账号隔离需要 agy {MIN_FILE_TOKEN_VERSION} 或更高版本；未确认版本满足要求，已停止操作以避免串号。"))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn agy_file_token_version_is_a_minimum() {
+    for version in ["1.5.18\r\n", "1.5.18+build.1", "1.5.19", "1.10.0", "2.0.0"] {
+        assert!(supports_agy_file_tokens(version), "{version}");
+    }
+    for version in ["1.5.9", "1.5.17", "1.5.18-rc.1", "1.5", "", "unknown"] {
+        assert!(!supports_agy_file_tokens(version), "{version}");
     }
 }
 

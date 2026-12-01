@@ -2199,7 +2199,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                     )}
                                   </For>
                                 </select>
-                                <span class="field-hint">新终端固定使用选定或创建时登录的账号，重开不会跟随切号。凭据按账号保存在本机（需 agy 1.5.18）。</span>
+                                <span class="field-hint">新终端固定使用选定或创建时登录的账号，重开不会跟随切号。凭据按账号保存在本机（需 agy 1.5.18 或更高版本）。</span>
                               </label>
                               <div class="terminal-menu-agy-model">
                                 <span class="terminal-menu-agy-model-label">
