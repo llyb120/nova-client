@@ -3910,8 +3910,15 @@ pub fn get_agy_terminal_turns(
 pub fn get_terminal_cli_phase(
     manager: State<'_, TerminalManager>,
     thread_id: String,
+    session_id: Option<String>,
 ) -> Option<String> {
-    manager.thread_phase(&thread_id).map(|p| p.as_str().to_string())
+    let phase = if let Some(id) = session_id {
+        manager.agy_states.lock().unwrap_or_else(|e| e.into_inner()).get(&id)
+            .filter(|s| s.thread_id == thread_id).map(|s| s.phase)
+    } else {
+        manager.thread_phase(&thread_id)
+    };
+    phase.map(|p| p.as_str().to_string())
 }
 
 fn ensure_attachment_extension(name: &str, mime_type: &str) -> String {

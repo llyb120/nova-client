@@ -50,7 +50,7 @@ test("opening a terminal preset seeds its draft before navigating without changi
     },
     api: {
       createTerminalThread: async (cwd, title, config) => {
-        calls.push({ cwd, title, config });
+        calls.push({ cwd, title, config: JSON.parse(JSON.stringify(config)) }); // IPC omits undefined options.
         return { id: `term-${calls.length}`, title, cwd, agentKind: "lyra", terminalConfig: config };
       },
     },
@@ -106,6 +106,28 @@ test("terminal sends wait for text writes before committing and don't submit a f
   assert.deepEqual(written, ["hello", "\r"]);
 });
 
+test("AGY worldline waits for this PTY before the first write, never submits on timeout", async () => {
+  const src = read("../src/components/TerminalSessionView.tsx");
+  const body = src.slice(src.indexOf("  const waitForAgyStartupReady"), src.indexOf("  const sendPayloadToTerminal"));
+  const check = async (settleAt, replaceAt = Infinity) => {
+    let now = 0;
+    const tab = { id: "new", status: () => now ? "running" : "starting", error: () => "" };
+    const wait = new Function("deps", `const {Date, window, props, activeTerminalTab, isAgyMode,
+      settledIdleSessionId, phaseSessionId, agyPhase, agyTurns, isRunningAgyPhase, disposedView} = deps;
+      ${transformSync(body, {loader:"ts"}).code}; return waitForAgyStartupReady;`)({
+      Date: { now: () => now }, window: { setTimeout: (fn, ms) => { now += ms; queueMicrotask(fn); } },
+      props: { threadId: "t" }, activeTerminalTab: () => now < replaceAt ? tab : {}, isAgyMode: () => true,
+      settledIdleSessionId: () => now >= settleAt ? "new" : "previous", phaseSessionId: () => "previous",
+      agyPhase: () => "working", agyTurns: () => [{}], isRunningAgyPhase: p => p === "working", disposedView: false,
+    });
+    return [await wait("t", tab), now];
+  };
+  const [ready, elapsed] = await check(8100);
+  assert.ok(ready && elapsed >= 8100, "history, stale phase and running PTY are not input readiness");
+  assert.equal((await check(Infinity))[0], false);
+  assert.equal((await check(8000, 300))[0], false);
+});
+
 test("a forwarded AGY draft waits for CLI readiness, attempts only once and survives a failed send", async () => {
   const source = read("../src/components/TerminalComposer.tsx");
   const section = (begin, end) => source.slice(source.indexOf(begin), source.indexOf(end, source.indexOf(begin)));
@@ -116,7 +138,7 @@ test("a forwarded AGY draft waits for CLI readiness, attempts only once and surv
   ].join("\n");
   const mount = new Function("props", "deps", `
     const { createSignal, createEffect, untrack, onSettled, window, terminalDraftKey, takeSessionDraft,
-      saveSessionDraft, createImageAttachments, formatTerminalPromptWithPaths, showToast } = deps;
+      saveSessionDraft, createImageAttachments, formatTerminalPromptWithPaths, dropTerminalQueuedPromptsMatching, showToast } = deps;
     ${transformSync(body, { loader: "ts" }).code}
     return { text, submit };
   `);
@@ -138,6 +160,7 @@ test("a forwarded AGY draft waits for CLI readiness, attempts only once and surv
       return { images, set, clear: () => set([]) };
     },
     formatTerminalPromptWithPaths: (text) => text,
+    dropTerminalQueuedPromptsMatching: () => {},
     showToast: () => {},
   }) }));
   settle.forEach((fn) => fn()); flush();
