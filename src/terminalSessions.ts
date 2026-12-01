@@ -27,6 +27,17 @@ export type TerminalEvent =
   | { type: "data"; data: number[] }
   | { type: "exit"; code: number | null }
   | { type: "error"; message: string };
+export type TerminalCliKind = "antigravity" | "devin";
+export type TerminalRuntimeSnapshotItem = {
+  id: string;
+  threadId?: string | null;
+  cliKind?: TerminalCliKind | null;
+  phase?: string | null;
+  running: boolean;
+  taskCount: number;
+  idleMs: number;
+  hasChildProcess: boolean;
+};
 /** Tests replace only this native IPC boundary, not xterm or the component. */
 export const terminalApi = {
   create: (
@@ -39,7 +50,7 @@ export const terminalApi = {
     initCommand?: string | null,
     allowResume?: boolean,
   ) =>
-    invoke<{ initCommand?: string; altScreen?: boolean } | void>("terminal_create", {
+    invoke<{ initCommand?: string; altScreen?: boolean; cliKind?: TerminalCliKind } | void>("terminal_create", {
       id,
       threadId,
       cwd,
@@ -53,6 +64,10 @@ export const terminalApi = {
   resize: (id: string, cols: number, rows: number) => invoke<void>("terminal_resize", { id, cols, rows }),
   ack: (id: string, bytes: number) => invoke<void>("terminal_ack", { id, bytes }),
   close: (id: string) => invoke<void>("terminal_close", { id }),
+  snapshot: (checkShellChildren?: string[]) =>
+    invoke<TerminalRuntimeSnapshotItem[]>("terminal_runtime_snapshot", {
+      checkShellChildren: checkShellChildren ?? [],
+    }),
 };
 function terminalGroup() {
   const [tabs, setTabs] = createSignal<TerminalTab[]>([]);
@@ -213,6 +228,10 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     initSent: false,
     initTimer: undefined as ReturnType<typeof setTimeout> | undefined,
     opened: false, disposed: false, ready: undefined as Promise<void> | undefined,
+    attached: false,
+    lastActiveAt: Date.now(),
+    detachedAt: 0,
+    cliKind: null as TerminalCliKind | null,
     channel: undefined as Channel<TerminalEvent> | undefined, input: Promise.resolve(), queuedInput: 0,
     composing: false,
     deferredFit: false,
@@ -334,14 +353,19 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       if (created && typeof created.initCommand === "string") {
         tab.effectiveInitCommand = normalizeInitCommand(created.initCommand);
       }
+      if (created?.cliKind === "antigravity" || created?.cliKind === "devin") {
+        tab.cliKind = created.cliKind;
+      }
       if (created?.altScreen && !tab.altScreen) {
         tab.setAltScreen(true);
       }
       ptySize = { cols, rows };
+      tab.lastActiveAt = Date.now();
       setStatus("running");
       // Don't gate input on resize: ConPTY can wait for a cursor reply.
       void syncPtySize();
       tab.scheduleInitCommand(600);
+      scheduleTerminalReclaim(5_000);
     },
   };
   function syncPtySize(): Promise<void> {
@@ -371,6 +395,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     : "workspace-terminal-instance";
   const send = (data: Uint8Array) => {
     if (tab.disposed || status() === "exited" || status() === "error") return;
+    tab.lastActiveAt = Date.now();
     if (tab.queuedInput + data.length > 1024 * 1024) {
       tab.writeErrorSeq += 1;
       setError("输入队列已满，请分段粘贴。");
@@ -486,6 +511,17 @@ export function createTerminalTab(
   cwd: string,
   options?: CreateTerminalTabOptions,
 ): TerminalTab {
+  if ([...groups.values()].reduce((n, value) => n + value.tabs().length, 0) >= 32) {
+    // 撞到硬上限前，先释放后台已退出/报错的无效标签，避免僵尸标签占满配额。
+    for (const g of groups.values()) {
+      for (const item of [...untrack(() => g.tabs())]) {
+        const st = untrack(item.status);
+        if (!item.disposed && !item.attached && (st === "exited" || st === "error")) {
+          void closeTerminalTab(g, item).catch(() => {});
+        }
+      }
+    }
+  }
   if ([...groups.values()].reduce((n, value) => n + value.tabs().length, 0) >= 32)
     throw new Error("最多保留 32 个终端标签，请先关闭不用的标签。");
   const names = new Set(group.tabs().map(tab => tab.title()));
@@ -541,6 +577,8 @@ export function setTerminalGroupFontSize(group: TerminalGroup, fontSize: number)
 }
 /** Remount the same instance; hiding the panel never restarts the shell. */
 export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus = true): () => void {
+  tab.attached = true;
+  tab.lastActiveAt = Date.now();
   parent.append(tab.host);
   applyTerminalTheme(tab.terminal, currentTerminalThemeMode());
   if (!tab.opened) {
@@ -633,6 +671,10 @@ export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus 
   });
   return () => {
     detached = true;
+    tab.attached = false;
+    const now = Date.now();
+    tab.detachedAt = now;
+    tab.lastActiveAt = now;
     cancelAnimationFrame(frame);
     observer.disconnect();
     tab.host.removeEventListener("wheel", onAltScreenWheel, { capture: true });
@@ -841,7 +883,9 @@ export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
       // ConPTY repaints on resize, and older builds need different wrap handling.
       tab.terminal.options.windowsPty = { backend: "conpty", buildNumber: event.build ?? undefined };
     } else if (event.type === "data") {
-      tab.lastOutputAt = Date.now();
+      const now = Date.now();
+      tab.lastOutputAt = now;
+      tab.lastActiveAt = now;
       // xterm's streaming decoder preserves UTF-8 characters split across reads.
       tab.terminal.write(Uint8Array.from(event.data), () => {
         if (!tab.disposed && tab.status() !== "exited") void terminalApi.ack(tab.id, event.data.length).catch((error) => {
@@ -970,6 +1014,247 @@ export async function dispatchRemoteTerminalAsk(
   return await sendTerminalKeySteps(tab, steps);
 }
 
-if (typeof window !== "undefined") window.addEventListener("pagehide", () => {
-  for (const group of groups.values()) for (const tab of group.tabs()) void closeTerminalTab(group, tab).catch(() => {});
-});
+export const TERMINAL_RECLAIM_INTERVAL_MS = 60_000;
+export const TERMINAL_DETACH_GRACE_MS = 30_000;
+export const TERMINAL_EXITED_IDLE_TTL_MS = 60_000;
+export const TERMINAL_CLI_IDLE_TTL_MS = 10 * 60_000;
+export const TERMINAL_SHELL_IDLE_TTL_MS = 20 * 60_000;
+export const TERMINAL_MAX_IDLE_CLI = 4;
+export const TERMINAL_MAX_IDLE_TOTAL = 6;
+
+export type TerminalReclaimCandidate = {
+  id: string;
+  threadId: string | null;
+  status: "starting" | "running" | "exited" | "error";
+  attached: boolean;
+  cliKind: TerminalCliKind | null;
+  lastActiveAt: number;
+  detachedAt: number;
+  guarded: boolean;
+  checkedShellChildren: boolean;
+  backend?: TerminalRuntimeSnapshotItem | null;
+};
+
+export type TerminalReclaimPolicy = {
+  now?: number;
+  detachGraceMs?: number;
+  exitedIdleTtlMs?: number;
+  cliIdleTtlMs?: number;
+  shellIdleTtlMs?: number;
+  maxIdleCli?: number;
+  maxIdleTotal?: number;
+};
+
+/**
+ * 纯策略：从当前所有终端标签中选出可安全自动回收（空闲 TTL 或超出 LRU 保活上限）的 ID 列表。
+ * 保证前台可见、正在运行、存在后台任务/排队消息、或普通 Shell 下仍有运行中子进程的终端绝不被回收。
+ */
+export function selectTerminalsToReclaim(
+  candidates: TerminalReclaimCandidate[],
+  policy?: TerminalReclaimPolicy,
+): string[] {
+  const now = policy?.now ?? Date.now();
+  const detachGraceMs = policy?.detachGraceMs ?? TERMINAL_DETACH_GRACE_MS;
+  const exitedIdleTtlMs = policy?.exitedIdleTtlMs ?? TERMINAL_EXITED_IDLE_TTL_MS;
+  const cliIdleTtlMs = policy?.cliIdleTtlMs ?? TERMINAL_CLI_IDLE_TTL_MS;
+  const shellIdleTtlMs = policy?.shellIdleTtlMs ?? TERMINAL_SHELL_IDLE_TTL_MS;
+  const maxIdleCli = policy?.maxIdleCli ?? TERMINAL_MAX_IDLE_CLI;
+  const maxIdleTotal = policy?.maxIdleTotal ?? TERMINAL_MAX_IDLE_TOTAL;
+
+  const toReclaim = new Set<string>();
+  const survivingCli: TerminalReclaimCandidate[] = [];
+  const survivingShell: TerminalReclaimCandidate[] = [];
+
+  for (const item of candidates) {
+    if (item.attached || item.guarded || item.status === "starting") continue;
+
+    const detachedMs = Math.max(0, now - (item.detachedAt || item.lastActiveAt));
+    if (item.status === "exited" || item.status === "error") {
+      if (detachedMs >= exitedIdleTtlMs) {
+        toReclaim.add(item.id);
+      }
+      continue;
+    }
+
+    const backend = item.backend;
+    if (!backend || backend.running || backend.taskCount > 0) continue;
+
+    const frontendIdleMs = Math.max(0, now - item.lastActiveAt);
+    const effectiveIdleMs = Math.min(frontendIdleMs, Math.max(0, backend.idleMs));
+    if (detachedMs < detachGraceMs || effectiveIdleMs < detachGraceMs) continue;
+
+    const cliKind = item.cliKind ?? backend.cliKind ?? null;
+    if (cliKind) {
+      if (effectiveIdleMs >= cliIdleTtlMs) {
+        toReclaim.add(item.id);
+      } else if (backend.phase === "idle" || backend.phase === "error") {
+        survivingCli.push(item);
+      }
+    } else {
+      if (!item.checkedShellChildren || backend.hasChildProcess) continue;
+      if (effectiveIdleMs >= shellIdleTtlMs) {
+        toReclaim.add(item.id);
+      } else {
+        survivingShell.push(item);
+      }
+    }
+  }
+
+  // CLI 后台空闲热进程 LRU 上限淘汰（与 Antigravity ACP 进程池保活规模保持一致）
+  survivingCli.sort((a, b) => a.lastActiveAt - b.lastActiveAt);
+  while (survivingCli.length > maxIdleCli) {
+    const victim = survivingCli.shift();
+    if (victim) toReclaim.add(victim.id);
+  }
+
+  // 总后台空闲终端 LRU 上限淘汰：优先淘汰可无感 --resume 的 CLI 终端，再淘汰无子进程的普通 Shell
+  survivingShell.sort((a, b) => a.lastActiveAt - b.lastActiveAt);
+  let totalSurviving = survivingCli.length + survivingShell.length;
+  while (totalSurviving > maxIdleTotal) {
+    const victim = survivingCli.shift() ?? survivingShell.shift();
+    if (!victim) break;
+    toReclaim.add(victim.id);
+    totalSurviving -= 1;
+  }
+
+  return [...toReclaim];
+}
+
+type TerminalReclaimGuard = (threadId: string) => boolean;
+const reclaimGuards = new Set<TerminalReclaimGuard>();
+let reclaimInFlight = false;
+let reclaimDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+let reclaimIntervalTimer: ReturnType<typeof setInterval> | undefined;
+
+export function registerTerminalReclaimGuard(guard: TerminalReclaimGuard): () => void {
+  reclaimGuards.add(guard);
+  return () => {
+    reclaimGuards.delete(guard);
+  };
+}
+
+function isThreadGuardedFromReclaim(threadId: string | null): boolean {
+  if (!threadId) return false;
+  for (const guard of reclaimGuards) {
+    try {
+      if (guard(threadId)) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function scheduleTerminalReclaim(delayMs = 5_000): void {
+  if (typeof window === "undefined") return;
+  if (reclaimDebounceTimer !== undefined) clearTimeout(reclaimDebounceTimer);
+  reclaimDebounceTimer = setTimeout(() => {
+    reclaimDebounceTimer = undefined;
+    void reclaimIdleTerminals();
+  }, Math.max(250, delayMs));
+}
+
+export async function reclaimIdleTerminals(policy?: TerminalReclaimPolicy): Promise<string[]> {
+  if (reclaimInFlight) return [];
+  reclaimInFlight = true;
+  try {
+    const now = policy?.now ?? Date.now();
+    const detachGraceMs = policy?.detachGraceMs ?? TERMINAL_DETACH_GRACE_MS;
+    const shellIdleTtlMs = policy?.shellIdleTtlMs ?? TERMINAL_SHELL_IDLE_TTL_MS;
+    const maxIdleTotal = policy?.maxIdleTotal ?? TERMINAL_MAX_IDLE_TOTAL;
+
+    const entries: Array<{ group: TerminalGroup; tab: TerminalTab; status: "starting" | "running" | "exited" | "error" }> = [];
+    let detachedRunningCount = 0;
+    for (const group of groups.values()) {
+      for (const tab of [...untrack(() => group.tabs())]) {
+        if (tab.disposed) continue;
+        const status = untrack(tab.status);
+        entries.push({ group, tab, status });
+        if (!tab.attached && status === "running") {
+          detachedRunningCount += 1;
+        }
+      }
+    }
+    if (entries.length === 0) return [];
+
+    const hasDetachedRunning = detachedRunningCount > 0;
+    const checkShellChildren: string[] = [];
+    if (hasDetachedRunning) {
+      for (const { tab, status } of entries) {
+        if (tab.attached || status !== "running" || tab.cliKind !== null) continue;
+        if (isThreadGuardedFromReclaim(tab.threadId)) continue;
+        const detachedMs = Math.max(0, now - (tab.detachedAt || tab.lastActiveAt));
+        const idleMs = Math.max(0, now - tab.lastActiveAt);
+        if (
+          detachedMs >= detachGraceMs &&
+          (idleMs >= shellIdleTtlMs || detachedRunningCount > maxIdleTotal)
+        ) {
+          checkShellChildren.push(tab.id);
+        }
+      }
+    }
+    const checkedShellSet = new Set(checkShellChildren);
+
+    let backendMap: Map<string, TerminalRuntimeSnapshotItem> | null = null;
+    if (hasDetachedRunning) {
+      try {
+        const snapshot = await terminalApi.snapshot(checkShellChildren);
+        if (Array.isArray(snapshot)) {
+          backendMap = new Map(snapshot.map((item) => [item.id, item]));
+        }
+      } catch {
+        // 无法获取后端运行态（如测试 mock 环境）时，仅允许回收前端已明确退出的旧标签，绝不误杀运行中终端。
+        backendMap = null;
+      }
+    }
+
+    const candidates: TerminalReclaimCandidate[] = entries.map(({ tab, status }) => ({
+      id: tab.id,
+      threadId: tab.threadId,
+      status,
+      attached: tab.attached || tab.host.isConnected,
+      cliKind: tab.cliKind,
+      lastActiveAt: tab.lastActiveAt,
+      detachedAt: tab.detachedAt,
+      guarded: isThreadGuardedFromReclaim(tab.threadId),
+      checkedShellChildren: checkedShellSet.has(tab.id),
+      backend: backendMap?.get(tab.id) ?? null,
+    }));
+
+    const victimIds = selectTerminalsToReclaim(candidates, { ...policy, now });
+    if (victimIds.length === 0) return [];
+
+    const victimSet = new Set(victimIds);
+    const closed: string[] = [];
+    for (const { group, tab } of entries) {
+      if (!victimSet.has(tab.id) || tab.disposed || tab.attached || tab.host.isConnected) continue;
+      if (isThreadGuardedFromReclaim(tab.threadId)) continue;
+      try {
+        await closeTerminalTab(group, tab);
+        closed.push(tab.id);
+      } catch {
+        // 忽略并发已关闭错误
+      }
+    }
+    return closed;
+  } finally {
+    reclaimInFlight = false;
+  }
+}
+
+if (typeof window !== "undefined") {
+  reclaimIntervalTimer = setInterval(() => {
+    void reclaimIdleTerminals();
+  }, TERMINAL_RECLAIM_INTERVAL_MS);
+  window.addEventListener("pagehide", () => {
+    if (reclaimDebounceTimer !== undefined) {
+      clearTimeout(reclaimDebounceTimer);
+      reclaimDebounceTimer = undefined;
+    }
+    if (reclaimIntervalTimer !== undefined) {
+      clearInterval(reclaimIntervalTimer);
+      reclaimIntervalTimer = undefined;
+    }
+    for (const group of groups.values()) for (const tab of group.tabs()) void closeTerminalTab(group, tab).catch(() => {});
+  });
+}

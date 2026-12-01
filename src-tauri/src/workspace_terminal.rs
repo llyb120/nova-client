@@ -5,15 +5,24 @@ use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, Master
 use regex::Regex;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
 };
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State, Webview};
 const MAX_TERMINALS: usize = 32;
 const OUTPUT_WINDOW: usize = 128 * 1024;
 const INPUT_LIMIT: usize = 64 * 1024;
+const WATCHER_ACTIVE_POLL_MS: u64 = 250;
+const WATCHER_IDLE_POLL_MS: u64 = 1500;
+const WATCHER_IDLE_BACKOFF_TICKS: u32 = 8;
+const DEVIN_LOG_DISCOVER_EMPTY_SECS: u64 = 1;
+const DEVIN_LOG_DISCOVER_TRACKED_SECS: u64 = 10;
+const DEVIN_LOG_DISCOVER_IDLE_SECS: u64 = 30;
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum TerminalEvent {
@@ -39,14 +48,30 @@ struct Flow {
 }
 struct Session {
     thread_id: Option<String>,
+    cli_kind: Option<TerminalCliKind>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
+    last_activity_ms: AtomicI64,
+    watcher_notify: tokio::sync::Notify,
     flow: Mutex<Flow>,
     ready: Condvar,
 }
 impl Session {
+    fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(crate::threads::now_ms(), Ordering::Relaxed);
+    }
+    fn touch_input_activity(&self) {
+        self.touch_activity();
+        self.watcher_notify.notify_waiters();
+    }
+    fn idle_ms(&self, now_ms: i64) -> u64 {
+        now_ms
+            .saturating_sub(self.last_activity_ms.load(Ordering::Relaxed))
+            .max(0) as u64
+    }
     fn stop(&self) {
         let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
         if flow.closed {
@@ -58,6 +83,7 @@ impl Session {
         // The output thread must drain while process termination/ConPTY close
         // runs. Never hold its flow-control mutex across blocking OS calls.
         drop(flow);
+        self.watcher_notify.notify_waiters();
         if !reaped {
             if let Some(pid) = self.pid {
                 crate::acp::kill_process_tree(pid);
@@ -77,6 +103,7 @@ impl Session {
     fn finish(&self) {
         self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         self.ready.notify_all();
+        self.watcher_notify.notify_waiters();
     }
     fn acknowledge(&self, bytes: usize) {
         let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,6 +142,13 @@ pub(crate) enum TerminalCliKind {
 }
 
 impl TerminalCliKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Devin => "devin",
+        }
+    }
+
     fn done_notification(self, is_error: bool) -> &'static str {
         match (self, is_error) {
             (Self::Antigravity, true) => "反重力 CLI 执行出错",
@@ -123,6 +157,22 @@ impl TerminalCliKind {
             (Self::Devin, false) => "Devin CLI 已完成",
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSessionRuntimeInfo {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    pub running: bool,
+    pub task_count: u64,
+    pub idle_ms: u64,
+    pub has_child_process: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,6 +443,7 @@ impl TerminalManager {
                 .cloned()
         }
         .ok_or_else(|| "终端未运行".to_string())?;
+        session.touch_input_activity();
         let mut writer = session.writer.lock().map_err(|e| e.to_string())?;
         writer
             .write_all(data)
@@ -412,6 +463,61 @@ impl TerminalManager {
         for session in sessions {
             session.stop();
         }
+    }
+    /// 返回所有活跃 PTY 会话的运行状态快照，供前端空闲自动回收与 LRU 淘汰决策。
+    /// 仅对 `check_shell_children` 指定的普通 Shell 会话做一次进程快照检测子进程，避免无谓开销。
+    pub fn runtime_snapshot(
+        &self,
+        check_shell_children: &HashSet<String>,
+    ) -> Vec<TerminalSessionRuntimeInfo> {
+        let now = crate::threads::now_ms();
+        let sessions: Vec<(String, Arc<Session>)> = {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|(_, s)| !s.is_closed())
+                .map(|(id, s)| (id.clone(), s.clone()))
+                .collect()
+        };
+        let states_snapshot: HashMap<String, AgySessionState> = {
+            let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
+            states.clone()
+        };
+
+        let mut pids_to_check = Vec::new();
+        for (id, session) in &sessions {
+            if session.cli_kind.is_none() && check_shell_children.contains(id) {
+                if let Some(pid) = session.pid {
+                    pids_to_check.push(pid);
+                }
+            }
+        }
+        let busy_roots = if pids_to_check.is_empty() {
+            HashSet::new()
+        } else {
+            crate::acp::busy_descendant_roots(&pids_to_check)
+        };
+
+        sessions
+            .into_iter()
+            .map(|(id, session)| {
+                let state = states_snapshot.get(&id);
+                let phase = state.map(|s| s.phase);
+                let task_count = state.and_then(|s| s.task_count).unwrap_or(0);
+                let running = phase.is_some_and(AgyAgentPhase::is_running) || task_count > 0;
+                let has_child_process = session.cli_kind.is_none()
+                    && session.pid.is_some_and(|pid| busy_roots.contains(&pid));
+                TerminalSessionRuntimeInfo {
+                    id,
+                    thread_id: session.thread_id.clone(),
+                    cli_kind: session.cli_kind.map(|k| k.as_str().to_string()),
+                    phase: phase.map(|p| p.as_str().to_string()),
+                    running,
+                    task_count,
+                    idle_ms: session.idle_ms(now),
+                    has_child_process,
+                }
+            })
+            .collect()
     }
 }
 pub(crate) fn require_main(webview: &Webview) -> Result<(), String> {
@@ -459,6 +565,9 @@ pub struct TerminalCreateResult {
     /// Windows ConPTY 会吞掉 `\x1b[?1049h` 与 `\x1b[?1000h`，前端据此禁用冗余 scrollback 并在无原生鼠标追踪时桥接滚轮。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alt_screen: bool,
+    /// 可自动 `--resume` 续聊的托管 CLI 类型（`"antigravity"` / `"devin"`），普通 Shell 为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_kind: Option<&'static str>,
 }
 
 const AGY_LOG_ENV_VAR: &str = "NOVA_AGY_LOG_FILE";
@@ -2763,6 +2872,71 @@ fn apply_devin_thread_update(
     }
 }
 
+fn watcher_poll_interval(busy: bool, quiet_ticks: u32) -> std::time::Duration {
+    let ms = if busy || quiet_ticks < WATCHER_IDLE_BACKOFF_TICKS {
+        WATCHER_ACTIVE_POLL_MS
+    } else {
+        WATCHER_IDLE_POLL_MS
+    };
+    std::time::Duration::from_millis(ms)
+}
+
+fn should_discover_devin_logs(
+    has_tracked_logs: bool,
+    busy: bool,
+    last_scan: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    let Some(last) = last_scan else {
+        return true;
+    };
+    let interval_secs = if !has_tracked_logs {
+        DEVIN_LOG_DISCOVER_EMPTY_SECS
+    } else if busy {
+        DEVIN_LOG_DISCOVER_TRACKED_SECS
+    } else {
+        DEVIN_LOG_DISCOVER_IDLE_SECS
+    };
+    now.saturating_duration_since(last) >= std::time::Duration::from_secs(interval_secs)
+}
+
+fn discover_devin_log_files(
+    logs_dir: &Path,
+    root_pid: u32,
+    started_at: std::time::SystemTime,
+    existing: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let pids = crate::acp::descendant_pids(root_pid);
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if existing.contains(&path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(log_pid) = devin_log_file_pid(name) else {
+            continue;
+        };
+        if !pids.contains(&log_pid) {
+            continue;
+        }
+        let recent = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .is_none_or(|mtime| mtime >= started_at);
+        if recent {
+            found.push(path);
+        }
+    }
+    found
+}
+
 fn spawn_devin_session_watcher(
     app: AppHandle,
     manager: TerminalManager,
@@ -2782,44 +2956,50 @@ fn spawn_devin_session_watcher(
     tauri::async_runtime::spawn(async move {
         let mut tracked_logs: HashMap<PathBuf, (u64, Vec<u8>)> = HashMap::new();
         let mut active_devin_id = initial_session_id;
+        let mut current_phase: Option<AgyAgentPhase> = None;
         let mut saw_prompt = false;
         let mut turn_completed = false;
         let mut prompt_title_applied = false;
         let mut summary_title_applied = false;
         let mut title_attempts = 0u8;
         let mut last_title_probe: Option<std::time::Instant> = None;
+        let mut last_log_discover: Option<std::time::Instant> = None;
         let mut last_transcript_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)> = None;
         let mut last_turns: Option<Vec<AgyTurn>> = None;
+        let mut quiet_ticks = 0u32;
 
         loop {
+            let wake = session.watcher_notify.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+
             let closing = session.is_closed();
+            let mut had_activity = false;
 
             if let Some(ref dir) = cli_dir {
                 let logs_dir = dir.join("logs");
                 if let Some(pid) = root_pid {
-                    let pids = crate::acp::descendant_pids(pid);
-                    if let Ok(entries) = std::fs::read_dir(&logs_dir) {
-                        for entry in entries.flatten() {
-                            let path = entry.path();
-                            if tracked_logs.contains_key(&path) {
-                                continue;
-                            }
-                            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                                continue;
-                            };
-                            let Some(log_pid) = devin_log_file_pid(name) else {
-                                continue;
-                            };
-                            if !pids.contains(&log_pid) {
-                                continue;
-                            }
-                            let recent = entry
-                                .metadata()
-                                .ok()
-                                .and_then(|m| m.modified().ok())
-                                .is_none_or(|mtime| mtime >= started_at);
-                            if recent {
+                    let now = std::time::Instant::now();
+                    let busy_phase = current_phase.is_some_and(AgyAgentPhase::is_running);
+                    if (closing && tracked_logs.is_empty())
+                        || should_discover_devin_logs(
+                            !tracked_logs.is_empty(),
+                            busy_phase,
+                            last_log_discover,
+                            now,
+                        )
+                    {
+                        last_log_discover = Some(now);
+                        let existing: HashSet<PathBuf> = tracked_logs.keys().cloned().collect();
+                        let logs_dir_clone = logs_dir.clone();
+                        if let Ok(discovered) = tokio::task::spawn_blocking(move || {
+                            discover_devin_log_files(&logs_dir_clone, pid, started_at, &existing)
+                        })
+                        .await
+                        {
+                            for path in discovered {
                                 tracked_logs.insert(path, (0, Vec::new()));
+                                had_activity = true;
                             }
                         }
                     }
@@ -2831,72 +3011,79 @@ fn spawn_devin_session_watcher(
                     let Some((offset, carry)) = tracked_logs.get_mut(&log_path) else {
                         continue;
                     };
-                    let Ok(mut file) = std::fs::File::open(&log_path) else {
-                        continue;
-                    };
-                    let Ok(meta) = file.metadata() else {
+                    let Ok(meta) = std::fs::metadata(&log_path) else {
                         continue;
                     };
                     if meta.len() < *offset {
                         *offset = 0;
                         carry.clear();
                     }
-                    if meta.len() > *offset && file.seek(SeekFrom::Start(*offset)).is_ok() {
-                        let mut chunk = Vec::new();
-                        if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
-                            *offset += chunk.len() as u64;
-                            carry.extend_from_slice(&chunk);
-                            let complete_end = if closing {
-                                carry.len()
-                            } else {
-                                carry
-                                    .iter()
-                                    .rposition(|&b| b == b'\n')
-                                    .map(|i| i + 1)
-                                    .unwrap_or(0)
-                            };
-                            if complete_end > 0 {
-                                let text =
-                                    String::from_utf8_lossy(&carry[..complete_end]).into_owned();
-                                carry.drain(..complete_end);
-                                for line in text.lines() {
-                                    let (found_sid, found_phase) = parse_devin_log_line(line);
-                                    if bind_conversation {
-                                        if let Some(sid) = found_sid.as_deref() {
-                                            if active_devin_id.as_deref() != Some(sid) {
-                                                active_devin_id = Some(sid.to_string());
-                                                prompt_title_applied = false;
-                                                summary_title_applied = false;
-                                                title_attempts = 0;
-                                                last_title_probe = None;
-                                                last_transcript_stamp = None;
-                                                last_turns = None;
-                                                apply_devin_thread_update(
-                                                    &app,
-                                                    &thread_id,
-                                                    Some(sid),
-                                                    None,
-                                                    false,
-                                                );
+                    if meta.len() > *offset {
+                        let Ok(mut file) = std::fs::File::open(&log_path) else {
+                            continue;
+                        };
+                        if file.seek(SeekFrom::Start(*offset)).is_ok() {
+                            let mut chunk = Vec::new();
+                            if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
+                                *offset += chunk.len() as u64;
+                                had_activity = true;
+                                session.touch_activity();
+                                carry.extend_from_slice(&chunk);
+                                let complete_end = if closing {
+                                    carry.len()
+                                } else {
+                                    carry
+                                        .iter()
+                                        .rposition(|&b| b == b'\n')
+                                        .map(|i| i + 1)
+                                        .unwrap_or(0)
+                                };
+                                if complete_end > 0 {
+                                    let text = String::from_utf8_lossy(&carry[..complete_end])
+                                        .into_owned();
+                                    carry.drain(..complete_end);
+                                    for line in text.lines() {
+                                        let (found_sid, found_phase) = parse_devin_log_line(line);
+                                        if bind_conversation {
+                                            if let Some(sid) = found_sid.as_deref() {
+                                                if active_devin_id.as_deref() != Some(sid) {
+                                                    active_devin_id = Some(sid.to_string());
+                                                    prompt_title_applied = false;
+                                                    summary_title_applied = false;
+                                                    title_attempts = 0;
+                                                    last_title_probe = None;
+                                                    last_transcript_stamp = None;
+                                                    last_turns = None;
+                                                    apply_devin_thread_update(
+                                                        &app,
+                                                        &thread_id,
+                                                        Some(sid),
+                                                        None,
+                                                        false,
+                                                    );
+                                                }
                                             }
                                         }
-                                    }
-                                    if let Some(phase) = found_phase {
-                                        if line.contains("REPL ready; starting event loop") && saw_prompt {
-                                            continue;
+                                        if let Some(phase) = found_phase {
+                                            if line.contains("REPL ready; starting event loop")
+                                                && saw_prompt
+                                            {
+                                                continue;
+                                            }
+                                            current_phase = Some(phase);
+                                            if phase.is_running() {
+                                                saw_prompt = true;
+                                            } else if phase == AgyAgentPhase::Idle && saw_prompt {
+                                                turn_completed = true;
+                                            }
+                                            manager.apply_cli_phase(
+                                                &app,
+                                                &session_id,
+                                                &thread_id,
+                                                TerminalCliKind::Devin,
+                                                phase,
+                                            );
                                         }
-                                        if phase.is_running() {
-                                            saw_prompt = true;
-                                        } else if phase == AgyAgentPhase::Idle && saw_prompt {
-                                            turn_completed = true;
-                                        }
-                                        manager.apply_cli_phase(
-                                            &app,
-                                            &session_id,
-                                            &thread_id,
-                                            TerminalCliKind::Devin,
-                                            phase,
-                                        );
                                     }
                                 }
                             }
@@ -2914,7 +3101,12 @@ fn spawn_devin_session_watcher(
                         || last_transcript_stamp != transcript_stamp
                     {
                         last_transcript_stamp = transcript_stamp;
-                        let turns = read_devin_transcript_turns(&transcript_path);
+                        let transcript_for_read = transcript_path.clone();
+                        let turns = tokio::task::spawn_blocking(move || {
+                            read_devin_transcript_turns(&transcript_for_read)
+                        })
+                        .await
+                        .unwrap_or_default();
                         if bind_conversation && !prompt_title_applied && !summary_title_applied {
                             if let Some(first_title) =
                                 turns.first().and_then(|t| format_prompt_title(&t.prompt))
@@ -2930,6 +3122,8 @@ fn spawn_devin_session_watcher(
                             }
                         }
                         if last_turns.as_ref() != Some(&turns) {
+                            had_activity = true;
+                            session.touch_activity();
                             let _ = app.emit(
                                 EV_TERMINAL_AGY_TURNS,
                                 serde_json::json!({
@@ -2971,7 +3165,19 @@ fn spawn_devin_session_watcher(
                 manager.clear_agy_session(&app, &session_id);
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let busy = had_activity || current_phase.is_some_and(AgyAgentPhase::is_running);
+            if busy {
+                quiet_ticks = 0;
+            } else {
+                quiet_ticks = quiet_ticks.saturating_add(1);
+            }
+            let delay = watcher_poll_interval(busy, quiet_ticks);
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = wake => {
+                    quiet_ticks = 0;
+                }
+            }
         }
     });
 }
@@ -2994,81 +3200,104 @@ fn spawn_agy_session_watcher(
         let mut offset = 0u64;
         let mut carry = Vec::<u8>::new();
         let mut active_conv_id = initial_conv_id;
+        let mut current_phase: Option<AgyAgentPhase> = None;
         let mut seen_any_phase = false;
         let mut prompt_title_applied = false;
         let mut summary_title_applied = false;
+        let mut last_state_stamp: Option<(Option<std::time::SystemTime>, u64)> = None;
         let mut last_state_text: Option<String> = None;
         let mut last_task_count: Option<u64> = None;
+        let mut last_annotation_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)> = None;
         let mut last_history_stamp: Option<(Option<std::time::SystemTime>, u64)> = None;
         let mut last_transcript_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)> = None;
         let mut last_prompts: Option<Vec<AgyUserPrompt>> = None;
         let mut last_turns: Option<Vec<AgyTurn>> = None;
+        let mut quiet_ticks = 0u32;
 
         loop {
+            let wake = session.watcher_notify.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+
             let closing = session.is_closed();
+            let mut had_activity = false;
             let mut task_count_changed = false;
             if let Some(ref sp) = state_path {
-                if let Ok(text) = std::fs::read_to_string(sp) {
-                    if closing || last_state_text.as_deref() != Some(text.as_str()) {
-                        last_state_text = Some(text.clone());
-                        if let Some(snap) = parse_agy_state_snapshot(&text) {
-                            if last_task_count != Some(snap.task_count) {
-                                last_task_count = Some(snap.task_count);
-                                task_count_changed = true;
-                            }
-                            if let Some(phase) = snap.phase {
-                                seen_any_phase = true;
-                                manager.apply_agy_phase_with_tasks(
-                                    &app,
-                                    &session_id,
-                                    &thread_id,
-                                    phase,
-                                    snap.task_count,
-                                );
-                            }
-                            if let Some(quota_obj) = snap.quota.as_ref() {
-                                if let Some(quota_snap) =
-                                    crate::antigravity::core::quota::parse_antigravity_state_quota(
-                                        quota_obj,
-                                        account_id.clone(),
-                                        crate::threads::now_ms(),
-                                    )
-                                {
-                                    app.state::<AppState>()
-                                        .antigravity
-                                        .ingest_live_quota_snapshot(quota_snap);
+                let state_stamp = std::fs::metadata(sp)
+                    .ok()
+                    .map(|meta| (meta.modified().ok(), meta.len()));
+                if state_stamp.is_some()
+                    && (closing || last_state_text.is_none() || last_state_stamp != state_stamp)
+                {
+                    last_state_stamp = state_stamp;
+                    if let Ok(text) = std::fs::read_to_string(sp) {
+                        if closing || last_state_text.as_deref() != Some(text.as_str()) {
+                            had_activity = true;
+                            last_state_text = Some(text.clone());
+                            if let Some(snap) = parse_agy_state_snapshot(&text) {
+                                if last_task_count != Some(snap.task_count) {
+                                    last_task_count = Some(snap.task_count);
+                                    task_count_changed = true;
                                 }
-                            }
-                            if bind_conversation {
-                                if let Some(cid) = snap.conversation_id.as_deref() {
-                                    if active_conv_id.as_deref() != Some(cid) {
-                                        active_conv_id = Some(cid.to_string());
-                                        prompt_title_applied = false;
-                                        summary_title_applied = false;
-                                        last_history_stamp = None;
-                                        last_transcript_stamp = None;
-                                        last_prompts = None;
-                                        last_turns = None;
-                                        apply_agy_thread_update(
-                                            &app,
-                                            &thread_id,
-                                            Some(cid),
-                                            None,
-                                            false,
-                                        );
+                                if let Some(phase) = snap.phase {
+                                    seen_any_phase = true;
+                                    current_phase = Some(phase);
+                                    if phase.is_running() || snap.task_count > 0 {
+                                        session.touch_activity();
+                                    }
+                                    manager.apply_agy_phase_with_tasks(
+                                        &app,
+                                        &session_id,
+                                        &thread_id,
+                                        phase,
+                                        snap.task_count,
+                                    );
+                                }
+                                if let Some(quota_obj) = snap.quota.as_ref() {
+                                    if let Some(quota_snap) =
+                                        crate::antigravity::core::quota::parse_antigravity_state_quota(
+                                            quota_obj,
+                                            account_id.clone(),
+                                            crate::threads::now_ms(),
+                                        )
+                                    {
+                                        app.state::<AppState>()
+                                            .antigravity
+                                            .ingest_live_quota_snapshot(quota_snap);
                                     }
                                 }
-                                if let Some(title) = snap.title.as_deref() {
-                                    if !summary_title_applied {
-                                        apply_agy_thread_update(
-                                            &app,
-                                            &thread_id,
-                                            active_conv_id.as_deref(),
-                                            Some(title),
-                                            true,
-                                        );
-                                        summary_title_applied = true;
-                                        prompt_title_applied = true;
+                                if bind_conversation {
+                                    if let Some(cid) = snap.conversation_id.as_deref() {
+                                        if active_conv_id.as_deref() != Some(cid) {
+                                            active_conv_id = Some(cid.to_string());
+                                            prompt_title_applied = false;
+                                            summary_title_applied = false;
+                                            last_annotation_stamp = None;
+                                            last_history_stamp = None;
+                                            last_transcript_stamp = None;
+                                            last_prompts = None;
+                                            last_turns = None;
+                                            apply_agy_thread_update(
+                                                &app,
+                                                &thread_id,
+                                                Some(cid),
+                                                None,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    if let Some(title) = snap.title.as_deref() {
+                                        if !summary_title_applied {
+                                            apply_agy_thread_update(
+                                                &app,
+                                                &thread_id,
+                                                active_conv_id.as_deref(),
+                                                Some(title),
+                                                true,
+                                            );
+                                            summary_title_applied = true;
+                                            prompt_title_applied = true;
+                                        }
                                     }
                                 }
                             }
@@ -3077,53 +3306,64 @@ fn spawn_agy_session_watcher(
                 }
             }
 
-            if let Ok(mut file) = std::fs::File::open(&log_path) {
-                if let Ok(meta) = file.metadata() {
-                    if meta.len() < offset {
-                        offset = 0;
-                        carry.clear();
-                    }
-                    if meta.len() > offset && file.seek(SeekFrom::Start(offset)).is_ok() {
-                        let mut chunk = Vec::new();
-                        if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
-                            offset += chunk.len() as u64;
-                            carry.extend_from_slice(&chunk);
-                            let complete_end = if closing {
-                                carry.len()
-                            } else {
-                                carry
-                                    .iter()
-                                    .rposition(|&b| b == b'\n')
-                                    .map(|i| i + 1)
-                                    .unwrap_or(0)
-                            };
-                            if complete_end > 0 {
-                                let text =
-                                    String::from_utf8_lossy(&carry[..complete_end]).into_owned();
-                                carry.drain(..complete_end);
-                                if let Some(phase) =
-                                    extract_agy_log_phase_signal(&text, seen_any_phase)
-                                {
-                                    seen_any_phase = true;
-                                    manager.apply_agy_phase(&app, &session_id, &thread_id, phase);
-                                }
-                                if bind_conversation {
-                                    for cid in extract_agy_conversation_ids(&text) {
-                                        if active_conv_id.as_deref() != Some(cid.as_str()) {
-                                            active_conv_id = Some(cid.clone());
-                                            prompt_title_applied = false;
-                                            summary_title_applied = false;
-                                            last_history_stamp = None;
-                                            last_transcript_stamp = None;
-                                            last_prompts = None;
-                                            last_turns = None;
-                                            apply_agy_thread_update(
-                                                &app,
-                                                &thread_id,
-                                                Some(&cid),
-                                                None,
-                                                false,
-                                            );
+            if let Ok(meta) = std::fs::metadata(&log_path) {
+                if meta.len() < offset {
+                    offset = 0;
+                    carry.clear();
+                }
+                if meta.len() > offset {
+                    if let Ok(mut file) = std::fs::File::open(&log_path) {
+                        if file.seek(SeekFrom::Start(offset)).is_ok() {
+                            let mut chunk = Vec::new();
+                            if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
+                                offset += chunk.len() as u64;
+                                had_activity = true;
+                                session.touch_activity();
+                                carry.extend_from_slice(&chunk);
+                                let complete_end = if closing {
+                                    carry.len()
+                                } else {
+                                    carry
+                                        .iter()
+                                        .rposition(|&b| b == b'\n')
+                                        .map(|i| i + 1)
+                                        .unwrap_or(0)
+                                };
+                                if complete_end > 0 {
+                                    let text = String::from_utf8_lossy(&carry[..complete_end])
+                                        .into_owned();
+                                    carry.drain(..complete_end);
+                                    if let Some(phase) =
+                                        extract_agy_log_phase_signal(&text, seen_any_phase)
+                                    {
+                                        seen_any_phase = true;
+                                        current_phase = Some(phase);
+                                        manager.apply_agy_phase(
+                                            &app,
+                                            &session_id,
+                                            &thread_id,
+                                            phase,
+                                        );
+                                    }
+                                    if bind_conversation {
+                                        for cid in extract_agy_conversation_ids(&text) {
+                                            if active_conv_id.as_deref() != Some(cid.as_str()) {
+                                                active_conv_id = Some(cid.clone());
+                                                prompt_title_applied = false;
+                                                summary_title_applied = false;
+                                                last_annotation_stamp = None;
+                                                last_history_stamp = None;
+                                                last_transcript_stamp = None;
+                                                last_prompts = None;
+                                                last_turns = None;
+                                                apply_agy_thread_update(
+                                                    &app,
+                                                    &thread_id,
+                                                    Some(&cid),
+                                                    None,
+                                                    false,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -3137,17 +3377,25 @@ fn spawn_agy_session_watcher(
                 if let (Some(cid), Some(dir)) = (active_conv_id.as_deref(), cli_dir.as_deref()) {
                     if !summary_title_applied {
                         let annotation_path = dir.join("annotations").join(format!("{cid}.pbtxt"));
-                        if let Ok(pbtxt) = std::fs::read_to_string(&annotation_path) {
-                            if let Some(title) = read_agy_annotation_title(&pbtxt) {
-                                apply_agy_thread_update(
-                                    &app,
-                                    &thread_id,
-                                    Some(cid),
-                                    Some(&title),
-                                    true,
-                                );
-                                summary_title_applied = true;
-                                prompt_title_applied = true;
+                        let annotation_stamp = std::fs::metadata(&annotation_path)
+                            .ok()
+                            .map(|meta| (annotation_path.clone(), meta.modified().ok(), meta.len()));
+                        if annotation_stamp.is_some()
+                            && last_annotation_stamp != annotation_stamp
+                        {
+                            last_annotation_stamp = annotation_stamp;
+                            if let Ok(pbtxt) = std::fs::read_to_string(&annotation_path) {
+                                if let Some(title) = read_agy_annotation_title(&pbtxt) {
+                                    apply_agy_thread_update(
+                                        &app,
+                                        &thread_id,
+                                        Some(cid),
+                                        Some(&title),
+                                        true,
+                                    );
+                                    summary_title_applied = true;
+                                    prompt_title_applied = true;
+                                }
                             }
                         }
                         if !summary_title_applied && !prompt_title_applied {
@@ -3175,8 +3423,16 @@ fn spawn_agy_session_watcher(
                     if closing || last_prompts.is_none() || last_history_stamp.as_ref() != Some(&stamp) {
                         last_history_stamp = Some(stamp);
                         history_changed = true;
-                        let prompts = read_agy_user_prompts(&history_path, cid);
+                        let history_for_read = history_path.clone();
+                        let cid_owned = cid.to_string();
+                        let prompts = tokio::task::spawn_blocking(move || {
+                            read_agy_user_prompts(&history_for_read, &cid_owned)
+                        })
+                        .await
+                        .unwrap_or_default();
                         if last_prompts.as_ref() != Some(&prompts) {
+                            had_activity = true;
+                            session.touch_activity();
                             let _ = app.emit(
                                 EV_TERMINAL_AGY_PROMPTS,
                                 serde_json::json!({
@@ -3200,9 +3456,17 @@ fn spawn_agy_session_watcher(
                     || last_transcript_stamp != transcript_stamp
                 {
                     last_transcript_stamp = transcript_stamp;
-                    let mut turns = read_agy_turns(dir, cid);
+                    let dir_for_read = dir.to_path_buf();
+                    let cid_owned = cid.to_string();
+                    let mut turns = tokio::task::spawn_blocking(move || {
+                        read_agy_turns(&dir_for_read, &cid_owned)
+                    })
+                    .await
+                    .unwrap_or_default();
                     reconcile_agy_turns_with_live_task_count(&mut turns, last_task_count);
                     if last_turns.as_ref() != Some(&turns) {
+                        had_activity = true;
+                        session.touch_activity();
                         let _ = app.emit(
                             EV_TERMINAL_AGY_TURNS,
                             serde_json::json!({
@@ -3220,7 +3484,21 @@ fn spawn_agy_session_watcher(
                 manager.clear_agy_session(&app, &session_id);
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let busy = had_activity
+                || current_phase.is_some_and(AgyAgentPhase::is_running)
+                || last_task_count.unwrap_or(0) > 0;
+            if busy {
+                quiet_ticks = 0;
+            } else {
+                quiet_ticks = quiet_ticks.saturating_add(1);
+            }
+            let delay = watcher_poll_interval(busy, quiet_ticks);
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = wake => {
+                    quiet_ticks = 0;
+                }
+            }
         }
         let _ = std::fs::remove_file(&log_path);
         if let Some(sp) = state_path {
@@ -3572,6 +3850,21 @@ fn start<F>(
 where
     F: Fn(TerminalEvent) -> Result<(), String> + Send + 'static,
 {
+    start_with_kind(manager, id, thread_id, None, command, size, send)
+}
+
+fn start_with_kind<F>(
+    manager: TerminalManager,
+    id: String,
+    thread_id: Option<String>,
+    cli_kind: Option<TerminalCliKind>,
+    command: CommandBuilder,
+    size: PtySize,
+    send: F,
+) -> Result<(), String>
+where
+    F: Fn(TerminalEvent) -> Result<(), String> + Send + 'static,
+{
     // The channel must configure xterm before any ConPTY output can arrive.
     #[cfg(windows)]
     send(TerminalEvent::WindowsPty {
@@ -3594,12 +3887,20 @@ where
         .spawn_command(command)
         .map_err(|e| format!("启动终端失败，请检查程序和参数：{e}"))?;
     drop(pair.slave);
+    let pid = child.process_id();
+    if let Some(pid) = pid {
+        // 挂入全局 KILL_ON_JOB_CLOSE Job 对象：Nova 崩溃或被强杀时内核自动终结整棵 PTY 进程树。
+        crate::acp::assign_pid_to_agent_job(pid);
+    }
     let session = Arc::new(Session {
         thread_id,
+        cli_kind,
         master: Mutex::new(Some(pair.master)),
         writer: Mutex::new(writer),
         killer: Mutex::new(child.clone_killer()),
-        pid: child.process_id(),
+        pid,
+        last_activity_ms: AtomicI64::new(crate::threads::now_ms()),
+        watcher_notify: tokio::sync::Notify::new(),
         flow: Mutex::new(Flow::default()),
         ready: Condvar::new(),
     });
@@ -3652,6 +3953,7 @@ where
                         }
                         flow.pending += count;
                         drop(flow);
+                        live.touch_activity();
                         if send(TerminalEvent::Data {
                             data: buffer[..count].to_vec(),
                         })
@@ -3922,10 +4224,11 @@ pub async fn terminal_create(
             if let Some(ref endpoint) = automation_for_spawn {
                 apply_automation_mcp_env(&mut command, endpoint);
             }
-            start(
+            start_with_kind(
                 manager_ref,
                 id_for_spawn,
                 thread_id_for_spawn,
+                Some(TerminalCliKind::Antigravity),
                 command,
                 size,
                 move |event| on_event.send(event).map_err(|e| e.to_string()),
@@ -3964,6 +4267,7 @@ pub async fn terminal_create(
         return Ok(TerminalCreateResult {
             init_command: None,
             alt_screen,
+            cli_kind: Some(TerminalCliKind::Antigravity.as_str()),
         });
     }
 
@@ -3988,10 +4292,11 @@ pub async fn terminal_create(
                 model_for_spawn.as_deref(),
                 resume_for_spawn.as_deref(),
             )?;
-            start(
+            start_with_kind(
                 manager_ref,
                 id_for_spawn,
                 thread_id_for_spawn,
+                Some(TerminalCliKind::Devin),
                 command,
                 size,
                 move |event| on_event.send(event).map_err(|e| e.to_string()),
@@ -4020,6 +4325,7 @@ pub async fn terminal_create(
         return Ok(TerminalCreateResult {
             init_command: None,
             alt_screen: false,
+            cli_kind: Some(TerminalCliKind::Devin.as_str()),
         });
     }
 
@@ -4079,6 +4385,13 @@ pub async fn terminal_create(
     } else {
         None
     };
+    let shell_cli_kind = if thread_id.is_some() && agy_log_path.is_some() {
+        Some(TerminalCliKind::Antigravity)
+    } else if thread_id.is_some() && devin_watch_program.is_some() {
+        Some(TerminalCliKind::Devin)
+    } else {
+        None
+    };
     let effective_init = rewritten_init.or(devin_init_rewritten);
     let log_for_spawn = agy_log_path.clone();
     let settings_for_spawn = agy_settings_path.clone();
@@ -4111,10 +4424,11 @@ pub async fn terminal_create(
         if let Some(ref state_path) = state_for_spawn {
             apply_agy_state_env(&mut command, state_path);
         }
-        start(
+        start_with_kind(
             manager_ref,
             id_for_spawn,
             thread_id_for_spawn,
+            shell_cli_kind,
             command,
             size,
             move |event| on_event.send(event).map_err(|e| e.to_string()),
@@ -4162,6 +4476,7 @@ pub async fn terminal_create(
     Ok(TerminalCreateResult {
         init_command: effective_init,
         alt_screen,
+        cli_kind: shell_cli_kind.map(TerminalCliKind::as_str),
     })
 }
 #[tauri::command]
@@ -4176,6 +4491,7 @@ pub async fn terminal_write(
         return Err("单次终端输入不能超过 64 KiB".into());
     }
     let session = manager.get(&id)?;
+    session.touch_input_activity();
     tauri::async_runtime::spawn_blocking(move || {
         let mut writer = session.writer.lock().map_err(|e| e.to_string())?;
         writer
@@ -4234,6 +4550,19 @@ pub async fn terminal_close(
     tauri::async_runtime::spawn_blocking(move || manager.close(&id))
         .await
         .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn terminal_runtime_snapshot(
+    webview: Webview,
+    manager: State<'_, TerminalManager>,
+    check_shell_children: Option<Vec<String>>,
+) -> Result<Vec<TerminalSessionRuntimeInfo>, String> {
+    require_main(&webview)?;
+    let manager = manager.inner().clone();
+    let check_set: HashSet<String> = check_shell_children.unwrap_or_default().into_iter().collect();
+    tauri::async_runtime::spawn_blocking(move || manager.runtime_snapshot(&check_set))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -6544,5 +6873,119 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         assert_eq!(next_cfg.model, "gemini-3");
         assert!(next_cfg.unlock_region);
         assert_eq!(next_cfg.agy_account_id.as_deref(), Some(dst_acc.as_str()));
+    }
+
+    #[test]
+    fn watcher_backoff_and_devin_log_discovery_throttle_when_idle() {
+        assert_eq!(
+            watcher_poll_interval(true, 0),
+            std::time::Duration::from_millis(WATCHER_ACTIVE_POLL_MS)
+        );
+        assert_eq!(
+            watcher_poll_interval(true, WATCHER_IDLE_BACKOFF_TICKS + 10),
+            std::time::Duration::from_millis(WATCHER_ACTIVE_POLL_MS)
+        );
+        assert_eq!(
+            watcher_poll_interval(false, WATCHER_IDLE_BACKOFF_TICKS - 1),
+            std::time::Duration::from_millis(WATCHER_ACTIVE_POLL_MS)
+        );
+        assert_eq!(
+            watcher_poll_interval(false, WATCHER_IDLE_BACKOFF_TICKS),
+            std::time::Duration::from_millis(WATCHER_IDLE_POLL_MS)
+        );
+
+        let t0 = std::time::Instant::now();
+        assert!(should_discover_devin_logs(false, false, None, t0));
+        assert!(!should_discover_devin_logs(
+            false,
+            false,
+            Some(t0),
+            t0 + std::time::Duration::from_millis(500)
+        ));
+        assert!(should_discover_devin_logs(
+            false,
+            false,
+            Some(t0),
+            t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_EMPTY_SECS)
+        ));
+        assert!(!should_discover_devin_logs(
+            true,
+            true,
+            Some(t0),
+            t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_TRACKED_SECS - 1)
+        ));
+        assert!(should_discover_devin_logs(
+            true,
+            true,
+            Some(t0),
+            t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_TRACKED_SECS)
+        ));
+        assert!(!should_discover_devin_logs(
+            true,
+            false,
+            Some(t0),
+            t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_IDLE_SECS - 1)
+        ));
+        assert!(should_discover_devin_logs(
+            true,
+            false,
+            Some(t0),
+            t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_IDLE_SECS)
+        ));
+    }
+
+    #[test]
+    fn runtime_snapshot_tracks_cli_running_and_task_count() {
+        let manager = TerminalManager::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cwd = std::env::temp_dir();
+        let command = {
+            #[cfg(windows)]
+            {
+                let mut cmd = CommandBuilder::new("cmd.exe");
+                cmd.args(["/Q", "/K", "prompt $G"]);
+                cmd.cwd(&cwd);
+                cmd
+            }
+            #[cfg(not(windows))]
+            {
+                let mut cmd = CommandBuilder::new("sh");
+                cmd.cwd(&cwd);
+                cmd
+            }
+        };
+        let sid = uuid::Uuid::new_v4().to_string();
+        start_with_kind(
+            manager.clone(),
+            sid.clone(),
+            Some("thread-snap".into()),
+            Some(TerminalCliKind::Antigravity),
+            command,
+            size(80, 24).unwrap(),
+            move |ev| tx.send(ev).map_err(|e| e.to_string()),
+        )
+        .unwrap();
+
+        let snap_idle = manager.runtime_snapshot(&HashSet::new());
+        let entry = snap_idle.iter().find(|s| s.id == sid).expect("session in snapshot");
+        assert_eq!(entry.thread_id.as_deref(), Some("thread-snap"));
+        assert_eq!(entry.cli_kind.as_deref(), Some("antigravity"));
+        assert!(!entry.running);
+        assert_eq!(entry.task_count, 0);
+
+        manager.set_session_agy_phase(
+            &sid,
+            "thread-snap",
+            TerminalCliKind::Antigravity,
+            AgyAgentPhase::Working,
+            Some(2),
+        );
+        let snap_busy = manager.runtime_snapshot(&HashSet::new());
+        let entry_busy = snap_busy.iter().find(|s| s.id == sid).expect("session in snapshot");
+        assert!(entry_busy.running);
+        assert_eq!(entry_busy.phase.as_deref(), Some("working"));
+        assert_eq!(entry_busy.task_count, 2);
+
+        manager.close_all();
     }
 }

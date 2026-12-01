@@ -148,18 +148,95 @@ pub(crate) fn kill_process_tree(pid: u32) {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn busy_descendant_roots(root_pids: &[u32]) -> std::collections::HashSet<u32> {
+    use std::collections::HashSet;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
+    };
+
+    let mut busy = HashSet::new();
+    if root_pids.is_empty() {
+        return busy;
+    }
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            // 快照失败时保守视为“忙碌”，宁可不回收也不误杀
+            busy.extend(root_pids.iter().copied());
+            return busy;
+        }
+        let mut entries: Vec<(u32, u32, String)> = Vec::new();
+        let mut entry: PROCESSENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
+        if Process32First(snapshot, &mut entry) != 0 {
+            loop {
+                let raw = &entry.szExeFile;
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                let name: String = raw[..end]
+                    .iter()
+                    .map(|&b| (b as u8 as char).to_ascii_lowercase())
+                    .collect();
+                entries.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+                if Process32Next(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+
+        for &root_pid in root_pids {
+            let mut tree = vec![root_pid];
+            let mut i = 0;
+            let mut has_child = false;
+            while i < tree.len() {
+                let cur = tree[i];
+                for (p, pp, name) in &entries {
+                    if *pp == cur && *p != 0 && !tree.contains(p) {
+                        tree.push(*p);
+                        if !matches!(name.as_str(), "conhost.exe" | "openconsole.exe") {
+                            has_child = true;
+                        }
+                    }
+                }
+                if has_child {
+                    break;
+                }
+                i += 1;
+            }
+            if has_child {
+                busy.insert(root_pid);
+            }
+        }
+    }
+    busy
+}
+
+#[cfg(not(windows))]
+pub(crate) fn busy_descendant_roots(root_pids: &[u32]) -> std::collections::HashSet<u32> {
+    let mut busy = std::collections::HashSet::new();
+    for &root_pid in root_pids {
+        let tree = descendant_pids(root_pid);
+        if tree.iter().any(|&p| p != root_pid) {
+            busy.insert(root_pid);
+        }
+    }
+    busy
+}
+
 /// 把 agent 连接进程挂进全局 Job 对象（KILL_ON_JOB_CLOSE）作兜底：
 /// Nova 无论正常退出、崩溃还是被任务管理器强杀，内核都会随句柄关闭自动终结整棵
 /// agent 进程树——包括经 cmd 垫片间接拉起、垫片先退导致 taskkill/快照法漏杀的后代。
 /// 主动 kill 路径仍走 kill_process_tree，
 /// Job 只兜「应用整个生命周期结束」这一层，且各连接互不影响。
 #[cfg(windows)]
-pub(crate) fn assign_to_agent_job(child: &tokio::process::Child) {
+fn agent_job_handle() -> Option<isize> {
     use std::sync::OnceLock;
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     // HANDLE 本质是指针，不跨进程传递，仅进程内单例持有，Send/Sync 安全
@@ -168,7 +245,7 @@ pub(crate) fn assign_to_agent_job(child: &tokio::process::Child) {
     unsafe impl Sync for JobHandle {}
 
     static JOB: OnceLock<Option<JobHandle>> = OnceLock::new();
-    let job = JOB.get_or_init(|| unsafe {
+    JOB.get_or_init(|| unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
             return None;
@@ -186,16 +263,46 @@ pub(crate) fn assign_to_agent_job(child: &tokio::process::Child) {
             return None;
         }
         Some(JobHandle(job as isize))
-    });
-    if let (Some(job), Some(handle)) = (job.as_ref(), child.raw_handle()) {
+    })
+    .as_ref()
+    .map(|h| h.0)
+}
+
+#[cfg(windows)]
+pub(crate) fn assign_to_agent_job(child: &tokio::process::Child) {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    if let (Some(job), Some(handle)) = (agent_job_handle(), child.raw_handle()) {
         unsafe {
-            AssignProcessToJobObject(job.0 as _, handle as _);
+            AssignProcessToJobObject(job as _, handle as _);
         }
     }
 }
 
 #[cfg(not(windows))]
 pub(crate) fn assign_to_agent_job(_child: &tokio::process::Child) {}
+
+/// 按 PID 把外部拉起的子进程（如 portable-pty 启动的终端/CLI 进程）挂入全局 Job 对象。
+#[cfg(windows)]
+pub(crate) fn assign_pid_to_agent_job(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+    let Some(job) = agent_job_handle() else {
+        return;
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            AssignProcessToJobObject(job as _, handle);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn assign_pid_to_agent_job(_pid: u32) {}
 
 /// Windows：在 PATH 中按 exe/cmd/bat 顺序解析裸命令名为具体文件路径。
 /// 带路径分隔符的输入视为具体文件；仅带扩展名的裸文件名仍需搜索 PATH。

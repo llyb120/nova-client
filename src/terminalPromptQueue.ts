@@ -2,7 +2,7 @@ import { createEffect, createRoot, createSignal, untrack } from "solid-js";
 import { formatTerminalPromptWithPaths } from "./agyTerminalPrompt";
 import { api } from "./ipc";
 import { state } from "./store";
-import { getTerminalGroup, sendTerminalInput } from "./terminalSessions";
+import { getTerminalGroup, registerTerminalReclaimGuard, sendTerminalInput } from "./terminalSessions";
 import type { PromptImage } from "./types";
 
 export type TerminalQueuedPrompt = {
@@ -376,3 +376,11 @@ function startTerminalPromptQueueDispatcher() {
 }
 
 startTerminalPromptQueueDispatcher();
+
+registerTerminalReclaimGuard((threadId) => {
+  if (state.running[threadId]) return true;
+  if (untrack(terminalQueueBusyThreads).has(threadId)) return true;
+  if (untrack(terminalQueuePendingStartThreads).has(threadId)) return true;
+  if (untrack(terminalQueuedPrompts).some((item) => item.threadId === threadId)) return true;
+  return false;
+});

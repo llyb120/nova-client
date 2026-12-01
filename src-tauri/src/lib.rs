@@ -5532,6 +5532,7 @@ pub fn run() {
             workspace_terminal::terminal_resize,
             workspace_terminal::terminal_ack,
             workspace_terminal::terminal_close,
+            workspace_terminal::terminal_runtime_snapshot,
             workspace_terminal::get_agy_terminal_prompts,
             workspace_terminal::get_agy_terminal_turns,
             workspace_terminal::get_terminal_cli_phase,
