@@ -3344,18 +3344,18 @@ fn apply_terminal_env(command: &mut CommandBuilder) {
     #[cfg(windows)]
     {
         let (enabled, server, bypass, _) = crate::path_env::windows_system_proxy();
-        let mut upstream = None;
+        let env_var = |upper: &str, lower: &str| {
+            std::env::var(upper)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| std::env::var(lower).ok().filter(|v| !v.trim().is_empty()))
+        };
+        let existing_http = env_var("HTTP_PROXY", "http_proxy");
+        let existing_https = env_var("HTTPS_PROXY", "https_proxy");
+        let existing_all = env_var("ALL_PROXY", "all_proxy");
+        let existing_no_proxy = env_var("NO_PROXY", "no_proxy");
+        let mut upstream = existing_https.clone().or_else(|| existing_http.clone());
         if enabled != 0 {
-            let env_var = |upper: &str, lower: &str| {
-                std::env::var(upper)
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .or_else(|| std::env::var(lower).ok().filter(|v| !v.trim().is_empty()))
-            };
-            let existing_http = env_var("HTTP_PROXY", "http_proxy");
-            let existing_https = env_var("HTTPS_PROXY", "https_proxy");
-            let existing_all = env_var("ALL_PROXY", "all_proxy");
-            let existing_no_proxy = env_var("NO_PROXY", "no_proxy");
             for (key, value) in terminal_proxy_env(
                 &server,
                 &bypass,
