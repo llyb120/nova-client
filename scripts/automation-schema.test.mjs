@@ -39,6 +39,17 @@ test('password book is configured in settings instead of the employee header', a
   assert.match(settings,/<Show when=\{tab\(\) === "vault"\}>\s*<VaultPop \/>/);
   assert.doesNotMatch(employee,/VaultPop/);
 });
+test('MCP session provenance affects discovery, not Lyra execution permissions', async()=>{
+  const [runtime, bridge, service, lib] = await Promise.all(['lyra/runtime.rs','lyra/bridge.rs','automation_mcp.rs','lib.rs']
+    .map(file => readFile(new URL(`../src-tauri/src/${file}`,import.meta.url),'utf8')));
+  assert.match(service, /thread\.automation_scope = Some\(scope\.to_string\(\)\)/);
+  assert.doesNotMatch(runtime + bridge, /automationScope|automation_scope/);
+  assert.match(bridge, /let shell = \(!read_only\)\.then\(prompt::detect_shell\)/);
+  for (const name of ['thread_metas','search_threads']) {
+    const body = lib.match(new RegExp(`fn ${name}\\([\\s\\S]*?\\n\\}`))?.[0];
+    assert.match(body, /t\.visible_in_history\(show_mcp\)/);
+  }
+});
 test('ordinary agents stay separate from internal scene switching and fallback', async()=>{
   const read = path=>readFile(new URL(`../${path}`,import.meta.url),'utf8');
   const [agentJson,session,lib,threads] = await Promise.all([

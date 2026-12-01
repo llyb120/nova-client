@@ -349,9 +349,11 @@ pub struct Settings {
     #[serde(default)]
     pub custom_env_vars: std::collections::HashMap<String, String>,
 
-    /// 允许外部 MCP 客户端通过会话意图驱动 Chrome / 剑来自动化执行（默认关闭）。
-    #[serde(default)]
+    /// 普通会话可执行本机命令，不能沿用旧版仅授权 Chrome / 剑来的开关。
+    #[serde(default, rename = "automationMcpSessionsEnabled")]
     pub automation_mcp_enabled: bool,
+    #[serde(default)]
+    pub show_automation_mcp_sessions: bool,
     /// 本地 Streamable HTTP MCP 监听端口（默认 24680，0 表示随机端口）。
     #[serde(default = "default_automation_mcp_port")]
     pub automation_mcp_port: u16,
@@ -417,6 +419,7 @@ impl Default for Settings {
             headless_browser_enabled: false,
             custom_env_vars: std::collections::HashMap::new(),
             automation_mcp_enabled: false,
+            show_automation_mcp_sessions: false,
             automation_mcp_port: default_automation_mcp_port(),
             automation_mcp_token: String::new(),
         }
@@ -817,6 +820,16 @@ mod tests {
         assert!(!Settings::default().remote_control_enabled);
         let settings: Settings = serde_json::from_str(r#"{"relayToken":"configured"}"#).unwrap();
         assert!(!settings.remote_control_enabled);
+    }
+
+    #[test]
+    fn automation_sessions_require_new_consent_and_default_to_hidden() {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({"automationMcpEnabled":true})).unwrap();
+        assert!(!settings.automation_mcp_enabled && !settings.show_automation_mcp_sessions);
+        settings.automation_mcp_enabled = true;
+        settings.show_automation_mcp_sessions = true;
+        let restored: Settings = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert!(restored.automation_mcp_enabled && restored.show_automation_mcp_sessions);
     }
 
     #[test]

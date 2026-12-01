@@ -705,7 +705,7 @@ pub struct Thread {
     /// 自动模式会话的场景 key；None = 普通会话，场景切换与失效切换不生效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_scene: Option<String>,
-    /// 外部 MCP 自动化受限作用域（"chrome" | "desktop" | "both"）；None = 普通会话。
+    /// MCP 会话来源及任务类型（chrome / desktop / both）；不决定 Lyra 工具权限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_scope: Option<String>,
     /// 仅供下一次 prompt 隐式注入，不持久化到会话文件或前端快照。
@@ -807,6 +807,10 @@ fn subagent_metadata_defaults_and_roundtrips() {
 }
 
 impl Thread {
+    pub fn visible_in_history(&self, show_mcp: bool) -> bool {
+        show_mcp || self.automation_scope.is_none()
+    }
+
     pub fn new(
         cwd: String,
         agent_kind: AgentKind,

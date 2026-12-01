@@ -218,8 +218,9 @@ fn search(app: &tauri::AppHandle, query: &str, limit: usize) -> Result<Vec<Searc
     let query: String = query.trim().chars().flat_map(char::to_lowercase).collect();
     if query.is_empty() || query.len() > 512 { return Err("搜索词须为 1–512 字节".into()); }
     let state = app.state::<AppState>();
+    let show_mcp = state.settings.lock().unwrap().show_automation_mcp_sessions;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let mut threads: Vec<_> = store.threads.iter().filter(|t| eligible(t)).collect();
+    let mut threads: Vec<_> = store.threads.iter().filter(|t| eligible(t) && t.visible_in_history(show_mcp)).collect();
     threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     // ponytail: linear search of already loaded history; add a text index if large
     // archives make this slow. Never scan filesystem/tool blobs or silently cap coverage.
@@ -253,10 +254,11 @@ pub(crate) fn taskbar_assistant_sessions(app: tauri::AppHandle) -> Result<Vec<Se
     let queued: HashSet<String> = if let Some(rt) = app.try_state::<Arc<Runtime>>() {
         rt.journal.lock().map_err(|e| e.to_string())?.queue.iter().map(|j| j.thread_id.clone()).collect()
     } else { HashSet::new() };
+    let show_mcp = state.settings.lock().unwrap().show_automation_mcp_sessions;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     // Only the user's own top-level sessions: no employee runs, and no internally spawned
     // children (Stage/scene handoff carry a parent_thread_id).
-    let mut threads: Vec<_> = store.threads.iter().filter(|t| eligible(t) && t.parent_thread_id.is_none())
+    let mut threads: Vec<_> = store.threads.iter().filter(|t| eligible(t) && t.visible_in_history(show_mcp) && t.parent_thread_id.is_none())
         .filter_map(|t| {
             let running = crate::is_running(&state, t);
             let waiting = waiting.contains(&t.id) || (!running && queued.contains(&t.id));
@@ -332,11 +334,12 @@ fn context(app: &tauri::AppHandle, rt: &Runtime) -> Result<(Value, HashSet<Strin
             j.queue.iter().map(|q| q.thread_id.clone()).collect())
     };
     let state = app.state::<AppState>();
+    let show_mcp = state.settings.lock().unwrap().show_automation_mcp_sessions;
     let active = state.active_thread.lock().map_err(|e| e.to_string())?.clone();
     let mut projects: Vec<String> = state.projects.lock().map_err(|e| e.to_string())?.projects
         .iter().filter(|p| std::path::Path::new(p).is_dir()).take(50).cloned().collect();
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let mut threads: Vec<_> = store.threads.iter().filter(|t| eligible(t)).collect();
+    let mut threads: Vec<_> = store.threads.iter().filter(|t| eligible(t) && t.visible_in_history(show_mcp)).collect();
     threads.sort_by_key(|t| (Some(&t.id) != active.as_ref() && !referenced.contains(&t.id), std::cmp::Reverse(t.updated_at)));
     let mut allowed = HashSet::new();
     let candidates: Vec<_> = threads.into_iter().take(16).map(|t| {
