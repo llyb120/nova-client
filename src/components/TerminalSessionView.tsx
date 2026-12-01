@@ -124,6 +124,10 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const [idleSessionId, setIdleSessionId] = createSignal<string>();
   const [settledIdleSessionId, setSettledIdleSessionId] = createSignal<string>();
   const [terminalInteracted, setTerminalInteracted] = createSignal(false);
+  const [phaseListenerReady, setPhaseListenerReady] = createSignal(false);
+  const [phaseSessionId, setPhaseSessionId] = createSignal<string>();
+  let phaseRevision = 0;
+  let disposedView = false;
   const [completedOnce, setCompletedOnce] = createSignal(false);
   const [splitOpen, setSplitOpen] = createSignal(true);
   const showWorldline = () => isCliSession() && splitOpen();
@@ -144,7 +148,6 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const [touchedAskKey, setTouchedAskKey] = createSignal<string | null>(null);
   let workspaceRef: HTMLDivElement | undefined;
   let terminalBodyRef: HTMLDivElement | undefined;
-  let viewDisposed = false;
   let turnRequestSeq = 0;
   let optimisticSeq = 0;
   let optimisticPruneTimer: number | undefined;
@@ -195,7 +198,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
     if (optimisticPruneTimer !== undefined) window.clearTimeout(optimisticPruneTimer);
     optimisticPruneTimer = window.setTimeout(() => {
       optimisticPruneTimer = undefined;
-      if (!viewDisposed) clearOptimisticForThread(tid);
+      if (!disposedView) clearOptimisticForThread(tid);
     }, delayMs);
   };
 
@@ -203,17 +206,29 @@ export default function TerminalSessionView(props: { threadId: string }) {
     if (optimisticStaleTimer !== undefined) window.clearTimeout(optimisticStaleTimer);
     optimisticStaleTimer = window.setTimeout(() => {
       optimisticStaleTimer = undefined;
-      if (viewDisposed || untrack(() => props.threadId) !== tid) return;
+      if (disposedView || untrack(() => props.threadId) !== tid) return;
       if (!isRunningAgyPhase(untrack(agyPhase)) && !untrack(() => !!state.running[tid])) {
         clearOptimisticForThread(tid);
       }
     }, delayMs);
   };
 
-  const syncCliPhaseFromBackend = (tid: string) => {
-    void api.getTerminalCliPhase(tid)
+  const activeTerminalTab = () => getTerminalGroup(`thread:${props.threadId}`).tabs()[0];
+
+  const syncCliPhaseFromBackend = (tid: string, tab: TerminalTab | undefined, isCancelled?: () => boolean) => {
+    if (!tab || tab.status() !== "running") return;
+    const revision = phaseRevision;
+    void api.getTerminalCliPhase(tid, tab.id)
       .then((phase) => {
-        if (viewDisposed || untrack(() => props.threadId) !== tid) return;
+        if (
+          disposedView ||
+          isCancelled?.() ||
+          revision !== phaseRevision ||
+          untrack(() => props.threadId) !== tid ||
+          untrack(activeTerminalTab) !== tab
+        ) {
+          return;
+        }
         const prev = untrack(agyPhase);
         if (!phase) {
           if (!untrack(() => !!state.running[tid])) {
@@ -228,20 +243,16 @@ export default function TerminalSessionView(props: { threadId: string }) {
           } else if (isRunningAgyPhase(prev)) {
             scheduleOptimisticPrune(tid);
           }
+          setPhaseSessionId(tab.id);
           setAgyPhase(phase);
-          if (phase === "idle") {
-            const tab = untrack(activeTerminalTab);
-            if (tab) setIdleSessionId(tab.id);
-          } else {
-            setIdleSessionId(undefined);
-          }
+          setIdleSessionId(phase === "idle" ? tab.id : undefined);
         }
       })
       .catch(() => {});
   };
 
   onCleanup(() => {
-    viewDisposed = true;
+    disposedView = true;
     stopSplitDrag?.();
     clearOptimisticTimers();
     if (askSubmitTimer !== undefined) {
@@ -255,9 +266,21 @@ export default function TerminalSessionView(props: { threadId: string }) {
     (tid) => {
       const running = untrack(() => !!state.running[tid]);
       setAgyPhase(running ? "working" : null);
+      setPhaseSessionId(undefined);
+      setIdleSessionId(undefined);
       setAgyLiveTaskCount(null);
       setCompletedOnce(false);
-      syncCliPhaseFromBackend(tid);
+    },
+  );
+
+  // 先订阅再取当前 PTY 的快照：首个 idle 只广播一次，不能落在查询与订阅之间。
+  createEffect(
+    () => [props.threadId, activeTerminalTab(), activeTerminalTab()?.status(), phaseListenerReady()] as const,
+    ([tid, tab, status, listening]) => {
+      if (!tab || status !== "running" || !listening) return;
+      let cancelled = false;
+      syncCliPhaseFromBackend(tid, tab, () => cancelled);
+      return () => { cancelled = true; };
     },
   );
 
@@ -279,7 +302,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
         if (isRunningAgyPhase(untrack(agyPhase))) {
           scheduleOptimisticPrune(tid);
         }
-        syncCliPhaseFromBackend(tid);
+        syncCliPhaseFromBackend(tid, untrack(activeTerminalTab));
       }
     },
   );
@@ -382,7 +405,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
     void listen<{ threadId: string; sessionId: string; state: AgyAgentPhase; taskCount?: number }>(
       "terminal:agy-state",
       (event) => {
-        if (disposed || event.payload.threadId !== props.threadId) return;
+        if (disposed || event.payload.threadId !== props.threadId || event.payload.sessionId !== activeTerminalTab()?.id) return;
+        phaseRevision++;
         const tid = event.payload.threadId;
         const next = event.payload.state;
         const prev = untrack(agyPhase);
@@ -402,6 +426,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
           setCompletedOnce(false);
           scheduleOptimisticPrune(tid);
         }
+        setPhaseSessionId(event.payload.sessionId);
         setIdleSessionId(next === "idle" ? event.payload.sessionId : undefined);
         setAgyPhase(next);
       },
@@ -411,8 +436,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
           dispose();
         } else {
           unlistenState = dispose;
-          // listen 注册期间可能刚好错过了回合结束事件，注册完成后立刻向后端补同步一次。
-          syncCliPhaseFromBackend(untrack(() => props.threadId));
+          setPhaseListenerReady(true);
         }
       })
       .catch(() => {});
@@ -512,7 +536,6 @@ export default function TerminalSessionView(props: { threadId: string }) {
     saveAgySplitRatio(DEFAULT_AGY_SPLIT_RATIO);
   };
 
-  const activeTerminalTab = () => getTerminalGroup(`thread:${props.threadId}`).tabs()[0];
   const terminalReady = () => activeTerminalTab()?.status() === "running";
 
   createEffect(
@@ -524,17 +547,12 @@ export default function TerminalSessionView(props: { threadId: string }) {
         activeTerminalTab(),
         activeTerminalTab()?.status(),
         idleSessionId(),
-        terminalInteracted(),
       ] as const,
-    ([, agy, devin, tab, status, idleId, interacted]) => {
-      setSettledIdleSessionId(undefined);
-      if ((!agy && !devin) || !tab || status !== "running" || idleId !== tab.id || interacted) {
+    ([, agy, devin, tab, status, idleId]) => {
+      if ((!agy && !devin) || !tab || status !== "running" || idleId !== tab.id) {
         return;
       }
       let cancelled = false;
-      onCleanup(() => {
-        cancelled = true;
-      });
       void waitForTerminalIdleSettle(tab, {
         minDelayMs: 320,
         quietMs: 180,
@@ -545,6 +563,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
           setSettledIdleSessionId(tab.id);
         }
       });
+      return () => { cancelled = true; };
     },
   );
 
@@ -553,7 +572,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
     if (terminalInteracted() || tab?.error() || tab?.status() === "error" || tab?.status() === "exited") return "cancelled" as const;
     // shortcut: 除空闲信号外额外等待短暂输出静默，避开 TUI 初始化/resize 未稳态导致首字被吞。
     const readyByMode = isAgyMode() || isDevinMode();
-    return readyByMode && tab?.status() === "running" && settledIdleSessionId() === tab.id
+    return readyByMode && tab?.status() === "running" && idleSessionId() === tab.id && settledIdleSessionId() === tab.id
       ? "ready" as const : "waiting" as const;
   };
 
@@ -563,6 +582,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
       if (status === "exited" || status === "error") {
         clearOptimisticForThread(tid);
         setAgyPhase(null);
+        setPhaseSessionId(undefined);
         setIdleSessionId(undefined);
       }
     },
@@ -676,35 +696,19 @@ export default function TerminalSessionView(props: { threadId: string }) {
     activeTerminalTab()?.terminal.focus();
   };
 
-  const isAgyStartupSettled = (tab: TerminalTab) => {
-    const phase = untrack(agyPhase);
-    return (
-      untrack(settledIdleSessionId) === tab.id ||
-      (phase !== null && phase !== "idle") ||
-      untrack(agyTurns).length > 0
-    );
-  };
-
   const waitForAgyStartupReady = async (tid: string, tab: TerminalTab): Promise<boolean> => {
-    if (!(untrack(isAgyMode) || untrack(isDevinMode)) || isAgyStartupSettled(tab)) return true;
-    const deadline = Date.now() + 6000;
-    while (Date.now() < deadline) {
-      if (
-        tab.disposed ||
-        tab.status() === "exited" ||
-        tab.status() === "error" ||
-        activeTerminalTab()?.id !== tab.id
-      ) {
-        return false;
-      }
-      if (viewDisposed || props.threadId !== tid) {
-        // 视图在等待启动就绪期间被切换卸载：改用 PTY 输出静默兜底，避免卡死 6s 或误判失败。
-        return waitForTerminalIdleSettle(tab, { minDelayMs: 120, quietMs: 120, maxWaitMs: 800 });
-      }
-      if (isAgyStartupSettled(tab)) return true;
+    const agy = isAgyMode();
+    const deadline = Date.now() + (agy ? 20_000 : 6000);
+    while (!disposedView && props.threadId === tid && activeTerminalTab() === tab && !tab.disposed) {
+      if (tab.status() === "error" || tab.status() === "exited" || (tab.status() !== "running" && tab.error())) return false;
+      const phase = phaseSessionId() === tab.id ? agyPhase() : null;
+      if (phase === "error" && settledIdleSessionId() !== tab.id) return false;
+      if (tab.status() === "running" && (settledIdleSessionId() === tab.id || isRunningAgyPhase(phase))) return true;
+      // Devin 沿用无启动信号时的兼容路径；agy 不能仅凭 PTY 存活便写入首条消息。
+      if (Date.now() >= deadline || (!agy && agyTurns().length > 0)) return !agy && tab.status() === "running";
       await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
     }
-    return !tab.disposed && tab.status() === "running";
+    return false;
   };
 
   const sendPayloadToTerminal = async (
@@ -714,10 +718,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const tab = activeTerminalTab();
     if (!tab) return false;
     const tid = props.threadId;
-    if ((isAgyMode() || isDevinMode()) && !isAgyStartupSettled(tab)) {
-      const settled = await waitForAgyStartupReady(tid, tab);
-      if (!settled) return false;
-    }
+    if ((isAgyMode() || isDevinMode()) && !await waitForAgyStartupReady(tid, tab)) return false;
     const agy = isCliSession();
     const shouldSubmit = submitMode !== false;
     const isSteer = submitMode === "steer";
@@ -743,7 +744,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
       if (!isSteer) {
         markTerminalPromptDispatched(tid);
       }
-      if (!viewDisposed && props.threadId === tid && !isSteer) {
+      if (!disposedView && props.threadId === tid && !isSteer) {
         setTerminalQueueViewBusy(tid, true);
         setOptimisticByThread((prev) => {
           const current = reconcileOptimisticTurns(untrack(agyTurns), prev[tid] ?? []);
@@ -1077,6 +1078,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   cliLabel={cliDisplayName()}
                   autoFocus={showWorldline()}
                   autoSendState={autoSendState()}
+                  starting={isAgyMode() && activeTerminalTab()?.status() === "starting"}
                   terminalReady={terminalReady()}
                   waitingAsk={!!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error"}
                   running={isComposerRunning()}

@@ -27,13 +27,10 @@ pub use runtime::AntigravityRuntime;
 #[cfg(windows)]
 pub(crate) const DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
+const MIN_FILE_TOKEN_VERSION: semver::Version = semver::Version::new(1, 5, 18);
+
 fn supports_file_token_storage(version: &str) -> bool {
-    let parts: Vec<_> = version.trim().split('.').collect();
-    let [major, minor, patch] = parts.as_slice() else { return false };
-    match (major.parse::<u64>(), minor.parse::<u64>(), patch.parse::<u64>()) {
-        (Ok(major), Ok(minor), Ok(patch)) => (major, minor, patch) >= (1, 5, 18),
-        _ => false,
-    }
+    semver::Version::parse(version.trim()).is_ok_and(|v| v >= MIN_FILE_TOKEN_VERSION)
 }
 
 pub(crate) fn require_agy_file_token_support(program: &std::path::Path, on_failure: &str) -> Result<(), String> {
@@ -47,7 +44,7 @@ pub(crate) fn require_agy_file_token_support(program: &std::path::Path, on_failu
     if version.status.success() && supports_file_token_storage(&String::from_utf8_lossy(&version.stdout)) {
         Ok(())
     } else {
-        Err(format!("反重力终端账号隔离需要 agy 1.5.18 或更高版本，{on_failure}。"))
+        Err(format!("反重力终端账号隔离需要 agy {MIN_FILE_TOKEN_VERSION} 或更高版本，{on_failure}。"))
     }
 }
 
@@ -57,10 +54,10 @@ mod version_tests {
 
     #[test]
     fn file_token_storage_minimum_version() {
-        for version in ["1.5.18\r\n", "1.5.20", "1.10.0", "2.0.0"] {
+        for version in ["1.5.18\r\n", "1.5.18+build.1", "1.5.19", "1.5.20", "1.10.0", "2.0.0"] {
             assert!(supports_file_token_storage(version), "{version}");
         }
-        for version in ["1.5.9", "1.5.17", "1.4.100", "", "1.6", "1.5.18-rc1", "2.0.0.0"] {
+        for version in ["1.5.9", "1.5.17", "1.4.100", "", "1.5", "1.6", "1.5.18-rc1", "1.5.18-rc.1", "2.0.0.0", "unknown"] {
             assert!(!supports_file_token_storage(version), "{version}");
         }
     }

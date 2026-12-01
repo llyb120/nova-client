@@ -22,6 +22,7 @@ export function TerminalComposer(props: {
   autoFocus?: boolean;
   autoSendState: "waiting" | "ready" | "cancelled";
   terminalReady: boolean;
+  starting?: boolean;
   waitingAsk?: boolean;
   running?: boolean;
   supportsSteer?: boolean;
@@ -114,7 +115,7 @@ export function TerminalComposer(props: {
   });
 
   const empty = () => !text().trim() && attach.images().length === 0;
-  const disabled = () => empty() || !props.terminalReady || sending();
+  const disabled = () => empty() || (!props.terminalReady && !props.starting) || sending();
 
   const insertTextAtCursor = (snippet: string) => {
     if (!textareaRef || !snippet) return;
@@ -331,7 +332,8 @@ export function TerminalComposer(props: {
   const target = () => props.agy ? cliLabel() : "终端";
   const queuedCount = () => props.queuedItems?.length ?? 0;
   const hintText = () => {
-    if (sending()) return `正在发送到 ${cliLabel()}…`;
+    if (sending()) return props.starting ? `正在等待 ${cliLabel()} 就绪…` : `正在发送到 ${cliLabel()}…`;
+    if (props.starting) return `正在启动 ${cliLabel()}，可先点发送，消息将在就绪后提交`;
     if (autoPending()) return `${cliLabel()} 就绪后自动发送；编辑草稿或操作终端可取消`;
     if (!props.terminalReady) return "终端未运行，启动就绪后可发送";
     if (!props.agy) return "草稿不会自动执行；核对后点击发送，内容可能作为命令执行";

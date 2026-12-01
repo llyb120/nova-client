@@ -598,6 +598,19 @@ mod session_auto_cleanup_tests {
     }
 
     #[test]
+    fn automation_session_uses_normal_cleanup_even_when_hidden() {
+        let mut thread = Thread::new(String::new(), AgentKind::Lyra, None, Some("build".into()), None, false);
+        thread.automation_scope = Some("chrome".into());
+        let now = now_ms();
+        thread.updated_at = now - 30 * 24 * 60 * 60 * 1000;
+        assert!(!thread.visible_in_history(false));
+        assert!(!is_hidden_auto_thread_expired(&thread, now, 24));
+        assert!(is_normal_thread_for_auto_cleanup(&thread));
+        thread.starred = true;
+        assert!(!is_normal_thread_for_auto_cleanup(&thread));
+    }
+
+    #[test]
     fn roaming_guest_threads_cannot_be_starred() {
         let mut thread = Thread::new(String::new(), AgentKind::Lyra, None, None, None, false);
         assert!(is_starrable_thread(&thread));
@@ -958,11 +971,12 @@ async fn search_threads(state: State<'_, AppState>, query: String) -> Result<Vec
         Hit(threads::ThreadSearch),
         Cli(threads::Thread),
     }
+    let show_mcp = state.settings.lock().unwrap().show_automation_mcp_sessions;
     let config_dir = state.config_dir.clone();
     let candidates: Vec<Candidate> = {
         let store = state.store.lock().unwrap();
         let mut threads_sorted: Vec<&threads::Thread> = store.threads.iter()
-            .filter(|t| !t.experience_thread && !t.employee_thread)
+            .filter(|t| !t.experience_thread && !t.employee_thread && t.visible_in_history(show_mcp))
             .collect();
         threads_sorted.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         let mut out = Vec::new();
@@ -1024,10 +1038,12 @@ fn thread_metas(state: &AppState) -> Vec<ThreadMeta> {
             })
             .collect()
     };
+    let show_mcp = state.settings.lock().unwrap().show_automation_mcp_sessions;
     let store = state.store.lock().unwrap();
     let mut metas: Vec<ThreadMeta> = store
         .threads
         .iter()
+        .filter(|t| t.visible_in_history(show_mcp))
         .map(|t| ThreadMeta {
             id: t.id.clone(),
             title: t.title.clone(),
@@ -4455,7 +4471,7 @@ async fn apply_runtime_settings(
         settings.automation_mcp_token = uuid::Uuid::new_v4().to_string();
     }
     // 只有 agent 启动配置变化才需要重启进程；编辑器等本地偏好直接生效
-    let (restart_lyra, restart_antigravity, antigravity_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, sync_automation_mcp) = {
+    let (restart_lyra, restart_antigravity, antigravity_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp) = {
         let mut s = state.settings.lock().unwrap();
         // 自定义环境变量：先应用（新启动的 agent 子进程继承），再做后续比较。
         settings.apply_custom_env_vars(&s.custom_env_vars);
@@ -4487,6 +4503,7 @@ async fn apply_runtime_settings(
         let headless = (s.headless_browser_enabled != settings.headless_browser_enabled)
             .then_some(settings.headless_browser_enabled);
         let simple_mode_changed = s.simple_mode != settings.simple_mode;
+        let mcp_visibility_changed = s.show_automation_mcp_sessions != settings.show_automation_mcp_sessions;
         let refresh_relay_models = !restart_lyra
             && settings.lyra_enabled
             && (relay_endpoint_changed || (simple_mode_changed && settings.simple_mode));
@@ -4498,8 +4515,11 @@ async fn apply_runtime_settings(
         if persist {
             s.save(&state.config_dir);
         }
-        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, sync_automation_mcp)
+        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp)
     };
+    if mcp_visibility_changed {
+        let _ = app.emit(acp::EV_THREADS, json!({}));
+    }
     if let Some(next_settings) = sync_automation_mcp {
         state.automation_mcp.sync_from_settings(&next_settings);
     }

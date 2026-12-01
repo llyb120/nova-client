@@ -638,8 +638,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     s?.remoteControlEnabled ?? false,
   );
   const [automationMcpEnabled, setAutomationMcpEnabled] = createSignal(
-    s?.automationMcpEnabled ?? false,
+    s?.automationMcpSessionsEnabled ?? false,
   );
+  const [showAutomationMcpSessions, setShowAutomationMcpSessions] = createSignal(s?.showAutomationMcpSessions ?? false);
   const [automationMcpPort, setAutomationMcpPort] = createSignal(
     s?.automationMcpPort ?? 24680,
   );
@@ -1086,7 +1087,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     relayToken: relayToken().trim(),
     relayGroups: relayGroups().trim(),
     remoteControlEnabled: remoteControlEnabled(),
-    automationMcpEnabled: automationMcpEnabled(),
+    automationMcpSessionsEnabled: automationMcpEnabled(),
+    showAutomationMcpSessions: showAutomationMcpSessions(),
     automationMcpPort: Math.min(65535, Math.max(0, Math.floor(Number(automationMcpPort()) || 0))),
     automationMcpToken: automationMcpToken().trim(),
     modelFavorites: state.settings?.modelFavorites ?? [],
@@ -2197,7 +2199,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                     )}
                                   </For>
                                 </select>
-                                <span class="field-hint">新终端固定使用选定或创建时登录的账号，重开不会跟随切号。凭据按账号保存在本机（需 agy 1.5.18）。</span>
+                                <span class="field-hint">新终端固定使用选定或创建时登录的账号，重开不会跟随切号。凭据按账号保存在本机（需 agy 1.5.18 或更高版本）。</span>
                               </label>
                               <div class="terminal-menu-agy-model">
                                 <span class="terminal-menu-agy-model-label">
@@ -3266,7 +3268,11 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                       setAutomationMcpMsg("");
                     }}
                   />
-                  <span>外部 MCP 自动化服务（Chrome / 剑来）</span>
+                  <span>启用外部 MCP 自动化服务</span>
+                </label>
+                <label>
+                  <input type="checkbox" checked={showAutomationMcpSessions()} onChange={(e) => setShowAutomationMcpSessions(e.currentTarget.checked)} />
+                  <span>在会话列表和搜索中显示 MCP 会话</span>
                 </label>
                 <Show when={automationMcpStatus()}>
                   {(st) => (
@@ -3331,7 +3337,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 )}
               </Show>
               <span class="field-hint">
-                向外暴露单个工具 <code>nova_automation</code>（支持传入自然语言意图 <code>intent</code> 与多轮 <code>session_id</code>），底层固定调用「剑来」视觉场景模型，且仅开放 Chrome 与剑来自动化工具。支持 stdio（<code>Nova --mcp-automation</code>）与 Streamable HTTP 双入口。
+                仅向受信任的客户端开放：<code>nova_automation</code> 创建的会话与普通 Lyra 会话权限相同，可以读写文件和执行命令。隐藏不影响执行或通过 <code>session_id</code> 续聊。历史记录遵循 Nova 的会话自动清理设置。支持 stdio（<code>Nova --mcp-automation</code>）与 Streamable HTTP。
               </span>
             </div>
 

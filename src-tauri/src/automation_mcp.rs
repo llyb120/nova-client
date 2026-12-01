@@ -2,15 +2,13 @@
 //! 1. **主进程 Streamable HTTP MCP 服务端**（`127.0.0.1:<port>/mcp`）：
 //!    - 强制校验回环 `Host`/`Origin` 与随机 Bearer Token（恒时比对）；
 //!    - 支持标准 MCP `initialize` / `ping` / `tools/list` / `tools/call` / `DELETE`；
-//!    - 把外部传入的 `intent` + `scope`（`chrome` / `desktop` / `both`）派发到可见的受限 Lyra 会话，
-//!      固定使用视觉模型且工具列表仅含 Chrome / 剑来，`desktop` 任务通过全局互斥锁串行保护。
+//!    - 把 `intent` 派发到独立的普通 Lyra 会话；`scope` 是任务类型，不限制工具权限。
 //! 2. **Stdio MCP 桥接子模式**（`Nova --mcp-automation`）：
 //!    - 绕过 GUI 单实例锁，通过 stdio 与 Claude Code / Cursor / Codex / agy 等客户端通信，
 //!      并将 `tools/call` 经本机回环 HTTP 转发给正在运行的 Nova 主进程。
 
 use crate::acp::EV_THREADS;
 use crate::antigravity::sidecar::constant_time_eq;
-use crate::lyra::bridge::automation_tools_for_scope;
 use crate::settings::{Scene, Settings};
 use crate::threads::{AgentKind, Item, Thread};
 use crate::AppState;
@@ -807,11 +805,11 @@ pub fn nova_automation_tool_definition() -> Value {
                     "type": "string",
                     "enum": ["chrome", "desktop", "both"],
                     "default": "both",
-                    "description": "允许使用的自动化能力边界：chrome=仅浏览器，desktop=仅剑来桌面操控，both=两者皆可（默认）"
+                    "description": "任务类型：chrome=浏览器，desktop=桌面，both=两者（默认）；会话与普通 Lyra 会话权限相同，scope 不限制工具。"
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "会话 ID：action=run 时省略则新建可见会话，传入则在同一会话内继续多轮操控；action=status/cancel/close 时必填"
+                    "description": "会话 ID：action=run 时省略则新建独立会话，传入则在同一会话内继续多轮操控；action=status/cancel/close 时必填"
                 },
                 "wait_sec": {
                     "type": "integer",
@@ -849,14 +847,6 @@ fn tool_error_result(message: String) -> Value {
         "content": [{ "type": "text", "text": message }],
         "isError": true,
     })
-}
-
-/// 验证本地自动化工具白名单只放行 Chrome / 剑来，仅供单元测试与内部断言检查。
-pub(crate) fn list_allowed_tool_names_for_scope(scope: &str) -> Vec<&'static str> {
-    automation_tools_for_scope(scope)
-        .into_iter()
-        .map(|t| t.name)
-        .collect()
 }
 
 // ============================================================================
@@ -1897,22 +1887,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automation_tool_whitelist_excludes_non_automation_tools() {
-        let chrome = list_allowed_tool_names_for_scope("chrome");
-        assert!(!chrome.is_empty());
-        assert!(chrome.iter().all(|name| crate::browser::tools::is_tool(name)));
-        assert!(!chrome.iter().any(|name| crate::jianlai_tools::is_tool(name)));
-
-        let desktop = list_allowed_tool_names_for_scope("desktop");
-        assert!(!desktop.is_empty());
-        assert!(desktop.iter().all(|name| crate::jianlai_tools::is_tool(name)));
-        assert!(!desktop.iter().any(|name| crate::browser::tools::is_tool(name)));
-
-        let both = list_allowed_tool_names_for_scope("both");
-        assert_eq!(both.len(), chrome.len() + desktop.len());
-        for forbidden in ["bash", "read", "edit", "write", "polaris", "employee", "vault", "switch_scene"] {
-            assert!(!both.contains(&forbidden), "不应暴露非自动化工具 {forbidden}");
-        }
+    fn automation_session_history_depends_on_origin_not_title() {
+        let mut thread = Thread::new("scratch".into(), AgentKind::Lyra, None, Some("build".into()), None, false);
+        thread.title = "[MCP] 普通用户起的标题".into();
+        assert!(thread.visible_in_history(false));
+        thread.automation_scope = Some("chrome".into());
+        thread.title = "改名后仍是 MCP 会话".into();
+        assert!(!thread.visible_in_history(false));
+        assert!(thread.visible_in_history(true));
     }
 
     #[tokio::test]

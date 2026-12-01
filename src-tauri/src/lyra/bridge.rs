@@ -432,50 +432,6 @@ struct PromptContext {
 }
 
 
-/// 为外部 MCP 自动化会话构建受限工具集（仅 Chrome / 剑来，绝不开放 shell/文件/秘密/子分身等工具）。
-pub(crate) fn automation_tools_for_scope(scope: &str) -> Vec<crate::lyra::tools::Tool> {
-    let normalized = scope.trim().to_ascii_lowercase();
-    let include_chrome = matches!(normalized.as_str(), "chrome" | "both" | "");
-    let include_desktop = matches!(normalized.as_str(), "desktop" | "both" | "");
-    let mut tools = Vec::new();
-    if include_desktop {
-        for desktop in crate::jianlai_tools::definitions() {
-            tools.push(crate::lyra::tools::Tool {
-                name: desktop["name"].as_str().unwrap(),
-                description: desktop["description"].as_str().unwrap().into(),
-                parameters: desktop["parameters"].clone(),
-            });
-        }
-    }
-    if include_chrome {
-        for browser in crate::browser::tools::definitions() {
-            tools.push(crate::lyra::tools::Tool {
-                name: browser["name"].as_str().unwrap(),
-                description: browser["description"].as_str().unwrap().into(),
-                parameters: browser["parameters"].clone(),
-            });
-        }
-    }
-    tools
-}
-
-fn automation_system_prompt(scope: &str) -> String {
-    let scope_desc = match scope.trim().to_ascii_lowercase().as_str() {
-        "chrome" => "仅允许使用 Chrome 浏览器自动化工具",
-        "desktop" => "仅允许使用剑来桌面操控工具",
-        _ => "允许使用 Chrome 浏览器自动化与剑来桌面操控工具",
-    };
-    format!(
-        "你是 Nova 受控自动化执行器（当前权限范围：{scope_desc}）。\
-        你正受外部 Agent 委托完成本机浏览器或桌面操作任务。\n\
-        核心原则：\n\
-        1. 你只有上述自动化工具；没有文件读写、命令执行、密码本或子 Agent 权限。\n\
-        2. 每次交互前先观察当前页面或屏幕状态，仅执行与用户意图直接相关的最小操作，并在关键动作后截图或检查结果核验是否生效。\n\
-        3. 若遇到登录扫码、短信/图形验证码、支付/转账确认、系统 UAC 提权、或需要人工授权的高风险操作，必须立即停止后续操作，在最终结论中明确说明阻塞原因与需要用户协助的步骤。\n\
-        4. 任务完成后只返回结构化、简洁、可验证的最终结论与关键信息（如提取的数据、核对结果、当前页面/窗口状态），不要冗长复述每一步点击细节。"
-    )
-}
-
 async fn handle_prompt(
     http: Option<&reqwest::Client>,
     request: &Value,
@@ -533,16 +489,6 @@ async fn handle_prompt(
         .and_then(|selection| config::resolve_model(&config_value, Some(selection), &env).ok()) };
     let read_only = ctx.mode == "plan";
 
-    let automation_scope = request
-        .get("automationScope")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if automation_scope.is_some() && !resolved.model.supports_images {
-        return Err("外部 MCP 自动化需要视觉模型，请先在「设置 → 场景模型 → 剑来」选择支持图片输入的模型".into());
-    }
-
     let (mut text, images) = prompt_input(
         request
             .get("parts")
@@ -552,34 +498,19 @@ async fn handle_prompt(
             .as_slice(),
     );
     let thread_key = request.get("novaThreadId").and_then(Value::as_str);
-    let (skills, agent_instructions) = if automation_scope.is_some() {
-        (Vec::new(), String::new())
-    } else {
-        thread_context(roots, thread_key)
-    };
-    if automation_scope.is_none() {
-        text = expand_skill_command(&text, &skills);
-    }
-    let auto_change_project = if automation_scope.is_some() {
-        false
-    } else {
-        settings.auto_change_project_enabled
-    };
+    let (skills, agent_instructions) = thread_context(roots, thread_key);
+    text = expand_skill_command(&text, &skills);
+    let auto_change_project = settings.auto_change_project_enabled;
     // 自动模式在本会话内临时切场景模型（含请求失败时的同场景模型降级）。
-    let auto = if automation_scope.is_some() {
-        None
-    } else {
-        app.as_ref().zip(request.get("novaThreadId").and_then(Value::as_str)).and_then(|(app, id)| {
-            use tauri::Manager;
-            crate::auto_scope(&app.state::<crate::AppState>(), id)
-        })
-    };
+    let auto = app.as_ref().zip(thread_key).and_then(|(app, id)| {
+        use tauri::Manager;
+        crate::auto_scope(&app.state::<crate::AppState>(), id)
+    });
     // 员工主会话只切轻量/编码；电脑会话独立，不能因配置了相同模型而跨边界暴露工具。
-    let employee = automation_scope.is_none()
-        && app.as_ref().zip(request.get("novaThreadId").and_then(Value::as_str)).is_some_and(|(app, id)| {
-            use tauri::Manager;
-            app.state::<crate::AppState>().store.lock().unwrap().get(id).is_some_and(|t| t.employee_thread)
-        });
+    let employee = app.as_ref().zip(thread_key).is_some_and(|(app, id)| {
+        use tauri::Manager;
+        app.state::<crate::AppState>().store.lock().unwrap().get(id).is_some_and(|t| t.employee_thread)
+    });
     let routing = app.as_ref().and_then(|app| {
         use tauri::Manager;
         let state = app.state::<crate::AppState>();
@@ -587,41 +518,28 @@ async fn handle_prompt(
             .filter(|scene| !employee || crate::employee::same_session(scope.scene, *scene))
             .map(|scene| (scene, state.scene_models(scene).into_iter().map(|(_, model)| model).collect())).collect::<Vec<_>>()))
     });
-    let desktop = if let Some(scope) = automation_scope.as_deref() {
-        !matches!(scope, "chrome" | "browser")
-    } else if employee {
-        auto.as_ref().is_some_and(crate::AutoScope::desktop)
-    } else {
+    let desktop = if employee { auto.as_ref().is_some_and(crate::AutoScope::desktop) } else {
         routing.is_some() || auto.as_ref().is_none_or(crate::AutoScope::desktop)
     };
-    let shell = (!read_only && automation_scope.is_none()).then(prompt::detect_shell);
+    let shell = (!read_only).then(prompt::detect_shell);
     // Epic / Legend 都是 DeepSeek Flash 的 max 档 + 牛提示词；只有 Legend 直接开放并行分身，不看关键字配置。
-    let boosted = automation_scope.is_none()
-        && prompt::boost(&resolved.model.id, resolved.thinking_level.as_deref()).is_some();
-    let legend = automation_scope.is_none()
-        && prompt::legend(&resolved.model.id, resolved.thinking_level.as_deref());
+    let boosted = prompt::boost(&resolved.model.id, resolved.thinking_level.as_deref()).is_some();
+    let legend = prompt::legend(&resolved.model.id, resolved.thinking_level.as_deref());
     // 工具与 system 指南对所有非只读会话恒定：档位和关键词只改可变段里的策略，
     // 同一会话里切 Legend、改关键词都不再动已发前缀（缓存命中点之前的字节不变）。
-    let subagents = !read_only && automation_scope.is_none();
+    let subagents = !read_only;
     // 真正开放给这个模型的权限：Legend 无条件，其余看关键词。未开放时工具仍在（同前缀），调用会明确报错。
     let subagent_policy = subagents && (legend || crate::lyra::session::enabled(&resolved.model.id, &settings.subagent_model_keywords));
     let mut mcp_config = crate::lyra::mcp::config_from_root(&config_value)?;
     // 未设 cwd 的 stdio 服务固定在会话初始目录，不随 change_working_directory 漂移。
     mcp_config.pin_cwd(&cwd_path);
     let mcp = crate::lyra::mcp::McpSession::new(
-        if automation_scope.is_some() { Default::default() } else { mcp_config.clone() },
+        mcp_config.clone(),
         cwd_path.clone(),
         read_only,
     )?;
 
-    let (mut system_prompt, dynamic_prompt, tools, acp) = if let Some(scope) = automation_scope.as_deref() {
-        (
-            automation_system_prompt(scope),
-            String::new(),
-            automation_tools_for_scope(scope),
-            false,
-        )
-    } else {
+    let (mut system_prompt, dynamic_prompt, tools, acp) = {
         let prompt_options = SystemPromptOptions {
             cwd: cwd_path.display().to_string(),
             read_only,
@@ -710,7 +628,7 @@ async fn handle_prompt(
         context.enable_acp();
     }
     context.configure_tokens(Default::default(), &system_prompt, &dynamic_prompt, &tool_definitions, resolved.model.max_output_tokens);
-    if settings.project_memory_enabled && automation_scope.is_none() {
+    if settings.project_memory_enabled {
         context.enable_project_memory(&roots.data().join("project-memory"), &cwd_path);
     }
     if context.project_memory_key().is_some() {

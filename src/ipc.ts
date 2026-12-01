@@ -224,8 +224,8 @@ export const api = {
     invoke<AgyUserPrompt[]>("get_agy_terminal_prompts", { threadId }),
   getAgyTerminalTurns: (threadId: string) =>
     invoke<AgyTurn[]>("get_agy_terminal_turns", { threadId }),
-  getTerminalCliPhase: (threadId: string) =>
-    invoke<string | null>("get_terminal_cli_phase", { threadId }),
+  getTerminalCliPhase: (threadId: string, sessionId?: string) =>
+    invoke<string | null>("get_terminal_cli_phase", { threadId, sessionId }),
   getDevinTerminalModels: (refresh = false) =>
     invoke<ModelOptions>("get_devin_terminal_models", { refresh }),
   saveTerminalAttachments: (attachments: PromptImage[]) =>
