@@ -5029,16 +5029,6 @@ pub fn save_terminal_attachments(
 }
 
 const HANDOFF_DIR_NAME: &str = "terminal-agy-handoffs";
-const HANDOFF_MAX_ARTIFACTS: usize = 4;
-const HANDOFF_ARTIFACT_MAX_BYTES: usize = 16 * 1024;
-const HANDOFF_ARTIFACT_MAX_CHARS: usize = 4_000;
-const HANDOFF_RECENT_TURNS: usize = 6;
-const HANDOFF_RECENT_PROMPT_CHARS: usize = 2_400;
-const HANDOFF_RECENT_RESPONSE_CHARS: usize = 3_600;
-const HANDOFF_OLDER_PROMPT_CHARS: usize = 600;
-const HANDOFF_OLDER_RESPONSE_CHARS: usize = 900;
-const HANDOFF_TOTAL_TURN_BUDGET_CHARS: usize = 28_000;
-const HANDOFF_GIT_STATUS_MAX_LINES: usize = 40;
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -5048,15 +5038,6 @@ pub struct AgyTerminalHandoffResult {
     pub prompt: String,
     pub turn_count: usize,
     pub artifact_count: usize,
-}
-
-fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    if max_chars == 0 || trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    let prefix: String = trimmed.chars().take(max_chars).collect();
-    format!("{}\n…（内容过长已截断）", prefix.trim_end())
 }
 
 fn sanitize_handoff_text(
@@ -5126,16 +5107,11 @@ fn collect_agy_brain_artifacts(cli_dir: &Path, conv_id: &str) -> Vec<(String, St
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut artifacts = Vec::new();
-    for (_, name, path) in candidates.into_iter().take(HANDOFF_MAX_ARTIFACTS) {
-        let Ok(mut file) = std::fs::File::open(&path) else {
+    for (_, name, path) in candidates {
+        let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        let mut buf = vec![0u8; HANDOFF_ARTIFACT_MAX_BYTES + 1];
-        let Ok(read_len) = file.read(&mut buf) else {
-            continue;
-        };
-        buf.truncate(read_len.min(HANDOFF_ARTIFACT_MAX_BYTES));
-        let text = String::from_utf8_lossy(&buf).trim().to_string();
+        let text = String::from_utf8_lossy(&bytes).trim().to_string();
         if !text.is_empty() {
             artifacts.push((name, text));
         }
@@ -5169,16 +5145,7 @@ fn read_git_status_summary(cwd: &Path) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    if lines.len() > HANDOFF_GIT_STATUS_MAX_LINES {
-        let mut kept = lines[..HANDOFF_GIT_STATUS_MAX_LINES].join("\n");
-        kept.push_str(&format!(
-            "\n…（其余 {} 行已省略）",
-            lines.len() - HANDOFF_GIT_STATUS_MAX_LINES
-        ));
-        Some(kept)
-    } else {
-        Some(lines.join("\n"))
-    }
+    Some(lines.join("\n"))
 }
 
 fn format_agy_turn_response_text(turn: &AgyTurn) -> Option<String> {
@@ -5266,7 +5233,7 @@ fn render_agy_handoff_markdown(
     if !artifacts.is_empty() {
         let mut block = String::from("## 原会话文档产物");
         for (name, content) in artifacts {
-            let body = truncate_chars_with_ellipsis(content, HANDOFF_ARTIFACT_MAX_CHARS);
+            let body = content.trim();
             block.push_str(&format!("\n\n### {name}\n\n{body}"));
         }
         sections.push(block);
@@ -5279,79 +5246,25 @@ fn render_agy_handoff_markdown(
         );
     } else {
         let total = turns.len();
-        let recent_start = total.saturating_sub(HANDOFF_RECENT_TURNS);
-        // 优先保留首轮目标与最近若干轮完整内容，并在总字符预算内按顺序拼装。
-        let mut rendered_turns: Vec<(usize, String)> = Vec::with_capacity(total);
+        let mut history_block = String::from("## 历史对话记录");
         for (idx, turn) in turns.iter().enumerate() {
-            let is_priority = idx == 0 || idx >= recent_start;
-            let prompt_limit = if is_priority {
-                HANDOFF_RECENT_PROMPT_CHARS
-            } else {
-                HANDOFF_OLDER_PROMPT_CHARS
-            };
-            let response_limit = if is_priority {
-                HANDOFF_RECENT_RESPONSE_CHARS
-            } else {
-                HANDOFF_OLDER_RESPONSE_CHARS
-            };
             let mut item = format!(
                 "### 第 {} 轮\n\n**用户：**\n{}",
                 idx + 1,
-                truncate_chars_with_ellipsis(&turn.prompt, prompt_limit)
+                turn.prompt.trim()
             );
             if let Some(asks) = format_agy_turn_asks(turn) {
                 item.push_str(&format!("\n\n**交互确认：**\n{asks}"));
             }
             if let Some(resp) = format_agy_turn_response_text(turn) {
-                item.push_str(&format!(
-                    "\n\n**助手：**\n{}",
-                    truncate_chars_with_ellipsis(&resp, response_limit)
-                ));
+                item.push_str(&format!("\n\n**助手：**\n{}", resp.trim()));
             } else if idx + 1 == total {
                 item.push_str(
                     "\n\n**助手：**\n（上一账号在本轮尚未完成回复或已中断，请直接接着本轮需求继续完成。）",
                 );
             }
-            rendered_turns.push((idx, item));
-        }
-
-        // 先按倒序确保最新轮次和首轮入选，剩余预算留给中间较近的轮次。
-        let mut selected = vec![false; total];
-        let mut used_chars = 0usize;
-        let mut order: Vec<usize> = (recent_start..total).rev().collect();
-        if recent_start > 0 {
-            order.push(0);
-            order.extend((1..recent_start).rev());
-        }
-        for idx in order {
-            let len = rendered_turns[idx].1.chars().count();
-            let must_keep = idx + 1 == total;
-            if must_keep || used_chars + len <= HANDOFF_TOTAL_TURN_BUDGET_CHARS {
-                selected[idx] = true;
-                used_chars += len;
-            }
-        }
-
-        let mut history_block = String::from("## 历史对话记录");
-        let mut skipped_run = 0usize;
-        for (idx, body) in rendered_turns {
-            if selected[idx] {
-                if skipped_run > 0 {
-                    history_block.push_str(&format!(
-                        "\n\n> *（中间省略 {skipped_run} 轮较早对话以控制上下文长度）*"
-                    ));
-                    skipped_run = 0;
-                }
-                history_block.push_str("\n\n");
-                history_block.push_str(&body);
-            } else {
-                skipped_run += 1;
-            }
-        }
-        if skipped_run > 0 {
-            history_block.push_str(&format!(
-                "\n\n> *（省略 {skipped_run} 轮对话）*"
-            ));
+            history_block.push_str("\n\n");
+            history_block.push_str(&item);
         }
         sections.push(history_block);
     }
@@ -7221,6 +7134,78 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         assert_eq!(next_cfg.model, "gemini-3");
         assert!(next_cfg.unlock_region);
         assert_eq!(next_cfg.agy_account_id.as_deref(), Some(dst_acc.as_str()));
+    }
+
+    #[test]
+    fn agy_handoff_markdown_preserves_full_artifacts_and_turns_without_truncation() {
+        let root = tempfile::tempdir().unwrap();
+        let src_acc = uuid::Uuid::new_v4().to_string();
+        let cid = uuid::Uuid::new_v4().to_string();
+        let home = terminal_account_home(root.path(), &src_acc).unwrap();
+        let cli_dir = terminal_cli_dir(&home);
+        let brain_dir = cli_dir.join("brain").join(&cid);
+        std::fs::create_dir_all(&brain_dir).unwrap();
+
+        let long_artifact_body = format!("{}尾部标记-ARTIFACT-END", "计划内容".repeat(6_000));
+        assert!(long_artifact_body.len() > 16 * 1024);
+        assert!(long_artifact_body.chars().count() > 4_000);
+        for i in 1..=5 {
+            let content = if i == 1 {
+                long_artifact_body.clone()
+            } else {
+                format!("第 {i} 份产物完整内容")
+            };
+            std::fs::write(brain_dir.join(format!("doc_{i}.md")), content).unwrap();
+        }
+
+        let artifacts = collect_agy_brain_artifacts(&cli_dir, &cid);
+        assert_eq!(artifacts.len(), 5);
+        assert!(artifacts.iter().any(|(_, text)| text.ends_with("尾部标记-ARTIFACT-END")));
+
+        let turns: Vec<AgyTurn> = (1..=8)
+            .map(|i| {
+                let prompt = format!("第{i}轮提问: {}PROMPT-END-{i}", "问".repeat(3_000));
+                let response = format!("第{i}轮回答: {}RESP-END-{i}", "答".repeat(4_500));
+                AgyTurn {
+                    index: i,
+                    prompt,
+                    images: Vec::new(),
+                    prompt_timestamp: i as i64 * 1000,
+                    response: Some(response.clone()),
+                    response_timestamp: Some(i as i64 * 1000 + 500),
+                    model: None,
+                    responses: vec![AgyTurnResponse {
+                        step_index: 1,
+                        text: response,
+                        timestamp: Some(i as i64 * 1000 + 500),
+                        model: None,
+                    }],
+                    asks: Vec::new(),
+                    background_tasks: Vec::new(),
+                }
+            })
+            .collect();
+
+        let md = render_agy_handoff_markdown(
+            "超长会话接力",
+            "D:/repo",
+            &turns,
+            &artifacts,
+            None,
+            None,
+            root.path(),
+            Some(&src_acc),
+        );
+        assert!(!md.contains("内容过长已截断"));
+        assert!(!md.contains("中间省略"));
+        assert!(md.contains("尾部标记-ARTIFACT-END"));
+        for i in 1..=5 {
+            assert!(md.contains(&format!("### doc_{i}.md")));
+        }
+        for i in 1..=8 {
+            assert!(md.contains(&format!("PROMPT-END-{i}")));
+            assert!(md.contains(&format!("RESP-END-{i}")));
+        }
     }
 
     #[test]
