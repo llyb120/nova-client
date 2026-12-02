@@ -240,6 +240,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
         if (phase === "idle" || phase === "working" || phase === "tool_use" || phase === "reviewing" || phase === "error") {
           if (isRunningAgyPhase(phase)) {
             clearOptimisticTimers();
+            tab.setCliReady?.(true);
           } else if (isRunningAgyPhase(prev)) {
             scheduleOptimisticPrune(tid);
           }
@@ -560,6 +561,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
         isCancelled: () => cancelled,
       }).then((settled) => {
         if (!cancelled && settled) {
+          tab.setCliReady?.(true);
           setSettledIdleSessionId(tab.id);
         }
       });
@@ -705,7 +707,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
 
   const waitForAgyStartupReady = async (tid: string, tab: TerminalTab): Promise<boolean> => {
     const agy = isAgyMode();
-    const deadline = Date.now() + (agy ? 20_000 : 6000);
+    const deadline = Date.now() + (agy ? 45_000 : 6000);
     while (!disposedView && props.threadId === tid && activeTerminalTab() === tab && !tab.disposed) {
       if (tab.status() === "error" || tab.status() === "exited" || (tab.status() !== "running" && tab.error())) return false;
       const phase = phaseSessionId() === tab.id ? agyPhase() : null;

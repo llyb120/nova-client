@@ -812,19 +812,58 @@ fn agy_title_command_value() -> &'static str {
     }
 }
 
-fn write_agy_settings_file(path: &Path) -> Result<(), String> {
+fn agy_trusted_workspace_paths(cwd: &Path, existing_cli_dir: Option<&Path>) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty() && !paths.iter().any(|existing| existing == &candidate) {
+            paths.push(candidate);
+        }
+    };
+    if let Some(cli_dir) = existing_cli_dir {
+        if let Ok(text) = std::fs::read_to_string(cli_dir.join("settings.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(entries) = val["trustedWorkspaces"].as_array() {
+                    for entry in entries {
+                        if let Some(item) = entry.as_str() {
+                            push_unique(item.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    push_unique(dunce::simplified(cwd).to_string_lossy().into_owned());
+    if let Ok(canonical) = dunce::canonicalize(cwd) {
+        push_unique(canonical.to_string_lossy().into_owned());
+    }
+    paths
+}
+
+fn write_agy_settings_file(
+    path: &Path,
+    trusted_workspace: Option<&Path>,
+    existing_cli_dir: Option<&Path>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     // 使用 agy 的 full screen (altscreen) 渲染模式，避免内联滚动回写与 Windows ConPTY/xterm.js
     // 缓冲不同步导致的重复行与行内覆盖错位；鼠标滚轮滚动与框选复制均由 agy altscreen 原生接管。
-    let payload = serde_json::json!({
+    // 同时在会话级 --settings 中预信任用户显式选中的当前工作目录（不写入磁盘 settings.json），
+    // 防止新文件夹首次启动时弹出 Workspace Trust 确认框吞掉自动发送的首条消息。
+    let mut payload = serde_json::json!({
         "altScreenMode": "always",
         "title": {
             "type": "command",
             "command": agy_title_command_value(),
         }
     });
+    if let Some(cwd) = trusted_workspace {
+        let trusted = agy_trusted_workspace_paths(cwd, existing_cli_dir);
+        if !trusted.is_empty() {
+            payload["trustedWorkspaces"] = serde_json::json!(trusted);
+        }
+    }
     let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
@@ -4353,13 +4392,14 @@ pub async fn terminal_create(
         let log_path = log_dir.join(format!("{id}.log"));
         let settings_path = log_dir.join(format!("{id}.settings.json"));
         let state_path = log_dir.join(format!("{id}.state.json"));
-        let (effective_settings, effective_state) = match write_agy_settings_file(&settings_path) {
-            Ok(()) => (Some(settings_path), Some(state_path)),
-            Err(error) => {
-                eprintln!("[workspace-terminal] write agy settings failed: {error}");
-                (None, None)
-            }
-        };
+        let (effective_settings, effective_state) =
+            match write_agy_settings_file(&settings_path, Some(&cwd), cli_dir.as_deref()) {
+                Ok(()) => (Some(settings_path), Some(state_path)),
+                Err(error) => {
+                    eprintln!("[workspace-terminal] write agy settings failed: {error}");
+                    (None, None)
+                }
+            };
         let log_for_spawn = log_path.clone();
         let settings_for_spawn = effective_settings.clone();
         let state_for_spawn = effective_state.clone();
@@ -4507,7 +4547,7 @@ pub async fn terminal_create(
             let log_path = log_dir.join(format!("{id}.log"));
             let settings_path = log_dir.join(format!("{id}.settings.json"));
             let state_path = log_dir.join(format!("{id}.state.json"));
-            match write_agy_settings_file(&settings_path) {
+            match write_agy_settings_file(&settings_path, Some(&cwd), cli_dir.as_deref()) {
                 Ok(()) => (
                     Some(rewritten),
                     Some(log_path),
@@ -6357,14 +6397,45 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
     }
 
     #[test]
-    fn write_agy_settings_file_enables_alt_screen_mode() {
+    fn write_agy_settings_file_enables_alt_screen_mode_and_trusts_current_workspace() {
         let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join("cli");
+        let existing_ws = dir.path().join("existing_repo");
+        let new_ws = dir.path().join("new_folder");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        std::fs::create_dir_all(&existing_ws).unwrap();
+        std::fs::create_dir_all(&new_ws).unwrap();
+        let existing_str = dunce::simplified(&existing_ws).to_string_lossy().into_owned();
+        std::fs::write(
+            cli_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "colorScheme": "tokyo night",
+                "trustedWorkspaces": [&existing_str],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
         let path = dir.path().join("session.settings.json");
-        write_agy_settings_file(&path).unwrap();
+        write_agy_settings_file(&path, Some(&new_ws), Some(&cli_dir)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let val: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(val["altScreenMode"], "always");
         assert_eq!(val["title"]["type"], "command");
+        let trusted: Vec<&str> = val["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let new_ws_str = dunce::simplified(&new_ws).to_string_lossy().into_owned();
+        assert!(trusted.contains(&existing_str.as_str()));
+        assert!(trusted.contains(&new_ws_str.as_str()));
+        // 确认未改动磁盘 settings.json
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cli_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk["trustedWorkspaces"], serde_json::json!([existing_str]));
     }
 
     #[test]

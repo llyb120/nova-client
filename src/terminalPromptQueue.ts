@@ -248,6 +248,7 @@ async function fallbackDispatchTerminalItem(
 ): Promise<boolean> {
   const tab = untrack(() => getTerminalGroup(`thread:${item.threadId}`).tabs()[0]);
   if (!tab || tab.disposed || tab.status() !== "running") return false;
+  if (tab.cliKind === "antigravity" && tab.cliReady && !untrack(tab.cliReady)) return false;
   const paths = item.images.length > 0
     ? await api.saveTerminalAttachments(item.images.map((img) => ({ ...img })))
     : [];
@@ -359,7 +360,12 @@ function startTerminalPromptQueueDispatcher() {
         }
         if (failed.has(item.id)) continue;
         const tab = getTerminalGroup(`thread:${item.threadId}`).tabs()[0];
-        if (!tab || tab.disposed || tab.status() !== "running") {
+        if (
+          !tab ||
+          tab.disposed ||
+          tab.status() !== "running" ||
+          (tab.cliKind === "antigravity" && tab.cliReady && !tab.cliReady())
+        ) {
           seenThreads.add(item.threadId);
           continue;
         }

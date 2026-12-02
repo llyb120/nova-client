@@ -190,6 +190,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   const title = () => name;
   const [status, setStatus] = createSignal<"starting" | "running" | "exited" | "error">("starting");
   const [error, setError] = createSignal("");
+  const [cliReady, setCliReady] = createSignal(false);
   const themeMode = currentTerminalThemeMode();
   const terminal = new Terminal({
     cursorBlink: true,
@@ -220,7 +221,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   const normalizedInit = normalizeInitCommand(options?.initCommand);
   const tab = {
     id: crypto.randomUUID(), threadId, cwd, terminal, fit, host: document.createElement("div"),
-    title, status, setStatus, error, setError,
+    title, status, setStatus, error, setError, cliReady, setCliReady,
     initCommand: normalizedInit,
     effectiveInitCommand: normalizedInit,
     allowResume: !!options?.allowResume,
@@ -894,6 +895,7 @@ export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
         if (tab.effectiveInitCommand && !tab.initSent) tab.scheduleInitCommand(150);
       });
     } else if (event.type === "exit") {
+      tab.setCliReady(false);
       tab.setStatus("exited");
       tab.terminal.options.disableStdin = true;
       tab.terminal.write(`\r\n[进程已退出，退出码 ${event.code ?? "未知"}]\r\n`);
@@ -903,6 +905,7 @@ export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
   };
   tab.ready = tab.startPty(channel).catch((error) => {
     if (!tab.disposed) {
+      tab.setCliReady(false);
       tab.setError(String(error));
       tab.setStatus("error");
       tab.terminal.options.disableStdin = true;
@@ -1242,7 +1245,46 @@ export async function reclaimIdleTerminals(policy?: TerminalReclaimPolicy): Prom
   }
 }
 
+function findTerminalTabById(sessionId: string): TerminalTab | undefined {
+  for (const group of groups.values()) {
+    for (const tab of untrack(() => group.tabs())) {
+      if (tab.id === sessionId) return tab;
+    }
+  }
+  return undefined;
+}
+
 if (typeof window !== "undefined") {
+  const settlingCliReadyIds = new Set<string>();
+  try {
+    void listen<{ threadId: string; sessionId: string; state: string }>("terminal:agy-state", (event) => {
+      const tab = findTerminalTabById(event.payload.sessionId);
+      if (!tab || tab.disposed || untrack(tab.cliReady)) return;
+      const phase = event.payload.state;
+      if (phase === "working" || phase === "tool_use" || phase === "reviewing") {
+        tab.setCliReady(true);
+        return;
+      }
+      if (phase === "idle" && !settlingCliReadyIds.has(tab.id)) {
+        settlingCliReadyIds.add(tab.id);
+        void waitForTerminalIdleSettle(tab, {
+          minDelayMs: 320,
+          quietMs: 180,
+          maxWaitMs: 1200,
+        })
+          .then((settled) => {
+            if (settled && !tab.disposed && untrack(tab.status) === "running") {
+              tab.setCliReady(true);
+            }
+          })
+          .finally(() => {
+            settlingCliReadyIds.delete(tab.id);
+          });
+      }
+    }).catch(() => {});
+  } catch {
+    // 非 Tauri 测试环境无事件监听桥接时忽略
+  }
   reclaimIntervalTimer = setInterval(() => {
     void reclaimIdleTerminals();
   }, TERMINAL_RECLAIM_INTERVAL_MS);

@@ -9,7 +9,7 @@ const bundled = await build({
     contents: `
       export * from './src/terminalPromptQueue';
       export { state, setState } from './src/store';
-      export { getTerminalGroup, sentInputs } from './src/terminalSessions';
+      export { getTerminalGroup, sentInputs, setFakeTabCli } from './src/terminalSessions';
       export { flush } from 'solid-js';
     `,
   },
@@ -54,14 +54,22 @@ const bundled = await build({
             "./terminalSessions": `
               import { createSignal } from 'solid-js';
               const tabStatus = createSignal('running');
-              const fakeTab = { disposed: false, status: tabStatus[0] };
+              const [cliReady, setCliReady] = createSignal(true);
+              const fakeTab = { disposed: false, status: tabStatus[0], cliKind: null, cliReady, setCliReady };
               export const sentInputs = [];
+              export function setFakeTabCli(kind, ready) {
+                fakeTab.cliKind = kind;
+                setCliReady(ready);
+              }
               export function getTerminalGroup() {
                 return { tabs: () => [fakeTab] };
               }
               export async function sendTerminalInput(_tab, payload, options) {
                 sentInputs.push({ payload, options });
                 return true;
+              }
+              export function registerTerminalReclaimGuard() {
+                return () => {};
               }
             `,
             "./agyTerminalPrompt": `
@@ -277,6 +285,42 @@ test("switching away from a view before backend running catches up preserves pen
     );
     assert.equal(mod.terminalQueuedPrompts().length, 0);
   } finally {
+    mod.clearTerminalPromptQueue(tid);
+    mod.flush();
+  }
+});
+
+test("background dispatch waits for Antigravity CLI startup readiness before writing queued prompt", async () => {
+  const tid = "term-agy-startup";
+  mod.sentInputs.length = 0;
+
+  try {
+    mod.setFakeTabCli("antigravity", false);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.enqueueTerminalPrompt(tid, "wait until agy ready", [], "agy-start-1");
+    mod.flush();
+    await new Promise(setImmediate);
+
+    assert.equal(mod.sentInputs.length, 0);
+    assert.deepEqual(
+      mod.terminalQueuedPrompts().map((i) => i.id),
+      ["agy-start-1"],
+    );
+
+    mod.setFakeTabCli("antigravity", true);
+    mod.flush();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    assert.deepEqual(
+      mod.sentInputs.map((x) => x.payload),
+      ["wait until agy ready"],
+    );
+    assert.equal(mod.terminalQueuedPrompts().length, 0);
+  } finally {
+    mod.setFakeTabCli(null, true);
     mod.clearTerminalPromptQueue(tid);
     mod.flush();
   }
