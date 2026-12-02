@@ -1754,11 +1754,55 @@ fn parse_agy_background_task_settlements(
     out
 }
 
+fn is_agy_one_shot_timer_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("timer:"))
+        && !trimmed[6..].trim().is_empty()
+}
+
+fn parse_agy_system_message_senders(raw_content: &str) -> Vec<String> {
+    let mut senders = Vec::new();
+    for line in raw_content.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("[Message]") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            continue;
+        }
+        // Only inspect message metadata before `content=` so prompt/stdout text cannot spoof a sender.
+        let header = rest.split(" content=").next().unwrap_or(rest);
+        for token in header.split_ascii_whitespace() {
+            if let Some(id) = token.strip_prefix("sender=") {
+                let id = id.trim();
+                if is_valid_agy_task_id(id) && !senders.iter().any(|s| s == id) {
+                    senders.push(id.to_string());
+                }
+            }
+        }
+    }
+    senders
+}
+
 fn settle_agy_background_task(turns: &mut [AgyTurn], task_id: &str, status: &str) {
     for turn in turns.iter_mut().rev() {
         if let Some(task) = turn.background_tasks.iter_mut().find(|t| t.id == task_id) {
             task.running = false;
             task.status = Some(status.to_string());
+            return;
+        }
+    }
+}
+
+fn settle_agy_one_shot_timer_task(turns: &mut [AgyTurn], task_id: &str) {
+    for turn in turns.iter_mut().rev() {
+        if let Some(task) = turn.background_tasks.iter_mut().find(|t| t.id == task_id) {
+            if task.running && is_agy_one_shot_timer_command(&task.command) {
+                task.running = false;
+                task.status = Some("completed".to_string());
+            }
             return;
         }
     }
@@ -1836,6 +1880,9 @@ fn read_agy_transcript_turns_inner(transcript_path: &Path, include_aux: bool) ->
             let raw_content = val["content"].as_str().unwrap_or("");
             for (task_id, status) in parse_agy_background_task_settlements(step_type, raw_content) {
                 settle_agy_background_task(&mut turns, &task_id, status);
+            }
+            for sender_id in parse_agy_system_message_senders(raw_content) {
+                settle_agy_one_shot_timer_task(&mut turns, &sender_id);
             }
             continue;
         }
@@ -6414,6 +6461,120 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         reconcile_agy_turns_with_live_task_count(&mut turns, Some(0));
         assert!(!turns[0].background_tasks[0].running);
         assert_eq!(turns[0].background_tasks[0].status.as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn read_agy_transcript_turns_settles_one_shot_timer_messages_without_affecting_other_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcript.jsonl");
+        let lines = [
+            serde_json::json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-02T04:49:00Z",
+                "content": "<USER_REQUEST>\n检查状态\n</USER_REQUEST>"
+            }),
+            // One-shot timer that fires normally via sender=<task_id> prompt message.
+            serde_json::json!({
+                "step_index": 152,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-02T04:49:07Z",
+                "content": "Created At: 2026-12-02T12:49:07+08:00\nTool is running as a background task with task id: conv-1/task-152\nTask Description: Timer: 15s, Prompt: Check nova status\nTask logs are available at: file:///tmp/task-152.log"
+            }),
+            // One-shot timer that gets explicitly cancelled (must stay cancelled, not completed).
+            serde_json::json!({
+                "step_index": 153,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-02T04:49:08Z",
+                "content": "Created At: 2026-12-02T12:49:08+08:00\nTool is running as a background task with task id: conv-1/task-153\nTask Description: Timer: 30s, Prompt: Cancel me\nTask logs are available at: file:///tmp/task-153.log"
+            }),
+            // One-shot timer still waiting (mentioned inside another message's content= payload).
+            serde_json::json!({
+                "step_index": 154,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-02T04:49:09Z",
+                "content": "Created At: 2026-12-02T12:49:09+08:00\nTool is running as a background task with task id: conv-1/task-154\nTask Description: Timer: 60s, Prompt: Still waiting\nTask logs are available at: file:///tmp/task-154.log"
+            }),
+            // Recurring cron schedule (must remain running after firing once).
+            serde_json::json!({
+                "step_index": 155,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-02T04:49:10Z",
+                "content": "Created At: 2026-12-02T12:49:10+08:00\nTool is running as a background task with task id: conv-1/task-155\nTask Description: Cron: */5 * * * *, Prompt: Periodic poll\nTask logs are available at: file:///tmp/task-155.log"
+            }),
+            // Long-running command sending a non-terminal progress notification (must remain running).
+            serde_json::json!({
+                "step_index": 156,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-02T04:49:11Z",
+                "content": "Created At: 2026-12-02T12:49:11+08:00\nTool is running as a background task with task id: conv-1/task-156\nTask Description: node preview.mjs\nTask logs are available at: file:///tmp/task-156.log"
+            }),
+            serde_json::json!({
+                "step_index": 160,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-02T04:49:22Z",
+                "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T04:49:22Z sender=conv-1/task-152 priority=MESSAGE_PRIORITY_HIGH content=Check nova status sender=conv-1/task-154\n</SYSTEM_MESSAGE>"
+            }),
+            serde_json::json!({
+                "step_index": 161,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-02T04:49:23Z",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T04:49:23Z sender=conv-1/task-153 priority=MESSAGE_PRIORITY_LOW content=Task id \"conv-1/task-153\" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>"
+            }),
+            serde_json::json!({
+                "step_index": 162,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-02T04:49:25Z",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T04:49:25Z sender=conv-1/task-155 priority=MESSAGE_PRIORITY_HIGH content=Periodic poll\n[Message] timestamp=2026-12-02T04:49:25Z sender=conv-1/task-156 priority=MESSAGE_PRIORITY_HIGH content=Still running after 15s\n</SYSTEM_MESSAGE>"
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        let turns = read_agy_transcript_turns(&transcript);
+        assert_eq!(turns.len(), 1);
+        let tasks = &turns[0].background_tasks;
+        assert_eq!(tasks.len(), 5);
+
+        assert_eq!(tasks[0].id, "conv-1/task-152");
+        assert!(!tasks[0].running);
+        assert_eq!(tasks[0].status.as_deref(), Some("completed"));
+
+        assert_eq!(tasks[1].id, "conv-1/task-153");
+        assert!(!tasks[1].running);
+        assert_eq!(tasks[1].status.as_deref(), Some("cancelled"));
+
+        assert_eq!(tasks[2].id, "conv-1/task-154");
+        assert!(tasks[2].running);
+        assert_eq!(tasks[2].status.as_deref(), Some("running"));
+
+        assert_eq!(tasks[3].id, "conv-1/task-155");
+        assert!(tasks[3].running);
+        assert_eq!(tasks[3].status.as_deref(), Some("running"));
+
+        assert_eq!(tasks[4].id, "conv-1/task-156");
+        assert!(tasks[4].running);
+        assert_eq!(tasks[4].status.as_deref(), Some("running"));
     }
 
     #[test]
