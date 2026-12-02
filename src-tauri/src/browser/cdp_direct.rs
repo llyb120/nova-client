@@ -24,6 +24,8 @@ const IDLE_RECLAIM: Duration = Duration::from_secs(15 * 60);
 const COOKIE_RESYNC_AFTER: Duration = Duration::from_secs(60);
 const STORAGE_RESYNC_AFTER: Duration = Duration::from_secs(300);
 const DEVTOOLS_LIMIT: usize = 500;
+const HEADLESS_WINDOW_WIDTH: u32 = 1600;
+const HEADLESS_WINDOW_HEIGHT: u32 = 1000;
 const EV_OPENED: &str = "headless:opened";
 pub(crate) const EV_FRAME: &str = "headless:frame";
 /// Chrome 130+ enables HTTPS-Upgrades / HTTPS-First by default on fresh/headless profiles,
@@ -750,8 +752,8 @@ impl CdpClient {
                     }
                 }
                 let base_offset = items.iter().filter_map(|i| i["id"].as_u64()).max().unwrap_or(0) as u32;
-                let top_vw = main_val["viewport"].get(0).and_then(Value::as_f64).unwrap_or(1280.0);
-                let top_vh = main_val["viewport"].get(1).and_then(Value::as_f64).unwrap_or(1000.0);
+                let top_vw = main_val["viewport"].get(0).and_then(Value::as_f64).unwrap_or(HEADLESS_WINDOW_WIDTH as f64);
+                let top_vh = main_val["viewport"].get(1).and_then(Value::as_f64).unwrap_or(HEADLESS_WINDOW_HEIGHT as f64);
                 let scope_str = opts.scope.as_deref().unwrap_or("viewport");
                 let query_str = opts.query.as_deref().unwrap_or("");
                 let futs = children.into_iter().take(6).enumerate().map(|(idx, (fid, cdp_sid, chain))| {
@@ -873,8 +875,8 @@ impl CdpClient {
 
         let vp = main_val["viewport"].as_array();
         let viewport = [
-            vp.and_then(|a| a.first()).and_then(Value::as_f64).unwrap_or(1280.0),
-            vp.and_then(|a| a.get(1)).and_then(Value::as_f64).unwrap_or(1000.0),
+            vp.and_then(|a| a.first()).and_then(Value::as_f64).unwrap_or(HEADLESS_WINDOW_WIDTH as f64),
+            vp.and_then(|a| a.get(1)).and_then(Value::as_f64).unwrap_or(HEADLESS_WINDOW_HEIGHT as f64),
             vp.and_then(|a| a.get(2)).and_then(Value::as_f64).unwrap_or(1.0),
         ];
         let sc = main_val["scroll"].as_array();
@@ -1642,7 +1644,13 @@ impl CdpClient {
             let _ = self
                 .call(
                     "Page.startScreencast",
-                    json!({"format": "jpeg", "quality": 72, "maxWidth": 1280, "maxHeight": 1000, "everyNthFrame": 1}),
+                    json!({
+                        "format": "jpeg",
+                        "quality": 72,
+                        "maxWidth": HEADLESS_WINDOW_WIDTH,
+                        "maxHeight": HEADLESS_WINDOW_HEIGHT,
+                        "everyNthFrame": 1
+                    }),
                     Some(&sid),
                 )
                 .await;
@@ -2282,7 +2290,7 @@ async fn launch_headless(app: &AppHandle, mgr: &HeadlessManager) -> Result<CdpCl
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg(format!("--disable-features={HEADLESS_DISABLED_FEATURES}"))
-        .arg("--window-size=1280,1000")
+        .arg(format!("--window-size={HEADLESS_WINDOW_WIDTH},{HEADLESS_WINDOW_HEIGHT}"))
         .arg("--force-device-scale-factor=1")
         .arg("--remote-debugging-port=0")
         .arg("about:blank");
