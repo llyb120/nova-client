@@ -300,6 +300,8 @@ pub struct AntigravityRuntime {
 
 impl AntigravityRuntime {
     pub fn new(app: AppHandle) -> Arc<Self> {
+        #[cfg(windows)]
+        super::monitor_bypass::install_log(&app);
         let accounts = AccountManager::new(nova_data_dir(&app));
         let runtime = Arc::new(Self {
             app,

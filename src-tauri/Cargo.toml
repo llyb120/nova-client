@@ -38,7 +38,10 @@ futures-util = { version = "0.3", features = ["sink"] }
 # HTTP upgrade reuses reqwest's TLS/proxy stack; tungstenite handles RFC 6455 framing.
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "native-tls", "blocking", "system-proxy", "socks", "stream", "multipart"] }
-hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
+hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system", "tokio"] }
+# agy 监控拦截代理：上游侧走 h2。h2 PING 是长静默 SSE 上唯一的端到端保活，HTTP/1.1 没有。
+hyper = { version = "1", features = ["client", "http2"] }
+http-body-util = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # 星尘 PDF 文本提取（纯 Rust）。
 pdf-extract = "0.12"
@@ -106,6 +109,8 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+# 监控代理 h2 路径的端到端用例需要本地 h2 服务端。
+h2 = "0.4"
 
 [profile.release]
 strip = true
