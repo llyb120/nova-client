@@ -4382,6 +4382,19 @@ pub async fn terminal_create(
         None
     };
 
+    let local_devin = is_direct_devin || (!is_direct_agy && account_home.is_none() && raw_init.is_some_and(|raw| raw.lines().any(|line| {
+        interactive_devin_line(line, &devin_path).is_some_and(|(_, _, _, tail)| !split_shell_tokens(tail).iter().any(|t| t == "--cloud"))
+    })));
+    if local_devin {
+        let mount = || -> Result<(), String> {
+            state.automation_mcp.ensure_internal_endpoint()?;
+            crate::automation_mcp::sync_devin_local_mcp_config(&cwd, &crate::automation_mcp::current_executable_path()?, &state.config_dir)
+        };
+        if let Err(err) = mount() {
+            let _ = app.emit(crate::acp::EV_LOG, format!("[Devin] 未挂载 nova-automation MCP：{err}"));
+        }
+    }
+
     let cli_dir = account_home.as_deref().map(terminal_cli_dir);
     let has_saved_agy_id = saved_agy_id.is_some();
     let resume_id = if allow_resume.unwrap_or(false) {

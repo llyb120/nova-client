@@ -1406,6 +1406,64 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Devin 的 local scope 独立于用户全局配置；stdio 桥自行读取内部服务发现文件。
+pub(crate) fn sync_devin_local_mcp_config(cwd: &Path, exe: &Path, data_dir: &Path) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().map_err(|_| "无法锁定 Devin MCP 配置")?;
+    let dir = dunce::canonicalize(cwd).map_err(|e| e.to_string())?.join(".devin");
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {},
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {},
+        Err(e) => return Err(e.to_string()),
+    }
+    if dunce::canonicalize(&dir).map_err(|e| e.to_string())? != dir { return Err(".devin 目录已重定向".into()); }
+    let path = dir.join("mcp_config.local.json");
+    let mut root: Value = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 && dunce::canonicalize(&path).ok().as_ref() == Some(&path) => {
+            let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            serde_json::from_reader(file).map_err(|_| "已有 Devin MCP 配置不是有效 JSON，未修改")?
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.to_string()),
+        _ => return Err("Devin MCP 配置不是普通文件或超过大小限制".into()),
+    };
+    let servers = root.as_object_mut().ok_or("Devin MCP 配置不是对象")?.entry("mcpServers")
+        .or_insert_with(|| json!({})).as_object_mut().ok_or("mcpServers 不是对象，未修改")?;
+    let spec = json!({"command": exe, "transport": "stdio", "args": [MCP_AUTOMATION_CLI_FLAG, "--internal", "--data-dir", data_dir]});
+    if let Some(existing) = servers.get(SERVER_NAME) {
+        return if existing == &spec { Ok(()) } else { Err("已有同名 Devin MCP 配置，未覆盖".into()) };
+    }
+    servers.insert(SERVER_NAME.into(), spec);
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(&mut tmp, &root).map_err(|e| e.to_string())?;
+    tmp.write_all(b"\n").map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn devin_local_mcp_merge_is_repeatable_and_preserves_user_config() {
+    let work = tempfile::tempdir().unwrap();
+    let sync = || sync_devin_local_mcp_config(work.path(), Path::new("Nova App"), Path::new("Nova Data"));
+    let dir = work.path().join(".devin");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("mcp_config.local.json");
+    std::fs::write(&file, r#"{"mcpServers":{"custom":{}},"keep":true}"#).unwrap();
+    sync().unwrap();
+    sync().unwrap();
+    let root: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(root["keep"], true);
+    assert_eq!(root["mcpServers"]["custom"], json!({}));
+    assert_eq!(root["mcpServers"][SERVER_NAME], json!({"transport":"stdio", "command":"Nova App", "args":["--mcp-automation","--internal","--data-dir","Nova Data"]}));
+    for invalid in ["{", r#"{"mcpServers":{"nova-automation":{"disabled":true}}}"#] {
+        std::fs::write(&file, invalid).unwrap();
+        assert!(sync().is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+    }
+}
+
 /// 将 `nova-automation` 合并写入隔离账号目录下的 `~/.gemini/config/mcp_config.json`，
 /// 保留用户已配置的其他 MCP 服务器条目；不将鉴权令牌明文落盘到配置文件。
 pub fn sync_agy_profile_mcp_config(
