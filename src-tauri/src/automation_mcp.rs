@@ -212,7 +212,7 @@ impl AutomationMcpManager {
 
         let token_for_task = want_token.clone();
         let task = tauri::async_runtime::spawn(async move {
-            run_http_server(listener, this, token_for_task, rx).await;
+            run_http_server(listener, this, token_for_task, rx, false).await;
         });
 
         let mut guard = self.runtime.lock().unwrap();
@@ -310,7 +310,7 @@ impl AutomationMcpManager {
         let this = self.clone();
         let token_for_task = token.clone();
         let task = tauri::async_runtime::spawn(async move {
-            run_http_server(listener, this, token_for_task, rx).await;
+            run_http_server(listener, this, token_for_task, rx, true).await;
         });
 
         guard.bound_port = bound_port;
@@ -349,7 +349,7 @@ impl AutomationMcpManager {
         }
     }
 
-    async fn handle_tool_call(self: &Arc<Self>, arguments: &Value) -> Value {
+    async fn handle_tool_call(self: &Arc<Self>, arguments: &Value, headed_only: bool) -> Value {
         let action = arguments
             .get("action")
             .and_then(Value::as_str)
@@ -358,7 +358,7 @@ impl AutomationMcpManager {
             .unwrap_or("run");
 
         match action {
-            "run" => self.action_run(arguments).await,
+            "run" => self.action_run(arguments, headed_only).await,
             "status" => self.action_status(arguments),
             "cancel" => self.action_cancel(arguments).await,
             "close" => self.action_close(arguments).await,
@@ -366,7 +366,7 @@ impl AutomationMcpManager {
         }
     }
 
-    async fn action_run(self: &Arc<Self>, arguments: &Value) -> Value {
+    async fn action_run(self: &Arc<Self>, arguments: &Value, headed_only: bool) -> Value {
         let intent = arguments
             .get("intent")
             .and_then(Value::as_str)
@@ -433,6 +433,9 @@ impl AutomationMcpManager {
             None
         };
 
+        if headed_only {
+            crate::browser::require_headed(&self.app, &thread_id);
+        }
         let lyra = self.app.state::<AppState>().lyra.clone();
         let notify_done = notify.clone();
         let tid_bg = thread_id.clone();
@@ -858,6 +861,7 @@ async fn run_http_server(
     manager: Arc<AutomationMcpManager>,
     token: String,
     mut shutdown_rx: oneshot::Receiver<()>,
+    headed_only: bool,
 ) {
     loop {
         tokio::select! {
@@ -869,7 +873,7 @@ async fn run_http_server(
                 let manager = manager.clone();
                 let token = token.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = handle_http_connection(stream, manager, token).await;
+                    let _ = handle_http_connection(stream, manager, token, headed_only).await;
                 });
             }
         }
@@ -880,13 +884,14 @@ async fn handle_http_connection(
     mut stream: TcpStream,
     manager: Arc<AutomationMcpManager>,
     token: String,
+    headed_only: bool,
 ) -> Result<(), String> {
     let Some(req) = read_http_request(&mut stream).await? else {
         return Ok(());
     };
     let resp = dispatch_http_request(req, &token, |arguments| {
         let manager = manager.clone();
-        Box::pin(async move { manager.handle_tool_call(&arguments).await })
+        Box::pin(async move { manager.handle_tool_call(&arguments, headed_only).await })
     })
     .await;
     write_http_response(&mut stream, &resp).await
@@ -1661,7 +1666,6 @@ fn resolve_target(cfg: &BridgeCliConfig) -> Result<(String, String), String> {
         }
         _ if cfg.internal => {
             let disc = read_internal_discovery_file(&cfg.data_dir)
-                .or_else(|_| read_discovery_file(&cfg.data_dir))
                 .map_err(|_| {
                     "未检测到运行中的 Nova 自动化 MCP 服务，请确认 Nova 客户端正在运行。".to_string()
                 })?;
@@ -1856,10 +1860,14 @@ where
                         write_mcp_line(&mut writer, &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })).await?;
                     }
                     "tools/list" => {
+                        let mut tool = nova_automation_tool_definition();
+                        if cfg.internal {
+                            tool["description"] = json!(format!("{} 浏览器操作仅支持已连接 Nova Chrome 扩展的有头浏览器，不回退到无头模式。", tool["description"].as_str().unwrap_or_default()));
+                        }
                         write_mcp_line(&mut writer, &json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": { "tools": [nova_automation_tool_definition()] }
+                            "result": { "tools": [tool] }
                         })).await?;
                     }
                     "tools/call" => {
@@ -2098,7 +2106,8 @@ mod tests {
             pid: 100,
         };
         write_discovery_file(dir.path(), &external_info).unwrap();
-        let (url, token) = resolve_target(&cfg).unwrap();
+        assert!(resolve_target(&cfg).is_err(), "internal CLI must not fall back to an endpoint that permits headless Chrome");
+        let (url, token) = resolve_target(&BridgeCliConfig { internal: false, ..cfg }).unwrap();
         assert_eq!(url, "http://127.0.0.1:24680/mcp");
         assert_eq!(token, "tok-external");
 

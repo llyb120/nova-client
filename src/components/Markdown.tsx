@@ -31,12 +31,24 @@ marked.use({
     },
   },
 });
+function fileButton(file: NonNullable<ReturnType<typeof linkedFile>>, labelHtml: string) {
+  return `<button type="button" class="md-file-ref" data-path="${escape(file.path)}"${file.line ? ` data-line="${file.line}"` : ""} title="${escape(`打开文件 ${file.path}${file.line ? `:${file.line}` : ""}`)}">${FILE_SVG}<span>${labelHtml}</span></button>`;
+}
+
 marked.use({ renderer: {
+  html({ text }) {
+    // Devin ATIF uses a self-closing ref_file element, not a Markdown link.
+    const ref = /^\s*<ref_file\s+file=(?:"([^"<>]+)"|'([^'<>]+)')\s*\/>\s*$/.exec(text);
+    if (!ref) return false;
+    const href = ref[1] ?? ref[2];
+    const file = linkedFile(href);
+    return file ? fileButton(file, escape(file.path.split(/[\\/]/).pop() || file.path)) : escape(href);
+  },
   link({ href, tokens }) {
     const file = linkedFile(href);
     if (!file) return false;
     // DOMPurify drops file:, drive-letter and `a.ts:12` hrefs; keep local links as file buttons before sanitizing.
-    return `<button type="button" class="md-file-ref" data-path="${escape(file.path)}"${file.line ? ` data-line="${file.line}"` : ""} title="${escape(`打开文件 ${file.path}${file.line ? `:${file.line}` : ""}`)}">${FILE_SVG}<span>${this.parser.parseInline(tokens)}</span></button>`;
+    return fileButton(file, this.parser.parseInline(tokens));
   },
   image({ href, text }) {
     const src = transcriptImageSrc(href);

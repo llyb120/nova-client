@@ -144,11 +144,13 @@ pub(crate) async fn execute_tool(root: &Path, name: &str, args: &Value, owner: &
     if name == "browser_experience" {
         return execute_experience(app, &skey, &checked).await;
     }
+    let headless = ext_ws::prefers_headless_for(app, owner) && !cdp_direct::requires_headed(app, owner);
     if name == "browser_debug" && checked["kind"].as_str() == Some("status") {
-        return Ok(crate::browser::extension_status_summary(app).await);
+        let mut status = crate::browser::extension_status_summary(app).await;
+        status["headlessPreferred"] = json!(headless);
+        return Ok(status);
     }
 
-    let headless = ext_ws::prefers_headless_for(app, owner);
     let mutating = matches!(name, "browser_act" | "browser_eval")
         || (name == "browser_tabs" && checked["action"].as_str() != Some("list"));
 

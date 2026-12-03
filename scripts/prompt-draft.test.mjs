@@ -137,6 +137,34 @@ test("terminal sends wait for text writes before committing and don't submit a f
   assert.equal(await send(tabFailingWrite, "boom", { submit: true }), false);
 });
 
+test("Devin sends one Enter after a delayed prompt redraw; fill-only and closed tabs never submit", async () => {
+  const src = read("../src/terminalSessions.ts");
+  const part = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start))).replace("export ", "");
+  const js = transformSync(part("export async function sendTerminalInput(", "/** 向运行中的终端发送 Esc") +
+    part("export async function waitForTerminalIdleSettle(", "function activeThreadTerminalTab("), { loader: "ts" }).code;
+  for (const scenario of ["send", "fill", "closed"]) {
+    let now = 1000;
+    const writes = [];
+    const tab = {
+      cliKind: "devin", status: () => "running", error: () => "", lastOutputAt: 0, disposed: false,
+      terminal: { options: { windowsPty: { backend: "conpty" } }, modes: {} },
+      sendBytes: data => writes.push([new TextDecoder().decode(data), now]),
+    };
+    const clock = { setTimeout(fn, ms) {
+      now += ms;
+      if (now <= 1480) tab.lastOutputAt = now; // CLI still repainting while the PTY write is already resolved
+      if (scenario === "closed") tab.disposed = true;
+      queueMicrotask(fn);
+    } };
+    const send = new Function("window", "Date", "encodeSoftMultilineTerminalChunks", `${js}; return sendTerminalInput;`)(
+      clock, { now: () => now }, text => [new TextEncoder().encode(text)],
+    );
+    assert.equal(await send(tab, "hello", { submit: scenario !== "fill" }), scenario !== "closed");
+    assert.deepEqual(writes.map(([text]) => text), scenario === "send" ? ["hello", "\r"] : ["hello"]);
+    if (scenario === "send") assert.ok(writes[1][1] >= 1480 + 180);
+  }
+});
+
 test("AGY worldline waits for this PTY before the first write, never submits on timeout", async () => {
   const src = read("../src/components/TerminalSessionView.tsx");
   const body = src.slice(src.indexOf("  const waitForAgyStartupReady"), src.indexOf("  const sendPayloadToTerminal"));

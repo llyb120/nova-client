@@ -769,8 +769,12 @@ export async function sendTerminalInput(
     await tab.input;
     if (!ready()) return false;
     if (options?.submit !== false) {
-      const settleDelayMs = Math.min(240, 100 + Math.floor(normalized.length / 2000) * 20);
-      await sleep(settleDelayMs);
+      if (tab.cliKind === "devin" && normalized && options?.submit !== "steer") {
+        // PTY 写完不代表 Devin 已消费粘贴；等输入框重绘趋稳，再单独发一次 Enter。
+        if (!await waitForTerminalIdleSettle(tab, { isCancelled: () => !ready() })) return false;
+      } else {
+        await sleep(Math.min(240, 100 + Math.floor(normalized.length / 2000) * 20));
+      }
       if (!ready()) return false;
       const submitBytes =
         options?.submit === "steer" ? new Uint8Array([0x1b, 0x6d]) : new Uint8Array([0x0d]);

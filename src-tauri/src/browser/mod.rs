@@ -30,6 +30,8 @@ pub(crate) fn stop_headless(app: &AppHandle) {
     cdp_direct::stop_headless(app);
 }
 
+pub(crate) use cdp_direct::require_headed;
+
 pub(crate) fn bind_thread(app: &AppHandle, thread_id: &str, owner: &str) {
     cdp_direct::bind_thread(app, thread_id, owner);
 }

@@ -1961,6 +1961,7 @@ pub(crate) struct HeadlessManager {
     synced_storage_origins: Mutex<HashMap<String, Instant>>,
     notice: Mutex<Option<String>>,
     threads: Mutex<HashMap<String, Vec<String>>>,
+    headed_threads: Mutex<HashSet<String>>,
     tabs: Mutex<Vec<(String, String)>>,
     last_used: Mutex<Instant>,
 }
@@ -1979,6 +1980,7 @@ pub(crate) fn init_headless(app: &AppHandle) {
         synced_storage_origins: Mutex::new(HashMap::new()),
         notice: Mutex::new(None),
         threads: Mutex::new(HashMap::new()),
+        headed_threads: Mutex::new(HashSet::new()),
         tabs: Mutex::new(Vec::new()),
         last_used: Mutex::new(Instant::now()),
     });
@@ -2048,6 +2050,31 @@ fn thread_of(mgr: &HeadlessManager, owner: &str) -> Option<String> {
         .map(|(id, _)| id.clone())
 }
 
+pub(crate) fn require_headed(app: &AppHandle, thread_id: &str) {
+    app.state::<HeadlessManager>().headed_threads.lock().unwrap().insert(thread_id.to_owned());
+}
+
+pub(crate) fn requires_headed(app: &AppHandle, owner: &str) -> bool {
+    let mgr = app.state::<HeadlessManager>();
+    let headed = mgr.headed_threads.lock().unwrap();
+    let threads = mgr.threads.lock().unwrap();
+    headed_owner(&headed, &threads, owner)
+}
+
+fn headed_owner(headed: &HashSet<String>, threads: &HashMap<String, Vec<String>>, owner: &str) -> bool {
+    headed.iter().any(|id| threads.get(id).is_some_and(|roots| owned_by(roots, owner)))
+}
+
+#[cfg(test)]
+#[test]
+fn headed_owner_is_scoped_to_cli_session_and_its_children() {
+    let headed = HashSet::from(["cli".into()]);
+    let threads = HashMap::from([("cli".into(), vec!["session".into()]), ("chat".into(), vec!["session2".into()])]);
+    assert!(headed_owner(&headed, &threads, "session"));
+    assert!(headed_owner(&headed, &threads, &format!("session{}child", std::path::MAIN_SEPARATOR)));
+    assert!(!headed_owner(&headed, &threads, "session2"));
+}
+
 pub(crate) fn claim_tab(app: &AppHandle, owner: &str, tag: &str) {
     let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
     let (added, evicted) = {
@@ -2086,6 +2113,7 @@ pub(crate) fn claim_tab(app: &AppHandle, owner: &str, tag: &str) {
 
 pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
     let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
+    mgr.headed_threads.lock().unwrap().remove(thread_id);
     let Some(roots) = mgr.threads.lock().unwrap().remove(thread_id) else { return };
     let closing: Vec<String> = {
         let mut tabs = mgr.tabs.lock().unwrap();
