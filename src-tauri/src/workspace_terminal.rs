@@ -769,6 +769,23 @@ fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
     })
 }
 
+// 两次 idle 回调之间可能已由日志推进到 working；按文件版本去重，不能按 JSON 内容去重。
+fn read_fresh_agy_state(
+    path: &Path,
+    last_stamp: &mut Option<(Option<std::time::SystemTime>, u64)>,
+    closing: bool,
+) -> Option<AgyStateSnapshot> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let stamp = (meta.modified().ok(), meta.len());
+    if !closing && *last_stamp == Some(stamp) { return None; }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let snapshot = parse_agy_state_snapshot(&text)?;
+    *last_stamp = Some(stamp);
+    Some(snapshot)
+}
+
 fn extract_agy_log_phase_signal(text: &str, seen_any_phase: bool) -> Option<AgyAgentPhase> {
     let mut seen = seen_any_phase;
     let mut next_phase = None;
@@ -3383,7 +3400,6 @@ fn spawn_agy_session_watcher(
         let mut prompt_title_applied = false;
         let mut summary_title_applied = false;
         let mut last_state_stamp: Option<(Option<std::time::SystemTime>, u64)> = None;
-        let mut last_state_text: Option<String> = None;
         let mut last_task_count: Option<u64> = None;
         let mut last_annotation_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)> = None;
         let mut last_history_stamp: Option<(Option<std::time::SystemTime>, u64)> = None;
@@ -3474,87 +3490,46 @@ fn spawn_agy_session_watcher(
                 }
             }
 
-            if let Some(ref sp) = state_path {
-                let state_stamp = std::fs::metadata(sp)
-                    .ok()
-                    .map(|meta| (meta.modified().ok(), meta.len()));
-                if state_stamp.is_some()
-                    && (closing || last_state_text.is_none() || last_state_stamp != state_stamp)
-                {
-                    last_state_stamp = state_stamp;
-                    if let Ok(text) = std::fs::read_to_string(sp) {
-                        if closing || last_state_text.as_deref() != Some(text.as_str()) {
-                            had_activity = true;
-                            last_state_text = Some(text.clone());
-                            if let Some(snap) = parse_agy_state_snapshot(&text) {
-                                if last_task_count != Some(snap.task_count) {
-                                    last_task_count = Some(snap.task_count);
-                                    task_count_changed = true;
-                                }
-                                if let Some(phase) = snap.phase {
-                                    if let Some(effective) = model_gate.filter_phase(phase, now) {
-                                        seen_any_phase = true;
-                                        current_phase = Some(effective);
-                                        if effective.is_running() || snap.task_count > 0 {
-                                            session.touch_activity();
-                                        }
-                                        manager.apply_agy_phase_with_tasks(
-                                            &app,
-                                            &session_id,
-                                            &thread_id,
-                                            effective,
-                                            snap.task_count,
-                                        );
-                                    }
-                                }
-                                if let Some(quota_obj) = snap.quota.as_ref() {
-                                    if let Some(quota_snap) =
-                                        crate::antigravity::core::quota::parse_antigravity_state_quota(
-                                            quota_obj,
-                                            account_id.clone(),
-                                            crate::threads::now_ms(),
-                                        )
-                                    {
-                                        app.state::<AppState>()
-                                            .antigravity
-                                            .ingest_live_quota_snapshot(quota_snap);
-                                    }
-                                }
-                                if bind_conversation {
-                                    if let Some(cid) = snap.conversation_id.as_deref() {
-                                        if active_conv_id.as_deref() != Some(cid) {
-                                            active_conv_id = Some(cid.to_string());
-                                            prompt_title_applied = false;
-                                            summary_title_applied = false;
-                                            last_annotation_stamp = None;
-                                            last_history_stamp = None;
-                                            last_transcript_stamp = None;
-                                            last_prompts = None;
-                                            last_turns = None;
-                                            apply_agy_thread_update(
-                                                &app,
-                                                &thread_id,
-                                                Some(cid),
-                                                None,
-                                                false,
-                                            );
-                                        }
-                                    }
-                                    if let Some(title) = snap.title.as_deref() {
-                                        if !summary_title_applied {
-                                            apply_agy_thread_update(
-                                                &app,
-                                                &thread_id,
-                                                active_conv_id.as_deref(),
-                                                Some(title),
-                                                true,
-                                            );
-                                            summary_title_applied = true;
-                                            prompt_title_applied = true;
-                                        }
-                                    }
-                                }
-                            }
+            if let Some(snap) = state_path.as_deref().and_then(|sp| read_fresh_agy_state(sp, &mut last_state_stamp, closing)) {
+                had_activity = true;
+                if last_task_count != Some(snap.task_count) {
+                    last_task_count = Some(snap.task_count);
+                    task_count_changed = true;
+                }
+                if let Some(effective) = snap.phase.and_then(|phase| model_gate.filter_phase(phase, now)) {
+                    seen_any_phase = true;
+                    current_phase = Some(effective);
+                    if effective.is_running() || snap.task_count > 0 {
+                        session.touch_activity();
+                    }
+                    manager.apply_agy_phase_with_tasks(&app, &session_id, &thread_id, effective, snap.task_count);
+                }
+                if let Some(quota_obj) = snap.quota.as_ref() {
+                    if let Some(quota_snap) = crate::antigravity::core::quota::parse_antigravity_state_quota(
+                        quota_obj, account_id.clone(), crate::threads::now_ms(),
+                    ) {
+                        app.state::<AppState>().antigravity.ingest_live_quota_snapshot(quota_snap);
+                    }
+                }
+                if bind_conversation {
+                    if let Some(cid) = snap.conversation_id.as_deref() {
+                        if active_conv_id.as_deref() != Some(cid) {
+                            active_conv_id = Some(cid.to_string());
+                            prompt_title_applied = false;
+                            summary_title_applied = false;
+                            last_annotation_stamp = None;
+                            last_history_stamp = None;
+                            last_transcript_stamp = None;
+                            last_prompts = None;
+                            last_turns = None;
+                            apply_agy_thread_update(&app, &thread_id, Some(cid), None, false);
+                        }
+                    }
+                    if let Some(title) = snap.title.as_deref() {
+                        if !summary_title_applied {
+                            apply_agy_thread_update(&app, &thread_id, active_conv_id.as_deref(), Some(title), true);
+                            summary_title_applied = true;
+                            prompt_title_applied = true;
                         }
                     }
                 }
@@ -6294,6 +6269,23 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         .unwrap();
         assert_eq!(pending_q.phase, Some(AgyAgentPhase::Working));
         assert_eq!(pending_q.pending_input_count, 2);
+    }
+
+    #[test]
+    fn agy_rewritten_identical_idle_settles_log_started_turn() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        let idle = r#"{"agent_state":"idle","task_count":0}"#;
+        let mut stamp = None;
+        std::fs::write(path, idle).unwrap();
+        assert_eq!(read_fresh_agy_state(path, &mut stamp, false).unwrap().phase, Some(AgyAgentPhase::Idle));
+        assert_eq!(extract_agy_log_phase_signal("Forwarding user message to conversation abc", true), Some(AgyAgentPhase::Working));
+        assert!(read_fresh_agy_state(path, &mut stamp, false).is_none(), "unchanged old idle must not end a new turn");
+        let later = stamp.unwrap().0.unwrap() + std::time::Duration::from_secs(2);
+        std::fs::write(path, idle).unwrap();
+        file.as_file().set_modified(later).unwrap();
+        assert_eq!(read_fresh_agy_state(path, &mut stamp, false).unwrap().phase, Some(AgyAgentPhase::Idle));
+        assert!(read_fresh_agy_state(path, &mut stamp, false).is_none());
     }
 
     #[test]
