@@ -10,6 +10,12 @@ const PATH_MARKER_BEGIN: &[u8] = b"__NOVA_PATH_BEGIN__";
 #[cfg(any(target_os = "macos", test))]
 const PATH_MARKER_END: &[u8] = b"__NOVA_PATH_END__";
 
+/// 仅覆盖 Devin 子进程，不改变 Nova 或其他终端的网络设置。
+pub(crate) const DEVIN_DIRECT_ENV: [(&str, &str); 8] = [
+    ("HTTP_PROXY", ""), ("http_proxy", ""), ("HTTPS_PROXY", ""), ("https_proxy", ""),
+    ("ALL_PROXY", ""), ("all_proxy", ""), ("NO_PROXY", "*"), ("no_proxy", "*"),
+];
+
 /// 桌面启动不会加载终端的 shell 配置，Windows 注册表也不包含 fnm 动态注入的 PATH。
 /// 必须在任何后端检测、CLI 子命令或 Tauri 线程启动前恢复 Node 和全局 CLI 的搜索路径。
 pub fn init_process_path() {

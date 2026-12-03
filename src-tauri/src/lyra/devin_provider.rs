@@ -156,6 +156,7 @@ async fn cli(binary: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     let program = crate::acp::resolve_program_on_path(if binary.trim().is_empty() { "devin" } else { binary })
         .ok_or("未找到 Devin CLI，请检查 Devin 路径设置")?;
     let mut command = tokio::process::Command::new(program);
+    command.envs(crate::path_env::DEVIN_DIRECT_ENV);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
@@ -166,7 +167,7 @@ async fn cli(binary: &str, args: &[&str]) -> Result<Vec<u8>, String> {
             .read_to_end(&mut bytes).await.map_err(|_| "无法读取 Devin CLI 输出")?;
         if bytes.len() > LIMIT { return Err("Devin CLI 输出超过 32 MiB".into()); }
         if !child.wait().await.map_err(|_| "无法等待 Devin CLI")?.success() {
-            return Err("无法读取 Devin 模型目录/版本，请检查 CLI 登录和代理设置".into());
+            return Err("无法读取 Devin 模型目录/版本，请检查 CLI 登录和直连网络".into());
         }
         Ok(bytes)
     }).await.map_err(|_| "读取 Devin 模型目录/版本超时")?

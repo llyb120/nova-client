@@ -2548,7 +2548,7 @@ fn devin_command(
         cmd
     };
     command.cwd(dunce::simplified(cwd));
-    apply_terminal_env(&mut command);
+    apply_terminal_env(&mut command, Some(TerminalCliKind::Devin));
     Ok(command)
 }
 
@@ -2814,7 +2814,7 @@ fn devin_log_file_pid(file_name: &str) -> Option<u32> {
     pid_str.parse::<u32>().ok().filter(|&p| p > 0)
 }
 
-fn parse_devin_log_line(line: &str) -> (Option<String>, Option<AgyAgentPhase>) {
+fn parse_devin_log_line(line: &str, current: Option<AgyAgentPhase>) -> (Option<String>, Option<AgyAgentPhase>) {
     static RE_SAVED_NODES: OnceLock<Regex> = OnceLock::new();
     let re_saved_nodes = RE_SAVED_NODES.get_or_init(|| {
         Regex::new(r"Saved \d+ message nodes for session ([A-Za-z0-9_-]+)").unwrap()
@@ -2847,8 +2847,11 @@ fn parse_devin_log_line(line: &str) -> (Option<String>, Option<AgyAgentPhase>) {
         }
     }
 
+    // 3000.14 的消息写入和 ATIF 导出不再携带 session/prompt span。
+    let saved_nodes = session_id.is_some() && line.contains("session_db_job: chisel_agent::session_db: Saved ");
+    let exported = session_id.is_some() && line.contains("chisel_agent::session_export: Exported conversation to ");
     // 注意：先匹配结束/close 事件，再匹配 method="session/prompt" 启动事件，因为结束日志行也携带 method="session/prompt"。
-    let phase = if line.contains("REPL ready; starting event loop")
+    let phase = if exported || line.contains("REPL ready; starting event loop")
         || (line.contains("prompt:await_turn_completion:") && line.contains(": close"))
         || line.contains("ACP: saved session ")
         || (line.contains("method=\"session/prompt\"") && line.contains("chisel_agent::acp_server: close"))
@@ -2861,10 +2864,10 @@ fn parse_devin_log_line(line: &str) -> (Option<String>, Option<AgyAgentPhase>) {
         Some(AgyAgentPhase::Reviewing)
     } else if line.contains("User approved tool permission:")
         || (line.contains("Permission decision for tool ") && line.contains("auto-decided Some(Allow)"))
-        || line.contains("toolbox::tools::")
+        || (line.contains("method=\"session/prompt\"") && line.contains("toolbox::tools::"))
     {
         Some(AgyAgentPhase::ToolUse)
-    } else if line.contains("method=\"session/prompt\"") {
+    } else if line.contains("method=\"session/prompt\"") || (saved_nodes && !current.is_some_and(AgyAgentPhase::is_running)) {
         Some(AgyAgentPhase::Working)
     } else {
         None
@@ -2891,6 +2894,7 @@ async fn read_devin_session_title(program: &Path, cwd: &Path, session_id: &str) 
         c.args(["list", "--format", "json"]);
         c
     };
+    cmd.envs(crate::path_env::DEVIN_DIRECT_ENV);
     cmd.current_dir(dunce::simplified(cwd));
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
@@ -3130,7 +3134,7 @@ fn spawn_devin_session_watcher(
                                         .into_owned();
                                     carry.drain(..complete_end);
                                     for line in text.lines() {
-                                        let (found_sid, found_phase) = parse_devin_log_line(line);
+                                        let (found_sid, found_phase) = parse_devin_log_line(line, current_phase);
                                         if bind_conversation {
                                             if let Some(sid) = found_sid.as_deref() {
                                                 if active_devin_id.as_deref() != Some(sid) {
@@ -3808,13 +3812,19 @@ fn terminal_proxy_env(
     env
 }
 
-fn apply_terminal_env(command: &mut CommandBuilder) {
+fn apply_terminal_env(command: &mut CommandBuilder, cli: Option<TerminalCliKind>) {
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     // xterm.js 按 1 列渲染 ○ / ● / … / 框线等 East Asian Ambiguous 符号；
     // 中文 Windows（CP 936 / zh-CN）下 Go 的 go-runewidth（BubbleTea / agy）默认按 2 列估算，
     // 统一置 0 可避免窄栏内联重绘时行宽与光标列位漂移导致的覆盖乱码。
     command.env("RUNEWIDTH_EASTASIAN", "0");
+    if cli == Some(TerminalCliKind::Devin) {
+        for (key, value) in crate::path_env::DEVIN_DIRECT_ENV {
+            command.env(key, value);
+        }
+        return;
+    }
     #[cfg(windows)]
     {
         let (enabled, server, bypass, _) = crate::path_env::windows_system_proxy();
@@ -3994,7 +4004,7 @@ fn agy_command(
         cmd
     };
     command.cwd(dunce::simplified(cwd));
-    apply_terminal_env(&mut command);
+    apply_terminal_env(&mut command, Some(TerminalCliKind::Antigravity));
     if let Some(sp) = state_path {
         apply_agy_state_env(&mut command, sp);
     }
@@ -4020,7 +4030,6 @@ fn shell_command(
     let mut command = CommandBuilder::new(shell);
     command.args(args);
     command.cwd(dunce::simplified(cwd));
-    apply_terminal_env(&mut command);
     Ok(command)
 }
 #[cfg(windows)]
@@ -4591,6 +4600,7 @@ pub async fn terminal_create(
     } else {
         None
     };
+    let env_cli_kind = devin_init_rewritten.as_ref().map(|_| TerminalCliKind::Devin).or(shell_cli_kind);
     let effective_init = rewritten_init.or(devin_init_rewritten);
     let log_for_spawn = agy_log_path.clone();
     let settings_for_spawn = agy_settings_path.clone();
@@ -4599,6 +4609,7 @@ pub async fn terminal_create(
     let cwd_for_spawn = cwd.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut command = shell_command(&shell, &args, &cwd_for_spawn)?;
+        apply_terminal_env(&mut command, env_cli_kind);
         if let Some(home) = account_home.as_deref() {
             apply_agy_account_env(&mut command, home);
         }
@@ -6791,7 +6802,40 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
     }
 
     #[test]
+    fn devin_3000_14_phase_sequence() {
+        use AgyAgentPhase::*;
+        let mut current = None;
+        for (line, expected) in [
+            ("INFO toolbox::tools::mcp::config: output_channel=log", None),
+            ("INFO scrollback_repl: REPL ready; starting event loop", Some(Idle)),
+            ("INFO session_db_call:session_db_job: chisel_agent::session_db: Saved 2 message nodes for session greeting", Some(Working)),
+            ("INFO chisel_core::translator: Permission decision for tool read: prompting user", Some(Reviewing)),
+            ("INFO session_db_call:session_db_job: chisel_agent::session_db: Saved 1 message nodes for session greeting", None),
+            ("INFO chisel_core::translator: User approved tool permission: read", Some(ToolUse)),
+            ("INFO chisel_agent::session_export: Exported conversation to /cli/transcripts/greeting.json", Some(Idle)),
+            ("INFO toolbox::tools::mcp: output_channel=log", None),
+            ("INFO session_db_call: chisel_agent::session_db: close time.busy=5ms", None),
+            ("INFO session_db_call:session_db_job: chisel_agent::session_db: Saved 1 message nodes for session greeting", Some(Working)),
+        ] {
+            let (_, next) = parse_devin_log_line(line, current);
+            assert_eq!(next, expected, "{line}");
+            current = next.or(current);
+        }
+    }
+
+    #[test]
+    fn devin_terminal_overrides_inherited_proxies() {
+        let mut command = CommandBuilder::new("devin");
+        command.env("https_proxy", "http://example.invalid");
+        apply_terminal_env(&mut command, Some(TerminalCliKind::Devin));
+        for (key, value) in crate::path_env::DEVIN_DIRECT_ENV {
+            assert_eq!(command.get_env(key), Some(std::ffi::OsStr::new(value)));
+        }
+    }
+
+    #[test]
     fn devin_command_rewriting_log_parsing_and_transcript_turns() {
+        let parse_devin_log_line = |line: &str| super::parse_devin_log_line(line, None);
         assert_eq!(
             rewrite_devin_init_command("devin", "devin", Some("stirring-girdle")).as_deref(),
             Some("devin --resume stirring-girdle")
@@ -6856,8 +6900,8 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             (None, Some(AgyAgentPhase::Idle))
         );
         assert_eq!(
-            parse_devin_log_line(r#"2026-11-28T02:19:59Z INFO chisel_agent::session_export: Exported conversation to C:\Users\demo\AppData\Roaming\devin\cli\transcripts\stirring-girdle.json"#),
-            (Some("stirring-girdle".into()), None)
+            parse_devin_log_line(r#"2026-11-28T02:19:59Z INFO chisel_agent::session_export: Exported conversation to /devin/cli/transcripts/stirring-girdle.json"#),
+            (Some("stirring-girdle".into()), Some(AgyAgentPhase::Idle))
         );
         assert_eq!(
             parse_devin_log_line(r#"2026-11-28T02:19:59Z INFO chisel_agent::acp_server: ACP: saved session stirring-girdle"#),
