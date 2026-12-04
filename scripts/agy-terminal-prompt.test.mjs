@@ -518,3 +518,76 @@ test("consumeAltScreenWheelDelta accumulates trackpad deltas, resets on reversal
   assert.equal(consumeAltScreenWheelDelta(state, { deltaY: -9999, now: 2100 }), -3);
   assert.equal(state.accumPx, 0);
 });
+
+test("isAgySlashUiCommand distinguishes pure CLI commands from task-bearing /swarm prompts", () => {
+  const {
+    isAgySlashUiCommand,
+    AGY_SWARM_BOARD_SHORTCUT_BYTES,
+    classifyTerminalOutboundBytes,
+  } = loadModule(new Map());
+
+  assert.equal(isAgySlashUiCommand("排查性能"), false);
+  assert.equal(isAgySlashUiCommand("/swarm 看下目前交互和响应速度优化点"), false);
+  assert.equal(isAgySlashUiCommand("/plan 重构终端状态管理"), false);
+  assert.equal(isAgySlashUiCommand("/swarm"), true);
+  assert.equal(isAgySlashUiCommand("/swarm board"), true);
+  assert.equal(isAgySlashUiCommand("/swarm status"), true);
+  assert.equal(isAgySlashUiCommand("/model"), true);
+  assert.equal(isAgySlashUiCommand("/model gemini-4-neon-xhigh"), true);
+  assert.equal(isAgySlashUiCommand("/tasks"), true);
+
+  assert.deepEqual([...AGY_SWARM_BOARD_SHORTCUT_BYTES], [0x1b, 0x73]);
+  assert.equal(classifyTerminalOutboundBytes(AGY_SWARM_BOARD_SHORTCUT_BYTES), "controlKey");
+});
+
+test("deriveAgySwarmDisplay separates workers from coordinator/aux and reconciles live subagent count", () => {
+  const { deriveAgySwarmDisplay } = loadModule(new Map());
+  assert.equal(deriveAgySwarmDisplay(null, { terminalReady: true, liveSubagentCount: 0 }), null);
+
+  const swarm = {
+    title: "Vega 性能优化排查",
+    goalTitle: "Audit Vega speed",
+    goalLine: "Pinpoint rendering and API bottlenecks.",
+    postCount: 5,
+    activeWorkers: 2,
+    totalWorkers: 3,
+    members: [
+      { name: "ui-render", role: "worker", state: "working", isAux: false, task: "Audit Vue rendering" },
+      { name: "api-realtime", role: "worker", state: "working", isAux: false, task: "Audit SSE and API" },
+      { name: "ux-flow", role: "worker", state: "waiting", isAux: false, task: "Audit UX friction", lastPostSeq: 5 },
+      { name: "monitor", role: "worker", state: "waiting", isAux: true },
+      { name: "coordinator", role: "coordinator", state: "waiting", isAux: false },
+    ],
+    latestPost: { seq: 5, agent: "ux-flow", time: "2026-12-04 18:02:54", summary: "@coordinator [done] 审计完成" },
+  };
+
+  const live = deriveAgySwarmDisplay(swarm, { terminalReady: true, liveSubagentCount: 2 });
+  assert.equal(live.title, "Vega 性能优化排查");
+  assert.equal(live.activeWorkers, 2);
+  assert.equal(live.totalWorkers, 3);
+  assert.deepEqual(
+    live.workers.map((w) => [w.name, w.state]),
+    [
+      ["ui-render", "working"],
+      ["api-realtime", "working"],
+      ["ux-flow", "waiting"],
+    ],
+  );
+  assert.deepEqual(live.auxMembers.map((m) => m.name), ["monitor"]);
+
+  // Live subagent count = 0 settles stale working workers to waiting.
+  const settled = deriveAgySwarmDisplay(swarm, { terminalReady: true, liveSubagentCount: 0 });
+  assert.equal(settled.activeWorkers, 0);
+  assert.deepEqual(
+    settled.workers.map((w) => w.state),
+    ["waiting", "waiting", "waiting"],
+  );
+
+  // Offline terminal settles working workers to stopped.
+  const offline = deriveAgySwarmDisplay(swarm, { terminalReady: false, liveSubagentCount: null });
+  assert.equal(offline.activeWorkers, 0);
+  assert.deepEqual(
+    offline.workers.map((w) => w.state),
+    ["stopped", "stopped", "waiting"],
+  );
+});

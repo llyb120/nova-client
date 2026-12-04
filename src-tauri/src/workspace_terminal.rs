@@ -172,6 +172,7 @@ pub struct TerminalSessionRuntimeInfo {
     pub phase: Option<String>,
     pub running: bool,
     pub task_count: u64,
+    pub subagent_count: u64,
     pub idle_ms: u64,
     pub has_child_process: bool,
 }
@@ -226,6 +227,34 @@ struct AgySessionState {
     phase: AgyAgentPhase,
     started_at: Option<i64>,
     task_count: Option<u64>,
+    subagent_count: Option<u64>,
+    coordinator_busy: bool,
+    has_swarm: bool,
+    model_label: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AgyLiveStateUpdate {
+    task_count: Option<u64>,
+    subagent_count: Option<u64>,
+    coordinator_busy: Option<bool>,
+    has_swarm: Option<bool>,
+    model_label: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCliRuntimeState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_count: Option<u64>,
+    pub coordinator_busy: bool,
+    pub has_swarm: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -260,6 +289,30 @@ impl TerminalManager {
         }
         saw_any.then_some(total)
     }
+    pub fn thread_subagent_count(&self, thread_id: &str) -> Option<u64> {
+        let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saw_any = false;
+        let mut total = 0u64;
+        for s in states.values().filter(|s| s.thread_id == thread_id) {
+            if let Some(count) = s.subagent_count {
+                saw_any = true;
+                total = total.saturating_add(count);
+            }
+        }
+        saw_any.then_some(total)
+    }
+    pub fn thread_coordinator_busy(&self, thread_id: &str) -> bool {
+        let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
+        states
+            .values()
+            .any(|s| s.thread_id == thread_id && s.coordinator_busy)
+    }
+    pub fn thread_has_swarm(&self, thread_id: &str) -> bool {
+        let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
+        states
+            .values()
+            .any(|s| s.thread_id == thread_id && s.has_swarm)
+    }
     pub fn thread_started_at(&self, thread_id: &str) -> Option<i64> {
         let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
         states
@@ -268,6 +321,62 @@ impl TerminalManager {
             .filter_map(|s| s.started_at)
             .min()
     }
+    fn set_session_agy_state(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        cli_kind: TerminalCliKind,
+        phase: AgyAgentPhase,
+        update: AgyLiveStateUpdate,
+    ) -> (bool, bool, bool, AgySessionState) {
+        let mut states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
+        let was_running = states
+            .values()
+            .any(|s| s.thread_id == thread_id && s.phase.is_running());
+        let prev = states.get(session_id).cloned();
+        let next_task_count = update.task_count.or_else(|| prev.as_ref().and_then(|s| s.task_count));
+        let next_subagent_count = update
+            .subagent_count
+            .or_else(|| prev.as_ref().and_then(|s| s.subagent_count));
+        let next_coordinator_busy = update
+            .coordinator_busy
+            .unwrap_or_else(|| phase.is_running() && next_subagent_count.unwrap_or(0) == 0 && next_task_count.unwrap_or(0) == 0);
+        let next_has_swarm = update
+            .has_swarm
+            .unwrap_or_else(|| prev.as_ref().is_some_and(|s| s.has_swarm));
+        let next_model_label = update
+            .model_label
+            .or_else(|| prev.as_ref().and_then(|s| s.model_label.clone()));
+        let changed = prev.as_ref().map(|s| s.phase) != Some(phase)
+            || prev.as_ref().and_then(|s| s.task_count) != next_task_count
+            || prev.as_ref().and_then(|s| s.subagent_count) != next_subagent_count
+            || prev.as_ref().map(|s| s.coordinator_busy) != Some(next_coordinator_busy)
+            || prev.as_ref().map(|s| s.has_swarm) != Some(next_has_swarm)
+            || prev.as_ref().and_then(|s| s.model_label.as_deref()) != next_model_label.as_deref();
+        let started_at = if phase.is_running() {
+            prev.and_then(|s| s.started_at)
+                .or_else(|| Some(crate::threads::now_ms()))
+        } else {
+            None
+        };
+        let next_state = AgySessionState {
+            thread_id: thread_id.to_string(),
+            cli_kind,
+            phase,
+            started_at,
+            task_count: next_task_count,
+            subagent_count: next_subagent_count,
+            coordinator_busy: next_coordinator_busy,
+            has_swarm: next_has_swarm,
+            model_label: next_model_label,
+        };
+        states.insert(session_id.to_string(), next_state.clone());
+        let now_running = states
+            .values()
+            .any(|s| s.thread_id == thread_id && s.phase.is_running());
+        (was_running, now_running, changed, next_state)
+    }
+    #[cfg(test)]
     fn set_session_agy_phase(
         &self,
         session_id: &str,
@@ -276,34 +385,17 @@ impl TerminalManager {
         phase: AgyAgentPhase,
         task_count_update: Option<u64>,
     ) -> (bool, bool, bool, Option<u64>) {
-        let mut states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
-        let was_running = states
-            .values()
-            .any(|s| s.thread_id == thread_id && s.phase.is_running());
-        let prev = states.get(session_id).cloned();
-        let next_task_count = task_count_update.or_else(|| prev.as_ref().and_then(|s| s.task_count));
-        let changed = prev.as_ref().map(|s| s.phase) != Some(phase)
-            || prev.as_ref().and_then(|s| s.task_count) != next_task_count;
-        let started_at = if phase.is_running() {
-            prev.and_then(|s| s.started_at)
-                .or_else(|| Some(crate::threads::now_ms()))
-        } else {
-            None
-        };
-        states.insert(
-            session_id.to_string(),
-            AgySessionState {
-                thread_id: thread_id.to_string(),
-                cli_kind,
-                phase,
-                started_at,
-                task_count: next_task_count,
+        let (was_running, now_running, changed, next) = self.set_session_agy_state(
+            session_id,
+            thread_id,
+            cli_kind,
+            phase,
+            AgyLiveStateUpdate {
+                task_count: task_count_update,
+                ..Default::default()
             },
         );
-        let now_running = states
-            .values()
-            .any(|s| s.thread_id == thread_id && s.phase.is_running());
-        (was_running, now_running, changed, next_task_count)
+        (was_running, now_running, changed, next.task_count)
     }
     fn remove_session_agy_state(&self, session_id: &str) -> Option<(String, TerminalCliKind, bool, bool)> {
         let mut states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
@@ -317,25 +409,33 @@ impl TerminalManager {
             .any(|s| s.thread_id == prev.thread_id && s.phase.is_running());
         Some((prev.thread_id, prev.cli_kind, was_running, now_running))
     }
-    fn apply_cli_phase_with_tasks(
+    fn apply_cli_state(
         &self,
         app: &AppHandle,
         session_id: &str,
         thread_id: &str,
         cli_kind: TerminalCliKind,
         phase: AgyAgentPhase,
-        task_count_update: Option<u64>,
+        update: AgyLiveStateUpdate,
     ) {
-        let (was_running, now_running, changed, task_count) =
-            self.set_session_agy_phase(session_id, thread_id, cli_kind, phase, task_count_update);
+        let (was_running, now_running, changed, next) =
+            self.set_session_agy_state(session_id, thread_id, cli_kind, phase, update);
         if changed {
             let mut payload = serde_json::json!({
                 "threadId": thread_id,
                 "sessionId": session_id,
                 "state": phase.as_str(),
+                "coordinatorBusy": next.coordinator_busy,
+                "hasSwarm": next.has_swarm,
             });
-            if let Some(count) = task_count {
+            if let Some(count) = next.task_count {
                 payload["taskCount"] = serde_json::json!(count);
+            }
+            if let Some(count) = next.subagent_count {
+                payload["subagentCount"] = serde_json::json!(count);
+            }
+            if let Some(ref model) = next.model_label {
+                payload["modelLabel"] = serde_json::json!(model);
             }
             let _ = app.emit(EV_TERMINAL_AGY_STATE, payload);
         }
@@ -358,26 +458,30 @@ impl TerminalManager {
         cli_kind: TerminalCliKind,
         phase: AgyAgentPhase,
     ) {
-        self.apply_cli_phase_with_tasks(app, session_id, thread_id, cli_kind, phase, None);
+        self.apply_cli_state(
+            app,
+            session_id,
+            thread_id,
+            cli_kind,
+            phase,
+            AgyLiveStateUpdate::default(),
+        );
     }
-    fn apply_agy_phase(&self, app: &AppHandle, session_id: &str, thread_id: &str, phase: AgyAgentPhase) {
-        self.apply_cli_phase(app, session_id, thread_id, TerminalCliKind::Antigravity, phase);
-    }
-    fn apply_agy_phase_with_tasks(
+    fn apply_agy_state(
         &self,
         app: &AppHandle,
         session_id: &str,
         thread_id: &str,
         phase: AgyAgentPhase,
-        task_count: u64,
+        update: AgyLiveStateUpdate,
     ) {
-        self.apply_cli_phase_with_tasks(
+        self.apply_cli_state(
             app,
             session_id,
             thread_id,
             TerminalCliKind::Antigravity,
             phase,
-            Some(task_count),
+            update,
         );
     }
     fn clear_agy_session(&self, app: &AppHandle, session_id: &str) {
@@ -391,6 +495,9 @@ impl TerminalManager {
             .map(|p| p.as_str())
             .unwrap_or("idle");
         let fallback_task_count = self.thread_task_count(&thread_id).unwrap_or(0);
+        let fallback_subagent_count = self.thread_subagent_count(&thread_id).unwrap_or(0);
+        let fallback_coordinator_busy = self.thread_coordinator_busy(&thread_id);
+        let fallback_has_swarm = self.thread_has_swarm(&thread_id);
         let _ = app.emit(
             EV_TERMINAL_AGY_STATE,
             serde_json::json!({
@@ -398,6 +505,9 @@ impl TerminalManager {
                 "sessionId": session_id,
                 "state": fallback_state,
                 "taskCount": fallback_task_count,
+                "subagentCount": fallback_subagent_count,
+                "coordinatorBusy": fallback_coordinator_busy,
+                "hasSwarm": fallback_has_swarm,
             }),
         );
         if was_running && !now_running {
@@ -504,7 +614,10 @@ impl TerminalManager {
                 let state = states_snapshot.get(&id);
                 let phase = state.map(|s| s.phase);
                 let task_count = state.and_then(|s| s.task_count).unwrap_or(0);
-                let running = phase.is_some_and(AgyAgentPhase::is_running) || task_count > 0;
+                let subagent_count = state.and_then(|s| s.subagent_count).unwrap_or(0);
+                let running = phase.is_some_and(AgyAgentPhase::is_running)
+                    || task_count > 0
+                    || subagent_count > 0;
                 let has_child_process = session.cli_kind.is_none()
                     && session.pid.is_some_and(|pid| busy_roots.contains(&pid));
                 TerminalSessionRuntimeInfo {
@@ -514,6 +627,7 @@ impl TerminalManager {
                     phase: phase.map(|p| p.as_str().to_string()),
                     running,
                     task_count,
+                    subagent_count,
                     idle_ms: session.idle_ms(now),
                     has_child_process,
                 }
@@ -579,6 +693,7 @@ const AGY_TITLE_EXE_ENV_VAR: &str = "NOVA_AGY_TITLE_EXE";
 pub const EV_TERMINAL_AGY_STATE: &str = "terminal:agy-state";
 pub const EV_TERMINAL_AGY_PROMPTS: &str = "terminal:agy-prompts";
 pub const EV_TERMINAL_AGY_TURNS: &str = "terminal:agy-turns";
+pub const EV_TERMINAL_AGY_SWARM: &str = "terminal:agy-swarm";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -646,6 +761,51 @@ pub struct AgyBackgroundTask {
     pub started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySwarmMember {
+    pub name: String,
+    pub role: String,
+    pub state: String,
+    pub is_aux: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_post_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_post_time: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySwarmPostPreview {
+    pub seq: u64,
+    pub agent: String,
+    pub time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgySwarmState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_line: Option<String>,
+    pub post_count: u64,
+    pub active_workers: u64,
+    pub total_workers: u64,
+    pub members: Vec<AgySwarmMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_post: Option<AgySwarmPostPreview>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -719,6 +879,40 @@ struct AgyStateSnapshot {
     quota: Option<serde_json::Value>,
     task_count: u64,
     pending_input_count: u64,
+    subagent_count: u64,
+    coordinator_busy: bool,
+    has_swarm_subagent: bool,
+    model_label: Option<String>,
+}
+
+fn is_agy_subagent_active_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "running" | "working" | "tool_use" | "in_progress" | "pending" | "starting" | "active"
+    )
+}
+
+fn is_agy_swarm_aux_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    for base in ["monitor", "narrator"] {
+        if lower == base {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix(base).and_then(|s| s.strip_prefix('-')) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_agy_swarm_aux_role(role: &str) -> bool {
+    let lower = role.to_ascii_lowercase();
+    lower.contains("swarm_monitor")
+        || lower.contains("stall monitor")
+        || lower.contains("swarm_narrator")
+        || lower.contains("swarm's narrator")
 }
 
 fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
@@ -728,16 +922,35 @@ fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
     }
     let task_count = val["task_count"].as_u64().unwrap_or(0);
     let pending_input_count = val["pending_input_count"].as_u64().unwrap_or(0);
-    let phase = match val["agent_state"]
+    let mut subagent_count = 0u64;
+    let mut has_swarm_subagent = false;
+    if let Some(subagents) = val["subagents"].as_array() {
+        for item in subagents {
+            let name = item["name"].as_str().unwrap_or("");
+            let role = item["role"].as_str().unwrap_or("");
+            let status = item["status"].as_str().unwrap_or("");
+            let is_aux = is_agy_swarm_aux_name(name) || is_agy_swarm_aux_role(role);
+            if is_aux || name.eq_ignore_ascii_case("worker") {
+                has_swarm_subagent = true;
+            }
+            if !is_aux && is_agy_subagent_active_status(status) {
+                subagent_count = subagent_count.saturating_add(1);
+            }
+        }
+    }
+    let raw_state = val["agent_state"]
         .as_str()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
+        .map(|s| s.trim().to_ascii_lowercase());
+    let coordinator_busy = matches!(
+        raw_state.as_deref(),
+        Some("working" | "tool_use" | "reviewing")
+    );
+    let phase = match raw_state.as_deref() {
         Some("working") => Some(AgyAgentPhase::Working),
         Some("tool_use") => Some(AgyAgentPhase::ToolUse),
         Some("reviewing") => Some(AgyAgentPhase::Reviewing),
         Some("idle") => {
-            if task_count > 0 {
+            if task_count > 0 || subagent_count > 0 {
                 Some(AgyAgentPhase::ToolUse)
             } else if pending_input_count > 0 {
                 Some(AgyAgentPhase::Working)
@@ -759,6 +972,12 @@ fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|s| !s.is_empty());
     let quota = val.get("quota").filter(|v| v.is_object()).cloned();
+    let model_label = val["model"]["display_name"]
+        .as_str()
+        .or_else(|| val["model"]["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Some(AgyStateSnapshot {
         phase,
         conversation_id,
@@ -766,6 +985,10 @@ fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
         quota,
         task_count,
         pending_input_count,
+        subagent_count,
+        coordinator_busy,
+        has_swarm_subagent,
+        model_label,
     })
 }
 
@@ -1301,6 +1524,52 @@ fn format_prompt_title(prompt: &str) -> Option<String> {
     Some(out)
 }
 
+fn is_agy_slash_ui_command(display: &str) -> bool {
+    let trimmed = display.trim();
+    if !trimmed.starts_with('/') {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return true;
+    };
+    let rest: Vec<&str> = parts.collect();
+    if cmd.eq_ignore_ascii_case("/swarm") {
+        let Some(first_arg) = rest.first().map(|s| s.to_ascii_lowercase()) else {
+            return true;
+        };
+        return matches!(
+            first_arg.as_str(),
+            "board" | "status" | "dismiss" | "kill" | "help" | "models" | "model" | "title"
+        );
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    matches!(
+        cmd.to_ascii_lowercase().as_str(),
+        "/model"
+            | "/models"
+            | "/clear"
+            | "/tasks"
+            | "/help"
+            | "/exit"
+            | "/quit"
+            | "/compact"
+            | "/status"
+            | "/resume"
+            | "/settings"
+            | "/mcp"
+            | "/login"
+            | "/logout"
+            | "/cost"
+            | "/usage"
+            | "/theme"
+            | "/vim"
+            | "/copy"
+    )
+}
+
 fn read_agy_first_prompt(history_path: &Path, conv_id: &str) -> Option<String> {
     let text = std::fs::read_to_string(history_path).ok()?;
     let mut first_any: Option<String> = None;
@@ -1320,7 +1589,7 @@ fn read_agy_first_prompt(history_path: &Path, conv_id: &str) -> Option<String> {
         if first_any.is_none() {
             first_any = format_prompt_title(display);
         }
-        if !display.starts_with('/') {
+        if val["type"].as_str() != Some("slash_command") && !is_agy_slash_ui_command(display) {
             return format_prompt_title(display);
         }
     }
@@ -1348,7 +1617,7 @@ fn read_agy_user_prompts(history_path: &Path, conv_id: &str) -> Vec<AgyUserPromp
         let Some(display) = val["display"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        if display.starts_with('/') {
+        if is_agy_slash_ui_command(display) {
             continue;
         }
         let timestamp = val["timestamp"].as_i64().unwrap_or(0);
@@ -1385,7 +1654,7 @@ fn read_agy_user_prompts_by_conversation(
         let Some(display) = val["display"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        if display.starts_with('/') {
+        if is_agy_slash_ui_command(display) {
             continue;
         }
         let timestamp = val["timestamp"].as_i64().unwrap_or(0);
@@ -2226,6 +2495,232 @@ fn read_agy_turns(cli_dir: &Path, conv_id: &str) -> Vec<AgyTurn> {
     let turns = read_agy_transcript_turns(&agy_transcript_path(cli_dir, conv_id));
     let history = read_agy_user_prompts(&cli_dir.join("history.jsonl"), conv_id);
     merge_agy_transcript_and_history(turns, history)
+}
+
+fn agy_swarm_dir(cli_dir: &Path, conv_id: &str) -> PathBuf {
+    cli_dir
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated")
+        .join("swarm")
+}
+
+type SwarmDirStamp = [Option<(Option<std::time::SystemTime>, u64)>; 4];
+
+fn agy_swarm_dir_stamp(swarm_dir: &Path) -> SwarmDirStamp {
+    let file_stamp = |name: &str| {
+        std::fs::metadata(swarm_dir.join(name))
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()))
+    };
+    [
+        file_stamp("swarm.json"),
+        file_stamp("members.json"),
+        file_stamp("plan.json"),
+        file_stamp("board.jsonl"),
+    ]
+}
+
+fn summarize_swarm_post(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let mut out: String = collapsed.chars().take(max_chars).collect();
+    if collapsed.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn swarm_member_state_rank(state: &str) -> u8 {
+    match state {
+        "working" => 0,
+        "waiting" => 1,
+        "stopped" => 2,
+        "killed" => 3,
+        _ => 4,
+    }
+}
+
+fn read_agy_swarm_state(
+    cli_dir: &Path,
+    conv_id: &str,
+    live_session: bool,
+    live_subagent_count: Option<u64>,
+) -> Option<AgySwarmState> {
+    let swarm_dir = agy_swarm_dir(cli_dir, conv_id);
+    let swarm_json_path = swarm_dir.join("swarm.json");
+    let members_path = swarm_dir.join("members.json");
+    if !swarm_json_path.is_file() && !members_path.is_file() {
+        return None;
+    }
+
+    let mut title: Option<String> = None;
+    let mut goal_title: Option<String> = None;
+    let mut goal_line: Option<String> = None;
+    let mut task_map: HashMap<String, String> = HashMap::new();
+
+    if let Ok(plan_text) = std::fs::read_to_string(swarm_dir.join("plan.json")) {
+        if let Ok(plan_val) = serde_json::from_str::<serde_json::Value>(&plan_text) {
+            goal_title = plan_val["goal"]["title"]
+                .as_str()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty());
+            goal_line = plan_val["goal"]["line"]
+                .as_str()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty());
+            if let Some(tasks_obj) = plan_val["tasks"].as_object() {
+                for (name, desc) in tasks_obj {
+                    if let Some(s) = desc.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        task_map.insert(name.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut post_count = 0u64;
+    let mut latest_post: Option<AgySwarmPostPreview> = None;
+    let mut member_last_post: HashMap<String, (u64, String)> = HashMap::new();
+    if let Ok(board_file) = std::fs::File::open(swarm_dir.join("board.jsonl")) {
+        for line in BufReader::new(board_file).lines().map_while(Result::ok) {
+            let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let Some(seq) = entry["seq"].as_u64() else {
+                continue;
+            };
+            post_count = post_count.saturating_add(1);
+            let agent = entry["agent"].as_str().unwrap_or("").trim().to_string();
+            let time = entry["time"].as_str().unwrap_or("").trim().to_string();
+            let kind = entry["kind"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let summary = summarize_swarm_post(entry["text"].as_str().unwrap_or(""), 140);
+            if !agent.is_empty() {
+                member_last_post.insert(agent.clone(), (seq, time.clone()));
+            }
+            latest_post = Some(AgySwarmPostPreview {
+                seq,
+                agent,
+                time,
+                kind,
+                summary,
+            });
+        }
+    }
+
+    let mut members = Vec::new();
+    if let Ok(members_text) = std::fs::read_to_string(&members_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&members_text) {
+            title = val["title"]
+                .as_str()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty());
+            if let Some(map) = val["members"].as_object() {
+                for (name, info) in map {
+                    let role = info["role"].as_str().unwrap_or("worker").trim().to_string();
+                    let killed = info["killed"].as_bool().unwrap_or(false);
+                    let phase = info["phase"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_uppercase();
+                    let wake_mode = info["wake_mode"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let is_aux = role != "coordinator" && is_agy_swarm_aux_name(name);
+                    let mut state = if killed {
+                        "killed".to_string()
+                    } else if phase != "RUNNING" {
+                        "stopped".to_string()
+                    } else if wake_mode == "working" {
+                        "working".to_string()
+                    } else {
+                        "waiting".to_string()
+                    };
+                    if !live_session && state == "working" {
+                        state = "stopped".to_string();
+                    } else if live_session
+                        && role != "coordinator"
+                        && !is_aux
+                        && live_subagent_count == Some(0)
+                        && state == "working"
+                    {
+                        state = "waiting".to_string();
+                    }
+                    let model = info["model"]
+                        .as_str()
+                        .or_else(|| info["applied_model"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let task = task_map.get(name).cloned();
+                    let (last_post_seq, last_post_time) = match member_last_post.get(name) {
+                        Some((seq, time)) => (Some(*seq), (!time.is_empty()).then(|| time.clone())),
+                        None => (None, None),
+                    };
+                    members.push(AgySwarmMember {
+                        name: name.clone(),
+                        role,
+                        state,
+                        is_aux,
+                        task,
+                        model,
+                        last_post_seq,
+                        last_post_time,
+                    });
+                }
+            }
+        }
+    }
+
+    members.sort_by(|a, b| {
+        let a_group = if a.role == "coordinator" {
+            2u8
+        } else if a.is_aux {
+            1u8
+        } else {
+            0u8
+        };
+        let b_group = if b.role == "coordinator" {
+            2u8
+        } else if b.is_aux {
+            1u8
+        } else {
+            0u8
+        };
+        a_group
+            .cmp(&b_group)
+            .then_with(|| swarm_member_state_rank(&a.state).cmp(&swarm_member_state_rank(&b.state)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let active_workers = members
+        .iter()
+        .filter(|m| m.role != "coordinator" && !m.is_aux && m.state == "working")
+        .count() as u64;
+    let total_workers = members
+        .iter()
+        .filter(|m| m.role != "coordinator" && !m.is_aux && m.state != "killed")
+        .count() as u64;
+
+    Some(AgySwarmState {
+        title,
+        goal_title,
+        goal_line,
+        post_count,
+        active_workers,
+        total_workers,
+        members,
+        latest_post,
+    })
 }
 
 fn apply_agy_thread_update(
@@ -3401,11 +3896,15 @@ fn spawn_agy_session_watcher(
         let mut summary_title_applied = false;
         let mut last_state_stamp: Option<(Option<std::time::SystemTime>, u64)> = None;
         let mut last_task_count: Option<u64> = None;
+        let mut last_subagent_count: Option<u64> = None;
+        let mut last_has_swarm = false;
         let mut last_annotation_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)> = None;
         let mut last_history_stamp: Option<(Option<std::time::SystemTime>, u64)> = None;
         let mut last_transcript_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)> = None;
+        let mut last_swarm_stamp: Option<(PathBuf, SwarmDirStamp)> = None;
         let mut last_prompts: Option<Vec<AgyUserPrompt>> = None;
         let mut last_turns: Option<Vec<AgyTurn>> = None;
+        let mut last_swarm: Option<Option<AgySwarmState>> = None;
         let mut quiet_ticks = 0u32;
 
         loop {
@@ -3417,6 +3916,7 @@ fn spawn_agy_session_watcher(
             let closing = session.is_closed();
             let mut had_activity = false;
             let mut task_count_changed = false;
+            let mut subagent_count_changed = false;
 
             // 先消费日志再消费 state.json，确保冷启动首帧先观察到 `skipping fetchAvailableModels` /
             // `failed to apply model override`，不会被提前写出的 `agent_state: "idle"` 绕过模型门控。
@@ -3448,17 +3948,33 @@ fn spawn_agy_session_watcher(
                                         .into_owned();
                                     carry.drain(..complete_end);
                                     model_gate.observe_log(&text);
-                                    if let Some(phase) =
+                                    if let Some(raw_phase) =
                                         extract_agy_log_phase_signal(&text, seen_any_phase)
                                     {
-                                        if let Some(effective) = model_gate.filter_phase(phase, now) {
+                                        let coordinator_busy = raw_phase.is_running();
+                                        let adjusted_phase = if raw_phase == AgyAgentPhase::Idle
+                                            && (last_task_count.unwrap_or(0) > 0
+                                                || last_subagent_count.unwrap_or(0) > 0)
+                                        {
+                                            AgyAgentPhase::ToolUse
+                                        } else {
+                                            raw_phase
+                                        };
+                                        if let Some(effective) =
+                                            model_gate.filter_phase(adjusted_phase, now)
+                                        {
                                             seen_any_phase = true;
                                             current_phase = Some(effective);
-                                            manager.apply_agy_phase(
+                                            manager.apply_agy_state(
                                                 &app,
                                                 &session_id,
                                                 &thread_id,
                                                 effective,
+                                                AgyLiveStateUpdate {
+                                                    coordinator_busy: Some(coordinator_busy),
+                                                    has_swarm: last_has_swarm.then_some(true),
+                                                    ..Default::default()
+                                                },
                                             );
                                         }
                                     }
@@ -3471,8 +3987,10 @@ fn spawn_agy_session_watcher(
                                                 last_annotation_stamp = None;
                                                 last_history_stamp = None;
                                                 last_transcript_stamp = None;
+                                                last_swarm_stamp = None;
                                                 last_prompts = None;
                                                 last_turns = None;
+                                                last_swarm = None;
                                                 apply_agy_thread_update(
                                                     &app,
                                                     &thread_id,
@@ -3496,13 +4014,32 @@ fn spawn_agy_session_watcher(
                     last_task_count = Some(snap.task_count);
                     task_count_changed = true;
                 }
+                if last_subagent_count != Some(snap.subagent_count) {
+                    last_subagent_count = Some(snap.subagent_count);
+                    subagent_count_changed = true;
+                }
+                if snap.has_swarm_subagent {
+                    last_has_swarm = true;
+                }
                 if let Some(effective) = snap.phase.and_then(|phase| model_gate.filter_phase(phase, now)) {
                     seen_any_phase = true;
                     current_phase = Some(effective);
-                    if effective.is_running() || snap.task_count > 0 {
+                    if effective.is_running() || snap.task_count > 0 || snap.subagent_count > 0 {
                         session.touch_activity();
                     }
-                    manager.apply_agy_phase_with_tasks(&app, &session_id, &thread_id, effective, snap.task_count);
+                    manager.apply_agy_state(
+                        &app,
+                        &session_id,
+                        &thread_id,
+                        effective,
+                        AgyLiveStateUpdate {
+                            task_count: Some(snap.task_count),
+                            subagent_count: Some(snap.subagent_count),
+                            coordinator_busy: Some(snap.coordinator_busy),
+                            has_swarm: last_has_swarm.then_some(true),
+                            model_label: snap.model_label.clone(),
+                        },
+                    );
                 }
                 if let Some(quota_obj) = snap.quota.as_ref() {
                     if let Some(quota_snap) = crate::antigravity::core::quota::parse_antigravity_state_quota(
@@ -3520,8 +4057,10 @@ fn spawn_agy_session_watcher(
                             last_annotation_stamp = None;
                             last_history_stamp = None;
                             last_transcript_stamp = None;
+                            last_swarm_stamp = None;
                             last_prompts = None;
                             last_turns = None;
+                            last_swarm = None;
                             apply_agy_thread_update(&app, &thread_id, Some(cid), None, false);
                         }
                     }
@@ -3538,12 +4077,18 @@ fn spawn_agy_session_watcher(
             if !closing && current_phase.is_none() && model_gate.release_deferred_idle(now) {
                 seen_any_phase = true;
                 current_phase = Some(AgyAgentPhase::Idle);
-                manager.apply_agy_phase_with_tasks(
+                manager.apply_agy_state(
                     &app,
                     &session_id,
                     &thread_id,
                     AgyAgentPhase::Idle,
-                    last_task_count.unwrap_or(0),
+                    AgyLiveStateUpdate {
+                        task_count: Some(last_task_count.unwrap_or(0)),
+                        subagent_count: Some(last_subagent_count.unwrap_or(0)),
+                        coordinator_busy: Some(false),
+                        has_swarm: last_has_swarm.then_some(true),
+                        model_label: None,
+                    },
                 );
             }
 
@@ -3652,6 +4197,55 @@ fn spawn_agy_session_watcher(
                         last_turns = Some(turns);
                     }
                 }
+                let swarm_dir = agy_swarm_dir(dir, cid);
+                let swarm_stamp = (swarm_dir.clone(), agy_swarm_dir_stamp(&swarm_dir));
+                if closing
+                    || subagent_count_changed
+                    || last_swarm.is_none()
+                    || last_swarm_stamp.as_ref() != Some(&swarm_stamp)
+                {
+                    last_swarm_stamp = Some(swarm_stamp);
+                    let dir_for_read = dir.to_path_buf();
+                    let cid_owned = cid.to_string();
+                    let live_flag = !closing;
+                    let sub_count_snap = last_subagent_count;
+                    let swarm = tokio::task::spawn_blocking(move || {
+                        read_agy_swarm_state(&dir_for_read, &cid_owned, live_flag, sub_count_snap)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if swarm.is_some() && !last_has_swarm {
+                        last_has_swarm = true;
+                        if let Some(phase) = current_phase {
+                            manager.apply_agy_state(
+                                &app,
+                                &session_id,
+                                &thread_id,
+                                phase,
+                                AgyLiveStateUpdate {
+                                    has_swarm: Some(true),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    if last_swarm.as_ref() != Some(&swarm) {
+                        if swarm.is_some() {
+                            had_activity = true;
+                            session.touch_activity();
+                        }
+                        let _ = app.emit(
+                            EV_TERMINAL_AGY_SWARM,
+                            serde_json::json!({
+                                "threadId": &thread_id,
+                                "conversationId": cid,
+                                "swarm": &swarm,
+                            }),
+                        );
+                        last_swarm = Some(swarm);
+                    }
+                }
             }
 
             if closing {
@@ -3661,7 +4255,8 @@ fn spawn_agy_session_watcher(
             let busy = had_activity
                 || model_gate.is_holding_idle(now)
                 || current_phase.is_some_and(AgyAgentPhase::is_running)
-                || last_task_count.unwrap_or(0) > 0;
+                || last_task_count.unwrap_or(0) > 0
+                || last_subagent_count.unwrap_or(0) > 0;
             if busy {
                 quiet_ticks = 0;
             } else {
@@ -4825,6 +5420,92 @@ pub fn get_terminal_cli_phase(
         manager.thread_phase(&thread_id)
     };
     phase.map(|p| p.as_str().to_string())
+}
+
+#[tauri::command]
+pub fn get_terminal_cli_state(
+    manager: State<'_, TerminalManager>,
+    thread_id: String,
+    session_id: Option<String>,
+) -> Option<TerminalCliRuntimeState> {
+    let states = manager.agy_states.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = session_id {
+        let s = states.get(&id).filter(|s| s.thread_id == thread_id)?;
+        return Some(TerminalCliRuntimeState {
+            phase: Some(s.phase.as_str().to_string()),
+            task_count: s.task_count,
+            subagent_count: s.subagent_count,
+            coordinator_busy: s.coordinator_busy,
+            has_swarm: s.has_swarm,
+            model_label: s.model_label.clone(),
+        });
+    }
+    let matching: Vec<&AgySessionState> = states
+        .values()
+        .filter(|s| s.thread_id == thread_id)
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    let phase = matching
+        .iter()
+        .map(|s| s.phase)
+        .reduce(AgyAgentPhase::max_phase)
+        .map(|p| p.as_str().to_string());
+    let mut saw_task = false;
+    let mut task_total = 0u64;
+    let mut saw_sub = false;
+    let mut sub_total = 0u64;
+    let mut coordinator_busy = false;
+    let mut has_swarm = false;
+    let mut model_label = None;
+    for s in matching {
+        if let Some(c) = s.task_count {
+            saw_task = true;
+            task_total = task_total.saturating_add(c);
+        }
+        if let Some(c) = s.subagent_count {
+            saw_sub = true;
+            sub_total = sub_total.saturating_add(c);
+        }
+        coordinator_busy |= s.coordinator_busy;
+        has_swarm |= s.has_swarm;
+        if model_label.is_none() && s.model_label.is_some() {
+            model_label = s.model_label.clone();
+        }
+    }
+    Some(TerminalCliRuntimeState {
+        phase,
+        task_count: saw_task.then_some(task_total),
+        subagent_count: saw_sub.then_some(sub_total),
+        coordinator_busy,
+        has_swarm,
+        model_label,
+    })
+}
+
+#[tauri::command]
+pub fn get_agy_terminal_swarm(
+    state: State<'_, AppState>,
+    manager: State<'_, TerminalManager>,
+    thread_id: String,
+) -> Result<Option<AgySwarmState>, String> {
+    let thread = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.get(&thread_id).cloned()
+    };
+    let Some(thread) = thread else {
+        return Ok(None);
+    };
+    if terminal_cli_kind(&thread) != Some(TerminalCliKind::Antigravity) {
+        return Ok(None);
+    }
+    let Some((dir, cid)) = agy_history_path(&state.config_dir, &thread)? else {
+        return Ok(None);
+    };
+    let live_session = manager.has_live_session_for_thread(&thread_id);
+    let live_subagent_count = manager.thread_subagent_count(&thread_id);
+    Ok(read_agy_swarm_state(&dir, &cid, live_session, live_subagent_count))
 }
 
 fn ensure_attachment_extension(name: &str, mime_type: &str) -> String {
@@ -7429,5 +8110,155 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             Some(AgyAgentPhase::Working)
         );
         assert!(!direct_gate.is_holding_idle(t0 + std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn parse_agy_state_snapshot_tracks_swarm_subagents_and_excludes_aux_monitor() {
+        let swarm_running = parse_agy_state_snapshot(
+            r#"{
+                "agent_state": "idle",
+                "model": { "id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)", "effort": "xhigh" },
+                "subagents": [
+                    { "name": "worker", "role": "You are this swarm's stall monitor. Load the swarm_monitor skill and follow it.", "status": "running" },
+                    { "name": "worker", "role": "你是前端渲染审计员", "status": "running" },
+                    { "name": "worker", "role": "你是交互体验审计员", "status": "completed" },
+                    { "name": "worker", "role": "你是后端性能审计员", "status": "running" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(swarm_running.phase, Some(AgyAgentPhase::ToolUse));
+        assert_eq!(swarm_running.subagent_count, 2);
+        assert!(!swarm_running.coordinator_busy);
+        assert!(swarm_running.has_swarm_subagent);
+        assert_eq!(
+            swarm_running.model_label.as_deref(),
+            Some("Gemini 4 Neon (XHigh)")
+        );
+
+        // 仅 stall monitor 定时唤醒检查时，不应让已完成会话反复抖动成运行中
+        let monitor_only = parse_agy_state_snapshot(
+            r#"{
+                "agent_state": "idle",
+                "subagents": [
+                    { "name": "worker", "role": "You are this swarm's stall monitor. Load the swarm_monitor skill and follow it.", "status": "running" },
+                    { "name": "worker", "role": "你是前端渲染审计员", "status": "completed" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(monitor_only.phase, Some(AgyAgentPhase::Idle));
+        assert_eq!(monitor_only.subagent_count, 0);
+        assert!(!monitor_only.coordinator_busy);
+        assert!(monitor_only.has_swarm_subagent);
+
+        // 普通非蜂群子代理（如 research）同样计入运行态
+        let plain_subagent = parse_agy_state_snapshot(
+            r#"{
+                "agent_state": "idle",
+                "subagents": [
+                    { "name": "research", "role": "Codebase Researcher", "status": "running" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(plain_subagent.phase, Some(AgyAgentPhase::ToolUse));
+        assert_eq!(plain_subagent.subagent_count, 1);
+        assert!(!plain_subagent.has_swarm_subagent);
+    }
+
+    #[test]
+    fn read_agy_swarm_state_reads_members_plan_and_board_and_reconciles_settlement() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path();
+        let conv_id = "f2747f20-ef95-4ec0-a4e7-3053fff41019";
+        let swarm_dir = agy_swarm_dir(cli_dir, conv_id);
+        std::fs::create_dir_all(&swarm_dir).unwrap();
+        std::fs::write(
+            swarm_dir.join("swarm.json"),
+            r#"{"version":1,"backend":"local","swarm_id":"f2747f20-ef95-4ec0-a4e7-3053fff41019"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            swarm_dir.join("members.json"),
+            r#"{
+                "title": "Vega 交互与响应性能优化排查",
+                "members": {
+                    "coordinator": { "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false, "model": "gemini-4-neon-xhigh" },
+                    "monitor": { "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false, "model": "gemini-4-neon-xhigh" },
+                    "ui-render": { "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false, "model": "gemini-4-neon-xhigh" },
+                    "ux-flow": { "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false, "model": "gemini-4-neon-xhigh" },
+                    "old-worker": { "role": "worker", "phase": "STOPPED", "wake_mode": "mentions", "killed": true, "model": "gemini-4-neon-xhigh" }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            swarm_dir.join("plan.json"),
+            r#"{
+                "goal": { "title": "Audit Vega speed", "line": "Pinpoint frontend and API bottlenecks." },
+                "tasks": {
+                    "ui-render": "Audit Vue rendering and bundle",
+                    "ux-flow": "Audit interaction friction"
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            swarm_dir.join("board.jsonl"),
+            "{\"seq\":1,\"agent\":\"coordinator\",\"text\":\"@ui-render start\",\"time\":\"2026-12-04 17:57:32\",\"kind\":\"brief\"}\n\
+             {\"seq\":5,\"agent\":\"ux-flow\",\"text\":\"@coordinator [done] 交互审计完成\\n详见报告\",\"time\":\"2026-12-04 18:02:54\"}\n",
+        )
+        .unwrap();
+
+        let live = read_agy_swarm_state(cli_dir, conv_id, true, Some(1)).unwrap();
+        assert_eq!(live.title.as_deref(), Some("Vega 交互与响应性能优化排查"));
+        assert_eq!(live.goal_title.as_deref(), Some("Audit Vega speed"));
+        assert_eq!(live.post_count, 2);
+        assert_eq!(live.active_workers, 1);
+        assert_eq!(live.total_workers, 2); // ui-render + ux-flow (excludes coordinator, monitor, killed)
+        let ui = live.members.iter().find(|m| m.name == "ui-render").unwrap();
+        assert_eq!(ui.state, "working");
+        assert_eq!(ui.task.as_deref(), Some("Audit Vue rendering and bundle"));
+        let ux = live.members.iter().find(|m| m.name == "ux-flow").unwrap();
+        assert_eq!(ux.state, "waiting");
+        assert_eq!(ux.last_post_seq, Some(5));
+        let mon = live.members.iter().find(|m| m.name == "monitor").unwrap();
+        assert!(mon.is_aux);
+        let latest = live.latest_post.as_ref().unwrap();
+        assert_eq!(latest.seq, 5);
+        assert_eq!(latest.agent, "ux-flow");
+        assert!(latest.summary.contains("交互审计完成"));
+
+        // live_subagent_count == Some(0) 收敛残留 working 成员为 waiting
+        let settled = read_agy_swarm_state(cli_dir, conv_id, true, Some(0)).unwrap();
+        assert_eq!(settled.active_workers, 0);
+        assert_eq!(
+            settled.members.iter().find(|m| m.name == "ui-render").unwrap().state,
+            "waiting"
+        );
+
+        // 非活跃会话（历史回看 / 进程退出）将残留 working 成员收敛为 stopped
+        let offline = read_agy_swarm_state(cli_dir, conv_id, false, None).unwrap();
+        assert_eq!(offline.active_workers, 0);
+        assert_eq!(
+            offline.members.iter().find(|m| m.name == "ui-render").unwrap().state,
+            "stopped"
+        );
+    }
+
+    #[test]
+    fn is_agy_slash_ui_command_distinguishes_swarm_tasks_from_ui_commands() {
+        assert!(!is_agy_slash_ui_command("普通提问"));
+        assert!(!is_agy_slash_ui_command("/swarm 看下目前交互 操作速度 界面响应速度 上都有什么可以优化的"));
+        assert!(!is_agy_slash_ui_command("/plan 重构终端适配层"));
+        assert!(is_agy_slash_ui_command("/swarm"));
+        assert!(is_agy_slash_ui_command("/swarm board"));
+        assert!(is_agy_slash_ui_command("/swarm status"));
+        assert!(is_agy_slash_ui_command("/swarm dismiss"));
+        assert!(is_agy_slash_ui_command("/model"));
+        assert!(is_agy_slash_ui_command("/model gemini-4-neon-xhigh"));
+        assert!(is_agy_slash_ui_command("/tasks"));
+        assert!(is_agy_slash_ui_command("/clear"));
     }
 }

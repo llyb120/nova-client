@@ -1,6 +1,11 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
-import { formatTerminalPromptWithPaths, type DerivedAgyBackgroundTask } from "../agyTerminalPrompt";
+import {
+  formatTerminalPromptWithPaths,
+  isAgySlashUiCommand,
+  type DerivedAgyBackgroundTask,
+  type DerivedAgySwarmDisplay,
+} from "../agyTerminalPrompt";
 import { api } from "../ipc";
 import { clipboardFiles, MAX_ATTACHMENT_BYTES } from "../pasteAttachments";
 import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFilePaths";
@@ -26,6 +31,9 @@ export function TerminalComposer(props: {
   waitingAsk?: boolean;
   running?: boolean;
   supportsSteer?: boolean;
+  swarmParked?: boolean;
+  swarm?: DerivedAgySwarmDisplay | null;
+  onToggleSwarmBoard?: () => void;
   backgroundTasks?: DerivedAgyBackgroundTask[];
   onOpenTasks?: () => void;
   queuedItems?: TerminalQueuedPrompt[];
@@ -45,12 +53,34 @@ export function TerminalComposer(props: {
   const [sending, setSending] = createSignal(false);
   const [autoPending, setAutoPending] = createSignal(false);
   const [showFinishedTasks, setShowFinishedTasks] = createSignal(false);
+  const [swarmExpandedOverride, setSwarmExpandedOverride] = createSignal<boolean | null>(null);
   const [runClock, setRunClock] = createSignal(Date.now());
   let disposed = false;
   let textareaRef: HTMLTextAreaElement | undefined;
   let resizeFrame: number | undefined;
   let pasteAsPaths = false;
   let pastePathsSeq = 0;
+
+  const swarm = () => props.swarm ?? null;
+  const swarmExpanded = () => {
+    const override = swarmExpandedOverride();
+    if (override !== null) return override;
+    return (swarm()?.activeWorkers ?? 0) > 0;
+  };
+  const swarmMemberStateLabel = (state: string) => {
+    switch (state) {
+      case "working":
+        return "执行中";
+      case "waiting":
+        return "待命";
+      case "stopped":
+        return "已停止";
+      case "killed":
+        return "已终止";
+      default:
+        return state;
+    }
+  };
 
   const background = () => props.backgroundTasks ?? [];
   const backgroundRunning = createMemo(() => background().filter((task) => task.running).length);
@@ -99,6 +129,7 @@ export function TerminalComposer(props: {
       if (!nextId || prevId === undefined || nextId === prevId) return;
       setAutoPending(false);
       setShowFinishedTasks(false);
+      setSwarmExpandedOverride(null);
       saveSessionDraft(terminalDraftKey(draftThreadId), text(), attach.images());
       draftThreadId = nextId;
       const draft = takeSessionDraft(terminalDraftKey(nextId));
@@ -189,7 +220,7 @@ export function TerminalComposer(props: {
       props.agy &&
       (props.running || props.starting) &&
       props.onEnqueue &&
-      !currentText.trimStart().startsWith("/")
+      !isAgySlashUiCommand(currentText)
     ) {
       props.onEnqueue(currentText, currentImages.map((image) => ({ ...image })));
       clearInput();
@@ -346,7 +377,12 @@ export function TerminalComposer(props: {
       return `${cliLabel()} 正在等待上方提问的回答，请在世界线卡片中选择或前往右侧终端响应`;
     }
     if (queuedCount() > 0 && props.running && props.supportsSteer) {
-      return `已排队 ${queuedCount()} 条 · 输入为空时按 Enter 立即引导（Alt+M）`;
+      return props.swarmParked
+        ? `已排队 ${queuedCount()} 条 · 输入为空时按 Enter 直接发给协调者`
+        : `已排队 ${queuedCount()} 条 · 输入为空时按 Enter 立即引导（Alt+M）`;
+    }
+    if (props.swarmParked) {
+      return "蜂群成员后台执行中 · 输入并回车加入队列，或点看板查看协作进度";
     }
     if (props.canStop) {
       return "CLI 执行中 · 输入并回车加入队列，或点右侧停止按钮中止当前轮次";
@@ -356,6 +392,91 @@ export function TerminalComposer(props: {
 
   return (
     <div class="terminal-composer-stack">
+      <Show when={swarm()}>
+        {(sw) => (
+          <section
+            class={["terminal-swarm-panel", { active: sw().activeWorkers > 0 }]}
+            aria-label="蜂群协作状态"
+          >
+            <div class="terminal-swarm-head">
+              <span
+                class={["terminal-swarm-dot", { running: sw().activeWorkers > 0 }]}
+                aria-hidden="true"
+              />
+              <span class="terminal-swarm-title" title={sw().goalLine || sw().title}>
+                蜂群 · {sw().title}
+              </span>
+              <span class="terminal-swarm-count">
+                {sw().activeWorkers > 0
+                  ? `${sw().activeWorkers}/${Math.max(sw().totalWorkers, sw().activeWorkers)} 运行中`
+                  : sw().totalWorkers > 0
+                    ? `${sw().totalWorkers} 成员待命`
+                    : "已初始化"}
+              </span>
+              <Show when={sw().postCount > 0}>
+                <span class="terminal-swarm-posts">{sw().postCount} 条看板</span>
+              </Show>
+              <Show when={props.onToggleSwarmBoard && props.terminalReady}>
+                <button
+                  type="button"
+                  class="terminal-swarm-action"
+                  title="在右侧终端打开/关闭蜂群看板（Alt+S）"
+                  onClick={() => props.onToggleSwarmBoard?.()}
+                >
+                  <IconTerminal size={12} />看板
+                </button>
+              </Show>
+              <Show when={sw().workers.length > 0 || !!sw().latestPost}>
+                <button
+                  type="button"
+                  class="terminal-swarm-toggle"
+                  aria-expanded={swarmExpanded() ? "true" : "false"}
+                  onClick={() => setSwarmExpandedOverride(!swarmExpanded())}
+                >
+                  {swarmExpanded() ? "收起" : "详情"}
+                  <IconChevron size={12} open={swarmExpanded()} />
+                </button>
+              </Show>
+            </div>
+            <Show when={swarmExpanded() && (sw().workers.length > 0 || !!sw().latestPost)}>
+              <div class="terminal-swarm-body">
+                <Show when={sw().workers.length > 0}>
+                  <div class="terminal-swarm-workers">
+                    <For each={sw().workers}>
+                      {(member) => (
+                        <div class={["terminal-swarm-worker", `state-${member.state}`]}>
+                          <span class="terminal-swarm-worker-dot" aria-hidden="true" />
+                          <span class="terminal-swarm-worker-name">{member.name}</span>
+                          <span class="terminal-swarm-worker-task" title={member.task || member.name}>
+                            {member.task || "协作中"}
+                          </span>
+                          <span class="terminal-swarm-worker-state">
+                            {swarmMemberStateLabel(member.state)}
+                            <Show when={member.lastPostSeq}>
+                              {(seq) => ` · #${seq()}`}
+                            </Show>
+                          </span>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+                <Show when={sw().latestPost}>
+                  {(post) => (
+                    <div
+                      class="terminal-swarm-latest"
+                      title={`#${post().seq} ${post().agent} (${post().time}): ${post().summary}`}
+                    >
+                      <span class="terminal-swarm-latest-tag">#{post().seq} {post().agent}</span>
+                      <span class="terminal-swarm-latest-text">{post().summary}</span>
+                    </div>
+                  )}
+                </Show>
+              </div>
+            </Show>
+          </section>
+        )}
+      </Show>
       <Show when={background().length > 0}>
         <section class="background-tasks" aria-label="后台任务">
           <div class="background-tasks-head">
@@ -420,7 +541,9 @@ export function TerminalComposer(props: {
               {props.queueHeld
                 ? "已停止，可手动发送或撤回"
                 : props.running && props.supportsSteer
-                  ? "当前任务结束后自动发送；空输入回车可立即引导"
+                  ? props.swarmParked
+                    ? "蜂群完成后自动发送；空输入回车可直接发给协调者"
+                    : "当前任务结束后自动发送；空输入回车可立即引导"
                   : "当前任务结束后自动发送"}
             </small>
           </div>
@@ -458,7 +581,9 @@ export function TerminalComposer(props: {
                         ? "重试发送"
                         : props.running
                           ? props.supportsSteer
-                            ? "立即作为引导发送（Alt+M）"
+                            ? props.swarmParked
+                              ? "立即发送给协调者（Enter）"
+                              : "立即作为引导发送（Alt+M）"
                             : "等待当前轮次结束后自动发送"
                           : "立即发送"
                     }

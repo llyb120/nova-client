@@ -4,6 +4,7 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { createSignal, untrack } from "solid-js";
 import {
+  AGY_SWARM_BOARD_SHORTCUT_BYTES,
   ALT_SCREEN_SCROLL_DOWN_BYTES,
   ALT_SCREEN_SCROLL_UP_BYTES,
   buildAgyAskKeySteps,
@@ -35,6 +36,7 @@ export type TerminalRuntimeSnapshotItem = {
   phase?: string | null;
   running: boolean;
   taskCount: number;
+  subagentCount?: number;
   idleMs: number;
   hasChildProcess: boolean;
 };
@@ -842,6 +844,11 @@ export async function sendTerminalKeySteps(
   });
 }
 
+/** 向运行中的终端发送 Alt+S（0x1b 0x73）以在反重力 CLI 中打开/关闭蜂群看板。 */
+export async function sendTerminalSwarmBoardToggle(tab: TerminalTab): Promise<boolean> {
+  return sendTerminalKeySteps(tab, [{ kind: "bytes", bytes: AGY_SWARM_BOARD_SHORTCUT_BYTES }]);
+}
+
 /** 等待 CLI 进入空闲后达到输出静默稳态，再允许自动投递首条提示词。 */
 export async function waitForTerminalIdleSettle(
   tab: TerminalTab,
@@ -1084,7 +1091,7 @@ export function selectTerminalsToReclaim(
     }
 
     const backend = item.backend;
-    if (!backend || backend.running || backend.taskCount > 0) continue;
+    if (!backend || backend.running || backend.taskCount > 0 || (backend.subagentCount ?? 0) > 0) continue;
 
     const frontendIdleMs = Math.max(0, now - item.lastActiveAt);
     const effectiveIdleMs = Math.min(frontendIdleMs, Math.max(0, backend.idleMs));

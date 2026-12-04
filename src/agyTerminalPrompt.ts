@@ -1,4 +1,4 @@
-import type { AgyAskBlock, AgyAskQuestion, AgyBackgroundTask, AgyTurn } from "./types";
+import type { AgyAskBlock, AgyAskQuestion, AgyBackgroundTask, AgySwarmMember, AgySwarmState, AgyTurn } from "./types";
 
 const SPLIT_RATIO_KEY = "nova:agy-split-ratio";
 export const DEFAULT_AGY_SPLIT_RATIO = 2 / 3;
@@ -462,6 +462,114 @@ export const ALT_SCREEN_WHEEL_IDLE_MS = 250;
 export const ALT_SCREEN_WHEEL_MAX_BURST = 3;
 export const ALT_SCREEN_SCROLL_UP_BYTES = new Uint8Array([0x1b, 0x5b, 0x31, 0x3b, 0x32, 0x41]);
 export const ALT_SCREEN_SCROLL_DOWN_BYTES = new Uint8Array([0x1b, 0x5b, 0x31, 0x3b, 0x32, 0x42]);
+/** 反重力 CLI 蜂群看板切换快捷键：Alt+S（ESC + 's'）。 */
+export const AGY_SWARM_BOARD_SHORTCUT_BYTES = new Uint8Array([0x1b, 0x73]);
+
+const AGY_SWARM_SUBCOMMANDS = new Set([
+  "board",
+  "status",
+  "dismiss",
+  "kill",
+  "help",
+  "models",
+  "model",
+  "title",
+]);
+
+const AGY_UI_SLASH_COMMANDS = new Set([
+  "/model",
+  "/models",
+  "/clear",
+  "/tasks",
+  "/help",
+  "/exit",
+  "/quit",
+  "/compact",
+  "/status",
+  "/resume",
+  "/settings",
+  "/mcp",
+  "/login",
+  "/logout",
+  "/cost",
+  "/usage",
+  "/theme",
+  "/vim",
+  "/copy",
+]);
+
+/**
+ * 判断输入是否为纯 CLI 控制类斜杠命令（不产生对话轮次、不应进入提示词队列或乐观气泡）：
+ * `/model`、`/tasks`、`/swarm board` 等返回 true；
+ * 携带实际任务内容的技能调用（如 `/swarm 排查性能`、`/plan 重构方案`）返回 false。
+ */
+export function isAgySlashUiCommand(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return false;
+  const parts = trimmed.split(/\s+/);
+  const cmd = parts[0]?.toLowerCase() ?? "";
+  const rest = parts.slice(1);
+  if (cmd === "/swarm") {
+    if (rest.length === 0) return true;
+    return AGY_SWARM_SUBCOMMANDS.has(rest[0].toLowerCase());
+  }
+  if (rest.length === 0) return true;
+  return AGY_UI_SLASH_COMMANDS.has(cmd);
+}
+
+export interface DerivedAgySwarmDisplay {
+  title: string;
+  goalLine: string | null;
+  postCount: number;
+  activeWorkers: number;
+  totalWorkers: number;
+  workers: AgySwarmMember[];
+  auxMembers: AgySwarmMember[];
+  latestPost: AgySwarmState["latestPost"];
+}
+
+/** 将磁盘蜂群快照与实时终端状态收敛为展示模型，避免退出或全部完成后残留运行中状态。 */
+export function deriveAgySwarmDisplay(
+  swarm: AgySwarmState | null | undefined,
+  options: {
+    terminalReady: boolean;
+    liveSubagentCount?: number | null;
+  },
+): DerivedAgySwarmDisplay | null {
+  if (!swarm) return null;
+  const forceSettled = !options.terminalReady || options.liveSubagentCount === 0;
+  const workers: AgySwarmMember[] = [];
+  const auxMembers: AgySwarmMember[] = [];
+  for (const member of swarm.members ?? []) {
+    if (member.role === "coordinator") continue;
+    let state = member.state;
+    if (forceSettled && state === "working") {
+      state = options.terminalReady ? "waiting" : "stopped";
+    }
+    const normalized: AgySwarmMember = { ...member, state };
+    if (member.isAux) auxMembers.push(normalized);
+    else workers.push(normalized);
+  }
+  const activeFromMembers = workers.filter((m) => m.state === "working").length;
+  const liveCount =
+    options.terminalReady && typeof options.liveSubagentCount === "number" && options.liveSubagentCount > 0
+      ? Math.floor(options.liveSubagentCount)
+      : 0;
+  const activeWorkers = forceSettled ? 0 : Math.max(activeFromMembers, liveCount);
+  const totalWorkers = workers.filter((m) => m.state !== "killed").length;
+  const title = (swarm.title || swarm.goalTitle || "蜂群协作").trim();
+  const goalLine = (swarm.goalLine || (swarm.title && swarm.goalTitle && swarm.goalTitle !== swarm.title ? swarm.goalTitle : null)) ?? null;
+  return {
+    title,
+    goalLine,
+    postCount: Math.max(0, Math.floor(swarm.postCount || 0)),
+    activeWorkers,
+    totalWorkers,
+    workers,
+    auxMembers,
+    latestPost: swarm.latestPost ?? null,
+  };
+}
 
 export interface AltScreenWheelState {
   accumPx: number;

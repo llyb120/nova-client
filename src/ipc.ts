@@ -3,6 +3,7 @@ import type { ExclusiveChatIdentity } from "./components/ExclusiveChatMark";
 import type {
   Achievement,
   AgentKind,
+  AgySwarmState,
   AgyTerminalHandoffResult,
   AgyTurn,
   AgyUserPrompt,
@@ -28,6 +29,7 @@ import type {
   Settings,
   SkillInfo,
   SlashCommand,
+  TerminalCliRuntimeState,
   Status,
   TerminalSessionConfig,
   Thread,
@@ -224,8 +226,12 @@ export const api = {
     invoke<AgyUserPrompt[]>("get_agy_terminal_prompts", { threadId }),
   getAgyTerminalTurns: (threadId: string) =>
     invoke<AgyTurn[]>("get_agy_terminal_turns", { threadId }),
+  getAgyTerminalSwarm: (threadId: string) =>
+    invoke<AgySwarmState | null>("get_agy_terminal_swarm", { threadId }),
   getTerminalCliPhase: (threadId: string, sessionId?: string) =>
     invoke<string | null>("get_terminal_cli_phase", { threadId, sessionId }),
+  getTerminalCliState: (threadId: string, sessionId?: string) =>
+    invoke<TerminalCliRuntimeState | null>("get_terminal_cli_state", { threadId, sessionId }),
   getDevinTerminalModels: (refresh = false) =>
     invoke<ModelOptions>("get_devin_terminal_models", { refresh }),
   saveTerminalAttachments: (attachments: PromptImage[]) =>

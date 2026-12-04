@@ -87,7 +87,10 @@ test('idle reclamation protects attached, running, queued, and busy-shell termin
       backend: { id: 'running', running: true, taskCount: 0, idleMs: TERMINAL_CLI_IDLE_TTL_MS + 60_000, phase: 'working', cliKind: 'antigravity', hasChildProcess: false },
     }),
     makeCli('bg-task', TERMINAL_CLI_IDLE_TTL_MS + 60_000, {
-      backend: { id: 'bg-task', running: false, taskCount: 1, idleMs: TERMINAL_CLI_IDLE_TTL_MS + 60_000, phase: 'idle', cliKind: 'antigravity', hasChildProcess: false },
+      backend: { id: 'bg-task', running: false, taskCount: 1, subagentCount: 0, idleMs: TERMINAL_CLI_IDLE_TTL_MS + 60_000, phase: 'idle', cliKind: 'antigravity', hasChildProcess: false },
+    }),
+    makeCli('swarm-active', TERMINAL_CLI_IDLE_TTL_MS + 60_000, {
+      backend: { id: 'swarm-active', running: false, taskCount: 0, subagentCount: 3, idleMs: TERMINAL_CLI_IDLE_TTL_MS + 60_000, phase: 'idle', cliKind: 'antigravity', hasChildProcess: false },
     }),
     makeCli('queued', TERMINAL_CLI_IDLE_TTL_MS + 60_000, { guarded: true }),
     // Protected: detached too recently (inside grace window)

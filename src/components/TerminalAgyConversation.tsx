@@ -52,7 +52,20 @@ function isLongPrompt(text: string): boolean {
   return false;
 }
 
-function phaseBadge(phase: AgyAgentPhase | null): { label: string; tone: "running" | "waiting" | "error" } | null {
+function phaseBadge(
+  phase: AgyAgentPhase | null,
+  options?: { subagentCount?: number; coordinatorBusy?: boolean; hasSwarm?: boolean },
+): { label: string; tone: "running" | "waiting" | "error" } | null {
+  const subagents = options?.subagentCount ?? 0;
+  if (isRunningAgyPhase(phase) && phase !== "reviewing" && subagents > 0) {
+    if (options?.hasSwarm) {
+      return {
+        label: options?.coordinatorBusy ? `蜂群协调 · ${subagents}` : `蜂群协作 · ${subagents}`,
+        tone: "running",
+      };
+    }
+    return { label: `子代理 · ${subagents}`, tone: "running" };
+  }
   switch (phase) {
     case "working":
       return { label: "执行中", tone: "running" };
@@ -73,6 +86,9 @@ export function TerminalAgyConversation(props: {
   cliLabel?: string;
   allowInteractiveAsk?: boolean;
   agyPhase: AgyAgentPhase | null;
+  subagentCount?: number;
+  coordinatorBusy?: boolean;
+  hasSwarm?: boolean;
   hasConversationId: boolean;
   hasPendingOptimistic?: boolean;
   activeAskId?: string | null;
@@ -82,6 +98,7 @@ export function TerminalAgyConversation(props: {
   onSubmitAsk?: (ask: AgyAskBlock, submissions: AgyAskSubmissionItem[]) => Promise<void> | void;
   onSkipAsk?: (ask: AgyAskBlock) => Promise<void> | void;
   onFocusTerminal?: () => void;
+  onToggleSwarmBoard?: () => void;
   onStop?: () => void;
   onCollapse: () => void;
   onHandle?: (handle: TerminalAgyConversationHandle | null) => void;
@@ -267,8 +284,28 @@ export function TerminalAgyConversation(props: {
   };
 
   const badge = () =>
-    phaseBadge(props.agyPhase) ??
+    phaseBadge(props.agyPhase, {
+      subagentCount: props.subagentCount,
+      coordinatorBusy: props.coordinatorBusy,
+      hasSwarm: props.hasSwarm,
+    }) ??
     (props.hasPendingOptimistic ? { label: "执行中", tone: "running" as const } : null);
+
+  const pendingStatusText = () => {
+    if (props.agyPhase === "reviewing") {
+      return `${cliLabel()} 正在右侧等待确认，请查看右侧终端…`;
+    }
+    const subagents = props.subagentCount ?? 0;
+    if (subagents > 0) {
+      if (props.hasSwarm) {
+        return props.coordinatorBusy
+          ? `蜂群协调中（协调者与 ${subagents} 个成员执行中），完成后自动汇总最终结论…`
+          : `蜂群协作中（${subagents} 个成员执行中），完成后自动汇总最终结论…`;
+      }
+      return `${cliLabel()} 有 ${subagents} 个子代理在右侧执行中，完成后自动汇总最终结论…`;
+    }
+    return `${cliLabel()} 正在右侧执行中，完成后自动汇总最终结论…`;
+  };
 
   return (
     <div class="terminal-agy-conv" aria-label="Nova 对话式汇总">
@@ -452,11 +489,17 @@ export function TerminalAgyConversation(props: {
                             >
                               <div class="terminal-agy-pending" role="status">
                                 <span class="terminal-agy-pulse" aria-hidden="true" />
-                                <span>
-                                  {props.agyPhase === "reviewing"
-                                    ? `${cliLabel()} 正在右侧等待确认，请查看右侧终端…`
-                                    : `${cliLabel()} 正在右侧执行中，完成后自动汇总最终结论…`}
-                                </span>
+                                <span>{pendingStatusText()}</span>
+                                <Show when={props.hasSwarm && props.onToggleSwarmBoard && props.terminalReady}>
+                                  <button
+                                    type="button"
+                                    class="terminal-agy-pending-board"
+                                    title="在右侧终端打开/关闭蜂群看板（Alt+S）"
+                                    onClick={() => props.onToggleSwarmBoard?.()}
+                                  >
+                                    看板
+                                  </button>
+                                </Show>
                                 <Show when={props.onStop}>
                                   <button
                                     type="button"
@@ -512,11 +555,17 @@ export function TerminalAgyConversation(props: {
                         >
                           <div class="terminal-agy-pending" role="status">
                             <span class="terminal-agy-pulse" aria-hidden="true" />
-                            <span>
-                              {props.agyPhase === "reviewing"
-                                ? `${cliLabel()} 正在右侧等待确认，请查看右侧终端…`
-                                : `${cliLabel()} 正在右侧执行中，完成后自动汇总最终结论…`}
-                            </span>
+                            <span>{pendingStatusText()}</span>
+                            <Show when={props.hasSwarm && props.onToggleSwarmBoard && props.terminalReady}>
+                              <button
+                                type="button"
+                                class="terminal-agy-pending-board"
+                                title="在右侧终端打开/关闭蜂群看板（Alt+S）"
+                                onClick={() => props.onToggleSwarmBoard?.()}
+                              >
+                                看板
+                              </button>
+                            </Show>
                             <Show when={props.onStop}>
                               <button
                                 type="button"

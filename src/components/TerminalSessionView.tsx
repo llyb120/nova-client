@@ -7,9 +7,11 @@ import {
   clampAgySplitRatio,
   DEFAULT_AGY_SPLIT_RATIO,
   deriveAgyBackgroundTasks,
+  deriveAgySwarmDisplay,
   detectDroppedFirstChar,
   findActivePendingAgyAsk,
   formatTerminalPromptWithPaths,
+  isAgySlashUiCommand,
   loadAgySplitRatio,
   mergeAgyTurnsWithOptimistic,
   reconcileOptimisticTurns,
@@ -42,10 +44,11 @@ import {
   sendTerminalCancel,
   sendTerminalInput,
   sendTerminalKeySteps,
+  sendTerminalSwarmBoardToggle,
   waitForTerminalIdleSettle,
   type TerminalTab,
 } from "../terminalSessions";
-import type { AgyAskBlock, AgyTurn } from "../types";
+import type { AgyAskBlock, AgySwarmState, AgyTurn } from "../types";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { TerminalAgyHandoffPicker } from "./TerminalAgyHandoffPicker";
 import {
@@ -101,7 +104,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
       const account = state.antigravityAccounts?.accounts.find((acc) => acc.id === agyAccountId());
       parts.push(account?.label || account?.email || "独立账号");
     }
-    if (agyModelLabel()) parts.push(agyModelLabel());
+    const modelText = agyLiveModelLabel() || agyModelLabel();
+    if (modelText) parts.push(modelText);
     if (agyBypass()) parts.push("Bypass 模式");
     return parts.join(" · ");
   };
@@ -121,6 +125,11 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const [starUpdating, setStarUpdating] = createSignal(false);
   const [agyPhase, setAgyPhase] = createSignal<AgyAgentPhase | null>(null);
   const [agyLiveTaskCount, setAgyLiveTaskCount] = createSignal<number | null>(null);
+  const [agyLiveSubagentCount, setAgyLiveSubagentCount] = createSignal<number | null>(null);
+  const [agyCoordinatorBusy, setAgyCoordinatorBusy] = createSignal(false);
+  const [agyHasSwarm, setAgyHasSwarm] = createSignal(false);
+  const [agyLiveModelLabel, setAgyLiveModelLabel] = createSignal<string | null>(null);
+  const [agySwarm, setAgySwarm] = createSignal<AgySwarmState | null>(null);
   const [idleSessionId, setIdleSessionId] = createSignal<string>();
   const [settledIdleSessionId, setSettledIdleSessionId] = createSignal<string>();
   const [terminalInteracted, setTerminalInteracted] = createSignal(false);
@@ -149,6 +158,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
   let workspaceRef: HTMLDivElement | undefined;
   let terminalBodyRef: HTMLDivElement | undefined;
   let turnRequestSeq = 0;
+  let swarmRequestSeq = 0;
   let optimisticSeq = 0;
   let optimisticPruneTimer: number | undefined;
   let optimisticStaleTimer: number | undefined;
@@ -218,8 +228,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const syncCliPhaseFromBackend = (tid: string, tab: TerminalTab | undefined, isCancelled?: () => boolean) => {
     if (!tab || tab.status() !== "running") return;
     const revision = phaseRevision;
-    void api.getTerminalCliPhase(tid, tab.id)
-      .then((phase) => {
+    void api.getTerminalCliState(tid, tab.id)
+      .then((runtime) => {
         if (
           disposedView ||
           isCancelled?.() ||
@@ -230,9 +240,22 @@ export default function TerminalSessionView(props: { threadId: string }) {
           return;
         }
         const prev = untrack(agyPhase);
+        const phase = runtime?.phase ?? null;
+        if (runtime) {
+          if (typeof runtime.taskCount === "number" && Number.isFinite(runtime.taskCount)) {
+            setAgyLiveTaskCount(Math.max(0, Math.floor(runtime.taskCount)));
+          }
+          if (typeof runtime.subagentCount === "number" && Number.isFinite(runtime.subagentCount)) {
+            setAgyLiveSubagentCount(Math.max(0, Math.floor(runtime.subagentCount)));
+          }
+          setAgyCoordinatorBusy(!!runtime.coordinatorBusy);
+          if (runtime.hasSwarm) setAgyHasSwarm(true);
+          if (runtime.modelLabel) setAgyLiveModelLabel(runtime.modelLabel);
+        }
         if (!phase) {
           if (!untrack(() => !!state.running[tid])) {
             setAgyPhase(null);
+            setAgyCoordinatorBusy(false);
             if (isRunningAgyPhase(prev)) scheduleOptimisticPrune(tid);
           }
           return;
@@ -270,6 +293,11 @@ export default function TerminalSessionView(props: { threadId: string }) {
       setPhaseSessionId(undefined);
       setIdleSessionId(undefined);
       setAgyLiveTaskCount(null);
+      setAgyLiveSubagentCount(null);
+      setAgyCoordinatorBusy(running);
+      setAgyHasSwarm(false);
+      setAgyLiveModelLabel(null);
+      setAgySwarm(null);
       setCompletedOnce(false);
     },
   );
@@ -349,6 +377,27 @@ export default function TerminalSessionView(props: { threadId: string }) {
     },
   );
 
+  createEffect(
+    () => [props.threadId, cliConversationId(), isAgySession()] as const,
+    ([tid, , agy]) => {
+      if (!agy) {
+        setAgySwarm(null);
+        return;
+      }
+      const seq = ++swarmRequestSeq;
+      void api.getAgyTerminalSwarm(tid)
+        .then((swarm) => {
+          if (seq !== swarmRequestSeq || props.threadId !== tid) return;
+          setAgySwarm(swarm ?? null);
+          if (swarm) setAgyHasSwarm(true);
+        })
+        .catch(() => {
+          if (seq !== swarmRequestSeq || props.threadId !== tid) return;
+          setAgySwarm(null);
+        });
+    },
+  );
+
   // 会话搜索点击命中：自动展开世界线分屏，待目标 CLI 会话轮次加载完成后滚动并高亮命中内容。
   createEffect(
     () => {
@@ -403,7 +452,17 @@ export default function TerminalSessionView(props: { threadId: string }) {
     terminalBody?.addEventListener("pointerdown", cancelAutoSend, true);
     let unlistenState: (() => void) | undefined;
     let unlistenTurns: (() => void) | undefined;
-    void listen<{ threadId: string; sessionId: string; state: AgyAgentPhase; taskCount?: number }>(
+    let unlistenSwarm: (() => void) | undefined;
+    void listen<{
+      threadId: string;
+      sessionId: string;
+      state: AgyAgentPhase;
+      taskCount?: number;
+      subagentCount?: number;
+      coordinatorBusy?: boolean;
+      hasSwarm?: boolean;
+      modelLabel?: string;
+    }>(
       "terminal:agy-state",
       (event) => {
         if (disposed || event.payload.threadId !== props.threadId || event.payload.sessionId !== activeTerminalTab()?.id) return;
@@ -413,6 +472,20 @@ export default function TerminalSessionView(props: { threadId: string }) {
         const prev = untrack(agyPhase);
         if (typeof event.payload.taskCount === "number" && Number.isFinite(event.payload.taskCount)) {
           setAgyLiveTaskCount(Math.max(0, Math.floor(event.payload.taskCount)));
+        }
+        if (typeof event.payload.subagentCount === "number" && Number.isFinite(event.payload.subagentCount)) {
+          setAgyLiveSubagentCount(Math.max(0, Math.floor(event.payload.subagentCount)));
+        }
+        if (typeof event.payload.coordinatorBusy === "boolean") {
+          setAgyCoordinatorBusy(event.payload.coordinatorBusy);
+        } else if (!isRunningAgyPhase(next)) {
+          setAgyCoordinatorBusy(false);
+        }
+        if (typeof event.payload.hasSwarm === "boolean" && event.payload.hasSwarm) {
+          setAgyHasSwarm(true);
+        }
+        if (typeof event.payload.modelLabel === "string" && event.payload.modelLabel.trim()) {
+          setAgyLiveModelLabel(event.payload.modelLabel.trim());
         }
         if (isRunningAgyPhase(next)) {
           setCompletedOnce(false);
@@ -487,6 +560,20 @@ export default function TerminalSessionView(props: { threadId: string }) {
         else unlistenTurns = dispose;
       })
       .catch(() => {});
+    void listen<{ threadId: string; conversationId: string; swarm: AgySwarmState | null }>(
+      "terminal:agy-swarm",
+      (event) => {
+        if (disposed || event.payload.threadId !== props.threadId) return;
+        const nextSwarm = event.payload.swarm ?? null;
+        setAgySwarm(nextSwarm);
+        if (nextSwarm) setAgyHasSwarm(true);
+      },
+    )
+      .then((dispose) => {
+        if (disposed) dispose();
+        else unlistenSwarm = dispose;
+      })
+      .catch(() => {});
     return () => {
       disposed = true;
       terminalBody?.removeEventListener("keydown", onTerminalKeyDown, true);
@@ -494,6 +581,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
       terminalBody?.removeEventListener("pointerdown", cancelAutoSend, true);
       unlistenState?.();
       unlistenTurns?.();
+      unlistenSwarm?.();
     };
   });
 
@@ -584,6 +672,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
       if (status === "exited" || status === "error") {
         clearOptimisticForThread(tid);
         setAgyPhase(null);
+        setAgyLiveSubagentCount(0);
+        setAgyCoordinatorBusy(false);
         setPhaseSessionId(undefined);
         setIdleSessionId(undefined);
       }
@@ -597,6 +687,10 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const hasPendingOptimistic = () => pendingOptimistic().length > 0;
   const isActuallyRunning = () =>
     isRunningAgyPhase(agyPhase()) || !!state.running[props.threadId];
+  const isCoordinatorBusy = () =>
+    isActuallyRunning() && (agyCoordinatorBusy() || (agyLiveSubagentCount() ?? 0) === 0);
+  const isSwarmParked = () =>
+    isAgySession() && isActuallyRunning() && !isCoordinatorBusy() && (agyLiveSubagentCount() ?? 0) > 0;
   const isAgyModelStarting = () =>
     isAgyMode() &&
     activeTerminalTab()?.status() === "running" &&
@@ -604,15 +698,15 @@ export default function TerminalSessionView(props: { threadId: string }) {
     !state.running[props.threadId];
   const isAgyStarting = () =>
     isAgyMode() && (activeTerminalTab()?.status() === "starting" || isAgyModelStarting());
-  const canStop = () => isActuallyRunning() || hasPendingOptimistic();
-  const isComposerRunning = () => canStop() || isTerminalPromptPendingStart(props.threadId);
+  const canStop = () => isCoordinatorBusy() || hasPendingOptimistic();
+  const isComposerRunning = () => isActuallyRunning() || hasPendingOptimistic() || isTerminalPromptPendingStart(props.threadId);
   const currentQueuedPrompts = () =>
     terminalQueuedPrompts().filter((item) => item.threadId === props.threadId);
   const currentQueueHeld = () => terminalQueueHeldThreadIds().has(props.threadId);
 
   let lastBusyThreadId = untrack(() => props.threadId);
   createEffect(
-    () => [props.threadId, canStop() || isAgyStarting()] as const,
+    () => [props.threadId, isActuallyRunning() || hasPendingOptimistic() || isAgyStarting()] as const,
     ([tid, busy]) => {
       if (lastBusyThreadId && lastBusyThreadId !== tid) {
         setTerminalQueueViewBusy(lastBusyThreadId, false, { preservePendingStart: true });
@@ -623,7 +717,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
   );
   onCleanup(() => {
     const tid = lastBusyThreadId || untrack(() => props.threadId);
-    const wasBusy = untrack(canStop);
+    const wasBusy = untrack(() => isActuallyRunning() || hasPendingOptimistic());
     setTerminalQueueViewBusy(tid, false, { preservePendingStart: true });
     // 切换会话卸载视图时，若仍处于刚发送未收到后端 running 的空档，交接给跨视图占位锁，
     // 避免卸载清理瞬间触发后台队列倾泻。
@@ -733,7 +827,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const isSteer = submitMode === "steer";
     const timestamp = Date.now();
     const realLen = untrack(() => agyTurns().length);
-    const trackDrop = agy && shouldSubmit && !payload.trim().startsWith("/");
+    const isPromptTurn = !isAgySlashUiCommand(payload);
+    const trackDrop = agy && shouldSubmit && isPromptTurn;
     if (trackDrop) {
       lastSentPrompt = {
         threadId: tid,
@@ -749,7 +844,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
     if (!sent && trackDrop && lastSentPrompt?.sentAt === timestamp) {
       lastSentPrompt = null;
     }
-    if (sent && agy && shouldSubmit && !payload.trim().startsWith("/")) {
+    if (sent && agy && shouldSubmit && isPromptTurn) {
       if (!isSteer) {
         markTerminalPromptDispatched(tid);
       }
@@ -798,9 +893,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
     }
     const payload = formatTerminalPromptWithPaths(item.text, paths);
     if (!payload) return false;
-    // 仅在 CLI 真实运行中才使用 Alt+M 引导；空闲或仅残留乐观占位时必须用普通 Enter 提交。
+    // 仅在协调者自身运行中才使用 Alt+M 引导；协调者已停泊（蜂群成员后台执行中）或空闲时直接按 Enter 提交。
     const submitMode: boolean | "steer" =
-      steerNow && untrack(isAgySession) && untrack(isActuallyRunning) ? "steer" : true;
+      steerNow && untrack(isAgySession) && untrack(isCoordinatorBusy) ? "steer" : true;
     return sendPayloadToTerminal(payload, submitMode);
   };
 
@@ -822,9 +917,25 @@ export default function TerminalSessionView(props: { threadId: string }) {
       : [],
   );
 
+  const agySwarmDisplay = createMemo(() =>
+    isAgySession()
+      ? deriveAgySwarmDisplay(agySwarm(), {
+          terminalReady: terminalReady(),
+          liveSubagentCount: agyLiveSubagentCount(),
+        })
+      : null,
+  );
+
   const handleOpenBackgroundTasks = () => {
     handleFocusTerminal();
     void sendPayloadToTerminal("/tasks", true);
+  };
+
+  const handleToggleSwarmBoard = () => {
+    const tab = activeTerminalTab();
+    if (!tab || tab.status() !== "running") return;
+    handleFocusTerminal();
+    void sendTerminalSwarmBoardToggle(tab);
   };
 
   const handleStop = () => {
@@ -839,6 +950,17 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const agentState = (): { label: string; tone: TerminalAgentTone } | undefined => {
     const phase = agyPhase();
     if (!isAgyMode() && !isDevinMode() && phase === null) return undefined;
+    const subagents = agyLiveSubagentCount() ?? 0;
+    const swarmMode = agyHasSwarm() || !!agySwarmDisplay();
+    if (isRunningAgyPhase(phase) && phase !== "reviewing" && subagents > 0) {
+      if (swarmMode) {
+        return {
+          label: agyCoordinatorBusy() ? `蜂群协调 (${subagents})` : `蜂群协作 (${subagents})`,
+          tone: "running",
+        };
+      }
+      return { label: `子代理 (${subagents})`, tone: "running" };
+    }
     switch (phase) {
       case "working":
         return { label: "执行中", tone: "running" };
@@ -1068,6 +1190,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   cliLabel={cliDisplayName()}
                   allowInteractiveAsk={isAgySession()}
                   agyPhase={agyPhase()}
+                  subagentCount={agyLiveSubagentCount() ?? 0}
+                  coordinatorBusy={isCoordinatorBusy()}
+                  hasSwarm={agyHasSwarm() || !!agySwarmDisplay()}
                   hasConversationId={!!cliConversationId()}
                   hasPendingOptimistic={hasPendingOptimistic()}
                   activeAskId={activePendingAsk()?.id ?? null}
@@ -1077,7 +1202,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   onSubmitAsk={handleSubmitAsk}
                   onSkipAsk={handleSkipAsk}
                   onFocusTerminal={handleFocusTerminal}
-                  onStop={handleStop}
+                  onToggleSwarmBoard={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) ? handleToggleSwarmBoard : undefined}
+                  onStop={canStop() ? handleStop : undefined}
                   onCollapse={() => setSplitOpen(false)}
                   onHandle={bindConvHandle}
                 />
@@ -1094,6 +1220,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   waitingAsk={!!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error"}
                   running={isComposerRunning()}
                   supportsSteer={isAgySession() && isActuallyRunning()}
+                  swarmParked={isSwarmParked()}
+                  swarm={agySwarmDisplay()}
+                  onToggleSwarmBoard={isAgySession() ? handleToggleSwarmBoard : undefined}
                   backgroundTasks={agyBackgroundTasks()}
                   onOpenTasks={isAgySession() ? handleOpenBackgroundTasks : undefined}
                   queuedItems={currentQueuedPrompts()}

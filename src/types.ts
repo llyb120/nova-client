@@ -113,6 +113,47 @@ export interface AgyBackgroundTask {
   status?: string | null;
 }
 
+export type AgySwarmMemberState = "working" | "waiting" | "stopped" | "killed";
+
+export interface AgySwarmMember {
+  name: string;
+  role: string;
+  state: AgySwarmMemberState | string;
+  isAux: boolean;
+  task?: string | null;
+  model?: string | null;
+  lastPostSeq?: number | null;
+  lastPostTime?: string | null;
+}
+
+export interface AgySwarmPostPreview {
+  seq: number;
+  agent: string;
+  time: string;
+  kind?: string | null;
+  summary: string;
+}
+
+export interface AgySwarmState {
+  title?: string | null;
+  goalTitle?: string | null;
+  goalLine?: string | null;
+  postCount: number;
+  activeWorkers: number;
+  totalWorkers: number;
+  members: AgySwarmMember[];
+  latestPost?: AgySwarmPostPreview | null;
+}
+
+export interface TerminalCliRuntimeState {
+  phase?: string | null;
+  taskCount?: number | null;
+  subagentCount?: number | null;
+  coordinatorBusy: boolean;
+  hasSwarm: boolean;
+  modelLabel?: string | null;
+}
+
 export interface AgyTurn {
   index: number;
   prompt: string;

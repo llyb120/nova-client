@@ -363,8 +363,17 @@ fn snapshot(app: &tauri::AppHandle, shown: Option<&str>) -> Option<Status> {
         let activity = if !working {
             task.map(|t| t.text.clone()).unwrap_or_else(|| "等待续做".into())
         } else if thread.terminal_thread {
+            let subagents = state.terminals.thread_subagent_count(&thread.id).unwrap_or(0);
+            let has_swarm = state.terminals.thread_has_swarm(&thread.id);
             match state.terminals.thread_phase(&thread.id) {
                 Some(crate::workspace_terminal::AgyAgentPhase::Reviewing) => "等待确认".into(),
+                _ if subagents > 0 => {
+                    if has_swarm {
+                        format!("蜂群协作 ({subagents})")
+                    } else {
+                        format!("子代理执行 ({subagents})")
+                    }
+                }
                 Some(crate::workspace_terminal::AgyAgentPhase::ToolUse) => "调用工具".into(),
                 _ => "正在执行".into(),
             }
