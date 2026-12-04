@@ -324,12 +324,14 @@ pub(crate) fn screen_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// 视觉自动化死循环检测器：
-/// - 连续重复完全相同的视觉工具调用（忽略 notes/_after）≥ 2 次告警，≥ 3 次熔断；
-/// - 连续视觉动作（act）全部失败或画面未变化（unchanged=true / delta.changed=false）≥ 3 次告警，≥ 5 次熔断。
+/// - 连续重复完全相同的视觉工具调用（忽略 notes/_after）**且**无进展/报错（unchanged/delta.changed=false/isError）≥ 2 次告警，≥ 3 次熔断；
+/// - 连续相同调用但每次均有真实界面进展（如连续滚屏/翻页 `delta.changed=true`）正常放行，仅在 ≥ 12 次触发兜底熔断；
+/// - 连续视觉动作（act）全部失败或画面未变化（即使参数不同）≥ 3 次告警，≥ 5 次熔断。
 #[derive(Default)]
 struct StuckLoopDetector {
     last_visual_sig: Option<String>,
     repeat_count: usize,
+    stalled_repeat_count: usize,
     noop_act_streak: usize,
 }
 
@@ -366,9 +368,12 @@ fn tool_result_unchanged(result: &Value) -> bool {
 }
 
 impl StuckLoopDetector {
+    const PROGRESSING_REPEAT_BACKSTOP: usize = 12;
+
     fn reset(&mut self) {
         self.last_visual_sig = None;
         self.repeat_count = 0;
+        self.stalled_repeat_count = 0;
         self.noop_act_streak = 0;
     }
 
@@ -383,6 +388,11 @@ impl StuckLoopDetector {
             self.reset();
             return StuckVerdict::Ok;
         }
+        let all_visual_noop_or_err = visual_indices.iter().all(|&i| {
+            results
+                .get(i)
+                .is_some_and(|r| r["isError"] == true || tool_result_unchanged(r))
+        });
         // Check consecutive identical visual calls.
         let sig = visual_indices
             .iter()
@@ -391,14 +401,28 @@ impl StuckLoopDetector {
             .join("|");
         if self.last_visual_sig.as_deref() == Some(sig.as_str()) {
             self.repeat_count += 1;
+            if all_visual_noop_or_err {
+                self.stalled_repeat_count += 1;
+            } else {
+                self.stalled_repeat_count = 0;
+            }
         } else {
             self.last_visual_sig = Some(sig);
             self.repeat_count = 1;
+            self.stalled_repeat_count = usize::from(all_visual_noop_or_err);
         }
-        if self.repeat_count >= 3 {
+        if self.stalled_repeat_count >= 3 {
             let names: Vec<&str> = visual_indices.iter().map(|&i| calls[i].1.as_str()).collect();
             return StuckVerdict::Trip(format!(
-                "检测到自动化连续 {} 次重复执行完全相同的操作（{}），已自动熔断止损；请检查界面状态或换用其他路径。",
+                "检测到自动化连续 {} 次重复执行完全相同且无进展/报错的操作（{}），已自动熔断止损；请检查界面状态或换用其他路径。",
+                self.stalled_repeat_count,
+                names.join(", ")
+            ));
+        }
+        if self.repeat_count >= Self::PROGRESSING_REPEAT_BACKSTOP {
+            let names: Vec<&str> = visual_indices.iter().map(|&i| calls[i].1.as_str()).collect();
+            return StuckVerdict::Trip(format!(
+                "检测到自动化连续 {} 次重复执行完全相同的操作（{}），触发安全兜底熔断；请检查是否陷入翻页/滚屏死循环。",
                 self.repeat_count,
                 names.join(", ")
             ));
@@ -425,9 +449,9 @@ impl StuckLoopDetector {
                 self.noop_act_streak
             ));
         }
-        if self.repeat_count == 2 {
+        if self.stalled_repeat_count == 2 {
             return StuckVerdict::Warn(
-                "[自动化护栏提醒] 你刚刚连续 2 次发出了完全相同的界面操作。禁止原地重复同一调用：请立即核对最新截图/状态，换用不同控件、坐标、快捷键或结束并向用户报告阻塞。".into()
+                "[自动化护栏提醒] 你刚刚连续 2 次发出了完全相同且无画面变化/报错的界面操作。禁止原地重复同一调用：请立即核对最新截图/状态，换用不同控件、坐标、快捷键或结束并向用户报告阻塞。".into()
             );
         }
         if self.noop_act_streak == 3 {
@@ -2449,17 +2473,39 @@ pub(crate) mod tests {
 
     #[test]
     fn stuck_loop_detector_warns_and_trips_on_repeats_or_noop_acts() {
-        let mut detector = StuckLoopDetector::default();
+        // 1. Progressing identical repeats (e.g., 4x continuous scroll with delta.changed=true) must stay Ok.
+        let mut scrolling = StuckLoopDetector::default();
+        let scroll_call = |i: usize| {
+            vec![(
+                format!("sc{i}"),
+                "browser_act".into(),
+                json!({"steps":[{"op":"scroll","dy":600}],"notes":format!("page {i}")}),
+            )]
+        };
+        let progressed_res = vec![json!({"isError":false,"details":{"status":"executed","delta":{"changed":true}}})];
+        for step in 1..=4 {
+            assert!(
+                matches!(scrolling.observe(&scroll_call(step), &progressed_res), StuckVerdict::Ok),
+                "progressing scroll step {step} must not false-trip"
+            );
+        }
+        // Once the same scroll hits the bottom (unchanged=true), warn at 2nd stalled call and trip at 3rd.
+        let unchanged_res = vec![json!({"isError":false,"details":{"images":[{"unchanged":true}]}})];
+        assert!(matches!(scrolling.observe(&scroll_call(5), &unchanged_res), StuckVerdict::Ok));
+        assert!(matches!(scrolling.observe(&scroll_call(6), &unchanged_res), StuckVerdict::Warn(_)));
+        assert!(matches!(scrolling.observe(&scroll_call(7), &unchanged_res), StuckVerdict::Trip(_)));
+
+        // 2. Identical failing calls (isError=true) warn at 2nd call and trip at 3rd.
+        let mut failing = StuckLoopDetector::default();
         let call = vec![("c1".into(), "browser_act".into(), json!({"steps":[{"op":"click","id":3}],"notes":"first"}))];
         let call_same = vec![("c2".into(), "browser_act".into(), json!({"steps":[{"op":"click","id":3}],"notes":"different notes"}))];
-        let ok_res = vec![json!({"isError":false,"details":{"status":"executed"}})];
-        assert!(matches!(detector.observe(&call, &ok_res), StuckVerdict::Ok));
-        assert!(matches!(detector.observe(&call_same, &ok_res), StuckVerdict::Warn(_)));
-        assert!(matches!(detector.observe(&call_same, &ok_res), StuckVerdict::Trip(_)));
+        let err_res = vec![json!({"isError":true,"details":{"error":"target not found"}})];
+        assert!(matches!(failing.observe(&call, &err_res), StuckVerdict::Ok));
+        assert!(matches!(failing.observe(&call_same, &err_res), StuckVerdict::Warn(_)));
+        assert!(matches!(failing.observe(&call_same, &err_res), StuckVerdict::Trip(_)));
 
-        // Consecutive unchanged / delta.changed=false visual acts trip at 5 rounds (warn at 3).
+        // 3. Consecutive unchanged / delta.changed=false visual acts (even with distinct args) trip at 5 rounds (warn at 3).
         let mut noop = StuckLoopDetector::default();
-        let unchanged_res = vec![json!({"isError":false,"details":{"images":[{"unchanged":true}]}})];
         for step in 1..=5 {
             let distinct_call = vec![(format!("s{step}"), "browser_act".into(), json!({"steps":[{"op":"click","id":step}]}))];
             let verdict = noop.observe(&distinct_call, &unchanged_res);
