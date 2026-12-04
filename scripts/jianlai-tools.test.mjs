@@ -44,6 +44,12 @@ test('five compact desktop tools cover windows, view, act, recall, and experienc
   }
   assert.equal(valid('jianlai_windows', { action: 'activate', windowId: 42 }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'wait', ms: 10000 }], feedback: 'none' }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'click', id: 1, mode: 'auto' }], feedback: 'elements' }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'toggle', id: 2, mode: 'semantic' }, { action: 'select', id: 3, mode: 'physical' }] }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'wait_until', condition: 'control_appear', text: '发送', timeoutMs: 30000, pollMs: 250 }] }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'wait_until', condition: 'screen_change', timeoutMs: 60000 }] }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'wait_until', condition: 'screen_change', timeoutMs: 60001 }] }), false);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'click', id: 1, mode: 'bogus' }] }), false);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'press', key: 'Enter' }] }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'drag', id: 1, toId: 2 }] }), true);
 });

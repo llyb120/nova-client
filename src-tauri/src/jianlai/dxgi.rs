@@ -1,7 +1,7 @@
 //! Windows monitor capture through a persistent DXGI Desktop Duplication pool (GPU-composited frame, no GDI).
 //! Reuses `ID3D11Device` + `IDXGIOutputDuplication` + staging texture across turns (~0.05-2ms warm capture)
-//! with `Arc<RgbaImage>` zero-copy sharing, negative caching for unsupported HDR/rotated outputs,
-//! and immediate yield on cold static screens instead of stalling so `xcap` can capture in ~10ms.
+//! with `Arc<RgbaImage>` zero-copy sharing, `IDXGIOutput5::DuplicateOutput1` HDR BGRA8 support,
+//! hardware `GetFrameDirtyRects` metadata, single-pass BGRA→RGBA row conversion, and topology-aware invalidation.
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
@@ -10,7 +10,7 @@ use std::{
 use windows::{
     core::Interface,
     Win32::{
-        Foundation::HMODULE,
+        Foundation::{HMODULE, RECT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
@@ -25,10 +25,21 @@ type DisplaySig = (i32, i32, i32, i32, i32);
 
 const UNSUPPORTED_TTL: Duration = Duration::from_secs(15);
 
+/// Rich DXGI grab outcome carrying both zero-copy frame sharing and hardware change metadata.
+pub(super) struct GrabOutcome {
+    pub image: Arc<RgbaImage>,
+    /// `true` iff DWM presented a brand-new desktop frame (`AcquireNextFrame` succeeded with `LastPresentTime != 0`);
+    /// `false` when `DXGI_ERROR_WAIT_TIMEOUT` reused `last_frame` (`Arc::ptr_eq`).
+    pub fresh: bool,
+    /// Hardware-reported dirty rectangles in monitor-local pixels `(left, top, right, bottom)` when available.
+    pub dirty_rects: Option<Vec<(i32, i32, i32, i32)>>,
+}
+
 struct OutputSession {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
+    display_sig: DisplaySig,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     last_frame: Option<Arc<RgbaImage>>,
 }
@@ -44,7 +55,8 @@ enum PoolEntry {
     Unsupported { since: Instant, display_sig: DisplaySig },
 }
 
-static POOL: LazyLock<Mutex<HashMap<RectKey, PoolEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static POOL: LazyLock<Mutex<HashMap<RectKey, PoolEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn lock_pool() -> std::sync::MutexGuard<'static, HashMap<RectKey, PoolEntry>> {
     POOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -66,23 +78,120 @@ fn current_display_sig() -> DisplaySig {
     }
 }
 
-fn unsupported_still_valid(since: Instant, cached_sig: DisplaySig, now: Instant, current_sig: DisplaySig) -> bool {
+fn unsupported_still_valid(
+    since: Instant,
+    cached_sig: DisplaySig,
+    now: Instant,
+    current_sig: DisplaySig,
+) -> bool {
     cached_sig == current_sig && now.saturating_duration_since(since) < UNSUPPORTED_TTL
 }
 
+/// Fast single-pass BGRA→RGBA row converter with alpha pinned to 255.
+/// Uses 32-bit word loads/stores (4× fewer loop iterations than byte-swapping) and converts
+/// directly from mapped D3D11 staging memory into the output buffer without an extra full-frame copy.
+pub(super) fn bgra_row_to_rgba(src: &[u8], dst: &mut [u8]) {
+    let pixel_count = (src.len().min(dst.len())) / 4;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    unsafe {
+        while i + 4 <= pixel_count {
+            for k in 0..4 {
+                let off = (i + k) * 4;
+                let px = std::ptr::read_unaligned(src_ptr.add(off) as *const u32);
+                // Little-endian BGRA bytes [B, G, R, A] -> word 0xAARRGGBB -> RGBA word 0xFFBBGGRR.
+                let swapped = (px & 0x0000_FF00)
+                    | ((px & 0x00FF_0000) >> 16)
+                    | ((px & 0x0000_00FF) << 16)
+                    | 0xFF00_0000;
+                std::ptr::write_unaligned(dst_ptr.add(off) as *mut u32, swapped);
+            }
+            i += 4;
+        }
+        while i < pixel_count {
+            let off = i * 4;
+            let px = std::ptr::read_unaligned(src_ptr.add(off) as *const u32);
+            let swapped = (px & 0x0000_FF00)
+                | ((px & 0x00FF_0000) >> 16)
+                | ((px & 0x0000_00FF) << 16)
+                | 0xFF00_0000;
+            std::ptr::write_unaligned(dst_ptr.add(off) as *mut u32, swapped);
+            i += 1;
+        }
+    }
+}
+
+/// Estimates how many 32×32 tiles are covered by hardware dirty rects outside `exclude`.
+/// Lets post-action settle short-circuit CPU tile scans when hardware reports tiny or localized updates.
+pub(super) fn dirty_rects_tile_estimate(
+    dirty_rects: &[(i32, i32, i32, i32)],
+    width: u32,
+    height: u32,
+    exclude: Option<crate::visual_guard::PixelRect>,
+) -> usize {
+    if width == 0 || height == 0 || dirty_rects.is_empty() {
+        return 0;
+    }
+    let cols = width.div_ceil(32) as usize;
+    let rows = height.div_ceil(32) as usize;
+    let mut touched = vec![false; cols * rows];
+    let mut count = 0usize;
+    for &(l, t, r, b) in dirty_rects {
+        let x0 = l.clamp(0, width as i32) as u32;
+        let y0 = t.clamp(0, height as i32) as u32;
+        let x1 = r.clamp(0, width as i32) as u32;
+        let y1 = b.clamp(0, height as i32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        // Skip dirty rect entirely contained inside excluded Nova taskbar/clock overlay.
+        if let Some(ex) = exclude {
+            if x0 >= ex.left && x1 <= ex.right && y0 >= ex.top && y1 <= ex.bottom {
+                continue;
+            }
+        }
+        let tc0 = (x0 / 32) as usize;
+        let tc1 = ((x1 - 1) / 32) as usize;
+        let tr0 = (y0 / 32) as usize;
+        let tr1 = ((y1 - 1) / 32) as usize;
+        for tr in tr0..=tr1.min(rows - 1) {
+            for tc in tc0..=tc1.min(cols - 1) {
+                let idx = tr * cols + tc;
+                if !touched[idx] {
+                    touched[idx] = true;
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
 enum FrameResult {
-    Fresh(Arc<RgbaImage>),
+    Fresh(Arc<RgbaImage>, Option<Vec<(i32, i32, i32, i32)>>),
     NoUpdate,
     Unsupported,
 }
 
-/// Fast non-stalling DXGI grab:
-/// - `Ok(Some(img))`: fresh GPU frame or valid unchanged frame cached from this active duplication session (zero-copy `Arc`).
-/// - `Ok(None)`: cold static screen (session is now warm in pool; caller grabs once via `xcap` and calls `seed_cache`)
-///   or unsupported rotation/HDR format (negatively cached until TTL or display topology change).
-/// - `Err(msg)`: unexpected D3D11/DXGI error (caller falls back to `xcap`).
-pub(super) fn try_grab(x: i32, y: i32, width: u32, height: u32) -> Result<Option<Arc<RgbaImage>>, String> {
+/// Fast non-stalling DXGI grab returning frame + freshness + hardware dirty rect metadata.
+pub(super) fn try_grab_with_meta(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<Option<GrabOutcome>, String> {
     try_grab_inner((x, y, width, height), 18).map_err(|e| e.to_string())
+}
+
+#[allow(dead_code)]
+pub(super) fn try_grab(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<Option<Arc<RgbaImage>>, String> {
+    Ok(try_grab_with_meta(x, y, width, height)?.map(|o| o.image))
 }
 
 /// Seeds the warm duplication session's baseline frame when a cold static desktop was captured via `xcap`.
@@ -95,7 +204,7 @@ pub(super) fn seed_cache(x: i32, y: i32, width: u32, height: u32, image: &Arc<Rg
     let key = (x, y, width, height);
     if let Some(PoolEntry::Active(entry)) = pool.get_mut(&key) {
         match unsafe { acquire_latest(&mut entry.0, width, height, 0) } {
-            Ok(FrameResult::Fresh(_)) => return,
+            Ok(FrameResult::Fresh(_, _)) => return,
             Ok(FrameResult::NoUpdate) => {
                 if entry.0.last_frame.is_none() {
                     entry.0.last_frame = Some(Arc::clone(image));
@@ -119,13 +228,13 @@ pub(super) fn seed_cache(x: i32, y: i32, width: u32, height: u32, image: &Arc<Rg
 
 #[cfg(test)]
 pub(super) fn grab(x: i32, y: i32, width: u32, height: u32) -> Result<Arc<RgbaImage>, String> {
-    if let Some(img) = try_grab_inner((x, y, width, height), 250).map_err(|e| e.to_string())? {
-        return Ok(img);
+    if let Some(out) = try_grab_inner((x, y, width, height), 250).map_err(|e| e.to_string())? {
+        return Ok(out.image);
     }
     Err("没有匹配的DXGI输出或屏幕完全静止".into())
 }
 
-fn try_grab_inner(key: RectKey, cold_wait_ms: u32) -> windows::core::Result<Option<Arc<RgbaImage>>> {
+fn try_grab_inner(key: RectKey, cold_wait_ms: u32) -> windows::core::Result<Option<GrabOutcome>> {
     let mut pool = lock_pool();
     let sig = current_display_sig();
     let now = Instant::now();
@@ -138,45 +247,88 @@ fn try_grab_inner(key: RectKey, cold_wait_ms: u32) -> windows::core::Result<Opti
                 pool.remove(&key);
             }
             PoolEntry::Active(send_session) => {
-                match unsafe { acquire_latest(&mut send_session.0, key.2, key.3, 0) } {
-                    Ok(FrameResult::Fresh(img)) => return Ok(Some(img)),
-                    Ok(FrameResult::NoUpdate) => return Ok(send_session.0.last_frame.clone()),
-                    Ok(FrameResult::Unsupported) => {
-                        pool.insert(key, PoolEntry::Unsupported { since: now, display_sig: sig });
-                        return Ok(None);
-                    }
-                    Err(_) => {
-                        // `DXGI_ERROR_ACCESS_LOST` / mode switch / desktop lock: drop stale session and recreate once.
-                        pool.remove(&key);
+                if send_session.0.display_sig != sig {
+                    pool.remove(&key);
+                } else {
+                    match unsafe { acquire_latest(&mut send_session.0, key.2, key.3, 0) } {
+                        Ok(FrameResult::Fresh(img, dirty_rects)) => {
+                            return Ok(Some(GrabOutcome {
+                                image: img,
+                                fresh: true,
+                                dirty_rects,
+                            }));
+                        }
+                        Ok(FrameResult::NoUpdate) => {
+                            return Ok(send_session.0.last_frame.clone().map(|image| GrabOutcome {
+                                image,
+                                fresh: false,
+                                dirty_rects: Some(Vec::new()),
+                            }));
+                        }
+                        Ok(FrameResult::Unsupported) => {
+                            pool.insert(
+                                key,
+                                PoolEntry::Unsupported {
+                                    since: now,
+                                    display_sig: sig,
+                                },
+                            );
+                            return Ok(None);
+                        }
+                        Err(_) => {
+                            // `DXGI_ERROR_ACCESS_LOST` / mode switch / desktop lock: drop stale session and recreate once.
+                            pool.remove(&key);
+                        }
                     }
                 }
             }
         }
     }
 
-    let Some(mut session) = (unsafe { open_session(key.0, key.1, key.2, key.3)? }) else {
-        // Output missing or rotated: negatively cache so we do not enumerate/create D3D11 every turn.
-        pool.insert(key, PoolEntry::Unsupported { since: now, display_sig: sig });
+    let Some(mut session) = (unsafe { open_session(key.0, key.1, key.2, key.3, sig)? }) else {
+        pool.insert(
+            key,
+            PoolEntry::Unsupported {
+                since: now,
+                display_sig: sig,
+            },
+        );
         return Ok(None);
     };
     match unsafe { acquire_latest(&mut session, key.2, key.3, cold_wait_ms) } {
-        Ok(FrameResult::Fresh(img)) => {
+        Ok(FrameResult::Fresh(img, dirty_rects)) => {
             pool.insert(key, PoolEntry::Active(SendSession(session)));
-            Ok(Some(img))
+            Ok(Some(GrabOutcome {
+                image: img,
+                fresh: true,
+                dirty_rects,
+            }))
         }
         Ok(FrameResult::NoUpdate) => {
             pool.insert(key, PoolEntry::Active(SendSession(session)));
             Ok(None)
         }
         Ok(FrameResult::Unsupported) => {
-            pool.insert(key, PoolEntry::Unsupported { since: now, display_sig: sig });
+            pool.insert(
+                key,
+                PoolEntry::Unsupported {
+                    since: now,
+                    display_sig: sig,
+                },
+            );
             Ok(None)
         }
         Err(_) => Ok(None),
     }
 }
 
-unsafe fn open_session(x: i32, y: i32, width: u32, height: u32) -> windows::core::Result<Option<OutputSession>> {
+unsafe fn open_session(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    display_sig: DisplaySig,
+) -> windows::core::Result<Option<OutputSession>> {
     let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
     let mut a = 0;
     while let Ok(adapter) = factory.EnumAdapters1(a) {
@@ -186,14 +338,18 @@ unsafe fn open_session(x: i32, y: i32, width: u32, height: u32) -> windows::core
             o += 1;
             let r = output.GetDesc()?;
             let c = r.DesktopCoordinates;
-            if (c.left, c.top) != (x, y) || (c.right - c.left, c.bottom - c.top) != (width as i32, height as i32) {
+            if (c.left, c.top) != (x, y)
+                || (c.right - c.left, c.bottom - c.top) != (width as i32, height as i32)
+            {
                 continue;
             }
-            if !matches!(r.Rotation, DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_IDENTITY) {
+            if !matches!(
+                r.Rotation,
+                DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_IDENTITY
+            ) {
                 return Ok(None);
             }
             let base_adapter = adapter.cast::<IDXGIAdapter>()?;
-            let output1 = output.cast::<IDXGIOutput1>()?;
             let (mut device, mut context) = (None, None);
             D3D11CreateDevice(
                 &base_adapter,
@@ -207,17 +363,54 @@ unsafe fn open_session(x: i32, y: i32, width: u32, height: u32) -> windows::core
                 Some(&mut context),
             )?;
             let (device, context) = (device.unwrap(), context.unwrap());
-            let duplication = output1.DuplicateOutput(&device)?;
+            // Prefer `IDXGIOutput5::DuplicateOutput1` requesting BGRA8 so HDR displays convert
+            // directly in DWM instead of falling back to slow GDI `xcap`.
+            let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+                match output5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) {
+                    Ok(dup) => dup,
+                    Err(_) => output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?,
+                }
+            } else {
+                output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?
+            };
             return Ok(Some(OutputSession {
                 device,
                 context,
                 duplication,
+                display_sig,
                 staging: None,
                 last_frame: None,
             }));
         }
     }
     Ok(None)
+}
+
+unsafe fn read_dirty_rects(
+    duplication: &IDXGIOutputDuplication,
+    meta_bytes: u32,
+) -> Option<Vec<(i32, i32, i32, i32)>> {
+    if meta_bytes == 0 || meta_bytes > 256 * 1024 {
+        return None;
+    }
+    let rect_size = std::mem::size_of::<RECT>();
+    let cap = (meta_bytes as usize).div_ceil(rect_size).max(1);
+    let mut rects = vec![RECT::default(); cap];
+    let mut required = 0u32;
+    let buf_bytes = (rects.len() * rect_size) as u32;
+    if duplication
+        .GetFrameDirtyRects(buf_bytes, rects.as_mut_ptr(), &mut required)
+        .is_err()
+    {
+        return None;
+    }
+    let count = (required as usize / rect_size).min(rects.len());
+    Some(
+        rects[..count]
+            .iter()
+            .map(|r| (r.left, r.top, r.right, r.bottom))
+            .collect(),
+    )
 }
 
 unsafe fn acquire_latest(
@@ -229,7 +422,10 @@ unsafe fn acquire_latest(
     for attempt in 0..16 {
         let timeout = if attempt == 0 { initial_timeout_ms } else { 0 };
         let (mut info, mut resource) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
-        match session.duplication.AcquireNextFrame(timeout, &mut info, &mut resource) {
+        match session
+            .duplication
+            .AcquireNextFrame(timeout, &mut info, &mut resource)
+        {
             Ok(()) => {}
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(FrameResult::NoUpdate),
             Err(err) => return Err(err),
@@ -242,6 +438,8 @@ unsafe fn acquire_latest(
             session.duplication.ReleaseFrame()?;
             continue;
         }
+
+        let dirty_rects = read_dirty_rects(&session.duplication, info.TotalMetadataBufferSize);
 
         let copy_res = (|| -> windows::core::Result<Option<RgbaImage>> {
             let texture: ID3D11Texture2D = resource.unwrap().cast()?;
@@ -270,14 +468,13 @@ unsafe fn acquire_latest(
             let row = width as usize * 4;
             let mut pixels = vec![0u8; row * height as usize];
             for y in 0..height as usize {
-                let src = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), row);
-                pixels[y * row..(y + 1) * row].copy_from_slice(src);
+                let src = std::slice::from_raw_parts(
+                    (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
+                    row,
+                );
+                bgra_row_to_rgba(src, &mut pixels[y * row..(y + 1) * row]);
             }
             session.context.Unmap(staging, 0);
-            for px in pixels.chunks_exact_mut(4) {
-                px.swap(0, 2);
-                px[3] = 255;
-            }
             Ok(RgbaImage::from_raw(width, height, pixels))
         })();
 
@@ -286,7 +483,7 @@ unsafe fn acquire_latest(
             Some(img) => {
                 let shared = Arc::new(img);
                 session.last_frame = Some(Arc::clone(&shared));
-                Ok(FrameResult::Fresh(shared))
+                Ok(FrameResult::Fresh(shared, dirty_rects))
             }
             None => Ok(FrameResult::Unsupported),
         };
@@ -306,6 +503,40 @@ mod tests {
         assert!(unsupported_still_valid(t0, sig_a, t0 + Duration::from_secs(5), sig_a));
         assert!(!unsupported_still_valid(t0, sig_a, t0 + UNSUPPORTED_TTL, sig_a));
         assert!(!unsupported_still_valid(t0, sig_a, t0 + Duration::from_secs(1), sig_b));
+    }
+
+    #[test]
+    fn bgra_row_conversion_swaps_rb_and_forces_opaque_alpha() {
+        let src = [
+            10u8, 20, 30, 0, // pixel 0
+            1, 2, 3, 128, // pixel 1
+            255, 128, 64, 5, // pixel 2
+            0, 0, 0, 0, // pixel 3
+            9, 8, 7, 6, // pixel 4 (tail)
+        ];
+        let mut dst = vec![0u8; src.len()];
+        bgra_row_to_rgba(&src, &mut dst);
+        assert_eq!(
+            dst,
+            vec![
+                30, 20, 10, 255,
+                3, 2, 1, 255,
+                64, 128, 255, 255,
+                0, 0, 0, 255,
+                7, 8, 9, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn dirty_rect_tile_estimate_respects_excluded_overlay_and_bounds() {
+        let ex = crate::visual_guard::PixelRect { left: 1700, top: 1030, right: 1920, bottom: 1080 };
+        // Clock-only update inside excluded rect -> 0 tiles.
+        assert_eq!(dirty_rects_tile_estimate(&[(1750, 1040, 1850, 1075)], 1920, 1080, Some(ex)), 0);
+        // Real UI update spanning 2x2 tiles -> 4 tiles.
+        assert_eq!(dirty_rects_tile_estimate(&[(10, 10, 40, 40)], 1920, 1080, Some(ex)), 4);
+        // Overlapping dirty rects are deduplicated.
+        assert_eq!(dirty_rects_tile_estimate(&[(10, 10, 20, 20), (12, 12, 24, 24)], 1920, 1080, None), 1);
     }
 
     #[test]

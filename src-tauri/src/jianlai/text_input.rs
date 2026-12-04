@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            KEYEVENTF_UNICODE,
+            KEYEVENTF_UNICODE, VK_RETURN, VK_TAB,
         },
         WindowsAndMessaging::*,
     },
@@ -262,21 +262,33 @@ fn modifiers_released() -> Result<()> {
     Err("Ctrl/Shift/Alt/Win仍被按下，请松开后再输入".into())
 }
 
-/// Sends text via `SendInput(KEYEVENTF_UNICODE)` as a last-resort fallback ONLY when clipboard
-/// delayed rendering was never read (`!RENDERED`) on a terminal or paste-blocking password/edit control.
-fn send_unicode_fallback(text: &str) -> Result<()> {
-    if text.is_empty() {
-        return Ok(());
-    }
+/// Builds Win32 `INPUT` keyboard events for last-resort fallback typing:
+/// emits real `VK_RETURN` / `VK_TAB` virtual keys for `\n` / `\t` (which `KEYEVENTF_UNICODE`
+/// drops in many terminals and native edits) and `KEYEVENTF_UNICODE` for all other UTF-16 units.
+fn build_unicode_fallback_inputs(text: &str) -> Vec<INPUT> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let units: Vec<u16> = normalized.encode_utf16().collect();
-    for chunk in units.chunks(32) {
-        if super::is_cancelled() {
-            return Err(super::CANCELLED.into());
-        }
-        let mut inputs = Vec::with_capacity(chunk.len() * 2);
-        for &code in chunk {
-            let mut down = INPUT { r#type: INPUT_KEYBOARD, ..Default::default() };
+    let mut inputs = Vec::with_capacity(units.len() * 2);
+    for code in units {
+        let mut down = INPUT { r#type: INPUT_KEYBOARD, ..Default::default() };
+        let mut up = INPUT { r#type: INPUT_KEYBOARD, ..Default::default() };
+        if code == b'\n' as u16 || code == b'\t' as u16 {
+            let vk = if code == b'\n' as u16 { VK_RETURN } else { VK_TAB };
+            down.Anonymous.ki = KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: 0,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            up.Anonymous.ki = KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+        } else {
             down.Anonymous.ki = KEYBDINPUT {
                 wVk: 0,
                 wScan: code,
@@ -284,22 +296,43 @@ fn send_unicode_fallback(text: &str) -> Result<()> {
                 time: 0,
                 dwExtraInfo: 0,
             };
-            let mut up = down;
-            up.Anonymous.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-            inputs.push(down);
-            inputs.push(up);
+            up.Anonymous.ki = KEYBDINPUT {
+                wVk: 0,
+                wScan: code,
+                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+        }
+        inputs.push(down);
+        inputs.push(up);
+    }
+    inputs
+}
+
+/// Sends text via `SendInput(KEYEVENTF_UNICODE)` (+ `VK_RETURN`/`VK_TAB`) as a last-resort fallback
+/// ONLY when clipboard delayed rendering was never read (`!RENDERED`) on a terminal or paste-blocking
+/// password/edit control.
+fn send_unicode_fallback(text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let all_inputs = build_unicode_fallback_inputs(text);
+    for chunk in all_inputs.chunks(64) {
+        if super::is_cancelled() {
+            return Err(super::CANCELLED.into());
         }
         let sent = unsafe {
             SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
+                chunk.len() as u32,
+                chunk.as_ptr(),
                 std::mem::size_of::<INPUT>() as i32,
             )
         };
-        if sent as usize != inputs.len() {
+        if sent as usize != chunk.len() {
             return Err(os_error("KEYEVENTF_UNICODE 回退输入失败"));
         }
-        if units.len() > 32 {
+        if all_inputs.len() > 64 {
             sleep(Duration::from_millis(4));
         }
     }
@@ -468,26 +501,41 @@ impl BatchClipboard {
                 return Err("剪贴板已被其他程序改写，停止粘贴".into());
             }
             let fg_hwnd = expected_foreground.map(|(h, _)| h).unwrap_or(0);
-            let is_terminal = super::privilege::is_terminal_window(fg_hwnd);
+            let term_kind = super::privilege::terminal_paste_kind(fg_hwnd);
+            let is_terminal = term_kind != super::privilege::TerminalPasteKind::None;
             let is_pwd_edit = is_password_or_native_edit(target);
 
             attempted = true; // Any key error may still mean partial input. Never retry or fall back once read.
             ARMED.with(|armed| armed.set(true));
 
-            let acknowledged = if is_terminal {
-                // Terminals (Windows Terminal / mintty / WSL) often bind paste to Ctrl+Shift+V.
-                send_key_chord(enigo, &[Key::Control, Key::Shift, Key::Other(0x56)])?;
-                let first = wait_for_render(TERMINAL_PASTE_ACK)?;
-                if first {
-                    true
-                } else {
-                    // Nothing was read from clipboard yet; try standard Ctrl+V before Unicode fallback.
+            let acknowledged = match term_kind {
+                super::privilege::TerminalPasteKind::ClassicConsole => {
+                    // Classic Windows console (`ConsoleWindowClass` / `cmd.exe`) accepts `Ctrl+V` directly;
+                    // trying `Ctrl+V` first avoids burning 850ms on an unhandled `Ctrl+Shift+V`.
                     send_key_chord(enigo, &[Key::Control, Key::Other(0x56)])?;
-                    wait_for_render(TERMINAL_PASTE_ACK)?
+                    let first = wait_for_render(TERMINAL_PASTE_ACK)?;
+                    if first {
+                        true
+                    } else {
+                        send_key_chord(enigo, &[Key::Control, Key::Shift, Key::Other(0x56)])?;
+                        wait_for_render(TERMINAL_PASTE_ACK)?
+                    }
                 }
-            } else {
-                send_key_chord(enigo, &[Key::Control, Key::Other(0x56)])?;
-                wait_for_render(if is_pwd_edit { TERMINAL_PASTE_ACK } else { PASTE_ACK })?
+                super::privilege::TerminalPasteKind::ModernTerminal => {
+                    // Modern terminals (Windows Terminal / mintty / WSL) often bind paste to Ctrl+Shift+V.
+                    send_key_chord(enigo, &[Key::Control, Key::Shift, Key::Other(0x56)])?;
+                    let first = wait_for_render(TERMINAL_PASTE_ACK)?;
+                    if first {
+                        true
+                    } else {
+                        send_key_chord(enigo, &[Key::Control, Key::Other(0x56)])?;
+                        wait_for_render(TERMINAL_PASTE_ACK)?
+                    }
+                }
+                super::privilege::TerminalPasteKind::None => {
+                    send_key_chord(enigo, &[Key::Control, Key::Other(0x56)])?;
+                    wait_for_render(if is_pwd_edit { TERMINAL_PASTE_ACK } else { PASTE_ACK })?
+                }
             };
 
             if !acknowledged {
@@ -554,6 +602,28 @@ mod tests {
         assert!(payload("a\0b").is_err());
         assert!(payload(&"界".repeat(10_001)).is_err());
         assert!(payload(&"😀".repeat(10_000)).is_ok());
+    }
+    #[test]
+    fn unicode_fallback_emits_vk_return_and_vk_tab_for_control_chars() {
+        let inputs = build_unicode_fallback_inputs("A\r\n\t中");
+        // Expect 4 characters -> 8 INPUT events (down+up pairs): 'A', '\n'(VK_RETURN), '\t'(VK_TAB), '中'.
+        assert_eq!(inputs.len(), 8);
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wVk, 0);
+            assert_eq!(inputs[0].Anonymous.ki.wScan, b'A' as u16);
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+            assert_eq!(inputs[2].Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(inputs[2].Anonymous.ki.dwFlags, 0);
+            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[4].Anonymous.ki.wVk, VK_TAB);
+            assert_eq!(inputs[4].Anonymous.ki.dwFlags, 0);
+            assert_eq!(inputs[5].Anonymous.ki.wVk, VK_TAB);
+            assert_eq!(inputs[5].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[6].Anonymous.ki.wVk, 0);
+            assert_eq!(inputs[6].Anonymous.ki.wScan, '中' as u16);
+            assert_eq!(inputs[6].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+        }
     }
     #[test]
     #[ignore = "uses the real Windows clipboard: cargo test delayed_render -- --ignored"]

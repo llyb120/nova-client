@@ -221,17 +221,21 @@ mod linux {
 pub(super) struct Mods { pub shift: bool, pub ctrl: bool, pub alt: bool, pub cmd: bool }
 
 /// ponytail: 键码按 ANSI/US 物理键位；非 US 布局下 Cmd+字母 可能对应到别的字符，需要时改查 TIS 布局表。
+/// 使用 ANSI 物理键码也彻底绕开了 enigo 在后台线程调 Carbon `TISCopyCurrentKeyboardInputSource` 触发的 SIGTRAP。
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn parse_combo(raw: &str) -> Result<(Mods, u16)> {
     let (mut mods, mut main) = (Mods::default(), None);
-    for part in raw.split('+') {
+    for part in super::split_key_combo(raw) {
         match part.to_ascii_lowercase().as_str() {
             "shift" => mods.shift = true,
             "ctrl" | "control" => mods.ctrl = true,
             "alt" | "option" => mods.alt = true,
             "meta" | "super" | "cmd" | "win" => mods.cmd = true,
             key => {
-                let code = key_code(key).ok_or_else(|| format!("后台按键不支持：{part}"))?;
+                let (needs_shift, code) = mac_key_code(key).ok_or_else(|| format!("后台按键不支持：{part}"))?;
+                if needs_shift {
+                    mods.shift = true;
+                }
                 if main.replace(code).is_some() {
                     return Err("后台组合键只能有一个非修饰键".into());
                 }
@@ -241,20 +245,42 @@ pub(super) fn parse_combo(raw: &str) -> Result<(Mods, u16)> {
     Ok((mods, main.ok_or("后台组合键需要一个非修饰键")?))
 }
 
+/// Maps key token (lowercase) to `(needs_shift, macOS ANSI CGKeyCode)` so both background CGEvent
+/// and foreground Enigo (`Key::Other(code)`) avoid Carbon TIS main-thread assertions on macOS 10.15+.
 #[cfg(any(target_os = "macos", test))]
-fn key_code(name: &str) -> Option<u16> {
+pub(super) fn mac_key_code(name: &str) -> Option<(bool, u16)> {
     Some(match name {
-        "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7, "c" => 8, "v" => 9,
-        "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15, "y" => 16, "t" => 17,
-        "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22, "5" => 23, "=" => 24, "9" => 25, "7" => 26,
-        "-" => 27, "8" => 28, "0" => 29, "]" => 30, "o" => 31, "u" => 32, "[" => 33, "i" => 34, "p" => 35,
-        "enter" | "return" => 36, "l" => 37, "j" => 38, "'" => 39, "k" => 40, ";" => 41, "\\" => 42,
-        "," => 43, "/" => 44, "n" => 45, "m" => 46, "." => 47, "tab" => 48, "space" => 49, "`" => 50,
-        "backspace" => 51, "escape" | "esc" => 53, "delete" => 117,
-        "home" => 115, "end" => 119, "pageup" => 116, "pagedown" => 121,
-        "left" | "arrowleft" => 123, "right" | "arrowright" => 124, "down" | "arrowdown" => 125, "up" | "arrowup" => 126,
-        "f1" => 122, "f2" => 120, "f3" => 99, "f4" => 118, "f5" => 96, "f6" => 97,
-        "f7" => 98, "f8" => 100, "f9" => 101, "f10" => 109, "f11" => 103, "f12" => 111,
+        "a" => (false, 0), "s" => (false, 1), "d" => (false, 2), "f" => (false, 3),
+        "h" => (false, 4), "g" => (false, 5), "z" => (false, 6), "x" => (false, 7),
+        "c" => (false, 8), "v" => (false, 9), "b" => (false, 11), "q" => (false, 12),
+        "w" => (false, 13), "e" => (false, 14), "r" => (false, 15), "y" => (false, 16),
+        "t" => (false, 17),
+        "1" => (false, 18), "2" => (false, 19), "3" => (false, 20), "4" => (false, 21),
+        "6" => (false, 22), "5" => (false, 23), "=" | "equal" => (false, 24), "9" => (false, 25),
+        "7" => (false, 26), "-" | "minus" => (false, 27), "8" => (false, 28), "0" => (false, 29),
+        "]" | "bracketright" => (false, 30), "o" => (false, 31), "u" => (false, 32),
+        "[" | "bracketleft" => (false, 33), "i" => (false, 34), "p" => (false, 35),
+        "enter" | "return" => (false, 36), "l" => (false, 37), "j" => (false, 38),
+        "'" | "quote" => (false, 39), "k" => (false, 40), ";" | "semicolon" => (false, 41),
+        "\\" | "backslash" => (false, 42), "," | "comma" => (false, 43), "/" | "slash" => (false, 44),
+        "n" => (false, 45), "m" => (false, 46), "." | "period" => (false, 47),
+        "tab" => (false, 48), "space" => (false, 49), "`" | "backquote" | "grave" => (false, 50),
+        "backspace" => (false, 51), "escape" | "esc" => (false, 53), "delete" => (false, 117),
+        "home" => (false, 115), "end" => (false, 119), "pageup" => (false, 116), "pagedown" => (false, 121),
+        "left" | "arrowleft" => (false, 123), "right" | "arrowright" => (false, 124),
+        "down" | "arrowdown" => (false, 125), "up" | "arrowup" => (false, 126),
+        "f1" => (false, 122), "f2" => (false, 120), "f3" => (false, 99), "f4" => (false, 118),
+        "f5" => (false, 96), "f6" => (false, 97), "f7" => (false, 98), "f8" => (false, 100),
+        "f9" => (false, 101), "f10" => (false, 109), "f11" => (false, 103), "f12" => (false, 111),
+        // Shifted ANSI punctuation symbols:
+        "+" | "plus" => (true, 24),
+        "_" => (true, 27),
+        "!" => (true, 18), "@" => (true, 19), "#" => (true, 20), "$" => (true, 21),
+        "%" => (true, 23), "^" => (true, 22), "&" => (true, 26), "*" => (true, 28),
+        "(" => (true, 25), ")" => (true, 29),
+        "{" => (true, 33), "}" => (true, 30), "|" => (true, 42),
+        ":" => (true, 41), "\"" => (true, 39),
+        "<" => (true, 43), ">" => (true, 47), "?" => (true, 44), "~" => (true, 50),
         _ => return None,
     })
 }
@@ -456,6 +482,7 @@ mod mac {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
+        static kCFBooleanTrue: CFTypeRef;
         fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
         fn CFRelease(cf: CFTypeRef);
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
@@ -484,6 +511,11 @@ mod mac {
             element: AXUIElementRef,
             attribute: CFStringRef,
             value: *mut CFTypeRef,
+        ) -> i32;
+        fn AXUIElementSetAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: CFTypeRef,
         ) -> i32;
         fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
         fn AXValueGetValue(value: AXValueRef, value_type: u32, out: *mut c_void) -> bool;
@@ -561,11 +593,13 @@ mod mac {
         Some((pt.x.round() as i32, pt.y.round() as i32))
     }
 
-    /// Activates an application window on macOS via AXRaise + System Events frontmost.
+    /// Activates an application window on macOS natively via `AXRaise` + `AXFrontmost` (zero
+    /// `osascript` / System Events Automation permission prompt), falling back to `osascript` only if needed.
     pub(crate) fn activate_window(pid: u32, title: &str) -> Result<()> {
         if !trusted() {
             return Err("macOS 激活窗口需要「系统设置 → 隐私与安全性 → 辅助功能」授权 Nova".into());
         }
+        let mut frontmost_ok = false;
         unsafe {
             let app = CfOwned(AXUIElementCreateApplication(pid as i32));
             if !app.0.is_null() {
@@ -584,7 +618,14 @@ mod mac {
                         }
                     }
                 }
+                let frontmost = cf_str("AXFrontmost");
+                if !frontmost.0.is_null() && AXUIElementSetAttributeValue(app.0, frontmost.0, kCFBooleanTrue) == 0 {
+                    frontmost_ok = true;
+                }
             }
+        }
+        if frontmost_ok {
+            return Ok(());
         }
         let script = format!(
             "tell application \"System Events\" to set frontmost of first process whose unix id is {pid} to true"
@@ -599,8 +640,9 @@ mod mac {
         Ok(())
     }
 
-    /// CJK-safe foreground paste on macOS: backs up plain text via `pbpaste`, writes via `pbcopy`,
-    /// sends Cmd+V, then restores original clipboard after a short grace window.
+    /// CJK-safe foreground paste on macOS: backs up plain text via `pbpaste`, writes via `pbcopy`
+    /// with `LC_CTYPE=UTF-8`, sends physical ANSI Cmd+V (`Key::Other(9)`, never `Key::Unicode`
+    /// which crashes via Carbon TIS main-thread assertion on Tokio blocking threads), then restores.
     pub(crate) fn paste_text(enigo: &mut enigo::Enigo, text: &str) -> Result<()> {
         use enigo::{Direction, Key, Keyboard};
         use std::io::Write;
@@ -608,8 +650,14 @@ mod mac {
         if text.is_empty() {
             return Ok(());
         }
-        let backup = Command::new("pbpaste").output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+        let backup = Command::new("pbpaste")
+            .env("LC_CTYPE", "UTF-8")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout);
         let mut child = Command::new("pbcopy")
+            .env("LC_CTYPE", "UTF-8")
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|e| format!("无法写入 macOS 剪贴板：{e}"))?;
@@ -621,12 +669,17 @@ mod mac {
             return Err("pbcopy 写入失败".into());
         }
         pause(20);
+        // kVK_ANSI_V = 9: bypasses Carbon TISCopyCurrentKeyboardInputSource() on non-main thread!
         let pressed = enigo.key(Key::Meta, Direction::Press)
-            .and_then(|_| enigo.key(Key::Unicode('v'), Direction::Click));
+            .and_then(|_| enigo.key(Key::Other(9), Direction::Click));
         let released = enigo.key(Key::Meta, Direction::Release);
         pause(120);
         if let Some(orig) = backup {
-            if let Ok(mut restore) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+            if let Ok(mut restore) = Command::new("pbcopy")
+                .env("LC_CTYPE", "UTF-8")
+                .stdin(Stdio::piped())
+                .spawn()
+            {
                 if let Some(mut stdin) = restore.stdin.take() {
                     let _ = stdin.write_all(&orig);
                 }
@@ -639,6 +692,8 @@ mod mac {
     }
 
     /// Bounded BFS over macOS AXUIElement tree for a target PID.
+    /// Wakes Electron/Chromium apps (`AXEnhancedUserInterface` + `AXManualAccessibility`) and reads
+    /// `AXRole` first so non-interactive containers skip 4-5 unnecessary AX attribute IPCs.
     pub(crate) fn collect_ax_elements(
         pid: u32,
         max_depth: usize,
@@ -657,6 +712,12 @@ mod mac {
             let app = CfOwned(AXUIElementCreateApplication(pid as i32));
             if app.0.is_null() {
                 return Err("无法访问目标应用的可访问性树".into());
+            }
+            for wake_attr in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
+                let k = cf_str(wake_attr);
+                if !k.0.is_null() {
+                    let _ = AXUIElementSetAttributeValue(app.0, k.0, kCFBooleanTrue);
+                }
             }
             let Some(windows) = ax_attr(app.0, "AXWindows") else {
                 return Ok(items);
@@ -680,38 +741,48 @@ mod mac {
                     break;
                 }
                 let role = ax_attr(el, "AXRole").and_then(|v| cf_to_string(v.0)).unwrap_or_default();
-                let title = ax_attr(el, "AXTitle").and_then(|v| cf_to_string(v.0)).unwrap_or_default();
-                let desc = ax_attr(el, "AXDescription").and_then(|v| cf_to_string(v.0)).unwrap_or_default();
-                let name = if !title.is_empty() { title } else { desc };
-                let value = ax_attr(el, "AXValue").and_then(|v| cf_to_string(v.0)).filter(|s| !s.is_empty());
-                let disabled = ax_attr(el, "AXEnabled")
-                    .filter(|v| CFGetTypeID(v.0) == CFBooleanGetTypeID())
-                    .map(|v| !CFBooleanGetValue(v.0))
-                    .unwrap_or(false);
-                let editable = !disabled && matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
                 let interactive = matches!(
                     role.as_str(),
                     "AXButton" | "AXTextField" | "AXTextArea" | "AXCheckBox" | "AXRadioButton"
                         | "AXPopUpButton" | "AXMenuButton" | "AXMenuItem" | "AXLink" | "AXTab"
                         | "AXComboBox" | "AXSearchField" | "AXSlider" | "AXRow" | "AXCell"
                 );
-                if depth > 0 && interactive && (!name.is_empty() || editable) {
-                    if let Some(rect) = ax_rect(el) {
+                if depth > 0 && interactive {
+                    let title = ax_attr(el, "AXTitle").and_then(|v| cf_to_string(v.0)).unwrap_or_default();
+                    let desc = if title.is_empty() {
+                        ax_attr(el, "AXDescription").and_then(|v| cf_to_string(v.0)).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let name = if !title.is_empty() { title } else { desc };
+                    let disabled = ax_attr(el, "AXEnabled")
+                        .filter(|v| CFGetTypeID(v.0) == CFBooleanGetTypeID())
+                        .map(|v| !CFBooleanGetValue(v.0))
+                        .unwrap_or(false);
+                    let editable = !disabled && matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
+                    if !name.is_empty() || editable {
                         let matched = filter_low.as_deref().is_none_or(|f| {
                             name.to_lowercase().contains(f) || role.to_lowercase().contains(f)
                         });
                         if matched {
-                            items.push(AxItem {
-                                role,
-                                name: name.chars().take(100).collect(),
-                                value: value.map(|v| v.chars().take(80).collect()),
-                                rect,
-                                depth,
-                                disabled,
-                                editable,
-                            });
-                            if items.len() >= max_items {
-                                break;
+                            if let Some(rect) = ax_rect(el) {
+                                let value = if editable {
+                                    ax_attr(el, "AXValue").and_then(|v| cf_to_string(v.0)).filter(|s| !s.is_empty())
+                                } else {
+                                    None
+                                };
+                                items.push(AxItem {
+                                    role,
+                                    name: name.chars().take(100).collect(),
+                                    value: value.map(|v| v.chars().take(80).collect()),
+                                    rect,
+                                    depth,
+                                    disabled,
+                                    editable,
+                                });
+                                if items.len() >= max_items {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -749,6 +820,12 @@ mod tests {
         assert_eq!((mods, code), (Mods { cmd: true, shift: true, ..Default::default() }, 21));
         assert_eq!(parse_combo("Enter").unwrap().1, 36);
         assert_eq!(parse_combo("ctrl+left").unwrap(), (Mods { ctrl: true, ..Default::default() }, 123));
+        assert_eq!(parse_combo("Cmd+V").unwrap(), (Mods { cmd: true, ..Default::default() }, 9));
+        assert_eq!(parse_combo("Cmd+A").unwrap(), (Mods { cmd: true, ..Default::default() }, 0));
+        assert_eq!(parse_combo("Cmd++").unwrap(), (Mods { cmd: true, shift: true, ..Default::default() }, 24));
+        assert_eq!(parse_combo("?").unwrap(), (Mods { shift: true, ..Default::default() }, 44));
+        assert_eq!(mac_key_code("v"), Some((false, 9)));
+        assert_eq!(mac_key_code("@"), Some((true, 19)));
         // 只有修饰键、两个主键、未知键都必须在发送任何事件之前被拒绝。
         assert!(parse_combo("cmd+shift").is_err());
         assert!(parse_combo("a+b").is_err());

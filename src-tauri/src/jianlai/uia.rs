@@ -1,26 +1,35 @@
-//! Fast batch-cached Windows UIAutomation observer (`IUIAutomationCacheRequest`).
-//! Uses a persistent PMv2-DPI STA/MTA worker reusing COM objects, top-level popup HWND discovery,
-//! and iterative BFS with repetitive-list throttling so deep controls stay fast and reachable.
+//! Fast batch-cached Windows UIAutomation observer + Semantic Direct Action engine + Event-Driven Cache.
+//! - Persistent PMv2-DPI MTA worker with `sync_channel(1)` + ready handshake (zero cold-start busy race)
+//! - Self-healing leaked-worker counter via `Arc<AtomicUsize>` + exit `Drop` guard
+//! - Single-pass cached `HasKeyboardFocus` extraction (eliminates 85ms serial `focused_element()` stall)
+//! - Electron `WM_GETOBJECT` lazy accessibility wake-up & `UIA_CustomControlTypeId` fast child batching
+//! - Wave B1: 250ms-bounded Semantic Direct Action (`Invoke`, `Value::SetValue`, `Toggle`, `SelectionItem`,
+//!   `Scroll`, `ExpandCollapse`) with readback verification & seamless fallback to physical input
+//! - Wave C2: Lightweight `FocusChanged` event version + window-signature TTL cache for 0ms static re-reads.
 #![allow(non_upper_case_globals)]
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ptr::null_mut,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc, Arc, LazyLock, Mutex,
     },
     time::{Duration, Instant},
 };
 use windows::{
     core::{Interface, BSTR},
     Win32::{
-        Foundation::HWND as UiaHwnd,
+        Foundation::{HWND as UiaHwnd, POINT},
         System::{
             Com::{
                 CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
                 COINIT_MULTITHREADED,
             },
-            Variant::VARIANT,
+            Ole::{
+                SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+                SafeArrayUnaccessData,
+            },
+            Variant::{VARIANT, VT_ARRAY, VT_I4},
         },
         UI::Accessibility::*,
     },
@@ -29,18 +38,31 @@ use windows::{
 const DEFAULT_DEADLINE: Duration = Duration::from_millis(750);
 const FAST_DEADLINE: Duration = Duration::from_millis(150);
 const FOCUS_DEADLINE: Duration = Duration::from_millis(85);
+const SEMANTIC_DEADLINE: Duration = Duration::from_millis(250);
+const WORKER_READY_TIMEOUT: Duration = Duration::from_millis(300);
 const VISIT_LIMIT: usize = 900;
 const FAST_VISIT_LIMIT: usize = 480;
 const FAST_MAX_DEPTH: usize = 9;
 const FAST_REPETITIVE_SIBLING_CAP: usize = 24;
 const MAX_LEAKED_WORKERS: usize = 4;
+const TREE_CACHE_TTL: Duration = Duration::from_millis(1200);
+const TREE_CACHE_MAX_ENTRIES: usize = 8;
 
-#[derive(Clone, Debug)]
+/// Bitflags for cached UIA Pattern availability (fetched in 0 extra RPCs during batch walk).
+pub(super) const PAT_INVOKE: u8 = 1 << 0;
+pub(super) const PAT_VALUE: u8 = 1 << 1;
+pub(super) const PAT_TOGGLE: u8 = 1 << 2;
+pub(super) const PAT_SELECT: u8 = 1 << 3;
+pub(super) const PAT_SCROLL: u8 = 1 << 4;
+pub(super) const PAT_EXPAND: u8 = 1 << 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FocusedInfo {
     pub role: String,
     pub name: String,
     pub value: Option<String>,
     pub editable: bool,
+    pub is_top_level_window: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +81,10 @@ pub(super) struct Item {
     /// `(vertical_scroll_percent 0..=100, vertical_view_size_percent 0..=100)` when vertically scrollable.
     pub scroll: Option<(f64, f64)>,
     pub in_overlay: bool,
+    /// Cached UIA RuntimeId (`Vec<i32>`) for fast O(1)/bounded re-lookup in Semantic Direct Action.
+    pub runtime_id: Vec<i32>,
+    /// Bitmask of `PAT_*` availability cached during the batch traversal.
+    pub patterns: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -79,10 +105,13 @@ pub(super) struct ScrollInfo {
     pub view_size: f64,
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct Report {
     pub items: Vec<Item>,
     pub overlay: Option<OverlayInfo>,
     pub scroll: Option<ScrollInfo>,
+    /// Cached focused element discovered during the same BFS walk (zero extra RPCs).
+    pub focused: Option<FocusedInfo>,
     pub truncated: bool,
     /// First truncation reason: `deadline` / `visitLimit` / `itemLimit` / `queryFailed`.
     pub truncated_by: Option<&'static str>,
@@ -94,6 +123,110 @@ impl Report {
     fn mark_truncated(&mut self, reason: &'static str) {
         self.truncated = true;
         self.truncated_by.get_or_insert(reason);
+    }
+}
+
+/// Request descriptor for Wave B1 Semantic Direct Action.
+#[derive(Clone, Debug)]
+pub(super) struct SemanticTarget {
+    pub hwnd: u32,
+    pub runtime_id: Vec<i32>,
+    pub name: String,
+    pub automation_id: String,
+    pub screen_pt: (i32, i32),
+    pub patterns: u8,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum SemanticOp {
+    Click,
+    Toggle,
+    Select,
+    SetValue { text: String, clear: bool },
+    Scroll { delta: i32, horizontal: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SemanticOutcome {
+    Applied { method: &'static str, detail: String },
+    Fallback(String),
+}
+
+// ───────────────────── Wave C2: Event-driven + TTL UIA tree cache ─────────────────────
+
+static FOCUS_EVENT_VERSION: AtomicU64 = AtomicU64::new(1);
+static MANUAL_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TreeCacheKey {
+    hwnd: u32,
+    depth: usize,
+    max_items: usize,
+    filter: Option<String>,
+    interactive_only: bool,
+}
+
+#[derive(Clone)]
+struct CachedTree {
+    win_sig: (i32, i32, u32, u32, u64),
+    focus_ver: u64,
+    manual_epoch: u64,
+    cached_at: Instant,
+    report: Report,
+}
+
+static TREE_CACHE: LazyLock<Mutex<HashMap<TreeCacheKey, CachedTree>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Invalidates cached UIA trees immediately after any desktop action or window activation.
+pub(super) fn invalidate_cache() {
+    MANUAL_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+fn title_hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn current_window_sig(hwnd: u32) -> Option<(i32, i32, u32, u32, u64)> {
+    let info = super::privilege::window_info(hwnd)?;
+    if info.minimized {
+        return None;
+    }
+    Some((
+        info.rect.0,
+        info.rect.1,
+        info.rect.2,
+        info.rect.3,
+        title_hash(&info.title),
+    ))
+}
+
+fn cache_entry_valid(
+    entry: &CachedTree,
+    win_sig: (i32, i32, u32, u32, u64),
+    focus_ver: u64,
+    manual_epoch: u64,
+    now: Instant,
+) -> bool {
+    entry.win_sig == win_sig
+        && entry.focus_ver == focus_ver
+        && entry.manual_epoch == manual_epoch
+        && now.saturating_duration_since(entry.cached_at) < TREE_CACHE_TTL
+}
+
+#[windows::core::implement(IUIAutomationFocusChangedEventHandler)]
+struct FocusVersionHandler;
+
+impl IUIAutomationFocusChangedEventHandler_Impl for FocusVersionHandler_Impl {
+    fn HandleFocusChangedEvent(
+        &self,
+        _sender: windows::core::Ref<'_, IUIAutomationElement>,
+    ) -> windows::core::Result<()> {
+        FOCUS_EVENT_VERSION.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -123,6 +256,7 @@ type Tools = (
     IUIAutomationCacheRequest,
     IUIAutomationTreeWalker,
     IUIAutomationCondition,
+    Option<IUIAutomationFocusChangedEventHandler>,
 );
 type Job = Box<dyn FnOnce(&Tools) + Send>;
 
@@ -130,41 +264,111 @@ struct WorkerSlot {
     sender: Option<mpsc::SyncSender<Job>>,
     in_flight_done: Option<Arc<AtomicBool>>,
     in_flight_until: Option<Instant>,
-    leaked_workers: usize,
+    /// Tracks active detached workers; decremented automatically via `DetachedGuard::drop` when threads finish.
+    leaked_workers: Option<Arc<AtomicUsize>>,
 }
 
 static WORKER: Mutex<WorkerSlot> = Mutex::new(WorkerSlot {
     sender: None,
     in_flight_done: None,
     in_flight_until: None,
-    leaked_workers: 0,
+    leaked_workers: None,
 });
+
+fn leaked_counter(slot: &mut WorkerSlot) -> Arc<AtomicUsize> {
+    slot.leaked_workers
+        .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+        .clone()
+}
 
 fn lock_worker() -> std::sync::MutexGuard<'static, WorkerSlot> {
     WORKER.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn spawn_worker() -> Result<mpsc::SyncSender<Job>, String> {
-    let (send, jobs) = mpsc::sync_channel::<Job>(0);
+struct DetachedGuard {
+    detached: Arc<AtomicBool>,
+    leaked: Arc<AtomicUsize>,
+}
+
+impl Drop for DetachedGuard {
+    fn drop(&mut self) {
+        if self.detached.load(Ordering::Acquire) {
+            let _ = self
+                .leaked
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+        }
+    }
+}
+
+struct WorkerHandle {
+    sender: mpsc::SyncSender<Job>,
+    detached_flag: Arc<AtomicBool>,
+}
+
+static WORKER_DETACHED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+fn spawn_worker(leaked: Arc<AtomicUsize>) -> Result<WorkerHandle, String> {
+    // Capacity 1 + ready handshake eliminates the `sync_channel(0)` first-call busy race!
+    let (send, jobs) = mpsc::sync_channel::<Job>(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let detached_flag = Arc::new(AtomicBool::new(false));
+    let thread_detached = Arc::clone(&detached_flag);
     std::thread::Builder::new()
         .name("nova-uia".into())
         .spawn(move || unsafe {
+            let _guard = DetachedGuard {
+                detached: thread_detached,
+                leaked,
+            };
             use windows_sys::Win32::UI::HiDpi::{
                 SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             };
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                let _ = ready_tx.send(Err("UIA COM 初始化失败".into()));
                 return;
             }
-            if let Ok(tools) = make_tools() {
-                for job in jobs {
-                    job(&tools);
+            match make_tools() {
+                Ok(tools) => {
+                    let _ = ready_tx.send(Ok(()));
+                    for job in jobs {
+                        job(&tools);
+                    }
+                    if let Some(ref handler) = tools.4 {
+                        let _ = tools.0.RemoveFocusChangedEventHandler(handler);
+                    }
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
                 }
             }
             CoUninitialize();
         })
         .map_err(|e| format!("启动 UIA 线程失败：{e}"))?;
-    Ok(send)
+
+    match ready_rx.recv_timeout(WORKER_READY_TIMEOUT) {
+        Ok(Ok(())) => Ok(WorkerHandle {
+            sender: send,
+            detached_flag,
+        }),
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            // Initialization still in progress; cap=1 channel can safely queue the first job immediately.
+            Ok(WorkerHandle {
+                sender: send,
+                detached_flag,
+            })
+        }
+    }
+}
+
+fn mark_current_worker_detached(leaked: &Arc<AtomicUsize>) {
+    let mut det = WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(flag) = det.take() {
+        if !flag.swap(true, Ordering::AcqRel) {
+            leaked.fetch_add(1, Ordering::AcqRel);
+        }
+    }
 }
 
 fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, String> {
@@ -175,8 +379,8 @@ fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, Stri
         done_flag.store(true, Ordering::Release);
     });
     let mut slot = lock_worker();
-    // If previous job timed out and its thread is still blocked in a hung COM provider,
-    // detach the hung worker and spawn a fresh thread (bounded by MAX_LEAKED_WORKERS).
+    let leaked = leaked_counter(&mut slot);
+
     let prev_hung = slot
         .in_flight_done
         .as_ref()
@@ -184,14 +388,16 @@ fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, Stri
         && slot
             .in_flight_until
             .is_some_and(|deadline| Instant::now() > deadline);
-    if prev_hung && slot.leaked_workers < MAX_LEAKED_WORKERS {
+    if prev_hung && leaked.load(Ordering::Acquire) < MAX_LEAKED_WORKERS {
         slot.sender = None;
         slot.in_flight_done = None;
         slot.in_flight_until = None;
-        slot.leaked_workers += 1;
+        mark_current_worker_detached(&leaked);
     }
     if slot.sender.is_none() {
-        slot.sender = Some(spawn_worker()?);
+        let handle = spawn_worker(Arc::clone(&leaked))?;
+        *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle.detached_flag);
+        slot.sender = Some(handle.sender);
     }
     match slot.sender.as_ref().unwrap().try_send(wrapped) {
         Ok(()) => {
@@ -200,13 +406,14 @@ fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, Stri
             Ok(done)
         }
         Err(mpsc::TrySendError::Full(rejected_job)) => {
-            // If stalled past deadline, detach and retry once on a fresh worker.
             let expired = slot
                 .in_flight_until
                 .is_some_and(|deadline| Instant::now() > deadline);
-            if expired && slot.leaked_workers < MAX_LEAKED_WORKERS {
-                slot.leaked_workers += 1;
-                slot.sender = Some(spawn_worker()?);
+            if expired && leaked.load(Ordering::Acquire) < MAX_LEAKED_WORKERS {
+                mark_current_worker_detached(&leaked);
+                let handle = spawn_worker(Arc::clone(&leaked))?;
+                *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle.detached_flag);
+                slot.sender = Some(handle.sender);
                 if slot.sender.as_ref().unwrap().try_send(rejected_job).is_ok() {
                     slot.in_flight_done = Some(Arc::clone(&done));
                     slot.in_flight_until = Some(until);
@@ -216,7 +423,10 @@ fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, Stri
             Err("UIA 查询线程正忙（可能被无响应应用短暂阻塞）".into())
         }
         Err(mpsc::TrySendError::Disconnected(rejected_job)) => {
-            slot.sender = Some(spawn_worker()?);
+            *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            let handle = spawn_worker(Arc::clone(&leaked))?;
+            *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle.detached_flag);
+            slot.sender = Some(handle.sender);
             match slot.sender.as_ref().unwrap().try_send(rejected_job) {
                 Ok(()) => {
                     slot.in_flight_done = Some(Arc::clone(&done));
@@ -232,21 +442,29 @@ fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, Stri
     }
 }
 
-pub(super) struct PendingQuery(mpsc::Receiver<Result<Report, String>>, Instant);
+pub(super) enum PendingQuery {
+    Cached(Report),
+    Async(mpsc::Receiver<Result<Report, String>>, Instant),
+}
+
 impl PendingQuery {
     pub(super) fn wait(self) -> Result<Report, String> {
-        let timeout = self.1.saturating_duration_since(Instant::now());
-        self.0
-            .recv_timeout(timeout)
-            .map_err(|e| format!("UIA 查询超时未完成：{e}"))?
+        match self {
+            PendingQuery::Cached(rep) => Ok(rep),
+            PendingQuery::Async(rx, until) => {
+                let timeout = until.saturating_duration_since(Instant::now());
+                rx.recv_timeout(timeout)
+                    .map_err(|e| format!("UIA 查询超时未完成：{e}"))?
+            }
+        }
     }
 }
 
-/// Reads the currently focused UIA element (role, name, value, editable, rect) for post-action delta.
+/// Reads the currently focused UIA element (fallback only when no post-action UIA report ran).
 pub(super) fn focused_element() -> Option<FocusedInfo> {
     let until = Instant::now() + FOCUS_DEADLINE;
     let (tx, rx) = mpsc::channel();
-    let job: Job = Box::new(move |(automation, cache, _, _)| {
+    let job: Job = Box::new(move |(automation, cache, _, _, _)| {
         if Instant::now() >= until {
             return;
         }
@@ -261,18 +479,22 @@ pub(super) fn focused_element() -> Option<FocusedInfo> {
         .flatten()
 }
 
-unsafe fn query_focused(
-    automation: &IUIAutomation2,
-    cache: &IUIAutomationCacheRequest,
-) -> Option<FocusedInfo> {
-    let _ = automation.SetConnectionTimeout(FOCUS_DEADLINE.as_millis() as u32);
-    let _ = automation.SetTransactionTimeout(FOCUS_DEADLINE.as_millis() as u32);
-    let node = automation.GetFocusedElementBuildCache(cache).ok()?;
+unsafe fn focused_info_from_cached(node: &IUIAutomationElement) -> FocusedInfo {
     let kind = node.CachedControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
-    let role = node.CachedLocalizedControlType().map(|v| v.to_string()).unwrap_or_default();
-    let mut name = node.CachedName().map(|v| v.to_string().trim().to_string()).unwrap_or_default();
+    let role = node
+        .CachedLocalizedControlType()
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let mut name = node
+        .CachedName()
+        .map(|v| v.to_string().trim().to_string())
+        .unwrap_or_default();
     if name.is_empty() {
-        if let Some(help) = node.GetCachedPropertyValue(UIA_HelpTextPropertyId).ok().and_then(|v| var_str(&v)) {
+        if let Some(help) = node
+            .GetCachedPropertyValue(UIA_HelpTextPropertyId)
+            .ok()
+            .and_then(|v| var_str(&v))
+        {
             name = help;
         }
     }
@@ -285,18 +507,35 @@ unsafe fn query_focused(
         .unwrap_or(false);
     let editable = enabled
         && !read_only
-        && matches!(kind, UIA_EditControlTypeId | UIA_ComboBoxControlTypeId | UIA_DocumentControlTypeId);
+        && matches!(
+            kind,
+            UIA_EditControlTypeId | UIA_ComboBoxControlTypeId | UIA_DocumentControlTypeId
+        );
     let value = node
         .GetCachedPropertyValue(UIA_ValueValuePropertyId)
         .ok()
         .and_then(|v| var_str(&v))
         .map(|s| if is_pwd { "***".to_string() } else { s });
-    Some(FocusedInfo {
+    let is_top_level_window = kind == UIA_WindowControlTypeId
+        || role.eq_ignore_ascii_case("window")
+        || role == "窗口";
+    FocusedInfo {
         role,
         name: name.chars().take(100).collect(),
         value,
         editable,
-    })
+        is_top_level_window,
+    }
+}
+
+unsafe fn query_focused(
+    automation: &IUIAutomation2,
+    cache: &IUIAutomationCacheRequest,
+) -> Option<FocusedInfo> {
+    let _ = automation.SetConnectionTimeout(FOCUS_DEADLINE.as_millis() as u32);
+    let _ = automation.SetTransactionTimeout(FOCUS_DEADLINE.as_millis() as u32);
+    let node = automation.GetFocusedElementBuildCache(cache).ok()?;
+    Some(focused_info_from_cached(&node))
 }
 
 fn start_query(
@@ -308,26 +547,421 @@ fn start_query(
     visit_limit: usize,
     interactive_only: bool,
 ) -> Result<PendingQuery, String> {
-    let filter = filter.map(str::to_owned);
+    let filter_owned = filter.map(str::to_owned);
+    let cache_key = TreeCacheKey {
+        hwnd,
+        depth,
+        max_items,
+        filter: filter_owned.clone(),
+        interactive_only,
+    };
+    let win_sig = current_window_sig(hwnd);
+    let focus_ver = FOCUS_EVENT_VERSION.load(Ordering::Acquire);
+    let manual_epoch = MANUAL_CACHE_EPOCH.load(Ordering::Acquire);
+    if let Some(sig) = win_sig {
+        let cache = TREE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = cache.get(&cache_key) {
+            if cache_entry_valid(entry, sig, focus_ver, manual_epoch, Instant::now()) {
+                let mut reused = entry.report.clone();
+                reused.elapsed_ms = 0;
+                return Ok(PendingQuery::Cached(reused));
+            }
+        }
+    }
+
+    // Wake lazy Chromium / Electron accessibility trees once per window before querying UIA.
+    super::privilege::wake_electron_accessibility(hwnd);
+
     let until = Instant::now() + deadline + Duration::from_millis(120);
     let (tx, rx) = mpsc::channel();
     let job: Job = Box::new(move |tools| {
         let remaining = until.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
-            let _ = tx.send(query(
+            let res = query(
                 tools,
                 hwnd,
                 depth,
                 max_items,
-                filter.as_deref(),
+                filter_owned.as_deref(),
                 deadline.min(remaining),
                 visit_limit,
                 interactive_only,
-            ));
+            );
+            if let (Ok(ref rep), Some(sig)) = (&res, win_sig) {
+                // Only cache healthy non-empty / non-failed reports.
+                if rep.truncated_by != Some("queryFailed") {
+                    let mut cache = TREE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+                    if cache.len() >= TREE_CACHE_MAX_ENTRIES {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        cache_key,
+                        CachedTree {
+                            win_sig: sig,
+                            focus_ver,
+                            manual_epoch,
+                            cached_at: Instant::now(),
+                            report: rep.clone(),
+                        },
+                    );
+                }
+            }
+            let _ = tx.send(res);
         }
     });
     dispatch_worker_job(job, until)?;
-    Ok(PendingQuery(rx, until))
+    Ok(PendingQuery::Async(rx, until))
+}
+
+// ───────────────────── Wave B1: Semantic Direct Action Engine ─────────────────────
+
+/// Pure planner deciding whether a semantic UIA pattern can handle `op` on a control with `patterns`.
+pub(super) fn semantic_pattern_supported(patterns: u8, op: &SemanticOp) -> bool {
+    match op {
+        SemanticOp::Click => (patterns & (PAT_INVOKE | PAT_TOGGLE | PAT_SELECT | PAT_EXPAND)) != 0,
+        SemanticOp::Toggle => (patterns & PAT_TOGGLE) != 0,
+        SemanticOp::Select => (patterns & PAT_SELECT) != 0,
+        SemanticOp::SetValue { .. } => (patterns & PAT_VALUE) != 0,
+        SemanticOp::Scroll { .. } => (patterns & PAT_SCROLL) != 0,
+    }
+}
+
+/// Attempts a 250ms-bounded UIA Semantic Direct Action with readback verification.
+/// Never moves the cursor, never steals focus, never touches the clipboard.
+/// Returns `SemanticOutcome::Fallback(reason)` whenever the control does not truly support the
+/// pattern or readback verification shows no state change, so `mode="auto"` falls back seamlessly.
+pub(super) fn perform_semantic_action(
+    target: SemanticTarget,
+    op: SemanticOp,
+) -> SemanticOutcome {
+    if !semantic_pattern_supported(target.patterns, &op) {
+        return SemanticOutcome::Fallback("控件未声明对应 UIA Pattern".into());
+    }
+    invalidate_cache();
+    let until = Instant::now() + SEMANTIC_DEADLINE;
+    let (tx, rx) = mpsc::channel();
+    let job: Job = Box::new(move |tools| {
+        if Instant::now() >= until {
+            let _ = tx.send(SemanticOutcome::Fallback("语义动作排程超时".into()));
+            return;
+        }
+        let outcome = unsafe { execute_semantic_on_worker(tools, &target, &op, until) };
+        let _ = tx.send(outcome);
+    });
+    if let Err(e) = dispatch_worker_job(job, until) {
+        return SemanticOutcome::Fallback(e);
+    }
+    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| SemanticOutcome::Fallback("UIA 语义直调超时（250ms）".into()))
+}
+
+unsafe fn element_runtime_id(el: &IUIAutomationElement) -> Vec<i32> {
+    let Ok(psa) = el.GetRuntimeId() else {
+        return Vec::new();
+    };
+    if psa.is_null() {
+        return Vec::new();
+    }
+    let out = read_i32_safearray(psa);
+    let _ = SafeArrayDestroy(psa);
+    out
+}
+
+unsafe fn read_i32_safearray(psa: *const windows::Win32::System::Com::SAFEARRAY) -> Vec<i32> {
+    if psa.is_null() {
+        return Vec::new();
+    }
+    let (Ok(lb), Ok(ub)) = (SafeArrayGetLBound(psa, 1), SafeArrayGetUBound(psa, 1)) else {
+        return Vec::new();
+    };
+    if ub < lb || (ub - lb) > 64 {
+        return Vec::new();
+    }
+    let len = (ub - lb + 1) as usize;
+    let mut data: *mut std::ffi::c_void = null_mut();
+    if SafeArrayAccessData(psa, &mut data).is_err() || data.is_null() {
+        return Vec::new();
+    }
+    let slice = std::slice::from_raw_parts(data.cast::<i32>(), len);
+    let vec = slice.to_vec();
+    let _ = SafeArrayUnaccessData(psa);
+    vec
+}
+
+unsafe fn var_runtime_id(v: &VARIANT) -> Vec<i32> {
+    let vt = v.Anonymous.Anonymous.vt.0;
+    if vt == (VT_ARRAY.0 | VT_I4.0) {
+        let psa = v.Anonymous.Anonymous.Anonymous.parray;
+        read_i32_safearray(psa)
+    } else {
+        Vec::new()
+    }
+}
+
+unsafe fn locate_semantic_element(
+    (automation, cache, walker, control_cond, _): &Tools,
+    target: &SemanticTarget,
+    until: Instant,
+) -> Option<IUIAutomationElement> {
+    let matches_target = |el: &IUIAutomationElement| -> bool {
+        if !target.runtime_id.is_empty() && element_runtime_id(el) == target.runtime_id {
+            return true;
+        }
+        let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+        let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+        (!target.automation_id.is_empty() && aid == target.automation_id)
+            || (!target.name.is_empty() && name.trim() == target.name)
+    };
+
+    // Fast path (~1-3ms): probe element directly under screen_pt (and up to 2 parents).
+    if let Ok(mut el) = automation.ElementFromPoint(POINT {
+        x: target.screen_pt.0,
+        y: target.screen_pt.1,
+    }) {
+        for _ in 0..3 {
+            if matches_target(&el) {
+                return Some(el);
+            }
+            match walker.GetParentElement(&el) {
+                Ok(parent) => el = parent,
+                Err(_) => break,
+            }
+        }
+    }
+
+    if Instant::now() >= until || target.hwnd == 0 {
+        return None;
+    }
+
+    // Occlusion-resistant path: locate inside `target.hwnd` by AutomationId, Name, or bounded RuntimeId walk.
+    let root = automation
+        .ElementFromHandle(UiaHwnd(target.hwnd as usize as _))
+        .ok()?;
+    if !target.automation_id.is_empty() {
+        let val = VARIANT::from(target.automation_id.as_str());
+        if let Ok(cond) = automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, &val) {
+            if let Ok(found) = root.FindFirst(TreeScope_Descendants, &cond) {
+                if target.runtime_id.is_empty() || element_runtime_id(&found) == target.runtime_id {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    if !target.runtime_id.is_empty() {
+        let mut queue = VecDeque::new();
+        queue.push_back((root, 0usize));
+        let mut visited = 0usize;
+        while let Some((node, depth)) = queue.pop_front() {
+            visited += 1;
+            if visited > 220 || Instant::now() >= until {
+                break;
+            }
+            if depth > 0 {
+                let rid = node
+                    .GetCachedPropertyValue(UIA_RuntimeIdPropertyId)
+                    .ok()
+                    .map(|v| var_runtime_id(&v))
+                    .unwrap_or_default();
+                if rid == target.runtime_id {
+                    return Some(node);
+                }
+            }
+            if depth >= 8 {
+                continue;
+            }
+            if let Ok(children) = node.FindAllBuildCache(TreeScope_Children, control_cond, cache) {
+                let len = children.Length().unwrap_or(0).clamp(0, 64);
+                for idx in 0..len {
+                    if let Ok(child) = children.GetElement(idx) {
+                        queue.push_back((child, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn execute_semantic_on_worker(
+    tools: &Tools,
+    target: &SemanticTarget,
+    op: &SemanticOp,
+    until: Instant,
+) -> SemanticOutcome {
+    let automation = &tools.0;
+    let _ = automation.SetConnectionTimeout(180);
+    let _ = automation.SetTransactionTimeout(180);
+
+    let Some(el) = locate_semantic_element(tools, target, until) else {
+        return SemanticOutcome::Fallback("未定位到目标 UIA 控件节点".into());
+    };
+    if el.CurrentIsEnabled().map(|b| !b.as_bool()).unwrap_or(false) {
+        return SemanticOutcome::Fallback("目标控件处于禁用状态".into());
+    }
+
+    match op {
+        SemanticOp::Toggle => {
+            let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) else {
+                return SemanticOutcome::Fallback("控件不支持 TogglePattern".into());
+            };
+            let before = pat.CurrentToggleState().ok();
+            if let Err(e) = pat.Toggle() {
+                return SemanticOutcome::Fallback(format!("TogglePattern 调用失败：{e}"));
+            }
+            let after = pat.CurrentToggleState().ok();
+            if before.is_some() && after == before {
+                return SemanticOutcome::Fallback("TogglePattern 回读状态未变化".into());
+            }
+            SemanticOutcome::Applied {
+                method: "uia:TogglePattern",
+                detail: format!("toggleState={after:?}"),
+            }
+        }
+        SemanticOp::Select => {
+            let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) else {
+                return SemanticOutcome::Fallback("控件不支持 SelectionItemPattern".into());
+            };
+            if let Err(e) = pat.Select() {
+                return SemanticOutcome::Fallback(format!("SelectionItemPattern 调用失败：{e}"));
+            }
+            let selected = pat.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false);
+            if !selected {
+                return SemanticOutcome::Fallback("SelectionItemPattern 回读未选中".into());
+            }
+            SemanticOutcome::Applied {
+                method: "uia:SelectionItemPattern",
+                detail: "selected=true".into(),
+            }
+        }
+        SemanticOp::SetValue { text, clear } => {
+            let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) else {
+                return SemanticOutcome::Fallback("控件不支持 ValuePattern".into());
+            };
+            if pat.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
+                return SemanticOutcome::Fallback("ValuePattern 为只读".into());
+            }
+            let existing = pat.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
+            let desired = if *clear || existing.is_empty() {
+                text.clone()
+            } else {
+                format!("{existing}{text}")
+            };
+            if let Err(e) = pat.SetValue(&BSTR::from(desired.as_str())) {
+                return SemanticOutcome::Fallback(format!("ValuePattern::SetValue 失败：{e}"));
+            }
+            let readback = pat.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
+            if readback != desired {
+                return SemanticOutcome::Fallback("ValuePattern 回读值不匹配（可能为假支持控件）".into());
+            }
+            SemanticOutcome::Applied {
+                method: "uia:ValuePattern",
+                detail: format!("len={}", desired.chars().count()),
+            }
+        }
+        SemanticOp::Scroll { delta, horizontal } => {
+            let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) else {
+                return SemanticOutcome::Fallback("控件不支持 ScrollPattern".into());
+            };
+            let before = if *horizontal {
+                pat.CurrentHorizontalScrollPercent().ok()
+            } else {
+                pat.CurrentVerticalScrollPercent().ok()
+            };
+            let steps = delta.unsigned_abs().clamp(1, 10);
+            let amt = if *delta > 0 {
+                if steps >= 5 { ScrollAmount_LargeIncrement } else { ScrollAmount_SmallIncrement }
+            } else if steps >= 5 {
+                ScrollAmount_LargeDecrement
+            } else {
+                ScrollAmount_SmallDecrement
+            };
+            let repeat = if steps >= 5 { (steps / 5).max(1) } else { steps };
+            let (h_amt, v_amt) = if *horizontal {
+                (amt, ScrollAmount_NoAmount)
+            } else {
+                (ScrollAmount_NoAmount, amt)
+            };
+            for _ in 0..repeat {
+                if let Err(e) = pat.Scroll(h_amt, v_amt) {
+                    return SemanticOutcome::Fallback(format!("ScrollPattern 调用失败：{e}"));
+                }
+            }
+            let after = if *horizontal {
+                pat.CurrentHorizontalScrollPercent().ok()
+            } else {
+                pat.CurrentVerticalScrollPercent().ok()
+            };
+            if let (Some(b), Some(a)) = (before, after) {
+                if (a - b).abs() < 0.05 && a > 0.5 && a < 99.5 {
+                    return SemanticOutcome::Fallback("ScrollPattern 回读滚动百分比未变化".into());
+                }
+            }
+            SemanticOutcome::Applied {
+                method: "uia:ScrollPattern",
+                detail: format!("percent={after:?}"),
+            }
+        }
+        SemanticOp::Click => {
+            // Priority: Toggle (for CheckBox) -> Select (for Radio/Tab/ListItem) -> Invoke -> ExpandCollapse.
+            let kind = el.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+            if kind == UIA_CheckBoxControlTypeId && (target.patterns & PAT_TOGGLE) != 0 {
+                if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                    let before = pat.CurrentToggleState().ok();
+                    if pat.Toggle().is_ok() {
+                        let after = pat.CurrentToggleState().ok();
+                        if before.is_none() || after != before {
+                            return SemanticOutcome::Applied {
+                                method: "uia:TogglePattern",
+                                detail: format!("toggleState={after:?}"),
+                            };
+                        }
+                    }
+                }
+            }
+            if matches!(kind, UIA_RadioButtonControlTypeId | UIA_TabItemControlTypeId)
+                && (target.patterns & PAT_SELECT) != 0
+            {
+                if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                    if pat.Select().is_ok() && pat.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false) {
+                        return SemanticOutcome::Applied {
+                            method: "uia:SelectionItemPattern",
+                            detail: "selected=true".into(),
+                        };
+                    }
+                }
+            }
+            if (target.patterns & PAT_INVOKE) != 0 {
+                if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                    if pat.Invoke().is_ok() {
+                        return SemanticOutcome::Applied {
+                            method: "uia:InvokePattern",
+                            detail: "invoked".into(),
+                        };
+                    }
+                }
+            }
+            if (target.patterns & PAT_EXPAND) != 0 {
+                if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                    let before = pat.CurrentExpandCollapseState().ok();
+                    let call = if before == Some(ExpandCollapseState_Expanded) {
+                        pat.Collapse()
+                    } else {
+                        pat.Expand()
+                    };
+                    if call.is_ok() {
+                        let after = pat.CurrentExpandCollapseState().ok();
+                        if before.is_none() || after != before {
+                            return SemanticOutcome::Applied {
+                                method: "uia:ExpandCollapsePattern",
+                                detail: format!("state={after:?}"),
+                            };
+                        }
+                    }
+                }
+            }
+            SemanticOutcome::Fallback("UIA 语义点击未生效，回退物理鼠标点击".into())
+        }
+    }
 }
 
 fn is_interactive_kind(kind: UIA_CONTROLTYPE_ID) -> bool {
@@ -359,8 +993,8 @@ fn is_repetitive_kind(kind: UIA_CONTROLTYPE_ID) -> bool {
 }
 
 /// Non-list structural containers safe for single-RPC `FindAllBuildCache(TreeScope_Children)`.
-/// Lists, trees, tables, grids, documents, and comboboxes are deliberately excluded so huge
-/// virtualized lists (e.g. 5000+ rows) always stay on the bounded walker + `break` path.
+/// Includes `UIA_CustomControlTypeId` (heavily used by Electron/Qt/WeChat wrappers) while excluding
+/// virtualized lists, trees, tables, grids, documents, and comboboxes.
 fn is_non_list_container(kind: UIA_CONTROLTYPE_ID) -> bool {
     matches!(
         kind,
@@ -374,6 +1008,7 @@ fn is_non_list_container(kind: UIA_CONTROLTYPE_ID) -> bool {
             | UIA_GroupControlTypeId
             | UIA_TitleBarControlTypeId
             | UIA_StatusBarControlTypeId
+            | UIA_CustomControlTypeId
     )
 }
 
@@ -383,8 +1018,7 @@ fn is_container_kind(kind: UIA_CONTROLTYPE_ID) -> bool {
     is_non_list_container(kind)
         || matches!(
             kind,
-            UIA_CustomControlTypeId
-                | UIA_DocumentControlTypeId
+            UIA_DocumentControlTypeId
                 | UIA_ListControlTypeId
                 | UIA_TreeControlTypeId
                 | UIA_TableControlTypeId
@@ -398,7 +1032,12 @@ fn rects_intersect_expanded(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), pa
     if a.2 <= 0 || a.3 <= 0 || b.2 <= 0 || b.3 <= 0 {
         return true;
     }
-    let (al, at, ar, ab) = (a.0 - pad, a.1 - pad, a.0.saturating_add(a.2) + pad, a.1.saturating_add(a.3) + pad);
+    let (al, at, ar, ab) = (
+        a.0 - pad,
+        a.1 - pad,
+        a.0.saturating_add(a.2) + pad,
+        a.1.saturating_add(a.3) + pad,
+    );
     let (bl, bt, br, bb) = (b.0, b.1, b.0.saturating_add(b.2), b.1.saturating_add(b.3));
     al < br && ar > bl && at < bb && ab > bt
 }
@@ -415,7 +1054,6 @@ fn should_prune_offscreen_node(
     if !is_container_kind(kind) {
         return true;
     }
-    // Only prune an offscreen container if it has a concrete bounding box completely outside `win_rect`.
     match rect_opt {
         Some(rect) => !rects_intersect_expanded(win_rect, rect, 32),
         None => false,
@@ -438,9 +1076,12 @@ fn should_break_repetitive_siblings(
 
 fn is_confirm_name(name: &str) -> bool {
     let low = name.to_lowercase();
-    ["confirm", "apply", "ok", "okay", "save", "done", "submit", "确定", "确认", "应用", "保存", "完成", "提交"]
-        .iter()
-        .any(|k| low == *k || low.contains(k))
+    [
+        "confirm", "apply", "ok", "okay", "save", "done", "submit", "确定", "确认", "应用", "保存",
+        "完成", "提交",
+    ]
+    .iter()
+    .any(|k| low == *k || low.contains(k))
 }
 
 fn var_bool(v: &VARIANT) -> Option<bool> {
@@ -515,9 +1156,12 @@ fn compute_outside_point(
     None
 }
 
-/// Discovers top-level popup menus (`#32768`, `ComboLBox`), owned tool windows, and popup dialogs
-/// strictly above `target_hwnd` in Win32 Z-order.
-fn discover_popup_hwnds(target_hwnd: u32, win_rect: (i32, i32, i32, i32)) -> Vec<(u32, &'static str, (i32, i32, i32, i32))> {
+/// Discovers top-level popup menus (`#32768`, `ComboLBox`, `Xaml_WindowedPopupClass`), owned tool windows,
+/// and popup dialogs strictly above `target_hwnd` in Win32 Z-order.
+fn discover_popup_hwnds(
+    target_hwnd: u32,
+    win_rect: (i32, i32, i32, i32),
+) -> Vec<(u32, &'static str, (i32, i32, i32, i32))> {
     use windows_sys::Win32::{
         Foundation::{HWND, RECT},
         Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
@@ -543,7 +1187,8 @@ fn discover_popup_hwnds(target_hwnd: u32, win_rect: (i32, i32, i32, i32)) -> Vec
                 let mut cloaked = 0u32;
                 let _ = DwmGetWindowAttribute(cur, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as _, 4);
                 let mut affinity = 0u32;
-                let excluded = GetWindowDisplayAffinity(cur, &mut affinity) != 0 && affinity == WDA_EXCLUDEFROMCAPTURE;
+                let excluded = GetWindowDisplayAffinity(cur, &mut affinity) != 0
+                    && affinity == WDA_EXCLUDEFROMCAPTURE;
                 let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
                 if cloaked == 0 && !excluded && (ex & WS_EX_TRANSPARENT) == 0 {
                     let mut class_buf = [0u16; 64];
@@ -561,17 +1206,23 @@ fn discover_popup_hwnds(target_hwnd: u32, win_rect: (i32, i32, i32, i32)) -> Vec
                         DWMWA_EXTENDED_FRAME_BOUNDS as u32,
                         &mut rect as *mut _ as _,
                         std::mem::size_of::<RECT>() as u32,
-                    ) >= 0 || GetWindowRect(cur, &mut rect) != 0;
+                    ) >= 0
+                        || GetWindowRect(cur, &mut rect) != 0;
                     if has_rect {
                         let w = rect.right.saturating_sub(rect.left);
                         let h = rect.bottom.saturating_sub(rect.top);
                         if w >= 40 && h >= 24 {
-                            let is_sys_menu = class == "#32768" || class == "ComboLBox";
+                            let is_sys_menu = matches!(
+                                class.as_str(),
+                                "#32768" | "ComboLBox" | "Xaml_WindowedPopupClass" | "PopupHost"
+                            );
                             let style = GetWindowLongW(cur, GWL_STYLE) as u32;
                             let owned = GetWindow(cur, GW_OWNER) == target;
                             let area = (w as i64) * (h as i64);
                             let same_proc_popup = pid == target_pid
-                                && (owned || (style & WS_POPUP) != 0 || (win_area > 0 && area < win_area * 92 / 100));
+                                && (owned
+                                    || (style & WS_POPUP) != 0
+                                    || (win_area > 0 && area < win_area * 92 / 100));
                             if is_sys_menu || same_proc_popup {
                                 let kind = if is_sys_menu || class.to_ascii_lowercase().contains("menu") {
                                     "menu"
@@ -607,7 +1258,13 @@ unsafe fn make_tools() -> Result<Tools, String> {
         UIA_IsPasswordPropertyId,
         UIA_IsKeyboardFocusablePropertyId,
         UIA_HasKeyboardFocusPropertyId,
+        UIA_RuntimeIdPropertyId,
         UIA_IsInvokePatternAvailablePropertyId,
+        UIA_IsValuePatternAvailablePropertyId,
+        UIA_IsTogglePatternAvailablePropertyId,
+        UIA_IsSelectionItemPatternAvailablePropertyId,
+        UIA_IsScrollPatternAvailablePropertyId,
+        UIA_IsExpandCollapsePatternAvailablePropertyId,
         UIA_ValueValuePropertyId,
         UIA_ValueIsReadOnlyPropertyId,
         UIA_ToggleToggleStatePropertyId,
@@ -621,12 +1278,20 @@ unsafe fn make_tools() -> Result<Tools, String> {
 
     let walker = automation.ControlViewWalker().map_err(|e| e.to_string())?;
     let control_cond = automation.ControlViewCondition().map_err(|e| e.to_string())?;
-    Ok((automation, cache, walker, control_cond))
+
+    // Wave C2: attach lightweight FocusChanged event handler to bump FOCUS_EVENT_VERSION automatically.
+    let handler: IUIAutomationFocusChangedEventHandler = FocusVersionHandler.into();
+    let registered = automation
+        .AddFocusChangedEventHandler(None, &handler)
+        .ok()
+        .map(|()| handler);
+
+    Ok((automation, cache, walker, control_cond, registered))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn query(
-    (automation, cache, walker, control_cond): &Tools,
+    (automation, cache, walker, control_cond, _): &Tools,
     hwnd: u32,
     depth: usize,
     max_items: usize,
@@ -637,6 +1302,15 @@ fn query(
 ) -> Result<Report, String> {
     let started = Instant::now();
     unsafe {
+        // Check Win32 visibility/iconic state instead of `root.CachedIsOffscreen()` which falsely
+        // reports true on some multi-monitor/borderless/DirectUI windows.
+        let sys_hwnd = hwnd as usize as windows_sys::Win32::Foundation::HWND;
+        if windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(sys_hwnd) != 0
+            || windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(sys_hwnd) == 0
+        {
+            return Err("窗口当前不可见（已最小化或被隐藏），先让它显示在桌面上再观察".into());
+        }
+
         let timeout_ms = if interactive_only {
             deadline.as_millis().clamp(90, 140) as u32
         } else {
@@ -648,13 +1322,17 @@ fn query(
         let root = automation
             .ElementFromHandleBuildCache(UiaHwnd(hwnd as _), cache)
             .map_err(|e| format!("读不到该窗口的控件树：{e}"))?;
-        if root.CachedIsOffscreen().map(|v| v.as_bool()).unwrap_or(false) {
-            return Err("窗口当前不可见（已最小化或被隐藏），先让它显示在桌面上再观察".into());
-        }
         let win_rect = root
             .CachedBoundingRectangle()
             .ok()
-            .map(|r| (r.left, r.top, r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top)))
+            .map(|r| {
+                (
+                    r.left,
+                    r.top,
+                    r.right.saturating_sub(r.left),
+                    r.bottom.saturating_sub(r.top),
+                )
+            })
             .unwrap_or((0, 0, 0, 0));
 
         let filter_low = filter.map(str::to_lowercase);
@@ -662,6 +1340,7 @@ fn query(
             items: Vec::new(),
             overlay: None,
             scroll: None,
+            focused: None,
             truncated: false,
             truncated_by: None,
             visited: 0,
@@ -747,7 +1426,12 @@ fn query(
             if report.items.iter().any(|i| i.in_overlay) {
                 report.items.sort_by_key(|i| !i.in_overlay);
                 let outside_point = compute_outside_point(win_rect, ov_rect, &report.items);
-                report.overlay = Some(OverlayInfo { kind, rect: ov_rect, has_confirm, outside_point });
+                report.overlay = Some(OverlayInfo {
+                    kind,
+                    rect: ov_rect,
+                    has_confirm,
+                    outside_point,
+                });
             }
         }
         report.scroll = best_scroll.map(|(s, _)| s);
@@ -789,6 +1473,14 @@ unsafe fn walk_bfs(
             return;
         }
 
+        // Capture cached `HasKeyboardFocus` in 0 extra RPCs, preferring deeper leaf controls over root window.
+        if node.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false) {
+            let info = focused_info_from_cached(&node);
+            if report.focused.is_none() || (!info.is_top_level_window && level > 0) {
+                report.focused = Some(info);
+            }
+        }
+
         let kind = node.CachedControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
         let rect_opt = node.CachedBoundingRectangle().ok().and_then(|r| {
             let (w, h) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
@@ -799,7 +1491,6 @@ unsafe fn walk_bfs(
             continue;
         }
 
-        // Detect open child menus or modal dialogs inside the window.
         if level > 0 && !is_offscreen {
             if let Some(rect) = rect_opt {
                 let win_area = (win_rect.2 as i64) * (win_rect.3 as i64);
@@ -814,7 +1505,6 @@ unsafe fn walk_bfs(
             }
         }
 
-        // Detect primary vertically scrollable region via cached ScrollPattern properties.
         let scroll_state = read_scroll(&node);
         if !is_offscreen {
             if let (Some((pct, view_size)), Some(rect)) = (scroll_state, rect_opt) {
@@ -845,8 +1535,6 @@ unsafe fn walk_bfs(
         }
 
         let mut repetitive_siblings = 0usize;
-        // Fast path: for non-list structural containers, batch-fetch direct children in 1 COM RPC.
-        // Lists/trees/tables/grids/documents stay on the bounded walker + break path.
         if is_non_list_container(kind) {
             if let Ok(children) = node.FindAllBuildCache(TreeScope_Children, control_cond, cache) {
                 let len = children.Length().unwrap_or(0).max(0);
@@ -882,11 +1570,9 @@ unsafe fn walk_bfs(
             }
         }
 
-        // Bounded walker path for lists/trees/tables/documents or when FindAllBuildCache fails.
         let mut child = match relative_cached(walker, cache, &node, true) {
             Some(child) => child,
             None => {
-                // Transient child failure must not abort the rest of the BFS queue.
                 report.mark_truncated("queryFailed");
                 continue;
             }
@@ -910,7 +1596,6 @@ unsafe fn walk_bfs(
                     child_kind,
                     &mut repetitive_siblings,
                 ) {
-                    // Break immediately so 200+ item lists do not burn the 150ms deadline walking discarded siblings.
                     break;
                 }
                 let next_sibling = relative_cached(walker, cache, &element, false);
@@ -959,6 +1644,23 @@ unsafe fn read_scroll(node: &IUIAutomationElement) -> Option<(f64, f64)> {
     Some((pct.clamp(0.0, 100.0), view.clamp(1.0, 100.0)))
 }
 
+unsafe fn read_cached_patterns(node: &IUIAutomationElement) -> u8 {
+    let has = |prop: UIA_PROPERTY_ID| -> bool {
+        node.GetCachedPropertyValue(prop)
+            .ok()
+            .and_then(|v| var_bool(&v))
+            .unwrap_or(false)
+    };
+    let mut mask = 0u8;
+    if has(UIA_IsInvokePatternAvailablePropertyId) { mask |= PAT_INVOKE; }
+    if has(UIA_IsValuePatternAvailablePropertyId) { mask |= PAT_VALUE; }
+    if has(UIA_IsTogglePatternAvailablePropertyId) { mask |= PAT_TOGGLE; }
+    if has(UIA_IsSelectionItemPatternAvailablePropertyId) { mask |= PAT_SELECT; }
+    if has(UIA_IsScrollPatternAvailablePropertyId) { mask |= PAT_SCROLL; }
+    if has(UIA_IsExpandCollapsePatternAvailablePropertyId) { mask |= PAT_EXPAND; }
+    mask
+}
+
 unsafe fn describe(
     node: &IUIAutomationElement,
     kind: UIA_CONTROLTYPE_ID,
@@ -973,7 +1675,10 @@ unsafe fn describe(
         return None;
     }
     let mut name = node.CachedName().map(|v| v.to_string().trim().to_string()).unwrap_or_default();
-    let automation_id = node.CachedAutomationId().map(|v| v.to_string().trim().to_string()).unwrap_or_default();
+    let automation_id = node
+        .CachedAutomationId()
+        .map(|v| v.to_string().trim().to_string())
+        .unwrap_or_default();
     if name.is_empty() {
         if let Some(help) = node
             .GetCachedPropertyValue(UIA_HelpTextPropertyId)
@@ -984,11 +1689,8 @@ unsafe fn describe(
         }
     }
     let focusable = node.CachedIsKeyboardFocusable().map(|v| v.as_bool()).unwrap_or(false);
-    let invokable = node
-        .GetCachedPropertyValue(UIA_IsInvokePatternAvailablePropertyId)
-        .ok()
-        .and_then(|v| var_bool(&v))
-        .unwrap_or(false);
+    let patterns = read_cached_patterns(node);
+    let invokable = (patterns & PAT_INVOKE) != 0;
     let interactive = is_interactive_kind(kind) || invokable;
     let icon_sized = rect.2 >= 10 && rect.3 >= 10 && rect.2 <= 120 && rect.3 <= 120;
 
@@ -996,12 +1698,20 @@ unsafe fn describe(
         if !interactive && scroll.is_none() && !(focusable && !name.is_empty()) {
             return None;
         }
-        // Keep editable inputs, scrollable regions, and icon-sized clickable/invokable controls
-        // (common for toolbar/chat icons without Name/AutomationId).
-        if name.is_empty() && automation_id.is_empty()
+        if name.is_empty()
+            && automation_id.is_empty()
             && !matches!(kind, UIA_EditControlTypeId | UIA_ComboBoxControlTypeId)
             && scroll.is_none()
-            && !(icon_sized && (invokable || matches!(kind, UIA_ButtonControlTypeId | UIA_SplitButtonControlTypeId | UIA_HyperlinkControlTypeId | UIA_CheckBoxControlTypeId | UIA_RadioButtonControlTypeId)))
+            && !(icon_sized
+                && (invokable
+                    || matches!(
+                        kind,
+                        UIA_ButtonControlTypeId
+                            | UIA_SplitButtonControlTypeId
+                            | UIA_HyperlinkControlTypeId
+                            | UIA_CheckBoxControlTypeId
+                            | UIA_RadioButtonControlTypeId
+                    )))
         {
             return None;
         }
@@ -1013,9 +1723,15 @@ unsafe fn describe(
         return None;
     }
 
-    let role = node.CachedLocalizedControlType().map(|v| v.to_string()).unwrap_or_default();
+    let role = node
+        .CachedLocalizedControlType()
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     if let Some(filter) = filter {
-        if ![&name, &automation_id, &role].iter().any(|v| v.to_lowercase().contains(filter)) {
+        if ![&name, &automation_id, &role]
+            .iter()
+            .any(|v| v.to_lowercase().contains(filter))
+        {
             return None;
         }
     }
@@ -1030,7 +1746,10 @@ unsafe fn describe(
         .unwrap_or(false);
     let editable = enabled
         && !read_only
-        && matches!(kind, UIA_EditControlTypeId | UIA_ComboBoxControlTypeId | UIA_DocumentControlTypeId);
+        && matches!(
+            kind,
+            UIA_EditControlTypeId | UIA_ComboBoxControlTypeId | UIA_DocumentControlTypeId
+        );
 
     let value = if matches!(kind, UIA_EditControlTypeId | UIA_ComboBoxControlTypeId) {
         node.GetCachedPropertyValue(UIA_ValueValuePropertyId)
@@ -1056,6 +1775,11 @@ unsafe fn describe(
         .and_then(|v| var_bool(&v))
         .filter(|&b| b);
     let checked = toggle.or(selected);
+    let runtime_id = node
+        .GetCachedPropertyValue(UIA_RuntimeIdPropertyId)
+        .ok()
+        .map(|v| var_runtime_id(&v))
+        .unwrap_or_default();
 
     Some(Item {
         kind,
@@ -1070,6 +1794,8 @@ unsafe fn describe(
         value,
         scroll,
         in_overlay: false,
+        runtime_id,
+        patterns,
     })
 }
 
@@ -1085,7 +1811,9 @@ unsafe fn relative_cached(
     } else {
         walker.vtable().GetNextSiblingElementBuildCache
     };
-    call(walker.as_raw(), node.as_raw(), cache.as_raw(), &mut raw).ok().ok()?;
+    call(walker.as_raw(), node.as_raw(), cache.as_raw(), &mut raw)
+        .ok()
+        .ok()?;
     Some((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
 }
 
@@ -1099,6 +1827,7 @@ mod tests {
             items: Vec::new(),
             overlay: None,
             scroll: None,
+            focused: None,
             truncated: false,
             truncated_by: None,
             visited: 0,
@@ -1111,11 +1840,83 @@ mod tests {
     }
 
     #[test]
+    fn detached_worker_guard_decrements_leaked_counter_on_exit() {
+        let leaked = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = DetachedGuard {
+                detached: Arc::clone(&flag),
+                leaked: Arc::clone(&leaked),
+            };
+            // Simulate detaching a hung worker.
+            if !flag.swap(true, Ordering::AcqRel) {
+                leaked.fetch_add(1, Ordering::AcqRel);
+            }
+            assert_eq!(leaked.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(leaked.load(Ordering::Acquire), 0, "counter must recover when hung worker exits");
+    }
+
+    #[test]
+    fn semantic_pattern_gating_and_fallback_work_deterministically() {
+        assert!(semantic_pattern_supported(PAT_INVOKE, &SemanticOp::Click));
+        assert!(semantic_pattern_supported(PAT_TOGGLE, &SemanticOp::Click));
+        assert!(semantic_pattern_supported(PAT_TOGGLE, &SemanticOp::Toggle));
+        assert!(!semantic_pattern_supported(PAT_INVOKE, &SemanticOp::Toggle));
+        assert!(semantic_pattern_supported(PAT_VALUE, &SemanticOp::SetValue { text: "hi".into(), clear: true }));
+        assert!(!semantic_pattern_supported(PAT_INVOKE, &SemanticOp::SetValue { text: "hi".into(), clear: true }));
+        assert!(semantic_pattern_supported(PAT_SELECT, &SemanticOp::Select));
+        assert!(semantic_pattern_supported(PAT_SCROLL, &SemanticOp::Scroll { delta: 4, horizontal: false }));
+
+        // Unsupported pattern falls back cleanly without blocking or panicking.
+        let outcome = perform_semantic_action(
+            SemanticTarget {
+                hwnd: 0,
+                runtime_id: vec![],
+                name: "Canvas".into(),
+                automation_id: String::new(),
+                screen_pt: (0, 0),
+                patterns: 0,
+            },
+            SemanticOp::Click,
+        );
+        assert!(matches!(outcome, SemanticOutcome::Fallback(_)));
+    }
+
+    #[test]
+    fn versioned_tree_cache_invalidates_on_focus_epoch_window_or_ttl() {
+        let t0 = Instant::now();
+        let entry = CachedTree {
+            win_sig: (0, 0, 1000, 700, 42),
+            focus_ver: 5,
+            manual_epoch: 10,
+            cached_at: t0,
+            report: Report {
+                items: Vec::new(),
+                overlay: None,
+                scroll: None,
+                focused: None,
+                truncated: false,
+                truncated_by: None,
+                visited: 5,
+                elapsed_ms: 12,
+            },
+        };
+        assert!(cache_entry_valid(&entry, (0, 0, 1000, 700, 42), 5, 10, t0 + Duration::from_millis(200)));
+        assert!(!cache_entry_valid(&entry, (10, 0, 1000, 700, 42), 5, 10, t0 + Duration::from_millis(50)));
+        assert!(!cache_entry_valid(&entry, (0, 0, 1000, 700, 99), 5, 10, t0 + Duration::from_millis(50)));
+        assert!(!cache_entry_valid(&entry, (0, 0, 1000, 700, 42), 6, 10, t0 + Duration::from_millis(50)));
+        assert!(!cache_entry_valid(&entry, (0, 0, 1000, 700, 42), 5, 11, t0 + Duration::from_millis(50)));
+        assert!(!cache_entry_valid(&entry, (0, 0, 1000, 700, 42), 5, 10, t0 + TREE_CACHE_TTL));
+    }
+
+    #[test]
     fn repetitive_siblings_break_at_cap_and_non_list_containers_exclude_lists() {
         assert!(is_non_list_container(UIA_WindowControlTypeId));
         assert!(is_non_list_container(UIA_PaneControlTypeId));
         assert!(is_non_list_container(UIA_ToolBarControlTypeId));
         assert!(is_non_list_container(UIA_MenuControlTypeId));
+        assert!(is_non_list_container(UIA_CustomControlTypeId));
         assert!(!is_non_list_container(UIA_ListControlTypeId));
         assert!(!is_non_list_container(UIA_TableControlTypeId));
         assert!(!is_non_list_container(UIA_TreeControlTypeId));
@@ -1126,7 +1927,6 @@ mod tests {
             assert!(!should_break_repetitive_siblings(true, false, UIA_ListItemControlTypeId, &mut count));
         }
         assert!(should_break_repetitive_siblings(true, false, UIA_ListItemControlTypeId, &mut count));
-        // With explicit filter or full non-interactive mode, never break early.
         let mut filtered = 0;
         for _ in 0..50 {
             assert!(!should_break_repetitive_siblings(true, true, UIA_ListItemControlTypeId, &mut filtered));
@@ -1136,12 +1936,9 @@ mod tests {
     #[test]
     fn offscreen_containers_inside_window_are_not_pruned_while_leaves_are() {
         let win = (0, 0, 1200, 800);
-        // Leaf button marked offscreen -> pruned.
         assert!(should_prune_offscreen_node(true, UIA_ButtonControlTypeId, Some((100, 100, 80, 30)), win));
-        // Container Pane marked offscreen inside window -> NOT pruned (descendants may be visible).
         assert!(!should_prune_offscreen_node(true, UIA_PaneControlTypeId, Some((0, 0, 1200, 800)), win));
         assert!(!should_prune_offscreen_node(true, UIA_GroupControlTypeId, None, win));
-        // Container completely far outside window bounds -> pruned.
         assert!(should_prune_offscreen_node(true, UIA_PaneControlTypeId, Some((2500, 0, 400, 400)), win));
     }
 

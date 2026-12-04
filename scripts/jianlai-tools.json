@@ -156,7 +156,7 @@
   },
   {
     "name": "jianlai_act",
-    "description": "按顺序执行 1–16 个真实桌面鼠标键盘动作并自动返回最新截图与 [1][2] 控件清单。优先使用最新截图上的控件编号 id（click/double_click/move/type/scroll 均支持 id），自绘控件或精准落点可直接传截图像素 x/y。type 支持传 id 或 x/y 自动滑行点击聚焦、clear=true 全选清空、submit=true 粘贴后立即回车（仅用于已确认目标的发送/提交，勿用于异步联想搜索框）。无确认按钮的弹出菜单/浮层可用 action=dismiss 自动点安全空白处（无空白点则发 Escape）。scroll 省略 id/x/y 时自动定位主可滚区域（delta 正数向下/向右）。snapshotId 可省略，自动绑定本会话最新同模式观察；coordinateSpace=screen 时可免截图按屏幕物理像素执行指针动作。",
+    "description": "按顺序执行 1–16 个桌面动作并自动返回最新反馈（默认截图与 [1][2] 控件清单；高置信标准 UIA 控件可设 feedback=\"elements\" 免传图省 Token）。优先使用最新截图上的控件编号 id（click/double_click/toggle/select/move/type/scroll 均支持 id；Windows 下标准控件默认 mode=\"auto\" 优先 UIA 语义直调并回读校验，未生效无缝回退物理键鼠）。自绘控件或精准落点可直接传截图像素 x/y。type 支持传 id 或 x/y 自动聚焦、clear=true 全选清空、submit=true 回车提交（仅用于已确认目标，勿用于异步联想搜索框）。无确认按钮弹层用 action=dismiss。长异步等待用 action=wait_until（最长 60s，可等待 window_title/control_appear/control_disappear/screen_change）。scroll 省略 id/x/y 时自动定位主可滚区域（delta 正数向下/向右）。snapshotId 可省略；coordinateSpace=screen 时免截图按屏幕物理像素执行指针动作。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -170,13 +170,13 @@
             "properties": {
               "action": {
                 "type": "string",
-                "enum": ["click", "double_click", "move", "drag", "type", "press", "scroll", "dismiss", "wait"],
+                "enum": ["click", "double_click", "toggle", "select", "move", "drag", "type", "press", "scroll", "dismiss", "wait", "wait_until"],
                 "description": "动作类型"
               },
               "id": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "目标控件编号（来自最新截图的 [1][2] 标注，优先使用；支持 click/double_click/move/drag起点/type/scroll）"
+                "description": "目标控件编号（来自最新截图的 [1][2] 标注，优先使用；支持 click/double_click/toggle/select/move/drag起点/type/scroll）"
               },
               "toId": {
                 "type": "integer",
@@ -207,7 +207,7 @@
               "text": {
                 "type": "string",
                 "maxLength": 10000,
-                "description": "type 文本（Windows 整段粘贴并自动恢复原剪贴板；可配 id/x/y 自动点击聚焦、clear 清空、submit 回车）"
+                "description": "type 文本或 wait_until 匹配关键词（Windows 整段粘贴并自动恢复原剪贴板；可配 id/x/y 自动点击聚焦、clear 清空、submit 回车）"
               },
               "clear": {
                 "type": "boolean",
@@ -241,7 +241,29 @@
               },
               "glide": {
                 "type": "boolean",
-                "description": "是否沿拟人三次贝塞尔轨迹滑行移动（click/double_click/move/drag/type-with-coords/dismiss 默认 true；false 瞬移）"
+                "description": "是否沿拟人三次贝塞尔轨迹滑行移动（click/double_click/toggle/select/move/drag/type-with-coords/dismiss 默认 true；false 瞬移）"
+              },
+              "mode": {
+                "type": "string",
+                "enum": ["auto", "semantic", "physical"],
+                "description": "仅 click/type/toggle/select/scroll：执行模式。auto（默认，Windows 标准 UIA 控件优先语义直调+回读校验，未生效无缝回退物理键鼠）、semantic（仅语义直调不回退）、physical（强制物理鼠标键盘）"
+              },
+              "condition": {
+                "type": "string",
+                "enum": ["control_appear", "control_disappear", "window_title", "screen_change"],
+                "description": "仅 wait_until：等待满足的条件类型"
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 500,
+                "maximum": 60000,
+                "description": "仅 wait_until：最长等待超时毫秒数（500–60000，默认 15000）"
+              },
+              "pollMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 2000,
+                "description": "仅 wait_until：轮询间隔毫秒数（100–2000，默认 250）"
               }
             },
             "required": ["action"],
@@ -269,8 +291,8 @@
         },
         "feedback": {
           "type": "string",
-          "enum": ["screenshot", "desktop", "none"],
-          "description": "动作后反馈画面：screenshot（默认，同屏截图与控件清单）、desktop（所有屏）、none（不附图）"
+          "enum": ["screenshot", "desktop", "elements", "none"],
+          "description": "动作后反馈：screenshot（默认，同屏截图与控件清单）、desktop（所有屏）、elements（Text-First 免传图仅返结构化控件与 elementsDiff）、none（不附图）"
         },
         "notes": {
           "type": "string",

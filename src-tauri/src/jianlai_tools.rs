@@ -26,14 +26,17 @@ fn check_act_items(actions: &[Value]) -> Result<(), String> {
         let map = item.as_object().ok_or_else(|| format!("参数.actions[{idx}] 必须是对象"))?;
         let kind = map.get("action").and_then(Value::as_str).ok_or_else(|| format!("参数.actions[{idx}] 缺少 action"))?;
         let allowed: &[&str] = match kind {
-            "click" | "double_click" => &["action", "id", "x", "y", "button", "glide"],
+            "click" => &["action", "id", "x", "y", "button", "glide", "mode"],
+            "double_click" => &["action", "id", "x", "y", "button", "glide"],
+            "toggle" | "select" => &["action", "id", "x", "y", "glide", "mode"],
             "move" => &["action", "id", "x", "y", "glide"],
             "drag" => &["action", "id", "toId", "x", "y", "toX", "toY", "button", "glide"],
-            "type" => &["action", "id", "x", "y", "text", "clear", "submit", "glide"],
+            "type" => &["action", "id", "x", "y", "text", "clear", "submit", "glide", "mode"],
             "press" => &["action", "key"],
-            "scroll" => &["action", "id", "x", "y", "delta", "axis"],
+            "scroll" => &["action", "id", "x", "y", "delta", "axis", "mode"],
             "dismiss" => &["action", "x", "y", "glide"],
             "wait" => &["action", "ms"],
+            "wait_until" => &["action", "condition", "text", "timeoutMs", "pollMs"],
             _ => return Err(format!("参数.actions[{idx}] 未知动作 {kind}")),
         };
         for key in map.keys() {
@@ -54,7 +57,7 @@ fn check_act_items(actions: &[Value]) -> Result<(), String> {
             return Err(format!("参数.actions[{idx}] 的 toX 与 toY 必须同时提供"));
         }
         match kind {
-            "click" | "double_click" | "move" => {
+            "click" | "double_click" | "toggle" | "select" | "move" => {
                 if !has_id && !has_x {
                     return Err(format!("参数.actions[{idx}]（{kind}）需要 id 或 x/y"));
                 }
@@ -77,6 +80,17 @@ fn check_act_items(actions: &[Value]) -> Result<(), String> {
             "scroll" => {
                 if !map.contains_key("delta") {
                     return Err(format!("参数.actions[{idx}]（scroll）缺少 delta"));
+                }
+            }
+            "wait_until" => {
+                let cond = map
+                    .get("condition")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("参数.actions[{idx}]（wait_until）缺少 condition"))?;
+                if matches!(cond, "control_appear" | "control_disappear" | "window_title")
+                    && map.get("text").and_then(Value::as_str).map(str::trim).is_none_or(str::is_empty)
+                {
+                    return Err(format!("参数.actions[{idx}]（wait_until:{cond}）缺少非空 text"));
                 }
             }
             _ => {}
@@ -144,6 +158,9 @@ pub(crate) fn arguments(name: &str, args: &Value) -> Result<Value, String> {
                     if map.contains_key(forbidden) {
                         return Err(format!("参数.screenshot=true 不接受字段 {forbidden}（纯控件树查树请设 screenshot=false）"));
                     }
+                }
+                if map.get("crop") == Some(&json!(true)) && !map.contains_key("windowId") {
+                    return Err("参数.crop=true 需要搭配 windowId".into());
                 }
                 let zoom = map.remove("zoom");
                 if let Some(mut z) = zoom {
@@ -394,14 +411,22 @@ mod tests {
             json!({"action": "type", "text": ""}),
             json!({"action": "press", "key": "Ctrl+C"}),
             json!({"action": "scroll", "delta": 6}),
-            json!({"action": "scroll", "id": 7, "delta": -4, "axis": "horizontal"}),
+            json!({"action": "scroll", "id": 7, "delta": -4, "axis": "horizontal", "mode": "auto"}),
+            json!({"action": "toggle", "id": 8, "mode": "semantic"}),
+            json!({"action": "select", "id": 9, "mode": "physical"}),
             json!({"action": "dismiss"}),
             json!({"action": "wait", "ms": 10000}),
+            json!({"action": "wait_until", "condition": "window_title", "text": "Settings", "timeoutMs": 15000, "pollMs": 250}),
+            json!({"action": "wait_until", "condition": "screen_change", "timeoutMs": 60000}),
         ] {
             assert!(arguments("jianlai_act", &json!({"actions": [action]})).is_ok(), "{action}");
         }
+        assert!(arguments("jianlai_act", &json!({"actions": [{"action": "click", "id": 1}], "feedback": "elements"})).is_ok());
         assert!(arguments("jianlai_act", &json!({"actions": []})).is_err());
         assert!(arguments("jianlai_act", &json!({"actions": [{"action": "wait", "ms": 10001}]})).is_err());
+        assert!(arguments("jianlai_act", &json!({"actions": [{"action": "wait_until", "condition": "window_title"}]})).is_err());
+        assert!(arguments("jianlai_act", &json!({"actions": [{"action": "wait_until", "condition": "screen_change", "timeoutMs": 60001}]})).is_err());
+        assert!(arguments("jianlai_view", &json!({"crop": true})).unwrap_err().contains("windowId"));
         assert!(arguments("jianlai_act", &json!({"actions": [{"action": "wait", "x": 0}]})).unwrap_err().contains("不接受字段 x"));
         assert!(arguments("jianlai_act", &json!({"actions": [{"action": "press", "key": "Enter", "text": "no"}]})).unwrap_err().contains("不接受字段 text"));
         assert!(arguments("jianlai_act", &json!({"actions": [{"action": "scroll", "delta": 1, "glide": false}]})).unwrap_err().contains("不接受字段 glide"));

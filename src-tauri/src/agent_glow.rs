@@ -37,11 +37,63 @@ static OVERLAY_OFF: AtomicBool = AtomicBool::new(false);
 const FATAL: &str = "不再重试：";
 /// 光效亮着时用户亲手按下 Esc 的时刻（毫秒，0 为没有）；剑来注入的 Esc 带 INJECTED 标记，不算。
 static ESC_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// 用户最近一次真实物理键鼠输入时刻（毫秒，0 为未记录）；注入输入（INJECTED / LOWER_IL_INJECTED）绝不计入。
+static LAST_PHYSICAL_USER_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static HAS_PHYS_POS: AtomicBool = AtomicBool::new(false);
+static LAST_PHYS_POS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn is_within_window(last_ms: i64, now_ms: i64, window_ms: u64) -> bool {
+    last_ms > 0 && now_ms >= last_ms && (now_ms - last_ms) as u64 <= window_ms
+}
 
 /// 自 ms 起用户是否按 Esc 叫停过。
 pub(crate) fn escaped_since(ms: i64) -> bool {
     let at = ESC_AT.load(Ordering::Acquire);
     at != 0 && at >= ms
+}
+
+/// 最近 `window_ms` 毫秒内是否检测到用户真实物理键鼠输入（过滤一切注入事件与微小鼠标抖动）。
+pub(crate) fn user_intervened_recently(window_ms: u64) -> bool {
+    let now = crate::threads::now_ms();
+    let last = LAST_PHYSICAL_USER_MS.load(Ordering::Acquire);
+    is_within_window(last, now, window_ms)
+        || is_within_window(ESC_AT.load(Ordering::Acquire), now, window_ms)
+}
+
+#[cfg(test)]
+pub(crate) fn set_last_physical_user_ms_for_test(ms: i64) {
+    LAST_PHYSICAL_USER_MS.store(ms, Ordering::Release);
+}
+
+fn is_physical_key_event(wparam: u32, flags: u32) -> bool {
+    matches!(wparam, WM_KEYDOWN | WM_SYSKEYDOWN)
+        && (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) == 0
+}
+
+fn is_physical_mouse_event(
+    wparam: u32,
+    flags: u32,
+    pt: (i32, i32),
+    prev: Option<(i32, i32)>,
+) -> (bool, Option<(i32, i32)>) {
+    if (flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0 {
+        return (false, prev);
+    }
+    match wparam {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => (true, Some(pt)),
+        WM_MOUSEMOVE => match prev {
+            None => (false, Some(pt)),
+            Some((px, py)) => {
+                if (pt.0 - px).abs() >= 4 || (pt.1 - py).abs() >= 4 {
+                    (true, Some(pt))
+                } else {
+                    (false, Some((px, py)))
+                }
+            }
+        },
+        _ => (false, prev),
+    }
 }
 
 pub(crate) fn init(app: &AppHandle) {
@@ -123,10 +175,14 @@ fn watch() {
     LIT.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// 低级键盘钩子：常驻（启动时装好，避免光效刚亮时钩子还没就位、第一次按 Esc 落空），
-/// 只在光效亮着时处理用户亲手按的 Esc（注入的带 LLKHF_INJECTED），记下时刻并叫停剑来；这个 Esc 不再传给前台程序。
+/// 低级键鼠钩子：常驻（启动时装好，避免光效刚亮时钩子还没就位、第一次按 Esc 落空），
+/// 1) 所有真实物理键鼠输入（过滤 INJECTED/LOWER_IL_INJECTED）立即写 `LAST_PHYSICAL_USER_MS` 供 8ms 优雅退让；
+/// 2) 光效亮着时捕获用户亲手按的 Esc，记下时刻并叫停剑来（不传给前台程序）。
 mod esc {
-    use super::{ESC_AT, LIT};
+    use super::{
+        is_physical_key_event, is_physical_mouse_event, ESC_AT, HAS_PHYS_POS, LAST_PHYSICAL_USER_MS,
+        LAST_PHYS_POS, LIT,
+    };
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
@@ -134,33 +190,68 @@ mod esc {
         UI::{Input::KeyboardAndMouse::VK_ESCAPE, WindowsAndMessaging::*},
     };
 
+    fn pack_pos(x: i32, y: i32) -> u64 {
+        ((x as u32 as u64) << 32) | (y as u32 as u64)
+    }
+
+    fn unpack_pos(v: u64) -> (i32, i32) {
+        ((v >> 32) as u32 as i32, (v & 0xFFFF_FFFF) as u32 as i32)
+    }
+
     pub(super) fn install() {
         let _ = std::thread::Builder::new().name("nova-glow-esc".into()).spawn(|| unsafe {
-            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), GetModuleHandleW(std::ptr::null()), 0);
-            if hook.is_null() { eprintln!("[agent-glow] 无法监听 Esc"); return; }
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), hmod, 0);
+            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), hmod, 0);
+            if kb_hook.is_null() && mouse_hook.is_null() {
+                eprintln!("[agent-glow] 无法监听物理键鼠钩子");
+                return;
+            }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
-            UnhookWindowsHookEx(hook);
+            if !kb_hook.is_null() { UnhookWindowsHookEx(kb_hook); }
+            if !mouse_hook.is_null() { UnhookWindowsHookEx(mouse_hook); }
         });
     }
 
-    unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 && LIT.load(Ordering::Acquire) > 0 && matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
-            let k = &*(lparam as *const KBDLLHOOKSTRUCT);
-            // 只认物理键盘：没有注入标记（含低完整性注入）、没有附加信息、扫描码就是 Esc 键本身。
-            // 远控/改键软件、输入法等生成的按键往往带其中某项，不当成用户叫停。
-            let physical = k.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) == 0 && k.dwExtraInfo == 0 && k.scanCode == 0x01;
-            if k.vkCode == VK_ESCAPE as u32 && !physical {
-                eprintln!("[agent-glow] 忽略非物理 Esc：flags={:#x} scan={:#x} extra={:#x}", k.flags, k.scanCode, k.dwExtraInfo);
+    unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 {
+            let m = &*(lparam as *const MSLLHOOKSTRUCT);
+            let prev = HAS_PHYS_POS.load(Ordering::Acquire).then(|| unpack_pos(LAST_PHYS_POS.load(Ordering::Acquire)));
+            let (intervened, next_pos) = is_physical_mouse_event(wparam as u32, m.flags, (m.pt.x, m.pt.y), prev);
+            if let Some((nx, ny)) = next_pos {
+                LAST_PHYS_POS.store(pack_pos(nx, ny), Ordering::Release);
+                HAS_PHYS_POS.store(true, Ordering::Release);
             }
-            if k.vkCode == VK_ESCAPE as u32 && physical {
-                eprintln!("[agent-glow] 用户按 Esc 叫停");
-                let now = crate::threads::now_ms();
-                // 按住不放的自动重复只算一次。
-                if now - ESC_AT.swap(now, Ordering::AcqRel) > 1000 {
-                    std::thread::spawn(crate::jianlai::user_escaped);
+            if intervened {
+                LAST_PHYSICAL_USER_MS.store(crate::threads::now_ms(), Ordering::Release);
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+
+    unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            let k = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if is_physical_key_event(wparam as u32, k.flags) {
+                LAST_PHYSICAL_USER_MS.store(crate::threads::now_ms(), Ordering::Release);
+            }
+            if LIT.load(Ordering::Acquire) > 0 {
+                // 只认物理键盘：没有注入标记（含低完整性注入）、没有附加信息、扫描码就是 Esc 键本身。
+                // 远控/改键软件、输入法等生成的按键往往带其中某项，不当成用户叫停。
+                let physical = k.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) == 0 && k.dwExtraInfo == 0 && k.scanCode == 0x01;
+                if k.vkCode == VK_ESCAPE as u32 && !physical {
+                    eprintln!("[agent-glow] 忽略非物理 Esc：flags={:#x} scan={:#x} extra={:#x}", k.flags, k.scanCode, k.dwExtraInfo);
                 }
-                return 1;
+                if k.vkCode == VK_ESCAPE as u32 && physical {
+                    eprintln!("[agent-glow] 用户按 Esc 叫停");
+                    let now = crate::threads::now_ms();
+                    // 按住不放的自动重复只算一次。
+                    if now - ESC_AT.swap(now, Ordering::AcqRel) > 1000 {
+                        std::thread::spawn(crate::jianlai::user_escaped);
+                    }
+                    return 1;
+                }
             }
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -398,5 +489,31 @@ mod tests {
         assert!(!STATE.lock().unwrap().watching, "只观察不点亮");
         assert!(!wanted(0, s(0), false, true), "回合结束立即收起");
         assert!(wanted(0, s(10), false, false) && !wanted(0, s(30), false, false), "外部调用方按时间");
+    }
+
+    #[test]
+    fn physical_user_hook_filters_injected_and_tiny_jitter() {
+        // Injected keyboard and mouse events must NEVER register as physical user input.
+        assert!(!is_physical_key_event(WM_KEYDOWN, LLKHF_INJECTED));
+        assert!(!is_physical_key_event(WM_KEYDOWN, LLKHF_LOWER_IL_INJECTED));
+        assert!(is_physical_key_event(WM_KEYDOWN, 0));
+        assert!(is_physical_key_event(WM_SYSKEYDOWN, 0));
+        assert!(!is_physical_key_event(WM_KEYUP, 0));
+
+        assert_eq!(is_physical_mouse_event(WM_LBUTTONDOWN, LLMHF_INJECTED, (100, 100), None), (false, None));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, LLMHF_LOWER_IL_INJECTED, (200, 200), Some((100, 100))), (false, Some((100, 100))));
+        // Initial physical mouse sample seeds anchor without false trigger; tiny <=3px jitter is ignored; >=4px triggers immediately.
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (100, 100), None), (false, Some((100, 100))));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (102, 103), Some((100, 100))), (false, Some((100, 100))));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (104, 100), Some((100, 100))), (true, Some((104, 100))));
+        assert_eq!(is_physical_mouse_event(WM_LBUTTONDOWN, 0, (100, 100), Some((100, 100))), (true, Some((100, 100))));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEWHEEL, 0, (100, 100), Some((100, 100))), (true, Some((100, 100))));
+
+        // Window boundary checks.
+        assert!(!is_within_window(0, 5000, 1500));
+        assert!(is_within_window(4000, 5000, 1500));
+        assert!(is_within_window(3500, 5000, 1500));
+        assert!(!is_within_window(3499, 5000, 1500));
+        assert!(!is_within_window(6000, 5000, 1500));
     }
 }
