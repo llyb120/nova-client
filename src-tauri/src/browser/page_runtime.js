@@ -1319,6 +1319,7 @@
       name: elementName(el, r),
       editable: isEditable(el),
       password: el.tagName === 'INPUT' && el.type === 'password',
+      ...(actionKind === 'type' ? { currentValue: readEditableValue(id) } : {}),
     };
   }
 
@@ -1336,7 +1337,20 @@
     return { ok: true, value: el.value };
   }
 
-  function verifyTyped(id, expectedText, wasCleared) {
+  function readEditableValue(id) {
+    const active = activeDeep();
+    const orig = (id !== undefined && id !== null) ? nodes.get(Number(id))?.ref?.deref() : null;
+    let el = orig && orig.isConnected ? orig : active;
+    if (el && !isEditable(el)) {
+      const inner = el.querySelector?.('input:not([type=hidden]),textarea,[contenteditable]:not([contenteditable=false]),[role=textbox],[role=searchbox]');
+      if (inner && isEditable(inner)) el = inner;
+      else if (active && isEditable(active)) el = active;
+    }
+    if (!el || !el.isConnected) return null;
+    return el.isContentEditable ? (el.innerText || '') : ('value' in el ? String(el.value ?? '') : null);
+  }
+
+  function verifyTyped(id, expectedText, wasCleared, beforeVal) {
     const active = activeDeep();
     const orig = (id !== undefined && id !== null) ? nodes.get(Number(id))?.ref?.deref() : null;
     let el = orig && orig.isConnected ? orig : active;
@@ -1358,14 +1372,23 @@
     const matched = exp.length === 0
       ? (wasCleared ? rawVal.trim().length === 0 : true)
       : (rawVal === exp || rawVal.includes(exp) || rawVal.trim() === exp.trim());
-    // Allow masked/formatted inputs (e.g. phone/currency) as long as focus stayed and value is non-empty
-    const ok = matched || (focused && exp.length > 0 && rawVal.length > 0);
+    const hasBefore = typeof beforeVal === 'string';
+    // Reject controlled inputs whose non-empty pre-existing value stayed strictly unchanged
+    // when both clear and insertText silently failed.
+    const unchangedStale = hasBefore && beforeVal.length > 0 && rawVal === beforeVal;
+    // Allow masked/formatted inputs (e.g. phone/currency) as long as focus stayed, value is non-empty,
+    // and it did not remain stuck on the exact pre-existing value.
+    const ok = matched || (focused && exp.length > 0 && rawVal.length > 0 && !unchangedStale);
     return {
       ok,
       focused,
       matched,
       actual: isPwd ? '***' : compact(rawVal, 100),
-      reason: ok ? '' : (focused ? `输入值未生效（当前值 "${isPwd ? '***' : compact(rawVal, 40)}"）` : '焦点被页面转移，输入未写入目标输入框'),
+      reason: ok ? '' : (focused
+        ? (unchangedStale
+          ? `输入值未变化（仍为旧值 "${isPwd ? '***' : compact(rawVal, 40)}"）`
+          : `输入值未生效（当前值 "${isPwd ? '***' : compact(rawVal, 40)}"）`)
+        : '焦点被页面转移，输入未写入目标输入框'),
     };
   }
 
@@ -1550,6 +1573,7 @@
     resolve,
     selectOption,
     setDateLikeValue,
+    readEditableValue,
     verifyTyped,
     findFileInput,
     quickState,

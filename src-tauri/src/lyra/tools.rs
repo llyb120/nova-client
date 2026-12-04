@@ -1222,7 +1222,8 @@ where
 }
 
 /// Shared execution after the host has authorized a desktop/browser operation.
-/// Wave 1 wraps existing `browser::execute_tool` / `jianlai::execute` with cooperative cancel + hard timeout.
+/// Wires cooperative cancellation directly into `browser::execute_tool_cancellable` and
+/// `jianlai::execute_cancellable`, bounded by a dynamic hard timeout.
 pub(crate) async fn execute_visual(
     root: &Path,
     name: &str,
@@ -1232,17 +1233,26 @@ pub(crate) async fn execute_visual(
 ) -> ToolOutcome {
     let timeout = visual_tool_timeout(args);
     let result = if crate::browser::tools::is_tool(name) {
-        run_visual_with_guard(name, timeout, cancelled, crate::browser::execute_tool(root, name, args, owner)).await
+        run_visual_with_guard(
+            name,
+            timeout,
+            cancelled,
+            crate::browser::execute_tool_cancellable(root, name, args, owner, cancelled.cloned()),
+        )
+        .await
     } else {
         let mapped = match crate::jianlai_tools::arguments(name, args) {
             Ok(mapped) => mapped,
             Err(error) => return ToolOutcome::error(error),
         };
         run_visual_with_guard(name, timeout, cancelled, async {
-            crate::jianlai::execute(root, &mapped, owner).await.map(|value| {
-                if name == "jianlai" { value } else { crate::jianlai_tools::result(value, &mapped) }
-            })
-        }).await
+            crate::jianlai::execute_cancellable(root, &mapped, owner, cancelled.cloned())
+                .await
+                .map(|value| {
+                    if name == "jianlai" { value } else { crate::jianlai_tools::result(value, &mapped) }
+                })
+        })
+        .await
     };
     match result {
         Ok(value) => ToolOutcome::text(value.to_string()).with_details(slim_visual_details(value)),

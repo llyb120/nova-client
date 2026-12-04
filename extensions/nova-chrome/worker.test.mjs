@@ -761,3 +761,89 @@ test('worker stops idle port reconnect polling once connected and bypasses cmdQu
   tabsReplyOrder.push(roReply?.id);
   assert.deepEqual(tabsReplyOrder, ['ro-1']);
 });
+
+test('worker passes beforeVal into verifyTyped and page_runtime rejects unchanged stale controlled input', async () => {
+  const verifyExprs = [];
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression || '');
+        if (expr.includes('__novaBrowser.resolve(')) {
+          return { result: { value: { x: 40, y: 20, tag: 'input', inputType: 'text', currentValue: 'locked-old' } } };
+        }
+        if (expr.includes('__novaBrowser.verifyTyped(')) {
+          verifyExprs.push(expr);
+          return { result: { value: { ok: false, focused: true, matched: false, reason: '输入值未变化（仍为旧值 "locked-old"）' } } };
+        }
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+
+  const res = await scope.__exec('act', {
+    tabTag: tabs[0].tag,
+    steps: [{ op: 'type', id: 1, text: 'new-value' }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /输入值未变化/);
+  assert.equal(verifyExprs.length, 1);
+  assert.ok(verifyExprs[0].includes('"locked-old"'), `verifyTyped must receive beforeVal: ${verifyExprs[0]}`);
+
+  // Also test the actual page_runtime.js verifyTyped logic directly in a minimal DOM sandbox.
+  const rtSrc = await readFile(new URL('../../src-tauri/src/browser/page_runtime.js', import.meta.url), 'utf8');
+  const fakeInput = {
+    nodeType: 1,
+    tagName: 'INPUT',
+    type: 'text',
+    isConnected: true,
+    isContentEditable: false,
+    disabled: false,
+    readOnly: false,
+    value: 'locked-old',
+    contains(other) { return other === fakeInput; },
+  };
+  const rtScope = {
+    window: {},
+    document: { activeElement: fakeInput, readyState: 'complete', hidden: false, documentElement: null },
+    location: { href: 'https://example.test/' },
+    innerWidth: 1280,
+    innerHeight: 720,
+    scrollX: 0,
+    scrollY: 0,
+    performance: { now: () => 0 },
+    setTimeout,
+    clearTimeout,
+    WeakRef: globalThis.WeakRef,
+    WeakMap: globalThis.WeakMap,
+    Map: globalThis.Map,
+    Set: globalThis.Set,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    RegExp,
+  };
+  rtScope.window = rtScope;
+  rtScope.globalThis = rtScope;
+  runInNewContext(rtSrc, rtScope);
+
+  const stale = rtScope.__novaBrowser.verifyTyped(null, 'new-value', true, 'locked-old');
+  assert.equal(stale.ok, false, 'unchanged non-empty beforeVal must fail verifyTyped');
+  assert.match(stale.reason, /输入值未变化/);
+
+  const sameIntent = rtScope.__novaBrowser.verifyTyped(null, 'locked-old', true, 'locked-old');
+  assert.equal(sameIntent.ok, true, 're-typing the exact same value must still pass');
+
+  fakeInput.value = '138-0013-8000';
+  const formatted = rtScope.__novaBrowser.verifyTyped(null, '13800138000', true, '139-0000-0000');
+  assert.equal(formatted.ok, true, 'formatted/masked value that actually changed from beforeVal must pass');
+});

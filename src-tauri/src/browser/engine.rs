@@ -212,6 +212,12 @@ fn resolve_tab(state: &EngineState, skey: &str, explicit: Option<&str>) -> Resul
         .ok_or_else(|| "尚未绑定标签页；请先调用 browser_tabs(action=\"list\") 查找或 browser_tabs(action=\"open\", url=...) 打开网页".into())
 }
 
+pub(crate) fn is_headless_for(owner: &str) -> bool {
+    APP.get().is_some_and(|app| {
+        ext_ws::prefers_headless_for(app, owner) && !cdp_direct::requires_headed(app, owner)
+    })
+}
+
 /// Public entry point for Lyra tool execution (delegates to cancellable variant).
 pub(crate) async fn execute_tool(root: &Path, name: &str, args: &Value, owner: &str) -> Result<Value, String> {
     execute_tool_cancellable(root, name, args, owner, None).await
@@ -249,7 +255,14 @@ pub(crate) async fn execute_tool_cancellable(
         crate::employee::claim_desktop(owner, mutating).await?;
     }
     let _lease = if !headless && mutating {
-        Some(crate::jianlai::lease_input("chrome")?)
+        Some(
+            crate::jianlai::acquire_physical_desktop_lock(
+                "chrome",
+                Duration::from_secs(10),
+                cancelled.clone(),
+            )
+            .await?,
+        )
     } else {
         None
     };

@@ -171,8 +171,18 @@ pub(crate) fn lease_input_cancellable(
     }
 }
 
-/// Async physical desktop lock helper for Wave 2 orchestration layers (MCP / Lyra / Chrome).
-#[allow(dead_code)]
+/// Canonical process-wide physical desktop turn gate shared across Lyra / MCP / Jianlai / real Chrome.
+/// Lock hierarchy (strictly acyclic, never re-entrant):
+/// `physical_desktop_lock()` (outer async turn gate) -> `DESKTOP` (snapshot state) -> `INPUT_LEASE` (foreground input).
+/// Headless browser and read-only/background desktop queries bypass this gate completely.
+pub(crate) fn physical_desktop_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Async physical desktop input lease helper with bounded wait and immediate cancellation exit.
+/// Used by foreground real-Chrome mutations and external callers to serialize physical input cleanly
+/// without conflicting with `physical_desktop_lock()`.
 pub(crate) async fn acquire_physical_desktop_lock(
     tool: &'static str,
     timeout: Duration,
@@ -2511,7 +2521,7 @@ fn act_on_screen(request: &Request, actions: &[Action]) -> Result<Value> {
             }
         }
     }
-    let _lease = lease_input("jianlai")?;
+    let _lease = lease_input_cancellable("jianlai", Duration::from_secs(5), None)?;
     let mut enigo = Enigo::new(&Settings::default()).map_err(err)?;
     let mut completed = 0;
     let mut failure = None;
@@ -2997,7 +3007,7 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
         }
         "activate" => {
             let id = request.window_id.ok_or("activate需要windows返回的windowId（不是pid）")?;
-            let _lease = lease_input("jianlai")?;
+            let _lease = lease_input_cancellable("jianlai", Duration::from_secs(5), None)?;
             #[cfg(windows)]
             {
                 privilege::check_window_writable(id)?;
@@ -3231,7 +3241,7 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                     else { "当前快照是后台截图；act 也必须带 background:true，本次不会改用真实输入" }.into());
             }
             // 后台不注入真实输入：不占输入闸门（不挡用户的 Chrome），也不能记为「刚注入」掩盖用户的真实操作。
-            let _lease = if bg { None } else { Some(lease_input("jianlai")?) };
+            let _lease = if bg { None } else { Some(lease_input_cancellable("jianlai", Duration::from_secs(5), None)?) };
             if snap.window.is_some() && request.window_id.is_some() && request.window_id != snap.window {
                 return Err("windowId与截图不符".into());
             }

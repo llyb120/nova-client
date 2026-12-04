@@ -662,7 +662,8 @@ test('Jianlai keeps the latest two full images of each screen independent', asyn
   assert.match(jianlai.inputSchema.properties.imageId.description,/顶层最新snapshotId.*最终观察中不带frame/);
   assert.doesNotMatch(source,/"(?:deltaNotice|unchangedNotice|framesNotice|coordinateNotice)"|局部操作后的反馈恢复所属完整屏幕|历史截图仅供阅读，不产生可操作快照/);
   assert.doesNotMatch(source,/deltaPolicy|adaptive-grid|latestDeltas/);
-  assert.match(source,/resize\(nova_regions::comparison_pixels\(&image, &source_ignored\)\)/);
+  assert.match(source,/nova_regions::expand_scaled_regions\(&ignored, original_pixels, image\.dimensions\(\)\)/);
+  assert.match(source,/nova_regions::comparison_pixels\(&image, &padded_ignored\)/);
   assert.match(source,/DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2/);
   assert.doesNotMatch(source,/mod desktop|desktop::compose|context-region/);
   assert.doesNotMatch(nova,/GetForegroundWindow/);

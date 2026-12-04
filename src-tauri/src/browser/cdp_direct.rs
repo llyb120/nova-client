@@ -1503,12 +1503,14 @@ impl CdpClient {
                     } else {
                         (sid.clone(), main_frame.clone(), false)
                     };
+                    let mut before_val: Option<String> = None;
                     let target_desc = if let Some(eid) = id {
                         let r = self.resolve_element(&sid, *eid, "type").await?;
                         let (tx, ty) = (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0));
                         is_select = r["tag"].as_str() == Some("select");
                         is_date_like = r["tag"].as_str() == Some("input")
                             && matches!(r["inputType"].as_str(), Some("date" | "time" | "datetime-local" | "month" | "week"));
+                        before_val = r["currentValue"].as_str().map(str::to_string);
                         self.move_cursor(&sid, tx, ty, glide_ms).await?;
                         if !is_select && !is_date_like {
                             self.click_point(&sid, tx, ty, "left", 1).await?;
@@ -1553,6 +1555,18 @@ impl CdpClient {
                         let val = dl["value"].as_str().unwrap_or(text.as_str());
                         Ok(format!("set date/time \"{val}\" in {target_desc}"))
                     } else {
+                        if before_val.is_none() && !is_ax && submit != &Some(true) && !text.is_empty() {
+                            before_val = self
+                                .eval_in_frame(
+                                    &sid,
+                                    &target_sid,
+                                    &target_fid,
+                                    "__novaBrowser.readEditableValue?.(null) ?? null",
+                                )
+                                .await
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_string));
+                        }
                         if clear.unwrap_or(true) {
                             #[cfg(target_os = "macos")]
                             let select_all = "Meta+A";
@@ -1574,7 +1588,12 @@ impl CdpClient {
                                     &sid,
                                     &target_sid,
                                     &target_fid,
-                                    &format!("__novaBrowser.verifyTyped({id_js},{},{})", json!(text), clear.unwrap_or(true)),
+                                    &format!(
+                                        "__novaBrowser.verifyTyped({id_js},{},{},{})",
+                                        json!(text),
+                                        clear.unwrap_or(true),
+                                        json!(before_val),
+                                    ),
                                 )
                                 .await
                                 .ok();

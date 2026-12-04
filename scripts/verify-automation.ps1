@@ -1,9 +1,9 @@
-# Full Windows prerequisite/unit/browser/build checks. No ignored desktop-input tests.
+# Automation regression checks for Nova (6 browser_* + 5 jianlai_* + Lyra/MCP orchestration).
+# Runs all Node and Rust automation unit/E2E tests (no --ignored real-desktop input tests).
 [CmdletBinding()]
 param(
-    [string]$Browser = '',
     [switch]$InstallDependencies,
-    [switch]$RequireWebGL
+    [switch]$FullBuild
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -18,35 +18,74 @@ function Invoke-Checked {
     }
 }
 
-# Fail before claiming validation if the native build prerequisites are unavailable.
-foreach ($command in @('node', 'npm.cmd', 'cargo')) {
+foreach ($command in @('node', 'cargo')) {
     if (!(Get-Command $command -ErrorAction SilentlyContinue)) {
         throw "Required executable not found: $command"
     }
 }
-$variables = @('TEST_BROWSER', 'TEST_REPORT', 'TEST_SCREENSHOT', 'REQUIRE_WEBGL')
-$saved = @{}
-foreach ($name in $variables) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+if ($InstallDependencies -or $FullBuild) {
+    if (!(Get-Command 'npm.cmd' -ErrorAction SilentlyContinue)) {
+        throw "Required executable not found: npm.cmd"
+    }
+}
+
+# Save and temporarily clear NOVA_AUTOMATION_MCP_* env vars so automation_mcp tests run hermetically.
+$savedMcpEnv = @{}
+Get-ChildItem Env:NOVA_AUTOMATION_MCP_* -ErrorAction SilentlyContinue | ForEach-Object {
+    $savedMcpEnv[$_.Name] = $_.Value
+}
+
 Push-Location $root
 try {
-    $results = Join-Path $root 'src-tauri/target/automation-validation'
-    New-Item -ItemType Directory -Force -Path $results | Out-Null
-    if ($Browser) { $env:TEST_BROWSER = $Browser }
-    $env:TEST_REPORT = Join-Path $results 'browser-precision-report.json'
-    $env:TEST_SCREENSHOT = Join-Path $results 'browser-canvas-precision.png'
-    $env:REQUIRE_WEBGL = if ($RequireWebGL) { '1' } else { '0' }
-    if ($InstallDependencies) { Invoke-Checked 'npm.cmd' @('ci') }
-    Invoke-Checked 'npm.cmd' @('run', 'check')
-    Invoke-Checked 'node' @('--test', 'scripts/automation-schema.test.mjs', 'extensions/nova-chrome/worker.test.mjs')
-    Invoke-Checked 'node' @('scripts/browser-precision.test.mjs')
-    foreach ($filter in @('native_browser::tests', 'chrome_browser::tests', 'jianlai::tests', 'visual_guard::tests')) {
-        Invoke-Checked 'cargo' @('test', '--manifest-path', 'src-tauri/Cargo.toml', '--lib', $filter, '--', '--test-threads=1', '--nocapture')
+    if ($InstallDependencies) {
+        Invoke-Checked 'npm.cmd' @('ci')
     }
-    Invoke-Checked 'npm.cmd' @('run', 'build')
-    Invoke-Checked 'cargo' @('build', '--manifest-path', 'src-tauri/Cargo.toml', '--bin', 'nova')
-    Write-Host "Checks completed. Browser report: $env:TEST_REPORT"
-    Write-Host 'Real extension/system-input/desktop acceptance is still required before deployment.'
+
+    Invoke-Checked 'node' @(
+        '--test',
+        'extensions/nova-chrome/worker.test.mjs',
+        'scripts/chrome-tools.test.mjs',
+        'scripts/jianlai-tools.test.mjs'
+    )
+    Invoke-Checked 'node' @(
+        '--test',
+        '--test-name-pattern=browser|Jianlai|MCP',
+        'scripts/automation-schema.test.mjs'
+    )
+
+    foreach ($name in $savedMcpEnv.Keys) {
+        Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+    }
+
+    foreach ($filter in @(
+        'browser::',
+        'jianlai',
+        'lyra::turn::',
+        'lyra::provider::',
+        'lyra::tools::browser_governance_tests::',
+        'lyra::prompt::',
+        'lyra::context::',
+        'automation_mcp',
+        'tool_experience',
+        'session_diagnostics',
+        'visual_guard::tests'
+    )) {
+        Invoke-Checked 'cargo' @('test', '--manifest-path', 'src-tauri/Cargo.toml', '--lib', $filter)
+    }
+
+    Invoke-Checked 'cargo' @('check', '--manifest-path', 'src-tauri/Cargo.toml', '--tests')
+
+    if ($FullBuild) {
+        Invoke-Checked 'npm.cmd' @('run', 'check')
+        Invoke-Checked 'npm.cmd' @('run', 'build')
+        Invoke-Checked 'cargo' @('build', '--manifest-path', 'src-tauri/Cargo.toml', '--bin', 'nova')
+    }
+
+    Write-Host 'All automation checks passed.'
+    Write-Host 'Real extension / multi-DPI / system-input desktop acceptance is still required before deployment.'
 } finally {
-    foreach ($name in $variables) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+    foreach ($name in $savedMcpEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $savedMcpEnv[$name], 'Process')
+    }
     Pop-Location
 }

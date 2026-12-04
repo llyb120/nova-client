@@ -50,6 +50,10 @@ pub(crate) fn tool_owner(root: &Path, owner: &str) -> Result<String, String> {
     engine::tool_owner(root, owner)
 }
 
+pub(crate) fn is_headless_for(owner: &str) -> bool {
+    engine::is_headless_for(owner)
+}
+
 pub(crate) async fn execute_tool(
     root: &Path,
     name: &str,

@@ -18,7 +18,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub enum TurnEvent {
@@ -252,8 +252,35 @@ fn file_tool_identity(cwd: &Path, call: &(String, String, Value)) -> Option<(u64
 
 /// 确知的共享资源按出现顺序执行；不透明命令的业务依赖由模型用 _after 声明。
 fn tools_conflict(cwd: &Path, left: &(String, String, Value), right: &(String, String, Value)) -> bool {
+    tools_conflict_with_headless(cwd, left, right, false)
+}
+
+fn tools_conflict_with_headless(
+    cwd: &Path,
+    left: &(String, String, Value),
+    right: &(String, String, Value),
+    browser_headless: bool,
+) -> bool {
     let (a, b) = (left.1.as_str(), right.1.as_str());
     if screen_tool(a) && screen_tool(b) {
+        let a_browser = crate::browser::tools::is_tool(a);
+        let b_browser = crate::browser::tools::is_tool(b);
+        if browser_headless {
+            // Headless browser does not touch the physical screen and never conflicts with jianlai.
+            if a_browser != b_browser {
+                return false;
+            }
+            // Headless browser calls targeting distinct explicit tabs run concurrently via per-tab engine locks.
+            if a_browser && b_browser {
+                let tab_a = left.2.get("tab").and_then(Value::as_str).filter(|s| !s.is_empty());
+                let tab_b = right.2.get("tab").and_then(Value::as_str).filter(|s| !s.is_empty());
+                if let (Some(ta), Some(tb)) = (tab_a, tab_b) {
+                    if ta != tb {
+                        return false;
+                    }
+                }
+            }
+        }
         return requires_screen_lock(a, &left.2) || requires_screen_lock(b, &right.2);
     }
     let file = |name| matches!(name, "read" | "polaris" | "write" | "edit");
@@ -298,9 +325,12 @@ fn screen_tool(name: &str) -> bool {
     crate::jianlai_tools::is_tool(name) || crate::browser::tools::is_tool(name)
 }
 
-/// 仅写操作/物理桌面/截图类工具需要互斥锁；纯只读查询（eval/debug/experience/recall/纯列表/纯控件树）放行并发。
+/// 仅写操作/物理桌面/截图类工具需要互斥锁；纯只读查询（eval/debug/experience/recall/纯列表/纯控件树）与后台模式放行并发。
 pub(crate) fn requires_screen_lock(name: &str, args: &Value) -> bool {
     if !screen_tool(name) {
+        return false;
+    }
+    if crate::jianlai_tools::is_tool(name) && args.get("background") == Some(&json!(true)) {
         return false;
     }
     match name {
@@ -313,10 +343,20 @@ pub(crate) fn requires_screen_lock(name: &str, args: &Value) -> bool {
     }
 }
 
-/// 物理桌面/前台互斥锁（预留清晰接口供 Wave 2 接通底层 INPUT_LEASE）。
+/// 结合会话是否处于无头浏览器模式判断是否需要获取物理桌面锁；无头多标签走引擎内 `(mode, tab)` 细粒度锁，不抢物理桌面锁。
+pub(crate) fn requires_physical_desktop_lock(name: &str, args: &Value, owner: &str) -> bool {
+    if !requires_screen_lock(name, args) {
+        return false;
+    }
+    if crate::browser::tools::is_tool(name) && crate::browser::is_headless_for(owner) {
+        return false;
+    }
+    true
+}
+
+/// 物理桌面/前台互斥锁：统一复用到 `jianlai::physical_desktop_lock()`，与内层 `INPUT_LEASE` 保持严格单向锁序（零死锁）。
 pub(crate) fn physical_desktop_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    crate::jianlai::physical_desktop_lock()
 }
 
 pub(crate) fn screen_lock() -> &'static tokio::sync::Mutex<()> {
@@ -1116,6 +1156,12 @@ async fn run_tools(
             tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
         let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome)>> =
             FuturesUnordered::new();
+        let batch_owner = shared
+            .archive_dir
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let browser_headless = crate::browser::is_headless_for(&batch_owner);
         let mut slots = 0;
         loop {
             // ponytail: 同轮调用通常很少，O(n²)扫描优先简单；大批量时改成入度/后继队列。
@@ -1132,7 +1178,12 @@ async fn run_tools(
                         .any(|&d| results[d].is_none())
                         || (start..i).any(|j| {
                             results[j].is_none()
-                                && tools_conflict(&shared.cwd, &calls[j], &calls[i])
+                                && tools_conflict_with_headless(
+                                    &shared.cwd,
+                                    &calls[j],
+                                    &calls[i],
+                                    browser_headless,
+                                )
                         }))
                 {
                     continue;
@@ -1283,8 +1334,13 @@ async fn call_tool(
             })
             .await;
     }
+    let owner = s
+        .archive_dir
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let lock_start = std::time::Instant::now();
-    let _screen = if requires_screen_lock(name, args) {
+    let _screen = if requires_physical_desktop_lock(name, args, &owner) {
         Some(tokio::select! {
             guard = physical_desktop_lock().lock() => guard,
             _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => return text_outcome(CANCELLED_TEXT, true),
@@ -2469,6 +2525,75 @@ pub(crate) mod tests {
         // Two read-only visual queries can run concurrently; any read paired with act stays ordered.
         assert!(!tools_conflict(cwd, &call("browser_debug", json!({"kind":"console"})), &call("browser_eval", json!({"code":"1"}))));
         assert!(tools_conflict(cwd, &call("browser_debug", json!({"kind":"console"})), &call("browser_act", json!({}))));
+        // Background desktop operations never need the physical screen lock.
+        assert!(!requires_screen_lock("jianlai_act", &json!({"background":true})));
+        assert!(!requires_screen_lock("jianlai_view", &json!({"background":true,"screenshot":true})));
+        // Headless browser never conflicts with jianlai or with distinct explicit browser tabs.
+        assert!(!tools_conflict_with_headless(
+            cwd,
+            &call("browser_act", json!({"tab":"H1","steps":[{"op":"click","id":1}]})),
+            &call("browser_act", json!({"tab":"H2","steps":[{"op":"click","id":2}]})),
+            true,
+        ));
+        assert!(tools_conflict_with_headless(
+            cwd,
+            &call("browser_act", json!({"tab":"H1","steps":[{"op":"click","id":1}]})),
+            &call("browser_view", json!({"tab":"H1"})),
+            true,
+        ));
+        assert!(!tools_conflict_with_headless(
+            cwd,
+            &call("browser_act", json!({"tab":"H1","steps":[{"op":"click","id":1}]})),
+            &call("jianlai_act", json!({"actions":[{"action":"wait","ms":0}]})),
+            true,
+        ));
+        assert!(tools_conflict_with_headless(
+            cwd,
+            &call("browser_act", json!({"tab":"C1","steps":[{"op":"click","id":1}]})),
+            &call("jianlai_act", json!({"actions":[{"action":"wait","ms":0}]})),
+            false,
+        ));
+    }
+
+    #[tokio::test]
+    async fn unified_physical_desktop_lock_does_not_deadlock_with_inner_input_lease_and_respects_cancel() {
+        // Holding the outer turn gate (`physical_desktop_lock`) while acquiring the inner
+        // `INPUT_LEASE` (`acquire_physical_desktop_lock` / `lease_input_cancellable`) must never deadlock.
+        let _outer = physical_desktop_lock().lock().await;
+        let lease = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::jianlai::acquire_physical_desktop_lock("chrome", Duration::from_secs(1), None),
+        )
+        .await
+        .expect("outer physical_desktop_lock + inner input lease must not deadlock")
+        .expect("inner input lease should succeed while outer turn gate is held");
+
+        // While the inner input lease is held, a competing waiter exits immediately on cancellation.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        let (waiter_res, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                crate::jianlai::acquire_physical_desktop_lock("chrome", Duration::from_secs(5), Some(cancel)),
+            ),
+            async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                cancel_trigger.store(true, Ordering::SeqCst);
+            }
+        );
+        let err = waiter_res.expect("cancelled waiter must not time out").unwrap_err();
+        assert!(err.contains("已取消"), "expected cancel error, got: {err}");
+
+        // Once the first lease drops, another waiter acquires it immediately without deadlock.
+        drop(lease);
+        let second = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::jianlai::acquire_physical_desktop_lock("chrome", Duration::from_secs(1), None),
+        )
+        .await
+        .expect("second lease must not deadlock")
+        .expect("second lease should succeed after drop");
+        drop(second);
     }
 
     #[test]

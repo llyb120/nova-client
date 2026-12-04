@@ -873,6 +873,7 @@ async function doAct(tab, args) {
         let targetDesc = 'focused';
         let isSelect = false;
         let isDateLike = false;
+        let beforeVal = null;
         const hasId = step.id !== undefined && step.id !== null;
         const route = hasId ? st.frameRoutes.get(Number(step.id)) : null;
         const isAx = hasId && st.axRoutes.has(Number(step.id));
@@ -882,6 +883,7 @@ async function doAct(tab, args) {
           const r = await resolveElement(tab.id, step.id, 'type');
           isSelect = r?.tag === 'select';
           isDateLike = r?.tag === 'input' && DATE_LIKE_TYPES.has(r?.inputType || '');
+          if (typeof r?.currentValue === 'string') beforeVal = r.currentValue;
           await moveCursor(tab.id, r.x, r.y, glideMs);
           if (!isSelect && !isDateLike) {
             await clickPoint(tab.id, r.x, r.y, 'left', 1);
@@ -904,6 +906,10 @@ async function doAct(tab, args) {
           const dl = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.setDateLikeValue(${Number(step.id)},${JSON.stringify(step.text || '')})`);
           actions.push(`set date/time "${dl?.value || step.text || ''}" in ${targetDesc}`);
         } else {
+          if (beforeVal === null && !isAx && !step.submit && step.text) {
+            const pre = await evalFrame(tab.id, targetSid, targetFid, '__novaBrowser.readEditableValue?.(null) ?? null').catch(() => null);
+            if (typeof pre === 'string') beforeVal = pre;
+          }
           if (step.clear !== false) {
             await pressKey(tab.id, isMac ? 'Meta+A' : 'Ctrl+A', false);
             await pressKey(tab.id, 'Backspace', false);
@@ -918,7 +924,7 @@ async function doAct(tab, args) {
               tab.id,
               targetSid,
               targetFid,
-              `__novaBrowser.verifyTyped(${hasId ? Number(step.id) : 'null'},${JSON.stringify(step.text)},${step.clear !== false})`,
+              `__novaBrowser.verifyTyped(${hasId ? Number(step.id) : 'null'},${JSON.stringify(step.text)},${step.clear !== false},${JSON.stringify(beforeVal)})`,
             ).catch(() => null);
             if (ver && ver.ok === false) {
               throw Error(`向 ${targetDesc} 输入失败：${ver.reason || '值未写入或焦点丢失'}`);
