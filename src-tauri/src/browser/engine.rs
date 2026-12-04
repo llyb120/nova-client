@@ -28,6 +28,164 @@ const SNAPSHOT_TTL: Duration = Duration::from_secs(180);
 const ACTIVE_TABS_MAX: usize = 256;
 const EVAL_SPILL_BYTES: usize = 65_536;
 const LIST_SPILL_BYTES: usize = 32_768;
+const REAL_CHROME_YIELD_WINDOW_MS: u64 = 1500;
+const REAL_CHROME_ESCAPE_WINDOW_MS: u64 = 5000;
+
+fn check_headed_user_yield(
+    headless: bool,
+    mutating: bool,
+    tool_name: &str,
+    escaped: bool,
+    intervened: bool,
+) -> Option<Value> {
+    if headless || !mutating {
+        return None;
+    }
+    if escaped {
+        return Some(json!({
+            "ok": false,
+            "status": "user_intervened",
+            "userIntervened": true,
+            "escaped": true,
+            "tool": tool_name,
+            "completed": 0,
+            "error": "检测到用户按了 Esc 急停，已立即中止真实 Chrome 操作并放手；本次动作未执行，请勿重试，等待用户进一步指示。",
+            "delta": { "changed": false, "userIntervened": true, "escaped": true }
+        }));
+    }
+    if intervened {
+        return Some(json!({
+            "ok": false,
+            "status": "user_intervened",
+            "userIntervened": true,
+            "tool": tool_name,
+            "completed": 0,
+            "error": "检测到用户正在操作鼠标或键盘，真实 Chrome 自动化已立即放手让出控制权；本次动作未执行，请等用户完成操作或确认后再继续。",
+            "delta": { "changed": false, "userIntervened": true }
+        }));
+    }
+    None
+}
+
+fn is_chromium_browser_process(summary: &Value) -> bool {
+    let exe = summary["exe"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !exe.is_empty() {
+        return matches!(
+            exe.as_str(),
+            "chrome"
+                | "msedge"
+                | "chromium"
+                | "brave"
+                | "arc"
+                | "vivaldi"
+                | "opera"
+                | "chrome_beta"
+                | "chrome_dev"
+                | "chrome_canary"
+        );
+    }
+    let app = summary["app"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    !app.is_empty()
+        && !app.contains("nova")
+        && ["chrome", "edge", "chromium", "brave", "arc", "vivaldi", "opera"]
+            .iter()
+            .any(|kw| app.contains(kw))
+}
+
+fn is_native_os_dialog(summary: &Value) -> bool {
+    let class = summary["class"].as_str().unwrap_or_default().trim();
+    if class == "#32770"
+        || class.eq_ignore_ascii_case("Credential Dialog Xaml Host")
+        || class.eq_ignore_ascii_case("Shell_Dialog")
+        || class.eq_ignore_ascii_case("NUIDialog")
+    {
+        return true;
+    }
+    let exe = summary["exe"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(exe.as_str(), "credentialuibroker" | "consent")
+}
+
+fn is_chrome_browser_window(summary: &Value) -> bool {
+    is_chromium_browser_process(summary) && !is_native_os_dialog(summary)
+}
+
+fn detect_chrome_handoff(
+    before: Option<&Value>,
+    after: Option<&Value>,
+    self_pid: u32,
+) -> Option<Value> {
+    let after = after?;
+    let after_hwnd = after["hwnd"].as_u64().filter(|&id| id > 0)?;
+    let after_pid = after["pid"].as_u64().unwrap_or(0) as u32;
+    if self_pid != 0 && after_pid == self_pid {
+        return None;
+    }
+    if is_chrome_browser_window(after) {
+        return None;
+    }
+    let before_hwnd = before.and_then(|b| b["hwnd"].as_u64()).filter(|&id| id > 0);
+    if before_hwnd == Some(after_hwnd) {
+        return None;
+    }
+    let before_is_chrome = before.is_some_and(is_chrome_browser_window);
+    let before_is_self = self_pid != 0
+        && before.is_some_and(|b| b["pid"].as_u64().unwrap_or(0) as u32 == self_pid);
+    let after_is_dialog = is_native_os_dialog(after);
+    // Only emit handoff when foreground genuinely transitioned away from Chrome (or from Nova via Chrome)
+    // or into a Chromium-owned native OS dialog (e.g. #32770 Open/Save/Print).
+    if !before_is_chrome && !before_is_self && !(after_is_dialog && is_chromium_browser_process(after))
+    {
+        return None;
+    }
+
+    let app = after["app"].as_str().unwrap_or_default();
+    let class = after["class"].as_str().unwrap_or_default();
+    let title = after["title"].as_str().unwrap_or_default();
+    let reason = if class == "#32770" {
+        "动作后弹出系统原生对话框（文件/保存/打印/确认框），浏览器 DOM 无法直接操作，请切用剑来接管".to_string()
+    } else if after_is_dialog {
+        "动作后弹出系统身份认证/安全对话框，请切用剑来查看并按需交由用户处理".to_string()
+    } else {
+        let label = if !title.trim().is_empty() { title } else { app };
+        format!("动作后前台已从浏览器切换至外部桌面窗口「{label}」（{app}），请切用剑来接管")
+    };
+    Some(json!({
+        "target": "jianlai",
+        "reason": reason,
+        "windowId": after_hwnd,
+        "app": app,
+        "class": class,
+        "title": title,
+        "suggestedCall": {
+            "tool": "jianlai_view",
+            "arguments": {
+                "target": "window",
+                "windowId": after_hwnd
+            }
+        }
+    }))
+}
+
+struct AbortOnDrop(Option<tauri::async_runtime::JoinHandle<()>>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 #[derive(Clone)]
 struct ActiveTabBinding {
@@ -397,6 +555,17 @@ pub(crate) async fn execute_tool_cancellable(
 
     let mutating = matches!(name, "browser_act" | "browser_eval")
         || (name == "browser_tabs" && checked["action"].as_str() != Some("list"));
+
+    // Wave A2: Real Chrome 8ms physical human yield + Esc emergency stop (never affects headless Chrome).
+    if let Some(yielded) = check_headed_user_yield(
+        headless,
+        mutating,
+        name,
+        crate::jianlai::escape_requested(REAL_CHROME_ESCAPE_WINDOW_MS),
+        crate::jianlai::user_intervened_recently(REAL_CHROME_YIELD_WINDOW_MS),
+    ) {
+        return Ok(yielded);
+    }
 
     if !headless {
         crate::employee::claim_desktop(owner, mutating).await?;
@@ -880,6 +1049,10 @@ async fn exec_act(
 
     let mode = if headless { "headless" } else { "real" };
     let tab_mutex = state.lock_for(mode, &tag);
+    // Wave A3: Probe foreground window (<0.2ms read-only Win32) before & after headed real-Chrome act
+    // to automatically detect native OS dialogs (#32770/auth) or external desktop app handoffs.
+    let mut fg_before: Option<Value> = None;
+    let mut fg_after: Option<Value> = None;
     let mut act_res: RawActResult = {
         let _guard = tab_mutex.lock().await;
         if headless {
@@ -891,6 +1064,17 @@ async fn exec_act(
                 .act_with_options(&tag, &steps, root, Some(&view_opts), expect_state.as_ref(), cancelled)
                 .await?
         } else {
+            // Re-check physical human yield right before sending real-Chrome interactive input.
+            if let Some(yielded) = check_headed_user_yield(
+                false,
+                true,
+                "browser_act",
+                crate::jianlai::escape_requested(REAL_CHROME_ESCAPE_WINDOW_MS),
+                crate::jianlai::user_intervened_recently(REAL_CHROME_YIELD_WINDOW_MS),
+            ) {
+                return Ok(yielded);
+            }
+            fg_before = crate::jianlai::foreground_window_summary();
             let mut payload = json!({
                 "tabTag": tag,
                 "steps": steps,
@@ -899,7 +1083,82 @@ async fn exec_act(
             if let Some(ref exp) = expect_state {
                 payload["expectState"] = exp.clone();
             }
-            let (val, bin) = ext_ws::request_with_binary_cancellable(app, "act", payload, cancelled).await?;
+            // Cooperative 8ms physical human input / Esc watcher while headed multi-step act is in flight.
+            let act_cancel = Arc::new(AtomicBool::new(
+                cancelled.is_some_and(|c| c.load(Ordering::Relaxed)),
+            ));
+            let mid_flight_yield = Arc::new(AtomicBool::new(false));
+            let mid_flight_escaped = Arc::new(AtomicBool::new(false));
+            let watch_cancel = act_cancel.clone();
+            let watch_yield = mid_flight_yield.clone();
+            let watch_escaped = mid_flight_escaped.clone();
+            let _watcher = AbortOnDrop(Some(tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(8));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if crate::jianlai::escape_requested(REAL_CHROME_ESCAPE_WINDOW_MS) {
+                        watch_escaped.store(true, Ordering::Release);
+                        watch_yield.store(true, Ordering::Release);
+                        watch_cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    if crate::jianlai::user_intervened_recently(REAL_CHROME_YIELD_WINDOW_MS) {
+                        watch_yield.store(true, Ordering::Release);
+                        watch_cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            })));
+            // Also bridge parent cancellation into act_cancel.
+            let combined_cancel = if let Some(parent) = cancelled {
+                let c_flag = act_cancel.clone();
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+                let req_fut = ext_ws::request_with_binary_cancellable(app, "act", payload, Some(&act_cancel));
+                tokio::pin!(req_fut);
+                let mut poll_parent = tokio::time::interval(Duration::from_millis(12));
+                let res = loop {
+                    tokio::select! {
+                        out = &mut req_fut => break out,
+                        _ = poll_parent.tick() => {
+                            if parent.load(Ordering::Relaxed) {
+                                c_flag.store(true, Ordering::Release);
+                            }
+                        }
+                        _ = &mut done_rx => {}
+                    }
+                };
+                drop(done_tx);
+                res
+            } else {
+                ext_ws::request_with_binary_cancellable(app, "act", payload, Some(&act_cancel)).await
+            };
+            drop(_watcher);
+            let (val, bin) = match combined_cancel {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if mid_flight_yield.load(Ordering::Acquire) {
+                        let esc = mid_flight_escaped.load(Ordering::Acquire);
+                        let msg = if esc {
+                            "执行期间检测到用户按了 Esc 急停，已立即中止真实 Chrome 批动作并放手；部分步骤可能已执行，请勿盲目重放不可逆操作。"
+                        } else {
+                            "执行期间检测到用户正在操作鼠标或键盘，已立即中止真实 Chrome 批动作并让出控制权；部分步骤可能已执行，请等用户完成后再观察继续。"
+                        };
+                        return Ok(json!({
+                            "ok": false,
+                            "status": "user_intervened",
+                            "userIntervened": true,
+                            "escaped": esc,
+                            "partial": true,
+                            "tab": tag,
+                            "error": msg,
+                            "delta": { "changed": false, "userIntervened": true, "escaped": esc }
+                        }));
+                    }
+                    return Err(err);
+                }
+            };
+            fg_after = crate::jianlai::foreground_window_summary();
             let mut parsed: RawActResult = serde_json::from_value(val)
                 .map_err(|e| format!("解析动作结果失败：{e}"))?;
             if let (Some(bytes), Some(ref mut v)) = (bin, parsed.view.as_mut()) {
@@ -908,6 +1167,9 @@ async fn exec_act(
             parsed
         }
     };
+    let handoff = (!headless)
+        .then(|| detect_chrome_handoff(fg_before.as_ref(), fg_after.as_ref(), std::process::id()))
+        .flatten();
 
     // If a single controllable popup tab opened, automatically bind the session to it!
     let final_tag = if act_res.opened_tabs.len() == 1 && act_res.opened_tabs[0].controllable {
@@ -1016,6 +1278,7 @@ async fn exec_act(
             || items_changed
             || after_dialog.is_some()
             || after_fc.is_some()
+            || handoff.is_some()
             || !act_res.opened_tabs.is_empty();
         if is_auto && !shot_taken && (!act_res.ok || !pre_changed || act_res.verified == Some(false)) {
             let fallback_opts = ViewOptions { screenshot: true, ..Default::default() };
@@ -1054,6 +1317,7 @@ async fn exec_act(
             || visual_changed
             || after_dialog.is_some()
             || after_fc.is_some()
+            || handoff.is_some()
             || !act_res.opened_tabs.is_empty();
         let mut delta = json!({
             "changed": changed,
@@ -1070,6 +1334,9 @@ async fn exec_act(
         if let Some(fc) = after_fc {
             delta["fileChooser"] = fc;
         }
+        if let Some(h) = handoff {
+            delta["handoff"] = h;
+        }
         if !act_res.ok || !changed {
             if let Some(ref errs) = act_res.recent_errors {
                 delta["recentErrors"] = errs.clone();
@@ -1080,10 +1347,15 @@ async fn exec_act(
         if !trail_steps.is_empty() {
             crate::tool_experience::record("chrome", skey, before_url, &after_url, &after_title, trail_steps);
         }
-    } else if !act_res.ok {
-        if let Some(ref errs) = act_res.recent_errors {
-            out["delta"] = json!({ "changed": false, "recentErrors": errs });
+    } else if !act_res.ok || handoff.is_some() {
+        let mut delta = json!({ "changed": handoff.is_some() });
+        if let Some(h) = handoff {
+            delta["handoff"] = h;
         }
+        if let Some(ref errs) = act_res.recent_errors {
+            delta["recentErrors"] = errs.clone();
+        }
+        out["delta"] = delta;
     }
 
     Ok(out)
@@ -1866,5 +2138,99 @@ mod tests {
         assert!(diff.contains("~ [2] input \"Email\" val=\"ab\""), "diff={diff}");
         assert!(diff.contains("+ [4] button \"Next\""), "diff={diff}");
         assert!(diff.contains("- [3] link \"Old\""), "diff={diff}");
+    }
+
+    #[test]
+    fn chrome_handoff_detects_native_dialog_credential_and_external_apps() {
+        let chrome = json!({
+            "hwnd": 1001, "pid": 4000, "class": "Chrome_WidgetWin_1",
+            "app": "Google Chrome", "exe": "chrome", "title": "OA 系统 - Google Chrome"
+        });
+        let chrome_popup = json!({
+            "hwnd": 1002, "pid": 4000, "class": "Chrome_WidgetWin_1",
+            "app": "Google Chrome", "exe": "chrome", "title": "OAuth Login - Google Chrome"
+        });
+        let save_dialog = json!({
+            "hwnd": 2001, "pid": 4000, "class": "#32770",
+            "app": "Google Chrome", "exe": "chrome", "title": "另存为"
+        });
+        let cred_dialog = json!({
+            "hwnd": 2002, "pid": 5100, "class": "Credential Dialog Xaml Host",
+            "app": "Windows 安全中心", "exe": "CredentialUIBroker", "title": "Windows 安全中心"
+        });
+        let wechat = json!({
+            "hwnd": 3001, "pid": 6200, "class": "WeChatMainWndForPC",
+            "app": "微信", "exe": "WeChat", "title": "微信"
+        });
+        let nova = json!({
+            "hwnd": 9001, "pid": 7777, "class": "Chrome_WidgetWin_1",
+            "app": "Nova", "exe": "nova", "title": "Nova"
+        });
+
+        // Chrome -> same Chrome window or another Chrome browser window: no handoff.
+        assert!(detect_chrome_handoff(Some(&chrome), Some(&chrome), 7777).is_none());
+        assert!(detect_chrome_handoff(Some(&chrome), Some(&chrome_popup), 7777).is_none());
+        // Chrome -> Nova self window: never handoff to self.
+        assert!(detect_chrome_handoff(Some(&chrome), Some(&nova), 7777).is_none());
+
+        // Chrome -> Chrome-owned #32770 native Save/Print/Open dialog: MUST handoff!
+        let h_save = detect_chrome_handoff(Some(&chrome), Some(&save_dialog), 7777).expect("save dialog handoff");
+        assert_eq!(h_save["target"], "jianlai");
+        assert_eq!(h_save["windowId"], 2001);
+        assert_eq!(h_save["class"], "#32770");
+        assert_eq!(h_save["title"], "另存为");
+        assert_eq!(h_save["suggestedCall"]["tool"], "jianlai_view");
+        assert_eq!(h_save["suggestedCall"]["arguments"], json!({ "target": "window", "windowId": 2001 }));
+
+        // Chrome -> Windows Credential Dialog: MUST handoff!
+        let h_cred = detect_chrome_handoff(Some(&chrome), Some(&cred_dialog), 7777).expect("cred dialog handoff");
+        assert_eq!(h_cred["target"], "jianlai");
+        assert_eq!(h_cred["windowId"], 2002);
+        assert!(h_cred["reason"].as_str().unwrap_or_default().contains("认证"));
+
+        // Chrome -> external app (WeChat / WeCom / Feishu / WPS): MUST handoff!
+        let h_wx = detect_chrome_handoff(Some(&chrome), Some(&wechat), 7777).expect("wechat handoff");
+        assert_eq!(h_wx["target"], "jianlai");
+        assert_eq!(h_wx["windowId"], 3001);
+        assert_eq!(h_wx["app"], "微信");
+        assert_eq!(h_wx["suggestedCall"]["arguments"]["windowId"], 3001);
+
+        // Nova -> act focuses Chrome -> opens WeChat: MUST handoff!
+        assert!(detect_chrome_handoff(Some(&nova), Some(&wechat), 7777).is_some());
+        // Unrelated background app unchanged: no handoff.
+        assert!(detect_chrome_handoff(Some(&wechat), Some(&wechat), 7777).is_none());
+    }
+
+    #[test]
+    fn headed_chrome_user_yield_and_escape_stop_never_affect_headless() {
+        // Headless Chrome is NEVER affected by human physical mouse/keyboard or Esc!
+        assert!(check_headed_user_yield(true, true, "browser_act", true, true).is_none());
+        // Read-only headed queries (browser_view/browser_debug/tabs list) are unaffected.
+        assert!(check_headed_user_yield(false, false, "browser_view", true, true).is_none());
+        // Headed mutating with no user input proceeds normally.
+        assert!(check_headed_user_yield(false, true, "browser_act", false, false).is_none());
+
+        // Headed mutating yields immediately on physical human input.
+        let yielded = check_headed_user_yield(false, true, "browser_act", false, true).expect("must yield");
+        assert_eq!(yielded["ok"], false);
+        assert_eq!(yielded["status"], "user_intervened");
+        assert_eq!(yielded["userIntervened"], true);
+        assert_eq!(yielded["delta"]["userIntervened"], true);
+
+        // Headed mutating yields with escaped=true on Esc emergency stop.
+        let escaped = check_headed_user_yield(false, true, "browser_act", true, false).expect("must stop on Esc");
+        assert_eq!(escaped["status"], "user_intervened");
+        assert_eq!(escaped["escaped"], true);
+        assert_eq!(escaped["delta"]["escaped"], true);
+
+        #[cfg(windows)]
+        {
+            let now = crate::threads::now_ms();
+            crate::agent_glow::set_esc_at_for_test(now);
+            assert!(crate::jianlai::escape_requested(5000));
+            crate::agent_glow::set_esc_at_for_test(now - 10_000);
+            assert!(!crate::jianlai::escape_requested(5000));
+            crate::agent_glow::set_esc_at_for_test(0);
+        }
     }
 }

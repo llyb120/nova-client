@@ -65,6 +65,11 @@ pub(crate) fn set_last_physical_user_ms_for_test(ms: i64) {
     LAST_PHYSICAL_USER_MS.store(ms, Ordering::Release);
 }
 
+#[cfg(test)]
+pub(crate) fn set_esc_at_for_test(ms: i64) {
+    ESC_AT.store(ms, Ordering::Release);
+}
+
 fn is_physical_key_event(wparam: u32, flags: u32) -> bool {
     matches!(wparam, WM_KEYDOWN | WM_SYSKEYDOWN)
         && (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) == 0

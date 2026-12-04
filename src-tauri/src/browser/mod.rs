@@ -81,6 +81,11 @@ pub(crate) async fn execute_tool_cancellable(
 /// 合并升级检测与状态采集为单次每客户端 RPC，避免重复 3x `status` 往返。
 pub(crate) async fn extension_status_summary(app: &AppHandle) -> Value {
     let _ = ext_ws::ensure_listening(app).await;
+    collect_extension_status_summary(app).await
+}
+
+/// 在 WS 已监听时采集完整扩展状态并广播 `browser:ext-status`（避免与 `ensure_listening` 形成异步递归周期）。
+pub(crate) async fn collect_extension_status_summary(app: &AppHandle) -> Value {
     let (upgraded, raw_statuses) = ext_ws::upgrade_and_collect_statuses(app).await;
     let bundled_version = ext_ws::bundled_version();
     let connected = ext_ws::is_connected(app);
@@ -108,7 +113,7 @@ pub(crate) async fn extension_status_summary(app: &AppHandle) -> Value {
     let outdated = connected
         && (ext_ws::version_is_older(installed_version.as_deref(), bundled_version.as_deref())
             || extensions.iter().any(|e| e["outdated"] == true));
-    json!({
+    let summary = json!({
         "connected": connected,
         "incognitoAllowed": incognito_allowed,
         "version": installed_version,
@@ -119,7 +124,9 @@ pub(crate) async fn extension_status_summary(app: &AppHandle) -> Value {
         "extensions": extensions,
         "headlessPreferred": ext_ws::prefers_headless(app),
         "extensionId": ext_ws::EXTENSION_ID,
-    })
+    });
+    ext_ws::emit_rich_status(app, &summary);
+    summary
 }
 
 /// Detect Chrome binary, extension WebSocket connection, version & incognito permission,

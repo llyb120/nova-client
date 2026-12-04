@@ -60,6 +60,7 @@ try {
     foreach ($filter in @(
         'browser::',
         'jianlai',
+        'agent_glow',
         'jianpu',
         'lyra::',
         'automation_mcp',

@@ -52,6 +52,17 @@ test('five compact desktop tools cover windows, view, act, recall, and experienc
   assert.equal(valid('jianlai_act', { actions: [{ action: 'click', id: 1, mode: 'bogus' }] }), false);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'press', key: 'Enter' }] }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'drag', id: 1, toId: 2 }] }), true);
+  assert.equal(
+    valid('jianlai_experience', {
+      action: 'replay',
+      scope: 'Editor',
+      task: 'Export',
+      routeId: 'r1',
+      params: { file: 'out.csv' },
+      allowConfirmed: true,
+    }),
+    true,
+  );
 });
 
 test('jianlai_view unifies full screenshot, zoom, and screenshot=false UIA control queries', () => {

@@ -2616,6 +2616,8 @@ export async function sendPromptTo(threadId: string, text: string, images: Promp
 
 export interface ChromeExtLiveStatus {
   connected: boolean;
+  browser?: string | null;
+  browsers?: string[];
   incognitoAllowed?: boolean | null;
   installedVersion?: string | null;
   bundledVersion?: string | null;

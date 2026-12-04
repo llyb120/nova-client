@@ -54,7 +54,6 @@ pub struct RecipeStep {
     pub confirm: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepObservation {
@@ -70,7 +69,6 @@ pub struct StepObservation {
     pub error: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum RecipeRunOutcome {
@@ -656,7 +654,6 @@ fn write_entries_atomic(dir: &Path, entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 fn substitute_template(input: &str, params: &HashMap<String, String>) -> Result<String> {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -677,7 +674,6 @@ fn substitute_template(input: &str, params: &HashMap<String, String>) -> Result<
     Ok(out)
 }
 
-#[allow(dead_code)]
 fn substitute_json_value(value: &Value, params: &HashMap<String, String>) -> Result<Value> {
     match value {
         Value::String(s) => Ok(Value::String(substitute_template(s, params)?)),
@@ -699,7 +695,6 @@ fn substitute_json_value(value: &Value, params: &HashMap<String, String>) -> Res
 }
 
 /// 展开跨应用配方中的 `{{param}}` 占位符；存在未提供参数时立即报错，避免误输占位符文本。
-#[allow(dead_code)]
 pub(crate) fn resolve_recipe_params(
     steps: &[RecipeStep],
     params: &HashMap<String, String>,
@@ -735,7 +730,6 @@ pub(crate) fn resolve_recipe_params(
 }
 
 /// 校验单步执行后的确定性断言。
-#[allow(dead_code)]
 pub(crate) fn check_step_expect(expect: &StepExpect, obs: &StepObservation) -> Result<()> {
     if let Some(needle) = &expect.url_contains {
         let actual = obs.url.as_deref().unwrap_or_default();
@@ -758,7 +752,64 @@ pub(crate) fn check_step_expect(expect: &StepExpect, obs: &StepObservation) -> R
     Ok(())
 }
 
-/// 0-LLM-Turn 确定性配方回放引擎：
+/// 按 `route_id` 读取已保存的可执行跨应用配方步骤。
+pub(crate) fn load_recipe(dir: &Path, route_id: &str) -> Result<Vec<RecipeStep>> {
+    let (_lock, entries) = read_entries(dir)?;
+    let entry = entries
+        .iter()
+        .find(|e| e.id == route_id)
+        .ok_or_else(|| format!("找不到经验路径：{route_id}"))?;
+    if entry.disabled {
+        return Err(format!("经验路径 {route_id} 已失效禁用，不能直接回放"));
+    }
+    if entry.program.is_empty() {
+        return Err(format!("经验路径 {route_id} 不含可执行结构化配方（program 为空）"));
+    }
+    Ok(entry.program.clone())
+}
+
+fn evaluate_step_result(
+    idx: usize,
+    step: &RecipeStep,
+    res: std::result::Result<StepObservation, String>,
+) -> std::result::Result<StepObservation, RecipeRunOutcome> {
+    let obs = match res {
+        Ok(obs) if obs.ok => obs,
+        Ok(obs) => {
+            let reason = obs.error.clone().unwrap_or_else(|| "步骤执行返回 ok=false".into());
+            return Err(RecipeRunOutcome::NeedsRepair {
+                failed_step_index: idx,
+                step: step.clone(),
+                reason,
+                completed_steps: idx,
+                latest_observation: Some(obs),
+            });
+        }
+        Err(reason) => {
+            return Err(RecipeRunOutcome::NeedsRepair {
+                failed_step_index: idx,
+                step: step.clone(),
+                reason,
+                completed_steps: idx,
+                latest_observation: None,
+            });
+        }
+    };
+    if let Some(expect) = &step.expect {
+        if let Err(reason) = check_step_expect(expect, &obs) {
+            return Err(RecipeRunOutcome::NeedsRepair {
+                failed_step_index: idx,
+                step: step.clone(),
+                reason,
+                completed_steps: idx,
+                latest_observation: Some(obs),
+            });
+        }
+    }
+    Ok(obs)
+}
+
+/// 0-LLM-Turn 确定性配方回放引擎（同步回调版）：
 /// 按序执行参数化步骤并校验每步断言；遇到 `confirm=true` 未放行则暂停，遇到失败/断言不符则返回
 /// `NeedsRepair` 仅把失败步骤交回 LLM 做局部单步自愈。
 #[allow(dead_code)]
@@ -783,40 +834,46 @@ where
                 step: step.clone(),
             });
         }
-        let obs = match runner(idx, step) {
-            Ok(obs) if obs.ok => obs,
-            Ok(obs) => {
-                let reason = obs.error.clone().unwrap_or_else(|| "步骤执行返回 ok=false".into());
-                return Ok(RecipeRunOutcome::NeedsRepair {
-                    failed_step_index: idx,
-                    step: step.clone(),
-                    reason,
-                    completed_steps: idx,
-                    latest_observation: Some(obs),
-                });
-            }
-            Err(reason) => {
-                return Ok(RecipeRunOutcome::NeedsRepair {
-                    failed_step_index: idx,
-                    step: step.clone(),
-                    reason,
-                    completed_steps: idx,
-                    latest_observation: None,
-                });
-            }
-        };
-        if let Some(expect) = &step.expect {
-            if let Err(reason) = check_step_expect(expect, &obs) {
-                return Ok(RecipeRunOutcome::NeedsRepair {
-                    failed_step_index: idx,
-                    step: step.clone(),
-                    reason,
-                    completed_steps: idx,
-                    latest_observation: Some(obs),
-                });
-            }
+        match evaluate_step_result(idx, step, runner(idx, step)) {
+            Ok(obs) => last_obs = obs,
+            Err(outcome) => return Ok(outcome),
         }
-        last_obs = obs;
+    }
+    Ok(RecipeRunOutcome::Completed {
+        executed_steps: resolved.len(),
+        final_observation: last_obs,
+    })
+}
+
+/// 0-LLM-Turn 确定性配方回放引擎（异步跨层版）：
+/// 供 `lyra/tools.rs` 串接 `browser::execute_tool_cancellable` 与 `jianlai::execute_cancellable` 端到端回放。
+pub(crate) async fn execute_recipe_async<F, Fut>(
+    steps: &[RecipeStep],
+    params: &HashMap<String, String>,
+    allow_confirmed: bool,
+    mut runner: F,
+) -> Result<RecipeRunOutcome>
+where
+    F: FnMut(usize, RecipeStep) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<StepObservation, String>>,
+{
+    if steps.is_empty() {
+        return Err("配方为空，无法回放".into());
+    }
+    let resolved = resolve_recipe_params(steps, params)?;
+    let mut last_obs = StepObservation { ok: true, ..StepObservation::default() };
+    for (idx, step) in resolved.iter().enumerate() {
+        if step.confirm && !allow_confirmed {
+            return Ok(RecipeRunOutcome::NeedsConfirmation {
+                step_index: idx,
+                step: step.clone(),
+            });
+        }
+        let step_res = runner(idx, step.clone()).await;
+        match evaluate_step_result(idx, step, step_res) {
+            Ok(obs) => last_obs = obs,
+            Err(outcome) => return Ok(outcome),
+        }
     }
     Ok(RecipeRunOutcome::Completed {
         executed_steps: resolved.len(),
@@ -825,7 +882,6 @@ where
 }
 
 /// 单步自愈成功后回写结构化配方并重置失败计数/降权状态。
-#[allow(dead_code)]
 pub(crate) fn patch_recipe_step(
     dir: &Path,
     route_id: &str,

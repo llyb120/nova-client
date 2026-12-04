@@ -248,9 +248,10 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     setChromeDep((prev) => prev ? {
       ...prev,
       connected: live.connected,
-      incognitoAllowed: live.incognitoAllowed ?? prev.incognitoAllowed,
-      installedVersion: live.installedVersion ?? prev.installedVersion,
-      outdated: live.outdated ?? prev.outdated,
+      incognitoAllowed: live.connected ? (live.incognitoAllowed ?? prev.incognitoAllowed) : null,
+      installedVersion: live.connected ? (live.installedVersion ?? prev.installedVersion) : null,
+      bundledVersion: live.bundledVersion ?? prev.bundledVersion,
+      outdated: live.connected ? (live.outdated ?? prev.outdated) : false,
     } : prev);
   });
   const modelsLocked = () => !!state.settings?.simpleMode;

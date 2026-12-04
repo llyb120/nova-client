@@ -848,7 +848,6 @@ pub(super) fn wake_electron_accessibility(hwnd_u32: u32) {
 }
 
 /// Lightweight foreground window summary (`hwnd`/`pid`/`class`/`app`/`exe`/`title`) for Chrome↔Jianlai handoff.
-#[allow(dead_code)]
 pub(super) fn foreground_window_summary() -> Option<Value> {
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_null() {

@@ -62,6 +62,17 @@ test('browser_act and browser_view reject invalid arguments cleanly', () => {
       `feedback outcome ${outcome} must validate`,
     );
   }
+  assert.equal(
+    validates('browser_experience', {
+      action: 'replay',
+      scope: 'https://a.com',
+      task: 'export',
+      routeId: 'r1',
+      params: { keyword: 'Q4' },
+      allowConfirmed: false,
+    }),
+    true,
+  );
 });
 
 test('bundled schemas use only runtime automation_schema supported keywords', () => {

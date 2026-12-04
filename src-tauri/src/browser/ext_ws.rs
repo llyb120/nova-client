@@ -114,15 +114,19 @@ impl ExtBridge {
         let browsers: Vec<String> = self.live_clients().into_iter().map(|(_, b)| b.to_string()).collect();
         let connected = !browsers.is_empty();
         let primary = self.primary_client().map(|(_, _, b, _)| b);
-        let _ = app.emit(
-            EV_EXT_STATUS,
-            json!({
-                "connected": connected,
-                "browser": primary,
-                "browsers": browsers,
-                "extensionId": EXTENSION_ID,
-            }),
-        );
+        let mut payload = json!({
+            "connected": connected,
+            "browser": primary,
+            "browsers": browsers,
+            "extensionId": EXTENSION_ID,
+            "bundledVersion": bundled_version(),
+        });
+        if !connected {
+            payload["installedVersion"] = Value::Null;
+            payload["incognitoAllowed"] = Value::Null;
+            payload["outdated"] = json!(false);
+        }
+        let _ = app.emit(EV_EXT_STATUS, payload);
     }
 
     fn live_clients(&self) -> Vec<(String, &'static str)> {
@@ -230,7 +234,7 @@ impl ExtBridge {
                 return Err(format!("Chrome 扩展执行 {op} 超时；请先查看页面状态，不要盲目重放"));
             }
             let slice = if cancelled.is_some() {
-                remaining.min(Duration::from_millis(80))
+                remaining.min(Duration::from_millis(15))
             } else {
                 remaining
             };
@@ -324,6 +328,23 @@ pub(crate) fn primary_browser(app: &AppHandle) -> Option<&'static str> {
 
 pub(crate) fn live_browsers(app: &AppHandle) -> Vec<String> {
     bridge(app).live_clients().into_iter().map(|(_, b)| b.to_string()).collect()
+}
+
+/// Broadcast a rich `browser:ext-status` payload (including version/incognito/outdated) to the frontend.
+pub(crate) fn emit_rich_status(app: &AppHandle, summary: &Value) {
+    let browsers = live_browsers(app);
+    let primary = primary_browser(app);
+    let payload = json!({
+        "connected": summary["connected"].as_bool().unwrap_or(!browsers.is_empty()),
+        "browser": primary,
+        "browsers": browsers,
+        "incognitoAllowed": summary.get("incognitoAllowed").cloned().unwrap_or(Value::Null),
+        "installedVersion": summary.get("installedVersion").cloned().unwrap_or(Value::Null),
+        "bundledVersion": summary.get("bundledVersion").cloned().unwrap_or_else(|| json!(bundled_version())),
+        "outdated": summary["outdated"].as_bool().unwrap_or(false),
+        "extensionId": EXTENSION_ID,
+    });
+    let _ = app.emit(EV_EXT_STATUS, payload);
 }
 
 pub(crate) async fn request(app: &AppHandle, op: &str, args: Value) -> Result<Value, String> {
@@ -641,6 +662,13 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
     );
     state.connect_notify.notify_waiters();
     state.emit_status_change();
+    if let Some(app_handle) = state.app.get().cloned() {
+        // Async rich follow-up: query extension version/incognito permission and push full status to UI.
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = crate::browser::collect_extension_status_summary(&app_handle).await;
+        });
+    }
 
     let writer = tauri::async_runtime::spawn(async move {
         while let Some(msg) = rx.recv().await {

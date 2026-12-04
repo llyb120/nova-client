@@ -250,8 +250,9 @@ pub(crate) fn arguments(name: &str, args: &Value) -> Result<Value, String> {
             match action.as_str() {
                 "search" => {
                     for forbidden in [
-                        "conditions", "steps", "checks", "pitfalls", "alternatives",
-                        "evidence", "redacted", "id", "outcome", "reason", "recordingId",
+                        "conditions", "steps", "checks", "pitfalls", "alternatives", "program",
+                        "params", "allowConfirmed", "evidence", "redacted", "id", "outcome",
+                        "reason", "recordingId",
                     ] {
                         if exp_map.contains_key(forbidden) {
                             return Err(format!("参数.action=search 不接受字段 {forbidden}"));
@@ -262,6 +263,21 @@ pub(crate) fn arguments(name: &str, args: &Value) -> Result<Value, String> {
                     }
                     a = json!({"experience": experience});
                     "experience_search"
+                }
+                "replay" => {
+                    if !exp_map.contains_key("id") {
+                        return Err("参数.action=replay 缺少 routeId".into());
+                    }
+                    for forbidden in [
+                        "conditions", "steps", "checks", "pitfalls", "alternatives", "program",
+                        "evidence", "redacted", "outcome", "reason", "recordingId",
+                    ] {
+                        if exp_map.contains_key(forbidden) {
+                            return Err(format!("参数.action=replay 不接受字段 {forbidden}"));
+                        }
+                    }
+                    a = json!({"experience": experience});
+                    "experience_replay"
                 }
                 "save" => {
                     for req in ["conditions", "steps", "checks", "evidence"] {

@@ -117,8 +117,21 @@ pub fn user_intervened_recently(window_ms: u64) -> bool {
     }
 }
 
+/// Wave A2 跨模块导出：最近 `window_ms` 毫秒内是否检测到用户按物理 `Esc` 急停。
+pub fn escape_requested(window_ms: u64) -> bool {
+    #[cfg(windows)]
+    {
+        let now = crate::threads::now_ms();
+        crate::agent_glow::escaped_since(now.saturating_sub(window_ms as i64))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window_ms;
+        false
+    }
+}
+
 /// Wave A3 跨模块导出：当前前台窗口轻量摘要（`hwnd`/`pid`/`class`/`app`/`title`），供 Chrome↔剑来自动 `handoff`。
-#[allow(dead_code)]
 pub fn foreground_window_summary() -> Option<Value> {
     #[cfg(windows)]
     {

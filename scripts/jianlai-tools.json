@@ -333,13 +333,13 @@
   },
   {
     "name": "jianlai_experience",
-    "description": "桌面应用操作经验记忆：action=search 按应用名(scope)与通用目标(task，传 * 浏览全部)检索已验证路径；action=save 在最新观察确认任务成功（或整理剑谱传 recordingId）时保存脱敏路径（redacted=true）；action=feedback 汇报既有 routeId 的复用成败。",
+    "description": "桌面应用操作经验记忆：action=search 按应用名(scope)与通用目标(task，传 * 浏览全部)检索已验证路径；action=save 在最新观察确认任务成功（或整理剑谱传 recordingId）时保存脱敏路径（redacted=true，可附带结构化 program 配方）；action=feedback 汇报既有 routeId 的复用成败；action=replay 按 routeId 与 params 0-LLM-Turn 确定性回放已保存跨应用配方。",
     "parameters": {
       "type": "object",
       "properties": {
         "action": {
           "type": "string",
-          "enum": ["search", "save", "feedback"],
+          "enum": ["search", "save", "feedback", "replay"],
           "description": "经验操作类型"
         },
         "scope": {
@@ -409,6 +409,21 @@
             "required": ["at", "actions"],
             "additionalProperties": false
           }
+        },
+        "program": {
+          "type": "array",
+          "maxItems": 24,
+          "items": { "type": "object", "additionalProperties": true },
+          "description": "可选：结构化跨应用参数化配方步骤（RecipeStep 列表，用于 0-LLM-Turn 确定性回放）"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "仅 action=replay：展开配方中 {{param}} 占位符的键值表"
+        },
+        "allowConfirmed": {
+          "type": "boolean",
+          "description": "仅 action=replay：是否已获人工确认放行 confirm=true 的高风险步骤（默认 false）"
         },
         "evidence": {
           "type": "string",

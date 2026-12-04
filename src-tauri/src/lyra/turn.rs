@@ -421,7 +421,10 @@ pub(crate) fn requires_screen_lock(name: &str, args: &Value) -> bool {
         return false;
     }
     match name {
-        "browser_debug" | "browser_experience" | "jianlai_experience" | "jianlai_recall" => false,
+        "browser_debug" | "jianlai_recall" => false,
+        "browser_experience" | "jianlai_experience" => {
+            args.get("action").and_then(Value::as_str) == Some("replay")
+        }
         "browser_eval" => args.get("view") == Some(&json!(true)),
         "browser_view" => args.get("screenshot") != Some(&json!(false)),
         "browser_tabs" => !(args.get("action").and_then(Value::as_str) == Some("list")
@@ -465,6 +468,11 @@ pub(crate) fn is_speculative_readonly(name: &str, args: &Value) -> bool {
 /// 结合会话是否处于无头浏览器模式判断是否需要获取物理桌面锁；无头多标签走引擎内 `(mode, tab)` 细粒度锁，不抢物理桌面锁。
 /// 有头模式下 `browser_eval` 与 `browser/engine.rs` 一致需要物理桌面锁，防止与 `jianlai_*` 撞车。
 pub(crate) fn requires_physical_desktop_lock(name: &str, args: &Value, owner: &str) -> bool {
+    if matches!(name, "browser_experience" | "jianlai_experience")
+        && args.get("action").and_then(Value::as_str) == Some("replay")
+    {
+        return true;
+    }
     if crate::browser::tools::is_tool(name) {
         if crate::browser::is_headless_for(owner) {
             return false;
