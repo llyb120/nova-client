@@ -104,11 +104,20 @@ pub(crate) fn changed_tiles(a: &RgbaImage, b: &RgbaImage, exclude: Option<PixelR
     Some(tiles)
 }
 
-/// 快速 JPEG q85 编码（桌面截图发送给模型用：直接读取 RGBA 视图编码，避免额外拷贝通道缓冲）。
+/// 快速 JPEG q85 编码（使用非泛型 `DynamicImage::into_rgb8` + `JpegEncoder::encode(..., Rgb8)` 直达
+/// `image` crate 预编译优化实现，避免 dev 模式下泛型 `encode_image` 220–300ms 退化）。
 pub(crate) fn encode_jpeg(image: &RgbaImage) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::with_capacity((image.width() as usize * image.height() as usize) / 8);
+    let rgb = xcap::image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
+    let mut bytes = Vec::with_capacity((rgb.width() as usize * rgb.height() as usize) / 8);
     let mut encoder = xcap::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85);
-    encoder.encode_image(image).map_err(|e| e.to_string())?;
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            xcap::image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| e.to_string())?;
     Ok(bytes)
 }
 
@@ -165,7 +174,9 @@ fn deliver_frame_inner(entry: &mut serde_json::Value, prior: Option<&Delivered>,
 pub(crate) fn patch_changed(before: &RgbaImage, after: &RgbaImage) -> bool {
     if before.width() == 0 || before.height() == 0 || after.width() == 0 || after.height() == 0 { return true; }
     let after = if before.dimensions() == after.dimensions() { after.clone() } else {
-        xcap::image::imageops::resize(after, before.width(), before.height(), xcap::image::imageops::FilterType::Triangle)
+        xcap::image::DynamicImage::ImageRgba8(after.clone())
+            .resize_exact(before.width(), before.height(), xcap::image::imageops::FilterType::Triangle)
+            .into_rgba8()
     };
     VisualGuard::new(before).changed_near(&after, before.width() as f64 / 2., before.height() as f64 / 2.)
 }
@@ -262,5 +273,37 @@ mod tests {
         let b=RgbaImage::from_pixel(96,96,Rgba([15,15,15,255]));
         assert!(!patch_changed(&a,&b));
         assert!(patch_changed(&a,&RgbaImage::from_pixel(48,48,Rgba([255,255,255,255]))));
+    }
+
+    #[test]
+    fn non_generic_jpeg_encode_roundtrips_and_invalidates_on_som_sig() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let img = RgbaImage::from_fn(128, 96, |x, y| {
+            Rgba([(x * 2) as u8, (y * 2) as u8, ((x + y) % 255) as u8, 255])
+        });
+        let encoded = encode_jpeg(&img).unwrap();
+        assert_eq!(xcap::image::guess_format(&encoded).unwrap(), xcap::image::ImageFormat::Jpeg);
+        let decoded = xcap::image::load_from_memory(&encoded).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (128, 96));
+
+        let mut e1 = json!({"imageId":"m-0","snapshotId":"s1"});
+        let d1 = deliver_frame_jpeg_with_sig(
+            &mut e1, None, Some("m:0".into()), img.clone(), None, dir.path().join("s1"), Some(11),
+        ).unwrap().unwrap();
+        assert!(e1["path"].as_str().unwrap().ends_with(".jpg"));
+        assert!(e1["unchanged"].is_null());
+
+        let mut e2 = json!({"imageId":"m-0","snapshotId":"s2"});
+        let _ = deliver_frame_jpeg_with_sig(
+            &mut e2, Some(&d1), Some("m:0".into()), img.clone(), None, dir.path().join("s2"), Some(11),
+        ).unwrap();
+        assert_eq!(e2["unchanged"], true);
+
+        let mut e3 = json!({"imageId":"m-0","snapshotId":"s3"});
+        let _ = deliver_frame_jpeg_with_sig(
+            &mut e3, Some(&d1), Some("m:0".into()), img, None, dir.path().join("s3"), Some(22),
+        ).unwrap();
+        assert!(e3["unchanged"].is_null(), "changed SoM signature must invalidate unchanged cache");
     }
 }

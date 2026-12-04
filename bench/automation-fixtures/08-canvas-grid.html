@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>08 Canvas Grid</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    canvas { border: 1px solid #333; cursor: pointer; display: block; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <h1>08. Canvas Grid (Coordinate Hit + Ctrl+C TSV)</h1>
+  <canvas id="grid" width="480" height="200" tabindex="0"></canvas>
+  <pre id="canvas-state" data-testid="canvas-state">none</pre>
+  <script>
+    const canvas = document.getElementById('grid');
+    const ctx = canvas.getContext('2d');
+    const rows = [
+      ['Metric', 'Q1', 'Q2', 'Q3'],
+      ['Revenue', '120', '145', '180'],
+      ['Margin', '34%', '37%', '41%'],
+      ['Users', '8400', '9600', '11200'],
+    ];
+    const colW = 120, rowH = 50;
+    let selected = null;
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.font = '14px system-ui, sans-serif';
+      for (let r = 0; r < rows.length; r++) {
+        for (let c = 0; c < rows[r].length; c++) {
+          ctx.fillStyle = selected && selected.r === r && selected.c === c ? '#dbeafe' : (r === 0 ? '#f3f4f6' : '#ffffff');
+          ctx.fillRect(c * colW, r * rowH, colW, rowH);
+          ctx.strokeStyle = '#9ca3af';
+          ctx.strokeRect(c * colW, r * rowH, colW, rowH);
+          ctx.fillStyle = '#111827';
+          ctx.fillText(rows[r][c], c * colW + 12, r * rowH + 30);
+        }
+      }
+    }
+    canvas.addEventListener('click', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const c = Math.floor((e.clientX - rect.left) / colW);
+      const r = Math.floor((e.clientY - rect.top) / rowH);
+      if (r >= 0 && r < rows.length && c >= 0 && c < rows[0].length) {
+        selected = { r, c, value: rows[r][c] };
+        document.getElementById('canvas-state').textContent = JSON.stringify(selected);
+        draw();
+      }
+    });
+    canvas.addEventListener('copy', (e) => {
+      e.preventDefault();
+      const tsv = rows.map(r => r.join('\t')).join('\n');
+      e.clipboardData?.setData('text/plain', tsv);
+    });
+    draw();
+  </script>
+</body>
+</html>

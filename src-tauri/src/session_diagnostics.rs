@@ -1,7 +1,7 @@
 //! Local-only diagnostics; never feed these records back to the model or frontend events.
 use crate::{lyra::config::ResolvedModel, threads::Thread, AppState};
 use serde_json::{json, Value};
-use std::{fs, io::{Cursor, Read, Write}, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
+use std::{fs, io::{Cursor, Read, Write}, path::{Path, PathBuf}, sync::{mpsc, Mutex, OnceLock}};
 
 tokio::task_local! {
     pub(crate) static SESSION: Option<(PathBuf, String)>;
@@ -71,32 +71,157 @@ pub(crate) fn record(model: &ResolvedModel, key: &str, kind: &str, mut data: Val
     });
 }
 
-/// Record lightweight structured tool/runtime telemetry to `<sessionId>.metrics.jsonl`.
-pub(crate) fn record_metric(kind: &str, mut data: Value) {
+/// Max size (4 MiB) and max lines (2000) before rolling a `.metrics.jsonl` file.
+const METRICS_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const METRICS_MAX_LINES: usize = 2000;
+const METRICS_CHANNEL_BOUND: usize = 512;
+
+enum MetricMsg {
+    Write { root: PathBuf, session_id: String, line: String },
+    Flush(mpsc::SyncSender<()>),
+}
+
+fn metric_sender() -> &'static mpsc::SyncSender<MetricMsg> {
+    static TX: OnceLock<mpsc::SyncSender<MetricMsg>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<MetricMsg>(METRICS_CHANNEL_BOUND);
+        let _ = std::thread::Builder::new()
+            .name("nova-metrics-writer".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        MetricMsg::Write { root, session_id, line } => {
+                            if let Err(error) = append_metric_rotated(
+                                &root,
+                                &session_id,
+                                &line,
+                                METRICS_MAX_BYTES,
+                                METRICS_MAX_LINES,
+                            ) {
+                                eprintln!("[diagnostics] 无法保存会话指标日志：{error}");
+                            }
+                        }
+                        MetricMsg::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn append_metric_rotated(
+    root: &Path,
+    session_id: &str,
+    line: &str,
+    max_bytes: u64,
+    max_lines: usize,
+) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    let path = root.join(format!("{session_id}.metrics.jsonl"));
+    let needs_rotate = match fs::metadata(&path) {
+        Ok(meta) if meta.len() >= max_bytes => true,
+        Ok(meta) if meta.len() > 0 => {
+            if let Ok(existing) = fs::read_to_string(&path) {
+                existing.lines().count() >= max_lines
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if needs_rotate {
+        if let Ok(existing) = fs::read_to_string(&path) {
+            let lines: Vec<&str> = existing.lines().collect();
+            let keep = (max_lines / 2).max(1);
+            let start = lines.len().saturating_sub(keep);
+            let mut trimmed = String::new();
+            for l in &lines[start..] {
+                if (trimmed.len() + l.len() + 1) as u64 > max_bytes.saturating_sub(line.len() as u64 + 64) {
+                    continue;
+                }
+                trimmed.push_str(l);
+                trimmed.push('\n');
+            }
+            trimmed.push_str(line);
+            trimmed.push('\n');
+            let tmp = root.join(format!("{session_id}.metrics.jsonl.tmp"));
+            {
+                let mut options = fs::OpenOptions::new();
+                options.create(true).write(true).truncate(true);
+                #[cfg(unix)]
+                { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+                let mut f = options.open(&tmp)?;
+                f.write_all(trimmed.as_bytes())?;
+            }
+            let _ = fs::rename(&tmp, &path).or_else(|_| {
+                let res = fs::write(&path, trimmed.as_bytes());
+                let _ = fs::remove_file(&tmp);
+                res
+            });
+            return Ok(());
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let mut file = options.open(&path)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Wait briefly for queued background metrics to flush to disk (used before diagnostics export / turn end).
+pub(crate) fn flush_metrics() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    if metric_sender().try_send(MetricMsg::Flush(tx)).is_ok() {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
+}
+
+/// Record lightweight structured tool/runtime telemetry asynchronously to an explicit session metrics file.
+pub(crate) fn record_metric_to(root: &Path, session_id: &str, kind: &str, mut data: Value) {
+    if !crate::valid_lyra_session_id(session_id) {
+        return;
+    }
+    redact(&mut data, &[]);
+    let entry = json!({
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "sessionId": session_id,
+        "kind": kind,
+        "data": data,
+    });
+    let _ = metric_sender().try_send(MetricMsg::Write {
+        root: root.to_path_buf(),
+        session_id: session_id.to_string(),
+        line: entry.to_string(),
+    });
+}
+
+/// Record lightweight structured tool/runtime telemetry asynchronously to `<sessionId>.metrics.jsonl`.
+/// Uses a bounded background channel + 4MiB/2000-line rolling rotation so Tokio workers never stall on disk I/O.
+pub(crate) fn record_metric(kind: &str, data: Value) {
     let _ = SESSION.try_with(|scope| {
         let Some((root, session_id)) = scope else { return };
-        if !crate::valid_lyra_session_id(session_id) { return; }
-        redact(&mut data, &[]);
-        let entry = json!({
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-            "sessionId": session_id,
-            "kind": kind,
-            "data": data,
-        });
-        static METRIC_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = METRIC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let result = (|| -> std::io::Result<()> {
-            fs::create_dir_all(root)?;
-            let mut options = fs::OpenOptions::new();
-            options.create(true).append(true);
-            #[cfg(unix)]
-            { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-            let mut file = options.open(root.join(format!("{session_id}.metrics.jsonl")))?;
-            file.write_all(format!("{entry}\n").as_bytes())?;
-            Ok(())
-        })();
-        if let Err(error) = result { eprintln!("[diagnostics] 无法保存会话指标日志：{error}"); }
+        record_metric_to(root, session_id, kind, data);
     });
+}
+
+/// Read recent parsed metric entries for a session (used by offline failure-pattern distillation).
+pub(crate) fn read_session_metrics(root: &Path, session_id: &str) -> Vec<Value> {
+    if !crate::valid_lyra_session_id(session_id) {
+        return Vec::new();
+    }
+    flush_metrics();
+    let path = root.join(format!("{session_id}.metrics.jsonl"));
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
 }
 
 #[tauri::command]
@@ -111,6 +236,7 @@ pub(crate) async fn export_thread_diagnostics(
     let config_dir = state.config_dir.clone();
     let root = config_dir.join("alkaid").join("sessions");
     let version = app.package_info().version.to_string();
+    flush_metrics();
     tauri::async_runtime::spawn_blocking(move || {
         let secrets = crate::lyra::config::Roots::borrowed(config_dir).load_config(None).ok()
             .and_then(|config| crate::lyra::mcp::config_from_root(&config).ok())
@@ -269,5 +395,29 @@ mod tests {
         let text = redact_text("429 token=abc&retry=60 Authorization: Bearer private-token password: hidden", &[]);
         assert!(!text.contains("abc") && !text.contains("private-token") && !text.contains("hidden"));
         assert!(text.contains("429") && text.contains("retry=60"));
+    }
+
+    #[tokio::test]
+    async fn metrics_writer_is_async_redacted_and_rolls_over_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        SESSION.scope(Some((dir.path().to_owned(), "lyra-rot-test".into())), async {
+            record_metric("tool_call", json!({"tool": "browser_act", "token": "super-secret-123", "durationMs": 42}));
+            record_metric("cache_shape", json!({"cacheHitRate": 0.88}));
+        }).await;
+        let entries = read_session_metrics(dir.path(), "lyra-rot-test");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["kind"], "tool_call");
+        assert_eq!(entries[0]["data"]["token"], "[REDACTED]");
+        assert_eq!(entries[1]["kind"], "cache_shape");
+
+        // Test rolling rotation directly with small limits (max 4 lines, max 1024 bytes).
+        for i in 0..10 {
+            let line = json!({"seq": i, "pad": "x".repeat(40)}).to_string();
+            append_metric_rotated(dir.path(), "lyra-small-rot", &line, 1024, 4).unwrap();
+        }
+        let raw = fs::read_to_string(dir.path().join("lyra-small-rot.metrics.jsonl")).unwrap();
+        let kept: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(kept.len() <= 4, "rolling rotation must bound line count: got {}", kept.len());
+        assert_eq!(kept.last().unwrap()["seq"], 9, "newest metric entry must be preserved");
     }
 }

@@ -145,7 +145,7 @@ fn worker(rx: mpsc::Receiver<Msg>, dir: PathBuf, started: Instant) -> Vec<Ev> {
     let mut shots = 0usize;
     let mut typing = false;
     let mut sensor = platform::Sensor::new();
-    let stop_soon = || { std::thread::spawn(|| if recording() { toggle_notify() }); };
+    let mut stop_requested = false;
     loop {
         // 停顿 400ms 时读一次焦点输入框：回车发送会清空输入框，只在段落结束时读可能已读不到。
         let msg = if typing { rx.recv_timeout(Duration::from_millis(400)) } else { rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) };
@@ -174,8 +174,21 @@ fn worker(rx: mpsc::Receiver<Msg>, dir: PathBuf, started: Instant) -> Vec<Ev> {
             Raw::Wheel { delta, horizontal } => Ev::Wheel { at, delta, horizontal, ctx: sensor.foreground() },
             Raw::Key { name, text, ctrl, alt, shift, win } => Ev::Key { at, name, text, mods: [ctrl, alt, shift, win], ctx: sensor.foreground() },
         });
-        if events.len() >= MAX_STEPS * 3 || shots >= MAX_STEPS || started.elapsed() >= MAX_TIME { stop_soon(); }
+        if !stop_requested
+            && (events.len() >= MAX_STEPS * 3 || shots >= MAX_STEPS || started.elapsed() >= MAX_TIME)
+        {
+            stop_requested = true;
+            std::thread::spawn(|| if recording() { toggle_notify() });
+        }
     }
+}
+
+/// 识别 Chromium 系浏览器（Chrome / Edge / Brave / Arc / Chromium），供地址栏 URL 提取使用。
+pub(crate) fn is_chromium_browser_app(app: &str) -> bool {
+    let lower = app.to_ascii_lowercase();
+    ["chrome", "msedge", "edge", "brave", "arc", "chromium"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 fn summary(rec: &Recording) -> Value {
@@ -213,11 +226,11 @@ pub(crate) fn link_route(id: &str, route: &str) {
 }
 
 const LEARN_RULES: &str = "你在整理一段用户亲手演示的桌面操作（剑谱），目标是把它存进剑来知识图谱，供以后复用。只整理，不要操作桌面，也不要重放。\n\
-下方 JSON 是按时间排列的步骤：click/double_click/right_click/drag 的 x/y 是对应截图（image 字段，文件在下方截图目录里）里的像素，红圈标出了点击位置；scroll 的 key 是方向、amount 是格数；key 是组合键；type 的 text 是按键得到的文字，value 是这段输入结束时读到的输入框内容（更可信；输入法输入只有 value）。截图不随提示词附上：需要确认点的是什么时，用 read 按 image 文件名读取截图目录下的图片，只读需要的几张。\n\
-1. 按 app 拆开（图谱按应用/网站隔离，不能跨应用拼接）；带 url 的步骤是在 Chrome 网页里的操作，按网站 origin 拆开，归为 chrome 经验；每个应用/网站按目标切成一条或多条路径，task 写成通用目标，如“给联系人发送文件”。\n\
-2. 对照截图把坐标写成语义步骤（如 点击「发送」按钮），去掉试错、绕路和撤销的操作；超过 12 步时合并相邻步骤。\n\
-3. 输入内容：必须输入指定内容的（命令、网址、路径、配置值、固定选项文字）在步骤里原样写出，如 输入「git status」并回车；每次会变的（搜索词、人名、日期、正文）只写方法，如 在搜索框输入要找的联系人名称。拿不准按会变处理。\n\
-4. 桌面应用的路径调用 jianlai_experience（action=save），scope 填该应用 app 原值；Chrome 网页里的路径调用 browser_experience（action=save），scope 填网站 origin（如 https://github.com，取自 url），conditions 写起始页面路径，步骤按网页控件写（如 点击 button「提交」），不写坐标。两类工具的参数都直接放顶层；都带 recordingId、task、conditions（入口条件）、steps、checks（演示最后可见的结果）、pitfalls（演示中暴露的坑，可空）、alternatives（可空：截图里看得到但演示没点的其它操作，at=第几步之后的界面，0为入口）、evidence（简述演示终态）、redacted=true；不需要 snapshotId/tab。\n\
+下方 JSON 是按时间排列的步骤：click/double_click/right_click/drag 的 x/y 是对应截图（image 字段，文件在下方截图目录里）里的像素，红圈标出了点击位置，同时可能附带 UIA 语义锚点（controlRole / controlName / automationId）；scroll 的 key 是方向、amount 是格数；key 是组合键；type 的 text 是按键得到的文字，value 是这段输入结束时读到的输入框内容（更可信；输入法输入只有 value）。截图不随提示词附上：当 controlRole/controlName 已明确点的是什么时可免读图，需要确认视觉上下文时再用 read 按 image 文件名读取截图目录下的图片，只读需要的几张。\n\
+1. 按 app 拆开（图谱按应用/网站隔离，不能跨应用拼接）；带 url 的步骤是在浏览器网页里的操作，按网站 origin 拆开，归为 chrome 经验；每个应用/网站按目标切成一条或多条路径，task 写成通用目标，如“给联系人发送文件”。\n\
+2. 优先依据 controlRole/controlName/automationId 与截图把坐标写成语义步骤（如 点击 Button「发送」），去掉试错、绕路和撤销的操作；超过 12 步时合并相邻步骤。\n\
+3. 输入内容：必须输入指定内容的（命令、网址、路径、配置值、固定选项文字）在步骤里原样写出，如 输入「git status」并回车；每次会变的（搜索词、人名、日期、正文）只写方法或参数占位，如 在搜索框输入要找的联系人名称。拿不准按会变处理。\n\
+4. 桌面应用的路径调用 jianlai_experience（action=save），scope 填该应用 app 原值；浏览器网页里的路径调用 browser_experience（action=save），scope 填网站 origin（如 https://github.com，取自 url），conditions 写起始页面路径，步骤按网页控件写（如 点击 button「提交」），不写坐标。两类工具的参数都直接放顶层；都带 recordingId、task、conditions（入口条件）、steps、checks（演示最后可见的结果）、pitfalls（演示中暴露的坑，可空）、alternatives（可空：截图里看得到但演示没点的其它操作，at=第几步之后的界面，0为入口）、evidence（简述演示终态）、redacted=true；不需要 snapshotId/tab。\n\
 5. 保存完用一两句话汇报存了哪几条路径。演示提炼不出可复用路径时直接说明原因，不保存。";
 
 pub(crate) fn learn(app: &AppHandle, id: &str) -> Result<String> {
@@ -425,7 +438,11 @@ mod platform {
 
         fn ctx(&mut self, hwnd: HWND) -> (Ctx, Option<xcap::Window>) {
             let window = xcap::Window::all().ok().and_then(|all| all.into_iter().find(|w| w.id().ok() == Some(hwnd as usize as u32)));
-            let ctx = window.as_ref().map(|w| Ctx { app: w.app_name().unwrap_or_default(), title: w.title().unwrap_or_default(), url: String::new() }).unwrap_or_default();
+            let ctx = window.as_ref().map(|w| Ctx {
+                app: w.app_name().unwrap_or_default(),
+                title: w.title().unwrap_or_default(),
+                ..Ctx::default()
+            }).unwrap_or_default();
             self.cache = Some((hwnd as usize, ctx.clone()));
             (ctx, window)
         }
@@ -438,8 +455,14 @@ mod platform {
         pub(super) fn shot(&mut self, pt: (i32, i32), dir: &Path, n: usize) -> (Ctx, Option<Frame>) {
             let hwnd = unsafe { GetAncestor(WindowFromPoint(POINT { x: pt.0, y: pt.1 }), GA_ROOT) };
             let (mut ctx, window) = self.ctx(hwnd);
-            // 按下时地址栏还是这次点击所在的页面。
-            if ctx.app.to_lowercase().contains("chrome") { ctx.url = self.chrome_url(hwnd).unwrap_or_default(); }
+            // 按下时地址栏还是这次点击所在的页面（覆盖 Chrome / Edge / Brave / Arc）。
+            if super::is_chromium_browser_app(&ctx.app) {
+                ctx.url = self.chrome_url(hwnd).unwrap_or_default();
+            }
+            let (role, name, auto_id) = self.element_anchor(pt);
+            ctx.control_role = role;
+            ctx.control_name = name;
+            ctx.automation_id = auto_id;
             let file = format!("{n:03}.jpg");
             // 任务栏、桌面等不在窗口列表里的位置截所在显示器。
             let captured = window.and_then(|w| Some((w.capture_image().ok()?, (w.x().ok()?, w.y().ok()?), w.width().ok()?)))
@@ -451,22 +474,95 @@ mod platform {
             (if ctx.app.is_empty() { Ctx { app: "桌面".into(), ..ctx } } else { ctx }, frame)
         }
 
-        /// Chrome 地址栏内容（UIA 里窗口内第一个 Edit 控件）。显示时省掉的 https:// 补回来。
-        /// ponytail: 依赖 Chrome 把地址栏放在第一个 Edit；界面改版时读不到就留空，该步按桌面应用整理。
+        /// 点击落点处 UIA 控件锚点（ControlType / Name / AutomationId），录制即固化语义锚点。
+        #[allow(non_upper_case_globals)]
+        fn element_anchor(&self, pt: (i32, i32)) -> (Option<String>, Option<String>, Option<String>) {
+            use windows::Win32::{Foundation::POINT as UiaPoint, UI::Accessibility::*};
+            let Some(automation) = self.automation.as_ref() else {
+                return (None, None, None);
+            };
+            unsafe {
+                let Ok(el) = automation.ElementFromPoint(UiaPoint { x: pt.0, y: pt.1 }) else {
+                    return (None, None, None);
+                };
+                let role = el.CurrentControlType().ok().map(|ct| match ct {
+                    UIA_ButtonControlTypeId => "Button",
+                    UIA_EditControlTypeId => "Edit",
+                    UIA_MenuItemControlTypeId => "MenuItem",
+                    UIA_TabItemControlTypeId => "TabItem",
+                    UIA_ListItemControlTypeId => "ListItem",
+                    UIA_HyperlinkControlTypeId => "Hyperlink",
+                    UIA_CheckBoxControlTypeId => "CheckBox",
+                    UIA_RadioButtonControlTypeId => "RadioButton",
+                    UIA_ComboBoxControlTypeId => "ComboBox",
+                    UIA_TreeItemControlTypeId => "TreeItem",
+                    UIA_TextControlTypeId => "Text",
+                    UIA_DocumentControlTypeId => "Document",
+                    UIA_DataItemControlTypeId => "DataItem",
+                    _ => "Control",
+                }.to_string());
+                let clip = |s: String| {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else if t.chars().count() > 80 {
+                        Some(t.chars().take(80).collect())
+                    } else {
+                        Some(t.to_string())
+                    }
+                };
+                let name = el.CurrentName().ok().and_then(|b| clip(b.to_string()));
+                let auto_id = el.CurrentAutomationId().ok().and_then(|b| clip(b.to_string()));
+                (role, name, auto_id)
+            }
+        }
+
+        /// Chromium 系浏览器地址栏内容：优先按名称/URL形态扫描前 8 个 Edit 控件，兼容 Chrome / Edge / Brave / Arc。
         fn chrome_url(&self, hwnd: HWND) -> Option<String> {
             use windows::Win32::{Foundation::HWND as UiaHwnd, System::Variant::VARIANT, UI::Accessibility::*};
             let automation = self.automation.as_ref()?;
-            let text = unsafe {
-                let root = automation.ElementFromHandle(UiaHwnd(hwnd as _)).ok()?;
-                let edit = automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0)).ok()?;
-                let bar = root.FindFirst(TreeScope_Descendants, &edit).ok()?;
-                let pattern: IUIAutomationValuePattern = bar.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
-                pattern.CurrentValue().ok()?.to_string()
+            let parse_url = |raw: &str| -> Option<String> {
+                let text = raw.trim();
+                if text.is_empty() || text.contains(' ') {
+                    return None;
+                }
+                let url = if text.contains("://") {
+                    text.to_string()
+                } else if text.contains('.') || text.starts_with("localhost") {
+                    format!("https://{text}")
+                } else {
+                    return None;
+                };
+                tauri::Url::parse(&url)
+                    .ok()
+                    .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+                    .map(|u| u.to_string())
             };
-            let text = text.trim();
-            if text.is_empty() || text.contains(' ') { return None; }
-            let url = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
-            tauri::Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(|u| u.to_string())
+            unsafe {
+                let root = automation.ElementFromHandle(UiaHwnd(hwnd as _)).ok()?;
+                let edit = automation
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0))
+                    .ok()?;
+                let all = root.FindAll(TreeScope_Descendants, &edit).ok()?;
+                let count = all.Length().ok()?.min(8);
+                let mut fallback: Option<String> = None;
+                for i in 0..count {
+                    let Ok(bar) = all.GetElement(i) else { continue };
+                    let Ok(pattern) = bar.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) else {
+                        continue;
+                    };
+                    let Ok(val) = pattern.CurrentValue() else { continue };
+                    let Some(parsed) = parse_url(&val.to_string()) else { continue };
+                    let label = bar.CurrentName().ok().map(|s| s.to_string().to_ascii_lowercase()).unwrap_or_default();
+                    if label.contains("address") || label.contains("地址") || label.contains("url") || label.contains("search bar") {
+                        return Some(parsed);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(parsed);
+                    }
+                }
+                fallback
+            }
         }
 
         /// 焦点输入框的当前内容；密码框等读不到时返回 None。
@@ -502,5 +598,15 @@ mod tests {
     #[test]
     fn ids_cannot_escape_the_jianpu_folder() {
         assert!(super::dir_of("../x").is_err() && super::dir_of("a/b").is_err() && super::dir_of("20260101-000000-abc123").is_ok());
+    }
+
+    #[test]
+    fn recognizes_chromium_family_browsers_for_url_capture() {
+        for app in ["Google Chrome", "msedge", "Microsoft Edge", "Brave Browser", "Arc", "Chromium"] {
+            assert!(super::is_chromium_browser_app(app), "expected browser recognition for {app}");
+        }
+        for app in ["WeChat", "Notepad", "Excel", "Explorer"] {
+            assert!(!super::is_chromium_browser_app(app), "unexpected browser recognition for {app}");
+        }
     }
 }

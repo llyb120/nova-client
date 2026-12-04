@@ -139,14 +139,41 @@ fn format_dims(metadata: &Value) -> Option<String> {
     Some(format!("{w}x{h}"))
 }
 
+fn is_zoom_crop(metadata: &Value) -> bool {
+    metadata.get("region").is_some_and(|v| !v.is_null())
+        || metadata.get("zoom").is_some_and(|v| !v.is_null())
+        || metadata.get("crop").is_some_and(|v| !v.is_null())
+        || metadata.get("cropped") == Some(&Value::Bool(true))
+}
+
+fn zoom_crop_warning(metadata: &Value) -> Option<String> {
+    if !is_zoom_crop(metadata) {
+        return None;
+    }
+    let w = metadata.get("pixelWidth").and_then(Value::as_u64);
+    let h = metadata.get("pixelHeight").and_then(Value::as_u64);
+    match (w, h) {
+        (Some(w), Some(h)) => Some(format!(
+            "ZOOM CROP {w}x{h} — coordinates ONLY within 0..{w}, 0..{h} (NEVER use prior full-screen coordinates)"
+        )),
+        _ => Some("ZOOM CROP — coordinates ONLY within this cropped image (NEVER use prior full-screen coordinates)".into()),
+    }
+}
+
 fn screenshot_caption(message: &Value, embeds: &[Embed]) -> String {
     let details = &message["details"];
+    let mut zoom_warnings: Vec<String> = Vec::new();
     let images: Vec<Value> = detail_images(message).iter()
         .zip(embeds.iter().copied().chain(std::iter::repeat(Embed::Image)))
         .filter(|(_, embed)| *embed == Embed::Image)
         .map(|(image, _)| {
+            if let Some(warn) = zoom_crop_warning(image) {
+                if !zoom_warnings.contains(&warn) {
+                    zoom_warnings.push(warn);
+                }
+            }
             let mut metadata = Map::new();
-            for key in ["imageId", "x", "y", "monitorId", "pixelWidth", "pixelHeight", "frame"] {
+            for key in ["imageId", "x", "y", "monitorId", "pixelWidth", "pixelHeight", "frame", "region"] {
                 if let Some(value) = image.get(key).filter(|v| !v.is_null()) {
                     metadata.insert(key.into(), value.clone());
                 }
@@ -162,10 +189,15 @@ fn screenshot_caption(message: &Value, embeds: &[Embed]) -> String {
         header.push_str(&format!(", {space}"));
     }
     header.push(')');
-    if images.is_empty() {
+    let base = if images.is_empty() {
         format!("{header}. Direct image pixels; NEVER rescale.")
     } else {
         format!("{header}: {}. Direct image pixels; NEVER rescale.", Value::Array(images))
+    };
+    if zoom_warnings.is_empty() {
+        base
+    } else {
+        format!("{base} {}", zoom_warnings.join(" | "))
     }
 }
 
@@ -175,6 +207,8 @@ pub(super) enum Embed {
     Omit,
     /// Unchanged/duplicate frame reusing an already-embedded earlier image (no prefix mutation).
     UnchangedRef,
+    /// Image file was missing/unreadable on disk; do not emit ghost UnchangedRef or misaligned caption.
+    Missing,
     /// Actively embedded image.
     Image,
 }
@@ -308,7 +342,60 @@ pub(crate) fn is_payload_too_large(error: &str) -> bool {
     ["http 413", "payload too large", "request entity too large", "request_too_large"].iter().any(|f| message.contains(f))
 }
 
-/// 413 后改写上下文时使用：未分组图片只留最近 RECENT_TOOL_IMAGES 条带图工具结果，更早的换成路径说明；截图流图片不动，没有可省的图时返回 None。
+/// Reconcile `tool_image_embeds` against actual disk availability so deleted screenshot files never
+/// produce ghost `UnchangedRef` hints or caption-to-image index drift.
+fn wire_image_embeds(messages: &[Value], model: &ResolvedModel) -> Vec<Vec<Embed>> {
+    let mut embeds = tool_image_embeds(messages);
+    if !model.supports_images {
+        return embeds;
+    }
+    let mut stream_loaded: HashMap<(&str, &str), bool> = HashMap::new();
+    for (mi, message) in messages.iter().enumerate() {
+        for (ii, image) in detail_images(message).iter().enumerate() {
+            let path = image["path"].as_str().filter(|s| !s.is_empty());
+            let frame = frame_of(message, image);
+            match embeds[mi][ii] {
+                Embed::Image => {
+                    if let Some(p) = path {
+                        let readable = std::path::Path::new(p).is_file();
+                        if !readable {
+                            embeds[mi][ii] = Embed::Missing;
+                        }
+                        if let Some(f) = frame {
+                            stream_loaded.insert(f, readable);
+                        }
+                    } else if let Some(f) = frame {
+                        stream_loaded.insert(f, true);
+                    }
+                }
+                Embed::UnchangedRef => {
+                    let prior_ok = frame.is_some_and(|f| stream_loaded.get(&f) == Some(&true));
+                    if !prior_ok {
+                        if let Some(p) = path {
+                            if std::path::Path::new(p).is_file() {
+                                embeds[mi][ii] = Embed::Image;
+                                if let Some(f) = frame {
+                                    stream_loaded.insert(f, true);
+                                }
+                            } else {
+                                embeds[mi][ii] = Embed::Missing;
+                            }
+                        } else {
+                            embeds[mi][ii] = Embed::Missing;
+                        }
+                    }
+                }
+                Embed::Omit | Embed::Missing => {}
+            }
+        }
+    }
+    embeds
+}
+
+/// 413 后改写上下文时使用（二阶段降级）：
+/// - Stage 1：未分组图片只留最近 RECENT_TOOL_IMAGES 条带图工具结果，更早的换成路径说明；
+/// - Stage 2：若无未分组旧图可省，则将各 `(tool, frameStream)` 活跃截图流按最旧优先削减至仅保留最新 1 帧，
+///   彻底避免 `MAX_ACTIVE_FRAMES=6` 多流并存触发 HTTP 413 时兜底返回 `None`。
 pub(crate) fn drop_old_tool_images(messages: &[Value]) -> Option<Vec<Value>> {
     let loose = |m: &Value, i: &Value| frame_of(m, i).is_none() && i["path"].is_string();
     let has_images = |m: &Value| m["role"] == "toolResult"
@@ -317,30 +404,87 @@ pub(crate) fn drop_old_tool_images(messages: &[Value]) -> Option<Vec<Value>> {
             || m.pointer("/details/imagePath").and_then(Value::as_str).is_some());
     let old: Vec<usize> = messages.iter().enumerate().rev().filter(|(_, m)| has_images(m))
         .skip(RECENT_TOOL_IMAGES).map(|(i, _)| i).collect();
-    if old.is_empty() { return None; }
-    let mut out = messages.to_vec();
-    for i in old {
-        let message = &out[i];
-        let mut paths: Vec<String> = detail_images(message).iter().filter(|i| loose(message, i))
-            .map(|i| format!("imageId={} path={}", i["imageId"], i["path"].as_str().unwrap_or_default())).collect();
-        paths.extend(message.pointer("/details/imagePath").and_then(Value::as_str).map(|p| format!("path={p}")));
-        let keep: Vec<bool> = detail_images(message).iter().map(|i| !loose(message, i)).collect();
-        let message = &mut out[i];
-        if let Some(images) = message.pointer_mut("/details/images").and_then(Value::as_array_mut) {
-            for (image, keep) in images.iter_mut().zip(keep) {
-                if !keep { image.as_object_mut().map(|o| o.remove("path")); }
+    if !old.is_empty() {
+        let mut out = messages.to_vec();
+        for i in old {
+            let message = &out[i];
+            let mut paths: Vec<String> = detail_images(message).iter().filter(|i| loose(message, i))
+                .map(|i| format!("imageId={} path={}", i["imageId"], i["path"].as_str().unwrap_or_default())).collect();
+            paths.extend(message.pointer("/details/imagePath").and_then(Value::as_str).map(|p| format!("path={p}")));
+            let keep: Vec<bool> = detail_images(message).iter().map(|i| !loose(message, i)).collect();
+            let message = &mut out[i];
+            if let Some(images) = message.pointer_mut("/details/images").and_then(Value::as_array_mut) {
+                for (image, keep) in images.iter_mut().zip(keep) {
+                    if !keep { image.as_object_mut().map(|o| o.remove("path")); }
+                }
+            }
+            message.pointer_mut("/details").and_then(Value::as_object_mut).map(|d| d.remove("imagePath"));
+            let note = if paths.is_empty() {
+                "[Earlier image omitted from context because the request was too large; rerun the tool if you need to see it again.]".to_string()
+            } else {
+                format!("[Earlier screenshot omitted from context because the request was too large: {}. Use read on the path if you need to look again; its imageId is stale, take a fresh screenshot before acting on coordinates.]", paths.join("; "))
+            };
+            if !message["content"].is_array() { message["content"] = json!([]); }
+            let parts = message["content"].as_array_mut().unwrap();
+            parts.retain(|p| p["type"] != "image");
+            parts.push(json!({"type":"text","text":note}));
+        }
+        return Some(out);
+    }
+
+    // Stage 2: Trim active frame-stream screenshots down to the single latest active frame per stream.
+    let embeds = tool_image_embeds(messages);
+    let mut active_by_stream: HashMap<(&str, &str), Vec<(usize, usize)>> = HashMap::new();
+    for (mi, message) in messages.iter().enumerate() {
+        for (ii, image) in detail_images(message).iter().enumerate() {
+            if embeds[mi][ii] != Embed::Image || !image["path"].is_string() {
+                continue;
+            }
+            if let Some(frame) = frame_of(message, image) {
+                active_by_stream.entry(frame).or_default().push((mi, ii));
             }
         }
-        message.pointer_mut("/details").and_then(Value::as_object_mut).map(|d| d.remove("imagePath"));
-        let note = if paths.is_empty() {
-            "[Earlier image omitted from context because the request was too large; rerun the tool if you need to see it again.]".to_string()
-        } else {
-            format!("[Earlier screenshot omitted from context because the request was too large: {}. Use read on the path if you need to look again; its imageId is stale, take a fresh screenshot before acting on coordinates.]", paths.join("; "))
-        };
-        if !message["content"].is_array() { message["content"] = json!([]); }
-        let parts = message["content"].as_array_mut().unwrap();
-        parts.retain(|p| p["type"] != "image");
-        parts.push(json!({"type":"text","text":note}));
+    }
+    let mut to_drop: HashMap<usize, Vec<usize>> = HashMap::new();
+    for positions in active_by_stream.values() {
+        if positions.len() > 1 {
+            for &(mi, ii) in &positions[..positions.len() - 1] {
+                to_drop.entry(mi).or_default().push(ii);
+            }
+        }
+    }
+    if to_drop.is_empty() {
+        return None;
+    }
+    let mut out = messages.to_vec();
+    for (mi, indices) in to_drop {
+        let mut paths = Vec::new();
+        for &ii in &indices {
+            if let Some(img) = detail_images(&out[mi]).get(ii) {
+                let id = img.get("imageId").and_then(Value::as_str).unwrap_or_default();
+                let path = img.get("path").and_then(Value::as_str).unwrap_or_default();
+                if !id.is_empty() {
+                    paths.push(format!("imageId={id} path={path}"));
+                } else {
+                    paths.push(format!("path={path}"));
+                }
+            }
+        }
+        if let Some(images) = out[mi].pointer_mut("/details/images").and_then(Value::as_array_mut) {
+            for &ii in &indices {
+                if let Some(obj) = images.get_mut(ii).and_then(Value::as_object_mut) {
+                    obj.remove("path");
+                }
+            }
+        }
+        let note = format!(
+            "[Earlier screenshot omitted from context because the request was too large: {}. Use read on the path if you need to look again; its imageId is stale, take a fresh screenshot before acting on coordinates.]",
+            paths.join("; ")
+        );
+        if !out[mi]["content"].is_array() {
+            out[mi]["content"] = json!([]);
+        }
+        out[mi]["content"].as_array_mut().unwrap().push(json!({"type":"text","text":note}));
     }
     Some(out)
 }
@@ -379,6 +523,18 @@ fn tool_result_parts(message: &Value, model: &ResolvedModel, embeds: &[Embed]) -
         if !unchanged.is_empty() {
             text.push_str(&format!("\n\n[Screenshot unchanged, same pixels as previous image ({}); act with latest snapshotId.]", unchanged.join(", ")));
         }
+        let missing: Vec<String> = detail_images(message).iter().zip(embeds)
+            .filter(|(_, e)| **e == Embed::Missing)
+            .map(|(image, _)| {
+                match image.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(path) => format!("path={path}"),
+                    None => "unavailable".into(),
+                }
+            })
+            .collect();
+        if !missing.is_empty() {
+            text.push_str(&format!("\n\n[Earlier screenshot file unavailable on disk ({}); take a fresh screenshot before acting on coordinates.]", missing.join("; ")));
+        }
     }
     (text, tool_result_images(message, model, embeds))
 }
@@ -410,7 +566,13 @@ fn format_image_caption(metadata: Option<&Value>, snapshot: Option<&str>, path: 
     if let Some(mon) = metadata.and_then(|m| m.get("monitorId")).filter(|v| !v.is_null()) {
         parts.push(format!("monitor={mon}"));
     }
-    let suffix = if frame.is_some() { " (read-only, do not target)" } else { "" };
+    let suffix = if frame.is_some() {
+        " (read-only, do not target)".to_string()
+    } else if let Some(warn) = metadata.and_then(zoom_crop_warning) {
+        format!(" [{warn}]")
+    } else {
+        String::new()
+    };
     format!("{}{suffix}", parts.join(" "))
 }
 
@@ -454,12 +616,18 @@ fn completions_messages(
     model: &ResolvedModel,
 ) -> Vec<Value> {
     let mut out = vec![json!({ "role": "system", "content": system_prompt })];
-    let mut screenshots = Vec::new();
-    let embeds = tool_image_embeds(messages);
+    // Merge screenshots from parallel tool results into a single `user` message (avoid consecutive user turns).
+    let mut screenshot_parts: Vec<Value> = Vec::new();
+    let flush_screenshots = |out: &mut Vec<Value>, parts: &mut Vec<Value>| {
+        if !parts.is_empty() {
+            out.push(json!({ "role": "user", "content": std::mem::take(parts) }));
+        }
+    };
+    let embeds = wire_image_embeds(messages, model);
     for (index, message) in messages.iter().enumerate() {
         // 截图是额外的 user 消息，不能打断同一轮连续的 tool 回复。
         if message.get("role").and_then(Value::as_str) != Some("toolResult") {
-            out.append(&mut screenshots);
+            flush_screenshots(&mut out, &mut screenshot_parts);
         }
         match message.get("role").and_then(Value::as_str) {
             Some("user") => {
@@ -568,27 +736,26 @@ fn completions_messages(
                 }));
                 if !images.is_empty() {
                     let header = screenshot_caption(message, &embeds[index]);
-                    let mut parts = Vec::with_capacity(images.len() * 2 + 1);
                     if images.len() == 1 {
                         let image = &images[0];
                         let caption = match image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                             Some(c) => format!("{header}\n{c}"),
                             None => header,
                         };
-                        parts.push(json!({ "type": "text", "text": caption }));
-                        parts.push(json!({
+                        screenshot_parts.push(json!({ "type": "text", "text": caption }));
+                        screenshot_parts.push(json!({
                             "type": "image_url",
                             "image_url": { "url": format!("data:{};base64,{}",
                                 image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
                                 image.get("data").and_then(Value::as_str).unwrap_or_default()) }
                         }));
                     } else {
-                        parts.push(json!({ "type": "text", "text": header }));
+                        screenshot_parts.push(json!({ "type": "text", "text": header }));
                         for image in images {
                             if let Some(c) = image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                                parts.push(json!({ "type": "text", "text": c }));
+                                screenshot_parts.push(json!({ "type": "text", "text": c }));
                             }
-                            parts.push(json!({
+                            screenshot_parts.push(json!({
                                 "type": "image_url",
                                 "image_url": { "url": format!("data:{};base64,{}",
                                     image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
@@ -596,13 +763,12 @@ fn completions_messages(
                             }));
                         }
                     }
-                    screenshots.push(json!({ "role": "user", "content": parts }));
                 }
             }
             _ => {}
         }
     }
-    out.append(&mut screenshots);
+    flush_screenshots(&mut out, &mut screenshot_parts);
     out
 }
 
@@ -842,8 +1008,18 @@ fn responses_input(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
     // them fails with "not found"; encrypted_content and call_id carry the state instead.
     let stored = model.local_auth.as_deref() != Some("codex") && model.extra_options.get("store") == Some(&Value::Bool(true));
     let mut out = Vec::new();
-    let embeds = tool_image_embeds(messages);
+    // Defer screenshot user message after consecutive function_call_output items and merge into one user message.
+    let mut screenshot_parts: Vec<Value> = Vec::new();
+    let flush_screenshots = |out: &mut Vec<Value>, parts: &mut Vec<Value>| {
+        if !parts.is_empty() {
+            out.push(json!({ "type": "message", "role": "user", "content": std::mem::take(parts) }));
+        }
+    };
+    let embeds = wire_image_embeds(messages, model);
     for (index, message) in messages.iter().enumerate() {
+        if message.get("role").and_then(Value::as_str) != Some("toolResult") {
+            flush_screenshots(&mut out, &mut screenshot_parts);
+        }
         match message.get("role").and_then(Value::as_str) {
             Some("user") => {
                 let mut parts = Vec::new();
@@ -940,27 +1116,26 @@ fn responses_input(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
                 }));
                 if !images.is_empty() {
                     let header = screenshot_caption(message, &embeds[index]);
-                    let mut content = Vec::with_capacity(images.len() * 2 + 1);
                     if images.len() == 1 {
                         let image = &images[0];
                         let caption = match image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                             Some(c) => format!("{header}\n{c}"),
                             None => header,
                         };
-                        content.push(json!({ "type": "input_text", "text": caption }));
-                        content.push(json!({
+                        screenshot_parts.push(json!({ "type": "input_text", "text": caption }));
+                        screenshot_parts.push(json!({
                             "type": "input_image",
                             "image_url": format!("data:{};base64,{}",
                                 image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
                                 image.get("data").and_then(Value::as_str).unwrap_or_default())
                         }));
                     } else {
-                        content.push(json!({ "type": "input_text", "text": header }));
+                        screenshot_parts.push(json!({ "type": "input_text", "text": header }));
                         for image in images {
                             if let Some(c) = image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                                content.push(json!({ "type": "input_text", "text": c }));
+                                screenshot_parts.push(json!({ "type": "input_text", "text": c }));
                             }
-                            content.push(json!({
+                            screenshot_parts.push(json!({
                                 "type": "input_image",
                                 "image_url": format!("data:{};base64,{}",
                                     image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
@@ -968,12 +1143,12 @@ fn responses_input(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
                             }));
                         }
                     }
-                    out.push(json!({ "type": "message", "role": "user", "content": content }));
                 }
             }
             _ => {}
         }
     }
+    flush_screenshots(&mut out, &mut screenshot_parts);
     out
 }
 
@@ -1493,6 +1668,7 @@ pub(super) async fn stream_completions(
     // 上游 index → 槽位；index 不可信时靠它把无 id 的参数分片送回正确的调用。
     let mut slots: std::collections::HashMap<Option<u64>, usize> = std::collections::HashMap::new();
     let mut finish_reason: Option<String> = None;
+    let mut emitted_tool_done: usize = 0;
     let mut reasoning_details = Vec::new();
     let cancelled = read_sse(&mut response, cancel, strict, |data| {
         if data.is_empty() { on_event(StreamEvent::Activity); return Ok(SseProgress::Continue); }
@@ -1585,13 +1761,18 @@ pub(super) async fn stream_completions(
                         slot
                     };
                     if slot >= calls.len() {
-                        if let Some(done) = calls.last().filter(|c| !c.name.is_empty()) {
-                            on_event(StreamEvent::ToolCallDone {
-                                id: done.id.clone(),
-                                name: done.name.clone(),
-                                arguments: serde_json::from_str(&done.arguments)
-                                    .unwrap_or_else(|_| json!({ "__invalidJson": done.arguments })),
-                            });
+                        if !calls.is_empty() && emitted_tool_done < calls.len() {
+                            let done_idx = calls.len() - 1;
+                            let done = &calls[done_idx];
+                            if !done.name.is_empty() {
+                                emitted_tool_done = calls.len();
+                                on_event(StreamEvent::ToolCallDone {
+                                    id: done.id.clone(),
+                                    name: done.name.clone(),
+                                    arguments: serde_json::from_str(&done.arguments)
+                                        .unwrap_or_else(|_| json!({ "__invalidJson": done.arguments })),
+                                });
+                            }
                         }
                     }
                     while calls.len() <= slot {
@@ -1615,7 +1796,24 @@ pub(super) async fn stream_completions(
             .pointer("/choices/0/finish_reason")
             .and_then(Value::as_str)
         {
-            if !reason.is_empty() { finish_reason = Some(reason.to_string()); }
+            if !reason.is_empty() {
+                finish_reason = Some(reason.to_string());
+                // Emit ToolCallDone for the trailing call as soon as finish_reason="tool_calls"
+                // arrives (before trailing usage/[DONE] frames) so read-only calls can overlap.
+                if !strict && reason == "tool_calls" && emitted_tool_done < calls.len() {
+                    for done in &calls[emitted_tool_done..] {
+                        if !done.name.is_empty() {
+                            on_event(StreamEvent::ToolCallDone {
+                                id: done.id.clone(),
+                                name: done.name.clone(),
+                                arguments: serde_json::from_str(&done.arguments)
+                                    .unwrap_or_else(|_| json!({ "__invalidJson": done.arguments })),
+                            });
+                        }
+                    }
+                    emitted_tool_done = calls.len();
+                }
+            }
         }
         if let Some(error) = value.get("error") {
             let message = error
@@ -2469,7 +2667,7 @@ fn unsigned_thinking(messages: &[Value]) -> Vec<Value> {
 fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut screenshots: Vec<Value> = Vec::new();
-    let embeds = tool_image_embeds(messages);
+    let embeds = wire_image_embeds(messages, model);
     // 并行工具的 tool_result 必须连续排在同一条 user 消息开头，截图只能跟在全部结果之后。
     let flush = |out: &mut Vec<Value>, screenshots: &mut Vec<Value>| {
         if let Some(content) = out.last_mut().and_then(|m| m["content"].as_array_mut()) {
@@ -2674,16 +2872,32 @@ fn anthropic_body(
         if let Some(last) = body.get_mut("tools").and_then(Value::as_array_mut).and_then(|tools| tools.last_mut()) {
             last["cache_control"] = cache.clone();
         }
-        // 与 pi 一致：只在末条 user/system 的末块落断点，不改写 assistant 思考签名。
-        if let Some(last) = body["messages"].as_array_mut().and_then(|messages| messages.last_mut()) {
-            if matches!(last["role"].as_str(), Some("user" | "system")) {
-                if let Some(text) = last["content"].as_str() {
-                    last["content"] = json!([{ "type": "text", "text": text }]);
+        // 充分利用 Anthropic 4 断点预算（system / tools / 倒数第二条 user / 末条 user），
+        // 避免单轮多工具+多图超 20-block 回溯窗失配，同时保持单轮/双 user 历史行为不变。
+        if let Some(msgs) = body["messages"].as_array_mut() {
+            let user_indices: Vec<usize> = msgs
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| matches!(m["role"].as_str(), Some("user" | "system")))
+                .map(|(i, _)| i)
+                .collect();
+            let mark = |msg: &mut Value, cache_val: &Value| {
+                if let Some(text) = msg["content"].as_str() {
+                    msg["content"] = json!([{ "type": "text", "text": text }]);
                 }
-                if let Some(block) = last["content"].as_array_mut().and_then(|blocks| blocks.last_mut()) {
+                if let Some(block) = msg["content"].as_array_mut().and_then(|blocks| blocks.last_mut()) {
                     if matches!(block["type"].as_str(), Some("text" | "image" | "tool_result")) {
-                        block["cache_control"] = cache;
+                        block["cache_control"] = cache_val.clone();
                     }
+                }
+            };
+            if user_indices.len() >= 3 {
+                let prev_idx = user_indices[user_indices.len() - 2];
+                mark(&mut msgs[prev_idx], &cache);
+            }
+            if let Some(&last_idx) = user_indices.last() {
+                if last_idx == msgs.len() - 1 {
+                    mark(&mut msgs[last_idx], &cache);
                 }
             }
         }
@@ -3337,9 +3551,14 @@ mod tests {
         assert_eq!(frame_of(&messages[7],&messages[7]["details"]["images"][0]),Some(("jianlai","monitor-1")));
         assert!(frame_of(&messages[7],&json!({"frame":0,"frameStream":"monitor-1","path":"intermediate"})).is_none());
         assert!(frame_of(&messages[7],&json!({"path":"crop"})).is_none());
-        assert!(drop_old_tool_images(&messages).is_none());
-        messages.truncate(5);
-        assert!(drop_old_tool_images(&messages).is_none());
+        // Stage 2 413 fallback trims multi-frame active streams (monitor-1 has 3 active frames) down to latest 1.
+        let trimmed = drop_old_tool_images(&messages).expect("stage 2 413 fallback must trim multi-frame streams");
+        assert!(trimmed[5]["details"]["images"][0].get("path").is_none());
+        assert!(trimmed[6]["details"]["images"][0].get("path").is_none());
+        assert_eq!(trimmed[7]["details"]["images"][0]["path"], "6", "latest frame of stream must survive");
+        assert!(drop_old_tool_images(&trimmed).is_none(), "once each stream has <=1 active frame, no further trim");
+        messages.truncate(2);
+        assert!(drop_old_tool_images(&messages).is_none(), "single active frame per stream needs no trim");
     }
 
     #[test]
@@ -4646,5 +4865,94 @@ mod tests {
         assert_eq!(usage["cacheWrite"], 50);
         assert_eq!(usage["output"], 12);
         assert_eq!(usage["totalTokens"], 1062);
+    }
+
+    #[test]
+    fn zoom_caption_parallel_images_missing_files_and_anthropic_four_breakpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("p1.png");
+        let p2 = dir.path().join("p2.png");
+        xcap::image::RgbaImage::from_pixel(2, 2, xcap::image::Rgba([10, 20, 30, 255])).save(&p1).unwrap();
+        xcap::image::RgbaImage::from_pixel(2, 2, xcap::image::Rgba([40, 50, 60, 255])).save(&p2).unwrap();
+
+        // 1. Zoom crop caption must include explicit coordinate bounds warning.
+        let zoom_msg = json!({
+            "role": "toolResult",
+            "toolCallId": "z1",
+            "toolName": "jianlai_view",
+            "content": [{"type": "text", "text": "zoomed"}],
+            "details": {
+                "snapshotId": "snap-z",
+                "images": [{
+                    "imageId": "zoom-0",
+                    "pixelWidth": 780,
+                    "pixelHeight": 215,
+                    "region": {"x": 100, "y": 200, "width": 780, "height": 215},
+                    "path": p1
+                }]
+            }
+        });
+        let model = test_model("openai-completions");
+        let comp_zoom = completions_messages("sys", &[zoom_msg.clone()], &model);
+        let zoom_str = comp_zoom.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        assert!(
+            zoom_str.contains("ZOOM CROP 780x215 — coordinates ONLY within 0..780, 0..215"),
+            "missing zoom crop warning: {zoom_str}"
+        );
+
+        // 2. Parallel tool results with screenshots merge into ONE user message (completions & responses).
+        let parallel = vec![
+            json!({"role":"assistant","content":[
+                {"type":"toolCall","id":"c1","name":"browser_view","arguments":{"tab":"H1"}},
+                {"type":"toolCall","id":"c2","name":"browser_view","arguments":{"tab":"H2"}}
+            ]}),
+            json!({"role":"toolResult","toolCallId":"c1","toolName":"browser_view","content":[{"type":"text","text":"t1"}],
+                "details":{"snapshotId":"s1","images":[{"imageId":"i1","frameStream":"H1:vp","path":p1,"pixelWidth":2,"pixelHeight":2}]}}),
+            json!({"role":"toolResult","toolCallId":"c2","toolName":"browser_view","content":[{"type":"text","text":"t2"}],
+                "details":{"snapshotId":"s2","images":[{"imageId":"i2","frameStream":"H2:vp","path":p2,"pixelWidth":2,"pixelHeight":2}]}}),
+        ];
+        let comp = completions_messages("sys", &parallel, &model);
+        let roles: Vec<&str> = comp.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["system", "assistant", "tool", "tool", "user"], "parallel screenshots must merge into one user msg");
+        let resp = responses_input(&parallel, &model);
+        let types: Vec<&str> = resp.iter().filter_map(|m| m["type"].as_str()).collect();
+        assert_eq!(
+            types,
+            ["function_call", "function_call", "function_call_output", "function_call_output", "message"],
+            "responses_input must not interleave user screenshot messages between function_call_output items"
+        );
+
+        // 3. Missing disk file must not emit ghost UnchangedRef.
+        let missing_path = dir.path().join("deleted.png");
+        let ghost_hist = vec![
+            json!({"role":"toolResult","toolCallId":"m1","toolName":"browser_act","content":[{"type":"text","text":"ok"}],
+                "details":{"images":[{"imageId":"g1","frameStream":"H1:vp","path":missing_path}]}}),
+            json!({"role":"toolResult","toolCallId":"m2","toolName":"browser_act","content":[{"type":"text","text":"ok"}],
+                "details":{"images":[{"imageId":"g2","frameStream":"H1:vp","unchanged":true,"path":missing_path}]}}),
+        ];
+        let ghost_out = completions_messages("sys", &ghost_hist, &model);
+        assert!(
+            !ghost_out[2]["content"].as_str().unwrap_or_default().contains("Screenshot unchanged"),
+            "missing disk file must not produce ghost UnchangedRef: {:?}", ghost_out[2]
+        );
+        assert!(ghost_out[2]["content"].as_str().unwrap_or_default().contains("unavailable on disk"));
+
+        // 4. Anthropic 4th cache_control breakpoint activates on 3+ user messages.
+        let mut amodel = test_model("anthropic-messages");
+        amodel.supports_long_cache_retention = false;
+        let tools = [Tool { name: "read", description: "read".into(), parameters: json!({"type":"object"}) }];
+        let multi = vec![
+            json!({"role":"user","content":"turn 1"}),
+            json!({"role":"assistant","content":[{"type":"text","text":"ack 1"}]}),
+            json!({"role":"user","content":"turn 2"}),
+            json!({"role":"assistant","content":[{"type":"text","text":"ack 2"}]}),
+            json!({"role":"user","content":"turn 3"}),
+        ];
+        let body = anthropic_body(&amodel, "sys", &multi, &tools, None);
+        assert!(body["system"][0].get("cache_control").is_some());
+        assert!(body["tools"][0].get("cache_control").is_some());
+        assert!(body["messages"][0]["content"][0].get("cache_control").is_none());
+        assert!(body["messages"][2]["content"][0].get("cache_control").is_some(), "penultimate user msg gets 4th breakpoint");
+        assert!(body["messages"][4]["content"][0].get("cache_control").is_some(), "last user msg gets 3rd breakpoint");
     }
 }

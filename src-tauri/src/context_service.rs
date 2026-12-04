@@ -71,14 +71,26 @@ fn dispatch(request: ContextRequest, token: &str) -> Result<Value, String> {
         ));
     }
     let mut params = request.params;
-    if request.method == "jianlai" {
-        return tauri::async_runtime::block_on(crate::jianlai::execute(root, &params, &request.owner));
+    if request.method == "jianlai"
+        || crate::jianlai_tools::is_tool(&request.method)
+        || crate::browser::tools::is_tool(&request.method)
+    {
+        return tauri::async_runtime::block_on(async {
+            let _lock = if crate::lyra::turn::requires_physical_desktop_lock(
+                &request.method,
+                &params,
+                &request.owner,
+            ) {
+                Some(crate::lyra::turn::physical_desktop_lock().lock().await)
+            } else {
+                None
+            };
+            crate::lyra::tools::execute_visual_raw(root, &request.method, &params, &request.owner, None)
+                .await
+        });
     }
     if request.method == "employee" {
         return crate::employee::execute_tool(&params, &request.owner);
-    }
-    if crate::browser::tools::is_tool(&request.method) {
-        return tauri::async_runtime::block_on(crate::browser::execute_tool(root, &request.method, &params, &request.owner));
     }
     if matches!(request.method.as_str(), "generate_image" | "edit_image") {
         // dispatch 已在阻塞工作线程运行；图片请求不阻塞常驻服务的其它连接。

@@ -8,7 +8,18 @@ const IMAGE_EDGE: u32 = 1280;
 pub(super) struct Frame { pub file: String, pub origin: (i32, i32), pub scale: f32 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Ctx { pub app: String, pub title: String, /** Chrome 页面地址（地址栏读到的），其它应用为空。 */ pub url: String }
+pub(super) struct Ctx {
+    pub app: String,
+    pub title: String,
+    /** Chrome/Chromium 页面地址（地址栏读到的），其它应用为空。 */
+    pub url: String,
+    /** 点击落点处的 UIA 控件类型（如 Button / Edit / MenuItem）。 */
+    pub control_role: Option<String>,
+    /** 点击落点处的 UIA 控件名称（已截断）。 */
+    pub control_name: Option<String>,
+    /** 点击落点处的 UIA AutomationId（已截断）。 */
+    pub automation_id: Option<String>,
+}
 
 /// worker 补上上下文与截图后的事件，`fold` 的输入（纯数据，便于测试）。
 #[derive(Clone, Debug)]
@@ -45,6 +56,10 @@ pub(crate) struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub amount: Option<i32>,
     /// 点击时 Chrome 地址栏的页面地址：这一步属于 chrome 工具的网站经验。
     #[serde(default, skip_serializing_if = "Option::is_none")] pub url: Option<String>,
+    /// 点击落点处的 UIA 语义锚点（供剑谱学习与确定性配方复用，抗分辨率/布局漂移）。
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub control_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub control_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub automation_id: Option<String>,
 }
 
 
@@ -78,7 +93,19 @@ pub(super) fn fold(events: &[Ev]) -> Vec<Step> {
                 let far = (pt.0 - from.0).abs().max((pt.1 - from.1).abs());
                 let (x, y) = image_point(&frame, from);
                 let url = Some(ctx.url).filter(|u| !u.is_empty());
-                let mut step = Step { at: start, app: ctx.app, title: ctx.title, url, x, y, image: frame.as_ref().map(|f| f.file.clone()), ..Step::default() };
+                let mut step = Step {
+                    at: start,
+                    app: ctx.app,
+                    title: ctx.title,
+                    url,
+                    x,
+                    y,
+                    image: frame.as_ref().map(|f| f.file.clone()),
+                    control_role: ctx.control_role,
+                    control_name: ctx.control_name,
+                    automation_id: ctx.automation_id,
+                    ..Step::default()
+                };
                 if far > 8 {
                     let (to_x, to_y) = image_point(&frame, *pt);
                     step = Step { kind: "drag".into(), to_x, to_y, ..step };
@@ -147,7 +174,11 @@ pub(super) fn save_frame(mut image: image::RgbaImage, origin: (i32, i32), source
     let long = image.width().max(image.height());
     if long > IMAGE_EDGE {
         let k = IMAGE_EDGE as f32 / long as f32;
-        image = image::imageops::resize(&image, (image.width() as f32 * k) as u32, (image.height() as f32 * k) as u32, image::imageops::FilterType::Triangle);
+        let new_w = ((image.width() as f32 * k) as u32).max(1);
+        let new_h = ((image.height() as f32 * k) as u32).max(1);
+        image = image::DynamicImage::ImageRgba8(image)
+            .resize_exact(new_w, new_h, image::imageops::FilterType::Triangle)
+            .into_rgba8();
         scale *= k;
     }
     let (cx, cy) = ((pt.0 - origin.0) as f32 * scale, (pt.1 - origin.1) as f32 * scale);
@@ -170,7 +201,14 @@ pub(super) fn save_frame(mut image: image::RgbaImage, origin: (i32, i32), source
 mod tests {
     use super::*;
 
-    fn ctx(app: &str) -> Ctx { Ctx { app: app.into(), title: "t".into(), url: if app == "Chrome" { "https://a.com/x".into() } else { String::new() } } }
+    fn ctx(app: &str) -> Ctx {
+        Ctx {
+            app: app.into(),
+            title: "t".into(),
+            url: if app == "Chrome" { "https://a.com/x".into() } else { String::new() },
+            ..Ctx::default()
+        }
+    }
     fn key(at: i64, name: &str, text: Option<&str>, mods: [bool; 4], app: &str) -> Ev {
         Ev::Key { at, name: name.into(), text: text.map(Into::into), mods, ctx: ctx(app) }
     }
@@ -232,6 +270,32 @@ mod tests {
         assert_eq!(saved.dimensions(), (1280, 720));
         let ring = saved.get_pixel(640 + 10, 360);
         assert!(ring[0] > 200 && ring[1] < 120, "红圈落在点击处: {ring:?}");
+    }
+
+    #[test]
+    fn fold_preserves_uia_semantic_anchors_and_roundtrips_json() {
+        let anchor_ctx = Ctx {
+            app: "WeChat".into(),
+            title: "微信".into(),
+            url: String::new(),
+            control_role: Some("Button".into()),
+            control_name: Some("发送".into()),
+            automation_id: Some("btn_send".into()),
+        };
+        let steps = fold(&[
+            Ev::Down { at: 10, button: 0, pt: (100, 200), ctx: anchor_ctx, frame: None },
+            Ev::Up { button: 0, pt: (100, 200) },
+        ]);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].control_role.as_deref(), Some("Button"));
+        assert_eq!(steps[0].control_name.as_deref(), Some("发送"));
+        assert_eq!(steps[0].automation_id.as_deref(), Some("btn_send"));
+        let encoded = serde_json::to_string(&steps[0]).unwrap();
+        let decoded: Step = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, steps[0]);
+        // Legacy recordings without UIA anchor fields still deserialize cleanly.
+        let legacy: Step = serde_json::from_str(r#"{"at":0,"kind":"click","app":"Note","title":"t"}"#).unwrap();
+        assert!(legacy.control_role.is_none() && legacy.control_name.is_none() && legacy.automation_id.is_none());
     }
 }
 

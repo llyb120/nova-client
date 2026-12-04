@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>06 File Upload</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    .sr-file { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+    .dropzone { display: inline-block; padding: 14px 20px; border: 2px dashed #0969da; border-radius: 8px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>06. File Upload (Hidden File Input)</h1>
+  <label class="dropzone" for="attachment-input">Choose Report File</label>
+  <input id="attachment-input" class="sr-file" type="file" />
+  <pre id="upload-status" data-testid="upload-status">empty</pre>
+  <script>
+    document.getElementById('attachment-input').addEventListener('change', (e) => {
+      const files = [...(e.target.files || [])].map(f => ({ name: f.name, size: f.size }));
+      document.getElementById('upload-status').textContent = JSON.stringify({ uploaded: files });
+    });
+  </script>
+</body>
+</html>

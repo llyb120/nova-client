@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>05 500-Row Virtual List</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    #viewport { height: 320px; width: 460px; overflow-y: auto; border: 1px solid #d0d7de; position: relative; }
+    #spacer { position: relative; width: 100%; }
+    .row { position: absolute; left: 0; right: 0; height: 32px; line-height: 32px; padding: 0 12px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; box-sizing: border-box; }
+  </style>
+</head>
+<body>
+  <h1>05. 500-Row Virtual List</h1>
+  <div id="viewport" tabindex="0"><div id="spacer"></div></div>
+  <pre id="selected-row" data-testid="selected-row">none</pre>
+  <script>
+    const TOTAL = 500;
+    const ROW_H = 32;
+    const viewport = document.getElementById('viewport');
+    const spacer = document.getElementById('spacer');
+    spacer.style.height = (TOTAL * ROW_H) + 'px';
+    function render() {
+      const start = Math.max(0, Math.floor(viewport.scrollTop / ROW_H) - 2);
+      const end = Math.min(TOTAL, start + Math.ceil(viewport.clientHeight / ROW_H) + 5);
+      spacer.innerHTML = '';
+      for (let i = start; i < end; i++) {
+        const row = document.createElement('div');
+        row.className = 'row';
+        row.style.top = (i * ROW_H) + 'px';
+        const code = 'ITEM-' + String(i + 1).padStart(4, '0');
+        row.innerHTML = `<span>${code}</span><button type="button" data-code="${code}">Pick</button>`;
+        row.querySelector('button').addEventListener('click', () => {
+          document.getElementById('selected-row').textContent = code;
+        });
+        spacer.appendChild(row);
+      }
+    }
+    viewport.addEventListener('scroll', render);
+    render();
+  </script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>07 3s Async Loader</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    button { padding: 8px 16px; }
+  </style>
+</head>
+<body>
+  <h1>07. 3s Async Loader</h1>
+  <p id="loader-state" data-testid="loader-state">Loading remote report…</p>
+  <button id="confirm-ready" type="button" disabled>Confirm Loaded Report</button>
+  <pre id="async-result" data-testid="async-result">waiting</pre>
+  <script>
+    const delay = Number(new URLSearchParams(location.search).get('ms') || '3000');
+    const stateEl = document.getElementById('loader-state');
+    const btn = document.getElementById('confirm-ready');
+    setTimeout(() => {
+      stateEl.textContent = 'Report Ready (Q4-2026)';
+      btn.disabled = false;
+    }, Math.max(0, Math.min(delay, 10000)));
+    btn.addEventListener('click', () => {
+      document.getElementById('async-result').textContent = 'CONFIRMED:Q4-2026';
+    });
+  </script>
+</body>
+</html>

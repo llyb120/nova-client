@@ -359,7 +359,11 @@ mod tests {
         {
             let events = events.lock().unwrap();
             let items: Vec<_> = events.iter().filter(|e| e["type"] == "item").map(|e| &e["item"]).collect();
-            let labels: Vec<_> = items.iter().filter(|i| i["type"] == "system").map(|i| i["message"].as_str().unwrap()).collect();
+            let labels: Vec<_> = items
+                .iter()
+                .filter(|i| i["type"] == "system" && i["level"] != "answer-boundary")
+                .map(|i| i["message"].as_str().unwrap())
+                .collect();
             let expected: Vec<_> = [("m", "code"), ("code", "screen"), ("screen", "code"), ("code", "m")].iter()
                 .map(|(from, to)| format!("模型切换：{}/{from} → {}/{to}", s.model.model.provider, s.model.model.provider)).collect();
             assert_eq!(labels, expected, "label actual nested execution and restoration, not requested scenes");

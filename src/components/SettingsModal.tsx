@@ -15,7 +15,9 @@ import {
   ensureModelOptions,
   exportAntigravityAccounts,
   importAntigravityAccounts,
+  chromeExtStatus,
   installChromeExtensionWithJianlai,
+  openChromeExtensionQuickGuide,
   loginAntigravityAccount,
   modelChoices,
   refreshAntigravityAccounts,
@@ -229,6 +231,28 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       setChromeDepBusy(false);
     }
   };
+  const openChromeDepQuick = async () => {
+    setChromeDepBusy(true);
+    try {
+      const dep = await api.chromeDependencyStatus(true);
+      setChromeDep(dep);
+      await openChromeExtensionQuickGuide(dep);
+    } catch (error) {
+      void message(`打开扩展目录失败：${String(error)}`, { kind: "error" });
+    } finally {
+      setChromeDepBusy(false);
+    }
+  };
+  createEffect(chromeExtStatus, (live) => {
+    if (!live) return;
+    setChromeDep((prev) => prev ? {
+      ...prev,
+      connected: live.connected,
+      incognitoAllowed: live.incognitoAllowed ?? prev.incognitoAllowed,
+      installedVersion: live.installedVersion ?? prev.installedVersion,
+      outdated: live.outdated ?? prev.outdated,
+    } : prev);
+  });
   const modelsLocked = () => !!state.settings?.simpleMode;
   const allowedTab = (id: SettingsTab) => !modelsLocked() || !["lyra", "scenes"].includes(navTab(id));
   const visibleTabs = () => TABS.filter(t => allowedTab(t.id) && (!props.onboarding || ONBOARDING_STEPS[step()].tabs.includes(t.id)));
@@ -1549,6 +1573,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               <div class="field">
                 <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
                   <button type="button" class="btn secondary" disabled={chromeDepBusy()} onClick={() => void checkChromeDep()}>检测 Chrome 依赖</button>
+                  <button type="button" class="btn secondary" disabled={chromeDepBusy()} onClick={() => void openChromeDepQuick()}>复制路径并打开扩展目录</button>
                   <button type="button" class="btn primary" disabled={chromeDepBusy() || chromeDep()?.chromePath === null} onClick={() => void installChromeDep()}>用剑来自动安装</button>
                 </div>
                 <Show when={chromeDep()}>

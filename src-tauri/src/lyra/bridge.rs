@@ -283,6 +283,17 @@ pub(super) fn turn_event_sink<'a>(
     session_id: &'a str,
     total_usage: &'a Mutex<Value>,
 ) -> impl FnMut(TurnEvent) + Send + 'a {
+    turn_event_sink_with_permissions(emit, session_id, total_usage, None)
+}
+
+type PendingPermissions = Arc<Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<String>>>>;
+
+fn turn_event_sink_with_permissions<'a>(
+    emit: &'a Emit,
+    session_id: &'a str,
+    total_usage: &'a Mutex<Value>,
+    pending_permissions: Option<PendingPermissions>,
+) -> impl FnMut(TurnEvent) + Send + 'a {
     let turn_started = Instant::now();
     let mut agent_message_index = 0u64;
     let mut current_model = String::new();
@@ -421,6 +432,21 @@ pub(super) fn turn_event_sink<'a>(
                 "type": "timing", "phase": "context_compaction",
                 "elapsedMs": turn_started.elapsed().as_millis() as u64, "receipt": receipt,
             }));
+        }
+        TurnEvent::PermissionRequest { id, permission, metadata, reply } => {
+            if let Some(map) = &pending_permissions {
+                map.lock().unwrap().insert(id.clone(), reply);
+                emit(&json!({
+                    "type": "permission",
+                    "permission": {
+                        "id": id,
+                        "permission": permission,
+                        "metadata": metadata,
+                    }
+                }));
+            } else {
+                let _ = reply.send("reject".into());
+            }
         }
     }
 }
@@ -699,6 +725,34 @@ async fn handle_prompt(
     if !crate::lyra::history::pending_calls(history.items()).is_empty() {
         history.record(user_message(crate::lyra::turn::TURN_ABORTED_NOTE, &[]));
     }
+    let auto_confirm = request
+        .get("autoConfirmHighRisk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let confirm_mode = request
+        .get("confirmMode")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let confirm_token = request
+        .get("confirmToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let confirm_policy = if auto_confirm || confirm_mode == "off" {
+        crate::lyra::turn::ConfirmPolicy::Off
+    } else if confirm_mode == "mcp" {
+        crate::lyra::turn::ConfirmPolicy::McpPause {
+            allow_session: false,
+            approved_token: confirm_token,
+        }
+    } else if desktop && app.is_some() {
+        crate::lyra::turn::ConfirmPolicy::Ui {
+            allow_session: Arc::new(AtomicBool::new(false)),
+        }
+    } else {
+        crate::lyra::turn::ConfirmPolicy::Off
+    };
     let mut session = Session {
         http: routed.or_else(|| http.cloned()),
         summarizer: lightweight.unwrap_or_else(|| resolved.clone()),
@@ -734,25 +788,43 @@ async fn handle_prompt(
         governor: settings.effort_governor_enabled.then(crate::lyra::turn::EffortGovernor::default),
         max_tool_rounds,
         stuck_loop_guard: desktop,
+        confirm_policy,
     };
     if let Some(routing) = routing { routing.install(&mut session); }
     session.cache_key = session.context.memory_prompt_cache_key(&session.system_prompt, &tool_definitions);
 
     emit(&json!({ "type": "ready", "sessionId": ctx.session_id }));
 
-    // ---- steer / cancel 控制行消费（行源由调用方提供：stdin 或进程内通道） ----
+    // ---- steer / cancel / permission 控制行消费（行源由调用方提供：stdin 或进程内通道） ----
     let command_busy = Arc::new(AtomicBool::new(false));
     let command_revision = Arc::new(AtomicU64::new(0));
+    let pending_permissions: PendingPermissions = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let line_consumer = {
         let steer = steer.clone();
         let cancelled = cancelled.clone();
         let command_busy = command_busy.clone();
         let command_revision = command_revision.clone();
+        let pending_permissions = pending_permissions.clone();
         tokio::spawn(async move {
             while let Some(value) = line_rx.recv().await {
                 match value.get("action").and_then(Value::as_str) {
                     Some("cancel") => {
                         cancelled.store(true, Ordering::SeqCst);
+                        for (_, tx) in pending_permissions.lock().unwrap().drain() {
+                            let _ = tx.send("reject".into());
+                        }
+                    }
+                    Some("permission") => {
+                        if let Some(req_id) = value.get("requestId").and_then(Value::as_str) {
+                            let reply = value
+                                .get("reply")
+                                .and_then(Value::as_str)
+                                .unwrap_or("reject")
+                                .to_string();
+                            if let Some(tx) = pending_permissions.lock().unwrap().remove(req_id) {
+                                let _ = tx.send(reply);
+                            }
+                        }
                     }
                     Some("steer") => {
                         command_busy.store(true, Ordering::SeqCst);
@@ -785,10 +857,19 @@ async fn handle_prompt(
     let total_usage = Arc::new(Mutex::new(json!({})));
     let mut input = Some(user_message(&text, &images));
     let outcome = crate::usage::REQUEST_SETTLED.scope(request_usage_sink(emit, &total_usage), async {
-        let mut on_event = turn_event_sink(emit, &ctx.session_id, &total_usage);
+        let mut on_event = turn_event_sink_with_permissions(
+            emit,
+            &ctx.session_id,
+            &total_usage,
+            Some(pending_permissions.clone()),
+        );
         loop {
             let outcome = run_turn(&mut session, input.take(), &mut on_event).await;
-            if outcome.cancelled || outcome.error.is_some() || cancelled.load(Ordering::SeqCst) {
+            if outcome.cancelled
+                || outcome.error.is_some()
+                || outcome.pending_confirmation.is_some()
+                || cancelled.load(Ordering::SeqCst)
+            {
                 break outcome;
             }
             // steer 可能在 turn 最后一次 drain 后才进入队列：等控制通道安静后再判定结束，
@@ -805,21 +886,47 @@ async fn handle_prompt(
     let usage_of = |key: &str| total_usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (input_tokens, cache_read_tokens, cache_write_tokens) =
         (usage_of("input"), usage_of("cacheRead"), usage_of("cacheWrite"));
-    let cache_denominator = if input_tokens >= cache_read_tokens + cache_write_tokens {
-        input_tokens
+    // `input` in Lyra usage is always non-cached input tokens; total prompt tokens = input + cacheRead + cacheWrite.
+    let cache_denominator = input_tokens
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens);
+    let cache_hit_rate = if cache_denominator > 0 {
+        cache_read_tokens as f64 / cache_denominator as f64
     } else {
-        input_tokens + cache_read_tokens + cache_write_tokens
+        0.0
     };
+    let elapsed_ms = turn_started.elapsed().as_millis() as u64;
+    let rewrite_version = session.context.generation();
     emit(&json!({
         "type": "timing",
         "phase": "cache_shape",
-        "elapsedMs": turn_started.elapsed().as_millis() as u64,
+        "elapsedMs": elapsed_ms,
         "inputTokens": input_tokens,
         "cacheReadTokens": cache_read_tokens,
         "cacheWriteTokens": cache_write_tokens,
-        "cacheHitRate": if cache_denominator > 0 { cache_read_tokens as f64 / cache_denominator as f64 } else { 0.0 },
-        "rewriteVersion": session.context.generation(),
+        "cacheHitRate": cache_hit_rate,
+        "rewriteVersion": rewrite_version,
     }));
+    crate::session_diagnostics::record_metric_to(
+        &sessions_root,
+        &ctx.session_id,
+        "cache_shape",
+        json!({
+            "elapsedMs": elapsed_ms,
+            "inputTokens": input_tokens,
+            "cacheReadTokens": cache_read_tokens,
+            "cacheWriteTokens": cache_write_tokens,
+            "cacheHitRate": cache_hit_rate,
+            "rewriteVersion": rewrite_version,
+        }),
+    );
+    if desktop {
+        crate::tool_experience::analyze_session_outcomes_async(
+            sessions_root.clone(),
+            ctx.session_id.clone(),
+            session.history.items().to_vec(),
+        );
+    }
 
     if let Some(error) = outcome.error.filter(|_| !outcome.cancelled) {
         emit(&json!({ "ok": false, "error": format!("Lyra provider 请求失败：{error}") }));
@@ -831,11 +938,15 @@ async fn handle_prompt(
         );
         return Ok(());
     }
-    emit(&json!({
+    let mut done_payload = json!({
         "type": "done",
         "usage": if total_usage.as_object().map(|o| o.is_empty()).unwrap_or(true) { Value::Null } else { total_usage },
         "cancelled": outcome.cancelled,
-    }));
+    });
+    if let Some(action) = outcome.pending_confirmation {
+        done_payload["pendingConfirmation"] = serde_json::to_value(action).unwrap_or(Value::Null);
+    }
+    emit(&done_payload);
     crate::lyra::memory_dream::maybe_spawn(
         &session,
         app.as_ref(),
@@ -1338,7 +1449,20 @@ mod tests {
         let deltas = |parts: &[&str]| Some(parts.iter().map(|text| {
             json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]})
         }).collect());
-        let boundary = "中".repeat(GENERATE_TEXT_MAX_BYTES / 3);
+        // Build a non-periodic UTF-8 string of exact GENERATE_TEXT_MAX_BYTES so RepetitionGuard
+        // does not false-trip on trivial single-char repetition.
+        let mut boundary = String::with_capacity(GENERATE_TEXT_MAX_BYTES);
+        let mut counter: u32 = 0;
+        while boundary.len() < GENERATE_TEXT_MAX_BYTES {
+            let chunk = format!("字{counter:05x}");
+            let rem = GENERATE_TEXT_MAX_BYTES - boundary.len();
+            if chunk.len() <= rem {
+                boundary.push_str(&chunk);
+            } else {
+                boundary.push_str(&"a".repeat(rem));
+            }
+            counter += 1;
+        }
         assert_eq!(boundary.len(), GENERATE_TEXT_MAX_BYTES);
         let oversized = boundary.clone() + "中";
         let (url, bodies) = capturing_server(vec![

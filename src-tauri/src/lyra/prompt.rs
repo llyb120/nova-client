@@ -573,7 +573,12 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         ),
         Some("- read: 读取单个文件（图片直接返回图像）"),
         allow_browser.then_some("- browser_*（Chrome 浏览器）: 操作网页标签、查看带 [编号] 截图与 DOM、批执行指针/键盘动作与 JS 提取"),
-        allow_jianlai.then_some("- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read，命令能拿到的用 bash，Chrome 网页用 browser_*"),
+        allow_jianlai.then_some(match (coding_tools, allow_browser) {
+            (true, true) => "- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read，命令能拿到的用 bash，Chrome 网页用 browser_*",
+            (true, false) => "- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read，命令能拿到的用 bash",
+            (false, true) => "- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read，Chrome 网页用 browser_*",
+            (false, false) => "- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read",
+        }),
         if read_only || !coding_tools {
             None
         } else {
@@ -609,19 +614,29 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
     } else {
         String::new()
     };
-    let mut ui_rules = Vec::new();
+    let mut ui_rules: Vec<String> = Vec::new();
     if allow_browser {
-        ui_rules.push(crate::browser::tools::RULES);
+        ui_rules.push(crate::browser::tools::RULES.into());
     }
     if allow_jianlai {
-        ui_rules.push(crate::jianlai_tools::RULES);
+        let rules = match (coding_tools, allow_browser) {
+            (true, true) => crate::jianlai_tools::RULES.to_string(),
+            (true, false) => crate::jianlai_tools::RULES
+                .replace("，Chrome 网页用 browser_*", "")
+                .replace("；与 browser_* 不能并行，换工具后先观察", ""),
+            (false, true) => crate::jianlai_tools::RULES.replace("，命令用 bash", ""),
+            (false, false) => crate::jianlai_tools::RULES
+                .replace("，命令用 bash，Chrome 网页用 browser_*", "")
+                .replace("；与 browser_* 不能并行，换工具后先观察", ""),
+        };
+        ui_rules.push(rules);
     }
     if allow_browser || allow_jianlai {
-        ui_rules.push(crate::jianlai::COMPLETION_GUIDANCE);
-        ui_rules.push(SCREENSHOT_RULES);
+        ui_rules.push(crate::jianlai::COMPLETION_GUIDANCE.into());
+        ui_rules.push(SCREENSHOT_RULES.into());
     }
     if allow_browser && allow_jianlai {
-        ui_rules.push(CROSS_TOOL_HANDOFF_RULES);
+        ui_rules.push(CROSS_TOOL_HANDOFF_RULES.into());
     }
     let mut stable: Vec<String> = vec![
         format!("Available tools:\n{}", tool_lines.join("\n")),
@@ -635,7 +650,19 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         }
         .into(),
         if !coding_tools {
-            String::new()
+            if allow_browser || allow_jianlai {
+                let ui_batch_hint = match (allow_browser, allow_jianlai) {
+                    (true, true) => "browser_act(steps) / jianlai_act(actions)",
+                    (true, false) => "browser_act(steps)",
+                    (false, true) => "jianlai_act(actions)",
+                    (false, false) => "批动作接口",
+                };
+                format!(
+                    "减少模型往返、合理批处理：\n- 同屏已确定的连续界面步骤用 {ui_batch_hint} 一次批执行；互不依赖的只读查询（read / 列表 / 经验检索 / 无头多标签）可同轮并行发出。\n- 界面工具返回不等于业务成功，必须基于最新截图/状态回读确认；失败时只修复失败分支，不盲目重放不可逆操作。"
+                )
+            } else {
+                String::new()
+            }
         } else {
             "- 搜索与遍历讲究成本：搜文本或文件优先用 `rg` / `rg --files`，比 `grep -r`、`Get-ChildItem -Recurse` 快两个数量级——后两者的排除/`-Include` 是遍历后过滤，等同全量走路（Windows/PowerShell 下 `rg` 同样在 PATH 上；只列已跟踪文件可用 `git ls-files`）。构建产物、依赖、缓存、生成文件和大型二进制目录一般不必扫，除非任务确实需要。\n- `| head`、`| tail` 和输出截断只限制展示，不限制工作量；递归命令须限定路径、glob、文件类型或排除目录并设较短 timeout；超时后不得原样重试，须缩小范围或换更合适的工具。".into()
         },
@@ -651,7 +678,19 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         ui_rules.join("\n"),
         if coding_tools { "先理解再修改，保持改动聚焦。" } else { "" }.into(),
         if !coding_tools {
-            String::new()
+            if allow_browser || allow_jianlai {
+                let ui_batch_hint = match (allow_browser, allow_jianlai) {
+                    (true, true) => "browser_act(steps) / jianlai_act(actions)",
+                    (true, false) => "browser_act(steps)",
+                    (false, true) => "jianlai_act(actions)",
+                    (false, false) => "批动作接口",
+                };
+                format!(
+                    "减少模型往返、合理批处理：\n- 同屏已确定的连续界面步骤用 {ui_batch_hint} 一次批执行；互不依赖的只读查询（read / 列表 / 经验检索 / 无头多标签）可同轮并行发出。\n- 界面工具返回不等于业务成功，必须基于最新截图/状态回读确认；失败时只修复失败分支，不盲目重放不可逆操作。"
+                )
+            } else {
+                String::new()
+            }
         } else {
             let ui_batch_hint = match (allow_browser, allow_jianlai) {
                 (true, true) => "browser_act(steps) / jianlai_act(actions)",
@@ -677,7 +716,19 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
             String::new()
         },
         if !coding_tools {
-            String::new()
+            if allow_browser || allow_jianlai {
+                let ui_batch_hint = match (allow_browser, allow_jianlai) {
+                    (true, true) => "browser_act(steps) / jianlai_act(actions)",
+                    (true, false) => "browser_act(steps)",
+                    (false, true) => "jianlai_act(actions)",
+                    (false, false) => "批动作接口",
+                };
+                format!(
+                    "减少模型往返、合理批处理：\n- 同屏已确定的连续界面步骤用 {ui_batch_hint} 一次批执行；互不依赖的只读查询（read / 列表 / 经验检索 / 无头多标签）可同轮并行发出。\n- 界面工具返回不等于业务成功，必须基于最新截图/状态回读确认；失败时只修复失败分支，不盲目重放不可逆操作。"
+                )
+            } else {
+                String::new()
+            }
         } else {
             match &options.shell {
                 Some(shell) if shell.kind == ShellKind::PowerShell => format!(
@@ -742,6 +793,7 @@ pub fn attach_dynamic(messages: &mut Vec<Value>, text: &str) {
     messages.push(json!({ "role": "user", "content": [{ "type": "text", "text": text }] }));
 }
 
+#[derive(Clone)]
 pub struct SystemPromptOptions {
     pub cwd: String,
     pub read_only: bool,
@@ -1030,14 +1082,24 @@ mod tests {
 
         let (minimal_chrome, _) = build_system_prompt(&SystemPromptOptions {
             minimal_scope: Some("chrome".into()),
-            ..base
+            ..base.clone()
         });
         assert!(minimal_chrome.contains("- browser_*"));
         assert!(!minimal_chrome.contains("- jianlai_*"));
         assert!(!minimal_chrome.contains("- bash:"));
         assert!(!minimal_chrome.contains("修改文件："));
+        assert!(minimal_chrome.contains("browser_act(steps)"));
         assert!(minimal_chrome.contains(crate::jianlai::COMPLETION_GUIDANCE));
         assert!(minimal_chrome.contains(SCREENSHOT_RULES));
+
+        let (minimal_desktop, _) = build_system_prompt(&SystemPromptOptions {
+            minimal_scope: Some("desktop".into()),
+            ..base
+        });
+        assert!(minimal_desktop.contains("- jianlai_*"));
+        assert!(!minimal_desktop.contains("用 bash"), "minimal desktop prompt must not tell model to use stripped bash");
+        assert!(!minimal_desktop.contains("browser_*"), "minimal desktop prompt must not reference stripped browser_*");
+        assert!(minimal_desktop.contains("jianlai_act(actions)"), "minimal desktop prompt must keep UI batching guidance");
     }
 }
 

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>01 Multi-step Form</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    .step { display: none; border: 1px solid #d0d7de; padding: 16px; border-radius: 8px; max-width: 460px; }
+    .step.active { display: block; }
+    label { display: block; margin: 10px 0 4px; }
+    input, select { width: 100%; padding: 6px; box-sizing: border-box; }
+    button { margin-top: 12px; padding: 8px 16px; }
+  </style>
+</head>
+<body>
+  <h1>01. Multi-step Form</h1>
+  <section id="step-1" class="step active">
+    <label for="full-name">Full Name</label>
+    <input id="full-name" name="fullName" placeholder="Ada Lovelace" />
+    <label for="department">Department</label>
+    <select id="department" name="department">
+      <option value="">Select…</option>
+      <option value="engineering">Engineering</option>
+      <option value="research">Research</option>
+    </select>
+    <button id="next-step" type="button">Next Step</button>
+  </section>
+  <section id="step-2" class="step">
+    <label for="project-code">Project Code</label>
+    <input id="project-code" name="projectCode" placeholder="NOVA-2026" />
+    <label><input id="agree" type="checkbox" style="width:auto" /> Confirm details are accurate</label>
+    <button id="submit-form" type="button">Submit Application</button>
+  </section>
+  <pre id="result" data-testid="form-result"></pre>
+  <script>
+    document.getElementById('next-step').addEventListener('click', () => {
+      document.getElementById('step-1').classList.remove('active');
+      document.getElementById('step-2').classList.add('active');
+    });
+    document.getElementById('submit-form').addEventListener('click', () => {
+      const payload = {
+        fullName: document.getElementById('full-name').value.trim(),
+        department: document.getElementById('department').value,
+        projectCode: document.getElementById('project-code').value.trim(),
+        agreed: document.getElementById('agree').checked,
+      };
+      document.getElementById('result').textContent = JSON.stringify({ ok: true, payload });
+    });
+  </script>
+</body>
+</html>

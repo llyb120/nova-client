@@ -134,7 +134,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: update-zip-${{ matrix.name }}
-          path: release/*.zip
+          path: release/nova*${{ needs.prepare.outputs.version }}.zip
           if-no-files-found: error
 
       - name: Upload macOS DMG

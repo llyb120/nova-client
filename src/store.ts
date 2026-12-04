@@ -2614,8 +2614,71 @@ export async function sendPromptTo(threadId: string, text: string, images: Promp
   await deliverPrompt(threadId, text, images);
 }
 
-/** 在临时目录检查并安装扩展；简易模式用中转站模型，手动模式用「剑来」模型。 */
-export async function installChromeExtensionWithJianlai(status: { chromePath: string | null; extensionDir: string; extensionId: string; bundledVersion?: string | null }) {
+export interface ChromeExtLiveStatus {
+  connected: boolean;
+  incognitoAllowed?: boolean | null;
+  installedVersion?: string | null;
+  bundledVersion?: string | null;
+  outdated?: boolean;
+  extensionDir?: string;
+  extensionId?: string;
+}
+
+/** 实时 Chrome 扩展连接状态（由后端 `browser:ext-status` 事件主动推送）。 */
+export const [chromeExtStatus, setChromeExtStatus] = createSignal<ChromeExtLiveStatus | null>(null);
+
+/** 0-LLM 确定性冷启动：复制扩展路径并在资源管理器打开扩展目录，避免每次装扩展都跑 60s LLM RPA。 */
+export async function openChromeExtensionQuickGuide(status: {
+  extensionDir: string;
+  bundledVersion?: string | null;
+}): Promise<void> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(status.extensionDir);
+    }
+  } catch {
+    // 忽略无焦点剪贴板权限错误，仍然打开目录
+  }
+  try {
+    await api.openInExplorer(status.extensionDir);
+  } catch {
+    // 忽略打开目录失败
+  }
+  showToast(
+    `已复制扩展目录并打开文件夹：在 Chrome 打开 chrome://extensions → 开启右上角「开发者模式」→ 点「加载已解压的扩展程序」粘贴路径即可（版本 ${status.bundledVersion ?? "最新"}）`,
+    9000,
+  );
+}
+
+/** 在临时目录检查并安装扩展：默认优先确定性检查/快速引导，需全自动操作时可由剑来接管。 */
+export async function installChromeExtensionWithJianlai(
+  status: {
+    chromePath: string | null;
+    extensionDir: string;
+    extensionId: string;
+    bundledVersion?: string | null;
+    connected?: boolean;
+    incognitoAllowed?: boolean | null;
+    outdated?: boolean;
+  },
+  options?: { useJianlaiAssist?: boolean },
+) {
+  if (status.connected && status.incognitoAllowed && status.outdated === false) {
+    showToast("Nova Chrome 扩展已是最新版本并已开启无痕模式 ✓", 4000);
+    return;
+  }
+  if (options?.useJianlaiAssist === false) {
+    await openChromeExtensionQuickGuide(status);
+    return;
+  }
+  // 顺手复制目录作为零摩擦兜底，再启动精简剑来辅助会话。
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(status.extensionDir);
+    }
+  } catch {
+    // ignore
+  }
   const version = status.bundledVersion ?? "Nova 自带版本";
   const { agentKind, model } = state.settings?.simpleMode ? await fetchSimpleModeTarget(api) : sceneModel("computer");
   const id = await createThread(await api.scratchDir(), agentKind, model, "build", "");
@@ -3351,6 +3414,12 @@ export async function initStore() {
 
     listen<{ requestKey: string }>("acp:permission-resolved", (e) => {
       setState(s => { s.permissions = s.permissions.filter(p => p.requestKey !== e.payload.requestKey); });
+    }),
+
+    listen<ChromeExtLiveStatus>("browser:ext-status", (e) => {
+      if (e.payload && typeof e.payload.connected === "boolean") {
+        setChromeExtStatus(e.payload);
+      }
     }),
 
     // 后端可用性只用于设置页的 CLI 缺失提示；选择器是否展示完全由启用开关决定。

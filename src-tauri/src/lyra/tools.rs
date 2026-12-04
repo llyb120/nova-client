@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-#[path = "exec.rs"]
-
 static POLARIS_TOOL: std::sync::LazyLock<Value> = std::sync::LazyLock::new(||
     serde_json::from_str(include_str!("../../../scripts/polaris-tool.json")).expect("bundled Polaris definition"));
 
@@ -1194,30 +1192,375 @@ pub(crate) fn visual_tool_timeout(args: &Value) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-async fn run_visual_with_guard<F>(
+/// RAII guard: sets `call_cancel = true` if the visual tool future times out, is cancelled,
+/// or is dropped early — preventing background mouse/keyboard threads from executing ghost inputs
+/// after the timeout returns and the physical desktop lock is released.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// High-risk irreversible visual action metadata used for layered confirmation (UI / MCP).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighRiskAction {
+    pub tool: String,
+    pub reason: String,
+    pub summary: String,
+    pub confirm_token: String,
+}
+
+fn stable_confirm_token(tool: &str, args: &Value) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in tool.as_bytes().iter().chain(b":").chain(args.to_string().as_bytes()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("hr-{hash:016x}")
+}
+
+fn contains_high_risk_cue(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    const PATTERNS: &[(&str, &str)] = &[
+        ("确认支付", "支付/资金操作"),
+        ("立即支付", "支付/资金操作"),
+        ("提交订单", "支付/下单操作"),
+        ("确认付款", "支付/资金操作"),
+        ("确认转账", "转账/资金操作"),
+        ("发起转账", "转账/资金操作"),
+        ("立即转账", "转账/资金操作"),
+        ("确认提现", "提现/资金操作"),
+        ("confirm payment", "支付/资金操作"),
+        ("pay now", "支付/资金操作"),
+        ("place order", "支付/下单操作"),
+        ("wire transfer", "转账/资金操作"),
+        ("send money", "转账/资金操作"),
+        ("永久删除", "不可逆删除操作"),
+        ("彻底删除", "不可逆删除操作"),
+        ("删除账号", "不可逆账号操作"),
+        ("注销账号", "不可逆账号操作"),
+        ("删除仓库", "不可逆删除操作"),
+        ("delete account", "不可逆账号操作"),
+        ("delete repository", "不可逆删除操作"),
+        ("permanently delete", "不可逆删除操作"),
+        ("drop database", "不可逆删除操作"),
+        ("确认发送", "对外不可逆发送操作"),
+        ("立即发布", "对外公开发布操作"),
+        ("公开发布", "对外公开发布操作"),
+        ("publish now", "对外公开发布操作"),
+        ("send email", "对外不可逆发送操作"),
+    ];
+    for (needle, reason) in PATTERNS {
+        if lower.contains(needle) {
+            return Some(*reason);
+        }
+    }
+    None
+}
+
+/// Inspect a visual tool call for explicit `confirm: true` or irreversible destructive/financial
+/// actions. Normal clicks/typing/scrolling without high-risk cues return `None`.
+pub(crate) fn detect_high_risk_action(name: &str, args: &Value) -> Option<HighRiskAction> {
+    if !matches!(name, "browser_act" | "jianlai_act" | "jianlai") {
+        return None;
+    }
+    let items = args
+        .get("steps")
+        .or_else(|| args.get("actions"))
+        .and_then(Value::as_array);
+    let explicit_confirm = args.get("confirm").and_then(Value::as_bool) == Some(true)
+        || items.is_some_and(|list| {
+            list.iter()
+                .any(|item| item.get("confirm").and_then(Value::as_bool) == Some(true))
+        });
+
+    let mut has_commit_step = false;
+    let mut destructive_hotkey = false;
+    if let Some(list) = items {
+        for item in list {
+            let kind = item
+                .get("op")
+                .or_else(|| item.get("action"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match kind {
+                "click" | "double_click" => has_commit_step = true,
+                "dialog" if item.get("accept").and_then(Value::as_bool) != Some(false) => {
+                    has_commit_step = true;
+                }
+                "type" if item.get("submit").and_then(Value::as_bool) == Some(true) => {
+                    has_commit_step = true;
+                }
+                "press" => {
+                    let key = item
+                        .get("key")
+                        .or_else(|| item.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    if key == "enter" || key == "return" || key.ends_with("+enter") {
+                        has_commit_step = true;
+                    }
+                    if key == "shift+delete" || key == "shift+del" {
+                        destructive_hotkey = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let notes = args
+        .get("notes")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let reason = if explicit_confirm {
+        Some("动作已标记为需要人工确认（confirm=true）")
+    } else if destructive_hotkey {
+        Some("快捷键 Shift+Delete 将永久删除目标且无法从回收站恢复")
+    } else if has_commit_step {
+        contains_high_risk_cue(notes)
+    } else {
+        None
+    }?;
+
+    let summary = if notes.is_empty() {
+        format!("{name}: {reason}")
+    } else {
+        let preview: String = notes.chars().take(120).collect();
+        format!("{name}（{reason}）：{preview}")
+    };
+    Some(HighRiskAction {
+        tool: name.to_string(),
+        reason: reason.to_string(),
+        summary,
+        confirm_token: stable_confirm_token(name, args),
+    })
+}
+
+/// Lenient cross-tool argument alias normalization between `browser_act` and `jianlai_act`.
+/// Remaps ONLY well-known cross-tool aliases (`actions`↔`steps`, `action`↔`op`, `double_click`↔`click+clicks:2`,
+/// `hover`↔`move`, `screenshot`↔`feedback`, `press.text`→`press.key`, drag/scroll axis aliases)
+/// and strips the orchestrator-only `confirm` flag. Unknown/bogus fields are NEVER dropped so strict
+/// schema validation continues to reject invalid arguments.
+pub(crate) fn normalize_visual_args(name: &str, args: &Value) -> Value {
+    let mut out = args.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    obj.remove("confirm");
+    if name == "browser_act" {
+        if !obj.contains_key("steps") {
+            if let Some(actions) = obj.remove("actions") {
+                obj.insert("steps".into(), actions);
+            }
+        }
+        if !obj.contains_key("screenshot") {
+            match obj.get("feedback").and_then(Value::as_str) {
+                Some("none") => {
+                    obj.remove("feedback");
+                    obj.insert("screenshot".into(), json!(false));
+                }
+                Some("screenshot") => {
+                    obj.remove("feedback");
+                    obj.insert("screenshot".into(), json!(true));
+                }
+                _ => {}
+            }
+        }
+        if let Some(steps) = obj.get_mut("steps").and_then(Value::as_array_mut) {
+            for step in steps {
+                let Some(map) = step.as_object_mut() else { continue };
+                map.remove("confirm");
+                if !map.contains_key("op") {
+                    if let Some(action) = map.remove("action") {
+                        map.insert("op".into(), action);
+                    }
+                }
+                let op = map.get("op").and_then(Value::as_str).map(str::to_string);
+                match op.as_deref() {
+                    Some("double_click") => {
+                        map.insert("op".into(), json!("click"));
+                        map.entry("clicks").or_insert_with(|| json!(2));
+                    }
+                    Some("move") => {
+                        map.insert("op".into(), json!("hover"));
+                    }
+                    Some("press") => {
+                        if !map.contains_key("key") {
+                            if let Some(text) = map.remove("text") {
+                                map.insert("key".into(), text);
+                            }
+                        }
+                    }
+                    Some("drag") => {
+                        if !map.contains_key("x1") && map.contains_key("x") && map.contains_key("toX") {
+                            if let Some(v) = map.remove("x") { map.insert("x1".into(), v); }
+                            if let Some(v) = map.remove("y") { map.insert("y1".into(), v); }
+                            if let Some(v) = map.remove("toX") { map.insert("x2".into(), v); }
+                            if let Some(v) = map.remove("toY") { map.insert("y2".into(), v); }
+                        }
+                    }
+                    Some("scroll") => {
+                        if !map.contains_key("dy") && !map.contains_key("dx") {
+                            if let Some(delta) = map.remove("delta").and_then(|v| v.as_i64()) {
+                                let pixels = delta.saturating_mul(100).clamp(-2400, 2400);
+                                let horizontal = map.remove("axis").and_then(|v| v.as_str().map(|s| s == "horizontal")).unwrap_or(false);
+                                map.insert(if horizontal { "dx" } else { "dy" }.into(), json!(pixels));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else if name == "jianlai_act" {
+        if !obj.contains_key("actions") {
+            if let Some(steps) = obj.remove("steps") {
+                obj.insert("actions".into(), steps);
+            }
+        }
+        if !obj.contains_key("feedback") {
+            if let Some(screenshot) = obj.get("screenshot").and_then(Value::as_bool) {
+                obj.remove("screenshot");
+                obj.insert("feedback".into(), json!(if screenshot { "screenshot" } else { "none" }));
+            }
+        }
+        if let Some(actions) = obj.get_mut("actions").and_then(Value::as_array_mut) {
+            for item in actions {
+                let Some(map) = item.as_object_mut() else { continue };
+                map.remove("confirm");
+                if !map.contains_key("action") {
+                    if let Some(op) = map.remove("op") {
+                        map.insert("action".into(), op);
+                    }
+                }
+                let action = map.get("action").and_then(Value::as_str).map(str::to_string);
+                match action.as_deref() {
+                    Some("click") => {
+                        if let Some(clicks) = map.remove("clicks").and_then(|v| v.as_u64()) {
+                            if clicks >= 2 {
+                                map.insert("action".into(), json!("double_click"));
+                            }
+                        }
+                    }
+                    Some("hover") => {
+                        map.insert("action".into(), json!("move"));
+                    }
+                    Some("press") => {
+                        if !map.contains_key("key") {
+                            if let Some(text) = map.remove("text") {
+                                map.insert("key".into(), text);
+                            }
+                        }
+                    }
+                    Some("drag") => {
+                        if !map.contains_key("x") && map.contains_key("x1") && map.contains_key("x2") {
+                            for (from, to) in [("x1", "x"), ("y1", "y"), ("x2", "toX"), ("y2", "toY")] {
+                                if let Some(v) = map.remove(from).and_then(|v| v.as_f64()) {
+                                    map.insert(to.into(), json!(v.round() as i64));
+                                }
+                            }
+                        }
+                    }
+                    Some("scroll") => {
+                        if !map.contains_key("delta") {
+                            if let Some(dy) = map.remove("dy").and_then(|v| v.as_i64()) {
+                                let steps = if dy == 0 { 0 } else { (dy / 100).clamp(-100, 100) };
+                                let steps = if dy != 0 && steps == 0 { dy.signum() } else { steps };
+                                map.insert("delta".into(), json!(steps));
+                                map.entry("axis").or_insert_with(|| json!("vertical"));
+                            } else if let Some(dx) = map.remove("dx").and_then(|v| v.as_i64()) {
+                                let steps = if dx == 0 { 0 } else { (dx / 100).clamp(-100, 100) };
+                                let steps = if dx != 0 && steps == 0 { dx.signum() } else { steps };
+                                map.insert("delta".into(), json!(steps));
+                                map.insert("axis".into(), json!("horizontal"));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn run_visual_with_guard<F, Fut>(
     name: &str,
     timeout: std::time::Duration,
     cancelled: Option<&Arc<AtomicBool>>,
-    fut: F,
+    build_fut: F,
 ) -> Result<Value, String>
 where
-    F: std::future::Future<Output = Result<Value, String>>,
+    F: FnOnce(Arc<AtomicBool>) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
 {
     if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Err("已取消".into());
     }
+    let call_cancel = Arc::new(AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(call_cancel.clone());
+    let fut = build_fut(call_cancel.clone());
     match cancelled {
         Some(cancel) => tokio::select! {
             res = tokio::time::timeout(timeout, fut) => match res {
                 Ok(inner) => inner,
-                Err(_) => Err(format!("自动化工具 {name} 执行超过 {}s 超时，已中止等待；请先观察当前状态再决定下一步（切勿盲目重放不可逆操作）。", timeout.as_secs())),
+                Err(_) => {
+                    call_cancel.store(true, Ordering::SeqCst);
+                    Err(format!("自动化工具 {name} 执行超过 {}s 超时，已中止等待；请先观察当前状态再决定下一步（切勿盲目重放不可逆操作）。", timeout.as_secs()))
+                }
             },
-            _ = crate::lyra::provider::wait_cancelled(cancel) => Err("已取消".into()),
+            _ = crate::lyra::provider::wait_cancelled(cancel) => {
+                call_cancel.store(true, Ordering::SeqCst);
+                Err("已取消".into())
+            }
         },
         None => match tokio::time::timeout(timeout, fut).await {
             Ok(inner) => inner,
-            Err(_) => Err(format!("自动化工具 {name} 执行超过 {}s 超时，已中止等待；请先观察当前状态再决定下一步（切勿盲目重放不可逆操作）。", timeout.as_secs())),
+            Err(_) => {
+                call_cancel.store(true, Ordering::SeqCst);
+                Err(format!("自动化工具 {name} 执行超过 {}s 超时，已中止等待；请先观察当前状态再决定下一步（切勿盲目重放不可逆操作）。", timeout.as_secs()))
+            }
         },
+    }
+}
+
+/// Raw visual tool execution shared by Lyra turn and `context_service`.
+/// Applies cross-tool alias normalization, dynamic hard timeout, and derived per-call cancellation
+/// so timeouts or dropped futures immediately halt background input threads.
+pub(crate) async fn execute_visual_raw(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    owner: &str,
+    cancelled: Option<&Arc<AtomicBool>>,
+) -> Result<Value, String> {
+    let normalized = normalize_visual_args(name, args);
+    let timeout = visual_tool_timeout(&normalized);
+    if crate::browser::tools::is_tool(name) {
+        run_visual_with_guard(name, timeout, cancelled, |call_cancel| {
+            crate::browser::execute_tool_cancellable(root, name, &normalized, owner, Some(call_cancel))
+        })
+        .await
+    } else {
+        let mapped = crate::jianlai_tools::arguments(name, &normalized)?;
+        run_visual_with_guard(name, timeout, cancelled, |call_cancel| async move {
+            crate::jianlai::execute_cancellable(root, &mapped, owner, Some(call_cancel))
+                .await
+                .map(|value| {
+                    if name == "jianlai" {
+                        value
+                    } else {
+                        crate::jianlai_tools::result(value, &mapped)
+                    }
+                })
+        })
+        .await
     }
 }
 
@@ -1231,30 +1574,7 @@ pub(crate) async fn execute_visual(
     owner: &str,
     cancelled: Option<&Arc<AtomicBool>>,
 ) -> ToolOutcome {
-    let timeout = visual_tool_timeout(args);
-    let result = if crate::browser::tools::is_tool(name) {
-        run_visual_with_guard(
-            name,
-            timeout,
-            cancelled,
-            crate::browser::execute_tool_cancellable(root, name, args, owner, cancelled.cloned()),
-        )
-        .await
-    } else {
-        let mapped = match crate::jianlai_tools::arguments(name, args) {
-            Ok(mapped) => mapped,
-            Err(error) => return ToolOutcome::error(error),
-        };
-        run_visual_with_guard(name, timeout, cancelled, async {
-            crate::jianlai::execute_cancellable(root, &mapped, owner, cancelled.cloned())
-                .await
-                .map(|value| {
-                    if name == "jianlai" { value } else { crate::jianlai_tools::result(value, &mapped) }
-                })
-        })
-        .await
-    };
-    match result {
+    match execute_visual_raw(root, name, args, owner, cancelled).await {
         Ok(value) => ToolOutcome::text(value.to_string()).with_details(slim_visual_details(value)),
         Err(error) => ToolOutcome::error(error),
     }
@@ -1661,8 +1981,15 @@ mod tool_tests {
         let run = super::spawn_bash(root.path(), &shell, slong, 20, "take-test").unwrap();
         super::detach_bash(run, None, true);
         assert!(super::take_finished_bash("take-test").await.is_none(), "仍在跑时不应交付");
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-        let delivered = super::take_finished_bash("take-test").await.expect("结束后应自动可取");
+        let mut delivered = None;
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if let Some(text) = super::take_finished_bash("take-test").await {
+                delivered = Some(text);
+                break;
+            }
+        }
+        let delivered = delivered.expect("结束后应自动可取");
         assert!(delivered.contains("已完成") || delivered.contains("exit="), "{delivered}");
         assert_eq!(super::pending_bash("take-test"), None);
         assert!(super::take_finished_bash("take-test").await.is_none(), "不应重复交付");
@@ -2026,35 +2353,139 @@ mod browser_governance_tests {
     }
 
     #[tokio::test]
-    async fn visual_guard_honors_cancellation_and_timeout() {
+    async fn visual_guard_honors_cancellation_timeout_and_derived_drop_cancel() {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             cancel_bg.store(true, Ordering::SeqCst);
         });
+        let seen_parent_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> = Default::default();
+        let seen_slot = seen_parent_cancel.clone();
         let err = run_visual_with_guard(
             "browser_act",
             std::time::Duration::from_secs(5),
             Some(&cancel),
-            std::future::pending::<Result<Value, String>>(),
+            move |call_cancel| {
+                *seen_slot.lock().unwrap() = Some(call_cancel);
+                std::future::pending::<Result<Value, String>>()
+            },
         )
         .await
         .unwrap_err();
         assert_eq!(err, "已取消");
+        assert!(
+            seen_parent_cancel.lock().unwrap().as_ref().unwrap().load(Ordering::SeqCst),
+            "parent cancel must propagate to derived call_cancel"
+        );
 
+        let seen_timeout_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> = Default::default();
+        let timeout_slot = seen_timeout_cancel.clone();
         let timeout_err = run_visual_with_guard(
             "jianlai_act",
             std::time::Duration::from_millis(25),
             None,
-            std::future::pending::<Result<Value, String>>(),
+            move |call_cancel| {
+                *timeout_slot.lock().unwrap() = Some(call_cancel);
+                std::future::pending::<Result<Value, String>>()
+            },
         )
         .await
         .unwrap_err();
         assert!(timeout_err.contains("超时"), "{timeout_err}");
+        assert!(
+            seen_timeout_cancel.lock().unwrap().as_ref().unwrap().load(Ordering::SeqCst),
+            "timeout must flip derived call_cancel=true immediately to halt ghost input threads"
+        );
+
+        // Dropping an in-flight guard future (e.g. task abort) must also trigger CancelOnDrop.
+        let seen_drop_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> = Default::default();
+        let drop_slot = seen_drop_cancel.clone();
+        let mut fut = Box::pin(run_visual_with_guard(
+            "jianlai_act",
+            std::time::Duration::from_secs(30),
+            None,
+            move |call_cancel| {
+                *drop_slot.lock().unwrap() = Some(call_cancel);
+                std::future::pending::<Result<Value, String>>()
+            },
+        ));
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(10), &mut fut).await;
+        drop(fut);
+        assert!(
+            seen_drop_cancel.lock().unwrap().as_ref().unwrap().load(Ordering::SeqCst),
+            "dropping future must set derived call_cancel=true via CancelOnDrop"
+        );
+
         assert_eq!(
             visual_tool_timeout(&json!({"steps":[{"op":"wait","ms":10000},{"op":"wait","ms":5000}]})),
             std::time::Duration::from_secs(75)
         );
+    }
+
+    #[test]
+    fn visual_alias_normalization_and_high_risk_detection() {
+        let norm_browser = normalize_visual_args(
+            "browser_act",
+            &json!({
+                "actions": [
+                    {"action": "double_click", "id": 3},
+                    {"action": "press", "text": "Enter"},
+                    {"action": "scroll", "delta": 5}
+                ],
+                "feedback": "none",
+                "confirm": true
+            }),
+        );
+        assert!(norm_browser.get("actions").is_none());
+        assert!(norm_browser.get("confirm").is_none());
+        assert_eq!(norm_browser["screenshot"], false);
+        assert_eq!(norm_browser["steps"][0]["op"], "click");
+        assert_eq!(norm_browser["steps"][0]["clicks"], 2);
+        assert_eq!(norm_browser["steps"][1]["key"], "Enter");
+        assert_eq!(norm_browser["steps"][2]["dy"], 500);
+
+        let norm_jianlai = normalize_visual_args(
+            "jianlai_act",
+            &json!({
+                "steps": [
+                    {"op": "click", "id": 1, "clicks": 2},
+                    {"op": "hover", "id": 2},
+                    {"op": "press", "text": "Ctrl+C"},
+                    {"op": "scroll", "dy": 600}
+                ],
+                "screenshot": false
+            }),
+        );
+        assert!(norm_jianlai.get("steps").is_none());
+        assert_eq!(norm_jianlai["feedback"], "none");
+        assert_eq!(norm_jianlai["actions"][0]["action"], "double_click");
+        assert_eq!(norm_jianlai["actions"][1]["action"], "move");
+        assert_eq!(norm_jianlai["actions"][2]["key"], "Ctrl+C");
+        assert_eq!(norm_jianlai["actions"][3]["delta"], 6);
+
+        // Unknown fields must NOT be silently stripped.
+        let keeps_bogus = normalize_visual_args("browser_act", &json!({"steps":[{"op":"click","bogus":0}]}));
+        assert_eq!(keeps_bogus["steps"][0]["bogus"], 0);
+
+        // High-risk detection catches explicit confirm, payment/delete commits, and Shift+Delete,
+        // while allowing benign clicks/typing.
+        assert!(detect_high_risk_action("browser_act", &json!({"steps":[{"op":"click","id":1}],"notes":"点击搜索"})).is_none());
+        let pay = detect_high_risk_action(
+            "browser_act",
+            &json!({"steps":[{"op":"click","id":9}],"notes":"点击确认支付并提交订单"}),
+        )
+        .expect("payment commit should trigger high-risk confirmation");
+        assert!(pay.confirm_token.starts_with("hr-"));
+        assert!(detect_high_risk_action(
+            "jianlai_act",
+            &json!({"actions":[{"action":"press","key":"Shift+Delete"}]})
+        )
+        .is_some());
+        assert!(detect_high_risk_action(
+            "browser_act",
+            &json!({"steps":[{"op":"click","id":2}],"confirm":true})
+        )
+        .is_some());
     }
 }

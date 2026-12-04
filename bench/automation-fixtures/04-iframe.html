@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>04 Nested Iframe Table</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    iframe { width: 520px; height: 260px; border: 1px solid #d0d7de; }
+  </style>
+</head>
+<body>
+  <h1>04. Nested Iframe Table</h1>
+  <iframe id="data-frame" title="Quarterly Metrics" srcdoc="
+    <!doctype html><html><body style='font-family:system-ui,sans-serif;margin:12px'>
+    <table border='1' cellpadding='6' cellspacing='0'>
+      <thead><tr><th>SKU</th><th>Region</th><th>Units</th><th>Action</th></tr></thead>
+      <tbody>
+        <tr><td>NV-101</td><td>APAC</td><td>420</td><td><button id='pick-101' onclick=&quot;parent.postMessage({sku:'NV-101',units:420},'*')&quot;>Select</button></td></tr>
+        <tr><td>NV-202</td><td>EMEA</td><td>885</td><td><button id='pick-202' onclick=&quot;parent.postMessage({sku:'NV-202',units:885},'*')&quot;>Select</button></td></tr>
+      </tbody>
+    </table></body></html>"></iframe>
+  <pre id="iframe-picked" data-testid="iframe-picked">none</pre>
+  <script>
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.sku) {
+        document.getElementById('iframe-picked').textContent = JSON.stringify(e.data);
+      }
+    });
+  </script>
+</body>
+</html>

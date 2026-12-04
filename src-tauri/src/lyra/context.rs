@@ -601,12 +601,16 @@ impl ContextWindow {
     }
 
     /// 已规范化 messages 作为一次请求的 prompt tokens（含系统提示与工具定义）：
-    /// 有实测锚点时 = 实测 + 新增消息估算 + 固定开销差额；否则为校准后的整体估算。
+    /// 有实测锚点时 = 实测 + 全量视图与锚点前缀之差（正确反映 `unchanged` 复用与批淘汰净变化）+ 固定开销差额；
+    /// 否则为校准后的整体估算。
     pub fn prompt_tokens(&self, messages: &[Value]) -> u64 {
         match self.anchor(messages) {
             Some(a) => {
                 let fixed_delta = (self.fixed.total() as f64 - a.fixed as f64) * self.calibration();
-                (a.prompt_tokens as f64 + fixed_delta).max(0.0).ceil() as u64 + self.messages_tokens(&messages[a.count..])
+                let full_raw = self.counter.count_messages(messages).total();
+                let base_raw = self.counter.count_messages(&messages[..a.count]).total();
+                let msg_delta = (full_raw as f64 - base_raw as f64) * self.calibration();
+                (a.prompt_tokens as f64 + fixed_delta + msg_delta).max(0.0).ceil() as u64
             }
             None => self.scaled(self.token_breakdown(messages).total()),
         }
@@ -1069,12 +1073,15 @@ impl ContextWindow {
     fn keep_indexes(&self, region: &[Value], active: Option<usize>, tail: &[Value]) -> Vec<bool> {
         let n = region.len();
         let mut keep = vec![false; n];
-        // Keep the latest KEEP_FRAMES screenshots of EACH stream, isolated by toolName + frameStream.
-        // Later tail records supersede the same stream only.
+        // Keep the latest KEEP_FRAMES distinct (non-unchanged) screenshots of EACH stream, isolated by toolName + frameStream.
+        // Skip `unchanged: true` frames when counting quota so trailing unchanged observations never fold away the base image.
         let mut screens: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
         for index in (0..n + tail.len()).rev() {
             let message = if index < n { &region[index] } else { &tail[index - n] };
             for image in message.pointer("/details/images").and_then(Value::as_array).into_iter().flatten() {
+                if image["unchanged"] == true {
+                    continue;
+                }
                 if let Some(stream) = super::provider::frame_of(message, image) {
                     let seen = screens.entry(stream).or_default();
                     if *seen < super::provider::KEEP_FRAMES && index < n { keep[index] = true; }
@@ -2580,5 +2587,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn anchored_prompt_tokens_reflect_unchanged_and_batch_eviction_and_keep_indexes_skips_unchanged() {
+        let mut ctx = ContextWindow::ephemeral(128_000, 0);
+        ctx.configure_tokens(TokenCounter::default(), "sys", "", &Value::Null, 0);
+        let shot = |id: &str, path: &str, unchanged: bool| {
+            let mut img = json!({"imageId": id, "frameStream": "C1:viewport", "path": path});
+            if unchanged { img["unchanged"] = json!(true); }
+            let mut m = result(id, "browser_act", "ok", false);
+            m["details"] = json!({"snapshotId": id, "images": [img]});
+            m
+        };
+        let mut msgs = Vec::new();
+        for i in 0..6 {
+            msgs.push(call(&format!("c{i}"), "browser_act", json!({})));
+            msgs.push(shot(&format!("c{i}"), &format!("{i}.jpg"), false));
+        }
+        // Calibrate anchor right at 6 active frames with exact local estimate (calibration = 1.0).
+        let baseline = ctx.token_breakdown(&msgs).total();
+        ctx.calibrate(&msgs, baseline);
+        // Adding an unchanged frame must NOT add IMAGE_TOKENS (1600).
+        let mut with_unchanged = msgs.clone();
+        with_unchanged.push(call("cu", "browser_act", json!({})));
+        with_unchanged.push(shot("cu", "5.jpg", true));
+        let unchanged_est = ctx.prompt_tokens(&with_unchanged);
+        assert!(
+            unchanged_est < baseline + IMAGE_TOKENS / 2,
+            "unchanged frame must not be billed as +1600 image tokens: baseline={baseline}, est={unchanged_est}"
+        );
+        // Adding 7th distinct frame triggers batch eviction of 4 old frames -> net decrease by ~3 * IMAGE_TOKENS.
+        let mut with_evict = msgs.clone();
+        with_evict.push(call("c6", "browser_act", json!({})));
+        with_evict.push(shot("c6", "6.jpg", false));
+        let evict_est = ctx.prompt_tokens(&with_evict);
+        assert!(
+            evict_est + 2 * IMAGE_TOKENS < baseline,
+            "7th frame batch eviction must reduce anchored prompt_tokens: baseline={baseline}, est={evict_est}"
+        );
+
+        // keep_indexes must skip trailing unchanged frames so the real base frame in region is preserved.
+        let region = vec![
+            call("b0", "browser_act", json!({})),
+            shot("b0", "base0.jpg", false),
+            call("b1", "browser_act", json!({})),
+            shot("b1", "base1.jpg", false),
+        ];
+        let tail = vec![
+            call("u1", "browser_act", json!({})),
+            shot("u1", "base1.jpg", true),
+            call("u2", "browser_act", json!({})),
+            shot("u2", "base1.jpg", true),
+        ];
+        let keep = ctx.keep_indexes(&region, None, &tail);
+        assert!(keep[1] && keep[3], "both real base frames in region must be kept despite 2 trailing unchanged frames: {keep:?}");
     }
 }

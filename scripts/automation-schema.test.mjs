@@ -63,10 +63,10 @@ test('ordinary agents stay separate from internal scene switching and fallback',
   assert.match(spawn.description,/switch_scene/);
   assert.doesNotMatch(agentJson,/独立的 Stage 会话|转交的场景子任务|同一个场景会话/);
   assert.match(session,/pub fn agent_tools\(\) -> Vec<Tool>/);
-  const nativeSpawn = session.match(/let spawn = Tool \{([\s\S]*?)\n    \};/)?.[1];
+  const nativeSpawn = session.match(/Tool \{\s*name:\s*"spawn_agent",([\s\S]*?)\n        \},/)?.[1];
   assert.ok(nativeSpawn,'ordinary spawn schema must remain available');
   assert.doesNotMatch(nativeSpawn,/"scene"|"cwd"|handoff/);
-  assert.match(nativeSpawn,/"fork_turns"/);
+  assert.match(nativeSpawn,/"context"/);
   assert.doesNotMatch(session,/fn scene_spawn\(/);
   assert.doesNotMatch(lib+threads,/request_escalation|register_auto_escalation|pending_escalation|fn escalates?\(/);
   const context = lib.match(/fn auto_mode_context\([\s\S]*?\n\}/)?.[0];
@@ -444,7 +444,7 @@ test('employee scene retention is separate from ordinary temporary routing', asy
     .map(path=>readFile(new URL(`../${path}`,import.meta.url),'utf8')));
   assert.match(bridge,/routing\.retain_scene = employee/);
   assert.match(bridge,/if employee \{[\s\S]*?crate::employee::persist_scene\(&app, &id, scene, model\)/);
-  assert.match(turn,/scene::finish_turn\(self\.0\)/);
+  assert.match(turn,/scene::finish_turn\(self\.session\)/);
   assert.match(scene,/retain_scene: false/);
   const finish = scene.match(/pub fn finish_turn\([\s\S]*?\n\}/)?.[0];
   assert.match(finish,/routing\.stack\.clear\(\)/);

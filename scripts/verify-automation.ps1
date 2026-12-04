@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [switch]$InstallDependencies,
-    [switch]$FullBuild
+    [switch]$FullBuild,
+    [switch]$Bench
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -45,13 +46,12 @@ try {
         '--test',
         'extensions/nova-chrome/worker.test.mjs',
         'scripts/chrome-tools.test.mjs',
-        'scripts/jianlai-tools.test.mjs'
-    )
-    Invoke-Checked 'node' @(
-        '--test',
-        '--test-name-pattern=browser|Jianlai|MCP',
+        'scripts/jianlai-tools.test.mjs',
         'scripts/automation-schema.test.mjs'
     )
+    if ($Bench) {
+        Invoke-Checked 'node' @('bench/automation-fixtures/run-bench.mjs', '--self-test')
+    }
 
     foreach ($name in $savedMcpEnv.Keys) {
         Remove-Item "Env:$name" -ErrorAction SilentlyContinue
@@ -60,15 +60,12 @@ try {
     foreach ($filter in @(
         'browser::',
         'jianlai',
-        'lyra::turn::',
-        'lyra::provider::',
-        'lyra::tools::browser_governance_tests::',
-        'lyra::prompt::',
-        'lyra::context::',
+        'jianpu',
+        'lyra::',
         'automation_mcp',
         'tool_experience',
         'session_diagnostics',
-        'visual_guard::tests'
+        'visual_guard'
     )) {
         Invoke-Checked 'cargo' @('test', '--manifest-path', 'src-tauri/Cargo.toml', '--lib', $filter)
     }

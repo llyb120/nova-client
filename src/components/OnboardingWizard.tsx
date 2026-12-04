@@ -5,7 +5,9 @@ import {
   selectServerSceneModels,
 } from "../simpleMode";
 import {
+  chromeExtStatus,
   installChromeExtensionWithJianlai,
+  openChromeExtensionQuickGuide,
   lastUsed,
   refreshRelayStatus,
   setState,
@@ -154,6 +156,31 @@ export function OnboardingWizard(props: {
       setChromeInstalling(false);
     }
   };
+
+  const startChromeQuickGuide = async () => {
+    setChromeInstalling(true);
+    setChromeError("");
+    try {
+      const status = await api.chromeDependencyStatus(true);
+      setChromeDep(status);
+      await openChromeExtensionQuickGuide(status);
+    } catch (error) {
+      setChromeError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setChromeInstalling(false);
+    }
+  };
+
+  createEffect(chromeExtStatus, (live) => {
+    if (!live) return;
+    setChromeDep((prev) => prev ? {
+      ...prev,
+      connected: live.connected,
+      incognitoAllowed: live.incognitoAllowed ?? prev.incognitoAllowed,
+      installedVersion: live.installedVersion ?? prev.installedVersion,
+      outdated: live.outdated ?? prev.outdated,
+    } : prev);
+  });
 
   return (
     <div class="modal-backdrop">
@@ -327,6 +354,14 @@ export function OnboardingWizard(props: {
               {chromeReady() ? "完成，开始使用" : "暂不安装，稍后再说"}
             </button>
             <Show when={!chromeReady()}>
+              <button
+                type="button"
+                class="btn secondary"
+                disabled={chromeInstalling()}
+                onClick={() => void startChromeQuickGuide()}
+              >
+                复制路径并手动加载（0 耗时）
+              </button>
               <button
                 type="button"
                 class="btn primary"

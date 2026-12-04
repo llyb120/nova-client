@@ -45,6 +45,8 @@ pub struct LyraRuntime {
     /// 最近已结算的本轮用量，异常出口没有 done 帧时仍能存入 Turn。
     turn_usage: Mutex<HashMap<String, Value>>,
     pending_permissions: Mutex<HashMap<String, (String, String)>>,
+    /// 后台 MCP 暂停等待确认的高风险操作，按 threadId 存储，供 `automation_mcp` 读取返回 `needs_confirmation`。
+    pending_confirmations: Mutex<HashMap<String, Value>>,
     model_options: Mutex<Option<Value>>,
     model_options_refreshing: AtomicBool,
     model_options_revalidated: AtomicBool,
@@ -61,6 +63,9 @@ pub struct PromptRunOptions {
     pub tool_profile: Option<String>,
     pub tool_scope: Option<String>,
     pub max_tool_rounds: Option<usize>,
+    pub confirm_mode: Option<String>,
+    pub confirm_token: Option<String>,
+    pub auto_confirm_high_risk: Option<bool>,
 }
 
 impl LyraRuntime {
@@ -72,6 +77,7 @@ impl LyraRuntime {
             turn_started: Mutex::new(HashMap::new()),
             turn_usage: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            pending_confirmations: Mutex::new(HashMap::new()),
             model_options: Mutex::new(None),
             model_options_refreshing: AtomicBool::new(false),
             model_options_revalidated: AtomicBool::new(false),
@@ -96,6 +102,18 @@ impl LyraRuntime {
             .lock()
             .unwrap()
             .contains_key(request_key)
+    }
+
+    pub fn pending_confirmation(&self, thread_id: &str) -> Option<Value> {
+        self.pending_confirmations
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .cloned()
+    }
+
+    pub fn clear_pending_confirmation(&self, thread_id: &str) {
+        self.pending_confirmations.lock().unwrap().remove(thread_id);
     }
 
     pub async fn run_prompt(
@@ -191,6 +209,7 @@ impl LyraRuntime {
             .lock()
             .unwrap()
             .insert(thread_id.clone(), run_epoch);
+        self.clear_pending_confirmation(&thread_id);
         self.set_running(&thread_id, true, None);
         let mut parts = Vec::new();
         if let Some(context) = context {
@@ -217,6 +236,15 @@ impl LyraRuntime {
         }
         if let Some(max_rounds) = options.max_tool_rounds {
             request["maxToolRounds"] = json!(max_rounds);
+        }
+        if let Some(mode) = options.confirm_mode.filter(|s| !s.is_empty()) {
+            request["confirmMode"] = json!(mode);
+        }
+        if let Some(token) = options.confirm_token.filter(|s| !s.is_empty()) {
+            request["confirmToken"] = json!(token);
+        }
+        if let Some(auto) = options.auto_confirm_high_risk {
+            request["autoConfirmHighRisk"] = json!(auto);
         }
         let outcome = self
             .run_prompt_inprocess(&thread_id, request, run_epoch)
@@ -750,8 +778,16 @@ impl LyraRuntime {
                 Some("usage") => self.publish_usage(thread_id, &event["usage"]),
                 Some("done") => {
                     let usage = event.get("usage").cloned();
+                    if let Some(pending) = event.get("pendingConfirmation").filter(|v| v.is_object()) {
+                        self.pending_confirmations
+                            .lock()
+                            .unwrap()
+                            .insert(thread_id.to_string(), pending.clone());
+                    }
                     let stop_reason = if event.get("cancelled").and_then(Value::as_bool) == Some(true) {
                         "cancelled"
+                    } else if event.get("pendingConfirmation").is_some_and(Value::is_object) {
+                        "needs_confirmation"
                     } else {
                         "end_turn"
                     };
@@ -929,6 +965,7 @@ impl LyraRuntime {
             },
             "options": [
                 { "optionId": "once", "name": "允许一次", "kind": "allow_once" },
+                { "optionId": "session", "name": "本会话信任", "kind": "allow_always" },
                 { "optionId": "reject", "name": "拒绝", "kind": "reject_once" }
             ]
         }));
@@ -952,7 +989,12 @@ impl LyraRuntime {
             .get(&thread_id)
             .map(|bridge| bridge.control.clone())
             .ok_or("Lyra 会话已结束")?;
-        write_control(&control, &json!({ "action": "permission", "requestId": request_id, "reply": if option_id == "reject" { "reject" } else { "once" } })).await?;
+        let reply = match option_id {
+            "reject" => "reject",
+            "session" | "allow_always" => "session",
+            _ => "once",
+        };
+        write_control(&control, &json!({ "action": "permission", "requestId": request_id, "reply": reply })).await?;
         let _ = self.app.emit(
             crate::acp::EV_PERMISSION_RESOLVED,
             json!({ "requestKey": request_key }),
@@ -1182,12 +1224,21 @@ fn map_tool_call(value: &Value) -> ToolCall {
         .unwrap_or("Lyra");
     let tool = value.get("tool").and_then(Value::as_str).unwrap_or("tool");
     let detail = tool_detail(tool, value.get("arguments"));
+    let is_visual = crate::browser::tools::is_tool(tool) || crate::jianlai_tools::is_tool(tool);
     let output = value
         .get("error")
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| value.get("result").and_then(result_text));
+    let (ui_content, ui_raw_output) = if is_visual {
+        slim_visual_tool_payload(output.as_deref(), result)
+    } else {
+        (
+            output.map(|output| text_content(&output)).unwrap_or_default(),
+            result,
+        )
+    };
     ToolCall {
         tool_call_id: value["id"].as_str().unwrap_or("tool").into(),
         parallel: value["parallel"] == true,
@@ -1206,13 +1257,91 @@ fn map_tool_call(value: &Value) -> ToolCall {
         }
         .into(),
         status,
-        content: output
-            .map(|output| text_content(&output))
-            .unwrap_or_default(),
+        content: ui_content,
         locations: argument_paths(value.get("arguments")),
         raw_input: arguments,
-        raw_output: result,
+        raw_output: ui_raw_output,
     }
+}
+
+/// Prevent visual tool results (up to 32KB JSON) from being sent twice into `EV_UPDATE`
+/// (`content` AND `raw_output`). Preserves structured telemetry fields (`url`, `activeWindow`,
+/// `foreground`, `images`, `imagePath`, `status`, `ok`, `snapshotId`, `delta`, `windowId`, `error`)
+/// in `raw_output` and caps UI preview text in `content` to <= 2048 bytes.
+fn slim_visual_tool_payload(output: Option<&str>, result: Option<Value>) -> (Vec<Value>, Option<Value>) {
+    const UI_PREVIEW_MAX_BYTES: usize = 2048;
+    const TELEMETRY_KEYS: &[&str] = &[
+        "status",
+        "ok",
+        "url",
+        "title",
+        "activeWindow",
+        "foreground",
+        "windowId",
+        "tab",
+        "tabTag",
+        "snapshotId",
+        "images",
+        "imagePath",
+        "unchanged",
+        "delta",
+        "completed",
+        "completedActions",
+        "archivedToolOutput",
+        "originalBytes",
+        "error",
+    ];
+    let mut meta = serde_json::Map::new();
+    if let Some(res) = result.as_ref() {
+        if let Some(details) = res.get("details").and_then(Value::as_object) {
+            for (k, v) in details {
+                if TELEMETRY_KEYS.contains(&k.as_str()) {
+                    meta.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if let Some(obj) = res.as_object() {
+            for key in TELEMETRY_KEYS {
+                if !meta.contains_key(*key) {
+                    if let Some(v) = obj.get(*key) {
+                        meta.insert((*key).into(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(text) = output {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+            if let Some(obj) = parsed.as_object() {
+                for key in TELEMETRY_KEYS {
+                    if !meta.contains_key(*key) {
+                        if let Some(v) = obj.get(*key) {
+                            meta.insert((*key).into(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let content = output
+        .map(|text| {
+            if text.len() <= UI_PREVIEW_MAX_BYTES {
+                text_content(text)
+            } else {
+                let mut end = UI_PREVIEW_MAX_BYTES;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text_content(&format!("{}…[UI 预览已截断，共 {} 字节]", &text[..end], text.len()))
+            }
+        })
+        .unwrap_or_default();
+    let raw_output = if meta.is_empty() {
+        None
+    } else {
+        Some(Value::Object(meta))
+    };
+    (content, raw_output)
 }
 
 fn tool_detail(tool: &str, arguments: Option<&Value>) -> Option<String> {
@@ -1527,6 +1656,28 @@ mod tests {
         }));
         assert_eq!(edit.kind, "edit");
         assert_eq!(edit.locations, vec![json!({"path": "src/main.rs"})]);
+
+        // Visual tools must NOT duplicate bulky 32KB JSON into both `content` and `raw_output`.
+        let big_payload = json!({
+            "url": "https://example.com/dashboard",
+            "title": "Dashboard",
+            "images": [{"imagePath": "/tmp/shot.jpg"}],
+            "elements": "x".repeat(20_000),
+        });
+        let visual = map_tool_call(&json!({
+            "id": "call-vis", "type": "mcp_tool_call", "server": "Lyra", "tool": "browser_view",
+            "status": "completed",
+            "result": {
+                "content": [{ "type": "text", "text": big_payload.to_string() }],
+                "details": { "url": "https://example.com/dashboard", "images": [{"imagePath": "/tmp/shot.jpg"}] }
+            }
+        }));
+        let content_text = visual.content[0]["content"]["text"].as_str().unwrap();
+        assert!(content_text.len() < 2400, "UI preview content must be bounded: {}", content_text.len());
+        let raw_out = visual.raw_output.as_ref().unwrap();
+        assert!(raw_out.get("content").is_none(), "raw_output must not duplicate raw text content");
+        assert_eq!(raw_out["url"], "https://example.com/dashboard");
+        assert_eq!(raw_out["images"][0]["imagePath"], "/tmp/shot.jpg");
     }
 
     #[test]
@@ -1535,10 +1686,11 @@ mod tests {
             {"name":"screen.png", "mimeType":"image/png", "data":"cG5n"},
             {"name":"photo.jpg", "mimeType":"image/jpeg", "uri":"file:///tmp/photo.jpg"}
         ])).unwrap();
+        let expected_path = crate::threads::file_uri_to_local_path("file:///tmp/photo.jpg").unwrap();
         assert_eq!(prompt_parts("read these", &images), vec![
             json!({"type":"text", "text":"read these"}),
             json!({"type":"image_data", "name":"screen.png", "mime":"image/png", "data":"cG5n"}),
-            json!({"type":"local_image", "path":"/tmp/photo.jpg"})
+            json!({"type":"local_image", "path": expected_path})
         ]);
     }
 

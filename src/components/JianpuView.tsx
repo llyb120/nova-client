@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { jianpuFocus, setFocusRouteId, setJianpuFocus } from "../knowledgeGraph";
@@ -7,7 +7,24 @@ import "./JianpuView.css";
 import { TitleBarPortal } from "./TitleBar";
 
 type Summary = { id: string; startedAt: number; endedAt: number; steps: number; apps: string[]; state: "recorded" | "learning" | "learned"; learnThread: string | null; routes: string[] };
-type Step = { at: number; kind: string; app: string; title: string; image?: string; x?: number; y?: number; toX?: number; toY?: number; text?: string; value?: string; key?: string; amount?: number };
+type Step = {
+  at: number;
+  kind: string;
+  app: string;
+  title: string;
+  image?: string;
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  text?: string;
+  value?: string;
+  key?: string;
+  amount?: number;
+  controlRole?: string;
+  controlName?: string;
+  automationId?: string;
+};
 type Detail = Summary & { stepList: Step[]; dir: string };
 
 const STATE = { recorded: "未学习", learning: "学习中", learned: "已学习" } as const;
@@ -20,19 +37,52 @@ function describe(step: Step) {
   if (step.kind === "key") return step.key ?? "";
   if (step.kind === "scroll") return `${SCROLL[step.key ?? ""] ?? step.key} ${step.amount ?? 0} 格`;
   if (step.kind === "drag") return `(${step.x}, ${step.y}) → (${step.toX}, ${step.toY})`;
-  return step.x == null ? "" : `(${step.x}, ${step.y})`;
+  const anchor = step.controlName
+    ? `${step.controlRole ? `${step.controlRole} ` : ""}「${step.controlName}」`
+    : step.controlRole ?? "";
+  const coords = step.x == null ? "" : `(${step.x}, ${step.y})`;
+  return anchor && coords ? `${anchor} ${coords}` : anchor || coords;
 }
 
-/** Click screenshot loaded on demand; images stay in the recording folder, not in the bundle.
- *  Plain signals, not createResource: a resource read here suspends the App-level <Suspense> and blanks the whole page. */
+/** True lazy click-screenshot loader using IntersectionObserver so long recordings do not burst
+ *  N parallel `jianpu_image` IPC reads on open. Plain signals avoid App-level <Suspense> blanking. */
 function Shot(props: { id: string; name: string }) {
   const [src, setSrc] = createSignal("");
-  createEffect(() => [props.id, props.name] as const, ([id, name]) => {
+  const [visible, setVisible] = createSignal(typeof IntersectionObserver === "undefined");
+  let container: HTMLDivElement | undefined;
+
+  onSettled(() => {
+    if (visible() || !container || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "240px 0px" },
+    );
+    observer.observe(container);
+    onCleanup(() => observer.disconnect());
+  });
+
+  createEffect(() => [visible(), props.id, props.name] as const, ([isVisible, id, name]) => {
+    if (!isVisible) return;
     let active = true;
-    void invoke<string>("jianpu_image", { id, name }).then(value => { if (active) setSrc(value); }, () => { if (active) setSrc(""); });
+    void invoke<string>("jianpu_image", { id, name }).then(
+      (value) => { if (active) setSrc(value); },
+      () => { if (active) setSrc(""); },
+    );
     return () => { active = false; };
   });
-  return <Show when={src()}><img class="jianpu-shot" src={src()} alt={`点击截图 ${props.name}`} loading="lazy" /></Show>;
+
+  return (
+    <div ref={container} class="jianpu-shot-slot" style={{ "min-height": src() ? undefined : "120px" }}>
+      <Show when={src()}>
+        <img class="jianpu-shot" src={src()} alt={`点击截图 ${props.name}`} loading="lazy" />
+      </Show>
+    </div>
+  );
 }
 
 export default function JianpuView() {

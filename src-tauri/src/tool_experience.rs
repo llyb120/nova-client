@@ -2,10 +2,104 @@
 //! tool adapters independently require a current observation from the same session.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, fs::{self, OpenOptions}, io::{Read, Write}, path::Path};
+use std::{collections::{BTreeSet, HashMap}, fs::{self, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}};
 
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String { e.to_string() }
+
+/// 跨应用参数化配方步骤定位器：支持 DOM selector / UIA role+name+automationId + 坐标兜底。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepLocator {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_point: Option<(i32, i32)>,
+}
+
+/// 每步执行后的确定性断言：不满足时将单步上下文交回 LLM 做局部自愈。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepExpect {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_contains: Option<String>,
+}
+
+/// 结构化跨应用确定性配方步骤（Wave C1：0-LLM-Turn 宏回放 + 失败局部交回 LLM 自愈）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipeStep {
+    /// `"chrome"` 或 `"jianlai"`，支持跨应用连续回放。
+    pub tool: String,
+    /// `"click"` / `"double_click"` / `"type"` / `"press"` / `"scroll"` / `"goto"` / `"wait"` / `"activate"` / `"dismiss"`
+    pub op: String,
+    #[serde(default)]
+    pub locator: StepLocator,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<StepExpect>,
+    /// 不可逆高风险步骤：回放前暂停请求人工/MCP 确认。
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepObservation {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub active_window: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum RecipeRunOutcome {
+    /// 全部步骤及断言通过（0 LLM Turn）。
+    Completed {
+        executed_steps: usize,
+        final_observation: StepObservation,
+    },
+    /// 遇到 `confirm=true` 高风险步骤，暂停等待确认。
+    NeedsConfirmation {
+        step_index: usize,
+        step: RecipeStep,
+    },
+    /// 单步执行或断言失败：只将失败切片交回 LLM 做单步自愈并回写配方。
+    NeedsRepair {
+        failed_step_index: usize,
+        step: RecipeStep,
+        reason: String,
+        completed_steps: usize,
+        latest_observation: Option<StepObservation>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnalyzeReport {
+    pub updated_routes: usize,
+    pub demoted_routes: usize,
+    pub pitfalls_added: usize,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -19,6 +113,7 @@ struct Request {
     #[serde(default)] checks: Vec<String>,
     #[serde(default)] pitfalls: Vec<String>,
     #[serde(default)] alternatives: Vec<Alternative>,
+    #[serde(default)] program: Vec<RecipeStep>,
     #[serde(default)] evidence: String,
     #[serde(default)] outcome: String,
     #[serde(default)] reason: String,
@@ -49,6 +144,9 @@ struct Entry {
     checks: Vec<String>,
     pitfalls: Vec<String>,
     #[serde(default)] alternatives: Vec<Alternative>,
+    #[serde(default)] program: Vec<RecipeStep>,
+    #[serde(default)] consecutive_failures: u32,
+    #[serde(default)] auto_demoted: bool,
     successes: BTreeSet<String>,
     failures: BTreeSet<String>,
     disabled: bool,
@@ -99,13 +197,20 @@ fn terms(text: &str) -> BTreeSet<String> {
 }
 
 fn summary(entry: &Entry) -> Value {
-    json!({"id":entry.id,"scope":entry.scope,"task":entry.task,"conditions":entry.conditions,
+    let mut out = json!({"id":entry.id,"scope":entry.scope,"task":entry.task,"conditions":entry.conditions,
         "steps":entry.steps,"checks":entry.checks,"pitfalls":entry.pitfalls,"alternatives":entry.alternatives,
         "confidence":if entry.successes.len() > 1 {"reused"} else {"initial"},
         "successes":entry.successes.len(),"failures":entry.failures.len(),"disabled":entry.disabled,
         "lastReason":entry.last_reason,"updatedAt":entry.updated_at,
         "verification":match source(entry) { "auto" => "auto_recorded", "demo" => "user_demonstrated", _ => "model_verified" },
-        "source":source(entry),"recordingId":entry.snapshot_id.strip_prefix(DEMO)})
+        "source":source(entry),"recordingId":entry.snapshot_id.strip_prefix(DEMO)});
+    if !entry.program.is_empty() {
+        out["program"] = json!(entry.program);
+    }
+    if entry.auto_demoted {
+        out["autoDemoted"] = json!(true);
+    }
+    out
 }
 
 // A trie shares only identical prefixes under identical preconditions. Never join
@@ -217,7 +322,7 @@ pub(crate) fn hint(dir: &Path, tool: &str, owner: &str, raw_scope: &str) -> Opti
     if !insert_hinted(key.clone()) { return None; }
     // A busy/broken store must not use up this turn's hint.
     let Ok((_lock, entries)) = read_entries(dir) else { HINTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key); return None };
-    let mut routes: Vec<_> = entries.iter().filter(|e| e.tool == tool && e.scope == scope && !e.disabled).collect();
+    let mut routes: Vec<_> = entries.iter().filter(|e| e.tool == tool && e.scope == scope && !e.disabled && !e.auto_demoted).collect();
     if routes.is_empty() { return None; }
     // Model-verified routes name a goal; auto trails only name pages and may detour, so they rank last.
     routes.sort_by_key(|e| (source(e) == "auto", std::cmp::Reverse(e.successes.len()), std::cmp::Reverse(e.updated_at)));
@@ -443,7 +548,14 @@ pub(crate) fn execute(dir: &Path, tool: &str, owner: &str, args: &Value, observe
                 let overlap = query.intersection(&words).count();
                 (overlap * 1000 / query.union(&words).count().max(1), e)
             }).collect();
-        matches.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| y.successes.len().cmp(&x.successes.len())).then_with(|| y.updated_at.cmp(&x.updated_at)).then_with(|| x.id.cmp(&y.id)));
+        matches.sort_by(|(a, x), (b, y)| {
+            x.auto_demoted
+                .cmp(&y.auto_demoted)
+                .then_with(|| b.cmp(a))
+                .then_with(|| y.successes.len().cmp(&x.successes.len()))
+                .then_with(|| y.updated_at.cmp(&x.updated_at))
+                .then_with(|| x.id.cmp(&y.id))
+        });
         let relevant: Vec<_> = matches.iter().filter(|(score, _)| *score > 0 || request.task == "*").map(|(_, e)| *e).collect();
         // An unfamiliar goal still gets a capability map, rather than an empty
         // keyword result that incorrectly suggests the application can do nothing.
@@ -473,6 +585,9 @@ pub(crate) fn execute(dir: &Path, tool: &str, owner: &str, args: &Value, observe
                     if slot.actions.len() < 12 && !slot.actions.iter().any(|a| norm(a) == norm(&action)) { slot.actions.push(action); }
                 }
             }
+            if !request.program.is_empty() && request.program.len() <= 24 {
+                entries[i].program = request.program;
+            }
             i
         } else {
             let scope_autos = |e: &Entry| e.tool == tool && e.scope == scope && source(e) == "auto";
@@ -490,6 +605,7 @@ pub(crate) fn execute(dir: &Path, tool: &str, owner: &str, args: &Value, observe
             }
             entries.push(Entry { id: uuid::Uuid::new_v4().to_string(), tool: tool.into(), scope: scope.clone(), task: request.task.clone(),
                 conditions: request.conditions, steps: request.steps, checks: request.checks, pitfalls: request.pitfalls, alternatives: request.alternatives,
+                program: request.program.into_iter().take(24).collect(), consecutive_failures: 0, auto_demoted: false,
                 successes: BTreeSet::new(), failures: BTreeSet::new(), disabled: false, last_reason: String::new(), evidence: String::new(), snapshot_id: String::new(), updated_at: now });
             entries.len() - 1
         }
@@ -502,8 +618,11 @@ pub(crate) fn execute(dir: &Path, tool: &str, owner: &str, args: &Value, observe
         if entry.disabled { return Err("已失效经验不能用成功反馈直接恢复；请验证修正后的路径并另存".into()); }
         // Repeated saves / feedback in one session do not inflate confidence.
         if entry.successes.len() < 32 { entry.successes.insert(owner.to_string()); }
+        entry.consecutive_failures = 0;
+        entry.auto_demoted = false;
     } else if request.outcome == "invalid" {
         entry.disabled = true;
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         if entry.failures.len() < 32 { entry.failures.insert(owner.to_string()); }
     }
     entry.last_reason = request.reason;
@@ -511,8 +630,17 @@ pub(crate) fn execute(dir: &Path, tool: &str, owner: &str, args: &Value, observe
     entry.snapshot_id = args["snapshotId"].as_str().unwrap().into();
     entry.updated_at = now;
     let result = summary(entry);
-    let data = serde_json::to_vec_pretty(&entries).map_err(err)?;
-    if data.len() > 8 * 1024 * 1024 { return Err("经验库超过8MiB，未保存".into()); }
+    write_entries_atomic(dir, &entries)?;
+    // The model recorded or confirmed this flow itself; an auto trail would only duplicate it.
+    if args["snapshotId"] != AUTO { forget(tool, owner, &scope); }
+    Ok(json!({"experience":result,"saved":true}))
+}
+
+fn write_entries_atomic(dir: &Path, entries: &[Entry]) -> Result<()> {
+    let data = serde_json::to_vec_pretty(entries).map_err(err)?;
+    if data.len() > 8 * 1024 * 1024 {
+        return Err("经验库超过8MiB，未保存".into());
+    }
     let temp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let save = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
@@ -521,10 +649,346 @@ pub(crate) fn execute(dir: &Path, tool: &str, owner: &str, args: &Value, observe
         drop(file);
         fs::rename(&temp, dir.join("routes.json"))
     })();
-    if let Err(e) = save { let _ = fs::remove_file(&temp); return Err(format!("经验保存失败，原文件未删除：{e}")); }
-    // The model recorded or confirmed this flow itself; an auto trail would only duplicate it.
-    if args["snapshotId"] != AUTO { forget(tool, owner, &scope); }
-    Ok(json!({"experience":result,"saved":true}))
+    if let Err(e) = save {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("经验保存失败，原文件未删除：{e}"));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn substitute_template(input: &str, params: &HashMap<String, String>) -> Result<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err(format!("配方参数占位符未闭合：{input}"));
+        };
+        let key = after[..end].trim();
+        let Some(val) = params.get(key) else {
+            return Err(format!("配方缺少必填参数：{{{{{key}}}}}"));
+        };
+        out.push_str(val);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+#[allow(dead_code)]
+fn substitute_json_value(value: &Value, params: &HashMap<String, String>) -> Result<Value> {
+    match value {
+        Value::String(s) => Ok(Value::String(substitute_template(s, params)?)),
+        Value::Array(items) => Ok(Value::Array(
+            items
+                .iter()
+                .map(|v| substitute_json_value(v, params))
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), substitute_json_value(v, params)?);
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// 展开跨应用配方中的 `{{param}}` 占位符；存在未提供参数时立即报错，避免误输占位符文本。
+#[allow(dead_code)]
+pub(crate) fn resolve_recipe_params(
+    steps: &[RecipeStep],
+    params: &HashMap<String, String>,
+) -> Result<Vec<RecipeStep>> {
+    let mut resolved = Vec::with_capacity(steps.len());
+    for step in steps {
+        let sub_opt = |opt: &Option<String>| -> Result<Option<String>> {
+            opt.as_ref().map(|s| substitute_template(s, params)).transpose()
+        };
+        resolved.push(RecipeStep {
+            tool: step.tool.clone(),
+            op: step.op.clone(),
+            locator: StepLocator {
+                role: sub_opt(&step.locator.role)?,
+                name: sub_opt(&step.locator.name)?,
+                automation_id: sub_opt(&step.locator.automation_id)?,
+                selector: sub_opt(&step.locator.selector)?,
+                fallback_point: step.locator.fallback_point,
+            },
+            args: substitute_json_value(&step.args, params)?,
+            expect: match &step.expect {
+                Some(exp) => Some(StepExpect {
+                    url_contains: sub_opt(&exp.url_contains)?,
+                    window_contains: sub_opt(&exp.window_contains)?,
+                    text_contains: sub_opt(&exp.text_contains)?,
+                }),
+                None => None,
+            },
+            confirm: step.confirm,
+        });
+    }
+    Ok(resolved)
+}
+
+/// 校验单步执行后的确定性断言。
+#[allow(dead_code)]
+pub(crate) fn check_step_expect(expect: &StepExpect, obs: &StepObservation) -> Result<()> {
+    if let Some(needle) = &expect.url_contains {
+        let actual = obs.url.as_deref().unwrap_or_default();
+        if !actual.contains(needle.as_str()) {
+            return Err(format!("断言失败：当前 URL `{actual}` 未包含 `{needle}`"));
+        }
+    }
+    if let Some(needle) = &expect.window_contains {
+        let actual = obs.active_window.as_deref().unwrap_or_default();
+        if !actual.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()) {
+            return Err(format!("断言失败：当前窗口 `{actual}` 未包含 `{needle}`"));
+        }
+    }
+    if let Some(needle) = &expect.text_contains {
+        let actual = obs.text.as_deref().unwrap_or_default();
+        if !actual.contains(needle.as_str()) {
+            return Err(format!("断言失败：页面/界面文本未包含 `{needle}`"));
+        }
+    }
+    Ok(())
+}
+
+/// 0-LLM-Turn 确定性配方回放引擎：
+/// 按序执行参数化步骤并校验每步断言；遇到 `confirm=true` 未放行则暂停，遇到失败/断言不符则返回
+/// `NeedsRepair` 仅把失败步骤交回 LLM 做局部单步自愈。
+#[allow(dead_code)]
+pub(crate) fn execute_recipe<F>(
+    steps: &[RecipeStep],
+    params: &HashMap<String, String>,
+    allow_confirmed: bool,
+    mut runner: F,
+) -> Result<RecipeRunOutcome>
+where
+    F: FnMut(usize, &RecipeStep) -> std::result::Result<StepObservation, String>,
+{
+    if steps.is_empty() {
+        return Err("配方为空，无法回放".into());
+    }
+    let resolved = resolve_recipe_params(steps, params)?;
+    let mut last_obs = StepObservation { ok: true, ..StepObservation::default() };
+    for (idx, step) in resolved.iter().enumerate() {
+        if step.confirm && !allow_confirmed {
+            return Ok(RecipeRunOutcome::NeedsConfirmation {
+                step_index: idx,
+                step: step.clone(),
+            });
+        }
+        let obs = match runner(idx, step) {
+            Ok(obs) if obs.ok => obs,
+            Ok(obs) => {
+                let reason = obs.error.clone().unwrap_or_else(|| "步骤执行返回 ok=false".into());
+                return Ok(RecipeRunOutcome::NeedsRepair {
+                    failed_step_index: idx,
+                    step: step.clone(),
+                    reason,
+                    completed_steps: idx,
+                    latest_observation: Some(obs),
+                });
+            }
+            Err(reason) => {
+                return Ok(RecipeRunOutcome::NeedsRepair {
+                    failed_step_index: idx,
+                    step: step.clone(),
+                    reason,
+                    completed_steps: idx,
+                    latest_observation: None,
+                });
+            }
+        };
+        if let Some(expect) = &step.expect {
+            if let Err(reason) = check_step_expect(expect, &obs) {
+                return Ok(RecipeRunOutcome::NeedsRepair {
+                    failed_step_index: idx,
+                    step: step.clone(),
+                    reason,
+                    completed_steps: idx,
+                    latest_observation: Some(obs),
+                });
+            }
+        }
+        last_obs = obs;
+    }
+    Ok(RecipeRunOutcome::Completed {
+        executed_steps: resolved.len(),
+        final_observation: last_obs,
+    })
+}
+
+/// 单步自愈成功后回写结构化配方并重置失败计数/降权状态。
+#[allow(dead_code)]
+pub(crate) fn patch_recipe_step(
+    dir: &Path,
+    route_id: &str,
+    step_index: usize,
+    repaired_step: RecipeStep,
+    reason: &str,
+) -> Result<Value> {
+    let (_lock, mut entries) = read_entries(dir)?;
+    let entry = entries
+        .iter_mut()
+        .find(|e| e.id == route_id)
+        .ok_or_else(|| format!("找不到经验路径：{route_id}"))?;
+    if step_index >= entry.program.len() {
+        return Err(format!("步骤序号 {step_index} 超出配方长度 {}", entry.program.len()));
+    }
+    entry.program[step_index] = repaired_step;
+    entry.consecutive_failures = 0;
+    entry.auto_demoted = false;
+    entry.last_reason = clip(reason, 200);
+    entry.updated_at = chrono::Utc::now().timestamp_millis();
+    let res = summary(entry);
+    write_entries_atomic(dir, &entries)?;
+    Ok(res)
+}
+
+/// 会话结束离线轻量分析器（Wave C2，不消耗额外 LLM 请求）：
+/// 结合 `metrics.jsonl` 与会话历史自动沉淀高频死循环/无变化避坑提示，
+/// 并对连续 2 次失败的经验路径自动降权（`auto_demoted=true`，从 `hint()` 顶层推荐中移出）。
+pub(crate) fn analyze_session_outcomes(
+    exp_dir: &Path,
+    metrics: &[Value],
+    history_items: &[Value],
+) -> Result<AnalyzeReport> {
+    let mut stuck_trips = 0usize;
+    let mut unchanged_visual = 0usize;
+    let mut errored_visual = 0usize;
+    let mut visual_total = 0usize;
+    let mut last_trip_reason: Option<String> = None;
+
+    for row in metrics {
+        let kind = row.get("kind").and_then(Value::as_str).unwrap_or_default();
+        let payload = row.get("data").filter(|v| v.is_object()).unwrap_or(row);
+        if kind == "stuck_loop" {
+            if payload.get("verdict").and_then(Value::as_str) == Some("trip") {
+                stuck_trips += 1;
+                if let Some(r) = payload.get("reason").and_then(Value::as_str) {
+                    last_trip_reason = Some(clip(r, 160));
+                }
+            }
+        } else if kind == "tool_call" {
+            let tool = payload.get("tool").and_then(Value::as_str).unwrap_or_default();
+            if crate::browser::tools::is_tool(tool) || crate::jianlai_tools::is_tool(tool) {
+                visual_total += 1;
+                if payload.get("unchanged").and_then(Value::as_bool) == Some(true) {
+                    unchanged_visual += 1;
+                }
+                if payload.get("isError").and_then(Value::as_bool) == Some(true) {
+                    errored_visual += 1;
+                }
+            }
+        }
+    }
+    if visual_total == 0 && stuck_trips == 0 {
+        return Ok(AnalyzeReport::default());
+    }
+
+    // Collect touched browser origins and desktop app scopes from tool results in history.
+    let mut touched_scopes: BTreeSet<(String, String)> = BTreeSet::new();
+    for msg in history_items {
+        if msg.get("role").and_then(Value::as_str) != Some("toolResult") {
+            continue;
+        }
+        let tool_name = msg.get("toolName").and_then(Value::as_str).unwrap_or_default();
+        let details = msg.get("details");
+        if crate::browser::tools::is_tool(tool_name) {
+            if let Some(url) = details.and_then(|d| d.get("url")).and_then(Value::as_str) {
+                if let Ok(origin) = scope("chrome", url) {
+                    touched_scopes.insert(("chrome".into(), origin));
+                }
+            }
+        } else if crate::jianlai_tools::is_tool(tool_name) {
+            if let Some(app) = details
+                .and_then(|d| d.pointer("/foreground/1").or_else(|| d.get("app")))
+                .and_then(Value::as_str)
+            {
+                if let Ok(sc) = scope("jianlai", app) {
+                    touched_scopes.insert(("jianlai".into(), sc));
+                }
+            }
+        }
+    }
+    if touched_scopes.is_empty() {
+        return Ok(AnalyzeReport::default());
+    }
+
+    let session_failed = stuck_trips > 0
+        || (visual_total >= 3 && (unchanged_visual * 2 >= visual_total || errored_visual * 2 >= visual_total));
+    let pitfall_note = if stuck_trips > 0 {
+        Some(format!(
+            "自动复盘：本路径近期曾触发死循环熔断（{}），执行前请核对弹窗遮挡或页面滚动状态",
+            last_trip_reason.unwrap_or_else(|| "连续无画面变化".into())
+        ))
+    } else if unchanged_visual >= 3 && unchanged_visual * 2 >= visual_total {
+        Some("自动复盘：该站点/应用易出现点击后画面无变化（unchanged），建议先检查浮层焦点或改用快捷键/显式控件".into())
+    } else {
+        None
+    };
+
+    let (_lock, mut entries) = read_entries(exp_dir)?;
+    let mut report = AnalyzeReport::default();
+    let mut dirty = false;
+    for entry in &mut entries {
+        if entry.disabled {
+            continue;
+        }
+        if !touched_scopes.contains(&(entry.tool.clone(), entry.scope.clone())) {
+            continue;
+        }
+        if session_failed {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            dirty = true;
+            report.updated_routes += 1;
+            if entry.consecutive_failures >= 2 && !entry.auto_demoted {
+                entry.auto_demoted = true;
+                report.demoted_routes += 1;
+            }
+            if let Some(note) = &pitfall_note {
+                if entry.pitfalls.len() < 12 && !entry.pitfalls.iter().any(|p| norm(p) == norm(note)) {
+                    entry.pitfalls.push(note.clone());
+                    report.pitfalls_added += 1;
+                }
+            }
+        } else if entry.consecutive_failures > 0 || entry.auto_demoted {
+            entry.consecutive_failures = 0;
+            entry.auto_demoted = false;
+            dirty = true;
+            report.updated_routes += 1;
+        }
+    }
+    if dirty {
+        write_entries_atomic(exp_dir, &entries)?;
+    }
+    Ok(report)
+}
+
+/// 异步后台触发会话后复盘，不阻塞主回合交付。
+pub(crate) fn analyze_session_outcomes_async(
+    sessions_root: PathBuf,
+    session_id: String,
+    history_items: Vec<Value>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("nova-exp-analyzer".into())
+        .spawn(move || {
+            crate::session_diagnostics::flush_metrics();
+            let metrics = crate::session_diagnostics::read_session_metrics(&sessions_root, &session_id);
+            if metrics.is_empty() {
+                return;
+            }
+            if let Err(err) = analyze_session_outcomes(&dir(), &metrics, &history_items) {
+                eprintln!("[experience] 离线复盘分析跳过：{err}");
+            }
+        });
 }
 
 #[cfg(test)]
@@ -850,5 +1314,179 @@ mod tests {
         assert!(hint(dir.path(), "jianlai", owner_b, "WeChat").is_none(), "session B must not be cleared by A");
         // Clean up B from static HINTED set.
         finish_turn(dir.path(), |o| owner_matches(o, "t-b", Some("lyra-bbb"), Some(r":D:\repo")), false);
+    }
+
+    #[test]
+    fn recipe_replay_runs_zero_llm_turns_pauses_confirm_and_repairs_failed_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = vec![
+            RecipeStep {
+                tool: "chrome".into(),
+                op: "type".into(),
+                locator: StepLocator {
+                    role: Some("textbox".into()),
+                    name: Some("搜索".into()),
+                    selector: Some("input[name='q']".into()),
+                    ..Default::default()
+                },
+                args: json!({"text": "{{query}}", "submit": true}),
+                expect: Some(StepExpect {
+                    url_contains: Some("q={{query}}".into()),
+                    ..Default::default()
+                }),
+                confirm: false,
+            },
+            RecipeStep {
+                tool: "jianlai".into(),
+                op: "click".into(),
+                locator: StepLocator {
+                    role: Some("Button".into()),
+                    name: Some("导出".into()),
+                    automation_id: Some("btn_export".into()),
+                    ..Default::default()
+                },
+                args: json!({}),
+                expect: Some(StepExpect {
+                    window_contains: Some("保存".into()),
+                    ..Default::default()
+                }),
+                confirm: true,
+            },
+        ];
+
+        // 1. Missing parameter fails cleanly before touching UI.
+        assert!(execute_recipe(&steps, &HashMap::new(), true, |_, _| unreachable!()).is_err());
+
+        // 2. High-risk step pauses with NeedsConfirmation when allow_confirmed=false.
+        let mut params = HashMap::new();
+        params.insert("query".into(), "invoice".into());
+        let paused = execute_recipe(&steps, &params, false, |idx, step| {
+            assert_eq!(idx, 0);
+            assert_eq!(step.args["text"], "invoice");
+            Ok(StepObservation {
+                ok: true,
+                url: Some("https://app.example/search?q=invoice".into()),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert!(matches!(paused, RecipeRunOutcome::NeedsConfirmation { step_index: 1, .. }));
+
+        // 3. Full cross-app replay succeeds with 0 LLM turns when confirmed.
+        let completed = execute_recipe(&steps, &params, true, |idx, _| match idx {
+            0 => Ok(StepObservation {
+                ok: true,
+                url: Some("https://app.example/search?q=invoice".into()),
+                ..Default::default()
+            }),
+            _ => Ok(StepObservation {
+                ok: true,
+                active_window: Some("另存为 - 保存对话框".into()),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        assert!(matches!(completed, RecipeRunOutcome::Completed { executed_steps: 2, .. }));
+
+        // 4. Assertion failure on step 1 returns NeedsRepair with exact slice, then patch_recipe_step heals it.
+        let save_args = json!({
+            "operation": "experience_save",
+            "snapshotId": "s1",
+            "experience": {
+                "scope": "https://app.example",
+                "task": "搜索并导出",
+                "conditions": ["已登录"],
+                "steps": ["搜索关键词", "点击导出"],
+                "checks": ["弹出保存框"],
+                "program": steps,
+                "evidence": "ok",
+                "outcome": "success",
+                "redacted": true
+            }
+        });
+        let saved = execute(dir.path(), "chrome", "u1", &save_args, Some("https://app.example")).unwrap();
+        let route_id = saved["experience"]["id"].as_str().unwrap().to_string();
+
+        let repair = execute_recipe(&steps, &params, true, |idx, _| match idx {
+            0 => Ok(StepObservation {
+                ok: true,
+                url: Some("https://app.example/search?q=invoice".into()),
+                ..Default::default()
+            }),
+            _ => Ok(StepObservation {
+                ok: true,
+                active_window: Some("主窗口".into()),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        match repair {
+            RecipeRunOutcome::NeedsRepair { failed_step_index, completed_steps, reason, .. } => {
+                assert_eq!(failed_step_index, 1);
+                assert_eq!(completed_steps, 1);
+                assert!(reason.contains("断言失败"), "{reason}");
+            }
+            other => panic!("expected NeedsRepair, got {other:?}"),
+        }
+
+        let mut healed = steps[1].clone();
+        healed.locator.name = Some("下载报表".into());
+        let patched = patch_recipe_step(dir.path(), &route_id, 1, healed, "按钮更名为下载报表").unwrap();
+        assert_eq!(patched["program"][1]["locator"]["name"], "下载报表");
+    }
+
+    #[test]
+    fn offline_session_analyzer_distills_pitfalls_and_auto_demotes_after_two_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_args = json!({
+            "operation": "experience_save",
+            "snapshotId": "s1",
+            "experience": {
+                "scope": "https://shop.example",
+                "task": "导出订单",
+                "conditions": ["在订单页"],
+                "steps": ["点击导出"],
+                "checks": ["开始下载"],
+                "evidence": "已下载",
+                "outcome": "success",
+                "redacted": true
+            }
+        });
+        execute(dir.path(), "chrome", "u1", &save_args, Some("https://shop.example")).unwrap();
+
+        let metrics = vec![
+            json!({"kind":"tool_call","tool":"browser_act","unchanged":true,"isError":false}),
+            json!({"kind":"tool_call","tool":"browser_act","unchanged":true,"isError":false}),
+            json!({"kind":"stuck_loop","verdict":"trip","reason":"连续 3 次无画面变化"}),
+        ];
+        let history = vec![json!({
+            "role": "toolResult",
+            "toolName": "browser_act",
+            "details": { "url": "https://shop.example/orders" }
+        })];
+
+        // 1st failure: adds pitfall, increments consecutive_failures=1, NOT demoted yet.
+        let r1 = analyze_session_outcomes(dir.path(), &metrics, &history).unwrap();
+        assert_eq!(r1.updated_routes, 1);
+        assert_eq!(r1.demoted_routes, 0);
+        assert_eq!(r1.pitfalls_added, 1);
+        assert!(hint(dir.path(), "chrome", "analyzer-t1", "https://shop.example").is_some());
+
+        // 2nd consecutive failure: auto-demotes route and excludes it from top `hint()` recommendations.
+        let r2 = analyze_session_outcomes(dir.path(), &metrics, &history).unwrap();
+        assert_eq!(r2.demoted_routes, 1);
+        assert!(
+            hint(dir.path(), "chrome", "analyzer-t2", "https://shop.example").is_none(),
+            "auto-demoted route must be excluded from hint()"
+        );
+
+        // Clean successful session recovers the route back into recommendations.
+        let clean_metrics = vec![
+            json!({"kind":"tool_call","tool":"browser_act","unchanged":false,"isError":false}),
+        ];
+        let r3 = analyze_session_outcomes(dir.path(), &clean_metrics, &history).unwrap();
+        assert_eq!(r3.updated_routes, 1);
+        assert!(hint(dir.path(), "chrome", "analyzer-t3", "https://shop.example").is_some());
+        finish_turn(dir.path(), |o| o.starts_with("analyzer-"), false);
     }
 }

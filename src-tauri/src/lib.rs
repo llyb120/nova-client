@@ -4391,6 +4391,9 @@ async fn respond_permission(
     if request_key.starts_with("agy-elicit-") {
         return state.antigravity.respond_permission(&request_key, &option_id).await;
     }
+    if state.lyra.has_pending_permission(&request_key) {
+        return state.lyra.respond_permission(&request_key, &option_id).await;
+    }
     Err("未知或已移除后端的权限请求".into())
 }
 

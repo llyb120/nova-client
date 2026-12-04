@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>02 No-confirm Overlay Dropdown</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; min-height: 480px; }
+    .popover { display: none; position: absolute; top: 96px; left: 24px; width: 240px; background: #fff; border: 1px solid #999; padding: 12px; box-shadow: 0 6px 20px rgba(0,0,0,.15); z-index: 10; }
+    .popover.open { display: block; }
+    .opt { display: block; padding: 6px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>02. No-confirm Overlay Dropdown</h1>
+  <button id="open-filter" type="button" aria-expanded="false" aria-controls="filter-menu">Filter Regions</button>
+  <div id="filter-menu" class="popover" role="listbox" aria-multiselectable="true">
+    <label class="opt"><input type="checkbox" value="APAC" /> APAC</label>
+    <label class="opt"><input type="checkbox" value="EMEA" /> EMEA</label>
+    <label class="opt"><input type="checkbox" value="AMER" /> AMER</label>
+  </div>
+  <p id="applied-filter" data-testid="applied-filter">Applied: none</p>
+  <script>
+    const btn = document.getElementById('open-filter');
+    const menu = document.getElementById('filter-menu');
+    const out = document.getElementById('applied-filter');
+    const commit = () => {
+      const vals = [...menu.querySelectorAll('input:checked')].map(i => i.value);
+      menu.classList.remove('open');
+      btn.setAttribute('aria-expanded', 'false');
+      out.textContent = 'Applied: ' + (vals.length ? vals.join(',') : 'none');
+    };
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const open = menu.classList.toggle('open');
+      btn.setAttribute('aria-expanded', String(open));
+      if (!open) commit();
+    });
+    menu.addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', () => { if (menu.classList.contains('open')) commit(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menu.classList.contains('open')) commit(); });
+  </script>
+</body>
+</html>

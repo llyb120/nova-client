@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>03 JS Confirm / Prompt Dialog</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    button { margin-right: 12px; padding: 8px 14px; }
+  </style>
+</head>
+<body>
+  <h1>03. Native JS Dialogs</h1>
+  <button id="btn-confirm" type="button">Trigger Confirm</button>
+  <button id="btn-prompt" type="button">Trigger Prompt</button>
+  <pre id="dialog-result" data-testid="dialog-result">idle</pre>
+  <script>
+    const out = document.getElementById('dialog-result');
+    document.getElementById('btn-confirm').addEventListener('click', () => {
+      const ok = window.confirm('Proceed with benchmark action?');
+      out.textContent = JSON.stringify({ kind: 'confirm', accepted: ok });
+    });
+    document.getElementById('btn-prompt').addEventListener('click', () => {
+      const val = window.prompt('Enter release code:', '');
+      out.textContent = JSON.stringify({ kind: 'prompt', value: val });
+    });
+  </script>
+</body>
+</html>

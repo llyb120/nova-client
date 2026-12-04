@@ -6,7 +6,9 @@ import type { HeadlessBrowserView } from "../types";
 import { IconBrowser, IconRefresh } from "./icons";
 import "./WorkspaceBrowser.css";
 
-const POLL_MS = 2500;
+const FALLBACK_POLL_MS = 2500;
+const IDLE_POLL_MS = 10000;
+const LIVE_STREAM_FRESH_MS = 8000;
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 8;
 
@@ -29,6 +31,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   let timer = 0;
   let disposed = false;
   let busy = false;
+  let lastLiveFrameAt = 0;
 
   const tabs = () => view()?.tabs ?? [];
   const tabTag = () => view()?.tabTag ?? null;
@@ -39,6 +42,26 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
     const live = liveFrame();
     if (tag && live && live.tabTag === tag) return live.image;
     return view()?.image ?? null;
+  };
+
+  const nextPollDelay = () => {
+    if (document.hidden) return IDLE_POLL_MS;
+    // Live screencast is pushing frames directly; avoid redundant 2.5s full-frame IPC pulls.
+    if (Date.now() - lastLiveFrameAt < LIVE_STREAM_FRESH_MS) return IDLE_POLL_MS;
+    return running() ? FALLBACK_POLL_MS : IDLE_POLL_MS;
+  };
+
+  const schedulePoll = (delay = nextPollDelay()) => {
+    if (disposed) return;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      if (disposed) return;
+      if (document.hidden || (running() && Date.now() - lastLiveFrameAt < LIVE_STREAM_FRESH_MS)) {
+        schedulePoll(IDLE_POLL_MS);
+        return;
+      }
+      void poll();
+    }, delay);
   };
 
   const poll = async () => {
@@ -58,7 +81,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
       if (!disposed) setError(String(reason));
     } finally {
       busy = false;
-      if (!disposed) timer = window.setTimeout(() => void poll(), POLL_MS);
+      schedulePoll();
     }
   };
   const refresh = () => {
@@ -68,14 +91,23 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
     void poll();
   };
   let unlistenFrame: (() => void) | null = null;
+  const onVisibilityChange = () => {
+    if (!document.hidden && !disposed) refresh();
+  };
   onSettled(() => {
     void poll();
+    document.addEventListener("visibilitychange", onVisibilityChange);
     void listen<{ threadId?: string | null; tabTag: string; image: string }>("headless:frame", (e) => {
       if (disposed) return;
       const p = e.payload;
       if (!p?.tabTag || !p?.image) return;
       if (p.threadId && p.threadId !== props.threadId) return;
+      lastLiveFrameAt = Date.now();
       setLiveFrame({ tabTag: p.tabTag, image: p.image });
+      // New tab or cold state observed via live stream: sync tab list metadata once.
+      if (!running() || (picked() === null && tabTag() !== p.tabTag)) {
+        refresh();
+      }
     }).then((fn) => {
       if (disposed) fn();
       else unlistenFrame = fn;
@@ -84,6 +116,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   onCleanup(() => {
     disposed = true;
     window.clearTimeout(timer);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     unlistenFrame?.();
   });
 

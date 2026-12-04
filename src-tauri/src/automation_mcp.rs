@@ -40,6 +40,7 @@ const PROGRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HEADER_CLIENT_REQUEST_ID: &str = "x-nova-request-id";
+const PROFILES_FILE_NAME: &str = "automation-mcp-profiles.json";
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -108,31 +109,58 @@ struct AutomationSessionTrack {
     signal_tx: watch::Sender<RunSignal>,
 }
 
-/// 跟踪尚未返回 `session_id` 的首次 `run` 请求，消除首次取消时的孤儿任务。
+/// 跟踪尚未返回 `session_id` 的首次 `run` 请求，以及注册后至后台启动窗口内的取消信号，消除孤儿任务。
 #[derive(Default)]
 struct InFlightRequestTracker {
     request_to_thread: HashMap<String, String>,
     pre_cancelled: HashSet<String>,
+    cancelled_threads: HashSet<String>,
 }
 
 impl InFlightRequestTracker {
+    /// 建线程前优先检查该请求是否已被预取消；命中时直接消费，避免创建空 `[MCP]` 孤儿线程。
+    fn consume_pre_cancelled(&mut self, request_id: &str) -> bool {
+        self.pre_cancelled.remove(request_id)
+    }
+
     fn register(&mut self, request_id: &str, thread_id: &str) -> bool {
         if self.pre_cancelled.remove(request_id) {
             return false;
         }
+        self.cancelled_threads.remove(thread_id);
         self.request_to_thread
             .insert(request_id.to_string(), thread_id.to_string());
         true
     }
 
-    fn unregister(&mut self, request_id: &str) {
+    fn unregister(&mut self, request_id: &str, thread_id: Option<&str>) {
         self.request_to_thread.remove(request_id);
         self.pre_cancelled.remove(request_id);
+        if let Some(tid) = thread_id {
+            self.cancelled_threads.remove(tid);
+        }
+    }
+
+    fn mark_thread_cancelled(&mut self, thread_id: &str) {
+        if self.cancelled_threads.len() > 256 {
+            self.cancelled_threads.clear();
+        }
+        self.cancelled_threads.insert(thread_id.to_string());
+    }
+
+    fn clear_thread_cancelled(&mut self, thread_id: &str) {
+        self.cancelled_threads.remove(thread_id);
+    }
+
+    fn is_thread_cancelled(&self, thread_id: &str) -> bool {
+        self.cancelled_threads.contains(thread_id)
     }
 
     /// 返回已关联的 `thread_id`；若请求尚未注册则预标记取消，阻止后续启动。
+    /// 若已注册，则同时标记 `cancelled_threads`，封死 `register` 到后台 `run_prompt` 之间的竞态空窗。
     fn cancel(&mut self, request_id: &str) -> Option<String> {
         if let Some(tid) = self.request_to_thread.get(request_id).cloned() {
+            self.mark_thread_cancelled(&tid);
             return Some(tid);
         }
         if self.pre_cancelled.len() > 256 {
@@ -141,6 +169,107 @@ impl InFlightRequestTracker {
         self.pre_cancelled.insert(request_id.to_string());
         None
     }
+}
+
+fn profiles_file_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("runtime").join(PROFILES_FILE_NAME)
+}
+
+fn load_persisted_tool_profile(config_dir: &Path, thread_id: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(profiles_file_path(config_dir)).ok()?;
+    let map: HashMap<String, String> = serde_json::from_str(&raw).ok()?;
+    map.get(thread_id).cloned()
+}
+
+fn save_persisted_tool_profile(config_dir: &Path, thread_id: &str, profile: &str) {
+    let path = profiles_file_path(config_dir);
+    let mut map: HashMap<String, String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if map.len() > 512 {
+        map.clear();
+    }
+    map.insert(thread_id.to_string(), profile.to_string());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(&map) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn remove_persisted_tool_profile(config_dir: &Path, thread_id: &str) {
+    let path = profiles_file_path(config_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut map) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+        return;
+    };
+    if map.remove(thread_id).is_some() {
+        if let Ok(text) = serde_json::to_string(&map) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
+/// 原子认领已有会话的运行权（在 `sessions` 互斥锁内校验 `running` 并同步翻转），消除同 `session_id` 并发 `run` TOCTOU。
+fn claim_existing_session_track(
+    sessions: &mut HashMap<String, AutomationSessionTrack>,
+    thread_id: &str,
+    stored_scope: &str,
+    requested_profile: Option<String>,
+    persisted_profile: Option<String>,
+    last_item_id: u64,
+    lyra_running: bool,
+) -> Result<(String, u64, watch::Sender<RunSignal>, watch::Receiver<RunSignal>), String> {
+    if lyra_running
+        || sessions
+            .get(thread_id)
+            .is_some_and(|e| e.signal_tx.borrow().running)
+    {
+        return Err("该自动化会话当前正在执行中，请先等待完成（status）或中止（cancel）后再继续发送新意图".into());
+    }
+    let default_profile = requested_profile
+        .clone()
+        .or(persisted_profile)
+        .unwrap_or_else(|| "full".into());
+    let entry = sessions.entry(thread_id.to_string()).or_insert_with(|| {
+        let (tx, _) = watch::channel(RunSignal::default());
+        AutomationSessionTrack {
+            scope: stored_scope.to_string(),
+            tool_profile: default_profile,
+            last_start_item_id: last_item_id,
+            last_active: Instant::now(),
+            generation: 0,
+            signal_tx: tx,
+        }
+    });
+    entry.scope = stored_scope.to_string();
+    if let Some(p) = requested_profile {
+        entry.tool_profile = p;
+    }
+    entry.last_start_item_id = last_item_id;
+    entry.last_active = Instant::now();
+    entry.generation += 1;
+    let gen = entry.generation;
+    entry.signal_tx.send_replace(RunSignal {
+        generation: gen,
+        running: true,
+    });
+    Ok((
+        entry.tool_profile.clone(),
+        gen,
+        entry.signal_tx.clone(),
+        entry.signal_tx.subscribe(),
+    ))
 }
 
 fn find_idle_session_ids(
@@ -490,6 +619,33 @@ impl AutomationMcpManager {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_WAIT_SEC)
             .clamp(1, MAX_WAIT_SEC);
+        let confirm_token = arguments
+            .get("confirm_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let auto_confirm_high_risk = arguments
+            .get("auto_confirm_high_risk")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        // 先检查是否已预取消，命中时直接返回，绝不创建孤儿 `[MCP]` 线程。
+        if let Some(req_id) = client_request_id.filter(|s| !s.is_empty()) {
+            if self.in_flight.lock().unwrap().consume_pre_cancelled(req_id) {
+                return tool_json_result(
+                    json!({
+                        "session_id": session_id_arg,
+                        "scope": raw_scope.unwrap_or("both"),
+                        "status": "cancelled",
+                        "tool_steps": 0,
+                        "recent_steps": [],
+                        "summary": "自动化任务在启动前已被取消。",
+                    }),
+                    false,
+                );
+            }
+        }
 
         let (thread_id, effective_scope, effective_profile, start_item_id, generation, signal_tx, mut signal_rx) =
             match session_id_arg {
@@ -518,7 +674,7 @@ impl AutomationMcpManager {
         if let Some(req_id) = client_request_id.filter(|s| !s.is_empty()) {
             let allowed = self.in_flight.lock().unwrap().register(req_id, &thread_id);
             if !allowed {
-                let _ = signal_tx.send(RunSignal { generation, running: false });
+                signal_tx.send_replace(RunSignal { generation, running: false });
                 return tool_json_result(
                     json!({
                         "session_id": thread_id,
@@ -531,6 +687,8 @@ impl AutomationMcpManager {
                     false,
                 );
             }
+        } else {
+            self.in_flight.lock().unwrap().clear_thread_cancelled(&thread_id);
         }
 
         if headed_only {
@@ -544,11 +702,21 @@ impl AutomationMcpManager {
             tool_profile: Some(effective_profile.clone()),
             tool_scope: Some(effective_scope.clone()),
             max_tool_rounds: Some(DEFAULT_MAX_TOOL_ROUNDS),
+            confirm_mode: Some("mcp".into()),
+            confirm_token,
+            auto_confirm_high_risk: Some(auto_confirm_high_risk),
         };
         tauri::async_runtime::spawn(async move {
-            lyra.run_prompt_with_options(tid_bg.clone(), intent, Vec::new(), run_opts)
-                .await;
-            let _ = signal_tx.send(RunSignal {
+            let cancelled_before_start = manager_bg
+                .in_flight
+                .lock()
+                .unwrap()
+                .is_thread_cancelled(&tid_bg);
+            if !cancelled_before_start {
+                lyra.run_prompt_with_options(tid_bg.clone(), intent, Vec::new(), run_opts)
+                    .await;
+            }
+            signal_tx.send_replace(RunSignal {
                 generation,
                 running: false,
             });
@@ -556,7 +724,17 @@ impl AutomationMcpManager {
                 track.last_active = Instant::now();
             }
             if let Some(req_id) = req_id_bg {
-                manager_bg.in_flight.lock().unwrap().unregister(&req_id);
+                manager_bg
+                    .in_flight
+                    .lock()
+                    .unwrap()
+                    .unregister(&req_id, Some(&tid_bg));
+            } else {
+                manager_bg
+                    .in_flight
+                    .lock()
+                    .unwrap()
+                    .clear_thread_cancelled(&tid_bg);
             }
         });
 
@@ -665,6 +843,10 @@ impl AutomationMcpManager {
         if let Err(err) = self.lookup_session(&thread_id) {
             return tool_error_result(err);
         }
+        self.in_flight
+            .lock()
+            .unwrap()
+            .mark_thread_cancelled(&thread_id);
         let lyra = self.app.state::<AppState>().lyra.clone();
         lyra.cancel(&thread_id).await;
         tool_json_result(
@@ -696,6 +878,7 @@ impl AutomationMcpManager {
         crate::browser::release_thread(&self.app, thread_id);
         lyra.forget_session_of_thread(thread_id);
         self.sessions.lock().unwrap().remove(thread_id);
+        remove_persisted_tool_profile(&self.config_dir, thread_id);
         tool_json_result(
             json!({
                 "session_id": thread_id,
@@ -713,13 +896,11 @@ impl AutomationMcpManager {
         requested_profile: Option<&str>,
     ) -> Result<(String, String, String, u64, u64, watch::Sender<RunSignal>, watch::Receiver<RunSignal>), String> {
         let state = self.app.state::<AppState>();
-        if state.lyra.is_running(thread_id) {
-            return Err("该自动化会话当前正在执行中，请先等待完成（status）或中止（cancel）后再继续发送新意图".into());
-        }
         let requested_profile_norm = match requested_profile {
             Some(raw) => Some(normalize_tool_profile(raw)?.to_string()),
             None => None,
         };
+        let persisted_profile = load_persisted_tool_profile(&self.config_dir, thread_id);
         let (stored_scope, last_item_id) = {
             let mut store = state.store.lock().unwrap();
             let thread = store
@@ -748,35 +929,19 @@ impl AutomationMcpManager {
         };
         let (effective_profile, generation, signal_tx, signal_rx) = {
             let mut map = self.sessions.lock().unwrap();
-            let entry = map
-                .entry(thread_id.to_string())
-                .or_insert_with(|| {
-                    let (tx, _) = watch::channel(RunSignal::default());
-                    AutomationSessionTrack {
-                        scope: stored_scope.clone(),
-                        tool_profile: requested_profile_norm.clone().unwrap_or_else(|| "full".into()),
-                        last_start_item_id: last_item_id,
-                        last_active: Instant::now(),
-                        generation: 0,
-                        signal_tx: tx,
-                    }
-                });
-            entry.scope = stored_scope.clone();
-            if let Some(p) = requested_profile_norm {
-                entry.tool_profile = p;
-            }
-            entry.last_start_item_id = last_item_id;
-            entry.last_active = Instant::now();
-            entry.generation += 1;
-            let gen = entry.generation;
-            let _ = entry.signal_tx.send(RunSignal { generation: gen, running: true });
-            (
-                entry.tool_profile.clone(),
-                gen,
-                entry.signal_tx.clone(),
-                entry.signal_tx.subscribe(),
-            )
+            claim_existing_session_track(
+                &mut map,
+                thread_id,
+                &stored_scope,
+                requested_profile_norm.clone(),
+                persisted_profile,
+                last_item_id,
+                state.lyra.is_running(thread_id),
+            )?
         };
+        if requested_profile_norm.is_some() {
+            save_persisted_tool_profile(&self.config_dir, thread_id, &effective_profile);
+        }
         Ok((thread_id.to_string(), stored_scope, effective_profile, last_item_id, generation, signal_tx, signal_rx))
     }
 
@@ -823,6 +988,7 @@ impl AutomationMcpManager {
                 signal_tx: signal_tx.clone(),
             },
         );
+        save_persisted_tool_profile(&self.config_dir, &thread_id, tool_profile);
         Ok((thread_id, scope.to_string(), tool_profile.to_string(), 0, 1, signal_tx, signal_rx))
     }
 
@@ -925,6 +1091,31 @@ impl AutomationMcpManager {
             let summary = last_assistant
                 .unwrap_or_else(|| format!("任务正在执行中（已执行 {tool_steps} 步操作），可用同一 session_id 调 action=status 查询结果。"));
             return tool_json_result(build_payload("running", summary), false);
+        }
+
+        if turn_stop.as_deref() == Some("needs_confirmation")
+            || state.lyra.pending_confirmation(thread_id).is_some()
+        {
+            let pending = state.lyra.pending_confirmation(thread_id);
+            let confirm_token = pending
+                .as_ref()
+                .and_then(|v| v.get("confirmToken"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let pending_summary = pending
+                .as_ref()
+                .and_then(|v| v.get("summary"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "检测到高风险不可逆操作，需调用方确认后继续。".into());
+            let mut payload = build_payload("needs_confirmation", pending_summary);
+            if let Some(p) = pending {
+                payload["pendingAction"] = p;
+            }
+            if let Some(tok) = confirm_token {
+                payload["confirm_token"] = json!(tok);
+            }
+            return tool_json_result(payload, false);
         }
 
         if turn_stop.as_deref() == Some("cancelled") {
@@ -1106,6 +1297,15 @@ pub fn nova_automation_tool_definition() -> Value {
                     "maximum": 600,
                     "default": 120,
                     "description": "本次调用最多等待的秒数（默认 120）；超时后会话仍在后台执行，可用同一 session_id 调 action=status 轮询"
+                },
+                "confirm_token": {
+                    "type": "string",
+                    "description": "可选：当上一次返回 status=needs_confirmation 时，传入其 confirm_token 确认执行该高风险操作"
+                },
+                "auto_confirm_high_risk": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "可选：是否自动放行高风险不可逆操作（默认 false，遇支付/删除/对外发布等高风险动作将返回 needs_confirmation）"
                 }
             }
         },
@@ -1213,10 +1413,33 @@ async fn handle_http_connection(
                     );
                     return write_http_response(&mut stream, &resp).await;
                 }
-                return stream_tool_call_sse(
+                let cancel_manager = manager.clone();
+                let cancel_req_id = client_req_id.clone();
+                let cancel_sid = arguments
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let on_disconnect: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    let mut args = json!({ "action": "cancel" });
+                    if let Some(sid) = &cancel_sid {
+                        args["session_id"] = json!(sid);
+                    } else if let Some(req_id) = &cancel_req_id {
+                        args["client_request_id"] = json!(req_id);
+                    } else {
+                        return;
+                    }
+                    let mgr = cancel_manager.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = mgr.action_cancel(&args).await;
+                    });
+                });
+                return stream_tool_call_sse_with_disconnect(
                     &mut stream,
                     req_id,
                     progress_token,
+                    Some(on_disconnect),
                     |progress_tx| {
                         let manager = manager.clone();
                         let client_req_id = client_req_id.clone();
@@ -1257,10 +1480,33 @@ async fn write_sse_frame(stream: &mut TcpStream, payload: &Value) -> Result<(), 
     stream.flush().await.map_err(|e| e.to_string())
 }
 
+async fn write_sse_comment(stream: &mut TcpStream, comment: &str) -> Result<(), String> {
+    let clean = comment.replace(['\r', '\n'], " ");
+    let frame = format!(": {clean}\n\n");
+    stream.write_all(frame.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
 async fn stream_tool_call_sse<F>(
     stream: &mut TcpStream,
     req_id: Value,
     progress_token: Option<Value>,
+    run_call: F,
+) -> Result<(), String>
+where
+    F: FnOnce(
+        mpsc::UnboundedSender<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>,
+{
+    stream_tool_call_sse_with_disconnect(stream, req_id, progress_token, None, run_call).await
+}
+
+async fn stream_tool_call_sse_with_disconnect<F>(
+    stream: &mut TcpStream,
+    req_id: Value,
+    progress_token: Option<Value>,
+    on_disconnect: Option<Arc<dyn Fn() + Send + Sync>>,
     run_call: F,
 ) -> Result<(), String>
 where
@@ -1280,21 +1526,33 @@ where
             res = &mut call_fut => break res,
             maybe_msg = rx.recv() => {
                 if let Some(message) = maybe_msg {
-                    step += 1;
-                    let mut params = json!({ "progress": step, "message": message });
-                    if let Some(pt) = &progress_token {
-                        params["progressToken"] = pt.clone();
+                    // MCP 2025-03-26: only emit `notifications/progress` when the client supplied
+                    // `_meta.progressToken`; otherwise emit an SSE comment keepalive frame.
+                    let write_res = if let Some(pt) = &progress_token {
+                        step += 1;
+                        write_sse_frame(stream, &json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": {
+                                "progressToken": pt,
+                                "progress": step,
+                                "message": message,
+                            },
+                        })).await
+                    } else {
+                        write_sse_comment(stream, &message).await
+                    };
+                    if let Err(err) = write_res {
+                        if let Some(cb) = &on_disconnect {
+                            cb();
+                        }
+                        return Err(format!("SSE 客户端已断开，已触发任务取消：{err}"));
                     }
-                    let _ = write_sse_frame(stream, &json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": params,
-                    })).await;
                 }
             }
         }
     };
-    write_sse_frame(
+    if let Err(err) = write_sse_frame(
         stream,
         &json!({
             "jsonrpc": "2.0",
@@ -1303,6 +1561,13 @@ where
         }),
     )
     .await
+    {
+        if let Some(cb) = &on_disconnect {
+            cb();
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 struct ParsedHttpRequest {
@@ -1404,7 +1669,18 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
                 .map_err(|_| "读取 HTTP 请求体超时".to_string())?
                 .map_err(|e| e.to_string())?;
             if n == 0 {
-                break;
+                let _ = write_http_response(
+                    stream,
+                    &HttpResponseSpec {
+                        status: 400,
+                        reason: "Bad Request",
+                        extra_headers: vec![],
+                        body: b"Incomplete HTTP request body".to_vec(),
+                        content_type: "text/plain; charset=utf-8",
+                    },
+                )
+                .await;
+                return Err("HTTP 请求体提前结束（与 Content-Length 不符）".into());
             }
             body.extend_from_slice(&tmp[..n]);
         }
@@ -2736,11 +3012,114 @@ mod tests {
         assert_eq!(tracker.cancel("req-early"), None);
         assert!(!tracker.register("req-early", "thread-1"));
 
-        // Normal registration then cancel -> returns thread_id immediately.
+        // Normal registration then cancel -> returns thread_id immediately and marks thread cancelled.
         assert!(tracker.register("req-live", "thread-2"));
         assert_eq!(tracker.cancel("req-live").as_deref(), Some("thread-2"));
-        tracker.unregister("req-live");
+        assert!(tracker.is_thread_cancelled("thread-2"), "cancel must close the register->spawn race window");
+        tracker.unregister("req-live", Some("thread-2"));
+        assert!(!tracker.is_thread_cancelled("thread-2"));
         assert_eq!(tracker.cancel("req-live"), None);
+
+        // Pre-cancel check before thread creation consumes the token directly.
+        assert_eq!(tracker.cancel("req-pre"), None);
+        assert!(tracker.consume_pre_cancelled("req-pre"));
+        assert!(!tracker.consume_pre_cancelled("req-pre"));
+    }
+
+    #[test]
+    fn claim_existing_session_track_prevents_concurrent_toctou_and_restores_persisted_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        save_persisted_tool_profile(dir.path(), "sess-min", "minimal");
+        assert_eq!(load_persisted_tool_profile(dir.path(), "sess-min").as_deref(), Some("minimal"));
+
+        let mut sessions = HashMap::new();
+        // First claim restores persisted `minimal` profile even after idle TTL eviction.
+        let (profile, gen1, tx1, _rx1) = claim_existing_session_track(
+            &mut sessions,
+            "sess-min",
+            "chrome",
+            None,
+            load_persisted_tool_profile(dir.path(), "sess-min"),
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(profile, "minimal");
+        assert_eq!(gen1, 1);
+
+        // Second concurrent claim BEFORE lyra sets running=true must still be rejected atomically!
+        let err = claim_existing_session_track(
+            &mut sessions,
+            "sess-min",
+            "chrome",
+            None,
+            None,
+            0,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("正在执行中"), "{err}");
+
+        // After first run signals finished, next claim succeeds.
+        tx1.send(RunSignal { generation: gen1, running: false }).unwrap();
+        let (profile2, gen2, _, _) = claim_existing_session_track(
+            &mut sessions,
+            "sess-min",
+            "chrome",
+            None,
+            None,
+            3,
+            false,
+        )
+        .unwrap();
+        assert_eq!(profile2, "minimal");
+        assert_eq!(gen2, 2);
+
+        remove_persisted_tool_profile(dir.path(), "sess-min");
+        assert!(load_persisted_tool_profile(dir.path(), "sess-min").is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_without_progress_token_emits_comment_keepalive_and_early_eof_returns_400() {
+        // 1. SSE without `_meta.progressToken` must emit SSE comment keepalive, NOT invalid notifications/progress.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await.unwrap();
+            stream_tool_call_sse(&mut sock, json!(11), None, |tx| {
+                Box::pin(async move {
+                    let _ = tx.send("working".into());
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tool_json_result(json!({"status":"completed"}), false)
+                })
+            })
+            .await
+            .unwrap();
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).await.unwrap();
+        server.await.unwrap();
+        assert!(raw.contains(": working\n\n"), "expected SSE comment keepalive: {raw}");
+        assert!(!raw.contains("notifications/progress"), "must not emit notifications/progress without progressToken: {raw}");
+
+        // 2. Truncated body (Content-Length mismatch with early EOF) returns 400 + Err.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            read_http_request(&mut sock).await
+        });
+        let mut client2 = TcpStream::connect(addr2).await.unwrap();
+        client2.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{\"cut\":").await.unwrap();
+        client2.shutdown().await.unwrap();
+        let mut resp_text = String::new();
+        let _ = client2.read_to_string(&mut resp_text).await;
+        let res = server2.await.unwrap();
+        assert!(res.is_err(), "early EOF with short body must return Err");
+        assert!(resp_text.starts_with("HTTP/1.1 400"), "expected 400 Bad Request, got: {resp_text}");
     }
 
     #[test]

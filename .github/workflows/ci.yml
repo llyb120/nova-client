@@ -2,13 +2,85 @@ name: CI
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [develop, master]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  automation-tests:
+    name: Automation Tests (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+          - name: macos
+            os: macos-latest
+          - name: linux
+            os: ubuntu-24.04
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Use crates.io (skip China mirror on GitHub runners)
+        shell: bash
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend deps
+        run: npm ci
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libclang-dev
+
+      - name: Typecheck
+        run: npm run check
+
+      - name: Node automation & schema tests
+        run: |
+          node --test extensions/nova-chrome/worker.test.mjs scripts/chrome-tools.test.mjs scripts/jianlai-tools.test.mjs scripts/automation-schema.test.mjs
+          node bench/automation-fixtures/run-bench.mjs --self-test
+
+      - name: Cargo check tests (cross-platform gate)
+        run: cargo check --manifest-path src-tauri/Cargo.toml --tests
+
+      - name: Rust automation unit tests
+        if: runner.os == 'Windows' || runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset NOVA_AUTOMATION_MCP_URL NOVA_AUTOMATION_MCP_TOKEN
+          for filter in browser:: jianlai jianpu lyra:: automation_mcp tool_experience session_diagnostics visual_guard; do
+            cargo test --manifest-path src-tauri/Cargo.toml --lib "$filter"
+          done
+
   build:
+    if: github.event_name == 'workflow_dispatch'
     name: Build (${{ matrix.name }})
     strategy:
       fail-fast: false
