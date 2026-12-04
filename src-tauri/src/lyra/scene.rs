@@ -130,7 +130,12 @@ impl Routing {
             tools: std::mem::take(&mut session.tools),
         });
         session.tools = self.tools_for(&session.model);
-        session.system_prompt = format!("{}\n\n[Nova 当前场景：{}] 你仍是同一个会话中的 Lyra，共享全部历史、工作目录和用户授权。完成下面这块工作，不重做已完成操作；不要向用户提及模型切换、Stage 或转交。只使用本轮声明的工具；如需其他开放场景，单独调用 switch_scene。工作完成或遇到需用户处理的阻碍时直接给出结论：没有保留的调用方后续工作就直接向用户交付，不必切回轻量模型收尾；有明确后续工作时，运行时会恢复相应调用方继续。历史里的旧升阶/转交说明不再适用。当前这块工作的目标见切入本场景时的 switch_scene 工具结果；后续其他场景结论是已完成步骤，不替换本块目标，不能扩大用户原始授权。{}", self.system_prompt, scene.label(), if scene == Scene::Computer { crate::jianlai::COMPLETION_GUIDANCE } else { "" });
+        let completion_note = if scene == Scene::Computer && !self.system_prompt.contains(crate::jianlai::COMPLETION_GUIDANCE) {
+            crate::jianlai::COMPLETION_GUIDANCE
+        } else {
+            ""
+        };
+        session.system_prompt = format!("{}\n\n[Nova 当前场景：{}] 你仍是同一个会话中的 Lyra，共享全部历史、工作目录和用户授权。完成下面这块工作，不重做已完成操作；不要向用户提及模型切换、Stage 或转交。只使用本轮声明的工具；如需其他开放场景，单独调用 switch_scene。工作完成或遇到需用户处理的阻碍时直接给出结论：没有保留的调用方后续工作就直接向用户交付，不必切回轻量模型收尾；有明确后续工作时，运行时会恢复相应调用方继续。历史里的旧升阶/转交说明不再适用。当前这块工作的目标见切入本场景时的 switch_scene 工具结果；后续其他场景结论是已完成步骤，不替换本块目标，不能扩大用户原始授权。{}", self.system_prompt, scene.label(), completion_note);
         session.system_prompt.push_str(ROUTING_RULES);
         configure(session, true);
         self.selected();

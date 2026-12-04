@@ -285,12 +285,53 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
     }
 }
 
+/// Slim visual tool `details` down to compact structured metadata so large DOM/eval payloads
+/// are never duplicated into History RAM, `rollout.jsonl`, or frontend IPC events.
+fn slim_visual_details(details: Value) -> Value {
+    let Some(map) = details.as_object() else { return details };
+    const KEEP_KEYS: &[&str] = &[
+        "images",
+        "imagePath",
+        "snapshotId",
+        "basedOnSnapshotId",
+        "coordinateSpace",
+        "archivedToolOutput",
+        "originalBytes",
+        "status",
+        "ok",
+        "unchanged",
+        "delta",
+        "url",
+        "title",
+        "windowId",
+        "tab",
+        "tabTag",
+        "browserId",
+        "completed",
+        "completedActions",
+        "inputAttempted",
+        "verification",
+        "error",
+        "nextCall",
+        "nextArguments",
+        "nextTool",
+    ];
+    let mut out = serde_json::Map::new();
+    for key in KEEP_KEYS {
+        if let Some(v) = map.get(*key) {
+            out.insert((*key).into(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 pub(crate) fn govern(
-    outcome: ToolOutcome,
+    mut outcome: ToolOutcome,
     name: &str,
     call_id: &str,
     archive_dir: Option<&Path>,
 ) -> ToolOutcome {
+    let is_visual = crate::browser::tools::is_tool(name) || crate::jianlai_tools::is_tool(name);
     let text = text_of(&json!({ "content": outcome.content }));
     let max_bytes = if name == "polaris" {
         POLARIS_OUTPUT_MAX_BYTES
@@ -298,11 +339,14 @@ pub(crate) fn govern(
         TOOL_OUTPUT_CONTEXT_MAX_BYTES
     };
     if text.len() <= max_bytes {
+        if is_visual {
+            outcome.details = outcome.details.map(slim_visual_details);
+        }
         return outcome;
     }
     let (mut governed, archive_path, original_bytes) =
         govern_tool_text(&text, max_bytes, archive_dir, call_id, name);
-    if crate::browser::tools::is_tool(name) || crate::jianlai_tools::is_tool(name) {
+    if is_visual {
         if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
             if value.is_object() {
                 value["archivedToolOutput"] = json!(archive_path);
@@ -311,6 +355,9 @@ pub(crate) fn govern(
         }
     }
     let mut details = outcome.details.unwrap_or_else(|| json!({}));
+    if is_visual {
+        details = slim_visual_details(details);
+    }
     if let Some(path) = archive_path {
         details["archivedToolOutput"] = json!(path);
     }
@@ -1122,21 +1169,83 @@ pub(crate) async fn local_polaris(cwd: &Path, args: &Value) -> Result<(PathBuf, 
     Ok((root, text))
 }
 
+const VISUAL_TOOL_BASE_TIMEOUT_SECS: u64 = 60;
+const VISUAL_TOOL_MAX_TIMEOUT_SECS: u64 = 120;
+
+/// Compute hard timeout for a browser/desktop tool call, accounting for explicit `wait` steps.
+pub(crate) fn visual_tool_timeout(args: &Value) -> std::time::Duration {
+    let extra_ms: u64 = args
+        .get("steps")
+        .or_else(|| args.get("actions"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let kind = item.get("op").or_else(|| item.get("action")).and_then(Value::as_str);
+                    (kind == Some("wait")).then(|| item.get("ms").and_then(Value::as_u64).unwrap_or(0))
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    let secs = VISUAL_TOOL_BASE_TIMEOUT_SECS
+        .saturating_add(extra_ms.div_ceil(1000))
+        .min(VISUAL_TOOL_MAX_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+async fn run_visual_with_guard<F>(
+    name: &str,
+    timeout: std::time::Duration,
+    cancelled: Option<&Arc<AtomicBool>>,
+    fut: F,
+) -> Result<Value, String>
+where
+    F: std::future::Future<Output = Result<Value, String>>,
+{
+    if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err("已取消".into());
+    }
+    match cancelled {
+        Some(cancel) => tokio::select! {
+            res = tokio::time::timeout(timeout, fut) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(format!("自动化工具 {name} 执行超过 {}s 超时，已中止等待；请先观察当前状态再决定下一步（切勿盲目重放不可逆操作）。", timeout.as_secs())),
+            },
+            _ = crate::lyra::provider::wait_cancelled(cancel) => Err("已取消".into()),
+        },
+        None => match tokio::time::timeout(timeout, fut).await {
+            Ok(inner) => inner,
+            Err(_) => Err(format!("自动化工具 {name} 执行超过 {}s 超时，已中止等待；请先观察当前状态再决定下一步（切勿盲目重放不可逆操作）。", timeout.as_secs())),
+        },
+    }
+}
+
 /// Shared execution after the host has authorized a desktop/browser operation.
-pub(crate) async fn execute_visual(root: &Path, name: &str, args: &Value, owner: &str) -> ToolOutcome {
+/// Wave 1 wraps existing `browser::execute_tool` / `jianlai::execute` with cooperative cancel + hard timeout.
+pub(crate) async fn execute_visual(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    owner: &str,
+    cancelled: Option<&Arc<AtomicBool>>,
+) -> ToolOutcome {
+    let timeout = visual_tool_timeout(args);
     let result = if crate::browser::tools::is_tool(name) {
-        crate::browser::execute_tool(root, name, args, owner).await
+        run_visual_with_guard(name, timeout, cancelled, crate::browser::execute_tool(root, name, args, owner)).await
     } else {
         let mapped = match crate::jianlai_tools::arguments(name, args) {
             Ok(mapped) => mapped,
             Err(error) => return ToolOutcome::error(error),
         };
-        crate::jianlai::execute(root, &mapped, owner).await.map(|value| {
-            if name == "jianlai" { value } else { crate::jianlai_tools::result(value, &mapped) }
-        })
+        run_visual_with_guard(name, timeout, cancelled, async {
+            crate::jianlai::execute(root, &mapped, owner).await.map(|value| {
+                if name == "jianlai" { value } else { crate::jianlai_tools::result(value, &mapped) }
+            })
+        }).await
     };
     match result {
-        Ok(value) => ToolOutcome::text(value.to_string()).with_details(value),
+        Ok(value) => ToolOutcome::text(value.to_string()).with_details(slim_visual_details(value)),
         Err(error) => ToolOutcome::error(error),
     }
 }
@@ -1154,11 +1263,11 @@ async fn execute_inner(
     match name {
         name if crate::browser::tools::is_tool(name) => {
             if shell.is_none() { return ToolOutcome::error("当前为只读模式，浏览器控制不可用"); }
-            execute_visual(root, name, args, owner).await
+            execute_visual(root, name, args, owner, cancelled).await
         }
         name if crate::jianlai_tools::is_tool(name) => {
             if shell.is_none() { return ToolOutcome::error("当前为只读模式，剑来不可用"); }
-            execute_visual(root, name, args, owner).await
+            execute_visual(root, name, args, owner, cancelled).await
         }
         "employee" => {
             if shell.is_none() { return ToolOutcome::error("当前为只读模式，员工工具不可用"); }
@@ -1896,8 +2005,46 @@ mod browser_governance_tests {
         let table=&summary["pages"][0]["tables"][0];
         assert_eq!(table["returnedRows"].as_u64().unwrap() as usize,table["rows"].as_array().unwrap().len());
         assert_eq!(summary["contextCompacted"],true);
-        let archive=result.details.unwrap()["archivedToolOutput"].as_str().unwrap().to_string();
+        let archive=result.details.as_ref().unwrap()["archivedToolOutput"].as_str().unwrap().to_string();
         assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(archive).unwrap()).unwrap(),value);
+        // Slimmed details must drop bulky `pages` payload while preserving metadata/images/archive pointers.
+        let details = result.details.unwrap();
+        assert!(details.get("pages").is_none(), "details must not duplicate bulky DOM pages");
+        assert_eq!(details["images"], value["images"]);
+        assert_eq!(details["snapshotId"], "s");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn visual_guard_honors_cancellation_and_timeout() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let err = run_visual_with_guard(
+            "browser_act",
+            std::time::Duration::from_secs(5),
+            Some(&cancel),
+            std::future::pending::<Result<Value, String>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "已取消");
+
+        let timeout_err = run_visual_with_guard(
+            "jianlai_act",
+            std::time::Duration::from_millis(25),
+            None,
+            std::future::pending::<Result<Value, String>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(timeout_err.contains("超时"), "{timeout_err}");
+        assert_eq!(
+            visual_tool_timeout(&json!({"steps":[{"op":"wait","ms":10000},{"op":"wait","ms":5000}]})),
+            std::time::Duration::from_secs(75)
+        );
     }
 }

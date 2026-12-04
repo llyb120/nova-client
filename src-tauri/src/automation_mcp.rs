@@ -14,14 +14,14 @@ use crate::threads::{AgentKind, Item, Thread};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub const MCP_AUTOMATION_CLI_FLAG: &str = "--mcp-automation";
 pub const ENV_MCP_AUTOMATION_URL: &str = "NOVA_AUTOMATION_MCP_URL";
@@ -33,8 +33,13 @@ pub const AUTOMATION_TOOL_NAME: &str = "nova_automation";
 pub const SERVER_NAME: &str = "nova-automation";
 const DEFAULT_WAIT_SEC: u64 = 120;
 const MAX_WAIT_SEC: u64 = 600;
-const DESKTOP_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
+const DEFAULT_MAX_TOOL_ROUNDS: usize = 30;
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const PROGRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const HEADER_CLIENT_REQUEST_ID: &str = "x-nova-request-id";
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -88,10 +93,66 @@ struct InternalRuntimeState {
     task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RunSignal {
+    generation: u64,
+    running: bool,
+}
+
 struct AutomationSessionTrack {
     scope: String,
+    tool_profile: String,
     last_start_item_id: u64,
-    notify: Arc<Notify>,
+    last_active: Instant,
+    generation: u64,
+    signal_tx: watch::Sender<RunSignal>,
+}
+
+/// 跟踪尚未返回 `session_id` 的首次 `run` 请求，消除首次取消时的孤儿任务。
+#[derive(Default)]
+struct InFlightRequestTracker {
+    request_to_thread: HashMap<String, String>,
+    pre_cancelled: HashSet<String>,
+}
+
+impl InFlightRequestTracker {
+    fn register(&mut self, request_id: &str, thread_id: &str) -> bool {
+        if self.pre_cancelled.remove(request_id) {
+            return false;
+        }
+        self.request_to_thread
+            .insert(request_id.to_string(), thread_id.to_string());
+        true
+    }
+
+    fn unregister(&mut self, request_id: &str) {
+        self.request_to_thread.remove(request_id);
+        self.pre_cancelled.remove(request_id);
+    }
+
+    /// 返回已关联的 `thread_id`；若请求尚未注册则预标记取消，阻止后续启动。
+    fn cancel(&mut self, request_id: &str) -> Option<String> {
+        if let Some(tid) = self.request_to_thread.get(request_id).cloned() {
+            return Some(tid);
+        }
+        if self.pre_cancelled.len() > 256 {
+            self.pre_cancelled.clear();
+        }
+        self.pre_cancelled.insert(request_id.to_string());
+        None
+    }
+}
+
+fn find_idle_session_ids(
+    sessions: &HashMap<String, AutomationSessionTrack>,
+    ttl: Duration,
+    is_running: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|(tid, track)| track.last_active.elapsed() >= ttl && !is_running(tid))
+        .map(|(tid, _)| tid.clone())
+        .collect()
 }
 
 pub struct AutomationMcpManager {
@@ -99,8 +160,8 @@ pub struct AutomationMcpManager {
     config_dir: PathBuf,
     runtime: Mutex<RuntimeState>,
     internal: Mutex<InternalRuntimeState>,
-    desktop_lock: Arc<tokio::sync::Mutex<()>>,
     sessions: Mutex<HashMap<String, AutomationSessionTrack>>,
+    in_flight: Mutex<InFlightRequestTracker>,
 }
 
 impl AutomationMcpManager {
@@ -110,9 +171,27 @@ impl AutomationMcpManager {
             config_dir,
             runtime: Mutex::new(RuntimeState::default()),
             internal: Mutex::new(InternalRuntimeState::default()),
-            desktop_lock: Arc::new(tokio::sync::Mutex::new(())),
             sessions: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(InFlightRequestTracker::default()),
         })
+    }
+
+    /// 清理超过空闲 TTL 的非运行会话，释放浏览器标签绑定与内存 track。
+    pub fn sweep_idle_sessions(&self, ttl: Duration) -> usize {
+        let lyra = self.app.state::<AppState>().lyra.clone();
+        let expired = {
+            let mut map = self.sessions.lock().unwrap();
+            let ids = find_idle_session_ids(&map, ttl, |tid| lyra.is_running(tid));
+            for id in &ids {
+                map.remove(id);
+            }
+            ids
+        };
+        for tid in &expired {
+            crate::browser::release_thread(&self.app, tid);
+            lyra.forget_session_of_thread(tid);
+        }
+        expired.len()
     }
 
     pub fn sync_from_settings(self: &Arc<Self>, settings: &Settings) {
@@ -349,7 +428,14 @@ impl AutomationMcpManager {
         }
     }
 
-    async fn handle_tool_call(self: &Arc<Self>, arguments: &Value, headed_only: bool) -> Value {
+    async fn handle_tool_call(
+        self: &Arc<Self>,
+        arguments: &Value,
+        headed_only: bool,
+        client_request_id: Option<&str>,
+        progress_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Value {
+        self.sweep_idle_sessions(SESSION_IDLE_TTL);
         let action = arguments
             .get("action")
             .and_then(Value::as_str)
@@ -358,7 +444,7 @@ impl AutomationMcpManager {
             .unwrap_or("run");
 
         match action {
-            "run" => self.action_run(arguments, headed_only).await,
+            "run" => self.action_run(arguments, headed_only, client_request_id, progress_tx).await,
             "status" => self.action_status(arguments),
             "cancel" => self.action_cancel(arguments).await,
             "close" => self.action_close(arguments).await,
@@ -366,7 +452,13 @@ impl AutomationMcpManager {
         }
     }
 
-    async fn action_run(self: &Arc<Self>, arguments: &Value, headed_only: bool) -> Value {
+    async fn action_run(
+        self: &Arc<Self>,
+        arguments: &Value,
+        headed_only: bool,
+        client_request_id: Option<&str>,
+        progress_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Value {
         let intent = arguments
             .get("intent")
             .and_then(Value::as_str)
@@ -382,6 +474,11 @@ impl AutomationMcpManager {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let raw_profile = arguments
+            .get("tool_profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let session_id_arg = arguments
             .get("session_id")
             .and_then(Value::as_str)
@@ -394,80 +491,123 @@ impl AutomationMcpManager {
             .unwrap_or(DEFAULT_WAIT_SEC)
             .clamp(1, MAX_WAIT_SEC);
 
-        let (thread_id, effective_scope, start_item_id, notify) = match session_id_arg {
-            Some(existing_id) => {
-                match self.prepare_existing_session(&existing_id, raw_scope) {
-                    Ok(v) => v,
-                    Err(err) => return tool_error_result(err),
+        let (thread_id, effective_scope, effective_profile, start_item_id, generation, signal_tx, mut signal_rx) =
+            match session_id_arg {
+                Some(existing_id) => {
+                    match self.prepare_existing_session(&existing_id, raw_scope, raw_profile) {
+                        Ok(v) => v,
+                        Err(err) => return tool_error_result(err),
+                    }
                 }
-            }
-            None => {
-                let scope = match normalize_scope(raw_scope.unwrap_or("both")) {
-                    Ok(s) => s.to_string(),
-                    Err(err) => return tool_error_result(err),
-                };
-                match self.create_new_session(&intent, &scope) {
-                    Ok(v) => v,
-                    Err(err) => return tool_error_result(err),
+                None => {
+                    let scope = match normalize_scope(raw_scope.unwrap_or("both")) {
+                        Ok(s) => s.to_string(),
+                        Err(err) => return tool_error_result(err),
+                    };
+                    let profile = match normalize_tool_profile(raw_profile.unwrap_or("full")) {
+                        Ok(p) => p.to_string(),
+                        Err(err) => return tool_error_result(err),
+                    };
+                    match self.create_new_session(&intent, &scope, &profile) {
+                        Ok(v) => v,
+                        Err(err) => return tool_error_result(err),
+                    }
                 }
-            }
-        };
+            };
 
-        // 剑来桌面控制属于全局独占键鼠资源：同一时间仅允许一个含 desktop 的自动化轮次。
-        let desktop_guard = if scope_uses_desktop(&effective_scope) {
-            match tokio::time::timeout(DESKTOP_LOCK_TIMEOUT, self.desktop_lock.clone().lock_owned()).await {
-                Ok(guard) => Some(guard),
-                Err(_) => {
-                    return tool_json_result(
-                        json!({
-                            "session_id": thread_id,
-                            "scope": effective_scope,
-                            "status": "busy",
-                            "summary": "桌面（剑来）当前正被另一个自动化任务占用，请稍后重试。",
-                        }),
-                        true,
-                    );
-                }
+        if let Some(req_id) = client_request_id.filter(|s| !s.is_empty()) {
+            let allowed = self.in_flight.lock().unwrap().register(req_id, &thread_id);
+            if !allowed {
+                let _ = signal_tx.send(RunSignal { generation, running: false });
+                return tool_json_result(
+                    json!({
+                        "session_id": thread_id,
+                        "scope": effective_scope,
+                        "status": "cancelled",
+                        "tool_steps": 0,
+                        "recent_steps": [],
+                        "summary": "自动化任务在启动前已被取消。",
+                    }),
+                    false,
+                );
             }
-        } else {
-            None
-        };
+        }
 
         if headed_only {
             crate::browser::require_headed(&self.app, &thread_id);
         }
         let lyra = self.app.state::<AppState>().lyra.clone();
-        let notify_done = notify.clone();
+        let manager_bg = self.clone();
         let tid_bg = thread_id.clone();
+        let req_id_bg = client_request_id.map(str::to_string);
+        let run_opts = crate::lyra::runtime::PromptRunOptions {
+            tool_profile: Some(effective_profile.clone()),
+            tool_scope: Some(effective_scope.clone()),
+            max_tool_rounds: Some(DEFAULT_MAX_TOOL_ROUNDS),
+        };
         tauri::async_runtime::spawn(async move {
-            let _held_desktop = desktop_guard;
-            lyra.run_prompt(tid_bg, intent, Vec::new()).await;
-            notify_done.notify_waiters();
+            lyra.run_prompt_with_options(tid_bg.clone(), intent, Vec::new(), run_opts)
+                .await;
+            let _ = signal_tx.send(RunSignal {
+                generation,
+                running: false,
+            });
+            if let Some(track) = manager_bg.sessions.lock().unwrap().get_mut(&tid_bg) {
+                track.last_active = Instant::now();
+            }
+            if let Some(req_id) = req_id_bg {
+                manager_bg.in_flight.lock().unwrap().unregister(&req_id);
+            }
         });
 
         let wait_deadline = Duration::from_secs(wait_sec);
         let start_wait = Instant::now();
+        let mut last_progress_sig: (usize, String) = (0, String::new());
+        let mut last_heartbeat = Instant::now();
         loop {
-            let still_running = {
-                let state = self.app.state::<AppState>();
-                state.lyra.is_running(&thread_id)
-            };
-            if !still_running {
-                // 等待一小段时间可能刚由 spawn 启动，确认至少看到已执行完或新 item 已写入
-                if start_wait.elapsed() >= Duration::from_millis(80)
-                    || self.has_turn_output_since(&thread_id, start_item_id)
-                {
-                    break;
-                }
+            let sig = signal_rx.borrow_and_update().clone();
+            if sig.generation >= generation && !sig.running {
+                break;
             }
             let remaining = wait_deadline.saturating_sub(start_wait.elapsed());
             if remaining.is_zero() {
                 break;
             }
-            let step = remaining.min(Duration::from_millis(500));
-            let _ = tokio::time::timeout(step, notify.notified()).await;
+            if let Some(tx) = &progress_tx {
+                let step_wait = remaining.min(PROGRESS_POLL_INTERVAL);
+                tokio::select! {
+                    changed = signal_rx.changed() => {
+                        if changed.is_err() { break; }
+                    }
+                    _ = tokio::time::sleep(step_wait) => {
+                        let (steps, latest) = self.current_step_progress(&thread_id, start_item_id);
+                        let next_sig = (steps, latest.clone());
+                        if next_sig != last_progress_sig && steps > 0 {
+                            last_progress_sig = next_sig;
+                            last_heartbeat = Instant::now();
+                            let msg = if latest.is_empty() {
+                                format!("已完成 {steps} 步操作…")
+                            } else {
+                                format!("[{steps}步] {latest}")
+                            };
+                            let _ = tx.send(msg);
+                        } else if last_heartbeat.elapsed() >= PROGRESS_HEARTBEAT_INTERVAL {
+                            last_heartbeat = Instant::now();
+                            let _ = tx.send(format!("Nova 正在执行自动化任务（已执行 {steps} 步）…"));
+                        }
+                    }
+                }
+            } else {
+                match tokio::time::timeout(remaining, signal_rx.changed()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
         }
 
+        if let Some(track) = self.sessions.lock().unwrap().get_mut(&thread_id) {
+            track.last_active = Instant::now();
+        }
         self.collect_session_report(&thread_id, &effective_scope, start_item_id)
     }
 
@@ -488,19 +628,45 @@ impl AutomationMcpManager {
     }
 
     async fn action_cancel(self: &Arc<Self>, arguments: &Value) -> Value {
-        let Some(thread_id) = arguments
+        let session_id = arguments
             .get("session_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        else {
-            return tool_error_result("action=cancel 时必须提供 session_id".into());
+            .map(str::to_string);
+        let client_request_id = arguments
+            .get("client_request_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let thread_id = match (session_id, client_request_id) {
+            (Some(sid), _) => sid,
+            (None, Some(req_id)) => {
+                let maybe_tid = self.in_flight.lock().unwrap().cancel(&req_id);
+                match maybe_tid {
+                    Some(tid) => tid,
+                    None => {
+                        return tool_json_result(
+                            json!({
+                                "status": "cancelled",
+                                "summary": "已登记取消请求，将在任务启动前或就绪后立即中止。",
+                            }),
+                            false,
+                        );
+                    }
+                }
+            }
+            (None, None) => {
+                return tool_error_result("action=cancel 时必须提供 session_id（或 client_request_id）".into());
+            }
         };
-        if let Err(err) = self.lookup_session(thread_id) {
+        if let Err(err) = self.lookup_session(&thread_id) {
             return tool_error_result(err);
         }
         let lyra = self.app.state::<AppState>().lyra.clone();
-        lyra.cancel(thread_id).await;
+        lyra.cancel(&thread_id).await;
         tool_json_result(
             json!({
                 "session_id": thread_id,
@@ -544,11 +710,16 @@ impl AutomationMcpManager {
         &self,
         thread_id: &str,
         requested_scope: Option<&str>,
-    ) -> Result<(String, String, u64, Arc<Notify>), String> {
+        requested_profile: Option<&str>,
+    ) -> Result<(String, String, String, u64, u64, watch::Sender<RunSignal>, watch::Receiver<RunSignal>), String> {
         let state = self.app.state::<AppState>();
         if state.lyra.is_running(thread_id) {
             return Err("该自动化会话当前正在执行中，请先等待完成（status）或中止（cancel）后再继续发送新意图".into());
         }
+        let requested_profile_norm = match requested_profile {
+            Some(raw) => Some(normalize_tool_profile(raw)?.to_string()),
+            None => None,
+        };
         let (stored_scope, last_item_id) = {
             let mut store = state.store.lock().unwrap();
             let thread = store
@@ -575,27 +746,46 @@ impl AutomationMcpManager {
                 .unwrap_or(0);
             (effective, max_id)
         };
-        let notify = {
+        let (effective_profile, generation, signal_tx, signal_rx) = {
             let mut map = self.sessions.lock().unwrap();
             let entry = map
                 .entry(thread_id.to_string())
-                .or_insert_with(|| AutomationSessionTrack {
-                    scope: stored_scope.clone(),
-                    last_start_item_id: last_item_id,
-                    notify: Arc::new(Notify::new()),
+                .or_insert_with(|| {
+                    let (tx, _) = watch::channel(RunSignal::default());
+                    AutomationSessionTrack {
+                        scope: stored_scope.clone(),
+                        tool_profile: requested_profile_norm.clone().unwrap_or_else(|| "full".into()),
+                        last_start_item_id: last_item_id,
+                        last_active: Instant::now(),
+                        generation: 0,
+                        signal_tx: tx,
+                    }
                 });
             entry.scope = stored_scope.clone();
+            if let Some(p) = requested_profile_norm {
+                entry.tool_profile = p;
+            }
             entry.last_start_item_id = last_item_id;
-            entry.notify.clone()
+            entry.last_active = Instant::now();
+            entry.generation += 1;
+            let gen = entry.generation;
+            let _ = entry.signal_tx.send(RunSignal { generation: gen, running: true });
+            (
+                entry.tool_profile.clone(),
+                gen,
+                entry.signal_tx.clone(),
+                entry.signal_tx.subscribe(),
+            )
         };
-        Ok((thread_id.to_string(), stored_scope, last_item_id, notify))
+        Ok((thread_id.to_string(), stored_scope, effective_profile, last_item_id, generation, signal_tx, signal_rx))
     }
 
     fn create_new_session(
         &self,
         intent: &str,
         scope: &str,
-    ) -> Result<(String, String, u64, Arc<Notify>), String> {
+        tool_profile: &str,
+    ) -> Result<(String, String, String, u64, u64, watch::Sender<RunSignal>, watch::Receiver<RunSignal>), String> {
         let state = self.app.state::<AppState>();
         let model = state
             .scene_models(Scene::Computer)
@@ -618,27 +808,31 @@ impl AutomationMcpManager {
         }
         let _ = self.app.emit(EV_THREADS, json!({}));
 
-        let notify = Arc::new(Notify::new());
+        let (signal_tx, signal_rx) = watch::channel(RunSignal {
+            generation: 1,
+            running: true,
+        });
         self.sessions.lock().unwrap().insert(
             thread_id.clone(),
             AutomationSessionTrack {
                 scope: scope.to_string(),
+                tool_profile: tool_profile.to_string(),
                 last_start_item_id: 0,
-                notify: notify.clone(),
+                last_active: Instant::now(),
+                generation: 1,
+                signal_tx: signal_tx.clone(),
             },
         );
-        Ok((thread_id, scope.to_string(), 0, notify))
+        Ok((thread_id, scope.to_string(), tool_profile.to_string(), 0, 1, signal_tx, signal_rx))
     }
 
     fn lookup_session(&self, thread_id: &str) -> Result<(String, u64), String> {
-        let tracked = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(thread_id)
-            .map(|s| (s.scope.clone(), s.last_start_item_id));
-        if let Some(info) = tracked {
-            return Ok(info);
+        {
+            let mut map = self.sessions.lock().unwrap();
+            if let Some(s) = map.get_mut(thread_id) {
+                s.last_active = Instant::now();
+                return Ok((s.scope.clone(), s.last_start_item_id));
+            }
         }
         let state = self.app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -652,16 +846,21 @@ impl AutomationMcpManager {
         Ok((scope, 0))
     }
 
-    fn has_turn_output_since(&self, thread_id: &str, start_item_id: u64) -> bool {
+    fn current_step_progress(&self, thread_id: &str, start_item_id: u64) -> (usize, String) {
         let state = self.app.state::<AppState>();
         let store = state.store.lock().unwrap();
         let Some(thread) = store.get(thread_id) else {
-            return false;
+            return (0, String::new());
         };
-        thread
-            .items
-            .iter()
-            .any(|item| item.id() > start_item_id && !matches!(item, Item::User { .. }))
+        let mut steps = 0usize;
+        let mut latest = String::new();
+        for item in thread.items.iter().filter(|i| i.id() > start_item_id) {
+            if let Item::Tool { call, .. } = item {
+                steps += 1;
+                latest = format!("{} ({})", call.title, call.status);
+            }
+        }
+        (steps, latest)
     }
 
     fn collect_session_report(
@@ -699,31 +898,38 @@ impl AutomationMcpManager {
                 _ => {}
             }
         }
+        let telemetry = extract_session_telemetry(&thread.items, start_item_id);
+
+        let build_payload = |status: &str, summary: String| -> Value {
+            let mut payload = json!({
+                "session_id": thread_id,
+                "scope": scope,
+                "status": status,
+                "tool_steps": tool_steps,
+                "recent_steps": telemetry.recent_steps,
+                "summary": summary,
+            });
+            if let Some(url) = &telemetry.current_url {
+                payload["current_url"] = json!(url);
+            }
+            if let Some(win) = &telemetry.active_window {
+                payload["active_window"] = json!(win);
+            }
+            if let Some(shot) = &telemetry.latest_screenshot {
+                payload["latest_screenshot"] = json!(shot);
+            }
+            payload
+        };
 
         if running {
             let summary = last_assistant
                 .unwrap_or_else(|| format!("任务正在执行中（已执行 {tool_steps} 步操作），可用同一 session_id 调 action=status 查询结果。"));
-            return tool_json_result(
-                json!({
-                    "session_id": thread_id,
-                    "scope": scope,
-                    "status": "running",
-                    "tool_steps": tool_steps,
-                    "summary": summary,
-                }),
-                false,
-            );
+            return tool_json_result(build_payload("running", summary), false);
         }
 
         if turn_stop.as_deref() == Some("cancelled") {
             return tool_json_result(
-                json!({
-                    "session_id": thread_id,
-                    "scope": scope,
-                    "status": "cancelled",
-                    "tool_steps": tool_steps,
-                    "summary": last_assistant.unwrap_or_else(|| "自动化任务已被取消。".into()),
-                }),
+                build_payload("cancelled", last_assistant.unwrap_or_else(|| "自动化任务已被取消。".into())),
                 false,
             );
         }
@@ -732,29 +938,99 @@ impl AutomationMcpManager {
             let msg = last_error
                 .or(last_assistant)
                 .unwrap_or_else(|| "自动化执行失败".into());
-            return tool_json_result(
-                json!({
-                    "session_id": thread_id,
-                    "scope": scope,
-                    "status": "error",
-                    "tool_steps": tool_steps,
-                    "summary": msg,
-                }),
-                true,
-            );
+            return tool_json_result(build_payload("error", msg), true);
         }
 
         tool_json_result(
-            json!({
-                "session_id": thread_id,
-                "scope": scope,
-                "status": "completed",
-                "tool_steps": tool_steps,
-                "summary": last_assistant.unwrap_or_else(|| "自动化任务已结束（未返回额外文本）。".into()),
-            }),
+            build_payload("completed", last_assistant.unwrap_or_else(|| "自动化任务已结束（未返回额外文本）。".into())),
             false,
         )
     }
+}
+
+#[derive(Default, Debug)]
+struct SessionTelemetry {
+    recent_steps: Vec<Value>,
+    current_url: Option<String>,
+    active_window: Option<String>,
+    latest_screenshot: Option<String>,
+}
+
+fn parse_tool_payload(call: &crate::threads::ToolCall) -> Option<Value> {
+    if let Some(raw) = &call.raw_output {
+        if raw.is_object() {
+            if let Some(text) = raw
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+            {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                    if parsed.is_object() {
+                        return Some(parsed);
+                    }
+                }
+            }
+            return Some(raw.clone());
+        }
+    }
+    for item in &call.content {
+        if let Some(text) = item.pointer("/content/text").and_then(Value::as_str) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                if parsed.is_object() {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_session_telemetry(items: &[Item], start_item_id: u64) -> SessionTelemetry {
+    let mut telemetry = SessionTelemetry::default();
+    let mut all_steps = Vec::new();
+    for item in items.iter().filter(|i| i.id() > start_item_id) {
+        let Item::Tool { call, .. } = item else { continue };
+        all_steps.push(json!({
+            "tool": call.title,
+            "status": call.status,
+        }));
+        if let Some(parsed) = parse_tool_payload(call) {
+            if let Some(url) = parsed.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                telemetry.current_url = Some(url.to_string());
+            }
+            if let Some(app_title) = parsed
+                .get("activeWindow")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let app = parsed.pointer("/foreground/1").and_then(Value::as_str);
+                    let title = parsed.pointer("/foreground/2").and_then(Value::as_str);
+                    match (app, title) {
+                        (Some(a), Some(t)) if !t.is_empty() => Some(format!("{a} - {t}")),
+                        (Some(a), _) => Some(a.to_string()),
+                        _ => parsed
+                            .get("windowId")
+                            .and_then(Value::as_u64)
+                            .map(|id| format!("window#{id}")),
+                    }
+                })
+            {
+                telemetry.active_window = Some(app_title);
+            }
+            if let Some(path) = parsed
+                .get("images")
+                .and_then(Value::as_array)
+                .and_then(|imgs| imgs.iter().rev().find_map(|img| img.get("path").and_then(Value::as_str)))
+                .or_else(|| parsed.get("imagePath").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+            {
+                telemetry.latest_screenshot = Some(path.to_string());
+            }
+        }
+    }
+    let keep_from = all_steps.len().saturating_sub(5);
+    telemetry.recent_steps = all_steps.split_off(keep_from);
+    telemetry
 }
 
 pub fn normalize_scope(raw: &str) -> Result<&'static str, String> {
@@ -766,8 +1042,12 @@ pub fn normalize_scope(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-fn scope_uses_desktop(scope: &str) -> bool {
-    matches!(scope, "desktop" | "both")
+pub fn normalize_tool_profile(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "full" | "" => Ok("full"),
+        "minimal" => Ok("minimal"),
+        other => Err(format!("不支持的 tool_profile：{other}（可选 full / minimal）")),
+    }
 }
 
 fn summarize_title(intent: &str) -> String {
@@ -808,7 +1088,13 @@ pub fn nova_automation_tool_definition() -> Value {
                     "type": "string",
                     "enum": ["chrome", "desktop", "both"],
                     "default": "both",
-                    "description": "任务类型：chrome=浏览器，desktop=桌面，both=两者（默认）；会话与普通 Lyra 会话权限相同，scope 不限制工具。"
+                    "description": "任务类型：chrome=浏览器，desktop=桌面，both=两者（默认）；默认 tool_profile=full 时与普通 Lyra 会话权限相同，不限制工具。"
+                },
+                "tool_profile": {
+                    "type": "string",
+                    "enum": ["full", "minimal"],
+                    "default": "full",
+                    "description": "可选工具集档位：full（默认，保留完整 Lyra 能力）或 minimal（按 scope 裁剪无关编码工具与规则，降低 token 开销）"
                 },
                 "session_id": {
                     "type": "string",
@@ -863,9 +1149,14 @@ async fn run_http_server(
     mut shutdown_rx: oneshot::Receiver<()>,
     headed_only: bool,
 ) {
+    let mut sweep_ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+    sweep_ticker.tick().await;
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => break,
+            _ = sweep_ticker.tick() => {
+                manager.sweep_idle_sessions(SESSION_IDLE_TTL);
+            }
             accept_res = listener.accept() => {
                 let Ok((stream, _peer)) = accept_res else {
                     break;
@@ -889,12 +1180,129 @@ async fn handle_http_connection(
     let Some(req) = read_http_request(&mut stream).await? else {
         return Ok(());
     };
-    let resp = dispatch_http_request(req, &token, |arguments| {
+    let wants_sse = req
+        .headers
+        .get("accept")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+    let client_req_id = req.headers.get(HEADER_CLIENT_REQUEST_ID).cloned();
+
+    if wants_sse && req.method == "POST" {
+        if let Some(err_resp) = validate_http_access(&req, &token) {
+            return write_http_response(&mut stream, &err_resp).await;
+        }
+        if let Ok(msg) = serde_json::from_slice::<Value>(&req.body) {
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
+            let req_id = msg.get("id").filter(|v| !v.is_null()).cloned();
+            if method == "tools/call" && req_id.is_some() {
+                let req_id = req_id.unwrap();
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+                let progress_token = params
+                    .pointer("/_meta/progressToken")
+                    .filter(|v| !v.is_null())
+                    .cloned();
+                let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if normalize_automation_tool_name(tool_name) != AUTOMATION_TOOL_NAME {
+                    let resp = json_rpc_http_response(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": tool_error_result(format!("未知工具：{tool_name}"))
+                        }),
+                        vec![],
+                    );
+                    return write_http_response(&mut stream, &resp).await;
+                }
+                return stream_tool_call_sse(
+                    &mut stream,
+                    req_id,
+                    progress_token,
+                    |progress_tx| {
+                        let manager = manager.clone();
+                        let client_req_id = client_req_id.clone();
+                        Box::pin(async move {
+                            manager
+                                .handle_tool_call(
+                                    &arguments,
+                                    headed_only,
+                                    client_req_id.as_deref(),
+                                    Some(progress_tx),
+                                )
+                                .await
+                        })
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
+    let resp = dispatch_http_request(req, &token, move |arguments| {
         let manager = manager.clone();
-        Box::pin(async move { manager.handle_tool_call(&arguments, headed_only).await })
+        let client_req_id = client_req_id.clone();
+        Box::pin(async move {
+            manager
+                .handle_tool_call(&arguments, headed_only, client_req_id.as_deref(), None)
+                .await
+        })
     })
     .await;
     write_http_response(&mut stream, &resp).await
+}
+
+async fn write_sse_frame(stream: &mut TcpStream, payload: &Value) -> Result<(), String> {
+    let data = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    let frame = format!("event: message\ndata: {data}\n\n");
+    stream.write_all(frame.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())
+}
+
+async fn stream_tool_call_sse<F>(
+    stream: &mut TcpStream,
+    req_id: Value,
+    progress_token: Option<Value>,
+    run_call: F,
+) -> Result<(), String>
+where
+    F: FnOnce(
+        mpsc::UnboundedSender<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>,
+{
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())?;
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let mut call_fut = std::pin::pin!(run_call(tx));
+    let mut step = 0u64;
+    let result = loop {
+        tokio::select! {
+            res = &mut call_fut => break res,
+            maybe_msg = rx.recv() => {
+                if let Some(message) = maybe_msg {
+                    step += 1;
+                    let mut params = json!({ "progress": step, "message": message });
+                    if let Some(pt) = &progress_token {
+                        params["progressToken"] = pt.clone();
+                    }
+                    let _ = write_sse_frame(stream, &json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": params,
+                    })).await;
+                }
+            }
+        }
+    };
+    write_sse_frame(
+        stream,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": result,
+        }),
+    )
+    .await
 }
 
 struct ParsedHttpRequest {
@@ -1019,7 +1427,10 @@ async fn read_chunked_body(stream: &mut TcpStream, mut buffered: Vec<u8>) -> Res
                 break pos;
             }
             let mut tmp = [0u8; 2048];
-            let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+            let n = tokio::time::timeout(CHUNK_READ_TIMEOUT, stream.read(&mut tmp))
+                .await
+                .map_err(|_| "读取 chunked 请求体超时".to_string())?
+                .map_err(|e| e.to_string())?;
             if n == 0 {
                 return Err("chunked 请求体提前结束".into());
             }
@@ -1041,7 +1452,10 @@ async fn read_chunked_body(stream: &mut TcpStream, mut buffered: Vec<u8>) -> Res
         }
         while buffered.len() < size + 2 {
             let mut tmp = [0u8; 4096];
-            let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+            let n = tokio::time::timeout(CHUNK_READ_TIMEOUT, stream.read(&mut tmp))
+                .await
+                .map_err(|_| "读取 chunked 请求数据超时".to_string())?
+                .map_err(|e| e.to_string())?;
             if n == 0 {
                 return Err("chunked 数据提前结束".into());
             }
@@ -1050,6 +1464,58 @@ async fn read_chunked_body(stream: &mut TcpStream, mut buffered: Vec<u8>) -> Res
         decoded.extend_from_slice(&buffered[..size]);
         buffered.drain(..size + 2);
     }
+}
+
+fn validate_http_access(req: &ParsedHttpRequest, expected_token: &str) -> Option<HttpResponseSpec> {
+    if let Some(host) = req.headers.get("host") {
+        if !is_loopback_host(host) {
+            return Some(HttpResponseSpec {
+                status: 403,
+                reason: "Forbidden",
+                extra_headers: vec![],
+                body: b"Forbidden host".to_vec(),
+                content_type: "text/plain; charset=utf-8",
+            });
+        }
+    }
+    if let Some(origin) = req.headers.get("origin") {
+        if !is_loopback_origin(origin) {
+            return Some(HttpResponseSpec {
+                status: 403,
+                reason: "Forbidden",
+                extra_headers: vec![],
+                body: b"Forbidden origin".to_vec(),
+                content_type: "text/plain; charset=utf-8",
+            });
+        }
+    }
+    if req.path != "/mcp" && req.path != "/mcp/" {
+        return Some(HttpResponseSpec {
+            status: 404,
+            reason: "Not Found",
+            extra_headers: vec![],
+            body: b"Not Found".to_vec(),
+            content_type: "text/plain; charset=utf-8",
+        });
+    }
+    let provided_token = req
+        .headers
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
+    if expected_token.is_empty()
+        || !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes())
+    {
+        return Some(HttpResponseSpec {
+            status: 401,
+            reason: "Unauthorized",
+            extra_headers: vec![("WWW-Authenticate".into(), "Bearer".into())],
+            body: b"Unauthorized".to_vec(),
+            content_type: "text/plain; charset=utf-8",
+        });
+    }
+    None
 }
 
 fn is_loopback_host(host_header: &str) -> bool {
@@ -1687,6 +2153,9 @@ async fn forward_tool_call_http(
     cfg: &BridgeCliConfig,
     tool_name: &str,
     arguments: &Value,
+    client_request_id: Option<&str>,
+    progress_token: Option<&Value>,
+    progress_sink: Option<&mpsc::UnboundedSender<Value>>,
 ) -> Value {
     let normalized_name = normalize_automation_tool_name(tool_name);
     if normalized_name != AUTOMATION_TOOL_NAME {
@@ -1696,23 +2165,31 @@ async fn forward_tool_call_http(
         Ok(v) => v,
         Err(err) => return tool_error_result(err),
     };
+    let mut params = json!({
+        "name": normalized_name,
+        "arguments": arguments
+    });
+    if let Some(pt) = progress_token {
+        params["_meta"] = json!({ "progressToken": pt });
+    }
     let rpc = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": {
-            "name": normalized_name,
-            "arguments": arguments
-        }
+        "params": params
     });
-    let resp = match http
+    let mut req = http
         .post(&url)
         .bearer_auth(&token)
         .json(&rpc)
-        .timeout(Duration::from_secs(MAX_WAIT_SEC + 30))
-        .send()
-        .await
-    {
+        .timeout(Duration::from_secs(MAX_WAIT_SEC + 30));
+    if let Some(req_id) = client_request_id {
+        req = req.header(HEADER_CLIENT_REQUEST_ID, req_id);
+    }
+    if progress_token.is_some() && progress_sink.is_some() {
+        req = req.header("accept", "text/event-stream, application/json");
+    }
+    let mut resp = match req.send().await {
         Ok(r) => r,
         Err(err) => {
             return tool_error_result(format!(
@@ -1725,6 +2202,65 @@ async fn forward_tool_call_http(
             "Nova MCP 服务返回 HTTP {}，请检查 Token 是否一致或重新启用服务。",
             resp.status()
         ));
+    }
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+    if is_sse {
+        let mut decoder = crate::http_stream::SseDecoder::new();
+        let mut final_body: Option<Value> = None;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Ok(events) = decoder.push(&chunk) {
+                        for data in events {
+                            if let Ok(frame) = serde_json::from_str::<Value>(&data) {
+                                if frame.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+                                    if let Some(sink) = progress_sink {
+                                        let _ = sink.send(frame);
+                                    }
+                                } else if frame.get("result").is_some() || frame.get("error").is_some() {
+                                    final_body = Some(frame);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    if let Ok(events) = decoder.finish() {
+                        for data in events {
+                            if let Ok(frame) = serde_json::from_str::<Value>(&data) {
+                                if frame.get("result").is_some() || frame.get("error").is_some() {
+                                    final_body = Some(frame);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(err) => {
+                    return tool_error_result(format!("读取 Nova MCP SSE 响应失败：{err}"));
+                }
+            }
+        }
+        let Some(body) = final_body else {
+            return tool_error_result("Nova MCP SSE 响应提前结束，未收到最终结果".into());
+        };
+        if let Some(err_obj) = body.get("error") {
+            return tool_error_result(
+                err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Nova MCP 返回协议错误")
+                    .to_string(),
+            );
+        }
+        return body
+            .get("result")
+            .cloned()
+            .unwrap_or_else(|| tool_error_result("Nova MCP 响应缺少 result 字段".into()));
     }
     let body: Value = match resp.json().await {
         Ok(v) => v,
@@ -1887,34 +2423,28 @@ where
                         let cfg = cfg.clone();
                         let http = http.clone();
                         let in_flight = in_flight.clone();
+                        let client_req_id = uuid::Uuid::new_v4().to_string();
                         tokio::spawn(async move {
-                            let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
-                            ticker.tick().await;
-                            let mut step = 0u64;
-                            let mut call_fut = std::pin::pin!(forward_tool_call_http(&http, &cfg, &tool_name, &arguments));
+                            let mut call_fut = std::pin::pin!(forward_tool_call_http(
+                                &http,
+                                &cfg,
+                                &tool_name,
+                                &arguments,
+                                Some(&client_req_id),
+                                progress_token.as_ref(),
+                                progress_token.as_ref().map(|_| &tx),
+                            ));
                             let result_opt = loop {
                                 tokio::select! {
                                     res = &mut call_fut => break Some(res),
                                     _ = &mut cancel_rx => {
-                                        if let Some(sid) = arguments.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                                            let cancel_args = json!({ "action": "cancel", "session_id": sid });
-                                            let _ = forward_tool_call_http(&http, &cfg, AUTOMATION_TOOL_NAME, &cancel_args).await;
-                                        }
+                                        let cancel_args = if let Some(sid) = arguments.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                            json!({ "action": "cancel", "session_id": sid })
+                                        } else {
+                                            json!({ "action": "cancel", "client_request_id": client_req_id })
+                                        };
+                                        let _ = forward_tool_call_http(&http, &cfg, AUTOMATION_TOOL_NAME, &cancel_args, None, None, None).await;
                                         break None;
-                                    }
-                                    _ = ticker.tick() => {
-                                        if let Some(pt) = &progress_token {
-                                            step += 1;
-                                            let _ = tx.send(json!({
-                                                "jsonrpc": "2.0",
-                                                "method": "notifications/progress",
-                                                "params": {
-                                                    "progressToken": pt,
-                                                    "progress": step,
-                                                    "message": "Nova 正在执行浏览器/桌面自动化任务…"
-                                                }
-                                            }));
-                                        }
                                     }
                                 }
                             };
@@ -2186,5 +2716,144 @@ mod tests {
             "nova_automation"
         );
         assert_eq!(normalize_automation_tool_name("other_tool"), "other_tool");
+    }
+
+    #[test]
+    fn tool_profile_normalization_and_schema_default_stay_full() {
+        assert_eq!(normalize_tool_profile("").unwrap(), "full");
+        assert_eq!(normalize_tool_profile("full").unwrap(), "full");
+        assert_eq!(normalize_tool_profile("MINIMAL").unwrap(), "minimal");
+        assert!(normalize_tool_profile("restricted").is_err());
+        let def = nova_automation_tool_definition();
+        assert_eq!(def["inputSchema"]["properties"]["tool_profile"]["default"], "full");
+        assert_eq!(def["inputSchema"]["properties"]["tool_profile"]["enum"], json!(["full", "minimal"]));
+    }
+
+    #[test]
+    fn in_flight_request_tracker_handles_first_run_cancel_before_and_after_registration() {
+        let mut tracker = InFlightRequestTracker::default();
+        // Cancel arrives BEFORE action_run registers thread_id -> register returns false (aborted pre-spawn).
+        assert_eq!(tracker.cancel("req-early"), None);
+        assert!(!tracker.register("req-early", "thread-1"));
+
+        // Normal registration then cancel -> returns thread_id immediately.
+        assert!(tracker.register("req-live", "thread-2"));
+        assert_eq!(tracker.cancel("req-live").as_deref(), Some("thread-2"));
+        tracker.unregister("req-live");
+        assert_eq!(tracker.cancel("req-live"), None);
+    }
+
+    #[test]
+    fn idle_session_ttl_evicts_only_expired_non_running_sessions() {
+        let mut sessions = HashMap::new();
+        let (tx1, _) = watch::channel(RunSignal::default());
+        let (tx2, _) = watch::channel(RunSignal::default());
+        let (tx3, _) = watch::channel(RunSignal::default());
+        let old = Instant::now() - Duration::from_secs(3600);
+        sessions.insert("idle-expired".into(), AutomationSessionTrack {
+            scope: "chrome".into(), tool_profile: "full".into(), last_start_item_id: 0,
+            last_active: old, generation: 1, signal_tx: tx1,
+        });
+        sessions.insert("running-old".into(), AutomationSessionTrack {
+            scope: "both".into(), tool_profile: "full".into(), last_start_item_id: 0,
+            last_active: old, generation: 1, signal_tx: tx2,
+        });
+        sessions.insert("fresh-idle".into(), AutomationSessionTrack {
+            scope: "desktop".into(), tool_profile: "minimal".into(), last_start_item_id: 0,
+            last_active: Instant::now(), generation: 1, signal_tx: tx3,
+        });
+        let evicted = find_idle_session_ids(&sessions, Duration::from_secs(1800), |id| id == "running-old");
+        assert_eq!(evicted, vec!["idle-expired".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn watch_signal_wakes_immediately_even_when_finished_before_wait_loop() {
+        let (tx, mut rx) = watch::channel(RunSignal { generation: 1, running: true });
+        // Background completes BEFORE waiter checks or calls changed().
+        tx.send(RunSignal { generation: 1, running: false }).unwrap();
+        let start = Instant::now();
+        let sig = rx.borrow_and_update().clone();
+        assert_eq!(sig, RunSignal { generation: 1, running: false });
+        assert!(start.elapsed() < Duration::from_millis(50), "watch must not miss completion wakeup");
+    }
+
+    #[test]
+    fn extract_session_telemetry_collects_recent_steps_url_window_and_screenshot() {
+        let mut items = Vec::new();
+        for i in 1..=7u64 {
+            let output = match i {
+                6 => json!({"url":"https://example.com/app","images":[{"path":"C:/tmp/shot6.jpg"}]}),
+                7 => json!({"foreground":[42,"WeChat","文件传输助手"],"images":[{"path":"C:/tmp/shot7.jpg"}]}),
+                _ => json!({"ok":true}),
+            };
+            items.push(Item::Tool {
+                id: i,
+                ts: i as i64,
+                call: crate::threads::ToolCall {
+                    tool_call_id: format!("c{i}"),
+                    parallel: false,
+                    title: format!("Lyra / step_{i}"),
+                    kind: "other".into(),
+                    status: "completed".into(),
+                    content: Vec::new(),
+                    locations: Vec::new(),
+                    raw_input: None,
+                    raw_output: Some(json!({"content":[{"type":"text","text":output.to_string()}]})),
+                },
+            });
+        }
+        let telemetry = extract_session_telemetry(&items, 0);
+        assert_eq!(telemetry.recent_steps.len(), 5);
+        assert_eq!(telemetry.recent_steps[0]["tool"], "Lyra / step_3");
+        assert_eq!(telemetry.recent_steps[4]["tool"], "Lyra / step_7");
+        assert_eq!(telemetry.current_url.as_deref(), Some("https://example.com/app"));
+        assert_eq!(telemetry.active_window.as_deref(), Some("WeChat - 文件传输助手"));
+        assert_eq!(telemetry.latest_screenshot.as_deref(), Some("C:/tmp/shot7.jpg"));
+    }
+
+    #[tokio::test]
+    async fn sse_stream_emits_real_progress_events_and_final_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await.unwrap();
+            stream_tool_call_sse(&mut sock, json!(9), Some(json!("tok-1")), |tx| {
+                Box::pin(async move {
+                    let _ = tx.send("[1步] browser_tabs: open".into());
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tool_json_result(json!({"status":"completed","summary":"ok"}), false)
+                })
+            })
+            .await
+            .unwrap();
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BridgeCliConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            token: Some("t".into()),
+            data_dir: dir.path().to_path_buf(),
+            internal: false,
+        };
+        let (ptx, mut prx) = mpsc::unbounded_channel::<Value>();
+        let res = forward_tool_call_http(
+            &http,
+            &cfg,
+            AUTOMATION_TOOL_NAME,
+            &json!({"intent":"go"}),
+            Some("req-1"),
+            Some(&json!("tok-1")),
+            Some(&ptx),
+        )
+        .await;
+        server.await.unwrap();
+        let progress = prx.try_recv().expect("expected SSE progress notification");
+        assert_eq!(progress["method"], "notifications/progress");
+        assert_eq!(progress["params"]["progressToken"], "tok-1");
+        assert!(progress["params"]["message"].as_str().unwrap().contains("browser_tabs"));
+        assert_eq!(res["isError"], false);
+        assert!(res["content"][0]["text"].as_str().unwrap().contains("completed"));
     }
 }

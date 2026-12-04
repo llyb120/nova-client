@@ -544,18 +544,37 @@ pub fn boost_prompts(system_prompt: &mut String, dynamic: &mut String, frozen: b
     }
 }
 
+/// 静态截图规则（从每条消息重复的 screenshot_caption 迁至 system prompt，省去每步 ~200 token 样板）。
+pub const SCREENSHOT_RULES: &str = "截图与坐标约定：工具返回的截图会自动进入上下文，禁止调用 read/recall 重复加载；\
+截图中的坐标均为截图像素（与 imageId 一一对应），直接按截图像素传参，绝不按 CSS 视口或 DPI 换算，也不复用旧图坐标。\
+标注 unchanged=true 表示画面与上一张图像素一致（无需重复嵌图），直接沿用最新 snapshotId 操作即可；带 frame 标记的滚屏中间帧仅供阅读，不可作为点击目标。";
+
+/// Chrome ↔ 剑来 跨工具交接简表。
+pub const CROSS_TOOL_HANDOFF_RULES: &str = "Chrome ↔ 剑来跨工具交接：\
+普通网页浏览/表单/DOM 提取用 browser_*；当网页触发操作系统原生弹窗（文件选择框、打印、证书/系统认证、保存对话框）或需操作本地桌面/Electron 应用时，切到 jianlai_* 处理后再切回 browser_*（切换工具后先观察再操作）。\
+注意：无头 Chrome 标签页不会出现在物理屏幕上，jianlai_* 无法看见无头浏览器画面。";
+
 /// 稳定段进 system；可变段随新轮次或切目录事件保存，后续原位回放。
 pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
-    let polaris = options.fast_context;
+    let minimal = options.minimal_scope.as_deref();
+    let allow_browser = !options.read_only
+        && options.desktop
+        && matches!(minimal, None | Some("chrome" | "both"));
+    let allow_jianlai = !options.read_only
+        && options.desktop
+        && matches!(minimal, None | Some("desktop" | "both"));
+    let coding_tools = minimal.is_none();
+    let polaris = coding_tools && options.fast_context;
     let read_only = options.read_only;
     // 显式列出可用工具（按 Lyra 实际注册的工具集，只读模式无 bash/edit/write）。
     let tool_lines: Vec<&str> = [
-        options.auto_change_project.then_some(
+        (coding_tools && options.auto_change_project).then_some(
             "- change_working_directory: 切换后续工具根目录，并在 Nova 中切换或创建对应项目",
         ),
         Some("- read: 读取单个文件（图片直接返回图像）"),
-        (!read_only && options.desktop).then_some("- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read，命令能拿到的用 bash，Chrome 网页用 browser_*"),
-        if read_only {
+        allow_browser.then_some("- browser_*（Chrome 浏览器）: 操作网页标签、查看带 [编号] 截图与 DOM、批执行指针/键盘动作与 JS 提取"),
+        allow_jianlai.then_some("- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read，命令能拿到的用 bash，Chrome 网页用 browser_*"),
+        if read_only || !coding_tools {
             None
         } else {
             Some(match &options.shell {
@@ -565,38 +584,62 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
                 _ => "- bash: 执行 Bash 命令",
             })
         },
-        (!read_only).then_some(
+        (!read_only && coding_tools).then_some(
             "- bash_poll: 仅按 jobId 查看命令状态，不用来空等。只剩可交付命令时给出无工具的阶段进度，运行时会静默等待并续做",
         ),
         polaris.then_some(
             "- polaris: 一次委派完整代码检索目标；内部感知仓库结构与 Git 提交并由轻量模型并行探索筛选，从磁盘核验返回精确定义、关键行段、配置清单与紧凑一跳依赖，重叠合并、不整类倾倒。跨项目用 root，不改变会话 cwd",
         ),
-        if read_only {
+        if read_only || !coding_tools {
             None
         } else {
             Some("- edit / write: 单文件编辑或写入")
         },
         // 只读模式外一律列出：这行是 system 的一部分，随档位或关键词变化就会断掉整段前缀。
         // 本模型到底能不能派，写在可变段（subagent_policy_line）。
-        options.subagents.then_some(
+        (coding_tools && options.subagents).then_some(
             "- spawn_agent / interrupt_agent / wait_agent：并行分身，一次性跑完即销毁；只在确实能省时间时派。只有已派分身尚未交回报告时才用 wait_agent；不能用它等待后台命令（判据见后）",
         ),
     ]
     .into_iter()
     .flatten()
     .collect();
-    let ponytail = ponytail_prompt(options.ponytail, &options.ponytail_level);
+    let ponytail = if coding_tools {
+        ponytail_prompt(options.ponytail, &options.ponytail_level)
+    } else {
+        String::new()
+    };
+    let mut ui_rules = Vec::new();
+    if allow_browser {
+        ui_rules.push(crate::browser::tools::RULES);
+    }
+    if allow_jianlai {
+        ui_rules.push(crate::jianlai_tools::RULES);
+    }
+    if allow_browser || allow_jianlai {
+        ui_rules.push(crate::jianlai::COMPLETION_GUIDANCE);
+        ui_rules.push(SCREENSHOT_RULES);
+    }
+    if allow_browser && allow_jianlai {
+        ui_rules.push(CROSS_TOOL_HANDOFF_RULES);
+    }
     let mut stable: Vec<String> = vec![
         format!("Available tools:\n{}", tool_lines.join("\n")),
 
-        if polaris {
+        if !coding_tools {
+            ""
+        } else if polaris {
             "读取与搜索（硬性约束）：\n- 跨文件理解、查找或修改且现有上下文不足时，把用户完整的检索分析目标一次交给 polaris(task=完整目标)。拆模块、选关键词/文件、追查直接依赖和取回完整正文由 Polaris 内部负责。不要先自己 read/rg 摸底后再逐块委派，也不要把同一个目标拆成多次 Polaris 调用或并行搭配 read 重做检索。\n- 结果只保证所列行段原文，覆盖完整性未验证；已返回的完整定义不要重读。实现概述只解释主链路和关键机制，不自动扩大为全协议、全部测试或全仓审计。已展示且未失效的上下文足够时不重复检索。\n- Polaris 明确的错误或未覆盖项不能假定已完成；只基于已返回原文交付，并说明影响本次结果的限制。只有用户目标改变、代码修改产生了新问题或需要变更后验证时，才就新的问题再次检索，不反复「最后补齐」同一目标。\n- 已知精确文件/行段的简单查看仍可直接 read；大文件不全量读取。只有实际展示的原文才视为已读，定位/签名不能冒充正文，分析不能冒充测试通过。\n- 检索目录与会话 cwd 独立：目标在其它已知项目时必须给 polaris.root 明确目录；按返回根目录和绝对路径操作，不把其它项目结果套到当前项目。项目不明确时先确认，不全盘猜测；主要工作转到另一项目时再单独 change_working_directory。"
         } else {
             "读取与搜索（硬性约束）：\n- 未知目标位置时先用 `rg`（遵守 `.gitignore`；只搜已跟踪文件时用 `git grep`）定位行号，再读命中位置附近的必要上下文；列文件优先 `rg --files`；大文件禁止无目的全量读取。"
         }
         .into(),
-        "- 搜索与遍历讲究成本：搜文本或文件优先用 `rg` / `rg --files`，比 `grep -r`、`Get-ChildItem -Recurse` 快两个数量级——后两者的排除/`-Include` 是遍历后过滤，等同全量走路（Windows/PowerShell 下 `rg` 同样在 PATH 上；只列已跟踪文件可用 `git ls-files`）。构建产物、依赖、缓存、生成文件和大型二进制目录一般不必扫，除非任务确实需要。\n- `| head`、`| tail` 和输出截断只限制展示，不限制工作量；递归命令须限定路径、glob、文件类型或排除目录并设较短 timeout；超时后不得原样重试，须缩小范围或换更合适的工具。".into(),
-        if read_only {
+        if !coding_tools {
+            String::new()
+        } else {
+            "- 搜索与遍历讲究成本：搜文本或文件优先用 `rg` / `rg --files`，比 `grep -r`、`Get-ChildItem -Recurse` 快两个数量级——后两者的排除/`-Include` 是遍历后过滤，等同全量走路（Windows/PowerShell 下 `rg` 同样在 PATH 上；只列已跟踪文件可用 `git ls-files`）。构建产物、依赖、缓存、生成文件和大型二进制目录一般不必扫，除非任务确实需要。\n- `| head`、`| tail` 和输出截断只限制展示，不限制工作量；递归命令须限定路径、glob、文件类型或排除目录并设较短 timeout；超时后不得原样重试，须缩小范围或换更合适的工具。".into()
+        },
+        if read_only || !coding_tools {
             String::new()
         } else {
             format!(
@@ -604,10 +647,22 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
                 if polaris { "polaris 已展示内容" } else { "搜索结果" }
             )
         },
-        if options.auto_change_project { "需要切换仓库或子目录作为后续工具根目录时，使用 change_working_directory；成功后 Nova 会切换到已有项目，项目不存在则自动创建。该工具必须单独调用并等待成功，不能与依赖新目录的工具并行。" } else { "" }.into(),
-        if !read_only && options.desktop { format!("{}\n{}", crate::browser::tools::RULES, crate::jianlai_tools::RULES) } else { String::new() },
-        "先理解再修改，保持改动聚焦。".into(),
-        "减少模型往返、真正并发：\n- 每轮先找出所有参数已知的工作，一次提交尽可能多的工具调用（运行时最多同时执行 8 项）；只有下一步参数依赖未知结果或工具要求单独调用时才回模型决定，不猜参数、不扩大授权、不为凑批次造工作。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 界面工具和 MCP 工具的返回不等于业务成功，不要用 _after 自动推进其后继，先回读结果确认；已确定的连续界面步骤用界面工具的 run 操作。\n- 失败只处理失败分支，不重放成功项。\n- 长任务不空等：编译/测试/下载等预计超过 20 秒的命令，发出那一轮就同轮带上不依赖它的工作（读代码、改别的文件、跑另一组验证），不要等它转后台才想下一步；转后台后先做别的；任务一结束运行时会自动交回结果，不必 bash_poll，不要在中间空等。".into(),
+        if coding_tools && options.auto_change_project { "需要切换仓库或子目录作为后续工具根目录时，使用 change_working_directory；成功后 Nova 会切换到已有项目，项目不存在则自动创建。该工具必须单独调用并等待成功，不能与依赖新目录的工具并行。" } else { "" }.into(),
+        ui_rules.join("\n"),
+        if coding_tools { "先理解再修改，保持改动聚焦。" } else { "" }.into(),
+        if !coding_tools {
+            String::new()
+        } else {
+            let ui_batch_hint = match (allow_browser, allow_jianlai) {
+                (true, true) => "browser_act(steps) / jianlai_act(actions)",
+                (true, false) => "browser_act(steps)",
+                (false, true) => "jianlai_act(actions)",
+                (false, false) => "批动作接口",
+            };
+            format!(
+                "减少模型往返、真正并发：\n- 每轮先找出所有参数已知的工作，一次提交尽可能多的工具调用（运行时最多同时执行 8 项）；只有下一步参数依赖未知结果或工具要求单独调用时才回模型决定，不猜参数、不扩大授权、不为凑批次造工作。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 界面工具和 MCP 工具的返回不等于业务成功，不要用 _after 自动推进其后继，先回读结果确认；已确定的连续界面步骤用 {ui_batch_hint} 批执行。\n- 失败只处理失败分支，不重放成功项。\n- 长任务不空等：编译/测试/下载等预计超过 20 秒的命令，发出那一轮就同轮带上不依赖它的工作（读代码、改别的文件、跑另一组验证），不要等它转后台才想下一步；转后台后先做别的；任务一结束运行时会自动交回结果，不必 bash_poll，不要在中间空等。"
+            )
+        },
         // ponytail 开启时其“末尾写跳过项与风险”优先，汇报规则不再禁止这类声明。
         format!(
             "最终回复采用例外汇报，而不是完整工作报告。先直接给出用户可感知的结果；只有信息会影响结果判断、下一步行动、风险认知或可信度时，才写入最终回复。默认省略文件/函数/行号清单、搜索和工具调用过程、常规实现细节、具体测试命令、成功步骤清单、无实际影响的注意事项、泛化建议{}，以及对同一结果的重复总结。正常成功时用 1～3 句话，不强制使用标题或列表；存在失败、未验证、行为变化、兼容性风险或用户必须操作的事项时，只围绕这些例外按需展开。用户明确询问实现细节时才提供详细报告。{}",
@@ -616,21 +671,29 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         ),
         "回复中的图片使用 Markdown 内联展示：`![图片说明](<图片地址>)`，不要放在代码块里，也不要只给普通文件链接。本地图片使用已确认存在的绝对路径（Windows 用正斜杠）；网络图片使用完整的 http(s) URL；地址用尖括号包裹以兼容空格。优先沿用工具返回的图片 Markdown，不编造图片路径或 URL。".into(),
         ponytail,
-        "完成修改后按需验证：改动小、影响明确时做成本最低的检查即可，影响面大或不确定时再按需扩大到受影响单元及直接使用方；禁止遍历或列出完整仓库、无依据扩大范围。最终回复只需说明验证是否通过，不列具体命令和逐项过程；仅当验证失败、无法验证或结果存在关键限制时补充原因与影响。".into(),
-        match &options.shell {
-            Some(shell) if shell.kind == ShellKind::PowerShell => format!(
-                "命令终端已确认使用 PowerShell（{}）；bash 工具在 Windows 下通过 PowerShell 执行命令，必须从第一次调用起使用 PowerShell 语法（cmdlet、`;` 串联多条命令、`$env:NAME` 访问环境变量），不要使用 Bash 语法（`export`、`&&` 串联在 Windows PowerShell 5.1 中不可用、POSIX 风格的 sed/awk/grep 调用）。",
-                shell.program
-            ),
-            Some(shell) => format!(
-                "命令终端已确认使用 Bash（{}）；bash 工具必须从第一次调用起使用 Bash 语法，不要使用 PowerShell cmdlet。",
-                shell.program
-            ),
-            None => String::new(),
+        if coding_tools {
+            "完成修改后按需验证：改动小、影响明确时做成本最低的检查即可，影响面大或不确定时再按需扩大到受影响单元及直接使用方；禁止遍历或列出完整仓库、无依据扩大范围。最终回复只需说明验证是否通过，不列具体命令和逐项过程；仅当验证失败、无法验证或结果存在关键限制时补充原因与影响。".into()
+        } else {
+            String::new()
+        },
+        if !coding_tools {
+            String::new()
+        } else {
+            match &options.shell {
+                Some(shell) if shell.kind == ShellKind::PowerShell => format!(
+                    "命令终端已确认使用 PowerShell（{}）；bash 工具在 Windows 下通过 PowerShell 执行命令，必须从第一次调用起使用 PowerShell 语法（cmdlet、`;` 串联多条命令、`$env:NAME` 访问环境变量），不要使用 Bash 语法（`export`、`&&` 串联在 Windows PowerShell 5.1 中不可用、POSIX 风格的 sed/awk/grep 调用）。",
+                    shell.program
+                ),
+                Some(shell) => format!(
+                    "命令终端已确认使用 Bash（{}）；bash 工具必须从第一次调用起使用 Bash 语法，不要使用 PowerShell cmdlet。",
+                    shell.program
+                ),
+                None => String::new(),
+            }
         },
         // 会话级稳定内容：进缓存前缀，改文件只对新会话生效（bridge 按 thread 快照）。
-        options.skills_text.clone(),
-        options.custom_instructions.clone(),
+        if coding_tools { options.skills_text.clone() } else { String::new() },
+        if coding_tools { options.custom_instructions.clone() } else { String::new() },
     ];
     stable.retain(|part| !part.is_empty());
 
@@ -693,6 +756,8 @@ pub struct SystemPromptOptions {
     pub desktop: bool,
     /// DeepSeek Flash 的 Legend 与 Epic 共用这份 system，档位差异只进可变段。
     pub subagents: bool,
+    /// 可选精简工具档位（`nova_automation` 显式指定 `tool_profile="minimal"` 时生效：`chrome`/`desktop`/`both`）。
+    pub minimal_scope: Option<String>,
 }
 
 #[cfg(test)]
@@ -713,6 +778,7 @@ mod tests {
             ponytail_level: "full".into(),
             desktop: false,
             subagents: false,
+            minimal_scope: None,
         };
         let (prompt, dynamic) = build_system_prompt(&options);
         assert!(!prompt.contains("change_working_directory"));
@@ -742,6 +808,7 @@ mod tests {
             ponytail_level: "full".into(),
             desktop: false,
             subagents: true,
+            minimal_scope: None,
         };
         let listed = build_system_prompt(&options).0;
         assert!(listed.contains("spawn_agent") && listed.contains("只在确实能省时间时派"));
@@ -934,6 +1001,43 @@ mod tests {
         assert!(expanded.contains("deploy"));
         assert!(expanded.contains("生产环境"));
         assert_eq!(expand_skill_command("普通输入", &skills), "普通输入");
+    }
+
+    #[test]
+    fn desktop_prompt_lists_browser_injects_completion_guidance_and_supports_minimal_scope() {
+        let base = SystemPromptOptions {
+            cwd: "/tmp/project".into(),
+            read_only: false,
+            fast_context: false,
+            auto_change_project: false,
+            shell: Some(ShellConfig { program: "pwsh".into(), kind: ShellKind::PowerShell }),
+            skills_text: "skills".into(),
+            custom_instructions: "custom".into(),
+            ponytail: false,
+            ponytail_level: "full".into(),
+            desktop: true,
+            subagents: true,
+            minimal_scope: None,
+        };
+        let (full, _) = build_system_prompt(&base);
+        assert!(full.contains("- browser_*"));
+        assert!(full.contains("- jianlai_*"));
+        assert!(full.contains(crate::jianlai::COMPLETION_GUIDANCE));
+        assert!(full.contains(SCREENSHOT_RULES));
+        assert!(full.contains(CROSS_TOOL_HANDOFF_RULES));
+        assert!(!full.contains("界面工具的 run 操作"), "outdated `run` reference must be removed");
+        assert!(full.contains("browser_act(steps) / jianlai_act(actions)"));
+
+        let (minimal_chrome, _) = build_system_prompt(&SystemPromptOptions {
+            minimal_scope: Some("chrome".into()),
+            ..base
+        });
+        assert!(minimal_chrome.contains("- browser_*"));
+        assert!(!minimal_chrome.contains("- jianlai_*"));
+        assert!(!minimal_chrome.contains("- bash:"));
+        assert!(!minimal_chrome.contains("修改文件："));
+        assert!(minimal_chrome.contains(crate::jianlai::COMPLETION_GUIDANCE));
+        assert!(minimal_chrome.contains(SCREENSHOT_RULES));
     }
 }
 

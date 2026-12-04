@@ -71,6 +71,34 @@ pub(crate) fn record(model: &ResolvedModel, key: &str, kind: &str, mut data: Val
     });
 }
 
+/// Record lightweight structured tool/runtime telemetry to `<sessionId>.metrics.jsonl`.
+pub(crate) fn record_metric(kind: &str, mut data: Value) {
+    let _ = SESSION.try_with(|scope| {
+        let Some((root, session_id)) = scope else { return };
+        if !crate::valid_lyra_session_id(session_id) { return; }
+        redact(&mut data, &[]);
+        let entry = json!({
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "sessionId": session_id,
+            "kind": kind,
+            "data": data,
+        });
+        static METRIC_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = METRIC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let result = (|| -> std::io::Result<()> {
+            fs::create_dir_all(root)?;
+            let mut options = fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+            let mut file = options.open(root.join(format!("{session_id}.metrics.jsonl")))?;
+            file.write_all(format!("{entry}\n").as_bytes())?;
+            Ok(())
+        })();
+        if let Err(error) = result { eprintln!("[diagnostics] 无法保存会话指标日志：{error}"); }
+    });
+}
+
 #[tauri::command]
 pub(crate) async fn export_thread_diagnostics(
     app: tauri::AppHandle, state: tauri::State<'_, AppState>, thread_id: String, path: String,
@@ -115,7 +143,7 @@ fn bundle(root: &Path, thread: &Thread, version: &str, secrets: &[&str]) -> Resu
     add("thread.json", &serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?)?;
     if let Some(id) = &thread.acp_session_id {
         if !crate::valid_lyra_session_id(id) { return Err("会话 ID 无效，拒绝读取会话目录外文件".into()); }
-        for suffix in ["jsonl", "context.json", "errors.jsonl", "json", "slim.json", "pending.json"] {
+        for suffix in ["jsonl", "context.json", "errors.jsonl", "metrics.jsonl", "json", "slim.json", "pending.json"] {
             let name = format!("{id}.{suffix}");
             let path = root.join(&name);
             match fs::symlink_metadata(&path) {

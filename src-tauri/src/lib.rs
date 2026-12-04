@@ -4958,13 +4958,21 @@ fn register_experience_trails(app: &tauri::AppHandle) {
         let Some(tid) = v["threadId"].as_str().map(str::to_owned) else { return };
         if v["running"].as_bool().unwrap_or(false) { return; }
         let keep = matches!(v["stopReason"].as_str(), Some("end_turn" | "max_turn_requests"));
-        let cwd = handle.state::<AppState>().store.lock().unwrap().get(&tid).map(|t| t.cwd.clone());
+        let (session_id, cwd) = handle
+            .state::<AppState>()
+            .store
+            .lock()
+            .unwrap()
+            .get(&tid)
+            .map(|t| (t.acp_session_id.clone(), Some(t.cwd.clone())))
+            .unwrap_or((None, None));
         tauri::async_runtime::spawn_blocking(move || {
-            // Chrome owners are "<mcp client id>:<canonical cwd>". ponytail: two sessions running
-            // browser acts in the same directory at once share each other's trail.
             let suffix = cwd.and_then(|c| dunce::canonicalize(c).ok()).map(|c| format!(":{}", c.display()));
-            tool_experience::finish_turn(&tool_experience::dir(),
-                |o| o == tid || suffix.as_deref().is_some_and(|s| o.ends_with(s)), keep);
+            tool_experience::finish_turn(
+                &tool_experience::dir(),
+                |o| tool_experience::owner_matches(o, &tid, session_id.as_deref(), suffix.as_deref()),
+                keep,
+            );
         });
     });
 }

@@ -62,25 +62,23 @@ impl TokenCounter {
     }
 
     /// Lyra 规范消息分项，不替代 provider 实测。
-    /// 与 `provider::tool_image_embeds` 对齐：截图流按 `(tool, frameStream)` 仅计入最新 `KEEP_FRAMES` 张不同路径的图，避免虚增视觉 token 导致过早触发上下文压缩。
+    /// 与 `provider::tool_image_embeds` 共享分桶批淘汰与 `unchanged` 前向去重规则，保持估算与实际发送完全一致。
     pub fn count_messages(&self, messages: &[Value]) -> TokenBreakdown {
-        let mut kept_streams: std::collections::HashMap<(&str, &str), Vec<&str>> = std::collections::HashMap::new();
+        let embeds = crate::lyra::provider::tool_image_embeds(messages);
         let mut active_detail_images = vec![0usize; messages.len()];
-        for (mi, message) in messages.iter().enumerate().rev() {
+        for (mi, message) in messages.iter().enumerate() {
             if message["role"] != "toolResult" && message["role"] != "tool" {
                 continue;
             }
             let mut count = usize::from(message.pointer("/details/imagePath").is_some_and(Value::is_string));
             if let Some(arr) = message.pointer("/details/images").and_then(Value::as_array) {
-                for image in arr.iter().rev() {
-                    let Some(path) = image["path"].as_str() else { continue; };
-                    if let Some(frame) = crate::lyra::provider::frame_of(message, image) {
-                        let paths = kept_streams.entry(frame).or_default();
-                        if !paths.contains(&path) && paths.len() < crate::lyra::provider::KEEP_FRAMES {
-                            paths.push(path);
-                            count += 1;
-                        }
-                    } else {
+                for (ii, image) in arr.iter().enumerate() {
+                    if image["path"].as_str().is_none() {
+                        continue;
+                    }
+                    if embeds[mi].get(ii).copied().unwrap_or(crate::lyra::provider::Embed::Image)
+                        == crate::lyra::provider::Embed::Image
+                    {
                         count += 1;
                     }
                 }

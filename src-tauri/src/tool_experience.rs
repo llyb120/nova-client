@@ -199,15 +199,24 @@ fn library_graph(dir: &Path) -> Result<Value> {
 pub(crate) fn dir() -> std::path::PathBuf { crate::lyra::config::nova_root().join("tool-experiences") }
 
 static HINTED: std::sync::LazyLock<std::sync::Mutex<BTreeSet<String>>> = std::sync::LazyLock::new(Default::default);
+const MAX_HINTED_ENTRIES: usize = 2048;
+
+fn insert_hinted(key: String) -> bool {
+    let mut hinted = HINTED.lock().unwrap_or_else(|e| e.into_inner());
+    if hinted.len() >= MAX_HINTED_ENTRIES && !hinted.contains(&key) {
+        hinted.clear();
+    }
+    hinted.insert(key)
+}
 
 /// First observation of an app/site per turn (reset in finish_turn): hand verified routes to the
 /// model up front, so reuse never depends on the model remembering to search. Silent on any store problem.
 pub(crate) fn hint(dir: &Path, tool: &str, owner: &str, raw_scope: &str) -> Option<Value> {
     let scope = scope(tool, raw_scope).ok()?;
     let key = format!("{owner}\n{tool}\n{scope}");
-    if !HINTED.lock().unwrap().insert(key.clone()) { return None; }
+    if !insert_hinted(key.clone()) { return None; }
     // A busy/broken store must not use up this turn's hint.
-    let Ok((_lock, entries)) = read_entries(dir) else { HINTED.lock().unwrap().remove(&key); return None };
+    let Ok((_lock, entries)) = read_entries(dir) else { HINTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key); return None };
     let mut routes: Vec<_> = entries.iter().filter(|e| e.tool == tool && e.scope == scope && !e.disabled).collect();
     if routes.is_empty() { return None; }
     // Model-verified routes name a goal; auto trails only name pages and may detour, so they rank last.
@@ -226,7 +235,33 @@ pub(crate) fn hint(dir: &Path, tool: &str, owner: &str, raw_scope: &str) -> Opti
 /// 跟 hint 共用这一轮的去重集（finish_turn 重置）：同一 owner 下的同一 key 每轮只放一次，
 /// 用于按需追加的提示词（如剑来的应用规则）。
 pub(crate) fn once_per_turn(owner: &str, key: &str) -> bool {
-    HINTED.lock().unwrap().insert(format!("{owner}\n{key}"))
+    insert_hinted(format!("{owner}\n{key}"))
+}
+
+/// 精确匹配一条经验/提示归属键：兼容 `thread_id`、裸 `archive_dir`（`<data>/tool-results/<session_id>`，剑来）
+/// 以及 `<archive_dir>:<canonical_cwd>`（浏览器）；存在 `session_id` 时不再回退按目录匹配，杜绝同目录并发串轨。
+pub(crate) fn owner_matches(
+    owner: &str,
+    thread_id: &str,
+    session_id: Option<&str>,
+    canonical_cwd_suffix: Option<&str>,
+) -> bool {
+    if !thread_id.is_empty() && (owner == thread_id || owner.starts_with(&format!("{thread_id}:"))) {
+        return true;
+    }
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        if owner == sid
+            || owner.starts_with(&format!("{sid}:"))
+            || owner.ends_with(&format!("/{sid}"))
+            || owner.ends_with(&format!("\\{sid}"))
+            || owner.contains(&format!("/{sid}:"))
+            || owner.contains(&format!("\\{sid}:"))
+        {
+            return true;
+        }
+        return false;
+    }
+    canonical_cwd_suffix.is_some_and(|suffix| owner.ends_with(suffix))
 }
 
 const AUTO: &str = "auto-trail";
@@ -334,7 +369,11 @@ fn validate_request(tool: &str, args: &Value, observed_scope: Option<&str>) -> R
     if !matches!(operation, "experience_search" | "experience_save" | "experience_feedback") {
         return Err("未知经验操作".into());
     }
-    let request: Request = serde_json::from_value(args["experience"].clone()).map_err(err)?;
+    let mut request: Request = serde_json::from_value(args["experience"].clone()).map_err(err)?;
+    // 纵深防御：兼容浏览器旧 schema 中的 outcome="failed"，统一映射为 "invalid"。
+    if operation == "experience_feedback" && request.outcome == "failed" {
+        request.outcome = "invalid".into();
+    }
     let scope = scope(tool, &request.scope)?;
     if !text_ok(&request.task, 300) { return Err("task需为1–300字符的通用任务目标".into()); }
     if !list_ok(&request.prefix, false) { return Err("prefix最多12个语义步骤，每项1–500字符".into()); }
@@ -764,5 +803,52 @@ mod tests {
         assert_eq!(execute(dir.path(), "jianlai", "two", &search, None).unwrap()["experiences"].as_array().unwrap().len(), 1);
         search["experience"]["task"] = json!("发送邮件");
         assert_eq!(execute(dir.path(), "jianlai", "two", &search, None).unwrap()["experiences"], json!([]));
+    }
+
+    #[test]
+    fn feedback_maps_failed_to_invalid_and_disables_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = json!({"operation":"experience_save","snapshotId":"fresh","experience":{
+            "scope":"https://example.com","task":"提交表单","conditions":["位于表单页"],"steps":["点击提交"],
+            "checks":["看到成功提示"],"evidence":"已提交","outcome":"success","redacted":true}});
+        let saved = execute(dir.path(), "chrome", "s1", &save, Some("https://example.com")).unwrap();
+        let id = saved["experience"]["id"].as_str().unwrap().to_string();
+        let feedback = json!({"operation":"experience_feedback","snapshotId":"fresh2","experience":{
+            "id":id,"scope":"https://example.com","task":"提交表单","outcome":"failed",
+            "reason":"按钮文案改版","evidence":"点击无响应","redacted":true}});
+        let updated = execute(dir.path(), "chrome", "s2", &feedback, Some("https://example.com")).unwrap();
+        assert_eq!(updated["experience"]["disabled"], true);
+        assert_eq!(updated["experience"]["failures"], 1);
+    }
+
+    #[test]
+    fn owner_matches_clears_jianlai_bare_archive_owner_without_cross_session_pollution() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = json!({"operation":"experience_save","snapshotId":"s","experience":{
+            "scope":"WeChat","task":"发消息","conditions":["主界面"],"steps":["搜索联系人"],
+            "checks":["进入会话"],"evidence":"ok","outcome":"success","redacted":true}});
+        execute(dir.path(), "jianlai", "setup", &save, Some("wechat")).unwrap();
+
+        let owner_a = r"C:\Users\u\.nova\tool-results\lyra-aaa";
+        let owner_b = r"C:\Users\u\.nova\tool-results\lyra-bbb";
+        let browser_a = format!(r"{owner_a}:D:\repo");
+        let browser_b = format!(r"{owner_b}:D:\repo");
+
+        assert!(owner_matches(owner_a, "t-a", Some("lyra-aaa"), Some(r":D:\repo")));
+        assert!(owner_matches(&browser_a, "t-a", Some("lyra-aaa"), Some(r":D:\repo")));
+        assert!(!owner_matches(owner_b, "t-a", Some("lyra-aaa"), Some(r":D:\repo")));
+        assert!(!owner_matches(&browser_b, "t-a", Some("lyra-aaa"), Some(r":D:\repo")));
+        // Legacy caller without session_id still falls back to cwd suffix.
+        assert!(owner_matches(r"legacy-mcp:D:\repo", "t-legacy", None, Some(r":D:\repo")));
+
+        // Verify Jianlai HINTED clears for session A while session B remains intact.
+        assert!(hint(dir.path(), "jianlai", owner_a, "WeChat").is_some());
+        assert!(hint(dir.path(), "jianlai", owner_a, "WeChat").is_none(), "deduped within same turn");
+        assert!(hint(dir.path(), "jianlai", owner_b, "WeChat").is_some());
+        finish_turn(dir.path(), |o| owner_matches(o, "t-a", Some("lyra-aaa"), Some(r":D:\repo")), false);
+        assert!(hint(dir.path(), "jianlai", owner_a, "WeChat").is_some(), "cleared on finish_turn for A");
+        assert!(hint(dir.path(), "jianlai", owner_b, "WeChat").is_none(), "session B must not be cleared by A");
+        // Clean up B from static HINTED set.
+        finish_turn(dir.path(), |o| owner_matches(o, "t-b", Some("lyra-bbb"), Some(r":D:\repo")), false);
     }
 }

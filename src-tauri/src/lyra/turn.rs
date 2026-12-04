@@ -84,6 +84,10 @@ pub struct Session {
     pub scenes: Option<crate::lyra::scene::Routing>,
     /// 循环内推理预算（高级开关，默认关）；None = 关闭，始终使用用户选的档位。
     pub governor: Option<EffortGovernor>,
+    /// 自动化会话单轮最大工具回合数上限；None 表示不限。
+    pub max_tool_rounds: Option<usize>,
+    /// 启用视觉自动化死循环检测与熔断（连续重复同参或连续无变化动作）。
+    pub stuck_loop_guard: bool,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -249,7 +253,9 @@ fn file_tool_identity(cwd: &Path, call: &(String, String, Value)) -> Option<(u64
 /// 确知的共享资源按出现顺序执行；不透明命令的业务依赖由模型用 _after 声明。
 fn tools_conflict(cwd: &Path, left: &(String, String, Value), right: &(String, String, Value)) -> bool {
     let (a, b) = (left.1.as_str(), right.1.as_str());
-    if screen_tool(a) && screen_tool(b) { return true; }
+    if screen_tool(a) && screen_tool(b) {
+        return requires_screen_lock(a, &left.2) || requires_screen_lock(b, &right.2);
+    }
     let file = |name| matches!(name, "read" | "polaris" | "write" | "edit");
     let mutation = |name| matches!(name, "write" | "edit");
     if file(a) && file(b) && (mutation(a) || mutation(b)) {
@@ -287,14 +293,150 @@ fn tool_dependencies(args: &Value, index: usize) -> Result<Vec<usize>, String> {
         .map(|n| n as usize - 1).ok_or_else(|| "_after 只能引用本轮更早的调用（从 1 开始），不得引用自身或未来调用；本项未执行".into())).collect()
 }
 
-/// 操作同一块屏幕的工具跨 agent 互斥。
+/// 操作同一块屏幕的工具分类。
 fn screen_tool(name: &str) -> bool {
     crate::jianlai_tools::is_tool(name) || crate::browser::tools::is_tool(name)
 }
 
-pub(crate) fn screen_lock() -> &'static tokio::sync::Mutex<()> {
+/// 仅写操作/物理桌面/截图类工具需要互斥锁；纯只读查询（eval/debug/experience/recall/纯列表/纯控件树）放行并发。
+pub(crate) fn requires_screen_lock(name: &str, args: &Value) -> bool {
+    if !screen_tool(name) {
+        return false;
+    }
+    match name {
+        "browser_debug" | "browser_experience" | "jianlai_experience" | "jianlai_recall" => false,
+        "browser_eval" => args.get("view") == Some(&json!(true)),
+        "browser_tabs" => !(args.get("action").and_then(Value::as_str) == Some("list")
+            && args.get("query").is_none()),
+        "jianlai_view" => args.get("screenshot") != Some(&json!(false)),
+        _ => true,
+    }
+}
+
+/// 物理桌面/前台互斥锁（预留清晰接口供 Wave 2 接通底层 INPUT_LEASE）。
+pub(crate) fn physical_desktop_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+pub(crate) fn screen_lock() -> &'static tokio::sync::Mutex<()> {
+    physical_desktop_lock()
+}
+
+/// 视觉自动化死循环检测器：
+/// - 连续重复完全相同的视觉工具调用（忽略 notes/_after）≥ 2 次告警，≥ 3 次熔断；
+/// - 连续视觉动作（act）全部失败或画面未变化（unchanged=true / delta.changed=false）≥ 3 次告警，≥ 5 次熔断。
+#[derive(Default)]
+struct StuckLoopDetector {
+    last_visual_sig: Option<String>,
+    repeat_count: usize,
+    noop_act_streak: usize,
+}
+
+enum StuckVerdict {
+    Ok,
+    Warn(String),
+    Trip(String),
+}
+
+fn normalized_call_signature(name: &str, args: &Value) -> String {
+    let mut cleaned = args.clone();
+    if let Some(map) = cleaned.as_object_mut() {
+        map.remove("notes");
+        map.remove("_after");
+    }
+    format!("{name}:{cleaned}")
+}
+
+fn is_visual_act_tool(name: &str) -> bool {
+    matches!(name, "browser_act" | "jianlai_act" | "chrome_act" | "jianlai")
+}
+
+fn tool_result_unchanged(result: &Value) -> bool {
+    if result.pointer("/details/delta/changed") == Some(&json!(false)) {
+        return true;
+    }
+    if result.pointer("/details/unchanged") == Some(&json!(true)) {
+        return true;
+    }
+    result
+        .pointer("/details/images")
+        .and_then(Value::as_array)
+        .is_some_and(|imgs| !imgs.is_empty() && imgs.iter().all(|img| img["unchanged"] == true))
+}
+
+impl StuckLoopDetector {
+    fn reset(&mut self) {
+        self.last_visual_sig = None;
+        self.repeat_count = 0;
+        self.noop_act_streak = 0;
+    }
+
+    fn observe(&mut self, calls: &[(String, String, Value)], results: &[Value]) -> StuckVerdict {
+        let visual_indices: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, name, _))| screen_tool(name))
+            .map(|(i, _)| i)
+            .collect();
+        if visual_indices.is_empty() {
+            self.reset();
+            return StuckVerdict::Ok;
+        }
+        // Check consecutive identical visual calls.
+        let sig = visual_indices
+            .iter()
+            .map(|&i| normalized_call_signature(&calls[i].1, &calls[i].2))
+            .collect::<Vec<_>>()
+            .join("|");
+        if self.last_visual_sig.as_deref() == Some(sig.as_str()) {
+            self.repeat_count += 1;
+        } else {
+            self.last_visual_sig = Some(sig);
+            self.repeat_count = 1;
+        }
+        if self.repeat_count >= 3 {
+            let names: Vec<&str> = visual_indices.iter().map(|&i| calls[i].1.as_str()).collect();
+            return StuckVerdict::Trip(format!(
+                "检测到自动化连续 {} 次重复执行完全相同的操作（{}），已自动熔断止损；请检查界面状态或换用其他路径。",
+                self.repeat_count,
+                names.join(", ")
+            ));
+        }
+        // Check consecutive no-op or failing visual act calls.
+        let act_indices: Vec<usize> = visual_indices
+            .iter()
+            .copied()
+            .filter(|&i| is_visual_act_tool(&calls[i].1))
+            .collect();
+        if !act_indices.is_empty() {
+            let all_noop_or_err = act_indices.iter().all(|&i| {
+                results.get(i).is_some_and(|r| r["isError"] == true || tool_result_unchanged(r))
+            });
+            if all_noop_or_err {
+                self.noop_act_streak += 1;
+            } else {
+                self.noop_act_streak = 0;
+            }
+        }
+        if self.noop_act_streak >= 5 {
+            return StuckVerdict::Trip(format!(
+                "检测到连续 {} 轮界面操作均无画面变化或报错，已自动熔断止损；请观察当前页面/窗口状态后调整方案。",
+                self.noop_act_streak
+            ));
+        }
+        if self.repeat_count == 2 {
+            return StuckVerdict::Warn(
+                "[自动化护栏提醒] 你刚刚连续 2 次发出了完全相同的界面操作。禁止原地重复同一调用：请立即核对最新截图/状态，换用不同控件、坐标、快捷键或结束并向用户报告阻塞。".into()
+            );
+        }
+        if self.noop_act_streak == 3 {
+            return StuckVerdict::Warn(
+                "[自动化护栏提醒] 已连续 3 轮界面动作无画面变化或报错（unchanged/失败）。请停止重复点击，先检查弹层遮挡、滚动位置、窗口焦点或权限限制，换策略或向用户汇报阻塞。".into()
+            );
+        }
+        StuckVerdict::Ok
+    }
 }
 
 /// 上下文机制自带的工具：`recall` 读回折叠原文，`context_budget` 报告剩余空间。
@@ -492,6 +634,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
         let mut retries = 0;
         let mut context_recoveries = 0;
         let mut output_recovery = None;
+        let mut tool_rounds: usize = 0;
+        let mut stuck_detector = StuckLoopDetector::default();
         loop {
             if s.cancelled.load(Ordering::SeqCst) {
                 return s.cancel();
@@ -500,11 +644,16 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             for message in steered {
                 on_event(TurnEvent::Steer(message.clone()));
                 s.history.record(message);
-                // 新指令可能换方向：立刻回用户原档。
+                // 新指令可能换方向：立刻回用户原档并重置死循环计数。
                 if let Some(governor) = s.governor.as_mut() { governor.reset(); }
+                stuck_detector.reset();
             }
             // 每轮重新检查，覆盖切换场景后替换的工具集；元数据仅供调度，调用前剥离。
+            // UI/screen 工具禁止作为 _after 前置，不注入无效 schema 节省 token。
             for tool in &mut s.tools {
+                if screen_tool(tool.name) {
+                    continue;
+                }
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
                     properties.entry("_after").or_insert_with(|| json!({"type":"array", "items":{"type":"integer","minimum":1},
                         "maxItems":64, "description":"可选：必须先成功完成的本轮工具调用序号（从1开始，仅限更早调用）。省略表示独立，可自动并发。参数已知的依赖步骤可同轮提交；依赖失败则本项跳过。界面/agent/MCP结果须模型确认，不能作为自动后继的前置。不传给实际工具。"}));
@@ -734,8 +883,38 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             let idle = results.iter().any(|r| r["toolName"] == "wait_agent" && r["isError"] == false)
                 || (calls.iter().all(|(_, name, _)| name == "bash_poll")
                     && idle_bash_poll(&calls, &results, &crate::lyra::tools::pending_bash_all(&s.session_id)));
+            let mut trip_error: Option<String> = None;
+            if s.stuck_loop_guard {
+                match stuck_detector.observe(&calls, &results) {
+                    StuckVerdict::Ok => {}
+                    StuckVerdict::Warn(warn) => {
+                        if let Some(last) = results.last_mut() {
+                            if let Some(parts) = last.get_mut("content").and_then(Value::as_array_mut) {
+                                parts.push(json!({ "type": "text", "text": warn }));
+                            }
+                        }
+                    }
+                    StuckVerdict::Trip(reason) => {
+                        trip_error = Some(reason);
+                    }
+                }
+            }
             for message in results {
                 s.history.record(message);
+            }
+            if let Some(reason) = trip_error {
+                crate::lyra::provider::reset_response_state(&s.session_id);
+                return TurnOutcome { cancelled: false, error: Some(reason) };
+            }
+            tool_rounds += 1;
+            if let Some(max_rounds) = s.max_tool_rounds {
+                if tool_rounds >= max_rounds {
+                    crate::lyra::provider::reset_response_state(&s.session_id);
+                    return TurnOutcome {
+                        cancelled: false,
+                        error: Some(format!("已达到自动化单轮最大步数上限（{max_rounds} 轮），已自动止损；请查看当前进展或缩小任务目标后继续。")),
+                    };
+                }
             }
             if idle {
                 // 等待不结束用户任务，也不把「仍在跑」反复交给模型。
@@ -1080,18 +1259,21 @@ async fn call_tool(
             })
             .await;
     }
-    let _screen = if screen_tool(name) {
+    let lock_start = std::time::Instant::now();
+    let _screen = if requires_screen_lock(name, args) {
         Some(tokio::select! {
-            guard = screen_lock().lock() => guard,
+            guard = physical_desktop_lock().lock() => guard,
             _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => return text_outcome(CANCELLED_TEXT, true),
         })
     } else {
         None
     };
+    let lock_wait_ms = if _screen.is_some() { lock_start.elapsed().as_millis() as u64 } else { 0 };
     if s.cancelled.load(Ordering::SeqCst) {
         return text_outcome(CANCELLED_TEXT, true);
     }
-    execute(
+    let exec_start = std::time::Instant::now();
+    let outcome = execute(
         &s.cwd,
         name,
         args,
@@ -1101,7 +1283,32 @@ async fn call_tool(
         Some(&s.cancelled),
         &s.session_id,
         progress,
-    ).await
+    ).await;
+    let duration_ms = exec_start.elapsed().as_millis() as u64;
+    let unchanged = outcome
+        .details
+        .as_ref()
+        .is_some_and(|d| {
+            d.get("unchanged") == Some(&json!(true))
+                || d.pointer("/delta/changed") == Some(&json!(false))
+                || d.get("images")
+                    .and_then(Value::as_array)
+                    .is_some_and(|imgs| !imgs.is_empty() && imgs.iter().all(|img| img["unchanged"] == true))
+        });
+    let compacted_bytes = outcome
+        .details
+        .as_ref()
+        .and_then(|d| d.get("originalBytes"))
+        .and_then(Value::as_u64);
+    crate::session_diagnostics::record_metric("tool_call", json!({
+        "tool": name,
+        "durationMs": duration_ms,
+        "lockWaitMs": lock_wait_ms,
+        "isError": outcome.is_error,
+        "unchanged": unchanged,
+        "compactedBytes": compacted_bytes,
+    }));
+    outcome
 }
 
 fn acp_tool(s: &mut Session, name: &str, args: &Value) -> ToolOutcome {
@@ -1308,6 +1515,8 @@ pub(crate) mod tests {
             agents: None,
             scenes: None,
             governor: None,
+            max_tool_rounds: None,
+            stuck_loop_guard: false,
         }
     }
 
@@ -1774,7 +1983,11 @@ pub(crate) mod tests {
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies.len(), 2);
         let first: Value = serde_json::from_str(&bodies[0]).unwrap();
-        assert!(first["tools"].as_array().unwrap().iter().all(|t| t["function"]["parameters"]["properties"]["_after"].is_object()));
+        assert!(first["tools"].as_array().unwrap().iter().all(|t| {
+            let name = t["function"]["name"].as_str().unwrap_or_default();
+            let has_after = t["function"]["parameters"]["properties"]["_after"].is_object();
+            if screen_tool(name) { !has_after } else { has_after }
+        }));
         let next: Value = serde_json::from_str(&bodies[1]).unwrap();
         assert_eq!(next["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count(), 3);
     }
@@ -2212,6 +2425,71 @@ pub(crate) mod tests {
             elapsed < std::time::Duration::from_millis(200),
             "spawn delayed by the 4-slot gate: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn screen_lock_releases_readonly_visual_tools_while_serializing_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let call = |name: &str, args: Value| (String::new(), name.to_string(), args);
+        assert!(!requires_screen_lock("browser_debug", &json!({"kind":"console"})));
+        assert!(!requires_screen_lock("browser_experience", &json!({"action":"search","scope":"https://a.com","task":"*"})));
+        assert!(!requires_screen_lock("browser_eval", &json!({"code":"1+1"})));
+        assert!(requires_screen_lock("browser_eval", &json!({"code":"1+1","view":true})));
+        assert!(!requires_screen_lock("browser_tabs", &json!({"action":"list"})));
+        assert!(requires_screen_lock("browser_tabs", &json!({"action":"open","url":"https://a.com"})));
+        assert!(!requires_screen_lock("jianlai_view", &json!({"screenshot":false})));
+        assert!(requires_screen_lock("jianlai_view", &json!({"screenshot":true})));
+        assert!(!requires_screen_lock("jianlai_recall", &json!({"imagePath":"a.jpg"})));
+        assert!(!requires_screen_lock("jianlai_experience", &json!({"action":"search"})));
+        // Two read-only visual queries can run concurrently; any read paired with act stays ordered.
+        assert!(!tools_conflict(cwd, &call("browser_debug", json!({"kind":"console"})), &call("browser_eval", json!({"code":"1"}))));
+        assert!(tools_conflict(cwd, &call("browser_debug", json!({"kind":"console"})), &call("browser_act", json!({}))));
+    }
+
+    #[test]
+    fn stuck_loop_detector_warns_and_trips_on_repeats_or_noop_acts() {
+        let mut detector = StuckLoopDetector::default();
+        let call = vec![("c1".into(), "browser_act".into(), json!({"steps":[{"op":"click","id":3}],"notes":"first"}))];
+        let call_same = vec![("c2".into(), "browser_act".into(), json!({"steps":[{"op":"click","id":3}],"notes":"different notes"}))];
+        let ok_res = vec![json!({"isError":false,"details":{"status":"executed"}})];
+        assert!(matches!(detector.observe(&call, &ok_res), StuckVerdict::Ok));
+        assert!(matches!(detector.observe(&call_same, &ok_res), StuckVerdict::Warn(_)));
+        assert!(matches!(detector.observe(&call_same, &ok_res), StuckVerdict::Trip(_)));
+
+        // Consecutive unchanged / delta.changed=false visual acts trip at 5 rounds (warn at 3).
+        let mut noop = StuckLoopDetector::default();
+        let unchanged_res = vec![json!({"isError":false,"details":{"images":[{"unchanged":true}]}})];
+        for step in 1..=5 {
+            let distinct_call = vec![(format!("s{step}"), "browser_act".into(), json!({"steps":[{"op":"click","id":step}]}))];
+            let verdict = noop.observe(&distinct_call, &unchanged_res);
+            match step {
+                1 | 2 | 4 => assert!(matches!(verdict, StuckVerdict::Ok), "step {step}"),
+                3 => assert!(matches!(verdict, StuckVerdict::Warn(_)), "step {step}"),
+                5 => assert!(matches!(verdict, StuckVerdict::Trip(_)), "step {step}"),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn max_tool_rounds_stops_runaway_automation_loops_and_records_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let read_call = |i: usize| Some(vec![json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":format!("r{i}"),"function":{"name":"read","arguments":json!({"path":"a.txt"}).to_string()}}
+        ]},"finish_reason":"tool_calls"}]})]);
+        let url = scripted_server(vec![read_call(1), read_call(2), read_call(3), text_reply("never reached")]).await;
+        let mut s = test_session(url, dir.path().into());
+        s.session_id = "lyra-metric-test".into();
+        s.sessions_root = Some(dir.path().to_path_buf());
+        s.max_tool_rounds = Some(2);
+        s.tools.extend(crate::lyra::tools::tool_set(true, false, false));
+        let outcome = run_turn(&mut s, Some(user_message("go", &[])), &mut |_| {}).await;
+        assert!(outcome.error.as_deref().is_some_and(|e| e.contains("最大步数上限")));
+        let metrics = std::fs::read_to_string(dir.path().join("lyra-metric-test.metrics.jsonl")).unwrap();
+        assert_eq!(metrics.lines().count(), 2);
+        assert!(metrics.contains("\"tool\":\"read\"") && metrics.contains("\"durationMs\""));
     }
 
 }

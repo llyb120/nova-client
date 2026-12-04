@@ -670,7 +670,7 @@ test('Jianlai keeps the latest two full images of each screen independent', asyn
   assert.match(nova,/TrayClockWClass/);
   assert.match(source,/nova_regions::stable\(&nova_bounds, &nova_regions::visible\(\)\)/);
   assert.match(taskbar,/IsWindowVisible\(hwnd\) == 0 \|\| GetTopWindow\(parent\) != hwnd/,'restore the chip after Explorer changes sibling Z order without moving it');
-  assert.match(provider,/do not call read\/recall/);
+  assert.match(provider,/Screenshots|Direct image pixels/);
   assert.doesNotMatch(provider,/stream\.starts_with\("monitor-"\).*"desktop"/);
   assert.match(context,/KEEP_FRAMES.*keep\[index\] = true/);
 });

@@ -56,6 +56,13 @@ pub struct LyraRuntime {
     stream_seq: Mutex<HashMap<String, u64>>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PromptRunOptions {
+    pub tool_profile: Option<String>,
+    pub tool_scope: Option<String>,
+    pub max_tool_rounds: Option<usize>,
+}
+
 impl LyraRuntime {
     pub fn new(app: AppHandle) -> Arc<Self> {
         Arc::new(Self {
@@ -97,7 +104,19 @@ impl LyraRuntime {
         text: String,
         images: Vec<PromptImage>,
     ) {
-        self.run_prompt_with(thread_id, text, images, true).await;
+        self.run_prompt_inner(thread_id, text, images, true, PromptRunOptions::default())
+            .await;
+    }
+
+    pub async fn run_prompt_with_options(
+        self: Arc<Self>,
+        thread_id: String,
+        text: String,
+        images: Vec<PromptImage>,
+        options: PromptRunOptions,
+    ) {
+        self.run_prompt_inner(thread_id, text, images, true, options)
+            .await;
     }
 
     /// show_user=false 是宿主注入（后台交付）：模型照常推进，transcript 不新增用户消息。
@@ -107,6 +126,18 @@ impl LyraRuntime {
         text: String,
         images: Vec<PromptImage>,
         show_user: bool,
+    ) -> bool {
+        self.run_prompt_inner(thread_id, text, images, show_user, PromptRunOptions::default())
+            .await
+    }
+
+    async fn run_prompt_inner(
+        self: Arc<Self>,
+        thread_id: String,
+        text: String,
+        images: Vec<PromptImage>,
+        show_user: bool,
+        options: PromptRunOptions,
     ) -> bool {
         if self.is_running(&thread_id) {
             return false;
@@ -167,7 +198,7 @@ impl LyraRuntime {
         }
         parts.extend(prompt_parts(&text, &images));
         let lightweight_model = self.app.state::<AppState>().lyra_lightweight_model();
-        let request = json!({
+        let mut request = json!({
             "action": "prompt",
             "threadId": thread_id,
             "cwd": cwd,
@@ -178,6 +209,15 @@ impl LyraRuntime {
             "lightweightModel": lightweight_model,
             "parts": parts
         });
+        if let Some(profile) = options.tool_profile.filter(|s| !s.is_empty()) {
+            request["toolProfile"] = json!(profile);
+        }
+        if let Some(scope) = options.tool_scope.filter(|s| !s.is_empty()) {
+            request["toolScope"] = json!(scope);
+        }
+        if let Some(max_rounds) = options.max_tool_rounds {
+            request["maxToolRounds"] = json!(max_rounds);
+        }
         let outcome = self
             .run_prompt_inprocess(&thread_id, request, run_epoch)
             .await;
@@ -1181,6 +1221,96 @@ fn tool_detail(tool: &str, arguments: Option<&Value>) -> Option<String> {
         "read" | "edit" | "write" | "ls" => arguments.get("path")?.as_str()?.to_string(),
         "grep" | "find" => arguments.get("pattern")?.as_str()?.to_string(),
         "load_skill" => arguments.get("name")?.as_str()?.to_string(),
+        "browser_tabs" => {
+            let action = arguments.get("action").and_then(Value::as_str).unwrap_or("list");
+            let extra = arguments
+                .get("url")
+                .or_else(|| arguments.get("query"))
+                .or_else(|| arguments.get("tab"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            match extra {
+                Some(e) => format!("{action} {e}"),
+                None => action.to_string(),
+            }
+        }
+        "browser_view" => arguments
+            .get("query")
+            .or_else(|| arguments.get("tab"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if arguments.get("screenshot") == Some(&json!(false)) {
+                    "DOM only".into()
+                } else {
+                    "viewport".into()
+                }
+            }),
+        "browser_act" => arguments
+            .get("notes")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let ops: Vec<&str> = arguments
+                    .get("steps")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .filter_map(|s| s.get("op").and_then(Value::as_str))
+                    .collect();
+                (!ops.is_empty()).then(|| ops.join(" → "))
+            })?,
+        "browser_eval" => arguments
+            .get("code")
+            .and_then(Value::as_str)?
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        "browser_debug" => arguments.get("kind")?.as_str()?.to_string(),
+        "browser_experience" | "jianlai_experience" => {
+            let action = arguments.get("action").and_then(Value::as_str).unwrap_or("search");
+            let scope = arguments.get("scope").and_then(Value::as_str).unwrap_or_default();
+            if scope.is_empty() { action.to_string() } else { format!("{action} {scope}") }
+        }
+        "jianlai_windows" => {
+            let action = arguments.get("action").and_then(Value::as_str).unwrap_or("list");
+            if let Some(q) = arguments.get("query").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                format!("{action} {q}")
+            } else if let Some(wid) = arguments.get("windowId").and_then(Value::as_u64) {
+                format!("{action} #{wid}")
+            } else {
+                action.to_string()
+            }
+        }
+        "jianlai_view" => {
+            let target = arguments.get("target").and_then(Value::as_str).unwrap_or("desktop");
+            let filter = arguments.get("filter").and_then(Value::as_str).filter(|s| !s.is_empty());
+            match filter {
+                Some(f) => format!("{target} filter={f}"),
+                None if arguments.get("screenshot") == Some(&json!(false)) => "elements".into(),
+                None => target.to_string(),
+            }
+        }
+        "jianlai_act" => arguments
+            .get("notes")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let ops: Vec<&str> = arguments
+                    .get("actions")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .filter_map(|s| s.get("action").and_then(Value::as_str))
+                    .collect();
+                (!ops.is_empty()).then(|| ops.join(" → "))
+            })?,
+        "jianlai_recall" => arguments.get("imagePath")?.as_str()?.to_string(),
         _ => return None,
     };
     Some(value.chars().take(160).collect())
@@ -1546,6 +1676,50 @@ mod tests {
         assert_eq!(
             text_snapshot_change(&appended, &rewritten),
             TextSnapshotChange::Replace
+        );
+    }
+
+    #[test]
+    fn ui_tool_details_summarize_browser_and_jianlai_actions() {
+        assert_eq!(
+            super::tool_detail("browser_view", Some(&json!({"tab": "t2", "screenshot": false}))).as_deref(),
+            Some("t2")
+        );
+        assert_eq!(
+            super::tool_detail("browser_view", Some(&json!({"screenshot": false}))).as_deref(),
+            Some("DOM only")
+        );
+        assert_eq!(
+            super::tool_detail(
+                "browser_act",
+                Some(&json!({"steps": [{"op": "click"}, {"op": "type"}, {"op": "press"}]}))
+            )
+            .as_deref(),
+            Some("click → type → press")
+        );
+        assert_eq!(
+            super::tool_detail("browser_tabs", Some(&json!({"action": "open", "url": "https://example.com"}))).as_deref(),
+            Some("open https://example.com")
+        );
+        assert_eq!(
+            super::tool_detail("browser_debug", Some(&json!({"kind": "console"}))).as_deref(),
+            Some("console")
+        );
+        assert_eq!(
+            super::tool_detail("jianlai_view", Some(&json!({"target": "window", "filter": "Save"}))).as_deref(),
+            Some("window filter=Save")
+        );
+        assert_eq!(
+            super::tool_detail(
+                "jianlai_act",
+                Some(&json!({"actions": [{"action": "click"}, {"action": "type"}]}))
+            )
+            .as_deref(),
+            Some("click → type")
+        );
+        assert_eq!(
+            super::tool_detail("jianlai_windows", Some(&json!({"action": "focus", "windowId": 42}))).as_deref(),
+            Some("focus #42")
         );
     }
 

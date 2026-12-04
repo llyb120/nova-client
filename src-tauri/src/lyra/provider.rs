@@ -133,35 +133,70 @@ fn tool_result_text(message: &Value) -> String {
     clamp_tool_output_text(&text)
 }
 
+fn format_dims(metadata: &Value) -> Option<String> {
+    let w = metadata.get("pixelWidth").and_then(Value::as_u64)?;
+    let h = metadata.get("pixelHeight").and_then(Value::as_u64)?;
+    Some(format!("{w}x{h}"))
+}
+
 fn screenshot_caption(message: &Value, embeds: &[Embed]) -> String {
     let details = &message["details"];
     let images: Vec<Value> = detail_images(message).iter()
         .zip(embeds.iter().copied().chain(std::iter::repeat(Embed::Image)))
-        .filter(|(_, embed)| *embed != Embed::Omit)
+        .filter(|(_, embed)| *embed == Embed::Image)
         .map(|(image, _)| {
-            let mut metadata = json!({"imageId":image["imageId"],"x":image["x"],"y":image["y"],
-                "monitorId":image["monitorId"],"pixelWidth":image["pixelWidth"],"pixelHeight":image["pixelHeight"]});
-            for key in ["frame", "unchanged"] {
-                if let Some(value) = image.get(key) { metadata[key] = value.clone(); }
+            let mut metadata = Map::new();
+            for key in ["imageId", "x", "y", "monitorId", "pixelWidth", "pixelHeight", "frame"] {
+                if let Some(value) = image.get(key).filter(|v| !v.is_null()) {
+                    metadata.insert(key.into(), value.clone());
+                }
             }
-            metadata
+            Value::Object(metadata)
         }).collect();
-    let frames = if detail_images(message).iter().any(|i| frame_of(message, i).is_some()) {
-        format!(" Per tool and frameStream only the latest {KEEP_FRAMES} distinct full screenshots stay in context and older ones are omitted; act on the latest snapshotId with the imageId of the newest full image. unchanged=true repeats the previous image's pixels.")
-    } else { String::new() };
-    format!("Tool screenshot metadata for toolCallId={}, snapshotId={}: {}. Metadata may describe retained images, not new attachments; screenshots enter context automatically, so do not call read/recall just to load them. Intermediate scroll images marked with frame are READ-ONLY, never action targets. Use image-pixel coordinates with imageId; NEVER rescale using CSS viewport dimensions or DPI. Do not reuse coordinates from another image.{frames} {}",
-        message["toolCallId"], details["snapshotId"], json!(images), details["coordinateSpace"].as_str().unwrap_or_default())
+    let call_id = message.get("toolCallId").and_then(Value::as_str).unwrap_or_default();
+    let mut header = format!("Screenshots (call={call_id}");
+    if let Some(snap) = details.get("snapshotId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        header.push_str(&format!(", snapshot={snap}"));
+    }
+    if let Some(space) = details.get("coordinateSpace").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        header.push_str(&format!(", {space}"));
+    }
+    header.push(')');
+    if images.is_empty() {
+        format!("{header}. Direct image pixels; NEVER rescale.")
+    } else {
+        format!("{header}: {}. Direct image pixels; NEVER rescale.", Value::Array(images))
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Embed { Omit, Image }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Embed {
+    /// Batch-evicted older frame-stream screenshot.
+    Omit,
+    /// Unchanged/duplicate frame reusing an already-embedded earlier image (no prefix mutation).
+    UnchangedRef,
+    /// Actively embedded image.
+    Image,
+}
 
 fn detail_images(message: &Value) -> &[Value] {
     message.pointer("/details/images").and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
-/// Each (tool, frameStream) keeps this many distinct latest full screenshots in context.
+/// Minimum distinct latest full screenshots preserved per (tool, frameStream) after a batch eviction.
 pub(super) const KEEP_FRAMES: usize = 2;
+/// Batch eviction quantum: distinct frames accumulate up to `MAX_ACTIVE_FRAMES` (6) with zero
+/// historical prefix mutation, then evict in batches of 4 to protect LLM Prompt KV Cache.
+pub(super) const FRAME_EVICT_STEP: usize = 4;
+pub(super) const MAX_ACTIVE_FRAMES: usize = KEEP_FRAMES + FRAME_EVICT_STEP;
+
+pub(super) fn frame_evict_count(distinct_count: usize) -> usize {
+    if distinct_count <= MAX_ACTIVE_FRAMES {
+        0
+    } else {
+        ((distinct_count - KEEP_FRAMES - 1) / FRAME_EVICT_STEP) * FRAME_EVICT_STEP
+    }
+}
 
 /// Chrome/webview/剑来截图的 (toolName, frameStream)：流按工具隔离，缺少流标记或带 frame 的只读中间图不参与。
 pub(super) fn frame_of<'a>(message: &'a Value, image: &'a Value) -> Option<(&'a str, &'a str)> {
@@ -171,20 +206,98 @@ pub(super) fn frame_of<'a>(message: &'a Value, image: &'a Value) -> Option<(&'a 
     Some((tool, image["frameStream"].as_str()?))
 }
 
-/// 每条流只保留最新 KEEP_FRAMES 张不同内容的完整图（unchanged 复用同一文件，按路径去重）。
-/// 未分组图片（含普通工具图片、局部截图）始终留在原位。
-fn tool_image_embeds(messages: &[Value]) -> Vec<Vec<Embed>> {
-    let mut kept: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+/// 分桶批淘汰 + 前向 `unchanged` 去重：
+/// - `unchanged=true` 或复用上一张活跃图路径时，保留历史旧图不动、新消息不重复嵌图（`UnchangedRef`），零前缀改写；
+/// - 不同内容帧先累积到 `MAX_ACTIVE_FRAMES`（6 张）不改动前缀，超限时按 `FRAME_EVICT_STEP`（4 张）整批淘汰旧图；
+/// - 未分组图片（普通工具图片、局部截图、只读滚屏中间帧）始终留在原位。
+pub(super) fn tool_image_embeds(messages: &[Value]) -> Vec<Vec<Embed>> {
+    struct StreamEntry<'a> {
+        mi: usize,
+        ii: usize,
+        path: &'a str,
+    }
+    let mut streams: HashMap<(&str, &str), Vec<StreamEntry<'_>>> = HashMap::new();
     let mut embeds: Vec<Vec<Embed>> = messages.iter().map(|m| vec![Embed::Image; detail_images(m).len()]).collect();
-    for (mi, message) in messages.iter().enumerate().rev() {
-        for (ii, image) in detail_images(message).iter().enumerate().rev() {
+    for (mi, message) in messages.iter().enumerate() {
+        for (ii, image) in detail_images(message).iter().enumerate() {
             let Some(frame) = frame_of(message, image) else { continue };
-            let paths = kept.entry(frame).or_default();
             let path = image["path"].as_str().unwrap_or_default();
-            if paths.contains(&path) || paths.len() >= KEEP_FRAMES { embeds[mi][ii] = Embed::Omit; } else { paths.push(path); }
+            let marked_unchanged = image["unchanged"] == true;
+            let entries = streams.entry(frame).or_default();
+            let repeats_prior = !entries.is_empty()
+                && (marked_unchanged || entries.last().is_some_and(|last| !path.is_empty() && last.path == path));
+            if repeats_prior {
+                embeds[mi][ii] = Embed::UnchangedRef;
+            } else {
+                entries.push(StreamEntry { mi, ii, path });
+            }
+        }
+    }
+    for entries in streams.values() {
+        let evict = frame_evict_count(entries.len());
+        for entry in &entries[..evict] {
+            embeds[entry.mi][entry.ii] = Embed::Omit;
         }
     }
     embeds
+}
+
+/// Bounded in-memory LRU base64 cache for tool screenshot files, keyed by `(path, len, mtime_ns)`.
+struct CachedImageB64 {
+    mime: &'static str,
+    b64: Arc<String>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct ImageB64Cache {
+    entries: std::collections::VecDeque<((std::path::PathBuf, u64, u128), CachedImageB64)>,
+    total_bytes: usize,
+}
+
+const IMAGE_B64_CACHE_MAX_ENTRIES: usize = 32;
+const IMAGE_B64_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_image_base64_cached(path: &str) -> Option<(&'static str, Arc<String>)> {
+    static CACHE: OnceLock<Mutex<ImageB64Cache>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (std::path::PathBuf::from(path), meta.len(), mtime_ns);
+    {
+        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == key) {
+            let (k, item) = cache.entries.remove(pos).unwrap();
+            let out = (item.mime, item.b64.clone());
+            cache.entries.push_back((k, item));
+            return Some(out);
+        }
+    }
+    let data = std::fs::read(path).ok()?;
+    let mime = crate::lyra::prompt::image_media_type(path).unwrap_or("image/png");
+    let b64 = Arc::new(base64::engine::general_purpose::STANDARD.encode(data));
+    let bytes = b64.len();
+    if bytes <= IMAGE_B64_CACHE_MAX_BYTES / 2 {
+        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == key) {
+            if let Some((_, old)) = cache.entries.remove(pos) {
+                cache.total_bytes = cache.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        while cache.entries.len() >= IMAGE_B64_CACHE_MAX_ENTRIES
+            || cache.total_bytes + bytes > IMAGE_B64_CACHE_MAX_BYTES
+        {
+            let Some((_, evicted)) = cache.entries.pop_front() else { break };
+            cache.total_bytes = cache.total_bytes.saturating_sub(evicted.bytes);
+        }
+        cache.total_bytes += bytes;
+        cache.entries.push_back((key, CachedImageB64 { mime, b64: b64.clone(), bytes }));
+    }
+    Some((mime, b64))
 }
 
 /// 413 兜底时保留的带未分组图片的工具结果条数。
@@ -232,7 +345,7 @@ pub(crate) fn drop_old_tool_images(messages: &[Value]) -> Option<Vec<Value>> {
     Some(out)
 }
 
-/// 工具结果文本与要内嵌的图片；超出保留数量的旧截图换成路径说明，需要时由模型再读。
+/// 工具结果文本与要内嵌的图片；分桶淘汰的旧图与未变化复用帧按紧凑单行标注。
 fn tool_result_parts(message: &Value, model: &ResolvedModel, embeds: &[Embed]) -> (String, Vec<Value>) {
     let mut text = tool_result_text(message);
     if !model.supports_images && (message["content"].as_array().is_some_and(|parts|
@@ -241,14 +354,64 @@ fn tool_result_parts(message: &Value, model: &ResolvedModel, embeds: &[Embed]) -
         || message.pointer("/details/imagePath").is_some_and(Value::is_string)) {
         text.push_str("\n\n[历史图片已省略：当前模型不支持图片输入]");
     }
-    let omitted: Vec<String> = detail_images(message).iter().zip(embeds)
-        .filter(|(_, e)| **e == Embed::Omit)
-        .filter_map(|(image, _)| image["path"].as_str().map(|path| format!("imageId={} path={path}", image["imageId"])))
-        .collect();
-    if model.supports_images && !omitted.is_empty() {
-        text.push_str(&format!("\n\n[Earlier screenshot omitted from context: only the latest {KEEP_FRAMES} distinct full screenshots per tool and frame stream are retained: {}. Its imageId is stale, act only on the latest screenshot.]", omitted.join("; ")));
+    if model.supports_images {
+        let omitted: Vec<String> = detail_images(message).iter().zip(embeds)
+            .filter(|(_, e)| **e == Embed::Omit)
+            .filter_map(|(image, _)| image["path"].as_str().map(|path| {
+                match image.get("imageId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(id) => format!("imageId={id} path={path}"),
+                    None => format!("path={path}"),
+                }
+            }))
+            .collect();
+        if !omitted.is_empty() {
+            text.push_str(&format!("\n\n[Earlier screenshot omitted: {}; stale, act only on the latest screenshot.]", omitted.join("; ")));
+        }
+        let unchanged: Vec<String> = detail_images(message).iter().zip(embeds)
+            .filter(|(_, e)| **e == Embed::UnchangedRef)
+            .map(|(image, _)| {
+                match image.get("imageId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(id) => format!("imageId={id}"),
+                    None => "same frame".into(),
+                }
+            })
+            .collect();
+        if !unchanged.is_empty() {
+            text.push_str(&format!("\n\n[Screenshot unchanged, same pixels as previous image ({}); act with latest snapshotId.]", unchanged.join(", ")));
+        }
     }
     (text, tool_result_images(message, model, embeds))
+}
+
+fn format_image_caption(metadata: Option<&Value>, snapshot: Option<&str>, path: &str) -> String {
+    let mut parts = Vec::new();
+    let frame = metadata.and_then(|m| m.get("frame")).filter(|v| !v.is_null());
+    if let Some(frame) = frame {
+        parts.push(format!("READ-ONLY scroll frame={frame}"));
+    } else if let Some(id) = metadata
+        .and_then(|m| m.get("imageId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("imageId={id}"));
+    } else {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        parts.push(format!("file={name}"));
+    }
+    if let Some(dims) = metadata.and_then(format_dims) {
+        parts.push(dims);
+    }
+    if let Some(snap) = snapshot.filter(|s| !s.is_empty()) {
+        parts.push(format!("snapshot={snap}"));
+    }
+    if let Some(mon) = metadata.and_then(|m| m.get("monitorId")).filter(|v| !v.is_null()) {
+        parts.push(format!("monitor={mon}"));
+    }
+    let suffix = if frame.is_some() { " (read-only, do not target)" } else { "" };
+    format!("{}{suffix}", parts.join(" "))
 }
 
 fn tool_result_images(message: &Value, model: &ResolvedModel, embeds: &[Embed]) -> Vec<Value> {
@@ -263,30 +426,23 @@ fn tool_result_images(message: &Value, model: &ResolvedModel, embeds: &[Embed]) 
         .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
         .cloned()
         .collect();
-    let snapshot = &message["details"]["snapshotId"];
+    let snapshot = message.pointer("/details/snapshotId").and_then(Value::as_str);
     let file = |path: &str, caption: String| -> Option<Value> {
-        let data = std::fs::read(path).ok()?;
+        let (mime, b64) = read_image_base64_cached(path)?;
         Some(json!({
             "type": "image",
-            "mimeType": crate::lyra::prompt::image_media_type(path).unwrap_or("image/png"),
-            "data": base64::engine::general_purpose::STANDARD.encode(data),
+            "mimeType": mime,
+            "data": b64.as_str(),
             "caption": caption,
         }))
     };
     let plans = embeds.iter().copied().chain(std::iter::repeat(Embed::Image));
     for (metadata, embed) in detail_images(message).iter().zip(plans) {
-        let Some(path) = metadata["path"].as_str().filter(|_| embed != Embed::Omit) else { continue };
-        let monitor = metadata.get("monitorId").filter(|id| !id.is_null()).map(|id| format!("; monitorId={id}")).unwrap_or_default();
-        images.extend(file(path, if let Some(frame) = metadata.get("frame") {
-            format!("This image: READ-ONLY intermediate scroll frame={frame}, {}×{} image pixels; snapshotId={snapshot}{monitor}. For reading only; do not use its imageId or coordinates for actions.",
-                metadata["pixelWidth"], metadata["pixelHeight"])
-        } else {
-            format!("This image: imageId={}, {}×{} image pixels; snapshotId={snapshot}{monitor}. Use these image pixels directly with imageId, without CSS/DPI conversion.",
-                metadata["imageId"], metadata["pixelWidth"], metadata["pixelHeight"])
-        }));
+        let Some(path) = metadata["path"].as_str().filter(|_| embed == Embed::Image) else { continue };
+        images.extend(file(path, format_image_caption(Some(metadata), snapshot, path)));
     }
     if let Some(path) = message.pointer("/details/imagePath").and_then(Value::as_str) {
-        images.extend(file(path, format!("This image: imageId=null, null×null image pixels; snapshotId={snapshot}. Use these image pixels directly with imageId, without CSS/DPI conversion.")));
+        images.extend(file(path, format_image_caption(None, snapshot, path)));
     }
     images
 }
@@ -411,16 +567,35 @@ fn completions_messages(
                     "content": text,
                 }));
                 if !images.is_empty() {
-                    let mut parts = vec![json!({ "type": "text", "text": screenshot_caption(message, &embeds[index]) })];
-                    parts.extend(images.into_iter().flat_map(|image| [
-                        json!({"type":"text","text":image["caption"].as_str().unwrap_or("Embedded image; use only explicitly bound screenshot metadata.")}),
-                        json!({
+                    let header = screenshot_caption(message, &embeds[index]);
+                    let mut parts = Vec::with_capacity(images.len() * 2 + 1);
+                    if images.len() == 1 {
+                        let image = &images[0];
+                        let caption = match image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            Some(c) => format!("{header}\n{c}"),
+                            None => header,
+                        };
+                        parts.push(json!({ "type": "text", "text": caption }));
+                        parts.push(json!({
                             "type": "image_url",
                             "image_url": { "url": format!("data:{};base64,{}",
                                 image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
                                 image.get("data").and_then(Value::as_str).unwrap_or_default()) }
-                        })
-                    ]));
+                        }));
+                    } else {
+                        parts.push(json!({ "type": "text", "text": header }));
+                        for image in images {
+                            if let Some(c) = image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                parts.push(json!({ "type": "text", "text": c }));
+                            }
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:{};base64,{}",
+                                    image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+                                    image.get("data").and_then(Value::as_str).unwrap_or_default()) }
+                            }));
+                        }
+                    }
                     screenshots.push(json!({ "role": "user", "content": parts }));
                 }
             }
@@ -764,16 +939,35 @@ fn responses_input(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
                     "output": text,
                 }));
                 if !images.is_empty() {
-                    let mut content = vec![json!({ "type": "input_text", "text": screenshot_caption(message, &embeds[index]) })];
-                    content.extend(images.into_iter().flat_map(|image| [
-                        json!({"type":"input_text","text":image["caption"].as_str().unwrap_or("Embedded image; use only explicitly bound screenshot metadata.")}),
-                        json!({
+                    let header = screenshot_caption(message, &embeds[index]);
+                    let mut content = Vec::with_capacity(images.len() * 2 + 1);
+                    if images.len() == 1 {
+                        let image = &images[0];
+                        let caption = match image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            Some(c) => format!("{header}\n{c}"),
+                            None => header,
+                        };
+                        content.push(json!({ "type": "input_text", "text": caption }));
+                        content.push(json!({
                             "type": "input_image",
                             "image_url": format!("data:{};base64,{}",
                                 image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
                                 image.get("data").and_then(Value::as_str).unwrap_or_default())
-                        })
-                    ]));
+                        }));
+                    } else {
+                        content.push(json!({ "type": "input_text", "text": header }));
+                        for image in images {
+                            if let Some(c) = image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                content.push(json!({ "type": "input_text", "text": c }));
+                            }
+                            content.push(json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{};base64,{}",
+                                    image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+                                    image.get("data").and_then(Value::as_str).unwrap_or_default())
+                            }));
+                        }
+                    }
                     out.push(json!({ "type": "message", "role": "user", "content": content }));
                 }
             }
@@ -2384,18 +2578,38 @@ fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
                     _ => out.push(json!({ "role": "user", "content": [block] })),
                 }
                 if !images.is_empty() {
-                    screenshots.push(json!({ "type": "text", "text": screenshot_caption(message, &embeds[index]) }));
-                    screenshots.extend(images.into_iter().flat_map(|image| [
-                        json!({"type":"text","text":image["caption"].as_str().unwrap_or("Embedded image; use only explicitly bound screenshot metadata.")}),
-                        json!({
+                    let header = screenshot_caption(message, &embeds[index]);
+                    if images.len() == 1 {
+                        let image = &images[0];
+                        let caption = match image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            Some(c) => format!("{header}\n{c}"),
+                            None => header,
+                        };
+                        screenshots.push(json!({ "type": "text", "text": caption }));
+                        screenshots.push(json!({
                             "type": "image",
                             "source": {
                                 "type": "base64",
                                 "media_type": image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
                                 "data": image.get("data").and_then(Value::as_str).unwrap_or_default(),
                             }
-                        })
-                    ]));
+                        }));
+                    } else {
+                        screenshots.push(json!({ "type": "text", "text": header }));
+                        for image in images {
+                            if let Some(c) = image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                screenshots.push(json!({ "type": "text", "text": c }));
+                            }
+                            screenshots.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+                                    "data": image.get("data").and_then(Value::as_str).unwrap_or_default(),
+                                }
+                            }));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -3081,9 +3295,17 @@ mod tests {
 
     #[test]
     fn chrome_split_tools_share_image_history_with_legacy_calls() {
-        let messages: Vec<_> = ["chrome", "chrome_inspect", "chrome_act", "chrome_screenshot"].into_iter().enumerate().map(|(i,name)|
+        let names = ["chrome", "chrome_inspect", "chrome_act", "chrome_screenshot", "browser_view", "browser_act", "browser_tabs"];
+        let messages: Vec<_> = names.into_iter().enumerate().map(|(i,name)|
             json!({"role":"toolResult","toolName":name,"content":[],"details":{"images":[{"frameStream":"C1:viewport","path":format!("{i}.png")} ]}})).collect();
-        assert_eq!(tool_image_embeds(&messages),vec![vec![Embed::Omit],vec![Embed::Omit],vec![Embed::Image],vec![Embed::Image]]);
+        // 7 distinct frames cross MAX_ACTIVE_FRAMES (6) -> batch-evict first 4, keep last 3.
+        assert_eq!(
+            tool_image_embeds(&messages),
+            vec![
+                vec![Embed::Omit], vec![Embed::Omit], vec![Embed::Omit], vec![Embed::Omit],
+                vec![Embed::Image], vec![Embed::Image], vec![Embed::Image],
+            ]
+        );
         for message in &messages { assert_eq!(frame_of(message,&message["details"]["images"][0]),Some(("chrome","C1:viewport"))); }
     }
 
@@ -3091,56 +3313,120 @@ mod tests {
     fn jianlai_split_tools_share_per_monitor_history_and_keep_read_only_frames_out() {
         let message = |name: &str, path: &str, stream: &str| json!({"role":"toolResult","toolName":name,"content":[],
             "details":{"images":[{"frameStream":stream,"path":path}]}});
-        let messages = vec![message("jianlai","old","monitor-1"), message("jianlai_view","other","monitor-2"),
-            message("jianlai_windows","middle","monitor-1"),message("jianlai_act","latest","monitor-1"),
-            message("chrome_inspect","chrome","monitor-1")];
-        assert_eq!(tool_image_embeds(&messages),vec![vec![Embed::Omit],vec![Embed::Image],vec![Embed::Image],vec![Embed::Image],vec![Embed::Image]]);
-        assert_eq!(frame_of(&messages[3],&messages[3]["details"]["images"][0]),Some(("jianlai","monitor-1")));
-        assert!(frame_of(&messages[3],&json!({"frame":0,"frameStream":"monitor-1","path":"intermediate"})).is_none());
-        assert!(frame_of(&messages[3],&json!({"path":"crop"})).is_none());
+        let mut messages = vec![
+            message("jianlai","0","monitor-1"),
+            message("jianlai_view","other","monitor-2"),
+            message("jianlai_windows","1","monitor-1"),
+            message("jianlai_act","2","monitor-1"),
+            message("jianlai_act","3","monitor-1"),
+            message("jianlai_act","4","monitor-1"),
+            message("jianlai_act","5","monitor-1"),
+            message("jianlai_act","6","monitor-1"),
+            message("chrome_inspect","chrome","monitor-1"),
+        ];
+        // monitor-1 has 7 distinct frames -> first 4 evicted (indices 0,2,3,4), last 3 kept (5,6,7);
+        // monitor-2 (index 1) and chrome (index 8) are independent streams.
+        assert_eq!(
+            tool_image_embeds(&messages),
+            vec![
+                vec![Embed::Omit], vec![Embed::Image], vec![Embed::Omit], vec![Embed::Omit],
+                vec![Embed::Omit], vec![Embed::Image], vec![Embed::Image], vec![Embed::Image],
+                vec![Embed::Image],
+            ]
+        );
+        assert_eq!(frame_of(&messages[7],&messages[7]["details"]["images"][0]),Some(("jianlai","monitor-1")));
+        assert!(frame_of(&messages[7],&json!({"frame":0,"frameStream":"monitor-1","path":"intermediate"})).is_none());
+        assert!(frame_of(&messages[7],&json!({"path":"crop"})).is_none());
+        assert!(drop_old_tool_images(&messages).is_none());
+        messages.truncate(5);
         assert!(drop_old_tool_images(&messages).is_none());
     }
 
     #[test]
-    fn screenshot_streams_keep_the_latest_two_distinct_images() {
+    fn screenshot_streams_bucket_evict_and_preserve_kv_prefix_across_six_steps_and_unchanged() {
         use Embed::*;
         let dir = tempfile::tempdir().unwrap();
-        let paths: Vec<_> = (0..6).map(|i| {
+        let paths: Vec<_> = (0..11).map(|i| {
             let path = dir.path().join(format!("{i}.png"));
-            xcap::image::RgbaImage::from_pixel(2,1,xcap::image::Rgba([i*40,0,0,255])).save(&path).unwrap();
+            xcap::image::RgbaImage::from_pixel(2,1,xcap::image::Rgba([(i * 23) as u8,0,0,255])).save(&path).unwrap();
             path
         }).collect();
         let message = |tool: &str, id: &str, images: Value| json!({"role":"toolResult","toolName":tool,"toolCallId":id,
-            "content":[],"details":{"snapshotId":id,"images":images}});
-        let image = |stream: &str, path: usize| json!({"imageId":stream,"frameStream":stream,"path":paths[path],"pixelWidth":2,"pixelHeight":1});
+            "content":[{"type":"text","text":"ok"}],"details":{"snapshotId":id,"images":images}});
+        let image = |stream: &str, path: usize| json!({"imageId":format!("{stream}-{path}"),"frameStream":stream,"path":paths[path],"pixelWidth":2,"pixelHeight":1});
         let model = test_model("openai-completions");
-        let history = [
-            message("jianlai","a",json!([image("monitor-1",0),image("monitor-2",1)])),
-            message("jianlai","b",json!([image("monitor-1",2)])),
-            message("jianlai","c",json!([image("monitor-1",3)])),
-            message("jianlai","d",json!([{"imageId":"monitor-1","frameStream":"monitor-1","unchanged":true,"path":paths[3]}])),
-            message("chrome","e",json!([image("monitor-1",4)])),
-            message("jianlai","f",json!([{"frame":0,"path":paths[5]},{"imageId":"zoom","path":paths[5]}])),
-        ];
-        let embeds = tool_image_embeds(&history);
-        assert_eq!(embeds, vec![vec![Omit,Image],vec![Image],vec![Omit],vec![Image],vec![Image],vec![Image,Image]],
-            "monitor-2 is independent, unchanged repeats are deduplicated, and tool streams do not mix");
-        let attached = |i: usize| tool_result_images(&history[i],&model,&embeds[i]).len();
-        assert_eq!((0..6).map(attached).sum::<usize>(), 6);
-        let (text, images) = tool_result_parts(&history[0],&model,&embeds[0]);
-        assert!(text.contains("Earlier screenshot omitted") && text.contains("0.png") && images.len() == 1);
-        assert!(screenshot_caption(&history[0],&embeds[0]).contains("latest 2 distinct full screenshots"));
-        assert!(!screenshot_caption(&message("jianlai","x",json!([{"imageId":"zoom","path":paths[0]}])),&[]).contains("frameStream"));
-        assert!(drop_old_tool_images(&history[..5]).is_none(), "frame streams do not consume the loose-image budget");
-        for output in [json!(completions_messages("",&history,&model)),json!(responses_input(&history,&model)),json!(anthropic_messages(&history,&model))] {
-            let text = output.to_string();
-            for kept in [2,3,4] {
-                let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&paths[kept]).unwrap());
-                assert_eq!(text.matches(&data).count(), 1, "{kept}: {text}");
+
+        // Steps 1..=6 (plus an unchanged step after step 3) must keep 100% identical prefix bytes.
+        let mut history = Vec::new();
+        let mut prev_wire_completions: Option<Vec<Value>> = None;
+        let mut prev_wire_responses: Option<Vec<Value>> = None;
+        let mut prev_wire_anthropic: Option<Vec<Value>> = None;
+        for step in 0..6 {
+            history.push(json!({"role":"assistant","content":[{"type":"toolCall","id":format!("c{step}"),"name":"browser_act","arguments":{}}]}));
+            history.push(message("browser_act", &format!("c{step}"), json!([image("C1:viewport", step)])));
+            if step == 2 {
+                // Inject an unchanged frame reusing paths[2]: must NOT mutate step 2's historical message!
+                history.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c2u","name":"browser_act","arguments":{}}]}));
+                history.push(message("browser_act", "c2u", json!([{"imageId":"C1:viewport-2","frameStream":"C1:viewport","unchanged":true,"path":paths[2]}])));
             }
-            let dropped = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&paths[0]).unwrap());
-            assert!(!text.contains(&dropped));
+            let wc = completions_messages("sys", &history, &model);
+            let wr = responses_input(&history, &model);
+            let wa = anthropic_messages(&history, &model);
+            if let Some(prev) = &prev_wire_completions {
+                assert_eq!(&wc[..prev.len()], prev.as_slice(), "step {step} mutated completions KV prefix");
+            }
+            if let Some(prev) = &prev_wire_responses {
+                assert_eq!(&wr[..prev.len()], prev.as_slice(), "step {step} mutated responses KV prefix");
+            }
+            if let Some(prev) = &prev_wire_anthropic {
+                assert_eq!(&wa[..prev.len()], prev.as_slice(), "step {step} mutated anthropic KV prefix");
+            }
+            prev_wire_completions = Some(wc);
+            prev_wire_responses = Some(wr);
+            prev_wire_anthropic = Some(wa);
         }
+        // Verify unchanged frame was marked UnchangedRef without touching the earlier embedded frame.
+        let embeds6 = tool_image_embeds(&history);
+        let unchanged_idx = history.iter().position(|m| m["toolCallId"] == "c2u").unwrap();
+        let prior_idx = history.iter().position(|m| m["toolCallId"] == "c2").unwrap();
+        assert_eq!(embeds6[prior_idx], vec![Image]);
+        assert_eq!(embeds6[unchanged_idx], vec![UnchangedRef]);
+        let (unchanged_text, unchanged_imgs) = tool_result_parts(&history[unchanged_idx], &model, &embeds6[unchanged_idx]);
+        assert!(unchanged_imgs.is_empty(), "unchanged frame must not re-embed duplicate image");
+        assert!(unchanged_text.contains("Screenshot unchanged"));
+
+        // Step 7 triggers a single batch eviction of the first 4 distinct frames (0..4), keeping 4,5,6.
+        history.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c6","name":"browser_act","arguments":{}}]}));
+        history.push(message("browser_act", "c6", json!([image("C1:viewport", 6)])));
+        let embeds7 = tool_image_embeds(&history);
+        let c0 = history.iter().position(|m| m["toolCallId"] == "c0").unwrap();
+        let c4 = history.iter().position(|m| m["toolCallId"] == "c4").unwrap();
+        let c6 = history.iter().position(|m| m["toolCallId"] == "c6").unwrap();
+        assert_eq!(embeds7[c0], vec![Omit]);
+        assert_eq!(embeds7[c4], vec![Image]);
+        assert_eq!(embeds7[c6], vec![Image]);
+        let (omitted_text, omitted_imgs) = tool_result_parts(&history[c0], &model, &embeds7[c0]);
+        assert!(omitted_imgs.is_empty() && omitted_text.contains("Earlier screenshot omitted") && omitted_text.contains("0.png"));
+
+        // Steps 8, 9, 10 stay prefix-stable again (no eviction until step 11).
+        let base7 = completions_messages("sys", &history, &model);
+        for step in 7..10 {
+            history.push(json!({"role":"assistant","content":[{"type":"toolCall","id":format!("c{step}"),"name":"browser_act","arguments":{}}]}));
+            history.push(message("browser_act", &format!("c{step}"), json!([image("C1:viewport", step)])));
+            let next = completions_messages("sys", &history, &model);
+            assert_eq!(&next[..base7.len()], base7.as_slice(), "step {step} should not evict before next bucket boundary");
+        }
+
+        // Caption formatting must never emit `snapshotId=null` or `imageId=null, null×null`.
+        let bare = json!({"role":"toolResult","toolCallId":"bare","content":[],"details":{"imagePath":paths[0]}});
+        let bare_caption = screenshot_caption(&bare, &[]);
+        let bare_imgs = tool_result_images(&bare, &model, &[]);
+        assert!(!bare_caption.contains("null") && !bare_imgs[0]["caption"].as_str().unwrap().contains("null"),
+            "caption={bare_caption}, img={:?}", bare_imgs[0]["caption"]);
+        // Base64 LRU cache returns identical base64 on repeat calls.
+        let first_read = read_image_base64_cached(paths[0].to_str().unwrap()).unwrap();
+        let second_read = read_image_base64_cached(paths[0].to_str().unwrap()).unwrap();
+        assert!(Arc::ptr_eq(&first_read.1, &second_read.1), "cached image must reuse Arc<String>");
     }
     #[test]
     fn grok_responses_output_is_capped_at_128000() {
