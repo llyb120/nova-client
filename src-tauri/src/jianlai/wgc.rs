@@ -32,14 +32,37 @@ pub(super) fn capture_window(hwnd_u32: u32) -> Result<RgbaImage, String> {
     if hwnd_u32 == 0 {
         return Err("无效窗口句柄".into());
     }
-    let supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
-    if !supported {
-        return Err("当前系统不支持 Windows Graphics Capture".into());
-    }
-    unsafe { capture_window_inner(hwnd_u32).map_err(|e| format!("WGC 窗口采集失败：{e}")) }
+    unsafe { capture_window_inner(hwnd_u32) }
 }
 
-unsafe fn capture_window_inner(hwnd_u32: u32) -> windows::core::Result<RgbaImage> {
+struct SessionGuard(Option<GraphicsCaptureSession>);
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            let _ = session.Close();
+        }
+    }
+}
+
+struct PoolGuard(Option<Direct3D11CaptureFramePool>);
+impl Drop for PoolGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.take() {
+            let _ = pool.Close();
+        }
+    }
+}
+
+struct FrameGuard(Option<windows::Graphics::Capture::Direct3D11CaptureFrame>);
+impl Drop for FrameGuard {
+    fn drop(&mut self) {
+        if let Some(frame) = self.0.take() {
+            let _ = frame.Close();
+        }
+    }
+}
+
+unsafe fn capture_window_inner(hwnd_u32: u32) -> Result<RgbaImage, String> {
     let ro_init = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
     struct RoGuard(bool);
     impl Drop for RoGuard {
@@ -51,6 +74,15 @@ unsafe fn capture_window_inner(hwnd_u32: u32) -> windows::core::Result<RgbaImage
     }
     let _ro = RoGuard(ro_init);
 
+    // Must be checked AFTER `RoInitialize` so Tokio `spawn_blocking` threads do not hit `CO_E_NOTINITIALIZED`.
+    if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+        return Err("当前系统不支持 Windows Graphics Capture".into());
+    }
+
+    capture_window_winrt(hwnd_u32).map_err(|e| format!("WGC 窗口采集失败：{e}"))
+}
+
+unsafe fn capture_window_winrt(hwnd_u32: u32) -> windows::core::Result<RgbaImage> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let item: GraphicsCaptureItem = interop.CreateForWindow(HWND(hwnd_u32 as usize as _))?;
     let size = item.Size()?;
@@ -76,32 +108,31 @@ unsafe fn capture_window_inner(hwnd_u32: u32) -> windows::core::Result<RgbaImage
     let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)?;
     let d3d_device: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice = inspectable.cast()?;
 
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+    let pool = PoolGuard(Some(Direct3D11CaptureFramePool::CreateFreeThreaded(
         &d3d_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
         1,
         size,
-    )?;
-    let session = pool.CreateCaptureSession(&item)?;
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    let _ = session.SetIsBorderRequired(false);
-    session.StartCapture()?;
+    )?));
+    let session = SessionGuard(Some(pool.0.as_ref().unwrap().CreateCaptureSession(&item)?));
+    let _ = session.0.as_ref().unwrap().SetIsCursorCaptureEnabled(false);
+    let _ = session.0.as_ref().unwrap().SetIsBorderRequired(false);
+    session.0.as_ref().unwrap().StartCapture()?;
 
     let deadline = Instant::now() + WGC_FRAME_TIMEOUT;
-    let frame = loop {
-        if let Ok(frame) = pool.TryGetNextFrame() {
+    let frame = FrameGuard(Some(loop {
+        if let Ok(frame) = pool.0.as_ref().unwrap().TryGetNextFrame() {
             break frame;
         }
         if Instant::now() >= deadline {
-            let _ = session.Close();
-            let _ = pool.Close();
             return Err(windows::core::Error::from_hresult(windows::core::HRESULT(-2147023436i32)));
         }
         std::thread::sleep(Duration::from_millis(6));
-    };
+    }));
 
-    let content_size = frame.ContentSize()?;
-    let surface = frame.Surface()?;
+    let frame_ref = frame.0.as_ref().unwrap();
+    let content_size = frame_ref.ContentSize()?;
+    let surface = frame_ref.Surface()?;
     let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
     let texture: ID3D11Texture2D = access.GetInterface()?;
 
@@ -133,9 +164,10 @@ unsafe fn capture_window_inner(hwnd_u32: u32) -> windows::core::Result<RgbaImage
     }
     context.Unmap(&staging, 0);
 
-    let _ = frame.Close();
-    let _ = session.Close();
-    let _ = pool.Close();
+    // Explicitly drop guards before pixel swizzle so capture session/border closes ASAP.
+    drop(frame);
+    drop(session);
+    drop(pool);
 
     for px in pixels.chunks_exact_mut(4) {
         px.swap(0, 2);
