@@ -1,4 +1,4 @@
-// Nova Browser Page Runtime v7 (CDP Isolated World "nova", zero page globals).
+// Nova Browser Page Runtime (CDP Isolated World "nova", zero page globals).
 // Provides:
 //   - Sleek Obsidian Cyber-Blade virtual mouse cursor (appears as soon as a session begins
 //     operating, stays continuously visible across clicks/waits/screenshots/navigations with zero blink,
@@ -6,11 +6,15 @@
 //   - Human minimum-jerk cubic Bezier kinematics (zero trail lines, dynamic optical tilt)
 //   - Occlusion- & clip-aware single-pass viewport DOM indexer with clickable SVG/icon detection,
 //     sr-only label-wrapped checkables, <select> options, and nested-control avoidance
-//   - Framework-agnostic floating overlay/popover detector (ignoring persistent corner widgets/docks)
+//   - Framework-agnostic floating overlay/popover/tooltip detector (ignoring persistent corner widgets/docks)
 //     + safe blank outsidePoint finder (works in top frame AND nested iframes)
-//   - SPA primary scroll-container detector + guaranteed-effective scroll helper (top frame & iframes)
+//   - SPA primary scroll-container & coordinate-aware scroller detector + virtual grid & list collector
+//   - Rich-editor protection (ProseMirror/Slate/Lexical/Monaco/CodeMirror), HTML5 DataTransfer drag,
+//     read-only authGate/PDF/loadingHint detection, and inline wait_until/expect checks
 (() => {
-  if (globalThis.__novaBrowser?.v === 8) return;
+  const RUNTIME_HASH = '__NOVA_RUNTIME_HASH__';
+  if (globalThis.__novaBrowser?.h === RUNTIME_HASH) return;
+  try { globalThis.__novaBrowser?.cursor?.dismiss?.(true); } catch {}
 
   const IGNORE = '[data-nova-ignore]';
   const isTop = window.top === window;
@@ -234,10 +238,13 @@
     }
 
     const fitts = 65 + 42 * Math.log2(1 + dist / 28) + (Math.random() * 14 - 7);
-    const fastBatch = durationHintMs > 0 && durationHintMs <= 100;
-    const dur = fastBatch
-      ? clamp(Math.round(fitts * 0.68), 45, 125)
-      : clamp(Math.round(fitts), 65, 195);
+    const crispStep = durationHintMs > 0 && durationHintMs <= 60;
+    const fastBatch = durationHintMs > 60 && durationHintMs <= 100;
+    const dur = crispStep
+      ? clamp(Math.round(durationHintMs), 18, 60)
+      : (fastBatch
+        ? clamp(Math.round(fitts * 0.68), 45, 115)
+        : clamp(Math.round(fitts), 65, 195));
 
     const ux = dx / dist, uy = dy / dist;
     const nx = -uy, ny = ux;
@@ -356,10 +363,18 @@
     return el && !isIgnored(el) ? el : null;
   }
 
+  const RICH_EDITOR_SELECTOR = '.ProseMirror,[data-slate-editor="true"],[data-lexical-editor="true"],.ql-editor,.cm-content,.monaco-editor,[data-testid="slate-editor"]';
+
+  function isRichEditor(el) {
+    if (!el || el.nodeType !== 1) return false;
+    return Boolean(el.matches?.(RICH_EDITOR_SELECTOR) || el.closest?.(RICH_EDITOR_SELECTOR));
+  }
+
   function isEditable(el) {
     if (!el || el.nodeType !== 1) return false;
     if (el.disabled || el.readOnly) return false;
     if (el.isContentEditable) return true;
+    if (isRichEditor(el)) return true;
     const tag = el.tagName;
     if (tag === 'TEXTAREA') return true;
     if (tag === 'INPUT') {
@@ -368,6 +383,19 @@
     }
     const role = el.getAttribute('role');
     return role === 'textbox' || role === 'searchbox' || role === 'combobox';
+  }
+
+  const PICKER_HINT_RE = /\b(date|time|calendar|picker|select|dropdown|cascader|month|year|range)\b|日期|时间|选择|下拉|月份|年份/i;
+
+  function isNonStandardPicker(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const hasPopup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+    if (['listbox', 'dialog', 'menu', 'tree', 'grid'].includes(hasPopup)) return true;
+    if (el.tagName === 'INPUT' && el.readOnly && !el.disabled) {
+      const hint = `${el.getAttribute('placeholder') || ''} ${el.getAttribute('aria-label') || ''} ${typeof el.className === 'string' ? el.className : ''}`;
+      if (PICKER_HINT_RE.test(hint) || el.closest?.('[class*="picker"],[class*="select"],[class*="date"]')) return true;
+    }
+    return false;
   }
 
   const GENERIC_ICON_RE = /^(close|x|×|✕|✖|clear|remove|delete|del|cancel|icon|more|info|help|arrow|down|up|chevron|dropdown|toggle|edit|search|reset|sort|关闭|删除|移除|清除|清空|取消|更多|详情|帮助|展开|收起|排序|搜索|编辑|重置)?$/i;
@@ -480,12 +508,13 @@
   ].join(',');
 
   const SEMANTIC = [
-    INTERACTIVE_ANCESTOR, 'canvas', 'iframe', '[tabindex]:not([tabindex="-1"])',
+    INTERACTIVE_ANCESTOR, RICH_EDITOR_SELECTOR, 'canvas', 'iframe', '[tabindex]:not([tabindex="-1"])',
   ].join(',');
 
   const OVERLAY_SELECTOR = [
     '[role=dialog]', '[role=alertdialog]', '[role=listbox]', '[role=menu]', '[role=tree]',
-    'dialog[open]', '[aria-modal=true]',
+    '[role=tooltip]', '[data-state=open]', '.ant-popover:not(.ant-popover-hidden)',
+    '.el-popper[aria-hidden=false]', 'dialog[open]', '[aria-modal=true]',
   ].join(',');
 
   const CONFIRM_RE = /\b(confirm|apply|ok|okay|save|done|submit)\b|确定|确认|应用|保存|完成|提交/i;
@@ -512,6 +541,7 @@
     const filter = makeElementFilter(null);
     const deadline = performance.now() + 15;
     let customCount = 0;
+    let opaqueCount = 0;
     for (let i = 0; i < out.length && out.length < 128; i++) {
       const walker = document.createTreeWalker(out[i], NodeFilter.SHOW_ELEMENT, filter);
       let n, budget = 0;
@@ -521,10 +551,19 @@
           out.push(n.shadowRoot);
         } else if (n.tagName?.includes('-') && !n.shadowRoot) {
           customCount++;
+        } else if (!n.shadowRoot && n.childElementCount === 0 && /^(DIV|SECTION|ARTICLE|MAIN|ASIDE)$/.test(n.tagName)) {
+          // Standard HTML elements can host Closed Shadow DOM (empty light children yet non-trivial box).
+          if (!(n.textContent || '').trim()) {
+            const r = n.getBoundingClientRect?.();
+            if (r && r.width >= 160 && r.height >= 64) opaqueCount++;
+          }
         }
       }
     }
-    if (metaOut) metaOut.hasCustomElements = customCount > 0;
+    if (metaOut) {
+      metaOut.hasCustomElements = customCount > 0;
+      metaOut.hasOpaqueContainers = opaqueCount > 0;
+    }
     return out;
   }
 
@@ -733,9 +772,11 @@
         return hit && containsDeep(el, hit);
       });
       if (!onTop) return;
-      if (!el.querySelector('input,button,select,textarea,a[href],[role=option],[role=checkbox],[role=radio],[role=menuitem],[role=button],[tabindex]')) {
+      const isTooltip = roleLow === 'tooltip';
+      if (!isTooltip && !el.querySelector('input,button,select,textarea,a[href],[role=option],[role=checkbox],[role=radio],[role=menuitem],[role=button],[tabindex]')) {
         return;
       }
+      if (isTooltip && !(el.innerText || el.textContent || '').trim()) return;
       candidates.push({ el, rect: [Math.round(l), Math.round(t), Math.round(w), Math.round(h)], z: zNum, semantic, area: w * h });
     };
 
@@ -758,7 +799,7 @@
     const roleAttr = (top.el.getAttribute('role') || '').toLowerCase();
     const kind = (roleAttr === 'dialog' || roleAttr === 'alertdialog' || top.el.tagName === 'DIALOG' || top.el.getAttribute('aria-modal') === 'true')
       ? 'dialog'
-      : (roleAttr === 'menu' || roleAttr === 'listbox' ? 'menu' : 'popover');
+      : (roleAttr === 'menu' || roleAttr === 'listbox' ? 'menu' : (roleAttr === 'tooltip' ? 'tooltip' : 'popover'));
 
     let hasConfirm = false;
     for (const btn of top.el.querySelectorAll('button,[role=button],input[type=submit],input[type=button]')) {
@@ -865,8 +906,26 @@
     return { open: true, kind: ov.kind, rect: ov.rect, hasConfirm: ov.hasConfirm, outsidePoint: ov.outsidePoint };
   }
 
-  // -------------------- SPA Primary Scroll Container Detection --------------------
+  // -------------------- SPA Primary & Coordinate-Aware Scroll Container Detection --------------------
   let primaryScrollerRef = null;
+  let lastScrollTargetRef = null;
+
+  function isScrollableOnAxis(el, axis = 'y') {
+    if (!el || el.nodeType !== 1 || el === document.documentElement || el === document.body) return false;
+    const st = getComputedStyle(el);
+    if (axis === 'x') {
+      return el.scrollWidth > el.clientWidth + 4 && /auto|scroll|overlay/.test(st.overflowX);
+    }
+    return el.scrollHeight > el.clientHeight + 4 && /auto|scroll|overlay/.test(st.overflowY);
+  }
+
+  function findScrollableAt(x, y, axis = 'y') {
+    let el = hitDeep(x, y);
+    for (; el && el !== document.documentElement && el !== document.body; el = parentOf(el)) {
+      if (isScrollableOnAxis(el, axis)) return el;
+    }
+    return null;
+  }
 
   function findPrimaryScroller(scrollables, vw, vh) {
     const se = document.scrollingElement || document.documentElement;
@@ -887,9 +946,37 @@
     return { el: se, rect: [0, 0, vw, vh], isDocument: true };
   }
 
-  function scrollTarget(id) {
+  function scrollTarget(id, atX = null, atY = null, axis = 'y') {
     const vw = innerWidth || 1, vh = innerHeight || 1;
-    let el = id !== undefined && id !== null ? nodes.get(Number(id))?.ref?.deref() : primaryScrollerRef?.deref();
+    let el = null;
+    if (id !== undefined && id !== null) {
+      el = nodes.get(Number(id))?.ref?.deref() || null;
+      if (el && el.isConnected && !isScrollableOnAxis(el, axis)) {
+        for (let p = parentOf(el); p && p !== document.documentElement && p !== document.body; p = parentOf(p)) {
+          if (isScrollableOnAxis(p, axis)) { el = p; break; }
+        }
+      }
+    } else if (Number.isFinite(atX) && Number.isFinite(atY)) {
+      el = findScrollableAt(atX, atY, axis);
+      lastScrollTargetRef = el ? new WeakRef(el) : null;
+      if (!el) {
+        const se = document.scrollingElement || document.documentElement;
+        return {
+          x: Math.round(atX), y: Math.round(atY),
+          top: Math.round(scrollY), left: Math.round(scrollX),
+          maxY: Math.max(0, Math.round((se?.scrollHeight || vh) - vh)),
+          maxX: Math.max(0, Math.round((se?.scrollWidth || vw) - vw)),
+        };
+      }
+      return {
+        x: Math.round(atX), y: Math.round(atY),
+        top: Math.round(el.scrollTop), left: Math.round(el.scrollLeft),
+        maxY: Math.max(0, Math.round(el.scrollHeight - el.clientHeight)),
+        maxX: Math.max(0, Math.round(el.scrollWidth - el.clientWidth)),
+      };
+    } else {
+      el = axis === 'x' ? null : (primaryScrollerRef?.deref() || null);
+    }
     if (!el || !el.isConnected) {
       const allRoots = collectRoots();
       const vis = createVisHelper(vw, vh);
@@ -903,15 +990,28 @@
           const vr = vis.visibleRect(n, 'viewport');
           if (!vr) continue;
           const st = vis.styleOf(n);
-          if (n.scrollHeight > n.clientHeight + 32 && /auto|scroll|overlay/.test(st.overflowY)) {
-            scrollables.push({ el: n, rect: vr });
-          }
+          const matchAxis = axis === 'x'
+            ? (n.scrollWidth > n.clientWidth + 32 && /auto|scroll|overlay/.test(st.overflowX))
+            : (n.scrollHeight > n.clientHeight + 32 && /auto|scroll|overlay/.test(st.overflowY));
+          if (matchAxis) scrollables.push({ el: n, rect: vr });
         }
       }
-      el = findPrimaryScroller(scrollables, vw, vh).el;
+      if (axis === 'x' && scrollables.length) {
+        scrollables.sort((a, b) => ((b.rect[2] - b.rect[0]) * (b.rect[3] - b.rect[1])) - ((a.rect[2] - a.rect[0]) * (a.rect[3] - a.rect[1])));
+        el = scrollables[0].el;
+      } else {
+        el = findPrimaryScroller(scrollables, vw, vh).el;
+      }
     }
+    lastScrollTargetRef = el ? new WeakRef(el) : null;
     if (!el || el === document.scrollingElement || el === document.documentElement || el === document.body) {
-      return { x: Math.round(vw * 0.5), y: Math.round(vh * 0.5), top: Math.round(scrollY), left: Math.round(scrollX), maxY: Math.max(0, Math.round((document.scrollingElement?.scrollHeight || vh) - vh)) };
+      const se = document.scrollingElement || document.documentElement;
+      return {
+        x: Math.round(vw * 0.5), y: Math.round(vh * 0.5),
+        top: Math.round(scrollY), left: Math.round(scrollX),
+        maxY: Math.max(0, Math.round((se?.scrollHeight || vh) - vh)),
+        maxX: Math.max(0, Math.round((se?.scrollWidth || vw) - vw)),
+      };
     }
     const r = el.getBoundingClientRect();
     const l = clamp(r.left, 0, vw), t = clamp(r.top, 0, vh);
@@ -923,23 +1023,115 @@
       const hit = hitDeep(tx, ty);
       if (hit && containsDeep(el, hit) && hit.tagName !== 'CANVAS') { px = tx; py = ty; break; }
     }
-    return { x: px, y: py, top: Math.round(el.scrollTop), left: Math.round(el.scrollLeft), maxY: Math.max(0, Math.round(el.scrollHeight - el.clientHeight)) };
+    return {
+      x: px, y: py,
+      top: Math.round(el.scrollTop), left: Math.round(el.scrollLeft),
+      maxY: Math.max(0, Math.round(el.scrollHeight - el.clientHeight)),
+      maxX: Math.max(0, Math.round(el.scrollWidth - el.clientWidth)),
+    };
   }
 
-  function verifyOrFallbackScroll(id, dx, dy, beforeTop, beforeLeft) {
-    const el = id !== undefined && id !== null ? nodes.get(Number(id))?.ref?.deref() : primaryScrollerRef?.deref();
+  function verifyOrFallbackScroll(id, dx, dy, beforeTop, beforeLeft, useLastTarget = false) {
+    const el = useLastTarget
+      ? (lastScrollTargetRef?.deref() || null)
+      : (id !== undefined && id !== null ? nodes.get(Number(id))?.ref?.deref() : primaryScrollerRef?.deref());
     const isDoc = !el || !el.isConnected || el === document.scrollingElement || el === document.documentElement || el === document.body;
     const readPos = () => isDoc
-      ? [Math.round(scrollY), Math.round(scrollX), Math.max(0, Math.round((document.scrollingElement?.scrollHeight || innerHeight) - innerHeight))]
-      : [Math.round(el.scrollTop), Math.round(el.scrollLeft), Math.max(0, Math.round(el.scrollHeight - el.clientHeight))];
-    let [curTop, curLeft, maxY] = readPos();
-    // If wheel event was swallowed by a chart/canvas/nested layer, scroll the container directly!
+      ? [Math.round(scrollY), Math.round(scrollX), Math.max(0, Math.round((document.scrollingElement?.scrollHeight || innerHeight) - innerHeight)), Math.max(0, Math.round((document.scrollingElement?.scrollWidth || innerWidth) - innerWidth))]
+      : [Math.round(el.scrollTop), Math.round(el.scrollLeft), Math.max(0, Math.round(el.scrollHeight - el.clientHeight)), Math.max(0, Math.round(el.scrollWidth - el.clientWidth))];
+    let [curTop, curLeft, maxY, maxX] = readPos();
+    // If wheel event was swallowed by a chart/canvas/nested layer, scroll ONLY the targeted container!
     if (curTop === beforeTop && curLeft === beforeLeft && (dy !== 0 || dx !== 0)) {
       if (isDoc) window.scrollBy({ top: dy, left: dx, behavior: 'instant' });
       else el.scrollBy({ top: dy, left: dx, behavior: 'instant' });
-      [curTop, curLeft, maxY] = readPos();
+      [curTop, curLeft, maxY, maxX] = readPos();
     }
-    return { beforeTop, afterTop: curTop, beforeLeft, afterLeft: curLeft, maxY };
+    return { beforeTop, afterTop: curTop, beforeLeft, afterLeft: curLeft, maxY, maxX };
+  }
+
+  // -------------------- Read-only AuthGate / PDF / VirtualGrid / SPA Loading Detectors --------------------
+  function detectAuthGate(allRoots, vis) {
+    const CAPTCHA_HOST_RE = /challenges\.cloudflare\.com|turnstile|recaptcha|hcaptcha|geetest|arkoselabs|funcaptcha|captcha/i;
+    const CAPTCHA_TXT_RE = /verify you are human|i'?m not a robot|人机验证|安全验证|拖动滑块|完成验证|请点击图中/i;
+    const MFA_TXT_RE = /two-factor|2fa|authenticator|verification code|one-time code|扫码登录|微信扫码|短信验证码|双重验证|二次验证/i;
+    for (const root of allRoots) {
+      for (const fr of root.querySelectorAll('iframe')) {
+        const src = `${fr.getAttribute('src') || ''} ${fr.getAttribute('title') || ''}`;
+        if (CAPTCHA_HOST_RE.test(src) && vis.visibleRect(fr, 'viewport')) {
+          return { kind: 'captcha', reason: `检测到人机校验组件 (${compact(src, 80)})` };
+        }
+      }
+      for (const el of root.querySelectorAll('[class*="captcha" i],[id*="captcha" i],[class*="turnstile" i],[data-sitekey]')) {
+        if (vis.visibleRect(el, 'viewport')) {
+          return { kind: 'captcha', reason: '页面存在可见人机验证/验证码组件，需人工完成验证' };
+        }
+      }
+    }
+    const bodyText = compact((document.body?.innerText || '').slice(0, 1500), 600);
+    if (CAPTCHA_TXT_RE.test(bodyText)) {
+      return { kind: 'captcha', reason: '页面提示需完成人机安全验证，请交由用户处理' };
+    }
+    const hasOtpInput = Boolean(document.querySelector('input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="totp" i],input[name*="mfa" i]'));
+    if (hasOtpInput || (MFA_TXT_RE.test(bodyText) && !document.querySelector('article,table,[role=grid]'))) {
+      return { kind: 'mfa', reason: '页面需要扫码/短信/二次验证（MFA），建议交由用户完成' };
+    }
+    const pathLow = (location.pathname + location.search).toLowerCase();
+    const hasPwd = Array.from(document.querySelectorAll('input[type="password"]')).some(el => vis.visibleRect(el, 'viewport'));
+    if (hasPwd && /(login|signin|sign-in|sso|oauth|auth|passport|account)/i.test(pathLow)) {
+      return { kind: 'login', reason: '页面已跳转至登录页（检测到密码输入框），如需复用真实 Chrome 登录态请切换或人工登录' };
+    }
+    return null;
+  }
+
+  function detectLoadingHint(allRoots, vis) {
+    let busyCount = 0;
+    let spinnerCount = 0;
+    for (const root of allRoots) {
+      for (const el of root.querySelectorAll('[aria-busy="true"],.ant-spin-spinning,.el-loading-mask:not([style*="display: none"]),[class*="skeleton" i],[class*="loading-spinner" i]')) {
+        if (vis.visibleRect(el, 'viewport')) {
+          if (el.getAttribute('aria-busy') === 'true') busyCount++;
+          else spinnerCount++;
+        }
+      }
+    }
+    const mainTxt = compact((document.querySelector('main,[role=main]')?.innerText || document.body?.innerText || '').slice(0, 200), 120);
+    const loadingText = /^(loading|加载中|正在加载|请稍候)[\s.。…]*$/i.test(mainTxt);
+    if (!busyCount && !spinnerCount && !loadingText) return null;
+    return { busyCount, spinnerCount, loadingText };
+  }
+
+  function detectPdfInfo() {
+    if (document.contentType === 'application/pdf') {
+      return { isPdf: true, url: location.href, hint: '当前页面是内置 PDF 视图，页面 DOM 控件为空；可下载后用文本解析或截图阅读' };
+    }
+    const embed = document.querySelector('embed[type="application/pdf"],object[type="application/pdf"]');
+    if (embed) {
+      const r = embed.getBoundingClientRect();
+      if (r.width >= 300 && r.height >= 200) {
+        return { isPdf: true, url: embed.getAttribute('src') || embed.getAttribute('data') || location.href, hint: '检测到嵌入式 PDF 查看器' };
+      }
+    }
+    return null;
+  }
+
+  function detectVirtualGrid(allRoots, vis) {
+    for (const root of allRoots) {
+      for (const g of root.querySelectorAll('[role=grid],[role=treegrid],.ag-root,.ag-body-viewport,[data-tanstack-table]')) {
+        const vr = vis.visibleRect(g, 'viewport');
+        if (!vr) continue;
+        const totalRows = Number(g.getAttribute('aria-rowcount')) || null;
+        const rowsVisible = g.querySelectorAll('[role=row],.ag-row,tr').length;
+        const xScrollable = g.scrollWidth > g.clientWidth + 24
+          || Array.from(g.querySelectorAll('.ag-body-horizontal-scroll-viewport,[style*="overflow"]')).some(c => c.scrollWidth > c.clientWidth + 24);
+        if (totalRows && totalRows > rowsVisible + 5) {
+          return { rowsVisible, totalRows, xScrollable, hint: '检测到虚拟滚动表格：可用 op="collect_list" 自动边滚边去重采集全量行，横向可用 op="scroll" axis="x"' };
+        }
+        if (xScrollable && rowsVisible >= 3) {
+          return { rowsVisible, totalRows, xScrollable, hint: '检测到可横向滚动的数据表格，可用 op="scroll" axis="x" dx=400 查看右侧列' };
+        }
+      }
+    }
+    return null;
   }
 
   function observe(opts = {}) {
@@ -957,7 +1149,7 @@
 
     nodes.clear();
     nextId = Number(opts.idOffset) || 0;
-    const rootMeta = { hasCustomElements: false };
+    const rootMeta = { hasCustomElements: false, hasOpaqueContainers: false };
     const allRoots = collectRoots(rootMeta);
     const vis = createVisHelper(vw, vh);
 
@@ -1136,6 +1328,7 @@
       if (expanded === 'true' || expanded === 'false') entry.expanded = expanded === 'true';
       if (disabled) entry.disabled = true;
       if (isEditable(el)) entry.editable = true;
+      if (isNonStandardPicker(el)) entry.picker = true;
       if (isScroll) {
         entry.scroll = true;
         const maxY = Math.max(0, Math.round(el.scrollHeight - el.clientHeight));
@@ -1197,16 +1390,27 @@
       focused: focusedInfo(),
       hasIframes,
       hasCustomElements: rootMeta.hasCustomElements,
+      hasOpaqueContainers: rootMeta.hasOpaqueContainers,
       items,
       text,
       observeMs: Math.round(performance.now() - started),
     };
+    if (isTop) {
+      const ag = detectAuthGate(allRoots, vis);
+      if (ag) out.authGate = ag;
+      const lh = detectLoadingHint(allRoots, vis);
+      if (lh) out.loadingHint = lh;
+      const pdf = detectPdfInfo();
+      if (pdf) out.pdfInfo = pdf;
+      const vg = detectVirtualGrid(allRoots, vis);
+      if (vg) out.virtualGrid = vg;
+    }
     if (window.visualViewport && window.visualViewport.scale > 1.001) {
       out.visualViewport = [
         window.visualViewport.offsetLeft,
         window.visualViewport.offsetTop,
-        vw / window.visualViewport.scale,
-        vh / window.visualViewport.scale,
+        window.visualViewport.width || (vw / window.visualViewport.scale),
+        window.visualViewport.height || (vh / window.visualViewport.scale),
       ];
     }
     if (overlay) {
@@ -1248,12 +1452,23 @@
     if (actionKind === 'type' && isReadOnly) {
       throw Error(`元素 [${id}] 当前为只读状态（readonly），无法输入`);
     }
-    if ((actionKind === 'click' || actionKind === 'type') && entry.inRow && !isEditable(el) && el.tagName !== 'SELECT' && entry.name.length >= 2) {
-      const curName = elementName(el);
-      const oldLow = entry.name.toLowerCase();
-      const curLow = curName.toLowerCase();
-      if (curName.length >= 2 && !curLow.includes(oldLow) && !oldLow.includes(curLow)) {
-        throw Error(`元素 [${id}] 内容已变化（原 "${entry.name.slice(0, 30)}" -> 现 "${curName.slice(0, 30)}"），请重新查看视图`);
+    if ((actionKind === 'click' || actionKind === 'type') && !isEditable(el) && el.tagName !== 'SELECT') {
+      const checkableNow = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+      const curRole = el.getAttribute('role') || (checkableNow ? el.type : el.tagName.toLowerCase());
+      if (entry.role && curRole !== entry.role) {
+        throw Error(`元素 [${id}] 类型已变化（原 ${entry.role} -> 现 ${curRole}），请重新查看视图`);
+      }
+      if (entry.name.length >= 2) {
+        const curName = elementName(el);
+        const norm = s => s.toLowerCase().replace(/\d+/g, '').replace(/\s+/g, ' ').trim();
+        const oldLow = entry.name.toLowerCase();
+        const curLow = curName.toLowerCase();
+        const oldCore = norm(entry.name);
+        const curCore = norm(curName);
+        const coreMatches = oldCore.length >= 2 && curCore.length >= 2 && (curCore.includes(oldCore) || oldCore.includes(curCore));
+        if (curName.length >= 2 && !curLow.includes(oldLow) && !oldLow.includes(curLow) && !coreMatches) {
+          throw Error(`元素 [${id}] 内容已变化（原 "${entry.name.slice(0, 30)}" -> 现 "${curName.slice(0, 30)}"），请重新查看视图`);
+        }
       }
     }
 
@@ -1376,9 +1591,18 @@
     // Reject controlled inputs whose non-empty pre-existing value stayed strictly unchanged
     // when both clear and insertText silently failed.
     const unchangedStale = hasBefore && beforeVal.length > 0 && rawVal === beforeVal;
+    const rich = isRichEditor(el);
+    const firstExpLine = exp.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+    const richMatched = rich && focused && (
+      (firstExpLine.length > 0 && rawVal.includes(firstExpLine))
+      || (hasBefore && rawVal !== beforeVal)
+    );
+    // Tag/chip comboboxes often convert typed text into a chip and clear the <input> immediately.
+    const isCombobox = el.getAttribute?.('role') === 'combobox' || Boolean(el.getAttribute?.('aria-autocomplete'));
+    const chipAutoCleared = isCombobox && focused && rawVal.length === 0 && hasBefore && beforeVal.length === 0;
     // Allow masked/formatted inputs (e.g. phone/currency) as long as focus stayed, value is non-empty,
     // and it did not remain stuck on the exact pre-existing value.
-    const ok = matched || (focused && exp.length > 0 && rawVal.length > 0 && !unchangedStale);
+    const ok = matched || richMatched || chipAutoCleared || (focused && exp.length > 0 && rawVal.length > 0 && !unchangedStale);
     return {
       ok,
       focused,
@@ -1456,7 +1680,9 @@
       const avail = opts.slice(0, 10).map(o => `"${compact(o.text || o.value, 32)}"`).join(', ');
       throw Error(`下拉框无匹配选项 "${needle}"；可选值：${avail}`);
     }
-    el.value = match.value;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+    if (setter) setter.call(el, match.value);
+    else el.value = match.value;
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     return { selected: compact(match.text || match.value, 60), value: compact(el.value, 60) };
@@ -1486,6 +1712,7 @@
       return true;
     }
     if (el.isContentEditable && (el.innerText || '').trim().length > 0) {
+      const rich = isRichEditor(el);
       try {
         const sel = window.getSelection();
         const range = document.createRange();
@@ -1495,8 +1722,15 @@
         document.execCommand?.('delete');
       } catch {}
       if ((el.innerText || '').trim().length > 0) {
-        el.textContent = '';
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+        if (rich) {
+          // Never assign el.textContent = '' on ProseMirror/Slate/Lexical/CodeMirror (corrupts internal model!).
+          try {
+            el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'deleteContentBackward' }));
+          } catch {}
+        } else {
+          el.textContent = '';
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+        }
       }
       return true;
     }
@@ -1548,6 +1782,160 @@
     });
   }
 
+  // -------------------- Expect / WaitUntil / HTML5 Drag / Virtual List Collector --------------------
+  function checkExpect(spec = {}) {
+    keepAlive();
+    const checks = [];
+    let allOk = true;
+    if (typeof spec.urlContains === 'string' && spec.urlContains) {
+      const pass = location.href.includes(spec.urlContains);
+      checks.push({ kind: 'urlContains', expected: spec.urlContains, actual: location.href, ok: pass });
+      if (!pass) allOk = false;
+    }
+    if (typeof spec.selector === 'string' && spec.selector) {
+      let found = false;
+      try {
+        const allRoots = collectRoots();
+        const vis = createVisHelper(innerWidth || 1, innerHeight || 1);
+        for (const root of allRoots) {
+          for (const el of root.querySelectorAll(spec.selector)) {
+            if (!isIgnored(el) && vis.visibleRect(el, 'all')) { found = true; break; }
+          }
+          if (found) break;
+        }
+      } catch (e) {
+        return { ok: false, checks: [{ kind: 'selector', ok: false, error: String(e?.message || e) }], detail: `selector 无效：${e?.message || e}` };
+      }
+      checks.push({ kind: 'selector', expected: spec.selector, ok: found });
+      if (!found) allOk = false;
+    }
+    const pageText = (typeof spec.text === 'string' || typeof spec.goneText === 'string')
+      ? (document.body?.innerText || document.documentElement?.innerText || '')
+      : '';
+    if (typeof spec.text === 'string' && spec.text) {
+      const pass = pageText.includes(spec.text);
+      checks.push({ kind: 'text', expected: spec.text, ok: pass });
+      if (!pass) allOk = false;
+    }
+    if (typeof spec.goneText === 'string' && spec.goneText) {
+      const pass = !pageText.includes(spec.goneText);
+      checks.push({ kind: 'goneText', expected: spec.goneText, ok: pass });
+      if (!pass) allOk = false;
+    }
+    if (typeof spec.value === 'string') {
+      const actual = readEditableValue(spec.id ?? null);
+      const pass = actual !== null && (actual === spec.value || actual.includes(spec.value));
+      checks.push({ kind: 'value', expected: spec.value, actual, ok: pass });
+      if (!pass) allOk = false;
+    }
+    const failed = checks.filter(c => !c.ok).map(c => `${c.kind}=${JSON.stringify(c.expected)}`);
+    return { ok: allOk, checks, detail: allOk ? 'all checks passed' : `未满足：${failed.join(', ')}` };
+  }
+
+  function isHtml5Draggable(id, x, y) {
+    let el = (id !== undefined && id !== null) ? nodes.get(Number(id))?.ref?.deref() : null;
+    if ((!el || !el.isConnected) && Number.isFinite(x) && Number.isFinite(y)) el = hitDeep(x, y);
+    if (!el) return false;
+    return Boolean(el.draggable === true || el.closest?.('[draggable="true"]'));
+  }
+
+  function html5DragDrop(srcId, x1, y1, dstId, x2, y2) {
+    keepAlive();
+    let src = (srcId !== undefined && srcId !== null) ? nodes.get(Number(srcId))?.ref?.deref() : null;
+    if ((!src || !src.isConnected) && Number.isFinite(x1) && Number.isFinite(y1)) src = hitDeep(x1, y1);
+    if (src && !src.draggable && src.closest?.('[draggable="true"]')) src = src.closest('[draggable="true"]');
+    let dst = (dstId !== undefined && dstId !== null) ? nodes.get(Number(dstId))?.ref?.deref() : null;
+    if ((!dst || !dst.isConnected) && Number.isFinite(x2) && Number.isFinite(y2)) dst = hitDeep(x2, y2);
+    if (!src || !dst) return { ok: false, reason: '未找到拖拽起点或终点元素' };
+    const dt = new DataTransfer();
+    const mk = (type, x, y) => new DragEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dt });
+    const mx = (x1 + x2) * 0.5, my = (y1 + y2) * 0.5;
+    src.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: x1, clientY: y1, buttons: 1 }));
+    src.dispatchEvent(mk('dragstart', x1, y1));
+    src.dispatchEvent(mk('drag', mx, my));
+    dst.dispatchEvent(mk('dragenter', x2, y2));
+    dst.dispatchEvent(mk('dragover', x2, y2));
+    dst.dispatchEvent(mk('drop', x2, y2));
+    src.dispatchEvent(mk('dragend', x2, y2));
+    dst.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: x2, clientY: y2 }));
+    return { ok: true };
+  }
+
+  async function collectList(spec = {}) {
+    keepAlive();
+    const maxItems = clamp(Number(spec.maxItems) || 200, 1, 2000);
+    const maxScrolls = clamp(Number(spec.maxScrolls) || 25, 1, 100);
+    const scrollStep = clamp(Number(spec.scrollStep) || 550, 100, 2400);
+    let container = null;
+    if (spec.id !== undefined && spec.id !== null) {
+      container = nodes.get(Number(spec.id))?.ref?.deref() || null;
+    } else if (typeof spec.containerSelector === 'string' && spec.containerSelector.trim()) {
+      try { container = document.querySelector(spec.containerSelector.trim()); } catch (e) { throw Error(`containerSelector 无效：${e?.message || e}`); }
+    } else {
+      container = document.querySelector('.ag-body-viewport,[role=grid],[role=treegrid]') || primaryScrollerRef?.deref() || document.scrollingElement || document.documentElement;
+    }
+    const isDoc = !container || container === document.scrollingElement || container === document.documentElement || container === document.body;
+    const searchRoot = isDoc ? (document.body || document.documentElement) : container;
+    const defaultSel = '[role=row],[role=listitem],.ag-row,tbody tr,li';
+    const itemSel = (typeof spec.itemSelector === 'string' && spec.itemSelector.trim()) ? spec.itemSelector.trim() : defaultSel;
+    const seen = new Map();
+    const harvest = () => {
+      let added = 0;
+      let list;
+      try { list = searchRoot.querySelectorAll(itemSel); } catch (e) { throw Error(`itemSelector 无效：${e?.message || e}`); }
+      for (const el of list) {
+        if (seen.size >= maxItems) break;
+        if (isIgnored(el)) continue;
+        const txt = compact(el.innerText || el.textContent || '', 400);
+        if (!txt) continue;
+        const cells = Array.from(el.querySelectorAll('td,th,[role=gridcell],[role=cell],.ag-cell'))
+          .map(c => compact(c.innerText || c.textContent || '', 160))
+          .filter(Boolean);
+        const key = el.getAttribute('data-row-id')
+          || el.getAttribute('row-id')
+          || el.getAttribute('row-index')
+          || el.getAttribute('aria-rowindex')
+          || el.getAttribute('data-index')
+          || txt;
+        if (!seen.has(key)) {
+          seen.set(key, cells.length ? { key, cells, text: txt } : { key, text: txt });
+          added++;
+        }
+      }
+      return added;
+    };
+
+    harvest();
+    let scrollsDone = 0;
+    let emptyStreak = 0;
+    let reachedEnd = false;
+    for (; scrollsDone < maxScrolls && seen.size < maxItems; scrollsDone++) {
+      const before = isDoc ? scrollY : container.scrollTop;
+      const maxY = isDoc
+        ? Math.max(0, (document.scrollingElement?.scrollHeight || innerHeight) - innerHeight)
+        : Math.max(0, container.scrollHeight - container.clientHeight);
+      if (before >= maxY - 2 && maxY > 0) { reachedEnd = true; break; }
+      if (isDoc) window.scrollBy({ top: scrollStep, behavior: 'instant' });
+      else container.scrollBy({ top: scrollStep, behavior: 'instant' });
+      await pause(80);
+      await nextFrame();
+      const added = harvest();
+      const after = isDoc ? scrollY : container.scrollTop;
+      if (added === 0) {
+        emptyStreak++;
+        if (emptyStreak >= 2 || Math.abs(after - before) < 2) { reachedEnd = true; break; }
+      } else {
+        emptyStreak = 0;
+      }
+    }
+    return {
+      items: Array.from(seen.values()),
+      totalCollected: seen.size,
+      scrollsDone,
+      reachedEnd,
+    };
+  }
+
   async function evalCode(code, timeoutMs = 0) {
     keepAlive();
     try {
@@ -1559,16 +1947,18 @@
           ])
         : await run;
       const encoded = JSON.stringify(value ?? null);
-      if (encoded === undefined) return { ok: true, value: null };
-      if (encoded.length > 65536) return { ok: false, error: '脚本返回值超过 64K 字符，请精简返回 JSON' };
-      return { ok: true, value: JSON.parse(encoded) };
+      if (encoded === undefined) return { ok: true, value: null, jsonBytes: 4 };
+      // Allow up to 4 MiB in-page; Rust engine.rs auto-spills > 64KB payloads to a temp JSON file.
+      if (encoded.length > 4 * 1024 * 1024) return { ok: false, error: '脚本返回值超过 4MB 上限，请分页或精简返回 JSON' };
+      return { ok: true, value: JSON.parse(encoded), jsonBytes: encoded.length };
     } catch (err) {
       return { ok: false, error: String(err?.stack || err).slice(0, 3000) };
     }
   }
 
   const api = {
-    v: 8,
+    v: 9,
+    h: RUNTIME_HASH,
     observe,
     resolve,
     selectOption,
@@ -1583,6 +1973,10 @@
     overlayState,
     scrollTarget,
     verifyOrFallbackScroll,
+    checkExpect,
+    isHtml5Draggable,
+    html5DragDrop,
+    collectList,
     waitQuiet,
     evalCode,
     cursor: {

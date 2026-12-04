@@ -35,7 +35,11 @@ pub(crate) fn stop_headless(app: &AppHandle) {
     cdp_direct::stop_headless(app);
 }
 
+#[allow(unused_imports)]
+pub(crate) use cdp_direct::prewarm_headless;
 pub(crate) use cdp_direct::require_headed;
+#[allow(unused_imports)]
+pub(crate) use ext_ws::EV_EXT_STATUS;
 
 pub(crate) fn bind_thread(app: &AppHandle, thread_id: &str, owner: &str) {
     cdp_direct::bind_thread(app, thread_id, owner);
@@ -94,12 +98,15 @@ pub(crate) async fn extension_status_summary(app: &AppHandle) -> Value {
             if let Some(obj) = e.as_object_mut() {
                 obj.remove("clientId");
             }
-            e["outdated"] = json!(e["version"].as_str() != bundled_version.as_deref());
+            e["outdated"] = json!(ext_ws::version_is_older(
+                e["version"].as_str(),
+                bundled_version.as_deref()
+            ));
             e
         })
         .collect();
     let outdated = connected
-        && (installed_version != bundled_version
+        && (ext_ws::version_is_older(installed_version.as_deref(), bundled_version.as_deref())
             || extensions.iter().any(|e| e["outdated"] == true));
     json!({
         "connected": connected,

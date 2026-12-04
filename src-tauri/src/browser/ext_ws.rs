@@ -1,11 +1,11 @@
-//! Persistent local WebSocket bridge for the Nova Chrome extension (v0.2.0).
-//! Replaces legacy HTTP Connection:close long-polling with full-duplex WebSocket frames
-//! and compound macro commands (1 round-trip per tool call instead of 15–30).
-use crate::browser::protocol::PAGE_RUNTIME;
+//! Persistent local WebSocket bridge for the Nova Chrome extension (v0.2.12+).
+//! Full-duplex WebSocket frames (JSON + optional binary JPEG frames), cooperative cancel
+//! propagation, semver upgrade verification, and connection-status event emission.
+use crate::browser::protocol::{runtime_hash as proto_runtime_hash, stamped_page_runtime};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -13,10 +13,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Notify},
 };
 use tokio_tungstenite::tungstenite::{
     handshake::server::{ErrorResponse, Request, Response},
@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::{
 };
 
 pub(crate) const EXTENSION_ID: &str = "mdicifjlbgnkkdkcbfdnebeghhlamjbm";
+pub(crate) const EV_EXT_STATUS: &str = "browser:ext-status";
 
 const EXTENSION_FILES: [(&str, &str); 5] = [
     ("manifest.json", include_str!("../../../extensions/nova-chrome/manifest.json")),
@@ -37,12 +38,39 @@ const EXTENSION_FILES: [(&str, &str); 5] = [
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn runtime_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(PAGE_RUNTIME.as_bytes());
-        digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
-    })
+    proto_runtime_hash()
+}
+
+/// Returns `true` strictly when `installed` is older than `target` by dotted semver components.
+/// Prevents kicking/reloading newer dev extension builds.
+pub(crate) fn version_is_older(installed: Option<&str>, target: Option<&str>) -> bool {
+    let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(i) = installed.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let parse = |s: &str| -> Vec<u64> {
+        s.split('.')
+            .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let a = parse(i);
+    let b = parse(t);
+    let len = a.len().max(b.len());
+    for idx in 0..len {
+        let av = a.get(idx).copied().unwrap_or(0);
+        let bv = b.get(idx).copied().unwrap_or(0);
+        if av != bv {
+            return av < bv;
+        }
+    }
+    false
+}
+
+pub(crate) struct WsReply {
+    pub value: Value,
+    pub binary: Option<Vec<u8>>,
 }
 
 struct WsClient {
@@ -58,7 +86,8 @@ pub(crate) struct ExtBridge {
     next_conn_id: AtomicU64,
     clients: Mutex<HashMap<String, WsClient>>,
     primary: Mutex<Option<String>>,
-    pending: Mutex<HashMap<String, (u64, oneshot::Sender<Result<Value, String>>)>>,
+    pending: Mutex<HashMap<String, (u64, oneshot::Sender<Result<WsReply, String>>)>>,
+    connect_notify: Notify,
     prefer_headless: AtomicBool,
     session_headless: Mutex<HashMap<String, (bool, Instant)>>,
     app: OnceLock<AppHandle>,
@@ -73,10 +102,27 @@ impl ExtBridge {
             clients: Mutex::new(HashMap::new()),
             primary: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
+            connect_notify: Notify::new(),
             prefer_headless: AtomicBool::new(false),
             session_headless: Mutex::new(HashMap::new()),
             app: OnceLock::new(),
         }
+    }
+
+    fn emit_status_change(&self) {
+        let Some(app) = self.app.get() else { return };
+        let browsers: Vec<String> = self.live_clients().into_iter().map(|(_, b)| b.to_string()).collect();
+        let connected = !browsers.is_empty();
+        let primary = self.primary_client().map(|(_, _, b, _)| b);
+        let _ = app.emit(
+            EV_EXT_STATUS,
+            json!({
+                "connected": connected,
+                "browser": primary,
+                "browsers": browsers,
+                "extensionId": EXTENSION_ID,
+            }),
+        );
     }
 
     fn live_clients(&self) -> Vec<(String, &'static str)> {
@@ -123,13 +169,15 @@ impl ExtBridge {
     }
 
     fn disconnect_client(&self, client_id: &str, conn_id: u64) {
+        let mut removed = false;
         {
             let mut clients = self.clients.lock().unwrap();
             if clients.get(client_id).is_some_and(|c| c.conn_id == conn_id) {
                 clients.remove(client_id);
+                removed = true;
             }
         }
-        let stale: Vec<oneshot::Sender<Result<Value, String>>> = {
+        let stale: Vec<oneshot::Sender<Result<WsReply, String>>> = {
             let mut pending = self.pending.lock().unwrap();
             let ids: Vec<String> = pending
                 .iter()
@@ -142,9 +190,12 @@ impl ExtBridge {
         for tx in stale {
             let _ = tx.send(Err("Chrome 扩展连接已断开".into()));
         }
+        if removed {
+            self.emit_status_change();
+        }
     }
 
-    async fn call_client(
+    async fn call_client_reply(
         &self,
         conn_id: u64,
         tx: &mpsc::UnboundedSender<String>,
@@ -152,7 +203,7 @@ impl ExtBridge {
         args: Value,
         timeout: Duration,
         cancelled: Option<&AtomicBool>,
-    ) -> Result<Value, String> {
+    ) -> Result<WsReply, String> {
         if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("操作已取消".into());
         }
@@ -168,15 +219,18 @@ impl ExtBridge {
         loop {
             if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.pending.lock().unwrap().remove(&id);
+                // Actively propagate cancel frame to the Chrome extension so doAct/wait stops immediately!
+                let _ = tx.send(json!({ "type": "cancel", "id": id }).to_string());
                 return Err("操作已取消".into());
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 self.pending.lock().unwrap().remove(&id);
+                let _ = tx.send(json!({ "type": "cancel", "id": id }).to_string());
                 return Err(format!("Chrome 扩展执行 {op} 超时；请先查看页面状态，不要盲目重放"));
             }
             let slice = if cancelled.is_some() {
-                remaining.min(Duration::from_millis(120))
+                remaining.min(Duration::from_millis(80))
             } else {
                 remaining
             };
@@ -187,23 +241,41 @@ impl ExtBridge {
             }
         }
     }
+
+    async fn call_client(
+        &self,
+        conn_id: u64,
+        tx: &mpsc::UnboundedSender<String>,
+        op: &str,
+        args: Value,
+        timeout: Duration,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Value, String> {
+        self.call_client_reply(conn_id, tx, op, args, timeout, cancelled)
+            .await
+            .map(|r| r.value)
+    }
 }
 
 pub(crate) fn timeout_for_request(op: &str, args: &Value) -> Duration {
     match op {
         "act" => {
-            let wait_ms: u64 = args["steps"]
+            let extra_ms: u64 = args["steps"]
                 .as_array()
                 .map(|steps| {
                     steps
                         .iter()
-                        .filter(|s| s["op"].as_str() == Some("wait"))
-                        .map(|s| s["ms"].as_u64().unwrap_or(250).min(10_000))
+                        .map(|s| match s["op"].as_str() {
+                            Some("wait") => s["ms"].as_u64().unwrap_or(250).min(10_000),
+                            Some("wait_until") => s["timeoutMs"].as_u64().unwrap_or(10_000).min(60_000),
+                            Some("collect_list") => 45_000,
+                            _ => 0,
+                        })
                         .sum()
                 })
                 .unwrap_or(0)
-                .min(60_000);
-            Duration::from_secs(25) + Duration::from_millis(wait_ms)
+                .min(120_000);
+            Duration::from_secs(25) + Duration::from_millis(extra_ms)
         }
         "view" | "open" | "goto" | "reload" | "cookies_import" => Duration::from_secs(25),
         "eval" if args["withView"] == true => Duration::from_secs(15),
@@ -264,13 +336,26 @@ pub(crate) async fn request_cancellable(
     args: Value,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
+    request_with_binary_cancellable(app, op, args, cancelled)
+        .await
+        .map(|(v, _)| v)
+}
+
+/// Sends a command to the primary Real Chrome extension and returns `(json_result, optional_binary_jpeg)`.
+pub(crate) async fn request_with_binary_cancellable(
+    app: &AppHandle,
+    op: &str,
+    args: Value,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(Value, Option<Vec<u8>>), String> {
     let _ = ensure_listening(app).await;
     let state = bridge(app);
     let Some((_, conn_id, _, tx)) = state.primary_client() else {
         return Err("Chrome 扩展未连接；请在 Chrome 中加载 Nova Chrome 扩展，或开启「无头浏览器」开关".into());
     };
     let timeout = timeout_for_request(op, &args);
-    state.call_client(conn_id, &tx, op, args, timeout, cancelled).await
+    let reply = state.call_client_reply(conn_id, &tx, op, args, timeout, cancelled).await?;
+    Ok((reply.value, reply.binary))
 }
 
 pub(crate) async fn export_cookies(app: &AppHandle) -> Result<Vec<Value>, String> {
@@ -348,8 +433,8 @@ pub(crate) async fn extension_statuses(app: &AppHandle) -> Vec<Value> {
     out
 }
 
-/// Fetches status once per connected extension, reloads any outdated ones, and returns `(upgraded, current_statuses)`
-/// so callers don't repeat `status` RPCs 3 times.
+/// Fetches status once per connected extension, reloads strictly older versions (`semver <`),
+/// waits event-driven for reconnect, and only reports `upgraded` when post-reload version verified.
 pub(crate) async fn upgrade_and_collect_statuses(app: &AppHandle) -> (Vec<Value>, Vec<Value>) {
     let state = bridge(app);
     let target_ver = bundled_version();
@@ -362,17 +447,17 @@ pub(crate) async fn upgrade_and_collect_statuses(app: &AppHandle) -> (Vec<Value>
             .map(|(id, c)| (id.clone(), c.conn_id, c.browser, c.tx.clone()))
             .collect()
     };
-    let mut upgraded = Vec::new();
+    let mut reloaded_ids: HashMap<String, &'static str> = HashMap::new();
     let mut statuses = Vec::with_capacity(list.len());
     for (id, conn_id, browser, tx) in list {
         let status = state
             .call_client(conn_id, &tx, "status", json!({}), Duration::from_secs(3), None)
             .await
             .unwrap_or(Value::Null);
-        if status["version"].as_str() != target_ver.as_deref() {
+        if version_is_older(status["version"].as_str(), target_ver.as_deref()) {
             if state.call_client(conn_id, &tx, "reload_ext", json!({}), Duration::from_secs(3), None).await.is_ok() {
                 state.disconnect_client(&id, conn_id);
-                upgraded.push(json!(browser));
+                reloaded_ids.insert(id, browser);
                 continue;
             }
         }
@@ -383,9 +468,36 @@ pub(crate) async fn upgrade_and_collect_statuses(app: &AppHandle) -> (Vec<Value>
             "incognitoAllowed": status["incognitoAllowed"] == true,
         }));
     }
-    if !upgraded.is_empty() {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut upgraded = Vec::new();
+    if !reloaded_ids.is_empty() {
+        // Event-driven wait up to 3.5s until reloaded clients reconnect (returns immediately when ready).
+        let deadline = Instant::now() + Duration::from_millis(3500);
+        loop {
+            let all_back = {
+                let clients = state.clients.lock().unwrap();
+                reloaded_ids.keys().all(|id| clients.contains_key(id))
+            };
+            if all_back {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let notified = state.connect_notify.notified();
+            let _ = tokio::time::timeout(left.min(Duration::from_millis(250)), notified).await;
+        }
         statuses = extension_statuses(app).await;
+        let mut seen_upgraded = HashSet::new();
+        for s in &statuses {
+            if let Some(cid) = s["clientId"].as_str() {
+                if let Some(&browser) = reloaded_ids.get(cid) {
+                    if !version_is_older(s["version"].as_str(), target_ver.as_deref()) && seen_upgraded.insert(browser) {
+                        upgraded.push(json!(browser));
+                    }
+                }
+            }
+        }
     }
     (upgraded, statuses)
 }
@@ -502,7 +614,7 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
     let (mut sink, mut source) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
-    // Send hello with bundled version + hash-negotiated page_runtime.js (skips 62KB when cached).
+    // Send hello with bundled version, binary frame support, and hash-stamped page_runtime.js.
     let rhash = runtime_hash();
     let hello = if client_runtime_hash == rhash {
         json!({
@@ -510,13 +622,15 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
             "version": bundled_version(),
             "runtimeHash": rhash,
             "runtimeCached": true,
+            "binaryFrames": true,
         })
     } else {
         json!({
             "type": "hello",
             "version": bundled_version(),
             "runtimeHash": rhash,
-            "runtime": PAGE_RUNTIME,
+            "runtime": stamped_page_runtime(),
+            "binaryFrames": true,
         })
     };
     let _ = tx.send(hello.to_string());
@@ -525,6 +639,8 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
         client_id.clone(),
         WsClient { conn_id, tx: tx.clone(), browser, connected_at: Instant::now() },
     );
+    state.connect_notify.notify_waiters();
+    state.emit_status_change();
 
     let writer = tauri::async_runtime::spawn(async move {
         while let Some(msg) = rx.recv().await {
@@ -535,57 +651,90 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
     });
 
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(WS_READ_TIMEOUT, source.next()).await {
-        let text = match msg {
-            Message::Text(t) => t,
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else { continue };
-        match val["type"].as_str().unwrap_or_default() {
-            "ping" => {
-                let _ = tx.send(r#"{"type":"pong"}"#.to_string());
-            }
-            "reply" => {
-                if let Some(id) = val["id"].as_str() {
-                    if let Some((_, sender)) = state.pending.lock().unwrap().remove(id) {
-                        let res = if let Some(err) = val["error"].as_str() {
-                            Err(err.to_string())
-                        } else {
-                            Ok(val["result"].clone())
-                        };
-                        let _ = sender.send(res);
+        match msg {
+            Message::Binary(bin) => {
+                // Wire format: [4B big-endian metaLen][UTF-8 JSON meta][raw JPEG bytes]
+                if bin.len() < 4 {
+                    continue;
+                }
+                let meta_len = u32::from_be_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
+                if bin.len() < 4 + meta_len {
+                    continue;
+                }
+                let Ok(meta_str) = std::str::from_utf8(&bin[4..4 + meta_len]) else { continue };
+                let Ok(val) = serde_json::from_str::<Value>(meta_str) else { continue };
+                if matches!(val["type"].as_str(), Some("reply" | "reply_bin")) {
+                    if let Some(id) = val["id"].as_str() {
+                        if let Some((_, sender)) = state.pending.lock().unwrap().remove(id) {
+                            let res = if let Some(err) = val["error"].as_str() {
+                                Err(err.to_string())
+                            } else {
+                                let raw_jpeg = bin[4 + meta_len..].to_vec();
+                                Ok(WsReply {
+                                    value: val["result"].clone(),
+                                    binary: (!raw_jpeg.is_empty()).then_some(raw_jpeg),
+                                })
+                            };
+                            let _ = sender.send(res);
+                        }
                     }
                 }
+                continue;
             }
-            "miniapp_triggers" => {
-                if let Some(id) = val["id"].as_str() {
-                    let reply = json!({
-                        "type": "host_reply",
-                        "id": id,
-                        "result": { "triggers": crate::miniapp_window::browser_triggers() }
-                    });
-                    let _ = tx.send(reply.to_string());
+            Message::Close(_) => break,
+            Message::Text(text) => {
+                let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                match val["type"].as_str().unwrap_or_default() {
+                    "ping" => {
+                        let _ = tx.send(r#"{"type":"pong"}"#.to_string());
+                    }
+                    "reply" => {
+                        if let Some(id) = val["id"].as_str() {
+                            if let Some((_, sender)) = state.pending.lock().unwrap().remove(id) {
+                                let res = if let Some(err) = val["error"].as_str() {
+                                    Err(err.to_string())
+                                } else {
+                                    Ok(WsReply {
+                                        value: val["result"].clone(),
+                                        binary: None,
+                                    })
+                                };
+                                let _ = sender.send(res);
+                            }
+                        }
+                    }
+                    "miniapp_triggers" => {
+                        if let Some(id) = val["id"].as_str() {
+                            let reply = json!({
+                                "type": "host_reply",
+                                "id": id,
+                                "result": { "triggers": crate::miniapp_window::browser_triggers() }
+                            });
+                            let _ = tx.send(reply.to_string());
+                        }
+                    }
+                    "miniapp_launch" => {
+                        if let Some(id) = val["id"].as_str().map(str::to_string) {
+                            let tx = tx.clone();
+                            let app = state.app.get().cloned();
+                            let body = val.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let outcome = match app {
+                                    Some(ref app) => crate::miniapp_window::browser_launch(app, &body).await,
+                                    None => Err("Nova 尚未就绪".into()),
+                                };
+                                let reply = match outcome {
+                                    Ok(()) => json!({"type": "host_reply", "id": id, "result": {"ok": true}}),
+                                    Err(err) => json!({"type": "host_reply", "id": id, "error": err}),
+                                };
+                                let _ = tx.send(reply.to_string());
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
-            "miniapp_launch" => {
-                if let Some(id) = val["id"].as_str().map(str::to_string) {
-                    let tx = tx.clone();
-                    let app = state.app.get().cloned();
-                    let body = val.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let outcome = match app {
-                            Some(ref app) => crate::miniapp_window::browser_launch(app, &body).await,
-                            None => Err("Nova 尚未就绪".into()),
-                        };
-                        let reply = match outcome {
-                            Ok(()) => json!({"type": "host_reply", "id": id, "result": {"ok": true}}),
-                            Err(err) => json!({"type": "host_reply", "id": id, "error": err}),
-                        };
-                        let _ = tx.send(reply.to_string());
-                    });
-                }
-            }
-            _ => {}
+            _ => continue,
         }
     }
 
@@ -643,20 +792,52 @@ async fn serve_http(mut stream: tokio::net::TcpStream) -> Result<(), String> {
 
 pub(crate) fn find_chrome() -> Option<PathBuf> {
     #[cfg(windows)]
-    let candidates: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
-        .iter()
-        .filter_map(|key| std::env::var_os(key))
-        .map(|base| PathBuf::from(base).join(r"Google\Chrome\Application\chrome.exe"))
-        .collect();
+    let candidates: Vec<PathBuf> = {
+        let mut out = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                out.push(PathBuf::from(&base).join(r"Google\Chrome\Application\chrome.exe"));
+            }
+        }
+        // Fallback to Chromium-based Microsoft Edge or Chromium if Google Chrome is absent.
+        for key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                out.push(PathBuf::from(&base).join(r"Microsoft\Edge\Application\msedge.exe"));
+                out.push(PathBuf::from(&base).join(r"Chromium\Application\chrome.exe"));
+            }
+        }
+        out
+    };
     #[cfg(target_os = "macos")]
-    let candidates = vec![PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")];
+    let candidates: Vec<PathBuf> = {
+        let mut out = vec![
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            let apps = PathBuf::from(home).join("Applications");
+            out.push(apps.join("Google Chrome.app/Contents/MacOS/Google Chrome"));
+            out.push(apps.join("Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+            out.push(apps.join("Chromium.app/Contents/MacOS/Chromium"));
+        }
+        out
+    };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|dir| ["google-chrome", "google-chrome-stable"].map(|name| dir.join(name)))
-        .collect();
+    let candidates: Vec<PathBuf> = {
+        let names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable"];
+        let mut out: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .collect();
+        for name in names {
+            out.push(PathBuf::from("/usr/bin").join(name));
+        }
+        out
+    };
     candidates.into_iter().find(|path| path.is_file())
 }
 
@@ -674,7 +855,12 @@ pub(crate) fn release_extension(app: &AppHandle) -> Result<PathBuf, String> {
         .join("nova-chrome");
     std::fs::create_dir_all(&dir).map_err(|e| format!("释放 Chrome 扩展失败：{e}"))?;
     for (name, content) in EXTENSION_FILES {
-        std::fs::write(dir.join(name), content).map_err(|e| format!("释放 Chrome 扩展失败：{e}"))?;
+        let target = dir.join(name);
+        // Skip redundant disk writes when file content is byte-identical (prevents Windows Defender/Chrome lock churn).
+        if std::fs::read(&target).is_ok_and(|existing| existing == content.as_bytes()) {
+            continue;
+        }
+        std::fs::write(&target, content).map_err(|e| format!("释放 Chrome 扩展失败：{e}"))?;
     }
     Ok(dir)
 }
@@ -812,11 +998,58 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(2), "disconnect must drain pending immediately");
         assert!(state.primary_client().is_some(), "disconnecting old conn must NOT remove newer same-clientId conn");
 
-        // 5. Dynamic timeout accounts for wait steps in act
-        let dyn_t = timeout_for_request("act", &json!({"steps": [{"op": "wait", "ms": 8000}, {"op": "wait", "ms": 5000}]}));
-        assert_eq!(dyn_t, Duration::from_secs(38));
+        // 5. Dynamic timeout accounts for wait & wait_until & collect_list steps in act
+        let dyn_t = timeout_for_request("act", &json!({"steps": [{"op": "wait", "ms": 8000}, {"op": "wait_until", "timeoutMs": 15000}]}));
+        assert_eq!(dyn_t, Duration::from_secs(48));
+
+        // 6. Binary WS reply frame ([4B BE metaLen][UTF-8 JSON][raw JPEG bytes]) decodes cleanly!
+        let (_, conn_id2, _, tx2) = state.primary_client().unwrap();
+        let bin_state = state.clone();
+        let tx2_call = tx2.clone();
+        let bin_call = tokio::spawn(async move {
+            bin_state.call_client_reply(conn_id2, &tx2_call, "view", json!({}), Duration::from_secs(3), None).await
+        });
+        let bcmd: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        let meta_bytes = json!({"type": "reply_bin", "id": bcmd["id"], "result": {"url": "https://bin.test"}}).to_string().into_bytes();
+        let jpeg_bytes: Vec<u8> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9];
+        let mut frame = Vec::with_capacity(4 + meta_bytes.len() + jpeg_bytes.len());
+        frame.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&meta_bytes);
+        frame.extend_from_slice(&jpeg_bytes);
+        ws2.send(Message::Binary(frame.into())).await.unwrap();
+        let bin_reply = bin_call.await.unwrap().unwrap();
+        assert_eq!(bin_reply.value["url"], "https://bin.test");
+        assert_eq!(bin_reply.binary.as_deref(), Some(jpeg_bytes.as_slice()));
+
+        // 7. Cancellation propagates {"type":"cancel","id"} frame over WS immediately!
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_state = state.clone();
+        let tx2_cancel = tx2.clone();
+        let flag_clone = cancel_flag.clone();
+        let cancel_call = tokio::spawn(async move {
+            cancel_state.call_client(conn_id2, &tx2_cancel, "act", json!({}), Duration::from_secs(10), Some(&flag_clone)).await
+        });
+        let ccmd: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        cancel_flag.store(true, Ordering::Relaxed);
+        let cancel_frame: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(cancel_frame["type"], "cancel");
+        assert_eq!(cancel_frame["id"], ccmd["id"]);
+        let cancel_err = cancel_call.await.unwrap().unwrap_err();
+        assert!(cancel_err.contains("取消"), "cancel_err={cancel_err}");
 
         drop(ws2);
         server.abort();
+    }
+
+    #[test]
+    fn semver_version_is_older_never_downgrades_newer_builds() {
+        assert!(version_is_older(None, Some("0.2.12")));
+        assert!(version_is_older(Some("0.2.11"), Some("0.2.12")));
+        assert!(version_is_older(Some("0.2.9"), Some("0.2.12")));
+        assert!(!version_is_older(Some("0.2.12"), Some("0.2.12")));
+        assert!(!version_is_older(Some("0.2.13"), Some("0.2.12")));
+        assert!(!version_is_older(Some("0.10.0"), Some("0.2.12")));
+        assert!(!version_is_older(Some("1.0.0"), Some("0.2.12")));
+        assert!(!version_is_older(Some("0.2.11"), None));
     }
 }

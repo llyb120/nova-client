@@ -46,6 +46,15 @@ test('browser_act and browser_view reject invalid arguments cleanly', () => {
   assert.equal(validates('browser_debug', { kind: 'status' }), true);
   assert.equal(validates('browser_act', { steps: [{ op: 'dialog', accept: false }] }), true);
   assert.equal(validates('browser_act', { steps: [{ op: 'upload', files: ['a.txt'] }] }), true);
+  assert.equal(validates('browser_act', { steps: [{ op: 'wait_until', selector: '#ready', networkIdle: true, timeoutMs: 15000 }], screenshot: 'auto' }), true);
+  assert.equal(validates('browser_act', { steps: [{ op: 'expect', text: 'Success', goneText: 'Loading', urlContains: '/done' }] }), true);
+  assert.equal(validates('browser_act', { steps: [{ op: 'collect_list', containerSelector: '.grid', itemSelector: '.row', maxItems: 300, maxScrolls: 30 }] }), true);
+  assert.equal(validates('browser_act', { steps: [{ op: 'drag', fromId: 1, toId: 2, mode: 'html5' }] }), true);
+  assert.equal(validates('browser_act', { steps: [{ op: 'scroll', dx: 400, dy: 0, axis: 'x' }] }), true);
+  assert.equal(validates('browser_view', { screenshot: 'auto', diff: true }), true);
+  assert.equal(validates('browser_view', { screenshot: 'invalid' }), false);
+  assert.equal(validates('browser_eval', { code: 'document.title', frameId: 'F1' }), true);
+  assert.equal(validates('browser_eval', { code: 'document.title', elementId: 7 }), true);
   for (const outcome of ['success', 'transient', 'precondition', 'invalid', 'failed']) {
     assert.equal(
       validates('browser_experience', { action: 'feedback', scope: 'https://a.com', task: 't', routeId: 'r1', outcome, reason: 'r' }),

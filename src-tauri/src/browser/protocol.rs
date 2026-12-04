@@ -1,9 +1,28 @@
 //! Shared browser protocol types, URL/upload guards, and CDP key mapping.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub(crate) const PAGE_RUNTIME: &str = include_str!("page_runtime.js");
+
+/// Deterministic 24-hex SHA-256 fingerprint of `page_runtime.js` used for both WS cache
+/// negotiation and isolated-world hot-upgrade detection (replaces static `v === 8`).
+pub(crate) fn runtime_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(PAGE_RUNTIME.as_bytes());
+        digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+/// `page_runtime.js` stamped with its live `runtime_hash()` so any edit automatically
+/// invalidates stale isolated worlds on already-attached tabs.
+pub(crate) fn stamped_page_runtime() -> &'static str {
+    static STAMPED: OnceLock<String> = OnceLock::new();
+    STAMPED.get_or_init(|| PAGE_RUNTIME.replace("__NOVA_RUNTIME_HASH__", runtime_hash()))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +58,16 @@ pub(crate) struct ViewOptions {
     pub max_text_chars: Option<u32>,
     #[serde(default = "default_true")]
     pub screenshot: bool,
+    /// When true, the backend observes DOM first and only captures a screenshot if a visual
+    /// trigger fires (first frame, URL/overlay change, canvas, low DOM coverage, authGate, error).
+    #[serde(default)]
+    pub screenshot_auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_url: Option<String>,
+    #[serde(default)]
+    pub prev_overlay: bool,
+    #[serde(default)]
+    pub has_prev_shot: bool,
     #[serde(default = "default_true")]
     pub annotate: bool,
     /// Optional crop in CSS coordinates `(x, y, width, height)` or element `id` to zoom.
@@ -56,6 +85,10 @@ impl Default for ViewOptions {
             max_items: None,
             max_text_chars: None,
             screenshot: true,
+            screenshot_auto: false,
+            prev_url: None,
+            prev_overlay: false,
+            has_prev_shot: false,
             annotate: true,
             zoom_id: None,
             zoom_rect: None,
@@ -92,6 +125,9 @@ pub(crate) struct RawView {
     pub observe_ms: u64,
     #[serde(default)]
     pub screenshot_b64: Option<String>,
+    /// Raw JPEG bytes delivered over binary WS frames (skips base64 encode/decode & JSON string clones).
+    #[serde(skip)]
+    pub screenshot_bytes: Option<Vec<u8>>,
     #[serde(default)]
     pub screenshot_error: Option<String>,
     /// If zoom_id was requested, the resolved CSS rect `[x, y, w, h]`.
@@ -103,6 +139,24 @@ pub(crate) struct RawView {
     /// Present when a native JS dialog (`alert`/`confirm`/`prompt`/`beforeunload`) is blocking the page.
     #[serde(default)]
     pub dialog: Option<Value>,
+    /// Present when CDP intercepted a native file chooser dialog (`Page.fileChooserOpened`).
+    #[serde(default)]
+    pub file_chooser: Option<Value>,
+    /// Read-only detection of login/CAPTCHA/2FA gates so models hand off gracefully instead of looping.
+    #[serde(default)]
+    pub auth_gate: Option<Value>,
+    /// SPA loading / active XHR / skeleton indicator.
+    #[serde(default)]
+    pub loading_hint: Option<Value>,
+    /// Virtual scroll table / grid metadata when detected.
+    #[serde(default)]
+    pub virtual_grid: Option<Value>,
+    /// Embedded PDF viewer detection metadata.
+    #[serde(default)]
+    pub pdf_info: Option<Value>,
+    /// Observable sub-frames (`[{frameId, url, title}]`) usable by `browser_eval(frameId=...)`.
+    #[serde(default)]
+    pub frames: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,7 +178,17 @@ pub(crate) struct RawActResult {
     #[serde(default)]
     pub dialog: Option<Value>,
     #[serde(default)]
+    pub file_chooser: Option<Value>,
+    #[serde(default)]
     pub recent_errors: Option<Value>,
+    /// Inline `expect` assertion summary (`Some(true)` all passed, `Some(false)` failed).
+    #[serde(default)]
+    pub verified: Option<bool>,
+    #[serde(default)]
+    pub expect_results: Vec<Value>,
+    /// Result payload from `collect_list` step(s).
+    #[serde(default)]
+    pub collected: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -164,10 +228,20 @@ pub(crate) enum Step {
         y: Option<f64>,
     },
     Drag {
-        x1: f64,
-        y1: f64,
-        x2: f64,
-        y2: f64,
+        #[serde(default)]
+        x1: Option<f64>,
+        #[serde(default)]
+        y1: Option<f64>,
+        #[serde(default)]
+        x2: Option<f64>,
+        #[serde(default)]
+        y2: Option<f64>,
+        #[serde(default, alias = "fromId", rename = "fromId")]
+        from_id: Option<u32>,
+        #[serde(default, alias = "toId", rename = "toId")]
+        to_id: Option<u32>,
+        #[serde(default)]
+        mode: Option<String>,
         #[serde(default, alias = "durationMs", rename = "durationMs")]
         duration_ms: Option<u64>,
     },
@@ -182,12 +256,56 @@ pub(crate) enum Step {
         x: Option<f64>,
         #[serde(default)]
         y: Option<f64>,
+        #[serde(default)]
+        axis: Option<String>,
     },
     Press {
         key: String,
     },
     Wait {
         ms: u64,
+    },
+    WaitUntil {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default, alias = "goneText", rename = "goneText")]
+        gone_text: Option<String>,
+        #[serde(default, alias = "urlContains", rename = "urlContains")]
+        url_contains: Option<String>,
+        #[serde(default, alias = "networkIdle", rename = "networkIdle")]
+        network_idle: Option<bool>,
+        #[serde(default, alias = "timeoutMs", rename = "timeoutMs")]
+        timeout_ms: Option<u64>,
+    },
+    Expect {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default, alias = "goneText", rename = "goneText")]
+        gone_text: Option<String>,
+        #[serde(default, alias = "urlContains", rename = "urlContains")]
+        url_contains: Option<String>,
+        #[serde(default)]
+        id: Option<u32>,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    CollectList {
+        #[serde(default, alias = "containerSelector", rename = "containerSelector")]
+        container_selector: Option<String>,
+        #[serde(default, alias = "itemSelector", rename = "itemSelector")]
+        item_selector: Option<String>,
+        #[serde(default)]
+        id: Option<u32>,
+        #[serde(default, alias = "maxItems", rename = "maxItems")]
+        max_items: Option<u32>,
+        #[serde(default, alias = "maxScrolls", rename = "maxScrolls")]
+        max_scrolls: Option<u32>,
+        #[serde(default, alias = "scrollStep", rename = "scrollStep")]
+        scroll_step: Option<i32>,
     },
     Upload {
         #[serde(default)]
@@ -232,20 +350,54 @@ pub(crate) fn normalized_url(raw: &str) -> Result<tauri::Url, String> {
 }
 
 pub(crate) fn upload_files(root: &Path, files: &[String]) -> Result<Vec<String>, String> {
+    upload_files_with_allowlist(root, files, &[], &[])
+}
+
+/// Validates upload file paths strictly against:
+/// 1) `<cwd>` (`root`),
+/// 2) explicitly allowlisted session directories (e.g. `<config_dir>/headless-downloads`),
+/// 3) exact canonical file paths downloaded during this session (never broad `~/Downloads`).
+pub(crate) fn upload_files_with_allowlist(
+    root: &Path,
+    files: &[String],
+    extra_dirs: &[PathBuf],
+    extra_files: &[PathBuf],
+) -> Result<Vec<String>, String> {
     if files.is_empty() || files.len() > 16 {
         return Err("upload 需要 1–16 个文件".into());
     }
     let root = dunce::canonicalize(root).map_err(|e| format!("上传目录不可用：{e}"))?;
+    let canon_dirs: Vec<PathBuf> = extra_dirs
+        .iter()
+        .filter_map(|d| dunce::canonicalize(d).ok())
+        .filter(|d| d.is_dir())
+        .collect();
+    let canon_files: Vec<PathBuf> = extra_files
+        .iter()
+        .filter_map(|f| dunce::canonicalize(f).ok())
+        .filter(|f| f.is_file())
+        .collect();
     files
         .iter()
         .map(|file| {
-            if file.trim().is_empty() {
+            let trimmed = file.trim();
+            if trimmed.is_empty() {
                 return Err("上传路径不能为空".into());
             }
-            let path = dunce::canonicalize(root.join(file))
+            let candidate = Path::new(trimmed);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                root.join(candidate)
+            };
+            let path = dunce::canonicalize(&joined)
                 .map_err(|e| format!("上传文件不可用：{e}"))?;
-            if !path.starts_with(&root) || !path.is_file() {
-                return Err("只能上传当前工作目录内的普通文件".into());
+            let allowed = path.is_file()
+                && (path.starts_with(&root)
+                    || canon_dirs.iter().any(|d| path.starts_with(d))
+                    || canon_files.iter().any(|f| *f == path));
+            if !allowed {
+                return Err("只能上传当前工作目录、无头下载目录或本会话已下载的普通文件".into());
             }
             std::fs::File::open(&path).map_err(|e| format!("上传文件不可读：{e}"))?;
             path.to_str()
@@ -409,5 +561,50 @@ mod tests {
         assert!(normalized_url("file:///C:/a").is_err());
         assert!(normalized_url("javascript:alert(1)").is_err());
         assert!(normalized_url("https://u:p@example.com").is_err());
+    }
+
+    #[test]
+    fn upload_allowlist_permits_cwd_headless_downloads_and_exact_downloaded_file_only() {
+        let cwd = tempfile::tempdir().unwrap();
+        let dl_dir = tempfile::tempdir().unwrap();
+        let user_dl = tempfile::tempdir().unwrap();
+        let cwd_file = cwd.path().join("a.txt");
+        let headless_file = dl_dir.path().join("report.pdf");
+        let exact_dl_file = user_dl.path().join("invoice.csv");
+        let other_dl_file = user_dl.path().join("secret.key");
+        std::fs::write(&cwd_file, b"cwd").unwrap();
+        std::fs::write(&headless_file, b"pdf").unwrap();
+        std::fs::write(&exact_dl_file, b"csv").unwrap();
+        std::fs::write(&other_dl_file, b"secret").unwrap();
+
+        let ok = upload_files_with_allowlist(
+            cwd.path(),
+            &[
+                "a.txt".into(),
+                headless_file.to_string_lossy().into_owned(),
+                exact_dl_file.to_string_lossy().into_owned(),
+            ],
+            &[dl_dir.path().to_path_buf()],
+            &[exact_dl_file.clone()],
+        );
+        assert_eq!(ok.unwrap().len(), 3);
+
+        // Unrelated sibling file in user_dl must still be refused!
+        let denied = upload_files_with_allowlist(
+            cwd.path(),
+            &[other_dl_file.to_string_lossy().into_owned()],
+            &[dl_dir.path().to_path_buf()],
+            &[exact_dl_file],
+        );
+        assert!(denied.is_err(), "sibling file outside exact downloaded allowlist must be rejected");
+    }
+
+    #[test]
+    fn stamped_page_runtime_injects_sha256_hash_marker() {
+        let hash = runtime_hash();
+        assert_eq!(hash.len(), 24);
+        let stamped = stamped_page_runtime();
+        assert!(stamped.contains(hash));
+        assert!(!stamped.contains("__NOVA_RUNTIME_HASH__"));
     }
 }

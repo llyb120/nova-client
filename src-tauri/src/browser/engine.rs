@@ -1,14 +1,17 @@
 //! Unified pointer-driven browser engine shared by Headless Chrome (direct CDP WS)
 //! and Real Chrome (extension persistent WS).
 use crate::browser::{
-    annotate::{process_screenshot_with_guard, ShotMapping, SomBox},
+    annotate::{process_screenshot_bytes_with_guard, process_screenshot_with_guard, ShotMapping, SomBox},
     cdp_direct, ext_ws,
-    protocol::{key_spec, normalized_url, upload_files, RawActResult, RawView, Step, TabInfo, ViewOptions},
+    protocol::{
+        key_spec, normalized_url, upload_files, upload_files_with_allowlist, RawActResult, RawView,
+        Step, TabInfo, ViewOptions,
+    },
     tools,
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,32 +22,56 @@ use std::{
 use tauri::{AppHandle, Listener, Manager};
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
-const SNAPSHOT_MAX: usize = 16;
+const SNAPSHOT_MAX: usize = 64;
+const SNAPSHOT_PER_OWNER_MAX: usize = 8;
 const SNAPSHOT_TTL: Duration = Duration::from_secs(180);
 const ACTIVE_TABS_MAX: usize = 256;
+const EVAL_SPILL_BYTES: usize = 65_536;
+const LIST_SPILL_BYTES: usize = 32_768;
+
+#[derive(Clone)]
+struct ActiveTabBinding {
+    tag: String,
+    headless_epoch: u64,
+    last_used: Instant,
+}
 
 #[derive(Clone)]
 struct TabSnapshot {
+    owner_key: String,
     id: String,
     url: String,
     captured: Instant,
+    last_used: Instant,
     viewport: [f64; 3],
     scroll: [f64; 4],
     overlay_open: bool,
     item_sig: u64,
     mapping: Option<ShotMapping>,
     items: Vec<Value>,
+    item_lines: Vec<(u32, String)>,
     delivered: Option<crate::visual_guard::Delivered>,
 }
 
-#[derive(Default)]
 pub(crate) struct EngineState {
+    started_ms: i64,
     /// Fine-grained per-`(mode, tab)` async mutexes replacing global serialization.
     tab_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// `"{owner}:{root}" -> active tab tag`
-    active_tabs: Mutex<HashMap<String, String>>,
-    /// `"{owner}:{root}:{tag}" -> latest TabSnapshot` (bounded LRU <= 16 + TTL 180s)
+    /// `"{owner}:{root}" -> active tab binding (with headless epoch + LRU timestamp)`
+    active_tabs: Mutex<HashMap<String, ActiveTabBinding>>,
+    /// `"{owner}:{root}:{tag}" -> latest TabSnapshot` (true LRU <= 64, <= 8 per owner, TTL 180s)
     snapshots: Mutex<HashMap<String, TabSnapshot>>,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            started_ms: chrono::Utc::now().timestamp_millis(),
+            tab_locks: Mutex::new(HashMap::new()),
+            active_tabs: Mutex::new(HashMap::new()),
+            snapshots: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 impl EngineState {
@@ -60,14 +87,46 @@ impl EngineState {
             .clone()
     }
 
+    /// True-LRU read: updates `last_used` so frequently read snapshots stay warm.
+    fn get_snapshot(&self, key: &str) -> Option<TabSnapshot> {
+        let mut snaps = self.snapshots.lock().unwrap();
+        let expired = snaps.get(key).is_some_and(|s| s.captured.elapsed() > SNAPSHOT_TTL);
+        if expired {
+            snaps.remove(key);
+            return None;
+        }
+        let snap = snaps.get_mut(key)?;
+        snap.last_used = Instant::now();
+        Some(snap.clone())
+    }
+
     fn insert_snapshot(&self, key: String, snap: TabSnapshot) {
+        let owner_key = snap.owner_key.clone();
         let mut snaps = self.snapshots.lock().unwrap();
         snaps.insert(key, snap);
         snaps.retain(|_, v| v.captured.elapsed() <= SNAPSHOT_TTL);
+        // Per-owner quota prevents one chat/subagent from starving all others.
+        loop {
+            let owner_count = snaps.values().filter(|v| v.owner_key == owner_key).count();
+            if owner_count <= SNAPSHOT_PER_OWNER_MAX {
+                break;
+            }
+            let oldest_owner = snaps
+                .iter()
+                .filter(|(_, v)| v.owner_key == owner_key)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_owner {
+                snaps.remove(&k);
+            } else {
+                break;
+            }
+        }
+        // Global true-LRU eviction by `last_used`
         while snaps.len() > SNAPSHOT_MAX {
             let oldest = snaps
                 .iter()
-                .min_by_key(|(_, v)| v.captured)
+                .min_by_key(|(_, v)| v.last_used)
                 .map(|(k, _)| k.clone());
             if let Some(k) = oldest {
                 snaps.remove(&k);
@@ -78,18 +137,19 @@ impl EngineState {
     }
 }
 
+fn key_matches_thread(key: &str, thread_id: &str) -> bool {
+    key == thread_id
+        || key.starts_with(&format!("ui:{thread_id}:"))
+        || key.starts_with(&format!("{thread_id}:"))
+}
+
 pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
     if thread_id.trim().is_empty() {
         return;
     }
     let Some(state) = app.try_state::<EngineState>() else { return };
-    let matches_thread = |k: &str| {
-        k.starts_with(&format!("ui:{thread_id}:"))
-            || k.starts_with(&format!("{thread_id}:"))
-            || k.contains(thread_id)
-    };
-    state.active_tabs.lock().unwrap().retain(|k, _| !matches_thread(k));
-    state.snapshots.lock().unwrap().retain(|k, _| !matches_thread(k));
+    state.active_tabs.lock().unwrap().retain(|k, _| !key_matches_thread(k, thread_id));
+    state.snapshots.lock().unwrap().retain(|k, _| !key_matches_thread(k, thread_id));
 }
 
 fn items_signature(items: &[Value]) -> u64 {
@@ -179,23 +239,39 @@ fn shot_dir(app: &AppHandle, owner: &str) -> PathBuf {
     }
 }
 
-fn bind_tab(state: &EngineState, skey: &str, tag: &str) {
+fn bind_tab(state: &EngineState, skey: &str, tag: &str, headless_epoch: u64) {
     let mut active = state.active_tabs.lock().unwrap();
     if active.len() >= ACTIVE_TABS_MAX && !active.contains_key(skey) {
-        if let Some(first_key) = active.keys().next().cloned() {
-            active.remove(&first_key);
+        if let Some(oldest_key) = active
+            .iter()
+            .min_by_key(|(_, b)| b.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            active.remove(&oldest_key);
         }
     }
-    active.insert(skey.to_string(), tag.to_string());
+    active.insert(
+        skey.to_string(),
+        ActiveTabBinding {
+            tag: tag.to_string(),
+            headless_epoch: if tag.starts_with('H') { headless_epoch } else { 0 },
+            last_used: Instant::now(),
+        },
+    );
 }
 
-fn resolve_tab(state: &EngineState, skey: &str, explicit: Option<&str>) -> Result<String, String> {
+fn resolve_tab(
+    state: &EngineState,
+    skey: &str,
+    explicit: Option<&str>,
+    current_headless_epoch: Option<u64>,
+) -> Result<String, String> {
     if let Some(tag) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         if tag.strip_prefix('C').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
             let active = state.active_tabs.lock().unwrap();
             let (_, client) = active
                 .get(skey)
-                .and_then(|t| t.strip_prefix('C'))
+                .and_then(|b| b.tag.strip_prefix('C'))
                 .and_then(|t| t.split_once('-'))
                 .filter(|(n, id)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !id.is_empty())
                 .ok_or_else(|| format!("短标签 {tag} 缺少浏览器标识；请调用 browser_tabs(action=\"list\") 并使用返回的完整 tag，无需重新打开网页"))?;
@@ -203,13 +279,84 @@ fn resolve_tab(state: &EngineState, skey: &str, explicit: Option<&str>) -> Resul
         }
         return Ok(tag.to_string());
     }
-    state
-        .active_tabs
-        .lock()
-        .unwrap()
-        .get(skey)
-        .cloned()
-        .ok_or_else(|| "尚未绑定标签页；请先调用 browser_tabs(action=\"list\") 查找或 browser_tabs(action=\"open\", url=...) 打开网页".into())
+    let mut active = state.active_tabs.lock().unwrap();
+    if let Some(binding) = active.get_mut(skey) {
+        if let Some(cur_ep) = current_headless_epoch {
+            if binding.tag.starts_with('H') && binding.headless_epoch != 0 && cur_ep != 0 && binding.headless_epoch != cur_ep {
+                let stale_tag = binding.tag.clone();
+                active.remove(skey);
+                drop(active);
+                state.snapshots.lock().unwrap().remove(&format!("{skey}:{stale_tag}"));
+                return Err("无头浏览器进程已重启，原标签页上下文已失效；请重新调用 browser_tabs(action=\"open\", url=...) 或 browser_tabs(action=\"list\") 打开页面".into());
+            }
+        }
+        binding.last_used = Instant::now();
+        return Ok(binding.tag.clone());
+    }
+    Err("尚未绑定标签页；请先调用 browser_tabs(action=\"list\") 查找或 browser_tabs(action=\"open\", url=...) 打开网页".into())
+}
+
+fn parse_screenshot_arg(val: Option<&Value>, default_bool: bool) -> (bool, bool) {
+    match val {
+        Some(Value::Bool(b)) => (*b, false),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("auto") => (true, true),
+        _ => (default_bool, false),
+    }
+}
+
+fn extract_raw_view(mut val: Value, binary: Option<Vec<u8>>, nested_key: Option<&str>) -> Option<RawView> {
+    let view_val = match nested_key {
+        Some(k) => val.as_object_mut()?.remove(k)?,
+        None => val,
+    };
+    let mut raw: RawView = serde_json::from_value(view_val).ok()?;
+    if binary.is_some() {
+        raw.screenshot_bytes = binary;
+    }
+    Some(raw)
+}
+
+fn strip_coords_tail(line: &str) -> &str {
+    line.rsplit_once(" @(").map(|(head, _)| head).unwrap_or(line)
+}
+
+fn compute_elements_diff(prev: &[(u32, String)], curr: &[(u32, String)]) -> Option<String> {
+    let prev_map: HashMap<u32, &str> = prev.iter().map(|(id, l)| (*id, l.as_str())).collect();
+    let curr_ids: HashSet<u32> = curr.iter().map(|(id, _)| *id).collect();
+    let mut diffs: Vec<String> = Vec::new();
+    for (id, line) in curr {
+        match prev_map.get(id) {
+            None => diffs.push(format!("+ {line}")),
+            Some(old_line) => {
+                if strip_coords_tail(old_line) != strip_coords_tail(line) {
+                    diffs.push(format!("~ {line}"));
+                }
+            }
+        }
+    }
+    for (id, old_line) in prev {
+        if !curr_ids.contains(id) {
+            let short = strip_coords_tail(old_line);
+            let clipped: String = short.chars().take(80).collect();
+            diffs.push(format!("- {clipped}"));
+        }
+    }
+    if diffs.is_empty() {
+        return None;
+    }
+    let total = diffs.len();
+    if total > 40 {
+        diffs.truncate(40);
+        diffs.push(format!("... (+{} more changes)", total - 40));
+    }
+    Some(diffs.join("\n"))
+}
+
+fn spill_json_file(app: &AppHandle, owner: &str, prefix: &str, json_text: &str) -> Result<String, String> {
+    let dir = shot_dir(app, owner);
+    let path = dir.join(format!("{prefix}-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&path, json_text.as_bytes()).map_err(|e| format!("写入临时结果文件失败：{e}"))?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 pub(crate) fn is_headless_for(owner: &str) -> bool {
@@ -304,30 +451,36 @@ async fn exec_tabs(
     let with_view = args["view"].as_bool().unwrap_or(true);
     let view_opts = ViewOptions::default();
     let mode = if headless { "headless" } else { "real" };
+    let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
     let lock_key = match action {
         "list" | "open" => "_tabs".to_string(),
-        _ => resolve_tab(state, skey, args["tab"].as_str()).unwrap_or_else(|_| "_tabs".to_string()),
+        _ => resolve_tab(state, skey, args["tab"].as_str(), cur_epoch).unwrap_or_else(|_| "_tabs".to_string()),
     };
     let tab_mutex = state.lock_for(mode, &lock_key);
     let guard = tab_mutex.lock().await;
 
     if headless {
         let client = cdp_direct::ensure_headless(app).await?;
+        let epoch = cdp_direct::headless_epoch(app);
         match action {
             "list" => {
+                // Purge stale active bindings from an older crashed headless epoch
+                state.active_tabs.lock().unwrap().retain(|_, b| {
+                    !(b.tag.starts_with('H') && b.headless_epoch != 0 && b.headless_epoch != epoch)
+                });
                 let mut tabs = client.list_tabs();
                 if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     let ql = q.to_lowercase();
                     tabs.retain(|t| t.title.to_lowercase().contains(&ql) || t.url.to_lowercase().contains(&ql));
                     if tabs.len() == 1 && tabs[0].controllable {
                         let tag = tabs[0].tag.clone();
-                        bind_tab(state, skey, &tag);
+                        bind_tab(state, skey, &tag, epoch);
                         cdp_direct::claim_tab(app, owner, &tag);
                         let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
-                        let raw_opt = if with_view { client.view(&tag, &view_opts).await.ok() } else { None };
+                        let raw_opt = if with_view { client.view_cancellable(&tag, &view_opts, cancelled).await.ok() } else { None };
                         drop(guard);
                         if let Some(raw) = raw_opt {
-                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
                             merge_object(&mut out, formatted);
                         }
                         return Ok(out);
@@ -339,11 +492,11 @@ async fn exec_tabs(
                 let url = args["url"].as_str().unwrap_or("about:blank");
                 let tab = client.open_tab(url).await?;
                 let tag = tab.tag.clone();
-                bind_tab(state, skey, &tag);
+                bind_tab(state, skey, &tag, epoch);
                 cdp_direct::claim_tab(app, owner, &tag);
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&client.list_tabs()) });
                 let view_res = if with_view && url != "about:blank" {
-                    Some(client.view(&tag, &view_opts).await)
+                    Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
                 } else {
                     None
                 };
@@ -351,7 +504,7 @@ async fn exec_tabs(
                 if let Some(res) = view_res {
                     match res {
                         Ok(raw) => {
-                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
                             merge_object(&mut out, formatted);
                         }
                         Err(e) => out["viewError"] = json!(e),
@@ -360,7 +513,7 @@ async fn exec_tabs(
                 Ok(out)
             }
             "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
-                let tag = resolve_tab(state, skey, args["tab"].as_str())?;
+                let tag = resolve_tab(state, skey, args["tab"].as_str(), Some(epoch))?;
                 match action {
                     "goto" => {
                         let url = args["url"].as_str().ok_or("goto 需要 url")?;
@@ -369,7 +522,7 @@ async fn exec_tabs(
                     "switch" => client.select_tab(&tag).await?,
                     "close" => {
                         client.close_tab(&tag).await?;
-                        state.active_tabs.lock().unwrap().retain(|k, v| !(k == skey && v == &tag));
+                        state.active_tabs.lock().unwrap().retain(|k, b| !(k == skey && b.tag == tag));
                         state.snapshots.lock().unwrap().remove(&format!("{skey}:{tag}"));
                         return Ok(json!({ "closed": tag, "tabs": compact_tabs(&client.list_tabs()) }));
                     }
@@ -378,11 +531,11 @@ async fn exec_tabs(
                     "reload" => client.reload(&tag).await?,
                     _ => unreachable!(),
                 }
-                bind_tab(state, skey, &tag);
+                bind_tab(state, skey, &tag, epoch);
                 cdp_direct::claim_tab(app, owner, &tag);
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&client.list_tabs()) });
                 let view_res = if with_view {
-                    Some(client.view(&tag, &view_opts).await)
+                    Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
                 } else {
                     None
                 };
@@ -390,7 +543,7 @@ async fn exec_tabs(
                 if let Some(res) = view_res {
                     match res {
                         Ok(raw) => {
-                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
                             merge_object(&mut out, formatted);
                         }
                         Err(e) => out["viewError"] = json!(e),
@@ -401,7 +554,7 @@ async fn exec_tabs(
             _ => Err(format!("未知 action：{action}")),
         }
     } else {
-        // Real Chrome via persistent WebSocket extension
+        // Real Chrome via persistent WebSocket extension (supports binary screenshot frames!)
         match action {
             "list" => {
                 let filter = args["incognito"].as_bool().map_or_else(|| json!({}), |v| json!({ "incognito": v }));
@@ -413,19 +566,19 @@ async fn exec_tabs(
                     tabs.retain(|t| t.title.to_lowercase().contains(&ql) || t.url.to_lowercase().contains(&ql));
                     if tabs.len() == 1 && tabs[0].controllable {
                         let tag = tabs[0].tag.clone();
-                        bind_tab(state, skey, &tag);
+                        bind_tab(state, skey, &tag, 0);
                         let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
                         let raw_opt = if with_view {
-                            ext_ws::request_cancellable(app, "view", json!({ "tabTag": tag, "viewOpts": view_opts }), cancelled)
+                            ext_ws::request_with_binary_cancellable(app, "view", json!({ "tabTag": tag, "viewOpts": view_opts }), cancelled)
                                 .await
                                 .ok()
-                                .and_then(|v| serde_json::from_value::<RawView>(v).ok())
+                                .and_then(|(val, bin)| extract_raw_view(val, bin, None))
                         } else {
                             None
                         };
                         drop(guard);
                         if let Some(raw) = raw_opt {
-                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
                             merge_object(&mut out, formatted);
                         }
                         return Ok(out);
@@ -442,21 +595,21 @@ async fn exec_tabs(
                 if with_view && url.is_some() {
                     payload["viewOpts"] = serde_json::to_value(&view_opts).unwrap();
                 }
-                let res = ext_ws::request_cancellable(app, "open", payload, cancelled).await?;
-                let tag = res["tabTag"].as_str().ok_or("打开标签失败")?.to_string();
-                bind_tab(state, skey, &tag);
-                let tabs: Vec<TabInfo> = serde_json::from_value(res["tabs"].clone()).unwrap_or_default();
+                let (val, bin) = ext_ws::request_with_binary_cancellable(app, "open", payload, cancelled).await?;
+                let tag = val["tabTag"].as_str().ok_or("打开标签失败")?.to_string();
+                bind_tab(state, skey, &tag, 0);
+                let tabs: Vec<TabInfo> = serde_json::from_value(val["tabs"].clone()).unwrap_or_default();
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
-                let raw_opt = serde_json::from_value::<RawView>(res["view"].clone()).ok();
+                let raw_opt = extract_raw_view(val, bin, Some("view"));
                 drop(guard);
                 if let Some(raw) = raw_opt {
-                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
                     merge_object(&mut out, formatted);
                 }
                 Ok(out)
             }
             "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
-                let tag = resolve_tab(state, skey, args["tab"].as_str())?;
+                let tag = resolve_tab(state, skey, args["tab"].as_str(), None)?;
                 let op = match action {
                     "switch" => "select_tab",
                     "close" => "close_tab",
@@ -470,19 +623,19 @@ async fn exec_tabs(
                 if action != "close" && with_view {
                     payload["viewOpts"] = serde_json::to_value(&view_opts).unwrap();
                 }
-                let res = ext_ws::request_cancellable(app, op, payload, cancelled).await?;
-                let tabs: Vec<TabInfo> = serde_json::from_value(res["tabs"].clone()).unwrap_or_default();
+                let (val, bin) = ext_ws::request_with_binary_cancellable(app, op, payload, cancelled).await?;
+                let tabs: Vec<TabInfo> = serde_json::from_value(val["tabs"].clone()).unwrap_or_default();
                 if action == "close" {
-                    state.active_tabs.lock().unwrap().retain(|k, v| !(k == skey && v == &tag));
+                    state.active_tabs.lock().unwrap().retain(|k, b| !(k == skey && b.tag == tag));
                     state.snapshots.lock().unwrap().remove(&format!("{skey}:{tag}"));
                     return Ok(json!({ "closed": tag, "tabs": compact_tabs(&tabs) }));
                 }
-                bind_tab(state, skey, &tag);
+                bind_tab(state, skey, &tag, 0);
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
-                let raw_opt = serde_json::from_value::<RawView>(res["view"].clone()).ok();
+                let raw_opt = extract_raw_view(val, bin, Some("view"));
                 drop(guard);
                 if let Some(raw) = raw_opt {
-                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
                     merge_object(&mut out, formatted);
                 }
                 Ok(out)
@@ -501,21 +654,34 @@ async fn exec_view(
     args: &Value,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
-    let tag = resolve_tab(state, skey, args["tab"].as_str())?;
-    bind_tab(state, skey, &tag);
+    let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
+    let tag = resolve_tab(state, skey, args["tab"].as_str(), cur_epoch)?;
+    bind_tab(state, skey, &tag, cur_epoch.unwrap_or(0));
+
+    let snap_key = format!("{skey}:{tag}");
+    let prev_snap = state.get_snapshot(&snap_key);
+    let (want_shot, is_auto) = parse_screenshot_arg(args.get("screenshot"), true);
+    let diff_requested = args["diff"] == true;
 
     let mut opts = ViewOptions {
         scope: args["scope"].as_str().map(str::to_string),
         query: args["query"].as_str().map(str::to_string),
         max_items: args["maxItems"].as_u64().map(|n| n as u32),
         max_text_chars: args["maxTextChars"].as_u64().map(|n| n as u32),
-        screenshot: args["screenshot"].as_bool().unwrap_or(true),
+        screenshot: want_shot,
+        screenshot_auto: is_auto,
         annotate: true,
         zoom_id: None,
         zoom_rect: None,
+        prev_url: prev_snap.as_ref().map(|s| s.url.clone()),
+        prev_overlay: prev_snap.as_ref().is_some_and(|s| s.overlay_open),
+        has_prev_shot: prev_snap.as_ref().is_some_and(|s| s.mapping.is_some()),
     };
 
     if let Some(zoom) = args.get("zoom").and_then(Value::as_object) {
+        // Explicit zoom always requires a screenshot
+        opts.screenshot = true;
+        opts.screenshot_auto = false;
         if let Some(id) = zoom.get("id").and_then(Value::as_u64) {
             opts.zoom_id = Some(id as u32);
         } else if let (Some(x), Some(y), Some(w), Some(h)) = (
@@ -524,22 +690,13 @@ async fn exec_view(
             zoom.get("width").and_then(Value::as_f64),
             zoom.get("height").and_then(Value::as_f64),
         ) {
-            // Map image pixel zoom rect -> CSS coordinates using latest snapshot mapping.
-            let snap_key = format!("{skey}:{tag}");
-            let css_rect = state
-                .snapshots
-                .lock()
-                .unwrap()
-                .get(&snap_key)
-                .and_then(|s| s.mapping.as_ref())
-                .map(|m| -> Result<[f64; 4], String> {
-                    let (cx0, cy0) = m.image_to_css(x, y)?;
-                    let (cx1, cy1) = m.image_to_css((x + w).min(m.pixel_width as f64), (y + h).min(m.pixel_height as f64))?;
-                    Ok([cx0, cy0, (cx1 - cx0).max(1.0), (cy1 - cy0).max(1.0)])
-                })
-                .transpose()?
-                .unwrap_or([x, y, w, h]);
-            opts.zoom_rect = Some(css_rect);
+            // Map image pixel zoom rect -> CSS coordinates using latest snapshot mapping (never silent identity fallback!).
+            let Some(m) = prev_snap.as_ref().and_then(|s| s.mapping.as_ref()) else {
+                return Err("当前标签页缺少最新截图坐标映射（可能已过期或上次未截图），无法按像素区域 zoom；请先调用 browser_view(screenshot=true) 或改用 zoom.id".into());
+            };
+            let (cx0, cy0) = m.image_to_css(x, y)?;
+            let (cx1, cy1) = m.image_to_css((x + w).min(m.pixel_width as f64), (y + h).min(m.pixel_height as f64))?;
+            opts.zoom_rect = Some([cx0, cy0, (cx1 - cx0).max(1.0), (cy1 - cy0).max(1.0)]);
         }
     }
 
@@ -549,16 +706,20 @@ async fn exec_view(
         let _guard = tab_mutex.lock().await;
         if headless {
             let client = cdp_direct::ensure_headless(app).await?;
+            let epoch = cdp_direct::headless_epoch(app);
+            bind_tab(state, skey, &tag, epoch);
             cdp_direct::claim_tab(app, owner, &tag);
-            client.view(&tag, &opts).await?
+            client.view_cancellable(&tag, &opts, cancelled).await?
         } else {
-            let val = ext_ws::request_cancellable(app, "view", json!({ "tabTag": tag, "viewOpts": opts }), cancelled).await?;
-            serde_json::from_value(val).map_err(|e| format!("解析页面视图失败：{e}"))?
+            let (val, bin) = ext_ws::request_with_binary_cancellable(app, "view", json!({ "tabTag": tag, "viewOpts": opts }), cancelled).await?;
+            extract_raw_view(val, bin, None).ok_or("解析页面视图失败")?
         }
     };
 
     let track_stream = opts.query.as_deref().is_none_or(str::is_empty) && opts.zoom_id.is_none() && opts.zoom_rect.is_none();
-    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, track_stream).await?;
+    let shot_skipped = raw.screenshot_b64.is_none() && raw.screenshot_bytes.is_none();
+    let use_diff = diff_requested || (is_auto && shot_skipped);
+    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, track_stream, use_diff).await?;
     Ok(formatted)
 }
 
@@ -573,22 +734,28 @@ async fn exec_act(
     args: &Value,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
-    let tag = resolve_tab(state, skey, args["tab"].as_str())?;
-    bind_tab(state, skey, &tag);
+    let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
+    let tag = resolve_tab(state, skey, args["tab"].as_str(), cur_epoch)?;
+    bind_tab(state, skey, &tag, cur_epoch.unwrap_or(0));
 
     let snap_key = format!("{skey}:{tag}");
-    let prev_snap = state.snapshots.lock().unwrap().get(&snap_key).cloned();
+    let prev_snap = state.get_snapshot(&snap_key);
     let mapping = prev_snap.as_ref().and_then(|s| s.mapping.clone());
 
     let raw_steps = args["steps"].as_array().ok_or("缺少 steps")?;
     let mut steps: Vec<Step> = Vec::with_capacity(raw_steps.len());
     let mut uses_raw_coords = false;
+    let mut needs_visual_step = false;
     for raw in raw_steps {
         let mut step: Step = serde_json::from_value(raw.clone())
             .map_err(|e| format!("动作步骤格式无效：{e}"))?;
+        let is_hover = matches!(step, Step::Hover { .. });
         // Validate & map image-pixel coordinates -> CSS viewport coordinates!
         match &mut step {
             Step::Click { id, x, y, .. } | Step::Hover { id, x, y } => {
+                if is_hover {
+                    needs_visual_step = true;
+                }
                 if id.is_none() {
                     uses_raw_coords = true;
                     let (px, py) = (x.ok_or("缺少 id 或 x/y 坐标")?, y.ok_or("缺少 id 或 x/y 坐标")?);
@@ -606,11 +773,24 @@ async fn exec_act(
                     *y = Some(cy);
                 }
             }
-            Step::Drag { x1, y1, x2, y2, .. } => {
-                uses_raw_coords = true;
-                let (cx1, cy1) = map_point(mapping.as_ref(), *x1, *y1)?;
-                let (cx2, cy2) = map_point(mapping.as_ref(), *x2, *y2)?;
-                *x1 = cx1; *y1 = cy1; *x2 = cx2; *y2 = cy2;
+            Step::Drag { x1, y1, x2, y2, from_id, to_id, .. } => {
+                needs_visual_step = true;
+                if from_id.is_none() {
+                    if let (Some(px1), Some(py1)) = (*x1, *y1) {
+                        uses_raw_coords = true;
+                        let (cx1, cy1) = map_point(mapping.as_ref(), px1, py1)?;
+                        *x1 = Some(cx1);
+                        *y1 = Some(cy1);
+                    }
+                }
+                if to_id.is_none() {
+                    if let (Some(px2), Some(py2)) = (*x2, *y2) {
+                        uses_raw_coords = true;
+                        let (cx2, cy2) = map_point(mapping.as_ref(), px2, py2)?;
+                        *x2 = Some(cx2);
+                        *y2 = Some(cy2);
+                    }
+                }
             }
             Step::Scroll { id, x, y, .. } => {
                 if id.is_none() && (x.is_some() || y.is_some()) {
@@ -626,9 +806,46 @@ async fn exec_act(
                 }
             }
             Step::Upload { files, .. } => {
-                *files = upload_files(root, files)?;
+                // Fast path: workspace <cwd>. Fallback: strict session download allowlist (NEVER broad ~/Downloads!).
+                match upload_files(root, files) {
+                    Ok(ok_files) => *files = ok_files,
+                    Err(_) => {
+                        let mut extra_dirs: Vec<PathBuf> = Vec::new();
+                        let mut extra_files: Vec<PathBuf> = Vec::new();
+                        if headless {
+                            let dl_dir = app.state::<crate::AppState>().config_dir.join("headless-downloads");
+                            extra_dirs.push(dl_dir);
+                            if let Some(c) = cdp_direct::current_client(app) {
+                                extra_files.extend(c.completed_download_paths());
+                            }
+                        } else if let Ok(dl) = ext_ws::request_cancellable(
+                            app,
+                            "downloads",
+                            json!({ "since": state.started_ms }),
+                            cancelled,
+                        )
+                        .await
+                        {
+                            if let Some(arr) = dl["downloads"].as_array() {
+                                for d in arr {
+                                    if d["state"].as_str() == Some("complete") && d["exists"] != false {
+                                        if let Some(p) = d["path"].as_str().filter(|s| !s.is_empty()) {
+                                            extra_files.push(PathBuf::from(p));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        *files = upload_files_with_allowlist(root, files, &extra_dirs, &extra_files)?;
+                    }
+                }
             }
-            Step::Wait { .. } | Step::Dismiss | Step::Dialog { .. } => {}
+            Step::Wait { .. }
+            | Step::WaitUntil { .. }
+            | Step::Expect { .. }
+            | Step::CollectList { .. }
+            | Step::Dismiss
+            | Step::Dialog { .. } => {}
         }
         steps.push(step);
     }
@@ -648,17 +865,27 @@ async fn exec_act(
     };
 
     let clipboard_before = crate::clipboard::sequence();
+    let (want_shot, mut is_auto) = parse_screenshot_arg(args.get("screenshot"), true);
+    if is_auto && (uses_raw_coords || needs_visual_step) {
+        is_auto = false;
+    }
     let view_opts = ViewOptions {
-        screenshot: args["screenshot"].as_bool().unwrap_or(true),
+        screenshot: want_shot,
+        screenshot_auto: is_auto,
+        prev_url: prev_snap.as_ref().map(|s| s.url.clone()),
+        prev_overlay: prev_snap.as_ref().is_some_and(|s| s.overlay_open),
+        has_prev_shot: prev_snap.as_ref().is_some_and(|s| s.mapping.is_some()),
         ..Default::default()
     };
 
     let mode = if headless { "headless" } else { "real" };
     let tab_mutex = state.lock_for(mode, &tag);
-    let act_res: RawActResult = {
+    let mut act_res: RawActResult = {
         let _guard = tab_mutex.lock().await;
         if headless {
             let client = cdp_direct::ensure_headless(app).await?;
+            let epoch = cdp_direct::headless_epoch(app);
+            bind_tab(state, skey, &tag, epoch);
             cdp_direct::claim_tab(app, owner, &tag);
             client
                 .act_with_options(&tag, &steps, root, Some(&view_opts), expect_state.as_ref(), cancelled)
@@ -672,15 +899,21 @@ async fn exec_act(
             if let Some(ref exp) = expect_state {
                 payload["expectState"] = exp.clone();
             }
-            let val = ext_ws::request_cancellable(app, "act", payload, cancelled).await?;
-            serde_json::from_value(val).map_err(|e| format!("解析动作结果失败：{e}"))?
+            let (val, bin) = ext_ws::request_with_binary_cancellable(app, "act", payload, cancelled).await?;
+            let mut parsed: RawActResult = serde_json::from_value(val)
+                .map_err(|e| format!("解析动作结果失败：{e}"))?;
+            if let (Some(bytes), Some(ref mut v)) = (bin, parsed.view.as_mut()) {
+                v.screenshot_bytes = Some(bytes);
+            }
+            parsed
         }
     };
 
     // If a single controllable popup tab opened, automatically bind the session to it!
     let final_tag = if act_res.opened_tabs.len() == 1 && act_res.opened_tabs[0].controllable {
         let new_tag = act_res.opened_tabs[0].tag.clone();
-        bind_tab(state, skey, &new_tag);
+        let epoch = if headless { cdp_direct::headless_epoch(app) } else { 0 };
+        bind_tab(state, skey, &new_tag, epoch);
         if headless {
             cdp_direct::claim_tab(app, owner, &new_tag);
         }
@@ -702,6 +935,40 @@ async fn exec_act(
     if let Some(ref dlg) = act_res.dialog {
         out["dialog"] = dlg.clone();
     }
+    if let Some(ref fc) = act_res.file_chooser {
+        out["fileChooser"] = fc.clone();
+    }
+    if let Some(v) = act_res.verified {
+        out["verified"] = json!(v);
+    }
+    if !act_res.expect_results.is_empty() {
+        out["expectResults"] = json!(act_res.expect_results);
+    }
+    if let Some(coll) = act_res.collected.take() {
+        let serialized = serde_json::to_string(&coll).unwrap_or_default();
+        if serialized.len() > LIST_SPILL_BYTES {
+            match spill_json_file(app, owner, "list", &serialized) {
+                Ok(path) => {
+                    let sample: Vec<Value> = coll["items"]
+                        .as_array()
+                        .map(|a| a.iter().take(10).cloned().collect())
+                        .unwrap_or_default();
+                    out["collected"] = json!({
+                        "totalCollected": coll["totalCollected"],
+                        "scrolls": coll["scrolls"],
+                        "reachedEnd": coll["reachedEnd"],
+                        "truncated": true,
+                        "bytes": serialized.len(),
+                        "filePath": path,
+                        "sample": sample,
+                    });
+                }
+                Err(_) => out["collected"] = coll,
+            }
+        } else {
+            out["collected"] = coll;
+        }
+    }
     if let Some(notes) = args.get("notes").filter(|v| !v.is_null()) {
         out["notes"] = notes.clone();
     }
@@ -719,30 +986,79 @@ async fn exec_act(
         .filter_map(|st| trail_step(prev_snap.as_ref().map(|s| s.items.as_slice()).unwrap_or(&[]), st))
         .collect();
 
-    if let Some(raw_view) = act_res.view {
+    if let Some(mut raw_view) = act_res.view {
         let after_url = raw_view.url.clone();
         let after_title = raw_view.title.clone();
         let after_overlay_open = raw_view.overlay.is_some();
         let after_focused = raw_view.focused.clone();
         let after_dialog = raw_view.dialog.clone().or_else(|| act_res.dialog.clone());
+        let after_fc = raw_view.file_chooser.clone().or_else(|| act_res.file_chooser.clone());
         let after_item_sig = items_signature(&raw_view.items);
-        let (formatted, shot_unchanged) =
-            format_view_opts_async(app, state, skey, owner, &final_tag, raw_view, true, true).await?;
-        merge_object(&mut out, formatted);
+        let after_scroll_y = raw_view
+            .scroll_info
+            .as_ref()
+            .and_then(|si| si["y"].as_f64())
+            .unwrap_or(raw_view.scroll[1]);
+        let after_scroll_x = raw_view.scroll[0];
+        let mut shot_taken = raw_view.screenshot_b64.is_some() || raw_view.screenshot_bytes.is_some();
 
-        // Structured post-action delta so LLM & loop-breakers immediately see whether the action took effect!
         let url_changed = prev_snap.as_ref().is_some_and(|p| p.url != after_url);
+        let scroll_changed = prev_snap.as_ref().is_some_and(|p| {
+            (p.scroll[0] - after_scroll_x).abs() > 2.0 || (p.scroll[1] - after_scroll_y).abs() > 2.0
+        });
         let overlay_changed = prev_snap.as_ref().is_some_and(|p| p.overlay_open != after_overlay_open);
         let items_changed = prev_snap.as_ref().is_none_or(|p| p.item_sig != after_item_sig);
-        let changed = url_changed
+
+        // If screenshot="auto" skipped the shot, and the action failed, stalled, or assertion failed -> capture visual fallback!
+        let pre_changed = url_changed
+            || scroll_changed
             || overlay_changed
             || items_changed
-            || !shot_unchanged
             || after_dialog.is_some()
+            || after_fc.is_some()
+            || !act_res.opened_tabs.is_empty();
+        if is_auto && !shot_taken && (!act_res.ok || !pre_changed || act_res.verified == Some(false)) {
+            let fallback_opts = ViewOptions { screenshot: true, ..Default::default() };
+            let fallback_view = {
+                let _guard = tab_mutex.lock().await;
+                if headless {
+                    if let Ok(client) = cdp_direct::ensure_headless(app).await {
+                        client.view_cancellable(&final_tag, &fallback_opts, cancelled).await.ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    ext_ws::request_with_binary_cancellable(app, "view", json!({ "tabTag": final_tag, "viewOpts": fallback_opts }), cancelled)
+                        .await
+                        .ok()
+                        .and_then(|(val, bin)| extract_raw_view(val, bin, None))
+                }
+            };
+            if let Some(fv) = fallback_view {
+                raw_view = fv;
+                shot_taken = raw_view.screenshot_b64.is_some() || raw_view.screenshot_bytes.is_some();
+            }
+        }
+
+        let use_diff = is_auto && !shot_taken;
+        let (formatted, shot_unchanged) =
+            format_view_opts_async(app, state, skey, owner, &final_tag, raw_view, true, true, use_diff).await?;
+        merge_object(&mut out, formatted);
+
+        // Structured post-action delta: when screenshot=false (shot_taken=false), never falsely claim visual_changed!
+        let visual_changed = shot_taken && !shot_unchanged;
+        let changed = url_changed
+            || scroll_changed
+            || overlay_changed
+            || items_changed
+            || visual_changed
+            || after_dialog.is_some()
+            || after_fc.is_some()
             || !act_res.opened_tabs.is_empty();
         let mut delta = json!({
             "changed": changed,
             "urlChanged": url_changed,
+            "scrollChanged": scroll_changed,
             "overlayChanged": overlay_changed,
         });
         if let Some(f) = after_focused {
@@ -750,6 +1066,9 @@ async fn exec_act(
         }
         if let Some(d) = after_dialog {
             delta["dialog"] = d;
+        }
+        if let Some(fc) = after_fc {
+            delta["fileChooser"] = fc;
         }
         if !act_res.ok || !changed {
             if let Some(ref errs) = act_res.recent_errors {
@@ -779,54 +1098,82 @@ async fn exec_eval(
     args: &Value,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
-    let tag = resolve_tab(state, skey, args["tab"].as_str())?;
-    bind_tab(state, skey, &tag);
+    let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
+    let tag = resolve_tab(state, skey, args["tab"].as_str(), cur_epoch)?;
+    bind_tab(state, skey, &tag, cur_epoch.unwrap_or(0));
     let code = args["code"].as_str().ok_or("缺少 code")?;
+    let frame_id = args["frameId"].as_str();
+    let element_id = args["elementId"].as_u64().map(|n| n as u32);
     let with_view = args["view"].as_bool().unwrap_or(false);
     let mode = if headless { "headless" } else { "real" };
     let tab_mutex = state.lock_for(mode, &tag);
 
-    if headless {
-        let (mut res, raw_opt) = {
-            let _guard = tab_mutex.lock().await;
-            let client = cdp_direct::ensure_headless(app).await?;
-            cdp_direct::claim_tab(app, owner, &tag);
-            let mut res = client.eval(&tag, code, with_view).await?;
-            res["tab"] = json!(tag);
-            let raw_opt = res
-                .as_object_mut()
-                .and_then(|o| o.remove("rawView"))
-                .and_then(|v| serde_json::from_value::<RawView>(v).ok());
-            (res, raw_opt)
-        };
-        if let Some(raw) = raw_opt {
-            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
-            merge_object(&mut res, formatted);
-        }
-        Ok(res)
-    } else {
-        let (mut res, raw_opt) = {
-            let _guard = tab_mutex.lock().await;
-            let mut res = ext_ws::request_cancellable(
-                app,
-                "eval",
-                json!({ "tabTag": tag, "code": code, "withView": with_view }),
-                cancelled,
-            )
+    let (mut res, raw_opt) = if headless {
+        let _guard = tab_mutex.lock().await;
+        let client = cdp_direct::ensure_headless(app).await?;
+        let epoch = cdp_direct::headless_epoch(app);
+        bind_tab(state, skey, &tag, epoch);
+        cdp_direct::claim_tab(app, owner, &tag);
+        let mut res = client
+            .eval_with_options(&tag, code, frame_id, element_id, with_view, cancelled)
             .await?;
-            res["tab"] = json!(tag);
-            let raw_opt = res
-                .as_object_mut()
-                .and_then(|o| o.remove("view"))
-                .and_then(|v| serde_json::from_value::<RawView>(v).ok());
-            (res, raw_opt)
-        };
-        if let Some(raw) = raw_opt {
-            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
-            merge_object(&mut res, formatted);
+        res["tab"] = json!(tag);
+        let raw_opt = res
+            .as_object_mut()
+            .and_then(|o| o.remove("rawView"))
+            .and_then(|v| serde_json::from_value::<RawView>(v).ok());
+        (res, raw_opt)
+    } else {
+        let _guard = tab_mutex.lock().await;
+        let mut payload = json!({ "tabTag": tag, "code": code, "withView": with_view });
+        if let Some(fid) = frame_id {
+            payload["frameId"] = json!(fid);
         }
-        Ok(res)
+        if let Some(eid) = element_id {
+            payload["elementId"] = json!(eid);
+        }
+        let (mut res, bin) = ext_ws::request_with_binary_cancellable(app, "eval", payload, cancelled).await?;
+        res["tab"] = json!(tag);
+        let raw_opt = res
+            .as_object_mut()
+            .and_then(|o| o.remove("view"))
+            .and_then(|v| serde_json::from_value::<RawView>(v).ok())
+            .map(|mut rv| {
+                if bin.is_some() {
+                    rv.screenshot_bytes = bin;
+                }
+                rv
+            });
+        (res, raw_opt)
+    };
+
+    // Auto-spill large eval results (> 64KB) to a temp JSON file so LLM context never blows up!
+    if res["ok"] == true {
+        if let Some(val) = res.get("value") {
+            let serialized = serde_json::to_string(val).unwrap_or_default();
+            if serialized.len() > EVAL_SPILL_BYTES {
+                if let Ok(path) = spill_json_file(app, owner, "eval", &serialized) {
+                    let preview: String = serialized.chars().take(1000).collect();
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.remove("value");
+                        obj.remove("jsonBytes");
+                        obj.insert("truncated".into(), json!(true));
+                        obj.insert("bytes".into(), json!(serialized.len()));
+                        obj.insert("filePath".into(), json!(path));
+                        obj.insert("preview".into(), json!(preview));
+                    }
+                }
+            } else if let Some(obj) = res.as_object_mut() {
+                obj.remove("jsonBytes");
+            }
+        }
     }
+
+    if let Some(raw) = raw_opt {
+        let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
+        merge_object(&mut res, formatted);
+    }
+    Ok(res)
 }
 
 async fn exec_debug(
@@ -852,7 +1199,11 @@ async fn exec_debug(
         )
         .await;
     }
-    let tag = resolve_tab(state, skey, args["tab"].as_str())?;
+    let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
+    let tag = resolve_tab(state, skey, args["tab"].as_str(), cur_epoch)?;
+    let mode = if headless { "headless" } else { "real" };
+    let tab_mutex = state.lock_for(mode, &tag);
+    let _guard = tab_mutex.lock().await;
     if headless {
         let client = cdp_direct::ensure_headless(app).await?;
         cdp_direct::claim_tab(app, owner, &tag);
@@ -941,14 +1292,9 @@ async fn execute_experience(app: &AppHandle, skey: &str, args: &Value) -> Result
         None
     } else {
         let state = app.state::<EngineState>();
-        let tag = resolve_tab(&state, skey, args["tab"].as_str())?;
+        let tag = resolve_tab(&state, skey, args["tab"].as_str(), None)?;
         let snap = state
-            .snapshots
-            .lock()
-            .unwrap()
-            .get(&format!("{skey}:{tag}"))
-            .filter(|s| s.captured.elapsed() <= Duration::from_secs(180))
-            .cloned()
+            .get_snapshot(&format!("{skey}:{tag}"))
             .ok_or("保存或反馈经验前需先查看该标签页（180秒内）")?;
         wrapped["snapshotId"] = json!(args["snapshotId"].as_str().unwrap_or(&snap.id));
         let parsed = tauri::Url::parse(&snap.url).map_err(|e| e.to_string())?;
@@ -988,18 +1334,14 @@ async fn format_view_opts_async(
     raw: RawView,
     draw_som: bool,
     track_stream: bool,
+    diff_mode: bool,
 ) -> Result<(Value, bool), String> {
     let snap_id = uuid::Uuid::new_v4().to_string();
     let css_w = raw.viewport[0].max(1.0);
     let css_h = raw.viewport[1].max(1.0);
     let snap_key = format!("{skey}:{tag}");
-    let prev_delivered = state
-        .snapshots
-        .lock()
-        .unwrap()
-        .get(&snap_key)
-        .filter(|s| s.captured.elapsed() <= SNAPSHOT_TTL)
-        .and_then(|s| s.delivered.clone());
+    let prev_snap = state.get_snapshot(&snap_key);
+    let prev_delivered = prev_snap.as_ref().and_then(|s| s.delivered.clone());
 
     // Build SoM boxes from visible items
     let som_boxes: Vec<SomBox> = raw
@@ -1032,8 +1374,14 @@ async fn format_view_opts_async(
     let mut images_val = Vec::new();
     let mut shot_unchanged = false;
 
-    // Offload JPEG decode/resize/SoM/encode to blocking pool (outside any tab lock!)
-    if let Some(b64) = raw.screenshot_b64.clone() {
+    // Offload JPEG decode/resize/SoM/encode to blocking pool (outside any tab lock!).
+    // Prefer zero-base64 raw binary bytes when received over WS binary frames!
+    let shot_input = if let Some(bytes) = raw.screenshot_bytes.clone() {
+        Some(Err(bytes))
+    } else {
+        raw.screenshot_b64.clone().map(Ok)
+    };
+    if let Some(src) = shot_input {
         let out_path = shot_dir(app, owner).join(&snap_id);
         let stream = (track_stream && crop_css.is_none()).then(|| format!("{tag}:viewport"));
         let mut entry = json!({
@@ -1043,17 +1391,30 @@ async fn format_view_opts_async(
         let prev_clone = prev_delivered.clone();
         let boxes_clone = som_boxes;
         let blocked = tokio::task::spawn_blocking(move || {
-            let res = process_screenshot_with_guard(
-                &b64,
-                base_css,
-                crop_css,
-                &boxes_clone,
-                draw_som,
-                &out_path,
-                &mut entry,
-                prev_clone.as_ref(),
-                stream,
-            );
+            let res = match src {
+                Ok(b64) => process_screenshot_with_guard(
+                    &b64,
+                    base_css,
+                    crop_css,
+                    &boxes_clone,
+                    draw_som,
+                    &out_path,
+                    &mut entry,
+                    prev_clone.as_ref(),
+                    stream,
+                ),
+                Err(bytes) => process_screenshot_bytes_with_guard(
+                    &bytes,
+                    base_css,
+                    crop_css,
+                    &boxes_clone,
+                    draw_som,
+                    &out_path,
+                    &mut entry,
+                    prev_clone.as_ref(),
+                    stream,
+                ),
+            };
             (res, entry)
         })
         .await
@@ -1070,10 +1431,34 @@ async fn format_view_opts_async(
         }
     }
 
+    let scroll_for_snap = if let Some(ref si) = raw.scroll_info {
+        [
+            raw.scroll[0],
+            si["y"].as_f64().unwrap_or(raw.scroll[1]),
+            raw.scroll[2],
+            si["totalH"].as_f64().unwrap_or(raw.scroll[3]),
+        ]
+    } else {
+        raw.scroll
+    };
+    // If screenshot was skipped (screenshot=false / auto), preserve previous mapping ONLY if URL + scroll + viewport are unchanged!
+    if mapping.is_none() {
+        if let Some(ref ps) = prev_snap {
+            if ps.url == raw.url
+                && (ps.scroll[0] - scroll_for_snap[0]).abs() <= 2.0
+                && (ps.scroll[1] - scroll_for_snap[1]).abs() <= 2.0
+                && ps.viewport == raw.viewport
+            {
+                mapping = ps.mapping.clone();
+            }
+        }
+    }
+
     // Format compact element lines with exact screenshot-pixel @(x, y) coordinates!
     let mut lines = Vec::with_capacity(raw.items.len());
+    let mut item_lines: Vec<(u32, String)> = Vec::with_capacity(raw.items.len());
     for it in &raw.items {
-        let id = it["id"].as_u64().unwrap_or(0);
+        let id = it["id"].as_u64().unwrap_or(0) as u32;
         let role = it["role"].as_str().unwrap_or("el");
         let name = it["name"].as_str().unwrap_or_default();
         let cx = it["x"].as_f64().unwrap_or(0.0);
@@ -1128,6 +1513,8 @@ async fn format_view_opts_async(
             line.push_str(&format!(" canvas={}x{}", cv.first().and_then(Value::as_u64).unwrap_or(0), cv.get(1).and_then(Value::as_u64).unwrap_or(0)));
         }
         if it["editable"] == true { line.push_str(" editable"); }
+        if it["richEditor"] == true { line.push_str(" rich-editor"); }
+        if it["picker"] == true { line.push_str(" picker"); }
         if it["disabled"] == true { line.push_str(" disabled"); }
         if it["scroll"] == true {
             if let Some(sy) = it["scrollY"].as_array().filter(|a| a.len() == 2) {
@@ -1145,6 +1532,7 @@ async fn format_view_opts_async(
         if it["inOverlay"] == true { line.push_str(" [overlay]"); }
         if it["inView"] == false { line.push_str(" offscreen"); }
         line.push_str(&format!(" @({px},{py})"));
+        item_lines.push((id, line.clone()));
         lines.push(line);
     }
 
@@ -1191,28 +1579,26 @@ async fn format_view_opts_async(
 
     let overlay_open = overlay_out.is_some();
     let item_sig = items_signature(&raw.items);
-    let scroll_for_snap = if let Some(ref si) = raw.scroll_info {
-        [
-            raw.scroll[0],
-            si["y"].as_f64().unwrap_or(raw.scroll[1]),
-            raw.scroll[2],
-            si["totalH"].as_f64().unwrap_or(raw.scroll[3]),
-        ]
-    } else {
-        raw.scroll
-    };
+    let now = Instant::now();
+    let same_url_prev_lines = prev_snap
+        .as_ref()
+        .filter(|ps| ps.url == raw.url && !ps.item_lines.is_empty())
+        .map(|ps| ps.item_lines.clone());
     state.insert_snapshot(
         snap_key,
         TabSnapshot {
+            owner_key: skey.to_string(),
             id: snap_id.clone(),
             url: raw.url.clone(),
-            captured: Instant::now(),
+            captured: now,
+            last_used: now,
             viewport: raw.viewport,
             scroll: scroll_for_snap,
             overlay_open,
             item_sig,
             mapping,
             items: raw.items,
+            item_lines: item_lines.clone(),
             delivered: new_delivered.or(prev_delivered),
         },
     );
@@ -1237,6 +1623,7 @@ async fn format_view_opts_async(
         (raw.scroll[1].round() as i64, raw.scroll[3].round() as i64, None)
     };
 
+    let full_elements = lines.join("\n");
     let mut out = json!({
         "tab": tag,
         "snapshotId": snap_id,
@@ -1244,10 +1631,27 @@ async fn format_view_opts_async(
         "title": raw.title,
         "viewport": vp_out,
         "scroll": [scroll_y_out, scroll_total_out],
-        "elements": lines.join("\n"),
+        "elements": full_elements,
         "text": raw.text,
         "observeMs": raw.observe_ms,
     });
+    if diff_mode {
+        if let Some(prev_lines) = same_url_prev_lines {
+            match compute_elements_diff(&prev_lines, &item_lines) {
+                None => {
+                    out["elements"] = json!("(元素清单与上次相同，无变化)");
+                    out["elementsUnchanged"] = json!(true);
+                }
+                Some(diff_str) if diff_str.len() + 60 < full_elements.len() => {
+                    out["elementsDiff"] = json!(diff_str);
+                    out["elements"] = json!("(见 elementsDiff；其余未列出元素与上次相同，需全量清单传 diff=false)");
+                }
+                Some(diff_str) => {
+                    out["elementsDiff"] = json!(diff_str);
+                }
+            }
+        }
+    }
     if let Some(hint) = scroll_hint {
         out["scrollHint"] = json!(hint);
     }
@@ -1263,6 +1667,30 @@ async fn format_view_opts_async(
     if let Some(dlg) = raw.dialog {
         out["dialog"] = dlg;
     }
+    if let Some(mut fc) = raw.file_chooser {
+        if let Some(o) = fc.as_object_mut() {
+            o.insert("hint".into(), json!("已拦截原生文件选择框（未弹出系统窗口）；请直接调用 browser_act(op=\"upload\", files=[...]) 传入文件路径完成上传"));
+        }
+        out["fileChooser"] = fc;
+    }
+    if let Some(mut ag) = raw.auth_gate {
+        if let Some(o) = ag.as_object_mut() {
+            o.insert("hint".into(), json!("检测到登录/人机校验/验证码拦截，严禁绕过验证码；请提示用户手动完成后再继续"));
+        }
+        out["authGate"] = ag;
+    }
+    if let Some(lh) = raw.loading_hint {
+        out["loadingHint"] = lh;
+    }
+    if let Some(vg) = raw.virtual_grid {
+        out["virtualGrid"] = vg;
+    }
+    if let Some(pi) = raw.pdf_info {
+        out["pdfInfo"] = pi;
+    }
+    if !raw.frames.is_empty() {
+        out["frames"] = json!(raw.frames);
+    }
     if !images_val.is_empty() {
         out["images"] = json!(images_val);
     }
@@ -1273,13 +1701,10 @@ async fn format_view_opts_async(
 }
 
 fn map_point(mapping: Option<&ShotMapping>, px: f64, py: f64) -> Result<(f64, f64), String> {
-    if let Some(m) = mapping {
-        m.image_to_css(px, py)
-    } else if px.is_finite() && py.is_finite() && px >= 0.0 && py >= 0.0 {
-        Ok((px, py))
-    } else {
-        Err("坐标无效".into())
-    }
+    let Some(m) = mapping else {
+        return Err("当前标签页缺少最新截图坐标映射（可能已过期、页面已跳转或上次未截图），请先调用 browser_view(screenshot=true) 再按截图像素坐标操作".into());
+    };
+    m.image_to_css(px, py)
 }
 
 fn compact_tabs(tabs: &[TabInfo]) -> Vec<Value> {
@@ -1329,47 +1754,117 @@ fn trail_step(items: &[Value], step: &Step) -> Option<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn short_chrome_tags_stay_in_the_bound_browser() {
-        let state = EngineState::default();
-        bind_tab(&state, "session", "C4-32d2cdd2");
-        assert_eq!(resolve_tab(&state, "session", Some("C3")).unwrap(), "C3-32d2cdd2");
-        assert_eq!(resolve_tab(&state, "session", None).unwrap(), "C4-32d2cdd2");
-        assert_eq!(resolve_tab(&state, "session", Some("C3-deadbeef")).unwrap(), "C3-deadbeef");
-        assert!(resolve_tab(&state, "other", Some("C3")).unwrap_err().contains("完整 tag"));
-        bind_tab(&state, "session", "H1");
-        assert!(resolve_tab(&state, "session", Some("C3")).is_err());
+    fn mk_snap(owner: &str, id: &str, age_secs: u64) -> TabSnapshot {
+        let t = Instant::now() - Duration::from_secs(age_secs);
+        TabSnapshot {
+            owner_key: owner.to_string(),
+            id: id.to_string(),
+            url: format!("https://example.com/{id}"),
+            captured: t,
+            last_used: t,
+            viewport: [1500.0, 760.0, 1.0],
+            scroll: [0.0, 0.0, 1500.0, 760.0],
+            overlay_open: false,
+            item_sig: 1,
+            mapping: None,
+            items: Vec::new(),
+            item_lines: Vec::new(),
+            delivered: None,
+        }
     }
 
     #[test]
-    fn snapshot_cache_enforces_lru_cap_and_per_tab_locks_are_isolated() {
+    fn short_chrome_tags_stay_in_the_bound_browser() {
         let state = EngineState::default();
-        for i in 0..24 {
+        bind_tab(&state, "session", "C4-32d2cdd2", 0);
+        assert_eq!(resolve_tab(&state, "session", Some("C3"), None).unwrap(), "C3-32d2cdd2");
+        assert_eq!(resolve_tab(&state, "session", None, None).unwrap(), "C4-32d2cdd2");
+        assert_eq!(resolve_tab(&state, "session", Some("C3-deadbeef"), None).unwrap(), "C3-deadbeef");
+        assert!(resolve_tab(&state, "other", Some("C3"), None).unwrap_err().contains("完整 tag"));
+        bind_tab(&state, "session", "H1", 1);
+        assert!(resolve_tab(&state, "session", Some("C3"), None).is_err());
+        // Headless crash epoch mismatch must refuse silently targeting new H1(about:blank)!
+        assert_eq!(resolve_tab(&state, "session", None, Some(1)).unwrap(), "H1");
+        let err = resolve_tab(&state, "session", None, Some(2)).unwrap_err();
+        assert!(err.contains("重启"), "expected restart error: {err}");
+    }
+
+    #[test]
+    fn snapshot_cache_enforces_true_lru_owner_quota_and_per_tab_locks() {
+        let state = EngineState::default();
+        // Per-owner cap (8) + read renewal (H0 read -> becomes MRU -> survives while H1 evicted!)
+        for i in 0..SNAPSHOT_PER_OWNER_MAX {
             state.insert_snapshot(
-                format!("owner:root:H{i}"),
-                TabSnapshot {
-                    id: format!("snap-{i}"),
-                    url: format!("https://example.com/{i}"),
-                    captured: Instant::now() - Duration::from_secs((24 - i) as u64),
-                    viewport: [1280.0, 800.0, 1.0],
-                    scroll: [0.0, 0.0, 1280.0, 800.0],
-                    overlay_open: false,
-                    item_sig: i as u64,
-                    mapping: None,
-                    items: Vec::new(),
-                    delivered: None,
-                },
+                format!("ownerA:root:H{i}"),
+                mk_snap("ownerA:root", &format!("snap-{i}"), (20 - i) as u64),
             );
         }
+        // Touch H0 so its last_used is now newest!
+        assert!(state.get_snapshot("ownerA:root:H0").is_some());
+        state.insert_snapshot(
+            "ownerA:root:H99".into(),
+            mk_snap("ownerA:root", "snap-99", 0),
+        );
         let snaps = state.snapshots.lock().unwrap();
-        assert_eq!(snaps.len(), SNAPSHOT_MAX);
-        assert!(!snaps.contains_key("owner:root:H0"), "oldest snapshot should be evicted");
-        assert!(snaps.contains_key("owner:root:H23"), "newest snapshot should be retained");
+        assert_eq!(snaps.len(), SNAPSHOT_PER_OWNER_MAX);
+        assert!(snaps.contains_key("ownerA:root:H0"), "recently read H0 must survive true LRU eviction");
+        assert!(!snaps.contains_key("ownerA:root:H1"), "oldest unread H1 should be evicted");
         drop(snaps);
+
+        // Global cap (64) across 10 owners (8 each = 80 > 64)
+        for o in 0..10 {
+            for t in 0..8 {
+                let owner = format!("o{o}:root");
+                state.insert_snapshot(
+                    format!("{owner}:H{t}"),
+                    mk_snap(&owner, &format!("s-{o}-{t}"), (100 - (o * 8 + t)) as u64),
+                );
+            }
+        }
+        assert_eq!(state.snapshots.lock().unwrap().len(), SNAPSHOT_MAX);
 
         let l1 = state.lock_for("headless", "H1");
         let l2 = state.lock_for("headless", "H2");
         assert!(!Arc::ptr_eq(&l1, &l2), "different tabs must use independent locks");
         assert!(Arc::ptr_eq(&l1, &state.lock_for("headless", "H1")), "same tab shares one lock");
+    }
+
+    #[test]
+    fn map_point_forbids_silent_identity_fallback_when_mapping_missing() {
+        let err = map_point(None, 100.0, 200.0).unwrap_err();
+        assert!(err.contains("缺少最新截图坐标映射"), "err={err}");
+    }
+
+    #[test]
+    fn release_thread_uses_exact_prefix_not_substring() {
+        assert!(key_matches_thread("t1:/repo", "t1"));
+        assert!(key_matches_thread("ui:t1:/repo:H1", "t1"));
+        assert!(!key_matches_thread("t10:/repo", "t1"), "t1 must NOT match t10!");
+        assert!(!key_matches_thread("ui:t10:/repo:H1", "t1"));
+        assert!(!key_matches_thread("owner:/path/containing/t1/sub", "t1"));
+    }
+
+    #[test]
+    fn elements_diff_and_screenshot_auto_parsing() {
+        assert_eq!(parse_screenshot_arg(Some(&json!("auto")), true), (true, true));
+        assert_eq!(parse_screenshot_arg(Some(&json!(false)), true), (false, false));
+        assert_eq!(parse_screenshot_arg(Some(&json!(true)), false), (true, false));
+
+        let prev = vec![
+            (1, "[1] button \"Submit\" @(100,200)".to_string()),
+            (2, "[2] input \"Email\" val=\"a\" @(100,260)".to_string()),
+            (3, "[3] link \"Old\" @(100,320)".to_string()),
+        ];
+        // Pure coordinate drift on [1] is ignored; [2] val changed; [3] removed; [4] added
+        let curr = vec![
+            (1, "[1] button \"Submit\" @(102,204)".to_string()),
+            (2, "[2] input \"Email\" val=\"ab\" @(100,260)".to_string()),
+            (4, "[4] button \"Next\" @(200,300)".to_string()),
+        ];
+        let diff = compute_elements_diff(&prev, &curr).expect("diff");
+        assert!(!diff.contains("Submit"), "unchanged item should be elided: {diff}");
+        assert!(diff.contains("~ [2] input \"Email\" val=\"ab\""), "diff={diff}");
+        assert!(diff.contains("+ [4] button \"Next\""), "diff={diff}");
+        assert!(diff.contains("- [3] link \"Old\""), "diff={diff}");
     }
 }

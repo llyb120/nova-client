@@ -119,10 +119,9 @@ fn basis_geometry_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool 
     }
 }
 
-/// Processes a browser screenshot while integrating `visual_guard` unchanged-frame deduplication:
-/// - Fast zero-decode shortcut: compares raw JPEG bytes hash + SOF dimensions + SoM signature against `prior`;
-/// - Fallback: compares unannotated `plain` pixels + SoM box signature against `prior`;
-/// - When visibly unchanged on the same stream, reuses `prior.path` (`unchanged: true`) with zero SoM drawing or JPEG re-encode.
+/// Processes a base64 browser screenshot while integrating `visual_guard` unchanged-frame deduplication:
+/// - Zero-base64-decode fast path when base64 hash + SoM signature + existing disk file match `prior`;
+/// - Delegates to `process_screenshot_bytes_with_guard` for zero-copy binary WS frames as well.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_screenshot_with_guard(
     jpeg_base64: &str,
@@ -137,19 +136,116 @@ pub(crate) fn process_screenshot_with_guard(
 ) -> Result<(ShotMapping, Option<crate::visual_guard::Delivered>), String> {
     use base64::Engine;
     use serde_json::json;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(jpeg_base64)
-        .map_err(|e| format!("截图 base64 解码失败：{e}"))?;
     let (bx, by, vw, vh) = (base_css.0, base_css.1, base_css.2.max(1.0), base_css.3.max(1.0));
-    let raw_hash = raw_bytes_hash(&raw);
+    let b64_hash = raw_bytes_hash(jpeg_base64.as_bytes());
 
-    // Zero-decode fast path when stream guard is active, no crop, and raw JPEG bytes + SoM signature match prior frame.
+    // Pre-decode shortcut: identical base64 payload + identical geometry + identical SoM signature -> skip base64::decode completely!
     if crop_css.is_none() {
         if let (Some(stream_name), Some(p)) = (stream.as_ref(), prior) {
             if p.stream == *stream_name
+                && p.path.exists()
+                && p.basis.as_array().and_then(|a| a.get(8)).and_then(|v| v.as_u64()) == Some(b64_hash)
+            {
+                if let (Some(out_w), Some(out_h)) = (
+                    p.basis.as_array().and_then(|a| a.get(4)).and_then(|v| v.as_u64()).map(|n| n as u32),
+                    p.basis.as_array().and_then(|a| a.get(5)).and_then(|v| v.as_u64()).map(|n| n as u32),
+                ) {
+                    if out_w > 0 && out_h > 0 {
+                        let som_sig = if draw_som && !boxes.is_empty() {
+                            som_signature(boxes, out_w, out_h, (bx, by, vw, vh))
+                        } else {
+                            0
+                        };
+                        let candidate = json!([bx, by, vw, vh, out_w, out_h, som_sig, 0, b64_hash]);
+                        if basis_geometry_matches(&p.basis, &candidate) {
+                            if entry.is_object() {
+                                entry["unchanged"] = json!(true);
+                                entry["path"] = json!(p.path);
+                                entry["frameStream"] = json!(stream_name);
+                                entry["pixelWidth"] = json!(out_w);
+                                entry["pixelHeight"] = json!(out_h);
+                                entry["x"] = json!(bx);
+                                entry["y"] = json!(by);
+                                entry["width"] = json!(vw);
+                                entry["height"] = json!(vh);
+                            }
+                            return Ok((
+                                ShotMapping {
+                                    path: p.path.clone(),
+                                    pixel_width: out_w,
+                                    pixel_height: out_h,
+                                    css_x: bx,
+                                    css_y: by,
+                                    css_width: vw,
+                                    css_height: vh,
+                                },
+                                Some(p.clone()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(jpeg_base64)
+        .map_err(|e| format!("截图 base64 解码失败：{e}"))?;
+    process_screenshot_bytes_inner(
+        &raw,
+        Some(b64_hash),
+        base_css,
+        crop_css,
+        boxes,
+        draw_som,
+        out_path,
+        entry,
+        prior,
+        stream,
+    )
+}
+
+/// Processes raw JPEG bytes directly (used by binary WebSocket frames with zero base64 overhead).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_screenshot_bytes_with_guard(
+    raw: &[u8],
+    base_css: (f64, f64, f64, f64),
+    crop_css: Option<(f64, f64, f64, f64)>,
+    boxes: &[SomBox],
+    draw_som: bool,
+    out_path: &Path,
+    entry: &mut serde_json::Value,
+    prior: Option<&crate::visual_guard::Delivered>,
+    stream: Option<String>,
+) -> Result<(ShotMapping, Option<crate::visual_guard::Delivered>), String> {
+    process_screenshot_bytes_inner(raw, None, base_css, crop_css, boxes, draw_som, out_path, entry, prior, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_screenshot_bytes_inner(
+    raw: &[u8],
+    b64_hash: Option<u64>,
+    base_css: (f64, f64, f64, f64),
+    crop_css: Option<(f64, f64, f64, f64)>,
+    boxes: &[SomBox],
+    draw_som: bool,
+    out_path: &Path,
+    entry: &mut serde_json::Value,
+    prior: Option<&crate::visual_guard::Delivered>,
+    stream: Option<String>,
+) -> Result<(ShotMapping, Option<crate::visual_guard::Delivered>), String> {
+    use serde_json::json;
+    let (bx, by, vw, vh) = (base_css.0, base_css.1, base_css.2.max(1.0), base_css.3.max(1.0));
+    let raw_hash = raw_bytes_hash(raw);
+
+    // Zero-decode fast path when stream guard is active, no crop, disk file exists, and raw JPEG bytes + SoM signature match prior frame.
+    if crop_css.is_none() {
+        if let (Some(stream_name), Some(p)) = (stream.as_ref(), prior) {
+            if p.stream == *stream_name
+                && p.path.exists()
                 && p.basis.as_array().and_then(|a| a.get(7)).and_then(|v| v.as_u64()) == Some(raw_hash)
             {
-                if let Ok((src_w, src_h)) = image::ImageReader::with_format(std::io::Cursor::new(&raw), ImageFormat::Jpeg).into_dimensions() {
+                if let Ok((src_w, src_h)) = image::ImageReader::with_format(std::io::Cursor::new(raw), ImageFormat::Jpeg).into_dimensions() {
                     if src_w > 0 && src_h > 0 {
                         let scale = crate::lyra::bridge::vision_scale(src_w as f64, src_h as f64);
                         let (out_w, out_h) = if scale < 1.0 {
@@ -162,7 +258,7 @@ pub(crate) fn process_screenshot_with_guard(
                         } else {
                             0
                         };
-                        let candidate = json!([bx, by, vw, vh, out_w, out_h, som_sig, raw_hash]);
+                        let candidate = json!([bx, by, vw, vh, out_w, out_h, som_sig, raw_hash, b64_hash.unwrap_or(0)]);
                         if basis_geometry_matches(&p.basis, &candidate) {
                             if entry.is_object() {
                                 entry["unchanged"] = json!(true);
@@ -196,10 +292,10 @@ pub(crate) fn process_screenshot_with_guard(
 
     // Zero-reencode fast path when no stream guard is active, no crop, no SoM badges, and already within vision cap.
     if stream.is_none() && crop_css.is_none() && (!draw_som || boxes.is_empty()) {
-        if let Ok((w, h)) = image::ImageReader::with_format(std::io::Cursor::new(&raw), ImageFormat::Jpeg).into_dimensions() {
+        if let Ok((w, h)) = image::ImageReader::with_format(std::io::Cursor::new(raw), ImageFormat::Jpeg).into_dimensions() {
             if w > 0 && h > 0 && crate::lyra::bridge::vision_scale(w as f64, h as f64) >= 1.0 {
                 let path = out_path.with_extension("jpg");
-                std::fs::write(&path, &raw).map_err(|e| e.to_string())?;
+                std::fs::write(&path, raw).map_err(|e| e.to_string())?;
                 if entry.is_object() {
                     entry["path"] = json!(path);
                     entry["pixelWidth"] = json!(w);
@@ -225,7 +321,7 @@ pub(crate) fn process_screenshot_with_guard(
         }
     }
 
-    let decoded = image::load_from_memory(&raw).map_err(|e| format!("截图解码失败：{e}"))?;
+    let decoded = image::load_from_memory(raw).map_err(|e| format!("截图解码失败：{e}"))?;
     let (src_w, src_h) = decoded.dimensions();
     if src_w == 0 || src_h == 0 {
         return Err("截图尺寸为空".into());
@@ -275,9 +371,10 @@ pub(crate) fn process_screenshot_with_guard(
     };
 
     if let Some(ref stream_name) = stream {
-        let basis = json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig, raw_hash]);
+        let basis = json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig, raw_hash, b64_hash.unwrap_or(0)]);
         let same = prior.filter(|p| {
             p.stream == *stream_name
+                && p.path.exists()
                 && basis_geometry_matches(&p.basis, &basis)
                 && crate::visual_guard::changed_tiles(&p.seen, &plain, None)
                     .is_some_and(|c| !c.contains(&true))
@@ -322,10 +419,12 @@ pub(crate) fn process_screenshot_with_guard(
     }
 
     let path = out_path.with_extension("jpg");
+    let rgb = image::DynamicImage::ImageRgba8(annotated).to_rgb8();
     let mut encoded = Vec::with_capacity((out_w as usize * out_h as usize) / 8);
+    // Call non-generic `JpegEncoder::encode` with Rgb8 so NovaDev runs inside `image` crate's opt-level=3 code.
     let mut encoder = JpegEncoder::new_with_quality(&mut encoded, 85);
     encoder
-        .encode_image(&annotated)
+        .encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("JPEG 编码失败：{e}"))?;
     std::fs::write(&path, &encoded).map_err(|e| e.to_string())?;
 
@@ -345,7 +444,7 @@ pub(crate) fn process_screenshot_with_guard(
     let delivered = match (stream, seen_copy) {
         (Some(stream_name), Some(seen)) => Some(crate::visual_guard::Delivered {
             stream: stream_name,
-            basis: json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig, raw_hash]),
+            basis: json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig, raw_hash, b64_hash.unwrap_or(0)]),
             path: path.clone(),
             seen: std::sync::Arc::new(seen),
         }),
@@ -684,7 +783,7 @@ mod tests {
             &mut e1, None, Some("H2:viewport".into()),
         ).unwrap();
         let d1 = d1.unwrap();
-        assert!(d1.basis.as_array().unwrap().len() == 8, "basis must store raw jpeg hash at slot 7");
+        assert!(d1.basis.as_array().unwrap().len() >= 8, "basis must store raw jpeg hash at slot 7");
 
         let mut e2 = serde_json::json!({});
         let (_, _) = process_screenshot_with_guard(
@@ -693,5 +792,24 @@ mod tests {
         ).unwrap();
         assert_eq!(e2["unchanged"], true);
         assert_eq!(e2["path"], e1["path"]);
+
+        // Direct binary bytes path (zero base64 decode) + missing cached file invalidation!
+        let mut eb1 = serde_json::json!({});
+        let (m_bin, db1) = process_screenshot_bytes_with_guard(
+            &raw, (0.0, 0.0, 320.0, 200.0), None, &boxes, true, &dir.path().join("b1"),
+            &mut eb1, None, Some("H3:viewport".into()),
+        ).unwrap();
+        assert_eq!((m_bin.pixel_width, m_bin.pixel_height), (320, 200));
+        let db1 = db1.unwrap();
+        assert!(db1.path.exists());
+        // If cached file was externally deleted, guard MUST NOT return unchanged with dead path!
+        std::fs::remove_file(&db1.path).unwrap();
+        let mut eb2 = serde_json::json!({});
+        let (m_regen, _) = process_screenshot_bytes_with_guard(
+            &raw, (0.0, 0.0, 320.0, 200.0), None, &boxes, true, &dir.path().join("b2"),
+            &mut eb2, Some(&db1), Some("H3:viewport".into()),
+        ).unwrap();
+        assert!(eb2["unchanged"].is_null(), "deleted cached file must trigger fresh encode");
+        assert!(m_regen.path.exists());
     }
 }

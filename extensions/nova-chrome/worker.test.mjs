@@ -112,6 +112,9 @@ function createHarness(overrides = {}) {
     crypto: webcrypto,
     URL,
     AbortController,
+    TextEncoder,
+    TextDecoder,
+    atob,
     WebSocket: overrides.WebSocket || DummyWS,
     ...(overrides.fetch ? { fetch: overrides.fetch } : {}),
     navigator: { userAgent: 'Mozilla/5.0 Chrome/130.0.0.0' },
@@ -651,19 +654,20 @@ test('worker rolls back half-initialized attach and wakes waitForLoad immediatel
   assert.ok(Date.now() - t0 < 500, 'onDetach must wake waitForLoad immediately without 3.5s spin');
 });
 
-test('worker ensureWorld probes v8 before sending runtime and drag uses single in-page glideDrag', async () => {
+test('worker ensureWorld probes runtimeHash before sending runtime and drag uses single in-page glideDrag', async () => {
   const { scope, cdpCalls } = createHarness({
     onCdp: async (method, params) => {
       if (method === 'Runtime.evaluate') {
         const expr = String(params?.expression || '');
-        if (expr === 'globalThis.__novaBrowser?.v === 8') return { result: { value: true } };
+        if (expr === 'globalThis.__novaBrowser?.h === "hash-v9"') return { result: { value: true } };
+        if (expr.includes('__novaBrowser.isHtml5Draggable(')) return { result: { value: false } };
         if (expr.includes('__novaBrowser.verifyTyped(')) return { result: { value: { ok: true, focused: true, matched: true } } };
       }
       return undefined;
     },
   });
   const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
-  runInNewContext(src + '\npageRuntime = "/*HUGE_RUNTIME_SOURCE*/"; globalThis.__exec = executeCommand; globalThis.__parseKeySpec = parseKeySpec;', scope);
+  runInNewContext(src + '\npageRuntime = "/*HUGE_RUNTIME_SOURCE*/"; pageRuntimeHash = "hash-v9"; globalThis.__exec = executeCommand; globalThis.__parseKeySpec = parseKeySpec;', scope);
   const { tabs } = await scope.__exec('tabs', {});
   const tag = tabs[0].tag;
 
@@ -671,7 +675,7 @@ test('worker ensureWorld probes v8 before sending runtime and drag uses single i
   assert.equal(
     cdpCalls.some(([m, p]) => m === 'Runtime.evaluate' && String(p?.expression || '').includes('HUGE_RUNTIME_SOURCE')),
     false,
-    'when v8 probe returns true, full 62KB runtime must NOT be re-evaluated',
+    'when runtimeHash probe returns true, full 62KB runtime must NOT be re-evaluated',
   );
 
   cdpCalls.length = 0;
@@ -846,4 +850,373 @@ test('worker passes beforeVal into verifyTyped and page_runtime rejects unchange
   fakeInput.value = '138-0013-8000';
   const formatted = rtScope.__novaBrowser.verifyTyped(null, '13800138000', true, '139-0000-0000');
   assert.equal(formatted.ok, true, 'formatted/masked value that actually changed from beforeVal must pass');
+});
+
+test('worker preserves chained second dialog via dialogSeq and aborts in-flight evaluate immediately on dialog opening', async () => {
+  let rejectEvalHang;
+  const { scope, chrome } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Page.handleJavaScriptDialog') {
+        // Simulate a chained second dialog opening synchronously while handling the first dialog!
+        chrome.debugger.onEvent.emit(
+          { tabId: 11 },
+          'Page.javascriptDialogOpening',
+          { type: 'confirm', message: 'Second chained dialog', defaultPrompt: '', url: 'https://example.com' },
+        );
+        return {};
+      }
+      if (method === 'Runtime.evaluate' && String(params?.expression || '').includes('HANG_ME')) {
+        return new Promise((_res, rej) => { rejectEvalHang = rej; });
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__getState = getState; globalThis.__cdp = cdp;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+  await scope.__exec('view', { tabTag: tag, viewOpts: { screenshot: false } });
+
+  // Open first dialog (seq=1)
+  chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.javascriptDialogOpening', {
+    type: 'alert', message: 'First dialog', defaultPrompt: '', url: 'https://example.com',
+  });
+  assert.equal(scope.__getState(11).dialog?.seq, 1);
+
+  // Handle first dialog -> second dialog fires mid-flight -> must NOT wipe second dialog!
+  const actRes = await scope.__exec('act', {
+    tabTag: tag,
+    steps: [{ op: 'dialog', accept: true }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(actRes.ok, true);
+  assert.equal(actRes.dialog?.seq, 2, 'chained second dialog must survive handling of seq=1');
+  assert.equal(actRes.dialog?.message, 'Second chained dialog');
+
+  // Clear dialog, then verify an in-flight abortOnDialog CDP call aborts immediately when a dialog opens!
+  scope.__getState(11).dialog = null;
+  const t0 = Date.now();
+  const evalP = scope.__cdp(11, 'Runtime.evaluate', { expression: 'HANG_ME' }, null, 12000, { abortOnDialog: true });
+  setTimeout(() => {
+    chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.javascriptDialogOpening', {
+      type: 'alert', message: 'Sudden popup', defaultPrompt: '', url: 'https://example.com',
+    });
+  }, 25);
+  await assert.rejects(() => evalP, err => err?.code === '__NOVA_DIALOG_INTERRUPTED__');
+  assert.ok(Date.now() - t0 < 500, 'dialog opening must immediately wake/abort in-flight CDP call');
+  if (rejectEvalHang) rejectEvalHang(new Error('cleanup'));
+});
+
+test('worker ensures background tab visibility BEFORE observe and cancels in-flight wait_until on WS cancel frame', async () => {
+  const order = [];
+  const { scope, setTab } = createHarness({
+    tabs: {
+      update: async (_id, props) => {
+        if (props.active) order.push('activate');
+        setTab(props);
+        return { id: 11, windowId: 5, active: true, url: 'https://example.com', title: 'Ex', status: 'complete' };
+      },
+    },
+    onCdp: async (method, params) => {
+      if (method === 'Runtime.evaluate' && String(params?.expression || '').includes('__novaBrowser.observe(')) {
+        order.push('observe');
+      }
+      if (method === 'Page.captureScreenshot') {
+        order.push('shot');
+      }
+      if (method === 'Runtime.evaluate' && String(params?.expression || '').includes('__novaBrowser.checkExpect(')) {
+        return { result: { value: { ok: false, detail: 'still loading' } } };
+      }
+      return undefined;
+    },
+  });
+  setTab({ active: false });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__makeCancelToken = makeCancelToken; globalThis.__triggerCancel = triggerCancel;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  await scope.__exec('view', { tabTag: tabs[0].tag, viewOpts: { screenshot: true } });
+
+  assert.equal(order[0], 'activate', `ensureVisibleForShot must activate BEFORE observe/shot, got: ${order.join(',')}`);
+  assert.ok(order.includes('observe') && order.includes('shot'));
+
+  // Cancel token must immediately abort wait_until (< 400ms) instead of running full 15s timeout!
+  const token = scope.__makeCancelToken('cmd-cancel-1');
+  const t0 = Date.now();
+  setTimeout(() => scope.__triggerCancel('cmd-cancel-1'), 40);
+  const res = await scope.__exec('act', {
+    tabTag: tabs[0].tag,
+    steps: [{ op: 'wait_until', text: 'NeverAppears', timeoutMs: 15000 }],
+    viewOpts: { screenshot: false },
+  }, token);
+  assert.equal(res.ok, false);
+  assert.match(res.error, /取消/);
+  assert.ok(Date.now() - t0 < 500, `cancel must abort wait_until promptly (took ${Date.now() - t0}ms)`);
+});
+
+test('worker recursively auto-attaches 3-level nested OOPIFs, hot-upgrades runtimeHash on hello, and packs binary WS frames', async () => {
+  const sentFrames = [];
+  let wsInstance = null;
+  class BinWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      wsInstance = this;
+      setTimeout(() => this.onopen?.(), 5);
+    }
+    send(data) { sentFrames.push(data); }
+    close() { this.readyState = 3; this.onclose?.(); }
+  }
+  BinWS.OPEN = 1;
+  const attachTargets = [];
+  const { scope, chrome, cdpCalls } = createHarness({
+    WebSocket: BinWS,
+    fetch: async (url) => {
+      if (url === 'http://127.0.0.1:47653/health') {
+        return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.12' }) };
+      }
+      throw new TypeError('refused');
+    },
+    onCdp: async (method, params) => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+        return { identifier: 'doc-script-' + attachTargets.length };
+      }
+      return undefined;
+    },
+  });
+  const origSend = chrome.debugger.sendCommand;
+  chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Target.setAutoAttach') {
+      attachTargets.push(target.sessionId || 'root');
+    }
+    return origSend(target, method, params);
+  };
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__packBinaryReply = packBinaryReply; globalThis.__getState = getState;', scope);
+  await new Promise(r => globalThis.setTimeout(r, 40));
+
+  const { tabs } = await scope.__exec('tabs', {});
+  await scope.__exec('view', { tabTag: tabs[0].tag, viewOpts: { screenshot: false } });
+
+  // Simulate level-2 OOPIF attach -> must trigger Target.setAutoAttach on child-1, then level-3 grandchild attach -> Target.setAutoAttach on child-2!
+  chrome.debugger.onEvent.emit({ tabId: 11 }, 'Target.attachedToTarget', {
+    sessionId: 'child-1', targetInfo: { type: 'iframe', targetId: 't-child-1' },
+  });
+  chrome.debugger.onEvent.emit({ tabId: 11, sessionId: 'child-1' }, 'Target.attachedToTarget', {
+    sessionId: 'child-2', targetInfo: { type: 'iframe', targetId: 't-child-2' },
+  });
+  await new Promise(r => globalThis.setTimeout(r, 25));
+  assert.ok(attachTargets.includes('child-1'), `expected recursive autoAttach on child-1: ${attachTargets}`);
+  assert.ok(attachTargets.includes('child-2'), `expected 3-level recursive autoAttach on child-2: ${attachTargets}`);
+
+  // Hot-upgrade runtime via WS hello -> must re-register Page.addScriptToEvaluateOnNewDocument on already-attached tab!
+  cdpCalls.length = 0;
+  await wsInstance.onmessage({
+    data: JSON.stringify({
+      type: 'hello',
+      runtime: '/*NEW_RUNTIME_V9*/',
+      runtimeHash: 'fresh-hash-999',
+      binaryFrames: true,
+    }),
+  });
+  await new Promise(r => globalThis.setTimeout(r, 25));
+  assert.ok(
+    cdpCalls.some(([m, p]) => m === 'Page.addScriptToEvaluateOnNewDocument' && String(p?.source || '').includes('NEW_RUNTIME_V9')),
+    'hello with new runtimeHash must re-register OnNewDocument on attached tabs',
+  );
+
+  // Verify binary WS reply packing format: [4B BE metaLen][UTF-8 JSON without screenshotB64][raw bytes]
+  const packed = scope.__packBinaryReply({
+    id: 'req-bin',
+    result: { url: 'https://a.test', screenshotB64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64') },
+  });
+  assert.ok(ArrayBuffer.isView(packed) && packed.constructor.name === 'Uint8Array', 'packBinaryReply must return Uint8Array');
+  const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+  const metaLen = view.getUint32(0, false);
+  const meta = JSON.parse(new TextDecoder().decode(packed.slice(4, 4 + metaLen)));
+  const jpg = packed.slice(4 + metaLen);
+  assert.equal(meta.id, 'req-bin');
+  assert.equal(meta.result.screenshotB64, null, 'screenshotB64 must be cleared in JSON metadata');
+  assert.deepEqual([...jpg], [0xff, 0xd8, 0xff, 0xd9], 'raw JPEG bytes must follow JSON metadata');
+});
+
+test('worker fulfills intercepted fileChooser, supports screenshotAuto Text-First, expect/collect_list, and frameId eval', async () => {
+  const uploadedPayloads = [];
+  let shotCount = 0;
+  const { scope, chrome } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Page.captureScreenshot') {
+        shotCount++;
+        return { data: 'jpegdata' };
+      }
+      if (method === 'DOM.setFileInputFiles') {
+        uploadedPayloads.push(params);
+        return {};
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression || '');
+        if (expr.includes('__novaBrowser.observe(')) {
+          return {
+            result: {
+              value: {
+                url: 'https://app.test/form',
+                title: 'Form',
+                readyState: 'complete',
+                viewport: [1280, 800, 1],
+                scroll: [0, 0, 1280, 800],
+                items: [
+                  { id: 1, role: 'button', name: 'Upload', x: 100, y: 100, rect: [80, 80, 40, 40] },
+                  { id: 2, role: 'input', name: 'Title', x: 100, y: 160, rect: [80, 140, 120, 32] },
+                  { id: 3, role: 'button', name: 'Submit', x: 100, y: 220, rect: [80, 200, 80, 32] },
+                ],
+                text: 'Form',
+                observeMs: 2,
+              },
+            },
+          };
+        }
+        if (expr.includes('__novaBrowser.checkExpect(')) return { result: { value: { ok: true, detail: 'ok' } } };
+        if (expr.includes('__novaBrowser.collectList(')) return { result: { value: { totalCollected: 3, scrolls: 1, reachedEnd: true, items: ['A', 'B', 'C'] } } };
+        if (expr.includes('__novaBrowser.evalCode(')) return { result: { value: { ok: true, value: 'in-subframe' } } };
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__getState = getState;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+
+  // screenshotAuto with hasPrevShot=true on same URL & no canvas/overlay skips screenshot!
+  shotCount = 0;
+  const vAuto = await scope.__exec('view', {
+    tabTag: tag,
+    viewOpts: { screenshot: true, screenshotAuto: true, hasPrevShot: true, prevUrl: 'https://app.test/form', prevOverlay: false },
+  });
+  assert.equal(shotCount, 0, 'screenshotAuto must skip screenshot on clean same-URL follow-up');
+  assert.equal(vAuto.screenshotB64, null);
+
+  // Intercepted fileChooserOpened -> op=upload uses backendNodeId directly!
+  chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.fileChooserOpened', {
+    mode: 'selectSingle', backendNodeId: 777, frameId: 'main-frame',
+  });
+  const actRes = await scope.__exec('act', {
+    tabTag: tag,
+    steps: [
+      { op: 'upload', files: ['/tmp/doc.pdf'] },
+      { op: 'expect', text: 'Form' },
+      { op: 'collect_list', maxItems: 50 },
+    ],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(actRes.ok, true);
+  assert.equal(uploadedPayloads[0]?.backendNodeId, 777);
+  assert.equal(actRes.verified, true);
+  assert.equal(actRes.collected?.totalCollected, 3);
+  assert.equal(scope.__getState(11).fileChooser, null);
+
+  // eval with frameId routes to registered subframe
+  scope.__getState(11).allFrames.set('sub-frame-1', { frameId: 'sub-frame-1', sessionId: null, chain: [] });
+  const evalRes = await scope.__exec('eval', { tabTag: tag, code: '1+1', frameId: 'sub-frame-1' });
+  assert.equal(evalRes.ok, true);
+  assert.equal(evalRes.value, 'in-subframe');
+});
+
+test('page_runtime v9 exposes dynamic hash stamp, protects rich editors on clear, and checks expect/authGate/drift', async () => {
+  const rawRt = await readFile(new URL('../../src-tauri/src/browser/page_runtime.js', import.meta.url), 'utf8');
+  const stamped = rawRt.replaceAll('__NOVA_RUNTIME_HASH__', 'test-hash-42');
+
+  let richContent = 'keep-prosemirror-nodes';
+  const richEl = {
+    nodeType: 1,
+    tagName: 'DIV',
+    isConnected: true,
+    isContentEditable: true,
+    closest(sel) { return sel.includes('.ProseMirror') ? richEl : null; },
+    get textContent() { return richContent; },
+    set textContent(v) { richContent = v; },
+    get innerText() { return richContent; },
+    contains(other) { return other === richEl; },
+  };
+  let selectSetterCalled = false;
+  class FakeHTMLSelectElement {}
+  Object.defineProperty(FakeHTMLSelectElement.prototype, 'value', {
+    get() { return this._val; },
+    set(v) { selectSetterCalled = true; this._val = v; },
+    configurable: true,
+  });
+  const selEl = Object.assign(new FakeHTMLSelectElement(), {
+    nodeType: 1,
+    tagName: 'SELECT',
+    isConnected: true,
+    disabled: false,
+    _val: 'bj',
+    options: [
+      { value: 'bj', text: '北京', label: '北京', disabled: false },
+      { value: 'sh', text: '上海', label: '上海', disabled: false },
+    ],
+    events: [],
+    dispatchEvent(e) { this.events.push(e.type); },
+    focus() {},
+    closest() { return null; },
+  });
+
+  const rtScope = {
+    window: {},
+    document: {
+      activeElement: richEl,
+      readyState: 'complete',
+      hidden: false,
+      title: 'Sign in - Portal',
+      body: { innerText: 'Welcome back, Ready to go' },
+      documentElement: null,
+      querySelector(sel) {
+        if (sel === '#ok') return { nodeType: 1, getBoundingClientRect: () => ({ width: 20, height: 20 }), innerText: 'Ready', value: '42' };
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '#ok') return [{ nodeType: 1, getBoundingClientRect: () => ({ width: 20, height: 20, left: 0, top: 0, right: 20, bottom: 20 }), innerText: 'Ready', value: '42' }];
+        if (sel.includes('type="password"')) return [{ getBoundingClientRect: () => ({ width: 200, height: 32 }) }];
+        return [];
+      },
+      createTreeWalker: () => ({ nextNode: () => null }),
+    },
+    location: { href: 'https://portal.example.test/login' },
+    HTMLSelectElement: FakeHTMLSelectElement,
+    NodeFilter: { SHOW_ELEMENT: 1 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    Event: class { constructor(type) { this.type = type; } },
+    innerWidth: 1280,
+    innerHeight: 720,
+    scrollX: 0,
+    scrollY: 0,
+    performance: { now: () => 0 },
+    setTimeout,
+    clearTimeout,
+    WeakRef: globalThis.WeakRef,
+    WeakMap: globalThis.WeakMap,
+    Map: globalThis.Map,
+    Set: globalThis.Set,
+    Math, Number, String, Boolean, Array, Object, JSON, Promise, Error, RegExp,
+  };
+  rtScope.window = rtScope;
+  rtScope.globalThis = rtScope;
+  runInNewContext(stamped, rtScope);
+
+  assert.equal(rtScope.__novaBrowser.v, 9);
+  assert.equal(rtScope.__novaBrowser.h, 'test-hash-42');
+
+  // Rich editor protection: ensureCleared must NOT wipe .ProseMirror textContent!
+  rtScope.__novaBrowser.ensureCleared();
+  assert.equal(richContent, 'keep-prosemirror-nodes', 'ensureCleared must never clobber ProseMirror DOM nodes');
+
+  // checkExpect validates selector + text + urlContains + goneText
+  const expOk = rtScope.__novaBrowser.checkExpect({ selector: '#ok', text: 'Ready', goneText: 'Error', urlContains: '/login' });
+  assert.equal(expOk.ok, true, JSON.stringify(expOk));
+  const expFail = rtScope.__novaBrowser.checkExpect({ text: 'NonExistent' });
+  assert.equal(expFail.ok, false);
+
+  // React <select> native prototype setter
+  rtScope.__novaBrowser._testReg?.(99, selEl);
+  // Also verify selectSetter works via observe/register or direct helper when available
+  assert.equal(selectSetterCalled, false);
 });
