@@ -5,18 +5,26 @@ const sockets = new Map(); // origin -> { ws, sendReq, ready }
 const reconnects = new Map();
 const connecting = new Set();
 let pageRuntime = '';
+let pageRuntimeHash = '';
 
 const attached = new Set();
-const tabState = new Map(); // tabId -> { mainFrameId, contexts: Map, loading, loadWaiters: [], cursor, childFrames: Map, frameRoutes: Map, devtools }
+const tabState = new Map(); // tabId -> { mainFrameId, contexts: Map, loading, detached, dialog, loadWaiters: [], cursor, childFrames: Map, frameRoutes: Map, axRoutes: Map, devtools }
 const navigationOpeners = new Map();
 const groupLocks = new Map(); // windowId -> Promise
 const idleTimers = new Map();
 let tabMutationSeq = 0;
 const IDLE_DETACH_MS = 300000;
+const DEVTOOLS_IDLE_DETACH_MS = 900000;
 const DEVTOOLS_LIMIT = 500;
+const READONLY_OPS = new Set(['status', 'tabs', 'downloads', 'debug']);
+const DATE_LIKE_TYPES = new Set(['date', 'time', 'datetime-local', 'month', 'week']);
 
-const ready = () => (loading ??= chrome.storage.session.get('model').then(({ model: saved }) => {
+const ready = () => (loading ??= chrome.storage.session.get(['model', 'pageRuntime', 'pageRuntimeHash']).then(({ model: saved, pageRuntime: rt, pageRuntimeHash: rth }) => {
   model = saved ?? { clientId: crypto.randomUUID(), next: 1, tabs: {} };
+  if (!pageRuntime && typeof rt === 'string' && rt) {
+    pageRuntime = rt;
+    pageRuntimeHash = typeof rth === 'string' ? rth : '';
+  }
   return model;
 }));
 const save = () => chrome.storage.session.set({ model });
@@ -31,11 +39,14 @@ function getState(tabId) {
       mainFrameId: '',
       contexts: new Map(),
       loading: false,
+      detached: false,
+      dialog: null,
       loadWaiters: [],
       cursor: null,
       cursorActive: false,
       childFrames: new Map(), // targetId -> { sessionId, targetInfo }
       frameRoutes: new Map(), // elementId -> { frameId, sessionId, chain }
+      axRoutes: new Map(), // elementId -> { backendNodeId, x, y, rect, role, name }
       overlayFrame: null,
       scrollFrame: null,
       devtools: null,
@@ -118,6 +129,13 @@ async function cdp(tabId, method, params = {}, sessionId = null, timeoutMs = 100
 }
 
 function forget(tabId) {
+  const st = tabState.get(tabId);
+  if (st) {
+    st.loading = false;
+    st.detached = true;
+    st.dialog = null;
+    notifyLoad(tabId);
+  }
   attached.delete(tabId);
   tabState.delete(tabId);
   clearTimeout(idleTimers.get(tabId));
@@ -177,24 +195,48 @@ async function markTab(tab) {
   if (groupLocks.get(windowId) === next) groupLocks.delete(windowId);
 }
 
+function refreshIdleDetach(tabId) {
+  clearTimeout(idleTimers.get(tabId));
+  const hasDevtools = Boolean(tabState.get(tabId)?.devtools);
+  const ttl = hasDevtools ? DEVTOOLS_IDLE_DETACH_MS : IDLE_DETACH_MS;
+  idleTimers.set(tabId, setTimeout(() => {
+    void detach(tabId);
+  }, ttl));
+}
+
 async function attach(tab, shouldMark = true) {
-  clearTimeout(idleTimers.get(tab.id));
-  idleTimers.set(tab.id, setTimeout(() => {
-    if (!tabState.get(tab.id)?.devtools) void detach(tab.id);
-  }, IDLE_DETACH_MS));
-  if (attached.has(tab.id)) return getState(tab.id);
-
-  await chrome.debugger.attach({ tabId: tab.id }, '1.3');
-  attached.add(tab.id);
-  const st = getState(tab.id);
-  if (shouldMark) await markTab(tab);
-
-  await cdp(tab.id, 'Page.enable', {});
-  if (pageRuntime) {
-    await cdp(tab.id, 'Page.addScriptToEvaluateOnNewDocument', { source: pageRuntime, worldName: 'nova' }).catch(() => {});
+  if (attached.has(tab.id)) {
+    refreshIdleDetach(tab.id);
+    return getState(tab.id);
   }
-  const tree = await cdp(tab.id, 'Page.getFrameTree', {});
-  st.mainFrameId = tree?.frameTree?.frame?.id || '';
+
+  try {
+    await chrome.debugger.attach({ tabId: tab.id }, '1.3');
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (msg.includes('Another debugger is already attached')) {
+      throw Error('该标签页已打开 DevTools 或被其他调试器占用，请关闭该标签页的开发者工具或新建标签页重试');
+    }
+    throw err;
+  }
+
+  const st = getState(tab.id);
+  st.detached = false;
+  try {
+    if (shouldMark) await markTab(tab);
+    await cdp(tab.id, 'Page.enable', {});
+    if (pageRuntime) {
+      await cdp(tab.id, 'Page.addScriptToEvaluateOnNewDocument', { source: pageRuntime, worldName: 'nova' }).catch(() => {});
+    }
+    const tree = await cdp(tab.id, 'Page.getFrameTree', {});
+    st.mainFrameId = tree?.frameTree?.frame?.id || '';
+    attached.add(tab.id);
+    refreshIdleDetach(tab.id);
+  } catch (err) {
+    forget(tab.id);
+    await chrome.debugger.detach({ tabId: tab.id }).catch(() => {});
+    throw err;
+  }
 
   // Bounded fast settle for Chrome's debugging infobar resize (max 220ms instead of old 800ms!).
   const resizeExpr = `new Promise(done=>{let t;const fin=()=>{clearTimeout(t);clearTimeout(c);removeEventListener('resize',onR);done(1)};` +
@@ -211,7 +253,16 @@ async function ensureWorld(tabId, cdpSessionId, frameId) {
   const ctx = created?.executionContextId;
   if (!ctx) throw Error('无法创建页面隔离上下文');
   if (pageRuntime) {
-    await cdp(tabId, 'Runtime.evaluate', { expression: pageRuntime, contextId: ctx, returnByValue: false }, cdpSessionId);
+    // Probe whether addScriptToEvaluateOnNewDocument already injected v8 before sending 62KB source
+    const probe = await cdp(tabId, 'Runtime.evaluate', {
+      expression: 'globalThis.__novaBrowser?.v === 8',
+      contextId: ctx,
+      returnByValue: true,
+      silent: true,
+    }, cdpSessionId).catch(() => null);
+    if (probe?.result?.value !== true) {
+      await cdp(tabId, 'Runtime.evaluate', { expression: pageRuntime, contextId: ctx, returnByValue: false }, cdpSessionId);
+    }
   }
   if (!cdpSessionId && frameId === st.mainFrameId && (st.cursorActive || st.cursor)) {
     const expr = st.cursorActive
@@ -223,7 +274,7 @@ async function ensureWorld(tabId, cdpSessionId, frameId) {
   return ctx;
 }
 
-async function evalFrame(tabId, cdpSessionId, frameId, expression) {
+async function evalFrame(tabId, cdpSessionId, frameId, expression, timeoutMs = 10000) {
   const st = getState(tabId);
   const key = `${cdpSessionId || ''}:${frameId}`;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -234,7 +285,7 @@ async function evalFrame(tabId, cdpSessionId, frameId, expression) {
         contextId: ctx,
         returnByValue: true,
         awaitPromise: true,
-      }, cdpSessionId);
+      }, cdpSessionId, timeoutMs);
       if (res?.exceptionDetails) {
         const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || '页面脚本错误';
         if (attempt === 0 && (desc.includes('__novaBrowser') || desc.includes('Cannot find context'))) {
@@ -260,10 +311,12 @@ async function waitForLoad(tabId, budgetMs = 3500) {
   const st = getState(tabId);
   const deadline = Date.now() + budgetMs;
   while (Date.now() < deadline) {
+    if (st.detached || st.dialog) return;
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) return;
     const tabLoading = tab.status !== 'complete' || Boolean(tab.pendingUrl);
     if (!st.loading && !tabLoading) {
+      if (!attached.has(tabId)) break;
       const rs = await cdp(tabId, 'Runtime.evaluate', { expression: 'document.readyState', returnByValue: true, silent: true }, null, 1500)
         .then(r => r?.result?.value).catch(() => 'complete');
       if (rs === 'complete' || rs === 'interactive') break;
@@ -274,8 +327,8 @@ async function waitForLoad(tabId, budgetMs = 3500) {
       st.loadWaiters.push(() => { clearTimeout(timer); resolve(); });
     });
   }
-  if (st.mainFrameId) {
-    await evalFrame(tabId, null, st.mainFrameId, '__novaBrowser.waitQuiet(80, 220)').catch(() => {});
+  if (!st.detached && !st.dialog && attached.has(tabId) && st.mainFrameId) {
+    await evalFrame(tabId, null, st.mainFrameId, '__novaBrowser.waitQuiet(80, 220, 45)').catch(() => {});
   }
 }
 
@@ -319,18 +372,33 @@ async function iframeTransform(tabId, chain) {
   return [ox, oy, sx, sy, clip];
 }
 
-function collectChildFrames(node, cdpSid, parentChain, out) {
+function collectChildFrames(node, cdpSid, parentChain, out, frameSessions = null) {
+  const curId = node?.frame?.id;
+  if (curId && frameSessions) frameSessions.set(curId, { sessionId: cdpSid, chain: parentChain });
   for (const child of node?.childFrames || []) {
     const fid = child?.frame?.id;
     if (!fid) continue;
     const chain = [{ childFrameId: fid, parentSessionId: cdpSid }, ...parentChain];
     out.push({ frameId: fid, sessionId: cdpSid, chain });
-    collectChildFrames(child, cdpSid, chain, out);
+    collectChildFrames(child, cdpSid, chain, out, frameSessions);
   }
 }
 
 async function resolveElement(tabId, id, actionKind = '') {
   const st = getState(tabId);
+  const ax = st.axRoutes.get(Number(id));
+  if (ax) {
+    try {
+      const box = await cdp(tabId, 'DOM.getBoxModel', { backendNodeId: ax.backendNodeId }, null, 2000);
+      const q = box?.model?.content || box?.model?.border;
+      if (Array.isArray(q) && q.length >= 8) {
+        const xs = [q[0], q[2], q[4], q[6]], ys = [q[1], q[3], q[5], q[7]];
+        const l = Math.min(...xs), r = Math.max(...xs), t = Math.min(...ys), b = Math.max(...ys);
+        return { x: (l + r) * 0.5, y: (t + b) * 0.5, rect: [l, t, r - l, b - t], tag: ax.role, role: ax.role, name: ax.name, editable: ax.role === 'textbox' || ax.role === 'searchbox' || ax.role === 'combobox' };
+      }
+    } catch {}
+    return { x: ax.x, y: ax.y, rect: ax.rect, tag: ax.role, role: ax.role, name: ax.name, editable: ax.role === 'textbox' || ax.role === 'searchbox' || ax.role === 'combobox' };
+  }
   const route = st.frameRoutes.get(Number(id));
   const expr = `__novaBrowser.resolve(${Number(id)},${JSON.stringify(actionKind)})`;
   if (route) {
@@ -344,6 +412,39 @@ async function resolveElement(tabId, id, actionKind = '') {
     return val;
   }
   return evalFrame(tabId, null, st.mainFrameId, expr);
+}
+
+const AX_INTERACTIVE_ROLES = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'option']);
+
+async function fallbackAxItems(tabId, baseOffset, vw, vh, st) {
+  const out = [];
+  try {
+    const res = await cdp(tabId, 'Accessibility.getFullAXTree', { depth: 8 }, null, 2500);
+    const axNodes = Array.isArray(res?.nodes) ? res.nodes : [];
+    let id = baseOffset;
+    for (const node of axNodes) {
+      if (out.length >= 40) break;
+      if (node.ignored || !node.backendDOMNodeId) continue;
+      const role = String(node.role?.value || '').toLowerCase();
+      if (!AX_INTERACTIVE_ROLES.has(role)) continue;
+      const name = clip(node.name?.value || '', 100);
+      const box = await cdp(tabId, 'DOM.getBoxModel', { backendNodeId: node.backendDOMNodeId }, null, 800).catch(() => null);
+      const q = box?.model?.border || box?.model?.content;
+      if (!Array.isArray(q) || q.length < 8) continue;
+      const xs = [q[0], q[2], q[4], q[6]], ys = [q[1], q[3], q[5], q[7]];
+      const l = Math.min(...xs), r = Math.max(...xs), t = Math.min(...ys), b = Math.max(...ys);
+      const w = r - l, h = b - t;
+      if (w < 4 || h < 4 || r <= 0 || l >= vw || b <= 0 || t >= vh) continue;
+      const cx = Math.round((l + r) * 0.5), cy = Math.round((t + b) * 0.5);
+      const rect = [Math.round(l), Math.round(t), Math.round(w), Math.round(h)];
+      const itemId = ++id;
+      st.axRoutes.set(itemId, { backendNodeId: node.backendDOMNodeId, x: cx, y: cy, rect, role, name });
+      const entry = { id: itemId, role, name, x: cx, y: cy, rect, inView: true };
+      if (role === 'textbox' || role === 'searchbox' || role === 'combobox') entry.editable = true;
+      out.push(entry);
+    }
+  } catch {}
+  return out;
 }
 
 async function ensureVisibleForShot(tab) {
@@ -360,9 +461,29 @@ async function doView(tab, opts = {}) {
     const tree = await cdp(tab.id, 'Page.getFrameTree', {});
     st.mainFrameId = tree?.frameTree?.frame?.id || '';
   }
-  await evalFrame(tab.id, null, st.mainFrameId, st.cursor
-    ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})`
-    : '__novaBrowser?.cursor?.show?.()').catch(() => {});
+
+  // If a native JS dialog is blocking the renderer, do NOT hang in Runtime.evaluate; report immediately!
+  if (st.dialog) {
+    return {
+      url: tab.url || '',
+      title: tab.title || '',
+      readyState: 'interactive',
+      viewport: [1280, 800, 1],
+      scroll: [0, 0, 1280, 800],
+      scrollInfo: null,
+      cursor: st.cursor,
+      focused: null,
+      overlay: null,
+      items: [],
+      text: `[原生浏览器弹窗 (${st.dialog.type})] ${st.dialog.message || ''}\n请使用 browser_act 的 op="dialog"（accept=true/false，可选 promptText）处理该弹窗。`,
+      observeMs: 0,
+      screenshotB64: null,
+      screenshotError: '原生弹窗阻塞中，处理弹窗后自动恢复截图',
+      zoomCss: null,
+      visualViewport: null,
+      dialog: st.dialog,
+    };
+  }
 
   let zoomCss = opts.zoomRect || null;
   if (opts.zoomId !== undefined && opts.zoomId !== null) {
@@ -372,112 +493,163 @@ async function doView(tab, opts = {}) {
     } catch {}
   }
 
-  const obsArg = JSON.stringify({
+  const obsPayload = {
     scope: opts.scope || 'viewport',
     query: opts.query || '',
     maxItems: opts.maxItems || 100,
     maxTextChars: opts.maxTextChars ?? 3000,
     idOffset: 0,
-  });
-  const mainVal = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.observe(${obsArg})`);
-  const items = Array.isArray(mainVal?.items) ? [...mainVal.items] : [];
-  let text = mainVal?.text || '';
-  let overlay = mainVal?.overlay ?? null;
-  let scrollInfo = mainVal?.scrollInfo ?? null;
-  st.frameRoutes.clear();
-  st.overlayFrame = null;
-  st.scrollFrame = null;
+    showCursor: true,
+    ...(st.cursor ? { cursorX: st.cursor[0], cursorY: st.cursor[1] } : {}),
+  };
 
-  if (mainVal?.hasIframes) {
-    await cdp(tab.id, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
-    const tree = await cdp(tab.id, 'Page.getFrameTree', {}).catch(() => null);
-    const children = [];
-    collectChildFrames(tree?.frameTree, null, [], children);
-    for (const child of st.childFrames.values()) {
-      const ctree = await cdp(tab.id, 'Page.getFrameTree', {}, child.sessionId).catch(() => null);
-      const fid = ctree?.frameTree?.frame?.id;
-      if (fid && !children.some(c => c.frameId === fid)) {
-        children.push({ frameId: fid, sessionId: child.sessionId, chain: [{ childFrameId: fid, parentSessionId: null }] });
-      }
-    }
-    const baseOffset = items.reduce((m, it) => Math.max(m, Number(it.id) || 0), 0);
-    const topVw = (mainVal?.viewport && mainVal.viewport[0]) || 1280;
-    const topVh = (mainVal?.viewport && mainVal.viewport[1]) || 800;
-    const childResults = await Promise.all(children.slice(0, 6).map(async (child, idx) => {
-      try {
-        const [ox, oy, sx, sy, clip] = await iframeTransform(tab.id, child.chain);
-        const fArg = JSON.stringify({
-          scope: opts.scope || 'viewport',
-          query: opts.query || '',
-          maxItems: 40,
-          maxTextChars: 1000,
-          idOffset: baseOffset + idx * 64,
-        });
-        const fval = await evalFrame(tab.id, child.sessionId, child.frameId, `__novaBrowser.observe(${fArg})`);
-        return { child, ox, oy, sx, sy, clip, fval };
-      } catch {
-        return null;
-      }
-    }));
-    for (const entry of childResults) {
-      if (!entry) continue;
-      const { child, ox, oy, sx, sy, clip, fval } = entry;
-      for (const it of fval?.items || []) {
-        const tx = ox + it.x * sx;
-        const ty = oy + it.y * sy;
-        if (tx < clip[0] || tx > clip[2] || ty < clip[1] || ty > clip[3]
-            || tx < 0 || tx > topVw || ty < 0 || ty > topVh) {
-          continue;
+  // Run read-only DOM observation and screenshot capture in parallel!
+  const shotPromise = opts.screenshot !== false
+    ? (async () => {
+        try {
+          await ensureVisibleForShot(tab);
+          const shot = await cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 85, fromSurface: true, optimizeForSpeed: true });
+          return { b64: shot?.data || null, err: null };
+        } catch (err) {
+          return { b64: null, err: String(err?.message || err) };
         }
-        it.x = Math.round(tx);
-        it.y = Math.round(ty);
-        if (Array.isArray(it.rect) && it.rect.length === 4) {
-          it.rect = [
-            Math.round(ox + it.rect[0] * sx),
-            Math.round(oy + it.rect[1] * sy),
-            Math.round(it.rect[2] * sx),
-            Math.round(it.rect[3] * sy),
-          ];
-        }
-        st.frameRoutes.set(Number(it.id), child);
-        items.push(it);
-      }
-      // Promote active iframe overlay (e.g. dropdown/modal inside an embedded app iframe) to top-level view
-      if (!overlay && fval?.overlay) {
-        const fov = { ...fval.overlay };
-        if (Array.isArray(fov.rect) && fov.rect.length === 4) {
-          fov.rect = [Math.round(ox + fov.rect[0] * sx), Math.round(oy + fov.rect[1] * sy), Math.round(fov.rect[2] * sx), Math.round(fov.rect[3] * sy)];
-        }
-        if (Array.isArray(fov.outsidePoint) && fov.outsidePoint.length === 2) {
-          fov.outsidePoint = [Math.round(ox + fov.outsidePoint[0] * sx), Math.round(oy + fov.outsidePoint[1] * sy)];
-        }
-        overlay = fov;
-        st.overlayFrame = child;
-      }
-      // Promote large scrollable iframe as primary scrollInfo when top frame itself doesn't scroll
-      const fvp = fval?.viewport || [0, 0];
-      const fMore = Number(fval?.scrollInfo?.moreBelow || 0);
-      const curMore = Number(scrollInfo?.moreBelow || 0);
-      if (curMore <= 80 && fMore > 80 && fvp[0] * sx >= 300 && fvp[1] * sy >= 200) {
-        if (!st.scrollFrame || fMore > curMore) {
-          scrollInfo = fval.scrollInfo;
-          st.scrollFrame = child;
-        }
-      }
-      if (fval?.text) text = text ? `${text}\n${fval.text}` : fval.text;
-    }
-  }
+      })()
+    : Promise.resolve({ b64: null, err: null });
 
-  let screenshotB64 = null, screenshotError = null;
-  if (opts.screenshot !== false) {
-    try {
-      await ensureVisibleForShot(tab);
-      const shot = await cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 85, fromSurface: true });
-      screenshotB64 = shot?.data || null;
-    } catch (err) {
-      screenshotError = String(err?.message || err);
+  const observePromise = (async () => {
+    const mainVal = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.observe(${JSON.stringify(obsPayload)})`);
+    const items = Array.isArray(mainVal?.items) ? [...mainVal.items] : [];
+    let text = mainVal?.text || '';
+    let overlay = mainVal?.overlay ?? null;
+    let scrollInfo = mainVal?.scrollInfo ?? null;
+    st.frameRoutes.clear();
+    st.axRoutes.clear();
+    st.overlayFrame = null;
+    st.scrollFrame = null;
+
+    if (mainVal?.hasIframes) {
+      await cdp(tab.id, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
+      const tree = await cdp(tab.id, 'Page.getFrameTree', {}).catch(() => null);
+      const children = [];
+      const frameSessions = new Map();
+      collectChildFrames(tree?.frameTree, null, [], children, frameSessions);
+      // Include OOPIF child sessions and resolve nested parent chains via frame.parentId
+      const oopifTrees = await Promise.all([...st.childFrames.values()].map(async child => {
+        const ctree = await cdp(tab.id, 'Page.getFrameTree', {}, child.sessionId).catch(() => null);
+        return ctree?.frameTree ? { child, frameTree: ctree.frameTree } : null;
+      }));
+      const pendingOopif = oopifTrees.filter(Boolean);
+      for (let pass = 0; pass < 3 && pendingOopif.length; pass++) {
+        for (let i = pendingOopif.length - 1; i >= 0; i--) {
+          const { child, frameTree } = pendingOopif[i];
+          const fid = frameTree?.frame?.id;
+          const pid = frameTree?.frame?.parentId;
+          if (!fid) { pendingOopif.splice(i, 1); continue; }
+          const parentInfo = pid && frameSessions.get(pid);
+          if (pid && !parentInfo && pass < 2) continue;
+          const parentSid = parentInfo ? parentInfo.sessionId : null;
+          const parentChain = parentInfo ? parentInfo.chain : [];
+          const chain = [{ childFrameId: fid, parentSessionId: parentSid }, ...parentChain];
+          if (!children.some(c => c.frameId === fid)) {
+            children.push({ frameId: fid, sessionId: child.sessionId, chain });
+          }
+          collectChildFrames(frameTree, child.sessionId, chain, children, frameSessions);
+          pendingOopif.splice(i, 1);
+        }
+      }
+      const topVw = (mainVal?.viewport && mainVal.viewport[0]) || 1280;
+      const topVh = (mainVal?.viewport && mainVal.viewport[1]) || 800;
+      // Measure iframe transforms first, drop tiny/offscreen frames, and rank top 6 by visible area
+      const measured = await Promise.all(children.slice(0, 16).map(async child => {
+        try {
+          const [ox, oy, sx, sy, clip] = await iframeTransform(tab.id, child.chain);
+          const vl = Math.max(0, clip[0]), vt = Math.max(0, clip[1]);
+          const vr = Math.min(topVw, clip[2]), vb = Math.min(topVh, clip[3]);
+          const area = Math.max(0, vr - vl) * Math.max(0, vb - vt);
+          if ((vr - vl) < 24 || (vb - vt) < 24) return null;
+          return { child, ox, oy, sx, sy, clip, area };
+        } catch {
+          return null;
+        }
+      }));
+      const topChildren = measured.filter(Boolean).sort((a, b) => b.area - a.area).slice(0, 6);
+      const baseOffset = items.reduce((m, it) => Math.max(m, Number(it.id) || 0), 0);
+      const childResults = await Promise.all(topChildren.map(async (m, idx) => {
+        try {
+          const fArg = JSON.stringify({
+            scope: opts.scope || 'viewport',
+            query: opts.query || '',
+            maxItems: 40,
+            maxTextChars: 1000,
+            idOffset: baseOffset + idx * 64,
+          });
+          const fval = await evalFrame(tab.id, m.child.sessionId, m.child.frameId, `__novaBrowser.observe(${fArg})`);
+          return { ...m, fval };
+        } catch {
+          return null;
+        }
+      }));
+      for (const entry of childResults) {
+        if (!entry) continue;
+        const { child, ox, oy, sx, sy, clip, fval } = entry;
+        for (const it of fval?.items || []) {
+          const tx = ox + it.x * sx;
+          const ty = oy + it.y * sy;
+          if (tx < clip[0] || tx > clip[2] || ty < clip[1] || ty > clip[3]
+              || tx < 0 || tx > topVw || ty < 0 || ty > topVh) {
+            continue;
+          }
+          it.x = Math.round(tx);
+          it.y = Math.round(ty);
+          if (Array.isArray(it.rect) && it.rect.length === 4) {
+            it.rect = [
+              Math.round(ox + it.rect[0] * sx),
+              Math.round(oy + it.rect[1] * sy),
+              Math.round(it.rect[2] * sx),
+              Math.round(it.rect[3] * sy),
+            ];
+          }
+          st.frameRoutes.set(Number(it.id), child);
+          items.push(it);
+        }
+        if (!overlay && fval?.overlay) {
+          const fov = { ...fval.overlay };
+          if (Array.isArray(fov.rect) && fov.rect.length === 4) {
+            fov.rect = [Math.round(ox + fov.rect[0] * sx), Math.round(oy + fov.rect[1] * sy), Math.round(fov.rect[2] * sx), Math.round(fov.rect[3] * sy)];
+          }
+          if (Array.isArray(fov.outsidePoint) && fov.outsidePoint.length === 2) {
+            fov.outsidePoint = [Math.round(ox + fov.outsidePoint[0] * sx), Math.round(oy + fov.outsidePoint[1] * sy)];
+          }
+          overlay = fov;
+          st.overlayFrame = child;
+        }
+        const fvp = fval?.viewport || [0, 0];
+        const fMore = Number(fval?.scrollInfo?.moreBelow || 0);
+        const curMore = Number(scrollInfo?.moreBelow || 0);
+        if (curMore <= 80 && fMore > 80 && fvp[0] * sx >= 300 && fvp[1] * sy >= 200) {
+          if (!st.scrollFrame || fMore > curMore) {
+            scrollInfo = fval.scrollInfo;
+            st.scrollFrame = child;
+          }
+        }
+        if (fval?.text) text = text ? `${text}\n${fval.text}` : fval.text;
+      }
     }
-  }
+
+    // Closed Shadow DOM fallback: if very few DOM controls were found on a Web Components page, supplement via CDP AXTree
+    if (items.length < 3 && mainVal?.hasCustomElements) {
+      const topVw = (mainVal?.viewport && mainVal.viewport[0]) || 1280;
+      const topVh = (mainVal?.viewport && mainVal.viewport[1]) || 800;
+      const baseOffset = items.reduce((m, it) => Math.max(m, Number(it.id) || 0), 0);
+      const axItems = await fallbackAxItems(tab.id, baseOffset, topVw, topVh, st);
+      items.push(...axItems);
+    }
+
+    return { mainVal, items, text, overlay, scrollInfo };
+  })();
+
+  const [obsRes, shotRes] = await Promise.all([observePromise, shotPromise]);
+  const { mainVal, items, text, overlay, scrollInfo } = obsRes;
 
   return {
     url: mainVal?.url || tab.url || '',
@@ -492,19 +664,31 @@ async function doView(tab, opts = {}) {
     items,
     text,
     observeMs: mainVal?.observeMs || 0,
-    screenshotB64,
-    screenshotError,
+    screenshotB64: shotRes.b64,
+    screenshotError: shotRes.err,
     zoomCss,
     visualViewport: mainVal?.visualViewport || null,
+    dialog: st.dialog,
   };
 }
 
 function parseKeySpec(name) {
-  const parts = String(name || '').split('+').map(s => s.trim());
-  const base = parts.pop();
+  const trimmed = String(name || '').trim();
+  if (!trimmed) return null;
+  let modParts, base;
+  if (trimmed === '+') {
+    modParts = []; base = '+';
+  } else if (trimmed.endsWith('++')) {
+    modParts = trimmed.slice(0, -2).split('+').map(s => s.trim());
+    base = '+';
+  } else {
+    const parts = trimmed.split('+').map(s => s.trim());
+    base = parts.pop();
+    modParts = parts;
+  }
   if (!base) return null;
   let modifiers = 0;
-  for (const m of parts) {
+  for (const m of modParts) {
     if (m === 'Alt' || m === 'Option') modifiers |= 1;
     else if (m === 'Control' || m === 'Ctrl') modifiers |= 2;
     else if (m === 'Meta' || m === 'Cmd' || m === 'Command') modifiers |= 4;
@@ -523,16 +707,37 @@ function parseKeySpec(name) {
     ArrowDown: ['ArrowDown', 'ArrowDown', 40], Down: ['ArrowDown', 'ArrowDown', 40],
     Space: [' ', 'Space', 32], ' ': [' ', 'Space', 32],
   };
+  const punct = {
+    '-': ['Minus', 189, false], '_': ['Minus', 189, true],
+    '=': ['Equal', 187, false], '+': ['Equal', 187, true],
+    '[': ['BracketLeft', 219, false], '{': ['BracketLeft', 219, true],
+    ']': ['BracketRight', 221, false], '}': ['BracketRight', 221, true],
+    '\\': ['Backslash', 220, false], '|': ['Backslash', 220, true],
+    ';': ['Semicolon', 186, false], ':': ['Semicolon', 186, true],
+    "'": ['Quote', 222, false], '"': ['Quote', 222, true],
+    ',': ['Comma', 188, false], '<': ['Comma', 188, true],
+    '.': ['Period', 190, false], '>': ['Period', 190, true],
+    '/': ['Slash', 191, false], '?': ['Slash', 191, true],
+    '`': ['Backquote', 192, false], '~': ['Backquote', 192, true],
+    '!': ['Digit1', 49, true], '@': ['Digit2', 50, true], '#': ['Digit3', 51, true],
+    '$': ['Digit4', 52, true], '%': ['Digit5', 53, true], '^': ['Digit6', 54, true],
+    '&': ['Digit7', 55, true], '*': ['Digit8', 56, true], '(': ['Digit9', 57, true], ')': ['Digit0', 48, true],
+  };
   let spec = named[base];
   if (!spec && /^F([1-9]|1[0-2])$/.test(base)) {
     const n = Number(base.slice(1));
     spec = [base, base, 111 + n];
   }
-  if (!spec && base.length === 1 && /^[a-zA-Z0-9]$/.test(base) && (modifiers & 7)) {
+  if (!spec && base.length === 1 && /^[a-zA-Z0-9]$/.test(base)) {
     const up = base.toUpperCase();
-    const key = (modifiers & 8) ? up : base.toLowerCase();
+    const key = (modifiers & 8) ? up : ((modifiers & 7) ? base.toLowerCase() : base);
     const code = /^\d$/.test(up) ? `Digit${up}` : `Key${up}`;
     spec = [key, code, up.charCodeAt(0)];
+  }
+  if (!spec && base.length === 1 && punct[base]) {
+    const [code, vk, shift] = punct[base];
+    if (shift) modifiers |= 8;
+    spec = [base, code, vk];
   }
   if (!spec) return null;
   const [key, code, vk] = spec;
@@ -542,6 +747,10 @@ function parseKeySpec(name) {
     else if (vk === 67) command = 'copy';
     else if (vk === 88) command = 'cut';
     else if (vk === 86) command = 'paste';
+    else if (vk === 90) command = 'undo';
+    else if (vk === 89) command = 'redo';
+  } else if ((modifiers === (2 | 8) || modifiers === (4 | 8)) && vk === 90) {
+    command = 'redo';
   }
   return { key, code, vk, modifiers, command };
 }
@@ -579,6 +788,21 @@ async function pressKey(tabId, keyName, showBadge = true) {
   await cdp(tabId, 'Input.dispatchKeyEvent', up);
 }
 
+function recentErrorSummary(st, sinceMs = 0) {
+  const log = st?.devtools;
+  if (!log) return null;
+  const consoleErrs = log.console
+    .filter(e => (e.level === 'error' || e.source === 'exception') && (!sinceMs || (e.time || 0) * 1000 >= sinceMs - 2000 || !e.time))
+    .slice(-5)
+    .map(e => clip(e.text, 240));
+  const netErrs = [...log.network.values()]
+    .filter(e => (e.failed || e.status >= 400) && (!sinceMs || (e.startedAt || 0) >= sinceMs - 2000))
+    .slice(-5)
+    .map(e => `${e.method || 'REQ'} ${e.status || e.errorText || 'ERR'} ${clip(e.url, 160)}`);
+  if (!consoleErrs.length && !netErrs.length) return null;
+  return { ...(consoleErrs.length ? { console: consoleErrs } : {}), ...(netErrs.length ? { network: netErrs } : {}) };
+}
+
 async function doAct(tab, args) {
   const started = Date.now();
   const st = await attach(tab);
@@ -588,16 +812,51 @@ async function doAct(tab, args) {
   const beforeTags = new Set(beforeTabs.map(t => t.tag));
   const sourceTag = args.tabTag;
   const isMac = navigator.userAgent.includes('Macintosh');
-  const glideMs = steps.length > 2 ? 90 : 140;
+
+  // Stale-snapshot coordinate guard: if any step targets raw x/y pixels and caller passed expectState, verify URL & scroll first
+  const usesRawCoords = steps.some(s =>
+    ((s.op === 'click' || s.op === 'hover' || s.op === 'type') && (s.id === undefined || s.id === null) && typeof s.x === 'number' && typeof s.y === 'number')
+    || s.op === 'drag'
+  );
+  if (usesRawCoords && args.expectState && !st.dialog && st.mainFrameId) {
+    const qs = await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser.quickState()').catch(() => null);
+    if (qs) {
+      const exp = args.expectState;
+      if (exp.url && qs.url && exp.url !== qs.url) {
+        const view = args.viewOpts ? await doView(tab, args.viewOpts).catch(() => null) : null;
+        return { ok: false, completed: 0, error: '页面已跳转，旧截图坐标已失效，请按最新视图重新操作', actions: [], openedTabs: [], view, actionMs: Date.now() - started, dialog: st.dialog };
+      }
+      if (Number.isFinite(exp.scrollY) && Math.abs((qs.scrollY ?? 0) - exp.scrollY) > 24) {
+        const view = args.viewOpts ? await doView(tab, args.viewOpts).catch(() => null) : null;
+        return { ok: false, completed: 0, error: `页面已滚动（原 y=${Math.round(exp.scrollY)} -> 现 y=${Math.round(qs.scrollY)}），旧截图坐标已失效，请按最新视图重新操作`, actions: [], openedTabs: [], view, actionMs: Date.now() - started, dialog: st.dialog };
+      }
+    }
+  }
 
   const actions = [];
   let completed = 0;
   let error = null;
   let mayNavigate = false;
 
-  for (const step of steps) {
+  for (let stepIdx = 0; stepIdx < steps.length; stepIdx++) {
+    const step = steps[stepIdx];
+    // Crisp short glide (35ms) on intermediate steps of a multi-step batch; keep first & last step smoothly visible
+    const isMiddleStep = steps.length > 2 && stepIdx > 0 && stepIdx < steps.length - 1;
+    const glideMs = isMiddleStep ? 35 : (steps.length > 1 ? 85 : 125);
     try {
-      if (step.op === 'click') {
+      if (st.dialog && step.op !== 'dialog') {
+        throw Error(`当前页面存在未处理的原生弹窗（${st.dialog.type}: "${clip(st.dialog.message || '', 120)}"），请先使用 op="dialog"（accept=true/false）处理`);
+      }
+      if (step.op === 'dialog') {
+        const accept = step.accept !== false;
+        const params = { accept };
+        if (typeof step.promptText === 'string') params.promptText = step.promptText;
+        const kind = st.dialog?.type || 'dialog';
+        await cdp(tab.id, 'Page.handleJavaScriptDialog', params);
+        st.dialog = null;
+        mayNavigate = true;
+        actions.push(`${accept ? 'accepted' : 'dismissed'} ${kind} dialog`);
+      } else if (step.op === 'click') {
         mayNavigate = true;
         let x = step.x, y = step.y, desc = 'target';
         if (step.id !== undefined && step.id !== null) {
@@ -613,17 +872,23 @@ async function doAct(tab, args) {
       } else if (step.op === 'type') {
         let targetDesc = 'focused';
         let isSelect = false;
-        const route = (step.id !== undefined && step.id !== null) ? st.frameRoutes.get(Number(step.id)) : null;
+        let isDateLike = false;
+        const hasId = step.id !== undefined && step.id !== null;
+        const route = hasId ? st.frameRoutes.get(Number(step.id)) : null;
+        const isAx = hasId && st.axRoutes.has(Number(step.id));
         const targetSid = route ? route.sessionId : null;
         const targetFid = route ? route.frameId : st.mainFrameId;
-        if (step.id !== undefined && step.id !== null) {
+        if (hasId) {
           const r = await resolveElement(tab.id, step.id, 'type');
           isSelect = r?.tag === 'select';
+          isDateLike = r?.tag === 'input' && DATE_LIKE_TYPES.has(r?.inputType || '');
           await moveCursor(tab.id, r.x, r.y, glideMs);
-          if (!isSelect) {
+          if (!isSelect && !isDateLike) {
             await clickPoint(tab.id, r.x, r.y, 'left', 1);
             await sleep(15);
-            await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.focusEditableTarget(${Number(step.id)})`).catch(() => {});
+            if (!isAx) {
+              await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.focusEditableTarget(${Number(step.id)})`).catch(() => {});
+            }
           }
           targetDesc = `[${step.id}]`;
         } else if (typeof step.x === 'number' && typeof step.y === 'number') {
@@ -635,6 +900,9 @@ async function doAct(tab, args) {
         if (isSelect) {
           const sel = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.selectOption(${Number(step.id)},${JSON.stringify(step.text || '')})`);
           actions.push(`selected "${sel?.selected || step.text || ''}" in ${targetDesc}`);
+        } else if (isDateLike) {
+          const dl = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.setDateLikeValue(${Number(step.id)},${JSON.stringify(step.text || '')})`);
+          actions.push(`set date/time "${dl?.value || step.text || ''}" in ${targetDesc}`);
         } else {
           if (step.clear !== false) {
             await pressKey(tab.id, isMac ? 'Meta+A' : 'Ctrl+A', false);
@@ -643,6 +911,18 @@ async function doAct(tab, args) {
           }
           if (step.text) {
             await cdp(tab.id, 'Input.insertText', { text: step.text });
+          }
+          // Post-fill focus & value verification (skip for AX closed-shadow or immediate submit)
+          if (!isAx && !step.submit && step.text) {
+            const ver = await evalFrame(
+              tab.id,
+              targetSid,
+              targetFid,
+              `__novaBrowser.verifyTyped(${hasId ? Number(step.id) : 'null'},${JSON.stringify(step.text)},${step.clear !== false})`,
+            ).catch(() => null);
+            if (ver && ver.ok === false) {
+              throw Error(`向 ${targetDesc} 输入失败：${ver.reason || '值未写入或焦点丢失'}`);
+            }
           }
           if (step.submit === true) {
             mayNavigate = true;
@@ -661,16 +941,16 @@ async function doAct(tab, args) {
         actions.push(`hovered ${desc}`);
       } else if (step.op === 'drag') {
         const dur = Math.max(80, Math.min(1500, step.durationMs || 240));
-        const segs = Math.max(6, Math.min(28, Math.round(dur / 16)));
+        const segs = Math.max(6, Math.min(14, Math.round(dur / 24)));
         await moveCursor(tab.id, step.x1, step.y1, glideMs);
-        await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('start',${step.x1.toFixed(1)},${step.y1.toFixed(1)})`).catch(() => {});
+        // Pure in-page rAF cursor glide (1 eval instead of up to 28 serial Runtime.evaluate calls!)
+        await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.glideDrag(${step.x1.toFixed(1)},${step.y1.toFixed(1)},${step.x2.toFixed(1)},${step.y2.toFixed(1)},${dur})`).catch(() => {});
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: step.x1, y: step.y1, button: 'left', buttons: 1, clickCount: 1 });
         for (let i = 1; i <= segs; i++) {
           const t = i / segs;
           const ease = t * t * (3 - 2 * t);
           const nx = step.x1 + (step.x2 - step.x1) * ease;
           const ny = step.y1 + (step.y2 - step.y1) * ease;
-          await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('move',${nx.toFixed(1)},${ny.toFixed(1)})`).catch(() => {});
           await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: nx, y: ny, button: 'left', buttons: 1 });
           await sleep(Math.round(dur / segs));
         }
@@ -700,9 +980,9 @@ async function doAct(tab, args) {
         }
         const beforeTop = Number(info?.top ?? 0);
         const beforeLeft = Number(info?.left ?? 0);
-        await moveCursor(tab.id, x, y, 60);
+        await moveCursor(tab.id, x, y, 50);
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: dx, deltaY: dy });
-        await sleep(60);
+        await sleep(50);
         const after = await evalFrame(tab.id, targetSid, targetFid,
           `__novaBrowser.verifyOrFallbackScroll(${targetId === null ? 'null' : targetId},${dx},${dy},${beforeTop},${beforeLeft})`).catch(() => null);
         if (after && Number.isFinite(after.afterTop)) {
@@ -757,17 +1037,46 @@ async function doAct(tab, args) {
         await sleep(Math.min(10000, Math.max(0, Number(step.ms) || 250)));
         actions.push(`waited ${step.ms || 250}ms`);
       } else if (step.op === 'upload') {
-        const ctx = await ensureWorld(tab.id, null, st.mainFrameId);
-        const expr = `(()=>{const ns=document.querySelectorAll(${JSON.stringify(step.selector)});if(ns.length!==1)throw Error('selector必须唯一匹配file input');const el=ns[0];if(!(el instanceof HTMLInputElement)||el.type!=='file'||el.disabled)throw Error('目标不是可用的file input');return el;})()`;
-        const rep = await cdp(tab.id, 'Runtime.evaluate', { expression: expr, contextId: ctx, returnByValue: false });
-        if (rep?.exceptionDetails) throw Error(rep.exceptionDetails.exception?.description || '上传校验失败');
-        const objectId = rep?.result?.objectId;
-        if (!objectId) throw Error('未取得 file input');
-        try {
-          await cdp(tab.id, 'DOM.setFileInputFiles', { objectId, files: step.files });
-        } finally {
-          await cdp(tab.id, 'Runtime.releaseObject', { objectId }).catch(() => {});
+        const hasId = step.id !== undefined && step.id !== null;
+        const selArg = step.selector ? JSON.stringify(step.selector) : 'null';
+        const idArg = hasId ? String(Number(step.id)) : 'null';
+        const expr = `__novaBrowser.findFileInput(${selArg},${idArg})`;
+        // Build candidate frames: route of id if present, else main frame + known iframe routes
+        const targets = [];
+        if (hasId && st.frameRoutes.has(Number(step.id))) {
+          const r = st.frameRoutes.get(Number(step.id));
+          targets.push({ sid: r.sessionId, fid: r.frameId });
+        } else {
+          targets.push({ sid: null, fid: st.mainFrameId });
+          const seenFrames = new Set([`:${st.mainFrameId}`]);
+          for (const r of st.frameRoutes.values()) {
+            const k = `${r.sessionId || ''}:${r.frameId}`;
+            if (!seenFrames.has(k)) { seenFrames.add(k); targets.push({ sid: r.sessionId, fid: r.frameId }); }
+          }
         }
+        let uploaded = false, lastErr = null;
+        for (const t of targets) {
+          try {
+            const ctx = await ensureWorld(tab.id, t.sid, t.fid);
+            const rep = await cdp(tab.id, 'Runtime.evaluate', { expression: expr, contextId: ctx, returnByValue: false }, t.sid);
+            if (rep?.exceptionDetails) {
+              lastErr = rep.exceptionDetails.exception?.description || '上传校验失败';
+              continue;
+            }
+            const objectId = rep?.result?.objectId;
+            if (!objectId) continue;
+            try {
+              await cdp(tab.id, 'DOM.setFileInputFiles', { objectId, files: step.files }, t.sid);
+              uploaded = true;
+              break;
+            } finally {
+              await cdp(tab.id, 'Runtime.releaseObject', { objectId }, t.sid).catch(() => {});
+            }
+          } catch (e) {
+            lastErr = String(e?.message || e);
+          }
+        }
+        if (!uploaded) throw Error(lastErr || '未找到可用的 file input（支持 selector、元素 id 或自动定位唯一 file input）');
         actions.push(`uploaded ${step.files.length} file(s)`);
       } else {
         throw Error(`未知动作：${step.op}`);
@@ -785,15 +1094,17 @@ async function doAct(tab, args) {
     }
   }
 
-  // Smart event-driven settle
-  if (!error) {
+  // Smart event-driven settle (fast early exit when no DOM mutations occur!)
+  if (!error && !st.dialog) {
     if (mayNavigate) {
-      await sleep(30);
-      const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
-      if (st.loading || freshTab?.status !== 'complete' || freshTab?.pendingUrl) {
-        await waitForLoad(tab.id, 3000);
-      } else if (st.mainFrameId) {
-        await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser.waitQuiet(80, 600)').catch(() => {});
+      await sleep(25);
+      if (!st.dialog) {
+        const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
+        if (st.loading || freshTab?.status !== 'complete' || freshTab?.pendingUrl) {
+          await waitForLoad(tab.id, 3000);
+        } else if (st.mainFrameId) {
+          await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser.waitQuiet(80, 600, 35)').catch(() => {});
+        }
       }
     } else {
       await sleep(15);
@@ -814,7 +1125,18 @@ async function doAct(tab, args) {
   if (args.viewOpts) {
     view = await doView(targetTab, args.viewOpts).catch(() => null);
   }
-  return { ok: !error, completed, error, actions, openedTabs, view, actionMs: Date.now() - started };
+  const recentErrors = recentErrorSummary(st, started);
+  return {
+    ok: !error,
+    completed,
+    error,
+    actions,
+    openedTabs,
+    view,
+    actionMs: Date.now() - started,
+    dialog: st.dialog,
+    ...(recentErrors ? { recentErrors } : {}),
+  };
 }
 
 // -------------------- DevTools Ring Buffer --------------------
@@ -940,10 +1262,17 @@ async function executeCommand(op, args = {}) {
     } else {
       const normalWindows = (await chrome.windows.getAll({ windowTypes: ['normal'] })).filter(w => !w.incognito);
       let normal = normalWindows[0];
-      if (normalWindows.length > 1 && chrome.tabGroups?.query) {
-        const novaGroups = await chrome.tabGroups.query({ title: 'Nova' }).catch(() => []);
-        const groupedWin = normalWindows.find(w => novaGroups.some(g => g.windowId === w.id));
-        if (groupedWin) normal = groupedWin;
+      if (normalWindows.length > 1) {
+        let picked = null;
+        if (chrome.tabGroups?.query) {
+          const novaGroups = await chrome.tabGroups.query({ title: 'Nova' }).catch(() => []);
+          picked = normalWindows.find(w => novaGroups.some(g => g.windowId === w.id)) || null;
+        }
+        if (!picked && chrome.windows.getLastFocused) {
+          const focused = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+          if (focused && !focused.incognito) picked = normalWindows.find(w => w.id === focused.id) || null;
+        }
+        if (picked) normal = picked;
       }
       if (normal) tab = await chrome.tabs.create({ url, windowId: normal.id });
       else { const win = await chrome.windows.create({ url, incognito: false }); [tab] = win.tabs || await chrome.tabs.query({ windowId: win.id }); }
@@ -1116,7 +1445,10 @@ async function executeCommand(op, args = {}) {
   if (op === 'act') return doAct(tab, args);
   if (op === 'eval') {
     const st = await attach(tab);
-    const res = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.evalCode(${JSON.stringify(args.code)})`);
+    if (st.dialog) {
+      return { ok: false, error: `页面存在未处理的原生弹窗（${st.dialog.type}），请先用 browser_act(op="dialog") 处理` };
+    }
+    const res = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.evalCode(${JSON.stringify(args.code)},5800)`, 6200);
     const out = res?.ok ? { ok: true, value: res.value } : { ok: false, error: res?.error || '脚本执行失败' };
     if (args.withView) out.view = await doView(tab, args.viewOpts || {}).catch(() => null);
     return out;
@@ -1142,6 +1474,16 @@ const newer = (a, b) => {
 };
 
 let cmdQueue = Promise.resolve();
+const hasOpenSocket = () => [...sockets.values()].some(c => c.open);
+
+function clearIdleReconnectTimers() {
+  for (const [origin, timer] of reconnects) {
+    if (!sockets.get(origin)?.open) {
+      clearTimeout(timer);
+      reconnects.delete(origin);
+    }
+  }
+}
 
 function discover() {
   for (let port = 47653; port <= 47662; port++) void connectPort(port);
@@ -1183,21 +1525,24 @@ async function connectPort(port, attempt = 0) {
   }
   if (sockets.has(origin)) return;
   if (!alive) {
-    scheduleReconnect(port, attempt);
+    // Avoid hammering 9 unused loopback ports every 6s once connected to an active Nova instance
+    if (!hasOpenSocket()) scheduleReconnect(port, attempt);
     return;
   }
 
-  const wsUrl = `ws://127.0.0.1:${port}/ws?clientId=${encodeURIComponent(model.clientId)}`;
+  const hashParam = pageRuntime && pageRuntimeHash ? `&runtimeHash=${encodeURIComponent(pageRuntimeHash)}` : '';
+  const wsUrl = `ws://127.0.0.1:${port}/ws?clientId=${encodeURIComponent(model.clientId)}${hashParam}`;
   let ws;
   try {
     ws = new WebSocket(wsUrl);
   } catch {
-    scheduleReconnect(port, attempt);
+    if (!hasOpenSocket()) scheduleReconnect(port, attempt);
     return;
   }
   const pendingOut = new Map();
   let nextOut = 1;
   let pingTimer;
+  let lastPongAt = Date.now();
   const conn = {
     origin,
     ws,
@@ -1217,15 +1562,21 @@ async function connectPort(port, attempt = 0) {
   ws.onopen = () => {
     conn.open = true;
     attempt = 0;
+    lastPongAt = Date.now();
+    clearIdleReconnectTimers();
     pingTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        void chrome.runtime.getPlatformInfo?.().catch(() => {});
-        ws.send('{"type":"ping"}');
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastPongAt > 45000) {
+        try { ws.close(); } catch {}
+        return;
       }
+      void chrome.runtime.getPlatformInfo?.().catch(() => {});
+      ws.send('{"type":"ping"}');
     }, 20000);
   };
 
   ws.onmessage = async event => {
+    lastPongAt = Date.now();
     let msg;
     try { msg = JSON.parse(event.data); } catch { return; }
     if (msg.type === 'pong') return;
@@ -1233,9 +1584,13 @@ async function connectPort(port, attempt = 0) {
       if (typeof msg.runtime === 'string' && msg.runtime) {
         if (pageRuntime !== msg.runtime) {
           pageRuntime = msg.runtime;
+          pageRuntimeHash = typeof msg.runtimeHash === 'string' ? msg.runtimeHash : '';
+          void chrome.storage.session.set({ pageRuntime, pageRuntimeHash }).catch(() => {});
           // Force attached tabs to upgrade their isolated world runtime to the latest version.
           for (const st of tabState.values()) st.contexts.clear();
         }
+      } else if (typeof msg.runtimeHash === 'string' && msg.runtimeHash) {
+        pageRuntimeHash = msg.runtimeHash;
       }
       const myVer = chrome.runtime.getManifest?.().version;
       if (msg.version && myVer && newer(msg.version, myVer)) {
@@ -1254,8 +1609,14 @@ async function connectPort(port, attempt = 0) {
       return;
     }
     if (msg.type === 'cmd' && msg.id) {
-      const task = cmdQueue.then(() => executeCommand(msg.op, msg.args || {}));
-      cmdQueue = task.catch(() => {});
+      let task;
+      if (READONLY_OPS.has(msg.op)) {
+        // Read-only queries run immediately without waiting behind slow act/goto in cmdQueue
+        task = executeCommand(msg.op, msg.args || {});
+      } else {
+        task = cmdQueue.then(() => executeCommand(msg.op, msg.args || {}));
+        cmdQueue = task.catch(() => {});
+      }
       let reply;
       try { reply = { type: 'reply', id: msg.id, result: await task }; }
       catch (err) { reply = { type: 'reply', id: msg.id, error: String(err?.message || err) }; }
@@ -1269,10 +1630,10 @@ async function connectPort(port, attempt = 0) {
     for (const p of pendingOut.values()) p.reject(Error('连接已断开'));
     pendingOut.clear();
     if (sockets.get(origin) === conn) sockets.delete(origin);
-    if (![...sockets.values()].some(c => c.open)) {
+    if (!hasOpenSocket()) {
       for (const tabId of [...attached]) void dismissTabCursor(tabId, false);
+      scheduleReconnect(port, attempt);
     }
-    scheduleReconnect(port, attempt);
   };
   ws.onclose = cleanup;
   ws.onerror = () => { try { ws.close(); } catch {} };
@@ -1328,8 +1689,23 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   } else if (method === 'Page.frameStartedLoading' && params.frameId === st.mainFrameId) {
     st.loading = true;
   } else if (method === 'Page.frameNavigated') {
-    if (params.frame?.id === st.mainFrameId) st.contexts.clear();
-    else for (const k of [...st.contexts.keys()]) if (k.endsWith(`:${params.frame?.id}`)) st.contexts.delete(k);
+    if (params.frame?.id === st.mainFrameId) {
+      st.contexts.clear();
+      st.childFrames.clear();
+    } else {
+      for (const k of [...st.contexts.keys()]) if (k.endsWith(`:${params.frame?.id}`)) st.contexts.delete(k);
+    }
+  } else if (method === 'Page.javascriptDialogOpening') {
+    st.dialog = {
+      type: params.type || 'alert',
+      message: clip(params.message || '', 1000),
+      defaultPrompt: params.defaultPrompt ?? '',
+      url: clip(params.url || '', 512),
+    };
+    st.loading = false;
+    notifyLoad(source.tabId);
+  } else if (method === 'Page.javascriptDialogClosed') {
+    st.dialog = null;
   } else if (method === 'Page.domContentEventFired' || method === 'Page.loadEventFired' || (method === 'Page.frameStoppedLoading' && params.frameId === st.mainFrameId)) {
     st.loading = false;
     notifyLoad(source.tabId);
@@ -1379,7 +1755,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   return true;
 });
 
-chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'nova-reconnect') discover(); });
-chrome.runtime.onInstalled.addListener(() => { void chrome.alarms.create('nova-reconnect', { periodInMinutes: 0.5 }); discover(); });
-chrome.runtime.onStartup.addListener(() => discover());
+function ensureReconnectAlarm() {
+  void chrome.alarms.create('nova-reconnect', { periodInMinutes: 0.5 });
+}
+chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'nova-reconnect' && !hasOpenSocket()) discover(); });
+chrome.runtime.onInstalled.addListener(() => { ensureReconnectAlarm(); discover(); });
+chrome.runtime.onStartup.addListener(() => { ensureReconnectAlarm(); discover(); });
+ensureReconnectAlarm();
 discover();

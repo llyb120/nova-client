@@ -104,8 +104,24 @@ pub(crate) fn process_screenshot(
     Ok(mapping)
 }
 
+fn raw_bytes_hash(raw: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw.len().hash(&mut hasher);
+    raw.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn basis_geometry_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a.as_array(), b.as_array()) {
+        (Some(aa), Some(bb)) if aa.len() >= 7 && bb.len() >= 7 => aa[..7] == bb[..7],
+        _ => a == b,
+    }
+}
+
 /// Processes a browser screenshot while integrating `visual_guard` unchanged-frame deduplication:
-/// - Compares unannotated `plain` pixels + SoM box signature against `prior`;
+/// - Fast zero-decode shortcut: compares raw JPEG bytes hash + SOF dimensions + SoM signature against `prior`;
+/// - Fallback: compares unannotated `plain` pixels + SoM box signature against `prior`;
 /// - When visibly unchanged on the same stream, reuses `prior.path` (`unchanged: true`) with zero SoM drawing or JPEG re-encode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_screenshot_with_guard(
@@ -125,6 +141,58 @@ pub(crate) fn process_screenshot_with_guard(
         .decode(jpeg_base64)
         .map_err(|e| format!("截图 base64 解码失败：{e}"))?;
     let (bx, by, vw, vh) = (base_css.0, base_css.1, base_css.2.max(1.0), base_css.3.max(1.0));
+    let raw_hash = raw_bytes_hash(&raw);
+
+    // Zero-decode fast path when stream guard is active, no crop, and raw JPEG bytes + SoM signature match prior frame.
+    if crop_css.is_none() {
+        if let (Some(stream_name), Some(p)) = (stream.as_ref(), prior) {
+            if p.stream == *stream_name
+                && p.basis.as_array().and_then(|a| a.get(7)).and_then(|v| v.as_u64()) == Some(raw_hash)
+            {
+                if let Ok((src_w, src_h)) = image::ImageReader::with_format(std::io::Cursor::new(&raw), ImageFormat::Jpeg).into_dimensions() {
+                    if src_w > 0 && src_h > 0 {
+                        let scale = crate::lyra::bridge::vision_scale(src_w as f64, src_h as f64);
+                        let (out_w, out_h) = if scale < 1.0 {
+                            (((src_w as f64 * scale).round() as u32).max(1), ((src_h as f64 * scale).round() as u32).max(1))
+                        } else {
+                            (src_w, src_h)
+                        };
+                        let som_sig = if draw_som && !boxes.is_empty() {
+                            som_signature(boxes, out_w, out_h, (bx, by, vw, vh))
+                        } else {
+                            0
+                        };
+                        let candidate = json!([bx, by, vw, vh, out_w, out_h, som_sig, raw_hash]);
+                        if basis_geometry_matches(&p.basis, &candidate) {
+                            if entry.is_object() {
+                                entry["unchanged"] = json!(true);
+                                entry["path"] = json!(p.path);
+                                entry["frameStream"] = json!(stream_name);
+                                entry["pixelWidth"] = json!(out_w);
+                                entry["pixelHeight"] = json!(out_h);
+                                entry["x"] = json!(bx);
+                                entry["y"] = json!(by);
+                                entry["width"] = json!(vw);
+                                entry["height"] = json!(vh);
+                            }
+                            return Ok((
+                                ShotMapping {
+                                    path: p.path.clone(),
+                                    pixel_width: out_w,
+                                    pixel_height: out_h,
+                                    css_x: bx,
+                                    css_y: by,
+                                    css_width: vw,
+                                    css_height: vh,
+                                },
+                                Some(p.clone()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Zero-reencode fast path when no stream guard is active, no crop, no SoM badges, and already within vision cap.
     if stream.is_none() && crop_css.is_none() && (!draw_som || boxes.is_empty()) {
@@ -207,10 +275,10 @@ pub(crate) fn process_screenshot_with_guard(
     };
 
     if let Some(ref stream_name) = stream {
-        let basis = json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig]);
+        let basis = json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig, raw_hash]);
         let same = prior.filter(|p| {
             p.stream == *stream_name
-                && p.basis == basis
+                && basis_geometry_matches(&p.basis, &basis)
                 && crate::visual_guard::changed_tiles(&p.seen, &plain, None)
                     .is_some_and(|c| !c.contains(&true))
         });
@@ -226,6 +294,12 @@ pub(crate) fn process_screenshot_with_guard(
                 entry["width"] = json!(css_w);
                 entry["height"] = json!(css_h);
             }
+            let updated = crate::visual_guard::Delivered {
+                stream: p.stream.clone(),
+                basis,
+                path: p.path.clone(),
+                seen: p.seen.clone(),
+            };
             return Ok((
                 ShotMapping {
                     path: p.path.clone(),
@@ -236,7 +310,7 @@ pub(crate) fn process_screenshot_with_guard(
                     css_width: css_w,
                     css_height: css_h,
                 },
-                Some(p.clone()),
+                Some(updated),
             ));
         }
     }
@@ -271,7 +345,7 @@ pub(crate) fn process_screenshot_with_guard(
     let delivered = match (stream, seen_copy) {
         (Some(stream_name), Some(seen)) => Some(crate::visual_guard::Delivered {
             stream: stream_name,
-            basis: json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig]),
+            basis: json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig, raw_hash]),
             path: path.clone(),
             seen: std::sync::Arc::new(seen),
         }),
@@ -346,7 +420,10 @@ pub(crate) fn draw_som_raw(rgba: &mut [u8], width: u32, height: u32, boxes: &[So
             continue;
         }
 
+        let cx = (x0 + x1 - pw) / 2;
+        let cy = (y0 + y1 - ph) / 2;
         let candidates = [
+            // Primary ring: corners & tight edges
             (x0 - 1, y0 - ph + 1),
             (x0, y0),
             (x1 - pw + 1, y0 - ph + 1),
@@ -355,15 +432,27 @@ pub(crate) fn draw_som_raw(rgba: &mut [u8], width: u32, height: u32, boxes: &[So
             (x0 - pw, y0),
             (x1, y0),
             (x1 - pw + 1, y1),
+            // Secondary ring: centered & stepped offsets for dense toolbars/tables (still strictly non-overlapping)
+            (cx, y0 - ph),
+            (cx, y1 + 1),
+            (cx, cy),
+            (x0, y0 - 2 * ph),
+            (x0, y1 + ph + 1),
+            (x0 + pw + 1, y0 - ph + 1),
+            (x0 - pw - 1, y0 - ph + 1),
+            (x1 + 1, y1 - ph),
+            (x0 - pw - 1, y1 - ph),
         ];
         if let Some((bx, by)) = candidates
             .into_iter()
-            .map(|(cx, cy)| (cx.clamp(0, w - pw), cy.clamp(0, h - ph)))
+            .map(|(px, py)| (px.clamp(0, w - pw), py.clamp(0, h - ph)))
             .filter(|&(bx, by)| !overlaps(&placed, bx, by, pw, ph))
             .min_by_key(|&(bx, by)| {
-                small
+                let covers_small = small
                     .iter()
-                    .any(|&(other, cx, cy)| other != id && (bx..bx + pw).contains(&cx) && (by..by + ph).contains(&cy))
+                    .any(|&(other, scx, scy)| other != id && (bx..bx + pw).contains(&scx) && (by..by + ph).contains(&scy));
+                let dist = (bx + pw / 2 - (x0 + x1) / 2).abs() + (by + ph / 2 - (y0 + y1) / 2).abs();
+                (covers_small, dist)
             })
         {
             placed.push((bx, by, bx + pw, by + ph));
@@ -573,5 +662,36 @@ mod tests {
         let crop = process_screenshot(&b64, (1280.0, 800.0), Some((200.0, 100.0, 400.0, 200.0)), &boxes, false, &dir.path().join("crop")).unwrap();
         assert_eq!((crop.pixel_width, crop.pixel_height), (400, 200));
         assert_eq!(crop.image_to_css(200.0, 100.0).unwrap(), (400.0, 200.0));
+    }
+
+    #[test]
+    fn guard_uses_zero_decode_raw_hash_fast_path_and_keeps_dense_toolbar_badges() {
+        let dir = tempfile::tempdir().unwrap();
+        let canvas = RgbaImage::from_pixel(320, 200, Rgba([248, 250, 252, 255]));
+        let rgb = image::DynamicImage::ImageRgba8(canvas).to_rgb8();
+        let mut raw = Vec::new();
+        JpegEncoder::new_with_quality(&mut raw, 80)
+            .encode(rgb.as_raw(), 320, 200, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let boxes: Vec<SomBox> = (1..=6)
+            .map(|i| SomBox { id: i, rect: [20.0 + (i as f64) * 18.0, 80.0, 16.0, 24.0] })
+            .collect();
+
+        let mut e1 = serde_json::json!({});
+        let (_, d1) = process_screenshot_with_guard(
+            &b64, (0.0, 0.0, 320.0, 200.0), None, &boxes, true, &dir.path().join("z1"),
+            &mut e1, None, Some("H2:viewport".into()),
+        ).unwrap();
+        let d1 = d1.unwrap();
+        assert!(d1.basis.as_array().unwrap().len() == 8, "basis must store raw jpeg hash at slot 7");
+
+        let mut e2 = serde_json::json!({});
+        let (_, _) = process_screenshot_with_guard(
+            &b64, (0.0, 0.0, 320.0, 200.0), None, &boxes, true, &dir.path().join("z2"),
+            &mut e2, Some(&d1), Some("H2:viewport".into()),
+        ).unwrap();
+        assert_eq!(e2["unchanged"], true);
+        assert_eq!(e2["path"], e1["path"]);
     }
 }

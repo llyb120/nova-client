@@ -20,6 +20,8 @@ test('six clean browser_* schemas cover navigation, view, pointer act, eval, deb
         { op: 'drag', x1: 10, y1: 10, x2: 200, y2: 200 },
         { op: 'scroll', dy: 500 },
         { op: 'press', key: 'Ctrl+C' },
+        { op: 'dialog', accept: true, promptText: 'ok' },
+        { op: 'upload', id: 3, files: ['report.pdf'] },
         { op: 'wait', ms: 100 },
       ],
     },
@@ -42,6 +44,15 @@ test('browser_act and browser_view reject invalid arguments cleanly', () => {
   assert.equal(validates('browser_view', { zoom: { id: 5 } }), true);
   assert.equal(validates('browser_tabs', { action: 'list', query: 'github' }), true);
   assert.equal(validates('browser_debug', { kind: 'status' }), true);
+  assert.equal(validates('browser_act', { steps: [{ op: 'dialog', accept: false }] }), true);
+  assert.equal(validates('browser_act', { steps: [{ op: 'upload', files: ['a.txt'] }] }), true);
+  for (const outcome of ['success', 'transient', 'precondition', 'invalid', 'failed']) {
+    assert.equal(
+      validates('browser_experience', { action: 'feedback', scope: 'https://a.com', task: 't', routeId: 'r1', outcome, reason: 'r' }),
+      true,
+      `feedback outcome ${outcome} must validate`,
+    );
+  }
 });
 
 test('bundled schemas use only runtime automation_schema supported keywords', () => {

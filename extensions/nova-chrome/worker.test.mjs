@@ -317,7 +317,7 @@ test('worker dismiss clicks safe blank outsidePoint and hides cursor cleanly on 
   assert.equal(res.completed, 1);
   assert.equal(overlayOpen, false, 'dismiss must close overlay by clicking outsidePoint');
   assert.ok(cdpCalls.some(([m, p]) => m === 'Input.dispatchMouseEvent' && p.type === 'mousePressed' && p.x === 420 && p.y === 90));
-  assert.ok(cdpCalls.some(([m, p]) => m === 'Runtime.evaluate' && String(p?.expression || '').includes('cursor?.show?.(')), 'cursor is shown continuously while session operates');
+  assert.ok(cdpCalls.some(([m, p]) => m === 'Runtime.evaluate' && String(p?.expression || '').includes('"showCursor":true')), 'cursor is shown via folded observe(showCursor:true) without extra RTT');
   assert.ok(!cdpCalls.some(([m, p]) => m === 'Runtime.evaluate' && String(p?.expression || '').includes('setShotHidden?.(true)')), 'cursor never blinks off during screenshots');
 
   await scope.__exec('cursor_hide', { tabTag: tag });
@@ -579,4 +579,185 @@ test('worker iframeTransform clips out-of-bounds iframe items cleanly', async ()
   assert.deepEqual(Array.from(view.items, i => i.name), ['VisibleBtn'], 'clipped out-of-bounds iframe item must be omitted');
   assert.equal(view.items[0].x, 250);
   assert.equal(view.items[0].y, 150);
+});
+
+test('worker tracks native JS dialogs, reports immediately on view, and handles op=dialog', async () => {
+  let handled = null;
+  const { scope, chrome } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Page.handleJavaScriptDialog') {
+        handled = params;
+        chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.javascriptDialogClosed', { result: true });
+        return {};
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+  await scope.__exec('view', { tabTag: tag, viewOpts: { screenshot: false } });
+
+  chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.javascriptDialogOpening', {
+    type: 'prompt', message: 'Enter name', defaultPrompt: 'Nova', url: 'https://example.com',
+  });
+
+  const blockedView = await scope.__exec('view', { tabTag: tag, viewOpts: { screenshot: true } });
+  assert.equal(blockedView.dialog.type, 'prompt');
+  assert.equal(blockedView.dialog.message, 'Enter name');
+
+  const blockedAct = await scope.__exec('act', { tabTag: tag, steps: [{ op: 'click', id: 1 }], viewOpts: { screenshot: false } });
+  assert.equal(blockedAct.ok, false);
+  assert.match(blockedAct.error, /op="dialog"/);
+
+  const okAct = await scope.__exec('act', {
+    tabTag: tag,
+    steps: [{ op: 'dialog', accept: true, promptText: 'Alice' }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(okAct.ok, true);
+  assert.equal(JSON.stringify(handled), JSON.stringify({ accept: true, promptText: 'Alice' }));
+  assert.equal(okAct.dialog, null);
+});
+
+test('worker rolls back half-initialized attach and wakes waitForLoad immediately on detach', async () => {
+  let failFrameTree = true;
+  let detachCount = 0;
+  const { scope, chrome } = createHarness({
+    onCdp: async (method) => {
+      if (method === 'Page.getFrameTree' && failFrameTree) throw Error('frame tree unavailable');
+      return undefined;
+    },
+  });
+  chrome.debugger.detach = async () => { detachCount++; };
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__waitForLoad = waitForLoad; globalThis.__getState = getState;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+
+  await assert.rejects(() => scope.__exec('view', { tabTag: tag, viewOpts: { screenshot: false } }), /frame tree unavailable/);
+  assert.equal(detachCount, 1, 'failed attach init must detach debugger instead of leaving zombie state');
+
+  failFrameTree = false;
+  await scope.__exec('view', { tabTag: tag, viewOpts: { screenshot: false } });
+
+  const st = scope.__getState(11);
+  st.loading = true;
+  const t0 = Date.now();
+  const waitP = scope.__waitForLoad(11, 3500);
+  setTimeout(() => chrome.debugger.onDetach.emit({ tabId: 11 }), 25);
+  await waitP;
+  assert.ok(Date.now() - t0 < 500, 'onDetach must wake waitForLoad immediately without 3.5s spin');
+});
+
+test('worker ensureWorld probes v8 before sending runtime and drag uses single in-page glideDrag', async () => {
+  const { scope, cdpCalls } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression || '');
+        if (expr === 'globalThis.__novaBrowser?.v === 8') return { result: { value: true } };
+        if (expr.includes('__novaBrowser.verifyTyped(')) return { result: { value: { ok: true, focused: true, matched: true } } };
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\npageRuntime = "/*HUGE_RUNTIME_SOURCE*/"; globalThis.__exec = executeCommand; globalThis.__parseKeySpec = parseKeySpec;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+
+  await scope.__exec('view', { tabTag: tag, viewOpts: { screenshot: false } });
+  assert.equal(
+    cdpCalls.some(([m, p]) => m === 'Runtime.evaluate' && String(p?.expression || '').includes('HUGE_RUNTIME_SOURCE')),
+    false,
+    'when v8 probe returns true, full 62KB runtime must NOT be re-evaluated',
+  );
+
+  cdpCalls.length = 0;
+  const dragRes = await scope.__exec('act', {
+    tabTag: tag,
+    steps: [{ op: 'drag', x1: 10, y1: 20, x2: 200, y2: 220, durationMs: 240 }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(dragRes.ok, true);
+  const dragCursorEvals = cdpCalls.filter(([m, p]) => m === 'Runtime.evaluate' && String(p?.expression || '').includes('cursor.drag(\'move\''));
+  assert.equal(dragCursorEvals.length, 0, 'drag must not send per-segment cursor.drag(move) Runtime.evaluate calls');
+  assert.ok(cdpCalls.some(([m, p]) => m === 'Runtime.evaluate' && String(p?.expression || '').includes('cursor.glideDrag(')));
+
+  // Verify extended key_spec parity
+  assert.equal(scope.__parseKeySpec('/').code, 'Slash');
+  assert.equal(scope.__parseKeySpec('Ctrl++').code, 'Equal');
+  assert.equal(scope.__parseKeySpec('Ctrl+Z').command, 'undo');
+  assert.equal(scope.__parseKeySpec('Cmd+Shift+Z').command, 'redo');
+});
+
+test('worker type fails cleanly when verifyTyped reports lost focus or unchanged value', async () => {
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Runtime.evaluate' && String(params?.expression || '').includes('__novaBrowser.verifyTyped(')) {
+        return { result: { value: { ok: false, focused: false, matched: false, reason: '焦点被页面转移' } } };
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+
+  const res = await scope.__exec('act', {
+    tabTag: tabs[0].tag,
+    steps: [{ op: 'type', id: 1, text: 'hello' }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /焦点被页面转移/);
+});
+
+test('worker stops idle port reconnect polling once connected and bypasses cmdQueue for read-only ops', async () => {
+  const sent = [];
+  let wsInstance = null;
+  class LiveWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      wsInstance = this;
+      setTimeout(() => this.onopen?.(), 5);
+    }
+    send(data) { sent.push(JSON.parse(data)); }
+    close() { this.readyState = 3; this.onclose?.(); }
+  }
+  LiveWS.OPEN = 1;
+  let releaseWait;
+  const { scope } = createHarness({
+    WebSocket: LiveWS,
+    fetch: async (url) => {
+      if (url === 'http://127.0.0.1:47653/health') {
+        return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.11' }) };
+      }
+      throw new TypeError('refused');
+    },
+    onCdp: async (method, params) => {
+      if (method === 'Runtime.evaluate' && String(params?.expression || '').includes('__novaBrowser.observe(')) {
+        await new Promise(r => { releaseWait = r; });
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__reconnects = reconnects;', scope);
+  await new Promise(r => globalThis.setTimeout(r, 40));
+  assert.ok(wsInstance, 'connected to live port');
+  assert.equal(scope.__reconnects.size, 0, 'idle port reconnect timers must be cleared once one Nova WS is open');
+
+  const tabsReplyOrder = [];
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'cmd', id: 'slow-1', op: 'view', args: { tabTag: 'missing' } }) });
+  // Trigger status while a slow op could be queued: status must reply immediately
+  const beforeLen = sent.length;
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'cmd', id: 'ro-1', op: 'status', args: {} }) });
+  const roReply = sent.slice(beforeLen).find(m => m.id === 'ro-1');
+  assert.equal(roReply?.result?.version, '0.2.0');
+  if (releaseWait) releaseWait();
+  tabsReplyOrder.push(roReply?.id);
+  assert.deepEqual(tabsReplyOrder, ['ro-1']);
 });

@@ -10,18 +10,28 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Listener, Manager};
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
+const SNAPSHOT_MAX: usize = 16;
+const SNAPSHOT_TTL: Duration = Duration::from_secs(180);
+const ACTIVE_TABS_MAX: usize = 256;
 
 #[derive(Clone)]
 struct TabSnapshot {
     id: String,
     url: String,
     captured: Instant,
+    viewport: [f64; 3],
+    scroll: [f64; 4],
+    overlay_open: bool,
+    item_sig: u64,
     mapping: Option<ShotMapping>,
     items: Vec<Value>,
     delivered: Option<crate::visual_guard::Delivered>,
@@ -29,11 +39,72 @@ struct TabSnapshot {
 
 #[derive(Default)]
 pub(crate) struct EngineState {
-    gate: tokio::sync::Mutex<()>,
+    /// Fine-grained per-`(mode, tab)` async mutexes replacing global serialization.
+    tab_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// `"{owner}:{root}" -> active tab tag`
     active_tabs: Mutex<HashMap<String, String>>,
-    /// `"{owner}:{root}:{tag}" -> latest TabSnapshot`
+    /// `"{owner}:{root}:{tag}" -> latest TabSnapshot` (bounded LRU <= 16 + TTL 180s)
     snapshots: Mutex<HashMap<String, TabSnapshot>>,
+}
+
+impl EngineState {
+    fn lock_for(&self, mode: &str, tab_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = format!("{mode}:{tab_key}");
+        let mut locks = self.tab_locks.lock().unwrap();
+        if locks.len() > 256 {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn insert_snapshot(&self, key: String, snap: TabSnapshot) {
+        let mut snaps = self.snapshots.lock().unwrap();
+        snaps.insert(key, snap);
+        snaps.retain(|_, v| v.captured.elapsed() <= SNAPSHOT_TTL);
+        while snaps.len() > SNAPSHOT_MAX {
+            let oldest = snaps
+                .iter()
+                .min_by_key(|(_, v)| v.captured)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                snaps.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
+    if thread_id.trim().is_empty() {
+        return;
+    }
+    let Some(state) = app.try_state::<EngineState>() else { return };
+    let matches_thread = |k: &str| {
+        k.starts_with(&format!("ui:{thread_id}:"))
+            || k.starts_with(&format!("{thread_id}:"))
+            || k.contains(thread_id)
+    };
+    state.active_tabs.lock().unwrap().retain(|k, _| !matches_thread(k));
+    state.snapshots.lock().unwrap().retain(|k, _| !matches_thread(k));
+}
+
+fn items_signature(items: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    items.len().hash(&mut h);
+    for it in items {
+        it["role"].as_str().unwrap_or_default().hash(&mut h);
+        it["name"].as_str().unwrap_or_default().hash(&mut h);
+        it["val"].as_str().unwrap_or_default().hash(&mut h);
+        it["checked"].as_bool().hash(&mut h);
+        it["expanded"].as_bool().hash(&mut h);
+        it["inOverlay"].as_bool().hash(&mut h);
+    }
+    h.finish()
 }
 
 pub(crate) fn init(app: &AppHandle) {
@@ -109,7 +180,13 @@ fn shot_dir(app: &AppHandle, owner: &str) -> PathBuf {
 }
 
 fn bind_tab(state: &EngineState, skey: &str, tag: &str) {
-    state.active_tabs.lock().unwrap().insert(skey.to_string(), tag.to_string());
+    let mut active = state.active_tabs.lock().unwrap();
+    if active.len() >= ACTIVE_TABS_MAX && !active.contains_key(skey) {
+        if let Some(first_key) = active.keys().next().cloned() {
+            active.remove(&first_key);
+        }
+    }
+    active.insert(skey.to_string(), tag.to_string());
 }
 
 fn resolve_tab(state: &EngineState, skey: &str, explicit: Option<&str>) -> Result<String, String> {
@@ -135,8 +212,22 @@ fn resolve_tab(state: &EngineState, skey: &str, explicit: Option<&str>) -> Resul
         .ok_or_else(|| "尚未绑定标签页；请先调用 browser_tabs(action=\"list\") 查找或 browser_tabs(action=\"open\", url=...) 打开网页".into())
 }
 
-/// Public entry point for Lyra tool execution.
+/// Public entry point for Lyra tool execution (delegates to cancellable variant).
 pub(crate) async fn execute_tool(root: &Path, name: &str, args: &Value, owner: &str) -> Result<Value, String> {
+    execute_tool_cancellable(root, name, args, owner, None).await
+}
+
+/// Cancellable entry point for Wave 2 visual tool cancellation propagation.
+pub(crate) async fn execute_tool_cancellable(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    owner: &str,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Result<Value, String> {
+    if cancelled.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("操作已取消".into());
+    }
     let checked = tools::validate(name, args)?;
     let app = app_handle()?;
     let skey = session_key(root, owner)?;
@@ -164,14 +255,14 @@ pub(crate) async fn execute_tool(root: &Path, name: &str, args: &Value, owner: &
     };
 
     let state = app.state::<EngineState>();
-    let _gate = state.gate.lock().await;
+    let cancel_ref = cancelled.as_deref();
 
     let mut result = match name {
-        "browser_tabs" => exec_tabs(app, &state, &skey, owner, headless, &checked).await?,
-        "browser_view" => exec_view(app, &state, &skey, owner, headless, &checked).await?,
-        "browser_act" => exec_act(app, &state, &skey, root, owner, headless, &checked).await?,
-        "browser_eval" => exec_eval(app, &state, &skey, owner, headless, &checked).await?,
-        "browser_debug" => exec_debug(app, &state, &skey, owner, headless, &checked).await?,
+        "browser_tabs" => exec_tabs(app, &state, &skey, owner, headless, &checked, cancel_ref).await?,
+        "browser_view" => exec_view(app, &state, &skey, owner, headless, &checked, cancel_ref).await?,
+        "browser_act" => exec_act(app, &state, &skey, root, owner, headless, &checked, cancel_ref).await?,
+        "browser_eval" => exec_eval(app, &state, &skey, owner, headless, &checked, cancel_ref).await?,
+        "browser_debug" => exec_debug(app, &state, &skey, owner, headless, &checked, cancel_ref).await?,
         _ => return Err(format!("未知浏览器工具：{name}")),
     };
 
@@ -194,10 +285,18 @@ async fn exec_tabs(
     owner: &str,
     headless: bool,
     args: &Value,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let action = args["action"].as_str().unwrap_or("list");
     let with_view = args["view"].as_bool().unwrap_or(true);
     let view_opts = ViewOptions::default();
+    let mode = if headless { "headless" } else { "real" };
+    let lock_key = match action {
+        "list" | "open" => "_tabs".to_string(),
+        _ => resolve_tab(state, skey, args["tab"].as_str()).unwrap_or_else(|_| "_tabs".to_string()),
+    };
+    let tab_mutex = state.lock_for(mode, &lock_key);
+    let guard = tab_mutex.lock().await;
 
     if headless {
         let client = cdp_direct::ensure_headless(app).await?;
@@ -212,11 +311,11 @@ async fn exec_tabs(
                         bind_tab(state, skey, &tag);
                         cdp_direct::claim_tab(app, owner, &tag);
                         let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
-                        if with_view {
-                            if let Ok(raw) = client.view(&tag, &view_opts).await {
-                                let formatted = format_view(app, state, skey, owner, &tag, raw, true)?;
-                                merge_object(&mut out, formatted);
-                            }
+                        let raw_opt = if with_view { client.view(&tag, &view_opts).await.ok() } else { None };
+                        drop(guard);
+                        if let Some(raw) = raw_opt {
+                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                            merge_object(&mut out, formatted);
                         }
                         return Ok(out);
                     }
@@ -230,9 +329,18 @@ async fn exec_tabs(
                 bind_tab(state, skey, &tag);
                 cdp_direct::claim_tab(app, owner, &tag);
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&client.list_tabs()) });
-                if with_view && url != "about:blank" {
-                    match client.view(&tag, &view_opts).await {
-                        Ok(raw) => merge_object(&mut out, format_view(app, state, skey, owner, &tag, raw, true)?),
+                let view_res = if with_view && url != "about:blank" {
+                    Some(client.view(&tag, &view_opts).await)
+                } else {
+                    None
+                };
+                drop(guard);
+                if let Some(res) = view_res {
+                    match res {
+                        Ok(raw) => {
+                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                            merge_object(&mut out, formatted);
+                        }
                         Err(e) => out["viewError"] = json!(e),
                     }
                 }
@@ -260,9 +368,18 @@ async fn exec_tabs(
                 bind_tab(state, skey, &tag);
                 cdp_direct::claim_tab(app, owner, &tag);
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&client.list_tabs()) });
-                if with_view {
-                    match client.view(&tag, &view_opts).await {
-                        Ok(raw) => merge_object(&mut out, format_view(app, state, skey, owner, &tag, raw, true)?),
+                let view_res = if with_view {
+                    Some(client.view(&tag, &view_opts).await)
+                } else {
+                    None
+                };
+                drop(guard);
+                if let Some(res) = view_res {
+                    match res {
+                        Ok(raw) => {
+                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                            merge_object(&mut out, formatted);
+                        }
                         Err(e) => out["viewError"] = json!(e),
                     }
                 }
@@ -275,7 +392,7 @@ async fn exec_tabs(
         match action {
             "list" => {
                 let filter = args["incognito"].as_bool().map_or_else(|| json!({}), |v| json!({ "incognito": v }));
-                let res = ext_ws::request(app, "tabs", filter).await?;
+                let res = ext_ws::request_cancellable(app, "tabs", filter, cancelled).await?;
                 let mut tabs: Vec<TabInfo> = serde_json::from_value(res["tabs"].clone())
                     .map_err(|e| format!("无法解析 Chrome 标签列表：{e}"))?;
                 if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -285,12 +402,18 @@ async fn exec_tabs(
                         let tag = tabs[0].tag.clone();
                         bind_tab(state, skey, &tag);
                         let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
-                        if with_view {
-                            if let Ok(v) = ext_ws::request(app, "view", json!({ "tabTag": tag, "viewOpts": view_opts })).await {
-                                if let Ok(raw) = serde_json::from_value::<RawView>(v) {
-                                    merge_object(&mut out, format_view(app, state, skey, owner, &tag, raw, true)?);
-                                }
-                            }
+                        let raw_opt = if with_view {
+                            ext_ws::request_cancellable(app, "view", json!({ "tabTag": tag, "viewOpts": view_opts }), cancelled)
+                                .await
+                                .ok()
+                                .and_then(|v| serde_json::from_value::<RawView>(v).ok())
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        if let Some(raw) = raw_opt {
+                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                            merge_object(&mut out, formatted);
                         }
                         return Ok(out);
                     }
@@ -306,13 +429,16 @@ async fn exec_tabs(
                 if with_view && url.is_some() {
                     payload["viewOpts"] = serde_json::to_value(&view_opts).unwrap();
                 }
-                let res = ext_ws::request(app, "open", payload).await?;
+                let res = ext_ws::request_cancellable(app, "open", payload, cancelled).await?;
                 let tag = res["tabTag"].as_str().ok_or("打开标签失败")?.to_string();
                 bind_tab(state, skey, &tag);
                 let tabs: Vec<TabInfo> = serde_json::from_value(res["tabs"].clone()).unwrap_or_default();
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
-                if let Ok(raw) = serde_json::from_value::<RawView>(res["view"].clone()) {
-                    merge_object(&mut out, format_view(app, state, skey, owner, &tag, raw, true)?);
+                let raw_opt = serde_json::from_value::<RawView>(res["view"].clone()).ok();
+                drop(guard);
+                if let Some(raw) = raw_opt {
+                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                    merge_object(&mut out, formatted);
                 }
                 Ok(out)
             }
@@ -331,7 +457,7 @@ async fn exec_tabs(
                 if action != "close" && with_view {
                     payload["viewOpts"] = serde_json::to_value(&view_opts).unwrap();
                 }
-                let res = ext_ws::request(app, op, payload).await?;
+                let res = ext_ws::request_cancellable(app, op, payload, cancelled).await?;
                 let tabs: Vec<TabInfo> = serde_json::from_value(res["tabs"].clone()).unwrap_or_default();
                 if action == "close" {
                     state.active_tabs.lock().unwrap().retain(|k, v| !(k == skey && v == &tag));
@@ -340,8 +466,11 @@ async fn exec_tabs(
                 }
                 bind_tab(state, skey, &tag);
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
-                if let Ok(raw) = serde_json::from_value::<RawView>(res["view"].clone()) {
-                    merge_object(&mut out, format_view(app, state, skey, owner, &tag, raw, true)?);
+                let raw_opt = serde_json::from_value::<RawView>(res["view"].clone()).ok();
+                drop(guard);
+                if let Some(raw) = raw_opt {
+                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+                    merge_object(&mut out, formatted);
                 }
                 Ok(out)
             }
@@ -357,6 +486,7 @@ async fn exec_view(
     owner: &str,
     headless: bool,
     args: &Value,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let tag = resolve_tab(state, skey, args["tab"].as_str())?;
     bind_tab(state, skey, &tag);
@@ -400,19 +530,26 @@ async fn exec_view(
         }
     }
 
-    let raw = if headless {
-        let client = cdp_direct::ensure_headless(app).await?;
-        cdp_direct::claim_tab(app, owner, &tag);
-        client.view(&tag, &opts).await?
-    } else {
-        let val = ext_ws::request(app, "view", json!({ "tabTag": tag, "viewOpts": opts })).await?;
-        serde_json::from_value(val).map_err(|e| format!("解析页面视图失败：{e}"))?
+    let mode = if headless { "headless" } else { "real" };
+    let tab_mutex = state.lock_for(mode, &tag);
+    let raw = {
+        let _guard = tab_mutex.lock().await;
+        if headless {
+            let client = cdp_direct::ensure_headless(app).await?;
+            cdp_direct::claim_tab(app, owner, &tag);
+            client.view(&tag, &opts).await?
+        } else {
+            let val = ext_ws::request_cancellable(app, "view", json!({ "tabTag": tag, "viewOpts": opts }), cancelled).await?;
+            serde_json::from_value(val).map_err(|e| format!("解析页面视图失败：{e}"))?
+        }
     };
 
     let track_stream = opts.query.as_deref().is_none_or(str::is_empty) && opts.zoom_id.is_none() && opts.zoom_rect.is_none();
-    format_view_opts(app, state, skey, owner, &tag, raw, true, track_stream)
+    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, track_stream).await?;
+    Ok(formatted)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exec_act(
     app: &AppHandle,
     state: &EngineState,
@@ -421,6 +558,7 @@ async fn exec_act(
     owner: &str,
     headless: bool,
     args: &Value,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let tag = resolve_tab(state, skey, args["tab"].as_str())?;
     bind_tab(state, skey, &tag);
@@ -431,6 +569,7 @@ async fn exec_act(
 
     let raw_steps = args["steps"].as_array().ok_or("缺少 steps")?;
     let mut steps: Vec<Step> = Vec::with_capacity(raw_steps.len());
+    let mut uses_raw_coords = false;
     for raw in raw_steps {
         let mut step: Step = serde_json::from_value(raw.clone())
             .map_err(|e| format!("动作步骤格式无效：{e}"))?;
@@ -438,6 +577,7 @@ async fn exec_act(
         match &mut step {
             Step::Click { id, x, y, .. } | Step::Hover { id, x, y } => {
                 if id.is_none() {
+                    uses_raw_coords = true;
                     let (px, py) = (x.ok_or("缺少 id 或 x/y 坐标")?, y.ok_or("缺少 id 或 x/y 坐标")?);
                     let (cx, cy) = map_point(mapping.as_ref(), px, py)?;
                     *x = Some(cx);
@@ -446,6 +586,7 @@ async fn exec_act(
             }
             Step::Type { id, x, y, .. } => {
                 if id.is_none() && (x.is_some() || y.is_some()) {
+                    uses_raw_coords = true;
                     let (px, py) = (x.ok_or("type 坐标缺少 x")?, y.ok_or("type 坐标缺少 y")?);
                     let (cx, cy) = map_point(mapping.as_ref(), px, py)?;
                     *x = Some(cx);
@@ -453,6 +594,7 @@ async fn exec_act(
                 }
             }
             Step::Drag { x1, y1, x2, y2, .. } => {
+                uses_raw_coords = true;
                 let (cx1, cy1) = map_point(mapping.as_ref(), *x1, *y1)?;
                 let (cx2, cy2) = map_point(mapping.as_ref(), *x2, *y2)?;
                 *x1 = cx1; *y1 = cy1; *x2 = cx2; *y2 = cy2;
@@ -470,16 +612,27 @@ async fn exec_act(
                     return Err(format!("不支持的按键：{key}"));
                 }
             }
-            Step::Upload { selector, files } => {
-                if selector.trim().is_empty() {
-                    return Err("upload 需要非空 selector".into());
-                }
+            Step::Upload { files, .. } => {
                 *files = upload_files(root, files)?;
             }
-            Step::Wait { .. } | Step::Dismiss => {}
+            Step::Wait { .. } | Step::Dismiss | Step::Dialog { .. } => {}
         }
         steps.push(step);
     }
+
+    let expect_state = if uses_raw_coords {
+        prev_snap.as_ref().map(|s| {
+            json!({
+                "url": s.url,
+                "scrollX": s.scroll[0],
+                "scrollY": s.scroll[1],
+                "vw": s.viewport[0],
+                "vh": s.viewport[1],
+            })
+        })
+    } else {
+        None
+    };
 
     let clipboard_before = crate::clipboard::sequence();
     let view_opts = ViewOptions {
@@ -487,22 +640,28 @@ async fn exec_act(
         ..Default::default()
     };
 
-    let act_res: RawActResult = if headless {
-        let client = cdp_direct::ensure_headless(app).await?;
-        cdp_direct::claim_tab(app, owner, &tag);
-        client.act(&tag, &steps, root, Some(&view_opts)).await?
-    } else {
-        let val = ext_ws::request(
-            app,
-            "act",
-            json!({
+    let mode = if headless { "headless" } else { "real" };
+    let tab_mutex = state.lock_for(mode, &tag);
+    let act_res: RawActResult = {
+        let _guard = tab_mutex.lock().await;
+        if headless {
+            let client = cdp_direct::ensure_headless(app).await?;
+            cdp_direct::claim_tab(app, owner, &tag);
+            client
+                .act_with_options(&tag, &steps, root, Some(&view_opts), expect_state.as_ref(), cancelled)
+                .await?
+        } else {
+            let mut payload = json!({
                 "tabTag": tag,
                 "steps": steps,
                 "viewOpts": view_opts,
-            }),
-        )
-        .await?;
-        serde_json::from_value(val).map_err(|e| format!("解析动作结果失败：{e}"))?
+            });
+            if let Some(ref exp) = expect_state {
+                payload["expectState"] = exp.clone();
+            }
+            let val = ext_ws::request_cancellable(app, "act", payload, cancelled).await?;
+            serde_json::from_value(val).map_err(|e| format!("解析动作结果失败：{e}"))?
+        }
     };
 
     // If a single controllable popup tab opened, automatically bind the session to it!
@@ -527,6 +686,9 @@ async fn exec_act(
     if let Some(err) = act_res.error {
         out["error"] = json!(err);
     }
+    if let Some(ref dlg) = act_res.dialog {
+        out["dialog"] = dlg.clone();
+    }
     if let Some(notes) = args.get("notes").filter(|v| !v.is_null()) {
         out["notes"] = notes.clone();
     }
@@ -547,10 +709,48 @@ async fn exec_act(
     if let Some(raw_view) = act_res.view {
         let after_url = raw_view.url.clone();
         let after_title = raw_view.title.clone();
-        let formatted = format_view(app, state, skey, owner, &final_tag, raw_view, true)?;
+        let after_overlay_open = raw_view.overlay.is_some();
+        let after_focused = raw_view.focused.clone();
+        let after_dialog = raw_view.dialog.clone().or_else(|| act_res.dialog.clone());
+        let after_item_sig = items_signature(&raw_view.items);
+        let (formatted, shot_unchanged) =
+            format_view_opts_async(app, state, skey, owner, &final_tag, raw_view, true, true).await?;
         merge_object(&mut out, formatted);
+
+        // Structured post-action delta so LLM & loop-breakers immediately see whether the action took effect!
+        let url_changed = prev_snap.as_ref().is_some_and(|p| p.url != after_url);
+        let overlay_changed = prev_snap.as_ref().is_some_and(|p| p.overlay_open != after_overlay_open);
+        let items_changed = prev_snap.as_ref().is_none_or(|p| p.item_sig != after_item_sig);
+        let changed = url_changed
+            || overlay_changed
+            || items_changed
+            || !shot_unchanged
+            || after_dialog.is_some()
+            || !act_res.opened_tabs.is_empty();
+        let mut delta = json!({
+            "changed": changed,
+            "urlChanged": url_changed,
+            "overlayChanged": overlay_changed,
+        });
+        if let Some(f) = after_focused {
+            delta["focus"] = f;
+        }
+        if let Some(d) = after_dialog {
+            delta["dialog"] = d;
+        }
+        if !act_res.ok || !changed {
+            if let Some(ref errs) = act_res.recent_errors {
+                delta["recentErrors"] = errs.clone();
+            }
+        }
+        out["delta"] = delta;
+
         if !trail_steps.is_empty() {
             crate::tool_experience::record("chrome", skey, before_url, &after_url, &after_title, trail_steps);
+        }
+    } else if !act_res.ok {
+        if let Some(ref errs) = act_res.recent_errors {
+            out["delta"] = json!({ "changed": false, "recentErrors": errs });
         }
     }
 
@@ -564,35 +764,53 @@ async fn exec_eval(
     owner: &str,
     headless: bool,
     args: &Value,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let tag = resolve_tab(state, skey, args["tab"].as_str())?;
     bind_tab(state, skey, &tag);
     let code = args["code"].as_str().ok_or("缺少 code")?;
     let with_view = args["view"].as_bool().unwrap_or(false);
+    let mode = if headless { "headless" } else { "real" };
+    let tab_mutex = state.lock_for(mode, &tag);
 
     if headless {
-        let client = cdp_direct::ensure_headless(app).await?;
-        cdp_direct::claim_tab(app, owner, &tag);
-        let mut res = client.eval(&tag, code, with_view).await?;
-        res["tab"] = json!(tag);
-        if let Some(raw_val) = res.as_object_mut().and_then(|o| o.remove("rawView")) {
-            if let Ok(raw) = serde_json::from_value::<RawView>(raw_val) {
-                merge_object(&mut res, format_view(app, state, skey, owner, &tag, raw, true)?);
-            }
+        let (mut res, raw_opt) = {
+            let _guard = tab_mutex.lock().await;
+            let client = cdp_direct::ensure_headless(app).await?;
+            cdp_direct::claim_tab(app, owner, &tag);
+            let mut res = client.eval(&tag, code, with_view).await?;
+            res["tab"] = json!(tag);
+            let raw_opt = res
+                .as_object_mut()
+                .and_then(|o| o.remove("rawView"))
+                .and_then(|v| serde_json::from_value::<RawView>(v).ok());
+            (res, raw_opt)
+        };
+        if let Some(raw) = raw_opt {
+            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+            merge_object(&mut res, formatted);
         }
         Ok(res)
     } else {
-        let mut res = ext_ws::request(
-            app,
-            "eval",
-            json!({ "tabTag": tag, "code": code, "withView": with_view }),
-        )
-        .await?;
-        res["tab"] = json!(tag);
-        if let Some(raw_val) = res.as_object_mut().and_then(|o| o.remove("view")) {
-            if let Ok(raw) = serde_json::from_value::<RawView>(raw_val) {
-                merge_object(&mut res, format_view(app, state, skey, owner, &tag, raw, true)?);
-            }
+        let (mut res, raw_opt) = {
+            let _guard = tab_mutex.lock().await;
+            let mut res = ext_ws::request_cancellable(
+                app,
+                "eval",
+                json!({ "tabTag": tag, "code": code, "withView": with_view }),
+                cancelled,
+            )
+            .await?;
+            res["tab"] = json!(tag);
+            let raw_opt = res
+                .as_object_mut()
+                .and_then(|o| o.remove("view"))
+                .and_then(|v| serde_json::from_value::<RawView>(v).ok());
+            (res, raw_opt)
+        };
+        if let Some(raw) = raw_opt {
+            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true).await?;
+            merge_object(&mut res, formatted);
         }
         Ok(res)
     }
@@ -605,16 +823,19 @@ async fn exec_debug(
     owner: &str,
     headless: bool,
     args: &Value,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let kind = args["kind"].as_str().unwrap_or("console");
     if kind == "downloads" {
         if headless {
-            return Ok(json!({ "downloads": [], "notice": "无头模式暂不支持 Chrome downloads 查询，请检查下载目录或切回真实 Chrome" }));
+            let client = cdp_direct::ensure_headless(app).await?;
+            return Ok(client.list_downloads(args["downloadId"].as_str(), args["since"].as_i64()));
         }
-        return ext_ws::request(
+        return ext_ws::request_cancellable(
             app,
             "downloads",
             json!({ "downloadId": args.get("downloadId"), "since": args.get("since") }),
+            cancelled,
         )
         .await;
     }
@@ -634,7 +855,7 @@ async fn exec_debug(
             )
             .await
     } else {
-        ext_ws::request(
+        ext_ws::request_cancellable(
             app,
             "debug",
             json!({
@@ -646,6 +867,7 @@ async fn exec_debug(
                 "requestId": args.get("requestId"),
                 "clear": args.get("clear"),
             }),
+            cancelled,
         )
         .await
     }
@@ -669,6 +891,9 @@ async fn execute_experience(app: &AppHandle, skey: &str, args: &Value) -> Result
         }
         if op == "experience_save" {
             o.insert("outcome".into(), json!("success"));
+        } else if op == "experience_feedback" && o.get("outcome").and_then(Value::as_str) == Some("failed") {
+            // Backward-compatible mapping for tool_experience::execute (accepts success/transient/precondition/invalid)
+            o.insert("outcome".into(), json!("invalid"));
         }
     }
     let mut wrapped = json!({ "operation": op, "experience": exp });
@@ -740,20 +965,8 @@ async fn execute_experience(app: &AppHandle, skey: &str, args: &Value) -> Result
     .map_err(|e| e.to_string())?
 }
 
-fn format_view(
-    app: &AppHandle,
-    state: &EngineState,
-    skey: &str,
-    owner: &str,
-    tag: &str,
-    raw: RawView,
-    draw_som: bool,
-) -> Result<Value, String> {
-    format_view_opts(app, state, skey, owner, tag, raw, draw_som, true)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn format_view_opts(
+async fn format_view_opts_async(
     app: &AppHandle,
     state: &EngineState,
     skey: &str,
@@ -762,7 +975,7 @@ fn format_view_opts(
     raw: RawView,
     draw_som: bool,
     track_stream: bool,
-) -> Result<Value, String> {
+) -> Result<(Value, bool), String> {
     let snap_id = uuid::Uuid::new_v4().to_string();
     let css_w = raw.viewport[0].max(1.0);
     let css_h = raw.viewport[1].max(1.0);
@@ -772,7 +985,7 @@ fn format_view_opts(
         .lock()
         .unwrap()
         .get(&snap_key)
-        .filter(|s| s.captured.elapsed() <= Duration::from_secs(180))
+        .filter(|s| s.captured.elapsed() <= SNAPSHOT_TTL)
         .and_then(|s| s.delivered.clone());
 
     // Build SoM boxes from visible items
@@ -804,26 +1017,38 @@ fn format_view_opts(
     let mut new_delivered: Option<crate::visual_guard::Delivered> = None;
     let mut shot_error = raw.screenshot_error.clone();
     let mut images_val = Vec::new();
+    let mut shot_unchanged = false;
 
-    if let Some(ref b64) = raw.screenshot_b64 {
+    // Offload JPEG decode/resize/SoM/encode to blocking pool (outside any tab lock!)
+    if let Some(b64) = raw.screenshot_b64.clone() {
         let out_path = shot_dir(app, owner).join(&snap_id);
         let stream = (track_stream && crop_css.is_none()).then(|| format!("{tag}:viewport"));
         let mut entry = json!({
             "imageId": format!("{snap_id}-0"),
             "snapshotId": snap_id,
         });
-        match process_screenshot_with_guard(
-            b64,
-            base_css,
-            crop_css,
-            &som_boxes,
-            draw_som,
-            &out_path,
-            &mut entry,
-            prev_delivered.as_ref(),
-            stream,
-        ) {
+        let prev_clone = prev_delivered.clone();
+        let boxes_clone = som_boxes;
+        let blocked = tokio::task::spawn_blocking(move || {
+            let res = process_screenshot_with_guard(
+                &b64,
+                base_css,
+                crop_css,
+                &boxes_clone,
+                draw_som,
+                &out_path,
+                &mut entry,
+                prev_clone.as_ref(),
+                stream,
+            );
+            (res, entry)
+        })
+        .await
+        .map_err(|e| format!("截图处理线程异常：{e}"))?;
+        let (res, entry) = blocked;
+        match res {
             Ok((m, deliv)) => {
+                shot_unchanged = entry["unchanged"] == true;
                 images_val.push(entry);
                 mapping = Some(m);
                 new_delivered = deliv;
@@ -951,12 +1176,28 @@ fn format_view_opts(
         .map(|m| json!([m.pixel_width, m.pixel_height]))
         .unwrap_or_else(|| json!([css_w.round() as i32, css_h.round() as i32]));
 
-    state.snapshots.lock().unwrap().insert(
+    let overlay_open = overlay_out.is_some();
+    let item_sig = items_signature(&raw.items);
+    let scroll_for_snap = if let Some(ref si) = raw.scroll_info {
+        [
+            raw.scroll[0],
+            si["y"].as_f64().unwrap_or(raw.scroll[1]),
+            raw.scroll[2],
+            si["totalH"].as_f64().unwrap_or(raw.scroll[3]),
+        ]
+    } else {
+        raw.scroll
+    };
+    state.insert_snapshot(
         snap_key,
         TabSnapshot {
             id: snap_id.clone(),
             url: raw.url.clone(),
             captured: Instant::now(),
+            viewport: raw.viewport,
+            scroll: scroll_for_snap,
+            overlay_open,
+            item_sig,
             mapping,
             items: raw.items,
             delivered: new_delivered.or(prev_delivered),
@@ -1006,13 +1247,16 @@ fn format_view_opts(
     if let Some(ov) = overlay_out {
         out["overlay"] = ov;
     }
+    if let Some(dlg) = raw.dialog {
+        out["dialog"] = dlg;
+    }
     if !images_val.is_empty() {
         out["images"] = json!(images_val);
     }
     if let Some(err) = shot_error {
         out["screenshotError"] = json!(err);
     }
-    Ok(out)
+    Ok((out, shot_unchanged))
 }
 
 fn map_point(mapping: Option<&ShotMapping>, px: f64, py: f64) -> Result<(f64, f64), String> {
@@ -1082,5 +1326,37 @@ mod tests {
         assert!(resolve_tab(&state, "other", Some("C3")).unwrap_err().contains("完整 tag"));
         bind_tab(&state, "session", "H1");
         assert!(resolve_tab(&state, "session", Some("C3")).is_err());
+    }
+
+    #[test]
+    fn snapshot_cache_enforces_lru_cap_and_per_tab_locks_are_isolated() {
+        let state = EngineState::default();
+        for i in 0..24 {
+            state.insert_snapshot(
+                format!("owner:root:H{i}"),
+                TabSnapshot {
+                    id: format!("snap-{i}"),
+                    url: format!("https://example.com/{i}"),
+                    captured: Instant::now() - Duration::from_secs((24 - i) as u64),
+                    viewport: [1280.0, 800.0, 1.0],
+                    scroll: [0.0, 0.0, 1280.0, 800.0],
+                    overlay_open: false,
+                    item_sig: i as u64,
+                    mapping: None,
+                    items: Vec::new(),
+                    delivered: None,
+                },
+            );
+        }
+        let snaps = state.snapshots.lock().unwrap();
+        assert_eq!(snaps.len(), SNAPSHOT_MAX);
+        assert!(!snaps.contains_key("owner:root:H0"), "oldest snapshot should be evicted");
+        assert!(snaps.contains_key("owner:root:H23"), "newest snapshot should be retained");
+        drop(snaps);
+
+        let l1 = state.lock_for("headless", "H1");
+        let l2 = state.lock_for("headless", "H2");
+        assert!(!Arc::ptr_eq(&l1, &l2), "different tabs must use independent locks");
+        assert!(Arc::ptr_eq(&l1, &state.lock_for("headless", "H1")), "same tab shares one lock");
     }
 }

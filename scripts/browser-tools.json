@@ -93,7 +93,7 @@
   },
   {
     "name": "browser_act",
-    "description": "在当前绑定（或指定）标签页上按顺序执行 1–12 个指针与键盘动作。页面内所有点击、聚焦输入、悬停、拖拽、滚动均通过可见的虚拟鼠标指针完成：优先使用截图/列表里的元素编号 id，Canvas 或无 DOM 区域可直接传截图像素坐标 x/y（与最新截图 1:1 对齐）。type 传入 id 或 x/y 时会自动移动指针点击聚焦、默认清空原值（clear=false 可追加）、支持 submit=true 输入后直接回车。下拉框/筛选弹层没有确认按钮时，用 op=\"dismiss\" 自动点击弹层外安全空白处收起并使选择生效（若未关闭自动补发 Escape）。同屏确定步骤合并到一次 steps 批量执行，完成后自动返回最新状态与新截图。Canvas 表格可用 press Ctrl+C 读取剪贴板 TSV。",
+    "description": "在当前绑定（或指定）标签页上按顺序执行 1–12 个指针与键盘动作。页面内所有点击、聚焦输入、悬停、拖拽、滚动均通过可见的虚拟鼠标指针完成：优先使用截图/列表里的元素编号 id，Canvas 或无 DOM 区域可直接传截图像素坐标 x/y（与最新截图 1:1 对齐）。type 传入 id 或 x/y 时会自动移动指针点击聚焦、默认清空原值（clear=false 可追加）、支持 submit=true 输入后直接回车并校验输入生效。下拉框/筛选弹层没有确认按钮时，用 op=\"dismiss\" 自动点击弹层外安全空白处收起并使选择生效（若未关闭自动补发 Escape）。遇到浏览器原生 alert/confirm/prompt 弹窗时，用 op=\"dialog\" 处理（accept=true/false、可选 promptText）。upload 支持 selector、元素 id 或自动定位唯一 file input（含 iframe/Shadow DOM）。同屏确定步骤合并到一次 steps 批量执行，完成后自动返回最新状态、变化摘要 delta 与新截图。Canvas 表格可用 press Ctrl+C 读取剪贴板 TSV。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -107,8 +107,8 @@
             "properties": {
               "op": {
                 "type": "string",
-                "enum": ["click", "type", "hover", "drag", "scroll", "press", "dismiss", "wait", "upload"],
-                "description": "动作类型（dismiss：自动点击当前下拉/弹层外安全空白处关闭，必要时回退 Escape）"
+                "enum": ["click", "type", "hover", "drag", "scroll", "press", "dismiss", "dialog", "wait", "upload"],
+                "description": "动作类型（dismiss：收起网页弹层；dialog：处理原生 alert/confirm/prompt/beforeunload 弹窗）"
               },
               "id": { "type": "integer", "minimum": 1, "description": "目标元素编号（优先使用）" },
               "x": { "type": "number", "minimum": 0, "description": "截图像素横坐标（未传 id 时使用）" },
@@ -127,7 +127,9 @@
               "dx": { "type": "integer", "minimum": -2400, "maximum": 2400, "description": "scroll 横向像素（向右为正）" },
               "key": { "type": "string", "minLength": 1, "description": "press 按键名，如 Enter/Tab/Escape/Backspace/ArrowDown/F2/Ctrl+C" },
               "ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "wait 毫秒数" },
-              "selector": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "upload 唯一匹配 file input 的 CSS 选择器" },
+              "accept": { "type": "boolean", "description": "dialog 弹窗操作：true 确认（默认），false 取消" },
+              "promptText": { "type": "string", "maxLength": 4000, "description": "dialog 为 prompt 弹窗时填入的文本" },
+              "selector": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "upload 匹配 file input 的 CSS 选择器（可选，也可用 id 或省略以自动定位唯一 file input）" },
               "files": {
                 "type": "array",
                 "minItems": 1,
@@ -246,7 +248,7 @@
         "evidence": { "type": "string", "minLength": 1, "maxLength": 1000 },
         "redacted": { "type": "boolean" },
         "routeId": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "outcome": { "type": "string", "enum": ["success", "failed"] },
+        "outcome": { "type": "string", "enum": ["success", "transient", "precondition", "invalid", "failed"], "description": "feedback 结论：success 成功；transient 临时故障（超时/波动）；precondition 前置条件未满足；invalid/failed 确认路径已失效" },
         "reason": { "type": "string", "maxLength": 500 }
       },
       "required": ["action", "scope", "task"],

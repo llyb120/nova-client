@@ -100,6 +100,9 @@ pub(crate) struct RawView {
     /// Present when pinch-zoom (`visualViewport.scale > 1`) shifts/scales the captured CSS viewport.
     #[serde(default)]
     pub visual_viewport: Option<[f64; 4]>,
+    /// Present when a native JS dialog (`alert`/`confirm`/`prompt`/`beforeunload`) is blocking the page.
+    #[serde(default)]
+    pub dialog: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -118,6 +121,10 @@ pub(crate) struct RawActResult {
     pub view: Option<RawView>,
     #[serde(default)]
     pub action_ms: u64,
+    #[serde(default)]
+    pub dialog: Option<Value>,
+    #[serde(default)]
+    pub recent_errors: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -161,7 +168,7 @@ pub(crate) enum Step {
         y1: f64,
         x2: f64,
         y2: f64,
-        #[serde(default)]
+        #[serde(default, alias = "durationMs", rename = "durationMs")]
         duration_ms: Option<u64>,
     },
     Scroll {
@@ -183,8 +190,17 @@ pub(crate) enum Step {
         ms: u64,
     },
     Upload {
-        selector: String,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        id: Option<u32>,
         files: Vec<String>,
+    },
+    Dialog {
+        #[serde(default)]
+        accept: Option<bool>,
+        #[serde(default, alias = "promptText", rename = "promptText")]
+        prompt_text: Option<String>,
     },
     Dismiss,
 }
@@ -239,12 +255,24 @@ pub(crate) fn upload_files(root: &Path, files: &[String]) -> Result<Vec<String>,
         .collect()
 }
 
-/// `"Ctrl+Shift+ArrowDown"` -> `(key, DOM code, virtualKeyCode, CDP modifiers, editing command)`.
+/// `"Ctrl+Shift+ArrowDown"`, `"/"`, `"Ctrl++"` -> `(key, DOM code, virtualKeyCode, CDP modifiers, editing command)`.
 pub(crate) fn key_spec(name: &str) -> Option<(String, String, i32, i32, Option<&'static str>)> {
-    let mut parts: Vec<&str> = name.split('+').collect();
-    let base = parts.pop()?.trim();
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Preserve trailing '+' for combinations like "Ctrl++" or literal "+"
+    let (mod_parts, base): (Vec<&str>, &str) = if trimmed == "+" {
+        (Vec::new(), "+")
+    } else if let Some(prefix) = trimmed.strip_suffix("++") {
+        (prefix.split('+').collect(), "+")
+    } else {
+        let mut parts: Vec<&str> = trimmed.split('+').collect();
+        let last = parts.pop()?.trim();
+        (parts, last)
+    };
     let mut modifiers = 0;
-    for m in parts {
+    for m in mod_parts {
         modifiers |= match m.trim() {
             "Alt" | "Option" => 1,
             "Control" | "Ctrl" => 2,
@@ -273,31 +301,79 @@ pub(crate) fn key_spec(name: &str) -> Option<(String, String, i32, i32, Option<&
             let n: i32 = f[1..].parse().ok().filter(|n| (1..=12).contains(n))?;
             named(f, 111 + n)
         }
-        c if c.len() == 1 && c.as_bytes()[0].is_ascii_alphanumeric() && modifiers & 7 != 0 => {
+        c if c.len() == 1 && c.as_bytes()[0].is_ascii_alphanumeric() => {
+            let b = c.as_bytes()[0];
             let upper = c.to_ascii_uppercase();
             let key = if modifiers & 8 != 0 {
                 upper.clone()
-            } else {
+            } else if modifiers & 7 != 0 {
                 c.to_ascii_lowercase()
+            } else {
+                c.to_string()
             };
-            let code = if upper.as_bytes()[0].is_ascii_digit() {
+            let code = if b.is_ascii_digit() {
                 format!("Digit{upper}")
             } else {
                 format!("Key{upper}")
             };
             Some((key, code, upper.as_bytes()[0] as i32))
         }
+        c if c.len() == 1 => {
+            let (code, vk, implicit_shift) = match c.as_bytes()[0] {
+                b'-' => ("Minus", 189, false),
+                b'_' => ("Minus", 189, true),
+                b'=' => ("Equal", 187, false),
+                b'+' => ("Equal", 187, true),
+                b'[' => ("BracketLeft", 219, false),
+                b'{' => ("BracketLeft", 219, true),
+                b']' => ("BracketRight", 221, false),
+                b'}' => ("BracketRight", 221, true),
+                b'\\' => ("Backslash", 220, false),
+                b'|' => ("Backslash", 220, true),
+                b';' => ("Semicolon", 186, false),
+                b':' => ("Semicolon", 186, true),
+                b'\'' => ("Quote", 222, false),
+                b'"' => ("Quote", 222, true),
+                b',' => ("Comma", 188, false),
+                b'<' => ("Comma", 188, true),
+                b'.' => ("Period", 190, false),
+                b'>' => ("Period", 190, true),
+                b'/' => ("Slash", 191, false),
+                b'?' => ("Slash", 191, true),
+                b'`' => ("Backquote", 192, false),
+                b'~' => ("Backquote", 192, true),
+                b'!' => ("Digit1", 49, true),
+                b'@' => ("Digit2", 50, true),
+                b'#' => ("Digit3", 51, true),
+                b'$' => ("Digit4", 52, true),
+                b'%' => ("Digit5", 53, true),
+                b'^' => ("Digit6", 54, true),
+                b'&' => ("Digit7", 55, true),
+                b'*' => ("Digit8", 56, true),
+                b'(' => ("Digit9", 57, true),
+                b')' => ("Digit0", 48, true),
+                _ => return None,
+            };
+            if implicit_shift {
+                modifiers |= 8;
+            }
+            Some((c.to_string(), code.to_string(), vk))
+        }
         _ => None,
     }?;
-    // CDP synthetic key events need explicit editing commands for clipboard & selectAll.
+    // CDP synthetic key events need explicit editing commands for clipboard, selectAll, and undo/redo.
     let command = if modifiers == 2 || modifiers == 4 {
         match vk {
             65 => Some("selectAll"),
             67 => Some("copy"),
             88 => Some("cut"),
             86 => Some("paste"),
+            90 => Some("undo"),
+            89 => Some("redo"),
             _ => None,
         }
+    } else if (modifiers == (2 | 8) || modifiers == (4 | 8)) && vk == 90 {
+        Some("redo")
     } else {
         None
     };
@@ -313,9 +389,17 @@ mod tests {
         assert_eq!(key_spec("Ctrl+A").unwrap().4, Some("selectAll"));
         assert_eq!(key_spec("Ctrl+C").unwrap().4, Some("copy"));
         assert_eq!(key_spec("Cmd+V").unwrap().4, Some("paste"));
+        assert_eq!(key_spec("Ctrl+Z").unwrap().4, Some("undo"));
+        assert_eq!(key_spec("Cmd+Shift+Z").unwrap().4, Some("redo"));
+        assert_eq!(key_spec("Ctrl+Y").unwrap().4, Some("redo"));
         assert_eq!(key_spec("Enter").unwrap().2, 13);
         assert_eq!(key_spec("Shift+ArrowDown").unwrap().3, 8);
-        assert!(key_spec("a").is_none());
+        assert_eq!(key_spec("a").unwrap().1, "KeyA");
+        assert_eq!(key_spec("/").unwrap().1, "Slash");
+        assert_eq!(key_spec("?").unwrap().3, 8);
+        assert_eq!(key_spec("Ctrl+/").unwrap().2, 191);
+        assert_eq!(key_spec("Ctrl++").unwrap().1, "Equal");
+        assert!(key_spec("NotARealKey").is_none());
     }
 
     #[test]

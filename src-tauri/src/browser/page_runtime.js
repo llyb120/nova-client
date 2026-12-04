@@ -10,7 +10,7 @@
 //     + safe blank outsidePoint finder (works in top frame AND nested iframes)
 //   - SPA primary scroll-container detector + guaranteed-effective scroll helper (top frame & iframes)
 (() => {
-  if (globalThis.__novaBrowser?.v === 7) return;
+  if (globalThis.__novaBrowser?.v === 8) return;
 
   const IGNORE = '[data-nova-ignore]';
   const isTop = window.top === window;
@@ -295,7 +295,9 @@
     rippleEl.classList.add('pop');
   }
 
+  let dragAnimGen = 0;
   function dragFx(phase, x, y) {
+    dragAnimGen++;
     placeCursor(x, y, 0);
     if (!ensureCursor()) return;
     if (phase === 'start') {
@@ -304,6 +306,27 @@
       ptrEl.classList.remove('press');
       if (ptrBodyEl) ptrBodyEl.style.transform = '';
     }
+  }
+
+  function glideDrag(x1, y1, x2, y2, durMs = 240) {
+    const gen = ++dragAnimGen;
+    placeCursor(x1, y1, 0);
+    if (!ensureCursor()) return;
+    ptrEl.classList.add('press');
+    if (document.hidden || durMs <= 0) {
+      placeCursor(x2, y2, 0);
+      return;
+    }
+    const dur = clamp(Number(durMs) || 240, 60, 1500);
+    const start = performance.now();
+    const tick = () => {
+      if (gen !== dragAnimGen || !host?.isConnected) return;
+      const p = clamp((performance.now() - start) / dur, 0, 1);
+      const ease = p * p * (3 - 2 * p);
+      placeCursor(x1 + (x2 - x1) * ease, y1 + (y2 - y1) * ease, 0);
+      if (p < 1) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
   }
 
   // -------------------- DOM Helpers & Occlusion-Aware Indexer --------------------
@@ -370,8 +393,32 @@
       if (el.tagName === 'INPUT' && (el.type === 'submit' || el.type === 'button') && el.value) {
         return compact(el.value, 100);
       }
+      if (el.tagName === 'INPUT' && el.type === 'image' && el.alt) {
+        return compact(el.alt, 100);
+      }
       if (ph?.trim()) return compact(ph, 100);
+      const describedBy = el.getAttribute('aria-describedby');
+      if (describedBy?.trim()) {
+        const root = el.getRootNode?.() || document;
+        const dt = describedBy.trim().split(/\s+/)
+          .map(id => (root.getElementById?.(id) || document.getElementById(id))?.textContent || '')
+          .join(' ');
+        if (dt.trim()) return compact(dt, 80);
+      }
       if (el.name) return compact(el.name, 80);
+      // Infer anonymous field context from preceding sibling label or owning table column header
+      const prev = el.previousElementSibling;
+      if (prev && !prev.matches?.('input,select,textarea,button')) {
+        const pt = compact(prev.textContent || '', 48);
+        if (pt) return pt;
+      }
+      const td = el.closest?.('td');
+      if (td && td.cellIndex >= 0) {
+        const table = td.closest('table');
+        const th = table?.querySelectorAll('thead th, tr:first-child th')?.[td.cellIndex];
+        const ht = compact(th?.textContent || '', 48);
+        if (ht) return ht;
+      }
     }
     const txt = el.innerText || el.textContent || '';
     if (txt.trim()) return compact(txt, 100);
@@ -460,27 +507,42 @@
     };
   }
 
-  function collectRoots() {
+  function collectRoots(metaOut = null) {
     const out = [document];
     const filter = makeElementFilter(null);
-    for (let i = 0; i < out.length && out.length < 32; i++) {
+    const deadline = performance.now() + 15;
+    let customCount = 0;
+    for (let i = 0; i < out.length && out.length < 128; i++) {
       const walker = document.createTreeWalker(out[i], NodeFilter.SHOW_ELEMENT, filter);
       let n, budget = 0;
       while ((n = walker.nextNode()) && ++budget < 4000) {
-        if (n.shadowRoot && !n.hasAttribute?.('data-nova-ignore')) out.push(n.shadowRoot);
+        if ((budget & 255) === 0 && performance.now() > deadline) break;
+        if (n.shadowRoot && !n.hasAttribute?.('data-nova-ignore')) {
+          out.push(n.shadowRoot);
+        } else if (n.tagName?.includes('-') && !n.shadowRoot) {
+          customCount++;
+        }
       }
     }
+    if (metaOut) metaOut.hasCustomElements = customCount > 0;
     return out;
   }
 
   function createVisHelper(vw, vh) {
     const styleCache = new WeakMap();
+    const rectCache = new WeakMap();
     const ancCache = new WeakMap();
 
     const styleOf = el => {
       let s = styleCache.get(el);
       if (!s) { s = getComputedStyle(el); styleCache.set(el, s); }
       return s;
+    };
+
+    const rectOf = el => {
+      let r = rectCache.get(el);
+      if (!r) { r = el.getBoundingClientRect(); rectCache.set(el, r); }
+      return r;
     };
 
     const isHiddenClipPath = st => Boolean(
@@ -500,7 +562,7 @@
       }
       let out = pClip;
       if (el !== document.body && /hidden|clip|scroll|auto/.test(`${st.overflow} ${st.overflowX} ${st.overflowY}`)) {
-        const r = el.getBoundingClientRect();
+        const r = rectOf(el);
         const l = Math.max(pClip[0], r.left);
         const t = Math.max(pClip[1], r.top);
         const ri = Math.min(pClip[2], r.right);
@@ -516,9 +578,9 @@
       const st = styleOf(el);
       if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || el.inert) return null;
       const checkable = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
-      const isDisabledSemantic = Boolean(el.disabled || el.getAttribute?.('aria-disabled') === 'true')
+      const isDisabledSemantic = Boolean(el.disabled || el.matches?.(':disabled') || el.getAttribute?.('aria-disabled') === 'true')
         && (el.tagName === 'BUTTON' || el.tagName === 'INPUT' || el.getAttribute?.('role') === 'button');
-      const r = el.getBoundingClientRect();
+      const r = rectOf(el);
       const visuallyHiddenCheckable = checkable && (
         r.width < 2 || r.height < 2 || parseFloat(st.opacity) <= 0.01 || isHiddenClipPath(st)
         || (r.width <= 2 && r.height <= 2)
@@ -528,7 +590,7 @@
         if (assocLabel && assocLabel !== el) {
           const lst = styleOf(assocLabel);
           if (lst.display !== 'none' && lst.visibility !== 'hidden' && lst.visibility !== 'collapse' && !assocLabel.inert) {
-            const lr = assocLabel.getBoundingClientRect();
+            const lr = rectOf(assocLabel);
             if (lr.width >= 8 && lr.height >= 8 && lr.width <= 480 && lr.height <= 72) {
               const lClip = ancestorClip(parentOf(assocLabel));
               if (!lClip) return null;
@@ -570,21 +632,20 @@
 
     const findClickablePoint = (el, clip, { checkable = false, isDisabledSemantic = false, fast = false } = {}) => {
       if (!clip) return null;
-      const r = el.getBoundingClientRect();
+      const r = rectOf(el);
       const assocLabel = checkable ? (el.closest('label') || el.labels?.[0] || null) : null;
       const rectSource = (checkable && (r.width < 2 || r.height < 2) && assocLabel) ? assocLabel : el;
       const rawRects = Array.from(rectSource.getClientRects()).filter(q => q.width >= 2 && q.height >= 2);
+      const srcRect = rectOf(rectSource);
       const list = rawRects.length
         ? rawRects.sort((a, b) => b.width * b.height - a.width * a.height)
-        : (rectSource.getBoundingClientRect().width >= 2 && rectSource.getBoundingClientRect().height >= 2
-          ? [rectSource.getBoundingClientRect()]
-          : []);
+        : (srcRect.width >= 2 && srcRect.height >= 2 ? [srcRect] : []);
       const probes = fast
         ? [[0.5, 0.5], [0.22, 0.5], [0.78, 0.5], [0.5, 0.25], [0.5, 0.75]]
         : [[0.5, 0.5], [0.25, 0.5], [0.75, 0.5], [0.5, 0.25], [0.5, 0.75], [0.15, 0.5], [0.85, 0.5], [0.25, 0.25], [0.75, 0.75]];
       const maxRects = fast ? 3 : 6;
       const lblFallback = checkable
-        ? (assocLabel || (el.parentElement && el.parentElement.getBoundingClientRect().height <= 64 ? el.parentElement : null))
+        ? (assocLabel || (el.parentElement && rectOf(el.parentElement).height <= 64 ? el.parentElement : null))
         : null;
 
       for (const q of list.slice(0, maxRects)) {
@@ -614,7 +675,7 @@
       return null;
     };
 
-    return { styleOf, ancestorClip, visibleRect, findClickablePoint };
+    return { styleOf, rectOf, ancestorClip, visibleRect, findClickablePoint };
   }
 
   // -------------------- Universal Floating Overlay / Popover Detection --------------------
@@ -766,6 +827,7 @@
         + (/^(BODY|HTML|MAIN|SECTION|DIV|HEADER|H1|H2|H3)$/.test(hit.tagName) ? 20 : 0)
         - dist * 0.03;
       if (!best || score > best.score) best = { x, y, score };
+      if (best.score >= 74) return [best.x, best.y];
     }
     return best ? [best.x, best.y] : null;
   }
@@ -881,7 +943,11 @@
   }
 
   function observe(opts = {}) {
-    keepAlive();
+    if (opts.showCursor && isTop) {
+      showCursor(opts.cursorX, opts.cursorY);
+    } else {
+      keepAlive();
+    }
     const started = performance.now();
     const scope = opts.scope === 'all' ? 'all' : 'viewport';
     const query = String(opts.query || '').trim().toLowerCase();
@@ -891,7 +957,8 @@
 
     nodes.clear();
     nextId = Number(opts.idOffset) || 0;
-    const allRoots = collectRoots();
+    const rootMeta = { hasCustomElements: false };
+    const allRoots = collectRoots(rootMeta);
     const vis = createVisHelper(vw, vh);
 
     const seen = new Set();
@@ -904,11 +971,14 @@
     for (const root of allRoots) {
       for (const el of root.querySelectorAll(SEMANTIC)) {
         if (isIgnored(el) || seen.has(el)) continue;
-        if (el.tagName === 'IFRAME') hasIframes = true;
+        if (el.tagName === 'IFRAME') {
+          const ivr = vis.visibleRect(el, 'viewport');
+          if (ivr && (ivr[2] - ivr[0]) >= 24 && (ivr[3] - ivr[1]) >= 24) hasIframes = true;
+        }
         seen.add(el);
         raw.push(el);
       }
-      // Single TreeWalker collects: clickable divs/spans/lis/svgs, scrollable containers, AND floating overlay panels!
+      // Single TreeWalker collects: clickable divs/spans/lis/anchors/svgs, scrollable containers, AND floating overlay panels!
       let scanned = 0;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, filter);
       for (let el; (el = walker.nextNode()) && scanned < 2200;) {
@@ -940,11 +1010,11 @@
         const isPtr = st.cursor === 'pointer' && rw * rh < vw * vh * 0.25
           && !el.querySelector(INTERACTIVE_ANCESTOR)
           && !el.closest(INTERACTIVE_ANCESTOR);
-        if (isScroll || (isPtr && (el.childElementCount <= 6 || tag === 'LI' || isSmallIcon))) {
+        if (isScroll || (isPtr && (el.childElementCount <= 6 || tag === 'LI' || tag === 'A' || isSmallIcon))) {
           const up = parentOf(el);
           // Allow small clickable SVG/icon buttons even if an ancestor has cursor:pointer, unless parent is also tiny
-          if (isPtr && !isScroll && up && up.nodeType === 1 && vis.styleOf(up).cursor === 'pointer' && tag !== 'LI') {
-            const ur = up.getBoundingClientRect();
+          if (isPtr && !isScroll && up && up.nodeType === 1 && vis.styleOf(up).cursor === 'pointer' && tag !== 'LI' && tag !== 'A') {
+            const ur = vis.rectOf(up);
             if (!isSmallIcon || (ur.width <= 44 && ur.height <= 44)) continue;
           }
           seen.add(el);
@@ -958,11 +1028,25 @@
     const primary = meaningfulFrame ? findPrimaryScroller(scrollables, vw, vh) : null;
     if (meaningfulFrame) primaryScrollerRef = primary?.el ? new WeakRef(primary.el) : null;
 
-    if (overlay) {
-      const inside = [], outside = [];
-      for (const el of raw) (containsDeep(overlay.el, el) ? inside : outside).push(el);
+    // Prioritize elements before maxItems cutoff:
+    // Tier 0: active overlay items; Tier 1: main-content interactive controls; Tier 2: other main-content/central items; Tier 3: nav/header/aside/footer links.
+    if (raw.length > maxItems || overlay) {
+      const tiers = [[], [], [], []];
+      for (const el of raw) {
+        if (overlay && containsDeep(overlay.el, el)) {
+          tiers[0].push(el);
+          continue;
+        }
+        const inChrome = Boolean(el.closest?.('nav,header,footer,aside,[role=navigation],[role=banner],[role=contentinfo]'));
+        const tag = el.tagName;
+        const isFormOrBtn = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON'
+          || el.getAttribute?.('role') === 'button' || el.getAttribute?.('role') === 'textbox' || el.isContentEditable;
+        if (!inChrome && isFormOrBtn) tiers[1].push(el);
+        else if (!inChrome) tiers[2].push(el);
+        else tiers[3].push(el);
+      }
       raw.length = 0;
-      raw.push(...inside, ...outside);
+      raw.push(...tiers[0], ...tiers[1], ...tiers[2], ...tiers[3]);
     }
 
     const items = [];
@@ -980,7 +1064,7 @@
 
       const st = vis.styleOf(el);
       const checkable = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
-      const disabled = Boolean(el.disabled || el.getAttribute?.('aria-disabled') === 'true');
+      const disabled = Boolean(el.disabled || el.matches?.(':disabled') || el.getAttribute?.('aria-disabled') === 'true' || el.closest?.('[aria-disabled="true"]'));
       const isDisabledSemantic = disabled && (el.tagName === 'BUTTON' || el.tagName === 'INPUT' || el.getAttribute?.('role') === 'button');
 
       const hitPt = inView ? vis.findClickablePoint(el, vr, { checkable, isDisabledSemantic, fast: true }) : null;
@@ -1112,6 +1196,7 @@
       cursor: hasPos ? [Math.round(cx), Math.round(cy)] : null,
       focused: focusedInfo(),
       hasIframes,
+      hasCustomElements: rootMeta.hasCustomElements,
       items,
       text,
       observeMs: Math.round(performance.now() - started),
@@ -1146,8 +1231,22 @@
     if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || el.inert) {
       throw Error(`元素 [${id}] 当前不可见`);
     }
-    if ((actionKind === 'click' || actionKind === 'type') && (el.disabled || el.getAttribute?.('aria-disabled') === 'true')) {
+    const isDisabled = Boolean(
+      el.disabled
+      || el.matches?.(':disabled')
+      || el.getAttribute?.('aria-disabled') === 'true'
+      || el.closest?.('[aria-disabled="true"]')
+    );
+    if ((actionKind === 'click' || actionKind === 'type') && isDisabled) {
       throw Error(`元素 [${id}] 当前处于禁用状态（disabled），无法操作`);
+    }
+    const isReadOnly = el.tagName !== 'SELECT' && Boolean(
+      el.readOnly
+      || el.getAttribute?.('aria-readonly') === 'true'
+      || el.closest?.('[aria-readonly="true"]')
+    );
+    if (actionKind === 'type' && isReadOnly) {
+      throw Error(`元素 [${id}] 当前为只读状态（readonly），无法输入`);
     }
     if ((actionKind === 'click' || actionKind === 'type') && entry.inRow && !isEditable(el) && el.tagName !== 'SELECT' && entry.name.length >= 2) {
       const curName = elementName(el);
@@ -1155,6 +1254,24 @@
       const curLow = curName.toLowerCase();
       if (curName.length >= 2 && !curLow.includes(oldLow) && !oldLow.includes(curLow)) {
         throw Error(`元素 [${id}] 内容已变化（原 "${entry.name.slice(0, 30)}" -> 现 "${curName.slice(0, 30)}"），请重新查看视图`);
+      }
+    }
+
+    // Bounded geometry stability wait ONLY when the element itself has a running CSS animation/transition
+    if (!document.hidden && (actionKind === 'click' || actionKind === 'type')) {
+      const running = el.getAnimations?.().some(a => a.playState === 'running');
+      if (running) {
+        let prev = el.getBoundingClientRect();
+        const deadline = performance.now() + 160;
+        for (let i = 0; i < 6 && performance.now() < deadline; i++) {
+          await nextFrame();
+          const cur = el.getBoundingClientRect();
+          if (Math.abs(cur.left - prev.left) <= 1.5 && Math.abs(cur.top - prev.top) <= 1.5
+              && Math.abs(cur.width - prev.width) <= 1.5 && Math.abs(cur.height - prev.height) <= 1.5) {
+            break;
+          }
+          prev = cur;
+        }
       }
     }
 
@@ -1197,10 +1314,106 @@
       y: best.y,
       rect: [cl, ct, Math.max(0, cr - cl), Math.max(0, cb - ct)],
       tag: el.tagName.toLowerCase(),
+      inputType: el.tagName === 'INPUT' ? (el.type || 'text').toLowerCase() : '',
       role: el.getAttribute('role') || el.tagName.toLowerCase(),
       name: elementName(el, r),
       editable: isEditable(el),
       password: el.tagName === 'INPUT' && el.type === 'password',
+    };
+  }
+
+  function setDateLikeValue(id, rawText) {
+    keepAlive();
+    const el = (id !== undefined && id !== null ? nodes.get(Number(id))?.ref?.deref() : null) || activeDeep();
+    if (!el || el.tagName !== 'INPUT') return { ok: false, reason: 'not-input' };
+    if (el.disabled || el.readOnly) throw Error('日期/时间输入框不可编辑');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    const val = String(rawText ?? '');
+    if (setter) setter.call(el, val);
+    else el.value = val;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { ok: true, value: el.value };
+  }
+
+  function verifyTyped(id, expectedText, wasCleared) {
+    const active = activeDeep();
+    const orig = (id !== undefined && id !== null) ? nodes.get(Number(id))?.ref?.deref() : null;
+    let el = orig && orig.isConnected ? orig : active;
+    if (el && !isEditable(el)) {
+      const inner = el.querySelector?.('input:not([type=hidden]),textarea,[contenteditable]:not([contenteditable=false]),[role=textbox],[role=searchbox]');
+      if (inner && isEditable(inner)) el = inner;
+      else if (active && isEditable(active)) el = active;
+    }
+    if (!el || !el.isConnected) {
+      return { ok: false, focused: false, matched: false, reason: '输入后目标元素已消失或失去焦点' };
+    }
+    const focused = Boolean(active && (active === el || containsDeep(el, active) || (orig && containsDeep(orig, active))));
+    const isPwd = el.tagName === 'INPUT' && el.type === 'password';
+    const rawVal = el.isContentEditable ? (el.innerText || '') : ('value' in el ? String(el.value ?? '') : null);
+    if (rawVal === null) {
+      return { ok: focused, focused, matched: focused, actual: null, reason: focused ? '' : '焦点未落在可编辑元素上' };
+    }
+    const exp = String(expectedText ?? '');
+    const matched = exp.length === 0
+      ? (wasCleared ? rawVal.trim().length === 0 : true)
+      : (rawVal === exp || rawVal.includes(exp) || rawVal.trim() === exp.trim());
+    // Allow masked/formatted inputs (e.g. phone/currency) as long as focus stayed and value is non-empty
+    const ok = matched || (focused && exp.length > 0 && rawVal.length > 0);
+    return {
+      ok,
+      focused,
+      matched,
+      actual: isPwd ? '***' : compact(rawVal, 100),
+      reason: ok ? '' : (focused ? `输入值未生效（当前值 "${isPwd ? '***' : compact(rawVal, 40)}"）` : '焦点被页面转移，输入未写入目标输入框'),
+    };
+  }
+
+  function findFileInput(selector, id) {
+    keepAlive();
+    const isValidFile = el => el instanceof HTMLInputElement && el.type === 'file' && !el.disabled && !el.matches?.(':disabled');
+    if (id !== undefined && id !== null) {
+      const el = nodes.get(Number(id))?.ref?.deref();
+      if (!el || !el.isConnected) throw Error(`元素 [${id}] 已消失，请重新查看视图`);
+      if (isValidFile(el)) return el;
+      if (el.tagName === 'LABEL' && isValidFile(el.control)) return el.control;
+      const inside = el.querySelector?.('input[type=file]:not([disabled])');
+      if (isValidFile(inside)) return inside;
+      let p = el.parentElement;
+      for (let d = 0; d < 2 && p && p !== document.body; d++, p = p.parentElement) {
+        const near = p.querySelectorAll('input[type=file]:not([disabled])');
+        if (near.length === 1 && isValidFile(near[0])) return near[0];
+      }
+      throw Error(`元素 [${id}] 附近未找到可用的 file input`);
+    }
+    const roots = collectRoots();
+    const found = [];
+    const seen = new Set();
+    const sel = (typeof selector === 'string' && selector.trim()) ? selector.trim() : 'input[type=file]:not([disabled])';
+    for (const root of roots) {
+      let ns;
+      try { ns = root.querySelectorAll(sel); } catch (e) { throw Error(`selector 无效：${e?.message || e}`); }
+      for (const n of ns) {
+        if (!seen.has(n)) { seen.add(n); found.push(n); }
+      }
+    }
+    const valid = found.filter(isValidFile);
+    if (valid.length === 1) return valid[0];
+    if (valid.length === 0) return null;
+    throw Error(`匹配到 ${valid.length} 个 file input，请提供更精确的 selector 或元素 id`);
+  }
+
+  function quickState() {
+    const vw = innerWidth || 1, vh = innerHeight || 1;
+    const pEl = primaryScrollerRef?.deref();
+    const usePrimary = pEl && pEl.isConnected && pEl !== document.scrollingElement && pEl !== document.documentElement && pEl !== document.body;
+    return {
+      url: location.href,
+      scrollX: Math.round(usePrimary ? pEl.scrollLeft : scrollX),
+      scrollY: Math.round(usePrimary ? pEl.scrollTop : scrollY),
+      vw,
+      vh,
+      focused: focusedInfo(),
     };
   }
 
@@ -1237,7 +1450,7 @@
     return isEditable(activeDeep());
   }
 
-  // Fallback clear for controlled React/Vue/AntD inputs that intercept Ctrl+A or mask Backspace.
+  // Fallback clear for controlled React/Vue/AntD inputs and contenteditable editors.
   function ensureCleared() {
     const el = activeDeep();
     if (!el || el.disabled || el.readOnly) return false;
@@ -1249,44 +1462,79 @@
       el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
       return true;
     }
+    if (el.isContentEditable && (el.innerText || '').trim().length > 0) {
+      try {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        document.execCommand?.('delete');
+      } catch {}
+      if ((el.innerText || '').trim().length > 0) {
+        el.textContent = '';
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+      }
+      return true;
+    }
     return false;
   }
 
   // -------------------- Smart Cursor-Ignoring DOM Quiet --------------------
-  function waitQuiet(quietMs = 80, maxMs = 600) {
+  function waitQuiet(quietMs = 80, maxMs = 600, fastNoChangeMs = 0) {
     return new Promise(resolve => {
-      if (!document.documentElement) { resolve({ quiet: true, ms: 0 }); return; }
+      if (!document.documentElement) { resolve({ quiet: true, changed: false, ms: 0 }); return; }
       const started = performance.now();
-      let lastChange = started, sawChange = false;
+      let lastChange = started, sawChange = false, settled = false;
+      let timer = 0;
+      const finish = (quiet) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        obs.disconnect();
+        resolve({ quiet, changed: sawChange, ms: Math.round(performance.now() - started) });
+      };
+      const schedule = () => {
+        clearTimeout(timer);
+        const now = performance.now();
+        const elapsed = now - started;
+        if (elapsed >= maxMs) { finish(false); return; }
+        const targetQuiet = (!sawChange && fastNoChangeMs > 0) ? Math.min(quietMs, fastNoChangeMs) : quietMs;
+        const waitFor = Math.min(Math.max(10, targetQuiet - (now - lastChange)), Math.max(10, maxMs - elapsed));
+        timer = setTimeout(() => {
+          const n2 = performance.now();
+          const tq = (!sawChange && fastNoChangeMs > 0) ? Math.min(quietMs, fastNoChangeMs) : quietMs;
+          if ((n2 - lastChange) >= tq) finish(true);
+          else if ((n2 - started) >= maxMs) finish(false);
+          else schedule();
+        }, waitFor);
+      };
       const obs = new MutationObserver(records => {
         for (const rec of records) {
           const target = rec.target?.nodeType === 1 ? rec.target : rec.target?.parentElement;
           if (target && !isIgnored(target)) {
             sawChange = true;
             lastChange = performance.now();
+            schedule();
             break;
           }
         }
       });
       obs.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
-      const check = () => {
-        const now = performance.now();
-        const elapsed = now - started;
-        if (elapsed >= maxMs || (now - lastChange) >= quietMs) {
-          obs.disconnect();
-          resolve({ quiet: (now - lastChange) >= quietMs, changed: sawChange, ms: Math.round(elapsed) });
-        } else {
-          setTimeout(check, 25);
-        }
-      };
-      setTimeout(check, Math.min(quietMs, 30));
+      schedule();
     });
   }
 
-  async function evalCode(code) {
+  async function evalCode(code, timeoutMs = 0) {
     keepAlive();
     try {
-      const value = await (0, eval)(code);
+      const run = Promise.resolve().then(() => (0, eval)(code));
+      const value = timeoutMs > 0
+        ? await Promise.race([
+            run,
+            new Promise((_, reject) => setTimeout(() => reject(Error(`脚本执行超过 ${Math.round(timeoutMs / 1000)} 秒超时`)), timeoutMs)),
+          ])
+        : await run;
       const encoded = JSON.stringify(value ?? null);
       if (encoded === undefined) return { ok: true, value: null };
       if (encoded.length > 65536) return { ok: false, error: '脚本返回值超过 64K 字符，请精简返回 JSON' };
@@ -1297,10 +1545,14 @@
   }
 
   const api = {
-    v: 7,
+    v: 8,
     observe,
     resolve,
     selectOption,
+    setDateLikeValue,
+    verifyTyped,
+    findFileInput,
+    quickState,
     focusEditableTarget,
     ensureCleared,
     focused: focusedInfo,
@@ -1314,6 +1566,7 @@
       moveTo,
       click: clickFx,
       drag: dragFx,
+      glideDrag,
       badge: showBadge,
       dismiss: dismissCursor,
       keepAlive,

@@ -12,7 +12,12 @@ pub(crate) mod protocol;
 pub(crate) mod tools;
 
 use serde_json::{json, Value};
-use std::{collections::HashSet, path::Path, process::Command};
+use std::{
+    collections::HashSet,
+    path::Path,
+    process::Command,
+    sync::{atomic::AtomicBool, Arc},
+};
 use tauri::{AppHandle, Manager};
 
 pub(crate) fn init(app: &AppHandle) {
@@ -38,6 +43,7 @@ pub(crate) fn bind_thread(app: &AppHandle, thread_id: &str, owner: &str) {
 
 pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
     cdp_direct::release_thread(app, thread_id);
+    engine::release_thread(app, thread_id);
 }
 
 pub(crate) fn tool_owner(root: &Path, owner: &str) -> Result<String, String> {
@@ -50,28 +56,40 @@ pub(crate) async fn execute_tool(
     args: &Value,
     owner: &str,
 ) -> Result<Value, String> {
-    engine::execute_tool(root, name, args, owner).await
+    execute_tool_cancellable(root, name, args, owner, None).await
+}
+
+pub(crate) async fn execute_tool_cancellable(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    owner: &str,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Result<Value, String> {
+    engine::execute_tool_cancellable(root, name, args, owner, cancelled).await
 }
 
 /// 查询真实 Chrome 扩展 WebSocket 连接、已装版本、无痕权限与关联浏览器列表（即使开启无头模式也可用）。
+/// 合并升级检测与状态采集为单次每客户端 RPC，避免重复 3x `status` 往返。
 pub(crate) async fn extension_status_summary(app: &AppHandle) -> Value {
     let _ = ext_ws::ensure_listening(app).await;
-    let upgraded = ext_ws::upgrade_outdated_extensions(app).await;
+    let (upgraded, raw_statuses) = ext_ws::upgrade_and_collect_statuses(app).await;
     let bundled_version = ext_ws::bundled_version();
     let connected = ext_ws::is_connected(app);
-    let status = if connected {
-        ext_ws::request(app, "status", json!({})).await.ok()
-    } else {
-        None
-    };
-    let installed_version = status
-        .as_ref()
+    let primary_id = ext_ws::primary_client_id(app);
+    let primary_status = primary_id
+        .as_deref()
+        .and_then(|pid| raw_statuses.iter().find(|s| s["clientId"].as_str() == Some(pid)))
+        .or_else(|| raw_statuses.first());
+    let installed_version = primary_status
         .and_then(|s| s["version"].as_str().map(String::from));
-    let incognito_allowed = status.as_ref().map(|s| s["incognitoAllowed"] == true);
-    let extensions: Vec<Value> = ext_ws::extension_statuses(app)
-        .await
+    let incognito_allowed = primary_status.map(|s| s["incognitoAllowed"] == true);
+    let extensions: Vec<Value> = raw_statuses
         .into_iter()
         .map(|mut e| {
+            if let Some(obj) = e.as_object_mut() {
+                obj.remove("clientId");
+            }
             e["outdated"] = json!(e["version"].as_str() != bundled_version.as_deref());
             e
         })

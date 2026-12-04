@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -34,7 +34,19 @@ const EXTENSION_FILES: [(&str, &str); 5] = [
     ("content.js", include_str!("../../../extensions/nova-chrome/content.js")),
 ];
 
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(crate) fn runtime_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(PAGE_RUNTIME.as_bytes());
+        digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+    })
+}
+
 struct WsClient {
+    conn_id: u64,
     tx: mpsc::UnboundedSender<String>,
     browser: &'static str,
     connected_at: Instant,
@@ -43,11 +55,12 @@ struct WsClient {
 pub(crate) struct ExtBridge {
     start: tokio::sync::Mutex<()>,
     port: Mutex<Option<u16>>,
+    next_conn_id: AtomicU64,
     clients: Mutex<HashMap<String, WsClient>>,
     primary: Mutex<Option<String>>,
-    pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+    pending: Mutex<HashMap<String, (u64, oneshot::Sender<Result<Value, String>>)>>,
     prefer_headless: AtomicBool,
-    session_headless: Mutex<HashMap<String, bool>>,
+    session_headless: Mutex<HashMap<String, (bool, Instant)>>,
     app: OnceLock<AppHandle>,
 }
 
@@ -56,6 +69,7 @@ impl ExtBridge {
         Self {
             start: tokio::sync::Mutex::new(()),
             port: Mutex::new(None),
+            next_conn_id: AtomicU64::new(1),
             clients: Mutex::new(HashMap::new()),
             primary: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -72,7 +86,7 @@ impl ExtBridge {
         out
     }
 
-    fn primary_client(&self) -> Option<(String, &'static str, mpsc::UnboundedSender<String>)> {
+    fn primary_client(&self) -> Option<(String, u64, &'static str, mpsc::UnboundedSender<String>)> {
         let clients = self.clients.lock().unwrap();
         if clients.is_empty() {
             return None;
@@ -87,41 +101,113 @@ impl ExtBridge {
         };
         *primary = Some(chosen_id.clone());
         let c = clients.get(&chosen_id)?;
-        Some((chosen_id, c.browser, c.tx.clone()))
+        Some((chosen_id, c.conn_id, c.browser, c.tx.clone()))
     }
 
     fn session_prefer(&self, owner: &str) -> bool {
         let global = self.prefer_headless.load(Ordering::Relaxed);
         let mut sessions = self.session_headless.lock().unwrap();
-        if sessions.len() >= 1024 {
-            sessions.clear();
+        if let Some(entry) = sessions.get_mut(owner) {
+            entry.1 = Instant::now();
+            return entry.0;
         }
-        *sessions.entry(owner.to_string()).or_insert(global)
+        if sessions.len() >= 1024 {
+            let mut order: Vec<(String, Instant)> = sessions.iter().map(|(k, (_, at))| (k.clone(), *at)).collect();
+            order.sort_by_key(|(_, at)| *at);
+            for (k, _) in order.into_iter().take(512) {
+                sessions.remove(&k);
+            }
+        }
+        sessions.insert(owner.to_string(), (global, Instant::now()));
+        global
+    }
+
+    fn disconnect_client(&self, client_id: &str, conn_id: u64) {
+        {
+            let mut clients = self.clients.lock().unwrap();
+            if clients.get(client_id).is_some_and(|c| c.conn_id == conn_id) {
+                clients.remove(client_id);
+            }
+        }
+        let stale: Vec<oneshot::Sender<Result<Value, String>>> = {
+            let mut pending = self.pending.lock().unwrap();
+            let ids: Vec<String> = pending
+                .iter()
+                .filter_map(|(req_id, (cid, _))| (*cid == conn_id).then(|| req_id.clone()))
+                .collect();
+            ids.into_iter()
+                .filter_map(|req_id| pending.remove(&req_id).map(|(_, tx)| tx))
+                .collect()
+        };
+        for tx in stale {
+            let _ = tx.send(Err("Chrome 扩展连接已断开".into()));
+        }
     }
 
     async fn call_client(
         &self,
+        conn_id: u64,
         tx: &mpsc::UnboundedSender<String>,
         op: &str,
         args: Value,
         timeout: Duration,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<Value, String> {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("操作已取消".into());
+        }
         let id = uuid::Uuid::new_v4().to_string();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id.clone(), reply_tx);
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), (conn_id, reply_tx));
         let payload = json!({ "type": "cmd", "id": id, "op": op, "args": args });
         if tx.send(payload.to_string()).is_err() {
             self.pending.lock().unwrap().remove(&id);
             return Err("Chrome 扩展连接已断开".into());
         }
-        match tokio::time::timeout(timeout, reply_rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("Chrome 扩展连接中断".into()),
-            Err(_) => {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.pending.lock().unwrap().remove(&id);
-                Err(format!("Chrome 扩展执行 {op} 超时；请先查看页面状态，不要盲目重放"))
+                return Err("操作已取消".into());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(format!("Chrome 扩展执行 {op} 超时；请先查看页面状态，不要盲目重放"));
+            }
+            let slice = if cancelled.is_some() {
+                remaining.min(Duration::from_millis(120))
+            } else {
+                remaining
+            };
+            match tokio::time::timeout(slice, &mut reply_rx).await {
+                Ok(Ok(res)) => return res,
+                Ok(Err(_)) => return Err("Chrome 扩展连接中断".into()),
+                Err(_) => continue,
             }
         }
+    }
+}
+
+pub(crate) fn timeout_for_request(op: &str, args: &Value) -> Duration {
+    match op {
+        "act" => {
+            let wait_ms: u64 = args["steps"]
+                .as_array()
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .filter(|s| s["op"].as_str() == Some("wait"))
+                        .map(|s| s["ms"].as_u64().unwrap_or(250).min(10_000))
+                        .sum()
+                })
+                .unwrap_or(0)
+                .min(60_000);
+            Duration::from_secs(25) + Duration::from_millis(wait_ms)
+        }
+        "view" | "open" | "goto" | "reload" | "cookies_import" => Duration::from_secs(25),
+        "eval" if args["withView"] == true => Duration::from_secs(15),
+        _ => Duration::from_secs(10),
     }
 }
 
@@ -161,7 +247,7 @@ pub(crate) fn is_connected(app: &AppHandle) -> bool {
 }
 
 pub(crate) fn primary_browser(app: &AppHandle) -> Option<&'static str> {
-    bridge(app).primary_client().map(|(_, b, _)| b)
+    bridge(app).primary_client().map(|(_, _, b, _)| b)
 }
 
 pub(crate) fn live_browsers(app: &AppHandle) -> Vec<String> {
@@ -169,13 +255,22 @@ pub(crate) fn live_browsers(app: &AppHandle) -> Vec<String> {
 }
 
 pub(crate) async fn request(app: &AppHandle, op: &str, args: Value) -> Result<Value, String> {
+    request_cancellable(app, op, args, None).await
+}
+
+pub(crate) async fn request_cancellable(
+    app: &AppHandle,
+    op: &str,
+    args: Value,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
     let _ = ensure_listening(app).await;
     let state = bridge(app);
-    let Some((_, _, tx)) = state.primary_client() else {
+    let Some((_, conn_id, _, tx)) = state.primary_client() else {
         return Err("Chrome 扩展未连接；请在 Chrome 中加载 Nova Chrome 扩展，或开启「无头浏览器」开关".into());
     };
-    let timeout = Duration::from_secs(if matches!(op, "act" | "view" | "open" | "goto" | "reload") { 25 } else { 10 });
-    state.call_client(&tx, op, args, timeout).await
+    let timeout = timeout_for_request(op, &args);
+    state.call_client(conn_id, &tx, op, args, timeout, cancelled).await
 }
 
 pub(crate) async fn export_cookies(app: &AppHandle) -> Result<Vec<Value>, String> {
@@ -228,22 +323,23 @@ pub(crate) async fn import_cookies(app: &AppHandle, cookies: &[Value]) -> Result
 
 pub(crate) async fn extension_statuses(app: &AppHandle) -> Vec<Value> {
     let state = bridge(app);
-    let list: Vec<(String, &'static str, mpsc::UnboundedSender<String>)> = {
+    let list: Vec<(String, u64, &'static str, mpsc::UnboundedSender<String>)> = {
         state
             .clients
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, c)| (id.clone(), c.browser, c.tx.clone()))
+            .map(|(id, c)| (id.clone(), c.conn_id, c.browser, c.tx.clone()))
             .collect()
     };
     let mut out = Vec::new();
-    for (_, browser, tx) in list {
+    for (id, conn_id, browser, tx) in list {
         let status = state
-            .call_client(&tx, "status", json!({}), Duration::from_secs(3))
+            .call_client(conn_id, &tx, "status", json!({}), Duration::from_secs(3), None)
             .await
             .unwrap_or(Value::Null);
         out.push(json!({
+            "clientId": id,
             "browser": browser,
             "version": status["version"],
             "incognitoAllowed": status["incognitoAllowed"] == true,
@@ -252,32 +348,50 @@ pub(crate) async fn extension_statuses(app: &AppHandle) -> Vec<Value> {
     out
 }
 
-pub(crate) async fn upgrade_outdated_extensions(app: &AppHandle) -> Vec<Value> {
+/// Fetches status once per connected extension, reloads any outdated ones, and returns `(upgraded, current_statuses)`
+/// so callers don't repeat `status` RPCs 3 times.
+pub(crate) async fn upgrade_and_collect_statuses(app: &AppHandle) -> (Vec<Value>, Vec<Value>) {
     let state = bridge(app);
     let target_ver = bundled_version();
-    let list: Vec<(String, &'static str, mpsc::UnboundedSender<String>)> = {
+    let list: Vec<(String, u64, &'static str, mpsc::UnboundedSender<String>)> = {
         state
             .clients
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, c)| (id.clone(), c.browser, c.tx.clone()))
+            .map(|(id, c)| (id.clone(), c.conn_id, c.browser, c.tx.clone()))
             .collect()
     };
     let mut upgraded = Vec::new();
-    for (id, browser, tx) in list {
-        let status = state.call_client(&tx, "status", json!({}), Duration::from_secs(3)).await.unwrap_or(Value::Null);
+    let mut statuses = Vec::with_capacity(list.len());
+    for (id, conn_id, browser, tx) in list {
+        let status = state
+            .call_client(conn_id, &tx, "status", json!({}), Duration::from_secs(3), None)
+            .await
+            .unwrap_or(Value::Null);
         if status["version"].as_str() != target_ver.as_deref() {
-            if state.call_client(&tx, "reload_ext", json!({}), Duration::from_secs(3)).await.is_ok() {
-                state.clients.lock().unwrap().remove(&id);
+            if state.call_client(conn_id, &tx, "reload_ext", json!({}), Duration::from_secs(3), None).await.is_ok() {
+                state.disconnect_client(&id, conn_id);
                 upgraded.push(json!(browser));
+                continue;
             }
         }
+        statuses.push(json!({
+            "clientId": id,
+            "browser": browser,
+            "version": status["version"],
+            "incognitoAllowed": status["incognitoAllowed"] == true,
+        }));
     }
     if !upgraded.is_empty() {
         tokio::time::sleep(Duration::from_millis(1200)).await;
+        statuses = extension_statuses(app).await;
     }
-    upgraded
+    (upgraded, statuses)
+}
+
+pub(crate) fn primary_client_id(app: &AppHandle) -> Option<String> {
+    bridge(app).primary_client().map(|(id, _, _, _)| id)
 }
 
 pub(crate) async fn ensure_listening(app: &AppHandle) -> Result<u16, String> {
@@ -349,6 +463,7 @@ async fn handle_connection(stream: tokio::net::TcpStream, state: Arc<ExtBridge>)
 async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Result<(), String> {
     let expected_origin = format!("chrome-extension://{EXTENSION_ID}");
     let mut client_id = String::new();
+    let mut client_runtime_hash = String::new();
     let mut browser: &'static str = "Google Chrome";
 
     let ws = tokio_tungstenite::accept_hdr_async(stream, |req: &Request, res: Response| {
@@ -370,6 +485,8 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
             for pair in q.split('&') {
                 if let Some(v) = pair.strip_prefix("clientId=") {
                     client_id = v.to_string();
+                } else if let Some(v) = pair.strip_prefix("runtimeHash=") {
+                    client_runtime_hash = v.to_string();
                 }
             }
         }
@@ -381,20 +498,32 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
     .await
     .map_err(|e| e.to_string())?;
 
+    let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut source) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
-    // Send hello with bundled version + single-source-of-truth page_runtime.js.
-    let hello = json!({
-        "type": "hello",
-        "version": bundled_version(),
-        "runtime": PAGE_RUNTIME,
-    });
+    // Send hello with bundled version + hash-negotiated page_runtime.js (skips 62KB when cached).
+    let rhash = runtime_hash();
+    let hello = if client_runtime_hash == rhash {
+        json!({
+            "type": "hello",
+            "version": bundled_version(),
+            "runtimeHash": rhash,
+            "runtimeCached": true,
+        })
+    } else {
+        json!({
+            "type": "hello",
+            "version": bundled_version(),
+            "runtimeHash": rhash,
+            "runtime": PAGE_RUNTIME,
+        })
+    };
     let _ = tx.send(hello.to_string());
 
     state.clients.lock().unwrap().insert(
         client_id.clone(),
-        WsClient { tx: tx.clone(), browser, connected_at: Instant::now() },
+        WsClient { conn_id, tx: tx.clone(), browser, connected_at: Instant::now() },
     );
 
     let writer = tauri::async_runtime::spawn(async move {
@@ -405,7 +534,7 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
         }
     });
 
-    while let Some(Ok(msg)) = source.next().await {
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(WS_READ_TIMEOUT, source.next()).await {
         let text = match msg {
             Message::Text(t) => t,
             Message::Close(_) => break,
@@ -418,7 +547,7 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
             }
             "reply" => {
                 if let Some(id) = val["id"].as_str() {
-                    if let Some(sender) = state.pending.lock().unwrap().remove(id) {
+                    if let Some((_, sender)) = state.pending.lock().unwrap().remove(id) {
                         let res = if let Some(err) = val["error"].as_str() {
                             Err(err.to_string())
                         } else {
@@ -461,7 +590,7 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
     }
 
     writer.abort();
-    state.clients.lock().unwrap().remove(&client_id);
+    state.disconnect_client(&client_id, conn_id);
     Ok(())
 }
 
@@ -642,10 +771,11 @@ mod tests {
         assert!(hello["runtime"].as_str().unwrap().contains("__novaBrowser"));
 
         // 3. Round-trip command over persistent WebSocket.
-        let (_, _, tx) = state.primary_client().unwrap();
+        let (_, conn_id, _, tx) = state.primary_client().unwrap();
         let call_state = state.clone();
+        let tx_call = tx.clone();
         let call = tokio::spawn(async move {
-            call_state.call_client(&tx, "tabs", json!({}), Duration::from_secs(3)).await
+            call_state.call_client(conn_id, &tx_call, "tabs", json!({}), Duration::from_secs(3), None).await
         });
         let cmd_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
         let cmd: Value = serde_json::from_str(&cmd_txt).unwrap();
@@ -655,6 +785,38 @@ mod tests {
         let reply = call.await.unwrap().unwrap();
         assert_eq!(reply["tabs"][0]["tag"], "C1");
 
+        // 4. Runtime hash negotiation skips 62KB runtime when cached, and reconnect with same clientId
+        //    is NOT evicted when the old connection disconnects; old pending calls fail immediately!
+        let mut req2 = format!("ws://127.0.0.1:{port}/ws?clientId=ext-test-1&runtimeHash={}", runtime_hash())
+            .into_client_request()
+            .unwrap();
+        req2.headers_mut().insert("Origin", format!("chrome-extension://{EXTENSION_ID}").parse().unwrap());
+        req2.headers_mut().insert("User-Agent", "Mozilla/5.0 Chrome/130.0.0.0".parse().unwrap());
+        let stream2 = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (mut ws2, _) = tokio_tungstenite::client_async(req2, stream2).await.unwrap();
+        let hello2: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(hello2["runtimeCached"], true);
+        assert!(hello2.get("runtime").is_none(), "cached runtimeHash must omit full 62KB runtime");
+
+        // Trigger in-flight call on old conn_id then close old WS -> must fail fast (not wait 25s)
+        // while keeping the newer ws2 connection registered in state.clients!
+        let inflight_state = state.clone();
+        let inflight = tokio::spawn(async move {
+            inflight_state.call_client(conn_id, &tx, "view", json!({}), Duration::from_secs(20), None).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(ws);
+        let t0 = Instant::now();
+        let err = inflight.await.unwrap().unwrap_err();
+        assert!(err.contains("断开") || err.contains("中断"), "err={err}");
+        assert!(t0.elapsed() < Duration::from_secs(2), "disconnect must drain pending immediately");
+        assert!(state.primary_client().is_some(), "disconnecting old conn must NOT remove newer same-clientId conn");
+
+        // 5. Dynamic timeout accounts for wait steps in act
+        let dyn_t = timeout_for_request("act", &json!({"steps": [{"op": "wait", "ms": 8000}, {"op": "wait", "ms": 5000}]}));
+        assert_eq!(dyn_t, Duration::from_secs(38));
+
+        drop(ws2);
         server.abort();
     }
 }
