@@ -3,8 +3,12 @@ use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
     path::Path,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use xcap::{Monitor, Window};
@@ -14,9 +18,15 @@ mod background;
 mod dxgi;
 mod nova_regions;
 #[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
+mod privilege;
+#[cfg(windows)]
 mod text_input;
 #[cfg(windows)]
 mod uia;
+#[cfg(windows)]
+mod wgc;
 
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
@@ -31,61 +41,156 @@ static INPUT_LEASE: Mutex<Option<(&'static str, Instant, u64)>> = Mutex::new(Non
 static INPUT_LEASE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// 最近一次注入输入结束的时间；数字员工据此区分自己的注入与用户真实操作。
 static LAST_INJECTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+thread_local! {
+    static ACTIVE_CANCELLED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+pub(super) const CANCELLED: &str = "操作已取消：剩余桌面动作未执行。";
+
+pub(super) fn is_cancelled() -> bool {
+    ACTIVE_CANCELLED.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    })
+}
+
+struct CancelScope(Option<Arc<AtomicBool>>);
+impl CancelScope {
+    fn enter(flag: Option<Arc<AtomicBool>>) -> Self {
+        let prev = ACTIVE_CANCELLED.with(|cell| cell.replace(flag));
+        Self(prev)
+    }
+}
+impl Drop for CancelScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_CANCELLED.with(|cell| {
+            let _ = cell.replace(prev);
+        });
+    }
+}
+
+fn sleep_cancellable(duration: Duration) -> Result<()> {
+    if duration.is_zero() {
+        return if is_cancelled() { Err(CANCELLED.into()) } else { Ok(()) };
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        if is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(20)));
+    }
+}
+
 pub(crate) fn input_activity() -> (Option<Instant>, bool) {
-    (*LAST_INJECTED.lock().unwrap(), INPUT_LEASE.lock().is_ok_and(|l| l.is_some()))
+    (*lock_mutex(&LAST_INJECTED), lock_mutex(&INPUT_LEASE).is_some())
 }
 /// 最近一次前台操作桌面的工具调用方。
 static DESKTOP_OWNER: Mutex<Option<String>> = Mutex::new(None);
 const ESCAPED: &str = "用户按了 Esc 叫停操作电脑：本批剩余动作未执行。不要再操作电脑也不要重试，立即结束本轮。";
-pub(crate) fn desktop_owner() -> Option<String> { DESKTOP_OWNER.lock().unwrap().clone() }
+pub(crate) fn desktop_owner() -> Option<String> { lock_mutex(&DESKTOP_OWNER).clone() }
 /// 光效亮着时用户亲手按 Esc（由光效的键盘钩子调用）：停掉正在用桌面的会话或员工任务。
 pub(crate) fn user_escaped() {
-    let owner = DESKTOP_OWNER.lock().unwrap().clone();
+    let owner = lock_mutex(&DESKTOP_OWNER).clone();
     crate::employee::user_escaped(owner.as_deref());
 }
 
 
+#[derive(Debug)]
 pub(crate) struct InputLease(u64);
 impl Drop for InputLease {
     fn drop(&mut self) {
-        if let Ok(mut lease) = INPUT_LEASE.lock() {
-            if let Some((tool, _, id)) = *lease {
-                if id != self.0 { return; }
-                *lease = None;
-                *LAST_INJECTED.lock().unwrap() = Some(Instant::now());
-                #[cfg(windows)]
-                if tool == "jianlai" { crate::agent_glow::release(); }
-                let _ = tool;
-            }
+        let mut lease = lock_mutex(&INPUT_LEASE);
+        if let Some((tool, _, id)) = *lease {
+            if id != self.0 { return; }
+            *lease = None;
+            *lock_mutex(&LAST_INJECTED) = Some(Instant::now());
+            #[cfg(windows)]
+            if tool == "jianlai" { crate::agent_glow::release(); }
+            let _ = tool;
         }
     }
 }
 /// Claim the desktop for one tool call. A concurrent claim by the other tool fails fast with a
 /// clear reason instead of racing keystrokes against a tab switch; cancellation/unwinding releases the lease through Drop.
 pub(crate) fn lease_input(tool: &'static str) -> Result<InputLease> {
-    // 用户正在演示剑谱：剑来的输入会混进录制，也会和用户抢鼠标。
-    if tool == "jianlai" && crate::jianpu::recording() {
-        return Err("剑谱录制中，桌面正由用户演示，本次未执行；等用户停止录制（Alt+R 或 Butterfly 面板）后再调用".into());
+    lease_input_cancellable(tool, Duration::ZERO, None)
+}
+
+/// Fine-grained physical desktop lock with optional bounded wait and cancellation propagation.
+/// Exported for Wave 2 unified orchestration (Lyra / MCP / Chrome / Jianlai) to share one lock layer.
+pub(crate) fn lease_input_cancellable(
+    tool: &'static str,
+    max_wait: Duration,
+    cancelled: Option<&Arc<AtomicBool>>,
+) -> Result<InputLease> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) || is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        // 用户正在演示剑谱：剑来的输入会混进录制，也会和用户抢鼠标。
+        if tool == "jianlai" && crate::jianpu::recording() {
+            return Err("剑谱录制中，桌面正由用户演示，本次未执行；等用户停止录制（Alt+R 或 Butterfly 面板）后再调用".into());
+        }
+        // 用户刚按 Esc 叫停：取消落地前模型的重试也不执行。
+        #[cfg(windows)]
+        if crate::agent_glow::escaped_since(crate::threads::now_ms() - 5000) {
+            return Err(ESCAPED.into());
+        }
+        {
+            let mut lease = lock_mutex(&INPUT_LEASE);
+            if lease.is_none() {
+                let id = INPUT_LEASE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                *lease = Some((tool, Instant::now(), id));
+                // 整批输入期间保持桌面光效，即使调用方不是 Nova 会话（看不到回合状态）。
+                #[cfg(windows)]
+                if tool == "jianlai" { crate::agent_glow::hold(); }
+                return Ok(InputLease(id));
+            }
+            if max_wait.is_zero() || Instant::now() >= deadline {
+                let (holder, since, _) = lease.unwrap();
+                return Err(format!(
+                    "{holder} 正在操作桌面/浏览器（已 {}ms），本次未执行；等待其结果返回后再调用，不要并行调用 chrome 与 jianlai",
+                    since.elapsed().as_millis()
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
-    // 用户刚按 Esc 叫停：取消落地前模型的重试也不执行。
-    #[cfg(windows)]
-    if crate::agent_glow::escaped_since(crate::threads::now_ms() - 5000) {
-        return Err(ESCAPED.into());
+}
+
+/// Async physical desktop lock helper for Wave 2 orchestration layers (MCP / Lyra / Chrome).
+#[allow(dead_code)]
+pub(crate) async fn acquire_physical_desktop_lock(
+    tool: &'static str,
+    timeout: Duration,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Result<InputLease> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancelled.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(CANCELLED.into());
+        }
+        match lease_input_cancellable(tool, Duration::ZERO, cancelled.as_ref()) {
+            Ok(lease) => return Ok(lease),
+            Err(e) if e.contains("正在操作桌面/浏览器") && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let mut lease = INPUT_LEASE.lock().map_err(|_| "输入闸门不可用")?;
-    if let Some((holder, since, _)) = *lease {
-        // A live call may exceed 30s (16 waits alone can take 32s); only Drop releases it.
-        return Err(format!(
-            "{holder} 正在操作桌面/浏览器（已 {}ms），本次未执行；等待其结果返回后再调用，不要并行调用 chrome 与 jianlai",
-            since.elapsed().as_millis()
-        ));
-    }
-    let id = INPUT_LEASE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *lease = Some((tool, Instant::now(), id));
-    // 整批输入期间保持桌面光效，即使调用方不是 Nova 会话（看不到回合状态）。
-    #[cfg(windows)]
-    if tool == "jianlai" { crate::agent_glow::hold(); }
-    Ok(InputLease(id))
 }
 #[cfg(test)]
 pub(crate) fn tool_definition() -> Value {
@@ -135,6 +240,8 @@ struct ControlTarget {
     screen_x: i32,
     #[cfg_attr(not(windows), allow(dead_code))]
     screen_y: i32,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    target_pid: Option<u32>,
     rect: [u32; 4],
 }
 
@@ -187,6 +294,8 @@ struct Request {
     filter: Option<String>,
     controls: Option<bool>,
     zoom_id: Option<u32>,
+    /// Optional tight window crop (uses Windows Graphics Capture when available, falling back to monitor crop).
+    crop: Option<bool>,
     /// act 的坐标空间：image（默认，图片像素）/ screen（屏幕物理像素，UIA 控件矩形可直接用）。
     coordinate_space: Option<String>,
 }
@@ -205,6 +314,7 @@ fn bind_input_snapshot<'a>(requested: &mut Option<String>, snapshot: Option<&'a 
 struct Action {
     action: String,
     id: Option<u32>,
+    to_id: Option<u32>,
     x: Option<i32>,
     y: Option<i32>,
     to_x: Option<i32>,
@@ -220,6 +330,10 @@ struct Action {
     submit: Option<bool>,
     #[serde(skip)]
     exact_screen: Option<(i32, i32)>,
+    #[serde(skip)]
+    exact_to_screen: Option<(i32, i32)>,
+    #[serde(skip)]
+    target_pid: Option<u32>,
 }
 
 fn window_surface(w: &Window) -> Result<Surface> {
@@ -251,8 +365,8 @@ fn monitor_surface(m: &Monitor) -> Result<Surface> {
         height: (m.height().map_err(err)? as f64 * scale).round() as u32,
     })
 }
-/// Desktop Duplication on Windows; xcap (GDI) when DXGI cannot serve this monitor.
-fn capture_monitor(m: &Monitor) -> Result<xcap::image::RgbaImage> {
+/// Desktop Duplication on Windows (zero-copy `Arc`); xcap (GDI) when DXGI cannot serve this monitor.
+fn capture_monitor(m: &Monitor) -> Result<Arc<xcap::image::RgbaImage>> {
     #[cfg(windows)]
     if let Ok(s) = monitor_surface(m) {
         match dxgi::try_grab(s.x, s.y, s.width, s.height) {
@@ -260,11 +374,11 @@ fn capture_monitor(m: &Monitor) -> Result<xcap::image::RgbaImage> {
             Ok(None) => {}
             Err(error) => eprintln!("[jianlai] DXGI截图失败，改用xcap：{error}"),
         }
-        let image = m.capture_image().map_err(err)?;
+        let image = Arc::new(m.capture_image().map_err(err)?);
         dxgi::seed_cache(s.x, s.y, s.width, s.height, &image);
         return Ok(image);
     }
-    m.capture_image().map_err(err)
+    Ok(Arc::new(m.capture_image().map_err(err)?))
 }
 fn window(id: u32) -> Result<Window> {
     Window::all()
@@ -273,10 +387,18 @@ fn window(id: u32) -> Result<Window> {
         .find(|w| w.id().ok() == Some(id))
         .ok_or_else(|| "程序窗口已关闭，请重新 windows".into())
 }
-/// 窗口的应用名与标题（Windows 上 id 即 HWND）。
+/// 窗口的应用名与标题（Windows 上直接查 Win32 HWND，免 `Window::all()` 枚举开销）。
 pub(crate) fn window_label(id: u32) -> Option<(String, String)> {
-    let w = window(id).ok()?;
-    Some((w.app_name().ok()?, w.title().unwrap_or_default()))
+    #[cfg(windows)]
+    {
+        let info = privilege::window_info(id)?;
+        return Some((info.app, info.title));
+    }
+    #[cfg(not(windows))]
+    {
+        let w = window(id).ok()?;
+        Some((w.app_name().ok()?, w.title().unwrap_or_default()))
+    }
 }
 /// 后台模式没有「前台」可比较：恒为 None，使所有前台一致性校验自然成立。
 fn foreground() -> Result<Option<(u32, u32)>> {
@@ -307,8 +429,13 @@ fn real_foreground() -> Result<Option<(u32, u32)>> {
 fn windows() -> Result<Value> {
     let mut rows = Vec::new();
     for w in Window::all().map_err(err)? {
+        let id = w.id().map_err(err)?;
+        #[cfg(windows)]
+        if privilege::is_window_cloaked(id) {
+            continue;
+        }
         rows.push(
-            json!({"windowId":w.id().map_err(err)?,"pid":w.pid().map_err(err)?,
+            json!({"windowId":id,"pid":w.pid().map_err(err)?,
             "monitorId":w.current_monitor().and_then(|m| m.id()).ok(),
             "width":w.width().ok(),"height":w.height().ok(),
             "app":w.app_name().map_err(err)?,"title":w.title().map_err(err)?,
@@ -342,6 +469,10 @@ fn cursor_position() -> Option<(i32, i32)> {
         if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) } != 0 {
             return Some((p.x, p.y));
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return background::mac_cursor_position();
     }
     None
 }
@@ -533,7 +664,11 @@ fn overlay_region(surface: &Surface, pixels: (u32, u32), bounds: Option<crate::t
     (left < right && top < bottom).then_some(crate::visual_guard::PixelRect { left, top, right, bottom })
 }
 
-const SETTLE_INTERVAL: Duration = Duration::from_millis(140);
+const SETTLE_INTERVALS: [Duration; 3] = [
+    Duration::from_millis(60),
+    Duration::from_millis(100),
+    Duration::from_millis(140),
+];
 const SETTLE_MAX_SAMPLES: usize = 4;
 const SETTLE_NOISE_TILES: usize = 2;
 
@@ -553,8 +688,8 @@ fn union_pixel_rect(
 }
 
 /// Capture once; animations and loading indicators are for the model to interpret, not a wait gate.
-fn sample_image(grab: impl FnOnce() -> Result<xcap::image::RgbaImage>, desktop_surface: Option<&Surface>)
-    -> Result<(xcap::image::RgbaImage, Value, Option<crate::taskbar_status::Rect>)> {
+fn sample_image(grab: impl FnOnce() -> Result<Arc<xcap::image::RgbaImage>>, desktop_surface: Option<&Surface>)
+    -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)> {
     let started = Instant::now();
     let relevant_overlay = || desktop_surface.and_then(|s| overlay_on_surface(s, overlay_bounds(true)));
     let overlay = relevant_overlay();
@@ -565,15 +700,18 @@ fn sample_image(grab: impl FnOnce() -> Result<xcap::image::RgbaImage>, desktop_s
     Ok((image, report, overlay))
 }
 
-/// Short post-action settle sampling: catches asynchronous UI transitions (e.g. chat pane switches
-/// or async search dropdowns) without stalling on carets, spinners, or full-screen video.
-fn sample_settled_with(
-    mut grab: impl FnMut() -> Result<xcap::image::RgbaImage>,
+/// Short progressive post-action settle sampling (`60 -> 100 -> 140ms`): catches asynchronous UI
+/// transitions without stalling on static frames (`Arc::ptr_eq` short-circuit), carets, or video.
+fn sample_settled_progressive<F>(
+    mut grab: impl FnMut() -> Result<Arc<xcap::image::RgbaImage>>,
     desktop_surface: Option<&Surface>,
-    interval: Duration,
+    intervals: &[Duration],
     max_samples: usize,
-    mut sleep_fn: impl FnMut(Duration),
-) -> Result<(xcap::image::RgbaImage, Value, Option<crate::taskbar_status::Rect>)> {
+    mut sleep_fn: F,
+) -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)>
+where
+    F: FnMut(Duration) -> Result<()>,
+{
     let started = Instant::now();
     let max_samples = max_samples.max(2);
     let relevant_overlay = || desktop_surface.and_then(|s| overlay_on_surface(s, overlay_bounds(true)));
@@ -587,16 +725,25 @@ fn sample_settled_with(
     let (mut prev, mut prev_overlay) = grab_one()?;
     let mut last_changed = 0usize;
     for sample in 2..=max_samples {
-        sleep_fn(interval);
+        let interval = intervals
+            .get(sample - 2)
+            .copied()
+            .or_else(|| intervals.last().copied())
+            .unwrap_or(Duration::from_millis(100));
+        sleep_fn(interval)?;
         let (curr, curr_overlay) = grab_one()?;
-        let exclude = desktop_surface.and_then(|s| {
-            let r1 = overlay_region(s, prev.dimensions(), prev_overlay);
-            let r2 = overlay_region(s, curr.dimensions(), curr_overlay);
-            union_pixel_rect(r1, r2)
-        });
-        let changed = changed_tiles(&prev, &curr, exclude)
-            .map(|tiles| tiles.into_iter().filter(|&c| c).count())
-            .unwrap_or(usize::MAX);
+        let changed = if Arc::ptr_eq(&prev, &curr) {
+            0
+        } else {
+            let exclude = desktop_surface.and_then(|s| {
+                let r1 = overlay_region(s, prev.dimensions(), prev_overlay);
+                let r2 = overlay_region(s, curr.dimensions(), curr_overlay);
+                union_pixel_rect(r1, r2)
+            });
+            changed_tiles(&prev, &curr, exclude)
+                .map(|tiles| tiles.into_iter().filter(|&c| c).count())
+                .unwrap_or(usize::MAX)
+        };
         last_changed = changed;
         prev = curr;
         prev_overlay = curr_overlay;
@@ -619,13 +766,34 @@ fn sample_settled_with(
     Ok((prev, report, prev_overlay))
 }
 
+#[cfg(test)]
+fn sample_settled_with(
+    mut grab: impl FnMut() -> Result<xcap::image::RgbaImage>,
+    desktop_surface: Option<&Surface>,
+    interval: Duration,
+    max_samples: usize,
+    mut sleep_fn: impl FnMut(Duration),
+) -> Result<(xcap::image::RgbaImage, Value, Option<crate::taskbar_status::Rect>)> {
+    let (img, report, overlay) = sample_settled_progressive(
+        || grab().map(Arc::new),
+        desktop_surface,
+        &[interval],
+        max_samples,
+        |d| {
+            sleep_fn(d);
+            Ok(())
+        },
+    )?;
+    Ok((Arc::try_unwrap(img).unwrap_or_else(|arc| (*arc).clone()), report, overlay))
+}
+
 fn sample_frame(
-    grab: impl FnMut() -> Result<xcap::image::RgbaImage>,
+    grab: impl FnMut() -> Result<Arc<xcap::image::RgbaImage>>,
     desktop_surface: Option<&Surface>,
     settle: bool,
-) -> Result<(xcap::image::RgbaImage, Value, Option<crate::taskbar_status::Rect>)> {
+) -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)> {
     if settle {
-        sample_settled_with(grab, desktop_surface, SETTLE_INTERVAL, SETTLE_MAX_SAMPLES, std::thread::sleep)
+        sample_settled_progressive(grab, desktop_surface, &SETTLE_INTERVALS, SETTLE_MAX_SAMPLES, sleep_cancellable)
     } else {
         sample_image(grab, desktop_surface)
     }
@@ -637,11 +805,20 @@ struct CaptureOpts<'a> {
     filter: Option<&'a str>,
     max_items: Option<usize>,
     settle: bool,
+    allow_fg_change: bool,
+    crop_to_window: bool,
 }
 
 impl Default for CaptureOpts<'_> {
     fn default() -> Self {
-        Self { controls: true, filter: None, max_items: None, settle: false }
+        Self {
+            controls: true,
+            filter: None,
+            max_items: None,
+            settle: false,
+            allow_fg_change: false,
+            crop_to_window: false,
+        }
     }
 }
 
@@ -775,14 +952,81 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
     let mut uia_ms = 0u128;
     let bg = background::active();
     let requested_window = window_id;
-    // Ordinary desktop observations always use visible monitor pixels. A window only locates a monitor;
-    // private background seats / process-targeted input retain their separate isolation boundary.
-    let (window_id, monitor_id) = if bg { (window_id, monitor_id) } else {
-        (None, match window_id {
+    #[cfg(windows)]
+    if !bg {
+        privilege::check_session_ready()?;
+    }
+    // Ordinary desktop observations use visible monitor pixels unless `crop_to_window` is explicitly requested.
+    // On Windows, locate the window's monitor via Win32 `MonitorFromWindow` instead of `Window::all()`.
+    let mut effective_region = region;
+    #[cfg(windows)]
+    let mut wgc_capture: Option<(Surface, Arc<xcap::image::RgbaImage>)> = None;
+    #[cfg(windows)]
+    if !bg && opts.crop_to_window && region.is_none() {
+        if let Some(wid) = window_id {
+            if let Some(info) = privilege::window_info(wid) {
+                if info.minimized {
+                    return Err("窗口已最小化，请先激活或恢复窗口后再截图".into());
+                }
+                if info.rect.2 > 0 && info.rect.3 > 0 {
+                    if let Ok(img) = wgc::capture_window(wid) {
+                        wgc_capture = Some((
+                            Surface {
+                                id: wid,
+                                pid: Some(info.pid),
+                                x: info.rect.0,
+                                y: info.rect.1,
+                                width: info.rect.2,
+                                height: info.rect.3,
+                            },
+                            Arc::new(img),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let (window_id, monitor_id) = if bg {
+        (window_id, monitor_id)
+    } else {
+        #[cfg(windows)]
+        let resolved_mon = match window_id {
+            Some(id) => {
+                if let Some((mx, my, mw, mh)) = privilege::window_monitor_rect(id) {
+                    let monitors = Monitor::all().map_err(err)?;
+                    let matched = monitors.iter().find_map(|m| {
+                        let s = monitor_surface(m).ok()?;
+                        (s.x == mx && s.y == my && s.width == mw && s.height == mh).then_some(s.id)
+                    });
+                    if opts.crop_to_window && wgc_capture.is_none() && effective_region.is_none() {
+                        if let Some(info) = privilege::window_info(id) {
+                            let rx = (info.rect.0 - mx).clamp(0, mw as i32) as u32;
+                            let ry = (info.rect.1 - my).clamp(0, mh as i32) as u32;
+                            let r_right = (info.rect.0.saturating_add(info.rect.2 as i32) - mx).clamp(0, mw as i32) as u32;
+                            let r_bottom = (info.rect.1.saturating_add(info.rect.3 as i32) - my).clamp(0, mh as i32) as u32;
+                            let rw = r_right.saturating_sub(rx);
+                            let rh = r_bottom.saturating_sub(ry);
+                            if rw >= 16 && rh >= 16 {
+                                effective_region = Some(Region { x: rx, y: ry, width: rw, height: rh });
+                            }
+                        }
+                    }
+                    matched.or(monitor_id)
+                } else {
+                    Some(window(id)?.current_monitor().map_err(err)?.id().map_err(err)?)
+                }
+            }
+            None => monitor_id,
+        };
+        #[cfg(not(windows))]
+        let resolved_mon = match window_id {
             Some(id) => Some(window(id)?.current_monitor().map_err(err)?.id().map_err(err)?),
             None => monitor_id,
-        })
+        };
+        (None, resolved_mon)
     };
+    let region = effective_region;
     // Only this session's recent, same-mode observation counts as something the model has already seen.
     let previous = state.as_ref().filter(|s| s.owner == owner && s.background == bg && s.taken.elapsed() <= Duration::from_secs(180))
         .map(|s| s.delivered.clone()).unwrap_or_default();
@@ -805,12 +1049,23 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
         .then(|| uia_target_hwnd(requested_window, before))
         .flatten();
     #[cfg(windows)]
-    let mut uia_pending = uia_target
-        .and_then(|hwnd| uia::start_fast(hwnd, opts.max_items.unwrap_or(70), opts.filter).ok());
+    let mut uia_warning: Option<String> = None;
+    #[cfg(windows)]
+    let mut uia_pending = uia_target.and_then(|hwnd| {
+        match uia::start_fast(hwnd, opts.max_items.unwrap_or(70), opts.filter) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                uia_warning = Some(e);
+                None
+            }
+        }
+    });
     #[cfg(windows)]
     let mut uia_report: Option<uia::Report> = None;
     #[cfg(windows)]
     let mut foreign_occluders: Vec<(i32, i32, i32, i32)> = Vec::new();
+    #[cfg(windows)]
+    let mut uia_target_pid: Option<u32> = uia_target.and_then(|h| privilege::window_info(h).map(|w| w.pid));
 
     let mut shots = Vec::new();
     let mut images = Vec::new();
@@ -820,23 +1075,31 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
     let mut overlay_json: Option<Value> = None;
     let mut primary_scroll: Option<(String, i32, i32)> = None;
     let mut scroll_hint: Option<String> = None;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut next_control_id: u32 = 1;
 
-    let mut save = |surface: Surface, image: xcap::image::RgbaImage, stability: Value, overlay, desktop_capture, current_fg: Option<(u32, u32)>| -> Result<()> {
+    let mut save = |surface: Surface, image_arc: Arc<xcap::image::RgbaImage>, stability: Value, overlay, desktop_capture, current_fg: Option<(u32, u32)>, is_wgc: bool| -> Result<()> {
         #[cfg(windows)]
-        if !bg && opts.controls && uia_pending.is_none() && uia_report.is_none() {
+        if !bg && opts.controls && uia_pending.is_none() && uia_report.is_none() && uia_warning.is_none() {
             uia_target = uia_target_hwnd(requested_window, current_fg);
-            uia_pending = uia_target
-                .and_then(|hwnd| uia::start_fast(hwnd, opts.max_items.unwrap_or(70), opts.filter).ok());
+            uia_target_pid = uia_target.and_then(|h| privilege::window_info(h).map(|w| w.pid));
+            uia_pending = uia_target.and_then(|hwnd| {
+                match uia::start_fast(hwnd, opts.max_items.unwrap_or(70), opts.filter) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        uia_warning = Some(e);
+                        None
+                    }
+                }
+            });
         }
         let captured_at = chrono::Utc::now().to_rfc3339();
-        if surface.width == 0 || surface.height == 0 || image.width() == 0 || image.height() == 0 {
+        if surface.width == 0 || surface.height == 0 || image_arc.width() == 0 || image_arc.height() == 0 {
             return Err("截图范围为空".into());
         }
         let mut image_id = format!(
             "{}-{}",
-            if window_id.is_some() {
+            if window_id.is_some() || is_wgc {
                 "window"
             } else {
                 "monitor"
@@ -846,40 +1109,64 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
         if let Some(r) = region {
             image_id.push_str(&format!("-region-{}-{}-{}-{}", r.x, r.y, r.width, r.height));
         }
-        let original_pixels = image.dimensions();
+        let original_pixels = image_arc.dimensions();
         let ignored_bounds = if desktop_capture && region.is_none() {
             // Mask only stable, actually visible Nova regions; never hide a foreign window above Nova.
             // Butterfly children are included by Z order, independently of the input-guard hit test.
             nova_regions::stable(&nova_bounds, &nova_regions::visible())
         } else { Vec::new() };
-        // Retain real source pixels for safety; ignored UI cannot be clicked using a stale retained image.
-        let source_ignored: Vec<_> = ignored_bounds.iter().filter_map(|r| overlay_region(&surface, original_pixels, Some(*r))).collect();
-        let image = if let Some(r) = region {
-            r.validate(original_pixels)?;
-            xcap::image::imageops::crop_imm(&image, r.x, r.y, r.width, r.height).to_image()
-        } else { image };
         let resize_started = Instant::now();
-        let resize = |image: xcap::image::RgbaImage| {
-            let (width, height) = image.dimensions();
-            let long = width.max(height) as f64;
-            let requested = if max_edge > 0 && (region.is_some() || long > max_edge as f64) { max_edge as f64 / long } else { 1.0 };
-            // The model is shown at most this many pixels; any larger image gets downscaled again before it sees it,
-            // so its coordinates would no longer match the image pixels it addresses.
-            let scale = requested.min(crate::lyra::bridge::vision_scale(width as f64, height as f64));
-            if scale != 1.0 {
-                xcap::image::DynamicImage::ImageRgba8(image).resize_exact(
-                    (width as f64 * scale).round().max(1.0) as u32,
-                    (height as f64 * scale).round().max(1.0) as u32,
-                    xcap::image::imageops::FilterType::Triangle).into_rgba8()
-            } else { image }
+        // Single resize path: crop (if requested) then downscale ONCE, and mask `plain` AFTER resizing
+        // with outward padding `ceil(1/scale) + 1` px so Triangle filter bleed never invalidates unchanged frames (31706f5).
+        let (crop_w, crop_h) = match region {
+            Some(r) => {
+                r.validate(original_pixels)?;
+                (r.width, r.height)
+            }
+            None => original_pixels,
         };
-        // Mask before filtering: animated self-UI edges must not bleed into neighbouring cells.
-        let plain = (!source_ignored.is_empty()).then(|| resize(nova_regions::comparison_pixels(&image, &source_ignored)));
-        let mut image = resize(image);
-        let plain = plain.unwrap_or_else(|| image.clone());
+        let long = crop_w.max(crop_h) as f64;
+        let requested_scale = if max_edge > 0 && (region.is_some() || long > max_edge as f64) {
+            max_edge as f64 / long
+        } else {
+            1.0
+        };
+        // The model is shown at most this many pixels; any larger image gets downscaled again before it sees it,
+        // so its coordinates would no longer match the image pixels it addresses.
+        let scale = requested_scale.min(crate::lyra::bridge::vision_scale(crop_w as f64, crop_h as f64));
+        let mut image = if let Some(r) = region {
+            let cropped = xcap::image::imageops::crop_imm(image_arc.as_ref(), r.x, r.y, r.width, r.height).to_image();
+            if scale != 1.0 {
+                xcap::image::imageops::resize(
+                    &cropped,
+                    (crop_w as f64 * scale).round().max(1.0) as u32,
+                    (crop_h as f64 * scale).round().max(1.0) as u32,
+                    xcap::image::imageops::FilterType::Triangle,
+                )
+            } else {
+                cropped
+            }
+        } else if scale != 1.0 {
+            xcap::image::imageops::resize(
+                image_arc.as_ref(),
+                (crop_w as f64 * scale).round().max(1.0) as u32,
+                (crop_h as f64 * scale).round().max(1.0) as u32,
+                xcap::image::imageops::FilterType::Triangle,
+            )
+        } else {
+            Arc::try_unwrap(image_arc).unwrap_or_else(|arc| (*arc).clone())
+        };
+        let ignored: Vec<_> = ignored_bounds
+            .into_iter()
+            .filter_map(|r| overlay_region(&surface, image.dimensions(), Some(r)))
+            .collect();
+        let padded_ignored = nova_regions::expand_scaled_regions(&ignored, original_pixels, image.dimensions());
+        let plain = if !padded_ignored.is_empty() {
+            nova_regions::comparison_pixels(&image, &padded_ignored)
+        } else {
+            image.clone()
+        };
         resize_ms += resize_started.elapsed().as_millis();
-        let ignored: Vec<_> = ignored_bounds.into_iter()
-            .filter_map(|r| overlay_region(&surface, image.dimensions(), Some(r))).collect();
         let shot = Shot {
             image_id: image_id.clone(),
             surface: surface.clone(),
@@ -895,17 +1182,26 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
         let som_sig = {
             if let Some(pending) = uia_pending.take() {
                 let uia_started = Instant::now();
-                uia_report = pending.wait().ok();
-                foreign_occluders = uia_target.map(foreign_occluders_above).unwrap_or_default();
+                match pending.wait() {
+                    Ok(rep) => uia_report = Some(rep),
+                    Err(e) => { uia_warning.get_or_insert(e); }
+                }
+                foreign_occluders = if is_wgc {
+                    Vec::new()
+                } else {
+                    uia_target.map(foreign_occluders_above).unwrap_or_default()
+                };
                 uia_ms += uia_started.elapsed().as_millis();
             }
+            let in_ignored = |cx: u32, cy: u32| {
+                ignored.iter().any(|r| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
+            };
+            let in_foreign = |px: i32, py: i32| {
+                foreign_occluders.iter().any(|&(l, t, r, b)| px >= l && px < r && py >= t && py < b)
+            };
+            let mut som_boxes = Vec::new();
+            let controls_before = controls_out.len();
             if let Some(ref report) = uia_report {
-                let in_ignored = |cx: u32, cy: u32| {
-                    ignored.iter().any(|r| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
-                };
-                let in_foreign = |px: i32, py: i32| {
-                    foreign_occluders.iter().any(|&(l, t, r, b)| px >= l && px < r && py >= t && py < b)
-                };
                 let (vis_l, vis_t, vis_r, vis_b) = match shot.region {
                     Some(r) if shot.source_pixels.0 > 0 && shot.source_pixels.1 > 0 => {
                         let sx = shot.surface.width as f64 / shot.source_pixels.0 as f64;
@@ -924,7 +1220,6 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
                         shot.surface.y.saturating_add(shot.surface.height as i32),
                     ),
                 };
-                let mut som_boxes = Vec::new();
                 for item in &report.items {
                     let (sx0, sy0) = (vis_l.max(item.rect.0), vis_t.max(item.rect.1));
                     let (sx1, sy1) = (
@@ -946,6 +1241,7 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
                         y: cy as i32,
                         screen_x,
                         screen_y,
+                        target_pid: uia_target_pid,
                         rect,
                     });
                     som_boxes.push(crate::browser::annotate::SomBox {
@@ -973,12 +1269,6 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
                     if item.in_overlay { line.push_str(" [overlay]"); }
                     line.push_str(&format!(" @({cx},{cy})"));
                     elements_lines.push(line);
-                }
-                let (w, h) = image.dimensions();
-                if !som_boxes.is_empty() {
-                    crate::browser::annotate::draw_som_raw(
-                        image.as_mut(), w, h, &som_boxes, (0.0, 0.0, w as f64, h as f64),
-                    );
                 }
                 if overlay_json.is_none() {
                     if let Some(ref ov) = report.overlay {
@@ -1018,12 +1308,100 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
                         }
                     }
                 }
+            }
+            // P2 Visual blind-spot fallback: when UIA returned < 3 controls on this screen (DirectUI /
+            // WeChat canvas / non-accessible Electron / RDP), automatically run local Windows WinRT OCR
+            // to generate clickable `[id]` text badges.
+            let added_uia = controls_out.len() - controls_before;
+            if opts.controls && !bg && added_uia < 3 && opts.filter.is_none() {
+                let ocr_items = ocr::recognize_controls(&image, opts.max_items.unwrap_or(36).min(36));
+                for item in ocr_items {
+                    let rect = item.rect;
+                    let (cx, cy) = (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2);
+                    if in_ignored(cx, cy) { continue; }
+                    let Ok((screen_x, screen_y)) = point(&shot, Some(cx as i32), Some(cy as i32)) else { continue; };
+                    if in_foreign(screen_x, screen_y) { continue; }
+                    let cid = next_control_id;
+                    next_control_id += 1;
+                    controls_out.push(ControlTarget {
+                        id: cid,
+                        image_id: shot.image_id.clone(),
+                        x: cx as i32,
+                        y: cy as i32,
+                        screen_x,
+                        screen_y,
+                        target_pid: None,
+                        rect,
+                    });
+                    som_boxes.push(crate::browser::annotate::SomBox {
+                        id: cid,
+                        rect: [rect[0] as f64, rect[1] as f64, rect[2] as f64, rect[3] as f64],
+                    });
+                    let safe_text = item.text.replace('\n', " ").replace('"', "'");
+                    elements_lines.push(format!("[{cid}] ocr \"{safe_text}\" @({cx},{cy})"));
+                }
+            }
+            let (w, h) = image.dimensions();
+            if !som_boxes.is_empty() {
+                crate::browser::annotate::draw_som_raw(
+                    image.as_mut(), w, h, &som_boxes, (0.0, 0.0, w as f64, h as f64),
+                );
                 Some(crate::browser::annotate::som_signature(&som_boxes, w, h, (0.0, 0.0, w as f64, h as f64)))
             } else {
                 None
             }
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let som_sig: Option<u64> = {
+            let mut som_boxes = Vec::new();
+            if !bg && opts.controls {
+                let target_pid = requested_window
+                    .and_then(|wid| window(wid).ok().and_then(|w| w.pid().ok()))
+                    .or_else(|| current_fg.map(|(_, pid)| pid));
+                if let Some(pid) = target_pid {
+                    if let Ok(ax_items) = background::mac_collect_ax(pid, 8, opts.max_items.unwrap_or(60), opts.filter) {
+                        for item in ax_items {
+                            let Some(rect) = map_screen_rect_to_shot(&shot, item.rect) else { continue; };
+                            let (cx, cy) = (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2);
+                            let cid = next_control_id;
+                            next_control_id += 1;
+                            controls_out.push(ControlTarget {
+                                id: cid,
+                                image_id: shot.image_id.clone(),
+                                x: cx as i32,
+                                y: cy as i32,
+                                screen_x: item.rect.0 + item.rect.2 / 2,
+                                screen_y: item.rect.1 + item.rect.3 / 2,
+                                target_pid: Some(pid),
+                                rect,
+                            });
+                            som_boxes.push(crate::browser::annotate::SomBox {
+                                id: cid,
+                                rect: [rect[0] as f64, rect[1] as f64, rect[2] as f64, rect[3] as f64],
+                            });
+                            let mut line = format!("[{cid}] {}", item.role);
+                            if !item.name.is_empty() {
+                                line.push_str(&format!(" \"{}\"", item.name.replace('\n', " ").replace('"', "'")));
+                            }
+                            if item.disabled { line.push_str(" [disabled]"); }
+                            if item.editable { line.push_str(" [editable]"); }
+                            line.push_str(&format!(" @({cx},{cy})"));
+                            elements_lines.push(line);
+                        }
+                    }
+                }
+            }
+            let (w, h) = image.dimensions();
+            if !som_boxes.is_empty() {
+                crate::browser::annotate::draw_som_raw(
+                    image.as_mut(), w, h, &som_boxes, (0.0, 0.0, w as f64, h as f64),
+                );
+                Some(crate::browser::annotate::som_signature(&som_boxes, w, h, (0.0, 0.0, w as f64, h as f64)))
+            } else {
+                None
+            }
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
         let som_sig: Option<u64> = None;
 
         let cursor = cursor_before.filter(|p| Some(*p) == cursor_position())
@@ -1037,9 +1415,10 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
             "cursor":cursor.map(|(x,y)| json!({"x":x,"y":y,"marker":"sword-tip","source":"system-pointer"})),
             "region":region.map(|r| json!({"x":r.x,"y":r.y,"width":r.width,"height":r.height})),
             "desktopBounds":{"x":surface.x,"y":surface.y,"width":surface.width,"height":surface.height}});
-        entry["monitorId"] = json!(window_id.is_none().then_some(surface.id));
+        entry["monitorId"] = json!((window_id.is_none() && !is_wgc).then_some(surface.id));
+        if is_wgc { entry["captureSource"] = json!("wgc"); }
         if !ignored.is_empty() { entry["ignoredRegions"] = json!(ignored); }
-        let stream = (region.is_none() && opts.filter.is_none()).then(|| image_id.clone());
+        let stream = (region.is_none() && opts.filter.is_none() && !is_wgc).then(|| image_id.clone());
         let prior = previous.iter().find(|p| Some(&p.stream) == stream.as_ref());
         let frame = crate::visual_guard::deliver_frame_jpeg_with_sig(&mut entry, prior, stream, plain,
             Some(&image), folder.join(format!("{id}-{image_id}.jpg")), som_sig)?;
@@ -1049,7 +1428,20 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
         shots.push(shot);
         Ok(())
     };
-    if let Some(wid) = window_id {
+    #[cfg(windows)]
+    let wgc_used = if let Some((surface, wgc_img)) = wgc_capture {
+        let stability = json!({"status":"not_checked","samples":1,"elapsedMs":0});
+        save(surface, wgc_img, stability, None, false, before, true)?;
+        true
+    } else {
+        false
+    };
+    #[cfg(not(windows))]
+    let wgc_used = false;
+
+    if wgc_used {
+        // Already captured via WGC window capture above.
+    } else if let Some(wid) = window_id {
         let w = window(wid)?;
         if w.is_minimized().map_err(err)? {
             return Err("窗口已最小化，请先通过桌面恢复窗口".into());
@@ -1057,19 +1449,19 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
         let surface = window_surface(&w)?;
         let capture_started = Instant::now();
         // Only explicit isolated background mode can capture a window, never ordinary desktop input.
-        let (image, stability, overlay) = sample_frame(|| w.capture_image().map_err(err), None, opts.settle)?;
+        let (image, stability, overlay) = sample_frame(|| w.capture_image().map(Arc::new).map_err(err), None, opts.settle)?;
         capture_ms += capture_started.elapsed().as_millis();
         if window_surface(&w)? != surface {
             return Err("截图期间窗口移动，请重新截图".into());
         }
-        save(surface, image, stability, overlay, false, before)?;
+        save(surface, image, stability, overlay, false, before, false)?;
     } else if bg {
         // Linux 座席：像素来自私有 X 服务器；xcap 只读进程的 DISPLAY，不能用于它。
         let surface = background::seat_surface()?;
         let capture_started = Instant::now();
-        let (image, stability, overlay) = sample_frame(background::seat_grab, None, opts.settle)?;
+        let (image, stability, overlay) = sample_frame(|| background::seat_grab().map(Arc::new), None, opts.settle)?;
         capture_ms += capture_started.elapsed().as_millis();
-        save(surface, image, stability, overlay, false, before)?;
+        save(surface, image, stability, overlay, false, before, false)?;
     } else {
         let monitors = Monitor::all().map_err(err)?;
         if monitors.is_empty() || monitors.len() > 16 {
@@ -1082,27 +1474,34 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
             let mut settled_fg = before;
             let (image, stability, overlay) = sample_frame(|| {
                 let fg_start = foreground()?;
-                if (!opts.settle && fg_start != before) || monitor_surface(&m)? != surface {
+                if (!opts.settle && !opts.allow_fg_change && fg_start != before) || monitor_surface(&m)? != surface {
                     return Err("取样期间屏幕或焦点改变，请重新截图".into());
                 }
                 let frame = capture_monitor(&m)?;
                 let fg_end = foreground()?;
-                if fg_end != fg_start {
+                if !opts.allow_fg_change && fg_end != fg_start {
                     return Err("取样期间屏幕或焦点改变，请重新截图".into());
                 }
                 settled_fg = fg_end;
                 Ok(frame)
             }, Some(&surface), opts.settle)?;
-            if opts.settle {
+            if opts.settle || opts.allow_fg_change {
                 before = settled_fg;
             }
             capture_ms += capture_started.elapsed().as_millis();
-            save(surface, image, stability, overlay, true, before)?;
+            save(surface, image, stability, overlay, true, before, false)?;
         }
         if shots.is_empty() { return Err("显示器不存在，请重新截图".into()); }
     }
-    if foreground()? != before {
-        return Err("截图期间焦点改变，请重新截图".into());
+    let mut fg_changed_during_capture = false;
+    let fg_after = foreground()?;
+    if fg_after != before {
+        if opts.allow_fg_change || opts.settle {
+            fg_changed_during_capture = true;
+            before = fg_after;
+        } else {
+            return Err("截图期间焦点改变，请重新截图".into());
+        }
     }
     // Other images' keyframes stay usable when this capture targets something else (e.g. a zoom).
     for p in previous { if !delivered.iter().any(|d| d.stream == p.stream) { delivered.push(p); } }
@@ -1127,6 +1526,13 @@ fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region:
             "timingsMs":{"capture":capture_ms,"uia":uia_ms,"resize":resize_ms,"encodeAndSave":encode_ms,
                 "other":started.elapsed().as_millis().saturating_sub(capture_ms + uia_ms + resize_ms + encode_ms),
                 "total":started.elapsed().as_millis()}});
+    if fg_changed_during_capture {
+        out["foregroundChangedDuringCapture"] = json!(true);
+    }
+    #[cfg(windows)]
+    if let Some(warn) = uia_warning {
+        out["uiaWarning"] = json!(warn);
+    }
     if !elements_lines.is_empty() {
         out["elements"] = json!(elements_lines.join("\n"));
         out["elementCount"] = json!(control_count);
@@ -1206,9 +1612,47 @@ fn action_activity(a: &Action) -> &'static str {
     }
 }
 
+/// Splits a key combination string on `+` while preserving literal `+` as a key token
+/// (e.g. `"Ctrl++"` -> `["Ctrl", "+"]`, `"Ctrl+Shift++"` -> `["Ctrl", "Shift", "+"]`, `"+"` -> `["+"]`).
+fn split_key_combo(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            if i == start {
+                // Leading `+` or `+` right after another `+` is a literal `+` key token.
+                parts.push("+");
+                i += 1;
+                start = i;
+                continue;
+            }
+            parts.push(&raw[start..i]);
+            i += 1;
+            start = i;
+            // Trailing `+` (e.g. "Ctrl++") means the main key is literal `+`.
+            if i == bytes.len() {
+                parts.push("+");
+                break;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        parts.push(&raw[start..]);
+    }
+    parts
+}
+
 fn keys(raw: &str) -> Result<Vec<Key>> {
-    let keys = raw
-        .split('+')
+    let tokens = split_key_combo(raw);
+    if tokens.is_empty() {
+        return Err("按键不能为空".into());
+    }
+    let keys = tokens
+        .into_iter()
         .map(|s| match s.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => Ok(Key::Control),
             "alt" | "option" => Ok(Key::Alt),
@@ -1240,11 +1684,52 @@ fn keys(raw: &str) -> Result<Vec<Key>> {
             "f10" => Ok(Key::F10),
             "f11" => Ok(Key::F11),
             "f12" => Ok(Key::F12),
+            // Windows physical OEM & special virtual keys so shortcuts like Ctrl+-/=/,///[/]/` work reliably.
+            #[cfg(windows)]
+            "-" | "minus" => Ok(Key::Other(0xBD)), // VK_OEM_MINUS
+            #[cfg(windows)]
+            "=" | "equal" | "+" | "plus" => Ok(Key::Other(0xBB)), // VK_OEM_PLUS
+            #[cfg(windows)]
+            "," | "comma" => Ok(Key::Other(0xBC)), // VK_OEM_COMMA
+            #[cfg(windows)]
+            "." | "period" => Ok(Key::Other(0xBE)), // VK_OEM_PERIOD
+            #[cfg(windows)]
+            "/" | "slash" => Ok(Key::Other(0xBF)), // VK_OEM_2
+            #[cfg(windows)]
+            "`" | "backquote" | "grave" => Ok(Key::Other(0xC0)), // VK_OEM_3
+            #[cfg(windows)]
+            "[" | "bracketleft" => Ok(Key::Other(0xDB)), // VK_OEM_4
+            #[cfg(windows)]
+            "\\" | "backslash" => Ok(Key::Other(0xDC)), // VK_OEM_5
+            #[cfg(windows)]
+            "]" | "bracketright" => Ok(Key::Other(0xDD)), // VK_OEM_6
+            #[cfg(windows)]
+            "'" | "quote" => Ok(Key::Other(0xDE)), // VK_OEM_7
+            #[cfg(windows)]
+            ";" | "semicolon" => Ok(Key::Other(0xBA)), // VK_OEM_1
+            #[cfg(windows)]
+            "insert" => Ok(Key::Other(0x2D)), // VK_INSERT
+            #[cfg(windows)]
+            "printscreen" | "prtsc" => Ok(Key::Other(0x2C)), // VK_SNAPSHOT
+            #[cfg(windows)]
+            "pause" => Ok(Key::Other(0x13)), // VK_PAUSE
+            #[cfg(windows)]
+            "capslock" => Ok(Key::Other(0x14)), // VK_CAPITAL
+            #[cfg(windows)]
+            "numlock" => Ok(Key::Other(0x90)), // VK_NUMLOCK
+            #[cfg(windows)]
+            "menu" | "apps" | "contextmenu" => Ok(Key::Other(0x5D)), // VK_APPS
             // Enigo 0.6 passes VkKeyScanExW's shift-state high byte through as VK.
             // Shortcuts use physical letter/digit VKs; Windows text prefers paste with a clipboard-free fallback.
             #[cfg(windows)]
             _ if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() =>
                 Ok(Key::Other(s.as_bytes()[0].to_ascii_uppercase() as u32)),
+            #[cfg(not(windows))]
+            "plus" => Ok(Key::Unicode('+')),
+            #[cfg(not(windows))]
+            "minus" => Ok(Key::Unicode('-')),
+            #[cfg(not(windows))]
+            "equal" => Ok(Key::Unicode('=')),
             _ if s.chars().count() == 1 => Ok(Key::Unicode(s.chars().next().unwrap())),
             _ => Err(format!("不支持的按键：{s}")),
         })
@@ -1310,30 +1795,43 @@ fn validate_in(a: &Action, shot: Option<&Shot>, space: Space) -> Result<()> {
     Ok(())
 }
 
-/// Resolve snapshot-bound `id`, `scroll` default target, and `dismiss` outside point into concrete coordinates.
+/// Resolve snapshot-bound `id`/`toId`, `scroll` default target, and `dismiss` outside point into concrete coordinates.
 fn resolve_actions(raw: &[Action], snap: &Snapshot, shot: &Shot, bg: bool) -> Result<Vec<Action>> {
+    let find_ctrl = |index: usize, field: &str, cid: u32| -> Result<&ControlTarget> {
+        let found = snap.controls.iter().find(|c| c.id == cid && c.image_id == shot.image_id)
+            .or_else(|| (snap.shots.len() == 1).then(|| snap.controls.iter().find(|c| c.id == cid)).flatten());
+        if let Some(ctrl) = found {
+            return Ok(ctrl);
+        }
+        if let Some(other) = snap.controls.iter().find(|c| c.id == cid) {
+            return Err(format!(
+                "actions[{index}].控件 {field}={cid} 属于 {}，请传 imageId=\"{}\" 或改用当前图坐标",
+                other.image_id, other.image_id
+            ));
+        }
+        Err(format!("actions[{index}].控件编号 {field}={cid} 不在最新截图的控件清单中，请核对最新 elements 或直接传 x/y"))
+    };
     let mut out = Vec::with_capacity(raw.len());
     for (index, orig) in raw.iter().enumerate() {
         let mut a = orig.clone();
         if let Some(cid) = a.id {
-            if !matches!(a.action.as_str(), "click" | "double_click" | "move" | "type" | "scroll") {
-                return Err(format!("actions[{index}].id 仅用于 click/double_click/move/type/scroll"));
+            if !matches!(a.action.as_str(), "click" | "double_click" | "move" | "drag" | "type" | "scroll") {
+                return Err(format!("actions[{index}].id 仅用于 click/double_click/move/drag/type/scroll"));
             }
-            let found = snap.controls.iter().find(|c| c.id == cid && c.image_id == shot.image_id)
-                .or_else(|| (snap.shots.len() == 1).then(|| snap.controls.iter().find(|c| c.id == cid)).flatten());
-            let Some(ctrl) = found else {
-                let on_other = snap.controls.iter().find(|c| c.id == cid);
-                if let Some(other) = on_other {
-                    return Err(format!(
-                        "actions[{index}].控件 id={cid} 属于 {}，请传 imageId=\"{}\" 或改用当前图坐标",
-                        other.image_id, other.image_id
-                    ));
-                }
-                return Err(format!("actions[{index}].控件编号 id={cid} 不在最新截图的控件清单中，请核对最新 elements 或直接传 x/y"));
-            };
+            let ctrl = find_ctrl(index, "id", cid)?;
             a.x = Some(ctrl.x);
             a.y = Some(ctrl.y);
             a.exact_screen = Some((ctrl.screen_x, ctrl.screen_y));
+            a.target_pid = ctrl.target_pid;
+        }
+        if let Some(tid) = a.to_id {
+            if a.action != "drag" {
+                return Err(format!("actions[{index}].toId 仅用于 drag"));
+            }
+            let ctrl = find_ctrl(index, "toId", tid)?;
+            a.to_x = Some(ctrl.x);
+            a.to_y = Some(ctrl.y);
+            a.exact_to_screen = Some((ctrl.screen_x, ctrl.screen_y));
         }
         if a.action == "scroll" && a.x.is_none() && a.y.is_none() {
             let (sx, sy) = snap.primary_scroll.as_ref()
@@ -1410,6 +1908,18 @@ fn check_target(snap: &Snapshot, shot: &Shot, a: &Action) -> Result<()> {
     let bg = background::active();
     let overlay = overlay_on_surface(&shot.surface, overlay_bounds(shot.desktop_capture));
     check_overlay(shot, a, overlay)?;
+    #[cfg(windows)]
+    if !bg {
+        // Zero-capture Win32 session + UIPI + `WindowFromPoint` top-level window check (no pixel guard).
+        if guarded_pointer(a) {
+            let (sx, sy) = a.exact_screen.map(Ok).unwrap_or_else(|| point(shot, a.x, a.y))?;
+            privilege::check_point_target(sx, sy, a.target_pid)?;
+        } else if let Some((fg_hwnd, _)) = snap.foreground {
+            privilege::check_window_writable(fg_hwnd)?;
+        } else {
+            privilege::check_session_ready()?;
+        }
+    }
     if let Some(id) = snap.window {
         // Only explicit isolated background mode binds a window/process.
         if !bg { return Err("旧窗口快照不再用于桌面输入，请重新截屏".into()); }
@@ -1444,6 +1954,15 @@ fn action_delay(actions: &[Action], index: usize) -> Duration {
     // Compact reaction pause for UI paint/clipboard writes; slower transitions should use explicit wait.
     let reacts = index + 1 == actions.len() || matches!(actions[index].action.as_str(), "click" | "double_click" | "type" | "scroll" | "dismiss");
     Duration::from_millis(if redundant { 0 } else if reacts { 150 } else { 50 })
+}
+
+/// Deduplicates trailing `action_delay` when post-action settle sampling (`observe_with_settle`)
+/// immediately follows the batch, avoiding a redundant 150ms + settle double wait.
+fn action_delay_for_batch(actions: &[Action], index: usize, will_settle_after: bool) -> Duration {
+    if will_settle_after && index + 1 == actions.len() {
+        return Duration::ZERO;
+    }
+    action_delay(actions, index)
 }
 
 // 只概括已完成的输入；notes 是调用方的意图，不是业务成功证明。
@@ -1521,13 +2040,23 @@ fn click_button(enigo: &mut Enigo, button: Button) -> Result<()> {
     }
     Ok(())
 }
-/// Human-like Fitts's Law pointer duration (55..=210ms).
+/// Human-like Fitts's Law pointer duration (55..=210ms); intermediate batch steps use a crisp
+/// adaptive short glide (30..=50ms) so the Obsidian Cyber-Blade motion stays visible without stalling batches.
 fn glide_ms(from: (i32, i32), to: (i32, i32)) -> f64 {
     let d = ((to.0 - from.0) as f64).hypot((to.1 - from.1) as f64);
     if d < 1.0 {
         return 55.0;
     }
     (60.0 + 30.0 * (1.0 + d / 28.0).log2()).clamp(55.0, 210.0)
+}
+
+fn glide_ms_adaptive(from: (i32, i32), to: (i32, i32), short_batch_step: bool) -> f64 {
+    if short_batch_step {
+        let d = ((to.0 - from.0) as f64).hypot((to.1 - from.1) as f64);
+        (30.0 + 4.0 * (1.0 + d / 60.0).log2()).clamp(30.0, 50.0)
+    } else {
+        glide_ms(from, to)
+    }
 }
 /// Flash-Hogan asymmetric minimum-jerk + asymmetric cubic Bezier curve.
 fn glide_at(from: (i32, i32), to: (i32, i32), bend: f64, t: f64) -> (i32, i32) {
@@ -1547,31 +2076,54 @@ fn glide_at(from: (i32, i32), to: (i32, i32), bend: f64, t: f64) -> (i32, i32) {
     (x.round() as i32, y.round() as i32)
 }
 #[cfg(windows)]
-fn bring_to_front(id: u32) {
+fn bring_to_front(id: u32) -> Result<()> {
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, ShowWindow, SetForegroundWindow, SW_RESTORE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+        IsHungAppWindow, IsIconic, SetForegroundWindow, ShowWindowAsync, ASFW_ANY, SW_RESTORE,
+    };
     let hwnd = id as usize as windows_sys::Win32::Foundation::HWND;
+    if privilege::is_window_hung(id) {
+        return Err("目标窗口当前无响应（挂起），已停止激活以免卡死；请先在桌面恢复或重启该应用".into());
+    }
+    if privilege::is_window_cloaked(id) {
+        return Err("目标窗口位于其它虚拟桌面或已挂起（DWMWA_CLOAKED），无法直接激活；请先切回对应桌面".into());
+    }
     unsafe {
-        if IsIconic(hwnd) != 0 { ShowWindow(hwnd, SW_RESTORE); }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        // Non-blocking ShowWindowAsync avoids freezing if the target app becomes unresponsive.
+        if IsIconic(hwnd) != 0 {
+            ShowWindowAsync(hwnd, SW_RESTORE);
+        }
         if SetForegroundWindow(hwnd) == 0 {
             // Unattended runs start with another app in front; the foreground lock refuses background callers.
-            // Sharing the foreground thread's input queue lifts it without injecting keys.
-            let fg = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+            // Only attach to a responsive foreground thread (`IsHungAppWindow == 0`) to avoid deadlocking our thread.
+            let fg_hwnd = GetForegroundWindow();
+            let fg_hung = !fg_hwnd.is_null() && IsHungAppWindow(fg_hwnd) != 0;
+            let fg = if !fg_hwnd.is_null() && !fg_hung {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            } else {
+                0
+            };
             let me = GetCurrentThreadId();
             if fg != 0 && fg != me && AttachThreadInput(me, fg, 1) != 0 {
                 BringWindowToTop(hwnd);
                 SetForegroundWindow(hwnd);
                 AttachThreadInput(me, fg, 0);
+            } else {
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
             }
         }
     }
+    Ok(())
 }
 /// Keyboard focus is a safety check, never permission to activate a window behind the screenshot.
 pub(super) fn regain(expected: Option<(u32, u32)>) -> Result<()> {
     if foreground()? == expected { return Ok(()); }
     Err("输入焦点已改变，已停止按键/文字输入；请根据新截图继续，不自动切回窗口".into())
 }
-fn glide(enigo: &mut Enigo, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+fn glide(enigo: &mut Enigo, from: (i32, i32), to: (i32, i32), short_batch_step: bool) -> Result<()> {
     use rand_core::{OsRng, RngCore};
     let dx = (to.0 - from.0) as f64;
     let dy = (to.1 - from.1) as f64;
@@ -1583,9 +2135,12 @@ fn glide(enigo: &mut Enigo, from: (i32, i32), to: (i32, i32)) -> Result<()> {
     let sign = if rand01() < 0.5 { -1.0 } else { 1.0 };
     let scale = (dist / 120.0).clamp(0.35, 1.0);
     let bend = sign * (0.035 + rand01() * 0.075) * scale;
-    let total_ms = glide_ms(from, to);
+    let total_ms = glide_ms_adaptive(from, to, short_batch_step);
     let started = Instant::now();
     loop {
+        if is_cancelled() {
+            return Err(CANCELLED.into());
+        }
         // Sample by elapsed time, not step count: coarse OS sleep granularity must not stretch the motion.
         let t = (started.elapsed().as_secs_f64() * 1000.0 / total_ms).min(1.0);
         let (x, y) = glide_at(from, to, bend, t);
@@ -1596,13 +2151,33 @@ fn glide(enigo: &mut Enigo, from: (i32, i32), to: (i32, i32)) -> Result<()> {
     move_pointer(enigo, to.0, to.1, true)?;
     std::thread::sleep(Duration::from_millis(4));
     move_pointer(enigo, to.0, to.1, false)?;
-    if dist > 40.0 {
+    if dist > 40.0 && !short_batch_step {
         std::thread::sleep(Duration::from_millis(10));
     }
     Ok(())
 }
 
 fn send_keys(enigo: &mut Enigo, raw: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        // Brief grace wait so a freshly released physical modifier does not corrupt shortcuts.
+        for attempt in 0..8 {
+            let held = [0x11, 0x10, 0x12, 0x5B, 0x5C]
+                .iter()
+                .any(|key| unsafe { GetAsyncKeyState(*key) } < 0);
+            if !held {
+                break;
+            }
+            if is_cancelled() {
+                return Err(CANCELLED.into());
+            }
+            if attempt == 7 {
+                return Err("Ctrl/Shift/Alt/Win仍被按下，请松开后再发送按键".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     let ks = keys(raw)?;
     let pressed = ks.iter().try_for_each(|k| enigo.key(*k, Direction::Press).map_err(err));
     let mut release_error = None;
@@ -1619,16 +2194,32 @@ fn send_keys(enigo: &mut Enigo, raw: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn wait_for_focus_ready(max_wait: Duration) {
+fn wait_for_focus_ready(max_wait: Duration, expected_hwnd: Option<u32>) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
     };
     let deadline = Instant::now() + max_wait;
     loop {
-        let thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut()) };
+        if is_cancelled() {
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_matches = expected_hwnd.is_none_or(|exp| {
+            let fg_u32 = fg as usize as u32;
+            fg_u32 == exp || {
+                let mut pid = 0u32;
+                let mut exp_pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(fg, &mut pid);
+                    GetWindowThreadProcessId(exp as usize as _, &mut exp_pid);
+                }
+                pid != 0 && pid == exp_pid
+            }
+        });
+        let thread = unsafe { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
         let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-        if thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) } != 0 && !info.hwndFocus.is_null() {
+        if fg_matches && thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) } != 0 && !info.hwndFocus.is_null() {
             return;
         }
         if Instant::now() >= deadline {
@@ -1638,7 +2229,14 @@ fn wait_for_focus_ready(max_wait: Duration) {
     }
 }
 
-fn input(enigo: &mut Enigo, shot: &Shot, a: &Action, snap: &Snapshot, #[cfg(windows)] batch: &mut text_input::BatchClipboard) -> Result<()> {
+fn input(
+    enigo: &mut Enigo,
+    shot: &Shot,
+    a: &Action,
+    snap: &mut Snapshot,
+    short_glide: bool,
+    #[cfg(windows)] batch: &mut text_input::BatchClipboard,
+) -> Result<()> {
     let mut expected_foreground = snap.foreground;
     let _activity = crate::taskbar_status::activity(action_activity(a));
     let button = match a.button.as_deref() {
@@ -1650,11 +2248,13 @@ fn input(enigo: &mut Enigo, shot: &Shot, a: &Action, snap: &Snapshot, #[cfg(wind
         a.action.as_str(),
         "click" | "double_click" | "move" | "drag" | "scroll"
     ) || (matches!(a.action.as_str(), "type" | "dismiss") && a.x.is_some() && a.y.is_some());
+    let mut pointer_target_screen: Option<(i32, i32)> = None;
     if has_pointer {
         let (x, y) = a.exact_screen.map(Ok).unwrap_or_else(|| point(shot, a.x, a.y))?;
+        pointer_target_screen = Some((x, y));
         // 指针默认沿拟人轨迹可见地移过去（用户能看清剑来在做什么）；glide:false 才瞬移。滚动始终瞬移定位。
         if a.glide.unwrap_or(a.action != "scroll") {
-            glide(enigo, enigo.location().map_err(err)?, (x, y))?;
+            glide(enigo, enigo.location().map_err(err)?, (x, y), short_glide)?;
         } else {
             move_pointer(enigo, x, y, false)?;
         }
@@ -1673,27 +2273,35 @@ fn input(enigo: &mut Enigo, shot: &Shot, a: &Action, snap: &Snapshot, #[cfg(wind
         "click" => click_button(enigo,button)?,
         "double_click" => {
             click_button(enigo,button)?;
-            std::thread::sleep(Duration::from_millis(70));
+            sleep_cancellable(Duration::from_millis(70))?;
             check_target(snap, shot, a)?;
             click_button(enigo,button)?;
         }
         "drag" => {
             let (x, y) = a.exact_screen.map(Ok).unwrap_or_else(|| point(shot, a.x, a.y))?;
-            let (tx, ty) = point(shot, a.to_x, a.to_y)?;
+            let (tx, ty) = a.exact_to_screen.map(Ok).unwrap_or_else(|| point(shot, a.to_x, a.to_y))?;
             if let Err(error)=enigo.button(button,Direction::Press) {
                 let _=enigo.button(button,Direction::Release);return Err(err(error));
             }
-            let moved = if a.glide == Some(true) { glide(enigo, (x, y), (tx, ty)) } else { (1..=14).try_for_each(|i| {
-                let u = i as f64 / 14.0;
-                let s = u * u * (3.0 - 2.0 * u);
-                move_pointer(enigo,
-                    (x as f64 + (tx - x) as f64 * s).round() as i32,
-                    (y as f64 + (ty - y) as f64 * s).round() as i32,
-                    true,
-                )?;
-                std::thread::sleep(Duration::from_millis(12));
-                Ok::<_, String>(())
-            }) };
+            // Brief press-hold so apps with drag thresholds register the drag start cleanly.
+            let _ = sleep_cancellable(Duration::from_millis(25));
+            let moved = if a.glide.unwrap_or(true) {
+                glide(enigo, (x, y), (tx, ty), false)
+            } else {
+                (1..=14).try_for_each(|i| {
+                    if is_cancelled() { return Err(CANCELLED.into()); }
+                    let u = i as f64 / 14.0;
+                    let s = u * u * (3.0 - 2.0 * u);
+                    move_pointer(enigo,
+                        (x as f64 + (tx - x) as f64 * s).round() as i32,
+                        (y as f64 + (ty - y) as f64 * s).round() as i32,
+                        true,
+                    )?;
+                    std::thread::sleep(Duration::from_millis(12));
+                    Ok::<_, String>(())
+                })
+            };
+            let _ = sleep_cancellable(Duration::from_millis(20));
             let released = enigo.button(button, Direction::Release).map_err(err);
             moved?;
             released?;
@@ -1702,27 +2310,35 @@ fn input(enigo: &mut Enigo, shot: &Shot, a: &Action, snap: &Snapshot, #[cfg(wind
             #[cfg(windows)]
             batch.wait_grace()?;
             if a.x.is_some() && a.y.is_some() {
-                click_button(enigo, Button::Left)?;
-                std::thread::sleep(Duration::from_millis(35));
                 #[cfg(windows)]
-                wait_for_focus_ready(Duration::from_millis(65));
+                let clicked_hwnd = pointer_target_screen
+                    .and_then(|(sx, sy)| privilege::top_window_at_point(sx, sy).map(|(h, _)| h));
+                click_button(enigo, Button::Left)?;
+                sleep_cancellable(Duration::from_millis(35))?;
+                #[cfg(windows)]
+                wait_for_focus_ready(Duration::from_millis(75), clicked_hwnd);
                 expected_foreground = foreground()?;
+                // Sync updated foreground back into `snap` so a follow-up `press` (e.g. Enter/Tab)
+                // in the same batch does not falsely abort after an explicit targeted `type(x,y)`.
+                snap.foreground = expected_foreground;
             }
             if a.clear == Some(true) {
                 let select_all = if cfg!(target_os = "macos") { "Meta+A" } else { "Ctrl+A" };
                 send_keys(enigo, select_all)?;
-                std::thread::sleep(Duration::from_millis(18));
+                sleep_cancellable(Duration::from_millis(18))?;
                 send_keys(enigo, "Backspace")?;
-                std::thread::sleep(Duration::from_millis(18));
+                sleep_cancellable(Duration::from_millis(18))?;
             }
             #[cfg(windows)]
             batch.paste(enigo, a.text.as_deref().unwrap(), expected_foreground)?;
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            background::mac_paste_text(enigo, a.text.as_deref().unwrap())?;
+            #[cfg(not(any(windows, target_os = "macos")))]
             enigo.text(a.text.as_deref().unwrap()).map_err(err)?;
             if a.submit == Some(true) {
                 #[cfg(windows)]
                 batch.wait_grace()?;
-                std::thread::sleep(Duration::from_millis(25));
+                sleep_cancellable(Duration::from_millis(25))?;
                 send_keys(enigo, "Enter")?;
             }
         }
@@ -1740,13 +2356,14 @@ fn input(enigo: &mut Enigo, shot: &Shot, a: &Action, snap: &Snapshot, #[cfg(wind
             // One event of N*WHEEL_DELTA scrolls a single step in WeChat/Qt/DuiLib-style apps that count
             // messages, not magnitude; one notch per event moves N steps everywhere.
             for i in 0..delta.unsigned_abs() {
+                if is_cancelled() { return Err(CANCELLED.into()); }
                 if i > 0 {
                     std::thread::sleep(Duration::from_millis(8));
                 }
                 enigo.scroll(delta.signum(), axis).map_err(err)?;
             }
         }
-        "wait" => std::thread::sleep(Duration::from_millis(a.ms.unwrap_or(250))),
+        "wait" => sleep_cancellable(Duration::from_millis(a.ms.unwrap_or(250)))?,
         "move" => (),
         _ => unreachable!(),
     }
@@ -1780,7 +2397,7 @@ fn screen_precheck(request: &Request, actions: &[Action]) -> Result<()> {
 }
 
 /// 屏幕坐标的单步执行：与 input() 的指针分支同一套真实输入与落点读回校验，只是没有图片基准。
-fn screen_input(enigo: &mut Enigo, a: &Action) -> Result<()> {
+fn screen_input(enigo: &mut Enigo, a: &Action, short_glide: bool) -> Result<()> {
     let _activity = crate::taskbar_status::activity(action_activity(a));
     let button = match a.button.as_deref() {
         Some("right") => Button::Right,
@@ -1795,9 +2412,13 @@ fn screen_input(enigo: &mut Enigo, a: &Action) -> Result<()> {
     if pointer {
         let (x, y) = resolve_point(None, Space::Screen, a.x, a.y)?;
         at = (x, y);
+        #[cfg(windows)]
+        if guarded_pointer(a) {
+            privilege::check_point_target(x, y, None)?;
+        }
         // 指针默认沿轨迹可见地移过去；glide:false 才瞬移。滚动始终瞬移定位。
         if a.glide.unwrap_or(a.action != "scroll") {
-            glide(enigo, enigo.location().map_err(err)?, (x, y))?;
+            glide(enigo, enigo.location().map_err(err)?, (x, y), short_glide)?;
         } else {
             move_pointer(enigo, x, y, false)?;
         }
@@ -1814,7 +2435,7 @@ fn screen_input(enigo: &mut Enigo, a: &Action) -> Result<()> {
         "click" => click_button(enigo, button)?,
         "double_click" => {
             click_button(enigo, button)?;
-            std::thread::sleep(Duration::from_millis(70));
+            sleep_cancellable(Duration::from_millis(70))?;
             click_button(enigo, button)?;
         }
         "drag" => {
@@ -1824,10 +2445,12 @@ fn screen_input(enigo: &mut Enigo, a: &Action) -> Result<()> {
                 let _ = enigo.button(button, Direction::Release);
                 return Err(err(error));
             }
-            let moved = if a.glide == Some(true) {
-                glide(enigo, (x, y), (tx, ty))
+            let _ = sleep_cancellable(Duration::from_millis(25));
+            let moved = if a.glide.unwrap_or(true) {
+                glide(enigo, (x, y), (tx, ty), false)
             } else {
                 (1..=14).try_for_each(|i| {
+                    if is_cancelled() { return Err(CANCELLED.into()); }
                     let u = i as f64 / 14.0;
                     let s = u * u * (3.0 - 2.0 * u);
                     move_pointer(
@@ -1840,6 +2463,7 @@ fn screen_input(enigo: &mut Enigo, a: &Action) -> Result<()> {
                     Ok::<_, String>(())
                 })
             };
+            let _ = sleep_cancellable(Duration::from_millis(20));
             let released = enigo.button(button, Direction::Release).map_err(err);
             moved?;
             released?;
@@ -1848,13 +2472,14 @@ fn screen_input(enigo: &mut Enigo, a: &Action) -> Result<()> {
             let axis = if a.axis.as_deref() == Some("horizontal") { Axis::Horizontal } else { Axis::Vertical };
             let delta = a.delta.unwrap_or(0);
             for i in 0..delta.unsigned_abs() {
+                if is_cancelled() { return Err(CANCELLED.into()); }
                 if i > 0 {
                     std::thread::sleep(Duration::from_millis(8));
                 }
                 enigo.scroll(delta.signum(), axis).map_err(err)?;
             }
         }
-        "wait" => std::thread::sleep(Duration::from_millis(a.ms.unwrap_or(250))),
+        "wait" => sleep_cancellable(Duration::from_millis(a.ms.unwrap_or(250)))?,
         _ => (),
     }
     Ok(())
@@ -1894,6 +2519,10 @@ fn act_on_screen(request: &Request, actions: &[Action]) -> Result<Value> {
     #[cfg(windows)]
     let batch_started = crate::threads::now_ms();
     for (index, a) in actions.iter().enumerate() {
+        if is_cancelled() {
+            failure = Some(CANCELLED.to_string());
+            break;
+        }
         #[cfg(windows)]
         if crate::agent_glow::escaped_since(batch_started) {
             failure = Some(ESCAPED.to_string());
@@ -1917,12 +2546,16 @@ fn act_on_screen(request: &Request, actions: &[Action]) -> Result<Value> {
             }
         }
         attempted |= a.action != "wait";
-        if let Err(e) = screen_input(&mut enigo, a) {
+        let short_glide = actions.len() > 1 && index > 0;
+        if let Err(e) = screen_input(&mut enigo, a, short_glide) {
             failure = Some(e);
             break;
         }
         completed += 1;
-        std::thread::sleep(action_delay(actions, index));
+        if let Err(e) = sleep_cancellable(action_delay(actions, index)) {
+            failure = Some(e);
+            break;
+        }
     }
     let mut result = json!({
         "status": if failure.is_some() { if attempted { "needs_review" } else { "not_executed" } } else { "executed" },
@@ -1989,10 +2622,18 @@ fn elements(request: &Request, state: &Option<Snapshot>, owner: &str, background
 #[cfg(windows)]
 fn controls(window: u32, image: Option<(&str, &Shot)>, request: &Request) -> Result<Value> {
     let report = uia::collect(window, request.depth.unwrap_or(3) as usize, request.max_items.unwrap_or(40), request.filter.as_deref())?;
+    let occluders = foreign_occluders_above(window);
+    let in_foreign = |px: i32, py: i32| {
+        occluders.iter().any(|&(l, t, r, b)| px >= l && px < r && py >= t && py < b)
+    };
     let clamp = |v: f64, limit: u32| v.round().clamp(0.0, limit as f64) as i64;
     let mut items = Vec::new();
     for item in report.items {
         let (x, y, width, height) = item.rect;
+        let (scx, scy) = (x.saturating_add(width / 2), y.saturating_add(height / 2));
+        if in_foreign(scx, scy) {
+            continue;
+        }
         let rect = match image {
             Some((_, shot)) => {
                 // 只报告这张图里真的看得见的范围：屏幕外和被遮挡的控件不能按它点击。
@@ -2071,9 +2712,64 @@ fn controls(window: u32, image: Option<(&str, &Shot)>, request: &Request) -> Res
     Ok(result)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn elements(request: &Request, state: &Option<Snapshot>, owner: &str, background: bool) -> Result<Value> {
+    if background {
+        return Err("控件观察（AXUIElement）仅支持普通桌面；后台模式仍按截图定位".into());
+    }
+    let snap = state.as_ref().filter(|snap| snap.owner == owner && !snap.background
+        && snap.taken.elapsed() <= Duration::from_secs(180));
+    let image = match snap {
+        Some(s) => Some((s.id.as_str(), action_shot(&s.shots, request.image_id.as_deref())?)),
+        None => None,
+    };
+    let (wid, pid, app, title) = if let Some(id) = request.window_id {
+        let w = window(id)?;
+        (id, w.pid().map_err(err)?, w.app_name().ok(), w.title().ok())
+    } else if let Some((id, pid)) = snap.and_then(|s| s.foreground).or_else(|| real_foreground().ok().flatten()) {
+        let (app, title) = window_label(id).unzip();
+        (id, pid, app, title)
+    } else {
+        return Err("未找到可观察的目标窗口".into());
+    };
+    let ax_items = background::mac_collect_ax(
+        pid,
+        request.depth.unwrap_or(5) as usize,
+        request.max_items.unwrap_or(40),
+        request.filter.as_deref(),
+    )?;
+    let mut items = Vec::new();
+    for item in ax_items {
+        let (x, y, w, h) = item.rect;
+        let (ix, iy, iw, ih) = match image {
+            Some((_, shot)) => {
+                let Some(r) = map_screen_rect_to_shot(shot, item.rect) else { continue; };
+                (r[0] as i64, r[1] as i64, r[2] as i64, r[3] as i64)
+            }
+            None => (x as i64, y as i64, w as i64, h as i64),
+        };
+        let mut row = json!({
+            "role": item.role, "name": item.name,
+            "x": ix, "y": iy, "width": iw, "height": ih,
+            "center": { "x": ix + iw / 2, "y": iy + ih / 2 },
+            "screen": { "x": x, "y": y, "width": w, "height": h }, "depth": item.depth,
+        });
+        if item.disabled { row["disabled"] = json!(true); }
+        if item.editable { row["editable"] = json!(true); }
+        if let Some(val) = item.value { row["value"] = json!(val); }
+        items.push(row);
+    }
+    Ok(json!({
+        "windowId": wid, "app": app, "title": title, "items": items,
+        "snapshotId": image.map(|(sid, _)| sid),
+        "imageId": image.map(|(_, s)| s.image_id.as_str()),
+        "coordinateSpace": if image.is_some() { "image-pixels" } else { "screen-pixels" },
+    }))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn elements(_: &Request, _: &Option<Snapshot>, _: &str, _: bool) -> Result<Value> {
-    Err("控件观察（UIAutomation）目前仅支持 Windows；其它平台仍按截图定位".into())
+    Err("控件观察目前支持 Windows (UIAutomation) 与 macOS (AXUIElement)；其它平台仍按截图定位".into())
 }
 
 /// 控件观察的目标窗口：给了图片像素点就取该点最上层窗口；否则用截图时记录的前台窗口
@@ -2166,20 +2862,21 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
         if let Some(map) = args.as_object_mut() {
             map.retain(|key, _| matches!(key.as_str(), "operation" | "windowId" | "maxEdge" | "background" | "notes")
                 || if operation == "windows" { matches!(key.as_str(), "query" | "observe") }
-                else { matches!(key.as_str(), "monitorId" | "region" | "regionSpace" | "snapshotId" | "imageId" | "controls" | "filter" | "maxItems" | "zoomId") });
+                else { matches!(key.as_str(), "monitorId" | "region" | "regionSpace" | "snapshotId" | "imageId" | "controls" | "filter" | "maxItems" | "zoomId" | "crop") });
         }
     }
     let is_act = args["operation"] == "act";
     let mut request: Request = match serde_json::from_value(args) {
         Ok(request) => request,
         Err(e) if is_act => return Ok(json!({"status":"not_executed","completedActions":0,
-            "error":format!("参数无效：{e}；本批次尚未执行。动作项只接受 action/id/x/y/toX/toY/button/text/clear/submit/key/delta/axis/ms/glide，action 取 click/double_click/move/drag/scroll/type/press/dismiss/wait")})),
+            "error":format!("参数无效：{e}；本批次尚未执行。动作项只接受 action/id/toId/x/y/toX/toY/button/text/clear/submit/key/delta/axis/ms/glide，action 取 click/double_click/move/drag/scroll/type/press/dismiss/wait")})),
         Err(e) => return Err(err(e)),
     };
     let max_edge = request.max_edge.unwrap_or(1600);
     if request.region.is_some() && request.operation != "screenshot" {return Err("region仅用于screenshot".into());}
     if request.zoom_id.is_some() && request.operation != "screenshot" {return Err("zoomId仅用于screenshot".into());}
     if request.controls.is_some() && request.operation != "screenshot" {return Err("controls仅用于screenshot".into());}
+    if request.crop.is_some() && request.operation != "screenshot" {return Err("crop仅用于screenshot".into());}
     if request.region_space.as_deref().is_some_and(|s|!matches!(s,"source"|"image")) {return Err("regionSpace必须是source或image".into());}
     if request.region_space.as_deref()==Some("image") && request.region.is_none() {return Err("regionSpace=image需要region及最新snapshotId/imageId".into());}
     if request.monitor_id.is_some() && request.operation != "screenshot" {
@@ -2231,8 +2928,8 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
         if request.x.is_some_and(|v| v < 0) || request.y.is_some_and(|v| v < 0) {
             return Err("elements 的 x/y 是图片像素，不能为负".into());
         }
-        if !(1..=6).contains(&request.depth.unwrap_or(3)) {
-            return Err("depth 允许 1–6，默认 3".into());
+        if !(1..=12).contains(&request.depth.unwrap_or(3)) {
+            return Err("depth 允许 1–12，默认 3".into());
         }
     }
     if request.coordinate_space.is_some() && request.operation != "act" {
@@ -2300,22 +2997,71 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
         }
         "activate" => {
             let id = request.window_id.ok_or("activate需要windows返回的windowId（不是pid）")?;
-            let target = window(id)?;
             let _lease = lease_input("jianlai")?;
             #[cfg(windows)]
             {
+                privilege::check_window_writable(id)?;
+                let target_pid = privilege::window_info(id)
+                    .map(|info| info.pid)
+                    .ok_or_else(|| "程序窗口已关闭，请重新 windows".to_string())?;
                 if let Some(snap) = state.as_mut() { snap.invalidated = Some("窗口已激活".into()); }
-                bring_to_front(id);
-                std::thread::sleep(Duration::from_millis(150));
-                if foreground()? != Some((id, target.pid().map_err(err)?)) {
+                bring_to_front(id)?;
+                // Poll foreground every 15ms (up to 360ms) instead of sleeping a fixed 150ms.
+                // Also accept a same-PID owned modal dialog popped over the target window.
+                let poll_deadline = Instant::now() + Duration::from_millis(360);
+                let mut activated_fg = None;
+                loop {
+                    if let Some((fg_hwnd, fg_pid)) = foreground()? {
+                        if privilege::is_same_window_or_owned_modal(id, target_pid, fg_hwnd, fg_pid) {
+                            activated_fg = Some((fg_hwnd, fg_pid));
+                            break;
+                        }
+                    }
+                    if Instant::now() >= poll_deadline {
+                        break;
+                    }
+                    sleep_cancellable(Duration::from_millis(15))?;
+                }
+                if activated_fg.is_none() {
                     return Err("系统未允许激活该窗口；请观察当前桌面，不要重复激活或发送按键".into());
                 }
-                let mut result = capture(&owner, Some(id), None, None, max_edge, CaptureOpts { settle: true, ..CaptureOpts::default() }, &mut state)?;
+                let mut result = capture(
+                    &owner,
+                    Some(id),
+                    None,
+                    None,
+                    max_edge,
+                    CaptureOpts { settle: true, allow_fg_change: true, ..CaptureOpts::default() },
+                    &mut state,
+                )?;
                 result["activated"] = json!(true);
                 Ok(result)
             }
-            #[cfg(not(windows))]
-            { let _ = target; Err("activate当前仅支持Windows，请通过桌面可见入口切窗".into()) }
+            #[cfg(target_os = "macos")]
+            {
+                let target = window(id)?;
+                let pid = target.pid().map_err(err)?;
+                let title = target.title().unwrap_or_default();
+                if let Some(snap) = state.as_mut() { snap.invalidated = Some("窗口已激活".into()); }
+                background::mac_activate_window(pid, &title)?;
+                sleep_cancellable(Duration::from_millis(80))?;
+                let mut result = capture(
+                    &owner,
+                    Some(id),
+                    None,
+                    None,
+                    max_edge,
+                    CaptureOpts { settle: true, allow_fg_change: true, ..CaptureOpts::default() },
+                    &mut state,
+                )?;
+                result["activated"] = json!(true);
+                Ok(result)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = id;
+                Err("activate当前支持Windows与macOS，请通过桌面可见入口切窗".into())
+            }
         }
         "screenshot" => {
             if request.window_id.is_some() && request.monitor_id.is_some() {
@@ -2361,6 +3107,8 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 filter: request.filter.as_deref(),
                 max_items: request.max_items,
                 settle: false,
+                allow_fg_change: false,
+                crop_to_window: request.crop == Some(true),
             };
             let mut result = capture(&owner, wid, mid, region, max_edge, opts, &mut state)?;
             result["notes"] = json!(request.notes);
@@ -2400,7 +3148,9 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 }
                 let window_id = request.window_id.or_else(|| snap.and_then(|s| s.window));
                 let max_edge = request.max_edge.or_else(|| snap.map(|s| s.max_edge)).unwrap_or(1600);
-                for a in actions { std::thread::sleep(Duration::from_millis(a.ms.unwrap_or(250))); }
+                for a in actions {
+                    sleep_cancellable(Duration::from_millis(a.ms.unwrap_or(250)))?;
+                }
                 let mut result = json!({"status":"executed","completedActions":actions.len(),"inputAttempted":false});
                 if request.feedback.as_deref() != Some("none") {
                     let desktop = request.feedback.as_deref() == Some("desktop");
@@ -2509,6 +3259,14 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
             let foreground_before = if direct { real_foreground().ok().flatten() } else { None };
             // Consume before the first OS event; all later failures are explicitly non-retryable.
             let mut snap = state.take().unwrap();
+            let pre_fg = snap.foreground;
+            let pre_seen = snap
+                .delivered
+                .iter()
+                .find(|d| d.stream == shot.image_id)
+                .map(|d| Arc::clone(&d.seen));
+            let will_settle_feedback = request.feedback.as_deref() != Some("none")
+                && should_settle_after(&actions, actions.len());
             let mut completed = 0;
             let mut failure = None;
             #[cfg(windows)]
@@ -2519,7 +3277,12 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
             let mut batch = text_input::BatchClipboard::new();
             let mut copied_before_paste = None;
             let mut frames = Vec::new();
+            let mut scroll_scratch: Option<Snapshot> = None;
             for (index, a) in actions.iter().enumerate() {
+                if is_cancelled() {
+                    failure = Some(CANCELLED.to_string());
+                    break;
+                }
                 // 光效亮着时用户亲手按了 Esc：立即停下，剩余动作不再执行。
                 #[cfg(windows)]
                 if !bg && crate::agent_glow::escaped_since(batch_started) {
@@ -2549,8 +3312,9 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                     if let Some(copied) = crate::clipboard::copied_since(clipboard) { copied_before_paste = Some(copied); }
                 }
                 attempted |= a.action != "wait";
+                let short_glide = actions.len() > 1 && index > 0;
                 let sent = match enigo.as_mut() {
-                    Some(enigo) => input(enigo, &shot, a, &snap, #[cfg(windows)] &mut batch),
+                    Some(enigo) => input(enigo, &shot, a, &mut snap, short_glide, #[cfg(windows)] &mut batch),
                     None => post_background(&shot, a),
                 };
                 // Our temporary paste/restore is not a copy made by the target application.
@@ -2560,11 +3324,29 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                     break;
                 }
                 completed += 1;
-                std::thread::sleep(action_delay(&actions, index));
-                // Keep reading frames between inputs, but never duplicate the final scroll + wait feedback.
+                let delay = action_delay_for_batch(&actions, index, will_settle_feedback);
+                if let Err(e) = sleep_cancellable(delay) {
+                    failure = Some(e);
+                    break;
+                }
+                // Keep reading frames between inputs, skipping UIA on intermediate scroll frames and reusing delivered cache.
                 if let Some(scroll_index) = scroll_frame_index(&actions, index, request.feedback.as_deref()) {
-                    let (mut frame, mut scratch) = (json!({}), None);
-                    observe(&owner, feedback_window, monitor_id, request.feedback.as_deref() == Some("desktop"), max_edge, &mut scratch, &mut frame);
+                    let mut frame = json!({});
+                    observe_with_opts(
+                        &owner,
+                        feedback_window,
+                        monitor_id,
+                        request.feedback.as_deref() == Some("desktop"),
+                        max_edge,
+                        CaptureOpts {
+                            controls: false,
+                            settle: false,
+                            allow_fg_change: true,
+                            ..CaptureOpts::default()
+                        },
+                        &mut scroll_scratch,
+                        &mut frame,
+                    );
                     for mut image in frame["images"].as_array().cloned().unwrap_or_default() {
                         image["frame"] = json!(scroll_index);
                         frames.push(image);
@@ -2615,6 +3397,37 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                     &mut result,
                 );
             }
+            // Structured post-action delta (screen diff region + window change + focused control value).
+            let after_fg = state.as_ref().and_then(|s| s.foreground).or_else(|| foreground().ok().flatten());
+            let after_seen = state
+                .as_ref()
+                .and_then(|s| s.delivered.iter().find(|d| d.stream == shot.image_id))
+                .map(|d| Arc::clone(&d.seen));
+            #[cfg(windows)]
+            let focus_json = if !bg && completed > 0 {
+                uia::focused_element().map(|f| {
+                    let mut obj = json!({
+                        "role": f.role,
+                        "name": f.name,
+                        "editable": f.editable,
+                    });
+                    if let Some(val) = f.value {
+                        obj["value"] = json!(val);
+                    }
+                    obj
+                })
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let focus_json: Option<Value> = None;
+            result["delta"] = compute_post_action_delta(
+                pre_fg,
+                after_fg,
+                pre_seen.as_deref(),
+                after_seen.as_deref(),
+                focus_json,
+            );
             if direct {
                 // 输入节拍和反馈截图后再读真实前台，检测应用收到点击后是否自行激活。
                 if let Some(changed) = background::foreground_notice(foreground_before, real_foreground().ok().flatten()) {
@@ -2633,6 +3446,56 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
         _ => Err("未知剑来操作；可用：windows/screenshot/act/activate/recall/run/experience_search/experience_save/experience_feedback，切窗用activate+windowId".into()),
     }
 }
+fn compute_post_action_delta(
+    pre_fg: Option<(u32, u32)>,
+    after_fg: Option<(u32, u32)>,
+    pre_seen: Option<&xcap::image::RgbaImage>,
+    after_seen: Option<&xcap::image::RgbaImage>,
+    focus: Option<Value>,
+) -> Value {
+    let window_changed = pre_fg != after_fg;
+    let mut changed_count = 0usize;
+    let mut changed_region: Option<[u32; 4]> = None;
+    let mut pixels_changed = false;
+    if let (Some(before), Some(after)) = (pre_seen, after_seen) {
+        if let Some(tiles) = changed_tiles(before, after, None) {
+            let (w, h) = after.dimensions();
+            let cols = w.div_ceil(32) as usize;
+            let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+            for (idx, changed) in tiles.iter().enumerate() {
+                if *changed {
+                    changed_count += 1;
+                    let col = (idx % cols) as u32;
+                    let row = (idx / cols) as u32;
+                    x0 = x0.min(col * 32);
+                    y0 = y0.min(row * 32);
+                    x1 = x1.max(((col + 1) * 32).min(w));
+                    y1 = y1.max(((row + 1) * 32).min(h));
+                }
+            }
+            if changed_count > 0 && x1 > x0 && y1 > y0 {
+                pixels_changed = true;
+                changed_region = Some([x0, y0, x1 - x0, y1 - y0]);
+            }
+        } else {
+            // Dimensions changed between frames -> treat as visual change.
+            pixels_changed = true;
+        }
+    }
+    let mut delta = json!({
+        "changed": pixels_changed || window_changed,
+        "changedTiles": changed_count,
+        "windowChanged": window_changed,
+    });
+    if let Some(region) = changed_region {
+        delta["changedRegion"] = json!(region);
+    }
+    if let Some(f) = focus {
+        delta["focus"] = f;
+    }
+    delta
+}
+
 fn should_settle_after(actions: &[Action], completed: usize) -> bool {
     actions.iter().take(completed).any(|a| {
         matches!(a.action.as_str(), "click" | "double_click" | "press" | "dismiss" | "type")
@@ -2645,7 +3508,28 @@ fn observe(owner: &str, previous_window: Option<u32>, monitor_id: Option<u32>, d
 }
 
 fn observe_with_settle(owner: &str, previous_window: Option<u32>, monitor_id: Option<u32>, desktop: bool, max_edge: u32, settle: bool, state: &mut Option<Snapshot>, result: &mut Value) {
-    let opts = CaptureOpts { settle, ..CaptureOpts::default() };
+    observe_with_opts(
+        owner,
+        previous_window,
+        monitor_id,
+        desktop,
+        max_edge,
+        CaptureOpts { settle, allow_fg_change: true, ..CaptureOpts::default() },
+        state,
+        result,
+    );
+}
+
+fn observe_with_opts(
+    owner: &str,
+    previous_window: Option<u32>,
+    monitor_id: Option<u32>,
+    desktop: bool,
+    max_edge: u32,
+    opts: CaptureOpts<'_>,
+    state: &mut Option<Snapshot>,
+    result: &mut Value,
+) {
     if background::active() {
         // 后台没有「前台」可跟随：始终重拍同一目标（macOS 的同一窗口 / Linux 座席桌面），不回退到用户的桌面。
         match capture(owner, previous_window, None, None, max_edge, opts, state) {
@@ -2667,6 +3551,21 @@ fn has_target(args: &Value) -> bool {
 }
 
 pub(crate) async fn execute(root: &Path, args: &Value, owner: &str) -> Result<Value> {
+    execute_cancellable(root, args, owner, None).await
+}
+
+/// Cancellation-aware desktop automation entrypoint for Wave 2 orchestration (Lyra / MCP).
+/// Keeps `execute()` 100% backward compatible while propagating cancellation into waits,
+/// glide motion, batch action loops, settle sampling, and clipboard waits.
+pub(crate) async fn execute_cancellable(
+    root: &Path,
+    args: &Value,
+    owner: &str,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Result<Value> {
+    if cancelled.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(CANCELLED.into());
+    }
     let args = tolerate_slips(args);
     // 观察只给已点亮的光效续期；真正点亮在拿到输入闸门时（act/activate）。
     // 后台模式不碰用户的指针与前台，经验读写不操作桌面，都不续期。
@@ -2680,9 +3579,9 @@ pub(crate) async fn execute(root: &Path, args: &Value, owner: &str) -> Result<Va
         let input = matches!(args["operation"].as_str(), Some("act" | "run" | "activate"));
         crate::employee::claim_desktop(owner, input).await?;
         // 记下是谁在用桌面：用户按 Esc 时停的就是它。
-        *DESKTOP_OWNER.lock().unwrap() = Some(owner.to_string());
+        *lock_mutex(&DESKTOP_OWNER) = Some(owner.to_string());
     }
-    execute_inner(root, &args, owner).await
+    execute_inner(root, &args, owner, cancelled).await
 }
 
 /// look/vision are unused but still tolerated, and a lone `action` (chrome's shape, often reused by
@@ -2757,7 +3656,7 @@ fn app_rules(app: &str, title: &str) -> Option<Value> {
         "notice":"针对本应用书写的操作规则（每轮对话仅首次附带）：优先按规则走，每步仍按当前观察定位；规则是操作参考，不扩大用户授权。"}))
 }
 
-async fn execute_inner(root: &Path, args: &Value, owner: &str) -> Result<Value> {
+async fn execute_inner(root: &Path, args: &Value, owner: &str, cancelled: Option<Arc<AtomicBool>>) -> Result<Value> {
     let owner = crate::browser::tool_owner(root, owner)?;
     if matches!(args["operation"].as_str(), Some("act" | "run")) && has_target(args) {
         return Err("target 定位暂不支持，请使用 x/y".into());
@@ -2768,10 +3667,14 @@ async fn execute_inner(root: &Path, args: &Value, owner: &str) -> Result<Value> 
         let act = json!({"operation":"act","snapshotId":args["snapshotId"],"imageId":args["imageId"],
             "actions":actions,"feedback":args.get("feedback").cloned().unwrap_or(json!("screenshot")),
             "background":args["background"]});
-        return tokio::task::spawn_blocking(move || run(owner, act)).await.map_err(err)?;
+        return tokio::task::spawn_blocking(move || {
+            let _cancel = CancelScope::enter(cancelled);
+            run(owner, act)
+        }).await.map_err(err)?;
     }
     let args = args.clone();
     tokio::task::spawn_blocking(move || {
+        let _cancel = CancelScope::enter(cancelled);
         if crate::tool_experience::is_operation(&args) {
             // 剑谱整理：用户演示录制代替「本会话180秒内截图」做来源校验。
             if let Some(id) = args["experience"]["recordingId"].as_str().filter(|s| !s.is_empty()) {
@@ -3015,10 +3918,10 @@ mod tests {
                 let before = calls;
                 let (frame, report, overlay) = sample_image(|| {
                     calls += 1;
-                    Ok(if calls % 2 == 1 { old.clone() } else { moving.clone() })
+                    Ok(Arc::new(if calls % 2 == 1 { old.clone() } else { moving.clone() }))
                 }, None).unwrap();
                 assert_eq!(calls, before + 1);
-                assert_eq!(&frame, expected);
+                assert_eq!(frame.as_ref(), expected);
                 assert_eq!(report["samples"], 1);
                 assert_eq!(report["status"], "not_checked");
                 assert!(report.get("ignoredMotion").is_none());
@@ -3026,8 +3929,8 @@ mod tests {
             }
         }
         // Delayed content is not polled implicitly; return the current frame without claiming readiness.
-        let (frame, _, _) = sample_image(|| Ok(old), None).unwrap();
-        assert_ne!(frame, new);
+        let (frame, _, _) = sample_image(|| Ok(Arc::new(old)), None).unwrap();
+        assert_ne!(frame.as_ref(), &new);
         assert!(matches!(sample_image(|| Err("capture failed".into()), None), Err(e) if e == "capture failed"));
         let result = run("validation".into(), json!({"operation":"act", "snapshotId":"old", "unexpected":true, "notes":"unverified notes"})).unwrap();
         assert_eq!(result["operation"], "act");
@@ -3259,7 +4162,80 @@ mod tests {
         }
         assert_eq!(keys("Ctrl+Shift+S").unwrap(), vec![Key::Control, Key::Shift, Key::Other(0x53)]);
         assert_eq!(keys("Win+1").unwrap(), vec![Key::Meta, Key::Other(0x31)]);
+        // Windows OEM punctuation shortcuts + literal `+` combos must map to physical VK codes, not Key::Unicode.
+        assert_eq!(keys("Ctrl+-").unwrap(), vec![Key::Control, Key::Other(0xBD)]);
+        assert_eq!(keys("Ctrl+=").unwrap(), vec![Key::Control, Key::Other(0xBB)]);
+        assert_eq!(keys("Ctrl++").unwrap(), vec![Key::Control, Key::Other(0xBB)]);
+        assert_eq!(keys("Ctrl+Shift++").unwrap(), vec![Key::Control, Key::Shift, Key::Other(0xBB)]);
+        assert_eq!(keys("Ctrl+/").unwrap(), vec![Key::Control, Key::Other(0xBF)]);
+        assert_eq!(keys("Ctrl+,").unwrap(), vec![Key::Control, Key::Other(0xBC)]);
+        assert_eq!(keys("Ctrl+.").unwrap(), vec![Key::Control, Key::Other(0xBE)]);
+        assert_eq!(keys("Ctrl+[").unwrap(), vec![Key::Control, Key::Other(0xDB)]);
+        assert_eq!(keys("Ctrl+]").unwrap(), vec![Key::Control, Key::Other(0xDD)]);
+        assert_eq!(keys("Ctrl+;").unwrap(), vec![Key::Control, Key::Other(0xBA)]);
+        assert_eq!(keys("Ctrl+`").unwrap(), vec![Key::Control, Key::Other(0xC0)]);
+        assert_eq!(keys("Insert").unwrap(), vec![Key::Other(0x2D)]);
+        assert_eq!(keys("PrintScreen").unwrap(), vec![Key::Other(0x2C)]);
+    }
 
+    #[test]
+    fn split_key_combo_handles_literal_plus_and_trailing_plus() {
+        assert_eq!(split_key_combo("Ctrl+C"), vec!["Ctrl", "C"]);
+        assert_eq!(split_key_combo("Ctrl++"), vec!["Ctrl", "+"]);
+        assert_eq!(split_key_combo("Ctrl+Shift++"), vec!["Ctrl", "Shift", "+"]);
+        assert_eq!(split_key_combo("+"), vec!["+"]);
+    }
+
+    #[test]
+    fn adaptive_glide_batch_delay_dedup_delta_and_cancellation() {
+        // Adaptive glide: intermediate batch steps stay within 30..=50ms.
+        let short_ms = glide_ms_adaptive((0, 0), (1600, 900), true);
+        assert!((30.0..=50.0).contains(&short_ms), "short_ms={short_ms}");
+        assert!(glide_ms_adaptive((0, 0), (1600, 900), false) > 100.0);
+
+        // Trailing action_delay is deduplicated when post-action settle runs.
+        let batch: Vec<Action> = serde_json::from_value(json!([
+            {"action": "click", "x": 10, "y": 10},
+            {"action": "click", "x": 20, "y": 20}
+        ])).unwrap();
+        assert_eq!(action_delay_for_batch(&batch, 0, true), Duration::from_millis(150));
+        assert_eq!(action_delay_for_batch(&batch, 1, true), Duration::ZERO);
+        assert_eq!(action_delay_for_batch(&batch, 1, false), Duration::from_millis(150));
+
+        // Structured delta computes changed region and windowChanged cleanly.
+        use xcap::image::{Rgba, RgbaImage};
+        let a = RgbaImage::from_pixel(128, 128, Rgba([240, 240, 240, 255]));
+        let mut b = a.clone();
+        b.put_pixel(40, 70, Rgba([10, 10, 10, 255]));
+        let d_same = compute_post_action_delta(Some((1, 10)), Some((1, 10)), Some(&a), Some(&a), None);
+        assert_eq!(d_same["changed"], false);
+        assert_eq!(d_same["changedTiles"], 0);
+        assert!(d_same.get("changedRegion").is_none());
+
+        let d_diff = compute_post_action_delta(
+            Some((1, 10)),
+            Some((2, 20)),
+            Some(&a),
+            Some(&b),
+            Some(json!({"role": "edit", "name": "Search", "value": "hi", "editable": true})),
+        );
+        assert_eq!(d_diff["changed"], true);
+        assert_eq!(d_diff["changedTiles"], 1);
+        assert_eq!(d_diff["windowChanged"], true);
+        assert_eq!(d_diff["changedRegion"], json!([32, 64, 32, 32]));
+        assert_eq!(d_diff["focus"]["value"], "hi");
+
+        // Cancellation propagates immediately to sleep_cancellable and lease_input_cancellable.
+        let flag = Arc::new(AtomicBool::new(true));
+        {
+            let _scope = CancelScope::enter(Some(Arc::clone(&flag)));
+            assert!(is_cancelled());
+            let err = sleep_cancellable(Duration::from_secs(5)).unwrap_err();
+            assert!(err.contains("取消"), "{err}");
+        }
+        assert!(!is_cancelled());
+        let lease_err = lease_input_cancellable("jianlai", Duration::from_secs(1), Some(&flag)).unwrap_err();
+        assert!(lease_err.contains("取消"), "{lease_err}");
     }
     #[test]
     fn glide_ends_exactly_and_stays_bounded() {
@@ -3425,24 +4401,38 @@ mod tests {
             invalidated: None,
             background: false,
             delivered: vec![],
-            controls: vec![ControlTarget {
-                id: 3, image_id: "monitor-1".into(), x: 420, y: 260,
-                screen_x: 504, screen_y: 312,
-                rect: [380, 240, 80, 40],
-            }],
+            controls: vec![
+                ControlTarget {
+                    id: 3, image_id: "monitor-1".into(), x: 420, y: 260,
+                    screen_x: 504, screen_y: 312,
+                    target_pid: Some(1234),
+                    rect: [380, 240, 80, 40],
+                },
+                ControlTarget {
+                    id: 7, image_id: "monitor-1".into(), x: 640, y: 360,
+                    screen_x: 768, screen_y: 432,
+                    target_pid: Some(1234),
+                    rect: [600, 340, 80, 40],
+                },
+            ],
             overlay_outside: Some(("monitor-1".into(), 120, 80)),
             primary_scroll: Some(("monitor-1".into(), 800, 500)),
         };
         let raw: Vec<Action> = serde_json::from_value(json!([
             {"action":"type","id":3,"text":"hello","clear":true,"submit":true},
             {"action":"scroll","delta":6},
-            {"action":"dismiss"}
+            {"action":"dismiss"},
+            {"action":"drag","id":3,"toId":7}
         ])).unwrap();
         let resolved = resolve_actions(&raw, &snap, &shot, false).unwrap();
         assert_eq!((resolved[0].x, resolved[0].y), (Some(420), Some(260)));
         assert_eq!(resolved[0].exact_screen, Some((504, 312)));
+        assert_eq!(resolved[0].target_pid, Some(1234));
         assert_eq!((resolved[1].x, resolved[1].y), (Some(800), Some(500)));
         assert_eq!((resolved[2].x, resolved[2].y), (Some(120), Some(80)));
+        assert_eq!((resolved[3].x, resolved[3].y), (Some(420), Some(260)));
+        assert_eq!((resolved[3].to_x, resolved[3].to_y), (Some(640), Some(360)));
+        assert_eq!(resolved[3].exact_to_screen, Some((768, 432)));
         for a in &resolved { assert!(validate(a, Some(&shot)).is_ok()); }
         // Unknown id fails clearly before input.
         let bad: Vec<Action> = serde_json::from_value(json!([{"action":"click","id":99}])).unwrap();

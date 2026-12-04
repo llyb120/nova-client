@@ -8,14 +8,21 @@ use windows_sys::Win32::{
     Foundation::{GetLastError, GlobalFree, SetLastError, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{CopyEnhMetaFileW, DeleteEnhMetaFile},
     System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
-    UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
+    UI::{
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE,
+        },
+        WindowsAndMessaging::*,
+    },
 };
 
 type Result<T> = std::result::Result<T, String>;
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 const CF_UNICODETEXT: u32 = 13;
 const CF_ENHMETAFILE: u32 = 14;
-const PASTE_ACK: Duration = Duration::from_millis(3000);
+const PASTE_ACK: Duration = Duration::from_millis(2400);
+const TERMINAL_PASTE_ACK: Duration = Duration::from_millis(850);
 // Some targets (企业微信) ack with one read but insert from a later async read; restoring right after
 // the first read left their input empty. The rendered text stays on the clipboard for that read.
 // ponytail: fixed grace; a target reading again even later still gets the restored clipboard.
@@ -86,6 +93,9 @@ impl Open {
     fn new(owner: HWND) -> Result<Self> {
         // The target may still hold the clipboard while reading the pasted text.
         for attempt in 0..50 {
+            if super::is_cancelled() {
+                return Err(super::CANCELLED.into());
+            }
             if unsafe { OpenClipboard(owner) } != 0 { return Ok(Self); }
             if attempt < 49 { pump(); sleep(Duration::from_millis(10)); }
         }
@@ -234,14 +244,107 @@ impl Drop for Swap {
 }
 
 fn modifiers_released() -> Result<()> {
-    if [0x11, 0x10, 0x12, 0x5B, 0x5C].iter().any(|key| unsafe { GetAsyncKeyState(*key) } < 0) {
-        Err("Ctrl/Shift/Alt/Win仍被按下，请松开后再输入".into())
-    } else { Ok(()) }
+    // Brief grace window in case a modifier key was just released right before the tool call.
+    for attempt in 0..12 {
+        let held = [0x11, 0x10, 0x12, 0x5B, 0x5C]
+            .iter()
+            .any(|key| unsafe { GetAsyncKeyState(*key) } < 0);
+        if !held {
+            return Ok(());
+        }
+        if super::is_cancelled() {
+            return Err(super::CANCELLED.into());
+        }
+        if attempt < 11 {
+            sleep(Duration::from_millis(10));
+        }
+    }
+    Err("Ctrl/Shift/Alt/Win仍被按下，请松开后再输入".into())
 }
+
+/// Sends text via `SendInput(KEYEVENTF_UNICODE)` as a last-resort fallback ONLY when clipboard
+/// delayed rendering was never read (`!RENDERED`) on a terminal or paste-blocking password/edit control.
+fn send_unicode_fallback(text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let units: Vec<u16> = normalized.encode_utf16().collect();
+    for chunk in units.chunks(32) {
+        if super::is_cancelled() {
+            return Err(super::CANCELLED.into());
+        }
+        let mut inputs = Vec::with_capacity(chunk.len() * 2);
+        for &code in chunk {
+            let mut down = INPUT { r#type: INPUT_KEYBOARD, ..Default::default() };
+            down.Anonymous.ki = KEYBDINPUT {
+                wVk: 0,
+                wScan: code,
+                dwFlags: KEYEVENTF_UNICODE,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            let mut up = down;
+            up.Anonymous.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            inputs.push(down);
+            inputs.push(up);
+        }
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent as usize != inputs.len() {
+            return Err(os_error("KEYEVENTF_UNICODE 回退输入失败"));
+        }
+        if units.len() > 32 {
+            sleep(Duration::from_millis(4));
+        }
+    }
+    Ok(())
+}
+
+fn is_password_or_native_edit(hwnd_focus: HWND) -> bool {
+    if hwnd_focus.is_null() {
+        return false;
+    }
+    unsafe {
+        let style = GetWindowLongW(hwnd_focus, GWL_STYLE) as u32;
+        const ES_PASSWORD: u32 = 0x0020;
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd_focus, buf.as_mut_ptr(), buf.len() as i32);
+        let class = if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        (class == "edit" || class.contains("richedit") || class.contains("password"))
+            && ((style & ES_PASSWORD) != 0 || class.contains("password"))
+    }
+}
+
+fn send_key_chord(enigo: &mut Enigo, keys: &[Key]) -> Result<()> {
+    let pressed = keys.iter().try_for_each(|key| enigo.key(*key, Direction::Press).map_err(|e| e.to_string()));
+    let mut released = Ok(());
+    for key in keys.iter().rev() {
+        if let Err(error) = enigo.key(*key, Direction::Release) {
+            released = Err(error.to_string());
+        }
+    }
+    pressed?;
+    released
+}
+
 fn focus(expected: Option<(u32, u32)>) -> Result<HWND> {
     if expected.is_none() { return Err("无法确认前台窗口，停止输入".into()); }
     super::regain(expected)?;
-    let thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), null_mut()) };
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    if !fg_hwnd.is_null() {
+        super::privilege::check_window_writable(fg_hwnd as usize as u32)?;
+    }
+    let thread = unsafe { GetWindowThreadProcessId(fg_hwnd, null_mut()) };
     let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
     if thread == 0 || unsafe { GetGUIThreadInfo(thread, &mut info) } == 0 || info.hwndFocus.is_null() {
@@ -252,25 +355,27 @@ fn focus(expected: Option<(u32, u32)>) -> Result<HWND> {
 /// Lets eager clipboard listeners (they read right after every change, here before Ctrl+V) get their
 /// refusal and go quiet, so they cannot take the acknowledgement meant for the target.
 // ponytail: a listener that keeps polling past 500ms could still steal the ack and restore too early.
-fn settle_listeners() {
+fn settle_listeners() -> Result<()> {
     let start = Instant::now();
     loop {
+        if super::is_cancelled() { return Err(super::CANCELLED.into()); }
         pump();
         let last = LAST_REFUSED.with(Cell::get);
         let settled = match last {
             Some(last) => last.max(start).elapsed() >= Duration::from_millis(60),
             None => start.elapsed() >= Duration::from_millis(30),
         };
-        if settled || start.elapsed() >= Duration::from_millis(500) { return; }
+        if settled || start.elapsed() >= Duration::from_millis(500) { return Ok(()); }
         sleep(Duration::from_millis(5));
     }
 }
-fn wait_for_render(timeout: Duration) -> bool {
+fn wait_for_render(timeout: Duration) -> Result<bool> {
     let deadline = Instant::now() + timeout;
     loop {
+        if super::is_cancelled() { return Err(super::CANCELLED.into()); }
         pump();
-        if RENDERED.with(Cell::get) { return true; }
-        if Instant::now() >= deadline { return false; }
+        if RENDERED.with(Cell::get) { return Ok(true); }
+        if Instant::now() >= deadline { return Ok(false); }
         sleep(Duration::from_millis(5));
     }
 }
@@ -292,6 +397,9 @@ impl BatchClipboard {
     pub(super) fn wait_grace(&mut self) -> Result<()> {
         let Some(deadline) = self.grace_until.take() else { return Ok(()); };
         while Instant::now() < deadline {
+            if super::is_cancelled() {
+                return Err(super::CANCELLED.into());
+            }
             pump();
             sleep(Duration::from_millis(5));
         }
@@ -355,25 +463,44 @@ impl BatchClipboard {
         let sent = (|| -> Result<()> {
             if focus(expected_foreground)? != target { return Err("输入焦点已改变，停止粘贴".into()); }
             modifiers_released()?;
-            settle_listeners();
+            settle_listeners()?;
             if self.swap.as_ref().is_some_and(|s| !s.owned()) {
                 return Err("剪贴板已被其他程序改写，停止粘贴".into());
             }
-            attempted = true; // Any key error may still mean partial input. Never retry or fall back.
+            let fg_hwnd = expected_foreground.map(|(h, _)| h).unwrap_or(0);
+            let is_terminal = super::privilege::is_terminal_window(fg_hwnd);
+            let is_pwd_edit = is_password_or_native_edit(target);
+
+            attempted = true; // Any key error may still mean partial input. Never retry or fall back once read.
             ARMED.with(|armed| armed.set(true));
-            let keys = [Key::Control, Key::Other(0x56)];
-            let pressed = keys.iter().try_for_each(|key| enigo.key(*key, Direction::Press).map_err(|e| e.to_string()));
-            let mut released = Ok(());
-            for key in keys.iter().rev() {
-                if let Err(error) = enigo.key(*key, Direction::Release) { released = Err(error.to_string()); }
-            }
-            // The clipboard is restored only after the target actually read our text + grace window.
-            let acknowledged = wait_for_render(PASTE_ACK);
-            pressed?;
-            released?;
+
+            let acknowledged = if is_terminal {
+                // Terminals (Windows Terminal / mintty / WSL) often bind paste to Ctrl+Shift+V.
+                send_key_chord(enigo, &[Key::Control, Key::Shift, Key::Other(0x56)])?;
+                let first = wait_for_render(TERMINAL_PASTE_ACK)?;
+                if first {
+                    true
+                } else {
+                    // Nothing was read from clipboard yet; try standard Ctrl+V before Unicode fallback.
+                    send_key_chord(enigo, &[Key::Control, Key::Other(0x56)])?;
+                    wait_for_render(TERMINAL_PASTE_ACK)?
+                }
+            } else {
+                send_key_chord(enigo, &[Key::Control, Key::Other(0x56)])?;
+                wait_for_render(if is_pwd_edit { TERMINAL_PASTE_ACK } else { PASTE_ACK })?
+            };
+
             if !acknowledged {
+                // Safe zero-duplication fallback: `WM_RENDERFORMAT` never fired, so ZERO clipboard text
+                // was handed out. Only fall back to `KEYEVENTF_UNICODE` on terminals or password/native
+                // edit controls that explicitly reject clipboard paste.
+                if (is_terminal || is_pwd_edit) && text.chars().count() <= 1024 {
+                    ARMED.with(|armed| armed.set(false));
+                    send_unicode_fallback(text)?;
+                    return Ok(());
+                }
                 unread = true;
-                return Err("目标应用3秒内没有读取粘贴内容，焦点可能不在可粘贴的输入框".into());
+                return Err("目标应用未在超时内读取粘贴内容，焦点可能不在可粘贴的输入框".into());
             }
             self.grace_until = Some(Instant::now() + PASTE_GRACE);
             self.last_target = Some((expected_foreground, target));
@@ -445,14 +572,14 @@ mod tests {
         let before = read();
         let mut swap = Swap::stage(owner.0, &payload("哈哈，我这边现在有点事在忙，回头再聊～").unwrap()).unwrap();
         // Before Ctrl+V, listeners (and this read) are refused and the text stays delayed.
-        settle_listeners();
+        settle_listeners().unwrap();
         assert_eq!(read(), None);
         assert_eq!(read(), None, "a refused render must not consume the delayed format");
-        assert!(!wait_for_render(Duration::ZERO));
+        assert!(!wait_for_render(Duration::ZERO).unwrap());
         ARMED.with(|armed| armed.set(true));
         // Same-thread read renders directly; reading must not look like a foreign write.
         assert_eq!(read().as_deref(), Some("哈哈，我这边现在有点事在忙，回头再聊～"));
-        assert!(wait_for_render(Duration::ZERO));
+        assert!(wait_for_render(Duration::ZERO).unwrap());
         assert!(swap.owned(), "render/read must not count as the clipboard being changed");
         swap.restore().unwrap();
         assert_eq!(read(), before, "the user's clipboard is restored");

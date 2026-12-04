@@ -5,7 +5,10 @@
 use std::{
     collections::VecDeque,
     ptr::null_mut,
-    sync::{mpsc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -25,10 +28,20 @@ use windows::{
 
 const DEFAULT_DEADLINE: Duration = Duration::from_millis(750);
 const FAST_DEADLINE: Duration = Duration::from_millis(150);
+const FOCUS_DEADLINE: Duration = Duration::from_millis(85);
 const VISIT_LIMIT: usize = 900;
 const FAST_VISIT_LIMIT: usize = 480;
 const FAST_MAX_DEPTH: usize = 9;
 const FAST_REPETITIVE_SIBLING_CAP: usize = 24;
+const MAX_LEAKED_WORKERS: usize = 4;
+
+#[derive(Clone, Debug)]
+pub(super) struct FocusedInfo {
+    pub role: String,
+    pub name: String,
+    pub value: Option<String>,
+    pub editable: bool,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Item {
@@ -105,9 +118,119 @@ pub(super) fn start_fast(hwnd: u32, max_items: usize, filter: Option<&str>) -> R
     start_query(hwnd, FAST_MAX_DEPTH, max_items, filter, FAST_DEADLINE, FAST_VISIT_LIMIT, true)
 }
 
-type Tools = (IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationTreeWalker);
+type Tools = (
+    IUIAutomation2,
+    IUIAutomationCacheRequest,
+    IUIAutomationTreeWalker,
+    IUIAutomationCondition,
+);
 type Job = Box<dyn FnOnce(&Tools) + Send>;
-static WORKER: Mutex<Option<mpsc::SyncSender<Job>>> = Mutex::new(None);
+
+struct WorkerSlot {
+    sender: Option<mpsc::SyncSender<Job>>,
+    in_flight_done: Option<Arc<AtomicBool>>,
+    in_flight_until: Option<Instant>,
+    leaked_workers: usize,
+}
+
+static WORKER: Mutex<WorkerSlot> = Mutex::new(WorkerSlot {
+    sender: None,
+    in_flight_done: None,
+    in_flight_until: None,
+    leaked_workers: 0,
+});
+
+fn lock_worker() -> std::sync::MutexGuard<'static, WorkerSlot> {
+    WORKER.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn spawn_worker() -> Result<mpsc::SyncSender<Job>, String> {
+    let (send, jobs) = mpsc::sync_channel::<Job>(0);
+    std::thread::Builder::new()
+        .name("nova-uia".into())
+        .spawn(move || unsafe {
+            use windows_sys::Win32::UI::HiDpi::{
+                SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            };
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                return;
+            }
+            if let Ok(tools) = make_tools() {
+                for job in jobs {
+                    job(&tools);
+                }
+            }
+            CoUninitialize();
+        })
+        .map_err(|e| format!("启动 UIA 线程失败：{e}"))?;
+    Ok(send)
+}
+
+fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, String> {
+    let done = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::clone(&done);
+    let wrapped: Job = Box::new(move |tools| {
+        job(tools);
+        done_flag.store(true, Ordering::Release);
+    });
+    let mut slot = lock_worker();
+    // If previous job timed out and its thread is still blocked in a hung COM provider,
+    // detach the hung worker and spawn a fresh thread (bounded by MAX_LEAKED_WORKERS).
+    let prev_hung = slot
+        .in_flight_done
+        .as_ref()
+        .is_some_and(|d| !d.load(Ordering::Acquire))
+        && slot
+            .in_flight_until
+            .is_some_and(|deadline| Instant::now() > deadline);
+    if prev_hung && slot.leaked_workers < MAX_LEAKED_WORKERS {
+        slot.sender = None;
+        slot.in_flight_done = None;
+        slot.in_flight_until = None;
+        slot.leaked_workers += 1;
+    }
+    if slot.sender.is_none() {
+        slot.sender = Some(spawn_worker()?);
+    }
+    match slot.sender.as_ref().unwrap().try_send(wrapped) {
+        Ok(()) => {
+            slot.in_flight_done = Some(Arc::clone(&done));
+            slot.in_flight_until = Some(until);
+            Ok(done)
+        }
+        Err(mpsc::TrySendError::Full(rejected_job)) => {
+            // If stalled past deadline, detach and retry once on a fresh worker.
+            let expired = slot
+                .in_flight_until
+                .is_some_and(|deadline| Instant::now() > deadline);
+            if expired && slot.leaked_workers < MAX_LEAKED_WORKERS {
+                slot.leaked_workers += 1;
+                slot.sender = Some(spawn_worker()?);
+                if slot.sender.as_ref().unwrap().try_send(rejected_job).is_ok() {
+                    slot.in_flight_done = Some(Arc::clone(&done));
+                    slot.in_flight_until = Some(until);
+                    return Ok(done);
+                }
+            }
+            Err("UIA 查询线程正忙（可能被无响应应用短暂阻塞）".into())
+        }
+        Err(mpsc::TrySendError::Disconnected(rejected_job)) => {
+            slot.sender = Some(spawn_worker()?);
+            match slot.sender.as_ref().unwrap().try_send(rejected_job) {
+                Ok(()) => {
+                    slot.in_flight_done = Some(Arc::clone(&done));
+                    slot.in_flight_until = Some(until);
+                    Ok(done)
+                }
+                Err(_) => {
+                    slot.sender = None;
+                    Err("UIA 线程已退出".into())
+                }
+            }
+        }
+    }
+}
 
 pub(super) struct PendingQuery(mpsc::Receiver<Result<Report, String>>, Instant);
 impl PendingQuery {
@@ -115,8 +238,65 @@ impl PendingQuery {
         let timeout = self.1.saturating_duration_since(Instant::now());
         self.0
             .recv_timeout(timeout)
-            .map_err(|e| format!("UIA 查询未完成：{e}"))?
+            .map_err(|e| format!("UIA 查询超时未完成：{e}"))?
     }
+}
+
+/// Reads the currently focused UIA element (role, name, value, editable, rect) for post-action delta.
+pub(super) fn focused_element() -> Option<FocusedInfo> {
+    let until = Instant::now() + FOCUS_DEADLINE;
+    let (tx, rx) = mpsc::channel();
+    let job: Job = Box::new(move |(automation, cache, _, _)| {
+        if Instant::now() >= until {
+            return;
+        }
+        let info = unsafe { query_focused(automation, cache) };
+        let _ = tx.send(info);
+    });
+    if dispatch_worker_job(job, until).is_err() {
+        return None;
+    }
+    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
+}
+
+unsafe fn query_focused(
+    automation: &IUIAutomation2,
+    cache: &IUIAutomationCacheRequest,
+) -> Option<FocusedInfo> {
+    let _ = automation.SetConnectionTimeout(FOCUS_DEADLINE.as_millis() as u32);
+    let _ = automation.SetTransactionTimeout(FOCUS_DEADLINE.as_millis() as u32);
+    let node = automation.GetFocusedElementBuildCache(cache).ok()?;
+    let kind = node.CachedControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+    let role = node.CachedLocalizedControlType().map(|v| v.to_string()).unwrap_or_default();
+    let mut name = node.CachedName().map(|v| v.to_string().trim().to_string()).unwrap_or_default();
+    if name.is_empty() {
+        if let Some(help) = node.GetCachedPropertyValue(UIA_HelpTextPropertyId).ok().and_then(|v| var_str(&v)) {
+            name = help;
+        }
+    }
+    let enabled = node.CachedIsEnabled().map(|v| v.as_bool()).unwrap_or(true);
+    let is_pwd = node.CachedIsPassword().map(|v| v.as_bool()).unwrap_or(false);
+    let read_only = node
+        .GetCachedPropertyValue(UIA_ValueIsReadOnlyPropertyId)
+        .ok()
+        .and_then(|v| var_bool(&v))
+        .unwrap_or(false);
+    let editable = enabled
+        && !read_only
+        && matches!(kind, UIA_EditControlTypeId | UIA_ComboBoxControlTypeId | UIA_DocumentControlTypeId);
+    let value = node
+        .GetCachedPropertyValue(UIA_ValueValuePropertyId)
+        .ok()
+        .and_then(|v| var_str(&v))
+        .map(|s| if is_pwd { "***".to_string() } else { s });
+    Some(FocusedInfo {
+        role,
+        name: name.chars().take(100).collect(),
+        value,
+        editable,
+    })
 }
 
 fn start_query(
@@ -146,39 +326,8 @@ fn start_query(
             ));
         }
     });
-    let mut slot = WORKER.lock().map_err(|_| "UIA 线程锁不可用")?;
-    if slot.is_none() {
-        // Zero-capacity rendezvous channel: if a previous COM call is still busy/hung,
-        // `try_send` immediately reports busy instead of queuing behind a stalled app.
-        let (send, jobs) = mpsc::sync_channel::<Job>(0);
-        std::thread::Builder::new()
-            .name("nova-uia".into())
-            .spawn(move || unsafe {
-                use windows_sys::Win32::UI::HiDpi::{
-                    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-                };
-                let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-                if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-                    return;
-                }
-                if let Ok(tools) = make_tools() {
-                    for job in jobs {
-                        job(&tools);
-                    }
-                }
-                CoUninitialize();
-            })
-            .map_err(|e| format!("启动 UIA 线程失败：{e}"))?;
-        *slot = Some(send);
-    }
-    match slot.as_ref().unwrap().try_send(job) {
-        Ok(()) => Ok(PendingQuery(rx, until)),
-        Err(mpsc::TrySendError::Full(_)) => Err("UIA 查询线程正忙".into()),
-        Err(mpsc::TrySendError::Disconnected(_)) => {
-            *slot = None;
-            Err("UIA 线程已退出".into())
-        }
-    }
+    dispatch_worker_job(job, until)?;
+    Ok(PendingQuery(rx, until))
 }
 
 fn is_interactive_kind(kind: UIA_CONTROLTYPE_ID) -> bool {
@@ -207,6 +356,84 @@ fn is_repetitive_kind(kind: UIA_CONTROLTYPE_ID) -> bool {
         kind,
         UIA_ListItemControlTypeId | UIA_TreeItemControlTypeId | UIA_DataItemControlTypeId
     )
+}
+
+/// Non-list structural containers safe for single-RPC `FindAllBuildCache(TreeScope_Children)`.
+/// Lists, trees, tables, grids, documents, and comboboxes are deliberately excluded so huge
+/// virtualized lists (e.g. 5000+ rows) always stay on the bounded walker + `break` path.
+fn is_non_list_container(kind: UIA_CONTROLTYPE_ID) -> bool {
+    matches!(
+        kind,
+        UIA_WindowControlTypeId
+            | UIA_PaneControlTypeId
+            | UIA_ToolBarControlTypeId
+            | UIA_MenuControlTypeId
+            | UIA_MenuBarControlTypeId
+            | UIA_TabControlTypeId
+            | UIA_HeaderControlTypeId
+            | UIA_GroupControlTypeId
+            | UIA_TitleBarControlTypeId
+            | UIA_StatusBarControlTypeId
+    )
+}
+
+/// Container types whose own `IsOffscreen=true` must NOT blindly prune visible descendants
+/// (common in Electron/Chromium, Qt, WPF, WeChat wrapper panes/groups/documents).
+fn is_container_kind(kind: UIA_CONTROLTYPE_ID) -> bool {
+    is_non_list_container(kind)
+        || matches!(
+            kind,
+            UIA_CustomControlTypeId
+                | UIA_DocumentControlTypeId
+                | UIA_ListControlTypeId
+                | UIA_TreeControlTypeId
+                | UIA_TableControlTypeId
+                | UIA_DataGridControlTypeId
+                | UIA_ComboBoxControlTypeId
+                | UIA_SplitButtonControlTypeId
+        )
+}
+
+fn rects_intersect_expanded(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), pad: i32) -> bool {
+    if a.2 <= 0 || a.3 <= 0 || b.2 <= 0 || b.3 <= 0 {
+        return true;
+    }
+    let (al, at, ar, ab) = (a.0 - pad, a.1 - pad, a.0.saturating_add(a.2) + pad, a.1.saturating_add(a.3) + pad);
+    let (bl, bt, br, bb) = (b.0, b.1, b.0.saturating_add(b.2), b.1.saturating_add(b.3));
+    al < br && ar > bl && at < bb && ab > bt
+}
+
+fn should_prune_offscreen_node(
+    is_offscreen: bool,
+    kind: UIA_CONTROLTYPE_ID,
+    rect_opt: Option<(i32, i32, i32, i32)>,
+    win_rect: (i32, i32, i32, i32),
+) -> bool {
+    if !is_offscreen {
+        return false;
+    }
+    if !is_container_kind(kind) {
+        return true;
+    }
+    // Only prune an offscreen container if it has a concrete bounding box completely outside `win_rect`.
+    match rect_opt {
+        Some(rect) => !rects_intersect_expanded(win_rect, rect, 32),
+        None => false,
+    }
+}
+
+fn should_break_repetitive_siblings(
+    interactive_only: bool,
+    has_filter: bool,
+    child_kind: UIA_CONTROLTYPE_ID,
+    repetitive_siblings: &mut usize,
+) -> bool {
+    if interactive_only && !has_filter && is_repetitive_kind(child_kind) {
+        *repetitive_siblings += 1;
+        *repetitive_siblings > FAST_REPETITIVE_SIBLING_CAP
+    } else {
+        false
+    }
 }
 
 fn is_confirm_name(name: &str) -> bool {
@@ -371,6 +598,7 @@ unsafe fn make_tools() -> Result<Tools, String> {
     for prop in [
         UIA_NamePropertyId,
         UIA_AutomationIdPropertyId,
+        UIA_HelpTextPropertyId,
         UIA_ControlTypePropertyId,
         UIA_LocalizedControlTypePropertyId,
         UIA_BoundingRectanglePropertyId,
@@ -378,6 +606,8 @@ unsafe fn make_tools() -> Result<Tools, String> {
         UIA_IsEnabledPropertyId,
         UIA_IsPasswordPropertyId,
         UIA_IsKeyboardFocusablePropertyId,
+        UIA_HasKeyboardFocusPropertyId,
+        UIA_IsInvokePatternAvailablePropertyId,
         UIA_ValueValuePropertyId,
         UIA_ValueIsReadOnlyPropertyId,
         UIA_ToggleToggleStatePropertyId,
@@ -390,12 +620,13 @@ unsafe fn make_tools() -> Result<Tools, String> {
     }
 
     let walker = automation.ControlViewWalker().map_err(|e| e.to_string())?;
-    Ok((automation, cache, walker))
+    let control_cond = automation.ControlViewCondition().map_err(|e| e.to_string())?;
+    Ok((automation, cache, walker, control_cond))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn query(
-    (automation, cache, walker): &Tools,
+    (automation, cache, walker, control_cond): &Tools,
     hwnd: u32,
     depth: usize,
     max_items: usize,
@@ -407,9 +638,9 @@ fn query(
     let started = Instant::now();
     unsafe {
         let timeout_ms = if interactive_only {
-            deadline.as_millis().clamp(80, 120) as u32
+            deadline.as_millis().clamp(90, 140) as u32
         } else {
-            deadline.as_millis().clamp(100, 300) as u32
+            deadline.as_millis().clamp(120, 320) as u32
         };
         let _ = automation.SetConnectionTimeout(timeout_ms);
         let _ = automation.SetTransactionTimeout(timeout_ms);
@@ -446,6 +677,7 @@ fn query(
                 let before_len = report.items.len();
                 walk_bfs(
                     walker,
+                    control_cond,
                     cache,
                     &pop_root,
                     depth.max(4),
@@ -480,6 +712,7 @@ fn query(
         if report.items.len() < max_items && started.elapsed() <= deadline {
             walk_bfs(
                 walker,
+                control_cond,
                 cache,
                 &root,
                 depth,
@@ -526,6 +759,7 @@ fn query(
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_bfs(
     walker: &IUIAutomationTreeWalker,
+    control_cond: &IUIAutomationCondition,
     cache: &IUIAutomationCacheRequest,
     root: &IUIAutomationElement,
     max_depth: usize,
@@ -554,18 +788,19 @@ unsafe fn walk_bfs(
             report.mark_truncated("deadline");
             return;
         }
-        if node.CachedIsOffscreen().map(|v| v.as_bool()).unwrap_or(true) {
-            continue;
-        }
 
         let kind = node.CachedControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
         let rect_opt = node.CachedBoundingRectangle().ok().and_then(|r| {
             let (w, h) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
             (w > 0 && h > 0).then_some((r.left, r.top, w, h))
         });
+        let is_offscreen = node.CachedIsOffscreen().map(|v| v.as_bool()).unwrap_or(false);
+        if should_prune_offscreen_node(is_offscreen, kind, rect_opt, win_rect) {
+            continue;
+        }
 
         // Detect open child menus or modal dialogs inside the window.
-        if level > 0 {
+        if level > 0 && !is_offscreen {
             if let Some(rect) = rect_opt {
                 let win_area = (win_rect.2 as i64) * (win_rect.3 as i64);
                 let area = (rect.2 as i64) * (rect.3 as i64);
@@ -581,16 +816,18 @@ unsafe fn walk_bfs(
 
         // Detect primary vertically scrollable region via cached ScrollPattern properties.
         let scroll_state = read_scroll(&node);
-        if let (Some((pct, view_size)), Some(rect)) = (scroll_state, rect_opt) {
-            let area = (rect.2 as i64) * (rect.3 as i64);
-            if rect.2 >= 180 && rect.3 >= 140 && view_size < 96.0 && pct < 98.5 {
-                if best_scroll.as_ref().is_none_or(|(_, best_a)| area > *best_a) {
-                    *best_scroll = Some((ScrollInfo { rect, percent: pct, view_size }, area));
+        if !is_offscreen {
+            if let (Some((pct, view_size)), Some(rect)) = (scroll_state, rect_opt) {
+                let area = (rect.2 as i64) * (rect.3 as i64);
+                if rect.2 >= 180 && rect.3 >= 140 && view_size < 96.0 && pct < 98.5 {
+                    if best_scroll.as_ref().is_none_or(|(_, best_a)| area > *best_a) {
+                        *best_scroll = Some((ScrollInfo { rect, percent: pct, view_size }, area));
+                    }
                 }
             }
         }
 
-        if level > 0 {
+        if level > 0 && !is_offscreen {
             if let Some(item) = describe(&node, kind, rect_opt, scroll_state, level, filter, interactive_only) {
                 let occluded_by_popup = occluding_popups.iter().any(|&pr| rect_contains(pr, item.rect));
                 if !occluded_by_popup && !report.items.iter().any(|ex| near_duplicate_item(ex, &item)) {
@@ -607,40 +844,93 @@ unsafe fn walk_bfs(
             continue;
         }
 
+        let mut repetitive_siblings = 0usize;
+        // Fast path: for non-list structural containers, batch-fetch direct children in 1 COM RPC.
+        // Lists/trees/tables/grids/documents stay on the bounded walker + break path.
+        if is_non_list_container(kind) {
+            if let Ok(children) = node.FindAllBuildCache(TreeScope_Children, control_cond, cache) {
+                let len = children.Length().unwrap_or(0).max(0);
+                for idx in 0..len {
+                    if started.elapsed() > deadline {
+                        report.mark_truncated("deadline");
+                        return;
+                    }
+                    let Ok(element) = children.GetElement(idx) else {
+                        report.mark_truncated("queryFailed");
+                        continue;
+                    };
+                    let child_kind = element.CachedControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+                    let child_rect = element.CachedBoundingRectangle().ok().and_then(|r| {
+                        let (w, h) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
+                        (w > 0 && h > 0).then_some((r.left, r.top, w, h))
+                    });
+                    let child_offscreen = element.CachedIsOffscreen().map(|v| v.as_bool()).unwrap_or(false);
+                    if should_prune_offscreen_node(child_offscreen, child_kind, child_rect, win_rect) {
+                        continue;
+                    }
+                    if should_break_repetitive_siblings(
+                        interactive_only,
+                        filter.is_some(),
+                        child_kind,
+                        &mut repetitive_siblings,
+                    ) {
+                        break;
+                    }
+                    queue.push_back((element, level + 1));
+                }
+                continue;
+            }
+        }
+
+        // Bounded walker path for lists/trees/tables/documents or when FindAllBuildCache fails.
         let mut child = match relative_cached(walker, cache, &node, true) {
             Some(child) => child,
             None => {
+                // Transient child failure must not abort the rest of the BFS queue.
                 report.mark_truncated("queryFailed");
-                return;
+                continue;
             }
         };
-        let mut repetitive_siblings = 0usize;
         while let Some(element) = child {
             if started.elapsed() > deadline {
                 report.mark_truncated("deadline");
                 return;
             }
-            let next_sibling = relative_cached(walker, cache, &element, false);
-            let visible_child = !element.CachedIsOffscreen().map(|v| v.as_bool()).unwrap_or(true);
             let child_kind = element.CachedControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
-            let skip_repetitive = interactive_only
-                && filter.is_none()
-                && visible_child
-                && is_repetitive_kind(child_kind)
-                && {
-                    repetitive_siblings += 1;
-                    repetitive_siblings > FAST_REPETITIVE_SIBLING_CAP
-                };
-            if visible_child && !skip_repetitive {
-                queue.push_back((element, level + 1));
-            }
-            child = match next_sibling {
-                Some(next) => next,
-                None => {
-                    report.mark_truncated("queryFailed");
-                    return;
+            let child_rect = element.CachedBoundingRectangle().ok().and_then(|r| {
+                let (w, h) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
+                (w > 0 && h > 0).then_some((r.left, r.top, w, h))
+            });
+            let child_offscreen = element.CachedIsOffscreen().map(|v| v.as_bool()).unwrap_or(false);
+            let prune = should_prune_offscreen_node(child_offscreen, child_kind, child_rect, win_rect);
+            if !prune {
+                if should_break_repetitive_siblings(
+                    interactive_only,
+                    filter.is_some(),
+                    child_kind,
+                    &mut repetitive_siblings,
+                ) {
+                    // Break immediately so 200+ item lists do not burn the 150ms deadline walking discarded siblings.
+                    break;
                 }
-            };
+                let next_sibling = relative_cached(walker, cache, &element, false);
+                queue.push_back((element, level + 1));
+                child = match next_sibling {
+                    Some(next) => next,
+                    None => {
+                        report.mark_truncated("queryFailed");
+                        break;
+                    }
+                };
+            } else {
+                child = match relative_cached(walker, cache, &element, false) {
+                    Some(next) => next,
+                    None => {
+                        report.mark_truncated("queryFailed");
+                        break;
+                    }
+                };
+            }
         }
     }
 }
@@ -682,23 +972,44 @@ unsafe fn describe(
     if rect.2 < 4 || rect.3 < 4 {
         return None;
     }
-    let name = node.CachedName().map(|v| v.to_string().trim().to_string()).unwrap_or_default();
+    let mut name = node.CachedName().map(|v| v.to_string().trim().to_string()).unwrap_or_default();
     let automation_id = node.CachedAutomationId().map(|v| v.to_string().trim().to_string()).unwrap_or_default();
+    if name.is_empty() {
+        if let Some(help) = node
+            .GetCachedPropertyValue(UIA_HelpTextPropertyId)
+            .ok()
+            .and_then(|v| var_str(&v))
+        {
+            name = help;
+        }
+    }
     let focusable = node.CachedIsKeyboardFocusable().map(|v| v.as_bool()).unwrap_or(false);
-    let interactive = is_interactive_kind(kind);
+    let invokable = node
+        .GetCachedPropertyValue(UIA_IsInvokePatternAvailablePropertyId)
+        .ok()
+        .and_then(|v| var_bool(&v))
+        .unwrap_or(false);
+    let interactive = is_interactive_kind(kind) || invokable;
+    let icon_sized = rect.2 >= 10 && rect.3 >= 10 && rect.2 <= 120 && rect.3 <= 120;
 
     if interactive_only {
         if !interactive && scroll.is_none() && !(focusable && !name.is_empty()) {
             return None;
         }
-        // Skip nameless unlabeled buttons/listitems unless they are editable inputs or scrollable containers
+        // Keep editable inputs, scrollable regions, and icon-sized clickable/invokable controls
+        // (common for toolbar/chat icons without Name/AutomationId).
         if name.is_empty() && automation_id.is_empty()
             && !matches!(kind, UIA_EditControlTypeId | UIA_ComboBoxControlTypeId)
             && scroll.is_none()
+            && !(icon_sized && (invokable || matches!(kind, UIA_ButtonControlTypeId | UIA_SplitButtonControlTypeId | UIA_HyperlinkControlTypeId | UIA_CheckBoxControlTypeId | UIA_RadioButtonControlTypeId)))
         {
             return None;
         }
-    } else if name.is_empty() && automation_id.is_empty() && scroll.is_none() {
+    } else if name.is_empty()
+        && automation_id.is_empty()
+        && scroll.is_none()
+        && !(icon_sized && invokable)
+    {
         return None;
     }
 
@@ -797,6 +1108,41 @@ mod tests {
         report.mark_truncated("deadline");
         assert!(report.truncated);
         assert_eq!(report.truncated_by, Some("itemLimit"));
+    }
+
+    #[test]
+    fn repetitive_siblings_break_at_cap_and_non_list_containers_exclude_lists() {
+        assert!(is_non_list_container(UIA_WindowControlTypeId));
+        assert!(is_non_list_container(UIA_PaneControlTypeId));
+        assert!(is_non_list_container(UIA_ToolBarControlTypeId));
+        assert!(is_non_list_container(UIA_MenuControlTypeId));
+        assert!(!is_non_list_container(UIA_ListControlTypeId));
+        assert!(!is_non_list_container(UIA_TableControlTypeId));
+        assert!(!is_non_list_container(UIA_TreeControlTypeId));
+        assert!(!is_non_list_container(UIA_DataGridControlTypeId));
+
+        let mut count = 0;
+        for _ in 0..FAST_REPETITIVE_SIBLING_CAP {
+            assert!(!should_break_repetitive_siblings(true, false, UIA_ListItemControlTypeId, &mut count));
+        }
+        assert!(should_break_repetitive_siblings(true, false, UIA_ListItemControlTypeId, &mut count));
+        // With explicit filter or full non-interactive mode, never break early.
+        let mut filtered = 0;
+        for _ in 0..50 {
+            assert!(!should_break_repetitive_siblings(true, true, UIA_ListItemControlTypeId, &mut filtered));
+        }
+    }
+
+    #[test]
+    fn offscreen_containers_inside_window_are_not_pruned_while_leaves_are() {
+        let win = (0, 0, 1200, 800);
+        // Leaf button marked offscreen -> pruned.
+        assert!(should_prune_offscreen_node(true, UIA_ButtonControlTypeId, Some((100, 100, 80, 30)), win));
+        // Container Pane marked offscreen inside window -> NOT pruned (descendants may be visible).
+        assert!(!should_prune_offscreen_node(true, UIA_PaneControlTypeId, Some((0, 0, 1200, 800)), win));
+        assert!(!should_prune_offscreen_node(true, UIA_GroupControlTypeId, None, win));
+        // Container completely far outside window bounds -> pruned.
+        assert!(should_prune_offscreen_node(true, UIA_PaneControlTypeId, Some((2500, 0, 400, 400)), win));
     }
 
     #[test]

@@ -4,6 +4,11 @@ use crate::taskbar_status::Rect;
 // Only the comparison copy is masked; screenshots and stale-target guards keep real pixels.
 pub(super) fn comparison_pixels(image: &xcap::image::RgbaImage, regions: &[crate::visual_guard::PixelRect]) -> xcap::image::RgbaImage {
     let mut pixels = image.clone();
+    mask_in_place(&mut pixels, regions);
+    pixels
+}
+
+pub(super) fn mask_in_place(pixels: &mut xcap::image::RgbaImage, regions: &[crate::visual_guard::PixelRect]) {
     let (w, h) = pixels.dimensions();
     let raw: &mut [u8] = pixels.as_mut();
     for r in regions {
@@ -13,7 +18,33 @@ pub(super) fn comparison_pixels(image: &xcap::image::RgbaImage, regions: &[crate
             if start < end { raw[start..end].fill(0); }
         }
     }
-    pixels
+}
+
+/// Expand scaled exclusion regions outward by `ceil(1 / scale) + 1` pixels per axis
+/// so masking AFTER a single `Triangle` resize never leaks animated self-UI edge bleed
+/// into unchanged-frame comparisons (anti-bleed invariant from `31706f5`).
+pub(super) fn expand_scaled_regions(
+    regions: &[crate::visual_guard::PixelRect],
+    source_dims: (u32, u32),
+    scaled_dims: (u32, u32),
+) -> Vec<crate::visual_guard::PixelRect> {
+    if regions.is_empty() || source_dims.0 == 0 || source_dims.1 == 0 || scaled_dims.0 == 0 || scaled_dims.1 == 0 {
+        return Vec::new();
+    }
+    let scale_x = scaled_dims.0 as f64 / source_dims.0 as f64;
+    let scale_y = scaled_dims.1 as f64 / source_dims.1 as f64;
+    let pad_x = (1.0 / scale_x.min(1.0)).ceil() as u32 + 1;
+    let pad_y = (1.0 / scale_y.min(1.0)).ceil() as u32 + 1;
+    regions
+        .iter()
+        .filter_map(|r| {
+            let left = r.left.saturating_sub(pad_x).min(scaled_dims.0);
+            let top = r.top.saturating_sub(pad_y).min(scaled_dims.1);
+            let right = r.right.saturating_add(pad_x).min(scaled_dims.0);
+            let bottom = r.bottom.saturating_add(pad_y).min(scaled_dims.1);
+            (left < right && top < bottom).then_some(crate::visual_guard::PixelRect { left, top, right, bottom })
+        })
+        .collect()
 }
 
 #[cfg(any(windows, test))]
@@ -61,13 +92,16 @@ pub(super) fn visible() -> Vec<Rect> {
         let mut child = GetTopWindow(parent);
         while !child.is_null() && *remaining > 0 {
             *remaining -= 1;
+            let next = GetWindow(child, GW_HWNDNEXT);
             if IsWindowVisible(child) != 0 {
                 let mut r = RECT::default();
-                if GetWindowRect(child, &mut r) == 0 { return None; }
                 let mut class = [0u16; 64];
                 let len = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32);
                 let mut pid = 0;
-                if len <= 0 || GetWindowThreadProcessId(child, &mut pid) == 0 { return None; }
+                if GetWindowRect(child, &mut r) == 0 || len <= 0 || GetWindowThreadProcessId(child, &mut pid) == 0 {
+                    child = next;
+                    continue;
+                }
                 let class = String::from_utf16_lossy(&class[..len as usize]);
                 let rect = Rect { left:r.left.max(bounds.left), top:r.top.max(bounds.top), right:r.right.min(bounds.right), bottom:r.bottom.min(bounds.bottom) };
                 if rect.left < rect.right && rect.top < rect.bottom {
@@ -86,7 +120,7 @@ pub(super) fn visible() -> Vec<Rect> {
                     covers.push(rect);
                 }
             }
-            child = GetWindow(child, GW_HWNDNEXT);
+            child = next;
         }
         Some(ignored)
     }
@@ -116,15 +150,27 @@ pub(super) fn visible() -> Vec<Rect> {
             // Already collected regions are safe: lower windows cannot occlude them. Cache per-process windows if needed.
             for _ in 0..256 {
                 if hwnd.is_null() { return Some(ignored); }
+                let next = GetWindow(hwnd, GW_HWNDNEXT);
                 if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                     let mut cloaked = 0u32;
-                    if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as _, 4) < 0 { return None; }
+                    // Transient tooltips/popups may close mid-enumeration: skip that single window
+                    // instead of aborting and discarding all remaining self-UI masks.
+                    if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as _, 4) < 0 {
+                        hwnd = next;
+                        continue;
+                    }
                     if cloaked == 0 {
                         let mut bounds = RECT::default();
                         // Invisible resize borders must not hide the visible taskbar below maximized apps.
                         if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut bounds as *mut _ as _, std::mem::size_of::<RECT>() as u32) < 0
-                            && GetWindowRect(hwnd, &mut bounds) == 0 { return None; }
-                        if GetWindowThreadProcessId(hwnd, &mut pid) == 0 { return None; }
+                            && GetWindowRect(hwnd, &mut bounds) == 0 {
+                            hwnd = next;
+                            continue;
+                        }
+                        if GetWindowThreadProcessId(hwnd, &mut pid) == 0 {
+                            hwnd = next;
+                            continue;
+                        }
                         let mut affinity = 0;
                         let capture_excluded = GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 && affinity == WDA_EXCLUDEFROMCAPTURE;
                         // Nova's full-screen glow is absent from capture, so it must not occlude the comparison mask.
@@ -149,7 +195,7 @@ pub(super) fn visible() -> Vec<Rect> {
                         }
                     }
                 }
-                hwnd = GetWindow(hwnd, GW_HWNDNEXT);
+                hwnd = next;
             }
             Some(ignored)
         })();
@@ -220,5 +266,44 @@ mod tests {
         assert!(subtract(vec![nova], nova).is_empty());
         let outside = Rect { left: 200, top: 200, right: 300, bottom: 300 };
         assert_eq!(subtract(vec![nova], outside), vec![nova]);
+    }
+
+    #[test]
+    fn single_resize_with_expanded_mask_prevents_triangle_filter_bleed() {
+        use xcap::image::{imageops::{resize, FilterType}, Rgba, RgbaImage};
+        use crate::visual_guard::PixelRect;
+        // Verify anti-bleed invariant (31706f5) across 1080p->1600, 1440p->1600, and 4K->1600.
+        for ((sw, sh), (dw, dh), src_rect) in [
+            ((1920u32, 1080u32), (1600u32, 900u32), PixelRect { left: 1794, top: 1040, right: 1867, bottom: 1080 }),
+            ((2560, 1440), (1600, 900), PixelRect { left: 2390, top: 1380, right: 2510, bottom: 1440 }),
+            ((3840, 2160), (1600, 900), PixelRect { left: 3580, top: 2080, right: 3740, bottom: 2160 }),
+        ] {
+            let page = RgbaImage::from_pixel(sw, sh, Rgba([255, 255, 255, 255]));
+            let mut refresh = page.clone();
+            for y in src_rect.top..src_rect.bottom {
+                for x in src_rect.left..src_rect.right {
+                    refresh.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+                }
+            }
+            let scaled_rect = PixelRect {
+                left: (src_rect.left as u64 * dw as u64 / sw as u64) as u32,
+                top: (src_rect.top as u64 * dh as u64 / sh as u64) as u32,
+                right: (src_rect.right as u64 * dw as u64).div_ceil(sw as u64) as u32,
+                bottom: (src_rect.bottom as u64 * dh as u64).div_ceil(sh as u64) as u32,
+            };
+            let padded = expand_scaled_regions(&[scaled_rect], (sw, sh), (dw, dh));
+            let mut a = resize(&page, dw, dh, FilterType::Triangle);
+            let mut b = resize(&refresh, dw, dh, FilterType::Triangle);
+            mask_in_place(&mut a, &padded);
+            mask_in_place(&mut b, &padded);
+            assert_eq!(a, b, "single resize + ceil(1/scale)+1 padding must suppress Triangle bleed for {sw}x{sh}->{dw}x{dh}");
+
+            // Real change outside the padded exclusion must still be detected.
+            let mut changed = page.clone();
+            changed.put_pixel(100, 100, Rgba([0, 0, 0, 255]));
+            let mut c = resize(&changed, dw, dh, FilterType::Triangle);
+            mask_in_place(&mut c, &padded);
+            assert_ne!(a, c, "real changes outside masked clock must remain visible");
+        }
     }
 }

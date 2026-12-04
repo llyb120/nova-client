@@ -125,6 +125,8 @@ mod linux {
     static GENERATION: AtomicU32 = AtomicU32::new(0);
     // ponytail: 全进程一个座席，所有会话共用；要按会话隔离时改成 owner → Seat 的表。
     static SEAT: Mutex<Option<(Child, String, u32)>> = Mutex::new(None);
+    /// Reuse a single X11 connection to the private Xvfb seat instead of reconnecting per frame.
+    static SEAT_CONN: Mutex<Option<(String, x11rb::rust_connection::RustConnection, usize)>> = Mutex::new(None);
 
     /// 座席的 (DISPLAY, 尺寸, 第几代)；没有或已退出就重新拉起。
     pub(super) fn seat() -> Result<(String, (u32, u32), u32)> {
@@ -179,18 +181,35 @@ mod linux {
 
     pub(crate) fn seat_grab() -> Result<xcap::image::RgbaImage> {
         let (display, ..) = seat()?;
-        let (conn, screen) = x11rb::rust_connection::RustConnection::connect(Some(display.as_str())).map_err(err)?;
-        let screen = &conn.setup().roots[screen];
-        let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
-        let reply = conn
-            .get_image(ImageFormat::Z_PIXMAP, screen.root, 0, 0, width, height, !0).map_err(err)?
-            .reply().map_err(err)?;
-        let bits = conn.setup().pixmap_formats.iter().find(|f| f.depth == reply.depth).map(|f| f.bits_per_pixel);
-        if bits != Some(32) {
-            return Err(format!("座席像素格式不受支持：depth={} bpp={bits:?}", reply.depth));
+        let mut slot = SEAT_CONN.lock().unwrap_or_else(|p| p.into_inner());
+        let needs_connect = slot.as_ref().is_none_or(|(d, _, _)| d != &display);
+        if needs_connect {
+            let (conn, screen) = x11rb::rust_connection::RustConnection::connect(Some(display.as_str())).map_err(err)?;
+            *slot = Some((display.clone(), conn, screen));
         }
-        let rgba = reply.data.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        xcap::image::RgbaImage::from_raw(width as u32, height as u32, rgba).ok_or_else(|| "座席截图尺寸异常".into())
+        let grab_with = |conn: &x11rb::rust_connection::RustConnection, screen_idx: usize| -> Result<xcap::image::RgbaImage> {
+            let screen = &conn.setup().roots[screen_idx];
+            let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
+            let reply = conn
+                .get_image(ImageFormat::Z_PIXMAP, screen.root, 0, 0, width, height, !0).map_err(err)?
+                .reply().map_err(err)?;
+            let bits = conn.setup().pixmap_formats.iter().find(|f| f.depth == reply.depth).map(|f| f.bits_per_pixel);
+            if bits != Some(32) {
+                return Err(format!("座席像素格式不受支持：depth={} bpp={bits:?}", reply.depth));
+            }
+            let rgba = reply.data.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            xcap::image::RgbaImage::from_raw(width as u32, height as u32, rgba).ok_or_else(|| "座席截图尺寸异常".into())
+        };
+        if let Some((_, conn, screen_idx)) = slot.as_ref() {
+            if let Ok(img) = grab_with(conn, *screen_idx) {
+                return Ok(img);
+            }
+        }
+        // Reconnect once if the cached X11 socket was reset.
+        let (conn, screen) = x11rb::rust_connection::RustConnection::connect(Some(display.as_str())).map_err(err)?;
+        let img = grab_with(&conn, screen)?;
+        *slot = Some((display, conn, screen));
+        Ok(img)
     }
 }
 
@@ -404,7 +423,321 @@ mod mac {
         }
         Ok(())
     }
+
+    // ───────── macOS 前台能力补齐：AXUIElement 控件树 / activate / 剪贴板粘贴 / 光标位置 ─────────
+
+    use std::ffi::c_void;
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct AxItem {
+        pub role: String,
+        pub name: String,
+        pub value: Option<String>,
+        pub rect: (i32, i32, i32, i32),
+        pub depth: usize,
+        pub disabled: bool,
+        pub editable: bool,
+    }
+
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type AXUIElementRef = *const c_void;
+    type AXValueRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
+    const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGSize { width: f64, height: f64 }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(array: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> CFTypeRef;
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external: bool,
+        ) -> CFStringRef;
+        fn CFStringGetLength(s: CFStringRef) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(len: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(s: CFStringRef, buf: *mut u8, buf_size: isize, encoding: u32) -> bool;
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+        fn AXUIElementCopyAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: *mut CFTypeRef,
+        ) -> i32;
+        fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+        fn AXValueGetValue(value: AXValueRef, value_type: u32, out: *mut c_void) -> bool;
+    }
+
+    struct CfOwned(CFTypeRef);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0); }
+            }
+        }
+    }
+
+    unsafe fn cf_str(s: &str) -> CfOwned {
+        CfOwned(CFStringCreateWithBytes(
+            std::ptr::null(),
+            s.as_ptr(),
+            s.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            false,
+        ))
+    }
+
+    unsafe fn cf_to_string(cf: CFTypeRef) -> Option<String> {
+        if cf.is_null() || CFGetTypeID(cf) != CFStringGetTypeID() {
+            return None;
+        }
+        let len = CFStringGetLength(cf);
+        let max = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+        if max <= 1 {
+            return Some(String::new());
+        }
+        let mut buf = vec![0u8; max as usize];
+        if CFStringGetCString(cf, buf.as_mut_ptr(), max, K_CF_STRING_ENCODING_UTF8) {
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            Some(String::from_utf8_lossy(&buf[..nul]).trim().to_string())
+        } else {
+            None
+        }
+    }
+
+    unsafe fn ax_attr(el: AXUIElementRef, name: &str) -> Option<CfOwned> {
+        let attr = cf_str(name);
+        if attr.0.is_null() {
+            return None;
+        }
+        let mut out: CFTypeRef = std::ptr::null();
+        if AXUIElementCopyAttributeValue(el, attr.0, &mut out) == 0 && !out.is_null() {
+            Some(CfOwned(out))
+        } else {
+            None
+        }
+    }
+
+    unsafe fn ax_rect(el: AXUIElementRef) -> Option<(i32, i32, i32, i32)> {
+        let pos_val = ax_attr(el, "AXPosition")?;
+        let size_val = ax_attr(el, "AXSize")?;
+        let mut pt = CGPoint::new(0.0, 0.0);
+        let mut sz = CGSize::default();
+        if !AXValueGetValue(pos_val.0, K_AX_VALUE_CGPOINT_TYPE, (&mut pt as *mut CGPoint).cast()) {
+            return None;
+        }
+        if !AXValueGetValue(size_val.0, K_AX_VALUE_CGSIZE_TYPE, (&mut sz as *mut CGSize).cast()) {
+            return None;
+        }
+        let (w, h) = (sz.width.round() as i32, sz.height.round() as i32);
+        (w >= 4 && h >= 4).then_some((pt.x.round() as i32, pt.y.round() as i32, w, h))
+    }
+
+    pub(crate) fn cursor_position() -> Option<(i32, i32)> {
+        let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
+        let event = CGEvent::new(source).ok()?;
+        let pt = event.location();
+        Some((pt.x.round() as i32, pt.y.round() as i32))
+    }
+
+    /// Activates an application window on macOS via AXRaise + System Events frontmost.
+    pub(crate) fn activate_window(pid: u32, title: &str) -> Result<()> {
+        if !trusted() {
+            return Err("macOS 激活窗口需要「系统设置 → 隐私与安全性 → 辅助功能」授权 Nova".into());
+        }
+        unsafe {
+            let app = CfOwned(AXUIElementCreateApplication(pid as i32));
+            if !app.0.is_null() {
+                if let Some(windows) = ax_attr(app.0, "AXWindows") {
+                    if CFGetTypeID(windows.0) == CFArrayGetTypeID() {
+                        let count = CFArrayGetCount(windows.0);
+                        let raise = cf_str("AXRaise");
+                        for i in 0..count {
+                            let win = CFArrayGetValueAtIndex(windows.0, i);
+                            if win.is_null() { continue; }
+                            let win_title = ax_attr(win, "AXTitle").and_then(|v| cf_to_string(v.0)).unwrap_or_default();
+                            if title.is_empty() || win_title == title || count == 1 {
+                                let _ = AXUIElementPerformAction(win, raise.0);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let script = format!(
+            "tell application \"System Events\" to set frontmost of first process whose unix id is {pid} to true"
+        );
+        let status = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map_err(|e| format!("macOS 激活窗口失败：{e}"))?;
+        if !status.success() {
+            return Err("macOS 未能激活目标窗口；请确认辅助功能与自动化权限".into());
+        }
+        Ok(())
+    }
+
+    /// CJK-safe foreground paste on macOS: backs up plain text via `pbpaste`, writes via `pbcopy`,
+    /// sends Cmd+V, then restores original clipboard after a short grace window.
+    pub(crate) fn paste_text(enigo: &mut enigo::Enigo, text: &str) -> Result<()> {
+        use enigo::{Direction, Key, Keyboard};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if text.is_empty() {
+            return Ok(());
+        }
+        let backup = Command::new("pbpaste").output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("无法写入 macOS 剪贴板：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).map_err(|e| format!("写入 macOS 剪贴板失败：{e}"))?;
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("pbcopy 写入失败".into());
+        }
+        pause(20);
+        let pressed = enigo.key(Key::Meta, Direction::Press)
+            .and_then(|_| enigo.key(Key::Unicode('v'), Direction::Click));
+        let released = enigo.key(Key::Meta, Direction::Release);
+        pause(120);
+        if let Some(orig) = backup {
+            if let Ok(mut restore) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+                if let Some(mut stdin) = restore.stdin.take() {
+                    let _ = stdin.write_all(&orig);
+                }
+                let _ = restore.wait();
+            }
+        }
+        pressed.map_err(|e| e.to_string())?;
+        released.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Bounded BFS over macOS AXUIElement tree for a target PID.
+    pub(crate) fn collect_ax_elements(
+        pid: u32,
+        max_depth: usize,
+        max_items: usize,
+        filter: Option<&str>,
+    ) -> Result<Vec<AxItem>> {
+        if !trusted() {
+            return Err("macOS 控件树需要「系统设置 → 隐私与安全性 → 辅助功能」授权 Nova".into());
+        }
+        let filter_low = filter.map(str::to_lowercase);
+        let started = std::time::Instant::now();
+        let deadline = Duration::from_millis(220);
+        let mut items = Vec::new();
+        let mut visited = 0usize;
+        unsafe {
+            let app = CfOwned(AXUIElementCreateApplication(pid as i32));
+            if app.0.is_null() {
+                return Err("无法访问目标应用的可访问性树".into());
+            }
+            let Some(windows) = ax_attr(app.0, "AXWindows") else {
+                return Ok(items);
+            };
+            if CFGetTypeID(windows.0) != CFArrayGetTypeID() {
+                return Ok(items);
+            }
+            let mut queue: std::collections::VecDeque<(CfOwned, usize)> =
+                std::collections::VecDeque::new();
+            let count = CFArrayGetCount(windows.0);
+            for i in 0..count.min(4) {
+                let w = CFArrayGetValueAtIndex(windows.0, i);
+                if !w.is_null() {
+                    queue.push_back((CfOwned(CFRetain(w)), 0));
+                }
+            }
+            while let Some((el_owned, depth)) = queue.pop_front() {
+                let el = el_owned.0;
+                visited += 1;
+                if visited > 480 || started.elapsed() > deadline || items.len() >= max_items {
+                    break;
+                }
+                let role = ax_attr(el, "AXRole").and_then(|v| cf_to_string(v.0)).unwrap_or_default();
+                let title = ax_attr(el, "AXTitle").and_then(|v| cf_to_string(v.0)).unwrap_or_default();
+                let desc = ax_attr(el, "AXDescription").and_then(|v| cf_to_string(v.0)).unwrap_or_default();
+                let name = if !title.is_empty() { title } else { desc };
+                let value = ax_attr(el, "AXValue").and_then(|v| cf_to_string(v.0)).filter(|s| !s.is_empty());
+                let disabled = ax_attr(el, "AXEnabled")
+                    .filter(|v| CFGetTypeID(v.0) == CFBooleanGetTypeID())
+                    .map(|v| !CFBooleanGetValue(v.0))
+                    .unwrap_or(false);
+                let editable = !disabled && matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
+                let interactive = matches!(
+                    role.as_str(),
+                    "AXButton" | "AXTextField" | "AXTextArea" | "AXCheckBox" | "AXRadioButton"
+                        | "AXPopUpButton" | "AXMenuButton" | "AXMenuItem" | "AXLink" | "AXTab"
+                        | "AXComboBox" | "AXSearchField" | "AXSlider" | "AXRow" | "AXCell"
+                );
+                if depth > 0 && interactive && (!name.is_empty() || editable) {
+                    if let Some(rect) = ax_rect(el) {
+                        let matched = filter_low.as_deref().is_none_or(|f| {
+                            name.to_lowercase().contains(f) || role.to_lowercase().contains(f)
+                        });
+                        if matched {
+                            items.push(AxItem {
+                                role,
+                                name: name.chars().take(100).collect(),
+                                value: value.map(|v| v.chars().take(80).collect()),
+                                rect,
+                                depth,
+                                disabled,
+                                editable,
+                            });
+                            if items.len() >= max_items {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if depth < max_depth {
+                    if let Some(children) = ax_attr(el, "AXChildren") {
+                        if CFGetTypeID(children.0) == CFArrayGetTypeID() {
+                            let ccount = CFArrayGetCount(children.0).min(48);
+                            for ci in 0..ccount {
+                                let child = CFArrayGetValueAtIndex(children.0, ci);
+                                if !child.is_null() {
+                                    queue.push_back((CfOwned(CFRetain(child)), depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            drop(windows);
+        }
+        Ok(items)
+    }
 }
+
+#[cfg(target_os = "macos")]
+pub(super) use mac::{activate_window as mac_activate_window, collect_ax_elements as mac_collect_ax, cursor_position as mac_cursor_position, paste_text as mac_paste_text};
 
 #[cfg(test)]
 mod tests {

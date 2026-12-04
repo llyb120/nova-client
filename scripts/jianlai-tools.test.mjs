@@ -45,6 +45,7 @@ test('five compact desktop tools cover windows, view, act, recall, and experienc
   assert.equal(valid('jianlai_windows', { action: 'activate', windowId: 42 }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'wait', ms: 10000 }], feedback: 'none' }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'press', key: 'Enter' }] }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'drag', id: 1, toId: 2 }] }), true);
 });
 
 test('jianlai_view unifies full screenshot, zoom, and screenshot=false UIA control queries', () => {
@@ -52,18 +53,19 @@ test('jianlai_view unifies full screenshot, zoom, and screenshot=false UIA contr
     {},
     { target: 'desktop', background: false, maxEdge: 1200 },
     { target: 'window', windowId: 42, filter: '保存' },
+    { target: 'window', windowId: 42, query: '保存', crop: true },
     { target: 'monitor', monitorId: 0, controls: false },
     { target: 'zoom', zoom: { id: 5 } },
     { snapshotId: 's', imageId: 'i', zoom: { x: 0, y: 1, width: 20, height: 30, space: 'image' } },
     { windowId: 42, zoom: { x: 0, y: 1, width: 20, height: 30, space: 'source' } },
-    { screenshot: false, windowId: 42, depth: 5, maxItems: 100, filter: '确定' },
+    { screenshot: false, windowId: 42, depth: 12, maxItems: 100, filter: '确定' },
     { screenshot: false, snapshotId: 's', imageId: 'i', x: 10, y: 20 },
   ]) {
     assert.equal(valid('jianlai_view', args), true, JSON.stringify(args));
   }
   for (const bad of [
     { depth: 0 },
-    { depth: 7 },
+    { depth: 13 },
     { maxItems: 0 },
     { maxItems: 121 },
     { x: -1 },

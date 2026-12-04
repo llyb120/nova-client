@@ -100,13 +100,23 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 60,
-          "description": "按控件名/类型/automationId 关键词过滤（不区分大小写）"
+          "description": "按控件名/类型/automationId 关键词过滤（不区分大小写；与 query 同义）"
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "filter 的同义别名：按控件名/类型/automationId 关键词过滤（不区分大小写）"
+        },
+        "crop": {
+          "type": "boolean",
+          "description": "仅 screenshot=true 且提供 windowId 时可选：true 使用 Windows Graphics Capture 或紧裁剪仅截目标窗口（抗遮挡、免损失小窗分辨率），默认 false"
         },
         "depth": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 6,
-          "description": "仅 screenshot=false：控件树遍历深度（1–6，默认 3）"
+          "maximum": 12,
+          "description": "仅 screenshot=false：控件树遍历深度（1–12，默认 3）"
         },
         "maxItems": {
           "type": "integer",
@@ -166,7 +176,12 @@
               "id": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "目标控件编号（来自最新截图的 [1][2] 标注，优先使用；支持 click/double_click/move/type/scroll）"
+                "description": "目标控件编号（来自最新截图的 [1][2] 标注，优先使用；支持 click/double_click/move/drag起点/type/scroll）"
+              },
+              "toId": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "仅 drag：拖拽终点控件编号（与 toX/toY 二选一）"
               },
               "x": {
                 "type": "integer",
@@ -196,7 +211,7 @@
               },
               "clear": {
                 "type": "boolean",
-                "description": "仅 type：输入前是否 Ctrl+A + Backspace 清空，默认 false"
+                "description": "仅 type：输入前是否 Ctrl+A + Backspace 清空，默认 false（桌面聊天框/终端/编辑器不默认清空，仅明确覆盖整框时设为 true）"
               },
               "submit": {
                 "type": "boolean",

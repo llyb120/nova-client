@@ -28,7 +28,7 @@ fn check_act_items(actions: &[Value]) -> Result<(), String> {
         let allowed: &[&str] = match kind {
             "click" | "double_click" => &["action", "id", "x", "y", "button", "glide"],
             "move" => &["action", "id", "x", "y", "glide"],
-            "drag" => &["action", "x", "y", "toX", "toY", "button", "glide"],
+            "drag" => &["action", "id", "toId", "x", "y", "toX", "toY", "button", "glide"],
             "type" => &["action", "id", "x", "y", "text", "clear", "submit", "glide"],
             "press" => &["action", "key"],
             "scroll" => &["action", "id", "x", "y", "delta", "axis"],
@@ -42,10 +42,16 @@ fn check_act_items(actions: &[Value]) -> Result<(), String> {
             }
         }
         let has_id = map.contains_key("id");
+        let has_to_id = map.contains_key("toId");
         let has_x = map.contains_key("x");
         let has_y = map.contains_key("y");
+        let has_to_x = map.contains_key("toX");
+        let has_to_y = map.contains_key("toY");
         if has_x != has_y {
             return Err(format!("参数.actions[{idx}] 的 x 与 y 必须同时提供"));
+        }
+        if has_to_x != has_to_y {
+            return Err(format!("参数.actions[{idx}] 的 toX 与 toY 必须同时提供"));
         }
         match kind {
             "click" | "double_click" | "move" => {
@@ -54,8 +60,8 @@ fn check_act_items(actions: &[Value]) -> Result<(), String> {
                 }
             }
             "drag" => {
-                if !has_x || !map.contains_key("toX") || !map.contains_key("toY") {
-                    return Err(format!("参数.actions[{idx}]（drag）需要 x、y、toX、toY"));
+                if (!has_id && !has_x) || (!has_to_id && !has_to_x) {
+                    return Err(format!("参数.actions[{idx}]（drag）需要起点（id 或 x/y）和终点（toId 或 toX/toY）"));
                 }
             }
             "type" => {
@@ -111,13 +117,20 @@ pub(crate) fn arguments(name: &str, args: &Value) -> Result<Value, String> {
         }
         "jianlai_view" => {
             let map = a.as_object_mut().unwrap();
+            // Harmless alias: `query` maps cleanly to `filter` when `filter` is absent.
+            if let Some(q) = map.remove("query") {
+                if map.contains_key("filter") {
+                    return Err("参数.query 与 filter 为同义字段，请二选一".into());
+                }
+                map.insert("filter".into(), q);
+            }
             let screenshot = map.remove("screenshot").and_then(|v| v.as_bool()).unwrap_or(true);
             let target = map.remove("target").and_then(|v| v.as_str().map(str::to_owned));
             if !screenshot {
                 if map.get("background") == Some(&json!(true)) {
                     return Err("参数.screenshot=false 不支持 background=true".into());
                 }
-                for forbidden in ["zoom", "monitorId", "maxEdge", "controls", "background"] {
+                for forbidden in ["zoom", "monitorId", "maxEdge", "controls", "background", "crop"] {
                     if map.contains_key(forbidden) {
                         return Err(format!("参数.screenshot=false 不接受字段 {forbidden}"));
                     }
@@ -355,6 +368,14 @@ mod tests {
             json!({"operation": "elements", "depth": 2, "maxItems": 10, "filter": "save"})
         );
         assert_eq!(
+            arguments("jianlai_view", &json!({"screenshot": false, "depth": 10, "maxItems": 10, "query": "save"})).unwrap(),
+            json!({"operation": "elements", "depth": 10, "maxItems": 10, "filter": "save"})
+        );
+        assert_eq!(
+            arguments("jianlai_view", &json!({"target": "window", "windowId": 1, "crop": true})).unwrap(),
+            json!({"operation": "screenshot", "windowId": 1, "crop": true})
+        );
+        assert_eq!(
             arguments("jianlai_recall", &json!({"imagePath": "old.jpg"})).unwrap(),
             json!({"operation": "recall", "imagePath": "old.jpg"})
         );
@@ -368,6 +389,7 @@ mod tests {
             json!({"action": "double_click", "id": 2}),
             json!({"action": "move", "x": 10, "y": 20, "glide": false}),
             json!({"action": "drag", "x": 0, "y": 0, "toX": 20, "toY": 30, "button": "right", "glide": true}),
+            json!({"action": "drag", "id": 1, "toId": 2}),
             json!({"action": "type", "id": 4, "text": "hello", "clear": true, "submit": true}),
             json!({"action": "type", "text": ""}),
             json!({"action": "press", "key": "Ctrl+C"}),
