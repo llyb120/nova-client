@@ -8,7 +8,6 @@ mod backend_migration;
 mod jianlai;
 mod jianlai_tools;
 mod jianpu;
-mod employee;
 mod orbit;
 mod vault;
 mod layout;
@@ -24,9 +23,6 @@ mod automation_schema;
 mod lyra;
 mod lyra_complete;
 mod text_generation;
-mod miniapp_commands;
-mod miniapp_design;
-mod miniapp_window;
 mod model_cache;
 mod meteor;
 mod nova_tools_native;
@@ -262,17 +258,25 @@ fn scope_of(
 }
 
 pub(crate) fn auto_scope(state: &AppState, thread_id: &str) -> Option<AutoScope> {
-    let (scene, current, employee) = {
+    // 旧简易会话也保存过 auto_scene；不改历史。
+    if state.settings.lock().unwrap().simple_mode { return None; }
+    let (scene, current) = {
         let store = state.store.lock().unwrap();
         let thread = store.get(thread_id)?;
         let scene = thread.auto_scene.as_deref().and_then(settings::Scene::parse)?;
-        (scene, (thread.agent_kind.clone(), thread.model.clone().unwrap_or_default()), thread.employee_thread)
+        (scene, (thread.agent_kind.clone(), thread.model.clone().unwrap_or_default()))
     };
-    // 旧简易会话也保存过 auto_scene；不改历史，员工的执行场景仍需保留。
-    if !employee && state.settings.lock().unwrap().simple_mode { return None; }
-    Some(scope_of(scene, &current, |s| {
-        (!employee || employee::same_session(scene, s)).then(|| state.scene_model(s).ok()).flatten()
-    }))
+    Some(scope_of(scene, &current, |s| state.scene_model(s).ok()))
+}
+
+/// 工具调用方 → 会话：MCP 后端的 owner 为 `thread:<id>`；Lyra 的 owner 是以会话 id 结尾的归档目录。
+pub(crate) fn owner_thread(state: &AppState, owner: &str) -> Option<String> {
+    if let Some(id) = owner.strip_prefix("thread:") {
+        return Some(id.into());
+    }
+    let session = Path::new(owner).file_name()?.to_str()?;
+    let store = state.store.lock().unwrap();
+    store.threads.iter().find(|t| t.acp_session_id.as_deref() == Some(session)).map(|t| t.id.clone())
 }
 
 /// 自动模式首条消息只说明场景切换的一般语义，不把当前模型/场景写进历史消息。
@@ -328,16 +332,6 @@ fn auto_scope_skips_same_model_scenes() {
     // 三个场景同模型：直接执行，无需切换提示。
     let same = scope_of(Lightweight, &light, |_| Some(light.clone()));
     assert!(same.handoff.is_empty() && auto_mode_context(&same, &[]).is_none());
-    // 员工即使共用模型配置，也只能在轻量/编码之间共享工具和历史。
-    for scene in settings::Scene::ALL {
-        let scope = scope_of(scene, &light, |target| employee::same_session(scene, target).then(|| light.clone()));
-        assert_eq!(scope.desktop(), scene == Computer);
-        assert!(scope.handoff.is_empty());
-    }
-    let employee = scope_of(Lightweight, &light, |target| {
-        employee::same_session(Lightweight, target).then(|| (AgentKind::Lyra, target.key().into()))
-    });
-    assert_eq!(employee.handoff, vec![Coding]);
 }
 
 pub(crate) fn running_by_id(state: &AppState, thread_id: &str) -> bool {
@@ -380,18 +374,11 @@ fn run_session_auto_cleanup(app: &tauri::AppHandle) -> usize {
         remove_threads(app, &state, deletable);
     }
     let now = now_ms();
-    // 数字员工等自动运行、不进列表的会话：用户看不到也不会手动删，不受自动清理开关限制，
-    // 按同一保留时长永久删除。员工待办仍要续做的会话保留。
-    // employee.json 读不出来时不知道哪些要续做，宁可本轮不删。
-    let hidden: Vec<String> = match employee::load() {
-        Ok(e) => {
-            let pending: HashSet<String> = e.inbox.into_iter().filter_map(|todo| todo.thread_id).collect();
-            state.store.lock().unwrap().threads.iter()
-                .filter(|thread| is_hidden_auto_thread_expired(thread, now, hours) && !pending.contains(&thread.id))
-                .map(|thread| thread.id.clone()).collect()
-        }
-        Err(_) => Vec::new(),
-    };
+    // 隐藏后台会话（星尘摘要与已移除的旧数字员工会话）：用户看不到也不会手动删，不受自动清理开关限制，
+    // 按同一保留时长永久删除；运行中的会话由 collect_deletable_thread_ids 排除。
+    let hidden: Vec<String> = state.store.lock().unwrap().threads.iter()
+        .filter(|thread| is_hidden_auto_thread_expired(thread, now, hours))
+        .map(|thread| thread.id.clone()).collect();
     if !hidden.is_empty() {
         let deletable = collect_deletable_thread_ids(&state, hidden, false);
         remove_threads(app, &state, deletable);
@@ -1019,7 +1006,7 @@ async fn search_threads(state: State<'_, AppState>, query: String) -> Result<Vec
 
 fn thread_metas(state: &AppState) -> Vec<ThreadMeta> {
     // 会话自身没带 worktree 标注、但 cwd 正好是某条已知 worktree 工作目录时
-    // （在项目选择器里直接选中 worktree 目录开的会话、员工 worktree 会话等），
+    // （在项目选择器里直接选中 worktree 目录开的会话等），
     // 按 worktree 记录表现场补齐标注，避免左侧列表把 uuid 目录名当分组标题展示。
     let wt_by_path: HashMap<String, Worktree> = {
         let worktrees = state.worktrees.lock().unwrap();
@@ -3985,18 +3972,7 @@ fn send_prompt(
     text: String,
     images: Option<Vec<PromptImage>>,
 ) -> Result<(), String> {
-    dispatch_user_prompt(&app, thread_id, text, images.unwrap_or_default())
-}
-
-/// 用户明确续发才重接员工任务；系统重试/接力仍必须先由员工调度登记。
-pub(crate) fn dispatch_user_prompt(
-    app: &tauri::AppHandle,
-    thread_id: String,
-    text: String,
-    images: Vec<PromptImage>,
-) -> Result<(), String> {
-    if employee::resume_prompt(app, &thread_id, &text, &images)? { return Ok(()); }
-    dispatch_prompt(app, thread_id, text, images)
+    dispatch_prompt(&app, thread_id, text, images.unwrap_or_default())
 }
 
 pub(crate) fn dispatch_prompt(
@@ -4191,7 +4167,7 @@ fn truncate_thread(
             let prompt = prompt.unwrap_or_default();
             // 恢复完成后与 Composer 共用前端命令展开及模式设置入口。
             let result = if server::is_headless() {
-                dispatch_user_prompt(&background_app, thread_id.clone(), prompt, images)
+                dispatch_prompt(&background_app, thread_id.clone(), prompt, images)
             } else {
                 background_app.emit(
                     remote::EV_REMOTE_PROMPT_DISPATCH,
@@ -4371,7 +4347,6 @@ async fn cancel_single_turn(
 
 #[tauri::command]
 async fn respond_permission(
-    window: tauri::Window,
     state: State<'_, AppState>,
     request_key: String,
     option_id: String,
@@ -4382,11 +4357,6 @@ async fn respond_permission(
         .guest_respond_permission(&request_key, &option_id)
     {
         return Ok(());
-    }
-    if request_key.starts_with("employee-") {
-        // 排查“没点却被拒绝”：记下是哪个窗口、选了什么。
-        eprintln!("[employee] 接管询问 {request_key} 收到回应「{option_id}」，来自窗口 {}", window.label());
-        return employee::respond_takeover(&request_key, &option_id);
     }
     if request_key.starts_with("agy-elicit-") {
         return state.antigravity.respond_permission(&request_key, &option_id).await;
@@ -4647,28 +4617,6 @@ fn share_thread(state: State<'_, AppState>, thread_id: String, to: String) -> Re
     state.relay.share_thread(&thread_id, &to)
 }
 
-/// 观星台团队应用库：id 为空列出元数据，否则取单个应用定义（应用窗口不在命令白名单内）。
-#[tauri::command]
-async fn team_miniapps(state: State<'_, AppState>, id: Option<String>) -> Result<Value, String> {
-    if !state.relay.is_configured() {
-        return Err("团队应用库需要先配置团队中转站".into());
-    }
-    state.relay.team_miniapps(id.as_deref()).await
-}
-
-#[tauri::command]
-async fn team_miniapp_publish(state: State<'_, AppState>, id: Option<String>, app: Value) -> Result<Value, String> {
-    if !state.relay.is_configured() {
-        return Err("共享到团队需要先配置团队中转站".into());
-    }
-    state.relay.team_miniapp_publish(id.as_deref(), app).await
-}
-
-#[tauri::command]
-async fn team_miniapp_remove(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.relay.team_miniapp_remove(&id).await
-}
-
 /// 高级分享：用所选后端 + 模型（默认轻量化场景）按提示词处理会话，跑完自动分享结果
 #[tauri::command]
 fn advanced_share(
@@ -4688,9 +4636,8 @@ fn advanced_share(
     )
 }
 
-/// 旧场景路径的失效切换；员工只由 employee 调度重试，不能在此脱离任务重发。
-/// 普通 Lyra 自动会话由运行时在原会话内部 fallback，退出恢复初始模型；外部不可重发或改基准模型。
-/// 旧场景子会话仍由 lyra::session::scene_loop 处理。
+/// 旧场景路径的失效切换；普通 Lyra 自动会话由运行时在原会话内部 fallback，退出恢复初始模型，
+/// 外部不可重发或改基准模型。旧场景子会话仍由 lyra::session::scene_loop 处理。
 #[tauri::command]
 fn auto_failover(app: tauri::AppHandle, state: State<'_, AppState>, thread_id: String) -> Result<bool, String> {
     if running_by_id(&state, &thread_id) {
@@ -4700,10 +4647,9 @@ fn auto_failover(app: tauri::AppHandle, state: State<'_, AppState>, thread_id: S
         let store = state.store.lock().unwrap();
         let thread = store.get(&thread_id).ok_or("线程不存在")?;
         let Some(scene) = thread.auto_scene.as_deref().and_then(settings::Scene::parse) else { return Ok(false) };
-        // 员工只由任务调度退避/换段自愈，不能在普通聊天入口另起一轮孤立重试。
         if thread.employee_thread { return Ok(false); }
         // 场景和 root fallback 均由 Lyra 运行时处理，只重试下一请求，不重放用户提示或已执行工具。
-        if thread.agent_kind == AgentKind::Lyra && !thread.employee_thread {
+        if thread.agent_kind == AgentKind::Lyra {
             return Ok(false);
         }
         if thread.stage_source_thread_id.is_some() || thread.agent_kind == AgentKind::Unsupported {
@@ -4735,42 +4681,6 @@ fn auto_failover(app: tauri::AppHandle, state: State<'_, AppState>, thread_id: S
     let _ = app.emit(acp::EV_THREADS, json!({}));
     dispatch_prompt(&app, thread_id, text, images)?;
     Ok(true)
-}
-
-fn miniapp_validate_text(text: &str, max_bytes: usize) -> Result<(), String> {
-    if text.trim().is_empty() {
-        return Err("文本不能为空".into());
-    }
-    if text.len() > max_bytes {
-        return Err(format!("文本不能超过 {max_bytes} UTF-8 字节"));
-    }
-    Ok(())
-}
-
-/// 每个轻应用独立、持久的无工具设计会话，仅允许主窗口调用。
-#[tauri::command]
-async fn miniapp_generate(
-    window: tauri::WebviewWindow,
-    state: State<'_, AppState>,
-    app_id: String,
-    prompt: String,
-    images: Option<Vec<threads::PromptImage>>,
-) -> Result<String, String> {
-    miniapp_design::generate(window, state, app_id, prompt, images.unwrap_or_default()).await
-}
-
-#[cfg(test)]
-#[test]
-fn miniapp_text_limits_are_utf8_bytes() {
-    for limit in [160_000, 180 * 1024] {
-        assert!(miniapp_validate_text("", limit).is_err());
-        assert!(miniapp_validate_text(" \r\n\t\u{3000}", limit).is_err());
-        let mut text = "中".repeat(limit / 3) + &"a".repeat(limit % 3);
-        assert_eq!(text.len(), limit);
-        assert!(miniapp_validate_text(&text, limit).is_ok());
-        text.push('a');
-        assert!(miniapp_validate_text(&text, limit).is_err());
-    }
 }
 
 /// 接收一条分享，在指定目录新建本地会话，返回新会话 id
@@ -5406,7 +5316,6 @@ pub fn run() {
             relay.restart();
             // server 侧远程会话：空闲只做命令长轮询；运行中按全量 + 增量同步。
             remote::start(app.handle().clone());
-            employee::start(app.handle().clone());
             layout::start(app.handle().clone());
             // `Nova server config/project ...` 由独立管理进程写盘；运行实例监听提交标记，
             // 无需重启即可同步设置、环境变量与项目白名单。
@@ -5443,7 +5352,7 @@ pub fn run() {
                 }
             });
 
-            // 已暂存新版本且当前空闲（没有会话运行、没有员工任务执行）时：桌面端弹窗确认；
+            // 已暂存新版本且当前空闲（没有会话运行）时：桌面端弹窗确认；
             // 无头模式没有可交互前端，因此满足同样条件后直接应用并重启。桌面端每版本只提示一次。
             let prompt_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -5482,21 +5391,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(|invoke| {
-            if !miniapp_window::allows_command(invoke.message.webview().label(), invoke.message.command()) {
-                invoke.resolver.reject("观星台运行窗口不允许此命令");
-                return true;
-            }
-            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
-            miniapp_commands::miniapp_command_start,
-            miniapp_commands::miniapp_command_status,
-            miniapp_commands::miniapp_command_cancel,
-            miniapp_window::miniapp_open,
-            miniapp_window::miniapp_scene_model,
-            miniapp_window::miniapp_show_thread,
-            miniapp_window::miniapp_pending_permissions,
-            miniapp_window::miniapp_browser_triggers,
-            miniapp_window::miniapp_take_launch,
+        .invoke_handler(tauri::generate_handler![
             meteor::meteor_open,
             meteor::meteor_context,
             meteor::meteor_submit,
@@ -5516,7 +5411,6 @@ pub fn run() {
             taskbar_status::taskbar_bubble_place,
             taskbar_status::taskbar_ask,
             taskbar_status::taskbar_ask_place,
-            taskbar_status::taskbar_ask_hide,
             taskbar_status::taskbar_bubble_hide,
             taskbar_status::taskbar_bubble_activate,
             taskbar_status::taskbar_bubble_open,
@@ -5524,11 +5418,6 @@ pub fn run() {
             taskbar_status::taskbar_bubble_reply,
             taskbar_status::taskbar_quick,
             layout::layout_cmd,
-            employee::employee_get,
-            employee::employee_set,
-            employee::employee_do,
-            employee::employee_say,
-            employee::starlink_call,
             vault::vault_list,
             vault::vault_save,
             vault::vault_delete,
@@ -5669,13 +5558,9 @@ pub fn run() {
             list_achievements,
             get_relay_inbox,
             share_thread,
-            team_miniapps,
-            team_miniapp_publish,
-            team_miniapp_remove,
             advanced_share,
             auto_failover,
             generate_thread_title,
-            miniapp_generate,
             accept_share,
             decline_share,
             list_roaming_folders,
@@ -5702,9 +5587,7 @@ pub fn run() {
             sync_skills,
             get_automation_mcp_status,
             regenerate_automation_mcp_token
-            ];
-            handler(invoke)
-        })
+        ])
         .build(context)
         .expect("Nova 启动失败")
         .run(|app, event| {

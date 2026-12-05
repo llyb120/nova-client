@@ -77,8 +77,6 @@ pub fn tool_set(
         for desktop in crate::jianlai_tools::definitions() {
             tools.push(Tool { name: desktop["name"].as_str().unwrap(), description: desktop["description"].as_str().unwrap().into(), parameters: schema(desktop["parameters"].clone()) });
         }
-        let employee = crate::employee::tool_definition();
-        tools.push(Tool { name: "employee", description: employee["description"].as_str().unwrap().into(), parameters: schema(employee["inputSchema"].clone()) });
         let vault = crate::vault::tool_definition();
         tools.push(Tool { name: "vault", description: vault["description"].as_str().unwrap().into(), parameters: schema(vault["inputSchema"].clone()) });
         for browser in crate::browser::tools::definitions() {
@@ -2048,13 +2046,6 @@ async fn execute_inner(
         name if crate::jianlai_tools::is_tool(name) => {
             if shell.is_none() { return ToolOutcome::error("当前为只读模式，剑来不可用"); }
             execute_visual(root, name, args, owner, cancelled).await
-        }
-        "employee" => {
-            if shell.is_none() { return ToolOutcome::error("当前为只读模式，员工工具不可用"); }
-            match crate::employee::execute_tool(args, owner) {
-                Ok(value) => ToolOutcome::text(value.to_string()).with_details(value),
-                Err(error) => ToolOutcome::error(error),
-            }
         }
         "vault" => {
             if shell.is_none() { return ToolOutcome::error("当前为只读模式，密码本工具不可用"); }

@@ -21,7 +21,6 @@ use base64::Engine;
 use flate2::read::DeflateDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -37,7 +36,6 @@ use tokio::time::{sleep, timeout, Duration, Instant};
 use crate::acp::{EV_PERMISSION, EV_PERMISSION_RESOLVED, EV_THREADS, EV_TURN, EV_UPDATE};
 
 pub const EV_RELAY_STATUS: &str = "relay:status";
-pub const EV_TEAM_MINIAPPS: &str = "relay:miniapps";
 pub const EV_RELAY_PEERS: &str = "relay:peers";
 pub const EV_RELAY_INBOX: &str = "relay:inbox";
 /// guest 侧：收到对端（host）回传的可选模型/模式列表，前端据此缓存并在漫游时选用对方的模型
@@ -523,7 +521,6 @@ impl RelayManager {
         self.publish_folders();
         self.rebuild_hosted();
         self.resync_guest_threads();
-        crate::employee::resend_help();
     }
 
     fn consume_v2_sse_events(&self, events: Vec<String>) -> Result<(), String> {
@@ -589,9 +586,6 @@ impl RelayManager {
             }
             "remote.device" => crate::remote::publish_main_sse(env.data),
             "share" => self.on_share(&env),
-            "miniapps.changed" => {
-                let _ = self.app.emit(EV_TEAM_MINIAPPS, env.data);
-            }
             // guest -> host
             "roaming.create" => self.on_roaming_create(&env),
             "roaming.prompt" => self.on_roaming_prompt(&env),
@@ -615,10 +609,6 @@ impl RelayManager {
             "roaming.snapshot" => self.on_roaming_snapshot(&env),
             "roaming.title" => self.on_roaming_title(&env),
             "roaming.error" => self.on_roaming_error(&env),
-            // StarLink：团队里的数字员工
-            kind if kind.starts_with("starlink.") => {
-                crate::employee::on_message(&self.app, &env.from, &env.from_name, kind, env.data)
-            }
             _ => {}
         }
     }
@@ -892,59 +882,6 @@ impl RelayManager {
             .and_then(|m| m.as_array())
             .cloned()
             .unwrap_or_default())
-    }
-
-    fn team_request(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-    ) -> Result<reqwest::RequestBuilder, String> {
-        let (server, token, name) = self.cfg().ok_or("未配置中转站 token")?;
-        let groups = self.groups_csv();
-        Ok(self
-            .http
-            .request(method, format!("{server}{path}"))
-            .header("Authorization", format!("Bearer {token}"))
-            .header("X-Relay-Device", &self.device_id)
-            .query(&[("name", name), ("groups", groups)])
-            .timeout(Duration::from_secs(60)))
-    }
-
-    // ---- 观星台团队应用库（按首个群组共享，只有发布者能更新/下架）----
-
-    /// id 为空列出元数据 `{apps:[...]}`；否则取单个应用（含定义 `app`）。
-    pub async fn team_miniapps(&self, id: Option<&str>) -> Result<Value, String> {
-        let mut request = self.team_request(reqwest::Method::GET, "/v2/miniapps")?;
-        if let Some(id) = id {
-            request = request.query(&[("id", id)]);
-        }
-        decode_relay_json(request.send().await.map_err(|e| e.to_string())?).await
-    }
-
-    /// 新建（id 为空）或更新自己发布的应用，返回元数据。
-    pub async fn team_miniapp_publish(&self, id: Option<&str>, app: Value) -> Result<Value, String> {
-        let response = self
-            .team_request(reqwest::Method::POST, "/v2/miniapps/publish")?
-            .json(&json!({ "id": id.unwrap_or_default(), "app": app }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        decode_relay_json(response).await
-    }
-
-    pub async fn team_miniapp_remove(&self, id: &str) -> Result<(), String> {
-        let response = self
-            .team_request(reqwest::Method::POST, "/v2/miniapps/remove")?
-            .json(&json!({ "id": id }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        decode_relay_json::<Value>(response).await.map(|_| ())
-    }
-
-    /// 中转站是否已配置（用于判断能否使用共享账本）。
-    pub fn is_configured(&self) -> bool {
-        self.cfg().is_some()
     }
 
     /// 上报本机「允许漫游」的目录列表
@@ -3313,20 +3250,6 @@ pub async fn probe_relay(server: &str, token: &str, groups: &str) -> Result<i64,
         })
         .unwrap_or(0);
     Ok(online)
-}
-
-async fn decode_relay_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, String> {
-    let status = response.status();
-    let body = response.text().await.map_err(|error| error.to_string())?;
-    if !status.is_success() {
-        let message = body.trim();
-        return Err(if message.is_empty() {
-            format!("HTTP {status}")
-        } else {
-            message.to_string()
-        });
-    }
-    serde_json::from_str(&body).map_err(|error| error.to_string())
 }
 
 fn relay_display_name(s: &Settings) -> String {

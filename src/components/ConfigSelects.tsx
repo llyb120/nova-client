@@ -228,8 +228,7 @@ export function groupedModelOptions(
 
 /** 单独的「模型（含后端）」下拉——与新会话完全一致的选择器。
  *  二级：模型名 → 供应商+模型全名，收藏置顶；同系列只留最高版本。
- *  思考强度在模型之后再多一级（不选则用默认强度）。多后端时值里仍编码 agentKind。
- *  工作模型与巡查/心跳模型共用此组件。 */
+ *  思考强度在模型之后再多一级（不选则用默认强度）。多后端时值里仍编码 agentKind。 */
 export function ModelPicker(props: {
   agentKind: AgentKind;
   agentKinds?: AgentKind[];
@@ -349,7 +348,7 @@ export function ModelPicker(props: {
   );
 }
 
-/** 会话模式 + 模型两个下拉。模型部分复用 ModelPicker（与新会话/巡查模型一致）。 */
+/** 会话模式 + 模型两个下拉。模型部分复用 ModelPicker（与新会话模型选择器一致）。 */
 export function ConfigSelects(props: {
   agentKind: AgentKind;
   /** 可切换的后端列表（已启用）；提供后始终展示后端一级，再按需加载其模型 */

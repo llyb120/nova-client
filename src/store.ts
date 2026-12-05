@@ -177,7 +177,7 @@ interface AppStore {
   expanded: Record<string, boolean>;
   titleTyping: Record<string, boolean>;
   /** 主区域视图（currentId 非空时优先显示会话，与本字段无关） */
-  view: "home" | "knowledge" | "employee" | "jianpu" | "miniapps";
+  view: "home" | "knowledge" | "jianpu";
   pendingNewSessionSeed: PendingNewSessionSeed | null;
   homeComposerFocusAt: number;
   theme: ThemePref;
@@ -3310,7 +3310,7 @@ export async function initStore() {
             : suspendFireRelay(e.payload.threadId, manuallyInterrupted);
           void action.catch((error) => console.error("Fire relay failed", error));
         }
-        // 兼容独立场景/员工入口；普通 Lyra 自动会话由运行时临时换模，后端拒绝这里的重发。
+        // 兼容独立场景入口；普通 Lyra 自动会话由运行时临时换模，后端拒绝这里的重发。
         const failedAgent = threadId === state.currentId
           ? state.agentKind
           : state.threads.find((thread) => thread.id === threadId)?.agentKind;

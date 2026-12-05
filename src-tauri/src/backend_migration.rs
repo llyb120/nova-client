@@ -130,7 +130,7 @@ pub(crate) fn migrate(root: &Path, store: &mut ThreadStore, settings: &mut Setti
     for thread in &store.threads {
         if !matches!(thread.agent_kind, AgentKind::Legacy(_)) { continue; }
         if thread.is_roaming_guest() { continue; } // The execution host owns its provider configuration.
-        if thread.experience_thread || thread.terminal_thread { continue; } // 已移除的训练/演进会话及终端会话：不再迁移报错。
+        if thread.experience_thread || thread.employee_thread || thread.terminal_thread { continue; } // 已移除的训练/数字员工会话、隐藏后台会话及终端会话：不再迁移报错。
         match thread_target(root, &mut migration, thread) {
             Ok(model) => plans.push((thread.id.clone(), model)),
             Err(error) => {
@@ -223,8 +223,11 @@ mod tests {
         let mut thread = Thread::new(".".into(), AgentKind::Legacy("codex".into()), None, None, None, false);
         thread.experience_thread = true;
         store.threads.push(thread);
+        let mut hidden = Thread::new(".".into(), AgentKind::Legacy("codex".into()), None, None, None, false);
+        hidden.employee_thread = true;
+        store.threads.push(hidden);
         assert!(migrate(root.path(), &mut store, &mut Settings::default()).unwrap().is_empty());
-        assert!(store.threads[0].items.is_empty());
+        assert!(store.threads[0].items.is_empty() && store.threads[1].items.is_empty());
     }
 
     #[test]

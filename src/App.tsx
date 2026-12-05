@@ -23,8 +23,6 @@ import { syncWorkspaceOpen } from "./workspaceLayout";
 const TerminalSessionView = lazy(() => import("./components/TerminalSessionView"));
 const KnowledgeGraphView = lazy(() => import("./components/KnowledgeGraphView"));
 const JianpuView = lazy(() => import("./components/JianpuView"));
-const EmployeeView = lazy(() => import("./components/EmployeeView"));
-const MiniAppsView = lazy(() => import("./components/MiniAppsView"));
 
 function SettingsLoadingModal(props: { onClose: () => void }) {
   return (
@@ -109,9 +107,7 @@ export default function App() {
   const [showUpdate, setShowUpdate] = createSignal(false);
   const [showInbox, setShowInbox] = createSignal(false);
   createEffect(
-    () => (state.view === "knowledge" && !state.settings?.knowledgeGraphEnabled)
-      || (state.view === "employee" && !state.settings?.employeeEnabled)
-      || (state.view === "miniapps" && !state.settings?.miniappsEnabled),
+    () => state.view === "knowledge" && !state.settings?.knowledgeGraphEnabled,
     disabled => { if (disabled) setView("home"); },
   );
   // 侧栏开合跟着会话走：切走时记下、切回来恢复，不在会话之间串。
@@ -121,8 +117,6 @@ export default function App() {
     setShortcutRecordingActive(false);
     void initStore();
     initLayoutEvents();
-    // Chrome page launchers follow the published library from startup, not only after visiting the studio.
-    void import("./miniapps").then(m => m.syncBrowserTriggers()).catch(() => {});
 
     // Native global shortcut events also arrive while the WebView is unfocused/minimized.
     let disposed = false;
@@ -135,13 +129,11 @@ export default function App() {
     onGlobalShortcut("session-shortcut:new-session", () => openNewSession(selectedChatText()));
     onGlobalShortcut("session-shortcut:open-unread", () => void openNextUnreadThread());
     // Butterfly 快捷入口：关闭当前会话并切换主区域。
-    void listen<{ view: "knowledge" | "miniapps"; appId?: string; run?: boolean; create?: boolean }>("nova:open-view", event => {
+    void listen<{ view: "knowledge" }>("nova:open-view", event => {
       const view = event.payload?.view;
-      if (view !== "knowledge" && view !== "miniapps") return;
-      if (view === "miniapps") sessionStorage.setItem("nova:miniapps:open", JSON.stringify(event.payload));
+      if (view !== "knowledge") return;
       closeThread();
       setView(view);
-      if (view === "miniapps") window.dispatchEvent(new Event("nova:miniapps-open"));
     })
       .then(remove => { if (disposed) remove(); else unlistens.push(remove); });
     return () => {
@@ -183,16 +175,8 @@ export default function App() {
         when={state.currentId}
         fallback={
           <Show when={state.view === "knowledge" && state.settings?.knowledgeGraphEnabled} fallback={
-            <Show when={state.view === "employee" && state.settings?.employeeEnabled} fallback={
-              <Show when={state.view === "jianpu"} fallback={
-                <Show when={state.view === "miniapps" && state.settings?.miniappsEnabled} fallback={<HomeView />}>
-                  <Loading><MiniAppsView /></Loading>
-                </Show>
-              }>
-                <Loading><JianpuView /></Loading>
-              </Show>
-            }>
-              <Loading><EmployeeView /></Loading>
+            <Show when={state.view === "jianpu"} fallback={<HomeView />}>
+              <Loading><JianpuView /></Loading>
             </Show>
           }>
             <Loading><KnowledgeGraphView /></Loading>

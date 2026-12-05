@@ -15,7 +15,7 @@ let titlebarHost: HTMLDivElement | undefined;
 let titlebarRevision = 0;
 export { titlebarSide, titlebarTabs, titlebarView };
 
-/** 各页面只迁移原有顶栏；独立应用窗口没有主标题栏时不挂载。 */
+/** 各页面迁移原有顶栏到主标题栏。 */
 export function TitleBarPortal(props: { children: JSX.Element }) {
   const revision = ++titlebarRevision;
   let staging: HTMLDivElement | undefined;

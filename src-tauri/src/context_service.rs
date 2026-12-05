@@ -89,9 +89,6 @@ fn dispatch(request: ContextRequest, token: &str) -> Result<Value, String> {
                 .await
         });
     }
-    if request.method == "employee" {
-        return crate::employee::execute_tool(&params, &request.owner);
-    }
     if matches!(request.method.as_str(), "generate_image" | "edit_image") {
         // dispatch 已在阻塞工作线程运行；图片请求不阻塞常驻服务的其它连接。
         return tokio::runtime::Builder::new_current_thread().enable_all().build()

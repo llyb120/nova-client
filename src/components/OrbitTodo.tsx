@@ -21,7 +21,7 @@ const ago = (ms: number) => {
   return new Date(ms).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
 };
 
-/** 星轨：Butterfly 里的待办清单。回车连续添加，点圆圈完成，点文字就地修改；数字员工可订阅它的更新。 */
+/** 星轨：Butterfly 里的待办清单。回车连续添加，点圆圈完成，点文字就地修改。 */
 export default function OrbitTodo(props: { active: boolean }) {
   const [items, setItems] = createStore<Item[]>([]);
   const [filter, setFilter] = createSignal<Filter>("all");

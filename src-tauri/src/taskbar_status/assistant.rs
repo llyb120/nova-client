@@ -256,7 +256,7 @@ pub(crate) fn taskbar_assistant_sessions(app: tauri::AppHandle) -> Result<Vec<Se
     } else { HashSet::new() };
     let show_mcp = state.settings.lock().unwrap().show_automation_mcp_sessions;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    // Only the user's own top-level sessions: no employee runs, and no internally spawned
+    // Only the user's own top-level sessions: no hidden background/legacy sessions, and no internally spawned
     // children (Stage/scene handoff carry a parent_thread_id).
     let mut threads: Vec<_> = store.threads.iter().filter(|t| eligible(t) && t.visible_in_history(show_mcp) && t.parent_thread_id.is_none())
         .filter_map(|t| {

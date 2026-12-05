@@ -675,7 +675,7 @@ pub struct Thread {
     /// 旧版本训练记录标记：仅为保持本地隔离而兼容，不再创建此类会话。
     #[serde(default)]
     pub experience_thread: bool,
-    /// 数字员工会话：不进普通会话列表，只在员工页「最近运行」里出现。
+    /// 隐藏后台会话标记（星尘摘要与兼容旧版数字员工会话）：不进普通会话列表与远程同步。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub employee_thread: bool,
     /// 由主会话调度的子 Agent 执行记录；前端仅供查看。
@@ -1299,7 +1299,7 @@ pub struct ThreadMeta {
     /// 兼容旧版本训练记录，避免混入普通历史。
     #[serde(default)]
     pub experience_thread: bool,
-    /// 数字员工会话：不进普通会话列表，只在员工页「最近运行」里出现。
+    /// 隐藏后台会话标记（星尘摘要与兼容旧版数字员工会话）：不进普通会话列表与远程同步。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub employee_thread: bool,
     /// 由主会话调度的子 Agent 执行记录；前端仅供查看。

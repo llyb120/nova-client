@@ -37,7 +37,7 @@ pub struct ModelTarget {
     pub model: String,
 }
 
-/// 预设场景：自动模式、Stage、Butterfly/Meteor/员工等入口按场景取模型。
+/// 预设场景：自动模式、Stage、Butterfly/Meteor 等入口按场景取模型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scene {
     Lightweight,
@@ -259,7 +259,7 @@ pub struct Settings {
     pub checkpoint_enabled: bool,
     /// 新会话默认模式（统一模式 build / plan，空 = 跟随 agent 默认；旧值 bypass 视同 build）
     pub default_mode: String,
-    /// 场景模型：轻量化（标题/摘要/Stage/Butterfly/Meteor/员工）、编码、剑来。
+    /// 场景模型：轻量化（标题/摘要/Stage/Butterfly/Meteor）、编码、剑来。
     pub scene_models: SceneModels,
     /// 打开文件用的编辑器命令（cursor / code / zed / windsurf 等，依赖 PATH）
     pub editor: String,
@@ -323,10 +323,6 @@ pub struct Settings {
     pub session_auto_cleanup_hours: u32,
     /// 在标题栏显示操作知识图谱入口，默认关闭。
     pub knowledge_graph_enabled: bool,
-    /// 在标题栏显示数字员工入口，默认关闭。
-    pub employee_enabled: bool,
-    /// 在标题栏显示观星台入口，默认关闭。
-    pub miniapps_enabled: bool,
     /// 上下文检索：none / fast。旧配置中的 super 会在加载时迁移为 fast。
     pub context_retrieval_mode: ContextRetrievalMode,
     /// Lyra 上下文压缩：acp（默认）/ legacy。对新启动的会话生效。
@@ -410,8 +406,6 @@ impl Default for Settings {
             session_auto_cleanup_enabled: false,
             session_auto_cleanup_hours: 24 * 30,
             knowledge_graph_enabled: false,
-            employee_enabled: false,
-            miniapps_enabled: false,
             context_retrieval_mode: ContextRetrievalMode::None,
             context_compaction: ContextCompaction::Acp,
             project_memory_enabled: true,

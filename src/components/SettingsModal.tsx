@@ -649,8 +649,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     s?.sessionAutoCleanupHours ?? 24 * 30,
   );
   const [knowledgeGraphEnabled, setKnowledgeGraphEnabled] = createSignal(s?.knowledgeGraphEnabled ?? false);
-  const [employeeEnabled, setEmployeeEnabled] = createSignal(s?.employeeEnabled ?? false);
-  const [miniappsEnabled, setMiniappsEnabled] = createSignal(s?.miniappsEnabled ?? false);
   const [simpleMode, setSimpleMode] = createSignal(s?.simpleMode === true);
   const [historyDisplayMode, setHistoryDisplayMode] = createSignal<"project" | "time">(
     s?.historyDisplayMode === "time" ? "time" : "project",
@@ -1135,8 +1133,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     sessionAutoCleanupEnabled: sessionAutoCleanupEnabled(),
     sessionAutoCleanupHours: Math.max(1, Math.floor(sessionAutoCleanupHours() || 24 * 30)),
     knowledgeGraphEnabled: knowledgeGraphEnabled(),
-    employeeEnabled: employeeEnabled(),
-    miniappsEnabled: miniappsEnabled(),
     simpleMode: simpleMode(),
     historyDisplayMode: historyDisplayMode(),
     customEnvVars: Object.fromEntries(
@@ -1656,7 +1652,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
             <section class="settings-group">
               <h3 class="settings-group-title">场景模型</h3>
               <p class="settings-group-desc">
-                每个场景按顺序使用第一个可用的模型，失效时自动切换到下一个。自动模式以轻量化模型开局，在同一会话内按需临时切换编码或剑来模型，工作完成后自动切回原模型，不另开场景会话。轻量化场景还用于标题、摘要、上下文压缩、/stage、Butterfly、Meteor 和数字员工。每个场景至少配置一个模型。
+                每个场景按顺序使用第一个可用的模型，失效时自动切换到下一个。自动模式以轻量化模型开局，在同一会话内按需临时切换编码或剑来模型，工作完成后自动切回原模型，不另开场景会话。轻量化场景还用于标题、摘要、上下文压缩、/stage、Butterfly 和 Meteor。每个场景至少配置一个模型。
               </p>
               <For each={SCENES}>
                 {(scene) => (
@@ -2392,22 +2388,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 <span>显示知识图谱</span>
               </label>
               <p class="field-hint">默认关闭。开启后在标题栏显示入口，以向四周展开的操作树查看已记录的路径、下一步分支和可完成的目标。</p>
-            </section>
-            <section class="settings-group">
-              <h3 class="settings-group-title">数字员工</h3>
-              <label class="backend-switch">
-                <input type="checkbox" checked={employeeEnabled()} onChange={(e) => setEmployeeEnabled(e.currentTarget.checked)} />
-                <span>显示数字员工</span>
-              </label>
-              <p class="field-hint">默认关闭。开启后在标题栏显示入口。</p>
-            </section>
-            <section class="settings-group">
-              <h3 class="settings-group-title">观星台</h3>
-              <label class="backend-switch">
-                <input type="checkbox" checked={miniappsEnabled()} onChange={(e) => setMiniappsEnabled(e.currentTarget.checked)} />
-                <span>显示观星台</span>
-              </label>
-              <p class="field-hint">默认关闭。开启后在标题栏显示入口。</p>
             </section>
             <section class="settings-group">
               <h3 class="settings-group-title">上下文机制</h3>

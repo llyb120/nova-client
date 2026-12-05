@@ -385,10 +385,10 @@ fn lenient_object(raw: &str) -> Option<Value> {
     serde_json::from_str::<Value>(s).ok().filter(Value::is_object)
 }
 
-/// 工具调用方 → 会话，沿用员工工具的 owner 约定。
+/// 工具调用方 → 会话。
 pub fn execute(name: &str, args: &Value, owner: &str) -> Result<Value, String> {
     let app = APP.get().ok_or("布局功能尚未就绪")?;
-    let thread = crate::employee::owner_thread(&app.state::<AppState>(), owner).ok_or("找不到调用方会话")?;
+    let thread = crate::owner_thread(&app.state::<AppState>(), owner).ok_or("找不到调用方会话")?;
     match name {
         "layout_submit" => submit(&thread, args),
         _ => Err(format!("未知布局工具：{name}")),

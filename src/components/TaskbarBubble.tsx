@@ -45,8 +45,6 @@ const icon = (d: string, size = 22) => (
   <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true"><path d={d} fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>
 );
 const ICONS = {
-  plus: "M12 5v14M5 12h14",
-  app: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   brush: "M4 20l4.5-1.2L19 8.3a2.1 2.1 0 00-3-3L5.5 15.8 4 20zM14.5 6.8l3 3",
   stop: "M7 7h10v10H7z",
   graph: "M6 7a2 2 0 100-.01M18 6a2 2 0 100-.01M12 18a2 2 0 100-.01M7.6 8.2l3.2 7.8M16.4 7.2l-3.2 8.8M8 6.6h8",
@@ -55,28 +53,6 @@ const ICONS = {
 /** One persistent panel, independent of session keys and native show/hide cycles. */
 function Panel(props: { card?: Card; data: PanelData; tab: Tab; setTab: (tab: Tab) => void; session: JSX.Element; active: boolean; focusRequest: number; permissionCount: number; onClose: () => void; reload: () => void }) {
   const [error, setError] = createSignal("");
-  const [miniApps, setMiniApps] = createSignal<{ id: string; name: string; version?: number }[]>([]);
-  const loadMiniApps = () => {
-    try {
-      const stored: unknown = JSON.parse(localStorage.getItem("nova:miniapps:v1") ?? "[]");
-      setMiniApps(Array.isArray(stored) ? stored
-        .filter(app => typeof app?.id === "string" && app.id.length === 36
-          && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(app.id)
-          && typeof app?.published?.name === "string")
-        .map(app => ({ id: app.id, name: app.published.name, version: Number.isInteger(app.publishedVersion) ? app.publishedVersion : undefined })) : []);
-    } catch {
-      // Storage is read-only here; malformed/unavailable data must not hide the fixed actions.
-      setMiniApps([]);
-    }
-  };
-  onSettled(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (!event.key || event.key === "nova:miniapps:v1") loadMiniApps();
-    };
-    window.addEventListener("storage", onStorage);
-    loadMiniApps();
-    return () => window.removeEventListener("storage", onStorage);
-  });
   const run = async (action: string) => {
     setError("");
     try {
@@ -86,55 +62,15 @@ function Panel(props: { card?: Card; data: PanelData; tab: Tab; setTab: (tab: Ta
     }
     props.reload();
   };
-  // 星海 apps can be dragged out of the card: release outside launches with a screenshot of that spot.
-  let card: HTMLDivElement | undefined;
-  let drag: { id: string; x: number; y: number; moved: boolean; cancelled?: boolean } | undefined;
-  let dragged = false;
-  const [dropHint, setDropHint] = createSignal<{ name: string; outside: boolean } | null>(null);
-  // A right click cancels: seen here while the pointer is captured, and by the native ripple tracker outside.
-  const cancelDrag = () => { if (drag?.moved) { drag.cancelled = true; setDropHint(null); } };
-  onSettled(() => {
-    const off = listen("taskbar-bubble:drag-cancel", cancelDrag);
-    return () => { void off.then(remove => remove()); };
-  });
-  const outsideCard = (event: PointerEvent) => {
-    const r = card!.getBoundingClientRect();
-    return event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom;
-  };
-  const dragHandlers = (app: { id: string; name: string }) => ({
-    onPointerDown: (event: PointerEvent) => {
-      if (event.button !== 0) return;
-      dragged = false;
-      drag = { id: app.id, x: event.clientX, y: event.clientY, moved: false };
-      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    },
-    onPointerMove: (event: PointerEvent) => {
-      if (!drag || drag.id !== app.id || drag.cancelled || (!drag.moved && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 6)) return;
-      if (drag.moved && event.buttons & 2) return cancelDrag();
-      if (!drag.moved) void invoke("taskbar_quick", { action: "drag-start" }).catch(() => {}); // Ripple is decoration only.
-      drag.moved = true;
-      setDropHint({ name: app.name || "未命名应用", outside: outsideCard(event) });
-    },
-    onPointerUp: (event: PointerEvent) => {
-      const current = drag;
-      drag = undefined;
-      setDropHint(null);
-      if (!current?.moved) return;
-      dragged = true; // The capture still delivers a click to the tile; it is not a launch.
-      if (!current.cancelled && outsideCard(event)) void run(`miniapp-drop:${app.id}`);
-    },
-    onPointerCancel: () => { drag = undefined; setDropHint(null); },
-  });
   const rec = () => props.data.jianpu.recording;
   // Fixed button nodes with reactive labels: the 1s refresh (recording clock) must not rebuild the DOM
   // under the pointer, or a click spanning the refresh is lost.
   const tiles = [
-    { action: "miniapps", label: () => "创建应用", icon: () => ICONS.plus, hot: () => false },
     { action: "jianpu", label: () => (rec() ? `停止 ${clock(props.data.jianpu.elapsedMs)}` : "剑谱录制"), icon: () => (rec() ? ICONS.stop : ICONS.brush), hot: rec },
     { action: "knowledge", label: () => "知识图谱", icon: () => ICONS.graph, hot: () => false },
   ];
   return (
-    <div ref={card} class={`tb-card tb-panel ${props.card?.kind ?? "idle"}`}>
+    <div class={`tb-card tb-panel ${props.card?.kind ?? "idle"}`}>
       <nav class="tb-tabs" role="tablist" aria-label="蝴蝶面板" aria-orientation="vertical">
         <For each={TABS}>
           {([id, label, d]) => (
@@ -180,19 +116,8 @@ function Panel(props: { card?: Card; data: PanelData; tab: Tab; setTab: (tab: Ta
                 </button>
               )}
             </For>
-            <For each={miniApps()}>
-              {app => (
-                <button type="button" class="tb-tile" style={{ "min-width": "0", "touch-action": "none" }} title={`${app.name || "未命名应用"}${app.version ? ` · v${app.version}` : ""}\n拖到面板外松开：在该处启动并截图`} {...dragHandlers(app)}
-                  onClick={() => { if (dragged) { dragged = false; return; } void run(`miniapp:${app.id}`); }}
-                  onContextMenu={event => { if (dragged || drag?.moved) event.preventDefault(); }}>
-                  {icon(ICONS.app)}
-                  <span style={{ "max-width": "100%", overflow: "hidden", "text-overflow": "ellipsis" }}>{app.name || "未命名应用"}</span>
-                </button>
-              )}
-            </For>
           </div>
         </div>
-        <Show when={dropHint()}>{hint => <div class="tb-drop-hint" role="status">{hint().outside ? `松开：启动「${hint().name}」，截取此处窗口作为会话附件` : "拖到面板外松开，即在该处启动并截图"}；右键取消</div>}</Show>
         <Show when={error()}>
           <div class="tb-reply-error" role="alert">{error()}</div>
         </Show>
@@ -567,54 +492,18 @@ export default function TaskbarBubble() {
   );
 }
 
-/** 数字员工在等本机用户补充的信息：在这里直接回复，续做由后端接着办。 */
-type Help = { id: string; task: string; question: string };
-function HelpAsk(props: { help: Help; onDone: () => void; onClose: () => void }) {
-  const [text, setText] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal("");
-  const submit = async () => {
-    if (busy() || !text().trim()) return;
-    setBusy(true);
-    try {
-      await invoke("employee_do", { action: "reply", id: props.help.id, text: text() });
-      props.onDone();
-    } catch (e) { setError(String(e)); }
-    setBusy(false);
-  };
-  return (
-    <section class="tb-ask">
-      <div class="tb-ask-head"><span class="tb-ask-badge">需要你补充信息</span><span class="tb-ask-agent">数字员工</span>
-        <button type="button" class="tb-close" title="关闭（可在数字员工页面里回复）" aria-label="关闭" onClick={props.onClose}>×</button></div>
-      <div class="tb-ask-title">{props.help.question}</div>
-      <div class="tb-ask-thread">任务：{props.help.task}</div>
-      <form class="tb-reply" onSubmit={(ev) => { ev.preventDefault(); void submit(); }}>
-        <textarea class="tb-input tb-reply-input" rows={2} placeholder="补充它要的信息，提交后接着做" value={text()} onInput={(ev) => setText(ev.currentTarget.value)} />
-        <button type="submit" class="tb-btn allow" disabled={busy() || !text().trim()}>提交</button>
-        <Show when={error()}><div class="tb-reply-error" role="alert">{error()}</div></Show>
-      </form>
-    </section>
-  );
-}
-
 /** 待确认小气泡（`?ask=1`）：只有要确认的事，弹在蝴蝶上方；作答后由原生端在全部处理完时收起。 */
 export function TaskbarAsk() {
   const [permissions, setPermissions] = createSignal<Permission[]>([]);
-  const [helps, setHelps] = createSignal<Help[]>([]);
-  // 关掉的补充请求不再弹；同一任务问了新问题照常弹。
-  const closed = new Set<string>();
-  const key = (h: Help) => `${h.id}\n${h.question}`;
   let shell!: HTMLDivElement;
   const place = () => void invoke("taskbar_ask_place", { height: shell.getBoundingClientRect().height }).catch(() => {});
   const load = async () => {
-    const next = await invoke<{ permissions: Permission[]; helps: Help[]; light: boolean } | null>("taskbar_ask").catch(() => null);
+    const next = await invoke<{ permissions: Permission[]; light: boolean } | null>("taskbar_ask").catch(() => null);
     if (!next) return;
     document.documentElement.classList.toggle("light", next.light);
     // 只在待确认集合变化时重建，保留正在填写的回答。
     const keys = (list: Permission[]) => list.map((p) => p.requestKey).join("\n");
     if (keys(next.permissions) !== keys(permissions())) setPermissions(next.permissions);
-    const open = next.helps.filter((h) => !closed.has(key(h)));
-    if (open.map(key).join() !== helps().map(key).join()) setHelps(open);
     await new Promise(requestAnimationFrame);
     place();
   };
@@ -629,11 +518,6 @@ export function TaskbarAsk() {
   return (
     <div class="tb-ask-shell" ref={shell}>
       <For each={permissions()}>{(req) => <div class="tb-card waiting"><Ask req={req} onDone={() => void load()} /></div>}</For>
-      <For each={helps()}>{(help) => <div class="tb-card waiting"><HelpAsk help={help} onDone={() => void load()} onClose={() => {
-        closed.add(key(help));
-        setHelps(helps().filter((h) => h !== help));
-        if (!permissions().length && !helps().length) void invoke("taskbar_ask_hide").catch(() => {});
-      }} /></div>}</For>
     </div>
   );
 }

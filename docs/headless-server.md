@@ -84,7 +84,7 @@ Nova server config show
 服务运行期间执行 `config set/unset` 会即时生效：Relay 配置会自动重连；本地 provider 路径、
 Lyra 启用状态和 `env.<NAME>` 变化会在后续请求中使用，无需重启 Nova。独立后端的启用键（如 `codex-enabled`）及 Lyra 代理键（`lyra-proxy`、`devin-proxy` 等，Lyra 现跟随系统代理）已移除，设置时仅警告并忽略。
 
-Nova Server 与桌面端一样会在后台定期检查并下载更新；当没有会话运行、也没有员工任务执行时，
+Nova Server 与桌面端一样会在后台定期检查并下载更新；当没有会话运行时，
 无头模式会跳过确认并直接安装、重启。安装目录必须对运行 Nova 的用户可写。
 
 也可以手动检查和安装：

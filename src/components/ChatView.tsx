@@ -7,7 +7,6 @@ import { workspaceLayout, setWorkspaceLayout } from "../workspaceLayout";
 import { buildTimeNotesPrompt } from "../builtinPrompts";
 import {
   chatScrollToBottomSignal,
-  closeThread,
   createThread,
   deleteThread,
   isSubagentThread,
@@ -18,7 +17,6 @@ import {
   sendPrompt,
   setState,
   setTimeMachineEditTarget,
-  setView,
   state,
   timeMachineChangedSignal,
 } from "../store";
@@ -445,21 +443,15 @@ export function ChatView() {
     }
     return chain.sort((a, b) => a.createdAt - b.createdAt);
   });
-  /** 是否 Fire/员工事件链的会话标题（决定导航栏是否从第一个节点起就显示）。 */
-  const isStageTitle = (title: string) =>
-    /^\[Fire\]/.test(title) ||
-    /\]\s*(Wake|Do|Dream|巡查)/.test(title);
+  /** 是否 Fire 事件链的会话标题（决定导航栏是否从第一个节点起就显示）。 */
+  const isStageTitle = (title: string) => /^\[Fire\]/.test(title);
   const showStageRail = () => {
     const threads = stageThreads();
-    // 链上有多个会话，或链本身就是 Fire/员工事件链（从第一个节点起就显示）。
+    // 链上有多个会话，或链本身就是 Fire 事件链（从第一个节点起就显示）。
     return threads.length > 1 || threads.some((thread) => thread.subagent || isStageTitle(thread.title));
   };
   const stageName = (thread: (typeof state.threads)[number]) => {
     if (thread.subagent) return thread.title.replace(/^\[(?:Agent|分身)\]\s*/, "").trim() || "分身";
-    if (/\]\s*Wake/.test(thread.title)) return "Wake";
-    if (/\]\s*Do/.test(thread.title)) return "Do";
-    if (/\]\s*Dream/.test(thread.title)) return "Dream";
-    if (/\]\s*巡查/.test(thread.title)) return "巡查";
     const fireJudge = thread.title.match(/^\[Fire\]\s*判断\s+(\d+)/);
     if (fireJudge) return `判断 ${fireJudge[1]}`;
     const fireStage = thread.title.match(/^\[Fire\]\s*阶段\s+(\d+)/);
@@ -467,7 +459,7 @@ export function ChatView() {
     if (/^\[Fire\]/.test(thread.title)) return "目标";
     // 普通 /stage 会话显示自己的会话名，不再显示泛化的「事件」。
     if (thread.stageSourceThreadId) return thread.title.replace(/^\[Stage\]\s*/, "").trim() || "Stage";
-    // Fire/员工事件链的起点会话显示为「目标」。
+    // Fire 事件链的起点会话显示为「目标」。
     if (!thread.parentThreadId && stageThreads().some((t) => isStageTitle(t.title))) return "目标";
     return thread.title || "会话";
   };
@@ -1004,11 +996,6 @@ export function ChatView() {
     <main class="chat" style={`--time-width:${timeMachineWidth()}px`}>
       <TitleBarPortal>
       <header class="chat-head">
-        {/* 员工会话不在普通会话列表里：给个返回键回到数字员工页。 */}
-        <Show when={state.threads.find((t) => t.id === state.currentId)?.employeeThread}>
-          <button type="button" class="chat-head-back" aria-label="返回数字员工" title="返回数字员工"
-            onClick={() => { closeThread(); setView("employee"); }}>← 数字员工</button>
-        </Show>
         <div class="chat-context">
         <Show
           when={editing()}

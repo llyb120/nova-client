@@ -790,7 +790,7 @@ impl Session {
 /// 跑一轮：`input` 为本轮用户消息（None 表示只消化 steer 继续）。返回 BoxFuture 以便分身 递归派生。
 pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
-        // 包括 future 被 drop/abort：普通聊天恢复借用前模型，员工保留同一任务的执行场景。
+        // 包括 future 被 drop/abort：轮次结束时恢复借用前的模型配置。
         struct Restore<'a> {
             session: &'a mut Session,
             /// 本轮已走到出口。false = future 被强杀/退出丢弃，`cancel()` 根本没机会跑。

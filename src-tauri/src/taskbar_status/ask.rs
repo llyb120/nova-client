@@ -45,9 +45,9 @@ fn permissions(app: &AppHandle) -> Vec<Value> {
     list
 }
 
-/// 有新的待确认：弹出（或刷新）小气泡。用户正看着 Nova 主窗口时确认就在会话里，除非 `always`。
-pub(super) fn alert(app: &AppHandle, always: bool) {
-    if !always && app.get_window("main").is_some_and(|w| w.is_focused().unwrap_or(false)) { return; }
+/// 有新的待确认：弹出（或刷新）小气泡。用户正看着 Nova 主窗口时确认就在会话里。
+pub(super) fn alert(app: &AppHandle) {
+    if app.get_window("main").is_some_and(|w| w.is_focused().unwrap_or(false)) { return; }
     let Some(anchor) = super::windows::chip_anchor() else { return };
     *ANCHOR.lock().unwrap() = Some(anchor);
     *ALERTED.lock().unwrap() = Some(Instant::now());
@@ -65,7 +65,7 @@ fn watch(app: &AppHandle) {
         while SHOWN.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(200));
             let fresh = ALERTED.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-            if !fresh && permissions(&app).is_empty() && crate::employee::local_helps().is_empty() { hide(&app); }
+            if !fresh && permissions(&app).is_empty() { hide(&app); }
         }
         WATCHING.store(false, Ordering::Release);
     });
@@ -79,7 +79,7 @@ pub(super) fn hide(app: &AppHandle) {
 }
 
 pub(super) fn payload(app: &AppHandle) -> Value {
-    json!({ "permissions": permissions(app), "helps": crate::employee::local_helps(), "light": super::windows::light_theme() })
+    json!({ "permissions": permissions(app), "light": super::windows::light_theme() })
 }
 
 /// 页面报告卡片高度：按蝴蝶位置摆好并不激活地显示。

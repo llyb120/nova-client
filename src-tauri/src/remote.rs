@@ -1091,8 +1091,9 @@ mod transport_tests {
 
 fn eligible(t: &Thread) -> bool {
     t.roaming_role.is_none()
-        // 旧版本的训练记录继续保持本地隔离，不因功能移除而上传。
+        // 旧版本的训练记录及隐藏后台/旧数字员工会话继续保持本地隔离，不因功能移除而上传。
         && !t.experience_thread
+        && !t.employee_thread
         && (!t.terminal_thread || crate::workspace_terminal::is_cli_terminal_thread(t))
         && crate::server::path_allowed(&t.cwd)
 }
@@ -1874,6 +1875,24 @@ mod tests {
             false,
         );
         thread.experience_thread = true;
+
+        assert!(!eligible(&thread));
+    }
+
+    #[test]
+    fn hidden_employee_threads_are_never_eligible_for_remote_sync() {
+        let mut thread = Thread::new(
+            std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+            AgentKind::Lyra,
+            None,
+            None,
+            None,
+            false,
+        );
+        thread.employee_thread = true;
 
         assert!(!eligible(&thread));
     }
@@ -3101,7 +3120,7 @@ fn send_prompt(
         .map_err(|error| format!("转交远程提示词失败: {error}"))?;
         return Ok(());
     }
-    crate::dispatch_user_prompt(app, thread_id.to_string(), text.to_string(), images)
+    crate::dispatch_prompt(app, thread_id.to_string(), text.to_string(), images)
 }
 
 /// 识别并投递 `/fire`。`Ok(true)` 表示已交给前端；`Ok(false)` 表示非 Fire 指令。

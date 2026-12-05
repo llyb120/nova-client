@@ -593,23 +593,6 @@ impl LyraRuntime {
             .ok_or_else(|| "Lyra 文本生成返回了非文本结果".to_string())
     }
 
-    /// 无工具设计轮次：完整历史按原生 role 顺序发送，不创建工具会话。
-    pub(crate) async fn generate_design_once(
-        &self,
-        model: &str,
-        prompt: String,
-        history: &[crate::miniapp_design::DesignMessage],
-        images: &[Value],
-    ) -> Result<String, String> {
-        let output = crate::lyra::run_oneshot(
-            &self.native_http(),
-            &json!({ "action": "generate", "model": model, "prompt": prompt, "history": history, "images": images }),
-            None,
-        ).await?;
-        output.as_str().map(str::to_owned)
-            .ok_or_else(|| "Lyra 文本生成返回了非文本结果".to_string())
-    }
-
     /// 一次性行内补全：Rust 直连 provider HTTP（不冷启 Node）。
     /// 仅 openai-completions / openai-responses；其它协议再回退 bridge。
     pub async fn complete_once(

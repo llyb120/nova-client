@@ -24,7 +24,7 @@ export interface ModelTarget {
 export type SceneKey = "lightweight" | "coding" | "computer";
 export type SceneModels = Record<SceneKey, ModelTarget[]>;
 export const SCENES: { key: SceneKey; label: string; hint: string }[] = [
-  { key: "lightweight", label: "轻量化", hint: "自动模式会话的起手模型；标题、摘要、上下文压缩、/stage、Butterfly、Meteor、数字员工" },
+  { key: "lightweight", label: "轻量化", hint: "自动模式会话的起手模型；标题、摘要、上下文压缩、/stage、Butterfly、Meteor" },
   { key: "coding", label: "编码", hint: "写代码、改仓库、调试和构建测试" },
   { key: "computer", label: "剑来", hint: "操作桌面应用与浏览器" },
 ];
@@ -204,7 +204,7 @@ export interface ThreadMeta {
   worktree?: Worktree | null;
   /** 兼容旧版本训练记录，仅用于保持历史隔离。 */
   experienceThread?: boolean;
-  /** 数字员工会话：不进普通列表，只在员工页「最近运行」里出现。 */
+  /** 隐藏后台会话（如星尘摘要）及兼容旧版隐藏记录：不进普通列表。 */
   employeeThread?: boolean;
   /** 由主会话调度的子 Agent 执行记录，仅供查看。 */
   subagent?: boolean;
@@ -372,7 +372,7 @@ export interface Thread {
   worktree?: Worktree | null;
   /** 兼容旧版本训练记录，仅用于保持历史隔离。 */
   experienceThread?: boolean;
-  /** 数字员工会话：不进普通列表，只在员工页「最近运行」里出现。 */
+  /** 隐藏后台会话（如星尘摘要）及兼容旧版隐藏记录：不进普通列表。 */
   employeeThread?: boolean;
   /** 由主会话调度的子 Agent 执行记录，仅供查看。 */
   subagent?: boolean;
@@ -579,8 +579,6 @@ export interface Settings {
   sessionAutoCleanupHours: number;
   /** 标题栏入口，默认关闭；在「设置 → 高级」打开。 */
   knowledgeGraphEnabled: boolean;
-  employeeEnabled: boolean;
-  miniappsEnabled: boolean;
   /** 命中这些关键字的模型才附带并行子 agent 工具（spawn_agents）；空 = 全不启用。 */
   subagentModelKeywords: string[];
   /** 无头浏览器开关：开启后 chrome 工具改用带本机登录态与 Nova 扩展的无头 Chrome。 */
@@ -815,18 +813,6 @@ export interface IncomingRoamRequest {
   mode?: string | null;
   /** 已有会话授权过期后的单轮续期审批。 */
   continuation?: boolean;
-}
-
-/** 观星台团队应用库的一条元数据（定义正文按需另取） */
-export interface TeamMiniApp {
-  id: string;
-  name: string;
-  description?: string;
-  authorToken: string;
-  authorName: string;
-  version: number;
-  createdAt: number;
-  updatedAt: number;
 }
 
 /** 收到的一条分享 */

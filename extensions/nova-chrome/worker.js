@@ -1,4 +1,4 @@
-// Nova Chrome Extension v0.2.12 — Persistent WebSocket (JSON + Binary JPEG) + Atomic Pointer-Driven CDP Executor.
+// Nova Chrome Extension v0.2.13 — Persistent WebSocket (JSON + Binary JPEG) + Atomic Pointer-Driven CDP Executor.
 // Receives hash-stamped page_runtime.js from Nova on WS hello (single source of truth).
 let model, loading;
 const sockets = new Map(); // origin -> { ws, open, binaryFrames, callHost }
@@ -1626,7 +1626,7 @@ async function doDebug(tab, args) {
 async function executeCommand(op, args = {}, cancelToken = null) {
   if (op === 'status') {
     return {
-      version: chrome.runtime.getManifest?.().version || '0.2.12',
+      version: chrome.runtime.getManifest?.().version || '0.2.13',
       incognitoAllowed: await chrome.extension.isAllowedIncognitoAccess(),
     };
   }
@@ -2128,37 +2128,6 @@ function scheduleReconnect(port, attempt) {
   reconnects.set(origin, setTimeout(() => void connectPort(port, attempt + 1), delay));
 }
 
-// -------------------- Miniapp Launchers & Popup Support --------------------
-const escapeRegExp = s => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
-const globMatch = (pattern, url) => new RegExp('^' + pattern.split('*').map(escapeRegExp).join('.*') + '$').test(url);
-
-async function miniappMatches(url) {
-  if (!/^https?:\/\//i.test(url || '')) return [];
-  const openConns = [...sockets.values()].filter(c => c.open);
-  const found = [];
-  await Promise.all(openConns.map(async conn => {
-    try {
-      const res = await conn.callHost('miniapp_triggers');
-      for (const trigger of Array.isArray(res?.triggers) ? res.triggers : []) {
-        if (typeof trigger?.appId === 'string' && Array.isArray(trigger.match) && trigger.match.some(p => typeof p === 'string' && globMatch(p, url))) {
-          found.push({ origin: conn.origin, appId: trigger.appId, name: String(trigger.name || '') });
-        }
-      }
-    } catch {}
-  }));
-  return found;
-}
-
-async function launchMiniapp(message, tab) {
-  const conn = sockets.get(message.origin);
-  if (!conn?.open || !tab) throw Error('Nova 未连接');
-  await inventory();
-  const tabTag = model.tabs[tab.id]?.tag;
-  if (!tabTag) throw Error('启动应用的标签页已关闭');
-  await conn.callHost('miniapp_launch', { appId: message.appId, url: tab.url, title: tab.title || '', tabTag });
-  return { ok: true };
-}
-
 // -------------------- Chrome Event Listeners --------------------
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const st = tabState.get(source.tabId);
@@ -2253,7 +2222,6 @@ chrome.tabs.onReplaced.addListener((added, removed) => {
   });
 });
 chrome.tabs.onUpdated.addListener((id, change) => {
-  if (change.url) void chrome.tabs.sendMessage(id, { type: 'miniapp-refresh' }).catch(() => {});
   if (change.status === 'complete') notifyLoad(id);
 });
 
@@ -2261,8 +2229,6 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return;
   const task = async () => {
     await ready();
-    if (message.type === 'miniapp-match') return { apps: await miniappMatches(sender.tab?.url) };
-    if (message.type === 'miniapp-launch') return launchMiniapp(message, sender.tab);
     if (message.type !== 'status' && message.type !== 'reconnect') throw Error('未知请求');
     discover();
     const tabs = await inventory();

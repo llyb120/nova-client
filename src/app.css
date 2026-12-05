@@ -431,7 +431,6 @@ button {
   background: var(--bg-hover);
   border-color: var(--border-strong);
 }
-.titlebar-view .chat-head-back { padding: 3px 8px; font-size: 12px; }
 .titlebar-window-controls {
   display: flex;
   align-items: stretch;
@@ -465,7 +464,7 @@ button {
 }
 
 /* 其它主页面复用同一标题栏：仅压缩原有页头，页面正文样式不变。 */
-.titlebar-view :is(.knowledge-header, .jianpu-header, .employee-header, .mini-topbar) {
+.titlebar-view :is(.knowledge-header, .jianpu-header) {
   display: flex;
   align-items: center;
   flex: 1;
@@ -477,15 +476,10 @@ button {
   border: 0;
   background: transparent;
 }
-.titlebar-view :is(.knowledge-header, .jianpu-header, .employee-header) > div:first-child { min-width: 0; }
-.titlebar-view :is(.knowledge-header, .jianpu-header) h1,
-.titlebar-view .employee-title h1,
-.titlebar-view .mini-brand strong { font-size: 13px; font-weight: 550; white-space: nowrap; }
-.titlebar-view :is(.knowledge-header, .jianpu-header) p,
-.titlebar-view .employee-header > div > .employee-hint,
-.titlebar-view .mini-brand small,
-.titlebar-view .mini-beta { display: none; }
-.titlebar-view :is(.knowledge-header-actions, .jianpu-header-actions, .employee-header-actions, .mini-top-actions) {
+.titlebar-view :is(.knowledge-header, .jianpu-header) > div:first-child { min-width: 0; }
+.titlebar-view :is(.knowledge-header, .jianpu-header) h1 { font-size: 13px; font-weight: 550; white-space: nowrap; }
+.titlebar-view :is(.knowledge-header, .jianpu-header) p { display: none; }
+.titlebar-view :is(.knowledge-header-actions, .jianpu-header-actions) {
   display: flex;
   align-items: center;
   flex: none;
@@ -493,22 +487,12 @@ button {
   gap: 5px;
   margin-left: auto;
 }
-.titlebar-view :is(.knowledge-header, .jianpu-header, .employee-header) button,
-.titlebar-view .mini-top-actions button {
+.titlebar-view :is(.knowledge-header, .jianpu-header) button {
   min-height: 27px;
   padding: 4px 8px;
   font-size: 11.5px;
   white-space: nowrap;
 }
-.titlebar-view .employee-title { flex-wrap: nowrap; min-width: 0; }
-.titlebar-view .employee-title h1 { overflow: hidden; text-overflow: ellipsis; }
-.titlebar-view .employee-chip { padding: 2px 6px; font-size: 10.5px; white-space: nowrap; }
-.titlebar-view .employee-chip strong { font-size: 11px; }
-.titlebar-view .employee-toggle { font-size: 11px; white-space: nowrap; }
-.titlebar-view .employee-pop > summary { font-size: 11.5px; white-space: nowrap; }
-.titlebar-view .mini-brand { gap: 7px; }
-.titlebar-view .mini-current { min-width: 0; padding-left: 10px; }
-.titlebar-view .mini-current strong { font-size: 12px; font-weight: 500; }
 
 /* 全局星野背景：整扇窗口一张画布，压在应用层之下（负 z-index）。
    拖动窗口期间由 CSS 拉伸旧位图，停手后再按新尺寸重绘。 */
@@ -2143,19 +2127,6 @@ button {
   border-bottom: 1px solid var(--border);
   background: color-mix(in srgb, var(--bg) 72%, transparent);
 }
-
-.chat-head-back {
-  flex: none;
-  padding: 4px 10px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-  background: var(--bg-panel);
-  color: var(--text);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-.chat-head-back:hover { background: var(--bg-hover); }
 
 .chat-title {
   font-weight: 600;

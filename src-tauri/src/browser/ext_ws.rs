@@ -731,34 +731,6 @@ async fn serve_ws(stream: tokio::net::TcpStream, state: Arc<ExtBridge>) -> Resul
                             }
                         }
                     }
-                    "miniapp_triggers" => {
-                        if let Some(id) = val["id"].as_str() {
-                            let reply = json!({
-                                "type": "host_reply",
-                                "id": id,
-                                "result": { "triggers": crate::miniapp_window::browser_triggers() }
-                            });
-                            let _ = tx.send(reply.to_string());
-                        }
-                    }
-                    "miniapp_launch" => {
-                        if let Some(id) = val["id"].as_str().map(str::to_string) {
-                            let tx = tx.clone();
-                            let app = state.app.get().cloned();
-                            let body = val.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let outcome = match app {
-                                    Some(ref app) => crate::miniapp_window::browser_launch(app, &body).await,
-                                    None => Err("Nova 尚未就绪".into()),
-                                };
-                                let reply = match outcome {
-                                    Ok(()) => json!({"type": "host_reply", "id": id, "result": {"ok": true}}),
-                                    Err(err) => json!({"type": "host_reply", "id": id, "error": err}),
-                                };
-                                let _ = tx.send(reply.to_string());
-                            });
-                        }
-                    }
                     _ => {}
                 }
             }

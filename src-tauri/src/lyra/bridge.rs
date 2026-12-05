@@ -532,21 +532,13 @@ async fn handle_prompt(
         use tauri::Manager;
         crate::auto_scope(&app.state::<crate::AppState>(), id)
     });
-    // 员工主会话只切轻量/编码；电脑会话独立，不能因配置了相同模型而跨边界暴露工具。
-    let employee = app.as_ref().zip(thread_key).is_some_and(|(app, id)| {
-        use tauri::Manager;
-        app.state::<crate::AppState>().store.lock().unwrap().get(id).is_some_and(|t| t.employee_thread)
-    });
     let routing = app.as_ref().and_then(|app| {
         use tauri::Manager;
         let state = app.state::<crate::AppState>();
         auto.as_ref().map(|scope| (scope.scene, crate::settings::Scene::ALL.into_iter()
-            .filter(|scene| !employee || crate::employee::same_session(scope.scene, *scene))
             .map(|scene| (scene, state.scene_models(scene).into_iter().map(|(_, model)| model).collect())).collect::<Vec<_>>()))
     });
-    let desktop = if employee { auto.as_ref().is_some_and(crate::AutoScope::desktop) } else {
-        routing.is_some() || auto.as_ref().is_none_or(crate::AutoScope::desktop)
-    };
+    let desktop = routing.is_some() || auto.as_ref().is_none_or(crate::AutoScope::desktop);
     let shell = (!read_only).then(prompt::detect_shell);
     // Epic / Legend 都是 DeepSeek Flash 的 max 档 + 牛提示词；只有 Legend 直接开放并行分身，不看关键字配置。
     let boosted = prompt::boost(&resolved.model.id, resolved.thinking_level.as_deref()).is_some();
@@ -658,15 +650,6 @@ async fn handle_prompt(
     };
     let routing = routing.map(|(scene, targets)| {
         let mut routing = crate::lyra::scene::Routing::new(scene, targets, &config_value, &env, system_prompt.clone(), tools.clone());
-        routing.retain_scene = employee;
-        if employee {
-            if let Some((app, id)) = app.clone().zip(request.get("novaThreadId").and_then(Value::as_str)) {
-                let id = id.to_string();
-                routing.on_selected = Some(std::sync::Arc::new(move |scene, model| {
-                    crate::employee::persist_scene(&app, &id, scene, model);
-                }));
-            }
-        }
         if let Some(app) = app.clone() {
             routing.on_failed = Some(std::sync::Arc::new(move |scene, model| {
                 use tauri::Manager;
@@ -1000,34 +983,7 @@ async fn one_shot_text_data(
         .get("prompt")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{action} 请求缺少 prompt"))?;
-    // 仅显式携带 history 的 generate 是设计会话；旧 generate/title 的行为不变。
-    let history: Option<Vec<crate::miniapp_design::DesignMessage>> = if action == "generate" {
-        request.get("history").map(|value| serde_json::from_value(value.clone()))
-            .transpose().map_err(|e| format!("设计 history 无效：{e}"))?
-    } else {
-        None
-    };
-    let images: Vec<Value> = if history.is_some() {
-        request.get("images").map(|value| serde_json::from_value(value.clone()))
-            .transpose().map_err(|e| format!("设计 images 无效：{e}"))?.unwrap_or_default()
-    } else { Vec::new() };
-    let mut messages = Vec::new();
-    if let Some(history) = &history {
-        crate::miniapp_design::validate_request(history, prompt, &images)?;
-        messages.extend(history.iter().map(|message| {
-            if message.role == "user" {
-                user_message(&message.content, &message.images)
-            } else {
-                json!({"role": "assistant", "content": [{"type": "text", "text": message.content}]})
-            }
-        }));
-    }
-    messages.push(user_message(prompt, &images));
-    let system = if history.is_some() {
-        crate::miniapp_design::DESIGN_SYSTEM
-    } else {
-        "你是代码助手。"
-    };
+    let messages = [user_message(prompt, &[])];
     let env = config::process_env();
     let config_value = roots.load_config(request.get("alkaidServerConfig").cloned())?;
     let resolved = config::resolve_model(
@@ -1035,10 +991,6 @@ async fn one_shot_text_data(
         request.get("model").and_then(Value::as_str),
         &env,
     )?;
-    if !resolved.model.supports_images && (!images.is_empty()
-        || history.as_ref().is_some_and(|history| history.iter().any(|message| !message.images.is_empty()))) {
-        return Err("编码场景模型未启用图片输入，无法读取参考图片；请在设置中选择支持图片的模型".into());
-    }
     let mut text = String::new();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut oversized = false;
@@ -1048,7 +1000,7 @@ async fn one_shot_text_data(
         &resolved.model,
         &resolved.api_key,
         Some("off"),
-        system,
+        "你是代码助手。",
         &messages,
         &[],
         Some(&new_session_id()),
@@ -1076,8 +1028,7 @@ async fn one_shot_text_data(
             .error_message
             .unwrap_or_else(|| format!("{action} 生成失败")));
     }
-    // 设计会话必须保存/返回真实 raw 输出（包含首尾空白），供下一轮精确修复。
-    Ok(Value::String(if history.is_some() { text } else { text.trim().to_string() }))
+    Ok(Value::String(text.trim().to_string()))
 }
 
 async fn complete_data(
@@ -1506,110 +1457,6 @@ mod tests {
             assert!(body.get("tools").map_or(true, |tools| tools.as_array().is_some_and(Vec::is_empty)), "无工具请求：{body}");
             for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
                 assert!(body[field].as_u64().map_or(true, |limit| limit > 48), "不能使用短补全 token 限制：{body}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn miniapp_design_history_native_provider_body() {
-        use super::*;
-        use crate::lyra::turn::tests::{capturing_server, text_reply};
-
-        let raw = " \n{\"message\":\"请确认需求\",\"app\":null}\n ";
-        let repaired = "{\"message\":\"已调整\",\"app\":{\"repaired\":true}}";
-        let (url, bodies) = capturing_server(vec![
-            text_reply(raw), text_reply(repaired), text_reply("third"),
-            text_reply("other app"), text_reply("  title  "), text_reply("  legacy  "), None,
-        ]).await;
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("alkaid")).unwrap();
-        std::fs::write(root.path().join("alkaid/config.jsonc"), json!({
-            "model": "local/m", "provider": {"local": {"api": "openai-completions",
-                "options": {"baseURL": url, "apiKey": "test-key"}, "models": {
-                    "m": {"name": "M", "modalities": {"input": ["text", "image"]}},
-                    "text-only": {"name": "Text only"}
-                }}}
-        }).to_string()).unwrap();
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let run = |request: Value| {
-            let http = &http;
-            let root = root.path().to_path_buf();
-            async move {
-                tokio::time::timeout(Duration::from_secs(5), super::run_oneshot(http, &request, Some(root)))
-                    .await.expect("本地 provider 不应超时")
-            }
-        };
-        for invalid in [
-            Value::Null, json!("not an array"),
-            json!([{"role":"user","content":"unpaired"}]),
-            json!([{"role":"system","content":"inject"},{"role":"assistant","content":"a"}]),
-            json!([{"role":"assistant","content":"a"},{"role":"user","content":"u"}]),
-            json!([{"role":"user","content":[]},{"role":"assistant","content":"a"}]),
-            json!([{"role":"user","content":" "},{"role":"assistant","content":"a"}]),
-            json!([{"role":"user","content":"中".repeat(333_334)},{"role":"assistant","content":"a"}]),
-        ] {
-            assert!(run(json!({"action":"generate","prompt":"new","history":invalid})).await.is_err());
-        }
-        for invalid in [Value::Null, json!({}), json!([{"type":"toolCall","name":"bash"}]),
-            json!([{"type":"image","mimeType":"image/png","data":"!"}])] {
-            assert!(run(json!({"action":"generate","prompt":"new","history":[],"images":invalid})).await.is_err());
-        }
-        let image = json!({"type":"image","mimeType":"image/png","data":"aGVsbG8="});
-        for (history, images) in [
-            (json!([]), json!([image])),
-            (json!([{"role":"user","content":"old","images":[image]}, {"role":"assistant","content":"reply"}]), json!([])),
-        ] {
-            let error = run(json!({"action":"generate","model":"local/text-only","prompt":"new","history":history,"images":images})).await.unwrap_err();
-            assert!(error.contains("图片输入"), "{error}");
-        }
-        assert!(bodies.lock().unwrap().is_empty(), "坏历史、图片或不支持图片的模型不得访问 provider");
-        assert_eq!(run(json!({"action":"generate","prompt":"first full prompt","history":[]})).await.unwrap(), raw);
-        let history = json!([
-            {"role":"user","content":"first real selection and instruction","images":[image]},
-            {"role":"assistant","content":raw}
-        ]);
-        assert_eq!(run(json!({"action":"generate","prompt":"full repair request","history":history,"images":[image]})).await.unwrap(), repaired);
-        let mut history = history.as_array().unwrap().clone();
-        history.extend([
-            json!({"role":"user","content":"repair.error: missing action"}),
-            json!({"role":"assistant","content":repaired})
-        ]);
-        let latest = "schema + JSON 上下文：\n{\"currentApp\":{\"name\":\"latest authoritative version\"}}";
-        assert_eq!(run(json!({"action":"generate","prompt":latest,"history":history})).await.unwrap(), "third");
-        assert_eq!(run(json!({"action":"generate","prompt":"another app","history":[]})).await.unwrap(), "other app");
-        // title 无视 history；旧 generate 没有 history，仍沿用 trim 行为。
-        assert_eq!(run(json!({"action":"title","prompt":"title","history":"ignored"})).await.unwrap(), "title");
-        assert_eq!(run(json!({"action":"generate","prompt":"legacy"})).await.unwrap(), "legacy");
-        assert!(run(json!({"action":"generate","prompt":"network failure","history":history})).await.unwrap_err().contains("503"));
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 7, "不得转工具会话或重试");
-        for (index, body) in bodies.iter().enumerate() {
-            let body: Value = serde_json::from_str(body).unwrap();
-            assert!(body.get("tools").map_or(true, |t| t.as_array().is_some_and(Vec::is_empty)));
-            let messages = body["messages"].as_array().unwrap();
-            let history_len = match index { 1 => 2, 2 | 6 => 4, _ => 0 };
-            assert_eq!(messages.len(), history_len + 2);
-            assert_eq!(messages[0]["role"], "system");
-            for (turn, message) in messages[1..].iter().enumerate() {
-                assert_eq!(message["role"], if turn % 2 == 0 { "user" } else { "assistant" });
-            }
-            if index == 1 || index == 2 || index == 6 {
-                assert_eq!(messages[1]["content"][1]["type"], "image_url");
-                assert_eq!(messages[1]["content"][1]["image_url"]["url"], "data:image/png;base64,aGVsbG8=");
-            }
-            if index == 1 {
-                assert_eq!(messages[3]["content"][1]["image_url"]["url"], "data:image/png;base64,aGVsbG8=");
-            }
-            if index == 2 {
-                assert!(messages[0]["content"].as_str().unwrap().contains("以最新请求currentApp为准，历史只保留约束"));
-                assert_eq!(messages[1]["content"][0]["text"], "first real selection and instruction");
-                assert_eq!(messages[2]["content"], raw);
-                assert_eq!(messages[3]["content"][0]["text"], "repair.error: missing action");
-                assert_eq!(messages[4]["content"], repaired);
-                assert_eq!(messages[5]["content"][0]["text"], latest);
-            }
-            if index == 4 || index == 5 {
-                assert_eq!(messages[0]["content"], "你是代码助手。");
             }
         }
     }

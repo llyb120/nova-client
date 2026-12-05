@@ -567,9 +567,6 @@ pub(crate) async fn execute_tool_cancellable(
         return Ok(yielded);
     }
 
-    if !headless {
-        crate::employee::claim_desktop(owner, mutating).await?;
-    }
     let _lease = if !headless && mutating {
         Some(
             crate::jianlai::acquire_physical_desktop_lock(

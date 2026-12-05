@@ -39,7 +39,7 @@ static OBSERVATION_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 // The lease is a plain marker (no MutexGuard held across awaits) so chrome's async path can hold it.
 static INPUT_LEASE: Mutex<Option<(&'static str, Instant, u64)>> = Mutex::new(None);
 static INPUT_LEASE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// 最近一次注入输入结束的时间；数字员工据此区分自己的注入与用户真实操作。
+/// 最近一次注入输入结束的时间。
 static LAST_INJECTED: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -159,10 +159,29 @@ fn check_user_intervened() -> Result<()> {
 }
 
 pub(crate) fn desktop_owner() -> Option<String> { lock_mutex(&DESKTOP_OWNER).clone() }
-/// 光效亮着时用户亲手按 Esc（由光效的键盘钩子调用）：停掉正在用桌面的会话或员工任务。
-pub(crate) fn user_escaped() {
+/// 光效亮着时用户亲手按 Esc（由光效的键盘钩子调用）：停掉正在用桌面的会话。
+/// 不只靠调用方标识（非自动模式的 MCP 会话映射不到会话）：正在调剑来的会话一并叫停。
+#[cfg(windows)]
+pub(crate) fn user_escaped(app: tauri::AppHandle) {
+    use tauri::Manager;
     let owner = lock_mutex(&DESKTOP_OWNER).clone();
-    crate::employee::user_escaped(owner.as_deref());
+    let state = app.state::<crate::AppState>();
+    let mut threads: Vec<String> = owner.as_deref().and_then(|o| crate::owner_thread(&state, o)).into_iter().collect();
+    {
+        let store = state.store.lock().unwrap();
+        for t in store.threads.iter().filter(|t| crate::is_running(&state, t)) {
+            let calling = t.items.iter().rev().take_while(|i| !matches!(i, crate::threads::Item::User { .. })).any(|i| matches!(i,
+                crate::threads::Item::Tool { call, .. } if matches!(call.status.as_str(), "pending" | "in_progress") && call.title.to_lowercase().contains("jianlai")));
+            if calling && !threads.contains(&t.id) {
+                threads.push(t.id.clone());
+            }
+        }
+    }
+    tauri::async_runtime::spawn(async move {
+        for thread in threads {
+            let _ = crate::cancel_turn(app.clone(), app.state::<crate::AppState>(), thread, None, None).await;
+        }
+    });
 }
 
 
@@ -4672,11 +4691,7 @@ pub(crate) async fn execute_cancellable(
     if args["background"] != json!(true) && !crate::tool_experience::is_operation(&args) {
         crate::agent_glow::touch();
     }
-    // 数字员工任务操作桌面前排队，用户在用电脑时先询问。
     if args["background"] != json!(true) && !crate::tool_experience::is_operation(&args) {
-        // 观察放行；第一次动鼠标键盘/切窗前（呼吸灯亮起前）才征得用户同意。
-        let input = matches!(args["operation"].as_str(), Some("act" | "run" | "activate"));
-        crate::employee::claim_desktop(owner, input).await?;
         // 记下是谁在用桌面：用户按 Esc 时停的就是它。
         *lock_mutex(&DESKTOP_OWNER) = Some(owner.to_string());
     }
