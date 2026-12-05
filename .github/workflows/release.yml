@@ -164,6 +164,46 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Use crates.io (skip China mirror on GitHub runners)
+        shell: bash
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: crates/nova-delta -> target
+
+      - name: Build nova-delta
+        run: cargo build --release --manifest-path crates/nova-delta/Cargo.toml
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Generate incremental deltas and update manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DELTA_BIN="${CARGO_TARGET_DIR:-crates/nova-delta/target}/release/nova-delta"
+          python3 scripts/generate_deltas.py \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --channel release \
+            --assets-dir dist \
+            --out-dir dist/deltas \
+            --delta-bin "$DELTA_BIN" \
+            --github-repo "${{ github.repository }}" \
+            --max-prev 5 \
+            --jobs 4
+          test -f dist/deltas/update-manifest.json
+
       - name: Write version & commit & push & tag
         shell: bash
         run: |
@@ -182,25 +222,30 @@ jobs:
           git tag -f "v${VER}"
           git push origin "v${VER}" -f
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-
-      - name: Create GitHub Release
+      - name: Create draft GitHub Release and upload assets
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.prepare.outputs.version }}
           name: Nova v${{ needs.prepare.outputs.version }}
           target_commitish: ${{ github.ref }}
+          draft: true
           generate_release_notes: true
+          fail_on_unmatched_files: false
           files: |
             dist/**/*.zip
+            dist/deltas/*.patch
+            dist/deltas/update-manifest.json
             dist/**/*.dmg
             dist/**/*.deb
             dist/**/*.AppImage
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish Release after assets are uploaded
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "v${{ needs.prepare.outputs.version }}" --draft=false --latest
 
       - name: Keep only the 10 most recent releases
         shell: bash

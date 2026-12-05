@@ -11,19 +11,238 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::SystemTime;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size};
 use tokio::time::Duration;
 
 const APPLY_UPDATE_ARG: &str = "--nova-apply-update";
 #[cfg(windows)]
 const RESTART_PARENT_PID: &str = "NOVA_RESTART_PARENT_PID";
+/// `update-manifest.json` 最大允许体积（2 MiB），防止异常响应耗尽内存。
+const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+/// 增量更新失败自动回退完整包时推送给前端的提示文案。
+const FALLBACK_PROGRESS_MESSAGE: &str = "增量更新失败，已自动回退到完整包下载";
 /// 后台定时下载与手动检查共用同一套临时文件，必须串行，避免进度交叉和暂存包互相覆盖。
 static UPDATE_OPERATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// 最近一次在线检查发现的最新版。用于阻止已下载的中间版本在最新版下载完成前被应用。
 static LATEST_DISCOVERED_VERSION: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+/// 按 `(repo, channel, release_id)` 缓存已拉取的 `update-manifest.json`，避免 10 分钟轮询重复下载。
+static MANIFEST_CACHE: LazyLock<ManifestCache> = LazyLock::new(ManifestCache::new);
+/// 按 `(path, len, modified)` 缓存本地可执行文件 SHA-256，避免周期性检查重复读取 ~60MB 二进制。
+static LOCAL_EXE_HASH_CACHE: LazyLock<LocalExeHashCache> = LazyLock::new(LocalExeHashCache::new);
+
+/// 更新检查结果（与前端 `src/types.ts` `UpdateInfo` 契约对齐）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub channel: String,
+    pub current: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    pub has_update: bool,
+    pub staged: bool,
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    pub full_size: Option<u64>,
+    pub delta_size: Option<u64>,
+    pub is_delta: bool,
+}
+
+/// 更新下载/校验/安装进度（`update:progress` 事件载荷，与前端 `UpdateProgress` 对齐）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgress {
+    pub phase: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_delta: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ManifestCacheKey {
+    repo: String,
+    channel: String,
+    release_id: String,
+}
+
+#[derive(Clone, Default)]
+struct ManifestCache {
+    inner: Arc<Mutex<HashMap<ManifestCacheKey, Option<nova_delta::UpdateManifest>>>>,
+}
+
+impl ManifestCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, key: &ManifestCacheKey) -> Option<Option<nova_delta::UpdateManifest>> {
+        self.inner.lock().ok()?.get(key).cloned()
+    }
+
+    fn insert(&self, key: ManifestCacheKey, value: Option<nova_delta::UpdateManifest>) {
+        if let Ok(mut map) = self.inner.lock() {
+            if map.len() >= 32 && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, value);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LocalExeHashKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Default)]
+struct LocalExeHashCache {
+    inner: Arc<Mutex<HashMap<LocalExeHashKey, String>>>,
+}
+
+impl LocalExeHashCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_compute_sync(&self, exe_path: &Path) -> Result<String, String> {
+        let meta = std::fs::metadata(exe_path)
+            .map_err(|e| format!("读取本地可执行文件元数据失败:{e}"))?;
+        let key = LocalExeHashKey {
+            path: exe_path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        if let Ok(map) = self.inner.lock() {
+            if let Some(hash) = map.get(&key) {
+                return Ok(hash.clone());
+            }
+        }
+        let hash = nova_delta::sha256_file(exe_path)
+            .map_err(|e| format!("计算本地可执行文件 SHA-256 失败:{e}"))?;
+        if let Ok(mut map) = self.inner.lock() {
+            if map.len() >= 16 && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, hash.clone());
+        }
+        Ok(hash)
+    }
+
+    async fn get_or_compute(&self, exe_path: PathBuf) -> Result<String, String> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.get_or_compute_sync(&exe_path))
+            .await
+            .map_err(|e| format!("计算本地可执行文件校验和任务失败:{e}"))?
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedAsset {
+    name: String,
+    url: String,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedDeltaPlan {
+    meta: nova_delta::DeltaAsset,
+    download_url: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedFullPlan {
+    asset_name: String,
+    download_url: String,
+    size: Option<u64>,
+    manifest_meta: Option<nova_delta::FullAsset>,
+}
+
+#[derive(Debug, Clone)]
+struct UpdatePlan {
+    info: UpdateInfo,
+    full: Option<ResolvedFullPlan>,
+    delta: Option<ResolvedDeltaPlan>,
+}
+
+#[derive(Debug, Clone)]
+struct StageOutcome {
+    staged_exe: PathBuf,
+    used_delta: bool,
+    downloaded: u64,
+    total: Option<u64>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    fallback_reason: Option<String>,
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.1} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn is_safe_asset_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed == name
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains("..")
+        && !trimmed
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_control() || c.is_whitespace())
+}
+
+fn resolve_release_asset(release: &Value, asset_name: &str) -> Option<ResolvedAsset> {
+    if let Some(assets) = release["assets"].as_array() {
+        for asset in assets {
+            let name = asset["name"].as_str().unwrap_or_default();
+            if name.eq_ignore_ascii_case(asset_name) {
+                let url = asset["url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| asset["browser_download_url"].as_str().filter(|s| !s.is_empty()));
+                if let Some(url) = url {
+                    return Some(ResolvedAsset {
+                        name: name.to_string(),
+                        url: url.to_string(),
+                        size: asset["size"].as_u64(),
+                    });
+                }
+            }
+        }
+    }
+    if is_safe_asset_name(asset_name) {
+        if let Some(base) = release["_fallback_download_base"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            return Some(ResolvedAsset {
+                name: asset_name.to_string(),
+                url: format!("{}/{asset_name}", base.trim_end_matches('/')),
+                size: None,
+            });
+        }
+    }
+    None
+}
 
 /// GitHub 仓库 owner/repo。编译时可设 NOVA_GH_REPO 覆盖。
 fn github_repo() -> &'static str {
@@ -132,55 +351,90 @@ pub fn run_server_update(check_only: bool) -> Result<(), String> {
 
 async fn run_server_update_async(check_only: bool) -> Result<(), String> {
     let current = compiled_app_version();
-    let (release, client) = fetch_update_release(
+    let user_agent = format!("Nova/{current}");
+    let target = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+
+    let (release, _) = fetch_update_release(
         "release",
-        Some(&format!("Nova/{current}")),
+        Some(&user_agent),
         Some(Duration::from_secs(30)),
     )
     .await
     .map_err(|error| format!("检查更新失败：{error}"))?;
     let release = release.ok_or("没有找到最新 Release")?;
-    let latest = release_version(&release);
-    if latest.is_empty() {
+    let latest_raw = release_version(&release);
+    if latest_raw.is_empty() {
         return Err("最新 Release 没有有效版本号".into());
     }
-    let has_update = matches!(
-        (parse_ver(&latest), parse_ver(&current)),
-        (Some(latest), Some(current)) if latest > current
-    );
+
+    let plan = plan_update_for_release(
+        Some(&release),
+        github_repo(),
+        "release",
+        &current,
+        |latest, cur| {
+            matches!(
+                (parse_ver(latest), parse_ver(cur)),
+                (Some(latest), Some(cur)) if latest > cur
+            )
+        },
+        |_, _| false,
+        target.as_deref(),
+        Some(&user_agent),
+        &MANIFEST_CACHE,
+        &LOCAL_EXE_HASH_CACHE,
+        false,
+    )
+    .await;
+
+    let latest = plan
+        .info
+        .latest
+        .clone()
+        .unwrap_or(latest_raw);
     println!("当前版本：{current}");
     println!("最新版本：{latest}");
-    if !has_update {
+    if plan.full.is_none() {
+        return Err(format!(
+            "Release 中没有当前平台更新包：{}",
+            asset_name_for(&latest)
+        ));
+    }
+    if !plan.info.has_update {
         println!("已是最新版本。");
         return Ok(());
     }
+
+    match (plan.info.is_delta, plan.info.delta_size, plan.info.full_size) {
+        (true, Some(delta_size), Some(full_size)) if full_size > delta_size => {
+            let saved = (((full_size - delta_size) * 100) / full_size).min(99);
+            println!(
+                "更新方式：增量补丁（{}，完整包 {}，节省 {}%）",
+                format_bytes(delta_size),
+                format_bytes(full_size),
+                saved
+            );
+        }
+        (true, Some(delta_size), _) => {
+            println!("更新方式：增量补丁（{}）", format_bytes(delta_size));
+        }
+        (_, _, Some(full_size)) => {
+            println!("更新方式：完整安装包（{}）", format_bytes(full_size));
+        }
+        _ => {
+            println!("更新方式：完整安装包");
+        }
+    }
+
     if check_only {
         println!("发现可用更新。运行 `Nova server update` 安装。");
         return Ok(());
     }
 
-    let asset_name = asset_name_for(&latest);
-    let download_url = release["assets"]
-        .as_array()
-        .and_then(|assets| {
-            assets.iter().find_map(|asset| {
-                (asset["name"].as_str() == Some(asset_name.as_str()))
-                    .then(|| asset["browser_download_url"].as_str())
-                    .flatten()
-            })
-        })
-        .ok_or_else(|| format!("Release 中没有当前平台更新包：{asset_name}"))?;
-    println!("正在下载 {asset_name} ...");
-    let bytes = client
-        .get(download_url)
-        .send()
-        .await
-        .map_err(|error| format!("下载更新失败：{error}"))?
-        .error_for_status()
-        .map_err(|error| format!("下载更新失败：{error}"))?
-        .bytes()
-        .await
-        .map_err(|error| format!("读取更新包失败：{error}"))?;
+    let target = target.ok_or("无法确定当前 Nova 可执行文件")?;
+    ensure_install_dir_writable(&target)?;
 
     let stage_dir = std::env::temp_dir().join(format!(
         "nova-server-update-{}-{}",
@@ -188,31 +442,70 @@ async fn run_server_update_async(check_only: bool) -> Result<(), String> {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&stage_dir);
-    std::fs::create_dir_all(&stage_dir).map_err(|error| error.to_string())?;
-    let extraction = (|| -> Result<PathBuf, String> {
-        let cursor = std::io::Cursor::new(bytes);
-        let mut archive =
-            zip::ZipArchive::new(cursor).map_err(|error| format!("更新包损坏：{error}"))?;
-        archive
-            .extract(&stage_dir)
-            .map_err(|error| format!("解压更新包失败：{error}"))?;
-        let staged = find_exe(&stage_dir, "Nova").ok_or("更新包中没有 Nova 可执行文件")?;
-        validate_staged_exe(&staged)?;
-        Ok(staged)
-    })();
-    let staged = match extraction {
-        Ok(path) => path,
+    let staged_exe_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(current_exe_name);
+    let file_prefix = format!("{}-server-{}", update_channel(), std::process::id());
+    let delta_asset_name = plan.delta.as_ref().map(|d| d.meta.asset.clone());
+    let full_asset_name = plan
+        .full
+        .as_ref()
+        .map(|f| f.asset_name.clone())
+        .unwrap_or_else(|| asset_name_for(&latest));
+
+    let mut last_phase: Option<(String, Option<bool>)> = None;
+    let outcome = stage_update_plan(
+        &plan,
+        Some(&target),
+        &std::env::temp_dir(),
+        &stage_dir,
+        &file_prefix,
+        &staged_exe_name,
+        Some(&user_agent),
+        |progress| {
+            let key = (progress.phase.clone(), progress.is_delta);
+            if last_phase.as_ref() == Some(&key) {
+                return;
+            }
+            last_phase = Some(key);
+            match (progress.phase.as_str(), progress.is_delta) {
+                ("downloading", Some(true)) => {
+                    let name = delta_asset_name.as_deref().unwrap_or("delta.patch");
+                    if let Some(total) = progress.total {
+                        println!("正在下载增量补丁 {name}（{}）...", format_bytes(total));
+                    } else {
+                        println!("正在下载增量补丁 {name}...");
+                    }
+                }
+                ("downloading", Some(false)) => {
+                    if let Some(total) = progress.total {
+                        println!(
+                            "正在下载完整包 {full_asset_name}（{}）...",
+                            format_bytes(total)
+                        );
+                    } else {
+                        println!("正在下载完整包 {full_asset_name}...");
+                    }
+                }
+                ("patching", _) => println!("正在应用增量补丁..."),
+                ("extracting", _) => println!("正在解压更新包..."),
+                ("verifying", _) => println!("正在校验文件完整性..."),
+                _ => {}
+            }
+        },
+    )
+    .await;
+
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
         Err(error) => {
             let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(error);
         }
     };
 
-    let target = std::env::var_os("APPIMAGE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok())
-        .ok_or("无法确定当前 Nova 可执行文件")?;
-    ensure_install_dir_writable(&target)?;
     let backup = target.with_file_name(format!(
         "{}.old",
         target
@@ -221,8 +514,11 @@ async fn run_server_update_async(check_only: bool) -> Result<(), String> {
             .unwrap_or_default()
     ));
     remove_file_if_exists(&backup);
-    std::fs::rename(&target, &backup).map_err(|error| format!("备份当前版本失败：{error}"))?;
-    if let Err(error) = std::fs::copy(&staged, &target) {
+    if let Err(error) = std::fs::rename(&target, &backup) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(format!("备份当前版本失败：{error}"));
+    }
+    if let Err(error) = std::fs::copy(&outcome.staged_exe, &target) {
         let _ = std::fs::rename(&backup, &target);
         let _ = std::fs::remove_dir_all(&stage_dir);
         return Err(format!("安装新版本失败：{error}"));
@@ -237,7 +533,12 @@ async fn run_server_update_async(check_only: bool) -> Result<(), String> {
         std::fs::set_permissions(&target, permissions).map_err(|error| error.to_string())?;
     }
     let _ = std::fs::remove_dir_all(&stage_dir);
-    println!("已更新至 {latest}：{}", target.display());
+    let mode = if outcome.used_delta {
+        "增量更新"
+    } else {
+        "完整包"
+    };
+    println!("已通过{mode}更新至 {latest}：{}", target.display());
     println!("旧版本备份：{}", backup.display());
     println!("请重新启动 Nova Server。");
     Ok(())
@@ -1021,16 +1322,32 @@ fn should_retry_update_without_proxy(status: reqwest::StatusCode, proxy_configur
     status == reqwest::StatusCode::FORBIDDEN && proxy_configured
 }
 
-async fn request_update_release(
+fn is_loopback_url(url: &str) -> bool {
+    url.parse::<reqwest::Url>()
+        .ok()
+        .and_then(|parsed| {
+            parsed.host_str().map(|host| {
+                host.eq_ignore_ascii_case("localhost")
+                    || host == "127.0.0.1"
+                    || host == "::1"
+                    || host == "[::1]"
+            })
+        })
+        .unwrap_or(false)
+}
+
+async fn send_update_get(
     url: &str,
+    accept: &str,
     user_agent: Option<&str>,
     request_timeout: Option<Duration>,
 ) -> Result<(reqwest::Response, reqwest::Client), String> {
-    let proxy_configured = update_proxy_configured(url);
-    let mut client = update_http_client(user_agent, request_timeout, true)?;
+    let use_proxy = !is_loopback_url(url);
+    let proxy_configured = use_proxy && update_proxy_configured(url);
+    let mut client = update_http_client(user_agent, request_timeout, use_proxy)?;
     let mut response = client
         .get(url)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", accept)
         .send()
         .await
         .map_err(|error| error.to_string())?;
@@ -1038,12 +1355,20 @@ async fn request_update_release(
         client = update_http_client(user_agent, request_timeout, false)?;
         response = client
             .get(url)
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", accept)
             .send()
             .await
             .map_err(|error| error.to_string())?;
     }
     Ok((response, client))
+}
+
+async fn request_update_release(
+    url: &str,
+    user_agent: Option<&str>,
+    request_timeout: Option<Duration>,
+) -> Result<(reqwest::Response, reqwest::Client), String> {
+    send_update_get(url, "application/vnd.github+json", user_agent, request_timeout).await
 }
 
 fn release_tag_from_feed(feed: &str, channel: &str) -> Option<String> {
@@ -1059,27 +1384,41 @@ fn release_tag_from_feed(feed: &str, channel: &str) -> Option<String> {
     })
 }
 
-fn release_from_tag(tag: &str, channel: &str) -> Option<Value> {
-    let version = tag
-        .trim()
-        .trim_start_matches("dev-")
-        .trim_start_matches('v');
+fn release_from_tag_with_base(
+    base_url: &str,
+    repo: &str,
+    tag: &str,
+    channel: &str,
+) -> Option<Value> {
+    let tag = tag.trim();
+    let version = tag.trim_start_matches("dev-").trim_start_matches('v');
     if version.is_empty() {
         return None;
     }
-    let asset = asset_name_for(version);
+    let base = base_url.trim_end_matches('/');
+    let download_base = format!("{base}/{repo}/releases/download/{tag}");
+    let zip_asset = asset_name_for(version);
+    let manifest_asset = nova_delta::MANIFEST_ASSET_NAME;
     Some(json!({
         "tag_name": tag,
         "prerelease": channel != "release",
         "draft": false,
-        "assets": [{
-            "name": asset,
-            "browser_download_url": format!(
-                "https://github.com/{}/releases/download/{tag}/{asset}",
-                github_repo()
-            )
-        }]
+        "_fallback_download_base": download_base,
+        "assets": [
+            {
+                "name": zip_asset,
+                "browser_download_url": format!("{download_base}/{zip_asset}")
+            },
+            {
+                "name": manifest_asset,
+                "browser_download_url": format!("{download_base}/{manifest_asset}")
+            }
+        ]
     }))
+}
+
+fn release_from_tag(tag: &str, channel: &str) -> Option<Value> {
+    release_from_tag_with_base("https://github.com", github_repo(), tag, channel)
 }
 
 /// GitHub REST API 的匿名额度按出口 IP 共享；额度耗尽返回 403 时改走不计该额度的
@@ -1152,65 +1491,278 @@ async fn fetch_update_release(
     Ok((select_release(raw, channel), client))
 }
 
-/// 查询最新版本并与当前版本比较（GitHub Releases）
-pub async fn check(app: &AppHandle) -> Result<Value, String> {
+async fn fetch_manifest_cached(
+    cache: &ManifestCache,
+    repo: &str,
+    channel: &str,
+    release: &Value,
+    latest: &str,
+    user_agent: Option<&str>,
+) -> Option<nova_delta::UpdateManifest> {
+    let release_id = release["tag_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(latest)
+        .to_string();
+    let key = ManifestCacheKey {
+        repo: repo.to_string(),
+        channel: channel.to_string(),
+        release_id,
+    };
+    if let Some(cached) = cache.get(&key) {
+        return cached;
+    }
+
+    let Some(manifest_asset) = resolve_release_asset(release, nova_delta::MANIFEST_ASSET_NAME)
+    else {
+        cache.insert(key, None);
+        return None;
+    };
+
+    let (mut response, _) = match send_update_get(
+        &manifest_asset.url,
+        "application/octet-stream",
+        user_agent,
+        Some(Duration::from_secs(15)),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(error) => {
+            eprintln!("[updater] 获取 update-manifest.json 失败，回退完整包：{error}");
+            return None;
+        }
+    };
+
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+        cache.insert(key, None);
+        return None;
+    }
+    if !status.is_success() {
+        eprintln!("[updater] 获取 update-manifest.json 返回 HTTP {status}，回退完整包");
+        return None;
+    }
+
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+                    eprintln!("[updater] update-manifest.json 体积超过上限，忽略并回退完整包");
+                    cache.insert(key, None);
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("[updater] 读取 update-manifest.json 中断，回退完整包：{error}");
+                return None;
+            }
+        }
+    }
+
+    let manifest = match serde_json::from_slice::<nova_delta::UpdateManifest>(&bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("[updater] 解析 update-manifest.json 失败，回退完整包：{error}");
+            cache.insert(key, None);
+            return None;
+        }
+    };
+
+    if manifest.schema_version != nova_delta::SCHEMA_VERSION {
+        eprintln!(
+            "[updater] 不支持的 update-manifest.json schemaVersion={}，回退完整包",
+            manifest.schema_version
+        );
+        cache.insert(key, None);
+        return None;
+    }
+
+    cache.insert(key, Some(manifest.clone()));
+    Some(manifest)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn plan_update_for_release<FHas, FStaged>(
+    release: Option<&Value>,
+    repo: &str,
+    channel: &str,
+    current: &str,
+    compute_has_update: FHas,
+    is_already_staged: FStaged,
+    current_exe: Option<&Path>,
+    user_agent: Option<&str>,
+    manifest_cache: &ManifestCache,
+    exe_hash_cache: &LocalExeHashCache,
+    record_discovered: bool,
+) -> UpdatePlan
+where
+    FHas: FnOnce(&str, &str) -> bool,
+    FStaged: FnOnce(&str, &str) -> bool,
+{
+    let empty_plan = |latest: Option<String>| UpdatePlan {
+        info: UpdateInfo {
+            channel: channel.to_string(),
+            current: current.to_string(),
+            latest,
+            has_update: false,
+            staged: false,
+            size: None,
+            download_url: None,
+            full_size: None,
+            delta_size: None,
+            is_delta: false,
+        },
+        full: None,
+        delta: None,
+    };
+
+    let Some(release) = release else {
+        return empty_plan(None);
+    };
+    let latest = release_version(release);
+    if latest.is_empty() {
+        return empty_plan(None);
+    }
+    if record_discovered {
+        // 必须在检查结果返回、以及最新版开始下载前立即记录。这样一旦发现更高版本，
+        // 已暂存的中间版本便不再能被提示或应用。
+        remember_latest_discovered(&latest);
+    }
+
+    let want = asset_name_for(&latest);
+    let Some(full_asset) = resolve_release_asset(release, &want) else {
+        return empty_plan(Some(latest));
+    };
+
+    let has_update = compute_has_update(&latest, current);
+    let staged = has_update && is_already_staged(&latest, channel);
+
+    let mut full_manifest_meta: Option<nova_delta::FullAsset> = None;
+    let mut full_zip_size = full_asset.size;
+    let mut resolved_delta: Option<ResolvedDeltaPlan> = None;
+
+    // 仅在存在可用更新且尚未暂存时拉取/查询 manifest 并匹配本地二进制 SHA-256。
+    if has_update && !staged {
+        let manifest =
+            fetch_manifest_cached(manifest_cache, repo, channel, release, &latest, user_agent)
+                .await;
+        let platform_key = nova_delta::current_platform_key();
+        let asset_prefix = update_channel();
+        if let Some(manifest) = manifest.as_ref() {
+            if let Some(platform) =
+                nova_delta::select_platform(manifest, platform_key, Some(asset_prefix))
+            {
+                full_manifest_meta = Some(platform.full.clone());
+                if full_zip_size.is_none() && platform.full.size > 0 {
+                    full_zip_size = Some(platform.full.size);
+                }
+                if !platform.deltas.is_empty() {
+                    if let Some(exe_path) = current_exe {
+                        match exe_hash_cache.get_or_compute(exe_path.to_path_buf()).await {
+                            Ok(local_sha256) => {
+                                if let Some(delta) = nova_delta::select_delta(
+                                    manifest,
+                                    platform_key,
+                                    Some(asset_prefix),
+                                    &local_sha256,
+                                ) {
+                                    if let Some(delta_asset) =
+                                        resolve_release_asset(release, &delta.asset)
+                                    {
+                                        resolved_delta = Some(ResolvedDeltaPlan {
+                                            meta: delta.clone(),
+                                            download_url: delta_asset.url,
+                                        });
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "[updater] 计算本地可执行文件 SHA-256 失败，跳过增量更新：{error}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (is_delta, delta_size, effective_size, effective_url) = match &resolved_delta {
+        Some(delta) => (
+            true,
+            Some(delta.meta.size),
+            Some(delta.meta.size),
+            delta.download_url.clone(),
+        ),
+        None => (false, None, full_zip_size, full_asset.url.clone()),
+    };
+
+    UpdatePlan {
+        info: UpdateInfo {
+            channel: channel.to_string(),
+            current: current.to_string(),
+            latest: Some(latest),
+            has_update,
+            staged,
+            size: effective_size,
+            download_url: Some(effective_url),
+            full_size: full_zip_size,
+            delta_size,
+            is_delta,
+        },
+        full: Some(ResolvedFullPlan {
+            asset_name: full_asset.name,
+            download_url: full_asset.url,
+            size: full_zip_size,
+            manifest_meta: full_manifest_meta,
+        }),
+        delta: resolved_delta,
+    }
+}
+
+async fn resolve_desktop_update_plan(app: &AppHandle) -> Result<UpdatePlan, String> {
     let current = app.package_info().version.to_string();
     let channel = selected_update_channel(app);
+    let user_agent = format!("Nova/{current}");
     let (release, _) = fetch_update_release(
         &channel,
-        Some(&format!("Nova/{current}")),
+        Some(&user_agent),
         Some(Duration::from_secs(15)),
     )
     .await
     .map_err(|e| format!("检查更新失败:{e}"))?;
-    let Some(v) = release else {
-        return Ok(json!({ "current": current, "channel": channel, "hasUpdate": false }));
-    };
+    let current_exe = std::env::current_exe().ok();
+    let plan = plan_update_for_release(
+        release.as_ref(),
+        github_repo(),
+        &channel,
+        &current,
+        |latest, cur| latest != cur || channel != compiled_update_channel(),
+        |latest, chan| {
+            valid_staged(app)
+                .map(|m| m.version == latest && m.channel == chan)
+                .unwrap_or(false)
+        },
+        current_exe.as_deref(),
+        Some(&user_agent),
+        &MANIFEST_CACHE,
+        &LOCAL_EXE_HASH_CACHE,
+        true,
+    )
+    .await;
+    Ok(plan)
+}
 
-    let latest = release_version(&v);
-    if latest.is_empty() {
-        return Ok(json!({ "current": current, "hasUpdate": false }));
-    }
-    // 必须在检查结果返回、以及最新版开始下载前立即记录。这样一旦发现更高版本，
-    // 已暂存的中间版本便不再能被提示或应用。
-    remember_latest_discovered(&latest);
-
-    let want = asset_name_for(&latest);
-    let mut download_url = String::new();
-    let mut size = json!(null);
-    // 优先用资产 API 端点而非 github.com 的 browser_download_url：两者连到不同域名，
-    // 直连 GitHub 网页域不可达的网络里 API 域往往仍可用，可避免「检查成功、下载失败」。
-    if let Some(assets) = v["assets"].as_array() {
-        for a in assets {
-            let name = a["name"].as_str().unwrap_or_default();
-            if name.eq_ignore_ascii_case(&want) {
-                download_url = a["url"]
-                    .as_str()
-                    .or_else(|| a["browser_download_url"].as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                size = a["size"].clone();
-                break;
-            }
-        }
-    }
-    if download_url.is_empty() {
-        return Ok(json!({ "current": current, "latest": latest, "hasUpdate": false }));
-    }
-
-    let has_update = latest != current || channel != compiled_update_channel();
-    let staged = valid_staged(app)
-        .map(|m| m.version == latest && m.channel == channel)
-        .unwrap_or(false);
-    Ok(json!({
-        "channel": channel,
-        "current": current,
-        "latest": latest,
-        "hasUpdate": has_update,
-        "staged": has_update && staged,
-        "size": size,
-        "downloadUrl": download_url,
-    }))
+/// 查询最新版本并与当前版本比较（GitHub Releases）
+pub async fn check(app: &AppHandle) -> Result<Value, String> {
+    let plan = resolve_desktop_update_plan(app).await?;
+    serde_json::to_value(plan.info).map_err(|e| format!("序列化更新信息失败:{e}"))
 }
 
 /// 在解压目录中找新版可执行文件（优先同名；Windows 回退任意 .exe，Unix 回退名为 Nova 的文件）
@@ -1464,117 +2016,493 @@ fn spawn_update_helper(
         .map_err(|e| format!("启动更新助手失败:{e}"))
 }
 
-/// 静默下载并解压最新版本到暂存目录（不替换、不重启）。
+fn ensure_executable_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o755);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_download_to_file<F>(
+    url: &str,
+    dest_path: &Path,
+    expected_size: Option<u64>,
+    version: &str,
+    is_delta: bool,
+    message: Option<&str>,
+    user_agent: Option<&str>,
+    emit: &mut F,
+) -> Result<(u64, Option<u64>), String>
+where
+    F: FnMut(UpdateProgress),
+{
+    // 下载走系统代理；有代理时 GitHub 可能对代理出口返回 403，此时绕开代理重试。
+    let (mut resp, _) = send_update_get(url, "application/octet-stream", user_agent, None)
+        .await
+        .map_err(|e| format!("下载失败:{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载失败:HTTP {}", resp.status()));
+    }
+    let total = resp
+        .content_length()
+        .or(expected_size)
+        .filter(|&size| size > 0);
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建临时目录失败:{e}"))?;
+        }
+    }
+    let file =
+        std::fs::File::create(dest_path).map_err(|e| format!("创建临时文件失败:{e}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let mut downloaded = 0u64;
+    let mut last = std::time::Instant::now();
+    emit(UpdateProgress {
+        phase: "downloading".into(),
+        downloaded: 0,
+        total,
+        version: version.to_string(),
+        message: message.map(str::to_string),
+        is_delta: Some(is_delta),
+    });
+
+    let stream_result: Result<(), String> = async {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("下载中断:{e}"))? {
+            writer
+                .write_all(&chunk)
+                .map_err(|e| format!("写入失败:{e}"))?;
+            downloaded += chunk.len() as u64;
+            if last.elapsed().as_millis() >= 80 {
+                emit(UpdateProgress {
+                    phase: "downloading".into(),
+                    downloaded,
+                    total,
+                    version: version.to_string(),
+                    message: message.map(str::to_string),
+                    is_delta: Some(is_delta),
+                });
+                last = std::time::Instant::now();
+            }
+        }
+        writer.flush().map_err(|e| format!("刷新写入失败:{e}"))?;
+        Ok(())
+    }
+    .await;
+    drop(writer);
+
+    if let Err(err) = stream_result {
+        remove_file_if_exists(dest_path);
+        return Err(err);
+    }
+
+    let final_total = total.map(|t| t.max(downloaded));
+    emit(UpdateProgress {
+        phase: "downloading".into(),
+        downloaded,
+        total: final_total,
+        version: version.to_string(),
+        message: message.map(str::to_string),
+        is_delta: Some(is_delta),
+    });
+    Ok((downloaded, final_total))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_stage_delta<F>(
+    current_exe: &Path,
+    delta: &ResolvedDeltaPlan,
+    tmp_patch: &Path,
+    extract_dir: &Path,
+    staged_exe_name: &str,
+    version: &str,
+    user_agent: Option<&str>,
+    emit: &mut F,
+) -> Result<StageOutcome, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    let (downloaded, total) = stream_download_to_file(
+        &delta.download_url,
+        tmp_patch,
+        Some(delta.meta.size),
+        version,
+        true,
+        None,
+        user_agent,
+        emit,
+    )
+    .await?;
+
+    let _ = std::fs::remove_dir_all(extract_dir);
+    std::fs::create_dir_all(extract_dir).map_err(|e| format!("创建暂存目录失败:{e}"))?;
+    let staged_exe_path = extract_dir.join(staged_exe_name);
+
+    emit(UpdateProgress {
+        phase: "patching".into(),
+        downloaded,
+        total,
+        version: version.to_string(),
+        message: None,
+        is_delta: Some(true),
+    });
+    {
+        let old_path = current_exe.to_path_buf();
+        let patch_path = tmp_patch.to_path_buf();
+        let out_path = staged_exe_path.clone();
+        let expected_patch_sha = delta.meta.sha256.clone();
+        let expected_to_sha = delta.meta.to_sha256.clone();
+        let expected_to_size = delta.meta.to_size;
+        tokio::task::spawn_blocking(move || {
+            nova_delta::apply_patch(
+                &old_path,
+                &patch_path,
+                &out_path,
+                Some(&expected_patch_sha),
+                Some(&expected_to_sha),
+                Some(expected_to_size),
+            )
+            .map_err(|e| format!("应用增量补丁失败:{e}"))
+        })
+        .await
+        .map_err(|e| format!("增量补丁任务异常:{e}"))??;
+    }
+
+    emit(UpdateProgress {
+        phase: "verifying".into(),
+        downloaded,
+        total,
+        version: version.to_string(),
+        message: None,
+        is_delta: Some(true),
+    });
+    {
+        let verify_path = staged_exe_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            validate_staged_exe(&verify_path)?;
+            ensure_executable_permissions(&verify_path);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("校验增量产物任务异常:{e}"))??;
+    }
+
+    remove_file_if_exists(tmp_patch);
+    Ok(StageOutcome {
+        staged_exe: staged_exe_path,
+        used_delta: true,
+        downloaded,
+        total,
+        fallback_reason: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stage_full_zip<F>(
+    full: &ResolvedFullPlan,
+    tmp_zip: &Path,
+    extract_dir: &Path,
+    staged_exe_name: &str,
+    version: &str,
+    fallback_reason: Option<String>,
+    fallback_message: Option<&str>,
+    user_agent: Option<&str>,
+    emit: &mut F,
+) -> Result<StageOutcome, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    let (downloaded, total) = stream_download_to_file(
+        &full.download_url,
+        tmp_zip,
+        full.size,
+        version,
+        false,
+        fallback_message,
+        user_agent,
+        emit,
+    )
+    .await?;
+
+    if let Some(meta) = full.manifest_meta.clone() {
+        emit(UpdateProgress {
+            phase: "verifying".into(),
+            downloaded,
+            total,
+            version: version.to_string(),
+            message: None,
+            is_delta: Some(false),
+        });
+        let zip_path = tmp_zip.to_path_buf();
+        let verify_zip = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let actual_sha = nova_delta::sha256_file(&zip_path)
+                .map_err(|e| format!("计算更新包 SHA-256 失败:{e}"))?;
+            if !nova_delta::hashes_equal(&actual_sha, &meta.sha256) {
+                return Err(format!(
+                    "完整更新包 SHA-256 校验失败：期望 {}，实际 {}",
+                    meta.sha256, actual_sha
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("校验更新包任务异常:{e}"))?;
+        if let Err(err) = verify_zip {
+            remove_file_if_exists(tmp_zip);
+            return Err(err);
+        }
+    }
+
+    emit(UpdateProgress {
+        phase: "extracting".into(),
+        downloaded,
+        total,
+        version: version.to_string(),
+        message: None,
+        is_delta: Some(false),
+    });
+    let _ = std::fs::remove_dir_all(extract_dir);
+    if let Err(err) = std::fs::create_dir_all(extract_dir) {
+        remove_file_if_exists(tmp_zip);
+        return Err(err.to_string());
+    }
+    let extract_result = {
+        let zip_path = tmp_zip.to_path_buf();
+        let dir = extract_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let f = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
+            let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("zip 损坏:{e}"))?;
+            archive.extract(&dir).map_err(|e| format!("解压失败:{e}"))
+        })
+        .await
+        .map_err(|e| format!("解压任务异常:{e}"))?
+    };
+    remove_file_if_exists(tmp_zip);
+    if let Err(err) = extract_result {
+        let _ = std::fs::remove_dir_all(extract_dir);
+        return Err(err);
+    }
+
+    emit(UpdateProgress {
+        phase: "verifying".into(),
+        downloaded,
+        total,
+        version: version.to_string(),
+        message: None,
+        is_delta: Some(false),
+    });
+    let Some(staged_exe) = find_exe(extract_dir, staged_exe_name) else {
+        let _ = std::fs::remove_dir_all(extract_dir);
+        return Err("安装包里没有可执行文件，更新中止".into());
+    };
+    let verify_exe_result = {
+        let verify_exe = staged_exe.clone();
+        let full_meta = full.manifest_meta.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if let Some(meta) = full_meta {
+                if meta.exe_size > 0 {
+                    let actual_size = std::fs::metadata(&verify_exe)
+                        .map_err(|e| format!("读取新版可执行文件大小失败:{e}"))?
+                        .len();
+                    if actual_size != meta.exe_size {
+                        return Err(format!(
+                            "新版可执行文件大小不匹配：期望 {} 字节，实际 {} 字节",
+                            meta.exe_size, actual_size
+                        ));
+                    }
+                }
+                let actual_exe_sha = nova_delta::sha256_file(&verify_exe)
+                    .map_err(|e| format!("计算新版可执行文件 SHA-256 失败:{e}"))?;
+                if !nova_delta::hashes_equal(&actual_exe_sha, &meta.exe_sha256) {
+                    return Err(format!(
+                        "新版可执行文件 SHA-256 校验失败：期望 {}，实际 {}",
+                        meta.exe_sha256, actual_exe_sha
+                    ));
+                }
+            }
+            validate_staged_exe(&verify_exe).map_err(|e| format!("{e}，更新中止"))?;
+            ensure_executable_permissions(&verify_exe);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("校验新版文件任务异常:{e}"))?
+    };
+    if let Err(err) = verify_exe_result {
+        let _ = std::fs::remove_dir_all(extract_dir);
+        return Err(err);
+    }
+
+    Ok(StageOutcome {
+        staged_exe,
+        used_delta: false,
+        downloaded,
+        total,
+        fallback_reason,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stage_update_plan<F>(
+    plan: &UpdatePlan,
+    current_exe: Option<&Path>,
+    tmp_dir: &Path,
+    extract_dir: &Path,
+    file_prefix: &str,
+    staged_exe_name: &str,
+    user_agent: Option<&str>,
+    mut emit: F,
+) -> Result<StageOutcome, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    let latest = plan
+        .info
+        .latest
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少目标版本号".to_string())?;
+    let full = plan
+        .full
+        .as_ref()
+        .ok_or_else(|| "缺少完整安装包下载地址".to_string())?;
+
+    let tmp_patch = tmp_dir.join(format!("{file_prefix}-update-{latest}.patch"));
+    let tmp_zip = tmp_dir.join(format!("{file_prefix}-update-{latest}.zip"));
+
+    if let (Some(delta), Some(exe_path)) = (&plan.delta, current_exe) {
+        match try_stage_delta(
+            exe_path,
+            delta,
+            &tmp_patch,
+            extract_dir,
+            staged_exe_name,
+            latest,
+            user_agent,
+            &mut emit,
+        )
+        .await
+        {
+            Ok(outcome) => return Ok(outcome),
+            Err(delta_err) => {
+                remove_file_if_exists(&tmp_patch);
+                let _ = std::fs::remove_dir_all(extract_dir);
+                eprintln!("[updater] 增量更新失败（{delta_err}），已自动回退到完整包下载");
+                emit(UpdateProgress {
+                    phase: "downloading".into(),
+                    downloaded: 0,
+                    total: full.size,
+                    version: latest.to_string(),
+                    message: Some(FALLBACK_PROGRESS_MESSAGE.into()),
+                    is_delta: Some(false),
+                });
+                return stage_full_zip(
+                    full,
+                    &tmp_zip,
+                    extract_dir,
+                    staged_exe_name,
+                    latest,
+                    Some(delta_err),
+                    Some(FALLBACK_PROGRESS_MESSAGE),
+                    user_agent,
+                    &mut emit,
+                )
+                .await;
+            }
+        }
+    }
+
+    stage_full_zip(
+        full,
+        &tmp_zip,
+        extract_dir,
+        staged_exe_name,
+        latest,
+        None,
+        None,
+        user_agent,
+        &mut emit,
+    )
+    .await
+}
+
+/// 静默下载并暂存最新版本到暂存目录（优先增量补丁，失败自动回退完整包；不替换、不重启）。
 /// 已暂存过同版本则直接返回，避免重复下载。
 pub async fn download_and_stage(app: AppHandle) -> Result<Value, String> {
     let _operation = UPDATE_OPERATION_LOCK.lock().await;
-    let info = check(&app).await?;
-    if !info["hasUpdate"].as_bool().unwrap_or(false) {
+    let plan = resolve_desktop_update_plan(&app).await?;
+    if !plan.info.has_update {
         return Ok(json!({ "ready": false, "hasUpdate": false }));
     }
-    let latest = info["latest"].as_str().unwrap_or_default().to_string();
-    let selected_channel = info["channel"].as_str().unwrap_or("release").to_string();
+    let latest = plan
+        .info
+        .latest
+        .clone()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少目标版本号".to_string())?;
+    let selected_channel = plan.info.channel.clone();
 
     // 已暂存好同通道同版本：跳过下载，直接就绪。
+    if plan.info.staged {
+        return Ok(json!({ "ready": true, "version": latest }));
+    }
     if let Some(marker) = valid_staged(&app) {
         if marker.version == latest && marker.channel == selected_channel {
             return Ok(json!({ "ready": true, "version": latest }));
         }
     }
 
-    let url = info["downloadUrl"]
-        .as_str()
-        .map(str::to_string)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少下载地址".to_string())?;
-
-    let emit = |phase: &str, downloaded: u64, total: u64| {
-        let _ = app.emit(
-            EV_PROGRESS,
-            json!({ "phase": phase, "downloaded": downloaded, "total": total, "version": latest }),
-        );
-    };
-
-    // 下载走系统代理；有代理时 GitHub 可能对代理出口返回 403，此时绕开代理重试。
-    let client = update_http_client(None, None, true)?;
-    let mut resp = client
-        .get(&url)
-        .header("Accept", "application/octet-stream")
-        .send()
-        .await
-        .map_err(|e| format!("下载失败:{e}"))?;
-    if should_retry_update_without_proxy(resp.status(), update_proxy_configured(&url)) {
-        resp = update_http_client(None, None, false)?
-            .get(&url)
-            .header("Accept", "application/octet-stream")
-            .send()
-            .await
-            .map_err(|e| format!("下载失败:{e}"))?;
-    }
-    if !resp.status().is_success() {
-        return Err(format!("下载失败:HTTP {}", resp.status()));
-    }
-    let total = resp
-        .content_length()
-        .or_else(|| info["size"].as_u64())
-        .unwrap_or(0);
     let channel = update_channel();
-    let tmp_zip = std::env::temp_dir().join(format!("{channel}-update-{latest}.zip"));
-    let mut file = std::fs::File::create(&tmp_zip).map_err(|e| format!("创建临时文件失败:{e}"))?;
-    let mut downloaded = 0u64;
-    let mut last = std::time::Instant::now();
-    emit("downloading", 0, total);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("下载中断:{e}"))? {
-        file.write_all(&chunk)
-            .map_err(|e| format!("写入失败:{e}"))?;
-        downloaded += chunk.len() as u64;
-        if last.elapsed().as_millis() >= 80 {
-            emit("downloading", downloaded, total);
-            last = std::time::Instant::now();
-        }
-    }
-    drop(file);
-    emit("downloading", downloaded, total.max(downloaded));
-
-    // 2. 解压到暂存目录（按版本号隔离）
-    emit("extracting", downloaded, total.max(downloaded));
     let extract_dir = std::env::temp_dir()
         .join(format!("{channel}-update-staged"))
         .join(&latest);
-    let _ = std::fs::remove_dir_all(&extract_dir);
-    std::fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
-    {
-        let zip_path = tmp_zip.clone();
-        let dir = extract_dir.clone();
-        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-            let f = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
-            let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("zip 损坏:{e}"))?;
-            archive.extract(&dir).map_err(|e| format!("解压失败:{e}"))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-    }
-    let _ = std::fs::remove_file(&tmp_zip);
+    let current_exe = std::env::current_exe().ok();
+    let staged_exe_name = current_exe
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(current_exe_name);
+    let user_agent = format!("Nova/{}", plan.info.current);
 
-    // 校验暂存目录里确有可执行文件，然后写 marker。
-    let exe_name = current_exe_name();
-    let Some(staged_exe) = find_exe(&extract_dir, &exe_name) else {
-        let _ = std::fs::remove_dir_all(&extract_dir);
-        return Err("安装包里没有可执行文件，更新中止".into());
-    };
-    if let Err(e) = validate_staged_exe(&staged_exe) {
-        let _ = std::fs::remove_dir_all(&extract_dir);
-        return Err(format!("{e}，更新中止"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&staged_exe) {
-            let mut perms = meta.permissions();
-            perms.set_mode(perms.mode() | 0o755);
-            let _ = std::fs::set_permissions(&staged_exe, perms);
+    let stage_result = stage_update_plan(
+        &plan,
+        current_exe.as_deref(),
+        &std::env::temp_dir(),
+        &extract_dir,
+        channel,
+        &staged_exe_name,
+        Some(&user_agent),
+        |progress| {
+            let _ = app.emit(EV_PROGRESS, progress);
+        },
+    )
+    .await;
+
+    let outcome = match stage_result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = app.emit(
+                EV_PROGRESS,
+                UpdateProgress {
+                    phase: "error".into(),
+                    downloaded: 0,
+                    total: None,
+                    version: latest,
+                    message: Some(err.clone()),
+                    is_delta: Some(false),
+                },
+            );
+            return Err(err);
         }
-    }
+    };
+
     write_marker(
         &app,
         &StagedMarker {
@@ -1583,8 +2511,26 @@ pub async fn download_and_stage(app: AppHandle) -> Result<Value, String> {
             dir: extract_dir.to_string_lossy().to_string(),
         },
     );
-    emit("staged", downloaded, total.max(downloaded));
-    Ok(json!({ "ready": true, "version": latest }))
+    let ready_total = outcome
+        .total
+        .map(|t| t.max(outcome.downloaded))
+        .or_else(|| Some(outcome.downloaded.max(1)));
+    let _ = app.emit(
+        EV_PROGRESS,
+        UpdateProgress {
+            phase: "ready".into(),
+            downloaded: outcome.downloaded,
+            total: ready_total,
+            version: latest.clone(),
+            message: None,
+            is_delta: Some(outcome.used_delta),
+        },
+    );
+    Ok(json!({
+        "ready": true,
+        "version": latest,
+        "isDelta": outcome.used_delta,
+    }))
 }
 
 #[cfg(unix)]
@@ -1665,7 +2611,14 @@ pub async fn apply_staged(app: AppHandle) -> Result<(), String> {
 
     let _ = app.emit(
         EV_PROGRESS,
-        json!({ "phase": "applying", "downloaded": 1, "total": 1, "version": marker.version }),
+        UpdateProgress {
+            phase: "applying".into(),
+            downloaded: 1,
+            total: Some(1),
+            version: marker.version.clone(),
+            message: None,
+            is_delta: None,
+        },
     );
 
     // 起新实例前，先杀掉本进程拉起的所有后端进程树（ACP agents/Codex 及其 node/shell 后代）。
@@ -1697,7 +2650,14 @@ pub async fn apply_staged(app: AppHandle) -> Result<(), String> {
         }
         let _ = app.emit(
             EV_PROGRESS,
-            json!({ "phase": "restarting", "downloaded": 1, "total": 1, "version": marker.version }),
+            UpdateProgress {
+                phase: "restarting".into(),
+                downloaded: 1,
+                total: Some(1),
+                version: marker.version.clone(),
+                message: None,
+                is_delta: None,
+            },
         );
         let code = if managed_by_systemd { 75 } else { 0 };
         app.exit(code);
@@ -1725,7 +2685,14 @@ pub async fn apply_staged(app: AppHandle) -> Result<(), String> {
 
     let _ = app.emit(
         EV_PROGRESS,
-        json!({ "phase": "restarting", "downloaded": 1, "total": 1, "version": marker.version }),
+        UpdateProgress {
+            phase: "restarting".into(),
+            downloaded: 1,
+            total: Some(1),
+            version: marker.version.clone(),
+            message: None,
+            is_delta: None,
+        },
     );
     app.exit(0);
     std::process::exit(0);
@@ -1836,5 +2803,1215 @@ mod tests {
             StatusCode::BAD_GATEWAY,
             true
         ));
+    }
+
+    use super::{
+        fetch_manifest_cached, is_safe_asset_name, plan_update_for_release,
+        release_from_tag_with_base, resolve_release_asset, stage_update_plan, update_channel,
+        validate_staged_exe, LocalExeHashCache, ManifestCache, UpdateInfo, UpdateProgress,
+        FALLBACK_PROGRESS_MESSAGE,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct MockHttpServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockHttpServer {
+        async fn start(routes: HashMap<String, (u16, Vec<u8>)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let routes = Arc::new(routes);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let requests_clone = Arc::clone(&requests);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let routes = Arc::clone(&routes);
+                    let requests = Arc::clone(&requests_clone);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(1024);
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            match socket.read(&mut tmp).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        let req_text = String::from_utf8_lossy(&buf);
+                        let mut lines = req_text.split("\r\n");
+                        let request_line = lines.next().unwrap_or_default();
+                        let path = request_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        let accept = lines.find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("accept")
+                                .then(|| v.trim().to_string())
+                        });
+                        requests.lock().unwrap().push((path.clone(), accept));
+
+                        let (status, body) = routes
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or_else(|| (404, b"not found".to_vec()));
+                        let reason = match status {
+                            200 => "OK",
+                            404 => "Not Found",
+                            500 => "Internal Server Error",
+                            _ => "Status",
+                        };
+                        let header = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                requests,
+                handle,
+            }
+        }
+
+        fn recorded_paths(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect()
+        }
+
+        fn recorded_requests(&self) -> Vec<(String, Option<String>)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    fn test_exe_name() -> &'static str {
+        #[cfg(windows)]
+        {
+            "Nova.exe"
+        }
+        #[cfg(not(windows))]
+        {
+            "Nova"
+        }
+    }
+
+    fn make_valid_test_exe(payload: &[u8]) -> Vec<u8> {
+        #[cfg(windows)]
+        {
+            let pe_offset = 0x80usize;
+            let opt_size = 0x70usize;
+            let raw_ptr = 0x200usize;
+            let raw_size = payload.len().max(64);
+            let mut bytes = vec![0u8; raw_ptr + raw_size];
+            bytes[0..2].copy_from_slice(b"MZ");
+            bytes[0x3c..0x40].copy_from_slice(&(pe_offset as u32).to_le_bytes());
+            bytes[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
+            let machine = super::expected_pe_machine().unwrap_or(0x8664);
+            bytes[pe_offset + 4..pe_offset + 6].copy_from_slice(&machine.to_le_bytes());
+            bytes[pe_offset + 6..pe_offset + 8].copy_from_slice(&1u16.to_le_bytes());
+            bytes[pe_offset + 20..pe_offset + 22].copy_from_slice(&(opt_size as u16).to_le_bytes());
+            let opt_start = pe_offset + 24;
+            bytes[opt_start..opt_start + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+            let sec_start = opt_start + opt_size;
+            bytes[sec_start..sec_start + 5].copy_from_slice(b".text");
+            bytes[sec_start + 16..sec_start + 20]
+                .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes[sec_start + 20..sec_start + 24]
+                .copy_from_slice(&(raw_ptr as u32).to_le_bytes());
+            bytes[raw_ptr..raw_ptr + payload.len()].copy_from_slice(payload);
+            bytes
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut bytes = vec![0u8; 64 + payload.len()];
+            bytes[0..4].copy_from_slice(&0xfeed_facfu32.to_ne_bytes());
+            let cputype = super::expected_mach_o_cputype().unwrap_or(0x0100_000c);
+            bytes[4..8].copy_from_slice(&cputype.to_le_bytes());
+            bytes[64..64 + payload.len()].copy_from_slice(payload);
+            bytes
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut bytes = vec![0u8; 64 + payload.len()];
+            bytes[0..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2;
+            bytes[5] = 1;
+            #[cfg(target_arch = "aarch64")]
+            let machine: u16 = 183;
+            #[cfg(not(target_arch = "aarch64"))]
+            let machine: u16 = 62;
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            bytes[64..64 + payload.len()].copy_from_slice(payload);
+            bytes
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+        {
+            let mut bytes = b"NOVA_TEST_BIN".to_vec();
+            bytes.extend_from_slice(payload);
+            bytes
+        }
+    }
+
+    fn make_synthetic_payload(size: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(size);
+        let mut state = seed;
+        for i in 0..size {
+            if (i % 512) < 64 {
+                out.push(((i / 512) ^ (i % 64)) as u8);
+            } else {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                out.push((state >> 32) as u8);
+            }
+        }
+        out
+    }
+
+    fn make_zip_bytes(exe_name: &str, exe_bytes: &[u8]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file(exe_name, options).unwrap();
+            writer.write_all(exe_bytes).unwrap();
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    struct DeltaTestFixture {
+        _tmp: tempfile::TempDir,
+        old_exe_path: std::path::PathBuf,
+        new_exe_bytes: Vec<u8>,
+        zip_name: String,
+        zip_bytes: Vec<u8>,
+        patch_name: String,
+        patch_bytes: Vec<u8>,
+        manifest: nova_delta::UpdateManifest,
+        manifest_bytes: Vec<u8>,
+    }
+
+    fn build_delta_fixture(from_ver: &str, to_ver: &str) -> DeltaTestFixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let old_payload = make_synthetic_payload(64 * 1024, 0x1122_3344_5566_7788);
+        let mut new_payload = old_payload.clone();
+        // Apply localized edits so the binary changes cleanly while remaining diff-friendly.
+        for (i, byte) in new_payload[4096..4224].iter_mut().enumerate() {
+            *byte = byte.wrapping_add((i as u8).wrapping_mul(3).wrapping_add(1));
+        }
+        new_payload.extend_from_slice(b"NOVA_V2_INCREMENTAL_UPDATE_TRAILER");
+
+        let old_exe_bytes = make_valid_test_exe(&old_payload);
+        let new_exe_bytes = make_valid_test_exe(&new_payload);
+
+        let old_exe_path = tmp.path().join(test_exe_name());
+        let new_exe_path = tmp.path().join(format!("new-{}", test_exe_name()));
+        let patch_path = tmp.path().join("delta.patch");
+        std::fs::write(&old_exe_path, &old_exe_bytes).unwrap();
+        std::fs::write(&new_exe_path, &new_exe_bytes).unwrap();
+        validate_staged_exe(&old_exe_path).expect("old synthetic exe must pass validation");
+        validate_staged_exe(&new_exe_path).expect("new synthetic exe must pass validation");
+
+        let summary = nova_delta::create_patch(&old_exe_path, &new_exe_path, &patch_path).unwrap();
+        let patch_bytes = std::fs::read(&patch_path).unwrap();
+        let zip_name = asset_name_for(to_ver);
+        let zip_bytes = make_zip_bytes(test_exe_name(), &new_exe_bytes);
+        let zip_sha = nova_delta::sha256_bytes(&zip_bytes);
+        let patch_name = format!("{}-delta-{from_ver}-to-{to_ver}.patch", update_channel());
+
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            nova_delta::current_platform_key().to_string(),
+            nova_delta::PlatformUpdate {
+                asset_prefix: update_channel().to_string(),
+                exe_name: test_exe_name().to_string(),
+                full: nova_delta::FullAsset {
+                    asset: zip_name.clone(),
+                    size: zip_bytes.len() as u64,
+                    sha256: zip_sha,
+                    exe_size: new_exe_bytes.len() as u64,
+                    exe_sha256: summary.to_sha256.clone(),
+                },
+                deltas: vec![nova_delta::DeltaAsset {
+                    from_version: from_ver.to_string(),
+                    from_sha256: summary.from_sha256,
+                    to_sha256: summary.to_sha256,
+                    to_size: summary.to_size,
+                    asset: patch_name.clone(),
+                    size: summary.patch_size,
+                    sha256: summary.patch_sha256,
+                }],
+            },
+        );
+
+        let manifest = nova_delta::UpdateManifest {
+            schema_version: nova_delta::SCHEMA_VERSION,
+            version: to_ver.to_string(),
+            channel: "release".to_string(),
+            algorithm: nova_delta::ALGORITHM_BSDIFF40.to_string(),
+            platforms,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+
+        DeltaTestFixture {
+            _tmp: tmp,
+            old_exe_path,
+            new_exe_bytes,
+            zip_name,
+            zip_bytes,
+            patch_name,
+            patch_bytes,
+            manifest,
+            manifest_bytes,
+        }
+    }
+
+    fn make_api_release_json(
+        base_url: &str,
+        tag: &str,
+        zip_name: &str,
+        zip_size: u64,
+        patch_name: Option<(&str, u64)>,
+        include_manifest: bool,
+    ) -> serde_json::Value {
+        let mut assets = vec![serde_json::json!({
+            "name": zip_name,
+            "size": zip_size,
+            "url": format!("{base_url}/api/assets/{zip_name}"),
+            "browser_download_url": format!("{base_url}/browser/{zip_name}")
+        })];
+        if include_manifest {
+            assets.push(serde_json::json!({
+                "name": nova_delta::MANIFEST_ASSET_NAME,
+                "url": format!("{base_url}/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME),
+                "browser_download_url": format!("{base_url}/browser/{}", nova_delta::MANIFEST_ASSET_NAME)
+            }));
+        }
+        if let Some((pname, psize)) = patch_name {
+            assets.push(serde_json::json!({
+                "name": pname,
+                "size": psize,
+                "url": format!("{base_url}/api/assets/{pname}"),
+                "browser_download_url": format!("{base_url}/browser/{pname}")
+            }));
+        }
+        serde_json::json!({
+            "tag_name": tag,
+            "prerelease": false,
+            "draft": false,
+            "assets": assets
+        })
+    }
+
+    #[test]
+    fn update_info_and_progress_serialize_camel_case_contract() {
+        let info = UpdateInfo {
+            channel: "release".into(),
+            current: "1.0.0".into(),
+            latest: Some("1.0.1".into()),
+            has_update: true,
+            staged: false,
+            size: Some(123_456),
+            download_url: Some("https://example.test/patch".into()),
+            full_size: Some(60_000_000),
+            delta_size: Some(123_456),
+            is_delta: true,
+        };
+        let v = serde_json::to_value(&info).unwrap();
+        assert_eq!(v["channel"], "release");
+        assert_eq!(v["current"], "1.0.0");
+        assert_eq!(v["latest"], "1.0.1");
+        assert_eq!(v["hasUpdate"], true);
+        assert_eq!(v["staged"], false);
+        assert_eq!(v["size"], 123_456);
+        assert_eq!(v["downloadUrl"], "https://example.test/patch");
+        assert_eq!(v["fullSize"], 60_000_000);
+        assert_eq!(v["deltaSize"], 123_456);
+        assert_eq!(v["isDelta"], true);
+
+        let progress = UpdateProgress {
+            phase: "patching".into(),
+            downloaded: 123_456,
+            total: Some(123_456),
+            version: "1.0.1".into(),
+            message: Some("hint".into()),
+            is_delta: Some(true),
+        };
+        let pv = serde_json::to_value(&progress).unwrap();
+        assert_eq!(pv["phase"], "patching");
+        assert_eq!(pv["downloaded"], 123_456);
+        assert_eq!(pv["total"], 123_456);
+        assert_eq!(pv["version"], "1.0.1");
+        assert_eq!(pv["message"], "hint");
+        assert_eq!(pv["isDelta"], true);
+
+        let minimal = UpdateProgress {
+            phase: "applying".into(),
+            downloaded: 1,
+            total: Some(1),
+            version: "1.0.1".into(),
+            message: None,
+            is_delta: None,
+        };
+        let mv = serde_json::to_value(&minimal).unwrap();
+        assert!(mv.get("message").is_none());
+        assert!(mv.get("isDelta").is_none());
+    }
+
+    #[test]
+    fn fallback_release_from_tag_resolves_manifest_and_delta_urls() {
+        for (channel, tag, version) in [
+            ("release", "v1.2.3", "1.2.3"),
+            ("develop", "dev-v1.2.5", "1.2.5"),
+        ] {
+            let fallback = release_from_tag(tag, channel).unwrap();
+            let zip = resolve_release_asset(&fallback, &asset_name_for(version)).unwrap();
+            assert!(zip.url.ends_with(&format!("/releases/download/{tag}/{}", asset_name_for(version))));
+
+            let manifest =
+                resolve_release_asset(&fallback, nova_delta::MANIFEST_ASSET_NAME).unwrap();
+            assert!(manifest
+                .url
+                .ends_with(&format!("/releases/download/{tag}/update-manifest.json")));
+
+            let patch_name = format!("{}-delta-1.2.2-to-{version}.patch", update_channel());
+            let patch = resolve_release_asset(&fallback, &patch_name).unwrap();
+            assert!(patch
+                .url
+                .ends_with(&format!("/releases/download/{tag}/{patch_name}")));
+
+            // Unsafe asset names must never synthesize URLs.
+            assert!(!is_safe_asset_name("../evil.patch"));
+            assert!(resolve_release_asset(&fallback, "../evil.patch").is_none());
+            assert!(resolve_release_asset(&fallback, "sub/dir.patch").is_none());
+            assert!(resolve_release_asset(&fallback, "evil.patch?token=1").is_none());
+        }
+
+        // Standard API release prefers `url` over `browser_download_url` and never synthesizes unlisted assets.
+        let api_release = serde_json::json!({
+            "tag_name": "v2.0.0",
+            "assets": [{
+                "name": "update-manifest.json",
+                "url": "https://api.github.com/repos/a/b/releases/assets/42",
+                "browser_download_url": "https://github.com/a/b/releases/download/v2.0.0/update-manifest.json",
+                "size": 1024
+            }]
+        });
+        let manifest = resolve_release_asset(&api_release, "update-manifest.json").unwrap();
+        assert_eq!(
+            manifest.url,
+            "https://api.github.com/repos/a/b/releases/assets/42"
+        );
+        assert_eq!(manifest.size, Some(1024));
+        assert!(resolve_release_asset(&api_release, "unlisted.patch").is_none());
+    }
+
+    #[tokio::test]
+    async fn delta_happy_path_fetches_manifest_and_patch_only_and_produces_byte_identical_exe() {
+        let fx = build_delta_fixture("1.0.0", "1.0.1");
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME),
+            (200, fx.manifest_bytes.clone()),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.patch_name),
+            (200, fx.patch_bytes.clone()),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.zip_name),
+            (200, fx.zip_bytes.clone()),
+        );
+        let server = MockHttpServer::start(routes).await;
+        let release = make_api_release_json(
+            &server.base_url,
+            "v1.0.1",
+            &fx.zip_name,
+            fx.zip_bytes.len() as u64,
+            Some((&fx.patch_name, fx.patch_bytes.len() as u64)),
+            true,
+        );
+
+        let manifest_cache = ManifestCache::new();
+        let exe_cache = LocalExeHashCache::new();
+        let plan = plan_update_for_release(
+            Some(&release),
+            "test/happy",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&fx.old_exe_path),
+            Some("Nova-Test/1.0.0"),
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+
+        assert!(plan.info.has_update);
+        assert!(plan.info.is_delta);
+        assert_eq!(plan.info.delta_size, Some(fx.patch_bytes.len() as u64));
+        assert_eq!(plan.info.full_size, Some(fx.zip_bytes.len() as u64));
+        assert_eq!(plan.info.size, Some(fx.patch_bytes.len() as u64));
+        assert!(plan.delta.is_some());
+
+        let work = tempfile::tempdir().unwrap();
+        let extract_dir = work.path().join("staged");
+        let mut events = Vec::new();
+        let outcome = stage_update_plan(
+            &plan,
+            Some(&fx.old_exe_path),
+            work.path(),
+            &extract_dir,
+            "test-happy",
+            test_exe_name(),
+            Some("Nova-Test/1.0.0"),
+            |ev| events.push(ev),
+        )
+        .await
+        .expect("delta staging should succeed");
+
+        assert!(outcome.used_delta);
+        assert!(outcome.fallback_reason.is_none());
+        let produced = std::fs::read(&outcome.staged_exe).unwrap();
+        assert_eq!(produced, fx.new_exe_bytes);
+        validate_staged_exe(&outcome.staged_exe).unwrap();
+        assert!(!work
+            .path()
+            .join("test-happy-update-1.0.1.patch")
+            .exists());
+
+        // Verify phases emitted with isDelta = Some(true).
+        assert!(events
+            .iter()
+            .any(|e| e.phase == "downloading" && e.is_delta == Some(true)));
+        assert!(events
+            .iter()
+            .any(|e| e.phase == "patching" && e.is_delta == Some(true)));
+        assert!(events
+            .iter()
+            .any(|e| e.phase == "verifying" && e.is_delta == Some(true)));
+        assert!(events.iter().all(|e| e.is_delta == Some(true)));
+
+        // Verify ONLY manifest and .patch were requested (full .zip MUST NOT be requested)
+        // and that Accept: application/octet-stream was sent.
+        let reqs = server.recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].0,
+            format!("/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME)
+        );
+        assert_eq!(reqs[0].1.as_deref(), Some("application/octet-stream"));
+        assert_eq!(reqs[1].0, format!("/api/assets/{}", fx.patch_name));
+        assert_eq!(reqs[1].1.as_deref(), Some("application/octet-stream"));
+        assert!(!reqs.iter().any(|(p, _)| p.ends_with(&fx.zip_name)));
+    }
+
+    #[tokio::test]
+    async fn corrupted_patch_automatically_falls_back_to_full_zip_and_succeeds() {
+        let fx = build_delta_fixture("1.0.0", "1.0.2");
+        let mut corrupt_patch = fx.patch_bytes.clone();
+        if let Some(last) = corrupt_patch.last_mut() {
+            *last ^= 0xff;
+        }
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME),
+            (200, fx.manifest_bytes.clone()),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.patch_name),
+            (200, corrupt_patch),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.zip_name),
+            (200, fx.zip_bytes.clone()),
+        );
+        let server = MockHttpServer::start(routes).await;
+        let release = make_api_release_json(
+            &server.base_url,
+            "v1.0.2",
+            &fx.zip_name,
+            fx.zip_bytes.len() as u64,
+            Some((&fx.patch_name, fx.patch_bytes.len() as u64)),
+            true,
+        );
+
+        let manifest_cache = ManifestCache::new();
+        let exe_cache = LocalExeHashCache::new();
+        let plan = plan_update_for_release(
+            Some(&release),
+            "test/corrupt-patch",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&fx.old_exe_path),
+            Some("Nova-Test/1.0.0"),
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+        assert!(plan.info.is_delta);
+
+        let work = tempfile::tempdir().unwrap();
+        let extract_dir = work.path().join("staged");
+        let mut events = Vec::new();
+        let outcome = stage_update_plan(
+            &plan,
+            Some(&fx.old_exe_path),
+            work.path(),
+            &extract_dir,
+            "test-fallback",
+            test_exe_name(),
+            Some("Nova-Test/1.0.0"),
+            |ev| events.push(ev),
+        )
+        .await
+        .expect("fallback to full zip should succeed");
+
+        assert!(!outcome.used_delta);
+        assert!(outcome.fallback_reason.is_some());
+        assert_eq!(std::fs::read(&outcome.staged_exe).unwrap(), fx.new_exe_bytes);
+        assert!(!work
+            .path()
+            .join("test-fallback-update-1.0.2.patch")
+            .exists());
+        assert!(!work
+            .path()
+            .join("test-fallback-update-1.0.2.zip")
+            .exists());
+
+        // Verify fallback progress reset event was emitted.
+        assert!(events.iter().any(|e| {
+            e.phase == "downloading"
+                && e.is_delta == Some(false)
+                && e.downloaded == 0
+                && e.total == Some(fx.zip_bytes.len() as u64)
+                && e.message.as_deref() == Some(FALLBACK_PROGRESS_MESSAGE)
+        }));
+        assert!(events
+            .iter()
+            .any(|e| e.phase == "extracting" && e.is_delta == Some(false)));
+        assert!(events
+            .iter()
+            .any(|e| e.phase == "verifying" && e.is_delta == Some(false)));
+
+        let paths = server.recorded_paths();
+        assert!(paths.contains(&format!("/api/assets/{}", fx.patch_name)));
+        assert!(paths.contains(&format!("/api/assets/{}", fx.zip_name)));
+    }
+
+    #[tokio::test]
+    async fn invalid_patched_exe_header_triggers_automatic_fallback_to_full_zip() {
+        let fx = build_delta_fixture("1.0.0", "1.0.20");
+        // Create a valid BSDIFF40 patch whose target is NOT a valid platform executable header.
+        let bad_target = fx._tmp.path().join("not_an_exe.bin");
+        let bad_patch_path = fx._tmp.path().join("bad_exe.patch");
+        std::fs::write(&bad_target, b"NOT_A_VALID_EXECUTABLE_BINARY_IMAGE").unwrap();
+        let bad_summary =
+            nova_delta::create_patch(&fx.old_exe_path, &bad_target, &bad_patch_path).unwrap();
+        let bad_patch_bytes = std::fs::read(&bad_patch_path).unwrap();
+
+        let mut bad_manifest = fx.manifest.clone();
+        let platform = bad_manifest
+            .platforms
+            .get_mut(nova_delta::current_platform_key())
+            .unwrap();
+        platform.deltas[0].sha256 = bad_summary.patch_sha256;
+        platform.deltas[0].to_sha256 = bad_summary.to_sha256;
+        platform.deltas[0].to_size = bad_summary.to_size;
+        platform.deltas[0].size = bad_summary.patch_size;
+        let bad_manifest_bytes = serde_json::to_vec(&bad_manifest).unwrap();
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME),
+            (200, bad_manifest_bytes),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.patch_name),
+            (200, bad_patch_bytes.clone()),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.zip_name),
+            (200, fx.zip_bytes.clone()),
+        );
+        let server = MockHttpServer::start(routes).await;
+        let release = make_api_release_json(
+            &server.base_url,
+            "v1.0.20",
+            &fx.zip_name,
+            fx.zip_bytes.len() as u64,
+            Some((&fx.patch_name, bad_patch_bytes.len() as u64)),
+            true,
+        );
+
+        let manifest_cache = ManifestCache::new();
+        let exe_cache = LocalExeHashCache::new();
+        let plan = plan_update_for_release(
+            Some(&release),
+            "test/bad-exe-header",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&fx.old_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+        assert!(plan.info.is_delta);
+
+        let work = tempfile::tempdir().unwrap();
+        let extract_dir = work.path().join("staged");
+        let outcome = stage_update_plan(
+            &plan,
+            Some(&fx.old_exe_path),
+            work.path(),
+            &extract_dir,
+            "test-bad-header",
+            test_exe_name(),
+            None,
+            |_| {},
+        )
+        .await
+        .expect("structural exe check failure in delta must fall back to full zip");
+
+        assert!(!outcome.used_delta);
+        assert!(outcome.fallback_reason.is_some());
+        assert_eq!(std::fs::read(&outcome.staged_exe).unwrap(), fx.new_exe_bytes);
+    }
+
+    #[tokio::test]
+    async fn missing_manifest_404_seamlessly_downloads_and_stages_full_zip() {
+        let fx = build_delta_fixture("1.0.0", "1.0.3");
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME),
+            (404, Vec::new()),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.zip_name),
+            (200, fx.zip_bytes.clone()),
+        );
+        let server = MockHttpServer::start(routes).await;
+        let release = make_api_release_json(
+            &server.base_url,
+            "v1.0.3",
+            &fx.zip_name,
+            fx.zip_bytes.len() as u64,
+            None,
+            true,
+        );
+
+        let manifest_cache = ManifestCache::new();
+        let exe_cache = LocalExeHashCache::new();
+        let plan = plan_update_for_release(
+            Some(&release),
+            "test/missing-manifest",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&fx.old_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+
+        assert!(plan.info.has_update);
+        assert!(!plan.info.is_delta);
+        assert_eq!(plan.info.delta_size, None);
+        assert_eq!(plan.info.full_size, Some(fx.zip_bytes.len() as u64));
+        assert_eq!(plan.info.size, Some(fx.zip_bytes.len() as u64));
+
+        // Second check for same release hits cached None (still only 1 manifest request).
+        let plan2 = plan_update_for_release(
+            Some(&release),
+            "test/missing-manifest",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&fx.old_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+        assert!(!plan2.info.is_delta);
+        assert_eq!(server.recorded_paths().len(), 1);
+
+        let work = tempfile::tempdir().unwrap();
+        let extract_dir = work.path().join("staged");
+        let outcome = stage_update_plan(
+            &plan,
+            Some(&fx.old_exe_path),
+            work.path(),
+            &extract_dir,
+            "test-404",
+            test_exe_name(),
+            None,
+            |_| {},
+        )
+        .await
+        .expect("full zip staging without manifest should succeed");
+
+        assert!(!outcome.used_delta);
+        assert_eq!(std::fs::read(&outcome.staged_exe).unwrap(), fx.new_exe_bytes);
+    }
+
+    #[tokio::test]
+    async fn local_exe_sha256_mismatch_skips_delta_and_downloads_full_zip() {
+        let fx = build_delta_fixture("1.0.0", "1.0.4");
+        let different_exe_path = fx._tmp.path().join("different.exe");
+        let different_exe = make_valid_test_exe(&make_synthetic_payload(4096, 0x9999_8888));
+        std::fs::write(&different_exe_path, &different_exe).unwrap();
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME),
+            (200, fx.manifest_bytes.clone()),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.patch_name),
+            (200, fx.patch_bytes.clone()),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.zip_name),
+            (200, fx.zip_bytes.clone()),
+        );
+        let server = MockHttpServer::start(routes).await;
+        let release = make_api_release_json(
+            &server.base_url,
+            "v1.0.4",
+            &fx.zip_name,
+            fx.zip_bytes.len() as u64,
+            Some((&fx.patch_name, fx.patch_bytes.len() as u64)),
+            true,
+        );
+
+        let manifest_cache = ManifestCache::new();
+        let exe_cache = LocalExeHashCache::new();
+        let plan = plan_update_for_release(
+            Some(&release),
+            "test/hash-mismatch",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&different_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+
+        assert!(plan.info.has_update);
+        assert!(!plan.info.is_delta);
+        assert_eq!(plan.info.delta_size, None);
+        assert_eq!(plan.info.size, Some(fx.zip_bytes.len() as u64));
+
+        let work = tempfile::tempdir().unwrap();
+        let extract_dir = work.path().join("staged");
+        let outcome = stage_update_plan(
+            &plan,
+            Some(&different_exe_path),
+            work.path(),
+            &extract_dir,
+            "test-mismatch",
+            test_exe_name(),
+            None,
+            |_| {},
+        )
+        .await
+        .expect("full zip download should succeed");
+
+        assert!(!outcome.used_delta);
+        assert_eq!(std::fs::read(&outcome.staged_exe).unwrap(), fx.new_exe_bytes);
+        let paths = server.recorded_paths();
+        assert!(!paths.iter().any(|p| p.ends_with(&fx.patch_name)));
+        assert!(paths.iter().any(|p| p.ends_with(&fx.zip_name)));
+    }
+
+    #[tokio::test]
+    async fn manifest_present_with_corrupted_full_zip_fails_cleanly_without_staging() {
+        let fx = build_delta_fixture("1.0.0", "1.0.5");
+        let different_exe_path = fx._tmp.path().join("other.exe");
+        std::fs::write(
+            &different_exe_path,
+            make_valid_test_exe(&make_synthetic_payload(2048, 0xabcd)),
+        )
+        .unwrap();
+
+        let mut corrupt_zip = fx.zip_bytes.clone();
+        if let Some(last) = corrupt_zip.last_mut() {
+            *last ^= 0x55;
+        }
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME),
+            (200, fx.manifest_bytes.clone()),
+        );
+        routes.insert(
+            format!("/api/assets/{}", fx.zip_name),
+            (200, corrupt_zip),
+        );
+        let server = MockHttpServer::start(routes).await;
+        let release = make_api_release_json(
+            &server.base_url,
+            "v1.0.5",
+            &fx.zip_name,
+            fx.zip_bytes.len() as u64,
+            None,
+            true,
+        );
+
+        let manifest_cache = ManifestCache::new();
+        let exe_cache = LocalExeHashCache::new();
+        let plan = plan_update_for_release(
+            Some(&release),
+            "test/corrupt-zip",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&different_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+        assert!(!plan.info.is_delta);
+        assert!(plan.full.as_ref().unwrap().manifest_meta.is_some());
+
+        let work = tempfile::tempdir().unwrap();
+        let extract_dir = work.path().join("staged");
+        let err = stage_update_plan(
+            &plan,
+            Some(&different_exe_path),
+            work.path(),
+            &extract_dir,
+            "test-corrupt-zip",
+            test_exe_name(),
+            None,
+            |_| {},
+        )
+        .await
+        .expect_err("corrupted full zip must fail SHA-256 verification");
+
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+        assert!(!work
+            .path()
+            .join("test-corrupt-zip-update-1.0.5.zip")
+            .exists());
+        assert!(!extract_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn manifest_cache_hits_and_skips_fetch_when_staged_or_up_to_date() {
+        let fx = build_delta_fixture("1.0.0", "1.0.6");
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/assets/{}", nova_delta::MANIFEST_ASSET_NAME),
+            (200, fx.manifest_bytes.clone()),
+        );
+        let server = MockHttpServer::start(routes).await;
+        let release_v6 = make_api_release_json(
+            &server.base_url,
+            "v1.0.6",
+            &fx.zip_name,
+            fx.zip_bytes.len() as u64,
+            Some((&fx.patch_name, fx.patch_bytes.len() as u64)),
+            true,
+        );
+
+        let manifest_cache = ManifestCache::new();
+        let exe_cache = LocalExeHashCache::new();
+
+        // 1. Up to date (has_update = false): must NOT fetch manifest.
+        let p0 = plan_update_for_release(
+            Some(&release_v6),
+            "test/cache",
+            "release",
+            "1.0.6",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&fx.old_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+        assert!(!p0.info.has_update);
+        assert_eq!(server.recorded_paths().len(), 0);
+
+        // 2. Update available but already staged: must NOT fetch manifest.
+        let p1 = plan_update_for_release(
+            Some(&release_v6),
+            "test/cache",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| true,
+            Some(&fx.old_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+        assert!(p1.info.has_update && p1.info.staged);
+        assert_eq!(server.recorded_paths().len(), 0);
+
+        // 3. First real unstaged check: fetches manifest once.
+        let p2 = plan_update_for_release(
+            Some(&release_v6),
+            "test/cache",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&fx.old_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+        assert!(p2.info.is_delta);
+        assert_eq!(server.recorded_paths().len(), 1);
+
+        // 4. Subsequent 10-minute poll for same release: hits memory cache (0 new HTTP calls).
+        let p3 = plan_update_for_release(
+            Some(&release_v6),
+            "test/cache",
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&fx.old_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+        assert!(p3.info.is_delta);
+        assert_eq!(server.recorded_paths().len(), 1);
+
+        // 5. New release tag fetches again.
+        let release_v7 = make_api_release_json(
+            &server.base_url,
+            "v1.0.7",
+            &asset_name_for("1.0.7"),
+            fx.zip_bytes.len() as u64,
+            Some((&fx.patch_name, fx.patch_bytes.len() as u64)),
+            true,
+        );
+        let _ = fetch_manifest_cached(
+            &manifest_cache,
+            "test/cache",
+            "release",
+            &release_v7,
+            "1.0.7",
+            None,
+        )
+        .await;
+        assert_eq!(server.recorded_paths().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn invalid_or_unsupported_manifest_falls_back_to_none_and_caches() {
+        let mut routes = HashMap::new();
+        routes.insert("/api/assets/bad-json".to_string(), (200, b"{not json".to_vec()));
+        routes.insert(
+            "/api/assets/v99".to_string(),
+            (
+                200,
+                serde_json::to_vec(&serde_json::json!({
+                    "schemaVersion": 99,
+                    "version": "1.0.8",
+                    "channel": "release",
+                    "algorithm": "bsdiff40",
+                    "platforms": {}
+                }))
+                .unwrap(),
+            ),
+        );
+        let server = MockHttpServer::start(routes).await;
+        let cache = ManifestCache::new();
+
+        let bad_release = serde_json::json!({
+            "tag_name": "v1.0.8-bad",
+            "assets": [{
+                "name": "update-manifest.json",
+                "url": format!("{}/api/assets/bad-json", server.base_url)
+            }]
+        });
+        assert!(
+            fetch_manifest_cached(&cache, "test/invalid", "release", &bad_release, "1.0.8", None)
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_manifest_cached(&cache, "test/invalid", "release", &bad_release, "1.0.8", None)
+                .await
+                .is_none()
+        );
+        assert_eq!(server.recorded_paths().len(), 1);
+
+        let v99_release = serde_json::json!({
+            "tag_name": "v1.0.8-v99",
+            "assets": [{
+                "name": "update-manifest.json",
+                "url": format!("{}/api/assets/v99", server.base_url)
+            }]
+        });
+        assert!(
+            fetch_manifest_cached(&cache, "test/invalid", "release", &v99_release, "1.0.8", None)
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_manifest_cached(&cache, "test/invalid", "release", &v99_release, "1.0.8", None)
+                .await
+                .is_none()
+        );
+        assert_eq!(server.recorded_paths().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fallback_403_end_to_end_delta_resolves_deterministic_urls() {
+        let fx = build_delta_fixture("1.0.0", "2.0.0");
+        let repo = "owner/nova-test";
+        let tag = "v2.0.0";
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/{repo}/releases/download/{tag}/{}", nova_delta::MANIFEST_ASSET_NAME),
+            (200, fx.manifest_bytes.clone()),
+        );
+        routes.insert(
+            format!("/{repo}/releases/download/{tag}/{}", fx.patch_name),
+            (200, fx.patch_bytes.clone()),
+        );
+        routes.insert(
+            format!("/{repo}/releases/download/{tag}/{}", fx.zip_name),
+            (200, fx.zip_bytes.clone()),
+        );
+        let server = MockHttpServer::start(routes).await;
+        let fallback_release =
+            release_from_tag_with_base(&server.base_url, repo, tag, "release").unwrap();
+
+        let manifest_cache = ManifestCache::new();
+        let exe_cache = LocalExeHashCache::new();
+        let plan = plan_update_for_release(
+            Some(&fallback_release),
+            repo,
+            "release",
+            "1.0.0",
+            |latest, cur| latest != cur,
+            |_, _| false,
+            Some(&fx.old_exe_path),
+            None,
+            &manifest_cache,
+            &exe_cache,
+            false,
+        )
+        .await;
+
+        assert!(plan.info.is_delta);
+        assert_eq!(plan.info.delta_size, Some(fx.patch_bytes.len() as u64));
+        // Even under 403 fallback (where synthetic release has no zip size), fullSize comes from manifest!
+        assert_eq!(plan.info.full_size, Some(fx.zip_bytes.len() as u64));
+
+        let work = tempfile::tempdir().unwrap();
+        let extract_dir = work.path().join("staged");
+        let outcome = stage_update_plan(
+            &plan,
+            Some(&fx.old_exe_path),
+            work.path(),
+            &extract_dir,
+            "test-403-e2e",
+            test_exe_name(),
+            None,
+            |_| {},
+        )
+        .await
+        .expect("403 fallback delta update should succeed");
+
+        assert!(outcome.used_delta);
+        assert_eq!(std::fs::read(&outcome.staged_exe).unwrap(), fx.new_exe_bytes);
+        let paths = server.recorded_paths();
+        assert_eq!(
+            paths,
+            vec![
+                format!("/{repo}/releases/download/{tag}/{}", nova_delta::MANIFEST_ASSET_NAME),
+                format!("/{repo}/releases/download/{tag}/{}", fx.patch_name),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_exe_hash_cache_reuses_entry_and_updates_when_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.bin");
+        std::fs::write(&file, b"hello-v1").unwrap();
+
+        let cache = LocalExeHashCache::new();
+        let h1 = cache.get_or_compute(file.clone()).await.unwrap();
+        assert_eq!(h1, nova_delta::sha256_bytes(b"hello-v1"));
+        let h2 = cache.get_or_compute(file.clone()).await.unwrap();
+        assert_eq!(h2, h1);
+
+        // Changing length changes cache key and computes fresh SHA-256.
+        std::fs::write(&file, b"hello-v2-longer").unwrap();
+        let h3 = cache.get_or_compute(file.clone()).await.unwrap();
+        assert_eq!(h3, nova_delta::sha256_bytes(b"hello-v2-longer"));
+        assert_ne!(h3, h1);
     }
 }

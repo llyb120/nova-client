@@ -851,21 +851,43 @@ export interface Status {
 
 /** 更新检查结果 */
 export interface UpdateInfo {
+  channel?: string;
   current: string;
   latest?: string;
   hasUpdate: boolean;
   /** 是否已静默下载好、可直接重启更新 */
   staged?: boolean;
-  size?: number;
+  /** 实际下载字节大小（增量更新时为补丁大小，否则为完整包大小） */
+  size?: number | null;
   downloadUrl?: string;
+  /** 完整安装包（.zip）字节大小 */
+  fullSize?: number | null;
+  /** 匹配的增量补丁（.patch）字节大小；非增量更新时为空 */
+  deltaSize?: number | null;
+  /** 是否命中增量补丁更新 */
+  isDelta?: boolean;
 }
+
+export type UpdateProgressPhase =
+  | "downloading"
+  | "extracting"
+  | "patching"
+  | "verifying"
+  | "ready"
+  | "error"
+  | "staged"
+  | "applying"
+  | "restarting";
 
 /** 更新下载/安装进度（update:progress 事件） */
 export interface UpdateProgress {
-  phase: "downloading" | "extracting" | "staged" | "applying" | "restarting";
+  phase: UpdateProgressPhase;
   downloaded: number;
-  total: number;
-  version?: string;
+  total: number | null;
+  version: string;
+  message?: string;
+  /** 当前是否处于增量补丁流程；完整包下载或自动回退后为 false */
+  isDelta?: boolean;
 }
 
 /** 轮次进行中的实时累计用量（未落库；Turn 落定后由 TurnItem 接管展示） */

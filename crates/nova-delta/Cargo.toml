@@ -1,0 +1,22 @@
+[package]
+name = "nova-delta"
+version = "0.1.0"
+edition = "2021"
+description = "Shared BSDIFF40 binary delta library and CLI for Nova incremental updates"
+
+[lib]
+name = "nova_delta"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nova-delta"
+path = "src/main.rs"
+
+[dependencies]
+qbsdiff = "1.4.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

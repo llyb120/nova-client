@@ -44,6 +44,7 @@ hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system
 hyper = { version = "1", features = ["client", "http2"] }
 http-body-util = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+nova-delta = { path = "../crates/nova-delta" }
 # 星尘 PDF 文本提取（纯 Rust）。
 pdf-extract = "0.12"
 sha2 = "0.10"

@@ -946,17 +946,40 @@ export async function checkAndStageUpdate(): Promise<string> {
   const info = await api.checkUpdate();
   if (!info.hasUpdate) return "已是最新版本";
   if (info.staged) {
-    setState(s => { s.update = info; });
+    setState(s => {
+      if (s.update) reconcile(info)(s.update);
+      else s.update = info;
+    });
     return "新版本已就绪，可重启更新";
   }
-  setState(s => { s.updateProgress = null; });
-  setState(s => { s.updateStaging = true; });
+  setState(s => {
+    if (s.update) reconcile(info)(s.update);
+    else s.update = info;
+    s.updateProgress = null;
+    s.updateStaging = true;
+  });
   try {
     const res = await api.downloadStagedUpdate();
     if (res.ready) {
-      setState(s => { s.update = { ...info, staged: true }; });
+      setState(s => {
+        const fellBack = s.updateProgress?.isDelta === false;
+        if (s.update) {
+          if (fellBack) {
+            s.update.isDelta = false;
+            if (info.fullSize != null) s.update.size = info.fullSize;
+          }
+          s.update.staged = true;
+        } else {
+          s.update = {
+            ...info,
+            ...(fellBack ? { isDelta: false, size: info.fullSize ?? info.size } : {}),
+            staged: true,
+          };
+        }
+      });
       return "新版本已下载好，可重启更新";
     }
+    setState(s => { s.update = null; });
     return "已是最新版本";
   } finally {
     setState(s => { s.updateStaging = false; });
@@ -3467,15 +3490,34 @@ export async function initStore() {
     // 避免 WebView 计时器在窗口最小化/隐藏时被节流，导致「只有启动才检测、角标不出现」。
     // 前端只负责响应事件并展示角标。
     listen<UpdateProgress>("update:progress", (e) => {
-      setState(s => { s.updateProgress = e.payload; });
+      setState(s => {
+        if (s.updateProgress) reconcile(e.payload)(s.updateProgress);
+        else s.updateProgress = e.payload;
+        if (e.payload.isDelta === false && s.update?.isDelta) {
+          s.update.isDelta = false;
+          if (s.update.fullSize != null) s.update.size = s.update.fullSize;
+        }
+      });
     }),
     // 后端暂存就绪 → 显示左上角「可更新」角标，并填充更新弹窗信息
     listen<UpdateInfo>("update:available", (e) => {
-      setState(s => { s.update = { ...e.payload, staged: true }; s.updateStaging = false; });
+      setState(s => {
+        const next = { ...e.payload, staged: true };
+        if (s.update) reconcile(next)(s.update);
+        else s.update = next;
+        s.updateStaging = false;
+        s.updateProgress = null;
+      });
     }),
     // 空闲（无会话/无任务）+ 新版本已下载好 → 后端主动请求弹窗，让用户选择是否现在更新
     listen<UpdateInfo>("update:prompt", (e) => {
-      setState(s => { s.update = { ...e.payload, staged: true }; s.updateStaging = false; });
+      setState(s => {
+        const next = { ...e.payload, staged: true };
+        if (s.update) reconcile(next)(s.update);
+        else s.update = next;
+        s.updateStaging = false;
+        s.updateProgress = null;
+      });
       setState(s => { s.updatePromptAt = Date.now(); });
     }),
 
