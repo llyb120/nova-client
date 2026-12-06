@@ -208,32 +208,6 @@ pub fn checkout(dir: &str, branch: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 基于 base（空 = HEAD）新建并检出分支（工作树需干净，调用方自行预检）。
-pub fn checkout_new_branch(dir: &str, branch: &str, base: &str) -> Result<(), String> {
-    let base = base.trim();
-    if base.is_empty() {
-        run(dir, &["checkout", "-b", branch])?;
-    } else {
-        run(dir, &["checkout", "-b", branch, base])?;
-    }
-    Ok(())
-}
-
-/// 是否有任何未提交改动或未跟踪文件。
-pub fn has_changes(dir: &str) -> Result<bool, String> {
-    Ok(!run(dir, &["status", "--porcelain"])?.is_empty())
-}
-
-/// 提交当前工作树全部变更。无变更时直接返回 Ok(false)。
-pub fn commit_all(dir: &str, message: &str) -> Result<bool, String> {
-    if !has_changes(dir)? {
-        return Ok(false);
-    }
-    run(dir, &["add", "-A"])?;
-    run(dir, &["commit", "-m", message])?;
-    Ok(true)
-}
-
 /// 在 dir 执行 `git merge <branch>`。成功返回 Ok；失败返回 stderr（冲突与否由调用方查 has_conflicts）。
 pub fn merge(dir: &str, branch: &str) -> Result<(), String> {
     run(dir, &["merge", "--no-edit", branch])?;

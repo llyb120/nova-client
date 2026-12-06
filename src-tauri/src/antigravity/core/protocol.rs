@@ -338,13 +338,6 @@ pub fn parse_ndjson_line_with_limit(
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AgentInfo {
-    pub name: String,
-    pub version: Option<String>,
-    pub title: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptCapabilities {
     pub image: bool,
     pub audio: bool,
@@ -370,11 +363,7 @@ pub struct AgentCapabilities {
 
 #[derive(Clone, Debug)]
 pub struct InitializeResult {
-    pub protocol_version: u64,
-    pub agent_info: Option<AgentInfo>,
     pub capabilities: AgentCapabilities,
-    pub auth_methods: Vec<Value>,
-    pub raw: Value,
 }
 
 /// 校验并解析 `initialize` 响应（强校验 `protocolVersion == 1`）。
@@ -388,13 +377,6 @@ pub fn parse_initialize_result(result: Value) -> Result<InitializeResult, AcpErr
             "不支持的 ACP protocolVersion：{version}（仅支持 {ACP_PROTOCOL_VERSION}）"
         )));
     }
-    let agent_info = result.get("agentInfo").and_then(|info| {
-        Some(AgentInfo {
-            name: info.get("name")?.as_str()?.to_string(),
-            version: info.get("version").and_then(Value::as_str).map(str::to_string),
-            title: info.get("title").and_then(Value::as_str).map(str::to_string),
-        })
-    });
     let caps = result.get("agentCapabilities");
     let prompt_caps = caps.and_then(|c| c.get("promptCapabilities"));
     let session_caps = caps.and_then(|c| c.get("sessionCapabilities"));
@@ -444,19 +426,7 @@ pub fn parse_initialize_result(result: Value) -> Result<InitializeResult, AcpErr
         supports_disabled_tools,
     };
 
-    let auth_methods = result
-        .get("authMethods")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    Ok(InitializeResult {
-        protocol_version: version,
-        agent_info,
-        capabilities,
-        auth_methods,
-        raw: result,
-    })
+    Ok(InitializeResult { capabilities })
 }
 
 #[derive(Clone, Debug)]
@@ -575,7 +545,6 @@ impl SessionPromptParams {
 pub struct PromptResult {
     pub stop_reason: String,
     pub usage: Option<Value>,
-    pub raw: Value,
 }
 
 pub fn parse_prompt_result(result: Value) -> Result<PromptResult, AcpError> {
@@ -586,11 +555,7 @@ pub fn parse_prompt_result(result: Value) -> Result<PromptResult, AcpError> {
         .unwrap_or("end_turn")
         .to_string();
     let usage = result.get("usage").cloned().filter(|v| !v.is_null());
-    Ok(PromptResult {
-        stop_reason,
-        usage,
-        raw: result,
-    })
+    Ok(PromptResult { stop_reason, usage })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,6 +570,7 @@ pub struct PermissionOption {
 
 #[derive(Clone, Debug)]
 pub struct PermissionRequestParams {
+    #[allow(dead_code)]
     pub session_id: String,
     pub tool_call: Value,
     pub options: Vec<PermissionOption>,

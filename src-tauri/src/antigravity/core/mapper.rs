@@ -62,7 +62,6 @@ pub struct TurnMapper {
     running_commands: HashSet<String>,
     last_context_used: Option<u64>,
     context_window: Option<u64>,
-    suppress_replay: bool,
     cancelled: bool,
     assistant_text: String,
     had_thought: bool,
@@ -75,10 +74,6 @@ pub struct TurnMapper {
 impl TurnMapper {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn set_suppress_replay(&mut self, suppress: bool) {
-        self.suppress_replay = suppress;
     }
 
     /// 标记本轮已取消：此后收到的任何尾部 `session/update` 均被幂等忽略，防止取消后继续刷屏。
@@ -97,22 +92,6 @@ impl TurnMapper {
 
     pub fn has_running_command(&self) -> bool {
         !self.running_commands.is_empty()
-    }
-
-    pub fn tool(&self, tool_call_id: &str) -> Option<&MappedToolCall> {
-        self.tools.get(tool_call_id)
-    }
-
-    pub fn last_context_used(&self) -> Option<u64> {
-        self.last_context_used
-    }
-
-    pub fn context_window(&self) -> Option<u64> {
-        self.context_window
-    }
-
-    pub fn assistant_text(&self) -> &str {
-        &self.assistant_text
     }
 
     pub fn take_inline_unauthenticated(&mut self) -> Option<String> {
@@ -155,13 +134,6 @@ impl TurnMapper {
         let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
             return Vec::new();
         };
-
-        // `session/load` 重放窗口内仅放行配置与模式同步，丢弃历史消息重放防止 UI 重复气泡。
-        if self.suppress_replay
-            && !matches!(kind, "config_option_update" | "current_mode_update")
-        {
-            return Vec::new();
-        }
 
         if matches!(kind, "tool_call" | "tool_call_update") {
             if let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) {
@@ -655,109 +627,6 @@ fn normalize_mcp_tool_display(call: &mut MappedToolCall) {
             call.kind = "fetch".into();
         }
     }
-}
-
-/// 按文件扩展名推断图片 MIME 类型。
-pub fn infer_image_mime_type(path: &str) -> &'static str {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "webp" => "image/webp",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        _ => "image/png",
-    }
-}
-
-/// 零外部依赖的标准 RFC 4648 Base64 编码（用于纯 Rust core 图片块构造）。
-pub fn encode_base64_standard(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-/// 构造 MCP `tools/call` 结果内容块：
-/// - 文本结果走 `{ "type": "text", "text": ... }`；
-/// - `raw_value` 中 `images[].path` 或 `imagePath` 对应的截图通过 `read_image` 读盘后走标准
-///   `{ "type": "image", "data": "<base64>", "mimeType": "<mime>" }` 块，绝不把 base64 塞进文本块。
-pub fn build_mcp_content_blocks<F>(
-    text: String,
-    raw_value: Option<&Value>,
-    read_image: F,
-) -> Vec<Value>
-where
-    F: Fn(&str) -> Option<(Vec<u8>, &'static str)>,
-{
-    let mut blocks = vec![json!({ "type": "text", "text": text })];
-    let Some(val) = raw_value else {
-        return blocks;
-    };
-
-    let mut seen_paths = HashSet::new();
-    let mut paths: Vec<String> = Vec::new();
-    if let Some(arr) = val.get("images").and_then(Value::as_array) {
-        for item in arr {
-            // `unchanged: true` means this exact screenshot path was already delivered in an earlier turn
-            // of the same session; skip re-sending duplicate Base64 image blocks while keeping JSON metadata.
-            if item.get("unchanged").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            if let Some(p) = item
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                if seen_paths.insert(p.to_string()) {
-                    paths.push(p.to_string());
-                }
-            }
-        }
-    }
-    if let Some(p) = val
-        .get("imagePath")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        if seen_paths.insert(p.to_string()) {
-            paths.push(p.to_string());
-        }
-    }
-
-    for path in paths {
-        if let Some((bytes, mime)) = read_image(&path) {
-            if !bytes.is_empty() {
-                blocks.push(json!({
-                    "type": "image",
-                    "data": encode_base64_standard(&bytes),
-                    "mimeType": mime,
-                }));
-            }
-        }
-    }
-    blocks
 }
 
 /// 格式化 ACP `ContentBlock` 为可读文本。

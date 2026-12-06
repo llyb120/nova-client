@@ -101,14 +101,7 @@ impl ResourceExhaustionTracker {
         Self::default()
     }
 
-    pub fn retries(&self) -> u32 {
-        self.retries
-    }
-
-    pub fn total_delay_ms(&self) -> u64 {
-        self.total_delay_ms
-    }
-
+    #[cfg(test)]
     pub fn is_triggered(&self) -> bool {
         self.triggered
     }

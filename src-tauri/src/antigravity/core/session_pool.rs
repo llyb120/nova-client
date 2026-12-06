@@ -45,14 +45,6 @@ impl<T> SessionPool<T> {
         self.seq
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     pub fn contains(&self, key: &str) -> bool {
         self.entries.contains_key(key)
     }

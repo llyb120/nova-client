@@ -117,6 +117,7 @@ fn trim_browser_dom(messages: &mut [Value]) {
 }
 
 /// provider 尚未返回 usage 时的估算：ASCII 约 4 字符/token，非 ASCII 约 1 字符/token。
+#[cfg(test)]
 pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     crate::lyra::tokens::TokenCounter::default().count_text(text)
 }

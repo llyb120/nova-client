@@ -4614,6 +4614,7 @@ fn conpty_build_number() -> Option<u32> {
         .then_some(version.dwBuildNumber)
 }
 
+#[cfg(test)]
 fn start<F>(
     manager: TerminalManager,
     id: String,

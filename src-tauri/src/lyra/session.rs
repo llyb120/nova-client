@@ -118,25 +118,6 @@ impl ChildSettings {
             cache_key: Some(parent.cache_key.clone().unwrap_or_else(|| parent.session_id.clone())),
         }
     }
-
-    fn apply(self, session: &mut Session) -> Result<(), String> {
-        let mcp = crate::lyra::mcp::McpSession::new(self.mcp_config.clone(), self.cwd.clone(), self.read_only)?;
-        session.mcp_config = self.mcp_config;
-        session.mcp = tokio::sync::Mutex::new(mcp);
-        session.http = self.http;
-        session.model = self.model;
-        session.summarizer = self.summarizer;
-        session.system_prompt = self.system_prompt;
-        session.dynamic_prompt = self.dynamic_prompt;
-        session.tools = self.tools;
-        session.read_only = self.read_only;
-        session.cwd = self.cwd;
-        session.shell = self.shell;
-        session.cache_key = self.cache_key;
-        session.context.set_window(session.model.model.context_window);
-        configure_context(&mut session.context, &session.system_prompt, &session.dynamic_prompt, &session.tools, session.model.model.max_output_tokens);
-        Ok(())
-    }
 }
 
 fn configure_context(context: &mut ContextWindow, system: &str, dynamic: &str, tools: &[Tool], output: u64) {
@@ -370,6 +351,7 @@ fn request_agent_wait(handle: &AgentHandle) -> ToolOutcome {
     text_outcome("分身等待请求已登记；同批其他操作结束后由运行时交付就绪结果，不必重复调用。", false)
 }
 
+#[cfg(test)]
 pub async fn call(parent: &Session, name: &str, args: &Value) -> ToolOutcome {
     call_with(parent, name, args, &[]).await
 }

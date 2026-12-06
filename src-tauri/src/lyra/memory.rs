@@ -326,20 +326,6 @@ pub fn inspect_project(store_dir: &Path, cwd: &Path) -> ProjectMemoryInspect {
     }
 }
 
-pub fn inspect_project_key(store_dir: &Path, key: &str) -> ProjectMemoryInspect {
-    let Some(snap) = Snapshot::load(&snapshot_path(store_dir, key)) else {
-        return inspect_missing("这个项目还没有记忆。", Some(key.to_string()));
-    };
-    ProjectMemoryInspect {
-        empty_reason: None,
-        project_key: Some(snap.project_key.clone()),
-        updated_at: Some(snap.updated_at),
-        frozen: inspect_messages(&snap.frozen_messages()),
-        shallow: inspect_messages(&snap.shallow_messages()),
-        shallow_entries: snap.shallow,
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct IndexEntry {
@@ -537,6 +523,7 @@ impl Snapshot {
 
     /// 核对磁盘：对不上哈希的片段标过时并去掉正文，已删文件只留短标记。
     /// 只给检查和测试用；会话结束时不会用它直接改冻结区。
+    #[cfg(test)]
     pub fn verify_code(&mut self, cwd: &Path) {
         for snippet in &mut self.code {
             verify_one(snippet, cwd);
@@ -545,21 +532,8 @@ impl Snapshot {
             .sort_by(|a, b| a.path.cmp(&b.path).then(a.start.cmp(&b.start)));
     }
 
-    pub fn record_hit(&mut self, path: &str) {
-        // 冻结区的 hits 只在浅层条目晋升时更新，会话内的读写只记在 pending 里。
-        *self.pending_hits.entry(path.to_string()).or_insert(0) += 1;
-    }
-
-    pub fn total_hits(&self, path: &str) -> u64 {
-        self.index
-            .iter()
-            .find(|e| e.path == path)
-            .map(|e| e.hits)
-            .or_else(|| self.pending_hits.get(path).copied())
-            .unwrap_or(0)
-    }
-
     /// 渲染成稳定的前缀消息（用户条目 + 短确认，避免与下一轮用户消息合并）。标题和正文都用简练白话。
+    #[cfg(test)]
     pub fn render_messages(
         &self,
         prose_budget: u64,
@@ -1592,38 +1566,6 @@ fn shallow_index_entry(entry: &ShallowEntry) -> Option<IndexEntry> {
     })
 }
 
-fn shallow_notes(entries: &[ShallowEntry], kind: &str) -> Vec<Note> {
-    entries
-        .iter()
-        .filter(|entry| entry.kind == kind && !is_correction_entry(entry))
-        .map(|entry| Note {
-            text: strip_note_prefix(&entry.text),
-            evidence: entry.path.clone(),
-            hits: entry.uses,
-        })
-        .filter(|note| !note.text.is_empty())
-        .collect()
-}
-
-fn append_corrections(out: &mut String, entries: &[ShallowEntry], kind: &str) {
-    for entry in entries {
-        if entry.kind != kind {
-            continue;
-        }
-        if let Some(target) = delete_target(entry) {
-            out.push_str("- 删除 ");
-            out.push_str(&target);
-            out.push('\n');
-        } else if let Some((old, new)) = replace_parts(entry) {
-            out.push_str("- 更正 ");
-            out.push_str(&old);
-            out.push_str(" -> ");
-            out.push_str(&new);
-            out.push('\n');
-        }
-    }
-}
-
 /// 浅层按添加顺序写出，不按索引 / 经验 / 事实 / 代码分节重排，以便只在末尾追加时复用前缀缓存。
 /// 代码仍然写出正文，而不是只留路径。额度紧张时从末尾裁掉较新的条目，保住已经发布的前缀。
 fn render_shallow(
@@ -2014,6 +1956,7 @@ fn distill_path(kind: &str, rest: &str) -> String {
         .to_string()
 }
 
+#[cfg(test)]
 fn verify_one(snippet: &mut CodeSnippet, cwd: &Path) {
     let file = cwd.join(&snippet.path);
     match std::fs::read_to_string(&file) {

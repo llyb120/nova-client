@@ -125,6 +125,7 @@ pub fn build_mcp_server_spec(
 }
 
 /// 判断 `pid` 是否为 `ancestor_pid` 本身或其后代进程（用于 socket 对端归属校验）。
+#[cfg(unix)]
 pub fn is_pid_descendant_of(pid: u32, ancestor_pid: u32) -> bool {
     if pid == ancestor_pid {
         return true;
@@ -271,7 +272,7 @@ impl SessionIpcServer {
 
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
             let pipe_name = endpoint.clone();
-            let _ = expected_ancestor_pid;
+            let _ = (app_data_dir, expected_ancestor_pid);
 
             let task = tokio::spawn(async move {
                 let mut current = Some(first_server);

@@ -463,6 +463,7 @@ impl ContextWindow {
         self.sync_project_memory_budget();
     }
 
+    #[cfg(test)]
     pub fn project_memory_state(&self) -> Option<ProjectMemory> {
         self.project_memory.clone()
     }
@@ -517,6 +518,7 @@ impl ContextWindow {
         crate::lyra::memory::prompt_cache_key(system, tools, &messages[..messages.len().min(2)])
     }
 
+    #[cfg(test)]
     fn prefix_len(&self) -> usize {
         self.prefix_messages().len()
     }
@@ -774,6 +776,7 @@ impl ContextWindow {
     }
 
     /// 规范下标 → 视图下标；已被折叠（或保留在投影体里）的返回 None。
+    #[cfg(test)]
     pub fn view_index(&self, canonical: &[Value], index: usize) -> Option<usize> {
         self.workspace_index(canonical, index).map(|i| i + self.prefix_len())
     }

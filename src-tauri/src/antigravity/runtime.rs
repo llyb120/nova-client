@@ -131,7 +131,6 @@ struct SessionBinding {
     config_options: Vec<Value>,
     active_model: Option<String>,
     active_effort: Option<String>,
-    active_wire_mode: Option<String>,
 }
 
 struct ActiveTurn {
@@ -1950,14 +1949,6 @@ impl AntigravityRuntime {
         }
 
         // 决策 B：默认协商 accept-edits（永不请求 plan 模式）
-        let mut active_wire_mode = opened_session.replayed_wire_mode.or_else(|| {
-            opened
-                .modes
-                .as_ref()
-                .and_then(|m| m.get("currentModeId"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
         if let Some((target_mode, config_id)) =
             find_preferred_wire_mode(opened.modes.as_ref(), &opened.config_options)
         {
@@ -1968,14 +1959,11 @@ impl AntigravityRuntime {
                     .map(|_| ()),
                 None => conn.session_set_mode(&opened.session_id, &target_mode).await,
             };
-            match mode_res {
-                Ok(()) => active_wire_mode = Some(target_mode),
-                Err(err) => {
-                    let _ = self.app.emit(
-                        EV_LOG,
-                        format!("[Antigravity] 协商执行模式 {target_mode} 失败（已忽略）：{err}"),
-                    );
-                }
+            if let Err(err) = mode_res {
+                let _ = self.app.emit(
+                    EV_LOG,
+                    format!("[Antigravity] 协商执行模式 {target_mode} 失败（已忽略）：{err}"),
+                );
             }
         }
 
@@ -2024,7 +2012,6 @@ impl AntigravityRuntime {
             config_options: opened.config_options,
             active_model,
             active_effort,
-            active_wire_mode,
         }));
 
         let evicted = self.pool.lock().unwrap().insert(
@@ -2163,7 +2150,6 @@ impl AntigravityRuntime {
                 tool_call_id,
                 title,
                 option_id,
-                ..
             } => {
                 watchdog.record_activity();
                 let _ = self.app.emit(
@@ -2176,7 +2162,6 @@ impl AntigravityRuntime {
             InboundEvent::PermissionRejected {
                 tool_call_id,
                 reason,
-                ..
             } => {
                 watchdog.record_activity();
                 let _ = self.app.emit(

@@ -249,10 +249,6 @@ impl ContextWindow {
         self.set_window(self.window);
     }
 
-    pub fn acp_enabled(&self) -> bool {
-        self.acp_enabled
-    }
-
     fn acp_from(&self, canonical: &[Value]) -> usize {
         self.valid_projection(canonical).map_or(0, |p| p.covered_count)
     }

@@ -489,6 +489,7 @@ pub(crate) fn physical_desktop_lock() -> &'static tokio::sync::Mutex<()> {
     crate::jianlai::physical_desktop_lock()
 }
 
+#[cfg(test)]
 pub(crate) fn screen_lock() -> &'static tokio::sync::Mutex<()> {
     physical_desktop_lock()
 }

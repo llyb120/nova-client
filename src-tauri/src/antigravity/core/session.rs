@@ -39,8 +39,6 @@ pub struct OpenedSession {
     pub discarded_replay_events: usize,
     /// `session/load` 期间捕获到的最新 `configOptions`（若服务端通过通知下发）。
     pub replayed_config_options: Option<Vec<Value>>,
-    /// `session/load` 期间捕获到的最新 `currentModeId`。
-    pub replayed_wire_mode: Option<String>,
 }
 
 /// 判断是否属于启动窗口内可重试的瞬态 Auth 错误。
@@ -100,7 +98,6 @@ pub async fn open_or_recover_session(
                     mode: SessionOpenMode::Resumed,
                     discarded_replay_events: 0,
                     replayed_config_options: None,
-                    replayed_wire_mode: None,
                 });
             }
         }
@@ -113,16 +110,16 @@ pub async fn open_or_recover_session(
                 mcp_servers: mcp_servers.clone(),
                 meta: meta.clone(),
             };
-            let (res, discarded, cfg_opts, wire_mode) =
+            let (res, discarded, cfg_opts) =
                 run_session_load_suppressing_replay(conn, inbound_rx, load_params.clone()).await;
-            let (res, discarded, cfg_opts, wire_mode) = match res {
+            let (res, discarded, cfg_opts) = match res {
                 Err(ref err) if is_transient_startup_auth_error(conn, err) => {
                     tokio::time::sleep(STARTUP_TRANSIENT_AUTH_RETRY_DELAY).await;
-                    let (r2, d2, c2, m2) =
+                    let (r2, d2, c2) =
                         run_session_load_suppressing_replay(conn, inbound_rx, load_params).await;
-                    (r2, discarded + d2, c2.or(cfg_opts), m2.or(wire_mode))
+                    (r2, discarded + d2, c2.or(cfg_opts))
                 }
-                other => (other, discarded, cfg_opts, wire_mode),
+                other => (other, discarded, cfg_opts),
             };
             if let Ok(result) = res {
                 return Ok(OpenedSession {
@@ -130,7 +127,6 @@ pub async fn open_or_recover_session(
                     mode: SessionOpenMode::Loaded,
                     discarded_replay_events: discarded,
                     replayed_config_options: cfg_opts,
-                    replayed_wire_mode: wire_mode,
                 });
             }
         }
@@ -147,7 +143,6 @@ pub async fn open_or_recover_session(
             mode: SessionOpenMode::CreatedAfterFallback,
             discarded_replay_events: 0,
             replayed_config_options: None,
-            replayed_wire_mode: None,
         });
     }
 
@@ -162,7 +157,6 @@ pub async fn open_or_recover_session(
         mode: SessionOpenMode::Created,
         discarded_replay_events: 0,
         replayed_config_options: None,
-        replayed_wire_mode: None,
     })
 }
 
@@ -187,11 +181,9 @@ async fn run_session_load_suppressing_replay(
     Result<SessionOpenResult, AcpError>,
     usize,
     Option<Vec<Value>>,
-    Option<String>,
 ) {
     let mut discarded = 0usize;
     let mut latest_config_options: Option<Vec<Value>> = None;
-    let mut latest_wire_mode: Option<String> = None;
 
     let mut handle_ev = |ev: InboundEvent| {
         if let InboundEvent::SessionUpdate { update, .. } = ev {
@@ -203,15 +195,7 @@ async fn run_session_load_suppressing_replay(
                         }
                     }
                 }
-                Some("current_mode_update") => {
-                    if let Some(m) = update
-                        .get("currentModeId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        latest_wire_mode = Some(m.to_string());
-                    }
-                }
+                Some("current_mode_update") => {}
                 _ => {
                     // 静默丢弃历史消息、思考块、工具调用等重放事件
                     discarded += 1;
@@ -239,7 +223,7 @@ async fn run_session_load_suppressing_replay(
             }
         }
     };
-    (result, discarded, latest_config_options, latest_wire_mode)
+    (result, discarded, latest_config_options)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,7 +249,6 @@ impl std::fmt::Display for ModelSwitchError {
 pub struct ModelSwitchResult {
     pub applied_model: Option<String>,
     pub applied_effort: Option<String>,
-    pub used_legacy_set_model: bool,
     pub updated_config_options: Option<Vec<Value>>,
 }
 
@@ -376,7 +359,6 @@ pub async fn switch_model_and_effort(
     Ok(ModelSwitchResult {
         applied_model: raw_model.map(str::to_string),
         applied_effort: resolved_effort,
-        used_legacy_set_model: used_legacy,
         updated_config_options,
     })
 }

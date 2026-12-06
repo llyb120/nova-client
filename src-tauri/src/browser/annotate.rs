@@ -17,6 +17,7 @@ pub(crate) struct SomBox {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ShotMapping {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub path: PathBuf,
     pub pixel_width: u32,
     pub pixel_height: u32,
@@ -81,6 +82,7 @@ pub(crate) fn som_signature(
 
 /// Process a base64 JPEG from CDP `Page.captureScreenshot`:
 /// optional crop -> vision-cap downscale (only if needed) -> optional crisp SoM badges -> fast JPEG q85.
+#[cfg(test)]
 pub(crate) fn process_screenshot(
     jpeg_base64: &str,
     css_viewport: (f64, f64),

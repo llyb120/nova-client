@@ -4,6 +4,8 @@
 //! node-pty / ConPTY 等原生启动路径。构建时生成一个纯 std 的 GUI-subsystem helper，嵌入
 //! Nova.exe，运行时按内容哈希释放，并以硬链接映射为 cmd/powershell/pwsh/bash。主发布包仍是单文件。
 #![cfg(windows)]
+// 独立 agent 后端移除后暂未接入调用方；设置项、构建脚本与单元测试仍保留。
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

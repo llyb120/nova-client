@@ -202,13 +202,7 @@ impl PromptWatchdog {
             .unwrap_or(false)
     }
 
-    pub fn active_tool_count(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|st| st.active_tool_calls.len())
-            .unwrap_or(0)
-    }
-
+    #[cfg(test)]
     pub fn current_timeout(&self) -> Duration {
         self.inner
             .lock()

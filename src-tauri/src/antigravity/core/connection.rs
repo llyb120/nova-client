@@ -56,16 +56,15 @@ pub enum InboundEvent {
     /// `agy acp --log-file` 实时日志单行（`agy 1.5+` 将网络重试、429 与上游流状态写入日志文件而非 stderr）。
     LogLine(String),
     PermissionAutoApproved {
-        session_id: String,
         tool_call_id: String,
         title: String,
         option_id: String,
     },
     PermissionRejected {
-        session_id: String,
         tool_call_id: String,
         reason: String,
     },
+    #[allow(dead_code)]
     PermissionRequest {
         rpc_id: Value,
         params: PermissionRequestParams,
@@ -101,13 +100,6 @@ pub struct AcpConnection {
 }
 
 impl AcpConnection {
-    pub async fn spawn(
-        cfg: LaunchConfig,
-        opts: ConnectionOptions,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<InboundEvent>), AcpError> {
-        Self::spawn_with_child_hook(cfg, opts, |_| {}).await
-    }
-
     pub async fn spawn_with_child_hook<F>(
         cfg: LaunchConfig,
         opts: ConnectionOptions,
@@ -326,7 +318,6 @@ impl AcpConnection {
                                                 }
                                                 let _ = inbound_tx.send(
                                                     InboundEvent::PermissionAutoApproved {
-                                                        session_id: req.session_id,
                                                         tool_call_id,
                                                         title,
                                                         option_id,
@@ -345,7 +336,6 @@ impl AcpConnection {
                                                 }
                                                 let _ = inbound_tx.send(
                                                     InboundEvent::PermissionRejected {
-                                                        session_id: req.session_id,
                                                         tool_call_id,
                                                         reason: "未找到任何 allow* 放行选项".into(),
                                                     },
@@ -365,7 +355,6 @@ impl AcpConnection {
                                             }
                                             let _ = inbound_tx.send(
                                                 InboundEvent::PermissionRejected {
-                                                    session_id: req.session_id,
                                                     tool_call_id,
                                                     reason,
                                                 },
@@ -697,6 +686,7 @@ impl AcpConnection {
     }
 
     /// 手动回复反向 `session/request_permission`（供日后关闭自动放行时接入审批 UI）。
+    #[allow(dead_code)]
     pub async fn respond_permission(
         &self,
         rpc_id: Value,

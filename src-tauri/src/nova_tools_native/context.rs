@@ -574,6 +574,7 @@ fn run_command(root: &Path, program: &str, args: &[String]) -> Option<Vec<u8>> {
         Some(Instant::now() + Duration::from_millis(1_500)), MAX_SEARCH_OUTPUT_BYTES)
 }
 
+#[cfg(all(test, windows))]
 fn run_command_until(
     root: &Path,
     program: &str,

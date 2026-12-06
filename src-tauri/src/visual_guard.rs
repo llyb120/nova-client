@@ -16,6 +16,7 @@ impl PixelRect {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct VisualGuard {
     width: u32,
@@ -24,6 +25,7 @@ pub(crate) struct VisualGuard {
     step: u32,
     pixels: std::sync::Arc<Vec<[u8; 3]>>,
 }
+#[cfg(test)]
 impl VisualGuard {
     // At most 1600^2 RGB samples (~7.7 MB); clones share the backing storage.
     pub(crate) fn new(image: &RgbaImage) -> Self {
@@ -123,6 +125,7 @@ pub(crate) fn encode_jpeg(image: &RgbaImage) -> Result<Vec<u8>, String> {
 
 /// Shared desktop/browser delivery: every frame is a complete image. A visibly unchanged frame
 /// (same stream and geometry) reuses the previously delivered file and is marked `unchanged`.
+#[cfg(test)]
 pub(crate) fn deliver_frame(entry: &mut serde_json::Value, prior: Option<&Delivered>, stream: Option<String>,
     plain: RgbaImage, annotated: Option<&RgbaImage>, path: std::path::PathBuf)
     -> Result<Option<Delivered>, String> {
@@ -171,6 +174,7 @@ fn deliver_frame_inner(entry: &mut serde_json::Value, prior: Option<&Delivered>,
     Ok(stream.map(|stream| Delivered { stream, basis, path, seen: std::sync::Arc::new(plain) }))
 }
 
+#[cfg(test)]
 pub(crate) fn patch_changed(before: &RgbaImage, after: &RgbaImage) -> bool {
     if before.width() == 0 || before.height() == 0 || after.width() == 0 || after.height() == 0 { return true; }
     let after = if before.dimensions() == after.dimensions() { after.clone() } else {

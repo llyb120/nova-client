@@ -202,6 +202,7 @@ impl Drop for InputLease {
 }
 /// Claim the desktop for one tool call. A concurrent claim by the other tool fails fast with a
 /// clear reason instead of racing keystrokes against a tab switch; cancellation/unwinding releases the lease through Drop.
+#[cfg(test)]
 pub(crate) fn lease_input(tool: &'static str) -> Result<InputLease> {
     lease_input_cancellable(tool, Duration::ZERO, None)
 }
@@ -4668,13 +4669,9 @@ fn has_target(args: &Value) -> bool {
     args["actions"].as_array().into_iter().flatten().chain(std::iter::once(&args["action"])).any(|a| a["target"].is_string())
 }
 
-pub(crate) async fn execute(root: &Path, args: &Value, owner: &str) -> Result<Value> {
-    execute_cancellable(root, args, owner, None).await
-}
-
-/// Cancellation-aware desktop automation entrypoint for Wave 2 orchestration (Lyra / MCP).
-/// Keeps `execute()` 100% backward compatible while propagating cancellation into waits,
-/// glide motion, batch action loops, settle sampling, and clipboard waits.
+/// Cancellation-aware desktop automation entrypoint for Wave 2 orchestration (Lyra / MCP),
+/// propagating cancellation into waits, glide motion, batch action loops, settle sampling,
+/// and clipboard waits.
 pub(crate) async fn execute_cancellable(
     root: &Path,
     args: &Value,

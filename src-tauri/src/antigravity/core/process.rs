@@ -2,7 +2,9 @@
 
 use super::protocol::{AcpError, AcpErrorKind};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,8 +17,6 @@ pub const DEFAULT_APP_DATA_DIR: &str = "antigravity-acp";
 pub const STDERR_RING_LIMIT: usize = 16 * 1024;
 /// 报错附带的 stderr 尾部截断长度（4 KiB，保留最新崩溃栈）。
 pub const STDERR_TAIL_LIMIT: usize = 4 * 1024;
-/// 优雅终止等待宽限（ms），超时升级 SIGKILL。
-pub const KILL_GRACE_MS: u64 = 1_500;
 
 const LOOPBACK_NO_PROXY: &[&str] = &["localhost", "127.0.0.1", "::1"];
 
@@ -47,11 +47,6 @@ pub fn default_agy_args_with_dir(
     args
 }
 
-/// 构造默认 `agy acp` 启动参数。
-pub fn default_agy_args(dangerously_skip_permissions: bool) -> Vec<String> {
-    default_agy_args_with_dir(DEFAULT_APP_DATA_DIR, dangerously_skip_permissions)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchConfig {
     pub program: String,
@@ -67,10 +62,6 @@ pub struct LaunchConfig {
 }
 
 impl LaunchConfig {
-    pub fn for_agy(program: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
-        Self::for_agy_with_dir(program, cwd, DEFAULT_APP_DATA_DIR)
-    }
-
     pub fn for_agy_with_dir(
         program: impl Into<String>,
         cwd: impl Into<PathBuf>,
@@ -140,6 +131,7 @@ pub fn append_loopback_no_proxy(existing: Option<&str>) -> String {
 }
 
 /// 探测常见系统 CA 证书包路径（用于容器/Nix 环境补齐 `SSL_CERT_FILE`）。
+#[cfg(unix)]
 pub fn detect_ssl_cert_file(env: &HashMap<String, String>) -> Option<String> {
     if let Some(existing) = env.get("SSL_CERT_FILE").filter(|v| !v.trim().is_empty()) {
         return Some(existing.clone());
@@ -265,10 +257,6 @@ impl StderrRing {
             self.buf.drain(..total - self.limit);
         }
         self.buf.extend_from_slice(data);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
     }
 
     /// 取最新 `STDERR_TAIL_LIMIT`（4 KiB）字节并完成凭据脱敏。
@@ -471,16 +459,6 @@ pub struct AcpProcess {
 }
 
 impl AcpProcess {
-    pub fn spawn_with_hook<F>(
-        cfg: &LaunchConfig,
-        on_child: F,
-    ) -> Result<(Self, ChildStdin, ChildStdout), AcpError>
-    where
-        F: FnOnce(&Child),
-    {
-        Self::spawn_with_hook_and_stderr(cfg, on_child, None)
-    }
-
     pub fn spawn_with_hook_and_stderr<F>(
         cfg: &LaunchConfig,
         on_child: F,
@@ -592,15 +570,6 @@ impl AcpProcess {
         self.stderr_ring.clone()
     }
 
-    pub fn stderr_tail(&self) -> Option<String> {
-        let tail = self.stderr_ring.lock().ok()?.tail_redacted();
-        (!tail.trim().is_empty()).then_some(tail)
-    }
-
-    pub fn try_wait_code(&mut self) -> Option<Option<i32>> {
-        self.child.try_wait().ok().flatten().map(|s| s.code())
-    }
-
     pub async fn wait_exit_code(&mut self, timeout: Duration) -> Option<i32> {
         match tokio::time::timeout(timeout, self.child.wait()).await {
             Ok(Ok(status)) => status.code(),
@@ -611,6 +580,8 @@ impl AcpProcess {
     /// 优雅终止整棵进程树：POSIX 先向 `-pgid` 发 `SIGTERM`，等待 `grace_ms` 后升级 `SIGKILL`；
     /// Windows 直接终止进程并等待回收。
     pub async fn terminate(&mut self, grace_ms: u64) {
+        #[cfg(not(unix))]
+        let _ = grace_ms;
         if self.child.try_wait().ok().flatten().is_some() {
             self.abort_stderr_task();
             return;

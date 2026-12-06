@@ -58,15 +58,6 @@ pub(crate) fn is_headless_for(owner: &str) -> bool {
     engine::is_headless_for(owner)
 }
 
-pub(crate) async fn execute_tool(
-    root: &Path,
-    name: &str,
-    args: &Value,
-    owner: &str,
-) -> Result<Value, String> {
-    execute_tool_cancellable(root, name, args, owner, None).await
-}
-
 pub(crate) async fn execute_tool_cancellable(
     root: &Path,
     name: &str,
