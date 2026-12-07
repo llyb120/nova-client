@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { message } from "@tauri-apps/plugin-dialog";
+import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
 import {
   buildAgyAskKeySteps,
@@ -40,6 +40,8 @@ import {
   type TerminalQueuedPrompt,
 } from "../terminalPromptQueue";
 import {
+  closeTerminalTab,
+  createTerminalTab,
   getTerminalGroup,
   sendTerminalCancel,
   sendTerminalInput,
@@ -137,6 +139,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const [phaseSessionId, setPhaseSessionId] = createSignal<string>();
   let phaseRevision = 0;
   let disposedView = false;
+  let stoppingSwarm = false;
   const [completedOnce, setCompletedOnce] = createSignal(false);
   const [splitOpen, setSplitOpen] = createSignal(true);
   const showWorldline = () => isCliSession() && splitOpen();
@@ -666,16 +669,24 @@ export default function TerminalSessionView(props: { threadId: string }) {
       ? "ready" as const : "waiting" as const;
   };
 
+  const resetLiveCliSessionState = (tid: string) => {
+    phaseRevision++;
+    clearOptimisticForThread(tid);
+    setAgyPhase(null);
+    setAgyLiveTaskCount(null);
+    setAgyLiveSubagentCount(0);
+    setAgyCoordinatorBusy(false);
+    setPhaseSessionId(undefined);
+    setIdleSessionId(undefined);
+    setSettledIdleSessionId(undefined);
+  };
+
   createEffect(
-    () => [props.threadId, activeTerminalTab()?.status()] as const,
-    ([tid, status]) => {
-      if (status === "exited" || status === "error") {
-        clearOptimisticForThread(tid);
-        setAgyPhase(null);
-        setAgyLiveSubagentCount(0);
-        setAgyCoordinatorBusy(false);
-        setPhaseSessionId(undefined);
-        setIdleSessionId(undefined);
+    () => [props.threadId, activeTerminalTab(), activeTerminalTab()?.status()] as const,
+    ([tid, tab, status], prev) => {
+      const sameThreadTabChanged = !!prev && prev[0] === tid && !!prev[1] && prev[1] !== tab;
+      if (status === "exited" || status === "error" || sameThreadTabChanged) {
+        resetLiveCliSessionState(tid);
       }
     },
   );
@@ -685,10 +696,17 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const displayedTurns = () =>
     mergeAgyTurnsWithOptimistic(agyTurns(), optimisticByThread()[props.threadId] ?? []);
   const hasPendingOptimistic = () => pendingOptimistic().length > 0;
+  const hasLiveCliState = () => {
+    const tab = activeTerminalTab();
+    return !!tab && phaseSessionId() === tab.id;
+  };
   const isActuallyRunning = () =>
     isRunningAgyPhase(agyPhase()) || !!state.running[props.threadId];
   const isCoordinatorBusy = () =>
-    isActuallyRunning() && (agyCoordinatorBusy() || (agyLiveSubagentCount() ?? 0) === 0);
+    isActuallyRunning() &&
+    (hasLiveCliState()
+      ? agyCoordinatorBusy()
+      : agyCoordinatorBusy() || ((agyLiveSubagentCount() ?? 0) === 0 && (agyLiveTaskCount() ?? 0) === 0));
   const isSwarmParked = () =>
     isAgySession() && isActuallyRunning() && !isCoordinatorBusy() && (agyLiveSubagentCount() ?? 0) > 0;
   const isAgyModelStarting = () =>
@@ -698,7 +716,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
     !state.running[props.threadId];
   const isAgyStarting = () =>
     isAgyMode() && (activeTerminalTab()?.status() === "starting" || isAgyModelStarting());
-  const canStop = () => isCoordinatorBusy() || hasPendingOptimistic();
+  const canStop = () => isCoordinatorBusy() || isSwarmParked() || hasPendingOptimistic();
   const isComposerRunning = () => isActuallyRunning() || hasPendingOptimistic() || isTerminalPromptPendingStart(props.threadId);
   const currentQueuedPrompts = () =>
     terminalQueuedPrompts().filter((item) => item.threadId === props.threadId);
@@ -938,9 +956,57 @@ export default function TerminalSessionView(props: { threadId: string }) {
     void sendTerminalSwarmBoardToggle(tab);
   };
 
+  const handleOpenSwarmAgents = () => {
+    handleFocusTerminal();
+    void sendPayloadToTerminal("/agents", true);
+  };
+
+  const handleStopParkedSwarm = async (tab: TerminalTab) => {
+    if (stoppingSwarm) return;
+    stoppingSwarm = true;
+    const tid = props.threadId;
+    const activeCount = untrack(agyLiveSubagentCount) ?? untrack(agySwarmDisplay)?.activeWorkers ?? 0;
+    try {
+      const ok = await confirm(
+        activeCount > 0
+          ? `当前有 ${activeCount} 个蜂群成员正在后台执行，Esc 无法中止后台成员。\n\n将重启当前反重力 CLI 并自动恢复会话（保留全部对话记录与看板，同时中止所有后台成员）。\n\n如需单独终止某个成员，可取消后点击「管理」在 /agents 中按 K。`
+          : "将重启当前反重力 CLI 并自动恢复会话，以中止后台执行的蜂群成员（保留全部对话记录与看板）。",
+        {
+          title: "停止蜂群协作",
+          kind: "warning",
+          okLabel: "停止并恢复会话",
+          cancelLabel: "取消",
+        },
+      );
+      if (!ok || disposedView || untrack(() => props.threadId) !== tid) return;
+      holdTerminalPromptQueue(tid);
+      resetLiveCliSessionState(tid);
+      const group = getTerminalGroup(`thread:${tid}`);
+      const targetCwd = tab.cwd || untrack(cwd);
+      const opts = {
+        initCommand: untrack(initCommand),
+        fontSize: state.settings?.terminalFontSize ?? 13,
+        altScreen: untrack(isAgySession),
+        allowResume: true,
+      };
+      await closeTerminalTab(group, tab);
+      if (!disposedView && untrack(() => props.threadId) === tid && group.tabs().length === 0) {
+        createTerminalTab(group, tid, targetCwd, opts);
+      }
+    } catch (error) {
+      if (!disposedView) showToast(`停止蜂群失败：${error}`);
+    } finally {
+      stoppingSwarm = false;
+    }
+  };
+
   const handleStop = () => {
     const tab = activeTerminalTab();
     if (!tab) return;
+    if (untrack(isSwarmParked)) {
+      void handleStopParkedSwarm(tab);
+      return;
+    }
     holdTerminalPromptQueue(props.threadId);
     if (sendTerminalCancel(tab) && !isRunningAgyPhase(untrack(agyPhase))) {
       clearOptimisticForThread(props.threadId);
@@ -1193,6 +1259,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   subagentCount={agyLiveSubagentCount() ?? 0}
                   coordinatorBusy={isCoordinatorBusy()}
                   hasSwarm={agyHasSwarm() || !!agySwarmDisplay()}
+                  swarmParked={isSwarmParked()}
                   hasConversationId={!!cliConversationId()}
                   hasPendingOptimistic={hasPendingOptimistic()}
                   activeAskId={activePendingAsk()?.id ?? null}
@@ -1203,6 +1270,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   onSkipAsk={handleSkipAsk}
                   onFocusTerminal={handleFocusTerminal}
                   onToggleSwarmBoard={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) ? handleToggleSwarmBoard : undefined}
+                  onManageSwarmAgents={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) ? handleOpenSwarmAgents : undefined}
                   onStop={canStop() ? handleStop : undefined}
                   onCollapse={() => setSplitOpen(false)}
                   onHandle={bindConvHandle}
@@ -1219,10 +1287,11 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   terminalReady={terminalReady()}
                   waitingAsk={!!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error"}
                   running={isComposerRunning()}
-                  supportsSteer={isAgySession() && isActuallyRunning()}
+                  supportsSteer={isAgySession() && isActuallyRunning() && agyPhase() !== "reviewing"}
                   swarmParked={isSwarmParked()}
                   swarm={agySwarmDisplay()}
                   onToggleSwarmBoard={isAgySession() ? handleToggleSwarmBoard : undefined}
+                  onManageSwarmAgents={isAgySession() ? handleOpenSwarmAgents : undefined}
                   backgroundTasks={agyBackgroundTasks()}
                   onOpenTasks={isAgySession() ? handleOpenBackgroundTasks : undefined}
                   queuedItems={currentQueuedPrompts()}

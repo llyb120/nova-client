@@ -20,8 +20,8 @@ use super::core::process::{prepare_env_patch, LaunchConfig};
 use super::core::protocol::{
     escape_leading_slash, extract_antigravity_tier, extract_nova_model_options,
     find_preferred_wire_mode, truncate_step_text, AcpError, AcpErrorKind, AgentCapabilities,
-    ElicitationRequestParams, PromptResult, SessionNewParams, SessionPromptParams,
-    ACP_STEP_TEXT_BYTES,
+    ElicitationField, ElicitationFieldKind, ElicitationRequestParams, PromptResult,
+    SessionNewParams, SessionPromptParams, ACP_STEP_TEXT_BYTES,
 };
 use super::core::quota::{
     parse_agy_log_line, parse_antigravity_usage_output, AgyLogSignal, AntigravityQuotaSnapshot,
@@ -2453,6 +2453,51 @@ impl AntigravityRuntime {
         }
     }
 
+    pub fn thread_id_for_elicitation(&self, request_key: &str) -> Option<String> {
+        self.pending_elicitations
+            .lock()
+            .unwrap()
+            .get(request_key)
+            .map(|p| p.thread_id.clone())
+    }
+
+    pub fn has_pending_elicitation_for_thread(&self, thread_id: &str) -> bool {
+        self.pending_elicitations
+            .lock()
+            .unwrap()
+            .values()
+            .any(|p| p.thread_id == thread_id)
+    }
+
+    /// 若指定 ACP 会话当前存在待回答的 `elicitation/create` 提问，将用户发送的自由文本
+    /// 转换为对应回答（或跳过/拒绝）并直接完成响应，避免远程发消息卡死在排队队列中。
+    /// 返回 `Ok(true)` 表示已消费为提问响应；`Ok(false)` 表示该会话当前无待回答提问。
+    pub async fn respond_pending_elicitation_with_text(
+        &self,
+        thread_id: &str,
+        text: &str,
+    ) -> Result<bool, String> {
+        let target = {
+            let guard = self.pending_elicitations.lock().unwrap();
+            guard
+                .iter()
+                .filter(|(_, p)| p.thread_id == thread_id)
+                .max_by_key(|(k, _)| {
+                    k.rsplit('-')
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                })
+                .map(|(k, p)| (k.clone(), p.params.clone()))
+        };
+        let Some((request_key, params)) = target else {
+            return Ok(false);
+        };
+        let option_id = build_elicitation_option_id_from_text(&params, text);
+        self.respond_permission(&request_key, &option_id).await?;
+        Ok(true)
+    }
+
     pub async fn respond_permission(
         &self,
         request_key: &str,
@@ -3185,6 +3230,71 @@ fn apply_isolated_quota_env(
     env_overrides.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "true".into());
 }
 
+fn elicitation_fields_to_ask_questions(
+    fields: &[ElicitationField],
+) -> Vec<crate::workspace_terminal::AgyAskQuestion> {
+    fields
+        .iter()
+        .map(|field| {
+            let (options, is_multi_select) = match &field.kind {
+                ElicitationFieldKind::SingleSelect { options, .. } => (
+                    options.iter().map(|o| o.label.clone()).collect(),
+                    false,
+                ),
+                ElicitationFieldKind::MultiSelect { options, .. } => (
+                    options.iter().map(|o| o.label.clone()).collect(),
+                    true,
+                ),
+                ElicitationFieldKind::Boolean => (vec!["是".into(), "否".into()], false),
+                ElicitationFieldKind::FreeText { .. } => (Vec::new(), false),
+            };
+            crate::workspace_terminal::AgyAskQuestion {
+                question: field.question.clone(),
+                options,
+                is_multi_select,
+                answers: Vec::new(),
+                skipped: false,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn build_elicitation_option_id_from_text(
+    params: &ElicitationRequestParams,
+    text: &str,
+) -> String {
+    let questions = elicitation_fields_to_ask_questions(&params.fields);
+    match crate::remote::parse_free_text_for_ask_public(&questions, text) {
+        crate::remote::ParsedAskActionPublic::SkipAll => String::new(),
+        crate::remote::ParsedAskActionPublic::Submit(submissions) => {
+            let answers: Vec<Vec<String>> = questions
+                .iter()
+                .zip(submissions.iter())
+                .map(|(q, sub)| {
+                    if sub.skipped {
+                        return Vec::new();
+                    }
+                    let mut out: Vec<String> = sub
+                        .selected_indices
+                        .iter()
+                        .filter_map(|&idx| q.options.get(idx).cloned())
+                        .collect();
+                    let custom = sub.custom_text.trim();
+                    if !custom.is_empty() {
+                        out.push(custom.to_string());
+                    }
+                    out
+                })
+                .collect();
+            if answers.iter().all(|a| a.is_empty()) {
+                String::new()
+            } else {
+                serde_json::to_string(&answers).unwrap_or_default()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn pre_expiry_binding_recycle_and_permanent_auth_classification() {
@@ -3234,4 +3344,62 @@ fn isolated_quota_env_sets_file_storage_home_and_strips_global_auth() {
     assert_eq!(env_overrides.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").map(String::as_str), Some("true"));
     #[cfg(windows)]
     assert_eq!(env_overrides.get("USERPROFILE").map(String::as_str), Some(home.to_string_lossy().as_ref()));
+}
+
+#[cfg(test)]
+#[test]
+fn elicitation_text_routing_builds_expected_answers_and_decline() {
+    use super::core::protocol::parse_elicitation_request;
+    let params = parse_elicitation_request(&json!({
+        "sessionId": "s1",
+        "toolCallId": "tc1",
+        "mode": "form",
+        "message": "请选择",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "q0": {
+                    "type": "string",
+                    "title": "选择语言",
+                    "oneOf": [
+                        { "const": "rust", "title": "(Recommended) Rust" },
+                        { "const": "go", "title": "Go" }
+                    ]
+                },
+                "q0_other": { "type": "string" },
+                "q1": {
+                    "type": "array",
+                    "title": "选择特性",
+                    "items": {
+                        "anyOf": [
+                            { "const": "log", "title": "日志" },
+                            { "const": "test", "title": "单测" }
+                        ]
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    assert_eq!(build_elicitation_option_id_from_text(&params, "/skip"), "");
+    assert_eq!(build_elicitation_option_id_from_text(&params, "跳过"), "");
+
+    let both = build_elicitation_option_id_from_text(&params, "2\n日志, 单测");
+    assert_eq!(
+        params.build_elicitation_result(&both),
+        json!({
+            "action": "accept",
+            "content": { "q0": "go", "q1": ["log", "test"] }
+        })
+    );
+
+    let custom_single = build_elicitation_option_id_from_text(&params, "使用 Python 方案");
+    assert_eq!(
+        params.build_elicitation_result(&custom_single),
+        json!({
+            "action": "accept",
+            "content": { "q0_other": "使用 Python 方案" }
+        })
+    );
 }

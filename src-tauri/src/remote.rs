@@ -12,6 +12,14 @@ use crate::http_stream::{decode_sse_json, SseDecoder, SSE_IDLE_TIMEOUT_SECS};
 use crate::relay::{gzip_json, resolve_relay_server};
 use crate::threads::{AgentKind, Item, PromptImage, Thread};
 use crate::{delete_thread, is_running, AppState, SCRATCH_MARK};
+
+#[path = "remote_terminal_ask.rs"]
+mod remote_terminal_ask;
+
+pub(crate) use remote_terminal_ask::{
+    parse_free_text_for_ask as parse_free_text_for_ask_public,
+    ParsedAskAction as ParsedAskActionPublic,
+};
 use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -38,9 +46,11 @@ pub const EV_FIRE_START: &str = "fire:start";
 pub const EV_REMOTE_PROMPT_DISPATCH: &str = "remote-prompt:dispatch";
 /// 有界面时，远程发送/新建反重力 CLI 提示词交由前端终端会话投递。
 pub const EV_REMOTE_TERMINAL_SEND: &str = "remote-terminal:send";
-/// 有界面时，远程停止反重力 CLI 当前轮次（向 PTY 发送 Esc）。
+/// 保留给前端兜底监听的远程停止反重力 CLI 事件（活 PTY 已优先由 Rust 直写）。
+#[allow(dead_code)]
 pub const EV_REMOTE_TERMINAL_CANCEL: &str = "remote-terminal:cancel";
-/// 有界面时，远程提交或跳过反重力 CLI 交互式提问卡片。
+/// 保留给前端兜底监听的远程提问卡片事件（提问已改为由 Rust 直写 PTY 执行）。
+#[allow(dead_code)]
 pub const EV_REMOTE_TERMINAL_ASK: &str = "remote-terminal:ask";
 
 /// 远程 send 在会话忙碌时交给前端 `promptQueue` 展示并 FIFO 投递。
@@ -623,7 +633,7 @@ async fn run(app: AppHandle) {
         let next_terminal_menu_signature =
             serde_json::to_string(&current_terminal_menus).unwrap_or_else(|_| "[]".into());
         let terminal_menus_changed = next_terminal_menu_signature != terminal_menu_signature;
-        let permissions = remote_permissions(&app);
+        let permissions = remote_permissions(&app, &current);
         let next_permission_signature =
             serde_json::to_string(&permissions).unwrap_or_else(|_| "[]".into());
         let permissions_changed = next_permission_signature != permission_signature;
@@ -651,7 +661,7 @@ async fn run(app: AppHandle) {
             || !results.is_empty();
 
         if !want_upload {
-            if any_running || !command_watch.is_empty() {
+            if any_running || !command_watch.is_empty() || !permissions.is_empty() {
                 // 内容同步继续按活动间隔检查；服务端命令由独立 SSE 并发领取，
                 // 不会再被一个长任务或无可见输出的工具调用挡住。
                 sleep(ACTIVE_INTERVAL).await;
@@ -711,7 +721,7 @@ async fn run(app: AppHandle) {
                     "kind": "full",
                     "baseRevision": revision,
                     "revision": next_revision,
-                    "snapshot": full_snapshot(&app, &current),
+                    "snapshot": full_snapshot(&app, &current, permissions.clone()),
                     "threadCheckpoints": checkpoints,
                 }),
                 current.keys().cloned().collect::<HashSet<_>>(),
@@ -729,7 +739,7 @@ async fn run(app: AppHandle) {
                     "kind": "threads",
                     "baseRevision": revision,
                     "revision": next_revision,
-                    "snapshot": threads_pack_with_metas(&app, metas.clone(), &snapshot_threads),
+                    "snapshot": threads_pack_with_metas(&app, metas.clone(), &snapshot_threads, permissions.clone()),
                     "threadCheckpoints": checkpoints,
                 }),
                 snapshot_threads.keys().cloned().collect::<HashSet<_>>(),
@@ -882,7 +892,12 @@ async fn run(app: AppHandle) {
             }
             Err(e) => sleep(error_backoff(&e)).await,
         }
-        if any_running || !command_watch.is_empty() || force_full || !results.is_empty() {
+        if any_running
+            || !command_watch.is_empty()
+            || !permissions.is_empty()
+            || force_full
+            || !results.is_empty()
+        {
             sleep(ACTIVE_INTERVAL).await;
         }
     }
@@ -1327,6 +1342,7 @@ fn thread_running(app: &AppHandle, thread: &Thread) -> bool {
 fn full_snapshot(
     app: &AppHandle,
     synced: &HashMap<String, (Thread, Option<RemoteAgySnapshot>)>,
+    permissions: Vec<Value>,
 ) -> RemoteSnapshot {
     RemoteSnapshot {
         projects: projects(app),
@@ -1338,7 +1354,7 @@ fn full_snapshot(
             .collect(),
         models: models(app),
         terminal_menus: terminal_menus(app),
-        permissions: remote_permissions(app),
+        permissions,
     }
 }
 
@@ -1347,6 +1363,7 @@ fn threads_pack_with_metas(
     app: &AppHandle,
     metas: Vec<RemoteThreadMeta>,
     synced: &HashMap<String, (Thread, Option<RemoteAgySnapshot>)>,
+    permissions: Vec<Value>,
 ) -> RemoteSnapshot {
     RemoteSnapshot {
         projects: projects(app),
@@ -1360,18 +1377,116 @@ fn threads_pack_with_metas(
         // full 快照中的空列表会永久留在网页缓存中。
         models: models(app),
         terminal_menus: terminal_menus(app),
-        permissions: remote_permissions(app),
+        permissions,
     }
 }
 
-fn remote_permissions(app: &AppHandle) -> Vec<Value> {
-    app.state::<AppState>()
+fn is_active_ask_phase(phase: Option<crate::workspace_terminal::AgyAgentPhase>) -> bool {
+    phase.is_some_and(crate::workspace_terminal::AgyAgentPhase::is_running)
+}
+
+fn validate_agy_ask_phase(
+    phase: Option<crate::workspace_terminal::AgyAgentPhase>,
+) -> Result<(), String> {
+    if !is_active_ask_phase(phase) {
+        return Err("反重力 CLI 当前未处于等待回答状态".into());
+    }
+    Ok(())
+}
+
+fn collect_terminal_ask_permission_for_snapshot(
+    thread: &Thread,
+    terminal_ready: bool,
+    phase: Option<crate::workspace_terminal::AgyAgentPhase>,
+    turns: &[crate::workspace_terminal::AgyTurn],
+) -> Option<Value> {
+    if !eligible(thread)
+        || !crate::workspace_terminal::is_agy_terminal_thread(thread)
+        || !terminal_ready
+        || !is_active_ask_phase(phase)
+    {
+        return None;
+    }
+    let ask = remote_terminal_ask::find_active_pending_agy_ask(turns)?;
+    Some(remote_terminal_ask::synthesize_terminal_ask_permission(
+        &thread.id, ask,
+    ))
+}
+
+fn merge_remote_permissions(
+    mut base_permissions: Vec<Value>,
+    terminal_ask_permissions: Vec<Value>,
+) -> Vec<Value> {
+    base_permissions.extend(terminal_ask_permissions);
+    base_permissions.sort_by(|a, b| {
+        let ka = a.get("requestKey").and_then(Value::as_str).unwrap_or("");
+        let kb = b.get("requestKey").and_then(Value::as_str).unwrap_or("");
+        ka.cmp(kb)
+    });
+    base_permissions
+}
+
+fn remote_permissions(
+    app: &AppHandle,
+    synced: &HashMap<String, (Thread, Option<RemoteAgySnapshot>)>,
+) -> Vec<Value> {
+    let state = app.state::<AppState>();
+    let base: Vec<Value> = state
         .remote_permissions
         .lock()
         .unwrap()
         .values()
         .cloned()
-        .collect()
+        .collect();
+    let mut terminal_asks = Vec::new();
+    let mut checked_ids = HashSet::new();
+
+    // 优先复用本拍 sync_threads 已读取的 turns，避免每 400ms 重复读磁盘。
+    for (id, (thread, agy)) in synced {
+        if let Some(view) = agy {
+            checked_ids.insert(id.clone());
+            let phase = state.terminals.thread_phase(id);
+            if let Some(perm) = collect_terminal_ask_permission_for_snapshot(
+                thread,
+                view.terminal_ready,
+                phase,
+                &view.turns,
+            ) {
+                terminal_asks.push(perm);
+            }
+        }
+    }
+
+    // 兜底覆盖未进入 synced 但已有活 PTY 且处于运行态的 Antigravity CLI 会话。
+    let extra_candidates: Vec<Thread> = {
+        let store = state.store.lock().unwrap();
+        store
+            .threads
+            .iter()
+            .filter(|t| {
+                !checked_ids.contains(&t.id)
+                    && eligible(t)
+                    && crate::workspace_terminal::is_agy_terminal_thread(t)
+                    && state.terminals.has_live_session_for_thread(&t.id)
+            })
+            .cloned()
+            .collect()
+    };
+    for thread in extra_candidates {
+        let phase = state.terminals.thread_phase(&thread.id);
+        if !is_active_ask_phase(phase) {
+            continue;
+        }
+        let turns =
+            crate::workspace_terminal::agy_turns_for_thread_ref(&state.config_dir, &thread);
+        if let Some(perm) =
+            collect_terminal_ask_permission_for_snapshot(&thread, true, phase, &turns)
+        {
+            terminal_asks.push(perm);
+        }
+    }
+
+    merge_remote_permissions(base, terminal_asks)
 }
 
 /// 目录签名刻意排除 updated_at/running：这两个高频字段由逐会话增量携带，
@@ -2056,6 +2171,317 @@ mod tests {
         assert!(!command.skip);
         assert_eq!(command.submissions.len(), 1);
     }
+
+    fn make_agy_cli_thread() -> Thread {
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let mut thread = Thread::new(cwd, AgentKind::Lyra, None, None, None, false);
+        thread.terminal_thread = true;
+        thread.terminal_config = Some(crate::threads::TerminalSessionConfig {
+            mode: crate::settings::TerminalMenuMode::Antigravity,
+            ..Default::default()
+        });
+        thread
+    }
+
+    fn make_pending_ask_turns(question_count: usize) -> Vec<crate::workspace_terminal::AgyTurn> {
+        let questions = (0..question_count)
+            .map(|i| crate::workspace_terminal::AgyAskQuestion {
+                question: format!("问题 {}", i + 1),
+                options: vec!["(Recommended) 方案A".into(), "方案B".into()],
+                is_multi_select: false,
+                answers: Vec::new(),
+                skipped: false,
+            })
+            .collect();
+        vec![crate::workspace_terminal::AgyTurn {
+            index: 1,
+            prompt: "帮我决定".into(),
+            images: Vec::new(),
+            prompt_timestamp: 1000,
+            response: None,
+            response_timestamp: None,
+            model: None,
+            responses: Vec::new(),
+            asks: vec![crate::workspace_terminal::AgyAskBlock {
+                id: "2:0".into(),
+                step_index: 2,
+                preamble: Some("请确认方案".into()),
+                questions,
+                status: crate::workspace_terminal::AgyAskStatus::Pending,
+                raw_answer: None,
+                timestamp: Some(1500),
+            }],
+            background_tasks: Vec::new(),
+        }]
+    }
+
+    #[test]
+    fn terminal_ask_permission_projection_guards_phase_and_pty_and_sorts_deterministically() {
+        let thread = make_agy_cli_thread();
+        let turns = make_pending_ask_turns(2);
+
+        // Live PTY + Reviewing -> projected.
+        let perm = collect_terminal_ask_permission_for_snapshot(
+            &thread,
+            true,
+            Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+            &turns,
+        )
+        .expect("should project active pending ask");
+        assert_eq!(perm["threadId"], thread.id);
+        assert_eq!(perm["agentKind"], "antigravity");
+        assert_eq!(perm["requestKey"], format!("agy-term-ask:{}:2:0", thread.id));
+        assert_eq!(perm["questions"].as_array().unwrap().len(), 2);
+
+        // Idle / Error / None (cold-booting PTY) / dead PTY -> NOT projected.
+        assert!(collect_terminal_ask_permission_for_snapshot(
+            &thread,
+            false,
+            Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+            &turns,
+        )
+        .is_none());
+        assert!(collect_terminal_ask_permission_for_snapshot(&thread, true, None, &turns).is_none());
+        assert!(collect_terminal_ask_permission_for_snapshot(
+            &thread,
+            true,
+            Some(crate::workspace_terminal::AgyAgentPhase::Idle),
+            &turns,
+        )
+        .is_none());
+        assert!(collect_terminal_ask_permission_for_snapshot(
+            &thread,
+            true,
+            Some(crate::workspace_terminal::AgyAgentPhase::Error),
+            &turns,
+        )
+        .is_none());
+
+        // validate_agy_ask_phase rejects None / Idle / Error and accepts running phases.
+        assert!(validate_agy_ask_phase(None).is_err());
+        assert!(validate_agy_ask_phase(Some(crate::workspace_terminal::AgyAgentPhase::Idle)).is_err());
+        assert!(validate_agy_ask_phase(Some(crate::workspace_terminal::AgyAgentPhase::Error)).is_err());
+        assert!(validate_agy_ask_phase(Some(crate::workspace_terminal::AgyAgentPhase::Reviewing)).is_ok());
+        assert!(validate_agy_ask_phase(Some(crate::workspace_terminal::AgyAgentPhase::Working)).is_ok());
+        assert!(validate_agy_ask_phase(Some(crate::workspace_terminal::AgyAgentPhase::ToolUse)).is_ok());
+
+        // Non-ask Reviewing (no pending ask in turns) -> NOT projected.
+        assert!(collect_terminal_ask_permission_for_snapshot(
+            &thread,
+            true,
+            Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+            &[],
+        )
+        .is_none());
+
+        // Deterministic sort order by requestKey.
+        let merged = merge_remote_permissions(
+            vec![json!({ "requestKey": "zzz" }), json!({ "requestKey": "agy-elicit-1" })],
+            vec![perm.clone()],
+        );
+        let keys: Vec<&str> = merged
+            .iter()
+            .filter_map(|v| v["requestKey"].as_str())
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn cli_remote_send_routes_pending_ask_unblocks_non_ask_reviewing_and_handles_headless() {
+        let one_q_turns = make_pending_ask_turns(1);
+        let three_q_turns = make_pending_ask_turns(3);
+
+        // Pending ask + Reviewing -> routes text directly to key steps (does NOT block!).
+        let plan_opt = plan_cli_remote_send(
+            true,
+            true,
+            Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+            &one_q_turns,
+            "2",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_opt,
+            CliRemoteSendPlan::AnswerAskSteps(vec![remote_terminal_ask::TerminalKeyStep::Bytes {
+                bytes: vec![0x32],
+                delay_after_ms: 85,
+            }])
+        );
+
+        // Headless mode with live PTY + pending ask ALSO routes directly (never rejected).
+        let plan_headless_skip = plan_cli_remote_send(
+            true,
+            true,
+            Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+            &three_q_turns,
+            "跳过",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_headless_skip,
+            CliRemoteSendPlan::AnswerAskSteps(remote_terminal_ask::build_agy_ask_skip_steps(3))
+        );
+
+        // Reviewing WITHOUT pending ask (permission/trust/Devin/stale reviewing) -> WriteLivePrompt (unblocked!).
+        let plan_non_ask = plan_cli_remote_send(
+            true,
+            true,
+            Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+            &[],
+            "y",
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan_non_ask, CliRemoteSendPlan::WriteLivePrompt);
+
+        // No live PTY in GUI -> EmitWebviewSend; no live PTY in headless -> Err.
+        assert_eq!(
+            plan_cli_remote_send(true, false, None, &[], "hi", false).unwrap(),
+            CliRemoteSendPlan::EmitWebviewSend
+        );
+        assert!(plan_cli_remote_send(true, false, None, &[], "hi", true).is_err());
+
+        // Live PTY in GUI during cold startup (phase == None), EVEN with stale pending ask on disk -> EmitWebviewSend.
+        assert_eq!(
+            plan_cli_remote_send(true, true, None, &[], "hi", false).unwrap(),
+            CliRemoteSendPlan::EmitWebviewSend
+        );
+        assert_eq!(
+            plan_cli_remote_send(true, true, None, &one_q_turns, "hi", false).unwrap(),
+            CliRemoteSendPlan::EmitWebviewSend
+        );
+        // Idle PTY with stale pending ask on disk -> WriteLivePrompt (do NOT inject ask keystrokes into idle `> ` prompt).
+        assert_eq!(
+            plan_cli_remote_send(
+                true,
+                true,
+                Some(crate::workspace_terminal::AgyAgentPhase::Idle),
+                &one_q_turns,
+                "hi",
+                false
+            )
+            .unwrap(),
+            CliRemoteSendPlan::WriteLivePrompt
+        );
+    }
+
+    #[test]
+    fn cli_remote_stop_handles_multi_question_ask_parked_swarm_and_normal_turns() {
+        let one_q = make_pending_ask_turns(1);
+        let three_q = make_pending_ask_turns(3);
+        // Pending asks -> Esc per question.
+        assert_eq!(
+            plan_cli_remote_stop(
+                true,
+                Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+                &one_q,
+                true,
+                0
+            ),
+            CliRemoteStopPlan::SendEsc(1)
+        );
+        assert_eq!(
+            plan_cli_remote_stop(
+                true,
+                Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+                &three_q,
+                true,
+                0
+            ),
+            CliRemoteStopPlan::SendEsc(3)
+        );
+        // Idle / None phase with stale pending ask -> single Esc (never treated as active ask).
+        assert_eq!(
+            plan_cli_remote_stop(
+                true,
+                Some(crate::workspace_terminal::AgyAgentPhase::Idle),
+                &three_q,
+                false,
+                0
+            ),
+            CliRemoteStopPlan::SendEsc(1)
+        );
+        assert_eq!(
+            plan_cli_remote_stop(true, None, &three_q, false, 0),
+            CliRemoteStopPlan::SendEsc(1)
+        );
+        // Non-Antigravity CLI (Devin) -> single Esc.
+        assert_eq!(
+            plan_cli_remote_stop(
+                false,
+                Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+                &three_q,
+                true,
+                0
+            ),
+            CliRemoteStopPlan::SendEsc(1)
+        );
+        // Active parked swarm (ToolUse, coordinator idle, background subagents > 0, no ask) -> CloseParkedSwarm.
+        assert_eq!(
+            plan_cli_remote_stop(
+                true,
+                Some(crate::workspace_terminal::AgyAgentPhase::ToolUse),
+                &[],
+                false,
+                2
+            ),
+            CliRemoteStopPlan::CloseParkedSwarm
+        );
+        // Busy coordinator with subagents -> SendEsc(1) to cancel coordinator turn first.
+        assert_eq!(
+            plan_cli_remote_stop(
+                true,
+                Some(crate::workspace_terminal::AgyAgentPhase::Working),
+                &[],
+                true,
+                2
+            ),
+            CliRemoteStopPlan::SendEsc(1)
+        );
+        // Reviewing with subagents (e.g. non-ask confirmation) -> SendEsc(1), not CloseParkedSwarm.
+        assert_eq!(
+            plan_cli_remote_stop(
+                true,
+                Some(crate::workspace_terminal::AgyAgentPhase::Reviewing),
+                &[],
+                false,
+                2
+            ),
+            CliRemoteStopPlan::SendEsc(1)
+        );
+    }
+
+    #[test]
+    fn remote_terminal_send_event_includes_cwd() {
+        let ev = build_remote_terminal_send_event("thread-1", "D:/code/repo", "hello");
+        assert_eq!(ev["threadId"], "thread-1");
+        assert_eq!(ev["cwd"], "D:/code/repo");
+        assert_eq!(ev["payload"], "hello");
+    }
+
+    #[test]
+    fn remote_terminal_ask_submissions_support_indices_and_answer_labels() {
+        let turns = make_pending_ask_turns(2);
+        let questions = &turns[0].asks[0].questions;
+        let parsed = remote_terminal_ask::parse_remote_ask_submissions(
+            questions,
+            &[
+                json!({ "selectedIndices": [1], "customText": "" }),
+                json!({ "answers": ["方案A"] }),
+            ],
+        );
+        assert_eq!(parsed[0].selected_indices, vec![1]);
+        assert!(!parsed[0].skipped);
+        assert_eq!(parsed[1].selected_indices, vec![0]);
+        assert!(!parsed[1].skipped);
+    }
 }
 
 async fn process_commands(
@@ -2124,11 +2550,15 @@ async fn execute_command(
         "create" => {
             let simple = app.state::<AppState>().settings.lock().unwrap().simple_mode;
             if !simple && cmd.agent_kind == "agy_terminal" {
-                match create_agy_terminal_thread(app, cmd).await.and_then(|thread| {
-                    send_agy_terminal_prompt(app, &thread.id, &cmd.text, cmd.images.clone())?;
-                    Ok(thread.id)
-                }) {
-                    Ok(id) => ok_thread(id),
+                match create_agy_terminal_thread(app, cmd).await {
+                    Ok(thread) => {
+                        match send_agy_terminal_prompt(app, &thread.id, &cmd.text, cmd.images.clone())
+                            .await
+                        {
+                            Ok(()) => ok_thread(thread.id),
+                            Err(e) => fail(e),
+                        }
+                    }
                     Err(e) => fail(e),
                 }
             } else {
@@ -2145,7 +2575,7 @@ async fn execute_command(
             if cmd.text.trim().is_empty() && cmd.images.is_empty() {
                 return fail("内容和附件不能同时为空".into());
             }
-            let (is_agy_cli, busy) = {
+            let (is_agy_cli, is_acp_antigravity, busy) = {
                 let state = app.state::<AppState>();
                 let store = state.store.lock().unwrap();
                 let Some(thread) = store.get(&cmd.thread_id) else {
@@ -2155,104 +2585,111 @@ async fn execute_command(
                     return fail("该会话不支持远程操作".into());
                 }
                 let is_agy = crate::workspace_terminal::is_cli_terminal_thread(thread);
+                let is_acp_agy = !is_agy && thread.agent_kind == AgentKind::Antigravity;
                 let busy = if is_agy {
                     false
                 } else {
                     is_running(&state, thread) || prompt_queue.contains_key(&cmd.thread_id)
                 };
-                (is_agy, busy)
+                (is_agy, is_acp_agy, busy)
             };
             if is_agy_cli {
-                match send_agy_terminal_prompt(app, &cmd.thread_id, &cmd.text, cmd.images.clone()) {
+                match send_agy_terminal_prompt(app, &cmd.thread_id, &cmd.text, cmd.images.clone())
+                    .await
+                {
                     Ok(()) => ok_thread(cmd.thread_id.clone()),
                     Err(e) => fail(e),
                 }
-            } else if busy {
-                let queue_id = if cmd.queue_id.trim().is_empty() {
-                    format!(
-                        "{}:queued:{}:{}",
-                        cmd.thread_id,
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis())
-                            .unwrap_or(0),
-                        prompt_queue
-                            .get(&cmd.thread_id)
-                            .map(|q| q.len())
-                            .unwrap_or(0)
-                    )
-                } else {
-                    cmd.queue_id.clone()
-                };
-                // 有界面时交给前端 promptQueue：可显示撤回/发送，并与桌面输入共用一条队列。
-                if !crate::server::is_headless() {
-                    let _ = app.emit(
-                        EV_PROMPT_QUEUE_ENQUEUE,
-                        json!({
-                            "threadId": cmd.thread_id,
-                            "text": cmd.text,
-                            "images": cmd.images,
-                            "id": queue_id,
-                        }),
-                    );
-                    return CommandResult {
+            } else {
+                // Antigravity ACP 存在待回答 elicitation 提问时，将纯文本消息直接路由为提问回答/跳过，
+                // 避免落入 prompt_queue 导致回合因等待提问而永久死锁。
+                if is_acp_antigravity && cmd.images.is_empty() && !cmd.text.trim().is_empty() {
+                    let antigravity = app.state::<AppState>().antigravity.clone();
+                    if antigravity.has_pending_elicitation_for_thread(&cmd.thread_id) {
+                        match antigravity
+                            .respond_pending_elicitation_with_text(&cmd.thread_id, &cmd.text)
+                            .await
+                        {
+                            Ok(true) => return ok_thread(cmd.thread_id.clone()),
+                            Ok(false) => {}
+                            Err(e) => return fail(e),
+                        }
+                    }
+                }
+                if busy {
+                    let queue_id = if cmd.queue_id.trim().is_empty() {
+                        format!(
+                            "{}:queued:{}:{}",
+                            cmd.thread_id,
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0),
+                            prompt_queue
+                                .get(&cmd.thread_id)
+                                .map(|q| q.len())
+                                .unwrap_or(0)
+                        )
+                    } else {
+                        cmd.queue_id.clone()
+                    };
+                    // 有界面时交给前端 promptQueue：可显示撤回/发送，并与桌面输入共用一条队列。
+                    if !crate::server::is_headless() {
+                        let _ = app.emit(
+                            EV_PROMPT_QUEUE_ENQUEUE,
+                            json!({
+                                "threadId": cmd.thread_id,
+                                "text": cmd.text,
+                                "images": cmd.images,
+                                "id": queue_id,
+                            }),
+                        );
+                        return CommandResult {
+                            id: cmd.id,
+                            ok: true,
+                            error: String::new(),
+                            thread_id: cmd.thread_id.clone(),
+                            data: Some(json!({ "queued": true, "queueId": queue_id })),
+                        };
+                    }
+                    prompt_queue
+                        .entry(cmd.thread_id.clone())
+                        .or_default()
+                        .push(QueuedRemotePrompt {
+                            id: queue_id.clone(),
+                            text: cmd.text.clone(),
+                            images: cmd.images.clone(),
+                        });
+                    CommandResult {
                         id: cmd.id,
                         ok: true,
                         error: String::new(),
                         thread_id: cmd.thread_id.clone(),
                         data: Some(json!({ "queued": true, "queueId": queue_id })),
-                    };
-                }
-                prompt_queue
-                    .entry(cmd.thread_id.clone())
-                    .or_default()
-                    .push(QueuedRemotePrompt {
-                        id: queue_id.clone(),
-                        text: cmd.text.clone(),
-                        images: cmd.images.clone(),
-                    });
-                CommandResult {
-                    id: cmd.id,
-                    ok: true,
-                    error: String::new(),
-                    thread_id: cmd.thread_id.clone(),
-                    data: Some(json!({ "queued": true, "queueId": queue_id })),
-                }
-            } else {
-                match send_prompt(app, &cmd.thread_id, &cmd.text, cmd.images.clone()) {
-                    Ok(()) => ok_thread(cmd.thread_id.clone()),
-                    Err(e) => fail(e),
+                    }
+                } else {
+                    match send_prompt(app, &cmd.thread_id, &cmd.text, cmd.images.clone()) {
+                        Ok(()) => ok_thread(cmd.thread_id.clone()),
+                        Err(e) => fail(e),
+                    }
                 }
             }
         }
         "agy_ask" => {
-            if cmd.thread_id.trim().is_empty() || cmd.ask_id.trim().is_empty() {
-                return fail("缺少提问标识".into());
+            if cmd.thread_id.trim().is_empty() {
+                return fail("缺少会话标识".into());
             }
+            match answer_agy_terminal_ask(
+                app,
+                &cmd.thread_id,
+                &cmd.ask_id,
+                cmd.skip,
+                &cmd.submissions,
+            )
+            .await
             {
-                let state = app.state::<AppState>();
-                let store = state.store.lock().unwrap();
-                let Some(thread) = store.get(&cmd.thread_id) else {
-                    return fail("会话不存在".into());
-                };
-                if !eligible(thread) || !crate::workspace_terminal::is_agy_terminal_thread(thread) {
-                    return fail("该会话不支持回答反重力提问".into());
-                }
-            }
-            if crate::server::is_headless() {
-                return fail("无界面模式暂不支持远程回答反重力提问".into());
-            }
-            match app.emit(
-                EV_REMOTE_TERMINAL_ASK,
-                json!({
-                    "threadId": cmd.thread_id,
-                    "askId": cmd.ask_id,
-                    "skip": cmd.skip,
-                    "submissions": cmd.submissions,
-                }),
-            ) {
                 Ok(()) => ok_thread(cmd.thread_id.clone()),
-                Err(e) => fail(format!("转交反重力提问回答失败: {e}")),
+                Err(e) => fail(e),
             }
         }
         "queue_withdraw" => {
@@ -2345,11 +2782,15 @@ async fn execute_command(
         },
         "permission" => {
             match respond_remote_permission(app, &cmd.request_key, &cmd.option_id).await {
-                Ok(()) => CommandResult {
+                Ok(resolved_thread_id) => CommandResult {
                     id: cmd.id,
                     ok: true,
                     error: String::new(),
-                    thread_id: cmd.thread_id.clone(),
+                    thread_id: if !cmd.thread_id.trim().is_empty() {
+                        cmd.thread_id.clone()
+                    } else {
+                        resolved_thread_id.unwrap_or_default()
+                    },
                     data: None,
                 },
                 Err(e) => fail(e),
@@ -2528,17 +2969,107 @@ fn configure_remote_thread(app: &AppHandle, cmd: &RemoteCommand) -> Result<(), S
     Ok(())
 }
 
+async fn answer_agy_terminal_ask(
+    app: &AppHandle,
+    thread_id: &str,
+    ask_id: &str,
+    skip: bool,
+    raw_submissions: &[Value],
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    {
+        let store = state.store.lock().unwrap();
+        let thread = store.get(thread_id).ok_or("会话不存在")?;
+        if !eligible(thread) || !crate::workspace_terminal::is_agy_terminal_thread(thread) {
+            return Err("该会话不支持回答反重力提问".into());
+        }
+    }
+    let terminals = state.terminals.clone();
+    if !terminals.has_live_session_for_thread(thread_id) {
+        return Err("反重力 CLI 终端未运行，无法回答提问".into());
+    }
+    validate_agy_ask_phase(terminals.thread_phase(thread_id))?;
+    let turns = crate::workspace_terminal::agy_turns_for_thread(&state, thread_id);
+    let pending_ask = remote_terminal_ask::find_active_pending_agy_ask(&turns)
+        .ok_or("当前没有待回答的反重力提问")?;
+    let expected_id = ask_id.trim();
+    if !expected_id.is_empty() && pending_ask.id != expected_id {
+        return Err("该反重力提问已失效或已更新".into());
+    }
+    let steps = if skip {
+        remote_terminal_ask::build_agy_ask_skip_steps(pending_ask.questions.len())
+    } else {
+        let submissions =
+            remote_terminal_ask::parse_remote_ask_submissions(&pending_ask.questions, raw_submissions);
+        remote_terminal_ask::build_agy_ask_key_steps(&pending_ask.questions, &submissions)
+    };
+    remote_terminal_ask::execute_key_steps_on_thread(&terminals, thread_id, &steps).await
+}
+
+async fn respond_terminal_ask_permission(
+    app: &AppHandle,
+    thread_id: &str,
+    ask_id: &str,
+    option_id: &str,
+) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
+    {
+        let store = state.store.lock().unwrap();
+        let thread = store.get(thread_id).ok_or("会话不存在")?;
+        if !eligible(thread) || !crate::workspace_terminal::is_agy_terminal_thread(thread) {
+            return Err("该会话不支持回答反重力提问".into());
+        }
+    }
+    let terminals = state.terminals.clone();
+    if !terminals.has_live_session_for_thread(thread_id) {
+        return Err("反重力 CLI 终端未运行，无法回答提问".into());
+    }
+    validate_agy_ask_phase(terminals.thread_phase(thread_id))?;
+    let turns = crate::workspace_terminal::agy_turns_for_thread(&state, thread_id);
+    let pending_ask = remote_terminal_ask::find_active_pending_agy_ask(&turns)
+        .ok_or("当前没有待回答的反重力提问")?;
+    if !ask_id.trim().is_empty() && pending_ask.id != ask_id.trim() {
+        return Err("该反重力提问已失效或已更新".into());
+    }
+    let steps = match remote_terminal_ask::parse_permission_option_id_for_ask(
+        &pending_ask.questions,
+        option_id,
+    ) {
+        remote_terminal_ask::ParsedAskAction::SkipAll => {
+            remote_terminal_ask::build_agy_ask_skip_steps(pending_ask.questions.len())
+        }
+        remote_terminal_ask::ParsedAskAction::Submit(submissions) => {
+            remote_terminal_ask::build_agy_ask_key_steps(&pending_ask.questions, &submissions)
+        }
+    };
+    remote_terminal_ask::execute_key_steps_on_thread(&terminals, thread_id, &steps).await?;
+    Ok(Some(thread_id.to_string()))
+}
+
 async fn respond_remote_permission(
     app: &AppHandle,
     request_key: &str,
     option_id: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    if let Some((thread_id, ask_id)) =
+        remote_terminal_ask::parse_terminal_ask_request_key(request_key)
+    {
+        return respond_terminal_ask_permission(app, thread_id, ask_id, option_id).await;
+    }
     if request_key.starts_with("agy-elicit-") {
-        return app
-            .state::<AppState>()
-            .antigravity
-            .respond_permission(request_key, option_id)
-            .await;
+        let antigravity = app.state::<AppState>().antigravity.clone();
+        let thread_id = antigravity.thread_id_for_elicitation(request_key);
+        antigravity.respond_permission(request_key, option_id).await?;
+        return Ok(thread_id);
+    }
+    if request_key.starts_with("employee-") {
+        crate::employee::respond_takeover(request_key, option_id)?;
+        return Ok(None);
+    }
+    let lyra = app.state::<AppState>().lyra.clone();
+    if lyra.has_pending_permission(request_key) {
+        lyra.respond_permission(request_key, option_id).await?;
+        return Ok(None);
     }
     Err("未知或已移除后端的权限请求".into())
 }
@@ -2942,20 +3473,85 @@ async fn create_agy_terminal_thread(app: &AppHandle, cmd: &RemoteCommand) -> Res
     Ok(thread)
 }
 
-fn encode_soft_multiline_bytes(text: &str) -> Vec<u8> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = Vec::with_capacity(normalized.len() + 8);
-    for (idx, line) in normalized.split('\n').enumerate() {
-        if idx > 0 {
-            out.extend_from_slice(&[0x1b, 0x0d]);
-        }
-        out.extend_from_slice(line.as_bytes());
-    }
-    out.push(0x0d);
-    out
+#[derive(Debug, PartialEq, Eq)]
+enum CliRemoteSendPlan {
+    AnswerAskSteps(Vec<remote_terminal_ask::TerminalKeyStep>),
+    WriteLivePrompt,
+    EmitWebviewSend,
 }
 
-fn send_agy_terminal_prompt(
+fn plan_cli_remote_send(
+    is_agy_terminal: bool,
+    has_live: bool,
+    phase: Option<crate::workspace_terminal::AgyAgentPhase>,
+    turns: &[crate::workspace_terminal::AgyTurn],
+    payload: &str,
+    is_headless: bool,
+) -> Result<CliRemoteSendPlan, String> {
+    if has_live && is_agy_terminal && is_active_ask_phase(phase) {
+        if let Some(pending_ask) = remote_terminal_ask::find_active_pending_agy_ask(turns) {
+            let steps = match remote_terminal_ask::parse_free_text_for_ask(
+                &pending_ask.questions,
+                payload,
+            ) {
+                remote_terminal_ask::ParsedAskAction::SkipAll => {
+                    remote_terminal_ask::build_agy_ask_skip_steps(pending_ask.questions.len())
+                }
+                remote_terminal_ask::ParsedAskAction::Submit(submissions) => {
+                    remote_terminal_ask::build_agy_ask_key_steps(
+                        &pending_ask.questions,
+                        &submissions,
+                    )
+                }
+            };
+            return Ok(CliRemoteSendPlan::AnswerAskSteps(steps));
+        }
+    }
+    if has_live && (phase.is_some() || is_headless) {
+        return Ok(CliRemoteSendPlan::WriteLivePrompt);
+    }
+    if !is_headless {
+        return Ok(CliRemoteSendPlan::EmitWebviewSend);
+    }
+    Err("无界面模式下未运行终端 CLI".into())
+}
+
+fn build_remote_terminal_send_event(thread_id: &str, cwd: &str, payload: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "cwd": cwd,
+        "payload": payload,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliRemoteStopPlan {
+    SendEsc(usize),
+    CloseParkedSwarm,
+}
+
+fn plan_cli_remote_stop(
+    is_agy_terminal: bool,
+    phase: Option<crate::workspace_terminal::AgyAgentPhase>,
+    turns: &[crate::workspace_terminal::AgyTurn],
+    coordinator_busy: bool,
+    subagent_count: u64,
+) -> CliRemoteStopPlan {
+    if is_agy_terminal && is_active_ask_phase(phase) {
+        if let Some(pending_ask) = remote_terminal_ask::find_active_pending_agy_ask(turns) {
+            return CliRemoteStopPlan::SendEsc(pending_ask.questions.len().max(1));
+        }
+        if phase != Some(crate::workspace_terminal::AgyAgentPhase::Reviewing)
+            && !coordinator_busy
+            && subagent_count > 0
+        {
+            return CliRemoteStopPlan::CloseParkedSwarm;
+        }
+    }
+    CliRemoteStopPlan::SendEsc(1)
+}
+
+async fn send_agy_terminal_prompt(
     app: &AppHandle,
     thread_id: &str,
     text: &str,
@@ -2965,30 +3561,51 @@ fn send_agy_terminal_prompt(
         return Err("内容和附件不能同时为空".into());
     }
     let state = app.state::<AppState>();
-    if state.terminals.thread_phase(thread_id) == Some(crate::workspace_terminal::AgyAgentPhase::Reviewing) {
-        return Err("CLI 正在等待回答提问或授权确认，请先在客户端处理".into());
-    }
+    let (thread_cwd, is_agy_terminal) = {
+        let store = state.store.lock().unwrap();
+        let thread = store.get(thread_id).ok_or("会话不存在")?;
+        if !eligible(thread) {
+            return Err("该会话不支持远程操作".into());
+        }
+        (
+            thread.cwd.clone(),
+            crate::workspace_terminal::is_agy_terminal_thread(thread),
+        )
+    };
     let paths = crate::workspace_terminal::save_remote_terminal_attachments(images)?;
     let payload = crate::workspace_terminal::format_terminal_prompt_with_paths(text, &paths);
     if payload.trim().is_empty() {
         return Err("内容和附件不能同时为空".into());
     }
-    if !crate::server::is_headless() {
-        app.emit(
-            EV_REMOTE_TERMINAL_SEND,
-            json!({
-                "threadId": thread_id,
-                "payload": payload,
-            }),
-        )
-        .map_err(|error| format!("转交终端 CLI 提示词失败: {error}"))?;
-        return Ok(());
+    let terminals = state.terminals.clone();
+    let has_live = terminals.has_live_session_for_thread(thread_id);
+    let phase = terminals.thread_phase(thread_id);
+    let turns = if has_live && is_agy_terminal {
+        crate::workspace_terminal::agy_turns_for_thread(&state, thread_id)
+    } else {
+        Vec::new()
+    };
+    match plan_cli_remote_send(
+        is_agy_terminal,
+        has_live,
+        phase,
+        &turns,
+        &payload,
+        crate::server::is_headless(),
+    )? {
+        CliRemoteSendPlan::AnswerAskSteps(steps) => {
+            remote_terminal_ask::execute_key_steps_on_thread(&terminals, thread_id, &steps).await
+        }
+        CliRemoteSendPlan::WriteLivePrompt => {
+            remote_terminal_ask::write_prompt_to_live_thread(&terminals, thread_id, &payload).await
+        }
+        CliRemoteSendPlan::EmitWebviewSend => app
+            .emit(
+                EV_REMOTE_TERMINAL_SEND,
+                build_remote_terminal_send_event(thread_id, &thread_cwd, &payload),
+            )
+            .map_err(|error| format!("转交终端 CLI 提示词失败: {error}")),
     }
-    if !state.terminals.has_live_session_for_thread(thread_id) {
-        return Err("无界面模式下未运行终端 CLI".into());
-    }
-    let bytes = encode_soft_multiline_bytes(&payload);
-    state.terminals.write_to_thread(thread_id, &bytes)
 }
 
 fn create_thread(app: &AppHandle, cmd: &RemoteCommand, simple: bool) -> Result<Thread, String> {
@@ -3240,30 +3857,52 @@ fn strip_fire_prefix(input: &str) -> &str {
 }
 
 async fn stop_thread(app: &AppHandle, thread_id: &str) -> Result<(), String> {
-    let is_agy_cli = {
+    let (is_cli, is_agy_terminal) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
         let thread = store.get(thread_id).ok_or("会话不存在")?;
         if !eligible(thread) {
             return Err("该会话不支持远程操作".into());
         }
-        let is_agy = crate::workspace_terminal::is_cli_terminal_thread(thread);
-        if !is_agy && !thread.agent_kind.is_supported() {
+        let is_cli = crate::workspace_terminal::is_cli_terminal_thread(thread);
+        let is_agy = crate::workspace_terminal::is_agy_terminal_thread(thread);
+        if !is_cli && !thread.agent_kind.is_supported() {
             return Err("已移除后端不可用".into());
         }
-        is_agy
+        (is_cli, is_agy)
     };
-    if is_agy_cli {
-        if !crate::server::is_headless() {
-            app.emit(
-                EV_REMOTE_TERMINAL_CANCEL,
-                json!({ "threadId": thread_id }),
-            )
-            .map_err(|error| format!("转交停止终端 CLI 失败: {error}"))?;
-            return Ok(());
-        }
+    if is_cli {
         let state = app.state::<AppState>();
-        return state.terminals.write_to_thread(thread_id, &[0x1b]);
+        let terminals = state.terminals.clone();
+        if !terminals.has_live_session_for_thread(thread_id) {
+            return Err("CLI 终端未运行，无法中断".into());
+        }
+        let phase = terminals.thread_phase(thread_id);
+        let turns = if is_agy_terminal {
+            crate::workspace_terminal::agy_turns_for_thread(&state, thread_id)
+        } else {
+            Vec::new()
+        };
+        let coordinator_busy = terminals.thread_coordinator_busy(thread_id);
+        let subagent_count = terminals.thread_subagent_count(thread_id).unwrap_or(0);
+        return match plan_cli_remote_stop(
+            is_agy_terminal,
+            phase,
+            &turns,
+            coordinator_busy,
+            subagent_count,
+        ) {
+            CliRemoteStopPlan::CloseParkedSwarm => {
+                // 蜂群停泊态下仅发 Esc 无法停止后台运行中的 worker；直接关闭当前 CLI 进程树
+                // （保留会话与看板历史，后续远程发消息会自动 --resume 拉起新终端）。
+                terminals.close_for_thread(thread_id);
+                Ok(())
+            }
+            CliRemoteStopPlan::SendEsc(esc_count) => {
+                remote_terminal_ask::send_cancel_to_live_thread(&terminals, thread_id, esc_count)
+                    .await
+            }
+        };
     }
     let state = app.state::<AppState>();
     crate::cancel_turn(app.clone(), state, thread_id.to_string(), None, None).await

@@ -34,6 +34,7 @@ export function TerminalComposer(props: {
   swarmParked?: boolean;
   swarm?: DerivedAgySwarmDisplay | null;
   onToggleSwarmBoard?: () => void;
+  onManageSwarmAgents?: () => void;
   backgroundTasks?: DerivedAgyBackgroundTask[];
   onOpenTasks?: () => void;
   queuedItems?: TerminalQueuedPrompt[];
@@ -382,7 +383,7 @@ export function TerminalComposer(props: {
         : `已排队 ${queuedCount()} 条 · 输入为空时按 Enter 立即引导（Alt+M）`;
     }
     if (props.swarmParked) {
-      return "蜂群成员后台执行中 · 输入并回车加入队列，或点看板查看协作进度";
+      return "蜂群成员后台执行中 · 可点看板查看进度、点管理打开 /agents，或点右侧停止按钮中止蜂群";
     }
     if (props.canStop) {
       return "CLI 执行中 · 输入并回车加入队列，或点右侧停止按钮中止当前轮次";
@@ -409,12 +410,24 @@ export function TerminalComposer(props: {
               <span class="terminal-swarm-count">
                 {sw().activeWorkers > 0
                   ? `${sw().activeWorkers}/${Math.max(sw().totalWorkers, sw().activeWorkers)} 运行中`
-                  : sw().totalWorkers > 0
-                    ? `${sw().totalWorkers} 成员待命`
-                    : "已初始化"}
+                  : sw().waitingWorkers > 0
+                    ? `${sw().waitingWorkers} 成员待命`
+                    : sw().workers.length > 0
+                      ? "已结束"
+                      : "已初始化"}
               </span>
               <Show when={sw().postCount > 0}>
                 <span class="terminal-swarm-posts">{sw().postCount} 条看板</span>
+              </Show>
+              <Show when={sw().activeWorkers > 0 && props.onManageSwarmAgents && props.terminalReady}>
+                <button
+                  type="button"
+                  class="terminal-swarm-action"
+                  title="在右侧终端打开 /agents 查看或按 K 终止单个蜂群成员"
+                  onClick={() => props.onManageSwarmAgents?.()}
+                >
+                  管理
+                </button>
               </Show>
               <Show when={props.onToggleSwarmBoard && props.terminalReady}>
                 <button
@@ -606,11 +619,15 @@ export function TerminalComposer(props: {
             placeholder={
               !props.agy
                 ? "终端草稿 · 核对后点击发送"
-                : props.running
-                  ? props.supportsSteer
-                    ? `${cliLabel()} 正在工作…输入并回车加入队列；输入为空时回车可立即引导`
-                    : `${cliLabel()} 正在工作…输入并回车加入队列，任务结束后自动发送`
-                  : `输入内容发送给 ${cliLabel()}（Enter 发送，Shift+Enter 换行）`
+                : props.waitingAsk
+                  ? `${cliLabel()} 正在等待上方提问的回答，请在世界线卡片或右侧终端响应`
+                  : props.running
+                    ? props.swarmParked
+                      ? "蜂群成员后台执行中…输入并回车加入队列；输入为空时回车可直接发给协调者"
+                      : props.supportsSteer
+                        ? `${cliLabel()} 正在工作…输入并回车加入队列；输入为空时回车可立即引导`
+                        : `${cliLabel()} 正在工作…输入并回车加入队列，任务结束后自动发送`
+                    : `输入内容发送给 ${cliLabel()}（Enter 发送，Shift+Enter 换行）`
             }
             value={text()}
             readonly={sending()}
@@ -639,8 +656,8 @@ export function TerminalComposer(props: {
                 type="button"
                 class="composer-btn stop"
                 disabled={!props.terminalReady}
-                title="停止当前任务（向 CLI 发送 Esc）"
-                aria-label="停止当前任务"
+                title={props.swarmParked ? "停止蜂群（中止后台成员并恢复会话）" : "停止当前任务（向 CLI 发送 Esc）"}
+                aria-label={props.swarmParked ? "停止蜂群协作" : "停止当前任务"}
                 onClick={() => props.onStop()}
               >
                 <IconStop size={15} />

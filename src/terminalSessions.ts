@@ -970,12 +970,21 @@ export async function dispatchRemoteTerminalSend(
   payload: string,
   fontSize?: number,
 ): Promise<void> {
+  const safeCwd = typeof cwd === "string" ? cwd : "";
   const group = getTerminalGroup(`thread:${threadId}`);
   let tab = activeThreadTerminalTab(threadId);
   const spawnedHere = !tab;
   let idlePromise: Promise<boolean> | undefined;
   if (!tab) {
-    tab = createTerminalTab(group, threadId, cwd, { allowResume: true, fontSize });
+    // 若先前远程中止蜂群或进程异常退出留下了 exited/error 旧标签，先清理它，
+    // 避免 WorkspaceTerminal（默认挂载 group.tabs()[0]）一直停留在旧的已退出标签上。
+    const staleTabs = untrack(() =>
+      group.tabs().filter((item) => !item.disposed && (item.status() === "exited" || item.status() === "error")),
+    );
+    for (const stale of staleTabs) {
+      await closeTerminalTab(group, stale).catch(() => {});
+    }
+    tab = createTerminalTab(group, threadId, safeCwd, { allowResume: true, fontSize });
     idlePromise = waitForAgyIdleOrTimeout(threadId, tab.id, tab, 45_000);
   }
   await ensureTerminalTabStarted(tab);
@@ -1002,10 +1011,21 @@ export async function dispatchRemoteTerminalSend(
   }
 }
 
-/** 远程停止反重力 CLI 当前轮次（向运行中的终端发送 Esc）。 */
-export function dispatchRemoteTerminalCancel(threadId: string): boolean {
+/** 远程停止反重力 CLI 当前轮次（若处于多题 ask_question，按题数逐题发送 Esc）。 */
+export async function dispatchRemoteTerminalCancel(threadId: string): Promise<boolean> {
   const tab = activeThreadTerminalTab(threadId);
   if (!tab) return false;
+  if (tab.cliKind === "antigravity") {
+    try {
+      const turns: AgyTurn[] = await api.getAgyTerminalTurns(threadId);
+      const pendingAsk = findActivePendingAgyAsk(turns);
+      if (pendingAsk && pendingAsk.questions.length > 1) {
+        return await sendTerminalKeySteps(tab, buildAgyAskSkipSteps(pendingAsk.questions.length));
+      }
+    } catch {
+      // 回退单次 Esc
+    }
+  }
   return sendTerminalCancel(tab);
 }
 
@@ -1020,7 +1040,8 @@ export async function dispatchRemoteTerminalAsk(
   if (!tab) return false;
   const turns: AgyTurn[] = await api.getAgyTerminalTurns(threadId);
   const pendingAsk = findActivePendingAgyAsk(turns);
-  if (!pendingAsk || pendingAsk.id !== askId) return false;
+  const expectedId = askId.trim();
+  if (!pendingAsk || (expectedId && pendingAsk.id !== expectedId)) return false;
   const steps = skip
     ? buildAgyAskSkipSteps(pendingAsk.questions.length)
     : buildAgyAskKeySteps(pendingAsk.questions, submissions);

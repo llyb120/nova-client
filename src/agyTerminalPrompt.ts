@@ -222,12 +222,24 @@ function pushMoveSteps(steps: TerminalKeyStep[], from: number, to: number): void
   }
 }
 
-/** 仅在最后一轮尚无更晚的最终文本结论时，返回其中最后一个处于待回答状态的提问块。 */
+/** 跳过尾部无内容空轮次，在最新有效轮次尚无更晚最终文本结论时返回其待回答提问块。 */
 export function findActivePendingAgyAsk(turns: AgyTurn[]): AgyAskBlock | null {
   if (turns.length === 0) return null;
-  const last = turns[turns.length - 1];
-  if (!last) return null;
-  const asks = last.asks ?? [];
+  let candidate: AgyTurn | null = null;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    if (!turn) continue;
+    const hasPrompt = !!turn.prompt?.trim() || (turn.images?.length ?? 0) > 0;
+    const hasAsks = (turn.asks?.length ?? 0) > 0;
+    const hasResponses = (turn.responses?.length ?? 0) > 0 || !!turn.response;
+    const hasTasks = (turn.backgroundTasks?.length ?? 0) > 0;
+    if (hasPrompt || hasAsks || hasResponses || hasTasks) {
+      candidate = turn;
+      break;
+    }
+  }
+  if (!candidate) return null;
+  const asks = candidate.asks ?? [];
   let pending: AgyAskBlock | null = null;
   for (let i = asks.length - 1; i >= 0; i--) {
     if (asks[i]?.status === "pending") {
@@ -236,11 +248,11 @@ export function findActivePendingAgyAsk(turns: AgyTurn[]): AgyAskBlock | null {
     }
   }
   if (!pending) return null;
-  const responses = last.responses ?? [];
+  const responses = candidate.responses ?? [];
   if (responses.length > 0) {
     return responses.some((r) => r.stepIndex > pending!.stepIndex) ? null : pending;
   }
-  return last.response ? null : pending;
+  return candidate.response ? null : pending;
 }
 
 /** 为全部问题生成逐题按 Esc 跳过的终端按键序列（间隔 > 50ms 以避开 BubbleTea ESC 序列合并）。 */
@@ -479,6 +491,11 @@ const AGY_SWARM_SUBCOMMANDS = new Set([
 const AGY_UI_SLASH_COMMANDS = new Set([
   "/model",
   "/models",
+  "/agents",
+  "/artifact",
+  "/diff",
+  "/config",
+  "/changelog",
   "/clear",
   "/tasks",
   "/help",
@@ -522,6 +539,7 @@ export interface DerivedAgySwarmDisplay {
   goalLine: string | null;
   postCount: number;
   activeWorkers: number;
+  waitingWorkers: number;
   totalWorkers: number;
   workers: AgySwarmMember[];
   auxMembers: AgySwarmMember[];
@@ -543,8 +561,10 @@ export function deriveAgySwarmDisplay(
   for (const member of swarm.members ?? []) {
     if (member.role === "coordinator") continue;
     let state = member.state;
-    if (forceSettled && state === "working") {
-      state = options.terminalReady ? "waiting" : "stopped";
+    if (!options.terminalReady && (state === "working" || state === "waiting")) {
+      state = "stopped";
+    } else if (forceSettled && state === "working") {
+      state = "waiting";
     }
     const normalized: AgySwarmMember = { ...member, state };
     if (member.isAux) auxMembers.push(normalized);
@@ -556,6 +576,7 @@ export function deriveAgySwarmDisplay(
       ? Math.floor(options.liveSubagentCount)
       : 0;
   const activeWorkers = forceSettled ? 0 : Math.max(activeFromMembers, liveCount);
+  const waitingWorkers = workers.filter((m) => m.state === "waiting").length;
   const totalWorkers = workers.filter((m) => m.state !== "killed").length;
   const title = (swarm.title || swarm.goalTitle || "蜂群协作").trim();
   const goalLine = (swarm.goalLine || (swarm.title && swarm.goalTitle && swarm.goalTitle !== swarm.title ? swarm.goalTitle : null)) ?? null;
@@ -564,6 +585,7 @@ export function deriveAgySwarmDisplay(
     goalLine,
     postCount: Math.max(0, Math.floor(swarm.postCount || 0)),
     activeWorkers,
+    waitingWorkers,
     totalWorkers,
     workers,
     auxMembers,

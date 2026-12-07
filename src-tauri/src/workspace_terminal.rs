@@ -871,8 +871,18 @@ pub fn maybe_run_agy_state_sink() -> bool {
     true
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgyRawAgentState {
+    Idle,
+    Working,
+    ToolUse,
+    Reviewing,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct AgyStateSnapshot {
+    raw_state: Option<AgyRawAgentState>,
     phase: Option<AgyAgentPhase>,
     conversation_id: Option<String>,
     title: Option<String>,
@@ -880,9 +890,113 @@ struct AgyStateSnapshot {
     task_count: u64,
     pending_input_count: u64,
     subagent_count: u64,
+    artifact_count: u64,
     coordinator_busy: bool,
     has_swarm_subagent: bool,
     model_label: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AgyWatcherContext {
+    active_ask_from_log: bool,
+    has_pending_ask_in_turns: bool,
+    has_inflight_tool_call: bool,
+    turn_cancelled: bool,
+    resumed_inactive: bool,
+}
+
+fn resolve_agy_idle_equivalent_phase(
+    task_count: u64,
+    subagent_count: u64,
+    pending_input_count: u64,
+) -> (AgyAgentPhase, bool) {
+    if task_count > 0 || subagent_count > 0 {
+        (AgyAgentPhase::ToolUse, false)
+    } else if pending_input_count > 0 {
+        (AgyAgentPhase::Working, true)
+    } else {
+        (AgyAgentPhase::Idle, false)
+    }
+}
+
+/// 结合日志与 transcript 上下文解析实时状态快照的有效阶段与协调者忙碌标志：
+/// Antigravity CLI >= 1.5.20 在回合结束/取消/冷恢复时若会话存在未审阅产物（`artifact_count > 0`），
+/// 会持续汇报 `agent_state: "reviewing"`（对应终端 `N artifact · /artifact to review` 提示，实际已回到 `>` 空闲输入态）。
+/// 仅在确实存在待回答 `ask_question` 或回合进行中未完成的工具审批时，才将其提升为阻塞态 `Reviewing`。
+fn resolve_agy_effective_state(
+    snap: &AgyStateSnapshot,
+    ctx: AgyWatcherContext,
+) -> Option<(AgyAgentPhase, bool)> {
+    match snap.raw_state {
+        Some(AgyRawAgentState::Working) => Some((AgyAgentPhase::Working, true)),
+        Some(AgyRawAgentState::ToolUse) => Some((AgyAgentPhase::ToolUse, true)),
+        Some(AgyRawAgentState::Error) => Some((AgyAgentPhase::Error, false)),
+        Some(AgyRawAgentState::Idle) => Some(resolve_agy_idle_equivalent_phase(
+            snap.task_count,
+            snap.subagent_count,
+            snap.pending_input_count,
+        )),
+        Some(AgyRawAgentState::Reviewing) => {
+            let has_pending_ask = ctx.active_ask_from_log
+                || (!ctx.resumed_inactive && !ctx.turn_cancelled && ctx.has_pending_ask_in_turns);
+            if has_pending_ask {
+                return Some((AgyAgentPhase::Reviewing, true));
+            }
+            if snap.artifact_count > 0 {
+                if !ctx.resumed_inactive && !ctx.turn_cancelled && ctx.has_inflight_tool_call {
+                    Some((AgyAgentPhase::Reviewing, true))
+                } else {
+                    Some(resolve_agy_idle_equivalent_phase(
+                        snap.task_count,
+                        snap.subagent_count,
+                        snap.pending_input_count,
+                    ))
+                }
+            } else if ctx.resumed_inactive || ctx.turn_cancelled {
+                Some(resolve_agy_idle_equivalent_phase(
+                    snap.task_count,
+                    snap.subagent_count,
+                    snap.pending_input_count,
+                ))
+            } else {
+                Some((AgyAgentPhase::Reviewing, true))
+            }
+        }
+        None => snap.phase.map(|p| (p, snap.coordinator_busy)),
+    }
+}
+
+fn observe_agy_log_context(text: &str, ctx: &mut AgyWatcherContext) {
+    for line in text.lines() {
+        if line.contains("GetConversationDetail: found conversation ")
+            && line.contains("(active=false)")
+        {
+            ctx.resumed_inactive = true;
+            ctx.active_ask_from_log = false;
+        }
+        if line.contains("Forwarding user message to conversation ")
+            || line.contains("Forwarding mid-turn user message immediately to conversation ")
+        {
+            ctx.resumed_inactive = false;
+            ctx.turn_cancelled = false;
+            ctx.active_ask_from_log = false;
+        }
+        if line.contains("Surfacing ask_question at step ") {
+            ctx.resumed_inactive = false;
+            ctx.turn_cancelled = false;
+            ctx.active_ask_from_log = true;
+        }
+        if line.contains("AskQuestion response for conversation ") {
+            ctx.active_ask_from_log = false;
+            ctx.turn_cancelled = false;
+        }
+        if line.contains("AskQuestion cancelled by user")
+            || line.contains("Cancelling in-progress response for conversation ")
+        {
+            ctx.active_ask_from_log = false;
+            ctx.turn_cancelled = true;
+        }
+    }
 }
 
 fn is_agy_subagent_active_status(status: &str) -> bool {
@@ -908,11 +1022,21 @@ fn is_agy_swarm_aux_name(name: &str) -> bool {
 }
 
 fn is_agy_swarm_aux_role(role: &str) -> bool {
-    let lower = role.to_ascii_lowercase();
-    lower.contains("swarm_monitor")
+    let lower = role.trim().to_ascii_lowercase();
+    if lower.contains("swarm_monitor")
         || lower.contains("stall monitor")
         || lower.contains("swarm_narrator")
         || lower.contains("swarm's narrator")
+    {
+        return true;
+    }
+    if let Some(inner) = lower
+        .strip_prefix("swarm worker (")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return is_agy_swarm_aux_name(inner);
+    }
+    false
 }
 
 fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
@@ -922,6 +1046,7 @@ fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
     }
     let task_count = val["task_count"].as_u64().unwrap_or(0);
     let pending_input_count = val["pending_input_count"].as_u64().unwrap_or(0);
+    let artifact_count = val["artifact_count"].as_u64().unwrap_or(0);
     let mut subagent_count = 0u64;
     let mut has_swarm_subagent = false;
     if let Some(subagents) = val["subagents"].as_array() {
@@ -930,7 +1055,11 @@ fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
             let role = item["role"].as_str().unwrap_or("");
             let status = item["status"].as_str().unwrap_or("");
             let is_aux = is_agy_swarm_aux_name(name) || is_agy_swarm_aux_role(role);
-            if is_aux || name.eq_ignore_ascii_case("worker") {
+            let is_swarm_worker_role = role
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("swarm worker (");
+            if is_aux || name.eq_ignore_ascii_case("worker") || is_swarm_worker_role {
                 has_swarm_subagent = true;
             }
             if !is_aux && is_agy_subagent_active_status(status) {
@@ -938,28 +1067,43 @@ fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
             }
         }
     }
-    let raw_state = val["agent_state"]
+    let raw_state = match val["agent_state"]
         .as_str()
-        .map(|s| s.trim().to_ascii_lowercase());
-    let coordinator_busy = matches!(
-        raw_state.as_deref(),
-        Some("working" | "tool_use" | "reviewing")
-    );
-    let phase = match raw_state.as_deref() {
-        Some("working") => Some(AgyAgentPhase::Working),
-        Some("tool_use") => Some(AgyAgentPhase::ToolUse),
-        Some("reviewing") => Some(AgyAgentPhase::Reviewing),
-        Some("idle") => {
-            if task_count > 0 || subagent_count > 0 {
-                Some(AgyAgentPhase::ToolUse)
-            } else if pending_input_count > 0 {
-                Some(AgyAgentPhase::Working)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("working") => Some(AgyRawAgentState::Working),
+        Some("tool_use") => Some(AgyRawAgentState::ToolUse),
+        Some("reviewing") => Some(AgyRawAgentState::Reviewing),
+        Some("idle") => Some(AgyRawAgentState::Idle),
+        Some("error") => Some(AgyRawAgentState::Error),
+        _ => None,
+    };
+    let (phase, coordinator_busy) = match raw_state {
+        Some(AgyRawAgentState::Working) => (Some(AgyAgentPhase::Working), true),
+        Some(AgyRawAgentState::ToolUse) => (Some(AgyAgentPhase::ToolUse), true),
+        Some(AgyRawAgentState::Reviewing) => {
+            if artifact_count == 0 {
+                (Some(AgyAgentPhase::Reviewing), true)
             } else {
-                Some(AgyAgentPhase::Idle)
+                let (p, busy) = resolve_agy_idle_equivalent_phase(
+                    task_count,
+                    subagent_count,
+                    pending_input_count,
+                );
+                (Some(p), busy)
             }
         }
-        Some("error") => Some(AgyAgentPhase::Error),
-        _ => None,
+        Some(AgyRawAgentState::Idle) => {
+            let (p, busy) = resolve_agy_idle_equivalent_phase(
+                task_count,
+                subagent_count,
+                pending_input_count,
+            );
+            (Some(p), busy)
+        }
+        Some(AgyRawAgentState::Error) => (Some(AgyAgentPhase::Error), false),
+        None => (None, false),
     };
     let conversation_id = val["conversation_id"]
         .as_str()
@@ -979,6 +1123,7 @@ fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     Some(AgyStateSnapshot {
+        raw_state,
         phase,
         conversation_id,
         title,
@@ -986,6 +1131,7 @@ fn parse_agy_state_snapshot(text: &str) -> Option<AgyStateSnapshot> {
         task_count,
         pending_input_count,
         subagent_count,
+        artifact_count,
         coordinator_busy,
         has_swarm_subagent,
         model_label,
@@ -1034,7 +1180,9 @@ fn extract_agy_log_phase_signal(text: &str, seen_any_phase: bool) -> Option<AgyA
             seen = true;
             next_phase = Some(AgyAgentPhase::Working);
         }
-        if line.contains("AskQuestion cancelled by user") {
+        if line.contains("AskQuestion cancelled by user")
+            || line.contains("Cancelling in-progress response for conversation ")
+        {
             seen = true;
             next_phase = Some(AgyAgentPhase::Idle);
         }
@@ -1550,6 +1698,11 @@ fn is_agy_slash_ui_command(display: &str) -> bool {
         cmd.to_ascii_lowercase().as_str(),
         "/model"
             | "/models"
+            | "/agents"
+            | "/artifact"
+            | "/diff"
+            | "/config"
+            | "/changelog"
             | "/clear"
             | "/tasks"
             | "/help"
@@ -1727,11 +1880,24 @@ fn is_ask_question_tool_name(name: &str) -> bool {
             .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("ask_question"))
 }
 
+fn is_swarm_wait_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("swarm_wait")
+        || trimmed
+            .rsplit_once(':')
+            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("swarm_wait"))
+}
+
 fn parse_ask_question_tool_call(tc: &serde_json::Value) -> Option<Vec<AgyAskQuestion>> {
     let parsed_args;
-    let args = if tc["args"].is_object() {
+    let raw_args = if !tc["args"].is_null() {
         &tc["args"]
-    } else if let Some(raw) = tc["args"].as_str() {
+    } else {
+        &tc["arguments"]
+    };
+    let args = if raw_args.is_object() {
+        raw_args
+    } else if let Some(raw) = raw_args.as_str() {
         parsed_args = serde_json::from_str::<serde_json::Value>(raw).ok()?;
         &parsed_args
     } else {
@@ -2148,15 +2314,38 @@ fn reconcile_agy_turns_with_live_task_count(turns: &mut [AgyTurn], live_task_cou
     }
 }
 
+#[cfg(test)]
 fn read_agy_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
     read_agy_transcript_turns_inner(transcript_path, true)
 }
 
 fn read_agy_transcript_turns_inner(transcript_path: &Path, include_aux: bool) -> Vec<AgyTurn> {
+    read_agy_transcript_turns_with_signals(transcript_path, include_aux).0
+}
+
+fn is_agy_terminal_step_status(status: &str) -> bool {
+    matches!(
+        status,
+        "DONE"
+            | "ERROR"
+            | "CANCELED"
+            | "CANCELLED"
+            | "CORTEX_STEP_STATUS_DONE"
+            | "CORTEX_STEP_STATUS_ERROR"
+            | "CORTEX_STEP_STATUS_CANCELED"
+            | "CORTEX_STEP_STATUS_CANCELLED"
+    )
+}
+
+fn read_agy_transcript_turns_with_signals(
+    transcript_path: &Path,
+    include_aux: bool,
+) -> (Vec<AgyTurn>, bool) {
     let Ok(file) = std::fs::File::open(transcript_path) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut turns: Vec<AgyTurn> = Vec::new();
+    let mut pending_tool_calls: usize = 0;
     for (line_idx, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
         if !include_aux
             && !line.contains("\"USER_INPUT\"")
@@ -2170,6 +2359,7 @@ fn read_agy_transcript_turns_inner(transcript_path: &Path, include_aux: bool) ->
         let step_type = val["type"].as_str().unwrap_or("");
         let source = val["source"].as_str().unwrap_or("");
         if step_type == "USER_INPUT" && source == "USER_EXPLICIT" {
+            pending_tool_calls = 0;
             let raw = val["content"].as_str().unwrap_or("");
             let (prompt, images) = parse_agy_user_input_content(raw);
             if prompt.trim().is_empty() && images.is_empty() {
@@ -2196,6 +2386,10 @@ fn read_agy_transcript_turns_inner(transcript_path: &Path, include_aux: bool) ->
                 asks: Vec::new(),
                 background_tasks: Vec::new(),
             });
+            continue;
+        }
+        if step_type == "ERROR_MESSAGE" {
+            pending_tool_calls = 0;
             continue;
         }
         if step_type == "SYSTEM_MESSAGE" {
@@ -2225,6 +2419,18 @@ fn read_agy_transcript_turns_inner(transcript_path: &Path, include_aux: bool) ->
             let tool_calls = val["tool_calls"].as_array();
             let has_tool_calls = tool_calls.is_some_and(|arr| !arr.is_empty());
             if include_aux {
+                if let Some(calls) = tool_calls {
+                    pending_tool_calls = calls
+                        .iter()
+                        .filter(|tc| {
+                            !tc["name"].as_str().is_some_and(|name| {
+                                is_ask_question_tool_name(name) || is_swarm_wait_tool_name(name)
+                            })
+                        })
+                        .count();
+                } else {
+                    pending_tool_calls = 0;
+                }
                 if let (Some(calls), Some(last)) = (tool_calls, turns.last_mut()) {
                     let ask_calls: Vec<(usize, Vec<AgyAskQuestion>)> = calls
                         .iter()
@@ -2349,7 +2555,12 @@ fn read_agy_transcript_turns_inner(transcript_path: &Path, include_aux: bool) ->
             let cleaned = strip_agy_step_metadata_header(raw_content);
             let ts = parse_rfc3339_ms(val["created_at"].as_str());
             let created_at = (ts > 0).then_some(ts);
-            if let Some(bg_task) = parse_agy_background_task_start(&cleaned, &status_str, created_at) {
+            let bg_task_start = parse_agy_background_task_start(&cleaned, &status_str, created_at);
+            let is_bg_task_start = bg_task_start.is_some();
+            if is_agy_terminal_step_status(&status_str) || is_bg_task_start {
+                pending_tool_calls = pending_tool_calls.saturating_sub(1);
+            }
+            if let Some(bg_task) = bg_task_start {
                 if let Some(last) = turns.last_mut() {
                     if let Some(existing) = last.background_tasks.iter_mut().find(|t| t.id == bg_task.id) {
                         if !bg_task.command.is_empty() {
@@ -2410,7 +2621,7 @@ fn read_agy_transcript_turns_inner(transcript_path: &Path, include_aux: bool) ->
             }
         }
     }
-    turns
+    (turns, pending_tool_calls > 0)
 }
 
 fn agy_transcript_path(cli_dir: &Path, conv_id: &str) -> PathBuf {
@@ -2452,6 +2663,11 @@ fn merge_agy_transcript_and_history(
             })
             .collect();
     }
+    // 若最后一轮仍存在待回答提问（ask_question 阻塞中），不再在其后追加仅出现在 history.jsonl 的尾部合成空轮次，
+    // 避免遮蔽待回答提问卡片及远程提问状态。
+    if turns_have_active_pending_ask(&turns) {
+        return turns;
+    }
     // history.jsonl 可能包含被取消、未送达或排队时时间戳早于 transcript 的条目，
     // 不能按数组下标长度对齐，只追加严格晚于 transcript 最新用户输入且未重复的尾部待同步输入。
     let last_prompt_ts = turns
@@ -2491,10 +2707,44 @@ fn merge_agy_transcript_and_history(
     turns
 }
 
-fn read_agy_turns(cli_dir: &Path, conv_id: &str) -> Vec<AgyTurn> {
-    let turns = read_agy_transcript_turns(&agy_transcript_path(cli_dir, conv_id));
+fn turns_have_active_pending_ask(turns: &[AgyTurn]) -> bool {
+    let Some(candidate) = turns.iter().rev().find(|t| {
+        !t.prompt.trim().is_empty()
+            || !t.images.is_empty()
+            || !t.asks.is_empty()
+            || !t.responses.is_empty()
+            || t.response.is_some()
+            || !t.background_tasks.is_empty()
+    }) else {
+        return false;
+    };
+    let Some(pending) = candidate
+        .asks
+        .iter()
+        .rev()
+        .find(|a| a.status == AgyAskStatus::Pending)
+    else {
+        return false;
+    };
+    if !candidate.responses.is_empty() {
+        !candidate
+            .responses
+            .iter()
+            .any(|r| r.step_index > pending.step_index)
+    } else {
+        candidate.response.is_none()
+    }
+}
+
+fn read_agy_turns_with_signals(cli_dir: &Path, conv_id: &str) -> (Vec<AgyTurn>, bool) {
+    let (turns, inflight_tool_call) =
+        read_agy_transcript_turns_with_signals(&agy_transcript_path(cli_dir, conv_id), true);
     let history = read_agy_user_prompts(&cli_dir.join("history.jsonl"), conv_id);
-    merge_agy_transcript_and_history(turns, history)
+    (merge_agy_transcript_and_history(turns, history), inflight_tool_call)
+}
+
+fn read_agy_turns(cli_dir: &Path, conv_id: &str) -> Vec<AgyTurn> {
+    read_agy_turns_with_signals(cli_dir, conv_id).0
 }
 
 fn agy_swarm_dir(cli_dir: &Path, conv_id: &str) -> PathBuf {
@@ -2645,7 +2895,7 @@ fn read_agy_swarm_state(
                     } else {
                         "waiting".to_string()
                     };
-                    if !live_session && state == "working" {
+                    if !live_session && matches!(state.as_str(), "working" | "waiting") {
                         state = "stopped".to_string();
                     } else if live_session
                         && role != "coordinator"
@@ -3895,6 +4145,8 @@ fn spawn_agy_session_watcher(
         let mut prompt_title_applied = false;
         let mut summary_title_applied = false;
         let mut last_state_stamp: Option<(Option<std::time::SystemTime>, u64)> = None;
+        let mut last_state_snap: Option<AgyStateSnapshot> = None;
+        let mut watcher_ctx = AgyWatcherContext::default();
         let mut last_task_count: Option<u64> = None;
         let mut last_subagent_count: Option<u64> = None;
         let mut last_has_swarm = false;
@@ -3948,9 +4200,11 @@ fn spawn_agy_session_watcher(
                                         .into_owned();
                                     carry.drain(..complete_end);
                                     model_gate.observe_log(&text);
+                                    observe_agy_log_context(&text, &mut watcher_ctx);
                                     if let Some(raw_phase) =
                                         extract_agy_log_phase_signal(&text, seen_any_phase)
                                     {
+                                        last_state_snap = None;
                                         let coordinator_busy = raw_phase.is_running();
                                         let adjusted_phase = if raw_phase == AgyAgentPhase::Idle
                                             && (last_task_count.unwrap_or(0) > 0
@@ -3991,6 +4245,8 @@ fn spawn_agy_session_watcher(
                                                 last_prompts = None;
                                                 last_turns = None;
                                                 last_swarm = None;
+                                                watcher_ctx.has_pending_ask_in_turns = false;
+                                                watcher_ctx.has_inflight_tool_call = false;
                                                 apply_agy_thread_update(
                                                     &app,
                                                     &thread_id,
@@ -4010,6 +4266,13 @@ fn spawn_agy_session_watcher(
 
             if let Some(snap) = state_path.as_deref().and_then(|sp| read_fresh_agy_state(sp, &mut last_state_stamp, closing)) {
                 had_activity = true;
+                if matches!(
+                    snap.raw_state,
+                    Some(AgyRawAgentState::Idle | AgyRawAgentState::Error)
+                ) {
+                    watcher_ctx.active_ask_from_log = false;
+                }
+                last_state_snap = Some(snap.clone());
                 if last_task_count != Some(snap.task_count) {
                     last_task_count = Some(snap.task_count);
                     task_count_changed = true;
@@ -4021,25 +4284,29 @@ fn spawn_agy_session_watcher(
                 if snap.has_swarm_subagent {
                     last_has_swarm = true;
                 }
-                if let Some(effective) = snap.phase.and_then(|phase| model_gate.filter_phase(phase, now)) {
-                    seen_any_phase = true;
-                    current_phase = Some(effective);
-                    if effective.is_running() || snap.task_count > 0 || snap.subagent_count > 0 {
-                        session.touch_activity();
+                if let Some((resolved_phase, coordinator_busy)) =
+                    resolve_agy_effective_state(&snap, watcher_ctx)
+                {
+                    if let Some(effective) = model_gate.filter_phase(resolved_phase, now) {
+                        seen_any_phase = true;
+                        current_phase = Some(effective);
+                        if effective.is_running() || snap.task_count > 0 || snap.subagent_count > 0 {
+                            session.touch_activity();
+                        }
+                        manager.apply_agy_state(
+                            &app,
+                            &session_id,
+                            &thread_id,
+                            effective,
+                            AgyLiveStateUpdate {
+                                task_count: Some(snap.task_count),
+                                subagent_count: Some(snap.subagent_count),
+                                coordinator_busy: Some(coordinator_busy),
+                                has_swarm: last_has_swarm.then_some(true),
+                                model_label: snap.model_label.clone(),
+                            },
+                        );
                     }
-                    manager.apply_agy_state(
-                        &app,
-                        &session_id,
-                        &thread_id,
-                        effective,
-                        AgyLiveStateUpdate {
-                            task_count: Some(snap.task_count),
-                            subagent_count: Some(snap.subagent_count),
-                            coordinator_busy: Some(snap.coordinator_busy),
-                            has_swarm: last_has_swarm.then_some(true),
-                            model_label: snap.model_label.clone(),
-                        },
-                    );
                 }
                 if let Some(quota_obj) = snap.quota.as_ref() {
                     if let Some(quota_snap) = crate::antigravity::core::quota::parse_antigravity_state_quota(
@@ -4061,6 +4328,8 @@ fn spawn_agy_session_watcher(
                             last_prompts = None;
                             last_turns = None;
                             last_swarm = None;
+                            watcher_ctx.has_pending_ask_in_turns = false;
+                            watcher_ctx.has_inflight_tool_call = false;
                             apply_agy_thread_update(&app, &thread_id, Some(cid), None, false);
                         }
                     }
@@ -4087,7 +4356,7 @@ fn spawn_agy_session_watcher(
                         subagent_count: Some(last_subagent_count.unwrap_or(0)),
                         coordinator_busy: Some(false),
                         has_swarm: last_has_swarm.then_some(true),
-                        model_label: None,
+                        model_label: last_state_snap.as_ref().and_then(|s| s.model_label.clone()),
                     },
                 );
             }
@@ -4177,12 +4446,49 @@ fn spawn_agy_session_watcher(
                     last_transcript_stamp = transcript_stamp;
                     let dir_for_read = dir.to_path_buf();
                     let cid_owned = cid.to_string();
-                    let mut turns = tokio::task::spawn_blocking(move || {
-                        read_agy_turns(&dir_for_read, &cid_owned)
+                    let (mut turns, has_inflight_tool_call) = tokio::task::spawn_blocking(move || {
+                        read_agy_turns_with_signals(&dir_for_read, &cid_owned)
                     })
                     .await
                     .unwrap_or_default();
                     reconcile_agy_turns_with_live_task_count(&mut turns, last_task_count);
+                    let prev_ctx = watcher_ctx;
+                    watcher_ctx.has_inflight_tool_call = has_inflight_tool_call;
+                    watcher_ctx.has_pending_ask_in_turns = turns_have_active_pending_ask(&turns);
+                    if prev_ctx.has_pending_ask_in_turns && !watcher_ctx.has_pending_ask_in_turns {
+                        watcher_ctx.active_ask_from_log = false;
+                    }
+                    if !closing
+                        && (watcher_ctx.has_inflight_tool_call != prev_ctx.has_inflight_tool_call
+                            || watcher_ctx.has_pending_ask_in_turns != prev_ctx.has_pending_ask_in_turns
+                            || watcher_ctx.active_ask_from_log != prev_ctx.active_ask_from_log)
+                    {
+                        if let Some(ref snap) = last_state_snap {
+                            if snap.raw_state == Some(AgyRawAgentState::Reviewing) {
+                                if let Some((resolved_phase, coordinator_busy)) =
+                                    resolve_agy_effective_state(snap, watcher_ctx)
+                                {
+                                    if let Some(effective) = model_gate.filter_phase(resolved_phase, now) {
+                                        seen_any_phase = true;
+                                        current_phase = Some(effective);
+                                        manager.apply_agy_state(
+                                            &app,
+                                            &session_id,
+                                            &thread_id,
+                                            effective,
+                                            AgyLiveStateUpdate {
+                                                task_count: Some(snap.task_count),
+                                                subagent_count: Some(snap.subagent_count),
+                                                coordinator_busy: Some(coordinator_busy),
+                                                has_swarm: last_has_swarm.then_some(true),
+                                                model_label: snap.model_label.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if last_turns.as_ref() != Some(&turns) {
                         had_activity = true;
                         session.touch_activity();
@@ -8239,11 +8545,15 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             "waiting"
         );
 
-        // 非活跃会话（历史回看 / 进程退出）将残留 working 成员收敛为 stopped
+        // 非活跃会话（历史回看 / 进程退出）将残留 working 与 waiting 成员均收敛为 stopped
         let offline = read_agy_swarm_state(cli_dir, conv_id, false, None).unwrap();
         assert_eq!(offline.active_workers, 0);
         assert_eq!(
             offline.members.iter().find(|m| m.name == "ui-render").unwrap().state,
+            "stopped"
+        );
+        assert_eq!(
+            offline.members.iter().find(|m| m.name == "ux-flow").unwrap().state,
             "stopped"
         );
     }
@@ -8259,7 +8569,336 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         assert!(is_agy_slash_ui_command("/swarm dismiss"));
         assert!(is_agy_slash_ui_command("/model"));
         assert!(is_agy_slash_ui_command("/model gemini-4-neon-xhigh"));
+        assert!(is_agy_slash_ui_command("/agents"));
+        assert!(is_agy_slash_ui_command("/agents list"));
+        assert!(is_agy_slash_ui_command("/artifact"));
+        assert!(is_agy_slash_ui_command("/artifact open"));
+        assert!(is_agy_slash_ui_command("/diff --stat"));
+        assert!(is_agy_slash_ui_command("/config mode"));
+        assert!(is_agy_slash_ui_command("/changelog recent"));
         assert!(is_agy_slash_ui_command("/tasks"));
         assert!(is_agy_slash_ui_command("/clear"));
+    }
+
+    #[test]
+    fn parse_and_resolve_agy_reviewing_distinguishes_artifacts_from_blocking_prompts() {
+        // 1. Finished swarm with unreviewed artifact (AGY >= 1.5.20) settles to Idle, not Reviewing.
+        let artifact_done = parse_agy_state_snapshot(
+            r#"{
+                "agent_state": "reviewing",
+                "artifact_count": 1,
+                "subagents": [
+                    { "name": "worker", "role": "Swarm Worker (openviking-researcher)", "status": "completed" },
+                    { "name": "worker", "role": "Swarm Worker (monitor)", "status": "completed" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(artifact_done.raw_state, Some(AgyRawAgentState::Reviewing));
+        assert_eq!(artifact_done.artifact_count, 1);
+        assert_eq!(artifact_done.phase, Some(AgyAgentPhase::Idle));
+        assert!(!artifact_done.coordinator_busy);
+        assert_eq!(artifact_done.subagent_count, 0);
+        assert!(artifact_done.has_swarm_subagent);
+        assert_eq!(
+            resolve_agy_effective_state(&artifact_done, AgyWatcherContext::default()),
+            Some((AgyAgentPhase::Idle, false))
+        );
+
+        // 2. Artifact reviewing + active non-aux swarm worker -> parked ToolUse (coordinator_busy = false).
+        let artifact_with_worker = parse_agy_state_snapshot(
+            r#"{
+                "agent_state": "reviewing",
+                "artifact_count": 1,
+                "subagents": [
+                    { "name": "worker", "role": "Swarm Worker (monitor)", "status": "running" },
+                    { "name": "worker", "role": "Swarm Worker (narrator-1)", "status": "running" },
+                    { "name": "worker", "role": "Swarm Worker (integration-architect)", "status": "running" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(artifact_with_worker.subagent_count, 1);
+        assert_eq!(artifact_with_worker.phase, Some(AgyAgentPhase::ToolUse));
+        assert!(!artifact_with_worker.coordinator_busy);
+        assert_eq!(
+            resolve_agy_effective_state(&artifact_with_worker, AgyWatcherContext::default()),
+            Some((AgyAgentPhase::ToolUse, false))
+        );
+
+        // 3. Resumed aux-only monitor/narrator running must stay Idle (excluded from subagent_count).
+        let resumed_monitor_only = parse_agy_state_snapshot(
+            r#"{
+                "agent_state": "reviewing",
+                "artifact_count": 1,
+                "subagents": [
+                    { "name": "worker", "role": "Swarm Worker (monitor)", "status": "running" },
+                    { "name": "worker", "role": "Swarm Worker (narrator)", "status": "running" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(resumed_monitor_only.subagent_count, 0);
+        assert_eq!(resumed_monitor_only.phase, Some(AgyAgentPhase::Idle));
+        assert!(!resumed_monitor_only.coordinator_busy);
+
+        // 4. Genuine reviewing without artifacts stays Reviewing.
+        let no_artifact_reviewing =
+            parse_agy_state_snapshot(r#"{"agent_state":"reviewing"}"#).unwrap();
+        assert_eq!(no_artifact_reviewing.phase, Some(AgyAgentPhase::Reviewing));
+        assert!(no_artifact_reviewing.coordinator_busy);
+        assert_eq!(
+            resolve_agy_effective_state(&no_artifact_reviewing, AgyWatcherContext::default()),
+            Some((AgyAgentPhase::Reviewing, true))
+        );
+
+        // 5. Reviewing with artifacts + active ask_question (log or transcript) promotes to Reviewing,
+        //    then settles to Idle once ask completes/cancels.
+        let mut ctx = AgyWatcherContext::default();
+        observe_agy_log_context("Surfacing ask_question at step 136\n", &mut ctx);
+        assert!(ctx.active_ask_from_log);
+        assert_eq!(
+            resolve_agy_effective_state(&artifact_done, ctx),
+            Some((AgyAgentPhase::Reviewing, true))
+        );
+        observe_agy_log_context("AskQuestion response for conversation abc step 136\n", &mut ctx);
+        assert!(!ctx.active_ask_from_log);
+        assert_eq!(
+            resolve_agy_effective_state(&artifact_done, ctx),
+            Some((AgyAgentPhase::Idle, false))
+        );
+        ctx.has_pending_ask_in_turns = true;
+        assert_eq!(
+            resolve_agy_effective_state(&artifact_done, ctx),
+            Some((AgyAgentPhase::Reviewing, true))
+        );
+        ctx.has_pending_ask_in_turns = false;
+
+        // 6. Reviewing with artifacts + mid-turn unfinished tool call (permission prompt) promotes to Reviewing,
+        //    and settles to Idle once tool completes or turn is cancelled or cold-resumed inactive.
+        ctx.has_inflight_tool_call = true;
+        assert_eq!(
+            resolve_agy_effective_state(&artifact_done, ctx),
+            Some((AgyAgentPhase::Reviewing, true))
+        );
+        observe_agy_log_context(
+            "Cancelling in-progress response for conversation 48265fac\n",
+            &mut ctx,
+        );
+        assert!(ctx.turn_cancelled);
+        assert_eq!(
+            resolve_agy_effective_state(&artifact_done, ctx),
+            Some((AgyAgentPhase::Idle, false))
+        );
+
+        // 7. Cold resume with active=false keeps artifact reviewing as Idle (even if transcript still has stale pending ask or tool call).
+        let mut resumed_ctx = AgyWatcherContext {
+            has_inflight_tool_call: true,
+            has_pending_ask_in_turns: true,
+            ..Default::default()
+        };
+        observe_agy_log_context(
+            "I1207 09:29:54.985 server.go:3631] GetConversationDetail: found conversation e066911d (active=false)\n",
+            &mut resumed_ctx,
+        );
+        assert!(resumed_ctx.resumed_inactive);
+        let (phase, busy) = resolve_agy_effective_state(&artifact_done, resumed_ctx).unwrap();
+        assert_eq!((phase, busy), (AgyAgentPhase::Idle, false));
+        // Esc-cancelled turn also ignores stale transcript pending ask until a fresh ask is surfaced.
+        let cancelled_with_stale_ask = AgyWatcherContext {
+            turn_cancelled: true,
+            has_pending_ask_in_turns: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_agy_effective_state(&artifact_done, cancelled_with_stale_ask),
+            Some((AgyAgentPhase::Idle, false))
+        );
+        let t0 = std::time::Instant::now();
+        let mut gate = AgyStartupModelGate::new(true, t0);
+        assert_eq!(gate.filter_phase(phase, t0), None);
+        gate.observe_log("Propagating selected model override to backend: label=\"Gemini 4 Neon (XHigh)\"\n");
+        assert!(gate.release_deferred_idle(t0 + std::time::Duration::from_secs(1)));
+
+        // 8. Cancelling in-progress response signals Idle from log parser.
+        assert_eq!(
+            extract_agy_log_phase_signal(
+                "I1203 19:51:55.748 conversation_manager.go:2194] Cancelling in-progress response for conversation 48265fac\n",
+                true
+            ),
+            Some(AgyAgentPhase::Idle)
+        );
+    }
+
+    #[test]
+    fn ask_question_arguments_fallback_history_guard_and_inflight_tool_signals() {
+        // parse_ask_question_tool_call accepts `arguments` (object and JSON string) as fallback for `args`.
+        let tc_obj = serde_json::json!({
+            "name": "ask_question",
+            "arguments": {
+                "questions": [{ "question": "Pick one?", "options": ["A", "B"] }]
+            }
+        });
+        let q_obj = parse_ask_question_tool_call(&tc_obj).expect("arguments object");
+        assert_eq!(q_obj.len(), 1);
+        assert_eq!(q_obj[0].question, "Pick one?");
+        assert_eq!(q_obj[0].options, vec!["A", "B"]);
+
+        let tc_str = serde_json::json!({
+            "name": "default_api:ask_question",
+            "arguments": "{\"questions\":[{\"question\":\"Multi?\",\"options\":[\"X\"],\"isMultiSelect\":true}]}"
+        });
+        let q_str = parse_ask_question_tool_call(&tc_str).expect("arguments JSON string");
+        assert_eq!(q_str.len(), 1);
+        assert!(q_str[0].is_multi_select);
+
+        // Transcript inflight tool tracking & pending ask history guard.
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcript.jsonl");
+        let lines = [
+            serde_json::json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-07T01:00:00Z",
+                "content": "<USER_REQUEST>帮我决定方案</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-07T01:00:02Z",
+                "content": "",
+                "tool_calls": [{
+                    "name": "ask_question",
+                    "arguments": {
+                        "questions": [{ "question": "选哪个？", "options": ["方案1", "方案2"] }]
+                    }
+                }]
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        let (turns, inflight) = read_agy_transcript_turns_with_signals(&transcript, true);
+        assert!(!inflight, "ask_question is tracked via pending ask, not non-ask tool calls");
+        assert!(turns_have_active_pending_ask(&turns));
+
+        // merge_agy_transcript_and_history must not append trailing synthetic history turns after an active pending ask.
+        let history = vec![
+            AgyUserPrompt { index: 1, text: "帮我决定方案".into(), timestamp: 1_796_605_200_000 },
+            AgyUserPrompt { index: 2, text: "尾部排队输入".into(), timestamp: 1_796_605_210_000 },
+        ];
+        let merged = merge_agy_transcript_and_history(turns.clone(), history.clone());
+        assert_eq!(merged.len(), 1);
+        assert!(turns_have_active_pending_ask(&merged));
+
+        // If the turn already has a later response superseding a stale Pending ask, newer history user turns MUST still merge.
+        let mut superseded = turns;
+        superseded[0].responses.push(AgyTurnResponse {
+            step_index: 5,
+            text: "已继续完成".into(),
+            timestamp: Some(1_796_605_205_000),
+            model: None,
+        });
+        superseded[0].response = Some("已继续完成".into());
+        assert!(!turns_have_active_pending_ask(&superseded));
+        let merged_after_resp = merge_agy_transcript_and_history(superseded, history);
+        assert_eq!(merged_after_resp.len(), 2);
+        assert_eq!(merged_after_resp[1].prompt, "尾部排队输入");
+
+        // Coordinator parked on swarm_wait (or default_api:swarm_wait) with artifact_count >= 1
+        // must NOT mark inflight_tool_call = true, so state resolves to parked ToolUse rather than Reviewing.
+        let swarm_parked_lines = [
+            lines[0].clone(),
+            serde_json::json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "",
+                "tool_calls": [
+                    { "name": "post_message", "args": { "text": "@worker go" } },
+                    { "name": "default_api:swarm_wait", "args": { "since": 1 } }
+                ]
+            }),
+            serde_json::json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "{\"status\":\"posted\",\"seq\":2}"
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            swarm_parked_lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+        let (_, inflight_swarm_parked) = read_agy_transcript_turns_with_signals(&transcript, true);
+        assert!(!inflight_swarm_parked, "swarm_wait must not count as an inflight permission-blocked tool");
+        let artifact_parked_snap = parse_agy_state_snapshot(
+            r#"{
+                "agent_state": "reviewing",
+                "artifact_count": 1,
+                "subagents": [
+                    { "name": "worker", "role": "Swarm Worker (researcher)", "status": "running" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_agy_effective_state(
+                &artifact_parked_snap,
+                AgyWatcherContext {
+                    has_inflight_tool_call: inflight_swarm_parked,
+                    ..Default::default()
+                }
+            ),
+            Some((AgyAgentPhase::ToolUse, false))
+        );
+
+        // Non-ask tool call marks inflight until its GENERIC step finishes.
+        let tool_waiting = [
+            lines[0].clone(),
+            serde_json::json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "",
+                "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "rm -rf foo" } }]
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            tool_waiting.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+        let (_, inflight_wait) = read_agy_transcript_turns_with_signals(&transcript, true);
+        assert!(inflight_wait);
+
+        let tool_done = [
+            tool_waiting[0].clone(),
+            tool_waiting[1].clone(),
+            serde_json::json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Created file ok"
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            tool_done.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+        let (_, inflight_done) = read_agy_transcript_turns_with_signals(&transcript, true);
+        assert!(!inflight_done);
     }
 }

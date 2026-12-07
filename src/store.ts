@@ -3400,11 +3400,12 @@ export async function initStore() {
       },
     ),
 
-    listen<{ threadId: string; cwd: string; payload: string }>(
+    listen<{ threadId: string; cwd?: string; payload: string }>(
       "remote-terminal:send",
       (e) => {
         const { threadId, cwd, payload } = e.payload;
-        void dispatchRemoteTerminalSend(threadId, cwd, payload, state.settings?.terminalFontSize).catch((error) => {
+        const resolvedCwd = cwd || state.threads.find((t) => t.id === threadId)?.cwd || "";
+        void dispatchRemoteTerminalSend(threadId, resolvedCwd, payload, state.settings?.terminalFontSize).catch((error) => {
           showToast(`远程终端发送失败：${String(error)}`);
           console.error("Remote terminal dispatch failed", error);
         });
@@ -3414,9 +3415,12 @@ export async function initStore() {
     listen<{ threadId: string }>(
       "remote-terminal:cancel",
       (e) => {
-        if (!dispatchRemoteTerminalCancel(e.payload.threadId)) {
-          showToast("CLI 终端未运行，无法中断");
-        }
+        void dispatchRemoteTerminalCancel(e.payload.threadId).then((ok) => {
+          if (!ok) showToast("CLI 终端未运行，无法中断");
+        }).catch((error) => {
+          showToast(`远程停止 CLI 失败：${String(error)}`);
+          console.error("Remote terminal cancel failed", error);
+        });
       },
     ),
 

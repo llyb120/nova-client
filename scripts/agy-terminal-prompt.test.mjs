@@ -534,6 +534,13 @@ test("isAgySlashUiCommand distinguishes pure CLI commands from task-bearing /swa
   assert.equal(isAgySlashUiCommand("/swarm status"), true);
   assert.equal(isAgySlashUiCommand("/model"), true);
   assert.equal(isAgySlashUiCommand("/model gemini-4-neon-xhigh"), true);
+  assert.equal(isAgySlashUiCommand("/agents"), true);
+  assert.equal(isAgySlashUiCommand("/agents list"), true);
+  assert.equal(isAgySlashUiCommand("/artifact"), true);
+  assert.equal(isAgySlashUiCommand("/artifact open"), true);
+  assert.equal(isAgySlashUiCommand("/diff --stat"), true);
+  assert.equal(isAgySlashUiCommand("/config mode"), true);
+  assert.equal(isAgySlashUiCommand("/changelog recent"), true);
   assert.equal(isAgySlashUiCommand("/tasks"), true);
 
   assert.deepEqual([...AGY_SWARM_BOARD_SHORTCUT_BYTES], [0x1b, 0x73]);
@@ -564,6 +571,7 @@ test("deriveAgySwarmDisplay separates workers from coordinator/aux and reconcile
   const live = deriveAgySwarmDisplay(swarm, { terminalReady: true, liveSubagentCount: 2 });
   assert.equal(live.title, "Vega 性能优化排查");
   assert.equal(live.activeWorkers, 2);
+  assert.equal(live.waitingWorkers, 1);
   assert.equal(live.totalWorkers, 3);
   assert.deepEqual(
     live.workers.map((w) => [w.name, w.state]),
@@ -578,16 +586,68 @@ test("deriveAgySwarmDisplay separates workers from coordinator/aux and reconcile
   // Live subagent count = 0 settles stale working workers to waiting.
   const settled = deriveAgySwarmDisplay(swarm, { terminalReady: true, liveSubagentCount: 0 });
   assert.equal(settled.activeWorkers, 0);
+  assert.equal(settled.waitingWorkers, 3);
   assert.deepEqual(
     settled.workers.map((w) => w.state),
     ["waiting", "waiting", "waiting"],
   );
 
-  // Offline terminal settles working workers to stopped.
+  // Offline terminal settles both working and waiting workers to stopped.
   const offline = deriveAgySwarmDisplay(swarm, { terminalReady: false, liveSubagentCount: null });
   assert.equal(offline.activeWorkers, 0);
+  assert.equal(offline.waitingWorkers, 0);
   assert.deepEqual(
     offline.workers.map((w) => w.state),
-    ["stopped", "stopped", "waiting"],
+    ["stopped", "stopped", "stopped"],
   );
+
+  // All-killed finished swarm reports totalWorkers = 0, waitingWorkers = 0, while retaining workers list.
+  const allKilled = deriveAgySwarmDisplay(
+    {
+      ...swarm,
+      activeWorkers: 0,
+      totalWorkers: 0,
+      members: [
+        { name: "ui-render", role: "worker", state: "killed", isAux: false },
+        { name: "ux-flow", role: "worker", state: "killed", isAux: false },
+        { name: "monitor", role: "worker", state: "waiting", isAux: true },
+        { name: "coordinator", role: "coordinator", state: "waiting", isAux: false },
+      ],
+    },
+    { terminalReady: true, liveSubagentCount: 0 },
+  );
+  assert.equal(allKilled.activeWorkers, 0);
+  assert.equal(allKilled.waitingWorkers, 0);
+  assert.equal(allKilled.totalWorkers, 0);
+  assert.equal(allKilled.workers.length, 2);
+});
+
+test("findActivePendingAgyAsk skips trailing empty turns while respecting newer user turns", () => {
+  const { findActivePendingAgyAsk } = loadModule(new Map());
+  const pendingAsk = {
+    id: "12",
+    stepIndex: 12,
+    questions: [{ question: "Choose?", options: ["A", "B"], isMultiSelect: false, answers: [], skipped: false }],
+    status: "pending",
+  };
+
+  // Trailing empty turn (blank prompt and no payload) does not hide an active pending ask on the prior turn.
+  const withTrailingEmpty = [
+    { index: 1, prompt: "decide", promptTimestamp: 100, response: null, responses: [], asks: [pendingAsk], backgroundTasks: [] },
+    { index: 2, prompt: "   ", promptTimestamp: 200, response: null, responses: [], asks: [], backgroundTasks: [] },
+  ];
+  assert.equal(findActivePendingAgyAsk(withTrailingEmpty)?.id, "12");
+
+  // A real newer user turn supersedes an older unresolved ask.
+  const withNewerUserTurn = [
+    { index: 1, prompt: "decide", promptTimestamp: 100, response: null, responses: [], asks: [pendingAsk], backgroundTasks: [] },
+    { index: 2, prompt: "next request", promptTimestamp: 200, response: null, responses: [], asks: [], backgroundTasks: [] },
+  ];
+  assert.equal(findActivePendingAgyAsk(withNewerUserTurn), null);
+
+  // A response with stepIndex > ask.stepIndex on the same turn closes the ask.
+  const answeredSameTurn = [
+    { index: 1, prompt: "decide", promptTimestamp: 100, response: "ok", responses: [{ stepIndex: 15, text: "ok" }], asks: [pendingAsk], backgroundTasks: [] },
+  ];
+  assert.equal(findActivePendingAgyAsk(answeredSameTurn), null);
 });
