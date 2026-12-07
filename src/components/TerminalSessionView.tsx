@@ -21,6 +21,11 @@ import {
   type TerminalKeyStep,
 } from "../agyTerminalPrompt";
 import { api } from "../ipc";
+import {
+  buildBriefIfPending,
+  getBriefSentRevision,
+  restoreBriefSentRevision,
+} from "../orchestrator";
 import { hasTerminalDraft } from "../promptDraft";
 import { modelChoices, refreshAntigravityQuota, refreshThreads, searchReveal, setSearchReveal, setState, showToast, state } from "../store";
 import {
@@ -52,6 +57,7 @@ import {
 } from "../terminalSessions";
 import type { AgyAskBlock, AgySwarmState, AgyTurn } from "../types";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
+import { SessionDelegateBar } from "./SessionDelegateBar";
 import { TerminalAgyHandoffPicker } from "./TerminalAgyHandoffPicker";
 import {
   isRunningAgyPhase,
@@ -846,21 +852,39 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const timestamp = Date.now();
     const realLen = untrack(() => agyTurns().length);
     const isPromptTurn = !isAgySlashUiCommand(payload);
+    let outboundPayload = payload;
+    let briefPrevRevision: number | undefined;
+    let injectedBrief = false;
+    if (isAgySession() && shouldSubmit && isPromptTurn) {
+      briefPrevRevision = getBriefSentRevision(tid);
+      try {
+        const brief = await buildBriefIfPending(tid);
+        if (brief) {
+          outboundPayload = `${brief}\n\n${payload}`;
+          injectedBrief = true;
+        }
+      } catch {
+        // 指挥说明构建失败不阻塞正常提示词发送
+      }
+    }
     const trackDrop = agy && shouldSubmit && isPromptTurn;
     if (trackDrop) {
       lastSentPrompt = {
         threadId: tid,
-        payload,
+        payload: outboundPayload,
         sentAt: timestamp,
         diagnostics: tab.getInputDiagnostics(),
       };
     }
-    const sent = await sendTerminalInput(tab, payload, {
+    const sent = await sendTerminalInput(tab, outboundPayload, {
       submit: submitMode,
       useTerminalPaste: !agy,
     });
-    if (!sent && trackDrop && lastSentPrompt?.sentAt === timestamp) {
-      lastSentPrompt = null;
+    if (!sent) {
+      if (injectedBrief) restoreBriefSentRevision(tid, briefPrevRevision);
+      if (trackDrop && lastSentPrompt?.sentAt === timestamp) {
+        lastSentPrompt = null;
+      }
     }
     if (sent && agy && shouldSubmit && isPromptTurn) {
       if (!isSteer) {
@@ -1279,6 +1303,11 @@ export default function TerminalSessionView(props: { threadId: string }) {
               <div class={["terminal-composer-dock", { "is-agy": isCliSession() }]}>
                 <TerminalComposer
                   threadId={props.threadId}
+                  topSlot={
+                    <Show when={isAgySession()}>
+                      <SessionDelegateBar threadId={props.threadId} compact />
+                    </Show>
+                  }
                   agy={isCliSession()}
                   cliLabel={cliDisplayName()}
                   autoFocus={showWorldline()}

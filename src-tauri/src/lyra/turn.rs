@@ -92,6 +92,8 @@ pub struct Session {
     pub mcp: tokio::sync::Mutex<crate::lyra::mcp::McpSession>,
     pub cwd: PathBuf,
     pub session_id: String,
+    /// 绑定的 Nova 会话 ID（供编排器等宿主工具直接定位调用方线程；分身与单测为 None）。
+    pub nova_thread_id: Option<String>,
     /// 仅 OpenAI 系协议的 `prompt_cache_key`；None = 用 session_id。
     /// 分身 用自己的会话（response_state 隔离）但锁父会话的 key，命中前缀缓存。
     pub cache_key: Option<String>,
@@ -1859,6 +1861,44 @@ async fn call_tool(
     if session::is_agent_tool(name) {
         return session::call_with(s, name, args, batch_suffix).await;
     }
+    if name == crate::automation_mcp::DELEGATE_TOOL_NAME {
+        let Some(thread_id) = s.nova_thread_id.as_deref() else {
+            return text_outcome("当前会话未绑定 Nova 线程，无法调用 nova_delegate", true);
+        };
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let on_progress: Option<Arc<dyn Fn(String) + Send + Sync>> = progress.map(|_| {
+            let tx = ptx.clone();
+            Arc::new(move |msg: String| {
+                let _ = tx.send(msg);
+            }) as Arc<dyn Fn(String) + Send + Sync>
+        });
+        drop(ptx);
+        let mut fut = std::pin::pin!(crate::orchestrator::execute_lyra_delegate(
+            thread_id,
+            args.clone(),
+            s.cancelled.clone(),
+            on_progress,
+        ));
+        let mut rx_open = progress.is_some();
+        let result = loop {
+            tokio::select! {
+                res = &mut fut => break res,
+                maybe_msg = prx.recv(), if rx_open => match maybe_msg {
+                    Some(msg) => {
+                        if let Some(cb) = progress {
+                            cb(msg);
+                        }
+                    }
+                    None => rx_open = false,
+                }
+            }
+        };
+        let outcome = match result {
+            Ok(text) => text_outcome(text, false),
+            Err(error) => text_outcome(error, true),
+        };
+        return crate::lyra::tools::govern(outcome, name, id, s.archive_dir.as_deref());
+    }
     if name == "polaris" {
         if same_polaris_model(&s.model, &s.summarizer) {
             return text_outcome("轻量模型与当前模型相同，Polaris 不可用；直接检索代码。", true);
@@ -2107,6 +2147,7 @@ pub(crate) mod tests {
             mcp: tokio::sync::Mutex::new(crate::lyra::mcp::McpSession::new(Default::default(), cwd.clone(), true).unwrap()),
             cwd,
             session_id: "t".into(),
+            nova_thread_id: None,
             cache_key: None,
             sessions_root: None,
             archive_dir: None,

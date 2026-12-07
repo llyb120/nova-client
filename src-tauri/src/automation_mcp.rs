@@ -29,6 +29,8 @@ pub const ENV_MCP_AUTOMATION_TOKEN: &str = "NOVA_AUTOMATION_MCP_TOKEN";
 pub const DISCOVERY_FILE_NAME: &str = "automation-mcp.json";
 pub const INTERNAL_DISCOVERY_FILE_NAME: &str = "automation-mcp-internal.json";
 pub const AUTOMATION_TOOL_NAME: &str = "nova_automation";
+pub(crate) const DELEGATE_TOOL_NAME: &str = "nova_delegate";
+pub(crate) const ORCHESTRATOR_CONTEXT_ENV: &str = "NOVA_ORCHESTRATOR_CONTEXT";
 
 pub const SERVER_NAME: &str = "nova-automation";
 const DEFAULT_WAIT_SEC: u64 = 120;
@@ -40,6 +42,7 @@ const PROGRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HEADER_CLIENT_REQUEST_ID: &str = "x-nova-request-id";
+const HEADER_ORCHESTRATOR_CONTEXT: &str = "x-nova-orchestrator-context";
 const PROFILES_FILE_NAME: &str = "automation-mcp-profiles.json";
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -71,6 +74,22 @@ pub struct BridgeCliConfig {
     pub token: Option<String>,
     pub data_dir: PathBuf,
     pub internal: bool,
+    pub orchestrator_context: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpTool {
+    Automation,
+    Delegate,
+}
+
+impl McpTool {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Automation => AUTOMATION_TOOL_NAME,
+            Self::Delegate => DELEGATE_TOOL_NAME,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -559,25 +578,74 @@ impl AutomationMcpManager {
 
     async fn handle_tool_call(
         self: &Arc<Self>,
+        tool: McpTool,
         arguments: &Value,
         headed_only: bool,
+        orchestrator_context: Option<&str>,
         client_request_id: Option<&str>,
         progress_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Value {
-        self.sweep_idle_sessions(SESSION_IDLE_TTL);
-        let action = arguments
-            .get("action")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("run");
+        match tool {
+            McpTool::Automation => {
+                self.sweep_idle_sessions(SESSION_IDLE_TTL);
+                let action = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("run");
 
-        match action {
-            "run" => self.action_run(arguments, headed_only, client_request_id, progress_tx).await,
-            "status" => self.action_status(arguments),
-            "cancel" => self.action_cancel(arguments).await,
-            "close" => self.action_close(arguments).await,
-            other => tool_error_result(format!("不支持的 action：{other}（可选 run / status / cancel / close）")),
+                match action {
+                    "run" => self.action_run(arguments, headed_only, client_request_id, progress_tx).await,
+                    "status" => self.action_status(arguments),
+                    "cancel" => self.action_cancel(arguments).await,
+                    "close" => self.action_close(arguments).await,
+                    other => tool_error_result(format!("不支持的 action：{other}（可选 run / status / cancel / close）")),
+                }
+            }
+            McpTool::Delegate => {
+                let action = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("run");
+                if action == "cancel"
+                    && arguments
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                {
+                    if let Some(req_id) = arguments
+                        .get("client_request_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        crate::orchestrator::cancel_mcp_delegate_request(&self.app, req_id).await;
+                        return tool_json_result(
+                            json!({
+                                "status": "cancelled",
+                                "summary": "已请求取消委派任务。",
+                            }),
+                            false,
+                        );
+                    }
+                }
+                match crate::orchestrator::handle_mcp_delegate_call(
+                    &self.app,
+                    arguments.clone(),
+                    orchestrator_context.map(str::to_string),
+                    client_request_id.map(str::to_string),
+                    progress_tx,
+                )
+                .await
+                {
+                    Ok(payload) => tool_json_result(payload, false),
+                    Err(err) => tool_error_result(err),
+                }
+            }
         }
     }
 
@@ -1315,12 +1383,133 @@ pub fn nova_automation_tool_definition() -> Value {
     })
 }
 
+pub fn nova_delegate_tool_definition() -> Value {
+    json!({
+        "name": DELEGATE_TOOL_NAME,
+        "description": "在当前会话内将子任务委派给已配置的协作者或 Nova 内的其他模型/已有会话（例如驱动 Lyra 下的 GPT/Codex/Claude 模型或直接驱动已有 Nova 会话）执行，并返回结构化结果便于继续推进或迭代；支持读取当前会话指挥配置、列出可用模型与已有会话、多轮续聊、查询进度、读取完整回复与中止。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["get_config", "list_models", "list_sessions", "run", "status", "read", "cancel", "close"],
+                    "default": "run",
+                    "description": "操作类型：get_config=查看当前会话的指挥配置（目标协作者、阶段约定与活跃会话ID）；list_models=列出可用模型及已配置的协作者；list_sessions=列出可直接驱动的已有 Nova 会话；run=驱动配置的主目标、指定模型或已有会话执行任务（默认）；status=等待或查询执行中会话状态；read=读取被驱动会话近期回复；cancel=中止运行中的委派任务；close=结束追踪并释放委派句柄"
+                },
+                "worker": {
+                    "type": "string",
+                    "description": "可选：当前会话配置的目标协作者别名（alias）；省略且未指定 model/session_id 时，自动默认使用当前会话配置的第一个主目标"
+                },
+                "agent_kind": {
+                    "type": "string",
+                    "enum": ["lyra", "antigravity"],
+                    "description": "可选：目标后端（默认 lyra；未使用 worker 别名且未指定已有 session_id 时可显式指定）"
+                },
+                "model": {
+                    "type": "string",
+                    "description": "可选：目标模型 ID 或模糊关键词（如 local-codex/gpt-5.4 或 gpt-5.4）"
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "可选：推理强度/档位（如 low / medium / high / xhigh）"
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "可选：已有 Nova 会话 ID 或历史委派会话 ID；action=run 时传入可直接驱动该已有会话或在同一会话内继续多轮协作；action=status/read/cancel/close 时必填"
+                },
+                "new_session": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "可选：是否强制新建空白目标会话；默认 false，自动续聊同一个目标会话保留上下文；仅当明确需要全新空白会话时设为 true"
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "可选：新建委派会话的工作目录（默认继承当前会话目录或临时目录）"
+                },
+                "title": {
+                    "type": "string",
+                    "description": "可选：新建委派会话的展示标题"
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "要交给目标模型或已有会话执行的任务说明、上下文与验收标准（action=run 时必填）"
+                },
+                "system_prompt": {
+                    "type": "string",
+                    "description": "可选：附加给目标工作模型的角色/系统指令"
+                },
+                "wait_sec": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600,
+                    "description": "本次调用最多等待的秒数（action=run 默认 180，action=status 默认 30，最大 600）；超时后可用 session_id 调 status 继续等待"
+                },
+                "auto_confirm": {
+                    "type": "boolean",
+                    "description": "可选：是否自动放行目标 Lyra 会话内的高风险确认门禁（省略时继承目标配置）"
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 500,
+                    "maximum": 100000,
+                    "default": 16000,
+                    "description": "可选（action=read）：返回文本的最大字符数（默认 16000，范围 500–100000）"
+                },
+                "last_turns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "default": 3,
+                    "description": "可选（action=read）：返回最近 N 轮对话（默认 3，范围 1–20）"
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 30,
+                    "description": "可选（action=list_sessions）：返回的最大会话数（默认 30，范围 1–100）"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "可选（action=list_sessions）：按标题、目录或模型筛选已有会话的关键词"
+                },
+                "context_token": {
+                    "type": "string",
+                    "description": "可选：会话上下文令牌（如 thread:<id>；当环境未自动透传 NOVA_ORCHESTRATOR_CONTEXT 时用于显式绑定当前会话的指挥配置）"
+                }
+            }
+        },
+        "_meta": {
+            "antigravity/alwaysLoad": true
+        }
+    })
+}
+
+fn mcp_tool_definitions(internal: bool) -> Vec<Value> {
+    let mut auto_tool = nova_automation_tool_definition();
+    if internal {
+        auto_tool["description"] = json!(format!(
+            "{} 浏览器操作仅支持已连接 Nova Chrome 扩展的有头浏览器，不回退到无头模式。",
+            auto_tool["description"].as_str().unwrap_or_default()
+        ));
+    }
+    vec![auto_tool, nova_delegate_tool_definition()]
+}
+
 fn normalize_automation_tool_name(raw: &str) -> &str {
     let trimmed = raw.trim();
     trimmed
         .strip_prefix("mcp_nova-automation_")
         .or_else(|| trimmed.strip_prefix("mcp_nova_automation_"))
         .unwrap_or(trimmed)
+}
+
+fn resolve_mcp_tool(raw: &str) -> Option<McpTool> {
+    match normalize_automation_tool_name(raw) {
+        AUTOMATION_TOOL_NAME => Some(McpTool::Automation),
+        DELEGATE_TOOL_NAME => Some(McpTool::Delegate),
+        _ => None,
+    }
 }
 
 fn tool_json_result(payload: Value, is_error: bool) -> Value {
@@ -1385,6 +1574,11 @@ async fn handle_http_connection(
         .get("accept")
         .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
     let client_req_id = req.headers.get(HEADER_CLIENT_REQUEST_ID).cloned();
+    let orchestrator_ctx = req
+        .headers
+        .get(HEADER_ORCHESTRATOR_CONTEXT)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
 
     if wants_sse && req.method == "POST" {
         if let Some(err_resp) = validate_http_access(&req, &token) {
@@ -1402,7 +1596,7 @@ async fn handle_http_connection(
                     .filter(|v| !v.is_null())
                     .cloned();
                 let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                if normalize_automation_tool_name(tool_name) != AUTOMATION_TOOL_NAME {
+                let Some(resolved_tool) = resolve_mcp_tool(tool_name) else {
                     let resp = json_rpc_http_response(
                         json!({
                             "jsonrpc": "2.0",
@@ -1412,9 +1606,10 @@ async fn handle_http_connection(
                         vec![],
                     );
                     return write_http_response(&mut stream, &resp).await;
-                }
+                };
                 let cancel_manager = manager.clone();
                 let cancel_req_id = client_req_id.clone();
+                let cancel_ctx = orchestrator_ctx.clone();
                 let cancel_sid = arguments
                     .get("session_id")
                     .and_then(Value::as_str)
@@ -1422,18 +1617,45 @@ async fn handle_http_connection(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 let on_disconnect: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    let mut args = json!({ "action": "cancel" });
-                    if let Some(sid) = &cancel_sid {
-                        args["session_id"] = json!(sid);
-                    } else if let Some(req_id) = &cancel_req_id {
-                        args["client_request_id"] = json!(req_id);
-                    } else {
-                        return;
-                    }
                     let mgr = cancel_manager.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = mgr.action_cancel(&args).await;
-                    });
+                    match resolved_tool {
+                        McpTool::Automation => {
+                            let mut args = json!({ "action": "cancel" });
+                            if let Some(sid) = &cancel_sid {
+                                args["session_id"] = json!(sid);
+                            } else if let Some(req_id) = &cancel_req_id {
+                                args["client_request_id"] = json!(req_id);
+                            } else {
+                                return;
+                            }
+                            tauri::async_runtime::spawn(async move {
+                                let _ = mgr.action_cancel(&args).await;
+                            });
+                        }
+                        McpTool::Delegate => {
+                            let req_id = cancel_req_id.clone();
+                            let sid = cancel_sid.clone();
+                            let ctx = cancel_ctx.clone();
+                            if req_id.is_none() && sid.is_none() {
+                                return;
+                            }
+                            tauri::async_runtime::spawn(async move {
+                                if let Some(rid) = req_id {
+                                    crate::orchestrator::cancel_mcp_delegate_request(&mgr.app, &rid)
+                                        .await;
+                                } else if let Some(session_id) = sid {
+                                    let _ = crate::orchestrator::handle_mcp_delegate_call(
+                                        &mgr.app,
+                                        json!({ "action": "cancel", "session_id": session_id }),
+                                        ctx,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            });
+                        }
+                    }
                 });
                 return stream_tool_call_sse_with_disconnect(
                     &mut stream,
@@ -1443,11 +1665,14 @@ async fn handle_http_connection(
                     |progress_tx| {
                         let manager = manager.clone();
                         let client_req_id = client_req_id.clone();
+                        let orchestrator_ctx = orchestrator_ctx.clone();
                         Box::pin(async move {
                             manager
                                 .handle_tool_call(
+                                    resolved_tool,
                                     &arguments,
                                     headed_only,
+                                    orchestrator_ctx.as_deref(),
                                     client_req_id.as_deref(),
                                     Some(progress_tx),
                                 )
@@ -1460,12 +1685,20 @@ async fn handle_http_connection(
         }
     }
 
-    let resp = dispatch_http_request(req, &token, move |arguments| {
+    let resp = dispatch_http_request(req, &token, headed_only, move |tool, arguments| {
         let manager = manager.clone();
         let client_req_id = client_req_id.clone();
+        let orchestrator_ctx = orchestrator_ctx.clone();
         Box::pin(async move {
             manager
-                .handle_tool_call(&arguments, headed_only, client_req_id.as_deref(), None)
+                .handle_tool_call(
+                    tool,
+                    &arguments,
+                    headed_only,
+                    orchestrator_ctx.as_deref(),
+                    client_req_id.as_deref(),
+                    None,
+                )
                 .await
         })
     })
@@ -1820,10 +2053,11 @@ fn is_loopback_origin(origin: &str) -> bool {
 async fn dispatch_http_request<F>(
     req: ParsedHttpRequest,
     expected_token: &str,
+    internal: bool,
     on_tool_call: F,
 ) -> HttpResponseSpec
 where
-    F: FnOnce(Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>,
+    F: FnOnce(McpTool, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>,
 {
     if let Some(host) = req.headers.get("host") {
         if !is_loopback_host(host) {
@@ -1854,7 +2088,7 @@ where
             extra_headers: vec![
                 ("Access-Control-Allow-Origin".into(), "*".into()),
                 ("Access-Control-Allow-Methods".into(), "POST, DELETE, OPTIONS".into()),
-                ("Access-Control-Allow-Headers".into(), "Content-Type, Authorization, Mcp-Session-Id".into()),
+                ("Access-Control-Allow-Headers".into(), "Content-Type, Authorization, Mcp-Session-Id, X-Nova-Request-Id, X-Nova-Orchestrator-Context".into()),
             ],
             body: Vec::new(),
             content_type: "text/plain; charset=utf-8",
@@ -1975,14 +2209,14 @@ where
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "tools": [nova_automation_tool_definition()]
+                    "tools": mcp_tool_definitions(internal)
                 }
             }),
             vec![],
         ),
         "tools/call" => {
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or_default();
-            if normalize_automation_tool_name(tool_name) != AUTOMATION_TOOL_NAME {
+            let Some(resolved_tool) = resolve_mcp_tool(tool_name) else {
                 return json_rpc_http_response(
                     json!({
                         "jsonrpc": "2.0",
@@ -1991,9 +2225,9 @@ where
                     }),
                     vec![],
                 );
-            }
+            };
             let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let result = on_tool_call(arguments).await;
+            let result = on_tool_call(resolved_tool, arguments).await;
             json_rpc_http_response(
                 json!({
                     "jsonrpc": "2.0",
@@ -2115,7 +2349,15 @@ pub fn build_acp_mcp_server_spec(
     exe_path: &Path,
     data_dir: &Path,
     endpoint: &AutomationMcpDiscovery,
+    orchestrator_context: Option<&str>,
 ) -> Value {
+    let mut env = vec![
+        json!({ "name": ENV_MCP_AUTOMATION_URL, "value": endpoint.url }),
+        json!({ "name": ENV_MCP_AUTOMATION_TOKEN, "value": endpoint.token }),
+    ];
+    if let Some(ctx) = orchestrator_context.map(str::trim).filter(|s| !s.is_empty()) {
+        env.push(json!({ "name": ORCHESTRATOR_CONTEXT_ENV, "value": ctx }));
+    }
     json!({
         "name": SERVER_NAME,
         "command": exe_path.to_string_lossy().into_owned(),
@@ -2125,10 +2367,7 @@ pub fn build_acp_mcp_server_spec(
             "--data-dir",
             data_dir.to_string_lossy().into_owned(),
         ],
-        "env": [
-            { "name": ENV_MCP_AUTOMATION_URL, "value": endpoint.url },
-            { "name": ENV_MCP_AUTOMATION_TOKEN, "value": endpoint.token },
-        ]
+        "env": env,
     })
 }
 
@@ -2272,7 +2511,14 @@ pub fn sync_agy_profile_automation_rule(profile_home: &Path) -> Result<PathBuf, 
         "When the user asks to inspect, browse, or operate web pages (Chrome) or native desktop applications (Jianlai / Windows / macOS UI), always use the `nova_automation` MCP tool (`mcp_nova-automation_nova_automation` / `nova_automation`) instead of Antigravity CLI's built-in browser tools.\n\n",
         "- Set `scope` to `\"chrome\"` for web/Chrome tasks, `\"desktop\"` for native desktop apps/dialogs (Jianlai), or `\"both\"` when both are needed.\n",
         "- Pass a clear natural-language `intent` with acceptance criteria.\n",
-        "- Reuse the returned `session_id` on follow-up turns to keep browser tabs and desktop context continuous, and use `action: \"status\"` if a run exceeds `wait_sec`.\n",
+        "- Reuse the returned `session_id` on follow-up turns to keep browser tabs and desktop context continuous, and use `action: \"status\"` if a run exceeds `wait_sec`.\n\n",
+        "# Nova In-Session Delegation (`nova_delegate`)\n\n",
+        "When asked to delegate work to another Nova model session or existing Nova thread (for example, driving a GPT/Codex/Lyra session in Nova to implement, review, or test changes and iterating on its results), use the `nova_delegate` MCP tool (`mcp_nova-automation_nova_delegate` / `nova_delegate`).\n\n",
+        "- Call `action: \"get_config\"` to inspect the current session's configured delegation targets, lightweight stages, and active target session IDs.\n",
+        "- Call `action: \"list_sessions\"` to discover existing Nova sessions you can drive directly, or `action: \"list_models\"` to inspect available Nova models.\n",
+        "- Call `action: \"run\"` with `prompt` (optionally `worker`, `model`, or an existing `session_id`; when omitted, `worker` defaults to the session's configured primary target), then inspect the returned `output` and continue your own work or follow up until satisfied.\n",
+        "- Repeated calls continue the same target session by default to preserve context (`多次调用默认续聊原会话，保留上下文`); pass `new_session: true` only when you explicitly want a brand-new blank session.\n",
+        "- Use `action: \"status\"` if a run exceeds `wait_sec`, `action: \"read\"` to inspect full replies, and `action: \"cancel\"` to stop a running delegation.\n",
     );
     atomic_write_bytes(&rules_file, rule_text.as_bytes())?;
     Ok(plugin_dir)
@@ -2287,6 +2533,10 @@ pub fn parse_cli_args(args: &[String]) -> Option<Result<BridgeCliConfig, String>
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let mut token = std::env::var(ENV_MCP_AUTOMATION_TOKEN)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut orchestrator_context = std::env::var(ORCHESTRATOR_CONTEXT_ENV)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -2313,6 +2563,16 @@ pub fn parse_cli_args(args: &[String]) -> Option<Result<BridgeCliConfig, String>
                     continue;
                 }
             }
+            "--orchestrator-context" => {
+                if let Some(v) = args.get(i + 1) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        orchestrator_context = Some(trimmed.to_string());
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
             "--data-dir" => {
                 if let Some(v) = args.get(i + 1) {
                     if !v.trim().is_empty() {
@@ -2332,6 +2592,7 @@ pub fn parse_cli_args(args: &[String]) -> Option<Result<BridgeCliConfig, String>
         token,
         data_dir,
         internal,
+        orchestrator_context,
     }))
 }
 
@@ -2433,10 +2694,10 @@ async fn forward_tool_call_http(
     progress_token: Option<&Value>,
     progress_sink: Option<&mpsc::UnboundedSender<Value>>,
 ) -> Value {
-    let normalized_name = normalize_automation_tool_name(tool_name);
-    if normalized_name != AUTOMATION_TOOL_NAME {
+    let Some(resolved_tool) = resolve_mcp_tool(tool_name) else {
         return tool_error_result(format!("未知工具：{tool_name}"));
-    }
+    };
+    let normalized_name = resolved_tool.as_str();
     let (url, token) = match resolve_target(cfg) {
         Ok(v) => v,
         Err(err) => return tool_error_result(err),
@@ -2461,6 +2722,14 @@ async fn forward_tool_call_http(
         .timeout(Duration::from_secs(MAX_WAIT_SEC + 30));
     if let Some(req_id) = client_request_id {
         req = req.header(HEADER_CLIENT_REQUEST_ID, req_id);
+    }
+    if let Some(ctx) = cfg
+        .orchestrator_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req = req.header(HEADER_ORCHESTRATOR_CONTEXT, ctx);
     }
     if progress_token.is_some() && progress_sink.is_some() {
         req = req.header("accept", "text/event-stream, application/json");
@@ -2672,14 +2941,11 @@ where
                         write_mcp_line(&mut writer, &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })).await?;
                     }
                     "tools/list" => {
-                        let mut tool = nova_automation_tool_definition();
-                        if cfg.internal {
-                            tool["description"] = json!(format!("{} 浏览器操作仅支持已连接 Nova Chrome 扩展的有头浏览器，不回退到无头模式。", tool["description"].as_str().unwrap_or_default()));
-                        }
+                        let tools = mcp_tool_definitions(cfg.internal);
                         write_mcp_line(&mut writer, &json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": { "tools": [tool] }
+                            "result": { "tools": tools }
                         })).await?;
                     }
                     "tools/call" => {
@@ -2719,7 +2985,10 @@ where
                                         } else {
                                             json!({ "action": "cancel", "client_request_id": client_req_id })
                                         };
-                                        let _ = forward_tool_call_http(&http, &cfg, AUTOMATION_TOOL_NAME, &cancel_args, None, None, None).await;
+                                        let cancel_tool = resolve_mcp_tool(&tool_name)
+                                            .map(McpTool::as_str)
+                                            .unwrap_or(AUTOMATION_TOOL_NAME);
+                                        let _ = forward_tool_call_http(&http, &cfg, cancel_tool, &cancel_args, None, None, None).await;
                                         break None;
                                     }
                                 }
@@ -2780,7 +3049,8 @@ mod tests {
                 body: b"{}".to_vec(),
             },
             token,
-            |_| Box::pin(async { json!({}) }),
+            false,
+            |_, _| Box::pin(async { json!({}) }),
         )
         .await;
         assert_eq!(unauth.status, 401);
@@ -2796,7 +3066,8 @@ mod tests {
                 body: b"{}".to_vec(),
             },
             token,
-            |_| Box::pin(async { json!({}) }),
+            false,
+            |_, _| Box::pin(async { json!({}) }),
         )
         .await;
         assert_eq!(bad_host.status, 403);
@@ -2809,7 +3080,8 @@ mod tests {
                 body: Vec::new(),
             },
             token,
-            |_| Box::pin(async { json!({}) }),
+            false,
+            |_, _| Box::pin(async { json!({}) }),
         )
         .await;
         assert_eq!(get_res.status, 405);
@@ -2822,7 +3094,8 @@ mod tests {
                 body: br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#.to_vec(),
             },
             token,
-            |_| Box::pin(async { json!({}) }),
+            false,
+            |_, _| Box::pin(async { json!({}) }),
         )
         .await;
         assert_eq!(init_res.status, 200);
@@ -2836,13 +3109,16 @@ mod tests {
                 body: br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_vec(),
             },
             token,
-            |_| Box::pin(async { json!({}) }),
+            false,
+            |_, _| Box::pin(async { json!({}) }),
         )
         .await;
         let parsed: Value = serde_json::from_slice(&list_res.body).unwrap();
         let tools = parsed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.len(), 2);
         assert_eq!(tools[0]["name"], AUTOMATION_TOOL_NAME);
+        assert_eq!(tools[1]["name"], DELEGATE_TOOL_NAME);
+        assert_eq!(tools[1]["_meta"]["antigravity/alwaysLoad"], true);
     }
 
     #[tokio::test]
@@ -2853,6 +3129,7 @@ mod tests {
             token: None,
             data_dir: dir.path().to_path_buf(),
             internal: false,
+            orchestrator_context: None,
         };
         let input = concat!(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n",
@@ -2870,8 +3147,11 @@ mod tests {
         assert_eq!(replies.len(), 4);
         assert_eq!(replies[0]["result"]["serverInfo"]["name"], SERVER_NAME);
         assert_eq!(replies[1]["id"], 2);
+        assert_eq!(replies[2]["result"]["tools"].as_array().unwrap().len(), 2);
         assert_eq!(replies[2]["result"]["tools"][0]["name"], AUTOMATION_TOOL_NAME);
         assert_eq!(replies[2]["result"]["tools"][0]["_meta"]["antigravity/alwaysLoad"], true);
+        assert_eq!(replies[2]["result"]["tools"][1]["name"], DELEGATE_TOOL_NAME);
+        assert_eq!(replies[2]["result"]["tools"][1]["_meta"]["antigravity/alwaysLoad"], true);
         assert_eq!(replies[3]["result"]["isError"], true);
         assert!(replies[3]["result"]["content"][0]["text"]
             .as_str()
@@ -2917,7 +3197,7 @@ mod tests {
         assert_eq!(url, "http://127.0.0.1:24680/mcp");
         assert_eq!(token, "tok-external");
 
-        let spec = build_acp_mcp_server_spec(Path::new("C:\\Nova\\Nova.exe"), dir.path(), &internal_info);
+        let spec = build_acp_mcp_server_spec(Path::new("C:\\Nova\\Nova.exe"), dir.path(), &internal_info, None);
         assert_eq!(spec["name"], SERVER_NAME);
         assert_eq!(spec["command"], "C:\\Nova\\Nova.exe");
         assert_eq!(
@@ -2934,6 +3214,20 @@ mod tests {
             json!([
                 { "name": ENV_MCP_AUTOMATION_URL, "value": "http://127.0.0.1:41234/mcp" },
                 { "name": ENV_MCP_AUTOMATION_TOKEN, "value": "tok-internal" },
+            ])
+        );
+        let spec_with_ctx = build_acp_mcp_server_spec(
+            Path::new("C:\\Nova\\Nova.exe"),
+            dir.path(),
+            &internal_info,
+            Some("orch-ctx-abc"),
+        );
+        assert_eq!(
+            spec_with_ctx["env"],
+            json!([
+                { "name": ENV_MCP_AUTOMATION_URL, "value": "http://127.0.0.1:41234/mcp" },
+                { "name": ENV_MCP_AUTOMATION_TOKEN, "value": "tok-internal" },
+                { "name": ORCHESTRATOR_CONTEXT_ENV, "value": "orch-ctx-abc" },
             ])
         );
     }
@@ -2976,6 +3270,10 @@ mod tests {
         assert!(plugin_dir.join("plugin.json").is_file());
         let rule = std::fs::read_to_string(plugin_dir.join("rules").join("AGENTS.md")).unwrap();
         assert!(rule.contains("nova_automation"));
+        assert!(rule.contains("nova_delegate"));
+        assert!(rule.contains("get_config"));
+        assert!(rule.contains("list_sessions"));
+        assert!(rule.contains("new_session"));
         assert!(rule.contains("chrome"));
         assert!(rule.contains("desktop"));
     }
@@ -2992,6 +3290,12 @@ mod tests {
             "nova_automation"
         );
         assert_eq!(normalize_automation_tool_name("other_tool"), "other_tool");
+        assert_eq!(resolve_mcp_tool("nova_automation"), Some(McpTool::Automation));
+        assert_eq!(resolve_mcp_tool("mcp_nova-automation_nova_automation"), Some(McpTool::Automation));
+        assert_eq!(resolve_mcp_tool("nova_delegate"), Some(McpTool::Delegate));
+        assert_eq!(resolve_mcp_tool("mcp_nova-automation_nova_delegate"), Some(McpTool::Delegate));
+        assert_eq!(resolve_mcp_tool("mcp_nova_automation_nova_delegate"), Some(McpTool::Delegate));
+        assert_eq!(resolve_mcp_tool("other_tool"), None);
     }
 
     #[test]
@@ -3003,6 +3307,21 @@ mod tests {
         let def = nova_automation_tool_definition();
         assert_eq!(def["inputSchema"]["properties"]["tool_profile"]["default"], "full");
         assert_eq!(def["inputSchema"]["properties"]["tool_profile"]["enum"], json!(["full", "minimal"]));
+        let delegate_def = nova_delegate_tool_definition();
+        assert_eq!(
+            delegate_def["inputSchema"]["properties"]["action"]["enum"],
+            json!(["get_config", "list_models", "list_sessions", "run", "status", "read", "cancel", "close"])
+        );
+        assert_eq!(delegate_def["inputSchema"]["properties"]["new_session"]["default"], false);
+        assert!(delegate_def["inputSchema"]["properties"]["auto_confirm"].get("default").is_none());
+        assert_eq!(delegate_def["inputSchema"]["properties"]["max_chars"]["minimum"], 500);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["max_chars"]["maximum"], 100000);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["max_chars"]["default"], 16000);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["last_turns"]["default"], 3);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["limit"]["minimum"], 1);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["limit"]["maximum"], 100);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["limit"]["default"], 30);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["query"]["type"], "string");
     }
 
     #[test]
@@ -3215,6 +3534,7 @@ mod tests {
             token: Some("t".into()),
             data_dir: dir.path().to_path_buf(),
             internal: false,
+            orchestrator_context: None,
         };
         let (ptx, mut prx) = mpsc::unbounded_channel::<Value>();
         let res = forward_tool_call_http(
@@ -3234,5 +3554,57 @@ mod tests {
         assert!(progress["params"]["message"].as_str().unwrap().contains("browser_tabs"));
         assert_eq!(res["isError"], false);
         assert!(res["content"][0]["text"].as_str().unwrap().contains("completed"));
+    }
+
+    #[tokio::test]
+    async fn forward_delegate_call_sends_orchestrator_context_header_and_routes_tool() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut sock).await.unwrap().unwrap();
+            let ctx_header = req.headers.get(HEADER_ORCHESTRATOR_CONTEXT).cloned();
+            let resp = dispatch_http_request(req, "tok-delegate", true, |tool, args| {
+                Box::pin(async move {
+                    assert_eq!(tool, McpTool::Delegate);
+                    tool_json_result(
+                        json!({
+                            "status": "completed",
+                            "worker": args["worker"],
+                            "ctxHeader": ctx_header,
+                        }),
+                        false,
+                    )
+                })
+            })
+            .await;
+            write_http_response(&mut sock, &resp).await.unwrap();
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BridgeCliConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            token: Some("tok-delegate".into()),
+            data_dir: dir.path().to_path_buf(),
+            internal: true,
+            orchestrator_context: Some("ctx-stage-99".into()),
+        };
+        let res = forward_tool_call_http(
+            &http,
+            &cfg,
+            "mcp_nova-automation_nova_delegate",
+            &json!({"action": "run", "worker": "gpt_coder", "prompt": "fix tests"}),
+            Some("req-del-1"),
+            None,
+            None,
+        )
+        .await;
+        server.await.unwrap();
+        assert_eq!(res["isError"], false);
+        let payload: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["worker"], "gpt_coder");
+        assert_eq!(payload["ctxHeader"], "ctx-stage-99");
     }
 }

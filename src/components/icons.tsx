@@ -103,6 +103,16 @@ export const IconClue = (p: P) =>
     </>,
     p,
   );
+export const IconOrchestrator = (p: P) =>
+  svg(
+    <>
+      <rect x="2.5" y="4" width="6" height="6" rx="1.5" />
+      <rect x="15.5" y="4" width="6" height="6" rx="1.5" />
+      <rect x="9" y="14.5" width="6" height="6" rx="1.5" />
+      <path d="M8.5 7h7M18.5 10v2a2 2 0 0 1-2 2H15M5.5 10v2a2 2 0 0 0 2 2H9" />
+    </>,
+    p,
+  );
 export const IconEye = (p: P) =>
   svg(<><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" /><circle cx="12" cy="12" r="3" /></>, p);
 export const IconCopy = (p: P) =>

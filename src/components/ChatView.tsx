@@ -32,6 +32,7 @@ import { IconBroadcast, IconChevron, IconCopy, IconDownload, IconPanelRight, Ico
 import { PermissionCard } from "./PermissionCard";
 import { LayoutBack } from "./LayoutPanel";
 import { PlanActionCard } from "./PlanActionCard";
+import { SessionDelegateBar } from "./SessionDelegateBar";
 import { ShareModal } from "./ShareModal";
 import { TimeNotesModal } from "./TimeNotesModal";
 import { TypewriterText } from "./TypewriterText";
@@ -1286,6 +1287,9 @@ export function ChatView() {
         </Show>
         {/* 暂时隐藏「计划」面板；内部 plan 状态与事件仍照常更新 */}
         <PlanActionCard />
+        <Show when={state.currentId && roamingRole() !== "guest"}>
+          <SessionDelegateBar threadId={state.currentId} />
+        </Show>
         <Composer />
         </Show>
       </footer>

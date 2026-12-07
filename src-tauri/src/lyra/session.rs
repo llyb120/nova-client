@@ -531,6 +531,7 @@ fn child_session(
         mcp,
         cwd: settings.cwd,
         session_id: child.session_id.clone(),
+        nova_thread_id: None,
         cache_key: settings.cache_key,
         sessions_root: None,
         archive_dir: parent.archive_dir.as_ref().map(|root| root.join("agents").join(&child.session_id)),

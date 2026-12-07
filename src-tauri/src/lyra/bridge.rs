@@ -610,6 +610,14 @@ async fn handle_prompt(
                 let (layout_tools, note) = crate::layout::tools_for(id);
                 tools.extend(layout_tools);
                 system_prompt.push_str(&note);
+                let (orch_tools, orch_note) = crate::orchestrator::lyra_tools_for(id);
+                tools.extend(orch_tools);
+                if !orch_note.is_empty() {
+                    if !orch_note.starts_with('\n') {
+                        system_prompt.push_str("\n\n");
+                    }
+                    system_prompt.push_str(&orch_note);
+                }
             }
         }
         // ACP（模型主动压缩）取代 Lyra 自动摘要折叠，设置里可切回 legacy。
@@ -748,6 +756,10 @@ async fn handle_prompt(
         mcp: tokio::sync::Mutex::new(mcp),
         cwd: cwd_path,
         session_id: ctx.session_id.clone(),
+        nova_thread_id: request
+            .get("novaThreadId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         cache_key: None,
         sessions_root: Some(sessions_root.clone()),
         archive_dir: Some(archive_dir),

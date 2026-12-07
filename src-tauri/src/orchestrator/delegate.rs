@@ -1,0 +1,2806 @@
+//! Simplified In-Session Delegation Runtime (`会话内指挥协作者`).
+//!
+//! Manages per-session delegation configs, presets, live delegation activities,
+//! commander brief generation & ACP revision deduplication, and the `nova_delegate`
+//! tool engine shared by Antigravity CLI/ACP (via `automation_mcp`) and Lyra (native tool).
+
+use super::store::{
+    clear_session_config_in_file, delete_preset_in_file, get_sticky_thread_in_file,
+    list_sticky_threads_for_commander, load_file, prune_sticky_for_session_config_in_file,
+    recover_stale_activities, remove_sticky_for_driven_thread_in_file,
+    reset_sticky_threads_in_file, save_file, save_preset_in_file, set_session_config_in_file,
+    set_sticky_thread_in_file, upsert_and_prune_activity, FILE_NAME,
+};
+use super::types::{
+    DelegatePreset, DelegatePresetInput, DelegateRunnerKind, DelegateSnapshot, DelegateStageOwner,
+    DelegateTarget, DelegateTargetMode, DelegationActivity, DelegationStatus,
+    SessionDelegateConfig, SessionDelegateConfigInput, SessionDelegatesFile, EV_DELEGATE_ACTIVITY,
+    EV_DELEGATE_CHANGED,
+};
+use crate::acp::EV_THREADS;
+use crate::lyra::runtime::PromptRunOptions;
+use crate::lyra::tools::Tool;
+use crate::threads::{now_ms, AgentKind, Item};
+use crate::AppState;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{mpsc, watch};
+
+const DEFAULT_RUN_WAIT_SEC: u64 = 180;
+const DEFAULT_STATUS_WAIT_SEC: u64 = 30;
+const MAX_WAIT_SEC: u64 = 600;
+const PROGRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DEFAULT_MAX_TOOL_ROUNDS: usize = 50;
+const MAX_RETURNED_OUTPUT_CHARS: usize = 48_000;
+const MAX_SUMMARY_CHARS: usize = 1_200;
+const MAX_PREVIEW_CHARS: usize = 240;
+const DEFAULT_LIST_SESSIONS_LIMIT: usize = 30;
+const MAX_LIST_SESSIONS_LIMIT: usize = 100;
+
+static GLOBAL_APP: OnceLock<AppHandle> = OnceLock::new();
+static LYRA_SESSION_CONFIGS: OnceLock<RwLock<HashMap<String, SessionDelegateConfig>>> =
+    OnceLock::new();
+
+fn lyra_session_configs() -> &'static RwLock<HashMap<String, SessionDelegateConfig>> {
+    LYRA_SESSION_CONFIGS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub(crate) fn sync_lyra_session_configs_all(sessions: &HashMap<String, SessionDelegateConfig>) {
+    if let Ok(mut guard) = lyra_session_configs().write() {
+        guard.clear();
+        for (tid, cfg) in sessions {
+            if cfg.enabled {
+                guard.insert(tid.clone(), cfg.clone());
+            }
+        }
+    }
+}
+
+pub(crate) fn sync_lyra_session_config(config: &SessionDelegateConfig) {
+    if let Ok(mut guard) = lyra_session_configs().write() {
+        if config.enabled {
+            guard.insert(config.thread_id.clone(), config.clone());
+        } else {
+            guard.remove(&config.thread_id);
+        }
+    }
+}
+
+pub(crate) fn remove_lyra_session_config(thread_id: &str) {
+    if let Ok(mut guard) = lyra_session_configs().write() {
+        guard.remove(thread_id);
+    }
+}
+
+/// Returns the stable context token injected into Antigravity CLI PTY & ACP sessions
+/// so mid-session config edits take effect immediately with zero restart.
+pub fn thread_context_token(thread_id: &str) -> String {
+    format!("thread:{}", thread_id.trim())
+}
+
+/// Extracts `<thread_id>` from a `"thread:<thread_id>"` context token.
+pub(crate) fn parse_thread_context_token(token: &str) -> Option<String> {
+    let trimmed = token.trim();
+    let rest = trimmed.strip_prefix("thread:")?.trim();
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Resolves `commander_thread_id` with clear priority:
+/// 1. Explicit `args["context_token"]` (`"thread:<id>"`)
+/// 2. Explicit `args["commander_thread_id"]` (`"thread:<id>"` or raw `<id>`)
+/// 3. `context_token_header` (`"thread:<id>"`)
+/// 4. Direct `thread_id` (passed by native Lyra tool execution)
+pub(crate) fn resolve_commander_thread_id(
+    arguments: &Value,
+    context_token_header: Option<&str>,
+    direct_thread_id: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = arguments.get("context_token").and_then(Value::as_str) {
+        if let Some(tid) = parse_thread_context_token(raw) {
+            return Some(tid);
+        }
+    }
+    if let Some(raw) = arguments
+        .get("commander_thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(tid) = parse_thread_context_token(raw) {
+            return Some(tid);
+        }
+        return Some(raw.to_string());
+    }
+    if let Some(raw) = context_token_header {
+        if let Some(tid) = parse_thread_context_token(raw) {
+            return Some(tid);
+        }
+    }
+    direct_thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[derive(Default)]
+pub(crate) struct AcpBriefTracker {
+    injected_revisions: Mutex<HashMap<String, u64>>,
+}
+
+impl AcpBriefTracker {
+    pub(crate) fn prefix_if_needed(
+        &self,
+        config: Option<&SessionDelegateConfig>,
+        active_threads: &HashMap<String, String>,
+    ) -> Option<String> {
+        let cfg = config?;
+        let mut guard = self.injected_revisions.lock().unwrap();
+        if !cfg.enabled {
+            guard.remove(&cfg.thread_id);
+            return None;
+        }
+        if guard.get(&cfg.thread_id).copied() == Some(cfg.revision) {
+            return None;
+        }
+        guard.insert(cfg.thread_id.clone(), cfg.revision);
+        Some(build_commander_brief(cfg, active_threads))
+    }
+
+    pub(crate) fn clear_thread(&self, thread_id: &str) {
+        self.injected_revisions.lock().unwrap().remove(thread_id);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RunSignal {
+    generation: u64,
+    running: bool,
+    cancelled: bool,
+    launch_error: Option<String>,
+}
+
+struct DelegatedSessionTrack {
+    agent_kind: AgentKind,
+    model: String,
+    target_alias: String,
+    target_name: String,
+    commander_thread_id: String,
+    activity_id: String,
+    activity_started_at: i64,
+    last_start_item_id: u64,
+    last_started_at: Instant,
+    turns: u32,
+    generation: u64,
+    signal_tx: watch::Sender<RunSignal>,
+}
+
+#[derive(Default)]
+struct InFlightDelegateTracker {
+    request_to_thread: HashMap<String, String>,
+    pre_cancelled: HashSet<String>,
+    cancelled_threads: HashSet<String>,
+}
+
+impl InFlightDelegateTracker {
+    fn consume_pre_cancelled(&mut self, request_id: &str) -> bool {
+        self.pre_cancelled.remove(request_id)
+    }
+
+    fn register(&mut self, request_id: &str, thread_id: &str) -> bool {
+        if self.pre_cancelled.remove(request_id) {
+            return false;
+        }
+        self.cancelled_threads.remove(thread_id);
+        self.request_to_thread
+            .insert(request_id.to_string(), thread_id.to_string());
+        true
+    }
+
+    fn unregister(&mut self, request_id: &str, thread_id: Option<&str>) {
+        self.request_to_thread.remove(request_id);
+        self.pre_cancelled.remove(request_id);
+        if let Some(tid) = thread_id {
+            self.cancelled_threads.remove(tid);
+        }
+    }
+
+    fn mark_thread_cancelled(&mut self, thread_id: &str) {
+        if self.cancelled_threads.len() > 256 {
+            self.cancelled_threads.clear();
+        }
+        self.cancelled_threads.insert(thread_id.to_string());
+    }
+
+    fn clear_thread_cancelled(&mut self, thread_id: &str) {
+        self.cancelled_threads.remove(thread_id);
+    }
+
+    fn is_thread_cancelled(&self, thread_id: &str) -> bool {
+        self.cancelled_threads.contains(thread_id)
+    }
+
+    fn cancel(&mut self, request_id: &str) -> Option<String> {
+        if let Some(tid) = self.request_to_thread.get(request_id).cloned() {
+            self.mark_thread_cancelled(&tid);
+            return Some(tid);
+        }
+        if self.pre_cancelled.len() > 256 {
+            self.pre_cancelled.clear();
+        }
+        self.pre_cancelled.insert(request_id.to_string());
+        None
+    }
+}
+
+pub struct OrchestratorRuntime {
+    app: AppHandle,
+    path: PathBuf,
+    data: Mutex<SessionDelegatesFile>,
+    /// Live / recent delegated session state indexed by target `thread_id`.
+    sessions: Mutex<HashMap<String, DelegatedSessionTrack>>,
+    /// Request-level cancellation tracking.
+    in_flight: Mutex<InFlightDelegateTracker>,
+    /// Tracks last injected brief revision per Antigravity ACP thread.
+    acp_briefs: AcpBriefTracker,
+}
+
+impl OrchestratorRuntime {
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut SessionDelegatesFile) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self.data.lock().map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        let out = change(&mut next)?;
+        save_file(&self.path, &next)?;
+        *guard = next;
+        Ok(out)
+    }
+
+    fn read<T>(&self, reader: impl FnOnce(&SessionDelegatesFile) -> T) -> Result<T, String> {
+        let guard = self.data.lock().map_err(|e| e.to_string())?;
+        Ok(reader(&guard))
+    }
+
+    fn emit_changed(&self, reason: &str) {
+        let _ = self
+            .app
+            .emit(EV_DELEGATE_CHANGED, json!({ "reason": reason }));
+    }
+
+    fn emit_activity(&self, activity: &DelegationActivity) {
+        let _ = self.app.emit(EV_DELEGATE_ACTIVITY, activity);
+    }
+
+    fn record_activity(&self, activity: DelegationActivity, reason: &str) {
+        let saved = self
+            .update(|file| {
+                upsert_and_prune_activity(file, activity.clone());
+                Ok(activity.clone())
+            })
+            .unwrap_or(activity);
+        self.emit_activity(&saved);
+        self.emit_changed(reason);
+    }
+
+    pub fn snapshot(&self) -> Result<DelegateSnapshot, String> {
+        let mut snap = self.read(|file| DelegateSnapshot {
+            sessions: file.sessions.clone(),
+            presets: file.presets.clone(),
+            activities: file.activities.clone(),
+            sticky_threads: file.sticky_threads.clone(),
+        })?;
+        if !snap.sticky_threads.is_empty() {
+            let state = self.app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            snap.sticky_threads.retain(|_, tid| {
+                store.get(tid).is_some_and(|th| {
+                    !th.terminal_thread
+                        && !th.subagent
+                        && !th.employee_thread
+                        && !th.experience_thread
+                        && th.agent_kind.is_supported()
+                })
+            });
+        }
+        Ok(snap)
+    }
+
+    pub fn get_session_config(&self, thread_id: &str) -> Option<SessionDelegateConfig> {
+        self.data
+            .lock()
+            .ok()
+            .and_then(|file| file.sessions.get(thread_id.trim()).cloned())
+    }
+
+    pub fn set_session_config(
+        &self,
+        input: SessionDelegateConfigInput,
+    ) -> Result<SessionDelegateConfig, String> {
+        let saved = self.update(|file| {
+            let cfg = set_session_config_in_file(file, input, now_ms())?;
+            prune_sticky_for_session_config_in_file(file, &cfg);
+            Ok(cfg)
+        })?;
+        sync_lyra_session_config(&saved);
+        if !saved.enabled {
+            self.acp_briefs.clear_thread(&saved.thread_id);
+        }
+        self.emit_changed("session_config_updated");
+        Ok(saved)
+    }
+
+    pub fn clear_session_config(&self, thread_id: &str) -> Result<(), String> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(());
+        }
+        self.update(|file| {
+            clear_session_config_in_file(file, tid);
+            Ok(())
+        })?;
+        remove_lyra_session_config(tid);
+        self.acp_briefs.clear_thread(tid);
+        self.emit_changed("session_config_cleared");
+        Ok(())
+    }
+
+    pub fn reset_target_session(
+        &self,
+        commander_thread_id: &str,
+        target_alias: Option<&str>,
+    ) -> Result<(), String> {
+        let tid = commander_thread_id.trim();
+        if tid.is_empty() {
+            return Err("会话 ID 不能为空".into());
+        }
+        let alias = target_alias.map(str::trim).filter(|s| !s.is_empty());
+        self.update(|file| {
+            reset_sticky_threads_in_file(file, tid, alias);
+            Ok(())
+        })?;
+        self.emit_changed("sticky_session_reset");
+        Ok(())
+    }
+
+    fn get_sticky_thread(&self, commander_thread_id: &str, alias_or_model: &str) -> Option<String> {
+        self.data
+            .lock()
+            .ok()
+            .and_then(|file| get_sticky_thread_in_file(&file, commander_thread_id, alias_or_model))
+    }
+
+    fn set_sticky_thread(
+        &self,
+        commander_thread_id: &str,
+        alias_or_model: &str,
+        driven_thread_id: &str,
+    ) {
+        let _ = self.update(|file| {
+            set_sticky_thread_in_file(file, commander_thread_id, alias_or_model, driven_thread_id);
+            Ok(())
+        });
+    }
+
+    pub fn save_preset(&self, input: DelegatePresetInput) -> Result<DelegatePreset, String> {
+        let saved = self.update(|file| save_preset_in_file(file, input, now_ms()))?;
+        self.emit_changed("preset_saved");
+        Ok(saved)
+    }
+
+    pub fn delete_preset(&self, preset_id: &str) -> Result<(), String> {
+        self.update(|file| delete_preset_in_file(file, preset_id))?;
+        self.emit_changed("preset_deleted");
+        Ok(())
+    }
+
+    pub fn build_brief_for(&self, thread_id: &str) -> Option<String> {
+        let cfg = self.get_session_config(thread_id)?;
+        if !cfg.enabled {
+            return None;
+        }
+        let active = self.active_sticky_threads_for(&cfg.thread_id);
+        Some(build_commander_brief(&cfg, &active))
+    }
+
+    pub fn active_sticky_threads_for(&self, commander_thread_id: &str) -> HashMap<String, String> {
+        let candidates = self
+            .data
+            .lock()
+            .ok()
+            .map(|file| list_sticky_threads_for_commander(&file, commander_thread_id))
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return HashMap::new();
+        }
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        candidates
+            .into_iter()
+            .filter(|(_, tid)| {
+                store.get(tid).is_some_and(|th| {
+                    !th.terminal_thread
+                        && !th.subagent
+                        && !th.employee_thread
+                        && !th.experience_thread
+                        && th.agent_kind.is_supported()
+                })
+            })
+            .collect()
+    }
+
+    pub async fn cancel_activity(&self, activity_id: &str) -> Result<(), String> {
+        let target_activity = self.read(|file| {
+            file.activities
+                .iter()
+                .find(|a| a.id == activity_id)
+                .cloned()
+        })?;
+        let Some(activity) = target_activity else {
+            return Err(format!("委派活动不存在：{activity_id}"));
+        };
+        if !activity.status.is_active() {
+            return Ok(());
+        }
+
+        let tid = activity.thread_id.clone();
+        self.in_flight.lock().unwrap().mark_thread_cancelled(&tid);
+
+        let kind = {
+            let map = self.sessions.lock().unwrap();
+            map.get(&tid).map(|t| t.agent_kind.clone())
+        }
+        .or_else(|| {
+            let state = self.app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            store.get(&tid).map(|t| t.agent_kind.clone())
+        })
+        .or_else(|| AgentKind::from_str(&activity.agent_kind));
+
+        if let Some(kind) = kind {
+            let state = self.app.state::<AppState>();
+            cancel_thread_by_kind(&state, &tid, &kind).await;
+        }
+
+        let still_tracked_running = {
+            let map = self.sessions.lock().unwrap();
+            map.get(&tid)
+                .is_some_and(|track| track.signal_tx.borrow().running)
+        };
+        if !still_tracked_running {
+            let now = now_ms();
+            let updated = self.update(|file| {
+                if let Some(act) = file.activities.iter_mut().find(|a| a.id == activity_id) {
+                    if act.status.is_active() {
+                        act.status = DelegationStatus::Cancelled;
+                        act.updated_at = now;
+                        act.finished_at = Some(now);
+                        return Ok(Some(act.clone()));
+                    }
+                }
+                Ok(None)
+            })?;
+            if let Some(act) = updated {
+                self.emit_activity(&act);
+                self.emit_changed("activity_cancelled");
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn cancel_by_request_id(&self, client_request_id: &str) {
+        let maybe_tid = self.in_flight.lock().unwrap().cancel(client_request_id);
+        let Some(tid) = maybe_tid else {
+            return;
+        };
+        let kind = {
+            let map = self.sessions.lock().unwrap();
+            map.get(&tid).map(|t| t.agent_kind.clone())
+        }
+        .or_else(|| {
+            let state = self.app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            store.get(&tid).map(|t| t.agent_kind.clone())
+        });
+        if let Some(kind) = kind {
+            let state = self.app.state::<AppState>();
+            cancel_thread_by_kind(&state, &tid, &kind).await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_call(
+        self: &Arc<Self>,
+        arguments: Value,
+        context_token_header: Option<String>,
+        direct_thread_id: Option<String>,
+        client_request_id: Option<String>,
+        progress_tx: Option<mpsc::UnboundedSender<String>>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<Value, String> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("run");
+
+        let commander_thread_id = resolve_commander_thread_id(
+            &arguments,
+            context_token_header.as_deref(),
+            direct_thread_id.as_deref(),
+        );
+        let session_config = commander_thread_id
+            .as_deref()
+            .and_then(|tid| self.get_session_config(tid));
+
+        match action {
+            "get_config" => Ok(self.action_get_config(
+                commander_thread_id.as_deref(),
+                session_config.as_ref(),
+            )),
+            "list_models" => Ok(self.action_list_models(
+                commander_thread_id.as_deref(),
+                session_config.as_ref(),
+            )),
+            "list_sessions" => {
+                Ok(self.action_list_sessions(&arguments, commander_thread_id.as_deref()))
+            }
+            "run" => {
+                self.action_run(
+                    &arguments,
+                    commander_thread_id.as_deref(),
+                    session_config.as_ref(),
+                    client_request_id.as_deref(),
+                    progress_tx,
+                    cancelled,
+                )
+                .await
+            }
+            "status" => {
+                self.action_status(&arguments, progress_tx, cancelled).await
+            }
+            "read" => self.action_read(&arguments),
+            "cancel" => self.action_cancel(&arguments).await,
+            "close" => self.action_close(&arguments).await,
+            other => Err(format!(
+                "不支持的 action：{other}（可选 get_config / list_models / list_sessions / run / status / read / cancel / close）"
+            )),
+        }
+    }
+
+    fn format_target_json(
+        &self,
+        target: &DelegateTarget,
+        active_sticky: &HashMap<String, String>,
+    ) -> Value {
+        let bound_tid = match target.mode {
+            DelegateTargetMode::ExistingThread => {
+                (!target.target_thread_id.is_empty()).then(|| target.target_thread_id.clone())
+            }
+            DelegateTargetMode::Model => active_sticky
+                .get(&target.alias.to_ascii_lowercase())
+                .cloned(),
+        };
+        json!({
+            "id": target.id,
+            "alias": target.alias,
+            "name": target.name,
+            "mode": target.mode,
+            "runner": target.runner.as_str(),
+            "model": target.model,
+            "reasoning_effort": target.reasoning_effort,
+            "target_thread_id": target.target_thread_id,
+            "role_note": target.role_note,
+            "reuse_session": target.reuse_session,
+            "auto_confirm": target.auto_confirm,
+            "session_id": bound_tid,
+            "thread_id": bound_tid,
+        })
+    }
+
+    fn action_get_config(
+        &self,
+        commander_thread_id: Option<&str>,
+        session_config: Option<&SessionDelegateConfig>,
+    ) -> Value {
+        let Some(cfg) = session_config else {
+            return json!({
+                "commander_thread_id": commander_thread_id,
+                "enabled": false,
+                "targets": [],
+                "stages": [],
+            });
+        };
+        let active_sticky = commander_thread_id
+            .map(|tid| self.active_sticky_threads_for(tid))
+            .unwrap_or_default();
+        let targets: Vec<Value> = cfg
+            .targets
+            .iter()
+            .map(|t| self.format_target_json(t, &active_sticky))
+            .collect();
+        let stages: Vec<Value> = cfg
+            .stages
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "owner": s.owner,
+                    "target_alias": s.target_alias,
+                    "note": s.note,
+                })
+            })
+            .collect();
+        let mut payload = json!({
+            "commander_thread_id": cfg.thread_id,
+            "enabled": cfg.enabled,
+            "revision": cfg.revision,
+            "updated_at": cfg.updated_at,
+            "targets": targets,
+            "stages": stages,
+        });
+        if cfg.enabled {
+            payload["brief"] = json!(build_commander_brief(cfg, &active_sticky));
+        }
+        payload
+    }
+
+    fn action_list_models(
+        &self,
+        commander_thread_id: Option<&str>,
+        session_config: Option<&SessionDelegateConfig>,
+    ) -> Value {
+        let state = self.app.state::<AppState>();
+        let lyra_enabled = state.agent_enabled(&AgentKind::Lyra);
+        let agy_enabled = state.agent_enabled(&AgentKind::Antigravity);
+        let lyra_models = if lyra_enabled {
+            collect_model_choices(&state, AgentKind::Lyra)
+        } else {
+            Vec::new()
+        };
+        let agy_models = if agy_enabled {
+            collect_model_choices(&state, AgentKind::Antigravity)
+        } else {
+            Vec::new()
+        };
+
+        let mut enabled_backends = Vec::new();
+        if lyra_enabled {
+            enabled_backends.push("lyra");
+        }
+        if agy_enabled {
+            enabled_backends.push("antigravity");
+        }
+
+        let mut payload = json!({
+            "enabled_backends": enabled_backends,
+            "models": {
+                "lyra": lyra_models.iter().map(|m| json!({ "id": m.value, "name": m.name })).collect::<Vec<_>>(),
+                "antigravity": agy_models.iter().map(|m| json!({ "id": m.value, "name": m.name })).collect::<Vec<_>>(),
+            }
+        });
+
+        if let Some(cfg) = session_config.filter(|c| c.enabled) {
+            let active_sticky = commander_thread_id
+                .map(|tid| self.active_sticky_threads_for(tid))
+                .unwrap_or_default();
+            let targets: Vec<Value> = cfg
+                .targets
+                .iter()
+                .map(|t| self.format_target_json(t, &active_sticky))
+                .collect();
+            payload["configured_targets"] = Value::Array(targets);
+            payload["commander_thread_id"] = json!(cfg.thread_id);
+        }
+        payload
+    }
+
+    fn action_list_sessions(
+        &self,
+        arguments: &Value,
+        commander_thread_id: Option<&str>,
+    ) -> Value {
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_LIST_SESSIONS_LIMIT as u64)
+            .clamp(1, MAX_LIST_SESSIONS_LIMIT as u64) as usize;
+        let query = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let mut candidates: Vec<Value> = store
+            .threads
+            .iter()
+            .filter(|t| {
+                !t.terminal_thread
+                    && !t.subagent
+                    && !t.employee_thread
+                    && !t.experience_thread
+                    && t.agent_kind.is_supported()
+                    && commander_thread_id != Some(t.id.as_str())
+            })
+            .filter(|t| {
+                let Some(ref q) = query else {
+                    return true;
+                };
+                t.title.to_ascii_lowercase().contains(q)
+                    || t.cwd.to_ascii_lowercase().contains(q)
+                    || t.model
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(q)
+            })
+            .map(|t| {
+                let running = crate::is_running(&state, t);
+                let user_turns = t
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, Item::User { .. }))
+                    .count();
+                json!({
+                    "session_id": t.id,
+                    "thread_id": t.id,
+                    "title": t.title,
+                    "agent_kind": t.agent_kind.as_str(),
+                    "model": t.model.clone().unwrap_or_default(),
+                    "cwd": t.cwd,
+                    "running": running,
+                    "turns": user_turns,
+                    "updated_at": t.updated_at,
+                })
+            })
+            .collect();
+
+        candidates.sort_by(|a, b| {
+            let ta = a["updated_at"].as_i64().unwrap_or(0);
+            let tb = b["updated_at"].as_i64().unwrap_or(0);
+            tb.cmp(&ta)
+        });
+        let total = candidates.len();
+        candidates.truncate(limit);
+
+        json!({
+            "sessions": candidates,
+            "total": total,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn action_run(
+        self: &Arc<Self>,
+        arguments: &Value,
+        commander_thread_id: Option<&str>,
+        session_config: Option<&SessionDelegateConfig>,
+        client_request_id: Option<&str>,
+        progress_tx: Option<mpsc::UnboundedSender<String>>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<Value, String> {
+        let raw_prompt = arguments
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if raw_prompt.is_empty() {
+            return Err("action=run 时必须提供非空的 prompt".into());
+        }
+
+        if let Some(req_id) = client_request_id.filter(|s| !s.is_empty()) {
+            if self.in_flight.lock().unwrap().consume_pre_cancelled(req_id) {
+                return Ok(json!({
+                    "status": "cancelled",
+                    "turns": 0,
+                    "tool_steps": 0,
+                    "recent_steps": [],
+                    "summary": "委派任务在启动前已被取消。",
+                    "output": "",
+                }));
+            }
+        }
+
+        let worker_arg = arguments
+            .get("worker")
+            .or_else(|| arguments.get("target"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let agent_kind_arg = arguments
+            .get("agent_kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model_arg = arguments
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effort_arg = arguments
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_session_id = extract_session_id_arg(arguments);
+        let cwd_arg = arguments
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let title_arg = arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let system_prompt_arg = arguments
+            .get("system_prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let wait_sec = arguments
+            .get("wait_sec")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_RUN_WAIT_SEC)
+            .clamp(1, MAX_WAIT_SEC);
+        let auto_confirm_arg = arguments.get("auto_confirm").and_then(Value::as_bool);
+        let new_session = arguments
+            .get("new_session")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let active_config = session_config.filter(|c| c.enabled);
+
+        // 1. Resolve target from active SessionDelegateConfig:
+        //    - Explicit `worker` alias -> match in `config.targets`
+        //    - Omitted `worker`, `model`, and `session_id` -> default to primary target `config.targets[0]`
+        let matched_target: Option<&DelegateTarget> = if let Some(alias) = worker_arg {
+            let cfg = active_config.ok_or_else(|| {
+                "当前会话未启用指挥配置，无法按 worker 别名调用；请直接传入 model / session_id，或先在当前会话中启用指挥配置".to_string()
+            })?;
+            let found = cfg
+                .targets
+                .iter()
+                .find(|t| t.alias.eq_ignore_ascii_case(alias) || t.name.eq_ignore_ascii_case(alias));
+            match found {
+                Some(t) => Some(t),
+                None => {
+                    let available: Vec<&str> =
+                        cfg.targets.iter().map(|t| t.alias.as_str()).collect();
+                    return Err(format!(
+                        "未找到目标「{alias}」。当前会话已配置目标：[{}]",
+                        available.join(", ")
+                    ));
+                }
+            }
+        } else if model_arg.is_none() && explicit_session_id.is_none() {
+            match (agent_kind_arg, active_config.and_then(|c| c.targets.first())) {
+                (None, Some(primary)) => Some(primary),
+                (Some(raw_kind), Some(primary)) if primary.mode == DelegateTargetMode::Model => {
+                    if parse_delegate_agent_kind(raw_kind)
+                        .map(|k| k == runner_to_agent_kind(primary.runner))
+                        .unwrap_or(false)
+                    {
+                        Some(primary)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let state = self.app.state::<AppState>();
+
+        // 2. Resolve whether to drive an explicit/configured existing thread, continue a persisted
+        //    sticky thread (default unless `reuse_session == false` or `new_session == true`),
+        //    or create a fresh child thread.
+        let mut pre_resolved_model_plan: Option<(AgentKind, Option<String>, bool, Option<String>)> =
+            None;
+        let existing_target_tid: Option<String> = if let Some(sid) = explicit_session_id {
+            Some(sid)
+        } else if let Some(t) =
+            matched_target.filter(|t| t.mode == DelegateTargetMode::ExistingThread)
+        {
+            let tid = t.target_thread_id.trim();
+            if tid.is_empty() {
+                return Err(format!(
+                    "目标「{}」配置为已有会话模式，但未指定目标会话 ID",
+                    t.alias
+                ));
+            }
+            Some(tid.to_string())
+        } else {
+            // Model target (configured or standalone): resolve backend & model up front so
+            // sticky continuation works consistently across turns and restarts.
+            let target_kind = if let Some(raw_kind) = agent_kind_arg {
+                parse_delegate_agent_kind(raw_kind)?
+            } else if let Some(t) = matched_target {
+                runner_to_agent_kind(t.runner)
+            } else {
+                AgentKind::Lyra
+            };
+            if !state.agent_enabled(&target_kind) {
+                return Err(format!(
+                    "目标后端「{}」未在 Nova 设置中启用，请先在设置中开启",
+                    target_kind.label()
+                ));
+            }
+            let raw_model_query = model_arg
+                .or_else(|| {
+                    matched_target
+                        .map(|t| t.model.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("");
+            let resolved_model = resolve_target_model(&state, &target_kind, raw_model_query)?;
+
+            let (should_persist_sticky, sticky_key) = match matched_target {
+                Some(t) => (t.reuse_session, Some(t.alias.to_ascii_lowercase())),
+                None => {
+                    let key = resolved_model
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(target_kind.as_str())
+                        .to_ascii_lowercase();
+                    (true, Some(key))
+                }
+            };
+
+            let sticky_hit = if should_persist_sticky && !new_session {
+                if let (Some(cmd_tid), Some(ref skey)) = (commander_thread_id, &sticky_key) {
+                    self.get_sticky_thread(cmd_tid, skey).filter(|tid| {
+                        if tid == cmd_tid {
+                            return false;
+                        }
+                        let store = state.store.lock().unwrap();
+                        store.get(tid).is_some_and(|th| {
+                            !th.terminal_thread
+                                && !th.subagent
+                                && !th.employee_thread
+                                && !th.experience_thread
+                                && th.agent_kind == target_kind
+                        })
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            pre_resolved_model_plan = Some((
+                target_kind,
+                resolved_model,
+                should_persist_sticky,
+                sticky_key,
+            ));
+            sticky_hit
+        };
+
+        // Guard against self-targeting in all paths.
+        if let (Some(cmd_tid), Some(ref tgt_tid)) = (commander_thread_id, &existing_target_tid) {
+            if cmd_tid == tgt_tid {
+                return Err(
+                    "不能指挥当前会话自身（会造成自我死锁），请选择其他已有会话或按模型新建子会话"
+                        .into(),
+                );
+            }
+        }
+
+        let auto_confirm = auto_confirm_arg
+            .unwrap_or_else(|| matched_target.is_some_and(|t| t.auto_confirm));
+        let target_agy_account_id = matched_target
+            .map(|t| t.agy_account_id.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let resolved_effort = effort_arg.or_else(|| {
+            matched_target
+                .map(|t| t.reasoning_effort.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let cmd_tid_str = commander_thread_id.unwrap_or("").to_string();
+
+        let is_new_session;
+        let (
+            thread_id,
+            effective_kind,
+            effective_model,
+            target_alias,
+            target_name,
+            start_item_id,
+            generation,
+            signal_tx,
+            mut signal_rx,
+            turns,
+            activity_id,
+            activity_started_at,
+        ) = if let Some(existing_tid) = existing_target_tid {
+            is_new_session = false;
+            // Inspect thread kind & title before preparing so we resolve optional model override
+            // against the thread's actual backend without clobbering existing_thread models.
+            let (thread_kind, thread_title, thread_model) = {
+                let store = state.store.lock().unwrap();
+                let th = store
+                    .get(&existing_tid)
+                    .ok_or_else(|| format!("指定的目标会话不存在：{existing_tid}"))?;
+                (th.agent_kind.clone(), th.title.clone(), th.model.clone())
+            };
+            if !thread_kind.is_supported() {
+                return Err("该会话后端不可用".into());
+            }
+            if !state.agent_enabled(&thread_kind) {
+                return Err(format!(
+                    "目标后端「{}」未在 Nova 设置中启用，请先在设置中开启",
+                    thread_kind.label()
+                ));
+            }
+            let model_override = if let Some((_, pre_model, _, _)) = pre_resolved_model_plan.take()
+            {
+                pre_model
+            } else if let Some(m_query) = model_arg {
+                resolve_target_model(&state, &thread_kind, m_query)?
+            } else if let Some(t) = matched_target.filter(|t| {
+                t.mode == DelegateTargetMode::Model
+                    && runner_to_agent_kind(t.runner) == thread_kind
+            }) {
+                if !t.model.trim().is_empty() {
+                    resolve_target_model(&state, &thread_kind, &t.model)?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let provisional_alias = matched_target.map(|t| t.alias.clone()).unwrap_or_else(|| {
+                short_model_label(
+                    model_override.as_deref().or(thread_model.as_deref()),
+                    &thread_kind,
+                )
+            });
+            let provisional_name = matched_target
+                .map(|t| {
+                    if !t.name.is_empty() {
+                        t.name.clone()
+                    } else if !thread_title.is_empty() {
+                        thread_title.clone()
+                    } else {
+                        t.alias.clone()
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if !thread_title.is_empty() {
+                        thread_title
+                    } else {
+                        provisional_alias.clone()
+                    }
+                });
+
+            self.prepare_existing_session(
+                &existing_tid,
+                model_override.as_deref(),
+                resolved_effort.as_deref(),
+                target_agy_account_id.as_deref(),
+                &provisional_alias,
+                &provisional_name,
+                &cmd_tid_str,
+            )?
+        } else {
+            is_new_session = true;
+            let (target_kind, resolved_model, should_persist_sticky, sticky_key) =
+                match pre_resolved_model_plan.take() {
+                    Some(plan) => plan,
+                    None => {
+                        let kind = if let Some(raw_kind) = agent_kind_arg {
+                            parse_delegate_agent_kind(raw_kind)?
+                        } else if let Some(t) = matched_target {
+                            runner_to_agent_kind(t.runner)
+                        } else {
+                            AgentKind::Lyra
+                        };
+                        if !state.agent_enabled(&kind) {
+                            return Err(format!(
+                                "目标后端「{}」未在 Nova 设置中启用，请先在设置中开启",
+                                kind.label()
+                            ));
+                        }
+                        let raw_q = model_arg
+                            .or_else(|| {
+                                matched_target
+                                    .map(|t| t.model.as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .unwrap_or("");
+                        let model = resolve_target_model(&state, &kind, raw_q)?;
+                        let (persist, key) = match matched_target {
+                            Some(t) => (t.reuse_session, Some(t.alias.to_ascii_lowercase())),
+                            None => (
+                                true,
+                                Some(
+                                    model
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(kind.as_str())
+                                        .to_ascii_lowercase(),
+                                ),
+                            ),
+                        };
+                        (kind, model, persist, key)
+                    }
+                };
+
+            let alias = matched_target
+                .map(|t| t.alias.clone())
+                .unwrap_or_else(|| short_model_label(resolved_model.as_deref(), &target_kind));
+            let name = matched_target
+                .map(|t| {
+                    if !t.name.is_empty() {
+                        t.name.clone()
+                    } else {
+                        t.alias.clone()
+                    }
+                })
+                .unwrap_or_else(|| alias.clone());
+
+            let effective_cwd = if let Some(dir) = cwd_arg {
+                if !Path::new(&dir).is_dir() {
+                    return Err(format!("指定的工作目录不存在：{dir}"));
+                }
+                dir
+            } else if let Some(cmd_cwd) = commander_thread_id.and_then(|cmd_tid| {
+                let store = state.store.lock().unwrap();
+                store
+                    .get(cmd_tid)
+                    .map(|t| t.cwd.clone())
+                    .filter(|d| !d.is_empty() && Path::new(d).is_dir())
+            }) {
+                cmd_cwd
+            } else {
+                crate::remote::make_scratch_dir()?
+            };
+
+            let parent_thread_id = commander_thread_id.map(str::to_string);
+
+            let created = crate::create_thread(
+                self.app.clone(),
+                self.app.state(),
+                effective_cwd,
+                Some(target_kind.clone()),
+                resolved_model.clone(),
+                Some("build".into()),
+                resolved_effort.clone(),
+                Some(false),
+                Some(false),
+                None,
+                None,
+                parent_thread_id,
+                None,
+            )
+            .await?;
+
+            let tid = created.id.clone();
+            let display_title = match title_arg {
+                Some(custom) if custom.starts_with('[') => custom,
+                Some(custom) => format!("[指挥·{name}] {custom}"),
+                None => format!("[指挥·{name}] {}", summarize_title(&raw_prompt)),
+            };
+            {
+                let mut store = state.store.lock().unwrap();
+                if let Some(t) = store.get_mut(&tid) {
+                    t.title = display_title;
+                    t.title_locked = true;
+                    if target_kind == AgentKind::Antigravity {
+                        if let Some(ref acc) = target_agy_account_id {
+                            t.acp_account_id = Some(acc.clone());
+                        }
+                    }
+                    store.save_thread(&tid);
+                }
+            }
+            let _ = self.app.emit(EV_THREADS, json!({}));
+
+            if should_persist_sticky {
+                if let (Some(cmd_tid), Some(ref skey)) = (commander_thread_id, &sticky_key) {
+                    self.set_sticky_thread(cmd_tid, skey, &tid);
+                }
+            }
+
+            let eff_model = resolved_model.clone().unwrap_or_default();
+            let act_id = uuid::Uuid::new_v4().to_string();
+            let act_started = now_ms();
+            let (tx, rx) = watch::channel(RunSignal {
+                generation: 1,
+                running: true,
+                cancelled: false,
+                launch_error: None,
+            });
+            self.sessions.lock().unwrap().insert(
+                tid.clone(),
+                DelegatedSessionTrack {
+                    agent_kind: target_kind.clone(),
+                    model: eff_model.clone(),
+                    target_alias: alias.clone(),
+                    target_name: name.clone(),
+                    commander_thread_id: cmd_tid_str.clone(),
+                    activity_id: act_id.clone(),
+                    activity_started_at: act_started,
+                    last_start_item_id: 0,
+                    last_started_at: Instant::now(),
+                    turns: 1,
+                    generation: 1,
+                    signal_tx: tx.clone(),
+                },
+            );
+            (
+                tid,
+                target_kind,
+                eff_model,
+                alias,
+                name,
+                0,
+                1,
+                tx,
+                rx,
+                1u32,
+                act_id,
+                act_started,
+            )
+        };
+
+        // 3. Register in-flight request (honors pre-cancel race).
+        if let Some(req_id) = client_request_id.filter(|s| !s.is_empty()) {
+            let allowed = self.in_flight.lock().unwrap().register(req_id, &thread_id);
+            if !allowed {
+                signal_tx.send_replace(RunSignal {
+                    generation,
+                    running: false,
+                    cancelled: true,
+                    launch_error: None,
+                });
+                return Ok(json!({
+                    "session_id": thread_id,
+                    "thread_id": thread_id,
+                    "worker": target_alias,
+                    "agent_kind": effective_kind.as_str(),
+                    "model": effective_model,
+                    "turns": turns,
+                    "status": "cancelled",
+                    "tool_steps": 0,
+                    "recent_steps": [],
+                    "summary": "委派任务在启动前已被取消。",
+                    "output": "",
+                }));
+            }
+        } else {
+            self.in_flight
+                .lock()
+                .unwrap()
+                .clear_thread_cancelled(&thread_id);
+        }
+
+        // 4. Persist live DelegationActivity & notify frontend.
+        let turn_started_ms = now_ms();
+        let prompt_preview = truncate_preview(&raw_prompt, MAX_PREVIEW_CHARS);
+        self.record_activity(
+            DelegationActivity {
+                id: activity_id.clone(),
+                commander_thread_id: cmd_tid_str.clone(),
+                target_alias: target_alias.clone(),
+                target_name: target_name.clone(),
+                agent_kind: effective_kind.as_str().to_string(),
+                model: effective_model.clone(),
+                thread_id: thread_id.clone(),
+                status: DelegationStatus::Running,
+                turns,
+                prompt_preview: prompt_preview.clone(),
+                output_preview: String::new(),
+                error: None,
+                started_at: activity_started_at,
+                updated_at: turn_started_ms,
+                finished_at: None,
+            },
+            "activity_started",
+        );
+
+        // 5. Compose prompt with target role_note (on first turn) and optional system_prompt.
+        let mut prefix_blocks = Vec::new();
+        if is_new_session || turns == 1 {
+            if let Some(role) = matched_target
+                .map(|t| t.role_note.trim())
+                .filter(|s| !s.is_empty())
+            {
+                prefix_blocks.push(format!("[角色说明 · {target_name}]\n{role}"));
+            }
+        }
+        if let Some(sys) = system_prompt_arg {
+            prefix_blocks.push(format!("[附加指令]\n{sys}"));
+        }
+        let final_prompt = if prefix_blocks.is_empty() {
+            raw_prompt.clone()
+        } else {
+            format!("{}\n\n[委派任务]\n{raw_prompt}", prefix_blocks.join("\n\n"))
+        };
+
+        // 6. Spawn background execution.
+        let rt_bg = self.clone();
+        let app_bg = self.app.clone();
+        let tid_bg = thread_id.clone();
+        let kind_bg = effective_kind.clone();
+        let req_id_bg = client_request_id.map(str::to_string);
+        let act_id_bg = activity_id.clone();
+        let cmd_tid_bg = cmd_tid_str.clone();
+        let alias_bg = target_alias.clone();
+        let name_bg = target_name.clone();
+        let model_bg = effective_model.clone();
+        let prompt_preview_bg = prompt_preview;
+
+        tauri::async_runtime::spawn(async move {
+            let cancelled_before_start = rt_bg
+                .in_flight
+                .lock()
+                .unwrap()
+                .is_thread_cancelled(&tid_bg);
+
+            let mut launch_error: Option<String> = None;
+            if !cancelled_before_start {
+                let state = app_bg.state::<AppState>();
+                match kind_bg {
+                    AgentKind::Lyra => {
+                        let lyra = state.lyra.clone();
+                        let opts = PromptRunOptions {
+                            max_tool_rounds: Some(DEFAULT_MAX_TOOL_ROUNDS),
+                            confirm_mode: auto_confirm.then(|| "off".to_string()),
+                            auto_confirm_high_risk: Some(auto_confirm),
+                            ..Default::default()
+                        };
+                        lyra.run_prompt_with_options(tid_bg.clone(), final_prompt, Vec::new(), opts)
+                            .await;
+                    }
+                    AgentKind::Antigravity => {
+                        let agy = state.antigravity.clone();
+                        if let Some(epoch) = agy.try_reserve_run(&tid_bg) {
+                            agy.run_prompt_reserved(tid_bg.clone(), epoch, final_prompt, Vec::new())
+                                .await;
+                        } else {
+                            launch_error = Some("Antigravity 会话当前正在运行中".into());
+                        }
+                    }
+                    _ => {
+                        launch_error = Some("目标后端不受支持".into());
+                    }
+                }
+            }
+
+            let cancelled_flag = cancelled_before_start
+                || rt_bg
+                    .in_flight
+                    .lock()
+                    .unwrap()
+                    .is_thread_cancelled(&tid_bg);
+
+            signal_tx.send_replace(RunSignal {
+                generation,
+                running: false,
+                cancelled: cancelled_flag,
+                launch_error: launch_error.clone(),
+            });
+
+            let outcome = inspect_thread_turn(&app_bg, &tid_bg, start_item_id);
+            let (status, err_opt, change_reason) = if cancelled_flag
+                || outcome.stop_reason.as_deref() == Some("cancelled")
+            {
+                (DelegationStatus::Cancelled, None, "activity_cancelled")
+            } else if let Some(err) = launch_error.or(outcome.error.clone()) {
+                (DelegationStatus::Failed, Some(err), "activity_failed")
+            } else if outcome.stop_reason.as_deref() == Some("error") {
+                (
+                    DelegationStatus::Failed,
+                    Some("委派执行出错".into()),
+                    "activity_failed",
+                )
+            } else {
+                (DelegationStatus::Completed, None, "activity_completed")
+            };
+
+            let finished = now_ms();
+            rt_bg.record_activity(
+                DelegationActivity {
+                    id: act_id_bg,
+                    commander_thread_id: cmd_tid_bg,
+                    target_alias: alias_bg,
+                    target_name: name_bg,
+                    agent_kind: kind_bg.as_str().to_string(),
+                    model: model_bg,
+                    thread_id: tid_bg.clone(),
+                    status,
+                    turns,
+                    prompt_preview: prompt_preview_bg,
+                    output_preview: truncate_preview(&outcome.output, MAX_PREVIEW_CHARS),
+                    error: err_opt,
+                    started_at: activity_started_at,
+                    updated_at: finished,
+                    finished_at: Some(finished),
+                },
+                change_reason,
+            );
+
+            if let Some(req_id) = req_id_bg {
+                rt_bg
+                    .in_flight
+                    .lock()
+                    .unwrap()
+                    .unregister(&req_id, Some(&tid_bg));
+            } else {
+                rt_bg
+                    .in_flight
+                    .lock()
+                    .unwrap()
+                    .clear_thread_cancelled(&tid_bg);
+            }
+        });
+
+        // 7. Await completion up to wait_sec, streaming progress updates and honoring cancellation.
+        let was_cancelled = self
+            .wait_for_session_turn(
+                &thread_id,
+                &effective_kind,
+                start_item_id,
+                generation,
+                &mut signal_rx,
+                Duration::from_secs(wait_sec),
+                progress_tx,
+                cancelled,
+            )
+            .await;
+
+        if was_cancelled {
+            return Ok(json!({
+                "session_id": thread_id,
+                "thread_id": thread_id,
+                "worker": target_alias,
+                "agent_kind": effective_kind.as_str(),
+                "model": effective_model,
+                "turns": turns,
+                "status": "cancelled",
+                "elapsed_ms": now_ms().saturating_sub(turn_started_ms).max(0),
+                "tool_steps": 0,
+                "recent_steps": [],
+                "summary": "委派任务已被取消。",
+                "output": "",
+            }));
+        }
+
+        let sig = signal_rx.borrow().clone();
+        let sig_running = sig.generation >= generation && sig.running;
+        let (sig_cancelled, sig_launch_error) = if sig.generation >= generation && !sig.running {
+            (sig.cancelled, sig.launch_error)
+        } else {
+            (false, None)
+        };
+
+        Ok(self.build_session_report(
+            &thread_id,
+            &target_alias,
+            &effective_kind,
+            &effective_model,
+            turns,
+            start_item_id,
+            turn_started_ms,
+            sig_running,
+            sig_cancelled,
+            sig_launch_error,
+        ))
+    }
+
+    async fn action_status(
+        self: &Arc<Self>,
+        arguments: &Value,
+        progress_tx: Option<mpsc::UnboundedSender<String>>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<Value, String> {
+        let session_id = extract_session_id_arg(arguments)
+            .ok_or_else(|| "action=status 时必须提供 session_id".to_string())?;
+        let wait_sec = arguments
+            .get("wait_sec")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_STATUS_WAIT_SEC)
+            .min(MAX_WAIT_SEC);
+
+        let track_info = {
+            let map = self.sessions.lock().unwrap();
+            map.get(&session_id).map(|t| {
+                (
+                    t.agent_kind.clone(),
+                    t.model.clone(),
+                    t.target_alias.clone(),
+                    t.turns,
+                    t.last_start_item_id,
+                    t.generation,
+                    t.signal_tx.subscribe(),
+                    t.last_started_at.elapsed().as_millis() as i64,
+                )
+            })
+        };
+
+        if let Some((kind, model, alias, turns, start_item_id, generation, mut signal_rx, elapsed)) =
+            track_info
+        {
+            if wait_sec > 0 {
+                let _ = self
+                    .wait_for_session_turn(
+                        &session_id,
+                        &kind,
+                        start_item_id,
+                        generation,
+                        &mut signal_rx,
+                        Duration::from_secs(wait_sec),
+                        progress_tx,
+                        cancelled,
+                    )
+                    .await;
+            }
+            let sig = signal_rx.borrow().clone();
+            let sig_running = sig.generation >= generation && sig.running;
+            let (sig_cancelled, sig_launch_error) = if sig.generation >= generation && !sig.running
+            {
+                (sig.cancelled, sig.launch_error)
+            } else {
+                (false, None)
+            };
+            return Ok(self.build_session_report(
+                &session_id,
+                &alias,
+                &kind,
+                &model,
+                turns,
+                start_item_id,
+                now_ms().saturating_sub(elapsed),
+                sig_running,
+                sig_cancelled,
+                sig_launch_error,
+            ));
+        }
+
+        // Fallback: session might exist in ThreadStore from before restart or created outside delegate.
+        let state = self.app.state::<AppState>();
+        let (kind, model, turns) = {
+            let store = state.store.lock().unwrap();
+            let thread = store
+                .get(&session_id)
+                .ok_or_else(|| format!("委派会话不存在：{session_id}"))?;
+            let user_turns = thread
+                .items
+                .iter()
+                .filter(|item| matches!(item, Item::User { .. }))
+                .count() as u32;
+            (
+                thread.agent_kind.clone(),
+                thread.model.clone().unwrap_or_default(),
+                user_turns,
+            )
+        };
+        let alias = short_model_label(Some(&model), &kind);
+        Ok(self.build_session_report(
+            &session_id,
+            &alias,
+            &kind,
+            &model,
+            turns,
+            0,
+            now_ms(),
+            false,
+            false,
+            None,
+        ))
+    }
+
+    fn action_read(&self, arguments: &Value) -> Result<Value, String> {
+        let session_id = extract_session_id_arg(arguments)
+            .ok_or_else(|| "action=read 时必须提供 session_id".to_string())?;
+        let max_chars = arguments
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .unwrap_or(16_000)
+            .clamp(500, 100_000) as usize;
+        let last_turns = arguments
+            .get("last_turns")
+            .and_then(Value::as_u64)
+            .unwrap_or(3)
+            .clamp(1, 20) as usize;
+
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let thread = store
+            .get(&session_id)
+            .ok_or_else(|| format!("会话不存在：{session_id}"))?;
+        let running = crate::is_running(&state, thread);
+
+        // Group items into turns starting at each Item::User.
+        let mut turns: Vec<(String, Vec<String>, usize, Vec<String>)> = Vec::new();
+        for item in &thread.items {
+            match item {
+                Item::User { text, .. } => {
+                    turns.push((text.clone(), Vec::new(), 0, Vec::new()));
+                }
+                Item::Assistant { text, .. } if !text.trim().is_empty() => {
+                    if turns.is_empty() {
+                        turns.push((String::new(), Vec::new(), 0, Vec::new()));
+                    }
+                    turns.last_mut().unwrap().1.push(text.trim().to_string());
+                }
+                Item::Tool { .. } => {
+                    if let Some(t) = turns.last_mut() {
+                        t.2 += 1;
+                    }
+                }
+                Item::System { text, level, .. } if level == "error" && !text.trim().is_empty() => {
+                    if let Some(t) = turns.last_mut() {
+                        t.3.push(text.trim().to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let total_turns = turns.len();
+        let start_idx = total_turns.saturating_sub(last_turns);
+        let selected = &turns[start_idx..];
+
+        let mut sections = Vec::new();
+        for (offset, (user, assistants, tool_count, errors)) in selected.iter().enumerate() {
+            let turn_no = start_idx + offset + 1;
+            let mut block = format!("=== Turn {turn_no} ===\n");
+            if !user.is_empty() {
+                block.push_str(&format!("[User]\n{}\n\n", truncate_tail(user, 2000)));
+            }
+            if *tool_count > 0 {
+                block.push_str(&format!("[Tools executed: {tool_count}]\n"));
+            }
+            if !assistants.is_empty() {
+                block.push_str(&format!("[Assistant]\n{}\n", assistants.join("\n\n")));
+            }
+            if !errors.is_empty() {
+                block.push_str(&format!("[Errors]\n{}\n", errors.join("\n")));
+            }
+            sections.push(block);
+        }
+        let combined = truncate_tail(&sections.join("\n"), max_chars);
+        let latest_output = turns
+            .last()
+            .map(|(_, assistants, _, _)| assistants.join("\n\n"))
+            .unwrap_or_default();
+
+        Ok(json!({
+            "session_id": session_id,
+            "thread_id": session_id,
+            "running": running,
+            "title": thread.title,
+            "agent_kind": thread.agent_kind.as_str(),
+            "model": thread.model.clone().unwrap_or_default(),
+            "turns_returned": selected.len(),
+            "total_turns": total_turns,
+            "latest_output": truncate_tail(&latest_output, max_chars),
+            "content": combined,
+        }))
+    }
+
+    async fn action_cancel(&self, arguments: &Value) -> Result<Value, String> {
+        let session_id = extract_session_id_arg(arguments);
+        let client_req_id = arguments
+            .get("client_request_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let tid = match (session_id, client_req_id) {
+            (Some(sid), _) => sid,
+            (None, Some(req_id)) => match self.in_flight.lock().unwrap().cancel(&req_id) {
+                Some(tid) => tid,
+                None => {
+                    return Ok(json!({
+                        "status": "cancelled",
+                        "summary": "已登记取消请求，将在任务启动前中止。",
+                    }));
+                }
+            },
+            (None, None) => {
+                return Err("action=cancel 时必须提供 session_id 或 client_request_id".into());
+            }
+        };
+
+        self.in_flight.lock().unwrap().mark_thread_cancelled(&tid);
+        let state = self.app.state::<AppState>();
+        let kind = {
+            let store = state.store.lock().unwrap();
+            store
+                .get(&tid)
+                .map(|t| t.agent_kind.clone())
+                .ok_or_else(|| format!("委派会话不存在：{tid}"))?
+        };
+        cancel_thread_by_kind(&state, &tid, &kind).await;
+
+        Ok(json!({
+            "session_id": tid,
+            "thread_id": tid,
+            "status": "cancelled",
+            "summary": "已请求中断委派任务。",
+        }))
+    }
+
+    async fn action_close(&self, arguments: &Value) -> Result<Value, String> {
+        let session_id = extract_session_id_arg(arguments)
+            .ok_or_else(|| "action=close 时必须提供 session_id".to_string())?;
+
+        let state = self.app.state::<AppState>();
+        let kind = {
+            let store = state.store.lock().unwrap();
+            store.get(&session_id).map(|t| t.agent_kind.clone())
+        };
+        if let Some(kind) = kind {
+            cancel_thread_by_kind(&state, &session_id, &kind).await;
+            match kind {
+                AgentKind::Lyra => state.lyra.forget_session_of_thread(&session_id),
+                AgentKind::Antigravity => state.antigravity.forget_session_of_thread(&session_id),
+                _ => {}
+            }
+        }
+        self.sessions.lock().unwrap().remove(&session_id);
+        let removed_sticky = self
+            .update(|file| Ok(remove_sticky_for_driven_thread_in_file(file, &session_id)))
+            .unwrap_or(0);
+        if removed_sticky > 0 {
+            self.emit_changed("sticky_session_closed");
+        }
+
+        Ok(json!({
+            "session_id": session_id,
+            "thread_id": session_id,
+            "status": "closed",
+            "summary": "已关闭委派会话跟踪（Nova 会话记录仍保留供查看）。",
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prepare_existing_session(
+        &self,
+        thread_id: &str,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
+        requested_agy_account_id: Option<&str>,
+        target_alias: &str,
+        target_name: &str,
+        commander_thread_id: &str,
+    ) -> Result<
+        (
+            String,
+            AgentKind,
+            String,
+            String,
+            String,
+            u64,
+            u64,
+            watch::Sender<RunSignal>,
+            watch::Receiver<RunSignal>,
+            u32,
+            String,
+            i64,
+        ),
+        String,
+    > {
+        let state = self.app.state::<AppState>();
+        let (kind, effective_model, last_item_id, currently_running) = {
+            let mut store = state.store.lock().unwrap();
+            let thread = store
+                .get_mut(thread_id)
+                .ok_or_else(|| format!("指定的目标会话不存在：{thread_id}"))?;
+            if thread.terminal_thread {
+                return Err(
+                    "不能通过 nova_delegate 直接驱动终端会话，请省略 session_id 新建 AI 子会话或选择普通对话会话".into(),
+                );
+            }
+            if thread.subagent || thread.employee_thread || thread.experience_thread {
+                return Err("不能向只读分身或后台隐藏会话发送委派任务".into());
+            }
+            if !thread.agent_kind.is_supported() {
+                return Err("该会话后端不可用".into());
+            }
+            let running = crate::is_running(&state, thread);
+            if running {
+                return Err(
+                    "该目标会话当前正在执行中，请先等待完成（action=status）或取消（action=cancel）"
+                        .into(),
+                );
+            }
+            if let Some(m) = requested_model.filter(|s| !s.is_empty()) {
+                if thread.model.as_deref() != Some(m) {
+                    thread.model = Some(m.to_string());
+                }
+            }
+            if let Some(e) = requested_effort.filter(|s| !s.is_empty()) {
+                thread.reasoning_effort = Some(e.to_string());
+            }
+            if thread.agent_kind == AgentKind::Antigravity {
+                if let Some(acc) = requested_agy_account_id.filter(|s| !s.is_empty()) {
+                    thread.acp_account_id = Some(acc.to_string());
+                }
+            }
+            let last_id = thread.items.last().map(Item::id).unwrap_or(0);
+            let kind = thread.agent_kind.clone();
+            let model = thread.model.clone().unwrap_or_default();
+            store.save_thread(thread_id);
+            (kind, model, last_id, running)
+        };
+
+        let mut map = self.sessions.lock().unwrap();
+        if currently_running
+            || map
+                .get(thread_id)
+                .is_some_and(|e| e.signal_tx.borrow().running)
+        {
+            return Err(
+                "该目标会话当前正在执行中，请先等待完成（action=status）或取消（action=cancel）"
+                    .into(),
+            );
+        }
+
+        let now = now_ms();
+        let entry = map.entry(thread_id.to_string()).or_insert_with(|| {
+            let (tx, _) = watch::channel(RunSignal::default());
+            DelegatedSessionTrack {
+                agent_kind: kind.clone(),
+                model: effective_model.clone(),
+                target_alias: target_alias.to_string(),
+                target_name: target_name.to_string(),
+                commander_thread_id: commander_thread_id.to_string(),
+                activity_id: uuid::Uuid::new_v4().to_string(),
+                activity_started_at: now,
+                last_start_item_id: last_item_id,
+                last_started_at: Instant::now(),
+                turns: 0,
+                generation: 0,
+                signal_tx: tx,
+            }
+        });
+        entry.agent_kind = kind.clone();
+        entry.model = effective_model.clone();
+        entry.target_alias = target_alias.to_string();
+        entry.target_name = target_name.to_string();
+        if entry.commander_thread_id != commander_thread_id {
+            entry.commander_thread_id = commander_thread_id.to_string();
+            entry.activity_id = uuid::Uuid::new_v4().to_string();
+            entry.turns = 0;
+        }
+        entry.activity_started_at = now;
+        entry.last_start_item_id = last_item_id;
+        entry.last_started_at = Instant::now();
+        entry.turns += 1;
+        entry.generation += 1;
+        let gen = entry.generation;
+        entry.signal_tx.send_replace(RunSignal {
+            generation: gen,
+            running: true,
+            cancelled: false,
+            launch_error: None,
+        });
+
+        Ok((
+            thread_id.to_string(),
+            kind,
+            effective_model,
+            target_alias.to_string(),
+            target_name.to_string(),
+            last_item_id,
+            gen,
+            entry.signal_tx.clone(),
+            entry.signal_tx.subscribe(),
+            entry.turns,
+            entry.activity_id.clone(),
+            entry.activity_started_at,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_for_session_turn(
+        &self,
+        thread_id: &str,
+        kind: &AgentKind,
+        start_item_id: u64,
+        generation: u64,
+        signal_rx: &mut watch::Receiver<RunSignal>,
+        wait_deadline: Duration,
+        progress_tx: Option<mpsc::UnboundedSender<String>>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> bool {
+        let start_wait = Instant::now();
+        let mut last_progress_sig: (usize, String) = (0, String::new());
+        let mut last_heartbeat = Instant::now();
+
+        loop {
+            if cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                self.in_flight
+                    .lock()
+                    .unwrap()
+                    .mark_thread_cancelled(thread_id);
+                let state = self.app.state::<AppState>();
+                cancel_thread_by_kind(&state, thread_id, kind).await;
+                return true;
+            }
+
+            let sig = signal_rx.borrow_and_update().clone();
+            if sig.generation >= generation && !sig.running {
+                return false;
+            }
+
+            let remaining = wait_deadline.saturating_sub(start_wait.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+
+            let tick = if cancelled.is_some() {
+                remaining.min(CANCEL_POLL_INTERVAL)
+            } else if progress_tx.is_some() {
+                remaining.min(PROGRESS_POLL_INTERVAL)
+            } else {
+                remaining
+            };
+
+            tokio::select! {
+                changed = signal_rx.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                }
+                _ = tokio::time::sleep(tick) => {
+                    if let Some(tx) = &progress_tx {
+                        let (steps, latest) = current_step_progress(&self.app, thread_id, start_item_id);
+                        let next_sig = (steps, latest.clone());
+                        if next_sig != last_progress_sig && steps > 0 {
+                            last_progress_sig = next_sig;
+                            last_heartbeat = Instant::now();
+                            let msg = if latest.is_empty() {
+                                format!("委派会话已完成 {steps} 步操作…")
+                            } else {
+                                format!("[{steps}步] {latest}")
+                            };
+                            let _ = tx.send(msg);
+                        } else if last_heartbeat.elapsed() >= PROGRESS_HEARTBEAT_INTERVAL {
+                            last_heartbeat = Instant::now();
+                            let _ = tx.send(format!("委派会话正在执行（已执行 {steps} 步）…"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_session_report(
+        &self,
+        thread_id: &str,
+        worker_alias: &str,
+        kind: &AgentKind,
+        model: &str,
+        turns: u32,
+        start_item_id: u64,
+        started_ms: i64,
+        sig_running: bool,
+        sig_cancelled: bool,
+        sig_launch_error: Option<String>,
+    ) -> Value {
+        let state = self.app.state::<AppState>();
+        let running = sig_running
+            || match kind {
+                AgentKind::Lyra => state.lyra.is_running(thread_id),
+                AgentKind::Antigravity => state.antigravity.is_running(thread_id),
+                _ => false,
+            };
+        let inspected = inspect_thread_turn(&self.app, thread_id, start_item_id);
+        let elapsed_ms = now_ms().saturating_sub(started_ms).max(0);
+
+        let (status, summary, error_opt) = if let Some(err) = sig_launch_error {
+            ("failed", err.clone(), Some(err))
+        } else if sig_cancelled {
+            (
+                "cancelled",
+                if inspected.output.is_empty() {
+                    "委派任务已被取消。".to_string()
+                } else {
+                    truncate_tail(&inspected.output, MAX_SUMMARY_CHARS)
+                },
+                None,
+            )
+        } else if running {
+            let s = if !inspected.output.is_empty() {
+                truncate_tail(&inspected.output, MAX_SUMMARY_CHARS)
+            } else {
+                format!(
+                    "委派任务仍在执行中（已执行 {} 步），可用同一 session_id 调用 action=status 继续等待或查询。",
+                    inspected.tool_steps
+                )
+            };
+            ("running", s, None)
+        } else if inspected.stop_reason.as_deref() == Some("cancelled") {
+            (
+                "cancelled",
+                if inspected.output.is_empty() {
+                    "委派任务已被取消。".to_string()
+                } else {
+                    truncate_tail(&inspected.output, MAX_SUMMARY_CHARS)
+                },
+                None,
+            )
+        } else if inspected.stop_reason.as_deref() == Some("error") || inspected.error.is_some() {
+            let err = inspected
+                .error
+                .clone()
+                .or_else(|| {
+                    (!inspected.output.is_empty())
+                        .then(|| truncate_tail(&inspected.output, MAX_SUMMARY_CHARS))
+                })
+                .unwrap_or_else(|| "委派会话执行失败".into());
+            ("failed", err.clone(), Some(err))
+        } else {
+            let s = if inspected.output.is_empty() {
+                "委派任务已结束（未返回额外文本）。".to_string()
+            } else {
+                truncate_tail(&inspected.output, MAX_SUMMARY_CHARS)
+            };
+            ("completed", s, None)
+        };
+
+        let output = if inspected.output.chars().count() > MAX_RETURNED_OUTPUT_CHARS {
+            let clipped = truncate_tail(&inspected.output, MAX_RETURNED_OUTPUT_CHARS);
+            format!(
+                "{clipped}\n\n[输出过长已截断，可调用 nova_delegate(action=\"read\", session_id=\"{thread_id}\") 查看更多]"
+            )
+        } else {
+            inspected.output
+        };
+
+        let mut payload = json!({
+            "status": status,
+            "session_id": thread_id,
+            "thread_id": thread_id,
+            "worker": worker_alias,
+            "agent_kind": kind.as_str(),
+            "model": model,
+            "turns": turns,
+            "elapsed_ms": elapsed_ms,
+            "tool_steps": inspected.tool_steps,
+            "recent_steps": inspected.recent_steps,
+            "summary": summary,
+            "output": output,
+        });
+        if let Some(err) = error_opt {
+            payload["error"] = json!(err);
+        }
+        payload
+    }
+}
+
+pub fn runtime(app: &AppHandle) -> Result<Arc<OrchestratorRuntime>, String> {
+    static INIT: Mutex<()> = Mutex::new(());
+    let _init = INIT.lock().map_err(|e| e.to_string())?;
+    if let Some(rt) = app.try_state::<Arc<OrchestratorRuntime>>() {
+        return Ok(rt.inner().clone());
+    }
+
+    let _ = GLOBAL_APP.set(app.clone());
+
+    let path = app.state::<AppState>().config_dir.join(FILE_NAME);
+    let mut file = load_file(&path)?;
+    let recovered = recover_stale_activities(&mut file, now_ms());
+    if !recovered.is_empty() {
+        save_file(&path, &file)?;
+    }
+    sync_lyra_session_configs_all(&file.sessions);
+
+    let rt = Arc::new(OrchestratorRuntime {
+        app: app.clone(),
+        path,
+        data: Mutex::new(file),
+        sessions: Mutex::new(HashMap::new()),
+        in_flight: Mutex::new(InFlightDelegateTracker::default()),
+        acp_briefs: AcpBriefTracker::default(),
+    });
+    app.manage(rt.clone());
+    Ok(rt)
+}
+
+pub fn start(app: &AppHandle) {
+    if let Err(error) = runtime(app) {
+        eprintln!("[orchestrator] 启动会话指挥运行时失败：{error}");
+    }
+}
+
+/// For `AgentKind::Antigravity` ACP chat threads: if `thread_id` has an enabled
+/// `SessionDelegateConfig` whose `revision` hasn't been injected yet, marks it injected
+/// and returns the concise commander guidance block to prepend cleanly.
+pub fn acp_prompt_prefix_if_needed(app: &AppHandle, thread_id: &str) -> Option<String> {
+    let rt = app.try_state::<Arc<OrchestratorRuntime>>()?;
+    let config = rt.get_session_config(thread_id);
+    let active_threads = if config.as_ref().is_some_and(|c| c.enabled) {
+        rt.active_sticky_threads_for(thread_id)
+    } else {
+        HashMap::new()
+    };
+    rt.acp_briefs
+        .prefix_if_needed(config.as_ref(), &active_threads)
+}
+
+/// Builds a concise, crystal-clear Chinese commander brief describing available targets
+/// (with explicit session-continuation mode & bound thread ID), optional participation-stage
+/// boundaries (`当前会话负责` vs `驱动目标会话负责` + stage note), and `nova_delegate` usage.
+pub fn build_commander_brief(
+    config: &SessionDelegateConfig,
+    active_threads: &HashMap<String, String>,
+) -> String {
+    let mut lines = Vec::with_capacity(6 + config.targets.len() + config.stages.len());
+    lines.push(
+        "[会话内指挥协作者] 当前会话已开启跨会话指挥：你可直接调用 `nova_delegate` 驱动其他 Nova 会话干活，拿到结果后由你验收并决定下一步。"
+            .to_string(),
+    );
+
+    if config.targets.is_empty() {
+        lines.push(
+            "可指挥目标：未预设固定目标（可先调 `nova_delegate(action=\"list_models\")` 或 `list_sessions` 选择模型或已有会话；同一目标多次调用默认续聊原会话，仅需全新会话时传 `new_session=true`）。"
+                .to_string(),
+        );
+    } else {
+        lines.push("可指挥目标：".to_string());
+        for t in &config.targets {
+            let role_suffix = if t.role_note.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", truncate_preview(&t.role_note, 100))
+            };
+            let line = match t.mode {
+                DelegateTargetMode::ExistingThread => {
+                    format!(
+                        "- `{}`（{}）：已有会话 `{}`｜续聊原会话（多次调用持续在此原会话接着聊，不要重复开新会话）{}",
+                        t.alias, t.name, t.target_thread_id, role_suffix
+                    )
+                }
+                DelegateTargetMode::Model => {
+                    let model_desc = if t.model.is_empty() {
+                        "默认模型".to_string()
+                    } else if t.reasoning_effort.is_empty() {
+                        t.model.clone()
+                    } else {
+                        format!("{} ({})", t.model, t.reasoning_effort)
+                    };
+                    let continuation = if t.reuse_session {
+                        match active_threads.get(&t.alias.to_ascii_lowercase()) {
+                            Some(sid) => format!(
+                                "续聊原会话（已绑定 `{sid}`，多次调用自动在原会话接着聊，不要重复开新会话）"
+                            ),
+                            None => "续聊原会话（多次调用自动在原会话接着聊，不要重复开新会话）"
+                                .to_string(),
+                        }
+                    } else {
+                        "每次新建会话（每次委派独立开一个新子会话）".to_string()
+                    };
+                    format!(
+                        "- `{}`（{}）：模型 `{}`（{}）｜{}{}",
+                        t.alias,
+                        t.name,
+                        model_desc,
+                        t.runner.as_str(),
+                        continuation,
+                        role_suffix
+                    )
+                }
+            };
+            lines.push(line);
+        }
+    }
+
+    if !config.stages.is_empty() {
+        let primary_alias = config
+            .targets
+            .first()
+            .map(|t| t.alias.as_str())
+            .unwrap_or("目标");
+        lines.push("参与阶段分工（请严格按边界协作）：".to_string());
+        for (idx, s) in config.stages.iter().enumerate() {
+            let owner_tag = match s.owner {
+                DelegateStageOwner::SelfSession => "[当前会话负责]".to_string(),
+                DelegateStageOwner::Target => {
+                    let who = if s.target_alias.trim().is_empty() {
+                        primary_alias
+                    } else {
+                        s.target_alias.trim()
+                    };
+                    format!("[驱动 {who} 负责]")
+                }
+            };
+            if s.note.trim().is_empty() {
+                lines.push(format!("{}. {owner_tag} {}", idx + 1, s.name));
+            } else {
+                lines.push(format!(
+                    "{}. {owner_tag} {} — {}",
+                    idx + 1,
+                    s.name,
+                    truncate_preview(&s.note, 100)
+                ));
+            }
+        }
+    }
+
+    if let Some(first) = config.targets.first() {
+        let cont_hint = if first.mode == DelegateTargetMode::ExistingThread || first.reuse_session {
+            "多次调用默认自动续聊原会话保留上下文（仅明确需要全新空白会话时才传 `new_session=true`）"
+        } else {
+            "该目标默认每次新建子会话（如需针对某次结果追问，可显式传其 `session_id`）"
+        };
+        lines.push(format!(
+            "使用方式：调用 `nova_delegate(action=\"run\", worker=\"{}\", prompt=\"清晰任务与验收标准\")`（省略 `worker` 默认驱动 `{}`）；{cont_hint}；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `read`。",
+            first.alias, first.alias
+        ));
+    } else {
+        lines.push(
+            "使用方式：调用 `nova_delegate(action=\"run\", model=\"...\", prompt=\"清晰任务与验收标准\")` 或指定 `session_id` 驱动目标会话；同一目标默认续聊原会话（仅明确需要全新空白会话时传 `new_session=true`）；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `read`。"
+                .to_string(),
+        );
+    }
+
+    lines.join("\n")
+}
+
+// ============================================================================
+// Inspection, Model Resolution & Text Helpers
+// ============================================================================
+
+struct ThreadTurnInspection {
+    output: String,
+    error: Option<String>,
+    stop_reason: Option<String>,
+    tool_steps: usize,
+    recent_steps: Vec<Value>,
+}
+
+fn inspect_thread_turn(
+    app: &AppHandle,
+    thread_id: &str,
+    start_item_id: u64,
+) -> ThreadTurnInspection {
+    let state = app.state::<AppState>();
+    let store = state.store.lock().unwrap();
+    let Some(thread) = store.get(thread_id) else {
+        return ThreadTurnInspection {
+            output: String::new(),
+            error: Some(format!("会话已不存在：{thread_id}")),
+            stop_reason: Some("error".into()),
+            tool_steps: 0,
+            recent_steps: Vec::new(),
+        };
+    };
+
+    let mut assistant_parts: Vec<String> = Vec::new();
+    let mut last_error: Option<String> = None;
+    let mut turn_stop: Option<String> = None;
+    let mut all_steps: Vec<Value> = Vec::new();
+
+    for item in thread.items.iter().filter(|i| i.id() > start_item_id) {
+        match item {
+            Item::Assistant { text, .. } if !text.trim().is_empty() => {
+                assistant_parts.push(text.trim().to_string());
+            }
+            Item::System { text, level, .. } if level == "error" && !text.trim().is_empty() => {
+                last_error = Some(text.trim().to_string());
+            }
+            Item::Tool { call, .. } => {
+                all_steps.push(json!({
+                    "tool": call.title,
+                    "status": call.status,
+                }));
+            }
+            Item::Turn { stop_reason, .. } => {
+                turn_stop = Some(stop_reason.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let tool_steps = all_steps.len();
+    let keep_from = all_steps.len().saturating_sub(6);
+    let recent_steps = all_steps.split_off(keep_from);
+    let output = assistant_parts.join("\n\n");
+
+    ThreadTurnInspection {
+        output,
+        error: last_error,
+        stop_reason: turn_stop,
+        tool_steps,
+        recent_steps,
+    }
+}
+
+fn current_step_progress(app: &AppHandle, thread_id: &str, start_item_id: u64) -> (usize, String) {
+    let state = app.state::<AppState>();
+    let store = state.store.lock().unwrap();
+    let Some(thread) = store.get(thread_id) else {
+        return (0, String::new());
+    };
+    let mut steps = 0usize;
+    let mut latest = String::new();
+    for item in thread.items.iter().filter(|i| i.id() > start_item_id) {
+        if let Item::Tool { call, .. } = item {
+            steps += 1;
+            latest = format!("{} ({})", call.title, call.status);
+        }
+    }
+    (steps, latest)
+}
+
+async fn cancel_thread_by_kind(state: &AppState, thread_id: &str, kind: &AgentKind) {
+    match kind {
+        AgentKind::Lyra => state.lyra.cancel(thread_id).await,
+        AgentKind::Antigravity => state.antigravity.cancel(thread_id).await,
+        _ => {}
+    }
+}
+
+fn extract_session_id_arg(arguments: &Value) -> Option<String> {
+    arguments
+        .get("session_id")
+        .or_else(|| arguments.get("thread_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn runner_to_agent_kind(runner: DelegateRunnerKind) -> AgentKind {
+    match runner {
+        DelegateRunnerKind::Lyra => AgentKind::Lyra,
+        DelegateRunnerKind::AntigravityAcp => AgentKind::Antigravity,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub value: String,
+    pub name: String,
+}
+
+fn collect_model_choices(state: &AppState, kind: AgentKind) -> Vec<ModelChoice> {
+    let raw = match kind {
+        AgentKind::Lyra => state
+            .lyra
+            .get_model_options()
+            .or_else(|| crate::model_cache::load(&state.config_dir, "lyra")),
+        AgentKind::Antigravity => state
+            .antigravity
+            .get_model_options()
+            .or_else(|| crate::model_cache::load(&state.config_dir, "antigravity")),
+        _ => None,
+    };
+    raw.as_ref()
+        .map(extract_model_choices_from_options)
+        .unwrap_or_default()
+}
+
+pub fn extract_model_choices_from_options(options_val: &Value) -> Vec<ModelChoice> {
+    let mut out = Vec::new();
+    let Some(configs) = options_val.get("configOptions").and_then(Value::as_array) else {
+        return out;
+    };
+    for cfg in configs {
+        if cfg.get("id").and_then(Value::as_str) != Some("model") {
+            continue;
+        }
+        if let Some(opts) = cfg.get("options").and_then(Value::as_array) {
+            for opt in opts {
+                let Some(value) = opt.get("value").and_then(Value::as_str) else {
+                    continue;
+                };
+                if value.trim().is_empty() {
+                    continue;
+                }
+                let name = opt
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(value)
+                    .to_string();
+                out.push(ModelChoice {
+                    value: value.to_string(),
+                    name,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_delegate_agent_kind(raw: &str) -> Result<AgentKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "lyra" | "alkaid" => Ok(AgentKind::Lyra),
+        "antigravity" | "antigravity_acp" | "agy" => Ok(AgentKind::Antigravity),
+        other => Err(format!(
+            "不支持的 agent_kind：{other}（可选 lyra / antigravity）"
+        )),
+    }
+}
+
+/// Smart fuzzy model resolution:
+/// - Empty query -> `Ok(None)` (backend default)
+/// - Exact `value` or display `name` match
+/// - Slug match (e.g. `"gpt-5.4"` -> `"local-codex/gpt-5.4"`)
+/// - Multi-token fuzzy match (e.g. `"gpt"` or `"gpt-5.4 high"` -> best matching option)
+/// - Explicit `provider/model` passthrough when cache is empty or unlisted
+pub fn fuzzy_resolve_model(query: &str, choices: &[ModelChoice]) -> Result<Option<String>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let q_lower = trimmed.to_ascii_lowercase();
+
+    // 1. Exact value match
+    if let Some(c) = choices
+        .iter()
+        .find(|c| c.value.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(Some(c.value.clone()));
+    }
+
+    // 2. Exact display name match
+    if let Some(c) = choices
+        .iter()
+        .find(|c| c.name.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(Some(c.value.clone()));
+    }
+
+    // 3. Scored fuzzy match across value & name
+    let tokens: Vec<&str> = q_lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | ':' | ','))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut best: Option<(i32, usize, &ModelChoice)> = None;
+    for (idx, choice) in choices.iter().enumerate() {
+        let val_lower = choice.value.to_ascii_lowercase();
+        let name_lower = choice.name.to_ascii_lowercase();
+        let without_variant = val_lower.split("/variant/").next().unwrap_or(&val_lower);
+        let slug = without_variant
+            .split_once('/')
+            .map(|(_, rest)| rest)
+            .unwrap_or(without_variant);
+
+        let mut score = 0i32;
+        if slug == q_lower || without_variant == q_lower {
+            score = 1000;
+            if !val_lower.contains("/variant/") {
+                score += 40;
+            }
+        } else if val_lower.ends_with(&format!("/{q_lower}")) {
+            score = 900;
+        } else if slug.starts_with(&q_lower) {
+            score = 750;
+            if !val_lower.contains("/variant/") {
+                score += 20;
+            }
+        } else if !tokens.is_empty()
+            && tokens
+                .iter()
+                .all(|t| val_lower.contains(t) || name_lower.contains(t))
+        {
+            score = 500 + (tokens.len() as i32 * 20);
+            if tokens.iter().all(|t| val_lower.contains(t)) {
+                score += 50;
+            }
+            if !val_lower.contains("/variant/") && !q_lower.contains("variant") {
+                score += 15;
+            }
+        }
+
+        if score > 0 {
+            if q_lower.starts_with("gpt")
+                && (val_lower.starts_with("local-codex/") || val_lower.starts_with("openai/"))
+            {
+                score += 30;
+            }
+            let is_better = match best {
+                None => true,
+                Some((best_score, best_idx, best_choice)) => {
+                    score > best_score
+                        || (score == best_score && choice.value.len() < best_choice.value.len())
+                        || (score == best_score
+                            && choice.value.len() == best_choice.value.len()
+                            && idx < best_idx)
+                }
+            };
+            if is_better {
+                best = Some((score, idx, choice));
+            }
+        }
+    }
+
+    if let Some((_, _, choice)) = best {
+        return Ok(Some(choice.value.clone()));
+    }
+
+    // 4. Explicit provider/model passthrough (or empty model cache)
+    if trimmed.contains('/') || choices.is_empty() {
+        return Ok(Some(trimmed.to_string()));
+    }
+
+    let sample: Vec<&str> = choices.iter().take(8).map(|c| c.value.as_str()).collect();
+    Err(format!(
+        "未在可用模型中找到与「{trimmed}」匹配的模型（可先调 action=list_models 查看）。部分可用模型：{}",
+        sample.join(", ")
+    ))
+}
+
+fn resolve_target_model(
+    state: &AppState,
+    kind: &AgentKind,
+    query: &str,
+) -> Result<Option<String>, String> {
+    let choices = collect_model_choices(state, kind.clone());
+    fuzzy_resolve_model(query, &choices)
+}
+
+fn short_model_label(model: Option<&str>, kind: &AgentKind) -> String {
+    let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return kind.label().to_string();
+    };
+    let base = m.split("/variant/").next().unwrap_or(m);
+    base.rsplit('/').next().unwrap_or(base).to_string()
+}
+
+fn summarize_title(prompt: &str) -> String {
+    let single_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in single_line.chars().enumerate() {
+        if i >= 24 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "委派任务".into()
+    } else {
+        out
+    }
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in single_line.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn truncate_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let skip = total - max_chars;
+    let tail: String = text.chars().skip(skip).collect();
+    format!("…（前略 {skip} 字）\n{tail}")
+}
+
+// ============================================================================
+// Public Contract Entrypoints (MCP + Lyra native tool)
+// ============================================================================
+
+pub fn lyra_delegate_tool_definition() -> Tool {
+    Tool {
+        name: "nova_delegate",
+        description: "在当前会话内指挥并驱动 Nova 中的其他模型会话（如 GPT/Codex、Claude、DeepSeek 或 Antigravity ACP）或已有会话执行子任务并回收结果。支持省略 worker 自动使用当前会话主目标，也可直接传 model 或 session_id。".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["get_config", "list_models", "list_sessions", "run", "status", "read", "cancel", "close"],
+                    "default": "run",
+                    "description": "操作类型：get_config=查看当前会话指挥配置与已绑定会话，list_models=查看可用模型，list_sessions=列出可驱动的已有 Nova 会话，run=驱动目标模型或已有会话执行任务并等待结果，status=查询/继续等待运行中会话，read=读取会话最近轮次正文，cancel=中止执行，close=关闭跟踪"
+                },
+                "worker": {
+                    "type": "string",
+                    "description": "当前会话配置的目标别名（如 gpt）；省略且未传 model/session_id 时自动使用主目标"
+                },
+                "agent_kind": {
+                    "type": "string",
+                    "enum": ["lyra", "antigravity"],
+                    "description": "自由委派时的目标后端（默认 lyra；GPT/Codex/Claude/DeepSeek 等均在 lyra 下）"
+                },
+                "model": {
+                    "type": "string",
+                    "description": "目标模型 ID 或模糊名称（如 local-codex/gpt-5.4 或 gpt-5.4）；省略则用目标配置或后端默认模型"
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "可选思考强度（如 low / medium / high）"
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "可选会话 ID：run 时传入可直接驱动已有 Nova 会话或续聊；status/read/cancel/close 时必填"
+                },
+                "new_session": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "默认 false，自动续聊同一个目标会话保留上下文；仅当明确需要全新空白会话时设为 true"
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "可选工作目录绝对路径（默认继承当前会话工作目录）"
+                },
+                "title": {
+                    "type": "string",
+                    "description": "可选新建子会话标题"
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "派发给目标会话的清晰任务指令、约束与验收标准（action=run 时必填）"
+                },
+                "system_prompt": {
+                    "type": "string",
+                    "description": "可选附加角色/系统指令"
+                },
+                "wait_sec": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600,
+                    "default": 180,
+                    "description": "最多等待秒数（run 默认 180，status 默认 30，上限 600）"
+                },
+                "auto_confirm": {
+                    "type": "boolean",
+                    "description": "是否自动放行目标会话中的高风险操作确认"
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 500,
+                    "maximum": 100000,
+                    "default": 16000,
+                    "description": "action=read 返回的最大字符数"
+                },
+                "last_turns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "default": 3,
+                    "description": "action=read 返回的最近轮次数"
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 30,
+                    "description": "action=list_sessions 返回的最大会话数"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "action=list_sessions 的可选标题/目录/模型筛选关键词"
+                },
+                "context_token": {
+                    "type": "string",
+                    "description": "可选会话上下文令牌（格式 thread:<id>，通常自动绑定）"
+                }
+            }
+        }),
+    }
+}
+
+/// Returns `nova_delegate` tool + concise commander brief ONLY when `thread_id` has an
+/// enabled `SessionDelegateConfig`. Returns `(vec![], String::new())` for all other threads.
+pub fn lyra_tools_for(thread_id: &str) -> (Vec<Tool>, String) {
+    let config = lyra_session_configs()
+        .read()
+        .ok()
+        .and_then(|map| map.get(thread_id).cloned())
+        .filter(|cfg| cfg.enabled);
+    let Some(config) = config else {
+        return (Vec::new(), String::new());
+    };
+    let active_threads = GLOBAL_APP
+        .get()
+        .and_then(|app| app.try_state::<Arc<OrchestratorRuntime>>())
+        .map(|rt| rt.active_sticky_threads_for(thread_id))
+        .unwrap_or_default();
+    let brief = build_commander_brief(&config, &active_threads);
+    (vec![lyra_delegate_tool_definition()], format!("\n\n{brief}"))
+}
+
+/// Native Lyra tool dispatcher invoked from `lyra/turn.rs::call_tool`.
+pub async fn execute_lyra_delegate(
+    thread_id: &str,
+    args: Value,
+    cancelled: Arc<AtomicBool>,
+    on_progress: Option<Arc<dyn Fn(String) + Send + Sync>>,
+) -> Result<String, String> {
+    let app = GLOBAL_APP
+        .get()
+        .ok_or_else(|| "会话指挥运行时尚未初始化".to_string())?;
+    let rt = runtime(app)?;
+
+    let (progress_tx, progress_task) = if let Some(cb) = on_progress {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let handle = tauri::async_runtime::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                cb(msg);
+            }
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    let result = rt
+        .handle_call(
+            args,
+            None,
+            Some(thread_id.to_string()),
+            None,
+            progress_tx,
+            Some(cancelled),
+        )
+        .await;
+
+    if let Some(handle) = progress_task {
+        handle.abort();
+    }
+
+    result.map(|v| serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()))
+}
+
+/// MCP tool dispatcher invoked from `automation_mcp.rs`.
+pub async fn handle_mcp_delegate_call(
+    app: &AppHandle,
+    arguments: Value,
+    context_token_header: Option<String>,
+    client_request_id: Option<String>,
+    progress_tx: Option<mpsc::UnboundedSender<String>>,
+) -> Result<Value, String> {
+    let rt = runtime(app)?;
+    rt.handle_call(
+        arguments,
+        context_token_header,
+        None,
+        client_request_id,
+        progress_tx,
+        None,
+    )
+    .await
+}
+
+/// Cancels an in-flight `nova_delegate` MCP request by `client_request_id`.
+pub async fn cancel_mcp_delegate_request(app: &AppHandle, client_request_id: &str) {
+    if let Ok(rt) = runtime(app) {
+        rt.cancel_by_request_id(client_request_id).await;
+    }
+}

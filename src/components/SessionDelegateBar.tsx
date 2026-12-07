@@ -1,0 +1,1289 @@
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { Portal } from "@solidjs/web";
+import {
+  cancelDelegateActivity,
+  clearSessionDelegateConfig,
+  cloneStages,
+  cloneTargets,
+  createBlankStage,
+  createBlankTarget,
+  createBuiltInDelegateTemplates,
+  DELEGATION_STATUS_META,
+  delegateState,
+  deleteDelegatePreset,
+  detectPreferredGptModel,
+  formatElapsed,
+  getSessionActivities,
+  getSessionDelegateConfig,
+  hasStickyTargetSession,
+  normalizeTargetAlias,
+  refreshDelegateSnapshot,
+  resetDelegateTargetSession,
+  saveDelegatePreset,
+  setSessionDelegateConfig,
+  shortModelLabel,
+  type DelegatePreset,
+  type DelegateRunnerKind,
+  type DelegateStage,
+  type DelegateTarget,
+  type DelegateTargetMode,
+  type DelegationActivity,
+} from "../orchestrator";
+import { setShortcutCaptureActive } from "../sessionShortcuts";
+import {
+  ensureModelOptions,
+  modelChoices,
+  openThread,
+  refreshAntigravityAccounts,
+  refreshThreads,
+  setView,
+  showToast,
+  state,
+} from "../store";
+import type { AgentKind } from "../types";
+import { ModelPicker } from "./ConfigSelects";
+import { IconOrchestrator, IconPlus, IconStop, IconX } from "./icons";
+import "./SessionDelegateBar.css";
+
+export interface SessionDelegateBarProps {
+  threadId: string | null | undefined;
+  /** 窄容器紧凑模式（如反重力 CLI 终端左侧栏） */
+  compact?: boolean;
+}
+
+const MAX_VISIBLE_ACTIVITIES = 4;
+
+function runnerToAgentKind(runner: DelegateRunnerKind): AgentKind {
+  return runner === "antigravity_acp" ? "antigravity" : "lyra";
+}
+
+function agentKindToRunner(kind: AgentKind): DelegateRunnerKind {
+  return kind === "antigravity" ? "antigravity_acp" : "lyra";
+}
+
+function formatActivityTooltip(act: DelegationActivity): string {
+  const statusLabel = DELEGATION_STATUS_META[act.status]?.label ?? act.status;
+  const lines = [
+    `${act.targetName || act.targetAlias || "协作者"} · ${statusLabel}${act.turns > 0 ? ` · 第 ${act.turns} 轮` : ""}`,
+  ];
+  if (act.model) lines.push(`模型：${act.model}`);
+  if (act.promptPreview?.trim()) lines.push(`指令：${act.promptPreview.trim()}`);
+  if (act.error?.trim()) lines.push(`错误：${act.error.trim()}`);
+  else if (act.outputPreview?.trim()) lines.push(`结果：${act.outputPreview.trim()}`);
+  return lines.join("\n");
+}
+
+function isAutoTargetName(name: string): boolean {
+  const trimmed = name.trim();
+  return !trimmed || trimmed === "GPT" || trimmed === "默认模型" || /^协作者\s*\d+$/.test(trimmed);
+}
+
+export function SessionDelegateBar(props: SessionDelegateBarProps) {
+  const [modalOpen, setModalOpen] = createSignal(false);
+  const [draftTargets, setDraftTargets] = createSignal<DelegateTarget[]>([]);
+  const [draftStages, setDraftStages] = createSignal<DelegateStage[]>([]);
+  const [activePresetKey, setActivePresetKey] = createSignal<string>("");
+  const [saving, setSaving] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const [presetSaveOpen, setPresetSaveOpen] = createSignal(false);
+  const [presetNameDraft, setPresetNameDraft] = createSignal("");
+  const [savingPreset, setSavingPreset] = createSignal(false);
+  const [resettingSession, setResettingSession] = createSignal(false);
+  const [cancellingIds, setCancellingIds] = createSignal<Set<string>>(new Set());
+  const [nowMs, setNowMs] = createSignal(Date.now());
+  const [showAllActivities, setShowAllActivities] = createSignal(false);
+
+  onSettled(() => {
+    if (!delegateState.loaded) {
+      void refreshDelegateSnapshot().catch(() => {});
+    }
+  });
+
+  // 切换会话时自动收起配置弹窗与展开态
+  createEffect(
+    () => props.threadId,
+    () => {
+      setModalOpen(false);
+      setPresetSaveOpen(false);
+      setShowAllActivities(false);
+    },
+  );
+
+  // 弹窗打开时暂停页面快捷键并绑定 Escape 关闭
+  createEffect(
+    () => modalOpen(),
+    (open) => {
+      if (!open) return;
+      setShortcutCaptureActive(true);
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape" && !saving()) {
+          e.preventDefault();
+          e.stopPropagation();
+          setModalOpen(false);
+        }
+      };
+      window.addEventListener("keydown", onKeyDown, true);
+      return () => {
+        setShortcutCaptureActive(false);
+        window.removeEventListener("keydown", onKeyDown, true);
+      };
+    },
+  );
+
+  const config = createMemo(() => getSessionDelegateConfig(props.threadId));
+  const enabled = createMemo(() => {
+    const cfg = config();
+    return Boolean(cfg?.enabled && cfg.targets.length > 0);
+  });
+  const activities = createMemo(() => getSessionActivities(props.threadId));
+  const hasRunningActivity = createMemo(() => activities().some((a) => a.status === "running"));
+  const visibleActivities = createMemo(() => {
+    const all = activities();
+    if (showAllActivities() || all.length <= MAX_VISIBLE_ACTIVITIES) return all;
+    const running = all.filter((a) => a.status === "running");
+    const rest = all.filter((a) => a.status !== "running");
+    const limit = Math.max(MAX_VISIBLE_ACTIVITIES, running.length);
+    return [...running, ...rest].slice(0, limit);
+  });
+  const hiddenActivityCount = createMemo(() =>
+    Math.max(0, activities().length - visibleActivities().length),
+  );
+
+  // 有正在运行的被驱动会话时每秒刷新经过时长
+  createEffect(
+    () => hasRunningActivity(),
+    (running) => {
+      if (!running) return;
+      setNowMs(Date.now());
+      const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+      return () => window.clearInterval(timer);
+    },
+  );
+
+  const lyraModels = createMemo(() => modelChoices("lyra"));
+  const agyModels = createMemo(() => modelChoices("antigravity"));
+  const agyAccounts = createMemo(() => state.antigravityAccounts?.accounts ?? []);
+  const availableAgentKinds = createMemo<AgentKind[]>(() => {
+    const kinds: AgentKind[] = [];
+    if (state.settings?.lyraEnabled !== false) kinds.push("lyra");
+    if (state.settings?.antigravityEnabled) kinds.push("antigravity");
+    return kinds.length > 0 ? kinds : ["lyra"];
+  });
+
+  const builtInTemplates = createMemo(() => createBuiltInDelegateTemplates(lyraModels()));
+  const savedPresets = createMemo(() => delegateState.presets);
+
+  // 可作为「指定已有会话」目标的非终端、非分身会话（排除当前会话自身）
+  const eligibleThreads = createMemo(() => {
+    const currentId = props.threadId;
+    return state.threads
+      .filter(
+        (t) =>
+          t.id !== currentId &&
+          !t.terminalThread &&
+          !t.subagent &&
+          !t.experienceThread &&
+          !t.employeeThread,
+      )
+      .slice()
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  });
+
+  const targetDisplayLabel = (target: DelegateTarget): string => {
+    if (target.mode === "existing_thread") {
+      const found = state.threads.find((t) => t.id === target.targetThreadId);
+      const title = found?.title?.trim() || target.name?.trim() || "已有会话";
+      const short = title.length > 16 ? `${title.slice(0, 16)}…` : title;
+      return `会话「${short}」`;
+    }
+    const choices = target.runner === "antigravity_acp" ? agyModels() : lyraModels();
+    if (target.model.trim()) {
+      return shortModelLabel(target.model, choices);
+    }
+    if (target.name.trim()) return target.name.trim();
+    return target.runner === "antigravity_acp" ? "反重力默认" : "默认模型";
+  };
+
+  const primarySummary = createMemo(() => {
+    const cfg = config();
+    if (!cfg || cfg.targets.length === 0) return "";
+    const first = targetDisplayLabel(cfg.targets[0]);
+    const extra = cfg.targets.length > 1 ? ` +${cfg.targets.length - 1}` : "";
+    return `指挥: ${first}${extra}`;
+  });
+
+  const primaryContinuationTag = createMemo(() => {
+    const first = config()?.targets[0];
+    if (!first) return "";
+    if (first.mode === "existing_thread") return "续聊";
+    return first.reuseSession ? "续聊原会话" : "每次新开";
+  });
+
+  const canResetActiveSession = createMemo(() => {
+    const cfg = config();
+    if (!cfg || !cfg.enabled) return false;
+    const hasReusableModelTarget = cfg.targets.some(
+      (t) => t.mode === "model" && t.reuseSession,
+    );
+    if (!hasReusableModelTarget) return false;
+    return hasStickyTargetSession(props.threadId);
+  });
+
+  const openModal = () => {
+    if (!props.threadId) return;
+    void ensureModelOptions("lyra");
+    if (state.settings?.antigravityEnabled) {
+      void ensureModelOptions("antigravity");
+      if (state.antigravityAccounts === null) {
+        void refreshAntigravityAccounts();
+      }
+    }
+    const existing = config();
+    if (existing && existing.targets.length > 0) {
+      setDraftTargets(cloneTargets(existing.targets));
+      setDraftStages(cloneStages(existing.stages));
+    } else {
+      const gptModel = detectPreferredGptModel(lyraModels());
+      const choices = lyraModels();
+      setDraftTargets([
+        createBlankTarget(1, {
+          alias: "gpt",
+          name: gptModel ? shortModelLabel(gptModel, choices) : "GPT",
+          mode: "model",
+          runner: "lyra",
+          model: gptModel,
+          reuseSession: true,
+          autoConfirm: true,
+        }),
+      ]);
+      setDraftStages([]);
+    }
+    setActivePresetKey("");
+    setError("");
+    setPresetSaveOpen(false);
+    setPresetNameDraft("");
+    setModalOpen(true);
+  };
+
+  const closeModal = () => {
+    if (saving()) return;
+    setModalOpen(false);
+  };
+
+  const applyBuiltInTemplate = (templateId: string) => {
+    const tpl = builtInTemplates().find((item) => item.id === templateId);
+    if (!tpl) return;
+    const built = tpl.build();
+    setDraftTargets(built.targets);
+    setDraftStages(built.stages);
+    setActivePresetKey(`builtin:${tpl.id}`);
+    setError("");
+  };
+
+  const applySavedPreset = (preset: DelegatePreset) => {
+    const targets = preset.targets.length > 0 ? cloneTargets(preset.targets) : [createBlankTarget(1)];
+    setDraftTargets(targets);
+    setDraftStages(cloneStages(preset.stages));
+    setActivePresetKey(`saved:${preset.id}`);
+    setError("");
+  };
+
+  const handleDeletePreset = async (e: MouseEvent, preset: DelegatePreset) => {
+    e.stopPropagation();
+    try {
+      await deleteDelegatePreset(preset.id);
+      if (activePresetKey() === `saved:${preset.id}`) setActivePresetKey("");
+    } catch (err) {
+      setError(`删除预设失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const updateTarget = (targetId: string, patch: Partial<DelegateTarget>) => {
+    setDraftTargets((prev) =>
+      prev.map((item) => (item.id === targetId ? { ...item, ...patch } : item)),
+    );
+    setActivePresetKey("");
+    setError("");
+  };
+
+  const switchTargetMode = (target: DelegateTarget, mode: DelegateTargetMode) => {
+    if (target.mode === mode) return;
+    if (mode === "existing_thread") {
+      updateTarget(target.id, { mode });
+    } else {
+      updateTarget(target.id, { mode, targetThreadId: "" });
+    }
+  };
+
+  const pickTargetModel = (target: DelegateTarget, kind: AgentKind, model: string) => {
+    const runner = agentKindToRunner(kind);
+    if (runner === "antigravity_acp" && state.antigravityAccounts === null) {
+      void refreshAntigravityAccounts();
+    }
+    const choices = modelChoices(kind);
+    const patch: Partial<DelegateTarget> = {
+      runner,
+      model,
+      agyAccountId: runner === "antigravity_acp" ? target.agyAccountId : "",
+    };
+    if (isAutoTargetName(target.name)) {
+      patch.name = model ? shortModelLabel(model, choices) : runner === "antigravity_acp" ? "反重力" : "GPT";
+    }
+    updateTarget(target.id, patch);
+  };
+
+  const pickExistingThread = (target: DelegateTarget, threadId: string) => {
+    const found = eligibleThreads().find((t) => t.id === threadId);
+    const patch: Partial<DelegateTarget> = { targetThreadId: threadId };
+    if (found) {
+      patch.name = found.title?.trim() || "已有会话";
+    }
+    updateTarget(target.id, patch);
+  };
+
+  const addTarget = () => {
+    const list = draftTargets();
+    const nextIdx = list.length + 1;
+    setDraftTargets([
+      ...list,
+      createBlankTarget(nextIdx, {
+        alias: `worker-${nextIdx}`,
+        name: `协作者 ${nextIdx}`,
+      }),
+    ]);
+    setActivePresetKey("");
+    setError("");
+  };
+
+  const removeTarget = (targetId: string) => {
+    const list = draftTargets();
+    if (list.length <= 1) return;
+    const next = list.filter((item) => item.id !== targetId);
+    setDraftTargets(next);
+    setActivePresetKey("");
+    setError("");
+  };
+
+  const addStage = () => {
+    const list = draftStages();
+    const firstAlias = normalizeTargetAlias(draftTargets()[0]?.alias ?? "", "gpt");
+    const defaultOwner = list.length === 0 ? "self" : list.length % 2 === 1 ? "target" : "self";
+    setDraftStages([
+      ...list,
+      createBlankStage(list.length + 1, {
+        owner: defaultOwner,
+        targetAlias: defaultOwner === "target" ? firstAlias : "",
+      }),
+    ]);
+    setActivePresetKey("");
+    setError("");
+  };
+
+  const updateStage = (stageId: string, patch: Partial<DelegateStage>) => {
+    setDraftStages((prev) =>
+      prev.map((item) => (item.id === stageId ? { ...item, ...patch } : item)),
+    );
+    setActivePresetKey("");
+    setError("");
+  };
+
+  const toggleStageOwner = (stage: DelegateStage) => {
+    const nextOwner = stage.owner === "self" ? "target" : "self";
+    const firstAlias = normalizeTargetAlias(draftTargets()[0]?.alias ?? "", "gpt");
+    updateStage(stage.id, {
+      owner: nextOwner,
+      targetAlias: nextOwner === "target" ? stage.targetAlias || firstAlias : "",
+    });
+  };
+
+  const moveStage = (index: number, delta: -1 | 1) => {
+    const list = draftStages();
+    const dest = index + delta;
+    if (dest < 0 || dest >= list.length) return;
+    const next = list.slice();
+    const [moved] = next.splice(index, 1);
+    next.splice(dest, 0, moved);
+    setDraftStages(next);
+    setActivePresetKey("");
+  };
+
+  const removeStage = (stageId: string) => {
+    setDraftStages((prev) => prev.filter((item) => item.id !== stageId));
+    setActivePresetKey("");
+  };
+
+  const validateAndNormalizeDraft = (): {
+    targets: DelegateTarget[];
+    stages: DelegateStage[];
+  } | null => {
+    const rawTargets = draftTargets();
+    if (rawTargets.length === 0) {
+      setError("请至少配置 1 个指挥目标");
+      return null;
+    }
+    const seenAliases = new Set<string>();
+    const targets: DelegateTarget[] = [];
+    for (let i = 0; i < rawTargets.length; i++) {
+      const t = rawTargets[i];
+      if (t.mode === "existing_thread") {
+        const targetTid = t.targetThreadId.trim();
+        if (!targetTid) {
+          setError(rawTargets.length > 1 ? `第 ${i + 1} 个协作者尚未选择已有会话` : "请先选择要指挥的已有会话");
+          return null;
+        }
+        if (targetTid === props.threadId) {
+          setError("不能选择当前会话自身作为指挥目标");
+          return null;
+        }
+      }
+      const fallbackAlias = i === 0 ? "gpt" : `worker-${i + 1}`;
+      const alias = normalizeTargetAlias(t.alias || fallbackAlias, fallbackAlias);
+      if (seenAliases.has(alias)) {
+        setError(`存在重复的协作者别名「${alias}」，请区分后保存`);
+        return null;
+      }
+      seenAliases.add(alias);
+      const displayName =
+        t.name.trim() ||
+        (t.mode === "existing_thread"
+          ? state.threads.find((item) => item.id === t.targetThreadId)?.title?.trim() || "已有会话"
+          : t.model.trim()
+            ? shortModelLabel(t.model, modelChoices(runnerToAgentKind(t.runner)))
+            : fallbackAlias.toUpperCase());
+      targets.push({
+        ...t,
+        alias,
+        name: displayName,
+        model: t.mode === "model" ? t.model.trim() : "",
+        agyAccountId: t.mode === "model" && t.runner === "antigravity_acp" ? t.agyAccountId.trim() : "",
+        targetThreadId: t.mode === "existing_thread" ? t.targetThreadId.trim() : "",
+        roleNote: t.roleNote.trim(),
+      });
+    }
+
+    const validAliases = new Set(targets.map((t) => t.alias));
+    const firstAlias = targets[0].alias;
+    const stages: DelegateStage[] = [];
+    for (let i = 0; i < draftStages().length; i++) {
+      const s = draftStages()[i];
+      const name = s.name.trim();
+      const note = s.note.trim();
+      if (!name && !note) continue;
+      const resolvedAlias =
+        s.owner === "target"
+          ? validAliases.has(normalizeTargetAlias(s.targetAlias, ""))
+            ? normalizeTargetAlias(s.targetAlias, firstAlias)
+            : firstAlias
+          : "";
+      stages.push({
+        ...s,
+        name: name || `阶段 ${stages.length + 1}`,
+        targetAlias: resolvedAlias,
+        note,
+      });
+    }
+    return { targets, stages };
+  };
+
+  const handleSaveEnable = async () => {
+    const tid = props.threadId;
+    if (!tid || saving()) return;
+    const normalized = validateAndNormalizeDraft();
+    if (!normalized) return;
+    setSaving(true);
+    setError("");
+    try {
+      await setSessionDelegateConfig({
+        threadId: tid,
+        enabled: true,
+        targets: normalized.targets,
+        stages: normalized.stages,
+      });
+      setModalOpen(false);
+    } catch (err) {
+      setError(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleQuickDisable = async () => {
+    const tid = props.threadId;
+    const cfg = config();
+    if (!tid || !cfg || saving()) return;
+    setSaving(true);
+    try {
+      await setSessionDelegateConfig({
+        threadId: tid,
+        enabled: false,
+        targets: cloneTargets(cfg.targets),
+        stages: cloneStages(cfg.stages),
+      });
+    } catch (err) {
+      showToast(`关闭指挥失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleModalDisable = async () => {
+    const tid = props.threadId;
+    if (!tid || saving()) return;
+    setSaving(true);
+    setError("");
+    try {
+      await clearSessionDelegateConfig(tid);
+      setModalOpen(false);
+    } catch (err) {
+      setError(`关闭失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSavePreset = async () => {
+    const name = presetNameDraft().trim();
+    if (!name) {
+      setError("请输入预设名称");
+      return;
+    }
+    const normalized = validateAndNormalizeDraft();
+    if (!normalized) return;
+    setSavingPreset(true);
+    setError("");
+    try {
+      const saved = await saveDelegatePreset({
+        id: null,
+        name,
+        description:
+          normalized.stages.length > 0
+            ? normalized.stages.map((s) => s.name).join(" → ")
+            : `驱动 ${normalized.targets[0].name}`,
+        targets: normalized.targets,
+        stages: normalized.stages,
+      });
+      setActivePresetKey(`saved:${saved.id}`);
+      setPresetSaveOpen(false);
+      setPresetNameDraft("");
+      showToast(`已保存指挥预设「${saved.name}」`);
+    } catch (err) {
+      setError(`保存预设失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingPreset(false);
+    }
+  };
+
+  const handleOpenDrivenThread = (threadId: string) => {
+    if (!threadId) return;
+    setView("home");
+    void refreshThreads().then(() => openThread(threadId));
+  };
+
+  const handleCancelActivity = async (activityId: string) => {
+    if (!activityId || cancellingIds().has(activityId)) return;
+    setCancellingIds((prev) => new Set(prev).add(activityId));
+    try {
+      await cancelDelegateActivity(activityId);
+    } catch (err) {
+      showToast(`停止协作者失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCancellingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(activityId);
+        return next;
+      });
+    }
+  };
+
+  const handleResetTargetSession = async (targetAlias?: string | null) => {
+    const tid = props.threadId;
+    if (!tid || resettingSession()) return;
+    setResettingSession(true);
+    try {
+      await resetDelegateTargetSession(tid, targetAlias ?? null);
+      showToast("已重置协作会话，下次调用将新开会话");
+    } catch (err) {
+      showToast(`重置协作会话失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setResettingSession(false);
+    }
+  };
+
+  return (
+    <Show when={props.threadId}>
+      <div
+        class={[
+          "sdb-wrap",
+          {
+            "sdb-compact": !!props.compact,
+            "sdb-enabled": enabled(),
+            "sdb-has-activities": activities().length > 0,
+          },
+        ]}
+      >
+        <div class="sdb-bar">
+          <Show
+            when={enabled()}
+            fallback={
+              <button
+                type="button"
+                class="sdb-trigger"
+                title="配置当前会话去驱动 GPT、其他模型或已有 Nova 会话协作"
+                onClick={openModal}
+              >
+                <IconOrchestrator size={13} class="sdb-trigger-icon" />
+                <span>指挥会话</span>
+              </button>
+            }
+          >
+            <div class="sdb-active-strip">
+              <button
+                type="button"
+                class="sdb-status-pill"
+                title="点击修改当前会话的指挥目标与参与阶段"
+                onClick={openModal}
+              >
+                <span class="sdb-live-dot" aria-hidden="true" />
+                <IconOrchestrator size={13} class="sdb-status-icon" />
+                <span class="sdb-status-text">{primarySummary()}</span>
+                <Show when={primaryContinuationTag()}>
+                  <span class="sdb-status-mode">{primaryContinuationTag()}</span>
+                </Show>
+              </button>
+
+              <Show when={(config()?.stages.length ?? 0) > 0}>
+                <div
+                  class="sdb-stages"
+                  title={(config()?.stages ?? [])
+                    .map(
+                      (s, idx) =>
+                        `${idx + 1}. ${s.name}（${s.owner === "target" ? `交给目标会话 @${s.targetAlias || "gpt"}` : "当前会话参与"}）${s.note ? `：${s.note}` : ""}`,
+                    )
+                    .join("\n")}
+                >
+                  <For each={config()?.stages ?? []}>
+                    {(stage, idx) => (
+                      <>
+                        <Show when={idx() > 0}>
+                          <span class="sdb-stage-arrow" aria-hidden="true">→</span>
+                        </Show>
+                        <span class={["sdb-stage-pill", { "is-target": stage.owner === "target" }]}>
+                          {stage.name}
+                        </span>
+                      </>
+                    )}
+                  </For>
+                </div>
+              </Show>
+
+              <div class="sdb-bar-actions">
+                <Show when={canResetActiveSession()}>
+                  <button
+                    type="button"
+                    class="sdb-bar-btn"
+                    disabled={resettingSession()}
+                    title="清除当前绑定的协作子会话，下次调用时重新开启全新会话"
+                    onClick={() => void handleResetTargetSession(null)}
+                  >
+                    {resettingSession() ? "重置中…" : "重开新会话"}
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  class="sdb-bar-btn"
+                  onClick={openModal}
+                >
+                  配置
+                </button>
+                <button
+                  type="button"
+                  class="sdb-bar-btn sdb-bar-btn-off"
+                  disabled={saving()}
+                  title="暂时关闭当前会话的指挥模式"
+                  onClick={() => void handleQuickDisable()}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          </Show>
+        </div>
+
+        <Show when={activities().length > 0}>
+          <div class="sdb-activities" role="region" aria-label="已驱动的协作会话">
+            <For each={visibleActivities()}>
+              {(act) => {
+                const statusMeta = () => DELEGATION_STATUS_META[act.status] ?? DELEGATION_STATUS_META.running;
+                const modelText = () => {
+                  if (!act.model) return "";
+                  const short = shortModelLabel(
+                    act.model,
+                    act.agentKind === "antigravity" ? agyModels() : lyraModels(),
+                  );
+                  return short === act.targetName ? "" : short;
+                };
+                const isCancelling = () => cancellingIds().has(act.id);
+                return (
+                  <div
+                    class={["sdb-activity-chip", `tone-${statusMeta().tone}`]}
+                    title={formatActivityTooltip(act)}
+                  >
+                    <span class={["sdb-dot", `tone-${statusMeta().tone}`]} aria-hidden="true" />
+                    <span class="sdb-chip-name">{act.targetName || act.targetAlias || "协作者"}</span>
+                    <Show when={modelText()}>
+                      <span class="sdb-chip-model">{modelText()}</span>
+                    </Show>
+                    <span class="sdb-chip-meta">
+                      {act.turns > 0 ? `第 ${act.turns} 轮` : statusMeta().label}
+                      <Show when={act.status === "running"}>
+                        {` · ${formatElapsed(act.startedAt, null, nowMs())}`}
+                      </Show>
+                    </span>
+                    <Show when={act.threadId}>
+                      <button
+                        type="button"
+                        class="sdb-chip-link"
+                        onClick={() => handleOpenDrivenThread(act.threadId)}
+                      >
+                        查看会话 →
+                      </button>
+                    </Show>
+                    <Show when={act.status === "running"}>
+                      <button
+                        type="button"
+                        class="sdb-chip-stop"
+                        disabled={isCancelling()}
+                        title="停止该被驱动会话的当前执行"
+                        onClick={() => void handleCancelActivity(act.id)}
+                      >
+                        <IconStop size={10} />
+                        <span>{isCancelling() ? "停止中" : "停止"}</span>
+                      </button>
+                    </Show>
+                  </div>
+                );
+              }}
+            </For>
+            <Show when={hiddenActivityCount() > 0}>
+              <button
+                type="button"
+                class="sdb-activities-more"
+                onClick={() => setShowAllActivities(true)}
+              >
+                +{hiddenActivityCount()} 条记录
+              </button>
+            </Show>
+          </div>
+        </Show>
+
+        <Show when={modalOpen()}>
+          <Portal>
+            <div
+              class="modal-backdrop sdb-modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="sdb-modal-title"
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) closeModal();
+              }}
+            >
+              <div class="modal sdb-modal" onMouseDown={(e) => e.stopPropagation()}>
+                <div class="modal-head sdb-modal-head">
+                  <div class="sdb-head-copy">
+                    <div class="sdb-head-title-row">
+                      <IconOrchestrator size={16} class="sdb-head-icon" />
+                      <span id="sdb-modal-title">指挥其他会话</span>
+                    </div>
+                    <p class="sdb-head-hint">
+                      在当前会话直接驱动目标模型或已有会话干活，拿到结果后自动接着做
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label="关闭"
+                    onClick={closeModal}
+                  >
+                    <IconX size={15} />
+                  </button>
+                </div>
+
+                <div class="sdb-modal-body">
+                  {/* 1. 一键快捷模板 & 已保存预设 */}
+                  <section class="sdb-section">
+                    <div class="sdb-section-label">快捷模板</div>
+                    <div class="sdb-presets">
+                      <For each={builtInTemplates()}>
+                        {(tpl) => (
+                          <button
+                            type="button"
+                            class={[
+                              "sdb-preset-chip",
+                              { active: activePresetKey() === `builtin:${tpl.id}` },
+                            ]}
+                            title={tpl.subtitle}
+                            onClick={() => applyBuiltInTemplate(tpl.id)}
+                          >
+                            {tpl.name}
+                          </button>
+                        )}
+                      </For>
+                      <For each={savedPresets()}>
+                        {(preset) => (
+                          <span
+                            class={[
+                              "sdb-preset-chip",
+                              "sdb-preset-saved",
+                              { active: activePresetKey() === `saved:${preset.id}` },
+                            ]}
+                          >
+                            <button
+                              type="button"
+                              class="sdb-preset-apply"
+                              title={preset.description || preset.name}
+                              onClick={() => applySavedPreset(preset)}
+                            >
+                              {preset.name}
+                            </button>
+                            <button
+                              type="button"
+                              class="sdb-preset-del"
+                              aria-label={`删除预设 ${preset.name}`}
+                              title="删除预设"
+                              onClick={(e) => void handleDeletePreset(e, preset)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        )}
+                      </For>
+                    </div>
+                  </section>
+
+                  {/* 2. 目标会话（指挥谁） */}
+                  <section class="sdb-section">
+                    <div class="sdb-section-head">
+                      <span class="sdb-section-label">目标会话（指挥谁）</span>
+                    </div>
+
+                    <div class="sdb-target-list">
+                      <For each={draftTargets()}>
+                        {(target, idx) => (
+                          <div class="sdb-target-card">
+                            <Show when={draftTargets().length > 1}>
+                              <div class="sdb-target-multi-row">
+                                <span class="sdb-target-index">#{idx() + 1}</span>
+                                <input
+                                  type="text"
+                                  class="sdb-input sdb-alias-input"
+                                  aria-label={`协作者 ${idx() + 1} 别名`}
+                                  placeholder="别名（如 gpt）"
+                                  value={target.alias}
+                                  onInput={(e) =>
+                                    updateTarget(target.id, { alias: e.currentTarget.value })
+                                  }
+                                />
+                                <input
+                                  type="text"
+                                  class="sdb-input sdb-name-input"
+                                  aria-label={`协作者 ${idx() + 1} 名称`}
+                                  placeholder="显示名称"
+                                  value={target.name}
+                                  onInput={(e) =>
+                                    updateTarget(target.id, { name: e.currentTarget.value })
+                                  }
+                                />
+                                <button
+                                  type="button"
+                                  class="sdb-icon-mini"
+                                  aria-label="移除协作者"
+                                  title="移除协作者"
+                                  onClick={() => removeTarget(target.id)}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </Show>
+
+                            <div class="sdb-mode-seg" role="group" aria-label="目标会话类型">
+                              <button
+                                type="button"
+                                class={["sdb-seg-btn", { active: target.mode === "model" }]}
+                                aria-pressed={target.mode === "model" ? "true" : "false"}
+                                onClick={() => switchTargetMode(target, "model")}
+                              >
+                                按模型（新建/复用子会话）
+                              </button>
+                              <button
+                                type="button"
+                                class={["sdb-seg-btn", { active: target.mode === "existing_thread" }]}
+                                aria-pressed={target.mode === "existing_thread" ? "true" : "false"}
+                                onClick={() => switchTargetMode(target, "existing_thread")}
+                              >
+                                指定已有会话
+                              </button>
+                            </div>
+
+                            <Show
+                              when={target.mode === "model"}
+                              fallback={
+                                <div class="sdb-field-stack">
+                                  <select
+                                    class="sdb-select"
+                                    aria-label="选择已有会话"
+                                    value={target.targetThreadId}
+                                    onChange={(e) =>
+                                      pickExistingThread(target, e.currentTarget.value)
+                                    }
+                                  >
+                                    <option value="">
+                                      {eligibleThreads().length > 0
+                                        ? "请选择要指挥的已有会话…"
+                                        : "暂无可指挥的已有对话会话"}
+                                    </option>
+                                    <Show
+                                      when={
+                                        target.targetThreadId &&
+                                        !eligibleThreads().some((t) => t.id === target.targetThreadId)
+                                      }
+                                    >
+                                      <option value={target.targetThreadId}>
+                                        {target.name || target.targetThreadId}（已不存在或已归档）
+                                      </option>
+                                    </Show>
+                                    <For each={eligibleThreads()}>
+                                      {(thread) => (
+                                        <option value={thread.id}>
+                                          {thread.title || "未命名会话"} ·{" "}
+                                          {shortModelLabel(thread.model, modelChoices(thread.agentKind))}
+                                        </option>
+                                      )}
+                                    </For>
+                                  </select>
+                                  <div class="sdb-reuse-hint">
+                                    每次调用直接在该已有会话中续聊，保留完整上下文
+                                  </div>
+                                </div>
+                              }
+                            >
+                              <div class="sdb-field-stack">
+                                <div class="sdb-model-picker-wrap">
+                                  <ModelPicker
+                                    portal
+                                    allowDefault
+                                    defaultLabel="跟随默认模型"
+                                    prefix="模型"
+                                    agentKind={runnerToAgentKind(target.runner)}
+                                    agentKinds={availableAgentKinds()}
+                                    model={target.model}
+                                    onPickModel={(kind, model) =>
+                                      pickTargetModel(target, kind, model)
+                                    }
+                                  />
+                                </div>
+
+                                <Show when={target.runner === "antigravity_acp"}>
+                                  <div class="sdb-inline-field">
+                                    <span class="sdb-inline-label">反重力账号</span>
+                                    <select
+                                      class="sdb-select"
+                                      aria-label="反重力账号"
+                                      value={target.agyAccountId}
+                                      onChange={(e) =>
+                                        updateTarget(target.id, {
+                                          agyAccountId: e.currentTarget.value,
+                                        })
+                                      }
+                                    >
+                                      <option value="">跟随当前活跃账号</option>
+                                      <For each={agyAccounts()}>
+                                        {(acc) => (
+                                          <option value={acc.id}>
+                                            {acc.label || acc.email || acc.id}
+                                          </option>
+                                        )}
+                                      </For>
+                                    </select>
+                                  </div>
+                                </Show>
+
+                                <div class="sdb-reuse-block">
+                                  <div class="sdb-reuse-head">
+                                    <span class="sdb-inline-label">多次调用</span>
+                                    <Show
+                                      when={
+                                        target.reuseSession &&
+                                        hasStickyTargetSession(props.threadId, target.alias)
+                                      }
+                                    >
+                                      <button
+                                        type="button"
+                                        class="sdb-reset-session-btn"
+                                        disabled={resettingSession()}
+                                        title="清除当前绑定的协作子会话，下次调用时重新开启全新会话"
+                                        onClick={() => void handleResetTargetSession(target.alias)}
+                                      >
+                                        {resettingSession() ? "重置中…" : "重开新会话"}
+                                      </button>
+                                    </Show>
+                                  </div>
+                                  <div class="sdb-mode-seg sdb-reuse-seg" role="group" aria-label="多次调用策略">
+                                    <button
+                                      type="button"
+                                      class={["sdb-seg-btn", { active: target.reuseSession }]}
+                                      aria-pressed={target.reuseSession ? "true" : "false"}
+                                      onClick={() =>
+                                        updateTarget(target.id, { reuseSession: true })
+                                      }
+                                    >
+                                      续聊原会话（推荐）
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class={["sdb-seg-btn", { active: !target.reuseSession }]}
+                                      aria-pressed={!target.reuseSession ? "true" : "false"}
+                                      onClick={() =>
+                                        updateTarget(target.id, { reuseSession: false })
+                                      }
+                                    >
+                                      每次开新会话
+                                    </button>
+                                  </div>
+                                  <div class="sdb-reuse-hint">
+                                    {target.reuseSession
+                                      ? "多次调用持续在原会话接着聊，保留上下文"
+                                      : "每次委派独立新建一个子会话"}
+                                  </div>
+                                </div>
+                              </div>
+                            </Show>
+
+                            <input
+                              type="text"
+                              class="sdb-input sdb-role-input"
+                              aria-label="职责说明"
+                              placeholder="职责说明（可选，例如：负责按方案改代码并跑单测）"
+                              value={target.roleNote}
+                              onInput={(e) =>
+                                updateTarget(target.id, { roleNote: e.currentTarget.value })
+                              }
+                            />
+                          </div>
+                        )}
+                      </For>
+                    </div>
+
+                    <button
+                      type="button"
+                      class="sdb-link-btn"
+                      onClick={addTarget}
+                    >
+                      <IconPlus size={12} />
+                      <span>添加更多协作者</span>
+                    </button>
+                  </section>
+
+                  {/* 3. 参与阶段（可选） */}
+                  <section class="sdb-section">
+                    <div class="sdb-section-head">
+                      <span class="sdb-section-label">参与阶段（可选，不填则自由发挥）</span>
+                      <div class="sdb-section-actions">
+                        <button
+                          type="button"
+                          class="sdb-mini-btn"
+                          onClick={addStage}
+                        >
+                          + 加一阶段
+                        </button>
+                        <button
+                          type="button"
+                          class="sdb-mini-btn"
+                          onClick={() => {
+                            setPresetSaveOpen((open) => !open);
+                            setError("");
+                          }}
+                        >
+                          存为预设
+                        </button>
+                      </div>
+                    </div>
+
+                    <Show when={presetSaveOpen()}>
+                      <div class="sdb-save-preset-row">
+                        <input
+                          type="text"
+                          class="sdb-input"
+                          aria-label="预设名称"
+                          placeholder="输入预设名称（如：前端三段式）"
+                          value={presetNameDraft()}
+                          onInput={(e) => setPresetNameDraft(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void handleSavePreset();
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          class="sdb-mini-btn primary"
+                          disabled={savingPreset() || !presetNameDraft().trim()}
+                          onClick={() => void handleSavePreset()}
+                        >
+                          {savingPreset() ? "保存中…" : "保存"}
+                        </button>
+                        <button
+                          type="button"
+                          class="sdb-mini-btn"
+                          onClick={() => setPresetSaveOpen(false)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </Show>
+
+                    <Show
+                      when={draftStages().length > 0}
+                      fallback={
+                        <div class="sdb-empty-stages">
+                          不填阶段时，当前会话会按需自由驱动目标会话，并根据结果继续推进。
+                        </div>
+                      }
+                    >
+                      <div class="sdb-stage-list">
+                        <For each={draftStages()}>
+                          {(stage, idx) => (
+                            <div class="sdb-stage-row">
+                              <span class="sdb-stage-num">{idx() + 1}</span>
+                              <input
+                                type="text"
+                                class="sdb-input sdb-stage-name"
+                                aria-label={`阶段 ${idx() + 1} 名称`}
+                                placeholder="阶段名"
+                                value={stage.name}
+                                onInput={(e) =>
+                                  updateStage(stage.id, { name: e.currentTarget.value })
+                                }
+                              />
+                              <button
+                                type="button"
+                                class={[
+                                  "sdb-owner-pill",
+                                  { "is-target": stage.owner === "target" },
+                                ]}
+                                title="点击切换该阶段由当前会话参与，还是交给目标会话执行"
+                                onClick={() => toggleStageOwner(stage)}
+                              >
+                                {stage.owner === "target" ? "交给目标会话" : "当前会话参与"}
+                              </button>
+                              <Show when={stage.owner === "target" && draftTargets().length > 1}>
+                                <select
+                                  class="sdb-select sdb-stage-target-select"
+                                  aria-label={`阶段 ${idx() + 1} 目标协作者`}
+                                  value={stage.targetAlias || draftTargets()[0]?.alias || ""}
+                                  onChange={(e) =>
+                                    updateStage(stage.id, { targetAlias: e.currentTarget.value })
+                                  }
+                                >
+                                  <For each={draftTargets()}>
+                                    {(t) => (
+                                      <option value={t.alias}>@{t.alias || t.name}</option>
+                                    )}
+                                  </For>
+                                </select>
+                              </Show>
+                              <input
+                                type="text"
+                                class="sdb-input sdb-stage-note"
+                                aria-label={`阶段 ${idx() + 1} 补充说明`}
+                                placeholder="补充说明（可选）"
+                                value={stage.note}
+                                onInput={(e) =>
+                                  updateStage(stage.id, { note: e.currentTarget.value })
+                                }
+                              />
+                              <div class="sdb-stage-ops">
+                                <button
+                                  type="button"
+                                  class="sdb-icon-mini"
+                                  aria-label="上移阶段"
+                                  title="上移"
+                                  disabled={idx() === 0}
+                                  onClick={() => moveStage(idx(), -1)}
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  class="sdb-icon-mini"
+                                  aria-label="下移阶段"
+                                  title="下移"
+                                  disabled={idx() === draftStages().length - 1}
+                                  onClick={() => moveStage(idx(), 1)}
+                                >
+                                  ↓
+                                </button>
+                                <button
+                                  type="button"
+                                  class="sdb-icon-mini danger"
+                                  aria-label="删除阶段"
+                                  title="删除阶段"
+                                  onClick={() => removeStage(stage.id)}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </section>
+
+                  <Show when={error()}>
+                    <div class="sdb-error" role="alert">
+                      {error()}
+                    </div>
+                  </Show>
+                </div>
+
+                <div class="modal-foot sdb-modal-foot">
+                  <div class="sdb-foot-left">
+                    <Show when={enabled()}>
+                      <button
+                        type="button"
+                        class="btn sdb-btn-danger-ghost"
+                        disabled={saving()}
+                        onClick={() => void handleModalDisable()}
+                      >
+                        关闭指挥
+                      </button>
+                    </Show>
+                  </div>
+                  <div class="sdb-foot-right">
+                    <button
+                      type="button"
+                      class="btn"
+                      disabled={saving()}
+                      onClick={closeModal}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      class="btn primary"
+                      disabled={saving()}
+                      onClick={() => void handleSaveEnable()}
+                    >
+                      {saving() ? "保存中…" : "保存并启用"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </Portal>
+        </Show>
+      </div>
+    </Show>
+  );
+}

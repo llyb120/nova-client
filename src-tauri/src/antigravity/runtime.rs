@@ -1216,18 +1216,31 @@ impl AntigravityRuntime {
         self.set_running(&thread_id, true, None);
 
         let result = match account {
-            Ok(_account) => self.execute_turn(
-                &thread_id,
-                run_epoch,
-                &cwd,
-                model.as_deref(),
-                reasoning_effort.as_deref(),
-                saved_session_id.as_deref(),
-                saved_account_id.as_deref(),
-                initial_context,
-                &text,
-                &images,
-            ).await,
+            Ok(_account) => {
+                let prompt_text = if let Some(prefix) =
+                    crate::orchestrator::acp_prompt_prefix_if_needed(&self.app, &thread_id)
+                {
+                    if text.is_empty() {
+                        prefix
+                    } else {
+                        format!("{prefix}\n\n{text}")
+                    }
+                } else {
+                    text.clone()
+                };
+                self.execute_turn(
+                    &thread_id,
+                    run_epoch,
+                    &cwd,
+                    model.as_deref(),
+                    reasoning_effort.as_deref(),
+                    saved_session_id.as_deref(),
+                    saved_account_id.as_deref(),
+                    initial_context,
+                    &prompt_text,
+                    &images,
+                ).await
+            }
             Err(_) => Err(AcpError::spawn("正在切换 Antigravity 账号，本条请求未发送，请在登录完成后重试")),
         };
 
@@ -1848,6 +1861,7 @@ impl AntigravityRuntime {
             };
 
         let mut mcp_servers = vec![mcp_server_spec];
+        let orchestrator_context = crate::orchestrator::thread_context_token(thread_id);
         let automation_enabled = match (
             crate::automation_mcp::current_executable_path(),
             self.app.state::<AppState>().automation_mcp.ensure_internal_endpoint(),
@@ -1857,6 +1871,7 @@ impl AntigravityRuntime {
                     &exe,
                     &app_data_dir,
                     &endpoint,
+                    Some(&orchestrator_context),
                 ));
                 true
             }

@@ -1,5 +1,6 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import {
   formatTerminalPromptWithPaths,
   isAgySlashUiCommand,
@@ -47,6 +48,7 @@ export function TerminalComposer(props: {
   onEnqueue?: (text: string, images: PromptImage[]) => void;
   onWithdrawQueued?: (item: TerminalQueuedPrompt) => void;
   onSendQueuedNow?: (item: TerminalQueuedPrompt, steerNow: boolean) => void;
+  topSlot?: JSX.Element;
 }) {
   let draftThreadId = untrack(() => props.threadId);
   const initialDraft = takeSessionDraft(terminalDraftKey(draftThreadId));
@@ -610,6 +612,7 @@ export function TerminalComposer(props: {
           </For>
         </div>
       </Show>
+      {props.topSlot}
       <div class={["composer", "terminal-composer", { "is-dragging": attach.dragging() }]}>
         <ImageAttachmentStrip images={attach.images()} onRemove={(index) => { setAutoPending(false); attach.remove(index); }} />
         <div class="composer-input-wrap">

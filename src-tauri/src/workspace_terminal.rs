@@ -5280,6 +5280,12 @@ pub async fn terminal_create(
         None
     };
 
+    let orchestrator_context = thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|tid| !tid.is_empty())
+        .map(crate::orchestrator::thread_context_token);
+
     let manager_ref = manager.inner().clone();
     let id_for_spawn = id.clone();
     let thread_id_for_spawn = thread_id.clone();
@@ -5305,6 +5311,7 @@ pub async fn terminal_create(
         let resume_for_spawn = resume_id.clone();
         let model_for_spawn = agy_model.clone();
         let automation_for_spawn = automation_endpoint.clone();
+        let orchestrator_ctx_for_spawn = orchestrator_context.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let mut command = agy_command(
                 &program,
@@ -5319,6 +5326,9 @@ pub async fn terminal_create(
             apply_agy_account_env(&mut command, &home);
             if let Some(ref endpoint) = automation_for_spawn {
                 apply_automation_mcp_env(&mut command, endpoint);
+            }
+            if let Some(ref ctx) = orchestrator_ctx_for_spawn {
+                command.env(crate::automation_mcp::ORCHESTRATOR_CONTEXT_ENV, ctx);
             }
             start_with_kind(
                 manager_ref,
@@ -5496,6 +5506,7 @@ pub async fn terminal_create(
     let settings_for_spawn = agy_settings_path.clone();
     let state_for_spawn = agy_state_path.clone();
     let automation_for_spawn = automation_endpoint.clone();
+    let orchestrator_ctx_for_spawn = orchestrator_context.clone();
     let cwd_for_spawn = cwd.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut command = shell_command(&shell, &args, &cwd_for_spawn)?;
@@ -5505,6 +5516,9 @@ pub async fn terminal_create(
         }
         if let Some(ref endpoint) = automation_for_spawn {
             apply_automation_mcp_env(&mut command, endpoint);
+        }
+        if let Some(ref ctx) = orchestrator_ctx_for_spawn {
+            command.env(crate::automation_mcp::ORCHESTRATOR_CONTEXT_ENV, ctx);
         }
         if let Some(copy_dir) = agy_copy_dir.as_deref() {
             let mut entries = vec![copy_dir.to_path_buf()];

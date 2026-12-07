@@ -9,6 +9,7 @@ mod jianlai;
 mod jianlai_tools;
 mod jianpu;
 mod orbit;
+mod orchestrator;
 mod vault;
 mod layout;
 mod tool_experience;
@@ -5321,6 +5322,7 @@ pub fn run() {
             remote::start(app.handle().clone());
             layout::start(app.handle().clone());
             schedule::start(app.handle());
+            orchestrator::start(app.handle());
             // `Nova server config/project ...` 由独立管理进程写盘；运行实例监听提交标记，
             // 无需重启即可同步设置、环境变量与项目白名单。
             start_headless_config_watcher(app.handle().clone());
@@ -5440,6 +5442,14 @@ pub fn run() {
             schedule::schedule_list_runs,
             schedule::schedule_occurrences,
             schedule::schedule_preview_next,
+            orchestrator::delegate_snapshot,
+            orchestrator::delegate_set_session_config,
+            orchestrator::delegate_clear_session_config,
+            orchestrator::delegate_save_preset,
+            orchestrator::delegate_delete_preset,
+            orchestrator::delegate_cancel_activity,
+            orchestrator::delegate_build_brief,
+            orchestrator::delegate_reset_target_session,
             workspace_terminal::terminal_create,
             workspace_terminal::terminal_write,
             workspace_terminal::terminal_resize,

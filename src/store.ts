@@ -4,7 +4,12 @@ import { message } from "@tauri-apps/plugin-dialog";
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "solid-js";
 import { LruMap } from "./lruMap";
 import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser } from "./workspaceLayout";
-import { closeTerminalGroup, dispatchRemoteTerminalAsk, dispatchRemoteTerminalCancel, dispatchRemoteTerminalSend } from "./terminalSessions";
+import {
+  closeTerminalGroup,
+  dispatchRemoteTerminalAsk,
+  dispatchRemoteTerminalCancel,
+  dispatchRemoteTerminalSend,
+} from "./terminalSessions";
 import type { AgyAskSubmissionItem } from "./agyTerminalPrompt";
 import { applyPendingPreset } from "./layoutStore";
 import { api } from "./ipc";
@@ -58,6 +63,13 @@ import { buildEasyPrompt, buildIntegrateModelPrompt, buildPlanPrompt, buildSetup
 import { rememberPromptDisplay } from "./promptDisplay";
 import { isThemePref, type ThemePref } from "./themes";
 import { onScheduleRunUpdated, type ScheduleRunStatus } from "./schedule";
+import {
+  applyDelegateActivityUpdate,
+  onDelegateActivity,
+  onDelegateChanged,
+  refreshDelegateSnapshot,
+  type DelegationStatus,
+} from "./orchestrator";
 
 /** 界面皮肤：深色星座图（默认）/ 浅色工程图纸 / 炫彩彩虹光谱 */
 export type { ThemePref } from "./themes";
@@ -3720,6 +3732,46 @@ export async function initStore() {
         }
       });
     })(),
+    // 会话内指挥配置/预设/活动变化：静默同步最新快照
+    onDelegateChanged(() => {
+      void refreshDelegateSnapshot().catch(() => {});
+    }),
+    // 被驱动会话状态推送：即时刷新响应式活动条，并在完成或失败时给非侵入可点击轻提示
+    (() => {
+      const notifiedActivities = new Map<string, DelegationStatus>();
+      return onDelegateActivity((activity) => {
+        applyDelegateActivityUpdate(activity);
+        const prev = notifiedActivities.get(activity.id);
+        if (prev === activity.status) return;
+        notifiedActivities.set(activity.id, activity.status);
+        if (notifiedActivities.size > 200) {
+          const oldest = notifiedActivities.keys().next().value;
+          if (oldest !== undefined) notifiedActivities.delete(oldest);
+        }
+        if (activity.threadId && state.currentId === activity.threadId) return;
+        const label = activity.targetName?.trim() || activity.targetAlias?.trim() || "协作者";
+        const openDrivenAction = activity.threadId
+          ? {
+              label: "查看会话 →",
+              onClick: () => {
+                setView("home");
+                void refreshThreads().then(() => openThread(activity.threadId));
+              },
+            }
+          : undefined;
+        if (activity.status === "completed") {
+          const turnsText = activity.turns > 0 ? `（第 ${activity.turns} 轮）` : "";
+          showToast(`协作者「${label}」已完成${turnsText}`, 5000, openDrivenAction);
+        } else if (activity.status === "failed") {
+          const detail = activity.error?.trim();
+          showToast(
+            detail ? `协作者「${label}」执行失败：${detail}` : `协作者「${label}」执行失败`,
+            6500,
+            openDrivenAction,
+          );
+        }
+      });
+    })(),
   ]);
   // 启动即反映「已暂存好」的更新，让角标立刻出现（新版本的下载交给后端静默处理）
   void api
@@ -3766,6 +3818,8 @@ export async function initStore() {
     })
     .catch(() => {});
   void refreshInbox();
+  // 会话内指挥状态预拉：确保打开会话即可看到已启用的指挥条与活跃协作者
+  void refreshDelegateSnapshot().catch(() => {});
   // 成就后台预拉：有新成就时侧栏入口直接亮角标，不必等用户打开成就页
   void refreshAchievements();
   void refreshRoamingFolders();

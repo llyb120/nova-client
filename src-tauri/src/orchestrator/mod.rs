@@ -1,0 +1,714 @@
+//! In-Session Delegation & Light Stages (`会话内指挥协作者`).
+//!
+//! Persists per-session delegation configs, reusable presets, and live activity history in
+//! `<config_dir>/session-delegates.json`, and provides `nova_delegate` so commander sessions
+//! (Antigravity CLI/ACP via MCP or Lyra via native tool) can drive other Nova model sessions
+//! or existing threads directly and iterate on their results.
+
+pub mod delegate;
+pub mod store;
+pub mod types;
+
+pub use delegate::{
+    acp_prompt_prefix_if_needed, cancel_mcp_delegate_request, execute_lyra_delegate,
+    handle_mcp_delegate_call, lyra_tools_for, start, thread_context_token,
+};
+#[allow(unused_imports)]
+pub use types::{
+    DelegatePreset, DelegatePresetInput, DelegateRunnerKind, DelegateSnapshot, DelegateStage,
+    DelegateStageOwner, DelegateTarget, DelegateTargetMode, DelegationActivity, DelegationStatus,
+    SessionDelegateConfig, SessionDelegateConfigInput, EV_DELEGATE_ACTIVITY, EV_DELEGATE_CHANGED,
+};
+
+use tauri::AppHandle;
+
+// ---------- Tauri IPC Commands ----------
+
+#[tauri::command]
+pub fn delegate_snapshot(app: AppHandle) -> Result<DelegateSnapshot, String> {
+    delegate::runtime(&app)?.snapshot()
+}
+
+#[tauri::command]
+pub fn delegate_set_session_config(
+    app: AppHandle,
+    config: SessionDelegateConfigInput,
+) -> Result<SessionDelegateConfig, String> {
+    delegate::runtime(&app)?.set_session_config(config)
+}
+
+#[tauri::command]
+pub fn delegate_clear_session_config(app: AppHandle, thread_id: String) -> Result<(), String> {
+    delegate::runtime(&app)?.clear_session_config(&thread_id)
+}
+
+#[tauri::command]
+pub fn delegate_save_preset(
+    app: AppHandle,
+    preset: DelegatePresetInput,
+) -> Result<DelegatePreset, String> {
+    delegate::runtime(&app)?.save_preset(preset)
+}
+
+#[tauri::command]
+pub fn delegate_delete_preset(app: AppHandle, preset_id: String) -> Result<(), String> {
+    delegate::runtime(&app)?.delete_preset(&preset_id)
+}
+
+#[tauri::command]
+pub async fn delegate_cancel_activity(app: AppHandle, activity_id: String) -> Result<(), String> {
+    let rt = delegate::runtime(&app)?;
+    rt.cancel_activity(&activity_id).await
+}
+
+#[tauri::command]
+pub fn delegate_build_brief(app: AppHandle, thread_id: String) -> Result<Option<String>, String> {
+    Ok(delegate::runtime(&app)?.build_brief_for(&thread_id))
+}
+
+#[tauri::command]
+pub fn delegate_reset_target_session(
+    app: AppHandle,
+    commander_thread_id: String,
+    target_alias: Option<String>,
+) -> Result<(), String> {
+    delegate::runtime(&app)?.reset_target_session(&commander_thread_id, target_alias.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delegate::{
+        build_commander_brief, extract_model_choices_from_options, fuzzy_resolve_model,
+        lyra_delegate_tool_definition, parse_thread_context_token, remove_lyra_session_config,
+        resolve_commander_thread_id, sync_lyra_session_config, AcpBriefTracker, ModelChoice,
+    };
+    use super::store::{
+        clear_session_config_in_file, delete_preset_in_file, get_sticky_thread_in_file,
+        list_sticky_threads_for_commander, load_file, prune_activities,
+        prune_sticky_for_session_config_in_file, recover_stale_activities,
+        remove_sticky_for_driven_thread_in_file, reset_sticky_threads_in_file, save_file,
+        save_preset_in_file, set_session_config_in_file, set_sticky_thread_in_file, slugify_alias,
+        sticky_thread_key, upsert_and_prune_activity, MAX_ACTIVITIES, SCHEMA_VERSION,
+        STALE_ACTIVITY_ERROR,
+    };
+    use super::types::SessionDelegatesFile;
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::fs;
+
+    fn sample_session_input(thread_id: &str) -> SessionDelegateConfigInput {
+        SessionDelegateConfigInput {
+            thread_id: thread_id.into(),
+            enabled: true,
+            targets: vec![DelegateTarget {
+                id: "t1".into(),
+                alias: "GPT".into(),
+                name: "GPT 编码助手".into(),
+                mode: DelegateTargetMode::Model,
+                runner: DelegateRunnerKind::Lyra,
+                model: "local-codex/gpt-5.4".into(),
+                reasoning_effort: "high".into(),
+                agy_account_id: String::new(),
+                target_thread_id: String::new(),
+                role_note: "负责按接口编码并补齐单元测试".into(),
+                reuse_session: true,
+                auto_confirm: true,
+            }],
+            stages: vec![
+                DelegateStage {
+                    id: "s1".into(),
+                    name: "方案拆解".into(),
+                    owner: DelegateStageOwner::SelfSession,
+                    target_alias: String::new(),
+                    note: "明确边界与改动文件".into(),
+                },
+                DelegateStage {
+                    id: "s2".into(),
+                    name: "编码实现".into(),
+                    owner: DelegateStageOwner::Target,
+                    target_alias: "GPT".into(),
+                    note: "交付可运行代码与测试".into(),
+                },
+                DelegateStage {
+                    id: "s3".into(),
+                    name: "验收与继续".into(),
+                    owner: DelegateStageOwner::SelfSession,
+                    target_alias: String::new(),
+                    note: "不满意继续追问修改".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn dto_serde_matches_contract_v2_camel_and_snake_case() {
+        let input = sample_session_input("thread-main");
+        let v = serde_json::to_value(&input).unwrap();
+        assert_eq!(v["threadId"], "thread-main");
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["targets"][0]["mode"], "model");
+        assert_eq!(v["targets"][0]["runner"], "lyra");
+        assert_eq!(v["targets"][0]["reasoningEffort"], "high");
+        assert_eq!(v["targets"][0]["agyAccountId"], "");
+        assert_eq!(v["targets"][0]["targetThreadId"], "");
+        assert_eq!(v["targets"][0]["roleNote"], "负责按接口编码并补齐单元测试");
+        assert_eq!(v["targets"][0]["reuseSession"], true);
+        assert_eq!(v["targets"][0]["autoConfirm"], true);
+        assert_eq!(v["stages"][0]["owner"], "self");
+        assert_eq!(v["stages"][1]["owner"], "target");
+        assert_eq!(v["stages"][1]["targetAlias"], "GPT");
+
+        let parsed: SessionDelegateConfigInput = serde_json::from_value(v).unwrap();
+        assert_eq!(parsed.thread_id, "thread-main");
+        assert_eq!(parsed.stages[0].owner, DelegateStageOwner::SelfSession);
+        assert_eq!(parsed.stages[1].owner, DelegateStageOwner::Target);
+
+        // Verify snake_case variants on remaining enums
+        assert_eq!(
+            serde_json::to_value(DelegateTargetMode::ExistingThread).unwrap(),
+            json!("existing_thread")
+        );
+        assert_eq!(
+            serde_json::to_value(DelegateRunnerKind::AntigravityAcp).unwrap(),
+            json!("antigravity_acp")
+        );
+        assert_eq!(
+            serde_json::to_value(DelegationStatus::Cancelled).unwrap(),
+            json!("cancelled")
+        );
+
+        let activity = DelegationActivity {
+            id: "act-1".into(),
+            commander_thread_id: "cmd-1".into(),
+            target_alias: "gpt".into(),
+            target_name: "GPT".into(),
+            agent_kind: "lyra".into(),
+            model: "local-codex/gpt-5.4".into(),
+            thread_id: "child-1".into(),
+            status: DelegationStatus::Running,
+            turns: 2,
+            prompt_preview: "写单测".into(),
+            output_preview: String::new(),
+            error: None,
+            started_at: 1000,
+            updated_at: 2000,
+            finished_at: None,
+        };
+        let av = serde_json::to_value(&activity).unwrap();
+        assert_eq!(av["commanderThreadId"], "cmd-1");
+        assert_eq!(av["targetAlias"], "gpt");
+        assert_eq!(av["targetName"], "GPT");
+        assert_eq!(av["agentKind"], "lyra");
+        assert_eq!(av["threadId"], "child-1");
+        assert_eq!(av["status"], "running");
+        assert_eq!(av["turns"], 2);
+        assert_eq!(av["promptPreview"], "写单测");
+        assert_eq!(av["startedAt"], 1000);
+        assert_eq!(av["updatedAt"], 2000);
+        assert!(av["finishedAt"].is_null());
+        let roundtrip: DelegationActivity = serde_json::from_value(av).unwrap();
+        assert_eq!(roundtrip, activity);
+    }
+
+    #[test]
+    fn store_validation_normalizes_aliases_and_rejects_self_targeting() {
+        assert_eq!(slugify_alias("  GPT 5.4 / High "), "gpt-5.4-high");
+        assert_eq!(slugify_alias("纯中文名字"), "");
+
+        let mut file = SessionDelegatesFile::default();
+        let now = 1_765_100_000_000i64;
+
+        // 1. Self-targeting in existing_thread mode must be rejected.
+        let bad_self = SessionDelegateConfigInput {
+            thread_id: "thread-self".into(),
+            enabled: true,
+            targets: vec![DelegateTarget {
+                mode: DelegateTargetMode::ExistingThread,
+                target_thread_id: "thread-self".into(),
+                ..Default::default()
+            }],
+            stages: Vec::new(),
+        };
+        assert!(set_session_config_in_file(&mut file, bad_self, now).is_err());
+
+        // 2. Empty target_thread_id in enabled existing_thread mode must be rejected.
+        let bad_empty_tid = SessionDelegateConfigInput {
+            thread_id: "thread-main".into(),
+            enabled: true,
+            targets: vec![DelegateTarget {
+                mode: DelegateTargetMode::ExistingThread,
+                target_thread_id: "   ".into(),
+                ..Default::default()
+            }],
+            stages: Vec::new(),
+        };
+        assert!(set_session_config_in_file(&mut file, bad_empty_tid, now).is_err());
+
+        // 3. Unique lowercase alias auto-generation + deduplication + stage alias remapping.
+        let input = SessionDelegateConfigInput {
+            thread_id: "thread-main".into(),
+            enabled: true,
+            targets: vec![
+                DelegateTarget {
+                    alias: "GPT Coder".into(),
+                    name: "GPT 编码".into(),
+                    model: "local-codex/gpt-5.4".into(),
+                    ..Default::default()
+                },
+                DelegateTarget {
+                    alias: "gpt coder".into(), // duplicate after normalization -> gpt-coder-2
+                    name: String::new(),
+                    model: "local-codex/gpt-5.4".into(),
+                    ..Default::default()
+                },
+                DelegateTarget {
+                    alias: String::new(), // auto-derived from model slug -> gpt-5.4
+                    name: String::new(),
+                    model: "local-codex/gpt-5.4".into(),
+                    ..Default::default()
+                },
+                DelegateTarget {
+                    alias: String::new(), // Chinese-only name & empty model -> target-4
+                    name: "评审专家".into(),
+                    model: String::new(),
+                    ..Default::default()
+                },
+            ],
+            stages: vec![
+                DelegateStage {
+                    id: String::new(),
+                    name: "编码".into(),
+                    owner: DelegateStageOwner::Target,
+                    target_alias: "GPT Coder".into(),
+                    note: String::new(),
+                },
+                DelegateStage {
+                    id: String::new(),
+                    name: "默认目标步骤".into(),
+                    owner: DelegateStageOwner::Target,
+                    target_alias: String::new(), // auto-binds to primary alias
+                    note: String::new(),
+                },
+            ],
+        };
+        let saved = set_session_config_in_file(&mut file, input, now).unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.targets[0].alias, "gpt-coder");
+        assert_eq!(saved.targets[1].alias, "gpt-coder-2");
+        assert_eq!(saved.targets[2].alias, "gpt-5.4");
+        assert_eq!(saved.targets[2].name, "gpt-5.4");
+        assert_eq!(saved.targets[3].alias, "target-4");
+        assert_eq!(saved.stages[0].target_alias, "gpt-coder");
+        assert_eq!(saved.stages[1].target_alias, "gpt-coder");
+
+        // Revision increments on subsequent update
+        let saved2 =
+            set_session_config_in_file(&mut file, sample_session_input("thread-main"), now + 10)
+                .unwrap();
+        assert_eq!(saved2.revision, 2);
+        assert_eq!(saved2.targets[0].alias, "gpt");
+        assert_eq!(saved2.stages[1].target_alias, "gpt");
+    }
+
+    #[test]
+    fn store_persistence_recovery_and_pruning_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("nova-delegate-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("session-delegates.json");
+
+        let mut file = load_file(&path).unwrap();
+        assert_eq!(file.version, SCHEMA_VERSION);
+        assert!(file.sessions.is_empty());
+
+        let now = 1_765_100_000_000i64;
+        set_session_config_in_file(&mut file, sample_session_input("cmd-1"), now).unwrap();
+
+        let preset = save_preset_in_file(
+            &mut file,
+            DelegatePresetInput {
+                id: None,
+                name: "规划 → GPT 实现 → 验收".into(),
+                description: "轻量三步闭环".into(),
+                targets: sample_session_input("cmd-1").targets,
+                stages: sample_session_input("cmd-1").stages,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(file.presets.len(), 1);
+
+        // Update preset in place
+        let updated_preset = save_preset_in_file(
+            &mut file,
+            DelegatePresetInput {
+                id: Some(preset.id.clone()),
+                name: "规划 → GPT 编码 → 验收".into(),
+                description: "已更新".into(),
+                targets: sample_session_input("cmd-1").targets,
+                stages: sample_session_input("cmd-1").stages,
+            },
+            now + 5_000,
+        )
+        .unwrap();
+        assert_eq!(updated_preset.id, preset.id);
+        assert_eq!(updated_preset.created_at, now);
+        assert_eq!(updated_preset.updated_at, now + 5_000);
+        assert_eq!(file.presets.len(), 1);
+
+        let make_act = |id: &str, status: DelegationStatus, ts: i64| DelegationActivity {
+            id: id.into(),
+            commander_thread_id: "cmd-1".into(),
+            target_alias: "gpt".into(),
+            target_name: "GPT".into(),
+            agent_kind: "lyra".into(),
+            model: "local-codex/gpt-5.4".into(),
+            thread_id: format!("child-{id}"),
+            status,
+            turns: 1,
+            prompt_preview: "实现功能".into(),
+            output_preview: String::new(),
+            error: None,
+            started_at: ts,
+            updated_at: ts,
+            finished_at: (!status.is_active()).then_some(ts + 100),
+        };
+
+        upsert_and_prune_activity(&mut file, make_act("a-run", DelegationStatus::Running, now));
+        upsert_and_prune_activity(
+            &mut file,
+            make_act("a-done", DelegationStatus::Completed, now + 1),
+        );
+
+        save_file(&path, &file).unwrap();
+        let mut reloaded = load_file(&path).unwrap();
+        assert_eq!(reloaded.sessions.len(), 1);
+        assert_eq!(reloaded.presets.len(), 1);
+        assert_eq!(reloaded.activities.len(), 2);
+
+        // Stale activity recovery on restart
+        let recovered = recover_stale_activities(&mut reloaded, now + 10_000);
+        assert_eq!(recovered.len(), 1);
+        let a_run = reloaded
+            .activities
+            .iter()
+            .find(|a| a.id == "a-run")
+            .unwrap();
+        assert_eq!(a_run.status, DelegationStatus::Failed);
+        assert_eq!(a_run.error.as_deref(), Some(STALE_ACTIVITY_ERROR));
+        assert_eq!(a_run.finished_at, Some(now + 10_000));
+        let a_done = reloaded
+            .activities
+            .iter()
+            .find(|a| a.id == "a-done")
+            .unwrap();
+        assert_eq!(a_done.status, DelegationStatus::Completed);
+
+        // Bounded pruning preserves active (running) activities and caps finished ones at MAX_ACTIVITIES
+        let mut many = Vec::new();
+        for i in 0..(MAX_ACTIVITIES + 25) {
+            many.push(make_act(
+                &format!("done-{i}"),
+                DelegationStatus::Completed,
+                now + i as i64,
+            ));
+        }
+        many.push(make_act("running-oldest", DelegationStatus::Running, 1));
+        prune_activities(&mut many);
+        assert_eq!(many.len(), MAX_ACTIVITIES + 1);
+        assert!(many.iter().any(|a| a.id == "running-oldest"));
+        // Newest finished activity kept, oldest finished pruned
+        assert!(many
+            .iter()
+            .any(|a| a.id == format!("done-{}", MAX_ACTIVITIES + 24)));
+        assert!(!many.iter().any(|a| a.id == "done-0"));
+
+        // Clear session config & delete preset
+        clear_session_config_in_file(&mut reloaded, "cmd-1");
+        assert!(reloaded.sessions.is_empty());
+        delete_preset_in_file(&mut reloaded, &preset.id).unwrap();
+        assert!(reloaded.presets.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_context_token_parsing_and_commander_resolution_precedence() {
+        let tok = thread_context_token("tid-abc-123");
+        assert_eq!(tok, "thread:tid-abc-123");
+        assert_eq!(
+            parse_thread_context_token(&tok).as_deref(),
+            Some("tid-abc-123")
+        );
+        assert_eq!(parse_thread_context_token("thread:   "), None);
+        assert_eq!(parse_thread_context_token("orch-legacy-token"), None);
+
+        // 1. Explicit args["context_token"] overrides header & direct_thread_id
+        assert_eq!(
+            resolve_commander_thread_id(
+                &json!({ "context_token": "thread:explicit-1" }),
+                Some("thread:header-1"),
+                Some("direct-1"),
+            )
+            .as_deref(),
+            Some("explicit-1")
+        );
+
+        // 2. Explicit args["commander_thread_id"] works (both bare and prefixed)
+        assert_eq!(
+            resolve_commander_thread_id(
+                &json!({ "commander_thread_id": "cmd-raw-2" }),
+                Some("thread:header-1"),
+                None,
+            )
+            .as_deref(),
+            Some("cmd-raw-2")
+        );
+
+        // 3. Stale/invalid explicit context_token falls back cleanly to header token
+        assert_eq!(
+            resolve_commander_thread_id(
+                &json!({ "context_token": "orch-stale" }),
+                Some("thread:header-2"),
+                None,
+            )
+            .as_deref(),
+            Some("header-2")
+        );
+
+        // 4. Direct Lyra thread_id fallback
+        assert_eq!(
+            resolve_commander_thread_id(&json!({}), None, Some("lyra-tid-3")).as_deref(),
+            Some("lyra-tid-3")
+        );
+    }
+
+    #[test]
+    fn lyra_tools_for_scopes_strictly_to_enabled_session_configs() {
+        let tid = format!("lyra-cmd-{}", uuid::Uuid::new_v4());
+        assert!(lyra_tools_for(&tid).0.is_empty());
+
+        let mut file = SessionDelegatesFile::default();
+        let cfg = set_session_config_in_file(&mut file, sample_session_input(&tid), 1000).unwrap();
+        sync_lyra_session_config(&cfg);
+
+        let (tools, note) = lyra_tools_for(&tid);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "nova_delegate");
+        assert!(note.contains("gpt"));
+        assert!(note.contains("方案拆解"));
+        assert!(note.contains("[驱动 gpt 负责]"));
+        assert!(note.contains("续聊原会话"));
+
+        // Verify `new_session` is exposed in tool schema
+        let tool_def = lyra_delegate_tool_definition();
+        assert_eq!(
+            tool_def.parameters["properties"]["new_session"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(
+            tool_def.parameters["properties"]["new_session"]["default"],
+            json!(false)
+        );
+
+        // Disabling removes tool exposure immediately
+        let mut disabled = sample_session_input(&tid);
+        disabled.enabled = false;
+        let cfg_off = set_session_config_in_file(&mut file, disabled, 2000).unwrap();
+        sync_lyra_session_config(&cfg_off);
+        assert!(lyra_tools_for(&tid).0.is_empty());
+
+        remove_lyra_session_config(&tid);
+    }
+
+    #[test]
+    fn build_commander_brief_renders_targets_existing_thread_and_stages() {
+        let mut file = SessionDelegatesFile::default();
+        let mut input = sample_session_input("cmd-brief");
+        input.targets.push(DelegateTarget {
+            id: "t2".into(),
+            alias: "review-chat".into(),
+            name: "审查会话".into(),
+            mode: DelegateTargetMode::ExistingThread,
+            target_thread_id: "existing-tid-99".into(),
+            role_note: "专做代码评审".into(),
+            ..Default::default()
+        });
+        let cfg = set_session_config_in_file(&mut file, input, 1000).unwrap();
+
+        let mut active = HashMap::new();
+        active.insert("gpt".to_string(), "sticky-gpt-42".to_string());
+
+        let brief = build_commander_brief(&cfg, &active);
+        assert!(brief.contains("[会话内指挥协作者]"));
+        assert!(brief.contains("`gpt`"));
+        assert!(brief.contains("local-codex/gpt-5.4 (high)"));
+        assert!(brief.contains("续聊原会话"));
+        assert!(brief.contains("sticky-gpt-42"));
+        assert!(brief.contains("不要重复开新会话"));
+        assert!(brief.contains("已有会话 `existing-tid-99`"));
+        assert!(brief.contains("参与阶段分工"));
+        assert!(brief.contains("1. [当前会话负责] 方案拆解 — 明确边界与改动文件"));
+        assert!(brief.contains("2. [驱动 gpt 负责] 编码实现 — 交付可运行代码与测试"));
+        assert!(brief.contains("3. [当前会话负责] 验收与继续 — 不满意继续追问修改"));
+        assert!(brief.contains("nova_delegate(action=\"run\""));
+        assert!(brief.contains("new_session=true"));
+
+        // Verify reuse_session == false target clearly states new session per delegation
+        let mut fresh_input = sample_session_input("cmd-fresh");
+        fresh_input.targets[0].reuse_session = false;
+        let fresh_cfg = set_session_config_in_file(&mut file, fresh_input, 2000).unwrap();
+        let fresh_brief = build_commander_brief(&fresh_cfg, &HashMap::new());
+        assert!(fresh_brief.contains("每次新建会话"));
+    }
+
+    #[test]
+    fn sticky_threads_persist_roundtrip_and_reset_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("nova-sticky-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("session-delegates.json");
+        let mut file = SessionDelegatesFile::default();
+
+        assert_eq!(sticky_thread_key("cmd-1", "GPT"), "cmd-1::gpt");
+        set_sticky_thread_in_file(&mut file, "cmd-1", "GPT", "child-gpt-1");
+        set_sticky_thread_in_file(
+            &mut file,
+            "cmd-1",
+            "local-codex/gpt-5.4",
+            "child-standalone-1",
+        );
+        set_sticky_thread_in_file(&mut file, "cmd-2", "gpt", "child-other-2");
+
+        save_file(&path, &file).unwrap();
+        let mut reloaded = load_file(&path).unwrap();
+
+        assert_eq!(
+            get_sticky_thread_in_file(&reloaded, "cmd-1", "gpt").as_deref(),
+            Some("child-gpt-1")
+        );
+        assert_eq!(
+            get_sticky_thread_in_file(&reloaded, "cmd-1", "LOCAL-CODEX/GPT-5.4").as_deref(),
+            Some("child-standalone-1")
+        );
+        let listed = list_sticky_threads_for_commander(&reloaded, "cmd-1");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.get("gpt").map(String::as_str), Some("child-gpt-1"));
+
+        // Switching target to reuse_session == false prunes only that target's sticky entry
+        let mut cfg_input = sample_session_input("cmd-1");
+        cfg_input.targets[0].reuse_session = false;
+        let cfg = set_session_config_in_file(&mut reloaded, cfg_input, 1000).unwrap();
+        prune_sticky_for_session_config_in_file(&mut reloaded, &cfg);
+        assert!(get_sticky_thread_in_file(&reloaded, "cmd-1", "gpt").is_none());
+        assert_eq!(
+            get_sticky_thread_in_file(&reloaded, "cmd-1", "local-codex/gpt-5.4").as_deref(),
+            Some("child-standalone-1")
+        );
+
+        // Reset specific target alias vs reset all for commander
+        set_sticky_thread_in_file(&mut reloaded, "cmd-1", "gpt", "child-gpt-2");
+        assert_eq!(reset_sticky_threads_in_file(&mut reloaded, "cmd-1", Some("GPT")), 1);
+        assert!(get_sticky_thread_in_file(&reloaded, "cmd-1", "gpt").is_none());
+        assert_eq!(reset_sticky_threads_in_file(&mut reloaded, "cmd-1", None), 1);
+        assert!(list_sticky_threads_for_commander(&reloaded, "cmd-1").is_empty());
+        // Other commander untouched
+        assert_eq!(
+            get_sticky_thread_in_file(&reloaded, "cmd-2", "gpt").as_deref(),
+            Some("child-other-2")
+        );
+
+        // Removing by driven thread ID (action=close)
+        assert_eq!(
+            remove_sticky_for_driven_thread_in_file(&mut reloaded, "child-other-2"),
+            1
+        );
+        assert!(reloaded.sticky_threads.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_brief_tracker_deduplicates_by_revision_and_resets_on_disable() {
+        let tracker = AcpBriefTracker::default();
+        let mut file = SessionDelegatesFile::default();
+        let active = HashMap::new();
+
+        // Revision 1 enabled -> injects once
+        let cfg_v1 =
+            set_session_config_in_file(&mut file, sample_session_input("acp-1"), 1000).unwrap();
+        let first = tracker.prefix_if_needed(Some(&cfg_v1), &active);
+        assert!(first.is_some());
+        assert!(first.unwrap().contains("nova_delegate"));
+
+        // Same revision -> None (dedup)
+        assert!(tracker.prefix_if_needed(Some(&cfg_v1), &active).is_none());
+
+        // Edited config (revision 2) -> re-injects!
+        let mut edited = sample_session_input("acp-1");
+        edited.stages.clear();
+        let cfg_v2 = set_session_config_in_file(&mut file, edited, 2000).unwrap();
+        assert_eq!(cfg_v2.revision, 2);
+        let second = tracker.prefix_if_needed(Some(&cfg_v2), &active);
+        assert!(second.is_some());
+        assert!(tracker.prefix_if_needed(Some(&cfg_v2), &active).is_none());
+
+        // Disabled (revision 3) -> None & clears injected state
+        let mut off = sample_session_input("acp-1");
+        off.enabled = false;
+        let cfg_v3 = set_session_config_in_file(&mut file, off, 3000).unwrap();
+        assert!(tracker.prefix_if_needed(Some(&cfg_v3), &active).is_none());
+
+        // Re-enabled -> injects cleanly
+        let cfg_v4 =
+            set_session_config_in_file(&mut file, sample_session_input("acp-1"), 4000).unwrap();
+        assert!(tracker.prefix_if_needed(Some(&cfg_v4), &active).is_some());
+    }
+
+    #[test]
+    fn fuzzy_model_resolution_matches_gpt_variants_and_exact_ids() {
+        let options_json = json!({
+            "configOptions": [{
+                "id": "model",
+                "options": [
+                    { "value": "deepseek/deepseek-chat", "name": "DeepSeek / DeepSeek Chat" },
+                    { "value": "openrouter/openai/gpt-5.4", "name": "OpenRouter / GPT-5.4" },
+                    { "value": "local-codex/gpt-5.4", "name": "本地 Codex / GPT-5.4" },
+                    { "value": "local-codex/gpt-5.4/variant/high", "name": "本地 Codex / GPT-5.4 · High" },
+                    { "value": "local-claude-code/claude-sonnet-4-5", "name": "本地 Claude / Sonnet 4.5" }
+                ]
+            }]
+        });
+        let choices = extract_model_choices_from_options(&options_json);
+        assert_eq!(choices.len(), 5);
+
+        assert_eq!(fuzzy_resolve_model("", &choices).unwrap(), None);
+        assert_eq!(
+            fuzzy_resolve_model("deepseek/deepseek-chat", &choices).unwrap(),
+            Some("deepseek/deepseek-chat".into())
+        );
+        assert_eq!(
+            fuzzy_resolve_model("gpt-5.4", &choices).unwrap(),
+            Some("local-codex/gpt-5.4".into())
+        );
+        assert_eq!(
+            fuzzy_resolve_model("gpt", &choices).unwrap(),
+            Some("local-codex/gpt-5.4".into())
+        );
+        assert_eq!(
+            fuzzy_resolve_model("gpt-5.4 high", &choices).unwrap(),
+            Some("local-codex/gpt-5.4/variant/high".into())
+        );
+        assert_eq!(
+            fuzzy_resolve_model("custom/my-model", &choices).unwrap(),
+            Some("custom/my-model".into())
+        );
+        assert!(fuzzy_resolve_model("nonexistent-xyz", &choices).is_err());
+
+        // Empty cache passthrough
+        let empty: Vec<ModelChoice> = Vec::new();
+        assert_eq!(
+            fuzzy_resolve_model("gpt-5.4", &empty).unwrap(),
+            Some("gpt-5.4".into())
+        );
+    }
+}
