@@ -3062,10 +3062,6 @@ async fn respond_remote_permission(
         antigravity.respond_permission(request_key, option_id).await?;
         return Ok(thread_id);
     }
-    if request_key.starts_with("employee-") {
-        crate::employee::respond_takeover(request_key, option_id)?;
-        return Ok(None);
-    }
     let lyra = app.state::<AppState>().lyra.clone();
     if lyra.has_pending_permission(request_key) {
         lyra.respond_permission(request_key, option_id).await?;
