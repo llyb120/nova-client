@@ -5,6 +5,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
+import { THEMES } from "../themes";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
   ALL_AGENT_KINDS,
@@ -3134,42 +3135,54 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           <Show when={tab() === "appearance"}>
             <section class="settings-group">
               <h3 class="settings-group-title">主题风格</h3>
-              <p class="settings-group-desc">明暗两套主题互为镜像、即点即换，选择会自动记住。</p>
+              <p class="settings-group-desc">三套主题即点即换，工程图纸、星穹星座与彩虹光谱自由切换，选择会自动记住。</p>
               <div class="theme-cards">
-                <button
-                  type="button"
-                  class={{ "theme-card": true, "theme-card-light": true, active: state.theme === "ink-light" }}
-                  aria-pressed={state.theme === "ink-light" ? "true" : "false"}
-                  onClick={() => setTheme("ink-light")}
-                >
-                  <div class="theme-card-preview light" aria-hidden="true">
-                    <span class="theme-preview-grid" />
-                    <span class="theme-preview-bar" />
-                    <span class="theme-preview-sheet" />
-                    <span class="theme-preview-compass" />
-                  </div>
-                  <div class="theme-card-meta">
-                    <span class="theme-card-title">浅色 · 工程图纸</span>
-                    <span class="theme-card-sub">浅纸蓝墨 · 清晰精密</span>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  class={{ "theme-card": true, "theme-card-dark": true, active: state.theme === "ink-dark" }}
-                  aria-pressed={state.theme === "ink-dark" ? "true" : "false"}
-                  onClick={() => setTheme("ink-dark")}
-                >
-                  <div class="theme-card-preview dark" aria-hidden="true">
-                    <span class="theme-preview-stars" />
-                    <span class="theme-preview-bar" />
-                    <span class="theme-preview-sheet" />
-                    <span class="theme-preview-constellation" />
-                  </div>
-                  <div class="theme-card-meta">
-                    <span class="theme-card-title">深色 · 星座图</span>
-                    <span class="theme-card-sub">深穹星野 · 静谧聚焦</span>
-                  </div>
-                </button>
+                <For each={THEMES}>
+                  {(theme) => (
+                    <button
+                      type="button"
+                      class={{
+                        "theme-card": true,
+                        "theme-card-light": theme.id === "ink-light",
+                        "theme-card-dark": theme.id === "ink-dark",
+                        "theme-card-rainbow": theme.id === "rainbow",
+                        active: state.theme === theme.id,
+                      }}
+                      aria-pressed={state.theme === theme.id ? "true" : "false"}
+                      onClick={() => setTheme(theme.id)}
+                    >
+                      <Show when={theme.id === "ink-light"}>
+                        <div class="theme-card-preview light" aria-hidden="true">
+                          <span class="theme-preview-grid" />
+                          <span class="theme-preview-bar" />
+                          <span class="theme-preview-sheet" />
+                          <span class="theme-preview-compass" />
+                        </div>
+                      </Show>
+                      <Show when={theme.id === "ink-dark"}>
+                        <div class="theme-card-preview dark" aria-hidden="true">
+                          <span class="theme-preview-stars" />
+                          <span class="theme-preview-bar" />
+                          <span class="theme-preview-sheet" />
+                          <span class="theme-preview-constellation" />
+                        </div>
+                      </Show>
+                      <Show when={theme.id === "rainbow"}>
+                        <div class="theme-card-preview rainbow" aria-hidden="true">
+                          <span class="theme-preview-aurora" />
+                          <span class="theme-preview-spectrum" />
+                          <span class="theme-preview-bar" />
+                          <span class="theme-preview-sheet" />
+                          <span class="theme-preview-prism" />
+                        </div>
+                      </Show>
+                      <div class="theme-card-meta">
+                        <span class="theme-card-title">{theme.title}</span>
+                        <span class="theme-card-sub">{theme.subtitle}</span>
+                      </div>
+                    </button>
+                  )}
+                </For>
               </div>
             </section>
             <AppearanceLayoutSettings />

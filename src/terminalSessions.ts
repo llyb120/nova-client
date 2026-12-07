@@ -21,6 +21,7 @@ import {
   type TerminalKeyStep,
 } from "./agyTerminalPrompt";
 import { api } from "./ipc";
+import { isThemePref, type ThemePref } from "./themes";
 import type { AgyTurn } from "./types";
 
 export type TerminalEvent =
@@ -96,7 +97,7 @@ const clampFontSize = (n?: number) =>
 const TERMINAL_FONT_FAMILY =
   '"JetBrains Mono Variable", "Cascadia Mono", Consolas, "Microsoft YaHei UI", "PingFang SC", "Noto Sans Mono CJK SC", "Segoe UI Symbol", "Segoe UI Emoji", "Apple Color Emoji", monospace';
 
-export type TerminalThemeMode = "ink-dark" | "ink-light";
+export type TerminalThemeMode = ThemePref;
 
 export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
   "ink-dark": {
@@ -147,18 +148,41 @@ export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
     brightCyan: "#148fae",
     brightWhite: "#3e4a5e",
   },
+  rainbow: {
+    background: "#f0f5fc",
+    foreground: "#182235",
+    cursor: "#4f6ef2",
+    cursorAccent: "#f0f5fc",
+    selectionBackground: "#d2defb",
+    selectionInactiveBackground: "#e1e9f8",
+    black: "#1e293b",
+    red: "#cf3458",
+    green: "#0c8260",
+    yellow: "#8a6816",
+    blue: "#3459e6",
+    magenta: "#7346db",
+    cyan: "#087b99",
+    white: "#52627a",
+    brightBlack: "#64748b",
+    brightRed: "#e0486d",
+    brightGreen: "#109872",
+    brightYellow: "#9c771d",
+    brightBlue: "#4f6ef2",
+    brightMagenta: "#8a5cf6",
+    brightCyan: "#0891b2",
+    brightWhite: "#334155",
+  },
 };
 
 const TERMINAL_MIN_CONTRAST: Record<TerminalThemeMode, number> = {
   "ink-dark": 3,
   "ink-light": 4.5,
+  rainbow: 4.5,
 };
 
 function currentTerminalThemeMode(): TerminalThemeMode {
-  if (typeof document !== "undefined" && document.documentElement?.dataset?.theme === "ink-light") {
-    return "ink-light";
-  }
-  return "ink-dark";
+  const theme = typeof document !== "undefined" ? document.documentElement?.dataset?.theme : undefined;
+  return isThemePref(theme) ? theme : "ink-dark";
 }
 
 function applyTerminalTheme(terminal: Terminal, mode: TerminalThemeMode): void {

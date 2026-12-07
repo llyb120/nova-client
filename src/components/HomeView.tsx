@@ -37,6 +37,7 @@ import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFil
 import { isSupportedAgentKind, type AgentKind, type Peer } from "../types";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { agentLabel, isScratch } from "../utils";
+import { getThemeMeta } from "../themes";
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
@@ -883,7 +884,7 @@ export function HomeView() {
             <span>NOVA WORKSPACE</span>
             <span class="home-eyebrow-sep" aria-hidden="true" />
             <span class="home-eyebrow-mode">
-              {state.theme === "ink-light" ? "BLUEPRINT · 工程图纸" : "CELESTIAL · 星座观测"}
+              {getThemeMeta(state.theme).eyebrow}
             </span>
           </div>
           <h1 class="home-title">让想法，从这里开始。</h1>

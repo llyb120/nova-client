@@ -22,3 +22,5 @@
 .jianpu-kind { padding: 1px 8px; border-radius: 999px; background: var(--accent-dim); color: var(--accent); font-size: 12px; white-space: nowrap; }
 .jianpu-shot { display: block; margin-top: 6px; max-width: min(100%, 720px); border: 1px solid var(--border-light); border-radius: 8px; }
 .jianpu-header-actions { display: flex; gap: 8px; }
+:root[data-theme="rainbow"] .jianpu-rec { color: var(--on-accent); background: linear-gradient(135deg, var(--cyan), var(--accent)); border-color: color-mix(in srgb, var(--cyan) 62%, var(--accent)); box-shadow: 0 2px 12px color-mix(in srgb, var(--cyan) 34%, transparent); }
+:root[data-theme="rainbow"] .jianpu-rec:hover:not(:disabled) { filter: brightness(1.06); }

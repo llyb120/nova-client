@@ -43,3 +43,5 @@
 }
 .html-transcript ::highlight(transcript-search) { color: inherit; background: color-mix(in srgb, var(--yellow) 50%, transparent); }
 .html-transcript .transcript-search-hit { outline: 1px solid color-mix(in srgb, var(--yellow) 45%, transparent); outline-offset: 3px; }
+:root[data-theme="rainbow"] .html-transcript ::highlight(transcript-search) { background: color-mix(in srgb, var(--cyan) 28%, color-mix(in srgb, var(--accent) 18%, transparent)); }
+:root[data-theme="rainbow"] .html-transcript .transcript-search-hit { outline-color: color-mix(in srgb, var(--accent) 50%, var(--cyan)); border-radius: 6px; }

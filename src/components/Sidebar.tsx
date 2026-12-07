@@ -25,6 +25,7 @@ import {
 import { isSidebarCollapsed as collapsed, setSidebarCollapsed as setCollapsed, sidebarLayout, setSidebarLayout } from "../sidebarLayout";
 import { SessionSearchModal } from "./SessionSearchModal";
 import { isScratch, scratchParent } from "../utils";
+import { getThemeMeta, nextTheme } from "../themes";
 import {
   IconBell,
   IconBlueprint,
@@ -42,6 +43,7 @@ import {
   IconMerge,
   IconNovaMark,
   IconPlus,
+  IconPrism,
   IconSearch,
   IconStarlight,
   IconTerminal,
@@ -143,6 +145,9 @@ export function Sidebar(props: {
     closeThread();
   };
   const openHome = () => openNewSession();
+  const currentThemeMeta = () => getThemeMeta(state.theme);
+  const upcomingThemeId = () => nextTheme(state.theme);
+  const upcomingThemeMeta = () => getThemeMeta(upcomingThemeId());
 
   // 运行中任务链（含父子接力整条链）：整链的忙碌态与「正在运行的任务数」徽标沿用这套口径。
   const chainInfo = createMemo(() => runningTaskChains());
@@ -922,12 +927,19 @@ export function Sidebar(props: {
           <button
             type="button"
             class="settings-btn sidebar-theme-btn"
-            title={state.theme === "ink-light" ? "当前：亮色工程图纸 · 点击切到暗色星座图" : "当前：暗色星座图 · 点击切到亮色工程图纸"}
-            aria-label={state.theme === "ink-light" ? "切换到暗色星座图" : "切换到亮色工程图纸"}
-            onClick={() => setTheme(state.theme === "ink-light" ? "ink-dark" : "ink-light")}
+            title={`当前：${currentThemeMeta().title} · 点击切到${upcomingThemeMeta().title}`}
+            aria-label={`当前${currentThemeMeta().shortLabel}，切换到${upcomingThemeMeta().shortLabel}`}
+            onClick={() => setTheme(upcomingThemeId())}
           >
-            <Show when={state.theme === "ink-light"} fallback={<IconBlueprint size={15} />}>
-              <IconStarlight size={15} />
+            <Show
+              when={state.theme === "rainbow"}
+              fallback={
+                <Show when={state.theme === "ink-light"} fallback={<IconStarlight size={15} />}>
+                  <IconBlueprint size={15} />
+                </Show>
+              }
+            >
+              <IconPrism size={15} />
             </Show>
           </button>
         </div>

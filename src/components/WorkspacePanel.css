@@ -161,3 +161,15 @@
 .workspace-context-message { border-top: 1px solid var(--border); }
 .workspace-context-role { flex: 0 0 auto; color: var(--accent); font-size: 11px; }
 .workspace-context-preview { flex: 1; min-width: 0; font-weight: 400; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+:root[data-theme="rainbow"] .workspace-code { --code-keyword: #7038d4; --code-string: #0e825a; --code-number: #c03578; --code-type: #087c9b; --code-function: #3358e0; }
+:root[data-theme="rainbow"] .workspace-type-icon { color: #64748b; }
+:root[data-theme="rainbow"] .workspace-type-icon.folder { color: #4b7be5; }
+:root[data-theme="rainbow"] .workspace-type-icon.image { color: #7c52cf; }
+:root[data-theme="rainbow"] .workspace-type-icon.document,
+:root[data-theme="rainbow"] .workspace-type-icon.code { color: #2d64d6; }
+:root[data-theme="rainbow"] .workspace-type-icon.config { color: #5b6b82; }
+:root[data-theme="rainbow"] .workspace-type-icon.web { color: #0c8ea8; }
+:root[data-theme="rainbow"] .workspace-type-icon.table { color: #148f63; }
+:root[data-theme="rainbow"] .workspace-panel .workspace-modes > button[aria-pressed=true] { background: var(--bg-panel); border-color: color-mix(in srgb, var(--accent) 34%, var(--cyan)); box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.92); }
+:root[data-theme="rainbow"] .workspace-tab.active { border-color: color-mix(in srgb, var(--accent) 32%, var(--border-light)); box-shadow: inset 0 2px 0 color-mix(in srgb, var(--accent) 65%, var(--cyan)), var(--shadow-sm); }

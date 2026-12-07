@@ -163,6 +163,16 @@ export const IconStarlight = (p: P) =>
     </>,
     p,
   );
+export const IconPrism = (p: P) =>
+  svg(
+    <>
+      <path d="M12 4 4 19h16L12 4Z" />
+      <path d="M12 4v15" opacity="0.45" />
+      <path d="M16.5 10.5 21 8.5M18 14l3.5.5" />
+    </>,
+    p,
+  );
+export const IconRainbow = IconPrism;
 
 export function toolIcon(kind: string, size = 14) {
   switch (kind) {

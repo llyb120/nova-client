@@ -56,15 +56,17 @@ import { taskChains } from "./taskChains";
 import { latestFireStage } from "./threadDisplay";
 import { buildEasyPrompt, buildIntegrateModelPrompt, buildPlanPrompt, buildSetupImagePrompt, buildGenerateImagePrompt } from "./builtinPrompts";
 import { rememberPromptDisplay } from "./promptDisplay";
+import { isThemePref, type ThemePref } from "./themes";
 
-/** 界面皮肤：深色（默认）/ 浅色 */
-export type ThemePref = "ink-dark" | "ink-light";
+/** 界面皮肤：深色星座图（默认）/ 浅色工程图纸 / 炫彩彩虹光谱 */
+export type { ThemePref } from "./themes";
 
 const THEME_KEY = "fd:theme";
 const MODEL_FAVORITES_KEY = "fd:modelFavorites";
 
 function readThemePref(): ThemePref {
-  return localStorage.getItem(THEME_KEY) === "ink-light" ? "ink-light" : "ink-dark";
+  const saved = localStorage.getItem(THEME_KEY);
+  return isThemePref(saved) ? saved : "ink-dark";
 }
 
 function applyThemeToDom(theme: ThemePref) {
@@ -251,10 +253,6 @@ export const [state, setState] = createStore<AppStore>({
   antigravityQuotaLoadingByAccount: {},
   antigravityQuotaErrorByAccount: {},
 });
-
-function isThemePref(v: unknown): v is ThemePref {
-  return v === "ink-dark" || v === "ink-light";
-}
 
 /**
  * 把主题持久化到后端 settings.json：localStorage 在 WebView2 里是惰性落盘，

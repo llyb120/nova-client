@@ -2,6 +2,7 @@ import { createSignal, createStore, reconcile, untrack } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { setWorkspaceLayout, workspaceLayout } from "./workspaceLayout";
+import { isLightTheme } from "./themes";
 
 export type LayoutItem = {
   id: string;
@@ -114,7 +115,7 @@ export function themePayload() {
   const css = getComputedStyle(root);
   const vars: Record<string, string> = {};
   for (const [name, source] of Object.entries(THEME_VARS)) vars[name] = css.getPropertyValue(source).trim();
-  return { mode: root.dataset.theme === "ink-light" ? "light" : "dark", vars };
+  return { mode: isLightTheme(root.dataset.theme) ? "light" : "dark", vars };
 }
 /** 外观切换时回调（立即不触发）；返回取消函数。 */
 export function watchTheme(cb: () => void) {

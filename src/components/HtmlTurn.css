@@ -246,6 +246,77 @@
 .ht-thought-body .markdown li::before { content: none; }
 .ht-thought-body .markdown li > :is(ul, ol) { margin-top: 6px; margin-bottom: -6px; }
 .ht-thought-body .markdown .md-seg li > p { margin: 0; }
+/* ===== Rainbow Theme: Cool-Spectrum Prism Edge Accents (Glare-Free) ===== */
+:root[data-theme="rainbow"] .html-turn .ht-turn-fold[aria-expanded="true"] {
+  background: linear-gradient(135deg, rgba(6, 182, 212, 0.09), rgba(79, 110, 242, 0.08), rgba(124, 92, 250, 0.08));
+  box-shadow: inset 0 0 0 1px rgba(79, 110, 242, 0.28);
+}
+:root[data-theme="rainbow"] .ht-turn-process {
+  position: relative;
+  box-shadow: none;
+}
+:root[data-theme="rainbow"] .ht-turn-process::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(6, 182, 212, 0.70), rgba(79, 110, 242, 0.68), rgba(124, 92, 250, 0.62), rgba(16, 185, 129, 0.56));
+  pointer-events: none;
+}
+:root[data-theme="rainbow"] .ht-thought-body {
+  position: relative;
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--card-surface, #ffffff) 82%, transparent);
+  box-shadow: inset 0 0 0 1px var(--card-border, var(--border));
+}
+:root[data-theme="rainbow"] .ht-thought-body::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  border-radius: 3px 0 0 3px;
+  background: linear-gradient(180deg, #06b6d4 0%, #4f6ef2 38%, #8b5cf6 72%, #10b981 100%);
+  opacity: 0.78;
+  pointer-events: none;
+}
+:root[data-theme="rainbow"] .ht-tool-line[aria-expanded="true"] {
+  background:
+    linear-gradient(90deg, transparent 6%, rgba(6, 182, 212, 0.34) 30%, rgba(124, 92, 250, 0.34) 70%, transparent 94%) 0 0 / 100% 1.5px no-repeat,
+    var(--card-surface-hover, var(--bg-panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, var(--card-border, var(--border)));
+}
+:root[data-theme="rainbow"] .html-turn .markdown blockquote {
+  position: relative;
+  border-left-color: transparent;
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.045) 0%, rgba(124, 92, 250, 0.04) 55%, var(--card-surface, rgba(255, 255, 255, 0.86)) 100%);
+}
+:root[data-theme="rainbow"] .html-turn .markdown blockquote::before {
+  content: "";
+  position: absolute;
+  left: -3px;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  border-radius: 3px 0 0 3px;
+  background: linear-gradient(180deg, #06b6d4 0%, #3b82f6 35%, #8b5cf6 70%, #ec4899 100%);
+  opacity: 0.82;
+  pointer-events: none;
+}
+:root[data-theme="rainbow"] .ht-thought-body .markdown blockquote::before { content: none; }
+:root[data-theme="rainbow"] .html-turn .markdown pre {
+  background-image: linear-gradient(90deg, transparent 8%, rgba(6, 182, 212, 0.28) 32%, rgba(124, 92, 250, 0.28) 68%, transparent 92%);
+  background-size: 100% 1px;
+  background-repeat: no-repeat;
+  background-position: 0 0;
+}
+:root[data-theme="rainbow"] .html-turn .markdown th {
+  background: linear-gradient(90deg, rgba(6, 182, 212, 0.07), rgba(79, 110, 242, 0.07), rgba(124, 92, 250, 0.06));
+}
 /* ponytail: large Markdown still parses to DOM once; skip offscreen block layout/paint.
    Paragraph-level windowing would require changing Markdown's incremental renderer. */
 .ht-large-markdown .markdown .md-seg > :is(p, ul, ol, blockquote, table, .codeblock) { content-visibility: auto; contain-intrinsic-size: auto 24px; }

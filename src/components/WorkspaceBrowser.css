@@ -52,6 +52,10 @@
   touch-action: none;
 }
 
+:root[data-theme="rainbow"] .browser-stage {
+  background: var(--bg-input, var(--bg-panel));
+}
+
 .browser-stage.is-dragging {
   cursor: grabbing;
 }

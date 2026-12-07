@@ -61,6 +61,7 @@ export function SkyBackdrop() {
     <>
       <canvas ref={canvasEl} class="sky-backdrop" aria-hidden="true" />
       <div class="dawn-backdrop" aria-hidden="true" />
+      <div class="rainbow-backdrop" aria-hidden="true" />
     </>
   );
 }

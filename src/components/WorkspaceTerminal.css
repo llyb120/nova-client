@@ -16,6 +16,10 @@
   --term-bg:#eff3f9; --term-fg:#242d3d; --term-ime-bg:#e2e9f5;
   color-scheme:light;
 }
+:root[data-theme="rainbow"] .workspace-terminal-surface {
+  --term-bg:#f0f5fc; --term-fg:#182235; --term-ime-bg:#e6eef9;
+  color-scheme:light;
+}
 .workspace-terminal-instance { position:relative; height:100%; width:100%; overflow:clip; }
 /* Let the rendered rows size the viewport so the browser can't clamp scrolling before xterm fits. */
 .workspace-terminal-instance > .xterm { width:100%; overflow:clip; }
@@ -1097,4 +1101,49 @@
   .terminal-composer-hint {
     display: none;
   }
+}
+
+:root[data-theme="rainbow"] .workspace-terminal-status {
+  border-top-color: color-mix(in srgb, var(--accent) 22%, var(--border));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--cyan) 5%, var(--bg-panel)), color-mix(in srgb, var(--accent) 5%, var(--bg-panel)) 55%, color-mix(in srgb, var(--violet) 5%, var(--bg-panel)));
+}
+:root[data-theme="rainbow"] .workspace-terminal-status > .workspace-terminal-state.tone-waiting {
+  color: var(--cyan, #0891b2);
+}
+:root[data-theme="rainbow"] .terminal-split-resizer:hover::after,
+:root[data-theme="rainbow"] .terminal-split-resizer.dragging::after {
+  background: linear-gradient(180deg, var(--cyan), var(--accent), var(--violet));
+}
+:root[data-theme="rainbow"] .terminal-agy-head {
+  border-bottom-color: color-mix(in srgb, var(--accent) 20%, var(--border));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--cyan) 5%, var(--bg-panel)), color-mix(in srgb, var(--accent) 5%, var(--bg-panel)) 58%, color-mix(in srgb, var(--violet) 5%, var(--bg-panel)));
+}
+:root[data-theme="rainbow"] .terminal-agy-phase-badge.tone-waiting {
+  background: color-mix(in srgb, var(--cyan, #0891b2) 14%, transparent);
+  color: var(--cyan, #0891b2);
+}
+:root[data-theme="rainbow"] .terminal-agy-feed ::highlight(transcript-search) {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+:root[data-theme="rainbow"] .terminal-agy-feed .transcript-search-hit {
+  outline-color: color-mix(in srgb, var(--accent) 52%, transparent);
+}
+:root[data-theme="rainbow"] .terminal-agy-ask-card.is-pending {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-light));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 7%, var(--bg-panel)), var(--bg-panel));
+}
+:root[data-theme="rainbow"] .terminal-agy-ask-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+:root[data-theme="rainbow"] .terminal-agy-ask-badge.is-active {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+:root[data-theme="rainbow"] .terminal-composer {
+  border-color: color-mix(in srgb, var(--accent) 20%, var(--border-light));
+  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+:root[data-theme="rainbow"] .terminal-composer:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--violet));
 }
