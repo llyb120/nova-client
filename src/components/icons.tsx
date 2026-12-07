@@ -40,6 +40,16 @@ export const IconTrash = (p: P) =>
 export const IconChevron = (p: P & { open?: boolean }) =>
   svg(<path d={p.open ? "m6 9 6 6 6-6" : "m9 6 6 6-6 6"} />, p);
 export const IconChevronLeft = (p: P) => svg(<path d="m15 6-6 6 6 6" />, p);
+export const IconChevronRight = (p: P) => svg(<path d="m9 6 6 6-6 6" />, p);
+export const IconCalendar = (p: P) =>
+  svg(<><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18" /></>, p);
+export const IconChat = (p: P) =>
+  svg(<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />, p);
+export const IconPlay = (p: P) => svg(<polygon points="6 4 20 12 6 20 6 4" />, p);
+export const IconPause = (p: P) =>
+  svg(<><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></>, p);
+export const IconRepeat = (p: P) =>
+  svg(<><path d="m17 2 4 4-4 4" /><path d="M3 11v-1a4 4 0 0 1 4-4h14" /><path d="m7 22-4-4 4-4" /><path d="M21 13v1a4 4 0 0 1-4 4H3" /></>, p);
 export const IconTerminal = (p: P) => svg(<><path d="m4 17 6-6-6-6" /><path d="M12 19h8" /></>, p);
 export const IconFile = (p: P) =>
   svg(<><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></>, p);

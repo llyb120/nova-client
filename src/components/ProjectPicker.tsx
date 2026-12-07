@@ -32,6 +32,8 @@ export function ProjectPicker(props: {
   /** 仅允许选择自己的本地项目：隐藏临时会话、条目移除与「使用现有文件夹」入口
    *  （漫游分组由是否传 onPickRoaming 决定）。 */
   ownOnly?: boolean;
+  /** 是否显示「临时会话（不使用项目）」入口；默认 true，日程任务等需明确目录的场景可传 false。 */
+  allowScratch?: boolean;
   /** Portal + fixed，避免被设置弹窗滚动区裁剪，并按可用空间翻转 */
   portal?: boolean;
 }) {
@@ -213,7 +215,7 @@ export function ProjectPicker(props: {
         onInput={(e) => setQuery(e.currentTarget.value)}
       />
       <div class="proj-list">
-        <Show when={!props.ownOnly}>
+        <Show when={!props.ownOnly && props.allowScratch !== false}>
           <div
             class={`proj-item scratch ${props.value && isScratch(props.value) ? "active" : ""}`}
             onClick={() => void useScratch()}
@@ -244,6 +246,7 @@ export function ProjectPicker(props: {
               <span class="proj-path">{p.path}</span>
               <Show when={!props.ownOnly}>
                 <button
+                  type="button"
                   class="proj-remove"
                   title="从列表移除（不删除文件）"
                   onClick={(e) => {
@@ -294,7 +297,7 @@ export function ProjectPicker(props: {
         </Show>
       </div>
       <Show when={!props.ownOnly}>
-        <button class="proj-browse" onClick={() => void browse()}>
+        <button type="button" class="proj-browse" onClick={() => void browse()}>
           <IconPlus size={13} />
           使用现有文件夹…
         </button>
@@ -305,6 +308,7 @@ export function ProjectPicker(props: {
   return (
     <div class="proj-picker" ref={rootRef}>
       <button
+        type="button"
         class={`pill ${props.roam ? "roam" : ""}`}
         onClick={toggle}
         title={props.roam ? `漫游到 ${props.roam.peer.name} 的 ${props.roam.folder}` : props.value || "选择项目"}

@@ -222,6 +222,9 @@ export interface ThreadMeta {
   /** 自动模式会话的场景 key；普通会话为空 */
   autoScene?: string | null;
   stageSourceThreadId?: string | null;
+  /** 由日程表定时任务自动启动的会话关联字段 */
+  scheduledTaskId?: string | null;
+  scheduledTaskName?: string | null;
 }
 
 /** 用户随 prompt 带上的附件。图片可带 base64，普通文件走 file:// resource_link。 */

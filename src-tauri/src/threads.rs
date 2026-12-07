@@ -708,6 +708,11 @@ pub struct Thread {
     /// MCP 会话来源及任务类型（chrome / desktop / both）；不决定 Lyra 工具权限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_scope: Option<String>,
+    /// 由日程定时任务触发的会话：关联的任务 ID 与名称（供侧栏徽标与溯源展示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task_name: Option<String>,
     /// 仅供下一次 prompt 隐式注入，不持久化到会话文件或前端快照。
     #[serde(skip)]
     pub pending_stage_context: Option<String>,
@@ -855,6 +860,8 @@ impl Thread {
             stage_source_thread_id: None,
             auto_scene: None,
             automation_scope: None,
+            scheduled_task_id: None,
+            scheduled_task_name: None,
             pending_stage_context: None,
             created_at: now,
             updated_at: now,
@@ -1326,6 +1333,11 @@ pub struct ThreadMeta {
     /// 自动模式标记随会话列表返回，供界面区分普通会话。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_scene: Option<String>,
+    /// 由日程定时任务触发的会话标识（供侧栏显示「定时」徽标）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_task_name: Option<String>,
 }
 
 fn plain_path(path: &str) -> String {

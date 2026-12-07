@@ -17,12 +17,13 @@ import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";
 import { selectedChatText } from "./chatSelection";
-import { closeThread, initStore, openNewSession, openNextUnreadThread, setView, state, toastMessageSignal } from "./store";
+import { closeThread, dismissToast, initStore, openNewSession, openNextUnreadThread, setView, state, toastPayloadSignal, type ToastPayload } from "./store";
 import { mountSessionShortcuts, setShortcutRecordingActive } from "./sessionShortcuts";
 import { syncWorkspaceOpen } from "./workspaceLayout";
 const TerminalSessionView = lazy(() => import("./components/TerminalSessionView"));
 const KnowledgeGraphView = lazy(() => import("./components/KnowledgeGraphView"));
 const JianpuView = lazy(() => import("./components/JianpuView"));
+const ScheduleView = lazy(() => import("./components/ScheduleView"));
 
 function SettingsLoadingModal(props: { onClose: () => void }) {
   return (
@@ -43,15 +44,15 @@ function SettingsLoadingModal(props: { onClose: () => void }) {
 }
 
 /** 全局轻提示：优先贴着提示词输入框显示（发送后用户视线停留在输入框处），找不到输入框退回底部居中。 */
-function AppToast() {
+export function AppToast() {
   return (
-    <Show when={toastMessageSignal()} keyed>
-      {(msg) => <AppToastChip text={msg} />}
+    <Show when={toastPayloadSignal()} keyed>
+      {(toast) => <AppToastChip toast={toast} />}
     </Show>
   );
 }
 
-function AppToastChip(props: { text: string }) {
+function AppToastChip(props: { toast: ToastPayload }) {
   let el: HTMLDivElement | undefined;
   onSettled(() => {
     if (!el) return;
@@ -81,9 +82,37 @@ function AppToastChip(props: { text: string }) {
       el.style.visibility = "";
     });
   });
+  const clickable = () => Boolean(props.toast.action);
+  const triggerAction = () => {
+    const action = props.toast.action;
+    if (!action) return;
+    dismissToast();
+    action.onClick();
+  };
   return (
-    <div ref={el} class="app-toast">
-      {props.text}
+    <div
+      ref={el}
+      class={["app-toast", { clickable: clickable() }]}
+      role={clickable() ? "button" : "status"}
+      tabindex={clickable() ? 0 : undefined}
+      onClick={clickable() ? triggerAction : undefined}
+      onKeyDown={
+        clickable()
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                triggerAction();
+              }
+            }
+          : undefined
+      }
+    >
+      <span class="app-toast-text">{props.toast.text}</span>
+      <Show when={props.toast.action}>
+        {(action) => (
+          <span class="app-toast-action">{action().label || "查看 →"}</span>
+        )}
+      </Show>
     </div>
   );
 }
@@ -129,9 +158,10 @@ export default function App() {
     onGlobalShortcut("session-shortcut:new-session", () => openNewSession(selectedChatText()));
     onGlobalShortcut("session-shortcut:open-unread", () => void openNextUnreadThread());
     // Butterfly 快捷入口：关闭当前会话并切换主区域。
-    void listen<{ view: "knowledge" }>("nova:open-view", event => {
+    void listen<{ view: "knowledge" | "schedule" }>("nova:open-view", event => {
       const view = event.payload?.view;
-      if (view !== "knowledge") return;
+      if (view !== "knowledge" && view !== "schedule") return;
+      if (view === "knowledge" && !state.settings?.knowledgeGraphEnabled) return;
       closeThread();
       setView(view);
     })
@@ -174,12 +204,19 @@ export default function App() {
       <Show
         when={state.currentId}
         fallback={
-          <Show when={state.view === "knowledge" && state.settings?.knowledgeGraphEnabled} fallback={
-            <Show when={state.view === "jianpu"} fallback={<HomeView />}>
-              <Loading><JianpuView /></Loading>
-            </Show>
-          }>
-            <Loading><KnowledgeGraphView /></Loading>
+          <Show
+            when={state.view === "schedule"}
+            fallback={
+              <Show when={state.view === "knowledge" && state.settings?.knowledgeGraphEnabled} fallback={
+                <Show when={state.view === "jianpu"} fallback={<HomeView />}>
+                  <Loading><JianpuView /></Loading>
+                </Show>
+              }>
+                <Loading><KnowledgeGraphView /></Loading>
+              </Show>
+            }
+          >
+            <Loading><ScheduleView /></Loading>
           </Show>
         }
       >

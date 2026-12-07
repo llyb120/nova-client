@@ -30,6 +30,8 @@ import {
   IconBell,
   IconBlueprint,
   IconBroadcast,
+  IconCalendar,
+  IconChat,
   IconCheck,
   IconClue,
   IconChevron,
@@ -560,6 +562,14 @@ export function Sidebar(props: {
             自动
           </span>
         </Show>
+        <Show when={activeThread().scheduledTaskId}>
+          <span
+            class="thread-scheduled"
+            title={activeThread().scheduledTaskName ? `定时任务：${activeThread().scheduledTaskName}` : "由日程定时任务自动启动"}
+          >
+            定时
+          </span>
+        </Show>
         <Show when={t.ephemeral}>
           <span class="thread-ephemeral" title="临时会话：程序关闭时自动删除">
             临时
@@ -622,6 +632,14 @@ export function Sidebar(props: {
             <IconChevron size={18} />
           </button>
           <button title="新对话" aria-label="新对话" onClick={openHome}><IconPlus size={18} /></button>
+          <button
+            class={{ active: !state.currentId && state.view === "schedule" }}
+            title="日程表"
+            aria-label="日程表"
+            onClick={() => switchView("schedule")}
+          >
+            <IconCalendar size={18} />
+          </button>
           <button class="sidebar-rail-list"
             title={`会话列表（悬停展开）\n运行中：${chainInfo().rootCount}\n已完成未读：${completedUnreadCount()}`}
             aria-label="会话列表" aria-controls="main-sidebar"
@@ -662,15 +680,37 @@ export function Sidebar(props: {
     >
       <div class="sidebar-head">
         <Show when={titlebarTabs()} keyed>{(mount) => <Portal mount={mount}>
-        <Show when={state.settings?.knowledgeGraphEnabled}>
         <nav class="mode-seg secondary" aria-label="主区域">
-          <button type="button" class={["mode-seg-btn", { active: state.view === "knowledge" || state.view === "jianpu" }]}
-            aria-current={state.view === "knowledge" || state.view === "jianpu" ? "page" : undefined}
-            onClick={() => switchView("knowledge")} title="查看操作路径与下一步分支">
-            <span aria-hidden="true"><IconClue size={15} /></span>知识图谱
+          <button
+            type="button"
+            class={["mode-seg-btn", { active: !!state.currentId || state.view === "home" }]}
+            aria-current={!!state.currentId || state.view === "home" ? "page" : undefined}
+            onClick={() => { if (!state.currentId && state.view !== "home") setView("home"); }}
+            title="对话工作区"
+          >
+            <span aria-hidden="true"><IconChat size={14} /></span>对话
           </button>
+          <button
+            type="button"
+            class={["mode-seg-btn", { active: !state.currentId && state.view === "schedule" }]}
+            aria-current={!state.currentId && state.view === "schedule" ? "page" : undefined}
+            onClick={() => switchView("schedule")}
+            title="定时任务日程表"
+          >
+            <span aria-hidden="true"><IconCalendar size={14} /></span>日程
+          </button>
+          <Show when={state.settings?.knowledgeGraphEnabled}>
+            <button
+              type="button"
+              class={["mode-seg-btn", { active: !state.currentId && (state.view === "knowledge" || state.view === "jianpu") }]}
+              aria-current={!state.currentId && (state.view === "knowledge" || state.view === "jianpu") ? "page" : undefined}
+              onClick={() => switchView("knowledge")}
+              title="查看操作路径与下一步分支"
+            >
+              <span aria-hidden="true"><IconClue size={15} /></span>知识图谱
+            </button>
+          </Show>
         </nav>
-        </Show>
         </Portal>}</Show>
         <Show when={titlebarSide()} keyed>{(mount) => <Portal mount={mount}>
         <div class="brand">

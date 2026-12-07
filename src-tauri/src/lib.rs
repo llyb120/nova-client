@@ -30,6 +30,7 @@ mod path_env;
 mod relay;
 mod relay_socket;
 mod remote;
+mod schedule;
 mod server;
 pub(crate) mod settings;
 mod signature;
@@ -1059,6 +1060,8 @@ fn thread_metas(state: &AppState) -> Vec<ThreadMeta> {
             parent_thread_id: t.parent_thread_id.clone(),
             stage_source_thread_id: t.stage_source_thread_id.clone(),
             auto_scene: t.auto_scene.clone(),
+            scheduled_task_id: t.scheduled_task_id.clone(),
+            scheduled_task_name: t.scheduled_task_name.clone(),
         })
         .collect();
     metas.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -5317,6 +5320,7 @@ pub fn run() {
             // server 侧远程会话：空闲只做命令长轮询；运行中按全量 + 增量同步。
             remote::start(app.handle().clone());
             layout::start(app.handle().clone());
+            schedule::start(app.handle());
             // `Nova server config/project ...` 由独立管理进程写盘；运行实例监听提交标记，
             // 无需重启即可同步设置、环境变量与项目白名单。
             start_headless_config_watcher(app.handle().clone());
@@ -5427,6 +5431,15 @@ pub fn run() {
             orbit::orbit_edit,
             orbit::orbit_remove,
             orbit::orbit_clear_done,
+            schedule::schedule_list,
+            schedule::schedule_create,
+            schedule::schedule_update,
+            schedule::schedule_delete,
+            schedule::schedule_toggle,
+            schedule::schedule_run_now,
+            schedule::schedule_list_runs,
+            schedule::schedule_occurrences,
+            schedule::schedule_preview_next,
             workspace_terminal::terminal_create,
             workspace_terminal::terminal_write,
             workspace_terminal::terminal_resize,

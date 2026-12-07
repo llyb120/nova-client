@@ -57,6 +57,7 @@ import { latestFireStage } from "./threadDisplay";
 import { buildEasyPrompt, buildIntegrateModelPrompt, buildPlanPrompt, buildSetupImagePrompt, buildGenerateImagePrompt } from "./builtinPrompts";
 import { rememberPromptDisplay } from "./promptDisplay";
 import { isThemePref, type ThemePref } from "./themes";
+import { onScheduleRunUpdated, type ScheduleRunStatus } from "./schedule";
 
 /** 界面皮肤：深色星座图（默认）/ 浅色工程图纸 / 炫彩彩虹光谱 */
 export type { ThemePref } from "./themes";
@@ -179,7 +180,7 @@ interface AppStore {
   expanded: Record<string, boolean>;
   titleTyping: Record<string, boolean>;
   /** 主区域视图（currentId 非空时优先显示会话，与本字段无关） */
-  view: "home" | "knowledge" | "jianpu";
+  view: "home" | "schedule" | "knowledge" | "jianpu";
   pendingNewSessionSeed: PendingNewSessionSeed | null;
   homeComposerFocusAt: number;
   theme: ThemePref;
@@ -2560,16 +2561,33 @@ async function handleFireStart(threadId: string, text: string) {
 /** ChatView 订阅：发送新提示词时强制滚到底 */
 const [chatScrollToBottomTick, setChatScrollToBottomTick] = createSignal(0);
 
-/** 全局轻提示（非 alert）：showToast 展示数秒后自动消失，不阻断操作。 */
-const [toastMessage, setToastMessage] = createSignal<string | null>(null);
-let toastTimer: ReturnType<typeof setTimeout> | undefined;
-export function toastMessageSignal() {
-  return toastMessage();
+/** 全局轻提示（非 alert）：showToast 展示数秒后自动消失，不阻断操作；可选附带点击跳转动作。 */
+export interface ToastAction {
+  label?: string;
+  onClick: () => void;
 }
-export function showToast(text: string, ms = 3600) {
-  setToastMessage(text);
+export interface ToastPayload {
+  id: number;
+  text: string;
+  action?: ToastAction;
+}
+const [toastPayload, setToastPayload] = createSignal<ToastPayload | null>(null);
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
+let toastSeq = 0;
+export function toastPayloadSignal() {
+  return toastPayload();
+}
+export function toastMessageSignal() {
+  return toastPayload()?.text ?? null;
+}
+export function dismissToast() {
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => setToastMessage(null), ms);
+  setToastPayload(null);
+}
+export function showToast(text: string, ms = 3600, action?: ToastAction) {
+  setToastPayload({ id: ++toastSeq, text, action });
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => setToastPayload(null), ms);
 }
 
 const [timeMachineChangedTick, setTimeMachineChangedTick] = createSignal(0);
@@ -3573,6 +3591,7 @@ export async function initStore() {
 
     // 系统通知点击：跳转到对应会话
     listen<{ threadId: string }>("acp:notify-open", (e) => {
+      setView("home");
       void openThread(e.payload.threadId);
     }),
 
@@ -3664,6 +3683,43 @@ export async function initStore() {
         e.payload,
       ]; });
     }),
+    // 日程定时任务运行状态推送：后台自动触发时给非侵入轻提示，不抢当前会话焦点
+    (() => {
+      const notifiedRuns = new Map<string, ScheduleRunStatus>();
+      return onScheduleRunUpdated((run) => {
+        if (run.trigger === "manual") return;
+        const prev = notifiedRuns.get(run.id);
+        if (prev === run.status) return;
+        notifiedRuns.set(run.id, run.status);
+        if (notifiedRuns.size > 200) {
+          const oldest = notifiedRuns.keys().next().value;
+          if (oldest !== undefined) notifiedRuns.delete(oldest);
+        }
+        const label = run.taskName?.trim() || "定时任务";
+        const threadAction = run.threadId
+          ? {
+              label: "查看会话 →",
+              onClick: () => {
+                setView("home");
+                void openThread(run.threadId!);
+              },
+            }
+          : undefined;
+        if (run.status === "running") {
+          const prefix = run.trigger === "catch_up" ? "定时任务补跑" : "定时任务";
+          showToast(`${prefix}「${label}」已启动`, 5500, threadAction);
+        } else if (run.status === "failed") {
+          const detail = run.error?.trim();
+          showToast(
+            detail
+              ? `定时任务「${label}」执行失败：${detail}`
+              : `定时任务「${label}」执行失败`,
+            6500,
+            threadAction,
+          );
+        }
+      });
+    })(),
   ]);
   // 启动即反映「已暂存好」的更新，让角标立刻出现（新版本的下载交给后端静默处理）
   void api

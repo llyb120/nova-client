@@ -547,7 +547,7 @@ button {
 }
 
 /* 其它主页面复用同一标题栏：仅压缩原有页头，页面正文样式不变。 */
-.titlebar-view :is(.knowledge-header, .jianpu-header) {
+.titlebar-view :is(.knowledge-header, .jianpu-header, .schedule-header) {
   display: flex;
   align-items: center;
   flex: 1;
@@ -559,10 +559,10 @@ button {
   border: 0;
   background: transparent;
 }
-.titlebar-view :is(.knowledge-header, .jianpu-header) > div:first-child { min-width: 0; }
-.titlebar-view :is(.knowledge-header, .jianpu-header) h1 { font-size: 13px; font-weight: 550; white-space: nowrap; }
-.titlebar-view :is(.knowledge-header, .jianpu-header) p { display: none; }
-.titlebar-view :is(.knowledge-header-actions, .jianpu-header-actions) {
+.titlebar-view :is(.knowledge-header, .jianpu-header, .schedule-header) > div:first-child { min-width: 0; }
+.titlebar-view :is(.knowledge-header, .jianpu-header, .schedule-header) h1 { font-size: 13px; font-weight: 550; white-space: nowrap; }
+.titlebar-view :is(.knowledge-header, .jianpu-header, .schedule-header) p { display: none; }
+.titlebar-view :is(.knowledge-header-actions, .jianpu-header-actions, .schedule-header-actions) {
   display: flex;
   align-items: center;
   flex: none;
@@ -570,7 +570,7 @@ button {
   gap: 5px;
   margin-left: auto;
 }
-.titlebar-view :is(.knowledge-header, .jianpu-header) button {
+.titlebar-view :is(.knowledge-header, .jianpu-header, .schedule-header) button {
   min-height: 27px;
   padding: 4px 8px;
   font-size: 11.5px;
@@ -2053,6 +2053,17 @@ button {
   color: var(--yellow);
   background: color-mix(in srgb, var(--yellow) 13%, transparent);
   border: 1px solid color-mix(in srgb, var(--yellow) 32%, transparent);
+}
+.thread-scheduled {
+  flex-shrink: 0;
+  height: 16px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  color: var(--cyan);
+  background: color-mix(in srgb, var(--cyan) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--cyan) 32%, transparent);
 }
 .thread-worktree {
   flex-shrink: 1;
@@ -8047,13 +8058,34 @@ button.head-badge:hover {
 
 @keyframes appToastEnter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 
-/* 全局轻提示：底部居中，自动消失，不拦截点击 */
+/* 全局轻提示：底部居中，自动消失，默认不拦截点击；附带跳转动作时支持点击打开目标会话 */
 .app-toast {
   position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 100;
   padding: 9px 16px; border-radius: 999px; font-size: 12.5px; color: var(--text); white-space: nowrap;
   background: color-mix(in srgb, var(--bg-float) 94%, transparent); border: 1px solid var(--border);
-  box-shadow: var(--shadow-md); backdrop-filter: blur(6px); pointer-events: none;
+  box-shadow: var(--shadow-md); pointer-events: none;
   animation: appToastEnter .2s ease-out;
+}
+.app-toast.clickable {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: auto;
+  cursor: pointer;
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.app-toast.clickable:hover {
+  border-color: var(--accent);
+  background: var(--bg-float);
+}
+.app-toast.clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.app-toast-action {
+  color: var(--accent);
+  font-weight: 600;
 }
 /* 气泡形态：贴着输入框左上角弹出，小尾巴靠近左侧指向输入框（下方放不下时翻到上侧） */
 .app-toast.bubble::after {
