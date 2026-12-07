@@ -526,7 +526,7 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
                 }
             }
         } else { String::new() };
-        let print = fingerprint(&[if preset.id == "server-support" { "14" } else { "13" }, preset.id, &base_url, &api_key, &headers, &local_models,
+        let print = fingerprint(&["15", preset.id, &base_url, &api_key, &headers, &local_models,
             provider["api"].as_str().unwrap_or(""), provider["localAuth"].as_str().unwrap_or(""), &auth_print, &team_provider_sig]);
         if !force && cache_fresh(&cache[id.as_str()], &print, now) {
             continue;
@@ -564,7 +564,7 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
                 if no_catalog && cache[id.as_str()]["noCatalog"] != true {
                     for (name, model) in models.iter_mut() {
                         if let Some(old) = cache[id.as_str()]["models"].get(name) {
-                            for field in ["reasoning", "options", "variants"] {
+                            for field in ["modalities", "reasoning", "options", "variants"] {
                                 if model.get(field).is_none() && old.get(field).is_some() { model[field] = old[field].clone(); }
                             }
                         }
@@ -1043,9 +1043,18 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
         if limit.as_object().is_some_and(|l| !l.is_empty()) {
             model["limit"] = limit;
         }
-        let image = entry.pointer("/architecture/input_modalities")
-            .or_else(|| info.and_then(|i| i.pointer("/modalities/input"))).and_then(Value::as_array)
+        let has_image = |v: Option<&Value>| v.and_then(Value::as_array)
             .is_some_and(|input| input.iter().any(|v| v.as_str() == Some("image")));
+        // 空数组或 null 不能短路目录补齐；OpenDesign 的 /models 常给支持视觉的模型默认填 ["text"]，
+        // 须用 models.dev 补齐图片模态，纯文本模型仍保持无 image。
+        let live_modalities = entry.pointer("/architecture/input_modalities")
+            .and_then(Value::as_array).filter(|input| !input.is_empty());
+        let image = match live_modalities {
+            Some(input) if preset_id != "opendesign" => input.iter().any(|v| v.as_str() == Some("image")),
+            Some(input) => input.iter().any(|v| v.as_str() == Some("image"))
+                || has_image(info.and_then(|i| i.pointer("/modalities/input"))),
+            None => has_image(info.and_then(|i| i.pointer("/modalities/input"))),
+        };
         if image {
             model["modalities"] = json!({ "input": ["text", "image"] });
         }
@@ -2190,6 +2199,27 @@ env_key = "TEST_KEY"
         list["data"][0]["metadata"] = json!({ "context_limit": 0, "output_budget": "invalid" });
         assert_eq!(convert(&list, None, Some(&catalog), "opendesign")["m"]["limit"],
             json!({ "context": 200_000, "output": 64_000 }));
+
+        // OpenDesign 对 minimax-m4 等支持视觉的模型常默认填 ["text"]：按目录补齐图片模态，纯文本模型不变。
+        let catalog = json!({
+            "minimax": { "models": { "MiniMax-M4": { "modalities": { "input": ["text", "image"] } } } },
+            "deepseek": { "models": { "deepseek-v4-pro": { "modalities": { "input": ["text"] } } } },
+        });
+        let list = json!({ "data": [
+            { "id": "minimax-m4", "architecture": { "input_modalities": ["text"] } },
+            { "id": "deepseek-v4-pro", "architecture": { "input_modalities": ["text"] } },
+        ] });
+        let od = convert(&list, None, Some(&catalog), "opendesign");
+        assert_eq!(od["minimax-m4"]["modalities"]["input"], json!(["text", "image"]));
+        assert!(od["deepseek-v4-pro"].get("modalities").is_none());
+        // 非 OpenDesign 仍以实时 ["text"] 为准，但空数组/null 须回退到目录。
+        let compat = convert(&list, None, Some(&catalog), "openai-compatible");
+        assert!(compat["minimax-m4"].get("modalities").is_none());
+        for empty in [json!([]), Value::Null] {
+            let list = json!({ "data": [{ "id": "minimax-m4", "architecture": { "input_modalities": empty } }] });
+            assert_eq!(convert(&list, None, Some(&catalog), "openai-compatible")["minimax-m4"]["modalities"]["input"],
+                json!(["text", "image"]));
+        }
     }
 
     #[tokio::test]
