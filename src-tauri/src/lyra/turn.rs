@@ -125,6 +125,7 @@ const MAX_RETRIES: usize = 3;
 const BACKOFF_BASE_MS: u64 = 886;
 const MAX_CONTEXT_RECOVERIES: usize = 16;
 const OUTPUT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
+const OUTPUT_RECOVERY_HINT: &str = "[系统恢复提示] 上一次回复在思考阶段耗尽了输出上限，未返回正文或工具调用。请大幅精简思考，不要试图一次规划全部细节，立即给出简短结论或直接发起下一步最小可执行的工具调用。";
 const CANCELLED_TEXT: &str = "已取消";
 /// 用户主动中断时写进模型历史的轮级标记（对齐 Codex 的 `<turn_aborted>`）：说明是主动打断、
 /// 工具可能只执行了一半，原任务仍然有效——否则下一轮会把新消息读成全新任务。
@@ -298,6 +299,58 @@ fn turn_effort(governor: Option<&EffortGovernor>, model: &Resolved, main: bool) 
             (effort, demoted)
         }
         _ => (model.thinking_level.clone(), false),
+    }
+}
+
+fn exhaustion_key(resolved: &Resolved) -> String {
+    format!(
+        "{}\0{}\0{}\0{}",
+        resolved.model.provider,
+        resolved.model.id,
+        resolved.model.max_output_tokens,
+        resolved.thinking_level.as_deref().unwrap_or(""),
+    )
+}
+
+/// 仅附加到恢复请求的临时副本，不写入历史，也不制造 Anthropic 连续 user 消息。
+fn append_recovery_hint(messages: &mut Vec<Value>) {
+    if let Some(last) = messages.last_mut().filter(|m| matches!(m["role"].as_str(), Some("user" | "toolResult"))) {
+        if let Some(parts) = last.get_mut("content").and_then(Value::as_array_mut) {
+            parts.push(json!({ "type": "text", "text": OUTPUT_RECOVERY_HINT }));
+            return;
+        }
+        if let Some(text) = last.get("content").and_then(Value::as_str) {
+            last["content"] = json!(format!("{text}\n\n{OUTPUT_RECOVERY_HINT}"));
+            return;
+        }
+    }
+    messages.push(user_message(OUTPUT_RECOVERY_HINT, &[]));
+}
+
+/// 恢复超时仅约束「未产生正文或工具调用的思考阶段」；一旦开始流式输出正文或工具参数即解除计时，
+/// 避免把正在正常落盘大文件的慢模型在 120 秒一刀切断。返回 `(结果, 是否因恢复思考超时中止)`。
+async fn await_recovery_request<F, T>(
+    request: F,
+    actionable: Arc<AtomicBool>,
+    timeout: Duration,
+    max_output_tokens: u64,
+) -> (Result<T, String>, bool)
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let deadline = async {
+        tokio::time::sleep(timeout).await;
+        if actionable.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        result = request => (result, false),
+        _ = deadline => (Err(format!(
+            "输出耗尽恢复等待 {} 秒仍未产出正文或工具调用，已停止本次恢复（当前输出上限 {} tokens；可调大模型输出上限、降低思考强度或拆分当前步骤）",
+            timeout.as_secs(),
+            max_output_tokens,
+        )), true),
     }
 }
 
@@ -850,7 +903,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
         }
         let mut retries = 0;
         let mut context_recoveries = 0;
-        let mut output_recovery = None;
+        let mut output_recovery = s.context.take_output_exhausted(&exhaustion_key(&s.model))
+            .then(|| output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()));
         let mut tool_rounds: usize = 0;
         let mut stuck_detector = StuckLoopDetector::default();
         loop {
@@ -884,7 +938,13 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             if s.context.should_compact(s.history.items()) {
                 compact(s, Trigger::Auto, on_event).await;
             }
-            let messages = s.context.prompt_view(s.history.items());
+            let base_messages = s.context.prompt_view(s.history.items());
+            let recovery_messages = output_recovery.as_ref().map(|_| {
+                let mut copy = base_messages.clone();
+                append_recovery_hint(&mut copy);
+                copy
+            });
+            let wire_messages = recovery_messages.as_deref().unwrap_or(&base_messages);
 
             let base = s.scenes.as_ref().and_then(|routing| routing.selection())
                 .filter(|model| !model.is_empty()).map(str::to_owned)
@@ -900,7 +960,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             on_event(TurnEvent::MessageStart { model, effort_only });
             let request_started = std::time::Instant::now();
             let mut speculative = SpeculativePool::default();
-            let result = {
+            let (result, recovery_timed_out) = {
                 let http = s.http();
                 let model = output_recovery.as_ref().unwrap_or(&s.model);
                 let allowed_tools: HashSet<&'static str> = s.tools.iter().map(|t| t.name).collect();
@@ -910,21 +970,30 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 let spec_session_id = s.session_id.clone();
                 let spec_parent_cancel = s.cancelled.clone();
                 let mut speculative_open = output_recovery.is_none();
+                let actionable = Arc::new(AtomicBool::new(false));
+                let actionable_flag = actionable.clone();
                 let request = async { stream_chat(
                     &http,
                     &model.model,
                     &model.api_key,
                     effort.as_deref(),
                     &s.system_prompt,
-                    &messages,
+                    wire_messages,
                     &s.tools,
                     Some(&s.session_id),
                     s.cache_key.as_deref(),
                     &s.cancelled,
                     &mut |event| match event {
-                        StreamEvent::TextDelta(delta) => on_event(TurnEvent::TextDelta(delta)),
+                        StreamEvent::TextDelta(delta) => {
+                            if !delta.trim().is_empty() { actionable_flag.store(true, Ordering::SeqCst); }
+                            on_event(TurnEvent::TextDelta(delta));
+                        }
                         StreamEvent::ThinkingDelta(delta) => on_event(TurnEvent::ThinkingDelta(delta)),
+                        StreamEvent::ToolCallStart => {
+                            actionable_flag.store(true, Ordering::SeqCst);
+                        }
                         StreamEvent::ToolCallDone { id, name, arguments } => {
+                            actionable_flag.store(true, Ordering::SeqCst);
                             if !speculative_open || id.is_empty() || spec_parent_cancel.load(Ordering::SeqCst) {
                                 return;
                             }
@@ -970,10 +1039,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     },
                 ).await };
                 if output_recovery.is_some() {
-                    tokio::time::timeout(OUTPUT_RECOVERY_TIMEOUT, request).await
-                        .unwrap_or_else(|_| Err("输出耗尽恢复超过 120 秒，已停止本次恢复".into()))
+                    await_recovery_request(request, actionable, OUTPUT_RECOVERY_TIMEOUT, s.model.model.max_output_tokens).await
                 } else {
-                    request.await
+                    (request.await, false)
                 }
             };
             if let Ok(result) = &result {
@@ -1016,13 +1084,19 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         continue;
                     }
                     if is_output_length_error(&error) && output_recovery.is_none() {
-                        if let Some(model) = output_recovery_model(&s.model) {
-                            let level = model.thinking_level.as_deref().unwrap_or("low");
-                            on_event(TurnEvent::Retry { attempt: retries + 1,
-                                error: format!("{error}；临时调整思考强度为 {level}，最多恢复一次"), context_recovery: false });
-                            output_recovery = Some(model);
-                            continue;
-                        }
+                        let (next, notice) = match output_recovery_model(&s.model) {
+                            Some(model) => {
+                                let level = model.thinking_level.as_deref().unwrap_or("low").to_owned();
+                                (model, format!("{error}；临时调整思考强度为 {level}，最多恢复一次"))
+                            }
+                            None => (
+                                s.model.clone(),
+                                format!("{error}；已提示模型精简思考直接输出，最多恢复一次"),
+                            ),
+                        };
+                        on_event(TurnEvent::Retry { attempt: retries + 1, error: notice, context_recovery: false });
+                        output_recovery = Some(next);
+                        continue;
                     }
                     if output_recovery.is_none() && is_context_window_error(&error) {
                         if context_recoveries < MAX_CONTEXT_RECOVERIES {
@@ -1057,6 +1131,15 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         on_event(TurnEvent::Retry { attempt: 0, error, context_recovery: false });
                         continue;
                     }
+                    if output_recovery.is_some() && (recovery_timed_out || is_output_length_error(&error)) {
+                        s.context.set_output_exhausted(exhaustion_key(&s.model));
+                        if is_output_length_error(&error) {
+                            error.push_str(&format!(
+                                "（当前输出上限 {} tokens；可调大模型输出上限、降低思考强度或拆分当前步骤）",
+                                s.model.model.max_output_tokens,
+                            ));
+                        }
+                    }
                     // 错误结束本轮，Drop guard 统一终止所属任务并封住迟到交付。
                     crate::lyra::provider::reset_response_state(&s.session_id);
                     return TurnOutcome { cancelled: false, error: Some(error), pending_confirmation: None };
@@ -1065,7 +1148,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             retries = 0;
             context_recoveries = 0;
             output_recovery = None;
-            s.context.record_usage(&messages, &s.dynamic_prompt, &result.usage);
+            s.context.clear_output_exhausted();
+            s.context.record_usage(&base_messages, &s.dynamic_prompt, &result.usage);
 
             let mut content = result.content;
             let mut calls = Vec::new();
@@ -2749,8 +2833,118 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new");
         let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
         assert_eq!(bodies.iter().map(|b| b["reasoning_effort"].as_str().unwrap()).collect::<Vec<_>>(), ["high", "high", "low", "high"]);
-        assert_eq!(bodies[1]["messages"], bodies[2]["messages"], "retry only the failed request without failed thinking");
+        // 恢复请求保持前缀一致、不带入失败思考，只在末尾附临时收敛提示，且该提示不入史也不留到下一轮。
+        let before = bodies[1]["messages"].as_array().unwrap();
+        let retry = bodies[2]["messages"].as_array().unwrap();
+        assert_eq!(before.len(), retry.len());
+        assert_eq!(&before[..before.len() - 1], &retry[..retry.len() - 1]);
+        let retry_tail = retry.last().unwrap()["content"].as_str().unwrap();
+        assert!(retry_tail.contains(OUTPUT_RECOVERY_HINT), "{retry_tail}");
+        assert!(!bodies[2].to_string().contains("Still planning"));
+        assert!(!bodies[3].to_string().contains(OUTPUT_RECOVERY_HINT));
+        assert!(!serde_json::to_string(s.history.items()).unwrap().contains(OUTPUT_RECOVERY_HINT));
         assert_eq!(s.model.thinking_level.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn output_recovery_retries_with_hint_without_effort_knob_and_guards_thinking_only() {
+        // 无思考降档旋钮（如已处 low 或强制思考模型）仍可凭借临时恢复提示恢复一次，且严格上限一次。
+        let dir = tempfile::tempdir().unwrap();
+        let (url, bodies) = capturing_server(vec![exhausted_reply(), text_reply("ok")]).await;
+        let mut s = test_session(url, dir.path().into());
+        s.model.model.reasoning = true;
+        s.model.model.supports_thinking_toggle = false;
+        s.model.model.supports_reasoning_effort = false;
+        s.model.thinking_level = Some("low".into());
+        let mut notices = Vec::new();
+        let outcome = run_turn(&mut s, Some(user_message("go", &[])), &mut |event| {
+            if let TurnEvent::Retry { error, .. } = event { notices.push(error); }
+        }).await;
+        assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("最多恢复一次"), "{notices:?}");
+        let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+        assert_eq!(bodies.len(), 2);
+        assert!(!bodies[0].to_string().contains(OUTPUT_RECOVERY_HINT));
+        assert!(bodies[1].to_string().contains(OUTPUT_RECOVERY_HINT));
+
+        // 恢复超时只约束未产生正文/工具调用的思考阶段；一旦开始有效输出即解除计时。
+        let silent = Arc::new(AtomicBool::new(false));
+        let (res, timed_out) = await_recovery_request(
+            async { tokio::time::sleep(Duration::from_millis(200)).await; Ok::<_, String>("late") },
+            silent,
+            Duration::from_millis(30),
+            32_000,
+        ).await;
+        assert!(timed_out);
+        let err = res.unwrap_err();
+        assert!(err.contains("32000"), "{err}");
+
+        let actionable = Arc::new(AtomicBool::new(false));
+        let flip = actionable.clone();
+        let (res, timed_out) = await_recovery_request(
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                flip.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok::<_, String>("streamed")
+            },
+            actionable,
+            Duration::from_millis(30),
+            32_000,
+        ).await;
+        assert!(!timed_out);
+        assert_eq!(res.unwrap(), "streamed");
+    }
+
+    #[tokio::test]
+    async fn output_exhaustion_carries_over_across_continue_until_config_changes_or_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let (url, bodies) = capturing_server(vec![
+            exhausted_reply(), exhausted_reply(),
+            text_reply("recovered"),
+            text_reply("normal-again"),
+        ]).await;
+        let make = |url: &str, max_out: u64, level: &str| {
+            let mut s = test_session(url.to_string(), dir.path().into());
+            s.session_id = "carry-over".into();
+            s.context = ContextWindow::load(&root, &s.session_id, 1_000_000, 0);
+            s.model.model.reasoning = true;
+            s.model.model.supports_reasoning_effort = true;
+            s.model.model.max_output_tokens = max_out;
+            s.model.thinking_level = Some(level.into());
+            s
+        };
+        // 第 1 轮主请求与恢复均耗尽：持久化耗尽指纹，错误提示包含输出上限。
+        let mut s1 = make(&url, 32_000, "xhigh");
+        let o1 = run_turn(&mut s1, Some(user_message("go", &[])), &mut |_| {}).await;
+        assert!(o1.error.as_deref().unwrap_or("").contains("32000"), "{o1:?}");
+        // 第 2 轮同配置直接发「继续」：跳过整轮 xhigh 烧上限，直接按低强度+收敛提示恢复，成功后清除标记。
+        let mut s2 = make(&url, 32_000, "xhigh");
+        let o2 = run_turn(&mut s2, Some(user_message("继续", &[])), &mut |_| {}).await;
+        assert!(o2.error.is_none(), "{o2:?}");
+        // 第 3 轮恢复正常原档。
+        let mut s3 = make(&url, 32_000, "xhigh");
+        let o3 = run_turn(&mut s3, Some(user_message("next", &[])), &mut |_| {}).await;
+        assert!(o3.error.is_none(), "{o3:?}");
+        let sent: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+        assert_eq!(sent.iter().map(|b| b["reasoning_effort"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["xhigh", "low", "low", "xhigh"]);
+        assert!(sent[2].to_string().contains(OUTPUT_RECOVERY_HINT));
+        assert!(!sent[3].to_string().contains(OUTPUT_RECOVERY_HINT));
+
+        // 若用户调大了输出上限，跨轮耗尽标记失效，直接按新配置运行。
+        let (url2, bodies2) = capturing_server(vec![exhausted_reply(), exhausted_reply(), text_reply("ok")]).await;
+        let mut s4 = make(&url2, 32_000, "xhigh");
+        let _ = run_turn(&mut s4, Some(user_message("go", &[])), &mut |_| {}).await;
+        let mut s5 = make(&url2, 128_000, "xhigh");
+        let o5 = run_turn(&mut s5, Some(user_message("继续", &[])), &mut |_| {}).await;
+        assert!(o5.error.is_none(), "{o5:?}");
+        let sent2: Vec<Value> = bodies2.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+        assert_eq!(sent2[2]["reasoning_effort"], "xhigh");
+        assert!(!sent2[2].to_string().contains(OUTPUT_RECOVERY_HINT));
     }
 
     #[tokio::test]

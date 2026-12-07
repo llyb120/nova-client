@@ -51,6 +51,8 @@ pub enum StreamEvent {
     ActualModel(String),
     TextDelta(String),
     ThinkingDelta(String),
+    /// 模型开始输出工具调用参数（早于 ToolCallDone），用于区分思考阶段与有效输出阶段。
+    ToolCallStart,
     /// 工具参数已完整的解析通知，不触发执行；turn 只在本次模型输出结束后派发工具。
     ToolCallDone { id: String, name: String, arguments: Value },
 }
@@ -696,7 +698,18 @@ fn completions_messages(
                         json!(text)
                     },
                 );
-                if model.requires_reasoning_content {
+                let same_model = message["api"] == model.api && message["provider"] == model.provider
+                    && message["model"] == model.id;
+                // 任意 OpenAI 兼容端点原样返回的 reasoning_details（如 MiniMax / OpenRouter / 中转）
+                // 都按同模型原样回传，避免多轮工具调用丢失思维链。
+                let details: Vec<Value> = if same_model {
+                    content.iter().filter_map(|b| b["reasoningDetails"].as_array())
+                        .flatten().cloned().collect()
+                } else { Vec::new() };
+                if !details.is_empty() {
+                    item.insert("reasoning_details".into(), json!(details));
+                }
+                if model.requires_reasoning_content && details.is_empty() {
                     let thinking: String = content
                         .iter()
                         .filter(|part| part.get("type").and_then(Value::as_str) == Some("thinking"))
@@ -706,19 +719,10 @@ fn completions_messages(
                     // 带 tool_calls 的历史必须显式回传 reasoning_content；异源或来源未知时
                     // 保留空字段，不能把其他模型的思考当作当前模型的推理轨迹。
                     if !thinking.is_empty() || !tool_calls.is_empty() {
-                        let same_model = message["api"] == model.api && message["provider"] == model.provider
-                            && message["model"] == model.id;
                         item.insert("reasoning_content".into(), json!(if same_model { thinking } else { String::new() }));
                     }
                 }
-                if model.thinking_format.as_deref() == Some("openrouter")
-                    && message["api"] == model.api && message["provider"] == model.provider && message["model"] == model.id {
-                    let details: Vec<Value> = content.iter().filter_map(|b| b["reasoningDetails"].as_array())
-                        .flatten().cloned().collect();
-                    if !details.is_empty() { item.insert("reasoning_details".into(), json!(details)); }
-                }
-                if model.thinking_format.as_deref() == Some("volcengine")
-                    && message["api"] == model.api && message["provider"] == model.provider && message["model"] == model.id {
+                if model.thinking_format.as_deref() == Some("volcengine") && same_model {
                     let encrypted: String = content.iter().filter_map(|b| b["encryptedContent"].as_str()).collect();
                     if !encrypted.is_empty() { item.insert("encrypted_content".into(), json!(encrypted)); }
                 }
@@ -920,8 +924,13 @@ pub(super) fn output_recovery_model(resolved: &Resolved) -> Option<Resolved> {
     if level == "off" {
         options.remove("reasoning_effort");
         options.remove("thinking_budget");
-    } else if let Some(n) = options.get("thinking_budget").and_then(Value::as_u64) {
-        options.insert("thinking_budget".into(), json!(n.min(1024)));
+    } else {
+        if options.contains_key("reasoning_effort") {
+            options.insert("reasoning_effort".into(), json!("low"));
+        }
+        if let Some(n) = options.get("thinking_budget").and_then(Value::as_u64) {
+            options.insert("thinking_budget".into(), json!(n.min(1024)));
+        }
     }
     // 手写 budget/effort 也不能盖过恢复档位，其它厂商选项原样保留。
     for key in ["thinking", "reasoning", "output_config"] {
@@ -1701,6 +1710,7 @@ pub(super) async fn stream_completions(
                 push_delta(&mut result, "text", text, on_event);
             }
             if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
+                if !tool_calls.is_empty() { on_event(StreamEvent::ToolCallStart); }
                 for (index, call) in tool_calls.iter().enumerate() {
                     if strict { merge_codebuddy_call(&mut calls, index, call, &supplied_tools)?; continue; }
                     calls.push(ToolCallAccum {
@@ -1749,7 +1759,12 @@ pub(super) async fn stream_completions(
                     let index = raw_index.unwrap_or(0) as usize;
                     // Bound allocation for untrusted upstream tool indices across all compatible providers.
                     if index >= 4096 || (strict && raw_index.is_none()) { return Err("provider tool index 无效".into()); }
-                    if strict { merge_codebuddy_call(&mut calls, index, call, &supplied_tools)?; continue; }
+                    if strict {
+                        let prev_len = calls.len();
+                        merge_codebuddy_call(&mut calls, index, call, &supplied_tools)?;
+                        if calls.len() > prev_len { on_event(StreamEvent::ToolCallStart); }
+                        continue;
+                    }
                     // 上游 index 不可信：会缺失、不归零，也会在一条响应里复用同一个 index。
                     // 有 id 时按 id 归槽（否则两个并行调用被拼成 "readbash"）；无 id 的参数分片沿用该 index 上次落到的槽位。
                     let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -1774,6 +1789,7 @@ pub(super) async fn stream_completions(
                                 });
                             }
                         }
+                        on_event(StreamEvent::ToolCallStart);
                     }
                     while calls.len() <= slot {
                         calls.push(ToolCallAccum::default());
@@ -2057,6 +2073,7 @@ async fn stream_responses_once(
             "response.output_item.added" => {
                 let item = value.get("item").cloned().unwrap_or(Value::Null);
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    on_event(StreamEvent::ToolCallStart);
                     calls.push(ToolCallAccum {
                         id: item
                             .get("call_id")
@@ -3132,6 +3149,7 @@ async fn stream_anthropic(
                     _ => {}
                 }
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    on_event(StreamEvent::ToolCallStart);
                     initial_inputs.insert(index, block.get("input").cloned().unwrap_or_else(|| json!({})));
                     blocks.insert(
                         index,
@@ -3766,7 +3784,8 @@ mod tests {
             model.supports_thinking_toggle = toggle;
             model.supports_reasoning_effort = effort;
             model.extra_options = serde_json::from_value(json!({"thinking":{"type":"enabled","budget_tokens":16000},
-                "reasoning":{"effort":"high","max_tokens":16000},"output_config":{"effort":"high"},"thinking_budget":16000,"custom":"kept"})).unwrap();
+                "reasoning":{"effort":"high","max_tokens":16000},"output_config":{"effort":"high"},
+                "reasoning_effort":"xhigh","thinking_budget":16000,"custom":"kept"})).unwrap();
             let resolved = Resolved { model, api_key: "key".into(), thinking_level: Some("high".into()) };
             let recovery = output_recovery_model(&resolved);
             assert_eq!(recovery.as_ref().and_then(|m| m.thinking_level.as_deref()), expected, "{api} {format:?}");
@@ -4649,8 +4668,17 @@ mod tests {
         model.thinking_format = Some("openrouter".into());
         let message = json!({"role":"assistant","api":model.api,"provider":model.provider,"model":model.id,"content":result.content});
         assert_eq!(completions_messages("", &[message.clone()], &model)[1]["reasoning_details"], json!(details));
+        // 自定义 OpenAI 兼容网关（无 openrouter 方言，且如 MiniMax 默认开启 reasoning_content）
+        // 同样原样回传同模型 reasoning_details，且不重复塞入 reasoning_content。
+        model.thinking_format = None;
+        model.requires_reasoning_content = true;
+        let compat = completions_messages("", &[message.clone()], &model);
+        assert_eq!(compat[1]["reasoning_details"], json!(details));
+        assert!(compat[1].get("reasoning_content").is_none());
         model.id = "another-model".into();
-        assert!(completions_messages("", &[message], &model)[1].get("reasoning_details").is_none());
+        let foreign = completions_messages("", &[message], &model);
+        assert!(foreign[1].get("reasoning_details").is_none());
+        assert_eq!(foreign[1]["reasoning_content"], "");
         let mut result = StreamResult::empty();
         completion_reasoning(&json!({"reasoning_content":"original\ntext"}), &mut result, &mut Vec::new(), &mut |_| {});
         model.requires_reasoning_content = true;
@@ -4811,18 +4839,21 @@ mod tests {
         model.base_url = format!("http://{addr}");
         let mut thinking = String::new();
         let mut text = String::new();
+        let mut tool_starts = 0usize;
         let mut tool_args = Vec::new();
         let result = stream_chat(&reqwest::Client::builder().no_proxy().build().unwrap(),
             &model, "key", Some("high"), "", &[], &[], None, None,
             &Arc::new(AtomicBool::new(false)), &mut |event| match event {
                 StreamEvent::ThinkingDelta(delta) => thinking.push_str(&delta),
                 StreamEvent::TextDelta(delta) => text.push_str(&delta),
+                StreamEvent::ToolCallStart => tool_starts += 1,
                 StreamEvent::ToolCallDone { id, arguments, .. } => tool_args.push((id, arguments)),
                 _ => {}
             }).await.unwrap();
         server.await.unwrap();
         assert_eq!(thinking, "先想一下[Reasoning redacted]");
         assert_eq!(text, "开始读取");
+        assert_eq!(tool_starts, 2);
         assert_eq!(result.stop_reason, "toolUse");
         assert_eq!(result.usage["totalTokens"], 30);
         assert_eq!(result.content[0]["thinkingSignature"], "ab");

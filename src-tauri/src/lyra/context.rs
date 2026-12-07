@@ -130,6 +130,9 @@ struct State {
     dynamic_prompt: String,
     /// 上下文检查器没有运行中的模型配置，沿用最近一次配置的预算。
     inspect_budget: Option<InspectBudget>,
+    /// 上一次因输出耗尽恢复仍失败的模型配置指纹；下一轮配置未变时直接进入恢复模式，避免「继续」重复耗尽。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_output_exhausted: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -300,6 +303,28 @@ impl ContextWindow {
             self.save();
         }
         self.sync_project_memory_budget();
+    }
+
+    pub(crate) fn set_output_exhausted(&mut self, key: String) {
+        if self.state.last_output_exhausted.as_deref() != Some(key.as_str()) {
+            self.state.last_output_exhausted = Some(key);
+            self.save();
+        }
+    }
+
+    pub(crate) fn clear_output_exhausted(&mut self) {
+        if self.state.last_output_exhausted.take().is_some() {
+            self.save();
+        }
+    }
+
+    /// 消费跨轮耗尽标记：仅当模型/输出上限/思考档位均未变时返回 true，配置变化则顺便清掉旧标记。
+    pub(crate) fn take_output_exhausted(&mut self, key: &str) -> bool {
+        let Some(previous) = self.state.last_output_exhausted.take() else {
+            return false;
+        };
+        self.save();
+        previous == key
     }
 
     fn normalize_prompt(&self, messages: &[Value]) -> Vec<Value> {

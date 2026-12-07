@@ -633,7 +633,7 @@ pub fn resolve_model(
         provider,
         "requiresReasoningContentOnAssistantMessages",
     )
-    .unwrap_or(id_lower.contains("deepseek"));
+    .unwrap_or(id_lower.contains("deepseek") || id_lower.contains("minimax"));
     let supports_long_cache_retention =
         compat_flag(model, provider, "supportsLongCacheRetention").unwrap_or(official_openai);
     let auto_route = compat_flag(model, provider, "autoRoute").unwrap_or(false);
@@ -1064,5 +1064,23 @@ mod tests {
         assert!(!resolved.model.extra_options.contains_key("autoRoute"));
         assert_eq!(resolved.model.thinking_format.as_deref(), Some("deepseek"));
         assert_eq!(resolved.model.clear_thinking, Some(false));
+    }
+
+    #[test]
+    fn minimax_defaults_to_replaying_reasoning_content_unless_disabled() {
+        let config = json!({
+            "provider": {
+                "relay": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "options": { "baseURL": "https://relay.example/v1", "apiKey": "key" },
+                    "models": {
+                        "minimax-m4": {},
+                        "minimax-m4-plain": { "options": { "requiresReasoningContentOnAssistantMessages": false } }
+                    }
+                }
+            }
+        });
+        assert!(resolve_model(&config, Some("relay/minimax-m4"), &HashMap::new()).unwrap().model.requires_reasoning_content);
+        assert!(!resolve_model(&config, Some("relay/minimax-m4-plain"), &HashMap::new()).unwrap().model.requires_reasoning_content);
     }
 }

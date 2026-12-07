@@ -1029,6 +1029,8 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
             .or_else(|| metadata["context_limit"].as_u64().filter(|n| *n > 0))
             .or_else(|| info.and_then(|i| i.pointer("/limit/context")).and_then(Value::as_u64));
         let output = entry.pointer("/top_provider/max_completion_tokens").and_then(Value::as_u64)
+            .or_else(|| entry["max_output_tokens"].as_u64().filter(|n| *n > 0))
+            .or_else(|| entry["max_completion_tokens"].as_u64().filter(|n| *n > 0))
             .or_else(|| metadata["output_budget"].as_u64().filter(|n| *n > 0))
             .or_else(|| info.and_then(|i| i.pointer("/limit/output")).and_then(Value::as_u64));
         let mut limit = json!({});
@@ -1191,8 +1193,11 @@ fn configure_reasoning(model: &mut Value, id: &str, api: &str, preset_id: &str, 
         options.insert("topP".into(), Value::Null);
     }
     if format == Some("minimax") {
+        let effort = capabilities.is_some_and(|c| c.iter().any(|c| c["type"] == "effort"))
+            || id == "minimax-m3.1-flash-preview"
+            || id.starts_with("minimax-m4");
         options.insert("supportsThinkingToggle".into(), json!(id == "minimax-m3"));
-        options.insert("supportsReasoningEffort".into(), json!(id == "minimax-m3.1-flash-preview"));
+        options.insert("supportsReasoningEffort".into(), json!(effort));
     }
     if !options.is_empty() { model["options"] = json!(options); }
 }
@@ -2287,7 +2292,8 @@ env_key = "TEST_KEY"
             "glm-5.3": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "high", "max"] }] },
             "qwen3.5-plus": { "reasoning": true, "reasoning_options": [{ "type": "toggle" }] },
             "MiniMax-M3": { "reasoning": true, "reasoning_options": [{ "type": "toggle" }] },
-            "MiniMax-M3.1-Flash-Preview": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "medium", "high", "xhigh", "max"] }] }
+            "MiniMax-M3.1-Flash-Preview": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "medium", "high", "xhigh", "max"] }] },
+            "MiniMax-M4": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "medium", "high", "xhigh", "max"] }] }
         }});
         for (preset, id, format, toggle, effort) in [
             ("moonshotai", "kimi-k2.6", "moonshot", true, false),
@@ -2297,9 +2303,11 @@ env_key = "TEST_KEY"
             ("alibaba-cn", "qwen3.5-plus", "qwen", true, false),
             ("minimax-cn", "MiniMax-M3", "minimax", true, false),
             ("minimax-cn", "MiniMax-M3.1-Flash-Preview", "minimax", false, true),
+            ("minimax-cn", "MiniMax-M4", "minimax", false, true),
         ] {
-            let list = json!({ "data": [{ "id": id }] });
+            let list = json!({ "data": [{ "id": id, "max_output_tokens": 131072 }] });
             let models = convert(&list, Some(&meta), None, preset);
+            assert_eq!(models[id]["limit"]["output"], 131072, "{id}");
             let config = json!({ "provider": { "p": { "api": DEFAULT_API,
                 "options": { "baseURL": "https://example.test", "temperature": 0.7, "topP": 0.3 }, "models": models } } });
             let resolved = super::super::config::resolve_model(&config, Some(&format!("p/{id}")), &Default::default()).unwrap();
