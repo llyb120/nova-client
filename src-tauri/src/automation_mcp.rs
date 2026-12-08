@@ -1386,7 +1386,7 @@ pub fn nova_automation_tool_definition() -> Value {
 pub fn nova_delegate_tool_definition() -> Value {
     json!({
         "name": DELEGATE_TOOL_NAME,
-        "description": "在当前会话内将子任务委派给已配置的协作者或 Nova 内的其他模型/已有会话（例如驱动 Lyra 下的 GPT/Codex/Claude 模型或直接驱动已有 Nova 会话）执行，并返回结构化结果便于继续推进或迭代；调用前必须严格遵守当前会话配置的阶段分工（stages 归属，可通过 action=\"get_config\" 或最新配置提示查看）：标注为主模型/当前会话亲自负责（owner=self）的阶段（如方案规划、调研设计或验收）必须由你自己亲自完成，严禁委派给目标模型代做；仅将归属目标（owner=target）的阶段连同你的明确方案与指令交给目标执行。支持读取当前会话指挥配置、列出可用模型与已有会话、多轮续聊、后台异步执行与自动完成回调（background=true）、查询进度（status）、读取完整回复（read）与显式中止（cancel）。单次 MCP 等待上限 120s（默认 60s），若返回 status=\"running\" 表示任务正在后台安全执行（不会被取消），可等待自动回调或调用 action=\"status\" 继续等待。",
+        "description": "【仅在当前 Nova 会话已开启「指挥会话」且收到 [会话内指挥协作者] 配置简报时才允许调用；未开启或收到 [会话内指挥模式已关闭] 时严禁调用或自由发挥，必须由当前会话独立完成】在当前会话内将子任务委派给已配置的协作者或 Nova 内的其他模型/已有会话（例如驱动 Lyra 下的 GPT/Codex/Claude 模型或直接驱动已有 Nova 会话）执行，并返回结构化结果便于继续推进或迭代；调用前必须严格遵守当前会话配置的阶段分工（stages 归属，可通过 action=\"get_config\" 或最新配置提示查看）：标注为主模型/当前会话亲自负责（owner=self）的阶段（如方案规划、调研设计或验收）必须由你自己亲自完成，严禁委派给目标模型代做；仅将归属目标（owner=target）的阶段连同你的明确方案与指令交给目标执行。支持读取当前会话指挥配置、列出可用模型与已有会话、多轮续聊、后台异步执行与自动完成回调（background=true）、查询进度（status）、读取完整回复（read）与显式中止（cancel）。单次 MCP 等待上限 120s（默认 60s），若返回 status=\"running\" 表示任务正在后台安全执行（不会被取消），可等待自动回调或调用 action=\"status\" 继续等待。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2518,7 +2518,8 @@ pub fn sync_agy_profile_automation_rule(profile_home: &Path) -> Result<PathBuf, 
         "- Pass a clear natural-language `intent` with acceptance criteria.\n",
         "- Reuse the returned `session_id` on follow-up turns to keep browser tabs and desktop context continuous, and use `action: \"status\"` if a run exceeds `wait_sec`.\n\n",
         "# Nova In-Session Delegation (`nova_delegate`)\n\n",
-        "When asked to delegate work to another Nova model session or existing Nova thread (for example, driving a GPT/Codex/Lyra session in Nova to implement, review, or test changes and iterating on its results), use the `nova_delegate` MCP tool (`mcp_nova-automation_nova_delegate` / `nova_delegate`).\n\n",
+        "STRICT OPT-IN ONLY: NEVER call `nova_delegate` on your own initiative! Only use `nova_delegate` (`mcp_nova-automation_nova_delegate` / `nova_delegate`) when this conversation explicitly contains a `[会话内指挥协作者]` or `[会话内指挥配置已更新]` brief injected by Nova (meaning the user turned on 「指挥会话」 for this session). If no such brief is present — or if `[会话内指挥模式已关闭]` was received — DO NOT call `nova_delegate` (not even `list_models` / `list_sessions` / `run`); complete all work directly yourself.\n\n",
+        "Only when 「指挥会话」 is actively enabled in this session:\n",
         "- **Strict stage ownership**: Always obey the session's configured stage ownership (from the latest commander brief or `action: \"get_config\"`). Stages assigned to the main/current session (`owner: \"self\"`, such as research, planning, architecture design, or acceptance review) MUST be completed directly by you — NEVER skip them and NEVER delegate main-model-owned stages (such as planning) to a target worker. Whenever a brief starts with `[会话内指挥配置已更新]`, immediately override earlier stage habits with the latest division of labor. If a target `role_note` conflicts with stage ownership, stage ownership ALWAYS wins.\n",
         "- Call `action: \"get_config\"` to inspect the current session's configured delegation targets, mandatory stage ownership, and active target session IDs.\n",
         "- Call `action: \"list_sessions\"` to discover existing Nova sessions you can drive directly, or `action: \"list_models\"` to inspect available Nova models.\n",
@@ -3294,6 +3295,11 @@ mod tests {
         let rule = std::fs::read_to_string(plugin_dir.join("rules").join("AGENTS.md")).unwrap();
         assert!(rule.contains("nova_automation"));
         assert!(rule.contains("nova_delegate"));
+        assert!(rule.contains("STRICT OPT-IN ONLY"));
+        assert!(rule.contains("NEVER call `nova_delegate` on your own initiative"));
+        assert!(rule.contains("[会话内指挥协作者]"));
+        assert!(rule.contains("[会话内指挥模式已关闭]"));
+        assert!(rule.contains("DO NOT call `nova_delegate`"));
         assert!(rule.contains("Strict stage ownership"));
         assert!(rule.contains("owner: \"self\""));
         assert!(rule.contains("get_config"));
@@ -3336,6 +3342,9 @@ mod tests {
         assert_eq!(def["inputSchema"]["properties"]["tool_profile"]["enum"], json!(["full", "minimal"]));
         let delegate_def = nova_delegate_tool_definition();
         let delegate_desc = delegate_def["description"].as_str().unwrap();
+        assert!(delegate_desc.starts_with(
+            "【仅在当前 Nova 会话已开启「指挥会话」且收到 [会话内指挥协作者] 配置简报时才允许调用；未开启或收到 [会话内指挥模式已关闭] 时严禁调用或自由发挥，必须由当前会话独立完成】"
+        ));
         assert!(delegate_desc.contains("owner=self"));
         assert!(delegate_desc.contains("严禁委派给目标模型代做"));
         assert!(delegate_def["inputSchema"]["properties"]["prompt"]["description"]

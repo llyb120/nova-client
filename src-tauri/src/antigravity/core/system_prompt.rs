@@ -54,7 +54,7 @@ pub fn build_system_prompt_append(
     }
     if automation_enabled {
         parts.push("For browser (Chrome) or native desktop (Jianlai) automation tasks, delegate the objective to the nova_automation MCP tool (`scope`: \"chrome\" | \"desktop\" | \"both\", reusing the returned `session_id` across follow-up turns). Always use nova_automation for web tasks instead of agy's built-in browser.".to_owned());
-        parts.push("When using the nova_delegate MCP tool for in-session delegation, strictly obey the session's configured stage ownership (check the latest commander brief or call `action: \"get_config\"`): complete any stage assigned to the main/current session (`owner: \"self\"`, such as research, planning, or acceptance review) yourself first, and NEVER delegate main-model-owned stages to a target worker.".to_owned());
+        parts.push("STRICT OPT-IN ONLY for nova_delegate: NEVER call the nova_delegate MCP tool (not even `list_models`, `list_sessions`, or `run`) unless this conversation explicitly received a `[会话内指挥协作者]` or `[会话内指挥配置已更新]` brief from Nova (meaning the user enabled 「指挥会话」 for this session); if no such brief is present or `[会话内指挥模式已关闭]` was received, complete all work directly yourself. Only when enabled, strictly obey the session's configured stage ownership (check the latest commander brief or call `action: \"get_config\"`): complete any stage assigned to the main/current session (`owner: \"self\"`, such as research, planning, or acceptance review) yourself first, and NEVER delegate main-model-owned stages to a target worker.".to_owned());
     }
 
     if let Some(extra) = global_instructions
@@ -137,6 +137,10 @@ mod tests {
         assert!(append.contains("mcp_nova_code_map"));
         assert!(append.contains("nova_automation"));
         assert!(append.contains("nova_delegate"));
+        assert!(append.contains("STRICT OPT-IN ONLY"));
+        assert!(append.contains("NEVER call the nova_delegate MCP tool"));
+        assert!(append.contains("[会话内指挥协作者]"));
+        assert!(append.contains("[会话内指挥模式已关闭]"));
         assert!(append.contains("owner: \"self\""));
         assert!(append.contains("Chrome"));
         assert!(append.contains("desktop"));

@@ -91,8 +91,9 @@ mod tests {
         has_self_planning_stage, is_retryable_callback_busy_error, lyra_delegate_tool_definition,
         parse_thread_context_token, remove_lyra_session_config, resolve_chain_root_id,
         resolve_commander_thread_id, resolve_run_wait_and_notify,
-        should_block_disabled_lyra_delegate_call, sync_lyra_session_config, AcpBriefTracker,
-        ModelChoice, DELEGATE_DISABLED_BLOCK_ERROR, DELEGATE_REVOCATION_NOTICE,
+        should_block_disabled_lyra_delegate_call, should_block_unenabled_thread_delegate_call,
+        sync_lyra_session_config, AcpBriefTracker, ModelChoice, DELEGATE_DISABLED_BLOCK_ERROR,
+        DELEGATE_GET_CONFIG_DISABLED_MESSAGE, DELEGATE_REVOCATION_NOTICE,
     };
     use super::store::{
         clear_session_config_in_file, delete_preset_in_file, get_sticky_thread_in_file,
@@ -522,8 +523,11 @@ mod tests {
         assert_eq!(tools_v2.len(), 1);
         assert!(note_v2.contains("[会话内指挥配置已更新 · 第 2 版]"));
 
-        // Verify `new_session`, `wait_sec`, `background`, `notify_on_complete`, and stage rule in tool schema
+        // Verify opt-in gate, `new_session`, `wait_sec`, `background`, `notify_on_complete`, and stage rule in tool schema
         let tool_def = lyra_delegate_tool_definition();
+        assert!(tool_def.description.starts_with(
+            "【仅在当前 Nova 会话已开启「指挥会话」且收到 [会话内指挥协作者] 配置简报时才允许调用；未开启或收到 [会话内指挥模式已关闭] 时严禁调用或自由发挥，必须由当前会话独立完成】"
+        ));
         assert!(tool_def.description.contains("owner=self"));
         assert!(tool_def.description.contains("严禁委派给目标模型代做"));
         assert_eq!(
@@ -673,7 +677,8 @@ mod tests {
         let (after_cleanup_tools, after_cleanup_note) = lyra_tools_for(&tid);
         assert!(after_cleanup_tools.is_empty());
         assert!(after_cleanup_note.is_empty());
-        assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "run" })));
+        // Unified gate still blocks any unenabled thread even after frozen state is cleared
+        assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "run" })));
 
         // Unrelated frozen thread remains intact until its own cleanup
         remove_lyra_session_config(&other_tid);
@@ -684,14 +689,122 @@ mod tests {
         cleanup_deleted_threads(std::slice::from_ref(&other_tid));
     }
 
+    #[test]
+    fn unenabled_nova_thread_hard_blocks_delegate_actions_while_permitting_inspection_and_external_callers()
+    {
+        let mut file = SessionDelegatesFile::default();
+        let active = HashMap::new();
+        let blocked_actions = ["run", " run ", "", "   ", "list_models", "list_sessions"];
+        let allowed_actions = ["get_config", "status", "read", "cancel", "close"];
+
+        // 1. Nova thread with NO SessionDelegateConfig -> blocks run/empty/list_models/list_sessions
+        for action in blocked_actions {
+            assert!(
+                should_block_unenabled_thread_delegate_call(Some("t-cli"), None, action),
+                "expected Nova thread with no config to block action={action:?}"
+            );
+        }
+        for action in allowed_actions {
+            assert!(
+                !should_block_unenabled_thread_delegate_call(Some("t-cli"), None, action),
+                "expected Nova thread with no config to permit action={action:?}"
+            );
+        }
+        let no_cfg_payload = format_get_config_payload(Some("t-cli"), None, &active);
+        assert_eq!(no_cfg_payload["commander_thread_id"], json!("t-cli"));
+        assert_eq!(no_cfg_payload["enabled"], json!(false));
+        assert_eq!(no_cfg_payload["allowed"], json!(false));
+        assert_eq!(
+            no_cfg_payload["message"],
+            json!(DELEGATE_GET_CONFIG_DISABLED_MESSAGE)
+        );
+        assert!(no_cfg_payload.get("brief").is_none());
+
+        // 2. Nova thread with SessionDelegateConfig { enabled: false } -> same hard-block & get_config payload
+        let mut disabled_input = sample_session_input("t-cli");
+        disabled_input.enabled = false;
+        let disabled_cfg = set_session_config_in_file(&mut file, disabled_input, 1000).unwrap();
+        for action in blocked_actions {
+            assert!(
+                should_block_unenabled_thread_delegate_call(
+                    Some("t-cli"),
+                    Some(&disabled_cfg),
+                    action
+                ),
+                "expected disabled Nova thread to block action={action:?}"
+            );
+        }
+        for action in allowed_actions {
+            assert!(
+                !should_block_unenabled_thread_delegate_call(
+                    Some("t-cli"),
+                    Some(&disabled_cfg),
+                    action
+                ),
+                "expected disabled Nova thread to permit action={action:?}"
+            );
+        }
+        let disabled_payload =
+            format_get_config_payload(Some("t-cli"), Some(&disabled_cfg), &active);
+        assert_eq!(disabled_payload["commander_thread_id"], json!("t-cli"));
+        assert_eq!(disabled_payload["enabled"], json!(false));
+        assert_eq!(disabled_payload["allowed"], json!(false));
+        assert_eq!(
+            disabled_payload["message"],
+            json!(DELEGATE_GET_CONFIG_DISABLED_MESSAGE)
+        );
+        assert_eq!(
+            disabled_payload["stage_enforcement_rule"],
+            json!(DELEGATE_GET_CONFIG_DISABLED_MESSAGE)
+        );
+        assert!(disabled_payload.get("brief").is_none());
+
+        // 3. Enabled Nova thread (enabled: true) -> NOT blocked for any action
+        let enabled_cfg =
+            set_session_config_in_file(&mut file, sample_session_input("t-cli"), 2000).unwrap();
+        for action in blocked_actions.into_iter().chain(allowed_actions) {
+            assert!(
+                !should_block_unenabled_thread_delegate_call(
+                    Some("t-cli"),
+                    Some(&enabled_cfg),
+                    action
+                ),
+                "expected enabled Nova thread to allow action={action:?}"
+            );
+        }
+        let enabled_payload =
+            format_get_config_payload(Some("t-cli"), Some(&enabled_cfg), &active);
+        assert_eq!(enabled_payload["enabled"], json!(true));
+        assert_eq!(enabled_payload["allowed"], json!(true));
+        assert!(enabled_payload.get("message").is_none());
+        assert!(enabled_payload["brief"].is_string());
+
+        // 4. External non-Nova MCP callers (commander_thread_id = None or empty) -> unaffected
+        for caller in [None, Some(""), Some("   ")] {
+            for action in blocked_actions.into_iter().chain(allowed_actions) {
+                assert!(
+                    !should_block_unenabled_thread_delegate_call(caller, None, action),
+                    "expected external caller ({caller:?}) to remain unaffected for action={action:?}"
+                );
+            }
+        }
+        let ext_payload = format_get_config_payload(None, None, &active);
+        assert_eq!(ext_payload["enabled"], json!(false));
+        assert_eq!(ext_payload["allowed"], json!(true));
+        assert!(ext_payload.get("message").is_none());
+    }
+
     #[tokio::test]
     async fn disabled_frozen_lyra_thread_blocks_run_and_permits_read_only_or_cleanup_actions() {
         let tid = format!("lyra-guard-{}", uuid::Uuid::new_v4());
         let mut file = SessionDelegatesFile::default();
 
-        // Never-enabled thread is not frozen-blocked
-        assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "run" })));
-        assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({})));
+        // Never-enabled thread is also hard-blocked by the unified gate for run/empty/list_*
+        assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "run" })));
+        assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({})));
+        assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "list_models" })));
+        assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "list_sessions" })));
+        assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "get_config" })));
 
         // Enable & freeze via lyra_tools_for -> allowed while enabled
         let cfg = set_session_config_in_file(&mut file, sample_session_input(&tid), 1000).unwrap();
@@ -699,8 +812,10 @@ mod tests {
         assert_eq!(lyra_tools_for(&tid).0.len(), 1);
         assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "run" })));
         assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({})));
+        assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "list_models" })));
+        assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "list_sessions" })));
 
-        // Disable config -> frozen-disabled blocks "run" and omitted/empty action
+        // Disable config -> unified gate blocks "run", omitted/empty action, "list_models", "list_sessions"
         let mut off = sample_session_input(&tid);
         off.enabled = false;
         let cfg_off = set_session_config_in_file(&mut file, off, 2000).unwrap();
@@ -710,42 +825,36 @@ mod tests {
         assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": " run " })));
         assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({})));
         assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "" })));
+        assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "list_models" })));
+        assert!(should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "list_sessions" })));
 
-        // Direct execute_lyra_delegate rejects immediately with the exact Chinese message
+        // Direct execute_lyra_delegate rejects immediately with the exact unified Chinese message
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let err_run = execute_lyra_delegate(
-            &tid,
+        for blocked_args in [
             json!({ "action": "run", "prompt": "hi" }),
-            cancelled.clone(),
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err_run, DELEGATE_DISABLED_BLOCK_ERROR);
-
-        let err_omitted = execute_lyra_delegate(
-            &tid,
             json!({ "prompt": "hi" }),
-            cancelled,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err_omitted, DELEGATE_DISABLED_BLOCK_ERROR);
-
-        // Read-only & cleanup actions remain permitted
-        for action in [
-            "get_config",
-            "list_models",
-            "list_sessions",
-            "status",
-            "read",
-            "cancel",
-            "close",
+            json!({ "action": "list_models" }),
+            json!({ "action": "list_sessions" }),
         ] {
+            let err = execute_lyra_delegate(
+                &tid,
+                blocked_args.clone(),
+                cancelled.clone(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err, DELEGATE_DISABLED_BLOCK_ERROR,
+                "unexpected error for args={blocked_args}"
+            );
+        }
+
+        // Inspection & cleanup actions remain permitted
+        for action in ["get_config", "status", "read", "cancel", "close"] {
             assert!(
                 !should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": action })),
-                "expected action={action} to remain permitted when frozen-disabled"
+                "expected action={action} to remain permitted when disabled"
             );
         }
 
@@ -754,6 +863,8 @@ mod tests {
         sync_lyra_session_config(&cfg_re);
         assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "run" })));
         assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({})));
+        assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "list_models" })));
+        assert!(!should_block_disabled_lyra_delegate_call(&tid, &json!({ "action": "list_sessions" })));
 
         remove_lyra_session_config(&tid);
         cleanup_deleted_threads(std::slice::from_ref(&tid));

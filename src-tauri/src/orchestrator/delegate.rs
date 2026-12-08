@@ -54,7 +54,9 @@ const MAX_LIST_SESSIONS_LIMIT: usize = 100;
 
 pub const DELEGATE_REVOCATION_NOTICE: &str = "[会话内指挥模式已关闭] 请立即停止跨会话委派，后续所有阶段与任务均由当前会话独立完成，不再自动调用 nova_delegate。";
 pub const DELEGATE_DISABLED_BLOCK_ERROR: &str =
-    "当前会话已关闭指挥模式，请由当前会话独立完成（如需委派请先重新开启指挥会话）";
+    "当前会话未开启「指挥会话」模式，禁止调用 nova_delegate 委派其他模型或自由发挥。请直接在当前会话独立完成任务，不要再尝试调用 nova_delegate（如需跨模型指挥，需由用户在 Nova 界面主动开启「指挥会话」）。";
+pub const DELEGATE_GET_CONFIG_DISABLED_MESSAGE: &str =
+    "当前会话未开启「指挥会话」，严禁调用 nova_delegate 委派任务，请直接由当前会话独立完成。";
 pub(crate) const SELF_PLANNING_TARGET_OVERRIDE_NOTE: &str =
     "严格按主模型给出的方案与步骤执行，不要自行重新规划。";
 
@@ -103,53 +105,74 @@ pub(crate) fn remove_lyra_session_config(thread_id: &str) {
     }
 }
 
-fn is_lyra_session_enabled(thread_id: &str) -> bool {
+fn get_lyra_session_config(thread_id: &str) -> Option<SessionDelegateConfig> {
     let tid = thread_id.trim();
     if tid.is_empty() {
-        return false;
+        return None;
     }
     if let Some(rt) = GLOBAL_APP
         .get()
         .and_then(|app| app.try_state::<Arc<OrchestratorRuntime>>())
     {
-        return rt.get_session_config(tid).is_some_and(|cfg| cfg.enabled);
+        return rt.get_session_config(tid);
     }
     lyra_session_configs()
         .read()
         .ok()
-        .is_some_and(|map| map.get(tid).is_some_and(|cfg| cfg.enabled))
+        .and_then(|map| map.get(tid).cloned())
 }
 
-/// Defense-in-depth guard for frozen-disabled Lyra threads: when a thread keeps the frozen
-/// `nova_delegate` tool schema in its cached prefix after disabling delegation, block
-/// `action="run"` (and omitted/empty action, which defaults to `"run"`) while still allowing
-/// read-only / cleanup actions (`get_config`, `list_models`, `list_sessions`, `status`, `read`,
-/// `cancel`, `close`).
+/// Hard backend gate shared by every internal Nova thread (Antigravity CLI, Antigravity ACP,
+/// and Lyra): whenever `commander_thread_id` is bound to a Nova thread and that thread has NOT
+/// enabled 「指挥会话」 (`session_config` absent or `enabled == false`), hard-block `"run"`
+/// (including empty/omitted action), `"list_models"`, and `"list_sessions"`.
+///
+/// Read-only inspection and cleanup actions (`"get_config"`, `"status"`, `"read"`, `"cancel"`,
+/// `"close"`) remain permitted so existing sessions can still be checked or stopped.
+/// External non-Nova MCP callers (`commander_thread_id` absent/empty) are unaffected.
+pub(crate) fn should_block_unenabled_thread_delegate_call(
+    commander_thread_id: Option<&str>,
+    session_config: Option<&SessionDelegateConfig>,
+    action: &str,
+) -> bool {
+    let has_commander_thread = commander_thread_id
+        .map(str::trim)
+        .is_some_and(|tid| !tid.is_empty());
+    if !has_commander_thread {
+        return false;
+    }
+    if session_config.is_some_and(|cfg| cfg.enabled) {
+        return false;
+    }
+    let effective_action = match action.trim() {
+        "" => "run",
+        other => other,
+    };
+    matches!(effective_action, "run" | "list_models" | "list_sessions")
+}
+
+/// Pre-dispatch guard for native Lyra `nova_delegate` calls: enforces the exact same unified
+/// opt-in gate as `OrchestratorRuntime::handle_call` (blocking `"run"`, omitted/empty action,
+/// `"list_models"`, and `"list_sessions"` whenever the resolved thread does not have an enabled
+/// `SessionDelegateConfig`, while permitting `"get_config"`, `"status"`, `"read"`, `"cancel"`,
+/// and `"close"`).
 pub(crate) fn should_block_disabled_lyra_delegate_call(
     thread_id: &str,
     arguments: &Value,
 ) -> bool {
-    let tid = thread_id.trim();
-    if tid.is_empty() {
-        return false;
-    }
+    let commander_thread_id = resolve_commander_thread_id(arguments, None, Some(thread_id));
     let action = arguments
         .get("action")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
         .unwrap_or("run");
-    if action != "run" {
-        return false;
-    }
-    let is_frozen = lyra_frozen_tool_threads()
-        .lock()
-        .ok()
-        .is_some_and(|set| set.contains(tid));
-    if !is_frozen {
-        return false;
-    }
-    !is_lyra_session_enabled(tid)
+    let session_config = commander_thread_id
+        .as_deref()
+        .and_then(get_lyra_session_config);
+    should_block_unenabled_thread_delegate_call(
+        commander_thread_id.as_deref(),
+        session_config.as_ref(),
+        action,
+    )
 }
 
 /// Prunes in-memory Lyra tool-freeze, brief-revision, and ACP brief tracking state for deleted threads.
@@ -941,6 +964,14 @@ impl OrchestratorRuntime {
         let session_config = commander_thread_id
             .as_deref()
             .and_then(|tid| self.get_session_config(tid));
+
+        if should_block_unenabled_thread_delegate_call(
+            commander_thread_id.as_deref(),
+            session_config.as_ref(),
+            action,
+        ) {
+            return Err(DELEGATE_DISABLED_BLOCK_ERROR.to_string());
+        }
 
         match action {
             "get_config" => Ok(self.action_get_config(
@@ -3107,9 +3138,24 @@ pub(crate) fn format_get_config_payload(
     active_sticky: &HashMap<String, String>,
 ) -> Value {
     let Some(cfg) = session_config else {
+        let is_nova_thread = commander_thread_id
+            .map(str::trim)
+            .is_some_and(|tid| !tid.is_empty());
+        if is_nova_thread {
+            return json!({
+                "commander_thread_id": commander_thread_id,
+                "enabled": false,
+                "allowed": false,
+                "message": DELEGATE_GET_CONFIG_DISABLED_MESSAGE,
+                "targets": [],
+                "stages": [],
+                "stage_enforcement_rule": DELEGATE_GET_CONFIG_DISABLED_MESSAGE,
+            });
+        }
         return json!({
             "commander_thread_id": commander_thread_id,
             "enabled": false,
+            "allowed": true,
             "targets": [],
             "stages": [],
             "stage_enforcement_rule": "当前会话未启用跨会话指挥配置。",
@@ -3135,16 +3181,21 @@ pub(crate) fn format_get_config_payload(
             })
         })
         .collect();
-    let stage_enforcement_rule = build_stage_enforcement_rule(cfg).unwrap_or_else(|| {
-        if cfg.stages.is_empty() {
-            "当前未配置固定阶段分工，可按任务需要灵活调用 nova_delegate 并验收结果。".to_string()
-        } else {
-            "请严格按各阶段归属协作执行，结果须由当前会话检查验收。若目标角色说明与阶段分工存在冲突，一律以阶段分工为准。".to_string()
-        }
-    });
+    let stage_enforcement_rule = if !cfg.enabled {
+        DELEGATE_GET_CONFIG_DISABLED_MESSAGE.to_string()
+    } else {
+        build_stage_enforcement_rule(cfg).unwrap_or_else(|| {
+            if cfg.stages.is_empty() {
+                "当前未配置固定阶段分工，可按任务需要灵活调用 nova_delegate 并验收结果。".to_string()
+            } else {
+                "请严格按各阶段归属协作执行，结果须由当前会话检查验收。若目标角色说明与阶段分工存在冲突，一律以阶段分工为准。".to_string()
+            }
+        })
+    };
     let mut payload = json!({
         "commander_thread_id": cfg.thread_id,
         "enabled": cfg.enabled,
+        "allowed": cfg.enabled,
         "revision": cfg.revision,
         "updated_at": cfg.updated_at,
         "targets": targets,
@@ -3153,6 +3204,8 @@ pub(crate) fn format_get_config_payload(
     });
     if cfg.enabled {
         payload["brief"] = json!(build_commander_brief(cfg, active_sticky, cfg.revision > 1));
+    } else {
+        payload["message"] = json!(DELEGATE_GET_CONFIG_DISABLED_MESSAGE);
     }
     payload
 }
@@ -3691,7 +3744,7 @@ fn truncate_tail(text: &str, max_chars: usize) -> String {
 pub fn lyra_delegate_tool_definition() -> Tool {
     Tool {
         name: "nova_delegate",
-        description: "在当前会话内指挥并驱动 Nova 中的其他模型会话（如 GPT/Codex、Claude、DeepSeek 或 Antigravity ACP）或已有会话执行子任务并回收结果。调用前必须严格遵守当前会话配置的阶段分工（stages 归属，可通过 action=get_config 查看）：标注为主模型/当前会话亲自负责（owner=self）的阶段（如方案规划、架构设计或验收）必须由你自己亲自完成，严禁委派给目标模型代做；仅将归属目标（owner=target）的阶段连同你的明确方案与指令交给目标执行。支持省略 worker 自动使用当前会话主目标，也可直接传 model 或 session_id。".into(),
+        description: "【仅在当前 Nova 会话已开启「指挥会话」且收到 [会话内指挥协作者] 配置简报时才允许调用；未开启或收到 [会话内指挥模式已关闭] 时严禁调用或自由发挥，必须由当前会话独立完成】在当前会话内指挥并驱动 Nova 中的其他模型会话（如 GPT/Codex、Claude、DeepSeek 或 Antigravity ACP）或已有会话执行子任务并回收结果。调用前必须严格遵守当前会话配置的阶段分工（stages 归属，可通过 action=get_config 查看）：标注为主模型/当前会话亲自负责（owner=self）的阶段（如方案规划、架构设计或验收）必须由你自己亲自完成，严禁委派给目标模型代做；仅将归属目标（owner=target）的阶段连同你的明确方案与指令交给目标执行。支持省略 worker 自动使用当前会话主目标，也可直接传 model 或 session_id。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
