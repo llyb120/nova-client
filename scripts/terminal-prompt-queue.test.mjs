@@ -9,7 +9,8 @@ const bundled = await build({
     contents: `
       export * from './src/terminalPromptQueue';
       export { state, setState } from './src/store';
-      export { getTerminalGroup, sentInputs, setFakeTabCli } from './src/terminalSessions';
+      export { getTerminalGroup, sentInputs, setFakeTabCli, setSendInputResult } from './src/terminalSessions';
+      export { briefState, setNextBrief } from './src/orchestrator';
       export { flush } from 'solid-js';
     `,
   },
@@ -23,7 +24,7 @@ const bundled = await build({
       name: "terminal-queue-fixture",
       setup(builder) {
         builder.onResolve(
-          { filter: /^(?:\.\/store|\.\/ipc|\.\/terminalSessions|\.\/agyTerminalPrompt)$/ },
+          { filter: /^(?:\.\/store|\.\/ipc|\.\/terminalSessions|\.\/agyTerminalPrompt|\.\/orchestrator)$/ },
           ({ path }) => ({ path, namespace: "fixture" }),
         );
         builder.onResolve({ filter: /^\.\/src\/store$/ }, () => ({
@@ -32,6 +33,10 @@ const bundled = await build({
         }));
         builder.onResolve({ filter: /^\.\/src\/terminalSessions$/ }, () => ({
           path: "./terminalSessions",
+          namespace: "fixture",
+        }));
+        builder.onResolve({ filter: /^\.\/src\/orchestrator$/ }, () => ({
+          path: "./orchestrator",
           namespace: "fixture",
         }));
         builder.onLoad({ filter: /.*/, namespace: "fixture" }, ({ path }) => ({
@@ -57,6 +62,10 @@ const bundled = await build({
               const [cliReady, setCliReady] = createSignal(true);
               const fakeTab = { disposed: false, status: tabStatus[0], cliKind: null, cliReady, setCliReady };
               export const sentInputs = [];
+              let nextSendResult = true;
+              export function setSendInputResult(ok) {
+                nextSendResult = ok;
+              }
               export function setFakeTabCli(kind, ready) {
                 fakeTab.cliKind = kind;
                 setCliReady(ready);
@@ -66,7 +75,7 @@ const bundled = await build({
               }
               export async function sendTerminalInput(_tab, payload, options) {
                 sentInputs.push({ payload, options });
-                return true;
+                return nextSendResult;
               }
               export function registerTerminalReclaimGuard() {
                 return () => {};
@@ -77,6 +86,35 @@ const bundled = await build({
                 const t = text.trim();
                 if (!paths.length) return t;
                 return t ? t + '\\n\\n附件文件：\\n' + paths.map(p => '- ' + p).join('\\n') : paths.join('\\n');
+              }
+              export function isAgySlashUiCommand(text) {
+                const t = text.trim();
+                if (!t.startsWith('/')) return false;
+                const parts = t.split(/\\s+/);
+                if (parts.length <= 1) return true;
+                return parts[0].toLowerCase() === '/clear';
+              }
+            `,
+            "./orchestrator": `
+              export const briefState = { prepared: [], committed: 0, rolledBack: 0, resetThreads: [], nextBrief: null };
+              export function setNextBrief(text) {
+                briefState.nextBrief = text;
+              }
+              export async function prepareTerminalPromptWithDelegateBrief(threadId, payload) {
+                briefState.prepared.push({ threadId, payload });
+                const brief = briefState.nextBrief;
+                if (!brief) {
+                  return { payload, injected: false, commit: () => {}, rollback: () => {} };
+                }
+                return {
+                  payload: brief + '\\n\\n' + payload,
+                  injected: true,
+                  commit: () => { briefState.committed += 1; },
+                  rollback: () => { briefState.rolledBack += 1; },
+                };
+              }
+              export function resetBriefSentRevision(threadId) {
+                briefState.resetThreads.push(threadId);
               }
             `,
           }[path],
@@ -321,6 +359,60 @@ test("background dispatch waits for Antigravity CLI startup readiness before wri
     assert.equal(mod.terminalQueuedPrompts().length, 0);
   } finally {
     mod.setFakeTabCli(null, true);
+    mod.clearTerminalPromptQueue(tid);
+    mod.flush();
+  }
+});
+
+test("background fallback dispatch injects pending delegate brief and rolls back on PTY write failure", async () => {
+  const tid = "term-agy-brief-bg";
+  mod.sentInputs.length = 0;
+  mod.briefState.prepared.length = 0;
+  mod.briefState.committed = 0;
+  mod.briefState.rolledBack = 0;
+
+  try {
+    mod.setFakeTabCli("antigravity", true);
+    mod.setNextBrief("[指挥配置已更新 · 第 2 版]");
+    mod.setState((s) => {
+      s.running[tid] = true;
+    });
+    mod.flush();
+
+    mod.enqueueTerminalPrompt(tid, "请先自己规划方案再让 GPT 实现", [], "bg-brief-1");
+    mod.flush();
+
+    // Fail the first PTY write -> brief must roll back and item stay queued/failed.
+    mod.setSendInputResult(false);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.flush();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+
+    assert.equal(mod.briefState.prepared.length, 1);
+    assert.equal(mod.briefState.rolledBack, 1);
+    assert.equal(mod.briefState.committed, 0);
+    assert.equal(mod.terminalQueueFailedIds().has("bg-brief-1"), true);
+
+    // Retry succeeds -> brief is injected and committed cleanly.
+    mod.setSendInputResult(true);
+    const ok = await mod.dispatchTerminalQueuedPrompt(mod.terminalQueuedPrompts()[0], false);
+    mod.flush();
+    assert.equal(ok, true);
+    assert.equal(mod.briefState.committed, 1);
+    assert.equal(
+      mod.sentInputs.at(-1)?.payload,
+      "[指挥配置已更新 · 第 2 版]\n\n请先自己规划方案再让 GPT 实现",
+    );
+  } finally {
+    mod.setSendInputResult(true);
+    mod.setNextBrief(null);
+    mod.setFakeTabCli(null, true);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
     mod.clearTerminalPromptQueue(tid);
     mod.flush();
   }

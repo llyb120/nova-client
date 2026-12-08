@@ -184,6 +184,14 @@ pub struct DelegateSnapshot {
     pub sticky_threads: HashMap<String, String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegateBriefPayload {
+    pub revision: u64,
+    pub enabled: bool,
+    pub brief: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDelegatesFile {

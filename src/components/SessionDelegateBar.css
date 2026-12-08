@@ -392,8 +392,9 @@
 }
 
 /* ===== 轻量配置弹窗 ===== */
+/* 保持与全局 .modal-backdrop 同层（低于 .sel-pop.portal 的 z-index: 300），确保模型下拉浮层可点击。 */
 .sdb-modal-backdrop {
-  z-index: 1200;
+  z-index: 100;
 }
 
 .sdb-modal {

@@ -14,6 +14,7 @@ import {
   consumeAltScreenWheelDelta,
   encodeSoftMultilineTerminalChunks,
   findActivePendingAgyAsk,
+  isAgySlashUiCommand,
   TERMINAL_CONTROL_REPLY_GUARD_MS,
   TERMINAL_ESC_GUARD_MS,
   type AgyAskSubmissionItem,
@@ -21,6 +22,7 @@ import {
   type TerminalKeyStep,
 } from "./agyTerminalPrompt";
 import { api } from "./ipc";
+import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
 import { isThemePref, type ThemePref } from "./themes";
 import type { AgyTurn } from "./types";
 
@@ -554,6 +556,7 @@ export function createTerminalTab(
   const names = new Set(group.tabs().map(tab => tab.title()));
   let index = 1; while (names.has(`终端 ${index}`)) index++;
   const tab = makeTab(threadId, cwd, `终端 ${index}`, options);
+  if (threadId) resetBriefSentRevision(threadId);
   group.setTabs(tabs => [...tabs, tab]); group.setActiveId(tab.id);
   return tab;
 }
@@ -934,6 +937,7 @@ export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
       tab.setStatus("exited");
       tab.terminal.options.disableStdin = true;
       tab.terminal.write(`\r\n[进程已退出，退出码 ${event.code ?? "未知"}]\r\n`);
+      if (tab.threadId) resetBriefSentRevision(tab.threadId);
     } else {
       tab.setError(event.message);
     }
@@ -1029,9 +1033,28 @@ export async function dispatchRemoteTerminalSend(
       throw new Error("终端 CLI 初始化中断");
     }
   }
-  const ok = await sendTerminalInput(tab, payload);
+  const isClearCmd = /^\/clear(?:\s|$)/i.test(payload.trim());
+  const isPromptTurn = !isAgySlashUiCommand(payload);
+  let outboundPayload = payload;
+  let preparedBrief: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null = null;
+  if (isPromptTurn && tab.cliKind !== "devin") {
+    preparedBrief = await prepareTerminalPromptWithDelegateBrief(threadId, payload);
+    outboundPayload = preparedBrief.payload;
+  }
+  let ok = false;
+  try {
+    ok = await sendTerminalInput(tab, outboundPayload);
+  } catch (err) {
+    preparedBrief?.rollback();
+    throw err;
+  }
   if (!ok) {
+    preparedBrief?.rollback();
     throw new Error(tab.error() || "终端未就绪，发送失败");
+  }
+  preparedBrief?.commit();
+  if (isClearCmd && tab.cliKind !== "devin") {
+    resetBriefSentRevision(threadId);
   }
 }
 

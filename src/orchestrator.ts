@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createStore, flush, reconcile } from "solid-js";
+import { isAgySlashUiCommand } from "./agyTerminalPrompt";
 import type { ModelChoice } from "./types";
 
 // ======================== Types (Contract B) ========================
@@ -92,6 +93,19 @@ export interface DelegateSnapshot {
   stickyThreads?: Record<string, string>;
 }
 
+export interface DelegateBriefPayload {
+  revision: number;
+  enabled: boolean;
+  brief: string;
+}
+
+export interface PreparedTerminalPrompt {
+  payload: string;
+  injected: boolean;
+  commit: () => void;
+  rollback: () => void;
+}
+
 // ======================== Reactive Store ========================
 
 export interface DelegateStoreState {
@@ -111,12 +125,63 @@ export const [delegateState, setDelegateState] = createStore<DelegateStoreState>
 });
 
 let snapshotSeq = 0;
+const lastSentRevision = new Map<string, number>();
+const revocationPending = new Set<string>();
+const briefStateEpoch = new Map<string, number>();
+
+function getBriefEpoch(threadId: string): number {
+  return briefStateEpoch.get(threadId) ?? 0;
+}
+
+function bumpBriefEpoch(threadId?: string): number {
+  if (threadId === undefined) {
+    const ids = new Set<string>([
+      ...briefStateEpoch.keys(),
+      ...lastSentRevision.keys(),
+      ...revocationPending.keys(),
+    ]);
+    for (const id of ids) {
+      briefStateEpoch.set(id, (briefStateEpoch.get(id) ?? 0) + 1);
+    }
+    return 0;
+  }
+  const next = (briefStateEpoch.get(threadId) ?? 0) + 1;
+  briefStateEpoch.set(threadId, next);
+  return next;
+}
 
 export function applyDelegateSnapshot(snap: DelegateSnapshot): void {
   const nextSessions = snap.sessions ?? {};
   const nextPresets = Array.isArray(snap.presets) ? snap.presets : [];
   const nextActivities = Array.isArray(snap.activities) ? snap.activities : [];
   const nextSticky = snap.stickyThreads ?? {};
+  const wasLoaded = delegateState.loaded;
+  const prevSessions = delegateState.sessions;
+
+  for (const [tid, sent] of [...lastSentRevision.entries()]) {
+    const prevCfg = prevSessions[tid];
+    const nextCfg = nextSessions[tid];
+    if (sent <= 0) {
+      lastSentRevision.delete(tid);
+      bumpBriefEpoch(tid);
+      continue;
+    }
+    if (!nextCfg) {
+      lastSentRevision.delete(tid);
+      if (prevCfg || !wasLoaded) {
+        revocationPending.add(tid);
+      }
+      bumpBriefEpoch(tid);
+      continue;
+    }
+    const nextActive = Boolean(nextCfg.enabled);
+    if (nextActive && nextCfg.revision < sent) {
+      lastSentRevision.delete(tid);
+      revocationPending.add(tid);
+      bumpBriefEpoch(tid);
+    }
+  }
+
   flush(() => {
     setDelegateState((s) => {
       s.loaded = true;
@@ -211,6 +276,13 @@ export async function setSessionDelegateConfig(
   config: SessionDelegateConfigInput,
 ): Promise<SessionDelegateConfig> {
   const saved = await invoke<SessionDelegateConfig>("delegate_set_session_config", { config });
+  snapshotSeq += 1;
+  const prevSent = lastSentRevision.get(saved.threadId);
+  if (saved.enabled && prevSent !== undefined && saved.revision < prevSent) {
+    lastSentRevision.delete(saved.threadId);
+    revocationPending.add(saved.threadId);
+    bumpBriefEpoch(saved.threadId);
+  }
   flush(() => {
     setDelegateState((s) => {
       s.loaded = true;
@@ -222,7 +294,12 @@ export async function setSessionDelegateConfig(
 
 export async function clearSessionDelegateConfig(threadId: string): Promise<void> {
   await invoke<void>("delegate_clear_session_config", { threadId });
-  resetBriefSentRevision(threadId);
+  snapshotSeq += 1;
+  if ((lastSentRevision.get(threadId) ?? 0) > 0) {
+    revocationPending.add(threadId);
+  }
+  lastSentRevision.delete(threadId);
+  bumpBriefEpoch(threadId);
   const prefix = `${threadId}::`;
   flush(() => {
     setDelegateState((s) => {
@@ -236,6 +313,7 @@ export async function clearSessionDelegateConfig(threadId: string): Promise<void
 
 export async function saveDelegatePreset(preset: DelegatePresetInput): Promise<DelegatePreset> {
   const saved = await invoke<DelegatePreset>("delegate_save_preset", { preset });
+  snapshotSeq += 1;
   flush(() => {
     setDelegateState((s) => {
       const idx = s.presets.findIndex((item) => item.id === saved.id);
@@ -251,6 +329,7 @@ export async function saveDelegatePreset(preset: DelegatePresetInput): Promise<D
 
 export async function deleteDelegatePreset(presetId: string): Promise<void> {
   await invoke<void>("delegate_delete_preset", { presetId });
+  snapshotSeq += 1;
   flush(() => {
     setDelegateState((s) => {
       const idx = s.presets.findIndex((item) => item.id === presetId);
@@ -259,8 +338,9 @@ export async function deleteDelegatePreset(presetId: string): Promise<void> {
   });
 }
 
-export function cancelDelegateActivity(activityId: string): Promise<void> {
-  return invoke<void>("delegate_cancel_activity", { activityId });
+export async function cancelDelegateActivity(activityId: string): Promise<void> {
+  snapshotSeq += 1;
+  await invoke<void>("delegate_cancel_activity", { activityId });
 }
 
 export async function resetDelegateTargetSession(
@@ -272,6 +352,7 @@ export async function resetDelegateTargetSession(
     commanderThreadId,
     targetAlias: normalizedAlias,
   });
+  snapshotSeq += 1;
   const prefix = `${commanderThreadId}::`;
   flush(() => {
     setDelegateState((s) => {
@@ -285,8 +366,14 @@ export async function resetDelegateTargetSession(
   });
 }
 
-export function delegateBuildBrief(threadId: string): Promise<string | null> {
-  return invoke<string | null>("delegate_build_brief", { threadId });
+export function delegateBuildBrief(
+  threadId: string,
+  lastSentRevision?: number | null,
+): Promise<DelegateBriefPayload | null> {
+  return invoke<DelegateBriefPayload | null>("delegate_build_brief", {
+    threadId,
+    lastSentRevision: lastSentRevision ?? null,
+  });
 }
 
 export function onDelegateChanged(
@@ -307,7 +394,8 @@ export function onDelegateActivity(
 
 // ======================== Terminal Brief Injection Dedup ========================
 
-const lastSentRevision = new Map<string, number>();
+const LEADING_SLASH_PROMPT_RE = /^\/[a-zA-Z0-9._-]+(?=\s)/;
+const noop = () => {};
 
 export function getBriefSentRevision(threadId: string): number | undefined {
   return lastSentRevision.get(threadId);
@@ -315,29 +403,149 @@ export function getBriefSentRevision(threadId: string): number | undefined {
 
 export function restoreBriefSentRevision(threadId: string, prev: number | undefined): void {
   if (!threadId) return;
+  bumpBriefEpoch(threadId);
   if (prev === undefined) lastSentRevision.delete(threadId);
   else lastSentRevision.set(threadId, prev);
 }
 
 export function resetBriefSentRevision(threadId?: string): void {
-  if (threadId === undefined) lastSentRevision.clear();
-  else lastSentRevision.delete(threadId);
+  if (threadId === undefined) {
+    bumpBriefEpoch();
+    lastSentRevision.clear();
+    revocationPending.clear();
+  } else {
+    bumpBriefEpoch(threadId);
+    lastSentRevision.delete(threadId);
+    revocationPending.delete(threadId);
+  }
+}
+
+export function combineTerminalPromptWithDelegateBrief(payload: string, brief: string): string {
+  const trimmedBrief = brief.trim();
+  if (!trimmedBrief) return payload;
+  const trimmedStart = payload.trimStart();
+  if (LEADING_SLASH_PROMPT_RE.test(trimmedStart)) {
+    return `${trimmedStart}\n\n${trimmedBrief}`;
+  }
+  return `${trimmedBrief}\n\n${payload}`;
+}
+
+async function fetchPendingDelegateBrief(
+  threadId: string,
+): Promise<{ brief: string; commit: () => void; rollback: () => void } | null> {
+  if (!threadId) return null;
+  const startEpoch = getBriefEpoch(threadId);
+  const startPrevSent = lastSentRevision.get(threadId);
+  const startPrevRevocation = revocationPending.has(threadId);
+  const config = getSessionDelegateConfig(threadId);
+  const isEnabledConfig = Boolean(config?.enabled);
+  const needsCheck =
+    !delegateState.loaded ||
+    (isEnabledConfig && startPrevSent !== config!.revision) ||
+    (!isEnabledConfig && ((startPrevSent ?? 0) > 0 || startPrevRevocation));
+  if (!needsCheck) return null;
+
+  const lastSentForBackend =
+    startPrevSent !== undefined
+      ? startPrevSent
+      : startPrevRevocation
+        ? isEnabledConfig
+          ? 0
+          : 1
+        : null;
+
+  const res = await delegateBuildBrief(threadId, lastSentForBackend);
+  const brief = res?.brief?.trim() ?? "";
+  if (!res || !brief) return null;
+
+  const currentSent = lastSentRevision.get(threadId);
+  const currentRevocation = revocationPending.has(threadId);
+  const liveCfg = getSessionDelegateConfig(threadId);
+  if (res.enabled) {
+    if (delegateState.loaded && !liveCfg?.enabled) return null;
+    if (
+      getBriefEpoch(threadId) !== startEpoch &&
+      currentSent !== undefined &&
+      currentSent >= res.revision &&
+      !currentRevocation
+    ) {
+      return null;
+    }
+  } else {
+    if (delegateState.loaded && liveCfg?.enabled) return null;
+    if (getBriefEpoch(threadId) !== startEpoch && (currentSent ?? 0) <= 0 && !currentRevocation) {
+      return null;
+    }
+  }
+
+  const prevSent = lastSentRevision.get(threadId);
+  const prevRevocation = revocationPending.has(threadId);
+  if (res.enabled) {
+    lastSentRevision.set(threadId, res.revision);
+    revocationPending.delete(threadId);
+  } else {
+    lastSentRevision.delete(threadId);
+    revocationPending.delete(threadId);
+  }
+  const committedEpoch = bumpBriefEpoch(threadId);
+
+  let settled = false;
+  let rolledBack = false;
+  const commit = () => {
+    settled = true;
+  };
+  const rollback = () => {
+    if (settled || rolledBack) return;
+    if (getBriefEpoch(threadId) !== committedEpoch) return;
+    rolledBack = true;
+    if (prevSent === undefined) lastSentRevision.delete(threadId);
+    else lastSentRevision.set(threadId, prevSent);
+    if (prevRevocation) revocationPending.add(threadId);
+    else revocationPending.delete(threadId);
+    bumpBriefEpoch(threadId);
+  };
+
+  return { brief, commit, rollback };
 }
 
 /**
- * 若当前会话启用了指挥配置且最新 revision 尚未随终端提示词发送，
- * 向后端获取精简指挥说明并记录已发送 revision（重复调用同 revision 返回 null）。
+ * 统一的终端提示词指挥说明注入入口：
+ * - 即使 delegateState 尚未完成初始快照加载，也会向后端校验当前会话配置；
+ * - 覆盖首次注入、配置 revision 变更更新，以及关闭/清空后的一次性撤销提示；
+ * - 保留以斜杠命令开头的提示词（如 `/plan ...`、`/swarm ...`）首字符 `/` 在 0 号位；
+ * - 若终端写入失败，调用方可执行返回的 `rollback()` 无损回滚已提交状态。
+ */
+export async function prepareTerminalPromptWithDelegateBrief(
+  threadId: string,
+  payload: string,
+): Promise<PreparedTerminalPrompt> {
+  if (!threadId || !payload.trim() || isAgySlashUiCommand(payload)) {
+    return { payload, injected: false, commit: noop, rollback: noop };
+  }
+  try {
+    const pending = await fetchPendingDelegateBrief(threadId);
+    if (!pending) {
+      return { payload, injected: false, commit: noop, rollback: noop };
+    }
+    return {
+      payload: combineTerminalPromptWithDelegateBrief(payload, pending.brief),
+      injected: true,
+      commit: pending.commit,
+      rollback: pending.rollback,
+    };
+  } catch {
+    // 指挥说明构建失败不阻塞正常提示词发送
+    return { payload, injected: false, commit: noop, rollback: noop };
+  }
+}
+
+/**
+ * 兼容旧调用方：若当前会话有待发送的指挥配置说明（或一次性关闭撤销提示），
+ * 向后端获取文本并记录已发送 revision（重复调用同 revision 返回 null）。
  */
 export async function buildBriefIfPending(threadId: string): Promise<string | null> {
-  if (!threadId) return null;
-  const config = getSessionDelegateConfig(threadId);
-  if (!config || !config.enabled || config.targets.length === 0) return null;
-  if (lastSentRevision.get(threadId) === config.revision) return null;
-  const brief = await delegateBuildBrief(threadId);
-  const trimmed = brief?.trim() ?? "";
-  if (!trimmed) return null;
-  lastSentRevision.set(threadId, config.revision);
-  return trimmed;
+  const pending = await fetchPendingDelegateBrief(threadId);
+  return pending?.brief ?? null;
 }
 
 // ======================== Labels, Formatting & Draft Builders ========================
@@ -514,7 +722,7 @@ export function createBuiltInDelegateTemplates(
       subtitle: `梳理提示词 → 交给 ${gptHint} 直接规划并执行 → 按结果决定续聊`,
       build: () => ({
         targets: [
-          makeGptTarget("接收清晰提示词后自主规划并完成执行，返回明确结果与改动摘要。"),
+          makeGptTarget("接收主模型整理好的提示词后自主规划并完成执行，返回明确结果与改动摘要。"),
         ],
         stages: [
           {
@@ -547,7 +755,7 @@ export function createBuiltInDelegateTemplates(
       subtitle: `调研并规划方案 → 交给 ${gptHint} 编码实现 → 验收与续聊迭代`,
       build: () => ({
         targets: [
-          makeGptTarget("按方案精准修改代码并运行必要检查，清晰回报改动与验证输出。"),
+          makeGptTarget("严格按主模型给出的方案与步骤落地编码实现，不要擅自另起炉灶或重新规划。"),
         ],
         stages: [
           {
@@ -580,7 +788,7 @@ export function createBuiltInDelegateTemplates(
       subtitle: `不固定阶段，自由驱动 ${gptHint} 并依据结果续聊继续`,
       build: () => ({
         targets: [
-          makeGptTarget("负责具体实现、排查或修改代码，完成后清晰说明改动文件与验证结果。"),
+          makeGptTarget("按当前会话的指令完成工作并返回清晰摘要，支持多轮续聊继续完善。"),
         ],
         stages: [],
       }),

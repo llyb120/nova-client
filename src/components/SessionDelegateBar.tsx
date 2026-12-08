@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createStore, For, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import {
   cancelDelegateActivity,
@@ -52,6 +52,9 @@ export interface SessionDelegateBarProps {
 }
 
 const MAX_VISIBLE_ACTIVITIES = 4;
+const PLANNING_STAGE_RE = /规划|方案|设计|plan/i;
+const SELF_PLANNING_TARGET_ROLE_NOTE =
+  "严格按主模型给出的方案与要求落地执行，不要擅自重新规划。";
 
 function runnerToAgentKind(runner: DelegateRunnerKind): AgentKind {
   return runner === "antigravity_acp" ? "antigravity" : "lyra";
@@ -80,8 +83,13 @@ function isAutoTargetName(name: string): boolean {
 
 export function SessionDelegateBar(props: SessionDelegateBarProps) {
   const [modalOpen, setModalOpen] = createSignal(false);
-  const [draftTargets, setDraftTargets] = createSignal<DelegateTarget[]>([]);
-  const [draftStages, setDraftStages] = createSignal<DelegateStage[]>([]);
+  const [draftState, setDraftState] = createStore<{
+    targets: DelegateTarget[];
+    stages: DelegateStage[];
+  }>({
+    targets: [],
+    stages: [],
+  });
   const [activePresetKey, setActivePresetKey] = createSignal<string>("");
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal("");
@@ -239,25 +247,27 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
       }
     }
     const existing = config();
-    if (existing && existing.targets.length > 0) {
-      setDraftTargets(cloneTargets(existing.targets));
-      setDraftStages(cloneStages(existing.stages));
-    } else {
-      const gptModel = detectPreferredGptModel(lyraModels());
-      const choices = lyraModels();
-      setDraftTargets([
-        createBlankTarget(1, {
-          alias: "gpt",
-          name: gptModel ? shortModelLabel(gptModel, choices) : "GPT",
-          mode: "model",
-          runner: "lyra",
-          model: gptModel,
-          reuseSession: true,
-          autoConfirm: true,
-        }),
-      ]);
-      setDraftStages([]);
-    }
+    setDraftState((s) => {
+      if (existing && existing.targets.length > 0) {
+        s.targets = cloneTargets(existing.targets);
+        s.stages = cloneStages(existing.stages);
+      } else {
+        const gptModel = detectPreferredGptModel(lyraModels());
+        const choices = lyraModels();
+        s.targets = [
+          createBlankTarget(1, {
+            alias: "gpt",
+            name: gptModel ? shortModelLabel(gptModel, choices) : "GPT",
+            mode: "model",
+            runner: "lyra",
+            model: gptModel,
+            reuseSession: true,
+            autoConfirm: true,
+          }),
+        ];
+        s.stages = [];
+      }
+    });
     setActivePresetKey("");
     setError("");
     setPresetSaveOpen(false);
@@ -274,16 +284,54 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     const tpl = builtInTemplates().find((item) => item.id === templateId);
     if (!tpl) return;
     const built = tpl.build();
-    setDraftTargets(built.targets);
-    setDraftStages(built.stages);
+    const templateTarget = built.targets[0];
+    const hasSelfPlanningStage = built.stages.some(
+      (st) => st.owner === "self" && PLANNING_STAGE_RE.test(`${st.name} ${st.note}`),
+    );
+    setDraftState((s) => {
+      if (s.targets.length === 0) {
+        s.targets = built.targets;
+      } else if (templateTarget) {
+        const primary = s.targets[0];
+        const hasConfiguredTarget =
+          primary.mode === "existing_thread" ||
+          Boolean(
+            primary.model.trim() ||
+              primary.agyAccountId.trim() ||
+              primary.targetThreadId.trim() ||
+              primary.runner !== templateTarget.runner,
+          );
+        if (!hasConfiguredTarget && primary.mode === "model" && primary.runner === templateTarget.runner) {
+          primary.model = templateTarget.model;
+          if (isAutoTargetName(primary.name)) {
+            primary.name = templateTarget.name;
+          }
+        }
+        primary.roleNote = templateTarget.roleNote;
+        if (hasSelfPlanningStage) {
+          for (let i = 1; i < s.targets.length; i++) {
+            if (s.targets[i].roleNote.includes("自主规划")) {
+              s.targets[i].roleNote = SELF_PLANNING_TARGET_ROLE_NOTE;
+            }
+          }
+        }
+      }
+      const primaryAlias = normalizeTargetAlias(s.targets[0]?.alias ?? "", "gpt");
+      s.stages = built.stages.map((st) => ({
+        ...st,
+        targetAlias: st.owner === "target" ? primaryAlias : "",
+      }));
+    });
     setActivePresetKey(`builtin:${tpl.id}`);
     setError("");
   };
 
   const applySavedPreset = (preset: DelegatePreset) => {
     const targets = preset.targets.length > 0 ? cloneTargets(preset.targets) : [createBlankTarget(1)];
-    setDraftTargets(targets);
-    setDraftStages(cloneStages(preset.stages));
+    setDraftState((s) => {
+      s.targets = targets;
+      s.stages = cloneStages(preset.stages);
+    });
     setActivePresetKey(`saved:${preset.id}`);
     setError("");
   };
@@ -299,9 +347,10 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   };
 
   const updateTarget = (targetId: string, patch: Partial<DelegateTarget>) => {
-    setDraftTargets((prev) =>
-      prev.map((item) => (item.id === targetId ? { ...item, ...patch } : item)),
-    );
+    setDraftState((s) => {
+      const item = s.targets.find((t) => t.id === targetId);
+      if (item) Object.assign(item, patch);
+    });
     setActivePresetKey("");
     setError("");
   };
@@ -342,73 +391,91 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   };
 
   const addTarget = () => {
-    const list = draftTargets();
-    const nextIdx = list.length + 1;
-    setDraftTargets([
-      ...list,
-      createBlankTarget(nextIdx, {
-        alias: `worker-${nextIdx}`,
-        name: `协作者 ${nextIdx}`,
-      }),
-    ]);
+    setDraftState((s) => {
+      const nextIdx = s.targets.length + 1;
+      s.targets.push(
+        createBlankTarget(nextIdx, {
+          alias: `worker-${nextIdx}`,
+          name: `协作者 ${nextIdx}`,
+        }),
+      );
+    });
     setActivePresetKey("");
     setError("");
   };
 
   const removeTarget = (targetId: string) => {
-    const list = draftTargets();
-    if (list.length <= 1) return;
-    const next = list.filter((item) => item.id !== targetId);
-    setDraftTargets(next);
+    if (draftState.targets.length <= 1) return;
+    setDraftState((s) => {
+      const idx = s.targets.findIndex((item) => item.id === targetId);
+      if (idx >= 0) s.targets.splice(idx, 1);
+    });
     setActivePresetKey("");
     setError("");
   };
 
   const addStage = () => {
-    const list = draftStages();
-    const firstAlias = normalizeTargetAlias(draftTargets()[0]?.alias ?? "", "gpt");
-    const defaultOwner = list.length === 0 ? "self" : list.length % 2 === 1 ? "target" : "self";
-    setDraftStages([
-      ...list,
-      createBlankStage(list.length + 1, {
-        owner: defaultOwner,
-        targetAlias: defaultOwner === "target" ? firstAlias : "",
-      }),
-    ]);
+    setDraftState((s) => {
+      const firstAlias = normalizeTargetAlias(s.targets[0]?.alias ?? "", "gpt");
+      const defaultOwner = s.stages.length === 0 ? "self" : s.stages.length % 2 === 1 ? "target" : "self";
+      s.stages.push(
+        createBlankStage(s.stages.length + 1, {
+          owner: defaultOwner,
+          targetAlias: defaultOwner === "target" ? firstAlias : "",
+        }),
+      );
+    });
     setActivePresetKey("");
     setError("");
   };
 
   const updateStage = (stageId: string, patch: Partial<DelegateStage>) => {
-    setDraftStages((prev) =>
-      prev.map((item) => (item.id === stageId ? { ...item, ...patch } : item)),
-    );
+    setDraftState((s) => {
+      const item = s.stages.find((st) => st.id === stageId);
+      if (item) Object.assign(item, patch);
+    });
     setActivePresetKey("");
     setError("");
   };
 
   const toggleStageOwner = (stage: DelegateStage) => {
     const nextOwner = stage.owner === "self" ? "target" : "self";
-    const firstAlias = normalizeTargetAlias(draftTargets()[0]?.alias ?? "", "gpt");
-    updateStage(stage.id, {
-      owner: nextOwner,
-      targetAlias: nextOwner === "target" ? stage.targetAlias || firstAlias : "",
+    const isPlanningStage = PLANNING_STAGE_RE.test(`${stage.name} ${stage.note}`);
+    setDraftState((s) => {
+      const firstAlias = normalizeTargetAlias(s.targets[0]?.alias ?? "", "gpt");
+      const targetStage = s.stages.find((item) => item.id === stage.id);
+      if (targetStage) {
+        targetStage.owner = nextOwner;
+        targetStage.targetAlias = nextOwner === "target" ? targetStage.targetAlias || firstAlias : "";
+      }
+      if (nextOwner === "self" && isPlanningStage) {
+        for (const t of s.targets) {
+          if (t.roleNote.includes("自主规划")) {
+            t.roleNote = SELF_PLANNING_TARGET_ROLE_NOTE;
+          }
+        }
+      }
     });
+    setActivePresetKey("");
+    setError("");
   };
 
   const moveStage = (index: number, delta: -1 | 1) => {
-    const list = draftStages();
     const dest = index + delta;
-    if (dest < 0 || dest >= list.length) return;
-    const next = list.slice();
-    const [moved] = next.splice(index, 1);
-    next.splice(dest, 0, moved);
-    setDraftStages(next);
+    if (dest < 0 || dest >= draftState.stages.length) return;
+    setDraftState((s) => {
+      if (dest < 0 || dest >= s.stages.length) return;
+      const [moved] = s.stages.splice(index, 1);
+      if (moved) s.stages.splice(dest, 0, moved);
+    });
     setActivePresetKey("");
   };
 
   const removeStage = (stageId: string) => {
-    setDraftStages((prev) => prev.filter((item) => item.id !== stageId));
+    setDraftState((s) => {
+      const idx = s.stages.findIndex((item) => item.id === stageId);
+      if (idx >= 0) s.stages.splice(idx, 1);
+    });
     setActivePresetKey("");
   };
 
@@ -416,7 +483,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     targets: DelegateTarget[];
     stages: DelegateStage[];
   } | null => {
-    const rawTargets = draftTargets();
+    const rawTargets = draftState.targets;
     if (rawTargets.length === 0) {
       setError("请至少配置 1 个指挥目标");
       return null;
@@ -464,8 +531,8 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     const validAliases = new Set(targets.map((t) => t.alias));
     const firstAlias = targets[0].alias;
     const stages: DelegateStage[] = [];
-    for (let i = 0; i < draftStages().length; i++) {
-      const s = draftStages()[i];
+    for (let i = 0; i < draftState.stages.length; i++) {
+      const s = draftState.stages[i];
       const name = s.name.trim();
       const note = s.note.trim();
       if (!name && !note) continue;
@@ -657,7 +724,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                   title={(config()?.stages ?? [])
                     .map(
                       (s, idx) =>
-                        `${idx + 1}. ${s.name}（${s.owner === "target" ? `交给目标会话 @${s.targetAlias || "gpt"}` : "当前会话参与"}）${s.note ? `：${s.note}` : ""}`,
+                        `${idx + 1}. ${s.name}（${s.owner === "target" ? `交给目标执行 @${s.targetAlias || "gpt"}` : "主模型亲自负责"}）${s.note ? `：${s.note}` : ""}`,
                     )
                     .join("\n")}
                 >
@@ -867,10 +934,10 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                     </div>
 
                     <div class="sdb-target-list">
-                      <For each={draftTargets()}>
+                      <For each={draftState.targets}>
                         {(target, idx) => (
                           <div class="sdb-target-card">
-                            <Show when={draftTargets().length > 1}>
+                            <Show when={draftState.targets.length > 1}>
                               <div class="sdb-target-multi-row">
                                 <span class="sdb-target-index">#{idx() + 1}</span>
                                 <input
@@ -1143,7 +1210,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                     </Show>
 
                     <Show
-                      when={draftStages().length > 0}
+                      when={draftState.stages.length > 0}
                       fallback={
                         <div class="sdb-empty-stages">
                           不填阶段时，当前会话会按需自由驱动目标会话，并根据结果继续推进。
@@ -1151,7 +1218,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                       }
                     >
                       <div class="sdb-stage-list">
-                        <For each={draftStages()}>
+                        <For each={draftState.stages}>
                           {(stage, idx) => (
                             <div class="sdb-stage-row">
                               <span class="sdb-stage-num">{idx() + 1}</span>
@@ -1171,21 +1238,21 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                                   "sdb-owner-pill",
                                   { "is-target": stage.owner === "target" },
                                 ]}
-                                title="点击切换该阶段由当前会话参与，还是交给目标会话执行"
+                                title="点击切换该阶段由主模型亲自负责，还是交给目标执行"
                                 onClick={() => toggleStageOwner(stage)}
                               >
-                                {stage.owner === "target" ? "交给目标会话" : "当前会话参与"}
+                                {stage.owner === "target" ? "交给目标执行" : "主模型亲自负责"}
                               </button>
-                              <Show when={stage.owner === "target" && draftTargets().length > 1}>
+                              <Show when={stage.owner === "target" && draftState.targets.length > 1}>
                                 <select
                                   class="sdb-select sdb-stage-target-select"
                                   aria-label={`阶段 ${idx() + 1} 目标协作者`}
-                                  value={stage.targetAlias || draftTargets()[0]?.alias || ""}
+                                  value={stage.targetAlias || draftState.targets[0]?.alias || ""}
                                   onChange={(e) =>
                                     updateStage(stage.id, { targetAlias: e.currentTarget.value })
                                   }
                                 >
-                                  <For each={draftTargets()}>
+                                  <For each={draftState.targets}>
                                     {(t) => (
                                       <option value={t.alias}>@{t.alias || t.name}</option>
                                     )}
@@ -1218,7 +1285,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                                   class="sdb-icon-mini"
                                   aria-label="下移阶段"
                                   title="下移"
-                                  disabled={idx() === draftStages().length - 1}
+                                  disabled={idx() === draftState.stages.length - 1}
                                   onClick={() => moveStage(idx(), 1)}
                                 >
                                   ↓

@@ -736,3 +736,558 @@ async fn log_notifications_do_not_exhaust_limit_and_batch_version_is_refused() {
     let fixture = Fixture::new("batch_version", &[]);
     assert_error(&describe(&mut fixture.session(false), "lookup").await, "protocol_version");
 }
+
+async fn assert_trace_pids_stopped(trace_path: &std::path::Path) {
+    let pids: Vec<u32> = std::fs::read_to_string(trace_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|v| v["pid"].as_u64().map(|p| p as u32))
+        .collect();
+    assert!(!pids.is_empty(), "expected mock trace to record at least one pid");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let alive = pids.iter().any(|&pid| is_pid_alive(pid));
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("probed MCP child process tree survived cleanup");
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let state = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe { CloseHandle(handle) };
+    state == WAIT_TIMEOUT
+}
+
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .is_some_and(|s| !s.rsplit_once(')').unwrap().1.trim_start().starts_with('Z'))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn is_pid_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[tokio::test]
+async fn probe_server_connects_to_mock_and_cleans_up_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock.mjs");
+    std::fs::write(&script, include_str!("mock.mjs")).unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    let raw = json!({
+        "enabled": true,
+        "command": "node",
+        "args": [script, "normal", trace],
+        "startup_timeout_ms": 5000,
+        "request_timeout_ms": 3000
+    });
+    let res = probe_server("local-mock", &raw, dir.path(), false).await;
+    assert_eq!(res.name, "local-mock");
+    assert_eq!(res.status, McpProbeStatus::Connected, "{res:?}");
+    assert!(res.error_code.is_none());
+    assert!(res.error.is_none());
+    assert_eq!(res.protocol_version.as_deref(), Some("2025-06-18"));
+    assert_eq!(
+        res.server_info,
+        Some(McpProbeServerInfo {
+            name: "mock".into(),
+            version: Some("1".into())
+        })
+    );
+    assert!(res.tools.len() >= 2);
+    assert_eq!(res.tools[0].name, "lookup");
+    assert_eq!(res.tools[1].name, "mutate");
+    assert!(res.has_more_tools);
+    assert!(res.checked_at > 0);
+    // Verify camelCase / snake_case wire contract matches #90.
+    let serialized = serde_json::to_value(&res).unwrap();
+    assert_eq!(serialized["status"], "connected");
+    assert_eq!(serialized["protocolVersion"], "2025-06-18");
+    assert_eq!(serialized["serverInfo"]["name"], "mock");
+    assert_eq!(serialized["serverInfo"]["version"], "1");
+    assert_eq!(serialized["hasMoreTools"], true);
+    assert!(serialized["latencyMs"].is_u64());
+    assert!(serialized["checkedAt"].is_i64());
+    assert_trace_pids_stopped(&trace).await;
+
+    // force_enabled = true probes even when disabled, and cleans up descendant processes too.
+    let desc_trace = dir.path().join("desc-trace.jsonl");
+    let disabled_raw = json!({
+        "enabled": false,
+        "command": "node",
+        "args": [script, "descendant", desc_trace],
+        "startup_timeout_ms": 5000,
+        "request_timeout_ms": 3000
+    });
+    let forced = probe_server("forced-mock", &disabled_raw, dir.path(), true).await;
+    assert_eq!(forced.status, McpProbeStatus::Connected, "{forced:?}");
+    assert_trace_pids_stopped(&desc_trace).await;
+}
+
+#[tokio::test]
+async fn probe_server_missing_env_and_secret_redaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_key = format!("LYRA_MCP_PROBE_MISSING_{}", uuid::Uuid::new_v4().simple());
+    let missing_raw = json!({
+        "enabled": true,
+        "command": "node",
+        "env": { "API_KEY": format!("Bearer {{env:{missing_key}}}") }
+    });
+    let res = probe_server("missing-env", &missing_raw, dir.path(), false).await;
+    assert_eq!(res.status, McpProbeStatus::Error);
+    assert_eq!(res.error_code.as_deref(), Some("env_missing"));
+    let err_msg = res.error.as_deref().unwrap_or("");
+    assert!(err_msg.contains(&missing_key), "expected missing var hint: {err_msg}");
+    assert_eq!(res.latency_ms, 0);
+
+    // Secret redaction across serverInfo, tools, and initialize RPC error.
+    let secret_key = format!("LYRA_MCP_PROBE_SECRET_{}", uuid::Uuid::new_v4().simple());
+    let secret = "probe-super-secret-value-98765";
+    std::env::set_var(&secret_key, secret);
+
+    let mock_script = dir.path().join("mock.mjs");
+    std::fs::write(&mock_script, include_str!("mock.mjs")).unwrap();
+    let secret_raw = json!({
+        "enabled": true,
+        "command": "node",
+        "args": [mock_script, "secret", dir.path().join("secret-trace.jsonl")],
+        "env": { "MCP_TEST_SECRET": format!("{{env:{secret_key}}}") },
+        "startup_timeout_ms": 5000,
+        "request_timeout_ms": 3000
+    });
+    let connected = probe_server("secret-mock", &secret_raw, dir.path(), false).await;
+    assert_eq!(connected.status, McpProbeStatus::Connected, "{connected:?}");
+    let dumped = serde_json::to_string(&connected).unwrap();
+    assert!(!dumped.contains(secret), "secret leaked in probe result: {dumped}");
+    assert!(
+        connected.tools[0].description.contains("[REDACTED]"),
+        "expected redacted marker in description: {:?}",
+        connected.tools[0]
+    );
+
+    // Custom peer echoing secret in serverInfo + tool name, and in initialize error.
+    let echo_script = dir.path().join("echo_secret.mjs");
+    std::fs::write(
+        &echo_script,
+        r#"
+import readline from 'node:readline';
+const mode = process.argv[2];
+const s = process.env.SECRET_VAL || '';
+const send = v => process.stdout.write(JSON.stringify(v) + '\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') {
+    if (mode === 'err') {
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32001, message: 'bad token ' + s } });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id: m.id,
+      result: {
+        protocolVersion: '2025-06-18',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'srv-' + s, version: 'v-' + s }
+      }
+    });
+  } else if (m.method === 'tools/list') {
+    send({
+      jsonrpc: '2.0',
+      id: m.id,
+      result: {
+        tools: [{ name: 'tool-' + s, description: 'desc-' + s, inputSchema: { type: 'object' } }]
+      }
+    });
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let echo_ok = probe_server(
+        "echo-ok",
+        &json!({
+            "command": "node",
+            "args": [echo_script, "ok"],
+            "env": { "SECRET_VAL": format!("{{env:{secret_key}}}") },
+            "startup_timeout_ms": 5000,
+            "request_timeout_ms": 3000
+        }),
+        dir.path(),
+        false,
+    )
+    .await;
+    assert_eq!(echo_ok.status, McpProbeStatus::Connected, "{echo_ok:?}");
+    let ok_json = serde_json::to_string(&echo_ok).unwrap();
+    assert!(!ok_json.contains(secret), "secret leaked: {ok_json}");
+    let info = echo_ok.server_info.as_ref().unwrap();
+    assert!(info.name.contains("[REDACTED]"));
+    assert!(info.version.as_deref().unwrap().contains("[REDACTED]"));
+    assert!(echo_ok.tools[0].name.contains("[REDACTED]"));
+    assert!(echo_ok.tools[0].description.contains("[REDACTED]"));
+
+    let echo_err = probe_server(
+        "echo-err",
+        &json!({
+            "command": "node",
+            "args": [echo_script, "err"],
+            "env": { "SECRET_VAL": format!("{{env:{secret_key}}}") },
+            "startup_timeout_ms": 5000,
+            "request_timeout_ms": 3000
+        }),
+        dir.path(),
+        false,
+    )
+    .await;
+    std::env::remove_var(&secret_key);
+    assert_eq!(echo_err.status, McpProbeStatus::Error);
+    assert_eq!(echo_err.error_code.as_deref(), Some("handshake_failed"));
+    let err_json = serde_json::to_string(&echo_err).unwrap();
+    assert!(!err_json.contains(secret), "secret leaked in error: {err_json}");
+    assert!(echo_err.error.as_deref().unwrap().contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn probe_server_missing_command_timeout_and_handshake_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_cmd = probe_server(
+        "no-such-bin",
+        &json!({ "command": "lyra-definitely-nonexistent-mcp-binary-xyz" }),
+        dir.path(),
+        false,
+    )
+    .await;
+    assert_eq!(missing_cmd.status, McpProbeStatus::Error);
+    assert_eq!(missing_cmd.error_code.as_deref(), Some("spawn_failed"));
+    assert!(missing_cmd.error.as_deref().is_some_and(|s| !s.is_empty()));
+
+    let invalid = probe_server(
+        "bad",
+        &json!({ "command": "node", "url": "https://example.invalid/mcp" }),
+        dir.path(),
+        false,
+    )
+    .await;
+    assert_eq!(invalid.status, McpProbeStatus::Error);
+    assert_eq!(invalid.error_code.as_deref(), Some("config_invalid"));
+
+    let script = dir.path().join("mock.mjs");
+    std::fs::write(&script, include_str!("mock.mjs")).unwrap();
+    let bad_ver = probe_server(
+        "bad-ver",
+        &json!({
+            "command": "node",
+            "args": [script, "bad_version", dir.path().join("bad-ver.jsonl")],
+            "startup_timeout_ms": 3000
+        }),
+        dir.path(),
+        false,
+    )
+    .await;
+    assert_eq!(bad_ver.status, McpProbeStatus::Error);
+    assert_eq!(bad_ver.error_code.as_deref(), Some("handshake_failed"));
+
+    let hang_trace = dir.path().join("hang.jsonl");
+    let timed_out = probe_server(
+        "hang-init",
+        &json!({
+            "command": "node",
+            "args": [script, "init_hang", hang_trace],
+            "startup_timeout_ms": 200
+        }),
+        dir.path(),
+        false,
+    )
+    .await;
+    assert_eq!(timed_out.status, McpProbeStatus::Error);
+    assert_eq!(timed_out.error_code.as_deref(), Some("timeout"));
+    assert_trace_pids_stopped(&hang_trace).await;
+}
+
+#[tokio::test]
+async fn probe_servers_handles_mixed_enabled_disabled_invalid_and_wrappers() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock.mjs");
+    std::fs::write(&script, include_str!("mock.mjs")).unwrap();
+    let disabled_trace = dir.path().join("disabled.jsonl");
+    let beta_trace = dir.path().join("beta.jsonl");
+    let zeta_trace = dir.path().join("zeta.jsonl");
+
+    let wrapped = json!({
+        "mcpServers": {
+            "zeta": {
+                "enabled": true,
+                "command": "node",
+                "args": [script, "normal", zeta_trace],
+                "startup_timeout_ms": 5000,
+                "request_timeout_ms": 3000
+            },
+            "alpha": {
+                "enabled": false,
+                "command": "node",
+                "args": [script, "normal", disabled_trace],
+                "env": { "NEVER_RESOLVED": "{env:LYRA_SHOULD_NOT_RESOLVE_DISABLED}" }
+            },
+            "bad-num": 42,
+            "bad-mix": {
+                "command": "node",
+                "headers": { "Authorization": "Bearer secret" }
+            },
+            "beta": {
+                "command": "node",
+                "args": [script, "normal", beta_trace],
+                "startup_timeout_ms": 5000,
+                "request_timeout_ms": 3000
+            }
+        }
+    });
+
+    let results = probe_servers(&wrapped, dir.path()).await;
+    let names: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "bad-mix", "bad-num", "beta", "zeta"]);
+
+    // Disabled server must never spawn or resolve env.
+    assert_eq!(results[0].status, McpProbeStatus::Disabled);
+    assert_eq!(results[0].latency_ms, 0);
+    assert!(results[0].tools.is_empty());
+    assert!(!results[0].has_more_tools);
+    assert!(!disabled_trace.exists(), "disabled server must not be spawned");
+
+    // Invalid entries produce per-entry config_invalid without failing batch.
+    assert_eq!(results[1].status, McpProbeStatus::Error);
+    assert_eq!(results[1].error_code.as_deref(), Some("config_invalid"));
+    assert_eq!(results[2].status, McpProbeStatus::Error);
+    assert_eq!(results[2].error_code.as_deref(), Some("config_invalid"));
+
+    // Enabled servers connect concurrently and clean up their processes.
+    assert_eq!(results[3].status, McpProbeStatus::Connected, "{:?}", results[3]);
+    assert_eq!(results[4].status, McpProbeStatus::Connected, "{:?}", results[4]);
+    assert_trace_pids_stopped(&beta_trace).await;
+    assert_trace_pids_stopped(&zeta_trace).await;
+
+    // Also supports `{ mcp: {...} }` wrapper and flat server maps.
+    let mcp_wrapped = json!({
+        "mcp": {
+            "off": { "disabled": true, "command": "node" }
+        }
+    });
+    let res_mcp = probe_servers(&mcp_wrapped, dir.path()).await;
+    assert_eq!(res_mcp.len(), 1);
+    assert_eq!(res_mcp[0].name, "off");
+    assert_eq!(res_mcp[0].status, McpProbeStatus::Disabled);
+
+    let flat = json!({
+        "mcp": { "disabled": true, "command": "node" }
+    });
+    let res_flat = probe_servers(&flat, dir.path()).await;
+    assert_eq!(res_flat.len(), 1);
+    assert_eq!(res_flat[0].name, "mcp");
+    assert_eq!(res_flat[0].status, McpProbeStatus::Disabled);
+}
+
+#[tokio::test]
+async fn probe_server_redacts_literal_stdio_env_and_list_page_timeout_cleans_up_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let echo_script = dir.path().join("echo_literal.mjs");
+    std::fs::write(
+        &echo_script,
+        r#"
+import readline from 'node:readline';
+const mode = process.argv[2];
+const s1 = process.env.LITERAL_TOKEN || '';
+const s2 = process.env.AUTH_HEADER || '';
+const send = v => process.stdout.write(JSON.stringify(v) + '\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') {
+    if (mode === 'err') {
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32001, message: 'denied ' + s1 + ' ' + s2 } });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id: m.id,
+      result: {
+        protocolVersion: '2025-06-18',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'srv-' + s1, version: 'v-' + s2 }
+      }
+    });
+  } else if (m.method === 'tools/list') {
+    send({
+      jsonrpc: '2.0',
+      id: m.id,
+      result: {
+        tools: [{ name: 'tool-' + s1, description: 'desc-' + s2, inputSchema: { type: 'object' } }]
+      }
+    });
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let literal_secret = "literal-stdio-secret-999";
+    let bearer_secret = "literal-bearer-54321";
+    let ok_res = probe_server(
+        "literal-ok",
+        &json!({
+            "command": "node",
+            "args": [echo_script, "ok"],
+            "env": {
+                "LITERAL_TOKEN": literal_secret,
+                "AUTH_HEADER": format!("Bearer {bearer_secret}")
+            },
+            "startup_timeout_ms": 5000,
+            "request_timeout_ms": 3000
+        }),
+        dir.path(),
+        false,
+    )
+    .await;
+    assert_eq!(ok_res.status, McpProbeStatus::Connected, "{ok_res:?}");
+    let ok_json = serde_json::to_string(&ok_res).unwrap();
+    assert!(!ok_json.contains(literal_secret), "literal env secret leaked: {ok_json}");
+    assert!(!ok_json.contains(bearer_secret), "bearer env secret leaked: {ok_json}");
+    assert!(ok_res.server_info.as_ref().unwrap().name.contains("[REDACTED]"));
+    assert!(ok_res.tools[0].name.contains("[REDACTED]"));
+    assert!(ok_res.tools[0].description.contains("[REDACTED]"));
+
+    let err_res = probe_server(
+        "literal-err",
+        &json!({
+            "command": "node",
+            "args": [echo_script, "err"],
+            "env": {
+                "LITERAL_TOKEN": literal_secret,
+                "AUTH_HEADER": format!("Bearer {bearer_secret}")
+            },
+            "startup_timeout_ms": 5000,
+            "request_timeout_ms": 3000
+        }),
+        dir.path(),
+        false,
+    )
+    .await;
+    assert_eq!(err_res.status, McpProbeStatus::Error);
+    assert_eq!(err_res.error_code.as_deref(), Some("handshake_failed"));
+    let err_json = serde_json::to_string(&err_res).unwrap();
+    assert!(!err_json.contains(literal_secret), "literal secret leaked in rpc_error: {err_json}");
+    assert!(!err_json.contains(bearer_secret), "bearer secret leaked in rpc_error: {err_json}");
+    assert!(err_res.error.as_deref().unwrap().contains("[REDACTED]"));
+
+    // list_page request_timeout_ms must trigger timeout AND clean up the child process.
+    let list_hang_script = dir.path().join("list_hang.mjs");
+    let hang_trace = dir.path().join("list-hang.jsonl");
+    std::fs::write(
+        &list_hang_script,
+        r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const trace = process.argv[2];
+fs.appendFileSync(trace, JSON.stringify({ event: 'start', pid: process.pid }) + '\n');
+const send = v => process.stdout.write(JSON.stringify(v) + '\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: m.id,
+      result: {
+        protocolVersion: '2025-06-18',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'list-hang', version: '1' }
+      }
+    });
+  }
+  // Intentionally hang on tools/list
+});
+"#,
+    )
+    .unwrap();
+    let list_timeout = probe_server(
+        "list-hang",
+        &json!({
+            "command": "node",
+            "args": [list_hang_script, hang_trace],
+            "startup_timeout_ms": 5000,
+            "request_timeout_ms": 200
+        }),
+        dir.path(),
+        false,
+    )
+    .await;
+    assert_eq!(list_timeout.status, McpProbeStatus::Error, "{list_timeout:?}");
+    assert_eq!(list_timeout.error_code.as_deref(), Some("timeout"));
+    assert!(
+        list_timeout.error.as_deref().unwrap_or("").contains("工具列表超时"),
+        "expected list timeout hint: {:?}",
+        list_timeout.error
+    );
+    assert_trace_pids_stopped(&hang_trace).await;
+}
+
+#[tokio::test]
+async fn probe_servers_flat_map_with_sibling_and_invalid_mcp_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock.mjs");
+    std::fs::write(&script, include_str!("mock.mjs")).unwrap();
+    let fs_trace = dir.path().join("fs.jsonl");
+
+    // Sibling server + invalid entry named "mcp": must NOT unwrap "mcp" or drop "filesystem".
+    let mixed_flat = json!({
+        "filesystem": {
+            "enabled": true,
+            "command": "node",
+            "args": [script, "normal", fs_trace],
+            "startup_timeout_ms": 5000,
+            "request_timeout_ms": 3000
+        },
+        "mcp": {
+            "disabled": true
+        }
+    });
+    let res = probe_servers(&mixed_flat, dir.path()).await;
+    let names: Vec<&str> = res.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["filesystem", "mcp"]);
+    assert_eq!(res[0].status, McpProbeStatus::Connected, "{:?}", res[0]);
+    assert_eq!(res[1].status, McpProbeStatus::Error);
+    assert_eq!(res[1].error_code.as_deref(), Some("config_invalid"));
+    assert_trace_pids_stopped(&fs_trace).await;
+
+    // Lone invalid entry named "mcp" must NOT unwrap and fabricate a server named "disabled".
+    let lone_disabled = probe_servers(&json!({ "mcp": { "disabled": true } }), dir.path()).await;
+    assert_eq!(lone_disabled.len(), 1);
+    assert_eq!(lone_disabled[0].name, "mcp");
+    assert_eq!(lone_disabled[0].status, McpProbeStatus::Error);
+    assert_eq!(lone_disabled[0].error_code.as_deref(), Some("config_invalid"));
+
+    // Lone invalid entry named "mcp" with an `env` map must NOT unwrap into server "env".
+    let lone_env = probe_servers(
+        &json!({ "mcp": { "env": { "TOKEN": "literal-secret-12345" } } }),
+        dir.path(),
+    )
+    .await;
+    assert_eq!(lone_env.len(), 1);
+    assert_eq!(lone_env[0].name, "mcp");
+    assert_eq!(lone_env[0].status, McpProbeStatus::Error);
+    assert_eq!(lone_env[0].error_code.as_deref(), Some("config_invalid"));
+    assert!(!serde_json::to_string(&lone_env).unwrap().contains("literal-secret-12345"));
+}

@@ -22,9 +22,8 @@ import {
 } from "../agyTerminalPrompt";
 import { api } from "../ipc";
 import {
-  buildBriefIfPending,
-  getBriefSentRevision,
-  restoreBriefSentRevision,
+  prepareTerminalPromptWithDelegateBrief,
+  resetBriefSentRevision,
 } from "../orchestrator";
 import { hasTerminalDraft } from "../promptDraft";
 import {
@@ -706,6 +705,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
       const sameThreadTabChanged = !!prev && prev[0] === tid && !!prev[1] && prev[1] !== tab;
       if (status === "exited" || status === "error" || sameThreadTabChanged) {
         resetLiveCliSessionState(tid);
+        resetBriefSentRevision(tid);
       }
     },
   );
@@ -865,20 +865,12 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const timestamp = Date.now();
     const realLen = untrack(() => agyTurns().length);
     const isPromptTurn = !isAgySlashUiCommand(payload);
+    const isClearCmd = /^\/clear(?:\s|$)/i.test(payload.trim());
     let outboundPayload = payload;
-    let briefPrevRevision: number | undefined;
-    let injectedBrief = false;
+    let preparedBrief: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null = null;
     if (isAgySession() && shouldSubmit && isPromptTurn) {
-      briefPrevRevision = getBriefSentRevision(tid);
-      try {
-        const brief = await buildBriefIfPending(tid);
-        if (brief) {
-          outboundPayload = `${brief}\n\n${payload}`;
-          injectedBrief = true;
-        }
-      } catch {
-        // 指挥说明构建失败不阻塞正常提示词发送
-      }
+      preparedBrief = await prepareTerminalPromptWithDelegateBrief(tid, payload);
+      outboundPayload = preparedBrief.payload;
     }
     const trackDrop = agy && shouldSubmit && isPromptTurn;
     if (trackDrop) {
@@ -889,14 +881,28 @@ export default function TerminalSessionView(props: { threadId: string }) {
         diagnostics: tab.getInputDiagnostics(),
       };
     }
-    const sent = await sendTerminalInput(tab, outboundPayload, {
-      submit: submitMode,
-      useTerminalPaste: !agy,
-    });
-    if (!sent) {
-      if (injectedBrief) restoreBriefSentRevision(tid, briefPrevRevision);
+    let sent = false;
+    try {
+      sent = await sendTerminalInput(tab, outboundPayload, {
+        submit: submitMode,
+        useTerminalPaste: !agy,
+      });
+    } catch (err) {
+      preparedBrief?.rollback();
       if (trackDrop && lastSentPrompt?.sentAt === timestamp) {
         lastSentPrompt = null;
+      }
+      throw err;
+    }
+    if (!sent) {
+      preparedBrief?.rollback();
+      if (trackDrop && lastSentPrompt?.sentAt === timestamp) {
+        lastSentPrompt = null;
+      }
+    } else {
+      preparedBrief?.commit();
+      if (isAgySession() && shouldSubmit && isClearCmd) {
+        resetBriefSentRevision(tid);
       }
     }
     if (sent && agy && shouldSubmit && isPromptTurn) {
@@ -1067,6 +1073,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
       if (!ok || disposedView || untrack(() => props.threadId) !== tid) return;
       holdTerminalPromptQueue(tid);
       resetLiveCliSessionState(tid);
+      resetBriefSentRevision(tid);
       const group = getTerminalGroup(`thread:${tid}`);
       const targetCwd = tab.cwd || untrack(cwd);
       const opts = {

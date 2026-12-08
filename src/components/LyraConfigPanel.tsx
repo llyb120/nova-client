@@ -1,25 +1,34 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { createMemo, createSignal, flush, For, onCleanup, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, flush, For, onCleanup, onSettled, Show } from "solid-js";
 import { createStore, reconcile, snapshot } from "solid-js";
-import { api } from "../ipc";
+import { api, type McpServerProbeResult } from "../ipc";
 import {
   APIS,
   configFromDraft,
   contextPreview,
+  createHttpMcpStarterDraft,
+  createStdioMcpStarterDraft,
   draftFromConfig,
   hasVariants,
+  importMcpServersFromJson,
   isLocalPreset,
-  modelDraft,
+  mcpDraftFromForm,
+  mcpFormFromDraft,
   mcpServerDrafts,
   mcpServersFromDrafts,
+  mcpServerSummary,
+  modelDraft,
   parseContextTokens,
   parseMcpServer,
   providerDraft,
   serializeProvider,
   validate,
+  validateMcpServerDraft,
   type Kv,
   type LyraDraft,
   type McpServerDraft,
+  type McpServerFormState,
+  type McpTransportKind,
   type ModelDraft,
   type Preset,
   type ProviderDraft,
@@ -166,6 +175,715 @@ function KvEditor(props: {
   );
 }
 
+type McpRowEntry = McpServerDraft & { _uid: number };
+
+type McpCardProbeState =
+  | { kind: "idle" }
+  | { kind: "connecting" }
+  | { kind: "stale"; previous?: McpServerProbeResult }
+  | { kind: "result"; result: McpServerProbeResult };
+
+const MCP_ERROR_CODE_LABELS: Record<string, string> = {
+  config_invalid: "配置无效",
+  env_missing: "缺少环境变量",
+  spawn_failed: "启动失败",
+  timeout: "连接超时",
+  handshake_failed: "握手失败",
+  http_error: "HTTP 错误",
+  protocol_error: "协议不兼容",
+  internal_error: "检测异常",
+};
+
+function effectiveMcpName(row: McpServerDraft): string {
+  if (row.name.trim()) return row.name;
+  try {
+    return parseMcpServer(row.json).name ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function emptyMcpForm(name = ""): McpServerFormState {
+  return {
+    name,
+    enabled: true,
+    transport: "stdio",
+    command: "",
+    args: [],
+    cwd: "",
+    env: [],
+    url: "",
+    headers: [],
+    startupTimeoutMs: "",
+    requestTimeoutMs: "",
+    readOnlyTools: [],
+    extraFields: {},
+  };
+}
+
+function McpServerCard(props: {
+  row: () => McpRowEntry;
+  index: () => number;
+  allRows: () => McpServerDraft[];
+  probe: () => McpCardProbeState;
+  initiallyOpen: boolean;
+  onUpdateDraft: (next: McpServerDraft, options?: { preserveProbe?: boolean; resetDisabled?: boolean }) => void;
+  onTest: () => void;
+  onRemove: () => void;
+}) {
+  const initialRow = props.row();
+  const initialForm = mcpFormFromDraft(initialRow);
+  const [mode, setMode] = createSignal<"form" | "json">(initialForm ? "form" : "json");
+  const [modeHint, setModeHint] = createSignal("");
+  const [readOnlyInput, setReadOnlyInput] = createSignal("");
+  const [form, setForm] = createStore<McpServerFormState>(initialForm ?? emptyMcpForm(initialRow.name));
+  let lastSyncedJson = initialRow.json;
+  let lastSyncedName = initialRow.name;
+
+  createEffect(
+    () => [props.row().name, props.row().json] as const,
+    ([nextName, nextJson]) => {
+      if (nextJson === lastSyncedJson && nextName === lastSyncedName) return;
+      lastSyncedJson = nextJson;
+      lastSyncedName = nextName;
+      const nextForm = mcpFormFromDraft({ name: nextName, json: nextJson });
+      if (nextForm) {
+        setForm(reconcile(nextForm));
+        setModeHint("");
+      }
+    },
+  );
+
+  const parsed = createMemo(() => {
+    try {
+      return parseMcpServer(props.row().json);
+    } catch {
+      return null;
+    }
+  });
+  const summary = createMemo(() => mcpServerSummary(props.row()));
+  const displayName = () => props.row().name.trim() || parsed()?.name || "未命名服务器";
+  const enabled = () => summary().enabled;
+  const cardError = createMemo(() => validateMcpServerDraft(props.row(), props.allRows(), props.index()));
+
+  const readOnlySet = createMemo(() => {
+    const server = parsed()?.server;
+    const list = Array.isArray(server?.readOnlyTools)
+      ? server.readOnlyTools.filter((tool: unknown): tool is string => typeof tool === "string")
+      : [];
+    return new Set(list);
+  });
+
+  const connectedResult = createMemo(() => {
+    const state = props.probe();
+    return state.kind === "result" && state.result.status === "connected" ? state.result : null;
+  });
+
+  const errorResult = createMemo(() => {
+    const state = props.probe();
+    return state.kind === "result" && state.result.status === "error" ? state.result : null;
+  });
+
+  const statusView = createMemo((): {
+    tone: "connected" | "connecting" | "error" | "stale" | "disabled" | "idle";
+    label: string;
+    title: string;
+  } => {
+    const state = props.probe();
+    if (state.kind === "connecting") {
+      return { tone: "connecting", label: "连接中...", title: "正在握手并获取工具列表" };
+    }
+    if (state.kind === "result") {
+      const res = state.result;
+      if (res.status === "connected") {
+        const ms = Math.max(0, Math.round(res.latencyMs));
+        const info = res.serverInfo?.name
+          ? `${res.serverInfo.name}${res.serverInfo.version ? ` v${res.serverInfo.version}` : ""}`
+          : "MCP 服务器";
+        return {
+          tone: "connected",
+          label: `已连接 · ${ms}ms`,
+          title: `${info} · ${res.tools.length}${res.hasMoreTools ? "+" : ""} 个工具`,
+        };
+      }
+      if (res.status === "error") {
+        return { tone: "error", label: "连接失败", title: res.error || "连接失败" };
+      }
+      return { tone: "disabled", label: "已停用", title: "该服务器已停用，点击「测试连接」可单独验证" };
+    }
+    if (state.kind === "stale") {
+      if (!enabled()) {
+        return { tone: "disabled", label: "已停用", title: "该服务器已停用，点击「测试连接」可单独验证" };
+      }
+      return { tone: "stale", label: "配置已修改 · 点击测试", title: "配置已修改，点击「测试连接」验证最新设置" };
+    }
+    if (!enabled()) {
+      return { tone: "disabled", label: "已停用", title: "该服务器已停用，点击「测试连接」可单独验证" };
+    }
+    return { tone: "idle", label: "未检测", title: "尚未检测连接状态" };
+  });
+
+  const editForm = (fn: (f: McpServerFormState) => void, options?: { preserveProbe?: boolean }) => {
+    setForm(fn);
+    const next = mcpDraftFromForm(snapshot(form));
+    lastSyncedJson = next.json;
+    lastSyncedName = next.name;
+    props.onUpdateDraft(next, options);
+  };
+
+  const switchMode = (nextMode: "form" | "json") => {
+    if (nextMode === mode()) return;
+    if (nextMode === "form") {
+      const parsedForm = mcpFormFromDraft(props.row());
+      if (!parsedForm) {
+        setModeHint("当前 JSON 无法解析为单个服务器对象，请先修正语法或结构后再切换到表单模式。");
+        return;
+      }
+      setForm(reconcile(parsedForm));
+      lastSyncedJson = props.row().json;
+      lastSyncedName = props.row().name;
+      setModeHint("");
+      setMode("form");
+    } else {
+      setModeHint("");
+      setMode("json");
+    }
+  };
+
+  const switchTransport = (nextTransport: McpTransportKind) => {
+    if (form.transport === nextTransport) return;
+    editForm((f) => {
+      f.transport = nextTransport;
+    });
+  };
+
+  const toggleEnabled = () => {
+    let value: { root: Record<string, any>; server: Record<string, any>; name?: string };
+    try {
+      value = parseMcpServer(props.row().json);
+    } catch {
+      return;
+    }
+    const nextEnabled = !enabled();
+    value.server.enabled = nextEnabled;
+    if (Object.hasOwn(value.server, "disabled")) value.server.disabled = !nextEnabled;
+    props.onUpdateDraft(
+      { name: props.row().name, json: JSON.stringify(value.root, null, 2) },
+      { resetDisabled: !nextEnabled },
+    );
+  };
+
+  const toggleReadOnlyTool = (toolName: string) => {
+    const trimmed = toolName.trim();
+    if (!trimmed) return;
+    if (mode() === "form") {
+      editForm(
+        (f) => {
+          const idx = f.readOnlyTools.indexOf(trimmed);
+          if (idx >= 0) f.readOnlyTools.splice(idx, 1);
+          else f.readOnlyTools.push(trimmed);
+        },
+        { preserveProbe: true },
+      );
+      return;
+    }
+    try {
+      const value = parseMcpServer(props.row().json);
+      const list: string[] = Array.isArray(value.server.readOnlyTools)
+        ? value.server.readOnlyTools.filter((tool: unknown): tool is string => typeof tool === "string")
+        : [];
+      const idx = list.indexOf(trimmed);
+      if (idx >= 0) list.splice(idx, 1);
+      else list.push(trimmed);
+      if (list.length > 0) value.server.readOnlyTools = list;
+      else delete value.server.readOnlyTools;
+      props.onUpdateDraft(
+        { name: props.row().name, json: JSON.stringify(value.root, null, 2) },
+        { preserveProbe: true },
+      );
+    } catch {
+      // JSON 模式语法尚未合法时不强制修改。
+    }
+  };
+
+  const addReadOnlyTool = () => {
+    const tool = readOnlyInput().trim();
+    if (!tool) return;
+    if (!form.readOnlyTools.includes(tool)) {
+      editForm((f) => {
+        f.readOnlyTools.push(tool);
+      }, { preserveProbe: true });
+    }
+    setReadOnlyInput("");
+  };
+
+  const extraKeys = () => Object.keys(form.extraFields);
+
+  return (
+    <details class="lyra-provider lyra-mcp-server" open={props.initiallyOpen}>
+      <summary class="lyra-mcp-summary">
+        <div class="lyra-mcp-head-main">
+          <div class="lyra-mcp-head-top">
+            <span class={`lyra-mcp-status ${statusView().tone}`} title={statusView().title}>
+              <span class="lyra-mcp-dot" aria-hidden="true" />
+              <span>{statusView().label}</span>
+            </span>
+            <strong class="lyra-mcp-name">{displayName()}</strong>
+            <span class={`lyra-mcp-transport ${summary().transport}`}>
+              {summary().transport === "http" ? "HTTP" : summary().transport === "stdio" ? "stdio" : "JSON"}
+            </span>
+            <Show when={connectedResult()}>
+              {(res) => (
+                <span class="lyra-count lyra-mcp-tool-count">
+                  {res().tools.length}{res().hasMoreTools ? "+" : ""} 个工具
+                </span>
+              )}
+            </Show>
+          </div>
+          <Show when={summary().endpoint}>
+            <span class="lyra-mcp-endpoint" title={summary().endpoint}>{summary().endpoint}</span>
+          </Show>
+        </div>
+        <div class="lyra-mcp-actions">
+          <button
+            type="button"
+            class="btn secondary lyra-mcp-action-btn"
+            disabled={props.probe().kind === "connecting"}
+            aria-label={`测试连接 MCP 服务器 ${displayName()}`}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              props.onTest();
+            }}
+          >
+            {props.probe().kind === "connecting" ? "测试中…" : "测试连接"}
+          </button>
+          <button
+            type="button"
+            class="btn secondary lyra-mcp-action-btn"
+            disabled={!parsed()}
+            aria-pressed={enabled() ? "true" : "false"}
+            aria-label={`${enabled() ? "停用" : "启用"} MCP 服务器 ${displayName()}`}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              toggleEnabled();
+            }}
+          >
+            {enabled() ? "已启用" : "已停用"}
+          </button>
+          <button
+            type="button"
+            class="link-btn lyra-del"
+            aria-label={`删除 MCP 服务器 ${displayName()}`}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              props.onRemove();
+            }}
+          >
+            删除
+          </button>
+        </div>
+      </summary>
+      <div class="lyra-provider-body lyra-mcp-body">
+        <Show when={props.probe().kind === "connecting"}>
+          <div class="lyra-mcp-probe-panel connecting" role="status">
+            <span class="lyra-mcp-dot" aria-hidden="true" />
+            <span>正在连接并获取可用工具列表…</span>
+          </div>
+        </Show>
+
+        <Show when={props.probe().kind === "stale" && enabled()}>
+          <div class="lyra-mcp-probe-panel stale" role="status">
+            <span>配置已修改 · 点击测试以验证最新设置。</span>
+            <button type="button" class="btn secondary lyra-mcp-inline-btn" onClick={() => props.onTest()}>
+              立即测试
+            </button>
+          </div>
+        </Show>
+
+        <Show when={connectedResult()}>
+          {(res) => (
+            <div class="lyra-mcp-probe-panel connected">
+              <div class="lyra-mcp-probe-meta">
+                <span class="lyra-mcp-probe-title">
+                  {res().serverInfo?.name
+                    ? `${res().serverInfo!.name}${res().serverInfo!.version ? ` v${res().serverInfo!.version}` : ""}`
+                    : "已连接"}
+                </span>
+                <Show when={res().protocolVersion}>
+                  <span class="lyra-mcp-meta-chip">协议 {res().protocolVersion}</span>
+                </Show>
+                <span class="lyra-mcp-meta-chip">延迟 {Math.max(0, Math.round(res().latencyMs))}ms</span>
+                <Show when={!enabled()}>
+                  <span class="lyra-mcp-meta-chip muted">当前已停用（仅测试连通性）</span>
+                </Show>
+              </div>
+              <Show
+                when={res().tools.length > 0}
+                fallback={<span class="field-hint">服务端已连接，但未返回任何可用工具。</span>}
+              >
+                <div class="lyra-mcp-tools-section">
+                  <span class="field-hint">
+                    可用工具（{res().tools.length}{res().hasMoreTools ? "+" : ""} 个）· 点击工具切换只读白名单
+                  </span>
+                  <div class="lyra-mcp-tools">
+                    <For each={res().tools}>
+                      {(tool) => {
+                        const isReadOnly = () => readOnlySet().has(tool.name);
+                        return (
+                          <button
+                            type="button"
+                            class={{ "lyra-mcp-tool-chip": true, readonly: isReadOnly() }}
+                            aria-pressed={isReadOnly() ? "true" : "false"}
+                            title={tool.description ? `${tool.name}：${tool.description}` : tool.name}
+                            onClick={() => toggleReadOnlyTool(tool.name)}
+                          >
+                            <span class="lyra-mcp-tool-name">{tool.name}</span>
+                            <Show when={isReadOnly()}>
+                              <span class="lyra-mcp-tool-ro">只读</span>
+                            </Show>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                  <Show when={res().hasMoreTools}>
+                    <span class="field-hint">仅展示前 {res().tools.length} 个工具，服务端还有更多工具。</span>
+                  </Show>
+                </div>
+              </Show>
+            </div>
+          )}
+        </Show>
+
+        <Show when={errorResult()}>
+          {(res) => (
+            <div class="lyra-mcp-probe-panel error" role="alert">
+              <div class="lyra-mcp-probe-error-head">
+                <div class="lyra-mcp-probe-meta">
+                  <span class="lyra-mcp-probe-title">连接失败</span>
+                  <Show when={res().errorCode}>
+                    <span class="lyra-mcp-meta-chip error">
+                      {MCP_ERROR_CODE_LABELS[res().errorCode!] ?? res().errorCode}
+                    </span>
+                  </Show>
+                  <Show when={res().latencyMs > 0}>
+                    <span class="lyra-mcp-meta-chip">{Math.round(res().latencyMs)}ms</span>
+                  </Show>
+                </div>
+                <button type="button" class="btn secondary lyra-mcp-inline-btn" onClick={() => props.onTest()}>
+                  重试连接
+                </button>
+              </div>
+              <p class="lyra-mcp-probe-error-text">{res().error || "无法连接到 MCP 服务器，请检查配置后重试。"}</p>
+            </div>
+          )}
+        </Show>
+
+        <Show when={cardError()}>
+          <div class="lyra-mcp-inline-error" role="alert">{cardError()}</div>
+        </Show>
+
+        <div class="lyra-mcp-mode-bar">
+          <div class="lyra-mcp-seg" role="group" aria-label={`编辑模式 ${displayName()}`}>
+            <button
+              type="button"
+              class={{ "lyra-mcp-seg-btn": true, active: mode() === "form" }}
+              aria-pressed={mode() === "form" ? "true" : "false"}
+              onClick={() => switchMode("form")}
+            >
+              表单模式
+            </button>
+            <button
+              type="button"
+              class={{ "lyra-mcp-seg-btn": true, active: mode() === "json" }}
+              aria-pressed={mode() === "json" ? "true" : "false"}
+              onClick={() => switchMode("json")}
+            >
+              JSON 模式
+            </button>
+          </div>
+          <Show when={modeHint()}>
+            <span class="field-hint lyra-error">{modeHint()}</span>
+          </Show>
+        </div>
+
+        <Show when={mode() === "form"}>
+          <div class="lyra-mcp-form">
+            <div class="backend-fields">
+              <label class="backend-field">
+                <span class="field-label">服务器名称</span>
+                <input
+                  class="field-input"
+                  aria-label={`服务器名称 ${props.index() + 1}`}
+                  placeholder="如 filesystem、github"
+                  value={form.name}
+                  onInput={(e) => editForm((f) => { f.name = e.currentTarget.value; })}
+                />
+              </label>
+              <div class="backend-field">
+                <span class="field-label">传输方式</span>
+                <div class="lyra-mcp-seg lyra-mcp-transport-seg" role="group" aria-label={`传输方式 ${displayName()}`}>
+                  <button
+                    type="button"
+                    class={{ "lyra-mcp-seg-btn": true, active: form.transport === "stdio" }}
+                    aria-pressed={form.transport === "stdio" ? "true" : "false"}
+                    onClick={() => switchTransport("stdio")}
+                  >
+                    本地命令 (stdio)
+                  </button>
+                  <button
+                    type="button"
+                    class={{ "lyra-mcp-seg-btn": true, active: form.transport === "http" }}
+                    aria-pressed={form.transport === "http" ? "true" : "false"}
+                    onClick={() => switchTransport("http")}
+                  >
+                    远程服务 (HTTP)
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <Show when={form.transport === "stdio"}>
+              <label class="backend-field">
+                <span class="field-label">启动命令 (command)</span>
+                <input
+                  class="field-input lyra-mcp-mono"
+                  aria-label="启动命令 (command)"
+                  placeholder="如 npx、uvx、node 或绝对可执行文件路径"
+                  value={form.command}
+                  onInput={(e) => editForm((f) => { f.command = e.currentTarget.value; })}
+                />
+              </label>
+
+              <div class="field">
+                <span class="field-label">命令参数 (args)</span>
+                <span class="field-hint">每行一个参数，可直接包含空格，无需手动加引号。</span>
+                <div class="lyra-mcp-args-list">
+                  <For keyed={false} each={form.args}>
+                    {(arg, ai) => (
+                      <div class="lyra-mcp-arg-row">
+                        <input
+                          class="field-input lyra-mcp-mono"
+                          aria-label={`命令参数 ${ai + 1}`}
+                          placeholder="如 -y 或含空格的目录路径"
+                          value={arg()}
+                          onInput={(e) => editForm((f) => { f.args[ai] = e.currentTarget.value; })}
+                        />
+                        <button
+                          type="button"
+                          class="btn secondary lyra-mcp-arg-del"
+                          aria-label={`删除参数 ${ai + 1}`}
+                          onClick={() => editForm((f) => { f.args.splice(ai, 1); })}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    )}
+                  </For>
+                </div>
+                <button
+                  type="button"
+                  class="btn secondary"
+                  style={{ "align-self": "flex-start" }}
+                  onClick={() => editForm((f) => { f.args.push(""); })}
+                >
+                  + 添加参数
+                </button>
+              </div>
+
+              <label class="backend-field">
+                <span class="field-label">工作目录 (cwd，可选)</span>
+                <input
+                  class="field-input lyra-mcp-mono"
+                  aria-label="工作目录 (cwd)"
+                  placeholder="绝对路径，留空默认使用会话初始目录"
+                  value={form.cwd}
+                  onInput={(e) => editForm((f) => { f.cwd = e.currentTarget.value; })}
+                />
+              </label>
+
+              <KvEditor
+                title="环境变量 (env)"
+                hint="支持 {env:NAME} 引用宿主环境变量，避免明文写入密钥。"
+                rows={form.env}
+                keyPlaceholder="变量名，如 GITHUB_TOKEN"
+                valuePlaceholder="值，如 {env:GITHUB_TOKEN}"
+                onChange={(fn) => editForm((f) => fn(f.env))}
+              />
+            </Show>
+
+            <Show when={form.transport === "http"}>
+              <label class="backend-field">
+                <span class="field-label">服务地址 (URL)</span>
+                <input
+                  class="field-input lyra-mcp-mono"
+                  type="url"
+                  aria-label="服务地址 (URL)"
+                  placeholder="https://example.com/mcp"
+                  value={form.url}
+                  onInput={(e) => editForm((f) => { f.url = e.currentTarget.value; })}
+                />
+              </label>
+
+              <KvEditor
+                title="请求头 (headers)"
+                hint="支持 {env:NAME} 引用环境变量，如 Bearer {env:MCP_TOKEN}；请勿覆盖 Host / Content-Type 等协议保留头。"
+                rows={form.headers}
+                keyPlaceholder="Header 名，如 Authorization"
+                valuePlaceholder="值，如 Bearer {env:MCP_TOKEN}"
+                onChange={(fn) => editForm((f) => fn(f.headers))}
+              />
+            </Show>
+
+            <details class="lyra-advanced lyra-mcp-advanced">
+              <summary>
+                高级选项
+                <span class="field-hint">
+                  超时与只读白名单 · {form.readOnlyTools.length} 个只读工具
+                </span>
+              </summary>
+              <div class="lyra-detail-body">
+                <div class="backend-fields">
+                  <label class="backend-field">
+                    <span class="field-label">启动超时 (ms)</span>
+                    <input
+                      class="field-input"
+                      inputmode="numeric"
+                      aria-label="启动超时 (ms)"
+                      placeholder="默认 10000（1–600000）"
+                      value={form.startupTimeoutMs}
+                      onInput={(e) => editForm((f) => { f.startupTimeoutMs = e.currentTarget.value; })}
+                    />
+                  </label>
+                  <label class="backend-field">
+                    <span class="field-label">请求超时 (ms)</span>
+                    <input
+                      class="field-input"
+                      inputmode="numeric"
+                      aria-label="请求超时 (ms)"
+                      placeholder="默认 30000（1–600000）"
+                      value={form.requestTimeoutMs}
+                      onInput={(e) => editForm((f) => { f.requestTimeoutMs = e.currentTarget.value; })}
+                    />
+                  </label>
+                </div>
+
+                <div class="field">
+                  <span class="field-label">只读工具白名单 (readOnlyTools)</span>
+                  <span class="field-hint">仅精确匹配的工具名允许只读调用；留空表示所有工具均需授权确认。</span>
+                  <Show when={form.readOnlyTools.length > 0}>
+                    <div class="lyra-mcp-readonly-tags">
+                      <For each={form.readOnlyTools}>
+                        {(tool) => (
+                          <span class="lyra-mcp-readonly-tag">
+                            <span>{tool}</span>
+                            <button
+                              type="button"
+                              class="lyra-mcp-tag-del"
+                              aria-label={`移除只读工具 ${tool}`}
+                              onClick={() => toggleReadOnlyTool(tool)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                  <div class="lyra-mcp-readonly-add">
+                    <input
+                      class="field-input lyra-mcp-mono"
+                      aria-label="添加只读工具名"
+                      placeholder="输入精确工具名，如 read_file"
+                      value={readOnlyInput()}
+                      onInput={(e) => setReadOnlyInput(e.currentTarget.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addReadOnlyTool();
+                        }
+                      }}
+                    />
+                    <button type="button" class="btn secondary" onClick={() => addReadOnlyTool()}>
+                      添加
+                    </button>
+                  </div>
+                  <Show when={connectedResult()?.tools.length}>
+                    <div class="lyra-mcp-quick-pick">
+                      <span class="field-hint">从已发现工具快速勾选：</span>
+                      <div class="lyra-mcp-tools">
+                        <For each={connectedResult()!.tools}>
+                          {(tool) => {
+                            const selected = () => form.readOnlyTools.includes(tool.name);
+                            return (
+                              <button
+                                type="button"
+                                class={{ "lyra-mcp-tool-chip": true, readonly: selected() }}
+                                aria-pressed={selected() ? "true" : "false"}
+                                title={tool.description || tool.name}
+                                onClick={() => toggleReadOnlyTool(tool.name)}
+                              >
+                                <span class="lyra-mcp-tool-name">{tool.name}</span>
+                                <Show when={selected()}>
+                                  <span class="lyra-mcp-tool-ro">只读</span>
+                                </Show>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+
+                <Show when={extraKeys().length > 0}>
+                  <span class="field-hint">
+                    已保留 {extraKeys().length} 个额外字段（{extraKeys().join(", ")}），保存时原样写回；如需修改可切至 JSON 模式。
+                  </span>
+                </Show>
+              </div>
+            </details>
+          </div>
+        </Show>
+
+        <Show when={mode() === "json"}>
+          <div class="lyra-mcp-json-editor">
+            <label class="field">
+              <span class="field-label">服务器名称</span>
+              <input
+                class="field-input"
+                aria-label={`服务器名称 ${props.index() + 1}`}
+                value={props.row().name}
+                placeholder="可从 JSON 读取"
+                onInput={(e) => props.onUpdateDraft({ name: e.currentTarget.value, json: props.row().json })}
+              />
+            </label>
+            <label class="field">
+              <span class="field-label">服务器 JSON</span>
+              <textarea
+                class="field-input lyra-mcp-json-input"
+                rows={10}
+                spellcheck={false}
+                autocomplete="off"
+                aria-label={`MCP 配置 JSON ${props.index() + 1}`}
+                aria-invalid={cardError() ? "true" : "false"}
+                value={props.row().json}
+                onInput={(e) => props.onUpdateDraft({ name: props.row().name, json: e.currentTarget.value })}
+              />
+              <span class="field-hint">
+                可粘贴单个服务器对象或单服务器 mcpServers 包装；批量导入多个服务器请使用顶部「导入 JSON」。
+              </span>
+            </label>
+          </div>
+        </Show>
+      </div>
+    </details>
+  );
+}
+
 const HEADER_HINT = "支持 {env:NAME} 占位符；模型级同名头覆盖 Provider 级，值填 null 可删除继承的头。";
 const FIELD_HINT =
   "写入 options，未知键原样透传到请求体顶层（如 tool_stream、thinking_budget），内置键如 temperature、topP、clearThinking 由 Lyra 消费。值按 JSON 解析（0.7、true、{...}），失败按字符串；要发送字符串 \"123\" 请带引号。";
@@ -179,7 +897,38 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
     providers: [],
     mcpServers: "{}",
   });
-  const [mcpRows, setMcpRows] = createStore<McpServerDraft[]>([]);
+  const [mcpRows, setMcpRows] = createStore<McpRowEntry[]>([]);
+  const [probeByUid, setProbeByUid] = createStore<Record<number, McpCardProbeState>>({});
+  const [probingAll, setProbingAll] = createSignal(false);
+  const [probeNotice, setProbeNotice] = createSignal("");
+  const [importOpen, setImportOpen] = createSignal(false);
+  const [importText, setImportText] = createSignal("");
+  const [importConflictMode, setImportConflictMode] = createSignal<"rename" | "overwrite">("rename");
+  const [importNotice, setImportNotice] = createSignal("");
+
+  let nextMcpUid = 1;
+  const initiallyOpenMcpUids = new Set<number>();
+  let probeAllGen = 0;
+  const cardProbeGen = new Map<number, number>();
+  let autoProbedLoadSeq = 0;
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+    probeAllGen++;
+  });
+
+  const bumpCardProbeGen = (uid: number): number => {
+    const next = (cardProbeGen.get(uid) ?? 0) + 1;
+    cardProbeGen.set(uid, next);
+    return next;
+  };
+
+  const allocateMcpEntry = (d: McpServerDraft, openByDefault = false): McpRowEntry => {
+    const _uid = nextMcpUid++;
+    if (openByDefault) initiallyOpenMcpUids.add(_uid);
+    return { name: d.name, json: d.json, _uid };
+  };
+
   const mcpError = createMemo(() => {
     try {
       mcpServersFromDrafts(mcpRows);
@@ -190,6 +939,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
   });
   const [error, setError] = createSignal("");
   const [loaded, setLoaded] = createSignal(false);
+  const [loadSeq, setLoadSeq] = createSignal(0);
   const [dirty, setDirty] = createSignal(false);
   const [presets, setPresets] = createSignal<Preset[]>([]);
   let raw: Record<string, any> = {};
@@ -197,12 +947,22 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
 
   const load = async () => {
     setError("");
+    setProbeNotice("");
+    setImportNotice("");
+    probeAllGen++;
+    cardProbeGen.clear();
     try {
       raw = await api.getLyraConfig();
       const next = draftFromConfig(raw);
-      const servers = mcpServerDrafts(raw.mcpServers);
-      flush(() => { setDraft(reconcile(next)); setMcpRows(reconcile(servers)); });
-      setLoaded(true);
+      initiallyOpenMcpUids.clear();
+      const servers = mcpServerDrafts(raw.mcpServers).map((item, idx) => allocateMcpEntry(item, idx === 0));
+      flush(() => {
+        setDraft(reconcile(next));
+        setMcpRows(reconcile(servers));
+        setProbeByUid(reconcile({}));
+        setLoaded(true);
+        setLoadSeq((n) => n + 1);
+      });
       setDirty(next.providers.some((p) => p.preset !== (raw.provider?.[p.id]?.preset ?? "")));
     } catch (e) {
       // 解析失败时不允许保存，避免用空配置覆盖手写文件。
@@ -214,6 +974,196 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
     void load();
     api.getLyraPresets().then(setPresets, () => {});
   });
+
+  const probeAllMcp = async (silent = false) => {
+    const gen = ++probeAllGen;
+    const rows = snapshot(mcpRows);
+    if (rows.length === 0) return;
+    setProbeNotice("");
+    const validServers: Record<string, unknown> = {};
+    const uidByName = new Map<string, number>();
+    const jsonByUid = new Map<number, string>();
+    const sentGenByUid = new Map<number, number>();
+    const connectingUids: number[] = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      jsonByUid.set(row._uid, row.json);
+      const validationError = validateMcpServerDraft(row, rows, i);
+      if (validationError) {
+        if (!silent) {
+          bumpCardProbeGen(row._uid);
+          setProbeByUid((s) => {
+            s[row._uid] = {
+              kind: "result",
+              result: {
+                name: effectiveMcpName(row),
+                status: "error",
+                errorCode: "config_invalid",
+                latencyMs: 0,
+                tools: [],
+                hasMoreTools: false,
+                error: validationError,
+                checkedAt: Date.now(),
+              },
+            };
+          });
+        }
+        continue;
+      }
+      const parsed = parseMcpServer(row.json);
+      const serverName = effectiveMcpName(row);
+      if (!serverName || uidByName.has(serverName)) continue;
+      validServers[serverName] = parsed.server;
+      uidByName.set(serverName, row._uid);
+      sentGenByUid.set(row._uid, bumpCardProbeGen(row._uid));
+      const summary = mcpServerSummary(row);
+      if (summary.enabled) {
+        connectingUids.push(row._uid);
+        setProbeByUid((s) => {
+          s[row._uid] = { kind: "connecting" };
+        });
+      }
+    }
+
+    if (Object.keys(validServers).length === 0) return;
+    setProbingAll(true);
+    try {
+      const results = await api.probeLyraMcpServers(validServers);
+      if (disposed || gen !== probeAllGen) return;
+      const currentRows = snapshot(mcpRows);
+      const currentByUid = new Map(currentRows.map((r) => [r._uid, r]));
+      const seenUids = new Set<number>();
+      for (const res of results) {
+        const uid = uidByName.get(res.name);
+        if (uid === undefined) continue;
+        seenUids.add(uid);
+        if (cardProbeGen.get(uid) !== sentGenByUid.get(uid)) continue;
+        const current = currentByUid.get(uid);
+        if (!current) continue;
+        if (current.json !== jsonByUid.get(uid)) {
+          setProbeByUid((s) => {
+            s[uid] = { kind: "stale", previous: res };
+          });
+        } else {
+          setProbeByUid((s) => {
+            s[uid] = { kind: "result", result: res };
+          });
+        }
+      }
+      for (const uid of connectingUids) {
+        if (
+          !seenUids.has(uid) &&
+          cardProbeGen.get(uid) === sentGenByUid.get(uid) &&
+          currentByUid.has(uid) &&
+          probeByUid[uid]?.kind === "connecting"
+        ) {
+          setProbeByUid((s) => {
+            s[uid] = { kind: "idle" };
+          });
+        }
+      }
+    } catch (e) {
+      if (disposed || gen !== probeAllGen) return;
+      const currentUids = new Set(snapshot(mcpRows).map((r) => r._uid));
+      for (const uid of connectingUids) {
+        if (
+          cardProbeGen.get(uid) === sentGenByUid.get(uid) &&
+          currentUids.has(uid) &&
+          probeByUid[uid]?.kind === "connecting"
+        ) {
+          setProbeByUid((s) => {
+            s[uid] = { kind: "idle" };
+          });
+        }
+      }
+      if (!silent) {
+        setProbeNotice(`检测失败：${String(e)}`);
+      }
+    } finally {
+      if (!disposed && gen === probeAllGen) {
+        setProbingAll(false);
+      }
+    }
+  };
+
+  createEffect(
+    () => [loaded(), loadSeq(), props.section === "mcp"] as const,
+    ([isLoaded, seq, isMcp]) => {
+      if (isLoaded && isMcp && seq > 0 && autoProbedLoadSeq !== seq) {
+        autoProbedLoadSeq = seq;
+        if (mcpRows.length > 0) {
+          void probeAllMcp(true);
+        }
+      }
+    },
+  );
+
+  const probeSingleMcp = async (uid: number) => {
+    const allRows = snapshot(mcpRows);
+    const idx = allRows.findIndex((r) => r._uid === uid);
+    if (idx < 0) return;
+    const row = allRows[idx];
+    const gen = bumpCardProbeGen(uid);
+    const validationError = validateMcpServerDraft(row, allRows, idx);
+    if (validationError) {
+      setProbeByUid((s) => {
+        s[uid] = {
+          kind: "result",
+          result: {
+            name: effectiveMcpName(row),
+            status: "error",
+            errorCode: "config_invalid",
+            latencyMs: 0,
+            tools: [],
+            hasMoreTools: false,
+            error: validationError,
+            checkedAt: Date.now(),
+          },
+        };
+      });
+      return;
+    }
+    const parsed = parseMcpServer(row.json);
+    const serverName = effectiveMcpName(row);
+    const sentJson = row.json;
+    setProbeByUid((s) => {
+      s[uid] = { kind: "connecting" };
+    });
+    try {
+      const result = await api.testLyraMcpServer(serverName, parsed.server);
+      if (disposed || cardProbeGen.get(uid) !== gen) return;
+      const current = mcpRows.find((r) => r._uid === uid);
+      if (!current) return;
+      if (current.json !== sentJson) {
+        setProbeByUid((s) => {
+          s[uid] = { kind: "stale", previous: result };
+        });
+      } else {
+        setProbeByUid((s) => {
+          s[uid] = { kind: "result", result };
+        });
+      }
+    } catch (e) {
+      if (disposed || cardProbeGen.get(uid) !== gen) return;
+      if (!mcpRows.some((r) => r._uid === uid)) return;
+      setProbeByUid((s) => {
+        s[uid] = {
+          kind: "result",
+          result: {
+            name: serverName,
+            status: "error",
+            errorCode: "internal_error",
+            latencyMs: 0,
+            tools: [],
+            hasMoreTools: false,
+            error: String(e),
+            checkedAt: Date.now(),
+          },
+        };
+      });
+    }
+  };
 
   const [reloadMsg, setReloadMsg] = createSignal("");
   // 手动改过 config.jsonc 后使用：重读文件（丢弃未保存的图形修改）并让后端重载。
@@ -239,22 +1189,214 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
     if (!dirty()) return;
     const invalid = validate(draft.providers, presets());
     if (invalid) throw new Error(`Lyra 配置：${invalid}`);
-    const config = configFromDraft(raw, { ...snapshot(draft), mcpServers: JSON.stringify(mcpServersFromDrafts(snapshot(mcpRows))) });
+    const mcpDrafts = snapshot(mcpRows).map(({ name, json }) => ({ name, json }));
+    const config = configFromDraft(raw, { ...snapshot(draft), mcpServers: JSON.stringify(mcpServersFromDrafts(mcpDrafts)) });
     await api.saveLyraConfig(config);
     raw = config;
     setDirty(false);
   });
 
-  const editMcp = (fn: (rows: McpServerDraft[]) => void) => {
+  const editMcp = (fn: (rows: McpRowEntry[]) => void) => {
     setMcpRows(fn);
     setDirty(true);
   };
 
-  const removeMcp = async (index: number) => {
-    const row = mcpRows[index];
-    if (await confirm(`删除 MCP「${row.name || "未命名服务器"}」？`, { kind: "warning" })) {
-      editMcp((rows) => void rows.splice(index, 1));
+  const updateMcpRow = (
+    uid: number,
+    next: McpServerDraft,
+    options?: { preserveProbe?: boolean; resetDisabled?: boolean },
+  ) => {
+    const idx = mcpRows.findIndex((r) => r._uid === uid);
+    if (idx < 0) return;
+    const prevJson = mcpRows[idx].json;
+    const prevName = mcpRows[idx].name;
+    const jsonChanged = next.json !== prevJson;
+    const nameChanged = next.name !== prevName;
+    if (jsonChanged || nameChanged) {
+      editMcp((rows) => {
+        const target = rows.find((r) => r._uid === uid);
+        if (!target) return;
+        target.name = next.name;
+        target.json = next.json;
+      });
     }
+    if (options?.resetDisabled) {
+      bumpCardProbeGen(uid);
+      setProbeByUid((s) => {
+        s[uid] = { kind: "idle" };
+      });
+      return;
+    }
+    if (jsonChanged && !options?.preserveProbe) {
+      const currentProbe = probeByUid[uid];
+      if (currentProbe?.kind === "result") {
+        if (currentProbe.result.status === "disabled" || currentProbe.result.errorCode === "config_invalid") {
+          setProbeByUid((s) => {
+            s[uid] = { kind: "idle" };
+          });
+        } else {
+          setProbeByUid((s) => {
+            s[uid] = { kind: "stale", previous: currentProbe.result };
+          });
+        }
+      }
+    }
+    if (nameChanged) {
+      const allRows = snapshot(mcpRows);
+      for (let i = 0; i < allRows.length; i++) {
+        const item = allRows[i];
+        const invalid = validateMcpServerDraft(item, allRows, i) !== null;
+        const currentProbe = probeByUid[item._uid];
+        if (invalid) {
+          if (currentProbe && currentProbe.kind !== "idle") {
+            bumpCardProbeGen(item._uid);
+            setProbeByUid((s) => {
+              s[item._uid] = { kind: "idle" };
+            });
+          }
+        } else if (
+          currentProbe?.kind === "result" &&
+          currentProbe.result.status === "error" &&
+          currentProbe.result.errorCode === "config_invalid"
+        ) {
+          setProbeByUid((s) => {
+            s[item._uid] = { kind: "idle" };
+          });
+        }
+      }
+    }
+  };
+
+  const addMcpStarter = (kind: McpTransportKind) => {
+    const existingNames = snapshot(mcpRows).map(effectiveMcpName).filter(Boolean);
+    const starter = kind === "http" ? createHttpMcpStarterDraft(existingNames) : createStdioMcpStarterDraft(existingNames);
+    const entry = allocateMcpEntry(starter, true);
+    editMcp((rows) => void rows.unshift(entry));
+    requestAnimationFrame(() => {
+      const card = root?.querySelector<HTMLElement>(".lyra-mcp-server");
+      card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      card?.querySelector<HTMLElement>(".lyra-mcp-body input")?.focus({ preventScroll: true });
+    });
+  };
+
+  const removeMcp = async (uid: number) => {
+    const idx = mcpRows.findIndex((r) => r._uid === uid);
+    if (idx < 0) return;
+    const row = mcpRows[idx];
+    const label = effectiveMcpName(row) || "未命名服务器";
+    if (await confirm(`删除 MCP「${label}」？`, { kind: "warning" })) {
+      bumpCardProbeGen(uid);
+      editMcp((rows) => {
+        const currentIdx = rows.findIndex((r) => r._uid === uid);
+        if (currentIdx >= 0) rows.splice(currentIdx, 1);
+      });
+      setProbeByUid((s) => {
+        delete s[uid];
+      });
+    }
+  };
+
+  const mcpSummaryStats = createMemo(() => {
+    let connected = 0;
+    let connecting = 0;
+    let errored = 0;
+    let disabled = 0;
+    let stale = 0;
+    let idle = 0;
+    for (const row of mcpRows) {
+      const state = probeByUid[row._uid];
+      const summary = mcpServerSummary(row);
+      if (state?.kind === "connecting") connecting++;
+      else if (state?.kind === "result") {
+        if (state.result.status === "connected") connected++;
+        else if (state.result.status === "error") errored++;
+        else disabled++;
+      } else if (state?.kind === "stale") {
+        if (!summary.enabled) disabled++;
+        else stale++;
+      } else if (!summary.enabled) {
+        disabled++;
+      } else {
+        idle++;
+      }
+    }
+    return { total: mcpRows.length, connected, connecting, errored, disabled, stale, idle };
+  });
+
+  const importPreview = createMemo(() => {
+    const text = importText().trim();
+    if (!text) return { ok: false as const, empty: true, error: "" };
+    try {
+      const { drafts } = importMcpServersFromJson(text);
+      const existingNames = new Set(mcpRows.map(effectiveMcpName).filter(Boolean));
+      const reservedNames = new Set(existingNames);
+      const strategy = importConflictMode();
+      let newCount = 0;
+      let overwriteCount = 0;
+      let renamedCount = 0;
+      const items = drafts.map((d) => {
+        const sum = mcpServerSummary(d);
+        if (existingNames.has(d.name)) {
+          if (strategy === "overwrite") {
+            overwriteCount++;
+            return { action: "overwrite" as const, originalName: d.name, finalName: d.name, transport: sum.transport, draft: d };
+          }
+          let candidate = d.name;
+          for (let n = 2; reservedNames.has(candidate); n++) candidate = `${d.name}-${n}`;
+          reservedNames.add(candidate);
+          newCount++;
+          renamedCount++;
+          return { action: "rename" as const, originalName: d.name, finalName: candidate, transport: sum.transport, draft: { name: candidate, json: d.json } };
+        }
+        reservedNames.add(d.name);
+        newCount++;
+        return { action: "add" as const, originalName: d.name, finalName: d.name, transport: sum.transport, draft: d };
+      });
+      if (mcpRows.length + newCount > 64) {
+        return { ok: false as const, empty: false, error: "导入后服务器总数将超过 64 个上限。" };
+      }
+      return { ok: true as const, items, count: items.length, newCount, overwriteCount, renamedCount };
+    } catch (e) {
+      return { ok: false as const, empty: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  });
+
+  const validImportPreview = createMemo(() => {
+    const p = importPreview();
+    return p.ok ? p : null;
+  });
+
+  const applyImportMcp = () => {
+    const preview = importPreview();
+    if (!preview.ok) return;
+    const toPrepend: McpRowEntry[] = [];
+    const overwrittenUids: number[] = [];
+    editMcp((rows) => {
+      for (const item of preview.items) {
+        if (item.action === "overwrite") {
+          const idx = rows.findIndex((r) => effectiveMcpName(r) === item.finalName);
+          if (idx >= 0) {
+            rows[idx].name = item.draft.name;
+            rows[idx].json = item.draft.json;
+            overwrittenUids.push(rows[idx]._uid);
+            continue;
+          }
+        }
+        toPrepend.push(allocateMcpEntry(item.draft, true));
+      }
+      if (toPrepend.length > 0) {
+        rows.unshift(...toPrepend);
+      }
+    });
+    if (overwrittenUids.length > 0) {
+      for (const uid of overwrittenUids) bumpCardProbeGen(uid);
+      setProbeByUid((s) => {
+        for (const uid of overwrittenUids) s[uid] = { kind: "idle" };
+      });
+    }
+    setImportText("");
+    setImportOpen(false);
+    setImportNotice(`已导入 ${preview.count} 个 MCP 服务器（点击底部「保存」生效）`);
   };
 
   // 「获取模型」结果，按 provider ID 记录；只用于展示，模型本身由后端缓存合并。
@@ -579,56 +1721,196 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
         </For>
         </div>
         <div class="lyra-pane lyra-mcp" hidden={props.section !== "mcp"}>
-          <div class="lyra-section-head">
+          <div class="lyra-section-head lyra-mcp-head">
             <div class="lyra-heading">
               <h3>MCP 服务器 <span class="lyra-count">{mcpRows.length}</span></h3>
-              <p class="field-hint">每个服务器单独填写 JSON，修改后点击底部「保存」生效。</p>
+              <p class="lyra-mcp-overview-strip" role="status" aria-live="polite" aria-label="MCP 状态概览">
+                <Show when={mcpSummaryStats().total > 0} fallback={<span>尚未配置 MCP 服务器</span>}>
+                  <span>共 {mcpSummaryStats().total} 个</span>
+                  <Show when={probingAll() || mcpSummaryStats().connecting > 0}>
+                    <span class="lyra-mcp-sep">·</span>
+                    <span class="lyra-mcp-stat connecting">检测中…</span>
+                  </Show>
+                  <Show when={mcpSummaryStats().connected > 0}>
+                    <span class="lyra-mcp-sep">·</span>
+                    <span class="lyra-mcp-stat connected">{mcpSummaryStats().connected} 已连接</span>
+                  </Show>
+                  <Show when={mcpSummaryStats().errored > 0}>
+                    <span class="lyra-mcp-sep">·</span>
+                    <span class="lyra-mcp-stat error">{mcpSummaryStats().errored} 连接失败</span>
+                  </Show>
+                  <Show when={mcpSummaryStats().stale > 0}>
+                    <span class="lyra-mcp-sep">·</span>
+                    <span class="lyra-mcp-stat stale">{mcpSummaryStats().stale} 已修改</span>
+                  </Show>
+                  <Show when={mcpSummaryStats().disabled > 0}>
+                    <span class="lyra-mcp-sep">·</span>
+                    <span class="lyra-mcp-stat disabled">{mcpSummaryStats().disabled} 已停用</span>
+                  </Show>
+                  <Show when={mcpSummaryStats().idle > 0 && !probingAll() && mcpSummaryStats().connecting === 0}>
+                    <span class="lyra-mcp-sep">·</span>
+                    <span class="lyra-mcp-stat idle">{mcpSummaryStats().idle} 未检测</span>
+                  </Show>
+                </Show>
+              </p>
             </div>
-            <button type="button" class="btn secondary" onClick={() => editMcp((rows) => void rows.unshift({ name: "", json: "{}" }))}>添加 MCP 服务器</button>
+            <div class="lyra-mcp-top-actions">
+              <button
+                type="button"
+                class="btn secondary"
+                disabled={probingAll() || mcpRows.length === 0}
+                onClick={() => void probeAllMcp(false)}
+              >
+                {probingAll() ? "检测中…" : "检测全部"}
+              </button>
+              <button
+                type="button"
+                class="btn secondary"
+                aria-expanded={importOpen() ? "true" : "false"}
+                onClick={() => {
+                  setImportOpen((v) => !v);
+                  setImportNotice("");
+                }}
+              >
+                导入 JSON
+              </button>
+              <button
+                type="button"
+                class="btn primary"
+                onClick={() => addMcpStarter("stdio")}
+              >
+                + 添加 MCP 服务器
+              </button>
+            </div>
           </div>
-          <p class="field-hint">仅启用信任的服务器。远程 HTTP 会明文传输请求和凭据；配置以明文保存，敏感值可用 {"{env:NAME}"} 引用环境变量。</p>
-          <p class="field-hint">可粘贴单个服务器对象，或包含一个服务器的名称／mcpServers 包装；名称留空时使用 JSON 中的名称。未写启停状态时默认启用；其他未支持字段会保留，但不会生效。</p>
-          <For each={mcpRows}>{(row, index) => {
-            const parsed = createMemo(() => { try { return parseMcpServer(row.json); } catch { return null; } });
-            const name = () => row.name.trim() || parsed()?.name || "未命名服务器";
-            const enabled = () => {
-              const server = parsed()?.server;
-              return server?.enabled === undefined ? server?.disabled !== true : server.enabled !== false;
-            };
-            return <section class="lyra-provider lyra-mcp-server">
-              <div class="lyra-provider-body">
-                <div class="lyra-section-head">
-                  <strong>{name()}</strong>
-                  <div>
-                    <button type="button" class="btn secondary" disabled={!parsed()} aria-pressed={enabled() ? "true" : "false"}
-                      aria-label={`${enabled() ? "停用" : "启用"} MCP 服务器 ${name()}`}
-                      onClick={() => {
-                        const value = parsed();
-                        if (!value) return;
-                        const next = !enabled();
-                        value.server.enabled = next;
-                        if (Object.hasOwn(value.server, "disabled")) value.server.disabled = !next;
-                        editMcp((rows) => { rows[index()].json = JSON.stringify(value.root, null, 2); });
-                      }}>{enabled() ? "已启用" : "已停用"}</button>{" "}
-                    <button type="button" class="btn secondary" aria-label={`删除 MCP 服务器 ${name()}`} onClick={() => void removeMcp(index())}>删除</button>
-                  </div>
-                </div>
-                <label class="field">
-                  <span class="field-label">服务器名称</span>
-                  <input class="field-input" aria-label={`服务器名称 ${index() + 1}`} value={row.name}
-                    placeholder="可从 JSON 读取" onInput={(e) => editMcp((rows) => { rows[index()].name = e.currentTarget.value; })} />
-                </label>
-                <label class="field">
-                  <span class="field-label">服务器 JSON</span>
-                  <textarea class="field-input" rows={10} spellcheck={false} autocomplete="off"
-                    aria-label={`MCP 配置 JSON ${index() + 1}`} aria-invalid={!parsed() ? "true" : "false"}
-                    style={{ "font-family": "monospace", resize: "vertical" }} value={row.json}
-                    onInput={(e) => editMcp((rows) => { rows[index()].json = e.currentTarget.value; })} />
-                </label>
+
+          <p class="field-hint">
+            仅启用信任的服务器。远程 HTTP 会明文传输请求和凭据；配置以明文保存，敏感值可用 {"{env:NAME}"} 引用环境变量，修改后点击底部「保存」生效。
+          </p>
+
+          <Show when={probeNotice()}>
+            <div class="lyra-mcp-inline-error" role="alert">{probeNotice()}</div>
+          </Show>
+          <Show when={importNotice()}>
+            <div class="lyra-mcp-import-notice" role="status">{importNotice()}</div>
+          </Show>
+
+          <Show when={importOpen()}>
+            <section class="lyra-mcp-import-box" aria-label="导入 MCP JSON">
+              <div class="lyra-section-head">
+                <h4>导入 MCP 配置 JSON</h4>
+                <button type="button" class="link-btn" onClick={() => setImportOpen(false)}>收起</button>
               </div>
-            </section>;
-          }}</For>
-          <span class="field-hint lyra-error" role="status" aria-live="polite">{mcpError()}</span>
+              <span class="field-hint">
+                支持直接粘贴标准 {"{ \"mcpServers\": { ... } }"}、多服务器映射对象，或单个服务器配置（command / url）。
+              </span>
+              <textarea
+                class="field-input lyra-mcp-json-input"
+                rows={6}
+                spellcheck={false}
+                autocomplete="off"
+                aria-label="导入 MCP JSON 输入框"
+                placeholder={'{\n  "mcpServers": {\n    "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"] }\n  }\n}'}
+                value={importText()}
+                onInput={(e) => setImportText(e.currentTarget.value)}
+              />
+              <div class="lyra-mcp-import-controls">
+                <div class="lyra-mcp-seg" role="group" aria-label="重名处理方式">
+                  <button
+                    type="button"
+                    class={{ "lyra-mcp-seg-btn": true, active: importConflictMode() === "rename" }}
+                    aria-pressed={importConflictMode() === "rename" ? "true" : "false"}
+                    onClick={() => setImportConflictMode("rename")}
+                  >
+                    重名自动改名
+                  </button>
+                  <button
+                    type="button"
+                    class={{ "lyra-mcp-seg-btn": true, active: importConflictMode() === "overwrite" }}
+                    aria-pressed={importConflictMode() === "overwrite" ? "true" : "false"}
+                    onClick={() => setImportConflictMode("overwrite")}
+                  >
+                    覆盖同名配置
+                  </button>
+                </div>
+                <div class="lyra-mcp-import-btns">
+                  <button type="button" class="btn secondary" onClick={() => { setImportText(""); setImportOpen(false); }}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    class="btn primary"
+                    disabled={!importPreview().ok}
+                    onClick={() => applyImportMcp()}
+                  >
+                    确认导入
+                  </button>
+                </div>
+              </div>
+              <Show when={!importPreview().ok && !importPreview().empty}>
+                <span class="field-hint lyra-error" role="alert">{(importPreview() as { error: string }).error}</span>
+              </Show>
+              <Show when={validImportPreview()}>
+                {(p) => (
+                  <div class="lyra-mcp-import-preview" role="status" aria-label="导入预览">
+                    <span>
+                      将导入 {p().count} 个服务器
+                      {p().overwriteCount > 0
+                        ? `（覆盖 ${p().overwriteCount} 个同名${p().newCount > 0 ? `，新增 ${p().newCount} 个` : ""}）`
+                        : p().renamedCount > 0
+                          ? `（其中 ${p().renamedCount} 个重名将自动改名）`
+                          : ""}
+                      ：
+                    </span>
+                    <div class="lyra-mcp-import-tags">
+                      <For each={p().items}>
+                        {(item) => (
+                          <span class="lyra-mcp-meta-chip">
+                            {item.action === "rename" ? `${item.originalName} → ${item.finalName}` : item.finalName}
+                            {" "}({item.transport === "http" ? "HTTP" : "stdio"})
+                          </span>
+                        )}
+                      </For>
+                    </div>
+                  </div>
+                )}
+              </Show>
+            </section>
+          </Show>
+
+          <Show when={mcpRows.length === 0}>
+            <div class="lyra-empty lyra-mcp-empty">
+              <span class="field-label">尚未配置 MCP 服务器</span>
+              <span class="field-hint">连接本地命令（stdio）或远程 HTTP 服务，让 Lyra 调用文件系统、数据库、代码仓等外部工具。</span>
+              <div class="lyra-mcp-empty-actions">
+                <button type="button" class="btn primary" onClick={() => addMcpStarter("stdio")}>
+                  添加本地命令 (stdio)
+                </button>
+                <button type="button" class="btn secondary" onClick={() => addMcpStarter("http")}>
+                  添加远程服务 (HTTP)
+                </button>
+                <button type="button" class="btn secondary" onClick={() => setImportOpen(true)}>
+                  导入 mcpServers JSON
+                </button>
+              </div>
+            </div>
+          </Show>
+
+          <For each={mcpRows}>
+            {(row, index) => (
+              <McpServerCard
+                row={() => row}
+                index={index}
+                allRows={() => mcpRows}
+                probe={() => probeByUid[row._uid] ?? { kind: "idle" }}
+                initiallyOpen={initiallyOpenMcpUids.has(row._uid)}
+                onUpdateDraft={(next, options) => updateMcpRow(row._uid, next, options)}
+                onTest={() => void probeSingleMcp(row._uid)}
+                onRemove={() => void removeMcp(row._uid)}
+              />
+            )}
+          </For>
+          <span class="field-hint lyra-error lyra-mcp-global-status" role="status" aria-live="polite" aria-label="MCP 配置校验状态">{mcpError()}</span>
         </div>
       </Show>
       <details class="lyra-file-settings" open={!loaded()}>

@@ -613,10 +613,10 @@ async fn handle_prompt(
                 let (orch_tools, orch_note) = crate::orchestrator::lyra_tools_for(id);
                 tools.extend(orch_tools);
                 if !orch_note.is_empty() {
-                    if !orch_note.starts_with('\n') {
-                        system_prompt.push_str("\n\n");
+                    if !dynamic_prompt.is_empty() && !orch_note.starts_with('\n') {
+                        dynamic_prompt.push_str("\n\n");
                     }
-                    system_prompt.push_str(&orch_note);
+                    dynamic_prompt.push_str(&orch_note);
                 }
             }
         }

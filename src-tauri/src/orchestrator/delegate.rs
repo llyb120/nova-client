@@ -12,10 +12,10 @@ use super::store::{
     set_sticky_thread_in_file, upsert_and_prune_activity, FILE_NAME,
 };
 use super::types::{
-    DelegatePreset, DelegatePresetInput, DelegateRunnerKind, DelegateSnapshot, DelegateStageOwner,
-    DelegateTarget, DelegateTargetMode, DelegationActivity, DelegationStatus,
-    SessionDelegateConfig, SessionDelegateConfigInput, SessionDelegatesFile, EV_DELEGATE_ACTIVITY,
-    EV_DELEGATE_CHANGED,
+    DelegateBriefPayload, DelegatePreset, DelegatePresetInput, DelegateRunnerKind,
+    DelegateSnapshot, DelegateStageOwner, DelegateTarget, DelegateTargetMode, DelegationActivity,
+    DelegationStatus, SessionDelegateConfig, SessionDelegateConfigInput, SessionDelegatesFile,
+    EV_DELEGATE_ACTIVITY, EV_DELEGATE_CHANGED,
 };
 use crate::acp::EV_THREADS;
 use crate::lyra::runtime::PromptRunOptions;
@@ -52,12 +52,28 @@ const MAX_PREVIEW_CHARS: usize = 240;
 const DEFAULT_LIST_SESSIONS_LIMIT: usize = 30;
 const MAX_LIST_SESSIONS_LIMIT: usize = 100;
 
+pub const DELEGATE_REVOCATION_NOTICE: &str = "[会话内指挥模式已关闭] 请立即停止跨会话委派，后续所有阶段与任务均由当前会话独立完成，不再自动调用 nova_delegate。";
+pub const DELEGATE_DISABLED_BLOCK_ERROR: &str =
+    "当前会话已关闭指挥模式，请由当前会话独立完成（如需委派请先重新开启指挥会话）";
+pub(crate) const SELF_PLANNING_TARGET_OVERRIDE_NOTE: &str =
+    "严格按主模型给出的方案与步骤执行，不要自行重新规划。";
+
 static GLOBAL_APP: OnceLock<AppHandle> = OnceLock::new();
 static LYRA_SESSION_CONFIGS: OnceLock<RwLock<HashMap<String, SessionDelegateConfig>>> =
     OnceLock::new();
+static LYRA_FROZEN_TOOL_THREADS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static LYRA_BRIEF_REVISIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 
 fn lyra_session_configs() -> &'static RwLock<HashMap<String, SessionDelegateConfig>> {
     LYRA_SESSION_CONFIGS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn lyra_frozen_tool_threads() -> &'static Mutex<HashSet<String>> {
+    LYRA_FROZEN_TOOL_THREADS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn lyra_brief_revisions() -> &'static Mutex<HashMap<String, u64>> {
+    LYRA_BRIEF_REVISIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn sync_lyra_session_configs_all(sessions: &HashMap<String, SessionDelegateConfig>) {
@@ -83,7 +99,86 @@ pub(crate) fn sync_lyra_session_config(config: &SessionDelegateConfig) {
 
 pub(crate) fn remove_lyra_session_config(thread_id: &str) {
     if let Ok(mut guard) = lyra_session_configs().write() {
-        guard.remove(thread_id);
+        guard.remove(thread_id.trim());
+    }
+}
+
+fn is_lyra_session_enabled(thread_id: &str) -> bool {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return false;
+    }
+    if let Some(rt) = GLOBAL_APP
+        .get()
+        .and_then(|app| app.try_state::<Arc<OrchestratorRuntime>>())
+    {
+        return rt.get_session_config(tid).is_some_and(|cfg| cfg.enabled);
+    }
+    lyra_session_configs()
+        .read()
+        .ok()
+        .is_some_and(|map| map.get(tid).is_some_and(|cfg| cfg.enabled))
+}
+
+/// Defense-in-depth guard for frozen-disabled Lyra threads: when a thread keeps the frozen
+/// `nova_delegate` tool schema in its cached prefix after disabling delegation, block
+/// `action="run"` (and omitted/empty action, which defaults to `"run"`) while still allowing
+/// read-only / cleanup actions (`get_config`, `list_models`, `list_sessions`, `status`, `read`,
+/// `cancel`, `close`).
+pub(crate) fn should_block_disabled_lyra_delegate_call(
+    thread_id: &str,
+    arguments: &Value,
+) -> bool {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return false;
+    }
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("run");
+    if action != "run" {
+        return false;
+    }
+    let is_frozen = lyra_frozen_tool_threads()
+        .lock()
+        .ok()
+        .is_some_and(|set| set.contains(tid));
+    if !is_frozen {
+        return false;
+    }
+    !is_lyra_session_enabled(tid)
+}
+
+/// Prunes in-memory Lyra tool-freeze, brief-revision, and ACP brief tracking state for deleted threads.
+pub fn cleanup_deleted_threads(thread_ids: &[String]) {
+    let normalized: Vec<&str> = thread_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if normalized.is_empty() {
+        return;
+    }
+    if let Ok(mut frozen) = lyra_frozen_tool_threads().lock() {
+        for tid in &normalized {
+            frozen.remove(*tid);
+        }
+    }
+    if let Ok(mut revs) = lyra_brief_revisions().lock() {
+        for tid in &normalized {
+            revs.remove(*tid);
+        }
+    }
+    if let Some(rt) = GLOBAL_APP
+        .get()
+        .and_then(|app| app.try_state::<Arc<OrchestratorRuntime>>())
+    {
+        for tid in &normalized {
+            rt.acp_briefs.clear_thread(tid);
+        }
     }
 }
 
@@ -145,24 +240,56 @@ pub(crate) struct AcpBriefTracker {
 impl AcpBriefTracker {
     pub(crate) fn prefix_if_needed(
         &self,
+        thread_id: &str,
         config: Option<&SessionDelegateConfig>,
         active_threads: &HashMap<String, String>,
-    ) -> Option<String> {
-        let cfg = config?;
+    ) -> Option<(Option<u64>, Option<u64>, String)> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
         let mut guard = self.injected_revisions.lock().unwrap();
-        if !cfg.enabled {
-            guard.remove(&cfg.thread_id);
-            return None;
+        let prev_rev = guard.get(tid).copied();
+        let payload = build_brief_payload_for_config(config, active_threads, prev_rev)?;
+        let applied_rev = if payload.enabled {
+            guard.insert(tid.to_string(), payload.revision);
+            Some(payload.revision)
+        } else {
+            guard.remove(tid);
+            None
+        };
+        Some((prev_rev, applied_rev, payload.brief))
+    }
+
+    pub(crate) fn rollback(
+        &self,
+        thread_id: &str,
+        expected_applied_rev: Option<u64>,
+        prev_rev: Option<u64>,
+    ) {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return;
         }
-        if guard.get(&cfg.thread_id).copied() == Some(cfg.revision) {
-            return None;
+        let mut guard = self.injected_revisions.lock().unwrap();
+        if guard.get(tid).copied() != expected_applied_rev {
+            return;
         }
-        guard.insert(cfg.thread_id.clone(), cfg.revision);
-        Some(build_commander_brief(cfg, active_threads))
+        match prev_rev {
+            Some(rev) if rev > 0 => {
+                guard.insert(tid.to_string(), rev);
+            }
+            _ => {
+                guard.remove(tid);
+            }
+        }
     }
 
     pub(crate) fn clear_thread(&self, thread_id: &str) {
-        self.injected_revisions.lock().unwrap().remove(thread_id);
+        self.injected_revisions
+            .lock()
+            .unwrap()
+            .remove(thread_id.trim());
     }
 }
 
@@ -190,6 +317,8 @@ struct DelegatedSessionTrack {
     notify_on_complete: bool,
     result_delivered: bool,
     active_waiters: usize,
+    last_role_note: Option<String>,
+    last_self_planning: bool,
     signal_tx: watch::Sender<RunSignal>,
 }
 
@@ -291,6 +420,41 @@ pub(crate) fn format_running_next_action(session_id: &str, auto_notify: bool) ->
     }
 }
 
+pub(crate) fn build_callback_config_update_notice(
+    started_config_revision: u64,
+    current_config: Option<&SessionDelegateConfig>,
+    active_threads: &HashMap<String, String>,
+) -> Option<String> {
+    match current_config {
+        Some(cfg) if cfg.enabled => {
+            if cfg.revision == started_config_revision {
+                return None;
+            }
+            if let Some(reminder) = build_compact_stage_reminder(cfg) {
+                let mut notice = format!(
+                    "[指挥配置已在后台任务运行期间更新 · 第 {} 版]\n{reminder}",
+                    cfg.revision
+                );
+                if let Some(rule) = build_stage_enforcement_rule(cfg) {
+                    notice.push('\n');
+                    notice.push_str(&rule);
+                }
+                Some(notice)
+            } else {
+                Some(build_commander_brief(cfg, active_threads, true))
+            }
+        }
+        _ => {
+            if started_config_revision > 0 {
+                Some(DELEGATE_REVOCATION_NOTICE.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn format_background_completion_callback(
     target_name: &str,
     target_alias: &str,
@@ -299,6 +463,7 @@ pub(crate) fn format_background_completion_callback(
     turns: u32,
     output: &str,
     error: Option<&str>,
+    config_update_notice: Option<&str>,
 ) -> String {
     let status_label = match status {
         DelegationStatus::Completed => "completed（已完成）",
@@ -343,6 +508,10 @@ pub(crate) fn format_background_completion_callback(
         lines.push(format!(
             "结果摘要：（未返回额外文本，可调用 nova_delegate(action=\"read\", session_id=\"{session_id}\") 查看详情）"
         ));
+    }
+
+    if let Some(notice) = config_update_notice.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(notice.to_string());
     }
 
     lines.push("请验收上述后台委派结果并决定下一步。".to_string());
@@ -500,9 +669,6 @@ impl OrchestratorRuntime {
             Ok(cfg)
         })?;
         sync_lyra_session_config(&saved);
-        if !saved.enabled {
-            self.acp_briefs.clear_thread(&saved.thread_id);
-        }
         self.emit_changed("session_config_updated");
         Ok(saved)
     }
@@ -517,7 +683,6 @@ impl OrchestratorRuntime {
             Ok(())
         })?;
         remove_lyra_session_config(tid);
-        self.acp_briefs.clear_thread(tid);
         self.emit_changed("session_config_cleared");
         Ok(())
     }
@@ -571,13 +736,18 @@ impl OrchestratorRuntime {
         Ok(())
     }
 
-    pub fn build_brief_for(&self, thread_id: &str) -> Option<String> {
-        let cfg = self.get_session_config(thread_id)?;
-        if !cfg.enabled {
-            return None;
-        }
-        let active = self.active_sticky_threads_for(&cfg.thread_id);
-        Some(build_commander_brief(&cfg, &active))
+    pub fn build_brief_payload(
+        &self,
+        thread_id: &str,
+        last_sent_revision: Option<u64>,
+    ) -> Option<DelegateBriefPayload> {
+        let cfg = self.get_session_config(thread_id);
+        let active = if cfg.as_ref().is_some_and(|c| c.enabled) {
+            self.active_sticky_threads_for(thread_id)
+        } else {
+            HashMap::new()
+        };
+        build_brief_payload_for_config(cfg.as_ref(), &active, last_sent_revision)
     }
 
     pub fn active_sticky_threads_for(&self, commander_thread_id: &str) -> HashMap<String, String> {
@@ -809,82 +979,15 @@ impl OrchestratorRuntime {
         }
     }
 
-    fn format_target_json(
-        &self,
-        target: &DelegateTarget,
-        active_sticky: &HashMap<String, String>,
-    ) -> Value {
-        let bound_tid = match target.mode {
-            DelegateTargetMode::ExistingThread => {
-                (!target.target_thread_id.is_empty()).then(|| target.target_thread_id.clone())
-            }
-            DelegateTargetMode::Model => active_sticky
-                .get(&target.alias.to_ascii_lowercase())
-                .cloned(),
-        };
-        json!({
-            "id": target.id,
-            "alias": target.alias,
-            "name": target.name,
-            "mode": target.mode,
-            "runner": target.runner.as_str(),
-            "model": target.model,
-            "reasoning_effort": target.reasoning_effort,
-            "target_thread_id": target.target_thread_id,
-            "role_note": target.role_note,
-            "reuse_session": target.reuse_session,
-            "auto_confirm": target.auto_confirm,
-            "session_id": bound_tid,
-            "thread_id": bound_tid,
-        })
-    }
-
     fn action_get_config(
         &self,
         commander_thread_id: Option<&str>,
         session_config: Option<&SessionDelegateConfig>,
     ) -> Value {
-        let Some(cfg) = session_config else {
-            return json!({
-                "commander_thread_id": commander_thread_id,
-                "enabled": false,
-                "targets": [],
-                "stages": [],
-            });
-        };
         let active_sticky = commander_thread_id
             .map(|tid| self.active_sticky_threads_for(tid))
             .unwrap_or_default();
-        let targets: Vec<Value> = cfg
-            .targets
-            .iter()
-            .map(|t| self.format_target_json(t, &active_sticky))
-            .collect();
-        let stages: Vec<Value> = cfg
-            .stages
-            .iter()
-            .map(|s| {
-                json!({
-                    "id": s.id,
-                    "name": s.name,
-                    "owner": s.owner,
-                    "target_alias": s.target_alias,
-                    "note": s.note,
-                })
-            })
-            .collect();
-        let mut payload = json!({
-            "commander_thread_id": cfg.thread_id,
-            "enabled": cfg.enabled,
-            "revision": cfg.revision,
-            "updated_at": cfg.updated_at,
-            "targets": targets,
-            "stages": stages,
-        });
-        if cfg.enabled {
-            payload["brief"] = json!(build_commander_brief(cfg, &active_sticky));
-        }
-        payload
+        format_get_config_payload(commander_thread_id, session_config, &active_sticky)
     }
 
     fn action_list_models(
@@ -926,10 +1029,11 @@ impl OrchestratorRuntime {
             let active_sticky = commander_thread_id
                 .map(|tid| self.active_sticky_threads_for(tid))
                 .unwrap_or_default();
+            let self_planning = has_self_planning_stage(cfg);
             let targets: Vec<Value> = cfg
                 .targets
                 .iter()
-                .map(|t| self.format_target_json(t, &active_sticky))
+                .map(|t| format_target_json(t, &active_sticky, self_planning))
                 .collect();
             payload["configured_targets"] = Value::Array(targets);
             payload["commander_thread_id"] = json!(cfg.thread_id);
@@ -1488,6 +1592,8 @@ impl OrchestratorRuntime {
                     notify_on_complete,
                     result_delivered: false,
                     active_waiters: 0,
+                    last_role_note: None,
+                    last_self_planning: false,
                     signal_tx: tx.clone(),
                 },
             );
@@ -1562,15 +1668,33 @@ impl OrchestratorRuntime {
             "activity_started",
         );
 
-        // 5. Compose prompt with target role_note (on first turn) and optional system_prompt.
-        let mut prefix_blocks = Vec::new();
-        if is_new_session || turns == 1 {
-            if let Some(role) = matched_target
-                .map(|t| t.role_note.trim())
-                .filter(|s| !s.is_empty())
-            {
-                prefix_blocks.push(format!("[角色说明 · {target_name}]\n{role}"));
+        // 5. Compose prompt with target role_note (first turn OR mid-session分工/角色变更 on sticky
+        //    reused sessions) and optional system_prompt.
+        let current_self_planning = active_config.is_some_and(has_self_planning_stage);
+        let current_role_note = matched_target
+            .map(|t| effective_target_role_note(&t.role_note, current_self_planning))
+            .filter(|s| !s.is_empty());
+        let (prev_role_note, prev_self_planning) = {
+            let mut map = self.sessions.lock().unwrap();
+            if let Some(track) = map.get_mut(&thread_id) {
+                let prev = (track.last_role_note.clone(), track.last_self_planning);
+                track.last_role_note = current_role_note.clone();
+                track.last_self_planning = current_self_planning;
+                prev
+            } else {
+                (None, false)
             }
+        };
+        let mut prefix_blocks = Vec::new();
+        if let Some(role_block) = build_target_role_prompt_block(
+            &target_name,
+            is_new_session || turns == 1,
+            prev_role_note.as_deref(),
+            prev_self_planning,
+            current_role_note.as_deref(),
+            current_self_planning,
+        ) {
+            prefix_blocks.push(role_block);
         }
         if let Some(sys) = system_prompt_arg {
             prefix_blocks.push(format!("[附加指令]\n{sys}"));
@@ -1597,6 +1721,7 @@ impl OrchestratorRuntime {
         let name_bg = target_name.clone();
         let model_bg = effective_model.clone();
         let prompt_preview_bg = prompt_preview;
+        let started_config_revision = active_config.map(|c| c.revision).unwrap_or(0);
 
         tauri::async_runtime::spawn(async move {
             let cancelled_before_start = rt_bg
@@ -1704,15 +1829,15 @@ impl OrchestratorRuntime {
             }
 
             if !cmd_tid_bg.is_empty() && rt_bg.can_still_notify(&tid_bg, generation) {
-                let callback_msg = format_background_completion_callback(
-                    &name_bg,
-                    &alias_bg,
-                    &tid_bg,
+                let callback_payload = BackgroundCallbackPayload {
+                    target_name: name_bg,
+                    target_alias: alias_bg,
                     status,
                     turns,
-                    &outcome.output,
-                    err_for_cb.as_deref(),
-                );
+                    output: outcome.output,
+                    error: err_for_cb,
+                    started_config_revision,
+                };
                 let rt_cb = rt_bg.clone();
                 let app_cb = app_bg.clone();
                 let tid_cb = tid_bg.clone();
@@ -1723,7 +1848,7 @@ impl OrchestratorRuntime {
                         cmd_tid_bg,
                         tid_cb,
                         generation,
-                        callback_msg,
+                        callback_payload,
                     )
                     .await;
                 });
@@ -1776,7 +1901,7 @@ impl OrchestratorRuntime {
             (false, None)
         };
 
-        let report = self.build_session_report(
+        let mut report = self.build_session_report(
             &thread_id,
             &target_alias,
             &effective_kind,
@@ -1790,6 +1915,9 @@ impl OrchestratorRuntime {
             background,
             notify_on_complete,
         );
+        if let Some(reminder) = active_config.and_then(build_compact_stage_reminder) {
+            report["stage_reminder"] = json!(reminder);
+        }
         if report.get("status").and_then(Value::as_str) != Some("running") {
             self.mark_result_delivered(&thread_id, Some(generation));
         }
@@ -2224,6 +2352,8 @@ impl OrchestratorRuntime {
                 notify_on_complete,
                 result_delivered: false,
                 active_waiters: 0,
+                last_role_note: None,
+                last_self_planning: false,
                 signal_tx: tx,
             }
         });
@@ -2235,6 +2365,8 @@ impl OrchestratorRuntime {
             entry.commander_thread_id = commander_thread_id.to_string();
             entry.activity_id = uuid::Uuid::new_v4().to_string();
             entry.turns = 0;
+            entry.last_role_note = None;
+            entry.last_self_planning = false;
         }
         entry.activity_started_at = now;
         entry.last_start_item_id = last_item_id;
@@ -2467,6 +2599,16 @@ impl OrchestratorRuntime {
     }
 }
 
+struct BackgroundCallbackPayload {
+    target_name: String,
+    target_alias: String,
+    status: DelegationStatus,
+    turns: u32,
+    output: String,
+    error: Option<String>,
+    started_config_revision: u64,
+}
+
 /// Waits for the commander session to become idle (up to `CALLBACK_WAIT_TIMEOUT`), atomically
 /// claims `result_delivered = true` (skipping if already read via `status`/`read`), and delivers
 /// the `[后台委派已完成]` notification cleanly to either a live CLI PTY or a normal AI thread.
@@ -2476,7 +2618,7 @@ async fn deliver_background_completion_callback(
     commander_thread_id: String,
     driven_thread_id: String,
     generation: u64,
-    message: String,
+    payload: BackgroundCallbackPayload,
 ) {
     // Give any active synchronous `action_run` / `action_status` waiter a brief window to read
     // the terminal status and mark `result_delivered = true`, preventing duplicate callbacks.
@@ -2580,6 +2722,28 @@ async fn deliver_background_completion_callback(
         if !rt.claim_callback_delivery(&driven_thread_id, generation) {
             return;
         }
+
+        let live_config = rt.get_session_config(&commander_thread_id);
+        let active_threads = if live_config.as_ref().is_some_and(|c| c.enabled) {
+            rt.active_sticky_threads_for(&commander_thread_id)
+        } else {
+            HashMap::new()
+        };
+        let config_update_notice = build_callback_config_update_notice(
+            payload.started_config_revision,
+            live_config.as_ref(),
+            &active_threads,
+        );
+        let message = format_background_completion_callback(
+            &payload.target_name,
+            &payload.target_alias,
+            &driven_thread_id,
+            payload.status,
+            payload.turns,
+            &payload.output,
+            payload.error.as_deref(),
+            config_update_notice.as_deref(),
+        );
 
         match target {
             DeliveryTarget::LiveTerminal(terminals) => {
@@ -2700,10 +2864,13 @@ pub fn start(app: &AppHandle) {
     }
 }
 
-/// For `AgentKind::Antigravity` ACP chat threads: if `thread_id` has an enabled
-/// `SessionDelegateConfig` whose `revision` hasn't been injected yet, marks it injected
-/// and returns the concise commander guidance block to prepend cleanly.
-pub fn acp_prompt_prefix_if_needed(app: &AppHandle, thread_id: &str) -> Option<String> {
+/// For `AgentKind::Antigravity` ACP chat threads: if `thread_id` needs an initial commander brief,
+/// a config-revision update brief, or a one-shot revocation notice after disable/clear, records
+/// the new revision and returns `(prev_revision, applied_revision, prefix)` so callers can CAS-roll back on failure.
+pub fn acp_prompt_prefix_if_needed(
+    app: &AppHandle,
+    thread_id: &str,
+) -> Option<(Option<u64>, Option<u64>, String)> {
     let rt = app.try_state::<Arc<OrchestratorRuntime>>()?;
     let config = rt.get_session_config(thread_id);
     let active_threads = if config.as_ref().is_some_and(|c| c.enabled) {
@@ -2712,22 +2879,388 @@ pub fn acp_prompt_prefix_if_needed(app: &AppHandle, thread_id: &str) -> Option<S
         HashMap::new()
     };
     rt.acp_briefs
-        .prefix_if_needed(config.as_ref(), &active_threads)
+        .prefix_if_needed(thread_id, config.as_ref(), &active_threads)
 }
 
-/// Builds a concise, crystal-clear Chinese commander brief describing available targets
-/// (with explicit session-continuation mode & bound thread ID), optional participation-stage
-/// boundaries (`当前会话负责` vs `驱动目标会话负责` + stage note), and `nova_delegate` usage.
+/// Atomically restores `prev_rev` when an ACP turn fails, errors, or is cancelled,
+/// ONLY if the tracked revision still matches `expected_applied_rev` (CAS preemption guard).
+pub fn acp_rollback_brief(
+    app: &AppHandle,
+    thread_id: &str,
+    expected_applied_rev: Option<u64>,
+    prev_rev: Option<u64>,
+) {
+    if let Some(rt) = app.try_state::<Arc<OrchestratorRuntime>>() {
+        rt.acp_briefs
+            .rollback(thread_id, expected_applied_rev, prev_rev);
+    }
+}
+
+/// Clears tracked ACP brief state whenever a brand-new ACP session is created so the new
+/// session immediately receives the current commander brief on its first turn.
+pub fn acp_clear_brief(app: &AppHandle, thread_id: &str) {
+    if let Some(rt) = app.try_state::<Arc<OrchestratorRuntime>>() {
+        rt.acp_briefs.clear_thread(thread_id);
+    }
+}
+
+fn is_planning_stage_text(name: &str, note: &str) -> bool {
+    let combined = format!("{name} {note}");
+    let lower = combined.to_ascii_lowercase();
+    combined.contains("规划")
+        || combined.contains("方案")
+        || combined.contains("设计")
+        || lower.contains("plan")
+}
+
+pub(crate) fn has_self_planning_stage(config: &SessionDelegateConfig) -> bool {
+    config.stages.iter().any(|s| {
+        s.owner == DelegateStageOwner::SelfSession && is_planning_stage_text(&s.name, &s.note)
+    })
+}
+
+pub(crate) fn effective_target_role_note(raw_role_note: &str, self_planning: bool) -> String {
+    let trimmed = raw_role_note.trim();
+    if self_planning && trimmed.contains("自主规划") {
+        SELF_PLANNING_TARGET_OVERRIDE_NOTE.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn build_target_role_prompt_block(
+    target_name: &str,
+    is_first_turn: bool,
+    prev_role_note: Option<&str>,
+    prev_self_planning: bool,
+    current_role_note: Option<&str>,
+    current_self_planning: bool,
+) -> Option<String> {
+    let normalized_curr = current_role_note.map(str::trim).filter(|s| !s.is_empty());
+    let has_no_replan_guard = |s: &str| {
+        s.contains("不要自行重新规划")
+            || s.contains("不要擅自重新规划")
+            || s.contains("不要擅自另起炉灶")
+    };
+    if is_first_turn {
+        let mut lines = Vec::new();
+        if let Some(role) = normalized_curr {
+            lines.push(role.to_string());
+        }
+        if current_self_planning && !lines.iter().any(|l| has_no_replan_guard(l)) {
+            lines.push(SELF_PLANNING_TARGET_OVERRIDE_NOTE.to_string());
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(format!("[角色说明 · {target_name}]\n{}", lines.join("\n")))
+        }
+    } else {
+        let normalized_prev = prev_role_note.map(str::trim).filter(|s| !s.is_empty());
+        let role_changed = normalized_curr != normalized_prev;
+        let switched_to_self_planning = !prev_self_planning && current_self_planning;
+        if !role_changed && !switched_to_self_planning {
+            return None;
+        }
+        let mut lines = Vec::new();
+        if let Some(role) = normalized_curr {
+            lines.push(role.to_string());
+        }
+        if current_self_planning && !lines.iter().any(|l| has_no_replan_guard(l)) {
+            lines.push(
+                "最新分工已改为由主模型负责规划方案；请立即停止自主规划，严格按主模型给出的方案与步骤执行。"
+                    .to_string(),
+            );
+        } else if lines.is_empty() && role_changed {
+            lines.push("协作分工已更新，请严格按主模型下方给出的最新指令执行。".to_string());
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "[协作分工已更新 · {target_name}]\n{}",
+                lines.join("\n")
+            ))
+        }
+    }
+}
+
+pub(crate) fn stage_owner_label(owner: DelegateStageOwner) -> &'static str {
+    match owner {
+        DelegateStageOwner::SelfSession => "主模型（当前会话）亲自负责，严禁委派给目标",
+        DelegateStageOwner::Target => "交给目标协作者执行",
+    }
+}
+
+pub(crate) fn build_stage_enforcement_rule(config: &SessionDelegateConfig) -> Option<String> {
+    if !config
+        .stages
+        .iter()
+        .any(|s| s.owner == DelegateStageOwner::SelfSession)
+    {
+        return None;
+    }
+
+    let leading_self: Vec<String> = config
+        .stages
+        .iter()
+        .enumerate()
+        .take_while(|(_, s)| s.owner == DelegateStageOwner::SelfSession)
+        .map(|(idx, s)| format!("第 {} 阶段「{}」", idx + 1, s.name))
+        .collect();
+
+    let constraint = if !leading_self.is_empty() {
+        format!(
+            "硬性分工约束：标注 [主模型/当前会话亲自负责] 的阶段（如 {}）必须先由你自己亲自调研、分析与规划并产出完整明确的结果/方案，再将你的方案与执行指令通过 nova_delegate 交给目标模型执行后续阶段；严禁跳过你自己负责的阶段、严禁把原始需求直接甩给目标模型去规划或代做！",
+            leading_self.join("、")
+        )
+    } else {
+        let self_stages: Vec<String> = config
+            .stages
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.owner == DelegateStageOwner::SelfSession)
+            .map(|(idx, s)| format!("第 {} 阶段「{}」", idx + 1, s.name))
+            .collect();
+        format!(
+            "硬性分工约束：标注 [主模型/当前会话亲自负责] 的阶段（{}）必须先由你自己亲自调研、分析与规划并产出完整明确的结果/方案，再将你的方案与执行指令通过 nova_delegate 交给目标模型执行后续阶段；严禁跳过你自己负责的阶段、严禁把原始需求直接甩给目标模型去规划或代做！",
+            self_stages.join("、")
+        )
+    };
+    Some(format!(
+        "{constraint}\n若目标角色说明与上述阶段分工存在冲突，一律以阶段分工为准。"
+    ))
+}
+
+pub(crate) fn build_compact_stage_reminder(config: &SessionDelegateConfig) -> Option<String> {
+    if !config.enabled
+        || !config
+            .stages
+            .iter()
+            .any(|s| s.owner == DelegateStageOwner::SelfSession)
+    {
+        return None;
+    }
+    let primary_alias = config
+        .targets
+        .first()
+        .map(|t| t.alias.as_str())
+        .unwrap_or("目标");
+    let summary = config
+        .stages
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| match s.owner {
+            DelegateStageOwner::SelfSession => {
+                format!("{}.[主模型亲自负责]{}", idx + 1, s.name)
+            }
+            DelegateStageOwner::Target => {
+                let who = if s.target_alias.trim().is_empty() {
+                    primary_alias
+                } else {
+                    s.target_alias.trim()
+                };
+                format!("{}.[驱动{}执行]{}", idx + 1, who, s.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" → ");
+    Some(format!(
+        "当前分工（第 {} 版）：{summary}。标注[主模型亲自负责]的阶段必须由当前会话亲自完成，严禁委派给目标。",
+        config.revision
+    ))
+}
+
+fn format_target_json(
+    target: &DelegateTarget,
+    active_sticky: &HashMap<String, String>,
+    self_planning: bool,
+) -> Value {
+    let bound_tid = match target.mode {
+        DelegateTargetMode::ExistingThread => {
+            (!target.target_thread_id.is_empty()).then(|| target.target_thread_id.clone())
+        }
+        DelegateTargetMode::Model => active_sticky
+            .get(&target.alias.to_ascii_lowercase())
+            .cloned(),
+    };
+    json!({
+        "id": target.id,
+        "alias": target.alias,
+        "name": target.name,
+        "mode": target.mode,
+        "runner": target.runner.as_str(),
+        "model": target.model,
+        "reasoning_effort": target.reasoning_effort,
+        "target_thread_id": target.target_thread_id,
+        "role_note": effective_target_role_note(&target.role_note, self_planning),
+        "reuse_session": target.reuse_session,
+        "auto_confirm": target.auto_confirm,
+        "session_id": bound_tid,
+        "thread_id": bound_tid,
+    })
+}
+
+pub(crate) fn format_get_config_payload(
+    commander_thread_id: Option<&str>,
+    session_config: Option<&SessionDelegateConfig>,
+    active_sticky: &HashMap<String, String>,
+) -> Value {
+    let Some(cfg) = session_config else {
+        return json!({
+            "commander_thread_id": commander_thread_id,
+            "enabled": false,
+            "targets": [],
+            "stages": [],
+            "stage_enforcement_rule": "当前会话未启用跨会话指挥配置。",
+        });
+    };
+    let self_planning = has_self_planning_stage(cfg);
+    let targets: Vec<Value> = cfg
+        .targets
+        .iter()
+        .map(|t| format_target_json(t, active_sticky, self_planning))
+        .collect();
+    let stages: Vec<Value> = cfg
+        .stages
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "owner": s.owner,
+                "owner_label": stage_owner_label(s.owner),
+                "target_alias": s.target_alias,
+                "note": s.note,
+            })
+        })
+        .collect();
+    let stage_enforcement_rule = build_stage_enforcement_rule(cfg).unwrap_or_else(|| {
+        if cfg.stages.is_empty() {
+            "当前未配置固定阶段分工，可按任务需要灵活调用 nova_delegate 并验收结果。".to_string()
+        } else {
+            "请严格按各阶段归属协作执行，结果须由当前会话检查验收。若目标角色说明与阶段分工存在冲突，一律以阶段分工为准。".to_string()
+        }
+    });
+    let mut payload = json!({
+        "commander_thread_id": cfg.thread_id,
+        "enabled": cfg.enabled,
+        "revision": cfg.revision,
+        "updated_at": cfg.updated_at,
+        "targets": targets,
+        "stages": stages,
+        "stage_enforcement_rule": stage_enforcement_rule,
+    });
+    if cfg.enabled {
+        payload["brief"] = json!(build_commander_brief(cfg, active_sticky, cfg.revision > 1));
+    }
+    payload
+}
+
+pub(crate) fn build_brief_payload_for_config(
+    config: Option<&SessionDelegateConfig>,
+    active_threads: &HashMap<String, String>,
+    last_sent_revision: Option<u64>,
+) -> Option<DelegateBriefPayload> {
+    match config {
+        Some(cfg) if cfg.enabled => {
+            if last_sent_revision == Some(cfg.revision) {
+                return None;
+            }
+            let is_update = last_sent_revision.is_some() || cfg.revision > 1;
+            Some(DelegateBriefPayload {
+                revision: cfg.revision,
+                enabled: true,
+                brief: build_commander_brief(cfg, active_threads, is_update),
+            })
+        }
+        _ => {
+            if last_sent_revision.is_some_and(|rev| rev > 0) {
+                Some(DelegateBriefPayload {
+                    revision: 0,
+                    enabled: false,
+                    brief: DELEGATE_REVOCATION_NOTICE.to_string(),
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Builds a concise, unambiguous Chinese commander brief that puts mandatory stage ownership
+/// FIRST (with hard guardrails forbidding delegation of `SelfSession` stages), sanitizes any
+/// conflicting `"自主规划"` target role notes when the main model owns planning, lists targets
+/// with session-continuation rules, and concludes with `nova_delegate` usage.
 pub fn build_commander_brief(
     config: &SessionDelegateConfig,
     active_threads: &HashMap<String, String>,
+    is_update: bool,
 ) -> String {
-    let mut lines = Vec::with_capacity(6 + config.targets.len() + config.stages.len());
-    lines.push(
-        "[会话内指挥协作者] 当前会话已开启跨会话指挥：你可直接调用 `nova_delegate` 驱动其他 Nova 会话干活，拿到结果后由你验收并决定下一步。"
-            .to_string(),
-    );
+    let mut lines = Vec::with_capacity(10 + config.targets.len() + config.stages.len());
 
+    if is_update {
+        lines.push(format!(
+            "[会话内指挥配置已更新 · 第 {} 版] 请立即以本条最新分工为准，完全覆盖此前对话中所有旧的阶段约定与协作方式。",
+            config.revision
+        ));
+    }
+
+    if config.stages.is_empty() {
+        lines.push(
+            "[会话内指挥协作者] 当前会话已开启跨会话指挥：你可调用 `nova_delegate` 驱动其他 Nova 会话执行子任务，拿到结果后由你验收并决定下一步。"
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "[会话内指挥协作者] 当前会话已开启跨会话指挥：请严格遵守下方阶段分工，仅在归属目标的阶段调用 `nova_delegate` 驱动目标 Nova 会话，拿到结果后由你验收并决定下一步。"
+                .to_string(),
+        );
+    }
+
+    let self_planning = has_self_planning_stage(config);
+
+    // 1. Put mandatory stage ownership FIRST (before target list and tool examples).
+    if !config.stages.is_empty() {
+        let primary_alias = config
+            .targets
+            .first()
+            .map(|t| t.alias.as_str())
+            .unwrap_or("目标");
+        lines.push("【强制阶段分工】（请严格按归属与顺序执行）：".to_string());
+        for (idx, s) in config.stages.iter().enumerate() {
+            let owner_tag = match s.owner {
+                DelegateStageOwner::SelfSession => {
+                    "[主模型/当前会话亲自负责 — 严禁委派给目标]".to_string()
+                }
+                DelegateStageOwner::Target => {
+                    let who = if s.target_alias.trim().is_empty() {
+                        primary_alias
+                    } else {
+                        s.target_alias.trim()
+                    };
+                    format!("[驱动 {who} 执行]")
+                }
+            };
+            if s.note.trim().is_empty() {
+                lines.push(format!("{}. {owner_tag} {}", idx + 1, s.name));
+            } else {
+                lines.push(format!(
+                    "{}. {owner_tag} {} — {}",
+                    idx + 1,
+                    s.name,
+                    truncate_preview(&s.note, 100)
+                ));
+            }
+        }
+        if let Some(rule) = build_stage_enforcement_rule(config) {
+            lines.push(rule);
+        } else {
+            lines.push("若目标角色说明与上述阶段分工存在冲突，一律以阶段分工为准。".to_string());
+        }
+    }
+
+    // 2. Configured targets (sanitizing conflicting `"自主规划"` notes when main model plans).
     if config.targets.is_empty() {
         lines.push(
             "可指挥目标：未预设固定目标（可先调 `nova_delegate(action=\"list_models\")` 或 `list_sessions` 选择模型或已有会话；同一目标多次调用默认续聊原会话，仅需全新会话时传 `new_session=true`）。"
@@ -2736,10 +3269,11 @@ pub fn build_commander_brief(
     } else {
         lines.push("可指挥目标：".to_string());
         for t in &config.targets {
-            let role_suffix = if t.role_note.trim().is_empty() {
+            let effective_role = effective_target_role_note(&t.role_note, self_planning);
+            let role_suffix = if effective_role.is_empty() {
                 String::new()
             } else {
-                format!(" — {}", truncate_preview(&t.role_note, 100))
+                format!(" — {}", truncate_preview(&effective_role, 100))
             };
             let line = match t.mode {
                 DelegateTargetMode::ExistingThread => {
@@ -2782,38 +3316,7 @@ pub fn build_commander_brief(
         }
     }
 
-    if !config.stages.is_empty() {
-        let primary_alias = config
-            .targets
-            .first()
-            .map(|t| t.alias.as_str())
-            .unwrap_or("目标");
-        lines.push("参与阶段分工（请严格按边界协作）：".to_string());
-        for (idx, s) in config.stages.iter().enumerate() {
-            let owner_tag = match s.owner {
-                DelegateStageOwner::SelfSession => "[当前会话负责]".to_string(),
-                DelegateStageOwner::Target => {
-                    let who = if s.target_alias.trim().is_empty() {
-                        primary_alias
-                    } else {
-                        s.target_alias.trim()
-                    };
-                    format!("[驱动 {who} 负责]")
-                }
-            };
-            if s.note.trim().is_empty() {
-                lines.push(format!("{}. {owner_tag} {}", idx + 1, s.name));
-            } else {
-                lines.push(format!(
-                    "{}. {owner_tag} {} — {}",
-                    idx + 1,
-                    s.name,
-                    truncate_preview(&s.note, 100)
-                ));
-            }
-        }
-    }
-
+    // 3. Tool call usage & background callback guidance.
     if let Some(first) = config.targets.first() {
         let cont_hint = if first.mode == DelegateTargetMode::ExistingThread || first.reuse_session {
             "多次调用默认自动续聊原会话保留上下文（仅明确需要全新空白会话时才传 `new_session=true`）"
@@ -2821,12 +3324,12 @@ pub fn build_commander_brief(
             "该目标默认每次新建子会话（如需针对某次结果追问，可显式传其 `session_id`）"
         };
         lines.push(format!(
-            "使用方式：调用 `nova_delegate(action=\"run\", worker=\"{}\", prompt=\"清晰任务与验收标准\")`（省略 `worker` 默认驱动 `{}`）；{cont_hint}；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `status` / `read`。",
+            "使用方式：完成你自己负责的阶段后，再调用 `nova_delegate(action=\"run\", worker=\"{}\", prompt=\"清晰方案/任务与验收标准\")`（省略 `worker` 默认驱动 `{}`）；{cont_hint}；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `status` / `read`。",
             first.alias, first.alias
         ));
     } else {
         lines.push(
-            "使用方式：调用 `nova_delegate(action=\"run\", model=\"...\", prompt=\"清晰任务与验收标准\")` 或指定 `session_id` 驱动目标会话；同一目标默认续聊原会话（仅明确需要全新空白会话时传 `new_session=true`）；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `status` / `read`。"
+            "使用方式：完成你自己负责的阶段后，再调用 `nova_delegate(action=\"run\", model=\"...\", prompt=\"清晰方案/任务与验收标准\")` 或指定 `session_id` 驱动目标会话；同一目标默认续聊原会话（仅明确需要全新空白会话时传 `new_session=true`）；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `status` / `read`。"
                 .to_string(),
         );
     }
@@ -3188,7 +3691,7 @@ fn truncate_tail(text: &str, max_chars: usize) -> String {
 pub fn lyra_delegate_tool_definition() -> Tool {
     Tool {
         name: "nova_delegate",
-        description: "在当前会话内指挥并驱动 Nova 中的其他模型会话（如 GPT/Codex、Claude、DeepSeek 或 Antigravity ACP）或已有会话执行子任务并回收结果。支持省略 worker 自动使用当前会话主目标，也可直接传 model 或 session_id。".into(),
+        description: "在当前会话内指挥并驱动 Nova 中的其他模型会话（如 GPT/Codex、Claude、DeepSeek 或 Antigravity ACP）或已有会话执行子任务并回收结果。调用前必须严格遵守当前会话配置的阶段分工（stages 归属，可通过 action=get_config 查看）：标注为主模型/当前会话亲自负责（owner=self）的阶段（如方案规划、架构设计或验收）必须由你自己亲自完成，严禁委派给目标模型代做；仅将归属目标（owner=target）的阶段连同你的明确方案与指令交给目标执行。支持省略 worker 自动使用当前会话主目标，也可直接传 model 或 session_id。".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -3196,7 +3699,7 @@ pub fn lyra_delegate_tool_definition() -> Tool {
                     "type": "string",
                     "enum": ["get_config", "list_models", "list_sessions", "run", "status", "read", "cancel", "close"],
                     "default": "run",
-                    "description": "操作类型：get_config=查看当前会话指挥配置与已绑定会话，list_models=查看可用模型，list_sessions=列出可驱动的已有 Nova 会话，run=驱动目标模型或已有会话执行任务并等待结果，status=查询/继续等待运行中会话，read=读取会话最近轮次正文，cancel=中止执行，close=关闭跟踪"
+                    "description": "操作类型：get_config=查看当前会话指挥配置、强制阶段分工归属与已绑定会话，list_models=查看可用模型，list_sessions=列出可驱动的已有 Nova 会话，run=驱动目标模型或已有会话执行任务并等待结果，status=查询/继续等待运行中会话，read=读取会话最近轮次正文，cancel=中止执行，close=关闭跟踪"
                 },
                 "worker": {
                     "type": "string",
@@ -3234,7 +3737,7 @@ pub fn lyra_delegate_tool_definition() -> Tool {
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "派发给目标会话的清晰任务指令、约束与验收标准（action=run 时必填）"
+                    "description": "派发给目标会话的清晰任务指令、主模型已确认的方案/约束与验收标准（action=run 时必填；严禁把主模型亲自负责的规划阶段直接甩给目标）"
                 },
                 "system_prompt": {
                     "type": "string",
@@ -3294,23 +3797,63 @@ pub fn lyra_delegate_tool_definition() -> Tool {
     }
 }
 
-/// Returns `nova_delegate` tool + concise commander brief ONLY when `thread_id` has an
-/// enabled `SessionDelegateConfig`. Returns `(vec![], String::new())` for all other threads.
+/// Returns `nova_delegate` tool + dynamic-prompt commander brief when `thread_id` has an enabled
+/// `SessionDelegateConfig`.
+///
+/// Once a thread has enabled delegation at least once, `thread_id` is frozen in
+/// `LYRA_FROZEN_TOOL_THREADS` so disabling (and re-enabling) mid-session keeps the byte-identical
+/// `nova_delegate` tool schema in the cached LLM prefix (zero KV prefix-cache invalidation):
+/// - Never-enabled thread -> `(vec![], String::new())` (zero extra tokens for normal chats).
+/// - Currently enabled -> freezes `thread_id`, updates `LYRA_BRIEF_REVISIONS`, returns tool + brief.
+/// - Frozen & now disabled/cleared -> keeps the frozen tool definition, emits a one-shot
+///   `DELEGATE_REVOCATION_NOTICE` in `dynamic_prompt` on the first turn after disable, then
+///   `String::new()` on subsequent disabled turns.
 pub fn lyra_tools_for(thread_id: &str) -> (Vec<Tool>, String) {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return (Vec::new(), String::new());
+    }
     let config = lyra_session_configs()
         .read()
         .ok()
-        .and_then(|map| map.get(thread_id).cloned())
+        .and_then(|map| map.get(tid).cloned())
         .filter(|cfg| cfg.enabled);
+
+    let mut frozen_guard = lyra_frozen_tool_threads().lock().unwrap();
+    let mut rev_guard = lyra_brief_revisions().lock().unwrap();
+    let prev_rev = rev_guard.get(tid).copied();
+    let was_frozen = frozen_guard.contains(tid);
+
     let Some(config) = config else {
+        if prev_rev.is_some_and(|r| r > 0) {
+            rev_guard.remove(tid);
+            let tools = if was_frozen {
+                vec![lyra_delegate_tool_definition()]
+            } else {
+                Vec::new()
+            };
+            return (tools, format!("\n\n{DELEGATE_REVOCATION_NOTICE}"));
+        }
+        if was_frozen {
+            return (vec![lyra_delegate_tool_definition()], String::new());
+        }
         return (Vec::new(), String::new());
     };
+
+    frozen_guard.insert(tid.to_string());
+    let is_update = prev_rev.is_some_and(|r| r != config.revision)
+        || config.revision > 1
+        || (was_frozen && prev_rev.is_none());
+    rev_guard.insert(tid.to_string(), config.revision);
+    drop(rev_guard);
+    drop(frozen_guard);
+
     let active_threads = GLOBAL_APP
         .get()
         .and_then(|app| app.try_state::<Arc<OrchestratorRuntime>>())
-        .map(|rt| rt.active_sticky_threads_for(thread_id))
+        .map(|rt| rt.active_sticky_threads_for(tid))
         .unwrap_or_default();
-    let brief = build_commander_brief(&config, &active_threads);
+    let brief = build_commander_brief(&config, &active_threads, is_update);
     (vec![lyra_delegate_tool_definition()], format!("\n\n{brief}"))
 }
 
@@ -3321,6 +3864,9 @@ pub async fn execute_lyra_delegate(
     cancelled: Arc<AtomicBool>,
     on_progress: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Result<String, String> {
+    if should_block_disabled_lyra_delegate_call(thread_id, &args) {
+        return Err(DELEGATE_DISABLED_BLOCK_ERROR.to_string());
+    }
     let app = GLOBAL_APP
         .get()
         .ok_or_else(|| "会话指挥运行时尚未初始化".to_string())?;

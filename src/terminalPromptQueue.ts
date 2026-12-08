@@ -1,6 +1,7 @@
 import { createEffect, createRoot, createSignal, untrack } from "solid-js";
-import { formatTerminalPromptWithPaths } from "./agyTerminalPrompt";
+import { formatTerminalPromptWithPaths, isAgySlashUiCommand } from "./agyTerminalPrompt";
 import { api } from "./ipc";
+import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
 import { state } from "./store";
 import { getTerminalGroup, registerTerminalReclaimGuard, sendTerminalInput } from "./terminalSessions";
 import type { PromptImage } from "./types";
@@ -257,12 +258,38 @@ async function fallbackDispatchTerminalItem(
   }
   const payload = formatTerminalPromptWithPaths(item.text, paths);
   if (!payload) return false;
-  const isDevin = untrack(
-    () => state.threads?.find((t) => t.id === item.threadId)?.terminalConfig?.mode === "devin",
-  );
+  const threadMeta = untrack(() => state.threads?.find((t) => t.id === item.threadId));
+  const isDevin = threadMeta?.terminalConfig?.mode === "devin";
+  const isAgy =
+    tab.cliKind === "antigravity" ||
+    threadMeta?.terminalConfig?.mode === "antigravity" ||
+    !!threadMeta?.terminalConfig?.agyAccountId ||
+    !!threadMeta?.agyConversationId;
   const submitMode: boolean | "steer" =
     steerNow && !isDevin && untrack(() => !!state.running[item.threadId]) ? "steer" : true;
-  return sendTerminalInput(tab, payload, { submit: submitMode, useTerminalPaste: false });
+  const isClearCmd = /^\/clear(?:\s|$)/i.test(payload.trim());
+  let outboundPayload = payload;
+  let preparedBrief: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null = null;
+  if (isAgy && !isAgySlashUiCommand(payload)) {
+    preparedBrief = await prepareTerminalPromptWithDelegateBrief(item.threadId, payload);
+    outboundPayload = preparedBrief.payload;
+  }
+  let ok = false;
+  try {
+    ok = await sendTerminalInput(tab, outboundPayload, { submit: submitMode, useTerminalPaste: false });
+  } catch (err) {
+    preparedBrief?.rollback();
+    throw err;
+  }
+  if (!ok) {
+    preparedBrief?.rollback();
+  } else {
+    preparedBrief?.commit();
+    if (isAgy && isClearCmd) {
+      resetBriefSentRevision(item.threadId);
+    }
+  }
+  return ok;
 }
 
 export async function dispatchTerminalQueuedPrompt(

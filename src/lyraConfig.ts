@@ -315,6 +315,84 @@ export function parseMcpServers(text: string): Record<string, any> {
 }
 
 export type McpServerDraft = { name: string; json: string };
+export type KvRow = Kv;
+export type McpTransportKind = "stdio" | "http";
+
+export type McpServerFormState = {
+  name: string;
+  enabled: boolean;
+  transport: McpTransportKind;
+  command: string;
+  args: string[];
+  cwd: string;
+  env: KvRow[];
+  url: string;
+  headers: KvRow[];
+  startupTimeoutMs: string;
+  requestTimeoutMs: string;
+  readOnlyTools: string[];
+  extraFields: Record<string, unknown>;
+};
+
+const MCP_KNOWN_KEYS = new Set([
+  "enabled",
+  "disabled",
+  "command",
+  "args",
+  "env",
+  "cwd",
+  "url",
+  "headers",
+  "startup_timeout_ms",
+  "request_timeout_ms",
+  "readOnlyTools",
+]);
+
+function cloneUnknown<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    return value;
+  }
+}
+
+function uniqueMcpName(base: string, existingNames: Iterable<string>): string {
+  const taken = new Set(Array.from(existingNames, (item) => item.trim()).filter(Boolean));
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n++) {
+    const candidate = `${base}-${n}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+export function createStdioMcpStarterDraft(existingNames: string[] = []): McpServerDraft {
+  return {
+    name: uniqueMcpName("local-mcp", existingNames),
+    json: JSON.stringify(
+      {
+        command: "npx",
+        args: ["-y", "@modelcontextprotocol/server-everything"],
+        enabled: true,
+      },
+      null,
+      2,
+    ),
+  };
+}
+
+export function createHttpMcpStarterDraft(existingNames: string[] = []): McpServerDraft {
+  return {
+    name: uniqueMcpName("remote-mcp", existingNames),
+    json: JSON.stringify(
+      {
+        url: "https://example.com/mcp",
+        enabled: true,
+      },
+      null,
+      2,
+    ),
+  };
+}
 
 /** Each editor accepts a server object, a single named server, or a mcpServers wrapper. */
 export function parseMcpServer(text: string): { root: Record<string, any>; server: Record<string, any>; name?: string } {
@@ -330,6 +408,187 @@ export function parseMcpServer(text: string): { root: Record<string, any>; serve
   const [name, server] = Object.entries(map)[0];
   if (!isObject(server)) throw new Error("MCP 服务器配置必须是 JSON 对象。");
   return { root, server, name };
+}
+
+export function mcpFormFromDraft(draft: McpServerDraft): McpServerFormState | null {
+  let parsed: { root: Record<string, any>; server: Record<string, any>; name?: string };
+  try {
+    parsed = parseMcpServer(draft.json);
+  } catch {
+    return null;
+  }
+  const server = parsed.server;
+  const hasCommand = Object.hasOwn(server, "command");
+  const hasUrl = Object.hasOwn(server, "url");
+  const hasHeaders = Object.hasOwn(server, "headers");
+  const transport: McpTransportKind = (hasUrl && !hasCommand) || (!hasCommand && hasHeaders) ? "http" : "stdio";
+  const enabled = server.enabled === undefined ? server.disabled !== true : server.enabled !== false;
+  const extraFields: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(server)) {
+    if (!MCP_KNOWN_KEYS.has(key)) extraFields[key] = cloneUnknown(value);
+  }
+  return {
+    name: draft.name.trim() ? draft.name : (parsed.name ?? draft.name),
+    enabled,
+    transport,
+    command: typeof server.command === "string" ? server.command : "",
+    args: Array.isArray(server.args) ? server.args.map((arg) => (typeof arg === "string" ? arg : showValue(arg))) : [],
+    cwd: typeof server.cwd === "string" ? server.cwd : "",
+    env: toKv(server.env),
+    url: typeof server.url === "string" ? server.url : "",
+    headers: toKv(server.headers),
+    startupTimeoutMs: server.startup_timeout_ms !== undefined && server.startup_timeout_ms !== null ? String(server.startup_timeout_ms) : "",
+    requestTimeoutMs: server.request_timeout_ms !== undefined && server.request_timeout_ms !== null ? String(server.request_timeout_ms) : "",
+    readOnlyTools: Array.isArray(server.readOnlyTools)
+      ? server.readOnlyTools.filter((tool): tool is string => typeof tool === "string")
+      : [],
+    extraFields,
+  };
+}
+
+function parseTimeoutInput(raw: string): number | string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : trimmed;
+}
+
+function stringMapFromKv(rows: KvRow[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const row of rows) {
+    const key = row.key.trim();
+    if (key) out[key] = row.value;
+  }
+  return out;
+}
+
+export function mcpDraftFromForm(form: McpServerFormState): McpServerDraft {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(form.extraFields ?? {})) {
+    if (!MCP_KNOWN_KEYS.has(key)) out[key] = cloneUnknown(value);
+  }
+  if (form.transport === "stdio") {
+    out.command = form.command;
+    if (form.args.length > 0) out.args = [...form.args];
+    if (form.cwd.trim()) out.cwd = form.cwd;
+    const env = stringMapFromKv(form.env);
+    if (Object.keys(env).length > 0) out.env = env;
+  } else {
+    out.url = form.url.trim();
+    const headers = stringMapFromKv(form.headers);
+    if (Object.keys(headers).length > 0) out.headers = headers;
+  }
+  out.enabled = form.enabled;
+  const startupTimeout = parseTimeoutInput(form.startupTimeoutMs);
+  if (startupTimeout !== undefined) out.startup_timeout_ms = startupTimeout;
+  const requestTimeout = parseTimeoutInput(form.requestTimeoutMs);
+  if (requestTimeout !== undefined) out.request_timeout_ms = requestTimeout;
+  if (form.readOnlyTools.length > 0) out.readOnlyTools = [...form.readOnlyTools];
+  return {
+    name: form.name,
+    json: JSON.stringify(out, null, 2),
+  };
+}
+
+export function mcpServerSummary(draft: McpServerDraft): { transport: "stdio" | "http" | "unknown"; endpoint: string; enabled: boolean } {
+  let parsed: { root: Record<string, any>; server: Record<string, any>; name?: string };
+  try {
+    parsed = parseMcpServer(draft.json);
+  } catch {
+    return { transport: "unknown", endpoint: "", enabled: true };
+  }
+  const server = parsed.server;
+  const enabled = server.enabled === undefined ? server.disabled !== true : server.enabled !== false;
+  const hasCommand = typeof server.command === "string";
+  const hasUrl = typeof server.url === "string";
+  if (hasCommand && !Object.hasOwn(server, "url")) {
+    const args = Array.isArray(server.args) ? server.args.filter((a): a is string => typeof a === "string") : [];
+    const endpoint = [server.command.trim(), ...args].filter(Boolean).join(" ");
+    return { transport: "stdio", endpoint, enabled };
+  }
+  if (hasUrl && !Object.hasOwn(server, "command")) {
+    return { transport: "http", endpoint: server.url.trim(), enabled };
+  }
+  return { transport: "unknown", endpoint: "", enabled };
+}
+
+export function validateMcpServerDraft(draft: McpServerDraft, allDrafts: McpServerDraft[], index: number): string | null {
+  let parsed: { root: Record<string, any>; server: Record<string, any>; name?: string };
+  try {
+    parsed = parseMcpServer(draft.json);
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+  const name = draft.name.trim() ? draft.name : (parsed.name ?? "");
+  if (!name.trim()) return "MCP 服务器名称不能为空。";
+  for (let i = 0; i < allDrafts.length; i++) {
+    if (i === index) continue;
+    const other = allDrafts[i];
+    let otherName = other.name.trim() ? other.name : "";
+    if (!otherName) {
+      try {
+        otherName = parseMcpServer(other.json).name ?? "";
+      } catch {
+        otherName = "";
+      }
+    }
+    if (otherName && otherName === name) return `MCP 服务器名称重复：${name}。`;
+  }
+  try {
+    parseMcpServers(JSON.stringify(Object.fromEntries([[name, parsed.server]])));
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+  if (allDrafts.length > 64) return "MCP：最多配置 64 个服务器（包括禁用项）。";
+  return null;
+}
+
+function inferImportedServerName(server: Record<string, unknown>): string {
+  const sanitize = (raw: string) =>
+    raw.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+  if (typeof server.url === "string" && URL.canParse(server.url)) {
+    const host = sanitize(new URL(server.url).hostname);
+    if (host) return host;
+    return "remote-mcp";
+  }
+  if (typeof server.command === "string") {
+    const base = server.command.trim().split(/[\\/]/).pop()?.replace(/\.(exe|cmd|bat|mjs|cjs|js|py)$/i, "") ?? "";
+    const runners = new Set(["npx", "uvx", "node", "python", "python3", "bunx", "pnpm", "deno", "docker"]);
+    if (runners.has(base.toLowerCase()) && Array.isArray(server.args)) {
+      for (const arg of server.args) {
+        if (typeof arg !== "string") continue;
+        const trimmed = arg.trim();
+        if (!trimmed || trimmed.startsWith("-") || /^(\/|[A-Za-z]:[\\/])/.test(trimmed)) continue;
+        const segment = trimmed.split(/[\\/]/).pop()?.replace(/\.(mjs|cjs|js|ts|py)$/i, "") ?? "";
+        const cleaned = sanitize(segment);
+        if (cleaned) return cleaned;
+      }
+    }
+    const cleaned = sanitize(base);
+    if (cleaned) return cleaned;
+  }
+  return "mcp-server";
+}
+
+export function importMcpServersFromJson(rawText: string): { drafts: McpServerDraft[]; count: number } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error("导入失败：请输入有效 JSON（不支持注释）。");
+  }
+  if (!isObject(parsed)) throw new Error("导入失败：JSON 顶层必须是对象。");
+  const isDirectServer = typeof parsed.command === "string" || typeof parsed.url === "string";
+  if (isDirectServer) {
+    const inferred = inferImportedServerName(parsed);
+    const validated = parseMcpServers(JSON.stringify({ [inferred]: parsed }));
+    const drafts = mcpServerDrafts(validated);
+    return { drafts, count: drafts.length };
+  }
+  const servers = parseMcpServers(rawText);
+  const drafts = mcpServerDrafts(servers);
+  if (drafts.length === 0) throw new Error("导入失败：未找到任何 MCP 服务器配置。");
+  return { drafts, count: drafts.length };
 }
 
 export function mcpServerDrafts(value: unknown): McpServerDraft[] {

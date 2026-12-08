@@ -1386,7 +1386,7 @@ pub fn nova_automation_tool_definition() -> Value {
 pub fn nova_delegate_tool_definition() -> Value {
     json!({
         "name": DELEGATE_TOOL_NAME,
-        "description": "在当前会话内将子任务委派给已配置的协作者或 Nova 内的其他模型/已有会话（例如驱动 Lyra 下的 GPT/Codex/Claude 模型或直接驱动已有 Nova 会话）执行，并返回结构化结果便于继续推进或迭代；支持读取当前会话指挥配置、列出可用模型与已有会话、多轮续聊、后台异步执行与自动完成回调（background=true）、查询进度（status）、读取完整回复（read）与显式中止（cancel）。单次 MCP 等待上限 120s（默认 60s），若返回 status=\"running\" 表示任务正在后台安全执行（不会被取消），可等待自动回调或调用 action=\"status\" 继续等待。",
+        "description": "在当前会话内将子任务委派给已配置的协作者或 Nova 内的其他模型/已有会话（例如驱动 Lyra 下的 GPT/Codex/Claude 模型或直接驱动已有 Nova 会话）执行，并返回结构化结果便于继续推进或迭代；调用前必须严格遵守当前会话配置的阶段分工（stages 归属，可通过 action=\"get_config\" 或最新配置提示查看）：标注为主模型/当前会话亲自负责（owner=self）的阶段（如方案规划、调研设计或验收）必须由你自己亲自完成，严禁委派给目标模型代做；仅将归属目标（owner=target）的阶段连同你的明确方案与指令交给目标执行。支持读取当前会话指挥配置、列出可用模型与已有会话、多轮续聊、后台异步执行与自动完成回调（background=true）、查询进度（status）、读取完整回复（read）与显式中止（cancel）。单次 MCP 等待上限 120s（默认 60s），若返回 status=\"running\" 表示任务正在后台安全执行（不会被取消），可等待自动回调或调用 action=\"status\" 继续等待。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1394,7 +1394,7 @@ pub fn nova_delegate_tool_definition() -> Value {
                     "type": "string",
                     "enum": ["get_config", "list_models", "list_sessions", "run", "status", "read", "cancel", "close"],
                     "default": "run",
-                    "description": "操作类型：get_config=查看当前会话的指挥配置（目标协作者、阶段约定与活跃会话ID）；list_models=列出可用模型及已配置的协作者；list_sessions=列出可直接驱动的已有 Nova 会话；run=驱动配置的主目标、指定模型或已有会话执行任务（默认）；status=等待或查询执行中会话状态；read=读取被驱动会话近期回复；cancel=显式中止运行中的委派任务；close=结束追踪并释放委派句柄"
+                    "description": "操作类型：get_config=查看当前会话的指挥配置（目标协作者、强制阶段分工归属与活跃会话ID）；list_models=列出可用模型及已配置的协作者；list_sessions=列出可直接驱动的已有 Nova 会话；run=驱动配置的主目标、指定模型或已有会话执行任务（默认）；status=等待或查询执行中会话状态；read=读取被驱动会话近期回复；cancel=显式中止运行中的委派任务；close=结束追踪并释放委派句柄"
                 },
                 "worker": {
                     "type": "string",
@@ -1432,7 +1432,7 @@ pub fn nova_delegate_tool_definition() -> Value {
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "要交给目标模型或已有会话执行的任务说明、上下文与验收标准（action=run 时必填）"
+                    "description": "要交给目标模型或已有会话执行的任务说明、主模型已确认的方案/约束与验收标准（action=run 时必填；严禁把归属主模型亲自负责的规划阶段直接甩给目标）"
                 },
                 "system_prompt": {
                     "type": "string",
@@ -2519,7 +2519,8 @@ pub fn sync_agy_profile_automation_rule(profile_home: &Path) -> Result<PathBuf, 
         "- Reuse the returned `session_id` on follow-up turns to keep browser tabs and desktop context continuous, and use `action: \"status\"` if a run exceeds `wait_sec`.\n\n",
         "# Nova In-Session Delegation (`nova_delegate`)\n\n",
         "When asked to delegate work to another Nova model session or existing Nova thread (for example, driving a GPT/Codex/Lyra session in Nova to implement, review, or test changes and iterating on its results), use the `nova_delegate` MCP tool (`mcp_nova-automation_nova_delegate` / `nova_delegate`).\n\n",
-        "- Call `action: \"get_config\"` to inspect the current session's configured delegation targets, lightweight stages, and active target session IDs.\n",
+        "- **Strict stage ownership**: Always obey the session's configured stage ownership (from the latest commander brief or `action: \"get_config\"`). Stages assigned to the main/current session (`owner: \"self\"`, such as research, planning, architecture design, or acceptance review) MUST be completed directly by you — NEVER skip them and NEVER delegate main-model-owned stages (such as planning) to a target worker. Whenever a brief starts with `[会话内指挥配置已更新]`, immediately override earlier stage habits with the latest division of labor. If a target `role_note` conflicts with stage ownership, stage ownership ALWAYS wins.\n",
+        "- Call `action: \"get_config\"` to inspect the current session's configured delegation targets, mandatory stage ownership, and active target session IDs.\n",
         "- Call `action: \"list_sessions\"` to discover existing Nova sessions you can drive directly, or `action: \"list_models\"` to inspect available Nova models.\n",
         "- Call `action: \"run\"` with `prompt` (optionally `worker`, `model`, or an existing `session_id`; when omitted, `worker` defaults to the session's configured primary target). Over MCP, `wait_sec` defaults to `60` (max `120`, safely under 180s client limits).\n",
         "- For long-running tasks, prefer `background: true` (shorthand for `wait_sec: 0` + `notify_on_complete: true`): it returns `session_id` and `status: \"running\"` immediately so you can finish your turn or work on other things, and Nova will automatically deliver a `[后台委派已完成]` callback message to this session once the worker completes and you are idle.\n",
@@ -3293,6 +3294,8 @@ mod tests {
         let rule = std::fs::read_to_string(plugin_dir.join("rules").join("AGENTS.md")).unwrap();
         assert!(rule.contains("nova_automation"));
         assert!(rule.contains("nova_delegate"));
+        assert!(rule.contains("Strict stage ownership"));
+        assert!(rule.contains("owner: \"self\""));
         assert!(rule.contains("get_config"));
         assert!(rule.contains("list_sessions"));
         assert!(rule.contains("new_session"));
@@ -3332,6 +3335,13 @@ mod tests {
         assert_eq!(def["inputSchema"]["properties"]["tool_profile"]["default"], "full");
         assert_eq!(def["inputSchema"]["properties"]["tool_profile"]["enum"], json!(["full", "minimal"]));
         let delegate_def = nova_delegate_tool_definition();
+        let delegate_desc = delegate_def["description"].as_str().unwrap();
+        assert!(delegate_desc.contains("owner=self"));
+        assert!(delegate_desc.contains("严禁委派给目标模型代做"));
+        assert!(delegate_def["inputSchema"]["properties"]["prompt"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("严禁把归属主模型亲自负责的规划阶段直接甩给目标"));
         assert_eq!(
             delegate_def["inputSchema"]["properties"]["action"]["enum"],
             json!(["get_config", "list_models", "list_sessions", "run", "status", "read", "cancel", "close"])

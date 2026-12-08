@@ -26,16 +26,17 @@
 //! are never replayed. close/drop abort local IO; remote work may still finish (no DELETE on drop).
 
 use super::tools::{Tool, ToolOutcome};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Semaphore;
 
 #[path = "mcp/configuration.rs"]
 mod configuration;
@@ -52,6 +53,43 @@ const MAX_DESCRIBED: usize = 64;
 const MAX_CURSOR_BYTES: usize = 2048;
 const MAX_NOTIFICATIONS: usize = 64;
 const MAX_LOG_NOTIFICATIONS: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpProbeStatus {
+    Connected,
+    Disabled,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbeTool {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbeServerInfo {
+    pub name: String,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerProbeResult {
+    pub name: String,
+    pub status: McpProbeStatus,
+    pub error_code: Option<String>,
+    pub latency_ms: u64,
+    pub protocol_version: Option<String>,
+    pub server_info: Option<McpProbeServerInfo>,
+    pub tools: Vec<McpProbeTool>,
+    pub has_more_tools: bool,
+    pub error: Option<String>,
+    pub checked_at: i64,
+}
 
 // No Debug: configuration must never accidentally log command arguments or environment references.
 #[derive(Clone, Default)]
@@ -412,7 +450,7 @@ impl McpSession {
                     if connection.is_none() {
                         phase = "initialize";
                         let mut fresh = Connection::spawn(server, &self.root, &self.secrets)?;
-                        tokio::time::timeout(
+                        let _ = tokio::time::timeout(
                             Duration::from_millis(server.config.startup_timeout_ms), fresh.initialize(),
                         ).await.map_err(|_| error("timeout", "MCP initialize timed out; connection closed"))??;
                         connection = Some(fresh);
@@ -644,11 +682,13 @@ impl Connection {
         cmd.process_group(0);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
-        let mut child = cmd.spawn().map_err(|_| {
-            error(
+        let mut child = cmd.spawn().map_err(|err| {
+            let mut e = error(
                 "spawn_failed",
                 "Cannot start configured MCP process (command and environment withheld)",
-            )
+            );
+            e.details["ioKind"] = json!(format!("{:?}", err.kind()));
+            e
         })?;
         #[cfg(windows)]
         crate::acp::assign_to_agent_job(&child);
@@ -782,32 +822,55 @@ impl Connection {
         result.map_err(|mut e: Error| { e.details["method"] = json!(method); e })
     }
 
-    async fn initialize(&mut self) -> Result<()> {
+    async fn initialize(&mut self) -> Result<InitializeInfo> {
         let result = self.rpc("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"lyra","version":"1"}})).await?;
-        if !matches!(
-            result["protocolVersion"].as_str(),
+        let protocol_version = match result["protocolVersion"].as_str() {
             // 2025-03-26 is refused: it permits JSON-RPC batch arrays, which this client does not parse.
-            Some("2024-11-05" | "2025-06-18")
-        ) {
-            return Err(error(
-                "protocol_version",
-                "Unsupported MCP protocol version",
-            ));
-        }
+            Some(version @ ("2024-11-05" | "2025-06-18")) => version.to_owned(),
+            _ => {
+                return Err(error(
+                    "protocol_version",
+                    "Unsupported MCP protocol version",
+                ));
+            }
+        };
         if !result["capabilities"]["tools"].is_object() {
             return Err(error("no_tools", "MCP service does not support tools"));
         }
         if let Wire::Http(http) = &mut self.wire {
-            if result["protocolVersion"] == "2024-11-05" {
+            if protocol_version == "2024-11-05" {
                 return Err(error(
                     "protocol_version",
                     "Streamable HTTP requires MCP 2025-03-26 or newer",
                 ));
             }
-            http.version = result["protocolVersion"].as_str().map(str::to_owned);
+            http.version = Some(protocol_version.clone());
         }
+        let server_info = result
+            .get("serverInfo")
+            .and_then(Value::as_object)
+            .and_then(|obj| {
+                let name = obj.get("name").and_then(Value::as_str)?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let version = obj
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| short(&redact_string(s, &self.secrets), 128));
+                Some(McpProbeServerInfo {
+                    name: short(&redact_string(name, &self.secrets), 128),
+                    version,
+                })
+            });
         self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .await
+            .await?;
+        Ok(InitializeInfo {
+            protocol_version,
+            server_info,
+        })
     }
 
     async fn list_page(&mut self, cursor: Option<&str>) -> Result<(Vec<Value>, Option<String>)> {
@@ -1026,6 +1089,631 @@ impl Connection {
             }
         }
     }
+}
+
+struct InitializeInfo {
+    protocol_version: String,
+    server_info: Option<McpProbeServerInfo>,
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn probe_error(name: &str, error_code: &str, message: String, latency_ms: u64) -> McpServerProbeResult {
+    McpServerProbeResult {
+        name: name.to_string(),
+        status: McpProbeStatus::Error,
+        error_code: Some(error_code.to_string()),
+        latency_ms,
+        protocol_version: None,
+        server_info: None,
+        tools: Vec::new(),
+        has_more_tools: false,
+        error: Some(message),
+        checked_at: now_epoch_ms(),
+    }
+}
+
+fn friendly_config_error(raw: &str) -> String {
+    match raw {
+        "Each MCP server must be an object" => "服务器配置必须是 JSON 对象".into(),
+        "MCP server fields cannot be null" => "服务器配置字段不能为 null，不需要的字段请移除".into(),
+        "Invalid mcpServers structure (expected named server objects)" => {
+            "服务器配置字段类型不正确，请检查 enabled、args、env、headers、超时时间等字段格式".into()
+        }
+        "Each MCP server requires either command (+args/env/cwd) or url (+headers), not both" => {
+            "配置须仅填写本地命令（command）或远程地址（url）之一，且不能混用 stdio 与 HTTP 字段".into()
+        }
+        "Invalid MCP service name" => {
+            "服务器名称不能为空，长度不能超过 128 字节且不能包含控制字符".into()
+        }
+        "MCP timeouts must be between 1 and 600000 milliseconds" => {
+            "启动超时与请求超时须在 1 到 600000 毫秒之间".into()
+        }
+        "Invalid MCP read-only allowlist" => {
+            "只读工具白名单（readOnlyTools）格式无效或超过 64 项上限".into()
+        }
+        "Invalid MCP process configuration" => {
+            "本地命令配置（command/args/env）无效或超出长度与数量限制".into()
+        }
+        "MCP cwd must be an absolute directory path" => {
+            "工作目录（cwd）必须是绝对路径".into()
+        }
+        "Invalid MCP environment name" => {
+            "环境变量名称无效（不能为空、不能包含 = 或空字符）".into()
+        }
+        "Invalid MCP HTTP URL" => "远程服务地址（url）格式无效".into(),
+        "MCP URL requires http or https, a host, and no credentials or fragment" => {
+            "远程服务地址（url）须以 http:// 或 https:// 开头，包含主机名，且不能包含凭据或 # 片段".into()
+        }
+        "Too many MCP HTTP headers" => "HTTP 请求头数量超出 64 个上限".into(),
+        "Invalid MCP HTTP header name" => "HTTP 请求头名称包含非法字符".into(),
+        "Reserved or duplicate MCP HTTP header" => {
+            "HTTP 请求头包含协议保留头（如 Host、Content-Type、Mcp-Session-Id 等）或重复名称".into()
+        }
+        "Invalid MCP HTTP header value" => "HTTP 请求头值包含非法字符".into(),
+        "Invalid MCP environment/header value" => {
+            "环境变量或请求头值超出大小限制或包含非法空字符".into()
+        }
+        "Unclosed MCP environment placeholder" => {
+            "环境变量占位符 {env:...} 缺少闭合大括号".into()
+        }
+        "Invalid MCP environment placeholder" => {
+            "环境变量占位符 {env:NAME} 名称无效（仅允许字母、数字与下划线）".into()
+        }
+        "Expanded MCP value exceeds the size limit" => {
+            "展开后的环境变量或请求头值超出大小限制".into()
+        }
+        "Invalid MCP environment value" => {
+            "环境变量的值超出大小限制或包含非法空字符".into()
+        }
+        "Invalid resolved MCP HTTP header value" => {
+            "解析后的 HTTP 请求头值包含非法字符（如换行符），请检查对应环境变量内容".into()
+        }
+        other => format!("MCP 配置无效：{other}"),
+    }
+}
+
+fn map_resolve_error(raw: &str, secrets: &[String]) -> (&'static str, String) {
+    if let Some(var_name) = raw
+        .strip_prefix("MCP environment variable ")
+        .and_then(|rest| rest.strip_suffix(" is missing or non-Unicode"))
+    {
+        let msg = format!(
+            "缺少环境变量 {var_name}（或值包含非法字符），请在系统环境或 Nova 设置中配置后重试"
+        );
+        return ("env_missing", redact_string(&msg, secrets));
+    }
+    ("config_invalid", redact_string(&friendly_config_error(raw), secrets))
+}
+
+fn map_probe_error(
+    e: &Error,
+    config: &ServerConfig,
+    stage: &str,
+    secrets: &[String],
+) -> (&'static str, String) {
+    let is_http = matches!(&config.transport, Transport::StreamableHttp { .. });
+    let (code, message) = match e.code {
+        "spawn_failed" => {
+            let msg = if matches!(
+                &config.transport,
+                Transport::Stdio { cwd: Some(dir), .. } if !dir.is_dir()
+            ) {
+                "无法启动 MCP 进程：指定的工作目录（cwd）不存在或不是目录".to_string()
+            } else {
+                match e.details["ioKind"].as_str() {
+                    Some("NotFound") => {
+                        "无法启动 MCP 进程：找不到指定的命令，请确认命令已安装并在 PATH 中（或填写绝对路径）"
+                            .to_string()
+                    }
+                    Some("PermissionDenied") => {
+                        "无法启动 MCP 进程：没有执行该命令的权限，请检查文件权限".to_string()
+                    }
+                    _ => "无法启动 MCP 进程，请检查启动命令、参数与工作目录配置".to_string(),
+                }
+            };
+            ("spawn_failed", msg)
+        }
+        "timeout" => (
+            "timeout",
+            "MCP 请求超时，请检查服务是否正常运行或网络连通性".to_string(),
+        ),
+        "http_status" => {
+            let status = e.details["status"].as_u64().unwrap_or(0);
+            let msg = match status {
+                401 => "HTTP 401 未授权：认证失败，请检查请求头中的凭据或环境变量".to_string(),
+                403 => "HTTP 403 禁止访问：无权访问该 MCP 服务，请检查权限或凭据".to_string(),
+                404 => "HTTP 404 未找到：请检查 MCP 服务地址（url）路径是否正确".to_string(),
+                405 => "HTTP 405 方法不支持：目标地址可能不支持 MCP Streamable HTTP（POST）协议"
+                    .to_string(),
+                429 => "HTTP 429 请求过于频繁：触发服务端限流，请稍后重试".to_string(),
+                300..=399 => format!(
+                    "HTTP {status} 重定向被拒绝：出于安全策略不会自动跟随重定向，请填写最终直连地址"
+                ),
+                500..=599 => {
+                    format!("HTTP {status} 服务端错误：远程 MCP 服务暂时不可用，请稍后重试")
+                }
+                _ => format!("HTTP {status} 请求失败，请检查服务地址和认证配置"),
+            };
+            ("http_error", msg)
+        }
+        "http_error" => {
+            if e.details["kind"].as_str() == Some("timeout") {
+                (
+                    "timeout",
+                    "连接远程 MCP 服务超时，请检查网络连通性或服务地址".to_string(),
+                )
+            } else if e.details["kind"].as_str() == Some("connect") {
+                (
+                    "http_error",
+                    "无法连接到远程 MCP 服务（连接被拒绝或域名无法解析），请检查地址、端口与网络代理"
+                        .to_string(),
+                )
+            } else {
+                (
+                    "http_error",
+                    "远程 MCP HTTP 请求失败，请检查服务地址与网络连接".to_string(),
+                )
+            }
+        }
+        "http_client" => (
+            "http_error",
+            "无法初始化 MCP HTTP 客户端，请检查网络或代理设置".to_string(),
+        ),
+        "http_content_type" => (
+            "http_error",
+            "服务端返回了不支持的 Content-Type（MCP Streamable HTTP 需返回 application/json 或 text/event-stream）"
+                .to_string(),
+        ),
+        "protocol_version" => {
+            let msg = if is_http {
+                "MCP 协议版本不兼容：Streamable HTTP 要求服务端支持 2025-06-18（不支持旧版 2024-11-05）"
+                    .to_string()
+            } else {
+                "MCP 协议版本不兼容：服务端返回了不支持的协议版本（当前支持 2025-06-18 与 stdio 2024-11-05）"
+                    .to_string()
+            };
+            ("handshake_failed", msg)
+        }
+        "no_tools" => (
+            "handshake_failed",
+            "握手失败：该 MCP 服务未声明支持 tools 能力".to_string(),
+        ),
+        "disconnected" | "io_error" => {
+            if stage == "initialize" {
+                let msg = if is_http {
+                    "远程 MCP 服务在握手阶段中断了连接".to_string()
+                } else {
+                    "MCP 进程在握手阶段提前退出或关闭了输出流，请检查启动命令、参数与运行依赖"
+                        .to_string()
+                };
+                ("handshake_failed", msg)
+            } else if is_http {
+                (
+                    "http_error",
+                    "远程 MCP 服务在返回工具列表前中断了连接".to_string(),
+                )
+            } else {
+                (
+                    "protocol_error",
+                    "MCP 进程在获取工具列表时意外退出或关闭了输出流".to_string(),
+                )
+            }
+        }
+        "rpc_error" => {
+            let detail = short(&redact_string(&e.message, secrets), 256);
+            if stage == "initialize" {
+                ("handshake_failed", format!("MCP 握手被服务端拒绝：{detail}"))
+            } else {
+                ("protocol_error", format!("获取工具列表失败：{detail}"))
+            }
+        }
+        "page_too_large" => (
+            "protocol_error",
+            "服务端单页返回的工具数超过 256 个上限，请检查服务端分页配置".to_string(),
+        ),
+        "notification_limit" => (
+            "protocol_error",
+            "服务端发送了过多通知消息，连接已保护性关闭".to_string(),
+        ),
+        "protocol_error" | "request_too_large" => {
+            let msg = if stage == "initialize" && !is_http {
+                "MCP 协议解析失败：服务端 stdout 包含非 JSON-RPC 输出或响应超限（请避免向 stdout 打印普通日志）"
+                    .to_string()
+            } else {
+                "MCP 协议响应格式无效或超出大小限制".to_string()
+            };
+            ("protocol_error", msg)
+        }
+        _ => (
+            "internal_error",
+            format!(
+                "检测 MCP 服务时发生内部错误：{}",
+                short(&redact_string(&e.message, secrets), 256)
+            ),
+        ),
+    };
+    (code, redact_string(&message, secrets))
+}
+
+fn normalize_secrets(secrets: &mut Vec<String>) {
+    secrets.retain(|s| !s.is_empty());
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+}
+
+fn push_query_secrets(query: &str, secrets: &mut Vec<String>) {
+    let query = query.split('#').next().unwrap_or(query);
+    if query.is_empty() {
+        return;
+    }
+    secrets.push(format!("?{query}"));
+    if query.len() >= 4 {
+        secrets.push(query.to_string());
+    }
+    for pair in query.split('&') {
+        if let Some((k, raw_v)) = pair.split_once('=') {
+            let lower = k.to_ascii_lowercase();
+            let sensitive = lower.contains("key")
+                || lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("auth")
+                || lower.contains("pass")
+                || lower.contains("sig")
+                || lower.contains("jwt")
+                || lower.contains("session");
+            if !raw_v.is_empty() && (raw_v.len() >= 4 || sensitive) {
+                secrets.push(raw_v.to_string());
+            }
+        }
+    }
+}
+
+/// Probe-only secret collector run BEFORE config validation/resolve so literal stdio `env` values,
+/// literal HTTP `headers`, and `url` userinfo/query secrets are redacted on every probe path
+/// (including `config_invalid`, `serverInfo`, `tools`, and `rpc_error`), without altering
+/// `configuration::resolve` semantics for `McpSession`.
+fn collect_raw_probe_secrets(raw_server: &Value, secrets: &mut Vec<String>) {
+    let Some(obj) = raw_server.as_object() else {
+        return;
+    };
+    if let Some(env_map) = obj.get("env").and_then(Value::as_object) {
+        for (key, val) in env_map {
+            let Some(value) = val.as_str() else {
+                continue;
+            };
+            if value.is_empty() || value.contains("{env:") {
+                continue;
+            }
+            let lower = key.to_ascii_lowercase();
+            let credential = lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("key")
+                || lower.contains("pass")
+                || lower.contains("auth")
+                || lower.contains("cookie")
+                || lower.contains("credential");
+            if value.len() >= 8 || credential {
+                secrets.push(value.to_string());
+            }
+            if let Some((scheme, rest)) = value.split_once(char::is_whitespace) {
+                let suffix = rest.trim();
+                if !suffix.is_empty()
+                    && (scheme.eq_ignore_ascii_case("bearer")
+                        || scheme.eq_ignore_ascii_case("basic")
+                        || (credential && suffix.len() >= 4))
+                {
+                    secrets.push(suffix.to_string());
+                }
+            }
+        }
+    }
+    if let Some(headers_map) = obj.get("headers").and_then(Value::as_object) {
+        for (key, val) in headers_map {
+            let Some(value) = val.as_str() else {
+                continue;
+            };
+            if value.is_empty() || value.contains("{env:") {
+                continue;
+            }
+            let auth = key.eq_ignore_ascii_case("authorization")
+                || key.eq_ignore_ascii_case("proxy-authorization");
+            let credential = auth
+                || matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "cookie" | "x-api-key" | "api-key" | "x-auth-token"
+                );
+            if value.len() >= 8 || credential {
+                secrets.push(value.to_string());
+            }
+            if auth {
+                if let Some((_, tail)) = value.split_once(char::is_whitespace) {
+                    let tail = tail.trim();
+                    if !tail.is_empty() {
+                        secrets.push(tail.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(raw_url) = obj.get("url").and_then(Value::as_str) {
+        if let Ok(parsed) = reqwest::Url::parse(raw_url) {
+            if let Some(password) = parsed.password() {
+                if !password.is_empty() {
+                    secrets.push(password.to_string());
+                }
+            } else if !parsed.username().is_empty() && parsed.username().len() >= 4 {
+                secrets.push(parsed.username().to_string());
+            }
+            if let Some(q) = parsed.query() {
+                push_query_secrets(q, secrets);
+            }
+            for (k, v) in parsed.query_pairs() {
+                let lower = k.to_ascii_lowercase();
+                let sensitive = lower.contains("key")
+                    || lower.contains("token")
+                    || lower.contains("secret")
+                    || lower.contains("auth")
+                    || lower.contains("pass")
+                    || lower.contains("sig")
+                    || lower.contains("jwt")
+                    || lower.contains("session");
+                if !v.is_empty() && (v.len() >= 4 || sensitive) {
+                    secrets.push(v.into_owned());
+                }
+            }
+        } else if let Some((_, q)) = raw_url.split_once('?') {
+            push_query_secrets(q, secrets);
+        }
+    }
+}
+
+async fn probe_server_inner(
+    name: &str,
+    raw_server: &Value,
+    root: &Path,
+    force_enabled: bool,
+    semaphore: Option<Arc<Semaphore>>,
+) -> McpServerProbeResult {
+    let mut secrets = Vec::new();
+    collect_raw_probe_secrets(raw_server, &mut secrets);
+    normalize_secrets(&mut secrets);
+
+    let config = match configuration::parse_single_server(name, raw_server) {
+        Ok(config) => config,
+        Err(err) => {
+            return probe_error(
+                name,
+                "config_invalid",
+                redact_string(&friendly_config_error(&err), &secrets),
+                0,
+            );
+        }
+    };
+    if !force_enabled && !config.enabled {
+        return McpServerProbeResult {
+            name: name.to_string(),
+            status: McpProbeStatus::Disabled,
+            error_code: None,
+            latency_ms: 0,
+            protocol_version: None,
+            server_info: None,
+            tools: Vec::new(),
+            has_more_tools: false,
+            error: None,
+            checked_at: now_epoch_ms(),
+        };
+    }
+    let resolved_env = configuration::resolve(&config, &mut secrets);
+    normalize_secrets(&mut secrets);
+    let resolved_env = match resolved_env {
+        Ok(env) => env,
+        Err(err) => {
+            let (code, msg) = map_resolve_error(&err, &secrets);
+            return probe_error(name, code, msg, 0);
+        }
+    };
+
+    let _permit = match semaphore {
+        Some(sem) => match sem.acquire_owned().await {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return probe_error(name, "internal_error", "MCP 探测任务调度已取消".into(), 0);
+            }
+        },
+        None => None,
+    };
+
+    let server = Server {
+        config: config.clone(),
+        env: Ok(resolved_env),
+        connection: None,
+    };
+    let started = Instant::now();
+    let mut conn = match Connection::spawn(&server, root, &secrets) {
+        Ok(conn) => conn,
+        Err(e) => {
+            let (code, msg) = map_probe_error(&e, &config, "spawn", &secrets);
+            return probe_error(name, code, msg, started.elapsed().as_millis() as u64);
+        }
+    };
+    let init_info = match tokio::time::timeout(
+        Duration::from_millis(config.startup_timeout_ms),
+        conn.initialize(),
+    )
+    .await
+    {
+        Ok(Ok(info)) => info,
+        Ok(Err(e)) => {
+            drop(conn);
+            let (code, msg) = map_probe_error(&e, &config, "initialize", &secrets);
+            return probe_error(name, code, msg, started.elapsed().as_millis() as u64);
+        }
+        Err(_) => {
+            drop(conn);
+            let msg = format!(
+                "MCP 初始化握手超时（超过 {}ms），请检查服务能否正常启动或适当调大启动超时时间",
+                config.startup_timeout_ms
+            );
+            return probe_error(
+                name,
+                "timeout",
+                redact_string(&msg, &secrets),
+                started.elapsed().as_millis() as u64,
+            );
+        }
+    };
+    let (raw_tools, next_cursor) = match tokio::time::timeout(
+        Duration::from_millis(config.request_timeout_ms),
+        conn.list_page(None),
+    )
+    .await
+    {
+        Ok(Ok(page)) => page,
+        Ok(Err(e)) => {
+            drop(conn);
+            let (code, msg) = map_probe_error(&e, &config, "list", &secrets);
+            return probe_error(name, code, msg, started.elapsed().as_millis() as u64);
+        }
+        Err(_) => {
+            drop(conn);
+            let msg = format!(
+                "获取 MCP 工具列表超时（超过 {}ms），请检查服务响应速度或适当调大请求超时时间",
+                config.request_timeout_ms
+            );
+            return probe_error(
+                name,
+                "timeout",
+                redact_string(&msg, &secrets),
+                started.elapsed().as_millis() as u64,
+            );
+        }
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+    drop(conn);
+
+    let tools = raw_tools
+        .into_iter()
+        .take(MAX_PAGE_TOOLS)
+        .filter_map(|t| {
+            let tool_name = t["name"].as_str()?;
+            let description = t["description"].as_str().unwrap_or("");
+            Some(McpProbeTool {
+                name: redact_string(tool_name, &secrets),
+                description: short(&redact_string(description, &secrets), 240),
+            })
+        })
+        .collect();
+    let server_info = init_info.server_info.map(|info| McpProbeServerInfo {
+        name: short(&redact_string(&info.name, &secrets), 128),
+        version: info
+            .version
+            .map(|v| short(&redact_string(&v, &secrets), 128)),
+    });
+    McpServerProbeResult {
+        name: name.to_string(),
+        status: McpProbeStatus::Connected,
+        error_code: None,
+        latency_ms,
+        protocol_version: Some(init_info.protocol_version),
+        server_info,
+        tools,
+        has_more_tools: next_cursor.is_some(),
+        error: None,
+        checked_at: now_epoch_ms(),
+    }
+}
+
+/// Probe a single MCP server configuration, initialize and list its first page of tools,
+/// then immediately drop the connection so child processes and HTTP streams are cleaned up.
+pub async fn probe_server(
+    name: &str,
+    raw_server: &Value,
+    root: &Path,
+    force_enabled: bool,
+) -> McpServerProbeResult {
+    probe_server_inner(name, raw_server, root, force_enabled, None).await
+}
+
+fn is_server_config_field(key: &str, val: &Value) -> bool {
+    match key {
+        "command" | "url" | "cwd" => val.is_string() || val.is_null(),
+        "enabled" | "disabled" => val.is_boolean() || val.is_null(),
+        "args" | "readOnlyTools" => val.is_array() || val.is_null(),
+        "startup_timeout_ms" | "request_timeout_ms" => val.is_number() || val.is_null(),
+        "env" | "headers" => {
+            val.is_null()
+                || val.as_object().is_some_and(|m| {
+                    !m.contains_key("command")
+                        && !m.contains_key("url")
+                        && m.values().all(Value::is_string)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn looks_like_server_entry(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.contains_key("command")
+            || o.contains_key("url")
+            || (!o.is_empty() && o.iter().any(|(k, v)| is_server_config_field(k, v)))
+    })
+}
+
+fn unwrap_servers_map(raw: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let map = raw.as_object()?;
+    for wrapper_key in ["mcpServers", "mcp"] {
+        if let Some(val) = map.get(wrapper_key) {
+            if let Some(inner) = val.as_object() {
+                let other_is_server = map
+                    .iter()
+                    .any(|(k, v)| k != wrapper_key && looks_like_server_entry(v));
+                if !other_is_server
+                    && !looks_like_server_entry(val)
+                    && (inner.is_empty() || inner.values().any(Value::is_object))
+                {
+                    return Some(inner);
+                }
+            }
+        }
+    }
+    Some(map)
+}
+
+/// Probe a map of MCP servers (accepting `{ mcpServers: {...} }`, `{ mcp: {...} }`, or a flat map)
+/// with bounded concurrency (4) and deterministic name-sorted output.
+pub async fn probe_servers(raw_servers: &Value, root: &Path) -> Vec<McpServerProbeResult> {
+    let Some(map) = unwrap_servers_map(raw_servers) else {
+        return Vec::new();
+    };
+    let entries: BTreeMap<String, Value> =
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let semaphore = Arc::new(Semaphore::new(4));
+    let root = root.to_path_buf();
+    let mut set = tokio::task::JoinSet::new();
+    for (name, server) in entries {
+        let sem = semaphore.clone();
+        let root = root.clone();
+        set.spawn(async move {
+            probe_server_inner(&name, &server, &root, false, Some(sem)).await
+        });
+    }
+    let mut results = BTreeMap::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(result) = joined {
+            results.insert(result.name.clone(), result);
+        }
+    }
+    results.into_values().collect()
 }
 
 #[cfg(test)]

@@ -1,5 +1,24 @@
 import assert from "node:assert";
-import { configFromDraft, contextPreview, draftFromConfig, mcpServerDrafts, mcpServersFromDrafts, parseContextTokens, parseMcpServer, parseMcpServers, providerDraft, serializeProvider, validate } from "../src/lyraConfig.ts";
+import {
+  configFromDraft,
+  contextPreview,
+  createHttpMcpStarterDraft,
+  createStdioMcpStarterDraft,
+  draftFromConfig,
+  importMcpServersFromJson,
+  mcpDraftFromForm,
+  mcpFormFromDraft,
+  mcpServerDrafts,
+  mcpServersFromDrafts,
+  mcpServerSummary,
+  parseContextTokens,
+  parseMcpServer,
+  parseMcpServers,
+  providerDraft,
+  serializeProvider,
+  validate,
+  validateMcpServerDraft,
+} from "../src/lyraConfig.ts";
 
 const raw = {
   $schema: "x",
@@ -313,4 +332,159 @@ for (const contextRules of [null, {}, "bad", [null], [{ keyword: 1, context: 100
   assert.throws(() => providerDraft("p", { contextRules }), /上下文规则|contextRules/);
 }
 assert.equal(JSON.stringify(ruleRaw), ruleBefore);
+
+// 结构化 MCP 表单 <-> JSON 往返：保留未知字段、超时、白名单，且切换传输不混杂字段。
+const richStdioDraft = {
+  name: "local",
+  json: JSON.stringify({
+    command: "/usr/local/bin/mcp",
+    args: ["--project", "a b"],
+    cwd: "/project/a b",
+    env: { PROJECT: "demo", API_TOKEN: "{env:MY_MCP_TOKEN}" },
+    enabled: true,
+    startup_timeout_ms: 12000,
+    request_timeout_ms: 45000,
+    readOnlyTools: ["lookup", "search"],
+    customMeta: { owner: "team", tags: [1, 2] },
+    customNull: null,
+  }, null, 2),
+};
+const stdioForm = mcpFormFromDraft(richStdioDraft);
+assert.ok(stdioForm);
+assert.equal(stdioForm.name, "local");
+assert.equal(stdioForm.transport, "stdio");
+assert.equal(stdioForm.enabled, true);
+assert.equal(stdioForm.command, "/usr/local/bin/mcp");
+assert.deepEqual(stdioForm.args, ["--project", "a b"]);
+assert.equal(stdioForm.cwd, "/project/a b");
+assert.deepEqual(stdioForm.env, [
+  { key: "PROJECT", value: "demo" },
+  { key: "API_TOKEN", value: "{env:MY_MCP_TOKEN}" },
+]);
+assert.equal(stdioForm.startupTimeoutMs, "12000");
+assert.equal(stdioForm.requestTimeoutMs, "45000");
+assert.deepEqual(stdioForm.readOnlyTools, ["lookup", "search"]);
+assert.deepEqual(stdioForm.extraFields, { customMeta: { owner: "team", tags: [1, 2] }, customNull: null });
+
+const roundTripStdio = mcpDraftFromForm(stdioForm);
+assert.equal(roundTripStdio.name, "local");
+assert.deepEqual(JSON.parse(roundTripStdio.json), JSON.parse(richStdioDraft.json));
+assert.equal(validateMcpServerDraft(roundTripStdio, [roundTripStdio], 0), null);
+
+// 切换传输 stdio -> http 时只输出 HTTP 字段，同时保留 extraFields 与 readOnlyTools。
+const switchedHttp = mcpDraftFromForm({
+  ...stdioForm,
+  transport: "http",
+  url: "https://mcp.example.test/mcp",
+  headers: [{ key: "Authorization", value: "Bearer {env:MCP_TOKEN}" }],
+});
+const switchedHttpObj = JSON.parse(switchedHttp.json);
+assert.equal(switchedHttpObj.url, "https://mcp.example.test/mcp");
+assert.deepEqual(switchedHttpObj.headers, { Authorization: "Bearer {env:MCP_TOKEN}" });
+assert.equal(Object.hasOwn(switchedHttpObj, "command"), false);
+assert.equal(Object.hasOwn(switchedHttpObj, "args"), false);
+assert.equal(Object.hasOwn(switchedHttpObj, "cwd"), false);
+assert.equal(Object.hasOwn(switchedHttpObj, "env"), false);
+assert.deepEqual(switchedHttpObj.customMeta, { owner: "team", tags: [1, 2] });
+assert.equal(switchedHttpObj.customNull, null);
+assert.deepEqual(switchedHttpObj.readOnlyTools, ["lookup", "search"]);
+assert.equal(validateMcpServerDraft(switchedHttp, [switchedHttp], 0), null);
+
+// 无效 JSON 或多服务器包装在单卡内时 mcpFormFromDraft 返回 null，交由 JSON 模式保留现场。
+assert.equal(mcpFormFromDraft({ name: "bad", json: "{" }), null);
+assert.equal(mcpFormFromDraft({ name: "arr", json: "[]" }), null);
+assert.equal(mcpFormFromDraft({ name: "", json: '{"mcpServers":{"a":{"command":"node"},"b":{"command":"node"}}}' }), null);
+
+// 单服务器包装可正确展开为表单并读取 disabled: true。
+const wrappedForm = mcpFormFromDraft({
+  name: "",
+  json: JSON.stringify({ mcpServers: { docs: { url: "https://docs.example.test/mcp", disabled: true, note: "keep" } } }),
+});
+assert.ok(wrappedForm);
+assert.equal(wrappedForm.name, "docs");
+assert.equal(wrappedForm.transport, "http");
+assert.equal(wrappedForm.enabled, false);
+assert.deepEqual(wrappedForm.extraFields, { note: "keep" });
+
+// 摘要提取与默认模板工厂。
+assert.deepEqual(mcpServerSummary(richStdioDraft), {
+  transport: "stdio",
+  endpoint: "/usr/local/bin/mcp --project a b",
+  enabled: true,
+});
+assert.deepEqual(mcpServerSummary(switchedHttp), {
+  transport: "http",
+  endpoint: "https://mcp.example.test/mcp",
+  enabled: true,
+});
+assert.deepEqual(mcpServerSummary({ name: "broken", json: "{" }), {
+  transport: "unknown",
+  endpoint: "",
+  enabled: true,
+});
+const starterStdio1 = createStdioMcpStarterDraft();
+const starterStdio2 = createStdioMcpStarterDraft([starterStdio1.name]);
+const starterHttp = createHttpMcpStarterDraft([starterStdio1.name, starterStdio2.name]);
+assert.equal(starterStdio1.name, "local-mcp");
+assert.equal(starterStdio2.name, "local-mcp-2");
+assert.equal(starterHttp.name, "remote-mcp");
+assert.equal(validateMcpServerDraft(starterStdio1, [starterStdio1, starterStdio2, starterHttp], 0), null);
+assert.equal(validateMcpServerDraft(starterHttp, [starterStdio1, starterStdio2, starterHttp], 2), null);
+
+// 单卡校验：空名称、重复名称、语法错误、语义冲突。
+assert.match(validateMcpServerDraft({ name: "", json: '{"command":"node"}' }, [{ name: "", json: '{"command":"node"}' }], 0) ?? "", /名称不能为空/);
+assert.match(
+  validateMcpServerDraft(
+    { name: "dup", json: '{"command":"node"}' },
+    [{ name: "dup", json: '{"command":"node"}' }, { name: "dup", json: '{"url":"https://example.test/mcp"}' }],
+    0,
+  ) ?? "",
+  /重复/,
+);
+assert.match(
+  validateMcpServerDraft({ name: "mix", json: '{"command":"node","headers":{"X-A":"1"}}' }, [{ name: "mix", json: '{"command":"node","headers":{"X-A":"1"}}' }], 0) ?? "",
+  /headers/,
+);
+assert.match(
+  validateMcpServerDraft({ name: "bad", json: "{" }, [{ name: "bad", json: "{" }], 0) ?? "",
+  /有效/,
+);
+
+// 批量导入 JSON：支持 mcpServers 包装、多服务器映射对象、单个 stdio / HTTP 对象。
+const importedWrapped = importMcpServersFromJson(JSON.stringify({
+  mcpServers: {
+    fs: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"] },
+    docs: { url: "https://docs.example.test/mcp", headers: { Authorization: "Bearer {env:DOCS_TOKEN}" } },
+  },
+}));
+assert.equal(importedWrapped.count, 2);
+assert.deepEqual(importedWrapped.drafts.map((d) => d.name), ["fs", "docs"]);
+
+const importedMulti = importMcpServersFromJson(JSON.stringify({
+  alpha: { command: "node", args: ["server.mjs"] },
+  beta: { url: "http://127.0.0.1:8080/mcp", enabled: false },
+}));
+assert.equal(importedMulti.count, 2);
+assert.deepEqual(importedMulti.drafts.map((d) => d.name), ["alpha", "beta"]);
+
+const importedSingleStdio = importMcpServersFromJson(JSON.stringify({
+  command: "npx",
+  args: ["-y", "@modelcontextprotocol/server-github"],
+}));
+assert.equal(importedSingleStdio.count, 1);
+assert.equal(importedSingleStdio.drafts[0].name, "server-github");
+assert.equal(validateMcpServerDraft(importedSingleStdio.drafts[0], importedSingleStdio.drafts, 0), null);
+
+const importedSingleHttp = importMcpServersFromJson(JSON.stringify({
+  url: "https://mcp.example.test/v1",
+}));
+assert.equal(importedSingleHttp.count, 1);
+assert.equal(importedSingleHttp.drafts[0].name, "mcp.example.test");
+assert.equal(validateMcpServerDraft(importedSingleHttp.drafts[0], importedSingleHttp.drafts, 0), null);
+
+assert.throws(() => importMcpServersFromJson("{"), /导入失败/);
+assert.throws(() => importMcpServersFromJson("[]"), /导入失败/);
+assert.throws(() => importMcpServersFromJson("{}"), /未找到/);
+assert.throws(() => importMcpServersFromJson('{"mcpServers":{"bad":{}}}'), /MCP/);
+
 console.log("ok");

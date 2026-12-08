@@ -54,6 +54,7 @@ pub fn build_system_prompt_append(
     }
     if automation_enabled {
         parts.push("For browser (Chrome) or native desktop (Jianlai) automation tasks, delegate the objective to the nova_automation MCP tool (`scope`: \"chrome\" | \"desktop\" | \"both\", reusing the returned `session_id` across follow-up turns). Always use nova_automation for web tasks instead of agy's built-in browser.".to_owned());
+        parts.push("When using the nova_delegate MCP tool for in-session delegation, strictly obey the session's configured stage ownership (check the latest commander brief or call `action: \"get_config\"`): complete any stage assigned to the main/current session (`owner: \"self\"`, such as research, planning, or acceptance review) yourself first, and NEVER delegate main-model-owned stages to a target worker.".to_owned());
     }
 
     if let Some(extra) = global_instructions
@@ -135,6 +136,8 @@ mod tests {
         assert!(append.contains("answer directly from Polaris's conclusions"));
         assert!(append.contains("mcp_nova_code_map"));
         assert!(append.contains("nova_automation"));
+        assert!(append.contains("nova_delegate"));
+        assert!(append.contains("owner: \"self\""));
         assert!(append.contains("Chrome"));
         assert!(append.contains("desktop"));
 

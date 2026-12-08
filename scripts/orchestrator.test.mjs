@@ -9,7 +9,7 @@ import { chromium } from "playwright-core";
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 
 /** 将 src/orchestrator.ts（剥离 Tauri 运行时依赖）编译为可在 Node 直接导入的 ESM 模块。 */
-async function loadOrchestratorModule() {
+async function loadOrchestratorModule(cacheTag = "default") {
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL("../src/orchestrator.ts", import.meta.url))],
     bundle: true,
@@ -39,7 +39,7 @@ async function loadOrchestratorModule() {
       },
     ],
   });
-  const encoded = Buffer.from(outputFiles[0].text, "utf8").toString("base64");
+  const encoded = Buffer.from(`// ${cacheTag}\n${outputFiles[0].text}`, "utf8").toString("base64");
   return import(`data:text/javascript;base64,${encoded}`);
 }
 
@@ -80,6 +80,10 @@ test("createBuiltInDelegateTemplates exposes 3 crisp GPT templates matching part
   assert.equal(promptOnly.targets[0].runner, "lyra");
   assert.equal(promptOnly.targets[0].model, "local-codex/gpt-5.4");
   assert.equal(promptOnly.targets[0].reuseSession, true);
+  assert.equal(
+    promptOnly.targets[0].roleNote,
+    "接收主模型整理好的提示词后自主规划并完成执行，返回明确结果与改动摘要。",
+  );
   assert.deepEqual(
     promptOnly.stages.map((s) => [s.name, s.owner]),
     [
@@ -92,6 +96,10 @@ test("createBuiltInDelegateTemplates exposes 3 crisp GPT templates matching part
   const planImpl = templates[1].build();
   assert.equal(planImpl.targets.length, 1);
   assert.equal(planImpl.targets[0].alias, "gpt");
+  assert.equal(
+    planImpl.targets[0].roleNote,
+    "严格按主模型给出的方案与步骤落地编码实现，不要擅自另起炉灶或重新规划。",
+  );
   assert.deepEqual(
     planImpl.stages.map((s) => [s.name, s.owner]),
     [
@@ -104,6 +112,10 @@ test("createBuiltInDelegateTemplates exposes 3 crisp GPT templates matching part
   const free = templates[2].build();
   assert.equal(free.targets.length, 1);
   assert.equal(free.targets[0].reuseSession, true);
+  assert.equal(
+    free.targets[0].roleNote,
+    "按当前会话的指令完成工作并返回清晰摘要，支持多轮续聊继续完善。",
+  );
   assert.equal(free.stages.length, 0);
 });
 
@@ -126,12 +138,29 @@ test("buildBriefIfPending deduplicates by config revision, re-fetches on revisio
 
   resetBriefSentRevision();
   const calls = [];
+  let backendConfig = null;
   globalThis.__unitInvoke = async (cmd, args) => {
     calls.push({ cmd, args });
     if (cmd === "delegate_build_brief") {
-      return `  [指挥配置] 目标 gpt @ ${args.threadId}  `;
+      if (backendConfig?.enabled) {
+        if (args.lastSentRevision === backendConfig.revision) return null;
+        return {
+          revision: backendConfig.revision,
+          enabled: true,
+          brief: `  [指挥配置 rev=${backendConfig.revision}] 目标 gpt @ ${args.threadId}  `,
+        };
+      }
+      if (args.lastSentRevision != null && args.lastSentRevision > 0) {
+        return {
+          revision: 0,
+          enabled: false,
+          brief: "[会话内指挥模式已关闭] 停止跨会话委派",
+        };
+      }
+      return null;
     }
     if (cmd === "delegate_clear_session_config") {
+      backendConfig = null;
       return undefined;
     }
     throw new Error(`unexpected cmd: ${cmd}`);
@@ -153,11 +182,10 @@ test("buildBriefIfPending deduplicates by config revision, re-fetches on revisio
       autoConfirm: true,
     };
 
-    // Disabled or missing config returns null without IPC call
+    // Disabled or missing config returns null without IPC call when never briefed
+    backendConfig = { threadId: "th-1", enabled: false, targets: [target], stages: [], revision: 1, updatedAt: 100 };
     applyDelegateSnapshot({
-      sessions: {
-        "th-1": { threadId: "th-1", enabled: false, targets: [target], stages: [], revision: 1, updatedAt: 100 },
-      },
+      sessions: { "th-1": backendConfig },
       presets: [],
       activities: [],
     });
@@ -166,16 +194,16 @@ test("buildBriefIfPending deduplicates by config revision, re-fetches on revisio
     assert.equal(calls.length, 0);
 
     // Enabled config at revision 1 fetches brief once
+    backendConfig = { threadId: "th-1", enabled: true, targets: [target], stages: [], revision: 1, updatedAt: 200 };
     applyDelegateSnapshot({
-      sessions: {
-        "th-1": { threadId: "th-1", enabled: true, targets: [target], stages: [], revision: 1, updatedAt: 200 },
-      },
+      sessions: { "th-1": backendConfig },
       presets: [],
       activities: [],
     });
     const first = await buildBriefIfPending("th-1");
-    assert.equal(first, "[指挥配置] 目标 gpt @ th-1");
+    assert.equal(first, "[指挥配置 rev=1] 目标 gpt @ th-1");
     assert.equal(calls.length, 1);
+    assert.equal(calls[0].args.lastSentRevision, null);
     assert.equal(getBriefSentRevision("th-1"), 1);
 
     // Second call with same revision 1 dedups cleanly
@@ -184,25 +212,437 @@ test("buildBriefIfPending deduplicates by config revision, re-fetches on revisio
 
     // Rollback (e.g. failed PTY write) re-arms revision 1
     restoreBriefSentRevision("th-1", undefined);
-    assert.equal(await buildBriefIfPending("th-1"), "[指挥配置] 目标 gpt @ th-1");
+    assert.equal(await buildBriefIfPending("th-1"), "[指挥配置 rev=1] 目标 gpt @ th-1");
     assert.equal(calls.length, 2);
 
-    // Revision bump to 2 re-fetches updated brief
+    // Revision bump to 2 re-fetches updated brief with lastSentRevision=1
+    backendConfig = { threadId: "th-1", enabled: true, targets: [target], stages: [], revision: 2, updatedAt: 300 };
     applyDelegateSnapshot({
+      sessions: { "th-1": backendConfig },
+      presets: [],
+      activities: [],
+    });
+    assert.equal(await buildBriefIfPending("th-1"), "[指挥配置 rev=2] 目标 gpt @ th-1");
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].args.lastSentRevision, 1);
+    assert.equal(getBriefSentRevision("th-1"), 2);
+
+    // Clear removes session config, emits one-shot revocation notice on next prompt, then stops
+    await clearSessionDelegateConfig("th-1");
+    assert.equal(getBriefSentRevision("th-1"), undefined);
+    assert.equal(await buildBriefIfPending("th-1"), "[会话内指挥模式已关闭] 停止跨会话委派");
+    assert.equal(getBriefSentRevision("th-1"), undefined);
+    assert.equal(await buildBriefIfPending("th-1"), null);
+  } finally {
+    delete globalThis.__unitInvoke;
+    resetBriefSentRevision();
+  }
+});
+
+test("snapshotSeq race: stale refreshDelegateSnapshot cannot overwrite newer setSessionDelegateConfig revision", async () => {
+  const {
+    delegateState,
+    refreshDelegateSnapshot,
+    setSessionDelegateConfig,
+    clearSessionDelegateConfig,
+    resetBriefSentRevision,
+  } = orchMod;
+
+  resetBriefSentRevision();
+  let releaseStaleSnapshot;
+  const staleSnapshotPromise = new Promise((resolve) => {
+    releaseStaleSnapshot = resolve;
+  });
+
+  const target = {
+    id: "t1",
+    alias: "gpt",
+    name: "GPT",
+    mode: "model",
+    runner: "lyra",
+    model: "local-codex/gpt-5.4",
+    reasoningEffort: "",
+    agyAccountId: "",
+    targetThreadId: "",
+    roleNote: "",
+    reuseSession: true,
+    autoConfirm: true,
+  };
+
+  globalThis.__unitInvoke = async (cmd, args) => {
+    if (cmd === "delegate_snapshot") {
+      return staleSnapshotPromise;
+    }
+    if (cmd === "delegate_set_session_config") {
+      return {
+        ...args.config,
+        revision: 2,
+        updatedAt: 2000,
+      };
+    }
+    if (cmd === "delegate_clear_session_config") {
+      return undefined;
+    }
+    throw new Error(`unexpected cmd: ${cmd}`);
+  };
+
+  try {
+    // 1. Start a slow refreshDelegateSnapshot() that will resolve with stale revision 1.
+    const inFlightRefresh = refreshDelegateSnapshot();
+
+    // 2. Meanwhile user saves updated config (revision 2).
+    const saved = await setSessionDelegateConfig({
+      threadId: "th-race",
+      enabled: true,
+      targets: [target],
+      stages: [
+        { id: "s1", name: "调研并规划方案", owner: "self", targetAlias: "", note: "" },
+        { id: "s2", name: "按方案编码实现", owner: "target", targetAlias: "gpt", note: "" },
+      ],
+    });
+    assert.equal(saved.revision, 2);
+    assert.equal(delegateState.sessions["th-race"]?.revision, 2);
+
+    // 3. Now the stale snapshot (revision 1) resolves -> MUST NOT overwrite revision 2!
+    releaseStaleSnapshot({
       sessions: {
-        "th-1": { threadId: "th-1", enabled: true, targets: [target], stages: [], revision: 2, updatedAt: 300 },
+        "th-race": {
+          threadId: "th-race",
+          enabled: true,
+          targets: [target],
+          stages: [{ id: "old", name: "按提示词执行", owner: "target", targetAlias: "gpt", note: "" }],
+          revision: 1,
+          updatedAt: 1000,
+        },
       },
       presets: [],
       activities: [],
     });
-    assert.equal(await buildBriefIfPending("th-1"), "[指挥配置] 目标 gpt @ th-1");
-    assert.equal(calls.length, 3);
-    assert.equal(getBriefSentRevision("th-1"), 2);
+    await inFlightRefresh;
 
-    // Clear removes session config and resets sent revision
-    await clearSessionDelegateConfig("th-1");
-    assert.equal(getBriefSentRevision("th-1"), undefined);
-    assert.equal(await buildBriefIfPending("th-1"), null);
+    assert.equal(delegateState.sessions["th-race"]?.revision, 2);
+    assert.equal(delegateState.sessions["th-race"]?.stages[0]?.owner, "self");
+
+    // 4. Clean up
+    await clearSessionDelegateConfig("th-race");
+    assert.equal(delegateState.sessions["th-race"], undefined);
+  } finally {
+    delete globalThis.__unitInvoke;
+    resetBriefSentRevision();
+  }
+});
+
+test("prepareTerminalPromptWithDelegateBrief covers unloaded store, dedup, revision update, /plan preservation, revocation, rollback, and snapshot pruning", async () => {
+  // Load a fresh isolated orchestrator instance so delegateState.loaded starts false!
+  const freshMod = await loadOrchestratorModule(`unloaded-${Date.now()}`);
+  const {
+    applyDelegateSnapshot,
+    clearSessionDelegateConfig,
+    delegateState,
+    getBriefSentRevision,
+    prepareTerminalPromptWithDelegateBrief,
+    resetBriefSentRevision,
+    restoreBriefSentRevision,
+  } = freshMod;
+
+  const target = {
+    id: "t1",
+    alias: "gpt",
+    name: "GPT",
+    mode: "model",
+    runner: "lyra",
+    model: "local-codex/gpt-5.4",
+    reasoningEffort: "",
+    agyAccountId: "",
+    targetThreadId: "",
+    roleNote: "",
+    reuseSession: true,
+    autoConfirm: true,
+  };
+
+  const calls = [];
+  let backendCfg = {
+    threadId: "th-prep",
+    enabled: true,
+    targets: [target],
+    stages: [{ id: "s1", name: "调研并规划方案", owner: "self", targetAlias: "", note: "" }],
+    revision: 1,
+    updatedAt: 100,
+  };
+
+  globalThis.__unitInvoke = async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (cmd === "delegate_build_brief") {
+      if (backendCfg && backendCfg.threadId === args.threadId && backendCfg.enabled) {
+        if (args.lastSentRevision === backendCfg.revision) return null;
+        const isUpdate = args.lastSentRevision != null || backendCfg.revision > 1;
+        return {
+          revision: backendCfg.revision,
+          enabled: true,
+          brief: isUpdate
+            ? `[会话内指挥配置已更新 · 第 ${backendCfg.revision} 版]`
+            : `[会话内指挥协作者 · 第 ${backendCfg.revision} 版]`,
+        };
+      }
+      if (args.lastSentRevision != null && args.lastSentRevision > 0) {
+        return {
+          revision: 0,
+          enabled: false,
+          brief: "[会话内指挥模式已关闭] 停止跨会话委派",
+        };
+      }
+      return null;
+    }
+    if (cmd === "delegate_clear_session_config") {
+      backendCfg = null;
+      return undefined;
+    }
+    throw new Error(`unexpected cmd: ${cmd}`);
+  };
+
+  try {
+    // 1. Even when !delegateState.loaded, calls backend directly and injects initial brief!
+    assert.equal(delegateState.loaded, false);
+    const unloaded = await prepareTerminalPromptWithDelegateBrief("th-prep", "实现新功能");
+    assert.equal(unloaded.injected, true);
+    assert.equal(unloaded.payload, "[会话内指挥协作者 · 第 1 版]\n\n实现新功能");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].args, { threadId: "th-prep", lastSentRevision: null });
+    assert.equal(getBriefSentRevision("th-prep"), 1);
+
+    // Rollback on send failure restores previous state (undefined)
+    unloaded.rollback();
+    assert.equal(getBriefSentRevision("th-prep"), undefined);
+
+    // Now load snapshot into store
+    applyDelegateSnapshot({
+      sessions: { "th-prep": backendCfg },
+      presets: [],
+      activities: [],
+    });
+    assert.equal(delegateState.loaded, true);
+
+    // 2. Initial brief on loaded store + dedup on same revision
+    const first = await prepareTerminalPromptWithDelegateBrief("th-prep", "实现登录");
+    assert.equal(first.injected, true);
+    assert.equal(first.payload, "[会话内指挥协作者 · 第 1 版]\n\n实现登录");
+    first.commit();
+    assert.equal(getBriefSentRevision("th-prep"), 1);
+
+    const dedup = await prepareTerminalPromptWithDelegateBrief("th-prep", "第二轮追问");
+    assert.equal(dedup.injected, false);
+    assert.equal(dedup.payload, "第二轮追问");
+    assert.equal(calls.length, 2);
+
+    // 3. Revision bump to 2 + slash command `/plan ...` keeps `/plan ` at index 0!
+    backendCfg = { ...backendCfg, revision: 2, updatedAt: 200 };
+    applyDelegateSnapshot({
+      sessions: { "th-prep": backendCfg },
+      presets: [],
+      activities: [],
+    });
+
+    // Bare UI slash commands must skip brief injection completely
+    const uiSlash = await prepareTerminalPromptWithDelegateBrief("th-prep", "/clear");
+    assert.equal(uiSlash.injected, false);
+    assert.equal(uiSlash.payload, "/clear");
+    assert.equal(calls.length, 2);
+
+    const planPrompt = await prepareTerminalPromptWithDelegateBrief("th-prep", "/plan 做一个功能");
+    assert.equal(planPrompt.injected, true);
+    assert.ok(planPrompt.payload.startsWith("/plan 做一个功能"), "leading /plan must stay at index 0");
+    assert.equal(planPrompt.payload, "/plan 做一个功能\n\n[会话内指挥配置已更新 · 第 2 版]");
+    assert.deepEqual(calls[2].args, { threadId: "th-prep", lastSentRevision: 1 });
+    assert.equal(getBriefSentRevision("th-prep"), 2);
+
+    // 4. Disable config -> one-shot revocation notice (and rollback re-arms it if write fails!)
+    backendCfg = { ...backendCfg, enabled: false, revision: 3, updatedAt: 300 };
+    applyDelegateSnapshot({
+      sessions: { "th-prep": backendCfg },
+      presets: [],
+      activities: [],
+    });
+    assert.equal(getBriefSentRevision("th-prep"), 2, "must preserve lastSentRevision until revocation sends");
+
+    const revAttempt = await prepareTerminalPromptWithDelegateBrief("th-prep", "自己继续改代码");
+    assert.equal(revAttempt.injected, true);
+    assert.equal(revAttempt.payload, "[会话内指挥模式已关闭] 停止跨会话委派\n\n自己继续改代码");
+    assert.equal(getBriefSentRevision("th-prep"), undefined);
+
+    // Simulate PTY write failure -> rollback re-arms revocation!
+    revAttempt.rollback();
+    assert.equal(getBriefSentRevision("th-prep"), 2);
+
+    const revRetry = await prepareTerminalPromptWithDelegateBrief("th-prep", "自己继续改代码");
+    assert.equal(revRetry.injected, true);
+    assert.equal(revRetry.payload, "[会话内指挥模式已关闭] 停止跨会话委派\n\n自己继续改代码");
+    revRetry.commit();
+    assert.equal(getBriefSentRevision("th-prep"), undefined);
+
+    // Subsequent prompt after revocation sends zero IPC and returns raw payload
+    const countAfterRev = calls.length;
+    const afterRev = await prepareTerminalPromptWithDelegateBrief("th-prep", "下一条普通消息");
+    assert.equal(afterRev.injected, false);
+    assert.equal(afterRev.payload, "下一条普通消息");
+    assert.equal(calls.length, countAfterRev);
+
+    // 5. Clear + recreate at revision 1 before sending a prompt still delivers updated brief
+    backendCfg = { ...backendCfg, enabled: true, revision: 1, updatedAt: 400 };
+    applyDelegateSnapshot({ sessions: { "th-prep": backendCfg }, presets: [], activities: [] });
+    const reEnabled = await prepareTerminalPromptWithDelegateBrief("th-prep", "重新启用");
+    assert.equal(reEnabled.injected, true);
+    assert.equal(getBriefSentRevision("th-prep"), 1);
+
+    await clearSessionDelegateConfig("th-prep");
+    backendCfg = {
+      threadId: "th-prep",
+      enabled: true,
+      targets: [target],
+      stages: [],
+      revision: 1,
+      updatedAt: 500,
+    };
+    applyDelegateSnapshot({ sessions: { "th-prep": backendCfg }, presets: [], activities: [] });
+    const recreated = await prepareTerminalPromptWithDelegateBrief("th-prep", "重建 rev1");
+    assert.equal(recreated.injected, true);
+    assert.match(recreated.payload, /\[会话内指挥配置已更新 · 第 1 版\]/);
+
+    // 6. Stale lastSentRevision pruning: orphaned thread & revision regression
+    restoreBriefSentRevision("th-orphan", 4);
+    backendCfg = { ...backendCfg, revision: 3 };
+    restoreBriefSentRevision("th-prep", 5);
+    applyDelegateSnapshot({ sessions: { "th-prep": backendCfg }, presets: [], activities: [] });
+    assert.equal(getBriefSentRevision("th-orphan"), undefined, "orphaned thread must be pruned");
+    assert.equal(getBriefSentRevision("th-prep"), undefined, "regressed revision must be cleared");
+  } finally {
+    delete globalThis.__unitInvoke;
+    resetBriefSentRevision();
+  }
+});
+
+test("prepareTerminalPromptWithDelegateBrief guards concurrent/interleaved commit & rollback with per-thread epoch and supports enabled empty targets", async () => {
+  const mod = await loadOrchestratorModule(`epoch-cas-${Date.now()}`);
+  const {
+    applyDelegateSnapshot,
+    getBriefSentRevision,
+    prepareTerminalPromptWithDelegateBrief,
+    resetBriefSentRevision,
+  } = mod;
+
+  let cfg = {
+    threadId: "th-cas",
+    enabled: true,
+    targets: [],
+    stages: [{ id: "s1", name: "调研并规划方案", owner: "self", targetAlias: "", note: "" }],
+    revision: 1,
+    updatedAt: 100,
+  };
+  let deferredCalls = [];
+
+  globalThis.__unitInvoke = async (cmd, args) => {
+    if (cmd !== "delegate_build_brief") throw new Error(`unexpected cmd: ${cmd}`);
+    if (deferredCalls.length > 0) {
+      const gate = deferredCalls.shift();
+      return gate(args);
+    }
+    if (cfg.enabled) {
+      if (args.lastSentRevision === cfg.revision) return null;
+      return {
+        revision: cfg.revision,
+        enabled: true,
+        brief: `[指挥配置 rev=${cfg.revision}]`,
+      };
+    }
+    if (args.lastSentRevision != null && args.lastSentRevision > 0) {
+      return {
+        revision: 0,
+        enabled: false,
+        brief: "[会话内指挥模式已关闭]",
+      };
+    }
+    return null;
+  };
+
+  try {
+    // 1. enabled: true with targets: [] must still inject brief (contract #109 parity)
+    applyDelegateSnapshot({ sessions: { "th-cas": cfg }, presets: [], activities: [] });
+    const emptyTargetsRes = await prepareTerminalPromptWithDelegateBrief("th-cas", "先规划方案");
+    assert.equal(emptyTargetsRes.injected, true);
+    assert.equal(emptyTargetsRes.payload, "[指挥配置 rev=1]\n\n先规划方案");
+    assert.equal(getBriefSentRevision("th-cas"), 1);
+
+    // 2. Race (a): resetBriefSentRevision (e.g. /clear or tab restart) during in-flight send -> commit() must NOT resurrect stale rev 1!
+    resetBriefSentRevision("th-cas");
+    assert.equal(getBriefSentRevision("th-cas"), undefined);
+    emptyTargetsRes.commit();
+    assert.equal(getBriefSentRevision("th-cas"), undefined, "commit after reset must not resurrect stale revision");
+    emptyTargetsRes.rollback();
+    assert.equal(getBriefSentRevision("th-cas"), undefined, "rollback after reset must be a no-op");
+
+    // 3. Race (b1): Send 1 prepares rev 1, Send 2 prepares rev 2 -> Send 1 rollback must NOT clobber rev 2!
+    const send1 = await prepareTerminalPromptWithDelegateBrief("th-cas", "first");
+    assert.equal(send1.injected, true);
+    assert.equal(getBriefSentRevision("th-cas"), 1);
+
+    cfg = { ...cfg, revision: 2, updatedAt: 200 };
+    applyDelegateSnapshot({ sessions: { "th-cas": cfg }, presets: [], activities: [] });
+    const send2 = await prepareTerminalPromptWithDelegateBrief("th-cas", "second");
+    assert.equal(send2.injected, true);
+    assert.equal(getBriefSentRevision("th-cas"), 2);
+
+    send1.rollback();
+    assert.equal(getBriefSentRevision("th-cas"), 2, "stale Send 1 rollback must not clobber Send 2 rev 2");
+    send2.commit();
+    assert.equal(getBriefSentRevision("th-cas"), 2);
+
+    // 4. Race (b2): Send 1 prepares revocation, config re-enables at rev 3 & Send 2 commits rev 3 -> Send 1 commit/rollback must NOT wipe rev 3!
+    cfg = { ...cfg, enabled: false, revision: 2, updatedAt: 250 };
+    applyDelegateSnapshot({ sessions: { "th-cas": cfg }, presets: [], activities: [] });
+    const revSend = await prepareTerminalPromptWithDelegateBrief("th-cas", "revoking");
+    assert.equal(revSend.injected, true);
+    assert.equal(getBriefSentRevision("th-cas"), undefined);
+
+    cfg = { ...cfg, enabled: true, revision: 3, updatedAt: 300 };
+    applyDelegateSnapshot({ sessions: { "th-cas": cfg }, presets: [], activities: [] });
+    const reEnableSend = await prepareTerminalPromptWithDelegateBrief("th-cas", "re-enabled");
+    assert.equal(reEnableSend.injected, true);
+    assert.equal(getBriefSentRevision("th-cas"), 3);
+
+    revSend.commit();
+    assert.equal(getBriefSentRevision("th-cas"), 3, "stale revocation commit must not wipe newer rev 3");
+    revSend.rollback();
+    assert.equal(getBriefSentRevision("th-cas"), 3, "stale revocation rollback must not clobber newer rev 3");
+    reEnableSend.commit();
+
+    // 5. Race (c): two concurrent prepare calls awaiting delegateBuildBrief -> only first injects, second dedups; rollback of first cleanly re-arms!
+    resetBriefSentRevision("th-cas");
+    let releaseFirst;
+    let releaseSecond;
+    deferredCalls = [
+      () => new Promise((resolve) => { releaseFirst = resolve; }),
+      () => new Promise((resolve) => { releaseSecond = resolve; }),
+    ];
+    const p1 = prepareTerminalPromptWithDelegateBrief("th-cas", "concurrent-1");
+    const p2 = prepareTerminalPromptWithDelegateBrief("th-cas", "concurrent-2");
+    await Promise.resolve();
+
+    releaseFirst({ revision: 3, enabled: true, brief: "[指挥配置 rev=3]" });
+    const r1 = await p1;
+    releaseSecond({ revision: 3, enabled: true, brief: "[指挥配置 rev=3]" });
+    const r2 = await p2;
+
+    assert.equal(r1.injected, true);
+    assert.equal(r2.injected, false, "second concurrent call must deduplicate once first committed rev 3");
+    assert.equal(r2.payload, "concurrent-2");
+    assert.equal(getBriefSentRevision("th-cas"), 3);
+
+    // First fails and rolls back -> cleanly restores undefined so next prompt re-injects rev 3!
+    r1.rollback();
+    assert.equal(getBriefSentRevision("th-cas"), undefined);
+    const retry = await prepareTerminalPromptWithDelegateBrief("th-cas", "retry-after-rollback");
+    assert.equal(retry.injected, true);
+    assert.equal(getBriefSentRevision("th-cas"), 3);
+    retry.commit();
   } finally {
     delete globalThis.__unitInvoke;
     resetBriefSentRevision();
@@ -500,21 +940,102 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
       await continueBtn.click();
       assert.equal(await continueBtn.getAttribute("aria-pressed"), "true");
 
-      // 2. Apply built-in preset "仅规划提示词 → 交给目标", then "规划方案 → 交给目标实现 → 验收"
+      // 2. Apply built-in preset "仅规划提示词 → 交给目标" -> preserves chosen target model & updates roleNote
+      //    Verify switching target model (e.g. Claude Sonnet 4) is preserved across built-in template switches!
+      await page.locator(".sdb-model-picker-wrap .pill").click();
+      await page.locator(".sel-group-row", { hasText: "Claude Sonnet 4" }).click();
+      await page.locator(".sel-item", { hasText: "Anthropic / Claude Sonnet 4" }).click();
+      assert.match(await page.locator(".sdb-model-picker-wrap .pill").innerText(), /Anthropic \/ Claude Sonnet 4/);
+
       await page.getByRole("button", { name: "仅规划提示词 → 交给目标" }).click();
       assert.equal(await page.locator(".sdb-stage-row").count(), 3);
       assert.equal(await page.locator(".sdb-stage-name").first().inputValue(), "梳理提示词");
+      assert.match(
+        await page.locator(".sdb-model-picker-wrap .pill").innerText(),
+        /Anthropic \/ Claude Sonnet 4/,
+        "switching built-in template must preserve user's chosen model",
+      );
+      assert.equal(
+        await page.locator(".sdb-role-input").inputValue(),
+        "接收主模型整理好的提示词后自主规划并完成执行，返回明确结果与改动摘要。",
+      );
 
+      // Toggling a planning stage (stage 2 note mentions 规划) to "self" neutralizes "自主规划" in roleNote!
+      const secondOwnerBtn = page.locator(".sdb-stage-row").nth(1).locator(".sdb-owner-pill");
+      assert.equal(await secondOwnerBtn.innerText(), "交给目标执行");
+      await secondOwnerBtn.click();
+      assert.equal(await secondOwnerBtn.innerText(), "主模型亲自负责");
+      assert.equal(
+        await page.locator(".sdb-role-input").inputValue(),
+        "严格按主模型给出的方案与要求落地执行，不要擅自重新规划。",
+      );
+
+      // Switch model back to GPT-5.4, then apply Template 2 -> preserves GPT-5.4 & updates roleNote!
+      await page.locator(".sdb-model-picker-wrap .pill").click();
+      await page.locator(".sel-group-row", { hasText: "GPT 5.4" }).click();
+      await page.locator(".sel-item", { hasText: "本地 Codex / GPT-5.4" }).click();
       await page.getByRole("button", { name: "规划方案 → 交给目标实现 → 验收" }).click();
       assert.equal(await page.locator(".sdb-stage-row").count(), 3);
       assert.equal(await page.locator(".sdb-stage-name").first().inputValue(), "调研并规划方案");
+      assert.match(
+        await page.locator(".sdb-model-picker-wrap .pill").innerText(),
+        /本地 Codex \/ GPT-5\.4/,
+      );
+      assert.equal(
+        await page.locator(".sdb-role-input").inputValue(),
+        "严格按主模型给出的方案与步骤落地编码实现，不要擅自另起炉灶或重新规划。",
+      );
 
-      // 3. Add a 4th stage, toggle owner pill (当前会话参与 <-> 交给目标会话), then remove it
+      // Solid 2 <For> stability regression: typing in stage name, stage note, and roleNote keeps exact DOM node focused!
+      await page.evaluate(() => {
+        window.__inputRefs = {
+          stageName: document.querySelector(".sdb-stage-name"),
+          stageNote: document.querySelector(".sdb-stage-note"),
+          roleNote: document.querySelector(".sdb-role-input"),
+        };
+      });
+      const firstStageName = page.locator(".sdb-stage-name").first();
+      await firstStageName.click();
+      await page.keyboard.press("End");
+      await page.keyboard.type("V2");
+      const stageNameFocusCheck = await page.evaluate(() => ({
+        sameNode: document.querySelector(".sdb-stage-name") === window.__inputRefs.stageName,
+        stillFocused: document.activeElement === window.__inputRefs.stageName,
+        value: document.querySelector(".sdb-stage-name")?.value,
+      }));
+      assert.equal(stageNameFocusCheck.sameNode, true, "typing stage name must NOT remount input DOM");
+      assert.equal(stageNameFocusCheck.stillFocused, true, "typing stage name must keep input focused");
+      assert.equal(stageNameFocusCheck.value, "调研并规划方案V2");
+
+      const firstStageNote = page.locator(".sdb-stage-note").first();
+      await firstStageNote.click();
+      await page.keyboard.type("!");
+      const stageNoteFocusCheck = await page.evaluate(() => ({
+        sameNode: document.querySelector(".sdb-stage-note") === window.__inputRefs.stageNote,
+        stillFocused: document.activeElement === window.__inputRefs.stageNote,
+      }));
+      assert.equal(stageNoteFocusCheck.sameNode, true, "typing stage note must NOT remount input DOM");
+      assert.equal(stageNoteFocusCheck.stillFocused, true, "typing stage note must keep input focused");
+
+      const roleInput = page.locator(".sdb-role-input").first();
+      await roleInput.click();
+      await page.keyboard.type("。");
+      const roleNoteFocusCheck = await page.evaluate(() => ({
+        sameNode: document.querySelector(".sdb-role-input") === window.__inputRefs.roleNote,
+        stillFocused: document.activeElement === window.__inputRefs.roleNote,
+      }));
+      assert.equal(roleNoteFocusCheck.sameNode, true, "typing roleNote must NOT remount input DOM");
+      assert.equal(roleNoteFocusCheck.stillFocused, true, "typing roleNote must keep input focused");
+
+      // Restore clean Template 2 values for remaining assertions
+      await page.getByRole("button", { name: "规划方案 → 交给目标实现 → 验收" }).click();
+
+      // 3. Add a 4th stage, toggle owner pill (主模型亲自负责 <-> 交给目标执行), then remove it
       await page.getByRole("button", { name: "+ 加一阶段" }).click();
       assert.equal(await page.locator(".sdb-stage-row").count(), 4);
       const fourthOwnerBtn = page.locator(".sdb-stage-row").nth(3).locator(".sdb-owner-pill");
       const beforeOwner = await fourthOwnerBtn.innerText();
-      assert.ok(beforeOwner === "当前会话参与" || beforeOwner === "交给目标会话");
+      assert.ok(beforeOwner === "主模型亲自负责" || beforeOwner === "交给目标执行");
       await fourthOwnerBtn.click();
       const afterOwner = await fourthOwnerBtn.innerText();
       assert.notEqual(beforeOwner, afterOwner);
@@ -715,7 +1236,13 @@ test("legacy orchestrator page removed and in-session delegation wired cleanly",
 
   assert.match(chatView, /<SessionDelegateBar\b/);
   assert.match(terminalView, /<SessionDelegateBar\b/);
-  assert.match(terminalView, /buildBriefIfPending\(/);
+  assert.match(terminalView, /prepareTerminalPromptWithDelegateBrief\(/);
+  assert.match(terminalView, /resetBriefSentRevision\(/);
+
+  const terminalPromptQueue = readFileSync(new URL("../src/terminalPromptQueue.ts", import.meta.url), "utf8");
+  assert.match(terminalPromptQueue, /prepareTerminalPromptWithDelegateBrief\(/);
+  assert.match(terminalSessions, /prepareTerminalPromptWithDelegateBrief\(/);
+  assert.match(terminalSessions, /resetBriefSentRevision\(/);
 
   assert.doesNotMatch(barTsx, /AntigravityAccountPicker/, "must NOT use AntigravityAccountPicker in forms");
   assert.doesNotMatch(barCss, /backdrop-filter/i, "must NOT use backdrop-filter");

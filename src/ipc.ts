@@ -44,6 +44,31 @@ import type {
 import type { Preset } from "./lyraConfig";
 import type { ModelSelectionMigrationTarget, ModelSelectionMigrationResult } from "./modelSelectionMigration";
 
+export type McpProbeStatus = "connected" | "disabled" | "error";
+
+export interface McpProbeTool {
+  name: string;
+  description: string;
+}
+
+export interface McpProbeServerInfo {
+  name: string;
+  version?: string | null;
+}
+
+export interface McpServerProbeResult {
+  name: string;
+  status: McpProbeStatus;
+  errorCode?: string | null;
+  latencyMs: number;
+  protocolVersion?: string | null;
+  serverInfo?: McpProbeServerInfo | null;
+  tools: McpProbeTool[];
+  hasMoreTools: boolean;
+  error?: string | null;
+  checkedAt: number;
+}
+
 export function fileUriPath(uri: string) {
   const raw = uri.replace(/^file:\/\//, "");
   let path = raw;
@@ -296,6 +321,10 @@ export const api = {
   fetchLyraModels: (id: string, provider: Record<string, any>) =>
     invoke<Record<string, any>>("fetch_lyra_models", { id, provider }),
   saveLyraConfig: (config: Record<string, any>) => invoke<void>("save_lyra_config", { config }),
+  testLyraMcpServer: (name: string, server: Record<string, unknown>) =>
+    invoke<McpServerProbeResult>("test_lyra_mcp_server", { name, server }),
+  probeLyraMcpServers: (servers?: Record<string, unknown> | null) =>
+    invoke<McpServerProbeResult[]>("probe_lyra_mcp_servers", { servers: servers ?? null }),
   /** 登录型预设：本机认证或 Nova 内登录是否可用。 */
   lyraLoginStatus: (preset: string) => invoke<{ ok: boolean; error?: string }>("lyra_login_status", { preset }),
   lyraLoginStart: (preset: string, site: string) => invoke<{ state: string; url: string }>("lyra_login_start", { preset, site }),

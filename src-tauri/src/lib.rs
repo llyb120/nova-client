@@ -2848,6 +2848,8 @@ fn remove_threads(app: &tauri::AppHandle, state: &AppState, deletable: Vec<Strin
         state.lyra.forget_session_of_thread(id);
         state.antigravity.forget_session_of_thread(id);
     }
+    let removed_ids: Vec<String> = removed.iter().map(|t| t.id.clone()).collect();
+    orchestrator::cleanup_deleted_threads(&removed_ids);
     // 会话删掉后它自己的无头浏览器标签和交互式终端进程也没人看了，随会话回收。
     let terminals = app.state::<workspace_terminal::TerminalManager>();
     for thread in &removed {
@@ -3926,6 +3928,74 @@ fn save_lyra_config(state: State<'_, AppState>, config: Value) -> Result<(), Str
     std::fs::rename(&tmp, &path).map_err(|e| format!("写入 Lyra 配置失败：{e}"))?;
     state.lyra.notify_config_changed();
     Ok(())
+}
+
+fn mcp_probe_root(state: &AppState) -> PathBuf {
+    let nova = lyra::config::nova_root();
+    if nova.is_dir() {
+        return nova;
+    }
+    if state.config_dir.is_dir() {
+        return state.config_dir.clone();
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let dir = PathBuf::from(home);
+        if dir.is_dir() {
+            return dir;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+}
+
+/// 设置页「测试连接」：验证并探测单个 MCP 服务器（支持未保存与停用草稿），探测后立即清理连接与子进程。
+#[tauri::command]
+async fn test_lyra_mcp_server(
+    state: State<'_, AppState>,
+    name: String,
+    server: Value,
+) -> Result<crate::lyra::mcp::McpServerProbeResult, String> {
+    let simple_mode = state.settings.lock().unwrap().simple_mode;
+    if simple_mode {
+        return Err("精简模式下无法测试 MCP 服务器".into());
+    }
+    let root = mcp_probe_root(&state);
+    Ok(lyra::mcp::probe_server(&name, &server, &root, true).await)
+}
+
+/// 设置页「检测全部」：并发探测多个 MCP 服务器（未传入 servers 时从 config.jsonc 读取）；已停用项不启动进程。
+#[tauri::command]
+async fn probe_lyra_mcp_servers(
+    state: State<'_, AppState>,
+    servers: Option<Value>,
+) -> Result<Vec<crate::lyra::mcp::McpServerProbeResult>, String> {
+    let simple_mode = state.settings.lock().unwrap().simple_mode;
+    if simple_mode {
+        return Err("精简模式下无法检测 MCP 服务器".into());
+    }
+    let root = mcp_probe_root(&state);
+    let raw_servers = match servers {
+        Some(value) if !value.is_null() => value,
+        _ => {
+            let path = state.config_dir.join("alkaid").join("config.jsonc");
+            let config = match std::fs::read_to_string(&path) {
+                Ok(text) => lyra_complete::parse_jsonc(&text)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(format!("读取 Lyra 配置失败：{error}")),
+            };
+            match config
+                .get("mcpServers")
+                .filter(|v| !v.is_null())
+                .or_else(|| config.get("mcp").filter(|v| !v.is_null()))
+                .cloned()
+            {
+                Some(value) => value,
+                None => return Ok(Vec::new()),
+            }
+        }
+    };
+    Ok(lyra::mcp::probe_servers(&raw_servers, &root).await)
 }
 
 #[tauri::command]
@@ -5577,6 +5647,8 @@ pub fn run() {
             lyra_login_start,
             lyra_login_poll,
             save_lyra_config,
+            test_lyra_mcp_server,
+            probe_lyra_mcp_servers,
             get_slash_commands,
             send_prompt,
             truncate_thread,

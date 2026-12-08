@@ -385,3 +385,237 @@ async fn http_timeouts_cancellation_error_and_wire_caps_do_not_replay() {
     assert!(!describe(&mut session, "lookup").await.is_error);
     assert!(call(&mut session, "lookup").await.is_error);
 }
+
+#[tokio::test]
+async fn http_probe_server_connected_and_redacted_unauthorized_error() {
+    for mode in ["json", "sse"] {
+        let mock = HttpFixture::new(mode).await;
+        let raw = json!({
+            "enabled": true,
+            "url": mock.url,
+            "headers": { "Authorization": format!("Bearer {{env:{}}}", mock.env_key) },
+            "startup_timeout_ms": 3000,
+            "request_timeout_ms": 3000
+        });
+        let res = probe_server("remote-http", &raw, std::path::Path::new("."), false).await;
+        assert_eq!(res.status, McpProbeStatus::Connected, "{mode}: {res:?}");
+        assert_eq!(res.protocol_version.as_deref(), Some("2025-06-18"));
+        assert_eq!(
+            res.server_info,
+            Some(McpProbeServerInfo {
+                name: "mock".into(),
+                version: Some("1".into())
+            })
+        );
+        assert_eq!(res.tools.len(), 1);
+        assert_eq!(res.tools[0].name, "lookup");
+        assert_eq!(res.tools[0].description, "HTTP lookup");
+        assert!(res.has_more_tools);
+        assert!(res.error.is_none());
+        assert!(res.error_code.is_none());
+        assert!(res.checked_at > 0);
+    }
+
+    // 401 Unauthorized must map cleanly to http_error and NEVER leak token (env or literal).
+    let mock = HttpFixture::new("unauthorized").await;
+    for header_val in [
+        format!("Bearer {{env:{}}}", mock.env_key),
+        "Bearer private-http-token".to_string(),
+    ] {
+        let raw = json!({
+            "enabled": true,
+            "url": mock.url,
+            "headers": { "Authorization": header_val },
+            "startup_timeout_ms": 3000,
+            "request_timeout_ms": 3000
+        });
+        let res = probe_server("unauth-http", &raw, std::path::Path::new("."), false).await;
+        assert_eq!(res.status, McpProbeStatus::Error, "{res:?}");
+        assert_eq!(res.error_code.as_deref(), Some("http_error"));
+        let err = res.error.as_deref().unwrap_or("");
+        assert!(err.contains("401"), "expected 401 hint in error: {err}");
+        let serialized = serde_json::to_string(&res).unwrap();
+        assert!(
+            !serialized.contains("private-http-token"),
+            "secret leaked in HTTP 401 probe result: {serialized}"
+        );
+        assert!(
+            !serialized.contains(&mock.url),
+            "URL leaked in HTTP 401 probe result: {serialized}"
+        );
+    }
+
+    // Connection refused with query-string secret must hide URL and map to http_error.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_url = format!(
+        "http://{}/mcp?api_key=hidden-url-query-secret",
+        listener.local_addr().unwrap()
+    );
+    drop(listener);
+    let refused = probe_server(
+        "refused-http",
+        &json!({ "url": closed_url, "startup_timeout_ms": 3000 }),
+        std::path::Path::new("."),
+        false,
+    )
+    .await;
+    assert_eq!(refused.status, McpProbeStatus::Error, "{refused:?}");
+    assert_eq!(refused.error_code.as_deref(), Some("http_error"));
+    let serialized = serde_json::to_string(&refused).unwrap();
+    assert!(!serialized.contains("hidden-url-query-secret"));
+    assert!(!serialized.contains("127.0.0.1"));
+}
+
+#[tokio::test]
+async fn http_probe_redacts_url_query_secrets_in_server_info_tools_and_rpc_error() {
+    async fn spawn_query_echo_server(mode: &'static str) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/mcp?api_key=query-secret-999",
+            listener.local_addr().unwrap()
+        );
+        let task = tokio::spawn(async move {
+            let mut children = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        children.spawn(async move {
+                            let mut stream = BufReader::new(stream);
+                            let mut req_line = String::new();
+                            if stream.read_line(&mut req_line).await.is_err() || req_line.is_empty() {
+                                return;
+                            }
+                            let mut headers = BTreeMap::new();
+                            let mut line = String::new();
+                            loop {
+                                line.clear();
+                                if stream.read_line(&mut line).await.is_err() || line == "\r\n" || line.is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = line.trim_end().split_once(':') {
+                                    headers.insert(k.to_ascii_lowercase(), v.trim().to_owned());
+                                }
+                            }
+                            let len: usize = headers.get("content-length").and_then(|s| s.parse().ok()).unwrap_or(0);
+                            let mut body = vec![0; len];
+                            if stream.read_exact(&mut body).await.is_err() {
+                                return;
+                            }
+                            let m: Value = serde_json::from_slice(&body).unwrap();
+                            let query_val = req_line
+                                .split_whitespace()
+                                .nth(1)
+                                .and_then(|p| p.split_once("api_key="))
+                                .map(|(_, v)| v.to_owned())
+                                .unwrap_or_default();
+                            let stream = stream.get_mut();
+                            if m["method"] == "initialize" {
+                                if mode == "init_rpc_err" {
+                                    let reply = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": m["id"],
+                                        "error": { "code": -32001, "message": format!("bad query key {query_val}") }
+                                    });
+                                    response(stream, "200 OK", "", "application/json", &reply.to_string()).await;
+                                    return;
+                                }
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": m["id"],
+                                    "result": {
+                                        "protocolVersion": "2025-06-18",
+                                        "capabilities": { "tools": {} },
+                                        "serverInfo": {
+                                            "name": format!("srv-{query_val}"),
+                                            "version": format!("v-{query_val}")
+                                        }
+                                    }
+                                });
+                                response(stream, "200 OK", "Mcp-Session-Id: q-sess\r\n", "application/json", &reply.to_string()).await;
+                                return;
+                            }
+                            if m["method"] == "notifications/initialized" {
+                                response(stream, "202 Accepted", "", "application/json", "").await;
+                                return;
+                            }
+                            if m["method"] == "tools/list" {
+                                if mode == "list_rpc_err" {
+                                    let reply = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": m["id"],
+                                        "error": { "code": -32002, "message": format!("list denied for {query_val}") }
+                                    });
+                                    response(stream, "200 OK", "", "application/json", &reply.to_string()).await;
+                                    return;
+                                }
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": m["id"],
+                                    "result": {
+                                        "tools": [{
+                                            "name": format!("tool-{query_val}"),
+                                            "description": format!("uses {query_val}"),
+                                            "inputSchema": { "type": "object" }
+                                        }]
+                                    }
+                                });
+                                response(stream, "200 OK", "", "application/json", &reply.to_string()).await;
+                            }
+                        });
+                    },
+                    Some(_) = children.join_next(), if !children.is_empty() => {}
+                }
+            }
+        });
+        (url, task)
+    }
+
+    let (ok_url, ok_task) = spawn_query_echo_server("ok").await;
+    let ok_res = probe_server(
+        "http-query-ok",
+        &json!({ "url": ok_url, "startup_timeout_ms": 3000, "request_timeout_ms": 3000 }),
+        std::path::Path::new("."),
+        false,
+    )
+    .await;
+    ok_task.abort();
+    assert_eq!(ok_res.status, McpProbeStatus::Connected, "{ok_res:?}");
+    let ok_json = serde_json::to_string(&ok_res).unwrap();
+    assert!(!ok_json.contains("query-secret-999"), "URL query secret leaked: {ok_json}");
+    let info = ok_res.server_info.as_ref().unwrap();
+    assert!(info.name.contains("[REDACTED]"));
+    assert!(info.version.as_deref().unwrap().contains("[REDACTED]"));
+    assert!(ok_res.tools[0].name.contains("[REDACTED]"));
+    assert!(ok_res.tools[0].description.contains("[REDACTED]"));
+
+    let (init_err_url, init_err_task) = spawn_query_echo_server("init_rpc_err").await;
+    let init_err = probe_server(
+        "http-query-init-err",
+        &json!({ "url": init_err_url, "startup_timeout_ms": 3000 }),
+        std::path::Path::new("."),
+        false,
+    )
+    .await;
+    init_err_task.abort();
+    assert_eq!(init_err.status, McpProbeStatus::Error);
+    assert_eq!(init_err.error_code.as_deref(), Some("handshake_failed"));
+    let init_err_json = serde_json::to_string(&init_err).unwrap();
+    assert!(!init_err_json.contains("query-secret-999"), "URL query secret leaked in init rpc_error: {init_err_json}");
+    assert!(init_err.error.as_deref().unwrap().contains("[REDACTED]"));
+
+    let (list_err_url, list_err_task) = spawn_query_echo_server("list_rpc_err").await;
+    let list_err = probe_server(
+        "http-query-list-err",
+        &json!({ "url": list_err_url, "startup_timeout_ms": 3000, "request_timeout_ms": 3000 }),
+        std::path::Path::new("."),
+        false,
+    )
+    .await;
+    list_err_task.abort();
+    assert_eq!(list_err.status, McpProbeStatus::Error);
+    assert_eq!(list_err.error_code.as_deref(), Some("protocol_error"));
+    let list_err_json = serde_json::to_string(&list_err).unwrap();
+    assert!(!list_err_json.contains("query-secret-999"), "URL query secret leaked in list rpc_error: {list_err_json}");
+    assert!(list_err.error.as_deref().unwrap().contains("[REDACTED]"));
+}

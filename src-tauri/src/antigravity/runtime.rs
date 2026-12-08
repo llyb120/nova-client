@@ -1215,19 +1215,9 @@ impl AntigravityRuntime {
         }
         self.set_running(&thread_id, true, None);
 
+        let mut injected_brief_rollback: Option<(Option<u64>, Option<u64>)> = None;
         let result = match account {
             Ok(_account) => {
-                let prompt_text = if let Some(prefix) =
-                    crate::orchestrator::acp_prompt_prefix_if_needed(&self.app, &thread_id)
-                {
-                    if text.is_empty() {
-                        prefix
-                    } else {
-                        format!("{prefix}\n\n{text}")
-                    }
-                } else {
-                    text.clone()
-                };
                 self.execute_turn(
                     &thread_id,
                     run_epoch,
@@ -1237,9 +1227,11 @@ impl AntigravityRuntime {
                     saved_session_id.as_deref(),
                     saved_account_id.as_deref(),
                     initial_context,
-                    &prompt_text,
+                    &text,
                     &images,
-                ).await
+                    &mut injected_brief_rollback,
+                )
+                .await
             }
             Err(_) => Err(AcpError::spawn("正在切换 Antigravity 账号，本条请求未发送，请在登录完成后重试")),
         };
@@ -1250,6 +1242,19 @@ impl AntigravityRuntime {
                 false
             } else { true }
         });
+
+        let should_rollback_brief = !self.is_current_run(&thread_id, run_epoch)
+            || matches!(&result, Err(_) | Ok(("cancelled" | "error", _, _)));
+        if should_rollback_brief {
+            if let Some((expected_applied_rev, prev_rev)) = injected_brief_rollback {
+                crate::orchestrator::acp_rollback_brief(
+                    &self.app,
+                    &thread_id,
+                    expected_applied_rev,
+                    prev_rev,
+                );
+            }
+        }
 
         if !self.is_current_run(&thread_id, run_epoch) {
             return;
@@ -1299,10 +1304,12 @@ impl AntigravityRuntime {
         mut extra_context: Option<String>,
         text: &str,
         images: &[PromptImage],
+        injected_brief_rollback: &mut Option<(Option<u64>, Option<u64>)>,
     ) -> Result<(&'static str, Option<Value>, Option<(&'static str, String)>), AcpError> {
         let canonical_cwd = canonical_cwd_string(std::path::Path::new(cwd));
         let mut binding_arc: Option<Arc<tokio::sync::Mutex<SessionBinding>>> = None;
         let mut continuation_prompt: Option<&'static str> = None;
+        let mut effective_text = text.to_string();
         let mut item_state = StreamItemState::default();
 
         for attempt in 0..=1 {
@@ -1388,11 +1395,29 @@ impl AntigravityRuntime {
                 )
             };
 
-            // 3. 构造 ACP prompt 载荷（斜杠转义、188KB 单步上限、图片块）
+            // 3. 在确认会话绑定（含新建/重建会话清空旧 brief 追踪）后按需前置指挥配置，再构造 ACP prompt 载荷
+            if continuation_prompt.is_none() {
+                if let Some((prev_rev, applied_rev, prefix)) =
+                    crate::orchestrator::acp_prompt_prefix_if_needed(&self.app, thread_id)
+                {
+                    *injected_brief_rollback = Some((applied_rev, prev_rev));
+                    effective_text = if text.is_empty() {
+                        prefix
+                    } else {
+                        format!("{prefix}\n\n{text}")
+                    };
+                }
+            }
+
             let prompt_blocks = if let Some(cont) = continuation_prompt {
                 build_prompt_blocks(None, cont, &[], supports_images)
             } else {
-                build_prompt_blocks(extra_context.as_deref(), text, images, supports_images)
+                build_prompt_blocks(
+                    extra_context.as_deref(),
+                    &effective_text,
+                    images,
+                    supports_images,
+                )
             };
 
             let cancel_notify = Arc::new(Notify::new());
@@ -1917,6 +1942,7 @@ impl AntigravityRuntime {
         let loaded_token_expiry_ms = refreshed_expiry_ms.or(current_token_expiry_ms);
 
         if matches!(opened_session.mode, SessionOpenMode::Created | SessionOpenMode::CreatedAfterFallback) {
+            crate::orchestrator::acp_clear_brief(&self.app, thread_id);
             if extra_context.is_none() {
                 *extra_context = self.build_fallback_handoff(thread_id);
                 if extra_context.is_some() {
