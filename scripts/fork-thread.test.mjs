@@ -5,6 +5,7 @@ import { test } from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { createEffect, createMemo, createRoot, createSignal, createStore, flush, onCleanup } from "@solidjs/signals";
+import { chainGroupAnchor } from "../src/threadDisplay.ts";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const chat = read("../src/components/ChatView.tsx");
@@ -25,7 +26,6 @@ function between(start, end) {
   return chat.slice(from, to);
 }
 const logic = compile(
-  between("  const stageIndex =", "  const stageThreads =") +
   between("  const [forkSourceId,", "  // worktree 会话的 cwd"),
 );
 function mount(t, { fork = async () => ({ id: "copy-stage" }), refresh = async () => {} } = {}) {
@@ -55,9 +55,9 @@ function mount(t, { fork = async () => ({ id: "copy-stage" }), refresh = async (
   shortcuts.mountSessionShortcuts({ allowedActions: ["openUnread"], onOpenUnread: () => { toggles++; } });
   const ui = createRoot((dispose) => {
     t.after(dispose);
-    return new Function("createSignal", "createMemo", "createEffect", "flush", "onCleanup", "state", "currentMeta", "api", "refreshThreads", "openThread", "setShortcutCaptureActive", `${logic}
+    return new Function("createSignal", "createMemo", "createEffect", "flush", "onCleanup", "state", "currentMeta", "chainGroupAnchor", "api", "refreshThreads", "openThread", "setShortcutCaptureActive", `${logic}
       return { startFork, closeFork, submitFork, forkSourceId, forkTitle, setForkTitle, forkBusy, forkError, forkedId, forkUnavailable };`
-    )(createSignal, createMemo, createEffect, flush, onCleanup, state, () => state.threads.find((thread) => thread.id === state.currentId), api,
+    )(createSignal, createMemo, createEffect, flush, onCleanup, state, () => state.threads.find((thread) => thread.id === state.currentId), chainGroupAnchor, api,
       async () => { calls.push(["refresh"]); await refresh(); },
       async (id) => { calls.push(["open", id]); }, shortcuts.setShortcutCaptureActive);
   });

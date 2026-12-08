@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { transform } from "@solidjs/compiler";
-import { build } from "esbuild";
+import { build, transformSync } from "esbuild";
 import { chromium } from "playwright-core";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -312,7 +312,7 @@ async function compileSessionDelegateBundle(dev) {
   `;
 
   const mockModules = {
-    "@tauri-apps/api/core": `export const invoke = (cmd, args) => window.__mockInvoke(cmd, args ?? {});`,
+    "@tauri-apps/api/core": `export const invoke = (cmd, args) => window.__mockInvoke(cmd, args ?? {}); export const convertFileSrc = (p) => p;`,
     "@tauri-apps/api/event": `export const listen = async (event, handler) => window.__mockListen(event, handler);`,
     store: mockStore,
     sessionShortcuts: `export const setShortcutCaptureActive = (active) => { window.__testEvents.shortcutCapture.push(active); };`,
@@ -722,4 +722,701 @@ test("legacy orchestrator page removed and in-session delegation wired cleanly",
   assert.match(barCss, /\.sdb-bar\s*\{[^}]*justify-content:\s*flex-end/, ".sdb-bar must be right-aligned");
   assert.match(barCss, /\.sdb-activities\s*\{[^}]*justify-content:\s*flex-end/, ".sdb-activities must be right-aligned");
   assert.match(barCss, /\.sdb-active-strip\s*\{[^}]*width:\s*fit-content/, ".sdb-active-strip must size to content instead of stretching over left notes");
+
+  // StageRail + CLI /stage wiring checks
+  const stageRailTsx = readFileSync(new URL("../src/components/StageRail.tsx", import.meta.url), "utf8");
+  const appCss = readFileSync(new URL("../src/app.css", import.meta.url), "utf8");
+  assert.match(chatView, /<StageRail\b/);
+  assert.match(terminalView, /<StageRail\b/);
+  const workspaceCloseIdx = terminalView.indexOf("<StageRail");
+  const terminalBodyIdx = terminalView.indexOf('class="terminal-session-body"');
+  assert.ok(workspaceCloseIdx > terminalBodyIdx, "TerminalSessionView must mount StageRail after terminal-agy-workspace (far right)");
+  assert.match(stageRailTsx, /删除终端会话/);
+  assert.match(appCss, /\.stage-rail-item\.running::before/);
+  assert.doesNotMatch(appCss.slice(appCss.indexOf(".stage-rail {"), appCss.indexOf(".stage-rail {") + 3200), /backdrop-filter/i);
+  assert.match(store, /export\s*\{\s*parseStageInput\s*,\s*startStageThread\s*\}/);
+});
+
+// ======================== 4. Terminal CLI StageRail + /stage Interception ========================
+
+async function compileTerminalStageBundle(dev) {
+  const entry = `
+    import { render } from "@solidjs/web";
+    import { createSignal, flush, Show } from "solid-js";
+    import TerminalSessionView from "./src/components/TerminalSessionView";
+    import { applyDelegateSnapshot } from "./src/orchestrator";
+    import { setState, state } from "./src/store";
+
+    const [mounted, setMounted] = createSignal(true);
+    window.__setTerminalMounted = (v) => flush(() => setMounted(v));
+    window.__setStoreState = (fn) => flush(() => setState(fn));
+    window.__getStoreState = () => state;
+    window.__applyDelegateSnapshot = applyDelegateSnapshot;
+
+    render(
+      () => (
+        <div class="app" style="height: 100vh; width: 100vw; display: flex; flex-direction: column;">
+          <div class="app-body" style="flex: 1; min-height: 0; display: flex;">
+            <Show when={mounted()}>
+              <TerminalSessionView threadId="agy-root" />
+            </Show>
+          </div>
+        </div>
+      ),
+      document.getElementById("root"),
+    );
+  `;
+
+  const mockStore = `
+    import { createStore } from "solid-js";
+    export const STAGE_COMMAND_PATTERN = /(^|\\s)\\/stage(\\d*)(?:[ \\t]+|(?=\\r?\\n)|$)/i;
+    export function parseStageInput(input) {
+      const match = STAGE_COMMAND_PATTERN.exec(input);
+      if (!match) return null;
+      const commandStart = match.index + match[1].length;
+      const stageNumber = match[2] ? Number(match[2]) : 1;
+      if (!Number.isSafeInteger(stageNumber) || stageNumber < 1) {
+        throw new Error("Stage 编号必须从 1 开始，例如 /stage2 复核当前方案");
+      }
+      const stagePrompt = input.slice(commandStart + match[0].length - match[1].length).trim();
+      if (!stagePrompt) throw new Error("请在 /stage 后输入新会话提示词，例如 /stage 复核当前方案");
+      return { currentPrompt: input.slice(0, commandStart).trim(), stagePrompt, stageIndex: stageNumber - 1 };
+    }
+    export const [state, setState] = createStore({
+      view: "home",
+      currentId: "agy-root",
+      cwd: "D:\\\\code\\\\nova-client-master",
+      title: "反重力指挥主会话",
+      theme: "ink-dark",
+      running: { "gpt-child": true },
+      unreadTurns: { "stage-1": 2 },
+      titleTyping: {},
+      threads: [
+        {
+          id: "agy-root",
+          title: "反重力指挥主会话",
+          cwd: "D:\\\\code\\\\nova-client-master",
+          agentKind: "lyra",
+          model: "",
+          createdAt: 100,
+          updatedAt: 500,
+          running: false,
+          starred: false,
+          unreadTurns: 0,
+          terminalThread: true,
+          terminalConfig: {
+            mode: "antigravity",
+            bypassPermissions: true,
+            model: "gemini-3-pro",
+            agyAccountId: "acc-1",
+            initCommand: "",
+            shell: "",
+            args: [],
+          },
+          agyConversationId: "conv-agy-001",
+        },
+        {
+          id: "stage-1",
+          title: "复核重构方案",
+          cwd: "D:\\\\code\\\\nova-client-master",
+          agentKind: "lyra",
+          model: "local-codex/gpt-5.4",
+          createdAt: 200,
+          updatedAt: 600,
+          running: false,
+          starred: false,
+          unreadTurns: 2,
+          parentThreadId: "agy-root",
+          stageSourceThreadId: "agy-root",
+        },
+        {
+          id: "gpt-child",
+          title: "[指挥·GPT-5.4] 实现后端接口",
+          cwd: "D:\\\\code\\\\nova-client-master",
+          agentKind: "lyra",
+          model: "local-codex/gpt-5.4",
+          createdAt: 300,
+          updatedAt: 700,
+          running: true,
+          starred: false,
+          unreadTurns: 0,
+          parentThreadId: "agy-root",
+        },
+      ],
+      modelOptions: {
+        lyra: {
+          configOptions: [{ id: "model", options: [{ value: "local-codex/gpt-5.4", name: "本地 Codex / GPT-5.4", description: "" }] }],
+          modes: null,
+        },
+        antigravity: {
+          configOptions: [{ id: "model", options: [{ value: "gemini-3-pro", name: "Gemini 3 Pro", description: "" }] }],
+          modes: null,
+        },
+      },
+      settings: { lyraEnabled: true, antigravityEnabled: true, terminalFontSize: 13 },
+      antigravityAccounts: {
+        accounts: [{ id: "acc-1", email: "cmd@example.com", label: "指挥主号", authMethod: "oauth", appDataDir: "d", addedAt: 1, lastUsedAt: 1 }],
+        activeAccountId: "acc-1",
+        currentEmail: "cmd@example.com",
+        currentAuthMethod: "oauth",
+        credentialSupported: true,
+        canInteractiveLogin: true,
+      },
+    });
+    export const ALL_AGENT_KINDS = ["lyra", "antigravity"];
+    export const enabledAgentKinds = () => ["lyra", "antigravity"];
+    export const ensureModelOptions = async () => {};
+    export const refreshAntigravityAccounts = async () => state.antigravityAccounts;
+    export const refreshAntigravityQuota = async () => {};
+    export const refreshThreads = async () => { window.__stageEvents.refreshedThreads += 1; };
+    export const modelChoices = (kind) => state.modelOptions[kind]?.configOptions?.[0]?.options ?? [];
+    export const modelFavoriteIds = () => [];
+    export const toggleModelFavorite = () => {};
+    export const resolveAvailableModel = (kind, current) => current || modelChoices(kind)[0]?.value || "";
+    export const lastUsed = {
+      agentKind: () => "lyra",
+      model: () => "local-codex/gpt-5.4",
+      modelName: () => "GPT-5.4",
+    };
+    export const isSubagentThread = (id = state.currentId) => !!state.threads.find((t) => t.id === id)?.subagent;
+    export const markThreadSwitchPointerDown = () => {};
+    export const searchReveal = () => null;
+    export const setSearchReveal = () => {};
+    export const setView = (v) => { setState((s) => { s.view = v; }); };
+    export const openThread = async (threadId) => {
+      window.__stageEvents.openedThreads.push(threadId);
+    };
+    export const deleteThread = async (threadId) => {
+      window.__stageEvents.deletedThreads.push(threadId);
+    };
+    export const startStageThread = async (sourceThreadId, prompt) => {
+      window.__stageEvents.startedStages.push({ sourceThreadId, prompt });
+      if (window.__unmountOnStageStart) {
+        window.__unmountOnStageStart = false;
+        window.__setTerminalMounted(false);
+        await Promise.resolve();
+      }
+    };
+    export const showToast = (msg) => {
+      window.__stageEvents.toasts.push(msg);
+    };
+  `;
+
+  const mockTerminalSessions = `
+    import { createSignal } from "solid-js";
+    const [tabStatus, setTabStatus] = createSignal("running");
+    const mockTab = {
+      id: "tab-agy-1",
+      cwd: "D:\\\\code\\\\nova-client-master",
+      disposed: false,
+      status: tabStatus,
+      error: () => "",
+      setCliReady: () => {},
+      terminal: { focus: () => {}, hasSelection: () => false },
+      getInputDiagnostics: () => ({
+        now: Date.now(), lastOutputAt: 0, lastResizeAt: 0, lastCancelAt: 0, lastControlReplyAt: 0,
+        isConpty: true, sendFocusMode: false, bracketedPasteMode: true,
+      }),
+    };
+    window.__setTerminalTabStatus = (status) => setTabStatus(status);
+    export const getTerminalGroup = () => ({ tabs: () => [mockTab], activeId: () => mockTab.id });
+    export const registerTerminalReclaimGuard = () => () => {};
+    export const closeTerminalTab = async () => {};
+    export const createTerminalTab = () => mockTab;
+    export const sendTerminalCancel = () => true;
+    export const sendTerminalSwarmBoardToggle = async () => true;
+    export const sendTerminalKeySteps = async () => true;
+    export const waitForTerminalIdleSettle = async () => true;
+    export const sendTerminalInput = async (_tab, payload, opts) => {
+      window.__stageEvents.terminalInputs.push({ payload, submit: opts?.submit });
+      return true;
+    };
+  `;
+
+  const mockWorkspaceTerminal = `
+    export default function WorkspaceTerminal(props) {
+      return (
+        <section class="workspace-terminal" aria-label="交互式终端">
+          <div class="workspace-terminal-surface" style="display:flex;flex-direction:column;gap:8px;font-family:var(--mono);font-size:12px;color:#d6dce8;padding:14px;">
+            <div style="color:#7dd3fc;">● Antigravity CLI · gemini-3-pro · Bypass</div>
+            <div style="color:#94a3b8;">$ agy --resume conv-agy-001</div>
+            <div style="color:#e2e8f0;">&gt; 已通过 nova_delegate 派发 GPT-5.4 后台实现接口，同时支持 /stage 开启轻量复核。</div>
+            <div style="color:#86efac;">✓ 等待指令或通过右侧 StageRail 切换会话…</div>
+          </div>
+          <div class="workspace-terminal-status">
+            <span>{props.cwd}</span>
+            <span class="workspace-terminal-state tone-idle">{props.agentStateLabel || "空闲"}</span>
+            <span>{props.statusSummary || "Antigravity CLI"}</span>
+          </div>
+        </section>
+      );
+    }
+  `;
+
+  const mockModules = {
+    "@tauri-apps/api/core": `export const invoke = (cmd, args) => window.__mockInvoke(cmd, args ?? {}); export const convertFileSrc = (p) => p;`,
+    "@tauri-apps/api/event": `export const listen = async (event, handler) => window.__mockListen(event, handler);`,
+    "@tauri-apps/plugin-dialog": `
+      export const confirm = async (msg, opts) => {
+        window.__stageEvents.confirms.push({ msg, opts });
+        return false;
+      };
+      export const message = async (msg) => { window.__stageEvents.messages.push(msg); };
+      export const open = async () => null;
+    `,
+    store: mockStore,
+    terminalSessions: mockTerminalSessions,
+    sessionShortcuts: `export const setShortcutCaptureActive = () => {};`,
+    ipc: `
+      export const fileUriPath = (p) => p;
+      export const api = {
+        getTerminalCliState: async () => ({ phase: "idle", taskCount: 0, subagentCount: 0, coordinatorBusy: false, hasSwarm: false, modelLabel: "Gemini 3 Pro" }),
+        getAgyTerminalTurns: async () => [
+          {
+            index: 1,
+            prompt: "请先梳理反重力 CLI 指挥 GPT-5.4 实现 StageRail 的方案",
+            images: [],
+            promptTimestamp: 1700000000000,
+            response: "已完成前端架构拆解，并已委派 GPT-5.4 在子会话中实现后端接口，你可以随时用 /stage 开启轻量复核，或在最右侧 StageRail 一键切换。",
+            responseTimestamp: 1700000010000,
+            model: "gemini-3-pro",
+            responses: [
+              { stepIndex: 1, text: "已完成前端架构拆解，并已委派 GPT-5.4 在子会话中实现后端接口，你可以随时用 /stage 开启轻量复核，或在最右侧 StageRail 一键切换。", timestamp: 1700000010000, model: "gemini-3-pro" },
+            ],
+            asks: [],
+            backgroundTasks: [],
+          },
+        ],
+        getAgyTerminalSwarm: async () => null,
+        getDevinTerminalModels: async () => ({ configOptions: [] }),
+        saveTerminalAttachments: async (attachments) => {
+          window.__stageEvents.savedAttachments.push(attachments.length);
+          return attachments.map((_, i) => "C:/tmp/att-" + i + ".png");
+        },
+        clipboardFilePaths: async () => [],
+        clipboardImage: async () => null,
+        renameThread: async () => {},
+        setThreadStarred: async () => {},
+        openInTerminal: async () => {},
+        openInExplorer: async () => {},
+      };
+    `,
+    TitleBar: `export function TitleBarPortal(props) { return <div class="titlebar-view" style="height:44px;flex:none;display:flex;align-items:center;padding:0 12px;border-bottom:1px solid var(--border-light);">{props.children}</div>; }`,
+    AntigravityQuotaBadge: `export function AntigravityQuotaBadge() { return null; }`,
+    TerminalAgyHandoffPicker: `export function TerminalAgyHandoffPicker() { return null; }`,
+    WorkspaceTerminal: mockWorkspaceTerminal,
+  };
+
+  const { outputFiles } = await build({
+    stdin: {
+      contents: transform(entry, { filename: "terminal-stage-fixture.tsx", dev }).code,
+      resolveDir: repoRoot,
+      loader: "ts",
+    },
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "esm",
+    conditions: ["browser", ...(dev ? ["development"] : [])],
+    loader: { ".css": "empty" },
+    plugins: [
+      {
+        name: "terminal-stage-ui-fixture",
+        setup(builder) {
+          builder.onResolve(
+            { filter: /^@tauri-apps\/(api\/(core|event)|plugin-dialog)$/ },
+            ({ path }) => ({ path, namespace: "mock" }),
+          );
+          builder.onResolve(
+            { filter: /^(\.\.\/|\.\/src\/|\.\/)(store|terminalSessions|sessionShortcuts|ipc|TitleBar|AntigravityQuotaBadge|TerminalAgyHandoffPicker|WorkspaceTerminal)$/ },
+            ({ path }) => ({
+              path: path.replace(/^(\.\.\/|\.\/src\/|\.\/)/, ""),
+              namespace: "mock",
+            }),
+          );
+          builder.onLoad({ filter: /.*/, namespace: "mock" }, ({ path }) => {
+            const contents = mockModules[path];
+            if (path === "WorkspaceTerminal" || path === "TitleBar") {
+              return {
+                loader: "ts",
+                contents: transform(contents, { filename: `${path}.tsx`, dev }).code,
+                resolveDir: repoRoot,
+              };
+            }
+            return { loader: "js", contents, resolveDir: repoRoot };
+          });
+          builder.onLoad({ filter: /\.tsx$/ }, ({ path }) => ({
+            loader: "ts",
+            contents: transform(readFileSync(path, "utf8"), { filename: path, dev }).code,
+          }));
+        },
+      },
+    ],
+  });
+  return outputFiles[0].text;
+}
+
+test("TerminalSessionView renders far-right StageRail and TerminalComposer intercepts /stage without hijacking native CLI commands", async () => {
+  const executablePath = [
+    process.env.TEST_BROWSER,
+    chromium.executablePath(),
+    `${process.env.ProgramFiles}/Google/Chrome/Application/chrome.exe`,
+    `${process.env["ProgramFiles(x86)"]}/Microsoft/Edge/Application/msedge.exe`,
+    "/usr/bin/chromium",
+  ].find((p) => p && existsSync(p));
+  assert.ok(executablePath, "Set TEST_BROWSER to an installed Chromium or Edge");
+
+  const css = [
+    "../src/app.css",
+    "../src/components/WorkspaceTerminal.css",
+    "../src/components/SessionDelegateBar.css",
+  ]
+    .map((p) => readFileSync(new URL(p, import.meta.url), "utf8"))
+    .join("\n");
+
+  const browser = await chromium.launch({ headless: true, executablePath });
+  try {
+    for (const dev of [false, true]) {
+      const bundleCode = await compileTerminalStageBundle(dev);
+      const page = await browser.newPage({ viewport: { width: 1360, height: 840 } });
+      const pageErrors = [];
+      page.on("pageerror", (err) => pageErrors.push(err.stack || err.message));
+
+      const html = `<!doctype html><html data-theme="ink-dark"><head><meta charset="utf-8"><style>${css}</style></head><body><div id="root"></div></body></html>`;
+      await page.route("http://terminal-stage.test/", (route) =>
+        route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: html }),
+      );
+      await page.goto("http://terminal-stage.test/", { waitUntil: "domcontentloaded" });
+
+      await page.evaluate(() => {
+        const listeners = new Map();
+        window.__stageEvents = {
+          openedThreads: [],
+          deletedThreads: [],
+          startedStages: [],
+          terminalInputs: [],
+          savedAttachments: [],
+          toasts: [],
+          confirms: [],
+          messages: [],
+          refreshedThreads: 0,
+        };
+        window.__mockListen = (event, handler) => {
+          if (!listeners.has(event)) listeners.set(event, new Set());
+          listeners.get(event).add(handler);
+          return () => listeners.get(event)?.delete(handler);
+        };
+        window.__emitEvent = (event, payload) => {
+          for (const handler of listeners.get(event) ?? []) {
+            handler({ event, payload });
+          }
+        };
+        window.__mockInvoke = async (cmd) => {
+          if (cmd === "delegate_snapshot") {
+            return {
+              sessions: {
+                "agy-root": {
+                  threadId: "agy-root",
+                  enabled: true,
+                  targets: [
+                    {
+                      id: "t-gpt",
+                      alias: "gpt",
+                      name: "GPT-5.4",
+                      mode: "model",
+                      runner: "lyra",
+                      model: "local-codex/gpt-5.4",
+                      reasoningEffort: "",
+                      agyAccountId: "",
+                      targetThreadId: "",
+                      roleNote: "",
+                      reuseSession: true,
+                      autoConfirm: true,
+                    },
+                  ],
+                  stages: [
+                    { id: "s1", name: "方案规划", owner: "self", targetAlias: "", note: "" },
+                    { id: "s2", name: "编码实现", owner: "target", targetAlias: "gpt", note: "" },
+                  ],
+                  revision: 1,
+                  updatedAt: 500,
+                },
+              },
+              presets: [],
+              activities: [
+                {
+                  id: "act-1",
+                  commanderThreadId: "agy-root",
+                  targetAlias: "gpt",
+                  targetName: "GPT-5.4",
+                  agentKind: "lyra",
+                  model: "local-codex/gpt-5.4",
+                  threadId: "gpt-child",
+                  status: "running",
+                  turns: 1,
+                  promptPreview: "实现后端接口与单测",
+                  outputPreview: "",
+                  startedAt: Date.now() - 12_000,
+                  updatedAt: Date.now(),
+                },
+              ],
+              stickyThreads: { "agy-root::gpt": "gpt-child" },
+            };
+          }
+          if (cmd === "delegate_build_brief") return null;
+          return null;
+        };
+      });
+
+      await page.addScriptTag({ type: "module", content: bundleCode });
+
+      // 1. Far-right StageRail placement: direct sibling AFTER .terminal-agy-workspace inside .chat-shell
+      const rail = page.locator("aside.stage-rail");
+      await rail.waitFor();
+      const layoutInfo = await page.evaluate(() => {
+        const shell = document.querySelector(".chat-shell");
+        const workspace = document.querySelector(".terminal-agy-workspace");
+        const termBody = document.querySelector(".terminal-session-body");
+        const stageRail = document.querySelector("aside.stage-rail");
+        const children = Array.from(shell?.children ?? []).map((el) => el.className);
+        return {
+          children,
+          railInsideWorkspace: !!workspace?.contains(stageRail),
+          workspaceRect: workspace?.getBoundingClientRect().toJSON(),
+          termRect: termBody?.getBoundingClientRect().toJSON(),
+          railRect: stageRail?.getBoundingClientRect().toJSON(),
+        };
+      });
+      assert.equal(layoutInfo.railInsideWorkspace, false, "StageRail must sit outside .terminal-agy-workspace");
+      assert.ok(layoutInfo.children.at(-1)?.includes("stage-rail"), "StageRail must be the far-right child of .chat-shell");
+      assert.ok(
+        layoutInfo.railRect.x >= layoutInfo.termRect.x + layoutInfo.termRect.width - 2,
+        "StageRail must be rendered to the right of WorkspaceTerminal",
+      );
+
+      // 2. Verify StageRail items, active/unread/running states, and switching
+      const items = rail.locator(".stage-rail-item");
+      assert.equal(await items.count(), 3);
+      assert.equal(await rail.locator(".stage-rail-count").textContent(), "3 个事件");
+      assert.equal(await items.nth(0).locator("span").first().textContent(), "反重力指挥主会话");
+      assert.ok(await items.nth(0).evaluate((el) => el.classList.contains("active")));
+      assert.equal(await items.nth(1).locator("span").first().textContent(), "复核重构方案");
+      assert.equal(await items.nth(1).locator(".thread-unread-badge").textContent(), "2");
+      assert.equal(await items.nth(2).locator("span").first().textContent(), "[指挥·GPT-5.4] 实现后端接口");
+      assert.ok(await items.nth(2).evaluate((el) => el.classList.contains("running")), "running GPT worker must show running class");
+
+      // Optional screenshot capture on prod bundle when requested by env var
+      if (!dev && process.env.STAGE_RAIL_SCREENSHOT_PATH) {
+        await page.locator(".sdb-activity-chip").waitFor();
+        await page.screenshot({ path: process.env.STAGE_RAIL_SCREENSHOT_PATH, fullPage: false });
+      }
+
+      // Click delegated GPT child in StageRail -> switches thread
+      await items.nth(2).click();
+      await page.waitForFunction(() => window.__stageEvents.openedThreads.includes("gpt-child"));
+
+      // Context menu on terminal root shows terminal-aware delete warning including descendants
+      await items.nth(0).click({ button: "right" });
+      const deleteBtn = page.locator(".repo-time-context-menu button", { hasText: "删除终端会话" });
+      await deleteBtn.waitFor();
+      await deleteBtn.click();
+      const confirmEntry = await page.evaluate(() => window.__stageEvents.confirms.at(-1));
+      assert.match(confirmEntry.msg, /删除终端会话「反重力指挥主会话」/);
+      assert.match(confirmEntry.msg, /其后的 2 个阶段会话也会一起删除/);
+
+      // 3. TerminalComposer slash autocomplete & /stage interception
+      const input = page.locator("textarea.terminal-composer-input");
+      await input.waitFor();
+
+      // Native CLI commands (/plan, /swarm) must NOT open /stage menu and must pass to PTY
+      await input.fill("/plan 设计架构");
+      assert.equal(await page.locator(".slash-menu").count(), 0, "/plan must not trigger /stage popup");
+      await input.press("Enter");
+      await page.waitForFunction(() => window.__stageEvents.terminalInputs.some((x) => x.payload === "/plan 设计架构"));
+      assert.equal(await page.evaluate(() => window.__stageEvents.startedStages.length), 0);
+
+      // Pure CLI UI slash command (/swarm board) bypasses queue and passes straight to PTY
+      await input.fill("/swarm board");
+      assert.equal(await page.locator(".slash-menu").count(), 0, "/swarm must not trigger /stage popup");
+      await input.press("Enter");
+      await page.waitForFunction(() => window.__stageEvents.terminalInputs.some((x) => x.payload === "/swarm board"));
+      assert.equal(await page.evaluate(() => window.__stageEvents.startedStages.length), 0);
+
+      // Settle the optimistic /plan turn so CLI returns idle before next prompt turn
+      await page.evaluate(() => {
+        window.__emitEvent("terminal:agy-turns", {
+          threadId: "agy-root",
+          conversationId: "conv-agy-001",
+          turns: [
+            { index: 1, prompt: "t1", images: [], promptTimestamp: 1, response: "r1", responseTimestamp: 2, model: "gemini-3-pro", responses: [], asks: [], backgroundTasks: [] },
+            { index: 2, prompt: "/plan 设计架构", images: [], promptTimestamp: 3, response: "ok", responseTimestamp: 4, model: "gemini-3-pro", responses: [], asks: [], backgroundTasks: [] },
+          ],
+        });
+        window.__emitEvent("terminal:agy-state", { threadId: "agy-root", sessionId: "tab-agy-1", state: "idle" });
+      });
+
+      // Typing /st opens lightweight /stage-only suggestion menu; Tab inserts "/stage "
+      await input.fill("/st");
+      const slashMenu = page.locator(".slash-menu");
+      await slashMenu.waitFor();
+      assert.equal(await slashMenu.locator(".slash-item").count(), 1);
+      assert.equal(await slashMenu.locator(".slash-title").textContent(), "/stage");
+      await input.press("Tab");
+      assert.equal(await input.inputValue(), "/stage ");
+      assert.equal(await slashMenu.count(), 0);
+
+      // Bare "/stage" without prompt shows validation toast and preserves draft
+      await input.fill("/stage");
+      await input.press("Escape"); // dismiss popup
+      await input.press("Enter");
+      await page.waitForFunction(() => window.__stageEvents.toasts.some((m) => m.includes("新会话提示词")));
+      assert.equal(await input.inputValue(), "/stage", "invalid /stage must preserve draft");
+
+      // Valid "/stage <prompt>" even while CLI is running launches Stage immediately (never enqueued or sent to PTY)
+      await page.evaluate(() => window.__setStoreState((s) => { s.running["agy-root"] = true; }));
+      await input.fill("/stage 复核当前接口设计");
+      const prevTermCount = await page.evaluate(() => window.__stageEvents.terminalInputs.length);
+      await input.press("Enter");
+      await page.waitForFunction(() => window.__stageEvents.startedStages.length === 1);
+      assert.deepEqual(await page.evaluate(() => window.__stageEvents.startedStages[0]), {
+        sourceThreadId: "agy-root",
+        prompt: "复核当前接口设计",
+      });
+      assert.equal(await page.evaluate(() => window.__stageEvents.terminalInputs.length), prevTermCount, "/stage must not be sent to PTY");
+      assert.equal(await input.inputValue(), "");
+      await page.evaluate(() => {
+        window.__setStoreState((s) => { s.running["agy-root"] = false; });
+        window.__emitEvent("terminal:agy-state", { threadId: "agy-root", sessionId: "tab-agy-1", state: "idle" });
+      });
+
+      // Prefix prompt + /stage sends prefix to terminal AND launches Stage
+      await input.fill("先继续跑测试\n/stage 写代码审查报告");
+      await input.press("Enter");
+      await page.waitForFunction(() => window.__stageEvents.startedStages.length === 2);
+      assert.equal(await page.evaluate(() => window.__stageEvents.terminalInputs.at(-1)?.payload), "先继续跑测试");
+      assert.deepEqual(await page.evaluate(() => window.__stageEvents.startedStages[1]), {
+        sourceThreadId: "agy-root",
+        prompt: "写代码审查报告",
+      });
+
+      // Pure "/stage <prompt>" still works even when PTY is exited (offline), while "仅填入" stays disabled
+      await page.evaluate(() => window.__setTerminalTabStatus("exited"));
+      await input.fill("/stage 离线复核历史轮次");
+      assert.equal(await page.locator(".terminal-composer-fill").isDisabled(), true, "fill button stays disabled offline");
+      assert.equal(await page.locator(".composer-btn.send").isDisabled(), false, "pure /stage stays enabled offline");
+      await input.press("Enter");
+      await page.waitForFunction(() => window.__stageEvents.startedStages.length === 3);
+      assert.deepEqual(await page.evaluate(() => window.__stageEvents.startedStages[2]), {
+        sourceThreadId: "agy-root",
+        prompt: "离线复核历史轮次",
+      });
+
+      // Regression: when startStageThread navigates to the new Stage thread and unmounts TerminalComposer
+      // BEFORE onStageSubmit resolves, the submitted /stage draft must be cleared so returning to the CLI
+      // thread via StageRail shows a clean empty input box instead of restoring the submitted command.
+      await page.evaluate(() => { window.__unmountOnStageStart = true; });
+      await input.fill("/stage 切换后不残留草稿");
+      await input.press("Enter");
+      await page.waitForFunction(() => window.__stageEvents.startedStages.length === 4);
+      await page.locator("textarea.terminal-composer-input").waitFor({ state: "detached" });
+      await page.evaluate(() => window.__setTerminalMounted(true));
+      const remountedInput = page.locator("textarea.terminal-composer-input");
+      await remountedInput.waitFor();
+      assert.equal(await remountedInput.inputValue(), "", "returning to CLI thread after /stage unmount must not restore submitted /stage draft");
+
+      // Switch across all 3 themes with zero runtime errors
+      for (const theme of ["ink-light", "rainbow", "ink-dark"]) {
+        await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+      }
+
+      assert.deepEqual(pageErrors, [], `zero runtime errors in ${dev ? "dev" : "prod"} TerminalSessionView+StageRail`);
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Sidebar terminal descendant count warns on cascade delete and store deleteThread closes deleted active descendants", async () => {
+  const sidebarSrc = readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
+  const removeSlice = sidebarSrc.slice(
+    sidebarSrc.indexOf("  const descendantCount ="),
+    sidebarSrc.indexOf("  const [deletingGroup,"),
+  );
+  const confirmCalls = [];
+  const deletedIds = [];
+  const sidebarThreads = [
+    { id: "agy-root", title: "反重力指挥主会话", terminalThread: true },
+    { id: "stage-1", title: "复核重构方案", parentThreadId: "agy-root" },
+    { id: "gpt-child", title: "[指挥·GPT-5.4] 实现后端接口", parentThreadId: "agy-root" },
+  ];
+  const remove = new Function("deps", `
+    const { state, threadOf, confirm, deleteThread } = deps;
+    ${transformSync(removeSlice, { loader: "ts" }).code}
+    return { descendantCount, remove };
+  `)({
+    state: { threads: sidebarThreads },
+    threadOf: (id) => sidebarThreads.find((t) => t.id === id),
+    confirm: async (msg, opts) => {
+      confirmCalls.push({ msg, opts });
+      return true;
+    },
+    deleteThread: async (id) => {
+      deletedIds.push(id);
+    },
+  });
+
+  assert.equal(remove.descendantCount("agy-root"), 2);
+  await remove.remove("agy-root", "反重力指挥主会话");
+  assert.equal(confirmCalls.length, 1);
+  assert.equal(confirmCalls[0].opts.title, "删除终端会话");
+  assert.match(confirmCalls[0].msg, /该任务下的 2 个阶段会话也会一起删除/);
+  assert.deepEqual(deletedIds, ["agy-root"]);
+
+  // Verify store.ts deleteThread cascade-closes active descendant and cleans up terminal groups/snapshots
+  const storeSrc = readFileSync(new URL("../src/store.ts", import.meta.url), "utf8");
+  const deleteSlice = storeSrc.slice(
+    storeSrc.indexOf("export async function deleteThread("),
+    storeSrc.indexOf("/** 批量删除会话"),
+  );
+  const closedGroups = [];
+  const snapshots = new Map([
+    ["agy-root", {}],
+    ["stage-1", {}],
+    ["term-nested", {}],
+    ["unrelated", {}],
+  ]);
+  let closedCurrent = 0;
+  const mockState = {
+    currentId: "stage-1",
+    threads: [
+      { id: "agy-root", terminalThread: true },
+      { id: "stage-1", parentThreadId: "agy-root" },
+      { id: "term-nested", parentThreadId: "stage-1", terminalThread: true },
+      { id: "unrelated" },
+    ],
+  };
+  const deleteThreadFn = new Function("deps", `
+    const { state, api, closeTerminalGroup, threadSnapshots, closeThread, refreshThreads } = deps;
+    ${transformSync(deleteSlice.replace("export ", ""), { loader: "ts" }).code}
+    return deleteThread;
+  `)({
+    state: mockState,
+    api: { deleteThread: async () => {} },
+    closeTerminalGroup: async (group) => { closedGroups.push(group); },
+    threadSnapshots: snapshots,
+    closeThread: () => {
+      closedCurrent += 1;
+      mockState.currentId = null;
+    },
+    refreshThreads: async () => {
+      mockState.threads = mockState.threads.filter((t) => t.id === "unrelated");
+    },
+  });
+
+  await deleteThreadFn("agy-root");
+  assert.deepEqual(closedGroups.sort(), ["thread:agy-root", "thread:stage-1", "thread:term-nested"]);
+  assert.deepEqual([...snapshots.keys()], ["unrelated"]);
+  assert.equal(closedCurrent, 1, "active descendant thread must be closed when ancestor is deleted");
+  assert.equal(mockState.currentId, null);
 });

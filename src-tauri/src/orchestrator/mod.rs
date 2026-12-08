@@ -78,9 +78,11 @@ pub fn delegate_reset_target_session(
 #[cfg(test)]
 mod tests {
     use super::delegate::{
-        build_commander_brief, extract_model_choices_from_options, fuzzy_resolve_model,
-        lyra_delegate_tool_definition, parse_thread_context_token, remove_lyra_session_config,
-        resolve_commander_thread_id, sync_lyra_session_config, AcpBriefTracker, ModelChoice,
+        build_commander_brief, extract_model_choices_from_options,
+        format_background_completion_callback, format_running_next_action, fuzzy_resolve_model,
+        is_retryable_callback_busy_error, lyra_delegate_tool_definition, parse_thread_context_token,
+        remove_lyra_session_config, resolve_chain_root_id, resolve_commander_thread_id,
+        resolve_run_wait_and_notify, sync_lyra_session_config, AcpBriefTracker, ModelChoice,
     };
     use super::store::{
         clear_session_config_in_file, delete_preset_in_file, get_sticky_thread_in_file,
@@ -500,7 +502,7 @@ mod tests {
         assert!(note.contains("[驱动 gpt 负责]"));
         assert!(note.contains("续聊原会话"));
 
-        // Verify `new_session` is exposed in tool schema
+        // Verify `new_session`, `wait_sec`, `background`, and `notify_on_complete` in tool schema
         let tool_def = lyra_delegate_tool_definition();
         assert_eq!(
             tool_def.parameters["properties"]["new_session"]["type"],
@@ -509,6 +511,30 @@ mod tests {
         assert_eq!(
             tool_def.parameters["properties"]["new_session"]["default"],
             json!(false)
+        );
+        assert_eq!(
+            tool_def.parameters["properties"]["wait_sec"]["minimum"],
+            json!(0)
+        );
+        assert_eq!(
+            tool_def.parameters["properties"]["wait_sec"]["default"],
+            json!(60)
+        );
+        assert_eq!(
+            tool_def.parameters["properties"]["wait_sec"]["maximum"],
+            json!(600)
+        );
+        assert_eq!(
+            tool_def.parameters["properties"]["background"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(
+            tool_def.parameters["properties"]["background"]["default"],
+            json!(false)
+        );
+        assert_eq!(
+            tool_def.parameters["properties"]["notify_on_complete"]["type"],
+            json!("boolean")
         );
 
         // Disabling removes tool exposure immediately
@@ -553,6 +579,9 @@ mod tests {
         assert!(brief.contains("3. [当前会话负责] 验收与继续 — 不满意继续追问修改"));
         assert!(brief.contains("nova_delegate(action=\"run\""));
         assert!(brief.contains("new_session=true"));
+        assert!(brief.contains("wait_sec=60"));
+        assert!(brief.contains("background=true"));
+        assert!(brief.contains("action=\"status\""));
 
         // Verify reuse_session == false target clearly states new session per delegation
         let mut fresh_input = sample_session_input("cmd-fresh");
@@ -710,5 +739,148 @@ mod tests {
             fuzzy_resolve_model("gpt-5.4", &empty).unwrap(),
             Some("gpt-5.4".into())
         );
+    }
+
+    #[test]
+    fn resolve_run_wait_and_notify_handles_mcp_clamps_zero_and_background() {
+        // Default: wait_sec=60, background=false, notify=false
+        assert_eq!(resolve_run_wait_and_notify(&json!({}), 120), (60, false, false));
+        assert_eq!(resolve_run_wait_and_notify(&json!({}), 600), (60, false, false));
+
+        // MCP clamp at 120s vs native Lyra cap at 600s
+        assert_eq!(
+            resolve_run_wait_and_notify(&json!({ "wait_sec": 300 }), 120),
+            (120, false, false)
+        );
+        assert_eq!(
+            resolve_run_wait_and_notify(&json!({ "wait_sec": 300 }), 600),
+            (300, false, false)
+        );
+        assert_eq!(
+            resolve_run_wait_and_notify(&json!({ "wait_sec": 999 }), 600),
+            (600, false, false)
+        );
+
+        // Explicit wait_sec=0 (instant async launch without auto-notify unless opted in)
+        assert_eq!(
+            resolve_run_wait_and_notify(&json!({ "wait_sec": 0 }), 120),
+            (0, false, false)
+        );
+        assert_eq!(
+            resolve_run_wait_and_notify(
+                &json!({ "wait_sec": 45, "notify_on_complete": true }),
+                120
+            ),
+            (45, false, true)
+        );
+
+        // background=true forces wait_sec=0 and defaults notify_on_complete=true
+        assert_eq!(
+            resolve_run_wait_and_notify(&json!({ "background": true, "wait_sec": 50 }), 120),
+            (0, true, true)
+        );
+        assert_eq!(
+            resolve_run_wait_and_notify(
+                &json!({ "background": true, "notify_on_complete": false }),
+                120
+            ),
+            (0, true, false)
+        );
+    }
+
+    #[test]
+    fn resolve_chain_root_id_walks_ancestors_and_guards_cycles_and_dangling_parents() {
+        use crate::threads::{AgentKind, Thread};
+
+        let mut root = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        root.id = "root".into();
+        let mut stage1 = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        stage1.id = "stage-1".into();
+        stage1.parent_thread_id = Some("root".into());
+        let mut stage2 = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        stage2.id = "stage-2".into();
+        stage2.parent_thread_id = Some("stage-1".into());
+
+        // Dangling ancestor (deleted parent)
+        let mut orphan = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        orphan.id = "orphan".into();
+        orphan.parent_thread_id = Some("deleted-parent".into());
+
+        // Cycle a <-> b
+        let mut cyc_a = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        cyc_a.id = "cyc-a".into();
+        cyc_a.parent_thread_id = Some("cyc-b".into());
+        let mut cyc_b = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        cyc_b.id = "cyc-b".into();
+        cyc_b.parent_thread_id = Some("cyc-a".into());
+
+        let threads = vec![root, stage1, stage2, orphan, cyc_a, cyc_b];
+        assert_eq!(resolve_chain_root_id(&threads, "root"), "root");
+        assert_eq!(resolve_chain_root_id(&threads, "stage-1"), "root");
+        assert_eq!(resolve_chain_root_id(&threads, "stage-2"), "root");
+        assert_eq!(resolve_chain_root_id(&threads, "orphan"), "orphan");
+        // Cycle guard terminates without looping infinitely
+        let resolved_cycle = resolve_chain_root_id(&threads, "cyc-a");
+        assert!(resolved_cycle == "cyc-a" || resolved_cycle == "cyc-b");
+    }
+
+    #[test]
+    fn running_next_action_and_background_completion_callback_format_cleanly() {
+        let sync_hint = format_running_next_action("sess-1", false);
+        assert!(sync_hint.contains("action=\"status\""));
+        assert!(sync_hint.contains("sess-1"));
+        assert!(sync_hint.contains("wait_sec=60"));
+
+        let bg_hint = format_running_next_action("sess-2", true);
+        assert!(bg_hint.contains("自动回调"));
+        assert!(bg_hint.contains("sess-2"));
+
+        let ok_msg = format_background_completion_callback(
+            "GPT 编码助手",
+            "gpt",
+            "sess-1",
+            DelegationStatus::Completed,
+            2,
+            "全部测试通过",
+            None,
+        );
+        assert!(ok_msg.contains("[后台委派已完成]"));
+        assert!(ok_msg.contains("GPT 编码助手（gpt）"));
+        assert!(ok_msg.contains("session_id：sess-1"));
+        assert!(ok_msg.contains("completed"));
+        assert!(ok_msg.contains("轮次：2"));
+        assert!(ok_msg.contains("全部测试通过"));
+
+        let huge_output = "A".repeat(2500);
+        let clipped_msg = format_background_completion_callback(
+            "gpt",
+            "gpt",
+            "sess-big",
+            DelegationStatus::Completed,
+            1,
+            &huge_output,
+            None,
+        );
+        assert!(clipped_msg.contains("输出已截断"));
+        assert!(clipped_msg.contains("action=\"read\", session_id=\"sess-big\""));
+
+        let err_msg = format_background_completion_callback(
+            "GPT",
+            "gpt",
+            "sess-err",
+            DelegationStatus::Failed,
+            1,
+            "",
+            Some("network error"),
+        );
+        assert!(err_msg.contains("failed"));
+        assert!(err_msg.contains("错误：network error"));
+
+        assert!(is_retryable_callback_busy_error(
+            "Antigravity 当前轮次仍在运行，请等待结束后再发送"
+        ));
+        assert!(is_retryable_callback_busy_error("会话正在运行，请先停止"));
+        assert!(!is_retryable_callback_busy_error("线程不存在"));
+        assert!(!is_retryable_callback_busy_error("终端会话不支持发送 AI 消息"));
     }
 }

@@ -27,7 +27,19 @@ import {
   restoreBriefSentRevision,
 } from "../orchestrator";
 import { hasTerminalDraft } from "../promptDraft";
-import { modelChoices, refreshAntigravityQuota, refreshThreads, searchReveal, setSearchReveal, setState, showToast, state } from "../store";
+import {
+  modelChoices,
+  parseStageInput,
+  refreshAntigravityQuota,
+  refreshThreads,
+  searchReveal,
+  setSearchReveal,
+  setState,
+  showToast,
+  STAGE_COMMAND_PATTERN,
+  startStageThread,
+  state,
+} from "../store";
 import {
   dispatchTerminalQueuedPrompt,
   enqueueTerminalPrompt,
@@ -55,9 +67,10 @@ import {
   waitForTerminalIdleSettle,
   type TerminalTab,
 } from "../terminalSessions";
-import type { AgyAskBlock, AgySwarmState, AgyTurn } from "../types";
+import type { AgyAskBlock, AgySwarmState, AgyTurn, PromptImage } from "../types";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { SessionDelegateBar } from "./SessionDelegateBar";
+import { StageRail } from "./StageRail";
 import { TerminalAgyHandoffPicker } from "./TerminalAgyHandoffPicker";
 import {
   isRunningAgyPhase,
@@ -922,6 +935,55 @@ export default function TerminalSessionView(props: { threadId: string }) {
     return sendPayloadToTerminal(payload, submit);
   };
 
+  const isStageCommand = (rawText: string): boolean => STAGE_COMMAND_PATTERN.test(rawText);
+
+  const isStageOnlyCommand = (rawText: string): boolean => {
+    const trimmed = rawText.trim();
+    const match = STAGE_COMMAND_PATTERN.exec(trimmed);
+    if (!match) return false;
+    const commandStart = match.index + match[1].length;
+    return trimmed.slice(0, commandStart).trim().length === 0;
+  };
+
+  const handleStageSubmit = async (rawText: string, images: PromptImage[]): Promise<boolean> => {
+    const trimmed = rawText.trim();
+    let stage;
+    try {
+      stage = parseStageInput(trimmed);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error));
+      return false;
+    }
+    if (!stage) return false;
+    if (images.length > 0) {
+      showToast("/stage 暂不支持附件");
+      return false;
+    }
+    if (stage.currentPrompt) {
+      if (isComposerRunning() || isAgyStarting()) {
+        enqueueTerminalPrompt(props.threadId, stage.currentPrompt, []);
+      } else {
+        if (!terminalReady()) {
+          showToast("终端未运行，前置内容无法发送；请等待终端就绪或仅发送 /stage 指令");
+          return false;
+        }
+        releaseTerminalPromptQueue(props.threadId);
+        const accepted = await sendPayloadToTerminal(stage.currentPrompt, true);
+        if (!accepted) {
+          showToast("未确认写入终端，已保留草稿");
+          return false;
+        }
+      }
+    }
+    try {
+      await startStageThread(props.threadId, stage.stagePrompt);
+      return true;
+    } catch (error) {
+      showToast(`创建 Stage 失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  };
+
   const dispatchQueuedItem = async (
     item: TerminalQueuedPrompt,
     steerNow: boolean,
@@ -1330,6 +1392,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   canStop={canStop()}
                   onStop={handleStop}
                   onSend={handleComposerSend}
+                  isStageCommand={isCliSession() ? isStageCommand : undefined}
+                  isStageOnlyCommand={isCliSession() ? isStageOnlyCommand : undefined}
+                  onStageSubmit={isCliSession() ? handleStageSubmit : undefined}
                   onEnqueue={(text, images) => enqueueTerminalPrompt(props.threadId, text, images)}
                   onWithdrawQueued={(item) => removeTerminalQueuedPrompt(item.id)}
                   onSendQueuedNow={(item, steerNow) => {
@@ -1371,6 +1436,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
             />
           </div>
         </div>
+        <StageRail threadId={props.threadId} />
       </div>
     </main>
   );

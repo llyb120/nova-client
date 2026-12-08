@@ -1386,7 +1386,7 @@ pub fn nova_automation_tool_definition() -> Value {
 pub fn nova_delegate_tool_definition() -> Value {
     json!({
         "name": DELEGATE_TOOL_NAME,
-        "description": "在当前会话内将子任务委派给已配置的协作者或 Nova 内的其他模型/已有会话（例如驱动 Lyra 下的 GPT/Codex/Claude 模型或直接驱动已有 Nova 会话）执行，并返回结构化结果便于继续推进或迭代；支持读取当前会话指挥配置、列出可用模型与已有会话、多轮续聊、查询进度、读取完整回复与中止。",
+        "description": "在当前会话内将子任务委派给已配置的协作者或 Nova 内的其他模型/已有会话（例如驱动 Lyra 下的 GPT/Codex/Claude 模型或直接驱动已有 Nova 会话）执行，并返回结构化结果便于继续推进或迭代；支持读取当前会话指挥配置、列出可用模型与已有会话、多轮续聊、后台异步执行与自动完成回调（background=true）、查询进度（status）、读取完整回复（read）与显式中止（cancel）。单次 MCP 等待上限 120s（默认 60s），若返回 status=\"running\" 表示任务正在后台安全执行（不会被取消），可等待自动回调或调用 action=\"status\" 继续等待。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1394,7 +1394,7 @@ pub fn nova_delegate_tool_definition() -> Value {
                     "type": "string",
                     "enum": ["get_config", "list_models", "list_sessions", "run", "status", "read", "cancel", "close"],
                     "default": "run",
-                    "description": "操作类型：get_config=查看当前会话的指挥配置（目标协作者、阶段约定与活跃会话ID）；list_models=列出可用模型及已配置的协作者；list_sessions=列出可直接驱动的已有 Nova 会话；run=驱动配置的主目标、指定模型或已有会话执行任务（默认）；status=等待或查询执行中会话状态；read=读取被驱动会话近期回复；cancel=中止运行中的委派任务；close=结束追踪并释放委派句柄"
+                    "description": "操作类型：get_config=查看当前会话的指挥配置（目标协作者、阶段约定与活跃会话ID）；list_models=列出可用模型及已配置的协作者；list_sessions=列出可直接驱动的已有 Nova 会话；run=驱动配置的主目标、指定模型或已有会话执行任务（默认）；status=等待或查询执行中会话状态；read=读取被驱动会话近期回复；cancel=显式中止运行中的委派任务；close=结束追踪并释放委派句柄"
                 },
                 "worker": {
                     "type": "string",
@@ -1440,9 +1440,19 @@ pub fn nova_delegate_tool_definition() -> Value {
                 },
                 "wait_sec": {
                     "type": "integer",
-                    "minimum": 1,
-                    "maximum": 600,
-                    "description": "本次调用最多等待的秒数（action=run 默认 180，action=status 默认 30，最大 600）；超时后可用 session_id 调 status 继续等待"
+                    "minimum": 0,
+                    "maximum": 120,
+                    "default": 60,
+                    "description": "本次 MCP 调用最多等待的秒数（action=run 与 action=status 均默认 60，上限 120，确保始终安全低于客户端 180s 超时）；传 0 表示立即后台发起并返回 session_id 与 status=running。返回 status=running 表示任务正在后台安全执行（不会被取消），可等待完成回调或用同一 session_id 调 action=status(wait_sec=60) 继续等待"
+                },
+                "background": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "可选（action=run）：设为 true 等价于 wait_sec=0 且 notify_on_complete=true——立即返回 session_id 与 status=running，任务在后台继续执行，完成后自动向当前指挥会话推送 [后台委派已完成] 回调通知；推荐用于长耗时编码/重构/测试任务"
+                },
+                "notify_on_complete": {
+                    "type": "boolean",
+                    "description": "可选（action=run）：后台任务达到终态且当前指挥会话空闲时，是否自动向当前指挥会话发送 [后台委派已完成] 回调通知（background=true 时默认 true，同步等待时默认 false；若已通过 status/read 拿到终态则自动去重跳过）"
                 },
                 "auto_confirm": {
                     "type": "boolean",
@@ -1510,6 +1520,22 @@ fn resolve_mcp_tool(raw: &str) -> Option<McpTool> {
         DELEGATE_TOOL_NAME => Some(McpTool::Delegate),
         _ => None,
     }
+}
+
+/// Decides whether an MCP transport abort (`notifications/cancelled` or SSE disconnect)
+/// should cancel the underlying background task:
+/// - `nova_delegate`: NEVER cancel (detach-only so client 180s timeouts never destroy
+///   running worker sessions; only explicit `action="cancel"` or UI cancel stops workers).
+/// - `nova_automation`: only cancel when `action == "run"` (or omitted); NEVER cancel
+///   when polling `action == "status"` / `"read"` / `"cancel"` / `"close"`.
+fn should_cancel_on_transport_abort(tool: McpTool, arguments: &Value) -> bool {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("run");
+    matches!(tool, McpTool::Automation) && action == "run"
 }
 
 fn tool_json_result(payload: Value, is_error: bool) -> Value {
@@ -1607,19 +1633,18 @@ async fn handle_http_connection(
                     );
                     return write_http_response(&mut stream, &resp).await;
                 };
-                let cancel_manager = manager.clone();
-                let cancel_req_id = client_req_id.clone();
-                let cancel_ctx = orchestrator_ctx.clone();
-                let cancel_sid = arguments
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let on_disconnect: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    let mgr = cancel_manager.clone();
-                    match resolved_tool {
-                        McpTool::Automation => {
+                let on_disconnect: Option<Arc<dyn Fn() + Send + Sync>> =
+                    if should_cancel_on_transport_abort(resolved_tool, &arguments) {
+                        let cancel_manager = manager.clone();
+                        let cancel_req_id = client_req_id.clone();
+                        let cancel_sid = arguments
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        Some(Arc::new(move || {
+                            let mgr = cancel_manager.clone();
                             let mut args = json!({ "action": "cancel" });
                             if let Some(sid) = &cancel_sid {
                                 args["session_id"] = json!(sid);
@@ -1631,37 +1656,15 @@ async fn handle_http_connection(
                             tauri::async_runtime::spawn(async move {
                                 let _ = mgr.action_cancel(&args).await;
                             });
-                        }
-                        McpTool::Delegate => {
-                            let req_id = cancel_req_id.clone();
-                            let sid = cancel_sid.clone();
-                            let ctx = cancel_ctx.clone();
-                            if req_id.is_none() && sid.is_none() {
-                                return;
-                            }
-                            tauri::async_runtime::spawn(async move {
-                                if let Some(rid) = req_id {
-                                    crate::orchestrator::cancel_mcp_delegate_request(&mgr.app, &rid)
-                                        .await;
-                                } else if let Some(session_id) = sid {
-                                    let _ = crate::orchestrator::handle_mcp_delegate_call(
-                                        &mgr.app,
-                                        json!({ "action": "cancel", "session_id": session_id }),
-                                        ctx,
-                                        None,
-                                        None,
-                                    )
-                                    .await;
-                                }
-                            });
-                        }
-                    }
-                });
+                        }))
+                    } else {
+                        None
+                    };
                 return stream_tool_call_sse_with_disconnect(
                     &mut stream,
                     req_id,
                     progress_token,
-                    Some(on_disconnect),
+                    on_disconnect,
                     |progress_tx| {
                         let manager = manager.clone();
                         let client_req_id = client_req_id.clone();
@@ -1778,8 +1781,9 @@ where
                     if let Err(err) = write_res {
                         if let Some(cb) = &on_disconnect {
                             cb();
+                            return Err(format!("SSE 客户端已断开，已触发任务取消：{err}"));
                         }
-                        return Err(format!("SSE 客户端已断开，已触发任务取消：{err}"));
+                        return Err(format!("SSE 客户端已断开（后台任务继续运行）：{err}"));
                     }
                 }
             }
@@ -2483,6 +2487,7 @@ pub fn sync_agy_profile_mcp_config(
                 "--data-dir",
                 data_dir.to_string_lossy().into_owned(),
             ],
+            "timeoutSeconds": 660,
             "disabled": false,
         }),
     );
@@ -2516,9 +2521,11 @@ pub fn sync_agy_profile_automation_rule(profile_home: &Path) -> Result<PathBuf, 
         "When asked to delegate work to another Nova model session or existing Nova thread (for example, driving a GPT/Codex/Lyra session in Nova to implement, review, or test changes and iterating on its results), use the `nova_delegate` MCP tool (`mcp_nova-automation_nova_delegate` / `nova_delegate`).\n\n",
         "- Call `action: \"get_config\"` to inspect the current session's configured delegation targets, lightweight stages, and active target session IDs.\n",
         "- Call `action: \"list_sessions\"` to discover existing Nova sessions you can drive directly, or `action: \"list_models\"` to inspect available Nova models.\n",
-        "- Call `action: \"run\"` with `prompt` (optionally `worker`, `model`, or an existing `session_id`; when omitted, `worker` defaults to the session's configured primary target), then inspect the returned `output` and continue your own work or follow up until satisfied.\n",
+        "- Call `action: \"run\"` with `prompt` (optionally `worker`, `model`, or an existing `session_id`; when omitted, `worker` defaults to the session's configured primary target). Over MCP, `wait_sec` defaults to `60` (max `120`, safely under 180s client limits).\n",
+        "- For long-running tasks, prefer `background: true` (shorthand for `wait_sec: 0` + `notify_on_complete: true`): it returns `session_id` and `status: \"running\"` immediately so you can finish your turn or work on other things, and Nova will automatically deliver a `[后台委派已完成]` callback message to this session once the worker completes and you are idle.\n",
+        "- Returning `status: \"running\"` means the worker is still running safely in the background (NOT cancelled) — either wait for the automatic callback (when `background: true`) or poll `action: \"status\"` with `session_id` and `wait_sec: 60` until terminal status; never re-run a running task.\n",
         "- Repeated calls continue the same target session by default to preserve context (`多次调用默认续聊原会话，保留上下文`); pass `new_session: true` only when you explicitly want a brand-new blank session.\n",
-        "- Use `action: \"status\"` if a run exceeds `wait_sec`, `action: \"read\"` to inspect full replies, and `action: \"cancel\"` to stop a running delegation.\n",
+        "- Use `action: \"read\"` to inspect full replies and `action: \"cancel\"` to explicitly stop a running delegation.\n",
     );
     atomic_write_bytes(&rules_file, rule_text.as_bytes())?;
     Ok(plugin_dir)
@@ -2731,9 +2738,9 @@ async fn forward_tool_call_http(
     {
         req = req.header(HEADER_ORCHESTRATOR_CONTEXT, ctx);
     }
-    if progress_token.is_some() && progress_sink.is_some() {
-        req = req.header("accept", "text/event-stream, application/json");
-    }
+    // Always request SSE so the local server streams progress/comment keepalives
+    // even when the MCP client omits `_meta.progressToken`.
+    req = req.header("accept", "text/event-stream, application/json");
     let mut resp = match req.send().await {
         Ok(r) => r,
         Err(err) => {
@@ -2980,15 +2987,29 @@ where
                                 tokio::select! {
                                     res = &mut call_fut => break Some(res),
                                     _ = &mut cancel_rx => {
-                                        let cancel_args = if let Some(sid) = arguments.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                                            json!({ "action": "cancel", "session_id": sid })
-                                        } else {
-                                            json!({ "action": "cancel", "client_request_id": client_req_id })
-                                        };
-                                        let cancel_tool = resolve_mcp_tool(&tool_name)
-                                            .map(McpTool::as_str)
-                                            .unwrap_or(AUTOMATION_TOOL_NAME);
-                                        let _ = forward_tool_call_http(&http, &cfg, cancel_tool, &cancel_args, None, None, None).await;
+                                        if resolve_mcp_tool(&tool_name).is_some_and(|tool| {
+                                            should_cancel_on_transport_abort(tool, &arguments)
+                                        }) {
+                                            let cancel_args = if let Some(sid) = arguments
+                                                .get("session_id")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                json!({ "action": "cancel", "session_id": sid })
+                                            } else {
+                                                json!({ "action": "cancel", "client_request_id": client_req_id })
+                                            };
+                                            let _ = forward_tool_call_http(
+                                                &http,
+                                                &cfg,
+                                                AUTOMATION_TOOL_NAME,
+                                                &cancel_args,
+                                                None,
+                                                None,
+                                                None,
+                                            )
+                                            .await;
+                                        }
                                         break None;
                                     }
                                 }
@@ -3254,6 +3275,7 @@ mod tests {
         assert_eq!(parsed["otherTopLevel"], true);
         assert_eq!(parsed["mcpServers"]["custom"]["command"], "echo");
         assert_eq!(parsed["mcpServers"][SERVER_NAME]["command"], "C:\\App\\Nova.exe");
+        assert_eq!(parsed["mcpServers"][SERVER_NAME]["timeoutSeconds"], 660);
         assert_eq!(parsed["mcpServers"][SERVER_NAME]["disabled"], false);
         assert_eq!(
             parsed["mcpServers"][SERVER_NAME]["args"],
@@ -3274,6 +3296,8 @@ mod tests {
         assert!(rule.contains("get_config"));
         assert!(rule.contains("list_sessions"));
         assert!(rule.contains("new_session"));
+        assert!(rule.contains("background: true"));
+        assert!(rule.contains("wait_sec"));
         assert!(rule.contains("chrome"));
         assert!(rule.contains("desktop"));
     }
@@ -3313,6 +3337,12 @@ mod tests {
             json!(["get_config", "list_models", "list_sessions", "run", "status", "read", "cancel", "close"])
         );
         assert_eq!(delegate_def["inputSchema"]["properties"]["new_session"]["default"], false);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["wait_sec"]["minimum"], 0);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["wait_sec"]["maximum"], 120);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["wait_sec"]["default"], 60);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["background"]["type"], "boolean");
+        assert_eq!(delegate_def["inputSchema"]["properties"]["background"]["default"], false);
+        assert_eq!(delegate_def["inputSchema"]["properties"]["notify_on_complete"]["type"], "boolean");
         assert!(delegate_def["inputSchema"]["properties"]["auto_confirm"].get("default").is_none());
         assert_eq!(delegate_def["inputSchema"]["properties"]["max_chars"]["minimum"], 500);
         assert_eq!(delegate_def["inputSchema"]["properties"]["max_chars"]["maximum"], 100000);
@@ -3606,5 +3636,168 @@ mod tests {
             serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["worker"], "gpt_coder");
         assert_eq!(payload["ctxHeader"], "ctx-stage-99");
+    }
+
+    #[test]
+    fn transport_abort_cancel_policy_detaches_delegate_and_non_run_automation() {
+        // `nova_delegate` MUST always detach on transport abort / timeout — never cancel worker.
+        assert!(!should_cancel_on_transport_abort(McpTool::Delegate, &json!({})));
+        assert!(!should_cancel_on_transport_abort(
+            McpTool::Delegate,
+            &json!({ "action": "run", "prompt": "refactor" })
+        ));
+        assert!(!should_cancel_on_transport_abort(
+            McpTool::Delegate,
+            &json!({ "action": "status", "session_id": "s1" })
+        ));
+        assert!(!should_cancel_on_transport_abort(
+            McpTool::Delegate,
+            &json!({ "action": "read", "session_id": "s1" })
+        ));
+
+        // `nova_automation` cancels only on `action == "run"` (or omitted), NEVER on `status`/`close`.
+        assert!(should_cancel_on_transport_abort(
+            McpTool::Automation,
+            &json!({ "intent": "open page" })
+        ));
+        assert!(should_cancel_on_transport_abort(
+            McpTool::Automation,
+            &json!({ "action": "run", "intent": "open page" })
+        ));
+        assert!(!should_cancel_on_transport_abort(
+            McpTool::Automation,
+            &json!({ "action": "status", "session_id": "a1" })
+        ));
+        assert!(!should_cancel_on_transport_abort(
+            McpTool::Automation,
+            &json!({ "action": "close", "session_id": "a1" })
+        ));
+    }
+
+    #[tokio::test]
+    async fn forward_tool_call_always_requests_sse_even_without_progress_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut sock).await.unwrap().unwrap();
+            let accept = req.headers.get("accept").cloned().unwrap_or_default();
+            assert!(
+                accept.to_ascii_lowercase().contains("text/event-stream"),
+                "expected text/event-stream in Accept header, got: {accept}"
+            );
+            stream_tool_call_sse(&mut sock, json!(1), None, |tx| {
+                Box::pin(async move {
+                    let _ = tx.send("keepalive heartbeat".into());
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tool_json_result(json!({"status": "running", "session_id": "s-42"}), false)
+                })
+            })
+            .await
+            .unwrap();
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BridgeCliConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            token: Some("tok".into()),
+            data_dir: dir.path().to_path_buf(),
+            internal: true,
+            orchestrator_context: None,
+        };
+        let res = forward_tool_call_http(
+            &http,
+            &cfg,
+            DELEGATE_TOOL_NAME,
+            &json!({"action": "run", "prompt": "long task"}),
+            Some("req-sse-1"),
+            None,
+            None,
+        )
+        .await;
+        server.await.unwrap();
+        assert_eq!(res["isError"], false);
+        let payload: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["status"], "running");
+        assert_eq!(payload["session_id"], "s-42");
+    }
+
+    #[tokio::test]
+    async fn stdio_cancelled_notification_detaches_delegate_without_sending_cancel_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_cancel_srv = saw_cancel.clone();
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut started_tx = Some(started_tx);
+            loop {
+                let accept = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+                let Ok(Ok((mut sock, _))) = accept else { break };
+                let saw_cancel_conn = saw_cancel_srv.clone();
+                if let Some(tx) = started_tx.take() {
+                    let _ = tx.send(());
+                }
+                tokio::spawn(async move {
+                    if let Ok(Some(req)) = read_http_request(&mut sock).await {
+                        if let Ok(body) = serde_json::from_slice::<Value>(&req.body) {
+                            let action = body.pointer("/params/arguments/action").and_then(Value::as_str);
+                            if action == Some("cancel") {
+                                saw_cancel_conn.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let resp = json_rpc_http_response(
+                                    json!({"jsonrpc":"2.0","id":1,"result":tool_json_result(json!({"status":"cancelled"}), false)}),
+                                    vec![],
+                                );
+                                let _ = write_http_response(&mut sock, &resp).await;
+                                return;
+                            }
+                        }
+                        // Hold the initial `run` connection open until the client detaches.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                });
+            }
+        });
+
+        let (mut stdin_writer, stdin_reader) = tokio::io::duplex(4096);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BridgeCliConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            token: Some("tok".into()),
+            data_dir: dir.path().to_path_buf(),
+            internal: true,
+            orchestrator_context: None,
+        };
+        let bridge = tokio::spawn(async move {
+            let mut out = Vec::new();
+            serve_stdio(BufReader::new(stdin_reader), &mut out, cfg)
+                .await
+                .unwrap();
+        });
+
+        stdin_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"nova_delegate\",\"arguments\":{\"action\":\"run\",\"prompt\":\"build\"}}}\n",
+            )
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+        stdin_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7,\"reason\":\"Request timed out\"}}\n",
+            )
+            .await
+            .unwrap();
+        drop(stdin_writer);
+
+        bridge.await.unwrap();
+        server.await.unwrap();
+        assert!(
+            !saw_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "notifications/cancelled on nova_delegate must detach without forwarding action=cancel"
+        );
     }
 }

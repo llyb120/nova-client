@@ -292,8 +292,8 @@ test("过期缓存不先上屏：等一次权威快照，旧尾巴不会在切�
 });
 
 test("多 stage 同链反复切换复用导航列表，新增阶段后更新，断链和成环不挂起", () => {
-  const chat = readFileSync(new URL("../src/components/ChatView.tsx", import.meta.url), "utf8");
-  const source = chat.slice(chat.indexOf("  const stageIndex ="), chat.indexOf("  const isStageTitle ="));
+  const rail = readFileSync(new URL("../src/components/StageRail.tsx", import.meta.url), "utf8");
+  const source = rail.slice(rail.indexOf("  const stageIndex ="), rail.indexOf("  const isStageTitle ="));
   const initial = Array.from({ length: 200 }, (_, i) => ({ id: `s${i}`, parentThreadId: i ? `s${i - 1}` : null, createdAt: i }));
   const [threads, setThreads] = createSignal(initial);
   const [currentId, setCurrentId] = createSignal("s0");
@@ -301,7 +301,7 @@ test("多 stage 同链反复切换复用导航列表，新增阶段后更新，�
   const state = { get threads() { scans++; return threads(); }, get currentId() { return currentId(); } };
   const stages = createRoot(cleanup => {
     dispose = cleanup;
-    return new Function("state", "createMemo", `${js(source)}; return stageThreads;`)(state, createMemo);
+    return new Function("state", "createMemo", "activeThreadId", `${js(source)}; return stageThreads;`)(state, createMemo, () => state.currentId);
   });
   try {
     const first = stages();

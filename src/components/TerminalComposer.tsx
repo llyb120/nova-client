@@ -19,7 +19,16 @@ import {
 import type { PromptImage } from "../types";
 import { createImageAttachments, fileToAttachment, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import { IconChevron, IconFile, IconPaperclip, IconSend, IconStop, IconTerminal, IconUndo } from "./icons";
+import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { fmtDuration } from "./TurnGroup";
+
+const TERMINAL_STAGE_SUGGESTION = {
+  id: "nova:stage",
+  title: "/stage",
+  detail: "用轻量模型开启引用当前会话的 Stage：前置内容先续跑当前会话",
+  kind: "Nova",
+  insertText: "/stage ",
+} as const;
 
 export function TerminalComposer(props: {
   threadId: string;
@@ -45,6 +54,9 @@ export function TerminalComposer(props: {
   canStop: boolean;
   onStop: () => void;
   onSend: (payload: string, submit: boolean) => Promise<boolean>;
+  isStageCommand?: (text: string) => boolean;
+  isStageOnlyCommand?: (text: string) => boolean;
+  onStageSubmit?: (text: string, images: PromptImage[]) => Promise<boolean>;
   onEnqueue?: (text: string, images: PromptImage[]) => void;
   onWithdrawQueued?: (item: TerminalQueuedPrompt) => void;
   onSendQueuedNow?: (item: TerminalQueuedPrompt, steerNow: boolean) => void;
@@ -150,7 +162,10 @@ export function TerminalComposer(props: {
   });
 
   const empty = () => !text().trim() && attach.images().length === 0;
-  const disabled = () => empty() || (!props.terminalReady && !props.starting) || sending();
+  const canSubmitOfflineStage = () =>
+    Boolean(props.agy && props.onStageSubmit && props.isStageOnlyCommand?.(text()));
+  const disabled = () =>
+    empty() || (!props.terminalReady && !props.starting && !canSubmitOfflineStage()) || sending();
 
   const insertTextAtCursor = (snippet: string) => {
     if (!textareaRef || !snippet) return;
@@ -189,6 +204,96 @@ export function TerminalComposer(props: {
     }
   };
 
+  const [cursor, setCursor] = createSignal(0);
+  const [slashStart, setSlashStart] = createSignal<number | null>(null);
+  const [activeSlashIndex, setActiveSlashIndex] = createSignal(0);
+  let slashMenuRef: HTMLDivElement | undefined;
+
+  const updateSlashState = (el = textareaRef, allowOpen = false) => {
+    if (!el || !props.agy || !props.onStageSubmit) {
+      setSlashStart(null);
+      return;
+    }
+    const value = el.value;
+    const pos = el.selectionStart ?? value.length;
+    setCursor(pos);
+    if (slashStart() === null && !allowOpen) {
+      setSlashStart(null);
+      return;
+    }
+    const prefix = value.slice(0, pos);
+    const start = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\n"), prefix.lastIndexOf("\t")) + 1;
+    const token = prefix.slice(start);
+    setSlashStart(token.startsWith("/") ? start : null);
+  };
+
+  const slashQuery = createMemo(() => {
+    if (!props.agy || !props.onStageSubmit) return null;
+    const start = slashStart();
+    if (start === null) return null;
+    const current = text();
+    const pos = Math.min(cursor(), current.length);
+    if (start >= pos || current[start] !== "/") return null;
+    const query = current.slice(start + 1, pos);
+    if (/\s/.test(query)) return null;
+    return query.toLowerCase();
+  });
+
+  const slashSuggestions = createMemo(() => {
+    const query = slashQuery();
+    if (!query) return [];
+    return "stage".startsWith(query) ? [TERMINAL_STAGE_SUGGESTION] : [];
+  });
+
+  createEffect(
+    () => props.threadId,
+    () => { setSlashStart(null); },
+  );
+
+  createEffect(
+    () => [slashSuggestions().length, activeSlashIndex()] as const,
+    ([count, index]) => {
+      if (index >= count) setActiveSlashIndex(Math.max(0, count - 1));
+    },
+  );
+
+  createEffect(
+    () => slashSuggestions().length > 0,
+    (open) => {
+      if (!open) return;
+      const sync = () => fitSlashMenuHeight(slashMenuRef);
+      const frame = requestAnimationFrame(sync);
+      const host = textareaRef?.closest(".composer");
+      const ro = host instanceof HTMLElement ? new ResizeObserver(sync) : undefined;
+      if (host instanceof HTMLElement) ro?.observe(host);
+      window.addEventListener("resize", sync);
+      return () => {
+        cancelAnimationFrame(frame);
+        ro?.disconnect();
+        window.removeEventListener("resize", sync);
+      };
+    },
+  );
+
+  const insertSlashSuggestion = (item: typeof TERMINAL_STAGE_SUGGESTION) => {
+    const start = slashStart();
+    if (start === null) return;
+    const current = text();
+    const pos = Math.min(cursor(), current.length);
+    const insert = item.insertText.endsWith(" ") ? item.insertText : `${item.insertText} `;
+    const next = `${current.slice(0, start)}${insert}${current.slice(pos)}`;
+    const nextCursor = start + insert.length;
+    setText(next);
+    setSlashStart(null);
+    setCursor(nextCursor);
+    queueMicrotask(() => {
+      if (!textareaRef) return;
+      textareaRef.focus();
+      textareaRef.setSelectionRange(nextCursor, nextCursor);
+      resizeInput();
+    });
+  };
+
   const clearInput = () => {
     setText("");
     attach.clear();
@@ -217,6 +322,36 @@ export function TerminalComposer(props: {
     const currentText = text();
     const currentImages = attach.images();
     const sameDraft = () => currentText === text() && currentImages === attach.images();
+    if (
+      autoSubmit &&
+      !fromHome &&
+      props.agy &&
+      props.onStageSubmit &&
+      props.isStageCommand?.(currentText)
+    ) {
+      setSending(true);
+      try {
+        const accepted = await props.onStageSubmit(
+          currentText,
+          currentImages.map((image) => ({ ...image })),
+        );
+        if (accepted) {
+          if (!disposed && props.threadId === threadId) {
+            if (sameDraft()) {
+              clearInput();
+              saveSessionDraft(terminalDraftKey(threadId), "", []);
+            }
+          } else {
+            saveSessionDraft(terminalDraftKey(threadId), "", []);
+          }
+        }
+      } catch (error) {
+        if (!disposed) showToast(`创建 Stage 失败：${error}`);
+      } finally {
+        if (!disposed) setSending(false);
+      }
+      return;
+    }
     if (
       autoSubmit &&
       !fromHome &&
@@ -284,6 +419,29 @@ export function TerminalComposer(props: {
         pasteAsPaths = false;
       });
       return;
+    }
+    const suggestions = slashSuggestions();
+    if (suggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActiveSlashIndex((i) => (i + 1) % suggestions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveSlashIndex((i) => (i - 1 + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229)) {
+        e.preventDefault();
+        insertSlashSuggestion(suggestions[activeSlashIndex()] ?? suggestions[0]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashStart(null);
+        return;
+      }
     }
     if (props.agy && e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
@@ -374,7 +532,11 @@ export function TerminalComposer(props: {
         : `${cliLabel()} 就绪后自动发送；编辑草稿或操作终端可取消`;
     }
     if (props.starting) return `正在启动 ${cliLabel()}，可先点发送，消息将在就绪后提交`;
-    if (!props.terminalReady) return "终端未运行，启动就绪后可发送";
+    if (!props.terminalReady) {
+      return canSubmitOfflineStage()
+        ? "终端未运行 · 可直接发送 /stage 开启独立 Stage 会话"
+        : "终端未运行，启动就绪后可发送";
+    }
     if (!props.agy) return "草稿不会自动执行；核对后点击发送，内容可能作为命令执行";
     if (props.waitingAsk) {
       return `${cliLabel()} 正在等待上方提问的回答，请在世界线卡片中选择或前往右侧终端响应`;
@@ -615,6 +777,30 @@ export function TerminalComposer(props: {
       {props.topSlot}
       <div class={["composer", "terminal-composer", { "is-dragging": attach.dragging() }]}>
         <ImageAttachmentStrip images={attach.images()} onRemove={(index) => { setAutoPending(false); attach.remove(index); }} />
+        <Show when={slashSuggestions().length > 0}>
+          <div ref={slashMenuRef} class="slash-menu" role="listbox" aria-label="Nova 快捷指令">
+            <div class="slash-menu-head">Nova 指令</div>
+            <For each={slashSuggestions()}>
+              {(item, index) => (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={index() === activeSlashIndex() ? "true" : "false"}
+                  class={{ "slash-item": true, active: index() === activeSlashIndex() }}
+                  onMouseEnter={() => setActiveSlashIndex(index())}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    insertSlashSuggestion(item);
+                  }}
+                >
+                  <span class="slash-title">{item.title}</span>
+                  <span class="slash-detail">{item.detail}</span>
+                  <span class="slash-kind">{item.kind}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
         <div class="composer-input-wrap">
           <textarea
             ref={textareaRef}
@@ -634,7 +820,15 @@ export function TerminalComposer(props: {
             }
             value={text()}
             readonly={sending()}
-            onInput={(e) => { setAutoPending(false); setText(e.currentTarget.value); }}
+            onInput={(e) => {
+              setAutoPending(false);
+              setText(e.currentTarget.value);
+              updateSlashState(e.currentTarget, true);
+            }}
+            onClick={(e) => updateSlashState(e.currentTarget, false)}
+            onKeyUp={(e) => {
+              if (e.key !== "Escape") updateSlashState(e.currentTarget, false);
+            }}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             rows={2}
@@ -670,7 +864,7 @@ export function TerminalComposer(props: {
               <button
                 type="button"
                 class="terminal-composer-fill"
-                disabled={disabled()}
+                disabled={empty() || (!props.terminalReady && !props.starting) || sending()}
                 title="仅将内容粘贴到 CLI 输入框，不自动回车"
                 onClick={() => void submit(false)}
               >

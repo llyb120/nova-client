@@ -14,7 +14,7 @@ use crate::threads::{AgentKind, Item, PromptImage, Thread};
 use crate::{delete_thread, is_running, AppState, SCRATCH_MARK};
 
 #[path = "remote_terminal_ask.rs"]
-mod remote_terminal_ask;
+pub(crate) mod remote_terminal_ask;
 
 pub(crate) use remote_terminal_ask::{
     parse_free_text_for_ask as parse_free_text_for_ask_public,

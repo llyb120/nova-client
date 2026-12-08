@@ -1982,11 +1982,28 @@ export function dismissProposedPlan() {
 }
 
 export async function deleteThread(id: string) {
+  const removedIds = new Set<string>([id]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const thread of state.threads) {
+      if (thread.parentThreadId && removedIds.has(thread.parentThreadId) && !removedIds.has(thread.id)) {
+        removedIds.add(thread.id);
+        changed = true;
+      }
+    }
+  }
   await api.deleteThread(id);
-  void closeTerminalGroup(`thread:${id}`).catch(() => {});
-  threadSnapshots.delete(id);
-  if (state.currentId === id) closeThread();
+  for (const removedId of removedIds) {
+    void closeTerminalGroup(`thread:${removedId}`).catch(() => {});
+    threadSnapshots.delete(removedId);
+  }
+  const activeId = state.currentId;
+  if (activeId && removedIds.has(activeId)) closeThread();
   await refreshThreads();
+  if (state.currentId && !state.threads.some((thread) => thread.id === state.currentId)) {
+    closeThread();
+  }
 }
 
 /** 批量删除会话（运行中的由后端跳过），返回实际删除数量 */
@@ -2072,6 +2089,8 @@ async function startStageThread(
     throw error;
   }
 }
+
+export { parseStageInput, startStageThread };
 
 async function assertThreadBackend(threadId: string) {
   const agentKind = threadId === state.currentId

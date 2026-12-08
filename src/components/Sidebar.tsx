@@ -283,10 +283,10 @@ export function Sidebar(props: {
 
   const remove = async (id: string, title: string) => {
     const isTerminal = !!threadOf(id)?.terminalThread;
-    const childCount = isTerminal ? 0 : descendantCount(id);
+    const childCount = descendantCount(id);
     const ok = await confirm(
       isTerminal
-        ? `删除终端会话「${title}」？其中的终端进程将被结束。`
+        ? `删除终端会话「${title}」？其中的终端进程将被结束。${childCount > 0 ? `\n\n该任务下的 ${childCount} 个阶段会话也会一起删除。` : ""}`
         : `删除会话「${title}」？聊天记录将一并删除。${childCount > 0 ? `\n\n该任务下的 ${childCount} 个阶段会话也会一起删除。` : ""}`,
       {
       title: isTerminal ? "删除终端会话" : "删除会话",

@@ -2101,7 +2101,7 @@ fn create_stage_thread(
     source_thread_id: String,
     inherit_source_model: bool,
 ) -> Result<Thread, String> {
-    let (cwd, source_id, source_agent_kind, source_model, source_worktree) = {
+    let (cwd, source_id, source_agent_kind, source_model, source_worktree, source_is_terminal) = {
         let store = state.store.lock().unwrap();
         let source = store.get(&source_thread_id).ok_or("源会话不存在")?;
         (
@@ -2110,12 +2110,13 @@ fn create_stage_thread(
             source.agent_kind.clone(),
             source.model.clone(),
             source.worktree.clone(),
+            source.terminal_thread,
         )
     };
-    let (agent_kind, model) = if inherit_source_model {
+    let (agent_kind, model) = if inherit_source_model && !source_is_terminal {
         (source_agent_kind, source_model)
     } else {
-        // Stage 只用轻量化场景的模型。
+        // Stage 只用轻量化场景的模型；终端源会话无真实 AI 模型配置时同样回退到轻量化场景。
         let (kind, model) = state.scene_model(settings::Scene::Lightweight)?;
         (kind, Some(model).filter(|m| !m.is_empty()))
     };
@@ -4025,21 +4026,38 @@ fn dispatch_scene_prompt(
     // 自动模式会话的首条消息另注入场景切换的一般说明及可选项目目录。
     let projects: Vec<String> = state.projects.lock().unwrap().projects.iter().take(50).cloned().collect();
     let auto = auto_scope(&state, &thread_id);
-    {
-        let mut store = state.store.lock().unwrap();
+    enum StageSourceData {
+        None,
+        Rendered(String),
+        CliThread(Thread),
+    }
+    let stage_source_data = {
+        let store = state.store.lock().unwrap();
         let source_id = store
             .get(&thread_id)
             .and_then(|thread| thread.stage_source_thread_id.clone());
-        let stage_context = if let Some(source_id) = source_id {
-            Some(
-                store
-                    .get(&source_id)
-                    .map(render_stage_context)
-                    .ok_or("Stage 引用的源会话不存在")?,
-            )
+        if let Some(source_id) = source_id {
+            let source = store.get(&source_id).ok_or("Stage 引用的源会话不存在")?;
+            if workspace_terminal::is_cli_terminal_thread(source) {
+                StageSourceData::CliThread(source.clone())
+            } else {
+                StageSourceData::Rendered(render_stage_context(source))
+            }
         } else {
-            None
-        };
+            StageSourceData::None
+        }
+    };
+    // 读取 CLI 历史文件涉及磁盘 IO，必须在释放 `state.store` 锁后执行。
+    let stage_context = match stage_source_data {
+        StageSourceData::None => None,
+        StageSourceData::Rendered(rendered) => Some(rendered),
+        StageSourceData::CliThread(source) => {
+            let turns = workspace_terminal::agy_turns_for_thread_ref(&state.config_dir, &source);
+            Some(threads::render_cli_stage_context(&turns))
+        }
+    };
+    {
+        let mut store = state.store.lock().unwrap();
         // 跨 Agent 接力（含场景模型失效切换）时新 Agent 没见过首条消息的场景切换说明，需重新注入。
         let first_message = store
             .get(&thread_id)

@@ -3185,6 +3185,25 @@ button {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
 }
+.stage-rail-item.running::before {
+  background: var(--accent);
+  border-color: var(--accent);
+  animation: stage-rail-pulse 1.5s ease-in-out infinite;
+}
+@keyframes stage-rail-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stage-rail-item.running::before {
+    animation: none;
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+}
 .stage-rail-item > span:first-child {
   flex: 1;
   min-width: 0;

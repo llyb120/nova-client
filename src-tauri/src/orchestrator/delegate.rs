@@ -29,16 +29,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 
-const DEFAULT_RUN_WAIT_SEC: u64 = 180;
-const DEFAULT_STATUS_WAIT_SEC: u64 = 30;
+const DEFAULT_RUN_WAIT_SEC: u64 = 60;
+const DEFAULT_STATUS_WAIT_SEC: u64 = 60;
 const MAX_WAIT_SEC: u64 = 600;
+const MAX_MCP_WAIT_SEC: u64 = 120;
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const CALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const CALLBACK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const CALLBACK_WAITER_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
+const CALLBACK_WAITER_SETTLE_POLL: Duration = Duration::from_millis(25);
+const CALLBACK_POST_DELIVERY_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
+const CALLBACK_POST_DELIVERY_POLL: Duration = Duration::from_millis(50);
 const DEFAULT_MAX_TOOL_ROUNDS: usize = 50;
 const MAX_RETURNED_OUTPUT_CHARS: usize = 48_000;
+const MAX_CALLBACK_OUTPUT_CHARS: usize = 2_000;
 const MAX_SUMMARY_CHARS: usize = 1_200;
 const MAX_PREVIEW_CHARS: usize = 240;
 const DEFAULT_LIST_SESSIONS_LIMIT: usize = 30;
@@ -178,7 +186,167 @@ struct DelegatedSessionTrack {
     last_started_at: Instant,
     turns: u32,
     generation: u64,
+    background: bool,
+    notify_on_complete: bool,
+    result_delivered: bool,
+    active_waiters: usize,
     signal_tx: watch::Sender<RunSignal>,
+}
+
+struct ActiveWaiterGuard {
+    rt: Arc<OrchestratorRuntime>,
+    thread_id: String,
+}
+
+impl ActiveWaiterGuard {
+    fn acquire(rt: &Arc<OrchestratorRuntime>, thread_id: &str) -> Self {
+        if let Some(track) = rt.sessions.lock().unwrap().get_mut(thread_id) {
+            track.active_waiters = track.active_waiters.saturating_add(1);
+        }
+        Self::from_acquired(rt, thread_id)
+    }
+
+    fn from_acquired(rt: &Arc<OrchestratorRuntime>, thread_id: &str) -> Self {
+        Self {
+            rt: rt.clone(),
+            thread_id: thread_id.to_string(),
+        }
+    }
+}
+
+impl Drop for ActiveWaiterGuard {
+    fn drop(&mut self) {
+        if let Some(track) = self.rt.sessions.lock().unwrap().get_mut(&self.thread_id) {
+            track.active_waiters = track.active_waiters.saturating_sub(1);
+        }
+    }
+}
+
+/// Resolves `(wait_sec, background, notify_on_complete)` for `action="run"`.
+/// - `background: true` forces `wait_sec = 0` and defaults `notify_on_complete = true`.
+/// - `wait_sec` is clamped to `0..=max_wait_sec` (`120` over MCP, `600` for native Lyra).
+pub(crate) fn resolve_run_wait_and_notify(
+    arguments: &Value,
+    max_wait_sec: u64,
+) -> (u64, bool, bool) {
+    let background = arguments
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let explicit_notify = arguments
+        .get("notify_on_complete")
+        .and_then(Value::as_bool);
+    let notify_on_complete = explicit_notify.unwrap_or(background);
+    let wait_sec = if background {
+        0
+    } else {
+        arguments
+            .get("wait_sec")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_RUN_WAIT_SEC)
+            .min(max_wait_sec)
+    };
+    (wait_sec, background, notify_on_complete)
+}
+
+/// Walks `parent_thread_id` up to the existing chain root (with cycle guard) so newly
+/// delegated child sessions attach to the task-chain root rather than an intermediate `/stage`.
+pub(crate) fn resolve_chain_root_id(
+    threads: &[crate::threads::Thread],
+    start_id: &str,
+) -> String {
+    let mut current = start_id.trim().to_string();
+    let mut visited = HashSet::new();
+    while !current.is_empty() && visited.insert(current.clone()) {
+        let next_parent = threads
+            .iter()
+            .find(|t| t.id == current)
+            .and_then(|t| t.parent_thread_id.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        match next_parent {
+            Some(parent) if threads.iter().any(|t| t.id == parent) => {
+                current = parent;
+            }
+            _ => break,
+        }
+    }
+    current
+}
+
+pub(crate) fn is_retryable_callback_busy_error(err: &str) -> bool {
+    err.contains("仍在运行") || err.contains("正在运行")
+}
+
+pub(crate) fn format_running_next_action(session_id: &str, auto_notify: bool) -> String {
+    if auto_notify {
+        format!(
+            "任务已在后台运行并开启完成自动回调；你现在可以结束本轮等待自动通知，或随时调用 nova_delegate(action=\"status\", session_id=\"{session_id}\", wait_sec=60) 查询进度。切勿重复调用 action=run。"
+        )
+    } else {
+        format!(
+            "任务仍在后台安全运行（未被取消）。请调用 nova_delegate(action=\"status\", session_id=\"{session_id}\", wait_sec=60) 继续等待直至完成，切勿将其视为失败或重复调用 action=run。"
+        )
+    }
+}
+
+pub(crate) fn format_background_completion_callback(
+    target_name: &str,
+    target_alias: &str,
+    session_id: &str,
+    status: DelegationStatus,
+    turns: u32,
+    output: &str,
+    error: Option<&str>,
+) -> String {
+    let status_label = match status {
+        DelegationStatus::Completed => "completed（已完成）",
+        DelegationStatus::Failed => "failed（执行失败）",
+        DelegationStatus::Cancelled => "cancelled（已取消）",
+        DelegationStatus::Running => "running（运行中）",
+    };
+    let target_label = if !target_name.trim().is_empty()
+        && !target_alias.trim().is_empty()
+        && !target_name.trim().eq_ignore_ascii_case(target_alias.trim())
+    {
+        format!("{}（{}）", target_name.trim(), target_alias.trim())
+    } else if !target_name.trim().is_empty() {
+        target_name.trim().to_string()
+    } else {
+        target_alias.trim().to_string()
+    };
+
+    let mut lines = vec![
+        "[后台委派已完成]".to_string(),
+        format!(
+            "目标：{target_label} | session_id：{session_id} | 状态：{status_label} | 轮次：{turns}"
+        ),
+    ];
+
+    if let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("错误：{}", truncate_tail(err, 600)));
+    }
+
+    let trimmed_output = output.trim();
+    if !trimmed_output.is_empty() {
+        let total_chars = trimmed_output.chars().count();
+        if total_chars > MAX_CALLBACK_OUTPUT_CHARS {
+            let clipped = truncate_tail(trimmed_output, MAX_CALLBACK_OUTPUT_CHARS);
+            lines.push(format!(
+                "结果摘要：\n{clipped}\n（输出已截断，完整内容请调用 nova_delegate(action=\"read\", session_id=\"{session_id}\") 查看）"
+            ));
+        } else {
+            lines.push(format!("结果摘要：\n{trimmed_output}"));
+        }
+    } else if error.is_none() {
+        lines.push(format!(
+            "结果摘要：（未返回额外文本，可调用 nova_delegate(action=\"read\", session_id=\"{session_id}\") 查看详情）"
+        ));
+    }
+
+    lines.push("请验收上述后台委派结果并决定下一步。".to_string());
+    lines.join("\n")
 }
 
 #[derive(Default)]
@@ -249,6 +417,8 @@ pub struct OrchestratorRuntime {
     in_flight: Mutex<InFlightDelegateTracker>,
     /// Tracks last injected brief revision per Antigravity ACP thread.
     acp_briefs: AcpBriefTracker,
+    /// Per-commander serialization lock so concurrent background callbacks deliver one turn at a time.
+    commander_callback_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl OrchestratorRuntime {
@@ -452,6 +622,7 @@ impl OrchestratorRuntime {
 
         let tid = activity.thread_id.clone();
         self.in_flight.lock().unwrap().mark_thread_cancelled(&tid);
+        self.mark_result_delivered(&tid, None);
 
         let kind = {
             let map = self.sessions.lock().unwrap();
@@ -500,6 +671,7 @@ impl OrchestratorRuntime {
         let Some(tid) = maybe_tid else {
             return;
         };
+        self.mark_result_delivered(&tid, None);
         let kind = {
             let map = self.sessions.lock().unwrap();
             map.get(&tid).map(|t| t.agent_kind.clone())
@@ -515,6 +687,64 @@ impl OrchestratorRuntime {
         }
     }
 
+    fn mark_result_delivered(&self, thread_id: &str, expected_generation: Option<u64>) {
+        let mut map = self.sessions.lock().unwrap();
+        if let Some(track) = map.get_mut(thread_id) {
+            if expected_generation.is_none_or(|g| track.generation == g) {
+                track.result_delivered = true;
+            }
+        }
+    }
+
+    fn can_still_notify(&self, thread_id: &str, generation: u64) -> bool {
+        let map = self.sessions.lock().unwrap();
+        map.get(thread_id).is_some_and(|t| {
+            t.generation == generation && t.notify_on_complete && !t.result_delivered
+        })
+    }
+
+    fn has_active_waiters(&self, thread_id: &str, generation: u64) -> bool {
+        let map = self.sessions.lock().unwrap();
+        map.get(thread_id)
+            .is_some_and(|t| t.generation == generation && t.active_waiters > 0)
+    }
+
+    fn claim_callback_delivery(&self, thread_id: &str, generation: u64) -> bool {
+        let mut map = self.sessions.lock().unwrap();
+        if let Some(track) = map.get_mut(thread_id) {
+            if track.generation == generation
+                && track.notify_on_complete
+                && !track.result_delivered
+            {
+                track.result_delivered = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn release_callback_delivery(&self, thread_id: &str, generation: u64) {
+        if self.in_flight.lock().unwrap().is_thread_cancelled(thread_id) {
+            return;
+        }
+        let mut map = self.sessions.lock().unwrap();
+        if let Some(track) = map.get_mut(thread_id) {
+            if track.generation == generation && track.notify_on_complete {
+                track.result_delivered = false;
+            }
+        }
+    }
+
+    fn commander_callback_lock(&self, commander_thread_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self.commander_callback_locks.lock().unwrap();
+        if map.len() > 64 {
+            map.retain(|k, lock| k == commander_thread_id || Arc::strong_count(lock) > 1);
+        }
+        map.entry(commander_thread_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_call(
         self: &Arc<Self>,
@@ -524,6 +754,7 @@ impl OrchestratorRuntime {
         client_request_id: Option<String>,
         progress_tx: Option<mpsc::UnboundedSender<String>>,
         cancelled: Option<Arc<AtomicBool>>,
+        max_wait_sec: u64,
     ) -> Result<Value, String> {
         let action = arguments
             .get("action")
@@ -561,11 +792,13 @@ impl OrchestratorRuntime {
                     client_request_id.as_deref(),
                     progress_tx,
                     cancelled,
+                    max_wait_sec,
                 )
                 .await
             }
             "status" => {
-                self.action_status(&arguments, progress_tx, cancelled).await
+                self.action_status(&arguments, progress_tx, cancelled, max_wait_sec)
+                    .await
             }
             "read" => self.action_read(&arguments),
             "cancel" => self.action_cancel(&arguments).await,
@@ -790,6 +1023,7 @@ impl OrchestratorRuntime {
         client_request_id: Option<&str>,
         progress_tx: Option<mpsc::UnboundedSender<String>>,
         cancelled: Option<Arc<AtomicBool>>,
+        max_wait_sec: u64,
     ) -> Result<Value, String> {
         let raw_prompt = arguments
             .get("prompt")
@@ -855,11 +1089,8 @@ impl OrchestratorRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let wait_sec = arguments
-            .get("wait_sec")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_RUN_WAIT_SEC)
-            .clamp(1, MAX_WAIT_SEC);
+        let (wait_sec, background, notify_on_complete) =
+            resolve_run_wait_and_notify(arguments, max_wait_sec);
         let auto_confirm_arg = arguments.get("auto_confirm").and_then(Value::as_bool);
         let new_session = arguments
             .get("new_session")
@@ -1018,6 +1249,7 @@ impl OrchestratorRuntime {
                 .filter(|s| !s.is_empty())
         });
         let cmd_tid_str = commander_thread_id.unwrap_or("").to_string();
+        let notify_on_complete = notify_on_complete && !cmd_tid_str.is_empty();
 
         let is_new_session;
         let (
@@ -1103,6 +1335,8 @@ impl OrchestratorRuntime {
                 &provisional_alias,
                 &provisional_name,
                 &cmd_tid_str,
+                background,
+                notify_on_complete,
             )?
         } else {
             is_new_session = true;
@@ -1178,7 +1412,10 @@ impl OrchestratorRuntime {
                 crate::remote::make_scratch_dir()?
             };
 
-            let parent_thread_id = commander_thread_id.map(str::to_string);
+            let parent_thread_id = commander_thread_id.map(|cmd_tid| {
+                let store = state.store.lock().unwrap();
+                resolve_chain_root_id(&store.threads, cmd_tid)
+            });
 
             let created = crate::create_thread(
                 self.app.clone(),
@@ -1247,6 +1484,10 @@ impl OrchestratorRuntime {
                     last_started_at: Instant::now(),
                     turns: 1,
                     generation: 1,
+                    background,
+                    notify_on_complete,
+                    result_delivered: false,
+                    active_waiters: 0,
                     signal_tx: tx.clone(),
                 },
             );
@@ -1340,7 +1581,11 @@ impl OrchestratorRuntime {
             format!("{}\n\n[委派任务]\n{raw_prompt}", prefix_blocks.join("\n\n"))
         };
 
-        // 6. Spawn background execution.
+        // 6. Acquire active-waiter guard BEFORE spawning so an immediately failing/finishing
+        //    worker always waits for this caller's `build_session_report` + `mark_result_delivered`.
+        let _waiter_guard = ActiveWaiterGuard::acquire(self, &thread_id);
+
+        // Spawn background execution.
         let rt_bg = self.clone();
         let app_bg = self.app.clone();
         let tid_bg = thread_id.clone();
@@ -1422,12 +1667,13 @@ impl OrchestratorRuntime {
             };
 
             let finished = now_ms();
+            let err_for_cb = err_opt.clone();
             rt_bg.record_activity(
                 DelegationActivity {
                     id: act_id_bg,
-                    commander_thread_id: cmd_tid_bg,
-                    target_alias: alias_bg,
-                    target_name: name_bg,
+                    commander_thread_id: cmd_tid_bg.clone(),
+                    target_alias: alias_bg.clone(),
+                    target_name: name_bg.clone(),
                     agent_kind: kind_bg.as_str().to_string(),
                     model: model_bg,
                     thread_id: tid_bg.clone(),
@@ -1456,11 +1702,38 @@ impl OrchestratorRuntime {
                     .unwrap()
                     .clear_thread_cancelled(&tid_bg);
             }
+
+            if !cmd_tid_bg.is_empty() && rt_bg.can_still_notify(&tid_bg, generation) {
+                let callback_msg = format_background_completion_callback(
+                    &name_bg,
+                    &alias_bg,
+                    &tid_bg,
+                    status,
+                    turns,
+                    &outcome.output,
+                    err_for_cb.as_deref(),
+                );
+                let rt_cb = rt_bg.clone();
+                let app_cb = app_bg.clone();
+                let tid_cb = tid_bg.clone();
+                tauri::async_runtime::spawn(async move {
+                    deliver_background_completion_callback(
+                        rt_cb,
+                        app_cb,
+                        cmd_tid_bg,
+                        tid_cb,
+                        generation,
+                        callback_msg,
+                    )
+                    .await;
+                });
+            }
         });
 
-        // 7. Await completion up to wait_sec, streaming progress updates and honoring cancellation.
-        let was_cancelled = self
-            .wait_for_session_turn(
+        // 7. Await completion up to wait_sec (0 = immediate background return),
+        //    streaming progress updates and honoring cancellation.
+        let was_cancelled = if wait_sec > 0 {
+            self.wait_for_session_turn(
                 &thread_id,
                 &effective_kind,
                 start_item_id,
@@ -1470,9 +1743,13 @@ impl OrchestratorRuntime {
                 progress_tx,
                 cancelled,
             )
-            .await;
+            .await
+        } else {
+            false
+        };
 
         if was_cancelled {
+            self.mark_result_delivered(&thread_id, Some(generation));
             return Ok(json!({
                 "session_id": thread_id,
                 "thread_id": thread_id,
@@ -1480,6 +1757,8 @@ impl OrchestratorRuntime {
                 "agent_kind": effective_kind.as_str(),
                 "model": effective_model,
                 "turns": turns,
+                "background": background,
+                "notify_on_complete": notify_on_complete,
                 "status": "cancelled",
                 "elapsed_ms": now_ms().saturating_sub(turn_started_ms).max(0),
                 "tool_steps": 0,
@@ -1497,7 +1776,7 @@ impl OrchestratorRuntime {
             (false, None)
         };
 
-        Ok(self.build_session_report(
+        let report = self.build_session_report(
             &thread_id,
             &target_alias,
             &effective_kind,
@@ -1508,7 +1787,13 @@ impl OrchestratorRuntime {
             sig_running,
             sig_cancelled,
             sig_launch_error,
-        ))
+            background,
+            notify_on_complete,
+        );
+        if report.get("status").and_then(Value::as_str) != Some("running") {
+            self.mark_result_delivered(&thread_id, Some(generation));
+        }
+        Ok(report)
     }
 
     async fn action_status(
@@ -1516,6 +1801,7 @@ impl OrchestratorRuntime {
         arguments: &Value,
         progress_tx: Option<mpsc::UnboundedSender<String>>,
         cancelled: Option<Arc<AtomicBool>>,
+        max_wait_sec: u64,
     ) -> Result<Value, String> {
         let session_id = extract_session_id_arg(arguments)
             .ok_or_else(|| "action=status 时必须提供 session_id".to_string())?;
@@ -1523,26 +1809,41 @@ impl OrchestratorRuntime {
             .get("wait_sec")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_STATUS_WAIT_SEC)
-            .min(MAX_WAIT_SEC);
+            .min(max_wait_sec);
 
         let track_info = {
-            let map = self.sessions.lock().unwrap();
-            map.get(&session_id).map(|t| {
+            let mut map = self.sessions.lock().unwrap();
+            map.get_mut(&session_id).map(|t| {
+                t.active_waiters = t.active_waiters.saturating_add(1);
                 (
+                    ActiveWaiterGuard::from_acquired(self, &session_id),
                     t.agent_kind.clone(),
                     t.model.clone(),
                     t.target_alias.clone(),
                     t.turns,
                     t.last_start_item_id,
                     t.generation,
+                    t.background,
+                    t.notify_on_complete,
                     t.signal_tx.subscribe(),
                     t.last_started_at.elapsed().as_millis() as i64,
                 )
             })
         };
 
-        if let Some((kind, model, alias, turns, start_item_id, generation, mut signal_rx, elapsed)) =
-            track_info
+        if let Some((
+            _waiter_guard,
+            kind,
+            model,
+            alias,
+            turns,
+            start_item_id,
+            generation,
+            background,
+            notify_on_complete,
+            mut signal_rx,
+            elapsed,
+        )) = track_info
         {
             if wait_sec > 0 {
                 let _ = self
@@ -1566,7 +1867,7 @@ impl OrchestratorRuntime {
             } else {
                 (false, None)
             };
-            return Ok(self.build_session_report(
+            let report = self.build_session_report(
                 &session_id,
                 &alias,
                 &kind,
@@ -1577,7 +1878,13 @@ impl OrchestratorRuntime {
                 sig_running,
                 sig_cancelled,
                 sig_launch_error,
-            ));
+                background,
+                notify_on_complete,
+            );
+            if report.get("status").and_then(Value::as_str) != Some("running") {
+                self.mark_result_delivered(&session_id, Some(generation));
+            }
+            return Ok(report);
         }
 
         // Fallback: session might exist in ThreadStore from before restart or created outside delegate.
@@ -1610,6 +1917,8 @@ impl OrchestratorRuntime {
             false,
             false,
             None,
+            false,
+            false,
         ))
     }
 
@@ -1628,74 +1937,101 @@ impl OrchestratorRuntime {
             .clamp(1, 20) as usize;
 
         let state = self.app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        let thread = store
-            .get(&session_id)
-            .ok_or_else(|| format!("会话不存在：{session_id}"))?;
-        let running = crate::is_running(&state, thread);
+        let (
+            running,
+            title,
+            agent_kind_str,
+            model,
+            turns_returned,
+            total_turns,
+            latest_output,
+            combined,
+        ) = {
+            let store = state.store.lock().unwrap();
+            let thread = store
+                .get(&session_id)
+                .ok_or_else(|| format!("会话不存在：{session_id}"))?;
+            let running = crate::is_running(&state, thread);
 
-        // Group items into turns starting at each Item::User.
-        let mut turns: Vec<(String, Vec<String>, usize, Vec<String>)> = Vec::new();
-        for item in &thread.items {
-            match item {
-                Item::User { text, .. } => {
-                    turns.push((text.clone(), Vec::new(), 0, Vec::new()));
-                }
-                Item::Assistant { text, .. } if !text.trim().is_empty() => {
-                    if turns.is_empty() {
-                        turns.push((String::new(), Vec::new(), 0, Vec::new()));
+            // Group items into turns starting at each Item::User.
+            let mut turns: Vec<(String, Vec<String>, usize, Vec<String>)> = Vec::new();
+            for item in &thread.items {
+                match item {
+                    Item::User { text, .. } => {
+                        turns.push((text.clone(), Vec::new(), 0, Vec::new()));
                     }
-                    turns.last_mut().unwrap().1.push(text.trim().to_string());
-                }
-                Item::Tool { .. } => {
-                    if let Some(t) = turns.last_mut() {
-                        t.2 += 1;
+                    Item::Assistant { text, .. } if !text.trim().is_empty() => {
+                        if turns.is_empty() {
+                            turns.push((String::new(), Vec::new(), 0, Vec::new()));
+                        }
+                        turns.last_mut().unwrap().1.push(text.trim().to_string());
                     }
-                }
-                Item::System { text, level, .. } if level == "error" && !text.trim().is_empty() => {
-                    if let Some(t) = turns.last_mut() {
-                        t.3.push(text.trim().to_string());
+                    Item::Tool { .. } => {
+                        if let Some(t) = turns.last_mut() {
+                            t.2 += 1;
+                        }
                     }
+                    Item::System { text, level, .. }
+                        if level == "error" && !text.trim().is_empty() =>
+                    {
+                        if let Some(t) = turns.last_mut() {
+                            t.3.push(text.trim().to_string());
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        let total_turns = turns.len();
-        let start_idx = total_turns.saturating_sub(last_turns);
-        let selected = &turns[start_idx..];
+            let total_turns = turns.len();
+            let start_idx = total_turns.saturating_sub(last_turns);
+            let selected = &turns[start_idx..];
 
-        let mut sections = Vec::new();
-        for (offset, (user, assistants, tool_count, errors)) in selected.iter().enumerate() {
-            let turn_no = start_idx + offset + 1;
-            let mut block = format!("=== Turn {turn_no} ===\n");
-            if !user.is_empty() {
-                block.push_str(&format!("[User]\n{}\n\n", truncate_tail(user, 2000)));
+            let mut sections = Vec::new();
+            for (offset, (user, assistants, tool_count, errors)) in selected.iter().enumerate() {
+                let turn_no = start_idx + offset + 1;
+                let mut block = format!("=== Turn {turn_no} ===\n");
+                if !user.is_empty() {
+                    block.push_str(&format!("[User]\n{}\n\n", truncate_tail(user, 2000)));
+                }
+                if *tool_count > 0 {
+                    block.push_str(&format!("[Tools executed: {tool_count}]\n"));
+                }
+                if !assistants.is_empty() {
+                    block.push_str(&format!("[Assistant]\n{}\n", assistants.join("\n\n")));
+                }
+                if !errors.is_empty() {
+                    block.push_str(&format!("[Errors]\n{}\n", errors.join("\n")));
+                }
+                sections.push(block);
             }
-            if *tool_count > 0 {
-                block.push_str(&format!("[Tools executed: {tool_count}]\n"));
-            }
-            if !assistants.is_empty() {
-                block.push_str(&format!("[Assistant]\n{}\n", assistants.join("\n\n")));
-            }
-            if !errors.is_empty() {
-                block.push_str(&format!("[Errors]\n{}\n", errors.join("\n")));
-            }
-            sections.push(block);
+            let combined = truncate_tail(&sections.join("\n"), max_chars);
+            let latest_output = turns
+                .last()
+                .map(|(_, assistants, _, _)| assistants.join("\n\n"))
+                .unwrap_or_default();
+            (
+                running,
+                thread.title.clone(),
+                thread.agent_kind.as_str().to_string(),
+                thread.model.clone().unwrap_or_default(),
+                selected.len(),
+                total_turns,
+                latest_output,
+                combined,
+            )
+        };
+
+        if !running {
+            self.mark_result_delivered(&session_id, None);
         }
-        let combined = truncate_tail(&sections.join("\n"), max_chars);
-        let latest_output = turns
-            .last()
-            .map(|(_, assistants, _, _)| assistants.join("\n\n"))
-            .unwrap_or_default();
 
         Ok(json!({
             "session_id": session_id,
             "thread_id": session_id,
             "running": running,
-            "title": thread.title,
-            "agent_kind": thread.agent_kind.as_str(),
-            "model": thread.model.clone().unwrap_or_default(),
-            "turns_returned": selected.len(),
+            "title": title,
+            "agent_kind": agent_kind_str,
+            "model": model,
+            "turns_returned": turns_returned,
             "total_turns": total_turns,
             "latest_output": truncate_tail(&latest_output, max_chars),
             "content": combined,
@@ -1728,6 +2064,7 @@ impl OrchestratorRuntime {
         };
 
         self.in_flight.lock().unwrap().mark_thread_cancelled(&tid);
+        self.mark_result_delivered(&tid, None);
         let state = self.app.state::<AppState>();
         let kind = {
             let store = state.store.lock().unwrap();
@@ -1749,6 +2086,12 @@ impl OrchestratorRuntime {
     async fn action_close(&self, arguments: &Value) -> Result<Value, String> {
         let session_id = extract_session_id_arg(arguments)
             .ok_or_else(|| "action=close 时必须提供 session_id".to_string())?;
+
+        self.in_flight
+            .lock()
+            .unwrap()
+            .mark_thread_cancelled(&session_id);
+        self.mark_result_delivered(&session_id, None);
 
         let state = self.app.state::<AppState>();
         let kind = {
@@ -1789,6 +2132,8 @@ impl OrchestratorRuntime {
         target_alias: &str,
         target_name: &str,
         commander_thread_id: &str,
+        background: bool,
+        notify_on_complete: bool,
     ) -> Result<
         (
             String,
@@ -1825,10 +2170,9 @@ impl OrchestratorRuntime {
             }
             let running = crate::is_running(&state, thread);
             if running {
-                return Err(
-                    "该目标会话当前正在执行中，请先等待完成（action=status）或取消（action=cancel）"
-                        .into(),
-                );
+                return Err(format!(
+                    "该目标会话当前正在执行中（session_id={thread_id}），请先用该 session_id 调用 action=status 等待完成，或调用 action=cancel 取消"
+                ));
             }
             if let Some(m) = requested_model.filter(|s| !s.is_empty()) {
                 if thread.model.as_deref() != Some(m) {
@@ -1856,10 +2200,9 @@ impl OrchestratorRuntime {
                 .get(thread_id)
                 .is_some_and(|e| e.signal_tx.borrow().running)
         {
-            return Err(
-                "该目标会话当前正在执行中，请先等待完成（action=status）或取消（action=cancel）"
-                    .into(),
-            );
+            return Err(format!(
+                "该目标会话当前正在执行中（session_id={thread_id}），请先用该 session_id 调用 action=status 等待完成，或调用 action=cancel 取消"
+            ));
         }
 
         let now = now_ms();
@@ -1877,6 +2220,10 @@ impl OrchestratorRuntime {
                 last_started_at: Instant::now(),
                 turns: 0,
                 generation: 0,
+                background,
+                notify_on_complete,
+                result_delivered: false,
+                active_waiters: 0,
                 signal_tx: tx,
             }
         });
@@ -1894,6 +2241,9 @@ impl OrchestratorRuntime {
         entry.last_started_at = Instant::now();
         entry.turns += 1;
         entry.generation += 1;
+        entry.background = background;
+        entry.notify_on_complete = notify_on_complete;
+        entry.result_delivered = false;
         let gen = entry.generation;
         entry.signal_tx.send_replace(RunSignal {
             generation: gen,
@@ -2008,6 +2358,8 @@ impl OrchestratorRuntime {
         sig_running: bool,
         sig_cancelled: bool,
         sig_launch_error: Option<String>,
+        background: bool,
+        notify_on_complete: bool,
     ) -> Value {
         let state = self.app.state::<AppState>();
         let running = sig_running
@@ -2033,10 +2385,19 @@ impl OrchestratorRuntime {
             )
         } else if running {
             let s = if !inspected.output.is_empty() {
-                truncate_tail(&inspected.output, MAX_SUMMARY_CHARS)
+                format!(
+                    "后台执行中（已执行 {} 步，尚未完成）。阶段性输出：{}",
+                    inspected.tool_steps,
+                    truncate_tail(&inspected.output, MAX_SUMMARY_CHARS)
+                )
+            } else if notify_on_complete {
+                format!(
+                    "后台执行中（已执行 {} 步）：任务已转入后台运行，完成后将自动回调通知当前会话；也可随时用 session_id 调用 action=status 查询。",
+                    inspected.tool_steps
+                )
             } else {
                 format!(
-                    "委派任务仍在执行中（已执行 {} 步），可用同一 session_id 调用 action=status 继续等待或查询。",
+                    "后台执行中（已执行 {} 步，尚未完成），请用同一 session_id 调用 nova_delegate(action=\"status\", session_id=\"{thread_id}\", wait_sec=60) 继续等待。",
                     inspected.tool_steps
                 )
             };
@@ -2087,16 +2448,219 @@ impl OrchestratorRuntime {
             "agent_kind": kind.as_str(),
             "model": model,
             "turns": turns,
+            "background": background,
+            "notify_on_complete": notify_on_complete,
             "elapsed_ms": elapsed_ms,
             "tool_steps": inspected.tool_steps,
             "recent_steps": inspected.recent_steps,
             "summary": summary,
             "output": output,
         });
+        if status == "running" {
+            payload["next_action"] =
+                json!(format_running_next_action(thread_id, notify_on_complete));
+        }
         if let Some(err) = error_opt {
             payload["error"] = json!(err);
         }
         payload
+    }
+}
+
+/// Waits for the commander session to become idle (up to `CALLBACK_WAIT_TIMEOUT`), atomically
+/// claims `result_delivered = true` (skipping if already read via `status`/`read`), and delivers
+/// the `[后台委派已完成]` notification cleanly to either a live CLI PTY or a normal AI thread.
+async fn deliver_background_completion_callback(
+    rt: Arc<OrchestratorRuntime>,
+    app: AppHandle,
+    commander_thread_id: String,
+    driven_thread_id: String,
+    generation: u64,
+    message: String,
+) {
+    // Give any active synchronous `action_run` / `action_status` waiter a brief window to read
+    // the terminal status and mark `result_delivered = true`, preventing duplicate callbacks.
+    let settle_start = Instant::now();
+    while rt.has_active_waiters(&driven_thread_id, generation)
+        && settle_start.elapsed() < CALLBACK_WAITER_SETTLE_TIMEOUT
+    {
+        tokio::time::sleep(CALLBACK_WAITER_SETTLE_POLL).await;
+    }
+
+    enum DeliveryTarget {
+        LiveTerminal(crate::workspace_terminal::TerminalManager),
+        AiThread,
+    }
+
+    enum CommanderKind {
+        Missing,
+        Unsupported,
+        Terminal,
+        Ai { ready: bool },
+    }
+
+    let cmd_lock = rt.commander_callback_lock(&commander_thread_id);
+    let start = Instant::now();
+    loop {
+        if !rt.can_still_notify(&driven_thread_id, generation) {
+            return;
+        }
+        let remaining = CALLBACK_WAIT_TIMEOUT.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            eprintln!(
+                "[orchestrator] 后台委派回调等待指挥会话空闲超时 ({commander_thread_id})，已跳过"
+            );
+            return;
+        }
+
+        // Serialize callback delivery per commander so multiple finishing background tasks
+        // deliver one turn at a time without colliding on the PTY or ACP run reservation.
+        let Ok(cmd_guard) = tokio::time::timeout(remaining, cmd_lock.lock()).await else {
+            eprintln!(
+                "[orchestrator] 后台委派回调等待指挥会话空闲超时 ({commander_thread_id})，已跳过"
+            );
+            return;
+        };
+
+        if !rt.can_still_notify(&driven_thread_id, generation) {
+            return;
+        }
+
+        let state = app.state::<AppState>();
+        let commander_kind = {
+            let store = state.store.lock().unwrap();
+            match store.get(&commander_thread_id) {
+                None => CommanderKind::Missing,
+                Some(commander) if commander.terminal_thread => CommanderKind::Terminal,
+                Some(commander) if commander.subagent || !commander.agent_kind.is_supported() => {
+                    CommanderKind::Unsupported
+                }
+                Some(commander) => CommanderKind::Ai {
+                    ready: !crate::is_running(&state, commander),
+                },
+            }
+        };
+        let probe = match commander_kind {
+            CommanderKind::Missing => {
+                eprintln!(
+                    "[orchestrator] 后台委派回调跳过：指挥会话已不存在 ({commander_thread_id})"
+                );
+                return;
+            }
+            CommanderKind::Unsupported => {
+                eprintln!(
+                    "[orchestrator] 后台委派回调跳过：指挥会话不支持接收消息 ({commander_thread_id})"
+                );
+                return;
+            }
+            CommanderKind::Terminal => {
+                let terminals = state.terminals.clone();
+                let ready = terminals.has_live_session_for_thread(&commander_thread_id)
+                    && matches!(
+                        terminals.thread_phase(&commander_thread_id),
+                        Some(crate::workspace_terminal::AgyAgentPhase::Idle)
+                    );
+                ready.then_some(DeliveryTarget::LiveTerminal(terminals))
+            }
+            CommanderKind::Ai { ready } => ready.then_some(DeliveryTarget::AiThread),
+        };
+
+        let Some(target) = probe else {
+            drop(cmd_guard);
+            if start.elapsed() >= CALLBACK_WAIT_TIMEOUT {
+                eprintln!(
+                    "[orchestrator] 后台委派回调等待指挥会话空闲超时 ({commander_thread_id})，已跳过"
+                );
+                return;
+            }
+            tokio::time::sleep(CALLBACK_POLL_INTERVAL).await;
+            continue;
+        };
+
+        if !rt.claim_callback_delivery(&driven_thread_id, generation) {
+            return;
+        }
+
+        match target {
+            DeliveryTarget::LiveTerminal(terminals) => {
+                match crate::remote::remote_terminal_ask::write_prompt_to_live_thread(
+                    &terminals,
+                    &commander_thread_id,
+                    &message,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        // Hold `cmd_guard` briefly until the PTY transitions off `Idle` so a second
+                        // queued callback waits for this turn instead of writing concurrently.
+                        let handoff_start = Instant::now();
+                        while handoff_start.elapsed() < CALLBACK_POST_DELIVERY_SETTLE_TIMEOUT {
+                            if !terminals.has_live_session_for_thread(&commander_thread_id)
+                                || !matches!(
+                                    terminals.thread_phase(&commander_thread_id),
+                                    Some(crate::workspace_terminal::AgyAgentPhase::Idle)
+                                )
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(CALLBACK_POST_DELIVERY_POLL).await;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[orchestrator] 后台委派回调写入 CLI 终端失败 ({commander_thread_id}): {err}"
+                        );
+                    }
+                }
+                return;
+            }
+            DeliveryTarget::AiThread => {
+                match crate::dispatch_prompt(
+                    &app,
+                    commander_thread_id.clone(),
+                    message.clone(),
+                    Vec::new(),
+                ) {
+                    Ok(()) => {
+                        // Hold `cmd_guard` briefly until the AI runtime registers the new run
+                        // so a second queued callback waits for this turn to finish cleanly.
+                        let handoff_start = Instant::now();
+                        while handoff_start.elapsed() < CALLBACK_POST_DELIVERY_SETTLE_TIMEOUT {
+                            let is_busy = {
+                                let state = app.state::<AppState>();
+                                let store = state.store.lock().unwrap();
+                                store
+                                    .get(&commander_thread_id)
+                                    .is_none_or(|t| crate::is_running(&state, t))
+                            };
+                            if is_busy {
+                                break;
+                            }
+                            tokio::time::sleep(CALLBACK_POST_DELIVERY_POLL).await;
+                        }
+                        return;
+                    }
+                    Err(err) if is_retryable_callback_busy_error(&err) => {
+                        rt.release_callback_delivery(&driven_thread_id, generation);
+                        drop(cmd_guard);
+                        if start.elapsed() >= CALLBACK_WAIT_TIMEOUT {
+                            eprintln!(
+                                "[orchestrator] 后台委派回调等待指挥会话空闲超时 ({commander_thread_id})，已跳过"
+                            );
+                            return;
+                        }
+                        tokio::time::sleep(CALLBACK_POLL_INTERVAL).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[orchestrator] 后台委派回调投递 AI 会话失败 ({commander_thread_id}): {err}"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2124,6 +2688,7 @@ pub fn runtime(app: &AppHandle) -> Result<Arc<OrchestratorRuntime>, String> {
         sessions: Mutex::new(HashMap::new()),
         in_flight: Mutex::new(InFlightDelegateTracker::default()),
         acp_briefs: AcpBriefTracker::default(),
+        commander_callback_locks: Mutex::new(HashMap::new()),
     });
     app.manage(rt.clone());
     Ok(rt)
@@ -2256,15 +2821,19 @@ pub fn build_commander_brief(
             "该目标默认每次新建子会话（如需针对某次结果追问，可显式传其 `session_id`）"
         };
         lines.push(format!(
-            "使用方式：调用 `nova_delegate(action=\"run\", worker=\"{}\", prompt=\"清晰任务与验收标准\")`（省略 `worker` 默认驱动 `{}`）；{cont_hint}；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `read`。",
+            "使用方式：调用 `nova_delegate(action=\"run\", worker=\"{}\", prompt=\"清晰任务与验收标准\")`（省略 `worker` 默认驱动 `{}`）；{cont_hint}；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `status` / `read`。",
             first.alias, first.alias
         ));
     } else {
         lines.push(
-            "使用方式：调用 `nova_delegate(action=\"run\", model=\"...\", prompt=\"清晰任务与验收标准\")` 或指定 `session_id` 驱动目标会话；同一目标默认续聊原会话（仅明确需要全新空白会话时传 `new_session=true`）；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `read`。"
+            "使用方式：调用 `nova_delegate(action=\"run\", model=\"...\", prompt=\"清晰任务与验收标准\")` 或指定 `session_id` 驱动目标会话；同一目标默认续聊原会话（仅明确需要全新空白会话时传 `new_session=true`）；检查返回的 `output` 后由你决策下一步；也支持 `get_config` / `list_sessions` / `list_models` / `status` / `read`。"
                 .to_string(),
         );
     }
+    lines.push(
+        "长耗时任务与后台回调：默认 `wait_sec=60`（MCP 上限 120s，安全低于客户端 180s 超时）；若返回 `status=\"running\"` 表示任务正在后台安全执行（不会被取消），请用返回的 `session_id` 调用 `nova_delegate(action=\"status\", session_id=\"...\", wait_sec=60)` 继续等待（切勿重跑）；耗时较长的任务推荐直接传 `background=true`，会立即返回 `session_id` 并在后台完成后自动向当前会话推送完成回调通知。"
+            .to_string(),
+    );
 
     lines.join("\n")
 }
@@ -2673,10 +3242,19 @@ pub fn lyra_delegate_tool_definition() -> Tool {
                 },
                 "wait_sec": {
                     "type": "integer",
-                    "minimum": 1,
+                    "minimum": 0,
                     "maximum": 600,
-                    "default": 180,
-                    "description": "最多等待秒数（run 默认 180，status 默认 30，上限 600）"
+                    "default": 60,
+                    "description": "最多等待秒数（run 与 status 均默认 60，上限 600；传 0 表示立即后台发起不阻塞，返回 status=running 后可用 session_id 调 action=status 继续等待）"
+                },
+                "background": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "可选（action=run）：设为 true 等价于 wait_sec=0 且 notify_on_complete=true，立即返回 session_id 与 status=running，任务完成后自动回调通知当前会话"
+                },
+                "notify_on_complete": {
+                    "type": "boolean",
+                    "description": "可选（action=run）：后台任务完成且当前会话空闲时是否自动推送完成回调消息（background=true 时默认 true，同步等待默认 false；已通过 status/read 读取终态则自动跳过）"
                 },
                 "auto_confirm": {
                     "type": "boolean",
@@ -2768,6 +3346,7 @@ pub async fn execute_lyra_delegate(
             None,
             progress_tx,
             Some(cancelled),
+            MAX_WAIT_SEC,
         )
         .await;
 
@@ -2794,6 +3373,7 @@ pub async fn handle_mcp_delegate_call(
         client_request_id,
         progress_tx,
         None,
+        MAX_MCP_WAIT_SEC,
     )
     .await
 }

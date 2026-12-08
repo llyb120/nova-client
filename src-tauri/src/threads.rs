@@ -1023,6 +1023,31 @@ impl Thread {
     }
 }
 
+fn format_stage_context_turns(turns: Vec<(String, String)>) -> String {
+    let body = turns
+        .into_iter()
+        .enumerate()
+        .map(|(index, (prompt, conclusion))| {
+            let conclusion = if conclusion.is_empty() {
+                "（本轮尚无结论）"
+            } else {
+                &conclusion
+            };
+            format!(
+                "第 {} 轮\n提示词：{}\n结论：{}",
+                index + 1,
+                prompt,
+                conclusion
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    format!(
+        "[Stage 引用上下文]\n你正在一个引用会话中工作。以下内容来自源会话的最新时间线；每次发送消息时都会重新注入，请以最新版本为准。\n\n{}",
+        if body.is_empty() { "（源会话暂无对话）" } else { &body }
+    )
+}
+
 /// 给 Stage 会话提供源会话的轻量引用：只保留每轮用户提示词和该轮最后一段助手结论。
 pub fn render_stage_context(source: &Thread) -> String {
     let mut turns: Vec<(String, String)> = Vec::new();
@@ -1046,28 +1071,34 @@ pub fn render_stage_context(source: &Thread) -> String {
     if let Some(previous) = prompt {
         turns.push((previous, conclusion.trim().to_string()));
     }
-    let body = turns
-        .into_iter()
-        .enumerate()
-        .map(|(index, (prompt, conclusion))| {
-            let conclusion = if conclusion.is_empty() {
-                "（本轮尚无结论）"
-            } else {
-                &conclusion
-            };
-            format!(
-                "第 {} 轮\n提示词：{}\n结论：{}",
-                index + 1,
-                prompt,
-                conclusion
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    format!(
-        "[Stage 引用上下文]\n你正在一个引用会话中工作。以下内容来自源会话的最新时间线；每次发送消息时都会重新注入，请以最新版本为准。\n\n{}",
-        if body.is_empty() { "（源会话暂无对话）" } else { &body }
-    )
+    format_stage_context_turns(turns)
+}
+
+/// 给 CLI 终端源会话（反重力 CLI / Devin CLI）构建与 `render_stage_context` 一致的轻量引用上下文。
+pub(crate) fn render_cli_stage_context(turns: &[crate::workspace_terminal::AgyTurn]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for turn in turns {
+        let prompt = turn.prompt.trim().to_string();
+        let conclusion = turn
+            .responses
+            .iter()
+            .rev()
+            .map(|resp| resp.text.trim())
+            .find(|text| !text.is_empty())
+            .or_else(|| {
+                turn.response
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            })
+            .unwrap_or("")
+            .to_string();
+        if prompt.is_empty() && conclusion.is_empty() {
+            continue;
+        }
+        pairs.push((prompt, conclusion));
+    }
+    format_stage_context_turns(pairs)
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -1201,6 +1232,97 @@ fn search_snippet_skips_thoughts_and_tools() {
     assert_eq!(search_thread(&thread, "nginx", 1).map(|r| (r.total, r.hits.len())), Some((2, 1)));
     assert!(snippets("secret").is_none());
     assert!(snippets("  ").is_none());
+}
+
+#[test]
+fn render_cli_stage_context_handles_empty_single_and_multi_turn_fallbacks() {
+    use crate::workspace_terminal::{AgyTurn, AgyTurnResponse};
+
+    // 1. Empty turns -> same placeholder as `render_stage_context`
+    let empty = render_cli_stage_context(&[]);
+    assert!(empty.contains("[Stage 引用上下文]"));
+    assert!(empty.contains("（源会话暂无对话）"));
+
+    // Blank trailing placeholder turn is skipped
+    let blank_only = render_cli_stage_context(&[AgyTurn {
+        index: 1,
+        prompt: "   ".into(),
+        images: Vec::new(),
+        prompt_timestamp: 10,
+        response: Some("  ".into()),
+        response_timestamp: None,
+        model: None,
+        responses: Vec::new(),
+        asks: Vec::new(),
+        background_tasks: Vec::new(),
+    }]);
+    assert!(blank_only.contains("（源会话暂无对话）"));
+
+    // 2. Single turn without response yet -> renders `（本轮尚无结论）`
+    let single = render_cli_stage_context(&[AgyTurn {
+        index: 1,
+        prompt: "  先排查端口冲突  ".into(),
+        images: Vec::new(),
+        prompt_timestamp: 100,
+        response: None,
+        response_timestamp: None,
+        model: None,
+        responses: Vec::new(),
+        asks: Vec::new(),
+        background_tasks: Vec::new(),
+    }]);
+    assert!(single.contains("第 1 轮\n提示词：先排查端口冲突\n结论：（本轮尚无结论）"));
+
+    // 3. Multi-turn: prefers latest non-empty `responses` entry, falls back to `response`
+    let multi = render_cli_stage_context(&[
+        AgyTurn {
+            index: 1,
+            prompt: "排查 MCP 超时".into(),
+            images: Vec::new(),
+            prompt_timestamp: 100,
+            response: Some("旧字段不应覆盖非空 responses".into()),
+            response_timestamp: Some(130),
+            model: Some("gemini".into()),
+            responses: vec![
+                AgyTurnResponse {
+                    step_index: 2,
+                    text: "中间过程：发现 180s 限制".into(),
+                    timestamp: Some(110),
+                    model: None,
+                },
+                AgyTurnResponse {
+                    step_index: 5,
+                    text: "最终结论：已切后台异步回调".into(),
+                    timestamp: Some(125),
+                    model: None,
+                },
+                AgyTurnResponse {
+                    step_index: 6,
+                    text: "   \n  ".into(),
+                    timestamp: Some(128),
+                    model: None,
+                },
+            ],
+            asks: Vec::new(),
+            background_tasks: Vec::new(),
+        },
+        AgyTurn {
+            index: 2,
+            prompt: "继续验证单测".into(),
+            images: Vec::new(),
+            prompt_timestamp: 200,
+            response: Some("单测全部通过".into()),
+            response_timestamp: Some(220),
+            model: None,
+            responses: Vec::new(),
+            asks: Vec::new(),
+            background_tasks: Vec::new(),
+        },
+    ]);
+    assert!(multi.contains("第 1 轮\n提示词：排查 MCP 超时\n结论：最终结论：已切后台异步回调"));
+    assert!(multi.contains("第 2 轮\n提示词：继续验证单测\n结论：单测全部通过"));
+    assert!(!multi.contains("旧字段不应覆盖非空 responses"));
+    assert!(!multi.contains("中间过程：发现 180s 限制"));
 }
 
 #[test]
