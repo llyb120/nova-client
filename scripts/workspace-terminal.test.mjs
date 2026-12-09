@@ -6,8 +6,8 @@ const name=`workspace-terminal-check-${process.pid}`;
 let server,browser,page;
 async function assertTerminalTheme(expectedTheme) {
   const expected = expectedTheme === 'ink-light'
-    ? { bg: '#eff3f9', fg: '#242d3d', cursor: '#365fe0', cssBg: 'rgb(239, 243, 249)' }
-    : { bg: '#141821', fg: '#d6dce8', cursor: '#86a8ff', cssBg: 'rgb(20, 24, 33)' };
+    ? { bg: '#eff3f9', fg: '#242d3d', cursor: '#365fe0', cssBg: 'rgba(239, 243, 249, 0.86)' }
+    : { bg: '#141821', fg: '#d6dce8', cursor: '#86a8ff', cssBg: 'rgba(20, 24, 33, 0.86)' };
   await page.waitForFunction((bg) => {
     const tab = window.termTest.tab(window.termTest.id());
     return tab?.terminal?.options?.theme?.background === bg;
@@ -28,7 +28,7 @@ async function assertTerminalTheme(expectedTheme) {
   assert.equal(colors.theme.foreground, expected.fg);
   assert.equal(colors.theme.cursor, expected.cursor);
   assert.equal(colors.surface, expected.cssBg);
-  assert.equal(colors.viewport, expected.cssBg);
+  assert.equal(colors.viewport, 'rgba(0, 0, 0, 0)');
   assert.equal(colors.filter, 'none');
 }
 async function assertStableStatusDuringOutput(id) {

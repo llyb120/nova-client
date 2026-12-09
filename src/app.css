@@ -9040,6 +9040,31 @@ button.head-badge:hover {
   font-size: 13.5px;
   line-height: 1.68;
 }
+.home-intro-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  width: 100%;
+  min-width: 0;
+}
+.home-intro-row .home-description {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.home-intro-row .sdb-wrap {
+  flex: 0 1 auto;
+  width: auto;
+  max-width: 100%;
+  margin-left: auto;
+  margin-bottom: 0;
+  padding-left: 0;
+}
+.home-intro-row .sdb-bar {
+  width: auto;
+  container-type: normal;
+}
 button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
@@ -9168,8 +9193,9 @@ button:focus-visible {
 }
 .gujian-light-backdrop {
   background:
-    linear-gradient(rgba(245, 239, 227, 0.20), rgba(245, 239, 227, 0.20)),
+    linear-gradient(rgba(245, 239, 227, 0.18), rgba(245, 239, 227, 0.18)),
     url("./assets/gujian-light-backdrop.webp") center / cover no-repeat;
+  opacity: 0.64;
 }
 .nanyuan-dark-backdrop {
   background:
@@ -9178,8 +9204,9 @@ button:focus-visible {
 }
 .nanyuan-light-backdrop {
   background:
-    linear-gradient(rgba(242, 246, 245, 0.20), rgba(242, 246, 245, 0.20)),
+    linear-gradient(rgba(242, 246, 245, 0.18), rgba(242, 246, 245, 0.18)),
     url("./assets/nanyuan-light-backdrop.webp") center / cover no-repeat;
+  opacity: 0.64;
 }
 :root[data-theme="gujian-dark"] .sky-backdrop { visibility: hidden; }
 :root[data-theme="gujian-dark"] .dawn-backdrop,
@@ -9232,6 +9259,7 @@ button:focus-visible {
   .home-intro { gap: 6px; }
   .home-eyebrow { display: none; }
   .home-description { display: none; }
+  .home-intro-row:not(:has(.sdb-wrap)) { display: none; }
   .home-title { font-size: 20px; }
   .home-center { gap: 10px; }
 }
