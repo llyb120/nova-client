@@ -3135,7 +3135,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           <Show when={tab() === "appearance"}>
             <section class="settings-group">
               <h3 class="settings-group-title">主题风格</h3>
-              <p class="settings-group-desc">五套主题即点即换，工程图纸、星穹星座、彩虹光谱与汉宣帝「故剑情深」深浅双卷自由切换，选择会自动记住。</p>
+              <p class="settings-group-desc">七套主题即点即换，工程图纸、星穹星座、彩虹光谱与汉宣帝「故剑情深」「南园遗爱」双璧自由切换，选择会自动记住。</p>
               <div class="theme-cards">
                 <For each={THEMES}>
                   {(theme) => (
@@ -3148,6 +3148,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                         "theme-card-rainbow": theme.id === "rainbow",
                         "theme-card-gujian-dark": theme.id === "gujian-dark",
                         "theme-card-gujian-light": theme.id === "gujian-light",
+                        "theme-card-nanyuan-dark": theme.id === "nanyuan-dark",
+                        "theme-card-nanyuan-light": theme.id === "nanyuan-light",
                         active: state.theme === theme.id,
                       }}
                       aria-pressed={state.theme === theme.id ? "true" : "false"}
@@ -3188,6 +3190,18 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                         <div class="theme-card-preview gujian-light" aria-hidden="true">
                           <span class="theme-preview-sheet" />
                           <span class="theme-preview-seal">素诏</span>
+                        </div>
+                      </Show>
+                      <Show when={theme.id === "nanyuan-dark"}>
+                        <div class="theme-card-preview nanyuan-dark" aria-hidden="true">
+                          <span class="theme-preview-sheet" />
+                          <span class="theme-preview-seal">南园</span>
+                        </div>
+                      </Show>
+                      <Show when={theme.id === "nanyuan-light"}>
+                        <div class="theme-card-preview nanyuan-light" aria-hidden="true">
+                          <span class="theme-preview-sheet" />
+                          <span class="theme-preview-seal">少陵</span>
                         </div>
                       </Show>
                       <div class="theme-card-meta">

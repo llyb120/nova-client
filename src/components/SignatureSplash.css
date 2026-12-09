@@ -53,6 +53,20 @@
     drop-shadow(0 0 9px rgba(154, 104, 42, 0.48));
 }
 
+:root[data-theme="nanyuan-dark"] .signature-pen {
+  background: #c7e0ea;
+  filter:
+    drop-shadow(0 0 4px rgba(143, 184, 201, 0.90))
+    drop-shadow(0 0 10px rgba(191, 115, 121, 0.45));
+}
+
+:root[data-theme="nanyuan-light"] .signature-pen {
+  background: #447488;
+  filter:
+    drop-shadow(0 0 4px rgba(68, 116, 136, 0.82))
+    drop-shadow(0 0 9px rgba(174, 93, 101, 0.42));
+}
+
 .signature-pen.done {
   opacity: 0;
 }

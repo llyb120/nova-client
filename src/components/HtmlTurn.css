@@ -317,9 +317,11 @@
 :root[data-theme="rainbow"] .html-turn .markdown th {
   background: linear-gradient(90deg, rgba(6, 182, 212, 0.07), rgba(79, 110, 242, 0.07), rgba(124, 92, 250, 0.06));
 }
-/* ===== Gujian Themes: Han Lacquer / Silk Edict Edge Accents ===== */
+/* ===== Gujian & Nanyuan Themes: Han Lacquer / Shaoling Silk Edge Accents ===== */
 :root[data-theme="gujian-dark"] .ht-turn-process,
-:root[data-theme="gujian-light"] .ht-turn-process {
+:root[data-theme="gujian-light"] .ht-turn-process,
+:root[data-theme="nanyuan-dark"] .ht-turn-process,
+:root[data-theme="nanyuan-light"] .ht-turn-process {
   position: relative;
   box-shadow: none;
 }
@@ -336,15 +338,32 @@
   opacity: 0.78;
   pointer-events: none;
 }
+:root[data-theme="nanyuan-dark"] .ht-turn-process::before,
+:root[data-theme="nanyuan-light"] .ht-turn-process::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--accent) 0%, var(--cyan) 56%, var(--seal) 100%);
+  opacity: 0.78;
+  pointer-events: none;
+}
 :root[data-theme="gujian-dark"] .ht-thought-body,
-:root[data-theme="gujian-light"] .ht-thought-body {
+:root[data-theme="gujian-light"] .ht-thought-body,
+:root[data-theme="nanyuan-dark"] .ht-thought-body,
+:root[data-theme="nanyuan-light"] .ht-thought-body {
   position: relative;
   border-radius: 0 8px 8px 0;
   background: color-mix(in srgb, var(--card-surface) 84%, transparent);
   box-shadow: inset 0 0 0 1px var(--card-border, var(--border));
 }
 :root[data-theme="gujian-dark"] .ht-thought-body::before,
-:root[data-theme="gujian-light"] .ht-thought-body::before {
+:root[data-theme="gujian-light"] .ht-thought-body::before,
+:root[data-theme="nanyuan-dark"] .ht-thought-body::before,
+:root[data-theme="nanyuan-light"] .ht-thought-body::before {
   content: "";
   position: absolute;
   left: 0;
@@ -357,7 +376,9 @@
   pointer-events: none;
 }
 :root[data-theme="gujian-dark"] .html-turn .markdown blockquote,
-:root[data-theme="gujian-light"] .html-turn .markdown blockquote {
+:root[data-theme="gujian-light"] .html-turn .markdown blockquote,
+:root[data-theme="nanyuan-dark"] .html-turn .markdown blockquote,
+:root[data-theme="nanyuan-light"] .html-turn .markdown blockquote {
   border-left-color: var(--seal);
   background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 7%, transparent) 0%, var(--card-surface) 100%);
 }
@@ -368,8 +389,17 @@
   background-repeat: no-repeat;
   background-position: 0 0;
 }
+:root[data-theme="nanyuan-dark"] .html-turn .markdown pre,
+:root[data-theme="nanyuan-light"] .html-turn .markdown pre {
+  background-image: var(--moon-line);
+  background-size: 100% 1px;
+  background-repeat: no-repeat;
+  background-position: 0 0;
+}
 :root[data-theme="gujian-dark"] .html-turn .markdown th,
-:root[data-theme="gujian-light"] .html-turn .markdown th {
+:root[data-theme="gujian-light"] .html-turn .markdown th,
+:root[data-theme="nanyuan-dark"] .html-turn .markdown th,
+:root[data-theme="nanyuan-light"] .html-turn .markdown th {
   background: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
 }
 /* ponytail: large Markdown still parses to DOM once; skip offscreen block layout/paint.

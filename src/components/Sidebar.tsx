@@ -25,7 +25,7 @@ import {
 import { isSidebarCollapsed as collapsed, setSidebarCollapsed as setCollapsed, sidebarLayout, setSidebarLayout } from "../sidebarLayout";
 import { SessionSearchModal } from "./SessionSearchModal";
 import { isScratch, scratchParent } from "../utils";
-import { getThemeMeta, isGujianTheme, nextTheme } from "../themes";
+import { getThemeMeta, isGujianTheme, isNanyuanTheme, nextTheme } from "../themes";
 import {
   IconBell,
   IconBlueprint,
@@ -43,6 +43,7 @@ import {
   IconAntigravity,
   IconLyra,
   IconMerge,
+  IconNanyuanMoon,
   IconNovaMark,
   IconOldSword,
   IconPlus,
@@ -973,21 +974,28 @@ export function Sidebar(props: {
             onClick={() => setTheme(upcomingThemeId())}
           >
             <Show
-              when={isGujianTheme(state.theme)}
+              when={isNanyuanTheme(state.theme)}
               fallback={
                 <Show
-                  when={state.theme === "rainbow"}
+                  when={isGujianTheme(state.theme)}
                   fallback={
-                    <Show when={state.theme === "ink-light"} fallback={<IconStarlight size={15} />}>
-                      <IconBlueprint size={15} />
+                    <Show
+                      when={state.theme === "rainbow"}
+                      fallback={
+                        <Show when={state.theme === "ink-light"} fallback={<IconStarlight size={15} />}>
+                          <IconBlueprint size={15} />
+                        </Show>
+                      }
+                    >
+                      <IconPrism size={15} />
                     </Show>
                   }
                 >
-                  <IconPrism size={15} />
+                  <IconOldSword size={15} />
                 </Show>
               }
             >
-              <IconOldSword size={15} />
+              <IconNanyuanMoon size={15} />
             </Show>
           </button>
         </div>

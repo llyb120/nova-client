@@ -66,6 +66,8 @@ export function SkyBackdrop() {
       <div class="rainbow-backdrop" aria-hidden="true" />
       <div class="gujian-dark-backdrop" aria-hidden="true" />
       <div class="gujian-light-backdrop" aria-hidden="true" />
+      <div class="nanyuan-dark-backdrop" aria-hidden="true" />
+      <div class="nanyuan-light-backdrop" aria-hidden="true" />
     </>
   );
 }

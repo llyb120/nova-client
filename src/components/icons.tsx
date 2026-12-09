@@ -203,6 +203,14 @@ export const IconOldSword = (p: P) =>
     </>,
     p,
   );
+export const IconNanyuanMoon = (p: P) =>
+  svg(
+    <>
+      <path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10Z" />
+      <path d="M16.5 6.5c1.6-1.2 3.2-1.2 3.5.4-.1 1.6-1.7 2.4-3.5 1.8-.3-.8-.3-1.5 0-2.2Z" />
+    </>,
+    p,
+  );
 
 export function toolIcon(kind: string, size = 14) {
   switch (kind) {

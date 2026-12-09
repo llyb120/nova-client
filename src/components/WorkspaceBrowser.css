@@ -53,10 +53,12 @@
 }
 
 :root[data-theme="rainbow"] .browser-stage,
-:root[data-theme="gujian-light"] .browser-stage {
+:root[data-theme="gujian-light"] .browser-stage,
+:root[data-theme="nanyuan-light"] .browser-stage {
   background: var(--bg-input, var(--bg-panel));
 }
-:root[data-theme="gujian-dark"] .browser-stage {
+:root[data-theme="gujian-dark"] .browser-stage,
+:root[data-theme="nanyuan-dark"] .browser-stage {
   background: var(--bg, #13140f);
 }
 

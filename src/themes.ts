@@ -1,5 +1,12 @@
 /** 界面皮肤标识。新增皮肤在此统一注册，供 store / UI / 终端 / 看板复用。 */
-export type ThemePref = "ink-dark" | "ink-light" | "rainbow" | "gujian-dark" | "gujian-light";
+export type ThemePref =
+  | "ink-dark"
+  | "ink-light"
+  | "rainbow"
+  | "gujian-dark"
+  | "gujian-light"
+  | "nanyuan-dark"
+  | "nanyuan-light";
 
 export interface ThemeMeta {
   id: ThemePref;
@@ -51,6 +58,22 @@ export const THEMES: readonly ThemeMeta[] = [
     eyebrow: "GUJIAN · 缣帛素诏",
     shortLabel: "故剑素诏",
   },
+  {
+    id: "nanyuan-dark",
+    mode: "dark",
+    title: "南园 · 霜月青松",
+    subtitle: "杜南明月 · 遗爱长存",
+    eyebrow: "NANYUAN · 南园遗爱",
+    shortLabel: "南园霜月",
+  },
+  {
+    id: "nanyuan-light",
+    mode: "light",
+    title: "南园 · 烟雨少陵",
+    subtitle: "素纨梨花 · 青松远岚",
+    eyebrow: "NANYUAN · 烟雨少陵",
+    shortLabel: "南园烟雨",
+  },
 ] as const;
 
 const DEFAULT_THEME_META = THEMES[1]; // ink-dark
@@ -69,6 +92,10 @@ export function isLightTheme(theme: string | undefined | null): boolean {
 
 export function isGujianTheme(theme: string | undefined | null): boolean {
   return theme === "gujian-dark" || theme === "gujian-light";
+}
+
+export function isNanyuanTheme(theme: string | undefined | null): boolean {
+  return theme === "nanyuan-dark" || theme === "nanyuan-light";
 }
 
 export function nextTheme(current: ThemePref): ThemePref {

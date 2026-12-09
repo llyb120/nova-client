@@ -168,3 +168,38 @@
 :root[data-theme="gujian-light"] .knowledge-detail.idle { color: var(--text); }
 :root[data-theme="gujian-light"] .knowledge-detail.idle p { color: var(--text-muted); }
 :root[data-theme="gujian-light"] .knowledge-legend { color: var(--text-dim); }
+
+:root[data-theme="nanyuan-light"] .knowledge-body {
+  background: var(--bg);
+}
+:root[data-theme="nanyuan-light"] .knowledge-canvas {
+  background-image: radial-gradient(rgba(68, 116, 136, 0.14) 1.1px, transparent 1.1px);
+  background-size: 24px 24px;
+}
+:root[data-theme="nanyuan-light"] .knowledge-edges > path { stroke: rgba(44, 74, 84, 0.42); opacity: 0.78; }
+:root[data-theme="nanyuan-light"] .knowledge-edges > path.selected,
+:root[data-theme="nanyuan-light"] .knowledge-edges > path:focus-visible { stroke: var(--accent); }
+:root[data-theme="nanyuan-light"] .knowledge-edges marker path { fill: rgba(44, 74, 84, 0.68); }
+:root[data-theme="nanyuan-light"] .knowledge-node {
+  --node-a: #bdd8e2;
+  --node-b: #689cb0;
+  border-color: #fcffff;
+  color: #1c272b;
+  box-shadow: 0 7px 18px rgba(34, 58, 66, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.74);
+}
+:root[data-theme="nanyuan-light"] .knowledge-node.root { --node-a: #dfb4b8; --node-b: #b36b73; color: #fff8f9; }
+:root[data-theme="nanyuan-light"] .knowledge-node[data-color="1"] { --node-a: #a8d8d0; --node-b: #4b968c; }
+:root[data-theme="nanyuan-light"] .knowledge-node[data-color="2"] { --node-a: #b8d3e4; --node-b: #5384a3; }
+:root[data-theme="nanyuan-light"] .knowledge-node[data-color="3"] { --node-a: #d2c4de; --node-b: #856aa3; }
+:root[data-theme="nanyuan-light"] .knowledge-node[data-color="4"] { --node-a: #dfcfb2; --node-b: #a8874b; }
+:root[data-theme="nanyuan-light"] .knowledge-node.untried {
+  --node-a: #e3eceb;
+  --node-b: #d2e0df;
+  color: #41535a;
+  border-color: rgba(68, 116, 136, 0.34);
+}
+:root[data-theme="nanyuan-light"] .knowledge-node.untried small { color: #667980; }
+:root[data-theme="nanyuan-light"] .knowledge-help { color: var(--text-muted); }
+:root[data-theme="nanyuan-light"] .knowledge-detail.idle { color: var(--text); }
+:root[data-theme="nanyuan-light"] .knowledge-detail.idle p { color: var(--text-muted); }
+:root[data-theme="nanyuan-light"] .knowledge-legend { color: var(--text-dim); }

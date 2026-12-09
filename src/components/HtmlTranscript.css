@@ -46,6 +46,10 @@
 :root[data-theme="rainbow"] .html-transcript ::highlight(transcript-search) { background: color-mix(in srgb, var(--cyan) 28%, color-mix(in srgb, var(--accent) 18%, transparent)); }
 :root[data-theme="rainbow"] .html-transcript .transcript-search-hit { outline-color: color-mix(in srgb, var(--accent) 50%, var(--cyan)); border-radius: 6px; }
 :root[data-theme="gujian-dark"] .html-transcript ::highlight(transcript-search),
-:root[data-theme="gujian-light"] .html-transcript ::highlight(transcript-search) { background: color-mix(in srgb, var(--accent) 34%, transparent); }
+:root[data-theme="gujian-light"] .html-transcript ::highlight(transcript-search),
+:root[data-theme="nanyuan-dark"] .html-transcript ::highlight(transcript-search),
+:root[data-theme="nanyuan-light"] .html-transcript ::highlight(transcript-search) { background: color-mix(in srgb, var(--accent) 34%, transparent); }
 :root[data-theme="gujian-dark"] .html-transcript .transcript-search-hit,
-:root[data-theme="gujian-light"] .html-transcript .transcript-search-hit { outline-color: color-mix(in srgb, var(--accent) 62%, var(--seal)); border-radius: 6px; }
+:root[data-theme="gujian-light"] .html-transcript .transcript-search-hit,
+:root[data-theme="nanyuan-dark"] .html-transcript .transcript-search-hit,
+:root[data-theme="nanyuan-light"] .html-transcript .transcript-search-hit { outline-color: color-mix(in srgb, var(--accent) 62%, var(--seal)); border-radius: 6px; }
