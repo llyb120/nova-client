@@ -70,7 +70,7 @@ export const THEMES: readonly ThemeMeta[] = [
     id: "nanyuan-light",
     mode: "light",
     title: "南园 · 烟雨少陵",
-    subtitle: "素纨梨花 · 青松远岚",
+    subtitle: "素绢海棠 · 玉璧远岚",
     eyebrow: "NANYUAN · 烟雨少陵",
     shortLabel: "南园烟雨",
   },

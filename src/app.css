@@ -430,74 +430,74 @@
   --shadow-lg: 0 24px 68px -10px rgba(0, 0, 0, 0.60), 0 8px 20px rgba(0, 0, 0, 0.34);
 }
 
-/* ===== 南园遗爱 · 烟雨少陵（Shaoling Misty Silk Light） =====
-   天青素纨冷宣底（对齐浅色双翼画卷中心 #f2f6f5）+ 杜陵秋水青 + 松翠古玉青 + 淡绯旧印。 */
+/* ===== 南园遗爱 · 烟雨少陵（Shaoling Pearl-Ivory & Begonia Rose Light） =====
+   净透玉白宣纸底（对齐新版宋画中庭 #f7f8f3）+ 洁白卡片 + 茜素海棠绯主色 + 素青玉璧辅色。 */
 :root[data-theme="nanyuan-light"] {
   color-scheme: light;
-  --bg: #f2f6f5;
-  --bg-sidebar: #e8efef;
-  --bg-panel: #f9fcfc;
-  --bg-hover: rgba(68, 116, 136, 0.062);
-  --bg-active: rgba(68, 116, 136, 0.115);
-  --bg-float: #fcffff;
-  --border: rgba(34, 58, 66, 0.095);
-  --border-light: rgba(34, 58, 66, 0.15);
-  --border-strong: rgba(34, 58, 66, 0.27);
-  --bg-input: #ebf1f0;
-  --bg-code: rgba(248, 251, 251, 0.95);
-  --bg-code-inline: rgba(68, 116, 136, 0.09);
-  --card-border: rgba(44, 74, 84, 0.115);
-  --card-surface: rgba(250, 253, 253, 0.86);
-  --card-surface-hover: rgba(254, 255, 255, 0.98);
-  --text: #1c272b;
-  --text-dim: #41535a;
-  --text-muted: #667980;
-  --text-faint: #87999f;
-  --canvas-text: #1c272b;
-  --canvas-text-dim: #41535a;
-  --canvas-text-muted: #667980;
-  --canvas-text-faint: #87999f;
-  --canvas-glow-accent: rgba(68, 116, 136, 0.05);
-  --canvas-glow-cyan: rgba(52, 127, 117, 0.036);
-  --canvas-glow-corner: rgba(174, 93, 101, 0.03);
-  --accent: #447488;
-  --accent-dim: rgba(68, 116, 136, 0.11);
-  --on-accent: #f8fcfd;
-  --accent-2: #b2646b;
-  --cyan: #347f75;
-  --inset-hi: inset 0 1px 0 rgba(255, 255, 255, 0.94);
-  --seal: #ae5d65;
+  --bg: #f7f8f3;
+  --bg-sidebar: #f2f2ed;
+  --bg-panel: #ffffff;
+  --bg-hover: rgba(166, 75, 91, 0.058);
+  --bg-active: rgba(166, 75, 91, 0.105);
+  --bg-float: #ffffff;
+  --border: rgba(46, 48, 56, 0.085);
+  --border-light: rgba(46, 48, 56, 0.135);
+  --border-strong: rgba(46, 48, 56, 0.24);
+  --bg-input: #f2f1ec;
+  --bg-code: rgba(252, 252, 249, 0.95);
+  --bg-code-inline: rgba(166, 75, 91, 0.085);
+  --card-border: rgba(68, 56, 62, 0.10);
+  --card-surface: rgba(255, 255, 255, 0.86);
+  --card-surface-hover: rgba(255, 255, 255, 0.98);
+  --text: #20232a;
+  --text-dim: #4a4f5b;
+  --text-muted: #707784;
+  --text-faint: #9198a3;
+  --canvas-text: #20232a;
+  --canvas-text-dim: #4a4f5b;
+  --canvas-text-muted: #707784;
+  --canvas-text-faint: #9198a3;
+  --canvas-glow-accent: rgba(166, 75, 91, 0.045);
+  --canvas-glow-cyan: rgba(58, 124, 115, 0.036);
+  --canvas-glow-corner: rgba(179, 77, 93, 0.03);
+  --accent: #a64b5b;
+  --accent-dim: rgba(166, 75, 91, 0.105);
+  --on-accent: #fff9fa;
+  --accent-2: #3c7c74;
+  --cyan: #3a7c73;
+  --inset-hi: inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --seal: #b34d5d;
   --on-seal: #fff8f9;
-  --blue: #3b6f94;
-  --red: #bf4d55;
-  --yellow: #9b7730;
-  --violet: #775d94;
-  --green: #267f5e;
-  --tea: #9e6b68;
-  --amber: #9b7730;
+  --blue: #467294;
+  --red: #c24653;
+  --yellow: #a37b35;
+  --violet: #7f5d96;
+  --green: #2c8262;
+  --tea: #a8646d;
+  --amber: #a37b35;
   --purple: var(--violet);
   --ok: var(--green);
-  --scroll: rgba(34, 58, 66, 0.17);
-  --scroll-hover: rgba(68, 116, 136, 0.32);
-  --shadow: rgba(26, 48, 56, 0.095);
-  --backdrop: rgba(18, 34, 40, 0.26);
-  --wash-1: rgba(68, 116, 136, 0.045);
-  --wash-2: rgba(52, 127, 117, 0.035);
-  --grid-dot: rgba(34, 58, 66, 0.026);
-  --titlebar-bg: rgba(242, 246, 245, 0.87);
-  --sidebar-veil: rgba(235, 242, 241, 0.66);
-  --panel-veil: rgba(249, 252, 252, 0.91);
-  --composer-veil: rgba(252, 254, 254, 0.93);
-  --bubble-bg: linear-gradient(135deg, rgba(224, 238, 242, 0.93) 0%, rgba(238, 245, 245, 0.92) 60%, rgba(248, 238, 240, 0.90) 100%);
-  --bubble-border: rgba(68, 116, 136, 0.24);
-  --bubble-shadow: 0 3px 12px -3px rgba(30, 56, 66, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.96);
-  --moon-line: linear-gradient(90deg, transparent 4%, rgba(52, 127, 117, 0.42) 24%, rgba(68, 116, 136, 0.78) 52%, rgba(178, 100, 107, 0.54) 78%, transparent 96%);
+  --scroll: rgba(46, 48, 56, 0.16);
+  --scroll-hover: rgba(166, 75, 91, 0.30);
+  --shadow: rgba(34, 38, 46, 0.09);
+  --backdrop: rgba(24, 24, 30, 0.24);
+  --wash-1: rgba(166, 75, 91, 0.04);
+  --wash-2: rgba(58, 124, 115, 0.032);
+  --grid-dot: rgba(46, 48, 56, 0.024);
+  --titlebar-bg: rgba(247, 248, 243, 0.86);
+  --sidebar-veil: rgba(243, 243, 238, 0.62);
+  --panel-veil: rgba(255, 255, 255, 0.88);
+  --composer-veil: rgba(255, 255, 255, 0.92);
+  --bubble-bg: linear-gradient(135deg, rgba(252, 240, 243, 0.94) 0%, rgba(250, 250, 247, 0.94) 58%, rgba(237, 246, 243, 0.90) 100%);
+  --bubble-border: rgba(166, 75, 91, 0.22);
+  --bubble-shadow: 0 3px 12px -3px rgba(78, 42, 50, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  --moon-line: linear-gradient(90deg, transparent 4%, rgba(58, 124, 115, 0.42) 24%, rgba(166, 75, 91, 0.72) 52%, rgba(70, 114, 148, 0.46) 78%, transparent 96%);
   --r-sm: 8px;
   --r-md: 12px;
   --r-lg: 16px;
-  --shadow-sm: 0 1px 2px rgba(26, 48, 56, 0.05), 0 2px 6px rgba(26, 48, 56, 0.032);
-  --shadow-md: 0 10px 26px -8px rgba(26, 48, 56, 0.10), 0 3px 8px -2px rgba(26, 48, 56, 0.048);
-  --shadow-lg: 0 22px 60px -12px rgba(26, 48, 56, 0.16), 0 6px 18px -4px rgba(26, 48, 56, 0.065);
+  --shadow-sm: 0 1px 2px rgba(34, 38, 46, 0.045), 0 2px 6px rgba(34, 38, 46, 0.03);
+  --shadow-md: 0 10px 26px -8px rgba(34, 38, 46, 0.09), 0 3px 8px -2px rgba(34, 38, 46, 0.045);
+  --shadow-lg: 0 22px 60px -12px rgba(34, 38, 46, 0.15), 0 6px 18px -4px rgba(34, 38, 46, 0.06);
 }
 
 * {
@@ -1255,21 +1255,21 @@ button {
     0 5px 16px -2px rgba(0, 0, 0, 0.44),
     inset 0 1px 0 rgba(232, 246, 250, 0.16);
 }
-/* 南园遗爱 · 烟雨少陵：素纨秋水青细边。 */
+/* 南园遗爱 · 烟雨少陵：玉白素绢海棠绯细边。 */
 :root[data-theme="nanyuan-light"] .new-thread-btn {
-  background: linear-gradient(180deg, #fcffff 0%, #eaf2f1 100%);
-  border-color: rgba(68, 116, 136, 0.25);
-  color: #2f5b6d;
+  background: linear-gradient(180deg, #ffffff 0%, #faf3f4 100%);
+  border-color: rgba(166, 75, 91, 0.24);
+  color: #8f3e4d;
   box-shadow:
-    0 2px 8px -2px rgba(26, 48, 56, 0.10),
+    0 2px 8px -2px rgba(78, 42, 50, 0.09),
     inset 0 1px 0 #ffffff;
 }
 :root[data-theme="nanyuan-light"] .new-thread-btn:hover {
-  background: linear-gradient(180deg, #ffffff 0%, #e1ecea 100%);
-  border-color: rgba(68, 116, 136, 0.42);
-  color: #234959;
+  background: linear-gradient(180deg, #ffffff 0%, #f6eaec 100%);
+  border-color: rgba(166, 75, 91, 0.42);
+  color: #7c3240;
   box-shadow:
-    0 4px 12px -2px rgba(26, 48, 56, 0.14),
+    0 4px 12px -2px rgba(78, 42, 50, 0.14),
     inset 0 1px 0 #ffffff;
 }
 
@@ -4214,10 +4214,10 @@ button {
     0 0 10px rgba(191, 115, 121, 0.30);
 }
 :root[data-theme="nanyuan-light"] .composer-note {
-  color: #447488;
+  color: #a64b5b;
   text-shadow:
-    0 0 5px rgba(68, 116, 136, 0.38),
-    0 0 9px rgba(174, 93, 101, 0.22);
+    0 0 5px rgba(166, 75, 91, 0.36),
+    0 0 9px rgba(58, 124, 115, 0.22);
 }
 @keyframes composer-note-flow {
   0% {
@@ -4708,11 +4708,11 @@ button {
     inset 0 1px 0 rgba(236, 248, 252, 0.34);
 }
 :where(:root[data-theme="nanyuan-light"]) .composer-btn.send {
-  background: linear-gradient(135deg, #4b7d91 0%, #376c75 100%);
+  background: linear-gradient(135deg, #b55666 0%, #943f4f 100%);
   color: var(--on-accent);
   box-shadow:
-    0 3px 10px rgba(68, 116, 136, 0.26),
-    inset 0 1px 0 rgba(240, 250, 252, 0.30);
+    0 3px 10px rgba(166, 75, 91, 0.28),
+    inset 0 1px 0 rgba(255, 240, 243, 0.32);
 }
 .composer-btn.send:hover:not(:disabled) {
   transform: translateY(-0.5px);
@@ -4894,7 +4894,7 @@ button {
 :root[data-theme="nanyuan-light"] .home-title {
   font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", Georgia, serif;
   letter-spacing: 0.02em;
-  background: linear-gradient(105deg, #1b262a 0%, #376173 60%, #4e8094 100%);
+  background: linear-gradient(105deg, #212229 0%, #6d3a46 58%, #a64b5b 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -5054,14 +5054,14 @@ button {
   color: var(--text);
 }
 :root[data-theme="nanyuan-light"] .composer-bar .pill {
-  background: rgba(235, 242, 241, 0.88);
-  border-color: rgba(68, 116, 136, 0.15);
+  background: rgba(242, 241, 236, 0.88);
+  border-color: rgba(166, 75, 91, 0.14);
   color: var(--text-dim);
 }
 :root[data-theme="nanyuan-light"] .composer-bar .pill:hover,
 :root[data-theme="nanyuan-light"] .composer-bar .pill[aria-expanded="true"] {
-  background: rgba(224, 235, 234, 0.94);
-  border-color: rgba(68, 116, 136, 0.30);
+  background: rgba(248, 239, 241, 0.94);
+  border-color: rgba(166, 75, 91, 0.30);
   color: var(--text);
 }
 :where(:root[data-theme="rainbow"]) .composer-bar .pill {
@@ -6228,11 +6228,11 @@ button {
     inset 0 1px 0 rgba(236, 248, 252, 0.32);
 }
 :where(:root[data-theme="nanyuan-light"]) .btn.primary {
-  background: linear-gradient(135deg, #4b7d91 0%, #376c75 100%);
+  background: linear-gradient(135deg, #b55666 0%, #943f4f 100%);
   color: var(--on-accent);
   box-shadow:
-    0 2px 10px rgba(68, 116, 136, 0.24),
-    inset 0 1px 0 rgba(240, 250, 252, 0.28);
+    0 2px 10px rgba(166, 75, 91, 0.26),
+    inset 0 1px 0 rgba(255, 240, 243, 0.30);
 }
 .btn.primary:hover:not(:disabled) {
   filter: brightness(1.07);
@@ -7737,8 +7737,8 @@ body,
   border-color: rgba(143, 184, 201, 0.30);
 }
 .theme-card-preview.nanyuan-light {
-  background: url("./assets/nanyuan-light-backdrop.webp") center / cover no-repeat, #f2f6f5;
-  border-color: rgba(68, 116, 136, 0.26);
+  background: url("./assets/nanyuan-light-backdrop.webp") center / cover no-repeat, #f7f8f3;
+  border-color: rgba(166, 75, 91, 0.24);
 }
 .theme-card-preview.nanyuan-dark .theme-preview-sheet,
 .theme-card-preview.nanyuan-light .theme-preview-sheet {
@@ -7755,12 +7755,11 @@ body,
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(226, 242, 248, 0.12);
 }
 .theme-card-preview.nanyuan-light .theme-preview-sheet {
-  background: rgba(252, 254, 254, 0.88);
-  border: 1px solid rgba(68, 116, 136, 0.24);
-  box-shadow: 0 3px 10px rgba(26, 48, 56, 0.08), inset 0 1px 0 #ffffff;
+  background: rgba(255, 255, 255, 0.90);
+  border: 1px solid rgba(166, 75, 91, 0.22);
+  box-shadow: 0 3px 10px rgba(34, 38, 46, 0.08), inset 0 1px 0 #ffffff;
 }
-.theme-card-preview.nanyuan-dark .theme-preview-sheet::before,
-.theme-card-preview.nanyuan-light .theme-preview-sheet::before {
+.theme-card-preview.nanyuan-dark .theme-preview-sheet::before {
   content: "";
   position: absolute;
   left: 8px;
@@ -7769,6 +7768,16 @@ body,
   height: 2.5px;
   border-radius: 999px;
   background: linear-gradient(90deg, #8fb8c9, #c77d82);
+}
+.theme-card-preview.nanyuan-light .theme-preview-sheet::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 18px;
+  top: 9px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #a64b5b, #3a7c73);
 }
 .theme-card-preview.nanyuan-dark .theme-preview-sheet::after,
 .theme-card-preview.nanyuan-light .theme-preview-sheet::after {
@@ -7783,13 +7792,16 @@ body,
   box-shadow: 0 7px 0 rgba(237, 242, 244, 0.18), 0 14px 0 rgba(120, 180, 168, 0.30);
 }
 .theme-card-preview.nanyuan-light .theme-preview-sheet::after {
-  background: rgba(44, 74, 84, 0.22);
-  box-shadow: 0 7px 0 rgba(44, 74, 84, 0.14), 0 14px 0 rgba(52, 127, 117, 0.24);
+  background: rgba(46, 48, 56, 0.20);
+  box-shadow: 0 7px 0 rgba(46, 48, 56, 0.13), 0 14px 0 rgba(58, 124, 115, 0.24);
 }
-.theme-card-preview.nanyuan-dark .theme-preview-seal,
-.theme-card-preview.nanyuan-light .theme-preview-seal {
+.theme-card-preview.nanyuan-dark .theme-preview-seal {
   background: rgba(191, 115, 121, 0.92);
   border-color: rgba(255, 240, 242, 0.38);
+}
+.theme-card-preview.nanyuan-light .theme-preview-seal {
+  background: rgba(179, 77, 93, 0.92);
+  border-color: rgba(255, 240, 243, 0.42);
 }
 .theme-card-meta {
   display: flex;
@@ -9204,9 +9216,9 @@ button:focus-visible {
 }
 .nanyuan-light-backdrop {
   background:
-    linear-gradient(rgba(242, 246, 245, 0.18), rgba(242, 246, 245, 0.18)),
+    linear-gradient(rgba(247, 248, 243, 0.16), rgba(247, 248, 243, 0.16)),
     url("./assets/nanyuan-light-backdrop.webp") center / cover no-repeat;
-  opacity: 0.64;
+  opacity: 0.66;
 }
 :root[data-theme="gujian-dark"] .sky-backdrop { visibility: hidden; }
 :root[data-theme="gujian-dark"] .dawn-backdrop,

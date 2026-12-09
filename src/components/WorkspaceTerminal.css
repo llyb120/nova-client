@@ -33,7 +33,7 @@
   color-scheme:dark;
 }
 :root[data-theme="nanyuan-light"] .workspace-terminal-surface {
-  --term-bg:#ecf2f1; --term-surface-bg:rgba(236, 242, 241, 0.86); --term-fg:#1f2b30; --term-ime-bg:#dfe9e8;
+  --term-bg:#f6f7f2; --term-surface-bg:rgba(246, 247, 242, 0.86); --term-fg:#22262e; --term-ime-bg:#ecece6;
   color-scheme:light;
 }
 .workspace-terminal-instance { position:relative; height:100%; width:100%; overflow:clip; }

@@ -61,10 +61,10 @@
 }
 
 :root[data-theme="nanyuan-light"] .signature-pen {
-  background: #447488;
+  background: #a64b5b;
   filter:
-    drop-shadow(0 0 4px rgba(68, 116, 136, 0.82))
-    drop-shadow(0 0 9px rgba(174, 93, 101, 0.42));
+    drop-shadow(0 0 4px rgba(166, 75, 91, 0.82))
+    drop-shadow(0 0 9px rgba(58, 124, 115, 0.40));
 }
 
 .signature-pen.done {

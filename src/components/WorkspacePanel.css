@@ -176,7 +176,7 @@
 :root[data-theme="gujian-dark"] .workspace-code { --code-keyword: #e08375; --code-string: #8bc4a2; --code-number: #e4be73; --code-type: #7ebdb0; --code-function: #e9cc92; }
 :root[data-theme="gujian-light"] .workspace-code { --code-keyword: #a8372c; --code-string: #257350; --code-number: #9c6518; --code-type: #246e68; --code-function: #7e531d; }
 :root[data-theme="nanyuan-dark"] .workspace-code { --code-keyword: #d48d94; --code-string: #87c2a7; --code-number: #dec38e; --code-type: #7dbbb0; --code-function: #9bc4d8; }
-:root[data-theme="nanyuan-light"] .workspace-code { --code-keyword: #a14b54; --code-string: #257558; --code-number: #936f28; --code-type: #2a746c; --code-function: #33637a; }
+:root[data-theme="nanyuan-light"] .workspace-code { --code-keyword: #a64657; --code-string: #287a5c; --code-number: #9c722c; --code-type: #2f756d; --code-function: #3e698a; }
 :root[data-theme="gujian-dark"] .workspace-tab.active,
 :root[data-theme="gujian-light"] .workspace-tab.active,
 :root[data-theme="nanyuan-dark"] .workspace-tab.active,
