@@ -258,6 +258,40 @@ async function assertImeAndInputGuards(id) {
   assert.ok(textWrite, 'full prompt including first character must be written');
   assert.ok(textWrite.at - escWrites[0].at >= 120, `expected >=120ms ESC guard delay, got ${textWrite.at - escWrites[0].at}ms`);
   assert.deepEqual(escWrites.at(-1).data, [13]);
+
+  // 5. Devin CLI cancel sends double Esc (separated by >=70ms) and mid-turn steer uses Enter (0x0d), never Alt+M (0x1b 0x6d).
+  const beforeDevin = await page.evaluate(() => window.termTest.writes.length);
+  const devinResult = await page.evaluate(async (tid) => {
+    const tab = window.termTest.tab(tid);
+    const prevKind = tab.cliKind;
+    tab.cliKind = 'devin';
+    try {
+      const cancelled = window.termTest.sendCancel();
+      const sent = await window.termTest.sendInput('只看最近一个commit', { submit: 'steer' });
+      return { cancelled, sent };
+    } finally {
+      tab.cliKind = prevKind;
+    }
+  }, id);
+  assert.deepEqual(devinResult, { cancelled: true, sent: true });
+  const devinWrites = await page.evaluate(({ since, tid }) =>
+    window.termTest.writes.slice(since).filter(w => w.id === tid),
+    { since: beforeDevin, tid: id },
+  );
+  const escIndices = devinWrites
+    .map((w, idx) => ({ w, idx }))
+    .filter(({ w }) => w.data.length === 1 && w.data[0] === 27);
+  assert.ok(escIndices.length >= 2, `Devin cancel must emit double Esc, got ${escIndices.length}`);
+  assert.ok(
+    escIndices[1].w.at - escIndices[0].w.at >= 70,
+    `Devin double Esc must be spaced >=70ms, got ${escIndices[1].w.at - escIndices[0].w.at}ms`,
+  );
+  assert.equal(
+    devinWrites.some(w => w.data.length === 2 && w.data[0] === 0x1b && w.data[1] === 0x6d),
+    false,
+    'Devin steer must never send Alt+M (which opens the model picker)',
+  );
+  assert.deepEqual(devinWrites.at(-1).data, [13], 'Devin steer must submit with Enter (0x0d)');
 }
 async function assertAgyWorldlineLayout() {
   await page.evaluate(()=>{
@@ -494,6 +528,18 @@ render(()=><Fixture/>,document.getElementById('root')!);
   const beforeQuery=await page.evaluate(()=>window.termTest.writes.length);
   await page.evaluate(id=>window.termTest.send(id,{type:'data',data:[27,91,54,110]}),first);
   await page.waitForFunction(before=>/\x1b\[\d+;\d+R/.test(String.fromCharCode(...window.termTest.writes.slice(before).flatMap(w=>w.data))),beforeQuery);
+
+  // xterm must answer OSC 10/11 color queries so TUIs like Devin CLI can detect Nova's light/dark theme.
+  const beforeOsc=await page.evaluate(()=>window.termTest.writes.length);
+  await page.evaluate(id=>{
+    const q=new TextEncoder().encode('\x1b]10;?\x07\x1b]11;?\x1b\\');
+    window.termTest.send(id,{type:'data',data:Array.from(q)});
+  },first);
+  await page.waitForFunction(before=>{
+    const text=String.fromCharCode(...window.termTest.writes.slice(before).flatMap(w=>w.data));
+    return /\x1b\]10;rgb:[0-9a-f]{4}\/[0-9a-f]{4}\/[0-9a-f]{4}\x1b\\/.test(text)
+      && /\x1b\]11;rgb:[0-9a-f]{4}\/[0-9a-f]{4}\/[0-9a-f]{4}\x1b\\/.test(text);
+  },beforeOsc);
 
   await page.locator('.xterm-helper-textarea').focus();
   await page.keyboard.press('Escape');await page.keyboard.press('Control+c');await page.keyboard.press('Control+s');

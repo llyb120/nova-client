@@ -102,6 +102,7 @@ export function TerminalAgyConversation(props: {
   onToggleSwarmBoard?: () => void;
   onManageSwarmAgents?: () => void;
   onStop?: () => void;
+  stopTitle?: string;
   onCollapse: () => void;
   onHandle?: (handle: TerminalAgyConversationHandle | null) => void;
 }) {
@@ -516,7 +517,7 @@ export function TerminalAgyConversation(props: {
                                   <button
                                     type="button"
                                     class="terminal-agy-pending-stop"
-                                    title={props.swarmParked ? "停止蜂群（中止后台成员并恢复会话）" : "停止当前任务（向 CLI 发送 Esc）"}
+                                    title={props.swarmParked ? "停止蜂群（中止后台成员并恢复会话）" : (props.stopTitle || "停止当前任务（向 CLI 发送 Esc）")}
                                     onClick={() => props.onStop?.()}
                                   >
                                     停止
@@ -592,7 +593,7 @@ export function TerminalAgyConversation(props: {
                               <button
                                 type="button"
                                 class="terminal-agy-pending-stop"
-                                title={props.swarmParked ? "停止蜂群（中止后台成员并恢复会话）" : "停止当前任务（向 CLI 发送 Esc）"}
+                                title={props.swarmParked ? "停止蜂群（中止后台成员并恢复会话）" : (props.stopTitle || "停止当前任务（向 CLI 发送 Esc）")}
                                 onClick={() => props.onStop?.()}
                               >
                                 停止

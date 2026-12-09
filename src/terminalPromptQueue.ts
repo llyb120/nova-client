@@ -254,7 +254,9 @@ async function fallbackDispatchTerminalItem(
 ): Promise<boolean> {
   const tab = untrack(() => getTerminalGroup(`thread:${item.threadId}`).tabs()[0]);
   if (!tab || tab.disposed || tab.status() !== "running") return false;
-  if (tab.cliKind === "antigravity" && tab.cliReady && !untrack(tab.cliReady)) return false;
+  if ((tab.cliKind === "antigravity" || tab.cliKind === "devin") && tab.cliReady && !untrack(tab.cliReady)) {
+    return false;
+  }
   const paths = item.images.length > 0
     ? await api.saveTerminalAttachments(item.images.map((img) => ({ ...img })))
     : [];
@@ -262,14 +264,14 @@ async function fallbackDispatchTerminalItem(
     throw new Error("部分附件未能写入终端草稿");
   }
   const threadMeta = untrack(() => state.threads?.find((t) => t.id === item.threadId));
-  const isDevin = threadMeta?.terminalConfig?.mode === "devin";
+  const isDevin = tab.cliKind === "devin" || threadMeta?.terminalConfig?.mode === "devin";
   const isAgy =
     tab.cliKind === "antigravity" ||
     threadMeta?.terminalConfig?.mode === "antigravity" ||
     !!threadMeta?.terminalConfig?.agyAccountId ||
     !!threadMeta?.agyConversationId;
   const submitMode: boolean | "steer" =
-    steerNow && !isDevin && untrack(() => !!state.running[item.threadId]) ? "steer" : true;
+    steerNow && untrack(() => !!state.running[item.threadId]) ? "steer" : true;
   const partitioned = isAgy && !isDevin && paths.length > 0
     ? partitionAgyAttachmentPaths(paths)
     : null;
@@ -449,7 +451,7 @@ function startTerminalPromptQueueDispatcher() {
           !tab ||
           tab.disposed ||
           tab.status() !== "running" ||
-          (tab.cliKind === "antigravity" && tab.cliReady && !tab.cliReady())
+          ((tab.cliKind === "antigravity" || tab.cliKind === "devin") && tab.cliReady && !tab.cliReady())
         ) {
           seenThreads.add(item.threadId);
           continue;

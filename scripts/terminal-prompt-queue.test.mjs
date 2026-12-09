@@ -518,3 +518,56 @@ test("background fallback dispatch pastes Antigravity images natively and degrad
     mod.flush();
   }
 });
+
+test("Devin CLI waits for startup readiness and supports mid-turn steer dispatch", async () => {
+  const tid = "term-devin-startup-steer";
+  mod.sentInputs.length = 0;
+
+  try {
+    // 1. Cold start: Devin CLI not ready yet -> queued prompt must wait.
+    mod.setFakeTabCli("devin", false);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.enqueueTerminalPrompt(tid, "只看最近一个commit就可以了", [], "devin-start-1");
+    mod.flush();
+    await new Promise(setImmediate);
+    assert.equal(mod.sentInputs.length, 0);
+
+    // Once ACP ready fires, queued prompt dispatches cleanly with normal submit.
+    mod.setFakeTabCli("devin", true);
+    mod.flush();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.deepEqual(
+      mod.sentInputs.map((x) => ({ payload: x.payload, submit: x.options?.submit })),
+      [{ payload: "只看最近一个commit就可以了", submit: true }],
+    );
+
+    // 2. While Devin is running, explicit mid-turn steer dispatches with submit="steer".
+    mod.setState((s) => {
+      s.running[tid] = true;
+    });
+    mod.flush();
+    mod.enqueueTerminalPrompt(tid, "顺便列出改动文件", [], "devin-steer-1");
+    mod.flush();
+    await new Promise(setImmediate);
+    assert.equal(mod.sentInputs.length, 1);
+
+    const steered = await mod.dispatchTerminalQueuedPrompt(mod.terminalQueuedPrompts()[0], true);
+    mod.flush();
+    assert.equal(steered, true);
+    assert.deepEqual(mod.sentInputs.at(-1), {
+      payload: "顺便列出改动文件",
+      options: { submit: "steer", useTerminalPaste: false },
+    });
+    assert.equal(mod.terminalQueuedPrompts().length, 0);
+  } finally {
+    mod.setFakeTabCli(null, true);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.clearTerminalPromptQueue(tid);
+    mod.flush();
+  }
+});

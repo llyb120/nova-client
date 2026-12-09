@@ -698,6 +698,7 @@ const AGY_SETTINGS_ENV_VAR: &str = "NOVA_AGY_SETTINGS_FILE";
 const AGY_STATE_FILE_ENV_VAR: &str = "NOVA_AGY_STATE_FILE";
 const AGY_TITLE_CMD_ENV_VAR: &str = "NOVA_AGY_TITLE_CMD";
 const AGY_TITLE_EXE_ENV_VAR: &str = "NOVA_AGY_TITLE_EXE";
+const DEVIN_WIRE_LOG_ENV_VAR: &str = "CHISEL_ACP_WIRE_LOG";
 pub const EV_TERMINAL_AGY_STATE: &str = "terminal:agy-state";
 pub const EV_TERMINAL_AGY_PROMPTS: &str = "terminal:agy-prompts";
 pub const EV_TERMINAL_AGY_TURNS: &str = "terminal:agy-turns";
@@ -910,6 +911,7 @@ struct AgyWatcherContext {
     has_pending_ask_in_turns: bool,
     has_inflight_tool_call: bool,
     turn_cancelled: bool,
+    turn_errored: bool,
     resumed_inactive: bool,
 }
 
@@ -931,41 +933,49 @@ fn resolve_agy_idle_equivalent_phase(
 /// Antigravity CLI >= 1.5.20 在回合结束/取消/冷恢复时若会话存在未审阅产物（`artifact_count > 0`），
 /// 会持续汇报 `agent_state: "reviewing"`（对应终端 `N artifact · /artifact to review` 提示，实际已回到 `>` 空闲输入态）。
 /// 仅在确实存在待回答 `ask_question` 或回合进行中未完成的工具审批时，才将其提升为阻塞态 `Reviewing`。
+/// 当日志已捕获致命 `agent executor error:`（例如第三方额度耗尽 HTTP 429）且无活跃子代理/待处理输入时，
+/// 即使仍有后台常驻任务（如 `vite` dev server，导致 `task_count > 0`），也必须收敛为 `Error` 而非永久卡在 `ToolUse`。
 fn resolve_agy_effective_state(
     snap: &AgyStateSnapshot,
     ctx: AgyWatcherContext,
 ) -> Option<(AgyAgentPhase, bool)> {
+    let resolve_idle_or_error = || {
+        if ctx.turn_errored && snap.subagent_count == 0 && snap.pending_input_count == 0 {
+            (AgyAgentPhase::Error, false)
+        } else {
+            resolve_agy_idle_equivalent_phase(
+                snap.task_count,
+                snap.subagent_count,
+                snap.pending_input_count,
+            )
+        }
+    };
     match snap.raw_state {
         Some(AgyRawAgentState::Working) => Some((AgyAgentPhase::Working, true)),
         Some(AgyRawAgentState::ToolUse) => Some((AgyAgentPhase::ToolUse, true)),
         Some(AgyRawAgentState::Error) => Some((AgyAgentPhase::Error, false)),
-        Some(AgyRawAgentState::Idle) => Some(resolve_agy_idle_equivalent_phase(
-            snap.task_count,
-            snap.subagent_count,
-            snap.pending_input_count,
-        )),
+        Some(AgyRawAgentState::Idle) => Some(resolve_idle_or_error()),
         Some(AgyRawAgentState::Reviewing) => {
             let has_pending_ask = ctx.active_ask_from_log
-                || (!ctx.resumed_inactive && !ctx.turn_cancelled && ctx.has_pending_ask_in_turns);
+                || (!ctx.resumed_inactive
+                    && !ctx.turn_cancelled
+                    && !ctx.turn_errored
+                    && ctx.has_pending_ask_in_turns);
             if has_pending_ask {
                 return Some((AgyAgentPhase::Reviewing, true));
             }
             if snap.artifact_count > 0 {
-                if !ctx.resumed_inactive && !ctx.turn_cancelled && ctx.has_inflight_tool_call {
+                if !ctx.resumed_inactive
+                    && !ctx.turn_cancelled
+                    && !ctx.turn_errored
+                    && ctx.has_inflight_tool_call
+                {
                     Some((AgyAgentPhase::Reviewing, true))
                 } else {
-                    Some(resolve_agy_idle_equivalent_phase(
-                        snap.task_count,
-                        snap.subagent_count,
-                        snap.pending_input_count,
-                    ))
+                    Some(resolve_idle_or_error())
                 }
-            } else if ctx.resumed_inactive || ctx.turn_cancelled {
-                Some(resolve_agy_idle_equivalent_phase(
-                    snap.task_count,
-                    snap.subagent_count,
-                    snap.pending_input_count,
-                ))
+            } else if ctx.resumed_inactive || ctx.turn_cancelled || ctx.turn_errored {
+                Some(resolve_idle_or_error())
             } else {
                 Some((AgyAgentPhase::Reviewing, true))
             }
@@ -981,28 +991,40 @@ fn observe_agy_log_context(text: &str, ctx: &mut AgyWatcherContext) {
         {
             ctx.resumed_inactive = true;
             ctx.active_ask_from_log = false;
+            ctx.turn_errored = false;
         }
         if line.contains("Forwarding user message to conversation ")
             || line.contains("Forwarding mid-turn user message immediately to conversation ")
         {
             ctx.resumed_inactive = false;
             ctx.turn_cancelled = false;
+            ctx.turn_errored = false;
             ctx.active_ask_from_log = false;
         }
         if line.contains("Surfacing ask_question at step ") {
             ctx.resumed_inactive = false;
             ctx.turn_cancelled = false;
+            ctx.turn_errored = false;
             ctx.active_ask_from_log = true;
         }
         if line.contains("AskQuestion response for conversation ") {
             ctx.active_ask_from_log = false;
             ctx.turn_cancelled = false;
+            ctx.turn_errored = false;
         }
         if line.contains("AskQuestion cancelled by user")
             || line.contains("Cancelling in-progress response for conversation ")
         {
             ctx.active_ask_from_log = false;
             ctx.turn_cancelled = true;
+            ctx.turn_errored = false;
+        }
+        if line.contains("streamGenerateContent") && line.contains("ResponseID:") {
+            ctx.turn_errored = false;
+        }
+        if line.contains("agent executor error:") {
+            ctx.active_ask_from_log = false;
+            ctx.turn_errored = true;
         }
     }
 }
@@ -1193,6 +1215,16 @@ fn extract_agy_log_phase_signal(text: &str, seen_any_phase: bool) -> Option<AgyA
         {
             seen = true;
             next_phase = Some(AgyAgentPhase::Idle);
+        }
+        if line.contains("agent executor error:") {
+            seen = true;
+            next_phase = Some(AgyAgentPhase::Error);
+        }
+        if line.contains("streamGenerateContent")
+            && line.contains("ResponseID:")
+            && next_phase == Some(AgyAgentPhase::Error)
+        {
+            next_phase = Some(AgyAgentPhase::Working);
         }
     }
     next_phase
@@ -2308,16 +2340,40 @@ fn settle_agy_one_shot_timer_task(turns: &mut [AgyTurn], task_id: &str) {
 }
 
 fn reconcile_agy_turns_with_live_task_count(turns: &mut [AgyTurn], live_task_count: Option<u64>) {
-    if live_task_count == Some(0) {
-        for turn in turns.iter_mut() {
-            for task in &mut turn.background_tasks {
-                if task.running {
-                    task.running = false;
-                    if task.status.as_deref() == Some("running") || task.status.is_none() {
-                        task.status = Some("completed".to_string());
-                    }
-                }
+    let Some(limit) = live_task_count else {
+        return;
+    };
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut running_refs: Vec<(usize, usize, bool, i64)> = Vec::new();
+    for (turn_idx, turn) in turns.iter().enumerate() {
+        for (task_idx, task) in turn.background_tasks.iter().enumerate() {
+            if task.running {
+                running_refs.push((
+                    turn_idx,
+                    task_idx,
+                    is_agy_one_shot_timer_command(&task.command),
+                    task.started_at.unwrap_or(0),
+                ));
             }
+        }
+    }
+    if running_refs.len() <= limit {
+        return;
+    }
+    let excess = running_refs.len() - limit;
+    // 优先结算已触发但缺少终止记录的一次性计时器，再按启动时间/出现顺序结算最旧的僵尸任务，
+    // 仅保留最新活跃的 `limit` 个后台任务与实时 `task_count` 对齐。
+    running_refs.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    for &(turn_idx, task_idx, _, _) in running_refs.iter().take(excess) {
+        let task = &mut turns[turn_idx].background_tasks[task_idx];
+        task.running = false;
+        if task.status.as_deref() == Some("running") || task.status.is_none() {
+            task.status = Some("completed".to_string());
         }
     }
 }
@@ -3292,6 +3348,7 @@ fn devin_command(
     bypass_permissions: bool,
     model: Option<&str>,
     resume_id: Option<&str>,
+    wire_log_path: Option<&Path>,
 ) -> Result<CommandBuilder, String> {
     if model.is_some_and(|m| m.contains('\0')) {
         return Err("Devin CLI 模型参数含有无效字符".into());
@@ -3319,6 +3376,9 @@ fn devin_command(
     };
     command.cwd(dunce::simplified(cwd));
     apply_terminal_env(&mut command, Some(TerminalCliKind::Devin));
+    if let Some(wire_path) = wire_log_path {
+        command.env(DEVIN_WIRE_LOG_ENV_VAR, wire_path);
+    }
     Ok(command)
 }
 
@@ -3356,12 +3416,7 @@ fn is_devin_ask_tool_name(name: &str) -> bool {
             })
 }
 
-fn parse_devin_ask_tool_call(tc: &serde_json::Value) -> Option<Vec<AgyAskQuestion>> {
-    let raw_args = if !tc["arguments"].is_null() {
-        &tc["arguments"]
-    } else {
-        &tc["args"]
-    };
+fn parse_devin_ask_questions_from_value(raw_args: &serde_json::Value) -> Option<Vec<AgyAskQuestion>> {
     let parsed_args;
     let args = if raw_args.is_object() {
         raw_args
@@ -3411,6 +3466,15 @@ fn parse_devin_ask_tool_call(tc: &serde_json::Value) -> Option<Vec<AgyAskQuestio
         });
     }
     (!questions.is_empty()).then_some(questions)
+}
+
+fn parse_devin_ask_tool_call(tc: &serde_json::Value) -> Option<Vec<AgyAskQuestion>> {
+    let raw_args = if !tc["arguments"].is_null() {
+        &tc["arguments"]
+    } else {
+        &tc["args"]
+    };
+    parse_devin_ask_questions_from_value(raw_args)
 }
 
 fn read_devin_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
@@ -3584,6 +3648,641 @@ fn devin_log_file_pid(file_name: &str) -> Option<u32> {
     pid_str.parse::<u32>().ok().filter(|&p| p > 0)
 }
 
+fn extract_devin_wire_model_label(update: &serde_json::Value) -> Option<String> {
+    let options = update["configOptions"].as_array()?;
+    for opt in options {
+        let is_model = opt["id"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("model"))
+            || opt["category"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("model"));
+        if !is_model {
+            continue;
+        }
+        let current = opt["currentValue"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if let Some(items) = opt["options"].as_array() {
+            for item in items {
+                if item["value"].as_str().map(str::trim) == Some(current) {
+                    if let Some(name) = item["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(name.to_string());
+                    }
+                }
+                if let Some(group_items) = item["options"].as_array() {
+                    for sub in group_items {
+                        if sub["value"].as_str().map(str::trim) == Some(current) {
+                            if let Some(name) = sub["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                return Some(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Some(current.to_string());
+    }
+    None
+}
+
+fn extract_devin_wire_content_text(content: &serde_json::Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(obj) = content.as_object() {
+        if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
+            return text.to_string();
+        }
+        if let Some(inner) = obj.get("content") {
+            let nested = extract_devin_wire_content_text(inner);
+            if !nested.is_empty() {
+                return nested;
+            }
+        }
+        return String::new();
+    }
+    if let Some(arr) = content.as_array() {
+        let mut out = String::new();
+        for item in arr {
+            let part = extract_devin_wire_content_text(item);
+            if !part.is_empty() {
+                out.push_str(&part);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+fn classify_devin_stop_phase(cause: Option<&str>, error_message: Option<&str>) -> AgyAgentPhase {
+    if error_message.is_some_and(|m| !m.trim().is_empty()) {
+        return AgyAgentPhase::Error;
+    }
+    match cause.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("complete" | "cancelled" | "canceled" | "interrupted" | "tool_rejected") => {
+            AgyAgentPhase::Idle
+        }
+        _ => AgyAgentPhase::Error,
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DevinWireDelta {
+    phase: Option<AgyAgentPhase>,
+    model_changed: bool,
+    title: Option<String>,
+    turns_changed: bool,
+    turn_stopped: bool,
+    session_reset: bool,
+}
+
+/// 消费 Devin CLI 通过 `CHISEL_ACP_WIRE_LOG` 写出的实时 ACP JSONL 协议流：
+/// - 启动阶段区分冷启动/历史回放（`available_commands_update` 之前不误报 `Working`）与真实就绪态（`Idle`）；
+/// - 仅在会话真正落盘（恢复已有会话或收到 `user_message_chunk` / `agent_message_chunk` / 非空 `steps`）后才暴露持久化 `session_id`；
+/// - 实时聚合用户提问、流式回复、工具调用、问答卡片与终态停止原因（含额度耗尽/取消/异常），不依赖回合结束后的 ATIF 导出。
+#[derive(Debug)]
+struct DevinWireTracker {
+    initial_resume_id: Option<String>,
+    saw_any_event: bool,
+    session_id: Option<String>,
+    session_persisted: bool,
+    session_ready: bool,
+    phase: Option<AgyAgentPhase>,
+    model_label: Option<String>,
+    title: Option<String>,
+    title_updates: u32,
+    turns: Vec<AgyTurn>,
+    seen_user_msg_ids: HashSet<String>,
+    active_user_msg_id: Option<String>,
+    stream_msg_steps: HashMap<String, (usize, u64)>,
+    stream_buffers: HashMap<(usize, u64), String>,
+    active_anon_msg_step: Option<(usize, u64)>,
+    ask_call_map: HashMap<String, (usize, String)>,
+    next_step_index: u64,
+}
+
+impl DevinWireTracker {
+    fn new(initial_resume_id: Option<String>) -> Self {
+        Self {
+            initial_resume_id,
+            saw_any_event: false,
+            session_id: None,
+            session_persisted: false,
+            session_ready: false,
+            phase: None,
+            model_label: None,
+            title: None,
+            title_updates: 0,
+            turns: Vec::new(),
+            seen_user_msg_ids: HashSet::new(),
+            active_user_msg_id: None,
+            stream_msg_steps: HashMap::new(),
+            stream_buffers: HashMap::new(),
+            active_anon_msg_step: None,
+            ask_call_map: HashMap::new(),
+            next_step_index: 1,
+        }
+    }
+
+    fn persisted_session_id(&self) -> Option<&str> {
+        self.session_persisted
+            .then_some(self.session_id.as_deref())
+            .flatten()
+    }
+
+    fn reset_for_session(&mut self, sid: &str, persisted: bool) {
+        self.session_id = Some(sid.to_string());
+        self.session_persisted = persisted;
+        self.session_ready = false;
+        self.phase = None;
+        self.title = None;
+        self.title_updates = 0;
+        self.turns.clear();
+        self.seen_user_msg_ids.clear();
+        self.active_user_msg_id = None;
+        self.stream_msg_steps.clear();
+        self.stream_buffers.clear();
+        self.active_anon_msg_step = None;
+        self.ask_call_map.clear();
+        self.next_step_index = 1;
+    }
+
+    fn set_phase(&mut self, next: AgyAgentPhase, delta: &mut DevinWireDelta) {
+        if self.phase != Some(next) {
+            self.phase = Some(next);
+            delta.phase = Some(next);
+        }
+    }
+
+    fn settle_pending_asks_cancelled(&mut self, delta: &mut DevinWireDelta) {
+        for turn in &mut self.turns {
+            for ask in &mut turn.asks {
+                if ask.status == AgyAskStatus::Pending {
+                    ask.status = AgyAskStatus::Cancelled;
+                    delta.turns_changed = true;
+                }
+            }
+        }
+    }
+
+    fn ingest_line(&mut self, line: &str) -> DevinWireDelta {
+        let mut delta = DevinWireDelta::default();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            return delta;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return delta;
+        };
+        if !val.is_object() {
+            return delta;
+        }
+
+        // 1. AgentStoppedNotification（回合终态：complete / cancelled / quota_exhausted 等）
+        let stopped_obj = if val.get("cause").and_then(|v| v.as_str()).is_some() {
+            Some(&val)
+        } else if val["method"]
+            .as_str()
+            .is_some_and(|m| m.contains("agent_stopped"))
+            && val["params"].is_object()
+        {
+            Some(&val["params"])
+        } else {
+            None
+        };
+        if let Some(stopped) = stopped_obj {
+            self.saw_any_event = true;
+            self.session_ready = true;
+            self.active_anon_msg_step = None;
+            self.active_user_msg_id = None;
+            if let Some(model) = stopped["stats"]["modelLabel"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if self.model_label.as_deref() != Some(model) {
+                    self.model_label = Some(model.to_string());
+                    delta.model_changed = true;
+                }
+            }
+            let cause = stopped["cause"].as_str();
+            let err_msg = stopped["errorMessage"]
+                .as_str()
+                .or_else(|| stopped["error_message"].as_str());
+            let next_phase = classify_devin_stop_phase(cause, err_msg);
+            self.settle_pending_asks_cancelled(&mut delta);
+            self.set_phase(next_phase, &mut delta);
+            delta.turn_stopped = true;
+            return delta;
+        }
+
+        // 2. 权限审批 / Elicitation 请求（JSON-RPC 请求或裸 params 对象）
+        let method = val["method"].as_str().unwrap_or("");
+        if method == "session/request_permission"
+            || method == "elicitation/create"
+            || (val.get("toolCall").is_some() && val.get("options").is_some())
+            || val.get("requestedSchema").is_some()
+        {
+            self.saw_any_event = true;
+            if self.session_ready {
+                self.set_phase(AgyAgentPhase::Reviewing, &mut delta);
+            }
+            return delta;
+        }
+
+        // 3. SessionNotification: { sessionId, update: { sessionUpdate, ... } }
+        let update_obj = if val["update"].is_object() {
+            &val["update"]
+        } else if val["params"]["update"].is_object() {
+            &val["params"]["update"]
+        } else {
+            return delta;
+        };
+        let Some(kind) = update_obj["sessionUpdate"].as_str() else {
+            return delta;
+        };
+        self.saw_any_event = true;
+
+        let sid_opt = val["sessionId"]
+            .as_str()
+            .or_else(|| val["params"]["sessionId"].as_str())
+            .map(str::trim)
+            .filter(|s| is_valid_devin_session_id(s));
+        if let Some(sid) = sid_opt {
+            if self.session_id.as_deref() != Some(sid) {
+                if self.session_id.is_some() {
+                    self.reset_for_session(sid, false);
+                    delta.session_reset = true;
+                } else {
+                    let resumed = self.initial_resume_id.as_deref() == Some(sid);
+                    self.session_id = Some(sid.to_string());
+                    self.session_persisted = resumed;
+                }
+            }
+        }
+
+        match kind {
+            "config_option_update" => {
+                if let Some(model) = extract_devin_wire_model_label(update_obj) {
+                    if self.model_label.as_deref() != Some(model.as_str()) {
+                        self.model_label = Some(model);
+                        delta.model_changed = true;
+                    }
+                }
+            }
+            "available_commands_update" => {
+                self.session_ready = true;
+                if self.phase.is_none() {
+                    self.set_phase(AgyAgentPhase::Idle, &mut delta);
+                }
+            }
+            "session_info_update" => {
+                if let Some(title) = update_obj["title"]
+                    .as_str()
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|s| !s.is_empty())
+                {
+                    if self.title.as_deref() != Some(title.as_str()) {
+                        self.title = Some(title.clone());
+                        self.title_updates = self.title_updates.saturating_add(1);
+                        delta.title = Some(title);
+                    }
+                }
+                if let Some(state) = update_obj["_meta"]["cognition.ai/daemon/sessionStatus"]
+                    ["state"]
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                {
+                    match state.as_str() {
+                        "working" => {
+                            self.session_ready = true;
+                            if !self.phase.is_some_and(AgyAgentPhase::is_running) {
+                                self.set_phase(AgyAgentPhase::Working, &mut delta);
+                            }
+                        }
+                        "waiting" => {
+                            if self.session_ready
+                                && self.phase.is_some_and(AgyAgentPhase::is_running)
+                            {
+                                self.set_phase(AgyAgentPhase::Reviewing, &mut delta);
+                            }
+                        }
+                        "idle" => {
+                            if self.session_ready && self.phase != Some(AgyAgentPhase::Error) {
+                                self.settle_pending_asks_cancelled(&mut delta);
+                                self.set_phase(AgyAgentPhase::Idle, &mut delta);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "user_message_chunk" => {
+                let raw_text = extract_devin_wire_content_text(&update_obj["content"]);
+                let trimmed = raw_text.trim();
+                if trimmed.is_empty() {
+                    return delta;
+                }
+                self.session_persisted = true;
+                self.active_anon_msg_step = None;
+                let msg_id = update_obj["_meta"]["cognition.ai/clientMessageId"]
+                    .as_str()
+                    .or_else(|| update_obj["_meta"]["cognition.ai/eventId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut appended_existing = false;
+                if let Some(id) = msg_id {
+                    if self.active_user_msg_id.as_deref() == Some(id) {
+                        appended_existing = true;
+                        if let Some(last) = self.turns.last_mut() {
+                            if last.responses.is_empty() && last.prompt != trimmed {
+                                last.prompt.push_str(&raw_text);
+                                last.prompt = last.prompt.trim().to_string();
+                                delta.turns_changed = true;
+                            }
+                        }
+                    } else if self.seen_user_msg_ids.contains(id) {
+                        appended_existing = true;
+                    } else {
+                        self.seen_user_msg_ids.insert(id.to_string());
+                        self.active_user_msg_id = Some(id.to_string());
+                    }
+                } else {
+                    self.active_user_msg_id = None;
+                }
+                if !appended_existing {
+                    self.settle_pending_asks_cancelled(&mut delta);
+                    let mut prompt_ts =
+                        parse_rfc3339_ms(update_obj["_meta"]["cognition.ai/timestamp"].as_str());
+                    if prompt_ts == 0 && self.session_ready {
+                        prompt_ts = crate::threads::now_ms();
+                    }
+                    self.turns.push(AgyTurn {
+                        index: self.turns.len() + 1,
+                        prompt: trimmed.to_string(),
+                        images: Vec::new(),
+                        prompt_timestamp: prompt_ts,
+                        response: None,
+                        response_timestamp: None,
+                        model: None,
+                        responses: Vec::new(),
+                        asks: Vec::new(),
+                        background_tasks: Vec::new(),
+                    });
+                    delta.turns_changed = true;
+                }
+                if self.session_ready {
+                    self.set_phase(AgyAgentPhase::Working, &mut delta);
+                }
+            }
+            "agent_message_chunk" => {
+                let raw_text = extract_devin_wire_content_text(&update_obj["content"]);
+                if raw_text.is_empty() {
+                    return delta;
+                }
+                self.session_persisted = true;
+                self.active_user_msg_id = None;
+                if let Some(turn_idx) = self.turns.len().checked_sub(1) {
+                    let msg_key = update_obj["_meta"]["cognition.ai/streamingMessageId"]
+                        .as_str()
+                        .or_else(|| update_obj["_meta"]["cognition.ai/eventId"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let step_index = if let Some(key) = msg_key {
+                        self.active_anon_msg_step = None;
+                        if let Some(&(saved_turn, saved_step)) = self.stream_msg_steps.get(key) {
+                            if saved_turn == turn_idx {
+                                saved_step
+                            } else {
+                                let step = self.next_step_index;
+                                self.next_step_index = self.next_step_index.saturating_add(1);
+                                self.stream_msg_steps
+                                    .insert(key.to_string(), (turn_idx, step));
+                                step
+                            }
+                        } else {
+                            let step = self.next_step_index;
+                            self.next_step_index = self.next_step_index.saturating_add(1);
+                            self.stream_msg_steps
+                                .insert(key.to_string(), (turn_idx, step));
+                            step
+                        }
+                    } else if let Some((saved_turn, saved_step)) = self.active_anon_msg_step {
+                        if saved_turn == turn_idx {
+                            saved_step
+                        } else {
+                            let step = self.next_step_index;
+                            self.next_step_index = self.next_step_index.saturating_add(1);
+                            self.active_anon_msg_step = Some((turn_idx, step));
+                            step
+                        }
+                    } else {
+                        let step = self.next_step_index;
+                        self.next_step_index = self.next_step_index.saturating_add(1);
+                        self.active_anon_msg_step = Some((turn_idx, step));
+                        step
+                    };
+                    let buf = self
+                        .stream_buffers
+                        .entry((turn_idx, step_index))
+                        .or_default();
+                    buf.push_str(&raw_text);
+                    let trimmed = buf.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let parsed_ts =
+                            parse_rfc3339_ms(update_obj["_meta"]["cognition.ai/timestamp"].as_str());
+                        let resp_ts = if parsed_ts > 0 {
+                            Some(parsed_ts)
+                        } else if self.session_ready {
+                            Some(crate::threads::now_ms())
+                        } else {
+                            None
+                        };
+                        let turn = &mut self.turns[turn_idx];
+                        for ask in &mut turn.asks {
+                            if ask.step_index < step_index && ask.status == AgyAskStatus::Pending {
+                                ask.status = AgyAskStatus::Answered;
+                            }
+                        }
+                        if let Some(existing) =
+                            turn.responses.iter_mut().find(|r| r.step_index == step_index)
+                        {
+                            existing.text = trimmed.clone();
+                            if existing.timestamp.is_none() {
+                                existing.timestamp = resp_ts;
+                            }
+                            if self.model_label.is_some() {
+                                existing.model = self.model_label.clone();
+                            }
+                        } else {
+                            turn.responses.push(AgyTurnResponse {
+                                step_index,
+                                text: trimmed.clone(),
+                                timestamp: resp_ts,
+                                model: self.model_label.clone(),
+                            });
+                        }
+                        turn.response = Some(trimmed);
+                        if resp_ts.is_some() {
+                            turn.response_timestamp = resp_ts;
+                        }
+                        if self.model_label.is_some() {
+                            turn.model = self.model_label.clone();
+                        }
+                        delta.turns_changed = true;
+                    }
+                }
+                if self.session_ready {
+                    self.set_phase(AgyAgentPhase::Working, &mut delta);
+                }
+            }
+            "agent_thought_chunk" => {
+                self.session_persisted = true;
+                self.active_anon_msg_step = None;
+                self.active_user_msg_id = None;
+                if self.session_ready && !self.phase.is_some_and(AgyAgentPhase::is_running) {
+                    self.set_phase(AgyAgentPhase::Working, &mut delta);
+                }
+            }
+            "tool_call" | "tool_call_update" => {
+                self.active_anon_msg_step = None;
+                self.active_user_msg_id = None;
+                let tool_call_id = update_obj["toolCallId"].as_str().unwrap_or("").trim();
+                let tool_name = update_obj["_meta"]["cognition.ai/toolName"]
+                    .as_str()
+                    .or_else(|| update_obj["title"].as_str())
+                    .or_else(|| update_obj["name"].as_str())
+                    .or_else(|| update_obj["kind"].as_str())
+                    .unwrap_or("");
+                let status = update_obj["status"]
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let is_terminal = matches!(
+                    status.as_deref(),
+                    Some("completed" | "failed" | "cancelled" | "canceled")
+                );
+                let is_ask = is_devin_ask_tool_name(tool_name)
+                    || (!tool_call_id.is_empty() && self.ask_call_map.contains_key(tool_call_id));
+                if is_ask {
+                    if !is_terminal {
+                        if let Some(questions) =
+                            parse_devin_ask_questions_from_value(&update_obj["rawInput"])
+                        {
+                            if let Some(turn_idx) = self.turns.len().checked_sub(1) {
+                                let step_index = self.next_step_index;
+                                let ask_id = if !tool_call_id.is_empty() {
+                                    tool_call_id.to_string()
+                                } else {
+                                    step_index.to_string()
+                                };
+                                if !self.turns[turn_idx].asks.iter().any(|a| a.id == ask_id) {
+                                    self.next_step_index = self.next_step_index.saturating_add(1);
+                                    self.turns[turn_idx].asks.push(AgyAskBlock {
+                                        id: ask_id.clone(),
+                                        step_index,
+                                        preamble: None,
+                                        questions,
+                                        status: AgyAskStatus::Pending,
+                                        raw_answer: None,
+                                        timestamp: self
+                                            .session_ready
+                                            .then(crate::threads::now_ms),
+                                    });
+                                    if !tool_call_id.is_empty() {
+                                        self.ask_call_map
+                                            .insert(tool_call_id.to_string(), (turn_idx, ask_id));
+                                    }
+                                    delta.turns_changed = true;
+                                }
+                            }
+                        }
+                        if self.session_ready {
+                            self.set_phase(AgyAgentPhase::Reviewing, &mut delta);
+                        }
+                    } else {
+                        if let Some((turn_idx, ask_id)) = (!tool_call_id.is_empty())
+                            .then(|| self.ask_call_map.get(tool_call_id).cloned())
+                            .flatten()
+                        {
+                            let raw_out = {
+                                let primary = extract_devin_wire_content_text(&update_obj["rawOutput"]);
+                                if !primary.trim().is_empty() {
+                                    primary
+                                } else {
+                                    extract_devin_wire_content_text(&update_obj["content"])
+                                }
+                            };
+                            let trimmed_out = raw_out.trim();
+                            if let Some(ask) = self.turns[turn_idx]
+                                .asks
+                                .iter_mut()
+                                .find(|a| a.id == ask_id)
+                            {
+                                let lower = trimmed_out.to_ascii_lowercase();
+                                if matches!(
+                                    status.as_deref(),
+                                    Some("cancelled" | "canceled" | "failed")
+                                ) || lower.contains("cancel")
+                                    || lower.contains("declined")
+                                {
+                                    ask.status = AgyAskStatus::Cancelled;
+                                } else {
+                                    parse_ask_question_output(trimmed_out, &mut ask.questions);
+                                    ask.status = AgyAskStatus::Answered;
+                                }
+                                if !trimmed_out.is_empty() {
+                                    ask.raw_answer = Some(trimmed_out.to_string());
+                                }
+                                delta.turns_changed = true;
+                            }
+                        }
+                        if self.session_ready && self.phase == Some(AgyAgentPhase::Reviewing) {
+                            self.set_phase(AgyAgentPhase::Working, &mut delta);
+                        }
+                    }
+                } else if self.session_ready {
+                    match status.as_deref() {
+                        Some("in_progress") => {
+                            self.set_phase(AgyAgentPhase::ToolUse, &mut delta);
+                        }
+                        Some("completed" | "failed" | "cancelled" | "canceled") => {
+                            if self.phase == Some(AgyAgentPhase::Reviewing) {
+                                self.set_phase(AgyAgentPhase::Working, &mut delta);
+                            }
+                        }
+                        _ => {
+                            if self.phase != Some(AgyAgentPhase::Reviewing) {
+                                self.set_phase(AgyAgentPhase::ToolUse, &mut delta);
+                            }
+                        }
+                    }
+                }
+            }
+            "steps" => {
+                if update_obj["steps"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty())
+                {
+                    self.session_persisted = true;
+                }
+            }
+            _ => {}
+        }
+
+        delta
+    }
+}
+
 fn parse_devin_log_line(line: &str, current: Option<AgyAgentPhase>) -> (Option<String>, Option<AgyAgentPhase>) {
     static RE_SAVED_NODES: OnceLock<Regex> = OnceLock::new();
     let re_saved_nodes = RE_SAVED_NODES.get_or_init(|| {
@@ -3617,11 +4316,13 @@ fn parse_devin_log_line(line: &str, current: Option<AgyAgentPhase>) -> (Option<S
         }
     }
 
-    // 3000.14 的消息写入和 ATIF 导出不再携带 session/prompt span。
+    // 3000.14+ 的消息写入和 ATIF 导出不再携带 session/prompt span。
     let saved_nodes = session_id.is_some() && line.contains("session_db_job: chisel_agent::session_db: Saved ");
     let exported = session_id.is_some() && line.contains("chisel_agent::session_export: Exported conversation to ");
     // 注意：先匹配结束/close 事件，再匹配 method="session/prompt" 启动事件，因为结束日志行也携带 method="session/prompt"。
-    let phase = if exported || line.contains("REPL ready; starting event loop")
+    let phase = if exported
+        || line.contains("REPL ready; starting event loop")
+        || line.contains("ACP agent child spawned and initialized")
         || (line.contains("prompt:await_turn_completion:") && line.contains(": close"))
         || line.contains("ACP: saved session ")
         || (line.contains("method=\"session/prompt\"") && line.contains("chisel_agent::acp_server: close"))
@@ -3630,14 +4331,20 @@ fn parse_devin_log_line(line: &str, current: Option<AgyAgentPhase>) -> (Option<S
         Some(AgyAgentPhase::Idle)
     } else if (line.contains("Permission decision for tool ") && line.contains("prompting user"))
         || line.contains("elicitation/create")
+        || line.contains(": eliciting answers from user")
     {
         Some(AgyAgentPhase::Reviewing)
     } else if line.contains("User approved tool permission:")
         || (line.contains("Permission decision for tool ") && line.contains("auto-decided Some(Allow)"))
+        || line.contains(": auto-approved by bypass mode")
+        || line.contains(": hidden tool auto-approved")
         || (line.contains("method=\"session/prompt\"") && line.contains("toolbox::tools::"))
     {
         Some(AgyAgentPhase::ToolUse)
-    } else if line.contains("method=\"session/prompt\"") || (saved_nodes && !current.is_some_and(AgyAgentPhase::is_running)) {
+    } else if line.contains("User rejected tool permission:")
+        || line.contains("method=\"session/prompt\"")
+        || (saved_nodes && !current.is_some_and(AgyAgentPhase::is_running))
+    {
         Some(AgyAgentPhase::Working)
     } else {
         None
@@ -3743,7 +4450,7 @@ fn watcher_poll_interval(busy: bool, quiet_ticks: u32) -> std::time::Duration {
 }
 
 fn should_discover_devin_logs(
-    has_tracked_logs: bool,
+    tracked_count: usize,
     busy: bool,
     last_scan: Option<std::time::Instant>,
     now: std::time::Instant,
@@ -3751,7 +4458,9 @@ fn should_discover_devin_logs(
     let Some(last) = last_scan else {
         return true;
     };
-    let interval_secs = if !has_tracked_logs {
+    // Devin 会分别启动 REPL 主进程与 ACP 子进程（各写一份 devin_*.log）；
+    // 在找到 2 份日志前保持 1s 快速发现，避免只发现父进程日志后直接退避 30s 漏掉子进程日志。
+    let interval_secs = if tracked_count < 2 {
         DEVIN_LOG_DISCOVER_EMPTY_SECS
     } else if busy {
         DEVIN_LOG_DISCOVER_TRACKED_SECS
@@ -3807,6 +4516,7 @@ fn spawn_devin_session_watcher(
     program: PathBuf,
     cwd: PathBuf,
     cli_dir: Option<PathBuf>,
+    wire_log_path: Option<PathBuf>,
     initial_session_id: Option<String>,
     bind_conversation: bool,
 ) {
@@ -3816,6 +4526,9 @@ fn spawn_devin_session_watcher(
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     tauri::async_runtime::spawn(async move {
         let mut tracked_logs: HashMap<PathBuf, (u64, Vec<u8>)> = HashMap::new();
+        let mut wire_offset = 0u64;
+        let mut wire_carry = Vec::<u8>::new();
+        let mut wire_tracker = DevinWireTracker::new(initial_session_id.clone());
         let mut active_devin_id = initial_session_id;
         let mut current_phase: Option<AgyAgentPhase> = None;
         let mut saw_prompt = false;
@@ -3837,14 +4550,208 @@ fn spawn_devin_session_watcher(
             let closing = session.is_closed();
             let mut had_activity = false;
 
+            // 1. 优先消费 CHISEL_ACP_WIRE_LOG 实时结构化事件流（毫秒级状态/模型/标题/实时对话）
+            if let Some(ref wp) = wire_log_path {
+                if let Ok(meta) = std::fs::metadata(wp) {
+                    if meta.len() < wire_offset {
+                        wire_offset = 0;
+                        wire_carry.clear();
+                    }
+                    if meta.len() > wire_offset {
+                        if let Ok(mut file) = std::fs::File::open(wp) {
+                            if file.seek(SeekFrom::Start(wire_offset)).is_ok() {
+                                let mut chunk = Vec::new();
+                                if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
+                                    wire_offset += chunk.len() as u64;
+                                    had_activity = true;
+                                    session.touch_activity();
+                                    wire_carry.extend_from_slice(&chunk);
+                                    let complete_end = if closing {
+                                        wire_carry.len()
+                                    } else {
+                                        wire_carry
+                                            .iter()
+                                            .rposition(|&b| b == b'\n')
+                                            .map(|i| i + 1)
+                                            .unwrap_or(0)
+                                    };
+                                    if complete_end > 0 {
+                                        let text =
+                                            String::from_utf8_lossy(&wire_carry[..complete_end])
+                                                .into_owned();
+                                        wire_carry.drain(..complete_end);
+                                        let mut batch_phase: Option<AgyAgentPhase> = None;
+                                        let mut batch_model_changed = false;
+                                        let mut batch_turns_changed = false;
+                                        for line in text.lines() {
+                                            let delta = wire_tracker.ingest_line(line);
+                                            if delta.session_reset {
+                                                active_devin_id = wire_tracker
+                                                    .persisted_session_id()
+                                                    .map(str::to_string);
+                                                prompt_title_applied = false;
+                                                summary_title_applied = false;
+                                                title_attempts = 0;
+                                                last_title_probe = None;
+                                                last_transcript_stamp = None;
+                                                last_turns = None;
+                                            }
+                                            if bind_conversation {
+                                                if let Some(sid) =
+                                                    wire_tracker.persisted_session_id()
+                                                {
+                                                    if active_devin_id.as_deref() != Some(sid) {
+                                                        active_devin_id = Some(sid.to_string());
+                                                        prompt_title_applied = false;
+                                                        summary_title_applied = false;
+                                                        title_attempts = 0;
+                                                        last_title_probe = None;
+                                                        last_transcript_stamp = None;
+                                                        apply_devin_thread_update(
+                                                            &app,
+                                                            &thread_id,
+                                                            Some(sid),
+                                                            None,
+                                                            false,
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(ref title) = delta.title {
+                                                    if wire_tracker.session_persisted
+                                                        || active_devin_id.is_some()
+                                                    {
+                                                        let first_prompt_title = wire_tracker
+                                                            .turns
+                                                            .first()
+                                                            .and_then(|t| {
+                                                                format_prompt_title(&t.prompt)
+                                                            });
+                                                        apply_devin_thread_update(
+                                                            &app,
+                                                            &thread_id,
+                                                            active_devin_id.as_deref(),
+                                                            Some(title),
+                                                            true,
+                                                        );
+                                                        prompt_title_applied = true;
+                                                        if wire_tracker.title_updates >= 2
+                                                            || first_prompt_title
+                                                                .as_deref()
+                                                                .is_some_and(|p| p != title)
+                                                        {
+                                                            summary_title_applied = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some(phase) = delta.phase {
+                                                batch_phase = Some(phase);
+                                                if phase.is_running() {
+                                                    saw_prompt = true;
+                                                } else if saw_prompt {
+                                                    turn_completed = true;
+                                                }
+                                            }
+                                            if delta.model_changed {
+                                                batch_model_changed = true;
+                                            }
+                                            if delta.turns_changed {
+                                                batch_turns_changed = true;
+                                            }
+                                        }
+                                        if let Some(phase) = batch_phase {
+                                            current_phase = Some(phase);
+                                            manager.apply_cli_state(
+                                                &app,
+                                                &session_id,
+                                                &thread_id,
+                                                TerminalCliKind::Devin,
+                                                phase,
+                                                AgyLiveStateUpdate {
+                                                    coordinator_busy: Some(phase.is_running()),
+                                                    model_label: wire_tracker.model_label.clone(),
+                                                    ..Default::default()
+                                                },
+                                            );
+                                        } else if batch_model_changed {
+                                            if let Some(phase) = current_phase {
+                                                manager.apply_cli_state(
+                                                    &app,
+                                                    &session_id,
+                                                    &thread_id,
+                                                    TerminalCliKind::Devin,
+                                                    phase,
+                                                    AgyLiveStateUpdate {
+                                                        coordinator_busy: Some(phase.is_running()),
+                                                        model_label: wire_tracker
+                                                            .model_label
+                                                            .clone(),
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        if batch_turns_changed && !wire_tracker.turns.is_empty() {
+                                            if bind_conversation
+                                                && !prompt_title_applied
+                                                && !summary_title_applied
+                                            {
+                                                if let (Some(sid), Some(first_title)) = (
+                                                    active_devin_id.as_deref(),
+                                                    wire_tracker
+                                                        .turns
+                                                        .first()
+                                                        .and_then(|t| format_prompt_title(&t.prompt)),
+                                                ) {
+                                                    apply_devin_thread_update(
+                                                        &app,
+                                                        &thread_id,
+                                                        Some(sid),
+                                                        Some(&first_title),
+                                                        true,
+                                                    );
+                                                    prompt_title_applied = true;
+                                                }
+                                            }
+                                            if last_turns.as_ref() != Some(&wire_tracker.turns) {
+                                                let conv_id = active_devin_id
+                                                    .as_deref()
+                                                    .or(wire_tracker.session_id.as_deref())
+                                                    .unwrap_or("");
+                                                let _ = app.emit(
+                                                    EV_TERMINAL_AGY_TURNS,
+                                                    serde_json::json!({
+                                                        "threadId": &thread_id,
+                                                        "conversationId": conv_id,
+                                                        "turns": &wire_tracker.turns,
+                                                    }),
+                                                );
+                                                last_turns = Some(wire_tracker.turns.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. 传统 devin_*.log 兜底追踪（旧版 Devin CLI 或非 wire 通道下的权限提示/会话绑定）
             if let Some(ref dir) = cli_dir {
                 let logs_dir = dir.join("logs");
                 if let Some(pid) = root_pid {
                     let now = std::time::Instant::now();
                     let busy_phase = current_phase.is_some_and(AgyAgentPhase::is_running);
-                    if (closing && tracked_logs.is_empty())
+                    // 一旦 wire 日志已经就绪，无需 1s 高频扫描进程树，保留低频兜底即可。
+                    let effective_tracked_count = if wire_tracker.saw_any_event {
+                        tracked_logs.len().max(2)
+                    } else {
+                        tracked_logs.len()
+                    };
+                    if (closing && tracked_logs.is_empty() && !wire_tracker.saw_any_event)
                         || should_discover_devin_logs(
-                            !tracked_logs.is_empty(),
+                            effective_tracked_count,
                             busy_phase,
                             last_log_discover,
                             now,
@@ -3904,17 +4811,23 @@ fn spawn_devin_session_watcher(
                                         .into_owned();
                                     carry.drain(..complete_end);
                                     for line in text.lines() {
-                                        let (found_sid, found_phase) = parse_devin_log_line(line, current_phase);
+                                        let (found_sid, found_phase) =
+                                            parse_devin_log_line(line, current_phase);
                                         if bind_conversation {
                                             if let Some(sid) = found_sid.as_deref() {
-                                                if active_devin_id.as_deref() != Some(sid) {
+                                                if active_devin_id.as_deref() != Some(sid)
+                                                    && (!wire_tracker.saw_any_event
+                                                        || active_devin_id.is_none())
+                                                {
                                                     active_devin_id = Some(sid.to_string());
                                                     prompt_title_applied = false;
                                                     summary_title_applied = false;
                                                     title_attempts = 0;
                                                     last_title_probe = None;
                                                     last_transcript_stamp = None;
-                                                    last_turns = None;
+                                                    if wire_tracker.turns.is_empty() {
+                                                        last_turns = None;
+                                                    }
                                                     apply_devin_thread_update(
                                                         &app,
                                                         &thread_id,
@@ -3926,7 +4839,36 @@ fn spawn_devin_session_watcher(
                                             }
                                         }
                                         if let Some(phase) = found_phase {
-                                            if line.contains("REPL ready; starting event loop")
+                                            if wire_tracker.saw_any_event {
+                                                // wire 日志已接管生命周期时，传统日志仅补充未经 wire 暴露的审批阻塞态。
+                                                if phase == AgyAgentPhase::Reviewing
+                                                    && current_phase
+                                                        .is_some_and(AgyAgentPhase::is_running)
+                                                    && current_phase
+                                                        != Some(AgyAgentPhase::Reviewing)
+                                                {
+                                                    current_phase = Some(AgyAgentPhase::Reviewing);
+                                                    manager.apply_cli_state(
+                                                        &app,
+                                                        &session_id,
+                                                        &thread_id,
+                                                        TerminalCliKind::Devin,
+                                                        AgyAgentPhase::Reviewing,
+                                                        AgyLiveStateUpdate {
+                                                            coordinator_busy: Some(true),
+                                                            model_label: wire_tracker
+                                                                .model_label
+                                                                .clone(),
+                                                            ..Default::default()
+                                                        },
+                                                    );
+                                                }
+                                                continue;
+                                            }
+                                            if (line.contains("REPL ready; starting event loop")
+                                                || line.contains(
+                                                    "ACP agent child spawned and initialized",
+                                                ))
                                                 && saw_prompt
                                             {
                                                 continue;
@@ -3953,54 +4895,64 @@ fn spawn_devin_session_watcher(
                 }
 
                 if let Some(sid) = active_devin_id.as_deref() {
-                    let transcript_path = dir.join("transcripts").join(format!("{sid}.json"));
-                    let transcript_stamp = std::fs::metadata(&transcript_path)
-                        .ok()
-                        .map(|meta| (transcript_path.clone(), meta.modified().ok(), meta.len()));
-                    if closing
-                        || last_turns.is_none()
-                        || last_transcript_stamp != transcript_stamp
-                    {
-                        last_transcript_stamp = transcript_stamp;
-                        let transcript_for_read = transcript_path.clone();
-                        let turns = tokio::task::spawn_blocking(move || {
-                            read_devin_transcript_turns(&transcript_for_read)
-                        })
-                        .await
-                        .unwrap_or_default();
-                        if bind_conversation && !prompt_title_applied && !summary_title_applied {
-                            if let Some(first_title) =
-                                turns.first().and_then(|t| format_prompt_title(&t.prompt))
+                    if wire_tracker.turns.is_empty() {
+                        let transcript_path =
+                            dir.join("transcripts").join(format!("{sid}.json"));
+                        let transcript_stamp = std::fs::metadata(&transcript_path)
+                            .ok()
+                            .map(|meta| {
+                                (transcript_path.clone(), meta.modified().ok(), meta.len())
+                            });
+                        if closing
+                            || last_turns.is_none()
+                            || last_transcript_stamp != transcript_stamp
+                        {
+                            last_transcript_stamp = transcript_stamp;
+                            let transcript_for_read = transcript_path.clone();
+                            let turns = tokio::task::spawn_blocking(move || {
+                                read_devin_transcript_turns(&transcript_for_read)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            if bind_conversation
+                                && !prompt_title_applied
+                                && !summary_title_applied
                             {
-                                apply_devin_thread_update(
-                                    &app,
-                                    &thread_id,
-                                    Some(sid),
-                                    Some(&first_title),
-                                    true,
-                                );
-                                prompt_title_applied = true;
+                                if let Some(first_title) =
+                                    turns.first().and_then(|t| format_prompt_title(&t.prompt))
+                                {
+                                    apply_devin_thread_update(
+                                        &app,
+                                        &thread_id,
+                                        Some(sid),
+                                        Some(&first_title),
+                                        true,
+                                    );
+                                    prompt_title_applied = true;
+                                }
                             }
-                        }
-                        if last_turns.as_ref() != Some(&turns) {
-                            had_activity = true;
-                            session.touch_activity();
-                            let _ = app.emit(
-                                EV_TERMINAL_AGY_TURNS,
-                                serde_json::json!({
-                                    "threadId": &thread_id,
-                                    "conversationId": sid,
-                                    "turns": &turns,
-                                }),
-                            );
-                            last_turns = Some(turns);
+                            if last_turns.as_ref() != Some(&turns) {
+                                had_activity = true;
+                                session.touch_activity();
+                                let _ = app.emit(
+                                    EV_TERMINAL_AGY_TURNS,
+                                    serde_json::json!({
+                                        "threadId": &thread_id,
+                                        "conversationId": sid,
+                                        "turns": &turns,
+                                    }),
+                                );
+                                last_turns = Some(turns);
+                            }
                         }
                     }
 
                     if bind_conversation
                         && !summary_title_applied
                         && (turn_completed
-                            || last_turns.as_ref().is_some_and(|t| t.iter().any(|x| x.response.is_some())))
+                            || last_turns
+                                .as_ref()
+                                .is_some_and(|t| t.iter().any(|x| x.response.is_some())))
                         && title_attempts < 3
                         && last_title_probe
                             .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3))
@@ -4026,7 +4978,9 @@ fn spawn_devin_session_watcher(
                 manager.clear_agy_session(&app, &session_id);
                 break;
             }
-            let busy = had_activity || current_phase.is_some_and(AgyAgentPhase::is_running);
+            let busy = had_activity
+                || current_phase.is_some_and(AgyAgentPhase::is_running)
+                || (wire_log_path.is_some() && !wire_tracker.session_ready && quiet_ticks < 24);
             if busy {
                 quiet_ticks = 0;
             } else {
@@ -4039,6 +4993,9 @@ fn spawn_devin_session_watcher(
                     quiet_ticks = 0;
                 }
             }
+        }
+        if let Some(wp) = wire_log_path {
+            let _ = std::fs::remove_file(wp);
         }
     });
 }
@@ -4208,6 +5165,7 @@ fn spawn_agy_session_watcher(
                                         .into_owned();
                                     carry.drain(..complete_end);
                                     model_gate.observe_log(&text);
+                                    let prev_turn_errored = watcher_ctx.turn_errored;
                                     observe_agy_log_context(&text, &mut watcher_ctx);
                                     if let Some(raw_phase) =
                                         extract_agy_log_phase_signal(&text, seen_any_phase)
@@ -4217,6 +5175,10 @@ fn spawn_agy_session_watcher(
                                         let adjusted_phase = if raw_phase == AgyAgentPhase::Idle
                                             && (last_task_count.unwrap_or(0) > 0
                                                 || last_subagent_count.unwrap_or(0) > 0)
+                                        {
+                                            AgyAgentPhase::ToolUse
+                                        } else if raw_phase == AgyAgentPhase::Error
+                                            && last_subagent_count.unwrap_or(0) > 0
                                         {
                                             AgyAgentPhase::ToolUse
                                         } else {
@@ -4239,10 +5201,44 @@ fn spawn_agy_session_watcher(
                                                 },
                                             );
                                         }
+                                    } else if watcher_ctx.turn_errored != prev_turn_errored {
+                                        if let Some(ref snap) = last_state_snap {
+                                            if matches!(
+                                                snap.raw_state,
+                                                Some(AgyRawAgentState::Idle | AgyRawAgentState::Reviewing)
+                                            ) {
+                                                if let Some((resolved_phase, coordinator_busy)) =
+                                                    resolve_agy_effective_state(snap, watcher_ctx)
+                                                {
+                                                    if let Some(effective) =
+                                                        model_gate.filter_phase(resolved_phase, now)
+                                                    {
+                                                        seen_any_phase = true;
+                                                        current_phase = Some(effective);
+                                                        manager.apply_agy_state(
+                                                            &app,
+                                                            &session_id,
+                                                            &thread_id,
+                                                            effective,
+                                                            AgyLiveStateUpdate {
+                                                                task_count: Some(snap.task_count),
+                                                                subagent_count: Some(snap.subagent_count),
+                                                                coordinator_busy: Some(coordinator_busy),
+                                                                has_swarm: last_has_swarm.then_some(true),
+                                                                model_label: snap.model_label.clone(),
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     if bind_conversation {
                                         for cid in extract_agy_conversation_ids(&text) {
                                             if active_conv_id.as_deref() != Some(cid.as_str()) {
+                                                if active_conv_id.is_some() {
+                                                    watcher_ctx.turn_errored = false;
+                                                }
                                                 active_conv_id = Some(cid.clone());
                                                 prompt_title_applied = false;
                                                 summary_title_applied = false;
@@ -4326,6 +5322,9 @@ fn spawn_agy_session_watcher(
                 if bind_conversation {
                     if let Some(cid) = snap.conversation_id.as_deref() {
                         if active_conv_id.as_deref() != Some(cid) {
+                            if active_conv_id.is_some() {
+                                watcher_ctx.turn_errored = false;
+                            }
                             active_conv_id = Some(cid.to_string());
                             prompt_title_applied = false;
                             summary_title_applied = false;
@@ -4569,7 +5568,8 @@ fn spawn_agy_session_watcher(
             let busy = had_activity
                 || model_gate.is_holding_idle(now)
                 || current_phase.is_some_and(AgyAgentPhase::is_running)
-                || last_task_count.unwrap_or(0) > 0
+                || (current_phase != Some(AgyAgentPhase::Error)
+                    && last_task_count.unwrap_or(0) > 0)
                 || last_subagent_count.unwrap_or(0) > 0;
             if busy {
                 quiet_ticks = 0;
@@ -4699,6 +5699,10 @@ fn terminal_proxy_env(
 fn apply_terminal_env(command: &mut CommandBuilder, cli: Option<TerminalCliKind>) {
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    // 明确标识现代 xterm.js 终端宿主管线，避免 Windows ConPTY 下 Devin CLI 等 TUI 误判为旧版 conhost
+    // 并弹出 "Unsupported terminal — Windows Console Host (conhost) has limited support" 警告。
+    command.env("TERM_PROGRAM", "Nova");
+    command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     // xterm.js 按 1 列渲染 ○ / ● / … / 框线等 East Asian Ambiguous 符号；
     // 中文 Windows（CP 936 / zh-CN）下 Go 的 go-runewidth（BubbleTea / agy）默认按 2 列估算，
     // 统一置 0 可避免窄栏内联重绘时行宽与光标列位漂移导致的覆盖乱码。
@@ -5396,17 +6400,26 @@ pub async fn terminal_create(
     };
 
     if let Some(program) = direct_devin_program {
+        let wire_log_path = if thread_id.is_some() {
+            let log_dir = state.config_dir.join("terminal-devin-logs");
+            let _ = std::fs::create_dir_all(&log_dir);
+            Some(log_dir.join(format!("{id}.wire.jsonl")))
+        } else {
+            None
+        };
         let resume_for_spawn = devin_resume_id.clone();
         let model_for_spawn = agy_model.clone();
         let program_for_spawn = program.clone();
         let cwd_for_spawn = cwd.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let wire_for_spawn = wire_log_path.clone();
+        let spawn_result = tauri::async_runtime::spawn_blocking(move || {
             let command = devin_command(
                 &program_for_spawn,
                 &cwd_for_spawn,
                 bypass_permissions,
                 model_for_spawn.as_deref(),
                 resume_for_spawn.as_deref(),
+                wire_for_spawn.as_deref(),
             )?;
             start_with_kind(
                 manager_ref,
@@ -5419,7 +6432,14 @@ pub async fn terminal_create(
             )
         })
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())
+        .and_then(|res| res);
+        if let Err(err) = spawn_result {
+            if let Some(wp) = wire_log_path {
+                let _ = std::fs::remove_file(wp);
+            }
+            return Err(err);
+        }
 
         if let Some(tid) = thread_id {
             let bind_conversation = allow_resume.unwrap_or(false) || !has_saved_devin_id;
@@ -5433,9 +6453,12 @@ pub async fn terminal_create(
                     program,
                     cwd,
                     devin_cli_root,
+                    wire_log_path,
                     devin_resume_id,
                     bind_conversation,
                 );
+            } else if let Some(wp) = wire_log_path {
+                let _ = std::fs::remove_file(wp);
             }
         }
         return Ok(TerminalCreateResult {
@@ -5501,6 +6524,13 @@ pub async fn terminal_create(
     } else {
         None
     };
+    let devin_wire_log_path = if thread_id.is_some() && devin_watch_program.is_some() {
+        let log_dir = state.config_dir.join("terminal-devin-logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        Some(log_dir.join(format!("{id}.wire.jsonl")))
+    } else {
+        None
+    };
     let shell_cli_kind = if thread_id.is_some() && agy_log_path.is_some() {
         Some(TerminalCliKind::Antigravity)
     } else if thread_id.is_some() && devin_watch_program.is_some() {
@@ -5513,10 +6543,11 @@ pub async fn terminal_create(
     let log_for_spawn = agy_log_path.clone();
     let settings_for_spawn = agy_settings_path.clone();
     let state_for_spawn = agy_state_path.clone();
+    let devin_wire_for_spawn = devin_wire_log_path.clone();
     let automation_for_spawn = automation_endpoint.clone();
     let orchestrator_ctx_for_spawn = orchestrator_context.clone();
     let cwd_for_spawn = cwd.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let shell_spawn_result = tauri::async_runtime::spawn_blocking(move || {
         let mut command = shell_command(&shell, &args, &cwd_for_spawn)?;
         apply_terminal_env(&mut command, env_cli_kind);
         if let Some(home) = account_home.as_deref() {
@@ -5546,6 +6577,9 @@ pub async fn terminal_create(
         if let Some(ref state_path) = state_for_spawn {
             apply_agy_state_env(&mut command, state_path);
         }
+        if let Some(ref wire_path) = devin_wire_for_spawn {
+            command.env(DEVIN_WIRE_LOG_ENV_VAR, wire_path);
+        }
         start_with_kind(
             manager_ref,
             id_for_spawn,
@@ -5557,7 +6591,14 @@ pub async fn terminal_create(
         )
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())
+    .and_then(|res| res);
+    if let Err(err) = shell_spawn_result {
+        if let Some(wp) = devin_wire_log_path {
+            let _ = std::fs::remove_file(wp);
+        }
+        return Err(err);
+    }
 
     let alt_screen = agy_settings_path.is_some();
     if let (Some(tid), Some(log_path)) = (thread_id.as_ref(), agy_log_path) {
@@ -5594,9 +6635,12 @@ pub async fn terminal_create(
                 program,
                 cwd,
                 devin_cli_root,
+                devin_wire_log_path,
                 devin_resume_id,
                 bind_conversation,
             );
+        } else if let Some(wp) = devin_wire_log_path {
+            let _ = std::fs::remove_file(wp);
         }
     }
     Ok(TerminalCreateResult {
@@ -8478,39 +9522,46 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         );
 
         let t0 = std::time::Instant::now();
-        assert!(should_discover_devin_logs(false, false, None, t0));
+        assert!(should_discover_devin_logs(0, false, None, t0));
         assert!(!should_discover_devin_logs(
-            false,
+            0,
             false,
             Some(t0),
             t0 + std::time::Duration::from_millis(500)
         ));
         assert!(should_discover_devin_logs(
+            0,
             false,
+            Some(t0),
+            t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_EMPTY_SECS)
+        ));
+        // 仅发现 1 份日志（父 REPL 日志）时仍保持 1s 快速发现，避免遗漏子 ACP 日志 30s 盲区
+        assert!(should_discover_devin_logs(
+            1,
             false,
             Some(t0),
             t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_EMPTY_SECS)
         ));
         assert!(!should_discover_devin_logs(
-            true,
+            2,
             true,
             Some(t0),
             t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_TRACKED_SECS - 1)
         ));
         assert!(should_discover_devin_logs(
-            true,
+            2,
             true,
             Some(t0),
             t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_TRACKED_SECS)
         ));
         assert!(!should_discover_devin_logs(
-            true,
+            2,
             false,
             Some(t0),
             t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_IDLE_SECS - 1)
         ));
         assert!(should_discover_devin_logs(
-            true,
+            2,
             false,
             Some(t0),
             t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_IDLE_SECS)
@@ -9177,5 +10228,375 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         assert_eq!(frame, b"\x1b[200~/tmp/my shot.png\x1b[201~");
         assert!(build_bracketed_paste_path_frame("/tmp/bad\x1b[201~x.png").is_none());
         assert!(build_bracketed_paste_path_frame("/tmp/bad\n.png").is_none());
+    }
+
+    #[test]
+    fn apply_terminal_env_sets_nova_term_program_and_devin_wire_log() {
+        let mut devin_cmd = CommandBuilder::new("devin");
+        apply_terminal_env(&mut devin_cmd, Some(TerminalCliKind::Devin));
+        assert_eq!(devin_cmd.get_env("TERM_PROGRAM"), Some(std::ffi::OsStr::new("Nova")));
+        assert_eq!(
+            devin_cmd.get_env("TERM_PROGRAM_VERSION"),
+            Some(std::ffi::OsStr::new(env!("CARGO_PKG_VERSION")))
+        );
+        for (key, value) in crate::path_env::DEVIN_DIRECT_ENV {
+            assert_eq!(devin_cmd.get_env(key), Some(std::ffi::OsStr::new(value)));
+        }
+
+        let mut shell_cmd = CommandBuilder::new("pwsh");
+        apply_terminal_env(&mut shell_cmd, None);
+        assert_eq!(shell_cmd.get_env("TERM_PROGRAM"), Some(std::ffi::OsStr::new("Nova")));
+
+        let cwd = tempfile::tempdir().unwrap();
+        let wire_path = cwd.path().join("session.wire.jsonl");
+        let built = devin_command(
+            Path::new("devin"),
+            cwd.path(),
+            true,
+            Some("swe-2-flash"),
+            None,
+            Some(&wire_path),
+        )
+        .unwrap();
+        assert_eq!(
+            built.get_env(DEVIN_WIRE_LOG_ENV_VAR),
+            Some(wire_path.as_os_str())
+        );
+        assert_eq!(built.get_env("TERM_PROGRAM"), Some(std::ffi::OsStr::new("Nova")));
+    }
+
+    #[test]
+    fn devin_wire_tracker_handles_lifecycle_streaming_ask_steer_cancel_error_and_switch() {
+        let mut tracker = DevinWireTracker::new(None);
+
+        // 1. 冷启动：收到 config_option_update + available_commands_update，会话尚未落盘
+        let d1 = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","category":"model","currentValue":"swe-2-flash-medium","options":[{"label":"SWE","options":[{"value":"swe-2-flash-medium","name":"SWE-2 Flash Medium"}]}]}]}}"#,
+        );
+        assert!(d1.model_changed);
+        assert_eq!(tracker.model_label.as_deref(), Some("SWE-2 Flash Medium"));
+        assert_eq!(tracker.persisted_session_id(), None);
+        assert_eq!(d1.phase, None);
+
+        let d2 = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"shortcuts"}]}}"#,
+        );
+        assert_eq!(d2.phase, Some(AgyAgentPhase::Idle));
+        assert_eq!(tracker.persisted_session_id(), None, "空闲会话不应提前落盘持久化 sessionId");
+
+        // 2. 用户发消息 -> 进入 Working 并标记会话已持久化
+        let d3 = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"只看最近一个commit就可以了"},"_meta":{"cognition.ai/clientMessageId":"u1","cognition.ai/timestamp":"2026-12-09T09:00:00Z"}}}"#,
+        );
+        assert_eq!(d3.phase, Some(AgyAgentPhase::Working));
+        assert!(d3.turns_changed);
+        assert_eq!(tracker.persisted_session_id(), Some("tabby-trilby"));
+        assert_eq!(tracker.turns.len(), 1);
+        assert_eq!(tracker.turns[0].prompt, "只看最近一个commit就可以了");
+
+        // 3. 工具调用 -> 权限审批 -> 批准继续 -> ask_user_question -> 回答恢复
+        let d_tool = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"bash","status":"pending"}}"#,
+        );
+        assert_eq!(d_tool.phase, Some(AgyAgentPhase::ToolUse));
+
+        let d_perm = tracker.ingest_line(
+            r#"{"method":"session/request_permission","params":{"toolCall":{"toolCallId":"tc-1"},"options":["allow","deny"]}}"#,
+        );
+        assert_eq!(d_perm.phase, Some(AgyAgentPhase::Reviewing));
+
+        let d_run = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","title":"bash","status":"in_progress"}}"#,
+        );
+        assert_eq!(d_run.phase, Some(AgyAgentPhase::ToolUse));
+
+        let d_ask = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"tool_call","toolCallId":"tc-ask","title":"ask_user_question","status":"pending","rawInput":{"questions":[{"question":"要包含合并提交吗？","options":["包含","排除"]}]}}}"#,
+        );
+        assert_eq!(d_ask.phase, Some(AgyAgentPhase::Reviewing));
+        assert!(d_ask.turns_changed);
+        assert_eq!(tracker.turns[0].asks.len(), 1);
+        assert_eq!(tracker.turns[0].asks[0].status, AgyAskStatus::Pending);
+
+        let d_ask_done = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-ask","title":"ask_user_question","status":"completed","rawOutput":{"type":"text","text":"User answered: 排除"}}}"#,
+        );
+        assert_eq!(d_ask_done.phase, Some(AgyAgentPhase::Working));
+        assert_eq!(tracker.turns[0].asks[0].status, AgyAskStatus::Answered);
+
+        // 4. 流式回复（保留 chunk 前导空格）+ 回合中引导（Steer）+ 双击 Esc 取消
+        let d_c1 = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"},"_meta":{"cognition.ai/streamingMessageId":"m1"}}}"#,
+        );
+        assert!(d_c1.turns_changed);
+        let d_c2 = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" world"},"_meta":{"cognition.ai/streamingMessageId":"m1"}}}"#,
+        );
+        assert!(d_c2.turns_changed);
+        assert_eq!(tracker.turns[0].response.as_deref(), Some("Hello world"));
+
+        let d_steer = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"只要标题和哈希"},"_meta":{"cognition.ai/clientMessageId":"u2"}}}"#,
+        );
+        assert!(d_steer.turns_changed);
+        assert_eq!(tracker.turns.len(), 2);
+
+        let d_cancel = tracker.ingest_line(
+            r#"{"cause":"cancelled","stats":{"modelLabel":"SWE-2 Flash Medium"}}"#,
+        );
+        assert_eq!(d_cancel.phase, Some(AgyAgentPhase::Idle));
+        assert!(d_cancel.turn_stopped);
+        assert_eq!(tracker.turns.len(), 2, "取消回合后世界线记录不应丢失");
+
+        // 5. 标题同步与额度耗尽错误态（且后续 daemon idle 不覆盖 Error）
+        let d_t1 = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"session_info_update","title":"只看最近一个commit就可以了"}}"#,
+        );
+        assert_eq!(d_t1.title.as_deref(), Some("只看最近一个commit就可以了"));
+        let d_t2 = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"session_info_update","title":"Inspect Latest Commit"}}"#,
+        );
+        assert_eq!(d_t2.title.as_deref(), Some("Inspect Latest Commit"));
+        assert_eq!(tracker.title_updates, 2);
+
+        let _ = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"session_info_update","_meta":{"cognition.ai/daemon/sessionStatus":{"held":true,"state":"working"}}}}"#,
+        );
+        let d_err = tracker.ingest_line(
+            r#"{"cause":"quota_exhausted","stats":{"modelLabel":"SWE-2.1 Max"}}"#,
+        );
+        assert_eq!(d_err.phase, Some(AgyAgentPhase::Error));
+        assert!(d_err.model_changed);
+        assert_eq!(tracker.model_label.as_deref(), Some("SWE-2.1 Max"));
+
+        let d_trailing_idle = tracker.ingest_line(
+            r#"{"sessionId":"tabby-trilby","update":{"sessionUpdate":"session_info_update","_meta":{"cognition.ai/daemon/sessionStatus":{"held":false,"state":"idle"}}}}"#,
+        );
+        assert_eq!(d_trailing_idle.phase, None);
+        assert_eq!(tracker.phase, Some(AgyAgentPhase::Error));
+
+        // 6. 会话内 /new 切换到新 sessionId 时重置状态与世界线
+        let d_switch = tracker.ingest_line(
+            r#"{"sessionId":"fresh-session","update":{"sessionUpdate":"config_option_update","configOptions":[]}}"#,
+        );
+        assert!(d_switch.session_reset);
+        assert!(tracker.turns.is_empty());
+        assert_eq!(tracker.persisted_session_id(), None);
+        assert!(!tracker.session_ready);
+    }
+
+    #[test]
+    fn devin_wire_tracker_resume_replay_hydrates_turns_without_false_working() {
+        let mut tracker = DevinWireTracker::new(Some("resumed-sid".into()));
+        let d1 = tracker.ingest_line(
+            r#"{"sessionId":"resumed-sid","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"swe-2-1","options":[{"value":"swe-2-1","name":"SWE-2.1"}]}]}}"#,
+        );
+        assert!(d1.model_changed);
+        assert_eq!(tracker.persisted_session_id(), Some("resumed-sid"));
+
+        // available_commands_update 到达前的历史回放只恢复 turns，不能误触发 Working
+        let d2 = tracker.ingest_line(
+            r#"{"sessionId":"resumed-sid","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"历史问题"},"_meta":{"cognition.ai/eventId":"e1","cognition.ai/timestamp":"2026-12-08T10:00:00Z"}}}"#,
+        );
+        assert_eq!(d2.phase, None);
+        assert!(d2.turns_changed);
+
+        let d3 = tracker.ingest_line(
+            r#"{"sessionId":"resumed-sid","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"历史回复"},"_meta":{"cognition.ai/eventId":"e2","cognition.ai/timestamp":"2026-12-08T10:00:05Z"}}}"#,
+        );
+        assert_eq!(d3.phase, None);
+        assert_eq!(tracker.turns.len(), 1);
+        assert_eq!(tracker.turns[0].response.as_deref(), Some("历史回复"));
+
+        let d4 = tracker.ingest_line(
+            r#"{"sessionId":"resumed-sid","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}"#,
+        );
+        assert_eq!(d4.phase, Some(AgyAgentPhase::Idle));
+    }
+
+    #[test]
+    fn devin_3000_16_log_fallback_patterns() {
+        assert_eq!(
+            parse_devin_log_line(
+                "2026-12-09T09:12:31Z INFO chisel_acp_client: ACP agent child spawned and initialized",
+                None
+            ),
+            (None, Some(AgyAgentPhase::Idle))
+        );
+        assert_eq!(
+            parse_devin_log_line(
+                "2026-12-09T09:12:40Z INFO chisel_core::translator: ask_user_question: eliciting answers from user",
+                Some(AgyAgentPhase::Working)
+            ),
+            (None, Some(AgyAgentPhase::Reviewing))
+        );
+        assert_eq!(
+            parse_devin_log_line(
+                "2026-12-09T09:12:42Z INFO chisel_core::translator: Permission decision for tool exec: auto-approved by bypass mode",
+                Some(AgyAgentPhase::Working)
+            ),
+            (None, Some(AgyAgentPhase::ToolUse))
+        );
+        assert_eq!(
+            parse_devin_log_line(
+                "2026-12-09T09:12:43Z INFO chisel_core::translator: Permission decision for tool list_dir: hidden tool auto-approved",
+                Some(AgyAgentPhase::Working)
+            ),
+            (None, Some(AgyAgentPhase::ToolUse))
+        );
+        assert_eq!(
+            parse_devin_log_line(
+                "2026-12-09T09:12:45Z INFO chisel_core::translator: User rejected tool permission: exec",
+                Some(AgyAgentPhase::Reviewing)
+            ),
+            (None, Some(AgyAgentPhase::Working))
+        );
+    }
+
+    #[test]
+    fn agy_quota_exhausted_error_overrides_background_task_and_recovers_cleanly() {
+        let err_line = "E1209 17:20:45.087077   95543 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.\n";
+        let mut ctx = AgyWatcherContext::default();
+        observe_agy_log_context(err_line, &mut ctx);
+        assert!(ctx.turn_errored);
+        assert_eq!(
+            extract_agy_log_phase_signal(err_line, true),
+            Some(AgyAgentPhase::Error)
+        );
+
+        // 即使仍有后台常驻任务（如 vite dev server，task_count=1），额度耗尽后也必须进入 Error 而非永久卡在 ToolUse
+        let idle_with_bg_task = parse_agy_state_snapshot(
+            r#"{"agent_state":"idle","task_count":1,"subagents":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_agy_effective_state(&idle_with_bg_task, ctx),
+            Some((AgyAgentPhase::Error, false))
+        );
+
+        // 带未审阅产物的 reviewing 快照同样应收敛到 Error
+        let reviewing_artifact_bg = parse_agy_state_snapshot(
+            r#"{"agent_state":"reviewing","artifact_count":2,"task_count":1,"subagents":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_agy_effective_state(&reviewing_artifact_bg, ctx),
+            Some((AgyAgentPhase::Error, false))
+        );
+
+        // 若仍有活跃子代理在跑，暂保持 ToolUse，子代理全部结束后再收敛为 Error
+        let with_active_subagent = parse_agy_state_snapshot(
+            r#"{"agent_state":"idle","task_count":1,"subagents":[{"name":"research","role":"Codebase Researcher","status":"running"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_agy_effective_state(&with_active_subagent, ctx),
+            Some((AgyAgentPhase::ToolUse, false))
+        );
+
+        // 若同一段日志中后续已有 streamGenerateContent 成功响应（如仅子代理报错但主代理恢复），不误判为 Error
+        let recovered_chunk = format!(
+            "{err_line}I1209 17:20:50.100 100 http_helpers.go:816] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x1 ResponseID: req_ok\n"
+        );
+        assert_eq!(
+            extract_agy_log_phase_signal(&recovered_chunk, true),
+            Some(AgyAgentPhase::Working)
+        );
+        observe_agy_log_context(&recovered_chunk, &mut ctx);
+        assert!(!ctx.turn_errored);
+        assert_eq!(
+            resolve_agy_effective_state(&idle_with_bg_task, ctx),
+            Some((AgyAgentPhase::ToolUse, false))
+        );
+
+        // 再次报错后，用户切换模型并发出新消息时也清除错误态
+        observe_agy_log_context(err_line, &mut ctx);
+        assert!(ctx.turn_errored);
+        observe_agy_log_context(
+            "I1209 17:25:00.000 100 server.go:1] Forwarding user message to conversation bb0f16c2-aeb0-48ae-a77f-94b70b3975c7\n",
+            &mut ctx,
+        );
+        assert!(!ctx.turn_errored);
+    }
+
+    #[test]
+    fn reconcile_agy_turns_with_live_task_count_trims_stale_timers_and_oldest_tasks() {
+        let make_task = |id: &str, short_id: &str, cmd: &str, started_at: i64| AgyBackgroundTask {
+            id: id.to_string(),
+            short_id: short_id.to_string(),
+            command: cmd.to_string(),
+            running: true,
+            started_at: Some(started_at),
+            status: Some("running".to_string()),
+        };
+        let mut turns = vec![
+            AgyTurn {
+                index: 1,
+                prompt: "启动预览".into(),
+                images: Vec::new(),
+                prompt_timestamp: 1_000,
+                response: None,
+                response_timestamp: None,
+                model: None,
+                responses: Vec::new(),
+                asks: Vec::new(),
+                background_tasks: vec![
+                    make_task("c/task-52", "52", "Timer: 20s, Prompt: check build", 1_000),
+                    make_task("c/task-146", "146", "npx.cmd vite --config old", 2_000),
+                ],
+            },
+            AgyTurn {
+                index: 2,
+                prompt: "重启预览".into(),
+                images: Vec::new(),
+                prompt_timestamp: 3_000,
+                response: None,
+                response_timestamp: None,
+                model: None,
+                responses: Vec::new(),
+                asks: Vec::new(),
+                background_tasks: vec![make_task(
+                    "c/task-161",
+                    "161",
+                    "npx.cmd vite --config web",
+                    5_000,
+                )],
+            },
+        ];
+
+        // live_task_count = None 时保持原状
+        reconcile_agy_turns_with_live_task_count(&mut turns, None);
+        assert!(turns[0].background_tasks[0].running);
+        assert!(turns[0].background_tasks[1].running);
+        assert!(turns[1].background_tasks[0].running);
+
+        // live_task_count = Some(1) 时优先结算过期计时器与较旧的 vite，仅保留最新的 #161
+        reconcile_agy_turns_with_live_task_count(&mut turns, Some(1));
+        assert!(!turns[0].background_tasks[0].running);
+        assert_eq!(turns[0].background_tasks[0].status.as_deref(), Some("completed"));
+        assert!(!turns[0].background_tasks[1].running);
+        assert_eq!(turns[0].background_tasks[1].status.as_deref(), Some("completed"));
+        assert!(turns[1].background_tasks[0].running);
+        assert_eq!(turns[1].background_tasks[0].status.as_deref(), Some("running"));
+
+        // 即使一次性计时器启动时间较晚，超出 live_task_count 时仍优先被结算
+        let mut timer_later = vec![AgyTurn {
+            index: 1,
+            prompt: "测试".into(),
+            images: Vec::new(),
+            prompt_timestamp: 1_000,
+            response: None,
+            response_timestamp: None,
+            model: None,
+            responses: Vec::new(),
+            asks: Vec::new(),
+            background_tasks: vec![
+                make_task("c/task-1", "1", "npm run dev", 1_000),
+                make_task("c/task-2", "2", "Timer: 10s, Prompt: ping", 9_000),
+            ],
+        }];
+        reconcile_agy_turns_with_live_task_count(&mut timer_later, Some(1));
+        assert!(timer_later[0].background_tasks[0].running);
+        assert!(!timer_later[0].background_tasks[1].running);
     }
 }

@@ -44,6 +44,8 @@ export function TerminalComposer(props: {
   waitingAsk?: boolean;
   running?: boolean;
   supportsSteer?: boolean;
+  steerKeyLabel?: string;
+  stopTitle?: string;
   swarmParked?: boolean;
   swarm?: DerivedAgySwarmDisplay | null;
   onToggleSwarmBoard?: () => void;
@@ -538,6 +540,7 @@ export function TerminalComposer(props: {
   };
 
   const cliLabel = () => props.cliLabel ?? "反重力 CLI";
+  const steerKeyLabel = () => props.steerKeyLabel ?? "Alt+M";
   const target = () => props.agy ? cliLabel() : "终端";
   const queuedCount = () => props.queuedItems?.length ?? 0;
   const hintText = () => {
@@ -560,7 +563,7 @@ export function TerminalComposer(props: {
     if (queuedCount() > 0 && props.running && props.supportsSteer) {
       return props.swarmParked
         ? `已排队 ${queuedCount()} 条 · 输入为空时按 Enter 直接发给协调者`
-        : `已排队 ${queuedCount()} 条 · 输入为空时按 Enter 立即引导（Alt+M）`;
+        : `已排队 ${queuedCount()} 条 · 输入为空时按 Enter 立即引导（${steerKeyLabel()}）`;
     }
     if (props.swarmParked) {
       return "蜂群成员后台执行中 · 可点看板查看进度、点管理打开 /agents，或点右侧停止按钮中止蜂群";
@@ -776,7 +779,7 @@ export function TerminalComposer(props: {
                           ? props.supportsSteer
                             ? props.swarmParked
                               ? "立即发送给协调者（Enter）"
-                              : "立即作为引导发送（Alt+M）"
+                              : `立即作为引导发送（${steerKeyLabel()}）`
                             : "等待当前轮次结束后自动发送"
                           : "立即发送"
                     }
@@ -869,7 +872,11 @@ export function TerminalComposer(props: {
                 type="button"
                 class="composer-btn stop"
                 disabled={!props.terminalReady}
-                title={props.swarmParked ? "停止蜂群（中止后台成员并恢复会话）" : "停止当前任务（向 CLI 发送 Esc）"}
+                title={
+                  props.swarmParked
+                    ? "停止蜂群（中止后台成员并恢复会话）"
+                    : (props.stopTitle || "停止当前任务（向 CLI 发送 Esc）")
+                }
                 aria-label={props.swarmParked ? "停止蜂群协作" : "停止当前任务"}
                 onClick={() => props.onStop()}
               >

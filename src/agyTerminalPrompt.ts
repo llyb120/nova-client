@@ -334,6 +334,14 @@ export function buildAgyAskSkipSteps(questionCount: number): TerminalKeyStep[] {
   }));
 }
 
+/** Devin CLI 运行中按两次 Esc 中断（`Cancel agent (esc twice)`），间隔 > 50ms 避开 ConPTY/crossterm 序列合并。 */
+export function buildDevinCancelSteps(): TerminalKeyStep[] {
+  return [
+    { kind: "bytes", bytes: KEY_ESC, delayAfterMs: 95 },
+    { kind: "bytes", bytes: KEY_ESC },
+  ];
+}
+
 /** 根据 `agy` TUI `AskQuestionModel` 的状态机将结构化回答编码为有序 PTY 键位步骤。 */
 export function buildAgyAskKeySteps(
   questions: Pick<AgyAskQuestion, "options" | "isMultiSelect">[],
@@ -425,11 +433,17 @@ function normalizeAgyBackgroundStatus(
   return "completed";
 }
 
+function isAgyOneShotTimerCommand(command: string): boolean {
+  const trimmed = command.trim();
+  return /^timer:/i.test(trimmed) && trimmed.slice(6).trim().length > 0;
+}
+
 /**
  * 汇总 Antigravity CLI 会话当前需要展示的后台任务（参考 Nova 原生后台任务面板规则）：
  * - 任何仍在运行中的后台任务即使跨轮次也会保持显示；
  * - 仅在会话运行中或仍有运行中后台任务时，附带展示最近一轮已结束的后台任务供展开查看；
  * - 若终端已退出或实时状态快照明确汇报 `taskCount === 0`，自动收敛掉残留的运行中状态；
+ * - 若实时 `liveTaskCount` 小于 transcript 中标记为运行中的任务数，优先结算已过期的一次性计时器与最旧任务；
  * - 若实时状态快照汇报的运行中任务数大于 transcript 已落盘数（例如 Ctrl+B 刚转入后台），
  *   补充占位条目，确保面板与终端底部状态栏同步可见。
  */
@@ -469,11 +483,11 @@ export function deriveAgyBackgroundTasks(
     }
   }
 
-  const runningEntries: DerivedAgyBackgroundTask[] = [];
+  let runningEntries: { task: DerivedAgyBackgroundTask; turnIndex: number }[] = [];
   const latestTurnFinished: DerivedAgyBackgroundTask[] = [];
   for (const entry of byId.values()) {
     if (entry.task.running) {
-      runningEntries.push(entry.task);
+      runningEntries.push(entry);
     } else if (entry.turnIndex === lastTurnIdx) {
       latestTurnFinished.push(entry.task);
     }
@@ -483,11 +497,47 @@ export function deriveAgyBackgroundTasks(
     options.terminalReady && typeof options.liveTaskCount === "number" && options.liveTaskCount > 0
       ? Math.floor(options.liveTaskCount)
       : 0;
-  if (liveCount > runningEntries.length) {
-    const missing = liveCount - runningEntries.length;
+  if (liveCount > 0 && runningEntries.length > liveCount) {
+    const excess = runningEntries.length - liveCount;
+    const settledIds = new Set(
+      runningEntries
+        .map((entry, order) => ({
+          entry,
+          order,
+          isTimer: isAgyOneShotTimerCommand(entry.task.command),
+          startedAt: entry.task.startedAt ?? 0,
+        }))
+        .sort(
+          (a, b) =>
+            Number(b.isTimer) - Number(a.isTimer) ||
+            a.startedAt - b.startedAt ||
+            a.entry.turnIndex - b.entry.turnIndex ||
+            a.order - b.order,
+        )
+        .slice(0, excess)
+        .map((x) => x.entry.task.id),
+    );
+    const kept: { task: DerivedAgyBackgroundTask; turnIndex: number }[] = [];
+    for (const entry of runningEntries) {
+      if (settledIds.has(entry.task.id)) {
+        entry.task.running = false;
+        entry.task.status = "completed";
+        if (entry.turnIndex === lastTurnIdx) {
+          latestTurnFinished.push(entry.task);
+        }
+      } else {
+        kept.push(entry);
+      }
+    }
+    runningEntries = kept;
+  }
+
+  const runningTasks = runningEntries.map((entry) => entry.task);
+  if (liveCount > runningTasks.length) {
+    const missing = liveCount - runningTasks.length;
     for (let i = 0; i < missing; i += 1) {
       const idx = i + 1;
-      runningEntries.push({
+      runningTasks.push({
         id: `live-bg-${idx}`,
         shortId: missing === 1 ? "后台" : `后台${idx}`,
         command: "后台任务运行中（点击管理在终端打开 /tasks）",
@@ -498,8 +548,8 @@ export function deriveAgyBackgroundTasks(
     }
   }
 
-  const showFinished = options.running || runningEntries.length > 0;
-  const merged = showFinished ? [...runningEntries, ...latestTurnFinished] : [];
+  const showFinished = options.running || runningTasks.length > 0;
+  const merged = showFinished ? [...runningTasks, ...latestTurnFinished] : [];
   return merged.sort(
     (a, b) =>
       Number(b.running) - Number(a.running) ||
@@ -582,6 +632,20 @@ const AGY_UI_SLASH_COMMANDS = new Set([
   "/theme",
   "/vim",
   "/copy",
+  // Devin CLI 常见控制类斜杠命令（带参数时同样属于界面/会话控制，不启动模型对话轮次）
+  "/shortcuts",
+  "/billing",
+  "/context",
+  "/session-stats",
+  "/workspace",
+  "/add-dir",
+  "/undo-add-dir",
+  "/remove-dir",
+  "/rename",
+  "/share",
+  "/bug",
+  "/new",
+  "/cloud",
 ]);
 
 /**

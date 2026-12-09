@@ -691,3 +691,76 @@ test("findActivePendingAgyAsk skips trailing empty turns while respecting newer 
   ];
   assert.equal(findActivePendingAgyAsk(answeredSameTurn), null);
 });
+
+test("buildDevinCancelSteps emits double Esc with safe spacing and Devin slash commands are classified accurately", () => {
+  const { buildDevinCancelSteps, isAgySlashUiCommand } = loadModule(new Map());
+
+  const cancelSteps = buildDevinCancelSteps();
+  assert.deepEqual(summarizeSteps(cancelSteps), [
+    { kind: "bytes", bytes: [0x1b], delayAfterMs: 95 },
+    { kind: "bytes", bytes: [0x1b], delayAfterMs: undefined },
+  ]);
+
+  // Devin control slash commands with or without arguments stay UI commands (do not create optimistic turns).
+  for (const cmd of [
+    "/shortcuts",
+    "/billing",
+    "/context",
+    "/session-stats",
+    "/workspace",
+    "/add-dir ../shared",
+    "/undo-add-dir",
+    "/remove-dir ../shared",
+    "/rename Inspect Latest Commit",
+    "/share",
+    "/bug report",
+    "/new",
+    "/cloud",
+  ]) {
+    assert.equal(isAgySlashUiCommand(cmd), true, `expected UI command: ${cmd}`);
+  }
+
+  // Prompt-bearing Devin slash commands with arguments remain normal turns.
+  for (const prompt of [
+    "/ask 最近一次提交改了什么",
+    "/plan 重构 Devin watcher",
+    "/btw 顺便看下测试覆盖",
+    "/goal 完成全部迁移",
+    "/handoff 总结当前进度",
+  ]) {
+    assert.equal(isAgySlashUiCommand(prompt), false, `expected prompt turn: ${prompt}`);
+  }
+});
+
+test("deriveAgyBackgroundTasks trims stale timers and oldest tasks when liveTaskCount is lower than transcript running count", () => {
+  const { deriveAgyBackgroundTasks } = loadModule(new Map());
+  const turns = [
+    {
+      index: 1,
+      prompt: "启动预览",
+      promptTimestamp: 1000,
+      backgroundTasks: [
+        { id: "c/task-52", shortId: "52", command: "Timer: 20s, Prompt: check build", running: true, startedAt: 1000, status: "running" },
+        { id: "c/task-146", shortId: "146", command: "npx.cmd vite --config old", running: true, startedAt: 2000, status: "running" },
+      ],
+    },
+    {
+      index: 2,
+      prompt: "重启预览",
+      promptTimestamp: 3000,
+      backgroundTasks: [
+        { id: "c/task-161", shortId: "161", command: "npx.cmd vite --config web", running: true, startedAt: 5000, status: "running" },
+      ],
+    },
+  ];
+
+  const trimmed = deriveAgyBackgroundTasks(turns, {
+    running: false,
+    terminalReady: true,
+    liveTaskCount: 1,
+  });
+  assert.deepEqual(
+    trimmed.map((t) => [t.id, t.running, t.status]),
+    [["c/task-161", true, "running"]],
+  );
+});

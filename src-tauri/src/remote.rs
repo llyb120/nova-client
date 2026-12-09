@@ -2412,7 +2412,7 @@ mod tests {
             plan_cli_remote_stop(true, None, &three_q, false, 0),
             CliRemoteStopPlan::SendEsc(1)
         );
-        // Non-Antigravity CLI (Devin) -> single Esc.
+        // Non-Antigravity CLI (Devin) -> double Esc (`Cancel agent (esc twice)`).
         assert_eq!(
             plan_cli_remote_stop(
                 false,
@@ -2421,7 +2421,7 @@ mod tests {
                 true,
                 0
             ),
-            CliRemoteStopPlan::SendEsc(1)
+            CliRemoteStopPlan::SendEsc(2)
         );
         // Active parked swarm (ToolUse, coordinator idle, background subagents > 0, no ask) -> CloseParkedSwarm.
         assert_eq!(
@@ -3574,6 +3574,10 @@ fn plan_cli_remote_stop(
         {
             return CliRemoteStopPlan::CloseParkedSwarm;
         }
+    }
+    if !is_agy_terminal {
+        // Devin CLI 默认键位要求按两次 Esc（`Cancel agent (esc twice)`）才能中断运行中的轮次。
+        return CliRemoteStopPlan::SendEsc(2);
     }
     CliRemoteStopPlan::SendEsc(1)
 }

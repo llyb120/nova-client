@@ -9,6 +9,7 @@ import {
   ALT_SCREEN_SCROLL_UP_BYTES,
   buildAgyAskKeySteps,
   buildAgyAskSkipSteps,
+  buildDevinCancelSteps,
   classifyTerminalOutboundBytes,
   computeTerminalWriteGuardDelayMs,
   consumeAltScreenWheelDelta,
@@ -286,6 +287,16 @@ const TERMINAL_MIN_CONTRAST: Record<TerminalThemeMode, number> = {
 function currentTerminalThemeMode(): TerminalThemeMode {
   const theme = typeof document !== "undefined" ? document.documentElement?.dataset?.theme : undefined;
   return isThemePref(theme) ? theme : "ink-dark";
+}
+
+function hexColorToOscRgb(hex?: string): string | null {
+  if (!hex) return null;
+  const cleaned = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-f]{6}$/i.test(cleaned)) return null;
+  const r = cleaned.slice(0, 2).toLowerCase();
+  const g = cleaned.slice(2, 4).toLowerCase();
+  const b = cleaned.slice(4, 6).toLowerCase();
+  return `rgb:${r}${r}/${g}${g}/${b}${b}`;
 }
 
 function applyTerminalTheme(terminal: Terminal, mode: TerminalThemeMode): void {
@@ -567,6 +578,21 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   terminal.onData(data => send(new TextEncoder().encode(data)));
   terminal.onBinary(data => send(Uint8Array.from(data, char => char.charCodeAt(0))));
   terminal.onResize(() => { void syncPtySize(); });
+  // 响应 OSC 10（前景色）/ OSC 11（背景色）查询，让 Devin CLI 等 TUI 正确感知 Nova 当前浅/深色主题。
+  terminal.parser.registerOscHandler(10, (data) => {
+    if (data.trim() !== "?") return false;
+    const rgb = hexColorToOscRgb(TERMINAL_THEMES[currentTerminalThemeMode()]?.foreground);
+    if (!rgb) return false;
+    send(new TextEncoder().encode(`\x1b]10;${rgb}\x1b\\`));
+    return true;
+  });
+  terminal.parser.registerOscHandler(11, (data) => {
+    if (data.trim() !== "?") return false;
+    const rgb = hexColorToOscRgb(TERMINAL_THEMES[currentTerminalThemeMode()]?.background);
+    if (!rgb) return false;
+    send(new TextEncoder().encode(`\x1b]11;${rgb}\x1b\\`));
+    return true;
+  });
   // Write-only OSC 52 clipboard handler so altscreen TUIs (e.g. agy) can copy text via terminal escape sequences.
   terminal.parser.registerOscHandler(52, (data) => {
     const sep = data.indexOf(";");
@@ -912,15 +938,17 @@ export async function sendTerminalInput(
     await tab.input;
     if (!ready()) return false;
     if (options?.submit !== false) {
-      if (tab.cliKind === "devin" && normalized && options?.submit !== "steer") {
-        // PTY 写完不代表 Devin 已消费粘贴；等输入框重绘趋稳，再单独发一次 Enter。
+      if (tab.cliKind === "devin" && normalized) {
+        // PTY 写完不代表 Devin 已消费粘贴；等输入框重绘趋稳，再单独发一次 Enter（空闲提交与运行中引导均为 Enter）。
         if (!await waitForTerminalIdleSettle(tab, { isCancelled: () => !ready() })) return false;
       } else {
         await sleep(Math.min(240, 100 + Math.floor(normalized.length / 2000) * 20));
       }
       if (!ready()) return false;
       const submitBytes =
-        options?.submit === "steer" ? new Uint8Array([0x1b, 0x6d]) : new Uint8Array([0x0d]);
+        options?.submit === "steer" && tab.cliKind !== "devin"
+          ? new Uint8Array([0x1b, 0x6d])
+          : new Uint8Array([0x0d]);
       tab.sendBytes(submitBytes);
       await tab.input;
     }
@@ -932,10 +960,14 @@ export async function sendTerminalInput(
   return tab.runInputTx(execute);
 }
 
-/** 向运行中的终端发送 Esc（0x1b）以取消当前 CLI 轮次。 */
+/** 向运行中的终端发送 Esc 中断信号（反重力 CLI 发送单次 Esc；Devin CLI 按其键位发送两次 Esc）。 */
 export function sendTerminalCancel(tab: TerminalTab): boolean {
   if (tab.disposed || tab.status() !== "running" || tab.terminal.options.disableStdin) {
     return false;
+  }
+  if (tab.cliKind === "devin") {
+    void sendTerminalKeySteps(tab, buildDevinCancelSteps());
+    return true;
   }
   tab.markCancelSent?.();
   tab.sendBytes(new Uint8Array([0x1b]));
@@ -1214,10 +1246,13 @@ export async function dispatchRemoteTerminalSend(
   }
 }
 
-/** 远程停止反重力 CLI 当前轮次（若处于多题 ask_question，按题数逐题发送 Esc）。 */
+/** 远程停止 CLI 当前轮次（反重力多题 ask_question 按题数逐题发 Esc；Devin 按两次 Esc）。 */
 export async function dispatchRemoteTerminalCancel(threadId: string): Promise<boolean> {
   const tab = activeThreadTerminalTab(threadId);
   if (!tab) return false;
+  if (tab.cliKind === "devin") {
+    return await sendTerminalKeySteps(tab, buildDevinCancelSteps());
+  }
   if (tab.cliKind === "antigravity") {
     try {
       const turns: AgyTurn[] = await api.getAgyTerminalTurns(threadId);

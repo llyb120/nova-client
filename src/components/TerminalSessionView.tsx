@@ -134,7 +134,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
   };
   const devinStatusSummary = () => {
     const parts = ["Devin CLI"];
-    if (devinModelLabel()) parts.push(devinModelLabel());
+    const modelText = agyLiveModelLabel() || devinModelLabel();
+    if (modelText) parts.push(modelText);
     if (agyBypass()) parts.push("Bypass 模式");
     return parts.join(" · ");
   };
@@ -289,6 +290,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
             clearOptimisticTimers();
             tab.setCliReady?.(true);
           } else if (isRunningAgyPhase(prev)) {
+            if (phase === "error") {
+              holdTerminalPromptQueue(tid);
+            }
             scheduleOptimisticPrune(tid);
           }
           setPhaseSessionId(tab.id);
@@ -522,6 +526,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
           scheduleOptimisticPrune(tid);
         } else if (next === "error") {
           setCompletedOnce(false);
+          if (isRunningAgyPhase(prev)) {
+            holdTerminalPromptQueue(tid);
+          }
           scheduleOptimisticPrune(tid);
         }
         setPhaseSessionId(event.payload.sessionId);
@@ -736,9 +743,19 @@ export default function TerminalSessionView(props: { threadId: string }) {
     activeTerminalTab()?.status() === "running" &&
     agyPhase() === null &&
     !state.running[props.threadId];
+  const isDevinSessionStarting = () =>
+    isDevinMode() &&
+    activeTerminalTab()?.status() === "running" &&
+    agyPhase() === null &&
+    !state.running[props.threadId];
   const isAgyStarting = () =>
-    isAgyMode() && (activeTerminalTab()?.status() === "starting" || isAgyModelStarting());
-  const canStop = () => isCoordinatorBusy() || isSwarmParked() || hasPendingOptimistic();
+    (isAgyMode() && (activeTerminalTab()?.status() === "starting" || isAgyModelStarting())) ||
+    (isDevinMode() && (activeTerminalTab()?.status() === "starting" || isDevinSessionStarting()));
+  const canStop = () =>
+    isCoordinatorBusy() ||
+    isSwarmParked() ||
+    (isDevinSession() && isActuallyRunning()) ||
+    hasPendingOptimistic();
   const isComposerRunning = () => isActuallyRunning() || hasPendingOptimistic() || isTerminalPromptPendingStart(props.threadId);
   const currentQueuedPrompts = () =>
     terminalQueuedPrompts().filter((item) => item.threadId === props.threadId);
@@ -841,14 +858,14 @@ export default function TerminalSessionView(props: { threadId: string }) {
 
   const waitForAgyStartupReady = async (tid: string, tab: TerminalTab): Promise<boolean> => {
     const agy = isAgyMode();
-    const deadline = Date.now() + (agy ? 45_000 : 6000);
+    const deadline = Date.now() + (agy ? 45_000 : 12_000);
     while (!disposedView && props.threadId === tid && activeTerminalTab() === tab && !tab.disposed) {
       if (tab.status() === "error" || tab.status() === "exited" || (tab.status() !== "running" && tab.error())) return false;
       const phase = phaseSessionId() === tab.id ? agyPhase() : null;
       if (phase === "error" && settledIdleSessionId() !== tab.id) return false;
       if (tab.status() === "running" && (settledIdleSessionId() === tab.id || isRunningAgyPhase(phase))) return true;
-      // Devin 沿用无启动信号时的兼容路径；agy 不能仅凭 PTY 存活便写入首条消息。
-      if (Date.now() >= deadline || (!agy && agyTurns().length > 0)) return !agy && tab.status() === "running";
+      // Devin 优先等待 ACP 初始化就绪；兼容无 wire 日志的旧版在超时后退回 PTY 存活判定。
+      if (Date.now() >= deadline) return !agy && tab.status() === "running";
       await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
     }
     return false;
@@ -1060,9 +1077,13 @@ export default function TerminalSessionView(props: { threadId: string }) {
     if (paths.length !== item.images.length) {
       throw new Error("部分附件未能写入终端草稿");
     }
-    // 仅在协调者自身运行中才使用 Alt+M 引导；协调者已停泊（蜂群成员后台执行中）或空闲时直接按 Enter 提交。
+    // 仅在协调者自身运行中（或 Devin 运行中）使用引导提交；AGY 蜂群停泊或空闲时直接按 Enter 提交。
     const submitMode: boolean | "steer" =
-      steerNow && untrack(isAgySession) && untrack(isCoordinatorBusy) ? "steer" : true;
+      steerNow &&
+      untrack(isCliSession) &&
+      (untrack(isDevinSession) || untrack(isCoordinatorBusy))
+        ? "steer"
+        : true;
     if (untrack(isAgySession) && paths.length > 0) {
       const partitioned = partitionAgyAttachmentPaths(paths);
       if (partitioned.nativeImagePaths.length > 0) {
@@ -1201,7 +1222,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
       default:
         return isAgyModelStarting()
           ? { label: "加载模型中…", tone: "waiting" }
-          : { label: "空闲", tone: "idle" };
+          : isDevinSessionStarting()
+            ? { label: "启动中…", tone: "waiting" }
+            : { label: "空闲", tone: "idle" };
     }
   };
 
@@ -1442,6 +1465,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   onToggleSwarmBoard={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) ? handleToggleSwarmBoard : undefined}
                   onManageSwarmAgents={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) ? handleOpenSwarmAgents : undefined}
                   onStop={canStop() ? handleStop : undefined}
+                  stopTitle={isDevinSession() ? "停止当前任务（向 Devin CLI 发送两次 Esc）" : undefined}
                   onCollapse={() => setSplitOpen(false)}
                   onHandle={bindConvHandle}
                 />
@@ -1463,7 +1487,15 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   terminalReady={terminalReady()}
                   waitingAsk={!!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error"}
                   running={isComposerRunning()}
-                  supportsSteer={isAgySession() && isActuallyRunning() && agyPhase() !== "reviewing"}
+                  supportsSteer={
+                    isActuallyRunning() &&
+                    agyPhase() !== "reviewing" &&
+                    (isDevinSession() || isAgySession())
+                  }
+                  steerKeyLabel={
+                    isDevinSession() || !isCoordinatorBusy() ? "Enter" : "Alt+M"
+                  }
+                  stopTitle={isDevinSession() ? "停止当前任务（向 Devin CLI 发送两次 Esc）" : undefined}
                   swarmParked={isSwarmParked()}
                   swarm={agySwarmDisplay()}
                   onToggleSwarmBoard={isAgySession() ? handleToggleSwarmBoard : undefined}
