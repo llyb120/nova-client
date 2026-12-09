@@ -37,12 +37,24 @@ import { mountSessionShortcuts } from "../sessionShortcuts";
 import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFilePaths";
 import { isSupportedAgentKind, type AgentKind, type Peer } from "../types";
 import { resolveSimpleModeTarget } from "../simpleMode";
-import { agentLabel, isScratch } from "../utils";
+import { agentLabel, isScratch, threadBadgeInfo } from "../utils";
 import { getThemeMeta, isGujianTheme, isNanyuanTheme } from "../themes";
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
-import { IconClue, IconFile, IconFolder, IconLogo, IconSend, IconX } from "./icons";
+import {
+  IconAntigravity,
+  IconAntigravityCli,
+  IconClue,
+  IconDevinCli,
+  IconFile,
+  IconFolder,
+  IconLogo,
+  IconLyra,
+  IconSend,
+  IconTerminal,
+  IconX,
+} from "./icons";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import { watchAltWheel } from "../modelEfforts";
 import { createNoteFlow } from "./NoteFlow";
@@ -1156,7 +1168,9 @@ export function HomeView() {
             </div>
             <div class="recent-grid">
             <For each={recent()}>
-              {(t) => (
+              {(t) => {
+                const badge = () => threadBadgeInfo(t);
+                return (
                 <button
                   class="recent-item"
                   onClick={() =>
@@ -1183,7 +1197,28 @@ export function HomeView() {
                       <Show when={t.autoScene && !t.employeeThread}>
                         <span class="agent-badge auto-mode-badge" title="自动模式会话：可按任务切换场景模型，失败时切换备用模型">自动</span>
                       </Show>
-                      <span class={`agent-badge ${t.agentKind}`}>{agentLabel(t.agentKind)}</span>
+                      <span class={`agent-badge ${badge().cls}`} title={badge().title}>
+                        <Show
+                          when={t.terminalThread}
+                          fallback={
+                            <Show when={t.agentKind === "lyra"} fallback={<Show when={t.agentKind === "antigravity"}><IconAntigravity size={11} /></Show>}>
+                              <IconLyra size={11} />
+                            </Show>
+                          }
+                        >
+                          <Show
+                            when={badge().cliKind === "antigravity"}
+                            fallback={
+                              <Show when={badge().cliKind === "devin"} fallback={<IconTerminal size={11} />}>
+                                <IconDevinCli size={11} />
+                              </Show>
+                            }
+                          >
+                            <IconAntigravityCli size={11} />
+                          </Show>
+                        </Show>
+                        <span>{badge().label}</span>
+                      </span>
                     </Show>
                   </div>
                   <Show when={!simpleMode()}>
@@ -1195,7 +1230,8 @@ export function HomeView() {
                     </div>
                   </Show>
                 </button>
-              )}
+                );
+              }}
             </For>
             </div>
           </div>

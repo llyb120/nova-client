@@ -85,7 +85,7 @@ import { TitleBarPortal } from "./TitleBar";
 import { TypewriterText } from "./TypewriterText";
 import "./HtmlTurn.css";
 import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
-import { IconFolder, IconStar, IconStopwatch, IconTerminal } from "./icons";
+import { IconAntigravityCli, IconDevinCli, IconFolder, IconStar, IconStopwatch, IconTerminal } from "./icons";
 
 export default function TerminalSessionView(props: { threadId: string }) {
   const currentMeta = () => state.threads.find((thread) => thread.id === props.threadId);
@@ -1306,7 +1306,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
               </button>
             </Show>
             <span
-              class="agent-badge terminal"
+              class={`agent-badge ${
+                isAgySession() ? "antigravity-cli" : isDevinSession() ? "devin-cli" : "terminal"
+              }`}
               title={
                 isAgyMode()
                   ? `反重力 CLI（${agyBypass() ? "Bypass 模式" : "标准权限"}${agyModelLabel() ? ` · 模型 ${agyModelLabel()}` : ""}）${
@@ -1321,13 +1323,23 @@ export default function TerminalSessionView(props: { threadId: string }) {
                           : ""
                       }`
                     : currentMeta()?.agyConversationId
-                      ? `终端会话 · 已绑定 Antigravity 会话 ${currentMeta()!.agyConversationId!.slice(0, 8)}（下次进入自动恢复）`
+                      ? `反重力 CLI · 已绑定会话 ${currentMeta()!.agyConversationId!.slice(0, 8)}（下次进入自动恢复）`
                       : currentMeta()?.devinSessionId
-                        ? `终端会话 · 已绑定 Devin 会话 ${currentMeta()!.devinSessionId}（下次进入自动恢复）`
+                        ? `Devin CLI · 已绑定会话 ${currentMeta()!.devinSessionId}（下次进入自动恢复）`
                         : "终端会话"
               }
             >
-              {isAgyMode() ? "反重力 CLI" : isDevinMode() ? "Devin CLI" : "终端"}
+              <Show
+                when={isAgySession()}
+                fallback={
+                  <Show when={isDevinSession()} fallback={<IconTerminal size={12} />}>
+                    <IconDevinCli size={12} />
+                  </Show>
+                }
+              >
+                <IconAntigravityCli size={12} />
+              </Show>
+              <span>{isAgySession() ? "反重力 CLI" : isDevinSession() ? "Devin CLI" : "终端"}</span>
             </span>
             <div
               class="chat-cwd"

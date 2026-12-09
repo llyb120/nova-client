@@ -3,6 +3,21 @@
      Inter 排最前负责拉丁字母与数字；中文用系统字体（雅黑 / 苹方 / Noto CJK），不打包以控制体积 */
   --mono: "JetBrains Mono Variable", "Cascadia Mono", Consolas, monospace;
   --sans: "Inter Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  /* ===== 会话图标/徽标固定品牌色（不随主题色板改变，仅按深浅底保持对比度） ===== */
+  /* Lyra：灰原哀发色，薄茶偏红的红茶色 */
+  --agent-lyra: #e49e7b;
+  /* 反重力 CLI：电光天际蓝 */
+  --agent-antigravity-cli: #56b8ff;
+  /* Devin CLI：电光靛紫 */
+  --agent-devin-cli: #b08cff;
+}
+:root[data-theme="ink-light"],
+:root[data-theme="rainbow"],
+:root[data-theme="gujian-light"],
+:root[data-theme="nanyuan-light"] {
+  --agent-lyra: #bf623e;
+  --agent-antigravity-cli: #0b76c2;
+  --agent-devin-cli: #7445db;
 }
 
 /* ===== 深色：曜石星穹（Crisp Obsidian Star Chart） =====
@@ -1642,6 +1657,9 @@ button {
 
 .thread-agent,
 .agent-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex-shrink: 0;
   height: 18px;
   line-height: 18px;
@@ -1652,6 +1670,11 @@ button {
   color: var(--text-dim);
   background: color-mix(in srgb, var(--text) 6%, transparent);
   border: 1px solid var(--border-light);
+}
+.thread-agent svg,
+.agent-badge svg {
+  display: block;
+  flex-shrink: 0;
 }
 
 /* 未读新轮次结论：角标数字（stage 链多次完成会累计） */
@@ -1690,9 +1713,9 @@ button {
 
 .thread-agent.lyra,
 .agent-badge.lyra {
-  color: var(--tea);
-  border-color: color-mix(in srgb, var(--tea) 28%, transparent);
-  background: color-mix(in srgb, var(--tea) 11%, transparent);
+  color: var(--agent-lyra);
+  border-color: color-mix(in srgb, var(--agent-lyra) 28%, transparent);
+  background: color-mix(in srgb, var(--agent-lyra) 11%, transparent);
 }
 
 .thread-agent.antigravity,
@@ -1702,11 +1725,33 @@ button {
   background: color-mix(in srgb, var(--blue) 14%, transparent);
 }
 
+.thread-agent.antigravity-cli,
+.agent-badge.antigravity-cli {
+  color: var(--agent-antigravity-cli);
+  border-color: color-mix(in srgb, var(--agent-antigravity-cli) 34%, transparent);
+  background: color-mix(in srgb, var(--agent-antigravity-cli) 13%, transparent);
+}
+
+.thread-agent.devin-cli,
+.agent-badge.devin-cli {
+  color: var(--agent-devin-cli);
+  border-color: color-mix(in srgb, var(--agent-devin-cli) 34%, transparent);
+  background: color-mix(in srgb, var(--agent-devin-cli) 13%, transparent);
+}
+
 .thread-agent.terminal,
 .agent-badge.terminal {
   color: var(--green, #38a169);
   border-color: color-mix(in srgb, var(--green, #38a169) 38%, transparent);
   background: color-mix(in srgb, var(--green, #38a169) 12%, transparent);
+}
+
+.cli-icon.antigravity-cli {
+  color: var(--agent-antigravity-cli);
+}
+
+.cli-icon.devin-cli {
+  color: var(--agent-devin-cli);
 }
 
 .agent-badge.backend-missing-badge {
@@ -5911,6 +5956,12 @@ button {
   flex-shrink: 0;
   color: var(--text-faint);
 }
+.ctx-item svg.cli-icon.antigravity-cli {
+  color: var(--agent-antigravity-cli);
+}
+.ctx-item svg.cli-icon.devin-cli {
+  color: var(--agent-devin-cli);
+}
 
 /* ===== 设置：会话批量管理 ===== */
 .tm-toolbar {
@@ -6640,6 +6691,9 @@ button {
 }
 
 .terminal-menu-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 4px 10px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -6659,6 +6713,14 @@ button {
   color: var(--text);
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.terminal-menu-mode-btn.antigravity-cli.active {
+  border-color: color-mix(in srgb, var(--agent-antigravity-cli) 55%, transparent);
+  background: color-mix(in srgb, var(--agent-antigravity-cli) 13%, transparent);
+}
+.terminal-menu-mode-btn.devin-cli.active {
+  border-color: color-mix(in srgb, var(--agent-devin-cli) 55%, transparent);
+  background: color-mix(in srgb, var(--agent-devin-cli) 13%, transparent);
 }
 
 .terminal-menu-agy-box {

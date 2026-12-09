@@ -147,6 +147,37 @@ export const IconNovaMark = (p: P) =>
     p,
   );
 export const IconAntigravity = (p: P) => svg(<path d="M3 18c5 0 6-12 9-12s4 12 9 12M8 16c2-2 6-2 8 0" />, p);
+export const IconAntigravityCli = (p: P) =>
+  svg(
+    <>
+      <path
+        d="M12 3.2c2.8 0 4.5 9.8 8.6 13.8.5.5.1 1.4-.6 1.4h-2.8c-.5 0-1-.3-1.3-.8-1.6-2.5-2.6-6.2-3.9-8.8-1.3 2.6-2.3 6.3-3.9 8.8-.3.5-.8.8-1.3.8H4c-.7 0-1.1-.9-.6-1.4C7.5 13 9.2 3.2 12 3.2Z"
+        fill="currentColor"
+        stroke="none"
+      />
+      <path
+        d="M7.6 18.6c2.6-2.1 6.2-2.1 8.8 0 .5.4.2 1.2-.4 1.2H8c-.6 0-.9-.8-.4-1.2Z"
+        fill="currentColor"
+        stroke="none"
+        opacity="0.72"
+      />
+    </>,
+    p,
+  );
+export const IconDevinCli = (p: P) =>
+  svg(
+    <>
+      <path d="M4.5 3.5H9v17H4.5v-17Z" fill="currentColor" stroke="none" />
+      <path
+        d="M9 3.5h3a8.5 8.5 0 0 1 0 17H9v-3.8h3a4.7 4.7 0 0 0 0-9.4H9V3.5Z"
+        fill="currentColor"
+        stroke="none"
+        opacity="0.72"
+      />
+      <circle cx="12.4" cy="12" r="2.2" fill="currentColor" stroke="none" />
+    </>,
+    p,
+  );
 export const IconLyra = (p: P) =>
   svg(
     <>

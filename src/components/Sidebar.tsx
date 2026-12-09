@@ -24,7 +24,7 @@ import {
 } from "../store";
 import { isSidebarCollapsed as collapsed, setSidebarCollapsed as setCollapsed, sidebarLayout, setSidebarLayout } from "../sidebarLayout";
 import { SessionSearchModal } from "./SessionSearchModal";
-import { isScratch, scratchParent } from "../utils";
+import { isScratch, scratchParent, threadBadgeInfo } from "../utils";
 import { getThemeMeta, isGujianTheme, isNanyuanTheme, nextTheme } from "../themes";
 import {
   IconBell,
@@ -41,6 +41,8 @@ import {
   IconGear,
   IconLogo,
   IconAntigravity,
+  IconAntigravityCli,
+  IconDevinCli,
   IconLyra,
   IconMerge,
   IconNanyuanMoon,
@@ -439,6 +441,7 @@ export function Sidebar(props: {
   }) => {
     const t = props.thread;
     const activeThread = () => props.mergedChild ?? t;
+    const activeBadge = () => threadBadgeInfo(activeThread());
     const chainThreads = createMemo(() => {
       const children = childrenById();
       const ids = new Set<string>([t.id]);
@@ -519,8 +522,17 @@ export function Sidebar(props: {
             </span>
           </Show>
         }>
-          <span class="thread-agent terminal thread-agent-logo" title="终端会话">
-            <IconTerminal size={13} />
+          <span class={`thread-agent ${activeBadge().cls} thread-agent-logo`} title={activeBadge().title}>
+            <Show
+              when={activeBadge().cliKind === "antigravity"}
+              fallback={
+                <Show when={activeBadge().cliKind === "devin"} fallback={<IconTerminal size={13} />}>
+                  <IconDevinCli size={15} />
+                </Show>
+              }
+            >
+              <IconAntigravityCli size={15} />
+            </Show>
             <Show when={unreadCount() > 0}>
               <span class="thread-unread-badge">{unreadCount() > 9 ? "9+" : unreadCount()}</span>
             </Show>
@@ -538,11 +550,11 @@ export function Sidebar(props: {
               class="thread-history-meta"
               title={
                 activeThread().terminalThread
-                  ? `项目：${props.historyProject}\n类型：终端会话`
+                  ? `项目：${props.historyProject}\n类型：${activeBadge().title}`
                   : `项目：${props.historyProject}\n模型：${activeThread().model || "默认模型"}`
               }
             >
-              {props.historyProject} · {activeThread().terminalThread ? "终端" : (activeThread().model || "默认模型")}
+              {props.historyProject} · {activeThread().terminalThread ? activeBadge().label : (activeThread().model || "默认模型")}
             </span>
           </Show>
         </span>
@@ -577,7 +589,7 @@ export function Sidebar(props: {
             临时
           </span>
         </Show>
-        <Show when={unreadCount() > 0 && !["lyra", "antigravity"].includes(activeThread().agentKind)}>
+        <Show when={unreadCount() > 0 && !activeThread().terminalThread && !["lyra", "antigravity"].includes(activeThread().agentKind)}>
           <span class="thread-unread-badge">
             {unreadCount() > 9 ? "9+" : unreadCount()}
           </span>
@@ -1014,10 +1026,19 @@ export function Sidebar(props: {
             {(item) => (
               <button
                 class="ctx-item"
-                title={item.command.trim() || item.shell.trim() || "新建终端会话"}
+                title={item.command.trim() || item.shell.trim() || (item.mode === "antigravity" ? "反重力 CLI" : item.mode === "devin" ? "Devin CLI" : "新建终端会话")}
                 onClick={() => openNewTerminal(tmenu()!.wt.path, item)}
               >
-                <IconTerminal size={13} />
+                <Show
+                  when={item.mode === "antigravity"}
+                  fallback={
+                    <Show when={item.mode === "devin"} fallback={<IconTerminal size={13} />}>
+                      <IconDevinCli size={13} class="cli-icon devin-cli" />
+                    </Show>
+                  }
+                >
+                  <IconAntigravityCli size={13} class="cli-icon antigravity-cli" />
+                </Show>
                 {item.name.trim()}
               </button>
             )}
@@ -1123,10 +1144,19 @@ export function Sidebar(props: {
               {(item) => (
                 <button
                   class="ctx-item"
-                  title={item.command.trim() || item.shell.trim() || "新建终端会话"}
+                  title={item.command.trim() || item.shell.trim() || (item.mode === "antigravity" ? "反重力 CLI" : item.mode === "devin" ? "Devin CLI" : "新建终端会话")}
                   onClick={() => openNewTerminal(menu()!.path, item)}
                 >
-                  <IconTerminal size={13} />
+                  <Show
+                    when={item.mode === "antigravity"}
+                    fallback={
+                      <Show when={item.mode === "devin"} fallback={<IconTerminal size={13} />}>
+                        <IconDevinCli size={13} class="cli-icon devin-cli" />
+                      </Show>
+                    }
+                  >
+                    <IconAntigravityCli size={13} class="cli-icon antigravity-cli" />
+                  </Show>
                   {item.name.trim()}
                 </button>
               )}

@@ -1,4 +1,4 @@
-import type { AgentKind } from "./types";
+import type { AgentKind, ThreadMeta } from "./types";
 
 /** agent 展示名；未迁移/未知标识原样显示，不能伪装成 Lyra。 */
 export function agentLabel(kind: AgentKind): string {
@@ -12,6 +12,54 @@ export function agentShort(kind: AgentKind): string {
   if (kind === "lyra") return "L";
   if (kind === "antigravity") return "A";
   return "?";
+}
+
+export type ThreadCliKind = "antigravity" | "devin" | null;
+
+type ThreadBadgeSource = Pick<
+  ThreadMeta,
+  "agentKind" | "terminalThread" | "terminalConfig" | "agyConversationId" | "devinSessionId"
+>;
+
+/** 识别终端会话对应的 CLI 类型（反重力 CLI / Devin CLI）；普通终端与非终端会话返回 null。 */
+export function threadCliKind(
+  t: Pick<ThreadMeta, "terminalThread" | "terminalConfig" | "agyConversationId" | "devinSessionId"> | null | undefined,
+): ThreadCliKind {
+  if (!t?.terminalThread) return null;
+  if (t.terminalConfig?.mode === "antigravity" || !!t.terminalConfig?.agyAccountId || !!t.agyConversationId) {
+    return "antigravity";
+  }
+  if (t.terminalConfig?.mode === "devin" || !!t.devinSessionId) {
+    return "devin";
+  }
+  return null;
+}
+
+/** 统一返回会话徽标的样式类、文案与 CLI 类型，供侧边栏/首页/搜索/设置复用。 */
+export function threadBadgeInfo(t: ThreadBadgeSource): {
+  cls: string;
+  label: string;
+  shortLabel: string;
+  title: string;
+  cliKind: ThreadCliKind;
+} {
+  if (t.terminalThread) {
+    const cliKind = threadCliKind(t);
+    if (cliKind === "antigravity") {
+      return { cls: "antigravity-cli", label: "反重力 CLI", shortLabel: "反重力 CLI", title: "反重力 CLI", cliKind };
+    }
+    if (cliKind === "devin") {
+      return { cls: "devin-cli", label: "Devin CLI", shortLabel: "Devin CLI", title: "Devin CLI", cliKind };
+    }
+    return { cls: "terminal", label: "终端", shortLabel: "终端", title: "终端会话", cliKind: null };
+  }
+  return {
+    cls: t.agentKind,
+    label: agentLabel(t.agentKind),
+    shortLabel: agentShort(t.agentKind),
+    title: t.agentKind === "antigravity" ? "Antigravity ACP" : agentLabel(t.agentKind),
+    cliKind: null,
+  };
 }
 
 // 剥离 ANSI 转义序列（颜色/光标控制等），终端输出在 GUI 里直接显示会变乱码

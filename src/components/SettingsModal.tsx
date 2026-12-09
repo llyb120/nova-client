@@ -30,9 +30,21 @@ import {
   switchAntigravityAccount,
   syncAntigravityAccount,
 } from "../store";
-import { agentLabel, isScratch, setFileDropBlocked } from "../utils";
+import { isScratch, setFileDropBlocked, threadBadgeInfo } from "../utils";
 import { groupedModelOptions, ModelPicker } from "./ConfigSelects";
-import { IconCheck, IconDownload, IconPencil, IconPlus, IconRefresh, IconTrash, IconUpload, IconX } from "./icons";
+import {
+  IconAntigravityCli,
+  IconCheck,
+  IconDevinCli,
+  IconDownload,
+  IconPencil,
+  IconPlus,
+  IconRefresh,
+  IconTerminal,
+  IconTrash,
+  IconUpload,
+  IconX,
+} from "./icons";
 import UsageStatsPanel from "./UsageStatsPanel";
 import { LyraConfigPanel } from "./LyraConfigPanel";
 import { ProjectPicker } from "./ProjectPicker";
@@ -2047,11 +2059,12 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                               aria-pressed={item().mode === "command" ? "true" : "false"}
                               onClick={() => updateTerminalMenuItem(index, { mode: "command" })}
                             >
-                              自定义命令
+                              <IconTerminal size={12} />
+                              <span>自定义命令</span>
                             </button>
                             <button
                               type="button"
-                              class={["terminal-menu-mode-btn", { active: item().mode === "antigravity" }]}
+                              class={["terminal-menu-mode-btn antigravity-cli", { active: item().mode === "antigravity" }]}
                               aria-pressed={item().mode === "antigravity" ? "true" : "false"}
                               onClick={() =>
                                 updateTerminalMenuItem(index, {
@@ -2060,11 +2073,12 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                 })
                               }
                             >
-                              反重力 CLI
+                              <IconAntigravityCli size={12} class="cli-icon antigravity-cli" />
+                              <span>反重力 CLI</span>
                             </button>
                             <button
                               type="button"
-                              class={["terminal-menu-mode-btn", { active: item().mode === "devin" }]}
+                              class={["terminal-menu-mode-btn devin-cli", { active: item().mode === "devin" }]}
                               aria-pressed={item().mode === "devin" ? "true" : "false"}
                               onClick={() =>
                                 updateTerminalMenuItem(index, {
@@ -2073,7 +2087,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                 })
                               }
                             >
-                              Devin CLI
+                              <IconDevinCli size={12} class="cli-icon devin-cli" />
+                              <span>Devin CLI</span>
                             </button>
                           </div>
                           <Show
@@ -2626,6 +2641,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           <Show when={tab() === "backends"}>
             <section class="settings-group">
               <h3 class="settings-group-title">
+                <IconAntigravityCli size={15} class="cli-icon antigravity-cli" />
                 <span>Antigravity CLI</span>
                 <Show
                   when={state.backendAvailability.antigravity !== undefined}
@@ -2920,6 +2936,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
             </section>
             <section class="settings-group">
               <h3 class="settings-group-title">
+                <IconDevinCli size={15} class="cli-icon devin-cli" />
                 <span>Devin CLI</span>
                 <Show
                   when={state.backendAvailability.devin !== undefined}
@@ -3810,6 +3827,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                     <For each={state.threads}>
                       {(t) => {
                         const running = () => !!state.running[t.id];
+                        const badge = () => threadBadgeInfo(t);
                         return (
                           <label class={`tm-row ${running() ? "disabled" : ""}`}>
                             <input
@@ -3823,8 +3841,20 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                             <span class="tm-title" title={t.title}>
                               {t.title}
                             </span>
-                            <span class={`thread-agent ${t.agentKind}`}>
-                              {agentLabel(t.agentKind)}
+                            <span class={`thread-agent ${badge().cls}`} title={badge().title}>
+                              <Show when={t.terminalThread}>
+                                <Show
+                                  when={badge().cliKind === "antigravity"}
+                                  fallback={
+                                    <Show when={badge().cliKind === "devin"} fallback={<IconTerminal size={11} />}>
+                                      <IconDevinCli size={11} />
+                                    </Show>
+                                  }
+                                >
+                                  <IconAntigravityCli size={11} />
+                                </Show>
+                              </Show>
+                              <span>{badge().label}</span>
                             </span>
                             <span class="tm-meta" title={t.cwd}>
                               {threadGroupName(t.cwd)}

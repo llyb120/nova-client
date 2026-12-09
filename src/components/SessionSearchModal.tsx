@@ -3,22 +3,27 @@ import type { JSX } from "@solidjs/web";
 import { api } from "../ipc";
 import { setSearchReveal, state } from "../store";
 import type { ThreadMeta } from "../types";
-import { agentLabel, agentShort } from "../utils";
-import { IconSearch } from "./icons";
+import { threadBadgeInfo } from "../utils";
+import { IconAntigravityCli, IconDevinCli, IconSearch, IconTerminal } from "./icons";
 
 type Result = Awaited<ReturnType<typeof api.searchThreads>>[number];
 
-function threadBadge(t: ThreadMeta): { cls: string; label: string; title: string } {
-  if (t.terminalThread) {
-    if (t.terminalConfig?.mode === "antigravity" || !!t.terminalConfig?.agyAccountId || !!t.agyConversationId) {
-      return { cls: "terminal", label: "反重力 CLI", title: "反重力 CLI" };
-    }
-    if (t.terminalConfig?.mode === "devin" || !!t.devinSessionId) {
-      return { cls: "terminal", label: "Devin CLI", title: "Devin CLI" };
-    }
-    return { cls: "terminal", label: "终端", title: "终端会话" };
-  }
-  return { cls: t.agentKind, label: agentShort(t.agentKind), title: agentLabel(t.agentKind) };
+function ThreadBadgeIcon(props: { thread: ThreadMeta }) {
+  const badge = () => threadBadgeInfo(props.thread);
+  return (
+    <Show when={props.thread.terminalThread}>
+      <Show
+        when={badge().cliKind === "antigravity"}
+        fallback={
+          <Show when={badge().cliKind === "devin"} fallback={<IconTerminal size={11} />}>
+            <IconDevinCli size={11} />
+          </Show>
+        }
+      >
+        <IconAntigravityCli size={11} />
+      </Show>
+    </Show>
+  );
 }
 
 /** 把 text 中与 query 相同（忽略大小写）的片段包成 <mark>。 */
@@ -104,11 +109,12 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             <div class="session-search-section">最近会话</div>
             <For each={recent()}>
               {(t) => {
-                const badge = () => threadBadge(t);
+                const badge = () => threadBadgeInfo(t);
                 return (
                   <button type="button" class="session-search-recent" onClick={() => void open(t.id)}>
                     <span class={`thread-agent ${badge().cls}`} title={badge().title}>
-                      {badge().label}
+                      <ThreadBadgeIcon thread={t} />
+                      <span>{badge().shortLabel}</span>
                     </span>
                     <span class="session-search-recent-main">
                       <span class="session-search-title-text">{t.title || "未命名会话"}</span>
@@ -132,10 +138,11 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
                   <button type="button" class="session-search-title" onClick={() => void open(r.threadId)}>
                     <Show when={meta()}>
                       {(m) => {
-                        const badge = () => threadBadge(m());
+                        const badge = () => threadBadgeInfo(m());
                         return (
                           <span class={`thread-agent ${badge().cls}`} title={badge().title}>
-                            {badge().label}
+                            <ThreadBadgeIcon thread={m()} />
+                            <span>{badge().shortLabel}</span>
                           </span>
                         );
                       }}
