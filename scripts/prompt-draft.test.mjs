@@ -135,6 +135,38 @@ test("terminal sends wait for text writes before committing and don't submit a f
     },
   };
   assert.equal(await send(tabFailingWrite, "boom", { submit: true }), false);
+
+  // beforeText runs inside the transaction before text writes and can resolve final text or abort.
+  const order = [];
+  const tabHook = {
+    status: () => "running",
+    error: () => "",
+    terminal: { options: {}, modes: {} },
+    input: Promise.resolve().then(() => order.push("prior-input")),
+    sendBytes(data) {
+      this.input = this.input.then(() => {
+        order.push(`write:${new TextDecoder().decode(data)}`);
+      });
+    },
+  };
+  assert.equal(
+    await send(tabHook, "", {
+      submit: true,
+      beforeText: async () => {
+        order.push("paste-images");
+        return "请查看图片";
+      },
+    }),
+    true,
+  );
+  assert.deepEqual(order, ["prior-input", "paste-images", "write:请查看图片", "write:\r"]);
+  assert.equal(
+    await send(tabHook, "ignored", {
+      submit: true,
+      beforeText: async () => null,
+    }),
+    false,
+  );
 });
 
 test("Devin sends one Enter after a delayed prompt redraw; fill-only and closed tabs never submit", async () => {

@@ -4,8 +4,10 @@ import type { JSX } from "@solidjs/web";
 import {
   formatTerminalPromptWithPaths,
   isAgySlashUiCommand,
+  partitionAgyAttachmentPaths,
   type DerivedAgyBackgroundTask,
   type DerivedAgySwarmDisplay,
+  type TerminalSendAttachments,
 } from "../agyTerminalPrompt";
 import { api } from "../ipc";
 import { clipboardFiles, MAX_ATTACHMENT_BYTES } from "../pasteAttachments";
@@ -33,6 +35,7 @@ const TERMINAL_STAGE_SUGGESTION = {
 export function TerminalComposer(props: {
   threadId: string;
   agy: boolean;
+  nativeImagePaste?: boolean;
   cliLabel?: string;
   autoFocus?: boolean;
   autoSendState: "waiting" | "ready" | "cancelled";
@@ -53,7 +56,7 @@ export function TerminalComposer(props: {
   failedQueueIds?: Set<string>;
   canStop: boolean;
   onStop: () => void;
-  onSend: (payload: string, submit: boolean) => Promise<boolean>;
+  onSend: (payload: string, submit: boolean, attachments?: TerminalSendAttachments) => Promise<boolean>;
   isStageCommand?: (text: string) => boolean;
   isStageOnlyCommand?: (text: string) => boolean;
   onStageSubmit?: (text: string, images: PromptImage[]) => Promise<boolean>;
@@ -376,9 +379,22 @@ export function TerminalComposer(props: {
       if (disposed || props.threadId !== threadId) return;
       if (fromHome && (!sameDraft() || props.autoSendState !== "ready")) return;
       if (paths.length !== currentImages.length) throw new Error("部分附件未能写入终端草稿");
-      const payload = !props.agy && paths.length === 0 ? currentText : formatTerminalPromptWithPaths(currentText, paths);
-      if (!payload || (fromHome && (payload.trimStart().startsWith("/") || /[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]/.test(payload)))) return;
-      const accepted = await props.onSend(payload, autoSubmit);
+      let payload: string;
+      let attachments: TerminalSendAttachments | undefined;
+      if (props.nativeImagePaste && paths.length > 0) {
+        const partitioned = partitionAgyAttachmentPaths(paths);
+        if (partitioned.nativeImagePaths.length > 0) {
+          payload = currentText.replace(/\r\n/g, "\n").trim();
+          attachments = partitioned;
+        } else {
+          payload = formatTerminalPromptWithPaths(currentText, paths);
+        }
+      } else {
+        payload = !props.agy && paths.length === 0 ? currentText : formatTerminalPromptWithPaths(currentText, paths);
+      }
+      const hasNativeImages = (attachments?.nativeImagePaths.length ?? 0) > 0;
+      if ((!payload && !hasNativeImages) || (fromHome && payload && (payload.trimStart().startsWith("/") || /[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]/.test(payload)))) return;
+      const accepted = await props.onSend(payload, autoSubmit, attachments);
       if (!accepted) {
         if (!disposed) showToast("未确认写入终端，已保留草稿");
         return;

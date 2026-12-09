@@ -10,15 +10,18 @@ import {
   deriveAgySwarmDisplay,
   detectDroppedFirstChar,
   findActivePendingAgyAsk,
+  formatAgyPromptAfterImagePaste,
   formatTerminalPromptWithPaths,
   isAgySlashUiCommand,
   loadAgySplitRatio,
   mergeAgyTurnsWithOptimistic,
+  partitionAgyAttachmentPaths,
   reconcileOptimisticTurns,
   saveAgySplitRatio,
   type AgyAskSubmissionItem,
   type OptimisticAgyTurn,
   type TerminalKeyStep,
+  type TerminalSendAttachments,
 } from "../agyTerminalPrompt";
 import { api } from "../ipc";
 import {
@@ -854,6 +857,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const sendPayloadToTerminal = async (
     payload: string,
     submitMode: boolean | "steer",
+    attachments?: TerminalSendAttachments,
   ): Promise<boolean> => {
     const tab = activeTerminalTab();
     if (!tab) return false;
@@ -864,39 +868,89 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const isSteer = submitMode === "steer";
     const timestamp = Date.now();
     const realLen = untrack(() => agyTurns().length);
-    const isPromptTurn = !isAgySlashUiCommand(payload);
-    const isClearCmd = /^\/clear(?:\s|$)/i.test(payload.trim());
-    let outboundPayload = payload;
+    const nativeImagePaths = isAgySession() ? (attachments?.nativeImagePaths ?? []) : [];
+    const extraFallbackPaths = attachments?.fallbackPaths ?? [];
+    const hasAttachments = nativeImagePaths.length > 0 || extraFallbackPaths.length > 0;
+    const isPromptTurn = hasAttachments || !isAgySlashUiCommand(payload);
+    const isClearCmd = !hasAttachments && /^\/clear(?:\s|$)/i.test(payload.trim());
     let preparedBrief: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null = null;
-    if (isAgySession() && shouldSubmit && isPromptTurn) {
-      preparedBrief = await prepareTerminalPromptWithDelegateBrief(tid, payload);
-      outboundPayload = preparedBrief.payload;
-    }
+    let pastedImagePaths: string[] = [];
+    let displayPrompt = payload;
+    let outboundPayload = payload;
     const trackDrop = agy && shouldSubmit && isPromptTurn;
-    if (trackDrop) {
-      lastSentPrompt = {
-        threadId: tid,
-        payload: outboundPayload,
-        sentAt: timestamp,
-        diagnostics: tab.getInputDiagnostics(),
-      };
-    }
     let sent = false;
     try {
-      sent = await sendTerminalInput(tab, outboundPayload, {
-        submit: submitMode,
-        useTerminalPaste: !agy,
-      });
+      if (nativeImagePaths.length > 0) {
+        sent = await sendTerminalInput(tab, "", {
+          submit: submitMode,
+          useTerminalPaste: false,
+          beforeText: async () => {
+            let pasted: string[] = [];
+            let failed: string[] = nativeImagePaths;
+            if (api.pasteAgyTerminalImages) {
+              try {
+                const res = await api.pasteAgyTerminalImages(tab.id, nativeImagePaths);
+                pasted = res.pastedPaths ?? [];
+                failed = res.fallbackPaths ?? [];
+              } catch {
+                pasted = [];
+                failed = nativeImagePaths;
+              }
+            }
+            pastedImagePaths = pasted;
+            if (pasted.length > 0) {
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 120));
+            }
+            displayPrompt = formatAgyPromptAfterImagePaste(
+              payload,
+              pasted.length,
+              [...failed, ...extraFallbackPaths],
+              shouldSubmit,
+            );
+            outboundPayload = displayPrompt;
+            if (isAgySession() && shouldSubmit && isPromptTurn && displayPrompt) {
+              preparedBrief = await prepareTerminalPromptWithDelegateBrief(tid, displayPrompt);
+              outboundPayload = preparedBrief.payload;
+            }
+            if (trackDrop && outboundPayload) {
+              lastSentPrompt = {
+                threadId: tid,
+                payload: outboundPayload,
+                sentAt: Date.now(),
+                diagnostics: tab.getInputDiagnostics(),
+              };
+            }
+            return outboundPayload;
+          },
+        });
+      } else {
+        if (isAgySession() && shouldSubmit && isPromptTurn) {
+          preparedBrief = await prepareTerminalPromptWithDelegateBrief(tid, payload);
+          outboundPayload = preparedBrief.payload;
+        }
+        if (trackDrop) {
+          lastSentPrompt = {
+            threadId: tid,
+            payload: outboundPayload,
+            sentAt: timestamp,
+            diagnostics: tab.getInputDiagnostics(),
+          };
+        }
+        sent = await sendTerminalInput(tab, outboundPayload, {
+          submit: submitMode,
+          useTerminalPaste: !agy,
+        });
+      }
     } catch (err) {
       preparedBrief?.rollback();
-      if (trackDrop && lastSentPrompt?.sentAt === timestamp) {
+      if (trackDrop && lastSentPrompt?.threadId === tid && lastSentPrompt.sentAt >= timestamp) {
         lastSentPrompt = null;
       }
       throw err;
     }
     if (!sent) {
       preparedBrief?.rollback();
-      if (trackDrop && lastSentPrompt?.sentAt === timestamp) {
+      if (trackDrop && lastSentPrompt?.threadId === tid && lastSentPrompt.sentAt >= timestamp) {
         lastSentPrompt = null;
       }
     } else {
@@ -921,7 +975,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
               ...current,
               {
                 id: ++optimisticSeq,
-                prompt: payload,
+                prompt: displayPrompt,
+                images: pastedImagePaths,
                 timestamp,
                 baseTurnCount,
               },
@@ -934,11 +989,15 @@ export default function TerminalSessionView(props: { threadId: string }) {
     return sent;
   };
 
-  const handleComposerSend = (payload: string, submit: boolean): Promise<boolean> => {
+  const handleComposerSend = (
+    payload: string,
+    submit: boolean,
+    attachments?: TerminalSendAttachments,
+  ): Promise<boolean> => {
     if (submit && isCliSession()) {
       releaseTerminalPromptQueue(props.threadId);
     }
-    return sendPayloadToTerminal(payload, submit);
+    return sendPayloadToTerminal(payload, submit, attachments);
   };
 
   const isStageCommand = (rawText: string): boolean => STAGE_COMMAND_PATTERN.test(rawText);
@@ -1001,11 +1060,17 @@ export default function TerminalSessionView(props: { threadId: string }) {
     if (paths.length !== item.images.length) {
       throw new Error("部分附件未能写入终端草稿");
     }
-    const payload = formatTerminalPromptWithPaths(item.text, paths);
-    if (!payload) return false;
     // 仅在协调者自身运行中才使用 Alt+M 引导；协调者已停泊（蜂群成员后台执行中）或空闲时直接按 Enter 提交。
     const submitMode: boolean | "steer" =
       steerNow && untrack(isAgySession) && untrack(isCoordinatorBusy) ? "steer" : true;
+    if (untrack(isAgySession) && paths.length > 0) {
+      const partitioned = partitionAgyAttachmentPaths(paths);
+      if (partitioned.nativeImagePaths.length > 0) {
+        return sendPayloadToTerminal(item.text.replace(/\r\n/g, "\n").trim(), submitMode, partitioned);
+      }
+    }
+    const payload = formatTerminalPromptWithPaths(item.text, paths);
+    if (!payload) return false;
     return sendPayloadToTerminal(payload, submitMode);
   };
 
@@ -1378,6 +1443,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                     </Show>
                   }
                   agy={isCliSession()}
+                  nativeImagePaste={isAgySession()}
                   cliLabel={cliDisplayName()}
                   autoFocus={showWorldline()}
                   autoSendState={autoSendState()}

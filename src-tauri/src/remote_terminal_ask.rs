@@ -864,20 +864,57 @@ pub(crate) async fn execute_key_steps_on_thread(
 }
 
 /// 将普通提示词以 ConPTY 安全软换行分块直写到已运行的 CLI PTY，并在短暂稳定延迟后发送回车。
+#[allow(dead_code)]
 pub(crate) async fn write_prompt_to_live_thread(
     terminals: &TerminalManager,
     thread_id: &str,
     payload: &str,
+) -> Result<(), String> {
+    write_prompt_with_images_to_live_thread(terminals, thread_id, payload, &[], &[]).await
+}
+
+/// 将带图片的提示词直写到已运行的反重力 CLI PTY：
+/// 先尝试以原生图片方式粘贴 `native_image_paths`（失败路径自动并入 `fallback_paths` 降级为文本路径），
+/// 再以 ConPTY 安全软换行分块写入正文并发送回车。
+pub(crate) async fn write_prompt_with_images_to_live_thread(
+    terminals: &TerminalManager,
+    thread_id: &str,
+    text: &str,
+    native_image_paths: &[String],
+    fallback_paths: &[String],
 ) -> Result<(), String> {
     if !terminals.has_live_session_for_thread(thread_id) {
         return Err("CLI 终端未运行".into());
     }
     let lock = thread_write_lock(thread_id);
     let _guard = lock.lock().await;
-    write_text_chunks_with(payload, cfg!(windows), |bytes| {
-        terminals.write_to_thread(thread_id, bytes)
-    })
-    .await?;
+    let paste_res = if native_image_paths.is_empty() {
+        crate::workspace_terminal::TerminalAgyImagePasteResult::default()
+    } else {
+        crate::workspace_terminal::paste_agy_images_to_thread(
+            terminals,
+            thread_id,
+            native_image_paths.to_vec(),
+        )
+        .await
+    };
+    let mut merged_fallback = paste_res.fallback_paths;
+    merged_fallback.extend(fallback_paths.iter().cloned());
+    let payload = crate::workspace_terminal::format_agy_prompt_after_image_paste(
+        text,
+        paste_res.pasted_paths.len(),
+        &merged_fallback,
+        true,
+    );
+    if !paste_res.pasted_paths.is_empty() {
+        sleep(Duration::from_millis(120)).await;
+    }
+    if !payload.is_empty() {
+        write_text_chunks_with(&payload, cfg!(windows), |bytes| {
+            terminals.write_to_thread(thread_id, bytes)
+        })
+        .await?;
+    }
     let settle_ms = (100 + (payload.len() / 2000) * 20).min(240) as u64;
     sleep(Duration::from_millis(settle_ms)).await;
     terminals.write_to_thread(thread_id, KEY_ENTER)

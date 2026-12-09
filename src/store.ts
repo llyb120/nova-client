@@ -3498,12 +3498,33 @@ export async function initStore() {
       },
     ),
 
-    listen<{ threadId: string; cwd?: string; payload: string }>(
+    listen<{
+      threadId: string;
+      cwd?: string;
+      payload: string;
+      text?: string;
+      nativeImagePaths?: string[];
+      fallbackPaths?: string[];
+    }>(
       "remote-terminal:send",
       (e) => {
-        const { threadId, cwd, payload } = e.payload;
+        const { threadId, cwd, payload, text, nativeImagePaths, fallbackPaths } = e.payload;
         const resolvedCwd = cwd || state.threads.find((t) => t.id === threadId)?.cwd || "";
-        void dispatchRemoteTerminalSend(threadId, resolvedCwd, payload, state.settings?.terminalFontSize).catch((error) => {
+        const attachments =
+          (nativeImagePaths?.length ?? 0) > 0 || (fallbackPaths?.length ?? 0) > 0
+            ? {
+                text: text ?? "",
+                nativeImagePaths: nativeImagePaths ?? [],
+                fallbackPaths: fallbackPaths ?? [],
+              }
+            : undefined;
+        void dispatchRemoteTerminalSend(
+          threadId,
+          resolvedCwd,
+          payload,
+          state.settings?.terminalFontSize,
+          attachments,
+        ).catch((error) => {
           showToast(`远程终端发送失败：${String(error)}`);
           console.error("Remote terminal dispatch failed", error);
         });

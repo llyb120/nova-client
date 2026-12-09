@@ -24,7 +24,13 @@ function loadModule(storageMap) {
 }
 
 test("formatTerminalPromptWithPaths formats text and deduplicates paths", () => {
-  const { formatTerminalPromptWithPaths } = loadModule(new Map());
+  const {
+    formatTerminalPromptWithPaths,
+    isAgyNativeImagePath,
+    partitionAgyAttachmentPaths,
+    formatAgyPromptAfterImagePaste,
+    DEFAULT_AGY_IMAGE_ONLY_PROMPT,
+  } = loadModule(new Map());
   assert.equal(formatTerminalPromptWithPaths("  hello\r\nworld  ", []), "hello\nworld");
   assert.equal(
     formatTerminalPromptWithPaths("", ["C:/a/b.png"]),
@@ -37,6 +43,38 @@ test("formatTerminalPromptWithPaths formats text and deduplicates paths", () => 
       "D:\\code\\note.txt",
     ]),
     '请分析截图\n\n附件文件：\n- "C:/My Files/shot 1.png"\n- D:\\code\\note.txt',
+  );
+
+  assert.equal(isAgyNativeImagePath("C:\\Users\\油彬\\shot.PNG"), true);
+  assert.equal(isAgyNativeImagePath("/tmp/icon.svg"), true);
+  assert.equal(isAgyNativeImagePath("/tmp/doc.pdf"), false);
+  assert.equal(isAgyNativeImagePath("/tmp/bad\n.png"), false);
+  assert.equal(isAgyNativeImagePath("/tmp/bad\x1b.png"), false);
+
+  assert.deepEqual(
+    partitionAgyAttachmentPaths([
+      "C:/a/1.png",
+      "C:/a/spec.pdf",
+      "C:/a/1.png",
+      "C:/a/2.webp",
+      "C:/a/log.txt",
+    ]),
+    {
+      nativeImagePaths: ["C:/a/1.png", "C:/a/2.webp"],
+      fallbackPaths: ["C:/a/spec.pdf", "C:/a/log.txt"],
+    },
+  );
+
+  assert.equal(formatAgyPromptAfterImagePaste("看下报错", 2, [], true), "看下报错");
+  assert.equal(formatAgyPromptAfterImagePaste("  ", 1, [], true), DEFAULT_AGY_IMAGE_ONLY_PROMPT);
+  assert.equal(formatAgyPromptAfterImagePaste("", 1, [], false), "");
+  assert.equal(
+    formatAgyPromptAfterImagePaste("看下报错", 1, ["C:/a/spec.pdf"], true),
+    "看下报错\n\n附件文件：\n- C:/a/spec.pdf",
+  );
+  assert.equal(
+    formatAgyPromptAfterImagePaste("", 0, ["C:/a/1.png"], true),
+    "请查看以下附件文件：\n- C:/a/1.png",
   );
 });
 
@@ -61,7 +99,7 @@ test("reconcileOptimisticTurns and mergeAgyTurnsWithOptimistic keep optimistic u
   const turn1 = { index: 1, prompt: "first", promptTimestamp: 100, response: "ok" };
   const turn2 = { index: 2, prompt: "second", promptTimestamp: 200, response: null };
 
-  const opt1 = { id: 1, prompt: "second", timestamp: 199, baseTurnCount: 1 };
+  const opt1 = { id: 1, prompt: "second", images: ["C:/tmp/shot.png"], timestamp: 199, baseTurnCount: 1 };
   const opt2 = { id: 2, prompt: "third", timestamp: 299, baseTurnCount: 2 };
 
   // Real turns only has turn1 -> both optimistic turns remain visible in sequence.
@@ -69,8 +107,10 @@ test("reconcileOptimisticTurns and mergeAgyTurnsWithOptimistic keep optimistic u
   assert.equal(mergedBefore.length, 3);
   assert.equal(mergedBefore[1].index, 2);
   assert.equal(mergedBefore[1].prompt, "second");
+  assert.deepEqual(mergedBefore[1].images, ["C:/tmp/shot.png"]);
   assert.equal(mergedBefore[2].index, 3);
   assert.equal(mergedBefore[2].prompt, "third");
+  assert.deepEqual(mergedBefore[2].images, []);
 
   // Once real turns includes turn2, opt1 is reconciled out while opt2 stays.
   assert.deepEqual(reconcileOptimisticTurns([turn1, turn2], [opt1, opt2]), [opt2]);

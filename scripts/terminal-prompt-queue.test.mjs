@@ -9,6 +9,7 @@ const bundled = await build({
     contents: `
       export * from './src/terminalPromptQueue';
       export { state, setState } from './src/store';
+      export { pasteCalls, setNextPasteResult } from './src/ipc';
       export { getTerminalGroup, sentInputs, setFakeTabCli, setSendInputResult } from './src/terminalSessions';
       export { briefState, setNextBrief } from './src/orchestrator';
       export { flush } from 'solid-js';
@@ -31,6 +32,10 @@ const bundled = await build({
           path: "./store",
           namespace: "fixture",
         }));
+        builder.onResolve({ filter: /^\.\/src\/ipc$/ }, () => ({
+          path: "./ipc",
+          namespace: "fixture",
+        }));
         builder.onResolve({ filter: /^\.\/src\/terminalSessions$/ }, () => ({
           path: "./terminalSessions",
           namespace: "fixture",
@@ -49,18 +54,29 @@ const bundled = await build({
             `,
             "./ipc": `
               export const pendingCalls = [];
+              export const pasteCalls = [];
+              let nextPasteResult = null;
+              export function setNextPasteResult(res) {
+                nextPasteResult = res;
+              }
               export const api = {
                 setPromptQueuePending: async (threadId, pending) => {
                   pendingCalls.push({ threadId, pending });
                 },
                 saveTerminalAttachments: async (imgs) => imgs.map((img, i) => '/tmp/' + i + '-' + img.name),
+                pasteAgyTerminalImages: async (id, paths) => {
+                  pasteCalls.push({ id, paths });
+                  if (typeof nextPasteResult === 'function') return nextPasteResult(id, paths);
+                  if (nextPasteResult) return nextPasteResult;
+                  return { pastedPaths: [...paths], fallbackPaths: [] };
+                },
               };
             `,
             "./terminalSessions": `
               import { createSignal } from 'solid-js';
               const tabStatus = createSignal('running');
               const [cliReady, setCliReady] = createSignal(true);
-              const fakeTab = { disposed: false, status: tabStatus[0], cliKind: null, cliReady, setCliReady };
+              const fakeTab = { id: 'tab-1', disposed: false, status: tabStatus[0], cliKind: null, cliReady, setCliReady };
               export const sentInputs = [];
               let nextSendResult = true;
               export function setSendInputResult(ok) {
@@ -74,7 +90,13 @@ const bundled = await build({
                 return { tabs: () => [fakeTab] };
               }
               export async function sendTerminalInput(_tab, payload, options) {
-                sentInputs.push({ payload, options });
+                let finalPayload = payload;
+                if (options && typeof options.beforeText === 'function') {
+                  const resolved = await options.beforeText();
+                  if (resolved === null) return false;
+                  finalPayload = resolved;
+                }
+                sentInputs.push({ payload: finalPayload, options });
                 return nextSendResult;
               }
               export function registerTerminalReclaimGuard() {
@@ -85,7 +107,22 @@ const bundled = await build({
               export function formatTerminalPromptWithPaths(text, paths) {
                 const t = text.trim();
                 if (!paths.length) return t;
-                return t ? t + '\\n\\n附件文件：\\n' + paths.map(p => '- ' + p).join('\\n') : paths.join('\\n');
+                return t ? t + '\\n\\n附件文件：\\n' + paths.map(p => '- ' + p).join('\\n') : '请查看以下附件文件：\\n' + paths.map(p => '- ' + p).join('\\n');
+              }
+              export function partitionAgyAttachmentPaths(paths) {
+                const nativeImagePaths = [];
+                const fallbackPaths = [];
+                for (const p of paths) {
+                  if (/\\.(png|jpe?g|gif|webp|bmp|tiff?|svg)$/i.test(p)) nativeImagePaths.push(p);
+                  else fallbackPaths.push(p);
+                }
+                return { nativeImagePaths, fallbackPaths };
+              }
+              export function formatAgyPromptAfterImagePaste(text, pastedCount, fallbackPaths, submit) {
+                if (fallbackPaths.length > 0) return formatTerminalPromptWithPaths(text, fallbackPaths);
+                const t = text.trim();
+                if (t) return t;
+                return pastedCount > 0 && submit ? '请查看图片' : '';
               }
               export function isAgySlashUiCommand(text) {
                 const t = text.trim();
@@ -409,6 +446,70 @@ test("background fallback dispatch injects pending delegate brief and rolls back
   } finally {
     mod.setSendInputResult(true);
     mod.setNextBrief(null);
+    mod.setFakeTabCli(null, true);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.clearTerminalPromptQueue(tid);
+    mod.flush();
+  }
+});
+
+test("background fallback dispatch pastes Antigravity images natively and degrades cleanly on fallback", async () => {
+  const tid = "term-agy-img-bg";
+  mod.sentInputs.length = 0;
+  mod.pasteCalls.length = 0;
+  mod.setNextPasteResult(null);
+
+  try {
+    mod.setFakeTabCli("antigravity", true);
+    mod.setState((s) => {
+      s.running[tid] = true;
+    });
+    mod.flush();
+
+    // 1. Mixed image + pdf -> image pasted natively, only pdf formatted as attachment path.
+    mod.enqueueTerminalPrompt(
+      tid,
+      "看下这个错误",
+      [
+        { name: "shot.png", mimeType: "image/png", data: "AA==" },
+        { name: "report.pdf", mimeType: "application/pdf", data: "BB==" },
+      ],
+      "bg-img-1",
+    );
+    mod.flush();
+    const ok1 = await mod.dispatchTerminalQueuedPrompt(mod.terminalQueuedPrompts()[0], false);
+    assert.equal(ok1, true);
+    assert.deepEqual(mod.pasteCalls.at(-1), { id: "tab-1", paths: ["/tmp/0-shot.png"] });
+    assert.equal(mod.sentInputs.at(-1)?.payload, "看下这个错误\n\n附件文件：\n- /tmp/1-report.pdf");
+
+    // 2. Image-only prompt -> pasted natively and supplies minimal submit prompt text.
+    mod.enqueueTerminalPrompt(
+      tid,
+      "",
+      [{ name: "only.png", mimeType: "image/png", data: "AA==" }],
+      "bg-img-2",
+    );
+    mod.flush();
+    const ok2 = await mod.dispatchTerminalQueuedPrompt(mod.terminalQueuedPrompts()[0], false);
+    assert.equal(ok2, true);
+    assert.equal(mod.sentInputs.at(-1)?.payload, "请查看图片");
+
+    // 3. Native paste fails -> falls back cleanly to attachment path format.
+    mod.setNextPasteResult({ pastedPaths: [], fallbackPaths: ["/tmp/0-fail.png"] });
+    mod.enqueueTerminalPrompt(
+      tid,
+      "帮看图",
+      [{ name: "fail.png", mimeType: "image/png", data: "AA==" }],
+      "bg-img-3",
+    );
+    mod.flush();
+    const ok3 = await mod.dispatchTerminalQueuedPrompt(mod.terminalQueuedPrompts()[0], false);
+    assert.equal(ok3, true);
+    assert.equal(mod.sentInputs.at(-1)?.payload, "帮看图\n\n附件文件：\n- /tmp/0-fail.png");
+  } finally {
+    mod.setNextPasteResult(null);
     mod.setFakeTabCli(null, true);
     mod.setState((s) => {
       s.running[tid] = false;

@@ -1,5 +1,10 @@
 import { createEffect, createRoot, createSignal, untrack } from "solid-js";
-import { formatTerminalPromptWithPaths, isAgySlashUiCommand } from "./agyTerminalPrompt";
+import {
+  formatAgyPromptAfterImagePaste,
+  formatTerminalPromptWithPaths,
+  isAgySlashUiCommand,
+  partitionAgyAttachmentPaths,
+} from "./agyTerminalPrompt";
 import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
 import { state } from "./store";
@@ -256,8 +261,6 @@ async function fallbackDispatchTerminalItem(
   if (paths.length !== item.images.length) {
     throw new Error("部分附件未能写入终端草稿");
   }
-  const payload = formatTerminalPromptWithPaths(item.text, paths);
-  if (!payload) return false;
   const threadMeta = untrack(() => state.threads?.find((t) => t.id === item.threadId));
   const isDevin = threadMeta?.terminalConfig?.mode === "devin";
   const isAgy =
@@ -267,6 +270,61 @@ async function fallbackDispatchTerminalItem(
     !!threadMeta?.agyConversationId;
   const submitMode: boolean | "steer" =
     steerNow && !isDevin && untrack(() => !!state.running[item.threadId]) ? "steer" : true;
+  const partitioned = isAgy && !isDevin && paths.length > 0
+    ? partitionAgyAttachmentPaths(paths)
+    : null;
+  if (partitioned && partitioned.nativeImagePaths.length > 0) {
+    const cleanText = item.text.replace(/\r\n/g, "\n").trim();
+    const briefRef: { current: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null } = {
+      current: null,
+    };
+    let ok = false;
+    try {
+      ok = await sendTerminalInput(tab, "", {
+        submit: submitMode,
+        useTerminalPaste: false,
+        beforeText: async () => {
+          let pasted: string[] = [];
+          let failed: string[] = partitioned.nativeImagePaths;
+          if (api.pasteAgyTerminalImages) {
+            try {
+              const res = await api.pasteAgyTerminalImages(tab.id, partitioned.nativeImagePaths);
+              pasted = res.pastedPaths ?? [];
+              failed = res.fallbackPaths ?? [];
+            } catch {
+              pasted = [];
+              failed = partitioned.nativeImagePaths;
+            }
+          }
+          if (pasted.length > 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 120));
+          }
+          const resolvedText = formatAgyPromptAfterImagePaste(
+            cleanText,
+            pasted.length,
+            [...failed, ...partitioned.fallbackPaths],
+            true,
+          );
+          if (resolvedText) {
+            briefRef.current = await prepareTerminalPromptWithDelegateBrief(item.threadId, resolvedText);
+            return briefRef.current.payload;
+          }
+          return resolvedText;
+        },
+      });
+    } catch (err) {
+      briefRef.current?.rollback();
+      throw err;
+    }
+    if (!ok) {
+      briefRef.current?.rollback();
+    } else {
+      briefRef.current?.commit();
+    }
+    return ok;
+  }
+  const payload = formatTerminalPromptWithPaths(item.text, paths);
+  if (!payload) return false;
   const isClearCmd = /^\/clear(?:\s|$)/i.test(payload.trim());
   let outboundPayload = payload;
   let preparedBrief: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null = null;

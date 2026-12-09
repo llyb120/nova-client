@@ -6,6 +6,7 @@ export const DEFAULT_AGY_SPLIT_RATIO = 2 / 3;
 export interface OptimisticAgyTurn {
   id: number;
   prompt: string;
+  images?: string[];
   timestamp: number;
   baseTurnCount: number;
 }
@@ -31,7 +32,7 @@ export function mergeAgyTurnsWithOptimistic(
     ...pending.map((item, i) => ({
       index: realTurns.length + i + 1,
       prompt: item.prompt,
-      images: [],
+      images: item.images ?? [],
       promptTimestamp: item.timestamp,
       response: null,
       responseTimestamp: null,
@@ -40,6 +41,74 @@ export function mergeAgyTurnsWithOptimistic(
       asks: [],
     })),
   ];
+}
+
+export const DEFAULT_AGY_IMAGE_ONLY_PROMPT = "请查看图片";
+
+export interface TerminalSendAttachments {
+  nativeImagePaths: string[];
+  fallbackPaths: string[];
+}
+
+const AGY_NATIVE_IMAGE_EXTS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "tif",
+  "tiff",
+  "svg",
+]);
+
+/** 判断本地文件路径是否属于反重力 CLI（`agy`）原生支持的图片格式。 */
+export function isAgyNativeImagePath(path: string): boolean {
+  const trimmed = path.trim();
+  if (!trimmed || /[\0\r\n\x1b]/.test(trimmed)) return false;
+  const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot >= base.length - 1) return false;
+  return AGY_NATIVE_IMAGE_EXTS.has(base.slice(dot + 1).toLowerCase());
+}
+
+/** 将落盘后的附件路径拆分为反重力 CLI 原生图片路径与普通回退路径（保序去重）。 */
+export function partitionAgyAttachmentPaths(paths: string[]): TerminalSendAttachments {
+  const nativeImagePaths: string[] = [];
+  const fallbackPaths: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    const path = raw.trim();
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    if (isAgyNativeImagePath(path)) {
+      nativeImagePaths.push(path);
+    } else {
+      fallbackPaths.push(path);
+    }
+  }
+  return { nativeImagePaths, fallbackPaths };
+}
+
+/**
+ * 原生图片粘贴完成后组装写入 `agy` 输入框的文本：
+ * - 若有回退路径或非图片附件，沿用 `formatTerminalPromptWithPaths`；
+ * - 若仅发送原生图片且需要立即提交，自动补最短占位提示 `请查看图片`（避免 `agy` 空输入框按 Enter 不提交）。
+ */
+export function formatAgyPromptAfterImagePaste(
+  text: string,
+  pastedImageCount: number,
+  fallbackPaths: string[],
+  submit: boolean,
+): string {
+  if (fallbackPaths.length > 0) {
+    return formatTerminalPromptWithPaths(text, fallbackPaths);
+  }
+  const trimmed = text.replace(/\r\n/g, "\n").trim();
+  if (trimmed) return trimmed;
+  if (pastedImageCount > 0 && submit) return DEFAULT_AGY_IMAGE_ONLY_PROMPT;
+  return "";
 }
 
 /** 将用户输入与附件路径合成为适合终端 CLI 的多行提示词。 */

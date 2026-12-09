@@ -14,6 +14,7 @@ import {
   consumeAltScreenWheelDelta,
   encodeSoftMultilineTerminalChunks,
   findActivePendingAgyAsk,
+  formatAgyPromptAfterImagePaste,
   isAgySlashUiCommand,
   TERMINAL_CONTROL_REPLY_GUARD_MS,
   TERMINAL_ESC_GUARD_MS,
@@ -751,7 +752,12 @@ export async function closeTerminalGroup(key: string): Promise<void> {
 export async function sendTerminalInput(
   tab: TerminalTab,
   text: string,
-  options?: { submit?: boolean | "steer"; useTerminalPaste?: boolean; skipTx?: boolean },
+  options?: {
+    submit?: boolean | "steer";
+    useTerminalPaste?: boolean;
+    skipTx?: boolean;
+    beforeText?: () => Promise<string | null>;
+  },
 ): Promise<boolean> {
   const execute = async () => {
     // 仅以本次写入期间是否产生新 write 错误判失败，避免历史偶发剪贴板/resize 报错永久锁死后续发送。
@@ -767,7 +773,15 @@ export async function sendTerminalInput(
       await tab.awaitWriteGuard();
       if (!ready()) return false;
     }
-    const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    let effectiveText = text;
+    if (options?.beforeText) {
+      await tab.input;
+      if (!ready()) return false;
+      const resolved = await options.beforeText();
+      if (!ready() || resolved === null) return false;
+      effectiveText = resolved;
+    }
+    const normalized = effectiveText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
     if (normalized.length > 0) {
       const isWindowsConpty = tab.terminal.options.windowsPty?.backend === "conpty";
@@ -997,6 +1011,7 @@ export async function dispatchRemoteTerminalSend(
   cwd: string,
   payload: string,
   fontSize?: number,
+  attachments?: { text: string; nativeImagePaths: string[]; fallbackPaths: string[] },
 ): Promise<void> {
   const safeCwd = typeof cwd === "string" ? cwd : "";
   const group = getTerminalGroup(`thread:${threadId}`);
@@ -1033,17 +1048,58 @@ export async function dispatchRemoteTerminalSend(
       throw new Error("终端 CLI 初始化中断");
     }
   }
-  const isClearCmd = /^\/clear(?:\s|$)/i.test(payload.trim());
-  const isPromptTurn = !isAgySlashUiCommand(payload);
-  let outboundPayload = payload;
+  const nativeImagePaths =
+    tab.cliKind !== "devin" ? (attachments?.nativeImagePaths ?? []) : [];
+  const extraFallbackPaths = attachments?.fallbackPaths ?? [];
+  const baseText = attachments ? attachments.text : payload;
+  const isClearCmd = nativeImagePaths.length === 0 && extraFallbackPaths.length === 0 && /^\/clear(?:\s|$)/i.test(payload.trim());
+  const isPromptTurn =
+    nativeImagePaths.length > 0 || extraFallbackPaths.length > 0 || !isAgySlashUiCommand(payload);
   let preparedBrief: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null = null;
-  if (isPromptTurn && tab.cliKind !== "devin") {
-    preparedBrief = await prepareTerminalPromptWithDelegateBrief(threadId, payload);
-    outboundPayload = preparedBrief.payload;
-  }
   let ok = false;
   try {
-    ok = await sendTerminalInput(tab, outboundPayload);
+    if (nativeImagePaths.length > 0) {
+      const targetTab = tab;
+      ok = await sendTerminalInput(targetTab, "", {
+        submit: true,
+        useTerminalPaste: false,
+        beforeText: async () => {
+          let pastedPaths: string[] = [];
+          let failedPaths: string[] = nativeImagePaths;
+          if (api.pasteAgyTerminalImages) {
+            try {
+              const res = await api.pasteAgyTerminalImages(targetTab.id, nativeImagePaths);
+              pastedPaths = res.pastedPaths ?? [];
+              failedPaths = res.fallbackPaths ?? [];
+            } catch {
+              pastedPaths = [];
+              failedPaths = nativeImagePaths;
+            }
+          }
+          if (pastedPaths.length > 0) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 120));
+          }
+          const resolvedText = formatAgyPromptAfterImagePaste(
+            baseText,
+            pastedPaths.length,
+            [...failedPaths, ...extraFallbackPaths],
+            true,
+          );
+          if (isPromptTurn && resolvedText) {
+            preparedBrief = await prepareTerminalPromptWithDelegateBrief(threadId, resolvedText);
+            return preparedBrief.payload;
+          }
+          return resolvedText;
+        },
+      });
+    } else {
+      let outboundPayload = payload;
+      if (isPromptTurn && tab.cliKind !== "devin") {
+        preparedBrief = await prepareTerminalPromptWithDelegateBrief(threadId, payload);
+        outboundPayload = preparedBrief.payload;
+      }
+      ok = await sendTerminalInput(tab, outboundPayload);
+    }
   } catch (err) {
     preparedBrief?.rollback();
     throw err;

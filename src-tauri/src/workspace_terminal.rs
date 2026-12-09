@@ -114,6 +114,17 @@ impl Session {
     fn is_closed(&self) -> bool {
         self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
+    fn write_bytes(&self, data: &[u8]) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("终端已关闭".into());
+        }
+        self.touch_input_activity();
+        let mut writer = self.writer.lock().map_err(|e| e.to_string())?;
+        writer
+            .write_all(data)
+            .and_then(|_| writer.flush())
+            .map_err(|e| e.to_string())
+    }
 }
 /// Wait independently of the output reader. ConPTY does not send EOF until the
 /// pseudoconsole is closed; waiting for EOF before dropping the master deadlocks.
@@ -547,19 +558,16 @@ impl TerminalManager {
             .any(|s| s.thread_id.as_deref() == Some(thread_id) && !s.is_closed())
     }
     pub fn write_to_thread(&self, thread_id: &str, data: &[u8]) -> Result<(), String> {
-        let session = {
-            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.values()
-                .find(|s| s.thread_id.as_deref() == Some(thread_id) && !s.is_closed())
-                .cloned()
-        }
-        .ok_or_else(|| "终端未运行".to_string())?;
-        session.touch_input_activity();
-        let mut writer = session.writer.lock().map_err(|e| e.to_string())?;
-        writer
-            .write_all(data)
-            .and_then(|_| writer.flush())
-            .map_err(|e| e.to_string())
+        let session = self
+            .live_session_for_thread(thread_id)
+            .ok_or_else(|| "终端未运行".to_string())?;
+        session.write_bytes(data)
+    }
+    fn live_session_for_thread(&self, thread_id: &str) -> Option<Arc<Session>> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .find(|s| s.thread_id.as_deref() == Some(thread_id) && !s.is_closed())
+            .cloned()
     }
     pub fn close_for_thread(&self, thread_id: &str) {
         let sessions: Vec<_> = {
@@ -5845,6 +5853,7 @@ fn ensure_attachment_extension(name: &str, mime_type: &str) -> String {
         "image/webp" => Some("webp"),
         "image/gif" => Some("gif"),
         "image/bmp" => Some("bmp"),
+        "image/tiff" | "image/tif" => Some("tiff"),
         "image/svg+xml" => Some("svg"),
         "application/pdf" => Some("pdf"),
         "text/plain" => Some("txt"),
@@ -6018,6 +6027,196 @@ pub(crate) fn save_remote_terminal_attachments(
         }
     }
     Ok(paths)
+}
+
+pub(crate) const DEFAULT_AGY_IMAGE_ONLY_PROMPT: &str = "请查看图片";
+
+/// 判断本地文件路径的扩展名是否属于反重力 CLI (`agy`) 原生支持的图片媒体格式。
+pub(crate) fn is_agy_native_image_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n' | '\x1b')) {
+        return false;
+    }
+    let Some(ext) = Path::new(trimmed).extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg"
+    )
+}
+
+/// 将落盘后的附件路径按是否为反重力 CLI 原生图片拆分为 `(native_image_paths, fallback_paths)`（保序去重）。
+pub(crate) fn partition_agy_attachment_paths(paths: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut native = Vec::new();
+    let mut fallback = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        if is_agy_native_image_path(trimmed) {
+            native.push(trimmed.to_string());
+        } else {
+            fallback.push(trimmed.to_string());
+        }
+    }
+    (native, fallback)
+}
+
+/// 在原生图片粘贴完成后拼装最终写入 `agy` 输入框的文本：
+/// - 若存在回退路径或非图片附件，走 `format_terminal_prompt_with_paths`；
+/// - 若用户仅发送图片且已成功原生粘贴、且本次会回车提交，补最小占位文案 `请查看图片`
+///   （实测 `agy 1.5.24` 在输入框文本为空时按 Enter 不会提交已挂载的图片）。
+pub(crate) fn format_agy_prompt_after_image_paste(
+    text: &str,
+    pasted_image_count: usize,
+    fallback_paths: &[String],
+    submit: bool,
+) -> String {
+    if !fallback_paths.is_empty() {
+        return format_terminal_prompt_with_paths(text, fallback_paths);
+    }
+    let trimmed = text.replace("\r\n", "\n").trim().to_string();
+    if !trimmed.is_empty() {
+        return trimmed;
+    }
+    if pasted_image_count > 0 && submit {
+        return DEFAULT_AGY_IMAGE_ONLY_PROMPT.to_string();
+    }
+    String::new()
+}
+
+#[cfg(any(not(windows), test))]
+fn build_bracketed_paste_path_frame(path: &str) -> Option<Vec<u8>> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n' | '\x1b')) {
+        return None;
+    }
+    let mut frame = Vec::with_capacity(trimmed.len() + 12);
+    frame.extend_from_slice(b"\x1b[200~");
+    frame.extend_from_slice(trimmed.as_bytes());
+    frame.extend_from_slice(b"\x1b[201~");
+    Some(frame)
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalAgyImagePasteResult {
+    pub pasted_paths: Vec<String>,
+    pub fallback_paths: Vec<String>,
+}
+
+fn paste_agy_images_to_session(
+    session: Arc<Session>,
+    paths: Vec<String>,
+) -> TerminalAgyImagePasteResult {
+    if paths.is_empty() {
+        return TerminalAgyImagePasteResult::default();
+    }
+    if session.cli_kind != Some(TerminalCliKind::Antigravity) || session.is_closed() {
+        return TerminalAgyImagePasteResult {
+            pasted_paths: Vec::new(),
+            fallback_paths: paths,
+        };
+    }
+
+    let mut eligible = Vec::new();
+    let mut ineligible = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in paths {
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
+            continue;
+        }
+        if is_agy_native_image_path(&trimmed) && Path::new(&trimmed).is_file() {
+            eligible.push(trimmed);
+        } else {
+            ineligible.push(trimmed);
+        }
+    }
+    if eligible.is_empty() {
+        return TerminalAgyImagePasteResult {
+            pasted_paths: Vec::new(),
+            fallback_paths: ineligible,
+        };
+    }
+
+    #[cfg(windows)]
+    let (pasted_paths, mut failed_paths) = {
+        let res = crate::clipboard::paste_files_via_hdrop(&eligible, || {
+            session.write_bytes(&[0x16])
+        });
+        (res.pasted_paths, res.fallback_paths)
+    };
+
+    #[cfg(not(windows))]
+    let (pasted_paths, mut failed_paths) = {
+        let mut pasted = Vec::with_capacity(eligible.len());
+        let mut failed = Vec::new();
+        for (idx, path) in eligible.iter().enumerate() {
+            let Some(frame) = build_bracketed_paste_path_frame(path) else {
+                failed.push(path.clone());
+                continue;
+            };
+            if session.write_bytes(&frame).is_err() {
+                failed.extend(eligible[idx..].iter().cloned());
+                break;
+            }
+            pasted.push(path.clone());
+            let pause_ms = if idx + 1 < eligible.len() { 120 } else { 150 };
+            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+        }
+        (pasted, failed)
+    };
+
+    let mut fallback_paths = ineligible;
+    fallback_paths.append(&mut failed_paths);
+    TerminalAgyImagePasteResult {
+        pasted_paths,
+        fallback_paths,
+    }
+}
+
+pub(crate) async fn paste_agy_images_to_thread(
+    manager: &TerminalManager,
+    thread_id: &str,
+    paths: Vec<String>,
+) -> TerminalAgyImagePasteResult {
+    if paths.is_empty() {
+        return TerminalAgyImagePasteResult::default();
+    }
+    let Some(session) = manager.live_session_for_thread(thread_id) else {
+        return TerminalAgyImagePasteResult {
+            pasted_paths: Vec::new(),
+            fallback_paths: paths,
+        };
+    };
+    let fallback_on_panic = paths.clone();
+    tauri::async_runtime::spawn_blocking(move || paste_agy_images_to_session(session, paths))
+        .await
+        .unwrap_or(TerminalAgyImagePasteResult {
+            pasted_paths: Vec::new(),
+            fallback_paths: fallback_on_panic,
+        })
+}
+
+#[tauri::command]
+pub async fn terminal_paste_agy_images(
+    webview: Webview,
+    manager: State<'_, TerminalManager>,
+    id: String,
+    paths: Vec<String>,
+) -> Result<TerminalAgyImagePasteResult, String> {
+    require_main(&webview)?;
+    if paths.is_empty() {
+        return Ok(TerminalAgyImagePasteResult::default());
+    }
+    let session = manager.get(&id)?;
+    tauri::async_runtime::spawn_blocking(move || paste_agy_images_to_session(session, paths))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -8914,5 +9113,69 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         .unwrap();
         let (_, inflight_done) = read_agy_transcript_turns_with_signals(&transcript, true);
         assert!(!inflight_done);
+    }
+
+    #[test]
+    fn agy_native_image_partition_and_prompt_formatting_handle_all_modes() {
+        for ok in [
+            "C:\\Users\\油彬\\shot.PNG",
+            "/tmp/a.jpg",
+            "/tmp/b.jpeg",
+            "/tmp/c.gif",
+            "/tmp/d.webp",
+            "/tmp/e.bmp",
+            "/tmp/f.tif",
+            "/tmp/g.tiff",
+            "/tmp/h.svg",
+        ] {
+            assert!(is_agy_native_image_path(ok), "expected image: {ok}");
+        }
+        for bad in [
+            "",
+            "C:\\docs\\spec.pdf",
+            "C:\\code\\main.rs",
+            "C:\\no_ext",
+            "C:\\bad\n.png",
+            "C:\\bad\r.png",
+            "C:\\bad\x1b.png",
+        ] {
+            assert!(!is_agy_native_image_path(bad), "expected non-image: {bad:?}");
+        }
+
+        let (native, fallback) = partition_agy_attachment_paths(&[
+            "C:\\a\\1.png".into(),
+            "C:\\a\\doc.pdf".into(),
+            "C:\\a\\1.png".into(),
+            "C:\\a\\2.webp".into(),
+            "C:\\a\\note.txt".into(),
+        ]);
+        assert_eq!(native, vec!["C:\\a\\1.png", "C:\\a\\2.webp"]);
+        assert_eq!(fallback, vec!["C:\\a\\doc.pdf", "C:\\a\\note.txt"]);
+
+        assert_eq!(
+            format_agy_prompt_after_image_paste("帮我看图", 2, &[], true),
+            "帮我看图"
+        );
+        assert_eq!(
+            format_agy_prompt_after_image_paste("  ", 1, &[], true),
+            DEFAULT_AGY_IMAGE_ONLY_PROMPT
+        );
+        assert_eq!(
+            format_agy_prompt_after_image_paste("", 1, &[], false),
+            ""
+        );
+        assert_eq!(
+            format_agy_prompt_after_image_paste("帮我看图", 1, &["C:\\a\\doc.pdf".into()], true),
+            "帮我看图\n\n附件文件：\n- C:\\a\\doc.pdf"
+        );
+        assert_eq!(
+            format_agy_prompt_after_image_paste("", 0, &["C:\\a\\1.png".into()], true),
+            "请查看以下附件文件：\n- C:\\a\\1.png"
+        );
+
+        let frame = build_bracketed_paste_path_frame("/tmp/my shot.png").unwrap();
+        assert_eq!(frame, b"\x1b[200~/tmp/my shot.png\x1b[201~");
+        assert!(build_bracketed_paste_path_frame("/tmp/bad\x1b[201~x.png").is_none());
+        assert!(build_bracketed_paste_path_frame("/tmp/bad\n.png").is_none());
     }
 }

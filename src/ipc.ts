@@ -260,6 +260,11 @@ export const api = {
     invoke<ModelOptions>("get_devin_terminal_models", { refresh }),
   saveTerminalAttachments: (attachments: PromptImage[]) =>
     invoke<string[]>("save_terminal_attachments", { attachments }),
+  pasteAgyTerminalImages: (id: string, paths: string[]) =>
+    invoke<{ pastedPaths: string[]; fallbackPaths: string[] }>("terminal_paste_agy_images", {
+      id,
+      paths,
+    }),
   handoffAgyTerminalThread: (
     sourceThreadId: string,
     targetAccountId: string,

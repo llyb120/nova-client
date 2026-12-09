@@ -2464,6 +2464,19 @@ mod tests {
         assert_eq!(ev["threadId"], "thread-1");
         assert_eq!(ev["cwd"], "D:/code/repo");
         assert_eq!(ev["payload"], "hello");
+        assert!(ev.get("nativeImagePaths").is_none());
+
+        let with_img = build_remote_terminal_send_event_with_images(
+            "thread-1",
+            "D:/code/repo",
+            "看图\n\n附件文件：\n- C:/a.png\n- C:/b.pdf",
+            "看图",
+            &["C:/a.png".to_string()],
+            &["C:/b.pdf".to_string()],
+        );
+        assert_eq!(with_img["text"], "看图");
+        assert_eq!(with_img["nativeImagePaths"], json!(["C:/a.png"]));
+        assert_eq!(with_img["fallbackPaths"], json!(["C:/b.pdf"]));
     }
 
     #[test]
@@ -3512,12 +3525,30 @@ fn plan_cli_remote_send(
     Err("无界面模式下未运行终端 CLI".into())
 }
 
+#[cfg(test)]
 fn build_remote_terminal_send_event(thread_id: &str, cwd: &str, payload: &str) -> Value {
-    json!({
+    build_remote_terminal_send_event_with_images(thread_id, cwd, payload, payload, &[], &[])
+}
+
+fn build_remote_terminal_send_event_with_images(
+    thread_id: &str,
+    cwd: &str,
+    payload: &str,
+    text: &str,
+    native_image_paths: &[String],
+    fallback_paths: &[String],
+) -> Value {
+    let mut ev = json!({
         "threadId": thread_id,
         "cwd": cwd,
         "payload": payload,
-    })
+    });
+    if !native_image_paths.is_empty() || !fallback_paths.is_empty() {
+        ev["text"] = json!(text);
+        ev["nativeImagePaths"] = json!(native_image_paths);
+        ev["fallbackPaths"] = json!(fallback_paths);
+    }
+    ev
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3569,6 +3600,11 @@ async fn send_agy_terminal_prompt(
         )
     };
     let paths = crate::workspace_terminal::save_remote_terminal_attachments(images)?;
+    let (native_image_paths, fallback_paths) = if is_agy_terminal {
+        crate::workspace_terminal::partition_agy_attachment_paths(&paths)
+    } else {
+        (Vec::new(), paths.clone())
+    };
     let payload = crate::workspace_terminal::format_terminal_prompt_with_paths(text, &paths);
     if payload.trim().is_empty() {
         return Err("内容和附件不能同时为空".into());
@@ -3593,12 +3629,26 @@ async fn send_agy_terminal_prompt(
             remote_terminal_ask::execute_key_steps_on_thread(&terminals, thread_id, &steps).await
         }
         CliRemoteSendPlan::WriteLivePrompt => {
-            remote_terminal_ask::write_prompt_to_live_thread(&terminals, thread_id, &payload).await
+            remote_terminal_ask::write_prompt_with_images_to_live_thread(
+                &terminals,
+                thread_id,
+                text,
+                &native_image_paths,
+                &fallback_paths,
+            )
+            .await
         }
         CliRemoteSendPlan::EmitWebviewSend => app
             .emit(
                 EV_REMOTE_TERMINAL_SEND,
-                build_remote_terminal_send_event(thread_id, &thread_cwd, &payload),
+                build_remote_terminal_send_event_with_images(
+                    thread_id,
+                    &thread_cwd,
+                    &payload,
+                    text,
+                    &native_image_paths,
+                    &fallback_paths,
+                ),
             )
             .map_err(|error| format!("转交终端 CLI 提示词失败: {error}")),
     }
