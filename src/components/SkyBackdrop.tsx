@@ -12,6 +12,8 @@ export function SkyBackdrop() {
     let disposed = false;
     const paint = () => {
       if (disposed || document.hidden) return;
+      const activeTheme = document.documentElement.dataset.theme;
+      if (activeTheme && activeTheme !== "ink-dark") return;
       const canvas = canvasEl;
       const w = window.innerWidth;
       const h = window.innerHeight;
@@ -62,6 +64,8 @@ export function SkyBackdrop() {
       <canvas ref={canvasEl} class="sky-backdrop" aria-hidden="true" />
       <div class="dawn-backdrop" aria-hidden="true" />
       <div class="rainbow-backdrop" aria-hidden="true" />
+      <div class="gujian-dark-backdrop" aria-hidden="true" />
+      <div class="gujian-light-backdrop" aria-hidden="true" />
     </>
   );
 }

@@ -38,7 +38,7 @@ import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFil
 import { isSupportedAgentKind, type AgentKind, type Peer } from "../types";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { agentLabel, isScratch } from "../utils";
-import { getThemeMeta } from "../themes";
+import { getThemeMeta, isGujianTheme } from "../themes";
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
@@ -919,12 +919,24 @@ export function HomeView() {
               {getThemeMeta(state.theme).eyebrow}
             </span>
           </div>
-          <h1 class="home-title">让想法，从这里开始。</h1>
-          <p class="home-description">
-            {simpleMode()
-              ? "描述任务，和 Nova 一起把想法变成现实。"
-              : "选择项目，描述任务，和 Nova 一起把想法变成现实。"}
-          </p>
+          <h1 class="home-title">
+            {isGujianTheme(state.theme) ? "微时故剑，终不相忘。" : "让想法，从这里开始。"}
+          </h1>
+          <Show
+            when={isGujianTheme(state.theme)}
+            fallback={
+              <p class="home-description">
+                {simpleMode()
+                  ? "描述任务，和 Nova 一起把想法变成现实。"
+                  : "选择项目，描述任务，和 Nova 一起把想法变成现实。"}
+              </p>
+            }
+          >
+            <p class="home-description home-description-gujian">
+              「上乃诏求微时故剑，大臣知指，白立许婕妤为皇后。」
+              <span class="home-description-cite">——《汉书·外戚传》</span>
+            </p>
+          </Show>
         </header>
 
         <div class="home-composer-shell">

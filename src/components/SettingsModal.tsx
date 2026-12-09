@@ -3135,7 +3135,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           <Show when={tab() === "appearance"}>
             <section class="settings-group">
               <h3 class="settings-group-title">主题风格</h3>
-              <p class="settings-group-desc">三套主题即点即换，工程图纸、星穹星座与彩虹光谱自由切换，选择会自动记住。</p>
+              <p class="settings-group-desc">五套主题即点即换，工程图纸、星穹星座、彩虹光谱与汉宣帝「故剑情深」深浅双卷自由切换，选择会自动记住。</p>
               <div class="theme-cards">
                 <For each={THEMES}>
                   {(theme) => (
@@ -3146,6 +3146,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                         "theme-card-light": theme.id === "ink-light",
                         "theme-card-dark": theme.id === "ink-dark",
                         "theme-card-rainbow": theme.id === "rainbow",
+                        "theme-card-gujian-dark": theme.id === "gujian-dark",
+                        "theme-card-gujian-light": theme.id === "gujian-light",
                         active: state.theme === theme.id,
                       }}
                       aria-pressed={state.theme === theme.id ? "true" : "false"}
@@ -3174,6 +3176,18 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                           <span class="theme-preview-bar" />
                           <span class="theme-preview-sheet" />
                           <span class="theme-preview-prism" />
+                        </div>
+                      </Show>
+                      <Show when={theme.id === "gujian-dark"}>
+                        <div class="theme-card-preview gujian-dark" aria-hidden="true">
+                          <span class="theme-preview-sheet" />
+                          <span class="theme-preview-seal">故剑</span>
+                        </div>
+                      </Show>
+                      <Show when={theme.id === "gujian-light"}>
+                        <div class="theme-card-preview gujian-light" aria-hidden="true">
+                          <span class="theme-preview-sheet" />
+                          <span class="theme-preview-seal">素诏</span>
                         </div>
                       </Show>
                       <div class="theme-card-meta">

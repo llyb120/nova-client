@@ -20,6 +20,14 @@
   --term-bg:#f0f5fc; --term-fg:#182235; --term-ime-bg:#e6eef9;
   color-scheme:light;
 }
+:root[data-theme="gujian-dark"] .workspace-terminal-surface {
+  --term-bg:#151511; --term-fg:#e8e0d2; --term-ime-bg:#221f19;
+  color-scheme:dark;
+}
+:root[data-theme="gujian-light"] .workspace-terminal-surface {
+  --term-bg:#f2ebdc; --term-fg:#2a221a; --term-ime-bg:#e8deca;
+  color-scheme:light;
+}
 .workspace-terminal-instance { position:relative; height:100%; width:100%; overflow:clip; }
 /* Let the rendered rows size the viewport so the browser can't clamp scrolling before xterm fits. */
 .workspace-terminal-instance > .xterm { width:100%; overflow:clip; }

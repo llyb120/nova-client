@@ -127,6 +127,26 @@
     0 1px 2px rgba(30, 48, 86, 0.08);
 }
 
+:root[data-theme="gujian-dark"] .engraved-number-mark {
+  --engraved-base: color-mix(in srgb, #3a2e1f 68%, var(--bg-panel) 32%);
+  --engraved-ink: color-mix(in srgb, var(--accent) 68%, var(--text) 32%);
+  --engraved-edge-light: rgba(250, 230, 192, 0.24);
+  --engraved-edge-dark: rgba(0, 0, 0, 0.82);
+  border-color: rgba(214, 171, 106, 0.28);
+}
+
+:root[data-theme="gujian-light"] .engraved-number-mark {
+  --engraved-base: color-mix(in srgb, #dfd0b4 50%, var(--bg-input) 50%);
+  --engraved-ink: color-mix(in srgb, var(--text) 82%, #5a3c19 18%);
+  --engraved-edge-light: rgba(255, 252, 244, 0.90);
+  --engraved-edge-dark: rgba(74, 52, 28, 0.40);
+  border-color: rgba(154, 104, 42, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 252, 244, 0.84),
+    inset 0 -1px 0 rgba(92, 65, 34, 0.24),
+    0 1px 2px rgba(46, 33, 18, 0.10);
+}
+
 /* 签名挂到页面右下角，避免输入框的裁剪和定位影响，也不占用工具条宽度。 */
 .composer-engraved-watermark {
   position: fixed;
@@ -269,4 +289,36 @@
   filter:
     drop-shadow(0 0 2px var(--signature-glow))
     drop-shadow(0 1px 0 rgba(255, 255, 255, 0.8));
+}
+
+:root[data-theme="gujian-dark"] .composer-engraved-mark.engraved-number-mark {
+  --signature-from: #b98b4d;
+  --signature-mid: #f3dfb5;
+  --signature-to: #c86752;
+  --signature-glow: rgba(214, 171, 106, 0.34);
+  box-shadow: none;
+  opacity: 0.42;
+}
+
+:root[data-theme="gujian-dark"] .composer-engraved-mark .engraved-number-mark-name,
+:root[data-theme="gujian-dark"] .composer-engraved-mark .engraved-number-mark-serial {
+  filter:
+    drop-shadow(0 0 3px var(--signature-glow))
+    drop-shadow(0 0 7px rgba(198, 69, 55, 0.18));
+}
+
+:root[data-theme="gujian-light"] .composer-engraved-mark.engraved-number-mark {
+  --signature-from: #8c5c26;
+  --signature-mid: #c99953;
+  --signature-to: #a33e31;
+  --signature-glow: rgba(154, 104, 42, 0.26);
+  box-shadow: none;
+  opacity: 0.48;
+}
+
+:root[data-theme="gujian-light"] .composer-engraved-mark .engraved-number-mark-name,
+:root[data-theme="gujian-light"] .composer-engraved-mark .engraved-number-mark-serial {
+  filter:
+    drop-shadow(0 0 2px var(--signature-glow))
+    drop-shadow(0 1px 0 rgba(255, 252, 244, 0.78));
 }

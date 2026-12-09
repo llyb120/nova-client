@@ -39,6 +39,20 @@
     drop-shadow(0 0 10px rgba(139, 92, 246, 0.52));
 }
 
+:root[data-theme="gujian-dark"] .signature-pen {
+  background: #f0cf93;
+  filter:
+    drop-shadow(0 0 4px rgba(214, 171, 106, 0.92))
+    drop-shadow(0 0 10px rgba(198, 69, 55, 0.52));
+}
+
+:root[data-theme="gujian-light"] .signature-pen {
+  background: #b43b2e;
+  filter:
+    drop-shadow(0 0 4px rgba(180, 59, 46, 0.85))
+    drop-shadow(0 0 9px rgba(154, 104, 42, 0.48));
+}
+
 .signature-pen.done {
   opacity: 0;
 }

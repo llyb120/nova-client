@@ -193,6 +193,16 @@ export const IconPrism = (p: P) =>
     p,
   );
 export const IconRainbow = IconPrism;
+export const IconOldSword = (p: P) =>
+  svg(
+    <>
+      <circle cx="5.5" cy="18.5" r="2" />
+      <path d="M7 17 19.5 4.5" />
+      <path d="M8.5 11.5 12.5 15.5" />
+      <path d="M16.5 4.5h3v3" />
+    </>,
+    p,
+  );
 
 export function toolIcon(kind: string, size = 14) {
   switch (kind) {

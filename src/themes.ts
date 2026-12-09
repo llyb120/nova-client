@@ -1,5 +1,5 @@
 /** 界面皮肤标识。新增皮肤在此统一注册，供 store / UI / 终端 / 看板复用。 */
-export type ThemePref = "ink-dark" | "ink-light" | "rainbow";
+export type ThemePref = "ink-dark" | "ink-light" | "rainbow" | "gujian-dark" | "gujian-light";
 
 export interface ThemeMeta {
   id: ThemePref;
@@ -35,6 +35,22 @@ export const THEMES: readonly ThemeMeta[] = [
     eyebrow: "PRISM · 彩虹光谱",
     shortLabel: "彩虹光谱",
   },
+  {
+    id: "gujian-dark",
+    mode: "dark",
+    title: "故剑 · 玄漆错金",
+    subtitle: "未央玄夜 · 诏求故剑",
+    eyebrow: "GUJIAN · 故剑情深",
+    shortLabel: "故剑玄漆",
+  },
+  {
+    id: "gujian-light",
+    mode: "light",
+    title: "故剑 · 缣帛素诏",
+    subtitle: "汉简白描 · 荆钗双鱼",
+    eyebrow: "GUJIAN · 缣帛素诏",
+    shortLabel: "故剑素诏",
+  },
 ] as const;
 
 const DEFAULT_THEME_META = THEMES[1]; // ink-dark
@@ -49,6 +65,10 @@ export function getThemeMeta(theme: string | undefined | null): ThemeMeta {
 
 export function isLightTheme(theme: string | undefined | null): boolean {
   return getThemeMeta(theme).mode === "light";
+}
+
+export function isGujianTheme(theme: string | undefined | null): boolean {
+  return theme === "gujian-dark" || theme === "gujian-light";
 }
 
 export function nextTheme(current: ThemePref): ThemePref {

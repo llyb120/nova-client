@@ -12,7 +12,13 @@
         try {
           var t = localStorage.getItem("fd:theme");
           document.documentElement.dataset.theme =
-            t === "ink-light" || t === "ink-dark" || t === "rainbow" ? t : "ink-dark";
+            t === "ink-light" ||
+            t === "ink-dark" ||
+            t === "rainbow" ||
+            t === "gujian-dark" ||
+            t === "gujian-light"
+              ? t
+              : "ink-dark";
         } catch (e) {}
       })();
     </script>

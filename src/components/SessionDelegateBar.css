@@ -91,6 +91,16 @@
     color-mix(in srgb, var(--violet) 6%, var(--bg-panel)) 100%
   );
 }
+:root[data-theme="gujian-dark"] .sdb-active-strip,
+:root[data-theme="gujian-light"] .sdb-active-strip {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-light));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent) 9%, var(--bg-panel)) 0%,
+    color-mix(in srgb, var(--seal) 5%, var(--bg-panel)) 60%,
+    color-mix(in srgb, var(--cyan) 6%, var(--bg-panel)) 100%
+  );
+}
 
 .sdb-status-pill {
   display: inline-flex;
