@@ -65,10 +65,15 @@ import { isThemePref, type ThemePref } from "./themes";
 import { onScheduleRunUpdated, type ScheduleRunStatus } from "./schedule";
 import {
   applyDelegateActivityUpdate,
+  applyDelegateDraftToThread,
+  clearPendingThreadDelegateDraft,
   onDelegateActivity,
   onDelegateChanged,
   refreshDelegateSnapshot,
+  restoreNewSessionDelegateDraftIfEmpty,
+  setPendingThreadDelegateDraft,
   type DelegationStatus,
+  type SessionDelegateDraft,
 } from "./orchestrator";
 
 /** 界面皮肤：深色星座图（默认）/ 浅色工程图纸 / 炫彩彩虹光谱 */
@@ -1426,21 +1431,35 @@ export async function createThread(
   worktreeBranch = "",
   worktreeBase = "",
   worktreePrompt?: PromptDraft,
+  delegateDraft?: SessionDelegateDraft | null,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
-  const t = await api.createThread(
-    cwd,
-    agentKind,
-    model || null,
-    mode || null,
-    reasoningEffort || null,
-    ephemeral,
-    worktree,
-    worktreeBranch.trim() || null,
-    worktreeBase.trim() || null,
-  );
+  let t: Thread;
+  try {
+    t = await api.createThread(
+      cwd,
+      agentKind,
+      model || null,
+      mode || null,
+      reasoningEffort || null,
+      ephemeral,
+      worktree,
+      worktreeBranch.trim() || null,
+      worktreeBase.trim() || null,
+    );
+  } catch (err) {
+    if (delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
+    throw err;
+  }
   rememberThreadSnapshot(t);
   void applyPendingPreset(t.id);
+  if (delegateDraft?.enabled && delegateDraft.targets.length > 0) {
+    try {
+      await applyDelegateDraftToThread(t.id, delegateDraft);
+    } catch (err) {
+      showToast(`应用指挥会话配置失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   const storedAgentKind = t.agentKind;
   lastUsed.setMode(storedAgentKind, t.mode ?? "");
   lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
@@ -1478,6 +1497,7 @@ export async function createTerminalThread(
   cwd: string,
   preset?: TerminalMenuItem,
   draft?: PromptDraft,
+  delegateDraft?: SessionDelegateDraft | null,
 ): Promise<string> {
   const isAgy = preset?.mode === "antigravity";
   const isDevin = preset?.mode === "devin";
@@ -1506,9 +1526,22 @@ export async function createTerminalThread(
     shell: preset.shell.trim(),
     args: preset.args,
   };
-  const t = await api.createTerminalThread(cwd, preset?.name.trim() || null, terminalConfig);
+  let t: Thread;
+  try {
+    t = await api.createTerminalThread(cwd, preset?.name.trim() || null, terminalConfig);
+  } catch (err) {
+    if (isAgy && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
+    throw err;
+  }
   if (draft) saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli);
   rememberThreadSnapshot(t);
+  if (isAgy && delegateDraft?.enabled && delegateDraft.targets.length > 0) {
+    try {
+      await applyDelegateDraftToThread(t.id, delegateDraft);
+    } catch (err) {
+      showToast(`应用指挥会话配置失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   const meta: ThreadMeta = {
     id: t.id,
     title: t.title,
@@ -1721,9 +1754,14 @@ export function createThreadOptimistic(
   images: PromptImage[],
   ephemeral: boolean,
   autoScene = "",
+  delegateDraft?: SessionDelegateDraft | null,
 ): void {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const pendingId = PENDING_THREAD_PREFIX + crypto.randomUUID();
+  const hasDelegateDraft = Boolean(delegateDraft?.enabled && delegateDraft.targets.length > 0);
+  if (hasDelegateDraft) {
+    setPendingThreadDelegateDraft(pendingId, delegateDraft);
+  }
   setState(s => { Object.assign(s, {
     expanded: {},
     currentId: pendingId,
@@ -1766,6 +1804,13 @@ export function createThreadOptimistic(
       createdId = t.id;
       rememberThreadSnapshot(t);
       void applyPendingPreset(t.id);
+      if (hasDelegateDraft) {
+        try {
+          await applyDelegateDraftToThread(t.id, delegateDraft);
+        } catch (err) {
+          showToast(`应用指挥会话配置失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       const storedAgentKind = t.agentKind;
       lastUsed.setMode(storedAgentKind, t.mode ?? "");
       lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
@@ -1788,9 +1833,11 @@ export function createThreadOptimistic(
           });
           s.running[t.id] = true;
         }));
+        if (hasDelegateDraft) clearPendingThreadDelegateDraft(pendingId);
         reportActivity(true);
         await sendPromptTo(t.id, text, images);
       } else {
+        if (hasDelegateDraft) clearPendingThreadDelegateDraft(pendingId);
         // 已切走：后台建好后直接发；走 sendPromptTo 统一拦截 /fire 等
         // 内置命令，running 状态由 deliverPrompt 维护。
         await sendPromptTo(t.id, text, images);
@@ -1799,6 +1846,7 @@ export function createThreadOptimistic(
       void refreshProjects();
       void ensureModelOptions(storedAgentKind);
     } catch (error) {
+      if (hasDelegateDraft) clearPendingThreadDelegateDraft(pendingId);
       if (createdId) {
         const id = createdId;
         setState(s => { s.running[id] = false; });
@@ -1806,9 +1854,12 @@ export function createThreadOptimistic(
       }
       if (state.currentId === pendingId || (createdId && state.currentId === createdId)) {
         rememberPromptDraft(text, images);
+        if (hasDelegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
         setState(s => { s.items = []; });
         setState(s => { s.currentId = null; });
         setView("home");
+      } else if (!createdId && hasDelegateDraft) {
+        restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
       }
       showToast(`${createdId ? "消息发送失败" : "会话创建失败"}：${String(error)}`);
       console.error("optimistic create_thread failed", error);

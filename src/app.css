@@ -4380,6 +4380,14 @@ button {
   color: transparent;
 }
 
+.home-composer-shell {
+  flex-shrink: 0;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .home-composer {
   flex-shrink: 0;
   position: relative;

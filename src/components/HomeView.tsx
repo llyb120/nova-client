@@ -32,6 +32,7 @@ import {
   takePendingNewSessionSeed,
   assertBuiltinPrompt,
 } from "../store";
+import { takeNewSessionDelegateDraft } from "../orchestrator";
 import { mountSessionShortcuts } from "../sessionShortcuts";
 import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFilePaths";
 import { isSupportedAgentKind, type AgentKind, type Peer } from "../types";
@@ -46,6 +47,7 @@ import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentS
 import { watchAltWheel } from "../modelEfforts";
 import { createNoteFlow } from "./NoteFlow";
 import { ProjectPicker } from "./ProjectPicker";
+import { SessionDelegateBar } from "./SessionDelegateBar";
 import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
 import { TypewriterText } from "./TypewriterText";
@@ -115,6 +117,10 @@ export function HomeView() {
   const terminalTargetId = () => !simpleMode() && !auto() && !roam() ? terminalMenuId() : undefined;
   const terminalMenus = createMemo(() => (state.settings?.terminalMenuItems ?? []).filter((item) => item.name.trim()));
   const terminalPreset = () => terminalMenus().find((item) => item.id === terminalTargetId());
+  const effectiveRoaming = () => !simpleMode() && !auto() && !!roam();
+  const supportsSessionDelegate = () =>
+    !effectiveRoaming() &&
+    (terminalTargetId() === undefined || terminalPreset()?.mode === "antigravity");
   // worktree：在独立 git worktree（分支 + 工作目录）中执行，不干扰主工作区正在进行的任务。
   // 通过 Alt+Enter 或工具条按钮弹窗填分支名后创建（不占用输入行空间）。
   const [cwdIsRepo, setCwdIsRepo] = createSignal(false);
@@ -566,10 +572,17 @@ export function HomeView() {
       if (terminalId !== undefined) {
         const preset = terminalPreset();
         if (!preset) throw new Error("所选终端菜单已移除，请重新选择");
-        await createTerminalThread(cwd(), preset, { text: quoted ? prompt : rawText, images });
+        const delegateDraft = preset.mode === "antigravity" ? takeNewSessionDelegateDraft() : null;
+        await createTerminalThread(
+          cwd(),
+          preset,
+          { text: quoted ? prompt : rawText, images },
+          delegateDraft,
+        );
       } else if (simple) {
         const targetModel = resolveSimpleModeTarget(state.modelOptions.lyra?.serverSceneModels);
         const scratch = await api.scratchDir();
+        const delegateDraft = takeNewSessionDelegateDraft();
         createThreadOptimistic(
           scratch,
           targetModel.agentKind,
@@ -579,14 +592,28 @@ export function HomeView() {
           prompt,
           images,
           opts.ephemeral ?? false,
+          "",
+          delegateDraft,
         );
       } else if (!autoMode && !isSupportedAgentKind(agentKind())) {
         throw new Error("此后端已移除，请先选择其他后端后再发送");
       } else if (autoMode) {
         // 直接以轻量化场景模型开局：由它判断是否把整块工作按场景转交，并选择项目目录。
         const { agentKind: autoKind, model: autoModel } = sceneModel("lightweight");
-        createThreadOptimistic(await api.scratchDir(), autoKind, autoModel, mode(), "", prompt, images,
-          opts.ephemeral ?? false, "lightweight");
+        const scratch = await api.scratchDir();
+        const delegateDraft = takeNewSessionDelegateDraft();
+        createThreadOptimistic(
+          scratch,
+          autoKind,
+          autoModel,
+          mode(),
+          "",
+          prompt,
+          images,
+          opts.ephemeral ?? false,
+          "lightweight",
+          delegateDraft,
+        );
       } else if (target) {
         await createRoamingThread(
           target.peer,
@@ -603,6 +630,7 @@ export function HomeView() {
       } else if (wtOn) {
         // 先校验 /fire，避免建完 worktree 才因语法错误失败。
         assertBuiltinPrompt(t, images);
+        const delegateDraft = takeNewSessionDelegateDraft();
         await createThread(
           cwd(),
           agentKind(),
@@ -614,11 +642,13 @@ export function HomeView() {
           branch,
           base,
           { text: prompt, images },
+          delegateDraft,
         );
       } else {
         const ephemeral = opts.ephemeral ?? false;
         // 乐观进入聊天页：消息立即上屏，后台建会话并补发，失败回退。
         if (!ephemeral) lastUsed.setModel(agentKind(), model());
+        const delegateDraft = takeNewSessionDelegateDraft();
         createThreadOptimistic(
           cwd(),
           agentKind(),
@@ -628,6 +658,8 @@ export function HomeView() {
           prompt,
           images,
           ephemeral,
+          "",
+          delegateDraft,
         );
       }
       setText("");
@@ -895,9 +927,13 @@ export function HomeView() {
           </p>
         </header>
 
-        <div
-          class={["home-composer", { "is-dragging": attach.dragging() }]}
-        >
+        <div class="home-composer-shell">
+          <Show when={supportsSessionDelegate()}>
+            <SessionDelegateBar draftMode />
+          </Show>
+          <div
+            class={["home-composer", { "is-dragging": attach.dragging() }]}
+          >
           <noteFlow.Notes />
           <ImageAttachmentStrip images={attach.images()} onRemove={attach.remove} />
           <Show when={quote()}>
@@ -1080,6 +1116,7 @@ export function HomeView() {
                 <IconSend size={16} />
               </button>
             </div>
+          </div>
           </div>
         </div>
 

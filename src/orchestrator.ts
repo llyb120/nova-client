@@ -50,6 +50,12 @@ export interface SessionDelegateConfigInput {
   stages: DelegateStage[];
 }
 
+export interface SessionDelegateDraft {
+  enabled: boolean;
+  targets: DelegateTarget[];
+  stages: DelegateStage[];
+}
+
 export interface DelegatePreset {
   id: string;
   name: string;
@@ -114,6 +120,10 @@ export interface DelegateStoreState {
   presets: DelegatePreset[];
   activities: DelegationActivity[];
   stickyThreads: Record<string, string>;
+  /** 新会话草稿页（HomeView）尚未落库的指挥配置 */
+  newSessionDraft: SessionDelegateDraft | null;
+  /** 乐观创建中的占位会话（__pending__*）的指挥配置镜像，避免进入聊天页瞬间闪烁 */
+  pendingThreadDrafts: Record<string, SessionDelegateDraft>;
 }
 
 export const [delegateState, setDelegateState] = createStore<DelegateStoreState>({
@@ -122,6 +132,8 @@ export const [delegateState, setDelegateState] = createStore<DelegateStoreState>
   presets: [],
   activities: [],
   stickyThreads: {},
+  newSessionDraft: null,
+  pendingThreadDrafts: {},
 });
 
 let snapshotSeq = 0;
@@ -218,11 +230,117 @@ export function applyDelegateActivityUpdate(activity: DelegationActivity): void 
   });
 }
 
+const PENDING_DELEGATE_THREAD_PREFIX = "__pending__";
+
+export function isPendingDelegateThreadId(threadId: string | null | undefined): boolean {
+  return Boolean(threadId && threadId.startsWith(PENDING_DELEGATE_THREAD_PREFIX));
+}
+
+export function getNewSessionDelegateDraft(): SessionDelegateDraft | null {
+  return delegateState.newSessionDraft;
+}
+
+export function setNewSessionDelegateDraft(draft: SessionDelegateDraft | null): void {
+  const next = draft
+    ? {
+        enabled: Boolean(draft.enabled),
+        targets: cloneTargets(draft.targets),
+        stages: cloneStages(draft.stages),
+      }
+    : null;
+  flush(() => {
+    setDelegateState((s) => {
+      s.newSessionDraft = next;
+    });
+  });
+}
+
+export function clearNewSessionDelegateDraft(): void {
+  setNewSessionDelegateDraft(null);
+}
+
+/** 取出并清空新会话指挥草稿；仅在已启用且包含有效目标时返回，未启用则返回 null。 */
+export function takeNewSessionDelegateDraft(): SessionDelegateDraft | null {
+  const current = delegateState.newSessionDraft;
+  if (!current) return null;
+  const active =
+    current.enabled && current.targets.length > 0
+      ? {
+          enabled: true,
+          targets: cloneTargets(current.targets),
+          stages: cloneStages(current.stages),
+        }
+      : null;
+  setNewSessionDelegateDraft(null);
+  return active;
+}
+
+/** 创建会话失败回退到首页时恢复未落库的指挥草稿（若用户已重新配置则不覆盖）。 */
+export function restoreNewSessionDelegateDraftIfEmpty(
+  draft: SessionDelegateDraft | null | undefined,
+): void {
+  if (!draft || !draft.enabled || draft.targets.length === 0) return;
+  if (delegateState.newSessionDraft) return;
+  setNewSessionDelegateDraft(draft);
+}
+
+export function setPendingThreadDelegateDraft(
+  pendingThreadId: string,
+  draft: SessionDelegateDraft | null | undefined,
+): void {
+  if (!pendingThreadId || !draft?.enabled || draft.targets.length === 0) return;
+  const next: SessionDelegateDraft = {
+    enabled: true,
+    targets: cloneTargets(draft.targets),
+    stages: cloneStages(draft.stages),
+  };
+  flush(() => {
+    setDelegateState((s) => {
+      s.pendingThreadDrafts[pendingThreadId] = next;
+    });
+  });
+}
+
+export function clearPendingThreadDelegateDraft(pendingThreadId: string): void {
+  if (!pendingThreadId || !(pendingThreadId in delegateState.pendingThreadDrafts)) return;
+  flush(() => {
+    setDelegateState((s) => {
+      delete s.pendingThreadDrafts[pendingThreadId];
+    });
+  });
+}
+
+export async function applyDelegateDraftToThread(
+  threadId: string,
+  draft: SessionDelegateDraft | null | undefined,
+): Promise<SessionDelegateConfig | null> {
+  if (!threadId || !draft?.enabled || draft.targets.length === 0) return null;
+  return setSessionDelegateConfig({
+    threadId,
+    enabled: true,
+    targets: cloneTargets(draft.targets),
+    stages: cloneStages(draft.stages),
+  });
+}
+
 export function getSessionDelegateConfig(
   threadId: string | null | undefined,
 ): SessionDelegateConfig | null {
   if (!threadId) return null;
-  return delegateState.sessions[threadId] ?? null;
+  const saved = delegateState.sessions[threadId];
+  if (saved) return saved;
+  const pending = delegateState.pendingThreadDrafts[threadId];
+  if (pending) {
+    return {
+      threadId,
+      enabled: pending.enabled,
+      targets: pending.targets,
+      stages: pending.stages,
+      revision: 0,
+      updatedAt: 0,
+    };
+  }
+  return null;
 }
 
 export function getSessionActivities(

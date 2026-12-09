@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, createStore, For, onSettled, Sh
 import { Portal } from "@solidjs/web";
 import {
   cancelDelegateActivity,
+  clearNewSessionDelegateDraft,
   clearSessionDelegateConfig,
   cloneStages,
   cloneTargets,
@@ -13,13 +14,16 @@ import {
   deleteDelegatePreset,
   detectPreferredGptModel,
   formatElapsed,
+  getNewSessionDelegateDraft,
   getSessionActivities,
   getSessionDelegateConfig,
   hasStickyTargetSession,
+  isPendingDelegateThreadId,
   normalizeTargetAlias,
   refreshDelegateSnapshot,
   resetDelegateTargetSession,
   saveDelegatePreset,
+  setNewSessionDelegateDraft,
   setSessionDelegateConfig,
   shortModelLabel,
   type DelegatePreset,
@@ -46,9 +50,11 @@ import { IconOrchestrator, IconPlus, IconStop, IconX } from "./icons";
 import "./SessionDelegateBar.css";
 
 export interface SessionDelegateBarProps {
-  threadId: string | null | undefined;
+  threadId?: string | null;
   /** 窄容器紧凑模式（如反重力 CLI 终端左侧栏） */
   compact?: boolean;
+  /** 新会话草稿模式（如 HomeView）：尚未创建会话，配置暂存本地并在创建会话时自动启用 */
+  draftMode?: boolean;
 }
 
 const MAX_VISIBLE_ACTIVITIES = 4;
@@ -107,9 +113,12 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     }
   });
 
-  // 切换会话时自动收起配置弹窗与展开态
+  const isDraft = () => Boolean(props.draftMode);
+  const isPendingThread = () => !isDraft() && isPendingDelegateThreadId(props.threadId);
+
+  // 切换会话或草稿模式时自动收起配置弹窗与展开态
   createEffect(
-    () => props.threadId,
+    () => `${isDraft() ? "draft" : "session"}:${props.threadId ?? ""}`,
     () => {
       setModalOpen(false);
       setPresetSaveOpen(false);
@@ -138,12 +147,14 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     },
   );
 
-  const config = createMemo(() => getSessionDelegateConfig(props.threadId));
+  const config = createMemo(() =>
+    isDraft() ? getNewSessionDelegateDraft() : getSessionDelegateConfig(props.threadId),
+  );
   const enabled = createMemo(() => {
     const cfg = config();
     return Boolean(cfg?.enabled && cfg.targets.length > 0);
   });
-  const activities = createMemo(() => getSessionActivities(props.threadId));
+  const activities = createMemo(() => (isDraft() ? [] : getSessionActivities(props.threadId)));
   const hasRunningActivity = createMemo(() => activities().some((a) => a.status === "running"));
   const visibleActivities = createMemo(() => {
     const all = activities();
@@ -183,7 +194,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
 
   // 可作为「指定已有会话」目标的非终端、非分身会话（排除当前会话自身）
   const eligibleThreads = createMemo(() => {
-    const currentId = props.threadId;
+    const currentId = isDraft() ? null : props.threadId;
     return state.threads
       .filter(
         (t) =>
@@ -228,6 +239,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   });
 
   const canResetActiveSession = createMemo(() => {
+    if (isDraft() || isPendingThread()) return false;
     const cfg = config();
     if (!cfg || !cfg.enabled) return false;
     const hasReusableModelTarget = cfg.targets.some(
@@ -238,7 +250,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   });
 
   const openModal = () => {
-    if (!props.threadId) return;
+    if (!isDraft() && (!props.threadId || isPendingThread())) return;
     void ensureModelOptions("lyra");
     if (state.settings?.antigravityEnabled) {
       void ensureModelOptions("antigravity");
@@ -498,7 +510,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
           setError(rawTargets.length > 1 ? `第 ${i + 1} 个协作者尚未选择已有会话` : "请先选择要指挥的已有会话");
           return null;
         }
-        if (targetTid === props.threadId) {
+        if (!isDraft() && targetTid === props.threadId) {
           setError("不能选择当前会话自身作为指挥目标");
           return null;
         }
@@ -553,10 +565,20 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   };
 
   const handleSaveEnable = async () => {
-    const tid = props.threadId;
-    if (!tid || saving()) return;
+    if (saving()) return;
     const normalized = validateAndNormalizeDraft();
     if (!normalized) return;
+    if (isDraft()) {
+      setNewSessionDelegateDraft({
+        enabled: true,
+        targets: normalized.targets,
+        stages: normalized.stages,
+      });
+      setModalOpen(false);
+      return;
+    }
+    const tid = props.threadId;
+    if (!tid || isPendingThread()) return;
     setSaving(true);
     setError("");
     try {
@@ -575,9 +597,18 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   };
 
   const handleQuickDisable = async () => {
-    const tid = props.threadId;
     const cfg = config();
-    if (!tid || !cfg || saving()) return;
+    if (!cfg || saving()) return;
+    if (isDraft()) {
+      setNewSessionDelegateDraft({
+        enabled: false,
+        targets: cloneTargets(cfg.targets),
+        stages: cloneStages(cfg.stages),
+      });
+      return;
+    }
+    const tid = props.threadId;
+    if (!tid || isPendingThread()) return;
     setSaving(true);
     try {
       await setSessionDelegateConfig({
@@ -594,8 +625,14 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   };
 
   const handleModalDisable = async () => {
+    if (saving()) return;
+    if (isDraft()) {
+      clearNewSessionDelegateDraft();
+      setModalOpen(false);
+      return;
+    }
     const tid = props.threadId;
-    if (!tid || saving()) return;
+    if (!tid || isPendingThread()) return;
     setSaving(true);
     setError("");
     try {
@@ -677,7 +714,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   };
 
   return (
-    <Show when={props.threadId}>
+    <Show when={isDraft() || props.threadId}>
       <div
         class={[
           "sdb-wrap",
@@ -695,7 +732,12 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
               <button
                 type="button"
                 class="sdb-trigger"
-                title="配置当前会话去驱动 GPT、其他模型或已有 Nova 会话协作"
+                disabled={isPendingThread()}
+                title={
+                  isDraft()
+                    ? "为新会话配置去驱动 GPT、其他模型或已有 Nova 会话协作"
+                    : "配置当前会话去驱动 GPT、其他模型或已有 Nova 会话协作"
+                }
                 onClick={openModal}
               >
                 <IconOrchestrator size={13} class="sdb-trigger-icon" />
@@ -707,7 +749,12 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
               <button
                 type="button"
                 class="sdb-status-pill"
-                title="点击修改当前会话的指挥目标与参与阶段"
+                disabled={isPendingThread()}
+                title={
+                  isDraft()
+                    ? "点击修改新会话的指挥目标与参与阶段"
+                    : "点击修改当前会话的指挥目标与参与阶段"
+                }
                 onClick={openModal}
               >
                 <span class="sdb-live-dot" aria-hidden="true" />
@@ -758,6 +805,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                 <button
                   type="button"
                   class="sdb-bar-btn"
+                  disabled={isPendingThread()}
                   onClick={openModal}
                 >
                   配置
@@ -765,8 +813,8 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                 <button
                   type="button"
                   class="sdb-bar-btn sdb-bar-btn-off"
-                  disabled={saving()}
-                  title="暂时关闭当前会话的指挥模式"
+                  disabled={saving() || isPendingThread()}
+                  title={isDraft() ? "暂时关闭新会话的指挥模式" : "暂时关闭当前会话的指挥模式"}
                   onClick={() => void handleQuickDisable()}
                 >
                   关闭
@@ -862,7 +910,9 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                       <span id="sdb-modal-title">指挥其他会话</span>
                     </div>
                     <p class="sdb-head-hint">
-                      在当前会话直接驱动目标模型或已有会话干活，拿到结果后自动接着做
+                      {isDraft()
+                        ? "为即将创建的新会话配置指挥目标，发送首条消息后自动启用"
+                        : "在当前会话直接驱动目标模型或已有会话干活，拿到结果后自动接着做"}
                     </p>
                   </div>
                   <button
@@ -1079,6 +1129,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                                     <span class="sdb-inline-label">多次调用</span>
                                     <Show
                                       when={
+                                        !isDraft() &&
                                         target.reuseSession &&
                                         hasStickyTargetSession(props.threadId, target.alias)
                                       }

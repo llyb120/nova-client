@@ -48,10 +48,15 @@
   transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
 }
 
-.sdb-trigger:hover {
+.sdb-trigger:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border-light));
   background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel));
   color: var(--text);
+}
+
+.sdb-trigger:disabled {
+  opacity: 0.72;
+  cursor: default;
 }
 
 .sdb-trigger-icon {
@@ -106,9 +111,14 @@
   transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
-.sdb-status-pill:hover {
+.sdb-status-pill:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
   background: color-mix(in srgb, var(--accent) 18%, var(--bg-panel));
+}
+
+.sdb-status-pill:disabled {
+  opacity: 0.78;
+  cursor: default;
 }
 
 .sdb-live-dot {

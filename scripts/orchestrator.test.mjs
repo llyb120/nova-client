@@ -1221,6 +1221,7 @@ test("legacy orchestrator page removed and in-session delegation wired cleanly",
   const store = readFileSync(new URL("../src/store.ts", import.meta.url), "utf8");
   const terminalSessions = readFileSync(new URL("../src/terminalSessions.ts", import.meta.url), "utf8");
   const chatView = readFileSync(new URL("../src/components/ChatView.tsx", import.meta.url), "utf8");
+  const homeView = readFileSync(new URL("../src/components/HomeView.tsx", import.meta.url), "utf8");
   const terminalView = readFileSync(new URL("../src/components/TerminalSessionView.tsx", import.meta.url), "utf8");
   const barTsx = readFileSync(new URL("../src/components/SessionDelegateBar.tsx", import.meta.url), "utf8");
   const barCss = readFileSync(new URL("../src/components/SessionDelegateBar.css", import.meta.url), "utf8");
@@ -1232,9 +1233,14 @@ test("legacy orchestrator page removed and in-session delegation wired cleanly",
   assert.match(store, /onDelegateChanged\(/);
   assert.match(store, /onDelegateActivity\(/);
   assert.match(store, /applyDelegateActivityUpdate\(/);
+  assert.match(store, /applyDelegateDraftToThread\(/);
+  assert.match(store, /setPendingThreadDelegateDraft\(/);
+  assert.match(store, /restoreNewSessionDelegateDraftIfEmpty\(/);
   assert.doesNotMatch(terminalSessions, /dispatchOrchestratorTerminalSend/);
 
   assert.match(chatView, /<SessionDelegateBar\b/);
+  assert.match(homeView, /<SessionDelegateBar\b[^>]*draftMode\b/);
+  assert.match(homeView, /takeNewSessionDelegateDraft\(/);
   assert.match(terminalView, /<SessionDelegateBar\b/);
   assert.match(terminalView, /prepareTerminalPromptWithDelegateBrief\(/);
   assert.match(terminalView, /resetBriefSentRevision\(/);
@@ -1946,4 +1952,589 @@ test("Sidebar terminal descendant count warns on cascade delete and store delete
   assert.deepEqual([...snapshots.keys()], ["unrelated"]);
   assert.equal(closedCurrent, 1, "active descendant thread must be closed when ancestor is deleted");
   assert.equal(mockState.currentId, null);
+});
+
+// ======================== 5. New-Session (HomeView) Delegation Draft & Handoff ========================
+
+test("new-session delegate draft lifecycle, pending mirror, rollback restore, and thread binding", async () => {
+  const freshMod = await loadOrchestratorModule("new-session-draft-unit");
+  const {
+    applyDelegateDraftToThread,
+    clearNewSessionDelegateDraft,
+    clearPendingThreadDelegateDraft,
+    createBlankStage,
+    createBlankTarget,
+    delegateState,
+    getNewSessionDelegateDraft,
+    getSessionDelegateConfig,
+    isPendingDelegateThreadId,
+    restoreNewSessionDelegateDraftIfEmpty,
+    setNewSessionDelegateDraft,
+    setPendingThreadDelegateDraft,
+    takeNewSessionDelegateDraft,
+  } = freshMod;
+
+  const ipcCalls = [];
+  globalThis.__unitInvoke = async (cmd, args) => {
+    ipcCalls.push({ cmd, args });
+    if (cmd === "delegate_set_session_config") {
+      return {
+        ...args.config,
+        revision: 1,
+        updatedAt: Date.now(),
+      };
+    }
+    throw new Error(`unexpected cmd: ${cmd}`);
+  };
+
+  try {
+    assert.equal(isPendingDelegateThreadId("__pending__abc"), true);
+    assert.equal(isPendingDelegateThreadId("thread-real"), false);
+    assert.equal(isPendingDelegateThreadId(null), false);
+
+    assert.equal(getNewSessionDelegateDraft(), null);
+
+    const target = createBlankTarget(1, {
+      alias: "gpt",
+      name: "GPT-5.4",
+      model: "local-codex/gpt-5.4",
+    });
+    const stage = createBlankStage(1, { name: "规划方案", owner: "self" });
+
+    // 1. Save enabled draft and verify deep-clone isolation
+    setNewSessionDelegateDraft({ enabled: true, targets: [target], stages: [stage] });
+    target.name = "MUTATED";
+    assert.equal(getNewSessionDelegateDraft()?.targets[0]?.name, "GPT-5.4");
+    assert.equal(getNewSessionDelegateDraft()?.enabled, true);
+
+    // 2. Quick-disabled draft is cleared on take and returns null (strict opt-in)
+    setNewSessionDelegateDraft({
+      enabled: false,
+      targets: [createBlankTarget(1, { model: "local-codex/gpt-5.4" })],
+      stages: [stage],
+    });
+    assert.equal(takeNewSessionDelegateDraft(), null);
+    assert.equal(getNewSessionDelegateDraft(), null);
+
+    // 3. Enabled draft is consumed once on takeNewSessionDelegateDraft
+    setNewSessionDelegateDraft({
+      enabled: true,
+      targets: [createBlankTarget(1, { alias: "gpt", name: "GPT-5.4", model: "local-codex/gpt-5.4" })],
+      stages: [stage],
+    });
+    const taken = takeNewSessionDelegateDraft();
+    assert.ok(taken);
+    assert.equal(taken.enabled, true);
+    assert.equal(taken.targets[0].model, "local-codex/gpt-5.4");
+    assert.equal(getNewSessionDelegateDraft(), null, "draft must clear after take so next new session is clean");
+
+    // 4. Restore on creation failure; never overwrite an already-updated draft
+    restoreNewSessionDelegateDraftIfEmpty(taken);
+    assert.equal(getNewSessionDelegateDraft()?.targets[0]?.model, "local-codex/gpt-5.4");
+    const newerDraft = {
+      enabled: true,
+      targets: [createBlankTarget(1, { alias: "claude", name: "Claude", model: "anthropic/claude-sonnet-4" })],
+      stages: [],
+    };
+    setNewSessionDelegateDraft(newerDraft);
+    restoreNewSessionDelegateDraftIfEmpty(taken);
+    assert.equal(
+      getNewSessionDelegateDraft()?.targets[0]?.model,
+      "anthropic/claude-sonnet-4",
+      "restore must not clobber a newer user draft",
+    );
+    clearNewSessionDelegateDraft();
+    assert.equal(getNewSessionDelegateDraft(), null);
+
+    // 5. Optimistic pending thread mirror -> real thread persistence -> cleanup
+    const pendingId = "__pending__test-1";
+    setPendingThreadDelegateDraft(pendingId, taken);
+    const pendingCfg = getSessionDelegateConfig(pendingId);
+    assert.ok(pendingCfg);
+    assert.equal(pendingCfg.enabled, true);
+    assert.equal(pendingCfg.targets[0].model, "local-codex/gpt-5.4");
+
+    const saved = await applyDelegateDraftToThread("thread-created-1", taken);
+    assert.ok(saved);
+    assert.equal(saved.threadId, "thread-created-1");
+    assert.equal(saved.enabled, true);
+    assert.equal(ipcCalls.length, 1);
+    assert.equal(ipcCalls[0].cmd, "delegate_set_session_config");
+    assert.equal(ipcCalls[0].args.config.threadId, "thread-created-1");
+    assert.equal(delegateState.sessions["thread-created-1"]?.enabled, true);
+
+    clearPendingThreadDelegateDraft(pendingId);
+    assert.equal(getSessionDelegateConfig(pendingId), null);
+    assert.equal(await applyDelegateDraftToThread("thread-noop", null), null);
+    assert.equal(ipcCalls.length, 1);
+  } finally {
+    delete globalThis.__unitInvoke;
+  }
+});
+
+async function compileHomeDelegateBundle(dev) {
+  const entry = `
+    import { render } from "@solidjs/web";
+    import { createSignal, flush, Show } from "solid-js";
+    import { HomeView } from "./src/components/HomeView";
+    import { SessionDelegateBar } from "./src/components/SessionDelegateBar";
+    import {
+      applyDelegateDraftToThread,
+      clearNewSessionDelegateDraft,
+      clearPendingThreadDelegateDraft,
+      getNewSessionDelegateDraft,
+      setPendingThreadDelegateDraft,
+    } from "./src/orchestrator";
+    import { setState, state } from "./src/store";
+
+    const [activeMode, setActiveMode] = createSignal("home");
+    const [chatThreadId, setChatThreadId] = createSignal(null);
+
+    window.__setActiveMode = (mode, tid = null) => flush(() => {
+      setActiveMode(mode);
+      setChatThreadId(tid);
+    });
+    window.__setStoreState = (fn) => flush(() => setState(fn));
+    window.__getNewSessionDraft = () => getNewSessionDelegateDraft();
+    window.__clearNewSessionDraft = () => clearNewSessionDelegateDraft();
+    window.__setPendingMirror = (pid, draft) => setPendingThreadDelegateDraft(pid, draft);
+    window.__clearPendingMirror = (pid) => clearPendingThreadDelegateDraft(pid);
+    window.__applyDraftToThread = (tid, draft) => applyDelegateDraftToThread(tid, draft);
+
+    render(
+      () => (
+        <div class="app" style="height: 100vh; width: 100vw; display: flex; flex-direction: column;">
+          <div class="window-titlebar" style="height: 38px; flex: none;" />
+          <div class="app-body" style="flex: 1; min-height: 0; display: flex;">
+            <Show
+              when={activeMode() === "home"}
+              fallback={
+                <div class="chat-foot" style="padding: 16px; max-width: 760px; margin: auto;">
+                  <SessionDelegateBar threadId={chatThreadId()} />
+                  <div class="composer" style="min-height: 84px;" />
+                </div>
+              }
+            >
+              <HomeView />
+            </Show>
+          </div>
+        </div>
+      ),
+      document.getElementById("root"),
+    );
+  `;
+
+  const mockStore = `
+    import { createStore } from "solid-js";
+    export const [state, setState] = createStore({
+      view: "home",
+      currentId: null,
+      theme: "ink-dark",
+      homeComposerFocusAt: 0,
+      threads: [
+        { id: "thread-existing-gpt", title: "后端架构老会话", cwd: "D:\\\\code\\\\nova", agentKind: "lyra", model: "local-codex/gpt-5.4", createdAt: 90, updatedAt: 450, running: false, starred: false, unreadTurns: 0 },
+        { id: "thread-term-1", title: "终端会话", cwd: "D:\\\\code\\\\nova", agentKind: "lyra", model: "", createdAt: 80, updatedAt: 400, running: false, starred: false, unreadTurns: 0, terminalThread: true },
+      ],
+      projects: [{ path: "D:\\\\code\\\\nova", worktree: null }],
+      peers: [
+        { token: "peer-1", name: "Alice", online: true, folders: [{ path: "/repo/shared", name: "shared" }] },
+      ],
+      peerModels: {
+        "peer-1": {
+          backends: ["lyra"],
+          options: {
+            lyra: {
+              configOptions: [{ id: "model", currentValue: "local-codex/gpt-5.4", options: [{ value: "local-codex/gpt-5.4", name: "GPT-5.4", description: "" }] }],
+              modes: null,
+            },
+          },
+        },
+      },
+      peerBranches: {},
+      slashCommands: { lyra: [], antigravity: [] },
+      running: {},
+      unreadTurns: {},
+      titleTyping: {},
+      modelOptions: {
+        lyra: {
+          configOptions: [{
+            id: "model",
+            options: [
+              { value: "local-codex/gpt-5.4", name: "本地 Codex / GPT-5.4", description: "" },
+              { value: "anthropic/claude-sonnet-4", name: "Anthropic / Claude Sonnet 4", description: "" },
+            ],
+          }],
+          modes: null,
+          serverSceneModels: {
+            lightweight: "local-codex/gpt-5.4",
+            coding: "local-codex/gpt-5.4",
+            computer: "local-codex/gpt-5.4",
+          },
+        },
+        antigravity: {
+          configOptions: [{
+            id: "model",
+            options: [
+              { value: "gemini-3-pro", name: "Gemini 3 Pro", description: "" },
+            ],
+          }],
+          modes: null,
+        },
+      },
+      settings: {
+        lyraEnabled: true,
+        antigravityEnabled: true,
+        simpleMode: false,
+        headlessBrowserEnabled: false,
+        terminalMenuItems: [
+          { id: "term-agy", name: "反重力 CLI", mode: "antigravity", model: "gemini-3-pro", command: "", shell: "", args: [] },
+          { id: "term-devin", name: "Devin CLI", mode: "devin", model: "", command: "", shell: "", args: [] },
+          { id: "term-cmd", name: "PowerShell", mode: "command", command: "", shell: "powershell", args: [] },
+        ],
+      },
+      antigravityAccounts: {
+        accounts: [
+          { id: "acc-1", email: "dev@example.com", label: "主力账号", authMethod: "oauth", appDataDir: "d", addedAt: 1, lastUsedAt: 1 },
+        ],
+        activeAccountId: "acc-1",
+        currentEmail: "dev@example.com",
+        currentAuthMethod: "oauth",
+        credentialSupported: true,
+        canInteractiveLogin: true,
+      },
+    });
+    export const ALL_AGENT_KINDS = ["lyra", "antigravity"];
+    export const enabledAgentKinds = () => ["lyra", "antigravity"];
+    export const ensureModelOptions = async () => {};
+    export const ensurePeerBranches = () => {};
+    export const ensurePeerModels = () => {};
+    export const peerBranchKey = (t, f) => t + ":" + f;
+    export const refreshAntigravityAccounts = async () => state.antigravityAccounts;
+    export const refreshProjects = async () => {};
+    export const refreshSlashCommands = async () => {};
+    export const refreshThreads = async () => {};
+    export const roamingPeers = () => state.peers;
+    export const modelChoices = (kind, src) => (src ?? state.modelOptions[kind])?.configOptions?.[0]?.options ?? [];
+    export const modelFavoriteIds = () => [];
+    export const toggleModelFavorite = () => {};
+    export const resolveAvailableModel = (kind, current, src) => current || modelChoices(kind, src)[0]?.value || "";
+    export const sceneModel = () => ({ agentKind: "lyra", model: "local-codex/gpt-5.4" });
+    export const lastUsed = {
+      agentKind: () => "lyra",
+      model: () => "local-codex/gpt-5.4",
+      modelName: () => "GPT-5.4",
+      setModel: () => {},
+    };
+    export const setHeadlessBrowserEnabled = (v) => setState((s) => { s.settings.headlessBrowserEnabled = v; });
+    export const setView = (v) => setState((s) => { s.view = v; });
+    export const openThread = async (threadId) => { window.__homeEvents.openedThreads.push(threadId); };
+    export const showToast = (msg) => { window.__homeEvents.toasts.push(msg); };
+    export const takePendingNewSessionSeed = () => null;
+    export const assertBuiltinPrompt = () => {};
+    export const sendPrompt = async (text, images) => { window.__homeEvents.sentPrompts.push({ text, images }); };
+    export const createThreadOptimistic = (cwd, agentKind, model, mode, effort, text, images, ephemeral, autoScene = "", delegateDraft = null) => {
+      window.__homeEvents.optimisticCalls.push({ cwd, agentKind, model, text, autoScene, delegateDraft });
+    };
+    export const createThread = async (cwd, agentKind, model, mode, effort, ephemeral, worktree, branch, base, worktreePrompt, delegateDraft = null) => {
+      window.__homeEvents.createThreadCalls.push({ cwd, agentKind, model, worktree, branch, base, worktreePrompt, delegateDraft });
+      return "wt-thread-1";
+    };
+    export const createTerminalThread = async (cwd, preset, draft, delegateDraft = null) => {
+      window.__homeEvents.terminalCalls.push({ cwd, preset, draft, delegateDraft });
+      return "term-thread-1";
+    };
+    export const createRoamingThread = async (peer, folder, agentKind, model, mode, prompt) => {
+      window.__homeEvents.roamingCalls.push({ peer: peer.token, folder, agentKind, model, prompt });
+      return "roam-thread-1";
+    };
+  `;
+
+  const mockIpc = `
+    export const fileUriPath = (uri) => uri;
+    export const api = {
+      scratchDir: async () => "D:\\\\code\\\\nova\\\\.scratch",
+      directoryExists: async () => true,
+      isGitRepo: async () => true,
+      listBranches: async () => ({ current: "main", branches: ["main"] }),
+      warmAntigravityDraft: async () => {},
+      clipboardFilePaths: async () => [],
+      clipboardImage: async () => null,
+    };
+  `;
+
+  const mockModules = {
+    "@tauri-apps/api/core": `export const invoke = (cmd, args) => window.__mockInvoke(cmd, args ?? {}); export const convertFileSrc = (p) => p;`,
+    "@tauri-apps/api/event": `export const listen = async (event, handler) => window.__mockListen(event, handler);`,
+    "@tauri-apps/plugin-dialog": `export const message = async (msg) => { window.__homeEvents.dialogs.push(String(msg)); }; export const open = async () => null;`,
+    store: mockStore,
+    ipc: mockIpc,
+    sessionShortcuts: `
+      export const mountSessionShortcuts = () => {};
+      export const setShortcutCaptureActive = (active) => { window.__homeEvents.shortcutCapture.push(active); };
+    `,
+    AntigravityAccountPicker: `export function AntigravityAccountPicker() { return null; }`,
+    AntigravityQuotaBadge: `export function AntigravityQuotaBadge() { return null; }`,
+  };
+
+  const { outputFiles } = await build({
+    stdin: {
+      contents: transform(entry, { filename: "home-delegate-fixture.tsx", dev }).code,
+      resolveDir: repoRoot,
+      loader: "ts",
+    },
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "esm",
+    conditions: ["browser", ...(dev ? ["development"] : [])],
+    loader: { ".css": "empty", ".webp": "empty", ".woff2": "empty" },
+    plugins: [
+      {
+        name: "home-delegate-fixture",
+        setup(builder) {
+          builder.onResolve(
+            { filter: /^@tauri-apps\/(api\/(core|event)|plugin-dialog)$/ },
+            ({ path }) => ({ path, namespace: "mock" }),
+          );
+          builder.onResolve(
+            { filter: /^(\.\.\/|\.\/src\/|\.\/)(store|ipc|sessionShortcuts|AntigravityAccountPicker|AntigravityQuotaBadge)$/ },
+            ({ path }) => ({
+              path: path.replace(/^(\.\.\/|\.\/src\/|\.\/)/, ""),
+              namespace: "mock",
+            }),
+          );
+          builder.onLoad({ filter: /.*/, namespace: "mock" }, ({ path }) => ({
+            loader: "js",
+            contents: mockModules[path],
+            resolveDir: repoRoot,
+          }));
+          builder.onLoad({ filter: /\.tsx$/ }, ({ path }) => ({
+            loader: "ts",
+            contents: transform(readFileSync(path, "utf8"), { filename: path, dev }).code,
+          }));
+        },
+      },
+    ],
+  });
+  return outputFiles[0].text;
+}
+
+test("HomeView renders SessionDelegateBar in draft mode, binds config on submit, hides on unsupported targets, and preserves small-window layout", async () => {
+  const executablePath = [
+    process.env.TEST_BROWSER,
+    chromium.executablePath(),
+    `${process.env.ProgramFiles}/Google/Chrome/Application/chrome.exe`,
+    `${process.env["ProgramFiles(x86)"]}/Microsoft/Edge/Application/msedge.exe`,
+    "/usr/bin/chromium",
+  ].find((p) => p && existsSync(p));
+  assert.ok(executablePath, "Set TEST_BROWSER to an installed Chromium or Edge");
+
+  const css = [
+    "../src/app.css",
+    "../src/components/SessionDelegateBar.css",
+  ]
+    .map((p) => readFileSync(new URL(p, import.meta.url), "utf8"))
+    .join("\n");
+
+  const browser = await chromium.launch({ headless: true, executablePath });
+  try {
+    for (const dev of [false, true]) {
+      const bundleCode = await compileHomeDelegateBundle(dev);
+      const page = await browser.newPage({ viewport: { width: 1200, height: 820 } });
+      const pageErrors = [];
+      page.on("pageerror", (err) => pageErrors.push(err.stack || err.message));
+
+      const html = `<!doctype html><html data-theme="ink-dark"><head><meta charset="utf-8"><style>${css}</style></head><body><div id="root"></div></body></html>`;
+      await page.route("http://home-delegate.test/", (route) =>
+        route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: html }),
+      );
+      await page.goto("http://home-delegate.test/", { waitUntil: "domcontentloaded" });
+
+      await page.evaluate(() => {
+        localStorage.setItem("fd:lastNewThreadProject", "D:\\code\\nova");
+        localStorage.setItem("fd:newThreadAutoMode", "0");
+        const db = { sessions: {}, presets: [], activities: [], stickyThreads: {} };
+        let revSeq = 1;
+        window.__homeEvents = {
+          ipcCalls: [],
+          optimisticCalls: [],
+          createThreadCalls: [],
+          terminalCalls: [],
+          roamingCalls: [],
+          sentPrompts: [],
+          openedThreads: [],
+          toasts: [],
+          dialogs: [],
+          shortcutCapture: [],
+        };
+        window.__mockListen = () => () => {};
+        window.__mockInvoke = async (cmd, args) => {
+          window.__homeEvents.ipcCalls.push({ cmd, args });
+          if (cmd === "delegate_snapshot") return structuredClone(db);
+          if (cmd === "delegate_set_session_config") {
+            const saved = { ...args.config, revision: revSeq++, updatedAt: Date.now() };
+            db.sessions[saved.threadId] = saved;
+            return structuredClone(saved);
+          }
+          return null;
+        };
+      });
+
+      await page.addScriptTag({ type: "module", content: bundleCode });
+
+      // 1. HomeView shows right-aligned "指挥会话" trigger above .home-composer, clear of .composer-notes
+      const triggerBtn = page.getByRole("button", { name: "指挥会话" });
+      await triggerBtn.waitFor();
+      const layout = await page.evaluate(() => {
+        const trigger = document.querySelector(".sdb-trigger").getBoundingClientRect();
+        const composer = document.querySelector(".home-composer").getBoundingClientRect();
+        const notes = document.querySelector(".composer-notes").getBoundingClientRect();
+        return { trigger, composer, notes };
+      });
+      assert.ok(layout.trigger.bottom <= layout.composer.top + 1, "trigger must sit above .home-composer");
+      assert.ok(layout.trigger.left >= layout.notes.right + 8, "trigger must stay clear of left .composer-notes");
+
+      // 2. Configure 指挥会话 in draft mode: does NOT write to backend yet!
+      await triggerBtn.click();
+      await page.locator("#sdb-modal-title").waitFor();
+      assert.match(
+        await page.locator(".sdb-head-hint").textContent(),
+        /为即将创建的新会话配置指挥目标/,
+      );
+      await page.getByRole("button", { name: "规划方案 → 交给目标实现 → 验收" }).click();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.locator(".sdb-active-strip").waitFor();
+
+      const ipcBeforeSubmit = await page.evaluate(() =>
+        window.__homeEvents.ipcCalls.filter((c) => c.cmd === "delegate_set_session_config").length,
+      );
+      assert.equal(ipcBeforeSubmit, 0, "draft save must stay local until thread is created");
+
+      // 3. Submit normal local prompt: consumes draft, passes to createThreadOptimistic, resets bar
+      const textarea = page.locator(".home-composer textarea.composer-input");
+      await textarea.fill("先规划架构，再让 GPT 实现");
+      await page.locator(".home-composer button.composer-btn.send").click();
+      await page.getByRole("button", { name: "指挥会话" }).waitFor();
+
+      const optCall = await page.evaluate(() => window.__homeEvents.optimisticCalls.at(-1));
+      assert.ok(optCall?.delegateDraft?.enabled, "createThreadOptimistic must receive enabled delegateDraft");
+      assert.equal(optCall.delegateDraft.targets[0].model, "local-codex/gpt-5.4");
+      assert.equal(optCall.delegateDraft.stages.length, 3);
+      assert.equal(
+        await page.evaluate(() => window.__getNewSessionDraft()),
+        null,
+        "draft must be cleared after submit",
+      );
+
+      // 4. Configure again, test quick disable + re-open + submit with Antigravity CLI preset
+      await page.getByRole("button", { name: "指挥会话" }).click();
+      await page.getByRole("button", { name: "自由指挥" }).click();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.locator(".sdb-active-strip").waitFor();
+
+      // Quick disable in draft mode reverts to trigger pill, and reopening restores saved targets
+      await page.locator(".sdb-bar-btn-off").click();
+      await page.getByRole("button", { name: "指挥会话" }).waitFor();
+      await page.getByRole("button", { name: "指挥会话" }).click();
+      await page.locator("#sdb-modal-title").waitFor();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.locator(".sdb-active-strip").waitFor();
+
+      const pickTerminalPreset = async (name) => {
+        await page.locator(".home-composer .sel .pill").click();
+        await page.locator(".sel-group-row", { hasText: "终端" }).click();
+        await page.locator(".sel-item", { hasText: name }).click();
+      };
+
+      // Switch model picker to Antigravity CLI terminal preset -> SessionDelegateBar remains visible!
+      await pickTerminalPreset("反重力 CLI");
+      await page.locator(".sdb-active-strip").waitFor();
+
+      // Switch to Devin CLI preset -> SessionDelegateBar is hidden and draft is NOT lost
+      await pickTerminalPreset("Devin CLI");
+      await page.locator(".sdb-wrap").waitFor({ state: "detached" });
+      await textarea.fill("Devin 任务");
+      await page.locator(".home-composer button.composer-btn.send").click();
+      const devinCall = await page.evaluate(() => window.__homeEvents.terminalCalls.at(-1));
+      assert.equal(devinCall?.delegateDraft, null, "Devin CLI submit must not apply delegateDraft");
+
+      // Switch back to Antigravity CLI -> active strip returns and submit passes delegateDraft
+      await pickTerminalPreset("反重力 CLI");
+      await page.locator(".sdb-active-strip").waitFor();
+      await textarea.fill("反重力 CLI 指挥任务");
+      await page.locator(".home-composer button.composer-btn.send").click();
+      const agyTermCall = await page.evaluate(() => window.__homeEvents.terminalCalls.at(-1));
+      assert.ok(agyTermCall?.delegateDraft?.enabled, "Antigravity CLI submit must receive enabled delegateDraft");
+
+      // 5. All 3 themes + small window layout (945x591, 760x520, 640x470) with enabled strip & stages
+      await page.getByRole("button", { name: "指挥会话" }).click();
+      await page.getByRole("button", { name: "规划方案 → 交给目标实现 → 验收" }).click();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.locator(".sdb-active-strip").waitFor();
+
+      for (const theme of ["ink-dark", "ink-light", "rainbow"]) {
+        await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+        for (const [w, h] of [[945, 591], [760, 520], [640, 470]]) {
+          await page.setViewportSize({ width: w, height: h });
+          const metrics = await page.evaluate(() => {
+            const home = document.querySelector(".home");
+            const send = document.querySelector(".home-composer .composer-btn.send").getBoundingClientRect();
+            const recent = document.querySelector(".recent").getBoundingClientRect();
+            const strip = document.querySelector(".sdb-active-strip").getBoundingClientRect();
+            return {
+              homeScroll: home.scrollHeight,
+              homeClient: home.clientHeight,
+              sendBottom: send.bottom,
+              recentHeight: recent.height,
+              stripWidth: strip.width,
+              stripHeight: strip.height,
+            };
+          });
+          assert.ok(
+            metrics.homeScroll <= metrics.homeClient + 1,
+            `dev=${dev} theme=${theme} ${w}x${h}: .home overflowed (${metrics.homeScroll} > ${metrics.homeClient})`,
+          );
+          assert.ok(
+            metrics.sendBottom <= h,
+            `dev=${dev} theme=${theme} ${w}x${h}: send button clipped (${metrics.sendBottom} > ${h})`,
+          );
+          assert.ok(
+            metrics.recentHeight > 0,
+            `dev=${dev} theme=${theme} ${w}x${h}: .recent compressed away`,
+          );
+          assert.ok(metrics.stripWidth > 0 && metrics.stripHeight > 0);
+        }
+      }
+
+      // 6. Optimistic __pending__ thread handoff: active strip stays visible (disabled) -> real thread takes over
+      await page.setViewportSize({ width: 1200, height: 820 });
+      const currentDraft = await page.evaluate(() => window.__getNewSessionDraft());
+      await page.evaluate((draft) => {
+        window.__setPendingMirror("__pending__handoff", draft);
+        window.__setActiveMode("chat", "__pending__handoff");
+      }, currentDraft);
+      await page.locator(".sdb-active-strip").waitFor();
+      assert.equal(
+        await page.locator(".sdb-bar-btn", { hasText: "配置" }).isDisabled(),
+        true,
+        "pending thread controls must be disabled during creation",
+      );
+      await page.evaluate(async (draft) => {
+        await window.__applyDraftToThread("thread-real-99", draft);
+        window.__setActiveMode("chat", "thread-real-99");
+        window.__clearPendingMirror("__pending__handoff");
+      }, currentDraft);
+      await page.locator(".sdb-active-strip").waitFor();
+      assert.equal(
+        await page.locator(".sdb-bar-btn", { hasText: "配置" }).isDisabled(),
+        false,
+        "real thread controls must become interactive immediately after handoff",
+      );
+
+      assert.deepEqual(pageErrors, [], `unexpected pageerror (dev=${dev}): ${pageErrors.join("\n")}`);
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
 });
