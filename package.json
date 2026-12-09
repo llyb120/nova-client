@@ -1,7 +1,7 @@
 {
   "name": "nova",
   "private": true,
-  "version": "0.1.795",
+  "version": "0.1.796",
   "type": "module",
   "scripts": {
     "dev": "vite",
