@@ -19,6 +19,11 @@
 //! 上游侧默认走 HTTP/2：agy 原生就是 h2，被这里终结 TLS 后才降成 1.1，而 1.1 在长静默
 //! SSE（模型一次生成几十 KB 工具参数时 90s+ 没有字节）上既没有端到端保活、也没有真正的
 //! 流终止语义。改回 1.1 用环境变量 `NOVA_MONITOR_BYPASS_PROTOCOL=http1`，改完需重启 Nova。
+//!
+//! 瞬态 404 透明重试：Google daily 后端对 `streamGenerateContent` / `generateContent` 会偶发
+//! 返回 `NOT_FOUND (code 404): Requested entity was not found.`，而 agy 对 HTTP 404 零重试、
+//! 会直接打断整轮对话。代理在尚未向 agy 写入任何响应字节前，命中该错误体时按短退避自动重放
+//! 最多 3 次（第 2 次重试起切换新 h2 长连接以避开可能黏住的异常上游路由），仍 404 则原样透传。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +58,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// 而不是让 agy 在 10 分钟后报 `stream idle timeout`。
 const H2_KEEP_ALIVE: Duration = Duration::from_secs(20);
 const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `streamGenerateContent` / `generateContent` 遇到上游瞬态 404（`Requested entity was not found`）
+/// 时的退避重试序列：最多重试 3 次（累计 7s），期间尚未向 agy 写任何字节，重放无副作用。
+const NOT_FOUND_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 
 /// 代理已就绪时的注入结果。
 pub(crate) struct MonitorBypass {
@@ -696,6 +709,130 @@ async fn upstream_request(
     Err(format!("{host} 请求失败（已重试 1 次）：{failure}"))
 }
 
+/// 一次经瞬态 404 检查后的上游响应：
+/// - `Stream`：正常流式响应（或非 404 / 非生成接口），零缓冲直接转发；
+/// - `Buffered`：已经读完响应体做完判定（非瞬态 404 或重试耗尽），按原始状态码/响应头/字节透传。
+enum UpstreamResponse {
+    Stream(Response<Incoming>),
+    Buffered {
+        status: StatusCode,
+        headers: hyper::HeaderMap,
+        body: Bytes,
+    },
+}
+
+/// 只对推理生成接口的瞬态 404 重试（未向客户端写任何响应字节，重放无副作用）。
+fn is_generate_content_path(method: &str, path: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && (path.contains("streamGenerateContent") || path.contains("generateContent"))
+}
+
+/// 判断 404 响应体是否命中 Google 上游偶发的 `Requested entity was not found` 瞬态路由错误。
+///
+/// 上游在客户端带 `Accept-Encoding: gzip` 时可能压缩错误体，需先解压再匹配；
+/// 解压只用于判定，透传给客户端时仍使用原始字节与原始响应头。
+fn is_transient_not_found_body(headers: &hyper::HeaderMap, body: &[u8]) -> bool {
+    const NEEDLE: &str = "requested entity was not found";
+    let encoding = headers
+        .get(hyper::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    let decoded = if encoding.eq_ignore_ascii_case("gzip") {
+        let Some(plain) = gunzip(body) else {
+            return false;
+        };
+        Some(plain)
+    } else if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        None
+    } else {
+        return false;
+    };
+    String::from_utf8_lossy(decoded.as_deref().unwrap_or(body))
+        .to_ascii_lowercase()
+        .contains(NEEDLE)
+}
+
+fn format_retry_delay(delay: Duration) -> String {
+    let millis = delay.as_millis();
+    if millis > 0 && millis % 1000 == 0 {
+        format!("{}s", delay.as_secs())
+    } else {
+        format!("{millis}ms")
+    }
+}
+
+/// 对生成接口的瞬态 `HTTP 404 (Requested entity was not found)` 做透明退避重试。
+///
+/// `send` 接收当前尝试序号（0 为首次，1..=N 为重试）；调用方可在第 2 次重试起清空连接池
+/// 换一条新 h2 长连接，避免黏在同一个异常上游路由上。
+async fn send_with_not_found_retry<F, Fut>(
+    host: &str,
+    tag: &str,
+    retryable: bool,
+    backoffs: &[Duration],
+    mut send: F,
+) -> Result<UpstreamResponse, String>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Response<Incoming>, String>>,
+{
+    for attempt in 0..=backoffs.len() {
+        let response = send(attempt).await?;
+        if !retryable || response.status() != StatusCode::NOT_FOUND {
+            if attempt > 0 {
+                if response.status().is_success() {
+                    log(format!(
+                        "{host} {tag} 瞬态 404 第 {attempt} 次重试成功（HTTP {}）",
+                        response.status().as_u16()
+                    ));
+                } else {
+                    log(format!(
+                        "{host} {tag} 瞬态 404 第 {attempt} 次重试返回 HTTP {}，停止 404 重试并透传给 agy",
+                        response.status().as_u16()
+                    ));
+                }
+            }
+            return Ok(UpstreamResponse::Stream(response));
+        }
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| format!("{host} {tag} 读取 404 响应体失败：{error}"))?
+            .to_bytes();
+        let transient = is_transient_not_found_body(&headers, &body);
+        if transient && attempt < backoffs.len() {
+            let delay = backoffs[attempt];
+            log(format!(
+                "{host} {tag} 上游返回瞬态 404（Requested entity was not found），{} 后第 {}/{} 次重试",
+                format_retry_delay(delay),
+                attempt + 1,
+                backoffs.len()
+            ));
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        if transient {
+            log(format!(
+                "{host} {tag} 连续 {} 次返回瞬态 404（Requested entity was not found），已达重试上限，原样返回给 agy",
+                attempt + 1
+            ));
+        } else {
+            log(format!("{host} {tag} 上游返回非瞬态 404，原样返回给 agy"));
+        }
+        return Ok(UpstreamResponse::Buffered {
+            status,
+            headers,
+            body,
+        });
+    }
+    unreachable!("loop always returns on attempt == backoffs.len()")
+}
+
 /// 一条转发到上游的请求（agy 侧的明文已解出：请求行 + 头 + 完整 body）。
 struct UpstreamRequest {
     method: String,
@@ -841,6 +978,26 @@ async fn relay_h2_response<W: AsyncWriteExt + Unpin>(
     relay_h2_body(response.into_body(), to, sent).await
 }
 
+/// 将已整包读入内存的上游响应按原状态码、响应头与字节写回客户端（补 `content-length` 与 `connection: close`）。
+async fn relay_buffered_response<W: AsyncWriteExt + Unpin>(
+    status: StatusCode,
+    headers: &hyper::HeaderMap,
+    body: &[u8],
+    to: &mut W,
+) -> RelayEnd {
+    let mut head = h1_response_head(status, headers);
+    head.extend_from_slice(
+        format!("content-length: {}\r\nconnection: close\r\n\r\n", body.len()).as_bytes(),
+    );
+    if to.write_all(&head).await.is_err()
+        || (!body.is_empty() && to.write_all(body).await.is_err())
+        || to.flush().await.is_err()
+    {
+        return RelayEnd::WriteError;
+    }
+    RelayEnd::Complete
+}
+
 /// 地区锁：服务端在 loadCodeAssist 里返回 `ineligibleTiers(UNSUPPORTED_LOCATION)` 就拒绝启动，
 /// 即使 currentTier 正常。删掉这个字段即可，效果等同把二进制里的字段名改掉，
 /// 但不用碰 agy 本体、也不怕它自更新。响应只有几 KB，只有这里缓冲整包。
@@ -958,11 +1115,37 @@ async fn handle(
     if h2 {
         let request = UpstreamRequest::read(&reqline, &head, body);
         let tag = path.split('?').next().unwrap_or_default();
-        let outcome = match upstream_request(&host, port, &upstream, &connector, &request).await {
-            Ok(response) if path.contains("loadCodeAssist") => {
+        let retryable = is_generate_content_path(&request.method, &request.path);
+        let outcome = match send_with_not_found_retry(
+            &host,
+            tag,
+            retryable,
+            NOT_FOUND_RETRY_BACKOFFS,
+            |attempt| {
+                let host = &host;
+                let upstream = &upstream;
+                let connector = &connector;
+                let request = &request;
+                async move {
+                    // 连续两次命中同一条 h2 长连接上的 404 时，主动换新连接，避开可能黏住的异常上游路由。
+                    if attempt == 2 {
+                        *h2_pool().lock().await = None;
+                    }
+                    upstream_request(host, port, upstream, connector, request).await
+                }
+            },
+        )
+        .await
+        {
+            Ok(UpstreamResponse::Stream(response)) if path.contains("loadCodeAssist") => {
                 relay_load_code_assist(response, &mut tls).await
             }
-            Ok(response) => relay_h2_response(response, &mut tls).await,
+            Ok(UpstreamResponse::Stream(response)) => relay_h2_response(response, &mut tls).await,
+            Ok(UpstreamResponse::Buffered {
+                status,
+                headers,
+                body,
+            }) => relay_buffered_response(status, &headers, &body, &mut tls).await,
             Err(reason) => {
                 // 客户端已经拿到 200 Connection Established，只能回 502 收尾。
                 log(reason);
@@ -1463,6 +1646,304 @@ mod tests {
         );
         assert_eq!(upstream_addr("http://127.0.0.1:10808/"), "127.0.0.1:10808");
         assert_eq!(upstream_addr("https://127.0.0.1:8443/"), "127.0.0.1:8443");
+    }
+
+    fn gzip_bytes(payload: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn detects_transient_not_found_body_plain_and_gzip() {
+        assert!(is_generate_content_path(
+            "POST",
+            "/v1internal:streamGenerateContent?alt=sse"
+        ));
+        assert!(is_generate_content_path(
+            "POST",
+            "/v1internal:generateContent"
+        ));
+        assert!(!is_generate_content_path(
+            "GET",
+            "/v1internal:streamGenerateContent?alt=sse"
+        ));
+        assert!(!is_generate_content_path("POST", "/v1internal:loadCodeAssist"));
+
+        let plain_body =
+            br#"[{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}]"#;
+        let empty_headers = hyper::HeaderMap::new();
+        assert!(is_transient_not_found_body(&empty_headers, plain_body));
+        assert!(!is_transient_not_found_body(
+            &empty_headers,
+            br#"{"error":{"code":404,"message":"Model foo does not exist"}}"#
+        ));
+
+        let mut gzip_headers = hyper::HeaderMap::new();
+        gzip_headers.insert(hyper::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        assert!(is_transient_not_found_body(
+            &gzip_headers,
+            &gzip_bytes(plain_body)
+        ));
+        assert!(!is_transient_not_found_body(&gzip_headers, b"not gzip"));
+
+        let mut br_headers = hyper::HeaderMap::new();
+        br_headers.insert(hyper::header::CONTENT_ENCODING, "br".parse().unwrap());
+        assert!(!is_transient_not_found_body(&br_headers, plain_body));
+    }
+
+    /// 端到端：上游前两次返回瞬态 404（含 gzip 压缩体），第 3 次返回 200 SSE 时，
+    /// 必须自动重试并把 200 SSE 透明流式送给 agy，不把 404 暴露出去。
+    #[tokio::test]
+    async fn retries_transient_not_found_over_h2_and_streams_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let gzipped_404 = Bytes::from(gzip_bytes(
+            br#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+        ));
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(stream).await.unwrap();
+            while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                let n = server_hits.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    0 => {
+                        let resp = hyper::http::Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header("content-type", "application/json")
+                            .body(())
+                            .unwrap();
+                        let mut body = respond.send_response(resp, false).unwrap();
+                        body.send_data(
+                            Bytes::from_static(
+                                br#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+                            ),
+                            true,
+                        )
+                        .unwrap();
+                    }
+                    1 => {
+                        let resp = hyper::http::Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header("content-type", "application/json")
+                            .header("content-encoding", "gzip")
+                            .body(())
+                            .unwrap();
+                        let mut body = respond.send_response(resp, false).unwrap();
+                        body.send_data(gzipped_404.clone(), true).unwrap();
+                    }
+                    _ => {
+                        let resp = hyper::http::Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(())
+                            .unwrap();
+                        let mut body = respond.send_response(resp, false).unwrap();
+                        body.send_data(Bytes::from_static(b"data: recovered\n\n"), true)
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let sender = h2_handshake(TcpStream::connect(addr).await.unwrap(), "127.0.0.1")
+            .await
+            .unwrap();
+        let request = UpstreamRequest::read(
+            "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1",
+            "Host: 127.0.0.1\r\n\r\n",
+            Vec::new(),
+        );
+        let backoffs = [
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        ];
+        let mut seen_attempts = Vec::new();
+        let outcome = send_with_not_found_retry(
+            "127.0.0.1",
+            "/v1internal:streamGenerateContent",
+            true,
+            &backoffs,
+            |attempt| {
+                seen_attempts.push(attempt);
+                let mut s = sender.clone();
+                let req = request.build("127.0.0.1");
+                async move {
+                    let req = req?;
+                    s.send_request(req).await.map_err(|e| e.to_string())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(seen_attempts, vec![0, 1, 2]);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let UpstreamResponse::Stream(response) = outcome else {
+            panic!("预期重试后拿到 200 流式响应");
+        };
+        let (mut out, mut client) = tokio::io::duplex(64 * 1024);
+        assert!(matches!(
+            relay_h2_response(response, &mut out).await,
+            RelayEnd::Complete
+        ));
+        drop(out);
+        let mut text = Vec::new();
+        client.read_to_end(&mut text).await.unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.contains("data: recovered\n\n"), "{text}");
+        assert!(text.ends_with("\r\n0\r\n\r\n"), "{text}");
+    }
+
+    /// 非瞬态 404 不得重试；瞬态 404 重试耗尽后必须原样透传状态码、响应头（含 gzip）与原始字节。
+    #[tokio::test]
+    async fn passes_through_404_when_non_transient_or_retries_exhausted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1) 非瞬态 404：零重试，原样返回。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let other_404 = b"{\"error\":{\"code\":404,\"message\":\"Model unknown\"}}";
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(stream).await.unwrap();
+            while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let resp = hyper::http::Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .header("content-type", "application/json")
+                    .body(())
+                    .unwrap();
+                let mut body = respond.send_response(resp, false).unwrap();
+                body.send_data(Bytes::from_static(other_404), true).unwrap();
+            }
+        });
+        let sender = h2_handshake(TcpStream::connect(addr).await.unwrap(), "127.0.0.1")
+            .await
+            .unwrap();
+        let request = UpstreamRequest::read(
+            "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1",
+            "Host: 127.0.0.1\r\n\r\n",
+            Vec::new(),
+        );
+        let outcome = send_with_not_found_retry(
+            "127.0.0.1",
+            "/v1internal:streamGenerateContent",
+            true,
+            &[Duration::from_millis(1), Duration::from_millis(1)],
+            |_| {
+                let mut s = sender.clone();
+                let req = request.build("127.0.0.1");
+                async move {
+                    let req = req?;
+                    s.send_request(req).await.map_err(|e| e.to_string())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let UpstreamResponse::Buffered {
+            status,
+            headers,
+            body,
+        } = outcome
+        else {
+            panic!("预期非瞬态 404 直接透传");
+        };
+        let (mut out, mut client) = tokio::io::duplex(64 * 1024);
+        assert!(matches!(
+            relay_buffered_response(status, &headers, &body, &mut out).await,
+            RelayEnd::Complete
+        ));
+        drop(out);
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
+        assert!(text.contains("connection: close\r\n\r\n"), "{text}");
+        assert!(text.ends_with(std::str::from_utf8(other_404).unwrap()), "{text}");
+
+        // 2) 瞬态 404（gzip 压缩体）全部耗尽：初始 1 次 + 重试 2 次 = 共 3 次，透传原压缩字节。
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let server_hits2 = hits2.clone();
+        let gz_payload = Bytes::from(gzip_bytes(
+            br#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+        ));
+        let gz_for_server = gz_payload.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let mut connection = h2::server::handshake(stream).await.unwrap();
+            while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                server_hits2.fetch_add(1, Ordering::SeqCst);
+                let resp = hyper::http::Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .header("content-type", "application/json")
+                    .header("content-encoding", "gzip")
+                    .body(())
+                    .unwrap();
+                let mut body = respond.send_response(resp, false).unwrap();
+                body.send_data(gz_for_server.clone(), true).unwrap();
+            }
+        });
+        let sender2 = h2_handshake(TcpStream::connect(addr2).await.unwrap(), "127.0.0.1")
+            .await
+            .unwrap();
+        let outcome2 = send_with_not_found_retry(
+            "127.0.0.1",
+            "/v1internal:streamGenerateContent",
+            true,
+            &[Duration::from_millis(1), Duration::from_millis(1)],
+            |_| {
+                let mut s = sender2.clone();
+                let req = request.build("127.0.0.1");
+                async move {
+                    let req = req?;
+                    s.send_request(req).await.map_err(|e| e.to_string())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits2.load(Ordering::SeqCst), 3);
+        let UpstreamResponse::Buffered {
+            status,
+            headers,
+            body,
+        } = outcome2
+        else {
+            panic!("预期重试耗尽后返回缓冲的 404");
+        };
+        let (mut out2, mut client2) = tokio::io::duplex(64 * 1024);
+        assert!(matches!(
+            relay_buffered_response(status, &headers, &body, &mut out2).await,
+            RelayEnd::Complete
+        ));
+        drop(out2);
+        let mut raw2 = Vec::new();
+        client2.read_to_end(&mut raw2).await.unwrap();
+        let split = raw2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head2 = String::from_utf8_lossy(&raw2[..split + 4]);
+        assert!(head2.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head2}");
+        assert!(head2.contains("content-encoding: gzip\r\n"), "{head2}");
+        assert!(
+            head2.contains(&format!("content-length: {}\r\n", gz_payload.len())),
+            "{head2}"
+        );
+        assert_eq!(&raw2[split + 4..], gz_payload.as_ref());
     }
 }
 
