@@ -25,7 +25,7 @@ import {
 import { isSidebarCollapsed as collapsed, setSidebarCollapsed as setCollapsed, sidebarLayout, setSidebarLayout } from "../sidebarLayout";
 import { SessionSearchModal } from "./SessionSearchModal";
 import { isScratch, scratchParent, threadBadgeInfo } from "../utils";
-import { getThemeMeta, isGujianTheme, isNanyuanTheme, isZhaolieTheme, nextTheme } from "../themes";
+import { getThemeMeta, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme, nextTheme } from "../themes";
 import {
   IconBell,
   IconBlueprint,
@@ -46,6 +46,7 @@ import {
   IconLyra,
   IconMerge,
   IconNanyuanMoon,
+  IconNyankoCat,
   IconNovaMark,
   IconOldSword,
   IconPlus,
@@ -153,7 +154,7 @@ export function Sidebar(props: {
   };
   const openHome = () => openNewSession();
   const currentThemeMeta = () => getThemeMeta(state.theme);
-  const upcomingThemeId = () => nextTheme(state.theme);
+  const upcomingThemeId = () => nextTheme(state.theme, state.settings?.relayToken);
   const upcomingThemeMeta = () => getThemeMeta(upcomingThemeId());
 
   // 运行中任务链（含父子接力整条链）：整链的忙碌态与「正在运行的任务数」徽标沿用这套口径。
@@ -987,35 +988,42 @@ export function Sidebar(props: {
             onClick={() => setTheme(upcomingThemeId())}
           >
             <Show
-              when={isZhaolieTheme(state.theme)}
+              when={isNyankoTheme(state.theme)}
               fallback={
                 <Show
-                  when={isNanyuanTheme(state.theme)}
+                  when={isZhaolieTheme(state.theme)}
                   fallback={
                     <Show
-                      when={isGujianTheme(state.theme)}
+                      when={isNanyuanTheme(state.theme)}
                       fallback={
                         <Show
-                          when={state.theme === "rainbow"}
+                          when={isGujianTheme(state.theme)}
                           fallback={
-                            <Show when={state.theme === "ink-light"} fallback={<IconStarlight size={15} />}>
-                              <IconBlueprint size={15} />
+                            <Show
+                              when={state.theme === "rainbow"}
+                              fallback={
+                                <Show when={state.theme === "ink-light"} fallback={<IconStarlight size={15} />}>
+                                  <IconBlueprint size={15} />
+                                </Show>
+                              }
+                            >
+                              <IconPrism size={15} />
                             </Show>
                           }
                         >
-                          <IconPrism size={15} />
+                          <IconOldSword size={15} />
                         </Show>
                       }
                     >
-                      <IconOldSword size={15} />
+                      <IconNanyuanMoon size={15} />
                     </Show>
                   }
                 >
-                  <IconNanyuanMoon size={15} />
+                  <IconTwinSwords size={15} />
                 </Show>
               }
             >
-              <IconTwinSwords size={15} />
+              <IconNyankoCat size={15} />
             </Show>
           </button>
         </div>

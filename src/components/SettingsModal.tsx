@@ -5,7 +5,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
-import { getThemeMeta, THEME_SERIES, type ThemePref } from "../themes";
+import { getThemeMeta, visibleThemeSeries, visibleThemes, type ThemePref } from "../themes";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
   ALL_AGENT_KINDS,
@@ -3167,6 +3167,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                       "theme-card-nanyuan-light": theme.id === "nanyuan-light",
                       "theme-card-zhaolie-dark": theme.id === "zhaolie-dark",
                       "theme-card-zhaolie-light": theme.id === "zhaolie-light",
+                      "theme-card-nyanko-light": theme.id === "nyanko-light",
+                      "theme-card-nyanko-dark": theme.id === "nyanko-dark",
                       active: state.theme === theme.id,
                     }}
                     aria-pressed={state.theme === theme.id ? "true" : "false"}
@@ -3242,6 +3244,20 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                         <span class="theme-preview-seal">德昭</span>
                       </div>
                     </Show>
+                    <Show when={theme.id === "nyanko-light"}>
+                      <div class="theme-card-preview nyanko-light" aria-hidden="true">
+                        <span class="theme-preview-tag nyanko-light">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">老师</span>
+                      </div>
+                    </Show>
+                    <Show when={theme.id === "nyanko-dark"}>
+                      <div class="theme-card-preview nyanko-dark" aria-hidden="true">
+                        <span class="theme-preview-tag nyanko-dark">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">大斑</span>
+                      </div>
+                    </Show>
                     <div class="theme-card-meta">
                       <span class="theme-card-title">{theme.title}</span>
                       <span class="theme-card-sub">{theme.subtitle}</span>
@@ -3250,12 +3266,18 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 );
               };
 
+              const activeSeries = () => visibleThemeSeries(state.settings?.relayToken);
+              const totalVisibleThemes = () => visibleThemes(state.settings?.relayToken).length;
               return (
                 <section class="settings-group">
                   <h3 class="settings-group-title">主题风格</h3>
-                  <p class="settings-group-desc">按系列分组归类，九套主题即点即换，选择会自动记住；汉昭烈帝采用实时动态光影氛围，汉宣帝采用双翼淡雅画卷。</p>
+                  <p class="settings-group-desc">
+                    {totalVisibleThemes() > 9
+                      ? `按系列分组归类，共 ${totalVisibleThemes()} 套主题即点即换，选择会自动记住；含实时风铃物理、森夜灵萤、晨曦光束与国画动态特效。`
+                      : "按系列分组归类，九套主题即点即换，选择会自动记住；汉昭烈帝采用实时动态光影氛围，汉宣帝采用双翼淡雅画卷。"}
+                  </p>
                   <div class="theme-series-list">
-                    <For each={THEME_SERIES}>
+                    <For each={activeSeries()}>
                       {(series) => {
                         const count = series.subgroups
                           ? series.subgroups.reduce((sum, g) => sum + g.themeIds.length, 0)

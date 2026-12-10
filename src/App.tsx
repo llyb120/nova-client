@@ -17,7 +17,8 @@ import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";
 import { selectedChatText } from "./chatSelection";
-import { closeThread, dismissToast, initStore, openNewSession, openNextUnreadThread, setView, state, toastPayloadSignal, type ToastPayload } from "./store";
+import { closeThread, dismissToast, initStore, openNewSession, openNextUnreadThread, setTheme, setView, state, toastPayloadSignal, type ToastPayload } from "./store";
+import { canAccessTheme } from "./themes";
 import { mountSessionShortcuts, setShortcutRecordingActive } from "./sessionShortcuts";
 import { syncWorkspaceOpen } from "./workspaceLayout";
 const TerminalSessionView = lazy(() => import("./components/TerminalSessionView"));
@@ -186,6 +187,13 @@ export default function App() {
   // 漫游召回的快照到达 → 自动弹出收件箱，用户直接选项目接收
   createEffect(() => state.inboxPromptAt, at => {
     if (at > 0) setShowInbox(true);
+  });
+
+  // 专属主题可见性守卫：若切换或清空 relayToken 后不再属于 No.000 / No.004，则自动回落至默认主题
+  createEffect(() => state.settings?.relayToken, tok => {
+    if (state.settings && !canAccessTheme(state.theme, tok)) {
+      setTheme("ink-dark");
+    }
   });
 
   return (

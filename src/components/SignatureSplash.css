@@ -81,6 +81,20 @@
     drop-shadow(0 0 9px rgba(197, 141, 50, 0.44));
 }
 
+:root[data-theme="nyanko-light"] .signature-pen {
+  background: #d97732;
+  filter:
+    drop-shadow(0 0 4px rgba(217, 119, 50, 0.82))
+    drop-shadow(0 0 9px rgba(77, 140, 87, 0.42));
+}
+
+:root[data-theme="nyanko-dark"] .signature-pen {
+  background: #5cd6a6;
+  filter:
+    drop-shadow(0 0 4px rgba(92, 214, 166, 0.90))
+    drop-shadow(0 0 10px rgba(224, 88, 76, 0.46));
+}
+
 .signature-pen.done {
   opacity: 0;
 }

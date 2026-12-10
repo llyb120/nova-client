@@ -61,7 +61,7 @@ import { taskChains } from "./taskChains";
 import { latestFireStage } from "./threadDisplay";
 import { buildEasyPrompt, buildIntegrateModelPrompt, buildPlanPrompt, buildSetupImagePrompt, buildGenerateImagePrompt } from "./builtinPrompts";
 import { rememberPromptDisplay } from "./promptDisplay";
-import { isThemePref, type ThemePref } from "./themes";
+import { canAccessTheme, isThemePref, type ThemePref } from "./themes";
 import { onScheduleRunUpdated, type ScheduleRunStatus } from "./schedule";
 import {
   applyDelegateActivityUpdate,
@@ -289,10 +289,12 @@ function persistThemeToBackend(theme: ThemePref) {
 
 /** 切换并持久化界面皮肤，立即应用到 DOM */
 export function setTheme(theme: ThemePref) {
-  localStorage.setItem(THEME_KEY, theme);
-  applyThemeToDom(theme);
-  setState(s => { s.theme = theme; });
-  persistThemeToBackend(theme);
+  const effective: ThemePref =
+    !canAccessTheme(theme, state.settings?.relayToken) ? "ink-dark" : theme;
+  localStorage.setItem(THEME_KEY, effective);
+  applyThemeToDom(effective);
+  setState(s => { s.theme = effective; });
+  persistThemeToBackend(effective);
 }
 
 /**
@@ -3303,10 +3305,16 @@ export async function initStore() {
     const initialAgent = !isSupportedAgentKind(preferredAgent) || agentEnabled(resolvedSettings, preferredAgent)
       ? preferredAgent
       : (ALL_AGENT_KINDS.find((kind) => agentEnabled(resolvedSettings, kind)) ?? preferredAgent);
-    if (isThemePref(resolvedSettings.theme) && resolvedSettings.theme !== state.theme) {
-      setTheme(resolvedSettings.theme);
-    }
     setState(s => { s.settings = resolvedSettings; s.agentKind = initialAgent; });
+    const targetTheme: ThemePref = isThemePref(resolvedSettings.theme)
+      ? resolvedSettings.theme
+      : state.theme;
+    const safeTheme: ThemePref = canAccessTheme(targetTheme, resolvedSettings.relayToken)
+      ? targetTheme
+      : "ink-dark";
+    if (safeTheme !== state.theme || (isThemePref(resolvedSettings.theme) && safeTheme !== resolvedSettings.theme)) {
+      setTheme(safeTheme);
+    }
     syncSimpleModeServerScenes(state.modelOptions.lyra);
     void ensureModelOptions(initialAgent);
     return { settings: resolvedSettings, initialAgent };

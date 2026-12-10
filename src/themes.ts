@@ -1,3 +1,5 @@
+import { exclusiveNumberForToken } from "./exclusiveIdentity";
+
 /** 界面皮肤标识。新增皮肤在此统一注册，供 store / UI / 终端 / 看板复用。 */
 export type ThemePref =
   | "ink-dark"
@@ -8,7 +10,9 @@ export type ThemePref =
   | "nanyuan-dark"
   | "nanyuan-light"
   | "zhaolie-dark"
-  | "zhaolie-light";
+  | "zhaolie-light"
+  | "nyanko-light"
+  | "nyanko-dark";
 
 export interface ThemeMeta {
   id: ThemePref;
@@ -29,7 +33,7 @@ export interface ThemeSubgroup {
 }
 
 export interface ThemeSeries {
-  id: "classic" | "xuandi" | "zhaolie";
+  id: "classic" | "xuandi" | "zhaolie" | "natsume";
   badge: string;
   title: string;
   note: string;
@@ -120,6 +124,24 @@ export const THEMES: readonly ThemeMeta[] = [
     shortLabel: "晨曦昭明",
     badgeTag: "浅 · 动态",
   },
+  {
+    id: "nyanko-light",
+    mode: "light",
+    title: "友人帐 · 晴日老师",
+    subtitle: "和纸暖柚 · 风铃摇曳",
+    eyebrow: "NATSUME · 晴日老师",
+    shortLabel: "晴日老师",
+    badgeTag: "浅 · 动态",
+  },
+  {
+    id: "nyanko-dark",
+    mode: "dark",
+    title: "友人帐 · 妖狐大斑",
+    subtitle: "森夜灵萤 · 石灯流光",
+    eyebrow: "MADARA · 妖狐大斑",
+    shortLabel: "妖狐大斑",
+    badgeTag: "深 · 动态",
+  },
 ] as const;
 
 /** 设置 → 外观：按主题系列分组展示，汉宣帝组内按「故剑情深 / 南园遗爱」子标题分行。 */
@@ -163,6 +185,14 @@ export const THEME_SERIES: readonly ThemeSeries[] = [
     columns: 2,
     themeIds: ["zhaolie-dark", "zhaolie-light"],
   },
+  {
+    id: "natsume",
+    badge: "奇谭",
+    title: "夏目友人帐",
+    note: "大老师双形态 · 实时风铃物理摇曳与森夜灵萤",
+    columns: 2,
+    themeIds: ["nyanko-light", "nyanko-dark"],
+  },
 ] as const;
 
 const DEFAULT_THEME_META = THEMES[1]; // ink-dark
@@ -191,7 +221,35 @@ export function isZhaolieTheme(theme: string | undefined | null): boolean {
   return theme === "zhaolie-dark" || theme === "zhaolie-light";
 }
 
-export function nextTheme(current: ThemePref): ThemePref {
-  const index = THEMES.findIndex((item) => item.id === current);
-  return THEMES[(index >= 0 ? index + 1 : 0) % THEMES.length].id;
+export function isNyankoTheme(theme: string | undefined | null): boolean {
+  return theme === "nyanko-light" || theme === "nyanko-dark";
+}
+
+/** 《夏目友人帐》大老师主题仅对专属编号 No.000 与 No.004 开放可见与切换。 */
+const NYANKO_ALLOWED_NUMBERS = new Set(["000", "004"]);
+
+export function canAccessTheme(theme: ThemePref, relayToken?: string | null): boolean {
+  if (!isNyankoTheme(theme)) return true;
+  const num = exclusiveNumberForToken(relayToken ?? "");
+  return Boolean(num && NYANKO_ALLOWED_NUMBERS.has(num));
+}
+
+export function visibleThemes(relayToken?: string | null): readonly ThemeMeta[] {
+  return THEMES.filter((item) => canAccessTheme(item.id, relayToken));
+}
+
+export function visibleThemeSeries(relayToken?: string | null): readonly ThemeSeries[] {
+  return THEME_SERIES.filter((series) => {
+    if (series.subgroups) {
+      return series.subgroups.some((sub) => sub.themeIds.some((id) => canAccessTheme(id, relayToken)));
+    }
+    return (series.themeIds ?? []).some((id) => canAccessTheme(id, relayToken));
+  });
+}
+
+export function nextTheme(current: ThemePref, relayToken?: string | null): ThemePref {
+  const pool = visibleThemes(relayToken);
+  const list = pool.length > 0 ? pool : [DEFAULT_THEME_META];
+  const index = list.findIndex((item) => item.id === current);
+  return list[(index >= 0 ? index + 1 : 0) % list.length].id;
 }

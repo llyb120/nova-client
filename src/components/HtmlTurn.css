@@ -371,7 +371,9 @@
 :root[data-theme="nanyuan-dark"] .ht-thought-body,
 :root[data-theme="nanyuan-light"] .ht-thought-body,
 :root[data-theme="zhaolie-dark"] .ht-thought-body,
-:root[data-theme="zhaolie-light"] .ht-thought-body {
+:root[data-theme="zhaolie-light"] .ht-thought-body,
+:root[data-theme="nyanko-light"] .ht-thought-body,
+:root[data-theme="nyanko-dark"] .ht-thought-body {
   position: relative;
   border-radius: 0 8px 8px 0;
   background: color-mix(in srgb, var(--card-surface) 84%, transparent);
@@ -382,7 +384,9 @@
 :root[data-theme="nanyuan-dark"] .ht-thought-body::before,
 :root[data-theme="nanyuan-light"] .ht-thought-body::before,
 :root[data-theme="zhaolie-dark"] .ht-thought-body::before,
-:root[data-theme="zhaolie-light"] .ht-thought-body::before {
+:root[data-theme="zhaolie-light"] .ht-thought-body::before,
+:root[data-theme="nyanko-light"] .ht-thought-body::before,
+:root[data-theme="nyanko-dark"] .ht-thought-body::before {
   content: "";
   position: absolute;
   left: 0;
@@ -399,7 +403,9 @@
 :root[data-theme="nanyuan-dark"] .html-turn .markdown blockquote,
 :root[data-theme="nanyuan-light"] .html-turn .markdown blockquote,
 :root[data-theme="zhaolie-dark"] .html-turn .markdown blockquote,
-:root[data-theme="zhaolie-light"] .html-turn .markdown blockquote {
+:root[data-theme="zhaolie-light"] .html-turn .markdown blockquote,
+:root[data-theme="nyanko-light"] .html-turn .markdown blockquote,
+:root[data-theme="nyanko-dark"] .html-turn .markdown blockquote {
   border-left-color: var(--seal);
   background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 7%, transparent) 0%, var(--card-surface) 100%);
 }
@@ -424,12 +430,21 @@
   background-repeat: no-repeat;
   background-position: 0 0;
 }
+:root[data-theme="nyanko-light"] .html-turn .markdown pre,
+:root[data-theme="nyanko-dark"] .html-turn .markdown pre {
+  background-image: var(--nyanko-line);
+  background-size: 100% 1px;
+  background-repeat: no-repeat;
+  background-position: 0 0;
+}
 :root[data-theme="gujian-dark"] .html-turn .markdown th,
 :root[data-theme="gujian-light"] .html-turn .markdown th,
 :root[data-theme="nanyuan-dark"] .html-turn .markdown th,
 :root[data-theme="nanyuan-light"] .html-turn .markdown th,
 :root[data-theme="zhaolie-dark"] .html-turn .markdown th,
-:root[data-theme="zhaolie-light"] .html-turn .markdown th {
+:root[data-theme="zhaolie-light"] .html-turn .markdown th,
+:root[data-theme="nyanko-light"] .html-turn .markdown th,
+:root[data-theme="nyanko-dark"] .html-turn .markdown th {
   background: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
 }
 /* ponytail: large Markdown still parses to DOM once; skip offscreen block layout/paint.

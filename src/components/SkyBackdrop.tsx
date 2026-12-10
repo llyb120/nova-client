@@ -74,6 +74,8 @@ export function SkyBackdrop() {
       <div class="nanyuan-light-backdrop" aria-hidden="true" />
       <div class="zhaolie-dark-backdrop" aria-hidden="true" />
       <div class="zhaolie-light-backdrop" aria-hidden="true" />
+      <div class="nyanko-light-backdrop" aria-hidden="true" />
+      <div class="nyanko-dark-backdrop" aria-hidden="true" />
       <canvas ref={zhaolieCanvasEl} class="zhaolie-ambient-canvas" aria-hidden="true" />
     </>
   );

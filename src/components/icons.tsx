@@ -250,6 +250,15 @@ export const IconTwinSwords = (p: P) =>
     </>,
     p,
   );
+export const IconNyankoCat = (p: P) =>
+  svg(
+    <>
+      <path d="M5.5 10.5 4.8 5.2l4.4 2.5a7.5 7.5 0 0 1 5.6 0l4.4-2.5-.7 5.3A6.8 6.8 0 0 1 12 19.2a6.8 6.8 0 0 1-6.5-8.7Z" />
+      <path d="M8.8 12.6c.5-.6 1.3-.6 1.8 0M13.4 12.6c.5-.6 1.3-.6 1.8 0" />
+      <path d="M10.7 15.1c.6.6 1.3.6 1.3 0 .0.6.7.6 1.3 0" />
+    </>,
+    p,
+  );
 
 export function toolIcon(kind: string, size = 14) {
   switch (kind) {
