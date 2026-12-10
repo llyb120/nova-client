@@ -756,7 +756,6 @@ pub(super) fn foreign_occluders_above_with_context(
     out
 }
 
-#[cfg(windows)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) const ACTIVATE_TRAY_HIDDEN_ERR: &str =
     "目标窗口已隐藏到系统托盘且无法直接显示（如按 Esc 隐藏了微信），请用快捷键（如微信 Ctrl+Alt+W）或点击托盘图标恢复窗口";
@@ -1123,20 +1122,84 @@ pub(super) fn canonical_browser_exe_stem(s: &str) -> Option<&'static str> {
     }
 }
 
+/// True if a browser window title or Omnibox/Document URL indicates an internal browser WebUI
+/// or extension store page where Chromium blocks `chrome.debugger` / content-script `browser_*` tools
+/// (`chrome://extensions`, `edge://extensions`, `chrome://settings`, `about:`, Web Store, etc.).
 pub(super) fn is_restricted_browser_page(title_or_url: &str) -> bool {
-    #[cfg(windows)]
-    {
-        privilege::is_extension_restricted_browser_page(title_or_url)
+    let t = title_or_url.trim();
+    if t.is_empty() {
+        return false;
     }
-    #[cfg(not(windows))]
-    {
-        let low = title_or_url.trim().to_lowercase();
-        low.starts_with("chrome://")
-            || low.starts_with("edge://")
-            || low.starts_with("brave://")
-            || low.starts_with("about:")
-            || low.contains("chromewebstore.google.com")
+    let low = t.to_lowercase();
+    for prefix in [
+        "chrome://",
+        "edge://",
+        "brave://",
+        "vivaldi://",
+        "opera://",
+        "arc://",
+        "chromium://",
+        "about:",
+        "view-source:",
+        "chrome-extension://",
+        "moz-extension://",
+        "extension://",
+        "devtools://",
+    ] {
+        if low.starts_with(prefix) || low.contains(prefix) {
+            return true;
+        }
     }
+    if low.contains("chromewebstore.google.com")
+        || low.contains("chrome.google.com/webstore")
+        || low.contains("microsoftedge.microsoft.com/addons")
+    {
+        return true;
+    }
+    // Strip trailing ` - Google Chrome` / ` - Microsoft Edge` / ` - Brave` suffix to check exact/prefix WebUI titles
+    // without false-matching arbitrary web pages that merely mention words like "settings" in an article title.
+    let page_title = [
+        " - google chrome",
+        " - microsoft\u{200b} edge",
+        " - microsoft edge",
+        " - brave",
+        " - chromium",
+        " - vivaldi",
+        " - opera",
+        " — mozilla firefox",
+        " - mozilla firefox",
+    ]
+    .iter()
+    .find_map(|suf| low.strip_suffix(suf))
+    .unwrap_or(low.as_str())
+    .trim();
+
+    matches!(
+        page_title,
+        "扩展程序"
+            | "extensions"
+            | "设置"
+            | "settings"
+            | "下载内容"
+            | "downloads"
+            | "书签"
+            | "bookmarks"
+            | "历史记录"
+            | "history"
+            | "密码"
+            | "passwords"
+            | "新标签页"
+            | "new tab"
+            | "无标题"
+            | "untitled"
+    ) || page_title.starts_with("扩展程序 - ")
+        || page_title.starts_with("extensions - ")
+        || page_title.starts_with("设置 - ")
+        || page_title.starts_with("settings - ")
+        || page_title.contains("chrome 应用商店")
+        || page_title.contains("chrome web store")
+        || page_title.contains("microsoft edge 加载项")
+        || page_title.contains("microsoft edge add-ons")
 }
 
 pub(super) fn is_browser_surface_controllable(exe_stem: &str, title_or_url: &str) -> bool {

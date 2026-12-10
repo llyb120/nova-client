@@ -1,6 +1,8 @@
 use super::*;
 use crate::visual_guard::{changed_tiles, Delivered};
+#[cfg(windows)]
 use enigo::{Key, Mouse};
+#[cfg(windows)]
 use xcap::{Monitor, Window};
 #[test]
 fn control_rects_round_trip_to_the_image_pixels_they_will_click() {
@@ -1741,6 +1743,7 @@ fn r3_elements_remints_synchronized_snapshot_on_existing_state_with_window_and_f
         raw_resize_cache: vec![],
         last_elements_sig: None,
         last_disabled_buttons: None,
+        #[cfg(windows)]
         last_focused: None,
     };
 
@@ -4233,6 +4236,7 @@ fn overflow_safe_rect_clipping_panic_location_hook_and_invalidation_errors() {
         raw_resize_cache: vec![],
         last_elements_sig: None,
         last_disabled_buttons: None,
+        #[cfg(windows)]
         last_focused: None,
     };
     store_snapshot(owner, false, Some(snap));
@@ -4949,11 +4953,10 @@ fn dxgi_cached_frame_reuse_and_scroll_settle_behavior() {
 fn jpeg_encoding_preserves_rb_channels_sta_safe_and_fast() {
     use xcap::image::{Rgba, RgbaImage};
     let tmp = tempfile::tempdir().unwrap();
-    let pure_red = RgbaImage::from_pixel(64, 64, Rgba([255, 0, 0, 255]));
-    let pure_blue = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 255, 255]));
-
     #[cfg(all(windows, debug_assertions))]
     {
+        let pure_red = RgbaImage::from_pixel(64, 64, Rgba([255, 0, 0, 255]));
+        let pure_blue = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 255, 255]));
         // Verify WinRT WIC encoder succeeds even when caller thread is COM STA (zero deadlock!)
         // and preserves R/B channels with explicit ImageQuality = 0.85.
         let red_path = tmp.path().join("sta_red.jpg");

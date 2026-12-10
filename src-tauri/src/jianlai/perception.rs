@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::visual_guard::changed_tiles;
+#[cfg(windows)]
 use xcap::Monitor;
 
 /// Computes compact structured control diff (`+added / -removed / ~changed`) across consecutive
@@ -321,6 +322,7 @@ pub(super) enum ShotElementKind {
 }
 
 impl ShotElementKind {
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[inline]
     pub(super) fn priority_rank(self) -> u8 {
         match self {
@@ -351,6 +353,7 @@ pub(super) struct PendingShotElement {
 }
 
 impl PendingShotElement {
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[inline]
     pub(super) fn element_kind(&self) -> ShotElementKind {
         if self.role_and_body == "图标" || self.role_and_body.starts_with("图标(") {

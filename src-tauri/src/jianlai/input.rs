@@ -813,6 +813,7 @@ pub(super) fn attempted_after_failed_step(previously_attempted: bool, a: &Action
     previously_attempted || (a.target_input == Some("not_dispatched") && a.predismiss_note.is_some())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn block_click(a: &mut Action, reason: &'static str) -> String {
     a.target_input = Some("not_dispatched");
     a.evidence = Some(reason);
@@ -885,7 +886,10 @@ pub(super) fn move_pointer(_enigo: &mut Enigo, x: i32, y: i32, input_event: bool
         Ok(())
     }
     #[cfg(not(windows))]
-    _enigo.move_mouse(x, y, enigo::Coordinate::Abs).map_err(err)
+    {
+        let _ = input_event;
+        _enigo.move_mouse(x, y, enigo::Coordinate::Abs).map_err(err)
+    }
 }
 /// Wave B3 mixed-DPI endpoint landing: positions cursor synchronously via `SetCursorPos`
 /// (with mixed-DPI nudge) and emits a zero-delta relative `MOUSEEVENTF_MOVE` hover pulse so
@@ -2165,6 +2169,7 @@ pub(super) fn input(
         || (a.action == "type" && has_target_pt && !skip_type_click);
     #[cfg_attr(not(windows), allow(unused_variables, unused_assignments))]
     let mut pointer_target_screen: Option<(i32, i32)> = resolved_target_screen;
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut clicked_window: Option<(u32, u32)> = None;
     let mut moved_for_scroll = false;
     if has_pointer {
