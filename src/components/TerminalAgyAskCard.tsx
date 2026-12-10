@@ -140,38 +140,63 @@ export function TerminalAgyAskCard(props: {
           <div class="terminal-agy-ask-summary">
             <For each={props.ask.questions}>
               {(q, idx) => (
-                <div class="terminal-agy-ask-summary-item">
-                  <div class="terminal-agy-ask-summary-q">
-                    <Show when={totalQuestions() > 1}>
-                      <span class="terminal-agy-ask-summary-idx">{idx() + 1}.</span>
-                    </Show>
-                    <span>{q.question}</span>
-                  </div>
-                  <div class="terminal-agy-ask-chips">
-                    <Show
-                      when={props.ask.status === "cancelled"}
-                      fallback={
-                        <Show
-                          when={!q.skipped}
-                          fallback={<span class="terminal-agy-ask-chip is-muted">已跳过</span>}
-                        >
+                <div
+                  class={[
+                    "terminal-agy-ask-summary-item",
+                    { "has-index": totalQuestions() > 1 },
+                  ]}
+                >
+                  <Show when={totalQuestions() > 1}>
+                    <span class="terminal-agy-ask-summary-idx">{idx() + 1}.</span>
+                  </Show>
+                  <div class="terminal-agy-ask-summary-body">
+                    <div class="terminal-agy-ask-summary-q">{q.question}</div>
+                    <div class="terminal-agy-ask-chips">
+                      <Show
+                        when={props.ask.status === "cancelled"}
+                        fallback={
                           <Show
-                            when={(q.answers?.length ?? 0) > 0}
-                            fallback={
-                              <Show when={totalQuestions() === 1 && props.ask.rawAnswer}>
-                                {(raw) => <span class="terminal-agy-ask-chip">{raw()}</span>}
-                              </Show>
-                            }
+                            when={!q.skipped}
+                            fallback={<span class="terminal-agy-ask-chip is-muted">已跳过</span>}
                           >
-                            <For each={q.answers}>
-                              {(ans) => <span class="terminal-agy-ask-chip">{ans}</span>}
-                            </For>
+                            <Show
+                              when={(q.answers?.length ?? 0) > 0}
+                              fallback={
+                                <Show when={totalQuestions() === 1 && props.ask.rawAnswer}>
+                                  {(raw) => {
+                                    const parsed = () => splitRecommendedLabel(raw());
+                                    return (
+                                      <span class="terminal-agy-ask-chip">
+                                        <span class="terminal-agy-ask-chip-text">{parsed().label}</span>
+                                        <Show when={parsed().recommended}>
+                                          <span class="terminal-agy-ask-rec">推荐</span>
+                                        </Show>
+                                      </span>
+                                    );
+                                  }}
+                                </Show>
+                              }
+                            >
+                              <For each={q.answers}>
+                                {(ans) => {
+                                  const parsed = () => splitRecommendedLabel(ans);
+                                  return (
+                                    <span class="terminal-agy-ask-chip">
+                                      <span class="terminal-agy-ask-chip-text">{parsed().label}</span>
+                                      <Show when={parsed().recommended}>
+                                        <span class="terminal-agy-ask-rec">推荐</span>
+                                      </Show>
+                                    </span>
+                                  );
+                                }}
+                              </For>
+                            </Show>
                           </Show>
-                        </Show>
-                      }
-                    >
-                      <span class="terminal-agy-ask-chip is-muted">已取消</span>
-                    </Show>
+                        }
+                      >
+                        <span class="terminal-agy-ask-chip is-muted">已取消</span>
+                      </Show>
+                    </div>
                   </div>
                 </div>
               )}
