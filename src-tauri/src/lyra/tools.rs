@@ -327,6 +327,8 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                 "images",
                 "coordinateSpace",
                 "viewportScreenRect",
+                "nativeOverlays",
+                "rendererFrozen",
                 "delta",
                 "handoff",
                 "tabTag",
@@ -496,6 +498,8 @@ fn slim_visual_details(details: Value) -> Value {
         "basedOnSnapshotId",
         "coordinateSpace",
         "viewportScreenRect",
+        "nativeOverlays",
+        "rendererFrozen",
         "archivedToolOutput",
         "originalBytes",
         "status",
@@ -2013,6 +2017,7 @@ async fn execute_visual_leaf(
     let normalized = normalize_visual_args(name, &projected);
     let timeout = visual_tool_timeout(&normalized);
     if crate::browser::tools::is_tool(name) {
+        crate::jianlai::clear_direct_browser_engagement(owner);
         run_visual_with_guard(name, timeout, cancelled, |call_cancel| {
             crate::browser::execute_tool_cancellable(root, name, &normalized, owner, Some(call_cancel))
         })
@@ -2568,6 +2573,7 @@ fn extract_handoff_window_id(val: &Value) -> Option<u64> {
     val.pointer("/delta/handoff/windowId")
         .or_else(|| val.pointer("/handoff/windowId"))
         .or_else(|| val.pointer("/nativeDialog/windowId"))
+        .or_else(|| val.pointer("/nativeOverlays/0/windowId"))
         .and_then(Value::as_u64)
         .filter(|&w| w > 0)
 }
@@ -3149,6 +3155,7 @@ async fn execute_inner(
     match name {
         name if crate::browser::tools::is_tool(name) => {
             if shell.is_none() { return ToolOutcome::error("当前为只读模式，浏览器控制不可用"); }
+            crate::jianlai::clear_direct_browser_engagement(owner);
             execute_visual(root, name, args, owner, cancelled).await
         }
         name if crate::jianlai_tools::is_tool(name) => {

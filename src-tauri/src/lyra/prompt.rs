@@ -591,10 +591,10 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         Some("- read: 读取单个文件（图片直接返回图像）"),
         allow_browser.then_some("- browser_*（Chrome 浏览器）: 操作网页标签、查看带 [编号] 截图与 DOM、批执行指针/键盘动作与 JS 提取"),
         allow_jianlai.then_some(match (coding_tools, allow_browser) {
-            (true, true) => "- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read，命令能拿到的用 bash，Chrome 网页用 browser_*",
-            (true, false) => "- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read，命令能拿到的用 bash",
-            (false, true) => "- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read，Chrome 网页用 browser_*",
-            (false, false) => "- jianlai_*（剑来）: 仅在必须操作图形界面时用真实鼠标键盘与截图操作电脑；本地文件/图片用 read",
+            (true, true) => "- jianlai_*（剑来）: 以拟人键鼠、UIA 语义与截图操作桌面界面；本地文件用 read，命令/启动应用用 bash，网页默认用 browser_*（用户明确指定剑来时除外）",
+            (true, false) => "- jianlai_*（剑来）: 以拟人键鼠、UIA 语义与截图操作桌面界面；本地文件用 read，命令/启动应用用 bash",
+            (false, true) => "- jianlai_*（剑来）: 以拟人键鼠、UIA 语义与截图操作桌面界面；本地文件用 read，网页默认用 browser_*（用户明确指定剑来时除外）",
+            (false, false) => "- jianlai_*（剑来）: 以拟人键鼠、UIA 语义与截图操作桌面界面；本地文件用 read",
         }),
         if read_only || !coding_tools {
             None
@@ -643,16 +643,15 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         ui_rules.push(rules);
     }
     if allow_jianlai {
-        let rules = match (coding_tools, allow_browser) {
-            (true, true) => crate::jianlai_tools::RULES.to_string(),
-            (true, false) => crate::jianlai_tools::RULES
-                .replace("，Chrome 网页用 browser_*", "")
-                .replace("；与 browser_* 不能并行，换工具后先观察", ""),
-            (false, true) => crate::jianlai_tools::RULES.replace("，命令用 bash", ""),
-            (false, false) => crate::jianlai_tools::RULES
-                .replace("，命令用 bash，Chrome 网页用 browser_*", "")
-                .replace("；与 browser_* 不能并行，换工具后先观察", ""),
-        };
+        let mut rules = crate::jianlai_tools::RULES.to_string();
+        if !coding_tools {
+            rules = rules
+                .replace("、命令用 bash", "")
+                .replace("；若目标应用未打开且有 bash，可直接快速启动应用或 URL 而非反复找图标", "");
+        }
+        if !allow_browser {
+            rules = rules.replace("、Chrome 网页优先 browser_*，用户明确要求仅用桌面时尊重指令", "");
+        }
         ui_rules.push(rules);
     }
     if allow_jianlai {

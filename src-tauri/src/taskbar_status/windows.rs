@@ -208,11 +208,13 @@ pub(super) fn bounds() -> Option<Rect> {
             // Never exempt an app/menu/tooltip painted over this rectangle. Walk only
             // top-level windows ahead of the taskbar in Z order, failing closed on errors.
             let mut above = GetTopWindow(null_mut());
-            let mut remaining = 256;
+            let mut remaining = 256usize;
+            let mut raw_guard = 4096usize;
             while above != parent {
-                if above.is_null() || remaining == 0 { return None; }
-                remaining -= 1;
+                if above.is_null() || remaining == 0 || raw_guard == 0 { return None; }
+                raw_guard -= 1;
                 if IsWindowVisible(above) != 0 && IsIconic(above) == 0 {
+                    remaining -= 1;
                     let mut pid = 0;
                     let mut affinity = 0;
                     // Our click-through glow spans the desktop but is absent from screenshots and input hit-testing.
@@ -220,7 +222,7 @@ pub(super) fn bounds() -> Option<Rect> {
                         && GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TRANSPARENT as isize != 0
                         && GetWindowDisplayAffinity(above, &mut affinity) != 0 && affinity == WDA_EXCLUDEFROMCAPTURE;
                     if !glow {
-                        let r = window_rect(above)?;
+                        let r = extended_or_window_rect(above)?;
                         if r.left < rect.right && r.right > rect.left && r.top < rect.bottom && r.bottom > rect.top {
                             let mut cloaked = 0u32;
                             if DwmGetWindowAttribute(above, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as _, 4) < 0 || cloaked == 0 { return None; }
@@ -230,11 +232,22 @@ pub(super) fn bounds() -> Option<Rect> {
                 above = GetWindow(above, GW_HWNDNEXT);
             }
             let middle = POINT { x: rect.left + (rect.right - rect.left) / 2, y: rect.top + (rect.bottom - rect.top) / 2 };
-            if WindowFromPoint(middle) != hwnd { return None; }
+            let hit = WindowFromPoint(middle);
+            if hit != hwnd && (hit.is_null() || GetParent(hit) != parent) { return None; }
             Some(rect)
         })();
         SetThreadDpiAwarenessContext(previous);
         result
+    }
+}
+
+unsafe fn extended_or_window_rect(hwnd: HWND) -> Option<Rect> {
+    use windows_sys::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS;
+    let mut r = RECT::default();
+    if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut r as *mut _ as _, size_of::<RECT>() as u32) == 0 {
+        Some(Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+    } else {
+        window_rect(hwnd)
     }
 }
 

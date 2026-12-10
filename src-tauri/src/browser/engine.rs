@@ -264,6 +264,197 @@ fn detect_chrome_handoff(
     }))
 }
 
+fn extract_browser_pid(fg: Option<&Value>) -> Option<u32> {
+    let summary = fg?;
+    if !is_chromium_browser_process(summary) {
+        return None;
+    }
+    summary["pid"]
+        .as_u64()
+        .filter(|&p| p > 0)
+        .and_then(|p| u32::try_from(p).ok())
+}
+
+/// Calibrates extension-estimated `viewportScreenRect` (`[sx, sy, pw, ph, dpr]`) against `<0.2ms`
+/// Win32 Per-Monitor DPI v2 `Chrome_RenderWidgetHostHWND` bounds `[sx, sy, pw, ph, dpi]`.
+/// Eliminates secondary-monitor `window.screenX` DPI virtualization and custom bookmark-bar/chrome
+/// height skew while preserving `ext_vsr` if docked DevTools alters outer client dimensions.
+fn calibrate_viewport_screen_rect(
+    ext_vsr: Option<[f64; 5]>,
+    viewport: [f64; 3],
+    win32_rect: Option<[i32; 5]>,
+) -> Option<[f64; 5]> {
+    let Some([sx, sy, pw, ph, dpi]) = win32_rect else {
+        return ext_vsr;
+    };
+    if pw <= 0 || ph <= 0 {
+        return ext_vsr;
+    }
+    let css_w = viewport[0].max(1.0);
+    let css_h = viewport[1].max(1.0);
+    let os_scale = (dpi.max(1) as f64) / 96.0;
+    let ref_dpr = if viewport[2].is_finite() && viewport[2] > 0.0 {
+        viewport[2]
+    } else {
+        os_scale
+    };
+    let exp_pw = css_w * ref_dpr;
+    let exp_ph = css_h * ref_dpr;
+    if (pw as f64 - exp_pw).abs() <= 64.0 && (ph as f64 - exp_ph).abs() <= 96.0 {
+        let calibrated_dpr = ((pw as f64 / css_w) * 10_000.0).round() / 10_000.0;
+        let eff_dpr = if calibrated_dpr > 0.0 {
+            calibrated_dpr
+        } else {
+            ref_dpr
+        };
+        return Some([sx as f64, sy as f64, pw as f64, ph as f64, eff_dpr]);
+    }
+    if ext_vsr.is_none() {
+        return Some([
+            sx as f64,
+            sy as f64,
+            exp_pw.min(pw as f64).round(),
+            exp_ph.min(ph as f64).round(),
+            ref_dpr,
+        ]);
+    }
+    ext_vsr
+}
+
+fn enrich_headed_raw_view(
+    raw: &mut RawView,
+    headless: bool,
+    is_background: bool,
+    browser_pid_hint: Option<u32>,
+) {
+    if headless || is_background {
+        return;
+    }
+    let pid = browser_pid_hint.or_else(|| {
+        let fg = crate::jianlai::foreground_window_summary();
+        extract_browser_pid(fg.as_ref())
+    });
+    let win32_rect =
+        crate::jianlai::browser_render_widget_screen_rect(pid, Some(raw.title.as_str()));
+    raw.viewport_screen_rect =
+        calibrate_viewport_screen_rect(raw.viewport_screen_rect, raw.viewport, win32_rect);
+}
+
+fn should_scan_native_overlays(
+    renderer_frozen: bool,
+    act_ok: bool,
+    dom_or_visual_changed: bool,
+    existing_handoff: bool,
+    fg_before: Option<&Value>,
+    fg_after: Option<&Value>,
+) -> bool {
+    if renderer_frozen || !act_ok || !dom_or_visual_changed || existing_handoff {
+        return true;
+    }
+    if let Some(after) = fg_after {
+        if is_native_os_dialog(after) {
+            return true;
+        }
+        let b_hwnd = fg_before.and_then(|b| b["hwnd"].as_u64()).filter(|&h| h > 0);
+        let a_hwnd = after["hwnd"].as_u64().filter(|&h| h > 0);
+        if a_hwnd.is_some() && b_hwnd != a_hwnd {
+            return true;
+        }
+    }
+    false
+}
+
+/// Enriches an existing `detect_chrome_handoff` with 2–6ms UIA overlay bounds/controls, or promotes
+/// a blocking/stalled Chromium native overlay (`file_or_print_dialog`, `security_dialog`, or
+/// same-PID `Chrome_WidgetWin_*` `browser_bubble`) into an actionable `jianlai` handoff.
+fn enrich_or_promote_overlay_handoff(
+    handoff: &mut Option<Value>,
+    overlays: &[Value],
+    blocking_or_stalled: bool,
+    fg_after: Option<&Value>,
+) {
+    if overlays.is_empty() {
+        return;
+    }
+    if let Some(ref mut h) = handoff {
+        let h_wid = h["windowId"].as_u64().unwrap_or(0);
+        if let Some(ov) = overlays
+            .iter()
+            .find(|o| o["windowId"].as_u64() == Some(h_wid))
+            .or_else(|| overlays.first())
+        {
+            if let Some(obj) = h.as_object_mut() {
+                if let Some(kind) = ov.get("kind") {
+                    obj.entry("kind").or_insert_with(|| kind.clone());
+                }
+                if let Some(rect) = ov.get("screenRect") {
+                    obj.entry("screenRect").or_insert_with(|| rect.clone());
+                }
+                if let Some(ctrls) = ov.get("controls").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())) {
+                    obj.entry("controls").or_insert_with(|| ctrls.clone());
+                }
+            }
+        }
+        return;
+    }
+
+    let fg_wid = fg_after.and_then(|f| f["hwnd"].as_u64()).unwrap_or(0);
+    let candidate = overlays.iter().find(|ov| {
+        let kind = ov["kind"].as_str().unwrap_or_default();
+        let wid = ov["windowId"].as_u64().unwrap_or(0);
+        if wid == 0 {
+            return false;
+        }
+        match kind {
+            "file_or_print_dialog" | "security_dialog" => true,
+            "browser_bubble" => blocking_or_stalled || (fg_wid != 0 && wid == fg_wid),
+            "native_menu" => blocking_or_stalled && fg_wid != 0 && wid == fg_wid,
+            _ => false,
+        }
+    });
+    let Some(ov) = candidate else {
+        return;
+    };
+    let wid = ov["windowId"].as_u64().unwrap_or(0);
+    let kind = ov["kind"].as_str().unwrap_or("browser_bubble");
+    let class = ov["class"].as_str().unwrap_or_default();
+    let title = ov["title"].as_str().unwrap_or_default();
+    let reason = match kind {
+        "file_or_print_dialog" => "检测到系统原生文件/保存/打印对话框，浏览器 DOM 无法直接操作，请切用剑来接管",
+        "security_dialog" => "检测到系统身份认证/WebAuthn 安全对话框，请切用剑来查看并按需交由用户处理",
+        "browser_bubble" => "检测到浏览器原生权限/认证/密码气泡弹窗（DOM 不可见），请用剑来按 controls 屏幕坐标或 windowId 处理",
+        _ => "检测到浏览器原生弹出菜单接管输入焦点，请切用剑来处理",
+    };
+    let mut h = json!({
+        "target": "jianlai",
+        "reason": reason,
+        "kind": kind,
+        "windowId": wid,
+        "class": class,
+        "title": title,
+        "suggestedCall": {
+            "tool": "jianlai_view",
+            "arguments": {
+                "target": "window",
+                "windowId": wid
+            }
+        }
+    });
+    if let Some(rect) = ov.get("screenRect") {
+        h["screenRect"] = rect.clone();
+    }
+    if let Some(ctrls) = ov.get("controls").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())) {
+        h["controls"] = ctrls.clone();
+    }
+    *handoff = Some(h);
+}
+
+async fn scan_native_overlays_async(browser_pid: Option<u32>) -> Vec<Value> {
+    tokio::task::spawn_blocking(move || crate::jianlai::scan_browser_native_overlays(browser_pid))
+        .await
+        .unwrap_or_default()
+}
+
 #[derive(Clone)]
 struct ActiveTabBinding {
     tag: String,
@@ -1840,7 +2031,8 @@ async fn exec_tabs<L>(
                             None
                         };
                         drop(guard);
-                        if let Some(raw) = raw_opt {
+                        if let Some(mut raw) = raw_opt {
+                            enrich_headed_raw_view(&mut raw, false, is_background, None);
                             let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
                             merge_object(&mut out, formatted);
                         }
@@ -1875,7 +2067,8 @@ async fn exec_tabs<L>(
                 }
                 let raw_opt = extract_raw_view(val, bin, Some("view"));
                 drop(guard);
-                if let Some(raw) = raw_opt {
+                if let Some(mut raw) = raw_opt {
+                    enrich_headed_raw_view(&mut raw, false, is_background, None);
                     let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
                     merge_object(&mut out, formatted);
                 }
@@ -1950,7 +2143,8 @@ async fn exec_tabs<L>(
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
                 let raw_opt = extract_raw_view(val, bin, Some("view"));
                 drop(guard);
-                if let Some(raw) = raw_opt {
+                if let Some(mut raw) = raw_opt {
+                    enrich_headed_raw_view(&mut raw, false, is_background, None);
                     let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
                     merge_object(&mut out, formatted);
                 }
@@ -2032,9 +2226,10 @@ async fn exec_view(
         }
     }
 
+    let is_bg_view = opts.background;
     let mode = if headless { "headless" } else { "real" };
     let mut retried = false;
-    let raw = loop {
+    let mut raw = loop {
         let tab_mutex = state.lock_for(mode, &tag);
         let attempt = {
             let _guard = tab_mutex.lock().await;
@@ -2065,10 +2260,29 @@ async fn exec_view(
         }
     };
 
+    let fg_view = (!headless && !is_bg_view)
+        .then(crate::jianlai::foreground_window_summary)
+        .flatten();
+    let view_bpid = extract_browser_pid(fg_view.as_ref());
+    enrich_headed_raw_view(&mut raw, headless, is_bg_view, view_bpid);
+    let view_overlays = if !headless && !is_bg_view {
+        scan_native_overlays_async(view_bpid).await
+    } else {
+        Vec::new()
+    };
+
     let track_stream = opts.query.as_deref().is_none_or(str::is_empty) && opts.zoom_id.is_none() && opts.zoom_rect.is_none();
     let shot_skipped = raw.screenshot_b64.is_none() && raw.screenshot_bytes.is_none();
     let use_diff = diff_requested || (is_auto && shot_skipped);
-    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, track_stream, use_diff).await?;
+    let (mut formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, track_stream, use_diff).await?;
+    if !view_overlays.is_empty() {
+        let mut view_handoff = None;
+        enrich_or_promote_overlay_handoff(&mut view_handoff, &view_overlays, false, fg_view.as_ref());
+        formatted["nativeOverlays"] = json!(view_overlays);
+        if let Some(h) = view_handoff {
+            formatted["handoff"] = h;
+        }
+    }
     Ok(formatted)
 }
 
@@ -2407,28 +2621,48 @@ async fn exec_act<L>(
             Err(err) => {
                 drop(lease_slot.take());
                 crate::tool_experience::taint_trail("chrome", skey, before_url_for_taint);
+                // C-01 + SceneBus: Even if ext_ws timed out (e.g. renderer frozen by window.print() / native OS modal /
+                // same-PID Chrome permission/WebAuthn sheet), probe foreground_window_summary() AND scan_browser_native_overlays()!
                 if !headless && !is_background {
                     let fg_err = crate::jianlai::foreground_window_summary();
-                    if let Some(h) = detect_chrome_handoff(
+                    let b_pid = extract_browser_pid(fg_before.as_ref())
+                        .or_else(|| extract_browser_pid(fg_err.as_ref()));
+                    let overlays = scan_native_overlays_async(b_pid).await;
+                    let mut h_opt = detect_chrome_handoff(
                         fg_before.as_ref(),
                         fg_err.as_ref(),
                         std::process::id(),
-                    ) {
-                        return Ok(json!({
+                    );
+                    enrich_or_promote_overlay_handoff(
+                        &mut h_opt,
+                        &overlays,
+                        true,
+                        fg_err.as_ref(),
+                    );
+                    if let Some(h) = h_opt {
+                        let mut frozen_out = json!({
                             "ok": false,
                             "tab": tag,
                             "completed": 0,
-                            "error": format!("{err}（检测到系统原生窗口已接管，请切用剑来继续操作）"),
+                            "rendererFrozen": true,
+                            "error": format!("{err}（检测到系统原生窗口/浏览器气泡已接管，请切用剑来继续操作）"),
                             "handoff": h.clone(),
-                            "delta": { "changed": true, "handoff": h }
-                        }));
+                            "delta": { "changed": true, "rendererFrozen": true, "handoff": h }
+                        });
+                        if !overlays.is_empty() {
+                            frozen_out["nativeOverlays"] = json!(overlays.clone());
+                            frozen_out["delta"]["nativeOverlays"] = json!(overlays);
+                        }
+                        return Ok(frozen_out);
                     }
                 }
                 return Err(err);
             }
         }
     };
-    let handoff = (!headless && !is_background)
+    let browser_pid = extract_browser_pid(fg_before.as_ref())
+        .or_else(|| extract_browser_pid(fg_after.as_ref()));
+    let mut handoff = (!headless && !is_background)
         .then(|| detect_chrome_handoff(fg_before.as_ref(), fg_after.as_ref(), std::process::id()))
         .flatten();
 
@@ -2532,6 +2766,7 @@ async fn exec_act<L>(
         .collect();
 
     if let Some(mut raw_view) = act_res.view {
+        enrich_headed_raw_view(&mut raw_view, headless, is_background, browser_pid);
         let after_url = raw_view.url.clone();
         let after_title = raw_view.title.clone();
         let after_overlay_open = raw_view.overlay.is_some();
@@ -2574,7 +2809,8 @@ async fn exec_act<L>(
                 let _guard = fallback_mutex.lock().await;
                 fetch_raw_view_locked(app, headless, &final_tag, &fallback_opts, cancelled).await
             };
-            if let Some(fv) = fallback_view {
+            if let Some(mut fv) = fallback_view {
+                enrich_headed_raw_view(&mut fv, headless, is_background, browser_pid);
                 raw_view = fv;
                 shot_taken = raw_view.screenshot_b64.is_some() || raw_view.screenshot_bytes.is_some();
             }
@@ -2639,7 +2875,30 @@ async fn exec_act<L>(
             || handoff.is_some()
             || !act_res.opened_tabs.is_empty();
 
-        let changed = base_changed || handoff.is_some();
+        // SceneBus 2–6ms native overlay scan on Real Chrome when frozen, stalled/unchanged, or foreground/dialog shifted!
+        let native_overlays = if !headless
+            && !is_background
+            && should_scan_native_overlays(
+                act_res.renderer_frozen,
+                act_res.ok,
+                base_changed,
+                handoff.is_some(),
+                fg_before.as_ref(),
+                fg_after.as_ref(),
+            ) {
+            let scanned = scan_native_overlays_async(browser_pid).await;
+            enrich_or_promote_overlay_handoff(
+                &mut handoff,
+                &scanned,
+                act_res.renderer_frozen || !act_res.ok || !base_changed,
+                fg_after.as_ref(),
+            );
+            scanned
+        } else {
+            Vec::new()
+        };
+
+        let changed = base_changed || handoff.is_some() || !native_overlays.is_empty();
         let mut delta = json!({
             "changed": changed,
             "urlChanged": url_changed,
@@ -2661,6 +2920,10 @@ async fn exec_act<L>(
         if let Some(ref h) = handoff {
             out["handoff"] = h.clone();
             delta["handoff"] = h.clone();
+        }
+        if !native_overlays.is_empty() {
+            out["nativeOverlays"] = json!(native_overlays.clone());
+            delta["nativeOverlays"] = json!(native_overlays);
         }
         if !fv.enabled_actions.is_empty() {
             delta["enabledActions"] = json!(fv.enabled_actions);
@@ -2697,8 +2960,15 @@ async fn exec_act<L>(
         if !act_res.ok || act_res.renderer_frozen || out.get("error").is_some_and(|v| !v.is_null()) {
             crate::tool_experience::taint_trail("chrome", skey, before_url);
         }
+        let native_overlays = if !headless && !is_background {
+            let scanned = scan_native_overlays_async(browser_pid).await;
+            enrich_or_promote_overlay_handoff(&mut handoff, &scanned, true, fg_after.as_ref());
+            scanned
+        } else {
+            Vec::new()
+        };
         let mut delta = json!({
-            "changed": handoff.is_some() || act_res.renderer_frozen,
+            "changed": handoff.is_some() || act_res.renderer_frozen || !native_overlays.is_empty(),
         });
         if act_res.renderer_frozen {
             delta["rendererFrozen"] = json!(true);
@@ -2706,6 +2976,10 @@ async fn exec_act<L>(
         if let Some(h) = handoff {
             out["handoff"] = h.clone();
             delta["handoff"] = h;
+        }
+        if !native_overlays.is_empty() {
+            out["nativeOverlays"] = json!(native_overlays.clone());
+            delta["nativeOverlays"] = json!(native_overlays);
         }
         if let Some(ref errs) = act_res.recent_errors {
             delta["recentErrors"] = errs.clone();
@@ -2827,7 +3101,8 @@ async fn exec_eval(
         }
     }
 
-    if let Some(raw) = raw_opt {
+    if let Some(mut raw) = raw_opt {
+        enrich_headed_raw_view(&mut raw, headless, false, None);
         let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
         merge_object(&mut res, formatted);
     }
@@ -3842,6 +4117,85 @@ mod tests {
         assert!(should_taint_auto_trail(true, false, Some("user_intervened"), None, false, &[click.clone()], 0, false));
         assert!(should_taint_auto_trail(true, false, None, Some(false), false, &[click.clone()], 1, false));
         assert!(should_taint_auto_trail(true, false, None, None, true, &[click], 1, false));
+    }
+
+    #[test]
+    fn scene_bus_calibrates_viewport_rect_and_surfaces_native_overlays_and_handoffs() {
+        // 1. Mixed-DPI secondary monitor calibration: Win32 `Chrome_RenderWidgetHostHWND` overrides
+        //    primary-DPI-virtualized JS `screenX` & bookmarks-bar `screenY` skew with exact physical coords.
+        let ext_skewed = Some([-1536.0, 92.0, 1920.0, 960.0, 1.5]);
+        let calibrated = calibrate_viewport_screen_rect(
+            ext_skewed,
+            [1280.0, 640.0, 1.5],
+            Some([-1920, 129, 1920, 960, 144]),
+        )
+        .expect("calibrated viewportScreenRect");
+        assert_eq!(calibrated, [-1920.0, 129.0, 1920.0, 960.0, 1.5]);
+
+        // Docked-DevTools outer client mismatch keeps extension's viewport rect intact;
+        // missing `ext_vsr` synthesizes bounded rect from Win32 widget bounds.
+        let docked_ext = Some([100.0, 140.0, 900.0, 800.0, 1.0]);
+        assert_eq!(
+            calibrate_viewport_screen_rect(docked_ext, [900.0, 800.0, 1.0], Some([100, 140, 1600, 800, 96])),
+            docked_ext
+        );
+        assert_eq!(
+            calibrate_viewport_screen_rect(None, [900.0, 800.0, 1.25], Some([200, 180, 1800, 1000, 120])),
+            Some([200.0, 180.0, 1125.0, 1000.0, 1.25])
+        );
+
+        // 2. Fast progressing DOM actions incur 0ms native overlay scan; stalled/frozen/dialog/HWND-shift triggers scan.
+        let chrome_fg = json!({ "hwnd": 1001, "pid": 4000, "class": "Chrome_WidgetWin_1", "exe": "chrome" });
+        let bubble_fg = json!({ "hwnd": 1099, "pid": 4000, "class": "Chrome_WidgetWin_1", "exe": "chrome" });
+        assert_eq!(extract_browser_pid(Some(&chrome_fg)), Some(4000));
+        assert!(!should_scan_native_overlays(false, true, true, false, Some(&chrome_fg), Some(&chrome_fg)));
+        assert!(should_scan_native_overlays(true, true, true, false, Some(&chrome_fg), Some(&chrome_fg)));
+        assert!(should_scan_native_overlays(false, true, false, false, Some(&chrome_fg), Some(&chrome_fg)));
+        assert!(should_scan_native_overlays(false, true, true, false, Some(&chrome_fg), Some(&bubble_fg)));
+
+        // 3. Same-PID `Chrome_WidgetWin_1` permission/WebAuthn bubble promotes to `handoff` with actionable controls
+        //    when stalled/frozen, and existing `#32770` handoffs are enriched with `screenRect` + `controls`.
+        let perm_overlays = vec![json!({
+            "windowId": 1099,
+            "pid": 4000,
+            "class": "Chrome_WidgetWin_1",
+            "title": "example.com 想要使用您的麦克风",
+            "kind": "browser_bubble",
+            "screenRect": [320, 140, 360, 180],
+            "controls": [
+                { "name": "允许", "role": "按钮", "automationId": "", "screen": [420, 285] },
+                { "name": "拒绝", "role": "按钮", "automationId": "", "screen": [510, 285] }
+            ]
+        })];
+        let mut promoted = None;
+        enrich_or_promote_overlay_handoff(&mut promoted, &perm_overlays, true, Some(&chrome_fg));
+        let h_perm = promoted.expect("permission bubble must promote to jianlai handoff when stalled");
+        assert_eq!(h_perm["target"], "jianlai");
+        assert_eq!(h_perm["kind"], "browser_bubble");
+        assert_eq!(h_perm["windowId"], 1099);
+        assert_eq!(h_perm["controls"][0]["name"], "允许");
+        assert_eq!(h_perm["controls"][0]["screen"], json!([420, 285]));
+        assert_eq!(h_perm["suggestedCall"]["arguments"]["windowId"], 1099);
+
+        let save_fg = json!({
+            "hwnd": 2001, "pid": 4000, "class": "#32770",
+            "app": "Google Chrome", "exe": "chrome", "title": "另存为"
+        });
+        let save_overlays = vec![json!({
+            "windowId": 2001,
+            "pid": 4000,
+            "class": "#32770",
+            "title": "另存为",
+            "kind": "file_or_print_dialog",
+            "screenRect": [400, 200, 720, 500],
+            "controls": [{ "name": "保存(S)", "role": "按钮", "automationId": "1", "screen": [980, 660] }]
+        })];
+        let mut existing_h = detect_chrome_handoff(Some(&chrome_fg), Some(&save_fg), 7777);
+        enrich_or_promote_overlay_handoff(&mut existing_h, &save_overlays, true, Some(&save_fg));
+        let h_save = existing_h.expect("enriched #32770 handoff");
+        assert_eq!(h_save["kind"], "file_or_print_dialog");
+        assert_eq!(h_save["screenRect"], json!([400, 200, 720, 500]));
+        assert_eq!(h_save["controls"][0]["name"], "保存(S)");
     }
 
     #[test]

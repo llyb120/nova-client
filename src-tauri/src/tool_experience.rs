@@ -1096,10 +1096,15 @@ pub(crate) fn analyze_session_outcomes(
                 }
             }
         } else if crate::jianlai_tools::is_tool(tool_name) {
-            if let Some(app) = details
-                .and_then(|d| d.pointer("/foreground/1").or_else(|| d.get("app")))
-                .and_then(Value::as_str)
-            {
+            let app_candidate = details.and_then(|d| {
+                d.pointer("/foreground/1")
+                    .and_then(Value::as_str)
+                    .or_else(|| d.pointer("/foreground/app").and_then(Value::as_str))
+                    .or_else(|| d.pointer("/activeWindow/app").and_then(Value::as_str))
+                    .or_else(|| d.get("app").and_then(Value::as_str))
+                    .or_else(|| d.get("activeWindow").and_then(Value::as_str))
+            });
+            if let Some(app) = app_candidate.filter(|s| !s.trim().is_empty()) {
                 if let Ok(sc) = scope("jianlai", app) {
                     touched_scopes.insert(("jianlai".into(), sc));
                 }

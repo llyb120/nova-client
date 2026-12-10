@@ -1,7 +1,7 @@
 [
   {
     "name": "jianlai_windows",
-    "description": "列出桌面窗口或切换激活指定窗口：action=list（默认）列出窗口，query 按应用名/标题过滤，observe=true 同次附目标所在屏幕截图与带 [编号] 控件清单（不激活窗口，未指定目标看所有显示器）；action=activate 按 windowId 把指定窗口切到前台并立即返回新截图与控件清单。",
+    "description": "列出桌面窗口或激活指定窗口：action=list（默认）列窗口，query 按应用名/标题过滤（未命中时自动返回完整列表，observe=true 同步返回桌面图）；action=activate 按 windowId 切前台并返回新截图与控件清单。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -26,7 +26,7 @@
         },
         "background": {
           "type": "boolean",
-          "description": "仅 action=list：独立后台模式（仅 macOS/Linux 支持，Windows 不支持）；绝不回退到真实前台"
+          "description": "仅 action=list：独立后台无感模式（Windows 经无边框 WGC+UIA 语义引擎支持指定 windowId；macOS 经 CGEventPostToPid；Linux 经私有 Xvfb）；零光标、零切窗、零剪贴板，绝不回退到真实前台"
         },
         "maxEdge": {
           "anyOf": [
@@ -46,7 +46,7 @@
   },
   {
     "name": "jianlai_view",
-    "description": "统一桌面观察（截图 + 快速 Windows 控件树 + 离线 [1][2] 编号标注）：默认 screenshot=true 截桌面/指定屏/窗口所在屏并自动附带可见控件清单 elements（[1] Button \"保存\" @(x,y)）、打开的菜单/弹层 overlay（含安全空白点 outsidePoint）与可滚动提示 scrollHint；screenshot=false 时只读 Windows UIA 控件树（极速、不产图，支持 depth/filter/x/y/windowId）。支持 zoom 按控件 id 或区域局部特写。jianlai_act 与 jianlai_windows(activate/observe) 已自动附图，勿紧接着重复调用。",
+    "description": "桌面观察（截图 + 快速 UIA 控件树 + [1][2] 编号）：默认 screenshot=true 附图与 elements、overlay 及 scrollHint；screenshot=false 只读 UIA 树（免产图）。支持 zoom 按 id 或区域特写。act/activate 已自动附图，勿紧接着重复调用。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -73,7 +73,7 @@
             "y": { "type": "integer", "minimum": 0 },
             "width": { "type": "integer", "minimum": 1 },
             "height": { "type": "integer", "minimum": 1 },
-            "space": { "type": "string", "enum": ["image", "source"], "description": "区域坐标系：image（默认，最新截图像素，需 snapshotId+imageId）或 source（原图物理像素，需 windowId 或 monitorId）" }
+            "space": { "type": "string", "enum": ["image", "source"], "description": "区域坐标系：image（默认，最新截图像素，单屏可省略 snapshotId/imageId）或 source（原图物理像素，单屏可省略 monitorId）" }
           },
           "additionalProperties": false,
           "description": "局部放大特写：传 id 按控件放大，或传 x/y/width/height 按矩形裁剪"
@@ -136,7 +136,7 @@
         },
         "background": {
           "type": "boolean",
-          "description": "独立后台模式（仅 macOS/Linux；screenshot=false 不支持）"
+          "description": "独立后台无感模式（Windows/macOS 须指定 windowId；Linux 为 Xvfb 座席；零光标、零切窗、零剪贴板）"
         },
         "maxEdge": {
           "anyOf": [
@@ -156,7 +156,7 @@
   },
   {
     "name": "jianlai_act",
-    "description": "按顺序执行 1–16 个桌面动作并自动返回最新反馈（默认截图与 [1][2] 控件清单；高置信标准 UIA 控件可设 feedback=\"elements\" 免传图省 Token）。优先使用最新截图上的控件编号 id（click/double_click/toggle/select/move/type/scroll 均支持 id；Windows 下标准控件默认 mode=\"auto\" 优先 UIA 语义直调并回读校验，未生效无缝回退物理键鼠）。自绘控件或精准落点可直接传截图像素 x/y。type 支持传 id 或 x/y 自动聚焦、clear=true 全选清空、submit=true 回车提交（仅用于已确认目标，勿用于异步联想搜索框）。无确认按钮弹层用 action=dismiss。长异步等待用 action=wait_until（最长 60s，可等待 window_title/control_appear/control_disappear/screen_change）。scroll 省略 id/x/y 时自动定位主可滚区域（delta 正数向下/向右）。snapshotId 可省略；coordinateSpace=screen 时免截图按屏幕物理像素执行指针动作。",
+    "description": "顺序执行 1–16 个桌面动作并自动收敛返回反馈（默认截图 + elements；支持 feedback=auto/elements/none）。支持控件编号 id、实时 target={name,role?}（批内新弹菜单/对话框）或截图像素 x/y。mode=auto 下前台 click/type 走拟人物理输入，toggle/select/scroll 优先 UIA 语义并在未生效时无缝回退物理输入。同屏确定的 2–5 步尽量合并，勿在普通 click/type/scroll 后补无意义 wait（长加载用 wait_until）；新变为可用的按钮会出现在 enabledActions 中。type 支持自动聚焦/clear/submit（勿对异步联想框设 submit）；无确认按钮浮层用 dismiss；scroll 省略坐标时优先在当前光标所在区域就地滚动，否则滚主区域（delta 正数向下/向右）。snapshotId 可省略；coordinateSpace=screen 按屏幕物理像素免截图输入。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -181,7 +181,28 @@
               "toId": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "仅 drag：拖拽终点控件编号（与 toX/toY 二选一）"
+                "description": "仅 drag：拖拽终点控件编号（与 to / toX+toY 三选一）"
+              },
+              "to": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "integer", "minimum": 1, "description": "拖拽终点控件编号" },
+                  "x": { "type": "integer", "description": "拖拽终点横坐标" },
+                  "y": { "type": "integer", "description": "拖拽终点纵坐标" }
+                },
+                "additionalProperties": false,
+                "description": "仅 drag：结构化拖拽终点（传 {id} 或 {x,y}，等价于 toId 或 toX/toY）"
+              },
+              "target": {
+                "type": "object",
+                "properties": {
+                  "name": { "type": "string", "minLength": 1, "maxLength": 120, "description": "目标控件显示名称/文本（支持包含匹配，exact=true 时精确匹配）" },
+                  "role": { "type": "string", "minLength": 1, "maxLength": 40, "description": "可选：控件角色（如 button/edit/checkbox/menuitem/tab/listitem）" },
+                  "automationId": { "type": "string", "minLength": 1, "maxLength": 120, "description": "可选：Windows UIA AutomationId" },
+                  "exact": { "type": "boolean", "description": "是否精确匹配 name，默认 false" }
+                },
+                "additionalProperties": false,
+                "description": "实时语义定位（支持批内前序动作刚打开的菜单/对话框控件；用于 click/double_click/toggle/select/move/drag起点/type/scroll，与 id 和 x/y 互斥）"
               },
               "x": {
                 "type": "integer",
@@ -211,7 +232,7 @@
               },
               "clear": {
                 "type": "boolean",
-                "description": "仅 type：输入前是否 Ctrl+A + Backspace 清空，默认 false（桌面聊天框/终端/编辑器不默认清空，仅明确覆盖整框时设为 true）"
+                "description": "仅 type：输入前是否全选覆盖清空（空文本时发 Backspace），默认 false"
               },
               "submit": {
                 "type": "boolean",
@@ -246,7 +267,7 @@
               "mode": {
                 "type": "string",
                 "enum": ["auto", "semantic", "physical"],
-                "description": "仅 click/type/toggle/select/scroll：执行模式。auto（默认，Windows 标准 UIA 控件优先语义直调+回读校验，未生效无缝回退物理键鼠）、semantic（仅语义直调不回退）、physical（强制物理鼠标键盘）"
+                "description": "仅 click/type/toggle/select/scroll：auto（默认，前台 click/type 走拟人物理输入，toggle/select/scroll 优先 UIA 语义并可无缝回退物理）、semantic（强制仅 UIA 语义不回退）、physical（强制物理键鼠）"
               },
               "condition": {
                 "type": "string",
@@ -273,7 +294,7 @@
         "coordinateSpace": {
           "type": "string",
           "enum": ["image", "screen"],
-          "description": "坐标空间：image（默认，截图像素与 id）或 screen（屏幕物理像素，免截图，仅指针动作且不可配 background）"
+          "description": "坐标空间：image（默认，截图像素与 id）或 screen（屏幕物理像素，免截图，支持指针动作、跨窗口 drag 及显式带 x/y 的 type/dismiss，不可配 background）"
         },
         "snapshotId": {
           "type": "string",
@@ -291,8 +312,8 @@
         },
         "feedback": {
           "type": "string",
-          "enum": ["screenshot", "desktop", "elements", "none"],
-          "description": "动作后反馈：screenshot（默认，同屏截图与控件清单）、desktop（所有屏）、elements（Text-First 免传图仅返结构化控件与 elementsDiff）、none（不附图）"
+          "enum": ["screenshot", "desktop", "elements", "none", "auto"],
+          "description": "动作后反馈：screenshot（默认，同屏截图与控件清单）、desktop（所有屏）、elements（Text-First 免传图直返结构化控件、elementsDiff 与新 snapshotId）、auto（全语义直调且已校验成功时自动走 elements 极速反馈，否则自动截屏）、none（不附图）"
         },
         "notes": {
           "type": "string",
@@ -301,7 +322,7 @@
         },
         "background": {
           "type": "boolean",
-          "description": "后台模式开关，须与快照模式一致"
+          "description": "后台无感模式开关（须与快照模式一致；Windows 下严格零光标、零切窗、零剪贴板，遇纯自绘画布控件返回 status=requires_foreground）"
         },
         "maxEdge": {
           "anyOf": [

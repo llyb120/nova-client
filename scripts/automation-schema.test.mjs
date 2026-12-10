@@ -136,7 +136,16 @@ test('Jianlai keeps pre-confirmed step rules and screenshot invariants', async()
 test('Jianlai keeps the latest two full images of each screen independent', async()=>{
   const [jianlai, source, nova, provider, context, taskbar] = await Promise.all([
     tool('jianlai'),
-    readFile(new URL('../src-tauri/src/jianlai.rs',import.meta.url),'utf8'),
+    Promise.all([
+      'jianlai.rs',
+      'jianlai/capture.rs',
+      'jianlai/input.rs',
+      'jianlai/perception.rs',
+      'jianlai/platform.rs',
+      'jianlai/settle.rs',
+      'jianlai/snapshot.rs',
+      'jianlai/tests.rs',
+    ].map(file => readFile(new URL(`../src-tauri/src/${file}`,import.meta.url),'utf8'))).then(parts => parts.join('\n')),
     readFile(new URL('../src-tauri/src/jianlai/nova_regions.rs',import.meta.url),'utf8'),
     readFile(new URL('../src-tauri/src/lyra/provider.rs',import.meta.url),'utf8'),
     readFile(new URL('../src-tauri/src/lyra/context.rs',import.meta.url),'utf8'),
@@ -183,4 +192,30 @@ test('R3 orchestration wires two-tier surface lock, guarded _when chaining, cros
   assert.match(mcp, /should_require_headed_browser/);
   assert.match(mcp, /allow_paths/);
   assert.match(mcp, /wait_tcp_peer_disconnect/);
+});
+
+test('jianlai-apps.json schema and WeChat 4.x chat rules stay valid and actionable', async () => {
+  const apps = JSON.parse(await readFile(new URL('./jianlai-apps.json', import.meta.url), 'utf8'));
+  assert(Array.isArray(apps) && apps.length >= 6);
+  for (const entry of apps) {
+    assert.equal(typeof entry.app, 'string');
+    assert(entry.app.trim().length > 0);
+    assert(Array.isArray(entry.match) && entry.match.length > 0);
+    assert(entry.match.every((m) => typeof m === 'string' && m.trim().length > 0));
+    assert(Array.isArray(entry.rules) && entry.rules.length > 0);
+    assert(entry.rules.every((r) => typeof r === 'string' && r.trim().length > 0 && r.length <= 240));
+  }
+  const chat = apps.find((e) => e.app.includes('聊天类'));
+  assert.ok(chat, 'chat app rules entry must exist');
+  for (const key of ['wechat', 'weixin', 'wxwork', '微信', '企业微信']) {
+    assert(chat.match.includes(key), `chat match must include ${key}`);
+  }
+  assert(
+    chat.rules.some((r) => r.includes('Escape') && r.includes('Ctrl+Alt+W')),
+    'chat rules must warn against Escape hiding WeChat to system tray and document Ctrl+Alt+W',
+  );
+  assert(
+    chat.rules.some((r) => r.includes('delta.changed=false') && r.includes('jianlai_view(zoom=...)')),
+    'chat rules must guide pure-icon toolbar calibration when delta.changed=false',
+  );
 });

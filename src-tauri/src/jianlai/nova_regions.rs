@@ -117,7 +117,22 @@ pub(super) fn visible() -> Vec<Rect> {
                         // The native clock is nested here; never mask the whole notification area.
                         ignored.extend(children(child, rect, &covers, nova_pids, shell_pid, remaining)?);
                     }
-                    covers.push(rect);
+                    // Windows 11's full-taskbar XAML / ReBar layout containers sit as siblings inside
+                    // `Shell_TrayWnd` while DWM composites `WS_EX_LAYERED` `Nova.TaskbarStatus` above them;
+                    // never let Explorer's internal layout hosts wipe out `Nova.TaskbarStatus` or `TrayClockWClass`!
+                    let is_shell_layout_host = pid == shell_pid
+                        && matches!(
+                            class.as_str(),
+                            "Windows.UI.Composition.DesktopWindowContentBridge"
+                                | "Windows.UI.Input.InputSite.WindowClass"
+                                | "ReBarWindow32"
+                                | "MSTaskSwWClass"
+                                | "MSTaskListWClass"
+                                | "WorkerW"
+                        );
+                    if !is_shell_layout_host {
+                        covers.push(rect);
+                    }
                 }
             }
             child = next;
@@ -146,10 +161,11 @@ pub(super) fn visible() -> Vec<Rect> {
             let mut above = Vec::new();
             let mut ignored = Vec::new();
             let mut hwnd = GetTopWindow(std::ptr::null_mut());
-            // ponytail: inspect at most 256 Z-order entries; lower, unvisited windows stay unmasked.
-            // Already collected regions are safe: lower windows cannot occlude them. Cache per-process windows if needed.
-            for _ in 0..256 {
-                if hwnd.is_null() { return Some(ignored); }
+            // ponytail: inspect at most 256 visible Z-order entries (4096 raw HWNDs so hidden IME/utility
+            // windows spawned by multi-process browsers never exhaust the budget before `Shell_TrayWnd`).
+            let mut visible_seen = 0usize;
+            for _ in 0..4096 {
+                if hwnd.is_null() || visible_seen >= 256 { return Some(ignored); }
                 let next = GetWindow(hwnd, GW_HWNDNEXT);
                 if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                     let mut cloaked = 0u32;
@@ -160,6 +176,7 @@ pub(super) fn visible() -> Vec<Rect> {
                         continue;
                     }
                     if cloaked == 0 {
+                        visible_seen += 1;
                         let mut bounds = RECT::default();
                         // Invisible resize borders must not hide the visible taskbar below maximized apps.
                         if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut bounds as *mut _ as _, std::mem::size_of::<RECT>() as u32) < 0

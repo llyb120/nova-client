@@ -15,7 +15,7 @@
 ### 桌面侧（5 个 `jianlai_*`）
 - `jianlai_windows`：`list`（支持 `query` / `observe=true`）/ `activate`（按 `windowId` 前台切窗并轮询确认，8ms 人类物理退让）。
 - `jianlai_view`：整屏/显示器/窗口/持久 WGC 紧裁剪（`crop=true` 自动裁去 DWM 透明阴影边）/ 局部 `zoom` 截图 + 事件驱动 UIA 控件树（`FocusVersionHandler` 0ms 复用）+ 客户区按需 WinRT OCR 补盲 + `[1][2]` 编号；`screenshot=false` 只读 UIA 控件树。
-- `jianlai_act`：1–16 步桌面动作，支持 **Windows UIA 语义直调**（`mode="auto"|"semantic"|"physical"`、`toggle`/`select`/控件 `Invoke`/`Value::SetValue`/`Scroll` + 回读校验 + 物理回退）、**`wait_until`**（`control_appear`/`control_disappear`/`window_title`/`screen_change`，最长 60s 可取消）、**Text-First `feedback="elements"` + `elementsDiff`**、中文 IME 自动切英文护航、混合 DPI 末段校准与 8ms 人类物理退让。
+- `jianlai_act`：1–16 步桌面动作，支持 **`mode="auto"|"semantic"|"physical"`**（前台 `auto` 下 `click`/`type` 走平滑物理输入，`toggle`/`select`/`scroll` 优先 UIA 语义模式并在前置未命中时回退物理键鼠；`semantic`/`background=true` 走完整 UIA 语义直调）、直达点击（无隐式 Mode A 绕路预收起；显式 `dismiss` 执行惰性实时 UIA 命中空白点 + `Escape` 回退）与 **`delta.enabledActions`** 提示、**`wait_until`**（`control_appear`/`control_disappear`/`window_title`/`screen_change`，最长 60s 可取消）、**Text-First `feedback="elements"|"auto"` + `elementsDiff`**、中文 IME 自动切英文护航、混合 DPI 末段校准与 8ms 人类物理退让。
 - `jianlai_recall` / `jianlai_experience`：历史图回看、桌面经验库读写与跨应用 `Recipe` `action="replay"` 0-LLM-Turn 确定性回放。
 
 ## 浏览器精准交互与稳定性（`page_runtime.js` v9 + `worker.js` v0.2.20 + `cdp_direct.rs` + `ext_ws.rs`）
@@ -36,7 +36,7 @@
 ## 桌面精准交互（`jianlai`）
 
 - **画面与控件**：DXGI 硬件脏矩形（`GetFrameDirtyRects`）+ `DuplicateOutput1` HDR 直出 + 持久 WGC 会话池（裁剪 DWM 透明阴影边 + WARP 回退 + `wgc_window` 闭环校验）+ 事件驱动 UIA 缓存（`FocusVersionHandler`）+ Electron `WM_GETOBJECT` 懒唤醒 + 按需客户区 WinRT OCR（`<=180ms` 超时取消）+ 非泛型 `resize_rgba_fast` / `visual_guard` 编码（根治 `jjj.zip` 40× 退化）。
-- **语义直调与输入安全**：Windows UIA 语义直调（`Invoke`/`Value::SetValue`/`Toggle`/`SelectionItem`/`Scroll` + 250ms 超时 + 回读校验 + 物理回退）+ 8ms 人类物理退让 + `Esc` 急停 + 中文 IME 英文态 RAII 护航 + 混合 DPI 末段校准 + UAC/UIPI/PPL 预检 + 零抓屏 `WindowFromPoint` 遮挡校验 + 防早退收敛采样（`130ms` 末步延迟 + `[120,140,160]ms` 间隔）+ macOS `Key::Other(cg_keycode)` 物理键码与 UTF-8 `pbcopy`/`pbpaste`。
+- **混合输入、弹层与安全**：前台 `mode="auto"` 下 `click`/`type` 执行平滑物理输入（`timeBeginPeriod(1)` 定时 + 侧向弧度封顶 `<=20px` 的 Bezier 轨迹；`PASTE_ACK=1200ms`，`KEYEVENTF_UNICODE` 回退限定于终端/密码控件且代理对安全），`toggle`/`select`/`scroll` 优先 UIA 语义直调并在明确前置未命中时回退物理输入（`Toggle::Ok` 保留防二次翻转，非幂等超时不盲退）；点击直达目标不做隐式 Mode A 预收起绕路，显式 `dismiss` 走惰性实时 UIA 命中空白点 + `Escape` 回退，并返回 `delta.enabledActions`；配合 8ms 人类物理退让（忽略 `<=20px` 微碰）+ `Esc` 急停 + 中文 IME 英文态 RAII 护航 + 混合 DPI 末段校准 + UAC/UIPI/PPL 预检 + 零抓屏 `WindowFromPoint` 遮挡校验 + 快速收敛采样（`65ms` 步间延迟 + `[60,80,100]ms` 间隔、滚屏 `[55,75,90,110]ms` / `max_samples=4` / 上限 `450ms`、加载探测 `500ms` 后按 `700ms` 冷却 + 忽略 `<=4` 格微动）+ macOS `Key::Other(cg_keycode)` 物理键码与 UTF-8 `pbcopy`/`pbpaste`。
 - **Canvas 表格（腾讯文档 / 飞书 / WPS / Google 表格）**：继续优先使用键盘导航与 `Ctrl+C` 剪贴板 TSV 通道读取，不靠截图硬点单元格。
 
 ## 跨层编排、KV Cache、高危确认、配方回放与遥测

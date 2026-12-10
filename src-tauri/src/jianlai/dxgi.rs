@@ -124,11 +124,21 @@ pub(super) fn bgra_row_to_rgba(src: &[u8], dst: &mut [u8]) {
 
 /// Estimates how many 32×32 tiles are covered by hardware dirty rects outside `exclude`.
 /// Lets post-action settle short-circuit CPU tile scans when hardware reports tiny or localized updates.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn dirty_rects_tile_estimate(
     dirty_rects: &[(i32, i32, i32, i32)],
     width: u32,
     height: u32,
     exclude: Option<crate::visual_guard::PixelRect>,
+) -> usize {
+    dirty_rects_tile_estimate_excluding(dirty_rects, width, height, exclude.as_slice())
+}
+
+pub(super) fn dirty_rects_tile_estimate_excluding(
+    dirty_rects: &[(i32, i32, i32, i32)],
+    width: u32,
+    height: u32,
+    excludes: &[crate::visual_guard::PixelRect],
 ) -> usize {
     if width == 0 || height == 0 || dirty_rects.is_empty() {
         return 0;
@@ -145,18 +155,19 @@ pub(super) fn dirty_rects_tile_estimate(
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
-        // Skip dirty rect entirely contained inside excluded Nova taskbar/clock overlay.
-        if let Some(ex) = exclude {
-            if x0 >= ex.left && x1 <= ex.right && y0 >= ex.top && y1 <= ex.bottom {
-                continue;
-            }
+        // Skip dirty rect entirely contained inside any excluded Nova self-UI / taskbar / clock rect.
+        if excludes
+            .iter()
+            .any(|ex| x0 >= ex.left && x1 <= ex.right && y0 >= ex.top && y1 <= ex.bottom)
+        {
+            continue;
         }
         let tc0 = (x0 / 32) as usize;
-        let tc1 = ((x1 - 1) / 32) as usize;
+        let tc1 = (x1.saturating_sub(1) / 32) as usize;
         let tr0 = (y0 / 32) as usize;
-        let tr1 = ((y1 - 1) / 32) as usize;
-        for tr in tr0..=tr1.min(rows - 1) {
-            for tc in tc0..=tc1.min(cols - 1) {
+        let tr1 = (y1.saturating_sub(1) / 32) as usize;
+        for tr in tr0..=tr1.min(rows.saturating_sub(1)) {
+            for tc in tc0..=tc1.min(cols.saturating_sub(1)) {
                 let idx = tr * cols + tc;
                 if !touched[idx] {
                     touched[idx] = true;
@@ -339,7 +350,8 @@ unsafe fn open_session(
             let r = output.GetDesc()?;
             let c = r.DesktopCoordinates;
             if (c.left, c.top) != (x, y)
-                || (c.right - c.left, c.bottom - c.top) != (width as i32, height as i32)
+                || (c.right as i64 - c.left as i64, c.bottom as i64 - c.top as i64)
+                    != (width as i64, height as i64)
             {
                 continue;
             }

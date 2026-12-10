@@ -45,6 +45,12 @@ test('five compact desktop tools cover windows, view, act, recall, and experienc
   assert.equal(valid('jianlai_windows', { action: 'activate', windowId: 42 }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'wait', ms: 10000 }], feedback: 'none' }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'click', id: 1, mode: 'auto' }], feedback: 'elements' }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'click', id: 1, mode: 'auto' }], feedback: 'auto' }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'click', target: { name: '保存', role: 'button', exact: true } }], feedback: 'auto' }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'drag', id: 1, to: { id: 2 } }] }), true);
+  assert.equal(valid('jianlai_act', { actions: [{ action: 'drag', x: 10, y: 20, to: { x: 400, y: 300 } }] }), true);
+  assert.equal(valid('jianlai_view', { screenshot: false, windowId: 42, background: true }), true);
+  assert.equal(valid('jianlai_act', { coordinateSpace: 'screen', actions: [{ action: 'type', x: -300, y: 120, text: 'hello' }, { action: 'dismiss', x: 100, y: 100 }] }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'toggle', id: 2, mode: 'semantic' }, { action: 'select', id: 3, mode: 'physical' }] }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'wait_until', condition: 'control_appear', text: '发送', timeoutMs: 30000, pollMs: 250 }] }), true);
   assert.equal(valid('jianlai_act', { actions: [{ action: 'wait_until', condition: 'screen_change', timeoutMs: 60000 }] }), true);
@@ -73,6 +79,9 @@ test('jianlai_view unifies full screenshot, zoom, and screenshot=false UIA contr
     { target: 'window', windowId: 42, query: '保存', crop: true },
     { target: 'monitor', monitorId: 0, controls: false },
     { target: 'zoom', zoom: { id: 5 } },
+    { target: 'zoom', zoom: { x: 370, y: 445, width: 430, height: 90 } },
+    { snapshotId: 's', target: 'zoom', zoom: { x: 370, y: 445, width: 430, height: 90, space: 'image' } },
+    { snapshotId: 's', target: 'zoom', zoom: { x: 570, y: 1150, width: 460, height: 40, space: 'source' } },
     { snapshotId: 's', imageId: 'i', zoom: { x: 0, y: 1, width: 20, height: 30, space: 'image' } },
     { windowId: 42, zoom: { x: 0, y: 1, width: 20, height: 30, space: 'source' } },
     { screenshot: false, windowId: 42, depth: 12, maxItems: 100, filter: '确定' },

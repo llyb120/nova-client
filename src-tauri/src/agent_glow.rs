@@ -39,11 +39,39 @@ const FATAL: &str = "不再重试：";
 static ESC_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 /// 用户最近一次真实物理键鼠输入时刻（毫秒，0 为未记录）；注入输入（INJECTED / LOWER_IL_INJECTED）绝不计入。
 static LAST_PHYSICAL_USER_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// Active desktop control lease window: physical user input interrupts immediately while Jianlai
+/// holds a recent control lease (`<= 5s` since last bot mutating action), whereas cold/idle entry
+/// (first mutating call of a turn, or `> 5s` idle) re-anchors cleanly instead of false-aborting
+/// on stale pre-turn user mouse/key input (e.g. clicking Send or lifting hand off mouse).
+pub(crate) const ACTIVE_CONTROL_LEASE_MS: u64 = 5_000;
+static LAST_BOT_CONTROL_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static HAS_PHYS_POS: AtomicBool = AtomicBool::new(false);
 static LAST_PHYS_POS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn is_within_window(last_ms: i64, now_ms: i64, window_ms: u64) -> bool {
     last_ms > 0 && now_ms >= last_ms && (now_ms - last_ms) as u64 <= window_ms
+}
+
+/// Pure policy deciding whether mutating desktop action entry should immediately yield
+/// `user_intervened`:
+/// - Physical `Esc` emergency stop always aborts within `window_ms`;
+/// - Physical mouse/key input aborts ONLY when Jianlai already holds an active control lease
+///   (`last_bot_control_ms` within `lease_ms`), never on cold/idle first-action-of-turn entry!
+pub(crate) fn should_abort_on_mutating_entry(
+    now_ms: i64,
+    last_bot_control_ms: i64,
+    last_physical_user_ms: i64,
+    esc_at_ms: i64,
+    lease_ms: u64,
+    window_ms: u64,
+) -> bool {
+    if is_within_window(esc_at_ms, now_ms, window_ms) {
+        return true;
+    }
+    if !is_within_window(last_bot_control_ms, now_ms, lease_ms) {
+        return false;
+    }
+    is_within_window(last_physical_user_ms, now_ms, window_ms)
 }
 
 /// 自 ms 起用户是否按 Esc 叫停过。
@@ -60,9 +88,66 @@ pub(crate) fn user_intervened_recently(window_ms: u64) -> bool {
         || is_within_window(ESC_AT.load(Ordering::Acquire), now, window_ms)
 }
 
+/// Entry gate for mutating desktop calls (`activate`, `act`, screen-space `act`):
+/// - If Jianlai already holds a recent active control lease (`<= 5s`), yields immediately (`true`)
+///   when physical user input was detected within `window_ms`;
+/// - If cold/idle (first mutating call of a session/turn, or `> 5s` since last bot mutating action),
+///   anchors the current physical cursor position, clears stale pre-turn physical input timestamp,
+///   arms the active control lease, and returns `false` so genuine user input *during* execution or
+///   *between back-to-back steps* still interrupts within `1ms`.
+pub(crate) fn begin_mutating_desktop_action(window_ms: u64) -> bool {
+    let now = crate::threads::now_ms();
+    let last_bot = LAST_BOT_CONTROL_MS.load(Ordering::Acquire);
+    let last_phys = LAST_PHYSICAL_USER_MS.load(Ordering::Acquire);
+    let esc_at = ESC_AT.load(Ordering::Acquire);
+    if should_abort_on_mutating_entry(
+        now,
+        last_bot,
+        last_phys,
+        esc_at,
+        ACTIVE_CONTROL_LEASE_MS,
+        window_ms,
+    ) {
+        return true;
+    }
+    if !is_within_window(last_bot, now, ACTIVE_CONTROL_LEASE_MS) {
+        let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            record_bot_cursor_pos(pt.x, pt.y);
+        }
+        LAST_PHYSICAL_USER_MS.store(0, Ordering::Release);
+    }
+    LAST_BOT_CONTROL_MS.store(now, Ordering::Release);
+    false
+}
+
+/// Refreshes the active desktop control lease timestamp after a mutating bot action executes.
+pub(crate) fn mark_bot_control_active() {
+    LAST_BOT_CONTROL_MS.store(crate::threads::now_ms(), Ordering::Release);
+}
+
+/// Releases the active desktop control lease when a turn ends and hands control back to the user.
+pub(crate) fn clear_bot_control_lease() {
+    LAST_BOT_CONTROL_MS.store(0, Ordering::Release);
+}
+
+/// Synchronizes the physical-hook cursor anchor whenever Jianlai repositions the pointer via
+/// `SetCursorPos` / `SendInput`, preventing unflagged `SetCursorPos` / window-reflow `WM_MOUSEMOVE`
+/// echoes or small mixed-DPI / micro-bump jitter from false-triggering `user_intervened`.
+pub(crate) fn record_bot_cursor_pos(x: i32, y: i32) {
+    let packed = ((x as u32 as u64) << 32) | (y as u32 as u64);
+    LAST_PHYS_POS.store(packed, Ordering::Release);
+    HAS_PHYS_POS.store(true, Ordering::Release);
+}
+
 #[cfg(test)]
 pub(crate) fn set_last_physical_user_ms_for_test(ms: i64) {
     LAST_PHYSICAL_USER_MS.store(ms, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn set_last_bot_control_ms_for_test(ms: i64) {
+    LAST_BOT_CONTROL_MS.store(ms, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -70,19 +155,26 @@ pub(crate) fn set_esc_at_for_test(ms: i64) {
     ESC_AT.store(ms, Ordering::Release);
 }
 
-fn is_physical_key_event(wparam: u32, flags: u32) -> bool {
+/// Minimum Euclidean `WM_MOUSEMOVE` displacement (pixels) before treating an uninjected move as
+/// intentional human takeover; clicks, wheel ticks, drags, keys, and `Esc` still yield immediately.
+const MOUSE_MOVE_INTERVENTION_PX: i64 = 20;
+const MOUSE_MOVE_INTERVENTION_SQ: i64 = MOUSE_MOVE_INTERVENTION_PX * MOUSE_MOVE_INTERVENTION_PX;
+
+pub(crate) fn is_physical_key_event(wparam: u32, flags: u32) -> bool {
     matches!(wparam, WM_KEYDOWN | WM_SYSKEYDOWN)
         && (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) == 0
 }
 
-fn is_physical_mouse_event(
+pub(crate) fn is_physical_mouse_event(
     wparam: u32,
     flags: u32,
     pt: (i32, i32),
     prev: Option<(i32, i32)>,
 ) -> (bool, Option<(i32, i32)>) {
     if (flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0 {
-        return (false, prev);
+        // Track bot-injected cursor landings so subsequent window-focus `WM_MOUSEMOVE(0px)` or
+        // small DPI jitter at the bot's new cursor never compares against a stale pre-bot point!
+        return (false, Some(pt));
     }
     match wparam {
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
@@ -90,7 +182,14 @@ fn is_physical_mouse_event(
         WM_MOUSEMOVE => match prev {
             None => (false, Some(pt)),
             Some((px, py)) => {
-                if (pt.0 - px).abs() >= 4 || (pt.1 - py).abs() >= 4 {
+                let dx = pt.0 as i64 - px as i64;
+                let dy = pt.1 as i64 - py as i64;
+                // Require `> 20px` Euclidean displacement (`dx^2 + dy^2 > 400`) from the last anchor:
+                // ignores accidental desk bumps / optical sensor micro-jitter while accumulating
+                // genuine smooth human movement past 20px immediately.
+                if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+                    > MOUSE_MOVE_INTERVENTION_SQ
+                {
                     (true, Some(pt))
                 } else {
                     (false, Some((px, py)))
@@ -369,6 +468,7 @@ fn window(app: &AppHandle, query: &str) -> Result<WebviewWindow, String> {
 
 fn hide(app: &AppHandle) {
     restore_cursor();
+    clear_bot_control_lease();
     // 下次显示一定重新加载页面：同一按钮位置再次开始录制时 query 相同，不重载就不会再播涟漪。
     LOADED.lock().unwrap().clear();
     let Some(window) = app.get_webview_window(LABEL) else { return };
@@ -507,13 +607,21 @@ mod tests {
         assert!(is_physical_key_event(WM_SYSKEYDOWN, 0));
         assert!(!is_physical_key_event(WM_KEYUP, 0));
 
-        assert_eq!(is_physical_mouse_event(WM_LBUTTONDOWN, LLMHF_INJECTED, (100, 100), None), (false, None));
-        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, LLMHF_LOWER_IL_INJECTED, (200, 200), Some((100, 100))), (false, Some((100, 100))));
-        // Initial physical mouse sample seeds anchor without false trigger; tiny <=3px jitter is ignored; >=4px triggers immediately.
+        // Bot-injected events NEVER trigger intervention, AND update the cursor anchor so subsequent
+        // 0px focus-change `WM_MOUSEMOVE` or `<=20px` DPI / micro-bump jitter at `(200, 200)` never false-triggers!
+        assert_eq!(is_physical_mouse_event(WM_LBUTTONDOWN, LLMHF_INJECTED, (100, 100), None), (false, Some((100, 100))));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, LLMHF_LOWER_IL_INJECTED, (200, 200), Some((100, 100))), (false, Some((200, 200))));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (201, 199), Some((200, 200))), (false, Some((200, 200))));
+        // Initial physical mouse sample seeds anchor without false trigger; <=20px Euclidean micro-bump is ignored
+        // (preserving anchor so smooth drags/moves accumulate); >20px triggers immediately.
         assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (100, 100), None), (false, Some((100, 100))));
-        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (102, 103), Some((100, 100))), (false, Some((100, 100))));
-        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (104, 100), Some((100, 100))), (true, Some((104, 100))));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (120, 100), Some((100, 100))), (false, Some((100, 100))));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (114, 114), Some((100, 100))), (false, Some((100, 100))));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (121, 100), Some((100, 100))), (true, Some((121, 100))));
+        assert_eq!(is_physical_mouse_event(WM_MOUSEMOVE, 0, (115, 115), Some((100, 100))), (true, Some((115, 115))));
+        // Clicks, drag-start downs, and wheel ticks still yield immediately at 0px displacement.
         assert_eq!(is_physical_mouse_event(WM_LBUTTONDOWN, 0, (100, 100), Some((100, 100))), (true, Some((100, 100))));
+        assert_eq!(is_physical_mouse_event(WM_RBUTTONDOWN, 0, (100, 100), Some((100, 100))), (true, Some((100, 100))));
         assert_eq!(is_physical_mouse_event(WM_MOUSEWHEEL, 0, (100, 100), Some((100, 100))), (true, Some((100, 100))));
 
         // Window boundary checks.
@@ -522,5 +630,22 @@ mod tests {
         assert!(is_within_window(3500, 5000, 1500));
         assert!(!is_within_window(3499, 5000, 1500));
         assert!(!is_within_window(6000, 5000, 1500));
+    }
+
+    #[test]
+    fn mutating_entry_policy_never_falsely_aborts_cold_turn_but_interrupts_active_lease() {
+        let lease = ACTIVE_CONTROL_LEASE_MS; // 5000ms
+        let win = 1500u64;
+        // 1. First mutating action of a turn (`last_bot == 0`) with fresh pre-turn mouse/key input (400ms ago,
+        //    e.g. user clicked Send or lifted hand off mouse) -> MUST NOT abort!
+        assert!(!should_abort_on_mutating_entry(10_000, 0, 9_600, 0, lease, win));
+        // 2. Idle > 5s since last bot action (`last_bot == 4_000`, `now == 10_000`) -> re-anchors cleanly, MUST NOT abort!
+        assert!(!should_abort_on_mutating_entry(10_000, 4_000, 9_700, 0, lease, win));
+        // 3. Active control lease (`last_bot == 8_500`, `now == 10_000`) with physical user input (`9_600`) -> ABORTS!
+        assert!(should_abort_on_mutating_entry(10_000, 8_500, 9_600, 0, lease, win));
+        // 4. Active control lease (`last_bot == 8_500`) with NO recent physical input (`7_000`, 3s old) -> proceeds cleanly!
+        assert!(!should_abort_on_mutating_entry(10_000, 8_500, 7_000, 0, lease, win));
+        // 5. Physical Esc emergency stop ALWAYS aborts within window!
+        assert!(should_abort_on_mutating_entry(10_000, 0, 0, 9_800, lease, win));
     }
 }

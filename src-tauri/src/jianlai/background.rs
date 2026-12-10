@@ -1,8 +1,11 @@
 //! 后台操作：不碰用户的真实光标、键盘焦点与前台窗口，用户可以同时使用电脑。
 //!
+//! - Windows（R3 M4 `WinBgEngine` 全后台无感）：抓帧走无边框持久 WGC（抗遮挡），动作严格走 UIA 语义直调
+//!   （Invoke / SetValue / Toggle / SelectionItem / Scroll / ExpandCollapse / ScrollIntoView / LegacyIAccessible），
+//!   绝不调 SetForegroundWindow、绝不占 INPUT_LEASE、绝不动物理鼠标或剪贴板；遇纯自绘画布返回 `requires_foreground`。
 //! - macOS：事件用 CGEventPostToPid 直接投给窗口所属进程，不需要前台、不被遮挡；截图取窗口自身像素。
 //! - Linux：在 Nova 私有的 Xvfb「座席」里操作，用户的 X 会话完全不受影响。
-//! - 其它平台没有无副作用的输入通道，直接拒绝；任何平台都绝不回退到真实输入。
+//! - 任何平台都绝不静默回退到真实物理前台输入。
 //!
 //! 后台标志放在线程局部：一次 `run` 在同一个线程里完成，`foreground()` 据此返回 None，
 //! 于是所有「前台未变」校验在后台模式下自然成立，不必逐处传参。
@@ -37,10 +40,10 @@ pub(super) fn enter(on: bool) -> Result<Scope> {
     Ok(Scope(true))
 }
 
-/// 后台截图/操作的范围：macOS 必须是窗口，Linux 座席只有桌面视图。
+/// 后台截图/操作的范围：Windows 与 macOS 必须是指定窗口（`windowId`），Linux 座席只有桌面视图。
 pub(super) fn check_scope(window: bool) -> Result<()> {
-    match (cfg!(target_os = "macos"), window) {
-        (true, false) => Err("macOS 后台操作需要 windowId（用 windows 查，窗口不必在前台）".into()),
+    match (cfg!(any(target_os = "macos", windows)), window) {
+        (true, false) => Err("Windows / macOS 后台无感操作需要指定 windowId（先用 jianlai_windows 查，窗口无需在前台）".into()),
         (false, true) => Err("Linux 后台座席只有桌面视图，不要传 windowId".into()),
         _ => Ok(()),
     }
@@ -48,6 +51,14 @@ pub(super) fn check_scope(window: bool) -> Result<()> {
 
 /// 写进 windows 结果的后台说明，告诉模型这个模式下该怎么用。
 pub(super) fn info() -> Result<Value> {
+    #[cfg(windows)]
+    {
+        Ok(json!({
+            "platform": "windows",
+            "mode": "wgc-uia-semantic",
+            "notice": "Windows 全后台无感模式：经无边框持久 WGC 抗遮挡抓帧 + UIA 语义直调（Invoke/SetValue/Toggle/Select/Scroll/ExpandCollapse/ScrollIntoView/LegacyIAccessible）操作指定 windowId，绝不切前台、绝不动物理鼠标、绝不读写剪贴板、不占物理桌面锁。若目标为无 UIA 语义的纯自绘画布控件，将返回 status=\"requires_foreground\"（requiresForeground=true），绝不静默抢夺用户鼠标。"
+        }))
+    }
     #[cfg(target_os = "linux")]
     {
         let (display, (width, height), _) = linux::seat()?;
@@ -59,13 +70,17 @@ pub(super) fn info() -> Result<Value> {
         Ok(json!({"platform":"macos","mode":"post-to-pid",
             "notice":"事件直接投递给窗口所属进程，不动真实光标与前台。键盘最稳；点击/滚动个别应用可能不响应，或被应用自行激活（结果会带 foregroundChanged）。"}))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Err(unsupported())
     }
 }
 
 fn platform_ready() -> Result<()> {
+    #[cfg(windows)]
+    {
+        super::privilege::check_session_ready()
+    }
     #[cfg(target_os = "linux")]
     {
         linux::seat().map(|_| ())
@@ -77,15 +92,15 @@ fn platform_ready() -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Err(unsupported())
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn unsupported() -> String {
-    "当前系统没有不影响前台的输入通道（只有一个输入队列），后台操作仅支持 macOS 和 Linux；本次未执行，不会改用真实输入".into()
+    "当前系统不支持后台无感操作；本次未执行，不会改用真实输入".into()
 }
 
 // ───────────────────────── Linux：私有 Xvfb 座席 ─────────────────────────
@@ -834,8 +849,9 @@ mod tests {
 
     #[test]
     fn scope_matches_each_platforms_background_surface() {
-        assert!(check_scope(cfg!(target_os = "macos")).is_ok());
-        assert!(check_scope(!cfg!(target_os = "macos")).is_err());
+        let needs_window = cfg!(any(target_os = "macos", windows));
+        assert!(check_scope(needs_window).is_ok());
+        assert!(check_scope(!needs_window).is_err());
     }
 
     #[test]

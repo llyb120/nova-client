@@ -5304,7 +5304,10 @@ pub fn run() {
             meteor::start(app.handle());
 
             #[cfg(windows)]
-            agent_glow::init(app.handle());
+            {
+                agent_glow::init(app.handle());
+                jianlai::warm_up_ocr();
+            }
             jianpu::init(app.handle());
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
