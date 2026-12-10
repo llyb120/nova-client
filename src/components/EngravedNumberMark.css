@@ -348,19 +348,20 @@
 }
 
 :root[data-theme="gujian-light"] .composer-engraved-mark.engraved-number-mark {
-  --signature-from: #8c5c26;
-  --signature-mid: #c99953;
-  --signature-to: #a33e31;
-  --signature-glow: rgba(154, 104, 42, 0.26);
+  --signature-from: #83531e;
+  --signature-mid: #b6813a;
+  --signature-to: #9e382b;
+  --signature-glow: rgba(154, 104, 42, 0.24);
   box-shadow: none;
-  opacity: 0.48;
+  opacity: 0.60;
 }
 
 :root[data-theme="gujian-light"] .composer-engraved-mark .engraved-number-mark-name,
-:root[data-theme="gujian-light"] .composer-engraved-mark .engraved-number-mark-serial {
+:root[data-theme="gujian-light"] .composer-engraved-mark .engraved-number-mark-serial,
+:root[data-theme="gujian-light"] .composer-engraved-mark .signature-writing {
   filter:
-    drop-shadow(0 0 2px var(--signature-glow))
-    drop-shadow(0 1px 0 rgba(255, 252, 244, 0.78));
+    drop-shadow(0 0 5px rgba(245, 239, 227, 0.92))
+    drop-shadow(0 1px 0 rgba(255, 252, 244, 0.88));
 }
 
 :root[data-theme="nanyuan-dark"] .composer-engraved-mark.engraved-number-mark {
@@ -380,49 +381,52 @@
 }
 
 :root[data-theme="nanyuan-light"] .composer-engraved-mark.engraved-number-mark {
-  --signature-from: #8f3e4d;
-  --signature-mid: #c46a79;
-  --signature-to: #3a7c73;
+  --signature-from: #893545;
+  --signature-mid: #b85265;
+  --signature-to: #7c3a4b;
   --signature-glow: rgba(166, 75, 91, 0.24);
   box-shadow: none;
-  opacity: 0.46;
+  opacity: 0.62;
 }
 
 :root[data-theme="nanyuan-light"] .composer-engraved-mark .engraved-number-mark-name,
-:root[data-theme="nanyuan-light"] .composer-engraved-mark .engraved-number-mark-serial {
+:root[data-theme="nanyuan-light"] .composer-engraved-mark .engraved-number-mark-serial,
+:root[data-theme="nanyuan-light"] .composer-engraved-mark .signature-writing {
   filter:
-    drop-shadow(0 0 2px var(--signature-glow))
-    drop-shadow(0 1px 0 rgba(252, 255, 255, 0.80));
+    drop-shadow(0 0 5px rgba(247, 248, 243, 0.92))
+    drop-shadow(0 1px 0 rgba(255, 255, 255, 0.88));
 }
 
 :root[data-theme="zhaolie-dark"] .composer-engraved-mark.engraved-number-mark {
-  --signature-from: #e8b866;
-  --signature-mid: #f7ead8;
-  --signature-to: #df6146;
-  --signature-glow: rgba(223, 97, 70, 0.32);
+  --signature-from: #ecc070;
+  --signature-mid: #fff0dc;
+  --signature-to: #e56a4f;
+  --signature-glow: rgba(223, 97, 70, 0.34);
   box-shadow: none;
-  opacity: 0.42;
+  opacity: 0.54;
 }
 
 :root[data-theme="zhaolie-dark"] .composer-engraved-mark .engraved-number-mark-name,
-:root[data-theme="zhaolie-dark"] .composer-engraved-mark .engraved-number-mark-serial {
+:root[data-theme="zhaolie-dark"] .composer-engraved-mark .engraved-number-mark-serial,
+:root[data-theme="zhaolie-dark"] .composer-engraved-mark .signature-writing {
   filter:
-    drop-shadow(0 0 3px var(--signature-glow))
-    drop-shadow(0 0 7px rgba(232, 184, 102, 0.18));
+    drop-shadow(0 1px 6px rgba(10, 9, 12, 0.90))
+    drop-shadow(0 0 4px rgba(232, 184, 102, 0.30));
 }
 
 :root[data-theme="zhaolie-light"] .composer-engraved-mark.engraved-number-mark {
-  --signature-from: #a66f1f;
-  --signature-mid: #c86446;
-  --signature-to: #be4632;
-  --signature-glow: rgba(190, 70, 50, 0.22);
+  --signature-from: #9a6418;
+  --signature-mid: #c05a3c;
+  --signature-to: #b43e2a;
+  --signature-glow: rgba(190, 70, 50, 0.24);
   box-shadow: none;
-  opacity: 0.46;
+  opacity: 0.58;
 }
 
 :root[data-theme="zhaolie-light"] .composer-engraved-mark .engraved-number-mark-name,
-:root[data-theme="zhaolie-light"] .composer-engraved-mark .engraved-number-mark-serial {
+:root[data-theme="zhaolie-light"] .composer-engraved-mark .engraved-number-mark-serial,
+:root[data-theme="zhaolie-light"] .composer-engraved-mark .signature-writing {
   filter:
-    drop-shadow(0 0 2px var(--signature-glow))
-    drop-shadow(0 1px 0 rgba(255, 253, 248, 0.80));
+    drop-shadow(0 0 5px rgba(243, 243, 238, 0.90))
+    drop-shadow(0 1px 0 rgba(255, 253, 248, 0.88));
 }

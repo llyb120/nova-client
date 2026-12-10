@@ -9823,6 +9823,7 @@ button:focus-visible {
 }
 .gujian-light-backdrop {
   background:
+    radial-gradient(ellipse 420px 160px at calc(100% - 130px) calc(100% - 42px), rgba(245, 239, 227, 0.90) 0%, rgba(245, 239, 227, 0.72) 48%, rgba(245, 239, 227, 0.28) 74%, rgba(245, 239, 227, 0) 100%),
     linear-gradient(rgba(245, 239, 227, 0.14), rgba(245, 239, 227, 0.14)),
     url("./assets/gujian-light-backdrop.webp") right bottom / cover no-repeat;
   mask-image: none;
@@ -9840,6 +9841,7 @@ button:focus-visible {
 }
 .nanyuan-light-backdrop {
   background:
+    radial-gradient(ellipse 430px 168px at calc(100% - 130px) calc(100% - 42px), rgba(247, 248, 243, 0.94) 0%, rgba(247, 248, 243, 0.80) 48%, rgba(247, 248, 243, 0.34) 74%, rgba(247, 248, 243, 0) 100%),
     linear-gradient(rgba(247, 248, 243, 0.14), rgba(247, 248, 243, 0.14)),
     url("./assets/nanyuan-light-backdrop.webp") right bottom / cover no-repeat;
   mask-image: none;
@@ -9913,7 +9915,9 @@ button:focus-visible {
   opacity: 0.48;
 }
 .zhaolie-dark-backdrop {
-  background: url("./assets/zhaolie-dark-backdrop.webp") right bottom / cover no-repeat;
+  background:
+    radial-gradient(ellipse 420px 160px at calc(100% - 130px) calc(100% - 42px), rgba(16, 16, 18, 0.76) 0%, rgba(16, 16, 18, 0.46) 52%, rgba(16, 16, 18, 0) 100%),
+    url("./assets/zhaolie-dark-backdrop.webp") right bottom / cover no-repeat;
   -webkit-mask-image: radial-gradient(ellipse 64% 78% at 86% 82%, #000 0%, rgba(0, 0, 0, 0.92) 60%, transparent 100%);
   mask-image: radial-gradient(ellipse 64% 78% at 86% 82%, #000 0%, rgba(0, 0, 0, 0.92) 60%, transparent 100%);
   opacity: 0.78;
@@ -9924,7 +9928,9 @@ button:focus-visible {
   opacity: 0.28;
 }
 .zhaolie-light-backdrop {
-  background: url("./assets/zhaolie-light-backdrop.webp") right bottom / cover no-repeat;
+  background:
+    radial-gradient(ellipse 420px 160px at calc(100% - 130px) calc(100% - 42px), rgba(243, 243, 238, 0.88) 0%, rgba(243, 243, 238, 0.66) 48%, rgba(243, 243, 238, 0) 100%),
+    url("./assets/zhaolie-light-backdrop.webp") right bottom / cover no-repeat;
   opacity: 0.52;
 }
 :root[data-theme="zhaolie-dark"] .sky-backdrop { visibility: hidden; }
