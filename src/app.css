@@ -1,7 +1,7 @@
 :root {
   /* ===== 字体：打包进应用的 Inter / JetBrains Mono（离线可用） =====
      Inter 排最前负责拉丁字母与数字；中文用系统字体（雅黑 / 苹方 / Noto CJK），不打包以控制体积 */
-  --mono: "JetBrains Mono Variable", "Cascadia Mono", Consolas, monospace;
+  --mono: "JetBrains Mono Variable", "Cascadia Mono", Consolas, "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", monospace;
   --sans: "Inter Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
   /* ===== 会话图标/徽标固定品牌色（不随主题色板改变，仅按深浅底保持对比度） ===== */
   /* Lyra：灰原哀发色，薄茶偏红的红茶色 */
@@ -9823,9 +9823,15 @@ button:focus-visible {
 }
 .gujian-light-backdrop {
   background:
-    linear-gradient(rgba(245, 239, 227, 0.18), rgba(245, 239, 227, 0.18)),
-    url("./assets/gujian-light-backdrop.webp") center / cover no-repeat;
+    linear-gradient(rgba(245, 239, 227, 0.14), rgba(245, 239, 227, 0.14)),
+    url("./assets/gujian-light-backdrop.webp") right bottom / cover no-repeat;
+  mask-image: none;
   opacity: 0.64;
+  transition: opacity 0.28s ease;
+}
+/* 故剑 · 缣帛素诏：新会话保持默认 0.64，进入会话后底图平滑降为极淡 0.28。 */
+.app.app-in-session > .gujian-light-backdrop {
+  opacity: 0.28;
 }
 .nanyuan-dark-backdrop {
   background:
@@ -9834,41 +9840,58 @@ button:focus-visible {
 }
 .nanyuan-light-backdrop {
   background:
-    linear-gradient(rgba(247, 248, 243, 0.16), rgba(247, 248, 243, 0.16)),
-    url("./assets/nanyuan-light-backdrop.webp") center / cover no-repeat;
+    linear-gradient(rgba(247, 248, 243, 0.14), rgba(247, 248, 243, 0.14)),
+    url("./assets/nanyuan-light-backdrop.webp") right bottom / cover no-repeat;
+  mask-image: none;
   opacity: 0.66;
+  transition: opacity 0.28s ease;
+}
+/* 南园 · 烟雨少陵：新会话保持原本默认 0.66 不变，进入会话后平滑降为极淡 0.28，避免干扰长文与代码阅读。 */
+.app.app-in-session > .nanyuan-light-backdrop {
+  opacity: 0.28;
 }
 :root[data-theme="gujian-dark"] .sky-backdrop { visibility: hidden; }
 :root[data-theme="gujian-dark"] .dawn-backdrop,
 :root[data-theme="gujian-dark"] .rainbow-backdrop,
 :root[data-theme="gujian-dark"] .gujian-light-backdrop,
 :root[data-theme="gujian-dark"] .nanyuan-dark-backdrop,
-:root[data-theme="gujian-dark"] .nanyuan-light-backdrop { display: none; }
+:root[data-theme="gujian-dark"] .nanyuan-light-backdrop,
+:root[data-theme="gujian-dark"] .zhaolie-dark-backdrop,
+:root[data-theme="gujian-dark"] .zhaolie-light-backdrop,
+:root[data-theme="gujian-dark"] .zhaolie-ambient-canvas { display: none; }
 :root[data-theme="gujian-dark"] .gujian-dark-backdrop { display: block; }
 :root[data-theme="gujian-light"] .sky-backdrop { visibility: hidden; }
 :root[data-theme="gujian-light"] .dawn-backdrop,
 :root[data-theme="gujian-light"] .rainbow-backdrop,
 :root[data-theme="gujian-light"] .gujian-dark-backdrop,
 :root[data-theme="gujian-light"] .nanyuan-dark-backdrop,
-:root[data-theme="gujian-light"] .nanyuan-light-backdrop { display: none; }
-:root[data-theme="gujian-light"] .gujian-light-backdrop { display: block; }
+:root[data-theme="gujian-light"] .nanyuan-light-backdrop,
+:root[data-theme="gujian-light"] .zhaolie-dark-backdrop,
+:root[data-theme="gujian-light"] .zhaolie-light-backdrop { display: none; }
+:root[data-theme="gujian-light"] .gujian-light-backdrop,
+:root[data-theme="gujian-light"] .zhaolie-ambient-canvas { display: block; }
 :root[data-theme="nanyuan-dark"] .sky-backdrop { visibility: hidden; }
 :root[data-theme="nanyuan-dark"] .dawn-backdrop,
 :root[data-theme="nanyuan-dark"] .rainbow-backdrop,
 :root[data-theme="nanyuan-dark"] .gujian-dark-backdrop,
 :root[data-theme="nanyuan-dark"] .gujian-light-backdrop,
-:root[data-theme="nanyuan-dark"] .nanyuan-light-backdrop { display: none; }
+:root[data-theme="nanyuan-dark"] .nanyuan-light-backdrop,
+:root[data-theme="nanyuan-dark"] .zhaolie-dark-backdrop,
+:root[data-theme="nanyuan-dark"] .zhaolie-light-backdrop,
+:root[data-theme="nanyuan-dark"] .zhaolie-ambient-canvas { display: none; }
 :root[data-theme="nanyuan-dark"] .nanyuan-dark-backdrop { display: block; }
 :root[data-theme="nanyuan-light"] .sky-backdrop { visibility: hidden; }
 :root[data-theme="nanyuan-light"] .dawn-backdrop,
 :root[data-theme="nanyuan-light"] .rainbow-backdrop,
 :root[data-theme="nanyuan-light"] .gujian-dark-backdrop,
 :root[data-theme="nanyuan-light"] .gujian-light-backdrop,
-:root[data-theme="nanyuan-light"] .nanyuan-dark-backdrop { display: none; }
-:root[data-theme="nanyuan-light"] .nanyuan-light-backdrop { display: block; }
+:root[data-theme="nanyuan-light"] .nanyuan-dark-backdrop,
+:root[data-theme="nanyuan-light"] .zhaolie-dark-backdrop,
+:root[data-theme="nanyuan-light"] .zhaolie-light-backdrop { display: none; }
+:root[data-theme="nanyuan-light"] .nanyuan-light-backdrop,
+:root[data-theme="nanyuan-light"] .zhaolie-ambient-canvas { display: block; }
 
-/* 汉昭烈帝「烈火玄曜 / 晨曦昭明」底图 + 实时 Canvas 光影叠层：
-   深色用默认浓度 0.78（右下角逆光双股剑与暗赤丝绸），浅色用极淡浓度 0.52（一体化晨光诗境）。 */
+/* 历史主题实时 Canvas 光影叠层：进入会话后略微柔化，保持阅读专注。 */
 .zhaolie-dark-backdrop,
 .zhaolie-light-backdrop,
 .zhaolie-ambient-canvas {
@@ -9881,12 +9904,24 @@ button:focus-visible {
 .zhaolie-ambient-canvas {
   width: 100%;
   height: 100%;
+  transition: opacity 0.28s ease;
+}
+:root[data-theme="gujian-light"] .app.app-in-session > .zhaolie-ambient-canvas {
+  opacity: 0.52;
+}
+:root[data-theme="nanyuan-light"] .app.app-in-session > .zhaolie-ambient-canvas {
+  opacity: 0.48;
 }
 .zhaolie-dark-backdrop {
   background: url("./assets/zhaolie-dark-backdrop.webp") right bottom / cover no-repeat;
   -webkit-mask-image: radial-gradient(ellipse 64% 78% at 86% 82%, #000 0%, rgba(0, 0, 0, 0.92) 60%, transparent 100%);
   mask-image: radial-gradient(ellipse 64% 78% at 86% 82%, #000 0%, rgba(0, 0, 0, 0.92) 60%, transparent 100%);
   opacity: 0.78;
+  transition: opacity 0.28s ease;
+}
+/* 昭烈 · 烈火玄曜：新会话保持默认 0.78，进入会话后底图平滑降为极淡 0.28（保留星火星尘动态微光）。 */
+.app.app-in-session > .zhaolie-dark-backdrop {
+  opacity: 0.28;
 }
 .zhaolie-light-backdrop {
   background: url("./assets/zhaolie-light-backdrop.webp") right bottom / cover no-repeat;

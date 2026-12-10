@@ -1,13 +1,19 @@
 /**
- * 汉昭烈帝主题实时动态光影画布引擎：
+ * 历史主题实时动态光影画布引擎（每套皮肤各自拥有独立物理与气质，绝不重样）：
  * - zhaolie-dark（烈火玄曜 · 其志烈烈）：底部破晓微光晕 + 羽化上升热流 + 细碎微升星火星尘
  * - zhaolie-light（晨曦昭明 · 其德昭昭）：右上暖金旭日辉光 + 左下清朗青岚 + 斜向晨曦丁达尔光束 + 四芒星微尘
+ * - gujian-light（故剑 · 缣帛素诏）：右侧 3D 翻转微闪的汉简鎏金箔微粒 + 极轻袅娜篆烟轻岚
+ * - nanyuan-light（南园 · 烟雨少陵）：自右上花枝微风慢落的半透明海棠绯花瓣 + 极细腻斜织青岚烟雨丝
  *
- * 性能护栏：仅在 zhaolie 主题激活且窗口可见时运行动画，切走主题立即停止 RAF 并释放画布像素；
+ * 性能护栏：仅在以上 4 套动态主题激活且窗口可见时运行动画，切走主题立即停止 RAF 并释放画布像素；
  * 遵循 prefers-reduced-motion（开启减弱动态效果时仅绘制单帧静景）。
  */
 
-export type ZhaolieMode = "zhaolie-dark" | "zhaolie-light";
+export type AmbientBackdropMode =
+  | "zhaolie-dark"
+  | "zhaolie-light"
+  | "gujian-light"
+  | "nanyuan-light";
 
 interface EmberParticle {
   x: number;
@@ -45,6 +51,44 @@ interface MorningMote {
   pulseFreq: number;
   warm: number;
   glint: boolean;
+}
+
+interface GoldLeafFlake {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  vx: number;
+  vy: number;
+  rot: number;
+  vRot: number;
+  tumbleFreq: number;
+  phase: number;
+  cinnabar: boolean;
+}
+
+interface BegoniaPetal {
+  x: number;
+  y: number;
+  size: number;
+  vx: number;
+  vy: number;
+  swayAmp: number;
+  swayFreq: number;
+  rot: number;
+  vRot: number;
+  flipFreq: number;
+  phase: number;
+  tint: number;
+}
+
+interface DrizzleStreak {
+  x: number;
+  y: number;
+  len: number;
+  speed: number;
+  alpha: number;
+  phase: number;
 }
 
 function mulberry32(seed: number): () => number {
@@ -107,6 +151,46 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     glint: i % 4 === 0,
   }));
 
+  // 故剑 · 缣帛素诏：右侧翻转微闪的汉简鎏金箔微粒（避开左侧 24% 侧栏与中庭）
+  const goldFlakes: GoldLeafFlake[] = Array.from({ length: 34 }, (_, i) => ({
+    x: 0.54 + rand() * 0.44,
+    y: 0.08 + rand() * 0.86,
+    w: 2.2 + rand() * 3.6,
+    h: 1.3 + rand() * 2.1,
+    vx: -0.003 + rand() * 0.006,
+    vy: -0.006 - rand() * 0.011,
+    rot: rand() * Math.PI * 2,
+    vRot: (rand() - 0.5) * 0.65,
+    tumbleFreq: 0.9 + rand() * 1.8,
+    phase: rand() * Math.PI * 2,
+    cinnabar: i % 7 === 0,
+  }));
+
+  // 南园 · 烟雨少陵：自右上花枝缓缓飘落的海棠绯花瓣 + 极细斜织烟雨丝
+  const petals: BegoniaPetal[] = Array.from({ length: 14 }, () => ({
+    x: 0.60 + rand() * 0.39,
+    y: 0.08 + rand() * 0.82,
+    size: 4.5 + rand() * 4.2,
+    vx: -0.011 - rand() * 0.012,
+    vy: 0.014 + rand() * 0.016,
+    swayAmp: 0.012 + rand() * 0.014,
+    swayFreq: 0.65 + rand() * 0.75,
+    rot: rand() * Math.PI * 2,
+    vRot: (rand() - 0.5) * 0.9,
+    flipFreq: 1.0 + rand() * 1.4,
+    phase: rand() * Math.PI * 2,
+    tint: rand(),
+  }));
+
+  const drizzles: DrizzleStreak[] = Array.from({ length: 28 }, () => ({
+    x: 0.56 + rand() * 0.44,
+    y: rand(),
+    len: 26 + rand() * 36,
+    speed: 0.18 + rand() * 0.16,
+    alpha: 0.075 + rand() * 0.09,
+    phase: rand() * Math.PI * 2,
+  }));
+
   let disposed = false;
   let rafId = 0;
   let resizeTimer: number | undefined;
@@ -121,9 +205,11 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       ? window.matchMedia("(prefers-reduced-motion: reduce)")
       : null;
 
-  const activeZhaolieMode = (): ZhaolieMode | null => {
+  const activeMode = (): AmbientBackdropMode | null => {
     const t = document.documentElement.dataset.theme;
-    return t === "zhaolie-dark" || t === "zhaolie-light" ? t : null;
+    return t === "zhaolie-dark" || t === "zhaolie-light" || t === "gujian-light" || t === "nanyuan-light"
+      ? t
+      : null;
   };
 
   const syncSize = () => {
@@ -150,7 +236,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     }
   };
 
-  const drawDark = (t: number, dt: number) => {
+  const drawZhaolieDark = (t: number, dt: number) => {
     if (!ctx) return;
     ctx.clearRect(0, 0, width, height);
 
@@ -266,7 +352,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     ctx.restore();
   };
 
-  const drawLight = (t: number, dt: number) => {
+  const drawZhaolieLight = (t: number, dt: number) => {
     if (!ctx) return;
     ctx.clearRect(0, 0, width, height);
 
@@ -389,6 +475,211 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     }
   };
 
+  // 故剑 · 缣帛素诏特效：右侧袅娜篆烟轻岚 + 3D 翻转微闪的汉简鎏金箔微粒
+  const drawGujianLight = (t: number, dt: number) => {
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+
+    // 1. 右侧极柔和的古绢暖金微光 + 两缕缓慢上升摇曳的羽化篆烟
+    const warmBreath = 0.88 + 0.12 * Math.sin(t * 0.42);
+    const glow = ctx.createRadialGradient(
+      width * 0.88,
+      height * 0.62,
+      0,
+      width * 0.88,
+      height * 0.62,
+      Math.max(width * 0.34, height * 0.56),
+    );
+    glow.addColorStop(0, `rgba(210, 162, 82, ${(0.12 * warmBreath).toFixed(4)})`);
+    glow.addColorStop(0.55, `rgba(186, 134, 62, ${(0.045 * warmBreath).toFixed(4)})`);
+    glow.addColorStop(1, "rgba(245, 239, 227, 0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, width, height);
+
+    for (let k = 0; k < 2; k++) {
+      const baseX = width * (0.76 + k * 0.12);
+      for (let s = 0; s < 5; s++) {
+        const frac = s / 4;
+        const py = height * (0.92 - frac * 0.54) - ((t * 14 + s * 42 + k * 70) % 70);
+        const px = baseX + Math.sin(t * 0.52 + frac * 3.4 + k * 1.9) * (22 + frac * 18);
+        const rad = (54 + frac * 46) * (0.9 + 0.1 * Math.sin(t * 0.6 + s));
+        const a = (1 - frac * 0.65) * (k === 0 ? 0.055 : 0.042);
+        const sg = ctx.createRadialGradient(px, py, 0, px, py, rad);
+        sg.addColorStop(0, `rgba(196, 152, 88, ${a.toFixed(4)})`);
+        sg.addColorStop(0.55, `rgba(182, 146, 98, ${(a * 0.36).toFixed(4)})`);
+        sg.addColorStop(1, "rgba(245, 239, 227, 0)");
+        ctx.fillStyle = sg;
+        ctx.beginPath();
+        ctx.arc(px, py, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 2. 翻转微闪的汉简鎏金箔微粒（仅右侧飘动，绝不打扰左侧侧栏与正中阅读）
+    for (const f of goldFlakes) {
+      if (dt > 0) {
+        f.y += f.vy * dt;
+        f.x += (f.vx + Math.sin(t * 0.55 + f.phase) * 0.005) * dt;
+        f.rot += f.vRot * dt;
+        if (f.y < 0.04 || f.x < 0.48 || f.x > 0.99) {
+          f.y = 0.96 + rand() * 0.05;
+          f.x = 0.60 + rand() * 0.36;
+        }
+      }
+      const px = f.x * width;
+      const py = f.y * height;
+      const fadeV = Math.min(1, (1 - f.y) / 0.12) * Math.min(1, Math.max(0, (f.y - 0.06) / 0.18));
+      const fadeL = Math.min(1, Math.max(0, (f.x - 0.50) / 0.16));
+      const tumble = Math.cos(t * f.tumbleFreq + f.phase);
+      const glint = Math.pow(Math.abs(tumble), 0.7);
+      const alpha = fadeV * fadeL * (0.28 + 0.58 * glint);
+      if (alpha <= 0.04) continue;
+
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(f.rot);
+      ctx.scale(1, Math.max(0.18, Math.abs(tumble)));
+      ctx.fillStyle = f.cinnabar
+        ? `rgba(186, 66, 52, ${(alpha * 0.72).toFixed(3)})`
+        : `rgba(186, 132, 46, ${(alpha * 0.78).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.moveTo(0, -f.h);
+      ctx.lineTo(f.w, 0);
+      ctx.lineTo(0, f.h);
+      ctx.lineTo(-f.w * 0.85, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      // 金箔翻至迎光面时闪出一丝柔金高光
+      if (!f.cinnabar && glint > 0.86) {
+        ctx.fillStyle = `rgba(255, 244, 210, ${(alpha * 0.85).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(0, 0, Math.min(f.w, f.h) * 0.48, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  };
+
+  // 南园 · 烟雨少陵特效：极细腻斜织青岚烟雨丝 + 自右上花枝漫落的海棠绯花瓣
+  const drawNanyuanLight = (t: number, dt: number) => {
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+
+    // 1. 右上月华与右下烟岚轻晕
+    const mistPulse = 0.90 + 0.10 * Math.sin(t * 0.38);
+    const moonHalo = ctx.createRadialGradient(
+      width * 0.73,
+      height * 0.19,
+      0,
+      width * 0.73,
+      height * 0.19,
+      Math.max(width * 0.24, height * 0.34),
+    );
+    moonHalo.addColorStop(0, `rgba(220, 232, 232, ${(0.22 * mistPulse).toFixed(4)})`);
+    moonHalo.addColorStop(0.55, `rgba(130, 174, 172, ${(0.055 * mistPulse).toFixed(4)})`);
+    moonHalo.addColorStop(1, "rgba(247, 248, 243, 0)");
+    ctx.fillStyle = moonHalo;
+    ctx.fillRect(0, 0, width, height);
+
+    // 2. 极细腻斜织烟雨丝（仅右侧烟雨区域，左与中庭保持绝对纯净）
+    ctx.save();
+    ctx.lineCap = "round";
+    for (const d of drizzles) {
+      if (dt > 0) {
+        d.y += d.speed * dt;
+        d.x -= d.speed * 0.26 * dt;
+        if (d.y > 1.06 || d.x < 0.52) {
+          d.y = -0.06 - rand() * 0.12;
+          d.x = 0.62 + rand() * 0.44;
+        }
+      }
+      const px = d.x * width;
+      const py = d.y * height;
+      const dx = -d.len * 0.28;
+      const dy = d.len;
+      const fadeL = Math.min(1, Math.max(0, (d.x - 0.54) / 0.18));
+      const fadeV = Math.min(1, Math.max(0, (1.02 - d.y) / 0.18));
+      const a = d.alpha * fadeL * fadeV;
+      if (a <= 0.015) continue;
+
+      const rg = ctx.createLinearGradient(px, py, px + dx, py + dy);
+      rg.addColorStop(0, "rgba(92, 140, 138, 0)");
+      rg.addColorStop(0.55, `rgba(92, 140, 138, ${a.toFixed(3)})`);
+      rg.addColorStop(1, "rgba(92, 140, 138, 0)");
+      ctx.strokeStyle = rg;
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(px + dx, py + dy);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 3. 右下烟岚间极微弱的水雾涟漪（2 环缓慢舒展消散）
+    for (let r = 0; r < 2; r++) {
+      const cyc = ((t * 0.16 + r * 0.52) % 1);
+      const rx = width * (0.76 + r * 0.13);
+      const ry = height * (0.88 - r * 0.05);
+      const rad = 10 + cyc * 46;
+      const ra = Math.sin(cyc * Math.PI) * 0.11;
+      if (ra > 0.01) {
+        ctx.save();
+        ctx.strokeStyle = `rgba(74, 134, 128, ${ra.toFixed(3)})`;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.ellipse(rx, ry, rad, rad * 0.34, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 4. 自右上花枝微风慢落的半透明海棠绯花瓣（宋画水彩轻瓣）
+    for (const p of petals) {
+      if (dt > 0) {
+        p.x += (p.vx + Math.sin(t * p.swayFreq + p.phase) * p.swayAmp) * dt;
+        p.y += p.vy * dt;
+        p.rot += p.vRot * dt;
+        if (p.y > 0.98 || p.x < 0.48) {
+          p.x = 0.72 + rand() * 0.28;
+          p.y = 0.12 + rand() * 0.28;
+        }
+      }
+      const px = p.x * width;
+      const py = p.y * height;
+      const fadeL = Math.min(1, Math.max(0, (p.x - 0.50) / 0.16));
+      const fadeBottom = Math.min(1, Math.max(0, (0.98 - p.y) / 0.16));
+      const fadeTop = Math.min(1, Math.max(0, (p.y - 0.08) / 0.10));
+      const alpha = fadeL * fadeBottom * fadeTop * 0.62;
+      if (alpha <= 0.03) continue;
+
+      const flip = 0.48 + 0.52 * Math.abs(Math.cos(t * p.flipFreq + p.phase));
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(p.rot);
+      ctx.scale(1, flip);
+
+      const pg = ctx.createRadialGradient(-p.size * 0.2, -p.size * 0.1, 0, 0, 0, p.size * 1.15);
+      if (p.tint > 0.45) {
+        pg.addColorStop(0, `rgba(216, 114, 130, ${(alpha * 0.92).toFixed(3)})`);
+        pg.addColorStop(0.65, `rgba(238, 174, 184, ${(alpha * 0.76).toFixed(3)})`);
+        pg.addColorStop(1, `rgba(252, 232, 236, ${(alpha * 0.30).toFixed(3)})`);
+      } else {
+        pg.addColorStop(0, `rgba(194, 92, 108, ${(alpha * 0.85).toFixed(3)})`);
+        pg.addColorStop(0.65, `rgba(232, 162, 174, ${(alpha * 0.70).toFixed(3)})`);
+        pg.addColorStop(1, `rgba(250, 228, 232, ${(alpha * 0.28).toFixed(3)})`);
+      }
+      ctx.fillStyle = pg;
+      ctx.beginPath();
+      ctx.moveTo(0, -p.size * 0.9);
+      ctx.bezierCurveTo(p.size * 0.85, -p.size * 0.55, p.size * 0.75, p.size * 0.65, 0, p.size * 0.92);
+      ctx.bezierCurveTo(-p.size * 0.75, p.size * 0.65, -p.size * 0.85, -p.size * 0.55, 0, -p.size * 0.9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  };
+
   const stopLoop = () => {
     if (rafId) {
       window.cancelAnimationFrame(rafId);
@@ -396,16 +687,18 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     }
   };
 
-  const renderFrame = (mode: ZhaolieMode, dt: number) => {
+  const renderFrame = (mode: AmbientBackdropMode, dt: number) => {
     if (!syncSize()) return;
-    if (mode === "zhaolie-dark") drawDark(simTime, dt);
-    else drawLight(simTime, dt);
+    if (mode === "zhaolie-dark") drawZhaolieDark(simTime, dt);
+    else if (mode === "zhaolie-light") drawZhaolieLight(simTime, dt);
+    else if (mode === "gujian-light") drawGujianLight(simTime, dt);
+    else drawNanyuanLight(simTime, dt);
   };
 
   const tick = (now: number) => {
     rafId = 0;
     if (disposed || document.hidden) return;
-    const mode = activeZhaolieMode();
+    const mode = activeMode();
     if (!mode) {
       releaseCanvas();
       return;
@@ -424,7 +717,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
   const syncLifecycle = () => {
     stopLoop();
     if (disposed || document.hidden) return;
-    const mode = activeZhaolieMode();
+    const mode = activeMode();
     if (!mode) {
       releaseCanvas();
       return;
@@ -440,7 +733,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     if (resizeTimer !== undefined) window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(() => {
       resizeTimer = undefined;
-      const mode = activeZhaolieMode();
+      const mode = activeMode();
       if (!disposed && !document.hidden && mode) {
         renderFrame(mode, 0);
       }

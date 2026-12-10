@@ -189,7 +189,7 @@ export default function App() {
   });
 
   return (
-    <div class="app">
+    <div class={{ app: true, "app-in-session": Boolean(state.currentId) }}>
       {/* 全局星野：整扇窗口一张画布，压在应用层之下，暗色主题才出银河 */}
       <SkyBackdrop />
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
