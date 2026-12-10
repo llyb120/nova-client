@@ -545,14 +545,31 @@ pub fn boost_prompts(system_prompt: &mut String, dynamic: &mut String, frozen: b
 }
 
 /// 静态截图规则（从每条消息重复的 screenshot_caption 迁至 system prompt，省去每步 ~200 token 样板）。
-pub const SCREENSHOT_RULES: &str = "截图与坐标约定：工具返回的截图会自动进入上下文，禁止调用 read/recall 重复加载；\
-截图中的坐标均为截图像素（与 imageId 一一对应），直接按截图像素传参，绝不按 CSS 视口或 DPI 换算，也不复用旧图坐标。\
-标注 unchanged=true 表示画面与上一张图像素一致（无需重复嵌图），直接沿用最新 snapshotId 操作即可；带 frame 标记的滚屏中间帧仅供阅读，不可作为点击目标。";
+pub const SCREENSHOT_RULES: &str = "截图与坐标：返回截图已自动入上下文，无需再用 read/recall 重读；\
+坐标直接按当前截图像素（与 imageId 对应）传参，不手动换算 CSS/DPI，不复用旧图坐标。\
+unchanged=true 表示画面未变，直接沿用最新 snapshotId；带 frame 标记的滚屏中间帧仅供阅读，不可点击。";
 
-/// Chrome ↔ 剑来 跨工具交接简表。
-pub const CROSS_TOOL_HANDOFF_RULES: &str = "Chrome ↔ 剑来跨工具交接：\
-普通网页浏览/表单/DOM 提取用 browser_*；当网页触发操作系统原生弹窗（文件选择框、打印、证书/系统认证、保存对话框）或需操作本地桌面/Electron 应用时，切到 jianlai_* 处理后再切回 browser_*（切换工具后先观察再操作）。\
-注意：无头 Chrome 标签页不会出现在物理屏幕上，jianlai_* 无法看见无头浏览器画面。";
+/// Chrome × 剑来 双端协同、跨端拖拽与全后台无感速查。
+pub const CROSS_TOOL_HANDOFF_RULES: &str = "Chrome × 剑来协同：\n\
+- 弹窗：上传优先 `op=\"upload\"`；必弹系统框（#32770/打印/认证）用 `_after:[1], _when:{\"handoff\":true}` 绑 `\"$1.delta.handoff.windowId\"` 接管（无头 Chrome 无桌面画面）。\n\
+- 跨端：传 `viewportScreenRect: \"$1.viewportScreenRect\"` + `viewportPoint`/`toViewportPoint` 自动 DPI 投影；`\"$1.clipboard.text\"` 直传 ≤16KB TSV。\n\
+- 后台/配方：`background: true` 无感并发（纯画布返回 `requiresForeground: true`）；`hasProgram=true` 优先 `replay`，漂移用 `patch` + `fromStep`。";
+
+/// 浏览器/桌面共享操作节奏：果断批执行、不盲补 wait、注意 delta.enabledActions 提交、遵从用户显式工具指定。
+fn ui_style_guidance(coding_tools: bool, allow_browser: bool, allow_jianlai: bool) -> String {
+    let mut parts: Vec<&str> = vec![
+        "操作节奏：果断流畅，常规点击简短思考；同屏确定步骤批执行（如 [click, type, click]、[press(Ctrl+K), type, press(Enter)]，`target={name,role}`），普通 click/type/scroll 后勿补 `wait()`（已自动收敛）。",
+        "若 `delta.enabledActions` 提示此前禁用的提交/应用按钮变为可用，按需点击生效；最新截图已达标即汇报结束，不额外复查。",
+    ];
+    if coding_tools && allow_jianlai {
+        parts.push("未打开的应用/URL 优先 shell 启动（`Start-Process`/`open`）配短轮询就绪，勿盲目长 sleep 或在任务栏找图标。");
+    }
+    if allow_browser && allow_jianlai {
+        parts.push("用户明确指定 `jianlai` 或 `browser_*` 时直接遵从，不自行切换。");
+    }
+    parts.push("支付/发送/删除等不可逆操作谨慎且不盲目重放，遇验证码/`authGate` 不绕过。");
+    parts.join("")
+}
 
 /// 稳定段进 system；可变段随新轮次或切目录事件保存，后续原位回放。
 pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
@@ -616,7 +633,14 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
     };
     let mut ui_rules: Vec<String> = Vec::new();
     if allow_browser {
-        ui_rules.push(crate::browser::tools::RULES.into());
+        let rules = if allow_jianlai {
+            crate::browser::tools::RULES.to_string()
+        } else {
+            crate::browser::tools::RULES
+                .replace("（原生桌面对话框与应用用 jianlai_*）", "")
+                .replace("（触发系统原生框时按 delta.handoff 切 jianlai_*）", "")
+        };
+        ui_rules.push(rules);
     }
     if allow_jianlai {
         let rules = match (coding_tools, allow_browser) {
@@ -631,9 +655,12 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         };
         ui_rules.push(rules);
     }
-    if allow_browser || allow_jianlai {
+    if allow_jianlai {
         ui_rules.push(crate::jianlai::COMPLETION_GUIDANCE.into());
+    }
+    if allow_browser || allow_jianlai {
         ui_rules.push(SCREENSHOT_RULES.into());
+        ui_rules.push(ui_style_guidance(coding_tools, allow_browser, allow_jianlai));
     }
     if allow_browser && allow_jianlai {
         ui_rules.push(CROSS_TOOL_HANDOFF_RULES.into());
@@ -658,7 +685,7 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
                     (false, false) => "批动作接口",
                 };
                 format!(
-                    "减少模型往返、合理批处理：\n- 同屏已确定的连续界面步骤用 {ui_batch_hint} 一次批执行；互不依赖的只读查询（read / 列表 / 经验检索 / 无头多标签）可同轮并行发出。\n- 界面工具返回不等于业务成功，必须基于最新截图/状态回读确认；失败时只修复失败分支，不盲目重放不可逆操作。"
+                    "减少模型往返、合理批处理：\n- 同屏已确定的连续界面步骤用 {ui_batch_hint} 一次批执行；互不依赖的只读查询（read / 列表 / 经验检索 / 无头多标签）可同轮并行发出。\n- 基于动作自带的最新截图/状态直接推进；失败只修失败分支，不盲目重放不可逆操作。"
                 )
             } else {
                 String::new()
@@ -678,19 +705,7 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         ui_rules.join("\n"),
         if coding_tools { "先理解再修改，保持改动聚焦。" } else { "" }.into(),
         if !coding_tools {
-            if allow_browser || allow_jianlai {
-                let ui_batch_hint = match (allow_browser, allow_jianlai) {
-                    (true, true) => "browser_act(steps) / jianlai_act(actions)",
-                    (true, false) => "browser_act(steps)",
-                    (false, true) => "jianlai_act(actions)",
-                    (false, false) => "批动作接口",
-                };
-                format!(
-                    "减少模型往返、合理批处理：\n- 同屏已确定的连续界面步骤用 {ui_batch_hint} 一次批执行；互不依赖的只读查询（read / 列表 / 经验检索 / 无头多标签）可同轮并行发出。\n- 界面工具返回不等于业务成功，必须基于最新截图/状态回读确认；失败时只修复失败分支，不盲目重放不可逆操作。"
-                )
-            } else {
-                String::new()
-            }
+            String::new()
         } else {
             let ui_batch_hint = match (allow_browser, allow_jianlai) {
                 (true, true) => "browser_act(steps) / jianlai_act(actions)",
@@ -699,7 +714,7 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
                 (false, false) => "批动作接口",
             };
             format!(
-                "减少模型往返、真正并发：\n- 每轮先找出所有参数已知的工作，一次提交尽可能多的工具调用（运行时最多同时执行 8 项）；只有下一步参数依赖未知结果或工具要求单独调用时才回模型决定，不猜参数、不扩大授权、不为凑批次造工作。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 界面工具和 MCP 工具的返回不等于业务成功，不要用 _after 自动推进其后继，先回读结果确认；已确定的连续界面步骤用 {ui_batch_hint} 批执行。\n- 失败只处理失败分支，不重放成功项。\n- 长任务不空等：编译/测试/下载等预计超过 20 秒的命令，发出那一轮就同轮带上不依赖它的工作（读代码、改别的文件、跑另一组验证），不要等它转后台才想下一步；转后台后先做别的；任务一结束运行时会自动交回结果，不必 bash_poll，不要在中间空等。"
+                "减少模型往返、真正并发：\n- 每轮先找出所有参数已知的工作，一次提交尽可能多的工具调用（运行时最多同时执行 8 项）；只有下一步参数依赖未知结果或工具要求单独调用时才回模型决定，不猜参数、不扩大授权、不为凑批次造工作。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 跨界面工具同轮串联可配 _after + _when 守卫（handoff / urlContains / windowContains / hasClipboard）并用 `$1.路径` 绑定输出；无守卫的跨端/MCP 调用按最新返回推进；同域连续界面步骤直接用 {ui_batch_hint} 批执行。\n- 失败只处理失败分支，不重放成功项。\n- 长任务不空等：编译/测试/下载等预计超过 20 秒的命令，发出那一轮就同轮带上不依赖它的工作（读代码、改别的文件、跑另一组验证），不要等它转后台才想下一步；转后台后先做别的；任务一结束运行时会自动交回结果，不必 bash_poll，不要在中间空等。"
             )
         },
         // ponytail 开启时其“末尾写跳过项与风险”优先，汇报规则不再禁止这类声明。
@@ -716,19 +731,7 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
             String::new()
         },
         if !coding_tools {
-            if allow_browser || allow_jianlai {
-                let ui_batch_hint = match (allow_browser, allow_jianlai) {
-                    (true, true) => "browser_act(steps) / jianlai_act(actions)",
-                    (true, false) => "browser_act(steps)",
-                    (false, true) => "jianlai_act(actions)",
-                    (false, false) => "批动作接口",
-                };
-                format!(
-                    "减少模型往返、合理批处理：\n- 同屏已确定的连续界面步骤用 {ui_batch_hint} 一次批执行；互不依赖的只读查询（read / 列表 / 经验检索 / 无头多标签）可同轮并行发出。\n- 界面工具返回不等于业务成功，必须基于最新截图/状态回读确认；失败时只修复失败分支，不盲目重放不可逆操作。"
-                )
-            } else {
-                String::new()
-            }
+            String::new()
         } else {
             match &options.shell {
                 Some(shell) if shell.kind == ShellKind::PowerShell => format!(
@@ -1079,6 +1082,8 @@ mod tests {
         assert!(full.contains(CROSS_TOOL_HANDOFF_RULES));
         assert!(!full.contains("界面工具的 run 操作"), "outdated `run` reference must be removed");
         assert!(full.contains("browser_act(steps) / jianlai_act(actions)"));
+        assert!(full.contains("delta.enabledActions"));
+        assert!(full.contains("Start-Process"));
 
         let (minimal_chrome, _) = build_system_prompt(&SystemPromptOptions {
             minimal_scope: Some("chrome".into()),
@@ -1086,20 +1091,42 @@ mod tests {
         });
         assert!(minimal_chrome.contains("- browser_*"));
         assert!(!minimal_chrome.contains("- jianlai_*"));
+        assert!(!minimal_chrome.contains("jianlai_*"), "Chrome-only prompt must not reference stripped jianlai_*");
         assert!(!minimal_chrome.contains("- bash:"));
         assert!(!minimal_chrome.contains("修改文件："));
         assert!(minimal_chrome.contains("browser_act(steps)"));
-        assert!(minimal_chrome.contains(crate::jianlai::COMPLETION_GUIDANCE));
+        assert!(
+            !minimal_chrome.contains(crate::jianlai::COMPLETION_GUIDANCE),
+            "Chrome-only prompt must not inject Jianlai completion guidance"
+        );
         assert!(minimal_chrome.contains(SCREENSHOT_RULES));
+        assert!(minimal_chrome.contains("delta.enabledActions"));
+        assert_eq!(
+            minimal_chrome.matches("减少模型往返、合理批处理：").count(),
+            1,
+            "minimal prompt must not duplicate UI batching guidance"
+        );
+
+        let (minimal_both, _) = build_system_prompt(&SystemPromptOptions {
+            minimal_scope: Some("both".into()),
+            ..base.clone()
+        });
+        assert_eq!(minimal_both.matches("减少模型往返、合理批处理：").count(), 1);
+        assert!(minimal_both.contains("viewportScreenRect"));
+        assert!(minimal_both.contains("background: true"));
 
         let (minimal_desktop, _) = build_system_prompt(&SystemPromptOptions {
             minimal_scope: Some("desktop".into()),
             ..base
         });
         assert!(minimal_desktop.contains("- jianlai_*"));
-        assert!(!minimal_desktop.contains("用 bash"), "minimal desktop prompt must not tell model to use stripped bash");
+        assert!(minimal_desktop.contains(crate::jianlai::COMPLETION_GUIDANCE));
+        assert!(minimal_desktop.contains("delta.enabledActions"));
+        assert!(!minimal_desktop.contains("Start-Process"), "minimal desktop prompt must not suggest stripped shell launch");
+        assert!(!minimal_desktop.contains("bash"), "minimal desktop prompt must not reference stripped bash");
         assert!(!minimal_desktop.contains("browser_*"), "minimal desktop prompt must not reference stripped browser_*");
         assert!(minimal_desktop.contains("jianlai_act(actions)"), "minimal desktop prompt must keep UI batching guidance");
+        assert_eq!(minimal_desktop.matches("减少模型往返、合理批处理：").count(), 1);
     }
 }
 

@@ -121,10 +121,97 @@ fn basis_geometry_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool 
     }
 }
 
+fn cursor_pixel_rect(
+    cursor_css: [f64; 2],
+    css_view: (f64, f64, f64, f64),
+    out_w: u32,
+    out_h: u32,
+) -> Option<crate::visual_guard::PixelRect> {
+    if out_w == 0 || out_h == 0 || !cursor_css[0].is_finite() || !cursor_css[1].is_finite() {
+        return None;
+    }
+    let (vx, vy, vw, vh) = css_view;
+    let sx = out_w as f64 / vw.max(1.0);
+    let sy = out_h as f64 / vh.max(1.0);
+    // Covers #__nova-cursor-host pointer (24x26 + shadow), ripple (±16px), and optional key badge (+88x44px).
+    let l = (((cursor_css[0] - 18.0 - vx) * sx).floor() as i64).clamp(0, out_w as i64) as u32;
+    let t = (((cursor_css[1] - 18.0 - vy) * sy).floor() as i64).clamp(0, out_h as i64) as u32;
+    let r = (((cursor_css[0] + 88.0 - vx) * sx).ceil() as i64).clamp(0, out_w as i64) as u32;
+    let b = (((cursor_css[1] + 44.0 - vy) * sy).ceil() as i64).clamp(0, out_h as i64) as u32;
+    (r > l && b > t).then_some(crate::visual_guard::PixelRect {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    })
+}
+
+fn rgba_to_rgb_vec(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    rgb
+}
+
+/// Computes target pixel dimensions `(out_w, out_h)` for a browser screenshot.
+/// - Full-viewport screenshots (`is_zoomed == false`) cap HiDPI bitmaps (`DPR > 1`) at 1:1 CSS pixels
+///   (`css_w × css_h`) before applying `vision_scale`, so viewports fitting the vision cap (e.g.
+///   `1440×709` at DPR=2) render at exact 1:1 CSS pixels (`1440×709`) matching `elements @(x,y)`,
+///   `screenshot: false`, and `browser_eval` `getBoundingClientRect()`. Larger viewports (e.g.
+///   `2000×1200`) still scale down proportionally within `vision_scale`.
+/// - Zoom crops (`is_zoomed == true`, either optical `zoom_clipped` or Rust-cropped `crop_css`) stay
+///   high-resolution up to `vision_scale` for small-icon and text readability.
+pub(crate) fn compute_target_dimensions(
+    src_w: u32,
+    src_h: u32,
+    css_w: f64,
+    css_h: f64,
+    is_zoomed: bool,
+) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (src_w.max(1), src_h.max(1));
+    }
+    let sw = src_w as f64;
+    let sh = src_h as f64;
+    let (base_w, base_h) = if !is_zoomed
+        && css_w.is_finite()
+        && css_h.is_finite()
+        && css_w >= 1.0
+        && css_h >= 1.0
+        && (sw > css_w + 0.5 || sh > css_h + 0.5)
+    {
+        let rx = sw / css_w;
+        let ry = sh / css_h;
+        let cw_round = css_w.round().max(1.0);
+        let ch_round = css_h.round().max(1.0);
+        if (rx - ry).abs() <= 0.03 * rx.max(ry) && cw_round <= sw && ch_round <= sh {
+            (cw_round, ch_round)
+        } else {
+            let cap = (css_w / sw).min(css_h / sh).min(1.0);
+            ((sw * cap).max(1.0), (sh * cap).max(1.0))
+        }
+    } else {
+        (sw, sh)
+    };
+    let vis_scale = crate::lyra::bridge::vision_scale(base_w, base_h);
+    if vis_scale < 1.0 {
+        (
+            ((base_w * vis_scale).round() as u32).max(1),
+            ((base_h * vis_scale).round() as u32).max(1),
+        )
+    } else {
+        ((base_w.round() as u32).max(1), (base_h.round() as u32).max(1))
+    }
+}
+
 /// Processes a base64 browser screenshot while integrating `visual_guard` unchanged-frame deduplication:
 /// - Zero-base64-decode fast path when base64 hash + SoM signature + existing disk file match `prior`;
-/// - Delegates to `process_screenshot_bytes_with_guard` for zero-copy binary WS frames as well.
+/// - Masks old/new virtual cursor boxes so cursor-only movement on static pages stays `unchanged=true`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn process_screenshot_with_guard(
     jpeg_base64: &str,
     base_css: (f64, f64, f64, f64),
@@ -136,13 +223,42 @@ pub(crate) fn process_screenshot_with_guard(
     prior: Option<&crate::visual_guard::Delivered>,
     stream: Option<String>,
 ) -> Result<(ShotMapping, Option<crate::visual_guard::Delivered>), String> {
+    process_screenshot_with_guard_cursors(
+        jpeg_base64,
+        base_css,
+        crop_css,
+        crop_css.is_some(),
+        boxes,
+        draw_som,
+        out_path,
+        entry,
+        prior,
+        stream,
+        (None, None),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_screenshot_with_guard_cursors(
+    jpeg_base64: &str,
+    base_css: (f64, f64, f64, f64),
+    crop_css: Option<(f64, f64, f64, f64)>,
+    is_zoomed: bool,
+    boxes: &[SomBox],
+    draw_som: bool,
+    out_path: &Path,
+    entry: &mut serde_json::Value,
+    prior: Option<&crate::visual_guard::Delivered>,
+    stream: Option<String>,
+    cursors_css: (Option<[f64; 2]>, Option<[f64; 2]>),
+) -> Result<(ShotMapping, Option<crate::visual_guard::Delivered>), String> {
     use base64::Engine;
     use serde_json::json;
     let (bx, by, vw, vh) = (base_css.0, base_css.1, base_css.2.max(1.0), base_css.3.max(1.0));
     let b64_hash = raw_bytes_hash(jpeg_base64.as_bytes());
 
     // Pre-decode shortcut: identical base64 payload + identical geometry + identical SoM signature -> skip base64::decode completely!
-    if crop_css.is_none() {
+    if crop_css.is_none() && !is_zoomed {
         if let (Some(stream_name), Some(p)) = (stream.as_ref(), prior) {
             if p.stream == *stream_name
                 && p.path.exists()
@@ -198,17 +314,20 @@ pub(crate) fn process_screenshot_with_guard(
         Some(b64_hash),
         base_css,
         crop_css,
+        is_zoomed,
         boxes,
         draw_som,
         out_path,
         entry,
         prior,
         stream,
+        cursors_css,
     )
 }
 
 /// Processes raw JPEG bytes directly (used by binary WebSocket frames with zero base64 overhead).
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn process_screenshot_bytes_with_guard(
     raw: &[u8],
     base_css: (f64, f64, f64, f64),
@@ -220,7 +339,24 @@ pub(crate) fn process_screenshot_bytes_with_guard(
     prior: Option<&crate::visual_guard::Delivered>,
     stream: Option<String>,
 ) -> Result<(ShotMapping, Option<crate::visual_guard::Delivered>), String> {
-    process_screenshot_bytes_inner(raw, None, base_css, crop_css, boxes, draw_som, out_path, entry, prior, stream)
+    process_screenshot_bytes_inner(raw, None, base_css, crop_css, crop_css.is_some(), boxes, draw_som, out_path, entry, prior, stream, (None, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_screenshot_bytes_with_guard_cursors(
+    raw: &[u8],
+    base_css: (f64, f64, f64, f64),
+    crop_css: Option<(f64, f64, f64, f64)>,
+    is_zoomed: bool,
+    boxes: &[SomBox],
+    draw_som: bool,
+    out_path: &Path,
+    entry: &mut serde_json::Value,
+    prior: Option<&crate::visual_guard::Delivered>,
+    stream: Option<String>,
+    cursors_css: (Option<[f64; 2]>, Option<[f64; 2]>),
+) -> Result<(ShotMapping, Option<crate::visual_guard::Delivered>), String> {
+    process_screenshot_bytes_inner(raw, None, base_css, crop_css, is_zoomed, boxes, draw_som, out_path, entry, prior, stream, cursors_css)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -229,19 +365,22 @@ fn process_screenshot_bytes_inner(
     b64_hash: Option<u64>,
     base_css: (f64, f64, f64, f64),
     crop_css: Option<(f64, f64, f64, f64)>,
+    is_zoomed: bool,
     boxes: &[SomBox],
     draw_som: bool,
     out_path: &Path,
     entry: &mut serde_json::Value,
     prior: Option<&crate::visual_guard::Delivered>,
     stream: Option<String>,
+    cursors_css: (Option<[f64; 2]>, Option<[f64; 2]>),
 ) -> Result<(ShotMapping, Option<crate::visual_guard::Delivered>), String> {
     use serde_json::json;
     let (bx, by, vw, vh) = (base_css.0, base_css.1, base_css.2.max(1.0), base_css.3.max(1.0));
     let raw_hash = raw_bytes_hash(raw);
+    let effective_zoomed = is_zoomed || crop_css.is_some();
 
     // Zero-decode fast path when stream guard is active, no crop, disk file exists, and raw JPEG bytes + SoM signature match prior frame.
-    if crop_css.is_none() {
+    if crop_css.is_none() && !effective_zoomed {
         if let (Some(stream_name), Some(p)) = (stream.as_ref(), prior) {
             if p.stream == *stream_name
                 && p.path.exists()
@@ -249,12 +388,7 @@ fn process_screenshot_bytes_inner(
             {
                 if let Ok((src_w, src_h)) = image::ImageReader::with_format(std::io::Cursor::new(raw), ImageFormat::Jpeg).into_dimensions() {
                     if src_w > 0 && src_h > 0 {
-                        let scale = crate::lyra::bridge::vision_scale(src_w as f64, src_h as f64);
-                        let (out_w, out_h) = if scale < 1.0 {
-                            (((src_w as f64 * scale).round() as u32).max(1), ((src_h as f64 * scale).round() as u32).max(1))
-                        } else {
-                            (src_w, src_h)
-                        };
+                        let (out_w, out_h) = compute_target_dimensions(src_w, src_h, vw, vh, effective_zoomed);
                         let som_sig = if draw_som && !boxes.is_empty() {
                             som_signature(boxes, out_w, out_h, (bx, by, vw, vh))
                         } else {
@@ -292,10 +426,10 @@ fn process_screenshot_bytes_inner(
         }
     }
 
-    // Zero-reencode fast path when no stream guard is active, no crop, no SoM badges, and already within vision cap.
+    // Zero-reencode fast path when no stream guard is active, no crop, no SoM badges, and already exact target dimensions.
     if stream.is_none() && crop_css.is_none() && (!draw_som || boxes.is_empty()) {
         if let Ok((w, h)) = image::ImageReader::with_format(std::io::Cursor::new(raw), ImageFormat::Jpeg).into_dimensions() {
-            if w > 0 && h > 0 && crate::lyra::bridge::vision_scale(w as f64, h as f64) >= 1.0 {
+            if w > 0 && h > 0 && compute_target_dimensions(w, h, vw, vh, effective_zoomed) == (w, h) {
                 let path = out_path.with_extension("jpg");
                 std::fs::write(&path, raw).map_err(|e| e.to_string())?;
                 if entry.is_object() {
@@ -356,10 +490,8 @@ fn process_screenshot_bytes_inner(
     };
 
     let (cw, ch) = cropped.dimensions();
-    let scale = crate::lyra::bridge::vision_scale(cw as f64, ch as f64);
-    let plain: RgbaImage = if scale < 1.0 {
-        let nw = ((cw as f64 * scale).round() as u32).max(1);
-        let nh = ((ch as f64 * scale).round() as u32).max(1);
+    let (nw, nh) = compute_target_dimensions(cw, ch, css_w, css_h, effective_zoomed);
+    let mut plain: RgbaImage = if (nw, nh) != (cw, ch) {
         cropped.resize_exact(nw, nh, FilterType::Triangle).into_rgba8()
     } else {
         cropped.to_rgba8()
@@ -374,13 +506,52 @@ fn process_screenshot_bytes_inner(
 
     if let Some(ref stream_name) = stream {
         let basis = json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig, raw_hash, b64_hash.unwrap_or(0)]);
-        let same = prior.filter(|p| {
+        let prev_cursor_rect = cursors_css
+            .0
+            .and_then(|c| cursor_pixel_rect(c, (css_x, css_y, css_w, css_h), out_w, out_h));
+        let curr_cursor_rect = cursors_css
+            .1
+            .and_then(|c| cursor_pixel_rect(c, (css_x, css_y, css_w, css_h), out_w, out_h));
+
+        let same = if let Some(p) = prior.filter(|p| {
             p.stream == *stream_name
                 && p.path.exists()
                 && basis_geometry_matches(&p.basis, &basis)
-                && crate::visual_guard::changed_tiles(&p.seen, &plain, None)
-                    .is_some_and(|c| !c.contains(&true))
-        });
+                && p.seen.dimensions() == (out_w, out_h)
+        }) {
+            // Mask both the previous cursor position (patch ~11KB from p.seen temporarily) and current cursor position
+            // so moving #__nova-cursor-host on an unchanged page never defeats visual_guard or StuckLoopDetector!
+            let mut saved_patch: Vec<u8> = Vec::new();
+            if let Some(pr) = prev_cursor_rect {
+                let stride = (out_w as usize) * 4;
+                let row_bytes = ((pr.right - pr.left) as usize) * 4;
+                saved_patch.reserve(row_bytes * ((pr.bottom - pr.top) as usize));
+                let plain_raw: &mut [u8] = plain.as_mut();
+                let seen_raw = p.seen.as_raw();
+                for y in pr.top as usize..pr.bottom as usize {
+                    let off = y * stride + (pr.left as usize) * 4;
+                    saved_patch.extend_from_slice(&plain_raw[off..off + row_bytes]);
+                    plain_raw[off..off + row_bytes].copy_from_slice(&seen_raw[off..off + row_bytes]);
+                }
+            }
+            let tiles_unchanged = crate::visual_guard::changed_tiles(&p.seen, &plain, curr_cursor_rect)
+                .is_some_and(|c| !c.contains(&true));
+            if !tiles_unchanged && !saved_patch.is_empty() {
+                if let Some(pr) = prev_cursor_rect {
+                    let stride = (out_w as usize) * 4;
+                    let row_bytes = ((pr.right - pr.left) as usize) * 4;
+                    let plain_raw: &mut [u8] = plain.as_mut();
+                    for (idx, y) in (pr.top as usize..pr.bottom as usize).enumerate() {
+                        let off = y * stride + (pr.left as usize) * 4;
+                        let src_off = idx * row_bytes;
+                        plain_raw[off..off + row_bytes].copy_from_slice(&saved_patch[src_off..src_off + row_bytes]);
+                    }
+                }
+            }
+            tiles_unchanged.then_some(p)
+        } else {
+            None
+        };
         if let Some(p) = same {
             if entry.is_object() {
                 entry["unchanged"] = json!(true);
@@ -414,19 +585,19 @@ fn process_screenshot_bytes_inner(
         }
     }
 
-    let seen_copy = stream.as_ref().map(|_| plain.clone());
-    let mut annotated = plain;
+    // Zero-extra-RGBA-clone path: convert plain -> RGB8 once, draw SoM badges directly onto RGB8,
+    // and move `plain` straight into `Arc<RgbaImage>` (saves 4.56MB clone per frame!).
+    let mut rgb = rgba_to_rgb_vec(plain.as_raw());
     if draw_som && !boxes.is_empty() {
-        draw_som_overlay(&mut annotated, boxes, (css_x, css_y, css_w, css_h));
+        draw_som_rgb(&mut rgb, out_w, out_h, boxes, (css_x, css_y, css_w, css_h));
     }
 
     let path = out_path.with_extension("jpg");
-    let rgb = image::DynamicImage::ImageRgba8(annotated).to_rgb8();
     let mut encoded = Vec::with_capacity((out_w as usize * out_h as usize) / 8);
     // Call non-generic `JpegEncoder::encode` with Rgb8 so NovaDev runs inside `image` crate's opt-level=3 code.
     let mut encoder = JpegEncoder::new_with_quality(&mut encoded, 85);
     encoder
-        .encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
+        .encode(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("JPEG 编码失败：{e}"))?;
     std::fs::write(&path, &encoded).map_err(|e| e.to_string())?;
 
@@ -443,15 +614,12 @@ fn process_screenshot_bytes_inner(
         }
     }
 
-    let delivered = match (stream, seen_copy) {
-        (Some(stream_name), Some(seen)) => Some(crate::visual_guard::Delivered {
-            stream: stream_name,
-            basis: json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig, raw_hash, b64_hash.unwrap_or(0)]),
-            path: path.clone(),
-            seen: std::sync::Arc::new(seen),
-        }),
-        _ => None,
-    };
+    let delivered = stream.map(|stream_name| crate::visual_guard::Delivered {
+        stream: stream_name,
+        basis: json!([css_x, css_y, css_w, css_h, out_w, out_h, som_sig, raw_hash, b64_hash.unwrap_or(0)]),
+        path: path.clone(),
+        seen: std::sync::Arc::new(plain),
+    });
 
     Ok((
         ShotMapping {
@@ -465,6 +633,152 @@ fn process_screenshot_bytes_inner(
         },
         delivered,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_som_pill_slot(
+    id: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    pw: i32,
+    ph: i32,
+    w: i32,
+    h: i32,
+    placed: &[(i32, i32, i32, i32)],
+    compact_boxes: &[(u32, i32, i32, i32, i32)],
+) -> Option<(i32, i32)> {
+    if pw > w || ph > h {
+        return None;
+    }
+    let box_w = x1 - x0;
+    let box_h = y1 - y0;
+    let is_compact = box_w <= 56 || box_h <= 44;
+    let own_cx = (x0 + x1) / 2;
+    let own_cy = (y0 + y1) / 2;
+    let mid_x = (x0 + x1 - pw) / 2;
+    let mid_y = (y0 + y1 - ph) / 2;
+    let clamp_x = |px: i32| px.clamp(0, w - pw);
+
+    let mut raw_cands: Vec<(i32, i32)> = Vec::with_capacity(24);
+    if is_compact {
+        // Primary outside anchors: above-left / above-center / above-right + anti-overlap horizontal nudges
+        let y_above = y0 - ph - 1;
+        if y_above >= 0 && y_above + ph <= h {
+            for px in [
+                clamp_x(x0.saturating_sub(2)),
+                clamp_x(mid_x),
+                clamp_x(x1 - pw + 2),
+                clamp_x(x0 + 6),
+                clamp_x(x0 - 8),
+                clamp_x(x0 + 14),
+                clamp_x(x0 - 14),
+            ] {
+                raw_cands.push((px, y_above));
+            }
+        }
+        // Secondary outside anchors: below-left / below-center / below-right + horizontal nudges
+        let y_below = y1 + 1;
+        if y_below >= 0 && y_below + ph <= h {
+            for px in [
+                clamp_x(x0.saturating_sub(2)),
+                clamp_x(mid_x),
+                clamp_x(x1 - pw + 2),
+                clamp_x(x0 + 6),
+                clamp_x(x0 - 8),
+                clamp_x(x0 + 14),
+                clamp_x(x0 - 14),
+            ] {
+                raw_cands.push((px, y_below));
+            }
+        }
+        // Side outside anchors (left / right of icon)
+        let x_left = x0 - pw - 1;
+        if x_left >= 0 && x_left + pw <= w {
+            raw_cands.push((x_left, mid_y.clamp(0, h - ph)));
+            raw_cands.push((x_left, y0.clamp(0, h - ph)));
+        }
+        let x_right = x1 + 1;
+        if x_right >= 0 && x_right + pw <= w {
+            raw_cands.push((x_right, mid_y.clamp(0, h - ph)));
+            raw_cands.push((x_right, y0.clamp(0, h - ph)));
+        }
+        // Second-tier vertical offsets for dense multi-row icon palettes
+        let y_above2 = y0 - 2 * ph - 2;
+        if y_above2 >= 0 && y_above2 + ph <= h {
+            raw_cands.push((clamp_x(x0.saturating_sub(2)), y_above2));
+            raw_cands.push((clamp_x(mid_x), y_above2));
+        }
+        let y_below2 = y1 + ph + 2;
+        if y_below2 >= 0 && y_below2 + ph <= h {
+            raw_cands.push((clamp_x(x0.saturating_sub(2)), y_below2));
+            raw_cands.push((clamp_x(mid_x), y_below2));
+        }
+        // Emergency fallback ONLY when canvas is too small to fit any outside slot (e.g. 12×13 test canvas)
+        raw_cands.push((clamp_x(x0), y0.clamp(0, h - ph)));
+    } else {
+        // Large containers/inputs/cards: outside top-left or crisp inside corners (never dead-center)
+        let y_above = y0 - ph - 1;
+        if y_above >= 0 && y_above + ph <= h {
+            raw_cands.push((clamp_x(x0), y_above));
+        }
+        for (px, py) in [
+            (x0 + 2, y0 + 2),
+            (x1 - pw - 2, y0 + 2),
+            (x0 + 2, y1 - ph - 2),
+            (x1 - pw - 2, y1 - ph - 2),
+            (x0, y1 + 1),
+            (x0, y0),
+        ] {
+            let bx = clamp_x(px);
+            let by = py.clamp(0, h - ph);
+            raw_cands.push((bx, by));
+        }
+    }
+
+    raw_cands
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, (bx, by))| {
+            bx >= 0 && by >= 0 && bx + pw <= w && by + ph <= h && !overlaps(placed, bx, by, pw, ph)
+        })
+        .min_by_key(|&(rank, (bx, by))| {
+            let covers_own_center =
+                (bx..bx + pw).contains(&own_cx) && (by..by + ph).contains(&own_cy);
+            let covers_own_interior = is_compact
+                && bx < x1
+                && bx + pw > x0
+                && by < y1
+                && by + ph > y0;
+            let covers_other_center = compact_boxes.iter().any(|&(other, ol, ot, or_, ob)| {
+                let ocx = (ol + or_) / 2;
+                let ocy = (ot + ob) / 2;
+                other != id && (bx..bx + pw).contains(&ocx) && (by..by + ph).contains(&ocy)
+            });
+            let other_interior_hits = compact_boxes
+                .iter()
+                .filter(|&&(other, ol, ot, or_, ob)| {
+                    other != id
+                        && bx < (or_ - 1).max(ol + 1)
+                        && bx + pw > (ol + 1).min(or_)
+                        && by < (ob - 1).max(ot + 1)
+                        && by + ph > (ot + 1).min(ob)
+                })
+                .count();
+            let shares_x = bx < x1 && bx + pw > x0;
+            let shares_y = by < y1 && by + ph > y0;
+            let is_diagonal = !shares_x && !shares_y;
+            (
+                covers_own_center,
+                covers_own_interior,
+                covers_other_center,
+                other_interior_hits,
+                is_diagonal,
+                rank,
+            )
+        })
+        .map(|(_, pos)| pos)
 }
 
 /// Crate-agnostic entrypoint for drawing `[1][2]` SoM badges directly onto any tightly-packed RGBA8 buffer in-place.
@@ -506,10 +820,10 @@ pub(crate) fn draw_som_raw(rgba: &mut [u8], width: u32, height: u32, boxes: &[So
         mapped.push((b.id, cx0, cy0, cx1, cy1, fill));
     }
 
-    let small: Vec<(u32, i32, i32)> = mapped
+    let compact_boxes: Vec<(u32, i32, i32, i32, i32)> = mapped
         .iter()
-        .filter(|(_, l, t, r, b, _)| r - l <= 56 && b - t <= 28)
-        .map(|&(id, l, t, r, b, _)| (id, (l + r) / 2, (t + b) / 2))
+        .filter(|(_, l, t, r, b, _)| r - l <= 56 || b - t <= 44)
+        .map(|&(id, l, t, r, b, _)| (id, l, t, r, b))
         .collect();
 
     for (id, x0, y0, x1, y1, fill) in mapped {
@@ -517,44 +831,8 @@ pub(crate) fn draw_som_raw(rgba: &mut [u8], width: u32, height: u32, boxes: &[So
         let digits = label.len() as i32;
         let pw = digits * (GLYPH_W + 1) - 1 + 6;
         let ph = GLYPH_H + 4;
-        if pw > w || ph > h {
-            continue;
-        }
-
-        let cx = (x0 + x1 - pw) / 2;
-        let cy = (y0 + y1 - ph) / 2;
-        let candidates = [
-            // Primary ring: corners & tight edges
-            (x0 - 1, y0 - ph + 1),
-            (x0, y0),
-            (x1 - pw + 1, y0 - ph + 1),
-            (x0 - 1, y1),
-            (x1 - pw, y0),
-            (x0 - pw, y0),
-            (x1, y0),
-            (x1 - pw + 1, y1),
-            // Secondary ring: centered & stepped offsets for dense toolbars/tables (still strictly non-overlapping)
-            (cx, y0 - ph),
-            (cx, y1 + 1),
-            (cx, cy),
-            (x0, y0 - 2 * ph),
-            (x0, y1 + ph + 1),
-            (x0 + pw + 1, y0 - ph + 1),
-            (x0 - pw - 1, y0 - ph + 1),
-            (x1 + 1, y1 - ph),
-            (x0 - pw - 1, y1 - ph),
-        ];
-        if let Some((bx, by)) = candidates
-            .into_iter()
-            .map(|(px, py)| (px.clamp(0, w - pw), py.clamp(0, h - ph)))
-            .filter(|&(bx, by)| !overlaps(&placed, bx, by, pw, ph))
-            .min_by_key(|&(bx, by)| {
-                let covers_small = small
-                    .iter()
-                    .any(|&(other, scx, scy)| other != id && (bx..bx + pw).contains(&scx) && (by..by + ph).contains(&scy));
-                let dist = (bx + pw / 2 - (x0 + x1) / 2).abs() + (by + ph / 2 - (y0 + y1) / 2).abs();
-                (covers_small, dist)
-            })
+        if let Some((bx, by)) =
+            choose_som_pill_slot(id, x0, y0, x1, y1, pw, ph, w, h, &placed, &compact_boxes)
         {
             placed.push((bx, by, bx + pw, by + ph));
             draw_pill_badge_raw(rgba, w, h, bx, by, pw, ph, &label, fill, border, text);
@@ -563,9 +841,114 @@ pub(crate) fn draw_som_raw(rgba: &mut [u8], width: u32, height: u32, boxes: &[So
 }
 
 /// Draw crisp subtle element outlines + collision-avoiding `[id]` pill badges onto `img`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn draw_som_overlay(img: &mut RgbaImage, boxes: &[SomBox], css_view: (f64, f64, f64, f64)) {
     let (w, h) = img.dimensions();
     draw_som_raw(img.as_mut(), w, h, boxes, css_view);
+}
+
+/// Draw crisp SoM badges directly onto a tightly-packed 3-byte RGB8 buffer (zero RGBA roundtrip).
+pub(crate) fn draw_som_rgb(rgb: &mut [u8], width: u32, height: u32, boxes: &[SomBox], css_view: (f64, f64, f64, f64)) {
+    let (w, h) = (width as i32, height as i32);
+    if boxes.is_empty() || w <= 0 || h <= 0 || rgb.len() < (width as usize * height as usize * 3) {
+        return;
+    }
+    let (vx, vy, vw, vh) = css_view;
+    let sx = w as f64 / vw.max(1.0);
+    let sy = h as f64 / vh.max(1.0);
+    const PALETTE: [(Rgba<u8>, Rgba<u8>); 4] = [
+        (Rgba([49, 46, 129, 236]), Rgba([79, 70, 229, 108])),
+        (Rgba([6, 78, 59, 236]), Rgba([16, 185, 129, 108])),
+        (Rgba([136, 19, 55, 236]), Rgba([225, 29, 72, 108])),
+        (Rgba([12, 74, 110, 236]), Rgba([14, 165, 233, 108])),
+    ];
+    let border = Rgba([255, 255, 255, 245]);
+    let text = Rgba([255, 255, 255, 255]);
+
+    let mut placed: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(boxes.len());
+    let mut mapped = Vec::with_capacity(boxes.len());
+    for b in boxes {
+        let cx0 = (((b.rect[0] - vx) * sx).round() as i32).clamp(0, w - 1);
+        let cy0 = (((b.rect[1] - vy) * sy).round() as i32).clamp(0, h - 1);
+        let cx1 = (((b.rect[0] + b.rect[2] - vx) * sx).round() as i32).clamp(0, w - 1);
+        let cy1 = (((b.rect[1] + b.rect[3] - vy) * sy).round() as i32).clamp(0, h - 1);
+        if cx1 - cx0 < 4 || cy1 - cy0 < 4 {
+            continue;
+        }
+        let (fill, outline) = PALETTE[(b.id as usize) % PALETTE.len()];
+        for x in cx0..=cx1 {
+            blend_px_rgb(rgb, w, h, x, cy0, outline);
+            blend_px_rgb(rgb, w, h, x, cy1, outline);
+        }
+        for y in (cy0 + 1)..cy1 {
+            blend_px_rgb(rgb, w, h, cx0, y, outline);
+            blend_px_rgb(rgb, w, h, cx1, y, outline);
+        }
+        mapped.push((b.id, cx0, cy0, cx1, cy1, fill));
+    }
+
+    let compact_boxes: Vec<(u32, i32, i32, i32, i32)> = mapped
+        .iter()
+        .filter(|(_, l, t, r, b, _)| r - l <= 56 || b - t <= 44)
+        .map(|&(id, l, t, r, b, _)| (id, l, t, r, b))
+        .collect();
+
+    for (id, x0, y0, x1, y1, fill) in mapped {
+        let label = id.to_string();
+        let digits = label.len() as i32;
+        let pw = digits * (GLYPH_W + 1) - 1 + 6;
+        let ph = GLYPH_H + 4;
+        if let Some((bx, by)) =
+            choose_som_pill_slot(id, x0, y0, x1, y1, pw, ph, w, h, &placed, &compact_boxes)
+        {
+            placed.push((bx, by, bx + pw, by + ph));
+            for dy in 0..ph {
+                for dx in 0..pw {
+                    let corner = (dx == 0 || dx == pw - 1) && (dy == 0 || dy == ph - 1);
+                    if corner {
+                        continue;
+                    }
+                    let is_border = dx == 0 || dx == pw - 1 || dy == 0 || dy == ph - 1
+                        || ((dx == 1 || dx == pw - 2) && (dy == 1 || dy == ph - 2));
+                    blend_px_rgb(rgb, w, h, bx + dx, by + dy, if is_border { border } else { fill });
+                }
+            }
+            let mut cursor_x = bx + 3;
+            let cursor_y = by + 2;
+            for ch in label.bytes() {
+                if let Some(glyph) = digit_glyph(ch) {
+                    for (row, &bits) in glyph.iter().enumerate() {
+                        for col in 0..GLYPH_W {
+                            if (bits >> (GLYPH_W - 1 - col)) & 1 != 0 {
+                                blend_px_rgb(rgb, w, h, cursor_x + col, cursor_y + row as i32, text);
+                            }
+                        }
+                    }
+                    cursor_x += GLYPH_W + 1;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn blend_px_rgb(rgb: &mut [u8], w: i32, h: i32, x: i32, y: i32, src: Rgba<u8>) {
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return;
+    }
+    let a = src[3] as u32;
+    if a == 0 {
+        return;
+    }
+    let idx = ((y * w + x) * 3) as usize;
+    if a == 255 {
+        rgb[idx..idx + 3].copy_from_slice(&src.0[..3]);
+        return;
+    }
+    let inv = 255 - a;
+    rgb[idx] = ((src[0] as u32 * a + rgb[idx] as u32 * inv) / 255) as u8;
+    rgb[idx + 1] = ((src[1] as u32 * a + rgb[idx + 1] as u32 * inv) / 255) as u8;
+    rgb[idx + 2] = ((src[2] as u32 * a + rgb[idx + 2] as u32 * inv) / 255) as u8;
 }
 
 fn overlaps(placed: &[(i32, i32, i32, i32)], x: i32, y: i32, w: i32, h: i32) -> bool {
@@ -813,5 +1196,208 @@ mod tests {
         ).unwrap();
         assert!(eb2["unchanged"].is_null(), "deleted cached file must trigger fresh encode");
         assert!(m_regen.path.exists());
+    }
+
+    #[test]
+    fn guard_masks_old_and_new_virtual_cursor_rects_so_static_page_stays_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let draw_fake_cursor = |cx: u32, cy: u32| -> Vec<u8> {
+            let mut img = RgbaImage::from_pixel(640, 400, Rgba([245, 247, 250, 255]));
+            for y in cy..((cy + 26).min(400)) {
+                for x in cx..((cx + 22).min(640)) {
+                    img.put_pixel(x, y, Rgba([15, 23, 42, 255]));
+                }
+            }
+            let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+            let mut raw = Vec::new();
+            JpegEncoder::new_with_quality(&mut raw, 92)
+                .encode(rgb.as_raw(), 640, 400, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            raw
+        };
+        let raw1 = draw_fake_cursor(120, 140);
+        let raw2 = draw_fake_cursor(420, 260);
+        let mut e1 = serde_json::json!({});
+        let (_, d1) = process_screenshot_bytes_with_guard_cursors(
+            &raw1,
+            (0.0, 0.0, 640.0, 400.0),
+            None,
+            false,
+            &[],
+            false,
+            &dir.path().join("c1"),
+            &mut e1,
+            None,
+            Some("H9:viewport".into()),
+            (None, Some([120.0, 140.0])),
+        )
+        .unwrap();
+        let d1 = d1.unwrap();
+
+        let mut e2 = serde_json::json!({});
+        let (_, _) = process_screenshot_bytes_with_guard_cursors(
+            &raw2,
+            (0.0, 0.0, 640.0, 400.0),
+            None,
+            false,
+            &[],
+            false,
+            &dir.path().join("c2"),
+            &mut e2,
+            Some(&d1),
+            Some("H9:viewport".into()),
+            (Some([120.0, 140.0]), Some([420.0, 260.0])),
+        )
+        .unwrap();
+        assert_eq!(e2["unchanged"], true, "moving only the virtual cursor on an identical page must stay unchanged=true");
+    }
+
+    #[test]
+    fn compact_icon_pills_anchor_outside_leaving_center_graphic_unoccluded() {
+        let sentinel = Rgba([17, 134, 219, 255]);
+        let mut img = RgbaImage::from_pixel(400, 200, Rgba([248, 248, 250, 255]));
+        // Row of 5 compact `16×16` toolbar icons (`[7] 🔍`, `[12] 😊`, `[31]`, `[32]`, `[30]`) + top-edge icon (`y=3`)
+        let icons = vec![
+            SomBox { id: 7, rect: [60.0, 120.0, 16.0, 16.0] },
+            SomBox { id: 12, rect: [84.0, 120.0, 16.0, 16.0] },
+            SomBox { id: 31, rect: [108.0, 120.0, 16.0, 16.0] },
+            SomBox { id: 32, rect: [132.0, 120.0, 16.0, 16.0] },
+            SomBox { id: 30, rect: [156.0, 120.0, 16.0, 16.0] },
+            SomBox { id: 9, rect: [240.0, 3.0, 18.0, 18.0] },
+        ];
+        for b in &icons {
+            let cx = (b.rect[0] + b.rect[2] * 0.5) as u32;
+            let cy = (b.rect[1] + b.rect[3] * 0.5) as u32;
+            for dy in -2..=2i32 {
+                for dx in -2..=2i32 {
+                    img.put_pixel((cx as i32 + dx) as u32, (cy as i32 + dy) as u32, sentinel);
+                }
+            }
+        }
+        let mut rgb = rgba_to_rgb_vec(img.as_raw());
+        draw_som_overlay(&mut img, &icons, (0.0, 0.0, 400.0, 200.0));
+        draw_som_rgb(&mut rgb, 400, 200, &icons, (0.0, 0.0, 400.0, 200.0));
+
+        for b in &icons {
+            let cx = (b.rect[0] + b.rect[2] * 0.5) as u32;
+            let cy = (b.rect[1] + b.rect[3] * 0.5) as u32;
+            assert_eq!(
+                *img.get_pixel(cx, cy),
+                sentinel,
+                "RGBA SoM pill must NEVER occlude compact icon center ({cx},{cy}) for id={}",
+                b.id
+            );
+            let rgb_idx = ((cy * 400 + cx) * 3) as usize;
+            assert_eq!(
+                &rgb[rgb_idx..rgb_idx + 3],
+                &sentinel.0[..3],
+                "RGB SoM pill must NEVER occlude compact icon center ({cx},{cy}) for id={}",
+                b.id
+            );
+        }
+        // Verify `[7]` pill WAS drawn right above `y0 = 120` (`y in 106..119`) and `[9]` (at `y=3`) flipped below `y1 = 21`!
+        let above_7_changed = (106..119).any(|y| (58..78).any(|x| *img.get_pixel(x, y) != Rgba([248, 248, 250, 255])));
+        assert!(above_7_changed, "id=7 pill must be anchored cleanly above the icon");
+        let below_9_changed = (22..35).any(|y| (238..260).any(|x| *img.get_pixel(x, y) != Rgba([248, 248, 250, 255])));
+        assert!(below_9_changed, "top-edge id=9 pill must flip cleanly below y1+1 instead of clamping onto icon center");
+    }
+
+    #[test]
+    fn hidpi_full_viewport_caps_to_exact_1to1_css_pixels_while_oversized_and_zoom_scale_cleanly() {
+        // 1. 1440x709 CSS at DPR=2 (2880x1418) -> EXACT 1:1 CSS pixels 1440x709 (eliminates 1.061x 1528x752 drift!).
+        assert_eq!(compute_target_dimensions(2880, 1418, 1440.0, 709.0, false), (1440, 709));
+        // Fractional DPR=1.25 (1800x887) & DPR=1.5 (2160x1064) also land on exact 1440x709!
+        assert_eq!(compute_target_dimensions(1800, 887, 1440.0, 709.0, false), (1440, 709));
+        assert_eq!(compute_target_dimensions(2160, 1064, 1440.0, 709.0, false), (1440, 709));
+
+        // 2. Oversized 2000x1200 viewport (DPR=2 or DPR=1) still scales down proportionally within <= 1568 vision cap.
+        let (ow, oh) = compute_target_dimensions(4000, 2400, 2000.0, 1200.0, false);
+        assert!(ow <= 1568 && oh <= 1568, "oversized viewport must fit vision max_edge: {ow}x{oh}");
+        assert_eq!((ow, oh), compute_target_dimensions(2000, 1200, 2000.0, 1200.0, false));
+        assert!(((ow as f64 / oh as f64) - (2000.0 / 1200.0)).abs() < 0.01);
+
+        // 3. Optical GPU zoom crop (is_zoomed=true) stays crisp HiDPI (735x258 covering 260x88 CSS), NOT shrunk to 260x88!
+        assert_eq!(compute_target_dimensions(735, 258, 260.0, 88.0, true), (735, 258));
+        // Huge zoom crop still respects vision cap.
+        let (zw, zh) = compute_target_dimensions(2400, 1200, 800.0, 400.0, true);
+        assert!(zw <= 1568 && zh <= 1568 && zw > 800, "large zoom crop stays high-res within cap: {zw}x{zh}");
+
+        // 4. End-to-end JPEG encode of a 2880x1418 (DPR=2) capture on 1440x709 CSS viewport yields exact 1440x709 ShotMapping!
+        let dir = tempfile::tempdir().unwrap();
+        let canvas = RgbaImage::from_pixel(2880, 1418, Rgba([244, 247, 250, 255]));
+        let rgb = image::DynamicImage::ImageRgba8(canvas).to_rgb8();
+        let mut raw = Vec::new();
+        JpegEncoder::new_with_quality(&mut raw, 75)
+            .encode(rgb.as_raw(), 2880, 1418, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut entry = serde_json::json!({});
+        let (map, _) = process_screenshot_bytes_with_guard_cursors(
+            &raw,
+            (0.0, 0.0, 1440.0, 709.0),
+            None,
+            false,
+            &[],
+            false,
+            &dir.path().join("hidpi-full"),
+            &mut entry,
+            None,
+            None,
+            (None, None),
+        )
+        .unwrap();
+        assert_eq!((map.pixel_width, map.pixel_height), (1440, 709));
+        assert_eq!(map.css_to_image(759.0, 194.0), (759, 194));
+        assert_eq!(map.image_to_css(759.0, 194.0).unwrap(), (759.0, 194.0));
+    }
+
+    #[test]
+    fn stacked_compact_dropdown_rows_keep_ascending_non_diagonal_pills() {
+        let (pw, ph) = (GLYPH_W + 6, GLYPH_H + 4);
+        // 1. Bounded 3-row 69x34 dropdown (`Day [1]`, `Week [2]`, `Month [3]`) right below a trigger box
+        //    and near the bottom canvas edge: every pill must sit beside its own row with cy1 < cy2 < cy3.
+        let trigger = (99u32, 100, 46, 169, 80);
+        let rows = [
+            (1u32, 100, 80, 169, 114),
+            (2u32, 100, 114, 169, 148),
+            (3u32, 100, 148, 169, 182),
+        ];
+        let compact_bounded = [trigger, rows[0], rows[1], rows[2]];
+        let mut placed = Vec::new();
+        let mut centers = Vec::new();
+        for &(id, x0, y0, x1, y1) in &rows {
+            let (bx, by) = choose_som_pill_slot(id, x0, y0, x1, y1, pw, ph, 400, 190, &placed, &compact_bounded)
+                .expect("pill slot");
+            assert!(
+                by < y1 && by + ph > y0,
+                "row [{id}] pill ({bx},{by},{pw}x{ph}) must vertically overlap its own row y={y0}..{y1}"
+            );
+            placed.push((bx, by, bx + pw, by + ph));
+            centers.push(by * 2 + ph);
+        }
+        assert!(
+            centers[0] < centers[1] && centers[1] < centers[2],
+            "pill vertical centers must be strictly ascending, got {centers:?}"
+        );
+
+        // 2. Open-canvas 3-row 69x34 stack with `Week`'s upper-left diagonal occupied (exact [2]/[3] swap repro):
+        //    `Week [2]` must pick its left slot instead of diagonal `(x0 - 14, y_below)` beside `Month`.
+        let mut placed_open = vec![(86, 100, 86 + pw, 100 + ph)];
+        let mut open_centers = Vec::new();
+        for &(id, x0, y0, x1, y1) in &rows {
+            let (bx, by) = choose_som_pill_slot(id, x0, y0, x1, y1, pw, ph, 400, 260, &placed_open, &rows)
+                .expect("open pill slot");
+            let shares_x = bx < x1 && bx + pw > x0;
+            let shares_y = by < y1 && by + ph > y0;
+            assert!(shares_x || shares_y, "row [{id}] pill ({bx},{by}) must not be diagonal");
+            if id == 2 {
+                assert!(by < y1 && by + ph > y0, "middle row [2] must overlap its own row y={y0}..{y1}");
+            }
+            placed_open.push((bx, by, bx + pw, by + ph));
+            open_centers.push(by * 2 + ph);
+        }
+        assert!(
+            open_centers[0] < open_centers[1] && open_centers[1] < open_centers[2],
+            "open-canvas pill vertical centers must stay ascending, got {open_centers:?}"
+        );
     }
 }

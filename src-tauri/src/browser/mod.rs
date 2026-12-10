@@ -58,6 +58,16 @@ pub(crate) fn is_headless_for(owner: &str) -> bool {
     engine::is_headless_for(owner)
 }
 
+#[allow(dead_code)]
+pub(crate) async fn execute_tool(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    owner: &str,
+) -> Result<Value, String> {
+    execute_tool_cancellable(root, name, args, owner, None).await
+}
+
 pub(crate) async fn execute_tool_cancellable(
     root: &Path,
     name: &str,
@@ -106,6 +116,8 @@ pub(crate) async fn collect_extension_status_summary(app: &AppHandle) -> Value {
             || extensions.iter().any(|e| e["outdated"] == true));
     let summary = json!({
         "connected": connected,
+        "listenPort": ext_ws::listen_port(app),
+        "chromiumRunning": ext_ws::is_chromium_running(),
         "incognitoAllowed": incognito_allowed,
         "version": installed_version,
         "installedVersion": installed_version,

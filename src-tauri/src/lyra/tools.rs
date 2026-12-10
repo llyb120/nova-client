@@ -215,12 +215,23 @@ fn text_of(value: &Value) -> String {
 }
 
 /// 应用 Reasonix 工具结果治理：超限归档 + 首尾截断 + OpenAI 硬上限。
-// Keep browser JSON parseable; shed repeated DOM detail before IDs and decisions.
+// Keep browser JSON parseable; shed repeated DOM detail before IDs, handoffs, and up to 16KB clipboard TSV/text.
 pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String {
-    fn bounded(value: &Value, limit: usize, key: &str) -> Value {
+    const CLIPBOARD_PRESERVE_CHARS: usize = 16_384;
+    fn bounded(value: &Value, limit: usize, key: &str, parent_key: &str) -> Value {
         match value {
             Value::Object(map) => {
-                let mut out: serde_json::Map<String, Value> = map.iter().map(|(k,v)| (k.clone(), bounded(v,limit,k))).collect();
+                let mut out: serde_json::Map<String, Value> = map
+                    .iter()
+                    .filter(|(k, _)| !(parent_key == "images" && k.as_str() == "ignoredRegions"))
+                    .filter_map(|(k, v)| {
+                        if k == "actionReceipts" {
+                            slim_action_receipts(v).map(|kept| (k.clone(), bounded(&kept, limit, k, key)))
+                        } else {
+                            Some((k.clone(), bounded(v, limit, k, key)))
+                        }
+                    })
+                    .collect();
                 if let Some(rows) = out.get("rows").and_then(Value::as_array) {
                     let count = rows.len();
                     if map.get("rows").and_then(Value::as_array).is_some_and(|r| r.len() > count) {
@@ -228,7 +239,10 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                         out.insert("previewTruncated".into(), json!(true));
                     }
                 }
-                if ["items","text","headings","elements"].iter().any(|key| out.get(*key) != map.get(*key)) {
+                if ["items", "text", "headings", "elements"]
+                    .iter()
+                    .any(|k| out.get(*k) != map.get(*k))
+                {
                     out.insert("inlineTruncated".into(), json!(true));
                 }
                 Value::Object(out)
@@ -239,7 +253,13 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                     "rows" => (limit / 400).max(1),
                     _ => values.len(),
                 };
-                Value::Array(values.iter().take(count).map(|v| bounded(v,limit,if key == "rows" { "cells" } else { key })).collect())
+                Value::Array(
+                    values
+                        .iter()
+                        .take(count)
+                        .map(|v| bounded(v, limit, if key == "rows" { "cells" } else { key }, key))
+                        .collect(),
+                )
             }
             Value::String(text) if key == "elements" && text.chars().count() > limit => {
                 let mut kept = String::new();
@@ -247,37 +267,221 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                     if !kept.is_empty() && kept.chars().count() + line.chars().count() + 1 > limit {
                         break;
                     }
-                    if !kept.is_empty() { kept.push('\n'); }
+                    if !kept.is_empty() {
+                        kept.push('\n');
+                    }
                     kept.push_str(line);
-                    if kept.chars().count() >= limit { break; }
+                    if kept.chars().count() >= limit {
+                        break;
+                    }
                 }
                 json!(format!("{kept}\n…[compacted]"))
             }
-            Value::String(text) if matches!(key,"text" | "name" | "region" | "action" | "evidence") && text.chars().count() > limit =>
-                json!(format!("{}…[compacted]",text.chars().take(limit).collect::<String>())),
+            Value::String(text) if parent_key == "clipboard" && key == "text" => {
+                if text.chars().count() > CLIPBOARD_PRESERVE_CHARS {
+                    json!(format!(
+                        "{}…[compacted]",
+                        text.chars().take(CLIPBOARD_PRESERVE_CHARS).collect::<String>()
+                    ))
+                } else {
+                    value.clone()
+                }
+            }
+            Value::String(text)
+                if matches!(key, "text" | "name" | "region" | "action" | "evidence")
+                    && text.chars().count() > limit =>
+            {
+                json!(format!("{}…[compacted]", text.chars().take(limit).collect::<String>()))
+            }
             _ => value.clone(),
         }
     }
     let mut limit = 4000;
     loop {
-        let mut compact = bounded(value,limit,"");
+        let mut compact = bounded(value, limit, "", "");
         compact["contextCompacted"] = json!(true);
-        compact["nextRead"] = json!("Bounded preview: missing targets or rows are not absent. Use browser_view(query=...), jianlai_view(filter=...), documentPath or archivedToolOutput for exact evidence. Verify date, region and table sort independently; chart metric selection is not table sorting.");
+        compact["nextRead"] = json!("Bounded preview: missing targets or rows are not absent. Use browser_view(query=...), jianlai_view(filter=...), documentPath or archivedToolOutput for exact evidence.");
         let text = compact.to_string();
-        if text.len() <= max_bytes { return text; }
+        if text.len() <= max_bytes {
+            return text;
+        }
         if limit <= 125 {
-            // ponytail: exceptionally large metadata falls back to identifiers and run decisions;
+            // ponytail: exceptionally large metadata falls back to identifiers, handoff, clipboard, and run decisions;
             // full evidence is archived, never represented as a complete observation.
-            let mut fallback = json!({"contextCompacted":true,"evidenceOmitted":true,
-                "nextRead":"Read archivedToolOutput/documentPath before judging task completion."});
-            for key in ["status","ok","tab","url","title","snapshotId","basedOnSnapshotId","documentPath","archivedToolOutput",
-                "images","coordinateSpace","tabTag","browserId","completed","completedActions","actions","verification","vision","steps","altairRun",
-                "overlay","scrollHint","reason","inputAttempted","error","nextCall","nextArguments","nextTool"] {
-                if let Some(value) = compact.get(key) { fallback[key] = value.clone(); }
+            let mut fallback = json!({
+                "contextCompacted": true,
+                "evidenceOmitted": true,
+                "nextRead": "Read archivedToolOutput/documentPath before judging task completion."
+            });
+            for key in [
+                "status",
+                "ok",
+                "tab",
+                "url",
+                "title",
+                "snapshotId",
+                "basedOnSnapshotId",
+                "actionReceipts",
+                "documentPath",
+                "archivedToolOutput",
+                "images",
+                "coordinateSpace",
+                "viewportScreenRect",
+                "delta",
+                "handoff",
+                "tabTag",
+                "browserId",
+                "completed",
+                "completedActions",
+                "actions",
+                "actionNotice",
+                "executedNotice",
+                "enabledActions",
+                "verification",
+                "vision",
+                "steps",
+                "altairRun",
+                "overlay",
+                "scrollHint",
+                "reason",
+                "inputAttempted",
+                "errorCode",
+                "invalidationReason",
+                "error",
+                "nextCall",
+                "nextArguments",
+                "nextTool",
+            ] {
+                if let Some(v) = compact.get(key) {
+                    let val = match key {
+                        "images" => slim_visual_images(v),
+                        "actionReceipts" => match slim_action_receipts(v) {
+                            Some(kept) => kept,
+                            None => continue,
+                        },
+                        _ => v.clone(),
+                    };
+                    fallback[key] = val;
+                    if fallback.to_string().len() > max_bytes {
+                        if let Some(m) = fallback.as_object_mut() {
+                            m.remove(key);
+                        }
+                        if key == "delta" {
+                            if let Some(ea) = v.get("enabledActions").filter(|x| !x.is_null()) {
+                                fallback["delta"] = json!({ "enabledActions": ea.clone() });
+                                if fallback.to_string().len() > max_bytes {
+                                    if let Some(m) = fallback.as_object_mut() {
+                                        m.remove("delta");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            return fallback.to_string();
+            if let Some(clip) = value.get("clipboard") {
+                let used = fallback.to_string().len();
+                let mut clip_char_budget = CLIPBOARD_PRESERVE_CHARS.min(max_bytes.saturating_sub(used + 32));
+                while clip_char_budget > 0 {
+                    let mut clip_copy = clip.clone();
+                    if let Some(txt) = clip_copy.get("text").and_then(Value::as_str).map(str::to_string) {
+                        if txt.chars().count() > clip_char_budget {
+                            clip_copy["text"] = json!(format!(
+                                "{}…[compacted]",
+                                txt.chars().take(clip_char_budget).collect::<String>()
+                            ));
+                        }
+                    }
+                    fallback["clipboard"] = clip_copy;
+                    if fallback.to_string().len() <= max_bytes {
+                        break;
+                    }
+                    if let Some(m) = fallback.as_object_mut() {
+                        m.remove("clipboard");
+                    }
+                    clip_char_budget /= 2;
+                }
+            }
+            let out = fallback.to_string();
+            if out.len() <= max_bytes {
+                return out;
+            }
+            let minimal = json!({ "contextCompacted": true, "evidenceOmitted": true }).to_string();
+            return if minimal.len() <= max_bytes { minimal } else { out };
         }
         limit /= 2;
+    }
+}
+
+fn is_routine_action_receipt(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else { return false };
+    if obj
+        .get("error")
+        .is_some_and(|e| !e.is_null() && e.as_str().is_none_or(|s| !s.is_empty()))
+        || obj.get("ok") == Some(&Value::Bool(false))
+    {
+        return false;
+    }
+    let input_ok = matches!(
+        obj.get("targetInput").and_then(Value::as_str),
+        Some("pointer_dispatched" | "dispatched")
+    );
+    let prep_routine = matches!(
+        obj.get("preparation").and_then(Value::as_str),
+        None | Some("none" | "target_unresolved")
+    );
+    let evidence_routine = matches!(
+        obj.get("evidence").and_then(Value::as_str),
+        None | Some("activation_unverified")
+    );
+    input_ok && prep_routine && evidence_routine
+}
+
+fn slim_action_receipts(value: &Value) -> Option<Value> {
+    let Some(items) = value.as_array() else {
+        return (!value.is_null()).then(|| value.clone());
+    };
+    let kept: Vec<Value> = items
+        .iter()
+        .filter(|entry| !is_routine_action_receipt(entry))
+        .cloned()
+        .collect();
+    (!kept.is_empty()).then_some(Value::Array(kept))
+}
+
+fn slim_image_entry(entry: &Value) -> Value {
+    let Some(map) = entry.as_object() else { return entry.clone() };
+    let has_pixel_w = map.contains_key("pixelWidth");
+    let has_pixel_h = map.contains_key("pixelHeight");
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        if matches!(
+            k.as_str(),
+            "ignoredRegions"
+                | "desktopBounds"
+                | "originalWidth"
+                | "originalHeight"
+                | "stability"
+                | "capturedAt"
+                | "cursor"
+        ) {
+            continue;
+        }
+        if (k == "width" && has_pixel_w) || (k == "height" && has_pixel_h) {
+            continue;
+        }
+        if k == "region" && v.is_null() {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Value::Object(out)
+}
+
+fn slim_visual_images(value: &Value) -> Value {
+    match value.as_array() {
+        Some(items) => Value::Array(items.iter().map(slim_image_entry).collect()),
+        None => value.clone(),
     }
 }
 
@@ -291,22 +495,35 @@ fn slim_visual_details(details: Value) -> Value {
         "snapshotId",
         "basedOnSnapshotId",
         "coordinateSpace",
+        "viewportScreenRect",
         "archivedToolOutput",
         "originalBytes",
         "status",
         "ok",
         "unchanged",
         "delta",
+        "handoff",
         "url",
         "title",
         "windowId",
+        "foreground",
+        "activeWindow",
+        "app",
+        "routeId",
+        "action",
         "tab",
         "tabTag",
         "browserId",
         "completed",
         "completedActions",
+        "actionReceipts",
+        "actionNotice",
+        "executedNotice",
+        "enabledActions",
         "inputAttempted",
         "verification",
+        "errorCode",
+        "invalidationReason",
         "error",
         "nextCall",
         "nextArguments",
@@ -315,7 +532,26 @@ fn slim_visual_details(details: Value) -> Value {
     let mut out = serde_json::Map::new();
     for key in KEEP_KEYS {
         if let Some(v) = map.get(*key) {
-            out.insert((*key).into(), v.clone());
+            match *key {
+                "images" => {
+                    out.insert((*key).into(), slim_visual_images(v));
+                }
+                "actionReceipts" => {
+                    if let Some(kept) = slim_action_receipts(v) {
+                        out.insert((*key).into(), kept);
+                    }
+                }
+                _ => {
+                    out.insert((*key).into(), v.clone());
+                }
+            }
+        }
+    }
+    if !out.contains_key("unchanged") {
+        if let Some(diff) = map.get("elementsDiff") {
+            if diff == &json!("") || diff == &json!([]) || diff == &json!("(none)") {
+                out.insert("unchanged".into(), json!(true));
+            }
         }
     }
     Value::Object(out)
@@ -666,6 +902,19 @@ fn bash_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<u64, BashR
     JOBS.get_or_init(Default::default)
 }
 
+fn ensure_usable_work_dir(root: &Path) -> PathBuf {
+    if root.is_dir() {
+        return root.to_path_buf();
+    }
+    if !root.exists() && root.to_string_lossy().contains(crate::SCRATCH_MARK) {
+        if std::fs::create_dir_all(root).is_ok() && root.is_dir() {
+            return root.to_path_buf();
+        }
+        return std::env::temp_dir();
+    }
+    root.to_path_buf()
+}
+
 fn spawn_bash(
     root: &Path,
     shell: &crate::lyra::prompt::ShellConfig,
@@ -674,6 +923,7 @@ fn spawn_bash(
     session: &str,
 ) -> Result<BashRun, String> {
     use crate::lyra::prompt::ShellKind;
+    let effective_root = ensure_usable_work_dir(root);
     let timeout_secs = timeout_secs.clamp(1, 600);
     let command = apply_powershell_utf8(command.to_string(), shell);
     let mut process = match shell.kind {
@@ -689,7 +939,7 @@ fn spawn_bash(
         }
     };
     process
-        .current_dir(root)
+        .current_dir(&effective_root)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .stdin(std::process::Stdio::null())
@@ -1259,9 +1509,86 @@ fn contains_high_risk_cue(text: &str) -> Option<&'static str> {
     None
 }
 
-/// Inspect a visual tool call for explicit `confirm: true` or irreversible destructive/financial
-/// actions. Normal clicks/typing/scrolling without high-risk cues return `None`.
+/// Inspect a visual tool call (or recipe replay) for explicit `confirm: true` or irreversible
+/// destructive/financial actions. Normal clicks/typing/scrolling without high-risk cues return `None`.
 pub(crate) fn detect_high_risk_action(name: &str, args: &Value) -> Option<HighRiskAction> {
+    detect_high_risk_action_in_dir(name, args, &crate::tool_experience::dir())
+}
+
+pub(crate) fn detect_high_risk_action_in_dir(
+    name: &str,
+    args: &Value,
+    exp_dir: &Path,
+) -> Option<HighRiskAction> {
+    let mut token_args = args.clone();
+    if let Some(obj) = token_args.as_object_mut() {
+        obj.remove("_hostApprovedConfirmed");
+    }
+
+    if matches!(name, "browser_experience" | "jianlai_experience")
+        && args.get("action").and_then(Value::as_str) == Some("replay")
+    {
+        let route_id = args.get("routeId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+        let from_step = args.get("fromStep").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let raw_steps = crate::tool_experience::load_recipe(exp_dir, route_id).ok()?;
+        if from_step >= raw_steps.len() {
+            return None;
+        }
+        let mut params = std::collections::HashMap::new();
+        if let Some(map) = args.get("params").and_then(Value::as_object) {
+            for (k, v) in map {
+                let s = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    other => other.to_string(),
+                };
+                params.insert(k.clone(), s);
+            }
+        }
+        let resolved = crate::tool_experience::resolve_recipe_params(&raw_steps, &params)
+            .unwrap_or(raw_steps);
+        for (idx, step) in resolved.iter().enumerate().skip(from_step) {
+            if step.confirm {
+                let step_desc = step
+                    .locator
+                    .name
+                    .as_deref()
+                    .unwrap_or(step.op.as_str());
+                let reason = format!("配方 {route_id} 第 {} 步标记为 confirm=true（{step_desc}）", idx + 1);
+                return Some(HighRiskAction {
+                    tool: name.to_string(),
+                    reason: reason.clone(),
+                    summary: format!("{name}: {reason}"),
+                    confirm_token: stable_confirm_token(name, &token_args),
+                });
+            }
+            if let Some(lname) = step.locator.name.as_deref() {
+                if let Some(cue) = contains_high_risk_cue(lname) {
+                    let reason = format!("配方 {route_id} 第 {} 步触发高风险语义（{cue}：{lname}）", idx + 1);
+                    return Some(HighRiskAction {
+                        tool: name.to_string(),
+                        reason: reason.clone(),
+                        summary: format!("{name}: {reason}"),
+                        confirm_token: stable_confirm_token(name, &token_args),
+                    });
+                }
+            }
+            if let Ok((sub_tool, sub_args)) = recipe_step_to_tool_call(step, Some(1)) {
+                if let Some(sub_hr) = detect_high_risk_action_in_dir(sub_tool, &sub_args, exp_dir) {
+                    let reason = format!("配方 {route_id} 第 {} 步包含高风险操作（{}）", idx + 1, sub_hr.reason);
+                    return Some(HighRiskAction {
+                        tool: name.to_string(),
+                        reason: reason.clone(),
+                        summary: format!("{name}: {reason}"),
+                        confirm_token: stable_confirm_token(name, &token_args),
+                    });
+                }
+            }
+        }
+        return None;
+    }
+
     if !matches!(name, "browser_act" | "jianlai_act" | "jianlai") {
         return None;
     }
@@ -1336,21 +1663,165 @@ pub(crate) fn detect_high_risk_action(name: &str, args: &Value) -> Option<HighRi
         tool: name.to_string(),
         reason: reason.to_string(),
         summary,
-        confirm_token: stable_confirm_token(name, args),
+        confirm_token: stable_confirm_token(name, &token_args),
     })
+}
+
+fn parse_viewport_screen_rect(val: &Value) -> Result<(f64, f64, f64, f64, f64), String> {
+    if let Some(arr) = val.as_array() {
+        if arr.len() < 4 || arr.len() > 5 {
+            return Err("viewportScreenRect 必须为 [screenX, screenY, physW, physH, dpr?] 数组".into());
+        }
+        let vx = arr[0].as_f64().ok_or("viewportScreenRect[0] (screenX) 必须为数值")?;
+        let vy = arr[1].as_f64().ok_or("viewportScreenRect[1] (screenY) 必须为数值")?;
+        let vw = arr[2].as_f64().ok_or("viewportScreenRect[2] (physW) 必须为数值")?;
+        let vh = arr[3].as_f64().ok_or("viewportScreenRect[3] (physH) 必须为数值")?;
+        let dpr = arr.get(4).and_then(Value::as_f64).unwrap_or(1.0);
+        if !vx.is_finite() || !vy.is_finite() || !vw.is_finite() || !vh.is_finite() || !dpr.is_finite() || dpr <= 0.0 {
+            return Err("viewportScreenRect 参数必须为有限正值且 dpr > 0".into());
+        }
+        return Ok((vx, vy, vw, vh, dpr));
+    }
+    if let Some(obj) = val.as_object() {
+        let vx = obj.get("screenX").or_else(|| obj.get("x")).and_then(Value::as_f64).ok_or("viewportScreenRect 缺少 screenX")?;
+        let vy = obj.get("screenY").or_else(|| obj.get("y")).and_then(Value::as_f64).ok_or("viewportScreenRect 缺少 screenY")?;
+        let vw = obj.get("physW").or_else(|| obj.get("width")).and_then(Value::as_f64).unwrap_or(0.0);
+        let vh = obj.get("physH").or_else(|| obj.get("height")).and_then(Value::as_f64).unwrap_or(0.0);
+        let dpr = obj.get("dpr").and_then(Value::as_f64).unwrap_or(1.0);
+        if !vx.is_finite() || !vy.is_finite() || !dpr.is_finite() || dpr <= 0.0 {
+            return Err("viewportScreenRect 参数必须为有限正值且 dpr > 0".into());
+        }
+        return Ok((vx, vy, vw, vh, dpr));
+    }
+    Err("viewportScreenRect 格式无效".into())
+}
+
+fn parse_point_2d(val: &Value, field: &str) -> Result<(f64, f64), String> {
+    if let Some(arr) = val.as_array() {
+        if arr.len() != 2 {
+            return Err(format!("{field} 必须为 [x, y] 二元数组"));
+        }
+        let x = arr[0].as_f64().ok_or_else(|| format!("{field}[0] 必须为数值"))?;
+        let y = arr[1].as_f64().ok_or_else(|| format!("{field}[1] 必须为数值"))?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!("{field} 坐标必须为有限数值"));
+        }
+        return Ok((x, y));
+    }
+    if let Some(obj) = val.as_object() {
+        let x = obj.get("x").and_then(Value::as_f64).ok_or_else(|| format!("{field}.x 必须为数值"))?;
+        let y = obj.get("y").and_then(Value::as_f64).ok_or_else(|| format!("{field}.y 必须为数值"))?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!("{field} 坐标必须为有限数值"));
+        }
+        return Ok((x, y));
+    }
+    Err(format!("{field} 格式无效"))
+}
+
+/// Project Chrome CSS viewport coordinates (`viewportPoint` / `toViewportPoint`) onto physical OS screen
+/// pixels (`vx + cx * dpr, vy + cy * dpr`) using `viewportScreenRect: [vx, vy, vw, vh, dpr]`, setting
+/// `coordinateSpace: "screen"` and stripping orchestrator projection keys before `jianlai` validation.
+pub(crate) fn project_cross_stack_coords(name: &str, args: &Value) -> Result<Value, String> {
+    if name != "jianlai_act" {
+        return Ok(args.clone());
+    }
+    let mut out = args.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return Ok(out);
+    };
+    let outer_rect = match obj.remove("viewportScreenRect") {
+        Some(v) if !v.is_null() => Some(parse_viewport_screen_rect(&v)?),
+        _ => None,
+    };
+    let mut projected_any = false;
+    for list_key in ["actions", "steps"] {
+        let Some(items) = obj.get_mut(list_key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in items {
+            let Some(map) = item.as_object_mut() else { continue };
+            let item_rect = match map.remove("viewportScreenRect") {
+                Some(v) if !v.is_null() => Some(parse_viewport_screen_rect(&v)?),
+                _ => outer_rect,
+            };
+            if let Some(vp_val) = map.remove("viewportPoint") {
+                if !vp_val.is_null() {
+                    let (vx, vy, vw, vh, dpr) = item_rect.ok_or(
+                        "使用 viewportPoint 时必须提供 viewportScreenRect（如来自 browser_view 返回的 [screenX, screenY, physW, physH, dpr]）",
+                    )?;
+                    let (cx, cy) = parse_point_2d(&vp_val, "viewportPoint")?;
+                    let dx = cx * dpr;
+                    let dy = cy * dpr;
+                    if cx < 0.0 || cy < 0.0 || (vw > 0.0 && dx > vw + 2.0) || (vh > 0.0 && dy > vh + 2.0) {
+                        return Err(format!(
+                            "viewportPoint ({cx}, {cy}) 乘以 dpr={dpr} 后超出浏览器物理视口尺寸 ({vw}×{vh})"
+                        ));
+                    }
+                    map.insert("x".into(), json!((vx + dx).round() as i64));
+                    map.insert("y".into(), json!((vy + dy).round() as i64));
+                    projected_any = true;
+                }
+            }
+            if let Some(tvp_val) = map.remove("toViewportPoint") {
+                if !tvp_val.is_null() {
+                    let (vx, vy, vw, vh, dpr) = item_rect.ok_or(
+                        "使用 toViewportPoint 时必须提供 viewportScreenRect（如来自 browser_view 返回的 [screenX, screenY, physW, physH, dpr]）",
+                    )?;
+                    let (tcx, tcy) = parse_point_2d(&tvp_val, "toViewportPoint")?;
+                    let dx = tcx * dpr;
+                    let dy = tcy * dpr;
+                    if tcx < 0.0 || tcy < 0.0 || (vw > 0.0 && dx > vw + 2.0) || (vh > 0.0 && dy > vh + 2.0) {
+                        return Err(format!(
+                            "toViewportPoint ({tcx}, {tcy}) 乘以 dpr={dpr} 后超出浏览器物理视口尺寸 ({vw}×{vh})"
+                        ));
+                    }
+                    map.insert("toX".into(), json!((vx + dx).round() as i64));
+                    map.insert("toY".into(), json!((vy + dy).round() as i64));
+                    projected_any = true;
+                }
+            }
+        }
+    }
+    if projected_any {
+        obj.entry("coordinateSpace").or_insert_with(|| json!("screen"));
+    }
+    Ok(out)
+}
+
+fn strip_benign_comment_keys(val: &mut Value, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            map.remove("_comment");
+            for v in map.values_mut() {
+                strip_benign_comment_keys(v, depth + 1);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                strip_benign_comment_keys(item, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Lenient cross-tool argument alias normalization between `browser_act` and `jianlai_act`.
 /// Remaps ONLY well-known cross-tool aliases (`actions`↔`steps`, `action`↔`op`, `double_click`↔`click+clicks:2`,
 /// `hover`↔`move`, `screenshot`↔`feedback`, `press.text`→`press.key`, drag/scroll axis aliases)
-/// and strips the orchestrator-only `confirm` flag. Unknown/bogus fields are NEVER dropped so strict
-/// schema validation continues to reject invalid arguments.
+/// and strips orchestrator-only / benign `_comment` annotations. Unknown/bogus fields are NEVER
+/// dropped so strict schema validation continues to reject invalid arguments.
 pub(crate) fn normalize_visual_args(name: &str, args: &Value) -> Value {
     let mut out = args.clone();
+    strip_benign_comment_keys(&mut out, 0);
     let Some(obj) = out.as_object_mut() else {
         return out;
     };
     obj.remove("confirm");
+    obj.remove("_hostApprovedConfirmed");
     if name == "browser_act" {
         if !obj.contains_key("steps") {
             if let Some(actions) = obj.remove("actions") {
@@ -1529,8 +2000,8 @@ where
 }
 
 /// Leaf visual tool executor: invokes `browser::execute_tool_cancellable` or
-/// `jianlai::execute_cancellable` directly under alias normalization, dynamic hard timeout,
-/// and derived per-call cancellation.
+/// `jianlai::execute_cancellable` directly under cross-stack coordinate projection,
+/// alias normalization, dynamic hard timeout, and derived per-call cancellation.
 async fn execute_visual_leaf(
     root: &Path,
     name: &str,
@@ -1538,7 +2009,8 @@ async fn execute_visual_leaf(
     owner: &str,
     cancelled: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, String> {
-    let normalized = normalize_visual_args(name, args);
+    let projected = project_cross_stack_coords(name, args)?;
+    let normalized = normalize_visual_args(name, &projected);
     let timeout = visual_tool_timeout(&normalized);
     if crate::browser::tools::is_tool(name) {
         run_visual_with_guard(name, timeout, cancelled, |call_cancel| {
@@ -1562,20 +2034,89 @@ async fn execute_visual_leaf(
     }
 }
 
+fn role_matches_locator(role_lower: &str, want_role_lower: &str) -> bool {
+    role_lower == want_role_lower
+        || (want_role_lower == "textbox"
+            && matches!(role_lower, "input" | "edit" | "textarea" | "searchbox"))
+        || (want_role_lower == "input"
+            && matches!(role_lower, "textbox" | "edit" | "textarea" | "searchbox"))
+        || (want_role_lower == "button"
+            && matches!(role_lower, "btn" | "menuitem" | "tab" | "hyperlink"))
+}
+
+/// Guard against antonym/negation partial-substring collisions such as matching `"保存"` against
+/// `"不保存"` / `"取消保存"` or `"save"` against `"don't save"` / `"cancel save"`.
+fn is_negated_substring(haystack_lower: &str, needle_lower: &str) -> bool {
+    let Some(pos) = haystack_lower.find(needle_lower) else {
+        return false;
+    };
+    if pos == 0 {
+        return false;
+    }
+    let prefix = haystack_lower[..pos].trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | '_' | '/' | ':' | '(' | '[' | '（' | '【')
+    });
+    const NEGATION_SUFFIXES: &[&str] = &[
+        "不",
+        "不要",
+        "不用",
+        "不予",
+        "非",
+        "未",
+        "勿",
+        "别",
+        "禁止",
+        "取消",
+        "拒绝",
+        "放弃",
+        "don't",
+        "dont",
+        "do not",
+        "not",
+        "never",
+        "cancel",
+        "no",
+        "without",
+    ];
+    NEGATION_SUFFIXES.iter().any(|neg| prefix.ends_with(neg))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ResolvedLocatorTarget {
+    pub id: Option<u32>,
+    pub screen_point: Option<(f64, f64)>,
+}
+
 /// Parse compact element listings (`[12] button "导出" ... @(x,y)`) produced by both
 /// `browser_view` and `jianlai_view` to dynamically resolve a semantic `StepLocator` into a live `[id]`.
 pub(crate) fn parse_element_id_by_locator(
     elements_text: &str,
     locator: &crate::tool_experience::StepLocator,
 ) -> Option<u32> {
-    let want_role = locator.role.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
-    let want_name = locator.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
-    let want_aid = locator.automation_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
-    if want_name.is_none() && want_aid.is_none() && want_role.is_none() {
+    let want_role = locator
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let want_name = locator
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let want_aid = locator
+        .automation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    // Never pick an arbitrary control `[1]` when only `role` was given without `name` or `automation_id`.
+    if want_name.is_none() && want_aid.is_none() {
         return None;
     }
 
-    let mut partial_match: Option<u32> = None;
+    let mut best_partial: Option<(usize, u32)> = None;
     for raw_line in elements_text.lines() {
         let line = raw_line.trim().trim_start_matches(&['+', '~', ' '][..]);
         let Some(rest) = line.strip_prefix('[') else { continue };
@@ -1583,17 +2124,13 @@ pub(crate) fn parse_element_id_by_locator(
         let Ok(id) = id_str.trim().parse::<u32>() else { continue };
         let after_id = after_id.trim();
         let mut parts = after_id.splitn(2, char::is_whitespace);
-        let role = parts.next().unwrap_or_default().to_ascii_lowercase();
+        let role = parts.next().unwrap_or_default().to_lowercase();
         let remainder = parts.next().unwrap_or_default().trim();
 
-        let role_ok = want_role.as_ref().is_none_or(|wr| {
-            role == *wr
-                || (wr == "textbox" && matches!(role.as_str(), "input" | "edit" | "textarea" | "searchbox"))
-                || (wr == "input" && matches!(role.as_str(), "textbox" | "edit" | "textarea" | "searchbox"))
-                || (wr == "button" && matches!(role.as_str(), "btn" | "menuitem" | "tab" | "hyperlink"))
-        });
-        if !role_ok {
-            continue;
+        if let Some(ref wr) = want_role {
+            if !role_matches_locator(&role, wr) {
+                continue;
+            }
         }
 
         // Extract quoted display name `"..."` if present.
@@ -1612,12 +2149,12 @@ pub(crate) fn parse_element_id_by_locator(
                     buf.push(ch);
                 }
             }
-            buf.to_ascii_lowercase()
+            buf.to_lowercase()
         } else {
-            remainder.to_ascii_lowercase()
+            remainder.to_lowercase()
         };
 
-        let line_lower = after_id.to_ascii_lowercase();
+        let line_lower = after_id.to_lowercase();
         if let Some(ref aid) = want_aid {
             if line_lower.contains(aid.as_str()) {
                 return Some(id);
@@ -1627,14 +2164,149 @@ pub(crate) fn parse_element_id_by_locator(
             if extracted_name == *wn {
                 return Some(id);
             }
-            if partial_match.is_none() && (extracted_name.contains(wn.as_str()) || line_lower.contains(wn.as_str())) {
-                partial_match = Some(id);
+            let name_hit = extracted_name.contains(wn.as_str())
+                && !is_negated_substring(&extracted_name, wn.as_str());
+            let line_hit = !name_hit
+                && extracted_name.is_empty()
+                && line_lower.contains(wn.as_str())
+                && !is_negated_substring(&line_lower, wn.as_str());
+            if name_hit || line_hit {
+                let delta = extracted_name
+                    .chars()
+                    .count()
+                    .saturating_sub(wn.chars().count());
+                if best_partial.is_none_or(|(best_d, _)| delta < best_d) {
+                    best_partial = Some((delta, id));
+                }
             }
-        } else if want_aid.is_none() && partial_match.is_none() {
-            partial_match = Some(id);
         }
     }
-    partial_match
+    best_partial.map(|(_, id)| id)
+}
+
+/// Resolve a semantic `StepLocator` against structured `items` returned by `jianlai_view(screenshot=false)`
+/// (`{ id?, role, name, automationId, screen: [sx, sy], center: [cx, cy] }`).
+pub(crate) fn match_structured_item_by_locator(
+    items: &[Value],
+    locator: &crate::tool_experience::StepLocator,
+) -> Option<ResolvedLocatorTarget> {
+    let want_role = locator
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let want_name = locator
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let want_aid = locator
+        .automation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    if want_name.is_none() && want_aid.is_none() {
+        return None;
+    }
+
+    fn extract_point_from_json(val: &Value) -> Option<(f64, f64)> {
+        match val {
+            Value::Object(map) => {
+                let x = map.get("x").and_then(Value::as_f64)?;
+                let y = map.get("y").and_then(Value::as_f64)?;
+                if let (Some(w), Some(h)) = (
+                    map.get("width").and_then(Value::as_f64),
+                    map.get("height").and_then(Value::as_f64),
+                ) {
+                    if w >= 0.0 && h >= 0.0 {
+                        return Some((x + w / 2.0, y + h / 2.0));
+                    }
+                }
+                Some((x, y))
+            }
+            Value::Array(arr) if arr.len() >= 2 => {
+                let x = arr[0].as_f64()?;
+                let y = arr[1].as_f64()?;
+                if arr.len() >= 4 {
+                    if let (Some(w), Some(h)) = (arr[2].as_f64(), arr[3].as_f64()) {
+                        if w >= 0.0 && h >= 0.0 {
+                            return Some((x + w / 2.0, y + h / 2.0));
+                        }
+                    }
+                }
+                Some((x, y))
+            }
+            _ => None,
+        }
+    }
+
+    let extract_target = |item: &Value| -> Option<ResolvedLocatorTarget> {
+        let id = item.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+        let screen_point = item
+            .get("screen")
+            .and_then(extract_point_from_json)
+            .or_else(|| item.get("center").and_then(extract_point_from_json));
+        if id.is_none() && screen_point.is_none() {
+            None
+        } else {
+            Some(ResolvedLocatorTarget { id, screen_point })
+        }
+    };
+
+    let mut best_partial: Option<(usize, ResolvedLocatorTarget)> = None;
+    for item in items {
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        if let Some(ref wr) = want_role {
+            if !role_matches_locator(&role, wr) {
+                continue;
+            }
+        }
+        let aid = item
+            .get("automationId")
+            .or_else(|| item.get("automation_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        if let Some(ref want_a) = want_aid {
+            if !aid.is_empty() && aid == *want_a {
+                if let Some(t) = extract_target(item) {
+                    return Some(t);
+                }
+            }
+        }
+        let name = item
+            .get("name")
+            .or_else(|| item.get("label"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        if let Some(ref wn) = want_name {
+            if name == *wn {
+                if let Some(t) = extract_target(item) {
+                    return Some(t);
+                }
+            }
+            if name.contains(wn.as_str()) && !is_negated_substring(&name, wn.as_str()) {
+                if let Some(t) = extract_target(item) {
+                    let delta = name.chars().count().saturating_sub(wn.chars().count());
+                    if best_partial.is_none_or(|(best_d, _)| delta < best_d) {
+                        best_partial = Some((delta, t));
+                    }
+                }
+            }
+        }
+    }
+    best_partial.map(|(_, t)| t)
 }
 
 fn recipe_step_needs_target(step: &crate::tool_experience::RecipeStep) -> bool {
@@ -1646,15 +2318,43 @@ fn recipe_step_needs_target(step: &crate::tool_experience::RecipeStep) -> bool {
         && step.args.get("selector").is_none()
 }
 
+fn step_has_semantic_locator(step: &crate::tool_experience::RecipeStep) -> bool {
+    step.locator.name.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || step
+            .locator
+            .automation_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || step
+            .locator
+            .selector
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
 /// Convert a single cross-app `RecipeStep` into a concrete `(tool_name, tool_args)` call
 /// targeting either `browser_*` or `jianlai_*`.
 pub(crate) fn recipe_step_to_tool_call(
     step: &crate::tool_experience::RecipeStep,
     resolved_id: Option<u32>,
 ) -> Result<(&'static str, Value), String> {
+    recipe_step_to_tool_call_resolved(
+        step,
+        ResolvedLocatorTarget {
+            id: resolved_id,
+            screen_point: None,
+        },
+    )
+}
+
+pub(crate) fn recipe_step_to_tool_call_resolved(
+    step: &crate::tool_experience::RecipeStep,
+    resolved: ResolvedLocatorTarget,
+) -> Result<(&'static str, Value), String> {
     let domain = step.tool.trim().to_ascii_lowercase();
     let op = step.op.trim().to_ascii_lowercase();
     let args_map = step.args.as_object();
+    let has_semantic = step_has_semantic_locator(step);
 
     match domain.as_str() {
         "chrome" | "browser" => match op.as_str() {
@@ -1685,14 +2385,14 @@ pub(crate) fn recipe_step_to_tool_call(
                 let mut outer = serde_json::Map::new();
                 if let Some(m) = args_map {
                     for (k, v) in m {
-                        if matches!(k.as_str(), "tab" | "screenshot" | "notes") {
+                        if matches!(k.as_str(), "tab" | "screenshot" | "notes" | "background") {
                             outer.insert(k.clone(), v.clone());
                         } else {
                             item.insert(k.clone(), v.clone());
                         }
                     }
                 }
-                if let Some(id) = resolved_id {
+                if let Some(id) = resolved.id {
                     item.entry("id").or_insert_with(|| json!(id));
                 }
                 if !item.contains_key("id") && !item.contains_key("x") {
@@ -1704,7 +2404,13 @@ pub(crate) fn recipe_step_to_tool_call(
                         }
                     }
                 }
-                if !item.contains_key("id") && !item.contains_key("x") && !item.contains_key("selector") {
+                if !item.contains_key("id") && !item.contains_key("x") && !item.contains_key("selector") && !item.contains_key("itemSelector") {
+                    if recipe_step_needs_target(step) && has_semantic {
+                        return Err(format!(
+                            "语义定位未命中当前网页控件（role={:?}, name={:?}, selector={:?}），拒绝盲点历史像素坐标，需触发局部自愈",
+                            step.locator.role, step.locator.name, step.locator.selector
+                        ));
+                    }
                     if let Some((fx, fy)) = step.locator.fallback_point {
                         if matches!(op.as_str(), "click" | "double_click" | "type" | "hover" | "scroll") {
                             item.insert("x".into(), json!(fx));
@@ -1734,7 +2440,7 @@ pub(crate) fn recipe_step_to_tool_call(
                     for (k, v) in m {
                         if matches!(
                             k.as_str(),
-                            "snapshotId" | "imageId" | "windowId" | "feedback" | "notes" | "background" | "coordinateSpace" | "maxEdge"
+                            "snapshotId" | "imageId" | "windowId" | "feedback" | "notes" | "background" | "coordinateSpace" | "maxEdge" | "viewportScreenRect"
                         ) {
                             outer.insert(k.clone(), v.clone());
                         } else {
@@ -1742,11 +2448,32 @@ pub(crate) fn recipe_step_to_tool_call(
                         }
                     }
                 }
-                if let Some(id) = resolved_id {
+                if let Some(id) = resolved.id {
                     item.entry("id").or_insert_with(|| json!(id));
                 } else if !item.contains_key("id") && !item.contains_key("x") {
-                    if let Some((fx, fy)) = step.locator.fallback_point {
-                        if matches!(mapped_op, "click" | "double_click" | "type" | "move" | "toggle" | "select" | "scroll" | "dismiss") {
+                    if let Some((sx, sy)) = resolved.screen_point {
+                        if matches!(
+                            mapped_op,
+                            "click" | "double_click" | "move" | "scroll" | "type" | "dismiss" | "toggle" | "select"
+                        ) {
+                            item.insert("x".into(), json!(sx.round() as i64));
+                            item.insert("y".into(), json!(sy.round() as i64));
+                            outer.entry("coordinateSpace").or_insert_with(|| json!("screen"));
+                        } else {
+                            return Err(format!(
+                                "桌面动作 `{mapped_op}` 需要快照元素 [id]，仅凭屏幕坐标无法安全执行"
+                            ));
+                        }
+                    } else if recipe_step_needs_target(step) && has_semantic {
+                        return Err(format!(
+                            "语义定位未命中当前桌面控件（role={:?}, name={:?}, automationId={:?}），拒绝盲点历史像素坐标，需触发局部自愈",
+                            step.locator.role, step.locator.name, step.locator.automation_id
+                        ));
+                    } else if let Some((fx, fy)) = step.locator.fallback_point {
+                        if matches!(
+                            mapped_op,
+                            "click" | "double_click" | "move" | "scroll" | "type" | "dismiss" | "toggle" | "select"
+                        ) {
                             item.insert("x".into(), json!(fx));
                             item.insert("y".into(), json!(fy));
                             outer.entry("coordinateSpace").or_insert_with(|| json!("screen"));
@@ -1777,8 +2504,10 @@ pub(crate) fn extract_step_observation(
             && status != "user_intervened"
             && err.is_none()
     } else {
-        !matches!(status, "not_executed" | "needs_review" | "user_intervened")
-            && err.is_none()
+        !matches!(
+            status,
+            "not_executed" | "needs_review" | "user_intervened" | "requires_foreground"
+        ) && err.is_none()
     };
 
     let url = value.get("url").and_then(Value::as_str).map(str::to_string);
@@ -1792,11 +2521,15 @@ pub(crate) fn extract_step_observation(
                 if let Some(title) = obj.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     parts.push(title);
                 }
+            } else if let Some(arr) = value.get(key).and_then(Value::as_array) {
+                for s in arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+                    parts.push(s);
+                }
             } else if let Some(s) = value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 parts.push(s);
             }
         }
-        if let Some(h) = value.pointer("/delta/handoff").and_then(Value::as_object) {
+        if let Some(h) = value.pointer("/delta/handoff").or_else(|| value.get("handoff")).and_then(Value::as_object) {
             if let Some(app) = h.get("app").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 parts.push(app);
             }
@@ -1831,9 +2564,46 @@ pub(crate) fn extract_step_observation(
     }
 }
 
+fn extract_handoff_window_id(val: &Value) -> Option<u64> {
+    val.pointer("/delta/handoff/windowId")
+        .or_else(|| val.pointer("/handoff/windowId"))
+        .or_else(|| val.pointer("/nativeDialog/windowId"))
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0)
+}
+
+fn can_coalesce_recipe_calls(
+    tool_a: &str,
+    args_a: &Value,
+    tool_b: &str,
+    args_b: &Value,
+) -> bool {
+    if tool_a != tool_b {
+        return false;
+    }
+    match tool_a {
+        "browser_act" => {
+            args_a.get("tab") == args_b.get("tab")
+                && args_a.get("background") == args_b.get("background")
+                && args_a.get("steps").and_then(Value::as_array).is_some()
+                && args_b.get("steps").and_then(Value::as_array).is_some_and(|s| s.len() == 1)
+        }
+        "jianlai_act" => {
+            args_a.get("windowId") == args_b.get("windowId")
+                && args_a.get("coordinateSpace") == args_b.get("coordinateSpace")
+                && args_a.get("background") == args_b.get("background")
+                && args_a.get("actions").and_then(Value::as_array).is_some()
+                && args_b.get("actions").and_then(Value::as_array).is_some_and(|s| s.len() == 1)
+        }
+        _ => false,
+    }
+}
+
 /// Generic cross-layer recipe replay runner (supports both `browser_*` and `jianlai_*` steps,
-/// dynamic semantic `[id]` resolution via cached or Text-First read-only element views,
-/// high-risk `confirm=true` pausing, assertion drift -> `NeedsRepair`, and cooperative cancellation).
+/// Chrome `delta.handoff.windowId` propagation, structured `items` + `elements` dual live resolution,
+/// intra-recipe same-domain step batch coalescing, `fromStep` resume, `confirm=true` pausing,
+/// assertion drift -> `NeedsRepair`, and cooperative cancellation).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn replay_recipe_steps_with<E, Fut>(
     steps: &[crate::tool_experience::RecipeStep],
     params: &std::collections::HashMap<String, String>,
@@ -1845,87 +2615,307 @@ where
     E: FnMut(&'static str, Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
-    let last_browser_elements = Arc::new(std::sync::Mutex::new(None::<String>));
-    let last_jianlai_elements = Arc::new(std::sync::Mutex::new(None::<String>));
-    let exec_arc = Arc::new(tokio::sync::Mutex::new(exec_tool));
+    replay_recipe_steps_with_from(steps, params, allow_confirmed, 0, cancelled, exec_tool).await
+}
 
-    crate::tool_experience::execute_recipe_async(steps, params, allow_confirmed, |_idx, step| {
-        let browser_cache = last_browser_elements.clone();
-        let jianlai_cache = last_jianlai_elements.clone();
-        let cancel_flag = cancelled.cloned();
-        let exec = exec_arc.clone();
-        async move {
-            if cancel_flag.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return Err("已取消".into());
+pub(crate) async fn replay_recipe_steps_with_from<E, Fut>(
+    steps: &[crate::tool_experience::RecipeStep],
+    params: &std::collections::HashMap<String, String>,
+    allow_confirmed: bool,
+    from_step: usize,
+    cancelled: Option<&Arc<AtomicBool>>,
+    mut exec_tool: E,
+) -> Result<crate::tool_experience::RecipeRunOutcome, String>
+where
+    E: FnMut(&'static str, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    use crate::tool_experience::{
+        evaluate_step_result, resolve_recipe_params, RecipeRunOutcome, StepObservation,
+    };
+
+    if steps.is_empty() {
+        return Err("配方为空，无法回放".into());
+    }
+    if from_step >= steps.len() {
+        return Err(format!("fromStep={from_step} 超出配方长度 {}", steps.len()));
+    }
+    let resolved = resolve_recipe_params(steps, params)?;
+    let mut last_browser_elements: Option<String> = None;
+    let mut last_jianlai_elements: Option<String> = None;
+    let mut last_jianlai_items: Option<Vec<Value>> = None;
+    let mut pending_handoff_window_id: Option<u64> = None;
+    let mut last_obs = StepObservation {
+        ok: true,
+        ..StepObservation::default()
+    };
+
+    let mut idx = from_step;
+    while idx < resolved.len() {
+        let mut step = resolved[idx].clone();
+        if step.confirm && !allow_confirmed {
+            return Ok(RecipeRunOutcome::NeedsConfirmation {
+                step_index: idx,
+                step,
+            });
+        }
+        if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Ok(RecipeRunOutcome::NeedsRepair {
+                failed_step_index: idx,
+                step,
+                reason: "已取消".into(),
+                completed_steps: idx.saturating_sub(from_step),
+                latest_observation: None,
+            });
+        }
+
+        let is_browser = matches!(
+            step.tool.trim().to_ascii_lowercase().as_str(),
+            "chrome" | "browser"
+        );
+        if !is_browser && step.args.get("windowId").is_none() {
+            if let Some(hwid) = pending_handoff_window_id {
+                if let Some(obj) = step.args.as_object_mut() {
+                    obj.insert("windowId".into(), json!(hwid));
+                } else if step.args.is_null() {
+                    step.args = json!({ "windowId": hwid });
+                }
             }
-            let is_browser = matches!(step.tool.trim().to_ascii_lowercase().as_str(), "chrome" | "browser");
-            let mut resolved_id: Option<u32> = None;
+        }
 
-            if recipe_step_needs_target(&step) {
-                let cache = if is_browser { &browser_cache } else { &jianlai_cache };
-                resolved_id = cache
-                    .lock()
-                    .unwrap()
+        let mut target = ResolvedLocatorTarget::default();
+        if recipe_step_needs_target(&step) {
+            if is_browser {
+                target.id = last_browser_elements
                     .as_deref()
                     .and_then(|els| parse_element_id_by_locator(els, &step.locator));
-
-                // Cache miss: perform a fast Text-First read-only view to resolve live `[id]`.
-                if resolved_id.is_none()
-                    && (step.locator.name.is_some()
-                        || step.locator.role.is_some()
-                        || step.locator.automation_id.is_some())
-                {
-                    let (probe_tool, probe_args) = if is_browser {
-                        let mut q = json!({ "screenshot": false });
-                        if let Some(tab) = step.args.get("tab") {
-                            q["tab"] = tab.clone();
-                        }
-                        if let Some(name) = step.locator.name.as_deref().filter(|s| !s.is_empty()) {
-                            q["query"] = json!(name);
-                        }
-                        ("browser_view", q)
-                    } else {
-                        let mut q = json!({ "screenshot": false });
-                        if let Some(wid) = step.args.get("windowId") {
-                            q["windowId"] = wid.clone();
-                        }
-                        if let Some(name) = step.locator.name.as_deref().filter(|s| !s.is_empty()) {
-                            q["filter"] = json!(name);
-                        }
-                        ("jianlai_view", q)
-                    };
-                    let probe_fut = {
-                        let mut g = exec.lock().await;
-                        g(probe_tool, probe_args)
-                    };
-                    if let Ok(view_val) = probe_fut.await {
-                        if let Some(els) = view_val.get("elements").and_then(Value::as_str) {
-                            *cache.lock().unwrap() = Some(els.to_string());
-                            resolved_id = parse_element_id_by_locator(els, &step.locator);
+            } else {
+                target.id = last_jianlai_elements
+                    .as_deref()
+                    .and_then(|els| parse_element_id_by_locator(els, &step.locator));
+                if target.id.is_none() {
+                    if let Some(ref items) = last_jianlai_items {
+                        if let Some(t) = match_structured_item_by_locator(items, &step.locator) {
+                            target = t;
                         }
                     }
                 }
             }
 
-            let (tool_name, tool_args) = recipe_step_to_tool_call(&step, resolved_id)?;
-            let call_fut = {
-                let mut g = exec.lock().await;
-                g(tool_name, tool_args)
-            };
-            let val = call_fut.await?;
-            if let Some(els) = val.get("elements").and_then(Value::as_str) {
-                let cache = if is_browser { &browser_cache } else { &jianlai_cache };
-                *cache.lock().unwrap() = Some(els.to_string());
+            // Cache miss: perform a fast Text-First read-only view to resolve live `[id]` or structured `items`.
+            if target.id.is_none()
+                && target.screen_point.is_none()
+                && (step.locator.name.is_some()
+                    || step.locator.role.is_some()
+                    || step.locator.automation_id.is_some())
+            {
+                let (probe_tool, probe_args) = if is_browser {
+                    let mut q = json!({ "screenshot": false });
+                    if let Some(tab) = step.args.get("tab") {
+                        q["tab"] = tab.clone();
+                    }
+                    if let Some(name) = step.locator.name.as_deref().filter(|s| !s.is_empty()) {
+                        q["query"] = json!(name);
+                    }
+                    ("browser_view", q)
+                } else {
+                    let mut q = json!({ "screenshot": false });
+                    if let Some(wid) = step.args.get("windowId") {
+                        q["windowId"] = wid.clone();
+                    }
+                    if let Some(name) = step.locator.name.as_deref().filter(|s| !s.is_empty()) {
+                        q["filter"] = json!(name);
+                    }
+                    ("jianlai_view", q)
+                };
+                if let Ok(view_val) = exec_tool(probe_tool, probe_args).await {
+                    if let Some(els) = view_val.get("elements").and_then(Value::as_str) {
+                        if is_browser {
+                            last_browser_elements = Some(els.to_string());
+                        } else {
+                            last_jianlai_elements = Some(els.to_string());
+                        }
+                        target.id = parse_element_id_by_locator(els, &step.locator);
+                    }
+                    if !is_browser && target.id.is_none() {
+                        if let Some(items) = view_val.get("items").and_then(Value::as_array) {
+                            last_jianlai_items = Some(items.clone());
+                            if let Some(t) = match_structured_item_by_locator(items, &step.locator) {
+                                target = t;
+                            }
+                        }
+                    }
+                }
+
+                // If Jianlai returned structured `items` without `[id]` or `screen_point` (or the op is
+                // `press` / needs `StepExpect` window/text assertions), materialize a compact window
+                // snapshot once so `jianlai_act` gets a real `[id]` and window metadata.
+                let op_lower = step.op.trim().to_ascii_lowercase();
+                let needs_jianlai_snapshot = !is_browser
+                    && target.id.is_none()
+                    && (op_lower == "press"
+                        || (target.screen_point.is_none()
+                            && matches!(
+                                op_lower.as_str(),
+                                "type" | "dismiss" | "toggle" | "select"
+                            ))
+                        || step.expect.as_ref().is_some_and(|e| {
+                            e.window_contains.is_some() || e.text_contains.is_some()
+                        }));
+                if needs_jianlai_snapshot {
+                    let mut snap_q = json!({ "target": "window", "crop": true });
+                    if let Some(wid) = step.args.get("windowId") {
+                        snap_q["windowId"] = wid.clone();
+                    }
+                    if let Ok(snap_val) = exec_tool("jianlai_view", snap_q).await {
+                        if let Some(els) = snap_val.get("elements").and_then(Value::as_str) {
+                            last_jianlai_elements = Some(els.to_string());
+                            target.id = parse_element_id_by_locator(els, &step.locator);
+                        }
+                    }
+                }
             }
-            Ok(extract_step_observation(&step.tool, &val))
         }
+
+        let (tool_name, mut batch_args) = match recipe_step_to_tool_call_resolved(&step, target) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Ok(RecipeRunOutcome::NeedsRepair {
+                    failed_step_index: idx,
+                    step,
+                    reason: err,
+                    completed_steps: idx.saturating_sub(from_step),
+                    latest_observation: None,
+                });
+            }
+        };
+
+        // Intra-recipe same-domain batch coalescing (`B8`): merge consecutive non-`confirm` steps
+        // whose intermediate `expect` is empty and whose locators already resolve in the current view.
+        let mut batch_end = idx;
+        while batch_end + 1 < resolved.len() {
+            let cur_step = &resolved[batch_end];
+            let mut next_step = resolved[batch_end + 1].clone();
+            if cur_step.confirm || next_step.confirm || cur_step.expect.is_some() {
+                break;
+            }
+            let next_is_browser = matches!(
+                next_step.tool.trim().to_ascii_lowercase().as_str(),
+                "chrome" | "browser"
+            );
+            if next_is_browser != is_browser {
+                break;
+            }
+            if !next_is_browser && next_step.args.get("windowId").is_none() {
+                if let Some(hwid) = pending_handoff_window_id {
+                    if let Some(obj) = next_step.args.as_object_mut() {
+                        obj.insert("windowId".into(), json!(hwid));
+                    } else if next_step.args.is_null() {
+                        next_step.args = json!({ "windowId": hwid });
+                    }
+                }
+            }
+            let mut next_target = ResolvedLocatorTarget::default();
+            if recipe_step_needs_target(&next_step) {
+                if next_is_browser {
+                    next_target.id = last_browser_elements
+                        .as_deref()
+                        .and_then(|els| parse_element_id_by_locator(els, &next_step.locator));
+                } else {
+                    next_target.id = last_jianlai_elements
+                        .as_deref()
+                        .and_then(|els| parse_element_id_by_locator(els, &next_step.locator));
+                    if next_target.id.is_none() {
+                        if let Some(ref items) = last_jianlai_items {
+                            if let Some(t) = match_structured_item_by_locator(items, &next_step.locator) {
+                                next_target = t;
+                            }
+                        }
+                    }
+                }
+                if next_target.id.is_none() && next_target.screen_point.is_none() && step_has_semantic_locator(&next_step) {
+                    break;
+                }
+            }
+            let Ok((next_tool, mut next_args)) = recipe_step_to_tool_call_resolved(&next_step, next_target) else {
+                break;
+            };
+            if !can_coalesce_recipe_calls(tool_name, &batch_args, next_tool, &next_args) {
+                break;
+            }
+            let list_key = if tool_name == "browser_act" { "steps" } else { "actions" };
+            if let (Some(dst), Some(mut src)) = (
+                batch_args.get_mut(list_key).and_then(Value::as_array_mut),
+                next_args.get_mut(list_key).and_then(Value::as_array_mut).map(std::mem::take),
+            ) {
+                dst.append(&mut src);
+                batch_end += 1;
+            } else {
+                break;
+            }
+        }
+
+        let exec_res = exec_tool(tool_name, batch_args).await;
+        let val = match exec_res {
+            Ok(v) => v,
+            Err(err) => {
+                return Ok(RecipeRunOutcome::NeedsRepair {
+                    failed_step_index: idx,
+                    step: resolved[batch_end].clone(),
+                    reason: err,
+                    completed_steps: idx.saturating_sub(from_step),
+                    latest_observation: None,
+                });
+            }
+        };
+
+        if let Some(els) = val.get("elements").and_then(Value::as_str) {
+            if is_browser {
+                last_browser_elements = Some(els.to_string());
+            } else {
+                last_jianlai_elements = Some(els.to_string());
+                last_jianlai_items = None;
+            }
+        } else if !is_browser {
+            // After a mutating desktop action without new elements, clear stale UIA items cache.
+            last_jianlai_items = None;
+        }
+
+        if is_browser {
+            if let Some(hwid) = extract_handoff_window_id(&val) {
+                pending_handoff_window_id = Some(hwid);
+                last_jianlai_elements = None;
+                last_jianlai_items = None;
+            }
+        } else if val.pointer("/handoff/target").and_then(Value::as_str) == Some("browser") {
+            pending_handoff_window_id = None;
+        }
+
+        let obs = extract_step_observation(&resolved[batch_end].tool, &val);
+        match evaluate_step_result(batch_end, &resolved[batch_end], Ok(obs)) {
+            Ok(valid_obs) => {
+                last_obs = valid_obs;
+                idx = batch_end + 1;
+            }
+            Err(mut repair) => {
+                if let RecipeRunOutcome::NeedsRepair { ref mut completed_steps, .. } = repair {
+                    *completed_steps = batch_end.saturating_sub(from_step);
+                }
+                return Ok(repair);
+            }
+        }
+    }
+
+    Ok(RecipeRunOutcome::Completed {
+        executed_steps: resolved.len() - from_step,
+        final_observation: last_obs,
     })
-    .await
 }
 
 /// Replay a persisted cross-app recipe (`route_id`) from `tool_experience` with 0 LLM turns,
 /// dispatching `chrome` steps via `browser::execute_tool_cancellable` and `jianlai` steps via
 /// `jianlai::execute_cancellable`.
+#[allow(dead_code)]
 pub(crate) async fn replay_recipe(
     root: &Path,
     dir: &Path,
@@ -1935,15 +2925,34 @@ pub(crate) async fn replay_recipe(
     owner: &str,
     cancelled: Option<&Arc<AtomicBool>>,
 ) -> Result<crate::tool_experience::RecipeRunOutcome, String> {
+    replay_recipe_from(root, dir, route_id, params, allow_confirmed, 0, owner, cancelled).await
+}
+
+pub(crate) async fn replay_recipe_from(
+    root: &Path,
+    dir: &Path,
+    route_id: &str,
+    params: &std::collections::HashMap<String, String>,
+    allow_confirmed: bool,
+    from_step: usize,
+    owner: &str,
+    cancelled: Option<&Arc<AtomicBool>>,
+) -> Result<crate::tool_experience::RecipeRunOutcome, String> {
     let steps = crate::tool_experience::load_recipe(dir, route_id)?;
-    replay_recipe_steps_with(&steps, params, allow_confirmed, cancelled, |tool_name, tool_args| async move {
-        execute_visual_leaf(root, tool_name, &tool_args, owner, cancelled).await
-    })
+    replay_recipe_steps_with_from(
+        &steps,
+        params,
+        allow_confirmed,
+        from_step,
+        cancelled,
+        |tool_name, tool_args| async move {
+            execute_visual_leaf(root, tool_name, &tool_args, owner, cancelled).await
+        },
+    )
     .await
 }
 
 /// Persist a single-step LLM repair back into the recipe store and clear failure demotion.
-#[allow(dead_code)]
 pub(crate) fn heal_recipe_step(
     dir: &Path,
     route_id: &str,
@@ -1956,8 +2965,8 @@ pub(crate) fn heal_recipe_step(
 
 /// Raw visual tool execution shared by Lyra turn and `context_service`.
 /// Routes `browser_experience`/`jianlai_experience` `action="replay"` to the cross-app 0-LLM-Turn
-/// recipe engine, and all other calls through alias normalization, dynamic hard timeout, and
-/// derived per-call cancellation.
+/// recipe engine and `action="patch"` to `heal_recipe_step`, and all other calls through cross-stack
+/// coordinate projection, alias normalization, dynamic hard timeout, and derived per-call cancellation.
 pub(crate) async fn execute_visual_raw(
     root: &Path,
     name: &str,
@@ -1965,51 +2974,148 @@ pub(crate) async fn execute_visual_raw(
     owner: &str,
     cancelled: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, String> {
-    if matches!(name, "browser_experience" | "jianlai_experience")
-        && args.get("action").and_then(Value::as_str) == Some("replay")
-    {
-        if name == "browser_experience" {
-            crate::browser::tools::validate(name, args)?;
-        } else {
-            let _ = crate::jianlai_tools::arguments(name, args)?;
-        }
-        let route_id = args
-            .get("routeId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("action=replay 缺少 routeId")?;
-        let mut params = std::collections::HashMap::new();
-        if let Some(map) = args.get("params").and_then(Value::as_object) {
-            for (k, v) in map {
-                let s = match v {
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) => n.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    other => other.to_string(),
-                };
-                params.insert(k.clone(), s);
+    if matches!(name, "browser_experience" | "jianlai_experience") {
+        match args.get("action").and_then(Value::as_str) {
+            Some("patch") => {
+                let route_id = args
+                    .get("routeId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("action=patch 缺少 routeId")?;
+                let step_index = args
+                    .get("stepIndex")
+                    .and_then(Value::as_u64)
+                    .ok_or("action=patch 缺少非负整数 stepIndex")? as usize;
+                let repaired_val = args
+                    .get("repairedStep")
+                    .ok_or("action=patch 缺少 repairedStep 对象")?;
+                let repaired_step: crate::tool_experience::RecipeStep =
+                    serde_json::from_value(repaired_val.clone())
+                        .map_err(|e| format!("repairedStep 格式非法：{e}"))?;
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("单步局部自愈更新");
+                let mut patched = heal_recipe_step(
+                    &crate::tool_experience::dir(),
+                    route_id,
+                    step_index,
+                    repaired_step,
+                    reason,
+                )?;
+                if let Some(obj) = patched.as_object_mut() {
+                    obj.insert("action".into(), json!("patch"));
+                    obj.insert("routeId".into(), json!(route_id));
+                }
+                return Ok(patched);
             }
+            Some("replay") => {
+                let mut val_args = args.clone();
+                if let Some(obj) = val_args.as_object_mut() {
+                    obj.remove("fromStep");
+                    obj.remove("_hostApprovedConfirmed");
+                }
+                if name == "browser_experience" {
+                    crate::browser::tools::validate(name, &val_args)?;
+                } else {
+                    let _ = crate::jianlai_tools::arguments(name, &val_args)?;
+                }
+                let route_id = args
+                    .get("routeId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("action=replay 缺少 routeId")?;
+                let mut params = std::collections::HashMap::new();
+                if let Some(map) = args.get("params").and_then(Value::as_object) {
+                    for (k, v) in map {
+                        let s = match v {
+                            Value::String(s) => s.clone(),
+                            Value::Number(n) => n.to_string(),
+                            Value::Bool(b) => b.to_string(),
+                            other => other.to_string(),
+                        };
+                        params.insert(k.clone(), s);
+                    }
+                }
+                let from_step = args.get("fromStep").and_then(Value::as_u64).unwrap_or(0) as usize;
+                // Enforce host ConfirmPolicy: model-supplied `allowConfirmed: true` is ONLY honored
+                // when `turn.rs` explicitly verified `ConfirmPolicy` (`_hostApprovedConfirmed == true`).
+                let host_approved = args
+                    .get("_hostApprovedConfirmed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let allow_confirmed = host_approved
+                    && args
+                        .get("allowConfirmed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                let outcome = replay_recipe_from(
+                    root,
+                    &crate::tool_experience::dir(),
+                    route_id,
+                    &params,
+                    allow_confirmed,
+                    from_step,
+                    owner,
+                    cancelled,
+                )
+                .await?;
+                let mut out = serde_json::to_value(&outcome).map_err(|e| e.to_string())?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("action".into(), json!("replay"));
+                    obj.insert("routeId".into(), json!(route_id));
+                }
+                return Ok(out);
+            }
+            _ => {}
         }
-        let allow_confirmed = args.get("allowConfirmed").and_then(Value::as_bool).unwrap_or(false);
-        let outcome = replay_recipe(
-            root,
-            &crate::tool_experience::dir(),
-            route_id,
-            &params,
-            allow_confirmed,
-            owner,
-            cancelled,
-        )
-        .await?;
-        let mut out = serde_json::to_value(&outcome).map_err(|e| e.to_string())?;
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("action".into(), json!("replay"));
-            obj.insert("routeId".into(), json!(route_id));
-        }
-        return Ok(out);
     }
     execute_visual_leaf(root, name, args, owner, cancelled).await
+}
+
+fn has_visual_screenshot(value: &Value) -> bool {
+    value
+        .get("images")
+        .and_then(Value::as_array)
+        .is_some_and(|imgs| {
+            imgs.iter().any(|img| {
+                img.get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.is_empty())
+                    || img
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| !d.is_empty())
+            })
+        })
+        || value
+            .get("imagePath")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.is_empty())
+}
+
+pub(crate) fn is_not_executed_error_payload(value: &Value) -> bool {
+    value.get("status").and_then(Value::as_str) == Some("not_executed")
+        && value
+            .get("error")
+            .is_some_and(|e| !e.is_null() && e.as_str().is_none_or(|s| !s.is_empty()))
+}
+
+/// Convert a structured visual tool payload into a `ToolOutcome`.
+/// Flags `browser_eval` `ok: false` failures and screenshot-less `status: "not_executed"` errors
+/// (e.g. `observation_required` / self-click guard) as `is_error: true`, while leaving
+/// screenshot-bearing results (e.g. partial-batch `browser_act`, `browser_eval(view=true)`, or
+/// `jianlai_act` `not_executed` with a fresh observation) at `is_error: false` so image delivery stays intact.
+pub(crate) fn visual_outcome(name: &str, value: Value) -> ToolOutcome {
+    let eval_failed =
+        name == "browser_eval" && value.get("ok").and_then(Value::as_bool) == Some(false);
+    let not_executed = is_not_executed_error_payload(&value);
+    let is_error = (eval_failed || not_executed) && !has_visual_screenshot(&value);
+    let mut outcome = ToolOutcome::text(value.to_string()).with_details(slim_visual_details(value));
+    outcome.is_error = is_error;
+    outcome
 }
 
 /// Shared execution after the host has authorized a desktop/browser operation.
@@ -2023,7 +3129,7 @@ pub(crate) async fn execute_visual(
     cancelled: Option<&Arc<AtomicBool>>,
 ) -> ToolOutcome {
     match execute_visual_raw(root, name, args, owner, cancelled).await {
-        Ok(value) => ToolOutcome::text(value.to_string()).with_details(slim_visual_details(value)),
+        Ok(value) => visual_outcome(name, value),
         Err(error) => ToolOutcome::error(error),
     }
 }
@@ -2038,6 +3144,8 @@ async fn execute_inner(
     session: &str,
     progress: Option<&(dyn Fn(String) + Send + Sync)>,
 ) -> ToolOutcome {
+    let healed_root = ensure_usable_work_dir(root);
+    let root = healed_root.as_path();
     match name {
         name if crate::browser::tools::is_tool(name) => {
             if shell.is_none() { return ToolOutcome::error("当前为只读模式，浏览器控制不可用"); }
@@ -2260,10 +3368,11 @@ mod tool_tests {
     #[test]
     fn jianlai_compaction_preserves_recovery_hints_and_input_receipts() {
         let value = json!({"status":"not_executed","completedActions":0,"inputAttempted":false,
+            "actionReceipts":[{"index":0,"preparation":"overlay_closed","targetInput":"not_dispatched","evidence":"target_still_disabled"}],
             "nextTool":"jianlai_act","nextArguments":{"snapshotId":"s","imageId":"i"},
             "nextCall":{"tool":"jianlai_windows","arguments":{"action":"activate","windowId":42}},"opaque":"x".repeat(10000)});
         let compact: serde_json::Value = serde_json::from_str(&super::compact_browser_result(&value,1024)).unwrap();
-        for key in ["status","completedActions","inputAttempted","nextTool","nextArguments","nextCall"] { assert_eq!(compact[key],value[key]); }
+        for key in ["status","completedActions","inputAttempted","actionReceipts","nextTool","nextArguments","nextCall"] { assert_eq!(compact[key],value[key]); }
     }
 
     #[tokio::test]
@@ -3109,5 +4218,502 @@ mod browser_governance_tests {
         healed_step.locator.name = Some("确定保存".into());
         let patched = heal_recipe_step(dir.path(), &route_id, 2, healed_step, "系统按钮文案更新").unwrap();
         assert_eq!(patched["program"][2]["locator"]["name"], "确定保存");
+    }
+
+    #[tokio::test]
+    async fn r3_cross_stack_projection_negation_guard_batch_replay_and_clipboard_preservation() {
+        use crate::tool_experience::{RecipeRunOutcome, RecipeStep, StepLocator};
+
+        // 1. Cross-stack viewportPoint / toViewportPoint -> physical screen coordinate projection.
+        let drag_in = json!({
+            "viewportScreenRect": [120, 160, 1600, 900, 1.25],
+            "actions": [{
+                "action": "drag",
+                "x": 60,
+                "y": 300,
+                "toViewportPoint": [400, 240]
+            }, {
+                "action": "click",
+                "viewportPoint": [80, 40]
+            }]
+        });
+        let projected = project_cross_stack_coords("jianlai_act", &drag_in).unwrap();
+        assert!(projected.get("viewportScreenRect").is_none());
+        assert_eq!(projected["coordinateSpace"], "screen");
+        assert_eq!(projected["actions"][0]["toX"], 620);
+        assert_eq!(projected["actions"][0]["toY"], 460);
+        assert!(projected["actions"][0].get("toViewportPoint").is_none());
+        assert_eq!(projected["actions"][1]["x"], 220);
+        assert_eq!(projected["actions"][1]["y"], 210);
+        // Out-of-viewport coordinates are rejected cleanly before clicking random desktop icons.
+        assert!(project_cross_stack_coords("jianlai_act", &json!({
+            "viewportScreenRect": [0, 0, 1000, 800, 2.0],
+            "actions": [{ "action": "click", "viewportPoint": [600, 100] }]
+        })).is_err());
+
+        // 2. Negation collision & role-only guards in `parse_element_id_by_locator`.
+        let els = "[1] Button \"不保存\"\n[2] Button \"取消保存\"\n[3] Button \"Don't Save\"\n[4] Button \"立即保存设置\"";
+        let save_loc = StepLocator {
+            role: Some("Button".into()),
+            name: Some("保存".into()),
+            ..Default::default()
+        };
+        assert_eq!(parse_element_id_by_locator(els, &save_loc), Some(4), "must skip 不保存/取消保存");
+        let only_neg = "[1] Button \"不保存\"\n[2] Button \"取消保存\"";
+        assert_eq!(parse_element_id_by_locator(only_neg, &save_loc), None, "must never click 不保存");
+        let role_only = StepLocator { role: Some("Button".into()), ..Default::default() };
+        assert_eq!(parse_element_id_by_locator(els, &role_only), None, "role-only must never blindly click [1]");
+
+        // 3. Semantic `fallback_point` poisoning block -> returns `NeedsRepair` instead of clicking stale pixels.
+        let drifted = RecipeStep {
+            tool: "chrome".into(),
+            op: "click".into(),
+            locator: StepLocator {
+                role: Some("button".into()),
+                name: Some("确认提交".into()),
+                fallback_point: Some((512, 384)),
+                ..Default::default()
+            },
+            args: json!({}),
+            expect: None,
+            confirm: false,
+        };
+        assert!(recipe_step_to_tool_call(&drifted, None).is_err());
+
+        // 4. Handoff `windowId` propagation + structured `items` resolution + same-domain batch coalescing + `fromStep`.
+        let batch_steps = vec![
+            RecipeStep {
+                tool: "chrome".into(),
+                op: "type".into(),
+                locator: StepLocator { role: Some("textbox".into()), name: Some("用户名".into()), ..Default::default() },
+                args: json!({ "text": "alice" }),
+                expect: None,
+                confirm: false,
+            },
+            RecipeStep {
+                tool: "chrome".into(),
+                op: "click".into(),
+                locator: StepLocator { role: Some("button".into()), name: Some("上传附件".into()), ..Default::default() },
+                args: json!({}),
+                expect: None,
+                confirm: false,
+            },
+            RecipeStep {
+                tool: "jianlai".into(),
+                op: "click".into(),
+                locator: StepLocator { role: Some("Button".into()), name: Some("打开".into()), ..Default::default() },
+                args: json!({}),
+                expect: None,
+                confirm: false,
+            },
+        ];
+        let log: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Default::default();
+        let log_ref = log.clone();
+        let res = replay_recipe_steps_with_from(&batch_steps, &Default::default(), false, 0, None, move |tool, args| {
+            let log = log_ref.clone();
+            async move {
+                log.lock().unwrap().push((tool.to_string(), args.clone()));
+                match tool {
+                    "browser_view" => Ok(json!({
+                        "elements": "[10] input \"用户名\"\n[11] button \"上传附件\""
+                    })),
+                    "browser_act" => {
+                        // Steps 0 & 1 coalesced into ONE `browser_act` call!
+                        assert_eq!(args["steps"].as_array().unwrap().len(), 2);
+                        Ok(json!({
+                            "ok": true,
+                            "delta": { "handoff": { "windowId": 778899u64, "class": "#32770", "title": "打开" } }
+                        }))
+                    }
+                    "jianlai_view" => {
+                        assert_eq!(args["windowId"], 778899u64, "handoff.windowId must propagate automatically");
+                        Ok(json!({
+                            "items": [
+                                { "role": "Button", "name": "取消打开", "screen": { "x": 660, "y": 480, "width": 80, "height": 40 } },
+                                { "role": "Button", "name": "打开", "screen": { "x": 580, "y": 480, "width": 80, "height": 40 }, "center": { "x": 310, "y": 250 } }
+                            ]
+                        }))
+                    }
+                    "jianlai_act" => {
+                        assert_eq!(args["windowId"], 778899u64);
+                        assert_eq!(args["coordinateSpace"], "screen");
+                        assert_eq!(args["actions"][0]["x"], 620);
+                        assert_eq!(args["actions"][0]["y"], 500);
+                        Ok(json!({ "status": "executed" }))
+                    }
+                    other => panic!("unexpected tool: {other}"),
+                }
+            }
+        }).await.unwrap();
+        assert!(matches!(res, RecipeRunOutcome::Completed { executed_steps: 3, .. }));
+        assert_eq!(log.lock().unwrap().len(), 4, "2 browser steps coalesced into 1 browser_act RPC");
+
+        // Verify object-shaped `center` fallback and screen-space `type` / `dismiss` resolution in `jianlai`.
+        let center_only_items = vec![
+            json!({ "role": "Edit", "name": "文件名(N):", "center": { "x": 410, "y": 445 } }),
+        ];
+        let matched_edit = match_structured_item_by_locator(
+            &center_only_items,
+            &StepLocator { role: Some("Edit".into()), name: Some("文件名".into()), ..Default::default() },
+        )
+        .expect("object-shaped center must resolve");
+        assert_eq!(matched_edit.screen_point, Some((410.0, 445.0)));
+
+        let type_step = RecipeStep {
+            tool: "jianlai".into(),
+            op: "type".into(),
+            locator: StepLocator { role: Some("Edit".into()), name: Some("文件名".into()), ..Default::default() },
+            args: json!({ "text": "report.pdf", "submit": true }),
+            expect: None,
+            confirm: false,
+        };
+        let (t_tool, t_args) = recipe_step_to_tool_call_resolved(&type_step, matched_edit).unwrap();
+        assert_eq!(t_tool, "jianlai_act");
+        assert_eq!(t_args["coordinateSpace"], "screen");
+        assert_eq!(t_args["actions"][0]["action"], "type");
+        assert_eq!(t_args["actions"][0]["x"], 410);
+        assert_eq!(t_args["actions"][0]["y"], 445);
+        assert_eq!(t_args["actions"][0]["text"], "report.pdf");
+
+        let dismiss_step = RecipeStep {
+            tool: "jianlai".into(),
+            op: "dismiss".into(),
+            locator: StepLocator { fallback_point: Some((200, 180)), ..Default::default() },
+            args: json!({}),
+            expect: None,
+            confirm: false,
+        };
+        let (d_tool, d_args) = recipe_step_to_tool_call_resolved(&dismiss_step, ResolvedLocatorTarget::default()).unwrap();
+        assert_eq!(d_tool, "jianlai_act");
+        assert_eq!(d_args["coordinateSpace"], "screen");
+        assert_eq!(d_args["actions"][0]["action"], "dismiss");
+        assert_eq!(d_args["actions"][0]["x"], 200);
+        assert_eq!(d_args["actions"][0]["y"], 180);
+
+        // 5. ConfirmPolicy high-risk replay detection + 16KB clipboard TSV preservation in `compact_browser_result`.
+        let dir = tempfile::tempdir().unwrap();
+        let save_res = crate::tool_experience::execute(
+            dir.path(),
+            "chrome",
+            "u-hr",
+            &json!({
+                "operation": "experience_save",
+                "snapshotId": "s1",
+                "experience": {
+                    "scope": "https://pay.example",
+                    "task": "提交付款",
+                    "conditions": ["已填单"],
+                    "steps": ["点击确认支付"],
+                    "checks": ["完成"],
+                    "program": [{
+                        "tool": "chrome",
+                        "op": "click",
+                        "locator": { "role": "button", "name": "立即支付" },
+                        "args": {},
+                        "confirm": true
+                    }],
+                    "evidence": "ok",
+                    "outcome": "success",
+                    "redacted": true
+                }
+            }),
+            Some("https://pay.example"),
+        ).unwrap();
+        let rid = save_res["experience"]["id"].as_str().unwrap();
+        let hr = detect_high_risk_action_in_dir(
+            "browser_experience",
+            &json!({ "action": "replay", "scope": "https://pay.example", "task": "提交付款", "routeId": rid }),
+            dir.path(),
+        );
+        assert!(hr.is_some(), "high-risk recipe replay must trigger ConfirmPolicy gate");
+
+        let tsv = "colA\tcolB\n".repeat(900); // ~9KB TSV
+        let big = json!({
+            "ok": true,
+            "url": "https://sheet.example",
+            "elements": "[1] div \"row\"\n".repeat(4000),
+            "clipboard": { "text": tsv }
+        });
+        let compacted: Value = serde_json::from_str(&compact_browser_result(&big, 24_000)).unwrap();
+        assert_eq!(compacted["clipboard"]["text"].as_str().unwrap(), tsv);
+    }
+
+    #[tokio::test]
+    async fn spawn_bash_auto_recreates_purged_nova_scratch_cwd() {
+        let base = tempfile::tempdir().unwrap();
+        let scratch = base.path().join(crate::SCRATCH_MARK).join("1205-125936-afba");
+        assert!(!scratch.exists());
+        let shell = crate::lyra::prompt::detect_shell();
+        let cmd = match shell.kind {
+            crate::lyra::prompt::ShellKind::PowerShell => "Write-Output scratch-ok",
+            crate::lyra::prompt::ShellKind::Bash => "echo scratch-ok",
+        };
+        let mut run = super::spawn_bash(&scratch, &shell, cmd, 15, "scratch-resume")
+            .expect("spawn_bash must auto-create purged Nova-scratch cwd instead of os error 267");
+        assert!(scratch.is_dir(), "purged Nova-scratch directory must be recreated");
+        let wait = run
+            .wait_until(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(10),
+                None,
+                None,
+            )
+            .await;
+        let (out, code, _, _) = run.finish(wait).await.unwrap();
+        assert_eq!(code, 0);
+        assert!(out.contains("scratch-ok"), "unexpected output: {out}");
+    }
+
+    #[test]
+    fn visual_outcome_flags_browser_eval_ok_false_only_without_screenshot() {
+        let eval_err = visual_outcome(
+            "browser_eval",
+            json!({ "ok": false, "tab": "T1", "error": "SyntaxError: Unexpected end of input" }),
+        );
+        assert!(eval_err.is_error, "browser_eval ok:false without screenshot must set is_error=true");
+        let eval_details = eval_err.details.as_ref().unwrap();
+        assert_eq!(eval_details["ok"], false);
+        assert_eq!(eval_details["error"], "SyntaxError: Unexpected end of input");
+
+        let eval_empty_imgs = visual_outcome(
+            "browser_eval",
+            json!({ "ok": false, "tab": "T1", "error": "ReferenceError", "images": [] }),
+        );
+        assert!(eval_empty_imgs.is_error, "empty images array counts as no screenshot");
+
+        let eval_with_shot = visual_outcome(
+            "browser_eval",
+            json!({
+                "ok": false,
+                "tab": "T1",
+                "error": "TypeError",
+                "images": [{ "imageId": "img-1", "path": "/tmp/eval.jpg", "frameStream": "T1:viewport" }]
+            }),
+        );
+        assert!(!eval_with_shot.is_error, "screenshot-bearing browser_eval keeps is_error=false");
+        assert_eq!(eval_with_shot.details.as_ref().unwrap()["images"][0]["path"], "/tmp/eval.jpg");
+
+        let eval_ok = visual_outcome("browser_eval", json!({ "ok": true, "tab": "T1", "value": 42 }));
+        assert!(!eval_ok.is_error);
+
+        let act_partial = visual_outcome(
+            "browser_act",
+            json!({
+                "ok": false,
+                "tab": "T1",
+                "completed": 2,
+                "error": "stale element [13]",
+                "images": [{ "imageId": "img-2", "path": "/tmp/act.jpg", "frameStream": "T1:viewport" }]
+            }),
+        );
+        assert!(!act_partial.is_error, "partial-batch browser_act keeps is_error=false to preserve screenshot");
+        let act_details = act_partial.details.as_ref().unwrap();
+        assert_eq!(act_details["ok"], false);
+        assert_eq!(act_details["images"][0]["path"], "/tmp/act.jpg");
+
+        let jl_not_exec_no_shot = visual_outcome(
+            "jianlai_act",
+            json!({
+                "status": "not_executed",
+                "completedActions": 0,
+                "errorCode": "observation_required",
+                "error": "先前快照已失效"
+            }),
+        );
+        assert!(
+            jl_not_exec_no_shot.is_error,
+            "not_executed with error and 0 screenshots must be flagged is_error=true"
+        );
+
+        let jl_not_exec_with_shot = visual_outcome(
+            "jianlai_act",
+            json!({
+                "status": "not_executed",
+                "completedActions": 0,
+                "error": "旧snapshotId已失效，附当前观察",
+                "images": [{ "imageId": "monitor-1", "path": "/tmp/desk.jpg" }]
+            }),
+        );
+        assert!(
+            !jl_not_exec_with_shot.is_error,
+            "screenshot-bearing not_executed keeps is_error=false so image is delivered"
+        );
+    }
+
+    #[test]
+    fn enabled_actions_and_notices_survive_bounded_compaction_and_comment_keys_strip_cleanly() {
+        let payload = json!({
+            "ok": true,
+            "tab": "C1-2fd12e51",
+            "snapshotId": "snap-pa-1",
+            "actionNotice": "已跳过重复点击。",
+            "executedNotice": "本批已执行：click(324,313)。",
+            "pendingApply": { "controls": ["stale"] },
+            "pendingApplyWarning": "stale",
+            "enabledActions": ["[153] button \"Confirm\" (was disabled)"],
+            "errorCode": "observation_required",
+            "invalidationReason": "window changed",
+            "delta": {
+                "changed": true,
+                "enabledActions": ["[153] button \"Confirm\" (was disabled)"]
+            },
+            "elements": "[1] div \"row\"\n".repeat(4000),
+            "opaqueHuge": "x".repeat(32_000)
+        });
+
+        // 1. Extreme fallback honors `max_bytes`, drops removed pendingApply fields, and preserves factual fields.
+        let extreme_str = compact_browser_result(&payload, 900);
+        assert!(extreme_str.len() <= 900, "extreme fallback exceeded max_bytes: {}", extreme_str.len());
+        let extreme_compact: Value = serde_json::from_str(&extreme_str).unwrap();
+        assert_eq!(extreme_compact["evidenceOmitted"], true);
+        assert!(extreme_compact.get("pendingApply").is_none());
+        assert!(extreme_compact.get("pendingApplyWarning").is_none());
+        assert_eq!(extreme_compact["enabledActions"], payload["enabledActions"]);
+        assert_eq!(extreme_compact["delta"]["enabledActions"], payload["delta"]["enabledActions"]);
+        assert_eq!(extreme_compact["actionNotice"], payload["actionNotice"]);
+        assert_eq!(extreme_compact["executedNotice"], payload["executedNotice"]);
+        assert_eq!(extreme_compact["errorCode"], "observation_required");
+        assert_eq!(extreme_compact["invalidationReason"], "window changed");
+
+        // When full `delta` exceeds `max_bytes` (no top-level `enabledActions`), salvage `delta.enabledActions`.
+        let salvage_payload = json!({
+            "ok": true,
+            "tab": "C1-2fd12e51",
+            "delta": {
+                "changed": true,
+                "enabledActions": ["[153] button \"Confirm\" (was disabled)"],
+                "recentErrors": ["err ".repeat(120)]
+            },
+            "opaqueHuge": "x".repeat(32_000)
+        });
+        let salvage_str = compact_browser_result(&salvage_payload, 420);
+        assert!(salvage_str.len() <= 420, "salvage fallback exceeded max_bytes: {}", salvage_str.len());
+        let salvage_val: Value = serde_json::from_str(&salvage_str).unwrap();
+        assert_eq!(salvage_val["evidenceOmitted"], true);
+        assert_eq!(salvage_val["delta"]["enabledActions"], salvage_payload["delta"]["enabledActions"]);
+        assert!(salvage_val["delta"].get("recentErrors").is_none());
+
+        // Tighter budget drops oversized fallback fields so total length still stays <= max_bytes.
+        let tight_payload = json!({
+            "ok": true,
+            "tab": "C1-2fd12e51",
+            "actionNotice": "n".repeat(400),
+            "executedNotice": "e".repeat(400),
+            "opaqueHuge": "x".repeat(32_000)
+        });
+        let tight_str = compact_browser_result(&tight_payload, 320);
+        assert!(tight_str.len() <= 320, "tight fallback exceeded max_bytes: {}", tight_str.len());
+        let tight_val: Value = serde_json::from_str(&tight_str).unwrap();
+        assert_eq!(tight_val["evidenceOmitted"], true);
+
+        // 2. `slim_visual_details` preserves factual notices/enabledActions/errorCode while dropping removed/bulky keys.
+        let slim = slim_visual_details(payload.clone());
+        assert!(slim.get("elements").is_none() && slim.get("opaqueHuge").is_none());
+        assert!(slim.get("pendingApply").is_none() && slim.get("pendingApplyWarning").is_none());
+        assert_eq!(slim["enabledActions"], payload["enabledActions"]);
+        assert_eq!(slim["delta"]["enabledActions"], payload["delta"]["enabledActions"]);
+        assert_eq!(slim["actionNotice"], payload["actionNotice"]);
+        assert_eq!(slim["executedNotice"], payload["executedNotice"]);
+        assert_eq!(slim["errorCode"], "observation_required");
+        assert_eq!(slim["invalidationReason"], "window changed");
+
+        // 2b. `slim_visual_details` strips bulky image diff/redundant dims and empty/routine `actionReceipts`,
+        //     while preserving zoom metadata and non-routine/failure receipts.
+        let noisy_details = slim_visual_details(json!({
+            "status": "needs_review",
+            "images": [{
+                "imageId": "monitor-65537",
+                "frameStream": "monitor-65537",
+                "path": "/tmp/shot.jpg",
+                "pixelWidth": 1356,
+                "pixelHeight": 848,
+                "width": 1356,
+                "height": 848,
+                "originalWidth": 2880,
+                "originalHeight": 1800,
+                "desktopBounds": { "x": 0, "y": 0, "width": 2880, "height": 1800 },
+                "ignoredRegions": [{ "left": 0, "top": 0, "right": 100, "bottom": 20 }],
+                "stability": { "samples": 4, "status": "settled" },
+                "capturedAt": "2026-12-08T07:33:28Z",
+                "cursor": { "x": 100, "y": 200 },
+                "region": null,
+                "zoomNotice": "ZOOM CROP"
+            }],
+            "actionReceipts": [
+                { "action": "click", "index": 0, "preparation": "none", "targetInput": "pointer_dispatched", "evidence": "activation_unverified" },
+                { "action": "click", "index": 1, "preparation": "target_unresolved", "targetInput": "pointer_dispatched", "detail": "h0:k50026/pc1/" },
+                { "action": "click", "index": 2, "preparation": "none", "targetInput": "not_dispatched", "evidence": "no_verified_outside" }
+            ]
+        }));
+        let img0 = &noisy_details["images"][0];
+        for dropped in ["ignoredRegions", "desktopBounds", "originalWidth", "originalHeight", "width", "height", "stability", "capturedAt", "cursor", "region"] {
+            assert!(img0.get(dropped).is_none(), "expected image key {dropped} stripped");
+        }
+        assert_eq!(img0["pixelWidth"], 1356);
+        assert_eq!(img0["pixelHeight"], 848);
+        assert_eq!(img0["frameStream"], "monitor-65537");
+        assert_eq!(img0["zoomNotice"], "ZOOM CROP");
+        assert_eq!(noisy_details["actionReceipts"].as_array().unwrap().len(), 1);
+        assert_eq!(noisy_details["actionReceipts"][0]["evidence"], "no_verified_outside");
+
+        let routine_only = slim_visual_details(json!({
+            "status": "executed",
+            "actionReceipts": [
+                { "action": "click", "index": 0, "preparation": "none", "targetInput": "pointer_dispatched" }
+            ]
+        }));
+        assert!(routine_only.get("actionReceipts").is_none());
+        let empty_receipts = slim_visual_details(json!({ "status": "executed", "actionReceipts": [] }));
+        assert!(empty_receipts.get("actionReceipts").is_none());
+
+        // 3. `normalize_visual_args` strips `_comment` from top-level args AND nested `actions[*]` / `steps[*]` / `target`,
+        //    passing strict `additionalProperties: false` schema validation while still preserving unknown bogus keys!
+        let jl_with_comments = normalize_visual_args(
+            "jianlai_act",
+            &json!({
+                "_comment": "wait for window then click confirm",
+                "windowId": 920184,
+                "actions": [
+                    { "_comment": "T07 wait_until", "action": "wait_until", "condition": "window_title", "text": "Chrome", "timeoutMs": 3000 },
+                    { "_comment": "click confirm", "action": "click", "id": 73 }
+                ]
+            }),
+        );
+        assert!(jl_with_comments.get("_comment").is_none());
+        assert!(jl_with_comments["actions"][0].get("_comment").is_none());
+        assert!(jl_with_comments["actions"][1].get("_comment").is_none());
+        assert!(
+            crate::jianlai_tools::arguments("jianlai_act", &jl_with_comments).is_ok(),
+            "jianlai_act with stripped _comment must pass strict schema validation"
+        );
+
+        let br_with_comments = normalize_visual_args(
+            "browser_act",
+            &json!({
+                "_comment": "submit filters",
+                "steps": [
+                    {
+                        "_comment": "click confirm button",
+                        "op": "click",
+                        "target": { "_comment": "locator comment", "role": "button", "name": "Confirm" }
+                    }
+                ]
+            }),
+        );
+        assert!(br_with_comments.get("_comment").is_none());
+        assert!(br_with_comments["steps"][0].get("_comment").is_none());
+        assert!(br_with_comments["steps"][0]["target"].get("_comment").is_none());
+        assert!(
+            crate::browser::tools::validate("browser_act", &br_with_comments).is_ok(),
+            "browser_act with stripped _comment must pass strict schema validation"
+        );
+
+        let still_rejects_bogus = normalize_visual_args(
+            "jianlai_act",
+            &json!({ "_comment": "benign", "actions": [{ "action": "click", "id": 1, "bogusField": 123 }] }),
+        );
+        assert!(still_rejects_bogus.get("_comment").is_none());
+        assert_eq!(still_rejects_bogus["actions"][0]["bogusField"], 123);
+        assert!(crate::jianlai_tools::arguments("jianlai_act", &still_rejects_bogus).is_err());
     }
 }

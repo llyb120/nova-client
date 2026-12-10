@@ -312,6 +312,56 @@ fn insert_hinted(key: String) -> bool {
     hinted.insert(key)
 }
 
+fn collect_placeholders_str(s: &str, out: &mut BTreeSet<String>) {
+    let mut rest = s;
+    while let Some(open) = rest.find("{{") {
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find("}}") {
+            let key = after[..close].trim();
+            if !key.is_empty() && !key.contains('{') && !key.contains('}') {
+                out.insert(key.to_string());
+            }
+            rest = &after[close + 2..];
+        } else {
+            break;
+        }
+    }
+}
+
+fn collect_placeholders_val(val: &Value, out: &mut BTreeSet<String>) {
+    match val {
+        Value::String(s) => collect_placeholders_str(s, out),
+        Value::Array(arr) => arr.iter().for_each(|v| collect_placeholders_val(v, out)),
+        Value::Object(map) => map.values().for_each(|v| collect_placeholders_val(v, out)),
+        _ => {}
+    }
+}
+
+pub(crate) fn extract_recipe_param_names(program: &[RecipeStep]) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for step in program {
+        for opt in [
+            &step.locator.role,
+            &step.locator.name,
+            &step.locator.automation_id,
+            &step.locator.selector,
+        ] {
+            if let Some(s) = opt {
+                collect_placeholders_str(s, &mut names);
+            }
+        }
+        collect_placeholders_val(&step.args, &mut names);
+        if let Some(exp) = &step.expect {
+            for opt in [&exp.url_contains, &exp.window_contains, &exp.text_contains] {
+                if let Some(s) = opt {
+                    collect_placeholders_str(s, &mut names);
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// First observation of an app/site per turn (reset in finish_turn): hand verified routes to the
 /// model up front, so reuse never depends on the model remembering to search. Silent on any store problem.
 pub(crate) fn hint(dir: &Path, tool: &str, owner: &str, raw_scope: &str) -> Option<Value> {
@@ -329,10 +379,23 @@ pub(crate) fn hint(dir: &Path, tool: &str, owner: &str, raw_scope: &str) -> Opti
     if source(routes[0]) != "auto" { routes.retain(|e| source(e) != "auto"); }
     let cut = |s: String, n: usize| if s.chars().count() > n { s.chars().take(n).collect::<String>() + "…" } else { s };
     Some(json!({"scope":scope,"totalRoutes":total,
-        "routes":routes.iter().take(8).map(|e| json!({"id":e.id,"task":e.task,"conditions":cut(e.conditions.join("；"), 200),
-            "steps":cut(e.steps.join(" → "), 600),"pitfalls":cut(e.pitfalls.join("；"), 300),"successes":e.successes.len(),
-            "source":source(e)})).collect::<Vec<_>>(),
-        "notice":"本应用/网站的已记录路径（每轮对话仅首次附带）。目标相关且conditions符合就按steps走，每步仍按当前观察定位；source=auto为自动记录的操作轨迹，可能含绕路，已有验证路径时不列出（计入totalRoutes）；…表示截断，用experience_search(task)取完整路径。"}))
+        "routes":routes.iter().take(8).map(|e| {
+            let mut item = json!({
+                "id": e.id,
+                "task": e.task,
+                "conditions": cut(e.conditions.join("；"), 200),
+                "steps": cut(e.steps.join(" → "), 600),
+                "pitfalls": cut(e.pitfalls.join("；"), 300),
+                "successes": e.successes.len(),
+                "source": source(e),
+                "hasProgram": !e.program.is_empty(),
+            });
+            if !e.program.is_empty() {
+                item["programParams"] = json!(extract_recipe_param_names(&e.program));
+            }
+            item
+        }).collect::<Vec<_>>(),
+        "notice":"本应用/网站的已记录路径（每轮对话仅首次附带）。hasProgram=true 时优先用 action=\"replay\"（传 routeId 与 params）0-LLM-Turn 确定性回放；遇到局部 NeedsRepair 用 action=\"patch\" 自愈。其余情况且 conditions 符合则按 steps 走，每步按当前观察定位。"}))
 }
 
 /// 跟 hint 共用这一轮的去重集（finish_turn 重置）：同一 owner 下的同一 key 每轮只放一次，
@@ -405,8 +468,9 @@ pub(crate) fn step_name(name: &str) -> String {
 }
 
 // Browser acts of the current turn, keyed by session owner + site. Saved only when the turn ends
-// normally, so reuse never depends on Altair or on the model remembering experience_save.
-struct Trail { owner: String, tool: String, scope: String, start: String, url: String, title: String, steps: Vec<String>, at: std::time::Instant }
+// normally and the trail is clean (never tainted by errors, user_intervened, or broken dismiss nav),
+// so reuse never depends on Altair or on the model remembering experience_save.
+struct Trail { owner: String, tool: String, scope: String, start: String, url: String, title: String, steps: Vec<String>, tainted: bool, at: std::time::Instant }
 static TRAILS: std::sync::LazyLock<std::sync::Mutex<Vec<Trail>>> = std::sync::LazyLock::new(Default::default);
 const TRAIL_STEPS: usize = 48;
 
@@ -420,10 +484,14 @@ pub(crate) fn record(tool: &str, owner: &str, before: &str, after: &str, title: 
     let i = trails.iter().position(|t| t.owner == owner && t.tool == tool && t.scope == scope).unwrap_or_else(|| {
         if trails.len() >= 32 { trails.remove(0); }
         trails.push(Trail { owner: owner.into(), tool: tool.into(), scope: scope.clone(), start: entry_path(before),
-            url: before.into(), title: String::new(), steps: Vec::new(), at: std::time::Instant::now() });
+            url: before.into(), title: String::new(), steps: Vec::new(), tainted: false, at: std::time::Instant::now() });
         trails.len() - 1
     });
     let t = &mut trails[i];
+    if t.tainted {
+        t.at = std::time::Instant::now();
+        return;
+    }
     if entry_path(&t.url) != entry_path(before) { t.steps.push(format!("打开页面 {}", clip(&entry_path(before), 200))); }
     for step in steps {
         // Over-long trails are exploration, not a route: keep one extra so finish_turn drops them.
@@ -431,6 +499,45 @@ pub(crate) fn record(tool: &str, owner: &str, before: &str, after: &str, title: 
         if t.steps.last() != Some(&step) { t.steps.push(step); }
     }
     (t.url, t.title, t.at) = (after.into(), clip(title, 60), std::time::Instant::now());
+}
+
+/// Marks the active auto-trail for `(owner, tool, site)` as tainted (e.g. `ok: false`,
+/// `user_intervened`, or a `dismiss` step causing unexpected navigation) so `finish_turn`
+/// never persists broken/detour trajectories into `routes.json`.
+pub(crate) fn taint_trail(tool: &str, owner: &str, url_or_origin: &str) {
+    let parsed_scope = tauri::Url::parse(url_or_origin)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .and_then(|o| scope(tool, &o).ok());
+    let mut trails = TRAILS.lock().unwrap();
+    trails.retain(|t| t.at.elapsed() < std::time::Duration::from_secs(7200));
+    match parsed_scope {
+        Some(sc) => {
+            if let Some(t) = trails.iter_mut().find(|t| t.owner == owner && t.tool == tool && t.scope == sc) {
+                t.tainted = true;
+                t.at = std::time::Instant::now();
+            } else {
+                if trails.len() >= 32 { trails.remove(0); }
+                trails.push(Trail {
+                    owner: owner.into(),
+                    tool: tool.into(),
+                    scope: sc,
+                    start: entry_path(url_or_origin),
+                    url: url_or_origin.into(),
+                    title: String::new(),
+                    steps: Vec::new(),
+                    tainted: true,
+                    at: std::time::Instant::now(),
+                });
+            }
+        }
+        None => {
+            for t in trails.iter_mut().filter(|t| t.owner == owner && t.tool == tool) {
+                t.tainted = true;
+                t.at = std::time::Instant::now();
+            }
+        }
+    }
 }
 
 fn forget(tool: &str, owner: &str, scope: &str) {
@@ -449,7 +556,7 @@ pub(crate) fn finish_turn(dir: &Path, matches: impl Fn(&str) -> bool, keep: bool
         *trails = rest;
         taken
     };
-    for t in taken.into_iter().filter(|t| keep && (2..=TRAIL_STEPS).contains(&t.steps.len())) {
+    for t in taken.into_iter().filter(|t| keep && !t.tainted && (2..=TRAIL_STEPS).contains(&t.steps.len())) {
         let title = if t.title.is_empty() { entry_path(&t.url) } else { t.title.clone() };
         let args = json!({"operation":"experience_save","snapshotId":AUTO,"experience":{"scope":t.scope,
             "task":format!("从{}操作到「{}」", clip(&t.start, 120), clip(&title, 60)),
@@ -739,7 +846,7 @@ pub(crate) fn check_step_expect(expect: &StepExpect, obs: &StepObservation) -> R
     }
     if let Some(needle) = &expect.window_contains {
         let actual = obs.active_window.as_deref().unwrap_or_default();
-        if !actual.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()) {
+        if !actual.to_lowercase().contains(&needle.to_lowercase()) {
             return Err(format!("断言失败：当前窗口 `{actual}` 未包含 `{needle}`"));
         }
     }
@@ -768,7 +875,7 @@ pub(crate) fn load_recipe(dir: &Path, route_id: &str) -> Result<Vec<RecipeStep>>
     Ok(entry.program.clone())
 }
 
-fn evaluate_step_result(
+pub(crate) fn evaluate_step_result(
     idx: usize,
     step: &RecipeStep,
     res: std::result::Result<StepObservation, String>,
@@ -847,10 +954,25 @@ where
 
 /// 0-LLM-Turn 确定性配方回放引擎（异步跨层版）：
 /// 供 `lyra/tools.rs` 串接 `browser::execute_tool_cancellable` 与 `jianlai::execute_cancellable` 端到端回放。
+#[allow(dead_code)]
 pub(crate) async fn execute_recipe_async<F, Fut>(
     steps: &[RecipeStep],
     params: &HashMap<String, String>,
     allow_confirmed: bool,
+    runner: F,
+) -> Result<RecipeRunOutcome>
+where
+    F: FnMut(usize, RecipeStep) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<StepObservation, String>>,
+{
+    execute_recipe_from_async(steps, params, allow_confirmed, 0, runner).await
+}
+
+pub(crate) async fn execute_recipe_from_async<F, Fut>(
+    steps: &[RecipeStep],
+    params: &HashMap<String, String>,
+    allow_confirmed: bool,
+    from_step: usize,
     mut runner: F,
 ) -> Result<RecipeRunOutcome>
 where
@@ -860,9 +982,12 @@ where
     if steps.is_empty() {
         return Err("配方为空，无法回放".into());
     }
+    if from_step >= steps.len() {
+        return Err(format!("fromStep={from_step} 超出配方长度 {}", steps.len()));
+    }
     let resolved = resolve_recipe_params(steps, params)?;
     let mut last_obs = StepObservation { ok: true, ..StepObservation::default() };
-    for (idx, step) in resolved.iter().enumerate() {
+    for (idx, step) in resolved.iter().enumerate().skip(from_step) {
         if step.confirm && !allow_confirmed {
             return Ok(RecipeRunOutcome::NeedsConfirmation {
                 step_index: idx,
@@ -876,7 +1001,7 @@ where
         }
     }
     Ok(RecipeRunOutcome::Completed {
-        executed_steps: resolved.len(),
+        executed_steps: resolved.len() - from_step,
         final_observation: last_obs,
     })
 }
@@ -948,14 +1073,22 @@ pub(crate) fn analyze_session_outcomes(
         return Ok(AnalyzeReport::default());
     }
 
-    // Collect touched browser origins and desktop app scopes from tool results in history.
+    // Collect touched browser origins, desktop app scopes, and explicitly replayed routeIds from history.
     let mut touched_scopes: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut replayed_routes: BTreeSet<String> = BTreeSet::new();
     for msg in history_items {
         if msg.get("role").and_then(Value::as_str) != Some("toolResult") {
             continue;
         }
         let tool_name = msg.get("toolName").and_then(Value::as_str).unwrap_or_default();
         let details = msg.get("details");
+        if let Some(rid) = details
+            .and_then(|d| d.get("routeId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            replayed_routes.insert(rid.to_string());
+        }
         if crate::browser::tools::is_tool(tool_name) {
             if let Some(url) = details.and_then(|d| d.get("url")).and_then(Value::as_str) {
                 if let Ok(origin) = scope("chrome", url) {
@@ -973,7 +1106,7 @@ pub(crate) fn analyze_session_outcomes(
             }
         }
     }
-    if touched_scopes.is_empty() {
+    if touched_scopes.is_empty() && replayed_routes.is_empty() {
         return Ok(AnalyzeReport::default());
     }
 
@@ -997,7 +1130,12 @@ pub(crate) fn analyze_session_outcomes(
         if entry.disabled {
             continue;
         }
-        if !touched_scopes.contains(&(entry.tool.clone(), entry.scope.clone())) {
+        let route_matched = if !replayed_routes.is_empty() {
+            replayed_routes.contains(&entry.id)
+        } else {
+            touched_scopes.contains(&(entry.tool.clone(), entry.scope.clone()))
+        };
+        if !route_matched {
             continue;
         }
         if session_failed {
@@ -1542,5 +1680,46 @@ mod tests {
         assert_eq!(r3.updated_routes, 1);
         assert!(hint(dir.path(), "chrome", "analyzer-t3", "https://shop.example").is_some());
         finish_turn(dir.path(), |o| o.starts_with("analyzer-"), false);
+    }
+
+    #[test]
+    fn tainted_auto_trails_are_never_persisted_on_finish_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        // Record valid steps, then taint due to broken dismiss / error, then record recovery steps.
+        record(
+            "chrome",
+            "tainted-owner",
+            "https://databrain.example/dashboard",
+            "https://databrain.example/dashboard",
+            "Dashboard",
+            vec!["点击 button「Region」".into(), "填写 input「Search」".into()],
+        );
+        taint_trail("chrome", "tainted-owner", "https://databrain.example/dashboard");
+        record(
+            "chrome",
+            "tainted-owner",
+            "https://databrain.example/v2/aigallery/home",
+            "https://databrain.example/dashboard",
+            "Dashboard",
+            vec!["点击 button「Back」".into(), "点击 button「Apply」".into()],
+        );
+        // Clean sibling owner in same site is still saved normally!
+        record(
+            "chrome",
+            "clean-owner",
+            "https://databrain.example/dashboard",
+            "https://databrain.example/dashboard",
+            "Dashboard",
+            vec!["点击 button「Region」".into(), "点击 button「Apply」".into()],
+        );
+        finish_turn(
+            dir.path(),
+            |o| o == "tainted-owner" || o == "clean-owner",
+            true,
+        );
+        let (_lock, entries) = read_entries(dir.path()).unwrap();
+        assert_eq!(entries.len(), 1, "only the clean trail may be saved; tainted trail must be dropped");
+        assert!(entries[0].successes.contains("clean-owner"));
+        assert!(!entries[0].steps.iter().any(|s| s.contains("Back")));
     }
 }

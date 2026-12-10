@@ -164,3 +164,23 @@ test('Jianlai keeps the latest two full images of each screen independent', asyn
   assert.doesNotMatch(provider,/stream\.starts_with\("monitor-"\).*"desktop"/);
   assert.match(context,/KEEP_FRAMES.*keep\[index\] = true/);
 });
+
+test('R3 orchestration wires two-tier surface lock, guarded _when chaining, cross-stack DPI projection, and EphemeralVisualWindow', async()=>{
+  const [turn, tools, provider, mcp] = await Promise.all([
+    readFile(new URL('../src-tauri/src/lyra/turn.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../src-tauri/src/lyra/tools.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../src-tauri/src/lyra/provider.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../src-tauri/src/automation_mcp.rs', import.meta.url), 'utf8'),
+  ]);
+  assert.match(turn, /background_surface_lock_key/);
+  assert.match(turn, /evaluate_when_guard/);
+  assert.match(turn, /skipped: precondition_unmet/);
+  assert.match(tools, /project_cross_stack_coords/);
+  assert.match(tools, /viewportScreenRect/);
+  assert.match(tools, /_hostApprovedConfirmed/);
+  assert.match(provider, /MAX_TOTAL_ACTIVE_FRAMES:\s*usize\s*=\s*10/);
+  assert.match(provider, /ephemeral_visual_window_items/);
+  assert.match(mcp, /should_require_headed_browser/);
+  assert.match(mcp, /allow_paths/);
+  assert.match(mcp, /wait_tcp_peer_disconnect/);
+});

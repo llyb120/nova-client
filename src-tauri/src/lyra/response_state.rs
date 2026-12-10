@@ -32,6 +32,7 @@ struct Entry {
     scope: Fingerprint,
     owner: Arc<()>,
     touched: Instant,
+    force_expired: bool,
     checkpoint: Option<Checkpoint>,
     disabled: bool,
 }
@@ -62,7 +63,7 @@ impl Lease {
         let session = fingerprint(&session);
         let owner = Arc::new(());
         let mut cache = cache().lock().unwrap();
-        cache.retain(|entry| entry.touched.elapsed() < TTL);
+        cache.retain(|entry| !entry.force_expired && entry.touched.elapsed() < TTL);
         let prior = cache.iter().position(|entry| entry.session == session && entry.scope == scope).and_then(|i| cache.remove(i));
         let (checkpoint, disabled) = prior.map_or((None, false), |entry| (entry.checkpoint, entry.disabled));
         if cache.iter().filter(|entry| entry.session == session).count() >= SCOPES_PER_SESSION {
@@ -70,7 +71,7 @@ impl Lease {
             if let Some(i) = cache.iter().position(|entry| entry.session == session) { cache.remove(i); }
         }
         if cache.len() >= CAPACITY { cache.pop_front(); }
-        cache.push_back(Entry { session, scope, owner: owner.clone(), touched: Instant::now(), checkpoint: None, disabled });
+        cache.push_back(Entry { session, scope, owner: owner.clone(), touched: Instant::now(), force_expired: false, checkpoint: None, disabled });
         Self { session, owner, checkpoint, disabled }
     }
 
@@ -100,9 +101,10 @@ mod tests {
         drop(second);
         assert!(Lease::begin(session, scope).checkpoint.is_none());
         let mut cache = cache().lock().unwrap();
-        // Expiry uses monotonic time, independent of wall-clock adjustment.
+        // Expiry uses monotonic time, independent of wall-clock adjustment; checked_sub avoids Windows <30m uptime panic.
         if let Some(entry) = cache.iter_mut().find(|e| e.session == fingerprint(&session)) {
-            entry.touched = Instant::now() - TTL;
+            entry.touched = Instant::now().checked_sub(TTL).unwrap_or_else(Instant::now);
+            entry.force_expired = true;
             entry.disabled = true;
         }
         drop(cache);

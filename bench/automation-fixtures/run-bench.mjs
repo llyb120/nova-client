@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
- * Offline L1 Automation Benchmark Harness for Nova.
+ * Offline L1 Automation Benchmark & Headless Runtime Verifier for Nova.
  *
- * Serves 8 deterministic local HTML fixtures covering high-risk browser automation patterns:
- *   1. Multi-step form
- *   2. No-confirm overlay dropdown (dismiss)
- *   3. Native JS confirm/prompt dialogs
- *   4. Nested iframe table
- *   5. 500-row virtualized scrolling list
- *   6. Hidden file input upload
- *   7. 3s async loader
- *   8. Canvas coordinate grid + Ctrl+C TSV copy
+ * Serves 8 deterministic local HTML fixtures covering high-risk browser automation patterns
+ * and verifies real Headless Chrome + page_runtime.js execution across all 8 scenes:
+ *   1. Multi-step form (type + selectOption + locateTarget)
+ *   2. No-confirm overlay dropdown (overlay detection + outsidePoint dismiss)
+ *   3. Native JS confirm/prompt dialogs (CDP dialog interception + handling)
+ *   4. Nested iframe table (hasIframes + subframe action & postMessage)
+ *   5. 500-row virtualized scrolling list (1500x760 narrow scroller + 500-row collectList)
+ *   6. Hidden file input upload (findFileInput + DOM.setFileInputFiles)
+ *   7. Async loader (reactive MutationObserver waitUntilInPage)
+ *   8. Canvas coordinate grid + deterministic Ctrl+C TSV clipboard capture
  *
  * Usage:
  *   node bench/automation-fixtures/run-bench.mjs --self-test [--json]
@@ -19,10 +20,14 @@
 
 import http from "node:http";
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PAGE_RUNTIME_PATH = path.resolve(__dirname, "../../src-tauri/src/browser/page_runtime.js");
 
 export const FIXTURES = [
   { id: "01-form", file: "01-form.html", requiredMarkers: ['id="full-name"', 'id="submit-form"', 'data-testid="form-result"'] },
@@ -40,6 +45,32 @@ function percentile(values, p) {
   const sorted = [...values].sort((a, b) => a - b);
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
   return Number(sorted[idx].toFixed(2));
+}
+
+function findChromeBinary() {
+  if (process.env.CHROME_BIN && fsSync.existsSync(process.env.CHROME_BIN)) {
+    return process.env.CHROME_BIN;
+  }
+  const candidates = process.platform === "win32"
+    ? [
+        path.join(process.env["PROGRAMFILES"] || "C:\\Program Files", "Google\\Chrome\\Application\\chrome.exe"),
+        path.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Google\\Chrome\\Application\\chrome.exe"),
+        path.join(process.env["LOCALAPPDATA"] || "", "Google\\Chrome\\Application\\chrome.exe"),
+        path.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Microsoft\\Edge\\Application\\msedge.exe"),
+        path.join(process.env["PROGRAMFILES"] || "C:\\Program Files", "Microsoft\\Edge\\Application\\msedge.exe"),
+      ]
+    : process.platform === "darwin"
+      ? [
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+      : [
+          "/usr/bin/google-chrome",
+          "/usr/bin/google-chrome-stable",
+          "/usr/bin/chromium",
+          "/usr/bin/chromium-browser",
+        ];
+  return candidates.find((p) => p && fsSync.existsSync(p)) || null;
 }
 
 export async function startFixtureServer(port = 0) {
@@ -73,28 +104,340 @@ export async function startFixtureServer(port = 0) {
   };
 }
 
+async function launchHeadlessCdp(chromeBin, runtimeSource) {
+  const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), "nova-bench-chrome-"));
+  const proc = spawn(
+    chromeBin,
+    [
+      "--headless=new",
+      `--user-data-dir=${userDataDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--window-size=1500,760",
+      "--force-device-scale-factor=1",
+      "--remote-debugging-port=0",
+      "about:blank",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
+  );
+
+  const portFile = path.join(userDataDir, "DevToolsActivePort");
+  let wsUrl = null;
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    try {
+      const raw = await fs.readFile(portFile, "utf8");
+      const [portLine, pathLine] = raw.trim().split(/\r?\n/);
+      if (portLine && pathLine) {
+        wsUrl = `ws://127.0.0.1:${portLine.trim()}${pathLine.trim()}`;
+        break;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (!wsUrl) {
+    proc.kill();
+    throw new Error("Timed out waiting for Headless Chrome DevToolsActivePort");
+  }
+
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve, { once: true });
+    ws.addEventListener("error", reject, { once: true });
+  });
+
+  let nextId = 1;
+  const pending = new Map();
+  const listeners = new Map();
+  ws.addEventListener("message", (ev) => {
+    const msg = JSON.parse(String(ev.data));
+    if (msg.id && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error.message || "CDP error"));
+      else p.resolve(msg.result || {});
+    } else if (msg.method) {
+      const list = listeners.get(msg.method);
+      if (list) for (const fn of [...list]) fn(msg.params || {}, msg.sessionId || null);
+    }
+  });
+
+  const call = (method, params = {}, sessionId = null, timeoutMs = 8000) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP ${method} timed out`));
+      }, timeoutMs);
+      pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      const payload = { id, method, params };
+      if (sessionId) payload.sessionId = sessionId;
+      ws.send(JSON.stringify(payload));
+    });
+
+  const on = (method, fn) => {
+    let set = listeners.get(method);
+    if (!set) { set = new Set(); listeners.set(method, set); }
+    set.add(fn);
+    return () => set.delete(fn);
+  };
+
+  const created = await call("Target.createTarget", { url: "about:blank" });
+  const attached = await call("Target.attachToTarget", { targetId: created.targetId, flatten: true });
+  const sid = attached.sessionId;
+  await Promise.all([
+    call("Page.enable", {}, sid),
+    call("Runtime.enable", {}, sid),
+    call("DOM.enable", {}, sid),
+    call("Page.addScriptToEvaluateOnNewDocument", { source: runtimeSource, worldName: "nova" }, sid),
+  ]);
+
+  const gotoAndReady = async (url) => {
+    const loaded = new Promise((resolve) => {
+      const off = on("Page.loadEventFired", (_p, s) => {
+        if (s === sid) { off(); resolve(); }
+      });
+      setTimeout(() => { off(); resolve(); }, 3000);
+    });
+    await call("Page.navigate", { url }, sid);
+    await loaded;
+    const tree = await call("Page.getFrameTree", {}, sid);
+    const mainFrameId = tree.frameTree.frame.id;
+    const world = await call("Page.createIsolatedWorld", { frameId: mainFrameId, worldName: "nova" }, sid);
+    const ctxId = world.executionContextId;
+    const hasRt = await call("Runtime.evaluate", {
+      expression: "Boolean(globalThis.__novaBrowser)",
+      contextId: ctxId,
+      returnByValue: true,
+    }, sid);
+    if (!hasRt?.result?.value) {
+      await call("Runtime.evaluate", { expression: runtimeSource, contextId: ctxId }, sid);
+    }
+    return { mainFrameId, ctxId, frameTree: tree.frameTree };
+  };
+
+  const evalNova = async (ctxId, expr) => {
+    const r = await call("Runtime.evaluate", {
+      expression: expr,
+      contextId: ctxId,
+      returnByValue: true,
+      awaitPromise: true,
+    }, sid, 15000);
+    if (r.exceptionDetails) {
+      throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || "evalNova failed");
+    }
+    return r.result?.value;
+  };
+
+  const evalMain = async (expr) => {
+    const r = await call("Runtime.evaluate", {
+      expression: expr,
+      returnByValue: true,
+      awaitPromise: true,
+    }, sid, 8000);
+    return r.result?.value;
+  };
+
+  const clickAt = async (x, y) => {
+    await call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sid);
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }, sid);
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }, sid);
+  };
+
+  const cleanup = async () => {
+    try { ws.close(); } catch {}
+    try { proc.kill(); } catch {}
+    await new Promise((r) => setTimeout(r, 80));
+    await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+  };
+
+  return { sid, call, on, gotoAndReady, evalNova, evalMain, clickAt, cleanup, userDataDir };
+}
+
+async function verifySceneInHeadless(cdp, id, url) {
+  if (id === "01-form") {
+    const { ctxId } = await cdp.gotoAndReady(url);
+    const obs = await cdp.evalNova(ctxId, "__novaBrowser.observe({ maxItems: 50 })");
+    const nameItem = obs.items.find((i) => i.name.includes("Full Name") || i.name.includes("Ada"));
+    const deptItem = obs.items.find((i) => i.role === "select");
+    const nextBtn = obs.items.find((i) => i.name.includes("Next Step"));
+    if (!nameItem || !deptItem || !nextBtn) throw new Error("01-form missing step-1 items");
+    await cdp.clickAt(nameItem.x, nameItem.y);
+    await cdp.call("Input.insertText", { text: "Ada Lovelace" }, cdp.sid);
+    await cdp.evalNova(ctxId, `__novaBrowser.selectOption(${deptItem.id}, "Engineering")`);
+    await cdp.clickAt(nextBtn.x, nextBtn.y);
+    const codeLoc = await cdp.evalNova(ctxId, `__novaBrowser.locateTarget({ role: "textbox", name: "Project Code" }, "type")`);
+    await cdp.clickAt(codeLoc.x, codeLoc.y);
+    await cdp.call("Input.insertText", { text: "NOVA-2026" }, cdp.sid);
+    const agreeLoc = await cdp.evalNova(ctxId, `__novaBrowser.locateTarget({ role: "checkbox" }, "click")`);
+    await cdp.clickAt(agreeLoc.x, agreeLoc.y);
+    const subLoc = await cdp.evalNova(ctxId, `__novaBrowser.locateTarget({ role: "button", name: "Submit Application" }, "click")`);
+    await cdp.clickAt(subLoc.x, subLoc.y);
+    const txt = await cdp.evalMain(`document.getElementById("result").textContent`);
+    const parsed = JSON.parse(txt || "{}");
+    if (!parsed.ok || parsed.payload?.department !== "engineering" || !parsed.payload?.agreed) {
+      throw new Error(`01-form unexpected result: ${txt}`);
+    }
+    return { itemsObserved: obs.items.length };
+  }
+
+  if (id === "02-dropdown") {
+    const { ctxId } = await cdp.gotoAndReady(url);
+    const obs1 = await cdp.evalNova(ctxId, "__novaBrowser.observe({ maxItems: 30 })");
+    const openBtn = obs1.items.find((i) => i.name.includes("Filter Regions"));
+    await cdp.clickAt(openBtn.x, openBtn.y);
+    const obs2 = await cdp.evalNova(ctxId, "__novaBrowser.observe({ maxItems: 30 })");
+    if (!obs2.overlay || obs2.overlay.hasConfirm !== false || !Array.isArray(obs2.overlay.outsidePoint)) {
+      throw new Error(`02-dropdown failed to detect no-confirm overlay: ${JSON.stringify(obs2.overlay)}`);
+    }
+    const apac = obs2.items.find((i) => i.name.includes("APAC"));
+    await cdp.clickAt(apac.x, apac.y);
+    await cdp.clickAt(obs2.overlay.outsidePoint[0], obs2.overlay.outsidePoint[1]);
+    const applied = await cdp.evalMain(`document.getElementById("applied-filter").textContent`);
+    if (applied !== "Applied: APAC") throw new Error(`02-dropdown expected Applied: APAC, got ${applied}`);
+    return { overlayKind: obs2.overlay.kind };
+  }
+
+  if (id === "03-dialog") {
+    const { ctxId } = await cdp.gotoAndReady(url);
+    const obs = await cdp.evalNova(ctxId, "__novaBrowser.observe({ maxItems: 20 })");
+    const promptBtn = obs.items.find((i) => i.name.includes("Trigger Prompt"));
+    const off = cdp.on("Page.javascriptDialogOpening", () => {
+      off();
+      void cdp.call("Page.handleJavaScriptDialog", { accept: true, promptText: "R3-PASS" }, cdp.sid);
+    });
+    await cdp.clickAt(promptBtn.x, promptBtn.y);
+    const out = await cdp.evalMain(`document.getElementById("dialog-result").textContent`);
+    if (!String(out).includes("R3-PASS")) throw new Error(`03-dialog failed: ${out}`);
+    return { dialogResult: out };
+  }
+
+  if (id === "04-iframe") {
+    const { ctxId } = await cdp.gotoAndReady(url);
+    const obs = await cdp.evalNova(ctxId, "__novaBrowser.observe({ maxItems: 30 })");
+    if (!obs.hasIframes) throw new Error("04-iframe did not set hasIframes=true");
+    const tree = await cdp.call("Page.getFrameTree", {}, cdp.sid);
+    const childFid = tree.frameTree.childFrames?.[0]?.frame?.id;
+    if (!childFid) throw new Error("04-iframe child frame missing");
+    const subWorld = await cdp.call("Page.createIsolatedWorld", { frameId: childFid, worldName: "nova" }, cdp.sid);
+    await cdp.evalNova(subWorld.executionContextId, `document.getElementById("pick-202").click()`);
+    await new Promise((r) => setTimeout(r, 40));
+    const picked = await cdp.evalMain(`document.getElementById("iframe-picked").textContent`);
+    if (!String(picked).includes("NV-202")) throw new Error(`04-iframe expected NV-202, got ${picked}`);
+    return { picked };
+  }
+
+  if (id === "05-virtual-list") {
+    const { ctxId } = await cdp.gotoAndReady(url);
+    const obs = await cdp.evalNova(ctxId, "__novaBrowser.observe({ maxItems: 60 })");
+    if (!obs.scrollInfo || obs.scrollInfo.moreBelow < 10000) {
+      throw new Error(`05-virtual-list failed to detect narrow 460px virtual scroller at 1500x760: ${JSON.stringify(obs.scrollInfo)}`);
+    }
+    if (!obs.virtualGrid) {
+      throw new Error("05-virtual-list failed to emit virtualGrid hint");
+    }
+    const collected = await cdp.evalNova(ctxId, "__novaBrowser.collectList({ maxItems: 500 })");
+    if (collected.totalCollected !== 500 || !(collected.scrollsDone >= 15)) {
+      throw new Error(`05-virtual-list expected 500 collected rows, got ${collected.totalCollected} (scrollsDone=${collected.scrollsDone})`);
+    }
+    return { totalCollected: collected.totalCollected, scrollsDone: collected.scrollsDone };
+  }
+
+  if (id === "06-upload") {
+    const { ctxId } = await cdp.gotoAndReady(url);
+    const sampleFile = path.join(cdp.userDataDir, "bench-report.csv");
+    await fs.writeFile(sampleFile, "col1,col2\n1,2\n", "utf8");
+    const fileObj = await cdp.call("Runtime.evaluate", {
+      expression: "__novaBrowser.findFileInput(null, null)",
+      contextId: ctxId,
+      returnByValue: false,
+    }, cdp.sid);
+    if (!fileObj?.result?.objectId) throw new Error("06-upload findFileInput returned null");
+    await cdp.call("DOM.setFileInputFiles", { objectId: fileObj.result.objectId, files: [sampleFile] }, cdp.sid);
+    const status = await cdp.evalMain(`document.getElementById("upload-status").textContent`);
+    if (!String(status).includes("bench-report.csv")) throw new Error(`06-upload failed: ${status}`);
+    return { status };
+  }
+
+  if (id === "07-async-loader") {
+    const { ctxId } = await cdp.gotoAndReady(`${url}?ms=320`);
+    const waitRes = await cdp.evalNova(ctxId, `__novaBrowser.waitUntilInPage({ text: "Report Ready (Q4-2026)" }, 3000)`);
+    if (!waitRes?.ok) throw new Error(`07-async-loader waitUntilInPage failed: ${JSON.stringify(waitRes)}`);
+    const btnLoc = await cdp.evalNova(ctxId, `__novaBrowser.locateTarget({ role: "button", name: "Confirm Loaded Report" }, "click")`);
+    await cdp.clickAt(btnLoc.x, btnLoc.y);
+    const resTxt = await cdp.evalMain(`document.getElementById("async-result").textContent`);
+    if (resTxt !== "CONFIRMED:Q4-2026") throw new Error(`07-async-loader expected CONFIRMED:Q4-2026, got ${resTxt}`);
+    return { waitMs: waitRes.ms };
+  }
+
+  if (id === "08-canvas-grid") {
+    const { ctxId } = await cdp.gotoAndReady(url);
+    const obs = await cdp.evalNova(ctxId, "__novaBrowser.observe({ maxItems: 20 })");
+    const cv = obs.items.find((i) => Array.isArray(i.canvas));
+    if (!cv) throw new Error("08-canvas-grid canvas element not indexed");
+    const hitX = cv.rect[0] + 180;
+    const hitY = cv.rect[1] + 75;
+    await cdp.clickAt(hitX, hitY);
+    const state = await cdp.evalMain(`document.getElementById("canvas-state").textContent`);
+    if (!String(state).includes('"value":"120"')) throw new Error(`08-canvas-grid click state mismatch: ${state}`);
+    await cdp.evalMain(`(() => { const p = DataTransfer.prototype; p.__orig = p.setData; p.setData = function(f, d) { p.__cap = String(d || ""); return p.__orig.apply(this, arguments); }; })()`);
+    await cdp.call("Input.dispatchKeyEvent", { type: "keyDown", key: "c", code: "KeyC", windowsVirtualKeyCode: 67, modifiers: 2, commands: ["copy"] }, cdp.sid);
+    await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", key: "c", code: "KeyC", windowsVirtualKeyCode: 67, modifiers: 2 }, cdp.sid);
+    const tsv = await cdp.evalMain(`(() => { const p = DataTransfer.prototype; const v = p.__cap || ""; if (p.__orig) { p.setData = p.__orig; delete p.__orig; } delete p.__cap; return v; })()`);
+    if (!String(tsv).includes("Revenue\t120\t145\t180")) {
+      throw new Error(`08-canvas-grid TSV copy capture failed: ${tsv}`);
+    }
+    return { rowsCopied: String(tsv).split("\n").length };
+  }
+
+  return {};
+}
+
 export async function runSelfTest() {
   const { baseUrl, close } = await startFixtureServer(0);
   const scenes = [];
   const latencies = [];
   let textTokens = 0;
+  const chromeBin = findChromeBinary();
+  const runtimeRaw = await fs.readFile(PAGE_RUNTIME_PATH, "utf8");
+  const runtimeStamped = runtimeRaw.replaceAll("__NOVA_RUNTIME_HASH__", "bench-r3");
+  let cdp = null;
 
   try {
     const indexRes = await fetch(`${baseUrl}/`);
     if (indexRes.status !== 200) throw new Error(`Index returned HTTP ${indexRes.status}`);
     const indexHtml = await indexRes.text();
 
+    if (chromeBin && typeof WebSocket === "function") {
+      cdp = await launchHeadlessCdp(chromeBin, runtimeStamped);
+    }
+
     for (const fixture of FIXTURES) {
       const t0 = performance.now();
       const res = await fetch(`${baseUrl}/${fixture.file}`);
       const html = await res.text();
-      const elapsedMs = Number((performance.now() - t0).toFixed(2));
-      latencies.push(elapsedMs);
       textTokens += Math.ceil(html.length / 4);
 
       const missing = fixture.requiredMarkers.filter((m) => !html.includes(m));
       const linkedInIndex = indexHtml.includes(`/${fixture.file}`);
-      const ok = res.status === 200 && missing.length === 0 && linkedInIndex;
+      let runtimeOk = true;
+      let runtimeError = null;
+      let runtimeDetail = null;
+      if (cdp) {
+        try {
+          runtimeDetail = await verifySceneInHeadless(cdp, fixture.id, `${baseUrl}/${fixture.file}`);
+        } catch (err) {
+          runtimeOk = false;
+          runtimeError = String(err?.message || err);
+        }
+      }
+
+      const elapsedMs = Number((performance.now() - t0).toFixed(2));
+      latencies.push(elapsedMs);
+      const ok = res.status === 200 && missing.length === 0 && linkedInIndex && runtimeOk;
       scenes.push({
         id: fixture.id,
         url: `${baseUrl}/${fixture.file}`,
@@ -103,9 +446,13 @@ export async function runSelfTest() {
         bytes: Buffer.byteLength(html, "utf8"),
         missingMarkers: missing,
         linkedInIndex,
+        runtimeVerified: Boolean(cdp),
+        ...(runtimeDetail ? { runtimeDetail } : {}),
+        ...(runtimeError ? { runtimeError } : {}),
       });
     }
   } finally {
+    if (cdp) await cdp.cleanup();
     await close();
   }
 
@@ -113,7 +460,7 @@ export async function runSelfTest() {
   const failed = scenes.length - passed;
   return {
     suite: "nova-l1-offline-automation",
-    mode: "self-test",
+    mode: cdp ? "headless-cdp" : "static-only",
     totalScenes: scenes.length,
     passed,
     failed,
@@ -142,11 +489,12 @@ if (isMain) {
       console.log(JSON.stringify(report, null, 2));
     } else {
       console.log(
-        `[bench] ${report.suite}: ${report.passed}/${report.totalScenes} passed ` +
+        `[bench] ${report.suite} (${report.mode}): ${report.passed}/${report.totalScenes} passed ` +
           `(p50=${report.p50Ms}ms p95=${report.p95Ms}ms successRate=${(report.successRate * 100).toFixed(1)}%)`,
       );
       for (const s of report.scenes) {
-        console.log(`  ${s.ok ? "PASS" : "FAIL"} ${s.id} (${s.elapsedMs}ms, ${s.bytes}B)`);
+        const extra = s.runtimeError ? ` — ERROR: ${s.runtimeError}` : (s.runtimeDetail ? ` ${JSON.stringify(s.runtimeDetail)}` : "");
+        console.log(`  ${s.ok ? "PASS" : "FAIL"} ${s.id} (${s.elapsedMs}ms, ${s.bytes}B)${extra}`);
       }
     }
     if (report.failed > 0) process.exit(1);

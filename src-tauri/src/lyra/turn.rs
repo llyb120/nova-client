@@ -389,6 +389,7 @@ fn file_tool_identity(cwd: &Path, call: &(String, String, Value)) -> Option<(u64
 }
 
 /// 确知的共享资源按出现顺序执行；不透明命令的业务依赖由模型用 _after 声明。
+#[cfg_attr(not(test), allow(dead_code))]
 fn tools_conflict(cwd: &Path, left: &(String, String, Value), right: &(String, String, Value)) -> bool {
     tools_conflict_with_headless(cwd, left, right, false)
 }
@@ -401,15 +402,35 @@ fn tools_conflict_with_headless(
 ) -> bool {
     let (a, b) = (left.1.as_str(), right.1.as_str());
     if screen_tool(a) && screen_tool(b) {
+        let a_ro = is_lock_free_readonly(a, &left.2);
+        let b_ro = is_lock_free_readonly(b, &right.2);
+        if a_ro && b_ro {
+            return false;
+        }
         let a_browser = crate::browser::tools::is_tool(a);
         let b_browser = crate::browser::tools::is_tool(b);
-        if browser_headless {
-            // Headless browser does not touch the physical screen and never conflicts with jianlai.
-            if a_browser != b_browser {
-                return false;
-            }
-            // Headless browser calls targeting distinct explicit tabs run concurrently via per-tab engine locks.
-            if a_browser && b_browser {
+        let a_phys = if a_browser && browser_headless {
+            false
+        } else {
+            requires_screen_lock(a, &left.2)
+        };
+        let b_phys = if b_browser && browser_headless {
+            false
+        } else {
+            requires_screen_lock(b, &right.2)
+        };
+        // Cross-domain (`browser_*` vs `jianlai_*`): zero-cursor background ops, headless browser,
+        // and lock-free read-only queries (`browser_eval(view=false)`, `jianlai_view(screenshot=false)`,
+        // `jianlai_windows(list)`, `jianlai_recall`, etc.) never contend across domains; only two
+        // foreground physical-lease calls serialize.
+        if a_browser != b_browser {
+            return a_phys && b_phys;
+        }
+        // Same domain: if neither call claims the foreground physical desktop lock (e.g. headless tabs,
+        // `background: true` WinBgEngine/agentWindow, or read-only queries), distinct explicit surfaces
+        // (`tab` for browser, `windowId` for jianlai) execute concurrently via per-surface `SurfaceLock`.
+        if !a_phys && !b_phys {
+            if a_browser {
                 let tab_a = left.2.get("tab").and_then(Value::as_str).filter(|s| !s.is_empty());
                 let tab_b = right.2.get("tab").and_then(Value::as_str).filter(|s| !s.is_empty());
                 if let (Some(ta), Some(tb)) = (tab_a, tab_b) {
@@ -417,13 +438,18 @@ fn tools_conflict_with_headless(
                         return false;
                     }
                 }
+            } else {
+                let win_a = left.2.get("windowId").and_then(Value::as_u64);
+                let win_b = right.2.get("windowId").and_then(Value::as_u64);
+                if let (Some(wa), Some(wb)) = (win_a, win_b) {
+                    if wa != wb {
+                        return false;
+                    }
+                }
             }
-        } else if a_browser != b_browser && (a == "browser_eval" || b == "browser_eval") {
-            // Headed browser_eval acquires the browser's input lease and can mutate focus/DOM;
-            // serialize it against physical desktop jianlai_* calls.
             return true;
         }
-        return requires_screen_lock(a, &left.2) || requires_screen_lock(b, &right.2);
+        return a_phys || b_phys;
     }
     let file = |name| matches!(name, "read" | "polaris" | "write" | "edit");
     let mutation = |name| matches!(name, "write" | "edit");
@@ -467,43 +493,72 @@ fn screen_tool(name: &str) -> bool {
     crate::jianlai_tools::is_tool(name) || crate::browser::tools::is_tool(name)
 }
 
-/// 仅写操作/物理桌面/截图类工具需要互斥锁；纯只读查询（eval/debug/experience/recall/纯列表/纯控件树）与后台模式放行并发。
+/// 纯只读、零焦点/零指针副作用的查询（不抢 `physical_desktop_lock`，也不抢 `SurfaceLock`）。
+pub(crate) fn is_lock_free_readonly(name: &str, args: &Value) -> bool {
+    match name {
+        "browser_debug" | "jianlai_recall" => true,
+        "browser_experience" | "jianlai_experience" => {
+            args.get("action").and_then(Value::as_str) != Some("replay")
+        }
+        "browser_eval" => args.get("view") != Some(&json!(true)),
+        "browser_view" => args.get("screenshot") == Some(&json!(false)),
+        "browser_tabs" => {
+            args.get("action").and_then(Value::as_str) == Some("list")
+                && args.get("query").is_none()
+        }
+        "jianlai_windows" => {
+            args.get("action").and_then(Value::as_str).unwrap_or("list") == "list"
+                && args.get("observe") != Some(&json!(true))
+        }
+        "jianlai_view" => args.get("screenshot") == Some(&json!(false)),
+        _ => false,
+    }
+}
+
+/// 仅前台物理桌面/截图类写操作需要前台屏幕互斥锁；
+/// 纯只读查询（eval(view=false)/debug/experience/recall/纯列表/纯控件树）与双端全后台无感模式（`background=true`）均免抢物理锁。
 pub(crate) fn requires_screen_lock(name: &str, args: &Value) -> bool {
     if !screen_tool(name) {
         return false;
     }
-    if crate::jianlai_tools::is_tool(name) && args.get("background") == Some(&json!(true)) {
+    if args.get("background") == Some(&json!(true)) {
         return false;
     }
-    match name {
-        "browser_debug" | "jianlai_recall" => false,
-        "browser_experience" | "jianlai_experience" => {
-            args.get("action").and_then(Value::as_str) == Some("replay")
+    if is_lock_free_readonly(name, args) {
+        return false;
+    }
+    true
+}
+
+fn value_contains_step_ref(val: &Value) -> bool {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            (t.starts_with('$') && t.chars().nth(1).is_some_and(|c| c.is_ascii_digit() || c == '{'))
+                || t.contains("${")
         }
-        "browser_eval" => args.get("view") == Some(&json!(true)),
-        "browser_view" => args.get("screenshot") != Some(&json!(false)),
-        "browser_tabs" => !(args.get("action").and_then(Value::as_str) == Some("list")
-            && args.get("query").is_none()),
-        "jianlai_windows" => !(args.get("action").and_then(Value::as_str).unwrap_or("list") == "list"
-            && args.get("observe") != Some(&json!(true))),
-        "jianlai_view" => args.get("screenshot") != Some(&json!(false)),
-        _ => true,
+        Value::Array(arr) => arr.iter().any(value_contains_step_ref),
+        Value::Object(map) => map.values().any(value_contains_step_ref),
+        _ => false,
     }
 }
 
-/// 严格只读、无副作用、不占物理桌面锁的工具，允许在流式 `ToolCallDone` 到达时提前半轮投机派发。
+/// 严格只读、无副作用、不占物理桌面锁且无本轮前置依赖的工具，允许在流式 `ToolCallDone` 到达时提前半轮投机派发。
 pub(crate) fn is_speculative_readonly(name: &str, args: &Value) -> bool {
     let has_after = match args.get("_after") {
         None | Some(Value::Null) => false,
         Some(Value::Array(items)) => !items.is_empty(),
         _ => true,
     };
-    if has_after {
+    let has_when_or_bind = args.get("_when").is_some_and(|v| !v.is_null())
+        || args.get("_bind").is_some_and(|v| !v.is_null())
+        || value_contains_step_ref(args);
+    if has_after || has_when_or_bind {
         return false;
     }
     match name {
-        "read" => true,
-        "browser_view" => args.get("screenshot") == Some(&json!(false)),
+        "read" | "jianlai_recall" => true,
+        "browser_view" | "jianlai_view" => args.get("screenshot") == Some(&json!(false)),
         "browser_tabs" => {
             args.get("action").and_then(Value::as_str) == Some("list")
                 && args.get("query").is_none()
@@ -520,21 +575,74 @@ pub(crate) fn is_speculative_readonly(name: &str, args: &Value) -> bool {
     }
 }
 
-/// 结合会话是否处于无头浏览器模式判断是否需要获取物理桌面锁；无头多标签走引擎内 `(mode, tab)` 细粒度锁，不抢物理桌面锁。
-/// 有头模式下 `browser_eval` 与 `browser/engine.rs` 一致需要物理桌面锁，防止与 `jianlai_*` 撞车。
+/// 二层细粒度表面锁键（`SurfaceLock(domain, target_id)`）：
+/// 供 `background=true`（剑来 `WinBgEngine` / Chrome `agentWindow`）与无头浏览器在不占 `physical_desktop_lock` 的前提下，
+/// 允许跨窗口 / 跨标签真正并行，同时保护同一 `windowId` / `tab` 的并发写操作有序执行。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SurfaceKey {
+    JianlaiWindow(u64),
+    JianlaiDefault,
+    BrowserTab(String),
+    BrowserDefault,
+}
+
+pub(crate) fn background_surface_lock_key(
+    name: &str,
+    args: &Value,
+    browser_headless: bool,
+) -> Option<SurfaceKey> {
+    if !screen_tool(name) || is_lock_free_readonly(name, args) {
+        return None;
+    }
+    if crate::browser::tools::is_tool(name) {
+        if browser_headless || args.get("background") == Some(&json!(true)) {
+            return Some(
+                args.get("tab")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| SurfaceKey::BrowserTab(t.to_string()))
+                    .unwrap_or(SurfaceKey::BrowserDefault),
+            );
+        }
+        return None;
+    }
+    if crate::jianlai_tools::is_tool(name) && args.get("background") == Some(&json!(true)) {
+        return Some(
+            args.get("windowId")
+                .and_then(Value::as_u64)
+                .map(SurfaceKey::JianlaiWindow)
+                .unwrap_or(SurfaceKey::JianlaiDefault),
+        );
+    }
+    None
+}
+
+fn surface_lock(key: &SurfaceKey) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        Mutex<HashMap<SurfaceKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(key).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let created = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key.clone(), Arc::downgrade(&created));
+    created
+}
+
+/// 结合会话是否处于无头浏览器模式或 `background=true` 判断是否需要获取前台 `physical_desktop_lock`。
+/// 无头浏览器、`jianlai_*(background=true)`、`browser_*(background=true)` 以及 `browser_eval(view=false)` 等只读查询均走零阻塞通道。
 pub(crate) fn requires_physical_desktop_lock(name: &str, args: &Value, owner: &str) -> bool {
     if matches!(name, "browser_experience" | "jianlai_experience")
         && args.get("action").and_then(Value::as_str) == Some("replay")
     {
-        return true;
+        return args.get("background") != Some(&json!(true));
     }
-    if crate::browser::tools::is_tool(name) {
-        if crate::browser::is_headless_for(owner) {
-            return false;
-        }
-        if name == "browser_eval" {
-            return true;
-        }
+    if crate::browser::tools::is_tool(name) && crate::browser::is_headless_for(owner) {
+        return false;
     }
     requires_screen_lock(name, args)
 }
@@ -549,9 +657,382 @@ pub(crate) fn screen_lock() -> &'static tokio::sync::Mutex<()> {
     physical_desktop_lock()
 }
 
+/// 从 `toolResult` 消息中提取合并后的结构化负载（优先解析 `content[0].text` JSON，并补齐 `details` 元数据）。
+fn extract_tool_payload(result: &Value) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(parts) = result.get("content").and_then(Value::as_array) {
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                    if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(txt) {
+                        for (k, v) in parsed {
+                            map.insert(k, v);
+                        }
+                        break;
+                    } else if !map.contains_key("text") {
+                        map.insert("text".into(), json!(txt));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(details) = result.get("details").and_then(Value::as_object) {
+        for (k, v) in details {
+            map.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    if let Some(is_err) = result.get("isError").and_then(Value::as_bool) {
+        map.insert("isError".into(), json!(is_err));
+    }
+    Value::Object(map)
+}
+
+fn compact_upstream_summary(payload: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in [
+        "status",
+        "ok",
+        "url",
+        "title",
+        "activeWindow",
+        "foreground",
+        "unchanged",
+        "viewportScreenRect",
+    ] {
+        if let Some(v) = payload.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(delta) = payload.get("delta") {
+        out.insert("delta".into(), delta.clone());
+    }
+    if let Some(h) = payload.get("handoff").or_else(|| payload.get("nativeDialog")) {
+        out.insert("handoff".into(), h.clone());
+    }
+    if let Some(clip) = payload.pointer("/clipboard/text").and_then(Value::as_str) {
+        out.insert("hasClipboard".into(), json!(!clip.is_empty()));
+    }
+    Value::Object(out)
+}
+
+fn lookup_json_path<'a>(root: &'a Value, raw_path: &str) -> Option<&'a Value> {
+    let trimmed = raw_path.trim().trim_start_matches(['.', '/']);
+    if trimmed.is_empty() {
+        return Some(root);
+    }
+    let mut cur = root;
+    for seg in trimmed.split(['.', '/']).filter(|s| !s.is_empty()) {
+        match cur {
+            Value::Object(map) => cur = map.get(seg)?,
+            Value::Array(arr) => {
+                let idx: usize = seg.parse().ok()?;
+                cur = arr.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn parse_step_ref_expr(expr: &str) -> Option<(usize, &str)> {
+    let trimmed = expr.trim();
+    let inner = if let Some(rest) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        rest.trim()
+    } else {
+        trimmed.strip_prefix('$')?
+    };
+    let split_at = inner.find(['.', '/'])?;
+    let step_num: usize = inner[..split_at].parse().ok()?;
+    if step_num == 0 {
+        return None;
+    }
+    let path = &inner[split_at + 1..];
+    if path.is_empty() {
+        return None;
+    }
+    Some((step_num - 1, path))
+}
+
+fn set_json_target_path(root: &mut Value, target_path: &str, value: Value) -> Result<(), String> {
+    let segs: Vec<&str> = target_path.trim().split(['.', '/']).filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return Err("_bind 目标键名不能为空".into());
+    }
+    let mut cur = root;
+    for &seg in &segs[..segs.len() - 1] {
+        match cur {
+            Value::Object(map) => {
+                cur = map.entry(seg.to_string()).or_insert_with(|| json!({}));
+            }
+            Value::Array(arr) => {
+                let idx: usize = seg.parse().map_err(|_| format!("_bind 数组下标非法：{seg}"))?;
+                cur = arr.get_mut(idx).ok_or_else(|| format!("_bind 数组下标越界：{idx}"))?;
+            }
+            _ => return Err(format!("_bind 路径不可写：{target_path}")),
+        }
+    }
+    let last = *segs.last().unwrap();
+    match cur {
+        Value::Object(map) => {
+            map.insert(last.to_string(), value);
+            Ok(())
+        }
+        Value::Array(arr) => {
+            let idx: usize = last.parse().map_err(|_| format!("_bind 数组下标非法：{last}"))?;
+            let slot = arr.get_mut(idx).ok_or_else(|| format!("_bind 数组下标越界：{idx}"))?;
+            *slot = value;
+            Ok(())
+        }
+        _ => Err(format!("_bind 路径不可写：{target_path}")),
+    }
+}
+
+/// 展开下游工具参数中的 `"$1.<path>"`、内联 `"${1.<path>}"` 以及 `_bind` 类型安全映射，并剥离 `_after` / `_when` / `_bind` 调度元数据。
+pub(crate) fn interpolate_step_bindings(
+    args: &Value,
+    results: &[Option<Value>],
+    limit: usize,
+) -> Result<Value, String> {
+    let payloads: Vec<Option<Value>> = results[..limit]
+        .iter()
+        .map(|r| r.as_ref().map(extract_tool_payload))
+        .collect();
+
+    let resolve_expr = |expr: &str| -> Result<Value, String> {
+        let Some((step_idx, path)) = parse_step_ref_expr(expr) else {
+            return Err(format!("无效的前置引用表达式：{expr}"));
+        };
+        if step_idx >= limit {
+            return Err(format!("前置引用越界（仅可引用 1..={limit}）：{expr}"));
+        }
+        let Some(payload) = payloads.get(step_idx).and_then(|p| p.as_ref()) else {
+            return Err(format!("前置调用 #{} 结果不可用：{expr}", step_idx + 1));
+        };
+        let val = lookup_json_path(payload, path)
+            .filter(|v| !v.is_null())
+            .cloned()
+            .ok_or_else(|| format!("前置调用 #{} 输出缺少字段 `{path}`", step_idx + 1))?;
+        Ok(val)
+    };
+
+    fn walk_value(val: &Value, resolve_expr: &dyn Fn(&str) -> Result<Value, String>) -> Result<Value, String> {
+        match val {
+            Value::String(s) => {
+                if parse_step_ref_expr(s).is_some() {
+                    return resolve_expr(s);
+                }
+                if s.contains("${") {
+                    let mut out = String::with_capacity(s.len());
+                    let mut rest = s.as_str();
+                    while let Some(start) = rest.find("${") {
+                        out.push_str(&rest[..start]);
+                        let after_open = &rest[start + 2..];
+                        if let Some(end) = after_open.find('}') {
+                            let expr = format!("${{{}}}", &after_open[..end]);
+                            if parse_step_ref_expr(&expr).is_some() {
+                                let resolved = resolve_expr(&expr)?;
+                                match resolved {
+                                    Value::String(rs) => out.push_str(&rs),
+                                    other => out.push_str(&other.to_string()),
+                                }
+                                rest = &after_open[end + 1..];
+                                continue;
+                            }
+                        }
+                        out.push_str("${");
+                        rest = after_open;
+                    }
+                    out.push_str(rest);
+                    return Ok(Value::String(out));
+                }
+                Ok(Value::String(s.clone()))
+            }
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(walk_value(item, resolve_expr)?);
+                }
+                Ok(Value::Array(out))
+            }
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    out.insert(k.clone(), walk_value(v, resolve_expr)?);
+                }
+                Ok(Value::Object(out))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
+    let mut cleaned = args.clone();
+    let bind_spec = if let Some(obj) = cleaned.as_object_mut() {
+        obj.remove("_after");
+        obj.remove("_when");
+        obj.remove("_bind")
+    } else {
+        None
+    };
+    let mut out = walk_value(&cleaned, &resolve_expr)?;
+    if let Some(bind_val) = bind_spec {
+        let Some(bind_map) = bind_val.as_object() else {
+            return Err("_bind 必须是键值对象".into());
+        };
+        for (target_key, expr_val) in bind_map {
+            let expr = expr_val
+                .as_str()
+                .ok_or_else(|| format!("_bind.{target_key} 必须是 \"$N.<path>\" 字符串"))?;
+            let resolved = resolve_expr(expr)?;
+            set_json_target_path(&mut out, target_key, resolved)?;
+        }
+    }
+    Ok(out)
+}
+
+/// 校验 `_when` 声明式跨工具守卫（`ok` / `handoff` / `changed` / `urlContains` / `windowContains` / `hasClipboard`）。
+pub(crate) fn evaluate_when_guard(
+    when: &Value,
+    deps: &[usize],
+    results: &[Option<Value>],
+) -> Result<(), (String, Value)> {
+    let Some(when_obj) = when.as_object() else {
+        return Err(("_when 必须是 JSON 对象".into(), Value::Null));
+    };
+    if when_obj.is_empty() {
+        return Err(("_when 不能为空对象".into(), Value::Null));
+    }
+    let dep_idx = if let Some(from_val) = when_obj.get("from") {
+        let Some(n) = from_val.as_u64().filter(|n| *n > 0).map(|n| n as usize - 1) else {
+            return Err(("_when.from 必须是从 1 开始的前置调用序号".into(), Value::Null));
+        };
+        if !deps.contains(&n) {
+            return Err(("_when.from 必须包含在 _after 依赖列表中".into(), Value::Null));
+        }
+        n
+    } else if let Some(&last) = deps.last() {
+        last
+    } else {
+        return Err(("使用 _when 时必须通过 _after 指定前置调用".into(), Value::Null));
+    };
+
+    let Some(raw_res) = results.get(dep_idx).and_then(|r| r.as_ref()) else {
+        return Err(("前置调用结果尚未就绪".into(), Value::Null));
+    };
+    let payload = extract_tool_payload(raw_res);
+    let summary = compact_upstream_summary(&payload);
+
+    for (k, v) in when_obj {
+        match k.as_str() {
+            "from" => {}
+            "ok" => {
+                let Some(want) = v.as_bool() else {
+                    return Err(("_when.ok 必须是布尔值".into(), summary));
+                };
+                let status = payload.get("status").and_then(Value::as_str).unwrap_or_default();
+                let actual_ok = raw_res["isError"] != true
+                    && payload.get("ok").and_then(Value::as_bool).unwrap_or(true)
+                    && !matches!(
+                        status,
+                        "not_executed" | "needs_review" | "user_intervened" | "requires_foreground" | "skipped"
+                    )
+                    && payload.get("error").is_none();
+                if actual_ok != want {
+                    return Err((format!("ok={actual_ok} != {want}"), summary));
+                }
+            }
+            "handoff" => {
+                let handoff_val = payload
+                    .pointer("/delta/handoff")
+                    .or_else(|| payload.get("handoff"))
+                    .or_else(|| payload.get("nativeDialog"));
+                let has_handoff = handoff_val.is_some_and(|hv| !hv.is_null() && hv != &json!(false));
+                match v {
+                    Value::Bool(want) => {
+                        if has_handoff != *want {
+                            return Err((format!("handoff={has_handoff} != {want}"), summary));
+                        }
+                    }
+                    Value::String(target) => {
+                        let want_lower = target.trim().to_lowercase();
+                        let matched = has_handoff
+                            && (want_lower.is_empty()
+                                || handoff_val
+                                    .map(|hv| hv.to_string().to_lowercase().contains(&want_lower))
+                                    .unwrap_or(false));
+                        if !matched {
+                            return Err((format!("handoff 未匹配 `{target}`"), summary));
+                        }
+                    }
+                    _ => return Err(("_when.handoff 必须是布尔值或字符串".into(), summary)),
+                }
+            }
+            "changed" => {
+                let Some(want) = v.as_bool() else {
+                    return Err(("_when.changed 必须是布尔值".into(), summary));
+                };
+                let actual_changed = !tool_result_unchanged(raw_res)
+                    && payload.pointer("/delta/changed") != Some(&json!(false))
+                    && payload.get("unchanged") != Some(&json!(true));
+                if actual_changed != want {
+                    return Err((format!("changed={actual_changed} != {want}"), summary));
+                }
+            }
+            "urlContains" => {
+                let Some(want) = v.as_str() else {
+                    return Err(("_when.urlContains 必须是字符串".into(), summary));
+                };
+                let actual = payload.get("url").and_then(Value::as_str).unwrap_or_default();
+                if !actual.to_lowercase().contains(&want.to_lowercase()) {
+                    return Err((format!("url `{actual}` 不包含 `{want}`"), summary));
+                }
+            }
+            "windowContains" => {
+                let Some(want) = v.as_str() else {
+                    return Err(("_when.windowContains 必须是字符串".into(), summary));
+                };
+                let want_lower = want.to_lowercase();
+                let mut hay = String::new();
+                for wk in ["activeWindow", "foreground", "window", "title", "app"] {
+                    if let Some(val) = payload.get(wk) {
+                        hay.push_str(&val.to_string());
+                        hay.push(' ');
+                    }
+                }
+                if let Some(hv) = payload.pointer("/delta/handoff").or_else(|| payload.get("handoff")) {
+                    hay.push_str(&hv.to_string());
+                }
+                if !hay.to_lowercase().contains(&want_lower) {
+                    return Err((format!("当前窗口/交接信息不包含 `{want}`"), summary));
+                }
+            }
+            "hasClipboard" => {
+                let Some(want) = v.as_bool() else {
+                    return Err(("_when.hasClipboard 必须是布尔值".into(), summary));
+                };
+                let has_clip = payload
+                    .pointer("/clipboard/text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    || payload
+                        .get("clipboardText")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                if has_clip != want {
+                    return Err((format!("hasClipboard={has_clip} != {want}"), summary));
+                }
+            }
+            other => {
+                return Err((format!("不支持的 _when 守卫字段：{other}"), summary));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 视觉自动化死循环检测器：
-/// - 连续重复完全相同的视觉工具调用（忽略 notes/_after）**且**无进展/报错（unchanged/delta.changed=false/isError）≥ 2 次告警，≥ 3 次熔断；
+/// - 连续重复完全相同的视觉工具调用（忽略 notes/_after/_when/_bind）**且**无进展/报错（unchanged/delta.changed=false/isError）≥ 2 次告警，≥ 3 次熔断；
 /// - 连续相同调用但每次均有真实界面进展（如连续滚屏/翻页 `delta.changed=true`）正常放行，仅在 ≥ 12 次触发兜底熔断；
+/// - 周期 2/3 的跨工具无进展乒乓循环（如 `Chrome <-> 剑来` 反复切换但动作均未推进）2 周期告警、3 周期熔断；
 /// - 连续视觉动作（act）全部失败或画面未变化（即使参数不同）≥ 3 次告警，≥ 5 次熔断。
 #[derive(Default)]
 struct StuckLoopDetector {
@@ -559,6 +1040,7 @@ struct StuckLoopDetector {
     repeat_count: usize,
     stalled_repeat_count: usize,
     noop_act_streak: usize,
+    recent_visual_turns: VecDeque<(String, bool, bool)>,
 }
 
 enum StuckVerdict {
@@ -572,6 +1054,9 @@ fn normalized_call_signature(name: &str, args: &Value) -> String {
     if let Some(map) = cleaned.as_object_mut() {
         map.remove("notes");
         map.remove("_after");
+        map.remove("_when");
+        map.remove("_bind");
+        map.remove("_hostApprovedConfirmed");
     }
     format!("{name}:{cleaned}")
 }
@@ -581,6 +1066,9 @@ fn is_visual_act_tool(name: &str, args: &Value) -> bool {
         "browser_act" | "jianlai_act" | "chrome_act" | "jianlai" => true,
         "browser_tabs" => args.get("action").and_then(Value::as_str) != Some("list"),
         "jianlai_windows" => args.get("action").and_then(Value::as_str) == Some("activate"),
+        "browser_experience" | "jianlai_experience" => {
+            args.get("action").and_then(Value::as_str) == Some("replay")
+        }
         _ => false,
     }
 }
@@ -599,6 +1087,11 @@ fn tool_result_unchanged(result: &Value) -> bool {
     if result.pointer("/details/unchanged") == Some(&json!(true)) {
         return true;
     }
+    if let Some(diff) = result.pointer("/details/elementsDiff") {
+        if diff == &json!("") || diff == &json!([]) || diff == &json!("(none)") {
+            return true;
+        }
+    }
     result
         .pointer("/details/images")
         .and_then(Value::as_array)
@@ -613,13 +1106,19 @@ impl StuckLoopDetector {
         self.repeat_count = 0;
         self.stalled_repeat_count = 0;
         self.noop_act_streak = 0;
+        self.recent_visual_turns.clear();
     }
 
     fn observe(&mut self, calls: &[(String, String, Value)], results: &[Value]) -> StuckVerdict {
         let visual_indices: Vec<usize> = calls
             .iter()
             .enumerate()
-            .filter(|(_, (_, name, _))| screen_tool(name))
+            .filter(|(i, (_, name, _))| {
+                screen_tool(name)
+                    && results
+                        .get(*i)
+                        .is_none_or(|r| r.pointer("/details/skipped") != Some(&json!(true)))
+            })
             .map(|(i, _)| i)
             .collect();
         if visual_indices.is_empty() {
@@ -649,7 +1148,7 @@ impl StuckLoopDetector {
                 self.stalled_repeat_count = 0;
             }
         } else {
-            self.last_visual_sig = Some(sig);
+            self.last_visual_sig = Some(sig.clone());
             self.repeat_count = 1;
             self.stalled_repeat_count = usize::from(all_visual_noop_or_err);
         }
@@ -675,11 +1174,14 @@ impl StuckLoopDetector {
             .copied()
             .filter(|&i| is_visual_act_tool(&calls[i].1, &calls[i].2))
             .collect();
-        if !act_indices.is_empty() {
-            let all_noop_or_err = act_indices.iter().all(|&i| {
-                results.get(i).is_some_and(|r| r["isError"] == true || tool_result_unchanged(r))
-            });
-            if all_noop_or_err {
+        let has_act = !act_indices.is_empty();
+        let act_all_noop_or_err = act_indices.iter().all(|&i| {
+            results
+                .get(i)
+                .is_some_and(|r| r["isError"] == true || tool_result_unchanged(r))
+        });
+        if has_act {
+            if act_all_noop_or_err {
                 self.noop_act_streak += 1;
             } else {
                 self.noop_act_streak = 0;
@@ -691,9 +1193,62 @@ impl StuckLoopDetector {
                 self.noop_act_streak
             ));
         }
+
+        // Period-2 / Period-3 ping-pong cycle detector (e.g. Chrome <-> Jianlai oscillation without act progress).
+        self.recent_visual_turns
+            .push_back((sig, has_act, act_all_noop_or_err));
+        while self.recent_visual_turns.len() > 9 {
+            self.recent_visual_turns.pop_front();
+        }
+        let mut ping_pong_warn = false;
+        for period in [2usize, 3usize] {
+            let len = self.recent_visual_turns.len();
+            if len >= period * 2 {
+                let non_uniform = !(1..period).all(|k| {
+                    self.recent_visual_turns[len - period + k].0
+                        == self.recent_visual_turns[len - period].0
+                });
+                if non_uniform {
+                    let matches_two = (0..period).all(|k| {
+                        self.recent_visual_turns[len - 2 * period + k].0
+                            == self.recent_visual_turns[len - period + k].0
+                    });
+                    let cycle_stalled = |start_idx: usize| -> bool {
+                        // Stalled if every act in the cycle was noop/err (or the cycle had zero acts at all).
+                        (0..period).all(|k| {
+                            let (_, h_act, noop) = &self.recent_visual_turns[start_idx + k];
+                            !*h_act || *noop
+                        })
+                    };
+                    if matches_two
+                        && cycle_stalled(len - 2 * period)
+                        && cycle_stalled(len - period)
+                    {
+                        if len >= period * 3
+                            && (0..period).all(|k| {
+                                self.recent_visual_turns[len - 3 * period + k].0
+                                    == self.recent_visual_turns[len - period + k].0
+                            })
+                            && cycle_stalled(len - 3 * period)
+                        {
+                            return StuckVerdict::Trip(format!(
+                                "检测到自动化连续 3 轮陷入周期 {period} 的跨工具无进展乒乓循环，已自动熔断止损；请检查跨端弹窗交接或目标窗口状态。"
+                            ));
+                        }
+                        ping_pong_warn = true;
+                    }
+                }
+            }
+        }
+
         if self.stalled_repeat_count == 2 {
             return StuckVerdict::Warn(
                 "[自动化护栏提醒] 你刚刚连续 2 次发出了完全相同且无画面变化/报错的界面操作。禁止原地重复同一调用：请立即核对最新截图/状态，换用不同控件、坐标、快捷键或结束并向用户报告阻塞。".into()
+            );
+        }
+        if ping_pong_warn {
+            return StuckVerdict::Warn(
+                "[自动化护栏提醒] 检测到跨工具往返乒乓循环且界面动作未产生进展。请勿在 Chrome 与桌面工具间原样来回切换：检查是否有隐藏模态框、换用 op=\"upload\" / viewportScreenRect，或汇报阻塞。".into()
             );
         }
         if self.noop_act_streak == 3 {
@@ -922,14 +1477,115 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 stuck_detector.reset();
             }
             // 每轮重新检查，覆盖切换场景后替换的工具集；元数据仅供调度，调用前剥离。
-            // UI/screen 工具禁止作为 _after 前置，不注入无效 schema 节省 token。
+            // R3 协同升级：对界面工具开放带 `_when` 条件守卫的 `_after` 跨端流水线、`$N.<path>` / `_bind` 绑定，
+            // 并为 `jianlai_act` 注入 `viewportScreenRect`/`viewportPoint` 跨栈投影参数、为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
             for tool in &mut s.tools {
-                if screen_tool(tool.name) {
-                    continue;
-                }
+                let is_screen = screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
-                    properties.entry("_after").or_insert_with(|| json!({"type":"array", "items":{"type":"integer","minimum":1},
-                        "maxItems":64, "description":"可选：必须先成功完成的本轮工具调用序号（从1开始，仅限更早调用）。省略表示独立，可自动并发。参数已知的依赖步骤可同轮提交；依赖失败则本项跳过。界面/agent/MCP结果须模型确认，不能作为自动后继的前置。不传给实际工具。"}));
+                    if is_screen {
+                        properties.entry("_after").or_insert_with(|| json!({
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1 },
+                            "maxItems": 64,
+                            "description": "可选：同轮前置调用序号（从1开始）。前置为界面工具时必须同时附带非空 _when 条件守卫，并可用 \"$1.delta.handoff.windowId\"、\"$1.clipboard.text\"、\"$1.viewportScreenRect\" 或 _bind 引用前置输出。不传给实际工具。"
+                        }));
+                        properties.entry("_when").or_insert_with(|| json!({
+                            "type": "object",
+                            "properties": {
+                                "ok": { "type": "boolean" },
+                                "handoff": { "type": ["boolean", "string"] },
+                                "changed": { "type": "boolean" },
+                                "urlContains": { "type": "string" },
+                                "windowContains": { "type": "string" },
+                                "hasClipboard": { "type": "boolean" },
+                                "from": { "type": "integer", "minimum": 1 }
+                            },
+                            "additionalProperties": false,
+                            "description": "可选：跨工具/跨端前置条件守卫。满足时自动插值 $N.<path> 并同轮零往返执行；不满足时安全标记 skipped: precondition_unmet 并附带前置最新观察返回。"
+                        }));
+                        properties.entry("_bind").or_insert_with(|| json!({
+                            "type": "object",
+                            "additionalProperties": { "type": "string" },
+                            "description": "可选：将前置输出按原始类型注入参数路径，如 {\"windowId\":\"$1.delta.handoff.windowId\",\"viewportScreenRect\":\"$1.viewportScreenRect\"}。"
+                        }));
+                    } else {
+                        properties.entry("_after").or_insert_with(|| json!({
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1 },
+                            "maxItems": 64,
+                            "description": "可选：必须先成功完成的本轮工具调用序号（从1开始，仅限更早调用）。省略表示独立，可自动并发。依赖界面调用时须配 _when 条件守卫；依赖失败则本项跳过。不传给实际工具。"
+                        }));
+                        properties.entry("_when").or_insert_with(|| json!({
+                            "type": "object",
+                            "properties": {
+                                "ok": { "type": "boolean" },
+                                "handoff": { "type": ["boolean", "string"] },
+                                "changed": { "type": "boolean" },
+                                "urlContains": { "type": "string" },
+                                "windowContains": { "type": "string" },
+                                "hasClipboard": { "type": "boolean" },
+                                "from": { "type": "integer", "minimum": 1 }
+                            },
+                            "additionalProperties": false,
+                            "description": "可选：前置调用条件守卫；不满足时安全跳过（skipped: precondition_unmet）。"
+                        }));
+                    }
+
+                    if tool.name == "jianlai_act" {
+                        properties.entry("viewportScreenRect").or_insert_with(|| json!({
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 4,
+                            "maxItems": 5,
+                            "description": "可选：Chrome 视口屏幕几何 [screenX, screenY, physW, physH, dpr]（可由 browser_view 返回或通过 \"$1.viewportScreenRect\" 绑定），配合动作中的 viewportPoint / toViewportPoint 自动完成零误差 DPI 屏幕坐标投影。"
+                        }));
+                        if let Some(item_props) = properties
+                            .get_mut("actions")
+                            .and_then(|a| a.get_mut("items"))
+                            .and_then(|it| it.get_mut("properties"))
+                            .and_then(Value::as_object_mut)
+                        {
+                            item_props.entry("viewportPoint").or_insert_with(|| json!({
+                                "type": "array",
+                                "items": { "type": "number" },
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "description": "可选：Chrome CSS 视口起点坐标 [cx, cy]，自动按 viewportScreenRect 投影为物理屏幕 (x, y)。"
+                            }));
+                            item_props.entry("toViewportPoint").or_insert_with(|| json!({
+                                "type": "array",
+                                "items": { "type": "number" },
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "description": "可选：跨应用拖拽到 Chrome CSS 视口终点坐标 [tcx, tcy]，自动按 viewportScreenRect 投影为物理屏幕 (toX, toY)。"
+                            }));
+                        }
+                    } else if matches!(tool.name, "browser_experience" | "jianlai_experience") {
+                        if let Some(enum_arr) = properties
+                            .get_mut("action")
+                            .and_then(|a| a.get_mut("enum"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            if !enum_arr.iter().any(|v| v.as_str() == Some("patch")) {
+                                enum_arr.push(json!("patch"));
+                            }
+                        }
+                        properties.entry("fromStep").or_insert_with(|| json!({
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "仅 action=replay：从指定步骤下标恢复执行（用于高风险确认或局部修复后免重跑已完成前置步骤）。"
+                        }));
+                        properties.entry("stepIndex").or_insert_with(|| json!({
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "仅 action=patch：需要自愈替换的配方步骤下标。"
+                        }));
+                        properties.entry("repairedStep").or_insert_with(|| json!({
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "仅 action=patch：修复后的 RecipeStep 对象，写回经验库并清除失败降权。"
+                        }));
+                    }
                 }
             }
             // 上一次采样之后结束的结果在下一次请求前交回，不打断当前生成。
@@ -1000,7 +1656,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                                 return;
                             }
                             let authorized = allowed_tools.contains(name.as_str())
-                                && (name == "read" || spec_shell.is_some());
+                                && (name == "read" || screen_tool(&name) || spec_shell.is_some());
                             if !authorized || !is_speculative_readonly(&name, &arguments) {
                                 speculative_open = false;
                                 return;
@@ -1020,6 +1676,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                                 let mut clean_args = arguments;
                                 if let Some(obj) = clean_args.as_object_mut() {
                                     obj.remove("_after");
+                                    obj.remove("_when");
+                                    obj.remove("_bind");
+                                    obj.remove("_hostApprovedConfirmed");
                                 }
                                 let outcome = execute(
                                     &cwd,
@@ -1436,6 +2095,36 @@ impl Drop for SpeculativePool {
     }
 }
 
+fn payload_is_soft_failure(val: &Value) -> bool {
+    val.get("ok").and_then(Value::as_bool) == Some(false)
+        || crate::lyra::tools::is_not_executed_error_payload(val)
+        || val.get("status").and_then(Value::as_str) == Some("needs_review")
+}
+
+fn outcome_is_soft_error(outcome: &ToolOutcome) -> bool {
+    if outcome.is_error {
+        return false;
+    }
+    if let Some(d) = outcome.details.as_ref() {
+        if payload_is_soft_failure(d) {
+            return true;
+        }
+        if d.get("ok").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+    }
+    outcome.content.iter().any(|part| {
+        part.get("type").and_then(Value::as_str) == Some("text")
+            && part
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim_start)
+                .filter(|txt| txt.starts_with('{'))
+                .and_then(|txt| serde_json::from_str::<Value>(txt).ok())
+                .is_some_and(|val| payload_is_soft_failure(&val))
+    })
+}
+
 fn record_tool_metric(
     name: &str,
     duration_ms: u64,
@@ -1455,11 +2144,13 @@ fn record_tool_metric(
         .as_ref()
         .and_then(|d| d.get("originalBytes"))
         .and_then(Value::as_u64);
+    let soft_error = outcome_is_soft_error(outcome);
     crate::session_diagnostics::record_metric("tool_call", json!({
         "tool": name,
         "durationMs": duration_ms,
         "lockWaitMs": lock_wait_ms,
         "isError": outcome.is_error,
+        "softError": soft_error,
         "unchanged": unchanged,
         "compactedBytes": compacted_bytes,
         "speculative": speculative,
@@ -1470,6 +2161,110 @@ fn is_call_barrier(call: &(String, String, Value), policy: &ConfirmPolicy) -> bo
     tool_barrier(&call.1)
         || (!matches!(policy, ConfirmPolicy::Off)
             && crate::lyra::tools::detect_high_risk_action(&call.1, &call.2).is_some())
+}
+
+fn skipped_precondition_outcome(detail: &str, upstream: &Value) -> ToolOutcome {
+    let text = if upstream.is_null() || upstream.as_object().is_some_and(|m| m.is_empty()) {
+        format!("skipped: precondition_unmet ({detail})")
+    } else {
+        format!("skipped: precondition_unmet ({detail}) | upstream={upstream}")
+    };
+    ToolOutcome {
+        content: vec![json!({ "type": "text", "text": text })],
+        details: Some(json!({
+            "skipped": true,
+            "reason": "precondition_unmet",
+            "detail": detail,
+            "upstream": upstream,
+        })),
+        is_error: false,
+    }
+}
+
+fn inject_host_approved_confirmed(args: &mut Value) {
+    if let Some(obj) = args.as_object_mut() {
+        obj.insert("_hostApprovedConfirmed".into(), json!(true));
+    }
+}
+
+enum ChainedCallGate {
+    Ready(Value),
+    Skipped(ToolOutcome),
+    HardBlocked(String),
+}
+
+fn resolve_chained_call(
+    i: usize,
+    calls: &[(String, String, Value)],
+    deps: &[Result<Vec<usize>, String>],
+    results: &[Option<Value>],
+    cancelled: &AtomicBool,
+) -> ChainedCallGate {
+    if cancelled.load(Ordering::SeqCst) {
+        return ChainedCallGate::HardBlocked(CANCELLED_TEXT.into());
+    }
+    let dep_list = match &deps[i] {
+        Err(error) => return ChainedCallGate::HardBlocked(error.clone()),
+        Ok(list) => list,
+    };
+    for &d in dep_list {
+        if let Some(res) = results[d].as_ref() {
+            if res["isError"] == true {
+                return ChainedCallGate::HardBlocked(
+                    "前置调用失败或被跳过，本项未执行；不要重放已经成功的调用".into(),
+                );
+            }
+            if res.pointer("/details/skipped") == Some(&json!(true)) {
+                let up = res.pointer("/details/upstream").cloned().unwrap_or(Value::Null);
+                return ChainedCallGate::Skipped(skipped_precondition_outcome("upstream_skipped", &up));
+            }
+        }
+        if session::is_agent_tool(&calls[d].1) || calls[d].1 == crate::lyra::mcp::TOOL_NAME {
+            return ChainedCallGate::HardBlocked(
+                "前置界面/agent/MCP 调用需回读结果确认业务成功，本项未执行；不能把工具返回当作任务成功".into(),
+            );
+        }
+    }
+
+    let raw_args = &calls[i].2;
+    let has_screen_dep = dep_list.iter().any(|&d| screen_tool(&calls[d].1));
+    let when_val = raw_args.get("_when").filter(|v| !v.is_null());
+    if has_screen_dep {
+        let non_empty_when = when_val
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        if !non_empty_when {
+            return ChainedCallGate::HardBlocked(
+                "前置界面调用需附带非空 _when 条件守卫（如 {\"handoff\":true} 或 {\"ok\":true}）确认业务状态，否则必须先回读结果；本项未执行".into(),
+            );
+        }
+    }
+
+    if let Some(when) = when_val {
+        if let Err((detail, summary)) = evaluate_when_guard(when, dep_list, results) {
+            return ChainedCallGate::Skipped(skipped_precondition_outcome(&detail, &summary));
+        }
+    }
+
+    let mut sanitized = raw_args.clone();
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.remove("_hostApprovedConfirmed");
+    }
+    match interpolate_step_bindings(&sanitized, results, i) {
+        Ok(effective) => ChainedCallGate::Ready(effective),
+        Err(bind_err) => {
+            let up = dep_list
+                .last()
+                .and_then(|&d| results[d].as_ref())
+                .map(|r| compact_upstream_summary(&extract_tool_payload(r)))
+                .unwrap_or(Value::Null);
+            if bind_err.contains("缺少字段") || bind_err.contains("结果不可用") {
+                ChainedCallGate::Skipped(skipped_precondition_outcome(&bind_err, &up))
+            } else {
+                ChainedCallGate::HardBlocked(bind_err)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1500,121 +2295,122 @@ async fn run_tools_with_speculative(
     let mut paused_confirmation: Option<crate::lyra::tools::HighRiskAction> = None;
     let mut start = 0;
     while start < calls.len() {
-        let blocked = |i: usize, results: &[Option<Value>]| -> Option<String> {
-            if s.cancelled.load(Ordering::SeqCst) {
-                return Some(CANCELLED_TEXT.into());
-            }
-            match &deps[i] {
-                Err(error) => Some(error.clone()),
-                Ok(deps) if deps.iter().any(|&d| results[d].as_ref().is_some_and(|r| r["isError"] == true)) =>
-                    Some("前置调用失败或被跳过，本项未执行；不要重放已经成功的调用".into()),
-                Ok(deps) if deps.iter().any(|&d| screen_tool(&calls[d].1) || session::is_agent_tool(&calls[d].1)
-                    || calls[d].1 == crate::lyra::mcp::TOOL_NAME) =>
-                    Some("前置界面/agent/MCP 调用需回读结果确认业务成功，本项未执行；不能把工具返回当作任务成功".into()),
-                _ => None,
-            }
-        };
         if is_call_barrier(&calls[start], &s.confirm_policy) {
-            let (id, name, args) = &calls[start];
+            let (id, name, raw_args) = &calls[start];
             on_event(TurnEvent::ToolStart {
                 id: id.clone(),
                 name: name.clone(),
-                args: args.clone(),
+                args: raw_args.clone(),
             });
-            let error = blocked(start, &results);
-            let high_risk = if error.is_none()
-                && s.tools.iter().any(|tool| tool.name == name)
-                && !matches!(s.confirm_policy, ConfirmPolicy::Off)
-            {
-                crate::lyra::tools::detect_high_risk_action(name, args)
-            } else {
-                None
-            };
-            let mut outcome = if let Some(error) = error {
-                text_outcome(error, true)
-            } else if !s.tools.iter().any(|tool| tool.name == name) {
-                text_outcome(format!("当前会话未授权工具：{name}"), true)
-            } else if let Some(action) = high_risk {
-                match &mut s.confirm_policy {
-                    ConfirmPolicy::Off => call_tool(s, id, name, args, None, &[]).await,
-                    ConfirmPolicy::Ui { allow_session } => {
-                        let approved = if allow_session.load(Ordering::SeqCst) {
-                            Some("session".to_string())
+            let mut outcome = match resolve_chained_call(start, calls, &deps, &results, &s.cancelled) {
+                ChainedCallGate::HardBlocked(error) => text_outcome(error, true),
+                ChainedCallGate::Skipped(skip) => skip,
+                ChainedCallGate::Ready(mut effective_args) => {
+                    if !s.tools.iter().any(|tool| tool.name == name) {
+                        text_outcome(format!("当前会话未授权工具：{name}"), true)
+                    } else {
+                        let high_risk = if !matches!(s.confirm_policy, ConfirmPolicy::Off) {
+                            crate::lyra::tools::detect_high_risk_action(name, &effective_args)
+                                .or_else(|| crate::lyra::tools::detect_high_risk_action(name, raw_args))
                         } else {
-                            let (tx, rx) = tokio::sync::oneshot::channel();
-                            on_event(TurnEvent::PermissionRequest {
-                                id: id.clone(),
-                                permission: action.summary.clone(),
-                                metadata: json!({
-                                    "tool": action.tool,
-                                    "reason": action.reason,
-                                    "confirmToken": action.confirm_token,
-                                    "arguments": args,
-                                }),
-                                reply: tx,
-                            });
-                            tokio::select! {
-                                res = rx => res.ok(),
-                                _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => None,
-                            }
+                            None
                         };
-                        match approved.as_deref() {
-                            Some("session") => {
-                                allow_session.store(true, Ordering::SeqCst);
-                                call_tool(s, id, name, args, None, &[]).await
+                        if let Some(action) = high_risk {
+                            match &mut s.confirm_policy {
+                                ConfirmPolicy::Off => {
+                                    inject_host_approved_confirmed(&mut effective_args);
+                                    call_tool(s, id, name, &effective_args, None, &[]).await
+                                }
+                                ConfirmPolicy::Ui { allow_session } => {
+                                    let approved = if allow_session.load(Ordering::SeqCst) {
+                                        Some("session".to_string())
+                                    } else {
+                                        let (tx, rx) = tokio::sync::oneshot::channel();
+                                        on_event(TurnEvent::PermissionRequest {
+                                            id: id.clone(),
+                                            permission: action.summary.clone(),
+                                            metadata: json!({
+                                                "tool": action.tool,
+                                                "reason": action.reason,
+                                                "confirmToken": action.confirm_token,
+                                                "arguments": &effective_args,
+                                            }),
+                                            reply: tx,
+                                        });
+                                        tokio::select! {
+                                            res = rx => res.ok(),
+                                            _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => None,
+                                        }
+                                    };
+                                    match approved.as_deref() {
+                                        Some("session") => {
+                                            allow_session.store(true, Ordering::SeqCst);
+                                            inject_host_approved_confirmed(&mut effective_args);
+                                            call_tool(s, id, name, &effective_args, None, &[]).await
+                                        }
+                                        Some("once") => {
+                                            inject_host_approved_confirmed(&mut effective_args);
+                                            call_tool(s, id, name, &effective_args, None, &[]).await
+                                        }
+                                        None if s.cancelled.load(Ordering::SeqCst) => {
+                                            text_outcome(CANCELLED_TEXT, true)
+                                        }
+                                        _ => text_outcome(
+                                            format!(
+                                                "用户拒绝了高风险操作（{}），未执行；请告知用户并等待下一步指示。",
+                                                action.reason
+                                            ),
+                                            true,
+                                        ),
+                                    }
+                                }
+                                ConfirmPolicy::McpPause {
+                                    allow_session,
+                                    approved_token,
+                                } => {
+                                    if *allow_session {
+                                        inject_host_approved_confirmed(&mut effective_args);
+                                        call_tool(s, id, name, &effective_args, None, &[]).await
+                                    } else if approved_token.as_deref() == Some(action.confirm_token.as_str()) {
+                                        *approved_token = None;
+                                        inject_host_approved_confirmed(&mut effective_args);
+                                        call_tool(s, id, name, &effective_args, None, &[]).await
+                                    } else {
+                                        paused_confirmation = Some(action.clone());
+                                        text_outcome(
+                                            format!(
+                                                "高风险操作需要调用方显式确认后才能执行（{}）；confirm_token={}",
+                                                action.summary, action.confirm_token
+                                            ),
+                                            true,
+                                        )
+                                    }
+                                }
                             }
-                            Some("once") => call_tool(s, id, name, args, None, &[]).await,
-                            None if s.cancelled.load(Ordering::SeqCst) => {
-                                text_outcome(CANCELLED_TEXT, true)
+                        } else if name == crate::lyra::scene::TOOL {
+                            if calls.len() != 1 {
+                                text_outcome(
+                                    "switch_scene 必须单独调用，不能与其他工具合批；本次未切换模型。",
+                                    true,
+                                )
+                            } else {
+                                crate::lyra::scene::switch(s, &effective_args)
                             }
-                            _ => text_outcome(
-                                format!(
-                                    "用户拒绝了高风险操作（{}），未执行；请告知用户并等待下一步指示。",
-                                    action.reason
-                                ),
-                                true,
-                            ),
-                        }
-                    }
-                    ConfirmPolicy::McpPause {
-                        allow_session,
-                        approved_token,
-                    } => {
-                        if *allow_session {
-                            call_tool(s, id, name, args, None, &[]).await
-                        } else if approved_token.as_deref() == Some(action.confirm_token.as_str()) {
-                            *approved_token = None;
-                            call_tool(s, id, name, args, None, &[]).await
+                        } else if name == "recall" {
+                            recall(s, &effective_args)
+                        } else if matches!(
+                            name.as_str(),
+                            "compress" | "decompress" | "search_context" | "acp_status"
+                        ) {
+                            acp_tool(s, name, &effective_args)
                         } else {
-                            paused_confirmation = Some(action.clone());
-                            text_outcome(
-                                format!(
-                                    "高风险操作需要调用方显式确认后才能执行（{}）；confirm_token={}",
-                                    action.summary, action.confirm_token
-                                ),
-                                true,
-                            )
+                            if matches!(s.confirm_policy, ConfirmPolicy::Off) {
+                                inject_host_approved_confirmed(&mut effective_args);
+                            }
+                            call_tool(s, id, name, &effective_args, None, &[]).await
                         }
                     }
                 }
-            } else if name == crate::lyra::scene::TOOL {
-                if calls.len() != 1 {
-                    text_outcome(
-                        "switch_scene 必须单独调用，不能与其他工具合批；本次未切换模型。",
-                        true,
-                    )
-                } else {
-                    crate::lyra::scene::switch(s, args)
-                }
-            } else if name == "recall" {
-                recall(s, args)
-            } else if matches!(
-                name.as_str(),
-                "compress" | "decompress" | "search_context" | "acp_status"
-            ) {
-                acp_tool(s, name, args)
-            } else {
-                call_tool(s, id, name, args, None, &[]).await
             };
             if name == "change_working_directory" && !outcome.is_error {
                 if let Some(cwd) = outcome
@@ -1636,7 +2432,7 @@ async fn run_tools_with_speculative(
                     }
                 }
             }
-            note_project_hit(s, name, args, &outcome);
+            note_project_hit(s, name, raw_args, &outcome);
             results[start] = Some(finish(id, name, outcome, on_event));
             if paused_confirmation.is_some() {
                 for rest in (start + 1)..calls.len() {
@@ -1661,25 +2457,26 @@ async fn run_tools_with_speculative(
         let end = (start..calls.len())
             .find(|&i| is_call_barrier(&calls[i], &s.confirm_policy))
             .unwrap_or(calls.len());
-        let mut batch_speculative: Vec<Option<SpeculativeRun>> = (0..calls.len()).map(|_| None).collect();
-        for i in start..end {
-            let can_use_spec = deps[i].as_ref().is_ok_and(|d| d.is_empty())
-                && !(start..i).any(|j| tools_conflict(&s.cwd, &calls[j], &calls[i]));
-            if can_use_spec {
-                batch_speculative[i] = speculative.take(&calls[i].0);
-            }
-        }
         let shared: &Session = s;
-        let (progress_tx, mut progress_rx) =
-            tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
-        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome)>> =
-            FuturesUnordered::new();
         let batch_owner = shared
             .archive_dir
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let browser_headless = crate::browser::is_headless_for(&batch_owner);
+        let mut batch_speculative: Vec<Option<SpeculativeRun>> = (0..calls.len()).map(|_| None).collect();
+        for i in start..end {
+            let can_use_spec = deps[i].as_ref().is_ok_and(|d| d.is_empty())
+                && is_speculative_readonly(&calls[i].1, &calls[i].2)
+                && !(start..i).any(|j| tools_conflict_with_headless(&shared.cwd, &calls[j], &calls[i], browser_headless));
+            if can_use_spec {
+                batch_speculative[i] = speculative.take(&calls[i].0);
+            }
+        }
+        let (progress_tx, mut progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
+        let mut running: FuturesUnordered<BoxFuture<'_, (usize, ToolOutcome)>> =
+            FuturesUnordered::new();
         let mut slots = 0;
         loop {
             // ponytail: 同轮调用通常很少，O(n²)扫描优先简单；大批量时改成入度/后继队列。
@@ -1687,8 +2484,18 @@ async fn run_tools_with_speculative(
                 if launched[i] || results[i].is_some() {
                     continue;
                 }
-                let error = blocked(i, &results);
-                if error.is_none()
+                let immediate_err = if shared.cancelled.load(Ordering::SeqCst) {
+                    Some(CANCELLED_TEXT.to_string())
+                } else {
+                    match &deps[i] {
+                        Err(err) => Some(err.clone()),
+                        Ok(dep_list) if dep_list.iter().any(|&d| {
+                            results[d].as_ref().is_some_and(|r| r["isError"] == true)
+                        }) => Some("前置调用失败或被跳过，本项未执行；不要重放已经成功的调用".into()),
+                        _ => None,
+                    }
+                };
+                if immediate_err.is_none()
                     && (deps[i]
                         .as_ref()
                         .unwrap()
@@ -1706,17 +2513,14 @@ async fn run_tools_with_speculative(
                 {
                     continue;
                 }
-                if error.is_none() && concurrency_slot(&calls[i].1) && slots >= MAX_CONCURRENT_TOOLS
-                {
-                    continue;
-                }
-                let (id, name, args) = &calls[i];
-                on_event(TurnEvent::ToolStart {
-                    id: id.clone(),
-                    name: name.clone(),
-                    args: args.clone(),
-                });
-                if let Some(error) = error {
+
+                let (id, name, raw_args) = &calls[i];
+                if let Some(error) = immediate_err {
+                    on_event(TurnEvent::ToolStart {
+                        id: id.clone(),
+                        name: name.clone(),
+                        args: raw_args.clone(),
+                    });
                     if let Some(spec) = batch_speculative[i].take() {
                         spec.cancel.store(true, Ordering::SeqCst);
                         spec.handle.abort();
@@ -1724,6 +2528,72 @@ async fn run_tools_with_speculative(
                     results[i] = Some(finish(id, name, text_outcome(error, true), on_event));
                     continue;
                 }
+
+                let mut effective_args = match resolve_chained_call(i, calls, &deps, &results, &shared.cancelled) {
+                    ChainedCallGate::HardBlocked(error) => {
+                        on_event(TurnEvent::ToolStart {
+                            id: id.clone(),
+                            name: name.clone(),
+                            args: raw_args.clone(),
+                        });
+                        if let Some(spec) = batch_speculative[i].take() {
+                            spec.cancel.store(true, Ordering::SeqCst);
+                            spec.handle.abort();
+                        }
+                        results[i] = Some(finish(id, name, text_outcome(error, true), on_event));
+                        continue;
+                    }
+                    ChainedCallGate::Skipped(skip) => {
+                        on_event(TurnEvent::ToolStart {
+                            id: id.clone(),
+                            name: name.clone(),
+                            args: raw_args.clone(),
+                        });
+                        if let Some(spec) = batch_speculative[i].take() {
+                            spec.cancel.store(true, Ordering::SeqCst);
+                            spec.handle.abort();
+                        }
+                        results[i] = Some(finish(id, name, skip, on_event));
+                        continue;
+                    }
+                    ChainedCallGate::Ready(eff) => eff,
+                };
+
+                // Defense-in-depth: if dynamic `$N.*` interpolation newly introduced a high-risk cue
+                // while `ConfirmPolicy != Off`, refuse silent execution and ask the model/caller to confirm.
+                if !matches!(shared.confirm_policy, ConfirmPolicy::Off) {
+                    if let Some(action) = crate::lyra::tools::detect_high_risk_action(name, &effective_args) {
+                        on_event(TurnEvent::ToolStart {
+                            id: id.clone(),
+                            name: name.clone(),
+                            args: effective_args.clone(),
+                        });
+                        results[i] = Some(finish(
+                            id,
+                            name,
+                            text_outcome(
+                                format!(
+                                    "插值后检测到高风险操作（{}），需单独确认后执行；confirm_token={}",
+                                    action.summary, action.confirm_token
+                                ),
+                                true,
+                            ),
+                            on_event,
+                        ));
+                        continue;
+                    }
+                } else {
+                    inject_host_approved_confirmed(&mut effective_args);
+                }
+
+                if concurrency_slot(name) && slots >= MAX_CONCURRENT_TOOLS {
+                    continue;
+                }
+                on_event(TurnEvent::ToolStart {
+                    id: id.clone(),
+                    name: name.clone(),
+                    args: raw_args.clone(),
+                });
                 if shared.tools.iter().any(|tool| tool.name == name) {
                     let mut ids: Vec<String> = (start..end)
                         .filter(|&j| launched[j] && results[j].is_none()
@@ -1771,12 +2641,12 @@ async fn run_tools_with_speculative(
                                 outcome
                             }
                             Some(Err(_)) => {
-                                call_tool(shared, id, name, args, Some(&progress), &suffix).await
+                                call_tool(shared, id, name, &effective_args, Some(&progress), &suffix).await
                             }
                             None => text_outcome(CANCELLED_TEXT, true),
                         }
                     } else {
-                        call_tool(shared, id, name, args, Some(&progress), &suffix).await
+                        call_tool(shared, id, name, &effective_args, Some(&progress), &suffix).await
                     };
                     (i, outcome)
                 }));
@@ -1853,6 +2723,8 @@ async fn call_tool(
     let mut args = args.clone();
     if let Some(object) = args.as_object_mut() {
         object.remove("_after");
+        object.remove("_when");
+        object.remove("_bind");
     }
     let args = &args;
     if name == "context_budget" {
@@ -1924,16 +2796,32 @@ async fn call_tool(
         .as_ref()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let browser_headless = crate::browser::is_headless_for(&owner);
     let lock_start = std::time::Instant::now();
+    let mut _surface_arc: Option<Arc<tokio::sync::Mutex<()>>> = None;
+    let mut _surface_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
     let _screen = if requires_physical_desktop_lock(name, args, &owner) {
         Some(tokio::select! {
             guard = physical_desktop_lock().lock() => guard,
             _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => return text_outcome(CANCELLED_TEXT, true),
         })
+    } else if let Some(skey) = background_surface_lock_key(name, args, browser_headless) {
+        let slock = surface_lock(&skey);
+        let guard = tokio::select! {
+            g = slock.clone().lock_owned() => g,
+            _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => return text_outcome(CANCELLED_TEXT, true),
+        };
+        _surface_arc = Some(slock);
+        _surface_guard = Some(guard);
+        None
     } else {
         None
     };
-    let lock_wait_ms = if _screen.is_some() { lock_start.elapsed().as_millis() as u64 } else { 0 };
+    let lock_wait_ms = if _screen.is_some() || _surface_guard.is_some() {
+        lock_start.elapsed().as_millis() as u64
+    } else {
+        0
+    };
     if s.cancelled.load(Ordering::SeqCst) {
         return text_outcome(CANCELLED_TEXT, true);
     }
@@ -2462,9 +3350,16 @@ pub(crate) mod tests {
         for tool in crate::browser::tools::definitions().iter().chain(crate::jianlai_tools::definitions()) {
             let name = tool["name"].as_str().unwrap();
             assert!(screen_tool(name)); assert!(!tool_barrier(name));
-            assert!(conflict(call(name,json!({})),call("jianlai",json!({}))));
-            assert!(conflict(call(name,json!({})),call("browser_act",json!({}))));
-            assert!(conflict(call(name,json!({})),call("jianlai_act",json!({}))));
+            let needs_phys = requires_screen_lock(name, &json!({}));
+            if crate::browser::tools::is_tool(name) {
+                assert!(conflict(call(name, json!({})), call("browser_act", json!({}))));
+                assert_eq!(conflict(call(name, json!({})), call("jianlai", json!({}))), needs_phys);
+                assert_eq!(conflict(call(name, json!({})), call("jianlai_act", json!({}))), needs_phys);
+            } else {
+                assert!(conflict(call(name, json!({})), call("jianlai", json!({}))));
+                assert!(conflict(call(name, json!({})), call("jianlai_act", json!({}))));
+                assert_eq!(conflict(call(name, json!({})), call("browser_act", json!({}))), needs_phys);
+            }
         }
         assert!(conflict(call("bash", json!({"_after":[1]})), call("bash", json!({}))));
         assert!(!conflict(call("bash_poll", json!({"job_id":1})), call("bash_poll", json!({"job_id":2}))));
@@ -2630,8 +3525,14 @@ pub(crate) mod tests {
         let first: Value = serde_json::from_str(&bodies[0]).unwrap();
         assert!(first["tools"].as_array().unwrap().iter().all(|t| {
             let name = t["function"]["name"].as_str().unwrap_or_default();
-            let has_after = t["function"]["parameters"]["properties"]["_after"].is_object();
-            if screen_tool(name) { !has_after } else { has_after }
+            let props = &t["function"]["parameters"]["properties"];
+            let has_after = props["_after"].is_object();
+            let has_when = props["_when"].is_object();
+            if screen_tool(name) {
+                has_after && has_when && props["_bind"].is_object()
+            } else {
+                has_after && has_when
+            }
         }));
         let next: Value = serde_json::from_str(&bodies[1]).unwrap();
         assert_eq!(next["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count(), 3);
@@ -3367,21 +4268,53 @@ pub(crate) mod tests {
         assert!(matches!(detector.observe(&click, &unchanged), StuckVerdict::Warn(_)));
         assert!(matches!(detector.observe(&click, &unchanged), StuckVerdict::Trip(_)));
 
-        // 3. Lock alignment: headed browser_eval requires physical desktop lock & conflicts with jianlai;
-        //    browser_view(screenshot=false) and jianlai_windows(list) are lock-free & speculative-safe.
+        // 3. Two-Tier Surface Lock alignment:
+        //    - headed foreground `browser_eval(view=true)` acquires `physical_desktop_lock` & conflicts with foreground `jianlai_act`;
+        //    - `browser_eval(view=false)`, `jianlai_*(background=true)`, `browser_*(background=true)` and read-only queries
+        //      do NOT acquire `physical_desktop_lock` and run concurrently across distinct surfaces.
         assert!(!requires_screen_lock("browser_view", &json!({"screenshot":false})));
+        assert!(!requires_screen_lock("jianlai_view", &json!({"screenshot":false})));
         assert!(!requires_screen_lock("jianlai_windows", &json!({"action":"list"})));
         assert!(requires_screen_lock("jianlai_windows", &json!({"action":"list","observe":true})));
-        assert!(requires_physical_desktop_lock("browser_eval", &json!({"code":"1+1"}), "headed-owner-check"));
+        assert!(!requires_physical_desktop_lock("browser_eval", &json!({"code":"1+1","view":false}), "headed-owner-check"));
+        assert!(requires_physical_desktop_lock("browser_eval", &json!({"code":"1+1","view":true}), "headed-owner-check"));
+        assert!(!requires_physical_desktop_lock("jianlai_act", &json!({"windowId":101,"background":true,"actions":[{"action":"click","id":1}]}), "headed-owner-check"));
+        assert!(!requires_physical_desktop_lock("browser_act", &json!({"tab":"t1","background":true,"steps":[{"op":"click","id":1}]}), "headed-owner-check"));
         let cwd = std::env::temp_dir();
         assert!(tools_conflict_with_headless(
             &cwd,
-            &(String::new(), "browser_eval".into(), json!({"code":"1+1"})),
+            &(String::new(), "browser_eval".into(), json!({"code":"1+1","view":true})),
             &(String::new(), "jianlai_act".into(), json!({"actions":[{"action":"wait","ms":0}]})),
+            false,
+        ));
+        assert!(!tools_conflict_with_headless(
+            &cwd,
+            &(String::new(), "browser_eval".into(), json!({"code":"1+1","view":false})),
+            &(String::new(), "jianlai_act".into(), json!({"actions":[{"action":"wait","ms":0}]})),
+            false,
+        ));
+        assert!(!tools_conflict_with_headless(
+            &cwd,
+            &(String::new(), "jianlai_act".into(), json!({"windowId":101,"background":true,"actions":[{"action":"click","id":1}]})),
+            &(String::new(), "jianlai_act".into(), json!({"windowId":202,"background":true,"actions":[{"action":"click","id":2}]})),
+            false,
+        ));
+        assert!(tools_conflict_with_headless(
+            &cwd,
+            &(String::new(), "jianlai_act".into(), json!({"windowId":101,"background":true,"actions":[{"action":"click","id":1}]})),
+            &(String::new(), "jianlai_act".into(), json!({"windowId":101,"background":true,"actions":[{"action":"click","id":2}]})),
+            false,
+        ));
+        assert!(!tools_conflict_with_headless(
+            &cwd,
+            &(String::new(), "jianlai_act".into(), json!({"windowId":101,"background":true,"actions":[{"action":"click","id":1}]})),
+            &(String::new(), "browser_act".into(), json!({"tab":"t1","steps":[{"op":"click","id":1}]})),
             false,
         ));
         assert!(is_speculative_readonly("read", &json!({"path":"a.txt"})));
         assert!(is_speculative_readonly("browser_view", &json!({"screenshot":false})));
+        assert!(is_speculative_readonly("jianlai_view", &json!({"screenshot":false})));
+        assert!(is_speculative_readonly("jianlai_recall", &json!({"query":"save"})));
         assert!(!is_speculative_readonly("browser_view", &json!({"screenshot":true})));
         assert!(!is_speculative_readonly("browser_debug", &json!({"kind":"console","clear":true})));
         assert!(is_speculative_readonly("browser_debug", &json!({"kind":"status"})));
@@ -3389,6 +4322,7 @@ pub(crate) mod tests {
         assert!(!is_speculative_readonly("jianlai_windows", &json!({"action":"list","observe":true})));
         assert!(is_speculative_readonly("browser_experience", &json!({"action":"search","scope":"https://a.com","task":"*"})));
         assert!(!is_speculative_readonly("read", &json!({"path":"a.txt","_after":[1]})));
+        assert!(!is_speculative_readonly("read", &json!({"path":"$1.path"})));
     }
 
     #[tokio::test]
@@ -3444,5 +4378,251 @@ pub(crate) mod tests {
         assert_eq!(action.tool, "browser_act");
         assert!(action.confirm_token.starts_with("hr-"));
         assert!(!s2.cancelled.load(Ordering::SeqCst), "McpPause must leave session resumable");
+    }
+
+    #[tokio::test]
+    async fn guarded_cross_tool_when_chaining_interpolation_and_ping_pong_detector() {
+        // 1. Typed `$1.*` / `${1.*}` / `_bind` interpolation + `_when` guard evaluation.
+        let upstream = json!({
+            "role": "toolResult",
+            "toolCallId": "c1",
+            "toolName": "browser_act",
+            "content": [{
+                "type": "text",
+                "text": json!({
+                    "ok": true,
+                    "url": "https://portal.example.com/export",
+                    "viewportScreenRect": [120, 160, 1600, 900, 1.25],
+                    "clipboard": { "text": "INV-2026\t4200.00" },
+                    "delta": {
+                        "changed": true,
+                        "handoff": { "windowId": 655321u64, "class": "#32770", "title": "另存为" }
+                    }
+                }).to_string()
+            }],
+            "details": { "unchanged": false },
+            "isError": false,
+        });
+        let results = vec![Some(upstream), None];
+        assert!(evaluate_when_guard(
+            &json!({"ok": true, "handoff": "#32770", "hasClipboard": true, "urlContains": "portal.example"}),
+            &[0],
+            &results,
+        ).is_ok());
+        assert!(evaluate_when_guard(
+            &json!({"handoff": true, "windowContains": "打开文件"}),
+            &[0],
+            &results,
+        ).is_err());
+
+        let raw_downstream = json!({
+            "_after": [1],
+            "_when": { "handoff": true },
+            "_bind": { "windowId": "$1.delta.handoff.windowId" },
+            "viewportScreenRect": "$1.viewportScreenRect",
+            "actions": [{
+                "action": "type",
+                "text": "D:\\exports\\${1.delta.handoff.title}.xlsx"
+            }]
+        });
+        let interpolated = interpolate_step_bindings(&raw_downstream, &results, 1).unwrap();
+        assert!(interpolated.get("_after").is_none() && interpolated.get("_when").is_none() && interpolated.get("_bind").is_none());
+        assert_eq!(interpolated["windowId"], json!(655321u64));
+        assert_eq!(interpolated["viewportScreenRect"], json!([120, 160, 1600, 900, 1.25]));
+        assert_eq!(interpolated["actions"][0]["text"], json!("D:\\exports\\另存为.xlsx"));
+
+        // 2. End-to-end `run_tools`: screen tool `_after` without `_when` is blocked;
+        //    unmet `_when` yields non-error `skipped: precondition_unmet` and propagates skip to dependents.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("src.txt"), json!({"ok":true,"url":"https://a.example/home","clipboard":{"text":"copied-tsv"}}).to_string()).unwrap();
+        let mut s = test_session("http://127.0.0.1:1".into(), dir.path().into());
+        s.read_only = false;
+        s.shell = Some(crate::lyra::prompt::detect_shell());
+        s.tools = crate::lyra::tools::tool_set(false, false, false);
+        let out_ok = dir.path().join("chained_ok.txt");
+        let out_skip = dir.path().join("chained_skip.txt");
+        let calls = vec![
+            ("u1".into(), "read".into(), json!({"path":"src.txt"})),
+            ("c_met".into(), "write".into(), json!({
+                "path": out_ok.to_string_lossy(),
+                "content": "$1.text",
+                "_after": [1],
+                "_when": { "ok": true }
+            })),
+            ("c_unmet".into(), "write".into(), json!({
+                "path": out_skip.to_string_lossy(),
+                "content": "never",
+                "_after": [1],
+                "_when": { "urlContains": "nonexistent.domain" }
+            })),
+            ("c_cascade".into(), "write".into(), json!({
+                "path": out_skip.to_string_lossy(),
+                "content": "cascade",
+                "_after": [3]
+            })),
+        ];
+        let batch_res = run_tools(&mut s, &calls, &mut |_| {}).await;
+        assert_eq!(batch_res[0]["isError"], false);
+        assert_eq!(batch_res[1]["isError"], false);
+        assert!(out_ok.exists());
+        assert_eq!(batch_res[2]["isError"], false);
+        assert!(batch_res[2]["content"][0]["text"].as_str().unwrap().starts_with("skipped: precondition_unmet"));
+        assert_eq!(batch_res[3]["isError"], false);
+        assert!(batch_res[3]["content"][0]["text"].as_str().unwrap().contains("upstream_skipped"));
+        assert!(!out_skip.exists());
+
+        // Unconditional `_after` on a screen tool without `_when` remains blocked.
+        let gate = resolve_chained_call(
+            1,
+            &[
+                ("s1".into(), "browser_view".into(), json!({"screenshot":false})),
+                ("s2".into(), "jianlai_view".into(), json!({"screenshot":false,"_after":[1]})),
+            ],
+            &[Ok(vec![]), Ok(vec![0])],
+            &[Some(json!({"isError":false,"content":[{"type":"text","text":"{}"}]})) , None],
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(gate, ChainedCallGate::HardBlocked(msg) if msg.contains("_when")));
+
+        // 3. Period-2 Chrome <-> Jianlai stalled ping-pong warns at cycle 2 and trips at cycle 3,
+        //    while progressing Chrome <-> Jianlai cycles do NOT false-trip.
+        let mut pp = StuckLoopDetector::default();
+        let b_act = vec![("b".into(), "browser_act".into(), json!({"steps":[{"op":"click","id":2}]}))];
+        let j_view = vec![("j".into(), "jianlai_view".into(), json!({"screenshot":false}))];
+        let noop_res = vec![json!({"isError":false,"details":{"unchanged":true}})];
+        let ok_res = vec![json!({"isError":false,"details":{"unchanged":false}})];
+
+        // Progressing act cycles never trip ping-pong.
+        for _ in 0..4 {
+            assert!(matches!(pp.observe(&b_act, &ok_res), StuckVerdict::Ok));
+            assert!(matches!(pp.observe(&j_view, &ok_res), StuckVerdict::Ok));
+        }
+        pp.reset();
+        // Stalled ping-pong: cycle 1 -> Ok, cycle 2 -> Warn (kept active across step 5), cycle 3 -> Trip!
+        assert!(matches!(pp.observe(&b_act, &noop_res), StuckVerdict::Ok));
+        assert!(matches!(pp.observe(&j_view, &ok_res), StuckVerdict::Ok));
+        assert!(matches!(pp.observe(&b_act, &noop_res), StuckVerdict::Ok));
+        assert!(matches!(pp.observe(&j_view, &ok_res), StuckVerdict::Warn(_)));
+        assert!(matches!(pp.observe(&b_act, &noop_res), StuckVerdict::Warn(_)));
+        assert!(matches!(pp.observe(&j_view, &ok_res), StuckVerdict::Trip(_)));
+
+        // Verify background cross-domain and multi-window calls do not conflict, while foreground stays ordered.
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!tools_conflict(
+            tmp.path(),
+            &("1".into(), "jianlai_act".into(), json!({"background":true,"windowId":101})),
+            &("2".into(), "jianlai_act".into(), json!({"background":true,"windowId":202})),
+        ));
+        assert!(!tools_conflict(
+            tmp.path(),
+            &("1".into(), "jianlai_act".into(), json!({"background":true,"windowId":101})),
+            &("2".into(), "browser_act".into(), json!({"background":true,"tab":"T1"})),
+        ));
+    }
+
+    #[tokio::test]
+    async fn record_tool_metric_tracks_soft_errors_and_browser_eval_hard_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let eval_err = crate::lyra::tools::visual_outcome(
+            "browser_eval",
+            json!({ "ok": false, "tab": "T1", "error": "SyntaxError: Unexpected end of input" }),
+        );
+        assert!(eval_err.is_error);
+
+        let act_soft_err = crate::lyra::tools::visual_outcome(
+            "browser_act",
+            json!({
+                "ok": false,
+                "tab": "T1",
+                "completed": 1,
+                "error": "stale id [13]",
+                "images": [{ "imageId": "f1", "path": "/tmp/shot.jpg", "frameStream": "T1:viewport" }]
+            }),
+        );
+        assert!(!act_soft_err.is_error);
+        assert_eq!(act_soft_err.details.as_ref().unwrap()["images"][0]["path"], "/tmp/shot.jpg");
+
+        let text_only_soft_err = text_outcome(json!({ "ok": false, "error": "stale id [219]" }).to_string(), false);
+        let act_ok = crate::lyra::tools::visual_outcome(
+            "browser_act",
+            json!({ "ok": true, "tab": "T1", "completed": 1 }),
+        );
+        let jl_hard_not_exec = crate::lyra::tools::visual_outcome(
+            "jianlai_act",
+            json!({
+                "status": "not_executed",
+                "completedActions": 0,
+                "errorCode": "observation_required",
+                "error": "先前快照已失效"
+            }),
+        );
+        assert!(jl_hard_not_exec.is_error);
+        let jl_soft_not_exec = crate::lyra::tools::visual_outcome(
+            "jianlai_act",
+            json!({
+                "status": "not_executed",
+                "completedActions": 0,
+                "error": "旧snapshotId已失效，附当前观察",
+                "images": [{ "imageId": "monitor-1", "path": "/tmp/desk.jpg" }]
+            }),
+        );
+        assert!(!jl_soft_not_exec.is_error);
+        let jl_needs_review = crate::lyra::tools::visual_outcome(
+            "jianlai_act",
+            json!({
+                "status": "needs_review",
+                "completedActions": 2,
+                "error": "目标未点击：no_verified_outside",
+                "images": [{ "imageId": "monitor-1", "path": "/tmp/desk.jpg" }]
+            }),
+        );
+        assert!(!jl_needs_review.is_error);
+
+        crate::session_diagnostics::SESSION
+            .scope(Some((dir.path().to_owned(), "lyra-soft-err-test".into())), async {
+                record_tool_metric("browser_eval", 17, 0, &eval_err, false);
+                record_tool_metric("browser_act", 1851, 5, &act_soft_err, false);
+                record_tool_metric("browser_act", 1181, 0, &text_only_soft_err, true);
+                record_tool_metric("browser_act", 900, 0, &act_ok, false);
+                record_tool_metric("jianlai_act", 1, 0, &jl_hard_not_exec, false);
+                record_tool_metric("jianlai_act", 620, 0, &jl_soft_not_exec, false);
+                record_tool_metric("jianlai_act", 1474, 0, &jl_needs_review, false);
+            })
+            .await;
+
+        let entries = crate::session_diagnostics::read_session_metrics(dir.path(), "lyra-soft-err-test");
+        assert_eq!(entries.len(), 7);
+
+        assert_eq!(entries[0]["kind"], "tool_call");
+        assert_eq!(entries[0]["data"]["tool"], "browser_eval");
+        assert_eq!(entries[0]["data"]["isError"], true);
+        assert_eq!(entries[0]["data"]["softError"], false);
+
+        assert_eq!(entries[1]["data"]["tool"], "browser_act");
+        assert_eq!(entries[1]["data"]["durationMs"], 1851);
+        assert_eq!(entries[1]["data"]["lockWaitMs"], 5);
+        assert_eq!(entries[1]["data"]["isError"], false);
+        assert_eq!(entries[1]["data"]["softError"], true);
+        assert_eq!(entries[1]["data"]["unchanged"], false);
+        assert_eq!(entries[1]["data"]["speculative"], false);
+
+        assert_eq!(entries[2]["data"]["isError"], false);
+        assert_eq!(entries[2]["data"]["softError"], true);
+        assert_eq!(entries[2]["data"]["speculative"], true);
+
+        assert_eq!(entries[3]["data"]["isError"], false);
+        assert_eq!(entries[3]["data"]["softError"], false);
+
+        assert_eq!(entries[4]["data"]["tool"], "jianlai_act");
+        assert_eq!(entries[4]["data"]["isError"], true);
+        assert_eq!(entries[4]["data"]["softError"], false);
+
+        assert_eq!(entries[5]["data"]["tool"], "jianlai_act");
+        assert_eq!(entries[5]["data"]["isError"], false);
+        assert_eq!(entries[5]["data"]["softError"], true);
+
+        assert_eq!(entries[6]["data"]["tool"], "jianlai_act");
+        assert_eq!(entries[6]["data"]["isError"], false);
+        assert_eq!(entries[6]["data"]["softError"], true);
     }
 }

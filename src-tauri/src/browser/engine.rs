@@ -1,7 +1,10 @@
 //! Unified pointer-driven browser engine shared by Headless Chrome (direct CDP WS)
 //! and Real Chrome (extension persistent WS).
 use crate::browser::{
-    annotate::{process_screenshot_bytes_with_guard, process_screenshot_with_guard, ShotMapping, SomBox},
+    annotate::{
+        process_screenshot_bytes_with_guard_cursors, process_screenshot_with_guard_cursors,
+        ShotMapping, SomBox,
+    },
     cdp_direct, ext_ws,
     protocol::{
         key_spec, normalized_url, upload_files, upload_files_with_allowlist, RawActResult, RawView,
@@ -24,47 +27,129 @@ use tauri::{AppHandle, Listener, Manager};
 static APP: OnceLock<AppHandle> = OnceLock::new();
 const SNAPSHOT_MAX: usize = 64;
 const SNAPSHOT_PER_OWNER_MAX: usize = 8;
+const ZOOM_HISTORY_PER_TAB_MAX: usize = 8;
 const SNAPSHOT_TTL: Duration = Duration::from_secs(180);
 const ACTIVE_TABS_MAX: usize = 256;
 const EVAL_SPILL_BYTES: usize = 65_536;
 const LIST_SPILL_BYTES: usize = 32_768;
-const REAL_CHROME_YIELD_WINDOW_MS: u64 = 1500;
-const REAL_CHROME_ESCAPE_WINDOW_MS: u64 = 5000;
+const WAIT_BEFORE_WAIT_UNTIL_HEAD_START_MS: u64 = 250;
+const WAIT_UNTIL_DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const WAIT_UNTIL_MAX_TIMEOUT_MS: u64 = 60_000;
+const WAIT_UNTIL_CONFLICT_PHASE1_CAP_MS: u64 = 600;
 
-fn check_headed_user_yield(
-    headless: bool,
-    mutating: bool,
-    tool_name: &str,
-    escaped: bool,
-    intervened: bool,
-) -> Option<Value> {
-    if headless || !mutating {
-        return None;
+/// Detects logically contradictory `text` + `goneText` predicates in `op="wait_until"`
+/// (e.g. `text="Loading", goneText="Loading"` or overlapping substrings such as `"Loading"` vs
+/// `"Loading..."` where simultaneous `hasText && !hasText` would deadlock for `timeoutMs`),
+/// while keeping valid negation pairs like `text="Done", goneText="Not Done"` simultaneous.
+pub(crate) fn wait_until_text_conflicts(text: Option<&str>, gone_text: Option<&str>) -> bool {
+    let (Some(t), Some(g)) = (text, gone_text) else {
+        return false;
+    };
+    let t_norm = t.trim().to_lowercase();
+    let g_norm = g.trim().to_lowercase();
+    if t_norm.is_empty() || g_norm.is_empty() {
+        return false;
     }
-    if escaped {
-        return Some(json!({
-            "ok": false,
-            "status": "user_intervened",
-            "userIntervened": true,
-            "escaped": true,
-            "tool": tool_name,
-            "completed": 0,
-            "error": "检测到用户按了 Esc 急停，已立即中止真实 Chrome 操作并放手；本次动作未执行，请勿重试，等待用户进一步指示。",
-            "delta": { "changed": false, "userIntervened": true, "escaped": true }
-        }));
+    if t_norm == g_norm || t_norm.contains(&g_norm) {
+        return true;
     }
-    if intervened {
-        return Some(json!({
-            "ok": false,
-            "status": "user_intervened",
-            "userIntervened": true,
-            "tool": tool_name,
-            "completed": 0,
-            "error": "检测到用户正在操作鼠标或键盘，真实 Chrome 自动化已立即放手让出控制权；本次动作未执行，请等用户完成操作或确认后再继续。",
-            "delta": { "changed": false, "userIntervened": true }
-        }));
+    if let Some(idx) = g_norm.find(&t_norm) {
+        let prefix = g_norm[..idx].trim_end();
+        let is_negation = matches!(
+            prefix,
+            "not" | "no" | "non" | "non-" | "un" | "in" | "dis" | "未" | "不" | "无" | "非"
+        ) || prefix.ends_with(" not")
+            || prefix.ends_with(" no");
+        if !is_negation {
+            return true;
+        }
     }
-    None
+    false
+}
+
+/// Returns the bounded Phase-1 appear-watch budget (`<= min(600ms, timeout_ms / 4)`) when
+/// `text` and `gone_text` conflict and must execute as a two-phase sequential wait.
+pub(crate) fn wait_until_conflict_phase1_ms(
+    text: Option<&str>,
+    gone_text: Option<&str>,
+    timeout_ms: u64,
+) -> Option<u64> {
+    wait_until_text_conflicts(text, gone_text)
+        .then(|| (timeout_ms / 4).min(WAIT_UNTIL_CONFLICT_PHASE1_CAP_MS))
+}
+
+/// Folds blind `Step::Wait { ms }` runs that immediately precede `Step::WaitUntil` into a tiny
+/// `<= 250ms` settle head-start and adds the remaining budget into `wait_until.timeout_ms`, so
+/// `wait_until` polls immediately and exits as soon as the condition is satisfied instead of
+/// burning multi-second blind sleeps first. Idempotent across Rust engine + extension worker.
+fn fold_wait_before_wait_until(steps: &mut [Step]) {
+    let mut i = 0;
+    while i < steps.len() {
+        if !matches!(steps[i], Step::Wait { .. }) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < steps.len() && matches!(steps[i], Step::Wait { .. }) {
+            i += 1;
+        }
+        if i < steps.len() && matches!(steps[i], Step::WaitUntil { .. }) {
+            let mut head_budget = WAIT_BEFORE_WAIT_UNTIL_HEAD_START_MS;
+            let mut folded_rem: u64 = 0;
+            for st in &mut steps[run_start..i] {
+                if let Step::Wait { ms } = st {
+                    let clamped = (*ms).min(10_000);
+                    let keep = clamped.min(head_budget);
+                    head_budget = head_budget.saturating_sub(keep);
+                    folded_rem = folded_rem.saturating_add(clamped.saturating_sub(keep));
+                    *ms = keep;
+                }
+            }
+            if folded_rem > 0 {
+                if let Step::WaitUntil { timeout_ms, .. } = &mut steps[i] {
+                    let base = timeout_ms.unwrap_or(WAIT_UNTIL_DEFAULT_TIMEOUT_MS);
+                    *timeout_ms = Some(base.saturating_add(folded_rem).min(WAIT_UNTIL_MAX_TIMEOUT_MS));
+                }
+            }
+        }
+    }
+}
+
+/// Decides whether an act trajectory should taint the turn's auto-recorded experience trail so
+/// errors, `user_intervened`, frozen renderers, failed assertions, or a `dismiss` step that
+/// unexpectedly navigated the page away (`urlChanged: true`) never pollute `experienceHint`.
+#[allow(clippy::too_many_arguments)]
+fn should_taint_auto_trail(
+    act_ok: bool,
+    has_error: bool,
+    status: Option<&str>,
+    verified: Option<bool>,
+    renderer_frozen: bool,
+    steps: &[Step],
+    completed: usize,
+    url_changed: bool,
+) -> bool {
+    if !act_ok || has_error || renderer_frozen || verified == Some(false) {
+        return true;
+    }
+    if status == Some("user_intervened") {
+        return true;
+    }
+    if url_changed {
+        let executed = &steps[..completed.min(steps.len())];
+        if let Some(last_dismiss) = executed.iter().rposition(|s| matches!(s, Step::Dismiss)) {
+            let has_post_dismiss_nav = executed[last_dismiss + 1..].iter().any(|s| match s {
+                Step::Click { .. } => true,
+                Step::Type { submit: Some(true), .. } => true,
+                Step::Press { key } => key.eq_ignore_ascii_case("Enter") || key.eq_ignore_ascii_case("Return"),
+                _ => false,
+            });
+            if !has_post_dismiss_nav {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_chromium_browser_process(summary: &Value) -> bool {
@@ -136,13 +221,14 @@ fn detect_chrome_handoff(
         return None;
     }
     let before_hwnd = before.and_then(|b| b["hwnd"].as_u64()).filter(|&id| id > 0);
-    if before_hwnd == Some(after_hwnd) {
+    let after_is_dialog = is_native_os_dialog(after);
+    // Allow same-HWND handoff when foreground is ALREADY an active Chromium native OS dialog (#32770 Print/Save/Open, C-01)!
+    if before_hwnd == Some(after_hwnd) && !(after_is_dialog && is_chromium_browser_process(after)) {
         return None;
     }
     let before_is_chrome = before.is_some_and(is_chrome_browser_window);
     let before_is_self = self_pid != 0
         && before.is_some_and(|b| b["pid"].as_u64().unwrap_or(0) as u32 == self_pid);
-    let after_is_dialog = is_native_os_dialog(after);
     // Only emit handoff when foreground genuinely transitioned away from Chrome (or from Nova via Chrome)
     // or into a Chromium-owned native OS dialog (e.g. #32770 Open/Save/Print).
     if !before_is_chrome && !before_is_self && !(after_is_dialog && is_chromium_browser_process(after))
@@ -178,20 +264,193 @@ fn detect_chrome_handoff(
     }))
 }
 
-struct AbortOnDrop(Option<tauri::async_runtime::JoinHandle<()>>);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
 #[derive(Clone)]
 struct ActiveTabBinding {
     tag: String,
     headless_epoch: u64,
     last_used: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct ZoomShotEntry {
+    snapshot_id: String,
+    image_id: String,
+    mapping: ShotMapping,
+    captured: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ButtonState {
+    id: Option<u32>,
+    role: String,
+    name: String,
+    norm_name: String,
+    disabled: bool,
+    rect: [f64; 4],
+    doc_y: f64,
+}
+
+struct FormattedView {
+    out: Value,
+    shot_unchanged: bool,
+    enabled_actions: Vec<String>,
+}
+
+fn normalize_control_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for part in name.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in part.chars() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+fn normalize_button_role(role: &str) -> String {
+    let low = role.trim().to_ascii_lowercase();
+    if low == "submit" {
+        "button".to_string()
+    } else {
+        low
+    }
+}
+
+fn same_origin_pathname_and_query(prev_url: &str, curr_url: &str) -> bool {
+    if prev_url.is_empty() || curr_url.is_empty() {
+        return false;
+    }
+    if let (Ok(a), Ok(b)) = (tauri::Url::parse(prev_url), tauri::Url::parse(curr_url)) {
+        return a.origin().ascii_serialization() == b.origin().ascii_serialization()
+            && a.path() == b.path()
+            && a.query() == b.query();
+    }
+    fn strip_hash(u: &str) -> &str {
+        u.split('#').next().unwrap_or(u)
+    }
+    strip_hash(prev_url) == strip_hash(curr_url)
+}
+
+fn parse_rect4(val: &Value) -> Option<[f64; 4]> {
+    let arr = val.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()?,
+        arr[1].as_f64()?,
+        arr[2].as_f64()?,
+        arr[3].as_f64()?,
+    ])
+}
+
+fn extract_button_states(items: &[Value], scroll_y: f64) -> Vec<ButtonState> {
+    let mut buttons = Vec::new();
+    let mut seen_ids: HashSet<u32> = HashSet::new();
+    for it in items {
+        let role = normalize_button_role(it["role"].as_str().unwrap_or_default());
+        if role != "button" {
+            continue;
+        }
+        let id = it["id"].as_u64().and_then(|n| u32::try_from(n).ok());
+        if id.is_some_and(|i| seen_ids.contains(&i)) {
+            continue;
+        }
+        let Some(rect) = parse_rect4(&it["rect"]) else {
+            continue;
+        };
+        let name = it["name"].as_str().unwrap_or_default().to_string();
+        let norm_name = normalize_control_name(&name);
+        let doc_y = rect[1] + scroll_y;
+        let dup = buttons.iter().any(|b: &ButtonState| {
+            b.role == role
+                && b.norm_name == norm_name
+                && (b.rect[0] - rect[0]).abs() <= 4.0
+                && (b.doc_y - doc_y).abs() <= 4.0
+        });
+        if dup {
+            continue;
+        }
+        if let Some(id_val) = id {
+            seen_ids.insert(id_val);
+        }
+        buttons.push(ButtonState {
+            id,
+            role,
+            name,
+            norm_name,
+            disabled: it["disabled"].as_bool().unwrap_or(false),
+            rect,
+            doc_y,
+        });
+    }
+    buttons
+}
+
+fn same_button_identity(a: &ButtonState, b: &ButtonState) -> bool {
+    if a.id.is_some() && a.id == b.id {
+        return true;
+    }
+    if a.role != b.role {
+        return false;
+    }
+    if !a.norm_name.is_empty() && !b.norm_name.is_empty() {
+        return a.norm_name == b.norm_name
+            && (a.rect[0] - b.rect[0]).abs() <= 64.0
+            && (a.doc_y - b.doc_y).abs() <= 64.0;
+    }
+    if a.norm_name.is_empty() && b.norm_name.is_empty() {
+        return (a.rect[0] - b.rect[0]).abs() <= 16.0
+            && (a.doc_y - b.doc_y).abs() <= 16.0
+            && (a.rect[2] - b.rect[2]).abs() <= 12.0
+            && (a.rect[3] - b.rect[3]).abs() <= 12.0;
+    }
+    false
+}
+
+/// Factual, zero-wordlist `disabled: true -> false` button transitions on the same URL (`origin+pathname+query`).
+fn collect_enabled_actions(
+    prev_url: &str,
+    prev_buttons: &[ButtonState],
+    curr_url: &str,
+    curr_buttons: &[ButtonState],
+) -> Vec<String> {
+    if !same_origin_pathname_and_query(prev_url, curr_url) {
+        return Vec::new();
+    }
+    let mut enabled = Vec::new();
+    let mut matched_prev: HashSet<usize> = HashSet::new();
+    for curr in curr_buttons.iter().filter(|b| !b.disabled) {
+        let Some((p_idx, _)) = prev_buttons
+            .iter()
+            .enumerate()
+            .find(|(idx, p)| p.disabled && !matched_prev.contains(idx) && same_button_identity(p, curr))
+        else {
+            continue;
+        };
+        matched_prev.insert(p_idx);
+        let label = match curr.id {
+            Some(id) => format!("[{id}] {} {} (was disabled)", curr.role, json!(curr.name)),
+            None => format!("{} {} (was disabled)", curr.role, json!(curr.name)),
+        };
+        enabled.push(label);
+    }
+    enabled
+}
+
+fn build_overlay_hint(ov: &Value) -> Option<String> {
+    if ov["kind"].as_str() == Some("tooltip") || ov["hasConfirm"] != false {
+        return None;
+    }
+    if let Some(pt) = ov["outsidePoint"].as_array().filter(|a| a.len() == 2) {
+        Some(format!("无确认弹层：选完用 op=\"dismiss\" 或点 @({},{}) 收起", pt[0], pt[1]))
+    } else {
+        Some("无确认弹层：选完用 op=\"dismiss\" 收起".to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -203,11 +462,24 @@ struct TabSnapshot {
     last_used: Instant,
     viewport: [f64; 3],
     scroll: [f64; 4],
+    cursor: Option<[f64; 2]>,
     overlay_open: bool,
+    overlay_sig: Option<(String, [i32; 4])>,
     item_sig: u64,
+    /// Full-viewport parent coordinate mapping (preserved across zoom crops and `screenshot: false`
+    /// whenever viewport width/height stay unchanged).
     mapping: Option<ShotMapping>,
+    mapping_snapshot_id: Option<String>,
+    mapping_image_id: Option<String>,
+    /// True when this snapshot entry was produced by a `zoom` call (default coordinates still use `mapping`).
+    is_zoomed: bool,
+    /// Bounded per-tab zoom crop history (newest-first, TTL `SNAPSHOT_TTL`), used ONLY when the
+    /// caller explicitly passes a zoomed `snapshotId` or `imageId`.
+    zoom_history: Vec<ZoomShotEntry>,
     items: Vec<Value>,
     item_lines: Vec<(u32, String)>,
+    /// Observed interactive button states from `items` for factual `delta.enabledActions` diffs.
+    buttons: Vec<ButtonState>,
     delivered: Option<crate::visual_guard::Delivered>,
 }
 
@@ -293,6 +565,16 @@ impl EngineState {
             }
         }
     }
+
+    fn migrate_snapshot(&self, old_key: &str, new_key: &str) {
+        if old_key == new_key {
+            return;
+        }
+        let mut snaps = self.snapshots.lock().unwrap();
+        if let Some(snap) = snaps.remove(old_key) {
+            snaps.entry(new_key.to_string()).or_insert(snap);
+        }
+    }
 }
 
 fn key_matches_thread(key: &str, thread_id: &str) -> bool {
@@ -308,6 +590,94 @@ pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
     let Some(state) = app.try_state::<EngineState>() else { return };
     state.active_tabs.lock().unwrap().retain(|k, _| !key_matches_thread(k, thread_id));
     state.snapshots.lock().unwrap().retain(|k, _| !key_matches_thread(k, thread_id));
+}
+
+fn extract_overlay_sig(ov: Option<&Value>) -> Option<(String, [i32; 4])> {
+    let ov = ov?;
+    let kind = ov["kind"].as_str().unwrap_or("popover").to_string();
+    let r = ov["rect"].as_array().filter(|a| a.len() == 4)?;
+    let rect = [
+        r[0].as_f64().unwrap_or(0.0).round() as i32,
+        r[1].as_f64().unwrap_or(0.0).round() as i32,
+        r[2].as_f64().unwrap_or(0.0).round() as i32,
+        r[3].as_f64().unwrap_or(0.0).round() as i32,
+    ];
+    Some((kind, rect))
+}
+
+fn overlay_sig_changed(
+    prev_open: bool,
+    prev_sig: Option<&(String, [i32; 4])>,
+    after_open: bool,
+    after_sig: Option<&(String, [i32; 4])>,
+) -> bool {
+    if prev_open != after_open {
+        return true;
+    }
+    if let (Some((pk, pr)), Some((ak, ar))) = (prev_sig, after_sig) {
+        if pk != ak {
+            return true;
+        }
+        for i in 0..4 {
+            if (pr[i] - ar[i]).abs() > 24 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Reconciles a trailing `op="dismiss"` false-negative log entry (`(dismissed: false)`) when the
+/// post-action `observe()` confirms the overlay finished closing during settle/transition.
+/// Serves as defense-in-depth alongside worker.js / cdp_direct.rs (e.g. fallback screenshot view).
+fn reconcile_trailing_dismiss_log(
+    steps: &[Step],
+    completed: usize,
+    actions: &mut [String],
+    dismissed: &mut Option<bool>,
+    prev_overlay_open: bool,
+    prev_overlay_sig: Option<&(String, [i32; 4])>,
+    after_overlay_open: bool,
+    after_overlay_sig: Option<&(String, [i32; 4])>,
+) -> bool {
+    if completed == 0 || completed > steps.len() || actions.len() != completed {
+        return false;
+    }
+    let executed = &steps[..completed];
+    let mut idx = executed.len();
+    while idx > 0 && matches!(executed[idx - 1], Step::Wait { .. } | Step::WaitUntil { .. }) {
+        idx -= 1;
+    }
+    if idx == 0 || !matches!(executed[idx - 1], Step::Dismiss) {
+        return false;
+    }
+    let dismiss_idx = idx - 1;
+    let entry = &actions[dismiss_idx];
+    if !entry.contains("(dismissed: false)") {
+        return false;
+    }
+    let confirmed_was_open = entry.starts_with("dismiss: overlay remained open") || prev_overlay_open;
+    if !confirmed_was_open {
+        return false;
+    }
+    let closed_now = if !after_overlay_open {
+        true
+    } else {
+        // Only infer target overlay switched to a different overlay from `prev_overlay_sig` when
+        // no earlier mutating step in this batch could have opened a brand-new overlay.
+        let no_prior_mutation = executed[..dismiss_idx]
+            .iter()
+            .all(|s| matches!(s, Step::Wait { .. } | Step::WaitUntil { .. } | Step::Expect { .. }));
+        no_prior_mutation
+            && prev_overlay_open
+            && overlay_sig_changed(prev_overlay_open, prev_overlay_sig, after_overlay_open, after_overlay_sig)
+    };
+    if closed_now {
+        actions[dismiss_idx] = cdp_direct::DISMISS_RECONCILED_LOG.to_string();
+        *dismissed = Some(true);
+        return true;
+    }
+    false
 }
 
 fn items_signature(items: &[Value]) -> u64 {
@@ -370,15 +740,43 @@ fn app_handle() -> Result<&'static AppHandle, String> {
     APP.get().ok_or_else(|| "浏览器工具仅在 Nova 桌面应用内可用".into())
 }
 
+fn normalize_tool_root(root: &Path) -> String {
+    if let Ok(canon) = dunce::canonicalize(root) {
+        return canon.display().to_string();
+    }
+    // Canonicalize the longest existing ancestor and append the remaining lexical components so
+    // drive casing, 8.3 short paths, and `/` vs `\` separators match `dunce::canonicalize(root)`
+    // identically even when `root` (e.g. a purged `%TEMP%\Nova-scratch\...` dir) is recreated later!
+    let cleaned: PathBuf = root.components().collect();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = Some(cleaned.as_path());
+    while let Some(p) = cur {
+        if let Ok(canon) = dunce::canonicalize(p) {
+            let mut joined = canon;
+            for part in tail.into_iter().rev() {
+                joined.push(part);
+            }
+            return joined.display().to_string();
+        }
+        if let Some(name) = p.file_name() {
+            tail.push(name.to_os_string());
+            cur = p.parent();
+        } else {
+            break;
+        }
+    }
+    if cleaned.as_os_str().is_empty() {
+        root.to_string_lossy().into_owned()
+    } else {
+        cleaned.to_string_lossy().into_owned()
+    }
+}
+
 pub(crate) fn tool_owner(root: &Path, owner: &str) -> Result<String, String> {
     if owner.trim().is_empty() || owner.len() > 4096 {
         return Err("缺少有效会话标识".into());
     }
-    let root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
-    if !root.is_dir() {
-        return Err("工具工作目录不存在".into());
-    }
-    Ok(format!("{owner}:{}", root.display()))
+    Ok(format!("{owner}:{}", normalize_tool_root(root)))
 }
 
 fn session_key(root: &Path, owner: &str) -> Result<String, String> {
@@ -454,6 +852,522 @@ fn resolve_tab(
     Err("尚未绑定标签页；请先调用 browser_tabs(action=\"list\") 查找或 browser_tabs(action=\"open\", url=...) 打开网页".into())
 }
 
+fn viewport_dims_match(a: [f64; 3], b: [f64; 3]) -> bool {
+    (a[0] - b[0]).abs() <= 1.0 && (a[1] - b[1]).abs() <= 1.0
+}
+
+fn mapping_matches_viewport(
+    m: &ShotMapping,
+    prev_vp: [f64; 3],
+    curr_vp: [f64; 3],
+    full_css: (f64, f64, f64, f64),
+) -> bool {
+    viewport_dims_match(prev_vp, curr_vp)
+        && (m.css_x - full_css.0).abs() <= 1.0
+        && (m.css_y - full_css.1).abs() <= 1.0
+        && (m.css_width - full_css.2).abs() <= 1.0
+        && (m.css_height - full_css.3).abs() <= 1.0
+}
+
+/// Resolves the coordinate `ShotMapping` for `browser_view(zoom=...)` and `browser_act(x, y)`:
+/// - When `snapshotId` and `imageId` are omitted, ALWAYS returns the tab's full-viewport parent
+///   mapping (`snap.mapping`), never a zoomed crop.
+/// - When `snapshotId` or `imageId` is explicitly passed, checks the bounded per-tab `zoom_history`
+///   first (newest-first, TTL-checked), then the full-viewport parent mapping, and errors clearly
+///   if no matching non-expired mapping exists.
+fn resolve_mapping_for_snapshot(
+    snap: Option<&TabSnapshot>,
+    req_sid: Option<&str>,
+    req_img: Option<&str>,
+) -> Result<Option<ShotMapping>, String> {
+    let sid = req_sid.map(str::trim).filter(|s| !s.is_empty());
+    let img = req_img.map(str::trim).filter(|s| !s.is_empty());
+    let Some(snap) = snap else {
+        if sid.is_some() || img.is_some() {
+            return Err("未找到指定的 snapshotId/imageId 坐标映射（可能已过期或不属于当前标签页）；请先调用 browser_view(screenshot=true)".into());
+        }
+        return Ok(None);
+    };
+    if sid.is_none() && img.is_none() {
+        return Ok(snap.mapping.clone());
+    }
+    for entry in &snap.zoom_history {
+        if entry.captured.elapsed() > SNAPSHOT_TTL {
+            continue;
+        }
+        let sid_ok = sid.is_none_or(|s| entry.snapshot_id == s);
+        let img_ok = img.is_none_or(|i| entry.image_id == i);
+        if sid_ok && img_ok {
+            return Ok(Some(entry.mapping.clone()));
+        }
+    }
+    if let Some(ref m) = snap.mapping {
+        let sid_ok = sid.is_none_or(|s| {
+            snap.mapping_snapshot_id.as_deref() == Some(s) || (!snap.is_zoomed && snap.id == s)
+        });
+        let img_ok = img.is_none_or(|i| snap.mapping_image_id.as_deref() == Some(i));
+        if sid_ok && img_ok {
+            return Ok(Some(m.clone()));
+        }
+    }
+    Err("未找到指定的 snapshotId/imageId 坐标映射（可能已过期或已被新视图替换）；请省略 snapshotId 使用全视口坐标，或重新调用 browser_view".into())
+}
+
+struct MergedShotMappings {
+    /// Stored on `TabSnapshot.mapping` (ALWAYS full-viewport parent mapping).
+    parent_mapping: Option<ShotMapping>,
+    parent_snapshot_id: Option<String>,
+    parent_image_id: Option<String>,
+    /// Bounded per-tab zoom crop history (newest-first).
+    zoom_history: Vec<ZoomShotEntry>,
+    /// Optional zoom metadata emitted on zoomed responses.
+    zoom_notice: Option<String>,
+    parent_rect: Option<[i32; 4]>,
+    zoom_parent_snapshot_id: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_snapshot_mappings(
+    prev_snap: Option<&TabSnapshot>,
+    snap_id: &str,
+    image_id: &str,
+    shot_mapping: Option<ShotMapping>,
+    is_zoomed: bool,
+    raw_url: &str,
+    raw_viewport: [f64; 3],
+    raw_scroll: [f64; 4],
+    full_viewport_css: (f64, f64, f64, f64),
+    now: Instant,
+) -> MergedShotMappings {
+    let same_dims_prev = prev_snap.filter(|ps| viewport_dims_match(ps.viewport, raw_viewport));
+    let same_page_prev = same_dims_prev.filter(|ps| {
+        ps.url == raw_url
+            && (ps.scroll[0] - raw_scroll[0]).abs() <= 2.0
+            && (ps.scroll[1] - raw_scroll[1]).abs() <= 2.0
+    });
+    let preserved_parent = prev_snap.and_then(|ps| {
+        let m = ps.mapping.as_ref()?;
+        mapping_matches_viewport(m, ps.viewport, raw_viewport, full_viewport_css).then(|| {
+            (
+                m.clone(),
+                ps.mapping_snapshot_id.clone().or_else(|| (!ps.is_zoomed).then(|| ps.id.clone())),
+                ps.mapping_image_id.clone(),
+            )
+        })
+    });
+
+    if is_zoomed {
+        let (parent_mapping, parent_snapshot_id, parent_image_id) = match preserved_parent {
+            Some((m, pid, pimg)) => (Some(m), pid, pimg),
+            None => (None, None, None),
+        };
+        let mut zoom_history: Vec<ZoomShotEntry> = same_dims_prev
+            .map(|ps| {
+                ps.zoom_history
+                    .iter()
+                    .filter(|z| z.captured.elapsed() <= SNAPSHOT_TTL && z.snapshot_id != snap_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut zoom_notice = None;
+        let mut parent_rect = None;
+        let mut zoom_parent_snapshot_id = None;
+        if let Some(zm) = shot_mapping {
+            if let Some(ref pm) = parent_mapping {
+                let (px0, py0) = pm.css_to_image(zm.css_x, zm.css_y);
+                let (px1, py1) = pm.css_to_image(zm.css_x + zm.css_width, zm.css_y + zm.css_height);
+                let pr = [px0, py0, (px1 - px0).max(1), (py1 - py0).max(1)];
+                parent_rect = Some(pr);
+                zoom_parent_snapshot_id = parent_snapshot_id.clone();
+                let pid_str = parent_snapshot_id.as_deref().unwrap_or("parent");
+                zoom_notice = Some(format!(
+                    "ZOOM CROP {}x{} (parentRect=[{},{},{},{}] in {}x{} parent snapshotId=\"{}\") — omit snapshotId to stay in {}x{} full-viewport coords, or pass snapshotId=\"{}\" for 0..{}, 0..{} zoom-crop coords",
+                    zm.pixel_width, zm.pixel_height,
+                    pr[0], pr[1], pr[2], pr[3],
+                    pm.pixel_width, pm.pixel_height, pid_str,
+                    pm.pixel_width, pm.pixel_height,
+                    snap_id, zm.pixel_width, zm.pixel_height,
+                ));
+            } else {
+                zoom_notice = Some(format!(
+                    "ZOOM CROP {}x{} — pass snapshotId=\"{}\" for 0..{}, 0..{} zoom-crop coords",
+                    zm.pixel_width, zm.pixel_height, snap_id, zm.pixel_width, zm.pixel_height,
+                ));
+            }
+            zoom_history.insert(
+                0,
+                ZoomShotEntry {
+                    snapshot_id: snap_id.to_string(),
+                    image_id: image_id.to_string(),
+                    mapping: zm,
+                    captured: now,
+                },
+            );
+            if zoom_history.len() > ZOOM_HISTORY_PER_TAB_MAX {
+                zoom_history.truncate(ZOOM_HISTORY_PER_TAB_MAX);
+            }
+        }
+        return MergedShotMappings {
+            parent_mapping,
+            parent_snapshot_id,
+            parent_image_id,
+            zoom_history,
+            zoom_notice,
+            parent_rect,
+            zoom_parent_snapshot_id,
+        };
+    }
+
+    let zoom_history: Vec<ZoomShotEntry> = same_page_prev
+        .map(|ps| {
+            ps.zoom_history
+                .iter()
+                .filter(|z| z.captured.elapsed() <= SNAPSHOT_TTL)
+                .take(ZOOM_HISTORY_PER_TAB_MAX)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(m) = shot_mapping {
+        MergedShotMappings {
+            parent_mapping: Some(m),
+            parent_snapshot_id: Some(snap_id.to_string()),
+            parent_image_id: Some(image_id.to_string()),
+            zoom_history,
+            zoom_notice: None,
+            parent_rect: None,
+            zoom_parent_snapshot_id: None,
+        }
+    } else if let Some((m, pid, pimg)) = preserved_parent {
+        // `screenshot: false` / `screenshot: "auto"` skipped capture: keep the valid full-viewport
+        // coordinate map intact whenever viewport width/height did not change!
+        MergedShotMappings {
+            parent_mapping: Some(m),
+            parent_snapshot_id: pid,
+            parent_image_id: pimg,
+            zoom_history,
+            zoom_notice: None,
+            parent_rect: None,
+            zoom_parent_snapshot_id: None,
+        }
+    } else {
+        MergedShotMappings {
+            parent_mapping: None,
+            parent_snapshot_id: None,
+            parent_image_id: None,
+            zoom_history: Vec::new(),
+            zoom_notice: None,
+            parent_rect: None,
+            zoom_parent_snapshot_id: None,
+        }
+    }
+}
+
+/// Selects the best live tab to auto-bind when a tool omits `tab` and the session has no bound tab yet:
+/// prefers a live active controllable tab, then a sole controllable tab, then a sole tab overall.
+fn pick_auto_bind_tab(tabs: &[TabInfo]) -> Option<&TabInfo> {
+    let controllable: Vec<&TabInfo> = tabs.iter().filter(|t| t.controllable).collect();
+    if let Some(active) = controllable.iter().copied().find(|t| t.active) {
+        return Some(active);
+    }
+    if controllable.len() == 1 {
+        return Some(controllable[0]);
+    }
+    if controllable.is_empty() && tabs.len() == 1 {
+        return Some(&tabs[0]);
+    }
+    None
+}
+
+fn is_stale_tab_error(err: &str) -> bool {
+    err.contains("不存在或已关闭")
+}
+
+fn tab_prefix_and_client(tag: &str) -> Option<(&str, &str)> {
+    let rest = tag.strip_prefix('C').or_else(|| tag.strip_prefix('c'))?;
+    let (num, client) = rest.split_once('-')?;
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && !client.is_empty() {
+        Some((&tag[..1 + num.len()], client))
+    } else {
+        None
+    }
+}
+
+fn normalize_open_url(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(u) if u.eq_ignore_ascii_case("about:blank") => Ok(Some("about:blank".to_string())),
+        Some(u) => Ok(Some(normalized_url(u)?.to_string())),
+    }
+}
+
+#[derive(Debug)]
+struct FilteredTabList {
+    tabs: Vec<TabInfo>,
+    rebound_from: Option<String>,
+    include_all_tabs: bool,
+}
+
+fn filter_tabs_with_query(
+    all_tabs: &[TabInfo],
+    query: &str,
+    prev_url_for_stale: Option<&str>,
+) -> FilteredTabList {
+    let q = query.trim();
+    if q.is_empty() {
+        return FilteredTabList {
+            tabs: all_tabs.to_vec(),
+            rebound_from: None,
+            include_all_tabs: false,
+        };
+    }
+    let ql = q.to_lowercase();
+    let matched: Vec<TabInfo> = all_tabs
+        .iter()
+        .filter(|t| {
+            t.tag.to_lowercase().contains(&ql)
+                || t.title.to_lowercase().contains(&ql)
+                || t.url.to_lowercase().contains(&ql)
+        })
+        .cloned()
+        .collect();
+    if !matched.is_empty() {
+        return FilteredTabList {
+            tabs: matched,
+            rebound_from: None,
+            include_all_tabs: false,
+        };
+    }
+    if tab_prefix_and_client(q).is_some() {
+        if let StaleTabRecovery::Resolved(new_tag) =
+            recover_stale_tab(q, prev_url_for_stale, all_tabs, true)
+        {
+            if let Some(rebound) = all_tabs.iter().find(|t| t.tag == new_tag).cloned() {
+                return FilteredTabList {
+                    tabs: vec![rebound],
+                    rebound_from: Some(q.to_string()),
+                    include_all_tabs: false,
+                };
+            }
+        }
+        return FilteredTabList {
+            tabs: Vec::new(),
+            rebound_from: None,
+            include_all_tabs: true,
+        };
+    }
+    FilteredTabList {
+        tabs: Vec::new(),
+        rebound_from: None,
+        include_all_tabs: false,
+    }
+}
+
+fn same_url_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (tauri::Url::parse(a), tauri::Url::parse(b)) else {
+        return false;
+    };
+    ua.origin() == ub.origin()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StaleTabRecovery {
+    Resolved(String),
+    NotFound(String),
+}
+
+fn format_stale_tab_error(stale_tag: &str, live_tabs: &[TabInfo]) -> String {
+    if live_tabs.is_empty() {
+        return format!(
+            "标签 {stale_tag} 不存在或已关闭（当前无打开标签页；可调用 browser_tabs(action=\"open\", url=...) 新建）"
+        );
+    }
+    let summary = serde_json::to_string(&compact_tabs(live_tabs)).unwrap_or_else(|_| "[]".into());
+    format!("标签 {stale_tag} 不存在或已关闭；当前打开标签：{summary}")
+}
+
+/// Attempts unambiguous stale-tab recovery (e.g. after a Chrome extension reload rotated the tag
+/// client suffix `C1-2fd12e51` -> `C1-23d293a0` while keeping the same URL or numeric `C1-` prefix).
+/// Falls back to a rich error embedding the live tab list so callers never need an extra `list` turn.
+fn recover_stale_tab(
+    stale_tag: &str,
+    prev_url: Option<&str>,
+    live_tabs: &[TabInfo],
+    allow_auto_resolve: bool,
+) -> StaleTabRecovery {
+    if allow_auto_resolve {
+        if let Some(exact) = live_tabs.iter().find(|t| t.tag.eq_ignore_ascii_case(stale_tag)) {
+            return StaleTabRecovery::Resolved(exact.tag.clone());
+        }
+        let prev_http = prev_url
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        let stale_parts = tab_prefix_and_client(stale_tag);
+        let client_rotated = stale_parts.is_some_and(|(_, old_client)| {
+            !live_tabs.is_empty()
+                && !live_tabs
+                    .iter()
+                    .any(|t| tab_prefix_and_client(&t.tag).is_some_and(|(_, c)| c.eq_ignore_ascii_case(old_client)))
+        });
+
+        // 1. Exact URL match against a live controllable tab.
+        if let Some(url) = prev_http {
+            let url_hits: Vec<&TabInfo> = live_tabs
+                .iter()
+                .filter(|t| t.controllable && t.url == url)
+                .collect();
+            if url_hits.len() == 1 {
+                return StaleTabRecovery::Resolved(url_hits[0].tag.clone());
+            }
+            if url_hits.len() > 1 {
+                if let Some((prefix, _)) = stale_parts.filter(|_| client_rotated) {
+                    let prefix_hits: Vec<&TabInfo> = url_hits
+                        .iter()
+                        .copied()
+                        .filter(|t| tab_prefix_and_client(&t.tag).is_some_and(|(p, _)| p.eq_ignore_ascii_case(prefix)))
+                        .collect();
+                    if prefix_hits.len() == 1 {
+                        return StaleTabRecovery::Resolved(prefix_hits[0].tag.clone());
+                    }
+                }
+            }
+        }
+
+        // 2. Post-extension-reload same numeric `C<n>-` prefix when clientId rotated cleanly.
+        if client_rotated {
+            if let Some((prefix, _)) = stale_parts {
+                let prefix_hits: Vec<&TabInfo> = live_tabs
+                    .iter()
+                    .filter(|t| {
+                        t.controllable
+                            && tab_prefix_and_client(&t.tag).is_some_and(|(p, _)| p.eq_ignore_ascii_case(prefix))
+                    })
+                    .collect();
+                if prefix_hits.len() == 1 {
+                    let candidate = prefix_hits[0];
+                    let origin_compatible = match prev_http {
+                        None => true,
+                        Some(old_u) => same_url_origin(&candidate.url, old_u),
+                    };
+                    if origin_compatible {
+                        return StaleTabRecovery::Resolved(candidate.tag.clone());
+                    }
+                }
+            }
+        }
+    }
+    StaleTabRecovery::NotFound(format_stale_tab_error(stale_tag, live_tabs))
+}
+
+async fn fetch_live_tabs(
+    app: &AppHandle,
+    headless: bool,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<TabInfo>, String> {
+    if headless {
+        return Ok(cdp_direct::current_client(app)
+            .map(|c| c.list_tabs())
+            .unwrap_or_default());
+    }
+    let res = ext_ws::request_cancellable(app, "tabs", json!({}), cancelled).await?;
+    serde_json::from_value(res["tabs"].clone()).map_err(|e| format!("无法解析 Chrome 标签列表：{e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_or_auto_bind_tab(
+    app: &AppHandle,
+    state: &EngineState,
+    skey: &str,
+    owner: &str,
+    headless: bool,
+    explicit: Option<&str>,
+    current_headless_epoch: Option<u64>,
+    allow_auto_bind: bool,
+    cancelled: Option<&AtomicBool>,
+) -> Result<String, String> {
+    match resolve_tab(state, skey, explicit, current_headless_epoch) {
+        Ok(tag) => Ok(tag),
+        Err(err) => {
+            let omitted = explicit.map(str::trim).is_none_or(str::is_empty);
+            if !allow_auto_bind || !omitted || !err.starts_with("尚未绑定标签页") {
+                return Err(err);
+            }
+            let live_tabs = fetch_live_tabs(app, headless, cancelled).await?;
+            if let Some(picked) = pick_auto_bind_tab(&live_tabs) {
+                let ep = if headless {
+                    current_headless_epoch.unwrap_or(0)
+                } else {
+                    0
+                };
+                bind_tab(state, skey, &picked.tag, ep);
+                if headless {
+                    cdp_direct::claim_tab(app, owner, &picked.tag);
+                }
+                return Ok(picked.tag.clone());
+            }
+            if !live_tabs.is_empty() {
+                let summary = serde_json::to_string(&compact_tabs(&live_tabs))
+                    .unwrap_or_else(|_| "[]".into());
+                return Err(format!(
+                    "尚未绑定可操作的网页标签页；当前打开标签：{summary}；请调用 browser_tabs(action=\"open\", url=...) 打开网页"
+                ));
+            }
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_recover_stale_tab(
+    app: &AppHandle,
+    state: &EngineState,
+    skey: &str,
+    owner: &str,
+    headless: bool,
+    stale_tag: &str,
+    err: String,
+    allow_auto_resolve: bool,
+    cancelled: Option<&AtomicBool>,
+) -> Result<String, String> {
+    if !is_stale_tab_error(&err) {
+        return Err(err);
+    }
+    let prev_url = state
+        .get_snapshot(&format!("{skey}:{stale_tag}"))
+        .map(|s| s.url);
+    let Ok(live_tabs) = fetch_live_tabs(app, headless, cancelled).await else {
+        return Err(err);
+    };
+    match recover_stale_tab(stale_tag, prev_url.as_deref(), &live_tabs, allow_auto_resolve) {
+        StaleTabRecovery::Resolved(new_tag) => {
+            let ep = if headless {
+                cdp_direct::headless_epoch(app)
+            } else {
+                0
+            };
+            bind_tab(state, skey, &new_tag, ep);
+            if headless {
+                cdp_direct::claim_tab(app, owner, &new_tag);
+            }
+            state.migrate_snapshot(
+                &format!("{skey}:{stale_tag}"),
+                &format!("{skey}:{new_tag}"),
+            );
+            Ok(new_tag)
+        }
+        StaleTabRecovery::NotFound(rich_err) => {
+            state
+                .active_tabs
+                .lock()
+                .unwrap()
+                .retain(|k, b| !(k == skey && b.tag == stale_tag));
+            Err(rich_err)
+        }
+    }
+}
+
 fn parse_screenshot_arg(val: Option<&Value>, default_bool: bool) -> (bool, bool) {
     match val {
         Some(Value::Bool(b)) => (*b, false),
@@ -478,36 +1392,155 @@ fn strip_coords_tail(line: &str) -> &str {
     line.rsplit_once(" @(").map(|(head, _)| head).unwrap_or(line)
 }
 
+struct ParsedElementLine {
+    role: String,
+    name: String,
+    norm_name: String,
+    disabled: bool,
+    coords: Option<(f64, f64)>,
+}
+
+fn parse_element_line(line: &str) -> Option<ParsedElementLine> {
+    let (head, coords_part) = match line.rsplit_once(" @(") {
+        Some((h, tail)) => (h, Some(tail.trim_end_matches(')'))),
+        None => (line, None),
+    };
+    let coords = coords_part.and_then(|c| {
+        let (xs, ys) = c.split_once(',')?;
+        Some((xs.trim().parse::<f64>().ok()?, ys.trim().parse::<f64>().ok()?))
+    });
+    let after_id = head.strip_prefix('[')?.split_once("] ")?.1;
+    let (role, after_role) = after_id.split_once(' ')?;
+    let mut de = serde_json::Deserializer::from_str(after_role).into_iter::<String>();
+    let name = de.next()?.ok()?;
+    let flags = &after_role[de.byte_offset()..];
+    let disabled = flags.split_whitespace().any(|tok| tok == "disabled");
+    Some(ParsedElementLine {
+        role: normalize_button_role(role),
+        norm_name: normalize_control_name(&name),
+        name,
+        disabled,
+        coords,
+    })
+}
+
+#[cfg(test)]
 fn compute_elements_diff(prev: &[(u32, String)], curr: &[(u32, String)]) -> Option<String> {
+    compute_elements_diff_with_scroll(prev, curr, 0.0, 0.0)
+}
+
+fn compute_elements_diff_with_scroll(
+    prev: &[(u32, String)],
+    curr: &[(u32, String)],
+    prev_scroll_y: f64,
+    curr_scroll_y: f64,
+) -> Option<String> {
     let prev_map: HashMap<u32, &str> = prev.iter().map(|(id, l)| (*id, l.as_str())).collect();
     let curr_ids: HashSet<u32> = curr.iter().map(|(id, _)| *id).collect();
+    let mut pinned: Vec<String> = Vec::new();
+    let mut matched_old: HashSet<u32> = HashSet::new();
+    let mut matched_new: HashSet<u32> = HashSet::new();
+
+    // Detect cross-ID remounted `disabled: true -> false` transitions matching `(role, name, ~coords)`
+    // and pin them at the very top before the 40-line cap so SPA remounts are never buried or split.
+    let removed_disabled: Vec<(u32, ParsedElementLine)> = prev
+        .iter()
+        .filter(|(id, _)| !curr_ids.contains(id))
+        .filter_map(|(id, line)| {
+            let p = parse_element_line(line)?;
+            p.disabled.then_some((*id, p))
+        })
+        .collect();
+    for (new_id, line) in curr {
+        if prev_map.contains_key(new_id) {
+            continue;
+        }
+        let Some(new_p) = parse_element_line(line) else {
+            continue;
+        };
+        if new_p.disabled || new_p.norm_name.is_empty() {
+            continue;
+        }
+        let best = removed_disabled
+            .iter()
+            .filter(|(old_id, old_p)| {
+                !matched_old.contains(old_id)
+                    && old_p.role == new_p.role
+                    && old_p.norm_name == new_p.norm_name
+            })
+            .filter_map(|(old_id, old_p)| {
+                let (ox, oy) = old_p.coords?;
+                let (nx, ny) = new_p.coords?;
+                let dx = (ox - nx).abs();
+                let dy = ((oy + prev_scroll_y) - (ny + curr_scroll_y)).abs();
+                (dx <= 32.0 && dy <= 32.0).then_some((*old_id, dx * dx + dy * dy))
+            })
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some((old_id, _)) = best {
+            matched_old.insert(old_id);
+            matched_new.insert(*new_id);
+            let tail = new_p
+                .coords
+                .map(|(x, y)| format!(" @({},{})", x.round() as i32, y.round() as i32))
+                .unwrap_or_default();
+            pinned.push(format!(
+                "~ [{new_id}] {} {} (was [{old_id}] disabled){tail}",
+                new_p.role,
+                json!(new_p.name)
+            ));
+        }
+    }
+
     let mut diffs: Vec<String> = Vec::new();
     for (id, line) in curr {
+        if matched_new.contains(id) {
+            continue;
+        }
         match prev_map.get(id) {
             None => diffs.push(format!("+ {line}")),
             Some(old_line) => {
                 if strip_coords_tail(old_line) != strip_coords_tail(line) {
-                    diffs.push(format!("~ {line}"));
+                    let was_disabled_flip = match (parse_element_line(old_line), parse_element_line(line)) {
+                        (Some(op), Some(np)) if op.disabled && !np.disabled => {
+                            let tail = np
+                                .coords
+                                .map(|(x, y)| format!(" @({},{})", x.round() as i32, y.round() as i32))
+                                .unwrap_or_default();
+                            pinned.push(format!(
+                                "~ [{id}] {} {} (was disabled){tail}",
+                                np.role,
+                                json!(np.name)
+                            ));
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !was_disabled_flip {
+                        diffs.push(format!("~ {line}"));
+                    }
                 }
             }
         }
     }
     for (id, old_line) in prev {
-        if !curr_ids.contains(id) {
+        if !curr_ids.contains(id) && !matched_old.contains(id) {
             let short = strip_coords_tail(old_line);
             let clipped: String = short.chars().take(80).collect();
             diffs.push(format!("- {clipped}"));
         }
     }
-    if diffs.is_empty() {
+    let mut combined = Vec::with_capacity(pinned.len() + diffs.len());
+    combined.extend(pinned);
+    combined.extend(diffs);
+    if combined.is_empty() {
         return None;
     }
-    let total = diffs.len();
+    let total = combined.len();
     if total > 40 {
-        diffs.truncate(40);
-        diffs.push(format!("... (+{} more changes)", total - 40));
+        combined.truncate(40);
+        combined.push(format!("... (+{} more changes)", total - 40));
     }
-    Some(diffs.join("\n"))
+    Some(combined.join("\n"))
 }
 
 fn spill_json_file(app: &AppHandle, owner: &str, prefix: &str, json_text: &str) -> Result<String, String> {
@@ -553,21 +1586,15 @@ pub(crate) async fn execute_tool_cancellable(
         return Ok(status);
     }
 
-    let mutating = matches!(name, "browser_act" | "browser_eval")
+    let mutating = name == "browser_act"
+        || (name == "browser_eval" && checked["view"] == true)
         || (name == "browser_tabs" && checked["action"].as_str() != Some("list"));
+    let is_background = checked["background"].as_bool().unwrap_or(false);
 
-    // Wave A2: Real Chrome 8ms physical human yield + Esc emergency stop (never affects headless Chrome).
-    if let Some(yielded) = check_headed_user_yield(
-        headless,
-        mutating,
-        name,
-        crate::jianlai::escape_requested(REAL_CHROME_ESCAPE_WINDOW_MS),
-        crate::jianlai::user_intervened_recently(REAL_CHROME_YIELD_WINDOW_MS),
-    ) {
-        return Ok(yielded);
-    }
-
-    let _lease = if !headless && mutating {
+    // Chrome automation runs via isolated CDP inside the tab without taking over the user's
+    // physical mouse/keyboard, so OS user input elsewhere MUST NEVER interrupt browser_* tools.
+    // Explicit turn cancellation (`cancelled`) still aborts immediately.
+    let lease = if !headless && mutating && !is_background {
         Some(
             crate::jianlai::acquire_physical_desktop_lock(
                 "chrome",
@@ -584,11 +1611,21 @@ pub(crate) async fn execute_tool_cancellable(
     let cancel_ref = cancelled.as_deref();
 
     let mut result = match name {
-        "browser_tabs" => exec_tabs(app, &state, &skey, owner, headless, &checked, cancel_ref).await?,
-        "browser_view" => exec_view(app, &state, &skey, owner, headless, &checked, cancel_ref).await?,
-        "browser_act" => exec_act(app, &state, &skey, root, owner, headless, &checked, cancel_ref).await?,
-        "browser_eval" => exec_eval(app, &state, &skey, owner, headless, &checked, cancel_ref).await?,
-        "browser_debug" => exec_debug(app, &state, &skey, owner, headless, &checked, cancel_ref).await?,
+        "browser_tabs" => exec_tabs(app, &state, &skey, owner, headless, &checked, cancel_ref, lease).await?,
+        "browser_view" => {
+            drop(lease);
+            exec_view(app, &state, &skey, owner, headless, &checked, cancel_ref).await?
+        }
+        "browser_act" => exec_act(app, &state, &skey, root, owner, headless, &checked, cancel_ref, lease).await?,
+        "browser_eval" => {
+            let out = exec_eval(app, &state, &skey, owner, headless, &checked, cancel_ref).await;
+            drop(lease);
+            out?
+        }
+        "browser_debug" => {
+            drop(lease);
+            exec_debug(app, &state, &skey, owner, headless, &checked, cancel_ref).await?
+        }
         _ => return Err(format!("未知浏览器工具：{name}")),
     };
 
@@ -604,7 +1641,8 @@ pub(crate) async fn execute_tool_cancellable(
     Ok(result)
 }
 
-async fn exec_tabs(
+#[allow(clippy::too_many_arguments)]
+async fn exec_tabs<L>(
     app: &AppHandle,
     state: &EngineState,
     skey: &str,
@@ -612,10 +1650,15 @@ async fn exec_tabs(
     headless: bool,
     args: &Value,
     cancelled: Option<&AtomicBool>,
+    lease: Option<L>,
 ) -> Result<Value, String> {
     let action = args["action"].as_str().unwrap_or("list");
     let with_view = args["view"].as_bool().unwrap_or(true);
-    let view_opts = ViewOptions::default();
+    let is_background = args["background"].as_bool().unwrap_or(false);
+    let view_opts = ViewOptions {
+        background: is_background,
+        ..ViewOptions::default()
+    };
     let mode = if headless { "headless" } else { "real" };
     let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
     let lock_key = match action {
@@ -634,15 +1677,21 @@ async fn exec_tabs(
                 state.active_tabs.lock().unwrap().retain(|_, b| {
                     !(b.tag.starts_with('H') && b.headless_epoch != 0 && b.headless_epoch != epoch)
                 });
-                let mut tabs = client.list_tabs();
+                let all_tabs = client.list_tabs();
                 if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let ql = q.to_lowercase();
-                    tabs.retain(|t| t.title.to_lowercase().contains(&ql) || t.url.to_lowercase().contains(&ql));
-                    if tabs.len() == 1 && tabs[0].controllable {
-                        let tag = tabs[0].tag.clone();
+                    let prev_url = state.get_snapshot(&format!("{skey}:{q}")).map(|s| s.url);
+                    let filtered = filter_tabs_with_query(&all_tabs, q, prev_url.as_deref());
+                    if filtered.tabs.len() == 1 && filtered.tabs[0].controllable {
+                        let tag = filtered.tabs[0].tag.clone();
                         bind_tab(state, skey, &tag, epoch);
                         cdp_direct::claim_tab(app, owner, &tag);
-                        let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
+                        if let Some(ref old_q) = filtered.rebound_from {
+                            state.migrate_snapshot(&format!("{skey}:{old_q}"), &format!("{skey}:{tag}"));
+                        }
+                        let mut out = json!({ "tab": tag, "tabs": compact_tabs(&filtered.tabs) });
+                        if let Some(ref old_q) = filtered.rebound_from {
+                            out["reboundFrom"] = json!(old_q);
+                        }
                         let raw_opt = if with_view { client.view_cancellable(&tag, &view_opts, cancelled).await.ok() } else { None };
                         drop(guard);
                         if let Some(raw) = raw_opt {
@@ -651,17 +1700,26 @@ async fn exec_tabs(
                         }
                         return Ok(out);
                     }
+                    let mut out = json!({ "tabs": compact_tabs(&filtered.tabs), "mode": "headless" });
+                    if let Some(old_q) = filtered.rebound_from {
+                        out["reboundFrom"] = json!(old_q);
+                    }
+                    if filtered.include_all_tabs {
+                        out["allTabs"] = json!(compact_tabs(&all_tabs));
+                    }
+                    return Ok(out);
                 }
-                Ok(json!({ "tabs": compact_tabs(&tabs), "mode": "headless" }))
+                Ok(json!({ "tabs": compact_tabs(&all_tabs), "mode": "headless" }))
             }
             "open" => {
-                let url = args["url"].as_str().unwrap_or("about:blank");
+                let norm_url = normalize_open_url(args["url"].as_str())?;
+                let url = norm_url.as_deref().unwrap_or("about:blank");
                 let tab = client.open_tab(url).await?;
                 let tag = tab.tag.clone();
                 bind_tab(state, skey, &tag, epoch);
                 cdp_direct::claim_tab(app, owner, &tag);
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&client.list_tabs()) });
-                let view_res = if with_view && url != "about:blank" {
+                let view_res = if with_view && !url.eq_ignore_ascii_case("about:blank") {
                     Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
                 } else {
                     None
@@ -679,23 +1737,56 @@ async fn exec_tabs(
                 Ok(out)
             }
             "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
-                let tag = resolve_tab(state, skey, args["tab"].as_str(), Some(epoch))?;
-                match action {
-                    "goto" => {
-                        let url = args["url"].as_str().ok_or("goto 需要 url")?;
-                        client.goto(&tag, url).await?;
+                let mut tag = resolve_or_auto_bind_tab(
+                    app,
+                    state,
+                    skey,
+                    owner,
+                    true,
+                    args["tab"].as_str(),
+                    Some(epoch),
+                    action != "close",
+                    cancelled,
+                )
+                .await?;
+                let mut retried = false;
+                loop {
+                    let op_res = match action {
+                        "goto" => {
+                            let url = args["url"].as_str().ok_or("goto 需要 url")?;
+                            client.goto(&tag, url).await
+                        }
+                        "switch" => client.select_tab(&tag).await,
+                        "close" => client.close_tab(&tag).await,
+                        "back" => client.navigate_history(&tag, -1).await,
+                        "forward" => client.navigate_history(&tag, 1).await,
+                        "reload" => client.reload(&tag).await,
+                        _ => unreachable!(),
+                    };
+                    match op_res {
+                        Ok(()) => break,
+                        Err(err) if !retried && is_stale_tab_error(&err) => {
+                            retried = true;
+                            tag = try_recover_stale_tab(
+                                app,
+                                state,
+                                skey,
+                                owner,
+                                true,
+                                &tag,
+                                err,
+                                action != "close",
+                                cancelled,
+                            )
+                            .await?;
+                        }
+                        Err(err) => return Err(err),
                     }
-                    "switch" => client.select_tab(&tag).await?,
-                    "close" => {
-                        client.close_tab(&tag).await?;
-                        state.active_tabs.lock().unwrap().retain(|k, b| !(k == skey && b.tag == tag));
-                        state.snapshots.lock().unwrap().remove(&format!("{skey}:{tag}"));
-                        return Ok(json!({ "closed": tag, "tabs": compact_tabs(&client.list_tabs()) }));
-                    }
-                    "back" => client.navigate_history(&tag, -1).await?,
-                    "forward" => client.navigate_history(&tag, 1).await?,
-                    "reload" => client.reload(&tag).await?,
-                    _ => unreachable!(),
+                }
+                if action == "close" {
+                    state.active_tabs.lock().unwrap().retain(|k, b| !(k == skey && b.tag == tag));
+                    state.snapshots.lock().unwrap().remove(&format!("{skey}:{tag}"));
+                    return Ok(json!({ "closed": tag, "tabs": compact_tabs(&client.list_tabs()) }));
                 }
                 bind_tab(state, skey, &tag, epoch);
                 cdp_direct::claim_tab(app, owner, &tag);
@@ -725,15 +1816,21 @@ async fn exec_tabs(
             "list" => {
                 let filter = args["incognito"].as_bool().map_or_else(|| json!({}), |v| json!({ "incognito": v }));
                 let res = ext_ws::request_cancellable(app, "tabs", filter, cancelled).await?;
-                let mut tabs: Vec<TabInfo> = serde_json::from_value(res["tabs"].clone())
+                let all_tabs: Vec<TabInfo> = serde_json::from_value(res["tabs"].clone())
                     .map_err(|e| format!("无法解析 Chrome 标签列表：{e}"))?;
                 if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let ql = q.to_lowercase();
-                    tabs.retain(|t| t.title.to_lowercase().contains(&ql) || t.url.to_lowercase().contains(&ql));
-                    if tabs.len() == 1 && tabs[0].controllable {
-                        let tag = tabs[0].tag.clone();
+                    let prev_url = state.get_snapshot(&format!("{skey}:{q}")).map(|s| s.url);
+                    let filtered = filter_tabs_with_query(&all_tabs, q, prev_url.as_deref());
+                    if filtered.tabs.len() == 1 && filtered.tabs[0].controllable {
+                        let tag = filtered.tabs[0].tag.clone();
                         bind_tab(state, skey, &tag, 0);
-                        let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
+                        if let Some(ref old_q) = filtered.rebound_from {
+                            state.migrate_snapshot(&format!("{skey}:{old_q}"), &format!("{skey}:{tag}"));
+                        }
+                        let mut out = json!({ "tab": tag, "tabs": compact_tabs(&filtered.tabs) });
+                        if let Some(ref old_q) = filtered.rebound_from {
+                            out["reboundFrom"] = json!(old_q);
+                        }
                         let raw_opt = if with_view {
                             ext_ws::request_with_binary_cancellable(app, "view", json!({ "tabTag": tag, "viewOpts": view_opts }), cancelled)
                                 .await
@@ -749,23 +1846,33 @@ async fn exec_tabs(
                         }
                         return Ok(out);
                     }
+                    let mut out = json!({ "tabs": compact_tabs(&filtered.tabs), "incognitoAllowed": res["incognitoAllowed"] });
+                    if let Some(old_q) = filtered.rebound_from {
+                        out["reboundFrom"] = json!(old_q);
+                    }
+                    if filtered.include_all_tabs {
+                        out["allTabs"] = json!(compact_tabs(&all_tabs));
+                    }
+                    return Ok(out);
                 }
-                Ok(json!({ "tabs": compact_tabs(&tabs), "incognitoAllowed": res["incognitoAllowed"] }))
+                Ok(json!({ "tabs": compact_tabs(&all_tabs), "incognitoAllowed": res["incognitoAllowed"] }))
             }
             "open" => {
-                let url = match args["url"].as_str() {
-                    Some(u) => Some(normalized_url(u)?.to_string()),
-                    None => None,
-                };
-                let mut payload = json!({ "url": url, "incognito": args.get("incognito") });
-                if with_view && url.is_some() {
+                let url = normalize_open_url(args["url"].as_str())?;
+                let is_blank = url.as_deref().is_none_or(|u| u.eq_ignore_ascii_case("about:blank"));
+                let mut payload = json!({ "url": url, "incognito": args.get("incognito"), "background": is_background });
+                if with_view && !is_blank {
                     payload["viewOpts"] = serde_json::to_value(&view_opts).unwrap();
                 }
                 let (val, bin) = ext_ws::request_with_binary_cancellable(app, "open", payload, cancelled).await?;
+                drop(lease);
                 let tag = val["tabTag"].as_str().ok_or("打开标签失败")?.to_string();
                 bind_tab(state, skey, &tag, 0);
                 let tabs: Vec<TabInfo> = serde_json::from_value(val["tabs"].clone()).unwrap_or_default();
                 let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
+                if let Some(timings) = val.get("timings").filter(|v| v.is_object()) {
+                    out["timings"] = timings.clone();
+                }
                 let raw_opt = extract_raw_view(val, bin, Some("view"));
                 drop(guard);
                 if let Some(raw) = raw_opt {
@@ -775,13 +1882,24 @@ async fn exec_tabs(
                 Ok(out)
             }
             "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
-                let tag = resolve_tab(state, skey, args["tab"].as_str(), None)?;
+                let mut tag = resolve_or_auto_bind_tab(
+                    app,
+                    state,
+                    skey,
+                    owner,
+                    false,
+                    args["tab"].as_str(),
+                    None,
+                    action != "close",
+                    cancelled,
+                )
+                .await?;
                 let op = match action {
                     "switch" => "select_tab",
                     "close" => "close_tab",
                     other => other,
                 };
-                let mut payload = json!({ "tabTag": tag });
+                let mut payload = json!({ "tabTag": tag, "background": is_background });
                 if action == "goto" {
                     let u = args["url"].as_str().ok_or("goto 需要 url")?;
                     payload["url"] = json!(normalized_url(u)?.to_string());
@@ -789,7 +1907,39 @@ async fn exec_tabs(
                 if action != "close" && with_view {
                     payload["viewOpts"] = serde_json::to_value(&view_opts).unwrap();
                 }
-                let (val, bin) = ext_ws::request_with_binary_cancellable(app, op, payload, cancelled).await?;
+                let (val, bin) = match ext_ws::request_with_binary_cancellable(app, op, payload.clone(), cancelled).await {
+                    Ok(pair) => pair,
+                    Err(err) if is_stale_tab_error(&err) => {
+                        match try_recover_stale_tab(
+                            app,
+                            state,
+                            skey,
+                            owner,
+                            false,
+                            &tag,
+                            err,
+                            action != "close",
+                            cancelled,
+                        )
+                        .await
+                        {
+                            Ok(new_tag) => {
+                                tag = new_tag;
+                                payload["tabTag"] = json!(tag);
+                                ext_ws::request_with_binary_cancellable(app, op, payload, cancelled).await?
+                            }
+                            Err(rich_err) => {
+                                drop(lease);
+                                return Err(rich_err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        drop(lease);
+                        return Err(err);
+                    }
+                };
+                drop(lease);
                 let tabs: Vec<TabInfo> = serde_json::from_value(val["tabs"].clone()).unwrap_or_default();
                 if action == "close" {
                     state.active_tabs.lock().unwrap().retain(|k, b| !(k == skey && b.tag == tag));
@@ -821,13 +1971,26 @@ async fn exec_view(
     cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
-    let tag = resolve_tab(state, skey, args["tab"].as_str(), cur_epoch)?;
+    let mut tag = resolve_or_auto_bind_tab(
+        app,
+        state,
+        skey,
+        owner,
+        headless,
+        args["tab"].as_str(),
+        cur_epoch,
+        true,
+        cancelled,
+    )
+    .await?;
     bind_tab(state, skey, &tag, cur_epoch.unwrap_or(0));
 
     let snap_key = format!("{skey}:{tag}");
     let prev_snap = state.get_snapshot(&snap_key);
     let (want_shot, is_auto) = parse_screenshot_arg(args.get("screenshot"), true);
     let diff_requested = args["diff"] == true;
+    let req_sid = args["snapshotId"].as_str();
+    let req_img = args["imageId"].as_str();
 
     let mut opts = ViewOptions {
         scope: args["scope"].as_str().map(str::to_string),
@@ -842,6 +2005,8 @@ async fn exec_view(
         prev_url: prev_snap.as_ref().map(|s| s.url.clone()),
         prev_overlay: prev_snap.as_ref().is_some_and(|s| s.overlay_open),
         has_prev_shot: prev_snap.as_ref().is_some_and(|s| s.mapping.is_some()),
+        background: args["background"].as_bool().unwrap_or(false),
+        focus_window: args["focusWindow"].as_bool().unwrap_or(false),
     };
 
     if let Some(zoom) = args.get("zoom").and_then(Value::as_object) {
@@ -856,8 +2021,9 @@ async fn exec_view(
             zoom.get("width").and_then(Value::as_f64),
             zoom.get("height").and_then(Value::as_f64),
         ) {
-            // Map image pixel zoom rect -> CSS coordinates using latest snapshot mapping (never silent identity fallback!).
-            let Some(m) = prev_snap.as_ref().and_then(|s| s.mapping.as_ref()) else {
+            // Map image pixel zoom rect -> CSS coordinates using the parent full-viewport mapping
+            // (or explicit zoomed `snapshotId`/`imageId` when supplied); never silent identity fallback!
+            let Some(m) = resolve_mapping_for_snapshot(prev_snap.as_ref(), req_sid, req_img)? else {
                 return Err("当前标签页缺少最新截图坐标映射（可能已过期或上次未截图），无法按像素区域 zoom；请先调用 browser_view(screenshot=true) 或改用 zoom.id".into());
             };
             let (cx0, cy0) = m.image_to_css(x, y)?;
@@ -867,18 +2033,35 @@ async fn exec_view(
     }
 
     let mode = if headless { "headless" } else { "real" };
-    let tab_mutex = state.lock_for(mode, &tag);
-    let raw = {
-        let _guard = tab_mutex.lock().await;
-        if headless {
-            let client = cdp_direct::ensure_headless(app).await?;
-            let epoch = cdp_direct::headless_epoch(app);
-            bind_tab(state, skey, &tag, epoch);
-            cdp_direct::claim_tab(app, owner, &tag);
-            client.view_cancellable(&tag, &opts, cancelled).await?
-        } else {
-            let (val, bin) = ext_ws::request_with_binary_cancellable(app, "view", json!({ "tabTag": tag, "viewOpts": opts }), cancelled).await?;
-            extract_raw_view(val, bin, None).ok_or("解析页面视图失败")?
+    let mut retried = false;
+    let raw = loop {
+        let tab_mutex = state.lock_for(mode, &tag);
+        let attempt = {
+            let _guard = tab_mutex.lock().await;
+            if headless {
+                let client = cdp_direct::ensure_headless(app).await?;
+                let epoch = cdp_direct::headless_epoch(app);
+                bind_tab(state, skey, &tag, epoch);
+                cdp_direct::claim_tab(app, owner, &tag);
+                client.view_cancellable(&tag, &opts, cancelled).await
+            } else {
+                ext_ws::request_with_binary_cancellable(
+                    app,
+                    "view",
+                    json!({ "tabTag": tag, "viewOpts": opts }),
+                    cancelled,
+                )
+                .await
+                .and_then(|(val, bin)| extract_raw_view(val, bin, None).ok_or_else(|| "解析页面视图失败".into()))
+            }
+        };
+        match attempt {
+            Ok(v) => break v,
+            Err(err) if !retried && is_stale_tab_error(&err) => {
+                retried = true;
+                tag = try_recover_stale_tab(app, state, skey, owner, headless, &tag, err, true, cancelled).await?;
+            }
+            Err(err) => return Err(err),
         }
     };
 
@@ -890,7 +2073,72 @@ async fn exec_view(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn exec_act(
+async fn dispatch_act_rpc(
+    app: &AppHandle,
+    state: &EngineState,
+    skey: &str,
+    root: &Path,
+    owner: &str,
+    headless: bool,
+    is_background: bool,
+    tag: &str,
+    chunk: &[Step],
+    v_opts: Option<&ViewOptions>,
+    expect_st: Option<&Value>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<RawActResult, String> {
+    if headless {
+        let client = cdp_direct::ensure_headless(app).await?;
+        bind_tab(state, skey, tag, cdp_direct::headless_epoch(app));
+        cdp_direct::claim_tab(app, owner, tag);
+        client.act_with_options(tag, chunk, root, v_opts, expect_st, cancelled).await
+    } else {
+        let mut payload = json!({ "tabTag": tag, "steps": chunk, "background": is_background });
+        if let Some(vo) = v_opts {
+            payload["viewOpts"] = json!(vo);
+        }
+        if let Some(exp) = expect_st {
+            payload["expectState"] = exp.clone();
+        }
+        let (val, bin) = ext_ws::request_with_binary_cancellable(app, "act", payload, cancelled).await?;
+        let mut parsed: RawActResult =
+            serde_json::from_value(val).map_err(|e| format!("解析动作结果失败：{e}"))?;
+        if let (Some(bytes), Some(ref mut v)) = (bin, parsed.view.as_mut()) {
+            v.screenshot_bytes = Some(bytes);
+        }
+        Ok(parsed)
+    }
+}
+
+async fn fetch_raw_view_locked(
+    app: &AppHandle,
+    headless: bool,
+    tag: &str,
+    v_opts: &ViewOptions,
+    cancelled: Option<&AtomicBool>,
+) -> Option<RawView> {
+    if headless {
+        cdp_direct::ensure_headless(app)
+            .await
+            .ok()?
+            .view_cancellable(tag, v_opts, cancelled)
+            .await
+            .ok()
+    } else {
+        ext_ws::request_with_binary_cancellable(
+            app,
+            "view",
+            json!({ "tabTag": tag, "viewOpts": v_opts }),
+            cancelled,
+        )
+        .await
+        .ok()
+        .and_then(|(val, bin)| extract_raw_view(val, bin, None))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exec_act<L>(
     app: &AppHandle,
     state: &EngineState,
     skey: &str,
@@ -899,14 +2147,39 @@ async fn exec_act(
     headless: bool,
     args: &Value,
     cancelled: Option<&AtomicBool>,
+    lease: Option<L>,
 ) -> Result<Value, String> {
+    let act_wall_started = Instant::now();
     let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
-    let tag = resolve_tab(state, skey, args["tab"].as_str(), cur_epoch)?;
+    let mut tag = resolve_or_auto_bind_tab(
+        app,
+        state,
+        skey,
+        owner,
+        headless,
+        args["tab"].as_str(),
+        cur_epoch,
+        true,
+        cancelled,
+    )
+    .await?;
     bind_tab(state, skey, &tag, cur_epoch.unwrap_or(0));
+    let is_background = args["background"].as_bool().unwrap_or(false);
 
     let snap_key = format!("{skey}:{tag}");
     let prev_snap = state.get_snapshot(&snap_key);
-    let mapping = prev_snap.as_ref().and_then(|s| s.mapping.clone());
+    let mapping_res = resolve_mapping_for_snapshot(
+        prev_snap.as_ref(),
+        args["snapshotId"].as_str(),
+        args["imageId"].as_str(),
+    );
+    let resolve_act_point = |px: f64, py: f64| -> Result<(f64, f64), String> {
+        let m = match &mapping_res {
+            Ok(opt) => opt.as_ref(),
+            Err(e) => return Err(e.clone()),
+        };
+        map_point(m, px, py)
+    };
 
     let raw_steps = args["steps"].as_array().ok_or("缺少 steps")?;
     let mut steps: Vec<Step> = Vec::with_capacity(raw_steps.len());
@@ -918,50 +2191,83 @@ async fn exec_act(
         let is_hover = matches!(step, Step::Hover { .. });
         // Validate & map image-pixel coordinates -> CSS viewport coordinates!
         match &mut step {
-            Step::Click { id, x, y, .. } | Step::Hover { id, x, y } => {
+            Step::Click { id, target, x, y, .. } | Step::Hover { id, target, x, y } => {
                 if is_hover {
                     needs_visual_step = true;
                 }
-                if id.is_none() {
+                if id.is_none() && target.is_none() {
                     uses_raw_coords = true;
-                    let (px, py) = (x.ok_or("缺少 id 或 x/y 坐标")?, y.ok_or("缺少 id 或 x/y 坐标")?);
-                    let (cx, cy) = map_point(mapping.as_ref(), px, py)?;
+                    let (px, py) = (x.ok_or("缺少 id、target 或 x/y 坐标")?, y.ok_or("缺少 id、target 或 x/y 坐标")?);
+                    let (cx, cy) = resolve_act_point(px, py)?;
                     *x = Some(cx);
                     *y = Some(cy);
                 }
             }
-            Step::Type { id, x, y, .. } => {
-                if id.is_none() && (x.is_some() || y.is_some()) {
+            Step::Type { id, target, x, y, .. } => {
+                if id.is_none() && target.is_none() && (x.is_some() || y.is_some()) {
                     uses_raw_coords = true;
                     let (px, py) = (x.ok_or("type 坐标缺少 x")?, y.ok_or("type 坐标缺少 y")?);
-                    let (cx, cy) = map_point(mapping.as_ref(), px, py)?;
+                    let (cx, cy) = resolve_act_point(px, py)?;
                     *x = Some(cx);
                     *y = Some(cy);
                 }
             }
-            Step::Drag { x1, y1, x2, y2, from_id, to_id, .. } => {
+            Step::Drag {
+                id,
+                from_id,
+                to_id,
+                target,
+                x,
+                y,
+                x1,
+                y1,
+                to_x,
+                to_y,
+                x2,
+                y2,
+                ..
+            } => {
                 needs_visual_step = true;
-                if from_id.is_none() {
+                if from_id.is_none() && id.is_some() {
+                    *from_id = *id;
+                }
+                if x1.is_none() && x.is_some() {
+                    *x1 = *x;
+                }
+                if y1.is_none() && y.is_some() {
+                    *y1 = *y;
+                }
+                if x2.is_none() && to_x.is_some() {
+                    *x2 = *to_x;
+                }
+                if y2.is_none() && to_y.is_some() {
+                    *y2 = *to_y;
+                }
+                if from_id.is_none() && target.is_none() {
                     if let (Some(px1), Some(py1)) = (*x1, *y1) {
                         uses_raw_coords = true;
-                        let (cx1, cy1) = map_point(mapping.as_ref(), px1, py1)?;
+                        let (cx1, cy1) = resolve_act_point(px1, py1)?;
                         *x1 = Some(cx1);
                         *y1 = Some(cy1);
+                        *x = Some(cx1);
+                        *y = Some(cy1);
                     }
                 }
                 if to_id.is_none() {
                     if let (Some(px2), Some(py2)) = (*x2, *y2) {
                         uses_raw_coords = true;
-                        let (cx2, cy2) = map_point(mapping.as_ref(), px2, py2)?;
+                        let (cx2, cy2) = resolve_act_point(px2, py2)?;
                         *x2 = Some(cx2);
                         *y2 = Some(cy2);
+                        *to_x = Some(cx2);
+                        *to_y = Some(cy2);
                     }
                 }
             }
-            Step::Scroll { id, x, y, .. } => {
-                if id.is_none() && (x.is_some() || y.is_some()) {
+            Step::Scroll { id, target, x, y, .. } => {
+                if id.is_none() && target.is_none() && (x.is_some() || y.is_some()) {
                     let (px, py) = (x.unwrap_or(640.0), y.unwrap_or(400.0));
-                    let (cx, cy) = map_point(mapping.as_ref(), px, py)?;
+                    let (cx, cy) = resolve_act_point(px, py)?;
                     *x = Some(cx);
                     *y = Some(cy);
                 }
@@ -1015,6 +2321,7 @@ async fn exec_act(
         }
         steps.push(step);
     }
+    fold_wait_before_wait_until(&mut steps);
 
     let expect_state = if uses_raw_coords {
         prev_snap.as_ref().map(|s| {
@@ -1030,7 +2337,11 @@ async fn exec_act(
         None
     };
 
-    let clipboard_before = crate::clipboard::sequence();
+    let clipboard_before = if !headless && !is_background {
+        crate::clipboard::sequence()
+    } else {
+        0
+    };
     let (want_shot, mut is_auto) = parse_screenshot_arg(args.get("screenshot"), true);
     if is_auto && (uses_raw_coords || needs_visual_step) {
         is_auto = false;
@@ -1041,130 +2352,83 @@ async fn exec_act(
         prev_url: prev_snap.as_ref().map(|s| s.url.clone()),
         prev_overlay: prev_snap.as_ref().is_some_and(|s| s.overlay_open),
         has_prev_shot: prev_snap.as_ref().is_some_and(|s| s.mapping.is_some()),
+        background: is_background,
         ..Default::default()
     };
 
     let mode = if headless { "headless" } else { "real" };
-    let tab_mutex = state.lock_for(mode, &tag);
-    // Wave A3: Probe foreground window (<0.2ms read-only Win32) before & after headed real-Chrome act
-    // to automatically detect native OS dialogs (#32770/auth) or external desktop app handoffs.
+    // Probe foreground window (<0.2ms read-only Win32) before & after headed real-Chrome act
+    // (including on timeout or frozen renderer!) to guarantee native OS dialog / Jianlai handoffs!
     let mut fg_before: Option<Value> = None;
     let mut fg_after: Option<Value> = None;
-    let mut act_res: RawActResult = {
+    let before_url_for_taint = prev_snap.as_ref().map(|s| s.url.as_str()).unwrap_or_default();
+    let mut lease_slot = lease;
+    let mut retried_stale = false;
+    let mut act_res: RawActResult = loop {
+        let tab_mutex = state.lock_for(mode, &tag);
         let _guard = tab_mutex.lock().await;
-        if headless {
-            let client = cdp_direct::ensure_headless(app).await?;
-            let epoch = cdp_direct::headless_epoch(app);
-            bind_tab(state, skey, &tag, epoch);
-            cdp_direct::claim_tab(app, owner, &tag);
-            client
-                .act_with_options(&tag, &steps, root, Some(&view_opts), expect_state.as_ref(), cancelled)
-                .await?
-        } else {
-            // Re-check physical human yield right before sending real-Chrome interactive input.
-            if let Some(yielded) = check_headed_user_yield(
-                false,
-                true,
-                "browser_act",
-                crate::jianlai::escape_requested(REAL_CHROME_ESCAPE_WINDOW_MS),
-                crate::jianlai::user_intervened_recently(REAL_CHROME_YIELD_WINDOW_MS),
-            ) {
-                return Ok(yielded);
-            }
+        if !headless && !is_background {
             fg_before = crate::jianlai::foreground_window_summary();
-            let mut payload = json!({
-                "tabTag": tag,
-                "steps": steps,
-                "viewOpts": view_opts,
-            });
-            if let Some(ref exp) = expect_state {
-                payload["expectState"] = exp.clone();
+        }
+        // Isolated CDP execution inside the tab: never abort on OS user mouse/keyboard activity
+        // elsewhere on Windows; only explicit turn cancellation (`cancelled`) aborts in-flight RPC.
+        // Clicks go directly to the requested target (no implicit pre-dismiss blank-click detour;
+        // use explicit `op="dismiss"` when closing overlays).
+        let attempt = dispatch_act_rpc(
+            app, state, skey, root, owner, headless, is_background, &tag,
+            &steps, Some(&view_opts), expect_state.as_ref(), cancelled,
+        )
+        .await;
+        match attempt {
+            Ok(parsed) => {
+                // Release physical desktop lock immediately after act RPC completes so Jianlai can take over in 0ms!
+                drop(lease_slot.take());
+                if !headless && !is_background {
+                    fg_after = crate::jianlai::foreground_window_summary();
+                }
+                break parsed;
             }
-            // Cooperative 8ms physical human input / Esc watcher while headed multi-step act is in flight.
-            let act_cancel = Arc::new(AtomicBool::new(
-                cancelled.is_some_and(|c| c.load(Ordering::Relaxed)),
-            ));
-            let mid_flight_yield = Arc::new(AtomicBool::new(false));
-            let mid_flight_escaped = Arc::new(AtomicBool::new(false));
-            let watch_cancel = act_cancel.clone();
-            let watch_yield = mid_flight_yield.clone();
-            let watch_escaped = mid_flight_escaped.clone();
-            let _watcher = AbortOnDrop(Some(tauri::async_runtime::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_millis(8));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    ticker.tick().await;
-                    if crate::jianlai::escape_requested(REAL_CHROME_ESCAPE_WINDOW_MS) {
-                        watch_escaped.store(true, Ordering::Release);
-                        watch_yield.store(true, Ordering::Release);
-                        watch_cancel.store(true, Ordering::Release);
-                        break;
+            Err(err) if !retried_stale && is_stale_tab_error(&err) => {
+                // `resolveTag` runs before any step executes -> zero side effects; safely recover stale tag!
+                retried_stale = true;
+                drop(_guard);
+                match try_recover_stale_tab(app, state, skey, owner, headless, &tag, err, true, cancelled).await {
+                    Ok(new_tag) => {
+                        tag = new_tag;
+                        continue;
                     }
-                    if crate::jianlai::user_intervened_recently(REAL_CHROME_YIELD_WINDOW_MS) {
-                        watch_yield.store(true, Ordering::Release);
-                        watch_cancel.store(true, Ordering::Release);
-                        break;
+                    Err(rich_err) => {
+                        drop(lease_slot.take());
+                        crate::tool_experience::taint_trail("chrome", skey, before_url_for_taint);
+                        return Err(rich_err);
                     }
                 }
-            })));
-            // Also bridge parent cancellation into act_cancel.
-            let combined_cancel = if let Some(parent) = cancelled {
-                let c_flag = act_cancel.clone();
-                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
-                let req_fut = ext_ws::request_with_binary_cancellable(app, "act", payload, Some(&act_cancel));
-                tokio::pin!(req_fut);
-                let mut poll_parent = tokio::time::interval(Duration::from_millis(12));
-                let res = loop {
-                    tokio::select! {
-                        out = &mut req_fut => break out,
-                        _ = poll_parent.tick() => {
-                            if parent.load(Ordering::Relaxed) {
-                                c_flag.store(true, Ordering::Release);
-                            }
-                        }
-                        _ = &mut done_rx => {}
-                    }
-                };
-                drop(done_tx);
-                res
-            } else {
-                ext_ws::request_with_binary_cancellable(app, "act", payload, Some(&act_cancel)).await
-            };
-            drop(_watcher);
-            let (val, bin) = match combined_cancel {
-                Ok(pair) => pair,
-                Err(err) => {
-                    if mid_flight_yield.load(Ordering::Acquire) {
-                        let esc = mid_flight_escaped.load(Ordering::Acquire);
-                        let msg = if esc {
-                            "执行期间检测到用户按了 Esc 急停，已立即中止真实 Chrome 批动作并放手；部分步骤可能已执行，请勿盲目重放不可逆操作。"
-                        } else {
-                            "执行期间检测到用户正在操作鼠标或键盘，已立即中止真实 Chrome 批动作并让出控制权；部分步骤可能已执行，请等用户完成后再观察继续。"
-                        };
+            }
+            Err(err) => {
+                drop(lease_slot.take());
+                crate::tool_experience::taint_trail("chrome", skey, before_url_for_taint);
+                if !headless && !is_background {
+                    let fg_err = crate::jianlai::foreground_window_summary();
+                    if let Some(h) = detect_chrome_handoff(
+                        fg_before.as_ref(),
+                        fg_err.as_ref(),
+                        std::process::id(),
+                    ) {
                         return Ok(json!({
                             "ok": false,
-                            "status": "user_intervened",
-                            "userIntervened": true,
-                            "escaped": esc,
-                            "partial": true,
                             "tab": tag,
-                            "error": msg,
-                            "delta": { "changed": false, "userIntervened": true, "escaped": esc }
+                            "completed": 0,
+                            "error": format!("{err}（检测到系统原生窗口已接管，请切用剑来继续操作）"),
+                            "handoff": h.clone(),
+                            "delta": { "changed": true, "handoff": h }
                         }));
                     }
-                    return Err(err);
                 }
-            };
-            fg_after = crate::jianlai::foreground_window_summary();
-            let mut parsed: RawActResult = serde_json::from_value(val)
-                .map_err(|e| format!("解析动作结果失败：{e}"))?;
-            if let (Some(bytes), Some(ref mut v)) = (bin, parsed.view.as_mut()) {
-                v.screenshot_bytes = Some(bytes);
+                return Err(err);
             }
-            parsed
         }
     };
-    let handoff = (!headless)
+    let handoff = (!headless && !is_background)
         .then(|| detect_chrome_handoff(fg_before.as_ref(), fg_after.as_ref(), std::process::id()))
         .flatten();
 
@@ -1212,9 +2476,15 @@ async fn exec_act(
                         .as_array()
                         .map(|a| a.iter().take(10).cloned().collect())
                         .unwrap_or_default();
+                    let scrolls_val = coll
+                        .get("scrollsDone")
+                        .or_else(|| coll.get("scrolls"))
+                        .cloned()
+                        .unwrap_or_else(|| json!(0));
                     out["collected"] = json!({
                         "totalCollected": coll["totalCollected"],
-                        "scrolls": coll["scrolls"],
+                        "scrolls": scrolls_val,
+                        "scrollsDone": scrolls_val,
                         "reachedEnd": coll["reachedEnd"],
                         "truncated": true,
                         "bytes": serialized.len(),
@@ -1234,7 +2504,23 @@ async fn exec_act(
     if !act_res.opened_tabs.is_empty() {
         out["openedTabs"] = json!(compact_tabs(&act_res.opened_tabs));
     }
-    if let Some(copied) = crate::clipboard::copied_since(clipboard_before) {
+    if act_res.renderer_frozen {
+        out["rendererFrozen"] = json!(true);
+    }
+    if let Some(d) = act_res.dismissed {
+        out["dismissed"] = json!(d);
+    }
+    if !act_res.ok && !act_res.action_receipts.is_empty() {
+        out["actionReceipts"] = json!(act_res.action_receipts);
+    }
+    if let Some(ref h) = handoff {
+        out["handoff"] = h.clone();
+    }
+    if let Some(copied) = act_res
+        .clipboard
+        .take()
+        .or_else(|| (!headless && !is_background).then(|| crate::clipboard::copied_since(clipboard_before)).flatten())
+    {
         out["clipboard"] = copied;
     }
 
@@ -1249,15 +2535,12 @@ async fn exec_act(
         let after_url = raw_view.url.clone();
         let after_title = raw_view.title.clone();
         let after_overlay_open = raw_view.overlay.is_some();
+        let after_overlay_sig = extract_overlay_sig(raw_view.overlay.as_ref());
         let after_focused = raw_view.focused.clone();
         let after_dialog = raw_view.dialog.clone().or_else(|| act_res.dialog.clone());
         let after_fc = raw_view.file_chooser.clone().or_else(|| act_res.file_chooser.clone());
         let after_item_sig = items_signature(&raw_view.items);
-        let after_scroll_y = raw_view
-            .scroll_info
-            .as_ref()
-            .and_then(|si| si["y"].as_f64())
-            .unwrap_or(raw_view.scroll[1]);
+        let after_scroll_y = raw_view.scroll[1];
         let after_scroll_x = raw_view.scroll[0];
         let mut shot_taken = raw_view.screenshot_b64.is_some() || raw_view.screenshot_bytes.is_some();
 
@@ -1265,7 +2548,14 @@ async fn exec_act(
         let scroll_changed = prev_snap.as_ref().is_some_and(|p| {
             (p.scroll[0] - after_scroll_x).abs() > 2.0 || (p.scroll[1] - after_scroll_y).abs() > 2.0
         });
-        let overlay_changed = prev_snap.as_ref().is_some_and(|p| p.overlay_open != after_overlay_open);
+        let overlay_changed = prev_snap.as_ref().is_some_and(|p| {
+            overlay_sig_changed(
+                p.overlay_open,
+                p.overlay_sig.as_ref(),
+                after_overlay_open,
+                after_overlay_sig.as_ref(),
+            )
+        });
         let items_changed = prev_snap.as_ref().is_none_or(|p| p.item_sig != after_item_sig);
 
         // If screenshot="auto" skipped the shot, and the action failed, stalled, or assertion failed -> capture visual fallback!
@@ -1277,22 +2567,12 @@ async fn exec_act(
             || after_fc.is_some()
             || handoff.is_some()
             || !act_res.opened_tabs.is_empty();
-        if is_auto && !shot_taken && (!act_res.ok || !pre_changed || act_res.verified == Some(false)) {
-            let fallback_opts = ViewOptions { screenshot: true, ..Default::default() };
+        if !act_res.renderer_frozen && is_auto && !shot_taken && (!act_res.ok || !pre_changed || act_res.verified == Some(false)) {
+            let fallback_opts = ViewOptions { screenshot: true, background: is_background, ..Default::default() };
+            let fallback_mutex = state.lock_for(mode, &final_tag);
             let fallback_view = {
-                let _guard = tab_mutex.lock().await;
-                if headless {
-                    if let Ok(client) = cdp_direct::ensure_headless(app).await {
-                        client.view_cancellable(&final_tag, &fallback_opts, cancelled).await.ok()
-                    } else {
-                        None
-                    }
-                } else {
-                    ext_ws::request_with_binary_cancellable(app, "view", json!({ "tabTag": final_tag, "viewOpts": fallback_opts }), cancelled)
-                        .await
-                        .ok()
-                        .and_then(|(val, bin)| extract_raw_view(val, bin, None))
-                }
+                let _guard = fallback_mutex.lock().await;
+                fetch_raw_view_locked(app, headless, &final_tag, &fallback_opts, cancelled).await
             };
             if let Some(fv) = fallback_view {
                 raw_view = fv;
@@ -1300,28 +2580,75 @@ async fn exec_act(
             }
         }
 
+        if act_res.ok
+            && !act_res.renderer_frozen
+            && act_res.opened_tabs.is_empty()
+            && after_dialog.is_none()
+            && raw_view.dialog.is_none()
+        {
+            let final_overlay_open = raw_view.overlay.is_some();
+            let final_overlay_sig = extract_overlay_sig(raw_view.overlay.as_ref());
+            let (prev_ov_open, prev_ov_sig) = prev_snap
+                .as_ref()
+                .map(|p| (p.overlay_open, p.overlay_sig.as_ref()))
+                .unwrap_or((false, None));
+            if reconcile_trailing_dismiss_log(
+                &steps,
+                act_res.completed,
+                &mut act_res.actions,
+                &mut act_res.dismissed,
+                prev_ov_open,
+                prev_ov_sig,
+                final_overlay_open,
+                final_overlay_sig.as_ref(),
+            ) {
+                out["actions"] = json!(act_res.actions);
+                if let Some(d) = act_res.dismissed {
+                    out["dismissed"] = json!(d);
+                }
+            }
+        }
+
         let use_diff = is_auto && !shot_taken;
-        let (formatted, shot_unchanged) =
-            format_view_opts_async(app, state, skey, owner, &final_tag, raw_view, true, true, use_diff).await?;
-        merge_object(&mut out, formatted);
+        let fv = format_view_opts_with_steps_async(
+            app,
+            state,
+            skey,
+            owner,
+            &final_tag,
+            raw_view,
+            true,
+            true,
+            use_diff,
+            true,
+        )
+        .await?;
+        let shot_unchanged = fv.shot_unchanged;
+        merge_object(&mut out, fv.out);
 
         // Structured post-action delta: when screenshot=false (shot_taken=false), never falsely claim visual_changed!
         let visual_changed = shot_taken && !shot_unchanged;
-        let changed = url_changed
+        let base_changed = url_changed
             || scroll_changed
             || overlay_changed
             || items_changed
             || visual_changed
+            || !fv.enabled_actions.is_empty()
             || after_dialog.is_some()
             || after_fc.is_some()
             || handoff.is_some()
             || !act_res.opened_tabs.is_empty();
+
+        let changed = base_changed || handoff.is_some();
         let mut delta = json!({
             "changed": changed,
             "urlChanged": url_changed,
             "scrollChanged": scroll_changed,
             "overlayChanged": overlay_changed,
         });
+        if act_res.renderer_frozen {
+            delta["rendererFrozen"] = json!(true);
+        }
         if let Some(f) = after_focused {
             delta["focus"] = f;
         }
@@ -1331,8 +2658,12 @@ async fn exec_act(
         if let Some(fc) = after_fc {
             delta["fileChooser"] = fc;
         }
-        if let Some(h) = handoff {
-            delta["handoff"] = h;
+        if let Some(ref h) = handoff {
+            out["handoff"] = h.clone();
+            delta["handoff"] = h.clone();
+        }
+        if !fv.enabled_actions.is_empty() {
+            delta["enabledActions"] = json!(fv.enabled_actions);
         }
         if !act_res.ok || !changed {
             if let Some(ref errs) = act_res.recent_errors {
@@ -1341,12 +2672,39 @@ async fn exec_act(
         }
         out["delta"] = delta;
 
-        if !trail_steps.is_empty() {
+        let has_error = out.get("error").is_some_and(|v| !v.is_null());
+        let status_str = out.get("status").and_then(Value::as_str);
+        if should_taint_auto_trail(
+            act_res.ok,
+            has_error,
+            status_str,
+            act_res.verified,
+            act_res.renderer_frozen,
+            &steps,
+            act_res.completed,
+            url_changed,
+        ) {
+            if !before_url.is_empty() {
+                crate::tool_experience::taint_trail("chrome", skey, before_url);
+            }
+            if !after_url.is_empty() && after_url != before_url {
+                crate::tool_experience::taint_trail("chrome", skey, &after_url);
+            }
+        } else if !trail_steps.is_empty() {
             crate::tool_experience::record("chrome", skey, before_url, &after_url, &after_title, trail_steps);
         }
-    } else if !act_res.ok || handoff.is_some() {
-        let mut delta = json!({ "changed": handoff.is_some() });
+    } else if !act_res.ok || handoff.is_some() || act_res.renderer_frozen {
+        if !act_res.ok || act_res.renderer_frozen || out.get("error").is_some_and(|v| !v.is_null()) {
+            crate::tool_experience::taint_trail("chrome", skey, before_url);
+        }
+        let mut delta = json!({
+            "changed": handoff.is_some() || act_res.renderer_frozen,
+        });
+        if act_res.renderer_frozen {
+            delta["rendererFrozen"] = json!(true);
+        }
         if let Some(h) = handoff {
+            out["handoff"] = h.clone();
             delta["handoff"] = h;
         }
         if let Some(ref errs) = act_res.recent_errors {
@@ -1354,6 +2712,9 @@ async fn exec_act(
         }
         out["delta"] = delta;
     }
+
+    let rust_ms = (act_wall_started.elapsed().as_millis() as u64).saturating_sub(act_res.action_ms);
+    out["rustMs"] = json!(rust_ms);
 
     Ok(out)
 }
@@ -1368,52 +2729,80 @@ async fn exec_eval(
     cancelled: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
-    let tag = resolve_tab(state, skey, args["tab"].as_str(), cur_epoch)?;
+    let mut tag = resolve_or_auto_bind_tab(
+        app,
+        state,
+        skey,
+        owner,
+        headless,
+        args["tab"].as_str(),
+        cur_epoch,
+        true,
+        cancelled,
+    )
+    .await?;
     bind_tab(state, skey, &tag, cur_epoch.unwrap_or(0));
     let code = args["code"].as_str().ok_or("缺少 code")?;
     let frame_id = args["frameId"].as_str();
     let element_id = args["elementId"].as_u64().map(|n| n as u32);
     let with_view = args["view"].as_bool().unwrap_or(false);
     let mode = if headless { "headless" } else { "real" };
-    let tab_mutex = state.lock_for(mode, &tag);
 
-    let (mut res, raw_opt) = if headless {
-        let _guard = tab_mutex.lock().await;
-        let client = cdp_direct::ensure_headless(app).await?;
-        let epoch = cdp_direct::headless_epoch(app);
-        bind_tab(state, skey, &tag, epoch);
-        cdp_direct::claim_tab(app, owner, &tag);
-        let mut res = client
-            .eval_with_options(&tag, code, frame_id, element_id, with_view, cancelled)
-            .await?;
-        res["tab"] = json!(tag);
-        let raw_opt = res
-            .as_object_mut()
-            .and_then(|o| o.remove("rawView"))
-            .and_then(|v| serde_json::from_value::<RawView>(v).ok());
-        (res, raw_opt)
-    } else {
-        let _guard = tab_mutex.lock().await;
-        let mut payload = json!({ "tabTag": tag, "code": code, "withView": with_view });
-        if let Some(fid) = frame_id {
-            payload["frameId"] = json!(fid);
-        }
-        if let Some(eid) = element_id {
-            payload["elementId"] = json!(eid);
-        }
-        let (mut res, bin) = ext_ws::request_with_binary_cancellable(app, "eval", payload, cancelled).await?;
-        res["tab"] = json!(tag);
-        let raw_opt = res
-            .as_object_mut()
-            .and_then(|o| o.remove("view"))
-            .and_then(|v| serde_json::from_value::<RawView>(v).ok())
-            .map(|mut rv| {
-                if bin.is_some() {
-                    rv.screenshot_bytes = bin;
+    let mut retried = false;
+    let (mut res, raw_opt) = loop {
+        let tab_mutex = state.lock_for(mode, &tag);
+        let attempt = {
+            let _guard = tab_mutex.lock().await;
+            if headless {
+                let client = cdp_direct::ensure_headless(app).await?;
+                let epoch = cdp_direct::headless_epoch(app);
+                bind_tab(state, skey, &tag, epoch);
+                cdp_direct::claim_tab(app, owner, &tag);
+                client
+                    .eval_with_options(&tag, code, frame_id, element_id, with_view, cancelled)
+                    .await
+                    .map(|mut res| {
+                        res["tab"] = json!(tag);
+                        let raw_opt = res
+                            .as_object_mut()
+                            .and_then(|o| o.remove("rawView"))
+                            .and_then(|v| serde_json::from_value::<RawView>(v).ok());
+                        (res, raw_opt)
+                    })
+            } else {
+                let mut payload = json!({ "tabTag": tag, "code": code, "withView": with_view });
+                if let Some(fid) = frame_id {
+                    payload["frameId"] = json!(fid);
                 }
-                rv
-            });
-        (res, raw_opt)
+                if let Some(eid) = element_id {
+                    payload["elementId"] = json!(eid);
+                }
+                ext_ws::request_with_binary_cancellable(app, "eval", payload, cancelled)
+                    .await
+                    .map(|(mut res, bin)| {
+                        res["tab"] = json!(tag);
+                        let raw_opt = res
+                            .as_object_mut()
+                            .and_then(|o| o.remove("view"))
+                            .and_then(|v| serde_json::from_value::<RawView>(v).ok())
+                            .map(|mut rv| {
+                                if bin.is_some() {
+                                    rv.screenshot_bytes = bin;
+                                }
+                                rv
+                            });
+                        (res, raw_opt)
+                    })
+            }
+        };
+        match attempt {
+            Ok(pair) => break pair,
+            Err(err) if !retried && is_stale_tab_error(&err) => {
+                retried = true;
+                tag = try_recover_stale_tab(app, state, skey, owner, headless, &tag, err, true, cancelled).await?;
+            }
+            Err(err) => return Err(err),
+        }
     };
 
     // Auto-spill large eval results (> 64KB) to a temp JSON file so LLM context never blows up!
@@ -1469,40 +2858,107 @@ async fn exec_debug(
         .await;
     }
     let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
-    let tag = resolve_tab(state, skey, args["tab"].as_str(), cur_epoch)?;
+    let mut tag = resolve_or_auto_bind_tab(
+        app,
+        state,
+        skey,
+        owner,
+        headless,
+        args["tab"].as_str(),
+        cur_epoch,
+        true,
+        cancelled,
+    )
+    .await?;
     let mode = if headless { "headless" } else { "real" };
-    let tab_mutex = state.lock_for(mode, &tag);
-    let _guard = tab_mutex.lock().await;
-    if headless {
-        let client = cdp_direct::ensure_headless(app).await?;
-        cdp_direct::claim_tab(app, owner, &tag);
-        client
-            .debug(
-                &tag,
-                kind,
-                args["query"].as_str(),
-                args["level"].as_str(),
-                args["limit"].as_u64().unwrap_or(100) as usize,
-                args["requestId"].as_str(),
-                args["clear"] == true,
-            )
-            .await
-    } else {
-        ext_ws::request_cancellable(
-            app,
-            "debug",
-            json!({
-                "tabTag": tag,
-                "kind": kind,
-                "query": args.get("query"),
-                "level": args.get("level"),
-                "limit": args.get("limit"),
-                "requestId": args.get("requestId"),
-                "clear": args.get("clear"),
-            }),
-            cancelled,
-        )
-        .await
+    let mut retried = false;
+    loop {
+        let tab_mutex = state.lock_for(mode, &tag);
+        let attempt = {
+            let _guard = tab_mutex.lock().await;
+            if headless {
+                let client = cdp_direct::ensure_headless(app).await?;
+                cdp_direct::claim_tab(app, owner, &tag);
+                client
+                    .debug(
+                        &tag,
+                        kind,
+                        args["query"].as_str(),
+                        args["level"].as_str(),
+                        args["limit"].as_u64().unwrap_or(100) as usize,
+                        args["requestId"].as_str(),
+                        args["clear"] == true,
+                    )
+                    .await
+            } else {
+                ext_ws::request_cancellable(
+                    app,
+                    "debug",
+                    json!({
+                        "tabTag": tag,
+                        "kind": kind,
+                        "query": args.get("query"),
+                        "level": args.get("level"),
+                        "limit": args.get("limit"),
+                        "requestId": args.get("requestId"),
+                        "clear": args.get("clear"),
+                    }),
+                    cancelled,
+                )
+                .await
+            }
+        };
+        match attempt {
+            Ok(mut v) => {
+                maybe_rank_debug_network_response(
+                    &mut v,
+                    kind,
+                    args["query"].as_str(),
+                    args["level"].as_str(),
+                    args["limit"].as_u64().unwrap_or(100) as usize,
+                    args["requestId"].as_str(),
+                );
+                return Ok(v);
+            }
+            Err(err) if !retried && is_stale_tab_error(&err) => {
+                retried = true;
+                tag = try_recover_stale_tab(app, state, skey, owner, headless, &tag, err, true, cancelled).await?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn maybe_rank_debug_network_response(
+    res: &mut Value,
+    kind: &str,
+    query: Option<&str>,
+    level: Option<&str>,
+    limit: usize,
+    request_id: Option<&str>,
+) {
+    if kind == "console" || request_id.is_some() {
+        return;
+    }
+    let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(net_obj) = res.get("network").and_then(Value::as_object) else {
+        return;
+    };
+    if net_obj.contains_key("rawTotal") || net_obj.contains_key("queryOnlyFallback") {
+        return;
+    }
+    let Some(items) = net_obj.get("items").and_then(Value::as_array) else {
+        return;
+    };
+    if items.is_empty() {
+        return;
+    }
+    let refs: Vec<&Value> = items.iter().collect();
+    let ranked = cdp_direct::filter_and_rank_network_entries(&refs, Some(q), level, limit);
+    if ranked.get("rawTotal").is_some() || ranked.get("queryOnlyFallback").is_some() {
+        res["network"] = ranked;
     }
 }
 
@@ -1605,12 +3061,42 @@ async fn format_view_opts_async(
     track_stream: bool,
     diff_mode: bool,
 ) -> Result<(Value, bool), String> {
+    let fv = format_view_opts_with_steps_async(
+        app,
+        state,
+        skey,
+        owner,
+        tag,
+        raw,
+        draw_som,
+        track_stream,
+        diff_mode,
+        false,
+    )
+    .await?;
+    Ok((fv.out, fv.shot_unchanged))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn format_view_opts_with_steps_async(
+    app: &AppHandle,
+    state: &EngineState,
+    skey: &str,
+    owner: &str,
+    tag: &str,
+    raw: RawView,
+    draw_som: bool,
+    track_stream: bool,
+    diff_mode: bool,
+    record_enabled_actions: bool,
+) -> Result<FormattedView, String> {
     let snap_id = uuid::Uuid::new_v4().to_string();
     let css_w = raw.viewport[0].max(1.0);
     let css_h = raw.viewport[1].max(1.0);
     let snap_key = format!("{skey}:{tag}");
     let prev_snap = state.get_snapshot(&snap_key);
     let prev_delivered = prev_snap.as_ref().and_then(|s| s.delivered.clone());
+    let prev_cursor = prev_snap.as_ref().and_then(|s| s.cursor);
 
     // Build SoM boxes from visible items
     let som_boxes: Vec<SomBox> = raw
@@ -1633,15 +3119,22 @@ async fn format_view_opts_async(
         .collect();
 
     let crop_css = raw.zoom_css.map(|r| (r[0], r[1], r[2], r[3]));
-    let base_css = raw
+    let is_zoomed = crop_css.is_some() || raw.zoom_clipped.is_some();
+    let full_viewport_css = raw
         .visual_viewport
         .map(|v| (v[0], v[1], v[2].max(1.0), v[3].max(1.0)))
         .unwrap_or((0.0, 0.0, css_w, css_h));
-    let mut mapping: Option<ShotMapping> = None;
+    let base_css = raw
+        .zoom_clipped
+        .map(|z| (z[0], z[1], z[2].max(1.0), z[3].max(1.0)))
+        .unwrap_or(full_viewport_css);
+    let mut shot_mapping: Option<ShotMapping> = None;
     let mut new_delivered: Option<crate::visual_guard::Delivered> = None;
     let mut shot_error = raw.screenshot_error.clone();
     let mut images_val = Vec::new();
     let mut shot_unchanged = false;
+    let curr_cursor = raw.cursor;
+    let image_id = format!("{snap_id}-0");
 
     // Offload JPEG decode/resize/SoM/encode to blocking pool (outside any tab lock!).
     // Prefer zero-base64 raw binary bytes when received over WS binary frames!
@@ -1652,36 +3145,40 @@ async fn format_view_opts_async(
     };
     if let Some(src) = shot_input {
         let out_path = shot_dir(app, owner).join(&snap_id);
-        let stream = (track_stream && crop_css.is_none()).then(|| format!("{tag}:viewport"));
+        let stream = (track_stream && !is_zoomed).then(|| format!("{tag}:viewport"));
         let mut entry = json!({
-            "imageId": format!("{snap_id}-0"),
+            "imageId": image_id,
             "snapshotId": snap_id,
         });
         let prev_clone = prev_delivered.clone();
         let boxes_clone = som_boxes;
         let blocked = tokio::task::spawn_blocking(move || {
             let res = match src {
-                Ok(b64) => process_screenshot_with_guard(
+                Ok(b64) => process_screenshot_with_guard_cursors(
                     &b64,
                     base_css,
                     crop_css,
+                    is_zoomed,
                     &boxes_clone,
                     draw_som,
                     &out_path,
                     &mut entry,
                     prev_clone.as_ref(),
                     stream,
+                    (prev_cursor, curr_cursor),
                 ),
-                Err(bytes) => process_screenshot_bytes_with_guard(
+                Err(bytes) => process_screenshot_bytes_with_guard_cursors(
                     &bytes,
                     base_css,
                     crop_css,
+                    is_zoomed,
                     &boxes_clone,
                     draw_som,
                     &out_path,
                     &mut entry,
                     prev_clone.as_ref(),
                     stream,
+                    (prev_cursor, curr_cursor),
                 ),
             };
             (res, entry)
@@ -1693,35 +3190,45 @@ async fn format_view_opts_async(
             Ok((m, deliv)) => {
                 shot_unchanged = entry["unchanged"] == true;
                 images_val.push(entry);
-                mapping = Some(m);
+                shot_mapping = Some(m);
                 new_delivered = deliv;
             }
             Err(err) => shot_error = Some(err),
         }
     }
 
-    let scroll_for_snap = if let Some(ref si) = raw.scroll_info {
-        [
-            raw.scroll[0],
-            si["y"].as_f64().unwrap_or(raw.scroll[1]),
-            raw.scroll[2],
-            si["totalH"].as_f64().unwrap_or(raw.scroll[3]),
-        ]
-    } else {
-        raw.scroll
-    };
-    // If screenshot was skipped (screenshot=false / auto), preserve previous mapping ONLY if URL + scroll + viewport are unchanged!
-    if mapping.is_none() {
-        if let Some(ref ps) = prev_snap {
-            if ps.url == raw.url
-                && (ps.scroll[0] - scroll_for_snap[0]).abs() <= 2.0
-                && (ps.scroll[1] - scroll_for_snap[1]).abs() <= 2.0
-                && ps.viewport == raw.viewport
-            {
-                mapping = ps.mapping.clone();
-            }
+    // Bind TabSnapshot.scroll strictly to top-frame raw.scroll so iframe scrolling never triggers false top-frame stale-coord aborts (C-03)!
+    let scroll_for_snap = raw.scroll;
+    let now = Instant::now();
+    let zoom_crop_mapping = is_zoomed.then(|| shot_mapping.clone()).flatten();
+    let merged = merge_snapshot_mappings(
+        prev_snap.as_ref(),
+        &snap_id,
+        &image_id,
+        shot_mapping,
+        is_zoomed,
+        &raw.url,
+        raw.viewport,
+        scroll_for_snap,
+        full_viewport_css,
+        now,
+    );
+    // Attach parent-safe zoom metadata to `images[0]` (read by `lyra/provider.rs::screenshot_caption`);
+    // omit duplicate top-level copies which `lyra/tools.rs::KEEP_KEYS` drops anyway.
+    if let Some(first_img) = images_val.first_mut().and_then(Value::as_object_mut) {
+        if let Some(ref pid) = merged.zoom_parent_snapshot_id {
+            first_img.insert("parentSnapshotId".into(), json!(pid));
+        }
+        if let Some(pr) = merged.parent_rect {
+            first_img.insert("parentRect".into(), json!(pr));
+        }
+        if let Some(ref notice) = merged.zoom_notice {
+            first_img.insert("zoomNotice".into(), json!(notice));
         }
     }
+    // Elements @(x,y), overlay.outsidePoint, cursor, and viewport stay in the default
+    // full-viewport parent coordinate space whenever a parent mapping exists!
+    let coord_mapping = merged.parent_mapping.as_ref().or(zoom_crop_mapping.as_ref());
 
     // Format compact element lines with exact screenshot-pixel @(x, y) coordinates!
     let mut lines = Vec::with_capacity(raw.items.len());
@@ -1732,8 +3239,8 @@ async fn format_view_opts_async(
         let name = it["name"].as_str().unwrap_or_default();
         let cx = it["x"].as_f64().unwrap_or(0.0);
         let cy = it["y"].as_f64().unwrap_or(0.0);
-        if crop_css.is_some() {
-            if let Some(m) = mapping.as_ref() {
+        if is_zoomed {
+            if let Some(m) = zoom_crop_mapping.as_ref() {
                 let in_crop = it["rect"]
                     .as_array()
                     .filter(|r| r.len() == 4)
@@ -1758,8 +3265,7 @@ async fn format_view_opts_async(
                 }
             }
         }
-        let (px, py) = mapping
-            .as_ref()
+        let (px, py) = coord_mapping
             .map(|m| m.css_to_image(cx, cy))
             .unwrap_or((cx.round() as i32, cy.round() as i32));
         let mut line = format!("[{id}] {role} {}", json!(name));
@@ -1805,11 +3311,26 @@ async fn format_view_opts_async(
         lines.push(line);
     }
 
+    let overlay_sig = extract_overlay_sig(raw.overlay.as_ref());
+    let curr_buttons = extract_button_states(&raw.items, scroll_for_snap[1]);
+    let enabled_actions = if record_enabled_actions {
+        prev_snap
+            .as_ref()
+            .map(|ps| collect_enabled_actions(&ps.url, &ps.buttons, &raw.url, &curr_buttons))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let overlay_out = raw.overlay.map(|mut ov| {
-        if let Some(m) = mapping.as_ref() {
+        if let Some(m) = coord_mapping {
             if let Some(pt) = ov["outsidePoint"].as_array().filter(|a| a.len() == 2) {
                 let (px, py) = m.css_to_image(pt[0].as_f64().unwrap_or(0.0), pt[1].as_f64().unwrap_or(0.0));
                 ov["outsidePoint"] = json!([px, py]);
+            }
+            if let Some(pt) = ov["closePoint"].as_array().filter(|a| a.len() == 2) {
+                let (px, py) = m.css_to_image(pt[0].as_f64().unwrap_or(0.0), pt[1].as_f64().unwrap_or(0.0));
+                ov["closePoint"] = json!([px, py]);
             }
             if let Some(r) = ov["rect"].as_array().filter(|a| a.len() == 4) {
                 let (x0, y0) = m.css_to_image(r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0));
@@ -1820,39 +3341,31 @@ async fn format_view_opts_async(
                 ov["rect"] = json!([x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)]);
             }
         }
-        if ov["hasConfirm"] == false {
-            if let Some(pt) = ov["outsidePoint"].as_array().filter(|a| a.len() == 2) {
-                ov["hint"] = json!(format!(
-                    "当前弹层内无确认按钮；选完后可用 op=\"dismiss\" 或点击空白处 @({},{}) 收起弹层使选择生效（切勿误点已选标签内的 ×）",
-                    pt[0], pt[1]
-                ));
-            } else {
-                ov["hint"] = json!("当前弹层内无确认按钮；选完后可用 op=\"dismiss\" 收起弹层（切勿误点已选标签内的 ×）");
-            }
+        if let Some(hint) = build_overlay_hint(&ov) {
+            ov["hint"] = json!(hint);
         }
         ov
     });
 
     let cursor_img = raw.cursor.map(|[cx, cy]| {
-        let (px, py) = mapping
-            .as_ref()
+        let (px, py) = coord_mapping
             .map(|m| m.css_to_image(cx, cy))
             .unwrap_or((cx.round() as i32, cy.round() as i32));
         json!([px, py])
     });
 
-    let vp_out = mapping
+    let vp_out = merged
+        .parent_mapping
         .as_ref()
         .map(|m| json!([m.pixel_width, m.pixel_height]))
         .unwrap_or_else(|| json!([css_w.round() as i32, css_h.round() as i32]));
 
     let overlay_open = overlay_out.is_some();
     let item_sig = items_signature(&raw.items);
-    let now = Instant::now();
     let same_url_prev_lines = prev_snap
         .as_ref()
         .filter(|ps| ps.url == raw.url && !ps.item_lines.is_empty())
-        .map(|ps| ps.item_lines.clone());
+        .map(|ps| (ps.item_lines.clone(), ps.scroll[1]));
     state.insert_snapshot(
         snap_key,
         TabSnapshot {
@@ -1863,11 +3376,18 @@ async fn format_view_opts_async(
             last_used: now,
             viewport: raw.viewport,
             scroll: scroll_for_snap,
+            cursor: raw.cursor,
             overlay_open,
+            overlay_sig,
             item_sig,
-            mapping,
+            mapping: merged.parent_mapping,
+            mapping_snapshot_id: merged.parent_snapshot_id,
+            mapping_image_id: merged.parent_image_id,
+            is_zoomed,
+            zoom_history: merged.zoom_history,
             items: raw.items,
             item_lines: item_lines.clone(),
+            buttons: curr_buttons,
             delivered: new_delivered.or(prev_delivered),
         },
     );
@@ -1904,9 +3424,12 @@ async fn format_view_opts_async(
         "text": raw.text,
         "observeMs": raw.observe_ms,
     });
+    if let Some(vsr) = raw.viewport_screen_rect {
+        out["viewportScreenRect"] = json!(vsr);
+    }
     if diff_mode {
-        if let Some(prev_lines) = same_url_prev_lines {
-            match compute_elements_diff(&prev_lines, &item_lines) {
+        if let Some((prev_lines, prev_sy)) = same_url_prev_lines {
+            match compute_elements_diff_with_scroll(&prev_lines, &item_lines, prev_sy, scroll_for_snap[1]) {
                 None => {
                     out["elements"] = json!("(元素清单与上次相同，无变化)");
                     out["elementsUnchanged"] = json!(true);
@@ -1966,7 +3489,11 @@ async fn format_view_opts_async(
     if let Some(err) = shot_error {
         out["screenshotError"] = json!(err);
     }
-    Ok((out, shot_unchanged))
+    Ok(FormattedView {
+        out,
+        shot_unchanged,
+        enabled_actions,
+    })
 }
 
 fn map_point(mapping: Option<&ShotMapping>, px: f64, py: f64) -> Result<(f64, f64), String> {
@@ -2024,7 +3551,8 @@ mod tests {
     use super::*;
 
     fn mk_snap(owner: &str, id: &str, age_secs: u64) -> TabSnapshot {
-        let t = Instant::now() - Duration::from_secs(age_secs);
+        let now = Instant::now();
+        let t = now.checked_sub(Duration::from_secs(age_secs)).unwrap_or(now);
         TabSnapshot {
             owner_key: owner.to_string(),
             id: id.to_string(),
@@ -2033,11 +3561,18 @@ mod tests {
             last_used: t,
             viewport: [1500.0, 760.0, 1.0],
             scroll: [0.0, 0.0, 1500.0, 760.0],
+            cursor: None,
             overlay_open: false,
+            overlay_sig: None,
             item_sig: 1,
             mapping: None,
+            mapping_snapshot_id: None,
+            mapping_image_id: None,
+            is_zoomed: false,
+            zoom_history: Vec::new(),
             items: Vec::new(),
             item_lines: Vec::new(),
+            buttons: Vec::new(),
             delivered: None,
         }
     }
@@ -2170,7 +3705,7 @@ mod tests {
         // Chrome -> Nova self window: never handoff to self.
         assert!(detect_chrome_handoff(Some(&chrome), Some(&nova), 7777).is_none());
 
-        // Chrome -> Chrome-owned #32770 native Save/Print/Open dialog: MUST handoff!
+        // Chrome -> Chrome-owned #32770 native Save/Print/Open dialog: MUST handoff (even if already open before act, C-01)!
         let h_save = detect_chrome_handoff(Some(&chrome), Some(&save_dialog), 7777).expect("save dialog handoff");
         assert_eq!(h_save["target"], "jianlai");
         assert_eq!(h_save["windowId"], 2001);
@@ -2178,6 +3713,8 @@ mod tests {
         assert_eq!(h_save["title"], "另存为");
         assert_eq!(h_save["suggestedCall"]["tool"], "jianlai_view");
         assert_eq!(h_save["suggestedCall"]["arguments"], json!({ "target": "window", "windowId": 2001 }));
+        let h_same_dlg = detect_chrome_handoff(Some(&save_dialog), Some(&save_dialog), 7777).expect("same-HWND #32770 must still handoff");
+        assert_eq!(h_same_dlg["windowId"], 2001);
 
         // Chrome -> Windows Credential Dialog: MUST handoff!
         let h_cred = detect_chrome_handoff(Some(&chrome), Some(&cred_dialog), 7777).expect("cred dialog handoff");
@@ -2198,36 +3735,746 @@ mod tests {
         assert!(detect_chrome_handoff(Some(&wechat), Some(&wechat), 7777).is_none());
     }
 
-    #[test]
-    fn headed_chrome_user_yield_and_escape_stop_never_affect_headless() {
-        // Headless Chrome is NEVER affected by human physical mouse/keyboard or Esc!
-        assert!(check_headed_user_yield(true, true, "browser_act", true, true).is_none());
-        // Read-only headed queries (browser_view/browser_debug/tabs list) are unaffected.
-        assert!(check_headed_user_yield(false, false, "browser_view", true, true).is_none());
-        // Headed mutating with no user input proceeds normally.
-        assert!(check_headed_user_yield(false, true, "browser_act", false, false).is_none());
-
-        // Headed mutating yields immediately on physical human input.
-        let yielded = check_headed_user_yield(false, true, "browser_act", false, true).expect("must yield");
-        assert_eq!(yielded["ok"], false);
-        assert_eq!(yielded["status"], "user_intervened");
-        assert_eq!(yielded["userIntervened"], true);
-        assert_eq!(yielded["delta"]["userIntervened"], true);
-
-        // Headed mutating yields with escaped=true on Esc emergency stop.
-        let escaped = check_headed_user_yield(false, true, "browser_act", true, false).expect("must stop on Esc");
-        assert_eq!(escaped["status"], "user_intervened");
-        assert_eq!(escaped["escaped"], true);
-        assert_eq!(escaped["delta"]["escaped"], true);
-
+    #[tokio::test]
+    async fn chrome_automation_never_interrupts_on_os_user_activity_or_esc() {
         #[cfg(windows)]
         {
             let now = crate::threads::now_ms();
+            // Simulate active physical user mouse/keyboard input AND recent Esc in agent_glow.
+            crate::agent_glow::set_last_physical_user_ms_for_test(now);
             crate::agent_glow::set_esc_at_for_test(now);
+            assert!(crate::jianlai::user_intervened_recently(1500));
             assert!(crate::jianlai::escape_requested(5000));
-            crate::agent_glow::set_esc_at_for_test(now - 10_000);
-            assert!(!crate::jianlai::escape_requested(5000));
+
+            // Chrome acquires its coordination lease cleanly even while user is actively typing/mousing
+            // or pressing Esc elsewhere on Windows!
+            let lease = crate::jianlai::acquire_physical_desktop_lock(
+                "chrome",
+                Duration::from_millis(500),
+                None,
+            )
+            .await
+            .expect("Chrome must NEVER abort on OS physical user input or Esc");
+            drop(lease);
+
+            // Explicit turn cancellation STILL cancels immediately.
+            let cancelled = Arc::new(AtomicBool::new(true));
+            let err = crate::jianlai::acquire_physical_desktop_lock(
+                "chrome",
+                Duration::from_millis(500),
+                Some(cancelled),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("取消"), "explicit turn cancellation must still cancel: {err}");
+
+            crate::agent_glow::set_last_physical_user_ms_for_test(0);
             crate::agent_glow::set_esc_at_for_test(0);
         }
+    }
+
+    #[test]
+    fn fold_wait_before_wait_until_eliminates_blind_sleep_and_preserves_timeout() {
+        // Case 1: wait(6000) immediately before wait_until -> <= 250ms head-start, +5750ms timeout!
+        let mut steps = vec![
+            Step::Wait { ms: 6000 },
+            Step::WaitUntil {
+                selector: None,
+                text: Some("Sorted by".into()),
+                gone_text: None,
+                url_contains: None,
+                network_idle: Some(true),
+                timeout_ms: None,
+            },
+        ];
+        fold_wait_before_wait_until(&mut steps);
+        assert!(matches!(steps[0], Step::Wait { ms: 250 }));
+        assert!(matches!(steps[1], Step::WaitUntil { timeout_ms: Some(15_750), .. }));
+
+        // Idempotent when applied twice!
+        fold_wait_before_wait_until(&mut steps);
+        assert!(matches!(steps[0], Step::Wait { ms: 250 }));
+        assert!(matches!(steps[1], Step::WaitUntil { timeout_ms: Some(15_750), .. }));
+
+        // Case 2: Multiple contiguous waits before wait_until share one <= 250ms head-start cap.
+        let mut multi = vec![
+            Step::Wait { ms: 3000 },
+            Step::Wait { ms: 2000 },
+            Step::WaitUntil {
+                selector: Some("#ready".into()),
+                text: None,
+                gone_text: None,
+                url_contains: None,
+                network_idle: None,
+                timeout_ms: Some(5000),
+            },
+        ];
+        fold_wait_before_wait_until(&mut multi);
+        assert!(matches!(multi[0], Step::Wait { ms: 250 }));
+        assert!(matches!(multi[1], Step::Wait { ms: 0 }));
+        assert!(matches!(multi[2], Step::WaitUntil { timeout_ms: Some(9_750), .. }));
+
+        // Case 3: Standalone wait (not followed by wait_until) stays untouched.
+        let mut standalone = vec![Step::Wait { ms: 1500 }];
+        fold_wait_before_wait_until(&mut standalone);
+        assert!(matches!(standalone[0], Step::Wait { ms: 1500 }));
+    }
+
+    #[test]
+    fn auto_trail_taints_errors_user_intervened_and_broken_dismiss_navigation() {
+        let click = Step::Click { id: Some(1), x: None, y: None, button: None, clicks: None, target: None };
+        let dismiss = Step::Dismiss;
+        let wait = Step::Wait { ms: 100 };
+
+        // Clean click or clean dismiss (urlChanged=false) -> NOT tainted.
+        assert!(!should_taint_auto_trail(true, false, None, None, false, &[click.clone()], 1, true));
+        assert!(!should_taint_auto_trail(true, false, None, None, false, &[dismiss.clone()], 1, false));
+        // Clean [dismiss, click(Navigate)] where click AFTER dismiss navigated -> NOT tainted.
+        assert!(!should_taint_auto_trail(true, false, None, None, false, &[dismiss.clone(), click.clone()], 2, true));
+
+        // Broken dismiss that accidentally navigated away -> TAINTED!
+        assert!(should_taint_auto_trail(true, false, None, None, false, &[dismiss.clone()], 1, true));
+        assert!(should_taint_auto_trail(true, false, None, None, false, &[click.clone(), dismiss.clone()], 2, true));
+        assert!(should_taint_auto_trail(true, false, None, None, false, &[dismiss, wait], 2, true));
+
+        // Errors, failed assertions, frozen renderers, or user_intervened -> TAINTED!
+        assert!(should_taint_auto_trail(false, true, None, None, false, &[click.clone()], 0, false));
+        assert!(should_taint_auto_trail(true, false, Some("user_intervened"), None, false, &[click.clone()], 0, false));
+        assert!(should_taint_auto_trail(true, false, None, Some(false), false, &[click.clone()], 1, false));
+        assert!(should_taint_auto_trail(true, false, None, None, true, &[click], 1, false));
+    }
+
+    #[test]
+    fn tool_owner_survives_deleted_scratch_cwd_and_preserves_stable_owner_key() {
+        let base = tempfile::tempdir().unwrap();
+        let purged_fwd = format!(
+            "{}/Nova-scratch/1205-125936-afba",
+            base.path().to_string_lossy().replace('\\', "/")
+        );
+        let purged_path = std::path::PathBuf::from(&purged_fwd);
+        assert!(!purged_path.exists());
+
+        let before = tool_owner(&purged_path, "thread:resume-1")
+            .expect("tool_owner must never fail with os error 2 when scratch cwd was purged");
+        std::fs::create_dir_all(&purged_path).unwrap();
+        let after = tool_owner(&purged_path, "thread:resume-1")
+            .expect("tool_owner succeeds after scratch cwd recreation");
+        assert_eq!(
+            before, after,
+            "owner key must stay identical before and after Nova-scratch recreation"
+        );
+    }
+
+    #[test]
+    fn parent_safe_zoom_preserves_full_viewport_coords_across_repeat_zoom_act_and_screenshot_false() {
+        let now = Instant::now();
+        let full_vp = [1440.0, 709.0, 2.0];
+        let full_css = (0.0, 0.0, 1440.0, 709.0);
+        let full_map = ShotMapping {
+            path: PathBuf::from("parent.jpg"),
+            pixel_width: 1440,
+            pixel_height: 709,
+            css_x: 0.0,
+            css_y: 0.0,
+            css_width: 1440.0,
+            css_height: 709.0,
+        };
+
+        // 1. Initial full-viewport capture (`parent-1`)
+        let m_full = merge_snapshot_mappings(
+            None,
+            "parent-1",
+            "parent-1-0",
+            Some(full_map.clone()),
+            false,
+            "https://app.example/dash",
+            full_vp,
+            [0.0, 0.0, 1440.0, 1800.0],
+            full_css,
+            now,
+        );
+        let snap1 = TabSnapshot {
+            owner_key: "s1:root".into(),
+            id: "parent-1".into(),
+            url: "https://app.example/dash".into(),
+            captured: now,
+            last_used: now,
+            viewport: full_vp,
+            scroll: [0.0, 0.0, 1440.0, 1800.0],
+            cursor: None,
+            overlay_open: false,
+            overlay_sig: None,
+            item_sig: 1,
+            mapping: m_full.parent_mapping,
+            mapping_snapshot_id: m_full.parent_snapshot_id,
+            mapping_image_id: m_full.parent_image_id,
+            is_zoomed: false,
+            zoom_history: m_full.zoom_history,
+            items: Vec::new(),
+            item_lines: Vec::new(),
+            buttons: Vec::new(),
+            delivered: None,
+        };
+
+        // 2. Reproduce `2cf8` L39: `browser_view(zoom={x:600, y:335, width:200, height:40})` produces 735x258 crop.
+        let zoom_map = ShotMapping {
+            path: PathBuf::from("zoom1.jpg"),
+            pixel_width: 735,
+            pixel_height: 258,
+            css_x: 570.0,
+            css_y: 311.0,
+            css_width: 260.0,
+            css_height: 88.0,
+        };
+        let m_zoom = merge_snapshot_mappings(
+            Some(&snap1),
+            "zoom-1",
+            "zoom-1-0",
+            Some(zoom_map.clone()),
+            true,
+            "https://app.example/dash",
+            full_vp,
+            [0.0, 0.0, 1440.0, 1800.0],
+            full_css,
+            now,
+        );
+        assert_eq!(m_zoom.parent_rect, Some([570, 311, 260, 88]));
+        assert_eq!(m_zoom.zoom_parent_snapshot_id.as_deref(), Some("parent-1"));
+        let notice = m_zoom.zoom_notice.as_deref().expect("zoomNotice must be emitted");
+        assert!(notice.contains("735x258") && notice.contains("parent-1") && notice.contains("1440x709"), "notice={notice}");
+
+        let snap_after_zoom = TabSnapshot {
+            id: "zoom-1".into(),
+            mapping: m_zoom.parent_mapping,
+            mapping_snapshot_id: m_zoom.parent_snapshot_id,
+            mapping_image_id: m_zoom.parent_image_id,
+            is_zoomed: true,
+            zoom_history: m_zoom.zoom_history,
+            ..snap1.clone()
+        };
+
+        // 3. Reproduce `2cf8` L42 & L44: omitted `snapshotId` stays in 1440x709 full-viewport space!
+        let default_m = resolve_mapping_for_snapshot(Some(&snap_after_zoom), None, None)
+            .unwrap()
+            .expect("full-viewport parent mapping must remain default after zoom");
+        assert_eq!((default_m.pixel_width, default_m.pixel_height), (1440, 709));
+        // L42 repeat zoom at x=655..775, y=340..375 AND L44 click at (688, 354) BOTH succeed!
+        assert_eq!(default_m.image_to_css(688.0, 354.0).unwrap(), (688.0, 354.0));
+        assert_eq!(default_m.image_to_css(775.0, 375.0).unwrap(), (775.0, 375.0));
+
+        // 4. Explicit zoomed `snapshotId` or `imageId` maps from 735x258 zoom crop into CSS!
+        let by_sid = resolve_mapping_for_snapshot(Some(&snap_after_zoom), Some("zoom-1"), None)
+            .unwrap()
+            .expect("explicit zoom snapshotId must resolve zoom crop");
+        assert_eq!((by_sid.pixel_width, by_sid.pixel_height), (735, 258));
+        let (zx, zy) = by_sid.image_to_css(367.5, 129.0).unwrap();
+        assert!((zx - 700.0).abs() < 0.5 && (zy - 355.0).abs() < 0.5, "zx={zx}, zy={zy}");
+
+        let by_img = resolve_mapping_for_snapshot(Some(&snap_after_zoom), None, Some("zoom-1-0"))
+            .unwrap()
+            .expect("explicit zoom imageId must resolve zoom crop");
+        assert_eq!((by_img.pixel_width, by_img.pixel_height), (735, 258));
+
+        // Explicit parent snapshotId ALSO resolves cleanly; unknown snapshotId fails clearly!
+        let by_parent = resolve_mapping_for_snapshot(Some(&snap_after_zoom), Some("parent-1"), None)
+            .unwrap()
+            .expect("explicit parent snapshotId resolves full viewport");
+        assert_eq!((by_parent.pixel_width, by_parent.pixel_height), (1440, 709));
+        assert!(resolve_mapping_for_snapshot(Some(&snap_after_zoom), Some("unknown-snap"), None).is_err());
+
+        // 5. Reproduce `2cf8` L63 -> L66: `browser_act(wait_until, screenshot=false)` where URL & scroll
+        //    changed while viewport stayed 1440x709 MUST preserve the valid full-viewport mapping!
+        let m_no_shot = merge_snapshot_mappings(
+            Some(&snap_after_zoom),
+            "noshot-1",
+            "noshot-1-0",
+            None,
+            false,
+            "https://app.example/dash?sort=rev",
+            full_vp,
+            [0.0, 240.0, 1440.0, 1800.0],
+            full_css,
+            now,
+        );
+        let preserved = m_no_shot
+            .parent_mapping
+            .expect("screenshot=false with unchanged viewport dimensions must preserve coordinate map");
+        assert_eq!((preserved.pixel_width, preserved.pixel_height), (1440, 709));
+        assert_eq!(preserved.image_to_css(688.0, 354.0).unwrap(), (688.0, 354.0));
+
+        // 6. Viewport resize (1440x709 -> 1200x600) with screenshot=false MUST invalidate stale mapping!
+        let m_resized = merge_snapshot_mappings(
+            Some(&snap_after_zoom),
+            "noshot-resized",
+            "noshot-resized-0",
+            None,
+            false,
+            "https://app.example/dash",
+            [1200.0, 600.0, 2.0],
+            [0.0, 0.0, 1200.0, 1800.0],
+            (0.0, 0.0, 1200.0, 600.0),
+            now,
+        );
+        assert!(m_resized.parent_mapping.is_none(), "changed viewport dimensions must invalidate old mapping");
+
+        // 7. Bounded zoom history caps at ZOOM_HISTORY_PER_TAB_MAX (8).
+        let mut cur_snap = snap1.clone();
+        for i in 0..(ZOOM_HISTORY_PER_TAB_MAX + 3) {
+            let sid = format!("zoom-cap-{i}");
+            let img = format!("{sid}-0");
+            let m = merge_snapshot_mappings(
+                Some(&cur_snap),
+                &sid,
+                &img,
+                Some(zoom_map.clone()),
+                true,
+                "https://app.example/dash",
+                full_vp,
+                [0.0, 0.0, 1440.0, 1800.0],
+                full_css,
+                now,
+            );
+            cur_snap.id = sid;
+            cur_snap.is_zoomed = true;
+            cur_snap.mapping = m.parent_mapping;
+            cur_snap.mapping_snapshot_id = m.parent_snapshot_id;
+            cur_snap.mapping_image_id = m.parent_image_id;
+            cur_snap.zoom_history = m.zoom_history;
+        }
+        assert_eq!(cur_snap.zoom_history.len(), ZOOM_HISTORY_PER_TAB_MAX);
+        assert!(resolve_mapping_for_snapshot(Some(&cur_snap), Some("zoom-cap-10"), None).unwrap().is_some());
+        assert!(resolve_mapping_for_snapshot(Some(&cur_snap), Some("zoom-cap-0"), None).is_err());
+    }
+
+    #[test]
+    fn auto_bind_picks_active_or_single_tab_and_stale_tab_recovers_or_lists_live_tabs() {
+        let mk_tab = |tag: &str, active: bool, controllable: bool, url: &str, title: &str| TabInfo {
+            tag: tag.into(),
+            title: title.into(),
+            url: url.into(),
+            active,
+            incognito: false,
+            loading: false,
+            controllable,
+            opener_tag: None,
+        };
+
+        // 1. Auto-bind prefers live active controllable tab, else single controllable tab.
+        let tabs = vec![
+            mk_tab("C1-2fd12e51", true, true, "https://app.example/dash", "Dashboard"),
+            mk_tab("C2-2fd12e51", false, true, "https://docs.example", "Docs"),
+        ];
+        assert_eq!(pick_auto_bind_tab(&tabs).unwrap().tag, "C1-2fd12e51");
+
+        let with_newtab_active = vec![
+            mk_tab("C1-2fd12e51", true, false, "chrome://newtab/", "New Tab"),
+            mk_tab("C2-2fd12e51", false, true, "https://app.example/dash", "Dashboard"),
+        ];
+        assert_eq!(pick_auto_bind_tab(&with_newtab_active).unwrap().tag, "C2-2fd12e51");
+
+        let only_uncontrollable = vec![
+            mk_tab("C1-2fd12e51", true, false, "chrome://extensions/", "Extensions"),
+            mk_tab("C2-2fd12e51", false, false, "chrome://settings/", "Settings"),
+        ];
+        assert!(pick_auto_bind_tab(&only_uncontrollable).is_none());
+
+        // 2. Reproduce `2cf8` L13-L14: extension reload rotated `C1-2fd12e51` -> `C1-23d293a0` (same URL & C1- prefix).
+        let reloaded_tabs = vec![
+            mk_tab("C1-23d293a0", true, true, "https://app.example/dash", "Dashboard"),
+            mk_tab("C2-23d293a0", false, true, "https://docs.example", "Docs"),
+        ];
+        assert_eq!(
+            recover_stale_tab("C1-2fd12e51", Some("https://app.example/dash"), &reloaded_tabs, true),
+            StaleTabRecovery::Resolved("C1-23d293a0".into())
+        );
+        // Even without prior snapshot URL (e.g. only `list` ran before reload), rotated clientId + unique `C1-` prefix resolves!
+        assert_eq!(
+            recover_stale_tab("C1-2fd12e51", None, &reloaded_tabs, true),
+            StaleTabRecovery::Resolved("C1-23d293a0".into())
+        );
+
+        // 3. Different origin after reload MUST NOT silently hijack unrelated tab; returns live tab list instead!
+        let different_site_err = recover_stale_tab(
+            "C1-2fd12e51",
+            Some("https://banking.example/transfer"),
+            &reloaded_tabs,
+            true,
+        );
+        match different_site_err {
+            StaleTabRecovery::NotFound(msg) => {
+                assert!(msg.contains("C1-2fd12e51 不存在或已关闭"), "msg={msg}");
+                assert!(msg.contains("当前打开标签：") && msg.contains("C1-23d293a0") && msg.contains("C2-23d293a0"), "msg={msg}");
+            }
+            other => panic!("must not hijack different origin: {other:?}"),
+        }
+
+        // 4. Tab genuinely closed within the SAME extension session (old clientId `2fd12e51` still live) -> returns live list!
+        let same_session_tabs = vec![
+            mk_tab("C2-2fd12e51", true, true, "https://docs.example", "Docs"),
+        ];
+        match recover_stale_tab("C1-2fd12e51", None, &same_session_tabs, true) {
+            StaleTabRecovery::NotFound(msg) => {
+                assert!(msg.contains("当前打开标签：") && msg.contains("C2-2fd12e51"), "msg={msg}");
+            }
+            other => panic!("must report closed tab with live list: {other:?}"),
+        }
+
+        // 5. Destructive `close` (`allow_auto_resolve=false`) NEVER auto-resolves, always returns live tab list!
+        match recover_stale_tab("C1-2fd12e51", Some("https://app.example/dash"), &reloaded_tabs, false) {
+            StaleTabRecovery::NotFound(msg) => assert!(msg.contains("C1-23d293a0")),
+            other => panic!("close must never auto-resolve: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wait_until_conflict_detection_handles_exact_substring_and_preserves_negations() {
+        // Exact match (case-insensitive / trimmed) -> two-phase with bounded <= min(600ms, timeout/4)
+        assert!(wait_until_text_conflicts(Some("Loading"), Some("Loading")));
+        assert!(wait_until_text_conflicts(Some("  loading "), Some("LOADING")));
+        assert_eq!(wait_until_conflict_phase1_ms(Some("Loading"), Some("Loading"), 20_000), Some(600));
+        assert_eq!(wait_until_conflict_phase1_ms(Some("Loading"), Some("Loading"), 1_000), Some(250));
+
+        // Substring overlaps in either direction -> two-phase sequential wait
+        assert!(wait_until_text_conflicts(Some("Loading data..."), Some("Loading")));
+        assert!(wait_until_text_conflicts(Some("Loading"), Some("Loading...")));
+        assert!(wait_until_text_conflicts(Some("加载中"), Some("正在加载中...")));
+        assert_eq!(wait_until_conflict_phase1_ms(Some("Loading"), Some("Loading..."), 20_000), Some(600));
+
+        // Disjoint texts & valid negation pairs stay simultaneous (NO two-phase split)
+        assert!(!wait_until_text_conflicts(Some("Ready"), Some("Loading")));
+        assert!(!wait_until_text_conflicts(Some("Done"), Some("Not Done")));
+        assert!(!wait_until_text_conflicts(Some("Complete"), Some("Incomplete")));
+        assert!(!wait_until_text_conflicts(Some("完成"), Some("未完成")));
+        assert_eq!(wait_until_conflict_phase1_ms(Some("Done"), Some("Not Done"), 20_000), None);
+        assert_eq!(wait_until_conflict_phase1_ms(Some("Ready"), None, 20_000), None);
+
+        // Overlay switch detection: switching from passive tooltip to interactive Sort By dropdown marks overlayChanged=true!
+        let tip_sig = extract_overlay_sig(Some(&json!({ "kind": "tooltip", "rect": [120, 180, 450, 96] })));
+        let menu_sig = extract_overlay_sig(Some(&json!({ "kind": "popover", "rect": [620, 140, 209, 110] })));
+        assert!(overlay_sig_changed(false, None, true, menu_sig.as_ref()));
+        assert!(overlay_sig_changed(true, tip_sig.as_ref(), true, menu_sig.as_ref()));
+        assert!(!overlay_sig_changed(true, menu_sig.as_ref(), true, menu_sig.as_ref()));
+    }
+
+    #[test]
+    fn reconcile_trailing_dismiss_log_handles_settled_close_trailing_wait_and_non_trailing_guards() {
+        let region_sig = extract_overlay_sig(Some(&json!({ "kind": "popover", "rect": [300, 140, 420, 300] })));
+        let tip_sig = extract_overlay_sig(Some(&json!({ "kind": "tooltip", "rect": [958, 148, 450, 96] })));
+        let click_step = Step::Click {
+            id: Some(131),
+            target: None,
+            x: None,
+            y: None,
+            button: None,
+            clicks: None,
+        };
+
+        // 1. click(131) + dismiss where popover closed right before observe() -> reconciled!
+        let mut actions = vec![
+            "clicked [131] \"United States\"".to_string(),
+            "dismiss: overlay remained open after Escape and inert click (dismissed: false)".to_string(),
+        ];
+        let mut dismissed = Some(false);
+        assert!(reconcile_trailing_dismiss_log(
+            &[click_step.clone(), Step::Dismiss],
+            2,
+            &mut actions,
+            &mut dismissed,
+            true,
+            region_sig.as_ref(),
+            false,
+            None,
+        ));
+        assert_eq!(actions[1], cdp_direct::DISMISS_RECONCILED_LOG);
+        assert_eq!(dismissed, Some(true));
+
+        // 2. dismiss followed only by wait / wait_until -> reconciled!
+        let mut actions_wait = vec![
+            "dismiss: overlay remained open after Escape and inert click (dismissed: false)".to_string(),
+            "waited 150ms".to_string(),
+            "wait_until satisfied".to_string(),
+        ];
+        let mut dismissed_wait = Some(false);
+        assert!(reconcile_trailing_dismiss_log(
+            &[
+                Step::Dismiss,
+                Step::Wait { ms: 150 },
+                Step::WaitUntil {
+                    selector: None,
+                    text: None,
+                    gone_text: Some("Region".into()),
+                    url_contains: None,
+                    network_idle: None,
+                    timeout_ms: Some(1000),
+                },
+            ],
+            3,
+            &mut actions_wait,
+            &mut dismissed_wait,
+            true,
+            region_sig.as_ref(),
+            false,
+            None,
+        ));
+        assert_eq!(actions_wait[0], cdp_direct::DISMISS_RECONCILED_LOG);
+        assert_eq!(dismissed_wait, Some(true));
+
+        // 3. dismiss followed by a non-wait step (click) -> NOT reconciled (a later click closed it, not dismiss)!
+        let mut actions_mid = vec![
+            "dismiss: overlay remained open after Escape and inert click (dismissed: false)".to_string(),
+            "clicked [131] \"United States\"".to_string(),
+        ];
+        let mut dismissed_mid = Some(false);
+        assert!(!reconcile_trailing_dismiss_log(
+            &[Step::Dismiss, click_step.clone()],
+            2,
+            &mut actions_mid,
+            &mut dismissed_mid,
+            true,
+            region_sig.as_ref(),
+            false,
+            None,
+        ));
+        assert!(actions_mid[0].contains("(dismissed: false)"));
+        assert_eq!(dismissed_mid, Some(false));
+
+        // 4. Standalone dismiss where popover switched to underlying tooltip -> reconciled!
+        let mut actions_switch = vec![
+            "dismiss: overlay remained open after Escape and inert click (dismissed: false)".to_string(),
+        ];
+        let mut dismissed_switch = Some(false);
+        assert!(reconcile_trailing_dismiss_log(
+            &[Step::Dismiss],
+            1,
+            &mut actions_switch,
+            &mut dismissed_switch,
+            true,
+            region_sig.as_ref(),
+            true,
+            tip_sig.as_ref(),
+        ));
+        assert_eq!(actions_switch[0], cdp_direct::DISMISS_RECONCILED_LOG);
+        assert_eq!(dismissed_switch, Some(true));
+
+        // 5. click(open) + dismiss where newly opened popover is STILL open (only differs from prior tooltip) -> NOT falsely reconciled!
+        let mut actions_still = vec![
+            "clicked [131] \"Sort By\"".to_string(),
+            "dismiss: overlay remained open after Escape and inert click (dismissed: false)".to_string(),
+        ];
+        let mut dismissed_still = Some(false);
+        assert!(!reconcile_trailing_dismiss_log(
+            &[click_step, Step::Dismiss],
+            2,
+            &mut actions_still,
+            &mut dismissed_still,
+            true,
+            tip_sig.as_ref(),
+            true,
+            region_sig.as_ref(),
+        ));
+        assert!(actions_still[1].contains("(dismissed: false)"));
+        assert_eq!(dismissed_still, Some(false));
+
+        // 6. No overlay open before dismiss & skipped-click message -> NOT reconciled!
+        let mut actions_none = vec![
+            "dismiss: no safe inert blank point found after Escape; skipped click (dismissed: false)".to_string(),
+        ];
+        let mut dismissed_none = Some(false);
+        assert!(!reconcile_trailing_dismiss_log(
+            &[Step::Dismiss],
+            1,
+            &mut actions_none,
+            &mut dismissed_none,
+            false,
+            None,
+            false,
+            None,
+        ));
+        assert!(actions_none[0].contains("(dismissed: false)"));
+        assert_eq!(dismissed_none, Some(false));
+    }
+
+    #[test]
+    fn list_query_matches_tab_tag_recovers_stale_tag_and_open_accepts_about_blank() {
+        let mk_tab = |tag: &str, active: bool, controllable: bool, url: &str, title: &str| TabInfo {
+            tag: tag.into(),
+            title: title.into(),
+            url: url.into(),
+            active,
+            incognito: false,
+            loading: false,
+            controllable,
+            opener_tag: None,
+        };
+
+        let live_tabs = vec![
+            mk_tab("C1-2fd12e51", true, true, "https://databrain.example/us", "DataBrain US"),
+            mk_tab("C2-2fd12e51", false, true, "https://docs.example/guide", "Docs"),
+            mk_tab("H1", false, true, "https://headless.example/", "Headless"),
+        ];
+
+        // 1. Direct `t.tag` matching (exact + case-insensitive) in both Real Chrome (`C1-...`) and Headless (`H1`)!
+        let hit_exact = filter_tabs_with_query(&live_tabs, "C1-2fd12e51", None);
+        assert_eq!(hit_exact.tabs.len(), 1);
+        assert_eq!(hit_exact.tabs[0].tag, "C1-2fd12e51");
+        assert_eq!(hit_exact.rebound_from, None);
+        assert!(!hit_exact.include_all_tabs);
+
+        let hit_lower = filter_tabs_with_query(&live_tabs, "c2-2fd12e51", None);
+        assert_eq!(hit_lower.tabs.len(), 1);
+        assert_eq!(hit_lower.tabs[0].tag, "C2-2fd12e51");
+
+        let hit_headless = filter_tabs_with_query(&live_tabs, "h1", None);
+        assert_eq!(hit_headless.tabs.len(), 1);
+        assert_eq!(hit_headless.tabs[0].tag, "H1");
+
+        // 2. Post-reload stale-tag recovery (`C1-oldclient` -> `C1-2fd12e51`) returns rebound tab + `reboundFrom`!
+        let rebound = filter_tabs_with_query(&live_tabs, "C1-deadbeef", None);
+        assert_eq!(rebound.tabs.len(), 1);
+        assert_eq!(rebound.tabs[0].tag, "C1-2fd12e51");
+        assert_eq!(rebound.rebound_from.as_deref(), Some("C1-deadbeef"));
+        assert!(!rebound.include_all_tabs);
+
+        // 3. Closed or origin-mismatched `C<n>-<client>` query returns empty `tabs` + `include_all_tabs = true` (`allTabs`)!
+        let closed_same_client = filter_tabs_with_query(&live_tabs, "C9-2fd12e51", None);
+        assert!(closed_same_client.tabs.is_empty());
+        assert_eq!(closed_same_client.rebound_from, None);
+        assert!(closed_same_client.include_all_tabs);
+
+        let wrong_origin = filter_tabs_with_query(
+            &live_tabs,
+            "C1-deadbeef",
+            Some("https://other-origin.example/page"),
+        );
+        assert!(wrong_origin.tabs.is_empty());
+        assert!(wrong_origin.include_all_tabs);
+
+        // 4. Ordinary keyword miss does NOT set `include_all_tabs`.
+        let keyword_miss = filter_tabs_with_query(&live_tabs, "nonexistent-keyword", None);
+        assert!(keyword_miss.tabs.is_empty());
+        assert!(!keyword_miss.include_all_tabs);
+
+        // 5. `normalize_open_url` allows `about:blank` case-insensitively while rejecting unsafe schemes!
+        assert_eq!(normalize_open_url(None).unwrap(), None);
+        assert_eq!(normalize_open_url(Some("about:blank")).unwrap().as_deref(), Some("about:blank"));
+        assert_eq!(normalize_open_url(Some("ABOUT:BLANK")).unwrap().as_deref(), Some("about:blank"));
+        assert_eq!(normalize_open_url(Some("  About:Blank ")).unwrap().as_deref(), Some("about:blank"));
+        assert_eq!(normalize_open_url(Some("https://example.com")).unwrap().as_deref(), Some("https://example.com/"));
+        assert!(normalize_open_url(Some("javascript:alert(1)")).is_err());
+    }
+
+    #[test]
+    fn maybe_rank_debug_network_response_is_idempotent_and_cleans_unranked_worker_payloads() {
+        let mut legacy = json!({
+            "tab": "C1",
+            "network": {
+                "total": 2,
+                "items": [
+                    { "requestId": "1", "method": "POST", "url": "https://rum.example/p?from=chart_type=bar", "type": "Ping", "status": 204 },
+                    { "requestId": "2", "method": "GET", "url": "https://api.example/v1/chart", "type": "Fetch", "status": 200 }
+                ]
+            }
+        });
+        maybe_rank_debug_network_response(&mut legacy, "network", Some("chart"), None, 100, None);
+        assert_eq!(legacy["network"]["total"], 1);
+        assert_eq!(legacy["network"]["rawTotal"], 2);
+        assert_eq!(legacy["network"]["omittedQueryOnly"], 1);
+        assert_eq!(legacy["network"]["omittedBeacons"], 1);
+        assert_eq!(legacy["network"]["items"][0]["requestId"], "2");
+
+        // Re-running on an already-ranked payload keeps metadata untouched.
+        let snapshot = legacy.clone();
+        maybe_rank_debug_network_response(&mut legacy, "network", Some("chart"), None, 100, None);
+        assert_eq!(legacy, snapshot);
+    }
+
+    #[test]
+    fn collect_enabled_actions_reports_factual_disabled_to_enabled_on_same_url() {
+        let base_url = "https://analytics.example/ActiveUsers?sort_name=dau&order=desc";
+        let prev_items = vec![
+            json!({ "id": 15, "role": "button", "name": "Confirm", "disabled": true, "rect": [300, 230, 88, 30] }),
+            json!({ "id": 16, "role": "button", "name": "Reset", "disabled": true, "rect": [200, 230, 70, 30] }),
+            json!({ "id": 17, "role": "submit", "name": "生成报表", "disabled": true, "rect": [520, 230, 90, 30] }),
+            json!({ "id": 18, "role": "button", "name": "", "disabled": true, "rect": [630, 230, 32, 30] }),
+            json!({ "id": 19, "role": "button", "name": "Export", "disabled": false, "rect": [680, 230, 80, 30] }),
+            json!({ "id": 20, "role": "button", "name": "Still Off", "disabled": true, "rect": [780, 230, 80, 30] }),
+        ];
+        let prev = extract_button_states(&prev_items, 0.0);
+
+        // Confirm remounts [15] -> [153] (+2px), Reset/生成报表/icon-only enable, Export stayed enabled, Still Off stayed disabled.
+        let curr_items = vec![
+            json!({ "id": 153, "role": "button", "name": "Confirm", "disabled": false, "rect": [302, 230, 88, 30] }),
+            json!({ "id": 16, "role": "button", "name": "Reset", "disabled": false, "rect": [200, 230, 70, 30] }),
+            json!({ "id": 17, "role": "button", "name": "生成报表", "disabled": false, "rect": [520, 230, 90, 30] }),
+            json!({ "id": 180, "role": "button", "name": "", "disabled": false, "rect": [630, 230, 32, 30] }),
+            json!({ "id": 19, "role": "button", "name": "Export", "disabled": false, "rect": [680, 230, 80, 30] }),
+            json!({ "id": 20, "role": "button", "name": "Still Off", "disabled": true, "rect": [780, 230, 80, 30] }),
+        ];
+        let curr = extract_button_states(&curr_items, 0.0);
+
+        let enabled = collect_enabled_actions(base_url, &prev, base_url, &curr);
+        assert_eq!(
+            enabled,
+            vec![
+                "[153] button \"Confirm\" (was disabled)",
+                "[16] button \"Reset\" (was disabled)",
+                "[17] button \"生成报表\" (was disabled)",
+                "[180] button \"\" (was disabled)",
+            ]
+        );
+
+        // Fragment-only hash change keeps same origin+pathname+query.
+        assert_eq!(
+            collect_enabled_actions(base_url, &prev, &format!("{base_url}#section"), &curr).len(),
+            4
+        );
+        // Query or pathname change suppresses diff cleanly.
+        assert!(collect_enabled_actions(
+            base_url,
+            &prev,
+            "https://analytics.example/ActiveUsers?sort_name=download&order=asc",
+            &curr,
+        )
+        .is_empty());
+        assert!(collect_enabled_actions(
+            base_url,
+            &prev,
+            "https://analytics.example/Downloads?sort_name=dau&order=desc",
+            &curr,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn compute_elements_diff_pins_remounted_disabled_to_enabled_before_40_line_cap_and_overlay_hint_is_honest() {
+        let mut prev = vec![(15, "[15] button \"Confirm\" disabled @(344,245)".to_string())];
+        let mut curr = Vec::new();
+        for i in 200..255u32 {
+            curr.push((i, format!("[{i}] link \"Row {i}\" @(100,{})", 300 + (i - 200) * 10)));
+        }
+        curr.push((153, "[153] button \"Confirm\" @(344,245)".to_string()));
+        prev.push((99, "[99] link \"Old\" @(50,50)".to_string()));
+
+        let diff = compute_elements_diff(&prev, &curr).expect("diff");
+        let first_line = diff.lines().next().expect("first line");
+        assert!(
+            first_line.starts_with("~ [153] button \"Confirm\" (was [15] disabled)"),
+            "remounted disabled->enabled must be pinned at line 0, got: {first_line}"
+        );
+        assert!(!diff.contains("+ [153] button \"Confirm\""), "must not duplicate + line");
+        assert!(!diff.contains("- [15] button \"Confirm\""), "must not duplicate - line");
+        assert!(diff.contains("more changes"), "40-line cap still applies to remaining diff");
+
+        // Overlay hint: suppressed on tooltips & confirm overlays; compact dismiss hint on popovers.
+        let tooltip = json!({ "kind": "tooltip", "hasConfirm": false, "outsidePoint": [50, 50] });
+        assert_eq!(build_overlay_hint(&tooltip), None);
+
+        let with_confirm = json!({ "kind": "dialog", "hasConfirm": true, "outsidePoint": [50, 50] });
+        assert_eq!(build_overlay_hint(&with_confirm), None);
+
+        let popover = json!({ "kind": "popover", "hasConfirm": false, "outsidePoint": [50, 50] });
+        let hint = build_overlay_hint(&popover).expect("popover hint");
+        assert!(hint.contains("op=\"dismiss\"") && hint.contains("@(50,50)") && hint.contains("收起"), "hint={hint}");
+        assert!(hint.chars().count() <= 40, "overlay hint should stay compact, got: {hint}");
     }
 }

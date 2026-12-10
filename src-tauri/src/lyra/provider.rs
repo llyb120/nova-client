@@ -30,7 +30,10 @@ pub(crate) fn reset_response_state(session_id: &str) {
 /// Read these from ResolvedModel.extra_options; never forward them to an upstream API.
 /// supportsPreviousResponseId is a retired switch: ignored, but still stripped so old configs don't 400.
 pub(super) fn client_only_option(key: &str) -> bool {
-    matches!(key, "tokenizer" | "responsesContinuation" | "supportsPreviousResponseId")
+    matches!(
+        key,
+        "tokenizer" | "responsesContinuation" | "supportsPreviousResponseId" | "visualWireMode"
+    )
 }
 
 fn native_transport_model(model: &ResolvedModel) -> ResolvedModel {
@@ -146,11 +149,23 @@ fn is_zoom_crop(metadata: &Value) -> bool {
         || metadata.get("zoom").is_some_and(|v| !v.is_null())
         || metadata.get("crop").is_some_and(|v| !v.is_null())
         || metadata.get("cropped") == Some(&Value::Bool(true))
+        || metadata
+            .get("zoomNotice")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
 }
 
 fn zoom_crop_warning(metadata: &Value) -> Option<String> {
     if !is_zoom_crop(metadata) {
         return None;
+    }
+    if let Some(notice) = metadata
+        .get("zoomNotice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(notice.to_string());
     }
     let w = metadata.get("pixelWidth").and_then(Value::as_u64);
     let h = metadata.get("pixelHeight").and_then(Value::as_u64);
@@ -175,7 +190,19 @@ fn screenshot_caption(message: &Value, embeds: &[Embed]) -> String {
                 }
             }
             let mut metadata = Map::new();
-            for key in ["imageId", "x", "y", "monitorId", "pixelWidth", "pixelHeight", "frame", "region"] {
+            for key in [
+                "imageId",
+                "x",
+                "y",
+                "monitorId",
+                "pixelWidth",
+                "pixelHeight",
+                "frame",
+                "region",
+                "parentSnapshotId",
+                "parentImageRect",
+                "parentRect",
+            ] {
                 if let Some(value) = image.get(key).filter(|v| !v.is_null()) {
                     metadata.insert(key.into(), value.clone());
                 }
@@ -211,6 +238,8 @@ pub(super) enum Embed {
     UnchangedRef,
     /// Image file was missing/unreadable on disk; do not emit ghost UnchangedRef or misaligned caption.
     Missing,
+    /// Historical slot stays 100% immutable text-only; active keyframes are delivered in trailing `EphemeralVisualWindow`.
+    EphemeralTail,
     /// Actively embedded image.
     Image,
 }
@@ -219,12 +248,22 @@ fn detail_images(message: &Value) -> &[Value] {
     message.pointer("/details/images").and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
-/// Minimum distinct latest full screenshots preserved per (tool, frameStream) after a batch eviction.
+/// Minimum distinct latest full screenshots preserved per (tool, frameStream) after a batch eviction
+/// (used by inline bucketed history mode).
 pub(super) const KEEP_FRAMES: usize = 2;
+/// Latest distinct full screenshots preserved per active (tool, frameStream) inside the trailing
+/// uncached `EphemeralVisualWindow` (`ephemeral_tail`). Keeping only the single latest frame per
+/// active surface halves per-turn uncached vision prefill without touching historical KV prefixes.
+pub(super) const EPHEMERAL_TAIL_KEEP_FRAMES: usize = 1;
+/// Maximum number of tool turns an invalidated stream's keyframe remains in `ephemeral_tail`
+/// (marked `[INVALIDATED SNAPSHOT — do not target directly]`) before being omitted completely.
+const EPHEMERAL_TAIL_INVALIDATED_MAX_STALE_TURNS: usize = 2;
 /// Batch eviction quantum: distinct frames accumulate up to `MAX_ACTIVE_FRAMES` (6) with zero
 /// historical prefix mutation, then evict in batches of 4 to protect LLM Prompt KV Cache.
 pub(super) const FRAME_EVICT_STEP: usize = 4;
 pub(super) const MAX_ACTIVE_FRAMES: usize = KEEP_FRAMES + FRAME_EVICT_STEP;
+/// Global hard ceiling on total active visual stream frames across all tabs/monitors in a single turn.
+pub(super) const MAX_TOTAL_ACTIVE_FRAMES: usize = 10;
 
 pub(super) fn frame_evict_count(distinct_count: usize) -> usize {
     if distinct_count <= MAX_ACTIVE_FRAMES {
@@ -234,17 +273,59 @@ pub(super) fn frame_evict_count(distinct_count: usize) -> usize {
     }
 }
 
+/// Whether this model/request uses the Zero-Mutation `EphemeralVisualWindow` (`O1`):
+/// historical visual `toolResult`s remain 100% immutable structured text forever, while `<=2` active
+/// keyframes per surface (`<=10` total) are delivered in a trailing ephemeral window *after* cache breakpoints.
+/// Automatically yields to `Bucketed` when stateful `openai-responses` `previous_response_id` (`store=true`) is active.
+pub(super) fn is_ephemeral_visual_tail(model: &ResolvedModel) -> bool {
+    if !model.supports_images {
+        return false;
+    }
+    let stateful_responses = model.api == "openai-responses"
+        && model.extra_options.get("responsesContinuation").and_then(Value::as_str) == Some("auto")
+        && model.extra_options.get("store") == Some(&Value::Bool(true))
+        && model.local_auth.is_none()
+        && !model.extra_options.contains_key("previous_response_id");
+    if stateful_responses {
+        return false;
+    }
+    model
+        .extra_options
+        .get("visualWireMode")
+        .and_then(Value::as_str)
+        == Some("ephemeral_tail")
+}
+
+/// Canonical visual tool family for a `toolResult` message (`"chrome" | "jianlai" | "webview"`).
+fn visual_tool_family(message: &Value) -> Option<&'static str> {
+    if message["role"] != "toolResult" {
+        return None;
+    }
+    let raw = message["toolName"].as_str()?;
+    if crate::browser::tools::is_tool(raw) || raw == "chrome" {
+        Some("chrome")
+    } else if crate::jianlai_tools::is_tool(raw) || raw == "jianlai" {
+        Some("jianlai")
+    } else if raw == "webview" {
+        Some("webview")
+    } else {
+        None
+    }
+}
+
 /// Chrome/webview/剑来截图的 (toolName, frameStream)：流按工具隔离，缺少流标记或带 frame 的只读中间图不参与。
 pub(super) fn frame_of<'a>(message: &'a Value, image: &'a Value) -> Option<(&'a str, &'a str)> {
-    let tool = message["toolName"].as_str()?;
-    let tool = if crate::browser::tools::is_tool(tool) { "chrome" } else if crate::jianlai_tools::is_tool(tool) { "jianlai" } else { tool };
-    if message["role"] != "toolResult" || !matches!(tool, "chrome" | "webview" | "jianlai") || image.get("frame").is_some() { return None; }
+    let tool = visual_tool_family(message)?;
+    if image.get("frame").is_some() {
+        return None;
+    }
     Some((tool, image["frameStream"].as_str()?))
 }
 
-/// 分桶批淘汰 + 前向 `unchanged` 去重：
+/// 分桶批淘汰 + 前向 `unchanged` 去重 + 多流全局 `MAX_TOTAL_ACTIVE_FRAMES` 上限：
 /// - `unchanged=true` 或复用上一张活跃图路径时，保留历史旧图不动、新消息不重复嵌图（`UnchangedRef`），零前缀改写；
 /// - 不同内容帧先累积到 `MAX_ACTIVE_FRAMES`（6 张）不改动前缀，超限时按 `FRAME_EVICT_STEP`（4 张）整批淘汰旧图；
+/// - 多标签/多显示器并发超过 `MAX_TOTAL_ACTIVE_FRAMES`（10 张）时，按全局时间序淘汰最旧的非末帧（必要时淘汰最旧流）；
 /// - 未分组图片（普通工具图片、局部截图、只读滚屏中间帧）始终留在原位。
 pub(super) fn tool_image_embeds(messages: &[Value]) -> Vec<Vec<Embed>> {
     struct StreamEntry<'a> {
@@ -269,10 +350,40 @@ pub(super) fn tool_image_embeds(messages: &[Value]) -> Vec<Vec<Embed>> {
             }
         }
     }
+    let mut active_stream_frames: Vec<(usize, usize, bool)> = Vec::new();
     for entries in streams.values() {
         let evict = frame_evict_count(entries.len());
         for entry in &entries[..evict] {
             embeds[entry.mi][entry.ii] = Embed::Omit;
+        }
+        let surviving = &entries[evict..];
+        for (idx, entry) in surviving.iter().enumerate() {
+            let is_latest_in_stream = idx + 1 == surviving.len();
+            active_stream_frames.push((entry.mi, entry.ii, is_latest_in_stream));
+        }
+    }
+    if active_stream_frames.len() > MAX_TOTAL_ACTIVE_FRAMES {
+        active_stream_frames.sort_by_key(|&(mi, ii, _)| (mi, ii));
+        let mut excess = active_stream_frames.len() - MAX_TOTAL_ACTIVE_FRAMES;
+        // Pass 1: evict oldest non-latest frames across streams first so every active surface keeps >=1 frame.
+        for &(mi, ii, is_latest) in &active_stream_frames {
+            if excess == 0 {
+                break;
+            }
+            if !is_latest {
+                embeds[mi][ii] = Embed::Omit;
+                excess -= 1;
+            }
+        }
+        // Pass 2: if >10 distinct streams exist simultaneously, evict oldest streams to honor hard cap.
+        for &(mi, ii, is_latest) in &active_stream_frames {
+            if excess == 0 {
+                break;
+            }
+            if is_latest && embeds[mi][ii] == Embed::Image {
+                embeds[mi][ii] = Embed::Omit;
+                excess -= 1;
+            }
         }
     }
     embeds
@@ -346,7 +457,45 @@ pub(crate) fn is_payload_too_large(error: &str) -> bool {
 
 /// Reconcile `tool_image_embeds` against actual disk availability so deleted screenshot files never
 /// produce ghost `UnchangedRef` hints or caption-to-image index drift.
+/// When `is_ephemeral_visual_tail(model)` (`O1`) is active, historical stream slots use deterministic,
+/// history-invariant `EphemeralTail` / `UnchangedRef` / `Missing` markers (zero in-place eviction mutations!).
 fn wire_image_embeds(messages: &[Value], model: &ResolvedModel) -> Vec<Vec<Embed>> {
+    if is_ephemeral_visual_tail(model) {
+        let mut embeds: Vec<Vec<Embed>> = messages
+            .iter()
+            .map(|m| vec![Embed::Image; detail_images(m).len()])
+            .collect();
+        let mut stream_has_prior: HashMap<(&str, &str), bool> = HashMap::new();
+        for (mi, message) in messages.iter().enumerate() {
+            for (ii, image) in detail_images(message).iter().enumerate() {
+                let Some(frame) = frame_of(message, image) else {
+                    // Loose non-stream images (`zoom` crops without `frameStream`, etc.) stay inline.
+                    if let Some(p) = image["path"].as_str().filter(|s| !s.is_empty()) {
+                        if !std::path::Path::new(p).is_file() {
+                            embeds[mi][ii] = Embed::Missing;
+                        }
+                    }
+                    continue;
+                };
+                let path = image["path"].as_str().filter(|s| !s.is_empty());
+                let readable = path.is_some_and(|p| std::path::Path::new(p).is_file());
+                let marked_unchanged = image["unchanged"] == true;
+                let prior_ok = stream_has_prior.get(&frame) == Some(&true);
+                if marked_unchanged && prior_ok {
+                    embeds[mi][ii] = Embed::UnchangedRef;
+                } else if readable {
+                    embeds[mi][ii] = Embed::EphemeralTail;
+                    stream_has_prior.insert(frame, true);
+                } else if path.is_some() {
+                    embeds[mi][ii] = Embed::Missing;
+                } else {
+                    embeds[mi][ii] = Embed::EphemeralTail;
+                }
+            }
+        }
+        return embeds;
+    }
+
     let mut embeds = tool_image_embeds(messages);
     if !model.supports_images {
         return embeds;
@@ -387,11 +536,370 @@ fn wire_image_embeds(messages: &[Value], model: &ResolvedModel) -> Vec<Vec<Embed
                         }
                     }
                 }
-                Embed::Omit | Embed::Missing => {}
+                Embed::Omit | Embed::Missing | Embed::EphemeralTail => {}
             }
         }
     }
     embeds
+}
+
+/// Assigns each `toolResult` message a monotonic logical tool-turn index (`0..total_turns`).
+/// Contiguous `toolResult` messages immediately following an `assistant` message with `>= 2`
+/// `toolCall` blocks share one parallel batch index; consecutive `toolResult` messages without
+/// a multi-call `assistant` header advance the turn counter individually.
+fn assign_tool_turn_ids(messages: &[Value]) -> (Vec<Option<usize>>, usize) {
+    let mut ids = vec![None; messages.len()];
+    let mut next_turn = 0usize;
+    let mut i = 0usize;
+    while i < messages.len() {
+        if messages[i]["role"] != "toolResult" {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < messages.len() && messages[i]["role"] == "toolResult" {
+            i += 1;
+        }
+        let run_end = i;
+        let is_parallel_assistant_batch = run_end - run_start > 1
+            && run_start > 0
+            && messages[run_start - 1]["role"] == "assistant"
+            && messages[run_start - 1]["content"]
+                .as_array()
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("toolCall"))
+                        .count()
+                        >= 2
+                });
+        if is_parallel_assistant_batch {
+            for slot in &mut ids[run_start..run_end] {
+                *slot = Some(next_turn);
+            }
+            next_turn += 1;
+        } else {
+            for slot in &mut ids[run_start..run_end] {
+                *slot = Some(next_turn);
+                next_turn += 1;
+            }
+        }
+    }
+    (ids, next_turn)
+}
+
+fn tool_result_text_contains_any(message: &Value, needles: &[&str]) -> bool {
+    if let Some(s) = message.get("content").and_then(Value::as_str) {
+        if needles.iter().any(|n| s.contains(n)) {
+            return true;
+        }
+    }
+    if let Some(arr) = message.get("content").and_then(Value::as_array) {
+        for block in arr {
+            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                if needles.iter().any(|n| t.contains(n)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_tool_call_args<'a>(messages: &'a [Value], result_mi: usize) -> Option<&'a Value> {
+    let call_id = messages[result_mi]
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    for msg in messages[..result_mi].iter().rev() {
+        if msg["role"] != "assistant" {
+            continue;
+        }
+        if let Some(arr) = msg["content"].as_array() {
+            for block in arr {
+                if block.get("type").and_then(Value::as_str) == Some("toolCall")
+                    && block.get("id").and_then(Value::as_str) == Some(call_id)
+                {
+                    return block.get("arguments");
+                }
+            }
+        }
+        break;
+    }
+    None
+}
+
+/// Returns `true` when `message` is a visual `toolResult` indicating the tool's prior snapshot was
+/// invalidated (`observation_required`, explicit invalidation text, or `isError: true` on a
+/// `view`/`activate` call).
+fn is_snapshot_invalidating_tool_result(messages: &[Value], mi: usize) -> bool {
+    let message = &messages[mi];
+    if visual_tool_family(message).is_none() {
+        return false;
+    }
+    if message.pointer("/details/errorCode").and_then(Value::as_str) == Some("observation_required")
+        || message.pointer("/details/invalidationReason").and_then(Value::as_str).is_some()
+    {
+        return true;
+    }
+    if tool_result_text_contains_any(
+        message,
+        &["observation_required", "先前快照已失效", "快照在截图后被"],
+    ) {
+        return true;
+    }
+    let is_error = message.get("isError").and_then(Value::as_bool) == Some(true);
+    if !is_error {
+        return false;
+    }
+    let raw_tool = message["toolName"].as_str().unwrap_or_default();
+    match raw_tool {
+        "jianlai_view" | "jianlai_activate" | "browser_view" => true,
+        "jianlai_windows" => {
+            // Treat `activate`, `observe: true`, or calls without an inspectable assistant toolCall as invalidating;
+            // skip pure read-only `list` without `observe: true`.
+            match find_tool_call_args(messages, mi) {
+                Some(args) => {
+                    let act = args.get("action").and_then(Value::as_str).unwrap_or_default();
+                    let obs = args.get("observe").and_then(Value::as_bool) == Some(true);
+                    act == "activate" || obs || (act.is_empty() && args.get("windowId").is_some())
+                }
+                None => true,
+            }
+        }
+        "jianlai" => match find_tool_call_args(messages, mi) {
+            Some(args) => matches!(
+                args.get("operation").and_then(Value::as_str),
+                Some("activate" | "screenshot" | "view")
+            ) || args.get("observe").and_then(Value::as_bool) == Some(true),
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+/// Collect active visual stream keyframes (`<= EPHEMERAL_TAIL_KEEP_FRAMES` per `(tool, frameStream)`,
+/// globally capped at `<= MAX_TOTAL_ACTIVE_FRAMES`) for the trailing `EphemeralVisualWindow` (`O1`).
+///
+/// Staleness & cross-tool suppression:
+/// - Drops a `(tool, frameStream)` once a *different* visual tool family (`chrome` vs `jianlai` vs
+///   `webview`) has produced a strictly newer image frame in a later tool turn.
+/// - Tracks same-tool invalidations (`observation_required` or `isError: true` on `activate`/`view`)
+///   strictly after a stream's latest frame: marks the frame `[INVALIDATED SNAPSHOT — do not target directly]`
+///   while `<= 2` tool turns stale, and omits it completely once `> 2` tool turns stale.
+/// - Tags any trailing keyframe whose `mi` is NOT in the immediately preceding `toolResult` batch with
+///   an explicit `[HISTORICAL keyframe from earlier call — ...]` banner so models never mistake a
+///   re-injected older image for a fresh screenshot after a failed or non-image call.
+///
+/// Returns `(header_caption, loaded_images)` entries in chronological order.
+fn ephemeral_visual_window_items(messages: &[Value], model: &ResolvedModel) -> Vec<(String, Vec<Value>)> {
+    if !is_ephemeral_visual_tail(model) {
+        return Vec::new();
+    }
+    struct Cand<'a> {
+        mi: usize,
+        ii: usize,
+        path: &'a str,
+        last_seen_mi: usize,
+        last_seen_turn: usize,
+    }
+    let (turn_ids, total_turns) = assign_tool_turn_ids(messages);
+    let latest_batch_turn = messages
+        .last()
+        .is_some_and(|m| m["role"] == "toolResult")
+        .then(|| total_turns.checked_sub(1))
+        .flatten();
+
+    let mut streams: HashMap<(&str, &str), Vec<Cand<'_>>> = HashMap::new();
+    let mut latest_image_by_tool: HashMap<&str, (usize, usize)> = HashMap::new(); // tool -> (turn_id, mi)
+    let mut latest_invalidation_by_tool: HashMap<&str, usize> = HashMap::new(); // tool -> mi
+
+    for (mi, message) in messages.iter().enumerate() {
+        let Some(turn_id) = turn_ids[mi] else { continue };
+        let mut produced_valid_image = false;
+        for (ii, image) in detail_images(message).iter().enumerate() {
+            let Some(frame) = frame_of(message, image) else { continue };
+            let marked_unchanged = image["unchanged"] == true;
+            let path = image["path"].as_str().filter(|s| !s.is_empty());
+            if marked_unchanged {
+                if let Some(last) = streams.get_mut(&frame).and_then(|v| v.last_mut()) {
+                    produced_valid_image = true;
+                    latest_image_by_tool.insert(frame.0, (turn_id, mi));
+                    last.last_seen_mi = mi;
+                    last.last_seen_turn = turn_id;
+                    continue;
+                }
+            }
+            let Some(path) = path else { continue };
+            if !std::path::Path::new(path).is_file() {
+                continue;
+            }
+            produced_valid_image = true;
+            latest_image_by_tool.insert(frame.0, (turn_id, mi));
+            let entries = streams.entry(frame).or_default();
+            let repeats_prior = entries.last().is_some_and(|last| last.path == path);
+            if repeats_prior {
+                if let Some(last) = entries.last_mut() {
+                    last.last_seen_mi = mi;
+                    last.last_seen_turn = turn_id;
+                }
+            } else {
+                entries.push(Cand {
+                    mi,
+                    ii,
+                    path,
+                    last_seen_mi: mi,
+                    last_seen_turn: turn_id,
+                });
+            }
+        }
+        if !produced_valid_image && is_snapshot_invalidating_tool_result(messages, mi) {
+            if let Some(tool) = visual_tool_family(message) {
+                latest_invalidation_by_tool.insert(tool, mi);
+            }
+        }
+    }
+
+    struct Selected {
+        mi: usize,
+        ii: usize,
+        is_latest: bool,
+        invalidated: bool,
+        confirmed_unchanged_in_latest_batch: bool,
+    }
+
+    // Keep `<= EPHEMERAL_TAIL_KEEP_FRAMES` (1) latest keyframe per active non-suppressed surface,
+    // then enforce `MAX_TOTAL_ACTIVE_FRAMES` (10).
+    let mut selected: Vec<Selected> = Vec::new();
+    for (&(tool, _stream), entries) in &streams {
+        let Some(newest) = entries.last() else { continue };
+        // Rule (i): Suppress stale stream once a different visual tool produced a strictly newer
+        // image frame in a later tool turn.
+        let superseded_by_other_tool =
+            latest_image_by_tool
+                .iter()
+                .any(|(&other_tool, &(other_turn, other_mi))| {
+                    other_tool != tool
+                        && other_turn > newest.last_seen_turn
+                        && other_mi > newest.last_seen_mi
+                });
+        if superseded_by_other_tool {
+            continue;
+        }
+        // Rule (ii): Check whether a strictly newer call to the same tool invalidated its snapshot.
+        let invalidated = latest_invalidation_by_tool
+            .get(tool)
+            .is_some_and(|&inv_mi| inv_mi > newest.last_seen_mi);
+        let stale_tool_turns = total_turns.saturating_sub(newest.last_seen_turn + 1);
+        if invalidated && stale_tool_turns > EPHEMERAL_TAIL_INVALIDATED_MAX_STALE_TURNS {
+            continue;
+        }
+        let start = entries.len().saturating_sub(EPHEMERAL_TAIL_KEEP_FRAMES);
+        let tail = &entries[start..];
+        for (idx, c) in tail.iter().enumerate() {
+            let confirmed_unchanged_in_latest_batch = !invalidated
+                && c.last_seen_mi != c.mi
+                && latest_batch_turn.is_some_and(|lt| c.last_seen_turn == lt);
+            selected.push(Selected {
+                mi: c.mi,
+                ii: c.ii,
+                is_latest: idx + 1 == tail.len(),
+                invalidated,
+                confirmed_unchanged_in_latest_batch,
+            });
+        }
+    }
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    selected.sort_by_key(|s| (s.mi, s.ii));
+    if selected.len() > MAX_TOTAL_ACTIVE_FRAMES {
+        let mut excess = selected.len() - MAX_TOTAL_ACTIVE_FRAMES;
+        let mut drop_flags = vec![false; selected.len()];
+        for (k, s) in selected.iter().enumerate() {
+            if excess == 0 {
+                break;
+            }
+            if !s.is_latest {
+                drop_flags[k] = true;
+                excess -= 1;
+            }
+        }
+        for (k, s) in selected.iter().enumerate() {
+            if excess == 0 {
+                break;
+            }
+            if s.is_latest && !drop_flags[k] {
+                drop_flags[k] = true;
+                excess -= 1;
+            }
+        }
+        let mut kept = Vec::with_capacity(MAX_TOTAL_ACTIVE_FRAMES);
+        for (item, dropped) in selected.into_iter().zip(drop_flags) {
+            if !dropped {
+                kept.push(item);
+            }
+        }
+        selected = kept;
+    }
+
+    let mut by_msg: std::collections::BTreeMap<usize, (Vec<usize>, bool, bool)> =
+        std::collections::BTreeMap::new();
+    for s in selected {
+        let entry = by_msg.entry(s.mi).or_insert_with(|| (Vec::new(), false, true));
+        entry.0.push(s.ii);
+        entry.1 |= s.invalidated;
+        entry.2 &= s.confirmed_unchanged_in_latest_batch;
+    }
+
+    let mut out = Vec::with_capacity(by_msg.len());
+    for (mi, (active_iis, invalidated, confirmed_unchanged_in_latest_batch)) in by_msg {
+        let message = &messages[mi];
+        let imgs = detail_images(message);
+        let mut mask = vec![Embed::Omit; imgs.len()];
+        for &ii in &active_iis {
+            if ii < mask.len() {
+                mask[ii] = Embed::Image;
+            }
+        }
+        let snapshot = message.pointer("/details/snapshotId").and_then(Value::as_str);
+        let mut loaded = Vec::new();
+        for &ii in &active_iis {
+            if let Some(meta) = imgs.get(ii) {
+                if let Some(path) = meta["path"].as_str() {
+                    if let Some((mime, b64)) = read_image_base64_cached(path) {
+                        loaded.push(json!({
+                            "type": "image",
+                            "mimeType": mime,
+                            "data": b64.as_str(),
+                            "caption": format_image_caption(Some(meta), snapshot, path),
+                        }));
+                    }
+                }
+            }
+        }
+        if !loaded.is_empty() {
+            let base_header = screenshot_caption(message, &mask);
+            let in_latest_batch = latest_batch_turn.is_some() && turn_ids[mi] == latest_batch_turn;
+            let mut prefixes: Vec<&'static str> = Vec::with_capacity(2);
+            if invalidated {
+                prefixes.push("[INVALIDATED SNAPSHOT — do not target directly]");
+            }
+            if !in_latest_batch {
+                if confirmed_unchanged_in_latest_batch {
+                    prefixes.push("[HISTORICAL keyframe from earlier call — latest tool call confirmed screen unchanged]");
+                } else {
+                    prefixes.push("[HISTORICAL keyframe from earlier call — latest tool call returned no new image]");
+                }
+            }
+            let header = if prefixes.is_empty() {
+                base_header
+            } else {
+                format!("{} {base_header}", prefixes.join(" "))
+            };
+            out.push((header, loaded));
+        }
+    }
+    out
 }
 
 /// 413 后改写上下文时使用（二阶段降级）：
@@ -536,6 +1044,34 @@ fn tool_result_parts(message: &Value, model: &ResolvedModel, embeds: &[Embed]) -
             .collect();
         if !missing.is_empty() {
             text.push_str(&format!("\n\n[Earlier screenshot file unavailable on disk ({}); take a fresh screenshot before acting on coordinates.]", missing.join("; ")));
+        }
+        let deferred: Vec<String> = detail_images(message)
+            .iter()
+            .zip(embeds)
+            .filter(|(_, e)| **e == Embed::EphemeralTail)
+            .map(|(image, _)| {
+                match image.get("imageId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(id) => format!("imageId={id}"),
+                    None => "frame".into(),
+                }
+            })
+            .collect();
+        if !deferred.is_empty() {
+            let snap = message
+                .pointer("/details/snapshotId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if snap.is_empty() {
+                text.push_str(&format!(
+                    "\n\n[Visual frame recorded ({}); active keyframes delivered in trailing visual window.]",
+                    deferred.join(", ")
+                ));
+            } else {
+                text.push_str(&format!(
+                    "\n\n[Visual frame recorded (snapshot={snap}, {}); active keyframes delivered in trailing visual window.]",
+                    deferred.join(", ")
+                ));
+            }
         }
     }
     (text, tool_result_images(message, model, embeds))
@@ -773,6 +1309,50 @@ fn completions_messages(
         }
     }
     flush_screenshots(&mut out, &mut screenshot_parts);
+    let tail_items = ephemeral_visual_window_items(messages, model);
+    if !tail_items.is_empty() {
+        let mut tail_parts = Vec::new();
+        for (header, images) in tail_items {
+            if images.len() == 1 {
+                let image = &images[0];
+                let caption = match image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(c) => format!("{header}\n{c}"),
+                    None => header,
+                };
+                tail_parts.push(json!({ "type": "text", "text": caption }));
+                tail_parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{};base64,{}",
+                        image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+                        image.get("data").and_then(Value::as_str).unwrap_or_default()) }
+                }));
+            } else {
+                tail_parts.push(json!({ "type": "text", "text": header }));
+                for image in images {
+                    if let Some(c) = image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        tail_parts.push(json!({ "type": "text", "text": c }));
+                    }
+                    tail_parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:{};base64,{}",
+                            image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+                            image.get("data").and_then(Value::as_str).unwrap_or_default()) }
+                    }));
+                }
+            }
+        }
+        if out.last().and_then(|m| m["role"].as_str()) == Some("user") {
+            let last_msg = out.last_mut().unwrap();
+            if let Some(text) = last_msg["content"].as_str().map(str::to_string) {
+                last_msg["content"] = json!([{ "type": "text", "text": text }]);
+            }
+            if let Some(content) = last_msg["content"].as_array_mut() {
+                content.append(&mut tail_parts);
+            }
+        } else {
+            out.push(json!({ "role": "user", "content": tail_parts }));
+        }
+    }
     out
 }
 
@@ -1158,6 +1738,50 @@ fn responses_input(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
         }
     }
     flush_screenshots(&mut out, &mut screenshot_parts);
+    let tail_items = ephemeral_visual_window_items(messages, model);
+    if !tail_items.is_empty() {
+        let mut tail_parts = Vec::new();
+        for (header, images) in tail_items {
+            if images.len() == 1 {
+                let image = &images[0];
+                let caption = match image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(c) => format!("{header}\n{c}"),
+                    None => header,
+                };
+                tail_parts.push(json!({ "type": "input_text", "text": caption }));
+                tail_parts.push(json!({
+                    "type": "input_image",
+                    "image_url": format!("data:{};base64,{}",
+                        image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+                        image.get("data").and_then(Value::as_str).unwrap_or_default())
+                }));
+            } else {
+                tail_parts.push(json!({ "type": "input_text", "text": header }));
+                for image in images {
+                    if let Some(c) = image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        tail_parts.push(json!({ "type": "input_text", "text": c }));
+                    }
+                    tail_parts.push(json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{};base64,{}",
+                            image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+                            image.get("data").and_then(Value::as_str).unwrap_or_default())
+                    }));
+                }
+            }
+        }
+        if out.last().and_then(|m| m["role"].as_str()) == Some("user") {
+            let last_msg = out.last_mut().unwrap();
+            if let Some(text) = last_msg["content"].as_str().map(str::to_string) {
+                last_msg["content"] = json!([{ "type": "input_text", "text": text }]);
+            }
+            if let Some(content) = last_msg["content"].as_array_mut() {
+                content.append(&mut tail_parts);
+            }
+        } else {
+            out.push(json!({ "type": "message", "role": "user", "content": tail_parts }));
+        }
+    }
     out
 }
 
@@ -1931,9 +2555,10 @@ async fn stream_responses(
         && body["input"].is_array() && session_id.is_some_and(|s| !s.is_empty());
     let mut lease = if automatic {
         // Hash actual request configuration and auth, never retain/log raw credentials.
-        // Output budget varies with history size; requested limits remain in the model/options.
+        // Output budget and per-turn reasoning effort (`EffortGovernor` transitions) vary dynamically
+        // without invalidating `previous_response_id` continuation on OpenAI Responses.
         let config: Map<String, Value> = body.as_object().unwrap().iter()
-            .filter(|(key, _)| !matches!(key.as_str(), "input" | "max_output_tokens"))
+            .filter(|(key, _)| !matches!(key.as_str(), "input" | "max_output_tokens" | "reasoning"))
             .map(|(key, value)| (key.clone(), value.clone())).collect();
         let scope = fingerprint(&(&model.provider, &model.api, &model.id, &model.base_url,
             &model.headers, api_key, &model.extra_options, model.context_window,
@@ -1989,7 +2614,12 @@ async fn stream_responses(
             // Responses tools are committed only after a complete, validated stream. turn's
             // early-result reconciliation consumes these same IDs, so each tool runs once.
             for part in result.content.iter().filter(|p| p["type"] == "toolCall") {
-                on_event(StreamEvent::ToolCallDone { id: part["id"].as_str().unwrap().into(),
+                let full_id = part["id"].as_str().unwrap_or_default();
+                let call_id = full_id.split('|').next().unwrap_or(full_id);
+                if meta.speculative_emitted_call_ids.contains(call_id) {
+                    continue;
+                }
+                on_event(StreamEvent::ToolCallDone { id: full_id.into(),
                     name: part["name"].as_str().unwrap().into(), arguments: part["arguments"].clone() });
             }
         }
@@ -2009,6 +2639,7 @@ struct ResponsesMeta {
     generated: bool,
     reference_rejected: bool,
     replayable: bool,
+    speculative_emitted_call_ids: std::collections::HashSet<String>,
 }
 
 fn response_reference_rejected(error: &str) -> bool {
@@ -2027,6 +2658,15 @@ async fn stream_responses_once(
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
     meta: &mut ResponsesMeta,
 ) -> Result<StreamResult, String> {
+    let declared_tools: std::collections::HashSet<String> = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     let url = crate::lyra_complete::join_url(&model.base_url, "responses");
     let mut response = post_stream(http, &url, model, api_key, session_id, body, cancel).await.map_err(|error| {
         meta.reference_rejected = ["HTTP 400", "HTTP 404", "HTTP 422"].iter().any(|s| error.starts_with(s))
@@ -2112,7 +2752,37 @@ async fn stream_responses_once(
             }
             "response.output_item.done" => {
                 let item = value.get("item").cloned().unwrap_or(Value::Null);
-                completed_items.insert(value.get("output_index").and_then(Value::as_u64).unwrap_or(0), item.clone());
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let call_id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let full_id = match item.get("id").and_then(Value::as_str) {
+                        Some(id) if id != call_id => format!("{call_id}|{id}"),
+                        _ => call_id.to_string(),
+                    };
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                    let raw_args = item.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+                    // Safety guardrail (`B7`): mid-stream `ToolCallDone` is strictly restricted to
+                    // declared `is_speculative_readonly` tools and reconciled against `response.completed`.
+                    if !call_id.is_empty() && !name.is_empty() && declared_tools.contains(name) {
+                        if let Ok(parsed_args) = serde_json::from_str::<Value>(raw_args) {
+                            if parsed_args.is_object()
+                                && parsed_args.get("__invalidJson").is_none()
+                                && crate::lyra::turn::is_speculative_readonly(name, &parsed_args)
+                                && meta.speculative_emitted_call_ids.insert(call_id.to_string())
+                            {
+                                on_event(StreamEvent::ToolCallDone {
+                                    id: full_id,
+                                    name: name.to_string(),
+                                    arguments: parsed_args,
+                                });
+                            }
+                        }
+                    }
+                }
+                completed_items.insert(value.get("output_index").and_then(Value::as_u64).unwrap_or(0), item);
             }
             "response.completed" | "response.incomplete" => {
                 terminal = true;
@@ -2831,6 +3501,60 @@ fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
         }
     }
     flush(&mut out, &mut screenshots);
+    let tail_items = ephemeral_visual_window_items(messages, model);
+    if !tail_items.is_empty() {
+        let mut tail_blocks = Vec::new();
+        for (header, images) in tail_items {
+            if images.len() == 1 {
+                let image = &images[0];
+                let caption = match image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(c) => format!("{header}\n{c}"),
+                    None => header,
+                };
+                tail_blocks.push(json!({ "type": "text", "text": caption }));
+                tail_blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+                        "data": image.get("data").and_then(Value::as_str).unwrap_or_default(),
+                    }
+                }));
+            } else {
+                tail_blocks.push(json!({ "type": "text", "text": header }));
+                for image in images {
+                    if let Some(c) = image.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        tail_blocks.push(json!({ "type": "text", "text": c }));
+                    }
+                    tail_blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+                            "data": image.get("data").and_then(Value::as_str).unwrap_or_default(),
+                        }
+                    }));
+                }
+            }
+        }
+        if out.last().and_then(|m| m["role"].as_str()) == Some("user") {
+            let last_msg = out.last_mut().unwrap();
+            if let Some(text) = last_msg["content"].as_str().map(str::to_string) {
+                last_msg["content"] = json!([{ "type": "text", "text": text }]);
+            }
+            if let Some(content) = last_msg["content"].as_array_mut() {
+                let prefix_len = content.len();
+                content.append(&mut tail_blocks);
+                last_msg["_ephemeralStart"] = json!(prefix_len);
+            }
+        } else {
+            out.push(json!({
+                "role": "user",
+                "content": tail_blocks,
+                "_ephemeralStart": 0,
+            }));
+        }
+    }
     out
 }
 
@@ -2848,6 +3572,17 @@ fn anthropic_body(
         "messages": anthropic_messages(messages, model),
         "stream": true,
     });
+    let mut ephemeral_starts: Vec<Option<usize>> = Vec::new();
+    if let Some(msgs) = body["messages"].as_array_mut() {
+        for m in msgs {
+            let start = m
+                .as_object_mut()
+                .and_then(|o| o.remove("_ephemeralStart"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            ephemeral_starts.push(start);
+        }
+    }
     if !system_prompt.is_empty() {
         body["system"] = json!([{
             "type": "text",
@@ -2889,8 +3624,38 @@ fn anthropic_body(
         if let Some(last) = body.get_mut("tools").and_then(Value::as_array_mut).and_then(|tools| tools.last_mut()) {
             last["cache_control"] = cache.clone();
         }
-        // 充分利用 Anthropic 4 断点预算（system / tools / 倒数第二条 user / 末条 user），
-        // 避免单轮多工具+多图超 20-block 回溯窗失配，同时保持单轮/双 user 历史行为不变。
+        // 充分利用 Anthropic 4 断点预算：
+        // 1) EphemeralVisualWindow 模式下将末条断点精确打在临时视觉尾部之前的最后一个不可变前缀块上；
+        // 2) Bucketed 模式下若发生过截图批淘汰，将第 3 断点锚定在首个活跃帧之前的稳定 user 边界；
+        // 3) 双 user 轮且末条超过 20 blocks 时额外锚定首条 user，防止超出 Anthropic 20-block 回溯窗。
+        let bucket_evict_anchor_wire_user: Option<usize> = if !is_ephemeral_visual_tail(model) {
+            let embeds = tool_image_embeds(messages);
+            let any_evicted = embeds.iter().flatten().any(|e| *e == Embed::Omit);
+            if any_evicted {
+                let first_active_mi = embeds
+                    .iter()
+                    .position(|row| row.iter().any(|e| *e == Embed::Image));
+                first_active_mi.map(|mi| {
+                    // Count how many wire `user` messages precede `mi` in `anthropic_messages`.
+                    let mut ucount = 0usize;
+                    for idx in 0..mi {
+                        let role = messages[idx]["role"].as_str();
+                        if role == Some("user")
+                            || (role == Some("toolResult")
+                                && (idx == 0 || messages[idx - 1]["role"] != "toolResult"))
+                        {
+                            ucount += 1;
+                        }
+                    }
+                    ucount.saturating_sub(1)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if let Some(msgs) = body["messages"].as_array_mut() {
             let user_indices: Vec<usize> = msgs
                 .iter()
@@ -2898,23 +3663,43 @@ fn anthropic_body(
                 .filter(|(_, m)| matches!(m["role"].as_str(), Some("user" | "system")))
                 .map(|(i, _)| i)
                 .collect();
-            let mark = |msg: &mut Value, cache_val: &Value| {
+            let mark_at = |msg: &mut Value, cache_val: &Value, eph_start: Option<usize>| {
                 if let Some(text) = msg["content"].as_str() {
                     msg["content"] = json!([{ "type": "text", "text": text }]);
                 }
-                if let Some(block) = msg["content"].as_array_mut().and_then(|blocks| blocks.last_mut()) {
-                    if matches!(block["type"].as_str(), Some("text" | "image" | "tool_result")) {
-                        block["cache_control"] = cache_val.clone();
+                if let Some(blocks) = msg["content"].as_array_mut() {
+                    let target = match eph_start {
+                        Some(0) => None,
+                        Some(k) if k <= blocks.len() => blocks.get_mut(k - 1),
+                        _ => blocks.last_mut(),
+                    };
+                    if let Some(block) = target {
+                        if matches!(block["type"].as_str(), Some("text" | "image" | "tool_result")) {
+                            block["cache_control"] = cache_val.clone();
+                        }
                     }
                 }
             };
             if user_indices.len() >= 3 {
-                let prev_idx = user_indices[user_indices.len() - 2];
-                mark(&mut msgs[prev_idx], &cache);
+                let prev_user_pos = bucket_evict_anchor_wire_user
+                    .filter(|&pos| pos + 1 < user_indices.len())
+                    .unwrap_or(user_indices.len() - 2);
+                let prev_idx = user_indices[prev_user_pos];
+                let eph = ephemeral_starts.get(prev_idx).copied().flatten();
+                mark_at(&mut msgs[prev_idx], &cache, eph);
+            } else if user_indices.len() == 2 {
+                let last_u = user_indices[1];
+                let last_blocks = msgs[last_u]["content"].as_array().map_or(1, Vec::len);
+                if last_blocks > 20 || ephemeral_starts.get(last_u).copied().flatten() == Some(0) {
+                    let first_u = user_indices[0];
+                    let eph = ephemeral_starts.get(first_u).copied().flatten();
+                    mark_at(&mut msgs[first_u], &cache, eph);
+                }
             }
             if let Some(&last_idx) = user_indices.last() {
                 if last_idx == msgs.len() - 1 {
-                    mark(&mut msgs[last_idx], &cache);
+                    let eph = ephemeral_starts.get(last_idx).copied().flatten();
+                    mark_at(&mut msgs[last_idx], &cache, eph);
                 }
             }
         }
@@ -4931,6 +5716,49 @@ mod tests {
             "missing zoom crop warning: {zoom_str}"
         );
 
+        // 1b. Parent-safe `zoomNotice` & parent metadata (`parentSnapshotId`, `parentImageRect`, `parentRect`)
+        //     must be preserved verbatim instead of being overwritten with legacy `NEVER use prior` text.
+        let parent_safe_notice = "ZOOM CROP 780x215 (parentImageRect=[100,200,390,108] in 1399x822 parent snapshotId=\"snap-full\") — pass snapshotId=\"snap-zoom\" for 0..780, 0..215 zoom coords, or omit snapshotId to use 1399x822 full-view coords";
+        let parent_zoom_msg = json!({
+            "role": "toolResult",
+            "toolCallId": "z2",
+            "toolName": "jianlai_view",
+            "content": [{"type": "text", "text": "zoomed with parent"}],
+            "details": {
+                "snapshotId": "snap-zoom",
+                "images": [{
+                    "imageId": "window-42-region-200-400-780-215",
+                    "pixelWidth": 780,
+                    "pixelHeight": 215,
+                    "region": {"x": 200, "y": 400, "width": 780, "height": 215},
+                    "parentSnapshotId": "snap-full",
+                    "parentImageRect": [100, 200, 390, 108],
+                    "parentRect": [200, 400, 780, 215],
+                    "zoomNotice": parent_safe_notice,
+                    "path": p1
+                }]
+            }
+        });
+        let comp_parent_zoom = completions_messages("sys", &[parent_zoom_msg], &model);
+        let parent_zoom_text = comp_parent_zoom[2]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            parent_zoom_text.contains("pass snapshotId=\"snap-zoom\"")
+                && parent_zoom_text.contains("omit snapshotId to use 1399x822 full-view coords"),
+            "verbatim parent-safe zoomNotice must be preserved: {parent_zoom_text}"
+        );
+        assert!(
+            !parent_zoom_text.contains("NEVER use prior full-screen coordinates"),
+            "legacy warning must not clobber explicit zoomNotice: {parent_zoom_text}"
+        );
+        assert!(
+            parent_zoom_text.contains("\"parentSnapshotId\":\"snap-full\"")
+                && parent_zoom_text.contains("\"parentImageRect\":[100,200,390,108]")
+                && parent_zoom_text.contains("\"parentRect\":[200,400,780,215]"),
+            "parent metadata must be forwarded in screenshot caption: {parent_zoom_text}"
+        );
+
         // 2. Parallel tool results with screenshots merge into ONE user message (completions & responses).
         let parallel = vec![
             json!({"role":"assistant","content":[
@@ -4985,5 +5813,343 @@ mod tests {
         assert!(body["messages"][0]["content"][0].get("cache_control").is_none());
         assert!(body["messages"][2]["content"][0].get("cache_control").is_some(), "penultimate user msg gets 4th breakpoint");
         assert!(body["messages"][4]["content"][0].get("cache_control").is_some(), "last user msg gets 3rd breakpoint");
+    }
+
+    #[tokio::test]
+    async fn r3_ephemeral_visual_window_monotonic_kv_prefix_global_frame_cap_and_responses_speculative_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. EphemeralVisualWindow (`O1`): 15 distinct visual steps have 100.0% byte-for-byte monotonic
+        //    prefix immutability across Completions, Responses, and Anthropic (zero sawtooth evictions!).
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..20).map(|i| {
+            let p = dir.path().join(format!("eph-{i}.png"));
+            xcap::image::RgbaImage::from_pixel(2, 2, xcap::image::Rgba([(i * 11) as u8, 5, 9, 255])).save(&p).unwrap();
+            p
+        }).collect();
+
+        let mut cmodel = test_model("openai-completions");
+        cmodel.extra_options.insert("visualWireMode".into(), json!("ephemeral_tail"));
+        let mut rmodel = test_model("openai-responses");
+        rmodel.extra_options.insert("visualWireMode".into(), json!("ephemeral_tail"));
+        let mut amodel = test_model("anthropic-messages");
+        amodel.supports_long_cache_retention = false;
+        amodel.extra_options.insert("visualWireMode".into(), json!("ephemeral_tail"));
+
+        let mut history = vec![json!({"role":"user","content":"automate workflow"})];
+        let mut prev_comp_prefix: Option<Vec<Value>> = None;
+        let mut prev_resp_prefix: Option<Vec<Value>> = None;
+        let mut prev_anth_prefix: Option<Vec<Value>> = None;
+
+        for step in 0..15 {
+            history.push(json!({"role":"assistant","content":[
+                {"type":"toolCall","id":format!("v{step}"),"name":"browser_act","arguments":{"steps":[{"op":"click","id":1}]}}
+            ]}));
+            history.push(json!({
+                "role": "toolResult",
+                "toolCallId": format!("v{step}"),
+                "toolName": "browser_act",
+                "content": [{"type":"text","text":format!("step-{step}-done")}],
+                "details": {
+                    "snapshotId": format!("s{step}"),
+                    "images": [{
+                        "imageId": format!("vp-{step}"),
+                        "frameStream": "T1:vp",
+                        "path": paths[step],
+                        "pixelWidth": 2,
+                        "pixelHeight": 2
+                    }]
+                }
+            }));
+            let wc = completions_messages("sys", &history, &cmodel);
+            let wr = responses_input(&history, &rmodel);
+            let abody = anthropic_body(&amodel, "sys", &history, &[], None);
+            assert!(!abody.to_string().contains("_ephemeralStart"));
+            let wa = abody["messages"].as_array().unwrap();
+
+            // Excluding the single trailing ephemeral visual message, prefix must be 100.0% immutable across all 15 steps!
+            let wc_prefix = wc[..wc.len() - 1].to_vec();
+            let wr_prefix = wr[..wr.len() - 1].to_vec();
+            if let Some(prev) = &prev_comp_prefix {
+                assert_eq!(&wc_prefix[..prev.len()], prev.as_slice(), "O1 completions prefix mutated at step {step}");
+            }
+            if let Some(prev) = &prev_resp_prefix {
+                assert_eq!(&wr_prefix[..prev.len()], prev.as_slice(), "O1 responses prefix mutated at step {step}");
+            }
+            // Trailing ephemeral window carries at most EPHEMERAL_TAIL_KEEP_FRAMES (1) image for T1:vp.
+            let tail_img_count = wc.last().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| b["type"] == "image_url")
+                .count();
+            assert_eq!(tail_img_count, EPHEMERAL_TAIL_KEEP_FRAMES);
+
+            // Anthropic places `cache_control` on `tool_result` (block 0) BEFORE ephemeral images, never on ephemeral tail!
+            let last_a_blocks = wa.last().unwrap()["content"].as_array().unwrap();
+            assert_eq!(last_a_blocks[0]["type"], "tool_result");
+            assert!(last_a_blocks[0].get("cache_control").is_some(), "Anthropic cache_control must anchor immutable tool_result block");
+            assert!(last_a_blocks.last().unwrap().get("cache_control").is_none(), "ephemeral image block must stay past cache_control");
+            if let Some(prev_a) = &prev_anth_prefix {
+                for k in 0..prev_a.len() - 1 {
+                    // Strip `cache_control` markers when comparing historical prefix content stability.
+                    let mut left = wa[k].clone();
+                    let mut right = prev_a[k].clone();
+                    if let Some(arr) = left["content"].as_array_mut() { for b in arr { b.as_object_mut().map(|o| o.remove("cache_control")); } }
+                    if let Some(arr) = right["content"].as_array_mut() { for b in arr { b.as_object_mut().map(|o| o.remove("cache_control")); } }
+                    assert_eq!(left, right, "O1 anthropic historical message {k} mutated at step {step}");
+                }
+            }
+            prev_comp_prefix = Some(wc_prefix);
+            prev_resp_prefix = Some(wr_prefix);
+            prev_anth_prefix = Some(wa.clone());
+        }
+
+        // 2. Global `MAX_TOTAL_ACTIVE_FRAMES = 10` caps 4 concurrent streams × 5 frames (= 20) down to 10.
+        let mut multi_stream = Vec::new();
+        for s_idx in 0..4 {
+            for f_idx in 0..5 {
+                multi_stream.push(json!({
+                    "role": "toolResult",
+                    "toolName": "browser_view",
+                    "content": [],
+                    "details": {
+                        "images": [{
+                            "frameStream": format!("tab-{s_idx}"),
+                            "path": format!("{s_idx}-{f_idx}.png")
+                        }]
+                    }
+                }));
+            }
+        }
+        let multi_embeds = tool_image_embeds(&multi_stream);
+        let total_active = multi_embeds.iter().flatten().filter(|&&e| e == Embed::Image).count();
+        assert_eq!(total_active, MAX_TOTAL_ACTIVE_FRAMES);
+
+        // 3. OpenAI `stream_responses`: `EffortGovernor` `reasoning.effort` changes preserve `previous_response_id`,
+        //    and `response.output_item.done` emits mid-stream `ToolCallDone` ONLY for declared `is_speculative_readonly` tools!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut reqs = Vec::new();
+            let replies = [
+                concat!(
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_ro\",\"call_id\":\"call_ro\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}\n\n",
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_mut\",\"call_id\":\"call_mut\",\"name\":\"browser_act\",\"arguments\":\"{\\\"steps\\\":[{\\\"op\\\":\\\"click\\\",\\\"id\\\":1}]}\"}}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"trailing\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_effort_1\",\"status\":\"completed\",\"output\":[",
+                    "{\"type\":\"function_call\",\"id\":\"fc_ro\",\"call_id\":\"call_ro\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"},",
+                    "{\"type\":\"function_call\",\"id\":\"fc_mut\",\"call_id\":\"call_mut\",\"name\":\"browser_act\",\"arguments\":\"{\\\"steps\\\":[{\\\"op\\\":\\\"click\\\",\\\"id\\\":1}]}\"}",
+                    "]}}\n\n"
+                ).to_string(),
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_effort_2\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"m2\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}]}}\n\n".to_string(),
+            ];
+            for reply in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                        let len: usize = hdr.lines().find_map(|l| l.strip_prefix("content-length:").map(|s| s.trim().parse().unwrap())).unwrap();
+                        if buf.len() >= end + 4 + len {
+                            reqs.push(serde_json::from_slice::<Value>(&buf[end + 4..end + 4 + len]).unwrap());
+                            break;
+                        }
+                    }
+                }
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                sock.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+            reqs
+        });
+
+        let mut smodel = test_model("openai-responses");
+        smodel.base_url = url;
+        smodel.extra_options.insert("responsesContinuation".into(), json!("auto"));
+        smodel.extra_options.insert("store".into(), json!(true));
+        let decl_tools = vec![
+            Tool { name: "read", description: "read".into(), parameters: json!({"type":"object"}) },
+            Tool { name: "browser_act", description: "act".into(), parameters: json!({"type":"object"}) },
+        ];
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut order = Vec::new();
+        let mut msgs = vec![json!({"role":"user","content":"go"})];
+        let r1 = stream_chat(
+            &http, &smodel, "k", Some("high"), "sys", &msgs, &decl_tools, Some("sess-eff-spec"), None, &cancel,
+            &mut |ev| match ev {
+                StreamEvent::ToolCallDone { id, name, .. } => order.push(format!("tool:{name}:{id}")),
+                StreamEvent::TextDelta(t) => order.push(format!("text:{t}")),
+                _ => {}
+            },
+        ).await.unwrap();
+        // `read` (`is_speculative_readonly`) fired BEFORE `text:trailing`, whereas side-effecting `browser_act` waited until `response.completed`!
+        assert_eq!(order, ["tool:read:call_ro|fc_ro", "text:trailing", "tool:browser_act:call_mut|fc_mut"]);
+
+        msgs.push(json!({"role":"assistant","model":smodel.id,"provider":smodel.provider,"api":smodel.api,"content":r1.content}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"call_ro|fc_ro","content":[{"type":"text","text":"file"}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"call_mut|fc_mut","content":[{"type":"text","text":"clicked"}]}));
+        // Step down effort from "high" -> "low" (simulating `EffortGovernor`): `previous_response_id` MUST remain alive!
+        stream_chat(
+            &http, &smodel, "k", Some("low"), "sys", &msgs, &decl_tools, Some("sess-eff-spec"), None, &cancel, &mut |_| {},
+        ).await.unwrap();
+        let captured_reqs = server.await.unwrap();
+        assert_eq!(captured_reqs[0]["reasoning"]["effort"], "high");
+        assert_eq!(captured_reqs[1]["reasoning"]["effort"], "low");
+        assert_eq!(captured_reqs[1]["previous_response_id"], "resp_effort_1", "EffortGovernor effort change must keep previous_response_id");
+
+        // 4. Follow-up `user` turn after visual steps must merge `ephemeral_tail` into that trailing `user`
+        //    message (never emitting two consecutive `role: "user"` messages on Completions / Responses / Anthropic).
+        let mut followup = history.clone();
+        followup.push(json!({"role":"assistant","content":[{"type":"text","text":"paused"}]}));
+        followup.push(json!({"role":"user","content":"continue installing extension"}));
+        let fc = completions_messages("sys", &followup, &cmodel);
+        for pair in fc.windows(2) {
+            assert!(
+                !(pair[0]["role"] == "user" && pair[1]["role"] == "user"),
+                "completions_messages must never emit consecutive user messages"
+            );
+        }
+        let fr = responses_input(&followup, &rmodel);
+        for pair in fr.windows(2) {
+            assert!(
+                !(pair[0]["role"] == "user" && pair[1]["role"] == "user"),
+                "responses_input must never emit consecutive user messages"
+            );
+        }
+    }
+
+    #[test]
+    fn ephemeral_tail_tags_historical_drops_cross_tool_handles_invalidation_and_keeps_1_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_img = |name: &str, r: u8| {
+            let p = dir.path().join(name);
+            xcap::image::RgbaImage::from_pixel(2, 2, xcap::image::Rgba([r, 20, 40, 255]))
+                .save(&p)
+                .unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let jl_p1 = make_img("jl-1.png", 10);
+        let jl_p2 = make_img("jl-2.png", 20);
+        let br_p1 = make_img("br-1.png", 30);
+        let br_p2 = make_img("br-2.png", 40);
+        let br_tab2 = make_img("br-tab2.png", 50);
+
+        let mut model = test_model("openai-completions");
+        model
+            .extra_options
+            .insert("visualWireMode".into(), json!("ephemeral_tail"));
+
+        // 1. Fresh jianlai image in the immediately preceding toolResult batch has NO historical banner.
+        let mut msgs = vec![
+            json!({"role":"user","content":"go"}),
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"jianlai_windows","arguments":{"action":"list","observe":true}}]}),
+            json!({"role":"toolResult","toolCallId":"c1","toolName":"jianlai_windows","content":[{"type":"text","text":"ok"}],
+                "details":{"snapshotId":"s1","images":[{"imageId":"monitor-65537","frameStream":"monitor-65537","path":jl_p1,"pixelWidth":2,"pixelHeight":2}]}}),
+        ];
+        let items = ephemeral_visual_window_items(&msgs, &model);
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].0.contains("HISTORICAL"));
+        assert!(!items[0].0.contains("INVALIDATED"));
+
+        // 2. Non-visual bash call after jianlai keeps the image with explicit [HISTORICAL ...] banner (not invalidated).
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"echo hi"}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c2","toolName":"bash","content":[{"type":"text","text":"hi"}]}));
+        let items = ephemeral_visual_window_items(&msgs, &model);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].0.contains("[HISTORICAL keyframe from earlier call — latest tool call returned no new image]"));
+        assert!(!items[0].0.contains("INVALIDATED"));
+
+        // 3. Same-tool invalidation (`jianlai_windows(activate)` isError: true) marks `[INVALIDATED SNAPSHOT]`
+        //    while <= 2 tool turns stale (here 2 turns after c1: c2 bash, c3 activate-error).
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"jianlai_windows","arguments":{"action":"activate","windowId":67444}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c3","toolName":"jianlai_windows","isError":true,"content":[{"type":"text","text":"panic"}]}));
+        let items = ephemeral_visual_window_items(&msgs, &model);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].0.contains("[INVALIDATED SNAPSHOT — do not target directly]"));
+        assert!(items[0].0.contains("[HISTORICAL keyframe from earlier call — latest tool call returned no new image]"));
+
+        // 4. On the 3rd tool turn after c1 (>2 turns stale) while invalidated, drop completely!
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c4","name":"jianlai_act","arguments":{"actions":[]}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c4","toolName":"jianlai_act","content":[{"type":"text","text":"observation_required"}],"details":{"errorCode":"observation_required"}}));
+        let items = ephemeral_visual_window_items(&msgs, &model);
+        assert!(items.is_empty(), "invalidated snapshot >2 tool turns stale must be omitted");
+
+        // 5. A fresh jianlai_view resets invalidation and keeps only EPHEMERAL_TAIL_KEEP_FRAMES (1) frame.
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c5","name":"jianlai_view","arguments":{}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c5","toolName":"jianlai_view","content":[{"type":"text","text":"ok"}],
+            "details":{"snapshotId":"s2","images":[{"imageId":"monitor-65537","frameStream":"monitor-65537","path":jl_p2,"pixelWidth":2,"pixelHeight":2}]}}));
+        let items = ephemeral_visual_window_items(&msgs, &model);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].0.contains("snapshot=s2"));
+        assert!(!items[0].0.contains("INVALIDATED"));
+        assert!(!items[0].0.contains("HISTORICAL"));
+
+        // 6. Switching to Chrome (`browser_view`) drops stale `jianlai` `monitor-65537` immediately,
+        //    keeps only 1 latest frame for `C1:viewport`, and preserves sibling Chrome tab `C2:viewport`!
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c6","name":"browser_view","arguments":{}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c6","toolName":"browser_view","content":[{"type":"text","text":"ok"}],
+            "details":{"snapshotId":"b1","images":[{"imageId":"vp-1","frameStream":"C1:viewport","path":br_p1,"pixelWidth":2,"pixelHeight":2}]}}));
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c7","name":"browser_view","arguments":{}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c7","toolName":"browser_view","content":[{"type":"text","text":"ok"}],
+            "details":{"snapshotId":"b2","images":[{"imageId":"vp-2","frameStream":"C2:viewport","path":br_tab2,"pixelWidth":2,"pixelHeight":2}]}}));
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c8","name":"browser_act","arguments":{}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c8","toolName":"browser_act","content":[{"type":"text","text":"ok"}],
+            "details":{"snapshotId":"b3","images":[{"imageId":"vp-3","frameStream":"C1:viewport","path":br_p2,"pixelWidth":2,"pixelHeight":2}]}}));
+        let items = ephemeral_visual_window_items(&msgs, &model);
+        assert_eq!(items.len(), 2, "must drop jianlai and keep 1 frame each for C2:viewport & C1:viewport");
+        assert!(items.iter().all(|(h, _)| !h.contains("monitor-65537")), "cross-tool jianlai stream must be dropped");
+        assert!(items.iter().all(|(h, _)| !h.contains("snapshot=b1")), "older C1:viewport frame must be dropped by EPHEMERAL_TAIL_KEEP_FRAMES=1");
+        // C2:viewport (c7) is from an earlier turn -> tagged HISTORICAL; C1:viewport (c8) is fresh -> untagged.
+        assert!(items[0].0.contains("snapshot=b2") && items[0].0.contains("HISTORICAL"));
+        assert!(items[1].0.contains("snapshot=b3") && !items[1].0.contains("HISTORICAL"));
+
+        // 7. Inline bucketed KEEP_FRAMES constant stays untouched at 2.
+        assert_eq!(KEEP_FRAMES, 2);
+        assert_eq!(EPHEMERAL_TAIL_KEEP_FRAMES, 1);
+
+        // 8. `unchanged: true` in latest turn notes screen confirmed unchanged rather than silent drop
+        //    (including when `path` is omitted on a stream with a prior readable keyframe).
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c9","name":"browser_act","arguments":{}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c9","toolName":"browser_act","content":[{"type":"text","text":"unch"}],
+            "details":{"snapshotId":"b4","images":[{"imageId":"vp-4","frameStream":"C1:viewport","path":br_p2,"unchanged":true,"pixelWidth":2,"pixelHeight":2}]}}));
+        let items = ephemeral_visual_window_items(&msgs, &model);
+        let c1 = items.iter().find(|(h, _)| h.contains("snapshot=b3")).unwrap();
+        assert!(c1.0.contains("confirmed screen unchanged"));
+
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c10","name":"browser_act","arguments":{}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c10","toolName":"browser_act","content":[{"type":"text","text":"unch-nopath"}],
+            "details":{"snapshotId":"b5","images":[{"imageId":"vp-5","frameStream":"C1:viewport","unchanged":true}]}}));
+        let items = ephemeral_visual_window_items(&msgs, &model);
+        let c1 = items.iter().find(|(h, _)| h.contains("snapshot=b3")).unwrap();
+        assert!(c1.0.contains("confirmed screen unchanged"));
+
+        // 9. Multi-stream message: only mark `confirmed screen unchanged` if ALL retained frames in that message were confirmed unchanged.
+        let dual_msgs = vec![
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"jianlai_view","arguments":{}}]}),
+            json!({"role":"toolResult","toolCallId":"d1","toolName":"jianlai_view","content":[{"type":"text","text":"ok"}],
+                "details":{"snapshotId":"ds1","images":[
+                    {"imageId":"m1","frameStream":"monitor-1","path":jl_p1,"pixelWidth":2,"pixelHeight":2},
+                    {"imageId":"m2","frameStream":"monitor-2","path":jl_p2,"pixelWidth":2,"pixelHeight":2}
+                ]}}),
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"d2","name":"jianlai_view","arguments":{}}]}),
+            json!({"role":"toolResult","toolCallId":"d2","toolName":"jianlai_view","content":[{"type":"text","text":"ok"}],
+                "details":{"snapshotId":"ds2","images":[
+                    {"imageId":"m1b","frameStream":"monitor-1","path":jl_p1,"unchanged":true,"pixelWidth":2,"pixelHeight":2}
+                ]}}),
+        ];
+        let dual_items = ephemeral_visual_window_items(&dual_msgs, &model);
+        assert_eq!(dual_items.len(), 1);
+        assert!(
+            dual_items[0].0.contains("latest tool call returned no new image"),
+            "partial unchanged multi-monitor msg must not claim all screens unchanged: {}",
+            dual_items[0].0
+        );
     }
 }

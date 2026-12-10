@@ -181,7 +181,7 @@ struct SearchIndex {
     file_tokens: Arc<HashMap<String, Arc<Vec<String>>>>,
     delta_files: Arc<HashMap<String, Option<String>>>,
     dirty_stamps: Arc<HashMap<String, (u64, u128)>>,
-    checked_at: Instant,
+    checked_at: Option<Instant>,
 }
 
 struct SearchGitState {
@@ -612,9 +612,19 @@ fn run_command_partial(
     if deadline.is_some() && remaining.is_none() {
         return None;
     }
+    let effective_root: std::borrow::Cow<'_, Path> =
+        if !root.exists() && root.to_string_lossy().contains(crate::SCRATCH_MARK) {
+            if std::fs::create_dir_all(root).is_ok() && root.is_dir() {
+                std::borrow::Cow::Borrowed(root)
+            } else {
+                std::borrow::Cow::Owned(std::env::temp_dir())
+            }
+        } else {
+            std::borrow::Cow::Borrowed(root)
+        };
     let mut child = hidden_command(program)
         .args(args)
-        .current_dir(root)
+        .current_dir(effective_root.as_ref())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -863,7 +873,7 @@ fn index_from_snapshot(snapshot: SearchSnapshot) -> SearchIndex {
         file_tokens: Arc::new(snapshot.file_tokens.into_iter().map(|(k, v)| (k, Arc::new(v))).collect()),
         delta_files: Arc::new(HashMap::new()),
         dirty_stamps: Arc::new(HashMap::new()),
-        checked_at: Instant::now(),
+        checked_at: Some(Instant::now()),
     }
 }
 
@@ -1061,7 +1071,7 @@ fn refresh_search_index(root: &Path, key: &str, mut current: SearchIndex) -> Opt
         metadata_stamp(&root.join(file)).map(|stamp| (file.clone(), stamp))
     }).collect::<HashMap<_, _>>();
     if current.head == git.head && current.git_signature == git.signature && *current.dirty_stamps == dirty_stamps {
-        current.checked_at = Instant::now();
+        current.checked_at = Some(Instant::now());
         return Some(current);
     }
     let mut changed = search_changed_between(root, &current.head, &git.head)?;
@@ -1090,7 +1100,7 @@ fn refresh_search_index(root: &Path, key: &str, mut current: SearchIndex) -> Opt
     };
     let mut updated = apply_search_delta(current, &delta)?;
     updated.dirty_stamps = Arc::new(dirty_stamps);
-    updated.checked_at = Instant::now();
+    updated.checked_at = Some(Instant::now());
     write_search_delta(root, &delta);
     Some(updated)
 }
@@ -1173,7 +1183,7 @@ fn spawn_search_index_build(root: &Path, key: String) {
                 .unwrap();
             // 冷启动的整仓快照反序列化也留在后台，不能先花数秒加载、再让首个查询走 rg。
             if let Some(mut index) = load_search_snapshot(&root) {
-                index.checked_at = Instant::now() - Duration::from_secs(60);
+                index.checked_at = None;
                 SEARCH_INDEXES.get_or_init(|| Mutex::new(HashMap::new()))
                     .lock().unwrap().insert(key.clone(), index);
                 SEARCH_INDEX_COMPACTED.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1206,7 +1216,10 @@ fn search_index_now(root: &Path) -> Option<SearchIndex> {
     if let Some(index) = indexes.lock().unwrap().get(&key).cloned() {
         ensure_search_updater(root, &key);
         // 闲置恢复/更新失败时不能用旧快照冒充当前代码，先用 rg，后台下一轮恢复。
-        return (index.checked_at.elapsed() < Duration::from_millis(SEARCH_GIT_POLL_MS * 3)).then_some(index);
+        return index
+            .checked_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(SEARCH_GIT_POLL_MS * 3))
+            .then_some(index);
     }
     if cfg!(test) {
         return None;
@@ -6566,9 +6579,12 @@ mod tests {
         let deleted = refresh_search_index(dir.path(), &key, loaded).unwrap();
         assert!(!deleted.contents.contains_key("a.rs"), "loaded dirty snapshot must detect deletion even without prior stamps");
         let mut stale = search.index.unwrap();
-        stale.checked_at = Instant::now() - Duration::from_secs(60);
-        SEARCH_INDEXES.get().unwrap().lock().unwrap().insert(key.clone(), stale);
+        stale.checked_at = Instant::now().checked_sub(Duration::from_secs(60));
+        SEARCH_INDEXES.get().unwrap().lock().unwrap().insert(key.clone(), stale.clone());
         assert!(search_index_now(dir.path()).is_none(), "idle resume must not serve stale content");
+        stale.checked_at = None;
+        SEARCH_INDEXES.get().unwrap().lock().unwrap().insert(key.clone(), stale);
+        assert!(search_index_now(dir.path()).is_none(), "unverified cold snapshot must not serve stale content or underflow Instant");
         SEARCH_INDEXES.get().unwrap().lock().unwrap().remove(&key);
     }
 

@@ -44,6 +44,10 @@ const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HEADER_CLIENT_REQUEST_ID: &str = "x-nova-request-id";
 const HEADER_ORCHESTRATOR_CONTEXT: &str = "x-nova-orchestrator-context";
 const PROFILES_FILE_NAME: &str = "automation-mcp-profiles.json";
+const MCP_STAGE_UPLOADS_DIR: &str = ".nova-mcp-uploads";
+const MAX_ALLOW_PATHS_PER_CALL: usize = 32;
+const MAX_ALLOW_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RETAINED_MCP_THREADS: usize = 50;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -296,11 +300,221 @@ fn find_idle_session_ids(
     ttl: Duration,
     is_running: impl Fn(&str) -> bool,
 ) -> Vec<String> {
+    find_idle_session_ids_at(sessions, Instant::now(), ttl, is_running)
+}
+
+fn find_idle_session_ids_at(
+    sessions: &HashMap<String, AutomationSessionTrack>,
+    now: Instant,
+    ttl: Duration,
+    is_running: impl Fn(&str) -> bool,
+) -> Vec<String> {
     sessions
         .iter()
-        .filter(|(tid, track)| track.last_active.elapsed() >= ttl && !is_running(tid))
+        .filter(|(tid, track)| {
+            now.checked_duration_since(track.last_active)
+                .unwrap_or_default()
+                >= ttl
+                && !is_running(tid)
+        })
         .map(|(tid, _)| tid.clone())
         .collect()
+}
+
+fn should_require_headed_browser(headed_only: bool, effective_scope: &str) -> bool {
+    headed_only || matches!(effective_scope, "both" | "desktop")
+}
+
+fn is_unc_or_device_path_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("\\\\") || trimmed.starts_with("//")
+}
+
+fn is_sensitive_credential_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in &segs {
+        if matches!(
+            *seg,
+            ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".azure"
+                | ".kube"
+                | ".docker"
+                | ".npmrc"
+                | ".pypirc"
+                | ".netrc"
+                | "keyrings"
+        ) {
+            return true;
+        }
+    }
+    if norm.contains("/google/chrome/user data")
+        || norm.contains("/microsoft/edge/user data")
+        || norm.contains("/chromium/user data")
+        || norm.contains("/brave-browser/user data")
+        || norm.contains("/mozilla/firefox/profiles")
+        || norm.contains("/gcloud/credentials")
+        || norm.contains("/.config/gcloud")
+    {
+        return true;
+    }
+    false
+}
+
+fn validate_mcp_cwd(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("cwd 不能为空字符串".into());
+    }
+    if is_unc_or_device_path_str(trimmed) {
+        return Err("安全限制：cwd 不允许使用 UNC 网络路径或设备路径".into());
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute() {
+        return Err(format!("cwd 必须是已存在的本地绝对路径：{trimmed}"));
+    }
+    let canon = dunce::canonicalize(candidate)
+        .map_err(|e| format!("无法解析 cwd 目录（{trimmed}）：{e}"))?;
+    if is_unc_or_device_path_str(&canon.to_string_lossy()) {
+        return Err("安全限制：cwd 解析目标不允许指向 UNC 网络共享".into());
+    }
+    if !canon.is_dir() {
+        return Err(format!("cwd 必须是目录：{trimmed}"));
+    }
+    if is_sensitive_credential_path(&canon) {
+        return Err("安全限制：禁止将系统或浏览器敏感凭据目录设为自动化会话 cwd".into());
+    }
+    Ok(canon)
+}
+
+fn validate_mcp_allow_file(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("allow_paths 中不能包含空路径".into());
+    }
+    if is_unc_or_device_path_str(trimmed) {
+        return Err(format!("安全限制：allow_paths 不允许使用 UNC 网络路径或设备路径（{trimmed}）"));
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute() {
+        return Err(format!("allow_paths 必须是已存在的本地文件绝对路径：{trimmed}"));
+    }
+    let canon = dunce::canonicalize(candidate)
+        .map_err(|e| format!("无法解析 allow_paths 文件（{trimmed}）：{e}"))?;
+    if is_unc_or_device_path_str(&canon.to_string_lossy()) {
+        return Err(format!("安全限制：allow_paths 解析目标不允许指向 UNC 网络共享（{trimmed}）"));
+    }
+    if is_sensitive_credential_path(&canon) {
+        return Err(format!("安全限制：禁止授权读取或上传敏感凭据路径（{trimmed}）"));
+    }
+    let meta = std::fs::metadata(&canon)
+        .map_err(|e| format!("无法读取 allow_paths 文件元数据（{trimmed}）：{e}"))?;
+    if !meta.is_file() {
+        return Err(format!("allow_paths 仅支持普通文件，不支持目录或特殊文件：{trimmed}"));
+    }
+    if meta.len() > MAX_ALLOW_FILE_BYTES {
+        return Err(format!(
+            "allow_paths 单文件大小超过 256MB 上限（{} bytes）：{trimmed}",
+            meta.len()
+        ));
+    }
+    Ok(canon)
+}
+
+fn stage_allow_paths_into_cwd(session_cwd: &Path, raw_paths: &[String]) -> Result<Vec<PathBuf>, String> {
+    if raw_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw_paths.len() > MAX_ALLOW_PATHS_PER_CALL {
+        return Err(format!(
+            "allow_paths 单次最多支持 {MAX_ALLOW_PATHS_PER_CALL} 个文件，当前传入 {} 个",
+            raw_paths.len()
+        ));
+    }
+    let canon_cwd = dunce::canonicalize(session_cwd).unwrap_or_else(|_| session_cwd.to_path_buf());
+    let stage_dir = canon_cwd.join(MCP_STAGE_UPLOADS_DIR);
+    let mut staged = Vec::with_capacity(raw_paths.len());
+    for (idx, raw) in raw_paths.iter().enumerate() {
+        let src = validate_mcp_allow_file(raw)?;
+        if src.starts_with(&canon_cwd) {
+            staged.push(src);
+            continue;
+        }
+        std::fs::create_dir_all(&stage_dir)
+            .map_err(|e| format!("无法创建受控上传暂存目录（{}）：{e}", stage_dir.display()))?;
+        let file_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("upload.bin");
+        let mut dest = stage_dir.join(file_name);
+        if dest.exists() {
+            let same_len = std::fs::metadata(&dest)
+                .ok()
+                .zip(std::fs::metadata(&src).ok())
+                .is_some_and(|(a, b)| a.len() == b.len());
+            if !same_len {
+                let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("upload");
+                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let alt_name = if ext.is_empty() {
+                    format!("{stem}-{idx}")
+                } else {
+                    format!("{stem}-{idx}.{ext}")
+                };
+                dest = stage_dir.join(alt_name);
+            }
+        }
+        if !dest.exists()
+            && std::fs::hard_link(&src, &dest).is_err()
+        {
+            std::fs::copy(&src, &dest)
+                .map_err(|e| format!("无法暂存授权文件（{} -> {}）：{e}", src.display(), dest.display()))?;
+        }
+        staged.push(dest);
+    }
+    Ok(staged)
+}
+
+fn parse_allow_paths_arg(arguments: &Value) -> Result<Vec<String>, String> {
+    let Some(val) = arguments.get("allow_paths") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err("allow_paths 必须是字符串数组".into());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err("allow_paths 数组元素必须是文件路径字符串".into());
+        };
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn cleanup_session_ephemeral_files(config_dir: &Path, thread_id: &str, session_cwd: Option<&Path>) {
+    if let Some(cwd) = session_cwd {
+        let stage_dir = cwd.join(MCP_STAGE_UPLOADS_DIR);
+        if stage_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+        }
+    }
+    for sub in [
+        config_dir.join("tool-results").join(thread_id),
+        config_dir.join("runtime").join("tool-results").join(thread_id),
+    ] {
+        if sub.is_dir() {
+            let _ = std::fs::remove_dir_all(&sub);
+        }
+    }
 }
 
 pub struct AutomationMcpManager {
@@ -324,7 +538,7 @@ impl AutomationMcpManager {
         })
     }
 
-    /// 清理超过空闲 TTL 的非运行会话，释放浏览器标签绑定与内存 track。
+    /// 清理超过空闲 TTL 的非运行会话，释放浏览器标签绑定、暂存目录与超额历史线程。
     pub fn sweep_idle_sessions(&self, ttl: Duration) -> usize {
         let lyra = self.app.state::<AppState>().lyra.clone();
         let expired = {
@@ -336,10 +550,82 @@ impl AutomationMcpManager {
             ids
         };
         for tid in &expired {
-            crate::browser::release_thread(&self.app, tid);
-            lyra.forget_session_of_thread(tid);
+            self.cleanup_session_artifacts(tid, false);
         }
+        self.prune_excess_mcp_threads();
         expired.len()
+    }
+
+    fn cleanup_session_artifacts(&self, thread_id: &str, remove_profile_and_scratch: bool) {
+        let state = self.app.state::<AppState>();
+        crate::browser::release_thread(&self.app, thread_id);
+        state.lyra.forget_session_of_thread(thread_id);
+        self.in_flight.lock().unwrap().clear_thread_cancelled(thread_id);
+        let thread_cwd = state
+            .store
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .map(|t| PathBuf::from(&t.cwd));
+        cleanup_session_ephemeral_files(&self.config_dir, thread_id, thread_cwd.as_deref());
+        if remove_profile_and_scratch {
+            remove_persisted_tool_profile(&self.config_dir, thread_id);
+        }
+    }
+
+    fn prune_excess_mcp_threads(&self) {
+        let state = self.app.state::<AppState>();
+        let active_ids: HashSet<String> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let mut removed_threads = Vec::new();
+        {
+            let mut store = state.store.lock().unwrap();
+            let inactive_mcp_indices: Vec<usize> = store
+                .threads
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    t.automation_scope.is_some()
+                        && !active_ids.contains(&t.id)
+                        && !state.lyra.is_running(&t.id)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            if inactive_mcp_indices.len() <= MAX_RETAINED_MCP_THREADS {
+                return;
+            }
+            let drop_count = inactive_mcp_indices.len() - MAX_RETAINED_MCP_THREADS;
+            let drop_set: HashSet<usize> = inactive_mcp_indices.into_iter().take(drop_count).collect();
+            let mut idx = 0usize;
+            store.threads.retain(|t| {
+                let drop_this = drop_set.contains(&idx);
+                idx += 1;
+                if drop_this {
+                    removed_threads.push(t.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed_threads.is_empty() {
+                let trash = state.thread_trash.lock().unwrap();
+                store.cleanup_unused_scratch_dirs(&removed_threads, &trash);
+                drop(trash);
+                store.save();
+            }
+        }
+        if !removed_threads.is_empty() {
+            for t in &removed_threads {
+                remove_persisted_tool_profile(&self.config_dir, &t.id);
+                cleanup_session_ephemeral_files(&self.config_dir, &t.id, Some(Path::new(&t.cwd)));
+            }
+            let _ = self.app.emit(EV_THREADS, json!({}));
+        }
     }
 
     pub fn sync_from_settings(self: &Arc<Self>, settings: &Settings) {
@@ -697,6 +983,27 @@ impl AutomationMcpManager {
             .get("auto_confirm_high_risk")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let raw_cwd = arguments
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let validated_cwd = match raw_cwd {
+            Some(c) => match validate_mcp_cwd(c) {
+                Ok(p) => Some(p),
+                Err(err) => return tool_error_result(err),
+            },
+            None => None,
+        };
+        let raw_allow_paths = match parse_allow_paths_arg(arguments) {
+            Ok(v) => v,
+            Err(err) => return tool_error_result(err),
+        };
+        for raw_file in &raw_allow_paths {
+            if let Err(err) = validate_mcp_allow_file(raw_file) {
+                return tool_error_result(err);
+            }
+        }
 
         // 先检查是否已预取消，命中时直接返回，绝不创建孤儿 `[MCP]` 线程。
         if let Some(req_id) = client_request_id.filter(|s| !s.is_empty()) {
@@ -715,10 +1022,15 @@ impl AutomationMcpManager {
             }
         }
 
-        let (thread_id, effective_scope, effective_profile, start_item_id, generation, signal_tx, mut signal_rx) =
+        let (thread_id, session_cwd, effective_scope, effective_profile, start_item_id, generation, signal_tx, mut signal_rx) =
             match session_id_arg {
                 Some(existing_id) => {
-                    match self.prepare_existing_session(&existing_id, raw_scope, raw_profile) {
+                    match self.prepare_existing_session(
+                        &existing_id,
+                        raw_scope,
+                        raw_profile,
+                        validated_cwd.as_deref(),
+                    ) {
                         Ok(v) => v,
                         Err(err) => return tool_error_result(err),
                     }
@@ -732,12 +1044,36 @@ impl AutomationMcpManager {
                         Ok(p) => p.to_string(),
                         Err(err) => return tool_error_result(err),
                     };
-                    match self.create_new_session(&intent, &scope, &profile) {
+                    match self.create_new_session(&intent, &scope, &profile, validated_cwd.as_deref()) {
                         Ok(v) => v,
                         Err(err) => return tool_error_result(err),
                     }
                 }
             };
+
+        let effective_intent = if raw_allow_paths.is_empty() {
+            intent
+        } else {
+            match stage_allow_paths_into_cwd(&session_cwd, &raw_allow_paths) {
+                Ok(staged_files) => {
+                    let list = staged_files
+                        .iter()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "{intent}\n\n[MCP 已授权本地文件（可直接用于 read 或 browser_act(op=\"upload\")）：{list}]"
+                    )
+                }
+                Err(err) => {
+                    signal_tx.send_replace(RunSignal {
+                        generation,
+                        running: false,
+                    });
+                    return tool_error_result(err);
+                }
+            }
+        };
 
         if let Some(req_id) = client_request_id.filter(|s| !s.is_empty()) {
             let allowed = self.in_flight.lock().unwrap().register(req_id, &thread_id);
@@ -759,7 +1095,7 @@ impl AutomationMcpManager {
             self.in_flight.lock().unwrap().clear_thread_cancelled(&thread_id);
         }
 
-        if headed_only {
+        if should_require_headed_browser(headed_only, &effective_scope) {
             crate::browser::require_headed(&self.app, &thread_id);
         }
         let lyra = self.app.state::<AppState>().lyra.clone();
@@ -781,7 +1117,7 @@ impl AutomationMcpManager {
                 .unwrap()
                 .is_thread_cancelled(&tid_bg);
             if !cancelled_before_start {
-                lyra.run_prompt_with_options(tid_bg.clone(), intent, Vec::new(), run_opts)
+                lyra.run_prompt_with_options(tid_bg.clone(), effective_intent, Vec::new(), run_opts)
                     .await;
             }
             signal_tx.send_replace(RunSignal {
@@ -943,15 +1279,14 @@ impl AutomationMcpManager {
         if lyra.is_running(thread_id) {
             lyra.cancel(thread_id).await;
         }
-        crate::browser::release_thread(&self.app, thread_id);
-        lyra.forget_session_of_thread(thread_id);
         self.sessions.lock().unwrap().remove(thread_id);
-        remove_persisted_tool_profile(&self.config_dir, thread_id);
+        self.cleanup_session_artifacts(thread_id, true);
+        self.prune_excess_mcp_threads();
         tool_json_result(
             json!({
                 "session_id": thread_id,
                 "status": "closed",
-                "summary": "已关闭自动化会话并释放浏览器标签绑定。",
+                "summary": "已关闭自动化会话并释放浏览器标签绑定与暂存资源。",
             }),
             false,
         )
@@ -962,14 +1297,15 @@ impl AutomationMcpManager {
         thread_id: &str,
         requested_scope: Option<&str>,
         requested_profile: Option<&str>,
-    ) -> Result<(String, String, String, u64, u64, watch::Sender<RunSignal>, watch::Receiver<RunSignal>), String> {
+        requested_cwd: Option<&Path>,
+    ) -> Result<(String, PathBuf, String, String, u64, u64, watch::Sender<RunSignal>, watch::Receiver<RunSignal>), String> {
         let state = self.app.state::<AppState>();
         let requested_profile_norm = match requested_profile {
             Some(raw) => Some(normalize_tool_profile(raw)?.to_string()),
             None => None,
         };
         let persisted_profile = load_persisted_tool_profile(&self.config_dir, thread_id);
-        let (stored_scope, last_item_id) = {
+        let (stored_scope, session_cwd, last_item_id) = {
             let mut store = state.store.lock().unwrap();
             let thread = store
                 .get_mut(thread_id)
@@ -978,22 +1314,34 @@ impl AutomationMcpManager {
                 .automation_scope
                 .clone()
                 .ok_or("不能通过 MCP 接管普通用户会话，请省略 session_id 创建新的自动化会话")?;
+            let mut changed = false;
             let effective = match requested_scope {
                 Some(raw) => {
                     let norm = normalize_scope(raw)?;
                     if norm != scope {
                         thread.automation_scope = Some(norm.to_string());
-                        store.save_thread(thread_id);
+                        changed = true;
                     }
                     norm.to_string()
                 }
                 None => scope,
             };
+            if let Some(new_cwd) = requested_cwd {
+                let new_cwd_str = new_cwd.to_string_lossy().into_owned();
+                if thread.cwd != new_cwd_str {
+                    thread.cwd = new_cwd_str;
+                    changed = true;
+                }
+            }
+            let cwd_path = PathBuf::from(&thread.cwd);
+            if changed {
+                store.save_thread(thread_id);
+            }
             let max_id = store
                 .get(thread_id)
                 .and_then(|t| t.items.last().map(Item::id))
                 .unwrap_or(0);
-            (effective, max_id)
+            (effective, cwd_path, max_id)
         };
         let (effective_profile, generation, signal_tx, signal_rx) = {
             let mut map = self.sessions.lock().unwrap();
@@ -1010,7 +1358,7 @@ impl AutomationMcpManager {
         if requested_profile_norm.is_some() {
             save_persisted_tool_profile(&self.config_dir, thread_id, &effective_profile);
         }
-        Ok((thread_id.to_string(), stored_scope, effective_profile, last_item_id, generation, signal_tx, signal_rx))
+        Ok((thread_id.to_string(), session_cwd, stored_scope, effective_profile, last_item_id, generation, signal_tx, signal_rx))
     }
 
     fn create_new_session(
@@ -1018,7 +1366,8 @@ impl AutomationMcpManager {
         intent: &str,
         scope: &str,
         tool_profile: &str,
-    ) -> Result<(String, String, String, u64, u64, watch::Sender<RunSignal>, watch::Receiver<RunSignal>), String> {
+        requested_cwd: Option<&Path>,
+    ) -> Result<(String, PathBuf, String, String, u64, u64, watch::Sender<RunSignal>, watch::Receiver<RunSignal>), String> {
         let state = self.app.state::<AppState>();
         let model = state
             .scene_models(Scene::Computer)
@@ -1027,7 +1376,11 @@ impl AutomationMcpManager {
             .map(|(_, m)| m)
             .filter(|m| !m.trim().is_empty());
 
-        let cwd = crate::remote::make_scratch_dir()?;
+        let cwd = match requested_cwd {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => crate::remote::make_scratch_dir()?,
+        };
+        let session_cwd = PathBuf::from(&cwd);
         let mut thread = Thread::new(cwd, AgentKind::Lyra, model, Some("build".into()), None, false);
         thread.title = format!("[MCP] {}", summarize_title(intent));
         thread.title_locked = true;
@@ -1057,7 +1410,7 @@ impl AutomationMcpManager {
             },
         );
         save_persisted_tool_profile(&self.config_dir, &thread_id, tool_profile);
-        Ok((thread_id, scope.to_string(), tool_profile.to_string(), 0, 1, signal_tx, signal_rx))
+        Ok((thread_id, session_cwd, scope.to_string(), tool_profile.to_string(), 0, 1, signal_tx, signal_rx))
     }
 
     fn lookup_session(&self, thread_id: &str) -> Result<(String, u64), String> {
@@ -1374,6 +1727,15 @@ pub fn nova_automation_tool_definition() -> Value {
                     "type": "boolean",
                     "default": false,
                     "description": "可选：是否自动放行高风险不可逆操作（默认 false，遇支付/删除/对外发布等高风险动作将返回 needs_confirmation）"
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "可选：指定自动化会话的工作目录绝对路径（默认创建独立临时目录）；会话内的文件读取与浏览器零弹窗上传以此目录为基准"
+                },
+                "allow_paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "可选：显式授权给本会话读取或通过 browser_act(op=\"upload\") 零弹窗上传的本地文件绝对路径列表（单文件上限 256MB，禁止敏感凭据目录）"
                 }
             }
         },
@@ -1688,6 +2050,42 @@ async fn handle_http_connection(
         }
     }
 
+    let non_sse_cancel = extract_non_sse_run_cancel_args(&req, client_req_id.as_deref());
+    if let Some(cancel_args) = non_sse_cancel {
+        let mgr_for_call = manager.clone();
+        let req_id_for_call = client_req_id.clone();
+        let orch_ctx_for_call = orchestrator_ctx.clone();
+        let mut dispatch_fut =
+            std::pin::pin!(dispatch_http_request(req, &token, headed_only, move |tool, arguments| {
+                let manager = mgr_for_call.clone();
+                let client_req_id = req_id_for_call.clone();
+                let orchestrator_ctx = orch_ctx_for_call.clone();
+                Box::pin(async move {
+                    manager
+                        .handle_tool_call(
+                            tool,
+                            &arguments,
+                            headed_only,
+                            orchestrator_ctx.as_deref(),
+                            client_req_id.as_deref(),
+                            None,
+                        )
+                        .await
+                })
+            }));
+        let resp = tokio::select! {
+            r = &mut dispatch_fut => r,
+            _ = wait_tcp_peer_disconnect(&stream) => {
+                let mgr = manager.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = mgr.action_cancel(&cancel_args).await;
+                });
+                return Err("HTTP 客户端已断开，已触发自动化任务取消".into());
+            }
+        };
+        return write_http_response(&mut stream, &resp).await;
+    }
+
     let resp = dispatch_http_request(req, &token, headed_only, move |tool, arguments| {
         let manager = manager.clone();
         let client_req_id = client_req_id.clone();
@@ -1707,6 +2105,60 @@ async fn handle_http_connection(
     })
     .await;
     write_http_response(&mut stream, &resp).await
+}
+
+fn extract_non_sse_run_cancel_args(
+    req: &ParsedHttpRequest,
+    client_req_id: Option<&str>,
+) -> Option<Value> {
+    if req.method != "POST" {
+        return None;
+    }
+    let msg: Value = serde_json::from_slice(&req.body).ok()?;
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
+    let params = msg.get("params")?;
+    let tool_name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+    let resolved_tool = resolve_mcp_tool(tool_name)?;
+    let arguments = params.get("arguments").unwrap_or(&Value::Null);
+    if !should_cancel_on_transport_abort(resolved_tool, arguments) {
+        return None;
+    }
+    if let Some(sid) = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(json!({ "action": "cancel", "session_id": sid }));
+    }
+    if let Some(req_id) = client_req_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(json!({ "action": "cancel", "client_request_id": req_id }));
+    }
+    None
+}
+
+async fn wait_tcp_peer_disconnect(stream: &TcpStream) {
+    let mut probe = [0u8; 1];
+    loop {
+        if stream.readable().await.is_err() {
+            return;
+        }
+        match stream.try_read(&mut probe) {
+            Ok(0) => return,
+            Ok(_) => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 async fn write_sse_frame(stream: &mut TcpStream, payload: &Value) -> Result<(), String> {
@@ -1760,6 +2212,13 @@ where
     let result = loop {
         tokio::select! {
             res = &mut call_fut => break res,
+            _ = wait_tcp_peer_disconnect(stream) => {
+                if let Some(cb) = &on_disconnect {
+                    cb();
+                    return Err("SSE 客户端已断开，已触发任务取消：peer EOF".into());
+                }
+                return Err("SSE 客户端已断开（后台任务继续运行）：peer EOF".into());
+            }
             maybe_msg = rx.recv() => {
                 if let Some(message) = maybe_msg {
                     // MCP 2025-03-26: only emit `notifications/progress` when the client supplied
@@ -2740,8 +3199,8 @@ async fn forward_tool_call_http(
     {
         req = req.header(HEADER_ORCHESTRATOR_CONTEXT, ctx);
     }
-    // Always request SSE so the local server streams progress/comment keepalives
-    // even when the MCP client omits `_meta.progressToken`.
+    // Always negotiate SSE so long-running calls without `_meta.progressToken` still receive
+    // progress/keepalive frames and trigger instant peer-EOF cancellation on stdio bridge death.
     req = req.header("accept", "text/event-stream, application/json");
     let mut resp = match req.send().await {
         Ok(r) => r,
@@ -3496,21 +3955,113 @@ mod tests {
         let (tx1, _) = watch::channel(RunSignal::default());
         let (tx2, _) = watch::channel(RunSignal::default());
         let (tx3, _) = watch::channel(RunSignal::default());
-        let old = Instant::now() - Duration::from_secs(3600);
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(3600);
         sessions.insert("idle-expired".into(), AutomationSessionTrack {
             scope: "chrome".into(), tool_profile: "full".into(), last_start_item_id: 0,
-            last_active: old, generation: 1, signal_tx: tx1,
+            last_active: t0, generation: 1, signal_tx: tx1,
         });
         sessions.insert("running-old".into(), AutomationSessionTrack {
             scope: "both".into(), tool_profile: "full".into(), last_start_item_id: 0,
-            last_active: old, generation: 1, signal_tx: tx2,
+            last_active: t0, generation: 1, signal_tx: tx2,
         });
         sessions.insert("fresh-idle".into(), AutomationSessionTrack {
             scope: "desktop".into(), tool_profile: "minimal".into(), last_start_item_id: 0,
-            last_active: Instant::now(), generation: 1, signal_tx: tx3,
+            last_active: now, generation: 1, signal_tx: tx3,
         });
-        let evicted = find_idle_session_ids(&sessions, Duration::from_secs(1800), |id| id == "running-old");
+        let evicted = find_idle_session_ids_at(&sessions, now, Duration::from_secs(1800), |id| id == "running-old");
         assert_eq!(evicted, vec!["idle-expired".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn r3_mcp_sse_unconditional_disconnect_cancel_allow_paths_and_headed_scope() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Scope `both` and `desktop` always require headed browser so Jianlai can see Chrome overlays.
+        assert!(should_require_headed_browser(false, "both"));
+        assert!(should_require_headed_browser(false, "desktop"));
+        assert!(!should_require_headed_browser(false, "chrome"));
+        assert!(should_require_headed_browser(true, "chrome"));
+
+        // 2. `cwd` and `allow_paths` validation + zero-copy staging + ephemeral cleanup.
+        let session_dir = tempfile::tempdir().unwrap();
+        let external_dir = tempfile::tempdir().unwrap();
+        let valid_cwd = validate_mcp_cwd(session_dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(valid_cwd, dunce::canonicalize(session_dir.path()).unwrap());
+        assert!(validate_mcp_cwd("\\\\evil-server\\share").is_err(), "UNC cwd must be rejected");
+        assert!(validate_mcp_cwd("relative/path").is_err(), "relative cwd must be rejected");
+
+        let ssh_dir = external_dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let secret_key = ssh_dir.join("id_rsa");
+        std::fs::write(&secret_key, "PRIVATE").unwrap();
+        assert!(
+            validate_mcp_allow_file(secret_key.to_str().unwrap()).is_err(),
+            "sensitive credential path must be rejected"
+        );
+
+        let report_pdf = external_dir.path().join("quarterly-report.pdf");
+        std::fs::write(&report_pdf, b"%PDF-1.7 sample payload").unwrap();
+        let staged = stage_allow_paths_into_cwd(
+            &valid_cwd,
+            &[report_pdf.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].starts_with(&valid_cwd), "staged file must live inside session cwd");
+        assert_eq!(std::fs::read(&staged[0]).unwrap(), b"%PDF-1.7 sample payload");
+
+        cleanup_session_ephemeral_files(external_dir.path(), "tid-1", Some(&valid_cwd));
+        assert!(!valid_cwd.join(MCP_STAGE_UPLOADS_DIR).exists(), "ephemeral upload dir must be cleaned");
+
+        // 3. `forward_tool_call_http` negotiates SSE even WITHOUT progressToken, and peer TCP drop
+        // immediately fires `on_disconnect` inside `stream_tool_call_sse_with_disconnect` (0 zombie runs).
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let disconnected_srv = disconnected.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut sock).await.unwrap().unwrap();
+            assert!(
+                req.headers
+                    .get("accept")
+                    .is_some_and(|v| v.contains("text/event-stream")),
+                "bridge must unconditionally send Accept: text/event-stream"
+            );
+            let on_disc: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                disconnected_srv.store(true, Ordering::SeqCst);
+            });
+            stream_tool_call_sse_with_disconnect(&mut sock, json!(1), None, Some(on_disc), |_tx| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    tool_json_result(json!({"status":"completed"}), false)
+                })
+            })
+            .await
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cfg = BridgeCliConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            token: Some("tok".into()),
+            data_dir: external_dir.path().to_path_buf(),
+            internal: false,
+            orchestrator_context: None,
+        };
+        // Abort client call after 60ms (no progressToken, 0 progress events emitted yet!) -> server must detect peer EOF immediately.
+        let client_res = tokio::time::timeout(
+            Duration::from_millis(60),
+            forward_tool_call_http(&http, &cfg, AUTOMATION_TOOL_NAME, &json!({"intent":"long"}), Some("req-z"), None, None),
+        )
+        .await;
+        assert!(client_res.is_err(), "client timed out and dropped connection");
+        let srv_res = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server must abort zombie call promptly on peer EOF")
+            .unwrap();
+        assert!(srv_res.is_err());
+        assert!(disconnected.load(Ordering::SeqCst), "on_disconnect callback must fire on silent peer EOF");
     }
 
     #[tokio::test]

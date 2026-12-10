@@ -18,10 +18,10 @@
 - `jianlai_act`：1–16 步桌面动作，支持 **Windows UIA 语义直调**（`mode="auto"|"semantic"|"physical"`、`toggle`/`select`/控件 `Invoke`/`Value::SetValue`/`Scroll` + 回读校验 + 物理回退）、**`wait_until`**（`control_appear`/`control_disappear`/`window_title`/`screen_change`，最长 60s 可取消）、**Text-First `feedback="elements"` + `elementsDiff`**、中文 IME 自动切英文护航、混合 DPI 末段校准与 8ms 人类物理退让。
 - `jianlai_recall` / `jianlai_experience`：历史图回看、桌面经验库读写与跨应用 `Recipe` `action="replay"` 0-LLM-Turn 确定性回放。
 
-## 浏览器精准交互与稳定性（`page_runtime.js` v9 + `worker.js` v0.2.12 + `cdp_direct.rs` + `ext_ws.rs`）
+## 浏览器精准交互与稳定性（`page_runtime.js` v9 + `worker.js` v0.2.20 + `cdp_direct.rs` + `ext_ws.rs`）
 
 1. **Top-Layer 虚拟指针、3+ 层 OOPIF 与现代 Web 适配**：
-   - `resolve` 校验可见性、`:disabled` / 继承 `aria-disabled` / `readOnly`、全量元素 `name+role` 漂移校验与 CSS 动画几何稳定等待（上限 160ms）。
+   - `resolve` 校验连接性与可见性、CSS 动画几何稳定等待；对同一已连接元素的合理标签切换（如 `Play`/`Pause`、`Expand`/`Collapse`）、自定义 `aria-disabled` 控件及非模态轻微遮挡放行并附简短提示，仅拦截断连/重建的失配目标；点击直接落到请求目标（不做隐式 Mode A `blank_click` 绕路预收起），关闭弹层统一使用显式 `op="dismiss"`（`DISMISS_POLL_TIMEOUT=240ms`），原始坐标滚屏漂移容差 `32px`，虚拟指针侧向弧度柔和封顶（`<=16px`），并通过 `delta.enabledActions` 如实上报新变为可用的按钮。
    - **3+ 层嵌套 OOPIF 递归附着**：`worker.js` 与 `cdp_direct.rs` 收到子 iframe `attachedToTarget` 后递归发 `Target.setAutoAttach`，并通过 `child_to_tab` 映射回根 `tab_sid`；Closed Shadow DOM 16 路并发 AX 查询 + 不透明容器补盲；识别只读 `authGate`（登录/验证码/2FA，严禁绕过）、SPA `loadingHint`、`virtualGrid` 与 `pdfInfo`。
    - **原生弹窗全周期防挂死**：`st.dialog`/`m.dialog` 绑定单调 `dialogSeq` 仅清除匹配项（根治连环双弹窗清零）；`Page.javascriptDialogOpening` 立即唤醒/中止在途 `Runtime.evaluate`/`captureScreenshot`（消除 10–12s 假死）；Headless `eval` 补弹窗守卫，`close_tab` 等待 `targetDestroyed` 防止 `beforeunload` 孤儿化。
 2. **输入、清除、回读与文件上传下载闭环**：
@@ -41,12 +41,19 @@
 
 ## 跨层编排、KV Cache、高危确认、配方回放与遥测
 
-1. **真·可中断执行链与统一物理桌面锁**：`lyra/tools.rs::run_visual_with_guard` 使用 `CancelOnDrop` + 派生 `call_cancel`，超时/Future Drop/父取消立即翻转停止后台线程与 Chrome 扩展；`physical_desktop_lock()` → `DESKTOP` → `INPUT_LEASE` 严格无环，有头 `browser_eval` 与 `context_service.rs` 全量对齐物理锁；`Restore::drop` 仅在未完成或真取消时标记取消并自动落盘 `metrics.jsonl`。
-2. **KV Cache 2.0、`EffortGovernor` 2.0 与流式只读投机派发**：
-   - 前向 `Embed::UnchangedRef`（带磁盘守卫）+ 分桶批淘汰（`KEEP_FRAMES=2` / `MAX_ACTIVE_FRAMES=6`）+ **HTTP 413 二阶段流截断兜底** + 并行多图合并单 `user` 消息 + Anthropic 4 断点 `cache_control` + `ZOOM CROP {w}x{h}` 局部坐标提醒 + `context.rs` 全量差值锚点估算。
-   - `EffortGovernor` 2.0 在视觉稳定推进步降档后锁定 3 轮滞回期保护 KV Cache；`turn.rs` 接线 `StreamEvent::ToolCallDone` 对严格只读无副作用工具提前半轮投机派发；`tools.rs` 跨工具参数宽容别名归一化；`StuckLoopDetector` 忽略插队纯只读工具。
-3. **高危分层确认与前端瘦身**：`detect_high_risk_action` + `ConfirmPolicy::{Off, Ui, McpPause}` 对支付/删除/外发/`Shift+Delete`/`confirm:true` 分层确认；`WorkspaceBrowser` 实时流活跃跳过 2.5s 轮询、`EV_UPDATE` 消除 32KB 视觉 JSON 双拷贝、`JianpuView` 真懒加载。
-4. **跨应用 `Recipe` IR 0-LLM-Turn 回放与离线自愈闭环**：`tool_experience::{RecipeStep, execute_recipe, execute_recipe_async, patch_recipe_step}` 与 `lyra/tools.rs::{replay_recipe, replay_recipe_steps_with}` 贯通 `browser::execute_tool_cancellable` 与 `jianlai::execute_cancellable`，支持 `{{param}}` 参数槽、动态 Text-First 语义 `[id]` 解析、`confirm=true` 高危暂停、单步断言漂移 `NeedsRepair` 局部自愈回写；会话结束离线 `analyze_session_outcomes_async` 沉淀 `pitfalls` 并对连续 2 次失败路径自动降权。
+1. **双层表面锁（`SurfaceLock`）与真·可中断执行链**：
+   - `lyra/tools.rs::run_visual_with_guard` 使用 `CancelOnDrop` + 派生 `call_cancel`，超时/Future Drop/父取消立即翻转停止后台线程与 Chrome 扩展；`physical_desktop_lock()` → `DESKTOP` → `INPUT_LEASE` 严格无环。
+   - **全后台无感并发（Two-Tier Surface Lock）**：`lyra/turn.rs` 按 `(domain, target_id)` 划分细粒度表面锁，`jianlai_*(background=true)`（零焦点零物理光标）、`browser_*(background=true)`、无头 Chrome 以及只读查询（`jianlai_view(screenshot=false)`、`jianlai_recall`、`browser_eval(view=false)`、窗口/标签列表）不争抢全局 `physical_desktop_lock()`，支持跨窗口/多标签并行执行且绝不抢占人类前台焦点。
+2. **Chrome × 剑来零轮次协同管道与跨栈坐标投影**：
+   - **声明式守卫串联（`_after` + `_when` + `$N.路径` / `_bind`）**：`lyra/turn.rs` 解锁带显式 `_when` 守卫（`handoff`、`changed`、`urlContains`、`windowContains`、`hasClipboard`、`ok`）的跨工具同轮串联，支持 `"$1.delta.handoff.windowId"`、`"$1.clipboard.text"`（最高保留 16KB TSV/文本）、`"$1.viewportScreenRect"` 等 JSON Pointer / 点路径插值；守卫不满足时安全返回 `"skipped: precondition_unmet"` 并保留前置新鲜观测，0 额外 LLM 往返完成网页弹窗接管。
+   - **跨端拖拽零算术 DPI 投影**：`lyra/tools.rs::project_cross_stack_coords` 支持将 `browser_view` 的 `viewportScreenRect: [vx, vy, physW, physH, dpr]` 与 CSS 视口点 `viewportPoint` / `toViewportPoint` 自动投影为物理屏幕像素坐标并切换 `coordinateSpace="screen"`，实现桌面↔网页跨表面高精度拖拽而无需模型手算混合 DPI。
+   - **跨工具乒乓死循环检测**：`StuckLoopDetector` 引入 9 槽位视觉回合环形缓冲，精准识别 `Chrome ↔ Jianlai` 周期 2/3 无进展乒乓循环。
+3. **单调前缀 KV Cache 3.0（`EphemeralVisualWindow`）、`EffortGovernor` 2.0 与流式只读投机派发**：
+   - **99%+ 单调前缀命中（`EphemeralVisualWindow`）**：`lyra/provider.rs` 默认启用尾部瞬态视觉窗口，历史 `toolResult` 纯文本与状态增量 100% 不可变（杜绝历史图原地淘汰击穿前缀缓存），仅在前缀断点之后追加活跃关键帧（每流 `<=2` 张、全局上限 `MAX_TOTAL_ACTIVE_FRAMES=10`）；OpenAI `stream_responses` 将 `reasoning` 移出 `Lease` 作用域指纹，并对 `response.output_item.done` 严格门控 `is_speculative_readonly` 提前半轮投机派发；Anthropic `cache_control` 锚定不可变前缀末尾与 2 轮长块会话。
+4. **高危分层确认、跨应用 `Recipe` 自愈闭环与 MCP 韧性**：
+   - **高危确认全覆盖**：`detect_high_risk_action` + `ConfirmPolicy::{Off, Ui, McpPause}` 同时覆盖单步调用与 `*_experience(action="replay")` 配方高危步，仅在宿主显式放行后注入内部 `_hostApprovedConfirmed`。
+   - **跨应用配方批回放与 `patch` 自愈**：`lyra/tools.rs` 贯通 `handoff.windowId` 跨步传递、`elements` 文本与 `items` 结构化双路定位（含 `"不保存"` / `"Don't Save"` 反义词防护）、同域连续步骤自动批合并、语义定位失配禁盲点 `fallback_point`（返回 `NeedsRepair`），并支持 `action="patch"` + `fromStep` 局部修补续跑；离线复盘按 `routeId` 精准降权并提取剑来桌面应用作用域。
+   - **MCP 零僵尸连接与受控文件暂存**：`automation_mcp.rs` 无条件协商 SSE 保活并在 SSE / 普通 HTTP 双路径监听对端 TCP EOF 即时取消在途任务；`scope="both"|"desktop"` 强制有头浏览器；新增经严格凭据目录校验的 `cwd` 与 `allow_paths`（硬链接暂存至会话受控目录，实现 `<50ms` 零弹窗上传）及统一会话制品回收。
 
 ## 回归验证与 L1 Benchmark 门禁
 

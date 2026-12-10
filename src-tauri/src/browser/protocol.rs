@@ -75,6 +75,12 @@ pub(crate) struct ViewOptions {
     pub zoom_id: Option<u32>,
     #[serde(default)]
     pub zoom_rect: Option<[f64; 4]>,
+    /// Zero-focus background mode: never activate/focus window or steal user's active tab.
+    #[serde(default)]
+    pub background: bool,
+    /// Explicit window focus alignment for cross-stack Jianlai screen coordinate projection.
+    #[serde(default)]
+    pub focus_window: bool,
 }
 
 impl Default for ViewOptions {
@@ -92,8 +98,24 @@ impl Default for ViewOptions {
             annotate: true,
             zoom_id: None,
             zoom_rect: None,
+            background: false,
+            focus_window: false,
         }
     }
+}
+
+/// Late-bound semantic/CSS locator resolved live mid-batch (e.g. for menus/modals opened by a prior step).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StepTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
 }
 
 /// Raw result returned by either Headless Direct CDP or Real Chrome Extension WebSocket.
@@ -106,6 +128,9 @@ pub(crate) struct RawView {
     pub ready_state: String,
     /// `[cssWidth, cssHeight, devicePixelRatio]`
     pub viewport: [f64; 3],
+    /// Physical OS screen rectangle `[screenX, screenY, physWidth, physHeight, dpr]` of the CSS viewport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_screen_rect: Option<[f64; 5]>,
     /// `[scrollX, scrollY, scrollWidth, scrollHeight]`
     #[serde(default)]
     pub scroll: [f64; 4],
@@ -130,9 +155,12 @@ pub(crate) struct RawView {
     pub screenshot_bytes: Option<Vec<u8>>,
     #[serde(default)]
     pub screenshot_error: Option<String>,
-    /// If zoom_id was requested, the resolved CSS rect `[x, y, w, h]`.
+    /// If zoom_id/zoom_rect was requested and still needs Rust-side crop, CSS rect `[x, y, w, h]`.
     #[serde(default)]
     pub zoom_css: Option<[f64; 4]>,
+    /// Present when GPU `clip.scale` already captured an optical crop `[x, y, w, h]` directly.
+    #[serde(default)]
+    pub zoom_clipped: Option<[f64; 4]>,
     /// Present when pinch-zoom (`visualViewport.scale > 1`) shifts/scales the captured CSS viewport.
     #[serde(default)]
     pub visual_viewport: Option<[f64; 4]>,
@@ -159,7 +187,7 @@ pub(crate) struct RawView {
     pub frames: Vec<Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RawActResult {
     pub ok: bool,
@@ -189,6 +217,18 @@ pub(crate) struct RawActResult {
     /// Result payload from `collect_list` step(s).
     #[serde(default)]
     pub collected: Option<Value>,
+    /// Deterministic in-page captured clipboard payload (`{ text, bytes }`) from Ctrl+C/Cmd+C/Ctrl+X.
+    #[serde(default)]
+    pub clipboard: Option<Value>,
+    /// True when post-action settle timed out (~1.2s) because a native OS modal (`window.print()`, etc.) froze Blink.
+    #[serde(default)]
+    pub renderer_frozen: bool,
+    /// Optional status from `op="dismiss"` (`Some(false)` when no safe inert blank point existed or overlay remained open).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed: Option<bool>,
+    /// Per-action factual receipts (`preparation` / `targetInput` / `evidence`), mirroring Jianlai.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_receipts: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +245,8 @@ pub(crate) enum Step {
         button: Option<String>,
         #[serde(default)]
         clicks: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<StepTarget>,
     },
     Type {
         text: String,
@@ -218,6 +260,8 @@ pub(crate) enum Step {
         clear: Option<bool>,
         #[serde(default)]
         submit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<StepTarget>,
     },
     Hover {
         #[serde(default)]
@@ -226,8 +270,16 @@ pub(crate) enum Step {
         x: Option<f64>,
         #[serde(default)]
         y: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<StepTarget>,
     },
     Drag {
+        #[serde(default)]
+        id: Option<u32>,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
         #[serde(default)]
         x1: Option<f64>,
         #[serde(default)]
@@ -236,6 +288,10 @@ pub(crate) enum Step {
         x2: Option<f64>,
         #[serde(default)]
         y2: Option<f64>,
+        #[serde(default, alias = "toX", rename = "toX")]
+        to_x: Option<f64>,
+        #[serde(default, alias = "toY", rename = "toY")]
+        to_y: Option<f64>,
         #[serde(default, alias = "fromId", rename = "fromId")]
         from_id: Option<u32>,
         #[serde(default, alias = "toId", rename = "toId")]
@@ -244,6 +300,8 @@ pub(crate) enum Step {
         mode: Option<String>,
         #[serde(default, alias = "durationMs", rename = "durationMs")]
         duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<StepTarget>,
     },
     Scroll {
         #[serde(default)]
@@ -258,6 +316,8 @@ pub(crate) enum Step {
         y: Option<f64>,
         #[serde(default)]
         axis: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<StepTarget>,
     },
     Press {
         key: String,
@@ -292,6 +352,8 @@ pub(crate) enum Step {
         id: Option<u32>,
         #[serde(default)]
         value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<StepTarget>,
     },
     CollectList {
         #[serde(default, alias = "containerSelector", rename = "containerSelector")]
@@ -312,6 +374,8 @@ pub(crate) enum Step {
         selector: Option<String>,
         #[serde(default)]
         id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<StepTarget>,
         files: Vec<String>,
     },
     Dialog {
@@ -532,6 +596,25 @@ pub(crate) fn key_spec(name: &str) -> Option<(String, String, i32, i32, Option<&
     Some((key, code, vk, modifiers, command))
 }
 
+/// Computes the `kChar` `text` payload needed by Chromium `Input.dispatchKeyEvent` (`keyDown`)
+/// so `Enter` activates focused `<a href>` / inserts `<textarea>` newlines and single printable
+/// keys generate native `keypress`/`char` events (omitted when Alt/Ctrl/Meta shortcut modifiers are held).
+pub(crate) fn key_char_text(key: &str, vk: i32, modifiers: i32) -> Option<String> {
+    if (modifiers & 7) != 0 {
+        return None;
+    }
+    if vk == 13 {
+        return Some("\r".to_string());
+    }
+    if key.len() == 1 {
+        let b = key.as_bytes()[0];
+        if (0x20..=0x7E).contains(&b) {
+            return Some(key.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,9 +627,17 @@ mod tests {
         assert_eq!(key_spec("Ctrl+Z").unwrap().4, Some("undo"));
         assert_eq!(key_spec("Cmd+Shift+Z").unwrap().4, Some("redo"));
         assert_eq!(key_spec("Ctrl+Y").unwrap().4, Some("redo"));
-        assert_eq!(key_spec("Enter").unwrap().2, 13);
+        let enter = key_spec("Enter").unwrap();
+        assert_eq!(enter.2, 13);
+        assert_eq!(key_char_text(&enter.0, enter.2, enter.3).as_deref(), Some("\r"));
+        let shift_enter = key_spec("Shift+Enter").unwrap();
+        assert_eq!(key_char_text(&shift_enter.0, shift_enter.2, shift_enter.3).as_deref(), Some("\r"));
+        let ctrl_enter = key_spec("Ctrl+Enter").unwrap();
+        assert!(key_char_text(&ctrl_enter.0, ctrl_enter.2, ctrl_enter.3).is_none());
+        let ch_a = key_spec("a").unwrap();
+        assert_eq!(key_char_text(&ch_a.0, ch_a.2, ch_a.3).as_deref(), Some("a"));
         assert_eq!(key_spec("Shift+ArrowDown").unwrap().3, 8);
-        assert_eq!(key_spec("a").unwrap().1, "KeyA");
+        assert_eq!(ch_a.1, "KeyA");
         assert_eq!(key_spec("/").unwrap().1, "Slash");
         assert_eq!(key_spec("?").unwrap().3, 8);
         assert_eq!(key_spec("Ctrl+/").unwrap().2, 191);

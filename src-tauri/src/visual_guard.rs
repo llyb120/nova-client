@@ -1,4 +1,4 @@
-//! Shared screenshot delivery and bounded pixel-only stale-target checks. No OCR or object recognition.
+//! Shared screenshot delivery and bounded 32×32 tile visual diffing. No OCR or object recognition.
 use xcap::image::RgbaImage;
 
 /// Half-open rectangle in original image pixels, never display/cropped-image coordinates.
@@ -10,57 +10,10 @@ pub(crate) struct PixelRect {
     pub bottom: u32,
 }
 impl PixelRect {
+    #[allow(dead_code)]
     pub(crate) fn contains(self, x: f64, y: f64) -> bool {
         x >= self.left as f64 && x < self.right as f64
             && y >= self.top as f64 && y < self.bottom as f64
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct VisualGuard {
-    width: u32,
-    height: u32,
-    source: (u32, u32),
-    step: u32,
-    pixels: std::sync::Arc<Vec<[u8; 3]>>,
-}
-#[cfg(test)]
-impl VisualGuard {
-    // At most 1600^2 RGB samples (~7.7 MB); clones share the backing storage.
-    pub(crate) fn new(image: &RgbaImage) -> Self {
-        let step = image.width().max(image.height()).div_ceil(1600).max(1);
-        let width = image.width().div_ceil(step);
-        let height = image.height().div_ceil(step);
-        let pixels = (0..height).flat_map(|y| (0..width).map(move |x| {
-            let p = image.get_pixel(x * step, y * step);
-            [p[0], p[1], p[2]]
-        })).collect();
-        Self { width, height, source: image.dimensions(), step, pixels: std::sync::Arc::new(pixels) }
-    }
-
-    pub(crate) fn changed_near(&self, current: &RgbaImage, x: f64, y: f64) -> bool {
-        if current.dimensions() != self.source || !x.is_finite() || !y.is_finite()
-            || x < 0. || y < 0. || x >= self.source.0 as f64 || y >= self.source.1 as f64 {
-            return true;
-        }
-        let cx = (x / self.step as f64) as i64;
-        let cy = (y / self.step as f64) as i64;
-        let (mut total, mut changed, mut core, mut core_changed) = (0, 0, 0, 0);
-        for dy in -24i64..=24 {
-            for dx in -24i64..=24 {
-                let (px, py) = (cx + dx, cy + dy);
-                if px < 0 || py < 0 || px >= self.width as i64 || py >= self.height as i64 { continue; }
-                let old = self.pixels[(py * self.width as i64 + px) as usize];
-                let new = current.get_pixel(px as u32 * self.step, py as u32 * self.step);
-                let different = (0..3).any(|c| old[c].abs_diff(new[c]) > 24);
-                total += 1;
-                changed += u32::from(different);
-                if dx.abs() <= 4 && dy.abs() <= 4 { core += 1; core_changed += u32::from(different); }
-            }
-        }
-        // Ignore small anti-aliasing/caret noise; a changed centre or substantially changed neighbourhood counts.
-        core == 0 || core_changed * 100 > core * 35 || changed * 100 > total * 12
     }
 }
 
@@ -86,23 +39,73 @@ const TILE: u32 = 32;
 
 /// Which 32×32 blocks visibly changed (any RGB channel > 16).
 pub(crate) fn changed_tiles(a: &RgbaImage, b: &RgbaImage, exclude: Option<PixelRect>) -> Option<Vec<bool>> {
+    changed_tiles_excluding(a, b, exclude.as_slice())
+}
+
+/// Same as `changed_tiles`, allowing multiple excluded self-UI / taskbar status / clock rectangles.
+pub(crate) fn changed_tiles_excluding(
+    a: &RgbaImage,
+    b: &RgbaImage,
+    excludes: &[PixelRect],
+) -> Option<Vec<bool>> {
     let (w, h) = a.dimensions();
     if b.dimensions() != (w, h) || w == 0 || h == 0 { return None; }
     let cols = w.div_ceil(TILE) as usize;
-    let mut tiles = vec![false; cols * h.div_ceil(TILE) as usize];
+    let rows = h.div_ceil(TILE) as usize;
+    let mut tiles = vec![false; cols * rows];
     let (ra, rb) = (a.as_raw(), b.as_raw());
     // memcmp before per-pixel scans keeps unoptimized NovaDev builds fast.
     if ra == rb { return Some(tiles); }
-    for y in 0..h as usize { for col in 0..cols {
-        let t = y / TILE as usize * cols + col;
-        let x0 = col * TILE as usize;
-        let span = (y * w as usize + x0) * 4..(y * w as usize + (x0 + TILE as usize).min(w as usize)) * 4;
-        if tiles[t] || ra[span.clone()] == rb[span.clone()] { continue; }
-        tiles[t] = ra[span.clone()].chunks_exact(4).zip(rb[span].chunks_exact(4)).enumerate().any(|(i, (p, q))| {
-            (0..3).any(|c| p[c].abs_diff(q[c]) > 16)
-                && !exclude.is_some_and(|r| r.contains((x0 + i) as f64, y as f64))
-        });
-    } }
+    let w_usize = w as usize;
+    let tile_usize = TILE as usize;
+    let mut tile_has_exclude = vec![false; cols * rows];
+    if !excludes.is_empty() {
+        for r in excludes {
+            if r.left >= r.right || r.top >= r.bottom {
+                continue;
+            }
+            let c0 = (r.left.min(w) as usize) / tile_usize;
+            let c1 = (r.right.min(w) as usize).div_ceil(tile_usize).min(cols);
+            let r0 = (r.top.min(h) as usize) / tile_usize;
+            let r1 = (r.bottom.min(h) as usize).div_ceil(tile_usize).min(rows);
+            for tr in r0..r1 {
+                for tc in c0..c1 {
+                    tile_has_exclude[tr * cols + tc] = true;
+                }
+            }
+        }
+    }
+    for y in 0..h as usize {
+        let row_tile_base = (y / tile_usize) * cols;
+        let row_px_base = y * w_usize;
+        for col in 0..cols {
+            let t = row_tile_base + col;
+            if tiles[t] {
+                continue;
+            }
+            let x0 = col * tile_usize;
+            let x1 = (x0 + tile_usize).min(w_usize);
+            let b0 = (row_px_base + x0) * 4;
+            let b1 = (row_px_base + x1) * 4;
+            if ra[b0..b1] == rb[b0..b1] {
+                continue;
+            }
+            let check_ex = tile_has_exclude[t];
+            let mut x = x0;
+            let mut off = b0;
+            while x < x1 {
+                let diff = ra[off].abs_diff(rb[off]) > 16
+                    || ra[off + 1].abs_diff(rb[off + 1]) > 16
+                    || ra[off + 2].abs_diff(rb[off + 2]) > 16;
+                if diff && (!check_ex || !excludes.iter().any(|r| x as u32 >= r.left && (x as u32) < r.right && y as u32 >= r.top && (y as u32) < r.bottom)) {
+                    tiles[t] = true;
+                    break;
+                }
+                x += 1;
+                off += 4;
+            }
+        }
+    }
     Some(tiles)
 }
 
@@ -175,17 +178,6 @@ fn deliver_frame_inner(entry: &mut serde_json::Value, prior: Option<&Delivered>,
 }
 
 #[cfg(test)]
-pub(crate) fn patch_changed(before: &RgbaImage, after: &RgbaImage) -> bool {
-    if before.width() == 0 || before.height() == 0 || after.width() == 0 || after.height() == 0 { return true; }
-    let after = if before.dimensions() == after.dimensions() { after.clone() } else {
-        xcap::image::DynamicImage::ImageRgba8(after.clone())
-            .resize_exact(before.width(), before.height(), xcap::image::imageops::FilterType::Triangle)
-            .into_rgba8()
-    };
-    VisualGuard::new(before).changed_near(&after, before.width() as f64 / 2., before.height() as f64 / 2.)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use xcap::image::Rgba;
@@ -242,41 +234,29 @@ mod tests {
         });
         let decoded = xcap::image::load_from_memory(&encode_webp(&source).unwrap()).unwrap().to_rgba8();
         assert_eq!(decoded, source);
-        assert!(!patch_changed(&decoded, &source));
+        assert_eq!(changed_tiles(&decoded, &source, None).unwrap().iter().any(|&c| c), false);
         let mut moved = source.clone();
         for y in 0..140 { for x in 0..240 { moved.put_pixel(x, y, *source.get_pixel((x + 3) % 240, y)); } }
-        assert!(patch_changed(&decoded, &moved), "real content shifts must still be detected");
+        assert!(changed_tiles(&decoded, &moved, None).unwrap().contains(&true), "real content shifts must still be detected");
     }
 
     #[test]
-    fn stale_targets_not_background_animation_or_caret_noise() {
+    fn excluded_self_ui_rect_ignores_masked_region_but_catches_outside_changes() {
         let original = RgbaImage::from_pixel(240, 140, Rgba([80, 80, 80, 255]));
-        let guard = VisualGuard::new(&original);
-        let mut current = original.clone();
-        for y in 0..40 { for x in 180..240 { current.put_pixel(x,y,Rgba([255,0,0,255])); } }
-        assert!(!guard.changed_near(&current, 30., 60.));
-        for y in 52..68 { current.put_pixel(30,y,Rgba([255,255,255,255])); }
-        assert!(!guard.changed_near(&current, 30., 60.));
-        // Typed text beside the target counts as a change.
-        let mut typed = original.clone();
-        for y in 40..56 { for x in 10..60 { typed.put_pixel(x,y,Rgba([0,0,0,255])); } }
-        assert!(guard.changed_near(&typed, 30., 60.));
-        for y in 56..65 { for x in 26..35 { current.put_pixel(x,y,Rgba([0,255,0,255])); } }
-        assert!(guard.changed_near(&current, 30., 60.));
-        assert!(guard.changed_near(&current, f64::NAN, 60.));
-        assert!(guard.changed_near(&RgbaImage::new(240,141),30.,60.));
-    }
-    #[test]
-    fn high_dpi_and_image_boundaries_are_bounded() {
-        let original=RgbaImage::from_pixel(3840,2160,Rgba([15,15,15,255]));
-        let guard=VisualGuard::new(&original);
-        assert!(guard.pixels.len() <= 1600 * 1600);
-        assert!(!guard.changed_near(&original,3839.,2159.));
-        assert!(guard.changed_near(&original,3840.,2159.));
-        let a=RgbaImage::from_pixel(48,48,Rgba([15,15,15,255]));
-        let b=RgbaImage::from_pixel(96,96,Rgba([15,15,15,255]));
-        assert!(!patch_changed(&a,&b));
-        assert!(patch_changed(&a,&RgbaImage::from_pixel(48,48,Rgba([255,255,255,255]))));
+        let mask = PixelRect { left: 180, top: 0, right: 240, bottom: 40 };
+        let mut masked_only = original.clone();
+        for y in 0..40 { for x in 180..240 { masked_only.put_pixel(x, y, Rgba([255, 0, 0, 255])); } }
+        assert!(
+            !changed_tiles(&original, &masked_only, Some(mask)).unwrap().contains(&true),
+            "masked self-UI region must not trigger tile change"
+        );
+        let mut outside = masked_only.clone();
+        outside.put_pixel(30, 60, Rgba([0, 255, 0, 255]));
+        assert!(
+            changed_tiles(&original, &outside, Some(mask)).unwrap().contains(&true),
+            "changes outside excluded rect must be detected"
+        );
+        assert!(changed_tiles(&original, &RgbaImage::new(240, 141), None).is_none());
     }
 
     #[test]

@@ -181,6 +181,36 @@ opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.zune-core]
+opt-level = 3
+
+[profile.dev.package.bytemuck]
+opt-level = 3
+
+[profile.dev.package.byteorder-lite]
+opt-level = 3
+
+[profile.dev.package.num-traits]
+opt-level = 3
+
+[profile.dev.package.moxcms]
+opt-level = 3
+
+[profile.dev.package.pxfm]
+opt-level = 2
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
 # Screen capture converts every BGRA pixel; unoptimized it is ~4x slower per desktop observation.
 [profile.dev.package.xcap]
 opt-level = 3

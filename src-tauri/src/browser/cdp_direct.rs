@@ -2,8 +2,8 @@
 //! Manages the headless Chrome lifecycle, multiplexed CDP WebSocket, event-driven navigation
 //! waits, virtual cursor execution, iframe mapping, and live Page.startScreencast sidebar frames.
 use crate::browser::protocol::{
-    key_spec, normalized_url, runtime_hash, stamped_page_runtime, upload_files_with_allowlist,
-    RawActResult, RawView, Step, TabInfo, ViewOptions,
+    key_char_text, key_spec, normalized_url, runtime_hash, stamped_page_runtime,
+    upload_files_with_allowlist, RawActResult, RawView, Step, StepTarget, TabInfo, ViewOptions,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -80,6 +80,410 @@ struct AxRoute {
     name: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LastPointerTarget {
+    is_click: bool,
+    id: Option<u32>,
+    x: f64,
+    y: f64,
+    nav_seq: u64,
+}
+
+fn is_interactive_step(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Click { .. }
+            | Step::Type { .. }
+            | Step::Hover { .. }
+            | Step::Drag { .. }
+            | Step::Scroll { .. }
+            | Step::Press { .. }
+            | Step::Dismiss
+            | Step::Dialog { .. }
+            | Step::Upload { .. }
+    )
+}
+
+fn trailing_wait_start_index(steps: &[Step], will_observe: bool) -> Option<usize> {
+    if !will_observe || steps.len() < 2 {
+        return None;
+    }
+    let mut start = steps.len();
+    while start > 0 && matches!(steps[start - 1], Step::Wait { .. }) {
+        start -= 1;
+    }
+    if start == 0 || start >= steps.len() {
+        return None;
+    }
+    steps[..start].iter().any(is_interactive_step).then_some(start)
+}
+
+fn same_pointer_target(
+    last: Option<LastPointerTarget>,
+    loading: bool,
+    cur_nav_seq: u64,
+    cur_id: Option<u32>,
+    cur_pt: Option<(f64, f64)>,
+) -> bool {
+    let Some(last) = last else {
+        return false;
+    };
+    if loading || last.nav_seq != cur_nav_seq {
+        return false;
+    }
+    if let (Some(lid), Some(cid)) = (last.id, cur_id) {
+        if lid == cid {
+            return cur_pt.is_none_or(|(cx, cy)| (cx - last.x).hypot(cy - last.y) <= 24.0);
+        }
+    }
+    cur_pt.is_some_and(|(cx, cy)| (cx - last.x).hypot(cy - last.y) <= 4.0)
+}
+
+const DISMISS_POLL_TIMEOUT: Duration = Duration::from_millis(240);
+const DISMISS_POLL_INITIAL_MS: u64 = 15;
+pub(crate) const DISMISS_RECONCILED_LOG: &str = "dismissed overlay (settled after transition)";
+
+/// Strip empty `#` or plain in-page anchor fragments while preserving hash-routed SPA URLs
+/// (e.g. `#/list`, `#!/home`, `#tab?a=1`, `#view=grid`).
+fn strip_url_hash(url: &str) -> &str {
+    match url.split_once('#') {
+        Some((base, frag)) if !frag.contains(['/', '!', '?', '=']) => base,
+        _ => url,
+    }
+}
+
+struct PendingDismiss {
+    action_idx: usize,
+    initial_ov: Value,
+}
+
+fn reconcile_trailing_dismiss(
+    pending: Option<&PendingDismiss>,
+    actions_log: &mut [String],
+    dismissed_outcome: &mut Option<bool>,
+    post_overlay: Option<&Value>,
+) -> bool {
+    let Some(p) = pending else {
+        return false;
+    };
+    let Some(entry) = actions_log.get_mut(p.action_idx) else {
+        return false;
+    };
+    if !entry.contains("(dismissed: false)") {
+        return false;
+    }
+    let cur_ov = match post_overlay {
+        Some(ov) => json!({
+            "open": true,
+            "kind": ov.get("kind").cloned().unwrap_or(Value::Null),
+            "rect": ov.get("rect").cloned().unwrap_or(Value::Null),
+        }),
+        None => json!({ "open": false }),
+    };
+    if is_target_overlay_closed(&p.initial_ov, &cur_ov) {
+        *entry = DISMISS_RECONCILED_LOG.to_string();
+        *dismissed_outcome = Some(true);
+        return true;
+    }
+    false
+}
+
+fn is_target_overlay_closed(initial_ov: &Value, cur_ov: &Value) -> bool {
+    if cur_ov["open"] != true {
+        return true;
+    }
+    if initial_ov["open"] != true {
+        return false;
+    }
+    if let (Some(ar), Some(br)) = (
+        initial_ov["rect"].as_array().filter(|a| a.len() == 4),
+        cur_ov["rect"].as_array().filter(|a| a.len() == 4),
+    ) {
+        if let (Some(ak), Some(bk)) = (initial_ov["kind"].as_str(), cur_ov["kind"].as_str()) {
+            if !ak.is_empty() && !bk.is_empty() && ak != bk {
+                return true;
+            }
+        }
+        let (ax, ay, aw, ah) = (
+            ar[0].as_f64().unwrap_or(0.0),
+            ar[1].as_f64().unwrap_or(0.0),
+            ar[2].as_f64().unwrap_or(0.0),
+            ar[3].as_f64().unwrap_or(0.0),
+        );
+        let (bx, by, bw, bh) = (
+            br[0].as_f64().unwrap_or(0.0),
+            br[1].as_f64().unwrap_or(0.0),
+            br[2].as_f64().unwrap_or(0.0),
+            br[3].as_f64().unwrap_or(0.0),
+        );
+        let dw = (bw - aw).abs();
+        let dh = (bh - ah).abs();
+        let dc = ((bx + bw * 0.5) - (ax + aw * 0.5)).hypot((by + bh * 0.5) - (ay + ah * 0.5));
+        if dw > (aw * 0.35).max(48.0) || dh > (ah * 0.35).max(48.0) || dc > (aw.min(ah) * 0.6).max(80.0) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ax_node_id_key(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(String::from)
+        .or_else(|| v.as_i64().map(|n| n.to_string()))
+}
+
+fn ax_node_has_hidden_prop(node: &Value) -> bool {
+    let Some(props) = node["properties"].as_array() else {
+        return false;
+    };
+    props.iter().any(|p| {
+        matches!(p["name"].as_str(), Some("hidden" | "hiddenRoot"))
+            && p["value"]["value"].as_bool() == Some(true)
+    })
+}
+
+fn collect_hidden_ax_node_ids(nodes: &[Value]) -> HashSet<String> {
+    let mut parent_by_id: HashMap<String, Option<String>> = HashMap::with_capacity(nodes.len());
+    let mut direct_hidden: HashSet<String> = HashSet::new();
+    for node in nodes {
+        let Some(nid) = ax_node_id_key(&node["nodeId"]) else {
+            continue;
+        };
+        if ax_node_has_hidden_prop(node) {
+            direct_hidden.insert(nid.clone());
+        }
+        parent_by_id.insert(nid, ax_node_id_key(&node["parentId"]));
+    }
+    if direct_hidden.is_empty() {
+        return direct_hidden;
+    }
+    let mut out = direct_hidden.clone();
+    for nid in parent_by_id.keys() {
+        if out.contains(nid) {
+            continue;
+        }
+        let mut cur = parent_by_id.get(nid).and_then(Option::as_deref);
+        let mut hops = 0usize;
+        while let Some(pid) = cur {
+            if hops >= 64 {
+                break;
+            }
+            hops += 1;
+            if out.contains(pid) {
+                out.insert(nid.clone());
+                break;
+            }
+            cur = parent_by_id.get(pid).and_then(Option::as_deref);
+        }
+    }
+    out
+}
+
+fn split_url_base(raw_url: &str) -> &str {
+    raw_url.split(['?', '#']).next().unwrap_or(raw_url)
+}
+
+fn is_low_signal_network_beacon(entry: &Value) -> bool {
+    if entry["status"].as_i64() == Some(204) {
+        return true;
+    }
+    matches!(entry["type"].as_str(), Some("Ping" | "Beacon"))
+}
+
+fn is_options_preflight(entry: &Value) -> bool {
+    entry["method"]
+        .as_str()
+        .is_some_and(|m| m.eq_ignore_ascii_case("OPTIONS"))
+}
+
+fn pick_network_sample_urls(all_net: &[&Value]) -> Vec<Value> {
+    let mut samples: Vec<Value> = all_net
+        .iter()
+        .rev()
+        .filter(|e| {
+            matches!(e["type"].as_str(), Some("Fetch" | "XHR"))
+                && !is_low_signal_network_beacon(e)
+                && !is_options_preflight(e)
+        })
+        .take(6)
+        .filter_map(|e| e["url"].as_str().map(|s| json!(s)))
+        .collect();
+    if samples.is_empty() {
+        samples = all_net
+            .iter()
+            .rev()
+            .filter(|e| matches!(e["type"].as_str(), Some("Fetch" | "XHR")))
+            .take(6)
+            .filter_map(|e| e["url"].as_str().map(|s| json!(s)))
+            .collect();
+    }
+    samples.reverse();
+    samples
+}
+
+fn tail_cloned_values(list: &[&Value], max: usize) -> Vec<Value> {
+    let start = list.len().saturating_sub(max);
+    list[start..].iter().map(|v| (*v).clone()).collect()
+}
+
+pub(crate) fn filter_and_rank_network_entries(
+    all_net: &[&Value],
+    query: Option<&str>,
+    level: Option<&str>,
+    limit: usize,
+) -> Value {
+    let limit = limit.max(1);
+    let q = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let level_ok = |e: &Value| -> bool {
+        level.is_none_or(|lvl| {
+            e["level"].as_str() == Some(lvl)
+                || (lvl == "error" && (e["failed"] == true || e["status"].as_i64().is_some_and(|s| s >= 400)))
+        })
+    };
+    let matched: Vec<&Value> = all_net
+        .iter()
+        .copied()
+        .filter(|e| {
+            level_ok(e)
+                && q.as_ref().is_none_or(|qv| {
+                    e["text"].as_str().is_some_and(|s| s.to_lowercase().contains(qv))
+                        || e["url"].as_str().is_some_and(|s| s.to_lowercase().contains(qv))
+                })
+        })
+        .collect();
+    let Some(qv) = q.as_deref() else {
+        return json!({
+            "total": matched.len(),
+            "items": tail_cloned_values(&matched, limit),
+        });
+    };
+    if matched.is_empty() {
+        let mut net_obj = json!({ "total": 0, "items": [] });
+        if !all_net.is_empty() {
+            net_obj["unfilteredTotal"] = json!(all_net.len());
+            let samples = pick_network_sample_urls(all_net);
+            if !samples.is_empty() {
+                net_obj["sampleUrls"] = json!(samples);
+            }
+        }
+        return net_obj;
+    }
+
+    let is_base_hit = |e: &Value| -> bool {
+        e["text"].as_str().is_some_and(|s| s.to_lowercase().contains(qv))
+            || e["url"]
+                .as_str()
+                .is_some_and(|s| split_url_base(s).to_lowercase().contains(qv))
+    };
+
+    // Tier 0: origin+pathname match, non-204/beacon, non-OPTIONS (highest signal)
+    // Tier 1: origin+pathname match, 204/beacon, non-OPTIONS (e.g. REST DELETE -> 204)
+    // Tier 2: query/hash-only match, non-204/beacon, non-OPTIONS (e.g. /graphql?op=chart -> 200)
+    // Tier 3: OPTIONS preflights and query/hash-only 204/beacon telemetry pings (lowest signal)
+    let mut tier0: Vec<usize> = Vec::new();
+    let mut tier1: Vec<usize> = Vec::new();
+    let mut tier2: Vec<usize> = Vec::new();
+    let mut tier3_base: Vec<usize> = Vec::new();
+    let mut tier3_query: Vec<usize> = Vec::new();
+    for (idx, e) in matched.iter().enumerate() {
+        let base_hit = is_base_hit(e);
+        let beacon = is_low_signal_network_beacon(e);
+        let preflight = is_options_preflight(e);
+        if base_hit && !beacon && !preflight {
+            tier0.push(idx);
+        } else if base_hit && !preflight {
+            tier1.push(idx);
+        } else if !base_hit && !beacon && !preflight {
+            tier2.push(idx);
+        } else if base_hit {
+            tier3_base.push(idx);
+        } else {
+            tier3_query.push(idx);
+        }
+    }
+
+    let mut in_primary = vec![false; matched.len()];
+    let primary_count: usize;
+    let mut query_only_fallback = false;
+    let items: Vec<Value> = if !tier0.is_empty() {
+        for &i in &tier0 {
+            in_primary[i] = true;
+        }
+        primary_count = tier0.len();
+        let refs: Vec<&Value> = tier0.iter().map(|&i| matched[i]).collect();
+        tail_cloned_values(&refs, limit)
+    } else if !tier1.is_empty() || !tier2.is_empty() {
+        for &i in tier1.iter().chain(tier2.iter()) {
+            in_primary[i] = true;
+        }
+        primary_count = tier1.len() + tier2.len();
+        if tier1.is_empty() {
+            query_only_fallback = true;
+        }
+        let r1: Vec<&Value> = tier1.iter().map(|&i| matched[i]).collect();
+        let r2: Vec<&Value> = tier2.iter().map(|&i| matched[i]).collect();
+        let mut out = tail_cloned_values(&r1, limit);
+        let rem = limit.saturating_sub(out.len());
+        if rem > 0 {
+            out.extend(tail_cloned_values(&r2, rem));
+        }
+        out
+    } else {
+        for &i in tier3_base.iter().chain(tier3_query.iter()) {
+            in_primary[i] = true;
+        }
+        primary_count = tier3_base.len() + tier3_query.len();
+        if tier3_base.is_empty() {
+            query_only_fallback = true;
+        }
+        let rb: Vec<&Value> = tier3_base.iter().map(|&i| matched[i]).collect();
+        let rq: Vec<&Value> = tier3_query.iter().map(|&i| matched[i]).collect();
+        let mut out = tail_cloned_values(&rb, limit);
+        let rem = limit.saturating_sub(out.len());
+        if rem > 0 {
+            out.extend(tail_cloned_values(&rq, rem));
+        }
+        out
+    };
+
+    let mut net_obj = json!({ "total": primary_count, "items": items });
+    if primary_count < matched.len() {
+        net_obj["rawTotal"] = json!(matched.len());
+        let mut omitted_query_only = 0usize;
+        let mut omitted_beacons = 0usize;
+        for (idx, e) in matched.iter().enumerate() {
+            if in_primary[idx] {
+                continue;
+            }
+            if !is_base_hit(e) {
+                omitted_query_only += 1;
+            }
+            if is_low_signal_network_beacon(e) || is_options_preflight(e) {
+                omitted_beacons += 1;
+            }
+        }
+        if omitted_query_only > 0 {
+            net_obj["omittedQueryOnly"] = json!(omitted_query_only);
+        }
+        if omitted_beacons > 0 {
+            net_obj["omittedBeacons"] = json!(omitted_beacons);
+        }
+    }
+    if query_only_fallback {
+        net_obj["queryOnlyFallback"] = json!(true);
+        if tier2.is_empty() {
+            let samples = pick_network_sample_urls(all_net);
+            if !samples.is_empty() {
+                net_obj["sampleUrls"] = json!(samples);
+            }
+        }
+    }
+    net_obj
+}
+
 #[derive(Default)]
 struct SessionMeta {
     main_frame_id: String,
@@ -88,6 +492,7 @@ struct SessionMeta {
     /// Execution contexts confirmed to contain the current `runtime_hash()` stamped runtime.
     world_ready: HashSet<i64>,
     loading: bool,
+    nav_seq: u64,
     last_nav: Option<Instant>,
     dialog_seq: u64,
     dialog: Option<Value>,
@@ -144,6 +549,8 @@ struct CdpInner {
     load_notify: Notify,
     dialog_notify: Notify,
     target_notify: Notify,
+    net_notify: Notify,
+    fc_notify: Notify,
     screencast: Mutex<Option<ScreencastState>>,
     downloads: Mutex<VecDeque<Value>>,
     download_dir: PathBuf,
@@ -193,6 +600,8 @@ impl CdpClient {
             load_notify: Notify::new(),
             dialog_notify: Notify::new(),
             target_notify: Notify::new(),
+            net_notify: Notify::new(),
+            fc_notify: Notify::new(),
             screencast: Mutex::new(None),
             downloads: Mutex::new(VecDeque::new()),
             download_dir: download_dir.clone(),
@@ -470,13 +879,18 @@ impl CdpClient {
             .as_str()
             .ok_or("无法附加到无头标签")?
             .to_string();
-        // Pipeline Page.enable, FileChooser interception, Runtime.enable (zero-probe world reuse),
-        // lightweight Network.enable (XHR/Fetch metadata), stamped runtime registration, and Page.getFrameTree.
-        let (_, _, _, _, _, tree_res) = tokio::join!(
+        // Pipeline Page.enable, FileChooser interception, Runtime.enable, lightweight Network.enable,
+        // upfront Target.setAutoAttach (C-06), stamped runtime registration, and Page.getFrameTree.
+        let (_, _, _, _, _, _, tree_res) = tokio::join!(
             self.call("Page.enable", json!({}), Some(&sid)),
             self.call("Page.setInterceptFileChooserDialog", json!({"enabled": true}), Some(&sid)),
             self.call("Runtime.enable", json!({}), Some(&sid)),
             self.call("Network.enable", json!({"maxTotalBufferSize": 4 * 1024 * 1024, "maxResourceBufferSize": 1024 * 1024}), Some(&sid)),
+            self.call(
+                "Target.setAutoAttach",
+                json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+                Some(&sid),
+            ),
             self.call(
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({"source": stamped_page_runtime(), "worldName": "nova"}),
@@ -505,7 +919,8 @@ impl CdpClient {
     }
 
     async fn ensure_world(&self, tab_sid: &str, cdp_sid: &str, frame_id: &str) -> Result<i64, String> {
-        let key = (cdp_sid.to_string(), frame_id.to_string());
+        let mut active_fid = frame_id.to_string();
+        let mut key = (cdp_sid.to_string(), active_fid.clone());
         let cached = {
             let sessions = self.inner.sessions.lock().unwrap();
             sessions.get(tab_sid).and_then(|m| {
@@ -559,13 +974,40 @@ impl CdpClient {
         let ctx = if let Some(ctx) = resolved_ctx {
             ctx
         } else {
-            let created = self
+            let created = match self
                 .call(
                     "Page.createIsolatedWorld",
-                    json!({"frameId": frame_id, "worldName": "nova"}),
+                    json!({"frameId": active_fid, "worldName": "nova"}),
                     Some(cdp_sid),
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(err) if cdp_sid == tab_sid => {
+                    // BFcache / prerender swap recovery: refresh Page.getFrameTree and retry once!
+                    if let Ok(tree) = self.call("Page.getFrameTree", json!({}), Some(tab_sid)).await {
+                        let fresh = tree["frameTree"]["frame"]["id"].as_str().unwrap_or_default().to_string();
+                        if !fresh.is_empty() && fresh != active_fid {
+                            if let Some(m) = self.inner.sessions.lock().unwrap().get_mut(tab_sid) {
+                                m.main_frame_id = fresh.clone();
+                            }
+                            active_fid = fresh;
+                            key = (cdp_sid.to_string(), active_fid.clone());
+                            self.call(
+                                "Page.createIsolatedWorld",
+                                json!({"frameId": active_fid, "worldName": "nova"}),
+                                Some(cdp_sid),
+                            )
+                            .await?
+                        } else {
+                            return Err(err);
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             let ctx = created["executionContextId"]
                 .as_i64()
                 .ok_or("创建页面隔离环境失败")?;
@@ -603,7 +1045,7 @@ impl CdpClient {
             .lock()
             .unwrap()
             .get(tab_sid)
-            .filter(|m| m.main_frame_id == frame_id && cdp_sid == tab_sid)
+            .filter(|m| m.main_frame_id == active_fid && cdp_sid == tab_sid)
             .map(|m| (m.cursor, m.cursor_active))
             .unwrap_or((None, false));
         if cursor_active || saved_cursor.is_some() {
@@ -955,29 +1397,50 @@ impl CdpClient {
                 .call("DOM.getFrameOwner", json!({"frameId": child_frame_id}), Some(p_sid))
                 .await?;
             let backend = owner["backendNodeId"].as_i64().ok_or("框架元素不可访问")?;
-            let resolved = self
-                .call("DOM.resolveNode", json!({"backendNodeId": backend}), Some(p_sid))
-                .await?;
-            let obj_id = resolved["object"]["objectId"].as_str().ok_or("无法解析框架节点")?;
-            let rect_res = self
-                .call(
-                    "Runtime.callFunctionOn",
-                    json!({
-                        "objectId": obj_id,
-                        "returnByValue": true,
-                        "functionDeclaration": "function(){const r=this.getBoundingClientRect();const cs=getComputedStyle(this);const sx=this.offsetWidth?r.width/this.offsetWidth:1;const sy=this.offsetHeight?r.height/this.offsetHeight:1;const pl=parseFloat(cs.paddingLeft)||0,pt=parseFloat(cs.paddingTop)||0,pr=parseFloat(cs.paddingRight)||0,pb=parseFloat(cs.paddingBottom)||0;const bl=this.clientLeft||0,bt=this.clientTop||0;return [r.x+(bl+pl)*sx,r.y+(bt+pt)*sy,sx,sy,Math.max(0,(this.clientWidth-pl-pr)*sx),Math.max(0,(this.clientHeight-pt-pb)*sy)];}"
-                    }),
-                    Some(p_sid),
+            // Fast 2-RPC path via DOM.getBoxModel (content quad already excludes border & padding!).
+            let bm_opt = self
+                .call_opts("DOM.getBoxModel", json!({"backendNodeId": backend}), Some(p_sid), None, true, Duration::from_millis(1500))
+                .await
+                .ok();
+            let (fx, fy, fsx, fsy, fcw, fch) = if let Some(q) = bm_opt
+                .as_ref()
+                .and_then(|b| b["model"]["content"].as_array())
+                .filter(|a| a.len() >= 8)
+            {
+                let xs = [0, 2, 4, 6].map(|i| q[i].as_f64().unwrap_or(0.0));
+                let ys = [1, 3, 5, 7].map(|i| q[i].as_f64().unwrap_or(0.0));
+                let l = xs.into_iter().fold(f64::INFINITY, f64::min);
+                let r = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                let t = ys.into_iter().fold(f64::INFINITY, f64::min);
+                let b = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                (l, t, 1.0, 1.0, (r - l).max(0.0), (b - t).max(0.0))
+            } else {
+                let resolved = self
+                    .call("DOM.resolveNode", json!({"backendNodeId": backend}), Some(p_sid))
+                    .await?;
+                let obj_id = resolved["object"]["objectId"].as_str().ok_or("无法解析框架节点")?;
+                let rect_res = self
+                    .call(
+                        "Runtime.callFunctionOn",
+                        json!({
+                            "objectId": obj_id,
+                            "returnByValue": true,
+                            "functionDeclaration": "function(){const r=this.getBoundingClientRect();const cs=getComputedStyle(this);const sx=this.offsetWidth?r.width/this.offsetWidth:1;const sy=this.offsetHeight?r.height/this.offsetHeight:1;const pl=parseFloat(cs.paddingLeft)||0,pt=parseFloat(cs.paddingTop)||0,pr=parseFloat(cs.paddingRight)||0,pb=parseFloat(cs.paddingBottom)||0;const bl=this.clientLeft||0,bt=this.clientTop||0;return [r.x+(bl+pl)*sx,r.y+(bt+pt)*sy,sx,sy,Math.max(0,(this.clientWidth-pl-pr)*sx),Math.max(0,(this.clientHeight-pt-pb)*sy)];}"
+                        }),
+                        Some(p_sid),
+                    )
+                    .await;
+                let _ = self.call("Runtime.releaseObject", json!({"objectId": obj_id}), Some(p_sid)).await;
+                let arr = rect_res?["result"]["value"].as_array().cloned().ok_or("框架坐标无效")?;
+                (
+                    arr.first().and_then(Value::as_f64).unwrap_or(0.0),
+                    arr.get(1).and_then(Value::as_f64).unwrap_or(0.0),
+                    arr.get(2).and_then(Value::as_f64).unwrap_or(1.0),
+                    arr.get(3).and_then(Value::as_f64).unwrap_or(1.0),
+                    arr.get(4).and_then(Value::as_f64).unwrap_or(f64::INFINITY),
+                    arr.get(5).and_then(Value::as_f64).unwrap_or(f64::INFINITY),
                 )
-                .await;
-            let _ = self.call("Runtime.releaseObject", json!({"objectId": obj_id}), Some(p_sid)).await;
-            let arr = rect_res?["result"]["value"].as_array().cloned().ok_or("框架坐标无效")?;
-            let fx = arr.first().and_then(Value::as_f64).unwrap_or(0.0);
-            let fy = arr.get(1).and_then(Value::as_f64).unwrap_or(0.0);
-            let fsx = arr.get(2).and_then(Value::as_f64).unwrap_or(1.0);
-            let fsy = arr.get(3).and_then(Value::as_f64).unwrap_or(1.0);
-            let fcw = arr.get(4).and_then(Value::as_f64).unwrap_or(f64::INFINITY);
-            let fch = arr.get(5).and_then(Value::as_f64).unwrap_or(f64::INFINITY);
+            };
             if has_clip {
                 clip[0] = (fx + clip[0] * fsx).max(fx);
                 clip[1] = (fy + clip[1] * fsy).max(fy);
@@ -1007,6 +1470,161 @@ impl CdpClient {
         const ROLES: &[&str] = &[
             "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio", "switch", "tab", "menuitem", "option",
         ];
+        const AX_VIS_OBJECT_GROUP: &str = "nova-ax-vis";
+        const AX_BATCH_VIS_FN: &str = r#"function(vw, vh, ...els) {
+  const isIgnored = n => !n || n.nodeType !== 1 || Boolean(n.closest && n.closest('[data-nova-ignore]'));
+  const parentOf = n => n && (n.assignedSlot || n.parentElement || (n.getRootNode && n.getRootNode().host) || null);
+  const containsInRoot = (anc, node) => {
+    for (let cur = node; cur; cur = cur.assignedSlot || cur.parentElement || null) {
+      if (cur === anc) return true;
+    }
+    return false;
+  };
+  const isHiddenClip = st => Boolean(
+    st.clipPath && /inset\(\s*(?:100%|50%)|rect\(\s*0(?:px)?\s*,\s*0(?:px)?|circle\(\s*0(?:px|%)?\s*(?:at|\))/i.test(st.clipPath)
+  );
+  const isZeroScale = tr => {
+    if (!tr || tr === 'none') return false;
+    if (/\bscale(?:3d|x|y)?\(\s*0(?:\.0+)?(?:\s*,|\s*\))/i.test(tr)) return true;
+    const m2 = tr.match(/^matrix\(\s*([^)]+)\)$/i);
+    if (m2) {
+      const p = m2[1].split(',').map(Number);
+      if (p.length >= 4 && ((Math.abs(p[0]) < 1e-4 && Math.abs(p[1]) < 1e-4) || (Math.abs(p[2]) < 1e-4 && Math.abs(p[3]) < 1e-4))) return true;
+    }
+    const m3 = tr.match(/^matrix3d\(\s*([^)]+)\)$/i);
+    if (m3) {
+      const p = m3[1].split(',').map(Number);
+      if (p.length >= 16 && (Math.hypot(p[0], p[1], p[2]) < 1e-4 || Math.hypot(p[4], p[5], p[6]) < 1e-4)) return true;
+    }
+    return false;
+  };
+  const styleCache = new WeakMap();
+  const rectCache = new WeakMap();
+  const styleOf = n => {
+    let s = styleCache.get(n);
+    if (!s) { s = getComputedStyle(n); styleCache.set(n, s); }
+    return s;
+  };
+  const rectOf = n => {
+    let r = rectCache.get(n);
+    if (!r) { r = n.getBoundingClientRect(); rectCache.set(n, r); }
+    return r;
+  };
+  const createsFixedBlock = st => Boolean(
+    (st.transform && st.transform !== 'none')
+    || (st.filter && st.filter !== 'none')
+    || (st.perspective && st.perspective !== 'none')
+    || (st.contain && /layout|paint|strict|content/.test(st.contain))
+  );
+  const ancClipFor = (startNode, isFixed) => {
+    let l = 0, t = 0, ri = vw, b = vh;
+    let skipOverflow = isFixed;
+    let hops = 0;
+    for (let n = startNode; n && n !== document.documentElement && ++hops < 64; n = parentOf(n)) {
+      if (n.hidden || n.inert || (n.getAttribute && n.getAttribute('aria-hidden') === 'true') || (n.hasAttribute && n.hasAttribute('data-nova-ignore'))) {
+        return null;
+      }
+      const st = styleOf(n);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse'
+          || parseFloat(st.opacity) <= 0.01 || isHiddenClip(st) || isZeroScale(st.transform)) {
+        return null;
+      }
+      if (skipOverflow && createsFixedBlock(st)) skipOverflow = false;
+      if (!skipOverflow && n !== document.body && /hidden|clip|scroll|auto/.test((st.overflow || '') + ' ' + (st.overflowX || '') + ' ' + (st.overflowY || ''))) {
+        const r = rectOf(n);
+        l = Math.max(l, r.left);
+        t = Math.max(t, r.top);
+        ri = Math.min(ri, r.right);
+        b = Math.min(b, r.bottom);
+        if (ri - l < 4 || b - t < 4) return null;
+      }
+      if (st.position === 'fixed') skipOverflow = true;
+    }
+    return [l, t, ri, b];
+  };
+  const stackAt = (root, x, y) => {
+    if (!root) return null;
+    if (typeof root.elementsFromPoint === 'function') return root.elementsFromPoint(x, y) || [];
+    if (typeof root.elementFromPoint === 'function') {
+      const h = root.elementFromPoint(x, y);
+      return h ? [h] : [];
+    }
+    return null;
+  };
+  const isUnoccluded = (el, assocLabel, disabledPtrNone, x, y) => {
+    let cur = el;
+    let first = true;
+    let hops = 0;
+    while (cur && ++hops < 16) {
+      const root = (cur.getRootNode && cur.getRootNode()) || document;
+      const stack = stackAt(root, x, y);
+      if (stack) {
+        let top = null;
+        for (let k = 0; k < stack.length; k++) {
+          if (!isIgnored(stack[k])) { top = stack[k]; break; }
+        }
+        if (!top) {
+          if (!document.hidden) return false;
+        } else {
+          const hitSelf = top === cur || containsInRoot(cur, top);
+          const hitLabel = first && assocLabel && (top === assocLabel || containsInRoot(assocLabel, top));
+          const hitCanvas = first && String(top.tagName || '').toUpperCase() === 'CANVAS' && containsInRoot(top, cur);
+          const hitDisabledParent = first && disabledPtrNone && containsInRoot(top, cur);
+          if (!hitSelf && !hitLabel && !hitCanvas && !hitDisabledParent) return false;
+        }
+      }
+      cur = (root !== document && root.host) ? root.host : null;
+      first = false;
+    }
+    return true;
+  };
+  return els.map(el => {
+    if (!el || el.nodeType !== 1 || !el.isConnected) return null;
+    if (el.hidden || el.inert || (el.getAttribute && el.getAttribute('aria-hidden') === 'true') || isIgnored(el)) return null;
+    const tag = String(el.tagName || '').toUpperCase();
+    const role = String((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+    const st = styleOf(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || isZeroScale(st.transform)) return null;
+    const checkable = tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+    const isDisabled = Boolean(el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true'));
+    const isDisabledSemantic = isDisabled && (tag === 'BUTTON' || tag === 'INPUT' || role === 'button');
+    const zSelf = parseInt(st.zIndex, 10);
+    const disabledPtrNone = isDisabledSemantic && st.pointerEvents === 'none' && !(Number.isFinite(zSelf) && zSelf < 0);
+    const r = rectOf(el);
+    const hiddenCheckable = checkable && (r.width < 2 || r.height < 2 || parseFloat(st.opacity) <= 0.01 || isHiddenClip(st));
+    let target = el;
+    let targetStyle = st;
+    if (hiddenCheckable) {
+      const assoc = (el.closest && el.closest('label')) || (el.labels && el.labels[0]) || null;
+      if (!assoc || assoc === el || assoc.hidden || assoc.inert || (assoc.getAttribute && assoc.getAttribute('aria-hidden') === 'true')) return null;
+      const lst = styleOf(assoc);
+      if (!lst || lst.display === 'none' || lst.visibility === 'hidden' || lst.visibility === 'collapse'
+          || parseFloat(lst.opacity) <= 0.01 || lst.pointerEvents === 'none' || isHiddenClip(lst) || isZeroScale(lst.transform)) return null;
+      target = assoc;
+      targetStyle = lst;
+    } else {
+      if (parseFloat(st.opacity) <= 0.01 || isHiddenClip(st)) return null;
+      if (st.pointerEvents === 'none' && !checkable && !disabledPtrNone) return null;
+    }
+    const clip = ancClipFor(parentOf(target), targetStyle.position === 'fixed');
+    if (!clip) return null;
+    const tr = rectOf(target);
+    if (tr.width < 4 || tr.height < 4) return null;
+    const l = Math.max(clip[0], tr.left), t = Math.max(clip[1], tr.top);
+    const ri = Math.min(clip[2], tr.right), b = Math.min(clip[3], tr.bottom);
+    const cw = ri - l, ch = b - t;
+    if (cw < 4 || ch < 4) return null;
+    const cx = (l + ri) * 0.5, cy = (t + b) * 0.5;
+    const assocLabel = checkable ? ((el.closest && el.closest('label')) || (el.labels && el.labels[0]) || null) : null;
+    if (!isUnoccluded(target, assocLabel, disabledPtrNone, cx, cy)) return null;
+    return { rect: [Math.round(l), Math.round(t), Math.round(cw), Math.round(ch)], x: Math.round(cx), y: Math.round(cy) };
+  });
+}"#;
+        let is_dup_rect = |rects: &[[f64; 4]], l: f64, t: f64, w: f64, h: f64| -> bool {
+            rects.iter().any(|er| {
+                (er[0] - l).abs() <= 6.0 && (er[1] - t).abs() <= 6.0 && (er[2] - w).abs() <= 10.0 && (er[3] - h).abs() <= 10.0
+            })
+        };
         let mut out = Vec::new();
         let Ok(res) = self
             .call_opts("Accessibility.getFullAXTree", json!({"depth": 16}), Some(tab_sid), None, true, Duration::from_secs(3))
@@ -1015,17 +1633,23 @@ impl CdpClient {
             return out;
         };
         let Some(nodes) = res["nodes"].as_array() else { return out; };
+        let hidden_ids = collect_hidden_ax_node_ids(nodes);
         let mut candidates: Vec<(i64, String, String)> = Vec::new();
         for node in nodes {
             if candidates.len() >= 160 { break; }
             if node["ignored"] == true { continue; }
+            if ax_node_has_hidden_prop(node)
+                || ax_node_id_key(&node["nodeId"]).is_some_and(|nid| hidden_ids.contains(&nid))
+            {
+                continue;
+            }
             let Some(backend_id) = node["backendDOMNodeId"].as_i64() else { continue; };
             let role = node["role"]["value"].as_str().unwrap_or_default().to_lowercase();
             if !ROLES.contains(&role.as_str()) { continue; }
             let name = clip(node["name"]["value"].as_str().unwrap_or_default(), 100);
             candidates.push((backend_id, role, name));
         }
-        let existing_rects: Vec<[f64; 4]> = existing_items
+        let mut existing_rects: Vec<[f64; 4]> = existing_items
             .iter()
             .filter_map(|it| {
                 let a = it["rect"].as_array()?;
@@ -1035,10 +1659,19 @@ impl CdpClient {
                 ])
             })
             .collect();
-        let mut id = base_offset;
+        struct BoxCandidate {
+            backend_id: i64,
+            role: String,
+            name: String,
+            l: f64,
+            t: f64,
+            w: f64,
+            h: f64,
+        }
+        let mut box_candidates: Vec<BoxCandidate> = Vec::new();
         // 16-way parallel DOM.getBoxModel batches eliminate serial N+1 stalls on large AX trees!
         for chunk in candidates.chunks(16) {
-            if out.len() >= 40 { break; }
+            if box_candidates.len() >= 64 { break; }
             let futs = chunk.iter().map(|(bid, _, _)| async move {
                 self.call_opts("DOM.getBoxModel", json!({"backendNodeId": bid}), Some(tab_sid), None, true, Duration::from_millis(900))
                     .await
@@ -1046,7 +1679,7 @@ impl CdpClient {
             });
             let results = futures_util::future::join_all(futs).await;
             for ((backend_id, role, name), bm_opt) in chunk.iter().zip(results) {
-                if out.len() >= 40 { break; }
+                if box_candidates.len() >= 64 { break; }
                 let Some(bm) = bm_opt else { continue; };
                 let quad = bm["model"]["border"].as_array().or_else(|| bm["model"]["content"].as_array());
                 let Some(q) = quad.filter(|a| a.len() >= 8) else { continue; };
@@ -1058,33 +1691,223 @@ impl CdpClient {
                 if w < 4.0 || h < 4.0 || r <= 0.0 || l >= vw || b <= 0.0 || t >= vh {
                     continue;
                 }
-                if existing_rects.iter().any(|er| {
-                    (er[0] - l).abs() <= 6.0 && (er[1] - t).abs() <= 6.0 && (er[2] - w).abs() <= 10.0 && (er[3] - h).abs() <= 10.0
-                }) {
+                if is_dup_rect(&existing_rects, l, t, w, h) {
                     continue;
                 }
-                let cx = ((l + r) * 0.5).round();
-                let cy = ((t + b) * 0.5).round();
-                let rect = [l.round(), t.round(), w.round(), h.round()];
-                id += 1;
-                ax_routes.insert(
-                    id,
-                    AxRoute { backend_node_id: *backend_id, x: cx, y: cy, rect, role: role.clone(), name: name.clone() },
-                );
-                let mut entry = json!({
-                    "id": id,
-                    "role": role,
-                    "name": name,
-                    "x": cx,
-                    "y": cy,
-                    "rect": rect,
-                    "inView": true,
+                box_candidates.push(BoxCandidate {
+                    backend_id: *backend_id,
+                    role: role.clone(),
+                    name: name.clone(),
+                    l,
+                    t,
+                    w,
+                    h,
                 });
-                if matches!(role.as_str(), "textbox" | "searchbox" | "combobox") {
-                    entry["editable"] = json!(true);
-                }
-                out.push(entry);
             }
+        }
+        if box_candidates.is_empty() {
+            return out;
+        }
+        // Single batched in-page visibility / ancestor-clip / occlusion verification drops ghost boxes.
+        let resolve_futs = box_candidates.iter().map(|c| async move {
+            self.call_opts(
+                "DOM.resolveNode",
+                json!({"backendNodeId": c.backend_id, "objectGroup": AX_VIS_OBJECT_GROUP}),
+                Some(tab_sid),
+                None,
+                true,
+                Duration::from_millis(800),
+            )
+            .await
+            .ok()
+            .and_then(|v| v["object"]["objectId"].as_str().map(String::from))
+        });
+        let resolved_ids = futures_util::future::join_all(resolve_futs).await;
+        let mut verified: Vec<Option<([f64; 4], f64, f64)>> = vec![None; box_candidates.len()];
+        let mut with_obj: Vec<(usize, String)> = Vec::new();
+        let mut without_obj: Vec<usize> = Vec::new();
+        for (idx, oid_opt) in resolved_ids.into_iter().enumerate() {
+            if let Some(oid) = oid_opt {
+                with_obj.push((idx, oid));
+            } else {
+                without_obj.push(idx);
+            }
+        }
+        let parse_vis_entry = |v: &Value| -> Option<([f64; 4], f64, f64)> {
+            let r = v.get("rect")?.as_array()?;
+            if r.len() != 4 { return None; }
+            let rect = [r[0].as_f64()?, r[1].as_f64()?, r[2].as_f64()?, r[3].as_f64()?];
+            let x = v.get("x").and_then(Value::as_f64).unwrap_or_else(|| (rect[0] + rect[2] * 0.5).round());
+            let y = v.get("y").and_then(Value::as_f64).unwrap_or_else(|| (rect[1] + rect[3] * 0.5).round());
+            Some((rect, x, y))
+        };
+        if !with_obj.is_empty() {
+            let mut call_args = Vec::with_capacity(with_obj.len() + 2);
+            call_args.push(json!({"value": vw}));
+            call_args.push(json!({"value": vh}));
+            for (_, oid) in &with_obj {
+                call_args.push(json!({"objectId": oid}));
+            }
+            let batch_res = self
+                .call_opts(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": with_obj[0].1,
+                        "functionDeclaration": AX_BATCH_VIS_FN,
+                        "arguments": call_args,
+                        "returnByValue": true,
+                    }),
+                    Some(tab_sid),
+                    None,
+                    true,
+                    Duration::from_millis(1500),
+                )
+                .await
+                .ok();
+            let batch_arr = batch_res
+                .as_ref()
+                .and_then(|v| v["result"]["value"].as_array())
+                .filter(|a| a.len() == with_obj.len());
+            if let Some(arr) = batch_arr {
+                for ((idx, _), item) in with_obj.iter().zip(arr.iter()) {
+                    verified[*idx] = parse_vis_entry(item);
+                }
+            } else {
+                let single_futs = with_obj.iter().map(|(_, oid)| async move {
+                    self.call_opts(
+                        "Runtime.callFunctionOn",
+                        json!({
+                            "objectId": oid,
+                            "functionDeclaration": AX_BATCH_VIS_FN,
+                            "arguments": [{"value": vw}, {"value": vh}, {"objectId": oid}],
+                            "returnByValue": true,
+                        }),
+                        Some(tab_sid),
+                        None,
+                        true,
+                        Duration::from_millis(900),
+                    )
+                    .await
+                    .ok()
+                });
+                let singles = futures_util::future::join_all(single_futs).await;
+                for ((idx, _), res_opt) in with_obj.iter().zip(singles.into_iter()) {
+                    verified[*idx] = res_opt
+                        .as_ref()
+                        .and_then(|v| v["result"]["value"].as_array())
+                        .and_then(|a| a.first())
+                        .and_then(parse_vis_entry);
+                }
+            }
+            let _ = self
+                .call_opts(
+                    "Runtime.releaseObjectGroup",
+                    json!({"objectGroup": AX_VIS_OBJECT_GROUP}),
+                    Some(tab_sid),
+                    None,
+                    true,
+                    Duration::from_millis(500),
+                )
+                .await;
+        }
+        if !without_obj.is_empty() {
+            let boxes_json = json!(without_obj
+                .iter()
+                .map(|&idx| {
+                    let c = &box_candidates[idx];
+                    [c.l, c.t, c.w, c.h]
+                })
+                .collect::<Vec<_>>());
+            let expr = format!(
+                r#"((boxes) => {{
+  const isIgnored = n => !n || n.nodeType !== 1 || Boolean(n.closest && n.closest('[data-nova-ignore]'));
+  const isVisible = n => {{
+    let hops = 0;
+    for (let cur = n; cur && cur !== document.documentElement && ++hops < 64; cur = cur.assignedSlot || cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null) {{
+      if (cur.hidden || cur.inert || (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true')) return false;
+      const st = getComputedStyle(cur);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || parseFloat(st.opacity) <= 0.01) return false;
+    }}
+    return true;
+  }};
+  const isOpaqueHost = n => {{
+    if (!n || n.nodeType !== 1) return false;
+    const tag = String(n.tagName || '').toUpperCase();
+    if (tag === 'CANVAS' || tag === 'EMBED' || tag === 'OBJECT') return isVisible(n);
+    if (tag.includes('-') && !n.shadowRoot) return isVisible(n);
+    if (!n.shadowRoot && n.childElementCount === 0 && /^(DIV|SECTION|ARTICLE|MAIN|ASIDE)$/.test(tag) && !(n.textContent || '').trim()) {{
+      return isVisible(n);
+    }}
+    return false;
+  }};
+  return boxes.map(([l, t, w, h]) => {{
+    const cx = l + w * 0.5, cy = t + h * 0.5;
+    const stack = typeof document.elementsFromPoint === 'function'
+      ? (document.elementsFromPoint(cx, cy) || [])
+      : (typeof document.elementFromPoint === 'function' ? [document.elementFromPoint(cx, cy)].filter(Boolean) : []);
+    let top = null;
+    for (let i = 0; i < stack.length; i++) {{
+      if (!isIgnored(stack[i])) {{ top = stack[i]; break; }}
+    }}
+    return top ? isOpaqueHost(top) : false;
+  }});
+}})({boxes_json})"#
+            );
+            if let Ok(fb) = self
+                .call_opts(
+                    "Runtime.evaluate",
+                    json!({"expression": expr, "returnByValue": true}),
+                    Some(tab_sid),
+                    None,
+                    true,
+                    Duration::from_millis(1200),
+                )
+                .await
+            {
+                if let Some(flags) = fb["result"]["value"].as_array().filter(|a| a.len() == without_obj.len()) {
+                    for (&idx, flag) in without_obj.iter().zip(flags.iter()) {
+                        if flag.as_bool() == Some(true) {
+                            let c = &box_candidates[idx];
+                            verified[idx] = Some((
+                                [c.l.round(), c.t.round(), c.w.round(), c.h.round()],
+                                (c.l + c.w * 0.5).round(),
+                                (c.t + c.h * 0.5).round(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let mut id = base_offset;
+        for (c, vis_opt) in box_candidates.into_iter().zip(verified.into_iter()) {
+            if out.len() >= 40 { break; }
+            let Some((rect, cx, cy)) = vis_opt else { continue; };
+            let [rl, rt, rw, rh] = rect;
+            if rw < 4.0 || rh < 4.0 || rl + rw <= 0.0 || rl >= vw || rt + rh <= 0.0 || rt >= vh {
+                continue;
+            }
+            if is_dup_rect(&existing_rects, rl, rt, rw, rh) {
+                continue;
+            }
+            existing_rects.push(rect);
+            id += 1;
+            ax_routes.insert(
+                id,
+                AxRoute { backend_node_id: c.backend_id, x: cx, y: cy, rect, role: c.role.clone(), name: c.name.clone() },
+            );
+            let mut entry = json!({
+                "id": id,
+                "role": c.role,
+                "name": c.name,
+                "x": cx,
+                "y": cy,
+                "rect": rect,
+                "inView": true,
+            });
+            if matches!(c.role.as_str(), "textbox" | "searchbox" | "combobox") {
+                entry["editable"] = json!(true);
+            }
+            out.push(entry);
         }
         out
     }
@@ -1098,6 +1921,7 @@ impl CdpClient {
             title: tab.as_ref().map(|t| t.title.clone()).unwrap_or_default(),
             ready_state: "interactive".into(),
             viewport: [HEADLESS_WINDOW_WIDTH as f64, HEADLESS_WINDOW_HEIGHT as f64, 1.0],
+            viewport_screen_rect: None,
             scroll: [0.0, 0.0, HEADLESS_WINDOW_WIDTH as f64, HEADLESS_WINDOW_HEIGHT as f64],
             scroll_info: None,
             cursor: saved_cursor.map(|(x, y)| [x, y]),
@@ -1110,6 +1934,7 @@ impl CdpClient {
             screenshot_bytes: None,
             screenshot_error: Some("原生弹窗阻塞中，处理弹窗后自动恢复截图".into()),
             zoom_css: None,
+            zoom_clipped: None,
             visual_viewport: None,
             dialog: Some(dialog),
             file_chooser,
@@ -1181,13 +2006,69 @@ impl CdpClient {
         let is_auto_shot = opts.screenshot_auto;
         let want_eager_shot = opts.screenshot && !is_auto_shot;
 
+        // Optical GPU zoom: when zoom_css is requested, query scroll + viewport so clip is scroll-exact!
+        let mut zoom_clipped: Option<[f64; 4]> = None;
+        let mut zoom_shot_clip: Option<Value> = None;
+        if let Some([zx, zy, zw, zh]) = zoom_css {
+            if zw >= 8.0 && zh >= 8.0 {
+                if let Ok(zmeta) = self
+                    .call_opts(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": "[window.scrollX||0,window.scrollY||0,window.innerWidth||1500,window.innerHeight||760,window.devicePixelRatio||1,window.visualViewport?.scale||1]",
+                            "returnByValue": true,
+                            "silent": true
+                        }),
+                        Some(&sid),
+                        cancelled,
+                        true,
+                        Duration::from_millis(1200),
+                    )
+                    .await
+                {
+                    if let Some(arr) = zmeta["result"]["value"].as_array().filter(|a| a.len() >= 6) {
+                        let vv_scale = arr[5].as_f64().unwrap_or(1.0);
+                        if vv_scale <= 1.01 {
+                            let doc_sx = arr[0].as_f64().unwrap_or(0.0);
+                            let doc_sy = arr[1].as_f64().unwrap_or(0.0);
+                            let z_vw = arr[2].as_f64().unwrap_or(HEADLESS_WINDOW_WIDTH as f64);
+                            let z_vh = arr[3].as_f64().unwrap_or(HEADLESS_WINDOW_HEIGHT as f64);
+                            let z_dpr = arr[4].as_f64().unwrap_or(1.0).max(1.0);
+                            let pad_x = (zw * 0.15).max(24.0);
+                            let pad_y = (zh * 0.15).max(24.0);
+                            let cx = (zx - pad_x).max(0.0).round();
+                            let cy = (zy - pad_y).max(0.0).round();
+                            let cw = (zw + pad_x * 2.0).min(z_vw - cx).max(16.0).round();
+                            let ch = (zh + pad_y * 2.0).min(z_vh - cy).max(16.0).round();
+                            if cw >= 16.0 && ch >= 16.0 {
+                                let opt_scale = (1280.0 / cw).min(900.0 / ch).clamp(1.0, 3.0);
+                                zoom_shot_clip = Some(json!({
+                                    "x": doc_sx + cx,
+                                    "y": doc_sy + cy,
+                                    "width": cw,
+                                    "height": ch,
+                                    "scale": (opt_scale / z_dpr).max(1.0),
+                                }));
+                                zoom_clipped = Some([cx, cy, cw, ch]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Run read-only DOM observation and JPEG screenshot capture concurrently (when eager)!
+        let clip_for_shot = zoom_shot_clip.clone();
         let shot_fut = async {
             if want_eager_shot {
+                let mut params = json!({"format": "jpeg", "quality": 85, "fromSurface": true, "optimizeForSpeed": true});
+                if let Some(ref c) = clip_for_shot {
+                    params["clip"] = c.clone();
+                }
                 match self
                     .call_opts(
                         "Page.captureScreenshot",
-                        json!({"format": "jpeg", "quality": 85, "fromSurface": true, "optimizeForSpeed": true}),
+                        params,
                         Some(&sid),
                         cancelled,
                         true,
@@ -1200,13 +2081,33 @@ impl CdpClient {
                             Value::String(s) => Some(s),
                             _ => None,
                         });
-                        (data, None)
+                        (data, None, clip_for_shot.is_some())
                     }
-                    Err(err) if err == DIALOG_INTERRUPTED => (None, Some("原生弹窗阻塞中，处理弹窗后自动恢复截图".into())),
-                    Err(err) => (None, Some(err)),
+                    Err(_) if clip_for_shot.is_some() => match self
+                        .call_opts(
+                            "Page.captureScreenshot",
+                            json!({"format": "jpeg", "quality": 85, "fromSurface": true, "optimizeForSpeed": true}),
+                            Some(&sid),
+                            cancelled,
+                            true,
+                            Duration::from_secs(12),
+                        )
+                        .await
+                    {
+                        Ok(mut shot) => {
+                            let data = shot.as_object_mut().and_then(|o| o.remove("data")).and_then(|v| match v {
+                                Value::String(s) => Some(s),
+                                _ => None,
+                            });
+                            (data, None, false)
+                        }
+                        Err(err) => (None, Some(err), false),
+                    },
+                    Err(err) if err == DIALOG_INTERRUPTED => (None, Some("原生弹窗阻塞中，处理弹窗后自动恢复截图".into()), false),
+                    Err(err) => (None, Some(err), false),
                 }
             } else {
-                (None, None)
+                (None, None, false)
             }
         };
 
@@ -1348,7 +2249,8 @@ impl CdpClient {
                     measured.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
                     measured.truncate(6);
 
-                    let base_offset = items.iter().filter_map(|i| i["id"].as_u64()).max().unwrap_or(0) as u32;
+                    let max_main_id = main_val["maxId"].as_u64().unwrap_or(0) as u32;
+                    let base_offset = max_main_id.max(items.iter().filter_map(|i| i["id"].as_u64()).max().unwrap_or(0) as u32);
                     let scope_str = opts.scope.as_deref().unwrap_or("viewport");
                     let query_str = opts.query.as_deref().unwrap_or("");
                     let futs = measured.into_iter().enumerate().map(|(idx, (_, fid, cdp_sid, chain, furl, ftitle, ox, oy, sx, sy, clip_rect))| {
@@ -1360,7 +2262,7 @@ impl CdpClient {
                                 "query": query_str,
                                 "maxItems": 40,
                                 "maxTextChars": 1000,
-                                "idOffset": base_offset + (idx as u32) * 64
+                                "idOffset": base_offset + (idx as u32) * 128
                             });
                             let fval = self
                                 .eval_in_frame(&tab_sid, target_sid, &fid, &format!("__novaBrowser.observe({f_arg})"))
@@ -1423,6 +2325,12 @@ impl CdpClient {
                                     (oy + pt[1].as_f64().unwrap_or(0.0) * sy).round(),
                                 ]);
                             }
+                            if let Some(pt) = fov["closePoint"].as_array().filter(|a| a.len() == 2) {
+                                fov["closePoint"] = json!([
+                                    (ox + pt[0].as_f64().unwrap_or(0.0) * sx).round(),
+                                    (oy + pt[1].as_f64().unwrap_or(0.0) * sy).round(),
+                                ]);
+                            }
                             overlay = Some(fov);
                             overlay_frame = Some(route_obj.clone());
                         }
@@ -1465,7 +2373,10 @@ impl CdpClient {
             Ok::<_, String>((main_val, items, text, overlay, scroll_info, frames_summary))
         };
 
-        let (obs_res, (mut screenshot_b64, mut screenshot_error)) = tokio::join!(obs_fut, shot_fut);
+        let (obs_res, (mut screenshot_b64, mut screenshot_error, used_zoom_clip)) = tokio::join!(obs_fut, shot_fut);
+        if !used_zoom_clip {
+            zoom_clipped = None;
+        }
         let (main_val, items, text, overlay, scroll_info, frames_summary) = match obs_res {
             Ok(v) => v,
             Err(err) if err == DIALOG_INTERRUPTED => {
@@ -1563,6 +2474,7 @@ impl CdpClient {
             title: main_val["title"].as_str().unwrap_or_default().to_string(),
             ready_state: main_val["readyState"].as_str().unwrap_or("complete").to_string(),
             viewport,
+            viewport_screen_rect: None,
             scroll,
             scroll_info,
             cursor,
@@ -1574,7 +2486,8 @@ impl CdpClient {
             screenshot_b64,
             screenshot_bytes: None,
             screenshot_error,
-            zoom_css,
+            zoom_css: if zoom_clipped.is_some() { None } else { zoom_css },
+            zoom_clipped,
             visual_viewport,
             dialog,
             file_chooser,
@@ -1653,6 +2566,77 @@ impl CdpClient {
         }
     }
 
+    async fn resolve_step_target(
+        &self,
+        tab_sid: &str,
+        id: Option<u32>,
+        target: Option<&StepTarget>,
+        action_kind: &str,
+    ) -> Result<Option<(u32, Value)>, String> {
+        if let Some(eid) = id {
+            let r = self.resolve_element(tab_sid, eid, action_kind).await?;
+            return Ok(Some((eid, r)));
+        }
+        let Some(spec) = target else {
+            return Ok(None);
+        };
+        let main_frame = self.main_frame(tab_sid)?;
+        let spec_json = serde_json::to_value(spec).unwrap_or_else(|_| json!({}));
+        let expr = format!("__novaBrowser.locateTarget({spec_json},{})", json!(action_kind));
+        let main_hit = self.eval_in_frame(tab_sid, tab_sid, &main_frame, &expr).await;
+        match &main_hit {
+            Ok(v) if v["notFound"] != true && v["x"].is_number() => {
+                let eid = v["id"].as_u64().unwrap_or(0) as u32;
+                return Ok(Some((eid, v.clone())));
+            }
+            Err(e) if e.contains("selector 无效") => return Err(e.clone()),
+            _ => {}
+        }
+        let child_frames: Vec<FrameRoute> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(tab_sid)
+            .map(|m| m.all_frames.values().cloned().collect())
+            .unwrap_or_default();
+        for child in child_frames {
+            let mut sub_spec = spec_json.clone();
+            sub_spec["timeoutMs"] = json!(220);
+            let target_sid = child.session_id.as_deref().unwrap_or(tab_sid);
+            let sub_expr = format!("__novaBrowser.locateTarget({sub_spec},{})", json!(action_kind));
+            if let Ok(mut sub_hit) = self.eval_in_frame(tab_sid, target_sid, &child.frame_id, &sub_expr).await {
+                if sub_hit["notFound"] != true && sub_hit["x"].is_number() {
+                    let (ox, oy, sx, sy, _) = self.iframe_transform(tab_sid, &child.parent_chain).await?;
+                    let lx = sub_hit["x"].as_f64().unwrap_or(0.0);
+                    let ly = sub_hit["y"].as_f64().unwrap_or(0.0);
+                    sub_hit["x"] = json!(ox + lx * sx);
+                    sub_hit["y"] = json!(oy + ly * sy);
+                    if let Some(r) = sub_hit["rect"].as_array().filter(|a| a.len() == 4) {
+                        sub_hit["rect"] = json!([
+                            ox + r[0].as_f64().unwrap_or(0.0) * sx,
+                            oy + r[1].as_f64().unwrap_or(0.0) * sy,
+                            r[2].as_f64().unwrap_or(0.0) * sx,
+                            r[3].as_f64().unwrap_or(0.0) * sy,
+                        ]);
+                    }
+                    let eid = sub_hit["id"].as_u64().unwrap_or(0) as u32;
+                    if eid > 0 {
+                        if let Some(m) = self.inner.sessions.lock().unwrap().get_mut(tab_sid) {
+                            m.frame_routes.insert(eid, child);
+                        }
+                    }
+                    return Ok(Some((eid, sub_hit)));
+                }
+            }
+        }
+        let reason = main_hit
+            .ok()
+            .and_then(|v| v["reason"].as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("未找到匹配目标 ({spec_json})"));
+        Err(reason)
+    }
+
     async fn move_cursor(&self, tab_sid: &str, x: f64, y: f64, duration_ms: u64, active_cast: bool) -> Result<(), String> {
         // When nobody is watching the headless sidebar screencast, skip JS cursor animation RPC (saves 1 RTT/step)!
         if active_cast {
@@ -1680,54 +2664,355 @@ impl CdpClient {
     }
 
     async fn click_point(&self, tab_sid: &str, x: f64, y: f64, button: &str, clicks: u8, active_cast: bool) -> Result<(), String> {
-        if active_cast {
-            let main_frame = self.main_frame(tab_sid)?;
+        let fx_fut = async {
+            if active_cast {
+                if let Ok(main_frame) = self.main_frame(tab_sid) {
+                    let _ = self
+                        .eval_in_frame(
+                            tab_sid,
+                            tab_sid,
+                            &main_frame,
+                            &format!("__novaBrowser.cursor.click({x:.1},{y:.1})"),
+                        )
+                        .await;
+                }
+            }
+        };
+        let click_fut = async {
+            for n in 1..=clicks.clamp(1, 2) {
+                // Pipeline mousePressed + mouseReleased in strict FIFO order concurrently with cursor FX!
+                tokio::try_join!(
+                    self.call(
+                        "Input.dispatchMouseEvent",
+                        json!({"type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": n}),
+                        Some(tab_sid),
+                    ),
+                    self.call(
+                        "Input.dispatchMouseEvent",
+                        json!({"type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": n}),
+                        Some(tab_sid),
+                    ),
+                )?;
+            }
+            Ok::<(), String>(())
+        };
+        let (_, res) = tokio::join!(fx_fut, click_fut);
+        res
+    }
+
+    async fn press_key(&self, tab_sid: &str, name: &str, show_badge: bool, active_cast: bool) -> Result<Option<String>, String> {
+        const COPY_ARM_EXPR: &str = "(() => { try { const p = DataTransfer.prototype; if (!p.__novaOrigSet) { const orig = p.setData; Object.defineProperty(p, '__novaOrigSet', { value: orig, configurable: true }); p.setData = function(f, d) { try { if (!f || /^text\\/plain/i.test(f) || !p.__novaCaptured) Object.defineProperty(p, '__novaCaptured', { value: String(d ?? '').slice(0, 16384), configurable: true, writable: true }); } catch {} return orig.apply(this, arguments); }; } else { p.__novaCaptured = ''; } } catch {} })()";
+        const COPY_DRAIN_EXPR: &str = "(() => { try { const p = DataTransfer.prototype; const v = p.__novaCaptured || ''; if (p.__novaOrigSet) { p.setData = p.__novaOrigSet; delete p.__novaOrigSet; } delete p.__novaCaptured; return v; } catch { return ''; } })()";
+
+        let (key, code, vk, modifiers, command) =
+            key_spec(name).ok_or_else(|| format!("不支持的按键：{name}"))?;
+        let is_clipboard_copy = matches!(command, Some("copy" | "cut"));
+        let copy_ts = if is_clipboard_copy {
+            chrono::Utc::now().timestamp_millis()
+        } else {
+            0
+        };
+        if is_clipboard_copy {
             let _ = self
-                .eval_in_frame(
-                    tab_sid,
-                    tab_sid,
-                    &main_frame,
-                    &format!("__novaBrowser.cursor.click({x:.1},{y:.1})"),
+                .call_opts(
+                    "Runtime.evaluate",
+                    json!({"expression": COPY_ARM_EXPR, "silent": true}),
+                    Some(tab_sid),
+                    None,
+                    true,
+                    Duration::from_millis(800),
                 )
                 .await;
         }
-        for n in 1..=clicks.clamp(1, 2) {
-            // Pipeline mousePressed + mouseReleased in strict FIFO order on the same WS (saves 1 RTT/click)!
-            tokio::try_join!(
-                self.call(
-                    "Input.dispatchMouseEvent",
-                    json!({"type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": n}),
-                    Some(tab_sid),
-                ),
-                self.call(
-                    "Input.dispatchMouseEvent",
-                    json!({"type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": n}),
-                    Some(tab_sid),
-                ),
-            )?;
-        }
-        Ok(())
-    }
 
-    async fn press_key(&self, tab_sid: &str, name: &str, show_badge: bool, active_cast: bool) -> Result<(), String> {
-        let (key, code, vk, modifiers, command) =
-            key_spec(name).ok_or_else(|| format!("不支持的按键：{name}"))?;
-        if show_badge && active_cast {
-            if let Ok(main_frame) = self.main_frame(tab_sid) {
-                let expr = format!("__novaBrowser.cursor.badge({})", json!(name));
-                let _ = self.eval_in_frame(tab_sid, tab_sid, &main_frame, &expr).await;
+        let badge_fut = async {
+            if show_badge && active_cast {
+                if let Ok(main_frame) = self.main_frame(tab_sid) {
+                    let expr = format!("__novaBrowser.cursor.badge({})", json!(name));
+                    let _ = self.eval_in_frame(tab_sid, tab_sid, &main_frame, &expr).await;
+                }
             }
-        }
+        };
         let mut down = json!({"type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers});
         if let Some(cmd) = command {
             down["commands"] = json!([cmd]);
         }
+        if let Some(ch) = key_char_text(&key, vk, modifiers) {
+            down["text"] = json!(ch);
+            down["unmodifiedText"] = json!(ch);
+        }
         let up = json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers});
-        tokio::try_join!(
-            self.call("Input.dispatchKeyEvent", down, Some(tab_sid)),
-            self.call("Input.dispatchKeyEvent", up, Some(tab_sid)),
-        )?;
-        Ok(())
+        let key_fut = async {
+            tokio::try_join!(
+                self.call("Input.dispatchKeyEvent", down, Some(tab_sid)),
+                self.call("Input.dispatchKeyEvent", up, Some(tab_sid)),
+            )
+        };
+        let (_, key_res) = tokio::join!(badge_fut, key_fut);
+        key_res?;
+
+        if !is_clipboard_copy {
+            return Ok(None);
+        }
+        let mut copied = self
+            .call_opts(
+                "Runtime.evaluate",
+                json!({"expression": COPY_DRAIN_EXPR, "returnByValue": true, "silent": true}),
+                Some(tab_sid),
+                None,
+                true,
+                Duration::from_millis(800),
+            )
+            .await
+            .ok()
+            .and_then(|v| v["result"]["value"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        if copied.is_empty() {
+            if let Ok(main_frame) = self.main_frame(tab_sid) {
+                if let Ok(v) = self
+                    .eval_in_frame_opts(
+                        tab_sid,
+                        tab_sid,
+                        &main_frame,
+                        &format!("__novaBrowser.drainCopiedText?.({}) ?? null", copy_ts - 50),
+                        None,
+                        Duration::from_millis(800),
+                    )
+                    .await
+                {
+                    if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                        copied = s.to_string();
+                    }
+                }
+            }
+        }
+        if copied.is_empty() {
+            let child_frames: Vec<FrameRoute> = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap()
+                .get(tab_sid)
+                .map(|m| m.all_frames.values().cloned().collect())
+                .unwrap_or_default();
+            for child in child_frames {
+                let csid = child.session_id.as_deref().unwrap_or(tab_sid);
+                if let Ok(v) = self
+                    .eval_in_frame_opts(
+                        tab_sid,
+                        csid,
+                        &child.frame_id,
+                        &format!("__novaBrowser.drainCopiedText?.({}) ?? null", copy_ts - 50),
+                        None,
+                        Duration::from_millis(600),
+                    )
+                    .await
+                {
+                    if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                        copied = s.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((!copied.is_empty()).then_some(copied))
+    }
+
+    async fn transform_overlay_points(&self, sid: &str, mut state: Value, ov_route: Option<&FrameRoute>) -> Value {
+        let has_out = state["outsidePoint"].as_array().is_some_and(|a| a.len() == 2);
+        let has_close = state["closePoint"].as_array().is_some_and(|a| a.len() == 2);
+        if let Some(r) = ov_route {
+            if has_out || has_close {
+                if let Ok((ox, oy, sx, sy, _)) = self.iframe_transform(sid, &r.parent_chain).await {
+                    if let Some(pt) = state["outsidePoint"].as_array().filter(|a| a.len() == 2) {
+                        state["outsidePoint"] = json!([
+                            ox + pt[0].as_f64().unwrap_or(0.0) * sx,
+                            oy + pt[1].as_f64().unwrap_or(0.0) * sy,
+                        ]);
+                    }
+                    if let Some(pt) = state["closePoint"].as_array().filter(|a| a.len() == 2) {
+                        state["closePoint"] = json!([
+                            ox + pt[0].as_f64().unwrap_or(0.0) * sx,
+                            oy + pt[1].as_f64().unwrap_or(0.0) * sy,
+                        ]);
+                    }
+                }
+            }
+        }
+        if let Some(obj) = state.as_object_mut() {
+            if !has_out {
+                obj.insert("outsidePoint".into(), Value::Null);
+            }
+            if !has_close {
+                obj.insert("closePoint".into(), Value::Null);
+            }
+        }
+        state
+    }
+
+    async fn overlay_for_view(&self, sid: &str, initial_ov: &Value, ov_route: Option<&FrameRoute>) -> Value {
+        let mut rect = initial_ov.get("rect").cloned().unwrap_or(Value::Null);
+        if let Some(r) = ov_route {
+            if let Some(arr) = rect.as_array().filter(|a| a.len() == 4) {
+                if let Ok((ox, oy, sx, sy, _)) = self.iframe_transform(sid, &r.parent_chain).await {
+                    rect = json!([
+                        (ox + arr[0].as_f64().unwrap_or(0.0) * sx).round(),
+                        (oy + arr[1].as_f64().unwrap_or(0.0) * sy).round(),
+                        (arr[2].as_f64().unwrap_or(0.0) * sx).round(),
+                        (arr[3].as_f64().unwrap_or(0.0) * sy).round(),
+                    ]);
+                }
+            }
+        }
+        json!({
+            "open": true,
+            "kind": initial_ov.get("kind").cloned().unwrap_or(Value::Null),
+            "rect": rect,
+        })
+    }
+
+    async fn poll_overlay_closed(
+        &self,
+        sid: &str,
+        chk_sid: &str,
+        chk_fid: &str,
+        initial_ov: &Value,
+        max_wait: Duration,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(bool, Value), String> {
+        let poll_deadline = Instant::now() + max_wait;
+        let mut first = true;
+        loop {
+            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("操作已取消".into());
+            }
+            let left = poll_deadline.saturating_duration_since(Instant::now());
+            let interval = if first { first = false; DISMISS_POLL_INITIAL_MS } else { 45 };
+            let step_wait = left.min(Duration::from_millis(interval));
+            if !step_wait.is_zero() {
+                tokio::time::sleep(step_wait).await;
+            }
+            let latest = self
+                .eval_in_frame(sid, chk_sid, chk_fid, "__novaBrowser.overlayState()")
+                .await
+                .unwrap_or_else(|_| json!({"open": false}));
+            if is_target_overlay_closed(initial_ov, &latest) {
+                return Ok((true, latest));
+            }
+            if Instant::now() >= poll_deadline {
+                return Ok((false, latest));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_wait_until_phase(
+        &self,
+        sid: &str,
+        main_frame: &str,
+        spec_val: &Value,
+        has_gone_text: bool,
+        check_net_idle: bool,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Result<(), String>, String> {
+        let need_dom = spec_val.as_object().is_some_and(|m| !m.is_empty());
+        let mut idle_since: Option<Instant> = None;
+        let mut last_detail = "超时未满足条件".to_string();
+        while Instant::now() <= deadline {
+            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("操作已取消".into());
+            }
+            let (dlg_kind, in_flight) = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap()
+                .get(sid)
+                .map(|m| (
+                    m.dialog.as_ref().and_then(|d| d["type"].as_str()).map(str::to_string),
+                    m.in_flight_xhr.len(),
+                ))
+                .unwrap_or((None, 0));
+            if let Some(kind) = dlg_kind {
+                return Err(format!("等待期间弹出原生弹窗（{kind}），请先处理"));
+            }
+            let mut ok_now = true;
+            if check_net_idle {
+                if in_flight == 0 {
+                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < Duration::from_millis(300) {
+                        ok_now = false;
+                    }
+                } else {
+                    idle_since = None;
+                    ok_now = false;
+                    last_detail = format!("仍有 {in_flight} 个网络请求进行中");
+                }
+            }
+            if ok_now && need_dom {
+                let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+                let child_frames: Vec<FrameRoute> = self
+                    .inner
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(sid)
+                    .map(|m| m.all_frames.values().cloned().collect())
+                    .unwrap_or_default();
+                let in_page_ms = if check_net_idle || !child_frames.is_empty() {
+                    0
+                } else {
+                    rem_ms.clamp(40, 2500)
+                };
+                let wait_expr = if in_page_ms > 0 {
+                    format!("(__novaBrowser.waitUntilInPage ? __novaBrowser.waitUntilInPage({spec_val},{in_page_ms}) : __novaBrowser.checkExpect({spec_val}))")
+                } else {
+                    format!("__novaBrowser.checkExpect({spec_val})")
+                };
+                let chk = self
+                    .eval_in_frame_opts(
+                        sid,
+                        sid,
+                        main_frame,
+                        &wait_expr,
+                        cancelled,
+                        Duration::from_millis((in_page_ms + 1500).max(3000)),
+                    )
+                    .await
+                    .ok();
+                let mut dom_ok = chk.as_ref().is_some_and(|c| c["ok"] == true);
+                if !dom_ok && !child_frames.is_empty() && !has_gone_text {
+                    for child in child_frames {
+                        let csid = child.session_id.as_deref().unwrap_or(sid);
+                        if self
+                            .eval_in_frame_opts(sid, csid, &child.frame_id, &format!("__novaBrowser.checkExpect({spec_val})"), cancelled, Duration::from_millis(1500))
+                            .await
+                            .ok()
+                            .is_some_and(|fc| fc["ok"] == true)
+                        {
+                            dom_ok = true;
+                            break;
+                        }
+                    }
+                }
+                if !dom_ok {
+                    ok_now = false;
+                    if let Some(d) = chk.as_ref().and_then(|c| c["detail"].as_str()) {
+                        last_detail = d.to_string();
+                    }
+                }
+            }
+            if ok_now {
+                return Ok(Ok(()));
+            }
+            let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(140));
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(left).await;
+        }
+        Ok(Err(last_detail))
     }
 
     pub(crate) async fn dismiss_cursor(&self, tag: Option<&str>) {
@@ -1853,10 +3138,14 @@ impl CdpClient {
 
         // Stale-snapshot coordinate guard when any step uses raw x/y pixels
         let uses_raw_coords = steps.iter().any(|s| match s {
-            Step::Click { id: None, x: Some(_), y: Some(_), .. }
-            | Step::Hover { id: None, x: Some(_), y: Some(_) }
-            | Step::Type { id: None, x: Some(_), y: Some(_), .. }
-            | Step::Drag { from_id: None, to_id: None, x1: Some(_), y1: Some(_), .. } => true,
+            Step::Click { id: None, target: None, x: Some(_), y: Some(_), .. }
+            | Step::Hover { id: None, target: None, x: Some(_), y: Some(_) }
+            | Step::Type { id: None, target: None, x: Some(_), y: Some(_), .. } => true,
+            Step::Drag { id: None, from_id: None, to_id: None, target: None, x, y, x1, y1, .. }
+                if (x1.is_some() && y1.is_some()) || (x.is_some() && y.is_some()) =>
+            {
+                true
+            }
             _ => false,
         });
         let has_dialog_now = self.inner.sessions.lock().unwrap().get(&sid).is_some_and(|m| m.dialog.is_some());
@@ -1865,14 +3154,30 @@ impl CdpClient {
                 if let Ok(qs) = self.eval_in_frame(&sid, &sid, &main_frame, "__novaBrowser.quickState()").await {
                     let exp_url = exp["url"].as_str().unwrap_or_default();
                     let cur_url = qs["url"].as_str().unwrap_or_default();
-                    let stale_err = if !exp_url.is_empty() && !cur_url.is_empty() && exp_url != cur_url {
+                    let stale_err = if !exp_url.is_empty() && !cur_url.is_empty() && strip_url_hash(exp_url) != strip_url_hash(cur_url) {
                         Some("页面已跳转，旧截图坐标已失效，请按最新视图重新操作".to_string())
-                    } else if let (Some(ey), Some(cy)) = (exp["scrollY"].as_f64(), qs["scrollY"].as_f64()) {
-                        if (cy - ey).abs() > 24.0 {
-                            Some(format!("页面已滚动（原 y={:.0} -> 现 y={:.0}），旧截图坐标已失效，请按最新视图重新操作", ey, cy))
-                        } else {
-                            None
-                        }
+                    } else if exp["scrollY"].as_f64().zip(qs["scrollY"].as_f64()).is_some_and(|(ey, cy)| (cy - ey).abs() > 32.0) {
+                        Some(format!(
+                            "页面已滚动（原 y={:.0} -> 现 y={:.0}），旧截图坐标已失效，请按最新视图重新操作",
+                            exp["scrollY"].as_f64().unwrap_or(0.0),
+                            qs["scrollY"].as_f64().unwrap_or(0.0)
+                        ))
+                    } else if exp["scrollX"].as_f64().zip(qs["scrollX"].as_f64()).is_some_and(|(ex, cx)| (cx - ex).abs() > 32.0) {
+                        Some(format!(
+                            "页面已横向滚动（原 x={:.0} -> 现 x={:.0}），旧截图坐标已失效，请按最新视图重新操作",
+                            exp["scrollX"].as_f64().unwrap_or(0.0),
+                            qs["scrollX"].as_f64().unwrap_or(0.0)
+                        ))
+                    } else if exp["vw"].as_f64().zip(qs["vw"].as_f64()).is_some_and(|(ew, cw)| cw > 0.0 && (cw - ew).abs() > 32.0)
+                        || exp["vh"].as_f64().zip(qs["vh"].as_f64()).is_some_and(|(eh, ch)| ch > 0.0 && (ch - eh).abs() > 32.0)
+                    {
+                        Some(format!(
+                            "视口尺寸已变化（原 {:.0}x{:.0} -> 现 {:.0}x{:.0}），旧截图坐标已失效，请按最新视图重新操作",
+                            exp["vw"].as_f64().unwrap_or(0.0),
+                            exp["vh"].as_f64().unwrap_or(0.0),
+                            qs["vw"].as_f64().unwrap_or(0.0),
+                            qs["vh"].as_f64().unwrap_or(0.0)
+                        ))
                     } else {
                         None
                     };
@@ -1897,25 +3202,57 @@ impl CdpClient {
                             verified: None,
                             expect_results: Vec::new(),
                             collected: None,
+                            clipboard: None,
+                            renderer_frozen: false,
+                            dismissed: None,
+                            action_receipts: Vec::new(),
                         });
                     }
                 }
             }
         }
 
+        // Pre-arm DOM MutationObserver epoch & snapshot pre-existing background XHRs (C-04).
+        let pre_act_xhr: HashSet<String> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&sid)
+            .map(|m| m.in_flight_xhr.clone())
+            .unwrap_or_default();
+        let need_action_epoch = view_opts.is_some()
+            && !has_dialog_now
+            && steps
+                .iter()
+                .any(|s| !matches!(s, Step::Wait { .. } | Step::Press { .. } | Step::Scroll { .. }));
+        if need_action_epoch {
+            let _ = self
+                .eval_in_frame_opts(&sid, &sid, &main_frame, "__novaBrowser.beginActionEpoch?.()", cancelled, Duration::from_millis(600))
+                .await;
+        }
+
         let mut actions_log = Vec::with_capacity(steps.len());
         let mut expect_results: Vec<Value> = Vec::new();
         let mut collected: Option<Value> = None;
+        let mut captured_clipboard: Option<Value> = None;
         let mut completed = 0usize;
         let mut failure = None;
         let mut may_navigate = false;
         let mut did_hover = false;
+        let mut dismissed_outcome: Option<bool> = None;
+        let mut pending_dismiss: Option<PendingDismiss> = None;
+
+        let trailing_wait_start = trailing_wait_start_index(steps, view_opts.is_some());
+        let mut absorbed_wait_ms = 0u64;
+        let mut last_interactive_at: Option<Instant> = None;
+        let mut last_pointer_target: Option<LastPointerTarget> = None;
 
         let active_cast = self.has_active_screencast();
-        let glide_ms = if !active_cast { 0 } else if steps.len() > 2 { 50 } else { 110 };
-        let scroll_glide_ms = if active_cast { 50 } else { 0 };
+        let glide_ms = if !active_cast { 0 } else if steps.len() > 2 { 35 } else { 100 };
+        let scroll_glide_ms = if active_cast { 45 } else { 0 };
 
-        for step in steps {
+        for (step_idx, step) in steps.iter().enumerate() {
             if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 failure = Some("操作已取消".into());
                 break;
@@ -1927,9 +3264,17 @@ impl CdpClient {
                 failure = Some(format!("当前页面存在未处理的原生弹窗（{kind}: \"{msg}\"），请先使用 op=\"dialog\"（accept=true/false）处理"));
                 break;
             }
+            if !matches!(step, Step::Click { .. } | Step::Type { .. } | Step::Hover { .. } | Step::Expect { .. }) {
+                last_pointer_target = None;
+            }
+            if !matches!(step, Step::Wait { .. } | Step::WaitUntil { .. }) {
+                pending_dismiss = None;
+            }
+            let mut step_pending_dismiss: Option<Value> = None;
             let outcome: Result<String, String> = async {
                 match step {
                 Step::Dialog { accept, prompt_text } => {
+                    last_pointer_target = None;
                     let ok_accept = accept.unwrap_or(true);
                     let mut params = json!({"accept": ok_accept});
                     if let Some(pt) = prompt_text {
@@ -1958,29 +3303,57 @@ impl CdpClient {
                         }
                     }
                     may_navigate = true;
+                    last_interactive_at = Some(Instant::now());
                     Ok(format!("{} {kind} dialog", if ok_accept { "accepted" } else { "dismissed" }))
                 }
-                Step::Click { id, x, y, button, clicks } => {
+                Step::Click { id, target, x, y, button, clicks } => {
                     may_navigate = true;
                     let btn = button.as_deref().unwrap_or("left");
                     let cnt = clicks.unwrap_or(1);
-                    let (tx, ty, desc) = if let Some(eid) = id {
-                        let r = self.resolve_element(&sid, *eid, "click").await?;
+                    let resolved = self.resolve_step_target(&sid, *id, target.as_ref(), "click").await?;
+                    let (tx, ty, clicked_id, desc) = if let Some((eid, r)) = resolved {
                         let nm = r["name"].as_str().unwrap_or_default();
-                        (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0), format!("[{eid}] \"{nm}\""))
+                        let note = r["note"].as_str().filter(|s| !s.is_empty());
+                        let label = match note {
+                            Some(n) => format!("[{eid}] \"{nm}\" ({n})"),
+                            None => format!("[{eid}] \"{nm}\""),
+                        };
+                        (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0), (eid > 0).then_some(eid), label)
                     } else if let (Some(px), Some(py)) = (x, y) {
-                        (*px, *py, "target".to_string())
+                        (*px, *py, None, "target".to_string())
                     } else {
-                        return Err("click 需提供 id 或 x/y 坐标".into());
+                        return Err("click 需提供 id、target 或 x/y 坐标".into());
                     };
-                    self.move_cursor(&sid, tx, ty, glide_ms, active_cast).await?;
+                    let (cur_loading, cur_nav_seq) = self
+                        .inner
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .get(&sid)
+                        .map(|m| (m.loading, m.nav_seq))
+                        .unwrap_or((false, 0));
+                    let already_at_pt = last_pointer_target.is_some_and(|l| {
+                        !cur_loading && l.nav_seq == cur_nav_seq && (tx - l.x).hypot(ty - l.y) <= 4.0
+                    });
+                    if !already_at_pt {
+                        self.move_cursor(&sid, tx, ty, glide_ms, active_cast).await?;
+                    }
                     self.click_point(&sid, tx, ty, btn, cnt, active_cast).await?;
+                    last_pointer_target = if btn == "left" && cnt == 1 {
+                        Some(LastPointerTarget { is_click: true, id: clicked_id, x: tx, y: ty, nav_seq: cur_nav_seq })
+                    } else {
+                        None
+                    };
+                    last_interactive_at = Some(Instant::now());
                     Ok(format!("clicked {desc}"))
                 }
-                Step::Type { text, id, x, y, clear, submit } => {
+                Step::Type { text, id, target, x, y, clear, submit } => {
                     let mut is_select = false;
                     let mut is_date_like = false;
-                    let (target_sid, target_fid, is_ax) = if let Some(eid) = id {
+                    let mut is_rich = false;
+                    let resolved = self.resolve_step_target(&sid, *id, target.as_ref(), "type").await?;
+                    let eff_id = resolved.as_ref().map(|(eid, _)| *eid);
+                    let (target_sid, target_fid, is_ax) = if let Some(ref eid) = eff_id {
                         let (route, ax) = {
                             let sessions = self.inner.sessions.lock().unwrap();
                             let meta = sessions.get(&sid);
@@ -1996,35 +3369,102 @@ impl CdpClient {
                     } else {
                         (sid.clone(), main_frame.clone(), false)
                     };
+                    let cand_pt = resolved
+                        .as_ref()
+                        .map(|(_, r)| (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0)))
+                        .or_else(|| x.zip(*y));
+                    let (cur_loading, cur_nav_seq) = self
+                        .inner
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .get(&sid)
+                        .map(|m| (m.loading, m.nav_seq))
+                        .unwrap_or((false, 0));
+                    let coalesced_click = same_pointer_target(
+                        last_pointer_target.filter(|l| l.is_click),
+                        cur_loading,
+                        cur_nav_seq,
+                        eff_id.filter(|&e| e > 0),
+                        cand_pt,
+                    );
                     let mut before_val: Option<String> = None;
-                    let target_desc = if let Some(eid) = id {
-                        let r = self.resolve_element(&sid, *eid, "type").await?;
+                    let target_desc = if let Some((eid, r)) = resolved {
                         let (tx, ty) = (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0));
                         is_select = r["tag"].as_str() == Some("select");
                         is_date_like = r["tag"].as_str() == Some("input")
                             && matches!(r["inputType"].as_str(), Some("date" | "time" | "datetime-local" | "month" | "week"));
+                        is_rich = r["isRichEditor"] == true;
+                        let already_focused = r["alreadyFocused"] == true;
                         before_val = r["currentValue"].as_str().map(str::to_string);
-                        self.move_cursor(&sid, tx, ty, glide_ms, active_cast).await?;
+                        if !coalesced_click && !already_focused {
+                            self.move_cursor(&sid, tx, ty, glide_ms, active_cast).await?;
+                        }
                         if !is_select && !is_date_like {
-                            self.click_point(&sid, tx, ty, "left", 1, active_cast).await?;
-                            tokio::time::sleep(Duration::from_millis(15)).await;
-                            if !is_ax {
-                                let _ = self
-                                    .eval_in_frame(&sid, &target_sid, &target_fid, &format!("__novaBrowser.focusEditableTarget({eid})"))
-                                    .await;
+                            if !coalesced_click && !already_focused {
+                                self.click_point(&sid, tx, ty, "left", 1, active_cast).await?;
+                            }
+                            if !is_ax && !already_focused {
+                                if let Ok(fi) = self
+                                    .eval_in_frame(
+                                        &sid,
+                                        &target_sid,
+                                        &target_fid,
+                                        &format!("__novaBrowser.waitEditableFocus ? __novaBrowser.waitEditableFocus({eid}, 90) : __novaBrowser.focusEditableTarget({eid})"),
+                                    )
+                                    .await
+                                {
+                                    if let Some(cv) = fi["currentValue"].as_str() {
+                                        before_val = Some(cv.to_string());
+                                    }
+                                    if fi["isRichEditor"] == true {
+                                        is_rich = true;
+                                    }
+                                }
+                            } else if is_ax && !coalesced_click {
+                                tokio::time::sleep(Duration::from_millis(15)).await;
                             }
                         }
                         format!("[{eid}]")
                     } else if let (Some(px), Some(py)) = (x, y) {
-                        self.move_cursor(&sid, *px, *py, glide_ms, active_cast).await?;
-                        self.click_point(&sid, *px, *py, "left", 1, active_cast).await?;
-                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        if !coalesced_click {
+                            self.move_cursor(&sid, *px, *py, glide_ms, active_cast).await?;
+                            self.click_point(&sid, *px, *py, "left", 1, active_cast).await?;
+                        }
+                        if let Ok(fi) = self
+                            .eval_in_frame(&sid, &target_sid, &target_fid, "__novaBrowser.waitEditableFocus ? __novaBrowser.waitEditableFocus(null, 90) : null")
+                            .await
+                        {
+                            if let Some(cv) = fi["currentValue"].as_str() {
+                                before_val = Some(cv.to_string());
+                            }
+                            if fi["isRichEditor"] == true {
+                                is_rich = true;
+                            }
+                        } else if !coalesced_click {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
                         "target".to_string()
                     } else {
+                        // Mid-batch [click, type(no-id)] 90ms async editable focus wait!
+                        if !is_ax {
+                            if let Ok(fi) = self
+                                .eval_in_frame(&sid, &target_sid, &target_fid, "__novaBrowser.waitEditableFocus ? __novaBrowser.waitEditableFocus(null, 90) : null")
+                                .await
+                            {
+                                if let Some(cv) = fi["currentValue"].as_str() {
+                                    before_val = Some(cv.to_string());
+                                }
+                                if fi["isRichEditor"] == true {
+                                    is_rich = true;
+                                }
+                            }
+                        }
                         "focused".to_string()
                     };
                     if is_select {
-                        let eid = id.unwrap();
+                        last_pointer_target = None;
+                        let eid = eff_id.unwrap();
                         let sel = self
                             .eval_in_frame(
                                 &sid,
@@ -2036,7 +3476,8 @@ impl CdpClient {
                         let chosen = sel["selected"].as_str().unwrap_or(text.as_str());
                         Ok(format!("selected \"{chosen}\" in {target_desc}"))
                     } else if is_date_like {
-                        let eid = id.unwrap();
+                        last_pointer_target = None;
+                        let eid = eff_id.unwrap();
                         let dl = self
                             .eval_in_frame(
                                 &sid,
@@ -2048,19 +3489,19 @@ impl CdpClient {
                         let val = dl["value"].as_str().unwrap_or(text.as_str());
                         Ok(format!("set date/time \"{val}\" in {target_desc}"))
                     } else {
-                        if before_val.is_none() && !is_ax && submit != &Some(true) && !text.is_empty() {
+                        let id_js = eff_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+                        if before_val.is_none() && !is_ax && (!text.is_empty() || clear == &Some(true)) {
                             before_val = self
                                 .eval_in_frame(
                                     &sid,
                                     &target_sid,
                                     &target_fid,
-                                    "__novaBrowser.readEditableValue?.(null) ?? null",
+                                    &format!("__novaBrowser.readEditableValue?.({id_js}, true) ?? null"),
                                 )
                                 .await
                                 .ok()
                                 .and_then(|v| v.as_str().map(str::to_string));
                         }
-                        // Skip redundant 5-RTT clear sequence when input is already known empty!
                         let already_empty = before_val.as_deref() == Some("");
                         if clear.unwrap_or(true) && !already_empty {
                             #[cfg(target_os = "macos")]
@@ -2074,77 +3515,172 @@ impl CdpClient {
                                 .await;
                         }
                         if !text.is_empty() {
-                            self.call("Input.insertText", json!({"text": text}), Some(&sid)).await?;
+                            if is_rich && text.contains('\n') {
+                                let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+                                for (li, line_txt) in lines.iter().enumerate() {
+                                    if !line_txt.is_empty() {
+                                        self.call("Input.insertText", json!({"text": line_txt}), Some(&sid)).await?;
+                                    }
+                                    if li + 1 < lines.len() {
+                                        let _ = self.press_key(&sid, "Shift+Enter", false, active_cast).await;
+                                    }
+                                }
+                            } else {
+                                self.call("Input.insertText", json!({"text": text}), Some(&sid)).await?;
+                            }
                         }
-                        if !is_ax && submit != &Some(true) && !text.is_empty() {
-                            let id_js = id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
-                            let ver = self
-                                .eval_in_frame(
-                                    &sid,
-                                    &target_sid,
-                                    &target_fid,
-                                    &format!(
-                                        "__novaBrowser.verifyTyped({id_js},{},{},{})",
-                                        json!(text),
-                                        clear.unwrap_or(true),
-                                        json!(before_val),
-                                    ),
-                                )
+                        // Verify typed/cleared state BEFORE pressing Enter on submit=true!
+                        let mut type_soft_warn = false;
+                        if !is_ax && (!text.is_empty() || clear == &Some(true)) {
+                            let verify_expr = format!(
+                                "__novaBrowser.verifyTyped({id_js},{},{},{},{})",
+                                json!(text),
+                                clear.unwrap_or(true),
+                                json!(before_val),
+                                submit == &Some(true),
+                            );
+                            let mut ver = self
+                                .eval_in_frame(&sid, &target_sid, &target_fid, &verify_expr)
                                 .await
                                 .ok();
-                            if let Some(v) = ver.filter(|v| v["ok"] == false) {
+                            if ver.as_ref().is_some_and(|v| v["ok"] == false) && !text.is_empty() && !is_rich {
+                                let fb_expr = format!(
+                                    "__novaBrowser.fallbackSetInputValue?.({id_js},{},{})",
+                                    json!(text),
+                                    clear == &Some(false),
+                                );
+                                if self
+                                    .eval_in_frame(&sid, &target_sid, &target_fid, &fb_expr)
+                                    .await
+                                    .ok()
+                                    .is_some_and(|fb| fb["ok"] == true)
+                                {
+                                    ver = self.eval_in_frame(&sid, &target_sid, &target_fid, &verify_expr).await.ok();
+                                }
+                            }
+                            if ver.as_ref().is_some_and(|v| v["softWarn"] == true) {
+                                type_soft_warn = true;
+                            } else if let Some(v) = ver.filter(|v| v["ok"] == false) {
                                 let reason = v["reason"].as_str().unwrap_or("值未写入或焦点丢失");
                                 return Err(format!("向 {target_desc} 输入失败：{reason}"));
                             }
                         }
                         if submit == &Some(true) {
                             may_navigate = true;
-                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            last_pointer_target = None;
+                            tokio::time::sleep(Duration::from_millis(12)).await;
                             self.press_key(&sid, "Enter", true, active_cast).await?;
+                        } else if let Some((cx, cy)) = cand_pt {
+                            last_pointer_target = Some(LastPointerTarget {
+                                is_click: true,
+                                id: eff_id.filter(|&e| e > 0),
+                                x: cx,
+                                y: cy,
+                                nav_seq: cur_nav_seq,
+                            });
                         }
                         let preview: String = text.chars().take(40).collect();
-                        Ok(format!("typed \"{preview}\" into {target_desc}{}", if submit == &Some(true) { " + Enter" } else { "" }))
+                        Ok(format!(
+                            "typed \"{preview}\" into {target_desc}{}{}",
+                            if submit == &Some(true) { " + Enter" } else { "" },
+                            if type_soft_warn { " (unverified)" } else { "" },
+                        ))
                     }
                 }
-                Step::Hover { id, x, y } => {
+                Step::Hover { id, target, x, y } => {
                     did_hover = true;
-                    let (tx, ty, desc) = if let Some(eid) = id {
-                        let r = self.resolve_element(&sid, *eid, "hover").await?;
-                        (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0), format!("[{eid}]"))
+                    let (tx, ty, hover_id, desc) = if let Some((eid, r)) = self.resolve_step_target(&sid, *id, target.as_ref(), "hover").await? {
+                        (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0), (eid > 0).then_some(eid), format!("[{eid}]"))
                     } else if let (Some(px), Some(py)) = (x, y) {
-                        (*px, *py, "target".to_string())
+                        (*px, *py, None, "target".to_string())
                     } else {
-                        return Err("hover 需提供 id 或 x/y 坐标".into());
+                        return Err("hover 需提供 id、target 或 x/y 坐标".into());
                     };
+                    let cur_nav_seq = self.inner.sessions.lock().unwrap().get(&sid).map(|m| m.nav_seq).unwrap_or(0);
                     self.move_cursor(&sid, tx, ty, glide_ms, active_cast).await?;
+                    last_pointer_target = Some(LastPointerTarget { is_click: false, id: hover_id, x: tx, y: ty, nav_seq: cur_nav_seq });
                     Ok(format!("hovered {desc}"))
                 }
-                Step::Drag { x1, y1, x2, y2, from_id, to_id, mode, duration_ms } => {
-                    let (mut sx1, mut sy1, mut sx2, mut sy2) = (*x1, *y1, *x2, *y2);
-                    if let Some(fid) = from_id {
-                        let r1 = self.resolve_element(&sid, *fid, "click").await?;
+                Step::Drag {
+                    id,
+                    from_id,
+                    to_id,
+                    target,
+                    x,
+                    y,
+                    x1,
+                    y1,
+                    to_x,
+                    to_y,
+                    x2,
+                    y2,
+                    mode,
+                    duration_ms,
+                } => {
+                    let mut src_id = from_id.or(*id);
+                    let dst_id = *to_id;
+                    let mut sx1 = x1.or(*x);
+                    let mut sy1 = y1.or(*y);
+                    let mut sx2 = x2.or(*to_x);
+                    let mut sy2 = y2.or(*to_y);
+                    if let Some(fid) = src_id {
+                        let r1 = self.resolve_element(&sid, fid, "click").await?;
                         sx1 = r1["x"].as_f64();
                         sy1 = r1["y"].as_f64();
+                    } else if target.is_some() {
+                        if let Some((eid, r1)) = self.resolve_step_target(&sid, None, target.as_ref(), "click").await? {
+                            src_id = Some(eid);
+                            sx1 = r1["x"].as_f64();
+                            sy1 = r1["y"].as_f64();
+                        }
                     }
-                    if let Some(tid) = to_id {
-                        let r2 = self.resolve_element(&sid, *tid, "hover").await?;
+                    if let Some(tid) = dst_id {
+                        let r2 = self.resolve_element(&sid, tid, "hover").await?;
                         sx2 = r2["x"].as_f64();
                         sy2 = r2["y"].as_f64();
                     }
                     let (Some(x1v), Some(y1v), Some(x2v), Some(y2v)) = (sx1, sy1, sx2, sy2) else {
-                        return Err("drag 需提供 x1/y1/x2/y2 或 fromId/toId".into());
+                        return Err("drag 需提供起点(id/fromId 或 x/y/x1/y1)与终点(toId 或 toX/toY/x2/y2)".into());
                     };
+                    let dur = duration_ms.unwrap_or(240).clamp(80, 1500);
                     let drag_mode = mode.as_deref().unwrap_or("auto");
-                    let from_js = from_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
-                    let to_js = to_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
-                    let mut use_html5 = drag_mode == "html5";
-                    if drag_mode == "auto" {
+                    let (src_route, dst_route) = {
+                        let sessions = self.inner.sessions.lock().unwrap();
+                        let meta = sessions.get(&sid);
+                        (
+                            src_id.and_then(|i| meta.and_then(|m| m.frame_routes.get(&i).cloned())),
+                            dst_id.and_then(|i| meta.and_then(|m| m.frame_routes.get(&i).cloned())),
+                        )
+                    };
+                    let cross_diff_frames = match (&src_route, &dst_route) {
+                        (Some(sr), Some(dr)) => sr.frame_id != dr.frame_id || sr.session_id != dr.session_id,
+                        _ => false,
+                    };
+                    let same_route = if cross_diff_frames { None } else { src_route.or(dst_route) };
+                    let (html5_sid, html5_fid, fx1, fy1, fx2, fy2) = if let Some(ref r) = same_route {
+                        let (ox, oy, sx, sy, _) = self.iframe_transform(&sid, &r.parent_chain).await.unwrap_or((0.0, 0.0, 1.0, 1.0, [0.0; 4]));
+                        (
+                            r.session_id.clone().unwrap_or_else(|| sid.clone()),
+                            r.frame_id.clone(),
+                            if sx != 0.0 { (x1v - ox) / sx } else { x1v },
+                            if sy != 0.0 { (y1v - oy) / sy } else { y1v },
+                            if sx != 0.0 { (x2v - ox) / sx } else { x2v },
+                            if sy != 0.0 { (y2v - oy) / sy } else { y2v },
+                        )
+                    } else {
+                        (sid.clone(), main_frame.clone(), x1v, y1v, x2v, y2v)
+                    };
+
+                    let from_js = src_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+                    let to_js = dst_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+                    let mut use_html5 = drag_mode == "html5" && !cross_diff_frames;
+                    if drag_mode == "auto" && !cross_diff_frames {
                         use_html5 = self
                             .eval_in_frame(
                                 &sid,
-                                &sid,
-                                &main_frame,
-                                &format!("__novaBrowser.isHtml5Draggable({from_js},{x1v:.1},{y1v:.1})"),
+                                &html5_sid,
+                                &html5_fid,
+                                &format!("__novaBrowser.isHtml5Draggable({from_js},{fx1:.1},{fy1:.1})"),
                             )
                             .await
                             .ok()
@@ -2152,45 +3688,86 @@ impl CdpClient {
                     }
                     self.move_cursor(&sid, x1v, y1v, glide_ms, active_cast).await?;
                     if use_html5 {
+                        if active_cast && html5_fid != main_frame {
+                            let _ = self
+                                .eval_in_frame(&sid, &sid, &main_frame, &format!("__novaBrowser.cursor.glideDrag({x1v:.1},{y1v:.1},{x2v:.1},{y2v:.1},{dur})"))
+                                .await;
+                        }
                         let hres = self
                             .eval_in_frame(
                                 &sid,
-                                &sid,
-                                &main_frame,
+                                &html5_sid,
+                                &html5_fid,
                                 &format!(
-                                    "__novaBrowser.html5DragDrop({from_js},{x1v:.1},{y1v:.1},{to_js},{x2v:.1},{y2v:.1})"
+                                    "__novaBrowser.html5DragDrop({from_js},{fx1:.1},{fy1:.1},{to_js},{fx2:.1},{fy2:.1},{dur})"
                                 ),
                             )
                             .await
                             .ok();
-                        self.move_cursor(&sid, x2v, y2v, 80, active_cast).await?;
                         if hres.as_ref().is_some_and(|v| v["ok"] == true) {
+                            let _ = self.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x2v, "y": y2v}), Some(&sid)).await;
                             if let Some(m) = self.inner.sessions.lock().unwrap().get_mut(&sid) {
                                 m.cursor = Some((x2v, y2v));
                             }
                             return Ok("dragged (html5 DataTransfer)".into());
                         }
+                        // Reset cursor cleanly to drag origin so pointer fallback never sweeps backwards (x2,y2)->(x1,y1)->(x2,y2).
+                        if let Some(m) = self.inner.sessions.lock().unwrap().get_mut(&sid) {
+                            m.cursor = Some((x1v, y1v));
+                        }
+                        if active_cast {
+                            let _ = self
+                                .eval_in_frame(&sid, &sid, &main_frame, &format!("__novaBrowser.cursor.drag('start',{x1v:.1},{y1v:.1})"))
+                                .await;
+                        }
+                        let _ = self.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x1v, "y": y1v}), Some(&sid)).await;
                     }
-                    let dur = duration_ms.unwrap_or(240).clamp(80, 1500);
-                    let segs = (dur / 24).clamp(6, 14);
+                    // Anthropomorphic Fitts pointer trajectory: press -> 6px drag-threshold nudge + 1 frame -> eased arc -> 45ms target dwell -> release!
+                    let segs = (dur / 22).clamp(8, 14);
+                    let dx = x2v - x1v;
+                    let dy = y2v - y1v;
+                    let dist = dx.hypot(dy);
                     if active_cast {
                         let _ = self
                             .eval_in_frame(&sid, &sid, &main_frame, &format!("__novaBrowser.cursor.glideDrag({x1v:.1},{y1v:.1},{x2v:.1},{y2v:.1},{dur})"))
                             .await;
                     }
                     self.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":x1v,"y":y1v,"button":"left","buttons":1,"clickCount":1}), Some(&sid)).await?;
+                    if dist >= 6.0 {
+                        let nudge = (dist * 0.35).min(6.0);
+                        self.call(
+                            "Input.dispatchMouseEvent",
+                            json!({
+                                "type": "mouseMoved",
+                                "x": x1v + (dx / dist) * nudge,
+                                "y": y1v + (dy / dist) * nudge,
+                                "button": "left",
+                                "buttons": 1
+                            }),
+                            Some(&sid),
+                        )
+                        .await?;
+                        tokio::time::sleep(Duration::from_millis(16)).await;
+                    }
+                    let (nx, ny) = if dist > 1.0 { (-dy / dist, dx / dist) } else { (0.0, 0.0) };
+                    let arc_amp = (dist * 0.025).min(8.0);
+                    let step_sleep = (dur / segs).max(10);
                     for i in 1..=segs {
                         if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                             break;
                         }
                         let t = i as f64 / segs as f64;
                         let ease = t * t * (3.0 - 2.0 * t);
-                        let nx = x1v + (x2v - x1v) * ease;
-                        let ny = y1v + (y2v - y1v) * ease;
-                        self.call("Input.dispatchMouseEvent", json!({"type":"mouseMoved","x":nx,"y":ny,"button":"left","buttons":1}), Some(&sid)).await?;
-                        tokio::time::sleep(Duration::from_millis(dur / segs)).await;
+                        let arc = if i == segs { 0.0 } else { (std::f64::consts::PI * t).sin() * arc_amp };
+                        let px = if i == segs { x2v } else { x1v + dx * ease + nx * arc };
+                        let py = if i == segs { y2v } else { y1v + dy * ease + ny * arc };
+                        self.call("Input.dispatchMouseEvent", json!({"type":"mouseMoved","x":px,"y":py,"button":"left","buttons":1}), Some(&sid)).await?;
+                        tokio::time::sleep(Duration::from_millis(step_sleep)).await;
                     }
-                    self.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":x2v,"y":y2v,"button":"left","clickCount":1}), Some(&sid)).await?;
+                    if !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                    }
+                    self.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":x2v,"y":y2v,"button":"left","buttons":0,"clickCount":1}), Some(&sid)).await?;
                     if active_cast {
                         let _ = self.eval_in_frame(&sid, &sid, &main_frame, &format!("__novaBrowser.cursor.drag('end',{x2v:.1},{y2v:.1})")).await;
                     }
@@ -2199,14 +3776,20 @@ impl CdpClient {
                     }
                     Ok("dragged".into())
                 }
-                Step::Scroll { dy, dx, axis, id, x, y } => {
-                    let id_js = id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+                Step::Scroll { dy, dx, axis, id, target, x, y } => {
+                    let mut eff_id = *id;
+                    if eff_id.is_none() && target.is_some() {
+                        if let Some((eid, _)) = self.resolve_step_target(&sid, None, target.as_ref(), "scroll").await? {
+                            eff_id = Some(eid);
+                        }
+                    }
+                    let id_js = eff_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
                     let axis_str = if axis.as_deref() == Some("x") || (*dx != 0 && *dy == 0) { "x" } else { "y" };
                     let has_coords = x.is_some() && y.is_some();
                     let route = {
                         let sessions = self.inner.sessions.lock().unwrap();
                         let meta = sessions.get(&sid);
-                        if let Some(eid) = id {
+                        if let Some(ref eid) = eff_id {
                             meta.and_then(|m| m.frame_routes.get(eid).cloned())
                         } else if !has_coords {
                             meta.and_then(|m| m.scroll_frame.clone())
@@ -2233,28 +3816,60 @@ impl CdpClient {
                         (*px, *py)
                     } else if let Some(ref iv) = info {
                         (iv["x"].as_f64().unwrap_or(640.0), iv["y"].as_f64().unwrap_or(400.0))
-                    } else if let Some(eid) = id {
-                        let r = self.resolve_element(&sid, *eid, "").await?;
+                    } else if let Some(eid) = eff_id {
+                        let r = self.resolve_element(&sid, eid, "").await?;
                         (r["x"].as_f64().unwrap_or(640.0), r["y"].as_f64().unwrap_or(400.0))
                     } else {
                         (640.0, 400.0)
                     };
+                    let mut rect = info.as_ref().and_then(|iv| {
+                        let a = iv["rect"].as_array().filter(|a| a.len() == 4)?;
+                        let vals = [a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?];
+                        vals.iter().all(|v| v.is_finite()).then_some(vals)
+                    });
                     if let (Some(r), true, true) = (route.as_ref(), info.is_some(), !has_coords) {
                         if let Ok((ox, oy, sx, sy, _)) = self.iframe_transform(&sid, &r.parent_chain).await {
                             tx = ox + tx * sx;
                             ty = oy + ty * sy;
+                            if let Some([rl, rt, rr, rb]) = rect {
+                                rect = Some([ox + rl * sx, oy + rt * sy, ox + rr * sx, oy + rb * sy]);
+                            }
+                        }
+                    }
+                    // Keep cursor in place on bare scroll when already inside the scroll container (modest inner margin).
+                    let mut keep_cursor = false;
+                    if !has_coords {
+                        if let (Some([rl, rt, rr, rb]), Some((lx, ly))) = (
+                            rect,
+                            self.inner.sessions.lock().unwrap().get(&sid).and_then(|m| m.cursor),
+                        ) {
+                            let mx = ((rr - rl) * 0.15).max(0.0).min(24.0);
+                            let my = ((rb - rt) * 0.15).max(0.0).min(24.0);
+                            if lx.is_finite()
+                                && ly.is_finite()
+                                && lx >= rl + mx
+                                && lx <= rr - mx
+                                && ly >= rt + my
+                                && ly <= rb - my
+                            {
+                                tx = lx;
+                                ty = ly;
+                                keep_cursor = true;
+                            }
                         }
                     }
                     let before_top = info.as_ref().and_then(|v| v["top"].as_i64()).unwrap_or(0);
                     let before_left = info.as_ref().and_then(|v| v["left"].as_i64()).unwrap_or(0);
-                    self.move_cursor(&sid, tx, ty, scroll_glide_ms, active_cast).await?;
+                    if !keep_cursor {
+                        self.move_cursor(&sid, tx, ty, scroll_glide_ms, active_cast).await?;
+                    }
                     self.call(
                         "Input.dispatchMouseEvent",
                         json!({"type": "mouseWheel", "x": tx, "y": ty, "deltaX": dx, "deltaY": dy}),
                         Some(&sid),
                     )
                     .await?;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                     let use_last = has_coords || axis_str == "x";
                     let after = self
                         .eval_in_frame(
@@ -2291,7 +3906,9 @@ impl CdpClient {
                     if key.eq_ignore_ascii_case("Enter") {
                         may_navigate = true;
                     }
-                    self.press_key(&sid, key, true, active_cast).await?;
+                    if let Some(copied) = self.press_key(&sid, key, true, active_cast).await? {
+                        captured_clipboard = Some(format_clipboard_value(&copied));
+                    }
                     Ok(format!("pressed {key}"))
                 }
                 Step::Dismiss => {
@@ -2311,150 +3928,183 @@ impl CdpClient {
                             .and_then(|m| m.overlay_frame.clone());
                         if let Some(r) = candidate {
                             let r_sid = r.session_id.as_deref().unwrap_or(&sid);
-                            if let Ok(mut fov) = self.eval_in_frame(&sid, r_sid, &r.frame_id, "__novaBrowser.overlayState()").await {
+                            if let Ok(fov) = self.eval_in_frame(&sid, r_sid, &r.frame_id, "__novaBrowser.overlayState()").await {
                                 if fov["open"] == true {
-                                    if let Ok((ox, oy, sx, sy, _)) = self.iframe_transform(&sid, &r.parent_chain).await {
-                                        if let Some(pt) = fov["outsidePoint"].as_array().filter(|a| a.len() == 2) {
-                                            fov["outsidePoint"] = json!([
-                                                ox + pt[0].as_f64().unwrap_or(0.0) * sx,
-                                                oy + pt[1].as_f64().unwrap_or(0.0) * sy,
-                                            ]);
-                                        }
-                                    }
-                                    ov = fov;
+                                    ov = self.transform_overlay_points(&sid, fov, Some(&r)).await;
                                     ov_route = Some(r);
                                 }
                             }
                         }
-                    }
-                    let pt = if ov["open"] == true {
-                        ov["outsidePoint"].as_array().filter(|a| a.len() == 2)
                     } else {
-                        ov["safeBlankPoint"].as_array().filter(|a| a.len() == 2)
+                        ov = self.transform_overlay_points(&sid, ov, None).await;
+                    }
+                    let initial_ov = ov.clone();
+                    let (chk_sid, chk_fid) = match ov_route.as_ref() {
+                        Some(r) => (r.session_id.as_deref().unwrap_or(&sid), r.frame_id.as_str()),
+                        None => (sid.as_str(), main_frame.as_str()),
                     };
-                    if let Some(pt) = pt {
-                        let ox = pt[0].as_f64().unwrap_or(20.0);
-                        let oy = pt[1].as_f64().unwrap_or(20.0);
-                        self.move_cursor(&sid, ox, oy, glide_ms, active_cast).await?;
-                        self.click_point(&sid, ox, oy, "left", 1, active_cast).await?;
-                        tokio::time::sleep(Duration::from_millis(140)).await;
-                        let (chk_sid, chk_fid) = match ov_route.as_ref() {
-                            Some(r) => (r.session_id.as_deref().unwrap_or(&sid), r.frame_id.as_str()),
-                            None => (sid.as_str(), main_frame.as_str()),
-                        };
-                        let after = self
-                            .eval_in_frame(&sid, chk_sid, chk_fid, "__novaBrowser.overlayState()")
-                            .await
-                            .unwrap_or_else(|_| json!({"open": false}));
-                        if ov["open"] == true && after["open"] == true {
-                            self.press_key(&sid, "Escape", true, active_cast).await?;
-                            tokio::time::sleep(Duration::from_millis(80)).await;
-                            Ok("dismissed overlay (clicked blank space + Escape)".into())
-                        } else {
-                            Ok("dismissed overlay by clicking blank space".into())
-                        }
-                    } else {
+                    let was_open = ov["open"] == true;
+                    // No open overlay detected: send Escape only (never blind-click blank page background).
+                    if !was_open {
                         self.press_key(&sid, "Escape", true, active_cast).await?;
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        Ok("pressed Escape to dismiss overlay".into())
+                        dismissed_outcome = Some(false);
+                        return Ok("dismiss: no overlay detected; pressed Escape (dismissed: false)".into());
                     }
+                    // Unified order (matches worker.js):
+                    // - `!hasConfirm` popovers: try verified inert outside click first (preserves drafts), then Escape fallback.
+                    // - `hasConfirm` dialogs/overlays: try Escape first, then verified inert outside click fallback.
+                    // - Step 3 (both): unambiguous top-right dedicated close button (`ov["closePoint"]`).
+                    let keep_draft = initial_ov["hasConfirm"] == false;
+                    let mut clicked_outside = false;
+                    let mut pressed_escape = false;
+                    let order = if keep_draft { ["outside", "escape"] } else { ["escape", "outside"] };
+                    for method in order {
+                        if method == "outside" {
+                            if let Some(pt) = ov["outsidePoint"].as_array().filter(|a| a.len() == 2).cloned() {
+                                let ox = pt[0].as_f64().unwrap_or(0.0);
+                                let oy = pt[1].as_f64().unwrap_or(0.0);
+                                self.move_cursor(&sid, ox, oy, glide_ms, active_cast).await?;
+                                self.click_point(&sid, ox, oy, "left", 1, active_cast).await?;
+                                clicked_outside = true;
+                                let (closed, after_click) = self
+                                    .poll_overlay_closed(&sid, chk_sid, chk_fid, &initial_ov, DISMISS_POLL_TIMEOUT, cancelled)
+                                    .await?;
+                                if closed {
+                                    dismissed_outcome = Some(true);
+                                    return Ok("dismissed overlay by clicking inert whitespace".into());
+                                }
+                                ov = self.transform_overlay_points(&sid, after_click, ov_route.as_ref()).await;
+                            }
+                        } else {
+                            self.press_key(&sid, "Escape", true, active_cast).await?;
+                            pressed_escape = true;
+                            let (closed, after_esc) = self
+                                .poll_overlay_closed(&sid, chk_sid, chk_fid, &initial_ov, DISMISS_POLL_TIMEOUT, cancelled)
+                                .await?;
+                            if closed {
+                                dismissed_outcome = Some(true);
+                                return Ok("dismissed overlay via Escape".into());
+                            }
+                            ov = self.transform_overlay_points(&sid, after_esc, ov_route.as_ref()).await;
+                        }
+                    }
+                    if let Some(cpt) = ov["closePoint"].as_array().filter(|a| a.len() == 2).cloned() {
+                        let cx = cpt[0].as_f64().unwrap_or(0.0);
+                        let cy = cpt[1].as_f64().unwrap_or(0.0);
+                        self.move_cursor(&sid, cx, cy, glide_ms, active_cast).await?;
+                        self.click_point(&sid, cx, cy, "left", 1, active_cast).await?;
+                        let (closed, _) = self
+                            .poll_overlay_closed(&sid, chk_sid, chk_fid, &initial_ov, DISMISS_POLL_TIMEOUT, cancelled)
+                            .await?;
+                        dismissed_outcome = Some(closed);
+                        if !closed {
+                            step_pending_dismiss = Some(self.overlay_for_view(&sid, &initial_ov, ov_route.as_ref()).await);
+                        }
+                        return Ok(if closed {
+                            "dismissed overlay via close button".into()
+                        } else {
+                            "dismiss: overlay remained open after Escape, inert click, and close button (dismissed: false)".into()
+                        });
+                    }
+                    dismissed_outcome = Some(false);
+                    step_pending_dismiss = Some(self.overlay_for_view(&sid, &initial_ov, ov_route.as_ref()).await);
+                    Ok(if clicked_outside && pressed_escape {
+                        "dismiss: overlay remained open after Escape and inert click (dismissed: false)".into()
+                    } else if clicked_outside {
+                        "dismiss: overlay remained open after inert click (dismissed: false)".into()
+                    } else {
+                        "dismiss: no safe inert blank point found after Escape; skipped click (dismissed: false)".into()
+                    })
                 }
                 Step::Wait { ms } => {
                     if active_cast {
                         let _ = self.eval_in_frame(&sid, &sid, &main_frame, "__novaBrowser?.cursor?.keepAlive?.()").await;
                     }
                     let total = (*ms).min(10000);
-                    let mut elapsed = 0u64;
-                    while elapsed < total {
-                        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                            return Err("操作已取消".into());
+                    if trailing_wait_start.is_some_and(|start| step_idx >= start) {
+                        absorbed_wait_ms = absorbed_wait_ms.saturating_add(total);
+                    } else {
+                        let mut elapsed = 0u64;
+                        while elapsed < total {
+                            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                return Err("操作已取消".into());
+                            }
+                            let step_ms = (total - elapsed).min(100);
+                            tokio::time::sleep(Duration::from_millis(step_ms)).await;
+                            elapsed += step_ms;
                         }
-                        let step_ms = (total - elapsed).min(100);
-                        tokio::time::sleep(Duration::from_millis(step_ms)).await;
-                        elapsed += step_ms;
                     }
                     Ok(format!("waited {ms}ms"))
                 }
                 Step::WaitUntil { selector, text, gone_text, url_contains, network_idle, timeout_ms } => {
                     let budget = timeout_ms.unwrap_or(10_000).clamp(100, 60_000);
                     let deadline = Instant::now() + Duration::from_millis(budget);
-                    let mut spec = serde_json::Map::new();
-                    if let Some(s) = selector { spec.insert("selector".into(), json!(s)); }
-                    if let Some(t) = text { spec.insert("text".into(), json!(t)); }
-                    if let Some(g) = gone_text { spec.insert("goneText".into(), json!(g)); }
-                    if let Some(u) = url_contains { spec.insert("urlContains".into(), json!(u)); }
-                    let need_dom = !spec.is_empty();
-                    let spec_val = Value::Object(spec);
-                    let mut idle_since: Option<Instant> = None;
-                    let mut last_detail = "超时未满足条件".to_string();
-                    let mut matched = false;
-                    while Instant::now() <= deadline {
-                        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                            return Err("操作已取消".into());
-                        }
-                        let (dlg_kind, in_flight) = self
-                            .inner
-                            .sessions
-                            .lock()
-                            .unwrap()
-                            .get(&sid)
-                            .map(|m| (
-                                m.dialog.as_ref().and_then(|d| d["type"].as_str()).map(str::to_string),
-                                m.in_flight_xhr.len(),
-                            ))
-                            .unwrap_or((None, 0));
-                        if let Some(kind) = dlg_kind {
-                            return Err(format!("等待期间弹出原生弹窗（{kind}），请先处理"));
-                        }
-                        let mut ok_now = true;
-                        if *network_idle == Some(true) {
-                            if in_flight == 0 {
-                                let since = *idle_since.get_or_insert_with(Instant::now);
-                                if since.elapsed() < Duration::from_millis(300) {
-                                    ok_now = false;
-                                }
-                            } else {
-                                idle_since = None;
-                                ok_now = false;
-                                last_detail = format!("仍有 {in_flight} 个网络请求进行中");
+                    if let Some(phase1_ms) = crate::browser::engine::wait_until_conflict_phase1_ms(
+                        text.as_deref(),
+                        gone_text.as_deref(),
+                        budget,
+                    ) {
+                        // Contradictory text + goneText (e.g. text="Loading", goneText="Loading"):
+                        // Phase 1 briefly watches for `text` to appear (<= min(600ms, budget/4), non-fatal if already gone),
+                        // Phase 2 waits for `goneText` to disappear alongside any other predicates.
+                        if phase1_ms > 0 {
+                            if let Some(t) = text {
+                                let p1_deadline = deadline.min(Instant::now() + Duration::from_millis(phase1_ms));
+                                let _ = self
+                                    .run_wait_until_phase(&sid, &main_frame, &json!({ "text": t }), false, false, p1_deadline, cancelled)
+                                    .await?;
                             }
                         }
-                        if ok_now && need_dom {
-                            let chk = self
-                                .eval_in_frame_opts(
-                                    &sid,
-                                    &sid,
-                                    &main_frame,
-                                    &format!("__novaBrowser.checkExpect({spec_val})"),
-                                    cancelled,
-                                    Duration::from_secs(3),
-                                )
-                                .await
-                                .ok();
-                            if chk.as_ref().is_none_or(|c| c["ok"] != true) {
-                                ok_now = false;
-                                if let Some(d) = chk.as_ref().and_then(|c| c["detail"].as_str()) {
-                                    last_detail = d.to_string();
-                                }
-                            }
+                        let mut p2_spec = serde_json::Map::new();
+                        if let Some(s) = selector { p2_spec.insert("selector".into(), json!(s)); }
+                        if let Some(g) = gone_text { p2_spec.insert("goneText".into(), json!(g)); }
+                        if let Some(u) = url_contains { p2_spec.insert("urlContains".into(), json!(u)); }
+                        match self
+                            .run_wait_until_phase(
+                                &sid,
+                                &main_frame,
+                                &Value::Object(p2_spec),
+                                gone_text.is_some(),
+                                *network_idle == Some(true),
+                                deadline,
+                                cancelled,
+                            )
+                            .await?
+                        {
+                            Ok(()) => Ok("wait_until satisfied (two-phase)".into()),
+                            Err(detail) => Err(format!("wait_until 超时（{budget}ms）：{detail}")),
                         }
-                        if ok_now {
-                            matched = true;
-                            break;
+                    } else {
+                        let mut spec = serde_json::Map::new();
+                        if let Some(s) = selector { spec.insert("selector".into(), json!(s)); }
+                        if let Some(t) = text { spec.insert("text".into(), json!(t)); }
+                        if let Some(g) = gone_text { spec.insert("goneText".into(), json!(g)); }
+                        if let Some(u) = url_contains { spec.insert("urlContains".into(), json!(u)); }
+                        match self
+                            .run_wait_until_phase(
+                                &sid,
+                                &main_frame,
+                                &Value::Object(spec),
+                                gone_text.is_some(),
+                                *network_idle == Some(true),
+                                deadline,
+                                cancelled,
+                            )
+                            .await?
+                        {
+                            Ok(()) => Ok("wait_until satisfied".into()),
+                            Err(detail) => Err(format!("wait_until 超时（{budget}ms）：{detail}")),
                         }
-                        let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(150));
-                        if left.is_zero() {
-                            break;
-                        }
-                        tokio::time::sleep(left).await;
                     }
-                    if !matched {
-                        return Err(format!("wait_until 超时（{budget}ms）：{last_detail}"));
-                    }
-                    Ok("wait_until satisfied".into())
                 }
-                Step::Expect { selector, text, gone_text, url_contains, id, value } => {
-                    let route = id.and_then(|eid| {
+                Step::Expect { selector, text, gone_text, url_contains, id, target, value } => {
+                    let mut eff_id = *id;
+                    if eff_id.is_none() && target.is_some() {
+                        if let Some((eid, _)) = self.resolve_step_target(&sid, None, target.as_ref(), "expect").await? {
+                            eff_id = Some(eid);
+                        }
+                    }
+                    let route = eff_id.and_then(|eid| {
                         self.inner.sessions.lock().unwrap().get(&sid).and_then(|m| m.frame_routes.get(&eid).cloned())
                     });
                     let (target_sid, target_fid) = match route.as_ref() {
@@ -2466,10 +4116,10 @@ impl CdpClient {
                     if let Some(t) = text { spec.insert("text".into(), json!(t)); }
                     if let Some(g) = gone_text { spec.insert("goneText".into(), json!(g)); }
                     if let Some(u) = url_contains { spec.insert("urlContains".into(), json!(u)); }
-                    if let Some(eid) = id { spec.insert("id".into(), json!(eid)); }
+                    if let Some(eid) = eff_id { spec.insert("id".into(), json!(eid)); }
                     if let Some(v) = value { spec.insert("value".into(), json!(v)); }
                     let spec_val = Value::Object(spec);
-                    let chk = self
+                    let mut chk = self
                         .eval_in_frame_opts(
                             &sid,
                             target_sid,
@@ -2480,6 +4130,28 @@ impl CdpClient {
                         )
                         .await
                         .unwrap_or_else(|e| json!({"ok": false, "detail": e}));
+                    if chk["ok"] != true && eff_id.is_none() && gone_text.is_none() {
+                        let child_frames: Vec<FrameRoute> = self
+                            .inner
+                            .sessions
+                            .lock()
+                            .unwrap()
+                            .get(&sid)
+                            .map(|m| m.all_frames.values().cloned().collect())
+                            .unwrap_or_default();
+                        for child in child_frames {
+                            let csid = child.session_id.as_deref().unwrap_or(&sid);
+                            if let Ok(sub_chk) = self
+                                .eval_in_frame_opts(&sid, csid, &child.frame_id, &format!("__novaBrowser.checkExpect({spec_val})"), cancelled, Duration::from_millis(2500))
+                                .await
+                            {
+                                if sub_chk["ok"] == true {
+                                    chk = sub_chk;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     let passed = chk["ok"] == true;
                     let detail = chk["detail"].as_str().unwrap_or_default().to_string();
                     expect_results.push(chk);
@@ -2515,34 +4187,45 @@ impl CdpClient {
                     collected = Some(res);
                     Ok(format!("collected {count} list item(s)"))
                 }
-                Step::Upload { selector, id, files } => {
+                Step::Upload { selector, id, target, files } => {
                     let extra_dirs = [self.download_dir()];
                     let extra_files = self.completed_download_paths();
                     let resolved_files = upload_files_with_allowlist(root, files, &extra_dirs, &extra_files)?;
+                    let mut eff_id = *id;
+                    let mut resolved_btn: Option<Value> = None;
+                    if eff_id.is_none() && target.is_some() {
+                        if let Some((eid, r)) = self.resolve_step_target(&sid, None, target.as_ref(), "click").await? {
+                            eff_id = Some(eid);
+                            resolved_btn = Some(r);
+                        }
+                    }
                     let has_sel = selector.as_deref().is_some_and(|s| !s.trim().is_empty());
-                    // Fast path: fulfill CDP-intercepted fileChooserOpened directly without OS picker!
-                    let intercepted_fc = if id.is_none() && !has_sel {
-                        self.inner.sessions.lock().unwrap().get(&sid).and_then(|m| m.file_chooser.clone())
+                    // 1. Fast path: fulfill CDP-intercepted fileChooserOpened directly (always clearing stale state!).
+                    let intercepted_fc = if eff_id.is_none() && !has_sel {
+                        self.inner.sessions.lock().unwrap().get_mut(&sid).and_then(|m| m.file_chooser.take())
                     } else {
                         None
                     };
                     if let Some(fc) = intercepted_fc {
                         if let Some(bnid) = fc["backendNodeId"].as_i64() {
                             let fc_sid = fc["sessionId"].as_str().unwrap_or(&sid);
-                            self.call("DOM.setFileInputFiles", json!({"backendNodeId": bnid, "files": resolved_files}), Some(fc_sid)).await?;
-                            if let Some(m) = self.inner.sessions.lock().unwrap().get_mut(&sid) {
-                                m.file_chooser = None;
+                            if self
+                                .call("DOM.setFileInputFiles", json!({"backendNodeId": bnid, "files": resolved_files}), Some(fc_sid))
+                                .await
+                                .is_ok()
+                            {
+                                return Ok(format!("uploaded {} file(s) via intercepted fileChooser", resolved_files.len()));
                             }
-                            return Ok(format!("uploaded {} file(s) via intercepted fileChooser", resolved_files.len()));
+                            // Stale backendNodeId — fall through cleanly to DOM search!
                         }
                     }
                     let sel_js = selector.as_deref().map(|s| json!(s).to_string()).unwrap_or_else(|| "null".into());
-                    let id_js = id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+                    let id_js = eff_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
                     let expr = format!("__novaBrowser.findFileInput({sel_js},{id_js})");
                     let mut targets: Vec<(String, String)> = Vec::new();
                     {
                         let sessions = self.inner.sessions.lock().unwrap();
-                        if let Some(eid) = id {
+                        if let Some(ref eid) = eff_id {
                             if let Some(r) = sessions.get(&sid).and_then(|m| m.frame_routes.get(eid)) {
                                 targets.push((r.session_id.clone().unwrap_or_else(|| sid.clone()), r.frame_id.clone()));
                             }
@@ -2588,8 +4271,35 @@ impl CdpClient {
                             Err(e) => last_err = Some(e),
                         }
                     }
+
+                    // 3. 1-Step Dynamic File Upload: click button [id] under Page.setInterceptFileChooserDialog and fulfill fileChooserOpened!
+                    if !uploaded && last_err.is_none() {
+                        if let Some(eid) = eff_id {
+                            if let Some(m) = self.inner.sessions.lock().unwrap().get_mut(&sid) {
+                                m.file_chooser = None;
+                            }
+                            let r = match resolved_btn {
+                                Some(v) => v,
+                                None => self.resolve_element(&sid, eid, "click").await?,
+                            };
+                            let (bx, by) = (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0));
+                            let notified = self.inner.fc_notify.notified();
+                            self.move_cursor(&sid, bx, by, glide_ms, active_cast).await?;
+                            self.click_point(&sid, bx, by, "left", 1, active_cast).await?;
+                            let _ = tokio::time::timeout(Duration::from_millis(400), notified).await;
+                            let fc_opt = self.inner.sessions.lock().unwrap().get_mut(&sid).and_then(|m| m.file_chooser.take());
+                            if let Some(fc) = fc_opt {
+                                if let Some(bnid) = fc["backendNodeId"].as_i64() {
+                                    let fc_sid = fc["sessionId"].as_str().unwrap_or(&sid);
+                                    self.call("DOM.setFileInputFiles", json!({"backendNodeId": bnid, "files": resolved_files}), Some(fc_sid)).await?;
+                                    return Ok(format!("uploaded {} file(s) via clicked fileChooser [{eid}]", resolved_files.len()));
+                                }
+                            }
+                        }
+                    }
+
                     if !uploaded {
-                        return Err(last_err.unwrap_or_else(|| "未找到可用的 file input（支持 selector、元素 id 或自动定位唯一 file input）".into()));
+                        return Err(last_err.unwrap_or_else(|| "未找到可用的 file input（支持 selector、元素 id 或点击触发文件选择器）".into()));
                     }
                     Ok(format!("uploaded {} file(s)", resolved_files.len()))
                 }
@@ -2598,8 +4308,15 @@ impl CdpClient {
             .await;
             match outcome {
                 Ok(msg) => {
+                    if is_interactive_step(step) {
+                        last_interactive_at = Some(Instant::now());
+                    }
                     completed += 1;
+                    let action_idx = actions_log.len();
                     actions_log.push(msg);
+                    if let Some(initial_ov) = step_pending_dismiss {
+                        pending_dismiss = Some(PendingDismiss { action_idx, initial_ov });
+                    }
                 }
                 Err(err) if err == DIALOG_INTERRUPTED => {
                     let kind = self
@@ -2629,11 +4346,31 @@ impl CdpClient {
             }
         }
 
-        // Smart event-driven settle (fast early exit when no DOM mutations occur!)
+        // Causal XHR drain + 1.2s Frozen-Renderer Bailout (C-01, C-04) + Trailing wait(ms) Causal Settle Absorption!
+        let mut renderer_frozen = false;
         let dialog_after = self.inner.sessions.lock().unwrap().get(&sid).and_then(|m| m.dialog.clone());
-        if failure.is_none() && dialog_after.is_none() && !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            if may_navigate {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+        if view_opts.is_some() && failure.is_none() && dialog_after.is_none() && !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if may_navigate || absorbed_wait_ms > 0 {
+                let settle_started = Instant::now();
+                if absorbed_wait_ms > 0 {
+                    let floor_target = absorbed_wait_ms.min(60);
+                    let elapsed_since_act = last_interactive_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    let floor_rem = floor_target.saturating_sub(elapsed_since_act).max(15);
+                    let mut slept = 0u64;
+                    while slept < floor_rem {
+                        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            failure = Some("操作已取消".into());
+                            break;
+                        }
+                        let slice = (floor_rem - slept).min(25);
+                        tokio::time::sleep(Duration::from_millis(slice)).await;
+                        slept += slice;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 let (is_loading, has_dlg) = self
                     .inner
                     .sessions
@@ -2642,18 +4379,98 @@ impl CdpClient {
                     .get(&sid)
                     .map(|m| (m.loading, m.dialog.is_some()))
                     .unwrap_or((false, false));
-                if !has_dlg {
+                if failure.is_none() && !has_dlg && !cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     if is_loading {
                         self.wait_for_load_cancellable(&sid, Duration::from_millis(3000), cancelled).await;
                     } else {
-                        let _ = self.eval_in_frame_opts(&sid, &sid, &main_frame, "__novaBrowser.waitQuiet(80, 600, 35)", cancelled, Duration::from_secs(3)).await;
+                        let net_cap = if absorbed_wait_ms > 0 {
+                            absorbed_wait_ms.min(3000).max(650)
+                        } else {
+                            650
+                        };
+                        let net_deadline = Instant::now() + Duration::from_millis(net_cap);
+                        loop {
+                            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                break;
+                            }
+                            let (causal_busy, dlg_now) = self
+                                .inner
+                                .sessions
+                                .lock()
+                                .unwrap()
+                                .get(&sid)
+                                .map(|m| (m.in_flight_xhr.iter().any(|id| !pre_act_xhr.contains(id)), m.dialog.is_some()))
+                                .unwrap_or((false, false));
+                            if !causal_busy || dlg_now {
+                                break;
+                            }
+                            let left = net_deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            let notified = self.inner.net_notify.notified();
+                            let _ = tokio::time::timeout(left.min(Duration::from_millis(80)), notified).await;
+                        }
+                        let max_wait = if absorbed_wait_ms > 0 {
+                            absorbed_wait_ms.min(3000).max(480)
+                        } else {
+                            480
+                        };
+                        let settle_max = if absorbed_wait_ms > 0 {
+                            max_wait
+                                .saturating_sub(settle_started.elapsed().as_millis() as u64)
+                                .max(180)
+                        } else {
+                            max_wait
+                        };
+                        let fast_no_change = if absorbed_wait_ms > 0 {
+                            absorbed_wait_ms.min(60).clamp(28, 65)
+                        } else {
+                            28
+                        };
+                        let settle_expr = format!(
+                            "__novaBrowser.awaitActionSettle ? __novaBrowser.awaitActionSettle(65, {settle_max}, {fast_no_change}) : __novaBrowser.waitQuiet(80, {}, 35)",
+                            settle_max.max(500)
+                        );
+                        let eval_timeout = Duration::from_millis((settle_max + 700).max(1200));
+                        if let Err(err) = self
+                            .eval_in_frame_opts(
+                                &sid,
+                                &sid,
+                                &main_frame,
+                                &settle_expr,
+                                cancelled,
+                                eval_timeout,
+                            )
+                            .await
+                        {
+                            let dlg_now = self.inner.sessions.lock().unwrap().get(&sid).is_some_and(|m| m.dialog.is_some());
+                            if !dlg_now && err.contains("超时") {
+                                renderer_frozen = true;
+                            }
+                        }
                     }
                 }
             } else if did_hover {
-                // Give hover tooltips/menus enough time to render (120..450ms)
-                let _ = self.eval_in_frame_opts(&sid, &sid, &main_frame, "__novaBrowser.waitQuiet(120, 450, 80)", cancelled, Duration::from_secs(2)).await;
+                // Human-like ~100ms menu-intent settle for delayed CSS/JS cascading hover menus!
+                if let Err(err) = self
+                    .eval_in_frame_opts(
+                        &sid,
+                        &sid,
+                        &main_frame,
+                        "__novaBrowser.awaitActionSettle ? __novaBrowser.awaitActionSettle(100, 420, 95) : __novaBrowser.waitQuiet(100, 420, 95)",
+                        cancelled,
+                        Duration::from_millis(1200),
+                    )
+                    .await
+                {
+                    let dlg_now = self.inner.sessions.lock().unwrap().get(&sid).is_some_and(|m| m.dialog.is_some());
+                    if !dlg_now && err.contains("超时") {
+                        renderer_frozen = true;
+                    }
+                }
             } else {
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::time::sleep(Duration::from_millis(12)).await;
             }
         }
 
@@ -2664,7 +4481,7 @@ impl CdpClient {
             .collect();
 
         // If a single new controllable tab was opened by the action, observe it automatically!
-        let observe_tag = if opened_tabs.len() == 1 && opened_tabs[0].controllable {
+        let observe_tag = if !renderer_frozen && opened_tabs.len() == 1 && opened_tabs[0].controllable {
             let new_tag = opened_tabs[0].tag.clone();
             if let Ok(nsid) = self.ensure_session(&new_tag).await {
                 self.wait_for_load_cancellable(&nsid, Duration::from_millis(3000), cancelled).await;
@@ -2677,14 +4494,17 @@ impl CdpClient {
 
         let mut eff_view_opts = view_opts.cloned();
         if let Some(ref mut vo) = eff_view_opts {
-            // If an error occurred or an expect assertion failed under screenshot="auto", capture a visual frame!
             if vo.screenshot_auto && (failure.is_some() || expect_results.iter().any(|r| r["ok"] != true)) {
                 vo.screenshot = true;
                 vo.screenshot_auto = false;
             }
         }
-        let view = if let Some(ref vopts) = eff_view_opts {
-            self.view_cancellable(&observe_tag, vopts, cancelled).await.ok()
+        let view = if !renderer_frozen {
+            if let Some(ref vopts) = eff_view_opts {
+                self.view_cancellable(&observe_tag, vopts, cancelled).await.ok()
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2696,6 +4516,23 @@ impl CdpClient {
             .get(&sid)
             .map(|m| (m.dialog.clone(), m.file_chooser.clone()))
             .unwrap_or((None, None));
+        if failure.is_none()
+            && !renderer_frozen
+            && final_dialog.is_none()
+            && observe_tag == tag
+            && opened_tabs.is_empty()
+        {
+            if let Some(ref v) = view {
+                if v.dialog.is_none() {
+                    reconcile_trailing_dismiss(
+                        pending_dismiss.as_ref(),
+                        &mut actions_log,
+                        &mut dismissed_outcome,
+                        v.overlay.as_ref(),
+                    );
+                }
+            }
+        }
         let recent_errors = self.recent_error_summary(&sid, started_ms);
         let verified = (!expect_results.is_empty()).then(|| expect_results.iter().all(|r| r["ok"] == true));
 
@@ -2713,6 +4550,10 @@ impl CdpClient {
             verified,
             expect_results,
             collected,
+            clipboard: captured_clipboard,
+            renderer_frozen,
+            dismissed: dismissed_outcome,
+            action_receipts: Vec::new(),
         })
     }
 
@@ -2768,9 +4609,9 @@ impl CdpClient {
                 &sid,
                 &target_sid,
                 &target_fid,
-                &format!("__novaBrowser.evalCode({})", json!(code)),
+                &format!("__novaBrowser.evalCode({},5800)", json!(code)),
                 cancelled,
-                Duration::from_secs(6),
+                Duration::from_millis(6200),
             )
             .await
         {
@@ -2864,24 +4705,7 @@ impl CdpClient {
                 .iter()
                 .filter_map(|id| log.network.get(id))
                 .collect();
-            let items: Vec<Value> = all_net.iter().copied().filter(|e| keep(e)).cloned().collect();
-            let total = items.len();
-            let tail = items.into_iter().rev().take(limit).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>();
-            let mut net_obj = json!({"total": total, "items": tail});
-            if q.is_some() && total == 0 && !all_net.is_empty() {
-                net_obj["unfilteredTotal"] = json!(all_net.len());
-                let samples: Vec<Value> = all_net
-                    .iter()
-                    .rev()
-                    .filter(|e| matches!(e["type"].as_str(), Some("Fetch" | "XHR")))
-                    .take(6)
-                    .filter_map(|e| e["url"].as_str().map(|s| json!(s)))
-                    .collect();
-                if !samples.is_empty() {
-                    net_obj["sampleUrls"] = json!(samples);
-                }
-            }
-            out["network"] = net_obj;
+            out["network"] = filter_and_rank_network_entries(&all_net, query, level, limit);
         }
         if clear {
             log.console.clear();
@@ -3150,6 +4974,58 @@ fn root_tab_sid(inner: &CdpInner, session_id: &str) -> Option<String> {
     inner.child_to_tab.lock().unwrap().get(session_id).cloned()
 }
 
+fn format_clipboard_value(raw_text: &str) -> Value {
+    const LIMIT: usize = 16384;
+    let truncated = raw_text.chars().count() > LIMIT;
+    let text: String = raw_text.chars().take(LIMIT).collect();
+    json!({
+        "text": text,
+        "bytes": text.len(),
+        "rows": text.lines().count(),
+        "truncated": truncated,
+        "note": "本批动作复制出的剪贴板文本；表格选区为制表符分隔(TSV)，按行列解析，比看图识别更准",
+    })
+}
+
+fn sanitize_download_filename(raw: &str) -> Option<String> {
+    let base = raw.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control())
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            other => other,
+        })
+        .take(180)
+        .collect();
+    let trimmed = cleaned.trim_matches([' ', '.']).to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn finalize_headless_download_path(download_dir: &Path, guid: &str, suggested: &str) -> Option<PathBuf> {
+    let safe_name = sanitize_download_filename(suggested)?;
+    let src = download_dir.join(guid);
+    if !src.is_file() {
+        return None;
+    }
+    let mut dst = download_dir.join(&safe_name);
+    if dst.exists() && dst != src {
+        let p = Path::new(&safe_name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+        let short_id: String = guid.chars().take(8).collect();
+        let alt = match p.extension().and_then(|e| e.to_str()) {
+            Some(ext) if !ext.is_empty() => format!("{stem}-{short_id}.{ext}"),
+            _ => format!("{stem}-{short_id}"),
+        };
+        dst = download_dir.join(alt);
+    }
+    std::fs::rename(&src, &dst).ok()?;
+    Some(dst)
+}
+
 fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params: &Value) {
     match method {
         "Target.targetCreated" | "Target.targetInfoChanged" => {
@@ -3171,14 +5047,23 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                                 m.child_sessions.insert(tid.to_string(), csid.to_string());
                             }
                             inner.child_to_tab.lock().unwrap().insert(csid.to_string(), root_sid);
-                            // Recursively enable Target.setAutoAttach on child OOPIF for 3+ level nesting!
-                            let rec = json!({
-                                "id": inner.next_id.fetch_add(1, Ordering::Relaxed),
-                                "method": "Target.setAutoAttach",
-                                "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
-                                "sessionId": csid,
-                            });
-                            let _ = inner.tx.send(rec.to_string());
+                            // Enable full Page/FileChooser/Runtime/Network/OnNewDocument & recursive autoAttach on child OOPIFs (C-06)!
+                            for (m_name, m_params) in [
+                                ("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true})),
+                                ("Page.enable", json!({})),
+                                ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
+                                ("Runtime.enable", json!({})),
+                                ("Network.enable", json!({"maxTotalBufferSize": 1024 * 1024, "maxResourceBufferSize": 256 * 1024})),
+                                ("Page.addScriptToEvaluateOnNewDocument", json!({"source": stamped_page_runtime(), "worldName": "nova"})),
+                            ] {
+                                let cmd = json!({
+                                    "id": inner.next_id.fetch_add(1, Ordering::Relaxed),
+                                    "method": m_name,
+                                    "params": m_params,
+                                    "sessionId": csid,
+                                });
+                                let _ = inner.tx.send(cmd.to_string());
+                            }
                         }
                     }
                 }
@@ -3255,6 +5140,7 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                             "openedAt": chrono::Utc::now().timestamp_millis(),
                         }));
                     }
+                    inner.fc_notify.notify_waiters();
                 }
             }
         }
@@ -3263,6 +5149,7 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                 if let Some(m) = inner.sessions.lock().unwrap().get_mut(sid) {
                     if params["frameId"].as_str() == Some(m.main_frame_id.as_str()) {
                         m.loading = true;
+                        m.nav_seq = m.nav_seq.wrapping_add(1);
                         m.last_nav = Some(Instant::now());
                         m.file_chooser = None;
                         m.in_flight_xhr.clear();
@@ -3272,14 +5159,21 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
         }
         "Page.frameNavigated" => {
             if let Some(sid) = session_id {
+                let mut clear_children_for: Option<String> = None;
                 if let Some(m) = inner.sessions.lock().unwrap().get_mut(sid) {
                     let fid = params["frame"]["id"].as_str().unwrap_or_default();
-                    if fid == m.main_frame_id {
+                    let is_top_frame = params["frame"].get("parentId").is_none_or(Value::is_null);
+                    if is_top_frame || fid == m.main_frame_id {
+                        if !fid.is_empty() && is_top_frame {
+                            m.main_frame_id = fid.to_string();
+                        }
+                        m.nav_seq = m.nav_seq.wrapping_add(1);
                         m.contexts.clear();
                         m.world_ready.clear();
                         m.child_sessions.clear();
                         m.file_chooser = None;
                         m.in_flight_xhr.clear();
+                        clear_children_for = Some(sid.to_string());
                     } else {
                         m.contexts.retain(|(_, f), ctx| {
                             if f == fid {
@@ -3290,6 +5184,10 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                             }
                         });
                     }
+                }
+                if let Some(root_sid) = clear_children_for {
+                    inner.child_to_tab.lock().unwrap().retain(|_, r| r != &root_sid);
+                    inner.net_notify.notify_waiters();
                 }
             }
         }
@@ -3309,6 +5207,7 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                     }
                 }
                 inner.dialog_notify.notify_waiters();
+                inner.net_notify.notify_waiters();
                 inner.load_notify.notify_waiters();
             }
         }
@@ -3357,6 +5256,10 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                         item["totalBytes"] = json!(t.round() as u64);
                     }
                     if state == "completed" {
+                        let suggested = item["suggestedFilename"].as_str().unwrap_or_default().to_string();
+                        if let Some(renamed) = finalize_headless_download_path(&inner.download_dir, guid, &suggested) {
+                            item["path"] = json!(renamed.to_string_lossy().to_string());
+                        }
                         item["exists"] = json!(true);
                     }
                 }
@@ -3426,6 +5329,10 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
             }
             if let Some(log) = meta.devtools.as_mut() {
                 record_devtools(log, method, params);
+            }
+            drop(sessions);
+            if matches!(method, "Network.loadingFinished" | "Network.loadingFailed") {
+                inner.net_notify.notify_waiters();
             }
         }
         _ => {}
@@ -4481,8 +6388,8 @@ c.fillStyle='#fff';c.font='bold 15px sans-serif';c.fillText('Canvas Button',188,
             .act(
                 &tab.tag,
                 &[
-                    Step::Type { text: "Nova V2 指针引擎".into(), id: Some(input_id), x: None, y: None, clear: Some(true), submit: Some(false) },
-                    Step::Click { id: Some(go_id), x: None, y: None, button: None, clicks: None },
+                    Step::Type { text: "Nova V2 指针引擎".into(), id: Some(input_id), target: None, x: None, y: None, clear: Some(true), submit: Some(false) },
+                    Step::Click { id: Some(go_id), target: None, x: None, y: None, button: None, clicks: None },
                 ],
                 dir.path(),
                 Some(&ViewOptions::default()),
@@ -4617,10 +6524,10 @@ document.getElementById('sticky-victim').onclick=()=>out.textContent='VICTIM';
         let act1 = client.act(
             &tab.tag,
             &[
-                Step::Click { id: Some(inner_id), x: None, y: None, button: None, clicks: None },
-                Step::Click { id: Some(agree_id), x: None, y: None, button: None, clicks: None },
-                Step::Type { text: "上海".into(), id: Some(city_id), x: None, y: None, clear: None, submit: None },
-                Step::Click { id: Some(chip_id), x: None, y: None, button: None, clicks: None },
+                Step::Click { id: Some(inner_id), target: None, x: None, y: None, button: None, clicks: None },
+                Step::Click { id: Some(agree_id), target: None, x: None, y: None, button: None, clicks: None },
+                Step::Type { text: "上海".into(), id: Some(city_id), target: None, x: None, y: None, clear: None, submit: None },
+                Step::Click { id: Some(chip_id), target: None, x: None, y: None, button: None, clicks: None },
             ],
             dir.path(),
             Some(&ViewOptions::default()),
@@ -4632,7 +6539,7 @@ document.getElementById('sticky-victim').onclick=()=>out.textContent='VICTIM';
         client.eval(&tab.tag, "document.getElementById('sticky-victim').scrollIntoView({block:'start'});window.scrollBy(0,-10);", false).await.unwrap();
         let act2 = client.act(
             &tab.tag,
-            &[Step::Click { id: Some(victim_id), x: None, y: None, button: None, clicks: None }],
+            &[Step::Click { id: Some(victim_id), target: None, x: None, y: None, button: None, clicks: None }],
             dir.path(),
             Some(&ViewOptions::default()),
         ).await.unwrap();
@@ -4724,19 +6631,19 @@ sr.appendChild(fi);
         let dlg_id = v1.items.iter().find(|i| i["name"].as_str().unwrap_or("").contains("触发确认框")).expect("dialog btn")["id"].as_u64().unwrap() as u32;
 
         // 1. fieldset:disabled & readonly must be refused
-        let r_fs = client.act(&tab.tag, &[Step::Click { id: Some(fs_id), x: None, y: None, button: None, clicks: None }], dir.path(), None).await.unwrap();
+        let r_fs = client.act(&tab.tag, &[Step::Click { id: Some(fs_id), target: None, x: None, y: None, button: None, clicks: None }], dir.path(), None).await.unwrap();
         assert!(!r_fs.ok && r_fs.error.as_deref().unwrap_or("").contains("disabled"), "fieldset disabled refused: {:?}", r_fs.error);
 
-        let r_ro = client.act(&tab.tag, &[Step::Type { text: "hack".into(), id: Some(ro_id), x: None, y: None, clear: Some(true), submit: Some(false) }], dir.path(), None).await.unwrap();
+        let r_ro = client.act(&tab.tag, &[Step::Type { text: "hack".into(), id: Some(ro_id), target: None, x: None, y: None, clear: Some(true), submit: Some(false) }], dir.path(), None).await.unwrap();
         assert!(!r_ro.ok && r_ro.error.as_deref().unwrap_or("").contains("readonly"), "readonly refused: {:?}", r_ro.error);
 
         // 2. date input + contenteditable clear & type + Shadow DOM upload without selector!
         let r_form = client.act(
             &tab.tag,
             &[
-                Step::Type { text: "2026-06-15".into(), id: Some(dt_id), x: None, y: None, clear: Some(true), submit: Some(false) },
-                Step::Type { text: "clean text".into(), id: Some(ce_id), x: None, y: None, clear: Some(true), submit: Some(false) },
-                Step::Upload { selector: None, id: None, files: vec!["sample.txt".into()] },
+                Step::Type { text: "2026-06-15".into(), id: Some(dt_id), target: None, x: None, y: None, clear: Some(true), submit: Some(false) },
+                Step::Type { text: "clean text".into(), id: Some(ce_id), target: None, x: None, y: None, clear: Some(true), submit: Some(false) },
+                Step::Upload { selector: None, id: None, target: None, files: vec!["sample.txt".into()] },
             ],
             dir.path(),
             Some(&ViewOptions { screenshot: false, ..Default::default() }),
@@ -4754,7 +6661,7 @@ sr.appendChild(fi);
         let expect = json!({"url": v1.url, "scrollY": 0.0});
         let r_stale = client.act_with_options(
             &tab.tag,
-            &[Step::Click { id: None, x: Some(100.0), y: Some(100.0), button: None, clicks: None }],
+            &[Step::Click { id: None, target: None, x: Some(100.0), y: Some(100.0), button: None, clicks: None }],
             dir.path(),
             None,
             Some(&expect),
@@ -4767,7 +6674,7 @@ sr.appendChild(fi);
         let _ = client.view(&tab.tag, &ViewOptions { screenshot: false, ..Default::default() }).await.unwrap();
         let r_open_dlg = client.act(
             &tab.tag,
-            &[Step::Click { id: Some(dlg_id), x: None, y: None, button: None, clicks: None }],
+            &[Step::Click { id: Some(dlg_id), target: None, x: None, y: None, button: None, clicks: None }],
             dir.path(),
             Some(&ViewOptions { screenshot: false, ..Default::default() }),
         ).await.unwrap();
@@ -4881,7 +6788,7 @@ document.getElementById('chain-dlg').onclick = () => {
             .act(
                 &tab.tag,
                 &[
-                    Step::Click { id: Some(async_id), x: None, y: None, button: None, clicks: None },
+                    Step::Click { id: Some(async_id), target: None, x: None, y: None, button: None, clicks: None },
                     Step::WaitUntil {
                         selector: None,
                         text: Some("ASYNC_DONE_OK".into()),
@@ -4896,6 +6803,7 @@ document.getElementById('chain-dlg').onclick = () => {
                         gone_text: None,
                         url_contains: None,
                         id: None,
+                        target: None,
                         value: None,
                     },
                     Step::CollectList {
@@ -4919,7 +6827,7 @@ document.getElementById('chain-dlg').onclick = () => {
 
         // 3. Chained double dialog + eval dialog guard (never hangs 6s)!
         let r_d1 = client
-            .act(&tab.tag, &[Step::Click { id: Some(chain_id), x: None, y: None, button: None, clicks: None }], dir.path(), Some(&ViewOptions { screenshot: false, ..Default::default() }))
+            .act(&tab.tag, &[Step::Click { id: Some(chain_id), target: None, x: None, y: None, button: None, clicks: None }], dir.path(), Some(&ViewOptions { screenshot: false, ..Default::default() }))
             .await
             .unwrap();
         assert!(r_d1.dialog.is_some(), "first alert must be captured");
@@ -4944,5 +6852,731 @@ document.getElementById('chain-dlg').onclick = () => {
         let _ = child.kill();
         let _ = child.wait();
         server.abort();
+    }
+
+    #[test]
+    fn headless_download_filename_sanitization_and_extension_preservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let guid = "89ab12cd-0001-4000-8000-abcdef123456";
+        std::fs::write(dir.path().join(guid), b"xlsx-bytes").unwrap();
+        let renamed = finalize_headless_download_path(dir.path(), guid, "../Q4:Report*Final.xlsx").expect("renamed");
+        assert_eq!(renamed.file_name().unwrap().to_str().unwrap(), "Q4_Report_Final.xlsx");
+        assert!(renamed.is_file());
+
+        // Duplicate filename gets disambiguated while keeping .xlsx extension!
+        let guid2 = "99ff00aa-0002-4000-8000-abcdef123456";
+        std::fs::write(dir.path().join(guid2), b"xlsx-bytes-2").unwrap();
+        let renamed2 = finalize_headless_download_path(dir.path(), guid2, "Q4_Report_Final.xlsx").expect("renamed2");
+        assert_eq!(renamed2.extension().unwrap().to_str().unwrap(), "xlsx");
+        assert_ne!(renamed, renamed2);
+    }
+
+    #[tokio::test]
+    async fn real_headless_chrome_r3_drag_combobox_portal_monotonic_som_and_canvas_tsv() {
+        let Some(chrome) = crate::browser::ext_ws::find_chrome() else {
+            return;
+        };
+        let html = r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>R3 E2E</title>
+<style>
+body{margin:0;padding:16px;font-family:system-ui,sans-serif}
+.row{display:flex;gap:16px;align-items:center;margin-bottom:12px}
+#src-card{width:110px;height:44px;background:#4f46e5;color:#fff;display:flex;align-items:center;justify-content:center;border-radius:8px;cursor:grab}
+#dst-zone{width:150px;height:56px;border:2px dashed #64748b;display:flex;align-items:center;justify-content:center;border-radius:8px}
+#kan-item{width:110px;height:40px;background:#0ea5e9;color:#fff;display:flex;align-items:center;justify-content:center;border-radius:8px;user-select:none;cursor:grab}
+#combo{display:inline-flex;border:1px solid #94a3b8;padding:4px 8px;border-radius:6px}
+#combo input{border:0;outline:0}
+table td{padding:1px 3px;font-size:10px}
+</style>
+<div class="row">
+  <div id="src-card" draggable="true">Task-42</div>
+  <div id="dst-zone">Drop Here</div>
+  <div id="kan-item">Kanban-1</div>
+  <button id="heal-btn" data-testid="save-order">保存订单</button>
+</div>
+<div class="row">
+  <div id="combo" role="combobox" aria-label="CitySelector"><input id="combo-inp" placeholder="Type city" /></div>
+  <button id="open-portal">Open City Portal</button>
+</div>
+<canvas id="grid" width="240" height="80" tabindex="0" style="border:1px solid #333"></canvas>
+<div id="log">init</div>
+<table id="big-table"><tbody></tbody></table>
+<script>
+const tb = document.querySelector('#big-table tbody');
+for (let r = 0; r < 420; r++) {
+  const tr = document.createElement('tr');
+  tr.innerHTML = '<td>A'+r+'</td><td>B'+r+'</td><td>C'+r+'</td><td>D'+r+'</td><td>E'+r+'</td><td>F'+r+'</td>';
+  tb.appendChild(tr);
+}
+const log = document.getElementById('log');
+const state = { html5Drop: '', pointerMoves: 0, pointerUpAt: 0, city: '', saved: 0 };
+const updateLog = () => { log.textContent = JSON.stringify(state); };
+
+document.getElementById('src-card').addEventListener('dragstart', e => {
+  e.dataTransfer.setData('application/x-nova', 'PAYLOAD_42');
+});
+const dz = document.getElementById('dst-zone');
+dz.addEventListener('dragover', e => e.preventDefault());
+dz.addEventListener('drop', e => {
+  e.preventDefault();
+  state.html5Drop = e.dataTransfer.getData('application/x-nova');
+  updateLog();
+});
+
+let draggingKan = false;
+document.getElementById('kan-item').addEventListener('pointerdown', () => { draggingKan = true; state.pointerMoves = 0; });
+window.addEventListener('pointermove', e => { if (draggingKan && e.buttons === 1) state.pointerMoves++; });
+window.addEventListener('pointerup', e => { if (draggingKan) { draggingKan = false; state.pointerUpAt = Math.round(e.clientX); updateLog(); } });
+
+document.getElementById('open-portal').addEventListener('click', () => {
+  const portal = document.createElement('div');
+  portal.setAttribute('role', 'listbox');
+  portal.style.cssText = 'position:fixed;top:110px;left:220px;width:180px;background:#fff;border:1px solid #333;box-shadow:0 8px 20px rgba(0,0,0,.2);padding:8px;z-index:9999';
+  portal.innerHTML = '<div role="option" style="padding:6px;cursor:pointer" id="opt-tokyo">Tokyo</div>';
+  portal.querySelector('#opt-tokyo').onclick = () => { state.city = 'Tokyo'; portal.remove(); updateLog(); };
+  document.body.appendChild(portal);
+});
+
+const cv = document.getElementById('grid');
+cv.addEventListener('copy', e => {
+  e.preventDefault();
+  e.clipboardData.setData('text/plain', 'SKU\tQty\nNV-9\t300');
+});
+updateLog();
+</script></html>"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let body = html.to_string();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(&chrome);
+        cmd.arg("--headless=new")
+            .arg(format!("--user-data-dir={}", dir.path().display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg(format!("--window-size={HEADLESS_WINDOW_WIDTH},{HEADLESS_WINDOW_HEIGHT}"))
+            .arg("--force-device-scale-factor=1")
+            .arg("--remote-debugging-port=0")
+            .arg("about:blank");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let (ws_port, ws_path) = wait_debug_port(dir.path(), Instant::now()).await.unwrap();
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{ws_port}{ws_path}"), None).await.unwrap();
+
+        let tab = client.open_tab(&format!("http://127.0.0.1:{port}/")).await.unwrap();
+        let v1 = client.view(&tab.tag, &ViewOptions { screenshot: false, ..Default::default() }).await.unwrap();
+        let heal_id = v1.items.iter().find(|i| i["name"] == "保存订单").unwrap()["id"].as_u64().unwrap() as u32;
+        let combo_id = v1.items.iter().find(|i| i["role"] == "combobox").unwrap()["id"].as_u64().unwrap() as u32;
+        let portal_btn_id = v1.items.iter().find(|i| i["name"] == "Open City Portal").unwrap()["id"].as_u64().unwrap() as u32;
+        let cv_item = v1.items.iter().find(|i| i.get("canvas").is_some()).unwrap();
+        let cv_x = cv_item["x"].as_f64().unwrap();
+        let cv_y = cv_item["y"].as_f64().unwrap();
+
+        // 1. Monotonic SoM ID persistence: second observe() on same document MUST keep identical IDs!
+        let v2 = client.view(&tab.tag, &ViewOptions { screenshot: false, ..Default::default() }).await.unwrap();
+        let heal_id_2 = v2.items.iter().find(|i| i["name"] == "保存订单").unwrap()["id"].as_u64().unwrap() as u32;
+        assert_eq!(heal_id, heal_id_2, "WeakMap monotonic SoM IDs must stay stable across observe() turns");
+
+        // 2. Replace #heal-btn DOM node (simulating React re-render) -> 160px auto-heal resolves old [heal_id]!
+        client.eval(&tab.tag, "(() => { const old = document.getElementById('heal-btn'); const fresh = document.createElement('button'); fresh.id = 'heal-btn'; fresh.setAttribute('data-testid', 'save-order'); fresh.textContent = '保存订单'; fresh.onclick = () => { window.__healed = true; }; old.replaceWith(fresh); })()", false).await.unwrap();
+        let r_heal = client.act(
+            &tab.tag,
+            &[Step::Click { id: Some(heal_id), target: None, x: None, y: None, button: None, clicks: None }],
+            dir.path(),
+            None,
+        ).await.unwrap();
+        assert!(r_heal.ok, "160px auto-heal must click replaced button: {:?}", r_heal.error);
+        let healed_ok = client.eval(&tab.tag, "Boolean(window.__healed)", false).await.unwrap();
+        assert_eq!(healed_ok["value"], true);
+
+        // 3. HTML5 Drag (x/y -> toX/toY), Pointer Sortable Drag, ARIA Combobox Type, Late-Bound Portal Option (>2500 table nodes!), & Canvas Ctrl+C TSV!
+        let src_pt = client.eval(&tab.tag, "(() => { const r = document.getElementById('src-card').getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; })()", false).await.unwrap();
+        let dst_pt = client.eval(&tab.tag, "(() => { const r = document.getElementById('dst-zone').getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; })()", false).await.unwrap();
+        let kan_pt = client.eval(&tab.tag, "(() => { const r = document.getElementById('kan-item').getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; })()", false).await.unwrap();
+        let (sx, sy) = (src_pt["value"][0].as_f64().unwrap(), src_pt["value"][1].as_f64().unwrap());
+        let (dx, dy) = (dst_pt["value"][0].as_f64().unwrap(), dst_pt["value"][1].as_f64().unwrap());
+        let (kx, ky) = (kan_pt["value"][0].as_f64().unwrap(), kan_pt["value"][1].as_f64().unwrap());
+
+        let r_r3 = client.act(
+            &tab.tag,
+            &[
+                Step::Drag {
+                    id: None, from_id: None, to_id: None, target: None,
+                    x: Some(sx), y: Some(sy), x1: Some(sx), y1: Some(sy),
+                    to_x: Some(dx), to_y: Some(dy), x2: Some(dx), y2: Some(dy),
+                    mode: Some("auto".into()), duration_ms: Some(160),
+                },
+                Step::Drag {
+                    id: None, from_id: None, to_id: None, target: None,
+                    x: Some(kx), y: Some(ky), x1: Some(kx), y1: Some(ky),
+                    to_x: Some(kx + 180.0), to_y: Some(ky), x2: Some(kx + 180.0), y2: Some(ky),
+                    mode: Some("pointer".into()), duration_ms: Some(180),
+                },
+                Step::Type {
+                    text: "Kyoto".into(), id: Some(combo_id), target: None,
+                    x: None, y: None, clear: Some(true), submit: Some(false),
+                },
+                Step::Click { id: Some(portal_btn_id), target: None, x: None, y: None, button: None, clicks: None },
+                Step::Click {
+                    id: None,
+                    target: Some(StepTarget { role: Some("option".into()), name: Some("Tokyo".into()), selector: None, exact: Some(true) }),
+                    x: None, y: None, button: None, clicks: None,
+                },
+                Step::Click { id: None, target: None, x: Some(cv_x), y: Some(cv_y), button: None, clicks: None },
+                Step::Press { key: "Ctrl+C".into() },
+            ],
+            dir.path(),
+            Some(&ViewOptions { screenshot: false, ..Default::default() }),
+        ).await.unwrap();
+        assert!(r_r3.ok, "R3 mega-batch failed: {:?}", r_r3.error);
+        let clip_tsv = r_r3.clipboard.as_ref().expect("Ctrl+C TSV clipboard")["text"].as_str().unwrap();
+        assert_eq!(clip_tsv, "SKU\tQty\nNV-9\t300");
+
+        let combo_val = client.eval(&tab.tag, "document.getElementById('combo-inp').value", false).await.unwrap();
+        assert_eq!(combo_val["value"], "Kyoto", "ARIA combobox down-drill must type into inner <input>");
+
+        let log_json: Value = serde_json::from_str(
+            client.eval(&tab.tag, "document.getElementById('log').textContent", false).await.unwrap()["value"].as_str().unwrap()
+        ).unwrap();
+        assert_eq!(log_json["html5Drop"], "PAYLOAD_42", "HTML5 drag must preserve custom DataTransfer MIME payload");
+        assert!(log_json["pointerMoves"].as_u64().unwrap_or(0) >= 8, "pointer drag must emit eased multi-step trajectory: {log_json}");
+        assert_eq!(log_json["city"], "Tokyo", "late-bound mid-batch target must click portal option appended after 2520 table nodes");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn trailing_wait_causal_absorption_click_type_coalescing_and_gpu_cursor() {
+        // 1. Pure unit checks for trailing_wait_start_index & same_pointer_target
+        assert_eq!(
+            trailing_wait_start_index(&[Step::Wait { ms: 500 }], true),
+            None,
+            "standalone wait must never be absorbed"
+        );
+        assert_eq!(
+            trailing_wait_start_index(
+                &[Step::Wait { ms: 300 }, Step::Wait { ms: 300 }],
+                true,
+            ),
+            None,
+            "pure waits without interactive step must never be absorbed"
+        );
+        assert_eq!(
+            trailing_wait_start_index(
+                &[
+                    Step::Click { id: Some(1), target: None, x: None, y: None, button: None, clicks: None },
+                    Step::Wait { ms: 1200 },
+                ],
+                false,
+            ),
+            None,
+            "no-view act must preserve exact wait sleep"
+        );
+        assert_eq!(
+            trailing_wait_start_index(
+                &[
+                    Step::Click { id: Some(1), target: None, x: None, y: None, button: None, clicks: None },
+                    Step::Wait { ms: 1200 },
+                ],
+                true,
+            ),
+            Some(1)
+        );
+
+        let pt = Some(LastPointerTarget { is_click: true, id: Some(7), x: 200.0, y: 100.0, nav_seq: 3 });
+        assert!(same_pointer_target(pt, false, 3, Some(7), Some((200.0, 100.0))));
+        assert!(same_pointer_target(pt, false, 3, None, Some((202.5, 101.5))));
+        assert!(!same_pointer_target(pt, false, 3, None, Some((210.0, 100.0))));
+        assert!(!same_pointer_target(pt, false, 4, Some(7), Some((200.0, 100.0))), "navigation seq bump invalidates pointer target");
+        assert!(!same_pointer_target(pt, true, 3, Some(7), Some((200.0, 100.0))), "loading invalidates pointer target");
+
+        // 2. Real Headless Chrome E2E check for causal wait absorption, [Click, Type] 1-click continuity, and GPU cursor!
+        let Some(chrome) = crate::browser::ext_ws::find_chrome() else {
+            return;
+        };
+        let html = r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>Fast Fluid E2E</title>
+<body style="margin:24px;font-family:sans-serif">
+  <input id="inp" placeholder="SearchBox" />
+  <button id="go">RunAsync</button>
+  <div id="out">idle</div>
+  <script>
+    const inp = document.getElementById('inp');
+    inp.dataset.clicks = '0';
+    inp.addEventListener('click', () => { inp.dataset.clicks = String(Number(inp.dataset.clicks) + 1); });
+    document.getElementById('go').addEventListener('click', () => {
+      setTimeout(() => { document.getElementById('out').textContent = 'SETTLED_FAST'; }, 55);
+    });
+  </script>
+</body></html>"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let body = html.to_string();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(&chrome);
+        cmd.arg("--headless=new")
+            .arg(format!("--user-data-dir={}", dir.path().display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg(format!("--window-size={HEADLESS_WINDOW_WIDTH},{HEADLESS_WINDOW_HEIGHT}"))
+            .arg("--force-device-scale-factor=1")
+            .arg("--remote-debugging-port=0")
+            .arg("about:blank");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let (ws_port, ws_path) = wait_debug_port(dir.path(), Instant::now()).await.unwrap();
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{ws_port}{ws_path}"), None).await.unwrap();
+
+        let tab = client.open_tab(&format!("http://127.0.0.1:{port}/")).await.unwrap();
+        let v1 = client.view(&tab.tag, &ViewOptions { screenshot: false, ..Default::default() }).await.unwrap();
+        let inp_id = v1.items.iter().find(|i| i["name"] == "SearchBox").unwrap()["id"].as_u64().unwrap() as u32;
+        let go_id = v1.items.iter().find(|i| i["name"] == "RunAsync").unwrap()["id"].as_u64().unwrap() as u32;
+
+        // A. [Click(inp_id), Type(inp_id, "fluid"), Click(go_id), Wait(1500)] ->
+        //    1) inp receives ONLY 1 click (not 2!),
+        //    2) trailing Wait(1500) settles causally in ~120-450ms (< 800ms, never burning 1500ms!),
+        //    3) observed text already contains "SETTLED_FAST"!
+        let t0 = Instant::now();
+        let res = client
+            .act(
+                &tab.tag,
+                &[
+                    Step::Click { id: Some(inp_id), target: None, x: None, y: None, button: None, clicks: None },
+                    Step::Type {
+                        text: "fluid".into(),
+                        id: Some(inp_id),
+                        target: None,
+                        x: None,
+                        y: None,
+                        clear: Some(true),
+                        submit: Some(false),
+                    },
+                    Step::Click { id: Some(go_id), target: None, x: None, y: None, button: None, clicks: None },
+                    Step::Wait { ms: 1500 },
+                ],
+                dir.path(),
+                Some(&ViewOptions { screenshot: false, ..Default::default() }),
+            )
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(res.ok, "act failed: {:?}", res.error);
+        assert!(elapsed < Duration::from_millis(850), "trailing Wait(1500) must absorb causally (<850ms), took {elapsed:?}");
+        assert!(res.view.as_ref().unwrap().text.contains("SETTLED_FAST"), "view text must reflect settled DOM");
+
+        let clicks = client
+            .eval(&tab.tag, "Number(document.getElementById('inp').dataset.clicks || 0)", false)
+            .await
+            .unwrap()["value"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(clicks, 1, "[Click(id), Type(id)] must NOT double-click the focused input");
+        let typed = client.eval(&tab.tag, "document.getElementById('inp').value", false).await.unwrap();
+        assert_eq!(typed["value"], "fluid");
+
+        // B. Standalone [Wait(240)] preserves exact sleep duration!
+        let t_wait = Instant::now();
+        let r_wait = client
+            .act(
+                &tab.tag,
+                &[Step::Wait { ms: 240 }],
+                dir.path(),
+                Some(&ViewOptions { screenshot: false, ..Default::default() }),
+            )
+            .await
+            .unwrap();
+        assert!(r_wait.ok);
+        assert!(t_wait.elapsed() >= Duration::from_millis(220), "standalone Wait(240) must sleep >= 220ms");
+
+        // C. Verify #__nova-cursor-host top-layer popover is mounted and virtual cursor tracks live coordinates
+        let host_check = client
+            .eval(&tab.tag, "(() => { const h = document.getElementById('__nova-cursor-host'); const p = globalThis.__novaBrowser?.cursor?.pos?.(); return Boolean(h && h.getAttribute('popover') === 'manual' && Array.isArray(p) && p.length === 2); })()", false)
+            .await
+            .unwrap();
+        assert_eq!(host_check["value"], true);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn real_headless_chrome_overlay_ranking_dismiss_closepoint_fadeout_and_wait_until_two_phase() {
+        let Some(chrome) = crate::browser::ext_ws::find_chrome() else {
+            return;
+        };
+        let html = r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>Overlay & WaitUntil E2E</title>
+<style>
+body{margin:0;padding:24px;font-family:system-ui,sans-serif;background:#f8fafc}
+main{min-height:680px;background:#f8fafc}
+#tip{position:fixed;left:80px;top:180px;width:450px;height:96px;background:#111827;color:#fff;border-radius:8px;padding:12px 36px 12px 14px;box-sizing:border-box;z-index:1070;box-shadow:0 8px 24px rgba(0,0,0,.28)}
+#tip-close{position:absolute;top:8px;right:8px;width:22px;height:22px;border:0;background:transparent;color:#fff;font-size:16px;cursor:pointer;line-height:22px}
+#sort-menu{position:absolute;left:600px;top:140px;width:209px;height:110px;margin:0;padding:6px 0;list-style:none;background:#fff;border:1px solid #cbd5e1;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.15);z-index:1050;box-sizing:border-box}
+#sort-menu li{padding:6px 12px;cursor:pointer;font-size:13px}
+#compact-menu{display:none;position:absolute;left:320px;top:160px;width:70px;height:72px;margin:0;padding:4px 0;list-style:none;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.15);z-index:1050;box-sizing:border-box}
+#compact-menu li{padding:6px 10px;cursor:pointer;font-size:13px}
+#fade-pop{display:none;position:fixed;left:280px;top:160px;width:360px;height:220px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.16);z-index:1050;padding:12px;box-sizing:border-box;opacity:1;transition:opacity 290ms linear}
+#fade-pop.closing{opacity:0}
+#chip-pop{display:none;position:fixed;left:280px;top:160px;width:400px;height:240px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.16);z-index:1050;padding:10px;box-sizing:border-box}
+.chip-row{display:flex;justify-content:flex-end;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:4px;background:#e0f2fe;border-radius:12px;padding:2px 8px;font-size:12px;height:24px}
+.chip button{border:0;background:transparent;cursor:pointer;width:16px;height:16px;padding:0}
+#status{margin-top:8px;font-weight:600}
+</style>
+<main id="main">
+  <div id="status">Loading</div>
+</main>
+<div id="tip">
+  <div>It shows aggregated value below across selected filters.</div>
+  <button id="tip-close" aria-label="Close">×</button>
+</div>
+<ul id="sort-menu">
+  <li>Revenue ($)</li>
+  <li>Downloads</li>
+  <li>DAU</li>
+</ul>
+<ul id="compact-menu">
+  <li>Day</li>
+  <li>Month</li>
+</ul>
+<div id="fade-pop">
+  <button id="fade-opt">Option A</button>
+</div>
+<div id="chip-pop">
+  <div class="chip-row">
+    <div class="chip"><span>United States</span><button id="chip-x" aria-label="Close">×</button></div>
+  </div>
+  <div style="margin-top:8px;display:flex;align-items:center">
+    <input id="pop-search" placeholder="Search" style="flex:1;height:28px" />
+    <span class="ant-input-clear-icon" aria-label="close-circle" style="cursor:pointer;width:18px;height:18px;text-align:center">×</span>
+  </div>
+</div>
+<script>
+document.getElementById('tip-close').addEventListener('click', () => {
+  document.getElementById('tip').style.display = 'none';
+});
+// Fade-out popover ignores Escape, fades over ~290ms on outside click!
+document.addEventListener('click', e => {
+  const fp = document.getElementById('fade-pop');
+  if (fp.style.display === 'block' && !fp.contains(e.target)) {
+    fp.classList.add('closing');
+    setTimeout(() => { fp.style.display = 'none'; fp.classList.remove('closing'); }, 300);
+  }
+});
+</script></html>"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let body = html.to_string();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(&chrome);
+        cmd.arg("--headless=new")
+            .arg(format!("--user-data-dir={}", dir.path().display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg(format!("--window-size={HEADLESS_WINDOW_WIDTH},{HEADLESS_WINDOW_HEIGHT}"))
+            .arg("--force-device-scale-factor=1")
+            .arg("--remote-debugging-port=0")
+            .arg("about:blank");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let (ws_port, ws_path) = wait_debug_port(dir.path(), Instant::now()).await.unwrap();
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{ws_port}{ws_path}"), None).await.unwrap();
+
+        let tab = client.open_tab(&format!("http://127.0.0.1:{port}/")).await.unwrap();
+
+        // 1. Multi-overlay ranking: smaller Sort By <ul> (209x110, z=1050) MUST beat larger passive tooltip (450x96, z=1070)!
+        let v1 = client.view(&tab.tag, &ViewOptions { screenshot: false, ..Default::default() }).await.unwrap();
+        let ov1 = v1.overlay.as_ref().expect("Sort By dropdown must be detected");
+        assert_eq!(ov1["kind"], "popover");
+        let ov1_w = ov1["rect"][2].as_f64().unwrap_or(0.0);
+        assert!((ov1_w - 209.0).abs() <= 4.0, "expected Sort By 209px width, got ov1={ov1}");
+        assert!(v1.items.iter().any(|i| i["inOverlay"] == true && i["name"] == "Revenue ($)"));
+
+        // 2. Hide Sort By menu -> persistent ×-only tooltip ignores Escape & outside click -> Step-3 closePoint closes it!
+        client.eval(&tab.tag, "document.getElementById('sort-menu').style.display='none'", false).await.unwrap();
+        let r_tip = client
+            .act(&tab.tag, &[Step::Dismiss], dir.path(), Some(&ViewOptions { screenshot: false, ..Default::default() }))
+            .await
+            .unwrap();
+        assert!(r_tip.ok, "dismiss tip failed: {:?}", r_tip.error);
+        assert_eq!(r_tip.dismissed, Some(true), "Step-3 closePoint must close persistent ×-only tooltip");
+        assert!(r_tip.actions.iter().any(|a| a.contains("close button")), "actions={:?}", r_tip.actions);
+        assert!(r_tip.view.as_ref().unwrap().overlay.is_none());
+
+        // 3. Compact 2-item Day/Month dropdown (70x72) detected as kind:"popover" with [overlay] items!
+        client.eval(&tab.tag, "document.getElementById('compact-menu').style.display='block'", false).await.unwrap();
+        let v_compact = client.view(&tab.tag, &ViewOptions { screenshot: false, ..Default::default() }).await.unwrap();
+        let ov_c = v_compact.overlay.as_ref().expect("compact 70x72 dropdown must be detected");
+        assert_eq!(ov_c["kind"], "popover");
+        assert!(v_compact.items.iter().any(|i| i["inOverlay"] == true && i["name"] == "Month"));
+        client.eval(&tab.tag, "document.getElementById('compact-menu').style.display='none'", false).await.unwrap();
+
+        // 4. Negative safety check: popover with top-right chip × and search input clear × MUST NOT expose closePoint!
+        client.eval(&tab.tag, "document.getElementById('chip-pop').style.display='block'", false).await.unwrap();
+        let chip_ov = client
+            .eval_in_frame(
+                &client.ensure_session(&tab.tag).await.unwrap(),
+                &client.ensure_session(&tab.tag).await.unwrap(),
+                &client.main_frame(&client.ensure_session(&tab.tag).await.unwrap()).unwrap(),
+                "__novaBrowser.overlayState()",
+            )
+            .await
+            .unwrap();
+        assert_eq!(chip_ov["open"], true);
+        assert!(chip_ov.get("closePoint").is_none() || chip_ov["closePoint"].is_null(), "chip/input × must NEVER become closePoint: {chip_ov}");
+        client.eval(&tab.tag, "document.getElementById('chip-pop').style.display='none'", false).await.unwrap();
+
+        // 5. 290ms CSS opacity fade-out popover -> opacity crosses 0.5 at ~145ms (within 240ms poll + settle reconcile)!
+        client.eval(&tab.tag, "document.getElementById('fade-pop').style.display='block'", false).await.unwrap();
+        let r_fade = client
+            .act(&tab.tag, &[Step::Dismiss], dir.path(), Some(&ViewOptions { screenshot: false, ..Default::default() }))
+            .await
+            .unwrap();
+        assert!(r_fade.ok);
+        assert_eq!(r_fade.dismissed, Some(true), "290ms fade-out must resolve dismissed:true inside 240ms poll / settle window");
+
+        // 6. wait_until contradiction { text: "Loading", goneText: "Loading", timeoutMs: 15000 }
+        //    (a) Loading disappears after 120ms -> two-phase finishes fast (< 1.5s, NOT 15s timeout)!
+        client.eval(&tab.tag, "setTimeout(() => { document.getElementById('status').textContent = 'Data Ready'; }, 120)", false).await.unwrap();
+        let t_w1 = Instant::now();
+        let r_w1 = client
+            .act(
+                &tab.tag,
+                &[Step::WaitUntil {
+                    selector: None,
+                    text: Some("Loading".into()),
+                    gone_text: Some("Loading".into()),
+                    url_contains: None,
+                    network_idle: None,
+                    timeout_ms: Some(15_000),
+                }],
+                dir.path(),
+                Some(&ViewOptions { screenshot: false, ..Default::default() }),
+            )
+            .await
+            .unwrap();
+        assert!(r_w1.ok, "two-phase wait_until failed: {:?}", r_w1.error);
+        assert!(t_w1.elapsed() < Duration::from_millis(2000), "must not deadlock 15s, took {:?}", t_w1.elapsed());
+
+        //    (b) Loading is ALREADY gone -> Phase 1 bounded <=600ms (non-fatal) -> Phase 2 completes immediately!
+        let t_w2 = Instant::now();
+        let r_w2 = client
+            .act(
+                &tab.tag,
+                &[Step::WaitUntil {
+                    selector: None,
+                    text: Some("Loading".into()),
+                    gone_text: Some("Loading".into()),
+                    url_contains: None,
+                    network_idle: None,
+                    timeout_ms: Some(15_000),
+                }],
+                dir.path(),
+                Some(&ViewOptions { screenshot: false, ..Default::default() }),
+            )
+            .await
+            .unwrap();
+        assert!(r_w2.ok, "already-gone two-phase wait_until failed: {:?}", r_w2.error);
+        assert!(t_w2.elapsed() < Duration::from_millis(2000), "already-gone must complete promptly, took {:?}", t_w2.elapsed());
+
+        let _ = child.kill();
+        let _ = child.wait();
+        server.abort();
+    }
+
+    #[test]
+    fn reconcile_trailing_dismiss_updates_log_and_flag_only_when_target_overlay_closed() {
+        let initial_ov = json!({ "open": true, "kind": "popover", "rect": [300, 140, 420, 300] });
+        let pending = PendingDismiss { action_idx: 1, initial_ov };
+
+        // 1. Target popover finished unmounting before observe() -> reconciled to settled message + dismissed=true
+        let mut actions = vec![
+            "clicked [131] \"United States\"".to_string(),
+            "dismiss: overlay remained open after Escape and inert click (dismissed: false)".to_string(),
+        ];
+        let mut dismissed = Some(false);
+        assert!(reconcile_trailing_dismiss(Some(&pending), &mut actions, &mut dismissed, None));
+        assert_eq!(actions[1], DISMISS_RECONCILED_LOG);
+        assert_eq!(dismissed, Some(true));
+
+        // 2. Target popover still open at same rect -> MUST remain dismissed: false!
+        let mut actions_open = vec![
+            "clicked [131] \"United States\"".to_string(),
+            "dismiss: overlay remained open after Escape and inert click (dismissed: false)".to_string(),
+        ];
+        let mut dismissed_open = Some(false);
+        let same_ov = json!({ "kind": "popover", "rect": [302, 140, 420, 300] });
+        assert!(!reconcile_trailing_dismiss(Some(&pending), &mut actions_open, &mut dismissed_open, Some(&same_ov)));
+        assert!(actions_open[1].contains("(dismissed: false)"));
+        assert_eq!(dismissed_open, Some(false));
+
+        // 3. Target popover closed and revealed an underlying passive tooltip (different kind/rect) -> reconciled!
+        let mut actions_switched = vec![
+            "clicked [131] \"United States\"".to_string(),
+            "dismiss: overlay remained open after Escape and inert click (dismissed: false)".to_string(),
+        ];
+        let mut dismissed_switched = Some(false);
+        let tip_ov = json!({ "kind": "tooltip", "rect": [958, 148, 450, 96] });
+        assert!(reconcile_trailing_dismiss(Some(&pending), &mut actions_switched, &mut dismissed_switched, Some(&tip_ov)));
+        assert_eq!(actions_switched[1], DISMISS_RECONCILED_LOG);
+        assert_eq!(dismissed_switched, Some(true));
+    }
+
+    #[test]
+    fn collect_hidden_ax_node_ids_propagates_hidden_and_hidden_root_without_dropping_disabled() {
+        let nodes = vec![
+            json!({ "nodeId": "1", "role": { "value": "RootWebArea" } }),
+            json!({
+                "nodeId": "2",
+                "parentId": "1",
+                "ignored": true,
+                "properties": [{ "name": "hiddenRoot", "value": { "type": "boolean", "value": true } }]
+            }),
+            json!({ "nodeId": "3", "parentId": "2", "role": { "value": "radio" }, "name": { "value": "Excluding Store Fees" } }),
+            json!({ "nodeId": "4", "parentId": "3", "role": { "value": "textbox" }, "name": { "value": "Select date" } }),
+            json!({
+                "nodeId": "5",
+                "parentId": "1",
+                "role": { "value": "button" },
+                "properties": [{ "name": "hidden", "value": { "type": "boolean", "value": true } }]
+            }),
+            json!({
+                "nodeId": "6",
+                "parentId": "1",
+                "role": { "value": "button" },
+                "properties": [{ "name": "disabled", "value": { "type": "boolean", "value": true } }]
+            }),
+            // Cycle guard test
+            json!({ "nodeId": "7", "parentId": "8", "role": { "value": "button" } }),
+            json!({ "nodeId": "8", "parentId": "7", "role": { "value": "group" } }),
+        ];
+        let hidden = collect_hidden_ax_node_ids(&nodes);
+        assert!(hidden.contains("2"));
+        assert!(hidden.contains("3"), "child of hiddenRoot must be hidden");
+        assert!(hidden.contains("4"), "grandchild of hiddenRoot must be hidden");
+        assert!(hidden.contains("5"), "direct hidden node must be hidden");
+        assert!(!hidden.contains("6"), "visible disabled button must not be dropped");
+        assert!(!hidden.contains("7"), "cycle without hidden must terminate and stay visible");
+    }
+
+    #[test]
+    fn filter_and_rank_network_entries_deprioritizes_query_only_and_204_beacons_with_fallbacks() {
+        let api_chart = json!({ "requestId": "1", "method": "GET", "url": "https://api.example/v1/chart/downloads?month=2026-05", "type": "Fetch", "status": 200 });
+        let opt_chart = json!({ "requestId": "2", "method": "OPTIONS", "url": "https://api.example/v1/chart/downloads", "type": "Preflight", "status": 204 });
+        let del_chart_204 = json!({ "requestId": "3", "method": "DELETE", "url": "https://api.example/v1/chart/42", "type": "Fetch", "status": 204 });
+        let gql_query_200 = json!({ "requestId": "4", "method": "POST", "url": "https://api.example/graphql?op=chartSeries", "type": "Fetch", "status": 200 });
+        let rum_204_a = json!({ "requestId": "5", "method": "POST", "url": "https://rum.example/collect?from=https%3A%2F%2Fapp.example%2Fdash%3Fchart_type%3Dbar", "type": "Ping", "status": 204 });
+        let rum_204_b = json!({ "requestId": "6", "method": "GET", "url": "https://rum.example/t?ref=chart_type=bar", "type": "Fetch", "status": 204 });
+        let real_other = json!({ "requestId": "7", "method": "GET", "url": "https://api.example/v1/downloads/top", "type": "XHR", "status": 200 });
+
+        // 1. Base non-204 match beats query-only, 204 beacons, and OPTIONS preflights.
+        let all = vec![&api_chart, &opt_chart, &del_chart_204, &gql_query_200, &rum_204_a, &rum_204_b, &real_other];
+        let r1 = filter_and_rank_network_entries(&all, Some("chart"), None, 100);
+        assert_eq!(r1["total"], 1);
+        assert_eq!(r1["rawTotal"], 6);
+        assert_eq!(r1["omittedQueryOnly"], 3);
+        assert_eq!(r1["omittedBeacons"], 4);
+        assert_eq!(r1["items"][0]["requestId"], "1");
+
+        // 2. When no base non-204 match exists, non-204 query match still beats 204 RUM pings.
+        let only_query = vec![&gql_query_200, &rum_204_a, &rum_204_b];
+        let r2 = filter_and_rank_network_entries(&only_query, Some("chart"), None, 100);
+        assert_eq!(r2["total"], 1);
+        assert_eq!(r2["rawTotal"], 3);
+        assert_eq!(r2["omittedBeacons"], 2);
+        assert_eq!(r2["queryOnlyFallback"], true);
+        assert_eq!(r2["items"][0]["requestId"], "4");
+
+        // 3. Base 204 (e.g. REST DELETE) + non-204 query match both survive ahead of query-only 204 beacons (base first).
+        let mid = vec![&gql_query_200, &del_chart_204, &rum_204_a, &opt_chart];
+        let r3 = filter_and_rank_network_entries(&mid, Some("chart"), None, 1);
+        assert_eq!(r3["total"], 2);
+        assert_eq!(r3["items"].as_array().unwrap().len(), 1);
+        assert_eq!(r3["items"][0]["requestId"], "3", "base-matched entry takes priority under tight limit");
+
+        // 4. When ONLY query-only 204 beacons match, fall back so nothing is lost and attach non-beacon sampleUrls!
+        let only_rum = vec![&real_other, &rum_204_a, &rum_204_b];
+        let r4 = filter_and_rank_network_entries(&only_rum, Some("chart"), None, 100);
+        assert_eq!(r4["total"], 2);
+        assert_eq!(r4["queryOnlyFallback"], true);
+        assert_eq!(r4["sampleUrls"], json!(["https://api.example/v1/downloads/top"]));
+
+        // 5. Empty query preserves unfiltered entries verbatim.
+        let r5 = filter_and_rank_network_entries(&only_rum, None, None, 100);
+        assert_eq!(r5["total"], 3);
+        assert!(r5.get("rawTotal").is_none());
+    }
+
+    #[test]
+    fn strip_url_hash_strips_anchors_but_preserves_spa_hash_routes() {
+        assert_eq!(strip_url_hash("https://example.com/page#"), "https://example.com/page");
+        assert_eq!(strip_url_hash("https://example.com/page#section-2"), "https://example.com/page");
+        assert_eq!(strip_url_hash("https://example.com/page"), "https://example.com/page");
+        assert_eq!(strip_url_hash("https://example.com/#/list"), "https://example.com/#/list");
+        assert_eq!(strip_url_hash("https://example.com/#!/home"), "https://example.com/#!/home");
+        assert_eq!(strip_url_hash("https://example.com/#tab?a=1"), "https://example.com/#tab?a=1");
+        assert_eq!(strip_url_hash("https://example.com/#view=grid"), "https://example.com/#view=grid");
     }
 }

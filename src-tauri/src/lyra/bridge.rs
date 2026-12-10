@@ -504,7 +504,7 @@ async fn handle_prompt(
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let resolved = Resolved {
+    let mut resolved = Resolved {
         thinking_level,
         ..resolved
     };
@@ -539,6 +539,13 @@ async fn handle_prompt(
             .map(|scene| (scene, state.scene_models(scene).into_iter().map(|(_, model)| model).collect())).collect::<Vec<_>>()))
     });
     let desktop = routing.is_some() || auto.as_ref().is_none_or(crate::AutoScope::desktop);
+    if desktop {
+        resolved
+            .model
+            .extra_options
+            .entry("visualWireMode")
+            .or_insert_with(|| json!("ephemeral_tail"));
+    }
     let shell = (!read_only).then(prompt::detect_shell);
     // Epic / Legend 都是 DeepSeek Flash 的 max 档 + 牛提示词；只有 Legend 直接开放并行分身，不看关键字配置。
     let boosted = prompt::boost(&resolved.model.id, resolved.thinking_level.as_deref()).is_some();
@@ -620,8 +627,9 @@ async fn handle_prompt(
                 }
             }
         }
-        // ACP（模型主动压缩）取代 Lyra 自动摘要折叠，设置里可切回 legacy。
-        let acp = settings.context_compaction == crate::settings::ContextCompaction::Acp;
+        // ACP（模型主动压缩）取代 Lyra 自动摘要折叠；短生命周期 minimal 自动化档跳过 ACP_GUIDE 省 ~1800 prompt tokens，回退自动压缩。
+        let acp = minimal_scope.is_none()
+            && settings.context_compaction == crate::settings::ContextCompaction::Acp;
         if acp {
             tools.extend(acp_tools());
             system_prompt.push_str(crate::lyra::context::ACP_GUIDE);

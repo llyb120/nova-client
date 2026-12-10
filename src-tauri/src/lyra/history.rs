@@ -49,38 +49,58 @@ impl History {
     }
 }
 
-/// Only the model projection rolls off old DOM/UIA control lists; canonical history and documentPath stay intact.
+/// Minimum recent untrimmed DOM/UIA observations preserved per tab/stream when batch eviction fires.
+const KEEP_RECENT_DOM: usize = 2;
+/// Maximum active untrimmed DOM/UIA observations kept per tab/stream before batch eviction triggers.
+/// While a bucket holds `<= MAX_ACTIVE_DOM` untrimmed entries, zero historical messages are mutated,
+/// preserving LLM prompt KV-cache prefix stability across consecutive turns.
+const MAX_ACTIVE_DOM: usize = 8;
+/// Batch eviction quantum (`MAX_ACTIVE_DOM + 1 - KEEP_RECENT_DOM = 7`): once a bucket reaches 9
+/// active entries, the oldest 7 are evicted together down to 2 so the next 6 consecutive turns stay
+/// byte-identical in the prefix. Because the step equals `9 - 2`, stateless canonical projections and
+/// incremental projections over already-trimmed history produce identical outputs.
+const DOM_EVICT_BATCH: usize = MAX_ACTIVE_DOM + 1 - KEEP_RECENT_DOM;
+
+fn dom_evict_count(active_count: usize) -> usize {
+    if active_count <= MAX_ACTIVE_DOM {
+        0
+    } else {
+        ((active_count - KEEP_RECENT_DOM) / DOM_EVICT_BATCH) * DOM_EVICT_BATCH
+    }
+}
+
+fn split_acp_tag(text: &str) -> (&str, &str) {
+    // ACP tags the first text part before provider normalization.
+    let tagged = text.split_once("] ").filter(|(tag, _)| {
+        tag.strip_prefix("[m")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    });
+    tagged.map_or(("", text), |(tag, body)| (&text[..tag.len() + 2], body))
+}
+
+/// Only the model projection rolls off old DOM/UIA control lists (in KV-cache-friendly batches);
+/// canonical history and documentPath stay intact.
 fn trim_browser_dom(messages: &mut [Value]) {
-    let mut seen = std::collections::HashMap::<String, usize>::new();
-    for message in messages.iter_mut().rev() {
+    let mut buckets = std::collections::HashMap::<String, Vec<(usize, usize, bool, usize, Value)>>::new();
+    for (mi, message) in messages.iter().enumerate() {
         if message["role"] != "toolResult" { continue; }
         let Some(tool_name) = message["toolName"].as_str() else { continue; };
         let is_browser = crate::browser::tools::is_tool(tool_name);
         let is_jianlai = crate::jianlai_tools::is_tool(tool_name);
         if !is_browser && !is_jianlai { continue; }
-        let Some(parts) = message["content"].as_array_mut() else { continue; };
-        let mut omitted = false;
-        for part in parts.iter_mut().filter(|p| p["type"] == "text") {
+        let Some(parts) = message["content"].as_array() else { continue; };
+        for (pi, part) in parts.iter().enumerate() {
+            if part["type"] != "text" { continue; }
             let Some(text) = part["text"].as_str() else { continue; };
-            // ACP tags the first text part before provider normalization.
-            let tagged = text.split_once("] ").filter(|(tag, _)| tag.strip_prefix("[m")
-                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())));
-            let (prefix, body) = tagged.map_or(("", text), |(tag, body)| (&text[..tag.len() + 2], body));
-            let Ok(mut result) = serde_json::from_str::<Value>(body) else { continue; };
+            let (prefix, body) = split_acp_tag(text);
+            let Ok(result) = serde_json::from_str::<Value>(body) else { continue; };
             if is_browser {
                 let Some(tab) = result["tab"].as_str().or_else(|| result["tabTag"].as_str()).filter(|s| !s.is_empty()) else { continue; };
                 let has_old_dom = result["pages"].as_array().is_some_and(|p| !p.is_empty());
                 let has_new_dom = result["elements"].is_string() || result["text"].is_string();
                 if !has_old_dom && !has_new_dom { continue; }
-                let count = seen.entry(format!("browser:{tab}")).or_default();
-                *count += 1;
-                if *count <= 2 { continue; }
-                if let Some(obj) = result.as_object_mut() {
-                    obj.remove("pages");
-                    obj.remove("elements");
-                    obj.remove("text");
-                }
-                result["domOmitted"] = json!("该标签仅保留最近两次 DOM；旧观察正文已省略。");
+                let key = format!("browser:{tab}");
+                buckets.entry(key).or_default().push((mi, pi, true, prefix.len(), result));
             } else {
                 let has_controls = result["elements"].is_string()
                     || result["items"].as_array().is_some_and(|a| !a.is_empty());
@@ -91,22 +111,38 @@ fn trim_browser_dom(messages: &mut [Value]) {
                     .and_then(|i| i["frameStream"].as_str().or_else(|| i["imageId"].as_str()))
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| result["windowId"].as_u64().map(|w| format!("win-{w}")))
+                    .or_else(|| result["windowId"].as_u64().map(|w| format!("window-{w}")))
                     .unwrap_or_else(|| "desktop".to_string());
-                let count = seen.entry(format!("jianlai:{stream}")).or_default();
-                *count += 1;
-                if *count <= 2 { continue; }
+                buckets.entry(format!("jianlai:{stream}")).or_default().push((mi, pi, false, prefix.len(), result));
+            }
+        }
+    }
+
+    for mut entries in buckets.into_values() {
+        let evict = dom_evict_count(entries.len());
+        if evict == 0 { continue; }
+        for (mi, pi, is_browser, prefix_len, mut result) in entries.drain(..evict) {
+            if is_browser {
+                if let Some(obj) = result.as_object_mut() {
+                    obj.remove("pages");
+                    obj.remove("elements");
+                    obj.remove("text");
+                }
+                result["domOmitted"] = json!("[DOM 已裁剪] 历史观察正文已省略。");
+            } else {
                 if let Some(obj) = result.as_object_mut() {
                     obj.remove("elements");
                     obj.remove("items");
                 }
-                result["elementsOmitted"] = json!("仅保留最近两次桌面控件清单；旧控件列表已省略。");
+                result["elementsOmitted"] = json!("[控件清单已裁剪] 历史桌面控件列表已省略。");
             }
-            part["text"] = json!(format!("{prefix}{result}"));
-            omitted = true;
-        }
-        if omitted {
-            if let Some(details) = message["details"].as_object_mut() {
+            let prefix = messages[mi]["content"][pi]["text"]
+                .as_str()
+                .and_then(|s| s.get(..prefix_len))
+                .unwrap_or("");
+            let updated = format!("{prefix}{result}");
+            messages[mi]["content"][pi]["text"] = json!(updated);
+            if let Some(details) = messages[mi]["details"].as_object_mut() {
                 details.remove("pages");
                 details.remove("elements");
                 details.remove("items");
@@ -255,9 +291,15 @@ mod tests {
             "status":"needs_review","reason":"partial input","completedActions":1,"value":{"count":7},
             "images":[{"imageId":id,"path":format!("{id}.webp"),"frameStream":format!("{tab}:viewport")} ]});
         let results = vec![
-            ("chrome", observed("C1", "old")),
+            ("chrome", observed("C1", "old-0")),
             ("chrome_inspect", observed("C2", "other-tab")),
             ("jianlai", observed("C1", "other-tool")),
+            ("chrome_inspect", observed("C1", "old-1")),
+            ("chrome_act", observed("C1", "old-2")),
+            ("chrome_act", observed("C1", "old-3")),
+            ("chrome_act", observed("C1", "old-4")),
+            ("chrome_act", observed("C1", "old-5")),
+            ("chrome_act", observed("C1", "old-6")),
             ("chrome_inspect", observed("C1", "middle")),
             ("chrome_evaluate", json!({"tabTag":"C1","status":"executed","value":"readback"})),
             ("chrome_act", observed("C1", "new")),
@@ -274,25 +316,145 @@ mod tests {
         let projected = History::for_prompt(&canonical);
         assert_eq!(canonical, before);
         assert_eq!(projected.len(), canonical.len());
-        let old: Value = serde_json::from_str(projected[1]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert!(old.get("pages").is_none() && old["domOmitted"].is_string());
-        for key in ["tabTag","snapshotId","documentPath","status","reason","completedActions","value","images"] {
-            assert_eq!(old[key], results[0].1[key], "{key}");
+        // 9 active C1 observations exceed MAX_ACTIVE_DOM (8): oldest 7 (indices 0, 3..=8) batch-evict, leaving middle & new.
+        let evicted_calls = [0usize, 3, 4, 5, 6, 7, 8];
+        for &call_idx in &evicted_calls {
+            let mi = call_idx * 2 + 1;
+            let trimmed: Value = serde_json::from_str(projected[mi]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(trimmed.get("pages").is_none() && trimmed["domOmitted"].is_string(), "call {call_idx}");
+            for key in ["tabTag","snapshotId","documentPath","status","reason","completedActions","value","images"] {
+                assert_eq!(trimmed[key], results[call_idx].1[key], "call {call_idx} {key}");
+            }
+            assert!(projected[mi]["details"].get("pages").is_none(), "call {call_idx}");
+            assert_eq!(projected[mi]["details"]["images"], canonical[mi]["details"]["images"]);
         }
-        assert!(projected[1]["details"].get("pages").is_none());
-        assert_eq!(projected[1]["details"]["images"], canonical[1]["details"]["images"]);
-        assert_eq!(projected[2..], canonical[2..], "other tabs/tools, latest two DOMs and script values stay intact");
-        assert_eq!(History::for_prompt(&projected), projected);
+        for call_idx in 0..results.len() {
+            if evicted_calls.contains(&call_idx) { continue; }
+            let mi = call_idx * 2 + 1;
+            assert_eq!(projected[mi], canonical[mi], "other tabs/tools, latest two DOMs and script values stay intact (call {call_idx})");
+        }
+        assert_eq!(History::for_prompt(&projected), projected, "batch trim is idempotent");
+        let old: Value = serde_json::from_str(projected[1]["content"][0]["text"].as_str().unwrap()).unwrap();
         let mut tagged = canonical.clone();
         for i in (1..tagged.len()).step_by(2) {
             tagged[i]["content"][0]["text"] = json!(format!("[m{i:05}] {}", tagged[i]["content"][0]["text"].as_str().unwrap()));
         }
         let tagged_view = History::for_prompt(&tagged);
         assert_eq!(tagged_view[1]["content"][0]["text"], format!("[m00001] {old}"));
-        assert_eq!(tagged_view[2..], tagged[2..]);
+        assert_eq!(tagged_view[19..], tagged[19..], "kept tail preserves ACP tags verbatim");
+        // Corrupting 1 of the 9 C1 entries drops active count to 8 (<= MAX_ACTIVE_DOM), so 0 entries are mutated.
         let mut malformed = canonical.clone();
         malformed[1]["content"][0]["text"] = json!("not JSON");
         assert_eq!(History::for_prompt(&malformed), malformed);
+    }
+
+    #[test]
+    fn prompt_batch_evicts_browser_dom_preserving_kv_cache_prefix() {
+        assert_eq!(
+            (0..=23).map(dom_evict_count).collect::<Vec<_>>(),
+            vec![
+                0, 0, 0, 0, 0, 0, 0, 0, 0, // 0..=8
+                7, 7, 7, 7, 7, 7, 7,       // 9..=15
+                14, 14, 14, 14, 14, 14, 14, // 16..=22
+                21,                         // 23
+            ]
+        );
+        let dom_obs = |tab: &str, turn: usize| json!({
+            "ok": true,
+            "tab": tab,
+            "snapshotId": format!("{tab}-s{turn}"),
+            "url": format!("https://example.test/{tab}/{turn}"),
+            "elements": format!("[{turn}] button \"Item {turn}\" @(100,200)"),
+            "text": format!("page text {turn}"),
+            "images": [{"imageId": format!("img-{turn}"), "path": format!("{tab}-{turn}.jpg"), "frameStream": format!("{tab}:viewport")}]
+        });
+        let push_turn = |buf: &mut Vec<Value>, id: usize, tab: &str, turn: usize| {
+            let r = dom_obs(tab, turn);
+            buf.push(json!({"role":"assistant","content":[{"type":"toolCall","id":format!("c{id}"),"name":"browser_act","arguments":{}}]}));
+            buf.push(json!({"role":"toolResult","toolCallId":format!("c{id}"),"toolName":"browser_act",
+                "content":[{"type":"text","text":r.to_string()}],"details":r}));
+        };
+        let is_trimmed = |msg: &Value| -> bool {
+            let v: Value = serde_json::from_str(msg["content"][0]["text"].as_str().unwrap()).unwrap();
+            v.get("elements").is_none()
+                && v.get("text").is_none()
+                && v["domOmitted"].is_string()
+                && msg["details"].get("elements").is_none()
+                && msg["details"].get("text").is_none()
+        };
+
+        let mut canonical = Vec::new();
+        let mut prev_projected = Vec::new();
+        // Turns 1..=8: ZERO prefix mutations (byte-identical growing history).
+        for t in 1..=8 {
+            push_turn(&mut canonical, t, "T1", t);
+            let projected = History::for_prompt(&canonical);
+            assert_eq!(projected, canonical, "turn {t} must perform 0 mutations");
+            assert_eq!(&projected[..prev_projected.len()], prev_projected.as_slice(), "turn {t} prefix mismatch");
+            prev_projected = projected;
+        }
+
+        // Turn 9: single batch trim evicts oldest 7 (turns 1..=7) and keeps newest 2 (turns 8, 9).
+        push_turn(&mut canonical, 9, "T1", 9);
+        let proj_9 = History::for_prompt(&canonical);
+        for t in 1..=7 {
+            let mi = (t - 1) * 2 + 1;
+            assert!(is_trimmed(&proj_9[mi]), "turn {t} should be trimmed on turn 9");
+            let v: Value = serde_json::from_str(proj_9[mi]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(v["snapshotId"], format!("T1-s{t}"));
+            assert_eq!(v["ok"], true);
+            assert_eq!(proj_9[mi]["details"]["images"], canonical[mi]["details"]["images"]);
+        }
+        for t in 8..=9 {
+            let mi = (t - 1) * 2 + 1;
+            assert_eq!(proj_9[mi], canonical[mi], "turn {t} must remain untrimmed on turn 9");
+        }
+
+        // Interleave turns 10..=15 (covering 10..=14 and 15): ZERO further mutations on previously kept or trimmed messages,
+        // both when projecting from canonical history AND when projecting incrementally over already-trimmed history.
+        let mut prev_canonical_proj = proj_9.clone();
+        let mut incremental = proj_9.clone();
+        for t in 10..=15 {
+            push_turn(&mut canonical, t, "T1", t);
+            let projected = History::for_prompt(&canonical);
+            assert_eq!(
+                &projected[..prev_canonical_proj.len()],
+                prev_canonical_proj.as_slice(),
+                "turn {t} must not mutate any prefix message"
+            );
+            assert_eq!(projected[projected.len() - 1], canonical[canonical.len() - 1]);
+
+            push_turn(&mut incremental, t, "T1", t);
+            let inc_proj = History::for_prompt(&incremental);
+            assert_eq!(inc_proj, incremental, "already-trimmed messages must not be double-counted at turn {t}");
+            assert_eq!(inc_proj, projected, "incremental projection must match canonical at turn {t}");
+            incremental = inc_proj;
+            prev_canonical_proj = projected;
+        }
+
+        // Turn 16: second batch trim evicts turns 8..=14 (total 14 trimmed), keeps turns 15..=16,
+        // and leaves previously evicted turns 1..=7 byte-identical.
+        push_turn(&mut canonical, 16, "T1", 16);
+        push_turn(&mut incremental, 16, "T1", 16);
+        let proj_16 = History::for_prompt(&canonical);
+        let inc_16 = History::for_prompt(&incremental);
+        assert_eq!(inc_16, proj_16, "second batch eviction must match between canonical and incremental");
+        assert_eq!(&proj_16[..14], &proj_9[..14], "turns 1..=7 stay byte-identical across second eviction");
+        for t in 1..=14 {
+            assert!(is_trimmed(&proj_16[(t - 1) * 2 + 1]), "turn {t} should be trimmed on turn 16");
+        }
+        for t in 15..=16 {
+            let mi = (t - 1) * 2 + 1;
+            assert_eq!(proj_16[mi], canonical[mi], "turn {t} must remain untrimmed on turn 16");
+        }
+
+        // Multi-tab isolation: T2 with 5 DOM turns stays untouched alongside evicted T1.
+        let mut multi = canonical[..18].to_vec(); // 9 T1 turns
+        for t in 1..=5 {
+            push_turn(&mut multi, 100 + t, "T2", t);
+        }
+        let multi_proj = History::for_prompt(&multi);
+        assert_eq!(&multi_proj[18..], &multi[18..], "T2 bucket below MAX_ACTIVE_DOM stays untouched");
     }
 
     #[test]
@@ -301,26 +463,105 @@ mod tests {
             "snapshotId": id,
             "status": "executed",
             "elements": format!("[1] Button \"{id}\" @(100,80)"),
+            "items": [{"id": 1, "name": id}],
             "images": [{"imageId": stream, "frameStream": stream, "path": format!("{id}.jpg")}]
         });
-        let results = [
+        let mut results = vec![
             ("jianlai_view", obs("monitor-1", "s1")),
             ("jianlai_view", obs("monitor-2", "s2-other")),
             ("jianlai_act", obs("monitor-1", "s2")),
             ("jianlai_act", obs("monitor-1", "s3")),
         ];
-        let mut canonical = Vec::new();
-        for (i, (tool, r)) in results.iter().enumerate() {
-            canonical.push(json!({"role":"assistant","content":[{"type":"toolCall","id":i.to_string(),"name":tool,"arguments":{}}]}));
-            canonical.push(json!({"role":"toolResult","toolCallId":i.to_string(),"toolName":tool,
-                "content":[{"type":"text","text":r.to_string()}],"details":r}));
+        let build = |items: &[(&str, Value)]| {
+            let mut canonical = Vec::new();
+            for (i, (tool, r)) in items.iter().enumerate() {
+                canonical.push(json!({"role":"assistant","content":[{"type":"toolCall","id":i.to_string(),"name":tool,"arguments":{}}]}));
+                canonical.push(json!({"role":"toolResult","toolCallId":i.to_string(),"toolName":tool,
+                    "content":[{"type":"text","text":r.to_string()}],"details":r}));
+            }
+            canonical
+        };
+        // <= MAX_ACTIVE_DOM (3 entries on monitor-1): 0 mutations.
+        let under = build(&results);
+        assert_eq!(History::for_prompt(&under), under);
+
+        // Reach 9 entries on monitor-1: oldest 7 batch-evict, newest 2 and monitor-2 stay intact.
+        for n in 4..=9 {
+            results.push(("jianlai_act", obs("monitor-1", &format!("s{n}"))));
         }
+        let canonical = build(&results);
         let projected = History::for_prompt(&canonical);
-        let oldest: Value = serde_json::from_str(projected[1]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert!(oldest.get("elements").is_none() && oldest["elementsOmitted"].is_string());
-        assert_eq!(oldest["snapshotId"], "s1");
-        assert!(projected[1]["details"].get("elements").is_none());
-        assert_eq!(projected[2..], canonical[2..], "other monitors and latest two control lists stay intact");
+        for &call_idx in &[0usize, 2, 3, 4, 5, 6, 7] {
+            let mi = call_idx * 2 + 1;
+            let trimmed: Value = serde_json::from_str(projected[mi]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(trimmed.get("elements").is_none() && trimmed.get("items").is_none() && trimmed["elementsOmitted"].is_string());
+            assert!(projected[mi]["details"].get("elements").is_none() && projected[mi]["details"].get("items").is_none());
+        }
+        assert_eq!(projected[3], canonical[3], "other monitor stays intact");
+        assert_eq!(projected[17], canonical[17], "second-newest monitor-1 stays intact");
+        assert_eq!(projected[19], canonical[19], "newest monitor-1 stays intact");
+    }
+
+    #[test]
+    fn prompt_unifies_jianlai_elements_only_and_wgc_window_stream_buckets() {
+        let wgc_obs = |win_id: u64, sid: &str| json!({
+            "snapshotId": sid,
+            "windowId": win_id,
+            "status": "executed",
+            "elements": format!("[1] 按钮 \"{sid}\" @(324,313)"),
+            "images": [{
+                "imageId": format!("window-{win_id}"),
+                "frameStream": format!("window-{win_id}"),
+                "path": format!("{sid}.jpg")
+            }]
+        });
+        let elements_only_obs = |win_id: u64, sid: &str| json!({
+            "snapshotId": sid,
+            "windowId": win_id,
+            "status": "executed",
+            "feedbackMode": "elements",
+            "elements": format!("[1] 按钮 \"{sid}\" @(324,313)")
+        });
+        let build = |items: &[(&str, Value)]| {
+            let mut canonical = Vec::new();
+            for (i, (tool, r)) in items.iter().enumerate() {
+                canonical.push(json!({"role":"assistant","content":[{"type":"toolCall","id":format!("jw{i}"),"name":tool,"arguments":{}}]}));
+                canonical.push(json!({"role":"toolResult","toolCallId":format!("jw{i}"),"toolName":tool,
+                    "content":[{"type":"text","text":r.to_string()}],"details":r}));
+            }
+            canonical
+        };
+
+        // 8 mixed turns (4 WGC + 4 feedback="elements") on windowId=920184 + 1 on windowId=777 -> 0 evictions yet!
+        let mut seq = vec![
+            ("jianlai_view", wgc_obs(920184, "w1")),
+            ("jianlai_act", elements_only_obs(920184, "w2")),
+            ("jianlai_view", elements_only_obs(777, "other-win")),
+            ("jianlai_act", wgc_obs(920184, "w3")),
+            ("jianlai_act", elements_only_obs(920184, "w4")),
+            ("jianlai_act", wgc_obs(920184, "w5")),
+            ("jianlai_act", elements_only_obs(920184, "w6")),
+            ("jianlai_act", wgc_obs(920184, "w7")),
+            ("jianlai_act", elements_only_obs(920184, "w8")),
+        ];
+        let under = build(&seq);
+        assert_eq!(History::for_prompt(&under), under, "8 unified window-920184 observations must perform 0 mutations");
+
+        // 9th observation on windowId=920184 (via feedback="elements") triggers single stepped batch eviction of oldest 7!
+        seq.push(("jianlai_act", elements_only_obs(920184, "w9")));
+        let canonical = build(&seq);
+        let projected = History::for_prompt(&canonical);
+        for &call_idx in &[0usize, 1, 3, 4, 5, 6, 7] {
+            let mi = call_idx * 2 + 1;
+            let v: Value = serde_json::from_str(projected[mi]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(
+                v.get("elements").is_none() && v["elementsOmitted"].is_string(),
+                "call_idx={call_idx} should be evicted in unified jianlai:window-920184 bucket"
+            );
+        }
+        assert_eq!(projected[5], canonical[5], "unrelated window-777 observation must stay untouched");
+        assert_eq!(projected[17], canonical[17], "8th window-920184 observation stays untrimmed");
+        assert_eq!(projected[19], canonical[19], "9th window-920184 observation stays untrimmed");
     }
 
     #[test]
