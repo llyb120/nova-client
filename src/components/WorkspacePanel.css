@@ -177,7 +177,11 @@
 :root[data-theme="gujian-light"] .workspace-code { --code-keyword: #a8372c; --code-string: #257350; --code-number: #9c6518; --code-type: #246e68; --code-function: #7e531d; }
 :root[data-theme="nanyuan-dark"] .workspace-code { --code-keyword: #d48d94; --code-string: #87c2a7; --code-number: #dec38e; --code-type: #7dbbb0; --code-function: #9bc4d8; }
 :root[data-theme="nanyuan-light"] .workspace-code { --code-keyword: #a64657; --code-string: #287a5c; --code-number: #9c722c; --code-type: #2f756d; --code-function: #3e698a; }
+:root[data-theme="zhaolie-dark"] .workspace-code { --code-keyword: #ec7e68; --code-string: #7dc29e; --code-number: #eac072; --code-type: #75b4aa; --code-function: #f0cf8c; }
+:root[data-theme="zhaolie-light"] .workspace-code { --code-keyword: #b53f2c; --code-string: #267352; --code-number: #9e6c1c; --code-type: #296b64; --code-function: #356386; }
 :root[data-theme="gujian-dark"] .workspace-tab.active,
 :root[data-theme="gujian-light"] .workspace-tab.active,
 :root[data-theme="nanyuan-dark"] .workspace-tab.active,
-:root[data-theme="nanyuan-light"] .workspace-tab.active { border-color: color-mix(in srgb, var(--accent) 34%, var(--border-light)); box-shadow: inset 0 2px 0 var(--accent), var(--shadow-sm); }
+:root[data-theme="nanyuan-light"] .workspace-tab.active,
+:root[data-theme="zhaolie-dark"] .workspace-tab.active,
+:root[data-theme="zhaolie-light"] .workspace-tab.active { border-color: color-mix(in srgb, var(--accent) 34%, var(--border-light)); box-shadow: inset 0 2px 0 var(--accent), var(--shadow-sm); }

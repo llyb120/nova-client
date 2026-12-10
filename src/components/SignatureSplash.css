@@ -67,6 +67,20 @@
     drop-shadow(0 0 9px rgba(58, 124, 115, 0.40));
 }
 
+:root[data-theme="zhaolie-dark"] .signature-pen {
+  background: #f0be72;
+  filter:
+    drop-shadow(0 0 4px rgba(223, 97, 70, 0.90))
+    drop-shadow(0 0 10px rgba(232, 184, 102, 0.50));
+}
+
+:root[data-theme="zhaolie-light"] .signature-pen {
+  background: #be4632;
+  filter:
+    drop-shadow(0 0 4px rgba(190, 70, 50, 0.82))
+    drop-shadow(0 0 9px rgba(197, 141, 50, 0.44));
+}
+
 .signature-pen.done {
   opacity: 0;
 }

@@ -1,5 +1,6 @@
 import { onSettled } from "solid-js";
 import { backdropPixelRatio, paintCanvasBackdrop, readBackdropTheme, STAR_MAP_UPDATE_MS } from "../canvasTranscript/base";
+import { mountZhaolieBackdrop } from "../zhaolieBackdrop";
 
 /**
  * 全局星野背景：整扇窗口只有这一张画布，压在应用层之下，侧栏（历史会话）也能透出银河。
@@ -7,7 +8,9 @@ import { backdropPixelRatio, paintCanvasBackdrop, readBackdropTheme, STAR_MAP_UP
  */
 export function SkyBackdrop() {
   let canvasEl!: HTMLCanvasElement;
+  let zhaolieCanvasEl!: HTMLCanvasElement;
   onSettled(() => {
+    const disposeZhaolie = mountZhaolieBackdrop(zhaolieCanvasEl);
     let resizeTimer: number | undefined;
     let disposed = false;
     const paint = () => {
@@ -51,6 +54,7 @@ export function SkyBackdrop() {
     }, STAR_MAP_UPDATE_MS);
     return () => {
       disposed = true;
+      disposeZhaolie();
       if (resizeTimer !== undefined) window.clearTimeout(resizeTimer);
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", paint);
@@ -68,6 +72,9 @@ export function SkyBackdrop() {
       <div class="gujian-light-backdrop" aria-hidden="true" />
       <div class="nanyuan-dark-backdrop" aria-hidden="true" />
       <div class="nanyuan-light-backdrop" aria-hidden="true" />
+      <div class="zhaolie-dark-backdrop" aria-hidden="true" />
+      <div class="zhaolie-light-backdrop" aria-hidden="true" />
+      <canvas ref={zhaolieCanvasEl} class="zhaolie-ambient-canvas" aria-hidden="true" />
     </>
   );
 }

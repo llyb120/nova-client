@@ -538,7 +538,7 @@ export interface Settings {
   terminalFontSize: number;
   /** 侧边栏右键自定义终端菜单项。 */
   terminalMenuItems: TerminalMenuItem[];
-  /** 界面皮肤（ink-dark / ink-light / rainbow / gujian-dark / gujian-light / nanyuan-dark / nanyuan-light，空 = 未设置） */
+  /** 界面皮肤（ink-dark / ink-light / rainbow / gujian-dark / gujian-light / nanyuan-dark / nanyuan-light / zhaolie-dark / zhaolie-light，空 = 未设置） */
   theme: string;
   /** 简易模式（面向普通用户）：隐藏 Butterfly 显示、隐藏模型与项目选择器（统一临时项目与服务端模型）、按时间展示会话。 */
   simpleMode: boolean;

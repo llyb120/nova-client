@@ -38,7 +38,7 @@ import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFil
 import { isSupportedAgentKind, type AgentKind, type Peer } from "../types";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { agentLabel, isScratch, threadBadgeInfo } from "../utils";
-import { getThemeMeta, isGujianTheme, isNanyuanTheme } from "../themes";
+import { getThemeMeta, isGujianTheme, isNanyuanTheme, isZhaolieTheme } from "../themes";
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
@@ -932,36 +932,54 @@ export function HomeView() {
             </span>
           </div>
           <h1 class="home-title">
-            {isNanyuanTheme(state.theme)
-              ? "杜南明月，遗爱长存。"
-              : isGujianTheme(state.theme)
-                ? "微时故剑，不以新易。"
-                : "让想法，从这里开始。"}
+            <Show
+              when={isZhaolieTheme(state.theme)}
+              fallback={
+                isNanyuanTheme(state.theme)
+                  ? "杜南明月，遗爱长存。"
+                  : isGujianTheme(state.theme)
+                    ? "微时故剑，不以新易。"
+                    : "让想法，从这里开始。"
+              }
+            >
+              <span class="home-title-zhaolie-a">其德昭昭，</span>
+              <span class="home-title-zhaolie-b">其志烈烈。</span>
+            </Show>
           </h1>
           <div class="home-intro-row">
             <Show
-              when={isNanyuanTheme(state.theme)}
+              when={isZhaolieTheme(state.theme)}
               fallback={
                 <Show
-                  when={isGujianTheme(state.theme)}
+                  when={isNanyuanTheme(state.theme)}
                   fallback={
-                    <p class="home-description">
-                      {simpleMode()
-                        ? "描述任务，和 Nova 一起把想法变成现实。"
-                        : "选择项目，描述任务，和 Nova 一起把想法变成现实。"}
-                    </p>
+                    <Show
+                      when={isGujianTheme(state.theme)}
+                      fallback={
+                        <p class="home-description">
+                          {simpleMode()
+                            ? "描述任务，和 Nova 一起把想法变成现实。"
+                            : "选择项目，描述任务，和 Nova 一起把想法变成现实。"}
+                        </p>
+                      }
+                    >
+                      <p class="home-description home-description-gujian">
+                        「上乃诏求微时故剑，大臣知指，白立许婕妤为皇后。」
+                        <span class="home-description-cite">——《汉书·外戚传》</span>
+                      </p>
+                    </Show>
                   }
                 >
                   <p class="home-description home-description-gujian">
-                    「上乃诏求微时故剑，大臣知指，白立许婕妤为皇后。」
+                    「葬杜南，是为杜陵南园。」宣帝痛悼微时发妻许平君，追谥恭哀，终身不负。
                     <span class="home-description-cite">——《汉书·外戚传》</span>
                   </p>
                 </Show>
               }
             >
               <p class="home-description home-description-gujian">
-                「葬杜南，是为杜陵南园。」宣帝痛悼微时发妻许平君，追谥恭哀，终身不负。
-                <span class="home-description-cite">——《汉书·外戚传》</span>
+                「先主之弘毅宽厚，知人待士，盖有高祖之风，英雄之器焉。」
+                <span class="home-description-cite">——《三国志·先主传》</span>
               </p>
             </Show>
             <Show when={supportsSessionDelegate()}>

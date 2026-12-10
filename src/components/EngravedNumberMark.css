@@ -167,6 +167,26 @@
     0 1px 2px rgba(46, 38, 42, 0.08);
 }
 
+:root[data-theme="zhaolie-dark"] .engraved-number-mark {
+  --engraved-base: color-mix(in srgb, #2c201e 68%, var(--bg-panel) 32%);
+  --engraved-ink: color-mix(in srgb, var(--accent-2) 66%, var(--text) 34%);
+  --engraved-edge-light: rgba(255, 232, 208, 0.22);
+  --engraved-edge-dark: rgba(0, 0, 0, 0.82);
+  border-color: rgba(232, 184, 102, 0.26);
+}
+
+:root[data-theme="zhaolie-light"] .engraved-number-mark {
+  --engraved-base: color-mix(in srgb, #eeddd6 44%, var(--bg-input) 56%);
+  --engraved-ink: color-mix(in srgb, var(--text) 82%, #7d2c1e 18%);
+  --engraved-edge-light: rgba(255, 255, 255, 0.94);
+  --engraved-edge-dark: rgba(74, 44, 36, 0.32);
+  border-color: rgba(190, 70, 50, 0.22);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.90),
+    inset 0 -1px 0 rgba(126, 56, 42, 0.18),
+    0 1px 2px rgba(46, 34, 30, 0.08);
+}
+
 /* 签名挂到页面右下角，避免输入框的裁剪和定位影响，也不占用工具条宽度。 */
 .composer-engraved-watermark {
   position: fixed;
@@ -373,4 +393,36 @@
   filter:
     drop-shadow(0 0 2px var(--signature-glow))
     drop-shadow(0 1px 0 rgba(252, 255, 255, 0.80));
+}
+
+:root[data-theme="zhaolie-dark"] .composer-engraved-mark.engraved-number-mark {
+  --signature-from: #e8b866;
+  --signature-mid: #f7ead8;
+  --signature-to: #df6146;
+  --signature-glow: rgba(223, 97, 70, 0.32);
+  box-shadow: none;
+  opacity: 0.42;
+}
+
+:root[data-theme="zhaolie-dark"] .composer-engraved-mark .engraved-number-mark-name,
+:root[data-theme="zhaolie-dark"] .composer-engraved-mark .engraved-number-mark-serial {
+  filter:
+    drop-shadow(0 0 3px var(--signature-glow))
+    drop-shadow(0 0 7px rgba(232, 184, 102, 0.18));
+}
+
+:root[data-theme="zhaolie-light"] .composer-engraved-mark.engraved-number-mark {
+  --signature-from: #a66f1f;
+  --signature-mid: #c86446;
+  --signature-to: #be4632;
+  --signature-glow: rgba(190, 70, 50, 0.22);
+  box-shadow: none;
+  opacity: 0.46;
+}
+
+:root[data-theme="zhaolie-light"] .composer-engraved-mark .engraved-number-mark-name,
+:root[data-theme="zhaolie-light"] .composer-engraved-mark .engraved-number-mark-serial {
+  filter:
+    drop-shadow(0 0 2px var(--signature-glow))
+    drop-shadow(0 1px 0 rgba(255, 253, 248, 0.80));
 }

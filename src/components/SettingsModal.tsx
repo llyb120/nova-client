@@ -5,7 +5,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
-import { THEMES } from "../themes";
+import { getThemeMeta, THEME_SERIES, type ThemePref } from "../themes";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
   ALL_AGENT_KINDS,
@@ -3150,86 +3150,157 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
 
           {/* ===== 外观 ===== */}
           <Show when={tab() === "appearance"}>
-            <section class="settings-group">
-              <h3 class="settings-group-title">主题风格</h3>
-              <p class="settings-group-desc">七套主题即点即换，工程图纸、星穹星座、彩虹光谱与汉宣帝「故剑情深」「南园遗爱」双璧自由切换，选择会自动记住。</p>
-              <div class="theme-cards">
-                <For each={THEMES}>
-                  {(theme) => (
-                    <button
-                      type="button"
-                      class={{
-                        "theme-card": true,
-                        "theme-card-light": theme.id === "ink-light",
-                        "theme-card-dark": theme.id === "ink-dark",
-                        "theme-card-rainbow": theme.id === "rainbow",
-                        "theme-card-gujian-dark": theme.id === "gujian-dark",
-                        "theme-card-gujian-light": theme.id === "gujian-light",
-                        "theme-card-nanyuan-dark": theme.id === "nanyuan-dark",
-                        "theme-card-nanyuan-light": theme.id === "nanyuan-light",
-                        active: state.theme === theme.id,
-                      }}
-                      aria-pressed={state.theme === theme.id ? "true" : "false"}
-                      onClick={() => setTheme(theme.id)}
-                    >
-                      <Show when={theme.id === "ink-light"}>
-                        <div class="theme-card-preview light" aria-hidden="true">
-                          <span class="theme-preview-grid" />
-                          <span class="theme-preview-bar" />
-                          <span class="theme-preview-sheet" />
-                          <span class="theme-preview-compass" />
-                        </div>
-                      </Show>
-                      <Show when={theme.id === "ink-dark"}>
-                        <div class="theme-card-preview dark" aria-hidden="true">
-                          <span class="theme-preview-stars" />
-                          <span class="theme-preview-bar" />
-                          <span class="theme-preview-sheet" />
-                          <span class="theme-preview-constellation" />
-                        </div>
-                      </Show>
-                      <Show when={theme.id === "rainbow"}>
-                        <div class="theme-card-preview rainbow" aria-hidden="true">
-                          <span class="theme-preview-aurora" />
-                          <span class="theme-preview-spectrum" />
-                          <span class="theme-preview-bar" />
-                          <span class="theme-preview-sheet" />
-                          <span class="theme-preview-prism" />
-                        </div>
-                      </Show>
-                      <Show when={theme.id === "gujian-dark"}>
-                        <div class="theme-card-preview gujian-dark" aria-hidden="true">
-                          <span class="theme-preview-sheet" />
-                          <span class="theme-preview-seal">故剑</span>
-                        </div>
-                      </Show>
-                      <Show when={theme.id === "gujian-light"}>
-                        <div class="theme-card-preview gujian-light" aria-hidden="true">
-                          <span class="theme-preview-sheet" />
-                          <span class="theme-preview-seal">素诏</span>
-                        </div>
-                      </Show>
-                      <Show when={theme.id === "nanyuan-dark"}>
-                        <div class="theme-card-preview nanyuan-dark" aria-hidden="true">
-                          <span class="theme-preview-sheet" />
-                          <span class="theme-preview-seal">南园</span>
-                        </div>
-                      </Show>
-                      <Show when={theme.id === "nanyuan-light"}>
-                        <div class="theme-card-preview nanyuan-light" aria-hidden="true">
-                          <span class="theme-preview-sheet" />
-                          <span class="theme-preview-seal">少陵</span>
-                        </div>
-                      </Show>
-                      <div class="theme-card-meta">
-                        <span class="theme-card-title">{theme.title}</span>
-                        <span class="theme-card-sub">{theme.subtitle}</span>
+            {(() => {
+              const renderThemeCard = (themeId: ThemePref) => {
+                const theme = getThemeMeta(themeId);
+                return (
+                  <button
+                    type="button"
+                    class={{
+                      "theme-card": true,
+                      "theme-card-light": theme.id === "ink-light",
+                      "theme-card-dark": theme.id === "ink-dark",
+                      "theme-card-rainbow": theme.id === "rainbow",
+                      "theme-card-gujian-dark": theme.id === "gujian-dark",
+                      "theme-card-gujian-light": theme.id === "gujian-light",
+                      "theme-card-nanyuan-dark": theme.id === "nanyuan-dark",
+                      "theme-card-nanyuan-light": theme.id === "nanyuan-light",
+                      "theme-card-zhaolie-dark": theme.id === "zhaolie-dark",
+                      "theme-card-zhaolie-light": theme.id === "zhaolie-light",
+                      active: state.theme === theme.id,
+                    }}
+                    aria-pressed={state.theme === theme.id ? "true" : "false"}
+                    onClick={() => setTheme(theme.id)}
+                  >
+                    <Show when={theme.id === "ink-light"}>
+                      <div class="theme-card-preview light" aria-hidden="true">
+                        <span class="theme-preview-tag light">{theme.badgeTag}</span>
+                        <span class="theme-preview-grid" />
+                        <span class="theme-preview-bar" />
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-compass" />
                       </div>
-                    </button>
-                  )}
-                </For>
-              </div>
-            </section>
+                    </Show>
+                    <Show when={theme.id === "ink-dark"}>
+                      <div class="theme-card-preview dark" aria-hidden="true">
+                        <span class="theme-preview-tag dark">{theme.badgeTag}</span>
+                        <span class="theme-preview-stars" />
+                        <span class="theme-preview-bar" />
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-constellation" />
+                      </div>
+                    </Show>
+                    <Show when={theme.id === "rainbow"}>
+                      <div class="theme-card-preview rainbow" aria-hidden="true">
+                        <span class="theme-preview-tag rainbow">{theme.badgeTag}</span>
+                        <span class="theme-preview-aurora" />
+                        <span class="theme-preview-spectrum" />
+                        <span class="theme-preview-bar" />
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-prism" />
+                      </div>
+                    </Show>
+                    <Show when={theme.id === "gujian-dark"}>
+                      <div class="theme-card-preview gujian-dark" aria-hidden="true">
+                        <span class="theme-preview-tag gujian-dark">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">故剑</span>
+                      </div>
+                    </Show>
+                    <Show when={theme.id === "gujian-light"}>
+                      <div class="theme-card-preview gujian-light" aria-hidden="true">
+                        <span class="theme-preview-tag gujian-light">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">素诏</span>
+                      </div>
+                    </Show>
+                    <Show when={theme.id === "nanyuan-dark"}>
+                      <div class="theme-card-preview nanyuan-dark" aria-hidden="true">
+                        <span class="theme-preview-tag nanyuan-dark">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">南园</span>
+                      </div>
+                    </Show>
+                    <Show when={theme.id === "nanyuan-light"}>
+                      <div class="theme-card-preview nanyuan-light" aria-hidden="true">
+                        <span class="theme-preview-tag nanyuan-light">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">少陵</span>
+                      </div>
+                    </Show>
+                    <Show when={theme.id === "zhaolie-dark"}>
+                      <div class="theme-card-preview zhaolie-dark" aria-hidden="true">
+                        <span class="theme-preview-tag zhaolie-dark">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">志烈</span>
+                      </div>
+                    </Show>
+                    <Show when={theme.id === "zhaolie-light"}>
+                      <div class="theme-card-preview zhaolie-light" aria-hidden="true">
+                        <span class="theme-preview-tag zhaolie-light">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">德昭</span>
+                      </div>
+                    </Show>
+                    <div class="theme-card-meta">
+                      <span class="theme-card-title">{theme.title}</span>
+                      <span class="theme-card-sub">{theme.subtitle}</span>
+                    </div>
+                  </button>
+                );
+              };
+
+              return (
+                <section class="settings-group">
+                  <h3 class="settings-group-title">主题风格</h3>
+                  <p class="settings-group-desc">按系列分组归类，九套主题即点即换，选择会自动记住；汉昭烈帝采用实时动态光影氛围，汉宣帝采用双翼淡雅画卷。</p>
+                  <div class="theme-series-list">
+                    <For each={THEME_SERIES}>
+                      {(series) => {
+                        const count = series.subgroups
+                          ? series.subgroups.reduce((sum, g) => sum + g.themeIds.length, 0)
+                          : (series.themeIds?.length ?? 0);
+                        return (
+                          <div class="theme-series">
+                            <div class="theme-series-head">
+                              <div class="theme-series-left">
+                                <span class={`theme-series-badge ${series.id}`}>{series.badge}</span>
+                                <span class="theme-series-name">{series.title}</span>
+                                <span class="theme-series-count">{count} 套</span>
+                              </div>
+                              <span class="theme-series-note">{series.note}</span>
+                            </div>
+                            <Show when={series.subgroups}>
+                              <For each={series.subgroups!}>
+                                {(sub) => (
+                                  <div class="theme-subgroup">
+                                    <div class="theme-subgroup-head">
+                                      <span class="theme-subgroup-title">
+                                        <span class={`theme-subgroup-dot ${sub.tone}`} aria-hidden="true" />
+                                        {sub.title}
+                                      </span>
+                                      <span class="theme-subgroup-quote">{sub.quote}</span>
+                                    </div>
+                                    <div class="theme-cards cols-2">
+                                      <For each={sub.themeIds}>{(id) => renderThemeCard(id)}</For>
+                                    </div>
+                                  </div>
+                                )}
+                              </For>
+                            </Show>
+                            <Show when={series.themeIds}>
+                              <div class={`theme-cards cols-${series.columns}`}>
+                                <For each={series.themeIds!}>{(id) => renderThemeCard(id)}</For>
+                              </div>
+                            </Show>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </section>
+              );
+            })()}
             <AppearanceLayoutSettings />
           </Show>
 

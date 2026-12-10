@@ -242,6 +242,14 @@ export const IconNanyuanMoon = (p: P) =>
     </>,
     p,
   );
+export const IconTwinSwords = (p: P) =>
+  svg(
+    <>
+      <path d="M5 19 19 5M15 5h4v4M7.5 13.5 10.5 16.5" />
+      <path d="M19 19 5 5M5 9V5h4M13.5 16.5 16.5 13.5" opacity="0.82" />
+    </>,
+    p,
+  );
 
 export function toolIcon(kind: string, size = 14) {
   switch (kind) {
