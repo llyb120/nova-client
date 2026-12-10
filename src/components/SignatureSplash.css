@@ -95,6 +95,20 @@
     drop-shadow(0 0 10px rgba(224, 88, 76, 0.46));
 }
 
+:root[data-theme="kid-dark"] .signature-pen {
+  background: #7eb2ff;
+  filter:
+    drop-shadow(0 0 4px rgba(116, 169, 255, 0.92))
+    drop-shadow(0 0 10px rgba(223, 77, 100, 0.44));
+}
+
+:root[data-theme="haibara-light"] .signature-pen {
+  background: #6d5a9e;
+  filter:
+    drop-shadow(0 0 4px rgba(109, 90, 158, 0.84))
+    drop-shadow(0 0 9px rgba(74, 130, 181, 0.44));
+}
+
 .signature-pen.done {
   opacity: 0;
 }

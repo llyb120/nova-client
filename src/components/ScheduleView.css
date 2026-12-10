@@ -1,6 +1,6 @@
 /* ======================================================================
    日程表视图（Vega-style Schedule Workspace）
-   完全复用 src/app.css 主题变量（ink-dark / ink-light / rainbow / gujian-* / nanyuan-* / zhaolie-* / nyanko-*）；
+   完全复用 src/app.css 主题变量（ink-dark / ink-light / rainbow / gujian-* / nanyuan-* / zhaolie-* / nyanko-* / kid-dark / haibara-light）；
    不在文字面层使用 backdrop-filter，保证 Windows ClearType 字形锐利。
    ====================================================================== */
 

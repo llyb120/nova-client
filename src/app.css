@@ -16,7 +16,8 @@
 :root[data-theme="gujian-light"],
 :root[data-theme="nanyuan-light"],
 :root[data-theme="zhaolie-light"],
-:root[data-theme="nyanko-light"] {
+:root[data-theme="nyanko-light"],
+:root[data-theme="haibara-light"] {
   --agent-lyra: #bf623e;
   --agent-antigravity-cli: #0b76c2;
   --agent-devin-cli: #7445db;
@@ -587,6 +588,146 @@
   --shadow-lg: 0 24px 68px -10px rgba(0, 0, 0, 0.64), 0 8px 20px rgba(0, 0, 0, 0.36);
 }
 
+/* ===== 名侦探柯南 · 基德 · 月下の奇術師（Kaitou Kid Midnight Moonlight Dark） =====
+   精准对齐基德原画深蓝夜幕 #08101d + 月光宝石蓝 + 纯白高礼帽银辉 + 领带/红心绯红。 */
+:root[data-theme="kid-dark"] {
+  color-scheme: dark;
+  --bg: #08101d;
+  --bg-sidebar: #0b1424;
+  --bg-panel: #111c30;
+  --bg-hover: rgba(116, 169, 255, 0.085);
+  --bg-active: rgba(116, 169, 255, 0.155);
+  --bg-float: #16243d;
+  --border: rgba(188, 214, 255, 0.095);
+  --border-light: rgba(188, 214, 255, 0.16);
+  --border-strong: rgba(188, 214, 255, 0.28);
+  --bg-input: #0e1829;
+  --bg-code: rgba(11, 19, 34, 0.95);
+  --bg-code-inline: rgba(116, 169, 255, 0.12);
+  --card-border: rgba(188, 214, 255, 0.12);
+  --card-surface: rgba(16, 26, 44, 0.78);
+  --card-surface-hover: rgba(23, 37, 62, 0.92);
+  --text: #edf3ff;
+  --text-dim: #c1cfe8;
+  --text-muted: #8498ba;
+  --text-faint: #5c7094;
+  --canvas-text: #edf3ff;
+  --canvas-text-dim: #c1cfe8;
+  --canvas-text-muted: #8498ba;
+  --canvas-text-faint: #5c7094;
+  --canvas-glow-accent: rgba(116, 169, 255, 0.075);
+  --canvas-glow-cyan: rgba(182, 220, 255, 0.05);
+  --canvas-glow-corner: rgba(223, 77, 100, 0.042);
+  --accent: #74a9ff;
+  --accent-dim: rgba(116, 169, 255, 0.16);
+  --on-accent: #071224;
+  --accent-2: #e2eeff;
+  --cyan: #82d0f2;
+  --inset-hi: inset 0 1px 0 rgba(218, 234, 255, 0.09);
+  --seal: #df4d64;
+  --on-seal: #fff7f8;
+  --blue: #74a9ff;
+  --red: #e65c70;
+  --yellow: #ebcb7e;
+  --violet: #b89ae8;
+  --green: #62c7a8;
+  --tea: #d89b78;
+  --amber: #f0ca78;
+  --purple: var(--violet);
+  --ok: var(--green);
+  --scroll: rgba(188, 214, 255, 0.15);
+  --scroll-hover: rgba(116, 169, 255, 0.34);
+  --shadow: rgba(0, 0, 0, 0.52);
+  --backdrop: rgba(4, 8, 16, 0.68);
+  --wash-1: rgba(116, 169, 255, 0.052);
+  --wash-2: rgba(223, 77, 100, 0.032);
+  --grid-dot: rgba(188, 214, 255, 0.032);
+  --titlebar-bg: rgba(8, 16, 29, 0.86);
+  --sidebar-veil: rgba(10, 19, 34, 0.76);
+  --panel-veil: rgba(15, 25, 43, 0.88);
+  --composer-veil: rgba(15, 25, 44, 0.88);
+  --bubble-bg: linear-gradient(135deg, rgba(116, 169, 255, 0.18) 0%, rgba(223, 77, 100, 0.08) 64%, rgba(16, 27, 46, 0.90) 100%);
+  --bubble-border: rgba(116, 169, 255, 0.30);
+  --bubble-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(218, 234, 255, 0.10);
+  --conan-line: linear-gradient(90deg, transparent 4%, rgba(79, 134, 247, 0.58) 28%, rgba(226, 240, 255, 0.80) 56%, rgba(223, 77, 100, 0.58) 84%, transparent 96%);
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30), 0 2px 6px rgba(0, 0, 0, 0.18);
+  --shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.52), 0 3px 10px rgba(0, 0, 0, 0.26);
+  --shadow-lg: 0 24px 68px -10px rgba(0, 0, 0, 0.66), 0 8px 20px rgba(0, 0, 0, 0.38);
+}
+
+/* ===== 名侦探柯南 · 灰原哀 · 霁雪初晴（Sherry Clear Morning Snow Light） =====
+   精准对齐灰原哀水彩冷雪宣白底 #f4f5fa + 暮梅紫罗兰针织主色 + 冰蓝清眸辅助色 + 红茶茶发微暖点缀。 */
+:root[data-theme="haibara-light"] {
+  color-scheme: light;
+  --bg: #f4f5fa;
+  --bg-sidebar: #eef0f7;
+  --bg-panel: #ffffff;
+  --bg-hover: rgba(109, 90, 158, 0.068);
+  --bg-active: rgba(109, 90, 158, 0.12);
+  --bg-float: #ffffff;
+  --border: rgba(42, 48, 76, 0.088);
+  --border-light: rgba(42, 48, 76, 0.145);
+  --border-strong: rgba(42, 48, 76, 0.25);
+  --bg-input: #eff1f8;
+  --bg-code: rgba(251, 252, 255, 0.96);
+  --bg-code-inline: rgba(109, 90, 158, 0.09);
+  --card-border: rgba(74, 86, 128, 0.115);
+  --card-surface: rgba(255, 255, 255, 0.87);
+  --card-surface-hover: rgba(255, 255, 255, 0.98);
+  --text: #232638;
+  --text-dim: #4c526b;
+  --text-muted: #727996;
+  --text-faint: #969db8;
+  --canvas-text: #232638;
+  --canvas-text-dim: #4c526b;
+  --canvas-text-muted: #727996;
+  --canvas-text-faint: #969db8;
+  --canvas-glow-accent: rgba(109, 90, 158, 0.05);
+  --canvas-glow-cyan: rgba(74, 130, 181, 0.045);
+  --canvas-glow-corner: rgba(194, 123, 76, 0.032);
+  --accent: #6d5a9e;
+  --accent-dim: rgba(109, 90, 158, 0.125);
+  --on-accent: #faf9ff;
+  --accent-2: #4a82b5;
+  --cyan: #3a85a8;
+  --inset-hi: inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --seal: #c27b4c;
+  --on-seal: #fffaf5;
+  --blue: #3c72a8;
+  --red: #bf435b;
+  --yellow: #a8752c;
+  --violet: #6d5a9e;
+  --green: #2b7e6b;
+  --tea: #c27b4c;
+  --amber: #c28738;
+  --purple: var(--violet);
+  --ok: var(--green);
+  --scroll: rgba(42, 48, 76, 0.16);
+  --scroll-hover: rgba(109, 90, 158, 0.32);
+  --shadow: rgba(34, 40, 68, 0.09);
+  --backdrop: rgba(24, 28, 46, 0.24);
+  --wash-1: rgba(109, 90, 158, 0.042);
+  --wash-2: rgba(74, 130, 181, 0.038);
+  --grid-dot: rgba(42, 48, 76, 0.024);
+  --titlebar-bg: rgba(244, 245, 250, 0.86);
+  --sidebar-veil: rgba(238, 240, 248, 0.72);
+  --panel-veil: rgba(255, 255, 255, 0.89);
+  --composer-veil: rgba(255, 255, 255, 0.93);
+  --bubble-bg: linear-gradient(135deg, rgba(242, 239, 252, 0.95) 0%, rgba(252, 253, 255, 0.94) 58%, rgba(236, 246, 255, 0.92) 100%);
+  --bubble-border: rgba(109, 90, 158, 0.24);
+  --bubble-shadow: 0 3px 12px -3px rgba(38, 44, 74, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  --conan-line: linear-gradient(90deg, transparent 4%, rgba(74, 130, 181, 0.50) 26%, rgba(109, 90, 158, 0.72) 56%, rgba(194, 123, 76, 0.48) 84%, transparent 96%);
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --shadow-sm: 0 1px 2px rgba(34, 40, 68, 0.045), 0 2px 6px rgba(34, 40, 68, 0.03);
+  --shadow-md: 0 10px 26px -8px rgba(34, 40, 68, 0.095), 0 3px 8px -2px rgba(34, 40, 68, 0.045);
+  --shadow-lg: 0 22px 60px -12px rgba(34, 40, 68, 0.15), 0 6px 18px -4px rgba(34, 40, 68, 0.06);
+}
+
 /* ===== 汉昭烈帝 · 晨曦昭明（Zhaolie Morning Dawn Light · 其德昭昭） =====
    澄澈暖玉白基底（精确对齐晨光诗境中庭 #f3f3ee）+ 洁白卡片 + 克制朱砂点睛 + 实时 Canvas 晨曦光束与四芒星微尘。 */
 :root[data-theme="zhaolie-light"] {
@@ -797,6 +938,146 @@
   --shadow-lg: 0 24px 68px -10px rgba(0, 0, 0, 0.64), 0 8px 20px rgba(0, 0, 0, 0.36);
 }
 
+/* ===== 名侦探柯南 · 基德 · 月下の奇術師（Kaitou Kid Midnight Moonlight Dark） =====
+   精准对齐基德原画深蓝夜幕 #08101d + 月光宝石蓝 + 纯白高礼帽银辉 + 领带/红心绯红。 */
+:root[data-theme="kid-dark"] {
+  color-scheme: dark;
+  --bg: #08101d;
+  --bg-sidebar: #0b1424;
+  --bg-panel: #111c30;
+  --bg-hover: rgba(116, 169, 255, 0.085);
+  --bg-active: rgba(116, 169, 255, 0.155);
+  --bg-float: #16243d;
+  --border: rgba(188, 214, 255, 0.095);
+  --border-light: rgba(188, 214, 255, 0.16);
+  --border-strong: rgba(188, 214, 255, 0.28);
+  --bg-input: #0e1829;
+  --bg-code: rgba(11, 19, 34, 0.95);
+  --bg-code-inline: rgba(116, 169, 255, 0.12);
+  --card-border: rgba(188, 214, 255, 0.12);
+  --card-surface: rgba(16, 26, 44, 0.78);
+  --card-surface-hover: rgba(23, 37, 62, 0.92);
+  --text: #edf3ff;
+  --text-dim: #c1cfe8;
+  --text-muted: #8498ba;
+  --text-faint: #5c7094;
+  --canvas-text: #edf3ff;
+  --canvas-text-dim: #c1cfe8;
+  --canvas-text-muted: #8498ba;
+  --canvas-text-faint: #5c7094;
+  --canvas-glow-accent: rgba(116, 169, 255, 0.075);
+  --canvas-glow-cyan: rgba(182, 220, 255, 0.05);
+  --canvas-glow-corner: rgba(223, 77, 100, 0.042);
+  --accent: #74a9ff;
+  --accent-dim: rgba(116, 169, 255, 0.16);
+  --on-accent: #071224;
+  --accent-2: #e2eeff;
+  --cyan: #82d0f2;
+  --inset-hi: inset 0 1px 0 rgba(218, 234, 255, 0.09);
+  --seal: #df4d64;
+  --on-seal: #fff7f8;
+  --blue: #74a9ff;
+  --red: #e65c70;
+  --yellow: #ebcb7e;
+  --violet: #b89ae8;
+  --green: #62c7a8;
+  --tea: #d89b78;
+  --amber: #f0ca78;
+  --purple: var(--violet);
+  --ok: var(--green);
+  --scroll: rgba(188, 214, 255, 0.15);
+  --scroll-hover: rgba(116, 169, 255, 0.34);
+  --shadow: rgba(0, 0, 0, 0.52);
+  --backdrop: rgba(4, 8, 16, 0.68);
+  --wash-1: rgba(116, 169, 255, 0.052);
+  --wash-2: rgba(223, 77, 100, 0.032);
+  --grid-dot: rgba(188, 214, 255, 0.032);
+  --titlebar-bg: rgba(8, 16, 29, 0.86);
+  --sidebar-veil: rgba(10, 19, 34, 0.76);
+  --panel-veil: rgba(15, 25, 43, 0.88);
+  --composer-veil: rgba(15, 25, 44, 0.88);
+  --bubble-bg: linear-gradient(135deg, rgba(116, 169, 255, 0.18) 0%, rgba(223, 77, 100, 0.08) 64%, rgba(16, 27, 46, 0.90) 100%);
+  --bubble-border: rgba(116, 169, 255, 0.30);
+  --bubble-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(218, 234, 255, 0.10);
+  --conan-line: linear-gradient(90deg, transparent 4%, rgba(79, 134, 247, 0.58) 28%, rgba(226, 240, 255, 0.80) 56%, rgba(223, 77, 100, 0.58) 84%, transparent 96%);
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30), 0 2px 6px rgba(0, 0, 0, 0.18);
+  --shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.52), 0 3px 10px rgba(0, 0, 0, 0.26);
+  --shadow-lg: 0 24px 68px -10px rgba(0, 0, 0, 0.66), 0 8px 20px rgba(0, 0, 0, 0.38);
+}
+
+/* ===== 名侦探柯南 · 灰原哀 · 霁雪初晴（Sherry Clear Morning Snow Light） =====
+   精准对齐灰原哀水彩冷雪宣白底 #f4f5fa + 暮梅紫罗兰针织主色 + 冰蓝清眸辅助色 + 红茶茶发微暖点缀。 */
+:root[data-theme="haibara-light"] {
+  color-scheme: light;
+  --bg: #f4f5fa;
+  --bg-sidebar: #eef0f7;
+  --bg-panel: #ffffff;
+  --bg-hover: rgba(109, 90, 158, 0.068);
+  --bg-active: rgba(109, 90, 158, 0.12);
+  --bg-float: #ffffff;
+  --border: rgba(42, 48, 76, 0.088);
+  --border-light: rgba(42, 48, 76, 0.145);
+  --border-strong: rgba(42, 48, 76, 0.25);
+  --bg-input: #eff1f8;
+  --bg-code: rgba(251, 252, 255, 0.96);
+  --bg-code-inline: rgba(109, 90, 158, 0.09);
+  --card-border: rgba(74, 86, 128, 0.115);
+  --card-surface: rgba(255, 255, 255, 0.87);
+  --card-surface-hover: rgba(255, 255, 255, 0.98);
+  --text: #232638;
+  --text-dim: #4c526b;
+  --text-muted: #727996;
+  --text-faint: #969db8;
+  --canvas-text: #232638;
+  --canvas-text-dim: #4c526b;
+  --canvas-text-muted: #727996;
+  --canvas-text-faint: #969db8;
+  --canvas-glow-accent: rgba(109, 90, 158, 0.05);
+  --canvas-glow-cyan: rgba(74, 130, 181, 0.045);
+  --canvas-glow-corner: rgba(194, 123, 76, 0.032);
+  --accent: #6d5a9e;
+  --accent-dim: rgba(109, 90, 158, 0.125);
+  --on-accent: #faf9ff;
+  --accent-2: #4a82b5;
+  --cyan: #3a85a8;
+  --inset-hi: inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --seal: #c27b4c;
+  --on-seal: #fffaf5;
+  --blue: #3c72a8;
+  --red: #bf435b;
+  --yellow: #a8752c;
+  --violet: #6d5a9e;
+  --green: #2b7e6b;
+  --tea: #c27b4c;
+  --amber: #c28738;
+  --purple: var(--violet);
+  --ok: var(--green);
+  --scroll: rgba(42, 48, 76, 0.16);
+  --scroll-hover: rgba(109, 90, 158, 0.32);
+  --shadow: rgba(34, 40, 68, 0.09);
+  --backdrop: rgba(24, 28, 46, 0.24);
+  --wash-1: rgba(109, 90, 158, 0.042);
+  --wash-2: rgba(74, 130, 181, 0.038);
+  --grid-dot: rgba(42, 48, 76, 0.024);
+  --titlebar-bg: rgba(244, 245, 250, 0.86);
+  --sidebar-veil: rgba(238, 240, 248, 0.72);
+  --panel-veil: rgba(255, 255, 255, 0.89);
+  --composer-veil: rgba(255, 255, 255, 0.93);
+  --bubble-bg: linear-gradient(135deg, rgba(242, 239, 252, 0.95) 0%, rgba(252, 253, 255, 0.94) 58%, rgba(236, 246, 255, 0.92) 100%);
+  --bubble-border: rgba(109, 90, 158, 0.24);
+  --bubble-shadow: 0 3px 12px -3px rgba(38, 44, 74, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  --conan-line: linear-gradient(90deg, transparent 4%, rgba(74, 130, 181, 0.50) 26%, rgba(109, 90, 158, 0.72) 56%, rgba(194, 123, 76, 0.48) 84%, transparent 96%);
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --shadow-sm: 0 1px 2px rgba(34, 40, 68, 0.045), 0 2px 6px rgba(34, 40, 68, 0.03);
+  --shadow-md: 0 10px 26px -8px rgba(34, 40, 68, 0.095), 0 3px 8px -2px rgba(34, 40, 68, 0.045);
+  --shadow-lg: 0 22px 60px -12px rgba(34, 40, 68, 0.15), 0 6px 18px -4px rgba(34, 40, 68, 0.06);
+}
+
 * {
   box-sizing: border-box;
   margin: 0;
@@ -911,6 +1192,18 @@ button {
   height: 1.5px;
   background: var(--nyanko-line);
   opacity: 0.58;
+  pointer-events: none;
+}
+:root[data-theme="kid-dark"] .window-titlebar::after,
+:root[data-theme="haibara-light"] .window-titlebar::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--conan-line);
+  opacity: 0.60;
   pointer-events: none;
 }
 .titlebar-side {
@@ -1342,7 +1635,9 @@ button {
 :root[data-theme="zhaolie-dark"] .session-search-modal mark,
 :root[data-theme="zhaolie-light"] .session-search-modal mark,
 :root[data-theme="nyanko-light"] .session-search-modal mark,
-:root[data-theme="nyanko-dark"] .session-search-modal mark {
+:root[data-theme="nyanko-dark"] .session-search-modal mark,
+:root[data-theme="kid-dark"] .session-search-modal mark,
+:root[data-theme="haibara-light"] .session-search-modal mark {
   background: var(--accent-dim);
   color: var(--accent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
@@ -1665,6 +1960,40 @@ button {
     0 5px 16px -2px rgba(0, 0, 0, 0.46),
     inset 0 1px 0 rgba(212, 248, 234, 0.16);
 }
+/* 名侦探柯南 · 基德：月光宝石蓝银边按钮。 */
+:root[data-theme="kid-dark"] .new-thread-btn {
+  background: linear-gradient(180deg, rgba(116, 169, 255, 0.16) 0%, rgba(226, 240, 255, 0.06) 100%);
+  border-color: rgba(116, 169, 255, 0.28);
+  color: #eef4ff;
+  box-shadow:
+    0 3px 12px -2px rgba(0, 0, 0, 0.40),
+    inset 0 1px 0 rgba(218, 234, 255, 0.14);
+}
+:root[data-theme="kid-dark"] .new-thread-btn:hover {
+  background: linear-gradient(180deg, rgba(116, 169, 255, 0.24) 0%, rgba(223, 77, 100, 0.10) 100%);
+  border-color: rgba(116, 169, 255, 0.48);
+  color: #ffffff;
+  box-shadow:
+    0 5px 16px -2px rgba(0, 0, 0, 0.50),
+    inset 0 1px 0 rgba(218, 234, 255, 0.18);
+}
+/* 名侦探柯南 · 灰原哀：清雪暮梅紫微边按钮。 */
+:root[data-theme="haibara-light"] .new-thread-btn {
+  background: linear-gradient(180deg, #ffffff 0%, #f5f3fc 100%);
+  border-color: rgba(109, 90, 158, 0.26);
+  color: #554286;
+  box-shadow:
+    0 2px 8px -2px rgba(38, 44, 74, 0.08),
+    inset 0 1px 0 #ffffff;
+}
+:root[data-theme="haibara-light"] .new-thread-btn:hover {
+  background: linear-gradient(180deg, #ffffff 0%, #ece8fa 100%);
+  border-color: rgba(109, 90, 158, 0.46);
+  color: #41316d;
+  box-shadow:
+    0 4px 12px -2px rgba(38, 44, 74, 0.12),
+    inset 0 1px 0 #ffffff;
+}
 
 /* 视图切换（Portal 到标题栏 .titlebar-tabs 中） */
 .mode-seg {
@@ -1967,7 +2296,9 @@ button {
 }
 /* 夏目友人帐双主题：选中会话左侧渐转三花暖橘/幽森灵萤丝棱 */
 :root[data-theme="nyanko-light"] .thread-item.active::after,
-:root[data-theme="nyanko-dark"] .thread-item.active::after {
+:root[data-theme="nyanko-dark"] .thread-item.active::after,
+:root[data-theme="kid-dark"] .thread-item.active::after,
+:root[data-theme="haibara-light"] .thread-item.active::after {
   width: 2.5px;
   background: linear-gradient(180deg, var(--accent) 0%, var(--accent-2) 60%, var(--seal) 100%);
   box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 44%, transparent);
@@ -3104,7 +3435,9 @@ button {
 :root[data-theme="zhaolie-dark"] .sidebar-theme-btn,
 :root[data-theme="zhaolie-light"] .sidebar-theme-btn,
 :root[data-theme="nyanko-light"] .sidebar-theme-btn,
-:root[data-theme="nyanko-dark"] .sidebar-theme-btn {
+:root[data-theme="nyanko-dark"] .sidebar-theme-btn,
+:root[data-theme="kid-dark"] .sidebar-theme-btn,
+:root[data-theme="haibara-light"] .sidebar-theme-btn {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
   background: color-mix(in srgb, var(--accent) 9%, var(--bg-panel));
@@ -3116,7 +3449,9 @@ button {
 :root[data-theme="zhaolie-dark"] .sidebar-theme-btn:hover,
 :root[data-theme="zhaolie-light"] .sidebar-theme-btn:hover,
 :root[data-theme="nyanko-light"] .sidebar-theme-btn:hover,
-:root[data-theme="nyanko-dark"] .sidebar-theme-btn:hover {
+:root[data-theme="nyanko-dark"] .sidebar-theme-btn:hover,
+:root[data-theme="kid-dark"] .sidebar-theme-btn:hover,
+:root[data-theme="haibara-light"] .sidebar-theme-btn:hover {
   border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
   color: var(--seal);
 }
@@ -4288,7 +4623,9 @@ button {
 :root[data-theme="zhaolie-dark"] .markdown blockquote,
 :root[data-theme="zhaolie-light"] .markdown blockquote,
 :root[data-theme="nyanko-light"] .markdown blockquote,
-:root[data-theme="nyanko-dark"] .markdown blockquote {
+:root[data-theme="nyanko-dark"] .markdown blockquote,
+:root[data-theme="kid-dark"] .markdown blockquote,
+:root[data-theme="haibara-light"] .markdown blockquote {
   padding: 6px 13px;
   border-left-color: var(--seal);
   border-radius: 0 6px 6px 0;
@@ -4618,6 +4955,10 @@ button {
 :root[data-theme="nyanko-dark"] .composer::before {
   background: var(--nyanko-line) 0 0 / 100% 1.8px no-repeat;
 }
+:root[data-theme="kid-dark"] .composer::before,
+:root[data-theme="haibara-light"] .composer::before {
+  background: var(--conan-line) 0 0 / 100% 1.8px no-repeat;
+}
 .composer:hover:not(:focus-within) {
   border-color: color-mix(in srgb, var(--accent) 26%, var(--border-light));
 }
@@ -4714,6 +5055,18 @@ button {
   text-shadow:
     0 0 6px rgba(92, 214, 166, 0.68),
     0 0 11px rgba(224, 88, 76, 0.34);
+}
+:root[data-theme="kid-dark"] .composer-note {
+  color: #a6cbff;
+  text-shadow:
+    0 0 6px rgba(116, 169, 255, 0.72),
+    0 0 11px rgba(223, 77, 100, 0.32);
+}
+:root[data-theme="haibara-light"] .composer-note {
+  color: #6d5a9e;
+  text-shadow:
+    0 0 5px rgba(109, 90, 158, 0.38),
+    0 0 9px rgba(74, 130, 181, 0.24);
 }
 @keyframes composer-note-flow {
   0% {
@@ -5238,6 +5591,20 @@ button {
     0 3px 12px rgba(92, 214, 166, 0.32),
     inset 0 1px 0 rgba(228, 255, 244, 0.36);
 }
+:where(:root[data-theme="kid-dark"]) .composer-btn.send {
+  background: linear-gradient(135deg, #86b6ff 0%, #4b86ec 100%);
+  color: var(--on-accent);
+  box-shadow:
+    0 3px 12px rgba(116, 169, 255, 0.34),
+    inset 0 1px 0 rgba(232, 244, 255, 0.38);
+}
+:where(:root[data-theme="haibara-light"]) .composer-btn.send {
+  background: linear-gradient(135deg, #7c68b0 0%, #58468a 100%);
+  color: var(--on-accent);
+  box-shadow:
+    0 3px 10px rgba(109, 90, 158, 0.28),
+    inset 0 1px 0 rgba(245, 242, 255, 0.34);
+}
 .composer-btn.send:hover:not(:disabled) {
   transform: translateY(-0.5px);
   filter: brightness(1.07);
@@ -5466,8 +5833,26 @@ button {
   background-clip: text;
   color: transparent;
 }
+:root[data-theme="kid-dark"] .home-title {
+  font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "Yu Mincho", "SimSun", Georgia, serif;
+  letter-spacing: 0.04em;
+  background: linear-gradient(105deg, #f8fbff 0%, #cce0ff 56%, #74a9ff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+:root[data-theme="haibara-light"] .home-title {
+  font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", Georgia, serif;
+  letter-spacing: 0.03em;
+  background: linear-gradient(105deg, #232638 0%, #594788 56%, #4a82b5 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
 :root[data-theme="nyanko-light"] .home,
-:root[data-theme="nyanko-dark"] .home {
+:root[data-theme="nyanko-dark"] .home,
+:root[data-theme="kid-dark"] .home,
+:root[data-theme="haibara-light"] .home {
   justify-content: flex-start;
   padding: clamp(18px, 4.2vh, 50px) clamp(24px, 3vw, 48px) clamp(18px, 4.2vh, 50px) clamp(28px, 4.2vw, 76px);
 }
@@ -5477,24 +5862,41 @@ button {
   /* 根据窗口宽高动态扣减右侧画卷占比 min(38vw, 68vh)，在 1280/1440/1920 及各类高宽比下均不遮挡右侧大老师 */
   max-width: min(700px, max(440px, calc(100% - min(38vw, 68vh))));
 }
+/* 基德 & 灰原哀：按两幅背影原画的实际留白与重心定制微抬首页排版，彻底避开右下哥特尖塔石座与飘扬白大褂衣摆 */
+:root[data-theme="kid-dark"] .home-center {
+  margin: clamp(30px, 7.5vh, 92px) 0 auto 0;
+  max-width: min(670px, max(420px, calc(100% - min(40vw, 72vh))));
+}
+:root[data-theme="haibara-light"] .home-center {
+  margin: clamp(28px, 7vh, 88px) 0 auto 0;
+  max-width: min(650px, max(420px, calc(100% - min(42vw, 74vh))));
+}
 :root[data-theme="nyanko-light"] .recent-grid,
-:root[data-theme="nyanko-dark"] .recent-grid {
+:root[data-theme="nyanko-dark"] .recent-grid,
+:root[data-theme="kid-dark"] .recent-grid,
+:root[data-theme="haibara-light"] .recent-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 @media (max-height: 820px) {
   :root[data-theme="nyanko-light"] .recent-grid > .recent-item:nth-child(n + 5),
-  :root[data-theme="nyanko-dark"] .recent-grid > .recent-item:nth-child(n + 5) {
+  :root[data-theme="nyanko-dark"] .recent-grid > .recent-item:nth-child(n + 5),
+  :root[data-theme="kid-dark"] .recent-grid > .recent-item:nth-child(n + 5),
+  :root[data-theme="haibara-light"] .recent-grid > .recent-item:nth-child(n + 5) {
     display: none;
   }
 }
 @media (max-width: 1120px) {
   :root[data-theme="nyanko-light"] .home,
-  :root[data-theme="nyanko-dark"] .home {
+  :root[data-theme="nyanko-dark"] .home,
+  :root[data-theme="kid-dark"] .home,
+  :root[data-theme="haibara-light"] .home {
     justify-content: center;
     padding: clamp(20px, 4vh, 44px) 24px;
   }
   :root[data-theme="nyanko-light"] .home-center,
-  :root[data-theme="nyanko-dark"] .home-center {
+  :root[data-theme="nyanko-dark"] .home-center,
+  :root[data-theme="kid-dark"] .home-center,
+  :root[data-theme="haibara-light"] .home-center {
     margin: auto;
     max-width: 680px;
   }
@@ -5570,6 +5972,10 @@ button {
 :root[data-theme="nyanko-light"] .home-composer::before,
 :root[data-theme="nyanko-dark"] .home-composer::before {
   background: var(--nyanko-line) 0 0 / 100% 1.8px no-repeat;
+}
+:root[data-theme="kid-dark"] .home-composer::before,
+:root[data-theme="haibara-light"] .home-composer::before {
+  background: var(--conan-line) 0 0 / 100% 1.8px no-repeat;
 }
 .home-composer:hover:not(:focus-within) {
   border-color: color-mix(in srgb, var(--accent) 28%, var(--border-light));
@@ -5714,6 +6120,28 @@ button {
 :root[data-theme="nyanko-dark"] .composer-bar .pill[aria-expanded="true"] {
   background: rgba(92, 214, 166, 0.13);
   border-color: rgba(92, 214, 166, 0.32);
+  color: var(--text);
+}
+:root[data-theme="kid-dark"] .composer-bar .pill {
+  background: rgba(188, 214, 255, 0.058);
+  border-color: rgba(188, 214, 255, 0.15);
+  color: var(--text-dim);
+}
+:root[data-theme="kid-dark"] .composer-bar .pill:hover,
+:root[data-theme="kid-dark"] .composer-bar .pill[aria-expanded="true"] {
+  background: rgba(116, 169, 255, 0.14);
+  border-color: rgba(116, 169, 255, 0.34);
+  color: var(--text);
+}
+:root[data-theme="haibara-light"] .composer-bar .pill {
+  background: rgba(238, 240, 248, 0.88);
+  border-color: rgba(109, 90, 158, 0.16);
+  color: var(--text-dim);
+}
+:root[data-theme="haibara-light"] .composer-bar .pill:hover,
+:root[data-theme="haibara-light"] .composer-bar .pill[aria-expanded="true"] {
+  background: rgba(242, 239, 252, 0.96);
+  border-color: rgba(109, 90, 158, 0.34);
   color: var(--text);
 }
 :where(:root[data-theme="rainbow"]) .composer-bar .pill {
@@ -6919,6 +7347,20 @@ button {
   box-shadow:
     0 2px 12px rgba(92, 214, 166, 0.30),
     inset 0 1px 0 rgba(228, 255, 244, 0.34);
+}
+:where(:root[data-theme="kid-dark"]) .btn.primary {
+  background: linear-gradient(135deg, #86b6ff 0%, #4b86ec 100%);
+  color: var(--on-accent);
+  box-shadow:
+    0 2px 12px rgba(116, 169, 255, 0.32),
+    inset 0 1px 0 rgba(232, 244, 255, 0.36);
+}
+:where(:root[data-theme="haibara-light"]) .btn.primary {
+  background: linear-gradient(135deg, #7c68b0 0%, #58468a 100%);
+  color: var(--on-accent);
+  box-shadow:
+    0 2px 10px rgba(109, 90, 158, 0.26),
+    inset 0 1px 0 rgba(245, 242, 255, 0.32);
 }
 .btn.primary:hover:not(:disabled) {
   filter: brightness(1.07);
@@ -8143,11 +8585,16 @@ body,
   background: rgba(77, 140, 87, 0.14);
   color: #3d7d47;
 }
+.theme-series-badge.conan {
+  background: rgba(109, 90, 158, 0.14);
+  color: #5b488e;
+}
 :root[data-theme="ink-dark"] .theme-series-badge.classic,
 :root[data-theme="gujian-dark"] .theme-series-badge.classic,
 :root[data-theme="nanyuan-dark"] .theme-series-badge.classic,
 :root[data-theme="zhaolie-dark"] .theme-series-badge.classic,
-:root[data-theme="nyanko-dark"] .theme-series-badge.classic {
+:root[data-theme="nyanko-dark"] .theme-series-badge.classic,
+:root[data-theme="kid-dark"] .theme-series-badge.classic {
   background: rgba(103, 165, 255, 0.18);
   color: #8cc2ff;
 }
@@ -8155,7 +8602,8 @@ body,
 :root[data-theme="gujian-dark"] .theme-series-badge.xuandi,
 :root[data-theme="nanyuan-dark"] .theme-series-badge.xuandi,
 :root[data-theme="zhaolie-dark"] .theme-series-badge.xuandi,
-:root[data-theme="nyanko-dark"] .theme-series-badge.xuandi {
+:root[data-theme="nyanko-dark"] .theme-series-badge.xuandi,
+:root[data-theme="kid-dark"] .theme-series-badge.xuandi {
   background: rgba(214, 171, 106, 0.18);
   color: #e6bf7d;
 }
@@ -8163,7 +8611,8 @@ body,
 :root[data-theme="gujian-dark"] .theme-series-badge.zhaolie,
 :root[data-theme="nanyuan-dark"] .theme-series-badge.zhaolie,
 :root[data-theme="zhaolie-dark"] .theme-series-badge.zhaolie,
-:root[data-theme="nyanko-dark"] .theme-series-badge.zhaolie {
+:root[data-theme="nyanko-dark"] .theme-series-badge.zhaolie,
+:root[data-theme="kid-dark"] .theme-series-badge.zhaolie {
   background: rgba(223, 97, 70, 0.20);
   color: #f08a73;
 }
@@ -8171,9 +8620,19 @@ body,
 :root[data-theme="gujian-dark"] .theme-series-badge.natsume,
 :root[data-theme="nanyuan-dark"] .theme-series-badge.natsume,
 :root[data-theme="zhaolie-dark"] .theme-series-badge.natsume,
-:root[data-theme="nyanko-dark"] .theme-series-badge.natsume {
+:root[data-theme="nyanko-dark"] .theme-series-badge.natsume,
+:root[data-theme="kid-dark"] .theme-series-badge.natsume {
   background: rgba(92, 214, 166, 0.18);
   color: #79e5bb;
+}
+:root[data-theme="ink-dark"] .theme-series-badge.conan,
+:root[data-theme="gujian-dark"] .theme-series-badge.conan,
+:root[data-theme="nanyuan-dark"] .theme-series-badge.conan,
+:root[data-theme="zhaolie-dark"] .theme-series-badge.conan,
+:root[data-theme="nyanko-dark"] .theme-series-badge.conan,
+:root[data-theme="kid-dark"] .theme-series-badge.conan {
+  background: rgba(116, 169, 255, 0.20);
+  color: #9ac4ff;
 }
 .theme-series-name {
   font-size: 13px;
@@ -8259,6 +8718,8 @@ body,
 .theme-preview-tag.zhaolie-light { background: rgba(197, 141, 50, 0.18); color: #9c681c; }
 .theme-preview-tag.nyanko-light { background: rgba(217, 119, 50, 0.16); color: #b45a1d; }
 .theme-preview-tag.nyanko-dark { background: rgba(92, 214, 166, 0.20); color: #7be8be; }
+.theme-preview-tag.kid-dark { background: rgba(116, 169, 255, 0.22); color: #9fc7ff; }
+.theme-preview-tag.haibara-light { background: rgba(109, 90, 158, 0.15); color: #5b488e; }
 .theme-card {
   display: flex;
   flex-direction: column;
@@ -8585,7 +9046,9 @@ body,
 .theme-card-zhaolie-dark.active,
 .theme-card-zhaolie-light.active,
 .theme-card-nyanko-light.active,
-.theme-card-nyanko-dark.active {
+.theme-card-nyanko-dark.active,
+.theme-card-kid-dark.active,
+.theme-card-haibara-light.active {
   border-color: var(--accent);
   box-shadow:
     0 0 0 1px color-mix(in srgb, var(--accent) 36%, transparent),
@@ -8826,6 +9289,88 @@ body,
 .theme-card-preview.nyanko-dark .theme-preview-seal {
   background: rgba(224, 88, 76, 0.90);
   border-color: rgba(212, 248, 234, 0.40);
+}
+/* 名侦探柯南 · 基德 / 灰原哀微缩画布 */
+.theme-card-preview.kid-dark {
+  background:
+    radial-gradient(circle 28px at 84% 20%, rgba(196, 224, 255, 0.34), transparent 72%),
+    url("./assets/kid-dark-backdrop.webp") right bottom / cover no-repeat,
+    #08101d;
+  border-color: rgba(116, 169, 255, 0.32);
+}
+.theme-card-preview.haibara-light {
+  background:
+    radial-gradient(circle 34px at 88% 14%, rgba(176, 208, 246, 0.32), transparent 72%),
+    url("./assets/haibara-light-backdrop.webp") right bottom / cover no-repeat,
+    #f4f5fa;
+  border-color: rgba(109, 90, 158, 0.26);
+}
+.theme-card-preview.kid-dark .theme-preview-sheet,
+.theme-card-preview.haibara-light .theme-preview-sheet {
+  position: absolute;
+  left: 10%;
+  right: 42%;
+  top: 24px;
+  bottom: 13px;
+  border-radius: 6px;
+}
+.theme-card-preview.kid-dark .theme-preview-sheet {
+  background: rgba(15, 25, 44, 0.86);
+  border: 1px solid rgba(116, 169, 255, 0.28);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.42), inset 0 1.5px 0 rgba(116, 169, 255, 0.66);
+}
+.theme-card-preview.haibara-light .theme-preview-sheet {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(109, 90, 158, 0.24);
+  box-shadow: 0 3px 10px rgba(34, 40, 68, 0.08), inset 0 1.5px 0 rgba(109, 90, 158, 0.56);
+}
+.theme-card-preview.kid-dark .theme-preview-sheet::before,
+.theme-card-preview.haibara-light .theme-preview-sheet::before {
+  content: "";
+  position: absolute;
+  left: 7px;
+  right: 14px;
+  top: 9px;
+  height: 2.5px;
+  border-radius: 999px;
+}
+.theme-card-preview.kid-dark .theme-preview-sheet::before {
+  background: linear-gradient(90deg, #74a9ff, #e8f1ff, #df4d64);
+}
+.theme-card-preview.haibara-light .theme-preview-sheet::before {
+  background: linear-gradient(90deg, #4a82b5, #6d5a9e);
+}
+.theme-card-preview.kid-dark .theme-preview-sheet::after {
+  content: "";
+  position: absolute;
+  left: 7px;
+  right: 9px;
+  top: 19px;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(237, 243, 255, 0.28);
+  box-shadow: 0 7px 0 rgba(237, 243, 255, 0.16), 0 14px 0 rgba(116, 169, 255, 0.30);
+}
+.theme-card-preview.haibara-light .theme-preview-sheet::after {
+  content: "";
+  position: absolute;
+  left: 7px;
+  right: 9px;
+  top: 19px;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(42, 48, 76, 0.20);
+  box-shadow: 0 7px 0 rgba(42, 48, 76, 0.13), 0 14px 0 rgba(109, 90, 158, 0.26);
+}
+.theme-card-preview.kid-dark .theme-preview-seal {
+  background: rgba(223, 77, 100, 0.92);
+  border-color: rgba(218, 234, 255, 0.44);
+  font-size: 8.5px;
+  letter-spacing: 0.02em;
+}
+.theme-card-preview.haibara-light .theme-preview-seal {
+  background: rgba(109, 90, 158, 0.90);
+  border-color: rgba(244, 245, 250, 0.50);
 }
 .theme-card-meta {
   display: flex;
@@ -10053,7 +10598,9 @@ button.head-badge:hover {
 :root[data-theme="zhaolie-dark"] .home-eyebrow,
 :root[data-theme="zhaolie-light"] .home-eyebrow,
 :root[data-theme="nyanko-light"] .home-eyebrow,
-:root[data-theme="nyanko-dark"] .home-eyebrow {
+:root[data-theme="nyanko-dark"] .home-eyebrow,
+:root[data-theme="kid-dark"] .home-eyebrow,
+:root[data-theme="haibara-light"] .home-eyebrow {
   border-color: color-mix(in srgb, var(--accent) 30%, var(--border-light));
 }
 :root[data-theme="gujian-dark"] .home-eyebrow-mode::before,
@@ -10069,7 +10616,9 @@ button.head-badge:hover {
   box-shadow: 0 0 6px color-mix(in srgb, var(--seal) 55%, transparent);
 }
 :root[data-theme="zhaolie-dark"] .home-eyebrow-mode::before,
-:root[data-theme="zhaolie-light"] .home-eyebrow-mode::before {
+:root[data-theme="zhaolie-light"] .home-eyebrow-mode::before,
+:root[data-theme="kid-dark"] .home-eyebrow-mode::before,
+:root[data-theme="haibara-light"] .home-eyebrow-mode::before {
   width: 6px;
   height: 6px;
   border-radius: 1.5px;
@@ -10084,7 +10633,9 @@ button.head-badge:hover {
 :root[data-theme="zhaolie-dark"] .home-description-gujian,
 :root[data-theme="zhaolie-light"] .home-description-gujian,
 :root[data-theme="nyanko-light"] .home-description-gujian,
-:root[data-theme="nyanko-dark"] .home-description-gujian {
+:root[data-theme="nyanko-dark"] .home-description-gujian,
+:root[data-theme="kid-dark"] .home-description-gujian,
+:root[data-theme="haibara-light"] .home-description-gujian {
   font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", Georgia, serif;
   letter-spacing: 0.02em;
 }
@@ -10290,6 +10841,8 @@ button:focus-visible {
 :root[data-theme="gujian-dark"] .zhaolie-light-backdrop,
 :root[data-theme="gujian-dark"] .nyanko-light-backdrop,
 :root[data-theme="gujian-dark"] .nyanko-dark-backdrop,
+:root[data-theme="gujian-dark"] .kid-dark-backdrop,
+:root[data-theme="gujian-dark"] .haibara-light-backdrop,
 :root[data-theme="gujian-dark"] .zhaolie-ambient-canvas { display: none; }
 :root[data-theme="gujian-dark"] .gujian-dark-backdrop { display: block; }
 :root[data-theme="gujian-light"] .sky-backdrop { visibility: hidden; }
@@ -10301,7 +10854,9 @@ button:focus-visible {
 :root[data-theme="gujian-light"] .zhaolie-dark-backdrop,
 :root[data-theme="gujian-light"] .zhaolie-light-backdrop,
 :root[data-theme="gujian-light"] .nyanko-light-backdrop,
-:root[data-theme="gujian-light"] .nyanko-dark-backdrop { display: none; }
+:root[data-theme="gujian-light"] .nyanko-dark-backdrop,
+:root[data-theme="gujian-light"] .kid-dark-backdrop,
+:root[data-theme="gujian-light"] .haibara-light-backdrop { display: none; }
 :root[data-theme="gujian-light"] .gujian-light-backdrop,
 :root[data-theme="gujian-light"] .zhaolie-ambient-canvas { display: block; }
 :root[data-theme="nanyuan-dark"] .sky-backdrop { visibility: hidden; }
@@ -10314,6 +10869,8 @@ button:focus-visible {
 :root[data-theme="nanyuan-dark"] .zhaolie-light-backdrop,
 :root[data-theme="nanyuan-dark"] .nyanko-light-backdrop,
 :root[data-theme="nanyuan-dark"] .nyanko-dark-backdrop,
+:root[data-theme="nanyuan-dark"] .kid-dark-backdrop,
+:root[data-theme="nanyuan-dark"] .haibara-light-backdrop,
 :root[data-theme="nanyuan-dark"] .zhaolie-ambient-canvas { display: none; }
 :root[data-theme="nanyuan-dark"] .nanyuan-dark-backdrop { display: block; }
 :root[data-theme="nanyuan-light"] .sky-backdrop { visibility: hidden; }
@@ -10325,7 +10882,9 @@ button:focus-visible {
 :root[data-theme="nanyuan-light"] .zhaolie-dark-backdrop,
 :root[data-theme="nanyuan-light"] .zhaolie-light-backdrop,
 :root[data-theme="nanyuan-light"] .nyanko-light-backdrop,
-:root[data-theme="nanyuan-light"] .nyanko-dark-backdrop { display: none; }
+:root[data-theme="nanyuan-light"] .nyanko-dark-backdrop,
+:root[data-theme="nanyuan-light"] .kid-dark-backdrop,
+:root[data-theme="nanyuan-light"] .haibara-light-backdrop { display: none; }
 :root[data-theme="nanyuan-light"] .nanyuan-light-backdrop,
 :root[data-theme="nanyuan-light"] .zhaolie-ambient-canvas { display: block; }
 
@@ -10334,6 +10893,8 @@ button:focus-visible {
 .zhaolie-light-backdrop,
 .nyanko-light-backdrop,
 .nyanko-dark-backdrop,
+.kid-dark-backdrop,
+.haibara-light-backdrop,
 .zhaolie-ambient-canvas {
   display: none;
   position: fixed;
@@ -10358,6 +10919,12 @@ button:focus-visible {
 :root[data-theme="nyanko-dark"] .app.app-in-session > .zhaolie-ambient-canvas {
   opacity: 0.52;
 }
+:root[data-theme="kid-dark"] .app.app-in-session > .zhaolie-ambient-canvas {
+  opacity: 0.46;
+}
+:root[data-theme="haibara-light"] .app.app-in-session > .zhaolie-ambient-canvas {
+  opacity: 0.42;
+}
 .zhaolie-dark-backdrop {
   background:
     radial-gradient(ellipse 420px 160px at calc(100% - 130px) calc(100% - 42px), rgba(16, 16, 18, 0.76) 0%, rgba(16, 16, 18, 0.46) 52%, rgba(16, 16, 18, 0) 100%),
@@ -10377,7 +10944,7 @@ button:focus-visible {
     url("./assets/zhaolie-light-backdrop.webp") right bottom / cover no-repeat;
   opacity: 0.52;
 }
-/* 夏目友人帐 · 晴日老师 / 妖狐大斑：使用 right bottom / contain 保证各种宽高比窗口下人物与树枝永不被裁切或放大挤占左侧。 */
+/* 夏目友人帐 & 名侦探柯南右侧角色画卷：统一使用 right bottom / contain 保证各种宽高比窗口下人物与细节永不被裁切或放大挤占左侧。 */
 .nyanko-light-backdrop {
   background:
     radial-gradient(ellipse 430px 168px at calc(100% - 130px) calc(100% - 42px), rgba(250, 246, 235, 0.94) 0%, rgba(250, 246, 235, 0.78) 48%, rgba(250, 246, 235, 0) 100%),
@@ -10393,14 +10960,33 @@ button:focus-visible {
   opacity: 0.80;
   transition: opacity 0.28s ease;
 }
+.kid-dark-backdrop {
+  background:
+    radial-gradient(ellipse 430px 168px at calc(100% - 130px) calc(100% - 42px), rgba(8, 16, 29, 0.86) 0%, rgba(8, 16, 29, 0.56) 50%, rgba(8, 16, 29, 0) 100%),
+    url("./assets/kid-dark-backdrop.webp") right bottom / contain no-repeat;
+  opacity: 0.84;
+  transition: opacity 0.28s ease;
+}
+.haibara-light-backdrop {
+  background:
+    radial-gradient(ellipse 430px 168px at calc(100% - 130px) calc(100% - 42px), rgba(244, 245, 250, 0.94) 0%, rgba(244, 245, 250, 0.78) 48%, rgba(244, 245, 250, 0) 100%),
+    linear-gradient(rgba(244, 245, 250, 0.08), rgba(244, 245, 250, 0.08)),
+    url("./assets/haibara-light-backdrop.webp") right bottom / contain no-repeat;
+  opacity: 0.78;
+  transition: opacity 0.28s ease;
+}
 @media (max-width: 1120px) {
   .nyanko-light-backdrop,
-  .nyanko-dark-backdrop {
+  .nyanko-dark-backdrop,
+  .kid-dark-backdrop,
+  .haibara-light-backdrop {
     opacity: 0.44;
   }
 }
 .app.app-in-session > .nyanko-light-backdrop,
-.app.app-in-session > .nyanko-dark-backdrop {
+.app.app-in-session > .nyanko-dark-backdrop,
+.app.app-in-session > .kid-dark-backdrop,
+.app.app-in-session > .haibara-light-backdrop {
   opacity: 0.28;
 }
 :root[data-theme="zhaolie-dark"] .sky-backdrop { visibility: hidden; }
@@ -10412,7 +10998,9 @@ button:focus-visible {
 :root[data-theme="zhaolie-dark"] .nanyuan-light-backdrop,
 :root[data-theme="zhaolie-dark"] .zhaolie-light-backdrop,
 :root[data-theme="zhaolie-dark"] .nyanko-light-backdrop,
-:root[data-theme="zhaolie-dark"] .nyanko-dark-backdrop { display: none; }
+:root[data-theme="zhaolie-dark"] .nyanko-dark-backdrop,
+:root[data-theme="zhaolie-dark"] .kid-dark-backdrop,
+:root[data-theme="zhaolie-dark"] .haibara-light-backdrop { display: none; }
 :root[data-theme="zhaolie-dark"] .zhaolie-dark-backdrop,
 :root[data-theme="zhaolie-dark"] .zhaolie-ambient-canvas { display: block; }
 :root[data-theme="zhaolie-light"] .sky-backdrop { visibility: hidden; }
@@ -10424,7 +11012,9 @@ button:focus-visible {
 :root[data-theme="zhaolie-light"] .nanyuan-light-backdrop,
 :root[data-theme="zhaolie-light"] .zhaolie-dark-backdrop,
 :root[data-theme="zhaolie-light"] .nyanko-light-backdrop,
-:root[data-theme="zhaolie-light"] .nyanko-dark-backdrop { display: none; }
+:root[data-theme="zhaolie-light"] .nyanko-dark-backdrop,
+:root[data-theme="zhaolie-light"] .kid-dark-backdrop,
+:root[data-theme="zhaolie-light"] .haibara-light-backdrop { display: none; }
 :root[data-theme="zhaolie-light"] .zhaolie-light-backdrop,
 :root[data-theme="zhaolie-light"] .zhaolie-ambient-canvas { display: block; }
 :root[data-theme="nyanko-light"] .sky-backdrop { visibility: hidden; }
@@ -10436,7 +11026,9 @@ button:focus-visible {
 :root[data-theme="nyanko-light"] .nanyuan-light-backdrop,
 :root[data-theme="nyanko-light"] .zhaolie-dark-backdrop,
 :root[data-theme="nyanko-light"] .zhaolie-light-backdrop,
-:root[data-theme="nyanko-light"] .nyanko-dark-backdrop { display: none; }
+:root[data-theme="nyanko-light"] .nyanko-dark-backdrop,
+:root[data-theme="nyanko-light"] .kid-dark-backdrop,
+:root[data-theme="nyanko-light"] .haibara-light-backdrop { display: none; }
 :root[data-theme="nyanko-light"] .nyanko-light-backdrop,
 :root[data-theme="nyanko-light"] .zhaolie-ambient-canvas { display: block; }
 :root[data-theme="nyanko-dark"] .sky-backdrop { visibility: hidden; }
@@ -10448,9 +11040,39 @@ button:focus-visible {
 :root[data-theme="nyanko-dark"] .nanyuan-light-backdrop,
 :root[data-theme="nyanko-dark"] .zhaolie-dark-backdrop,
 :root[data-theme="nyanko-dark"] .zhaolie-light-backdrop,
-:root[data-theme="nyanko-dark"] .nyanko-light-backdrop { display: none; }
+:root[data-theme="nyanko-dark"] .nyanko-light-backdrop,
+:root[data-theme="nyanko-dark"] .kid-dark-backdrop,
+:root[data-theme="nyanko-dark"] .haibara-light-backdrop { display: none; }
 :root[data-theme="nyanko-dark"] .nyanko-dark-backdrop,
 :root[data-theme="nyanko-dark"] .zhaolie-ambient-canvas { display: block; }
+:root[data-theme="kid-dark"] .sky-backdrop { visibility: hidden; }
+:root[data-theme="kid-dark"] .dawn-backdrop,
+:root[data-theme="kid-dark"] .rainbow-backdrop,
+:root[data-theme="kid-dark"] .gujian-dark-backdrop,
+:root[data-theme="kid-dark"] .gujian-light-backdrop,
+:root[data-theme="kid-dark"] .nanyuan-dark-backdrop,
+:root[data-theme="kid-dark"] .nanyuan-light-backdrop,
+:root[data-theme="kid-dark"] .zhaolie-dark-backdrop,
+:root[data-theme="kid-dark"] .zhaolie-light-backdrop,
+:root[data-theme="kid-dark"] .nyanko-light-backdrop,
+:root[data-theme="kid-dark"] .nyanko-dark-backdrop,
+:root[data-theme="kid-dark"] .haibara-light-backdrop { display: none; }
+:root[data-theme="kid-dark"] .kid-dark-backdrop,
+:root[data-theme="kid-dark"] .zhaolie-ambient-canvas { display: block; }
+:root[data-theme="haibara-light"] .sky-backdrop { visibility: hidden; }
+:root[data-theme="haibara-light"] .dawn-backdrop,
+:root[data-theme="haibara-light"] .rainbow-backdrop,
+:root[data-theme="haibara-light"] .gujian-dark-backdrop,
+:root[data-theme="haibara-light"] .gujian-light-backdrop,
+:root[data-theme="haibara-light"] .nanyuan-dark-backdrop,
+:root[data-theme="haibara-light"] .nanyuan-light-backdrop,
+:root[data-theme="haibara-light"] .zhaolie-dark-backdrop,
+:root[data-theme="haibara-light"] .zhaolie-light-backdrop,
+:root[data-theme="haibara-light"] .nyanko-light-backdrop,
+:root[data-theme="haibara-light"] .nyanko-dark-backdrop,
+:root[data-theme="haibara-light"] .kid-dark-backdrop { display: none; }
+:root[data-theme="haibara-light"] .haibara-light-backdrop,
+:root[data-theme="haibara-light"] .zhaolie-ambient-canvas { display: block; }
 
 /* 底排右侧的操作区，始终靠右对齐。 */
 .composer-actions {

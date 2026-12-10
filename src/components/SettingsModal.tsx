@@ -3169,6 +3169,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                       "theme-card-zhaolie-light": theme.id === "zhaolie-light",
                       "theme-card-nyanko-light": theme.id === "nyanko-light",
                       "theme-card-nyanko-dark": theme.id === "nyanko-dark",
+                      "theme-card-kid-dark": theme.id === "kid-dark",
+                      "theme-card-haibara-light": theme.id === "haibara-light",
                       active: state.theme === theme.id,
                     }}
                     aria-pressed={state.theme === theme.id ? "true" : "false"}
@@ -3258,6 +3260,20 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                         <span class="theme-preview-seal">大斑</span>
                       </div>
                     </Show>
+                    <Show when={theme.id === "kid-dark"}>
+                      <div class="theme-card-preview kid-dark" aria-hidden="true">
+                        <span class="theme-preview-tag kid-dark">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">1412</span>
+                      </div>
+                    </Show>
+                    <Show when={theme.id === "haibara-light"}>
+                      <div class="theme-card-preview haibara-light" aria-hidden="true">
+                        <span class="theme-preview-tag haibara-light">{theme.badgeTag}</span>
+                        <span class="theme-preview-sheet" />
+                        <span class="theme-preview-seal">霁雪</span>
+                      </div>
+                    </Show>
                     <div class="theme-card-meta">
                       <span class="theme-card-title">{theme.title}</span>
                       <span class="theme-card-sub">{theme.subtitle}</span>
@@ -3272,9 +3288,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 <section class="settings-group">
                   <h3 class="settings-group-title">主题风格</h3>
                   <p class="settings-group-desc">
-                    {totalVisibleThemes() > 9
-                      ? `按系列分组归类，共 ${totalVisibleThemes()} 套主题即点即换，选择会自动记住；含实时风铃物理、森夜灵萤、晨曦光束与国画动态特效。`
-                      : "按系列分组归类，九套主题即点即换，选择会自动记住；汉昭烈帝采用实时动态光影氛围，汉宣帝采用双翼淡雅画卷。"}
+                    {totalVisibleThemes() > 11
+                      ? `按系列分组归类，共 ${totalVisibleThemes()} 套主题即点即换，选择会自动记住；含实时风铃物理、森夜灵萤、飞牌白羽、棱镜细雪与国画动态特效。`
+                      : `按系列分组归类，共 ${totalVisibleThemes()} 套主题即点即换，选择会自动记住；含飞牌白羽、棱镜细雪、晨曦星火与汉风国画动态特效。`}
                   </p>
                   <div class="theme-series-list">
                     <For each={activeSeries()}>

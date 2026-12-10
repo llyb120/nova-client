@@ -56,13 +56,15 @@
 :root[data-theme="gujian-light"] .browser-stage,
 :root[data-theme="nanyuan-light"] .browser-stage,
 :root[data-theme="zhaolie-light"] .browser-stage,
-:root[data-theme="nyanko-light"] .browser-stage {
+:root[data-theme="nyanko-light"] .browser-stage,
+:root[data-theme="haibara-light"] .browser-stage {
   background: var(--bg-input, var(--bg-panel));
 }
 :root[data-theme="gujian-dark"] .browser-stage,
 :root[data-theme="nanyuan-dark"] .browser-stage,
 :root[data-theme="zhaolie-dark"] .browser-stage,
-:root[data-theme="nyanko-dark"] .browser-stage {
+:root[data-theme="nyanko-dark"] .browser-stage,
+:root[data-theme="kid-dark"] .browser-stage {
   background: var(--bg, #13140f);
 }
 

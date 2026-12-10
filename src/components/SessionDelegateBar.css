@@ -98,7 +98,9 @@
 :root[data-theme="zhaolie-dark"] .sdb-active-strip,
 :root[data-theme="zhaolie-light"] .sdb-active-strip,
 :root[data-theme="nyanko-light"] .sdb-active-strip,
-:root[data-theme="nyanko-dark"] .sdb-active-strip {
+:root[data-theme="nyanko-dark"] .sdb-active-strip,
+:root[data-theme="kid-dark"] .sdb-active-strip,
+:root[data-theme="haibara-light"] .sdb-active-strip {
   border-color: color-mix(in srgb, var(--accent) 36%, var(--border-light));
   background: linear-gradient(
     135deg,

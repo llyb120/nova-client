@@ -10,8 +10,10 @@ import nyankoTanzakuUrl from "./assets/nyanko-light-tanzaku.webp";
  * - nanyuan-light（南园 · 烟雨少陵）：自右上花枝微风慢落的半透明海棠绯花瓣 + 极细腻斜织青岚烟雨丝
  * - nyanko-light（友人帐 · 晴日老师）：纯自然柔缓夏风驱动的三级物理摇曳（青枫树枝 + 玻璃风铃 + 28 片 S 波短册）+ 绿荫光斑 + 归名和纸页
  * - nyanko-dark（友人帐 · 妖狐大斑）：古石灯笼暖烛微光 + 斑金眸微辉 + 李萨如漫游呼吸森萤 + 银青妖力流光绸带 + 幽夜归名纸页
+ * - kid-dark（基德 · 月下の奇術師）：明月光晕 + 远景柔和探照灯 + 单片眼镜与扑克牌尖星芒闪烁 + 3D 翻转扑克飞牌 + 白鸽落羽 + 月影魔术微星
+ * - haibara-light（灰原哀 · 霁雪初晴）：窗畔初晴棱光光束 + 水晶棱镜色散微芒 + 瓷杯红茶轻袅暖雾 + 六瓣微晶细雪与日光雪尘
  *
- * 性能护栏：仅在以上 6 套动态主题激活且窗口可见时运行动画，切走主题立即停止 RAF 并释放画布像素；
+ * 性能护栏：仅在以上 8 套动态主题激活且窗口可见时运行动画，切走主题立即停止 RAF 并释放画布像素；
  * 遵循 prefers-reduced-motion（开启减弱动态效果时仅绘制单帧静景）。
  */
 
@@ -21,7 +23,9 @@ export type AmbientBackdropMode =
   | "gujian-light"
   | "nanyuan-light"
   | "nyanko-light"
-  | "nyanko-dark";
+  | "nyanko-dark"
+  | "kid-dark"
+  | "haibara-light";
 
 interface EmberParticle {
   x: number;
@@ -159,6 +163,81 @@ interface ChimeRing {
   r: number;
   maxR: number;
   alpha: number;
+}
+
+interface KidPlayingCard {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  w: number;
+  h: number;
+  rot: number;
+  vRot: number;
+  flipFreq: number;
+  swayFreq: number;
+  phase: number;
+  suit: 0 | 1 | 2 | 3; // 0=spade, 1=diamond, 2=heart, 3=club
+}
+
+interface KidFeather {
+  x: number;
+  y: number;
+  len: number;
+  vx: number;
+  vy: number;
+  swayAmp: number;
+  swayFreq: number;
+  rot: number;
+  phase: number;
+}
+
+interface KidSparkle {
+  x: number;
+  y: number;
+  r: number;
+  pulseFreq: number;
+  phase: number;
+  tint: 0 | 1 | 2; // 0=silver, 1=cobalt, 2=crimson
+}
+
+interface HaibaraSnowflake {
+  x: number;
+  y: number;
+  r: number;
+  vx: number;
+  vy: number;
+  swayAmp: number;
+  swayFreq: number;
+  rot: number;
+  vRot: number;
+  phase: number;
+  tint: 0 | 1 | 2; // 0=ice-blue, 1=iris-violet, 2=snow-white
+}
+
+interface HaibaraIceMote {
+  x: number;
+  y: number;
+  r: number;
+  vx: number;
+  vy: number;
+  pulseFreq: number;
+  phase: number;
+  prism: boolean;
+}
+
+interface HaibaraPetal {
+  x: number;
+  y: number;
+  size: number;
+  vx: number;
+  vy: number;
+  swayAmp: number;
+  swayFreq: number;
+  rot: number;
+  vRot: number;
+  flipFreq: number;
+  phase: number;
 }
 
 function mulberry32(seed: number): () => number {
@@ -316,6 +395,83 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     crimson: i % 13 === 0,
   }));
 
+  // 名侦探柯南 · 怪盗基德（月下の奇術師）专属粒子池
+  const kidCards: KidPlayingCard[] = Array.from({ length: 8 }, (_, i) => ({
+    x: 0.56 + rand() * 0.41,
+    y: 0.08 + rand() * 0.78,
+    vx: -0.014 - rand() * 0.014,
+    vy: 0.008 + (rand() - 0.35) * 0.016,
+    w: 15 + rand() * 6,
+    h: 22 + rand() * 8,
+    rot: -0.6 + rand() * 1.2,
+    vRot: (rand() - 0.5) * 0.85,
+    flipFreq: 1.35 + rand() * 1.45,
+    swayFreq: 0.62 + rand() * 0.55,
+    phase: rand() * Math.PI * 2,
+    suit: (i % 4) as 0 | 1 | 2 | 3,
+  }));
+
+  const kidFeathers: KidFeather[] = Array.from({ length: 12 }, () => ({
+    x: 0.56 + rand() * 0.42,
+    y: 0.06 + rand() * 0.82,
+    len: 15 + rand() * 12,
+    vx: -0.010 - rand() * 0.010,
+    vy: 0.012 + rand() * 0.013,
+    swayAmp: 0.012 + rand() * 0.014,
+    swayFreq: 0.72 + rand() * 0.65,
+    rot: -0.5 + rand() * 1.0,
+    phase: rand() * Math.PI * 2,
+  }));
+
+  const kidSparkles: KidSparkle[] = Array.from({ length: 24 }, (_, i) => ({
+    x: 0.52 + rand() * 0.46,
+    y: 0.05 + rand() * 0.82,
+    r: 1.4 + rand() * 2.2,
+    pulseFreq: 0.8 + rand() * 1.4,
+    phase: rand() * Math.PI * 2,
+    tint: (i % 9 === 0 ? 2 : i % 3 === 0 ? 1 : 0) as 0 | 1 | 2,
+  }));
+
+  // 名侦探柯南 · 灰原哀（霁雪初晴）专属粒子池
+  const haibaraFlakes: HaibaraSnowflake[] = Array.from({ length: 18 }, (_, i) => ({
+    x: 0.54 + rand() * 0.45,
+    y: 0.04 + rand() * 0.86,
+    r: 4.2 + rand() * 5.2,
+    vx: -0.008 - rand() * 0.009,
+    vy: 0.013 + rand() * 0.013,
+    swayAmp: 0.009 + rand() * 0.011,
+    swayFreq: 0.55 + rand() * 0.55,
+    rot: rand() * Math.PI * 2,
+    vRot: (rand() - 0.5) * 0.48,
+    phase: rand() * Math.PI * 2,
+    tint: (i % 4 === 0 ? 1 : i % 3 === 0 ? 2 : 0) as 0 | 1 | 2,
+  }));
+
+  const haibaraMotes: HaibaraIceMote[] = Array.from({ length: 22 }, (_, i) => ({
+    x: 0.52 + rand() * 0.46,
+    y: 0.06 + rand() * 0.82,
+    r: 1.5 + rand() * 2.4,
+    vx: -0.005 - rand() * 0.006,
+    vy: 0.005 + rand() * 0.008,
+    pulseFreq: 0.65 + rand() * 1.1,
+    phase: rand() * Math.PI * 2,
+    prism: i % 3 === 0,
+  }));
+
+  const haibaraPetals: HaibaraPetal[] = Array.from({ length: 5 }, () => ({
+    x: 0.72 + rand() * 0.27,
+    y: 0.08 + rand() * 0.64,
+    size: 4.4 + rand() * 3.2,
+    vx: -0.013 - rand() * 0.010,
+    vy: 0.011 + rand() * 0.011,
+    swayAmp: 0.010 + rand() * 0.012,
+    swayFreq: 0.62 + rand() * 0.55,
+    rot: rand() * Math.PI * 2,
+    vRot: (rand() - 0.5) * 0.75,
+    flipFreq: 0.9 + rand() * 1.1,
+    phase: rand() * Math.PI * 2,
+  }));
+
   // 晴日老师水彩分层精灵按需懒加载（仅切入 nyanko-light 时解码，其他主题零开销）
   let nyankoSpritesLoaded = false;
   let nyankoBranchImg: HTMLImageElement | null = null;
@@ -369,7 +525,9 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       t === "gujian-light" ||
       t === "nanyuan-light" ||
       t === "nyanko-light" ||
-      t === "nyanko-dark"
+      t === "nyanko-dark" ||
+      t === "kid-dark" ||
+      t === "haibara-light"
       ? t
       : null;
   };
@@ -1316,6 +1474,485 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     }
   };
 
+  // 绘制四芒菱形星芒（基德单片眼镜与飞牌反光复用）
+  const drawDiamondGlint = (x: number, y: number, radius: number, alpha: number, rgb = "226, 240, 255") => {
+    if (!ctx || alpha <= 0.01) return;
+    ctx.save();
+    ctx.translate(x, y);
+    const halo = ctx.createRadialGradient(0, 0, 0, 0, 0, radius * 0.72);
+    halo.addColorStop(0, `rgba(255, 255, 255, ${(alpha * 0.92).toFixed(3)})`);
+    halo.addColorStop(0.28, `rgba(${rgb}, ${(alpha * 0.52).toFixed(3)})`);
+    halo.addColorStop(1, `rgba(${rgb}, 0)`);
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.72, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 十字主星芒 + 45° 细副芒
+    const spike = (len: number, thick: number, a: number) => {
+      ctx.fillStyle = `rgba(242, 249, 255, ${a.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.moveTo(0, -len);
+      ctx.quadraticCurveTo(thick * 0.35, -thick * 0.35, len, 0);
+      ctx.quadraticCurveTo(thick * 0.35, thick * 0.35, 0, len);
+      ctx.quadraticCurveTo(-thick * 0.35, thick * 0.35, -len, 0);
+      ctx.quadraticCurveTo(-thick * 0.35, -thick * 0.35, 0, -len);
+      ctx.closePath();
+      ctx.fill();
+    };
+    spike(radius, Math.max(1.2, radius * 0.085), alpha * 0.92);
+    ctx.rotate(Math.PI / 4);
+    spike(radius * 0.42, Math.max(0.9, radius * 0.055), alpha * 0.52);
+    ctx.restore();
+  };
+
+  // 怪盗基德 · 月下の奇術師：明月银辉 + 柔和夜空探照灯 + 单片眼镜/飞牌星芒 + 3D 翻转扑克飞牌 + 白鸽落羽
+  const drawKidDark = (t: number, dt: number) => {
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+
+    const IMG_W = 1344;
+    const IMG_H = 756;
+    const scale = Math.min(width / IMG_W, height / IMG_H);
+    const ox = width - IMG_W * scale;
+    const oy = height - IMG_H * scale;
+    const isSession = Boolean(canvas.parentElement?.classList.contains("app-in-session"));
+    const isNarrow = width < 1120;
+    const fxScale = isSession ? 0.42 : isNarrow ? 0.62 : 1.0;
+
+    // 1. 硕大满月呼吸银辉光晕（精准锚定原画圆月中心 976, 244）
+    const moonX = ox + 976 * scale;
+    const moonY = oy + 244 * scale;
+    const moonPulse = 0.88 + 0.12 * Math.sin(t * 0.40);
+    const moonHalo = ctx.createRadialGradient(moonX, moonY, 92 * scale, moonX, moonY, 410 * scale);
+    moonHalo.addColorStop(0, `rgba(214, 232, 255, ${(0.20 * moonPulse * fxScale).toFixed(4)})`);
+    moonHalo.addColorStop(0.38, `rgba(104, 152, 232, ${(0.098 * moonPulse * fxScale).toFixed(4)})`);
+    moonHalo.addColorStop(1, "rgba(8, 16, 29, 0)");
+    ctx.fillStyle = moonHalo;
+    ctx.fillRect(0, 0, width, height);
+
+    // 2. 远景两道慢扫都会探照灯（低浓度丝绒氛围光，烘托警视厅夜幕而不刺眼）
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    const beams = [
+      { bx: width * 0.70, by: height * 1.06, base: -1.24, swing: 0.14, freq: 0.21, phase: 0.4, spread: 0.075, alpha: 0.052 },
+      { bx: width * 0.94, by: height * 1.06, base: -1.90, swing: 0.13, freq: 0.17, phase: 2.2, spread: 0.068, alpha: 0.044 },
+    ];
+    for (const b of beams) {
+      const ang = b.base + Math.sin(t * b.freq + b.phase) * b.swing;
+      const len = Math.max(width, height) * 1.15;
+      const x1 = b.bx + Math.cos(ang - b.spread) * len;
+      const y1 = b.by + Math.sin(ang - b.spread) * len;
+      const x2 = b.bx + Math.cos(ang + b.spread) * len;
+      const y2 = b.by + Math.sin(ang + b.spread) * len;
+      const bg = ctx.createLinearGradient(b.bx, b.by, (x1 + x2) * 0.5, (y1 + y2) * 0.5);
+      bg.addColorStop(0, `rgba(126, 174, 248, ${(b.alpha * fxScale).toFixed(4)})`);
+      bg.addColorStop(0.55, `rgba(176, 210, 255, ${(b.alpha * 0.55 * fxScale).toFixed(4)})`);
+      bg.addColorStop(1, "rgba(176, 210, 255, 0)");
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.moveTo(b.bx, b.by);
+      ctx.lineTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 3. 精准像素锚定：右手夹持的黑桃扑克牌尖(1192, 366) 与 左手压檐白礼帽(932, 166) 周期性星芒闪烁
+    if (!isSession) {
+      const cardX = ox + 1192 * scale;
+      const cardY = oy + 366 * scale;
+      const cardWave = Math.pow(Math.max(0, Math.sin(t * 0.54)), 10);
+      const cardAlpha = (0.16 + 0.80 * cardWave) * (isNarrow ? 0.65 : 1);
+      drawDiamondGlint(cardX, cardY, (16 + 26 * cardWave) * scale, cardAlpha, "210, 232, 255");
+
+      const brimX = ox + 932 * scale;
+      const brimY = oy + 166 * scale;
+      const brimWave = Math.pow(Math.max(0, Math.sin(t * 0.54 + 2.65)), 12);
+      if (brimWave > 0.02) {
+        drawDiamondGlint(brimX, brimY, (12 + 20 * brimWave) * scale, brimWave * 0.82, "228, 242, 255");
+      }
+    }
+
+    // 4. 月影魔术微星（银白 / 宝石蓝 / 极少绯红红心微芒）
+    for (const sp of kidSparkles) {
+      const px = sp.x * width;
+      const py = sp.y * height;
+      const pulse = Math.pow(0.5 + 0.5 * Math.sin(t * sp.pulseFreq + sp.phase), 2.6);
+      const fadeL = Math.min(1, Math.max(0, (sp.x - 0.52) / 0.14));
+      const a = (0.08 + 0.76 * pulse) * fadeL * fxScale;
+      if (a <= 0.04) continue;
+      const rgb = sp.tint === 2 ? "238, 102, 122" : sp.tint === 1 ? "128, 178, 255" : "228, 240, 255";
+      const r = sp.r * (2.6 + 2.2 * pulse);
+      const sg = ctx.createRadialGradient(px, py, 0, px, py, r);
+      sg.addColorStop(0, `rgba(255, 255, 255, ${(a * 0.92).toFixed(3)})`);
+      sg.addColorStop(0.35, `rgba(${rgb}, ${(a * 0.42).toFixed(3)})`);
+      sg.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = sg;
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 剪影温柔避让遮罩：飞牌与白羽环绕明月与白披风起舞，不遮乱纯白高礼帽与肩背轮廓
+    const faceX = ox + 980 * scale;
+    const faceY = oy + 220 * scale;
+    const faceSafe = (px: number, py: number) => {
+      const d = Math.hypot(px - faceX, py - faceY) / Math.max(1, 120 * scale);
+      return Math.min(1, Math.max(0, (d - 0.82) / 0.55));
+    };
+
+    // 5. 3D 翻转扑克飞牌（正反双面：象牙白花色牌面 ⇄ 皇家蓝银框牌背）
+    for (const c of kidCards) {
+      if (dt > 0) {
+        c.x += (c.vx + Math.sin(t * c.swayFreq + c.phase) * 0.008) * dt;
+        c.y += (c.vy + Math.cos(t * c.swayFreq * 0.75 + c.phase) * 0.006) * dt;
+        c.rot += c.vRot * dt;
+        if (c.x < 0.53 || c.y > 0.92 || c.y < 0.03) {
+          c.x = 0.88 + rand() * 0.11;
+          c.y = 0.10 + rand() * 0.64;
+        }
+      }
+      const px = c.x * width;
+      const py = c.y * height;
+      const fadeL = Math.min(1, Math.max(0, (c.x - 0.53) / 0.14));
+      const fadeB = Math.min(1, Math.max(0, (0.91 - c.y) / 0.14));
+      const a = fadeL * fadeB * faceSafe(px, py) * (isSession ? 0.34 : 0.78);
+      if (a <= 0.04) continue;
+
+      const flip = Math.cos(t * c.flipFreq + c.phase);
+      const scaleX = Math.max(0.08, Math.abs(flip));
+      const front = flip >= 0;
+      const hw = c.w * 0.5;
+      const hh = c.h * 0.5;
+
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(c.rot);
+      ctx.scale(scaleX, 1);
+      ctx.globalAlpha = a;
+
+      // 卡片底形
+      ctx.beginPath();
+      ctx.roundRect(-hw, -hh, c.w, c.h, 2.6);
+      if (front) {
+        ctx.fillStyle = "#f2f6ff";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(148, 178, 224, 0.75)";
+        ctx.lineWidth = 0.85;
+        ctx.stroke();
+
+        // 中心迷你花色（红方片 / 红桃 / 黑桃 / 梅花）
+        const isRed = c.suit === 1 || c.suit === 2;
+        ctx.fillStyle = isRed ? "#d63f54" : "#182848";
+        ctx.beginPath();
+        if (c.suit === 1) {
+          ctx.moveTo(0, -4.2);
+          ctx.lineTo(3.2, 0);
+          ctx.lineTo(0, 4.2);
+          ctx.lineTo(-3.2, 0);
+        } else {
+          ctx.arc(0, 0, 2.7, 0, Math.PI * 2);
+        }
+        ctx.closePath();
+        ctx.fill();
+        // 对角角标点
+        ctx.fillRect(-hw + 2.2, -hh + 2.2, 1.8, 2.4);
+        ctx.fillRect(hw - 4.0, hh - 4.6, 1.8, 2.4);
+      } else {
+        ctx.fillStyle = "#193973";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(216, 232, 255, 0.82)";
+        ctx.lineWidth = 0.9;
+        ctx.stroke();
+        ctx.strokeStyle = "rgba(156, 194, 252, 0.65)";
+        ctx.lineWidth = 0.65;
+        ctx.strokeRect(-hw + 2.4, -hh + 2.4, c.w - 4.8, c.h - 4.8);
+        ctx.fillStyle = "rgba(230, 242, 255, 0.85)";
+        ctx.beginPath();
+        ctx.moveTo(0, -3.2);
+        ctx.lineTo(2.4, 0);
+        ctx.lineTo(0, 3.2);
+        ctx.lineTo(-2.4, 0);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 6. 飘落白鸽羽毛（舒缓钟摆摇曳 + 月光银羽轴）
+    for (const f of kidFeathers) {
+      if (dt > 0) {
+        f.x += (f.vx + Math.sin(t * f.swayFreq + f.phase) * f.swayAmp) * dt;
+        f.y += f.vy * dt;
+        if (f.y > 0.92 || f.x < 0.54) {
+          f.x = 0.66 + rand() * 0.33;
+          f.y = 0.04 + rand() * 0.24;
+        }
+      }
+      const px = f.x * width;
+      const py = f.y * height;
+      const fadeL = Math.min(1, Math.max(0, (f.x - 0.54) / 0.14));
+      const fadeB = Math.min(1, Math.max(0, (0.92 - f.y) / 0.15));
+      const a = fadeL * fadeB * faceSafe(px, py) * (isSession ? 0.32 : 0.72);
+      if (a <= 0.04) continue;
+
+      const rock = Math.sin(t * f.swayFreq + f.phase) * 0.42;
+      const half = f.len * 0.5;
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(f.rot + rock);
+      ctx.globalAlpha = a;
+
+      // 羽毛柔白轮廓
+      const fg = ctx.createLinearGradient(-half, 0, half, 0);
+      fg.addColorStop(0, "rgba(218, 232, 255, 0.25)");
+      fg.addColorStop(0.35, "rgba(244, 249, 255, 0.92)");
+      fg.addColorStop(0.85, "rgba(232, 242, 255, 0.78)");
+      fg.addColorStop(1, "rgba(196, 218, 250, 0.12)");
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.moveTo(-half, 0);
+      ctx.quadraticCurveTo(-half * 0.1, -f.len * 0.24, half, -f.len * 0.04);
+      ctx.quadraticCurveTo(half * 0.15, f.len * 0.20, -half, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      // 细羽轴
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.65)";
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(-half * 1.12, 0.2);
+      ctx.quadraticCurveTo(0, -f.len * 0.04, half * 0.92, -f.len * 0.02);
+      ctx.stroke();
+      ctx.restore();
+    }
+  };
+
+  // 绘制六瓣冰晶雪花（灰原哀 · 霁雪初晴专属）
+  const drawSnowCrystal = (x: number, y: number, r: number, rot: number, alpha: number, rgb: string) => {
+    if (!ctx || alpha <= 0.02) return;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+    ctx.lineWidth = Math.max(0.75, r * 0.11);
+    ctx.lineCap = "round";
+    for (let k = 0; k < 6; k++) {
+      ctx.save();
+      ctx.rotate((k * Math.PI) / 3);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -r);
+      // 精致双分叉冰枝
+      const b1 = r * 0.56;
+      const b2 = r * 0.30;
+      ctx.moveTo(0, -b1);
+      ctx.lineTo(-b2 * 0.68, -(b1 + b2 * 0.62));
+      ctx.moveTo(0, -b1);
+      ctx.lineTo(b2 * 0.68, -(b1 + b2 * 0.62));
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.fillStyle = `rgba(255, 255, 255, ${(alpha * 0.95).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(0, 0, Math.max(0.9, r * 0.16), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  };
+
+  // 灰原哀 · 霁雪初晴：初晴晨曦棱光束 + 栏杆水晶棱镜色散微芒 + 锥形瓶水面清辉 + 六瓣微晶细雪 + 飘落冬花瓣
+  const drawHaibaraLight = (t: number, dt: number) => {
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+
+    const IMG_W = 1344;
+    const IMG_H = 756;
+    const scale = Math.min(width / IMG_W, height / IMG_H);
+    const ox = width - IMG_W * scale;
+    const oy = height - IMG_H * scale;
+    const isSession = Boolean(canvas.parentElement?.classList.contains("app-in-session"));
+    const isNarrow = width < 1120;
+    const fxScale = isSession ? 0.42 : isNarrow ? 0.60 : 1.0;
+
+    // 1. 右侧破晓晨曦暖金与冰蓝天光呼吸晕（精准锚定远空日出方向 1265, 315）
+    const dawnPulse = 0.88 + 0.12 * Math.sin(t * 0.36);
+    const dawnGlow = ctx.createRadialGradient(
+      ox + 1265 * scale,
+      oy + 315 * scale,
+      0,
+      ox + 1265 * scale,
+      oy + 315 * scale,
+      Math.max(width * 0.40, height * 0.58),
+    );
+    dawnGlow.addColorStop(0, `rgba(255, 240, 210, ${(0.24 * dawnPulse * fxScale).toFixed(4)})`);
+    dawnGlow.addColorStop(0.36, `rgba(176, 212, 246, ${(0.11 * dawnPulse * fxScale).toFixed(4)})`);
+    dawnGlow.addColorStop(0.72, `rgba(196, 182, 232, ${(0.055 * dawnPulse * fxScale).toFixed(4)})`);
+    dawnGlow.addColorStop(1, "rgba(244, 245, 250, 0)");
+    ctx.fillStyle = dawnGlow;
+    ctx.fillRect(0, 0, width, height);
+
+    // 3 缕斜拂过雪枝与白大褂的轻盈晨曦棱光束
+    const shafts = [
+      { x0: 1240, y0: -20, w: 72, len: 740, rgb: "168, 210, 248", a: 0.10, freq: 0.30, ph: 0.2 },
+      { x0: 1320, y0: 60, w: 62, len: 700, rgb: "244, 218, 174", a: 0.095, freq: 0.25, ph: 1.8 },
+      { x0: 1140, y0: -30, w: 52, len: 680, rgb: "184, 166, 228", a: 0.078, freq: 0.28, ph: 3.1 },
+    ];
+    ctx.save();
+    for (const s of shafts) {
+      const drift = Math.sin(t * s.freq + s.ph) * 14 * scale;
+      const sx = ox + s.x0 * scale + drift;
+      const sy = oy + s.y0 * scale;
+      const ang = 2.26 + Math.sin(t * s.freq * 0.7 + s.ph) * 0.018;
+      const ex = sx + Math.cos(ang) * s.len * scale;
+      const ey = sy + Math.sin(ang) * s.len * scale;
+      const breathe = 0.72 + 0.28 * Math.sin(t * s.freq * 1.15 + s.ph);
+      const sg = ctx.createLinearGradient(sx, sy, ex, ey);
+      sg.addColorStop(0, `rgba(${s.rgb}, ${(s.a * breathe * fxScale).toFixed(4)})`);
+      sg.addColorStop(0.55, `rgba(${s.rgb}, ${(s.a * 0.44 * breathe * fxScale).toFixed(4)})`);
+      sg.addColorStop(1, `rgba(${s.rgb}, 0)`);
+      ctx.strokeStyle = sg;
+      ctx.lineWidth = s.w * scale;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 2. 精准像素锚定：石栏水晶棱镜(1124, 456) 彩虹微色散 + 锥形瓶水面清辉(1186, 440)
+    if (!isSession) {
+      const prismX = ox + 1124 * scale;
+      const prismY = oy + 456 * scale;
+      const pWave = 0.5 + 0.5 * Math.sin(t * 0.68);
+      const disp = ctx.createLinearGradient(
+        prismX - 54 * scale,
+        prismY + 14 * scale,
+        prismX + 34 * scale,
+        prismY - 10 * scale,
+      );
+      disp.addColorStop(0, "rgba(116, 198, 240, 0)");
+      disp.addColorStop(0.28, `rgba(118, 196, 242, ${(0.24 * (0.65 + 0.35 * pWave)).toFixed(3)})`);
+      disp.addColorStop(0.54, `rgba(166, 138, 224, ${(0.21 * (0.65 + 0.35 * pWave)).toFixed(3)})`);
+      disp.addColorStop(0.78, `rgba(244, 200, 132, ${(0.20 * (0.65 + 0.35 * pWave)).toFixed(3)})`);
+      disp.addColorStop(1, "rgba(244, 200, 132, 0)");
+      ctx.save();
+      ctx.fillStyle = disp;
+      ctx.beginPath();
+      ctx.ellipse(prismX - 10 * scale, prismY + 6 * scale, 48 * scale, 15 * scale, -0.14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // 水晶顶角偶发清透菱形星芒
+      const starPulse = Math.pow(Math.max(0, Math.sin(t * 0.58 + 0.7)), 10);
+      const starAlpha = 0.24 + 0.72 * starPulse;
+      drawDiamondGlint(prismX, prismY - 24 * scale, (11 + 16 * starPulse) * scale, starAlpha, "166, 198, 248");
+
+      // 锥形瓶水面晨光微闪
+      const flaskX = ox + 1186 * scale;
+      const flaskY = oy + 440 * scale;
+      const flaskPulse = Math.pow(Math.max(0, Math.sin(t * 0.58 + 3.4)), 12);
+      if (flaskPulse > 0.02) {
+        drawDiamondGlint(flaskX, flaskY, (9 + 12 * flaskPulse) * scale, flaskPulse * 0.72, "236, 212, 178");
+      }
+    }
+
+    // 灰原哀短发与肩背轮廓柔和避让遮罩
+    const hairX = ox + 912 * scale;
+    const hairY = oy + 215 * scale;
+    const silSafe = (px: number, py: number) => {
+      const d = Math.hypot(px - hairX, py - hairY) / Math.max(1, 118 * scale);
+      return Math.min(1, Math.max(0, (d - 0.82) / 0.45));
+    };
+
+    // 3. 六瓣微晶细雪（在右侧初晴天光间轻盈慢落）
+    for (const fl of haibaraFlakes) {
+      if (dt > 0) {
+        fl.x += (fl.vx + Math.sin(t * fl.swayFreq + fl.phase) * fl.swayAmp) * dt;
+        fl.y += fl.vy * dt;
+        fl.rot += fl.vRot * dt;
+        if (fl.y > 0.92 || fl.x < 0.52) {
+          fl.x = 0.62 + rand() * 0.37;
+          fl.y = 0.02 + rand() * 0.18;
+        }
+      }
+      const px = fl.x * width;
+      const py = fl.y * height;
+      const fadeL = Math.min(1, Math.max(0, (fl.x - 0.52) / 0.14));
+      const fadeB = Math.min(1, Math.max(0, (0.92 - fl.y) / 0.14));
+      const shimmer = 0.72 + 0.28 * Math.sin(t * 1.4 + fl.phase);
+      const a = fadeL * fadeB * silSafe(px, py) * shimmer * (isSession ? 0.34 : 0.62);
+      if (a <= 0.04) continue;
+      const rgb = fl.tint === 1 ? "132, 112, 188" : fl.tint === 2 ? "158, 192, 228" : "92, 148, 206";
+      drawSnowCrystal(px, py, fl.r, fl.rot, a, rgb);
+    }
+
+    // 4. 自右上雪枝随晨风轻落的淡白微紫冬花瓣
+    for (const pt of haibaraPetals) {
+      if (dt > 0) {
+        pt.x += (pt.vx + Math.sin(t * pt.swayFreq + pt.phase) * pt.swayAmp) * dt;
+        pt.y += pt.vy * dt;
+        pt.rot += pt.vRot * dt;
+        if (pt.y > 0.88 || pt.x < 0.55) {
+          pt.x = 0.82 + rand() * 0.17;
+          pt.y = 0.08 + rand() * 0.22;
+        }
+      }
+      const px = pt.x * width;
+      const py = pt.y * height;
+      const fadeL = Math.min(1, Math.max(0, (pt.x - 0.55) / 0.14));
+      const fadeB = Math.min(1, Math.max(0, (0.88 - pt.y) / 0.16));
+      const a = fadeL * fadeB * silSafe(px, py) * (isSession ? 0.34 : 0.68);
+      if (a <= 0.04) continue;
+      const flip = 0.42 + 0.58 * Math.abs(Math.cos(t * pt.flipFreq + pt.phase));
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(pt.rot);
+      ctx.scale(1, flip);
+      ctx.fillStyle = `rgba(232, 226, 248, ${a.toFixed(3)})`;
+      ctx.strokeStyle = `rgba(148, 134, 194, ${(a * 0.55).toFixed(3)})`;
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(0, -pt.size);
+      ctx.bezierCurveTo(pt.size * 0.85, -pt.size * 0.35, pt.size * 0.72, pt.size * 0.65, 0, pt.size);
+      ctx.bezierCurveTo(-pt.size * 0.72, pt.size * 0.65, -pt.size * 0.85, -pt.size * 0.35, 0, -pt.size);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 5. 晨光棱镜雪尘微粒
+    for (const m of haibaraMotes) {
+      if (dt > 0) {
+        m.x += (m.vx + Math.sin(t * 0.52 + m.phase) * 0.004) * dt;
+        m.y += m.vy * dt;
+        if (m.y > 0.90 || m.x < 0.52) {
+          m.x = 0.60 + rand() * 0.38;
+          m.y = 0.04 + rand() * 0.30;
+        }
+      }
+      const px = m.x * width;
+      const py = m.y * height;
+      const fadeL = Math.min(1, Math.max(0, (m.x - 0.52) / 0.14));
+      const fadeB = Math.min(1, Math.max(0, (0.90 - m.y) / 0.14));
+      const pulse = 0.45 + 0.55 * Math.sin(t * m.pulseFreq + m.phase);
+      const a = fadeL * fadeB * silSafe(px, py) * pulse * (isSession ? 0.30 : 0.56);
+      if (a <= 0.04) continue;
+      const rgb = m.prism ? "148, 128, 208" : "104, 162, 222";
+      const halo = ctx.createRadialGradient(px, py, 0, px, py, m.r * 3.2);
+      halo.addColorStop(0, `rgba(255, 255, 255, ${(a * 0.95).toFixed(3)})`);
+      halo.addColorStop(0.45, `rgba(${rgb}, ${(a * 0.52).toFixed(3)})`);
+      halo.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(px, py, m.r * 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+
   const stopLoop = () => {
     if (rafId) {
       window.cancelAnimationFrame(rafId);
@@ -1330,7 +1967,9 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     else if (mode === "gujian-light") drawGujianLight(simTime, dt);
     else if (mode === "nanyuan-light") drawNanyuanLight(simTime, dt);
     else if (mode === "nyanko-light") drawNyankoLight(simTime, dt);
-    else drawNyankoDark(simTime, dt);
+    else if (mode === "nyanko-dark") drawNyankoDark(simTime, dt);
+    else if (mode === "kid-dark") drawKidDark(simTime, dt);
+    else drawHaibaraLight(simTime, dt);
   };
 
   const tick = (now: number) => {

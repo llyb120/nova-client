@@ -12,7 +12,9 @@ export type ThemePref =
   | "zhaolie-dark"
   | "zhaolie-light"
   | "nyanko-light"
-  | "nyanko-dark";
+  | "nyanko-dark"
+  | "kid-dark"
+  | "haibara-light";
 
 export interface ThemeMeta {
   id: ThemePref;
@@ -33,7 +35,7 @@ export interface ThemeSubgroup {
 }
 
 export interface ThemeSeries {
-  id: "classic" | "xuandi" | "zhaolie" | "natsume";
+  id: "classic" | "xuandi" | "zhaolie" | "natsume" | "conan";
   badge: string;
   title: string;
   note: string;
@@ -142,6 +144,24 @@ export const THEMES: readonly ThemeMeta[] = [
     shortLabel: "妖狐大斑",
     badgeTag: "深 · 动态",
   },
+  {
+    id: "kid-dark",
+    mode: "dark",
+    title: "基德 · 月下の奇術師",
+    subtitle: "满月剪影 · 飞牌白羽",
+    eyebrow: "KID 1412 · 月下の奇術師",
+    shortLabel: "月下の奇術師",
+    badgeTag: "深 · 动态",
+  },
+  {
+    id: "haibara-light",
+    mode: "light",
+    title: "灰原哀 · 霁雪初晴",
+    subtitle: "茶发白衣 · 棱镜细雪",
+    eyebrow: "SHERRY · 霁雪初晴",
+    shortLabel: "霁雪初晴",
+    badgeTag: "浅 · 动态",
+  },
 ] as const;
 
 /** 设置 → 外观：按主题系列分组展示，汉宣帝组内按「故剑情深 / 南园遗爱」子标题分行。 */
@@ -193,6 +213,14 @@ export const THEME_SERIES: readonly ThemeSeries[] = [
     columns: 2,
     themeIds: ["nyanko-light", "nyanko-dark"],
   },
+  {
+    id: "conan",
+    badge: "推理",
+    title: "名侦探柯南",
+    note: "月下の奇術師与霁雪初晴 · 实时飞牌白羽与棱镜细雪",
+    columns: 2,
+    themeIds: ["kid-dark", "haibara-light"],
+  },
 ] as const;
 
 const DEFAULT_THEME_META = THEMES[1]; // ink-dark
@@ -223,6 +251,10 @@ export function isZhaolieTheme(theme: string | undefined | null): boolean {
 
 export function isNyankoTheme(theme: string | undefined | null): boolean {
   return theme === "nyanko-light" || theme === "nyanko-dark";
+}
+
+export function isConanTheme(theme: string | undefined | null): boolean {
+  return theme === "kid-dark" || theme === "haibara-light";
 }
 
 /** 《夏目友人帐》大老师主题仅对专属编号 No.000 与 No.004 开放可见与切换。 */

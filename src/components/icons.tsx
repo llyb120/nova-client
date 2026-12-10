@@ -259,6 +259,26 @@ export const IconNyankoCat = (p: P) =>
     </>,
     p,
   );
+export const IconKidHat = (p: P) =>
+  svg(
+    <>
+      <path d="M7.2 13.5 8 5.4c.1-.7.7-1.2 1.4-1.2h5.2c.7 0 1.3.5 1.4 1.2l.8 8.1" />
+      <path d="M4.2 13.8c2.4.9 13.2.9 15.6 0" />
+      <path d="M7.6 11.2h8.8" opacity="0.72" />
+      <circle cx="15" cy="17.2" r="2.1" />
+      <path d="M13 17.6c-1.1.7-2 1.5-2.6 2.3" opacity="0.78" />
+    </>,
+    p,
+  );
+export const IconHaibaraSnow = (p: P) =>
+  svg(
+    <>
+      <path d="M12 3.5v17M4.6 7.8l14.8 8.4M19.4 7.8 4.6 16.2" />
+      <path d="M9.8 5.7 12 7.4l2.2-1.7M9.8 18.3 12 16.6l2.2 1.7" opacity="0.82" />
+      <circle cx="12" cy="12" r="1.4" />
+    </>,
+    p,
+  );
 
 export function toolIcon(kind: string, size = 14) {
   switch (kind) {

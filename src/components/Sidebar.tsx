@@ -25,7 +25,7 @@ import {
 import { isSidebarCollapsed as collapsed, setSidebarCollapsed as setCollapsed, sidebarLayout, setSidebarLayout } from "../sidebarLayout";
 import { SessionSearchModal } from "./SessionSearchModal";
 import { isScratch, scratchParent, threadBadgeInfo } from "../utils";
-import { getThemeMeta, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme, nextTheme } from "../themes";
+import { getThemeMeta, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme, nextTheme } from "../themes";
 import {
   IconBell,
   IconBlueprint,
@@ -39,6 +39,8 @@ import {
   IconDownload,
   IconFolder,
   IconGear,
+  IconHaibaraSnow,
+  IconKidHat,
   IconLogo,
   IconAntigravity,
   IconAntigravityCli,
@@ -988,42 +990,51 @@ export function Sidebar(props: {
             onClick={() => setTheme(upcomingThemeId())}
           >
             <Show
-              when={isNyankoTheme(state.theme)}
+              when={isConanTheme(state.theme)}
               fallback={
                 <Show
-                  when={isZhaolieTheme(state.theme)}
+                  when={isNyankoTheme(state.theme)}
                   fallback={
                     <Show
-                      when={isNanyuanTheme(state.theme)}
+                      when={isZhaolieTheme(state.theme)}
                       fallback={
                         <Show
-                          when={isGujianTheme(state.theme)}
+                          when={isNanyuanTheme(state.theme)}
                           fallback={
                             <Show
-                              when={state.theme === "rainbow"}
+                              when={isGujianTheme(state.theme)}
                               fallback={
-                                <Show when={state.theme === "ink-light"} fallback={<IconStarlight size={15} />}>
-                                  <IconBlueprint size={15} />
+                                <Show
+                                  when={state.theme === "rainbow"}
+                                  fallback={
+                                    <Show when={state.theme === "ink-light"} fallback={<IconStarlight size={15} />}>
+                                      <IconBlueprint size={15} />
+                                    </Show>
+                                  }
+                                >
+                                  <IconPrism size={15} />
                                 </Show>
                               }
                             >
-                              <IconPrism size={15} />
+                              <IconOldSword size={15} />
                             </Show>
                           }
                         >
-                          <IconOldSword size={15} />
+                          <IconNanyuanMoon size={15} />
                         </Show>
                       }
                     >
-                      <IconNanyuanMoon size={15} />
+                      <IconTwinSwords size={15} />
                     </Show>
                   }
                 >
-                  <IconTwinSwords size={15} />
+                  <IconNyankoCat size={15} />
                 </Show>
               }
             >
-              <IconNyankoCat size={15} />
+              <Show when={state.theme === "kid-dark"} fallback={<IconHaibaraSnow size={15} />}>
+                <IconKidHat size={15} />
+              </Show>
             </Show>
           </button>
         </div>

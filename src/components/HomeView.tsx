@@ -38,7 +38,7 @@ import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFil
 import { isSupportedAgentKind, type AgentKind, type Peer } from "../types";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { agentLabel, isScratch, threadBadgeInfo } from "../utils";
-import { getThemeMeta, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme } from "../themes";
+import { getThemeMeta, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme } from "../themes";
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
@@ -935,15 +935,19 @@ export function HomeView() {
             <Show
               when={isZhaolieTheme(state.theme)}
               fallback={
-                state.theme === "nyanko-light"
-                  ? "此间温柔，皆可相守。"
-                  : state.theme === "nyanko-dark"
-                    ? "契约既立，护君周全。"
-                    : isNanyuanTheme(state.theme)
-                      ? "杜南明月，遗爱长存。"
-                      : isGujianTheme(state.theme)
-                        ? "微时故剑，不以新易。"
-                        : "让想法，从这里开始。"
+                state.theme === "kid-dark"
+                  ? "月下の奇術師。"
+                  : state.theme === "haibara-light"
+                    ? "雪霁初晴，微光可栖。"
+                    : state.theme === "nyanko-light"
+                      ? "此间温柔，皆可相守。"
+                      : state.theme === "nyanko-dark"
+                        ? "契约既立，护君周全。"
+                        : isNanyuanTheme(state.theme)
+                          ? "杜南明月，遗爱长存。"
+                          : isGujianTheme(state.theme)
+                            ? "微时故剑，不以新易。"
+                            : "让想法，从这里开始。"
               }
             >
               <span class="home-title-zhaolie-a">其德昭昭，</span>
@@ -952,57 +956,77 @@ export function HomeView() {
           </h1>
           <div class="home-intro-row">
             <Show
-              when={isNyankoTheme(state.theme)}
+              when={isConanTheme(state.theme)}
               fallback={
                 <Show
-                  when={isZhaolieTheme(state.theme)}
+                  when={isNyankoTheme(state.theme)}
                   fallback={
                     <Show
-                      when={isNanyuanTheme(state.theme)}
+                      when={isZhaolieTheme(state.theme)}
                       fallback={
                         <Show
-                          when={isGujianTheme(state.theme)}
+                          when={isNanyuanTheme(state.theme)}
                           fallback={
-                            <p class="home-description">
-                              {simpleMode()
-                                ? "描述任务，和 Nova 一起把想法变成现实。"
-                                : "选择项目，描述任务，和 Nova 一起把想法变成现实。"}
-                            </p>
+                            <Show
+                              when={isGujianTheme(state.theme)}
+                              fallback={
+                                <p class="home-description">
+                                  {simpleMode()
+                                    ? "描述任务，和 Nova 一起把想法变成现实。"
+                                    : "选择项目，描述任务，和 Nova 一起把想法变成现实。"}
+                                </p>
+                              }
+                            >
+                              <p class="home-description home-description-gujian">
+                                「上乃诏求微时故剑，大臣知指，白立许婕妤为皇后。」
+                                <span class="home-description-cite">——《汉书·外戚传》</span>
+                              </p>
+                            </Show>
                           }
                         >
                           <p class="home-description home-description-gujian">
-                            「上乃诏求微时故剑，大臣知指，白立许婕妤为皇后。」
+                            「葬杜南，是为杜陵南园。」宣帝痛悼微时发妻许平君，追谥恭哀，终身不负。
                             <span class="home-description-cite">——《汉书·外戚传》</span>
                           </p>
                         </Show>
                       }
                     >
                       <p class="home-description home-description-gujian">
-                        「葬杜南，是为杜陵南园。」宣帝痛悼微时发妻许平君，追谥恭哀，终身不负。
-                        <span class="home-description-cite">——《汉书·外戚传》</span>
+                        「先主之弘毅宽厚，知人待士，盖有高祖之风，英雄之器焉。」
+                        <span class="home-description-cite">——《三国志·先主传》</span>
                       </p>
                     </Show>
                   }
                 >
-                  <p class="home-description home-description-gujian">
-                    「先主之弘毅宽厚，知人待士，盖有高祖之风，英雄之器焉。」
-                    <span class="home-description-cite">——《三国志·先主传》</span>
-                  </p>
+                  <Show
+                    when={state.theme === "nyanko-dark"}
+                    fallback={
+                      <p class="home-description home-description-gujian">
+                        「只要有想见的人，就不再是孤身一人。」
+                        <span class="home-description-cite">——《夏目友人帐》</span>
+                      </p>
+                    }
+                  >
+                    <p class="home-description home-description-gujian">
+                      「名字一旦写上，便是一生羁绊。待你百年之后，友人帐归我。」
+                      <span class="home-description-cite">——斑 ·《夏目友人帐》</span>
+                    </p>
+                  </Show>
                 </Show>
               }
             >
               <Show
-                when={state.theme === "nyanko-dark"}
+                when={state.theme === "kid-dark"}
                 fallback={
                   <p class="home-description home-description-gujian">
-                    「只要有想见的人，就不再是孤身一人。」
-                    <span class="home-description-cite">——《夏目友人帐》</span>
+                    「花朵是脆弱而短暂的，即使为了抵挡风雨而用围栏围住，它也会因渴望阳光而枯萎。」
+                    <span class="home-description-cite">——灰原哀 ·《名侦探柯南》</span>
                   </p>
                 }
               >
                 <p class="home-description home-description-gujian">
-                  「名字一旦写上，便是一生羁绊。待你百年之后，友人帐归我。」
-                  <span class="home-description-cite">——斑 ·《夏目友人帐》</span>
+                  「怪盗は鮮やかに獲物を盗み出す創造的な芸術家だ。」
+                  <span class="home-description-cite">——怪盗キッド ·《名探偵コナン》</span>
                 </p>
               </Show>
             </Show>

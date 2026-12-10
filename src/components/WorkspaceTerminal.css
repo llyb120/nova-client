@@ -52,6 +52,14 @@
   --term-bg:#0d1615; --term-surface-bg:rgba(13, 22, 21, 0.86); --term-fg:#e4f0eb; --term-ime-bg:#162624;
   color-scheme:dark;
 }
+:root[data-theme="kid-dark"] .workspace-terminal-surface {
+  --term-bg:#0b1322; --term-surface-bg:rgba(11, 19, 34, 0.86); --term-fg:#e4ecf9; --term-ime-bg:#14223a;
+  color-scheme:dark;
+}
+:root[data-theme="haibara-light"] .workspace-terminal-surface {
+  --term-bg:#f4f5fa; --term-surface-bg:rgba(244, 245, 250, 0.86); --term-fg:#232638; --term-ime-bg:#e8eaf5;
+  color-scheme:light;
+}
 .workspace-terminal-instance { position:relative; height:100%; width:100%; overflow:clip; }
 /* Let the rendered rows size the viewport so the browser can't clamp scrolling before xterm fits. */
 .workspace-terminal-instance > .xterm { width:100%; overflow:clip; }
@@ -1251,7 +1259,9 @@
 :root[data-theme="zhaolie-dark"] .workspace-terminal-status,
 :root[data-theme="zhaolie-light"] .workspace-terminal-status,
 :root[data-theme="nyanko-light"] .workspace-terminal-status,
-:root[data-theme="nyanko-dark"] .workspace-terminal-status {
+:root[data-theme="nyanko-dark"] .workspace-terminal-status,
+:root[data-theme="kid-dark"] .workspace-terminal-status,
+:root[data-theme="haibara-light"] .workspace-terminal-status {
   border-top-color: color-mix(in srgb, var(--accent) 24%, var(--border));
   background: linear-gradient(
     90deg,
@@ -1279,7 +1289,11 @@
 :root[data-theme="nyanko-light"] .terminal-split-resizer:hover::after,
 :root[data-theme="nyanko-light"] .terminal-split-resizer.dragging::after,
 :root[data-theme="nyanko-dark"] .terminal-split-resizer:hover::after,
-:root[data-theme="nyanko-dark"] .terminal-split-resizer.dragging::after {
+:root[data-theme="nyanko-dark"] .terminal-split-resizer.dragging::after,
+:root[data-theme="kid-dark"] .terminal-split-resizer:hover::after,
+:root[data-theme="kid-dark"] .terminal-split-resizer.dragging::after,
+:root[data-theme="haibara-light"] .terminal-split-resizer:hover::after,
+:root[data-theme="haibara-light"] .terminal-split-resizer.dragging::after {
   background: linear-gradient(180deg, var(--accent-2), var(--accent), var(--seal));
 }
 :root[data-theme="gujian-dark"] .terminal-agy-head,
@@ -1289,7 +1303,9 @@
 :root[data-theme="zhaolie-dark"] .terminal-agy-head,
 :root[data-theme="zhaolie-light"] .terminal-agy-head,
 :root[data-theme="nyanko-light"] .terminal-agy-head,
-:root[data-theme="nyanko-dark"] .terminal-agy-head {
+:root[data-theme="nyanko-dark"] .terminal-agy-head,
+:root[data-theme="kid-dark"] .terminal-agy-head,
+:root[data-theme="haibara-light"] .terminal-agy-head {
   border-bottom-color: color-mix(in srgb, var(--accent) 24%, var(--border));
   background: linear-gradient(
     90deg,
@@ -1305,7 +1321,9 @@
 :root[data-theme="zhaolie-dark"] .terminal-agy-phase-badge.tone-waiting,
 :root[data-theme="zhaolie-light"] .terminal-agy-phase-badge.tone-waiting,
 :root[data-theme="nyanko-light"] .terminal-agy-phase-badge.tone-waiting,
-:root[data-theme="nyanko-dark"] .terminal-agy-phase-badge.tone-waiting {
+:root[data-theme="nyanko-dark"] .terminal-agy-phase-badge.tone-waiting,
+:root[data-theme="kid-dark"] .terminal-agy-phase-badge.tone-waiting,
+:root[data-theme="haibara-light"] .terminal-agy-phase-badge.tone-waiting {
   background: color-mix(in srgb, var(--cyan) 15%, transparent);
   color: var(--cyan);
 }
@@ -1316,7 +1334,9 @@
 :root[data-theme="zhaolie-dark"] .terminal-agy-feed ::highlight(transcript-search),
 :root[data-theme="zhaolie-light"] .terminal-agy-feed ::highlight(transcript-search),
 :root[data-theme="nyanko-light"] .terminal-agy-feed ::highlight(transcript-search),
-:root[data-theme="nyanko-dark"] .terminal-agy-feed ::highlight(transcript-search) {
+:root[data-theme="nyanko-dark"] .terminal-agy-feed ::highlight(transcript-search),
+:root[data-theme="kid-dark"] .terminal-agy-feed ::highlight(transcript-search),
+:root[data-theme="haibara-light"] .terminal-agy-feed ::highlight(transcript-search) {
   background: color-mix(in srgb, var(--accent) 32%, transparent);
 }
 :root[data-theme="gujian-dark"] .terminal-agy-feed .transcript-search-hit,
@@ -1326,7 +1346,9 @@
 :root[data-theme="zhaolie-dark"] .terminal-agy-feed .transcript-search-hit,
 :root[data-theme="zhaolie-light"] .terminal-agy-feed .transcript-search-hit,
 :root[data-theme="nyanko-light"] .terminal-agy-feed .transcript-search-hit,
-:root[data-theme="nyanko-dark"] .terminal-agy-feed .transcript-search-hit {
+:root[data-theme="nyanko-dark"] .terminal-agy-feed .transcript-search-hit,
+:root[data-theme="kid-dark"] .terminal-agy-feed .transcript-search-hit,
+:root[data-theme="haibara-light"] .terminal-agy-feed .transcript-search-hit {
   outline-color: color-mix(in srgb, var(--accent) 58%, var(--seal));
 }
 :root[data-theme="gujian-dark"] .terminal-agy-ask-card.is-pending,
@@ -1336,7 +1358,9 @@
 :root[data-theme="zhaolie-dark"] .terminal-agy-ask-card.is-pending,
 :root[data-theme="zhaolie-light"] .terminal-agy-ask-card.is-pending,
 :root[data-theme="nyanko-light"] .terminal-agy-ask-card.is-pending,
-:root[data-theme="nyanko-dark"] .terminal-agy-ask-card.is-pending {
+:root[data-theme="nyanko-dark"] .terminal-agy-ask-card.is-pending,
+:root[data-theme="kid-dark"] .terminal-agy-ask-card.is-pending,
+:root[data-theme="haibara-light"] .terminal-agy-ask-card.is-pending {
   border-color: color-mix(in srgb, var(--accent) 44%, var(--border-light));
   background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 9%, var(--bg-panel)), var(--bg-panel));
 }
@@ -1347,7 +1371,9 @@
 :root[data-theme="zhaolie-dark"] .terminal-agy-ask-dot,
 :root[data-theme="zhaolie-light"] .terminal-agy-ask-dot,
 :root[data-theme="nyanko-light"] .terminal-agy-ask-dot,
-:root[data-theme="nyanko-dark"] .terminal-agy-ask-dot {
+:root[data-theme="nyanko-dark"] .terminal-agy-ask-dot,
+:root[data-theme="kid-dark"] .terminal-agy-ask-dot,
+:root[data-theme="haibara-light"] .terminal-agy-ask-dot {
   background: var(--seal);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--seal) 20%, transparent);
 }
@@ -1358,7 +1384,9 @@
 :root[data-theme="zhaolie-dark"] .terminal-agy-ask-badge.is-active,
 :root[data-theme="zhaolie-light"] .terminal-agy-ask-badge.is-active,
 :root[data-theme="nyanko-light"] .terminal-agy-ask-badge.is-active,
-:root[data-theme="nyanko-dark"] .terminal-agy-ask-badge.is-active {
+:root[data-theme="nyanko-dark"] .terminal-agy-ask-badge.is-active,
+:root[data-theme="kid-dark"] .terminal-agy-ask-badge.is-active,
+:root[data-theme="haibara-light"] .terminal-agy-ask-badge.is-active {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
@@ -1369,7 +1397,9 @@
 :root[data-theme="zhaolie-dark"] .terminal-composer,
 :root[data-theme="zhaolie-light"] .terminal-composer,
 :root[data-theme="nyanko-light"] .terminal-composer,
-:root[data-theme="nyanko-dark"] .terminal-composer {
+:root[data-theme="nyanko-dark"] .terminal-composer,
+:root[data-theme="kid-dark"] .terminal-composer,
+:root[data-theme="haibara-light"] .terminal-composer {
   border-color: color-mix(in srgb, var(--accent) 26%, var(--border-light));
   box-shadow: var(--shadow-sm), var(--inset-hi);
 }
@@ -1380,6 +1410,8 @@
 :root[data-theme="zhaolie-dark"] .terminal-composer:focus-within,
 :root[data-theme="zhaolie-light"] .terminal-composer:focus-within,
 :root[data-theme="nyanko-light"] .terminal-composer:focus-within,
-:root[data-theme="nyanko-dark"] .terminal-composer:focus-within {
+:root[data-theme="nyanko-dark"] .terminal-composer:focus-within,
+:root[data-theme="kid-dark"] .terminal-composer:focus-within,
+:root[data-theme="haibara-light"] .terminal-composer:focus-within {
   border-color: color-mix(in srgb, var(--accent) 58%, var(--seal));
 }
