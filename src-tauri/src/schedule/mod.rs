@@ -206,7 +206,7 @@ pub struct ScheduleTaskInput {
     #[serde(default)]
     pub session: ScheduleSessionConfig,
     #[serde(default)]
-    pub misfire_policy: MisfirePolicy,
+    pub misfire_policy: Option<MisfirePolicy>,
     #[serde(default)]
     pub concurrency_policy: ConcurrencyPolicy,
 }
@@ -451,7 +451,7 @@ mod tests {
         });
         let input: ScheduleTaskInput = serde_json::from_value(raw_input).unwrap();
         assert_eq!(input.color, ScheduleColor::Cyan);
-        assert_eq!(input.misfire_policy, MisfirePolicy::CatchUpOnce);
+        assert_eq!(input.misfire_policy, Some(MisfirePolicy::CatchUpOnce));
         assert_eq!(input.concurrency_policy, ConcurrencyPolicy::AllowParallel);
         assert_eq!(input.session.mode, "build");
         assert!(!input.session.auto_mode);

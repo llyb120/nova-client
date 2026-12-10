@@ -167,7 +167,7 @@ pub fn create_task_in_file(
         prompt: input.prompt,
         schedule: input.schedule,
         session: input.session,
-        misfire_policy: input.misfire_policy,
+        misfire_policy: input.misfire_policy.unwrap_or_default(),
         concurrency_policy: input.concurrency_policy,
         created_at: now_ms,
         updated_at: now_ms,
@@ -195,7 +195,10 @@ pub fn update_task_in_file(
         .find(|t| t.id == id)
         .ok_or_else(|| "定时任务不存在".to_string())?;
 
-    let next_run_at = if input.enabled {
+    let next_run_at = if input.enabled && task.enabled && input.schedule == task.schedule && task.next_run_at.is_some() {
+        // Keep a pending slot for the scheduler, even if it became due during editing.
+        task.next_run_at
+    } else if input.enabled {
         let next = cron::next_run_after(&input.schedule, now_ms, task.created_at);
         if next.is_none() && matches!(input.schedule, ScheduleRule::Once { .. }) {
             return Err("单次执行时间必须晚于当前时间".into());
@@ -212,7 +215,9 @@ pub fn update_task_in_file(
     task.prompt = input.prompt;
     task.schedule = input.schedule;
     task.session = input.session;
-    task.misfire_policy = input.misfire_policy;
+    if let Some(policy) = input.misfire_policy {
+        task.misfire_policy = policy;
+    }
     task.concurrency_policy = input.concurrency_policy;
     task.updated_at = now_ms;
     task.next_run_at = next_run_at;
@@ -340,9 +345,27 @@ mod tests {
             prompt: "检查未提交变更并运行单元测试".into(),
             schedule: rule,
             session: ScheduleSessionConfig::default(),
-            misfire_policy: MisfirePolicy::Skip,
+            misfire_policy: Some(MisfirePolicy::Skip),
             concurrency_policy: ConcurrencyPolicy::Skip,
         }
+    }
+
+    #[test]
+    fn edit_without_policy_keeps_catch_up_and_pending_slot() {
+        let mut file = ScheduleFile::default();
+        let due = 1_765_000_000_000i64;
+        let mut input = sample_input(".", ScheduleRule::Once { run_at: due });
+        input.misfire_policy = Some(MisfirePolicy::CatchUpOnce);
+        let task = create_task_in_file(&mut file, input.clone(), due - 1).unwrap();
+        let mut payload = serde_json::to_value(input).unwrap();
+        payload.as_object_mut().unwrap().remove("misfirePolicy");
+        let now = due + 90_000;
+        update_task_in_file(&mut file, &task.id, serde_json::from_value(payload).unwrap(), now).unwrap();
+        let (triggers, skipped, _) = super::super::runner::plan_due_and_misfires(&mut file, now);
+        assert!(skipped.is_empty());
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].scheduled_for, due);
+        assert_eq!(triggers[0].trigger, ScheduleRunTrigger::CatchUp);
     }
 
     #[test]

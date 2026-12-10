@@ -1074,7 +1074,7 @@ function ScheduleTaskModalContent(props: Omit<ScheduleTaskModalProps, "open">) {
                 {/* 漏跑与并发策略 */}
                 <div class="stm-policy-grid">
                   <div class="field">
-                    <span class="field-label">漏跑策略（应用关闭 / 休眠期间）</span>
+                    <span class="field-label">漏跑策略（调度迟到超过 60 秒）</span>
                     <div class="theme-seg">
                       <button
                         type="button"
@@ -1088,7 +1088,7 @@ function ScheduleTaskModalContent(props: Omit<ScheduleTaskModalProps, "open">) {
                         class={["theme-seg-btn", { active: misfirePolicy() === "catch_up_once" }]}
                         onClick={() => setMisfirePolicy("catch_up_once")}
                       >
-                        启动后补跑一次（24h内）
+                        发现漏跑时补跑一次（24h 内）
                       </button>
                     </div>
                   </div>

@@ -293,7 +293,7 @@ pub fn plan_due_and_misfires(
                         due,
                         now,
                         ScheduleRunTrigger::Scheduled,
-                        "应用未运行或系统休眠，已跳过漏跑".into(),
+                        format!("调度迟到 {} 秒，已按漏跑策略跳过", overdue / 1000),
                     );
                     task.last_run_at = Some(now);
                     task.last_run_status = Some(ScheduleRunStatus::Skipped);
@@ -1199,7 +1199,7 @@ mod tests {
             .skip_reason
             .as_deref()
             .unwrap()
-            .contains("跳过漏跑"));
+            .contains("已按漏跑策略跳过"));
         assert!(file.tasks[0].next_run_at.unwrap() > now);
         assert_eq!(file.runs.len(), 1);
     }
