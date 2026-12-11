@@ -1576,7 +1576,7 @@ export function mountZhaolieBackdrop(
     if (!reduced) stepConanWind(t, dt);
     const glActive = conanGl?.render("kid-dark", width, height, conanWind, conanKidPhase, reduced) ?? false;
 
-    const [baseOpacity, nextKidEl] = readBackdropOpacity(kidBackdropEl, ".kid-dark-backdrop", isSession ? 0.50 : 0.84);
+    const [baseOpacity, nextKidEl] = readBackdropOpacity(kidBackdropEl, ".kid-dark-backdrop", isSession ? 0.28 : 0.84);
     kidBackdropEl = nextKidEl;
     const fxScale = isSession ? Math.min(0.76, Math.max(0.38, baseOpacity * 1.18)) : isNarrow ? 0.62 : 1.0;
 
@@ -1837,7 +1837,7 @@ export function mountZhaolieBackdrop(
     }
   };
 
-  // 绘制六瓣冰晶雪花（灰原哀 · 霁雪初晴专属）
+  // 绘制六瓣冰晶雪花（灰原哀 · 霁雪初晴专属，单路径批绘制降低 2D 渲染开销）
   const drawSnowCrystal = (x: number, y: number, r: number, rot: number, alpha: number, rgb: string) => {
     if (!ctx || alpha <= 0.02) return;
     ctx.save();
@@ -1846,22 +1846,25 @@ export function mountZhaolieBackdrop(
     ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
     ctx.lineWidth = Math.max(0.75, r * 0.11);
     ctx.lineCap = "round";
+    const b1 = r * 0.56;
+    const b2 = r * 0.30;
+    const bx = b2 * 0.68;
+    const by = b1 + b2 * 0.62;
+    ctx.beginPath();
     for (let k = 0; k < 6; k++) {
-      ctx.save();
-      ctx.rotate((k * Math.PI) / 3);
-      ctx.beginPath();
+      const a = (k * Math.PI) / 3;
+      const cs = Math.cos(a);
+      const sn = Math.sin(a);
       ctx.moveTo(0, 0);
-      ctx.lineTo(0, -r);
-      // 精致双分叉冰枝
-      const b1 = r * 0.56;
-      const b2 = r * 0.30;
-      ctx.moveTo(0, -b1);
-      ctx.lineTo(-b2 * 0.68, -(b1 + b2 * 0.62));
-      ctx.moveTo(0, -b1);
-      ctx.lineTo(b2 * 0.68, -(b1 + b2 * 0.62));
-      ctx.stroke();
-      ctx.restore();
+      ctx.lineTo(sn * r, -cs * r);
+      const mx = sn * b1;
+      const my = -cs * b1;
+      ctx.moveTo(mx, my);
+      ctx.lineTo(-bx * cs + by * sn, -bx * sn - by * cs);
+      ctx.moveTo(mx, my);
+      ctx.lineTo(bx * cs + by * sn, bx * sn - by * cs);
     }
+    ctx.stroke();
     ctx.fillStyle = `rgba(255, 255, 255, ${(alpha * 0.95).toFixed(3)})`;
     ctx.beginPath();
     ctx.arc(0, 0, Math.max(0.9, r * 0.16), 0, Math.PI * 2);
@@ -1886,7 +1889,7 @@ export function mountZhaolieBackdrop(
     if (!reduced) stepConanWind(t, dt);
     const glActive = conanGl?.render("haibara-light", width, height, conanWind, conanHaiPhase, reduced) ?? false;
 
-    const [baseOpacity, nextHaiEl] = readBackdropOpacity(haibaraBackdropEl, ".haibara-light-backdrop", isSession ? 0.48 : 0.72);
+    const [baseOpacity, nextHaiEl] = readBackdropOpacity(haibaraBackdropEl, ".haibara-light-backdrop", isSession ? 0.28 : 0.72);
     haibaraBackdropEl = nextHaiEl;
     const fxScale = isSession ? Math.min(0.74, Math.max(0.36, baseOpacity * 1.18)) : isNarrow ? 0.60 : 1.0;
 
@@ -2116,8 +2119,8 @@ export function mountZhaolieBackdrop(
       releaseCanvas();
       return;
     }
-    // 柯南双主题采用硬件 WebGL 渲染，完全解锁原生显示器 VSync（避免 15.9ms < 16ms 偶发跳帧抖动）
-    const frameMinMs = mode === "kid-dark" || mode === "haibara-light" ? 0 : MIN_FRAME_MS;
+    // 柯南双主题 12ms 帧门限：60Hz 显示器零掉帧稳跑 60fps，高刷屏（120/144/240Hz）限频 ~60–72fps 保护集显稳定
+    const frameMinMs = mode === "kid-dark" || mode === "haibara-light" ? 12 : MIN_FRAME_MS;
     if (lastPaintTs === 0 || now - lastPaintTs >= frameMinMs) {
       const dt = lastPaintTs === 0 ? 0 : Math.min(0.06, Math.max(0.001, (now - lastPaintTs) / 1000));
       lastPaintTs = now;

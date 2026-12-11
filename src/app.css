@@ -4933,19 +4933,6 @@ button {
   margin: 0 auto;
   width: 100%;
 }
-/* 名侦探柯南双主题（基德 / 灰原哀）：宽屏无侧栏工作区时输入区同步左移，与右侧人物画卷形成专属双栏舞台 */
-@media (min-width: 1220px) {
-  :root[data-theme="kid-dark"] .chat-shell:not(:has(.workspace-panel)) .chat-foot {
-    max-width: min(800px, max(540px, calc(100% - min(33vw, 54vh) - clamp(16px, 2.2vw, 48px))));
-    margin-left: clamp(16px, 2.2vw, 48px);
-    margin-right: auto;
-  }
-  :root[data-theme="haibara-light"] .chat-shell:not(:has(.workspace-panel)) .chat-foot {
-    max-width: min(780px, max(530px, calc(100% - min(37vw, 60vh) - clamp(12px, 1.6vw, 44px))));
-    margin-left: clamp(12px, 1.6vw, 44px);
-    margin-right: auto;
-  }
-}
 :root[data-theme="kid-dark"] .chat-foot,
 :root[data-theme="haibara-light"] .chat-foot {
   padding-bottom: 24px;
@@ -11069,6 +11056,7 @@ button:focus-visible {
 .conan-webgl-canvas {
   width: 100%;
   height: 100%;
+  visibility: hidden;
   transition: opacity 0.28s ease;
 }
 :root[data-theme="kid-dark"] .conan-webgl-canvas {
@@ -11079,9 +11067,14 @@ button:focus-visible {
   display: block;
   opacity: 0.72;
 }
-/* WebGL 首帧就绪后自动隐藏底层静态兜底图，避免重叠；若无 WebGL 或纹理加载中则无痕展示静态原画 */
-.app[data-conan-gl="kid-dark"] > .kid-dark-backdrop,
-.app[data-conan-gl="haibara-light"] > .haibara-light-backdrop {
+/* 仅当对应主题的 WebGL 首帧成功绘制且上下文健康时才显示 WebGL 画布并隐藏静态底图；
+   纹理加载中、切换主题瞬间或 GPU 上下文丢失（webglcontextlost）时自动隐藏画布，避免 Chromium/WebView2 绘制白块覆盖全屏 */
+:root[data-theme="kid-dark"] .app[data-conan-gl="kid-dark"] > .conan-webgl-canvas,
+:root[data-theme="haibara-light"] .app[data-conan-gl="haibara-light"] > .conan-webgl-canvas {
+  visibility: visible;
+}
+:root[data-theme="kid-dark"] .app[data-conan-gl="kid-dark"] > .kid-dark-backdrop,
+:root[data-theme="haibara-light"] .app[data-conan-gl="haibara-light"] > .haibara-light-backdrop {
   visibility: hidden;
 }
 @media (max-width: 1120px) {
@@ -11101,17 +11094,6 @@ button:focus-visible {
 :root[data-theme="kid-dark"] .app.app-in-session > .conan-webgl-canvas,
 :root[data-theme="haibara-light"] .app.app-in-session > .conan-webgl-canvas {
   opacity: 0.28;
-}
-/* 宽屏会话且右侧工作区未展开时，基德（3D 飘动白斗篷）与灰原哀（多层迎风短发与白大褂）在专属右侧留白区柔和呈现 */
-@media (min-width: 1220px) {
-  .app.app-in-session:has(.chat-shell:not(:has(.workspace-panel))) > .kid-dark-backdrop,
-  :root[data-theme="kid-dark"] .app.app-in-session:has(.chat-shell:not(:has(.workspace-panel))) > .conan-webgl-canvas {
-    opacity: 0.62;
-  }
-  .app.app-in-session:has(.chat-shell:not(:has(.workspace-panel))) > .haibara-light-backdrop,
-  :root[data-theme="haibara-light"] .app.app-in-session:has(.chat-shell:not(:has(.workspace-panel))) > .conan-webgl-canvas {
-    opacity: 0.56;
-  }
 }
 :root[data-theme="zhaolie-dark"] .sky-backdrop { visibility: hidden; }
 :root[data-theme="zhaolie-dark"] .dawn-backdrop,

@@ -65,23 +65,3 @@
 :root[data-theme="nyanko-dark"] .html-transcript .transcript-search-hit,
 :root[data-theme="kid-dark"] .html-transcript .transcript-search-hit,
 :root[data-theme="haibara-light"] .html-transcript .transcript-search-hit { outline-color: color-mix(in srgb, var(--accent) 62%, var(--seal)); border-radius: 6px; }
-
-/* 名侦探柯南双主题（基德 / 灰原哀）：宽屏且未展开右侧工作区面板时，对话流柔和左移，让出右侧人物动态画卷舞台（飘动白斗篷 / 迎风短发） */
-@media (min-width: 1220px) {
-  :root[data-theme="kid-dark"] .chat-shell:not(:has(.workspace-panel)) .html-transcript-space {
-    width: min(800px, max(540px, calc(100% + var(--transcript-gutter, 0px) - min(33vw, 54vh) - clamp(16px, 2.2vw, 48px))));
-    margin-left: clamp(16px, 2.2vw, 48px);
-    margin-right: auto;
-  }
-  :root[data-theme="kid-dark"] .chat-shell:not(:has(.workspace-panel)) .chat-primary:has(.time-rail) .html-transcript-space {
-    width: min(800px, max(540px, calc(100% + var(--transcript-gutter, 0px) - max(0px, min(33vw, 54vh) - 58px) - clamp(16px, 2.2vw, 48px))));
-  }
-  :root[data-theme="haibara-light"] .chat-shell:not(:has(.workspace-panel)) .html-transcript-space {
-    width: min(780px, max(530px, calc(100% + var(--transcript-gutter, 0px) - min(37vw, 60vh) - clamp(12px, 1.6vw, 44px))));
-    margin-left: clamp(12px, 1.6vw, 44px);
-    margin-right: auto;
-  }
-  :root[data-theme="haibara-light"] .chat-shell:not(:has(.workspace-panel)) .chat-primary:has(.time-rail) .html-transcript-space {
-    width: min(780px, max(530px, calc(100% + var(--transcript-gutter, 0px) - max(0px, min(37vw, 60vh) - 58px) - clamp(12px, 1.6vw, 44px))));
-  }
-}

@@ -14,10 +14,10 @@ import haiHairWispsUrl from "./assets/conan/hai-hair-wisps.webp";
 
 /**
  * 《名侦探柯南》双主题（基德 · 月下の奇術師 / 灰原哀 · 霁雪初晴）GPU WebGL 多层视差物理渲染引擎：
- * - 零 CPU 像素遍历，原生 HiDPI 硬件双线性采样，锁满显示器原生 VSync（60/120/144Hz）；
+ * - 拆分独立轻量化着色器（静底直通 + 基德物理 + 灰原哀物理），降低集显 SIMD 寄存器压力；
  * - 基德：双层 3D 披风错层翻卷（上层月光白帆覆盖下层钢蓝暗面折摆）+ 不可伸长布料定长内缩 + 碎发与西装下摆联动；
  * - 灰原哀：三层 Live2D 分离短发（内层主体卷发 / 外层飘逸发束 / 凌空飞丝）+ 白大褂与百褶裙独立开合 + 雪枝与瓶花纯定长弧摆；
- * - 懒加载策略：仅在切入对应主题时才初始化 WebGL 上下文并按主题加载纹理，切走立即释放画布缓冲；若环境不支持 WebGL 则无痕回退至静态背景层。
+ * - 完整上下文丢失保护与自愈：任何 webglcontextlost 或未就绪状态下立即隐藏 WebGL 画布并无痕展示静态底图，杜绝白屏，待 contextrestored 后自动恢复。
  */
 
 export type ConanThemeMode = "kid-dark" | "haibara-light";
@@ -39,6 +39,7 @@ type LayerKey =
 
 const IMG_W = 1344;
 const IMG_H = 756;
+const MAX_BACKING_DIM = 2048;
 
 const LAYER_URLS: Record<LayerKey, string> = {
   kidBase: kidBaseUrl,
@@ -102,7 +103,25 @@ void main() {
 }
 `;
 
-const FS_SRC = `
+// 静态底图专用极简直通着色器：避免全屏 1344×756 像素背负物理分支寄存器压力
+const FS_BASE_SRC = `
+precision mediump float;
+
+uniform sampler2D uTex;
+uniform vec4 uTexArt;
+varying vec2 vArtPos;
+
+void main() {
+  vec2 uv = (vArtPos - uTexArt.xy) / uTexArt.zw;
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
+  gl_FragColor = texture2D(uTex, uv);
+}
+`;
+
+const FS_COMMON = `
 precision highp float;
 
 uniform sampler2D uTex;
@@ -120,6 +139,11 @@ vec4 sampleArt(vec2 artP) {
     return vec4(0.0);
   }
   return texture2D(uTex, uv);
+}
+
+// GLSL ES 1.00 安全幂次：规避 ANGLE D3D11 在 x <= 0 时产生未定义或 NaN
+float safePow(float x, float y) {
+  return x <= 0.0001 ? 0.0 : pow(x, y);
 }
 
 // 刚体定长逆旋转：严格保持发丝/树枝/衣摆长度与描边粗细，绝不产生橡皮筋拉伸感
@@ -140,27 +164,14 @@ vec4 applyClothShade(vec4 pm, float shade, vec3 tintMul) {
   rgb = clamp(rgb * factor, 0.0, 1.0);
   return vec4(rgb * pm.a, pm.a);
 }
+`;
 
-vec2 haibaraInnerHairSrc(vec2 p, float gust) {
-  vec2 scalpPivot = vec2(908.0, 128.0);
-  float nx = (p.x - 904.0) / 86.0;
-  float crownY = 114.0 + nx * nx * 22.0;
-  float v = clamp((p.y - crownY) / 128.0, 0.0, 1.0);
-  float flex = smoothstep(0.06, 0.96, v);
-  float uWindDir = clamp((1004.0 - p.x) / 206.0, 0.0, 1.0);
-  float ph = uPhase * 0.92 - 0.42 - uWindDir * 1.35 - v * 0.65;
-  float theta = flex * (gust * 0.032 + sin(ph) * (0.015 + uWind * 0.014)) * uAmp;
-  return rotAround(p, scalpPivot, theta);
-}
+// 基德专属物理着色器（西装下摆 / 碎发 / 3D 双层披风）
+const FS_KID_SRC = `
+${FS_COMMON}
 
 void main() {
   vec2 p = vArtPos;
-
-  // Mode 0: 静态修补底图（满月、尖塔、阳台栏杆、棱镜与人物站姿绝对锐利静止）
-  if (uMode == 0 || uAmp < 0.001) {
-    gl_FragColor = sampleArt(p);
-    return;
-  }
 
   // Mode 1: 基德白西装后开衩下摆轻拂
   if (uMode == 1) {
@@ -180,7 +191,7 @@ void main() {
     float u = clamp((p.x - 968.0) / 52.0, 0.0, 1.0);
     float brimY = mix(154.0, 131.0, u);
     float brimDist = clamp((p.y - brimY) / 22.0, 0.0, 1.0);
-    float flex = pow(u, 1.25) * (0.42 + 0.58 * brimDist);
+    float flex = safePow(u, 1.25) * (0.42 + 0.58 * brimDist);
     float gust = uWind - 0.35;
     float ph = uPhase * 1.42 - u * 2.2;
     float theta = flex * (-gust * 0.036 + sin(ph) * (0.022 + uWind * 0.018)) * uAmp;
@@ -193,7 +204,7 @@ void main() {
     float s = clamp((p.x - 952.0) / 392.0, 0.0, 1.0);
     float u = clamp((p.x - 1020.0) / 324.0, 0.0, 1.0);
     float flex = smoothstep(0.0, 0.08, u) * (0.30 * u + 0.70 * u * u);
-    float botEdge = mix(248.0, 326.0, pow(clamp((p.x - 1055.0) / 285.0, 0.0, 1.0), 1.08));
+    float botEdge = mix(248.0, 326.0, safePow(clamp((p.x - 1055.0) / 285.0, 0.0, 1.0), 1.08));
     float v = clamp((p.y - 175.0) / max(55.0, botEdge - 175.0), 0.0, 1.0);
 
     float gust = uWind - 0.36;
@@ -227,14 +238,14 @@ void main() {
 
     float cowlV = clamp((p.y - pinY - 3.0) / 60.0, 0.0, 1.0);
     float cowlU = smoothstep(950.0, 1004.0, p.x);
-    float cowlFlex = pow(cowlV, 1.12) * cowlU * 0.28;
+    float cowlFlex = safePow(cowlV, 1.12) * cowlU * 0.28;
 
     float u = clamp((p.x - 1016.0) / 328.0, 0.0, 1.0);
     float wingFlex = smoothstep(0.0, 0.07, u) * (0.30 * u + 0.70 * u * u);
     float flex = max(cowlFlex, wingFlex) * claspGuard;
 
     float uWing = clamp((p.x - 1058.0) / 270.0, 0.0, 1.0);
-    float topEdge = mix(190.0, 52.0, pow(uWing, 0.90));
+    float topEdge = mix(190.0, 52.0, safePow(uWing, 0.90));
     float foldEdge = mix(252.0, 190.0, smoothstep(1040.0, 1270.0, p.x));
     float v = clamp((p.y - topEdge) / max(42.0, foldEdge - topEdge), 0.0, 1.0);
 
@@ -258,11 +269,34 @@ void main() {
     return;
   }
 
+  gl_FragColor = sampleArt(p);
+}
+`;
+
+// 灰原哀专属物理着色器（雪枝 / 瓶花 / 百褶裙 / 白大褂 / 三层短发）
+const FS_HAI_SRC = `
+${FS_COMMON}
+
+vec2 haibaraInnerHairSrc(vec2 p, float gust) {
+  vec2 scalpPivot = vec2(908.0, 128.0);
+  float nx = (p.x - 904.0) / 86.0;
+  float crownY = 114.0 + nx * nx * 22.0;
+  float v = clamp((p.y - crownY) / 128.0, 0.0, 1.0);
+  float flex = smoothstep(0.06, 0.96, v);
+  float uWindDir = clamp((1004.0 - p.x) / 206.0, 0.0, 1.0);
+  float ph = uPhase * 0.92 - 0.42 - uWindDir * 1.35 - v * 0.65;
+  float theta = flex * (gust * 0.032 + sin(ph) * (0.015 + uWind * 0.014)) * uAmp;
+  return rotAround(p, scalpPivot, theta);
+}
+
+void main() {
+  vec2 p = vArtPos;
+
   // Mode 4: 灰原哀右上雪枝冬花（定长木质悬臂弧摆）
   if (uMode == 4) {
     vec2 anchor = vec2(1344.0, 96.0);
     float u = clamp((1344.0 - p.x) / 290.0, 0.0, 1.0);
-    float flex = pow(u, 1.38);
+    float flex = safePow(u, 1.38);
     float gust = uWind - 0.34;
     float ph = uPhase * 0.66 - u * 1.45;
     float theta = flex * (-gust * 0.036 + sin(ph) * (0.016 + uWind * 0.012)) * uAmp;
@@ -274,7 +308,7 @@ void main() {
   if (uMode == 5) {
     vec2 pivot = vec2(1174.0, 376.0);
     float hFrac = clamp((pivot.y - p.y) / 76.0, 0.0, 1.0);
-    float flex = pow(hFrac, 1.12);
+    float flex = safePow(hFrac, 1.12);
     float gust = uWind - 0.34;
     float theta = flex * (-gust * 0.055 + sin(uPhase * 0.92 + 0.5) * (0.028 + uWind * 0.022)) * uAmp;
     gl_FragColor = sampleArt(rotAround(p, pivot, theta));
@@ -285,7 +319,7 @@ void main() {
   if (uMode == 61) {
     vec2 pivot = vec2(902.0, 530.0);
     float v = clamp((p.y - 548.0) / 184.0, 0.0, 1.0);
-    float flex = pow(v, 1.15);
+    float flex = safePow(v, 1.15);
     float uWindDir = clamp((1015.0 - p.x) / 225.0, 0.0, 1.0);
     float gust = uWind - 0.34;
     float ph = uPhase * 1.02 - 0.32 - uWindDir * 1.55 - v * 0.55;
@@ -301,7 +335,7 @@ void main() {
     float v = clamp((p.y - anchorY) / (724.0 - anchorY), 0.0, 1.0);
     float tailBoost = smoothstep(885.0, 728.0, p.x);
     float rightHemBoost = smoothstep(955.0, 1048.0, p.x) * 0.25;
-    float flex = pow(v, 1.16) * (0.44 + 0.78 * tailBoost + rightHemBoost);
+    float flex = safePow(v, 1.16) * (0.44 + 0.78 * tailBoost + rightHemBoost);
 
     float uWindDir = clamp((1054.0 - p.x) / 338.0, 0.0, 1.0);
     float gust = uWind - 0.34;
@@ -361,14 +395,14 @@ void main() {
     if (p.x < 900.0) {
       vec2 rootL = vec2(862.0, 146.0);
       float dist = clamp(length(p - rootL) / 76.0, 0.0, 1.0);
-      float flex = pow(dist, 1.12);
+      float flex = safePow(dist, 1.12);
       float ph = uPhase * 1.26 + 0.45 - dist * 1.2;
       float theta = flex * (gust * 0.095 + sin(ph) * (0.052 + uWind * 0.036)) * uAmp;
       src = rotAround(p, rootL, theta);
     } else {
       vec2 rootR = vec2(976.0, 152.0);
       float dist = clamp(length(p - rootR) / 34.0, 0.0, 1.0);
-      float flex = pow(dist, 1.05);
+      float flex = safePow(dist, 1.05);
       float ph = uPhase * 1.32 + 0.85 - dist * 0.9;
       float theta = flex * (gust * 0.085 + sin(ph) * (0.048 + uWind * 0.032)) * uAmp;
       src = rotAround(p, rootR, theta);
@@ -381,7 +415,9 @@ void main() {
 }
 `;
 
-interface Uniforms {
+interface ProgramBundle {
+  program: WebGLProgram;
+  aPos: number;
   viewport: WebGLUniformLocation | null;
   quadArt: WebGLUniformLocation | null;
   layout: WebGLUniformLocation | null;
@@ -415,9 +451,11 @@ export function createConanWebglController(
 ): ConanWebglController {
   let gl: WebGLRenderingContext | null = null;
   let glFailed = false;
-  let program: WebGLProgram | null = null;
+  let contextLost = false;
+  let baseProg: ProgramBundle | null = null;
+  let kidProg: ProgramBundle | null = null;
+  let haiProg: ProgramBundle | null = null;
   let quadBuf: WebGLBuffer | null = null;
-  let uniforms: Uniforms | null = null;
   let disposed = false;
   let activeReadyTheme: ConanThemeMode | null = null;
 
@@ -450,7 +488,50 @@ export function createConanWebglController(
     return shader;
   };
 
+  const linkProgram = (ctx: WebGLRenderingContext, fsSrc: string): ProgramBundle | null => {
+    const vs = compileShader(ctx, ctx.VERTEX_SHADER, VS_SRC);
+    const fs = compileShader(ctx, ctx.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) {
+      if (vs) ctx.deleteShader(vs);
+      if (fs) ctx.deleteShader(fs);
+      return null;
+    }
+    const prog = ctx.createProgram();
+    if (!prog) {
+      ctx.deleteShader(vs);
+      ctx.deleteShader(fs);
+      return null;
+    }
+    ctx.attachShader(prog, vs);
+    ctx.attachShader(prog, fs);
+    ctx.linkProgram(prog);
+    ctx.deleteShader(vs);
+    ctx.deleteShader(fs);
+    if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
+      ctx.deleteProgram(prog);
+      return null;
+    }
+    const aPos = ctx.getAttribLocation(prog, "aPos");
+    const texLoc = ctx.getUniformLocation(prog, "uTex");
+    ctx.useProgram(prog);
+    ctx.uniform1i(texLoc, 0);
+    return {
+      program: prog,
+      aPos,
+      viewport: ctx.getUniformLocation(prog, "uViewport"),
+      quadArt: ctx.getUniformLocation(prog, "uQuadArt"),
+      layout: ctx.getUniformLocation(prog, "uLayout"),
+      tex: texLoc,
+      texArt: ctx.getUniformLocation(prog, "uTexArt"),
+      mode: ctx.getUniformLocation(prog, "uMode"),
+      phase: ctx.getUniformLocation(prog, "uPhase"),
+      wind: ctx.getUniformLocation(prog, "uWind"),
+      amp: ctx.getUniformLocation(prog, "uAmp"),
+    };
+  };
+
   const uploadTexture = (ctx: WebGLRenderingContext, key: LayerKey, img: HTMLImageElement) => {
+    if (ctx.isContextLost()) return;
     const existing = textures.get(key);
     if (existing) ctx.deleteTexture(existing);
     const tex = ctx.createTexture();
@@ -465,9 +546,26 @@ export function createConanWebglController(
     textures.set(key, tex);
   };
 
+  const clearGlObjects = () => {
+    textures.clear();
+    baseProg = null;
+    kidProg = null;
+    haiProg = null;
+    quadBuf = null;
+  };
+
   const initGL = (): WebGLRenderingContext | null => {
-    if (disposed || glFailed) return null;
-    if (gl && !gl.isContextLost()) return gl;
+    if (disposed || glFailed || contextLost) return null;
+    if (gl) {
+      if (gl.isContextLost()) {
+        contextLost = true;
+        clearGlObjects();
+        setReadyAttr(null);
+        return null;
+      }
+      if (baseProg && kidProg && haiProg && quadBuf) return gl;
+    }
+
     let ctx: WebGLRenderingContext | null = null;
     try {
       ctx = canvas.getContext("webgl", {
@@ -476,7 +574,8 @@ export function createConanWebglController(
         antialias: false,
         depth: false,
         stencil: false,
-        powerPreference: "high-performance",
+        // 使用 low-power 避免笔记本/双显卡与 Intel 集显在 WebView2 下切换高功耗设备触发上下文丢失
+        powerPreference: "low-power",
       });
     } catch {
       glFailed = true;
@@ -486,67 +585,42 @@ export function createConanWebglController(
       glFailed = true;
       return null;
     }
-
-    const vs = compileShader(ctx, ctx.VERTEX_SHADER, VS_SRC);
-    const fs = compileShader(ctx, ctx.FRAGMENT_SHADER, FS_SRC);
-    if (!vs || !fs) {
-      if (vs) ctx.deleteShader(vs);
-      if (fs) ctx.deleteShader(fs);
-      glFailed = true;
+    if (ctx.isContextLost()) {
+      contextLost = true;
+      clearGlObjects();
+      setReadyAttr(null);
       return null;
     }
 
-    const prog = ctx.createProgram();
-    if (!prog) {
-      ctx.deleteShader(vs);
-      ctx.deleteShader(fs);
-      glFailed = true;
-      return null;
-    }
-    ctx.attachShader(prog, vs);
-    ctx.attachShader(prog, fs);
-    ctx.linkProgram(prog);
-    ctx.deleteShader(vs);
-    ctx.deleteShader(fs);
-    if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
-      ctx.deleteProgram(prog);
-      glFailed = true;
+    const bProg = linkProgram(ctx, FS_BASE_SRC);
+    const kProg = bProg ? linkProgram(ctx, FS_KID_SRC) : null;
+    const hProg = kProg ? linkProgram(ctx, FS_HAI_SRC) : null;
+    const buf = hProg ? ctx.createBuffer() : null;
+    if (!bProg || !kProg || !hProg || !buf) {
+      if (bProg) ctx.deleteProgram(bProg.program);
+      if (kProg) ctx.deleteProgram(kProg.program);
+      if (hProg) ctx.deleteProgram(hProg.program);
+      if (buf) ctx.deleteBuffer(buf);
+      if (ctx.isContextLost()) {
+        contextLost = true;
+        clearGlObjects();
+        setReadyAttr(null);
+      } else {
+        glFailed = true;
+      }
       return null;
     }
 
-    const buf = ctx.createBuffer();
-    if (!buf) {
-      ctx.deleteProgram(prog);
-      glFailed = true;
-      return null;
-    }
     ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
     ctx.bufferData(ctx.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]), ctx.STATIC_DRAW);
-
-    const aPos = ctx.getAttribLocation(prog, "aPos");
-    ctx.useProgram(prog);
-    ctx.enableVertexAttribArray(aPos);
-    ctx.vertexAttribPointer(aPos, 2, ctx.FLOAT, false, 0, 0);
     ctx.enable(ctx.BLEND);
     ctx.blendFunc(ctx.ONE, ctx.ONE_MINUS_SRC_ALPHA);
 
-    const u: Uniforms = {
-      viewport: ctx.getUniformLocation(prog, "uViewport"),
-      quadArt: ctx.getUniformLocation(prog, "uQuadArt"),
-      layout: ctx.getUniformLocation(prog, "uLayout"),
-      tex: ctx.getUniformLocation(prog, "uTex"),
-      texArt: ctx.getUniformLocation(prog, "uTexArt"),
-      mode: ctx.getUniformLocation(prog, "uMode"),
-      phase: ctx.getUniformLocation(prog, "uPhase"),
-      wind: ctx.getUniformLocation(prog, "uWind"),
-      amp: ctx.getUniformLocation(prog, "uAmp"),
-    };
-    ctx.uniform1i(u.tex, 0);
-
     gl = ctx;
-    program = prog;
+    baseProg = bProg;
+    kidProg = kProg;
+    haiProg = hProg;
     quadBuf = buf;
-    uniforms = u;
 
     // 恢复已解码完成的图片纹理（用于 contextrestored）
     for (const [k, im] of images) {
@@ -571,22 +645,44 @@ export function createConanWebglController(
       const im = new Image();
       im.decoding = "async";
       im.onload = () => {
-        if (disposed) return;
+        if (disposed || contextLost) return;
         const ctx = initGL();
-        if (!ctx) return;
+        if (!ctx || ctx.isContextLost()) return;
         uploadTexture(ctx, key, im);
         if (isThemeReady(mode)) {
           onThemeReady?.(mode);
         }
+      };
+      im.onerror = () => {
+        startedThemes.delete(mode);
       };
       im.src = LAYER_URLS[key];
       images.set(key, im);
     }
   };
 
+  const bindProgram = (
+    ctx: WebGLRenderingContext,
+    bundle: ProgramBundle,
+    width: number,
+    height: number,
+    ox: number,
+    oy: number,
+    scale: number,
+  ) => {
+    ctx.useProgram(bundle.program);
+    ctx.bindBuffer(ctx.ARRAY_BUFFER, quadBuf);
+    if (bundle.aPos >= 0) {
+      ctx.enableVertexAttribArray(bundle.aPos);
+      ctx.vertexAttribPointer(bundle.aPos, 2, ctx.FLOAT, false, 0, 0);
+    }
+    ctx.uniform2f(bundle.viewport, width, height);
+    ctx.uniform3f(bundle.layout, ox, oy, scale);
+  };
+
   const drawLayer = (
     ctx: WebGLRenderingContext,
-    u: Uniforms,
+    bundle: ProgramBundle,
     key: LayerKey,
     shaderMode: number,
     pad: number,
@@ -598,28 +694,27 @@ export function createConanWebglController(
     if (!tex) return;
     const [x0, y0, rw, rh] = LAYER_RECTS[key];
     ctx.bindTexture(ctx.TEXTURE_2D, tex);
-    ctx.uniform4f(u.texArt, x0, y0, rw, rh);
-    ctx.uniform4f(u.quadArt, x0 - pad, y0 - pad, rw + pad * 2, rh + pad * 2);
-    ctx.uniform1i(u.mode, shaderMode);
-    ctx.uniform1f(u.phase, phase);
-    ctx.uniform1f(u.wind, wind);
-    ctx.uniform1f(u.amp, amp);
+    ctx.uniform4f(bundle.texArt, x0, y0, rw, rh);
+    ctx.uniform4f(bundle.quadArt, x0 - pad, y0 - pad, rw + pad * 2, rh + pad * 2);
+    if (bundle.mode) ctx.uniform1i(bundle.mode, shaderMode);
+    if (bundle.phase) ctx.uniform1f(bundle.phase, phase);
+    if (bundle.wind) ctx.uniform1f(bundle.wind, wind);
+    if (bundle.amp) ctx.uniform1f(bundle.amp, amp);
     ctx.drawArrays(ctx.TRIANGLES, 0, 6);
   };
 
   const onContextLost = (ev: Event) => {
     ev.preventDefault();
-    textures.clear();
-    program = null;
-    quadBuf = null;
-    uniforms = null;
+    contextLost = true;
+    clearGlObjects();
     setReadyAttr(null);
   };
 
   const onContextRestored = () => {
     if (disposed) return;
+    contextLost = false;
     glFailed = false;
-    gl = null;
+    clearGlObjects();
     const ctx = initGL();
     if (!ctx) return;
     const t = document.documentElement.dataset.theme;
@@ -639,9 +734,16 @@ export function createConanWebglController(
     phase: number,
     reduced: boolean,
   ): boolean => {
-    if (disposed || width <= 0 || height <= 0) return false;
+    if (disposed || contextLost || width <= 0 || height <= 0) {
+      setReadyAttr(null);
+      return false;
+    }
     const ctx = initGL();
-    if (!ctx || !program || !uniforms) {
+    if (!ctx || !baseProg || !kidProg || !haiProg || !quadBuf || ctx.isContextLost()) {
+      if (ctx?.isContextLost()) {
+        contextLost = true;
+        clearGlObjects();
+      }
       setReadyAttr(null);
       return false;
     }
@@ -651,9 +753,12 @@ export function createConanWebglController(
       return false;
     }
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const pw = Math.max(1, Math.round(width * dpr));
-    const ph = Math.max(1, Math.round(height * dpr));
+    // 原画分辨率 1344×756：上限 1.5x DPR 与 2048px 长边，兼顾锐利度并大幅降低集显像素填充与显存压力
+    const rawDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const dimCap = Math.min(1, MAX_BACKING_DIM / Math.max(1, width * rawDpr, height * rawDpr));
+    const effDpr = rawDpr * dimCap;
+    const pw = Math.max(1, Math.round(width * effDpr));
+    const ph = Math.max(1, Math.round(height * effDpr));
     if (canvas.width !== pw || canvas.height !== ph) {
       canvas.width = pw;
       canvas.height = ph;
@@ -667,25 +772,49 @@ export function createConanWebglController(
     const oy = height - IMG_H * scale;
     const amp = reduced ? 0 : 1;
 
-    ctx.useProgram(program);
-    ctx.uniform2f(uniforms.viewport, width, height);
-    ctx.uniform3f(uniforms.layout, ox, oy, scale);
-
+    // 1. 静态底图走极简直通着色器（reduced 模式下全部图层均直通）
+    bindProgram(ctx, baseProg, width, height, ox, oy, scale);
     if (mode === "kid-dark") {
-      drawLayer(ctx, uniforms, "kidBase", 0, 0, 0, wind, amp);
-      drawLayer(ctx, uniforms, "kidJacket", 1, 16, phase, wind, amp);
-      drawLayer(ctx, uniforms, "kidHair", 2, 16, phase, wind, amp);
-      drawLayer(ctx, uniforms, "kidCapeUnder", 31, 40, phase, wind, amp);
-      drawLayer(ctx, uniforms, "kidCapeUpper", 32, 40, phase, wind, amp);
+      drawLayer(ctx, baseProg, "kidBase", 0, 0, 0, wind, 0);
+      if (reduced) {
+        drawLayer(ctx, baseProg, "kidJacket", 0, 0, 0, wind, 0);
+        drawLayer(ctx, baseProg, "kidHair", 0, 0, 0, wind, 0);
+        drawLayer(ctx, baseProg, "kidCapeUnder", 0, 0, 0, wind, 0);
+        drawLayer(ctx, baseProg, "kidCapeUpper", 0, 0, 0, wind, 0);
+      } else {
+        bindProgram(ctx, kidProg, width, height, ox, oy, scale);
+        drawLayer(ctx, kidProg, "kidJacket", 1, 16, phase, wind, amp);
+        drawLayer(ctx, kidProg, "kidHair", 2, 16, phase, wind, amp);
+        drawLayer(ctx, kidProg, "kidCapeUnder", 31, 40, phase, wind, amp);
+        drawLayer(ctx, kidProg, "kidCapeUpper", 32, 40, phase, wind, amp);
+      }
     } else {
-      drawLayer(ctx, uniforms, "haiBase", 0, 0, 0, wind, amp);
-      drawLayer(ctx, uniforms, "haiBranch", 4, 28, phase, wind, amp);
-      drawLayer(ctx, uniforms, "haiFlower", 5, 16, phase, wind, amp);
-      drawLayer(ctx, uniforms, "haiSkirt", 61, 24, phase, wind, amp);
-      drawLayer(ctx, uniforms, "haiCoat", 62, 36, phase, wind, amp);
-      drawLayer(ctx, uniforms, "haiHairInner", 71, 24, phase, wind, amp);
-      drawLayer(ctx, uniforms, "haiHairLocks", 72, 28, phase, wind, amp);
-      drawLayer(ctx, uniforms, "haiHairWisps", 73, 32, phase, wind, amp);
+      drawLayer(ctx, baseProg, "haiBase", 0, 0, 0, wind, 0);
+      if (reduced) {
+        drawLayer(ctx, baseProg, "haiBranch", 0, 0, 0, wind, 0);
+        drawLayer(ctx, baseProg, "haiFlower", 0, 0, 0, wind, 0);
+        drawLayer(ctx, baseProg, "haiSkirt", 0, 0, 0, wind, 0);
+        drawLayer(ctx, baseProg, "haiCoat", 0, 0, 0, wind, 0);
+        drawLayer(ctx, baseProg, "haiHairInner", 0, 0, 0, wind, 0);
+        drawLayer(ctx, baseProg, "haiHairLocks", 0, 0, 0, wind, 0);
+        drawLayer(ctx, baseProg, "haiHairWisps", 0, 0, 0, wind, 0);
+      } else {
+        bindProgram(ctx, haiProg, width, height, ox, oy, scale);
+        drawLayer(ctx, haiProg, "haiBranch", 4, 28, phase, wind, amp);
+        drawLayer(ctx, haiProg, "haiFlower", 5, 16, phase, wind, amp);
+        drawLayer(ctx, haiProg, "haiSkirt", 61, 24, phase, wind, amp);
+        drawLayer(ctx, haiProg, "haiCoat", 62, 36, phase, wind, amp);
+        drawLayer(ctx, haiProg, "haiHairInner", 71, 24, phase, wind, amp);
+        drawLayer(ctx, haiProg, "haiHairLocks", 72, 28, phase, wind, amp);
+        drawLayer(ctx, haiProg, "haiHairWisps", 73, 32, phase, wind, amp);
+      }
+    }
+
+    if (ctx.isContextLost()) {
+      contextLost = true;
+      clearGlObjects();
+      setReadyAttr(null);
+      return false;
     }
 
     setReadyAttr(mode);
@@ -694,7 +823,7 @@ export function createConanWebglController(
 
   const release = () => {
     setReadyAttr(null);
-    if (canvas.width !== 1 || canvas.height !== 1) {
+    if (!contextLost && (canvas.width !== 1 || canvas.height !== 1)) {
       canvas.width = 1;
       canvas.height = 1;
     }
@@ -708,14 +837,13 @@ export function createConanWebglController(
     if (gl && !gl.isContextLost()) {
       for (const tex of textures.values()) gl.deleteTexture(tex);
       if (quadBuf) gl.deleteBuffer(quadBuf);
-      if (program) gl.deleteProgram(program);
+      if (baseProg) gl.deleteProgram(baseProg.program);
+      if (kidProg) gl.deleteProgram(kidProg.program);
+      if (haiProg) gl.deleteProgram(haiProg.program);
     }
-    textures.clear();
+    clearGlObjects();
     images.clear();
     startedThemes.clear();
-    program = null;
-    quadBuf = null;
-    uniforms = null;
     gl = null;
   };
 
