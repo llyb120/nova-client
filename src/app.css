@@ -3466,6 +3466,7 @@ button {
 
 /* 会话头部：52px 一行，半透明底透出银河 / 工程图纸。 */
 .chat-head {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -3474,6 +3475,46 @@ button {
   padding: 0 20px 0 24px;
   border-bottom: 1px solid var(--border);
   background: color-mix(in srgb, var(--bg) 72%, transparent);
+}
+:root[data-theme="kid-dark"] .chat-head,
+:root[data-theme="haibara-light"] .chat-head {
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+}
+:root[data-theme="kid-dark"] .chat-head::after,
+:root[data-theme="haibara-light"] .chat-head::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--conan-line);
+  pointer-events: none;
+}
+:root[data-theme="kid-dark"] .titlebar-view .chat-head,
+:root[data-theme="haibara-light"] .titlebar-view .chat-head {
+  background: transparent;
+}
+:root[data-theme="kid-dark"] .titlebar-view .chat-head::after,
+:root[data-theme="haibara-light"] .titlebar-view .chat-head::after {
+  content: none;
+}
+:root[data-theme="kid-dark"] .chat-title::before {
+  content: "♦";
+  display: inline-block;
+  margin-right: 7px;
+  font-size: 11px;
+  vertical-align: 1px;
+  color: #df4d64;
+  text-shadow: 0 0 8px rgba(223, 77, 100, 0.45);
+}
+:root[data-theme="haibara-light"] .chat-title::before {
+  content: "✦";
+  display: inline-block;
+  margin-right: 7px;
+  font-size: 11px;
+  vertical-align: 1px;
+  color: #6d5a9e;
 }
 
 .chat-title {
@@ -4891,6 +4932,58 @@ button {
   max-width: clamp(720px, 78vw, 980px);
   margin: 0 auto;
   width: 100%;
+}
+/* 名侦探柯南双主题（基德 / 灰原哀）：宽屏无侧栏工作区时输入区同步左移，与右侧人物画卷形成专属双栏舞台 */
+@media (min-width: 1220px) {
+  :root[data-theme="kid-dark"] .chat-shell:not(:has(.workspace-panel)) .chat-foot {
+    max-width: min(800px, max(540px, calc(100% - min(33vw, 54vh) - clamp(16px, 2.2vw, 48px))));
+    margin-left: clamp(16px, 2.2vw, 48px);
+    margin-right: auto;
+  }
+  :root[data-theme="haibara-light"] .chat-shell:not(:has(.workspace-panel)) .chat-foot {
+    max-width: min(780px, max(530px, calc(100% - min(37vw, 60vh) - clamp(12px, 1.6vw, 44px))));
+    margin-left: clamp(12px, 1.6vw, 44px);
+    margin-right: auto;
+  }
+}
+:root[data-theme="kid-dark"] .chat-foot,
+:root[data-theme="haibara-light"] .chat-foot {
+  padding-bottom: 24px;
+}
+:root[data-theme="kid-dark"] .chat-foot .composer::after {
+  content: "♦ KID 1412 · 月下の奇術師";
+  position: absolute;
+  left: 16px;
+  top: calc(100% + 5px);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  color: rgba(168, 204, 255, 0.48);
+  text-shadow: 0 1px 4px rgba(4, 10, 22, 0.72);
+  pointer-events: none;
+  white-space: nowrap;
+}
+:root[data-theme="haibara-light"] .chat-foot .composer::after {
+  content: "✦ SHERRY · 霁雪初晴";
+  position: absolute;
+  left: 16px;
+  top: calc(100% + 5px);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  color: rgba(109, 90, 158, 0.50);
+  pointer-events: none;
+  white-space: nowrap;
+}
+:root[data-theme="kid-dark"] .chat-foot .composer {
+  box-shadow:
+    var(--shadow-md),
+    var(--inset-hi),
+    inset 0 0 0 1px rgba(146, 188, 255, 0.16);
+}
+:root[data-theme="haibara-light"] .chat-foot .composer {
+  box-shadow:
+    var(--shadow-md),
+    var(--inset-hi),
+    inset 0 0 0 1px rgba(109, 90, 158, 0.12);
 }
 
 .composer {
@@ -10895,6 +10988,7 @@ button:focus-visible {
 .nyanko-dark-backdrop,
 .kid-dark-backdrop,
 .haibara-light-backdrop,
+.conan-webgl-canvas,
 .zhaolie-ambient-canvas {
   display: none;
   position: fixed;
@@ -10919,11 +11013,9 @@ button:focus-visible {
 :root[data-theme="nyanko-dark"] .app.app-in-session > .zhaolie-ambient-canvas {
   opacity: 0.52;
 }
-:root[data-theme="kid-dark"] .app.app-in-session > .zhaolie-ambient-canvas {
-  opacity: 0.46;
-}
+:root[data-theme="kid-dark"] .app.app-in-session > .zhaolie-ambient-canvas,
 :root[data-theme="haibara-light"] .app.app-in-session > .zhaolie-ambient-canvas {
-  opacity: 0.42;
+  opacity: 1;
 }
 .zhaolie-dark-backdrop {
   background:
@@ -10970,24 +11062,56 @@ button:focus-visible {
 .haibara-light-backdrop {
   background:
     radial-gradient(ellipse 430px 168px at calc(100% - 130px) calc(100% - 42px), rgba(244, 245, 250, 0.94) 0%, rgba(244, 245, 250, 0.78) 48%, rgba(244, 245, 250, 0) 100%),
-    linear-gradient(rgba(244, 245, 250, 0.08), rgba(244, 245, 250, 0.08)),
     url("./assets/haibara-light-backdrop.webp") right bottom / contain no-repeat;
-  opacity: 0.78;
+  opacity: 0.72;
   transition: opacity 0.28s ease;
+}
+.conan-webgl-canvas {
+  width: 100%;
+  height: 100%;
+  transition: opacity 0.28s ease;
+}
+:root[data-theme="kid-dark"] .conan-webgl-canvas {
+  display: block;
+  opacity: 0.84;
+}
+:root[data-theme="haibara-light"] .conan-webgl-canvas {
+  display: block;
+  opacity: 0.72;
+}
+/* WebGL 首帧就绪后自动隐藏底层静态兜底图，避免重叠；若无 WebGL 或纹理加载中则无痕展示静态原画 */
+.app[data-conan-gl="kid-dark"] > .kid-dark-backdrop,
+.app[data-conan-gl="haibara-light"] > .haibara-light-backdrop {
+  visibility: hidden;
 }
 @media (max-width: 1120px) {
   .nyanko-light-backdrop,
   .nyanko-dark-backdrop,
   .kid-dark-backdrop,
-  .haibara-light-backdrop {
+  .haibara-light-backdrop,
+  :root[data-theme="kid-dark"] .conan-webgl-canvas,
+  :root[data-theme="haibara-light"] .conan-webgl-canvas {
     opacity: 0.44;
   }
 }
 .app.app-in-session > .nyanko-light-backdrop,
 .app.app-in-session > .nyanko-dark-backdrop,
 .app.app-in-session > .kid-dark-backdrop,
-.app.app-in-session > .haibara-light-backdrop {
+.app.app-in-session > .haibara-light-backdrop,
+:root[data-theme="kid-dark"] .app.app-in-session > .conan-webgl-canvas,
+:root[data-theme="haibara-light"] .app.app-in-session > .conan-webgl-canvas {
   opacity: 0.28;
+}
+/* 宽屏会话且右侧工作区未展开时，基德（3D 飘动白斗篷）与灰原哀（多层迎风短发与白大褂）在专属右侧留白区柔和呈现 */
+@media (min-width: 1220px) {
+  .app.app-in-session:has(.chat-shell:not(:has(.workspace-panel))) > .kid-dark-backdrop,
+  :root[data-theme="kid-dark"] .app.app-in-session:has(.chat-shell:not(:has(.workspace-panel))) > .conan-webgl-canvas {
+    opacity: 0.62;
+  }
+  .app.app-in-session:has(.chat-shell:not(:has(.workspace-panel))) > .haibara-light-backdrop,
+  :root[data-theme="haibara-light"] .app.app-in-session:has(.chat-shell:not(:has(.workspace-panel))) > .conan-webgl-canvas {
+    opacity: 0.56;
+  }
 }
 :root[data-theme="zhaolie-dark"] .sky-backdrop { visibility: hidden; }
 :root[data-theme="zhaolie-dark"] .dawn-backdrop,

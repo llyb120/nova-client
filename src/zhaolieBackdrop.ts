@@ -1,6 +1,7 @@
 import nyankoBranchUrl from "./assets/nyanko-light-branch.webp";
 import nyankoChimeUrl from "./assets/nyanko-light-chime.webp";
 import nyankoTanzakuUrl from "./assets/nyanko-light-tanzaku.webp";
+import { createConanWebglController, type ConanWebglController } from "./conanWebglBackdrop";
 
 /**
  * 历史与奇谭主题实时动态光影画布引擎（每套皮肤各自拥有独立物理与气质，绝不重样）：
@@ -10,8 +11,8 @@ import nyankoTanzakuUrl from "./assets/nyanko-light-tanzaku.webp";
  * - nanyuan-light（南园 · 烟雨少陵）：自右上花枝微风慢落的半透明海棠绯花瓣 + 极细腻斜织青岚烟雨丝
  * - nyanko-light（友人帐 · 晴日老师）：纯自然柔缓夏风驱动的三级物理摇曳（青枫树枝 + 玻璃风铃 + 28 片 S 波短册）+ 绿荫光斑 + 归名和纸页
  * - nyanko-dark（友人帐 · 妖狐大斑）：古石灯笼暖烛微光 + 斑金眸微辉 + 李萨如漫游呼吸森萤 + 银青妖力流光绸带 + 幽夜归名纸页
- * - kid-dark（基德 · 月下の奇術師）：明月光晕 + 远景柔和探照灯 + 单片眼镜与扑克牌尖星芒闪烁 + 3D 翻转扑克飞牌 + 白鸽落羽 + 月影魔术微星
- * - haibara-light（灰原哀 · 霁雪初晴）：窗畔初晴棱光光束 + 水晶棱镜色散微芒 + 瓷杯红茶轻袅暖雾 + 六瓣微晶细雪与日光雪尘
+ * - kid-dark（基德 · 月下の奇術師）：GPU WebGL 双层 3D 披风错层翻卷 + 碎发与西装下摆同风场联动 + 明月光晕 + 夜雾 + 探照灯 + 飞牌与白鸽落羽
+ * - haibara-light（灰原哀 · 霁雪初晴）：GPU WebGL 三层 Live2D 分离短发 + 白大褂与百褶裙独立开合 + 雪枝瓶花弧摆 + 初晴棱光 + 细雪与冬花瓣
  *
  * 性能护栏：仅在以上 8 套动态主题激活且窗口可见时运行动画，切走主题立即停止 RAF 并释放画布像素；
  * 遵循 prefers-reduced-motion（开启减弱动态效果时仅绘制单帧静景）。
@@ -263,7 +264,10 @@ const BEAMS: readonly MorningBeam[] = [
 
 const MIN_FRAME_MS = 25; // ~40fps 上限，兼顾丝滑飘动与极低桌面功耗
 
-export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
+export function mountZhaolieBackdrop(
+  canvas: HTMLCanvasElement,
+  conanGlCanvas?: HTMLCanvasElement | null,
+): () => void {
   const rand = mulberry32(2210406);
 
   const embers: EmberParticle[] = Array.from({ length: 56 }, (_, i) => {
@@ -504,6 +508,54 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     nyankoTanzakuImg = load(nyankoTanzakuUrl);
   };
 
+  // 柯南双主题 GPU WebGL 多层视差控制器 + 自然呼吸风场（静谧微风 ⇄ 柔和长风，与 2D 氛围粒子同风场驱动）
+  let kidBackdropEl: HTMLElement | null = null;
+  let haibaraBackdropEl: HTMLElement | null = null;
+  let conanWind = 0.38;
+  let conanWindV = 0;
+  let conanKidPhase = 0;
+  let conanHaiPhase = 0;
+
+  const kidMists = Array.from({ length: 5 }, (_, i) => ({
+    x: 0.58 + i * 0.11,
+    y: 0.70 + (i % 3) * 0.09,
+    rx: 130 + (i % 3) * 55,
+    ry: 38 + (i % 2) * 18,
+    speed: 0.006 + i * 0.0022,
+    alpha: 0.055 + (i % 2) * 0.025,
+  }));
+
+  const stepConanWind = (t: number, dt: number) => {
+    if (dt <= 0) return;
+    const calm = 0.26 + 0.09 * Math.sin(t * 0.44) + 0.05 * Math.sin(t * 0.81 + 1.4);
+    const swell1 = Math.pow(Math.max(0, Math.sin(t * 0.29 + 0.35)), 3.0) * 0.62;
+    const swell2 = Math.pow(Math.max(0, Math.sin(t * 0.19 + 2.30)), 4.0) * 0.48;
+    const targetWind = calm + swell1 + swell2;
+    const wSpring = 2.0;
+    const zSpring = 0.78;
+    const acc = -wSpring * wSpring * (conanWind - targetWind) - 2 * zSpring * wSpring * conanWindV;
+    conanWindV += acc * dt;
+    conanWind = Math.max(0.10, Math.min(1.65, conanWind + conanWindV * dt));
+    conanKidPhase += dt * (1.85 + conanWind * 0.92);
+    conanHaiPhase += dt * (1.62 + conanWind * 0.78);
+  };
+
+  let conanGl: ConanWebglController | null = null;
+  if (conanGlCanvas) {
+    conanGl = createConanWebglController(conanGlCanvas, (readyMode) => {
+      if (!disposed && activeMode() === readyMode && reducedMotionQuery?.matches) {
+        renderFrame(readyMode, 0);
+      }
+    });
+  }
+
+  const readBackdropOpacity = (cached: HTMLElement | null, selector: string, fallback: number): [number, HTMLElement | null] => {
+    const el = cached && cached.isConnected ? cached : canvas.parentElement?.querySelector<HTMLElement>(selector) ?? null;
+    if (!el) return [fallback, null];
+    const parsed = Number.parseFloat(window.getComputedStyle(el).opacity);
+    return [Number.isFinite(parsed) ? parsed : fallback, el];
+  };
+
   let disposed = false;
   let rafId = 0;
   let resizeTimer: number | undefined;
@@ -554,6 +606,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       canvas.width = 1;
       canvas.height = 1;
     }
+    conanGl?.release();
   };
 
   const drawZhaolieDark = (t: number, dt: number) => {
@@ -1506,7 +1559,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     ctx.restore();
   };
 
-  // 怪盗基德 · 月下の奇術師：明月银辉 + 柔和夜空探照灯 + 单片眼镜/飞牌星芒 + 3D 翻转扑克飞牌 + 白鸽落羽
+  // 怪盗基德 · 月下の奇術師：GPU WebGL 双层 3D 披风错层翻卷 + 碎发与西装下摆联动 + 明月银辉 + 夜雾 + 探照灯 + 牌尖礼帽星芒 + 3D 翻转扑克飞牌 + 白鸽落羽
   const drawKidDark = (t: number, dt: number) => {
     if (!ctx) return;
     ctx.clearRect(0, 0, width, height);
@@ -1518,18 +1571,68 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     const oy = height - IMG_H * scale;
     const isSession = Boolean(canvas.parentElement?.classList.contains("app-in-session"));
     const isNarrow = width < 1120;
-    const fxScale = isSession ? 0.42 : isNarrow ? 0.62 : 1.0;
+    const reduced = Boolean(reducedMotionQuery?.matches);
+
+    if (!reduced) stepConanWind(t, dt);
+    const glActive = conanGl?.render("kid-dark", width, height, conanWind, conanKidPhase, reduced) ?? false;
+
+    const [baseOpacity, nextKidEl] = readBackdropOpacity(kidBackdropEl, ".kid-dark-backdrop", isSession ? 0.50 : 0.84);
+    kidBackdropEl = nextKidEl;
+    const fxScale = isSession ? Math.min(0.76, Math.max(0.38, baseOpacity * 1.18)) : isNarrow ? 0.62 : 1.0;
+
+    // 0. 右下款识留白柔雾（WebGL 接管底图时同步保护右下签名清晰度）
+    if (glActive && baseOpacity > 0.02) {
+      ctx.save();
+      ctx.translate(width - 130, height - 42);
+      ctx.scale(1, 168 / 430);
+      const vg = ctx.createRadialGradient(0, 0, 0, 0, 0, 430);
+      vg.addColorStop(0, `rgba(8, 16, 29, ${(0.86 * baseOpacity).toFixed(3)})`);
+      vg.addColorStop(0.5, `rgba(8, 16, 29, ${(0.56 * baseOpacity).toFixed(3)})`);
+      vg.addColorStop(1, "rgba(8, 16, 29, 0)");
+      ctx.fillStyle = vg;
+      ctx.beginPath();
+      ctx.arc(0, 0, 430, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
 
     // 1. 硕大满月呼吸银辉光晕（精准锚定原画圆月中心 976, 244）
     const moonX = ox + 976 * scale;
     const moonY = oy + 244 * scale;
-    const moonPulse = 0.88 + 0.12 * Math.sin(t * 0.40);
+    const moonPulse = 0.88 + 0.12 * Math.sin(t * 0.42);
     const moonHalo = ctx.createRadialGradient(moonX, moonY, 92 * scale, moonX, moonY, 410 * scale);
-    moonHalo.addColorStop(0, `rgba(214, 232, 255, ${(0.20 * moonPulse * fxScale).toFixed(4)})`);
-    moonHalo.addColorStop(0.38, `rgba(104, 152, 232, ${(0.098 * moonPulse * fxScale).toFixed(4)})`);
+    moonHalo.addColorStop(0, `rgba(214, 232, 255, ${(0.18 * moonPulse * fxScale).toFixed(4)})`);
+    moonHalo.addColorStop(0.38, `rgba(104, 152, 232, ${(0.088 * moonPulse * fxScale).toFixed(4)})`);
     moonHalo.addColorStop(1, "rgba(8, 16, 29, 0)");
     ctx.fillStyle = moonHalo;
     ctx.fillRect(0, 0, width, height);
+
+    // 1.5 飘过哥特尖塔的轻薄夜雾（同风场缓行）
+    for (const m of kidMists) {
+      if (dt > 0 && !reduced) {
+        m.x += m.speed * (0.60 + conanWind * 1.05) * dt;
+        if (m.x > 1.16) m.x = 0.46;
+      }
+      const mx = m.x * width;
+      const my = m.y * height;
+      const rx = m.rx * scale;
+      const ry = m.ry * scale;
+      const fadeL = Math.min(1, Math.max(0, (m.x - 0.48) / 0.16));
+      const ma = m.alpha * fadeL * fxScale;
+      if (ma <= 0.005) continue;
+      ctx.save();
+      ctx.translate(mx, my);
+      ctx.scale(1, ry / Math.max(1, rx));
+      const mg = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+      mg.addColorStop(0, `rgba(130, 165, 214, ${ma.toFixed(4)})`);
+      mg.addColorStop(0.55, `rgba(74, 104, 152, ${(ma * 0.45).toFixed(4)})`);
+      mg.addColorStop(1, "rgba(8, 16, 29, 0)");
+      ctx.fillStyle = mg;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
 
     // 2. 远景两道慢扫都会探照灯（低浓度丝绒氛围光，烘托警视厅夜幕而不刺眼）
     ctx.save();
@@ -1559,18 +1662,19 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     }
 
     // 3. 精准像素锚定：右手夹持的黑桃扑克牌尖(1192, 366) 与 左手压檐白礼帽(932, 166) 周期性星芒闪烁
-    if (!isSession) {
+    if (!isSession || baseOpacity >= 0.42) {
+      const glintMul = isSession ? 0.58 : isNarrow ? 0.65 : 1;
       const cardX = ox + 1192 * scale;
       const cardY = oy + 366 * scale;
       const cardWave = Math.pow(Math.max(0, Math.sin(t * 0.54)), 10);
-      const cardAlpha = (0.16 + 0.80 * cardWave) * (isNarrow ? 0.65 : 1);
+      const cardAlpha = (0.16 + 0.80 * cardWave) * glintMul;
       drawDiamondGlint(cardX, cardY, (16 + 26 * cardWave) * scale, cardAlpha, "210, 232, 255");
 
       const brimX = ox + 932 * scale;
       const brimY = oy + 166 * scale;
       const brimWave = Math.pow(Math.max(0, Math.sin(t * 0.54 + 2.65)), 12);
       if (brimWave > 0.02) {
-        drawDiamondGlint(brimX, brimY, (12 + 20 * brimWave) * scale, brimWave * 0.82, "228, 242, 255");
+        drawDiamondGlint(brimX, brimY, (12 + 20 * brimWave) * scale, brimWave * 0.82 * glintMul, "228, 242, 255");
       }
     }
 
@@ -1603,22 +1707,24 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       return Math.min(1, Math.max(0, (d - 0.82) / 0.55));
     };
 
-    // 5. 3D 翻转扑克飞牌（正反双面：象牙白花色牌面 ⇄ 皇家蓝银框牌背）
+    // 5. 3D 翻转扑克飞牌（与披风夜风同向加速：象牙白花色牌面 ⇄ 皇家蓝银框牌背）
+    const kidWindBoost = 0.65 + conanWind * 1.15;
     for (const c of kidCards) {
-      if (dt > 0) {
-        c.x += (c.vx + Math.sin(t * c.swayFreq + c.phase) * 0.008) * dt;
+      if (dt > 0 && !reduced) {
+        c.x += (-c.vx * 0.55 * kidWindBoost + Math.sin(t * c.swayFreq + c.phase) * 0.008) * dt;
         c.y += (c.vy + Math.cos(t * c.swayFreq * 0.75 + c.phase) * 0.006) * dt;
-        c.rot += c.vRot * dt;
-        if (c.x < 0.53 || c.y > 0.92 || c.y < 0.03) {
-          c.x = 0.88 + rand() * 0.11;
-          c.y = 0.10 + rand() * 0.64;
+        c.rot += c.vRot * kidWindBoost * dt;
+        if (c.x > 1.03 || c.y > 0.92 || c.y < 0.03) {
+          c.x = 0.54 + rand() * 0.16;
+          c.y = 0.08 + rand() * 0.62;
         }
       }
       const px = c.x * width;
       const py = c.y * height;
-      const fadeL = Math.min(1, Math.max(0, (c.x - 0.53) / 0.14));
+      const fadeL = Math.min(1, Math.max(0, (c.x - 0.53) / 0.12));
+      const fadeR = Math.min(1, Math.max(0, (1.02 - c.x) / 0.08));
       const fadeB = Math.min(1, Math.max(0, (0.91 - c.y) / 0.14));
-      const a = fadeL * fadeB * faceSafe(px, py) * (isSession ? 0.34 : 0.78);
+      const a = fadeL * fadeR * fadeB * faceSafe(px, py) * (isSession ? 0.44 * fxScale : 0.78);
       if (a <= 0.04) continue;
 
       const flip = Math.cos(t * c.flipFreq + c.phase);
@@ -1681,21 +1787,22 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       ctx.restore();
     }
 
-    // 6. 飘落白鸽羽毛（舒缓钟摆摇曳 + 月光银羽轴）
+    // 6. 飘落白鸽羽毛（舒缓钟摆摇曳 + 随阵风同向轻掠）
     for (const f of kidFeathers) {
-      if (dt > 0) {
-        f.x += (f.vx + Math.sin(t * f.swayFreq + f.phase) * f.swayAmp) * dt;
+      if (dt > 0 && !reduced) {
+        f.x += (-f.vx * 0.95 * kidWindBoost + Math.sin(t * f.swayFreq + f.phase) * f.swayAmp) * dt;
         f.y += f.vy * dt;
-        if (f.y > 0.92 || f.x < 0.54) {
-          f.x = 0.66 + rand() * 0.33;
-          f.y = 0.04 + rand() * 0.24;
+        if (f.y > 0.92 || f.x > 1.03) {
+          f.x = 0.54 + rand() * 0.28;
+          f.y = 0.04 + rand() * 0.26;
         }
       }
       const px = f.x * width;
       const py = f.y * height;
-      const fadeL = Math.min(1, Math.max(0, (f.x - 0.54) / 0.14));
+      const fadeL = Math.min(1, Math.max(0, (f.x - 0.53) / 0.12));
+      const fadeR = Math.min(1, Math.max(0, (1.02 - f.x) / 0.08));
       const fadeB = Math.min(1, Math.max(0, (0.92 - f.y) / 0.15));
-      const a = fadeL * fadeB * faceSafe(px, py) * (isSession ? 0.32 : 0.72);
+      const a = fadeL * fadeR * fadeB * faceSafe(px, py) * (isSession ? 0.42 * fxScale : 0.72);
       if (a <= 0.04) continue;
 
       const rock = Math.sin(t * f.swayFreq + f.phase) * 0.42;
@@ -1762,7 +1869,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     ctx.restore();
   };
 
-  // 灰原哀 · 霁雪初晴：初晴晨曦棱光束 + 栏杆水晶棱镜色散微芒 + 锥形瓶水面清辉 + 六瓣微晶细雪 + 飘落冬花瓣
+  // 灰原哀 · 霁雪初晴：GPU WebGL 三层 Live2D 分离短发 + 白大褂与百褶裙独立开合 + 雪枝瓶花弧摆 + 初晴棱光束 + 水晶棱镜色散 + 六瓣细雪与冬花瓣
   const drawHaibaraLight = (t: number, dt: number) => {
     if (!ctx) return;
     ctx.clearRect(0, 0, width, height);
@@ -1774,7 +1881,30 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     const oy = height - IMG_H * scale;
     const isSession = Boolean(canvas.parentElement?.classList.contains("app-in-session"));
     const isNarrow = width < 1120;
-    const fxScale = isSession ? 0.42 : isNarrow ? 0.60 : 1.0;
+    const reduced = Boolean(reducedMotionQuery?.matches);
+
+    if (!reduced) stepConanWind(t, dt);
+    const glActive = conanGl?.render("haibara-light", width, height, conanWind, conanHaiPhase, reduced) ?? false;
+
+    const [baseOpacity, nextHaiEl] = readBackdropOpacity(haibaraBackdropEl, ".haibara-light-backdrop", isSession ? 0.48 : 0.72);
+    haibaraBackdropEl = nextHaiEl;
+    const fxScale = isSession ? Math.min(0.74, Math.max(0.36, baseOpacity * 1.18)) : isNarrow ? 0.60 : 1.0;
+
+    // 0. 右下款识留白柔雾（WebGL 接管底图时同步保护右下签名清晰度）
+    if (glActive && baseOpacity > 0.02) {
+      ctx.save();
+      ctx.translate(width - 130, height - 42);
+      ctx.scale(1, 168 / 430);
+      const vg = ctx.createRadialGradient(0, 0, 0, 0, 0, 430);
+      vg.addColorStop(0, `rgba(244, 245, 250, ${(0.94 * baseOpacity).toFixed(3)})`);
+      vg.addColorStop(0.48, `rgba(244, 245, 250, ${(0.78 * baseOpacity).toFixed(3)})`);
+      vg.addColorStop(1, "rgba(244, 245, 250, 0)");
+      ctx.fillStyle = vg;
+      ctx.beginPath();
+      ctx.arc(0, 0, 430, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
 
     // 1. 右侧破晓晨曦暖金与冰蓝天光呼吸晕（精准锚定远空日出方向 1265, 315）
     const dawnPulse = 0.88 + 0.12 * Math.sin(t * 0.36);
@@ -1823,7 +1953,8 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
     ctx.restore();
 
     // 2. 精准像素锚定：石栏水晶棱镜(1124, 456) 彩虹微色散 + 锥形瓶水面清辉(1186, 440)
-    if (!isSession) {
+    if (!isSession || baseOpacity >= 0.40) {
+      const pMul = isSession ? 0.62 : isNarrow ? 0.65 : 1;
       const prismX = ox + 1124 * scale;
       const prismY = oy + 456 * scale;
       const pWave = 0.5 + 0.5 * Math.sin(t * 0.68);
@@ -1834,9 +1965,9 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
         prismY - 10 * scale,
       );
       disp.addColorStop(0, "rgba(116, 198, 240, 0)");
-      disp.addColorStop(0.28, `rgba(118, 196, 242, ${(0.24 * (0.65 + 0.35 * pWave)).toFixed(3)})`);
-      disp.addColorStop(0.54, `rgba(166, 138, 224, ${(0.21 * (0.65 + 0.35 * pWave)).toFixed(3)})`);
-      disp.addColorStop(0.78, `rgba(244, 200, 132, ${(0.20 * (0.65 + 0.35 * pWave)).toFixed(3)})`);
+      disp.addColorStop(0.28, `rgba(118, 196, 242, ${(0.24 * (0.65 + 0.35 * pWave) * pMul).toFixed(3)})`);
+      disp.addColorStop(0.54, `rgba(166, 138, 224, ${(0.21 * (0.65 + 0.35 * pWave) * pMul).toFixed(3)})`);
+      disp.addColorStop(0.78, `rgba(244, 200, 132, ${(0.20 * (0.65 + 0.35 * pWave) * pMul).toFixed(3)})`);
       disp.addColorStop(1, "rgba(244, 200, 132, 0)");
       ctx.save();
       ctx.fillStyle = disp;
@@ -1847,7 +1978,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
 
       // 水晶顶角偶发清透菱形星芒
       const starPulse = Math.pow(Math.max(0, Math.sin(t * 0.58 + 0.7)), 10);
-      const starAlpha = 0.24 + 0.72 * starPulse;
+      const starAlpha = (0.24 + 0.72 * starPulse) * pMul;
       drawDiamondGlint(prismX, prismY - 24 * scale, (11 + 16 * starPulse) * scale, starAlpha, "166, 198, 248");
 
       // 锥形瓶水面晨光微闪
@@ -1855,7 +1986,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       const flaskY = oy + 440 * scale;
       const flaskPulse = Math.pow(Math.max(0, Math.sin(t * 0.58 + 3.4)), 12);
       if (flaskPulse > 0.02) {
-        drawDiamondGlint(flaskX, flaskY, (9 + 12 * flaskPulse) * scale, flaskPulse * 0.72, "236, 212, 178");
+        drawDiamondGlint(flaskX, flaskY, (9 + 12 * flaskPulse) * scale, flaskPulse * 0.72 * pMul, "236, 212, 178");
       }
     }
 
@@ -1867,10 +1998,11 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       return Math.min(1, Math.max(0, (d - 0.82) / 0.45));
     };
 
-    // 3. 六瓣微晶细雪（在右侧初晴天光间轻盈慢落）
+    // 3. 六瓣微晶细雪（在右侧初晴天光间随晨风轻盈慢落）
+    const haiWindBoost = 0.62 + conanWind * 1.25;
     for (const fl of haibaraFlakes) {
-      if (dt > 0) {
-        fl.x += (fl.vx + Math.sin(t * fl.swayFreq + fl.phase) * fl.swayAmp) * dt;
+      if (dt > 0 && !reduced) {
+        fl.x += (fl.vx * haiWindBoost + Math.sin(t * fl.swayFreq + fl.phase) * fl.swayAmp) * dt;
         fl.y += fl.vy * dt;
         fl.rot += fl.vRot * dt;
         if (fl.y > 0.92 || fl.x < 0.52) {
@@ -1883,16 +2015,16 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       const fadeL = Math.min(1, Math.max(0, (fl.x - 0.52) / 0.14));
       const fadeB = Math.min(1, Math.max(0, (0.92 - fl.y) / 0.14));
       const shimmer = 0.72 + 0.28 * Math.sin(t * 1.4 + fl.phase);
-      const a = fadeL * fadeB * silSafe(px, py) * shimmer * (isSession ? 0.34 : 0.62);
+      const a = fadeL * fadeB * silSafe(px, py) * shimmer * (isSession ? 0.48 * fxScale : 0.62);
       if (a <= 0.04) continue;
       const rgb = fl.tint === 1 ? "132, 112, 188" : fl.tint === 2 ? "158, 192, 228" : "92, 148, 206";
       drawSnowCrystal(px, py, fl.r, fl.rot, a, rgb);
     }
 
-    // 4. 自右上雪枝随晨风轻落的淡白微紫冬花瓣
+    // 4. 自右上雪枝随晨风轻落的淡白微紫冬花瓣（同风场加速）
     for (const pt of haibaraPetals) {
-      if (dt > 0) {
-        pt.x += (pt.vx + Math.sin(t * pt.swayFreq + pt.phase) * pt.swayAmp) * dt;
+      if (dt > 0 && !reduced) {
+        pt.x += (pt.vx * haiWindBoost + Math.sin(t * pt.swayFreq + pt.phase) * pt.swayAmp) * dt;
         pt.y += pt.vy * dt;
         pt.rot += pt.vRot * dt;
         if (pt.y > 0.88 || pt.x < 0.55) {
@@ -1904,7 +2036,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       const py = pt.y * height;
       const fadeL = Math.min(1, Math.max(0, (pt.x - 0.55) / 0.14));
       const fadeB = Math.min(1, Math.max(0, (0.88 - pt.y) / 0.16));
-      const a = fadeL * fadeB * silSafe(px, py) * (isSession ? 0.34 : 0.68);
+      const a = fadeL * fadeB * silSafe(px, py) * (isSession ? 0.48 * fxScale : 0.68);
       if (a <= 0.04) continue;
       const flip = 0.42 + 0.58 * Math.abs(Math.cos(t * pt.flipFreq + pt.phase));
       ctx.save();
@@ -1939,7 +2071,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       const fadeL = Math.min(1, Math.max(0, (m.x - 0.52) / 0.14));
       const fadeB = Math.min(1, Math.max(0, (0.90 - m.y) / 0.14));
       const pulse = 0.45 + 0.55 * Math.sin(t * m.pulseFreq + m.phase);
-      const a = fadeL * fadeB * silSafe(px, py) * pulse * (isSession ? 0.30 : 0.56);
+      const a = fadeL * fadeB * silSafe(px, py) * pulse * (isSession ? 0.44 * fxScale : 0.56);
       if (a <= 0.04) continue;
       const rgb = m.prism ? "148, 128, 208" : "104, 162, 222";
       const halo = ctx.createRadialGradient(px, py, 0, px, py, m.r * 3.2);
@@ -1962,6 +2094,10 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
 
   const renderFrame = (mode: AmbientBackdropMode, dt: number) => {
     if (!syncSize()) return;
+    // 切离柯南主题时立刻释放 WebGL 画布缓冲，避免任何显存滞留
+    if (mode !== "kid-dark" && mode !== "haibara-light") {
+      conanGl?.release();
+    }
     if (mode === "zhaolie-dark") drawZhaolieDark(simTime, dt);
     else if (mode === "zhaolie-light") drawZhaolieLight(simTime, dt);
     else if (mode === "gujian-light") drawGujianLight(simTime, dt);
@@ -1980,7 +2116,9 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
       releaseCanvas();
       return;
     }
-    if (lastPaintTs === 0 || now - lastPaintTs >= MIN_FRAME_MS) {
+    // 柯南双主题采用硬件 WebGL 渲染，完全解锁原生显示器 VSync（避免 15.9ms < 16ms 偶发跳帧抖动）
+    const frameMinMs = mode === "kid-dark" || mode === "haibara-light" ? 0 : MIN_FRAME_MS;
+    if (lastPaintTs === 0 || now - lastPaintTs >= frameMinMs) {
       const dt = lastPaintTs === 0 ? 0 : Math.min(0.06, Math.max(0.001, (now - lastPaintTs) / 1000));
       lastPaintTs = now;
       simTime += dt;
@@ -2027,6 +2165,7 @@ export function mountZhaolieBackdrop(canvas: HTMLCanvasElement): () => void {
   return () => {
     disposed = true;
     stopLoop();
+    conanGl?.dispose();
     if (resizeTimer !== undefined) window.clearTimeout(resizeTimer);
     mo.disconnect();
     window.removeEventListener("resize", onResize);

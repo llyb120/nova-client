@@ -8,9 +8,10 @@ import { mountZhaolieBackdrop } from "../zhaolieBackdrop";
  */
 export function SkyBackdrop() {
   let canvasEl!: HTMLCanvasElement;
+  let conanGlCanvasEl!: HTMLCanvasElement;
   let zhaolieCanvasEl!: HTMLCanvasElement;
   onSettled(() => {
-    const disposeZhaolie = mountZhaolieBackdrop(zhaolieCanvasEl);
+    const disposeZhaolie = mountZhaolieBackdrop(zhaolieCanvasEl, conanGlCanvasEl);
     let resizeTimer: number | undefined;
     let disposed = false;
     const paint = () => {
@@ -78,6 +79,7 @@ export function SkyBackdrop() {
       <div class="nyanko-dark-backdrop" aria-hidden="true" />
       <div class="kid-dark-backdrop" aria-hidden="true" />
       <div class="haibara-light-backdrop" aria-hidden="true" />
+      <canvas ref={conanGlCanvasEl} class="conan-webgl-canvas" aria-hidden="true" />
       <canvas ref={zhaolieCanvasEl} class="zhaolie-ambient-canvas" aria-hidden="true" />
     </>
   );
