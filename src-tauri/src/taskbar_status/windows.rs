@@ -10,7 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::Interface,
     Win32::{
         Foundation::HWND as UiaHwnd,
         System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
@@ -31,7 +30,9 @@ use windows_sys::{
 };
 
 const CLASS: *const u16 = w!("Nova.TaskbarStatus");
-const MAX_AGE: Duration = Duration::from_millis(1500);
+/// A measured layout is trusted this long; `refresh()` still re-validates the live taskbar rect
+/// every 250ms, so auto-hide, monitor switches and Explorer restarts stay immediate.
+const MAX_AGE: Duration = Duration::from_millis(5000);
 /// Logical width of the icon-only chip: the leading butterfly slot plus a symmetric cap.
 const ICON_ONLY: i32 = 34;
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
@@ -286,6 +287,52 @@ unsafe fn taskbar_rect(hwnd: HWND) -> Option<Rect> {
         .then_some(r)
 }
 
+/// UIA objects kept across polls: creating `CUIAutomation8`, a condition and a cache request every
+/// few hundred ms is the expensive part of measuring the taskbar.
+struct LayoutUia {
+    automation: IUIAutomation2,
+    control_cond: IUIAutomationCondition,
+    cache: IUIAutomationCacheRequest,
+}
+
+impl LayoutUia {
+    unsafe fn create() -> Option<Self> {
+        let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        automation.SetConnectionTimeout(300).ok()?;
+        automation.SetTransactionTimeout(300).ok()?;
+        let control_cond = automation.ControlViewCondition().ok()?;
+        let cache = automation.CreateCacheRequest().ok()?;
+        // Everything `collect` reads is cached up front: one batched cross-process call per node
+        // instead of one round-trip per property.
+        for property in [
+            UIA_ProcessIdPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_IsKeyboardFocusablePropertyId,
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
+        ] {
+            cache.AddProperty(property).ok()?;
+        }
+        Some(Self { automation, control_cond, cache })
+    }
+}
+
+/// Cached UIA objects plus the taskbar PID they were built for (a new Explorer rebuilds them).
+struct LayoutCtx {
+    uia: Option<LayoutUia>,
+    pid: u32,
+}
+
+/// Fast polling until the layout proves stable, then a slow poll: a settled taskbar rarely moves,
+/// and `refresh()` keeps validating the real rect every 250ms regardless.
+fn next_layout_poll_interval(steady_hits: u32) -> Duration {
+    if steady_hits >= 3 { Duration::from_millis(2000) } else { Duration::from_millis(750) }
+}
+
 unsafe fn layout_worker() {
     if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
         eprintln!("[taskbar-status] cannot initialize layout COM apartment");
@@ -293,36 +340,55 @@ unsafe fn layout_worker() {
     }
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // No COM objects, UIA calls or foreign-window messages while holding LAYOUT.
+    let mut ctx = LayoutCtx { uia: None, pid: 0 };
+    let mut steady = 0u32;
+    let mut last: Option<(usize, u32, Rect, Rect)> = None;
     loop {
-        let layout = APP.get().and_then(|app| snapshot(app, None)).and_then(|_| query_layout()).map(Arc::new);
-        *LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = layout;
-        thread::sleep(Duration::from_millis(500));
-        if APP.get().is_none() {
-            break;
+        // Nothing can be shown (no status, or Vega's butterfly owns the strip): keep UIA shut and
+        // drop the cached objects instead of measuring a taskbar nobody can see.
+        if vega_showing() || APP.get().and_then(|app| snapshot(app, None)).is_none() {
+            ctx.uia = None;
+            last = None;
+            steady = 0;
+            // 与原逻辑一致：无状态/蝴蝶接管时不留旧布局。
+            *LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if APP.get().is_none() { break; }
+            thread::sleep(Duration::from_millis(1500));
+            continue;
         }
+        let layout = query_layout(&mut ctx).map(Arc::new);
+        if layout.is_none() { ctx.uia = None; }
+        steady = match (layout.as_deref(), last) {
+            (Some(l), Some((parent, pid, taskbar, slot)))
+                if (l.parent, l.pid) == (parent, pid) && same_rect(&l.taskbar, &taskbar) && same_rect(&l.slot, &slot) => steady.saturating_add(1),
+            _ => 0,
+        };
+        last = layout.as_deref().map(|l| (l.parent, l.pid, l.taskbar, l.slot));
+        *LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = layout;
+        thread::sleep(next_layout_poll_interval(steady));
     }
     CoUninitialize();
 }
 
-unsafe fn query_layout() -> Option<Layout> {
+unsafe fn query_layout(ctx: &mut LayoutCtx) -> Option<Layout> {
     let measured = Instant::now();
     let parent = FindWindowW(w!("Shell_TrayWnd"), null());
     let taskbar = taskbar_rect(parent)?;
     let mut pid = 0;
     GetWindowThreadProcessId(parent, &mut pid);
     if pid == 0 { return None; }
-    let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-    automation.SetConnectionTimeout(300).ok()?;
-    automation.SetTransactionTimeout(300).ok()?;
-    let root = automation.ElementFromHandle(UiaHwnd(parent)).ok()?;
-    let root_rect = root.CurrentBoundingRectangle().ok()?;
+    // A restarted Explorer means new COM objects: never reuse the previous process's cache.
+    if ctx.pid != pid { ctx.uia = None; ctx.pid = pid; }
+    if ctx.uia.is_none() { ctx.uia = Some(LayoutUia::create()?); }
+    let uia = ctx.uia.as_ref()?;
+    let root = uia.automation.ElementFromHandleBuildCache(UiaHwnd(parent), &uia.cache).ok()?;
+    let root_rect = root.CachedBoundingRectangle().ok()?;
     if !same_rect(&taskbar, &Rect { left: root_rect.left, top: root_rect.top, right: root_rect.right, bottom: root_rect.bottom }) {
         return None;
     }
-    let walker = automation.ControlViewWalker().ok()?;
     let mut occupied = Vec::new();
     let mut remaining = 256;
-    collect(&walker, &root, 0, &mut remaining, measured, &mut occupied)?;
+    collect(uia, &root, 0, &mut remaining, measured, &mut occupied)?;
     // An empty/partial accessibility tree is not evidence that the taskbar is empty.
     if occupied.len() < 2 || measured.elapsed() > Duration::from_millis(900) {
         return None;
@@ -339,15 +405,6 @@ unsafe fn query_layout() -> Option<Layout> {
     Some(Layout { parent: parent as usize, pid, taskbar, slot, measured })
 }
 
-/// Preserve S_OK + null (end of traversal) separately from a failed UIA query.
-/// The generated non-optional wrappers turn both into Err, losing this distinction.
-unsafe fn relative(walker: &IUIAutomationTreeWalker, node: &IUIAutomationElement, first: bool) -> Option<Option<IUIAutomationElement>> {
-    let mut raw = null_mut();
-    let call = if first { walker.vtable().GetFirstChildElement } else { walker.vtable().GetNextSiblingElement };
-    call(walker.as_raw(), node.as_raw(), &mut raw).ok().ok()?;
-    Some((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
-}
-
 #[allow(non_upper_case_globals)] // Windows SDK names.
 fn occupies(kind: UIA_CONTROLTYPE_ID, leaf: bool, focusable: bool, actionable: bool) -> bool {
     let container = matches!(kind, UIA_PaneControlTypeId | UIA_GroupControlTypeId | UIA_ToolBarControlTypeId | UIA_ListControlTypeId | UIA_TabControlTypeId | UIA_WindowControlTypeId | UIA_CustomControlTypeId);
@@ -355,32 +412,34 @@ fn occupies(kind: UIA_CONTROLTYPE_ID, leaf: bool, focusable: bool, actionable: b
     leaf || actionable || (!container && (focusable || matches!(kind, UIA_ButtonControlTypeId | UIA_SplitButtonControlTypeId | UIA_ListItemControlTypeId | UIA_MenuItemControlTypeId | UIA_TabItemControlTypeId)))
 }
 
-unsafe fn collect(walker: &IUIAutomationTreeWalker, node: &IUIAutomationElement, depth: usize, remaining: &mut usize, started: Instant, occupied: &mut Vec<Rect>) -> Option<()> {
+unsafe fn collect(uia: &LayoutUia, node: &IUIAutomationElement, depth: usize, remaining: &mut usize, started: Instant, occupied: &mut Vec<Rect>) -> Option<()> {
     // ponytail: trust a complete ControlView tree, at most 12 levels / 256 nodes /
     // 900 ms. Opaque controls reserve their entire rectangle; incomplete queries
     // hide the strip. Upgrade to verified shell adapters/UIA events, never guess gaps.
     if depth > 12 || *remaining == 0 || started.elapsed() > Duration::from_millis(900) { return None; }
     *remaining -= 1;
-    if node.CurrentProcessId().ok()? == std::process::id() as i32 || node.CurrentIsOffscreen().ok()?.as_bool() {
+    // Any cache miss fails closed: a partial property set must never look like blank space.
+    if node.CachedProcessId().ok()? == std::process::id() as i32 || node.CachedIsOffscreen().ok()?.as_bool() {
         return Some(());
     }
-    let mut child = relative(walker, node, true)?;
+    let children = node.FindAllBuildCache(TreeScope_Children, &uia.control_cond, &uia.cache).ok()?;
+    let count = children.Length().ok()?.max(0) as usize;
     if depth != 0 {
-        let r = node.CurrentBoundingRectangle().ok()?;
+        let r = node.CachedBoundingRectangle().ok()?;
         if r.right > r.left && r.bottom > r.top {
-            let kind = node.CurrentControlType().ok()?;
+            let kind = node.CachedControlType().ok()?;
             let mut actionable = false;
             for property in [UIA_IsInvokePatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId] {
-                actionable |= bool::try_from(&node.GetCurrentPropertyValue(property).ok()?).ok()?;
+                actionable |= bool::try_from(&node.GetCachedPropertyValue(property).ok()?).ok()?;
             }
-            if occupies(kind, child.is_none(), node.CurrentIsKeyboardFocusable().ok()?.as_bool(), actionable) {
+            if occupies(kind, count == 0, node.CachedIsKeyboardFocusable().ok()?.as_bool(), actionable) {
                 occupied.push(Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
             }
         }
     }
-    while let Some(element) = child {
-        collect(walker, &element, depth + 1, remaining, started, occupied)?;
-        child = relative(walker, &element, false)?;
+    for i in 0..count {
+        let child = children.GetElement(i as i32).ok()?;
+        collect(uia, &child, depth + 1, remaining, started, occupied)?;
     }
     Some(())
 }
@@ -1034,6 +1093,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_poll_slows_down_only_after_stable_reads() {
+        // Unsettled or unready layouts keep the fast cadence; three identical reads settle it.
+        assert_eq!(next_layout_poll_interval(0), Duration::from_millis(750));
+        assert_eq!(next_layout_poll_interval(2), Duration::from_millis(750));
+        assert_eq!(next_layout_poll_interval(3), Duration::from_millis(2000));
+        assert_eq!(next_layout_poll_interval(50), Duration::from_millis(2000));
+    }
 
     #[test]
     fn long_text_scrolls_after_a_pause_and_wraps() {

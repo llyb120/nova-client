@@ -44,6 +44,10 @@ use xcap::image::RgbaImage;
 const WGC_FRAME_TIMEOUT: Duration = Duration::from_millis(260);
 const POOL_MAX_SESSIONS: usize = 6;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+/// How often the idle worker wakes to reap pooled sessions (only while anything is alive).
+const POOL_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Fully idle worker drops the shared `ID3D11Device` after this long, returning to zero GPU objects.
+const DEVICE_IDLE_TTL: Duration = Duration::from_secs(60);
 
 /// Rich WGC grab outcome carrying zero-copy `Arc<RgbaImage>` and freshness metadata.
 pub(super) struct WgcGrab {
@@ -145,6 +149,40 @@ impl Drop for PooledWindowSession {
 struct WgcPool {
     device: Option<SharedDevice>,
     sessions: HashMap<u32, PooledWindowSession>,
+    /// Last time a capture command touched the worker; drives `DEVICE_IDLE_TTL`.
+    last_activity: Option<Instant>,
+}
+
+/// Pure policy: a pooled session survives only while it is open, recently used and its window
+/// still exists unminimized (a closed/minimized window would only stall frames).
+fn session_kept(closed: bool, idle: Duration, window_alive: bool, window_iconic: bool) -> bool {
+    !closed && idle < POOL_IDLE_TTL && window_alive && !window_iconic
+}
+
+/// Pure policy: the shared D3D11 device is released only when every session is gone and nothing
+/// touched the worker for `DEVICE_IDLE_TTL` (a new device costs ~20ms to recreate).
+fn device_expired(sessions_empty: bool, idle: Option<Duration>) -> bool {
+    sessions_empty && idle.is_some_and(|idle| idle >= DEVICE_IDLE_TTL)
+}
+
+/// Reaps idle/closed/vanished sessions and, once the pool has been empty for a minute, the device.
+unsafe fn sweep_idle_sessions(pool: &mut WgcPool, now: Instant) {
+    pool.sessions.retain(|&h, s| {
+        let sys_h = h as usize as windows_sys::Win32::Foundation::HWND;
+        let closed = s.slot.inner.lock().map(|g| g.closed).unwrap_or(true);
+        session_kept(
+            closed,
+            now.saturating_duration_since(s.last_used),
+            windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(sys_h) != 0,
+            windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(sys_h) != 0,
+        )
+    });
+    if device_expired(
+        pool.sessions.is_empty(),
+        pool.last_activity.map(|t| now.saturating_duration_since(t)),
+    ) {
+        pool.device = None;
+    }
 }
 
 enum WgcCmd {
@@ -190,8 +228,26 @@ fn ensure_wgc_worker() -> Result<mpsc::Sender<WgcCmd>, String> {
             let mut pool = WgcPool {
                 device: None,
                 sessions: HashMap::new(),
+                last_activity: None,
             };
-            for cmd in rx {
+            // Idle windows with live sessions/device wake every `POOL_SWEEP_INTERVAL` to reap;
+            // a fully empty pool blocks in `recv()` with **zero** timer wakeups and 0% CPU.
+            loop {
+                let cmd = if pool.sessions.is_empty() && pool.device.is_none() {
+                    match rx.recv() {
+                        Ok(cmd) => cmd,
+                        Err(_) => break,
+                    }
+                } else {
+                    match rx.recv_timeout(POOL_SWEEP_INTERVAL) {
+                        Ok(cmd) => cmd,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            sweep_idle_sessions(&mut pool, Instant::now());
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                };
                 match cmd {
                     WgcCmd::Capture {
                         hwnd,
@@ -416,14 +472,8 @@ unsafe fn worker_capture(
     cancel: Option<&AtomicBool>,
 ) -> Result<WgcGrab, String> {
     let now = Instant::now();
-    pool_state.sessions.retain(|&h, s| {
-        let sys_h = h as usize as windows_sys::Win32::Foundation::HWND;
-        let closed = s.slot.inner.lock().map(|g| g.closed).unwrap_or(true);
-        !closed
-            && now.saturating_duration_since(s.last_used) < POOL_IDLE_TTL
-            && windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(sys_h) != 0
-            && windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(sys_h) == 0
-    });
+    pool_state.last_activity = Some(now);
+    sweep_idle_sessions(pool_state, now);
 
     if pool_state.device.is_none() {
         pool_state.device = Some(
@@ -756,5 +806,23 @@ mod tests {
         assert_eq!(compute_shadow_crop((-2888, -8, 8, 1712), (-2880, 0, 0, 1704), 2896, 1720), (8, 8, 2880, 1704));
         // Degenerate zero texture
         assert_eq!(compute_shadow_crop((-8, -8, 1928, 1048), (0, 0, 1920, 1040), 0, 0), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn idle_sweep_keeps_warm_sessions_and_releases_the_device_only_when_fully_idle() {
+        // Warm, open, visible window: keep.
+        assert!(session_kept(false, Duration::from_secs(1), true, false));
+        // Idle beyond `POOL_IDLE_TTL` / closed / vanished / minimized: drop.
+        assert!(!session_kept(false, POOL_IDLE_TTL, true, false));
+        assert!(!session_kept(true, Duration::ZERO, true, false));
+        assert!(!session_kept(false, Duration::ZERO, false, false));
+        assert!(!session_kept(false, Duration::ZERO, true, true));
+
+        // The D3D11 device is only released once every session is gone AND the worker sat idle
+        // for `DEVICE_IDLE_TTL`; any session or a recent capture keeps it.
+        assert!(!device_expired(false, Some(DEVICE_IDLE_TTL)));
+        assert!(!device_expired(true, None));
+        assert!(!device_expired(true, Some(DEVICE_IDLE_TTL - Duration::from_millis(1))));
+        assert!(device_expired(true, Some(DEVICE_IDLE_TTL)));
     }
 }

@@ -204,7 +204,7 @@ pub(crate) fn init(app: &AppHandle) {
     let _ = APP.set(app.clone());
     // ponytail: 进程被强杀时品牌指针会留到下次启动/注销；这里无条件恢复用户的指针方案。
     restore_cursor();
-    esc::install();
+    // 低级键鼠钩子不再常驻：只有真正接手桌面（hold）时才挂，收起即卸载。
 }
 
 /// 只看窗口列表/截图不算接手：只给已点亮的光效续期，从不点亮。
@@ -214,11 +214,13 @@ pub(crate) fn touch() {
 }
 
 /// 剑来拿到输入闸门（真正要动鼠标键盘/切窗）时才点亮；整批输入期间都保持，外部调用方也不会中途熄灭。
-/// 显示在后台线程完成，从不阻塞工具。
+/// 显示在后台线程完成，从不阻塞工具。锁序：`STATE` -> `esc::HOOK_LOCK`（钩子回调不取任何锁）。
 pub(crate) fn hold() {
     let mut s = STATE.lock().unwrap();
     s.holds += 1;
     s.generation += 1;
+    // 刚开始接手桌面时按需挂上物理键鼠钩子：Esc 急停与物理输入退让只在接手期间有意义。
+    if APP.get().is_some() { esc::ensure_installed(); }
     if !s.watching { s.watching = true; std::thread::spawn(watch); }
 }
 
@@ -245,6 +247,8 @@ pub(crate) fn recording(on: bool) {
         if RECORDING.load(Ordering::Acquire) != on { return; }
         if !on { hide(&app); }
         else {
+            // 剑来若还挂着物理钩子，立刻卸掉：录制期间不做退让判定，也不必等 watch 自己收起。
+            esc::uninstall();
             brand_cursor(true);
             if !OVERLAY_OFF.load(Ordering::Relaxed) {
                 if let Err(e) = show(&app) { eprintln!("[agent-glow] {e}"); }
@@ -253,8 +257,9 @@ pub(crate) fn recording(on: bool) {
     });
 }
 
-/// 退出时只恢复指针：不等待 UI 线程，窗口随进程销毁。
+/// 退出时只恢复指针并卸钩子：不等待 UI 线程，窗口随进程销毁。
 pub(crate) fn exit() {
+    esc::uninstall();
     if CURSOR.load(Ordering::Acquire) { restore_cursor(); }
 }
 
@@ -279,20 +284,49 @@ fn watch() {
     LIT.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// 低级键鼠钩子：常驻（启动时装好，避免光效刚亮时钩子还没就位、第一次按 Esc 落空），
+/// 低级键鼠钩子：**仅在剑来真正接手桌面期间挂载**（`hold` 时装上、光效收起即卸载），空闲时零钩子开销，
 /// 1) 所有真实物理键鼠输入（过滤 INJECTED/LOWER_IL_INJECTED）立即写 `LAST_PHYSICAL_USER_MS` 供 8ms 优雅退让；
 /// 2) 光效亮着时捕获用户亲手按的 Esc，记下时刻并叫停剑来（不传给前台程序）。
+/// 锁序固定为 `STATE` -> `HOOK_LOCK`；钩子回调绝不取锁（只读写原子量），
+/// 也绝不打印：stderr 管道写满会阻塞全局钩子、卡死全系统输入。
 mod esc {
     use super::{
         is_physical_key_event, is_physical_mouse_event, ESC_AT, HAS_PHYS_POS, LAST_PHYSICAL_USER_MS,
         LAST_PHYS_POS, LIT,
     };
-    use std::sync::atomic::Ordering;
+    use std::{
+        ptr::null_mut,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Mutex,
+        },
+        time::Duration,
+    };
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
+        },
         UI::{Input::KeyboardAndMouse::VK_ESCAPE, WindowsAndMessaging::*},
     };
+
+    struct HookHandle {
+        thread_id: u32,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static HOOK_LOCK: Mutex<Option<HookHandle>> = Mutex::new(None);
+
+    pub(super) fn is_installed() -> bool {
+        HOOK_INSTALLED.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn installed_thread() -> Option<u32> {
+        HOOK_LOCK.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|h| h.thread_id)
+    }
 
     fn pack_pos(x: i32, y: i32) -> u64 {
         ((x as u32 as u64) << 32) | (y as u32 as u64)
@@ -302,20 +336,53 @@ mod esc {
         ((v >> 32) as u32 as i32, (v & 0xFFFF_FFFF) as u32 as i32)
     }
 
-    pub(super) fn install() {
-        let _ = std::thread::Builder::new().name("nova-glow-esc".into()).spawn(|| unsafe {
-            let hmod = GetModuleHandleW(std::ptr::null());
+    /// 幂等：已在运行则立即返回；否则挂上钩子并等钩子线程就位（最多 500ms）。
+    /// shortcut: 就位超时不重试也不保留句柄（钩子线程若迟到安装会留到进程退出），
+    /// 只有桌面会话卡死才会遇到，正常路径 ≤1ms。
+    pub(super) fn ensure_installed() {
+        if HOOK_INSTALLED.load(Ordering::Acquire) { return; }
+        let mut slot = HOOK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_some() { return; }
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, ()>>(1);
+        let Ok(join) = std::thread::Builder::new().name("nova-glow-esc".into()).spawn(move || unsafe {
+            // 提升到 HIGHEST：钩子回调直接参与全系统输入链路，慢一拍用户就能感到卡顿。
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            let mut msg = MSG::default();
+            // 先强制建出本线程消息队列，之后 PostThreadMessageW(WM_QUIT) 绝不会丢失。
+            let _ = PeekMessageW(&mut msg, null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+            let hmod = GetModuleHandleW(null_mut());
             let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), hmod, 0);
             let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), hmod, 0);
             if kb_hook.is_null() && mouse_hook.is_null() {
-                eprintln!("[agent-glow] 无法监听物理键鼠钩子");
+                let _ = ready_tx.send(Err(()));
                 return;
             }
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            let _ = ready_tx.send(Ok(GetCurrentThreadId()));
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
             if !kb_hook.is_null() { UnhookWindowsHookEx(kb_hook); }
             if !mouse_hook.is_null() { UnhookWindowsHookEx(mouse_hook); }
-        });
+        }) else { return };
+        if let Ok(Ok(thread_id)) = ready_rx.recv_timeout(Duration::from_millis(500)) {
+            *slot = Some(HookHandle { thread_id, join: Some(join) });
+            HOOK_INSTALLED.store(true, Ordering::Release);
+        }
+    }
+
+    /// 卸载并等钩子线程真正退出：先放锁再投 WM_QUIT，避免一次卸载拖住后续安装。
+    pub(super) fn uninstall() {
+        if !is_installed() { return; }
+        let handle = {
+            let mut slot = HOOK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            HOOK_INSTALLED.store(false, Ordering::Release);
+            slot.take()
+        };
+        let Some(mut handle) = handle else { return };
+        // 首帧重新挂载后不能拿上一次会话的旧光标位置做位移比较。
+        HAS_PHYS_POS.store(false, Ordering::Release);
+        // 只有确实把 WM_QUIT 投进消息队列才能 join，否则线程不会醒。
+        if unsafe { PostThreadMessageW(handle.thread_id, WM_QUIT, 0, 0) } != 0 {
+            if let Some(join) = handle.join.take() { let _ = join.join(); }
+        }
     }
 
     unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -340,20 +407,19 @@ mod esc {
             if is_physical_key_event(wparam as u32, k.flags) {
                 LAST_PHYSICAL_USER_MS.store(crate::threads::now_ms(), Ordering::Release);
             }
-            if LIT.load(Ordering::Acquire) > 0 {
+            if LIT.load(Ordering::Acquire) > 0 && k.vkCode == VK_ESCAPE as u32 {
                 // 只认物理键盘：没有注入标记（含低完整性注入）、没有附加信息、扫描码就是 Esc 键本身。
                 // 远控/改键软件、输入法等生成的按键往往带其中某项，不当成用户叫停。
                 let physical = k.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) == 0 && k.dwExtraInfo == 0 && k.scanCode == 0x01;
-                if k.vkCode == VK_ESCAPE as u32 && !physical {
-                    eprintln!("[agent-glow] 忽略非物理 Esc：flags={:#x} scan={:#x} extra={:#x}", k.flags, k.scanCode, k.dwExtraInfo);
-                }
-                if k.vkCode == VK_ESCAPE as u32 && physical {
-                    eprintln!("[agent-glow] 用户按 Esc 叫停");
+                if physical {
                     let now = crate::threads::now_ms();
                     // 按住不放的自动重复只算一次。
                     if now - ESC_AT.swap(now, Ordering::AcqRel) > 1000 {
                         if let Some(app) = super::APP.get().cloned() {
-                            std::thread::spawn(move || crate::jianlai::user_escaped(app));
+                            std::thread::spawn(move || {
+                                eprintln!("[agent-glow] 用户按 Esc 叫停");
+                                crate::jianlai::user_escaped(app);
+                            });
                         }
                     }
                     return 1;
@@ -372,7 +438,12 @@ fn watch_lit() {
         saw_running |= running;
         let generation = {
             let mut s = STATE.lock().unwrap();
-            if RECORDING.load(Ordering::Acquire) { s.watching = false; return; }
+            if RECORDING.load(Ordering::Acquire) {
+                s.watching = false;
+                // 剑谱录制中剑来不接手桌面：钩子一并卸掉，录制期间不做任何退让判定。
+                esc::uninstall();
+                return;
+            }
             if !wanted(s.holds, s.last.map_or(Duration::ZERO, |t| t.elapsed()), running, saw_running) {
                 // 持锁收起：新的 hold 只能排在这次隐藏之后再显示。
                 s.watching = false;
@@ -469,6 +540,7 @@ fn window(app: &AppHandle, query: &str) -> Result<WebviewWindow, String> {
 fn hide(app: &AppHandle) {
     restore_cursor();
     clear_bot_control_lease();
+    esc::uninstall();
     // 下次显示一定重新加载页面：同一按钮位置再次开始录制时 query 相同，不重载就不会再播涟漪。
     LOADED.lock().unwrap().clear();
     let Some(window) = app.get_webview_window(LABEL) else { return };
@@ -647,5 +719,24 @@ mod tests {
         assert!(!should_abort_on_mutating_entry(10_000, 8_500, 7_000, 0, lease, win));
         // 5. Physical Esc emergency stop ALWAYS aborts within window!
         assert!(should_abort_on_mutating_entry(10_000, 0, 0, 9_800, lease, win));
+    }
+
+    #[test]
+    fn esc_hook_is_mounted_on_demand_and_unmounts_cleanly() {
+        esc::uninstall();
+        assert!(!esc::is_installed(), "启动不再常驻低级键鼠钩子");
+        esc::ensure_installed();
+        // shortcut: 无桌面会话（纯 CI）装不上全局钩子时只验证不崩，不判失败
+        if !esc::is_installed() { return; }
+        let first = esc::installed_thread();
+        esc::ensure_installed();
+        assert!(first.is_some());
+        assert_eq!(esc::installed_thread(), first, "幂等：只挂一个钩子线程");
+        esc::uninstall();
+        assert!(!esc::is_installed(), "卸载后钩子线程完全退出");
+        esc::ensure_installed();
+        assert!(esc::is_installed(), "卸载后可以再次按需挂载");
+        esc::uninstall();
+        assert!(!esc::is_installed());
     }
 }

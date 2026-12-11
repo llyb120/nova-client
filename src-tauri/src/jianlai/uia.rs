@@ -45,6 +45,9 @@ const DOC_TRAILING_PORTAL_COUNT: usize = 6;
 const FOCUS_DEADLINE: Duration = Duration::from_millis(85);
 const SEMANTIC_DEADLINE: Duration = Duration::from_millis(260);
 const WORKER_READY_TIMEOUT: Duration = Duration::from_millis(300);
+/// An idle `nova-uia` worker retires after this long, releasing its COM apartment and
+/// `FocusChanged` handler until the next query needs it.
+const WORKER_IDLE_TTL: Duration = Duration::from_secs(45);
 const VISIT_LIMIT: usize = 900;
 const FAST_VISIT_LIMIT: usize = 480;
 const FAST_MAX_DEPTH: usize = 9;
@@ -341,6 +344,9 @@ struct WorkerSlot {
     in_flight_done: Option<Arc<AtomicBool>>,
     in_flight_until: Option<Instant>,
     leaked_workers: Option<Arc<AtomicUsize>>,
+    /// Identity of the worker currently owned by `sender`, so a retired worker never clears a
+    /// successor's slot.
+    worker_id: u64,
 }
 
 static WORKER: Mutex<WorkerSlot> = Mutex::new(WorkerSlot {
@@ -348,7 +354,10 @@ static WORKER: Mutex<WorkerSlot> = Mutex::new(WorkerSlot {
     in_flight_done: None,
     in_flight_until: None,
     leaked_workers: None,
+    worker_id: 0,
 });
+
+static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
 fn leaked_counter(slot: &mut WorkerSlot) -> Arc<AtomicUsize> {
     slot.leaked_workers
@@ -384,7 +393,20 @@ struct WorkerHandle {
 
 static WORKER_DETACHED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
-fn spawn_worker(leaked: Arc<AtomicUsize>) -> Result<WorkerHandle, String> {
+/// Spawns a fresh `nova-uia` worker and installs it into `slot`. The bumped id makes any straggler
+/// stand down at its idle timeout instead of clearing the new worker's slot.
+fn restart_worker(slot: &mut WorkerSlot, leaked: &Arc<AtomicUsize>) -> Result<(), String> {
+    // Forget the old worker's flag before spawning: a failed spawn must not leave a stale one.
+    *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::AcqRel);
+    let handle = spawn_worker(worker_id, Arc::clone(leaked))?;
+    slot.worker_id = worker_id;
+    slot.sender = Some(handle.sender);
+    *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle.detached_flag);
+    Ok(())
+}
+
+fn spawn_worker(worker_id: u64, leaked: Arc<AtomicUsize>) -> Result<WorkerHandle, String> {
     let (send, jobs) = mpsc::sync_channel::<Job>(1);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     let detached_flag = Arc::new(AtomicBool::new(false));
@@ -407,7 +429,37 @@ fn spawn_worker(leaked: Arc<AtomicUsize>) -> Result<WorkerHandle, String> {
             match make_tools() {
                 Ok(tools) => {
                     let _ = ready_tx.send(Ok(()));
-                    for job in jobs {
+                    loop {
+                        let job = match jobs.recv_timeout(WORKER_IDLE_TTL) {
+                            Ok(job) => job,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // Idle: release the COM apartment and the FocusChanged handler, but
+                                // only when no job raced in after the receive timed out.
+                                let mut slot = lock_worker();
+                                match jobs.try_recv() {
+                                    Ok(job) => {
+                                        drop(slot);
+                                        job(&tools);
+                                        continue;
+                                    }
+                                    Err(mpsc::TryRecvError::Disconnected) => break,
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                }
+                                if slot.worker_id == worker_id {
+                                    slot.sender = None;
+                                    slot.in_flight_done = None;
+                                    slot.in_flight_until = None;
+                                    *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        None;
+                                }
+                                drop(slot);
+                                // Anything captured before the worker went away is stale now.
+                                FOCUS_EVENT_VERSION.fetch_add(1, Ordering::Release);
+                                invalidate_cache();
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
                         job(&tools);
                     }
                     if let Some(ref handler) = tools.5 {
@@ -468,9 +520,7 @@ fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, Stri
         mark_current_worker_detached(&leaked);
     }
     if slot.sender.is_none() {
-        let handle = spawn_worker(Arc::clone(&leaked))?;
-        *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle.detached_flag);
-        slot.sender = Some(handle.sender);
+        restart_worker(&mut slot, &leaked)?;
     }
     match slot.sender.as_ref().unwrap().try_send(wrapped) {
         Ok(()) => {
@@ -484,10 +534,7 @@ fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, Stri
                 .is_some_and(|deadline| Instant::now() > deadline);
             if expired && leaked.load(Ordering::Acquire) < MAX_LEAKED_WORKERS {
                 mark_current_worker_detached(&leaked);
-                let handle = spawn_worker(Arc::clone(&leaked))?;
-                *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some(handle.detached_flag);
-                slot.sender = Some(handle.sender);
+                restart_worker(&mut slot, &leaked)?;
                 if slot.sender.as_ref().unwrap().try_send(rejected_job).is_ok() {
                     slot.in_flight_done = Some(Arc::clone(&done));
                     slot.in_flight_until = Some(until);
@@ -497,10 +544,7 @@ fn dispatch_worker_job(job: Job, until: Instant) -> Result<Arc<AtomicBool>, Stri
             Err("UIA 查询线程正忙（可能被无响应应用短暂阻塞）".into())
         }
         Err(mpsc::TrySendError::Disconnected(rejected_job)) => {
-            *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            let handle = spawn_worker(Arc::clone(&leaked))?;
-            *WORKER_DETACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle.detached_flag);
-            slot.sender = Some(handle.sender);
+            restart_worker(&mut slot, &leaked)?;
             match slot.sender.as_ref().unwrap().try_send(rejected_job) {
                 Ok(()) => {
                     slot.in_flight_done = Some(Arc::clone(&done));

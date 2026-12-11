@@ -4,7 +4,10 @@
 //! hardware `GetFrameDirtyRects` metadata, single-pass BGRA→RGBA row conversion, and topology-aware invalidation.
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -24,6 +27,9 @@ type RectKey = (i32, i32, u32, u32);
 type DisplaySig = (i32, i32, i32, i32, i32);
 
 const UNSUPPORTED_TTL: Duration = Duration::from_secs(15);
+/// A duplication sat unused this long is released, so DWM pays nothing for idle screens.
+const ACTIVE_IDLE_TTL: Duration = Duration::from_secs(60);
+const REAPER_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Rich DXGI grab outcome carrying both zero-copy frame sharing and hardware change metadata.
 pub(super) struct GrabOutcome {
@@ -42,6 +48,8 @@ struct OutputSession {
     display_sig: DisplaySig,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     last_frame: Option<Arc<RgbaImage>>,
+    /// Last successful grab through this duplication (`ACTIVE_IDLE_TTL` bookkeeping).
+    last_used: Instant,
 }
 
 struct SendSession(OutputSession);
@@ -60,6 +68,84 @@ static POOL: LazyLock<Mutex<HashMap<RectKey, PoolEntry>>> =
 
 fn lock_pool() -> std::sync::MutexGuard<'static, HashMap<RectKey, PoolEntry>> {
     POOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+static REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Pure: an active duplication is spent once it sat unused for `ACTIVE_IDLE_TTL` or the display
+/// topology changed under it.
+fn active_session_expired(idle: Duration, display_unchanged: bool) -> bool {
+    idle >= ACTIVE_IDLE_TTL || !display_unchanged
+}
+
+/// Pure: an entry is spent once its duplication sat unused for `ACTIVE_IDLE_TTL`, the display
+/// topology changed under it, or its negative-cache TTL ran out.
+fn entry_expired(entry: &PoolEntry, now: Instant, current_sig: DisplaySig) -> bool {
+    match entry {
+        PoolEntry::Active(s) => active_session_expired(
+            now.saturating_duration_since(s.0.last_used),
+            s.0.display_sig == current_sig,
+        ),
+        PoolEntry::Unsupported { since, display_sig } => {
+            !unsupported_still_valid(*since, *display_sig, now, current_sig)
+        }
+    }
+}
+
+/// Removes every expired entry and hands the values back, so the caller can drop the COM/D3D11
+/// objects **after** releasing `POOL` (tearing them down under the lock would stall captures).
+fn take_expired_entries(
+    pool: &mut HashMap<RectKey, PoolEntry>,
+    now: Instant,
+    current_sig: DisplaySig,
+) -> Vec<PoolEntry> {
+    let stale: Vec<RectKey> = pool
+        .iter()
+        .filter(|(_, entry)| entry_expired(entry, now, current_sig))
+        .map(|(key, _)| *key)
+        .collect();
+    stale.into_iter().filter_map(|key| pool.remove(&key)).collect()
+}
+
+/// Starts the idle reaper. **Must be called while holding `POOL`**: the reaper only clears the flag
+/// under the same lock, so claiming it here can never race with its retirement and leave live
+/// sessions unreaped. A fully idle app therefore spends no timer wakeups at all.
+fn ensure_reaper_running() {
+    if REAPER_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    // The child sleeps one interval before touching `POOL`, so spawning under the lock is safe.
+    if std::thread::Builder::new()
+        .name("nova-dxgi-reaper".into())
+        .spawn(reap_idle_sessions)
+        .is_err()
+    {
+        REAPER_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+fn reap_idle_sessions() {
+    loop {
+        std::thread::sleep(REAPER_CHECK_INTERVAL);
+        let (expired, empty) = {
+            let mut pool = lock_pool();
+            let expired = take_expired_entries(&mut pool, Instant::now(), current_display_sig());
+            // Retire under the same lock `ensure_reaper_running` claims: an insert from now on
+            // claims the flag again, so nothing is ever left unwatched and no extra sleep is paid.
+            let empty = pool.is_empty();
+            if empty {
+                REAPER_RUNNING.store(false, Ordering::Release);
+            }
+            (expired, empty)
+        };
+        drop(expired);
+        if empty {
+            return;
+        }
+    }
 }
 
 fn current_display_sig() -> DisplaySig {
@@ -212,8 +298,10 @@ pub(super) fn seed_cache(x: i32, y: i32, width: u32, height: u32, image: &Arc<Rg
         return;
     }
     let mut pool = lock_pool();
+    ensure_reaper_running();
     let key = (x, y, width, height);
     if let Some(PoolEntry::Active(entry)) = pool.get_mut(&key) {
+        entry.0.last_used = Instant::now();
         match unsafe { acquire_latest(&mut entry.0, width, height, 0) } {
             Ok(FrameResult::Fresh(_, _)) => return,
             Ok(FrameResult::NoUpdate) => {
@@ -247,6 +335,8 @@ pub(super) fn grab(x: i32, y: i32, width: u32, height: u32) -> Result<Arc<RgbaIm
 
 fn try_grab_inner(key: RectKey, cold_wait_ms: u32) -> windows::core::Result<Option<GrabOutcome>> {
     let mut pool = lock_pool();
+    // Sessions are only ever established from here: make sure the idle reaper watches them.
+    ensure_reaper_running();
     let sig = current_display_sig();
     let now = Instant::now();
     if let Some(entry) = pool.get_mut(&key) {
@@ -263,6 +353,7 @@ fn try_grab_inner(key: RectKey, cold_wait_ms: u32) -> windows::core::Result<Opti
                 } else {
                     match unsafe { acquire_latest(&mut send_session.0, key.2, key.3, 0) } {
                         Ok(FrameResult::Fresh(img, dirty_rects)) => {
+                            send_session.0.last_used = now;
                             return Ok(Some(GrabOutcome {
                                 image: img,
                                 fresh: true,
@@ -270,6 +361,7 @@ fn try_grab_inner(key: RectKey, cold_wait_ms: u32) -> windows::core::Result<Opti
                             }));
                         }
                         Ok(FrameResult::NoUpdate) => {
+                            send_session.0.last_used = now;
                             return Ok(send_session.0.last_frame.clone().map(|image| GrabOutcome {
                                 image,
                                 fresh: false,
@@ -392,6 +484,7 @@ unsafe fn open_session(
                 display_sig,
                 staging: None,
                 last_frame: None,
+                last_used: Instant::now(),
             }));
         }
     }
@@ -515,6 +608,16 @@ mod tests {
         assert!(unsupported_still_valid(t0, sig_a, t0 + Duration::from_secs(5), sig_a));
         assert!(!unsupported_still_valid(t0, sig_a, t0 + UNSUPPORTED_TTL, sig_a));
         assert!(!unsupported_still_valid(t0, sig_a, t0 + Duration::from_secs(1), sig_b));
+    }
+
+    #[test]
+    fn idle_duplication_expires_at_ttl_or_display_change() {
+        assert!(
+            !active_session_expired(ACTIVE_IDLE_TTL - Duration::from_millis(1), true),
+            "just used: keep the warm duplication"
+        );
+        assert!(active_session_expired(ACTIVE_IDLE_TTL, true), "60s untouched: release it");
+        assert!(active_session_expired(Duration::ZERO, false), "topology changed: recreate");
     }
 
     #[test]
