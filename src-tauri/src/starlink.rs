@@ -43,6 +43,13 @@ const CHANNEL_PREFIX: &str = "__CHANNEL__:";
 const SYNTHETIC_CHANNEL_BASE: u32 = 0x8000_0000;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const COMPRESS_MIN_BYTES: usize = 1024;
+const BINARY_ENVELOPE_MAGIC: [u8; 2] = *b"NV";
+const BINARY_ENVELOPE_MAX_HEADER: usize = 64 * 1024;
+const WEB_ASSET_CHUNK_THRESHOLD: usize = 256 * 1024;
+const WEB_ASSET_CHUNK_SIZE: usize = 128 * 1024;
+const CHANNEL_BATCH_WINDOW: Duration = Duration::from_millis(16);
+const CHANNEL_BATCH_MAX_ITEMS: usize = 32;
+const CHANNEL_BATCH_MAX_BYTES: usize = 32 * 1024;
 const ASSET_MAX_BYTES: u64 = 20 * 1024 * 1024;
 /// 跨机传输的单文件上限（base64 后仍要能装进一帧）。
 const LOCAL_FILE_MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -444,18 +451,21 @@ impl StarlinkClient {
         }
     }
 
-    fn handle_frame(&self, app: &AppHandle, frame: Value) {
+    fn handle_frame(&self, app: &AppHandle, frame: Value, binary: Option<Vec<u8>>) {
         match frame.get("op").and_then(Value::as_str).unwrap_or_default() {
             "invoke.res" => {
                 let Some(id) = frame.get("id").and_then(Value::as_u64) else { return };
                 let reply = if frame.get("ok").and_then(Value::as_bool).unwrap_or(false) {
                     match frame.get("kind").and_then(Value::as_str) {
                         Some("raw") => {
-                            let bytes = frame
-                                .get("dataBase64")
-                                .and_then(Value::as_str)
-                                .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
-                                .unwrap_or_default();
+                            let bytes = match binary {
+                                Some(bytes) => bytes,
+                                None => frame
+                                    .get("dataBase64")
+                                    .and_then(Value::as_str)
+                                    .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+                                    .unwrap_or_default(),
+                            };
                             Ok(InvokeResponseBody::Raw(bytes))
                         }
                         _ => Ok(InvokeResponseBody::Json(
@@ -483,11 +493,14 @@ impl StarlinkClient {
                         .and_then(Value::as_str)
                         .unwrap_or("application/octet-stream")
                         .to_string();
-                    match frame
-                        .get("dataBase64")
-                        .and_then(Value::as_str)
-                        .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
-                    {
+                    let bytes = match binary {
+                        Some(bytes) => Some(bytes),
+                        None => frame
+                            .get("dataBase64")
+                            .and_then(Value::as_str)
+                            .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok()),
+                    };
+                    match bytes {
                         Some(bytes) => Ok((mime, bytes)),
                         None => Err("目标机返回的图片数据无效".to_string()),
                     }
@@ -514,17 +527,14 @@ impl StarlinkClient {
                 );
             }
             "channel" => {
-                let _ = app.emit_to(
-                    "main",
-                    EVENT_CHANNEL,
-                    json!({
-                        "chId": frame.get("chId").cloned().unwrap_or(Value::Null),
-                        "index": frame.get("index").cloned().unwrap_or(Value::from(0)),
-                        "kind": frame.get("kind").cloned().unwrap_or(Value::from("json")),
-                        "data": frame.get("data").cloned().unwrap_or(Value::Null),
-                        "dataBase64": frame.get("dataBase64").cloned().unwrap_or(Value::Null),
-                    }),
-                );
+                emit_channel_item(app, &frame);
+            }
+            "channel.batch" => {
+                if let Some(items) = frame.get("items").and_then(Value::as_array) {
+                    for item in items {
+                        emit_channel_item(app, item);
+                    }
+                }
             }
             "error" => {
                 let message = frame
@@ -538,6 +548,20 @@ impl StarlinkClient {
             _ => {}
         }
     }
+}
+
+fn emit_channel_item(app: &AppHandle, item: &Value) {
+    let _ = app.emit_to(
+        "main",
+        EVENT_CHANNEL,
+        json!({
+            "chId": item.get("chId").cloned().unwrap_or(Value::Null),
+            "index": item.get("index").cloned().unwrap_or(Value::from(0)),
+            "kind": item.get("kind").cloned().unwrap_or(Value::from("json")),
+            "data": item.get("data").cloned().unwrap_or(Value::Null),
+            "dataBase64": item.get("dataBase64").cloned().unwrap_or(Value::Null),
+        }),
+    );
 }
 
 async fn client_loop(
@@ -589,7 +613,10 @@ async fn client_session(
         server,
         token,
         "/v2/starlink/client",
-        vec![("X-Relay-Version", app.package_info().version.to_string())],
+        vec![
+            ("X-Relay-Version", app.package_info().version.to_string()),
+            ("X-Starlink-Caps", "bin,batch".to_string()),
+        ],
     )
     .await?;
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -636,8 +663,8 @@ async fn client_socket_loop(
                     Message::Pong(_) => {}
                     Message::Close(_) => return Err("Starlink 连接已关闭".into()),
                     message => {
-                        let frame = decode_ws_msg(message)?;
-                        client.handle_frame(app, frame);
+                        let decoded = decode_ws_envelope(message)?;
+                        client.handle_frame(app, decoded.frame, decoded.binary);
                     }
                 }
             }
@@ -654,8 +681,28 @@ async fn client_socket_loop(
 
 // ---------------------------------------------------------------- B 侧：host
 
+enum HostOutMsg {
+    Json(Value),
+    BinaryEnvelope { header: Value, body: Vec<u8> },
+}
+
+#[derive(Default, Clone, Copy)]
+struct ClientCaps {
+    binary: bool,
+    batch: bool,
+}
+
+#[derive(Default)]
+struct ChannelBatchBuf {
+    items: Vec<Value>,
+    bytes: usize,
+}
+
 struct HostConn {
-    out: mpsc::UnboundedSender<Value>,
+    /// 高优先级通道：控制面、invoke JSON 响应、事件与终端输出，始终优先出队。
+    high_tx: mpsc::UnboundedSender<HostOutMsg>,
+    /// 低优先级通道：大体积静态资源（web.asset 分片、远程图片），避免队头阻塞交互帧。
+    low_tx: mpsc::UnboundedSender<HostOutMsg>,
 }
 
 struct ChannelBinding {
@@ -671,10 +718,13 @@ struct EventSub {
 pub struct StarlinkHost {
     conn: Mutex<Option<HostConn>>,
     notify: tokio::sync::Notify,
+    batch_notify: tokio::sync::Notify,
+    relay_binary: AtomicBool,
     status: Mutex<HostStatus>,
     channels: Mutex<HashMap<u32, ChannelBinding>>,
+    channel_batches: Mutex<HashMap<String, ChannelBatchBuf>>,
     events: Mutex<HashMap<String, EventSub>>,
-    clients: Mutex<HashSet<String>>,
+    clients: Mutex<HashMap<String, ClientCaps>>,
     next_channel: AtomicU32,
 }
 
@@ -683,10 +733,13 @@ impl StarlinkHost {
         Self {
             conn: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
+            batch_notify: tokio::sync::Notify::new(),
+            relay_binary: AtomicBool::new(false),
             status: Mutex::new(HostStatus::default()),
             channels: Mutex::new(HashMap::new()),
+            channel_batches: Mutex::new(HashMap::new()),
             events: Mutex::new(HashMap::new()),
-            clients: Mutex::new(HashSet::new()),
+            clients: Mutex::new(HashMap::new()),
             next_channel: AtomicU32::new(SYNTHETIC_CHANNEL_BASE),
         }
     }
@@ -754,13 +807,83 @@ impl StarlinkHost {
         if let Value::Object(map) = &mut frame {
             map.insert("clientId".into(), Value::String(client_id.to_string()));
         }
-        self.send_raw(frame)
+        self.send_high_msg(HostOutMsg::Json(frame))
     }
 
-    fn send_raw(&self, frame: Value) -> bool {
+    fn send_high_msg(&self, msg: HostOutMsg) -> bool {
         match self.conn.lock().unwrap().as_ref() {
-            Some(conn) => conn.out.send(frame).is_ok(),
+            Some(conn) => conn.high_tx.send(msg).is_ok(),
             None => false,
+        }
+    }
+
+    fn send_low_msg(&self, client_id: Option<&str>, mut msg: HostOutMsg) -> bool {
+        if let Some(client_id) = client_id {
+            match &mut msg {
+                HostOutMsg::Json(Value::Object(map))
+                | HostOutMsg::BinaryEnvelope { header: Value::Object(map), .. } => {
+                    map.insert("clientId".into(), Value::String(client_id.to_string()));
+                }
+                _ => {}
+            }
+        }
+        match self.conn.lock().unwrap().as_ref() {
+            Some(conn) => conn.low_tx.send(msg).is_ok(),
+            None => false,
+        }
+    }
+
+    fn client_caps(&self, client_id: &str) -> ClientCaps {
+        self.clients.lock().unwrap().get(client_id).copied().unwrap_or_default()
+    }
+
+    fn send_binary_to_client(&self, client_id: &str, mut header: Value, body: Vec<u8>, low_priority: bool) -> bool {
+        let use_binary = self.relay_binary.load(Ordering::Relaxed) && self.client_caps(client_id).binary;
+        let msg = if use_binary {
+            if let Value::Object(map) = &mut header {
+                map.insert("clientId".into(), Value::String(client_id.to_string()));
+            }
+            HostOutMsg::BinaryEnvelope { header, body }
+        } else {
+            if let Value::Object(map) = &mut header {
+                map.insert("clientId".into(), Value::String(client_id.to_string()));
+                map.insert(
+                    "dataBase64".into(),
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(body)),
+                );
+            }
+            HostOutMsg::Json(header)
+        };
+        if low_priority {
+            self.send_low_msg(None, msg)
+        } else {
+            self.send_high_msg(msg)
+        }
+    }
+
+    fn flush_client_channel_batch(&self, client_id: &str) {
+        let items = {
+            let mut batches = self.channel_batches.lock().unwrap();
+            batches
+                .remove(client_id)
+                .map(|buf| buf.items)
+                .filter(|items| !items.is_empty())
+        };
+        if let Some(items) = items {
+            let _ = self.send(client_id, json!({ "op": "channel.batch", "items": items }));
+        }
+    }
+
+    fn flush_all_channel_batches(&self) {
+        let drained: Vec<(String, Vec<Value>)> = {
+            let mut batches = self.channel_batches.lock().unwrap();
+            batches
+                .drain()
+                .filter_map(|(client_id, buf)| (!buf.items.is_empty()).then_some((client_id, buf.items)))
+                .collect()
+        };
+        for (client_id, items) in drained {
+            let _ = self.send(&client_id, json!({ "op": "channel.batch", "items": items }));
         }
     }
 
@@ -788,30 +911,50 @@ impl StarlinkHost {
             },
             None => return false,
         };
-        let mut frame = json!({
-            "op": "channel",
+        let mut item = json!({
             "chId": binding.client_cb,
             "index": index,
         });
-        match body {
+        let est_bytes = match body {
             InvokeResponseBody::Json(text) => {
-                frame["kind"] = Value::String("json".into());
-                frame["data"] = serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()));
+                item["kind"] = Value::String("json".into());
+                item["data"] = serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()));
+                text.len() + 32
             }
             InvokeResponseBody::Raw(bytes) => {
-                frame["kind"] = Value::String("raw".into());
-                frame["dataBase64"] =
-                    Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+                item["kind"] = Value::String("raw".into());
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let len = encoded.len() + 32;
+                item["dataBase64"] = Value::String(encoded);
+                len
             }
+        };
+        if self.client_caps(&binding.client_id).batch {
+            let flush_now = {
+                let mut batches = self.channel_batches.lock().unwrap();
+                let entry = batches.entry(binding.client_id.clone()).or_default();
+                entry.items.push(item);
+                entry.bytes += est_bytes;
+                entry.items.len() >= CHANNEL_BATCH_MAX_ITEMS || entry.bytes >= CHANNEL_BATCH_MAX_BYTES
+            };
+            if flush_now {
+                self.flush_client_channel_batch(&binding.client_id);
+            } else {
+                self.batch_notify.notify_one();
+            }
+            return true;
         }
-        let _ = self.send(&binding.client_id, frame);
+        if let Value::Object(map) = &mut item {
+            map.insert("op".into(), Value::String("channel".into()));
+        }
+        let _ = self.send(&binding.client_id, item);
         true
     }
 
-    fn add_client(&self, app: &AppHandle, client_id: &str) {
+    fn add_client(&self, app: &AppHandle, client_id: &str, caps: ClientCaps) {
         let count = {
             let mut clients = self.clients.lock().unwrap();
-            clients.insert(client_id.to_string());
+            clients.insert(client_id.to_string(), caps);
             clients.len()
         };
         {
@@ -827,6 +970,7 @@ impl StarlinkHost {
             clients.remove(client_id);
             clients.len()
         };
+        self.channel_batches.lock().unwrap().remove(client_id);
         self.channels.lock().unwrap().retain(|_, binding| binding.client_id != client_id);
         let stale: Vec<String> = {
             let mut events = self.events.lock().unwrap();
@@ -928,12 +1072,16 @@ impl StarlinkHost {
             ],
         )
         .await?;
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-        *self.conn.lock().unwrap() = Some(HostConn { out: out_tx });
-        let result = self.socket_loop(app, socket, &mut out_rx).await;
+        let (high_tx, mut high_rx) = mpsc::unbounded_channel::<HostOutMsg>();
+        let (low_tx, mut low_rx) = mpsc::unbounded_channel::<HostOutMsg>();
+        self.relay_binary.store(false, Ordering::Relaxed);
+        *self.conn.lock().unwrap() = Some(HostConn { high_tx, low_tx });
+        let result = self.socket_loop(app, socket, &mut high_rx, &mut low_rx).await;
         *self.conn.lock().unwrap() = None;
+        self.relay_binary.store(false, Ordering::Relaxed);
         self.clients.lock().unwrap().clear();
         self.channels.lock().unwrap().clear();
+        self.channel_batches.lock().unwrap().clear();
         let stale: Vec<EventSub> = self.events.lock().unwrap().drain().map(|(_, sub)| sub).collect();
         for sub in stale {
             if sub.event_id != 0 {
@@ -948,11 +1096,16 @@ impl StarlinkHost {
         self: &Arc<Self>,
         app: &AppHandle,
         socket: WsSocket,
-        out_rx: &mut mpsc::UnboundedReceiver<Value>,
+        high_rx: &mut mpsc::UnboundedReceiver<HostOutMsg>,
+        low_rx: &mut mpsc::UnboundedReceiver<HostOutMsg>,
     ) -> Result<(), String> {
         let (mut sink, mut stream) = socket.split();
+        let mut batch_armed = false;
+        let batch_timer = tokio::time::sleep(CHANNEL_BATCH_WINDOW);
+        tokio::pin!(batch_timer);
         loop {
             tokio::select! {
+                biased;
                 // 开关/token/地址变更时立刻打断：无论握手是否完成都要能立刻断开。
                 _ = self.notify.notified() => return Ok(()),
                 message = stream.next() => {
@@ -962,15 +1115,20 @@ impl StarlinkHost {
                         Message::Pong(_) => {}
                         Message::Close(_) => return Err("Starlink 连接已关闭".into()),
                         message => {
-                            let frame = decode_ws_msg(message)?;
+                            let decoded = decode_ws_envelope(message)?;
+                            let frame = decoded.frame;
+                            let binary = decoded.binary;
                             match frame.get("op").and_then(Value::as_str).unwrap_or_default() {
                                 "host.ready" => {
                                     let name = frame.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                                    let bin_ok = frame.get("binaryEnvelope").and_then(Value::as_bool).unwrap_or(false);
+                                    self.relay_binary.store(bin_ok, Ordering::Relaxed);
                                     self.set_connected(app, true, &name);
                                 }
                                 "client.open" => {
                                     if let Some(client_id) = frame.get("clientId").and_then(Value::as_str) {
-                                        self.add_client(app, client_id);
+                                        let caps = parse_client_caps(frame.get("caps"));
+                                        self.add_client(app, client_id, caps);
                                     }
                                 }
                                 "client.close" => {
@@ -983,8 +1141,14 @@ impl StarlinkHost {
                                     let app = app.clone();
                                     tauri::async_runtime::spawn(async move {
                                         let client_id = frame.get("clientId").and_then(Value::as_str).unwrap_or_default().to_string();
-                                        let response = dispatch_invoke(host.clone(), app, &client_id, &frame).await;
-                                        let _ = host.send(&client_id, response);
+                                        match dispatch_invoke(host.clone(), app, &client_id, &frame, binary).await {
+                                            InvokeReply::Json(response) => {
+                                                let _ = host.send(&client_id, response);
+                                            }
+                                            InvokeReply::RawBinary { header, bytes } => {
+                                                let _ = host.send_binary_to_client(&client_id, header, bytes, false);
+                                            }
+                                        }
                                     });
                                 }
                                 "subscribe" => {
@@ -1017,20 +1181,16 @@ impl StarlinkHost {
                                     let id = frame.get("id").cloned().unwrap_or(Value::Null);
                                     let path = frame.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
                                     tauri::async_runtime::spawn(async move {
-                                        let response = read_asset(&path).await;
-                                        let mut reply = json!({"op": "asset.res", "id": id});
-                                        match response {
+                                        match read_asset(&path).await {
                                             Ok((mime, bytes)) => {
-                                                reply["ok"] = Value::Bool(true);
-                                                reply["mime"] = Value::String(mime);
-                                                reply["dataBase64"] = Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+                                                let header = json!({"op": "asset.res", "id": id, "ok": true, "mime": mime});
+                                                let _ = host.send_binary_to_client(&client_id, header, bytes, true);
                                             }
                                             Err(error) => {
-                                                reply["ok"] = Value::Bool(false);
-                                                reply["error"] = Value::String(error);
+                                                let reply = json!({"op": "asset.res", "id": id, "ok": false, "error": error});
+                                                let _ = host.send_low_msg(Some(&client_id), HostOutMsg::Json(reply));
                                             }
                                         }
-                                        let _ = host.send(&client_id, reply);
                                     });
                                 }
                                 "web.asset" => {
@@ -1045,28 +1205,35 @@ impl StarlinkHost {
                                     let id = frame.get("id").cloned().unwrap_or(Value::Null);
                                     let path = frame.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
                                     tauri::async_runtime::spawn(async move {
-                                        let mut reply = json!({"op": "web.asset.res", "id": id});
+                                        let use_binary = host.relay_binary.load(Ordering::Relaxed);
+                                        let version = app.package_info().version.to_string();
                                         match read_web_asset(&app, &path).await {
+                                            Ok(asset) if use_binary => {
+                                                send_web_asset_binary(&host, client_id.as_deref(), id, &version, asset);
+                                            }
                                             Ok(asset) => {
-                                                reply["ok"] = Value::Bool(true);
-                                                reply["path"] = Value::String(asset.path);
-                                                reply["mime"] = Value::String(asset.mime);
-                                                reply["immutable"] = Value::Bool(asset.immutable);
-                                                reply["version"] = Value::String(app.package_info().version.to_string());
-                                                reply["dataBase64"] = Value::String(
-                                                    base64::engine::general_purpose::STANDARD.encode(asset.bytes),
-                                                );
+                                                let reply = json!({
+                                                    "op": "web.asset.res",
+                                                    "id": id,
+                                                    "ok": true,
+                                                    "path": asset.path,
+                                                    "mime": asset.mime,
+                                                    "immutable": asset.immutable,
+                                                    "version": version,
+                                                    "dataBase64": base64::engine::general_purpose::STANDARD.encode(asset.bytes),
+                                                });
+                                                let _ = host.send_low_msg(client_id.as_deref(), HostOutMsg::Json(reply));
                                             }
                                             Err((status, error)) => {
-                                                reply["ok"] = Value::Bool(false);
-                                                reply["status"] = Value::Number(status.into());
-                                                reply["error"] = Value::String(error);
+                                                let reply = json!({
+                                                    "op": "web.asset.res",
+                                                    "id": id,
+                                                    "ok": false,
+                                                    "status": status,
+                                                    "error": error,
+                                                });
+                                                let _ = host.send_low_msg(client_id.as_deref(), HostOutMsg::Json(reply));
                                             }
-                                        }
-                                        if let Some(client_id) = client_id {
-                                            let _ = host.send(&client_id, reply);
-                                        } else {
-                                            let _ = host.send_raw(reply);
                                         }
                                     });
                                 }
@@ -1075,8 +1242,25 @@ impl StarlinkHost {
                         }
                     }
                 }
-                Some(frame) = out_rx.recv() => {
-                    let message = encode_ws_msg(&frame)?;
+                // 高优先级队列：交互帧、事件与微批终端帧始终优先于大静态资源出队。
+                Some(msg) = high_rx.recv() => {
+                    let message = encode_out_msg(&msg)?;
+                    timeout(WRITE_TIMEOUT, sink.send(message))
+                        .await
+                        .map_err(|_| "Starlink 发送超时".to_string())?
+                        .map_err(|error| format!("Starlink 发送失败：{error}"))?;
+                }
+                _ = &mut batch_timer, if batch_armed => {
+                    batch_armed = false;
+                    self.flush_all_channel_batches();
+                }
+                _ = self.batch_notify.notified(), if !batch_armed => {
+                    batch_timer.as_mut().reset(tokio::time::Instant::now() + CHANNEL_BATCH_WINDOW);
+                    batch_armed = true;
+                }
+                // 低优先级队列：静态资源分片与图片，让位于所有交互帧。
+                Some(msg) = low_rx.recv() => {
+                    let message = encode_out_msg(&msg)?;
                     timeout(WRITE_TIMEOUT, sink.send(message))
                         .await
                         .map_err(|_| "Starlink 发送超时".to_string())?
@@ -1087,11 +1271,125 @@ impl StarlinkHost {
     }
 }
 
+fn parse_client_caps(value: Option<&Value>) -> ClientCaps {
+    let mut caps = ClientCaps::default();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return caps;
+    };
+    for item in items {
+        match item.as_str().unwrap_or_default() {
+            "bin" => caps.binary = true,
+            "batch" => caps.batch = true,
+            _ => {}
+        }
+    }
+    caps
+}
+
+fn is_compressible_web_mime(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    base.starts_with("text/")
+        || matches!(
+            base.as_str(),
+            "application/javascript"
+                | "application/json"
+                | "application/manifest+json"
+                | "image/svg+xml"
+                | "application/wasm"
+        )
+}
+
+fn maybe_gzip_asset(mime: &str, raw: Vec<u8>) -> (Vec<u8>, &'static str) {
+    if raw.len() < COMPRESS_MIN_BYTES || !is_compressible_web_mime(mime) {
+        return (raw, "");
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    if encoder.write_all(&raw).is_ok() {
+        if let Ok(compressed) = encoder.finish() {
+            if compressed.len() < raw.len() {
+                return (compressed, "gzip");
+            }
+        }
+    }
+    (raw, "")
+}
+
+/// 零 Base64 二进制直通发送前端资源：可压缩类型在桌面端一次性 gzip；超 256 KiB 按 128 KiB 分片低优发送。
+fn send_web_asset_binary(
+    host: &StarlinkHost,
+    client_id: Option<&str>,
+    id: Value,
+    version: &str,
+    asset: WebAssetPayload,
+) {
+    let (payload, encoding) = maybe_gzip_asset(&asset.mime, asset.bytes);
+    if payload.len() <= WEB_ASSET_CHUNK_THRESHOLD {
+        let header = json!({
+            "op": "web.asset.res",
+            "id": id,
+            "ok": true,
+            "path": asset.path,
+            "mime": asset.mime,
+            "immutable": asset.immutable,
+            "version": version,
+            "encoding": encoding,
+        });
+        let _ = host.send_low_msg(client_id, HostOutMsg::BinaryEnvelope { header, body: payload });
+        return;
+    }
+
+    let chunks: Vec<&[u8]> = payload.chunks(WEB_ASSET_CHUNK_SIZE).collect();
+    let total = chunks.len();
+    for (seq, slice) in chunks.into_iter().enumerate() {
+        let is_final = seq + 1 == total;
+        let header = if seq == 0 {
+            json!({
+                "op": "web.asset.chunk",
+                "id": id,
+                "seq": seq,
+                "total": total,
+                "final": is_final,
+                "path": asset.path,
+                "mime": asset.mime,
+                "immutable": asset.immutable,
+                "version": version,
+                "encoding": encoding,
+            })
+        } else {
+            json!({
+                "op": "web.asset.chunk",
+                "id": id,
+                "seq": seq,
+                "total": total,
+                "final": is_final,
+            })
+        };
+        let _ = host.send_low_msg(
+            client_id,
+            HostOutMsg::BinaryEnvelope {
+                header,
+                body: slice.to_vec(),
+            },
+        );
+    }
+}
+
+enum InvokeReply {
+    Json(Value),
+    RawBinary { header: Value, bytes: Vec<u8> },
+}
+
 /// 在目标机上执行一条远端 invoke：换成合成 channel id 后交给本机命令表。
-async fn dispatch_invoke(host: Arc<StarlinkHost>, app: AppHandle, client_id: &str, frame: &Value) -> Value {
+async fn dispatch_invoke(
+    host: Arc<StarlinkHost>,
+    app: AppHandle,
+    client_id: &str,
+    frame: &Value,
+    binary: Option<Vec<u8>>,
+) -> InvokeReply {
     let id = frame.get("id").cloned().unwrap_or(Value::Null);
     let cmd = frame.get("cmd").and_then(Value::as_str).unwrap_or_default().to_string();
-    let fail = |error: Value| json!({"op": "invoke.res", "id": id, "ok": false, "error": error});
+    let fail = |error: Value| InvokeReply::Json(json!({"op": "invoke.res", "id": id, "ok": false, "error": error}));
     let fail_text = |error: String| fail(Value::String(error));
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
@@ -1099,16 +1397,19 @@ async fn dispatch_invoke(host: Arc<StarlinkHost>, app: AppHandle, client_id: &st
     let Some(webview) = app.get_webview("main") else {
         return fail_text("目标机主窗口未就绪".into());
     };
-    let body = match frame.get("rawBodyBase64").and_then(Value::as_str) {
-        Some(encoded) => match base64::engine::general_purpose::STANDARD.decode(encoded) {
-            Ok(bytes) => InvokeBody::Raw(bytes),
-            Err(error) => return fail_text(format!("原始请求体解码失败：{error}")),
+    let body = match binary {
+        Some(bytes) => InvokeBody::Raw(bytes),
+        None => match frame.get("rawBodyBase64").and_then(Value::as_str) {
+            Some(encoded) => match base64::engine::general_purpose::STANDARD.decode(encoded) {
+                Ok(bytes) => InvokeBody::Raw(bytes),
+                Err(error) => return fail_text(format!("原始请求体解码失败：{error}")),
+            },
+            None => {
+                let mut payload = frame.get("payload").cloned().unwrap_or(Value::Null);
+                rewrite_channels(&host, client_id, &mut payload);
+                InvokeBody::Json(payload)
+            }
         },
-        None => {
-            let mut payload = frame.get("payload").cloned().unwrap_or(Value::Null);
-            rewrite_channels(&host, client_id, &mut payload);
-            InvokeBody::Json(payload)
-        }
     };
     let mut headers = HeaderMap::new();
     if let Some(map) = frame.get("headers").and_then(Value::as_object) {
@@ -1146,15 +1447,12 @@ async fn dispatch_invoke(host: Arc<StarlinkHost>, app: AppHandle, client_id: &st
     });
     match rx.await {
         Ok(InvokeResponse::Ok(InvokeResponseBody::Json(text))) => {
-            json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": text})
+            InvokeReply::Json(json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": text}))
         }
-        Ok(InvokeResponse::Ok(InvokeResponseBody::Raw(bytes))) => json!({
-            "op": "invoke.res",
-            "id": id,
-            "ok": true,
-            "kind": "raw",
-            "dataBase64": base64::engine::general_purpose::STANDARD.encode(bytes),
-        }),
+        Ok(InvokeResponse::Ok(InvokeResponseBody::Raw(bytes))) => InvokeReply::RawBinary {
+            header: json!({"op": "invoke.res", "id": id, "ok": true, "kind": "raw"}),
+            bytes,
+        },
         Ok(InvokeResponse::Err(error)) => fail(error.0),
         Err(_) => fail_text("目标机未返回结果".into()),
     }
@@ -1310,6 +1608,60 @@ fn map_handshake_error(error: String) -> String {
         };
     }
     format!("连接 Starlink 失败：{error}")
+}
+
+fn encode_out_msg(msg: &HostOutMsg) -> Result<Message, String> {
+    match msg {
+        HostOutMsg::Json(value) => encode_ws_msg(value),
+        HostOutMsg::BinaryEnvelope { header, body } => encode_binary_envelope(header, body),
+    }
+}
+
+/// NV 二进制直通封包：`[2B "NV"][4B headerLen BE][UTF-8 JSON header][原始/预压缩二进制体]`。
+fn encode_binary_envelope(header: &Value, body: &[u8]) -> Result<Message, String> {
+    let header_bytes = serde_json::to_vec(header).map_err(|error| error.to_string())?;
+    if header_bytes.is_empty() || header_bytes.len() > BINARY_ENVELOPE_MAX_HEADER {
+        return Err("Starlink 二进制帧头超限".into());
+    }
+    let total = 6 + header_bytes.len() + body.len();
+    if total > MAX_FRAME_BYTES {
+        return Err("Starlink 二进制帧超过 32 MiB".into());
+    }
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(&BINARY_ENVELOPE_MAGIC);
+    buf.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&header_bytes);
+    buf.extend_from_slice(body);
+    Ok(Message::Binary(buf.into()))
+}
+
+struct DecodedWsFrame {
+    frame: Value,
+    binary: Option<Vec<u8>>,
+}
+
+fn decode_ws_envelope(message: Message) -> Result<DecodedWsFrame, String> {
+    if let Message::Binary(bytes) = &message {
+        if bytes.len() >= 6 && bytes[0..2] == BINARY_ENVELOPE_MAGIC {
+            if bytes.len() > MAX_FRAME_BYTES {
+                return Err("Starlink 二进制帧超过 32 MiB".into());
+            }
+            let header_len = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+            if header_len == 0 || header_len > BINARY_ENVELOPE_MAX_HEADER || 6 + header_len > bytes.len() {
+                return Err("Starlink 二进制帧头无效".into());
+            }
+            let frame = serde_json::from_slice::<Value>(&bytes[6..6 + header_len])
+                .map_err(|error| format!("Starlink 二进制帧头解析失败：{error}"))?;
+            return Ok(DecodedWsFrame {
+                frame,
+                binary: Some(bytes[6 + header_len..].to_vec()),
+            });
+        }
+    }
+    Ok(DecodedWsFrame {
+        frame: decode_ws_msg(message)?,
+        binary: None,
+    })
 }
 
 fn encode_ws_msg(value: &Value) -> Result<Message, String> {
@@ -1924,5 +2276,104 @@ mod tests {
         assert_eq!(web_asset_mime("assets/logo.svg", ""), "image/svg+xml");
         assert_eq!(web_asset_mime("assets/font.woff2", ""), "font/woff2");
         assert_eq!(web_asset_mime("assets/custom.bin", "application/custom"), "application/custom");
+    }
+
+    #[test]
+    fn binary_envelope_round_trips_without_base64() {
+        let header = json!({"op": "asset.res", "id": 7, "ok": true, "mime": "image/png"});
+        let body = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let msg = encode_binary_envelope(&header, &body).unwrap();
+        let Message::Binary(raw) = &msg else { panic!("必须是二进制帧") };
+        assert_eq!(&raw[0..2], b"NV");
+        let decoded = decode_ws_envelope(msg).unwrap();
+        assert_eq!(decoded.frame, header);
+        assert_eq!(decoded.binary.unwrap(), body);
+    }
+
+    #[test]
+    fn maybe_gzip_asset_compresses_text_and_skips_binary_formats() {
+        let js = "export const hello = 'world';\n".repeat(200).into_bytes();
+        let (gz, enc) = maybe_gzip_asset("text/javascript; charset=utf-8", js.clone());
+        assert_eq!(enc, "gzip");
+        assert!(gz.len() < js.len() / 2);
+
+        let png = vec![0x89; 4096];
+        let (out, enc) = maybe_gzip_asset("image/png", png.clone());
+        assert_eq!(enc, "");
+        assert_eq!(out, png);
+    }
+
+    #[test]
+    fn large_web_asset_splits_into_128kb_chunks_on_low_priority_lane() {
+        let host = StarlinkHost::new();
+        let (high_tx, mut high_rx) = mpsc::unbounded_channel();
+        let (low_tx, mut low_rx) = mpsc::unbounded_channel();
+        *host.conn.lock().unwrap() = Some(HostConn { high_tx, low_tx });
+
+        // 300 KiB 不可压缩二进制，超过 256 KiB 阈值应按 128 KiB 切成 3 片进入 low_rx。
+        let payload = vec![0xAB; 300 * 1024];
+        send_web_asset_binary(
+            &host,
+            None,
+            json!("wa-9"),
+            "0.1.900",
+            WebAssetPayload {
+                path: "assets/big.bin".into(),
+                mime: "application/octet-stream".into(),
+                immutable: true,
+                bytes: payload.clone(),
+            },
+        );
+        assert!(high_rx.try_recv().is_err(), "静态资源不应占用高优先级通道");
+        let mut reassembled = Vec::new();
+        let mut count = 0usize;
+        while let Ok(HostOutMsg::BinaryEnvelope { header, body }) = low_rx.try_recv() {
+            assert_eq!(header["op"], "web.asset.chunk");
+            assert_eq!(header["seq"], count);
+            if count == 0 {
+                assert_eq!(header["mime"], "application/octet-stream");
+            }
+            reassembled.extend_from_slice(&body);
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        assert_eq!(reassembled, payload);
+    }
+
+    #[test]
+    fn channel_batching_coalesces_for_capable_clients_and_stays_legacy_otherwise() {
+        let host = StarlinkHost::new();
+        let (high_tx, mut high_rx) = mpsc::unbounded_channel();
+        let (low_tx, _low_rx) = mpsc::unbounded_channel();
+        *host.conn.lock().unwrap() = Some(HostConn { high_tx, low_tx });
+
+        host.clients.lock().unwrap().insert(
+            "c-batch".into(),
+            ClientCaps {
+                binary: true,
+                batch: true,
+            },
+        );
+        host.clients.lock().unwrap().insert("c-old".into(), ClientCaps::default());
+
+        let ch_batch = host.register_channel("c-batch", 10);
+        let ch_old = host.register_channel("c-old", 20);
+
+        // 旧客户端立即逐帧发送 op="channel"。
+        assert!(host.intercept_channel(CallbackFn(ch_old), 0, &InvokeResponseBody::Json("\"hi\"".into())));
+        let HostOutMsg::Json(old_frame) = high_rx.try_recv().unwrap() else { panic!("expected json") };
+        assert_eq!(old_frame["op"], "channel");
+        assert_eq!(old_frame["chId"], 20);
+
+        // 新客户端先进入微批缓存，flush 时合并成一条 op="channel.batch"。
+        assert!(host.intercept_channel(CallbackFn(ch_batch), 0, &InvokeResponseBody::Json("\"a\"".into())));
+        assert!(host.intercept_channel(CallbackFn(ch_batch), 1, &InvokeResponseBody::Json("\"b\"".into())));
+        assert!(high_rx.try_recv().is_err());
+        host.flush_all_channel_batches();
+        let HostOutMsg::Json(batch_frame) = high_rx.try_recv().unwrap() else { panic!("expected json") };
+        assert_eq!(batch_frame["op"], "channel.batch");
+        assert_eq!(batch_frame["items"].as_array().unwrap().len(), 2);
+        assert_eq!(batch_frame["items"][0]["index"], 0);
+        assert_eq!(batch_frame["items"][1]["index"], 1);
     }
 }

@@ -48,9 +48,15 @@ Nova 客户端已内置完整移动端响应式界面（`<= 768px` 自动启用�
 - 其余顶层静态文件（`manifest.webmanifest`、`app-icon.png`、`starlink-sw.js`）设置 `Cache-Control: no-cache`。
 - **缓存键**：`${hostVersion}:${path}`（`hostVersion` 来自桌面端连 `/v2/starlink/host` 时携带的 `X-Relay-Version` 请求头）；建议做单飞（singleflight）去重与 LRU 内存上限（如 64 MiB）。
 
-### 2. Host WS 新增 `web.asset` / `web.asset.res` 帧
+### 2. Host WS 新增 `web.asset` 与 NV 二进制直通 / 分片协议
 
-复用桌面端已连上的 `/v2/starlink/host` WebSocket（同现有 gzip/文本帧封装，>=1024 B 自动 gzip 二进制）：
+复用桌面端已连上的 `/v2/starlink/host` WebSocket。中转站在 `host.ready` 中声明 `"binaryEnvelope": true` 后，桌面端自动启用 **NV 二进制直通封包**（零 Base64、可压缩文本在桌面端一次性 gzip、超 256 KiB 按 128 KiB 分片低优发送），否则自动回退传统 JSON+Base64：
+
+**NV 二进制封包格式：**
+
+```text
+[2B 魔数 "NV" (0x4E 0x56)][4B headerLen (uint32 BE)][UTF-8 JSON header][原始/预压缩二进制体]
+```
 
 **中转站 → 桌面端 Host（请求）：**
 
@@ -62,34 +68,22 @@ Nova 客户端已内置完整移动端响应式界面（`<= 768px` 自动启用�
 }
 ```
 
-> `clientId` 可省略（中转站直问 Host）；若传入非空 `clientId`，Host 也会原样回带。
+**桌面端 Host → 中转站（单帧 NV 二进制响应，<= 256 KiB）：**
 
-**桌面端 Host → 中转站（成功响应）：**
+- Header：`{"op":"web.asset.res","id":"wa-1","ok":true,"path":"assets/App-xxxx.js","mime":"text/javascript; charset=utf-8","immutable":true,"version":"0.1.807","encoding":"gzip"}`
+- Body：直接为预压缩 gzip 字节（不可压缩的 `.png`/`.woff2` 为 `encoding:""` 原始字节）。中转站直接原样存 LRU 缓存并在 HTTP 响应中透传 `Content-Encoding: gzip`（零解压、零重压）。
 
-```json
-{
-  "op": "web.asset.res",
-  "id": "wa-1",
-  "ok": true,
-  "path": "assets/App-xxxx.js",
-  "mime": "text/javascript; charset=utf-8",
-  "immutable": true,
-  "version": "0.1.807",
-  "dataBase64": "..."
-}
-```
+**桌面端 Host → 中转站（大文件分片 NV 二进制响应，> 256 KiB 按 128 KiB 切分）：**
 
-**桌面端 Host → 中转站（失败响应）：**
+- 首片 Header：`{"op":"web.asset.chunk","id":"wa-1","seq":0,"total":3,"final":false,"path":"...","mime":"...","immutable":true,"version":"...","encoding":"gzip"}`
+- 后续片 Header：`{"op":"web.asset.chunk","id":"wa-1","seq":1,"total":3,"final":false}`，末片 `"final":true`；低优通道发送，允许交互帧随时插队。
 
-```json
-{
-  "op": "web.asset.res",
-  "id": "wa-1",
-  "ok": false,
-  "status": 404,
-  "error": "前端资源不存在：assets/missing.js"
-}
-```
+**高阶性能优化（均已在 `nova-server` 与 `nova-client` 内置）：**
+
+- **冷启动子资源预热**：`nova-server` 首次 MISS 拿到 `index.html` 时解析 `./assets/*` 引用并后台并发预拉至 LRU；
+- **强 ETag + 304 & 磁盘持久化缓存**：静态资源返回 `ETag` 支持 `304 Not Modified`，`nova-server` 可通过 `-starlink-cache-dir`（默认 `starlink-cache`，自动保留最新 2 个版本）实现重启免重拉；
+- **Service Worker 静态资源缓存**：`public/starlink-sw.js` 对带内容哈希的 `assets/*` 使用浏览器 `Cache Storage` Cache-First 加速（永不缓存 HTML）；
+- **能力协商与终端微批**：客户端通过 `X-Starlink-Caps: bin,batch` 或 `?caps=bin,batch` 声明能力，中转站经 `client.open.caps` 透传给 Host，开启 `asset.res`/`invoke.res(raw)` 零 Base64 直通与 16ms `channel.batch` 终端微批合并（老客户端自动无感降级）。
 
 ### 3. `/v2/starlink/client` 支持 Cookie 鉴权
 

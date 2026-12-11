@@ -17,6 +17,10 @@ const SERIALIZE_TO_IPC_FN = "__TAURI_TO_IPC_KEY__";
 
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const COMPRESS_MIN_BYTES = 1024;
+const BINARY_ENVELOPE_MAGIC_0 = 0x4e; // 'N'
+const BINARY_ENVELOPE_MAGIC_1 = 0x56; // 'V'
+const BINARY_ENVELOPE_MAX_HEADER = 64 * 1024;
+const BINARY_BODY_SYMBOL = Symbol("nvBinaryBody");
 const CONNECT_TIMEOUT_MS = 15_000;
 const ASSET_TIMEOUT_MS = 20_000;
 const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10_000];
@@ -50,16 +54,19 @@ export function buildStarlinkClientWsUrl(
     version?: string;
     proxyOrigin?: string;
     cookieAuth?: boolean;
+    caps?: string;
   } = {},
 ): string {
   const normalized = normalizeServerUrl(server);
   if (!normalized) throw new Error("请先填写 Starlink 中转站地址");
   const version = options.version || "";
+  const caps = options.caps || "";
 
   if (options.cookieAuth) {
     const wsBase = toWebSocketBase(normalized);
     const params = new URLSearchParams();
     if (version) params.set("version", version);
+    if (caps) params.set("caps", caps);
     const qs = params.toString();
     return qs ? `${wsBase}/v2/starlink/client?${qs}` : `${wsBase}/v2/starlink/client`;
   }
@@ -72,11 +79,13 @@ export function buildStarlinkClientWsUrl(
     const wsBase = toWebSocketBase(proxyOrigin);
     const params = new URLSearchParams({ token: cleanToken, server: normalized });
     if (version) params.set("version", version);
+    if (caps) params.set("caps", caps);
     return `${wsBase}/v2/starlink/client?${params.toString()}`;
   }
   const wsBase = toWebSocketBase(normalized);
   const params = new URLSearchParams({ token: cleanToken });
   if (version) params.set("version", version);
+  if (caps) params.set("caps", caps);
   return `${wsBase}/v2/starlink/client?${params.toString()}`;
 }
 
@@ -147,6 +156,33 @@ export async function encodeStarlinkFrame(frame: Record<string, unknown>): Promi
   }
 }
 
+/** 构造零 Base64 NV 二进制封包：`[2B "NV"][4B headerLen BE][JSON header][binary body]`。 */
+export function encodeStarlinkBinaryEnvelope(
+  header: Record<string, unknown>,
+  body: Uint8Array,
+): Uint8Array {
+  const headerBytes = textEncoder.encode(JSON.stringify(header));
+  if (headerBytes.byteLength === 0 || headerBytes.byteLength > BINARY_ENVELOPE_MAX_HEADER) {
+    throw new Error("Starlink 二进制帧头超限");
+  }
+  const total = 6 + headerBytes.byteLength + body.byteLength;
+  if (total > MAX_FRAME_BYTES) {
+    throw new Error("Starlink 二进制帧超过 32 MiB");
+  }
+  const out = new Uint8Array(total);
+  out[0] = BINARY_ENVELOPE_MAGIC_0;
+  out[1] = BINARY_ENVELOPE_MAGIC_1;
+  const view = new DataView(out.buffer);
+  view.setUint32(2, headerBytes.byteLength, false);
+  out.set(headerBytes, 6);
+  out.set(body, 6 + headerBytes.byteLength);
+  return out;
+}
+
+export function getDecodedBinaryBody(frame: Record<string, unknown>): Uint8Array | undefined {
+  return (frame as Record<symbol, unknown>)[BINARY_BODY_SYMBOL] as Uint8Array | undefined;
+}
+
 export async function decodeStarlinkFrame(data: string | ArrayBuffer | Uint8Array | Blob): Promise<Record<string, unknown>> {
   if (typeof data === "string") {
     if (textEncoder.encode(data).byteLength > MAX_FRAME_BYTES) {
@@ -159,6 +195,27 @@ export async function decodeStarlinkFrame(data: string | ArrayBuffer | Uint8Arra
     : data instanceof ArrayBuffer
       ? new Uint8Array(data)
       : new Uint8Array(await data.arrayBuffer());
+  // NV 二进制直通封包（零 Base64）：`[2B "NV"][4B headerLen BE][JSON header][binary body]`。
+  if (
+    bytes.byteLength >= 6
+    && bytes[0] === BINARY_ENVELOPE_MAGIC_0
+    && bytes[1] === BINARY_ENVELOPE_MAGIC_1
+  ) {
+    if (bytes.byteLength > MAX_FRAME_BYTES) throw new Error("Starlink 二进制帧超过 32 MiB");
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const headerLen = view.getUint32(2, false);
+    if (headerLen === 0 || headerLen > BINARY_ENVELOPE_MAX_HEADER || 6 + headerLen > bytes.byteLength) {
+      throw new Error("Starlink 二进制帧头无效");
+    }
+    const header = JSON.parse(textDecoder.decode(bytes.subarray(6, 6 + headerLen))) as Record<string, unknown>;
+    const body = bytes.subarray(6 + headerLen);
+    Object.defineProperty(header, BINARY_BODY_SYMBOL, {
+      value: body,
+      enumerable: false,
+      configurable: true,
+    });
+    return header;
+  }
   const isGzip = bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
   if (!isGzip) {
     if (bytes.byteLength > MAX_FRAME_BYTES) throw new Error("Starlink 帧超过 32 MiB");
@@ -550,6 +607,7 @@ export class WebStarlinkClient {
           version: typeof __NOVA_APP_VERSION__ !== "undefined" ? __NOVA_APP_VERSION__ : "",
           proxyOrigin,
           cookieAuth: this.cookieAuth,
+          caps: "bin,batch",
         });
       } catch (error) {
         reject(error);
@@ -814,8 +872,13 @@ export class WebStarlinkClient {
         this.pendingInvokes.delete(id);
         if (frame.ok === true) {
           if (frame.kind === "raw") {
-            const b64 = typeof frame.dataBase64 === "string" ? frame.dataBase64 : "";
-            pending.resolve(decodeBase64Bytes(b64).buffer);
+            const bin = getDecodedBinaryBody(frame);
+            if (bin) {
+              pending.resolve(bin.slice().buffer);
+            } else {
+              const b64 = typeof frame.dataBase64 === "string" ? frame.dataBase64 : "";
+              pending.resolve(decodeBase64Bytes(b64).buffer);
+            }
           } else {
             const rawData = frame.data;
             if (typeof rawData === "string") {
@@ -840,10 +903,14 @@ export class WebStarlinkClient {
         if (!pending) return;
         clearTimeout(pending.timer);
         this.pendingAssets.delete(id);
-        if (frame.ok === true && typeof frame.dataBase64 === "string") {
+        const bin = getDecodedBinaryBody(frame);
+        if (frame.ok === true && (bin || typeof frame.dataBase64 === "string")) {
           const mime = typeof frame.mime === "string" ? frame.mime : "application/octet-stream";
           try {
-            pending.resolve({ mime, bytes: decodeBase64Bytes(frame.dataBase64) });
+            pending.resolve({
+              mime,
+              bytes: bin ? new Uint8Array(bin) : decodeBase64Bytes(String(frame.dataBase64)),
+            });
           } catch {
             pending.reject(new Error("目标机返回的图片数据无效"));
           }
@@ -866,17 +933,17 @@ export class WebStarlinkClient {
         break;
       }
       case "channel": {
-        const chId = Number(frame.chId);
-        const index = Number(frame.index) || 0;
-        let message: unknown = frame.data ?? null;
-        if (frame.kind === "raw" && typeof frame.dataBase64 === "string") {
-          try {
-            message = decodeBase64Bytes(frame.dataBase64).buffer;
-          } catch {
-            message = null;
+        this.dispatchChannelItem(frame);
+        break;
+      }
+      case "channel.batch": {
+        if (Array.isArray(frame.items)) {
+          for (const item of frame.items) {
+            if (item && typeof item === "object") {
+              this.dispatchChannelItem(item as Record<string, unknown>);
+            }
           }
         }
-        dispatchWebChannelFrame(chId, { message, index });
         break;
       }
       case "error": {
@@ -888,6 +955,20 @@ export class WebStarlinkClient {
       default:
         break;
     }
+  }
+
+  private dispatchChannelItem(item: Record<string, unknown>): void {
+    const chId = Number(item.chId);
+    const index = Number(item.index) || 0;
+    let message: unknown = item.data ?? null;
+    if (item.kind === "raw" && typeof item.dataBase64 === "string") {
+      try {
+        message = decodeBase64Bytes(item.dataBase64).buffer;
+      } catch {
+        message = null;
+      }
+    }
+    dispatchWebChannelFrame(chId, { message, index });
   }
 }
 

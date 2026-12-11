@@ -1,15 +1,29 @@
 // Nova Starlink 轻量 Service Worker：
-// 仅拦截 ./__starlink-asset/<encodedPath> 图片请求，通过 MessageChannel 向页面内的
-// Starlink WebSocket 通道取回目标机字节；不缓存业务脚本，避免发布更新后出现旧资源残留。
+//   1. 拦截 `./__starlink-asset/<encodedPath>` 远程图片请求，经页面 Starlink WS 取回目标机字节；
+//   2. 对带内容哈希的不可变前端构建块（`.../assets/*`）使用浏览器 Cache Storage 做 Cache-First 加速，
+//      手机弱网二次打开免拉取；永不缓存 HTML（确保桌面端升级后入口立即刷新）。
 
 const ASSET_MARKER = "__starlink-asset/";
+const STATIC_CACHE_NAME = "nova-starlink-assets-v1";
+const STATIC_CACHE_MAX_ENTRIES = 200;
 
 self.addEventListener("install", () => {
   self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key.startsWith("nova-starlink-assets-") && key !== STATIC_CACHE_NAME)
+            .map((key) => caches.delete(key)),
+        ),
+      )
+      .then(() => self.clients.claim()),
+  );
 });
 
 function extractAssetPath(urlString) {
@@ -22,6 +36,44 @@ function extractAssetPath(urlString) {
   } catch {
     return encoded;
   }
+}
+
+function isImmutableHashedAsset(request) {
+  if (request.method !== "GET") return false;
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return false;
+  }
+  if (url.origin !== self.location.origin) return false;
+  // 仅缓存 Vite 生成的带哈希 assets/* 子资源，绝不缓存 index.html、manifest 或接口。
+  return /(?:^|\/)assets\/.+-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/i.test(url.pathname);
+}
+
+async function trimStaticCache(cache) {
+  try {
+    const keys = await cache.keys();
+    if (keys.length <= STATIC_CACHE_MAX_ENTRIES) return;
+    const excess = keys.length - STATIC_CACHE_MAX_ENTRIES;
+    for (let i = 0; i < excess; i += 1) {
+      await cache.delete(keys[i]);
+    }
+  } catch {
+    // 忽略浏览器配额异常。
+  }
+}
+
+async function serveImmutableAsset(request) {
+  const cache = await caches.open(STATIC_CACHE_NAME);
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  const response = await fetch(request);
+  if (response && response.ok && response.status === 200) {
+    const clone = response.clone();
+    void cache.put(request, clone).then(() => trimStaticCache(cache)).catch(() => {});
+  }
+  return response;
 }
 
 async function fetchFromClient(clientId, path) {
@@ -65,7 +117,12 @@ async function fetchFromClient(clientId, path) {
 }
 
 self.addEventListener("fetch", (event) => {
-  const path = extractAssetPath(event.request.url);
-  if (!path) return;
-  event.respondWith(fetchFromClient(event.clientId, path));
+  const remotePath = extractAssetPath(event.request.url);
+  if (remotePath) {
+    event.respondWith(fetchFromClient(event.clientId, remotePath));
+    return;
+  }
+  if (isImmutableHashedAsset(event.request)) {
+    event.respondWith(serveImmutableAsset(event.request));
+  }
 });

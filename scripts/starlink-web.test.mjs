@@ -108,8 +108,9 @@ test("normalizeServerUrl and buildStarlinkClientWsUrl support direct, proxy, and
   const cookieWs = mod.buildStarlinkClientWsUrl("https://relay.example.com", "", {
     version: "0.1.807",
     cookieAuth: true,
+    caps: "bin,batch",
   });
-  assert.equal(cookieWs, "wss://relay.example.com/v2/starlink/client?version=0.1.807");
+  assert.equal(cookieWs, "wss://relay.example.com/v2/starlink/client?version=0.1.807&caps=bin%2Cbatch");
   assert.ok(!cookieWs.includes("token="));
 });
 
@@ -126,6 +127,15 @@ test("encodeStarlinkFrame / decodeStarlinkFrame round-trip small JSON and large 
   assert.equal(largeEncoded[1], 0x8b);
   assert.deepEqual(JSON.parse(zlib.gunzipSync(Buffer.from(largeEncoded)).toString("utf8")), large);
   assert.deepEqual(await mod.decodeStarlinkFrame(largeEncoded), large);
+
+  // NV 二进制直通封包（零 Base64）：`[2B "NV"][4B headerLen BE][JSON header][binary body]`。
+  const binBody = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+  const env = mod.encodeStarlinkBinaryEnvelope({ op: "asset.res", id: 9, ok: true, mime: "image/png" }, binBody);
+  assert.equal(env[0], 0x4e);
+  assert.equal(env[1], 0x56);
+  const decodedEnv = await mod.decodeStarlinkFrame(env);
+  assert.deepEqual(decodedEnv, { op: "asset.res", id: 9, ok: true, mime: "image/png" });
+  assert.deepEqual(Array.from(mod.getDecodedBinaryBody(decodedEnv)), Array.from(binBody));
 });
 
 test("computeTargetId matches Rust SHA-256 first-8-bytes hex digest", async () => {
@@ -170,26 +180,30 @@ test("WebStarlinkClient supports cookie-auth connect and multiplexes invoke, raw
         if (frame.op === "invoke" && frame.cmd === "get_status") {
           this.emitIncoming({ op: "invoke.res", id: frame.id, ok: true, kind: "json", data: JSON.stringify({ ok: true, n: 42 }) });
         } else if (frame.op === "invoke" && frame.cmd === "get_raw") {
-          this.emitIncoming({
-            op: "invoke.res",
-            id: frame.id,
-            ok: true,
-            kind: "raw",
-            dataBase64: Buffer.from([1, 2, 3, 4]).toString("base64"),
-          });
+          // 验证 NV 二进制封包直通 raw invoke 响应（零 Base64）。
+          const env = mod.encodeStarlinkBinaryEnvelope(
+            { op: "invoke.res", id: frame.id, ok: true, kind: "raw" },
+            new Uint8Array([1, 2, 3, 4]),
+          );
+          this.onmessage?.({ data: env });
         } else if (frame.op === "invoke" && frame.cmd === "start_pty") {
           const chStr = String(frame.payload.onEvent);
           const chId = Number(chStr.replace("__CHANNEL__:", ""));
-          this.emitIncoming({ op: "channel", chId, index: 0, kind: "json", data: { type: "data", text: "hello" } });
+          // 验证 16ms 微批 channel.batch 帧按序投递。
+          this.emitIncoming({
+            op: "channel.batch",
+            items: [
+              { chId, index: 0, kind: "json", data: { type: "data", text: "hello" } },
+              { chId, index: 1, kind: "json", data: { type: "data", text: " world" } },
+            ],
+          });
           this.emitIncoming({ op: "invoke.res", id: frame.id, ok: true, kind: "json", data: JSON.stringify({ pid: 99 }) });
         } else if (frame.op === "asset") {
-          this.emitIncoming({
-            op: "asset.res",
-            id: frame.id,
-            ok: true,
-            mime: "image/png",
-            dataBase64: Buffer.from([137, 80, 78, 71]).toString("base64"),
-          });
+          const env = mod.encodeStarlinkBinaryEnvelope(
+            { op: "asset.res", id: frame.id, ok: true, mime: "image/png" },
+            new Uint8Array([137, 80, 78, 71]),
+          );
+          this.onmessage?.({ data: env });
         }
       });
     }
@@ -220,7 +234,10 @@ test("WebStarlinkClient supports cookie-auth connect and multiplexes invoke, raw
   const ch = new mod.WebChannel((msg) => channelEvents.push(msg));
   const ptyRes = await client.invoke("start_pty", { onEvent: ch });
   assert.deepEqual(ptyRes, { pid: 99 });
-  assert.deepEqual(channelEvents, [{ type: "data", text: "hello" }]);
+  assert.deepEqual(channelEvents, [
+    { type: "data", text: "hello" },
+    { type: "data", text: " world" },
+  ]);
 
   const asset = await client.requestAsset("/tmp/a.png");
   assert.equal(asset.mime, "image/png");
