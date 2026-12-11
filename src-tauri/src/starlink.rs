@@ -1,0 +1,1635 @@
+//! Starlink：A 机前端透明操作 B 机 Nova 后端（Tauri IPC 全量转发）。
+//!
+//! 前端与 Rust 的三条链路都被搬到中转站的同一条全双工 WebSocket 上：
+//!   - **Commands**：A 侧拦截 `main` webview 的 invoke，原样发给 B；B 用
+//!     `Webview::on_message` 直接投给本机命令表（零命令重写），再把响应回传。
+//!   - **Channels**：B 扫描 invoke payload 里的 `__CHANNEL__:<id>`，换成本地合成 id
+//!     （`0x8000_0000` 起）；`Builder::channel_interceptor` 命中合成 id 时把消息推回 A。
+//!   - **Events**：A 的 `listen` 改为向 B 订阅，B 用 `app.listen_any` 旁听并推回。
+//!
+//! 帧格式是 `{op, clientId, ...}`；`clientId` 是唯一由中转站解释的字段（定向/广播）。
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::http::{header::HeaderName, HeaderMap, HeaderValue};
+use tauri::ipc::{CallbackFn, Invoke, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody};
+use tauri::webview::InvokeRequest;
+use tauri::{AppHandle, Emitter, Listener, Manager, State, Webview};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::WebSocketStream;
+
+pub const EVENT_STATE: &str = "starlink:state";
+pub const EVENT_HOST_STATUS: &str = "starlink:host-status";
+pub const EVENT_REMOTE_EVENT: &str = "starlink:remote-event";
+pub const EVENT_CHANNEL: &str = "starlink:channel";
+
+const CHANNEL_PREFIX: &str = "__CHANNEL__:";
+/// 合成 channel id 起点：本机 transformCallback 的 id 是 u32 随机值，高位段留给自己，
+/// 命中即说明这条 channel 属于远端。
+const SYNTHETIC_CHANNEL_BASE: u32 = 0x8000_0000;
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const COMPRESS_MIN_BYTES: usize = 1024;
+const ASSET_MAX_BYTES: u64 = 20 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+const RECONNECT_DELAYS_SECS: [u64; 4] = [1, 2, 5, 10];
+
+/// 只能在 A 本机执行的命令：窗口/剪贴板/本机文件，以及 Starlink 自身的控制面。
+/// `starlink_browse_dir` 是例外——它必须在目标机上跑。
+const LOCAL_ONLY_COMMANDS: &[&str] = &[
+    "starlink_status",
+    "starlink_connect",
+    "starlink_disconnect",
+    "starlink_set_host_enabled",
+    "starlink_subscribe",
+    "starlink_unsubscribe",
+    "starlink_emit",
+    "start_window_drag",
+    "show_main_window",
+    "get_window_layout",
+    "set_window_layout",
+    "clipboard_image",
+    "clipboard_file_paths",
+    "read_local_attachment",
+    "open_url",
+    "report_activity",
+    "take_restore_thread",
+    "signature_pending",
+    "meteor_set_shortcut_recording",
+];
+
+type WsSocket = WebSocketStream<reqwest::Upgraded>;
+
+#[derive(Clone)]
+pub struct StarlinkState {
+    pub client: Arc<StarlinkClient>,
+    pub host: Arc<StarlinkHost>,
+}
+
+impl StarlinkState {
+    pub fn new() -> Self {
+        Self {
+            client: Arc::new(StarlinkClient::new()),
+            host: Arc::new(StarlinkHost::new()),
+        }
+    }
+}
+
+impl Default for StarlinkState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStatus {
+    pub enabled: bool,
+    pub connected: bool,
+    pub clients: usize,
+    pub name: String,
+    pub has_token: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StarlinkStatus {
+    pub active: bool,
+    /// disconnected / connecting / connected / reconnecting
+    pub state: String,
+    pub server: String,
+    pub target_id: String,
+    pub host_name: String,
+    pub host_version: String,
+    pub last_error: Option<String>,
+    /// 本机中转站地址与已记住的 Starlink 地址，供设置页带出默认值。
+    pub local_relay_server: String,
+    pub local_starlink_server: String,
+    pub host: HostStatus,
+}
+
+// ---------------------------------------------------------------- A 侧：client
+
+enum Pending {
+    Invoke(oneshot::Sender<Result<InvokeResponseBody, InvokeError>>),
+    Asset(oneshot::Sender<Result<(String, Vec<u8>), String>>),
+}
+
+struct ClientSession {
+    out: mpsc::UnboundedSender<Value>,
+    generation: u64,
+}
+
+pub struct StarlinkClient {
+    active: AtomicBool,
+    generation: AtomicU64,
+    state: Mutex<String>,
+    server: Mutex<String>,
+    target_id: Mutex<String>,
+    host_name: Mutex<String>,
+    host_version: Mutex<String>,
+    last_error: Mutex<Option<String>>,
+    session: Mutex<Option<ClientSession>>,
+    task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    pending: Mutex<HashMap<u64, Pending>>,
+    next_id: AtomicU64,
+    subscribed: Mutex<HashSet<String>>,
+}
+
+impl StarlinkClient {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            state: Mutex::new("disconnected".into()),
+            server: Mutex::new(String::new()),
+            target_id: Mutex::new(String::new()),
+            host_name: Mutex::new(String::new()),
+            host_version: Mutex::new(String::new()),
+            last_error: Mutex::new(None),
+            session: Mutex::new(None),
+            task: Mutex::new(None),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            subscribed: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn next_request_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn session_out(&self) -> Option<mpsc::UnboundedSender<Value>> {
+        self.session.lock().unwrap().as_ref().map(|session| session.out.clone())
+    }
+
+    fn send(&self, frame: Value) -> bool {
+        self.session_out().is_some_and(|out| out.send(frame).is_ok())
+    }
+
+    fn status(&self, app: &AppHandle) -> StarlinkStatus {
+        let state = app.state::<crate::AppState>();
+        let (local_relay_server, local_starlink_server) = {
+            let settings = state.settings.lock().unwrap();
+            (
+                crate::relay::resolve_relay_server(&settings.relay_server),
+                settings.starlink_server.clone(),
+            )
+        };
+        StarlinkStatus {
+            active: self.is_active(),
+            state: self.state.lock().unwrap().clone(),
+            server: self.server.lock().unwrap().clone(),
+            target_id: self.target_id.lock().unwrap().clone(),
+            host_name: self.host_name.lock().unwrap().clone(),
+            host_version: self.host_version.lock().unwrap().clone(),
+            last_error: self.last_error.lock().unwrap().clone(),
+            local_relay_server,
+            local_starlink_server,
+            host: app.state::<StarlinkState>().host.status(app),
+        }
+    }
+
+    fn emit_state(&self, app: &AppHandle) {
+        let _ = app.emit_to("main", EVENT_STATE, self.status(app));
+    }
+
+    fn set_state(&self, app: Option<&AppHandle>, state: &str) {
+        *self.state.lock().unwrap() = state.to_string();
+        // 手机不能靠 is_active 守卫：断开时 active 已经置 false，前端仍需收到 disconnected。
+        if let Some(app) = app {
+            self.emit_state(app);
+        }
+    }
+
+    /// 连接握手通过后激活：此后 `main` webview 的 invoke 全部转发到目标机。
+    async fn connect(self: &Arc<Self>, app: &AppHandle, server: String, token: String) -> Result<StarlinkStatus, String> {
+        self.shutdown_session(app);
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.server.lock().unwrap() = server.clone();
+        *self.target_id.lock().unwrap() = target_id(&token);
+        *self.host_name.lock().unwrap() = String::new();
+        *self.host_version.lock().unwrap() = String::new();
+        *self.last_error.lock().unwrap() = None;
+        self.set_state(Some(app), "connecting");
+
+        let (report_tx, report_rx) = oneshot::channel::<Result<(), String>>();
+        let client = self.clone();
+        let task = tauri::async_runtime::spawn(client_loop(
+            app.clone(),
+            client,
+            server,
+            token,
+            generation,
+            Some(report_tx),
+        ));
+        {
+            let mut slot = self.task.lock().unwrap();
+            if let Some(previous) = slot.replace(task) {
+                previous.abort();
+            }
+        }
+        match timeout(CONNECT_TIMEOUT + Duration::from_secs(5), report_rx).await {
+            Ok(Ok(Ok(()))) => Ok(self.status(app)),
+            Ok(Ok(Err(error))) => {
+                self.shutdown_session(app);
+                Err(error)
+            }
+            Ok(Err(_)) => {
+                self.shutdown_session(app);
+                Err("连接 Starlink 失败：握手未完成".into())
+            }
+            Err(_) => {
+                self.shutdown_session(app);
+                Err("连接 Starlink 超时，请检查中转站地址与目标机是否在线".into())
+            }
+        }
+    }
+
+    /// 断开：中止连接循环、清空订阅与挂起请求，恢复本机模式。
+    fn shutdown_session(&self, app: &AppHandle) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
+        *self.session.lock().unwrap() = None;
+        self.active.store(false, Ordering::SeqCst);
+        self.subscribed.lock().unwrap().clear();
+        self.fail_pending("Starlink 连接已断开");
+        self.set_state(Some(app), "disconnected");
+    }
+
+    fn fail_pending(&self, message: &str) {
+        let pending: Vec<Pending> = {
+            let mut map = self.pending.lock().unwrap();
+            map.drain().map(|(_, value)| value).collect()
+        };
+        for entry in pending {
+            match entry {
+                Pending::Invoke(tx) => {
+                    let _ = tx.send(Err(InvokeError::from(message)));
+                }
+                Pending::Asset(tx) => {
+                    let _ = tx.send(Err(message.to_string()));
+                }
+            }
+        }
+    }
+
+    fn install_session(&self, out: mpsc::UnboundedSender<Value>, generation: u64) {
+        *self.session.lock().unwrap() = Some(ClientSession { out, generation });
+    }
+
+    fn clear_session(&self, generation: u64) {
+        let mut session = self.session.lock().unwrap();
+        if session.as_ref().is_some_and(|item| item.generation == generation) {
+            *session = None;
+        }
+    }
+
+    fn mark_connected(&self, app: &AppHandle, ready: &Value) {
+        if let Some(name) = ready.get("hostName").and_then(Value::as_str) {
+            *self.host_name.lock().unwrap() = name.to_string();
+        }
+        if let Some(version) = ready.get("hostVersion").and_then(Value::as_str) {
+            *self.host_version.lock().unwrap() = version.to_string();
+        }
+        *self.last_error.lock().unwrap() = None;
+        self.active.store(true, Ordering::SeqCst);
+        self.set_state(Some(app), "connected");
+    }
+
+    /// 自动订阅：前端注册过的远端事件在重连后重新订阅。
+    fn resubscribe(&self) {
+        let events: Vec<String> = self.subscribed.lock().unwrap().iter().cloned().collect();
+        for event in events {
+            let _ = self.send(json!({"op": "subscribe", "event": event}));
+        }
+    }
+
+    pub fn subscribe(&self, event: &str) -> Result<(), String> {
+        if !valid_event_name(event) {
+            return Err("事件名无效".into());
+        }
+        let first = self.subscribed.lock().unwrap().insert(event.to_string());
+        if first && self.is_active() {
+            let _ = self.send(json!({"op": "subscribe", "event": event}));
+        }
+        Ok(())
+    }
+
+    pub fn unsubscribe(&self, event: &str) {
+        if self.subscribed.lock().unwrap().remove(event) && self.is_active() {
+            let _ = self.send(json!({"op": "unsubscribe", "event": event}));
+        }
+    }
+
+    pub fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
+        if !valid_event_name(event) {
+            return Err("事件名无效".into());
+        }
+        if self.is_active() {
+            let _ = self.send(json!({"op": "emit", "event": event, "payload": payload}));
+        }
+        Ok(())
+    }
+
+    /// 拦截 `main` webview 的 invoke：命中就转发到目标机并异步回填，未命中交回本机命令表。
+    pub fn maybe_forward_invoke(&self, invoke: Invoke<tauri::Wry>) -> Result<(), Invoke<tauri::Wry>> {
+        if !self.is_active() || invoke.message.webview_ref().label() != "main" {
+            return Err(invoke);
+        }
+        let cmd = invoke.message.command().to_string();
+        // `plugin:*` 是宿主进程自己的一套机制：窗口/托盘/菜单、事件注册表、原生对话框、
+        // resource rid 都只属于 A，转发到 B 会让「最大化按钮去动目标机的窗口」之类行为直接失效。
+        // 需要落到 B 的两项（图片资源地址、版本号）分别由 coreShim / appShim 单独接管。
+        if cmd.starts_with("plugin:") || LOCAL_ONLY_COMMANDS.contains(&cmd.as_str()) {
+            return Err(invoke);
+        }
+        // 激活状态下绝不在 A 机悄悄执行远端命令：重连中直接拒绝，避免动到本机文件/会话。
+        let Some(out) = self.session_out() else {
+            invoke.resolver.reject("Starlink 正在重连中，未在目标机执行");
+            return Ok(());
+        };
+        let (payload, raw_body) = match invoke.message.payload() {
+            InvokeBody::Json(value) => (value.clone(), None),
+            InvokeBody::Raw(bytes) => (
+                Value::Null,
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            ),
+        };
+        let headers = headers_to_json(invoke.message.headers());
+        let id = self.next_request_id();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, Pending::Invoke(tx));
+        let mut frame = json!({"op": "invoke", "id": id, "cmd": cmd, "payload": payload});
+        if let Some(raw_body) = raw_body {
+            frame["rawBodyBase64"] = Value::String(raw_body);
+        }
+        if !headers.is_empty() {
+            frame["headers"] = Value::Object(headers.into_iter().collect());
+        }
+        if out.send(frame).is_err() {
+            self.pending.lock().unwrap().remove(&id);
+            invoke.resolver.reject("Starlink 正在重连中，未在目标机执行");
+            return Ok(());
+        }
+        invoke.resolver.respond_async_serialized(async move {
+            match rx.await {
+                Ok(Ok(body)) => Ok(body),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(InvokeError::from("Starlink 连接已中断，请重试")),
+            }
+        });
+        Ok(())
+    }
+
+    async fn request_asset(&self, path: String) -> Result<(String, Vec<u8>), String> {
+        let id = self.next_request_id();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, Pending::Asset(tx));
+        if !self.send(json!({"op": "asset", "id": id, "path": path})) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err("Starlink 未连接".into());
+        }
+        match timeout(Duration::from_secs(20), rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Err("Starlink 连接已中断".into()),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err("读取目标机文件超时".into())
+            }
+        }
+    }
+
+    pub async fn handle_asset_protocol(&self, path: String) -> tauri::http::Response<Vec<u8>> {
+        match self.request_asset(path).await {
+            Ok((mime, bytes)) => tauri::http::Response::builder()
+                .status(200)
+                .header("Content-Type", mime)
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Cache-Control", "no-store")
+                .body(bytes)
+                .unwrap_or_default(),
+            Err(error) => tauri::http::Response::builder()
+                .status(404)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .header("Access-Control-Allow-Origin", "*")
+                .body(error.into_bytes())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn handle_frame(&self, app: &AppHandle, frame: Value) {
+        match frame.get("op").and_then(Value::as_str).unwrap_or_default() {
+            "invoke.res" => {
+                let Some(id) = frame.get("id").and_then(Value::as_u64) else { return };
+                let reply = if frame.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                    match frame.get("kind").and_then(Value::as_str) {
+                        Some("raw") => {
+                            let bytes = frame
+                                .get("dataBase64")
+                                .and_then(Value::as_str)
+                                .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+                                .unwrap_or_default();
+                            Ok(InvokeResponseBody::Raw(bytes))
+                        }
+                        _ => Ok(InvokeResponseBody::Json(
+                            frame.get("data").and_then(Value::as_str).unwrap_or("null").to_string(),
+                        )),
+                    }
+                } else {
+                    Err(InvokeError(
+                        frame
+                            .get("error")
+                            .cloned()
+                            .filter(|value| !value.is_null())
+                            .unwrap_or_else(|| json!("目标机执行失败")),
+                    ))
+                };
+                if let Some(Pending::Invoke(tx)) = self.pending.lock().unwrap().remove(&id) {
+                    let _ = tx.send(reply);
+                }
+            }
+            "asset.res" => {
+                let Some(id) = frame.get("id").and_then(Value::as_u64) else { return };
+                let reply = if frame.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                    let mime = frame
+                        .get("mime")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/octet-stream")
+                        .to_string();
+                    match frame
+                        .get("dataBase64")
+                        .and_then(Value::as_str)
+                        .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+                    {
+                        Some(bytes) => Ok((mime, bytes)),
+                        None => Err("目标机返回的图片数据无效".to_string()),
+                    }
+                } else {
+                    Err(frame
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("无法读取目标机文件")
+                        .to_string())
+                };
+                if let Some(Pending::Asset(tx)) = self.pending.lock().unwrap().remove(&id) {
+                    let _ = tx.send(reply);
+                }
+            }
+            "event" => {
+                let _ = app.emit_to(
+                    "main",
+                    EVENT_REMOTE_EVENT,
+                    json!({
+                        "event": frame.get("event").cloned().unwrap_or(Value::Null),
+                        "id": frame.get("id").cloned().unwrap_or(Value::from(0)),
+                        "payload": frame.get("payload").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+            }
+            "channel" => {
+                let _ = app.emit_to(
+                    "main",
+                    EVENT_CHANNEL,
+                    json!({
+                        "chId": frame.get("chId").cloned().unwrap_or(Value::Null),
+                        "index": frame.get("index").cloned().unwrap_or(Value::from(0)),
+                        "kind": frame.get("kind").cloned().unwrap_or(Value::from("json")),
+                        "data": frame.get("data").cloned().unwrap_or(Value::Null),
+                        "dataBase64": frame.get("dataBase64").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+            }
+            "error" => {
+                let message = frame
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("目标机报告错误")
+                    .to_string();
+                *self.last_error.lock().unwrap() = Some(message);
+                self.emit_state(app);
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn client_loop(
+    app: AppHandle,
+    client: Arc<StarlinkClient>,
+    server: String,
+    token: String,
+    generation: u64,
+    mut report: Option<oneshot::Sender<Result<(), String>>>,
+) {
+    let mut attempt = 0usize;
+    loop {
+        if client.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        match client_session(&app, &client, &server, &token, generation, &mut report).await {
+            Ok(()) => {
+                if let Some(report) = report.take() {
+                    let _ = report.send(Err("Starlink 连接已关闭".into()));
+                }
+                return;
+            }
+            Err(error) => {
+                // 首轮握手失败直接反馈给连接命令：401/503 不会自己变好，不进重连循环。
+                if let Some(report) = report.take() {
+                    let _ = report.send(Err(error));
+                    return;
+                }
+                *client.last_error.lock().unwrap() = Some(error);
+                client.fail_pending("Starlink 连接已中断，请重试");
+                client.set_state(Some(&app), "reconnecting");
+            }
+        }
+        let delay = RECONNECT_DELAYS_SECS[attempt.min(RECONNECT_DELAYS_SECS.len() - 1)];
+        attempt += 1;
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    }
+}
+
+async fn client_session(
+    app: &AppHandle,
+    client: &Arc<StarlinkClient>,
+    server: &str,
+    token: &str,
+    generation: u64,
+    report: &mut Option<oneshot::Sender<Result<(), String>>>,
+) -> Result<(), String> {
+    let socket = open_socket(
+        server,
+        token,
+        "/v2/starlink/client",
+        vec![("X-Relay-Version", app.package_info().version.to_string())],
+    )
+    .await?;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    client.install_session(out_tx, generation);
+    let result = client_socket_loop(app, client, socket, &mut out_rx, generation, report).await;
+    client.clear_session(generation);
+    result
+}
+
+async fn client_socket_loop(
+    app: &AppHandle,
+    client: &Arc<StarlinkClient>,
+    socket: WsSocket,
+    out_rx: &mut mpsc::UnboundedReceiver<Value>,
+    generation: u64,
+    report: &mut Option<oneshot::Sender<Result<(), String>>>,
+) -> Result<(), String> {
+    let (mut sink, mut stream) = socket.split();
+    let first = timeout(CONNECT_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| "连接 Starlink 超时，请检查中转站地址与目标机是否在线".to_string())?
+        .ok_or("Starlink 连接在握手前关闭")?
+        .map_err(|error| format!("连接 Starlink 失败：{error}"))?;
+    let ready = decode_ws_msg(first)?;
+    if ready.get("op").and_then(Value::as_str) != Some("ready") {
+        return Err("目标机未返回 Starlink 握手信息".into());
+    }
+    client.mark_connected(app, &ready);
+    client.resubscribe();
+    if let Some(report) = report.take() {
+        let _ = report.send(Ok(()));
+    }
+    loop {
+        if client.generation.load(Ordering::SeqCst) != generation {
+            return Ok(());
+        }
+        tokio::select! {
+            message = stream.next() => {
+                let message = message.ok_or("Starlink 连接已关闭")?.map_err(|error| error.to_string())?;
+                match message {
+                    Message::Ping(_) => {
+                        let _ = sink.flush().await;
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => return Err("Starlink 连接已关闭".into()),
+                    message => {
+                        let frame = decode_ws_msg(message)?;
+                        client.handle_frame(app, frame);
+                    }
+                }
+            }
+            Some(frame) = out_rx.recv() => {
+                let message = encode_ws_msg(&frame)?;
+                timeout(WRITE_TIMEOUT, sink.send(message))
+                    .await
+                    .map_err(|_| "Starlink 发送超时".to_string())?
+                    .map_err(|error| format!("Starlink 发送失败：{error}"))?;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- B 侧：host
+
+struct HostConn {
+    out: mpsc::UnboundedSender<Value>,
+}
+
+struct ChannelBinding {
+    client_id: String,
+    client_cb: u32,
+}
+
+struct EventSub {
+    clients: HashSet<String>,
+    event_id: tauri::EventId,
+}
+
+pub struct StarlinkHost {
+    conn: Mutex<Option<HostConn>>,
+    notify: tokio::sync::Notify,
+    status: Mutex<HostStatus>,
+    channels: Mutex<HashMap<u32, ChannelBinding>>,
+    events: Mutex<HashMap<String, EventSub>>,
+    clients: Mutex<HashSet<String>>,
+    next_channel: AtomicU32,
+}
+
+impl StarlinkHost {
+    fn new() -> Self {
+        Self {
+            conn: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+            status: Mutex::new(HostStatus::default()),
+            channels: Mutex::new(HashMap::new()),
+            events: Mutex::new(HashMap::new()),
+            clients: Mutex::new(HashSet::new()),
+            next_channel: AtomicU32::new(SYNTHETIC_CHANNEL_BASE),
+        }
+    }
+
+    pub fn notify_config_changed(&self) {
+        self.notify.notify_one();
+    }
+
+    fn status(&self, app: &AppHandle) -> HostStatus {
+        let state = app.state::<crate::AppState>();
+        let (enabled, has_token) = {
+            let settings = state.settings.lock().unwrap();
+            (
+                settings.starlink_host_enabled,
+                !settings.relay_token.trim().is_empty(),
+            )
+        };
+        let mut status = self.status.lock().unwrap().clone();
+        status.enabled = enabled;
+        status.has_token = has_token;
+        if !enabled {
+            status.connected = false;
+            status.clients = 0;
+        }
+        status
+    }
+
+    fn set_connected(&self, app: &AppHandle, connected: bool, name: &str) {
+        let changed = {
+            let mut status = self.status.lock().unwrap();
+            let changed = status.connected != connected || status.name != name;
+            status.connected = connected;
+            if !name.is_empty() {
+                status.name = name.to_string();
+            }
+            if !connected {
+                status.clients = 0;
+            }
+            if connected {
+                status.last_error = None;
+            }
+            changed
+        };
+        if changed {
+            self.emit_status(app);
+        }
+    }
+
+    fn set_error(&self, app: &AppHandle, error: String) {
+        {
+            let mut status = self.status.lock().unwrap();
+            status.connected = false;
+            status.clients = 0;
+            status.last_error = Some(error);
+        }
+        self.emit_status(app);
+    }
+
+    fn emit_status(&self, app: &AppHandle) {
+        let status = self.status(app);
+        let _ = app.emit_to("main", EVENT_HOST_STATUS, status);
+    }
+
+    fn send(&self, client_id: &str, mut frame: Value) -> bool {
+        if let Value::Object(map) = &mut frame {
+            map.insert("clientId".into(), Value::String(client_id.to_string()));
+        }
+        match self.conn.lock().unwrap().as_ref() {
+            Some(conn) => conn.out.send(frame).is_ok(),
+            None => false,
+        }
+    }
+
+    fn register_channel(&self, client_id: &str, client_cb: u32) -> u32 {
+        let synthetic = self.next_channel.fetch_add(1, Ordering::Relaxed);
+        self.channels.lock().unwrap().insert(
+            synthetic,
+            ChannelBinding {
+                client_id: client_id.to_string(),
+                client_cb,
+            },
+        );
+        synthetic
+    }
+
+    /// `Builder::channel_interceptor`：命中合成 id 就把消息推回发起方，返回 true 表示已消费。
+    pub fn intercept_channel(&self, callback: CallbackFn, index: usize, body: &InvokeResponseBody) -> bool {
+        if callback.0 < SYNTHETIC_CHANNEL_BASE {
+            return false;
+        }
+        let binding = match self.channels.lock().unwrap().get(&callback.0) {
+            Some(binding) => ChannelBinding {
+                client_id: binding.client_id.clone(),
+                client_cb: binding.client_cb,
+            },
+            None => return false,
+        };
+        let mut frame = json!({
+            "op": "channel",
+            "chId": binding.client_cb,
+            "index": index,
+        });
+        match body {
+            InvokeResponseBody::Json(text) => {
+                frame["kind"] = Value::String("json".into());
+                frame["data"] = serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()));
+            }
+            InvokeResponseBody::Raw(bytes) => {
+                frame["kind"] = Value::String("raw".into());
+                frame["dataBase64"] =
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+            }
+        }
+        let _ = self.send(&binding.client_id, frame);
+        true
+    }
+
+    fn add_client(&self, app: &AppHandle, client_id: &str) {
+        let count = {
+            let mut clients = self.clients.lock().unwrap();
+            clients.insert(client_id.to_string());
+            clients.len()
+        };
+        {
+            let mut status = self.status.lock().unwrap();
+            status.clients = count;
+        }
+        self.emit_status(app);
+    }
+
+    fn drop_client(&self, app: &AppHandle, client_id: &str) {
+        let count = {
+            let mut clients = self.clients.lock().unwrap();
+            clients.remove(client_id);
+            clients.len()
+        };
+        self.channels.lock().unwrap().retain(|_, binding| binding.client_id != client_id);
+        let stale: Vec<String> = {
+            let mut events = self.events.lock().unwrap();
+            let mut stale = Vec::new();
+            for (event, sub) in events.iter_mut() {
+                sub.clients.remove(client_id);
+                if sub.clients.is_empty() {
+                    stale.push(event.clone());
+                }
+            }
+            stale
+        };
+        for event in stale {
+            if let Some(sub) = self.events.lock().unwrap().remove(&event) {
+                if sub.event_id != 0 {
+                    app.unlisten(sub.event_id);
+                }
+            }
+        }
+        {
+            let mut status = self.status.lock().unwrap();
+            status.clients = count;
+        }
+        self.emit_status(app);
+    }
+
+    fn subscribe_event(self: &Arc<Self>, app: &AppHandle, client_id: &str, event: &str) -> bool {
+        if !valid_event_name(event) {
+            return false;
+        }
+        let needs_listen = {
+            let mut events = self.events.lock().unwrap();
+            let sub = events.entry(event.to_string()).or_insert_with(|| EventSub {
+                clients: HashSet::new(),
+                event_id: 0,
+            });
+            sub.clients.insert(client_id.to_string());
+            sub.event_id == 0
+        };
+        if needs_listen {
+            let host = self.clone();
+            let name = event.to_string();
+            let event_id = app.listen_any(event, move |event| {
+                let payload = serde_json::from_str::<Value>(event.payload())
+                    .unwrap_or_else(|_| Value::String(event.payload().to_string()));
+                let targets: Vec<String> = host
+                    .events
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .map(|sub| sub.clients.iter().cloned().collect())
+                    .unwrap_or_default();
+                for client_id in targets {
+                    let _ = host.send(
+                        &client_id,
+                        json!({"op": "event", "event": name, "id": 0, "payload": payload}),
+                    );
+                }
+            });
+            if let Some(sub) = self.events.lock().unwrap().get_mut(event) {
+                sub.event_id = event_id;
+            }
+        }
+        true
+    }
+
+    fn unsubscribe_event(&self, app: &AppHandle, client_id: &str, event: &str) {
+        let event_id = {
+            let mut events = self.events.lock().unwrap();
+            match events.get_mut(event) {
+                Some(sub) => {
+                    sub.clients.remove(client_id);
+                    if sub.clients.is_empty() {
+                        events.remove(event).map(|removed| removed.event_id).unwrap_or(0)
+                    } else {
+                        return;
+                    }
+                }
+                None => return,
+            }
+        };
+        if event_id != 0 {
+            app.unlisten(event_id);
+        }
+    }
+
+    async fn run(self: &Arc<Self>, app: &AppHandle, server: &str, token: &str, name: &str) -> Result<(), String> {
+        let socket = open_socket(
+            server,
+            token,
+            "/v2/starlink/host",
+            vec![
+                ("X-Relay-Name-Encoded", crate::relay::urlencode(name)),
+                (
+                    "X-Relay-Device",
+                    app.state::<crate::AppState>().relay.device_id().to_string(),
+                ),
+                ("X-Relay-Version", app.package_info().version.to_string()),
+            ],
+        )
+        .await?;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        *self.conn.lock().unwrap() = Some(HostConn { out: out_tx });
+        let result = self.socket_loop(app, socket, &mut out_rx).await;
+        *self.conn.lock().unwrap() = None;
+        self.clients.lock().unwrap().clear();
+        self.channels.lock().unwrap().clear();
+        let stale: Vec<EventSub> = self.events.lock().unwrap().drain().map(|(_, sub)| sub).collect();
+        for sub in stale {
+            if sub.event_id != 0 {
+                app.unlisten(sub.event_id);
+            }
+        }
+        self.set_connected(app, false, "");
+        result
+    }
+
+    async fn socket_loop(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        socket: WsSocket,
+        out_rx: &mut mpsc::UnboundedReceiver<Value>,
+    ) -> Result<(), String> {
+        let (mut sink, mut stream) = socket.split();
+        loop {
+            tokio::select! {
+                // 开关/token/地址变更时立刻打断：无论握手是否完成都要能立刻断开。
+                _ = self.notify.notified() => return Ok(()),
+                message = stream.next() => {
+                    let message = message.ok_or("Starlink 连接已关闭")?.map_err(|error| error.to_string())?;
+                    match message {
+                        Message::Ping(_) => { let _ = sink.flush().await; }
+                        Message::Pong(_) => {}
+                        Message::Close(_) => return Err("Starlink 连接已关闭".into()),
+                        message => {
+                            let frame = decode_ws_msg(message)?;
+                            match frame.get("op").and_then(Value::as_str).unwrap_or_default() {
+                                "host.ready" => {
+                                    let name = frame.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                                    self.set_connected(app, true, &name);
+                                }
+                                "client.open" => {
+                                    if let Some(client_id) = frame.get("clientId").and_then(Value::as_str) {
+                                        self.add_client(app, client_id);
+                                    }
+                                }
+                                "client.close" => {
+                                    if let Some(client_id) = frame.get("clientId").and_then(Value::as_str) {
+                                        self.drop_client(app, client_id);
+                                    }
+                                }
+                                "invoke" => {
+                                    let host = self.clone();
+                                    let app = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let client_id = frame.get("clientId").and_then(Value::as_str).unwrap_or_default().to_string();
+                                        let response = dispatch_invoke(host.clone(), app, &client_id, &frame).await;
+                                        let _ = host.send(&client_id, response);
+                                    });
+                                }
+                                "subscribe" => {
+                                    if let (Some(client_id), Some(event)) = (
+                                        frame.get("clientId").and_then(Value::as_str),
+                                        frame.get("event").and_then(Value::as_str),
+                                    ) {
+                                        self.subscribe_event(app, client_id, event);
+                                    }
+                                }
+                                "unsubscribe" => {
+                                    if let (Some(client_id), Some(event)) = (
+                                        frame.get("clientId").and_then(Value::as_str),
+                                        frame.get("event").and_then(Value::as_str),
+                                    ) {
+                                        self.unsubscribe_event(app, client_id, event);
+                                    }
+                                }
+                                "emit" => {
+                                    if let Some(event) = frame.get("event").and_then(Value::as_str) {
+                                        if valid_event_name(event) {
+                                            let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
+                                            let _ = app.emit(event, payload);
+                                        }
+                                    }
+                                }
+                                "asset" => {
+                                    let host = self.clone();
+                                    let client_id = frame.get("clientId").and_then(Value::as_str).unwrap_or_default().to_string();
+                                    let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                                    let path = frame.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+                                    tauri::async_runtime::spawn(async move {
+                                        let response = read_asset(&path).await;
+                                        let mut reply = json!({"op": "asset.res", "id": id});
+                                        match response {
+                                            Ok((mime, bytes)) => {
+                                                reply["ok"] = Value::Bool(true);
+                                                reply["mime"] = Value::String(mime);
+                                                reply["dataBase64"] = Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+                                            }
+                                            Err(error) => {
+                                                reply["ok"] = Value::Bool(false);
+                                                reply["error"] = Value::String(error);
+                                            }
+                                        }
+                                        let _ = host.send(&client_id, reply);
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Some(frame) = out_rx.recv() => {
+                    let message = encode_ws_msg(&frame)?;
+                    timeout(WRITE_TIMEOUT, sink.send(message))
+                        .await
+                        .map_err(|_| "Starlink 发送超时".to_string())?
+                        .map_err(|error| format!("Starlink 发送失败：{error}"))?;
+                }
+            }
+        }
+    }
+}
+
+/// 在目标机上执行一条远端 invoke：换成合成 channel id 后交给本机命令表。
+async fn dispatch_invoke(host: Arc<StarlinkHost>, app: AppHandle, client_id: &str, frame: &Value) -> Value {
+    let id = frame.get("id").cloned().unwrap_or(Value::Null);
+    let cmd = frame.get("cmd").and_then(Value::as_str).unwrap_or_default().to_string();
+    let fail = |error: Value| json!({"op": "invoke.res", "id": id, "ok": false, "error": error});
+    let fail_text = |error: String| fail(Value::String(error));
+    if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
+        return fail_text("Starlink 控制命令不能在远端执行".into());
+    }
+    let Some(webview) = app.get_webview("main") else {
+        return fail_text("目标机主窗口未就绪".into());
+    };
+    let body = match frame.get("rawBodyBase64").and_then(Value::as_str) {
+        Some(encoded) => match base64::engine::general_purpose::STANDARD.decode(encoded) {
+            Ok(bytes) => InvokeBody::Raw(bytes),
+            Err(error) => return fail_text(format!("原始请求体解码失败：{error}")),
+        },
+        None => {
+            let mut payload = frame.get("payload").cloned().unwrap_or(Value::Null);
+            rewrite_channels(&host, client_id, &mut payload);
+            InvokeBody::Json(payload)
+        }
+    };
+    let mut headers = HeaderMap::new();
+    if let Some(map) = frame.get("headers").and_then(Value::as_object) {
+        for (name, value) in map {
+            let (Ok(name), Some(value)) = (HeaderName::from_bytes(name.as_bytes()), value.as_str()) else {
+                continue;
+            };
+            if let Ok(value) = HeaderValue::from_str(value) {
+                headers.insert(name, value);
+            }
+        }
+    }
+    let url = webview.url().ok().filter(|url| !url.scheme().eq_ignore_ascii_case("about")).unwrap_or_else(default_local_url);
+    let request = InvokeRequest {
+        cmd,
+        callback: CallbackFn(0),
+        error: CallbackFn(0),
+        url,
+        body,
+        headers,
+        invoke_key: app.invoke_key().to_string(),
+    };
+    let (tx, rx) = oneshot::channel::<InvokeResponse>();
+    let dispatch = webview.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            dispatch.on_message(
+                request,
+                Box::new(move |_webview: Webview<tauri::Wry>, _cmd: String, response: InvokeResponse, _callback: CallbackFn, _error: CallbackFn| {
+                    let _ = tx.send(response);
+                }),
+            );
+        })
+        .await;
+    });
+    match rx.await {
+        Ok(InvokeResponse::Ok(InvokeResponseBody::Json(text))) => {
+            json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": text})
+        }
+        Ok(InvokeResponse::Ok(InvokeResponseBody::Raw(bytes))) => json!({
+            "op": "invoke.res",
+            "id": id,
+            "ok": true,
+            "kind": "raw",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }),
+        Ok(InvokeResponse::Err(error)) => fail(error.0),
+        Err(_) => fail_text("目标机未返回结果".into()),
+    }
+}
+
+/// 把 payload 里的 `__CHANNEL__:<client cb id>` 换成本地合成 id，并登记回去的映射。
+fn rewrite_channels(host: &StarlinkHost, client_id: &str, value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            let Some(raw) = text.strip_prefix(CHANNEL_PREFIX) else { return };
+            let Ok(client_cb) = raw.parse::<u32>() else { return };
+            let synthetic = host.register_channel(client_id, client_cb);
+            *text = format!("{CHANNEL_PREFIX}{synthetic}");
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_channels(host, client_id, item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                rewrite_channels(host, client_id, item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn default_local_url() -> tauri::Url {
+    #[cfg(windows)]
+    let raw = "http://tauri.localhost/";
+    #[cfg(not(windows))]
+    let raw = "tauri://localhost/";
+    tauri::Url::parse(raw).expect("内置本地地址有效")
+}
+
+fn headers_to_json(headers: &HeaderMap) -> HashMap<String, Value> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), Value::String(value.to_string())))
+        })
+        .collect()
+}
+
+fn valid_event_name(event: &str) -> bool {
+    !event.is_empty()
+        && event.len() <= 128
+        && event
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'/' | b':' | b'_'))
+}
+
+async fn open_socket(
+    server: &str,
+    token: &str,
+    path: &str,
+    headers: Vec<(&'static str, String)>,
+) -> Result<WsSocket, String> {
+    if server.trim().is_empty() {
+        return Err("请先填写中转站地址".into());
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut request = client
+        .get(format!("{}{path}", server.trim_end_matches('/')))
+        .header("Authorization", format!("Bearer {token}"));
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    match crate::relay_socket::upgrade(request).await {
+        Ok(Some(socket)) => Ok(socket),
+        Ok(None) => Err("中转站未提供 Starlink 端点，请升级中转站".into()),
+        Err(error) => Err(map_handshake_error(error)),
+    }
+}
+
+fn map_handshake_error(error: String) -> String {
+    if let Some(status) = error
+        .split("HTTP ")
+        .nth(1)
+        .and_then(|rest| rest.trim().parse::<u16>().ok())
+    {
+        return match status {
+            401 => "目标机 token 无效或未授权".to_string(),
+            503 => "目标机不在线或未开启 Starlink".to_string(),
+            404 | 405 | 426 | 501 => "中转站未提供 Starlink 端点，请升级中转站".to_string(),
+            other => format!("连接 Starlink 失败：HTTP {other}"),
+        };
+    }
+    format!("连接 Starlink 失败：{error}")
+}
+
+fn encode_ws_msg(value: &Value) -> Result<Message, String> {
+    let raw = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    if raw.len() > MAX_FRAME_BYTES {
+        return Err("Starlink 帧超过 32 MiB".into());
+    }
+    if raw.len() < COMPRESS_MIN_BYTES {
+        return Ok(Message::Text(String::from_utf8_lossy(&raw).into_owned().into()));
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&raw).map_err(|error| error.to_string())?;
+    let compressed = encoder.finish().map_err(|error| error.to_string())?;
+    if compressed.len() > MAX_FRAME_BYTES {
+        return Err("Starlink 压缩帧超过 32 MiB".into());
+    }
+    Ok(Message::Binary(compressed.into()))
+}
+
+fn decode_ws_msg(message: Message) -> Result<Value, String> {
+    match message {
+        Message::Text(text) if text.len() <= MAX_FRAME_BYTES => {
+            serde_json::from_str(text.as_str()).map_err(|error| format!("Starlink 帧解析失败：{error}"))
+        }
+        Message::Binary(bytes) => {
+            let decoder = GzDecoder::new(&bytes[..]);
+            let mut raw = Vec::new();
+            // 限制解压上限，避免压缩炸弹把内存吃光。
+            decoder
+                .take((MAX_FRAME_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+                .map_err(|error| format!("Starlink 帧解压失败：{error}"))?;
+            if raw.len() > MAX_FRAME_BYTES {
+                return Err("Starlink 帧超过 32 MiB".into());
+            }
+            serde_json::from_slice(&raw).map_err(|error| format!("Starlink 帧解析失败：{error}"))
+        }
+        _ => Err("无效的 Starlink 帧".into()),
+    }
+}
+
+async fn read_asset(path: &str) -> Result<(String, Vec<u8>), String> {
+    const ALLOWED: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif"];
+    let file = std::path::Path::new(path);
+    let extension = file
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED.contains(&extension.as_str()) {
+        return Err("该文件类型不支持通过 Starlink 图片通道读取".into());
+    }
+    let metadata = std::fs::metadata(file).map_err(|error| format!("无法读取文件：{error}"))?;
+    if metadata.len() > ASSET_MAX_BYTES {
+        return Err("图片超过 20 MiB".into());
+    }
+    let bytes = tokio::task::spawn_blocking({
+        let path = file.to_path_buf();
+        move || std::fs::read(path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("无法读取文件：{error}"))?;
+    let mime = match extension.as_str() {
+        "svg" => "image/svg+xml".to_string(),
+        "ico" => "image/x-icon".to_string(),
+        "jpg" | "jpeg" => "image/jpeg".to_string(),
+        other => format!("image/{other}"),
+    };
+    Ok((mime, bytes))
+}
+
+// ---------------------------------------------------------------- 命令
+
+fn target_id(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    let digest = hasher.finalize();
+    digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn host_config(app: &AppHandle) -> Option<(String, String, String)> {
+    let state = app.state::<crate::AppState>();
+    let settings = state.settings.lock().unwrap();
+    if !settings.starlink_host_enabled {
+        return None;
+    }
+    let token = settings.relay_token.trim().to_string();
+    if token.is_empty() {
+        return None;
+    }
+    // 本机作为目标机：只连自己的团队中转站。starlink_server 是「我连别人」时记住的地址，
+    // 用它会把 host 挂到错误的服务器上。
+    let server = crate::relay::resolve_relay_server(&settings.relay_server);
+    if server.is_empty() {
+        return None;
+    }
+    let name = crate::relay::relay_display_name(&settings);
+    Some((server, token, name))
+}
+
+/// 本机 host 服务：只在开启且配了团队 token 时连中转站，断线退避重连。
+pub fn start_host(app: AppHandle) {
+    let state = app.state::<StarlinkState>().host.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut attempt = 0usize;
+        loop {
+            let Some((server, token, name)) = host_config(&app) else {
+                state.set_connected(&app, false, "");
+                {
+                    let mut status = state.status.lock().unwrap();
+                    status.last_error = None;
+                }
+                state.notify.notified().await;
+                attempt = 0;
+                continue;
+            };
+            match state.run(&app, &server, &token, &name).await {
+                Ok(()) => attempt = 0,
+                Err(error) => {
+                    state.set_error(&app, error);
+                    attempt += 1;
+                }
+            }
+            let delay = RECONNECT_DELAYS_SECS[attempt.min(RECONNECT_DELAYS_SECS.len() - 1)];
+            tokio::select! {
+                _ = state.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub fn starlink_status(app: AppHandle) -> StarlinkStatus {
+    app.state::<StarlinkState>().client.status(&app)
+}
+
+#[tauri::command]
+pub async fn starlink_connect(app: AppHandle, server: String, token: String) -> Result<StarlinkStatus, String> {
+    let server = crate::relay::resolve_relay_server(server.trim());
+    let token = token.trim().to_string();
+    if server.is_empty() {
+        return Err("请先填写 Starlink 中转站地址".into());
+    }
+    if token.is_empty() {
+        return Err("请先填写目标机的团队 Token".into());
+    }
+    let client = app.state::<StarlinkState>().client.clone();
+    let status = client.connect(&app, server.clone(), token).await?;
+    // 记住中转地址：与本机 relay_server 相同时不必单独存（空 = 回退 relay_server）。
+    {
+        let state = app.state::<crate::AppState>();
+        let mut settings = state.settings.lock().unwrap();
+        let same_as_relay = crate::relay::resolve_relay_server(&settings.relay_server) == server;
+        let next = if same_as_relay { String::new() } else { server };
+        if settings.starlink_server != next {
+            settings.starlink_server = next;
+            settings.save(&state.config_dir);
+        }
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn starlink_disconnect(app: AppHandle) -> StarlinkStatus {
+    let state = app.state::<StarlinkState>();
+    state.client.shutdown_session(&app);
+    state.client.status(&app)
+}
+
+#[tauri::command]
+pub fn starlink_set_host_enabled(app: AppHandle, enabled: bool) -> Result<StarlinkStatus, String> {
+    let state = app.state::<StarlinkState>();
+    {
+        let app_state = app.state::<crate::AppState>();
+        let mut settings = app_state.settings.lock().unwrap();
+        if settings.starlink_host_enabled != enabled {
+            settings.starlink_host_enabled = enabled;
+            settings.save(&app_state.config_dir);
+        }
+    }
+    state.host.notify_config_changed();
+    Ok(state.client.status(&app))
+}
+
+#[tauri::command]
+pub fn starlink_subscribe(app: AppHandle, event: String) -> Result<(), String> {
+    app.state::<StarlinkState>().client.subscribe(&event)
+}
+
+#[tauri::command]
+pub fn starlink_unsubscribe(app: AppHandle, event: String) {
+    app.state::<StarlinkState>().client.unsubscribe(&event);
+}
+
+#[tauri::command]
+pub fn starlink_emit(app: AppHandle, event: String, payload: Option<Value>) -> Result<(), String> {
+    app.state::<StarlinkState>()
+        .client
+        .emit(&event, payload.unwrap_or(Value::Null))
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDirEntry {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDirShortcut {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDirListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<RemoteDirEntry>,
+    pub shortcuts: Vec<RemoteDirShortcut>,
+    pub home: String,
+}
+
+/// 浏览**目标机**的目录：A 端远程选目录时用它。
+#[tauri::command]
+pub fn starlink_browse_dir(state: State<'_, crate::AppState>, path: Option<String>) -> Result<RemoteDirListing, String> {
+    let projects = state.projects.lock().unwrap().projects.clone();
+    browse_dir(path.as_deref(), &projects)
+}
+
+fn browse_dir(path: Option<&str>, projects: &[String]) -> Result<RemoteDirListing, String> {
+    let home = user_home();
+    let target = path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&home));
+    let mut entries = Vec::new();
+    let listing = std::fs::read_dir(&target).map_err(|error| format!("无法读取目录 {}：{error}", target.display()))?;
+    for entry in listing.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        entries.push(RemoteDirEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path: entry.path().display().to_string(),
+        });
+    }
+    entries.sort_by_key(|entry| entry.name.to_lowercase());
+    let mut shortcuts = Vec::new();
+    if !home.is_empty() {
+        shortcuts.push(RemoteDirShortcut {
+            label: "主目录".into(),
+            path: home.clone(),
+        });
+    }
+    for root in root_shortcuts() {
+        shortcuts.push(root);
+    }
+    let mut seen: HashSet<String> = shortcuts.iter().map(|item| item.path.to_lowercase()).collect();
+    for project in projects {
+        if seen.insert(project.to_lowercase()) {
+            shortcuts.push(RemoteDirShortcut {
+                label: project.rsplit(['\\', '/']).next().unwrap_or(project).to_string(),
+                path: project.clone(),
+            });
+        }
+    }
+    Ok(RemoteDirListing {
+        path: target.display().to_string(),
+        parent: target.parent().map(|parent| parent.display().to_string()),
+        entries,
+        shortcuts,
+        home,
+    })
+}
+
+fn user_home() -> String {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default()
+}
+
+fn root_shortcuts() -> Vec<RemoteDirShortcut> {
+    #[cfg(windows)]
+    {
+        ('A'..='Z')
+            .filter_map(|letter| {
+                let path = format!("{letter}:\\");
+                std::path::Path::new(&path)
+                    .exists()
+                    .then(|| RemoteDirShortcut {
+                        label: format!("{letter}:"),
+                        path,
+                    })
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec![RemoteDirShortcut {
+            label: "/".into(),
+            path: "/".into(),
+        }]
+    }
+}
+
+/// 原生 asset 协议把路径放在 URI path 里（Windows 为 `http://asset.localhost/...`）。
+/// 只去掉最前面那个 URL 路径斜杠：Unix 绝对路径自身也以 `/` 开头，全剔就会变成相对路径。
+pub fn decode_asset_path(uri_path: &str) -> String {
+    percent_decode(uri_path.strip_prefix('/').unwrap_or(uri_path))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_names_match_tauri_rules() {
+        assert!(valid_event_name("chat:delta"));
+        assert!(valid_event_name("session-shortcut:new-session"));
+        assert!(!valid_event_name(""));
+        assert!(!valid_event_name("bad name"));
+        assert!(!valid_event_name(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn channel_ids_are_rewritten_recursively() {
+        let host = StarlinkHost::new();
+        let mut payload = json!({
+            "channel": "__CHANNEL__:17",
+            "nested": {"list": ["plain", "__CHANNEL__:42"]},
+            "number": 7,
+        });
+        rewrite_channels(&host, "client-a", &mut payload);
+        let first = payload["channel"].as_str().unwrap();
+        let second = payload["nested"]["list"][1].as_str().unwrap();
+        assert_eq!(first, format!("{CHANNEL_PREFIX}{SYNTHETIC_CHANNEL_BASE}"));
+        assert_eq!(second, format!("{CHANNEL_PREFIX}{}", SYNTHETIC_CHANNEL_BASE + 1));
+        assert_eq!(payload["nested"]["list"][0], "plain");
+        let channels = host.channels.lock().unwrap();
+        assert_eq!(channels[&SYNTHETIC_CHANNEL_BASE].client_cb, 17);
+        assert_eq!(channels[&(SYNTHETIC_CHANNEL_BASE + 1)].client_id, "client-a");
+    }
+
+    #[test]
+    fn frames_round_trip_and_compress() {
+        let small = json!({"op": "event", "payload": 1});
+        let message = encode_ws_msg(&small).unwrap();
+        assert!(matches!(message, Message::Text(_)));
+        assert_eq!(decode_ws_msg(message).unwrap(), small);
+
+        let large = json!({"op": "event", "payload": "x".repeat(8192)});
+        let message = encode_ws_msg(&large).unwrap();
+        let Message::Binary(bytes) = &message else { panic!("大帧必须是 gzip 二进制") };
+        assert!(bytes.len() < 4096);
+        assert_eq!(decode_ws_msg(message).unwrap(), large);
+    }
+
+    #[test]
+    fn local_only_commands_stay_on_the_frontend_machine() {
+        for cmd in ["starlink_status", "start_window_drag", "clipboard_image", "read_local_attachment"] {
+            assert!(LOCAL_ONLY_COMMANDS.contains(&cmd), "{cmd} 必须留在 A 本机");
+        }
+        // 目录浏览必须在目标机上跑，其余业务命令全部转发。
+        assert!(!LOCAL_ONLY_COMMANDS.contains(&"starlink_browse_dir"));
+        assert!(!LOCAL_ONLY_COMMANDS.contains(&"get_status"));
+    }
+
+    #[test]
+    fn asset_paths_are_percent_decoded() {
+        assert_eq!(decode_asset_path("/C%3A%5CUsers%5Ca%20b.png"), "C:\\Users\\a b.png");
+        assert_eq!(decode_asset_path("/tmp/x.png"), "tmp/x.png");
+        // Unix 绝对路径不能把开头的斜杠吃掉
+        assert_eq!(decode_asset_path("//tmp/x.png"), "/tmp/x.png");
+        assert_eq!(decode_asset_path("/bad%2"), "bad%2");
+    }
+
+    #[test]
+    fn handshake_errors_are_explained() {
+        assert_eq!(map_handshake_error("WS 握手返回 HTTP 401".into()), "目标机 token 无效或未授权");
+        assert_eq!(map_handshake_error("WS 握手返回 HTTP 503".into()), "目标机不在线或未开启 Starlink");
+    }
+
+    #[test]
+    fn browse_dir_lists_only_directories() {
+        let root = std::env::temp_dir().join(format!("nova-starlink-{}", std::process::id()));
+        let child = root.join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(root.join("file.txt"), b"x").unwrap();
+        let listing = browse_dir(Some(root.to_str().unwrap()), &["/proj/demo".to_string()]).unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "sub");
+        assert_eq!(listing.entries[0].path, child.display().to_string());
+        assert_eq!(listing.parent, root.parent().map(|path| path.display().to_string()));
+        assert!(listing.shortcuts.iter().any(|item| item.path == "/proj/demo"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

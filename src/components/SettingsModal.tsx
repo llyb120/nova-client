@@ -5,6 +5,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
+import { connectStarlink, disconnectStarlink, refreshStarlinkStatus, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
 import { getThemeMeta, visibleThemeSeries, visibleThemes, type ThemePref } from "../themes";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
@@ -176,6 +177,7 @@ export type SettingsTab =
   | "instructions"
   | "appearance"
   | "team"
+  | "starlink"
   | "worktree"
   | "skills"
   | "env"
@@ -194,6 +196,7 @@ const TABS: { id: SettingsTab; name: string; group: string }[] = [
   { id: "jianlai", name: "剑来", group: "工具与协作" },
   { id: "worktree", name: "Worktree", group: "工具与协作" },
   { id: "team", name: "团队", group: "工具与协作" },
+  { id: "starlink", name: "Starlink", group: "工具与协作" },
   { id: "advanced", name: "高级选项", group: "高级" },
   { id: "env", name: "环境变量", group: "高级" },
   { id: "usage", name: "用量统计", group: "" },
@@ -765,6 +768,54 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   };
   const [verifying, setVerifying] = createSignal(false);
   const [verifyMsg, setVerifyMsg] = createSignal("");
+
+  // Starlink：连接目标机（A 侧）+ 本机服务开关（B 侧）。全部走本机 starlink_* 命令，
+  // 因此在已连接 B 的情况下也能稳定控制自己。
+  const [slServer, setSlServer] = createSignal(
+    // 已连目标机时优先带出当前实际用的地址，而不是目标机的 relayServer。
+    starlinkStatus().server || starlinkStatus().localStarlinkServer || starlinkStatus().localRelayServer || relayServer(),
+  );
+  const [slToken, setSlToken] = createSignal("");
+  const [slShowToken, setSlShowToken] = createSignal(false);
+  const [slBusy, setSlBusy] = createSignal(false);
+  const [slError, setSlError] = createSignal("");
+  const [slNotice, setSlNotice] = createSignal("");
+  const doStarlinkConnect = async () => {
+    const server = slServer().trim();
+    const token = slToken().trim();
+    if (!server) { setSlError("请先填写 Starlink 中转站地址。"); return; }
+    if (!token) { setSlError("请先填写目标机的团队 Token。"); return; }
+    setSlBusy(true);
+    setSlError("");
+    setSlNotice("正在验证并连接目标机…");
+    try {
+      await connectStarlink(server, token);
+    } catch (error) {
+      setSlNotice("");
+      setSlError(String(error));
+    } finally {
+      setSlBusy(false);
+    }
+  };
+  const doStarlinkDisconnect = async () => {
+    setSlBusy(true);
+    setSlError("");
+    try {
+      await disconnectStarlink();
+    } catch (error) {
+      setSlNotice("");
+      setSlError(String(error));
+      setSlBusy(false);
+    }
+  };
+  const toggleHostEnabled = async (enabled: boolean) => {
+    setSlError("");
+    try {
+      await setStarlinkHostEnabled(enabled);
+    } catch (error) {
+      setSlError(String(error));
+    }
+  };
   const [showLogs, setShowLogs] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const [restarting, setRestarting] = createSignal(false);
@@ -1122,6 +1173,10 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     relayServer: relayServer().trim(),
     relayToken: relayToken().trim(),
     relayGroups: relayGroups().trim(),
+    // Starlink 开关/地址由独立命令即时落盘，设置页只是展示：
+    // 激活时保留磁盘原值（否则保存会回滚目标机的配置），否则取本机 host 的实时状态。
+    starlinkHostEnabled: starlinkStatus().active ? (s?.starlinkHostEnabled ?? true) : starlinkStatus().host.enabled,
+    starlinkServer: starlinkStatus().active ? (s?.starlinkServer ?? "") : starlinkStatus().localStarlinkServer,
     remoteControlEnabled: remoteControlEnabled(),
     automationMcpSessionsEnabled: automationMcpEnabled(),
     showAutomationMcpSessions: showAutomationMcpSessions(),
@@ -1159,6 +1214,11 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     if (selected !== "team") return;
     void loadRoamingFolders();
     void refreshAutomationMcpStatus();
+  });
+
+  // 切到 Starlink 页时拉一次最新状态：本机接入数/错误可能在别处已经变了。
+  createEffect(tab, selected => {
+    if (selected === "starlink") void refreshStarlinkStatus();
   });
 
   createEffect(tab, selected => {
@@ -3344,6 +3404,12 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
 
           {/* ===== 团队 ===== */}
           <Show when={tab() === "team"}>
+            {/* Starlink 激活时这里的字段改的是目标机配置，先说清楚再让人动手。 */}
+            <Show when={starlinkStatus().active}>
+              <p class="starlink-note">
+                当前正在操作 {starlinkStatus().hostName || "目标机"}：下面的团队配置读写的是<b>目标机</b>。切换目标机或断开请到「设置 → Starlink」。
+              </p>
+            </Show>
             <div class="field">
               <span class="field-label">
                 团队 / 漫游中转站
@@ -3569,6 +3635,115 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </Show>
               </Show>
             </div>
+          </Show>
+
+          {/* ===== Starlink ===== */}
+          <Show when={tab() === "starlink"}>
+            <section class="settings-group">
+              <h3 class="settings-group-title">连接目标机</h3>
+              <p class="settings-group-desc">
+                用本机前端操作另一台 Nova：填对方机器的团队 Token，验证通过后整个界面（会话、文件、终端、设置）都改为操作对方后端。断开后回到本机。
+              </p>
+
+              <Show when={starlinkStatus().active}>
+                <div class="starlink-card on">
+                  <div class="starlink-card-head">
+                    <span class="starlink-card-title">
+                      <span class={`starlink-dot ${starlinkStatus().state}`} aria-hidden="true" /> Starlink · {starlinkStatus().hostName || "目标机"}
+                    </span>
+                    <button type="button" class="btn danger small" disabled={slBusy()} onClick={() => void doStarlinkDisconnect()}>
+                      {slBusy() ? "断开中…" : "断开并返回本机"}
+                    </button>
+                  </div>
+                  <span class="starlink-card-sub">
+                    目标版本：{starlinkStatus().hostVersion || "未知"}
+                    <br />
+                    中转站：{starlinkStatus().server}
+                    <br />
+                    连接状态：{starlinkStatus().state === "connected" ? "已连接" : starlinkStatus().state === "reconnecting" ? "重连中" : starlinkStatus().state}
+                    <Show when={starlinkStatus().lastError}>
+                      <span class="starlink-error">（{starlinkStatus().lastError}）</span>
+                    </Show>
+                  </span>
+                </div>
+              </Show>
+
+              <div class="field">
+                <span class="field-label">中转站地址</span>
+                <input
+                  class="field-input"
+                  value={slServer()}
+                  onInput={(e) => setSlServer(e.currentTarget.value)}
+                  placeholder={starlinkStatus().localRelayServer || RELAY_SERVER_PLACEHOLDER}
+                  disabled={slBusy()}
+                />
+                <span class="field-hint">默认与「团队」里的中转站一致；目标机在另一个中转站时才需要改。</span>
+              </div>
+
+              <label class="field">
+                <span class="field-label">目标机团队 Token</span>
+                <div class="relay-token-row">
+                  <input
+                    class="field-input"
+                    type={slShowToken() ? "text" : "password"}
+                    value={slToken()}
+                    onInput={(e) => setSlToken(e.currentTarget.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") void doStarlinkConnect(); }}
+                    placeholder="目标机「团队」页里的身份 token"
+                    disabled={slBusy()}
+                    autocomplete="off"
+                  />
+                  <button type="button" class="btn secondary small" onClick={() => setSlShowToken(!slShowToken())}>
+                    {slShowToken() ? "隐藏" : "显示"}
+                  </button>
+                </div>
+                <span class="field-hint">
+                  对方需要在「Starlink」里开启本机服务，并已配置可用的团队 token；两端必须连同一个中转站。
+                </span>
+              </label>
+
+              <div class="starlink-inline">
+                <button type="button" class="btn primary" disabled={slBusy() || !slToken().trim()} onClick={() => void doStarlinkConnect()}>
+                  {slBusy() ? "验证中…" : starlinkStatus().active ? "切换连接" : "验证并连接"}
+                </button>
+                <Show when={slNotice()}><span class="field-hint" style={{ margin: 0 }}>{slNotice()}</span></Show>
+              </div>
+              <Show when={slError()}><p class="starlink-error">{slError()}</p></Show>
+            </section>
+
+            <section class="settings-group">
+              <h3 class="settings-group-title">本机 Starlink 服务</h3>
+              <p class="settings-group-desc">
+                开启后，其他人用你的团队 Token 就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
+              </p>
+              <div class="starlink-card">
+                <div class="starlink-card-head">
+                  <label class="backend-switch">
+                    <input
+                      type="checkbox"
+                      checked={starlinkStatus().host.enabled}
+                      onChange={(e) => void toggleHostEnabled(e.currentTarget.checked)}
+                    />
+                    <span>允许其他 Nova 通过 Starlink 连接本机</span>
+                  </label>
+                  <span class="starlink-card-sub">
+                    {(() => {
+                      const host = starlinkStatus().host;
+                      if (!host.enabled) return "未开启";
+                      if (!host.hasToken) return "未配置团队 token";
+                      if (host.lastError) return `错误：${host.lastError}`;
+                      if (host.connected) return host.clients > 0 ? `已就绪 · ${host.clients} 台接入` : "已就绪 · 等待连接";
+                      return "正在连接中转站…";
+                    })()}
+                  </span>
+                </div>
+                <span class="starlink-card-sub">
+                  本机中转站：{starlinkStatus().localRelayServer || "未配置"}
+                  <br />
+                  开关即时保存并立即生效，不需重启；关闭会断掉现有接入。
+                </span>
+              </div>
+            </section>
           </Show>
 
           {/* ===== Worktree ===== */}

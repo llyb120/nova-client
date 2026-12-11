@@ -7,8 +7,9 @@ import { HomeView } from "./components/HomeView";
 import { ExclusiveChatMark } from "./components/ExclusiveChatMark";
 import { RoamRequestModal } from "./components/RoamRequestModal";
 import { OnboardingWizard, type OnboardingStep } from "./components/OnboardingWizard";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { ShareInboxModal } from "./components/ShareInboxModal";
+import { RemoteDirPickerModal } from "./components/RemoteDirPickerModal";
 import { Sidebar } from "./components/Sidebar";
 import { SignatureSplash } from "./components/SignatureSplash";
 import { UpdateModal } from "./components/UpdateModal";
@@ -19,6 +20,7 @@ import { scenesReady } from "./types";
 import { selectedChatText } from "./chatSelection";
 import { closeThread, dismissToast, initStore, openNewSession, openNextUnreadThread, setTheme, setView, state, toastPayloadSignal, type ToastPayload } from "./store";
 import { canAccessTheme } from "./themes";
+import { disconnectStarlink, starlinkStatus } from "./starlink/bridge";
 import { mountSessionShortcuts, setShortcutRecordingActive } from "./sessionShortcuts";
 import { syncWorkspaceOpen } from "./workspaceLayout";
 const TerminalSessionView = lazy(() => import("./components/TerminalSessionView"));
@@ -38,6 +40,17 @@ function SettingsLoadingModal(props: { onClose: () => void }) {
         </div>
         <div class="modal-body">
           <div class="field-hint">正在读取已保存配置…</div>
+          {/* 目标机离线时 settings 永远拉不回来，这里必须留一条断开出口。 */}
+          <Show when={starlinkStatus().active}>
+            <div class="starlink-card">
+              <span class="starlink-card-sub">
+                当前 Starlink 连着 {starlinkStatus().hostName || "目标机"}，配置尚未读取成功。
+              </span>
+              <button type="button" class="btn danger small" onClick={() => void disconnectStarlink().catch(() => {})}>
+                断开 Starlink 返回本机
+              </button>
+            </div>
+          </Show>
         </div>
       </div>
     </div>
@@ -121,6 +134,12 @@ function AppToastChip(props: { toast: ToastPayload }) {
 export default function App() {
   const currentIsTerminal = () => !!state.threads.find((thread) => thread.id === state.currentId)?.terminalThread;
   const [showSettings, setShowSettings] = createSignal(false);
+  // 点 Starlink 胶囊直接落到 Starlink 设置页。
+  const [settingsTab, setSettingsTab] = createSignal<SettingsTab | undefined>(undefined);
+  const openSettings = (tab?: SettingsTab) => {
+    setSettingsTab(tab);
+    setShowSettings(true);
+  };
   // 先决条件：三个场景都至少配置一个模型，否则启动即弹出不可关闭的新手引导（简易模式 / 手动模式）。
   // 用显式状态保存引导进度，避免简易模式写完场景模型后提前卸载后续的「安装 Chrome 扩展」提示页。
   const scenesMissing = () => !!state.settings && !scenesReady(state.settings.sceneModels);
@@ -201,10 +220,10 @@ export default function App() {
       {/* 全局星野：整扇窗口一张画布，压在应用层之下，暗色主题才出银河 */}
       <SkyBackdrop />
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
-      <TitleBar />
+      <TitleBar onOpenStarlinkSettings={() => openSettings("starlink")} />
       <div class="app-body">
         <Sidebar
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={() => openSettings()}
         onOpenAchievements={() => setShowAchievements(true)}
         onOpenUpdate={() => setShowUpdate(true)}
         onOpenInbox={() => setShowInbox(true)}
@@ -275,7 +294,7 @@ export default function App() {
           when={state.settings}
           fallback={<SettingsLoadingModal onClose={() => setShowSettings(false)} />}
         >
-          <SettingsModal onClose={() => setShowSettings(false)} onEnterSimpleMode={() => { setShowSettings(false); setOnboardingFlow("simple"); }} />
+          <SettingsModal onClose={() => setShowSettings(false)} initialTab={settingsTab()} onEnterSimpleMode={() => { setShowSettings(false); setOnboardingFlow("simple"); }} />
         </Show>
       </Show>
       <Show when={showAchievements()}>
@@ -285,6 +304,7 @@ export default function App() {
         <ShareInboxModal onClose={() => setShowInbox(false)} />
       </Show>
       <RoamRequestModal />
+      <RemoteDirPickerModal />
       <UpdateModal show={showUpdate()} onClose={() => setShowUpdate(false)} />
       <SignatureSplash />
       <AppToast />

@@ -550,6 +550,10 @@ export interface Settings {
   relayToken: string;
   /** 归属的群组（逗号/空格分隔，可多个）；只有相同群组的人能互相看到（空 = 默认群组） */
   relayGroups: string;
+  /** 允许其他 Nova 通过 Starlink 连接本机（默认开启，配了团队 token 即生效）。 */
+  starlinkHostEnabled?: boolean;
+  /** 最近一次用过的 Starlink 中转地址（空 = 回退 relayServer）。 */
+  starlinkServer?: string;
   /** 是否允许 server 端远程查看和控制本机会话（默认关闭） */
   remoteControlEnabled: boolean;
   /** 新建会话模型选择器中收藏的模型，键格式为 `<agentKind>:<modelId>` */

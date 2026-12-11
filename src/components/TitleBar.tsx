@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { Portal, type JSX } from "@solidjs/web";
 import { isSidebarCollapsed } from "../sidebarLayout";
+import { disconnectStarlink, starlinkStatus } from "../starlink/bridge";
 import { IconX } from "./icons";
 
 const appWindow = getCurrentWindow();
@@ -43,7 +44,7 @@ export function TitleBarPortal(props: { children: JSX.Element }) {
 }
 
 /** 自定义标题栏：左列承接侧栏品牌行（Sidebar Portal），右侧承接当前会话头部（ChatView Portal）。 */
-export function TitleBar() {
+export function TitleBar(props: { onOpenStarlinkSettings?: () => void }) {
   const [maximized, setMaximized] = createSignal(false);
 
   onSettled(() => {
@@ -135,6 +136,28 @@ export function TitleBar() {
         <div ref={setTitlebarTabs} class="titlebar-tabs" />
         <div ref={titlebarHost} class="titlebar-view" />
         <div ref={setTitlebarView} class="titlebar-staging" aria-hidden="true" inert />
+        {/* Starlink 激活时：一眼看出「现在操作的是别人的电脑」，并且随时能断开回本机。 */}
+        <Show when={starlinkStatus().active}>
+          <button
+            type="button"
+            class="starlink-pill"
+            title={`Starlink 已连接 ${starlinkStatus().hostName || starlinkStatus().targetId}（${starlinkStatus().server}）\n点击打开 Starlink 设置`}
+            onClick={() => props.onOpenStarlinkSettings?.()}
+          >
+            <span class={`starlink-dot ${starlinkStatus().state}`} aria-hidden="true" />
+            <span class="starlink-pill-label">
+              Starlink · {starlinkStatus().hostName || "目标机"}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="starlink-pill-off"
+            title="断开 Starlink，返回本机"
+            onClick={() => void disconnectStarlink().catch(() => {})}
+          >
+            断开
+          </button>
+        </Show>
         <div class="titlebar-window-controls">
           <button type="button" class="titlebar-window-btn" title="最小化" aria-label="最小化" onClick={() => void appWindow.minimize()}>
             <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M1.5 6h9" /></svg>

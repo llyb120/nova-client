@@ -288,6 +288,12 @@ pub struct Settings {
     /// 归属的群组（逗号/空格分隔，可多个）。只有相同群组的人才能在在线名单里看到彼此；
     /// 空 = 默认群组（与其他同样未配置群组的人互相可见，向后兼容）。
     pub relay_groups: String,
+    /// 允许其他 Nova 通过 Starlink 连接本机（用本机后端）。默认开启，配了团队 token 即生效。
+    #[serde(default = "default_true")]
+    pub starlink_host_enabled: bool,
+    /// 最近一次用过的 Starlink 中转地址（空 = 回退 relay_server）。
+    #[serde(default)]
+    pub starlink_server: String,
     /// 是否允许 server 端远程查看和控制本机会话；默认关闭。
     pub remote_control_enabled: bool,
     /// 新建会话模型选择器中收藏的模型，键格式为 `<agentKind>:<modelId>`。
@@ -390,6 +396,8 @@ impl Default for Settings {
             relay_server: DEFAULT_RELAY_SERVER.into(),
             relay_token: String::new(),
             relay_groups: String::new(),
+            starlink_host_enabled: true,
+            starlink_server: String::new(),
             remote_control_enabled: false,
             model_favorites: Vec::new(),
             session_shortcuts: Vec::new(),

@@ -369,6 +369,8 @@ fn set_config(key: &str, value: &str) -> Result<(), String> {
         }
     }
     settings.remote_control_enabled = true;
+    // 无头模式没有前端，只能靠 Starlink 被远端驱动，因此恒开 host。
+    settings.starlink_host_enabled = true;
     settings.save(&dir);
     save_server_file(&server)?;
     notify_runtime()?;
@@ -506,6 +508,7 @@ pub fn apply_settings(settings: &mut Settings) {
         return;
     }
     settings.remote_control_enabled = true;
+    settings.starlink_host_enabled = true;
     if let Ok(value) = std::env::var(ENV_RELAY_SERVER) {
         settings.relay_server = value;
     }

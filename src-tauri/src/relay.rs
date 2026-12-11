@@ -3252,7 +3252,7 @@ pub async fn probe_relay(server: &str, token: &str, groups: &str) -> Result<i64,
     Ok(online)
 }
 
-fn relay_display_name(s: &Settings) -> String {
+pub(crate) fn relay_display_name(s: &Settings) -> String {
     if let Some(name) = relay_token_username(&s.relay_token) {
         return name.to_string();
     }

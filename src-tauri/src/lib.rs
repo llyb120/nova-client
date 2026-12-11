@@ -37,6 +37,7 @@ pub(crate) mod settings;
 mod signature;
 mod skills;
 mod sleep_inhibitor;
+mod starlink;
 mod sys_notify;
 mod taskbar_status;
 mod threads;
@@ -4576,9 +4577,16 @@ async fn apply_runtime_settings(
             || s.automation_mcp_port != settings.automation_mcp_port
             || s.automation_mcp_token != settings.automation_mcp_token;
         let sync_automation_mcp = automation_mcp_changed.then(|| settings.clone());
+        let starlink_endpoint_changed = s.starlink_host_enabled != settings.starlink_host_enabled
+            || s.relay_server != settings.relay_server
+            || s.relay_token != settings.relay_token;
         *s = settings;
         if persist {
             s.save(&state.config_dir);
+        }
+        if starlink_endpoint_changed {
+            // 开关/token/地址变了：唤醒 host supervisor 立即断开重连或停掉。
+            app.state::<starlink::StarlinkState>().host.notify_config_changed();
         }
         (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp)
     };
@@ -5166,8 +5174,27 @@ pub fn run() {
     }
 
     let terminals = workspace_terminal::TerminalManager::default();
+    // Starlink：A 机（client）拦截 invoke 转发到 B 机；B 机（host）用 channel_interceptor
+    // 把远端 channel 推回去，并用 starlink-asset 协议回传目标机图片。
+    let starlink_state = starlink::StarlinkState::new();
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init())
-        .manage(terminals.clone());
+        .manage(terminals.clone())
+        .manage(starlink_state.clone())
+        .channel_interceptor({
+            let host = starlink_state.host.clone();
+            move |_webview, callback, index, body| host.intercept_channel(callback, index, body)
+        })
+        .register_asynchronous_uri_scheme_protocol("starlink-asset", {
+            let client = starlink_state.client.clone();
+            move |_context, request, responder| {
+                let path = starlink::decode_asset_path(request.uri().path());
+                // 闭包是 Fn（会被多次调用），每次请求都要单独持有一份 Arc。
+                let client = client.clone();
+                tauri::async_runtime::spawn(async move {
+                    responder.respond(client.handle_asset_protocol(path).await);
+                });
+            }
+        });
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
 
@@ -5409,6 +5436,8 @@ pub fn run() {
             taskbar_status::start(app.handle());
             // 连接中转站（未配置 token 时内部直接返回）
             relay.restart();
+            // Starlink 本机 host：开关打开且配了团队 token 时连中转站等远端接入。
+            starlink::start_host(app.handle().clone());
             // server 侧远程会话：空闲只做命令长轮询；运行中按全量 + 增量同步。
             remote::start(app.handle().clone());
             layout::start(app.handle().clone());
@@ -5488,7 +5517,11 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler({
+            let client = starlink_state.client.clone();
+            // Starlink 激活时先把 main webview 的 invoke 转发给目标机；未命中再交回本机命令表。
+            let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
+                Box::new(tauri::generate_handler![
             meteor::meteor_open,
             meteor::meteor_context,
             meteor::meteor_submit,
@@ -5703,8 +5736,21 @@ pub fn run() {
             remove_skill,
             sync_skills,
             get_automation_mcp_status,
-            regenerate_automation_mcp_token
-        ])
+            regenerate_automation_mcp_token,
+            starlink::starlink_status,
+            starlink::starlink_connect,
+            starlink::starlink_disconnect,
+            starlink::starlink_set_host_enabled,
+            starlink::starlink_subscribe,
+            starlink::starlink_unsubscribe,
+            starlink::starlink_emit,
+            starlink::starlink_browse_dir
+        ]);
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| match client.maybe_forward_invoke(invoke) {
+                Ok(()) => true,
+                Err(invoke) => handler(invoke),
+            }
+        })
         .build(context)
         .expect("Nova 启动失败")
         .run(|app, event| {
