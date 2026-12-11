@@ -121,6 +121,14 @@ pub struct AntigravityAccountsImportResult {
     pub updated_account_ids: Vec<String>,
 }
 
+/// 导出结果 + JSON 文本：Starlink 下 A 机拿它写本地文件，非 Starlink 也可能用内容直传。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityAccountsContent {
+    pub result: AntigravityAccountsExportResult,
+    pub content: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 struct ExportedAccountEntry {
@@ -970,6 +978,17 @@ impl AccountManager {
         account_ids: &[String],
         path: &Path,
     ) -> Result<AntigravityAccountsExportResult, String> {
+        let (mut result, body) = self.export_accounts_to_json(account_ids)?;
+        Self::write_bundle_file(path, &body)?;
+        result.path = path.to_string_lossy().into_owned();
+        Ok(result)
+    }
+
+    /// 导出为 JSON 文本（不落盘）：Starlink 下由 A 机负责写成自己的文件。
+    pub fn export_accounts_to_json(
+        &self,
+        account_ids: &[String],
+    ) -> Result<(AntigravityAccountsExportResult, String), String> {
         if !self.creds.is_supported() {
             return Err("当前系统不支持读取系统凭据库，无法导出反重力账号".into());
         }
@@ -1054,14 +1073,17 @@ impl AccountManager {
         };
         let body = serde_json::to_string_pretty(&bundle)
             .map_err(|e| format!("序列化导出包失败：{e}"))?;
-        Self::write_bundle_file(path, &body)?;
 
-        Ok(AntigravityAccountsExportResult {
-            exported_count: bundle.accounts.len(),
-            skipped_count,
-            warnings,
-            path: path.to_string_lossy().into_owned(),
-        })
+        Ok((
+            AntigravityAccountsExportResult {
+                exported_count: bundle.accounts.len(),
+                skipped_count,
+                warnings,
+                // 具体路径由调用方决定（落盘或跨机回传）。
+                path: String::new(),
+            },
+            body,
+        ))
     }
 
     /// 从导出的 JSON 文件批量导入 Antigravity 账号并写入本机凭据库。
@@ -1069,9 +1091,6 @@ impl AccountManager {
         &self,
         path: &Path,
     ) -> Result<AntigravityAccountsImportResult, String> {
-        if !self.creds.is_supported() {
-            return Err("当前系统不支持写入系统凭据库，无法导入反重力账号".into());
-        }
         let meta = std::fs::metadata(path).map_err(|e| format!("无法读取导入文件：{e}"))?;
         if !meta.is_file() {
             return Err("导入路径不是有效文件".into());
@@ -1080,6 +1099,20 @@ impl AccountManager {
             return Err("导入文件体积过大（超过 4MB 上限）".into());
         }
         let raw = std::fs::read(path).map_err(|e| format!("读取导入文件失败：{e}"))?;
+        self.import_accounts_from_json(&raw)
+    }
+
+    /// 从 JSON 字节导入（Starlink 下内容由 A 机从自己的文件读出）。
+    pub fn import_accounts_from_json(
+        &self,
+        raw: &[u8],
+    ) -> Result<AntigravityAccountsImportResult, String> {
+        if !self.creds.is_supported() {
+            return Err("当前系统不支持写入系统凭据库，无法导入反重力账号".into());
+        }
+        if raw.len() > MAX_IMPORT_FILE_BYTES {
+            return Err("导入文件体积过大（超过 4MB 上限）".into());
+        }
         let bundle: AccountExportBundle =
             serde_json::from_slice(&raw).map_err(|e| format!("导入文件 JSON 格式无效：{e}"))?;
         if bundle.format != EXPORT_BUNDLE_FORMAT {

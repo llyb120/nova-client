@@ -44,6 +44,8 @@ const SYNTHETIC_CHANNEL_BASE: u32 = 0x8000_0000;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const COMPRESS_MIN_BYTES: usize = 1024;
 const ASSET_MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// 跨机传输的单文件上限（base64 后仍要能装进一帧）。
+const LOCAL_FILE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 const RECONNECT_DELAYS_SECS: [u64; 4] = [1, 2, 5, 10];
@@ -70,6 +72,9 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "take_restore_thread",
     "signature_pending",
     "meteor_set_shortcut_recording",
+    // 跨机文件读写：原生文件框在 A，字节必须在 A 落盘/读取。
+    "starlink_read_local_file",
+    "starlink_write_local_file",
 ];
 
 type WsSocket = WebSocketStream<reqwest::Upgraded>;
@@ -1157,6 +1162,65 @@ fn headers_to_json(headers: &HeaderMap) -> HashMap<String, Value> {
         .collect()
 }
 
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFilePayload {
+    pub name: String,
+    pub data_base64: String,
+}
+
+/// 读 A 本机文件为 base64（Starlink 下 Skills zip / 账号导入等原始文件在 A 机）。
+#[tauri::command]
+pub async fn starlink_read_local_file(
+    webview: tauri::Webview,
+    path: String,
+) -> Result<LocalFilePayload, String> {
+    use base64::Engine as _;
+    crate::workspace_terminal::require_main(&webview)?;
+    let file = std::path::PathBuf::from(path);
+    let metadata = std::fs::metadata(&file).map_err(|error| format!("无法读取文件：{error}"))?;
+    if !metadata.is_file() {
+        return Err("该路径不是普通文件".into());
+    }
+    if metadata.len() > LOCAL_FILE_MAX_BYTES {
+        return Err("文件超过 20 MiB，无法经 Starlink 传输".into());
+    }
+    let name = file
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&file))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("无法读取文件：{error}"))?;
+    Ok(LocalFilePayload {
+        name,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+/// 把 base64 内容写到 A 本机文件（原子写，避免半截文件）。
+#[tauri::command]
+pub async fn starlink_write_local_file(
+    webview: tauri::Webview,
+    path: String,
+    data_base64: String,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    crate::workspace_terminal::require_main(&webview)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|error| format!("文件内容解码失败：{error}"))?;
+    if bytes.len() as u64 > LOCAL_FILE_MAX_BYTES {
+        return Err("文件超过 20 MiB，无法经 Starlink 传输".into());
+    }
+    let target = std::path::PathBuf::from(path);
+    tokio::task::spawn_blocking(move || crate::thread_storage::atomic_write(&target, &bytes))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 fn valid_event_name(event: &str) -> bool {
     !event.is_empty()
         && event.len() <= 128
@@ -1357,15 +1421,22 @@ pub async fn starlink_connect(app: AppHandle, server: String, token: String) -> 
     let client = app.state::<StarlinkState>().client.clone();
     let status = client.connect(&app, server.clone(), token).await?;
     // 记住中转地址：与本机 relay_server 相同时不必单独存（空 = 回退 relay_server）。
-    {
+    let updated = {
         let state = app.state::<crate::AppState>();
         let mut settings = state.settings.lock().unwrap();
         let same_as_relay = crate::relay::resolve_relay_server(&settings.relay_server) == server;
         let next = if same_as_relay { String::new() } else { server };
-        if settings.starlink_server != next {
+        if settings.starlink_server == next {
+            None
+        } else {
             settings.starlink_server = next;
             settings.save(&state.config_dir);
+            Some(settings.clone())
         }
+    };
+    // emit 必须在锁外：监听方会回读 settings，持锁广播就是死锁。
+    if let Some(updated) = updated {
+        let _ = tauri::Emitter::emit(&app, "settings:changed", &updated);
     }
     Ok(status)
 }
@@ -1382,10 +1453,19 @@ pub fn starlink_set_host_enabled(app: AppHandle, enabled: bool) -> Result<Starli
     let state = app.state::<StarlinkState>();
     {
         let app_state = app.state::<crate::AppState>();
-        let mut settings = app_state.settings.lock().unwrap();
-        if settings.starlink_host_enabled != enabled {
-            settings.starlink_host_enabled = enabled;
-            settings.save(&app_state.config_dir);
+        let changed = {
+            let mut settings = app_state.settings.lock().unwrap();
+            if settings.starlink_host_enabled == enabled {
+                None
+            } else {
+                settings.starlink_host_enabled = enabled;
+                settings.save(&app_state.config_dir);
+                Some(settings.clone())
+            }
+        };
+        // 本机 state.settings 与前端保持同步：开关属于 settings 的一部分。
+        if let Some(updated) = changed {
+            let _ = app.emit("settings:changed", &updated);
         }
     }
     state.host.notify_config_changed();
@@ -1595,7 +1675,15 @@ mod tests {
 
     #[test]
     fn local_only_commands_stay_on_the_frontend_machine() {
-        for cmd in ["starlink_status", "start_window_drag", "clipboard_image", "read_local_attachment"] {
+        for cmd in [
+            "starlink_status",
+            "start_window_drag",
+            "clipboard_image",
+            "read_local_attachment",
+            // 跨机文件读写：原生文件框在 A，字节必须在 A 落盘/读取。
+            "starlink_read_local_file",
+            "starlink_write_local_file",
+        ] {
             assert!(LOCAL_ONLY_COMMANDS.contains(&cmd), "{cmd} 必须留在 A 本机");
         }
         // 目录浏览必须在目标机上跑，其余业务命令全部转发。

@@ -6,6 +6,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand_core::{OsRng, RngCore};
+use tauri::Emitter;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -231,13 +232,17 @@ pub fn vault_list() -> Result<Vec<Value>, String> {
 }
 
 #[tauri::command]
-pub fn vault_save(entry: Value) -> Result<Value, String> {
-    save(&entry)
+pub fn vault_save(app: tauri::AppHandle, entry: Value) -> Result<Value, String> {
+    let saved = save(&entry)?;
+    let _ = app.emit("vault:changed", serde_json::json!({}));
+    Ok(saved)
 }
 
 #[tauri::command]
-pub fn vault_delete(id: String) -> Result<(), String> {
-    delete(&id)
+pub fn vault_delete(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    delete(&id)?;
+    let _ = app.emit("vault:changed", serde_json::json!({}));
+    Ok(())
 }
 
 #[cfg(test)]

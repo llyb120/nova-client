@@ -18,7 +18,8 @@ pub mod sidecar;
 pub mod unlock;
 
 pub use accounts::{
-    AntigravityAccountsExportResult, AntigravityAccountsImportResult, AntigravityAccountsSnapshot,
+    AntigravityAccountsContent, AntigravityAccountsExportResult, AntigravityAccountsImportResult,
+    AntigravityAccountsSnapshot,
 };
 pub use core::quota::AntigravityQuotaSnapshot;
 pub use runtime::AntigravityRuntime;

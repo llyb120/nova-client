@@ -1344,9 +1344,10 @@ mod roaming_folder_selection_tests {
 }
 
 #[tauri::command]
-fn remove_project(state: State<'_, AppState>, cwd: String) {
+fn remove_project(app: tauri::AppHandle, state: State<'_, AppState>, cwd: String) {
     state.projects.lock().unwrap().remove(&cwd);
     state.relay.publish_folders();
+    let _ = app.emit("projects:changed", json!({}));
 }
 
 fn clean_frontmatter_value(value: &str) -> String {
@@ -1760,6 +1761,29 @@ async fn import_antigravity_accounts(
         .antigravity
         .import_accounts(std::path::Path::new(&path))
         .await
+}
+
+/// 导出账号为 JSON 文本：Starlink 下由 A 机负责写成自己的文件。
+#[tauri::command]
+async fn export_antigravity_accounts_content(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    account_ids: Vec<String>,
+) -> Result<antigravity::AntigravityAccountsContent, String> {
+    workspace_terminal::require_main(&webview)?;
+    let (result, content) = state.antigravity.export_accounts_content(&account_ids).await?;
+    Ok(antigravity::AntigravityAccountsContent { result, content })
+}
+
+/// 从 JSON 文本导入（内容由 A 机从它自己的文件读出）。
+#[tauri::command]
+async fn import_antigravity_accounts_content(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    content: String,
+) -> Result<antigravity::AntigravityAccountsImportResult, String> {
+    workspace_terminal::require_main(&webview)?;
+    state.antigravity.import_accounts_content(&content).await
 }
 
 #[tauri::command]
@@ -2267,6 +2291,7 @@ fn remove_worktree(
     state.projects.lock().unwrap().remove(&rec.path);
     state.relay.publish_folders();
     let _ = app.emit("projects:changed", json!({}));
+    let _ = app.emit("worktrees:changed", json!({}));
     Ok(())
 }
 
@@ -3609,6 +3634,7 @@ fn generate_thread_title(state: State<'_, AppState>, thread_id: String, prompt: 
 
 #[tauri::command]
 fn set_thread_model(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     thread_id: String,
     model: Option<String>,
@@ -3635,48 +3661,58 @@ fn set_thread_model(
     } else if !was_running && agent_kind == AgentKind::Lyra {
         state.lyra.forget_session_of_thread(&thread_id);
     }
+    let _ = app.emit(acp::EV_THREADS, json!({}));
     Ok(())
 }
 
 #[tauri::command]
 fn set_thread_mode(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     thread_id: String,
     mode: Option<String>,
 ) -> Result<(), String> {
     let is_guest;
+    let saved;
     {
         let mut store = state.store.lock().unwrap();
         let thread = store.get_mut(&thread_id).ok_or("线程不存在")?;
         thread.mode = mode.filter(|s| !s.is_empty());
         is_guest = thread.is_roaming_guest();
+        saved = thread.mode.clone();
         store.save();
     }
     if is_guest {
         state.relay.guest_sync_config(&thread_id);
     }
+    let _ = app.emit("thread:meta-changed", json!({ "threadId": thread_id, "mode": saved }));
     Ok(())
 }
 
 #[tauri::command]
 fn set_thread_reasoning_effort(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     thread_id: String,
     reasoning_effort: Option<String>,
 ) -> Result<(), String> {
     if state.settings.lock().unwrap().simple_mode { return Err("简易模式的模型档位由中转站管理".into()); }
+    let saved;
     {
         let mut store = state.store.lock().unwrap();
         let thread = store.get_mut(&thread_id).ok_or("线程不存在")?;
         thread.reasoning_effort = reasoning_effort.filter(|s| !s.is_empty());
+        saved = thread.reasoning_effort.clone();
         store.save();
     }
+    let _ = app.emit("thread:meta-changed", json!({ "threadId": thread_id, "reasoningEffort": saved }));
     Ok(())
 }
 
 /// 未读点由前端在轮次收尾时计数；计数必须随会话落盘，否则重启后未读会消失。
 #[tauri::command]
 fn set_thread_unread(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     thread_id: String,
     unread: u32,
@@ -3690,6 +3726,7 @@ fn set_thread_unread(
         thread.unread_turns = unread;
     }
     state.store.lock().unwrap().save_thread(&thread_id);
+    let _ = app.emit("thread:meta-changed", json!({ "threadId": thread_id, "unreadTurns": unread }));
     Ok(())
 }
 
@@ -3744,7 +3781,7 @@ fn set_thread_agent(
         if current_kind != agent_kind {
             return Err("会话正在运行，请等待当前轮结束后再切换后端".into());
         }
-        return set_thread_model(state, thread_id, model);
+        return set_thread_model(app, state, thread_id, model);
     }
     let changed;
     let old_kind: AgentKind;
@@ -3907,7 +3944,7 @@ async fn fetch_lyra_models(state: State<'_, AppState>, id: String, provider: Val
 
 /// 写回 config.jsonc 并立即重载。手写的 JSONC（含注释）首次被覆盖前备份为 config.jsonc.bak。
 #[tauri::command]
-fn save_lyra_config(state: State<'_, AppState>, config: Value) -> Result<(), String> {
+fn save_lyra_config(app: tauri::AppHandle, state: State<'_, AppState>, config: Value) -> Result<(), String> {
     if state.settings.lock().unwrap().simple_mode { return Err("简易模式下无法修改 Provider 配置".into()); }
     if !config.get("provider").is_some_and(Value::is_object) {
         return Err("Lyra 配置缺少 provider".into());
@@ -3928,6 +3965,7 @@ fn save_lyra_config(state: State<'_, AppState>, config: Value) -> Result<(), Str
     std::fs::write(&tmp, text).map_err(|e| format!("写入 Lyra 配置失败：{e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("写入 Lyra 配置失败：{e}"))?;
     state.lyra.notify_config_changed();
+    let _ = app.emit("lyra:config-changed", json!({}));
     Ok(())
 }
 
@@ -4027,18 +4065,40 @@ fn get_skills_dir(state: State<'_, AppState>) -> String {
 }
 
 #[tauri::command]
-fn install_skill(state: State<'_, AppState>, path: String) -> Result<skills::SkillInfo, String> {
-    skills::install_skill_path(&state.config_dir, Path::new(&path))
+fn install_skill(app: tauri::AppHandle, state: State<'_, AppState>, path: String) -> Result<skills::SkillInfo, String> {
+    let info = skills::install_skill_path(&state.config_dir, Path::new(&path))?;
+    let _ = app.emit("skills:changed", json!({}));
+    Ok(info)
 }
 
 #[tauri::command]
-fn remove_skill(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    skills::remove_skill(&state.config_dir, &name)
+fn install_skill_zip_bytes(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    _file_name: String,
+    data_base64: String,
+) -> Result<skills::SkillInfo, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|e| format!("skill 压缩包解码失败：{e}"))?;
+    let info = skills::install_skill_zip_bytes(&state.config_dir, &bytes)?;
+    let _ = app.emit("skills:changed", json!({}));
+    Ok(info)
 }
 
 #[tauri::command]
-fn sync_skills(state: State<'_, AppState>) -> Result<(), String> {
-    skills::sync_skills_to_backends(&state.config_dir)
+fn remove_skill(app: tauri::AppHandle, state: State<'_, AppState>, name: String) -> Result<(), String> {
+    skills::remove_skill(&state.config_dir, &name)?;
+    let _ = app.emit("skills:changed", json!({}));
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_skills(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    skills::sync_skills_to_backends(&state.config_dir)?;
+    let _ = app.emit("skills:changed", json!({}));
+    Ok(())
 }
 
 #[tauri::command]
@@ -4482,17 +4542,20 @@ fn get_global_agent_instructions(
 
 #[tauri::command]
 fn set_global_agent_instructions(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     content: String,
     enabled_agent_kinds: Vec<String>,
     triggers: Option<Vec<agent_config::PromptTrigger>>,
 ) -> Result<agent_config::GlobalAgentInstructions, String> {
-    agent_config::set_global_instructions(
+    let result = agent_config::set_global_instructions(
         &state.config_dir,
         &content,
         &enabled_agent_kinds,
         &triggers.unwrap_or_default(),
-    )
+    )?;
+    let _ = app.emit("instructions:changed", &result);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -4502,6 +4565,91 @@ async fn set_settings(
     settings: Settings,
 ) -> Result<(), String> {
     apply_runtime_settings(&app, settings, true, false).await
+}
+
+/// 只含界面偏好的部分更新：切主题、拖侧栏、收藏模型、无头浏览器/自动模式开关走这里。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiPreferencesPatch {
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    workspace_layout: Option<settings::WorkspaceLayoutPrefs>,
+    #[serde(default)]
+    model_favorites: Option<Vec<String>>,
+    #[serde(default)]
+    headless_browser_enabled: Option<bool>,
+    #[serde(default)]
+    auto_mode: Option<bool>,
+}
+
+/// 轻量原子更新界面偏好。
+///
+/// 刻意不复用 `apply_runtime_settings`：那会跑 meteor validate、全局热键重注册，
+/// 并与设置弹层正在提交的整份 Settings 争抢，导致刚切的主题被旧快照盖回去。
+#[tauri::command]
+fn patch_ui_preferences(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    patch: UiPreferencesPatch,
+) -> Result<Settings, String> {
+    let mut headless_changed: Option<bool> = None;
+    let mut changed = false;
+    let updated = {
+        let mut s = state.settings.lock().unwrap();
+        if let Some(theme) = patch.theme.filter(|theme| !theme.trim().is_empty()) {
+            if s.theme != theme {
+                s.theme = theme;
+                changed = true;
+            }
+        }
+        if let Some(layout) = patch.workspace_layout {
+            let layout = layout.normalized();
+            if s.workspace_layout.as_ref() != Some(&layout) {
+                s.workspace_layout = Some(layout);
+                changed = true;
+            }
+        }
+        if let Some(favorites) = patch.model_favorites {
+            // 去空去重，避免前端重复收藏把 settings.json 越写越长。
+            let mut seen = HashSet::new();
+            let favorites: Vec<String> = favorites
+                .into_iter()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+                .collect();
+            if s.model_favorites != favorites {
+                s.model_favorites = favorites;
+                changed = true;
+            }
+        }
+        if let Some(enabled) = patch.headless_browser_enabled {
+            if s.headless_browser_enabled != enabled {
+                s.headless_browser_enabled = enabled;
+                changed = true;
+                headless_changed = Some(enabled);
+            }
+        }
+        if let Some(enabled) = patch.auto_mode {
+            if s.auto_mode != enabled {
+                s.auto_mode = enabled;
+                changed = true;
+            }
+        }
+        if changed {
+            s.save(&state.config_dir);
+        }
+        s.clone()
+    };
+    // 无头开关要让浏览器运行时立即跟上（开/关都算）。
+    if let Some(enabled) = headless_changed {
+        browser::apply_headless(&app, enabled);
+    }
+    // 只有真的改了才广播：避免前端因为回声反复处理。
+    if changed {
+        let _ = app.emit("settings:changed", &updated);
+    }
+    Ok(updated)
 }
 
 /// Apply settings to the live runtime. The headless file watcher uses the same restart rules as
@@ -4537,7 +4685,7 @@ async fn apply_runtime_settings(
         settings.automation_mcp_token = uuid::Uuid::new_v4().to_string();
     }
     // 只有 agent 启动配置变化才需要重启进程；编辑器等本地偏好直接生效
-    let (restart_lyra, restart_antigravity, antigravity_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp) = {
+    let (restart_lyra, restart_antigravity, antigravity_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp, saved_settings) = {
         let mut s = state.settings.lock().unwrap();
         // 自定义环境变量：先应用（新启动的 agent 子进程继承），再做后续比较。
         settings.apply_custom_env_vars(&s.custom_env_vars);
@@ -4584,12 +4732,16 @@ async fn apply_runtime_settings(
         if persist {
             s.save(&state.config_dir);
         }
+        // 锁内克隆：锁外广播，避免监听方（含 Starlink 转发）回读时死锁。
+        let saved = s.clone();
         if starlink_endpoint_changed {
             // 开关/token/地址变了：唤醒 host supervisor 立即断开重连或停掉。
             app.state::<starlink::StarlinkState>().host.notify_config_changed();
         }
-        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp)
+        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp, saved)
     };
+    // 设置是跨机同步的一部分：本机前端和所有已接入的 Starlink 客户端都靠这个事件刷新。
+    let _ = app.emit("settings:changed", &saved_settings);
     if mcp_visibility_changed {
         let _ = app.emit(acp::EV_THREADS, json!({}));
     }
@@ -4815,7 +4967,7 @@ fn is_folder_roaming(state: State<'_, AppState>, cwd: String) -> bool {
 
 /// 切换某目录是否允许漫游，返回切换后的状态
 #[tauri::command]
-fn set_folder_roaming(state: State<'_, AppState>, cwd: String, allowed: bool) -> bool {
+fn set_folder_roaming(app: tauri::AppHandle, state: State<'_, AppState>, cwd: String, allowed: bool) -> bool {
     let cwd = if allowed {
         let Some(cwd) = restrict_roaming_folders_to_projects(state.inner(), vec![cwd])
             .into_iter()
@@ -4832,12 +4984,13 @@ fn set_folder_roaming(state: State<'_, AppState>, cwd: String, allowed: bool) ->
         roaming.set(&cwd, allowed);
     }
     state.relay.publish_folders();
+    let _ = app.emit("roaming:changed", current_roaming_project_folders(state.inner()));
     allowed
 }
 
 /// 批量替换允许漫游目录，设置页一次保存后只广播一遍。
 #[tauri::command]
-fn set_roaming_folders(state: State<'_, AppState>, folders: Vec<String>) -> Vec<String> {
+fn set_roaming_folders(app: tauri::AppHandle, state: State<'_, AppState>, folders: Vec<String>) -> Vec<String> {
     let normalized = restrict_roaming_folders_to_projects(state.inner(), folders);
     {
         let mut roaming = state.roaming.lock().unwrap();
@@ -4845,6 +4998,7 @@ fn set_roaming_folders(state: State<'_, AppState>, folders: Vec<String>) -> Vec<
         roaming.save();
     }
     state.relay.publish_folders();
+    let _ = app.emit("roaming:changed", current_roaming_project_folders(state.inner()));
     normalized
 }
 
@@ -5592,6 +5746,9 @@ pub fn run() {
             browser::chrome_dependency_status,
             browser::headless_browser_view,
             browser::headless_browser_open,
+            browser::headless_browser_control,
+            browser::headless_browser_new_tab,
+            browser::headless_browser_close_tab,
             tool_experience::knowledge_graph,
             jianpu::jianpu_toggle,
             jianpu::jianpu_status,
@@ -5744,7 +5901,14 @@ pub fn run() {
             starlink::starlink_subscribe,
             starlink::starlink_unsubscribe,
             starlink::starlink_emit,
-            starlink::starlink_browse_dir
+            starlink::starlink_browse_dir,
+            starlink::starlink_read_local_file,
+            starlink::starlink_write_local_file,
+            install_skill_zip_bytes,
+            patch_ui_preferences,
+            export_antigravity_accounts_content,
+            import_antigravity_accounts_content,
+            session_diagnostics::export_thread_diagnostics_bytes
         ]);
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| match client.maybe_forward_invoke(invoke) {
                 Ok(()) => true,

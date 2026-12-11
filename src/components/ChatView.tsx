@@ -3,6 +3,7 @@ import { createEffect, createMemo, createSignal, Errored, flush, For, lazy, onCl
 import { Portal } from "@solidjs/web";
 import { titlebarView, TitleBarPortal } from "./TitleBar";
 import { api } from "../ipc";
+import { isStarlinkActive } from "../starlink/bridge";
 import { workspaceLayout, setWorkspaceLayout } from "../workspaceLayout";
 import { buildTimeNotesPrompt } from "../builtinPrompts";
 import {
@@ -439,7 +440,13 @@ export function ChatView() {
         filters: [{ name: "ZIP 诊断包", extensions: ["zip"] }],
       });
       if (!path) return;
-      await api.exportThreadDiagnostics(threadId, path);
+      if (isStarlinkActive()) {
+        // 目标机组包后以 base64 回传，由 A 机写成本机文件（保存框选的是本机路径）。
+        const dataBase64 = await api.exportThreadDiagnosticsBytes(threadId);
+        await api.starlinkWriteLocalFile(path, dataBase64);
+      } else {
+        await api.exportThreadDiagnostics(threadId, path);
+      }
       await message(`会话已导出至：${path}\n包含本地会话记录、已保存的上下文及错误日志；分享前请检查敏感内容。`, { kind: "info" });
     } catch (error) {
       await message(String(error), { kind: "error" });

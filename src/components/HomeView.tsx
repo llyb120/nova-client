@@ -28,6 +28,7 @@ import {
   roamingPeers,
   sendPrompt,
   setHeadlessBrowserEnabled,
+  setAutoMode,
   state,
   takePendingNewSessionSeed,
   assertBuiltinPrompt,
@@ -119,11 +120,11 @@ export function HomeView() {
   const [terminalMenuId, setTerminalMenuId] = createSignal<string>();
   const simpleMode = () => !!state.settings?.simpleMode;
   // 自动模式：按提示词自动选择项目目录与场景模型；场景模型配置只在此模式下用于新会话。
-  const [auto, setAuto] = createSignal(localStorage.getItem(AUTO_MODE_KEY) === "1");
+  // 真相源是 settings.json（跨机同步）；settings 未就绪时先用本机缓存避免首帧闪烁。
+  const auto = () => state.settings ? Boolean(state.settings.autoMode) : localStorage.getItem(AUTO_MODE_KEY) === "1";
   const toggleAuto = (on: boolean) => {
     if (on) setTerminalMenuId(undefined);
-    setAuto(on);
-    localStorage.setItem(AUTO_MODE_KEY, on ? "1" : "0");
+    setAutoMode(on);
   };
   const [roam, setRoam] = createSignal<{ peer: Peer; folder: string } | null>(null);
   const terminalTargetId = () => !simpleMode() && !auto() && !roam() ? terminalMenuId() : undefined;

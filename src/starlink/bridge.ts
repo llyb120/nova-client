@@ -64,10 +64,31 @@ export function isStarlinkActive(): boolean {
   return starlinkStatus().active;
 }
 
+const reconnectHandlers = new Set<() => void>();
+
+/**
+ * 断线重连恢复后回调：重连期间漏掉的事件（事件订阅、文件列表、会话增量）需要主动补。
+ * 只在「之前不是 connected、现在变成 connected」时触发，首次连接不算。
+ */
+export function onStarlinkReconnected(cb: () => void): () => void {
+  reconnectHandlers.add(cb);
+  return () => reconnectHandlers.delete(cb);
+}
+
 function mergeStatus(payload: Partial<StarlinkStatus> | null | undefined): StarlinkStatus {
-  const next = { ...starlinkStatus(), ...(payload ?? {}) };
-  next.host = { ...EMPTY_HOST, ...(payload?.host ?? starlinkStatus().host) };
+  const prev = starlinkStatus();
+  const next = { ...prev, ...(payload ?? {}) };
+  next.host = { ...EMPTY_HOST, ...(payload?.host ?? prev.host) };
   setStarlinkStatus(next);
+  if (prev.active && prev.state !== "connected" && next.active && next.state === "connected") {
+    for (const handler of [...reconnectHandlers]) {
+      try {
+        handler();
+      } catch (error) {
+        console.error("[starlink] 重连回调失败", error);
+      }
+    }
+  }
   return next;
 }
 

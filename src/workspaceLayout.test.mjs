@@ -78,3 +78,43 @@ try {
   else delete globalThis.localStorage;
 }
 console.log('Workspace modes, session-scoped open state and unknown-mode fallback passed.');
+
+// 全局偏好同步：改 open 不触发后端，改宽度/缩略图/软换行/模式才触发；
+// 从后端应用偏好时不回调（否则 A→B→A 回环）。
+{
+  const values = new Map();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+  } });
+  const {
+    workspaceLayout, setWorkspaceLayout, registerWorkspaceLayoutPersist,
+    applyWorkspaceLayoutFromBackend, getWorkspaceLayoutPrefs,
+  } = await import(`${moduleUrl}#sync`);
+  const persisted = [];
+  registerWorkspaceLayoutPersist(prefs => persisted.push(prefs));
+
+  setWorkspaceLayout({ open: true });
+  assert.deepEqual(persisted, [], '开合是会话内的，不该同步到后端');
+
+  setWorkspaceLayout({ widthRatio: .35, minimap: false, softWrap: false, mode: 'git' });
+  assert.deepEqual(persisted, [{ widthRatio: .35, minimap: false, softWrap: false, mode: 'git' }]);
+  assert.deepEqual(getWorkspaceLayoutPrefs(), { widthRatio: .35, minimap: false, softWrap: false, mode: 'git' });
+
+  // 应用后端偏好：更新全局字段、保留本窗口 open、不再回调后端。
+  const before = persisted.length;
+  applyWorkspaceLayoutFromBackend({ widthRatio: .5, minimap: true, softWrap: true, mode: 'artifacts' });
+  assert.equal(persisted.length, before, '应用后端偏好不能反向调用 persist');
+  assert.equal(workspaceLayout.open, true, '本窗口开合状态不能被后端覆盖');
+  assert.deepEqual(getWorkspaceLayoutPrefs(), { widthRatio: .5, minimap: true, softWrap: true, mode: 'artifacts' });
+  assert.deepEqual(JSON.parse(values.get('fd:workspaceLayout')), { open: false, widthRatio: .5, minimap: true, softWrap: true, mode: 'artifacts' });
+
+  // 后端脏值同样被规范化。
+  applyWorkspaceLayoutFromBackend({ widthRatio: 5, mode: 'nope' });
+  assert.deepEqual(getWorkspaceLayoutPrefs(), { widthRatio: null, minimap: true, softWrap: true, mode: 'files' });
+
+  registerWorkspaceLayoutPersist(null);
+  setWorkspaceLayout({ minimap: false });
+  assert.equal(persisted.length, before, '注销后不再回调');
+}
+console.log('Workspace layout backend sync (no echo, open preserved) passed.');

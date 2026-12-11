@@ -20,6 +20,80 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
+/// 侧栏手动操作：把一次点击/拖拽/滚动/键盘/导航送进指定标签。
+/// 一律走 Tauri IPC，所以 Starlink 下自动在目标机上执行（无需额外白名单）。
+#[tauri::command]
+pub async fn headless_browser_control(
+    app: AppHandle,
+    webview: tauri::Webview,
+    thread_id: String,
+    tab_tag: String,
+    action: Value,
+) -> Result<Value, String> {
+    if webview.label() != "main" {
+        return Err("仅 Nova 主界面可用".into());
+    }
+    // 防越权：只能操作本会话自己的标签。
+    if !cdp_direct::session_tags(&app, &thread_id).contains(&tab_tag) {
+        return Err("该标签不属于当前会话，请刷新面板".into());
+    }
+    let parsed: cdp_direct::ManualBrowserAction =
+        serde_json::from_value(action).map_err(|error| format!("无效的操作：{error}"))?;
+    let client = cdp_direct::current_client(&app).ok_or("无头浏览器未启动")?;
+    cdp_direct::touch(&app);
+    let result = client.manual_control(&tab_tag, &parsed).await?;
+    // 只有可能改变标签/导航/标题的动作才需要前端重拉视图；
+    // 拖拽 move 与滚轮一秒几十次，每次全量刷新会把侧栏卡死。
+    let needs_refresh = matches!(
+        parsed,
+        cdp_direct::ManualBrowserAction::Goto { .. }
+            | cdp_direct::ManualBrowserAction::Back
+            | cdp_direct::ManualBrowserAction::Forward
+            | cdp_direct::ManualBrowserAction::Reload
+            | cdp_direct::ManualBrowserAction::Click { .. }
+            | cdp_direct::ManualBrowserAction::Press { .. }
+    );
+    if needs_refresh {
+        let _ = tauri::Emitter::emit(&app, "headless:manual", json!({ "threadId": thread_id, "tabTag": tab_tag }));
+    }
+    Ok(result)
+}
+
+/// 手动模式新建标签页：无头未启动时也能一键启动并开页。
+#[tauri::command]
+pub async fn headless_browser_new_tab(
+    app: AppHandle,
+    webview: tauri::Webview,
+    thread_id: String,
+    url: Option<String>,
+) -> Result<Value, String> {
+    if webview.label() != "main" {
+        return Err("仅 Nova 主界面可用".into());
+    }
+    let tab = cdp_direct::open_manual_tab(&app, &thread_id, url.as_deref()).await?;
+    Ok(json!({
+        "tag": tab.tag,
+        "title": tab.title,
+        "url": tab.url,
+        "active": tab.active,
+        "loading": tab.loading,
+    }))
+}
+
+/// 关闭会话自己的标签（防越权关闭其他会话的页）。
+#[tauri::command]
+pub async fn headless_browser_close_tab(
+    app: AppHandle,
+    webview: tauri::Webview,
+    thread_id: String,
+    tab_tag: String,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("仅 Nova 主界面可用".into());
+    }
+    cdp_direct::close_manual_tab(&app, &thread_id, &tab_tag).await
+}
+
 pub(crate) fn init(app: &AppHandle) {
     engine::init(app);
 }
@@ -279,6 +353,10 @@ pub async fn headless_browser_view(
         Err(err) => (None, json!(err)),
     };
 
+    // 视口尺寸 + 焦点是否在输入框：手动点击的坐标换算与输入提示都靠它。
+    // 查询都带短超时，失败就回退到窗口常量，绝不让面板卡在白屏。
+    let (viewport_width, viewport_height, editable) = client.viewport_and_editable(&tag).await;
+
     Ok(json!({
         "enabled": true,
         "running": true,
@@ -291,6 +369,9 @@ pub async fn headless_browser_view(
         "image": image,
         "imageError": image_error,
         "notice": cdp_direct::notice(&app),
+        "viewportWidth": viewport_width,
+        "viewportHeight": viewport_height,
+        "editable": editable,
     }))
 }
 

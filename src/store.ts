@@ -3,7 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { message } from "@tauri-apps/plugin-dialog";
 import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "solid-js";
 import { LruMap } from "./lruMap";
-import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser } from "./workspaceLayout";
+import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser, applyWorkspaceLayoutFromBackend, getWorkspaceLayoutPrefs, registerWorkspaceLayoutPersist } from "./workspaceLayout";
+import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
 import {
   closeTerminalGroup,
   dispatchRemoteTerminalAsk,
@@ -119,12 +120,11 @@ export function toggleModelFavorite(id: string) {
     : [...modelFavoriteIds(), id];
   setModelFavoriteIds(next);
   localStorage.setItem(MODEL_FAVORITES_KEY, JSON.stringify(next));
-  const settings = state.settings;
-  if (!settings) return;
-  const updated = { ...settings, modelFavorites: next };
-  setState(s => { s.settings = updated; });
-  void api.setSettings(updated).catch(() => {
-    // settings.json 落盘失败时仍保留本次 localStorage 写入，不打断选择模型。
+  if (!state.settings) return;
+  setState(s => { if (s.settings) s.settings.modelFavorites = next; });
+  // 只碰收藏字段：整份 setSettings 会和设置弹层正在提交的内容互相覆盖。
+  void api.patchUiPreferences({ modelFavorites: next }).catch(error => {
+    showToast(`保存收藏模型失败：${String(error)}`);
   });
 }
 
@@ -132,11 +132,34 @@ export function toggleModelFavorite(id: string) {
 export function setHeadlessBrowserEnabled(enabled: boolean) {
   const settings = state.settings;
   if (!settings || settings.headlessBrowserEnabled === enabled) return;
-  const updated = { ...settings, headlessBrowserEnabled: enabled };
-  setState(s => { s.settings = updated; });
+  // 乐观更新：开关是即时的，失败再回滚，避免等一下才响应。
+  const previous = settings.headlessBrowserEnabled === true;
+  setState(s => { if (s.settings) s.settings.headlessBrowserEnabled = enabled; });
   if (!enabled) clearPendingWorkspaceBrowsers();
   // 只记开关；侧栏留到真正用无头打开页面时再顶开（headless:opened），免得每个会话都开着。
-  void api.setSettings(updated).catch(error => showToast(`保存无头浏览器开关失败：${error}`));
+  // 单车 patch：整份 setSettings 会跑设置校验并与设置弹层互相覆盖。
+  void api.patchUiPreferences({ headlessBrowserEnabled: enabled }).catch(error => {
+    setState(s => { if (s.settings) s.settings.headlessBrowserEnabled = previous; });
+    showToast(`保存无头浏览器开关失败：${String(error)}`);
+  });
+}
+
+const AUTO_MODE_KEY = "fd:autoMode";
+
+/** 新会话页的「自动模式」：后端 settings.json 是可靠存储，localStorage 只做首帧兜底。 */
+export function setAutoMode(enabled: boolean) {
+  const settings = state.settings;
+  if (settings && settings.autoMode === enabled) return;
+  const previousLocal = localStorage.getItem(AUTO_MODE_KEY) === "1";
+  const previousSetting = settings?.autoMode === true;
+  localStorage.setItem(AUTO_MODE_KEY, enabled ? "1" : "0");
+  setState(s => { if (s.settings) s.settings.autoMode = enabled; });
+  if (!settings) return;
+  void api.patchUiPreferences({ autoMode: enabled }).catch(error => {
+    localStorage.setItem(AUTO_MODE_KEY, previousLocal ? "1" : "0");
+    setState(s => { if (s.settings) s.settings.autoMode = previousSetting; });
+    showToast(`保存自动模式失败：${String(error)}`);
+  });
 }
 
 /** 在首屏渲染前调用，按已保存偏好设置主题，避免明暗闪烁 */
@@ -276,24 +299,27 @@ export const [state, setState] = createStore<AppStore>({
  * 把主题持久化到后端 settings.json：localStorage 在 WebView2 里是惰性落盘，
  * 自更新重启/异常退出可能丢失最近一次写入（表现为「主题有时没保存」）。
  * 后端 settings.json 由 Rust 同步写盘，作为可靠的真相来源。
+ * 只发 patch：整份 setSettings 会跑设置校验/热键重注册，并可能用旧快照盖回其他字段。
  */
 function persistThemeToBackend(theme: ThemePref) {
-  const s = state.settings;
-  if (!s || s.theme === theme) return;
-  const next = { ...s, theme };
-  setState(s => { s.settings = next; });
-  void api.setSettings(next).catch(() => {
-    // 落盘失败仅丢失跨重启持久化，localStorage 兜底，不打断使用
+  void api.patchUiPreferences({ theme }).catch(error => {
+    // 不回写 state.settings.theme：等后端返回值或 settings:changed，避免 UI 与磁盘不一致。
+    showToast(`保存主题失败：${String(error)}`);
   });
+}
+
+/** 只改本地：localStorage + DOM + store，不碰后端。 */
+function applyThemeLocal(theme: ThemePref) {
+  localStorage.setItem(THEME_KEY, theme);
+  applyThemeToDom(theme);
+  setState(s => { s.theme = theme; });
 }
 
 /** 切换并持久化界面皮肤，立即应用到 DOM */
 export function setTheme(theme: ThemePref) {
   const effective: ThemePref =
     !canAccessTheme(theme, state.settings?.relayToken) ? "ink-dark" : theme;
-  localStorage.setItem(THEME_KEY, effective);
-  applyThemeToDom(effective);
-  setState(s => { s.theme = effective; });
+  applyThemeLocal(effective);
   persistThemeToBackend(effective);
 }
 
@@ -708,7 +734,11 @@ export async function exportAntigravityAccounts(
   accountIds: string[],
   path: string,
 ): Promise<AntigravityAccountsExportResult> {
-  return api.exportAntigravityAccounts(accountIds, path);
+  if (!isStarlinkActive()) return api.exportAntigravityAccounts(accountIds, path);
+  // Starlink：账号在目标机，文件框在本机。内容拿到后由 A 写成自己的文件。
+  const { result, content } = await api.exportAntigravityAccountsContent(accountIds);
+  await api.starlinkWriteLocalFile(path, utf8ToBase64(content));
+  return { ...result, path };
 }
 
 export async function importAntigravityAccounts(
@@ -719,7 +749,10 @@ export async function importAntigravityAccounts(
   }
   setState(s => { s.antigravityAccountBusy = true; });
   try {
-    const result = await api.importAntigravityAccounts(path);
+    // Starlink：文件在本机，账号在目标机；先读本机字节再交给目标机导入。
+    const result = isStarlinkActive()
+      ? await api.importAntigravityAccountsContent(base64ToUtf8((await api.starlinkReadLocalFile(path)).dataBase64))
+      : await api.importAntigravityAccounts(path);
     setState(s => {
       s.antigravityAccounts = result.snapshot;
       if (result.activeUpdated) {
@@ -746,6 +779,21 @@ function normalizePeers(raw: { peers: Peer[] } | Peer[]): Peer[] {
           : [],
       }))
     : [];
+}
+
+/** UTF-8 安全：btoa/atob 只认 latin1，直接转会把中文备注名弄乱。 */
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function base64ToUtf8(encoded: string): string {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
 }
 
 export async function refreshRelayStatus() {
@@ -1119,6 +1167,16 @@ function rememberThreadSnapshot(thread: Thread) {
 
 function getThreadSnapshot(id: string): Thread | undefined {
   return threadSnapshots.get(id);
+}
+
+/** 会话元数据被外部改动（另一窗口/另一台机器）：只补缓存快照，不回写后端。 */
+function patchThreadSnapshotMeta(id: string, patch: { mode?: string; reasoningEffort?: string; unreadTurns?: number }) {
+  const cached = threadSnapshots.peek(id);
+  if (cached) rememberThreadSnapshot({ ...cached, ...patch } as Thread);
+  if (patch.unreadTurns !== undefined) setState(s => {
+    const target = s.threads.find((thread) => thread.id === id);
+    if (target) target.unreadTurns = patch.unreadTurns!;
+  });
 }
 
 function rememberCurrentThreadSnapshot() {
@@ -3261,6 +3319,44 @@ export async function refreshSlashCommands(agentKind: AgentKind) {
 /** 升级重启的会话恢复是否已有结论（恢复完成或确认无需恢复）。启动签名据此等待目标视图稳定。 */
 export const [restoreSettled, setRestoreSettled] = createSignal(false);
 
+/**
+ * 把后端/对端推送的 settings 纯向下应用。
+ * 不反向调任何写命令：否则 A、B 两机来回推送会形成回环。
+ */
+function applySettingsFromBackend(settings: Settings) {
+  setState(s => {
+    s.settings = settings;
+    s.connected = settings.lyraEnabled !== false;
+  });
+  // 收藏模型：settings.json 是可靠存储，localStorage 只做即时兜底。
+  const favorites = Array.isArray(settings.modelFavorites) ? settings.modelFavorites : [];
+  setModelFavoriteIds(favorites);
+  try { localStorage.setItem(MODEL_FAVORITES_KEY, JSON.stringify(favorites)); } catch { /* 存储不可用。 */ }
+  if (isThemePref(settings.theme)) {
+    // 专属主题可见性同样按当前 token 兜底，避免对端主题在无权时生效。
+    const safeTheme: ThemePref = canAccessTheme(settings.theme, settings.relayToken) ? settings.theme : "ink-dark";
+    if (safeTheme !== state.theme) applyThemeLocal(safeTheme);
+  }
+  if (settings.workspaceLayout) applyWorkspaceLayoutFromBackend(settings.workspaceLayout);
+  if (!settings.headlessBrowserEnabled) clearPendingWorkspaceBrowsers();
+  // 自动模式：只把后端值同步到本地，绝不反调后端（否则 A/B 两机会来回推）。
+  if (typeof settings.autoMode === "boolean") {
+    try { localStorage.setItem(AUTO_MODE_KEY, settings.autoMode ? "1" : "0"); } catch { /* 存储不可用。 */ }
+  }
+}
+
+// 文件侧栏全局偏好：拖动/切换会高频触发，防抖后只发 patch。
+let workspaceLayoutPersistTimer: ReturnType<typeof setTimeout> | undefined;
+registerWorkspaceLayoutPersist(prefs => {
+  if (workspaceLayoutPersistTimer !== undefined) clearTimeout(workspaceLayoutPersistTimer);
+  workspaceLayoutPersistTimer = setTimeout(() => {
+    workspaceLayoutPersistTimer = undefined;
+    void api.patchUiPreferences({ workspaceLayout: prefs }).catch(error => {
+      showToast(`保存文件侧栏偏好失败：${String(error)}`);
+    });
+  }, 200);
+});
+
 export async function initStore() {
   if (initialized) return;
   initialized = true;
@@ -3288,24 +3384,53 @@ export async function initStore() {
 
   // settings 是本地快照且不依赖事件监听：先并行拉取并尽快写进 store。
   // 后面的 listen 仍照常尽早注册；但不会再因为逐个 await listen 而拖慢设置页回显。
+  //
+  // settings:changed 必须先于 getSettings() 注册：否则拉取期间发生的修改会被旧快照盖回去。
+  let settingsEventSeq = 0;
+  const cancelSettingsWatch = listen<Settings>("settings:changed", (e) => {
+    settingsEventSeq += 1;
+    applySettingsFromBackend(e.payload);
+  });
   const settingsReady = api.getSettings().then((settings) => {
+    // 拉取期间已经收到更整的事件：不要用旧快照覆盖。
+    const stale = settingsEventSeq > 0;
     let resolvedSettings = settings;
-    // Rust migrates settings; bootstrap migrates localStorage. Preserve both sources,
-    // including unmapped favorites, rather than overwriting the latter with settings.
-    const favorites = [...new Set([...settings.modelFavorites, ...modelFavoriteIds()])];
-    setModelFavoriteIds(favorites);
-    if (!localModelMigrationFailed) localStorage.setItem(MODEL_FAVORITES_KEY, JSON.stringify(favorites));
-    if (!localModelMigrationFailed && JSON.stringify(favorites) !== JSON.stringify(settings.modelFavorites)) {
-      resolvedSettings = { ...settings, modelFavorites: favorites };
-      void api.setSettings(resolvedSettings).catch(error => {
-        showToast(`模型收藏保存失败，本地副本已保留：${String(error)}`, 10_000);
-      });
+    if (isStarlinkActive()) {
+      // 目标机的收藏就是唯一真相：绝不能把本机隔离存储里的旧收藏合并写回去，
+      // 否则目标机上已经取消的收藏会被复活。
+      setModelFavoriteIds(settings.modelFavorites ?? []);
+    } else {
+      // Rust migrates settings; bootstrap migrates localStorage. Preserve both sources,
+      // including unmapped favorites, rather than overwriting the latter with settings.
+      const favorites = [...new Set([...settings.modelFavorites, ...modelFavoriteIds()])];
+      setModelFavoriteIds(favorites);
+      if (!localModelMigrationFailed) localStorage.setItem(MODEL_FAVORITES_KEY, JSON.stringify(favorites));
+      if (!localModelMigrationFailed && JSON.stringify(favorites) !== JSON.stringify(settings.modelFavorites)) {
+        resolvedSettings = { ...settings, modelFavorites: favorites };
+        void api.patchUiPreferences({ modelFavorites: favorites }).catch(error => {
+          showToast(`模型收藏保存失败，本地副本已保留：${String(error)}`, 10_000);
+        });
+      }
     }
     const preferredAgent = lastUsed.agentKind();
     const initialAgent = !isSupportedAgentKind(preferredAgent) || agentEnabled(resolvedSettings, preferredAgent)
       ? preferredAgent
       : (ALL_AGENT_KINDS.find((kind) => agentEnabled(resolvedSettings, kind)) ?? preferredAgent);
+    if (stale) {
+      // 已有更新的事件落地了：只补选后端，不动 settings 与主题。
+      setState(s => { s.agentKind = initialAgent; });
+      void ensureModelOptions(initialAgent);
+      return { settings: resolvedSettings, initialAgent, stale };
+    }
     setState(s => { s.settings = resolvedSettings; s.agentKind = initialAgent; });
+    // 文件侧栏偏好：后端有值就以它为谁；首次升级时把本地非默认值迁移上去。
+    if (resolvedSettings.workspaceLayout) {
+      applyWorkspaceLayoutFromBackend(resolvedSettings.workspaceLayout);
+    } else if (!isStarlinkActive()) {
+      const local = getWorkspaceLayoutPrefs();
+      const isDefault = local.widthRatio === null && local.minimap && local.softWrap && local.mode === "files";
+      if (!isDefault) void api.patchUiPreferences({ workspaceLayout: local }).catch(() => {});
+    }
     const targetTheme: ThemePref = isThemePref(resolvedSettings.theme)
       ? resolvedSettings.theme
       : state.theme;
@@ -3313,7 +3438,9 @@ export async function initStore() {
       ? targetTheme
       : "ink-dark";
     if (safeTheme !== state.theme || (isThemePref(resolvedSettings.theme) && safeTheme !== resolvedSettings.theme)) {
-      setTheme(safeTheme);
+      applyThemeLocal(safeTheme);
+      // 主题被专属可见性降级时还要把降级结果写回后端，否则下次启动仍是非法主题。
+      if (isThemePref(resolvedSettings.theme) && safeTheme !== resolvedSettings.theme) persistThemeToBackend(safeTheme);
     }
     syncSimpleModeServerScenes(state.modelOptions.lyra);
     void ensureModelOptions(initialAgent);
@@ -3324,6 +3451,7 @@ export async function initStore() {
     void api.showMainWindow().catch(() => {});
     return { error };
   });
+  void cancelSettingsWatch.catch(() => {});
   // 各监听互不依赖：并发注册，全部就绪后再读取会话快照，避免遗漏状态事件。
   await Promise.all([
     listen<{ threadId: string; seq?: number; op?: UpdateOp; ops?: UpdateOp[] }>("acp:update", (e) => {
@@ -3700,6 +3828,35 @@ export async function initStore() {
       void refreshProjects();
     }),
 
+    // 漫游目录改动（另一台机器或设置页提交）同步到本窗口
+    listen<string[]>("roaming:changed", (e) => {
+      if (Array.isArray(e.payload)) setState(s => { s.roamingFolders = e.payload; });
+    }),
+
+    // Skills 增删/同步后斜杠命令要跟着变
+    listen("skills:changed", () => {
+      void refreshSlashCommands("lyra");
+    }),
+
+    // 会话元数据被其他窗口/另一台机器改动：只更新本地，不再回写后端。
+    listen<{ threadId: string; mode?: string | null; reasoningEffort?: string | null; unreadTurns?: number }>(
+      "thread:meta-changed",
+      (e) => {
+        const { threadId, mode, reasoningEffort, unreadTurns } = e.payload;
+        patchThreadSnapshotMeta(threadId, {
+          mode: mode === undefined ? undefined : mode ?? "",
+          reasoningEffort: reasoningEffort === undefined ? undefined : reasoningEffort ?? "",
+          unreadTurns,
+        });
+        // 未读恰恰是给「没打开的那个会话」看的（侧栏红点）：必须先于 currentId 判断落地。
+        // 只写本地 state，不再调 api.setThreadUnread，否则与发送方形成回环。
+        if (typeof unreadTurns === "number") setState(s => { s.unreadTurns[threadId] = unreadTurns; });
+        if (state.currentId !== threadId) return;
+        if (mode !== undefined) setState(s => { s.mode = mode ?? ""; });
+        if (reasoningEffort !== undefined) setState(s => { s.reasoningEffort = reasoningEffort ?? ""; });
+      },
+    ),
+
     // 系统通知点击：跳转到对应会话
     listen<{ threadId: string }>("acp:notify-open", (e) => {
       setView("home");
@@ -3902,7 +4059,8 @@ export async function initStore() {
 
   // 主题以后端 settings.json 为准；后端未设置（老版本/首次升级）时，
   // 把当前 localStorage 里的偏好迁移上去，使其成为可靠真相来源。
-  if (!isThemePref(settings.theme)) {
+  // Starlink 下绝不迁移：A 机首次连接时带着默认 "ink-dark"，会把目标机主题盖掉。
+  if (!isThemePref(settings.theme) && !isStarlinkActive()) {
     persistThemeToBackend(state.theme);
   }
 
@@ -3922,6 +4080,14 @@ export async function initStore() {
   // 成就后台预拉：有新成就时侧栏入口直接亮角标，不必等用户打开成就页
   void refreshAchievements();
   void refreshRoamingFolders();
+
+  // Starlink 重连恢复：断线期间的事件全丢了，静默重拉一次清单类数据。
+  onStarlinkReconnected(() => {
+    void api.getSettings().then(applySettingsFromBackend).catch(() => {});
+    void refreshThreads().catch(() => {});
+    void refreshProjects().catch(() => {});
+    void refreshRoamingFolders().catch(() => {});
+  });
 
   // 会话/项目列表也是快的本地读取；升级重启后的会话恢复依赖 threads 已就绪，故这里 await 等它俩。
   await Promise.all([refreshThreads(), refreshProjects()]);

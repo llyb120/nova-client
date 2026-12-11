@@ -1,5 +1,6 @@
 import { createSignal, onSettled, Show } from 'solid-js';
 import { api } from '../ipc';
+import { isStarlinkActive, starlinkStatus } from '../starlink/bridge';
 import { defaultWorkspaceLayout, setWorkspaceLayout, workspaceLayout } from '../workspaceLayout';
 
 export default function AppearanceLayoutSettings() {
@@ -50,6 +51,12 @@ export default function AppearanceLayoutSettings() {
     </section>
     <section class="settings-group">
       <h3 class="settings-group-title">窗口布局</h3>
+      <Show when={isStarlinkActive()}>
+        <p class="starlink-note">
+          窗口大小与最大化仅作用于当前这台本机窗口；上方「主题风格」与「文件侧栏」会实时同步到
+          {starlinkStatus().hostName || "目标机"}。
+        </p>
+      </Show>
       <p class="settings-group-desc">窗口调整会静默记住。重置会恢复默认窗口大小和位置，以及文件侧栏的开关、宽度、软换行和缩略图设置。</p>
       <Show when={windowLayout()}>{layout => <>
         <div class="appearance-toggles">

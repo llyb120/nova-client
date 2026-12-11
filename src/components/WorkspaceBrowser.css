@@ -104,3 +104,152 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ===== 手动接管 ===== */
+
+/* 标签 + 关闭按钮成组，避免 × 被标签文字挤走。 */
+.browser-tab-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  max-width: 150px;
+  border-radius: inherit;
+}
+
+.browser-tab-wrap .browser-tab {
+  max-width: 126px;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.browser-tab-close {
+  flex: none;
+  width: 18px;
+  min-height: 22px;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0.5;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.browser-tab-wrap:hover .browser-tab-close { opacity: 0.9; }
+.browser-tab-close:hover { color: var(--red, #e06c75); }
+
+.browser-operate-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.browser-operate-btn.active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+/* 状态徽章：查看中 / 操作中 / 同步中… */
+.browser-op-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  flex: none;
+}
+
+.browser-op-badge.idle {
+  color: var(--text-faint);
+  background: color-mix(in srgb, var(--text-faint) 14%, transparent);
+}
+
+.browser-op-badge.on {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.browser-op-badge.busy {
+  color: var(--yellow, #e5b567);
+  background: color-mix(in srgb, var(--yellow, #e5b567) 18%, transparent);
+  animation: browser-op-blink 1s ease-in-out infinite;
+}
+
+@keyframes browser-op-blink { 50% { opacity: 0.45; } }
+
+/* 操作模式：清楚标出「现在的点击是送给网页的」。 */
+.browser-stage.is-operating {
+  cursor: crosshair;
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.browser-stage.is-operating:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--accent), inset 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+/* 底部控制条 */
+.browser-controls {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel, var(--bg-input));
+}
+
+.browser-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.browser-controls-row > button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.browser-text-input {
+  flex: 1 1 120px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--r-sm, 6px);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+.browser-text-input:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.browser-controls-more {
+  font-size: 11px;
+}
+
+.browser-controls-more > summary {
+  cursor: pointer;
+  opacity: 0.65;
+  padding: 2px 0;
+  user-select: none;
+}
+
+.browser-controls-more[open] > summary { opacity: 0.85; }
+
+.browser-controls-more > *:not(summary) {
+  margin-top: 6px;
+}
+
+/* 占位提示带「新建标签页」按钮 */
+.browser-hint-stack {
+  flex-direction: column;
+  gap: 10px;
+}

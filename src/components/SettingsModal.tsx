@@ -1,11 +1,12 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { confirm, message, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
-import { connectStarlink, disconnectStarlink, refreshStarlinkStatus, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
+import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
 import { getThemeMeta, visibleThemeSeries, visibleThemes, type ThemePref } from "../themes";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
@@ -61,6 +62,7 @@ import {
 } from "../sessionShortcuts";
 import type {
   AgentInstructionTarget,
+  GlobalAgentInstructions,
   PromptTrigger,
   AgentKind,
   Peer,
@@ -748,6 +750,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   const [remoteQr, setRemoteQr] = createSignal<{ url: string; dataUrl: string } | null>(null);
   const [roamingFolders, setRoamingFolders] = createSignal<string[]>(state.roamingFolders);
   const [roamingFoldersLoading, setRoamingFoldersLoading] = createSignal(false);
+  // 用户增删改过行：此后漫游目录只以用户操作为准，不再被外部事件覆盖。
+  const [roamingFoldersDirty, setRoamingFoldersDirty] = createSignal(false);
   // 「添加一行」式共享模型选择器的草稿状态：选完即加入列表并复位为空。
   const [globalInstructions, setGlobalInstructions] = createSignal("");
   const [globalInstructionsPath, setGlobalInstructionsPath] = createSignal("");
@@ -1018,6 +1022,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   };
   const addRoamingFolder = (path: string) => {
     if (!path) return;
+    setRoamingFoldersDirty(true);
     setRoamingFolders((current) => {
       const key = projectPathKey(path);
       return current.some((folder) => projectPathKey(folder) === key) ? current : [...current, path];
@@ -1028,6 +1033,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     const oldKey = projectPathKey(oldPath);
     const newKey = projectPathKey(newPath);
     if (oldKey === newKey) return;
+    setRoamingFoldersDirty(true);
     setRoamingFolders((current) => {
       if (current.some((folder) => projectPathKey(folder) === newKey)) {
         // 目标已在列表中：移除旧行避免重复
@@ -1037,6 +1043,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     });
   };
   const removeRoamingFolderAt = (index: number) => {
+    setRoamingFoldersDirty(true);
     setRoamingFolders((current) => current.filter((_, i) => i !== index));
   };
   /** 本地项目全部已共享时隐藏添加入口，避免重复选择无反馈 */
@@ -1144,10 +1151,10 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
 
   const draftSettings = (): Settings => ({
     // 保留本地 provider 连接参数；独立 ACP/app-server 设置不再暴露。
-    claudePath: s?.claudePath ?? "claude-agent-acp",
+    claudePath: state.settings?.claudePath ?? s?.claudePath ?? "claude-agent-acp",
     devinPath: devinPath().trim() || "devin",
     workbuddyPath: workbuddyPath().trim(),
-    codexPath: s?.codexPath ?? "codex",
+    codexPath: state.settings?.codexPath ?? s?.codexPath ?? "codex",
     windowsShellShimEnabled: windowsShellShimEnabled(),
     powershellUtf8Enabled: powershellUtf8Enabled(),
     autoChangeProjectEnabled: autoChangeProjectEnabled(),
@@ -1156,7 +1163,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     ponytailLevel: ponytailLevel(),
     checkpointEnabled: checkpointEnabled(),
     // 新会话页的开关，设置页不编辑，只保留原值。
-    headlessBrowserEnabled: s?.headlessBrowserEnabled ?? false,
+    // 这些字段弹窗里不直接编辑：读实时值，避免旧快照把另一处的改动回滚。
+    headlessBrowserEnabled: state.settings?.headlessBrowserEnabled ?? false,
+    autoMode: state.settings?.autoMode ?? false,
     contextRetrievalMode: contextRetrievalMode(),
     contextCompaction: contextCompaction(),
     projectMemoryEnabled: projectMemoryEnabled(),
@@ -1182,7 +1191,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     showAutomationMcpSessions: showAutomationMcpSessions(),
     automationMcpPort: Math.min(65535, Math.max(0, Math.floor(Number(automationMcpPort()) || 0))),
     automationMcpToken: automationMcpToken().trim(),
-    modelFavorites: state.settings?.modelFavorites ?? [],
+    modelFavorites: state.settings?.modelFavorites ? snapshot(state.settings.modelFavorites) : [],
+    workspaceLayout: state.settings?.workspaceLayout ? snapshot(state.settings.workspaceLayout) : undefined,
     sessionShortcuts: draftSessionShortcuts(),
     meteorEnabled: meteorEnabled(),
     meteorShortcut: meteorShortcut().trim(),
@@ -1223,6 +1233,48 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
 
   createEffect(tab, selected => {
     if (selected === "instructions") void loadGlobalInstructions();
+  });
+
+  // 弹窗开着时，其他窗口/另一台机器可能改了这些清单：按页签静默刷新，
+  // 但绝不覆盖用户正在编辑的草稿（*Dirty 为真时跳过）。
+  onSettled(() => {
+    let disposed = false;
+    const unlistens: Array<() => void> = [];
+    const track = (promise: Promise<() => void>) =>
+      void promise.then((off) => { if (disposed) off(); else unlistens.push(off); }).catch(() => {});
+    track(listen("skills:changed", () => {
+      if (tab() === "skills") void refreshSkills();
+    }));
+    track(listen("worktrees:changed", () => {
+      if (tab() === "worktree") void refreshWorktrees();
+    }));
+    track(listen<GlobalAgentInstructions>("instructions:changed", (event) => {
+      // 用户有未保存的修改时不覆盖。
+      if (!globalInstructionsLoaded || globalInstructionsDirty()) return;
+      const config = event.payload;
+      if (!config || typeof config !== "object") return;
+      setGlobalInstructions(config.content);
+      setGlobalInstructionsPath(config.path);
+      setGlobalInstructionTargets(config.targets);
+      setPromptTriggers(config.triggers);
+    }));
+    track(listen<string[]>("roaming:changed", (event) => {
+      // 用户增删改过行就不覆盖，否则会丢掉刚编辑的内容。
+      if (!Array.isArray(event.payload) || roamingFoldersDirty()) return;
+      setRoamingFolders(event.payload);
+    }));
+    return () => {
+      disposed = true;
+      for (const off of unlistens) off();
+    };
+  });
+
+  // 远端重置 Automation MCP token 时，输入框要跟着变（否则保存会写回旧 token）。
+  createEffect(() => state.settings?.automationMcpToken, (token) => {
+    if (typeof token === "string" && token !== automationMcpToken()) {
+      setAutomationMcpToken(token);
+      void refreshAutomationMcpStatus();
+    }
   });
 
   // 会话批量管理
@@ -1324,7 +1376,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     if (selected === "skills") void refreshSkills();
   });
 
-  const installSkillPaths = async (paths: string[]) => {
+  const installSkillPaths = async (paths: string[], source: "local" | "remote" = "local") => {
     if (paths.length === 0) return;
     setSkillsBusy(true);
     setSkillsMsg("");
@@ -1332,7 +1384,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     const errors: string[] = [];
     for (const path of paths) {
       try {
-        const info = await api.installSkill(path);
+        const info = await installSkillFromPath(path, source);
         okNames.push(info.name);
       } catch (e) {
         errors.push(`${path.split(/[\\/]/).pop()}: ${String(e)}`);
@@ -1348,6 +1400,19 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     }
   };
 
+  /**
+   * Starlink 下 zip 在 A 机、安装在 B 机：先读本机字节再让目标机安装。
+   * 文件夹只能在目标机上：路径来自 RemoteDirPickerModal 时（source="remote"）直接交给目标机安装。
+   */
+  const installSkillFromPath = async (path: string, source: "local" | "remote"): Promise<SkillInfo> => {
+    if (!isStarlinkActive() || source === "remote") return api.installSkill(path);
+    if (!/\.zip$/i.test(path)) {
+      throw new Error("Starlink 模式下不支持直接拖入本机文件夹，请打包为 .zip 拖入或点击「选择文件夹…」选择目标机目录");
+    }
+    const file = await api.starlinkReadLocalFile(path);
+    return api.installSkillZipBytes(file.name, file.dataBase64);
+  };
+
   const pickSkillZip = async () => {
     const selected = await openDialog({
       multiple: true,
@@ -1360,7 +1425,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
 
   const pickSkillFolder = async () => {
     const dir = await openDialog({ directory: true, title: "选择 skill 文件夹（含 SKILL.md）" });
-    if (typeof dir === "string" && dir) await installSkillPaths([dir]);
+    // Starlink 下这个目录是 RemoteDirPickerModal 选出来的目标机路径，不能再当本机文件夹校验。
+    if (typeof dir === "string" && dir) await installSkillPaths([dir], "remote");
   };
 
   const removeSkillItem = async (sk: SkillInfo) => {
@@ -1528,6 +1594,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       if (roamingFoldersLoaded) {
         const folders = await api.setRoamingFolders(roamingFolders());
         setRoamingFolders(folders);
+        setRoamingFoldersDirty(false);
         setState(s => { s.roamingFolders = folders; });
       }
       if (globalInstructionsLoaded && globalInstructionsDirty()) {

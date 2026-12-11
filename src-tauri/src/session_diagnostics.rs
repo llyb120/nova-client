@@ -234,17 +234,42 @@ pub(crate) async fn export_thread_diagnostics(
     }
     let thread = state.store.lock().unwrap().get(&thread_id).cloned().ok_or("会话不存在")?;
     let config_dir = state.config_dir.clone();
-    let root = config_dir.join("alkaid").join("sessions");
     let version = app.package_info().version.to_string();
     flush_metrics();
     tauri::async_runtime::spawn_blocking(move || {
-        let secrets = crate::lyra::config::Roots::borrowed(config_dir).load_config(None).ok()
-            .and_then(|config| crate::lyra::mcp::config_from_root(&config).ok())
-            .map(|config| config.redaction_secrets()).unwrap_or_default();
-        let secrets: Vec<_> = secrets.iter().map(String::as_str).collect();
-        let bytes = bundle(&root, &thread, &version, &secrets)?;
+        let bytes = bundle_for_thread(&config_dir, &thread, &version)?;
         crate::thread_storage::atomic_write(&path, &bytes)
     }).await.map_err(|e| e.to_string())?
+}
+
+/// Starlink：把诊断包作为 base64 回传给 A 机，由 A 机写自己的文件。
+#[tauri::command]
+pub(crate) async fn export_thread_diagnostics_bytes(
+    app: tauri::AppHandle, state: tauri::State<'_, AppState>, thread_id: String,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    // 20 MiB 是 Starlink 单帧实际能承受的量级；同时受中转站 32 MiB 帧上限约束。
+    const MAX_BYTES: usize = 20 * 1024 * 1024;
+    let thread = state.store.lock().unwrap().get(&thread_id).cloned().ok_or("会话不存在")?;
+    let config_dir = state.config_dir.clone();
+    let version = app.package_info().version.to_string();
+    flush_metrics();
+    let bytes = tauri::async_runtime::spawn_blocking(move || bundle_for_thread(&config_dir, &thread, &version))
+        .await
+        .map_err(|e| e.to_string())??;
+    if bytes.len() > MAX_BYTES {
+        return Err("诊断包超过 20 MiB，无法经 Starlink 直接传回本机".into());
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn bundle_for_thread(config_dir: &Path, thread: &Thread, version: &str) -> Result<Vec<u8>, String> {
+    let root = config_dir.join("alkaid").join("sessions");
+    let secrets = crate::lyra::config::Roots::borrowed(config_dir.to_path_buf()).load_config(None).ok()
+        .and_then(|config| crate::lyra::mcp::config_from_root(&config).ok())
+        .map(|config| config.redaction_secrets()).unwrap_or_default();
+    let secrets: Vec<_> = secrets.iter().map(String::as_str).collect();
+    bundle(&root, thread, version, &secrets)
 }
 
 fn bundle(root: &Path, thread: &Thread, version: &str, secrets: &[&str]) -> Result<Vec<u8>, String> {

@@ -2,6 +2,8 @@ import { createEffect, createSignal, createStore } from "solid-js";
 
 export type WorkspaceMode = 'layout' | 'files' | 'artifacts' | 'git' | 'browser' | 'context' | 'memory';
 export const defaultWorkspaceLayout = { open: false, widthRatio: null as number | null, minimap: true, softWrap: true, mode: 'files' as WorkspaceMode };
+/** 全局偏好（后端口径）：不含按会话记的 open。 */
+export type WorkspaceLayoutPrefs = Pick<typeof defaultWorkspaceLayout, 'widthRatio' | 'minimap' | 'softWrap' | 'mode'>;
 const key = 'fd:workspaceLayout';
 const isMode = (value: unknown): value is WorkspaceMode => value === 'layout' || value === 'files' || value === 'artifacts' || value === 'git' || value === 'browser' || value === 'context' || value === 'memory';
 function validated(value: Partial<typeof defaultWorkspaceLayout>): typeof defaultWorkspaceLayout {
@@ -19,12 +21,52 @@ try {
   initial = { ...validated(JSON.parse(localStorage.getItem(key) ?? 'null') ?? {}), open: false };
 } catch { /* 存储不可用或损坏时使用默认布局。 */ }
 export const [workspaceLayout, updateWorkspaceLayout] = createStore(initial);
-export function setWorkspaceLayout(patch: Partial<typeof defaultWorkspaceLayout>) {
+
+/** 全局偏好写回后端的通道（由 store 注册，保持本文件零 Tauri 依赖）。 */
+let persistPrefs: ((prefs: WorkspaceLayoutPrefs) => void) | null = null;
+export function registerWorkspaceLayoutPersist(fn: ((prefs: WorkspaceLayoutPrefs) => void) | null) {
+  persistPrefs = fn;
+}
+
+function prefsOf(layout: typeof defaultWorkspaceLayout): WorkspaceLayoutPrefs {
+  return { widthRatio: layout.widthRatio, minimap: layout.minimap, softWrap: layout.softWrap, mode: layout.mode };
+}
+
+/** 当前全局偏好（初始化迁移到 settings.json 用）。 */
+export function getWorkspaceLayoutPrefs(): WorkspaceLayoutPrefs {
+  return prefsOf(workspaceLayout);
+}
+
+/**
+ * 应用来自后端的偏好（含对端 Starlink）。
+ * 保留本窗口的 open：开合按会话记，不能因为同步而被顶开或关闭；
+ * 刻意不调 persist 回调——否则会形成 A→B→A 的回环。
+ */
+export function applyWorkspaceLayoutFromBackend(prefs: Partial<WorkspaceLayoutPrefs> | null | undefined) {
+  if (!prefs) return;
+  const next = validated({ ...workspaceLayout, ...prefs });
   updateWorkspaceLayout(draft => {
-    const next = validated({ ...draft, ...patch });
-    Object.assign(draft, next);
+    draft.widthRatio = next.widthRatio;
+    draft.minimap = next.minimap;
+    draft.softWrap = next.softWrap;
+    draft.mode = next.mode;
     try { localStorage.setItem(key, JSON.stringify({ ...next, open: false })); } catch { /* 本次窗口内仍然生效。 */ }
   });
+}
+
+export function setWorkspaceLayout(patch: Partial<typeof defaultWorkspaceLayout>) {
+  let changedPrefs: WorkspaceLayoutPrefs | null = null;
+  updateWorkspaceLayout(draft => {
+    const next = validated({ ...draft, ...patch });
+    const before = prefsOf(draft);
+    Object.assign(draft, next);
+    try { localStorage.setItem(key, JSON.stringify({ ...next, open: false })); } catch { /* 本次窗口内仍然生效。 */ }
+    // 只同步全局偏好：改 open（开关侧栏、切会话）不打扰后端。
+    const after = prefsOf(next);
+    if (before.widthRatio !== after.widthRatio || before.minimap !== after.minimap
+      || before.softWrap !== after.softWrap || before.mode !== after.mode) changedPrefs = after;
+  });
+  if (changedPrefs) persistPrefs?.(changedPrefs);
 }
 
 /** 侧栏开合按会话记：一个会话打开不代表别的会话也打开；首页没有侧栏，切过去只保存不恢复。 */

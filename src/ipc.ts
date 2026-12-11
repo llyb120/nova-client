@@ -16,6 +16,7 @@ import type {
   BranchList,
   GlobalAgentInstructions,
   HeadlessBrowserView,
+  HeadlessBrowserAction,
   PromptTrigger,
   IncomingShare,
   ModelOptions,
@@ -42,6 +43,7 @@ import type {
   WorktreeRecord,
 } from "./types";
 import type { Preset } from "./lyraConfig";
+import type { WorkspaceLayoutPrefs } from "./workspaceLayout";
 import type { ModelSelectionMigrationTarget, ModelSelectionMigrationResult } from "./modelSelectionMigration";
 
 export type McpProbeStatus = "connected" | "disabled" | "error";
@@ -103,6 +105,9 @@ export const api = {
   getThread: (threadId: string) => invoke<Thread>("get_thread", { threadId }),
   exportThreadDiagnostics: (threadId: string, path: string) =>
     invoke<void>("export_thread_diagnostics", { threadId, path }),
+  /** Starlink：诊断包以 base64 回传，由 A 机写自己的文件。 */
+  exportThreadDiagnosticsBytes: (threadId: string) =>
+    invoke<string>("export_thread_diagnostics_bytes", { threadId }),
   getThreadView: (threadId: string) => invoke<Thread>("get_thread_view", { threadId }),
   getThreadItems: (threadId: string, itemIds: number[]) =>
     invoke<Thread["items"]>("get_thread_items", { threadId, itemIds }),
@@ -206,6 +211,12 @@ export const api = {
     invoke<AntigravityAccountsExportResult>("export_antigravity_accounts", { accountIds, path }),
   importAntigravityAccounts: (path: string) =>
     invoke<AntigravityAccountsImportResult>("import_antigravity_accounts", { path }),
+  /** Starlink：导出为 JSON 文本，由 A 机写成自己的文件。 */
+  exportAntigravityAccountsContent: (accountIds: string[]) =>
+    invoke<{ result: AntigravityAccountsExportResult; content: string }>("export_antigravity_accounts_content", { accountIds }),
+  /** Starlink：从 JSON 文本导入（内容由 A 机从自己的文件读出）。 */
+  importAntigravityAccountsContent: (content: string) =>
+    invoke<AntigravityAccountsImportResult>("import_antigravity_accounts_content", { content }),
   warmAntigravityDraft: (cwd: string) => invoke<void>("warm_antigravity_draft", { cwd }),
   createThread: (
     cwd: string,
@@ -379,6 +390,18 @@ export const api = {
       "headless_browser_open",
       { tabTag },
     ),
+  /** 手动接管：把画布上的点击/拖拽/滚动/键盘/导航送进目标标签。 */
+  headlessBrowserControl: (threadId: string, tabTag: string, action: HeadlessBrowserAction) =>
+    invoke<Partial<HeadlessBrowserView> | null>("headless_browser_control", { threadId, tabTag, action }),
+  /** 手动模式新建标签页（无头未启动时也一键启动）。 */
+  headlessBrowserNewTab: (threadId: string, url?: string) =>
+    invoke<{ tag: string; title: string; url: string; active: boolean; loading: boolean }>(
+      "headless_browser_new_tab",
+      { threadId, url: url ?? null },
+    ),
+  /** 关闭本会话自己的标签页。 */
+  headlessBrowserCloseTab: (threadId: string, tabTag: string) =>
+    invoke<void>("headless_browser_close_tab", { threadId, tabTag }),
   refreshEnvironmentVariables: () => invoke<number>("refresh_environment_variables"),
   getGlobalAgentInstructions: () =>
     invoke<GlobalAgentInstructions>("get_global_agent_instructions"),
@@ -480,6 +503,22 @@ export const api = {
   listSkills: () => invoke<SkillInfo[]>("list_skills"),
   getSkillsDir: () => invoke<string>("get_skills_dir"),
   installSkill: (path: string) => invoke<SkillInfo>("install_skill", { path }),
+  /** Starlink：A 机读出 zip 字节，实际安装发生在目标机。 */
+  installSkillZipBytes: (fileName: string, dataBase64: string) =>
+    invoke<SkillInfo>("install_skill_zip_bytes", { fileName, dataBase64 }),
+  /** Starlink：把 A 机本地文件读成 base64 / 把 base64 写到 A 机本地文件。 */
+  starlinkReadLocalFile: (path: string) =>
+    invoke<{ name: string; dataBase64: string }>("starlink_read_local_file", { path }),
+  starlinkWriteLocalFile: (path: string, dataBase64: string) =>
+    invoke<void>("starlink_write_local_file", { path, dataBase64 }),
+  /** 只更新界面偏好（主题/文件侧栏/收藏模型/无头/自动模式），不跑设置校验也不重启后端。 */
+  patchUiPreferences: (patch: {
+    theme?: string;
+    workspaceLayout?: WorkspaceLayoutPrefs;
+    modelFavorites?: string[];
+    headlessBrowserEnabled?: boolean;
+    autoMode?: boolean;
+  }) => invoke<Settings>("patch_ui_preferences", { patch }),
   removeSkill: (name: string) => invoke<void>("remove_skill", { name }),
   syncSkills: () => invoke<void>("sync_skills"),
   getAutomationMcpStatus: () => invoke<AutomationMcpStatus>("get_automation_mcp_status"),

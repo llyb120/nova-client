@@ -163,6 +163,11 @@ impl ContextCompaction {
 fn default_true() -> bool {
     true
 }
+
+/// 文件侧栏模式缺省为「文件」：旧配置只存了宽度时不能变成空字符串。
+fn default_workspace_mode() -> String {
+    "files".into()
+}
 fn default_powershell_utf8() -> bool {
     true
 }
@@ -189,6 +194,39 @@ pub enum TerminalMenuMode {
 impl TerminalMenuMode {
     pub fn is_command(&self) -> bool {
         matches!(self, Self::Command)
+    }
+}
+
+/// 外观 → 文件侧栏的全局偏好（跨机器同步；开合状态按会话记，不在这里）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkspaceLayoutPrefs {
+    /// 侧栏宽度比例（0–0.7）；None = 自动（默认 480 px）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_ratio: Option<f64>,
+    #[serde(default = "default_true")]
+    pub minimap: bool,
+    #[serde(default = "default_true")]
+    pub soft_wrap: bool,
+    /// layout / files / artifacts / git / browser / context / memory
+    #[serde(default = "default_workspace_mode")]
+    pub mode: String,
+}
+
+impl WorkspaceLayoutPrefs {
+    pub const MODES: [&'static str; 7] = [
+        "layout", "files", "artifacts", "git", "browser", "context", "memory",
+    ];
+
+    /// 越界宽度与未知 mode 归一化，避免把前端脏数据写进 settings.json 又回推给对端。
+    pub fn normalized(mut self) -> Self {
+        self.width_ratio = self
+            .width_ratio
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0 && *ratio <= 0.7);
+        if !Self::MODES.contains(&self.mode.as_str()) {
+            self.mode = "files".into();
+        }
+        self
     }
 }
 
@@ -294,6 +332,12 @@ pub struct Settings {
     /// 最近一次用过的 Starlink 中转地址（空 = 回退 relay_server）。
     #[serde(default)]
     pub starlink_server: String,
+    /// 外观 → 文件侧栏的全局偏好；None = 旧版配置未写过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_layout: Option<WorkspaceLayoutPrefs>,
+    /// 新会话页的「自动模式」开关（跨机同步）。
+    #[serde(default)]
+    pub auto_mode: bool,
     /// 是否允许 server 端远程查看和控制本机会话；默认关闭。
     pub remote_control_enabled: bool,
     /// 新建会话模型选择器中收藏的模型，键格式为 `<agentKind>:<modelId>`。
@@ -398,6 +442,8 @@ impl Default for Settings {
             relay_groups: String::new(),
             starlink_host_enabled: true,
             starlink_server: String::new(),
+            workspace_layout: None,
+            auto_mode: false,
             remote_control_enabled: false,
             model_favorites: Vec::new(),
             session_shortcuts: Vec::new(),
@@ -461,6 +507,61 @@ mod tests {
     fn removed_taskbar_status_toggle_still_loads() {
         // Butterfly is always on; old configs carrying the toggle must still parse.
         assert!(serde_json::from_str::<Settings>(r#"{"taskbarStatusEnabled":false}"#).is_ok());
+    }
+
+    #[test]
+    fn auto_mode_defaults_false_and_round_trips() {
+        assert!(!Settings::default().auto_mode);
+        let legacy: Settings = serde_json::from_str(r#"{"theme":"ink-dark"}"#).unwrap();
+        assert!(!legacy.auto_mode);
+        let on: Settings = serde_json::from_str(r#"{"autoMode":true}"#).unwrap();
+        assert!(on.auto_mode);
+        assert!(serde_json::to_string(&on).unwrap().contains(r#""autoMode":true"#));
+    }
+
+    #[test]
+    fn workspace_layout_defaults_to_none_for_legacy_configs() {
+        assert!(Settings::default().workspace_layout.is_none());
+        let legacy: Settings = serde_json::from_str(r#"{"theme":"ink-dark"}"#).unwrap();
+        assert!(legacy.workspace_layout.is_none());
+        // None 不写盘：旧配置升级后不会多出一个空对象。
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!json.contains("workspaceLayout"));
+    }
+
+    #[test]
+    fn workspace_layout_prefs_round_trip_and_normalize() {
+        let prefs = super::WorkspaceLayoutPrefs {
+            width_ratio: Some(0.42),
+            minimap: false,
+            soft_wrap: true,
+            mode: "browser".into(),
+        };
+        let settings = Settings { workspace_layout: Some(prefs.clone()), ..Settings::default() };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains(r#""workspaceLayout":{"widthRatio":0.42,"minimap":false,"softWrap":true,"mode":"browser"}"#));
+        let parsed: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.workspace_layout, Some(prefs));
+
+        // 脏数据归一化：越界/非有限宽度清空，未知 mode 回落到 files。
+        let dirty = super::WorkspaceLayoutPrefs { width_ratio: Some(2.0), minimap: true, soft_wrap: true, mode: "terminal".into() };
+        let clean = dirty.normalized();
+        assert_eq!(clean.width_ratio, None);
+        assert_eq!(clean.mode, "files");
+        let nan = super::WorkspaceLayoutPrefs { width_ratio: Some(f64::NAN), minimap: true, soft_wrap: true, mode: "git".into() }.normalized();
+        assert_eq!(nan.width_ratio, None);
+        assert_eq!(nan.mode, "git");
+    }
+
+    #[test]
+    fn workspace_layout_prefs_fill_missing_fields() {
+        // 只存了宽度时，其余字段按默认值补齐。
+        let parsed: Settings = serde_json::from_str(r#"{"workspaceLayout":{"widthRatio":0.5}}"#).unwrap();
+        let prefs = parsed.workspace_layout.unwrap();
+        assert_eq!(prefs.width_ratio, Some(0.5));
+        assert!(prefs.minimap);
+        assert!(prefs.soft_wrap);
+        assert_eq!(prefs.mode, "files");
     }
 
     #[test]

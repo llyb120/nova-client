@@ -839,12 +839,46 @@ impl AntigravityRuntime {
     pub async fn import_accounts(
         &self,
         path: &std::path::Path,
+    ) -> Result<AntigravityAccountsImportResult, String> {        let _exclusive = self
+            .account_gate
+            .try_write()
+            .map_err(|_| "Antigravity 正在执行请求、探测模型或换号，请在结束后重试")?;
+        let result = self.accounts.import_accounts_from_path(path)?;
+        if result.active_updated {
+            self.clear_quota_cache();
+            self.drain_live_processes().await;
+        } else if !result.updated_account_ids.is_empty() {
+            let mut cache = self.quota_cache.lock().unwrap();
+            for id in &result.updated_account_ids {
+                cache.remove(&Some(id.clone()));
+            }
+        }
+        self.emit_accounts(&result.snapshot);
+        Ok(result)
+    }
+
+    /// Starlink：导出到 JSON 文本（由 A 机写成自己的文件，避免写到目标机磁盘）。
+    pub async fn export_accounts_content(
+        &self,
+        account_ids: &[String],
+    ) -> Result<(AntigravityAccountsExportResult, String), String> {
+        let _read = self
+            .account_gate
+            .try_read()
+            .map_err(|_| "Antigravity 正在切换或登录账号，请稍后再导出")?;
+        self.accounts.export_accounts_to_json(account_ids)
+    }
+
+    /// Starlink：从 JSON 文本导入（内容来自 A 机从它自己的文件读出的字节）。
+    pub async fn import_accounts_content(
+        &self,
+        content: &str,
     ) -> Result<AntigravityAccountsImportResult, String> {
         let _exclusive = self
             .account_gate
             .try_write()
             .map_err(|_| "Antigravity 正在执行请求、探测模型或换号，请在结束后重试")?;
-        let result = self.accounts.import_accounts_from_path(path)?;
+        let result = self.accounts.import_accounts_from_json(content.as_bytes())?;
         if result.active_updated {
             self.clear_quota_cache();
             self.drain_live_processes().await;

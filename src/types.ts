@@ -496,6 +496,15 @@ export interface PendingNewSessionSeed {
   quote: string;
 }
 
+/** 文件侧栏全局偏好：不含按会话记的 open。 */
+export interface WorkspaceLayoutPrefs {
+  /** 侧栏宽度比例（0–0.7）；null = 自动（默认 480 px）。 */
+  widthRatio: number | null;
+  minimap: boolean;
+  softWrap: boolean;
+  mode: "layout" | "files" | "artifacts" | "git" | "browser" | "context" | "memory";
+}
+
 export interface Settings {
   claudePath: string;
   /** 仅 Lyra 本地 provider 连接设置，不启用独立后端。 */
@@ -554,6 +563,10 @@ export interface Settings {
   starlinkHostEnabled?: boolean;
   /** 最近一次用过的 Starlink 中转地址（空 = 回退 relayServer）。 */
   starlinkServer?: string;
+  /** 新会话页的「自动模式」开关（跨机同步）。 */
+  autoMode?: boolean;
+  /** 外观 → 文件侧栏的全局偏好；旧版配置可能没有。 */
+  workspaceLayout?: WorkspaceLayoutPrefs | null;
   /** 是否允许 server 端远程查看和控制本机会话（默认关闭） */
   remoteControlEnabled: boolean;
   /** 新建会话模型选择器中收藏的模型，键格式为 `<agentKind>:<modelId>` */
@@ -703,7 +716,24 @@ export interface HeadlessBrowserView {
   loading?: boolean | null;
   /** data:image/jpeg;base64 的一帧画面。 */
   image?: string | null;
+  /** 目标标签的视口宽高（CSS px）：手动点击的坐标换算基准。 */
+  viewportWidth?: number;
+  viewportHeight?: number;
+  /** 当前焦点是否在输入控件上（含同源 iframe 的浅层探测）。 */
+  editable?: boolean;
 }
+
+/** 侧栏手动操作（与 Rust `ManualBrowserAction` 一一对应）。 */
+export type HeadlessBrowserAction =
+  | { action: "click"; x: number; y: number; button?: "left" | "right" | "middle"; clickCount?: number }
+  | { action: "pointer"; phase: "down" | "move" | "up"; x: number; y: number }
+  | { action: "scroll"; x: number; y: number; deltaX?: number; deltaY: number }
+  | { action: "type"; text: string }
+  | { action: "press"; key: string }
+  | { action: "goto"; url: string }
+  | { action: "back" }
+  | { action: "forward" }
+  | { action: "reload" };
 
 export interface AgentInstructionTarget {
   agentKind: AgentKind;

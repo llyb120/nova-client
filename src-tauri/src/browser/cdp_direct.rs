@@ -4868,7 +4868,8 @@ impl CdpClient {
         let stop_sid = {
             let mut sc = self.inner.screencast.lock().unwrap();
             match sc.as_ref() {
-                Some(s) if s.last_heartbeat.elapsed() > Duration::from_secs(7) => {
+                // 侧栏 6s 一次 poll 续期；20s 给足够的容错，避免短暂卡顿就停帧后再重拍。
+                Some(s) if s.last_heartbeat.elapsed() > Duration::from_secs(20) => {
                     let sid = s.session_id.clone();
                     *sc = None;
                     Some(sid)
@@ -4879,6 +4880,203 @@ impl CdpClient {
         if let Some(sid) = stop_sid {
             let _ = self.call("Page.stopScreencast", json!({}), Some(&sid)).await;
         }
+    }
+
+    /// 当前标签的视口尺寸（失败回退到窗口常量）。
+    pub(crate) async fn viewport_size(&self, sid: &str) -> (f64, f64) {
+        let fallback = (HEADLESS_WINDOW_WIDTH as f64, HEADLESS_WINDOW_HEIGHT as f64);
+        let Ok(value) = self
+            .call_opts(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "[window.innerWidth, window.innerHeight].join(',')",
+                    "returnByValue": true,
+                    "silent": true,
+                }),
+                Some(sid),
+                None,
+                true,
+                Duration::from_millis(500),
+            )
+            .await
+        else {
+            return fallback;
+        };
+        let raw = value["result"]["value"].as_str().unwrap_or_default();
+        let mut parts = raw.split(',');
+        let width = parts.next().and_then(|v| v.parse::<f64>().ok());
+        let height = parts.next().and_then(|v| v.parse::<f64>().ok());
+        match (width, height) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h),
+            _ => fallback,
+        }
+    }
+
+    /// 当前焦点是否落在可输入控件上（含同源 iframe 的浅层探测）。
+    /// 单次带短超时的 evaluate，失败就当不可输入——绝不阻断视图刷新。
+    pub(crate) async fn editable(&self, sid: &str) -> bool {
+        const EXPR: &str = r#"(() => {
+            const probe = (doc) => {
+                try {
+                    const el = doc.activeElement;
+                    if (!el) return false;
+                    const tag = (el.tagName || '').toLowerCase();
+                    if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+                    if (el.isContentEditable) return true;
+                    if (tag === 'iframe') {
+                        try { return probe(el.contentDocument); } catch { return false; }
+                    }
+                    return false;
+                } catch { return false; }
+            };
+            return probe(document);
+        })()"#;
+        match self
+            .call_opts(
+                "Runtime.evaluate",
+                json!({ "expression": EXPR, "returnByValue": true, "silent": true }),
+                Some(sid),
+                None,
+                true,
+                Duration::from_millis(500),
+            )
+            .await
+        {
+            Ok(value) => value["result"]["value"].as_bool().unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    /// 侧栏面板用：视口尺寸 + 焦点是否在输入框。一次性拿齐，避免把 ensure_session 暴露出去。
+    pub(crate) async fn viewport_and_editable(&self, tag: &str) -> (f64, f64, bool) {
+        let fallback = (HEADLESS_WINDOW_WIDTH as f64, HEADLESS_WINDOW_HEIGHT as f64);
+        let Ok(sid) = self.ensure_session(tag).await else {
+            return (fallback.0, fallback.1, false);
+        };
+        let (w, h) = self.viewport_size(&sid).await;
+        (w, h, self.editable(&sid).await)
+    }
+
+    /// 手动接管：把用户在侧栏画布上的点击/拖拽/滚动/键送进页面。
+    pub(crate) async fn manual_control(&self, tag: &str, action: &ManualBrowserAction) -> Result<Value, String> {
+        // 导航类动作不需要视口坐标，先处理以免无谓的尺寸查询。
+        match action {
+            ManualBrowserAction::Goto { url } => {
+                self.goto(tag, url).await?;
+                return self.manual_state(tag, 140).await;
+            }
+            ManualBrowserAction::Back => {
+                self.navigate_history(tag, -1).await?;
+                return self.manual_state(tag, 140).await;
+            }
+            ManualBrowserAction::Forward => {
+                self.navigate_history(tag, 1).await?;
+                return self.manual_state(tag, 140).await;
+            }
+            ManualBrowserAction::Reload => {
+                self.reload(tag).await?;
+                return self.manual_state(tag, 140).await;
+            }
+            _ => {}
+        }
+        let sid = self.ensure_session(tag).await?;
+        let (vw, vh) = self.viewport_size(&sid).await;
+        // move 只在拖拽中高频出现：绝不能每次都回传整张图。
+        let mut skip_state = false;
+        match action {
+            ManualBrowserAction::Click { x, y, button, click_count } => {
+                let (x, y) = clamp_point(*x, *y, vw, vh)?;
+                let button = button.as_deref().unwrap_or("left");
+                let button = if matches!(button, "left" | "right" | "middle") { button } else { "left" };
+                let clicks = click_count.unwrap_or(1).clamp(1, 2);
+                *self.inner.active_tag.lock().unwrap() = Some(tag.to_string());
+                self.click_point(&sid, x, y, button, clicks, true).await?;
+            }
+            ManualBrowserAction::Pointer { phase, x, y } => {
+                let (x, y) = clamp_point(*x, *y, vw, vh)?;
+                match phase.as_str() {
+                    "down" => {
+                        *self.inner.active_tag.lock().unwrap() = Some(tag.to_string());
+                        self.call(
+                            "Input.dispatchMouseEvent",
+                            json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}),
+                            Some(&sid),
+                        )
+                        .await?;
+                    }
+                    "move" => {
+                        skip_state = true;
+                        self.call(
+                            "Input.dispatchMouseEvent",
+                            json!({"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1}),
+                            Some(&sid),
+                        )
+                        .await?;
+                    }
+                    "up" => {
+                        self.call(
+                            "Input.dispatchMouseEvent",
+                            json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}),
+                            Some(&sid),
+                        )
+                        .await?;
+                    }
+                    other => return Err(format!("不支持的拖拽阶段：{other}")),
+                }
+            }
+            ManualBrowserAction::Scroll { x, y, delta_x, delta_y } => {
+                let (x, y) = clamp_point(*x, *y, vw, vh)?;
+                let (dx, dy) = clamp_scroll(*delta_x, *delta_y)?;
+                self.call(
+                    "Input.dispatchMouseEvent",
+                    json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy}),
+                    Some(&sid),
+                )
+                .await?;
+            }
+            ManualBrowserAction::Type { text } => {
+                let text = text.trim_end_matches('\n');
+                if text.is_empty() {
+                    return Err("请输入要发送的文字".into());
+                }
+                let text: String = text.chars().take(16000).collect();
+                self.call("Input.insertText", json!({ "text": text }), Some(&sid)).await?;
+            }
+            ManualBrowserAction::Press { key } => {
+                self.press_key(&sid, key, false, true).await?;
+            }
+            ManualBrowserAction::Goto { .. }
+            | ManualBrowserAction::Back
+            | ManualBrowserAction::Forward
+            | ManualBrowserAction::Reload => unreachable!("导航类动作已在前面返回"),
+        }
+        if skip_state {
+            return Ok(Value::Null);
+        }
+        self.manual_state(tag, 120).await
+    }
+
+    /// 手动操作后的轻量状态回传：只为了即时反馈，不重拍整张图。
+    async fn manual_state(&self, tag: &str, settle_ms: u64) -> Result<Value, String> {
+        if settle_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        }
+        let sid = self.ensure_session(tag).await?;
+        let (vw, vh) = self.viewport_size(&sid).await;
+        let editable = self.editable(&sid).await;
+        let tab = self
+            .list_tabs()
+            .into_iter()
+            .find(|t| t.tag == tag);
+        Ok(json!({
+            "tabTag": tag,
+            "title": tab.as_ref().map(|t| t.title.clone()).unwrap_or_default(),
+            "url": tab.as_ref().map(|t| t.url.clone()).unwrap_or_default(),
+            "loading": tab.as_ref().map(|t| t.loading).unwrap_or(false),
+            "editable": editable,
+            "viewportWidth": vw,
+            "viewportHeight": vh,
+        }))
     }
 }
 
@@ -5711,6 +5909,89 @@ pub(crate) fn session_tags(app: &AppHandle, thread_id: &str) -> HashSet<String> 
         .map(|(tag, _)| tag.clone())
         .collect();
     tags
+}
+
+/// 手动操作坐标/滚动量的归一化（与 CDP 无关的纯函数，便于单测）。
+fn clamp_point(x: f64, y: f64, vw: f64, vh: f64) -> Result<(f64, f64), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("坐标无效".into());
+    }
+    Ok((x.clamp(0.0, vw), y.clamp(0.0, vh)))
+}
+
+fn clamp_scroll(delta_x: Option<f64>, delta_y: f64) -> Result<(f64, f64), String> {
+    let dx = delta_x.unwrap_or(0.0);
+    if !dx.is_finite() || !delta_y.is_finite() {
+        return Err("滚动量无效".into());
+    }
+    Ok((dx.clamp(-1600.0, 1600.0), delta_y.clamp(-1600.0, 1600.0)))
+}
+
+/// 用户在侧栏画布上的手动操作。与前端 `HeadlessBrowserAction` 一一对应。
+#[derive(Debug, Clone, serde::Deserialize)]
+// rename_all 只改变体名；字段名要靠 rename_all_fields，否则 deltaX/clickCount 对不上。
+#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub(crate) enum ManualBrowserAction {
+    Click {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        click_count: Option<u8>,
+    },
+    /// 鼠标拖拽/框选/滑块：down → move → up。
+    Pointer { phase: String, x: f64, y: f64 },
+    Scroll {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        delta_x: Option<f64>,
+        delta_y: f64,
+    },
+    Type { text: String },
+    Press { key: String },
+    Goto { url: String },
+    Back,
+    Forward,
+    Reload,
+}
+
+/// 手动模式新建标签页：归属当前会话并通知侧栏。
+pub(crate) async fn open_manual_tab(app: &AppHandle, thread_id: &str, url: Option<&str>) -> Result<TabInfo, String> {
+    if !crate::browser::ext_ws::prefers_headless(app) {
+        return Err("请先开启无头浏览器开关".into());
+    }
+    let client = ensure_headless(app).await?;
+    let target_url = url.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("about:blank");
+    let tab = client.open_tab(target_url).await?;
+    let Some(mgr) = app.try_state::<HeadlessManager>() else {
+        return Ok(tab);
+    };
+    let owner = mgr
+        .threads
+        .lock()
+        .unwrap()
+        .get(thread_id)
+        .and_then(|roots| roots.first().cloned())
+        .unwrap_or_else(|| format!("ui:{thread_id}"));
+    drop(mgr);
+    bind_thread(app, thread_id, &owner);
+    claim_tab(app, &owner, &tab.tag);
+    Ok(tab)
+}
+
+/// 关闭手动模式的标签：只允许关闭本会话自己的标签。
+pub(crate) async fn close_manual_tab(app: &AppHandle, thread_id: &str, tag: &str) -> Result<(), String> {
+    if !session_tags(app, thread_id).contains(tag) {
+        return Err("该标签不属于当前会话".into());
+    }
+    let client = current_client(app).ok_or("无头浏览器未启动")?;
+    client.close_tab(tag).await?;
+    if let Some(mgr) = app.try_state::<HeadlessManager>() {
+        mgr.tabs.lock().unwrap().retain(|(t, _)| t != tag);
+    }
+    Ok(())
 }
 
 pub(crate) async fn dismiss_headless_cursor(app: &AppHandle, tag: Option<&str>) {
@@ -7578,5 +7859,90 @@ document.addEventListener('click', e => {
         assert_eq!(strip_url_hash("https://example.com/#!/home"), "https://example.com/#!/home");
         assert_eq!(strip_url_hash("https://example.com/#tab?a=1"), "https://example.com/#tab?a=1");
         assert_eq!(strip_url_hash("https://example.com/#view=grid"), "https://example.com/#view=grid");
+    }
+
+    #[test]
+    fn manual_click_action_parses_and_defaults_button() {
+        let a: ManualBrowserAction = serde_json::from_value(json!({
+            "action": "click", "x": 10.0, "y": 20.5
+        }))
+        .unwrap();
+        match a {
+            ManualBrowserAction::Click { x, y, button, click_count } => {
+                assert_eq!((x, y), (10.0, 20.5));
+                assert!(button.is_none());
+                assert!(click_count.is_none());
+            }
+            other => panic!("应为 click：{other:?}"),
+        }
+        // camelCase 字段名必须与前端一致，否则 double click 会丢掉次数。
+        let b: ManualBrowserAction = serde_json::from_value(json!({
+            "action": "click", "x": 1.0, "y": 2.0, "button": "right", "clickCount": 2
+        }))
+        .unwrap();
+        assert!(matches!(b, ManualBrowserAction::Click { button: Some(ref b), click_count: Some(2), .. } if b == "right"));
+    }
+
+    #[test]
+    fn manual_actions_parse_every_variant() {
+        let cases = [
+            (json!({"action": "pointer", "phase": "down", "x": 1.0, "y": 2.0}), "pointer"),
+            (json!({"action": "scroll", "x": 1.0, "y": 2.0, "deltaY": 120}), "scroll"),
+            (json!({"action": "scroll", "x": 1.0, "y": 2.0, "deltaX": -3, "deltaY": 4}), "scroll"),
+            (json!({"action": "type", "text": "你好"}), "type"),
+            (json!({"action": "press", "key": "Enter"}), "press"),
+            (json!({"action": "goto", "url": "example.com"}), "goto"),
+            (json!({"action": "back"}), "back"),
+            (json!({"action": "forward"}), "forward"),
+            (json!({"action": "reload"}), "reload"),
+        ];
+        for (value, tag) in cases {
+            let action: ManualBrowserAction = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("{tag} 无法反序列化（{error}）：{value}"));
+            let matches_tag = matches!(
+                (tag, &action),
+                ("pointer", ManualBrowserAction::Pointer { .. })
+                    | ("scroll", ManualBrowserAction::Scroll { .. })
+                    | ("type", ManualBrowserAction::Type { .. })
+                    | ("press", ManualBrowserAction::Press { .. })
+                    | ("goto", ManualBrowserAction::Goto { .. })
+                    | ("back", ManualBrowserAction::Back)
+                    | ("forward", ManualBrowserAction::Forward)
+                    | ("reload", ManualBrowserAction::Reload)
+            );
+            assert!(matches_tag, "{tag} 解析到了错误的变体：{action:?}");
+        }
+        // 未知动作必须报错，不能默默当成点击。
+        assert!(serde_json::from_value::<ManualBrowserAction>(json!({"action": "hover"})).is_err());
+    }
+
+    #[test]
+    fn manual_coordinates_clamp_to_viewport() {
+        // 越界坐标要夹到视口内，否则 CDP 会把点击丢到页面外。
+        assert_eq!(clamp_point(-5.0, -5.0, 1500.0, 760.0).unwrap(), (0.0, 0.0));
+        assert_eq!(clamp_point(9999.0, 9999.0, 1500.0, 760.0).unwrap(), (1500.0, 760.0));
+        assert_eq!(clamp_point(100.0, 200.0, 1500.0, 760.0).unwrap(), (100.0, 200.0));
+        // NaN/无穷必须报错而不是静默变成 0。
+        assert!(clamp_point(f64::NAN, 1.0, 1500.0, 760.0).is_err());
+        assert!(clamp_point(1.0, f64::INFINITY, 1500.0, 760.0).is_err());
+    }
+
+    #[test]
+    fn manual_scroll_amounts_clamp_and_reject_non_finite() {
+        assert_eq!(clamp_scroll(None, 120.0).unwrap(), (0.0, 120.0));
+        assert_eq!(clamp_scroll(Some(5000.0), -5000.0).unwrap(), (1600.0, -1600.0));
+        assert!(clamp_scroll(Some(f64::NAN), 1.0).is_err());
+        assert!(clamp_scroll(None, f64::NEG_INFINITY).is_err());
+    }
+
+    #[test]
+    fn manual_drag_phase_values_are_the_documented_set() {
+        // down/move/up 是前端唯一会发的三种；up 必须能被识别（否则页面侧会卡住按着）。
+        for phase in ["down", "move", "up"] {
+            let action: ManualBrowserAction =
+                serde_json::from_value(json!({"action": "pointer", "phase": phase, "x": 0.0, "y": 0.0}))
+                    .unwrap();
+            assert!(matches!(action, ManualBrowserAction::Pointer { .. }));
+        }
     }
 }

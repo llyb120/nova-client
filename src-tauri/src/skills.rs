@@ -338,13 +338,8 @@ pub fn install_skill_path(config_dir: &Path, path: &Path) -> Result<SkillInfo, S
 }
 
 pub fn install_skill_zip(config_dir: &Path, zip_path: &Path) -> Result<SkillInfo, String> {
-    let tmp = std::env::temp_dir().join(format!(
-        "nova-skill-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
+    // 目录名必须唯一：并发安装（或同一毫秒内两次安装）共用目录会互相看到对方的 SKILL.md。
+    let tmp = std::env::temp_dir().join(format!("nova-skill-{}", uuid::Uuid::new_v4()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| format!("创建临时目录失败：{e}"))?;
 
@@ -482,3 +477,83 @@ pub fn sync_skills_to_backends(config_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+
+/// 通过字节流安装 zip（Starlink 下 A 机读本地 .zip，实际安装发生在 B 机）。
+/// 写盘到唯一临时文件后复用 install_skill_zip，用完即删。
+pub fn install_skill_zip_bytes(config_dir: &Path, bytes: &[u8]) -> Result<SkillInfo, String> {
+    const MAX_BYTES: usize = 20 * 1024 * 1024;
+    if bytes.is_empty() {
+        return Err("skill 压缩包为空".into());
+    }
+    if bytes.len() > MAX_BYTES {
+        return Err("skill 压缩包超过 20 MiB".into());
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "nova-skill-upload-{}.zip",
+        uuid::Uuid::new_v4()
+    ));
+    fs::write(&tmp, bytes).map_err(|e| format!("写入临时压缩包失败：{e}"))?;
+    let result = install_skill_zip(config_dir, &tmp);
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// 构造一个只含 SKILL.md 的最小 zip，避免测试依赖外部夹具。
+    fn skill_zip(name: &str, body: &str) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file(
+            format!("{name}/SKILL.md"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn install_zip_bytes_installs_skill_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = skill_zip("demo", "---\ndescription: 演示技能\n---\n正文\n");
+        let info = install_skill_zip_bytes(dir.path(), &bytes).unwrap();
+        assert_eq!(info.name, "demo");
+        assert_eq!(info.description, "演示技能");
+        assert!(skills_dir(dir.path()).join("demo").join("SKILL.md").is_file());
+        // 临时文件必须清理，否则每次安装都会在 temp 里留一份压缩包。
+        let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("nova-skill-upload-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "临时压缩包未清理：{leftovers:?}");
+    }
+
+    #[test]
+    fn install_zip_bytes_rejects_empty_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(install_skill_zip_bytes(dir.path(), &[]).is_err());
+        // 超过上限时在写临时文件之前就拒绝。
+        assert!(install_skill_zip_bytes(dir.path(), &vec![0u8; 20 * 1024 * 1024 + 1]).is_err());
+    }
+
+    #[test]
+    fn install_zip_bytes_reports_missing_skill_md() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"no skill here").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let error = install_skill_zip_bytes(dir.path(), &bytes).unwrap_err();
+        assert!(error.contains("SKILL.md"), "错误信息应指出缺少 SKILL.md：{error}");
+    }
+}

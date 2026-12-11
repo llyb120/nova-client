@@ -1,5 +1,6 @@
 import { createSignal, For, onSettled, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { showToast } from "../store";
 import "./VaultPop.css";
 
@@ -13,7 +14,20 @@ export default function VaultPop() {
   const [items, setItems] = createSignal<Item[]>([]);
   const [draft, setDraft] = createSignal<Draft | null>(null);
   const refresh = () => invoke<Item[]>("vault_list").then(setItems, (e) => showToast(String(e)));
-  onSettled(() => { void refresh(); });
+  onSettled(() => {
+    void refresh();
+    // 另一窗口 / 另一台机器改过密码本时列表要跟着变（含新增与删除）。
+    let disposed = false;
+    let off: (() => void) | undefined;
+    void listen("vault:changed", () => void refresh()).then((fn) => {
+      if (disposed) fn();
+      else off = fn;
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      off?.();
+    };
+  });
   const patch = (p: Partial<Draft>) => setDraft((d) => d && { ...d, ...p });
   const save = async () => {
     const d = draft();
