@@ -1480,6 +1480,9 @@ fn prompt_parts(text: &str, images: &[PromptImage]) -> Vec<Value> {
                 }));
                 continue;
             }
+        } else if let Some(part) = super::attachments::capture(image) {
+            parts.push(part);
+            continue;
         } else if let Some(path) = save_attachment_to_temp(image) {
             parts.push(json!({ "type": "local_image", "path": path }));
             continue;

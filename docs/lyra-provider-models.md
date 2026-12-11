@@ -37,6 +37,13 @@ Token 分项计数、Responses 续接、持久命令、分身 恢复和 MCP 配�
 - OpenAI、Anthropic、火山方舟文档通过浏览器读取。腾讯 Token Plan / TokenHub、百炼第三方模型、Kimi Coding 专属模型的额外私有约束尚需各自接口资料确认；不按原厂模型名推断这些转售/专属端点的参数。
 - 本地订阅转发通过离线认证、请求构造和本机模拟服务测试验证；未使用真实订阅账号发起推理，实际可用性仍取决于账号权限及上游兼容性。
 
+## 聊天附件
+
+模型目录中的 `audio`、`video`、`file`、`pdf` 描述输入能力，不代表所有接口接受相同的请求格式。Lyra 只对用户选择的附件发送内容，不会把消息里出现的普通路径当作上传指令。单个原生附件最多 20 MiB；当前请求最多嵌入 45 MiB 非图片附件（编码前）。模型切换、格式不匹配、临时快照失效或超过预算时，沿用本地路径提示。
+
+- [OpenAI 文件输入](https://developers.openai.com/api/docs/guides/file-inputs)：Chat Completions 使用 `file`（仅 PDF）；Responses 使用 `input_file`（PDF 以及常见文档、文本和表格）。直接附文件内容，无需 File Search、文件 ID 或另一次上传。Anthropic Messages 的 PDF 使用 `document`。
+- 兼容 Chat 接口：音频使用 `input_audio`（WAV/MP3）；声明视频输入的兼容网关可使用 `video_url`（MP4/MOV/WebM 数据 URL）。MiMo 官方端点的 `input_audio.data` 使用数据 URL。网关是否实现这些内容块取决于实际端点，不能从模型名称推断。
+
 ## 旧后端选择迁移
 
 - 启动时自动迁移可确认的旧会话历史、场景模型、模型收藏和 `selectModel` 快捷键；前端初始化时迁移 local storage 中的最近模型、思考档位及收藏。两端使用同一模型映射，保留原模型和 effort，必要时编码为 Lyra 的 `/variant/<effort>`，不以默认模型替换原选择。

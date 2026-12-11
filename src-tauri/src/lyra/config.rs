@@ -94,6 +94,7 @@ pub struct ResolvedModel {
     pub top_p: Option<f64>,
     /// 当前模型是否声明支持图片输入；旧会话中的图片对 text-only 模型应降级为占位文本。
     pub supports_images: bool,
+    pub input_modalities: Vec<String>,
     /// deepseek 等要求 assistant 消息回传 reasoning_content。
     pub requires_reasoning_content: bool,
     /// 非官方 OpenAI 兼容代理默认发送会话亲和头，提高前缀缓存命中。
@@ -695,6 +696,8 @@ pub fn resolve_model(
             service_tier,
             temperature,
             top_p,
+            input_modalities: model.pointer("/modalities/input").and_then(Value::as_array)
+                .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
             supports_images: model
                 .pointer("/modalities/input")
                 .and_then(Value::as_array)

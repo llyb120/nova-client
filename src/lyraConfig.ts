@@ -168,7 +168,9 @@ function serializeModel(m: ModelDraft) {
   if (m.reasoning === hasVariants(m.raw)) delete out.reasoning;
   else out.reasoning = m.reasoning;
   if (m.image || isObject(m.raw.modalities)) {
-    out.modalities = { ...m.raw.modalities, input: m.image ? ["text", "image"] : ["text"] };
+    const input: string[] = Array.isArray(m.raw.modalities?.input) ? [...m.raw.modalities.input] : ["text"];
+    if (m.image && !input.includes("image")) input.push("image");
+    out.modalities = { ...m.raw.modalities, input: m.image ? input : input.filter(type => type !== "image") };
   }
   const limit: Record<string, any> = { ...m.raw.limit };
   for (const key of ["context", "output"] as const) {

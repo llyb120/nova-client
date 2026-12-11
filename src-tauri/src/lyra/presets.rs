@@ -526,7 +526,8 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
                 }
             }
         } else { String::new() };
-        let print = fingerprint(&["15", preset.id, &base_url, &api_key, &headers, &local_models,
+        // 旧缓存仅保留图片输入，且可能缺少 OpenDesign 的推理模型。
+        let print = fingerprint(&["17", preset.id, &base_url, &api_key, &headers, &local_models,
             provider["api"].as_str().unwrap_or(""), provider["localAuth"].as_str().unwrap_or(""), &auth_print, &team_provider_sig]);
         if !force && cache_fresh(&cache[id.as_str()], &print, now) {
             continue;
@@ -992,6 +993,8 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
         let info = provider_info.or_else(|| catalog_model(catalog, id));
         // Lyra 是 agent，不支持工具调用的模型（深度研究、数学等）选了也用不了。
         let tool_call = entry["supported_parameters"].as_array().map(|p| p.iter().any(|v| v == "tools"))
+            // OpenDesign 可能只列推理参数；没列 tools 表示未知，而不是明确不支持。
+            .filter(|has_tools| *has_tools || preset_id != "opendesign")
             .or_else(|| info.and_then(|i| i["tool_call"].as_bool())).unwrap_or(true);
         if !tool_call {
             continue;
@@ -1055,9 +1058,13 @@ fn convert(list: &Value, meta: Option<&Value>, catalog: Option<&Value>, preset_i
                 || has_image(info.and_then(|i| i.pointer("/modalities/input"))),
             None => has_image(info.and_then(|i| i.pointer("/modalities/input"))),
         };
-        if image {
-            model["modalities"] = json!({ "input": ["text", "image"] });
+        let declared = live_modalities.or_else(|| info.and_then(|i| i.pointer("/modalities/input")).and_then(Value::as_array));
+        let mut input = vec!["text"];
+        if image { input.push("image"); }
+        for kind in ["audio", "video", "file", "pdf"] {
+            if declared.is_some_and(|items| items.iter().any(|item| item == kind)) { input.push(kind); }
         }
+        if input.len() > 1 { model["modalities"] = json!({ "input": input }); }
         let reasoning_info = info.or_else(|| reasoning_catalog_model(catalog, id));
         if let Some(info) = reasoning_info {
             // DeepSeek、GLM、Kimi 等要求多轮里回传 reasoning_content，否则报错或丢思维链。
@@ -2010,7 +2017,7 @@ env_key = "TEST_KEY"
         let models = convert(&zen, Some(&meta), None, "");
         assert_eq!(models["gpt-6"], json!({
             "api": "openai-responses", "name": "GPT-6", "limit": { "context": 400000, "output": 128000 },
-            "modalities": { "input": ["text", "image"] }, "reasoning": true,
+            "modalities": { "input": ["text", "image", "pdf"] }, "reasoning": true,
             "options": { "supportsReasoningEffort": true, "supportsThinkingToggle": false },
             "variants": { "low": { "reasoningEffort": "low" }, "high": { "reasoningEffort": "high" } },
         }));
@@ -2179,6 +2186,34 @@ env_key = "TEST_KEY"
         let eco = &renamed["provider"]["od"]["models"]["deepseek-v4.1-flash-eco"];
         assert_eq!(eco["name"], "Eco 便宜版");
         assert_eq!(eco["modalities"]["input"], json!(["text", "image"]));
+    }
+
+    #[test]
+    fn opendesign_keeps_declared_input_modalities_only() {
+        let live = json!({"data":[{"id":"av","architecture":{"input_modalities":["text","image","audio","video"]}},
+            {"id":"doc","architecture":{"input_modalities":["text","image","file"]}},
+            {"id":"video-out","architecture":{"input_modalities":["text"],"output_modalities":["video"]}}]});
+        let models = convert(&live, None, None, "opendesign");
+        assert_eq!(models["av"]["modalities"]["input"], json!(["text","image","audio","video"]));
+        assert_eq!(models["doc"]["modalities"]["input"], json!(["text","image","file"]));
+        assert!(models["video-out"].get("modalities").is_none());
+    }
+
+    #[test]
+    fn opendesign_partial_parameters_do_not_hide_models() {
+        let params = json!(["reasoning", "include_reasoning"]);
+        let list = json!({ "data": [
+            { "id": "deepseek-v4-flash", "supported_parameters": params },
+            { "id": "no-tools", "supported_parameters": params },
+            { "id": "live-tools", "supported_parameters": ["tools"] },
+            { "id": "no-parameters" }
+        ] });
+        let meta = json!({ "models": { "no-tools": { "tool_call": false }, "live-tools": { "tool_call": false } } });
+        let od = convert(&list, Some(&meta), None, "opendesign");
+        assert!(od.contains_key("deepseek-v4-flash"));
+        assert!(!od.contains_key("no-tools"));
+        assert!(od.contains_key("live-tools") && od.contains_key("no-parameters"));
+        assert!(!convert(&list, Some(&meta), None, "commandcode").contains_key("deepseek-v4-flash"));
     }
 
     #[test]

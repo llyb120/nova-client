@@ -1153,6 +1153,7 @@ fn completions_messages(
     messages: &[Value],
     model: &ResolvedModel,
 ) -> Vec<Value> {
+    let mut attachment_budget = super::attachments::REQUEST_BYTES;
     let mut out = vec![json!({ "role": "system", "content": system_prompt })];
     // Merge screenshots from parallel tool results into a single `user` message (avoid consecutive user turns).
     let mut screenshot_parts: Vec<Value> = Vec::new();
@@ -1176,10 +1177,7 @@ fn completions_messages(
                     } else if let Some(blocks) = content.as_array() {
                         for block in blocks {
                             match block.get("type").and_then(Value::as_str) {
-                                Some("text") => parts.push(json!({
-                                    "type": "text",
-                                    "text": block.get("text").and_then(Value::as_str).unwrap_or_default()
-                                })),
+                                Some("text") => parts.push(super::attachments::text_or_native(block, model, &mut attachment_budget, "openai-completions")),
                                 Some("image") if model.supports_images => parts.push(json!({
                                     "type": "image_url",
                                     "image_url": { "url": format!("data:{};base64,{}",
@@ -1439,6 +1437,11 @@ fn request_input_budget(value: &Value) -> u64 {
                         // Vision costs depend on resolution/tiling, not base64 bytes.
                         return IMAGE_TOKENS;
                     }
+                    Some("input_file" | "file" | "document" | "input_audio" | "video_url") => {
+                        for key in ["file_data", "file", "source", "input_audio", "video_url"] { fields.remove(key); }
+                        // shortcut: decoded media cost is provider-dependent; never tokenize base64.
+                        return IMAGE_TOKENS;
+                    }
                     // Opaque replay bytes are not tokenizer text; readable reasoning is still counted.
                     // shortcut: hidden reasoning cost is unknown, use provider-native token counting when available.
                     Some("reasoning") => { fields.remove("encrypted_content"); }
@@ -1593,6 +1596,7 @@ pub(super) fn completions_body(
 // ---------- responses ----------
 
 fn responses_input(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
+    let mut attachment_budget = super::attachments::REQUEST_BYTES;
     // With store=false (default; always for Codex) item ids are not persisted upstream and replaying
     // them fails with "not found"; encrypted_content and call_id carry the state instead.
     let stored = model.local_auth.as_deref() != Some("codex") && model.extra_options.get("store") == Some(&Value::Bool(true));
@@ -1618,10 +1622,7 @@ fn responses_input(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
                     } else if let Some(blocks) = content.as_array() {
                         for block in blocks {
                             match block.get("type").and_then(Value::as_str) {
-                                Some("text") => parts.push(json!({
-                                    "type": "input_text",
-                                    "text": block.get("text").and_then(Value::as_str).unwrap_or_default()
-                                })),
+                                Some("text") => parts.push(super::attachments::text_or_native(block, model, &mut attachment_budget, "openai-responses")),
                                 Some("image") if model.supports_images => parts.push(json!({
                                     "type": "input_image",
                                     "image_url": format!("data:{};base64,{}",
@@ -3352,6 +3353,7 @@ fn unsigned_thinking(messages: &[Value]) -> Vec<Value> {
 }
 
 fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
+    let mut attachment_budget = super::attachments::REQUEST_BYTES;
     let mut out: Vec<Value> = Vec::new();
     let mut screenshots: Vec<Value> = Vec::new();
     let embeds = wire_image_embeds(messages, model);
@@ -3374,10 +3376,7 @@ fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
                     } else if let Some(blocks) = content.as_array() {
                         for block in blocks {
                             match block.get("type").and_then(Value::as_str) {
-                                Some("text") => parts.push(json!({
-                                    "type": "text",
-                                    "text": block.get("text").and_then(Value::as_str).unwrap_or_default()
-                                })),
+                                Some("text") => parts.push(super::attachments::text_or_native(block, model, &mut attachment_budget, "anthropic-messages")),
                                 Some("image") if model.supports_images => parts.push(json!({
                                     "type": "image",
                                     "source": {
@@ -4618,6 +4617,7 @@ mod tests {
             temperature: Some(1.0),
             top_p: Some(0.95),
             supports_images: true,
+            input_modalities: Vec::new(),
             requires_reasoning_content: false,
             session_affinity_headers: false,
             session_affinity_format: "openai".into(),

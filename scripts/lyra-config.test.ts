@@ -28,7 +28,7 @@ const raw = {
       npm: "@ai-sdk/openai-compatible",
       options: { baseUrl: "https://e/v1", apiKey: "{env:K}", tool_stream: true, temperature: 0.5, headers: { "X-A": "1" } },
       models: {
-        m: { name: "M", variants: { high: { reasoningEffort: "high" } }, limit: { context: 1000 }, modalities: { input: ["text", "image"], output: ["text"] }, options: { headers: { "X-A": null }, proxy: "" } },
+        m: { name: "M", variants: { high: { reasoningEffort: "high" } }, limit: { context: 1000 }, modalities: { input: ["text", "image", "audio", "video", "file"], output: ["text"] }, options: { headers: { "X-A": null }, proxy: "" } },
         plain: {},
       },
     },
@@ -45,6 +45,9 @@ const p = out.provider.p;
 assert.equal(p.npm, "@ai-sdk/openai-compatible");
 assert.deepEqual(p.options, { baseURL: "https://e/v1", apiKey: "{env:K}", tool_stream: true, temperature: 0.5, headers: { "X-A": "1" } });
 assert.deepEqual(p.models.m, raw.provider.p.models.m);
+const withoutImage = draftFromConfig(raw).providers[0];
+withoutImage.models[0].image = false;
+assert.deepEqual(serializeProvider(withoutImage).models.m.modalities.input, ["text", "audio", "video", "file"]);
 assert.deepEqual(p.models.plain, {});
 
 // 编辑：自定义头/字段按类型写回，思考开关与默认不同时显式写出。

@@ -167,6 +167,9 @@ pub(crate) fn prompt_input(parts: &[Value]) -> (String, Vec<Value>) {
                     None => json!({ "type": "image", "data": data, "mimeType": mime }),
                 });
             }
+            Some("attached_file") => {
+                images.push(json!({"type":"text", "text":part["text"], "novaAttachment":part["novaAttachment"]}));
+            }
             Some("local_image") => {
                 let path = part.get("path").and_then(Value::as_str).unwrap_or_default();
                 if let Some(mime) = image_media_type(path) {

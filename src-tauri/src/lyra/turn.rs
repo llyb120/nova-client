@@ -3010,6 +3010,7 @@ pub(crate) mod tests {
                 temperature: None,
                 top_p: None,
                 supports_images: false,
+                input_modalities: Vec::new(),
                 requires_reasoning_content: false,
                 session_affinity_headers: false,
                 session_affinity_format: "openai".into(),
