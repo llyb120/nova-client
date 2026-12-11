@@ -3339,9 +3339,9 @@ pub(crate) fn build_elicitation_option_id_from_text(
     text: &str,
 ) -> String {
     let questions = elicitation_fields_to_ask_questions(&params.fields);
-    match crate::remote::parse_free_text_for_ask_public(&questions, text) {
-        crate::remote::ParsedAskActionPublic::SkipAll => String::new(),
-        crate::remote::ParsedAskActionPublic::Submit(submissions) => {
+    match crate::remote_terminal_ask::parse_free_text_for_ask(&questions, text) {
+        crate::remote_terminal_ask::ParsedAskAction::SkipAll => String::new(),
+        crate::remote_terminal_ask::ParsedAskAction::Submit(submissions) => {
             let answers: Vec<Vec<String>> = questions
                 .iter()
                 .zip(submissions.iter())

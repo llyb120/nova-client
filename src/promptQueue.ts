@@ -230,8 +230,8 @@ function startPromptQueueDispatcher() {
   });
 }
 
-/** 远程控制忙碌时入队：与桌面 Composer 共用同一条提示词队列和操作界面。 */
-function startRemotePromptQueueBridge() {
+/** 任务栏气泡在会话忙碌时入队：与桌面 Composer 共用同一条提示词队列。 */
+function startBubblePromptQueueBridge() {
   void listen<{ threadId: string; text: string; images?: PromptImage[]; id?: string }>(
     "prompt-queue:enqueue",
     (event) => {
@@ -245,22 +245,7 @@ function startRemotePromptQueueBridge() {
       );
     },
   );
-  void listen<{ threadId?: string; id: string }>("prompt-queue:remove", (event) => {
-    const id = event.payload?.id;
-    if (!id) return;
-    removeQueuedPrompt(id);
-  });
-  void listen<{ threadId?: string; id: string; steerNow?: boolean }>(
-    "prompt-queue:send-now",
-    (event) => {
-      const id = event.payload?.id;
-      if (!id) return;
-      const item = queuedPrompts().find((queued) => queued.id === id);
-      if (!item) return;
-      void dispatchQueuedPrompt(item, !!event.payload?.steerNow);
-    },
-  );
 }
 
 startPromptQueueDispatcher();
-startRemotePromptQueueBridge();
+startBubblePromptQueueBridge();

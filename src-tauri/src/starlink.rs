@@ -9,7 +9,7 @@
 //!
 //! 帧格式是 `{op, clientId, ...}`；`clientId` 是唯一由中转站解释的字段（定向/广播）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -55,6 +55,8 @@ const ASSET_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const LOCAL_FILE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const CLIENT_ASSET_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const RECONNECT_DELAYS_SECS: [u64; 4] = [1, 2, 5, 10];
 
 /// 只能在 A 本机执行的命令：窗口/剪贴板/本机文件，以及 Starlink 自身的控制面。
@@ -143,12 +145,71 @@ enum Pending {
 }
 
 struct ClientSession {
-    out: mpsc::UnboundedSender<Value>,
+    out: mpsc::UnboundedSender<HostOutMsg>,
     generation: u64,
+}
+
+/// 桌面端接入方（A 机）远程图片 32 MiB 内存 LRU 缓存，滚动/切会话免重复跨网拉取。
+struct ClientAssetCache {
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: HashMap<String, (String, Vec<u8>)>,
+    order: VecDeque<String>,
+}
+
+impl ClientAssetCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<(String, Vec<u8>)> {
+        let value = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|item| item == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+        Some(value)
+    }
+
+    fn put(&mut self, key: String, mime: String, bytes: Vec<u8>) {
+        let size = bytes.len();
+        if size > self.max_bytes {
+            return;
+        }
+        if let Some((_, prev)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            if let Some(pos) = self.order.iter().position(|item| item == &key) {
+                self.order.remove(pos);
+            }
+        }
+        self.total_bytes += size;
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (mime, bytes));
+        while self.total_bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, removed)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
 }
 
 pub struct StarlinkClient {
     active: AtomicBool,
+    relay_binary: AtomicBool,
     generation: AtomicU64,
     state: Mutex<String>,
     server: Mutex<String>,
@@ -159,6 +220,7 @@ pub struct StarlinkClient {
     session: Mutex<Option<ClientSession>>,
     task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     pending: Mutex<HashMap<u64, Pending>>,
+    asset_cache: Mutex<ClientAssetCache>,
     next_id: AtomicU64,
     subscribed: Mutex<HashSet<String>>,
 }
@@ -167,6 +229,7 @@ impl StarlinkClient {
     fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
+            relay_binary: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             state: Mutex::new("disconnected".into()),
             server: Mutex::new(String::new()),
@@ -177,6 +240,7 @@ impl StarlinkClient {
             session: Mutex::new(None),
             task: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
+            asset_cache: Mutex::new(ClientAssetCache::new(CLIENT_ASSET_CACHE_MAX_BYTES)),
             next_id: AtomicU64::new(1),
             subscribed: Mutex::new(HashSet::new()),
         }
@@ -190,12 +254,13 @@ impl StarlinkClient {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn session_out(&self) -> Option<mpsc::UnboundedSender<Value>> {
+    fn session_out(&self) -> Option<mpsc::UnboundedSender<HostOutMsg>> {
         self.session.lock().unwrap().as_ref().map(|session| session.out.clone())
     }
 
     fn send(&self, frame: Value) -> bool {
-        self.session_out().is_some_and(|out| out.send(frame).is_ok())
+        self.session_out()
+            .is_some_and(|out| out.send(HostOutMsg::Json(frame)).is_ok())
     }
 
     fn status(&self, app: &AppHandle) -> StarlinkStatus {
@@ -284,8 +349,10 @@ impl StarlinkClient {
             task.abort();
         }
         *self.session.lock().unwrap() = None;
+        self.relay_binary.store(false, Ordering::Relaxed);
         self.active.store(false, Ordering::SeqCst);
         self.subscribed.lock().unwrap().clear();
+        self.asset_cache.lock().unwrap().clear();
         self.fail_pending("Starlink 连接已断开");
         self.set_state(Some(app), "disconnected");
     }
@@ -307,7 +374,7 @@ impl StarlinkClient {
         }
     }
 
-    fn install_session(&self, out: mpsc::UnboundedSender<Value>, generation: u64) {
+    fn install_session(&self, out: mpsc::UnboundedSender<HostOutMsg>, generation: u64) {
         *self.session.lock().unwrap() = Some(ClientSession { out, generation });
     }
 
@@ -315,6 +382,7 @@ impl StarlinkClient {
         let mut session = self.session.lock().unwrap();
         if session.as_ref().is_some_and(|item| item.generation == generation) {
             *session = None;
+            self.relay_binary.store(false, Ordering::Relaxed);
         }
     }
 
@@ -325,6 +393,8 @@ impl StarlinkClient {
         if let Some(version) = ready.get("hostVersion").and_then(Value::as_str) {
             *self.host_version.lock().unwrap() = version.to_string();
         }
+        let bin_ok = ready.get("binaryEnvelope").and_then(Value::as_bool).unwrap_or(false);
+        self.relay_binary.store(bin_ok, Ordering::Relaxed);
         *self.last_error.lock().unwrap() = None;
         self.active.store(true, Ordering::SeqCst);
         self.set_state(Some(app), "connected");
@@ -382,25 +452,36 @@ impl StarlinkClient {
             invoke.resolver.reject("Starlink 正在重连中，未在目标机执行");
             return Ok(());
         };
-        let (payload, raw_body) = match invoke.message.payload() {
-            InvokeBody::Json(value) => (value.clone(), None),
-            InvokeBody::Raw(bytes) => (
-                Value::Null,
-                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-            ),
-        };
         let headers = headers_to_json(invoke.message.headers());
         let id = self.next_request_id();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, Pending::Invoke(tx));
-        let mut frame = json!({"op": "invoke", "id": id, "cmd": cmd, "payload": payload});
-        if let Some(raw_body) = raw_body {
-            frame["rawBodyBase64"] = Value::String(raw_body);
-        }
-        if !headers.is_empty() {
-            frame["headers"] = Value::Object(headers.into_iter().collect());
-        }
-        if out.send(frame).is_err() {
+        let out_msg = match invoke.message.payload() {
+            InvokeBody::Json(value) => {
+                let mut frame = json!({"op": "invoke", "id": id, "cmd": cmd, "payload": value.clone()});
+                if !headers.is_empty() {
+                    frame["headers"] = Value::Object(headers.into_iter().collect());
+                }
+                HostOutMsg::Json(frame)
+            }
+            InvokeBody::Raw(bytes) => {
+                let mut frame = json!({"op": "invoke", "id": id, "cmd": cmd, "payload": Value::Null});
+                if !headers.is_empty() {
+                    frame["headers"] = Value::Object(headers.into_iter().collect());
+                }
+                if self.relay_binary.load(Ordering::Relaxed) {
+                    HostOutMsg::BinaryEnvelope {
+                        header: frame,
+                        body: bytes.clone(),
+                    }
+                } else {
+                    frame["rawBodyBase64"] =
+                        Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+                    HostOutMsg::Json(frame)
+                }
+            }
+        };
+        if out.send(out_msg).is_err() {
             self.pending.lock().unwrap().remove(&id);
             invoke.resolver.reject("Starlink 正在重连中，未在目标机执行");
             return Ok(());
@@ -416,6 +497,9 @@ impl StarlinkClient {
     }
 
     async fn request_asset(&self, path: String) -> Result<(String, Vec<u8>), String> {
+        if let Some(cached) = self.asset_cache.lock().unwrap().get(&path) {
+            return Ok(cached);
+        }
         let id = self.next_request_id();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, Pending::Asset(tx));
@@ -424,7 +508,14 @@ impl StarlinkClient {
             return Err("Starlink 未连接".into());
         }
         match timeout(Duration::from_secs(20), rx).await {
-            Ok(Ok(reply)) => reply,
+            Ok(Ok(Ok((mime, bytes)))) => {
+                self.asset_cache
+                    .lock()
+                    .unwrap()
+                    .put(path, mime.clone(), bytes.clone());
+                Ok((mime, bytes))
+            }
+            Ok(Ok(Err(error))) => Err(error),
             Ok(Err(_)) => Err("Starlink 连接已中断".into()),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
@@ -439,7 +530,7 @@ impl StarlinkClient {
                 .status(200)
                 .header("Content-Type", mime)
                 .header("Access-Control-Allow-Origin", "*")
-                .header("Cache-Control", "no-store")
+                .header("Cache-Control", "private, max-age=300")
                 .body(bytes)
                 .unwrap_or_default(),
             Err(error) => tauri::http::Response::builder()
@@ -619,7 +710,7 @@ async fn client_session(
         ],
     )
     .await?;
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<HostOutMsg>();
     client.install_session(out_tx, generation);
     let result = client_socket_loop(app, client, socket, &mut out_rx, generation, report).await;
     client.clear_session(generation);
@@ -630,7 +721,7 @@ async fn client_socket_loop(
     app: &AppHandle,
     client: &Arc<StarlinkClient>,
     socket: WsSocket,
-    out_rx: &mut mpsc::UnboundedReceiver<Value>,
+    out_rx: &mut mpsc::UnboundedReceiver<HostOutMsg>,
     generation: u64,
     report: &mut Option<oneshot::Sender<Result<(), String>>>,
 ) -> Result<(), String> {
@@ -649,13 +740,17 @@ async fn client_socket_loop(
     if let Some(report) = report.take() {
         let _ = report.send(Ok(()));
     }
+    let idle = tokio::time::sleep(READ_IDLE_TIMEOUT);
+    tokio::pin!(idle);
     loop {
         if client.generation.load(Ordering::SeqCst) != generation {
             return Ok(());
         }
         tokio::select! {
+            _ = &mut idle => return Err("Starlink 接收空闲超时".into()),
             message = stream.next() => {
                 let message = message.ok_or("Starlink 连接已关闭")?.map_err(|error| error.to_string())?;
+                idle.as_mut().reset(tokio::time::Instant::now() + READ_IDLE_TIMEOUT);
                 match message {
                     Message::Ping(_) => {
                         let _ = sink.flush().await;
@@ -668,8 +763,9 @@ async fn client_socket_loop(
                     }
                 }
             }
-            Some(frame) = out_rx.recv() => {
-                let message = encode_ws_msg(&frame)?;
+            Some(msg) = out_rx.recv() => {
+                let zero_decompress = client.relay_binary.load(Ordering::Relaxed);
+                let message = encode_out_msg(&msg, zero_decompress)?;
                 timeout(WRITE_TIMEOUT, sink.send(message))
                     .await
                     .map_err(|_| "Starlink 发送超时".to_string())?
@@ -1103,13 +1199,17 @@ impl StarlinkHost {
         let mut batch_armed = false;
         let batch_timer = tokio::time::sleep(CHANNEL_BATCH_WINDOW);
         tokio::pin!(batch_timer);
+        let idle = tokio::time::sleep(READ_IDLE_TIMEOUT);
+        tokio::pin!(idle);
         loop {
             tokio::select! {
                 biased;
                 // 开关/token/地址变更时立刻打断：无论握手是否完成都要能立刻断开。
                 _ = self.notify.notified() => return Ok(()),
+                _ = &mut idle => return Err("Starlink 接收空闲超时".into()),
                 message = stream.next() => {
                     let message = message.ok_or("Starlink 连接已关闭")?.map_err(|error| error.to_string())?;
+                    idle.as_mut().reset(tokio::time::Instant::now() + READ_IDLE_TIMEOUT);
                     match message {
                         Message::Ping(_) => { let _ = sink.flush().await; }
                         Message::Pong(_) => {}
@@ -1244,7 +1344,8 @@ impl StarlinkHost {
                 }
                 // 高优先级队列：交互帧、事件与微批终端帧始终优先于大静态资源出队。
                 Some(msg) = high_rx.recv() => {
-                    let message = encode_out_msg(&msg)?;
+                    let zero_decompress = self.relay_binary.load(Ordering::Relaxed);
+                    let message = encode_out_msg(&msg, zero_decompress)?;
                     timeout(WRITE_TIMEOUT, sink.send(message))
                         .await
                         .map_err(|_| "Starlink 发送超时".to_string())?
@@ -1260,7 +1361,8 @@ impl StarlinkHost {
                 }
                 // 低优先级队列：静态资源分片与图片，让位于所有交互帧。
                 Some(msg) = low_rx.recv() => {
-                    let message = encode_out_msg(&msg)?;
+                    let zero_decompress = self.relay_binary.load(Ordering::Relaxed);
+                    let message = encode_out_msg(&msg, zero_decompress)?;
                     timeout(WRITE_TIMEOUT, sink.send(message))
                         .await
                         .map_err(|_| "Starlink 发送超时".to_string())?
@@ -1579,6 +1681,8 @@ async fn open_socket(
     }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .build()
         .map_err(|error| error.to_string())?;
     let mut request = client
@@ -1610,11 +1714,32 @@ fn map_handshake_error(error: String) -> String {
     format!("连接 Starlink 失败：{error}")
 }
 
-fn encode_out_msg(msg: &HostOutMsg) -> Result<Message, String> {
+fn encode_out_msg(msg: &HostOutMsg, zero_decompress_route: bool) -> Result<Message, String> {
     match msg {
+        HostOutMsg::Json(value) if zero_decompress_route => encode_routed_json_msg(value),
         HostOutMsg::Json(value) => encode_ws_msg(value),
         HostOutMsg::BinaryEnvelope { header, body } => encode_binary_envelope(header, body),
     }
+}
+
+/// 当中转站支持 NV 封包且 JSON >= 1 KiB 时，用极小路由头 `{"op":"_z","clientId":...}` 包裹压缩体，
+/// 让中转站完全免解压、免反序列化、免二次压缩原样透传（大幅降低 Nova↔Nova 延迟与服务端 CPU）。
+fn encode_routed_json_msg(value: &Value) -> Result<Message, String> {
+    let raw = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    if raw.len() > MAX_FRAME_BYTES {
+        return Err("Starlink 帧超过 32 MiB".into());
+    }
+    if raw.len() < COMPRESS_MIN_BYTES {
+        return Ok(Message::Text(String::from_utf8_lossy(&raw).into_owned().into()));
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&raw).map_err(|error| error.to_string())?;
+    let compressed = encoder.finish().map_err(|error| error.to_string())?;
+    let route_header = match value.get("clientId").and_then(Value::as_str) {
+        Some(client_id) if !client_id.is_empty() => json!({"op": "_z", "clientId": client_id}),
+        _ => json!({"op": "_z"}),
+    };
+    encode_binary_envelope(&route_header, &compressed)
 }
 
 /// NV 二进制直通封包：`[2B "NV"][4B headerLen BE][UTF-8 JSON header][原始/预压缩二进制体]`。
@@ -1652,9 +1777,35 @@ fn decode_ws_envelope(message: Message) -> Result<DecodedWsFrame, String> {
             }
             let frame = serde_json::from_slice::<Value>(&bytes[6..6 + header_len])
                 .map_err(|error| format!("Starlink 二进制帧头解析失败：{error}"))?;
+            let payload = &bytes[6 + header_len..];
+            if frame.get("op").and_then(Value::as_str) == Some("_z") {
+                let decoder = GzDecoder::new(payload);
+                let mut raw = Vec::new();
+                decoder
+                    .take((MAX_FRAME_BYTES + 1) as u64)
+                    .read_to_end(&mut raw)
+                    .map_err(|error| format!("Starlink 零解压透传帧解压失败：{error}"))?;
+                if raw.len() > MAX_FRAME_BYTES {
+                    return Err("Starlink 帧超过 32 MiB".into());
+                }
+                let mut inner = serde_json::from_slice::<Value>(&raw)
+                    .map_err(|error| format!("Starlink 帧解析失败：{error}"))?;
+                // 中转站仅在极小外层头写入了 clientId：解包后同步回内层 JSON。
+                if let (Some(cid), Value::Object(map)) =
+                    (frame.get("clientId").and_then(Value::as_str), &mut inner)
+                {
+                    if !cid.is_empty() {
+                        map.insert("clientId".into(), Value::String(cid.to_string()));
+                    }
+                }
+                return Ok(DecodedWsFrame {
+                    frame: inner,
+                    binary: None,
+                });
+            }
             return Ok(DecodedWsFrame {
                 frame,
-                binary: Some(bytes[6 + header_len..].to_vec()),
+                binary: Some(payload.to_vec()),
             });
         }
     }
@@ -2375,5 +2526,35 @@ mod tests {
         assert_eq!(batch_frame["items"].as_array().unwrap().len(), 2);
         assert_eq!(batch_frame["items"][0]["index"], 0);
         assert_eq!(batch_frame["items"][1]["index"], 1);
+    }
+
+    #[test]
+    fn zero_decompression_routed_envelope_round_trips_and_propagates_client_id() {
+        let large = json!({"op": "invoke", "id": 5, "cmd": "save", "payload": "nova".repeat(500)});
+        let msg = encode_routed_json_msg(&large).unwrap();
+        let Message::Binary(raw) = &msg else { panic!("大帧应走 NV _z 封包") };
+        assert_eq!(&raw[0..2], b"NV");
+        // 模拟中转站只重写极小外层头 clientId（不解压 body）
+        let hdr_len = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
+        let body = &raw[6 + hdr_len..];
+        let rewritten = encode_binary_envelope(&json!({"op": "_z", "clientId": "c-99"}), body).unwrap();
+        let decoded = decode_ws_envelope(rewritten).unwrap();
+        assert!(decoded.binary.is_none());
+        assert_eq!(decoded.frame["op"], "invoke");
+        assert_eq!(decoded.frame["clientId"], "c-99");
+        assert_eq!(decoded.frame["id"], 5);
+    }
+
+    #[test]
+    fn client_asset_cache_evicts_lru_and_clears() {
+        let mut cache = ClientAssetCache::new(10);
+        cache.put("a.png".into(), "image/png".into(), vec![1; 5]);
+        cache.put("b.png".into(), "image/png".into(), vec![2; 5]);
+        assert!(cache.get("a.png").is_some());
+        cache.put("c.png".into(), "image/png".into(), vec![3; 5]);
+        assert!(cache.get("b.png").is_none());
+        assert!(cache.get("a.png").is_some());
+        cache.clear();
+        assert!(cache.get("a.png").is_none());
     }
 }

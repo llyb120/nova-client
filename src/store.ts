@@ -5,13 +5,7 @@ import { createSignal, createStore, flush, onFlush, reconcile, snapshot } from "
 import { LruMap } from "./lruMap";
 import { clearPendingWorkspaceBrowsers, openWorkspaceBrowser, applyWorkspaceLayoutFromBackend, getWorkspaceLayoutPrefs, registerWorkspaceLayoutPersist } from "./workspaceLayout";
 import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
-import {
-  closeTerminalGroup,
-  dispatchRemoteTerminalAsk,
-  dispatchRemoteTerminalCancel,
-  dispatchRemoteTerminalSend,
-} from "./terminalSessions";
-import type { AgyAskSubmissionItem } from "./agyTerminalPrompt";
+import { closeTerminalGroup } from "./terminalSessions";
 import { applyPendingPreset } from "./layoutStore";
 import { api } from "./ipc";
 import { migrateStoredModelSelections } from "./modelSelectionMigration";
@@ -3630,64 +3624,6 @@ export async function initStore() {
           if (restored && threadId) setState(s => { s.running[threadId] = false; });
           showToast(`${restored ? "编辑后重新发送" : "消息发送"}失败：${String(error)}`);
           console.error("Prompt dispatch failed", error);
-        });
-      },
-    ),
-
-    listen<{
-      threadId: string;
-      cwd?: string;
-      payload: string;
-      text?: string;
-      nativeImagePaths?: string[];
-      fallbackPaths?: string[];
-    }>(
-      "remote-terminal:send",
-      (e) => {
-        const { threadId, cwd, payload, text, nativeImagePaths, fallbackPaths } = e.payload;
-        const resolvedCwd = cwd || state.threads.find((t) => t.id === threadId)?.cwd || "";
-        const attachments =
-          (nativeImagePaths?.length ?? 0) > 0 || (fallbackPaths?.length ?? 0) > 0
-            ? {
-                text: text ?? "",
-                nativeImagePaths: nativeImagePaths ?? [],
-                fallbackPaths: fallbackPaths ?? [],
-              }
-            : undefined;
-        void dispatchRemoteTerminalSend(
-          threadId,
-          resolvedCwd,
-          payload,
-          state.settings?.terminalFontSize,
-          attachments,
-        ).catch((error) => {
-          showToast(`远程终端发送失败：${String(error)}`);
-          console.error("Remote terminal dispatch failed", error);
-        });
-      },
-    ),
-
-    listen<{ threadId: string }>(
-      "remote-terminal:cancel",
-      (e) => {
-        void dispatchRemoteTerminalCancel(e.payload.threadId).then((ok) => {
-          if (!ok) showToast("CLI 终端未运行，无法中断");
-        }).catch((error) => {
-          showToast(`远程停止 CLI 失败：${String(error)}`);
-          console.error("Remote terminal cancel failed", error);
-        });
-      },
-    ),
-
-    listen<{ threadId: string; askId: string; skip?: boolean; submissions?: AgyAskSubmissionItem[] }>(
-      "remote-terminal:ask",
-      (e) => {
-        const { threadId, askId, skip, submissions } = e.payload;
-        void dispatchRemoteTerminalAsk(threadId, askId, !!skip, submissions ?? []).then((ok) => {
-          if (!ok) showToast("反重力提问已失效或终端未就绪");
-        }).catch((error) => {
-          showToast(`远程响应反重力提问失败：${String(error)}`);
-          console.error("Remote terminal ask failed", error);
         });
       },
     ),

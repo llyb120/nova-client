@@ -55,7 +55,7 @@ const mockSettings = {
   defaultMode: "build",
   sceneModels: { lightweight: [{ agentKind: "lyra", model: "" }], coding: [{ agentKind: "lyra", model: "" }], computer: [{ agentKind: "lyra", model: "" }] },
   editor: "cursor", theme: "", historyDisplayMode: "project",
-  relayServer: "", relayToken: "", relayGroups: "", remoteControlEnabled: false,
+  relayServer: "", relayToken: "", relayGroups: "",
   lyraEnabled: true, codexEnabled: true,
   codexIntegration: "app-server",
   worktreeDir: "", sessionAutoCleanupEnabled: false, sessionAutoCleanupHours: 720,

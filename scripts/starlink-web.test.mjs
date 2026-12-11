@@ -136,6 +136,13 @@ test("encodeStarlinkFrame / decodeStarlinkFrame round-trip small JSON and large 
   const decodedEnv = await mod.decodeStarlinkFrame(env);
   assert.deepEqual(decodedEnv, { op: "asset.res", id: 9, ok: true, mime: "image/png" });
   assert.deepEqual(Array.from(mod.getDecodedBinaryBody(decodedEnv)), Array.from(binBody));
+
+  // _z 零解压透传封包：发送端包裹 NV {"op":"_z"} + gzip 体，接收端自动还原内层 JSON。
+  const routedLarge = await mod.encodeStarlinkFrame(large, true);
+  assert.ok(routedLarge instanceof Uint8Array);
+  assert.equal(routedLarge[0], 0x4e);
+  assert.equal(routedLarge[1], 0x56);
+  assert.deepEqual(await mod.decodeStarlinkFrame(routedLarge), large);
 });
 
 test("computeTargetId matches Rust SHA-256 first-8-bytes hex digest", async () => {

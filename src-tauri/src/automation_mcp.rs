@@ -1377,7 +1377,7 @@ impl AutomationMcpManager {
 
         let cwd = match requested_cwd {
             Some(p) => p.to_string_lossy().into_owned(),
-            None => crate::remote::make_scratch_dir()?,
+            None => crate::make_scratch_dir()?,
         };
         let session_cwd = PathBuf::from(&cwd);
         let mut thread = Thread::new(cwd, AgentKind::Lyra, model, Some("build".into()), None, false);

@@ -567,8 +567,6 @@ export interface Settings {
   autoMode?: boolean;
   /** 外观 → 文件侧栏的全局偏好；旧版配置可能没有。 */
   workspaceLayout?: WorkspaceLayoutPrefs | null;
-  /** 是否允许 server 端远程查看和控制本机会话（默认关闭） */
-  remoteControlEnabled: boolean;
   /** 新建会话模型选择器中收藏的模型，键格式为 `<agentKind>:<modelId>` */
   modelFavorites: string[];
   /** 会话快捷键：按键一键切换项目或模型 */

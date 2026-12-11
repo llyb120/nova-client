@@ -673,9 +673,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   const [relayServer, setRelayServer] = createSignal(s?.relayServer || DEFAULT_RELAY_SERVER);
   const [relayToken, setRelayToken] = createSignal(s?.relayToken ?? "");
   const [relayGroups, setRelayGroups] = createSignal(s?.relayGroups ?? "");
-  const [remoteControlEnabled, setRemoteControlEnabled] = createSignal(
-    s?.remoteControlEnabled ?? false,
-  );
   const [automationMcpEnabled, setAutomationMcpEnabled] = createSignal(
     s?.automationMcpSessionsEnabled ?? false,
   );
@@ -745,7 +742,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       setAutomationMcpMsg(`复制失败：${String(err)}`);
     }
   };
-  const [remoteQr, setRemoteQr] = createSignal<{ url: string; dataUrl: string } | null>(null);
   const [roamingFolders, setRoamingFolders] = createSignal<string[]>(state.roamingFolders);
   const [roamingFoldersLoading, setRoamingFoldersLoading] = createSignal(false);
   // 用户增删改过行：此后漫游目录只以用户操作为准，不再被外部事件覆盖。
@@ -1222,7 +1218,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     // 激活时保留磁盘原值（否则保存会回滚目标机的配置），否则取本机 host 的实时状态。
     starlinkHostEnabled: starlinkStatus().active ? (s?.starlinkHostEnabled ?? true) : starlinkStatus().host.enabled,
     starlinkServer: starlinkStatus().active ? (s?.starlinkServer ?? "") : starlinkStatus().localStarlinkServer,
-    remoteControlEnabled: remoteControlEnabled(),
     automationMcpSessionsEnabled: automationMcpEnabled(),
     showAutomationMcpSessions: showAutomationMcpSessions(),
     automationMcpPort: Math.min(65535, Math.max(0, Math.floor(Number(automationMcpPort()) || 0))),
@@ -1649,30 +1644,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       await message(String(error), { title: "保存设置失败", kind: "error" });
     } finally {
       setSaving(false);
-    }
-  };
-
-  const openRemoteQr = async () => {
-    const server = relayServer().trim().replace(/\/+$/, "");
-    const token = relayToken().trim();
-    if (!server || !token) {
-      await message("请先填写中转站地址和身份 token。", {
-        title: "无法生成远控二维码",
-        kind: "warning",
-      });
-      return;
-    }
-    // 必须用 /remote/（带尾斜杠）：服务端把 /remote 307 到 /remote/ 时不会保留 query，token 会被丢掉。
-    const url = `${server}/remote/?token=${encodeURIComponent(token)}`;
-    try {
-      const dataUrl = await QRCode.toDataURL(url, {
-        width: 280,
-        margin: 1,
-        errorCorrectionLevel: "M",
-      });
-      setRemoteQr({ url, dataUrl });
-    } catch (error) {
-      await message(String(error), { title: "生成远控二维码失败", kind: "error" });
     }
   };
 
@@ -3572,34 +3543,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 <label class="remote-control-toggle">
                   <input
                     type="checkbox"
-                    checked={remoteControlEnabled()}
-                    onChange={(event) => setRemoteControlEnabled(event.currentTarget.checked)}
-                  />
-                  <span>允许 server 端远程控制</span>
-                </label>
-                <button
-                  type="button"
-                  class="btn secondary small"
-                  disabled={
-                    !remoteControlEnabled() ||
-                    !relayServer().trim() ||
-                    !relayToken().trim()
-                  }
-                  onClick={() => void openRemoteQr()}
-                >
-                  远控二维码
-                </button>
-              </div>
-              <span class="field-hint">
-                默认关闭。手动开启并保存后，server 端才可查看会话、读取项目文件或发送远程操作。
-              </span>
-            </div>
-
-            <div class="field">
-              <div class="remote-control-row">
-                <label class="remote-control-toggle">
-                  <input
-                    type="checkbox"
                     checked={automationMcpEnabled()}
                     onChange={(event) => {
                       setAutomationMcpEnabled(event.currentTarget.checked);
@@ -4375,26 +4318,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                     {starlinkQrCopied() ? "已复制" : "复制链接"}
                   </button>
                 </div>
-              </div>
-            </div>
-          </div>
-        )}
-      </Show>
-
-      <Show when={remoteQr()}>
-        {(qr) => (
-          <div class="modal-backdrop remote-qr-backdrop" onClick={() => setRemoteQr(null)}>
-            <div class="modal remote-qr-modal" onClick={(event) => event.stopPropagation()}>
-              <div class="modal-head">
-                <span>远控二维码</span>
-                <button class="icon-btn" onClick={() => setRemoteQr(null)}>
-                  <IconX size={16} />
-                </button>
-              </div>
-              <div class="modal-body remote-qr-body">
-                <img src={qr().dataUrl} alt="远控二维码" />
-                <span class="field-hint">使用手机扫码打开中转站远控页面。</span>
-                <code class="remote-qr-url">{qr().url}</code>
               </div>
             </div>
           </div>

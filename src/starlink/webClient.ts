@@ -134,7 +134,10 @@ async function readStreamWithLimit(stream: ReadableStream<Uint8Array>, maxBytes:
   return out;
 }
 
-export async function encodeStarlinkFrame(frame: Record<string, unknown>): Promise<string | Uint8Array> {
+export async function encodeStarlinkFrame(
+  frame: Record<string, unknown>,
+  zeroDecompressRoute = false,
+): Promise<string | Uint8Array> {
   const json = JSON.stringify(frame);
   const raw = textEncoder.encode(json);
   if (raw.byteLength > MAX_FRAME_BYTES) {
@@ -149,6 +152,9 @@ export async function encodeStarlinkFrame(frame: Record<string, unknown>): Promi
     const writePromise = writer.write(raw).then(() => writer.close());
     const readPromise = readStreamWithLimit(cs.readable, MAX_FRAME_BYTES);
     const [, compressed] = await Promise.all([writePromise, readPromise]);
+    if (zeroDecompressRoute) {
+      return encodeStarlinkBinaryEnvelope({ op: "_z" }, compressed);
+    }
     return compressed;
   } catch {
     // 浏览器不支持 gzip 流时安全退回纯文本帧（Host 侧同样接受 <=32MiB 文本帧）。
@@ -209,6 +215,10 @@ export async function decodeStarlinkFrame(data: string | ArrayBuffer | Uint8Arra
     }
     const header = JSON.parse(textDecoder.decode(bytes.subarray(6, 6 + headerLen))) as Record<string, unknown>;
     const body = bytes.subarray(6 + headerLen);
+    if (header.op === "_z") {
+      // 中转站零解压透传封包：body 为完整 gzip-JSON。
+      return decodeStarlinkFrame(body);
+    }
     Object.defineProperty(header, BINARY_BODY_SYMBOL, {
       value: body,
       enumerable: false,
@@ -409,6 +419,7 @@ export class WebStarlinkClient {
   private reconnectAttempt = 0;
   private token = "";
   private cookieAuth = false;
+  private relayBinary = false;
   private lifecycleBound = false;
 
   private statusValue: StarlinkStatus = {
@@ -566,6 +577,7 @@ export class WebStarlinkClient {
     }
     this.token = "";
     this.cookieAuth = false;
+    this.relayBinary = false;
     this.subscribedEvents.clear();
     this.failPending("Starlink 连接已断开");
     this.statusValue = {
@@ -660,6 +672,7 @@ export class WebStarlinkClient {
           if (frame.op === "ready") {
             handshakeDone = true;
             this.reconnectAttempt = 0;
+            this.relayBinary = frame.binaryEnvelope === true;
             const hostName = typeof frame.hostName === "string" ? frame.hostName : this.statusValue.hostName;
             const hostVersion = typeof frame.hostVersion === "string" ? frame.hostVersion : this.statusValue.hostVersion;
             let targetId = typeof frame.targetId === "string" && frame.targetId.trim()
@@ -772,7 +785,7 @@ export class WebStarlinkClient {
     this.sendChain = this.sendChain
       .then(async () => {
         if (this.socket !== ws || ws.readyState !== WS_OPEN) return;
-        const encoded = await encodeStarlinkFrame(frame);
+        const encoded = await encodeStarlinkFrame(frame, this.relayBinary);
         if (this.socket !== ws || ws.readyState !== WS_OPEN) return;
         ws.send(encoded);
       })

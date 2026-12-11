@@ -321,7 +321,7 @@ pub(super) fn reply(app: &AppHandle, thread: Option<&str>, text: &str) -> Result
         if t.subagent { return Err("分身 会话不能直接回复".into()); }
         crate::is_running(&state, t)
     } else { false };
-    let event = if busy { crate::remote::EV_PROMPT_QUEUE_ENQUEUE } else { crate::remote::EV_REMOTE_PROMPT_DISPATCH };
+    let event = if busy { crate::EV_PROMPT_QUEUE_ENQUEUE } else { crate::EV_REMOTE_PROMPT_DISPATCH };
     app.emit(event, json!({ "threadId": thread, "text": text, "images": [] }))
         .map_err(|error| format!("发送回复失败：{error}"))
 }

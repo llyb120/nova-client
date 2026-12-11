@@ -469,7 +469,7 @@ impl RelayManager {
             .header("X-Relay-Version", self.app.package_info().version.to_string())
             .header("Accept", "text/event-stream")
             .header("Accept-Encoding", "identity")
-            .header("X-Nova-SSE-Topics", "relay,remote")
+            .header("X-Nova-SSE-Topics", "relay")
             // 大事件逐条 gzip+base64，避免整条 SSE gzip 被反向代理缓冲。
             .header("X-Nova-SSE-Encoding", "gzip-base64")
             .header("Cache-Control", "no-cache");
@@ -531,11 +531,6 @@ impl RelayManager {
     }
 
     fn on_v2_frame(&self, frame: Value) {
-        // WS 和兼容主 SSE 共用远控事件；command id/revision 去重保护传输切换窗口。
-        if matches!(frame["op"].as_str(), Some("device" | "remote.device")) {
-            crate::remote::publish_main_sse(frame);
-            return;
-        }
         match frame["op"].as_str().unwrap_or_default() {
             "ready" => {
                 if let Some(last_seq) = frame["lastSeq"].as_i64() {
@@ -584,7 +579,6 @@ impl RelayManager {
                 *self.peers.lock().unwrap() = peers.clone();
                 let _ = self.app.emit(EV_RELAY_PEERS, peers);
             }
-            "remote.device" => crate::remote::publish_main_sse(env.data),
             "share" => self.on_share(&env),
             // guest -> host
             "roaming.create" => self.on_roaming_create(&env),

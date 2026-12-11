@@ -338,8 +338,6 @@ pub struct Settings {
     /// 新会话页的「自动模式」开关（跨机同步）。
     #[serde(default)]
     pub auto_mode: bool,
-    /// 是否允许 server 端远程查看和控制本机会话；默认关闭。
-    pub remote_control_enabled: bool,
     /// 新建会话模型选择器中收藏的模型，键格式为 `<agentKind>:<modelId>`。
     pub model_favorites: Vec<String>,
     /// 会话快捷键：按键一键切换项目或模型。
@@ -443,7 +441,6 @@ impl Default for Settings {
             starlink_server: String::new(),
             workspace_layout: None,
             auto_mode: false,
-            remote_control_enabled: false,
             model_favorites: Vec::new(),
             session_shortcuts: Vec::new(),
             meteor_enabled: true,
@@ -918,13 +915,6 @@ mod tests {
             assert!(saved.get("vegaEnabled").is_none());
             assert_eq!(Settings::load(&path).lyra_enabled, settings.lyra_enabled);
         }
-    }
-
-    #[test]
-    fn remote_control_is_disabled_by_default() {
-        assert!(!Settings::default().remote_control_enabled);
-        let settings: Settings = serde_json::from_str(r#"{"relayToken":"configured"}"#).unwrap();
-        assert!(!settings.remote_control_enabled);
     }
 
     #[test]

@@ -1560,7 +1560,7 @@ impl OrchestratorRuntime {
             }) {
                 cmd_cwd
             } else {
-                crate::remote::make_scratch_dir()?
+                crate::make_scratch_dir()?
             };
 
             let parent_thread_id = commander_thread_id.map(|cmd_tid| {
@@ -2772,7 +2772,7 @@ async fn deliver_background_completion_callback(
 
         match target {
             DeliveryTarget::LiveTerminal(pty_id, session) => {
-                match crate::remote::remote_terminal_ask::write_callback_to_pty(
+                match crate::remote_terminal_ask::write_callback_to_pty(
                     &state.terminals,
                     &commander_thread_id,
                     &pty_id,

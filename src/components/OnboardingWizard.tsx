@@ -90,7 +90,7 @@ export function OnboardingWizard(props: {
 
       setStatusText("校验通过，正在拉取服务端模型…");
       // 后端 server-support 预设从磁盘上的 settings.json 读取中转地址与 token，需先落盘；
-      // 保持 simpleMode 与 remoteControlEnabled 为原值，直到模型拉取和校验全部成功再一起提交。
+      // 保持 simpleMode 为原值，直到模型拉取和校验全部成功再一起提交。
       const preSettings: Settings = {
         ...snapshot(base),
         relayServer: server,
@@ -107,11 +107,10 @@ export function OnboardingWizard(props: {
       const lyraOpts = await api.getModelOptions("lyra", true).catch(() => null);
       const selected = selectServerSceneModels(providerId, fetchedModels);
 
-      setStatusText("正在自动配置场景模型并开启远程控制…");
+      setStatusText("正在自动配置场景模型…");
       const finalSettings: Settings = {
         ...preSettings,
         simpleMode: true,
-        remoteControlEnabled: true,
         sceneModels: {
           lightweight: [selected.lightweight],
           coding: [selected.coding],

@@ -30,7 +30,7 @@ mod nova_tools_native;
 mod path_env;
 mod relay;
 mod relay_socket;
-mod remote;
+pub(crate) mod remote_terminal_ask;
 mod schedule;
 mod server;
 pub(crate) mod settings;
@@ -4151,9 +4151,9 @@ fn dispatch_scene_prompt(
         }
         (t.agent_kind.clone(), t.is_roaming_guest())
     };
-    // 内置 /fire：任意入口（IPC、远程、后台重发、worktree 补发若未在前端拦截等）
+    // 内置 /fire：任意入口（IPC、后台重发、worktree 补发若未在前端拦截等）
     // 都交前端编排，禁止把字面量丢给模型；分身 必须在路由前拒绝。
-    if remote::route_fire_command(app, &thread_id, &text, &images)? {
+    if route_fire_command(app, &thread_id, &text, &images)? {
         return Ok(());
     }
     // Stage 引用不是一次性快照：每次投递都从源会话最新 items 重建。
@@ -4326,7 +4326,7 @@ fn truncate_thread(
                 dispatch_prompt(&background_app, thread_id.clone(), prompt, images)
             } else {
                 background_app.emit(
-                    remote::EV_REMOTE_PROMPT_DISPATCH,
+                    EV_REMOTE_PROMPT_DISPATCH,
                     json!({ "threadId": thread_id, "text": prompt, "images": images, "restored": true }),
                 ).map_err(|error| error.to_string())
             };
@@ -5210,8 +5210,138 @@ fn register_roaming_forwarders(app: &tauri::AppHandle, relay: Arc<RelayManager>)
     });
 }
 
-/// 权限请求原本只存在于 WebView 的临时状态。Server 没有 WebView，因此在核心状态中保留
-/// 一份待审批事件，随远程快照同步给 Nova Web，并在审批完成后删除。
+pub const EV_FIRE_START: &str = "fire:start";
+/// 有界面时将恢复重发 / Butterfly / 任务栏气泡提示词交给前端统一输入入口处理内置/自定义指令。
+pub const EV_REMOTE_PROMPT_DISPATCH: &str = "remote-prompt:dispatch";
+/// 任务栏气泡在会话忙碌时入队，与桌面 Composer 共用同一条提示词队列。
+pub const EV_PROMPT_QUEUE_ENQUEUE: &str = "prompt-queue:enqueue";
+
+pub(crate) fn make_scratch_dir() -> Result<String, String> {
+    let name = format!(
+        "scratch-{}-{}",
+        chrono::Local::now().format("%m%d-%H%M%S"),
+        &uuid::Uuid::new_v4().to_string()[..4]
+    );
+    let dir = std::env::temp_dir().join(SCRATCH_MARK).join(name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+/// 识别并投递 `/fire`。`Ok(true)` 表示已交给前端；`Ok(false)` 表示非 Fire 指令。
+pub(crate) fn route_fire_command(
+    app: &tauri::AppHandle,
+    thread_id: &str,
+    text: &str,
+    images: &[PromptImage],
+) -> Result<bool, String> {
+    let trimmed = text.trim();
+    if is_target_only_command(trimmed) {
+        return Err("/target 只能与 /fire 一起发送".into());
+    }
+    if !is_fire_command(trimmed) {
+        return Ok(false);
+    }
+    if server::is_headless() {
+        return Err("/fire 在无界面（headless）模式下暂不支持".into());
+    }
+    if !images.is_empty() {
+        return Err("/fire 暂不支持附件".into());
+    }
+    validate_fire_input(trimmed)?;
+    {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let thread = store.get(thread_id).ok_or("会话不存在")?;
+        if thread.roaming_role.is_some() {
+            return Err("/fire 仅支持本地普通会话".into());
+        }
+        if !thread.agent_kind.is_supported() {
+            return Err("已移除后端不可用，请先选择其他后端".into());
+        }
+        if is_running(&state, thread) {
+            return Err("请等待当前会话结束后再启动 /fire".into());
+        }
+    }
+    let _ = app.emit(
+        EV_FIRE_START,
+        json!({ "threadId": thread_id, "text": trimmed }),
+    );
+    Ok(true)
+}
+
+fn is_fire_command(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"/fire") {
+        return false;
+    }
+    bytes.len() == 5 || matches!(bytes[5], b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn is_target_only_command(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 7 || !bytes[..7].eq_ignore_ascii_case(b"/target") {
+        return false;
+    }
+    bytes.len() == 7 || matches!(bytes[7], b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn validate_fire_input(input: &str) -> Result<(), String> {
+    let body = strip_fire_prefix(input);
+    let mut target_starts = Vec::new();
+    let lower = body.to_ascii_lowercase();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i + 7 <= bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start && lower.as_bytes()[i..i + 7] == *b"/target" {
+            let after = i + 7;
+            if after == bytes.len() || matches!(bytes[after], b' ' | b'\t' | b'\n' | b'\r') {
+                target_starts.push(i);
+                i = after;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if target_starts.len() > 1 {
+        return Err("每个 /fire 只能指定一次 /target".into());
+    }
+    if let Some(start) = target_starts.first().copied() {
+        let goal = body[..start].trim();
+        if goal.is_empty() {
+            return Err("请在 /fire 后输入目标".into());
+        }
+        let after_keyword = body[start + 7..].trim_start_matches([' ', '\t']);
+        if after_keyword.trim().is_empty() {
+            return Err("请在 /target 后输入验收规则".into());
+        }
+        return Ok(());
+    }
+    if body.trim().is_empty() {
+        return Err("请在 /fire 后输入目标".into());
+    }
+    Ok(())
+}
+
+fn strip_fire_prefix(input: &str) -> &str {
+    let bytes = input.as_bytes();
+    if bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"/fire") {
+        return input;
+    }
+    let mut rest = &input[5..];
+    if let Some(stripped) = rest.strip_prefix("\r\n") {
+        return stripped;
+    }
+    if let Some(stripped) = rest.strip_prefix('\n').or_else(|| rest.strip_prefix('\r')) {
+        return stripped;
+    }
+    while let Some(stripped) = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t')) {
+        rest = stripped;
+    }
+    rest
+}
+
+/// 跟踪当前待审批权限，供任务栏气泡提示待确认状态。
 fn register_remote_permission_capture(app: &tauri::AppHandle) {
     let capture_app = app.clone();
     app.listen(acp::EV_PERMISSION, move |event| {
@@ -5595,8 +5725,6 @@ pub fn run() {
             relay.restart();
             // Starlink 本机 host：开关打开且配了团队 token 时连中转站等远端接入。
             starlink::start_host(app.handle().clone());
-            // server 侧远程会话：空闲只做命令长轮询；运行中按全量 + 增量同步。
-            remote::start(app.handle().clone());
             layout::start(app.handle().clone());
             schedule::start(app.handle());
             orchestrator::start(app.handle());
