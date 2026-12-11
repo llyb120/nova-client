@@ -4081,6 +4081,105 @@
     return false;
   }
 
+  function isChildElVisible(doc, el) {
+    if (!el || isIgnored(el)) return false;
+    try {
+      const cs = doc?.defaultView?.getComputedStyle?.(el);
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;
+      const r = el.getBoundingClientRect?.();
+      if (r && (r.width <= 0 || r.height <= 0)) return false;
+    } catch {}
+    return true;
+  }
+
+  function inspectIframes(maxDepth = 3) {
+    const sameOriginDocs = [];
+    let hasAnyIframe = false;
+    let hasCrossOriginIframe = false;
+    const seen = new Set([document]);
+    const walkRoot = (root, ownerDoc, depth) => {
+      if (!root || depth > maxDepth) return;
+      let frames;
+      try { frames = root.querySelectorAll?.('iframe, frame') || []; } catch { return; }
+      for (const fr of frames) {
+        if (sameOriginDocs.length >= 16) break;
+        if (!fr || fr.hasAttribute?.('data-nova-ignore')) continue;
+        try {
+          const cs = ownerDoc?.defaultView?.getComputedStyle?.(fr)
+            || (typeof getComputedStyle === 'function' ? getComputedStyle(fr) : null);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) continue;
+        } catch {}
+        try {
+          const r = fr.getBoundingClientRect?.();
+          if (r && (r.width <= 0 || r.height <= 0)) continue;
+        } catch {}
+        hasAnyIframe = true;
+        let childDoc = null;
+        try { childDoc = fr.contentDocument || null; } catch { childDoc = null; }
+        if (!childDoc) {
+          hasCrossOriginIframe = true;
+          continue;
+        }
+        try {
+          const srcAttr = String(fr.getAttribute?.('src') || '').trim();
+          const childHref = String(childDoc.location?.href || '');
+          if (srcAttr && !/^about:/i.test(srcAttr) && !/^javascript:/i.test(srcAttr) && childHref === 'about:blank') {
+            hasCrossOriginIframe = true;
+          }
+        } catch {
+          hasCrossOriginIframe = true;
+        }
+        if (seen.has(childDoc)) continue;
+        seen.add(childDoc);
+        sameOriginDocs.push(childDoc);
+        walkRoot(childDoc, childDoc, depth + 1);
+      }
+    };
+    let topRoots;
+    try { topRoots = collectRoots(); } catch { topRoots = [document]; }
+    for (const r of topRoots) {
+      walkRoot(r, document, 0);
+    }
+    return { sameOriginDocs, hasAnyIframe, hasCrossOriginIframe };
+  }
+
+  function normWaitText(s) {
+    return String(s || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function textMatches(haystack, needle) {
+    if (!needle) return true;
+    if (!haystack) return false;
+    if (haystack.includes(needle)) return true;
+    const nh = normWaitText(haystack);
+    const nn = normWaitText(needle);
+    return Boolean(nn) && nh.includes(nn);
+  }
+
+  function collectVisibleControlText(roots, sameOriginDocs) {
+    const out = [];
+    const scan = (root, doc) => {
+      let els;
+      try { els = root?.querySelectorAll?.('input, textarea') || []; } catch { return; }
+      for (const el of els) {
+        if (out.length >= 64) break;
+        if (!el || isIgnored(el)) continue;
+        const t = String(el.type || '').toLowerCase();
+        if (t === 'hidden' || t === 'password') continue;
+        if (doc && !isChildElVisible(doc, el)) continue;
+        const val = typeof el.value === 'string' ? el.value.trim() : '';
+        if (val) out.push(val);
+        const ph = typeof el.getAttribute === 'function'
+          ? String(el.getAttribute('placeholder') || '').trim()
+          : String(el.placeholder || '').trim();
+        if (ph) out.push(ph);
+      }
+    };
+    for (const r of roots) scan(r, document);
+    for (const d of sameOriginDocs) scan(d, d);
+    return out.join('\n');
+  }
+
   async function waitUntilInPage(spec = {}, timeoutMs = 5000) {
     keepAlive();
     const rawWait = timeoutMs == null ? 5000 : Number(timeoutMs);
@@ -4100,22 +4199,37 @@
     const evalOnce = () => {
       const checks = checkExpect(spec);
       if (checks.ok) return checks;
-      // Also check open shadowRoot text if spec.text/goneText was requested!
+      // Also check open shadowRoot text (combined with accessible same-origin iframe text) if spec.text/goneText was requested!
       if ((typeof spec.text === 'string' && spec.text) || (typeof spec.goneText === 'string' && spec.goneText)) {
         const roots = collectRoots();
         if (roots.length > 1) {
-          const fullText = roots.map(r => (r === document ? (document.body?.innerText || '') : (r.textContent || ''))).join('\n');
-          const textOk = !(typeof spec.text === 'string' && spec.text) || fullText.includes(spec.text);
-          const goneOk = !(typeof spec.goneText === 'string' && spec.goneText) || !fullText.includes(spec.goneText);
+          const fi = inspectIframes();
+          const frameTexts = [];
+          for (const d of fi.sameOriginDocs) {
+            try {
+              const t = d.body?.innerText || d.documentElement?.innerText || '';
+              if (t) frameTexts.push(t);
+            } catch {}
+          }
+          const fullText = [
+            ...roots.map(r => (r === document ? (document.body?.innerText || '') : (r.textContent || ''))),
+            ...frameTexts,
+          ].join('\n');
+          const textOk = !(typeof spec.text === 'string' && spec.text)
+            || textMatches(fullText, spec.text)
+            || textMatches(collectVisibleControlText(roots, fi.sameOriginDocs), spec.text);
+          const goneOk = !(typeof spec.goneText === 'string' && spec.goneText) || !textMatches(fullText, spec.goneText);
           const othersOk = checks.checks.every(c => (c.kind === 'text' ? textOk : (c.kind === 'goneText' ? goneOk : c.ok)));
-          if (othersOk && textOk && goneOk) return { ok: true, checks: checks.checks, detail: 'all checks passed' };
+          if (othersOk && textOk && goneOk) {
+            return { ok: true, checks: checks.checks, detail: 'all checks passed', hasIframes: checks.hasIframes };
+          }
         }
       }
       return checks;
     };
 
     const first = evalOnce();
-    if (first.ok || maxWait <= 0) {
+    if (first.ok || maxWait <= 0 || first.hasCrossOriginIframe) {
       return { ...first, ms: Math.round(performance.now() - started) };
     }
 
@@ -4146,7 +4260,7 @@
         checkQueued = false;
         if (done) return;
         lastRes = evalOnce();
-        if (lastRes.ok) finish(lastRes);
+        if (lastRes.ok || lastRes.hasCrossOriginIframe) finish(lastRes);
       }
 
       function scheduleCheck() {
@@ -4179,8 +4293,15 @@
     keepAlive();
     const checks = [];
     let allOk = true;
+    const frameInfo = inspectIframes();
+    const sameOriginDocs = frameInfo.sameOriginDocs;
     if (typeof spec.urlContains === 'string' && spec.urlContains) {
-      const pass = location.href.includes(spec.urlContains);
+      let pass = location.href.includes(spec.urlContains);
+      if (!pass && sameOriginDocs.length > 0) {
+        pass = sameOriginDocs.some(d => {
+          try { return String(d.location?.href || '').includes(spec.urlContains); } catch { return false; }
+        });
+      }
       checks.push({ kind: 'urlContains', expected: spec.urlContains, actual: location.href, ok: pass });
       if (!pass) allOk = false;
     }
@@ -4195,22 +4316,51 @@
           }
           if (found) break;
         }
+        if (!found && sameOriginDocs.length > 0) {
+          for (const doc of sameOriginDocs) {
+            for (const el of doc.querySelectorAll(spec.selector)) {
+              if (isChildElVisible(doc, el)) { found = true; break; }
+            }
+            if (found) break;
+          }
+        }
       } catch (e) {
-        return { ok: false, checks: [{ kind: 'selector', ok: false, error: String(e?.message || e) }], detail: `selector 无效：${e?.message || e}` };
+        return {
+          ok: false,
+          checks: [{ kind: 'selector', ok: false, error: String(e?.message || e) }],
+          detail: `selector 无效：${e?.message || e}`,
+          hasIframes: frameInfo.hasAnyIframe,
+        };
       }
       checks.push({ kind: 'selector', expected: spec.selector, ok: found });
       if (!found) allOk = false;
     }
-    const pageText = (typeof spec.text === 'string' || typeof spec.goneText === 'string')
-      ? (document.body?.innerText || document.documentElement?.innerText || '')
-      : '';
+    let pageText = '';
+    if (typeof spec.text === 'string' || typeof spec.goneText === 'string') {
+      pageText = document.body?.innerText || document.documentElement?.innerText || '';
+      if (sameOriginDocs.length > 0) {
+        const extra = [];
+        for (const doc of sameOriginDocs) {
+          try {
+            const t = doc.body?.innerText || doc.documentElement?.innerText || '';
+            if (t) extra.push(t);
+          } catch {}
+        }
+        if (extra.length > 0) pageText = pageText ? `${pageText}\n${extra.join('\n')}` : extra.join('\n');
+      }
+    }
     if (typeof spec.text === 'string' && spec.text) {
-      const pass = pageText.includes(spec.text);
+      let pass = textMatches(pageText, spec.text);
+      if (!pass) {
+        let topRoots;
+        try { topRoots = collectRoots(); } catch { topRoots = [document]; }
+        pass = textMatches(collectVisibleControlText(topRoots, sameOriginDocs), spec.text);
+      }
       checks.push({ kind: 'text', expected: spec.text, ok: pass });
       if (!pass) allOk = false;
     }
     if (typeof spec.goneText === 'string' && spec.goneText) {
-      const pass = !pageText.includes(spec.goneText);
+      const pass = !textMatches(pageText, spec.goneText);
       checks.push({ kind: 'goneText', expected: spec.goneText, ok: pass });
       if (!pass) allOk = false;
     }
@@ -4221,7 +4371,13 @@
       if (!pass) allOk = false;
     }
     const failed = checks.filter(c => !c.ok).map(c => `${c.kind}=${JSON.stringify(c.expected)}`);
-    return { ok: allOk, checks, detail: allOk ? 'all checks passed' : `未满足：${failed.join(', ')}` };
+    return {
+      ok: allOk,
+      checks,
+      detail: allOk ? 'all checks passed' : `未满足：${failed.join(', ')}`,
+      hasIframes: frameInfo.hasAnyIframe,
+      ...(frameInfo.hasCrossOriginIframe ? { hasCrossOriginIframe: true } : {}),
+    };
   }
 
   function isHtml5Draggable(id, x, y) {

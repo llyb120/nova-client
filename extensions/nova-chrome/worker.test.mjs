@@ -3477,9 +3477,9 @@ test('findOverlayClosePoint recognizes sole unlabeled top-right close SVG/i on p
   assert.deepEqual(Array.from((await bootPageRuntime(domNested)).overlayState().closePoint || []), [1386, 171], 'nested span>button>svg close icon must fall back to clickable inner button');
 });
 
-test('v0.2.20 manifest + status fallback, about:blank open parity, and hello reloadedFor 120s TTL + clear on !newer', async () => {
+test('v0.2.21 manifest + status fallback, about:blank open parity, and hello reloadedFor 120s TTL + clear on !newer', async () => {
   const manifest = JSON.parse(await readFile(new URL('./manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.2.20');
+  assert.equal(manifest.version, '0.2.21');
 
   const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
   let reloadCount = 0;
@@ -3509,7 +3509,7 @@ test('v0.2.20 manifest + status fallback, about:blank open parity, and hello rel
   const { scope, chrome } = createHarness({
     WebSocket: HelloWS,
     fetch: async url => {
-      if (url === 'http://127.0.0.1:47653/health') return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.20' }) };
+      if (url === 'http://127.0.0.1:47653/health') return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.21' }) };
       throw new TypeError('refused');
     },
   });
@@ -3533,34 +3533,34 @@ test('v0.2.20 manifest + status fallback, about:blank open parity, and hello rel
   runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
   await new Promise(r => globalThis.setTimeout(r, 30));
 
-  // 1. Fallback status version when getManifest() omits version is 0.2.20, and open("about:blank" / "ABOUT:BLANK") works!
+  // 1. Fallback status version when getManifest() omits version is 0.2.21, and open("about:blank" / "ABOUT:BLANK") works!
   myVer = '';
   const stFallback = await scope.__exec('status', {});
-  assert.equal(stFallback.version, '0.2.20');
+  assert.equal(stFallback.version, '0.2.21');
   const blank1 = await scope.__exec('open', { url: 'about:blank' });
   assert.ok(blank1.tabTag, 'open(about:blank) must succeed');
   const blank2 = await scope.__exec('open', { url: 'ABOUT:BLANK' });
   assert.ok(blank2.tabTag, 'open(ABOUT:BLANK) must succeed case-insensitively');
 
-  // 2. First hello with newer version (0.2.19 -> 0.2.20) stores { from, to, at } and reloads once!
+  // 2. First hello with newer version (0.2.19 -> 0.2.21) stores { from, to, at } and reloads once!
   myVer = '0.2.19';
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.20', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.21', binaryFrames: true }) });
   assert.equal(reloadCount, 1);
-  assert.deepEqual({ ...localStore.reloadedFor }, { from: '0.2.19', to: '0.2.20', at: 1_000_000 });
+  assert.deepEqual({ ...localStore.reloadedFor }, { from: '0.2.19', to: '0.2.21', at: 1_000_000 });
 
   // 3. Immediate reconnect within 120s TTL (e.g. custom-path unpacked extension still at 0.2.19) does NOT loop!
   nowMs += 500;
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.20', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.21', binaryFrames: true }) });
   assert.equal(reloadCount, 1, 'must suppress duplicate reload within 120s TTL');
 
   // 4. After 120_000ms TTL expires, reload is allowed again!
   nowMs += 120_000;
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.20', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.21', binaryFrames: true }) });
   assert.equal(reloadCount, 2, 'must re-allow reload after 120s TTL expires');
 
   // 5. Connecting when !newer(msg.version, myVer) clears reloadedFor so branch switches never permanently lock out reload!
-  myVer = '0.2.20';
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.20', binaryFrames: true }) });
+  myVer = '0.2.21';
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.21', binaryFrames: true }) });
   assert.equal(localStore.reloadedFor ?? null, null, 'reloadedFor must be cleared when !newer(msg.version, myVer)');
 });
 
@@ -4979,3 +4979,325 @@ test('page_runtime inspectPreDismiss is 0ms fast-exit without overlay, verifies 
   );
   assert.equal(farSettle.found, false);
 });
+
+test('wait_until and expect dynamically discover iframes mounted after blank goto, handle frameId swaps, goneText in iframes, and waitForLoad SPA settle', async () => {
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  let childFrameIds = [];
+  let childTextByFrame = new Map();
+  let topUrl = 'https://devops.sg.bk2game.com/console/pipeline/tencent.databrain/list/allPipeline?filterByPipelineName=intelligence-pc-backend';
+  let topBlank = true;
+  let nextCtxId = 100;
+  const ctxToFrame = new Map();
+  let frameTreeCalls = 0;
+
+  const { scope, chrome } = createHarness({
+    tabs: {
+      update: async (_id, props) => {
+        if (props?.url) {
+          topUrl = props.url;
+          setTimeout(() => chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.loadEventFired', {}), 5);
+        }
+        return { id: 11, windowId: 5, url: topUrl, title: '流水线', active: true, status: 'complete', groupId: -1, incognito: false };
+      },
+    },
+    onCdp: async (method, params) => {
+      if (method === 'Page.getFrameTree') {
+        frameTreeCalls++;
+        return {
+          frameTree: {
+            frame: { id: 'main-frame', url: topUrl },
+            childFrames: childFrameIds.map(fid => ({
+              frame: { id: fid, parentId: 'main-frame', url: `https://devops.sg.bk2game.com/pipeline/${fid}`, name: 'iframe-box' },
+            })),
+          },
+        };
+      }
+      if (method === 'Page.createIsolatedWorld') {
+        const id = ++nextCtxId;
+        ctxToFrame.set(id, params?.frameId || 'main-frame');
+        return { executionContextId: id };
+      }
+      if (method === 'DOM.getFrameOwner') return { backendNodeId: 500 };
+      if (method === 'DOM.getBoxModel') return { model: { content: [0, 40, 1280, 40, 1280, 760, 0, 760] } };
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression || '');
+        const fid = ctxToFrame.get(params?.contextId) || 'main-frame';
+        if (expr === 'document.readyState') return { result: { value: 'complete' } };
+        if (expr.includes('return "iframe_loading"')) {
+          return { result: { value: topBlank === 'iframe_loading' ? 'iframe_loading' : (topBlank ? 'blank' : 'ready') } };
+        }
+        if (expr.includes('__novaBrowser.locateTarget(')) {
+          if (fid === 'main-frame') return { result: { value: { notFound: true, reason: 'main miss' } } };
+          if (!childFrameIds.includes(fid)) throw Error('Cannot find context with specified id');
+          return { result: { value: { id: 77, x: 120, y: 80, rect: [80, 60, 80, 40], tag: 'button', name: '执行' } } };
+        }
+        if (expr.includes('__novaBrowser.evalCode(')) {
+          return { result: { value: { ok: true, value: `eval-in:${fid}` } } };
+        }
+        if (expr.includes('__novaBrowser.observe(')) {
+          return {
+            result: {
+              value: {
+                url: topUrl,
+                title: '流水线',
+                readyState: 'complete',
+                viewport: [1568, 733, 1],
+                scroll: [0, 0, 1568, 733],
+                hasIframes: childFrameIds.length > 0,
+                items: [],
+                text: fid === 'main-frame' ? (topBlank ? '' : 'DataBrain\n流水线') : (childTextByFrame.get(fid) || ''),
+              },
+            },
+          };
+        }
+        if (expr.includes('__novaBrowser.waitUntilInPage(') || expr.includes('__novaBrowser.checkExpect(')) {
+          const m = expr.match(/(?:waitUntilInPage|checkExpect)\((\{[^}]*\})/);
+          const spec = m ? JSON.parse(m[1]) : {};
+          if (fid !== 'main-frame' && !childFrameIds.includes(fid)) {
+            throw Error('Cannot find context with specified id');
+          }
+          const bodyText = fid === 'main-frame' ? (topBlank ? '' : 'DataBrain\n流水线') : (childTextByFrame.get(fid) || '');
+          const curUrl = fid === 'main-frame' ? topUrl : `https://devops.sg.bk2game.com/pipeline/${fid}`;
+          const checks = [];
+          let ok = true;
+          if (spec.urlContains) {
+            const pass = curUrl.includes(spec.urlContains);
+            checks.push({ kind: 'urlContains', expected: spec.urlContains, ok: pass });
+            if (!pass) ok = false;
+          }
+          if (spec.text) {
+            const pass = bodyText.includes(spec.text);
+            checks.push({ kind: 'text', expected: spec.text, ok: pass });
+            if (!pass) ok = false;
+          }
+          if (spec.goneText) {
+            const pass = !bodyText.includes(spec.goneText);
+            checks.push({ kind: 'goneText', expected: spec.goneText, ok: pass });
+            if (!pass) ok = false;
+          }
+          return {
+            result: {
+              value: {
+                ok,
+                checks,
+                detail: ok ? 'all checks passed' : `未满足：${JSON.stringify(spec)}`,
+                hasIframes: fid === 'main-frame' ? childFrameIds.length > 0 : false,
+              },
+            },
+          };
+        }
+      }
+      return undefined;
+    },
+  });
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__getState = getState; globalThis.__waitForLoad = waitForLoad;', scope);
+  const inv = await scope.__exec('tabs', {});
+  const tabTag = inv.tabs[0].tag;
+
+  // 1. Reproduce exact 25s bug: goto returns while blank (st.allFrames is empty), then SPA mounts
+  //    iframe-box after 40ms with "intelligence-pc-backend" -> wait_until MUST succeed in < 600ms!
+  childFrameIds = [];
+  topBlank = true;
+  await scope.__exec('goto', { tabTag, url: topUrl, viewOpts: { screenshot: false } });
+  const st = scope.__getState(11);
+  assert.equal(st.allFrames.size, 0, 'precondition: blank goto left allFrames empty');
+
+  setTimeout(() => {
+    topBlank = false;
+    childFrameIds = ['iframe-3287FD51'];
+    childTextByFrame.set('iframe-3287FD51', '流水线名称：intelligence-pc-backend\nintelligence-pc-backend【test】');
+    chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.frameAttached', { frameId: 'iframe-3287FD51', parentFrameId: 'main-frame' });
+  }, 40);
+
+  const t1 = Date.now();
+  const r1 = await scope.__exec('act', {
+    tabTag,
+    steps: [{ op: 'wait_until', text: 'intelligence-pc-backend', timeoutMs: 25000 }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(r1.ok, true, `wait_until must discover dynamically mounted iframe instead of timing out: ${r1.error}`);
+  assert.ok(Date.now() - t1 < 1200, `must match promptly after iframe mounts, took ${Date.now() - t1}ms`);
+  assert.ok(st.allFrames.has('iframe-3287FD51'), 'allFrames must contain newly discovered iframe');
+
+  // 1b. Same scenario WITHOUT Page.frameAttached event (only hasIframes: true from checkExpect/waitUntilInPage):
+  //     clear allFrames + framesDirty=false, then mount iframe -> wait_until MUST still refresh & match!
+  st.allFrames.clear();
+  st.framesDirty = false;
+  childFrameIds = ['iframe-NO-EVENT'];
+  childTextByFrame.set('iframe-NO-EVENT', 'no-event-iframe-ready');
+  const t1b = Date.now();
+  const r1b = await scope.__exec('act', {
+    tabTag,
+    steps: [{ op: 'wait_until', text: 'no-event-iframe-ready', timeoutMs: 10000 }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(r1b.ok, true, `wait_until must refresh frames via hasIframes hint even without Page.frameAttached: ${r1b.error}`);
+  assert.ok(Date.now() - t1b < 1000, `hasIframes hint refresh must be fast, took ${Date.now() - t1b}ms`);
+
+  // 2. Frame swap mid-wait: st.allFrames has stale frameId -> replaced with new frameId without intermediate observe!
+  childFrameIds = ['iframe-NEW-9999'];
+  childTextByFrame.clear();
+  childTextByFrame.set('iframe-NEW-9999', '执行预览 GIT_BRANCH');
+  // Simulate stale cache (no frameAttached emitted yet) — evalError on stale frame triggers immediate refresh!
+  const t2 = Date.now();
+  const r2 = await scope.__exec('act', {
+    tabTag,
+    steps: [
+      { op: 'wait_until', urlContains: '/console/pipeline/', text: '执行预览', timeoutMs: 10000 },
+      { op: 'expect', urlContains: '/console/pipeline/', text: '执行预览' },
+    ],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(r2.ok, true, `stale frameId swap + top-url/child-text combo must succeed: ${r2.error}`);
+  assert.equal(r2.verified, true, 'expect after frame swap must pass');
+  assert.ok(Date.now() - t2 < 1000, `frame swap refresh must be fast, took ${Date.now() - t2}ms`);
+
+  // 3. goneText in child iframe: wait_until(goneText="加载中") must NOT pass prematurely while iframe still shows "加载中"!
+  childTextByFrame.set('iframe-NEW-9999', '加载中...');
+  let clearedAt = 0;
+  setTimeout(() => {
+    clearedAt = Date.now();
+    childTextByFrame.set('iframe-NEW-9999', '构建完成');
+  }, 180);
+  const r3 = await scope.__exec('act', {
+    tabTag,
+    steps: [{ op: 'wait_until', goneText: '加载中', timeoutMs: 5000 }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(r3.ok, true, `goneText in child iframe must pass once cleared: ${r3.error}`);
+  assert.ok(clearedAt > 0 && Date.now() >= clearedAt, 'wait_until(goneText) must wait until child iframe clears text');
+
+  // 4. waitForLoad SPA blank-shell & dominant iframe_loading settle: wakes immediately on frame attach!
+  topBlank = true;
+  st.loading = false;
+  st.netInFlight.set('req-bootstrap-1', { startedAt: Date.now(), frameId: 'main-frame', sessionId: null });
+  let mountedAt = 0;
+  setTimeout(() => {
+    mountedAt = Date.now();
+    topBlank = false;
+    chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.frameAttached', { frameId: 'iframe-SPA', parentFrameId: 'main-frame' });
+  }, 90);
+  const t4 = Date.now();
+  await scope.__waitForLoad(11, 3500);
+  const waitMs4 = Date.now() - t4;
+  st.netInFlight.clear();
+  assert.ok(mountedAt > 0 && Date.now() >= mountedAt, 'waitForLoad must wait past blank SPA shell while bootstrap XHR is active');
+  assert.ok(waitMs4 < 600, `waitForLoad must wake promptly once SPA mounts, took ${waitMs4}ms`);
+
+  // 4b. Dominant same-origin iframe_loading settles even when netInFlight is empty (e.g. iframe loading Document/Script)!
+  topBlank = 'iframe_loading';
+  st.loading = false;
+  st.framesDirty = true;
+  let iframeReadyAt = 0;
+  setTimeout(() => {
+    iframeReadyAt = Date.now();
+    topBlank = false;
+    chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.frameNavigated', { frame: { id: 'iframe-SPA', parentId: 'main-frame', url: 'https://devops.sg.bk2game.com/pipeline/ready' } });
+  }, 90);
+  const t4b = Date.now();
+  await scope.__waitForLoad(11, 3500);
+  assert.ok(iframeReadyAt > 0 && Date.now() >= iframeReadyAt, 'waitForLoad must wait while dominant iframe is still loading');
+  assert.ok(Date.now() - t4b < 600, `iframe_loading settle must wake promptly, took ${Date.now() - t4b}ms`);
+
+  // 5. netInFlight leak prevention: SSE (text/event-stream), child iframe detach, and >15s stale long-poll
+  //    must NOT block wait_until(networkIdle: true) or inflate activeRequests!
+  st.netInFlight.clear();
+  chrome.debugger.onEvent.emit({ tabId: 11 }, 'Network.requestWillBeSent', { requestId: 'sse-1', type: 'Fetch', frameId: 'main-frame', request: { url: 'https://app/events', method: 'GET' } });
+  chrome.debugger.onEvent.emit({ tabId: 11 }, 'Network.responseReceived', { requestId: 'sse-1', response: { status: 200, mimeType: 'text/event-stream; charset=utf-8' } });
+  assert.equal(st.netInFlight.has('sse-1'), false, 'SSE stream must be evicted from netInFlight on responseReceived');
+
+  chrome.debugger.onEvent.emit({ tabId: 11 }, 'Network.requestWillBeSent', { requestId: 'child-xhr-1', type: 'XHR', frameId: 'iframe-DETACH', request: { url: 'https://app/sub', method: 'GET' } });
+  assert.equal(st.netInFlight.has('child-xhr-1'), true);
+  chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.frameDetached', { frameId: 'iframe-DETACH' });
+  assert.equal(st.netInFlight.has('child-xhr-1'), false, 'detached child iframe XHR must be pruned from netInFlight');
+
+  st.netInFlight.set('stale-longpoll-1', { startedAt: Date.now() - 20_000, frameId: 'main-frame', sessionId: null });
+  const t5 = Date.now();
+  const r5 = await scope.__exec('act', {
+    tabTag,
+    steps: [{ op: 'wait_until', networkIdle: true, timeoutMs: 5000 }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(r5.ok, true, `networkIdle must succeed once SSE/detached/stale requests are pruned: ${r5.error}`);
+  assert.ok(Date.now() - t5 < 1000, `networkIdle with pruned leaks must pass quickly, took ${Date.now() - t5}ms`);
+
+  // 6. resolveStepTarget & eval(frameId) dynamically refresh stale/empty allFrames!
+  st.allFrames.clear();
+  st.framesDirty = true;
+  childFrameIds = ['iframe-DYN-TARGET'];
+  const evalFresh = await scope.__exec('eval', { tabTag, frameId: 'iframe-DYN-TARGET', code: '1+1' });
+  assert.equal(evalFresh.ok, true, `eval(frameId) must refresh allFrames on miss: ${evalFresh.error}`);
+  assert.equal(evalFresh.value, 'eval-in:iframe-DYN-TARGET');
+
+  st.allFrames.clear();
+  st.framesDirty = true;
+  const rClick = await scope.__exec('act', {
+    tabTag,
+    steps: [{ op: 'click', target: { role: 'button', name: '执行' } }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(rClick.ok, true, `resolveStepTarget must refresh empty/dirty allFrames: ${rClick.error}`);
+  assert.ok(frameTreeCalls >= 3);
+});
+
+test('page_runtime.js checkExpect and waitUntilInPage inspect same-origin iframes and yield early on cross-origin iframes', async () => {
+  const dom = createSpatialDom(1280, 800);
+  const shell = dom.makeEl('DIV', { text: 'DataBrain 流水线', rect: [0, 0, 1280, 40] });
+  const sameOriginIframe = dom.makeEl('IFRAME', { rect: [0, 40, 1280, 760], attrs: { src: 'https://devops.sg.bk2game.com/pipeline/list' } });
+  let childBodyText = '加载中...';
+  const childDoc = {
+    location: { href: 'https://devops.sg.bk2game.com/pipeline/list?filter=intelligence-pc-backend' },
+    body: { get innerText() { return childBodyText; } },
+    querySelectorAll(sel) {
+      if (sel === '.target-row' && childBodyText.includes('intelligence-pc-backend')) {
+        return [{ nodeType: 1, getBoundingClientRect: () => ({ width: 200, height: 32 }), hasAttribute: () => false }];
+      }
+      return [];
+    },
+  };
+  sameOriginIframe.contentDocument = childDoc;
+  dom.body.append(shell, sameOriginIframe);
+  const rt = await bootPageRuntime(dom);
+
+  // 1. Same-origin iframe "加载中..." blocks goneText, then passes once iframe updates to target text + selector!
+  const before = rt.checkExpect({ text: 'intelligence-pc-backend', goneText: '加载中' });
+  assert.equal(before.ok, false);
+  assert.equal(before.hasIframes, true);
+
+  setTimeout(() => { childBodyText = 'intelligence-pc-backend【test】'; }, 60);
+  const waited = await rt.waitUntilInPage({ text: 'intelligence-pc-backend', goneText: '加载中', selector: '.target-row' }, 1500);
+  assert.equal(waited.ok, true, `waitUntilInPage must match same-origin iframe content: ${JSON.stringify(waited)}`);
+  assert.equal(waited.hasIframes, true);
+
+  // 2. Cross-origin iframe (contentDocument throws SecurityError) causes waitUntilInPage to yield immediately with hasCrossOriginIframe: true!
+  const domX = createSpatialDom(1280, 800);
+  const xIframe = domX.makeEl('IFRAME', { rect: [0, 40, 1280, 760], attrs: { src: 'https://cross-origin.example/app' } });
+  Object.defineProperty(xIframe, 'contentDocument', {
+    get() { throw new Error('SecurityError: Blocked a frame with origin'); },
+    configurable: true,
+  });
+  domX.body.append(xIframe);
+  const rtX = await bootPageRuntime(domX);
+  const tx = Date.now();
+  const rx = await rtX.waitUntilInPage({ text: 'CrossOriginReady' }, 2500);
+  assert.equal(rx.ok, false);
+  assert.equal(rx.hasIframes, true);
+  assert.equal(rx.hasCrossOriginIframe, true);
+  assert.ok(Date.now() - tx < 300, `cross-origin iframe must yield immediately for CDP polling instead of waiting 2500ms, took ${Date.now() - tx}ms`);
+
+  // 3. Whitespace/NBSP normalization + visible input value/placeholder matching (skipping hidden/password)!
+  const domTxt = createSpatialDom(1280, 800);
+  const lbl = domTxt.makeEl('DIV', { text: '流水线名称：\n\u00a0 intelligence-pc-backend', rect: [20, 20, 300, 30] });
+  const searchTa = domTxt.makeEl('TEXTAREA', { rect: [20, 60, 300, 32], attrs: { placeholder: '流水线名称/创建人/流水线组/标签' } });
+  const branchInput = domTxt.makeEl('INPUT', { rect: [20, 100, 200, 32], value: 'release/2026-q4' });
+  const secretInput = domTxt.makeEl('INPUT', { rect: [20, 140, 200, 32], value: 'SUPER_SECRET_PWD', attrs: { type: 'password' } });
+  secretInput.type = 'password';
+  domTxt.body.append(lbl, searchTa, branchInput, secretInput);
+  const rtTxt = await bootPageRuntime(domTxt);
+  assert.equal(rtTxt.checkExpect({ text: '流水线名称： intelligence-pc-backend' }).ok, true, 'whitespace/NBSP normalized text must match');
+  assert.equal(rtTxt.checkExpect({ text: '流水线名称/创建人/流水线组/标签' }).ok, true, 'visible textarea placeholder must satisfy positive text');
+  assert.equal(rtTxt.checkExpect({ text: 'release/2026-q4' }).ok, true, 'visible input value must satisfy positive text');
+  assert.equal(rtTxt.checkExpect({ text: 'SUPER_SECRET_PWD' }).ok, false, 'password input value must NEVER match text predicate');
+  assert.equal(rtTxt.checkExpect({ goneText: '流水线名称/创建人' }).ok, true, 'input placeholder must NOT block goneText');
+});
+

@@ -1,4 +1,4 @@
-// Nova Chrome Extension v0.2.20 — Zero-Focus Background, Anthropomorphic Drag & Jianlai Co-Op Executor.
+// Nova Chrome Extension v0.2.21 — Zero-Focus Background, Anthropomorphic Drag & Jianlai Co-Op Executor.
 // Receives hash-stamped page_runtime.js from Nova on WS hello (single source of truth).
 let model, loading;
 const sockets = new Map(); // origin -> { ws, open, binaryFrames, callHost }
@@ -314,18 +314,20 @@ function getState(tabId) {
       fileChooserWaiters: new Set(),
       loadWaiters: [],
       netWaiters: new Set(),
+      frameWaiters: new Set(),
       lastViewport: null,
       cursor: null,
       cursorActive: false,
       childFrames: new Map(), // targetId -> { sessionId, targetInfo }
       allFrames: new Map(), // frameId -> { frameId, sessionId, chain, url, title }
+      framesDirty: false,
       frameRoutes: new Map(), // elementId -> { frameId, sessionId, chain }
       axRoutes: new Map(), // elementId -> { backendNodeId, x, y, rect, role, name }
       overlayFrame: null,
       scrollFrame: null,
       devtools: null,
       xhrMeta: new Map(), // lightweight always-on Fetch/XHR metadata ring buffer (max 100)
-      netInFlight: new Set(), // active Fetch/XHR requestIds
+      netInFlight: new Map(), // active Fetch/XHR requestId -> { startedAt, frameId, sessionId }
     };
     tabState.set(tabId, st);
   }
@@ -346,9 +348,43 @@ function notifyLoad(tabId) {
   for (const fn of waiters) fn();
 }
 
+const NET_IN_FLIGHT_TTL_MS = 15000;
+
+function pruneNetInFlight(st, now = Date.now()) {
+  if (!st || !st.netInFlight?.size) return 0;
+  let removed = false;
+  for (const [rid, info] of st.netInFlight) {
+    const startedAt = typeof info === 'number' ? info : (info?.startedAt ?? now);
+    if (now - startedAt > NET_IN_FLIGHT_TTL_MS) {
+      st.netInFlight.delete(rid);
+      removed = true;
+    }
+  }
+  if (removed) notifyNet(st);
+  return st.netInFlight.size;
+}
+
+function clearNetInFlightForFrame(st, { frameId = null, sessionId = null } = {}) {
+  if (!st || !st.netInFlight?.size) return;
+  let removed = false;
+  for (const [rid, info] of st.netInFlight) {
+    if (!info || typeof info !== 'object') continue;
+    if ((frameId && info.frameId === frameId) || (sessionId && info.sessionId === sessionId)) {
+      st.netInFlight.delete(rid);
+      removed = true;
+    }
+  }
+  if (removed) notifyNet(st);
+}
+
 function notifyNet(st) {
   if (!st || !st.netWaiters.size) return;
   for (const fn of [...st.netWaiters]) fn();
+}
+
+function notifyFrame(st) {
+  if (!st || !st.frameWaiters.size) return;
+  for (const fn of [...st.frameWaiters]) fn();
 }
 
 function notifyFileChooser(st) {
@@ -475,6 +511,7 @@ function forget(tabId) {
     abortDialogWaiters(tabId);
     notifyFileChooser(st);
     notifyNet(st);
+    notifyFrame(st);
     notifyLoad(tabId);
   }
   attached.delete(tabId);
@@ -820,6 +857,45 @@ async function waitForLoad(tabId, budgetMs = 3500, cancelToken = null) {
   }
   if (!cancelToken?.isCancelled() && !st.detached && !st.dialog && attached.has(tabId) && st.mainFrameId) {
     await evalFrame(tabId, null, st.mainFrameId, '__novaBrowser.waitQuiet(80, 220, 45)').catch(() => {});
+    // When an SPA shell completes HTML parsing while bootstrap XHR/Fetch requests are still running
+    // and the body is blank — OR when a dominant same-origin content iframe (>=300x200) is still
+    // loading/blank (micro-frontend / console-shell pattern) — wait briefly within remaining budget
+    // so goto does not return an empty white frame before the shell/iframe mounts.
+    const hydrateStateExpr = '(()=>{const b=document.body;if(!b)return "blank";const fs=b.querySelectorAll("iframe,frame");for(const fr of fs){if(fr.hasAttribute?.("data-nova-ignore"))continue;const r=fr.getBoundingClientRect?.();if(r&&r.width>=300&&r.height>=200){try{const d=fr.contentDocument;if(d){if(d.readyState==="loading")return "iframe_loading";const ib=d.body;if(!ib||((ib.innerText||"").trim().length===0&&!ib.querySelector("iframe,frame,canvas,img,video,svg,input,textarea,button")))return "iframe_loading";}}catch{}}}if((b.innerText||"").trim().length>0)return "ready";return fs.length===0&&!b.querySelector("canvas,img,video,svg,input,textarea,button")?"blank":"ready";})()';
+    const spaDeadline = Math.min(deadline, Date.now() + 1200);
+    while (
+      Date.now() < spaDeadline
+      && (pruneNetInFlight(st) > 0 || st.framesDirty)
+      && !cancelToken?.isCancelled()
+      && !st.detached
+      && !st.dialog
+      && attached.has(tabId)
+      && st.mainFrameId
+    ) {
+      const state = await evalFrame(tabId, null, st.mainFrameId, hydrateStateExpr, 800).catch(() => 'ready');
+      if (state === 'iframe_loading') {
+        // Dominant same-origin iframe is still loading HTML/JS or rendering its first paint.
+      } else if (state === 'blank' && pruneNetInFlight(st) > 0) {
+        // Top-level SPA shell is blank while bootstrap XHR/Fetch is active.
+      } else {
+        break;
+      }
+      const left = Math.max(20, Math.min(80, spaDeadline - Date.now()));
+      await new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          st.netWaiters.delete(finish);
+          st.frameWaiters.delete(finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, left);
+        st.netWaiters.add(finish);
+        st.frameWaiters.add(finish);
+      });
+    }
   }
 }
 
@@ -893,6 +969,59 @@ function collectChildFrames(node, cdpSid, parentChain, out, frameSessions = null
   }
 }
 
+async function refreshChildFrames(tabId) {
+  const st = getState(tabId);
+  await cdp(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
+  // Also ensure recursive auto-attach on already-attached child OOPIF sessions (for 3+ level nesting!)
+  await Promise.all([...st.childFrames.values()].map(c =>
+    cdp(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, c.sessionId).catch(() => {}),
+  ));
+  const tree = await cdp(tabId, 'Page.getFrameTree', {}).catch(() => null);
+  const children = [];
+  const frameSessions = new Map();
+  if (tree?.frameTree?.frame?.id && !st.mainFrameId) {
+    st.mainFrameId = tree.frameTree.frame.id;
+  }
+  collectChildFrames(tree?.frameTree, null, [], children, frameSessions);
+  // Include OOPIF child sessions (recursively up to 6 nesting levels) via frame.parentId
+  const oopifTrees = await Promise.all([...st.childFrames.values()].map(async child => {
+    const ctree = await cdp(tabId, 'Page.getFrameTree', {}, child.sessionId).catch(() => null);
+    return ctree?.frameTree ? { child, frameTree: ctree.frameTree } : null;
+  }));
+  const pendingOopif = oopifTrees.filter(Boolean);
+  for (let pass = 0; pass < 6 && pendingOopif.length; pass++) {
+    for (let i = pendingOopif.length - 1; i >= 0; i--) {
+      const { child, frameTree } = pendingOopif[i];
+      const fid = frameTree?.frame?.id;
+      const pid = frameTree?.frame?.parentId;
+      if (!fid) { pendingOopif.splice(i, 1); continue; }
+      const parentInfo = pid && frameSessions.get(pid);
+      if (pid && !parentInfo && pass < 5) continue;
+      const parentSid = parentInfo ? parentInfo.sessionId : null;
+      const parentChain = parentInfo ? parentInfo.chain : [];
+      const chain = [{ childFrameId: fid, parentSessionId: parentSid }, ...parentChain];
+      const existingIdx = children.findIndex(c => c.frameId === fid);
+      if (existingIdx >= 0) {
+        if (!children[existingIdx].sessionId) {
+          children[existingIdx] = { frameId: fid, sessionId: child.sessionId, chain, url: frameTree?.frame?.url || '', title: frameTree?.frame?.name || '' };
+        }
+      } else {
+        children.push({ frameId: fid, sessionId: child.sessionId, chain, url: frameTree?.frame?.url || '', title: frameTree?.frame?.name || '' });
+      }
+      collectChildFrames(frameTree, child.sessionId, chain, children, frameSessions);
+      pendingOopif.splice(i, 1);
+    }
+  }
+  if (tree?.frameTree || oopifTrees.some(Boolean)) {
+    st.allFrames.clear();
+    for (const c of children) {
+      st.allFrames.set(c.frameId, c);
+    }
+    st.framesDirty = false;
+  }
+  return children;
+}
+
 async function resolveElement(tabId, id, actionKind = '') {
   const st = getState(tabId);
   const ax = st.axRoutes.get(Number(id));
@@ -939,21 +1068,38 @@ async function resolveStepTarget(tabId, step, actionKind = '') {
     if (mainHit && !mainHit.notFound && !mainHit.error && Number.isFinite(mainHit.x)) {
       return mainHit;
     }
-    for (const child of st.allFrames.values()) {
-      const subSpec = { ...step.target, timeoutMs: 220 };
-      const subHit = await evalFrame(tabId, child.sessionId, child.frameId, `__novaBrowser.locateTarget(${JSON.stringify(subSpec)},${JSON.stringify(actionKind)})`).catch(() => null);
-      if (subHit && !subHit.notFound && Number.isFinite(subHit.x)) {
-        const [ox, oy, sx, sy] = await iframeTransform(tabId, child.chain);
-        subHit.x = ox + subHit.x * sx;
-        subHit.y = oy + subHit.y * sy;
-        if (Array.isArray(subHit.rect) && subHit.rect.length === 4) {
-          subHit.rect = [ox + subHit.rect[0] * sx, oy + subHit.rect[1] * sy, subHit.rect[2] * sx, subHit.rect[3] * sy];
+    if (st.framesDirty || st.allFrames.size === 0) {
+      await refreshChildFrames(tabId).catch(() => null);
+    }
+    const scanChildren = async () => {
+      let hadEvalErr = false;
+      for (const child of [...st.allFrames.values()]) {
+        const subSpec = { ...step.target, timeoutMs: 220 };
+        const subHit = await evalFrame(tabId, child.sessionId, child.frameId, `__novaBrowser.locateTarget(${JSON.stringify(subSpec)},${JSON.stringify(actionKind)})`).catch(() => {
+          hadEvalErr = true;
+          return null;
+        });
+        if (subHit && !subHit.notFound && Number.isFinite(subHit.x)) {
+          const [ox, oy, sx, sy] = await iframeTransform(tabId, child.chain);
+          subHit.x = ox + subHit.x * sx;
+          subHit.y = oy + subHit.y * sy;
+          if (Array.isArray(subHit.rect) && subHit.rect.length === 4) {
+            subHit.rect = [ox + subHit.rect[0] * sx, oy + subHit.rect[1] * sy, subHit.rect[2] * sx, subHit.rect[3] * sy];
+          }
+          if (subHit.id !== undefined && subHit.id !== null) {
+            st.frameRoutes.set(Number(subHit.id), child);
+          }
+          return { hit: subHit, hadEvalErr };
         }
-        if (subHit.id !== undefined && subHit.id !== null) {
-          st.frameRoutes.set(Number(subHit.id), child);
-        }
-        return subHit;
       }
+      return { hit: null, hadEvalErr };
+    };
+    let firstScan = await scanChildren();
+    if (firstScan.hit) return firstScan.hit;
+    if (firstScan.hadEvalErr) {
+      await refreshChildFrames(tabId).catch(() => null);
+      const retryScan = await scanChildren();
+      if (retryScan.hit) return retryScan.hit;
     }
     throw Error(mainHit?.reason || mainHit?.error || `未找到匹配目标 (${JSON.stringify(step.target)})`);
   }
@@ -1521,46 +1667,8 @@ async function doView(tab, opts = {}, cancelToken = null) {
     st.scrollFrame = null;
 
     if (mainVal?.hasIframes) {
-      await cdp(tab.id, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
-      // Also ensure recursive auto-attach on already-attached child OOPIF sessions (for 3+ level nesting!)
-      await Promise.all([...st.childFrames.values()].map(c =>
-        cdp(tab.id, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, c.sessionId).catch(() => {}),
-      ));
-      const tree = await cdp(tab.id, 'Page.getFrameTree', {}).catch(() => null);
-      const children = [];
-      const frameSessions = new Map();
-      collectChildFrames(tree?.frameTree, null, [], children, frameSessions);
-      // Include OOPIF child sessions (recursively up to 6 nesting levels) via frame.parentId
-      const oopifTrees = await Promise.all([...st.childFrames.values()].map(async child => {
-        const ctree = await cdp(tab.id, 'Page.getFrameTree', {}, child.sessionId).catch(() => null);
-        return ctree?.frameTree ? { child, frameTree: ctree.frameTree } : null;
-      }));
-      const pendingOopif = oopifTrees.filter(Boolean);
-      for (let pass = 0; pass < 6 && pendingOopif.length; pass++) {
-        for (let i = pendingOopif.length - 1; i >= 0; i--) {
-          const { child, frameTree } = pendingOopif[i];
-          const fid = frameTree?.frame?.id;
-          const pid = frameTree?.frame?.parentId;
-          if (!fid) { pendingOopif.splice(i, 1); continue; }
-          const parentInfo = pid && frameSessions.get(pid);
-          if (pid && !parentInfo && pass < 5) continue;
-          const parentSid = parentInfo ? parentInfo.sessionId : null;
-          const parentChain = parentInfo ? parentInfo.chain : [];
-          const chain = [{ childFrameId: fid, parentSessionId: parentSid }, ...parentChain];
-          const existingIdx = children.findIndex(c => c.frameId === fid);
-          if (existingIdx >= 0) {
-            if (!children[existingIdx].sessionId) {
-              children[existingIdx] = { frameId: fid, sessionId: child.sessionId, chain, url: frameTree?.frame?.url || '', title: frameTree?.frame?.name || '' };
-            }
-          } else {
-            children.push({ frameId: fid, sessionId: child.sessionId, chain, url: frameTree?.frame?.url || '', title: frameTree?.frame?.name || '' });
-          }
-          collectChildFrames(frameTree, child.sessionId, chain, children, frameSessions);
-          pendingOopif.splice(i, 1);
-        }
-      }
+      const children = await refreshChildFrames(tab.id);
       for (const c of children) {
-        st.allFrames.set(c.frameId, c);
         framesSummary.push({ frameId: c.frameId, url: clip(c.url || '', 160), ...(c.title ? { title: clip(c.title, 60) } : {}) });
       }
       const topVw = (mainVal?.viewport && mainVal.viewport[0]) || 1280;
@@ -1645,6 +1753,8 @@ async function doView(tab, opts = {}, cancelToken = null) {
         }
         if (fval?.text) text = text ? `${text}\n${fval.text}` : fval.text;
       }
+    } else if ((text || '').trim().length > 0 || pruneNetInFlight(st) === 0) {
+      st.framesDirty = false;
     }
 
     // Closed Shadow DOM fallback: triggered on Web Components OR opaque standard HTML containers (<div>/<section> with closed shadow)
@@ -1735,8 +1845,9 @@ async function doView(tab, opts = {}, cancelToken = null) {
   const viewportScreenRect = computeViewportScreenRect(mainVal, winInfo);
 
   let loadingHint = mainVal?.loadingHint || null;
-  if (st.netInFlight.size > 0) {
-    loadingHint = { ...(loadingHint || {}), activeRequests: st.netInFlight.size };
+  const activeNetCount = pruneNetInFlight(st);
+  if (activeNetCount > 0) {
+    loadingHint = { ...(loadingHint || {}), activeRequests: activeNetCount };
   }
 
   return {
@@ -2038,7 +2149,8 @@ async function doAct(tab, args, cancelToken = null) {
   // Pre-arm DOM MutationObserver epoch only when observing after a non-trivial action (skips pure wait/press/scroll & intermediate chunks).
   const isBg = args.background === true || args.viewOpts?.background === true;
   const showFx = !isBg;
-  const preActInFlight = new Set(st.netInFlight);
+  pruneNetInFlight(st);
+  const preActInFlight = new Set(st.netInFlight.keys());
   const needActionEpoch = Boolean(args.viewOpts)
     && !st.dialog
     && Boolean(st.mainFrameId)
@@ -2712,25 +2824,68 @@ async function doAct(tab, args, cancelToken = null) {
 
         const runWaitPhase = async (phaseSpec, phaseDeadline, checkNetIdle) => {
           const needDomCheck = Object.keys(phaseSpec).length > 0;
+          const hasGoneText = typeof phaseSpec.goneText === 'string' && phaseSpec.goneText.length > 0;
+          const hasPosPred = Boolean(phaseSpec.text || phaseSpec.selector || phaseSpec.urlContains);
           let lastDetail = '超时未满足条件';
           let idleSince = 0;
+          let lastFrameRefreshAt = 0;
+
+          const maybeRefreshFrames = async (force = false) => {
+            const now = Date.now();
+            if (!force && !st.framesDirty && (now - lastFrameRefreshAt) < 400) return false;
+            const prevKeys = new Set(st.allFrames.keys());
+            lastFrameRefreshAt = now;
+            await refreshChildFrames(tab.id).catch(() => null);
+            if (st.allFrames.size !== prevKeys.size) return true;
+            for (const fid of st.allFrames.keys()) {
+              if (!prevKeys.has(fid)) return true;
+            }
+            return false;
+          };
+
+          const checkChildFrames = async (specToCheck, { stopOnMatch = false, stopOnFail = false } = {}) => {
+            let anyMatched = false;
+            let anyFailed = false;
+            let evalError = false;
+            for (const child of [...st.allFrames.values()]) {
+              if (cancelToken?.isCancelled()) throw Error('操作已取消');
+              const fchk = await evalFrame(tab.id, child.sessionId, child.frameId, `__novaBrowser.checkExpect(${JSON.stringify(specToCheck)})`, 1500).catch(() => null);
+              if (!fchk) {
+                evalError = true;
+                continue;
+              }
+              if (fchk.ok === true) {
+                anyMatched = true;
+                if (stopOnMatch) break;
+              } else {
+                anyFailed = true;
+                if (stopOnFail) break;
+              }
+            }
+            return { anyMatched, anyFailed, evalError };
+          };
+
           while (Date.now() <= phaseDeadline) {
             if (cancelToken?.isCancelled()) throw Error('操作已取消');
             if (st.dialog) throw Error(`等待期间弹出原生弹窗（${st.dialog.type}），请先处理`);
             let okNow = true;
             if (checkNetIdle) {
-              if (st.netInFlight.size === 0) {
+              const activeNet = pruneNetInFlight(st);
+              if (activeNet === 0) {
                 if (!idleSince) idleSince = Date.now();
                 if (Date.now() - idleSince < 300) okNow = false;
               } else {
                 idleSince = 0;
                 okNow = false;
-                lastDetail = `仍有 ${st.netInFlight.size} 个网络请求进行中`;
+                lastDetail = `仍有 ${activeNet} 个网络请求进行中`;
               }
             }
             if (okNow && needDomCheck && st.mainFrameId) {
+              if (st.framesDirty) {
+                await maybeRefreshFrames(true);
+              }
               const rem = Math.max(40, phaseDeadline - Date.now());
-              const inPageWait = (!checkNetIdle && st.allFrames.size === 0) ? Math.min(2500, rem) : 0;
+              const inPageWait = (!checkNetIdle && st.allFrames.size === 0) ? Math.min(800, rem) : 0;
               const waitExpr = inPageWait > 0
                 ? `(__novaBrowser.waitUntilInPage ? __novaBrowser.waitUntilInPage(${JSON.stringify(phaseSpec)},${inPageWait}) : __novaBrowser.checkExpect(${JSON.stringify(phaseSpec)}))`
                 : `__novaBrowser.checkExpect(${JSON.stringify(phaseSpec)})`;
@@ -2744,12 +2899,60 @@ async function doAct(tab, args, cancelToken = null) {
               if (raced.kind === 'sleep' && raced.aborted) throw Error('操作已取消');
               const chk = raced.kind === 'eval' ? raced.v : await evalP;
               const mainOk = chk === true || chk?.ok === true;
-              if (!mainOk) {
+              const mainHasGoneText = hasGoneText && (
+                Array.isArray(chk?.checks)
+                  ? chk.checks.some(c => c.kind === 'goneText' && !c.ok)
+                  : (!mainOk && !hasPosPred)
+              );
+              const mainUrlOk = Boolean(
+                phaseSpec.urlContains
+                && Array.isArray(chk?.checks)
+                && chk.checks.some(c => c.kind === 'urlContains' && c.ok),
+              );
+
+              if (mainOk) {
+                if (hasGoneText && (st.allFrames.size > 0 || chk?.hasIframes === true || st.framesDirty)) {
+                  if (st.allFrames.size === 0 || st.framesDirty) {
+                    await maybeRefreshFrames(true);
+                  }
+                  if (st.allFrames.size > 0) {
+                    const goneRes = await checkChildFrames({ goneText: phaseSpec.goneText }, { stopOnFail: true });
+                    if (goneRes.anyFailed) {
+                      okNow = false;
+                      lastDetail = `未满足：goneText=${JSON.stringify(phaseSpec.goneText)}`;
+                    }
+                  }
+                }
+              } else if (mainHasGoneText) {
+                okNow = false;
+                if (chk?.detail) lastDetail = chk.detail;
+              } else {
+                if (st.framesDirty || (chk?.hasIframes === true && st.allFrames.size === 0)) {
+                  await maybeRefreshFrames(true);
+                } else if (chk?.hasIframes !== false || st.allFrames.size > 0) {
+                  await maybeRefreshFrames(false);
+                }
                 let subOk = false;
-                if (st.allFrames.size > 0 && !phaseSpec.goneText) {
-                  for (const child of st.allFrames.values()) {
-                    const fchk = await evalFrame(tab.id, child.sessionId, child.frameId, `__novaBrowser.checkExpect(${JSON.stringify(phaseSpec)})`, 1500).catch(() => null);
-                    if (fchk?.ok === true) { subOk = true; break; }
+                const childPosSpec = hasPosPred ? {
+                  ...(phaseSpec.selector ? { selector: phaseSpec.selector } : {}),
+                  ...(phaseSpec.text ? { text: phaseSpec.text } : {}),
+                  ...(phaseSpec.urlContains && !mainUrlOk ? { urlContains: phaseSpec.urlContains } : {}),
+                } : null;
+                if (st.allFrames.size > 0 && childPosSpec && Object.keys(childPosSpec).length > 0) {
+                  let res = await checkChildFrames(childPosSpec, { stopOnMatch: true });
+                  if (!res.anyMatched && res.evalError) {
+                    const changed = await maybeRefreshFrames(true);
+                    if (changed && st.allFrames.size > 0) {
+                      res = await checkChildFrames(childPosSpec, { stopOnMatch: true });
+                    }
+                  }
+                  if (res.anyMatched) {
+                    if (hasGoneText) {
+                      const goneRes = await checkChildFrames({ goneText: phaseSpec.goneText }, { stopOnFail: true });
+                      subOk = !goneRes.anyFailed;
+                    } else {
+                      subOk = true;
+                    }
                   }
                 }
                 if (!subOk) {
@@ -2817,10 +3020,43 @@ async function doAct(tab, args, cancelToken = null) {
           ...(typeof step.value === 'string' ? { value: step.value } : {}),
         };
         let chk = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.checkExpect(${JSON.stringify(spec)})`, 5000);
-        if (!chk?.ok && !hasId && st.allFrames.size > 0 && !spec.goneText) {
-          for (const child of st.allFrames.values()) {
-            const subChk = await evalFrame(tab.id, child.sessionId, child.frameId, `__novaBrowser.checkExpect(${JSON.stringify(spec)})`, 2500).catch(() => null);
-            if (subChk?.ok) { chk = subChk; break; }
+        if (!hasId) {
+          const hasGone = typeof spec.goneText === 'string' && spec.goneText.length > 0;
+          const mainHasGone = hasGone && Array.isArray(chk?.checks) && chk.checks.some(c => c.kind === 'goneText' && !c.ok);
+          if (chk?.ok && hasGone && (st.allFrames.size > 0 || chk?.hasIframes === true || st.framesDirty)) {
+            if (st.allFrames.size === 0 || st.framesDirty) await refreshChildFrames(tab.id).catch(() => null);
+            for (const child of [...st.allFrames.values()]) {
+              const subGone = await evalFrame(tab.id, child.sessionId, child.frameId, `__novaBrowser.checkExpect(${JSON.stringify({ goneText: spec.goneText })})`, 2500).catch(() => null);
+              if (subGone && subGone.ok === false) {
+                chk = subGone;
+                break;
+              }
+            }
+          } else if (!chk?.ok && !mainHasGone) {
+            if (st.framesDirty || (chk?.hasIframes === true && st.allFrames.size === 0)) {
+              await refreshChildFrames(tab.id).catch(() => null);
+            }
+            const mainUrlOk = Boolean(spec.urlContains && Array.isArray(chk?.checks) && chk.checks.some(c => c.kind === 'urlContains' && c.ok));
+            const childSpec = {
+              ...(spec.selector ? { selector: spec.selector } : {}),
+              ...(spec.text ? { text: spec.text } : {}),
+              ...(spec.urlContains && !mainUrlOk ? { urlContains: spec.urlContains } : {}),
+            };
+            if (st.allFrames.size > 0 && Object.keys(childSpec).length > 0) {
+              for (const child of [...st.allFrames.values()]) {
+                const subChk = await evalFrame(tab.id, child.sessionId, child.frameId, `__novaBrowser.checkExpect(${JSON.stringify(childSpec)})`, 2500).catch(() => null);
+                if (subChk?.ok) {
+                  let goneOk = true;
+                  if (hasGone) {
+                    for (const c2 of [...st.allFrames.values()]) {
+                      const sg = await evalFrame(tab.id, c2.sessionId, c2.frameId, `__novaBrowser.checkExpect(${JSON.stringify({ goneText: spec.goneText })})`, 2500).catch(() => null);
+                      if (sg && sg.ok === false) { goneOk = false; break; }
+                    }
+                  }
+                  if (goneOk) { chk = subChk; break; }
+                }
+              }
+            }
           }
         }
         expectResults.push(chk || { ok: false, detail: '断言执行失败' });
@@ -2876,6 +3112,9 @@ async function doAct(tab, args, cancelToken = null) {
             const r = st.frameRoutes.get(effectiveId);
             targets.push({ sid: r.sessionId, fid: r.frameId });
           } else {
+            if (st.framesDirty || st.allFrames.size === 0) {
+              await refreshChildFrames(tab.id).catch(() => null);
+            }
             targets.push({ sid: null, fid: st.mainFrameId });
             const seenFrames = new Set([`:${st.mainFrameId}`]);
             for (const r of [...st.allFrames.values(), ...st.frameRoutes.values()]) {
@@ -2959,7 +3198,10 @@ async function doAct(tab, args, cancelToken = null) {
   // Causal XHR drain + 1.2s Frozen-Renderer Bailout (C-01, C-04) + Trailing wait(ms) Causal Settle Absorption!
   let rendererFrozen = false;
   if (args.viewOpts && !error && !st.dialog && !cancelToken?.isCancelled()) {
-    const hasCausalNet = () => [...st.netInFlight].some(id => !preActInFlight.has(id));
+    const hasCausalNet = () => {
+      pruneNetInFlight(st);
+      return [...st.netInFlight.keys()].some(id => !preActInFlight.has(id));
+    };
     if (mayNavigate || absorbedWaitMs > 0) {
       const settleStartedAt = Date.now();
       if (absorbedWaitMs > 0) {
@@ -3103,11 +3345,15 @@ async function doAct(tab, args, cancelToken = null) {
 }
 
 // -------------------- DevTools & Always-On Lightweight XHR/Fetch Ring Buffer --------------------
-function recordXhrLight(st, method, params) {
+function recordXhrLight(st, method, params, sessionId = null) {
   if (!st) return;
   if (method === 'Network.requestWillBeSent') {
     if (params.type !== 'Fetch' && params.type !== 'XHR') return;
-    st.netInFlight.add(params.requestId);
+    st.netInFlight.set(params.requestId, {
+      startedAt: Date.now(),
+      frameId: params.frameId || null,
+      sessionId: sessionId || null,
+    });
     st.xhrMeta.delete(params.requestId);
     st.xhrMeta.set(params.requestId, {
       requestId: params.requestId,
@@ -3118,6 +3364,11 @@ function recordXhrLight(st, method, params) {
     });
     if (st.xhrMeta.size > XHR_META_LIMIT) st.xhrMeta.delete(st.xhrMeta.keys().next().value);
   } else if (method === 'Network.responseReceived') {
+    const mime = String(params.response?.mimeType || '').toLowerCase();
+    // Persistent SSE streams (text/event-stream) never emit loadingFinished while open — do not count as active loading requests!
+    if (mime.includes('text/event-stream') && st.netInFlight.delete(params.requestId)) {
+      notifyNet(st);
+    }
     const req = st.xhrMeta.get(params.requestId);
     if (req) Object.assign(req, { status: params.response?.status, statusText: params.response?.statusText, mimeType: params.response?.mimeType });
   } else if (method === 'Network.loadingFinished') {
@@ -3133,9 +3384,9 @@ function recordXhrLight(st, method, params) {
   }
 }
 
-function recordDevtools(tabId, method, params) {
+function recordDevtools(tabId, method, params, sessionId = null) {
   const st = tabState.get(tabId);
-  if (st) recordXhrLight(st, method, params);
+  if (st) recordXhrLight(st, method, params, sessionId);
   const log = st?.devtools;
   if (!log) return;
   const nowMs = Date.now();
@@ -3310,7 +3561,7 @@ async function executeCommand(op, args = {}, cancelToken = null) {
       collectActiveTabs(),
     ]);
     return {
-      version: chrome.runtime.getManifest?.().version || '0.2.20',
+      version: chrome.runtime.getManifest?.().version || '0.2.21',
       incognitoAllowed,
       userAgent: detectUserAgent(),
       activeTabs,
@@ -3562,7 +3813,7 @@ async function executeCommand(op, args = {}, cancelToken = null) {
   }
   if (op === 'goto') {
     const st = await attach(tab).catch(() => getState(tab.id));
-    st.loading = true; st.contexts.clear(); st.worldReady.clear();
+    st.loading = true; st.contexts.clear(); st.worldReady.clear(); st.allFrames.clear(); st.framesDirty = true;
     await chrome.tabs.update(tab.id, { url: checkUrl(args.url) });
     await waitForLoad(tab.id, 3500, cancelToken);
     const freshTab = (await chrome.tabs.get(tab.id).catch(() => null)) || tab;
@@ -3573,7 +3824,7 @@ async function executeCommand(op, args = {}, cancelToken = null) {
   }
   if (op === 'back' || op === 'forward' || op === 'reload') {
     const st = await attach(tab).catch(() => getState(tab.id));
-    st.loading = true; st.contexts.clear(); st.worldReady.clear();
+    st.loading = true; st.contexts.clear(); st.worldReady.clear(); st.allFrames.clear(); st.framesDirty = true;
     if (op === 'back') await chrome.tabs.goBack(tab.id);
     else if (op === 'forward') await chrome.tabs.goForward(tab.id);
     else await chrome.tabs.reload(tab.id);
@@ -3602,7 +3853,11 @@ async function executeCommand(op, args = {}, cancelToken = null) {
       if (route) { targetSid = route.sessionId; targetFid = route.frameId; }
     } else if (typeof args.frameId === 'string' && args.frameId.trim()) {
       const fid = args.frameId.trim();
-      const found = st.allFrames.get(fid);
+      let found = st.allFrames.get(fid);
+      if (!found && fid !== st.mainFrameId) {
+        await refreshChildFrames(tab.id).catch(() => null);
+        found = st.allFrames.get(fid);
+      }
       if (found) { targetSid = found.sessionId; targetFid = found.frameId; }
       else if (fid !== st.mainFrameId) return { ok: false, error: `未找到框架 frameId="${fid}"，请先 browser_view 获取最新 frames 列表` };
     }
@@ -4000,11 +4255,13 @@ function scheduleReconnect(port, attempt) {
 // -------------------- Chrome Event Listeners --------------------
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const st = tabState.get(source.tabId);
-  recordDevtools(source.tabId, method, params);
+  recordDevtools(source.tabId, method, params, source.sessionId || null);
   if (!st) return;
   if (method === 'Target.attachedToTarget' && params.targetInfo?.type === 'iframe') {
     const sid = params.sessionId;
     st.childFrames.set(params.targetInfo.targetId, { targetInfo: params.targetInfo, sessionId: sid });
+    st.framesDirty = true;
+    notifyFrame(st);
     // Enable full Page/FileChooser/Runtime/Network/OnNewDocument & recursive autoAttach on child OOPIFs (C-06)!
     void Promise.all([
       cdp(source.tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sid).catch(() => {}),
@@ -4018,6 +4275,18 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     ]);
   } else if (method === 'Target.detachedFromTarget') {
     for (const [id, f] of st.childFrames) if (f.sessionId === params.sessionId) st.childFrames.delete(id);
+    for (const [fid, f] of st.allFrames) if (f.sessionId === params.sessionId) st.allFrames.delete(fid);
+    clearNetInFlightForFrame(st, { sessionId: params.sessionId });
+    st.framesDirty = true;
+  } else if (method === 'Page.frameAttached') {
+    st.framesDirty = true;
+    notifyFrame(st);
+  } else if (method === 'Page.frameDetached') {
+    if (params.frameId) {
+      st.allFrames.delete(params.frameId);
+      clearNetInFlightForFrame(st, { frameId: params.frameId });
+    }
+    st.framesDirty = true;
   } else if (method === 'Runtime.executionContextCreated') {
     const ctx = params.context;
     const fid = ctx?.auxData?.frameId;
@@ -4052,10 +4321,15 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       st.contexts.clear();
       st.worldReady.clear();
       st.childFrames.clear();
+      st.allFrames.clear();
+      st.framesDirty = true;
       st.fileChooser = null;
       st.netInFlight.clear();
       notifyNet(st);
     } else {
+      st.framesDirty = true;
+      if (params.frame?.id) clearNetInFlightForFrame(st, { frameId: params.frame.id });
+      notifyFrame(st);
       for (const k of [...st.contexts.keys()]) {
         if (k.endsWith(`:${params.frame?.id}`)) {
           st.worldReady.delete(st.contexts.get(k));
