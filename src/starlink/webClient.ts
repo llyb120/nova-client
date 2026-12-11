@@ -40,9 +40,8 @@ function toWebSocketBase(httpOrWs: string): string {
 
 /**
  * 拼出浏览器建连 `/v2/starlink/client` 的 WebSocket URL。
- * 浏览器原生 WebSocket 无法自定义 `Authorization` 请求头，因此走 query `token`：
- *   - 若由内置桥接代理（`scripts/starlink-web-server.mjs`）托管，则走同源 `/v2/starlink/client?token=...&server=...`，由代理补上 `Authorization: Bearer`。
- *   - 否则直连中转站 `/v2/starlink/client?token=...`。
+ *   - Cookie 鉴权模式（纯中转站托管）：直接连接同源 `/v2/starlink/client`，由浏览器自动携带 `HttpOnly` Cookie，不在 URL 暴露 token。
+ *   - 手动/扫码直连模式：浏览器原生 WebSocket 无法自定义 `Authorization` 请求头，走 query `token`（或内置桥接代理）。
  */
 export function buildStarlinkClientWsUrl(
   server: string,
@@ -50,13 +49,23 @@ export function buildStarlinkClientWsUrl(
   options: {
     version?: string;
     proxyOrigin?: string;
+    cookieAuth?: boolean;
   } = {},
 ): string {
   const normalized = normalizeServerUrl(server);
   if (!normalized) throw new Error("请先填写 Starlink 中转站地址");
+  const version = options.version || "";
+
+  if (options.cookieAuth) {
+    const wsBase = toWebSocketBase(normalized);
+    const params = new URLSearchParams();
+    if (version) params.set("version", version);
+    const qs = params.toString();
+    return qs ? `${wsBase}/v2/starlink/client?${qs}` : `${wsBase}/v2/starlink/client`;
+  }
+
   const cleanToken = token.trim();
   if (!cleanToken) throw new Error("请先填写目标机的团队 Token");
-  const version = options.version || "";
 
   const proxyOrigin = options.proxyOrigin?.trim().replace(/\/+$/, "");
   if (proxyOrigin) {
@@ -342,6 +351,7 @@ export class WebStarlinkClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private token = "";
+  private cookieAuth = false;
   private lifecycleBound = false;
 
   private statusValue: StarlinkStatus = {
@@ -411,7 +421,7 @@ export class WebStarlinkClient {
     if (this.lifecycleBound || typeof window === "undefined") return;
     this.lifecycleBound = true;
     const nudgeReconnect = () => {
-      if (!this.statusValue.active || !this.token) return;
+      if (!this.statusValue.active || (!this.token && !this.cookieAuth)) return;
       if (this.socket && this.socket.readyState === WS_OPEN) return;
       this.reconnectAttempt = 0;
       if (this.reconnectTimer !== null) {
@@ -428,18 +438,24 @@ export class WebStarlinkClient {
     }
   }
 
-  async connect(server: string, token: string): Promise<StarlinkStatus> {
+  async connect(
+    server: string,
+    token: string,
+    options: { cookieAuth?: boolean } = {},
+  ): Promise<StarlinkStatus> {
     this.bindMobileLifecycle();
     const normalized = normalizeServerUrl(server);
+    const cookieAuth = options.cookieAuth === true;
     const cleanToken = token.trim();
     if (!normalized) throw new Error("请先填写 Starlink 中转站地址");
-    if (!cleanToken) throw new Error("请先填写目标机的团队 Token");
+    if (!cookieAuth && !cleanToken) throw new Error("请先填写目标机的团队 Token");
 
     this.shutdownInternal(false);
     const generation = ++this.generation;
     this.token = cleanToken;
+    this.cookieAuth = cookieAuth;
     this.reconnectAttempt = 0;
-    const targetId = await computeTargetId(cleanToken);
+    const targetId = cleanToken ? await computeTargetId(cleanToken) : "";
     if (generation !== this.generation) {
       throw new Error("连接已取消");
     }
@@ -492,6 +508,7 @@ export class WebStarlinkClient {
       try { ws.close(1000, "disconnect"); } catch { /* ignore */ }
     }
     this.token = "";
+    this.cookieAuth = false;
     this.subscribedEvents.clear();
     this.failPending("Starlink 连接已断开");
     this.statusValue = {
@@ -524,7 +541,7 @@ export class WebStarlinkClient {
         reject(new Error("连接已取消"));
         return;
       }
-      const proxyOrigin = isStarlinkWebProxyHost() && typeof window !== "undefined"
+      const proxyOrigin = !this.cookieAuth && isStarlinkWebProxyHost() && typeof window !== "undefined"
         ? window.location.origin
         : undefined;
       let wsUrl: string;
@@ -532,6 +549,7 @@ export class WebStarlinkClient {
         wsUrl = buildStarlinkClientWsUrl(this.statusValue.server, this.token, {
           version: typeof __NOVA_APP_VERSION__ !== "undefined" ? __NOVA_APP_VERSION__ : "",
           proxyOrigin,
+          cookieAuth: this.cookieAuth,
         });
       } catch (error) {
         reject(error);
@@ -578,18 +596,28 @@ export class WebStarlinkClient {
       };
 
       let recvChain: Promise<void> = Promise.resolve();
-      const handleDecodedFrame = (frame: Record<string, unknown>) => {
+      const handleDecodedFrame = async (frame: Record<string, unknown>) => {
         if (generation !== this.generation) return;
         if (!handshakeDone) {
           if (frame.op === "ready") {
             handshakeDone = true;
             this.reconnectAttempt = 0;
+            const hostName = typeof frame.hostName === "string" ? frame.hostName : this.statusValue.hostName;
+            const hostVersion = typeof frame.hostVersion === "string" ? frame.hostVersion : this.statusValue.hostVersion;
+            let targetId = typeof frame.targetId === "string" && frame.targetId.trim()
+              ? frame.targetId.trim()
+              : this.statusValue.targetId;
+            if (!targetId) {
+              targetId = await computeTargetId(`cookie:${this.statusValue.server}:${hostName || "host"}`);
+              if (generation !== this.generation) return;
+            }
             this.statusValue = {
               ...this.statusValue,
               active: true,
               state: "connected",
-              hostName: typeof frame.hostName === "string" ? frame.hostName : this.statusValue.hostName,
-              hostVersion: typeof frame.hostVersion === "string" ? frame.hostVersion : this.statusValue.hostVersion,
+              targetId,
+              hostName,
+              hostVersion,
               lastError: null,
             };
             this.emitStatus();

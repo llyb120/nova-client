@@ -1,94 +1,45 @@
-// 端到端真浏览器测试：使用真实 dist-web 构建产物 + starlink-web-server 桥接 + 真实模拟 Starlink Host WS，
-// 在手机视口（390x844）与桌面视口（1280x800）完整验证连接页、抽屉导航、对话/输入区、工作区、设置页与远程图片通道。
+// 端到端真浏览器测试（纯中转架构）：
+//   - 服务端 `createStarlinkRelayServer` 零静态文件部署；
+//   - 模拟桌面端 Host 接入 `/v2/starlink/host`，通过 `web.asset` 按需吐出真实 `dist/` 前端产物，同时响应 `invoke` 与 `asset`；
+//   - 手机视口（390x844）验证未登录壳页 -> 扫码 `/starlink/?token=...` 种 HttpOnly Cookie 跳回 `/starlink/` -> Cookie 自动建连 WS
+//     -> 抽屉导航、对话页、远程图片、工作区、设置页 -> 切回桌面视口（1280x800）。
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
+import net from "node:net";
 import path from "node:path";
-import zlib from "node:zlib";
 import { chromium } from "playwright-core";
-import { createStarlinkWebServer } from "./starlink-web-server.mjs";
+import { attachWsStream, createStarlinkRelayServer } from "./starlink-web-server.mjs";
 
-const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const distWebDir = path.resolve("dist-web");
-assert.ok(fs.existsSync(path.join(distWebDir, "index.html")), "请先执行 npm run build:web 构建 dist-web/");
+const distDir = path.resolve("dist");
+assert.ok(fs.existsSync(path.join(distDir, "index.html")), "请先执行 npm run build 构建 dist/");
+
+// 回归校验：确保根目录 3 MB 原图 app-icon.png 不再被打进 dist/assets/。
+const bundledBigIcons = fs.readdirSync(path.join(distDir, "assets")).filter((name) => name.startsWith("app-icon-"));
+assert.deepEqual(bundledBigIcons, [], `不应把根目录 3MB app-icon.png 打入 dist/assets/：${bundledBigIcons.join(", ")}`);
 
 // 1x1 蓝色 PNG 用于验证 Starlink WS asset 图片帧加载。
 const DEMO_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-function encodeServerWsFrame(opcode, payloadBuf) {
-  const len = payloadBuf.length;
-  let header;
-  if (len < 126) {
-    header = Buffer.from([0x80 | opcode, len]);
-  } else if (len < 65536) {
-    header = Buffer.alloc(4);
-    header[0] = 0x80 | opcode;
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x80 | opcode;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
-  }
-  return Buffer.concat([header, payloadBuf]);
-}
-
-function sendStarlinkJson(socket, obj) {
-  const raw = Buffer.from(JSON.stringify(obj), "utf8");
-  if (raw.length >= 1024) {
-    socket.write(encodeServerWsFrame(0x2, zlib.gzipSync(raw)));
-  } else {
-    socket.write(encodeServerWsFrame(0x1, raw));
-  }
-}
-
-function attachWsFrameReader(socket, onMessage) {
-  let buf = Buffer.alloc(0);
-  socket.on("data", (chunk) => {
-    buf = Buffer.concat([buf, chunk]);
-    while (buf.length >= 2) {
-      const opcode = buf[0] & 0x0f;
-      const masked = (buf[1] & 0x80) !== 0;
-      let payloadLen = buf[1] & 0x7f;
-      let offset = 2;
-      if (payloadLen === 126) {
-        if (buf.length < 4) return;
-        payloadLen = buf.readUInt16BE(2);
-        offset = 4;
-      } else if (payloadLen === 127) {
-        if (buf.length < 10) return;
-        payloadLen = Number(buf.readBigUInt64BE(2));
-        offset = 10;
-      }
-      const maskOffset = offset;
-      if (masked) offset += 4;
-      if (buf.length < offset + payloadLen) return;
-      const payload = Buffer.from(buf.subarray(offset, offset + payloadLen));
-      if (masked) {
-        const mask = buf.subarray(maskOffset, maskOffset + 4);
-        for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
-      }
-      buf = buf.subarray(offset + payloadLen);
-      if (opcode === 0x8) {
-        socket.end();
-        return;
-      }
-      if (opcode === 0x9) {
-        socket.write(encodeServerWsFrame(0xa, payload));
-        continue;
-      }
-      if (opcode === 0x1 || opcode === 0x2) {
-        const text = opcode === 0x2 && payload[0] === 0x1f && payload[1] === 0x8b
-          ? zlib.gunzipSync(payload).toString("utf8")
-          : payload.toString("utf8");
-        onMessage(JSON.parse(text));
-      }
-    }
-  });
-}
+const MIME_BY_EXT = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".wasm": "application/wasm",
+};
 
 const mockSettings = {
   theme: "ink-dark",
@@ -116,7 +67,7 @@ const mockSettings = {
 
 const demoThreadMeta = {
   id: "thread-mobile-1",
-  title: "移动端 Starlink 响应式验收会话",
+  title: "移动端 Starlink 纯中转验收会话",
   cwd: "D:/code/demo-project",
   agentKind: "lyra",
   model: "demo/model-a",
@@ -134,13 +85,13 @@ const demoThreadFull = {
     {
       id: 1,
       type: "user",
-      text: "帮我检查一下 Starlink 移动端页面效果",
+      text: "帮我检查一下 Starlink 纯中转移动端页面效果",
       images: [{ name: "shot.png", mimeType: "image/png", uri: "file:///tmp/demo.png" }],
     },
     {
       id: 2,
       type: "assistant",
-      text: "已完成检查：\n\n1. 顶栏自适应单行显示；\n2. 侧栏在手机上以滑出抽屉呈现；\n3. 远程图片直接走 Starlink asset 帧。\n",
+      text: "已完成检查：\n\n1. 前端由桌面端 Host 通过 web.asset 按需吐出并缓存；\n2. 侧栏在手机上以滑出抽屉呈现；\n3. 远程图片直接走 Starlink asset 帧。\n",
     },
     {
       id: 3,
@@ -218,8 +169,8 @@ function handleMockCommand(cmd, payload) {
       return {
         path: payload?.path || "README.md",
         kind: "markdown",
-        text: "# Demo Project\n\nStarlink mobile preview works!",
-        size: 48,
+        text: "# Demo Project\n\nStarlink pure-relay mobile preview works!",
+        size: 56,
         data: null,
       };
     case "check_update":
@@ -235,58 +186,126 @@ function handleMockCommand(cmd, payload) {
   }
 }
 
-let assetRequested = 0;
-
-const openSockets = new Set();
-const upstream = http.createServer((_req, res) => {
-  res.writeHead(404);
-  res.end();
-});
-upstream.on("upgrade", (req, socket) => {
-  openSockets.add(socket);
-  socket.on("close", () => openSockets.delete(socket));
-  if (req.headers.authorization !== "Bearer mobile-test-token") {
-    socket.end("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
-    return;
+function readDistWebAsset(rawPath) {
+  let clean = String(rawPath || "").split(/[?#]/)[0].replace(/^\/+/, "");
+  if (!clean || clean.endsWith("/")) clean += "index.html";
+  const resolved = path.resolve(distDir, clean);
+  if (!resolved.startsWith(distDir + path.sep) || !fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+    return null;
   }
-  const accept = crypto.createHash("sha1").update(String(req.headers["sec-websocket-key"]) + WS_GUID).digest("base64");
-  socket.write(
-    `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
-  );
-  sendStarlinkJson(socket, { op: "ready", hostName: "Office-PC", hostVersion: "0.1.807" });
+  const bytes = fs.readFileSync(resolved);
+  const ext = path.extname(resolved).toLowerCase();
+  return {
+    path: clean,
+    mime: MIME_BY_EXT[ext] || "application/octet-stream",
+    immutable: clean.startsWith("assets/"),
+    bytes,
+  };
+}
 
-  attachWsFrameReader(socket, (frame) => {
-    if (frame.op === "invoke") {
-      try {
-        const result = handleMockCommand(frame.cmd, frame.payload);
-        sendStarlinkJson(socket, {
-          op: "invoke.res",
-          id: frame.id,
-          ok: true,
-          kind: "json",
-          data: JSON.stringify(result),
-        });
-      } catch (err) {
-        sendStarlinkJson(socket, { op: "invoke.res", id: frame.id, ok: false, error: String(err) });
-      }
-    } else if (frame.op === "asset") {
-      assetRequested += 1;
-      sendStarlinkJson(socket, {
-        op: "asset.res",
-        id: frame.id,
-        ok: true,
-        mime: "image/png",
-        dataBase64: DEMO_PNG_BASE64,
-      });
-    }
+let assetRequested = 0;
+let webAssetRequested = 0;
+
+const relayServer = createStarlinkRelayServer();
+await new Promise((resolve) => relayServer.listen(0, "127.0.0.1", resolve));
+const relayPort = relayServer.address().port;
+const baseUrl = `http://127.0.0.1:${relayPort}`;
+
+// 模拟桌面端 Nova Host 接入纯中转站 `/v2/starlink/host`。
+const hostSocket = await new Promise((resolve, reject) => {
+  const socket = net.connect({ host: "127.0.0.1", port: relayPort });
+  const wsKey = crypto.randomBytes(16).toString("base64");
+  let headerBuf = Buffer.alloc(0);
+  socket.on("error", reject);
+  socket.on("connect", () => {
+    socket.write([
+      `GET /v2/starlink/host HTTP/1.1`,
+      `Host: 127.0.0.1:${relayPort}`,
+      `Upgrade: websocket`,
+      `Connection: Upgrade`,
+      `Sec-WebSocket-Key: ${wsKey}`,
+      `Sec-WebSocket-Version: 13`,
+      `Authorization: Bearer mobile-test-token`,
+      `X-Relay-Version: 0.1.807`,
+      `X-Relay-Name-Encoded: ${encodeURIComponent("Office-PC")}`,
+      "",
+      "",
+    ].join("\r\n"));
   });
+  const onData = (chunk) => {
+    headerBuf = Buffer.concat([headerBuf, chunk]);
+    const marker = headerBuf.indexOf("\r\n\r\n");
+    if (marker < 0) return;
+    socket.off("data", onData);
+    const trailing = headerBuf.subarray(marker + 4);
+    const ws = attachWsStream(socket, trailing, {
+      maskedSend: true,
+      onFrame(frame) {
+        if (frame.op === "host.ready") {
+          resolve(socket);
+          return;
+        }
+        if (frame.op === "web.asset") {
+          webAssetRequested += 1;
+          const asset = readDistWebAsset(frame.path);
+          if (asset) {
+            ws.send({
+              op: "web.asset.res",
+              id: frame.id,
+              ok: true,
+              path: asset.path,
+              mime: asset.mime,
+              immutable: asset.immutable,
+              version: "0.1.807",
+              dataBase64: asset.bytes.toString("base64"),
+            });
+          } else {
+            ws.send({
+              op: "web.asset.res",
+              id: frame.id,
+              ok: false,
+              status: 404,
+              error: `not found: ${frame.path}`,
+            });
+          }
+          return;
+        }
+        if (frame.op === "invoke") {
+          try {
+            const result = handleMockCommand(frame.cmd, frame.payload);
+            ws.send({
+              op: "invoke.res",
+              clientId: frame.clientId,
+              id: frame.id,
+              ok: true,
+              kind: "json",
+              data: JSON.stringify(result),
+            });
+          } catch (err) {
+            ws.send({
+              op: "invoke.res",
+              clientId: frame.clientId,
+              id: frame.id,
+              ok: false,
+              error: String(err),
+            });
+          }
+        } else if (frame.op === "asset") {
+          assetRequested += 1;
+          ws.send({
+            op: "asset.res",
+            clientId: frame.clientId,
+            id: frame.id,
+            ok: true,
+            mime: "image/png",
+            dataBase64: DEMO_PNG_BASE64,
+          });
+        }
+      },
+    });
+  };
+  socket.on("data", onData);
 });
-
-await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
-const upstreamUrl = `http://127.0.0.1:${upstream.address().port}`;
-const webServer = createStarlinkWebServer({ distDir: distWebDir, upstream: upstreamUrl });
-await new Promise((resolve) => webServer.listen(0, "127.0.0.1", resolve));
-const baseUrl = `http://127.0.0.1:${webServer.address().port}`;
 
 const browser = await chromium.launch({
   headless: true,
@@ -301,25 +320,33 @@ try {
   });
   const page = await context.newPage();
   const pageErrors = [];
+  const failedUrls = [];
+  page.on("response", (res) => {
+    if (res.status() >= 400) failedUrls.push(`${res.status()} ${res.url()}`);
+  });
   page.on("pageerror", (error) => pageErrors.push(error.stack || error.message));
   page.on("console", (msg) => {
     if (msg.type() === "error") pageErrors.push(`[console.error] ${msg.text()}`);
   });
 
-  // 1) 手机打开 Starlink Web，默认进入连接引导页（不依赖 Tauri）。
-  await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded", timeout: 30_000 });
-  await page.locator(".sl-connect-card").waitFor({ state: "visible", timeout: 15_000 });
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.mobile), "1");
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.web), "1");
-  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 390), "连接页无横向溢出");
+  // 1) 未带 Cookie 访问 `/starlink/`：直接返回中转站内置 20 行 Token 登录壳，无横向溢出。
+  await page.goto(`${baseUrl}/starlink/`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.locator('form[action="./login"] input[name="token"]').waitFor({ state: "visible", timeout: 10_000 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 390), "内置登录壳无横向溢出");
 
-  // 2) 填写 Token 并连接目标机 -> 无需整页刷新无缝进入主界面。
-  await page.locator('.sl-connect-token-row input').fill("mobile-test-token");
-  await page.locator(".sl-connect-submit").click();
+  // 2) 模拟手机扫码 `/starlink/?token=mobile-test-token`：
+  //    中转站写 HttpOnly Cookie -> 302 跳转 `/starlink/`（剥离 URL token）-> 通过 Host `web.asset` 吐出真实前端
+  //    -> 页面凭 Cookie 自动直连 `/v2/starlink/client` 进入主界面！
+  await page.goto(`${baseUrl}/starlink/?token=mobile-test-token`, { waitUntil: "domcontentloaded", timeout: 30_000 });
   await page.locator(".window-titlebar").waitFor({ state: "visible", timeout: 15_000 });
   await page.locator(".home-composer").waitFor({ state: "visible", timeout: 15_000 });
 
-  // 验证手机首页布局：无桌面窗口三键、侧栏 0px 占位、无横向溢出。
+  assert.ok(!page.url().includes("token="), `扫码重定向后地址栏不应残留 token：${page.url()}`);
+  assert.ok(webAssetRequested >= 2, `前端资源应经 Host web.asset 拉取，当前次数=${webAssetRequested}`);
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.mobile), "1");
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.web), "1");
+
+  // 验证手机首页布局：无桌面窗口三键、侧栏 0px 占位、无横向溢出、不暴露 token 到 localStorage。
   const homeMetrics = await page.evaluate(() => {
     const winCtrls = document.querySelector(".titlebar-window-controls");
     const shell = document.querySelector(".sidebar-shell");
@@ -327,6 +354,7 @@ try {
     const sendBtn = document.querySelector(".composer-btn.send");
     const attachBtn = document.querySelector(".composer-btn.attach");
     const input = document.querySelector(".home-composer .composer-input");
+    const hasPlainToken = Object.values(localStorage).some((v) => String(v).includes("mobile-test-token"));
     return {
       scrollWidth: document.documentElement.scrollWidth,
       winCtrlsDisplay: winCtrls ? getComputedStyle(winCtrls).display : "none",
@@ -335,6 +363,7 @@ try {
       sendRight: sendBtn ? sendBtn.getBoundingClientRect().right : 999,
       attachVisible: !!attachBtn && attachBtn.getBoundingClientRect().width >= 32,
       inputFontSize: input ? parseFloat(getComputedStyle(input).fontSize) : 0,
+      hasPlainToken,
     };
   });
   assert.ok(homeMetrics.scrollWidth <= 390, `手机首页横向溢出：${homeMetrics.scrollWidth}`);
@@ -344,8 +373,15 @@ try {
   assert.equal(homeMetrics.attachVisible, true, "手机输入框显示附件选择按钮");
   assert.ok(homeMetrics.sendRight <= 390, "发送按钮不超出手机屏幕右边界");
   assert.ok(homeMetrics.inputFontSize >= 16, `输入字号应 >=16px 防 iOS 缩放，当前 ${homeMetrics.inputFontSize}`);
+  assert.equal(homeMetrics.hasPlainToken, false, "Cookie 模式下 localStorage 不应明文存 token");
 
-  // 3) 点顶栏菜单按钮打开滑出抽屉 -> 点选历史会话后自动收起抽屉进入对话页。
+  // 3) 刷新页面验证纯中转缓存命中：同版本不重复向 Host 拉取已缓存前端文件。
+  const hitsBeforeReload = webAssetRequested;
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.locator(".home-composer").waitFor({ state: "visible", timeout: 15_000 });
+  assert.equal(webAssetRequested, hitsBeforeReload, "二次加载应全部命中中转站 (version, path) 缓存");
+
+  // 4) 点顶栏菜单按钮打开滑出抽屉 -> 点选历史会话后自动收起抽屉进入对话页。
   await page.locator(".mobile-nav-btn").click();
   await page.locator(".mobile-drawer-backdrop").waitFor({ state: "visible" });
   const drawerBox = await page.locator("#main-sidebar").boundingBox();
@@ -363,7 +399,7 @@ try {
   assert.ok(assetRequested >= 1, "目标机图片应通过 Starlink WS asset 帧拉取成功");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 390), "手机对话页无横向溢出");
 
-  // 4) 打开右侧工作区面板：移动端全屏铺满 390px 宽度，点文件后自动收起目录树进入预览。
+  // 5) 打开右侧工作区面板：移动端全屏铺满 390px 宽度。
   await page.getByRole("button", { name: "打开右侧栏" }).click();
   await page.locator(".workspace-panel").waitFor({ state: "visible" });
   const wsBox = await page.locator(".workspace-panel").boundingBox();
@@ -371,7 +407,7 @@ try {
   await page.getByRole("button", { name: "关闭文件面板" }).click();
   await page.locator(".workspace-panel").waitFor({ state: "hidden" });
 
-  // 5) 打开设置弹窗：移动端全屏铺满，页签单行横滑不换行堆叠。
+  // 6) 打开设置弹窗：移动端全屏铺满，页签单行横滑不换行堆叠。
   await page.locator(".mobile-nav-btn").click();
   await page.locator(".sidebar-foot .settings-btn", { hasText: "设置" }).click();
   await page.locator(".settings-modal").waitFor({ state: "visible" });
@@ -388,20 +424,18 @@ try {
   assert.equal(settingsMetrics.tabsWrap, "nowrap", "移动端设置页签应单行横滑");
   assert.ok(settingsMetrics.tabsHeight <= 64, `设置页签高度应保持单行，当前 ${settingsMetrics.tabsHeight}`);
 
-  // 切回桌面视口 1280x800：自动切回桌面常驻侧栏布局。
+  // 7) 切回桌面视口 1280x800：自动切回桌面常驻侧栏布局。
   await page.locator(".settings-modal .modal-head .icon-btn").click();
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.waitForFunction(() => document.documentElement.dataset.mobile !== "1");
   const desktopSidebarWidth = await page.locator("#main-sidebar").evaluate((el) => el.getBoundingClientRect().width);
   assert.ok(desktopSidebarWidth >= 240, `切回桌面宽度后侧栏应恢复展开，当前 ${desktopSidebarWidth}`);
 
-  assert.deepEqual(pageErrors, [], `运行期间不应有未捕获异常：${pageErrors.join("\n")}`);
-  console.log("Responsive mobile & Web Starlink E2E checks passed (390x844 mobile + 1280x800 desktop).");
+  assert.deepEqual(pageErrors, [], `运行期间不应有未捕获异常：${pageErrors.join("\n")} (4xx/5xx: ${failedUrls.join(", ")})`);
+  console.log("Pure-Relay responsive mobile & Web Starlink E2E checks passed (390x844 mobile + 1280x800 desktop).");
 } finally {
   await browser.close();
-  for (const s of openSockets) s.destroy();
-  webServer.closeAllConnections?.();
-  upstream.closeAllConnections?.();
-  webServer.close();
-  upstream.close();
+  hostSocket.destroy();
+  relayServer.closeAllConnections?.();
+  relayServer.close();
 }

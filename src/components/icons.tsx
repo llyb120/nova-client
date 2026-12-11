@@ -133,10 +133,10 @@ export const IconPaperclip = (p: P) =>
   svg(<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />, p);
 export const IconBroadcast = (p: P) =>
   svg(<><circle cx="12" cy="12" r="2" /><path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 16.24a6 6 0 0 1 0-8.49M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14" /></>, p);
-// 首页沿用应用图标；标题栏使用独立矢量标记，避免小尺寸位图模糊。
+// 首页沿用应用图标（指向 public/app-icon.png 28.9KB，避免 Vite 打包根目录 3MB 原图）；标题栏使用独立矢量标记。
 export const IconLogo = (p: P) =>
   svg(
-    <image href="/app-icon.png" width="24" height="24" />,
+    <image href="./app-icon.png" width="24" height="24" />,
     p,
   );
 export const IconNovaMark = (p: P) =>

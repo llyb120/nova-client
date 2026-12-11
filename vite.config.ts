@@ -4,7 +4,6 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as { version?: string };
-const webStarlinkBuild = process.env.NOVA_WEB_STARLINK === "1";
 
 // Univer 文档自动断词字典（~4MB，按语言动态 import）换成空模块：loadPattern 拿不到字典会直接 return，
 // 内联的 en-us 仍可用；表格不用断词，文档断词默认关闭。
@@ -43,7 +42,8 @@ const starlinkTauriShims = {
 const devPort = 5173;
 
 export default defineConfig({
-  base: webStarlinkBuild ? "./" : "/",
+  // 统一相对路径：桌面端 Tauri 内嵌 dist/ 与中转站 /starlink/ 子路径共享同一份构建产物。
+  base: "./",
   define: {
     __NOVA_APP_VERSION__: JSON.stringify(pkg.version ?? "0.0.0"),
   },
@@ -80,6 +80,5 @@ export default defineConfig({
   },
   build: {
     target: "es2022",
-    outDir: webStarlinkBuild ? "dist-web" : "dist",
   },
 });

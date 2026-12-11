@@ -14,6 +14,7 @@ import { createSignal } from "solid-js";
 import {
   clearWebStarlinkSession,
   defaultWebStarlinkServer,
+  isCookieAuthWebHost,
   isTauriRuntime,
   isWebStarlinkMode,
   parseWebStarlinkLaunchParams,
@@ -205,7 +206,10 @@ export async function disconnectStarlink(): Promise<StarlinkStatus> {
     clearWebAssetCache();
     const status = webStarlinkClient.disconnect();
     setStarlinkStatus({ ...EMPTY_STATUS, ...status, host: { ...EMPTY_HOST, ...status.host } });
-    if (appMountedInWebMode) {
+    if (isCookieAuthWebHost()) {
+      await fetch("./logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+    }
+    if (appMountedInWebMode || isCookieAuthWebHost()) {
       window.location.reload();
     }
     return status;
@@ -419,6 +423,7 @@ export async function initStarlinkBridge(): Promise<boolean> {
 
     const launch = parseWebStarlinkLaunchParams();
     if (launch.hasToken) scrubLaunchTokenFromUrl();
+    const cookieAuth = isCookieAuthWebHost();
     const saved = readWebStarlinkSession();
     const server = launch.server || saved?.server || defaultWebStarlinkServer();
     const token = launch.token || saved?.token || "";
@@ -426,6 +431,20 @@ export async function initStarlinkBridge(): Promise<boolean> {
 
     setWebInitialServer(server);
     setWebInitialToken(token);
+
+    if (cookieAuth && !launch.hasToken && server) {
+      try {
+        const status = await webStarlinkClient.connect(defaultWebStarlinkServer() || server, "", {
+          cookieAuth: true,
+        });
+        if (status.targetId) isolateLocalStorage(status.targetId);
+        mergeStatus(status);
+        return true;
+      } catch (error) {
+        setWebAutoConnectError(error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    }
 
     if (token && server) {
       try {

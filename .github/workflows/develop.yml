@@ -108,41 +108,8 @@ jobs:
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/appimage/*.AppImage
 
-  build-web:
-    needs: prepare
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: npm ci
-      - shell: bash
-        run: python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --bump-only
-      - shell: bash
-        run: |
-          set -euo pipefail
-          VER="${{ needs.prepare.outputs.version }}"
-          node scripts/build-web-starlink.mjs \
-            --version "$VER" \
-            --channel "${{ env.RELEASE_CHANNEL }}" \
-            --archive "release/starlink-web-${VER}.tar.gz"
-          test -f dist-web/index.html
-          test -f dist-web/version.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: starlink-web
-          path: |
-            release/starlink-web-${{ needs.prepare.outputs.version }}.tar.gz
-            release/starlink-web-${{ needs.prepare.outputs.version }}.tar.gz.sha256
-          if-no-files-found: error
-
   release:
-    needs: [prepare, build, build-web]
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -211,8 +178,6 @@ jobs:
             dist/**/*.zip
             dist/deltas/*.patch
             dist/deltas/update-manifest.json
-            dist/starlink-web/starlink-web-*.tar.gz
-            dist/starlink-web/starlink-web-*.tar.gz.sha256
             dist/**/*.dmg
             dist/**/*.deb
             dist/**/*.AppImage
@@ -224,99 +189,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release edit "${TAG_PREFIX}${{ needs.prepare.outputs.version }}" --draft=false --prerelease
-
-      - name: Deploy develop Starlink Web to single server via SSH (optional)
-        shell: bash
-        env:
-          VER: ${{ needs.prepare.outputs.version }}
-          TAG: ${{ env.TAG_PREFIX }}${{ needs.prepare.outputs.version }}
-          DEPLOY_HOST: ${{ secrets.STARLINK_DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.STARLINK_DEPLOY_USER }}
-          DEPLOY_PORT: ${{ secrets.STARLINK_DEPLOY_PORT }}
-          DEPLOY_PATH: ${{ secrets.STARLINK_DEVELOP_DEPLOY_PATH }}
-          DEPLOY_KEY: ${{ secrets.STARLINK_DEPLOY_KEY }}
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.STARLINK_DEPLOY_KNOWN_HOSTS }}
-          DEPLOY_RELOAD_CMD: ${{ secrets.STARLINK_DEPLOY_RELOAD_CMD }}
-        run: |
-          set -euo pipefail
-          if [ -z "${DEPLOY_HOST:-}" ] || [ -z "${DEPLOY_KEY:-}" ] || [ -z "${DEPLOY_PATH:-}" ]; then
-            echo "未配置 STARLINK_DEPLOY_HOST / STARLINK_DEPLOY_KEY / STARLINK_DEVELOP_DEPLOY_PATH，跳过 develop SSH 部署"
-            exit 0
-          fi
-          USER_NAME="${DEPLOY_USER:-root}"
-          SSH_PORT="${DEPLOY_PORT:-22}"
-          TARGET_ROOT="${DEPLOY_PATH}"
-          ARCHIVE="dist/starlink-web/starlink-web-${VER}.tar.gz"
-          CHECKSUM="${ARCHIVE}.sha256"
-          mkdir -p "$HOME/.ssh"
-          chmod 700 "$HOME/.ssh"
-          printf '%s\n' "$DEPLOY_KEY" > "$HOME/.ssh/deploy_key"
-          chmod 600 "$HOME/.ssh/deploy_key"
-          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -p "$SSH_PORT" -o BatchMode=yes)
-          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
-            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-            chmod 644 "$HOME/.ssh/known_hosts"
-            SSH_OPTS+=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts")
-          else
-            SSH_OPTS+=(-o StrictHostKeyChecking=accept-new)
-          fi
-          SCP_OPTS=(-i "$HOME/.ssh/deploy_key" -P "$SSH_PORT" -o BatchMode=yes)
-          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
-            SCP_OPTS+=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts")
-          else
-            SCP_OPTS+=(-o StrictHostKeyChecking=accept-new)
-          fi
-          ssh "${SSH_OPTS[@]}" "${USER_NAME}@${DEPLOY_HOST}" "mkdir -p '${TARGET_ROOT}/.incoming' '${TARGET_ROOT}/releases'"
-          scp "${SCP_OPTS[@]}" "$ARCHIVE" "$CHECKSUM" "${USER_NAME}@${DEPLOY_HOST}:${TARGET_ROOT}/.incoming/"
-          ssh "${SSH_OPTS[@]}" "${USER_NAME}@${DEPLOY_HOST}" bash -s -- "$TARGET_ROOT" "$TAG" "starlink-web-${VER}.tar.gz" "${DEPLOY_RELOAD_CMD:-}" <<'EOF'
-          set -euo pipefail
-          ROOT="$1"
-          TAG="$2"
-          FILE="$3"
-          RELOAD_CMD="$4"
-          cd "${ROOT}/.incoming"
-          sha256sum -c "${FILE}.sha256"
-          STAGE="${ROOT}/releases/${TAG}.tmp.$$"
-          FINAL="${ROOT}/releases/${TAG}"
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE"
-          tar -xzf "${ROOT}/.incoming/${FILE}" -C "$STAGE"
-          rm -rf "$FINAL"
-          mv "$STAGE" "$FINAL"
-          ln -sfn "$FINAL" "${ROOT}/current.next"
-          mv -Tf "${ROOT}/current.next" "${ROOT}/current"
-          rm -f "${ROOT}/.incoming/${FILE}" "${ROOT}/.incoming/${FILE}.sha256"
-          ls -1dt "${ROOT}/releases/"* 2>/dev/null | tail -n +6 | xargs -r rm -rf --
-          if [ -n "$RELOAD_CMD" ]; then
-            bash -lc "$RELOAD_CMD"
-          fi
-          echo "Starlink Web (${TAG}) deployed atomically to ${ROOT}/current -> ${FINAL}"
-          EOF
-
-      - name: Notify develop Starlink Web reload webhook (optional)
-        shell: bash
-        env:
-          VER: ${{ needs.prepare.outputs.version }}
-          TAG: ${{ env.TAG_PREFIX }}${{ needs.prepare.outputs.version }}
-          WEBHOOK_URL: ${{ secrets.STARLINK_DEVELOP_DEPLOY_WEBHOOK }}
-          WEBHOOK_TOKEN: ${{ secrets.STARLINK_DEPLOY_WEBHOOK_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${WEBHOOK_URL:-}" ]; then
-            echo "未配置 STARLINK_DEVELOP_DEPLOY_WEBHOOK，跳过 develop Webhook 通知"
-            exit 0
-          fi
-          SHA=$(awk '{print $1}' "dist/starlink-web/starlink-web-${VER}.tar.gz.sha256")
-          ASSET_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/starlink-web-${VER}.tar.gz"
-          PAYLOAD=$(ASSET_URL="$ASSET_URL" SHA="$SHA" python3 -c 'import json,os; print(json.dumps({"version":os.environ["VER"],"tag":os.environ["TAG"],"channel":"develop","assetUrl":os.environ["ASSET_URL"],"sha256":os.environ["SHA"]}))')
-          AUTH_ARGS=()
-          if [ -n "${WEBHOOK_TOKEN:-}" ]; then
-            AUTH_ARGS+=(-H "Authorization: Bearer ${WEBHOOK_TOKEN}")
-          fi
-          curl -fsS -X POST "$WEBHOOK_URL" \
-            -H "Content-Type: application/json" \
-            "${AUTH_ARGS[@]}" \
-            -d "$PAYLOAD"
 
       - name: Keep only the 10 most recent ${{ env.RELEASE_CHANNEL }} releases
         shell: bash

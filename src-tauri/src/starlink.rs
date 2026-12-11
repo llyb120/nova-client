@@ -754,6 +754,10 @@ impl StarlinkHost {
         if let Value::Object(map) = &mut frame {
             map.insert("clientId".into(), Value::String(client_id.to_string()));
         }
+        self.send_raw(frame)
+    }
+
+    fn send_raw(&self, frame: Value) -> bool {
         match self.conn.lock().unwrap().as_ref() {
             Some(conn) => conn.out.send(frame).is_ok(),
             None => false,
@@ -1027,6 +1031,43 @@ impl StarlinkHost {
                                             }
                                         }
                                         let _ = host.send(&client_id, reply);
+                                    });
+                                }
+                                "web.asset" => {
+                                    let host = self.clone();
+                                    let app = app.clone();
+                                    let client_id = frame
+                                        .get("clientId")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|value| !value.is_empty())
+                                        .map(str::to_string);
+                                    let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                                    let path = frame.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+                                    tauri::async_runtime::spawn(async move {
+                                        let mut reply = json!({"op": "web.asset.res", "id": id});
+                                        match read_web_asset(&app, &path).await {
+                                            Ok(asset) => {
+                                                reply["ok"] = Value::Bool(true);
+                                                reply["path"] = Value::String(asset.path);
+                                                reply["mime"] = Value::String(asset.mime);
+                                                reply["immutable"] = Value::Bool(asset.immutable);
+                                                reply["version"] = Value::String(app.package_info().version.to_string());
+                                                reply["dataBase64"] = Value::String(
+                                                    base64::engine::general_purpose::STANDARD.encode(asset.bytes),
+                                                );
+                                            }
+                                            Err((status, error)) => {
+                                                reply["ok"] = Value::Bool(false);
+                                                reply["status"] = Value::Number(status.into());
+                                                reply["error"] = Value::String(error);
+                                            }
+                                        }
+                                        if let Some(client_id) = client_id {
+                                            let _ = host.send(&client_id, reply);
+                                        } else {
+                                            let _ = host.send_raw(reply);
+                                        }
                                     });
                                 }
                                 _ => {}
@@ -1339,6 +1380,138 @@ async fn read_asset(path: &str) -> Result<(String, Vec<u8>), String> {
         other => format!("image/{other}"),
     };
     Ok((mime, bytes))
+}
+
+struct WebAssetPayload {
+    path: String,
+    mime: String,
+    immutable: bool,
+    bytes: Vec<u8>,
+}
+
+/// 规范化中转站发来的前端静态资源路径，拦截目录穿越与非法字符。
+fn normalize_web_asset_path(raw: &str) -> Result<String, &'static str> {
+    let without_suffix = raw.split(['?', '#']).next().unwrap_or_default();
+    let decoded = percent_decode(without_suffix);
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return Err("非法的前端资源路径");
+    }
+    let trailing_slash = decoded.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in decoded.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains(':') {
+            return Err("非法的前端资源路径");
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return Ok("index.html".to_string());
+    }
+    let mut normalized = parts.join("/");
+    if trailing_slash {
+        normalized.push_str("/index.html");
+    }
+    if normalized.len() > 512 {
+        return Err("前端资源路径过长");
+    }
+    Ok(normalized)
+}
+
+fn is_immutable_web_asset(normalized: &str) -> bool {
+    normalized.starts_with("assets/")
+}
+
+fn has_file_extension(normalized: &str) -> bool {
+    let last = normalized.rsplit('/').next().unwrap_or(normalized);
+    matches!(last.rfind('.'), Some(idx) if idx > 0 && idx + 1 < last.len())
+}
+
+fn web_asset_mime(normalized: &str, fallback: &str) -> String {
+    let ext = std::path::Path::new(normalized)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8".to_string(),
+        "js" | "mjs" => "text/javascript; charset=utf-8".to_string(),
+        "css" => "text/css; charset=utf-8".to_string(),
+        "json" => "application/json; charset=utf-8".to_string(),
+        "webmanifest" => "application/manifest+json; charset=utf-8".to_string(),
+        "svg" => "image/svg+xml".to_string(),
+        "png" => "image/png".to_string(),
+        "jpg" | "jpeg" => "image/jpeg".to_string(),
+        "webp" => "image/webp".to_string(),
+        "gif" => "image/gif".to_string(),
+        "ico" => "image/x-icon".to_string(),
+        "woff" => "font/woff".to_string(),
+        "woff2" => "font/woff2".to_string(),
+        "ttf" => "font/ttf".to_string(),
+        "otf" => "font/otf".to_string(),
+        "wasm" => "application/wasm".to_string(),
+        "txt" => "text/plain; charset=utf-8".to_string(),
+        _ => {
+            let trimmed = fallback.trim();
+            if trimmed.is_empty() {
+                "application/octet-stream".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
+fn lookup_embedded_web_asset(app: &AppHandle, normalized: &str) -> Option<(String, Vec<u8>)> {
+    let resolver = app.asset_resolver();
+    let mut has_embedded_index = false;
+    let mut exact_match = false;
+    for (key, _) in resolver.iter() {
+        has_embedded_index = true;
+        if key.trim_start_matches('/') == normalized {
+            exact_match = true;
+            break;
+        }
+    }
+    // 生产包里 `get()` 遇到缺失资源会静默回退到 `index.html`：若精确键不存在必须显式拒绝，
+    // 防止缺失的旧 chunk 被当成 HTML 返回并按 immutable 缓存。
+    if has_embedded_index && !exact_match {
+        return None;
+    }
+    let asset = resolver.get(normalized.to_string())?;
+    let mime = web_asset_mime(normalized, &asset.mime_type);
+    Some((mime, asset.bytes))
+}
+
+/// 读取桌面端内嵌的前端静态资源，供中转站在纯中转模式下按需拉取并缓存。
+async fn read_web_asset(app: &AppHandle, raw_path: &str) -> Result<WebAssetPayload, (u16, String)> {
+    let normalized = normalize_web_asset_path(raw_path).map_err(|error| (400, error.to_string()))?;
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let (resolved_path, (mime, bytes)) = match lookup_embedded_web_asset(&app, &normalized) {
+            Some(found) => (normalized.clone(), found),
+            // 无后缀路径（SPA 路由）才允许回退到 index.html；带后缀的资源缺失必须返回 404。
+            None if normalized != "index.html" && !has_file_extension(&normalized) => {
+                let found = lookup_embedded_web_asset(&app, "index.html")
+                    .ok_or_else(|| (404, "前端入口 index.html 不存在".to_string()))?;
+                ("index.html".to_string(), found)
+            }
+            None => return Err((404, format!("前端资源不存在：{normalized}"))),
+        };
+        if bytes.len() as u64 > ASSET_MAX_BYTES {
+            return Err((413, "前端资源超过 20 MiB".to_string()));
+        }
+        Ok(WebAssetPayload {
+            immutable: is_immutable_web_asset(&resolved_path),
+            path: resolved_path,
+            mime,
+            bytes,
+        })
+    })
+    .await
+    .map_err(|error| (500, error.to_string()))?
 }
 
 // ---------------------------------------------------------------- 命令
@@ -1719,5 +1892,37 @@ mod tests {
         assert_eq!(listing.parent, root.parent().map(|path| path.display().to_string()));
         assert!(listing.shortcuts.iter().any(|item| item.path == "/proj/demo"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn web_asset_paths_are_normalized_and_guarded() {
+        assert_eq!(normalize_web_asset_path("").unwrap(), "index.html");
+        assert_eq!(normalize_web_asset_path("/").unwrap(), "index.html");
+        assert_eq!(normalize_web_asset_path("/index.html?token=abc#top").unwrap(), "index.html");
+        assert_eq!(
+            normalize_web_asset_path("/assets/index-AbC123.js?v=1").unwrap(),
+            "assets/index-AbC123.js"
+        );
+        assert_eq!(normalize_web_asset_path("/sub/").unwrap(), "sub/index.html");
+        assert!(normalize_web_asset_path("../secret.txt").is_err());
+        assert!(normalize_web_asset_path("/assets/%2e%2e/secret.txt").is_err());
+        assert!(normalize_web_asset_path("assets\\foo.js").is_err());
+        assert!(normalize_web_asset_path("C:/Windows/win.ini").is_err());
+        assert!(normalize_web_asset_path("a\0b.js").is_err());
+    }
+
+    #[test]
+    fn web_asset_mime_and_immutability_follow_vite_layout() {
+        assert!(is_immutable_web_asset("assets/index-abc.js"));
+        assert!(!is_immutable_web_asset("index.html"));
+        assert!(!is_immutable_web_asset("starlink-sw.js"));
+        assert!(has_file_extension("assets/index-abc.js"));
+        assert!(!has_file_extension("chat/session-1"));
+        assert_eq!(web_asset_mime("index.html", ""), "text/html; charset=utf-8");
+        assert_eq!(web_asset_mime("assets/app.js", ""), "text/javascript; charset=utf-8");
+        assert_eq!(web_asset_mime("manifest.webmanifest", "text/plain"), "application/manifest+json; charset=utf-8");
+        assert_eq!(web_asset_mime("assets/logo.svg", ""), "image/svg+xml");
+        assert_eq!(web_asset_mime("assets/font.woff2", ""), "font/woff2");
+        assert_eq!(web_asset_mime("assets/custom.bin", "application/custom"), "application/custom");
     }
 }

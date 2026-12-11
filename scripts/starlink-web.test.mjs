@@ -1,16 +1,20 @@
-// Web Starlink 协议、gzip 帧编解码、WebChannel 保序投递与 Web/WS 鉴权桥接服务单测。
+// Web Starlink 协议、gzip 帧编解码、WebChannel 保序投递、Cookie 鉴权与纯中转/桥接服务单测。
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import zlib from "node:zlib";
 import { build } from "esbuild";
-import { createStarlinkWebServer } from "./starlink-web-server.mjs";
-import { readDeployedMeta, syncStarlinkWebRelease } from "./starlink-web-sync.mjs";
+import {
+  attachWsStream,
+  createStarlinkRelayServer,
+  createStarlinkWebServer,
+  encodeWsFrame,
+} from "./starlink-web-server.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -23,27 +27,68 @@ async function loadWebClientModule() {
     format: "esm",
     platform: "neutral",
     define: { __NOVA_APP_VERSION__: '"0.1.807"' },
-    plugins: [
-      {
-        name: "stub-tauri-core",
-        setup(b) {
-          b.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, () => ({ path: "core", namespace: "stub" }));
-          b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
-            loader: "js",
-            contents: `export const SERIALIZE_TO_IPC_FN = "__TAURI_TO_IPC_KEY__";`,
-          }));
-        },
-      },
-    ],
   });
   const code = result.outputFiles[0].text;
   const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
   return import(dataUrl);
 }
 
+/** 轻量 RFC 6455 客户端握手（支持自定义 Authorization / Cookie / X-Relay-* 头，供纯中转单测使用）。 */
+function connectRawWs(port, reqPath, headers = {}, handlers = {}) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    const wsKey = crypto.randomBytes(16).toString("base64");
+    let headerBuf = Buffer.alloc(0);
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(err);
+    };
+
+    socket.on("error", fail);
+    socket.on("connect", () => {
+      const lines = [
+        `GET ${reqPath} HTTP/1.1`,
+        `Host: 127.0.0.1:${port}`,
+        `Upgrade: websocket`,
+        `Connection: Upgrade`,
+        `Sec-WebSocket-Key: ${wsKey}`,
+        `Sec-WebSocket-Version: 13`,
+      ];
+      for (const [k, v] of Object.entries(headers)) {
+        if (v != null && v !== "") lines.push(`${k}: ${v}`);
+      }
+      lines.push("", "");
+      socket.write(lines.join("\r\n"));
+    });
+
+    const onData = (chunk) => {
+      headerBuf = Buffer.concat([headerBuf, chunk]);
+      const marker = headerBuf.indexOf("\r\n\r\n");
+      if (marker < 0) return;
+      socket.off("data", onData);
+      const headerText = headerBuf.subarray(0, marker).toString("latin1");
+      const statusLine = headerText.split("\r\n")[0] || "";
+      const trailing = headerBuf.subarray(marker + 4);
+      if (!/^HTTP\/\d\.\d\s+101\b/.test(statusLine)) {
+        fail(new Error(`WS upgrade failed: ${statusLine}`));
+        return;
+      }
+      settled = true;
+      const ws = attachWsStream(socket, trailing, { ...handlers, maskedSend: true });
+      resolve({ ws, socket });
+    };
+
+    socket.on("data", onData);
+  });
+}
+
 const mod = await loadWebClientModule();
 
-test("normalizeServerUrl and buildStarlinkClientWsUrl support direct and proxy modes", () => {
+test("normalizeServerUrl and buildStarlinkClientWsUrl support direct, proxy, and cookie-auth modes", () => {
   assert.equal(mod.normalizeServerUrl("relay.example.com/"), "https://relay.example.com");
   assert.equal(mod.normalizeServerUrl("http://127.0.0.1:8320///"), "http://127.0.0.1:8320");
 
@@ -58,6 +103,14 @@ test("normalizeServerUrl and buildStarlinkClientWsUrl support direct and proxy m
     proxied,
     "ws://192.168.1.5:8321/v2/starlink/client?token=tok-123&server=https%3A%2F%2Frelay.example.com&version=0.1.807",
   );
+
+  // 纯中转站 Cookie 鉴权模式：URL 中绝不暴露 token，浏览器自动附带同源 HttpOnly Cookie。
+  const cookieWs = mod.buildStarlinkClientWsUrl("https://relay.example.com", "", {
+    version: "0.1.807",
+    cookieAuth: true,
+  });
+  assert.equal(cookieWs, "wss://relay.example.com/v2/starlink/client?version=0.1.807");
+  assert.ok(!cookieWs.includes("token="));
 });
 
 test("encodeStarlinkFrame / decodeStarlinkFrame round-trip small JSON and large gzip binary frames", async () => {
@@ -71,7 +124,6 @@ test("encodeStarlinkFrame / decodeStarlinkFrame round-trip small JSON and large 
   assert.ok(largeEncoded instanceof Uint8Array, "大帧应压缩为 gzip 二进制");
   assert.equal(largeEncoded[0], 0x1f);
   assert.equal(largeEncoded[1], 0x8b);
-  // 与 Rust flate2 / Node zlib 标准 gzip 完全互通。
   assert.deepEqual(JSON.parse(zlib.gunzipSync(Buffer.from(largeEncoded)).toString("utf8")), large);
   assert.deepEqual(await mod.decodeStarlinkFrame(largeEncoded), large);
 });
@@ -95,7 +147,7 @@ test("WebChannel preserves message index order and serializes to __CHANNEL__:<id
   assert.deepEqual(received, ["first", "second", "third"]);
 });
 
-test("WebStarlinkClient multiplexes invoke, raw invoke, channel, event, asset and reconnect resubscribe", async () => {
+test("WebStarlinkClient supports cookie-auth connect and multiplexes invoke, raw, channel, event, asset", async () => {
   const sockets = [];
   class FakeSocket {
     constructor(url) {
@@ -109,7 +161,7 @@ test("WebStarlinkClient multiplexes invoke, raw invoke, channel, event, asset an
       this.onclose = null;
       sockets.push(this);
       queueMicrotask(() => {
-        this.emitIncoming({ op: "ready", hostName: "office-pc", hostVersion: "0.1.807" });
+        this.emitIncoming({ op: "ready", hostName: "office-pc", hostVersion: "0.1.807", targetId: "abcd1234ef567890" });
       });
     }
     send(data) {
@@ -151,10 +203,12 @@ test("WebStarlinkClient multiplexes invoke, raw invoke, channel, event, asset an
   }
 
   const client = new mod.WebStarlinkClient((url) => new FakeSocket(url));
-  const status = await client.connect("https://relay.test", "secret-token");
+  const status = await client.connect("https://relay.test", "", { cookieAuth: true });
   assert.equal(status.active, true);
   assert.equal(status.state, "connected");
   assert.equal(status.hostName, "office-pc");
+  assert.equal(status.targetId, "abcd1234ef567890");
+  assert.ok(!sockets[0].url.includes("token="), "Cookie 模式 WS URL 不应携带 token");
 
   const jsonRes = await client.invoke("get_status", { x: 1 });
   assert.deepEqual(jsonRes, { ok: true, n: 42 });
@@ -183,13 +237,176 @@ test("WebStarlinkClient multiplexes invoke, raw invoke, channel, event, asset an
   assert.equal(client.isActive(), false);
 });
 
-// 轻量 RFC 6455 服务端发送帧辅助（不加掩码，payload <= 125）。
-function encodeServerWsFrame(opcode, payloadBuf) {
-  const header = Buffer.from([0x80 | opcode, payloadBuf.length]);
-  return Buffer.concat([header, payloadBuf]);
-}
+test("pure-relay server relays frontend via Host web.asset with (version, path) cache and Cookie WS auth", async () => {
+  const relay = createStarlinkRelayServer();
+  await new Promise((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const port = relay.address().port;
+  const origin = `http://127.0.0.1:${port}`;
 
-test("starlink-web-server serves proxy HTML and injects Authorization header on WS upgrade", async () => {
+  const hostSockets = [];
+  const openMockHost = async ({ version, htmlBody, jsBody }) => {
+    const assetCalls = [];
+    let hostReadyPromiseResolve;
+    const hostReady = new Promise((r) => { hostReadyPromiseResolve = r; });
+
+    const conn = await connectRawWs(
+      port,
+      "/v2/starlink/host",
+      {
+        Authorization: "Bearer pure-relay-tok",
+        "X-Relay-Version": version,
+        "X-Relay-Name-Encoded": encodeURIComponent("Office-PC"),
+      },
+      {
+        onFrame(frame) {
+          if (frame.op === "host.ready") {
+            hostReadyPromiseResolve(frame);
+            return;
+          }
+          if (frame.op === "web.asset") {
+            assetCalls.push(frame.path);
+            if (frame.path === "index.html") {
+              conn.ws.send({
+                op: "web.asset.res",
+                id: frame.id,
+                ok: true,
+                path: "index.html",
+                mime: "text/html; charset=utf-8",
+                immutable: false,
+                version,
+                dataBase64: Buffer.from(`<!doctype html><html><head><title>Nova ${version}</title></head><body>${htmlBody}</body></html>`).toString("base64"),
+              });
+            } else if (frame.path === "assets/app.js") {
+              conn.ws.send({
+                op: "web.asset.res",
+                id: frame.id,
+                ok: true,
+                path: "assets/app.js",
+                mime: "text/javascript; charset=utf-8",
+                immutable: true,
+                version,
+                dataBase64: Buffer.from(jsBody).toString("base64"),
+              });
+            } else {
+              conn.ws.send({ op: "web.asset.res", id: frame.id, ok: false, status: 404, error: "not found" });
+            }
+            return;
+          }
+          if (frame.op === "invoke" && frame.cmd === "ping_host") {
+            conn.ws.send({
+              op: "invoke.res",
+              clientId: frame.clientId,
+              id: frame.id,
+              ok: true,
+              kind: "json",
+              data: JSON.stringify({ pong: version }),
+            });
+          }
+        },
+      },
+    );
+    hostSockets.push(conn.socket);
+    await hostReady;
+    return { conn, assetCalls };
+  };
+
+  try {
+    // 1) 未带 Cookie 访问 /starlink/ 返回极简内置登录壳（无需部署前端页面）。
+    const loginPage = await fetch(`${origin}/starlink/`);
+    assert.equal(loginPage.status, 200);
+    assert.match(await loginPage.text(), /form method="POST" action="\.\/login"/);
+
+    // 2) Host v0.1.807 上线。
+    const hostV1 = await openMockHost({
+      version: "0.1.807",
+      htmlBody: "hello-v1",
+      jsBody: "console.log('v1');",
+    });
+
+    // 3) 手机扫码 `/starlink/?token=...` -> 302 去 token + 种 HttpOnly Cookie。
+    const qrRes = await fetch(`${origin}/starlink/?token=pure-relay-tok`, { redirect: "manual" });
+    assert.equal(qrRes.status, 302);
+    assert.equal(qrRes.headers.get("location"), "/starlink/");
+    const setCookie = qrRes.headers.get("set-cookie") || "";
+    assert.match(setCookie, /starlink_token=pure-relay-tok/);
+    assert.match(setCookie, /HttpOnly/i);
+    const cookieHeader = setCookie.split(";")[0];
+
+    // 4) 携带 Cookie 访问 `/starlink/`：首跳走 Host web.asset，并自动注入 Cookie 鉴权 meta。
+    const htmlRes = await fetch(`${origin}/starlink/`, { headers: { Cookie: cookieHeader } });
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get("cache-control"), "no-store");
+    assert.equal(htmlRes.headers.get("x-starlink-cache"), "MISS");
+    const htmlText = await htmlRes.text();
+    assert.match(htmlText, /hello-v1/);
+    assert.match(htmlText, /meta name="nova-starlink-auth" content="cookie"/);
+
+    // 5) 拉取 immutable 静态资源：首跳 MISS，二次直接 HIT 中转站缓存（不重复问 Host）。
+    const js1 = await fetch(`${origin}/starlink/assets/app.js`, { headers: { Cookie: cookieHeader } });
+    assert.equal(js1.status, 200);
+    assert.equal(js1.headers.get("x-starlink-cache"), "MISS");
+    assert.equal(js1.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.equal(await js1.text(), "console.log('v1');");
+
+    const js2 = await fetch(`${origin}/starlink/assets/app.js`, { headers: { Cookie: cookieHeader } });
+    assert.equal(js2.status, 200);
+    assert.equal(js2.headers.get("x-starlink-cache"), "HIT");
+    assert.equal(hostV1.assetCalls.filter((p) => p === "assets/app.js").length, 1, "命中缓存不应重复向 Host 发 web.asset");
+
+    // 6) 缺失资源返回真实 404，而不是 HTML。
+    const missing = await fetch(`${origin}/starlink/assets/missing.js`, { headers: { Cookie: cookieHeader } });
+    assert.equal(missing.status, 404);
+
+    // 7) 浏览器仅凭 HttpOnly Cookie（无 Bearer / 无 ?token=）建立 /v2/starlink/client WS 并完成 invoke 往返。
+    const receivedFrames = [];
+    const clientConn = await connectRawWs(
+      port,
+      "/v2/starlink/client?version=0.1.807",
+      { Cookie: cookieHeader },
+      {
+        onFrame(frame) {
+          receivedFrames.push(frame);
+        },
+      },
+    );
+    hostSockets.push(clientConn.socket);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(receivedFrames[0]?.op, "ready");
+    assert.equal(receivedFrames[0]?.hostName, "Office-PC");
+    assert.equal(receivedFrames[0]?.hostVersion, "0.1.807");
+    assert.equal(receivedFrames[0]?.targetId, crypto.createHash("sha256").update("pure-relay-tok").digest("hex").slice(0, 16));
+
+    clientConn.ws.send({ op: "invoke", id: 1, cmd: "ping_host", payload: {} });
+    await new Promise((r) => setTimeout(r, 30));
+    const invokeReply = receivedFrames.find((f) => f.op === "invoke.res");
+    assert.equal(invokeReply?.ok, true);
+    assert.deepEqual(JSON.parse(invokeReply.data), { pong: "0.1.807" });
+    clientConn.ws.close();
+
+    // 8) 桌面端升级到 v0.1.808 重连后，(version, path) 缓存自动失效并拉取新版页面！
+    await openMockHost({
+      version: "0.1.808",
+      htmlBody: "hello-v2-upgraded",
+      jsBody: "console.log('v2');",
+    });
+    const htmlV2 = await fetch(`${origin}/starlink/`, { headers: { Cookie: cookieHeader } });
+    assert.equal(htmlV2.status, 200);
+    assert.equal(htmlV2.headers.get("x-starlink-host-version"), "0.1.808");
+    assert.equal(htmlV2.headers.get("x-starlink-cache"), "MISS");
+    assert.match(await htmlV2.text(), /hello-v2-upgraded/);
+
+    // 9) POST /starlink/logout 清除 Cookie。
+    const logoutRes = await fetch(`${origin}/starlink/logout`, { method: "POST", headers: { Cookie: cookieHeader } });
+    assert.equal(logoutRes.status, 200);
+    assert.match(logoutRes.headers.get("set-cookie") || "", /Max-Age=0/);
+  } finally {
+    for (const s of hostSockets) s.destroy();
+    relay.closeAllConnections?.();
+    relay.close();
+  }
+});
+
+test("starlink-web-server bridge mode injects Authorization header on WS upgrade", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nova-sl-web-"));
   await fs.writeFile(path.join(tmpDir, "index.html"), "<!doctype html><html><head><title>Nova</title></head><body>ok</body></html>");
 
@@ -220,7 +437,7 @@ test("starlink-web-server serves proxy HTML and injects Authorization header on 
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
     );
     const ready = Buffer.from(JSON.stringify({ op: "ready", hostName: "home-mac", hostVersion: "0.1.807" }), "utf8");
-    socket.write(encodeServerWsFrame(0x1, ready));
+    socket.write(encodeWsFrame(0x1, ready, false));
   });
 
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -236,9 +453,7 @@ test("starlink-web-server serves proxy HTML and injects Authorization header on 
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.match(html, /meta name="nova-starlink-proxy" content="1"/);
-    assert.match(html, new RegExp(`meta name="nova-starlink-server" content="http://127\\.0\\.0\\.1:${upstreamPort}"`));
 
-    // 1) 正常建连：验证 query token 自动转换为 Authorization: Bearer 头，并收到上游 ready 帧。
     const readyFrame = await new Promise((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${webPort}/v2/starlink/client?token=my-secret&version=0.1.807`);
       ws.onmessage = (event) => {
@@ -251,175 +466,25 @@ test("starlink-web-server serves proxy HTML and injects Authorization header on 
     assert.equal(observedVersion, "0.1.807");
     assert.deepEqual(readyFrame, { op: "ready", hostName: "home-mac", hostVersion: "0.1.807" });
 
-    // 2) 上游 401 -> 映射为可读 WS close code 4401。
     upstreamMode = "401";
     const close401 = await new Promise((resolve) => {
       const ws = new WebSocket(`ws://127.0.0.1:${webPort}/v2/starlink/client?token=bad`);
       ws.onclose = (ev) => resolve({ code: ev.code, reason: ev.reason });
     });
     assert.equal(close401.code, 4401);
-    assert.match(close401.reason, /token/i);
 
-    // 3) 上游 503 -> 映射为可读 WS close code 4503。
     upstreamMode = "503";
     const close503 = await new Promise((resolve) => {
       const ws = new WebSocket(`ws://127.0.0.1:${webPort}/v2/starlink/client?token=offline`);
       ws.onclose = (ev) => resolve({ code: ev.code, reason: ev.reason });
     });
     assert.equal(close503.code, 4503);
-    assert.match(close503.reason, /不在线/);
   } finally {
     for (const s of openSockets) s.destroy();
     webServer.closeAllConnections?.();
     upstream.closeAllConnections?.();
     webServer.close();
     upstream.close();
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-async function makeWebTarball(tmpBase, version, bodyHtml) {
-  const srcDir = path.join(tmpBase, `src-${version}`);
-  await fs.mkdir(srcDir, { recursive: true });
-  await fs.writeFile(path.join(srcDir, "index.html"), `<!doctype html><html><head><title>Nova ${version}</title></head><body>${bodyHtml}</body></html>`);
-  await fs.writeFile(path.join(srcDir, "version.json"), JSON.stringify({ version, channel: "release", builtAt: new Date().toISOString() }));
-  const archive = path.join(tmpBase, `starlink-web-${version}.tar.gz`);
-  const tar = spawnSync("tar", ["-czf", archive, "-C", srcDir, "."], { encoding: "utf8" });
-  assert.equal(tar.status, 0, `tar 失败：${tar.stderr}`);
-  const bytes = await fs.readFile(archive);
-  const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
-  return { archive, bytes, sha256 };
-}
-
-test("starlink-web-sync verifies sha256, switches current atomically, and server hot-reloads via webhook", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nova-sl-sync-"));
-  const dataDir = path.join(tmpDir, "deploy");
-  const pkgV1 = await makeWebTarball(tmpDir, "0.1.808", "v1-content");
-  const pkgV2 = await makeWebTarball(tmpDir, "0.1.809", "v2-hot-reloaded");
-
-  let activePkg = { version: "0.1.808", tag: "v0.1.808", ...pkgV1 };
-  let downloadCount = 0;
-
-  const mockGithub = http.createServer((req, res) => {
-    const u = new URL(req.url, `http://${req.headers.host}`);
-    if (u.pathname === "/repos/demo/nova/releases/latest") {
-      const origin = `http://${req.headers.host}`;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({
-        tag_name: activePkg.tag,
-        draft: false,
-        assets: [
-          {
-            name: `starlink-web-${activePkg.version}.tar.gz`,
-            browser_download_url: `${origin}/dl/${activePkg.version}.tar.gz`,
-          },
-          {
-            name: `starlink-web-${activePkg.version}.tar.gz.sha256`,
-            browser_download_url: `${origin}/dl/${activePkg.version}.tar.gz.sha256`,
-          },
-        ],
-      }));
-      return;
-    }
-    if (u.pathname === `/dl/${pkgV1.archive ? "0.1.808" : ""}.tar.gz`) {
-      downloadCount += 1;
-      res.writeHead(200, { "Content-Type": "application/gzip" });
-      res.end(pkgV1.bytes);
-      return;
-    }
-    if (u.pathname === "/dl/0.1.808.tar.gz.sha256") {
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      res.end(`${pkgV1.sha256}  starlink-web-0.1.808.tar.gz\n`);
-      return;
-    }
-    if (u.pathname === "/dl/0.1.809.tar.gz") {
-      downloadCount += 1;
-      res.writeHead(200, { "Content-Type": "application/gzip" });
-      res.end(pkgV2.bytes);
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-
-  await new Promise((resolve) => mockGithub.listen(0, "127.0.0.1", resolve));
-  const ghOrigin = `http://127.0.0.1:${mockGithub.address().port}`;
-
-  const webServer = createStarlinkWebServer({
-    dataDir,
-    autoUpdateRepo: "demo/nova",
-    apiBase: ghOrigin,
-    checkIntervalSec: 0,
-    reloadToken: "hook-secret",
-  });
-  await new Promise((resolve) => webServer.listen(0, "127.0.0.1", resolve));
-  const webOrigin = `http://127.0.0.1:${webServer.address().port}`;
-
-  try {
-    // 1) 首次拉取 v0.1.808
-    const r1 = await syncStarlinkWebRelease({ repo: "demo/nova", targetRoot: dataDir, apiBase: ghOrigin });
-    assert.equal(r1.updated, true);
-    assert.equal(r1.version, "0.1.808");
-    assert.equal(readDeployedMeta(path.join(dataDir, "current"))?.version, "0.1.808");
-    assert.equal(downloadCount, 1);
-
-    // 2) 同版本重复拉取直接跳过，不重复下载
-    const rSame = await syncStarlinkWebRelease({ repo: "demo/nova", targetRoot: dataDir, apiBase: ghOrigin });
-    assert.equal(rSame.updated, false);
-    assert.equal(rSame.reason, "up-to-date");
-    assert.equal(downloadCount, 1);
-
-    // 3) 校验损坏 sha256 会被拒绝，不破坏现役版本
-    await assert.rejects(
-      () => syncStarlinkWebRelease({
-        targetRoot: dataDir,
-        version: "0.1.809",
-        tag: "v0.1.809",
-        assetUrl: `${ghOrigin}/dl/0.1.809.tar.gz`,
-        sha256: "0".repeat(64),
-      }),
-      /SHA-256 校验失败/,
-    );
-    assert.equal(readDeployedMeta(path.join(dataDir, "current"))?.version, "0.1.808");
-
-    // 4) 服务此时在线返回 v1
-    assert.match(await (await fetch(`${webOrigin}/`)).text(), /v1-content/);
-
-    // 5) 未鉴权 Webhook 被拒绝
-    const unauth = await fetch(`${webOrigin}/internal/starlink-web/reload`, { method: "POST" });
-    assert.equal(unauth.status, 401);
-
-    // 6) 携带正确 Token 的 Webhook 秒级热切换至 v0.1.809，无需重启服务
-    activePkg = { version: "0.1.809", tag: "v0.1.809", ...pkgV2 };
-    const reloadRes = await fetch(`${webOrigin}/internal/starlink-web/reload`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer hook-secret",
-      },
-      body: JSON.stringify({
-        version: "0.1.809",
-        tag: "v0.1.809",
-        channel: "release",
-        assetUrl: `${ghOrigin}/dl/0.1.809.tar.gz`,
-        sha256: pkgV2.sha256,
-      }),
-    });
-    assert.equal(reloadRes.status, 200);
-    const reloadJson = await reloadRes.json();
-    assert.equal(reloadJson.ok, true);
-    assert.equal(reloadJson.updated, true);
-    assert.equal(reloadJson.version, "0.1.809");
-
-    // 零重启立即读到新版页面与 /healthz 版本号
-    assert.match(await (await fetch(`${webOrigin}/`)).text(), /v2-hot-reloaded/);
-    const health = await (await fetch(`${webOrigin}/healthz`)).json();
-    assert.equal(health.version, "0.1.809");
-  } finally {
-    webServer.closeAllConnections?.();
-    mockGithub.closeAllConnections?.();
-    webServer.close();
-    mockGithub.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

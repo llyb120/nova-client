@@ -53,6 +53,18 @@ export function isStarlinkWebProxyHost(): boolean {
   return meta === "1" || meta === "true";
 }
 
+/** 检测是否由纯中转站托管且已通过同源 HttpOnly Cookie 完成鉴权（WS 连接无需在 URL 暴露 token）。 */
+export function isCookieAuthWebHost(): boolean {
+  if (typeof window === "undefined") return false;
+  if ((window as unknown as { __NOVA_STARLINK_COOKIE_AUTH__?: boolean }).__NOVA_STARLINK_COOKIE_AUTH__ === true) {
+    return true;
+  }
+  const meta = typeof document !== "undefined"
+    ? document.querySelector('meta[name="nova-starlink-auth"]')?.getAttribute("content")
+    : null;
+  return meta?.trim().toLowerCase() === "cookie";
+}
+
 /** 默认中转站地址：在浏览器托管时优先回退当前站点 origin。 */
 export function defaultWebStarlinkServer(): string {
   if (typeof window === "undefined") return "";
