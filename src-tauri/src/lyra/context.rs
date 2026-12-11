@@ -466,7 +466,7 @@ impl ContextWindow {
         ContextInspect {
             empty_reason: None,
             memory_note: if project_memory.is_none() {
-                Some("项目记忆未启用。需要在设置里打开，且模型窗口至少 1M。".into())
+                Some("项目记忆已关闭，当前版本不允许开启。".into())
             } else if prefix.is_empty() {
                 Some("当前额度无法容纳已发布的项目前缀，或尚无可用前缀；深层调整需等待至少4小时的发布间隔。".into())
             } else {

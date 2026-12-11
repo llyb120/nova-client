@@ -530,7 +530,7 @@ export interface Settings {
   contextRetrievalMode: "none" | "fast";
   /** Lyra 上下文压缩：模型主动压缩（acp，默认）/ 旧的自动摘要折叠。 */
   contextCompaction: "acp" | "legacy";
-  /** 项目记忆：默认开启，下一轮生效；关闭不删除已保存的记忆。 */
+  /** 项目记忆固定关闭；保留字段以兼容旧配置。 */
   projectMemoryEnabled: boolean;
   defaultMode: string;
   /** 场景模型：轻量化 / 编码 / 剑来 */

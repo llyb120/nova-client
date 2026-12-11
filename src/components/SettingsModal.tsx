@@ -333,9 +333,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   const [contextCompaction, setContextCompaction] = createSignal<"acp" | "legacy">(
     s?.contextCompaction === "legacy" ? "legacy" : "acp",
   );
-  const [projectMemoryEnabled, setProjectMemoryEnabled] = createSignal(
-    s?.projectMemoryEnabled ?? true,
-  );
 
   const [sessionShortcuts, setSessionShortcuts] = createSignal<SessionShortcut[]>(
     (s?.sessionShortcuts ?? []).map((item) => ({ ...item })),
@@ -1168,7 +1165,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     autoMode: state.settings?.autoMode ?? false,
     contextRetrievalMode: contextRetrievalMode(),
     contextCompaction: contextCompaction(),
-    projectMemoryEnabled: projectMemoryEnabled(),
+    projectMemoryEnabled: false,
 
     defaultMode: "build",
     sceneModels: modelsLocked() && state.settings ? snapshot(state.settings.sceneModels) : sceneModels(),
@@ -2569,15 +2566,11 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               <div class="field">
                 <span class="field-label">项目记忆</span>
                 <label class="backend-switch">
-                  <input
-                    type="checkbox"
-                    checked={projectMemoryEnabled()}
-                    onChange={(e) => setProjectMemoryEnabled(e.currentTarget.checked)}
-                  />
-                  <span>启用</span>
+                  <input type="checkbox" checked={false} disabled />
+                  <span>已关闭</span>
                 </label>
                 <span class="field-hint">
-                  默认开启。模型声明窗口至少 1M 时，可按 Git 仓库加载记忆前缀。ACP 按实际加载的前缀占用扣减工作区，只压缩工作区。开关从下一轮对新旧会话生效；关闭后不加载或整理项目记忆，已保存的记忆不会删除。
+                  当前版本不允许开启项目记忆。已有会话也不再加载或整理记忆，已保存的记忆不会删除。
                 </span>
               </div>
 

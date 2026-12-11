@@ -1165,6 +1165,9 @@ async fn inspect_thread_context(state: State<'_, AppState>, thread_id: String) -
 
 #[tauri::command]
 async fn inspect_project_memory(state: State<'_, AppState>, thread_id: String) -> Result<Value, String> {
+    if !state.settings.lock().unwrap().project_memory_enabled {
+        return Ok(json!({"emptyReason":"项目记忆已关闭。", "frozen":[], "shallow":[], "shallowEntries":[]}));
+    }
     // 快照可能带几十万 token 的代码区，反序列化同样不能占 IPC 线程。
     let thread = state.store.lock().unwrap().get(&thread_id).cloned();
     let store_dir = state.config_dir.join("alkaid").join("project-memory");

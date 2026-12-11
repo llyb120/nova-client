@@ -377,9 +377,8 @@ pub struct Settings {
     pub context_retrieval_mode: ContextRetrievalMode,
     /// Lyra 上下文压缩：acp（默认）/ legacy。对新启动的会话生效。
     pub context_compaction: ContextCompaction,
-    /// 项目记忆：默认开启；设置变更从下一轮生效，关闭不删除记忆。
-    /// 模型声明窗口 ≥ 1M 时可按 git 仓库建立稳定前缀，压缩只处理后半段工作区。
-    #[serde(default = "default_true")]
+    /// 保留返回字段以兼容旧客户端；不接受旧配置或 IPC 请求中的开启值。
+    #[serde(skip_deserializing)]
     pub project_memory_enabled: bool,
     /// 只有模型 id 命中这些规则（glob，`*` 通配）的会话才附带并行子 agent 工具（spawn_agents 等）；
     /// 同一行的多个词（空格分隔）必须同时命中，不同行任一命中即可。默认空 = 全不启用。
@@ -462,7 +461,7 @@ impl Default for Settings {
             knowledge_graph_enabled: false,
             context_retrieval_mode: ContextRetrievalMode::None,
             context_compaction: ContextCompaction::Acp,
-            project_memory_enabled: true,
+            project_memory_enabled: false,
             subagent_model_keywords: Vec::new(),
             headless_browser_enabled: false,
             custom_env_vars: std::collections::HashMap::new(),
@@ -773,14 +772,17 @@ mod tests {
     }
 
     #[test]
-    fn project_memory_defaults_on_and_respects_saved_setting() {
-        assert!(Settings::default().project_memory_enabled);
-        assert!(serde_json::from_str::<Settings>(r#"{}"#).unwrap().project_memory_enabled);
+    fn project_memory_is_always_disabled() {
+        assert!(!Settings::default().project_memory_enabled);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        for enabled in [false, true] {
-            Settings { project_memory_enabled: enabled, ..Settings::default() }.save(&path);
-            assert_eq!(Settings::load(&path).project_memory_enabled, enabled);
+        for raw in [r#"{}"#, r#"{"projectMemoryEnabled":false}"#, r#"{"projectMemoryEnabled":true}"#] {
+            let settings: Settings = serde_json::from_str(raw).unwrap();
+            assert!(!settings.project_memory_enabled);
+            fs::write(path.join("settings.json"), raw).unwrap();
+            let loaded = Settings::load(&path);
+            assert!(!loaded.project_memory_enabled);
+            assert_eq!(serde_json::to_value(loaded).unwrap()["projectMemoryEnabled"], false);
         }
     }
 
