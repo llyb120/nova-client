@@ -1,41 +1,81 @@
-# Nova Starlink Web / 手机端使用与部署指南
+# Nova Starlink Web / 手机端使用与自动更新部署指南
 
 Nova Starlink 现已支持**纯浏览器 / 手机 PWA 客户端**与**全界面响应式适配**，在手机浏览器上即可直接操控远程 Nova 桌面端（完整会话、权限审批、文件树与代码预览、Git 变动、交互式终端与快捷按键、远程目录选择、设置同步）。
 
-## 1. 构建 Web / PWA 静态产物
+---
+
+## 1. 单台服务器自动跟随 Nova 更新（推荐配置）
+
+每次 `master`（正式版）或 `develop`（开发版）发版时，GitHub Actions 会并行构建 `dist-web/`（内含 `version.json`）并上传 `starlink-web-{ver}.tar.gz` 与 `.sha256` 到对应 GitHub Release。
+
+单台服务器提供 **两种零停机自动更新方式**，任选其一即可（都采用 `releases/<tag>` + `current` 软链原子切换，保留最近 5 个版本，更新期间无半截文件、无需重启 Nginx 或 Node 进程）：
+
+### 方式 A：GitHub Actions 通过 SSH 自动推送（最省心，服务端零脚本）
+
+1. 在单台服务器上准备目录，并将 Nginx 或中转站 `/starlink/` 静态根目录指向 `/var/www/starlink/current`：
+   ```nginx
+   location /starlink/ {
+     alias /var/www/starlink/current/;
+     try_files $uri $uri/ /starlink/index.html;
+     add_header Cache-Control "no-cache";
+   }
+   location /starlink/assets/ {
+     alias /var/www/starlink/current/assets/;
+     add_header Cache-Control "public, max-age=31536000, immutable";
+   }
+   ```
+2. 在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中添加以下 Secrets：
+   - `STARLINK_DEPLOY_HOST`：服务器 IP 或域名（必填）
+   - `STARLINK_DEPLOY_KEY`：部署用 SSH 私钥（必填）
+   - `STARLINK_DEPLOY_USER`：SSH 用户名（可选，默认 `root`）
+   - `STARLINK_DEPLOY_PORT`：SSH 端口（可选，默认 `22`）
+   - `STARLINK_DEPLOY_PATH`：正式版部署目录（可选，默认 `/var/www/starlink`）
+   - `STARLINK_DEPLOY_KNOWN_HOSTS`：服务器公钥指纹（可选，建议配置以严格校验主机指纹）
+   - `STARLINK_DEPLOY_RELOAD_CMD`：切换完成后可选执行的自定义命令（通常留空，Nginx 实时跟随软链）
+   - `STARLINK_DEVELOP_DEPLOY_PATH`：若希望 `develop` 分支也自动部署到测试目录（例如 `/var/www/starlink-dev`），单独配置该 Secret 即可，未配置时不会覆盖正式目录。
+
+配置完毕后，每次推送到 `master` 发版，CI 会在发布 GitHub Release 后自动上传校验并原子切换 `/var/www/starlink/current`，约 30 秒内生效；可随时访问 `/starlink/version.json` 验证线上版本。
+
+### 方式 B：免配 SSH 私钥——服务端主动拉取 + Webhook 秒级热更新
+
+如果不想把服务器 SSH 私钥存入 GitHub Secrets：
+
+- **搭配内置 Web/WS 桥接服务（零改中转站即可手机直连）**：
+  ```bash
+  node scripts/starlink-web-server.mjs \
+    --port 8321 \
+    --upstream https://你的中转站地址 \
+    --data-dir /var/www/starlink \
+    --auto-update-repo llyb120/nova-client \
+    --channel release \
+    --check-interval 300 \
+    --reload-token "$STARLINK_RELOAD_TOKEN"
+  ```
+  - 进程启动时及每 5 分钟自动检查 GitHub Release 新版并原子切换 `/var/www/starlink/current`（零重启生效，`/healthz` 可查看当前版本与最近同步状态）。
+  - 若希望发版后**秒级更新**，在 GitHub Secrets 配 `STARLINK_DEPLOY_WEBHOOK=https://你的域名/internal/starlink-web/reload` 与 `STARLINK_DEPLOY_WEBHOOK_TOKEN=$STARLINK_RELOAD_TOKEN`，CI 发完版立刻回调触发拉取。
+- **搭配 Nginx 静态托管（用 cron / systemd timer 定时拉取）**：
+  ```bash
+  # 例如每 5 分钟检查一次（版本相同直接跳过，零流量下载）
+  */5 * * * * node /opt/nova/scripts/starlink-web-sync.mjs --repo llyb120/nova-client --channel release --dir /var/www/starlink
+  ```
+
+---
+
+## 2. 本地手工构建与局域网体验
 
 ```bash
 npm run build:web
+npm run starlink:web -- --port 8321 --upstream https://你的中转站地址
 ```
 
-构建产物输出到 `dist-web/`，使用相对路径（`base: "./"`），可直接部署到中转站或任意反向代理下的子路径（例如 `/starlink/`）。
+- 静态产物输出到 `dist-web/`（使用相对路径 `base: "./"`，可挂载到任意子路径）。
+- `starlink-web-server.mjs` 会托管前端并把浏览器的 `/v2/starlink/client?token=...&server=...` 转换为 `Authorization: Bearer <token>` 转发给上游中转站，即使现有中转站尚未增加 query 鉴权兼容，手机也可立即使用。
+- 手机连同一局域网（或 Tailscale / 公网反代）打开地址即可，或在桌面端 **设置 → Starlink → 手机扫码接入** 填入入口地址生成二维码扫码直连。
 
-## 2. 方式一：通过中转站原生托管（推荐公网长期使用）
+---
 
-1. 将 `dist-web/` 静态目录挂载到中转站的 `/starlink/` 路径下（保留尾斜杠 `/starlink/`，静态文件回退到 `index.html`）。
-2. 在中转站的 `/v2/starlink/client` WebSocket 升级入口兼容浏览器鉴权：
-   - 浏览器原生 `WebSocket` 无法设置自定义 `Authorization` 请求头，Web 客户端会携带 query 参数 `?token=<team_token>&version=<ver>`；
-   - 中转站验证顺序改为：优先读取 `Authorization: Bearer <token>`，缺失时回退读取 URL query `token` 参数（强烈建议公网必须使用 HTTPS/WSS，且反向代理访问日志脱敏 `token` 参数）。
-3. 在桌面 Nova 打开 **设置 → Starlink → 手机扫码接入**，手机扫码即可自动填入 Token 并连接，支持「添加到主屏幕」以 PWA 全屏运行。
+## 3. 中转站原生托管要求（可选，省去独立桥接进程）
 
-## 3. 方式二：零改中转站，立即用内置桥接服务体验
-
-如果现有中转站尚未增加 `?token=` 兼容，可以直接使用仓库内置的零依赖 Web/WS 桥接服务：
-
-```bash
-npm run build:web
-npm run starlink:web -- --port 8321 --upstream https://your-relay-server
-```
-
-它同时做两件事：
-- 托管 `dist-web/` 响应式 PWA 前端；
-- 接管浏览器发来的 `/v2/starlink/client?token=...&server=...` 连接，自动补上 `Authorization: Bearer <token>` 请求头再转发到上游中转站（HTTP/HTTPS 均可）。
-
-手机连同一局域网（或 Tailscale / 反向代理），打开控制台打印的 `http://<局域网IP>:8321/` 即可直接使用，也可以在桌面端 **设置 → Starlink → 手机扫码接入** 中将 Web 入口地址临时改为该地址并扫码。
-
-## 4. 移动端适配说明
-
-- **<= 768px 自动启用移动模式**：侧边栏收起为 0px 占位、点击顶栏菜单按钮滑出全高抽屉（支持向左滑动关闭、选择会话自动收起）；
-- **软键盘与安全区**：结合 `viewport-fit=cover`、`env(safe-area-inset-*)` 与 `visualViewport` 实时同步 `--app-height`，输入框字体 `>= 16px` 避免 iOS 自动缩放，触屏下回车默认换行以防误发；
-- **附件与文件传输**：点击输入框回形针按钮直接调用手机相册/文件选择器，诊断与账号导出自动触发浏览器下载；
-- **终端与工作区**：工作区侧栏全屏覆盖并在选文件后自动切到预览；终端会话支持在「世界线对话」与「交互终端」间全宽切换，并提供 `Esc / Ctrl+C / Tab / 方向键 / Enter` 触控快捷按键条。
+若希望直接由现有中转站承载 `/starlink/` 而不再运行 `starlink-web-server.mjs`：
+1. 将中转站 `/starlink/` 静态目录指向 `/var/www/starlink/current`（SPA 回退到 `index.html`）；
+2. 在 `/v2/starlink/client` WebSocket 升级入口：优先读 `Authorization: Bearer <token>`，缺失时回退读 URL query `token` 参数（公网务必启用 HTTPS/WSS 并对访问日志中的 `token` 脱敏）。

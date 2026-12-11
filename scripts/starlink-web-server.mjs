@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 /**
- * Nova Starlink Web 托管 + WebSocket 鉴权桥接服务（零第三方依赖）。
+ * Nova Starlink Web 托管 + WebSocket 鉴权桥接 + 自动热更新服务（零第三方依赖）。
  *
  * 作用：
- *   1. 静态托管 `dist-web/`（手机 PWA 前端），自动向 `index.html` 注入代理标记；
+ *   1. 静态托管 `dist-web/` 或 `<dataDir>/current`（手机 PWA 前端），自动向 `index.html` 注入代理标记；
  *   2. 接管浏览器发来的 `GET /v2/starlink/client?token=...&server=...` WebSocket 升级，
- *      转换为 `Authorization: Bearer <token>` 请求头后透传至任意中转站（HTTP/HTTPS 皆可），
- *      即使现有中转站尚未升级浏览器 query 鉴权，也能立刻用手机直连桌面 Starlink。
+ *      转换为 `Authorization: Bearer <token>` 请求头后透传至任意中转站（HTTP/HTTPS 皆可）；
+ *   3. 可选开启自动更新：支持定时从 GitHub Releases 拉取最新 `starlink-web-{ver}.tar.gz` 原子切换，
+ *      或通过 `POST /internal/starlink-web/reload` Webhook 秒级触发热更新（无需重启进程）。
  *
  * 用法：
- *   node scripts/starlink-web-server.mjs --port 8321 --upstream https://relay.example.com
+ *   node scripts/starlink-web-server.mjs --port 8321 --upstream https://relay.example.com \
+ *     [--data-dir /var/www/starlink] [--auto-update-repo llyb120/nova-client] \
+ *     [--channel release|develop] [--check-interval 300] [--reload-token <secret>]
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -19,9 +22,11 @@ import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
+import { readDeployedMeta, syncStarlinkWebRelease } from "./starlink-web-sync.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const UPSTREAM_TIMEOUT_MS = 15_000;
+const MAX_WEBHOOK_BODY_BYTES = 16 * 1024;
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -118,11 +123,117 @@ function injectProxyMeta(html, defaultUpstream) {
   return `${tags}\n${html}`;
 }
 
+function safeBearerEquals(headerValue, expectedToken) {
+  if (!expectedToken) return false;
+  const raw = String(headerValue || "").trim();
+  if (!raw.toLowerCase().startsWith("bearer ")) return false;
+  const actual = Buffer.from(raw.slice(7).trim(), "utf8");
+  const expected = Buffer.from(expectedToken, "utf8");
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > MAX_WEBHOOK_BODY_BYTES) {
+        reject(new Error("请求体过大"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8").trim();
+      if (!text) return resolve({});
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        reject(new Error("JSON 解析失败"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
 export function createStarlinkWebServer(options = {}) {
-  const distDir = path.resolve(
+  const fallbackDistDir = path.resolve(
     options.distDir || fileURLToPath(new URL("../dist-web", import.meta.url)),
   );
+  const dataDir = options.dataDir ? path.resolve(options.dataDir) : "";
   const defaultUpstream = String(options.upstream || process.env.NOVA_RELAY_SERVER || "").trim().replace(/\/+$/, "");
+  const autoUpdateRepo = String(options.autoUpdateRepo || "").trim();
+  const autoUpdateChannel = String(options.channel || "release").trim();
+  const githubToken = String(options.githubToken || process.env.GITHUB_TOKEN || "").trim();
+  const apiBase = options.apiBase || "";
+  const reloadToken = String(options.reloadToken || process.env.STARLINK_DEPLOY_WEBHOOK_TOKEN || "").trim();
+  const checkIntervalSec = Number(options.checkIntervalSec ?? 300);
+
+  const activeDistDir = () => {
+    if (dataDir) {
+      const current = path.join(dataDir, "current");
+      if (fs.existsSync(path.join(current, "index.html"))) return current;
+    }
+    return fallbackDistDir;
+  };
+
+  let syncInFlight = null;
+  let lastSyncResult = null;
+  let lastSyncError = null;
+
+  const triggerSync = (override = {}) => {
+    if (!dataDir) {
+      return Promise.reject(new Error("未配置 --data-dir，无法执行自动更新"));
+    }
+    if (syncInFlight) return syncInFlight;
+    syncInFlight = syncStarlinkWebRelease({
+      repo: override.repo || autoUpdateRepo,
+      channel: override.channel || autoUpdateChannel,
+      targetRoot: dataDir,
+      githubToken,
+      apiBase,
+      tag: override.tag,
+      version: override.version,
+      assetUrl: override.assetUrl,
+      sha256: override.sha256,
+      force: override.force === true,
+    })
+      .then((res) => {
+        lastSyncResult = { ...res, checkedAt: new Date().toISOString() };
+        lastSyncError = null;
+        return res;
+      })
+      .catch((err) => {
+        lastSyncError = err instanceof Error ? err.message : String(err);
+        throw err;
+      })
+      .finally(() => {
+        syncInFlight = null;
+      });
+    return syncInFlight;
+  };
+
+  let pollTimer = null;
+  if (autoUpdateRepo && dataDir && checkIntervalSec > 0) {
+    const runBg = () => {
+      void triggerSync().then(
+        (res) => {
+          if (res.updated) {
+            console.log(`[Nova Starlink Web] 已自动更新至 ${res.tag} (${res.version})`);
+          }
+        },
+        (err) => {
+          console.error(`[Nova Starlink Web] 自动检查更新失败：${err instanceof Error ? err.message : String(err)}`);
+        },
+      );
+    };
+    runBg();
+    pollTimer = setInterval(runBg, Math.max(30, checkIntervalSec) * 1000);
+    pollTimer.unref?.();
+  }
 
   const server = http.createServer((req, res) => {
     if (!req.url) {
@@ -132,15 +243,57 @@ export function createStarlinkWebServer(options = {}) {
     }
     const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     if (parsedUrl.pathname === "/healthz") {
+      const distDir = activeDistDir();
+      const meta = readDeployedMeta(distDir);
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: true, proxy: true, defaultUpstream }));
+      res.end(JSON.stringify({
+        ok: true,
+        proxy: true,
+        defaultUpstream,
+        version: meta?.version || "",
+        channel: meta?.channel || "",
+        autoUpdateRepo: autoUpdateRepo || null,
+        lastSync: lastSyncResult,
+        lastSyncError,
+      }));
       return;
     }
 
+    if (parsedUrl.pathname === "/internal/starlink-web/reload" && req.method === "POST") {
+      if (!reloadToken) {
+        res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "未启用 Webhook 热更新（请配置 --reload-token）" }));
+        return;
+      }
+      if (!safeBearerEquals(req.headers.authorization, reloadToken)) {
+        res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "未授权的 Webhook 请求" }));
+        return;
+      }
+      void readJsonBody(req)
+        .then((body) => triggerSync({
+          version: typeof body.version === "string" ? body.version : undefined,
+          tag: typeof body.tag === "string" ? body.tag : undefined,
+          channel: typeof body.channel === "string" ? body.channel : undefined,
+          assetUrl: typeof body.assetUrl === "string" ? body.assetUrl : undefined,
+          sha256: typeof body.sha256 === "string" ? body.sha256 : undefined,
+        }))
+        .then((result) => {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        })
+        .catch((err) => {
+          res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+        });
+      return;
+    }
+
+    const distDir = activeDistDir();
     let relPath = decodeURIComponent(parsedUrl.pathname).replace(/^\/+/, "");
     if (!relPath || relPath.endsWith("/")) relPath += "index.html";
     let filePath = path.resolve(distDir, relPath);
-    if (!filePath.startsWith(distDir)) {
+    if (filePath !== distDir && !filePath.startsWith(distDir + path.sep)) {
       res.writeHead(403);
       res.end("Forbidden");
       return;
@@ -150,7 +303,7 @@ export function createStarlinkWebServer(options = {}) {
     }
     if (!fs.existsSync(filePath)) {
       res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("未找到 dist-web/index.html，请先执行 npm run build:web。");
+      res.end("未找到 Starlink Web 静态产物，请先执行 npm run build:web 或配置 --auto-update-repo。");
       return;
     }
 
@@ -174,6 +327,13 @@ export function createStarlinkWebServer(options = {}) {
     }
     res.writeHead(200, headers);
     fs.createReadStream(filePath).pipe(res);
+  });
+
+  server.on("close", () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
   });
 
   server.on("upgrade", (req, clientSocket, head) => {
@@ -306,6 +466,12 @@ function parseCliArgs(argv) {
     port: Number(process.env.PORT || 8321),
     upstream: process.env.NOVA_RELAY_SERVER || "",
     distDir: "",
+    dataDir: process.env.STARLINK_DEPLOY_PATH || "",
+    autoUpdateRepo: process.env.STARLINK_AUTO_UPDATE_REPO || "",
+    channel: process.env.NOVA_WEB_CHANNEL || "release",
+    checkIntervalSec: Number(process.env.STARLINK_CHECK_INTERVAL || 300),
+    githubToken: process.env.GITHUB_TOKEN || "",
+    reloadToken: process.env.STARLINK_DEPLOY_WEBHOOK_TOKEN || "",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -313,6 +479,12 @@ function parseCliArgs(argv) {
     else if (arg === "--host" && argv[i + 1]) out.host = argv[++i];
     else if (arg === "--upstream" && argv[i + 1]) out.upstream = argv[++i];
     else if (arg === "--dir" && argv[i + 1]) out.distDir = argv[++i];
+    else if (arg === "--data-dir" && argv[i + 1]) out.dataDir = argv[++i];
+    else if (arg === "--auto-update-repo" && argv[i + 1]) out.autoUpdateRepo = argv[++i];
+    else if (arg === "--channel" && argv[i + 1]) out.channel = argv[++i];
+    else if (arg === "--check-interval" && argv[i + 1]) out.checkIntervalSec = Number(argv[++i]);
+    else if (arg === "--github-token" && argv[i + 1]) out.githubToken = argv[++i];
+    else if (arg === "--reload-token" && argv[i + 1]) out.reloadToken = argv[++i];
   }
   return out;
 }
@@ -337,6 +509,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     for (const ip of localLanAddresses()) {
       console.log(`  手机同局域网访问：http://${ip}:${opts.port}/`);
     }
+    if (opts.dataDir) console.log(`  热更新根目录：${path.resolve(opts.dataDir)}/current`);
+    if (opts.autoUpdateRepo) console.log(`  自动更新仓库：${opts.autoUpdateRepo} (${opts.channel}, 每 ${opts.checkIntervalSec}s 检查)`);
+    if (opts.reloadToken) console.log(`  Webhook 接口：POST /internal/starlink-web/reload`);
     if (opts.upstream) {
       console.log(`  默认上游中转站：${opts.upstream}`);
     } else {

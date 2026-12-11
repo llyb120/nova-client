@@ -9,6 +9,7 @@
     "build": "vite build",
     "build:web": "node scripts/build-web-starlink.mjs",
     "starlink:web": "node scripts/starlink-web-server.mjs",
+    "starlink:web:sync": "node scripts/starlink-web-sync.mjs",
     "check": "tsc --noEmit",
     "preview": "vite preview",
     "tauri": "tauri",

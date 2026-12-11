@@ -1,6 +1,7 @@
 // Web Starlink 协议、gzip 帧编解码、WebChannel 保序投递与 Web/WS 鉴权桥接服务单测。
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -9,6 +10,7 @@ import test from "node:test";
 import zlib from "node:zlib";
 import { build } from "esbuild";
 import { createStarlinkWebServer } from "./starlink-web-server.mjs";
+import { readDeployedMeta, syncStarlinkWebRelease } from "./starlink-web-sync.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -272,6 +274,152 @@ test("starlink-web-server serves proxy HTML and injects Authorization header on 
     upstream.closeAllConnections?.();
     webServer.close();
     upstream.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+async function makeWebTarball(tmpBase, version, bodyHtml) {
+  const srcDir = path.join(tmpBase, `src-${version}`);
+  await fs.mkdir(srcDir, { recursive: true });
+  await fs.writeFile(path.join(srcDir, "index.html"), `<!doctype html><html><head><title>Nova ${version}</title></head><body>${bodyHtml}</body></html>`);
+  await fs.writeFile(path.join(srcDir, "version.json"), JSON.stringify({ version, channel: "release", builtAt: new Date().toISOString() }));
+  const archive = path.join(tmpBase, `starlink-web-${version}.tar.gz`);
+  const tar = spawnSync("tar", ["-czf", archive, "-C", srcDir, "."], { encoding: "utf8" });
+  assert.equal(tar.status, 0, `tar 失败：${tar.stderr}`);
+  const bytes = await fs.readFile(archive);
+  const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+  return { archive, bytes, sha256 };
+}
+
+test("starlink-web-sync verifies sha256, switches current atomically, and server hot-reloads via webhook", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nova-sl-sync-"));
+  const dataDir = path.join(tmpDir, "deploy");
+  const pkgV1 = await makeWebTarball(tmpDir, "0.1.808", "v1-content");
+  const pkgV2 = await makeWebTarball(tmpDir, "0.1.809", "v2-hot-reloaded");
+
+  let activePkg = { version: "0.1.808", tag: "v0.1.808", ...pkgV1 };
+  let downloadCount = 0;
+
+  const mockGithub = http.createServer((req, res) => {
+    const u = new URL(req.url, `http://${req.headers.host}`);
+    if (u.pathname === "/repos/demo/nova/releases/latest") {
+      const origin = `http://${req.headers.host}`;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        tag_name: activePkg.tag,
+        draft: false,
+        assets: [
+          {
+            name: `starlink-web-${activePkg.version}.tar.gz`,
+            browser_download_url: `${origin}/dl/${activePkg.version}.tar.gz`,
+          },
+          {
+            name: `starlink-web-${activePkg.version}.tar.gz.sha256`,
+            browser_download_url: `${origin}/dl/${activePkg.version}.tar.gz.sha256`,
+          },
+        ],
+      }));
+      return;
+    }
+    if (u.pathname === `/dl/${pkgV1.archive ? "0.1.808" : ""}.tar.gz`) {
+      downloadCount += 1;
+      res.writeHead(200, { "Content-Type": "application/gzip" });
+      res.end(pkgV1.bytes);
+      return;
+    }
+    if (u.pathname === "/dl/0.1.808.tar.gz.sha256") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(`${pkgV1.sha256}  starlink-web-0.1.808.tar.gz\n`);
+      return;
+    }
+    if (u.pathname === "/dl/0.1.809.tar.gz") {
+      downloadCount += 1;
+      res.writeHead(200, { "Content-Type": "application/gzip" });
+      res.end(pkgV2.bytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockGithub.listen(0, "127.0.0.1", resolve));
+  const ghOrigin = `http://127.0.0.1:${mockGithub.address().port}`;
+
+  const webServer = createStarlinkWebServer({
+    dataDir,
+    autoUpdateRepo: "demo/nova",
+    apiBase: ghOrigin,
+    checkIntervalSec: 0,
+    reloadToken: "hook-secret",
+  });
+  await new Promise((resolve) => webServer.listen(0, "127.0.0.1", resolve));
+  const webOrigin = `http://127.0.0.1:${webServer.address().port}`;
+
+  try {
+    // 1) 首次拉取 v0.1.808
+    const r1 = await syncStarlinkWebRelease({ repo: "demo/nova", targetRoot: dataDir, apiBase: ghOrigin });
+    assert.equal(r1.updated, true);
+    assert.equal(r1.version, "0.1.808");
+    assert.equal(readDeployedMeta(path.join(dataDir, "current"))?.version, "0.1.808");
+    assert.equal(downloadCount, 1);
+
+    // 2) 同版本重复拉取直接跳过，不重复下载
+    const rSame = await syncStarlinkWebRelease({ repo: "demo/nova", targetRoot: dataDir, apiBase: ghOrigin });
+    assert.equal(rSame.updated, false);
+    assert.equal(rSame.reason, "up-to-date");
+    assert.equal(downloadCount, 1);
+
+    // 3) 校验损坏 sha256 会被拒绝，不破坏现役版本
+    await assert.rejects(
+      () => syncStarlinkWebRelease({
+        targetRoot: dataDir,
+        version: "0.1.809",
+        tag: "v0.1.809",
+        assetUrl: `${ghOrigin}/dl/0.1.809.tar.gz`,
+        sha256: "0".repeat(64),
+      }),
+      /SHA-256 校验失败/,
+    );
+    assert.equal(readDeployedMeta(path.join(dataDir, "current"))?.version, "0.1.808");
+
+    // 4) 服务此时在线返回 v1
+    assert.match(await (await fetch(`${webOrigin}/`)).text(), /v1-content/);
+
+    // 5) 未鉴权 Webhook 被拒绝
+    const unauth = await fetch(`${webOrigin}/internal/starlink-web/reload`, { method: "POST" });
+    assert.equal(unauth.status, 401);
+
+    // 6) 携带正确 Token 的 Webhook 秒级热切换至 v0.1.809，无需重启服务
+    activePkg = { version: "0.1.809", tag: "v0.1.809", ...pkgV2 };
+    const reloadRes = await fetch(`${webOrigin}/internal/starlink-web/reload`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer hook-secret",
+      },
+      body: JSON.stringify({
+        version: "0.1.809",
+        tag: "v0.1.809",
+        channel: "release",
+        assetUrl: `${ghOrigin}/dl/0.1.809.tar.gz`,
+        sha256: pkgV2.sha256,
+      }),
+    });
+    assert.equal(reloadRes.status, 200);
+    const reloadJson = await reloadRes.json();
+    assert.equal(reloadJson.ok, true);
+    assert.equal(reloadJson.updated, true);
+    assert.equal(reloadJson.version, "0.1.809");
+
+    // 零重启立即读到新版页面与 /healthz 版本号
+    assert.match(await (await fetch(`${webOrigin}/`)).text(), /v2-hot-reloaded/);
+    const health = await (await fetch(`${webOrigin}/healthz`)).json();
+    assert.equal(health.version, "0.1.809");
+  } finally {
+    webServer.closeAllConnections?.();
+    mockGithub.closeAllConnections?.();
+    webServer.close();
+    mockGithub.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
