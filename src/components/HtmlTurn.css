@@ -240,10 +240,9 @@
 .html-turn .markdown .md-seg p:has(> img:only-child) { min-height: 300px; margin-bottom: 10px; }
 .html-turn .codeblock:focus-within .code-copy { opacity: 1; }
 .ht-thought-body .markdown pre { width: calc(100% + 14px); padding: 10px 12px; border-radius: 6px; background: var(--bg-sidebar); font-size: 12px; margin-bottom: 8px; }
-/* layoutItem renders thought prose (including headings/lists) as plain 13px blocks, 6px apart. */
+/* Thought prose uses 13px text and a 6px block gap. */
 .ht-thought-body .markdown .md-seg :is(p, h1, h2, h3, h4, h5, h6, blockquote) { margin: 0 0 6px; padding: 0; border: 0; font-size: 13px; font-weight: 400; line-height: 1.6; }
-.ht-thought-body .markdown li { padding: 0 0 6px; }
-.ht-thought-body .markdown li::before { content: none; }
+.ht-thought-body .markdown li { padding-bottom: 6px; }
 .ht-thought-body .markdown li > :is(ul, ol) { margin-top: 6px; margin-bottom: -6px; }
 .ht-thought-body .markdown .md-seg li > p { margin: 0; }
 /* ===== Rainbow Theme: Cool-Spectrum Prism Edge Accents (Glare-Free) ===== */
