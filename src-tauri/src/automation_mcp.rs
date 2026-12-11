@@ -35,7 +35,6 @@ pub(crate) const ORCHESTRATOR_CONTEXT_ENV: &str = "NOVA_ORCHESTRATOR_CONTEXT";
 pub const SERVER_NAME: &str = "nova-automation";
 const DEFAULT_WAIT_SEC: u64 = 120;
 const MAX_WAIT_SEC: u64 = 600;
-const DEFAULT_MAX_TOOL_ROUNDS: usize = 30;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -1105,7 +1104,7 @@ impl AutomationMcpManager {
         let run_opts = crate::lyra::runtime::PromptRunOptions {
             tool_profile: Some(effective_profile.clone()),
             tool_scope: Some(effective_scope.clone()),
-            max_tool_rounds: Some(DEFAULT_MAX_TOOL_ROUNDS),
+            max_tool_rounds: None,
             confirm_mode: Some("mcp".into()),
             confirm_token,
             auto_confirm_high_risk: Some(auto_confirm_high_risk),

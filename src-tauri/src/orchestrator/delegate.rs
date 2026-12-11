@@ -44,7 +44,6 @@ const CALLBACK_WAITER_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
 const CALLBACK_WAITER_SETTLE_POLL: Duration = Duration::from_millis(25);
 const CALLBACK_POST_DELIVERY_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
 const CALLBACK_POST_DELIVERY_POLL: Duration = Duration::from_millis(50);
-const DEFAULT_MAX_TOOL_ROUNDS: usize = 50;
 const MAX_RETURNED_OUTPUT_CHARS: usize = 48_000;
 const MAX_CALLBACK_OUTPUT_CHARS: usize = 2_000;
 const MAX_SUMMARY_CHARS: usize = 1_200;
@@ -1768,7 +1767,6 @@ impl OrchestratorRuntime {
                     AgentKind::Lyra => {
                         let lyra = state.lyra.clone();
                         let opts = PromptRunOptions {
-                            max_tool_rounds: Some(DEFAULT_MAX_TOOL_ROUNDS),
                             confirm_mode: auto_confirm.then(|| "off".to_string()),
                             auto_confirm_high_risk: Some(auto_confirm),
                             ..Default::default()
