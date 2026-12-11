@@ -7,6 +7,7 @@ import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
+import { isWebStarlinkMode } from "../starlink/env";
 import { getThemeMeta, visibleThemeSeries, visibleThemes, type ThemePref } from "../themes";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
@@ -815,6 +816,44 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       await setStarlinkHostEnabled(enabled);
     } catch (error) {
       setSlError(String(error));
+    }
+  };
+  const [starlinkQr, setStarlinkQr] = createSignal<{ url: string; dataUrl: string; baseUrl: string; relayUrl: string; token: string } | null>(null);
+  const [starlinkQrCopied, setStarlinkQrCopied] = createSignal(false);
+  const buildStarlinkWebUrl = (baseUrl: string, relayUrl: string, token: string) => {
+    const cleanBase = baseUrl.trim().replace(/\/+$/, "");
+    const cleanRelay = relayUrl.trim().replace(/\/+$/, "");
+    const params = new URLSearchParams({ token });
+    // 若 Web 入口与中转站不同源（例如使用本地桥接服务），把中转站地址一并带进扫码链接。
+    if (cleanRelay && !cleanBase.startsWith(cleanRelay)) {
+      params.set("server", cleanRelay);
+    }
+    return `${cleanBase}/?${params.toString()}`;
+  };
+  const refreshStarlinkQr = async (baseUrl: string, relayUrl: string, token: string) => {
+    const url = buildStarlinkWebUrl(baseUrl, relayUrl, token);
+    const dataUrl = await QRCode.toDataURL(url, {
+      width: 280,
+      margin: 1,
+      errorCorrectionLevel: "M",
+    });
+    setStarlinkQrCopied(false);
+    setStarlinkQr({ url, dataUrl, baseUrl, relayUrl, token });
+  };
+  const openStarlinkQr = async () => {
+    const relayUrl = (starlinkStatus().localRelayServer || relayServer()).trim().replace(/\/+$/, "");
+    const token = relayToken().trim();
+    if (!relayUrl || !token) {
+      await message("请先在「团队」页配置中转站地址与本机身份 token。", {
+        title: "无法生成 Starlink 手机二维码",
+        kind: "warning",
+      });
+      return;
+    }
+    try {
+      await refreshStarlinkQr(`${relayUrl}/starlink`, relayUrl, token);
+    } catch (error) {
+      await message(String(error), { title: "生成 Starlink 二维码失败", kind: "error" });
     }
   };
   const [showLogs, setShowLogs] = createSignal(false);
@@ -3771,39 +3810,51 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               <Show when={slError()}><p class="starlink-error">{slError()}</p></Show>
             </section>
 
-            <section class="settings-group">
-              <h3 class="settings-group-title">本机 Starlink 服务</h3>
-              <p class="settings-group-desc">
-                开启后，其他人用你的团队 Token 就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
-              </p>
-              <div class="starlink-card">
-                <div class="starlink-card-head">
-                  <label class="backend-switch">
-                    <input
-                      type="checkbox"
-                      checked={starlinkStatus().host.enabled}
-                      onChange={(e) => void toggleHostEnabled(e.currentTarget.checked)}
-                    />
-                    <span>允许其他 Nova 通过 Starlink 连接本机</span>
-                  </label>
+            <Show when={!isWebStarlinkMode()}>
+              <section class="settings-group">
+                <h3 class="settings-group-title">本机 Starlink 服务</h3>
+                <p class="settings-group-desc">
+                  开启后，其他人（或你的手机浏览器）用团队 Token 就能通过 Starlink 直接操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
+                </p>
+                <div class="starlink-card">
+                  <div class="starlink-card-head">
+                    <label class="backend-switch">
+                      <input
+                        type="checkbox"
+                        checked={starlinkStatus().host.enabled}
+                        onChange={(e) => void toggleHostEnabled(e.currentTarget.checked)}
+                      />
+                      <span>允许其他 Nova / 手机端通过 Starlink 连接本机</span>
+                    </label>
+                    <span class="starlink-card-sub">
+                      {(() => {
+                        const host = starlinkStatus().host;
+                        if (!host.enabled) return "未开启";
+                        if (!host.hasToken) return "未配置团队 token";
+                        if (host.lastError) return `错误：${host.lastError}`;
+                        if (host.connected) return host.clients > 0 ? `已就绪 · ${host.clients} 台接入` : "已就绪 · 等待连接";
+                        return "正在连接中转站…";
+                      })()}
+                    </span>
+                  </div>
                   <span class="starlink-card-sub">
-                    {(() => {
-                      const host = starlinkStatus().host;
-                      if (!host.enabled) return "未开启";
-                      if (!host.hasToken) return "未配置团队 token";
-                      if (host.lastError) return `错误：${host.lastError}`;
-                      if (host.connected) return host.clients > 0 ? `已就绪 · ${host.clients} 台接入` : "已就绪 · 等待连接";
-                      return "正在连接中转站…";
-                    })()}
+                    本机中转站：{starlinkStatus().localRelayServer || "未配置"}
+                    <br />
+                    开关即时保存并立即生效，不需重启；关闭会断掉现有接入。
                   </span>
+                  <div class="starlink-qr-actions">
+                    <button
+                      type="button"
+                      class="btn secondary small"
+                      disabled={!starlinkStatus().host.enabled || !starlinkStatus().host.hasToken}
+                      onClick={() => void openStarlinkQr()}
+                    >
+                      手机扫码接入（Starlink Web）
+                    </button>
+                  </div>
                 </div>
-                <span class="starlink-card-sub">
-                  本机中转站：{starlinkStatus().localRelayServer || "未配置"}
-                  <br />
-                  开关即时保存并立即生效，不需重启；关闭会断掉现有接入。
-                </span>
-              </div>
-            </section>
+              </section>
+            </Show>
           </Show>
 
           {/* ===== Worktree ===== */}
@@ -4270,6 +4321,65 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           </Show>
         </div>
       </div>
+
+      <Show when={starlinkQr()}>
+        {(qr) => (
+          <div class="modal-backdrop remote-qr-backdrop" onClick={() => setStarlinkQr(null)}>
+            <div class="modal remote-qr-modal" onClick={(event) => event.stopPropagation()}>
+              <div class="modal-head">
+                <span>Starlink 手机扫码接入</span>
+                <button class="icon-btn" onClick={() => setStarlinkQr(null)}>
+                  <IconX size={16} />
+                </button>
+              </div>
+              <div class="modal-body remote-qr-body">
+                <img src={qr().dataUrl} alt="Starlink 手机接入二维码" />
+                <span class="field-hint">
+                  使用手机浏览器扫码即可直连本机 Starlink（支持「添加到主屏幕」作为 PWA 全屏使用）。
+                </span>
+                <label class="field" style={{ width: "100%" }}>
+                  <span class="field-label">Starlink Web 入口地址</span>
+                  <div class="starlink-qr-url-row">
+                    <input
+                      class="field-input"
+                      value={qr().baseUrl}
+                      onInput={(event) => {
+                        const nextBase = event.currentTarget.value;
+                        setStarlinkQr((prev) => (prev ? { ...prev, baseUrl: nextBase } : prev));
+                      }}
+                      placeholder="https://relay.example.com/starlink 或 http://192.168.x.x:8321"
+                    />
+                    <button
+                      type="button"
+                      class="btn secondary small"
+                      onClick={() => {
+                        const cur = starlinkQr();
+                        if (cur && cur.baseUrl.trim()) {
+                          void refreshStarlinkQr(cur.baseUrl, cur.relayUrl, cur.token);
+                        }
+                      }}
+                    >
+                      更新二维码
+                    </button>
+                  </div>
+                </label>
+                <div class="starlink-qr-url-row">
+                  <code class="remote-qr-url">{qr().url}</code>
+                  <button
+                    type="button"
+                    class="btn secondary small"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(qr().url).then(() => setStarlinkQrCopied(true)).catch(() => {});
+                    }}
+                  >
+                    {starlinkQrCopied() ? "已复制" : "复制链接"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </Show>
 
       <Show when={remoteQr()}>
         {(qr) => (

@@ -43,6 +43,7 @@ import { getThemeMeta, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoThem
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
+import { isTouchDevice } from "../responsive";
 import {
   IconAntigravity,
   IconAntigravityCli,
@@ -52,6 +53,7 @@ import {
   IconFolder,
   IconLogo,
   IconLyra,
+  IconPaperclip,
   IconSend,
   IconTerminal,
   IconX,
@@ -904,6 +906,7 @@ export function HomeView() {
       return;
     }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      if (isTouchDevice() && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       // Alt+Enter：在 git worktree 中执行（弹窗填分支名）
       if (e.altKey && !simpleMode()) {
@@ -1208,6 +1211,15 @@ export function HomeView() {
             </Show>
             </Show>
             <div class="composer-actions">
+              <button
+                type="button"
+                class="composer-btn attach"
+                onClick={() => void attach.pickFiles()}
+                title="添加图片或文件附件"
+                aria-label="添加附件"
+              >
+                <IconPaperclip size={15} />
+              </button>
               <button
                 class="composer-btn send"
                 disabled={

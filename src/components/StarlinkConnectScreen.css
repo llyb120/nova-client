@@ -1,0 +1,252 @@
+.sl-connect-page {
+  min-height: var(--app-height, 100dvh);
+  height: var(--app-height, 100dvh);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(20px + env(safe-area-inset-top, 0px)) 16px calc(24px + env(safe-area-inset-bottom, 0px));
+  background:
+    radial-gradient(ellipse 80% 55% at 50% -10%, var(--canvas-glow-accent), transparent 70%),
+    radial-gradient(ellipse 55% 45% at 88% 95%, var(--canvas-glow-cyan), transparent 70%),
+    var(--bg);
+  color: var(--text);
+}
+
+.sl-connect-card {
+  width: 100%;
+  max-width: 440px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-light);
+  border-radius: 18px;
+  padding: 24px 22px;
+  box-shadow: var(--shadow-lg), var(--inset-hi);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.sl-connect-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.sl-connect-logo {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-dim);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.sl-connect-titles {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sl-connect-titles h1 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.sl-connect-titles p {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.sl-connect-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sl-connect-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sl-connect-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-dim);
+}
+
+.sl-connect-input {
+  width: 100%;
+  min-height: 42px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-input);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 14px;
+  outline: none;
+  user-select: text;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.sl-connect-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.sl-connect-token-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.sl-connect-token-row .sl-connect-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.sl-connect-eye {
+  flex: none;
+  min-width: 56px;
+}
+
+.sl-connect-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+
+.sl-connect-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.sl-connect-remember input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.sl-connect-error {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: var(--red);
+  font-size: 12.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.sl-connect-submit {
+  width: 100%;
+  min-height: 44px;
+  border-radius: 11px;
+  font-size: 14.5px;
+  font-weight: 600;
+  justify-content: center;
+}
+
+.sl-connect-profiles {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sl-connect-profiles-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.sl-connect-profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sl-connect-profile-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sl-connect-profile-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  text-align: left;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.sl-connect-profile-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.sl-connect-profile-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sl-connect-profile-server {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-faint);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sl-connect-profile-del {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  color: var(--text-faint);
+}
+
+.sl-connect-profile-del:hover {
+  color: var(--red);
+}
+
+@media (max-width: 520px) {
+  .sl-connect-page {
+    align-items: flex-start;
+    padding-top: calc(28px + env(safe-area-inset-top, 0px));
+  }
+  .sl-connect-card {
+    padding: 20px 16px;
+    border-radius: 16px;
+  }
+  .sl-connect-input {
+    font-size: 16px;
+  }
+}

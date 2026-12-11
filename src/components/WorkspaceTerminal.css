@@ -1206,6 +1206,76 @@
   }
 }
 
+/* 移动端终端快捷按键条（手机软键盘缺少 Esc / Ctrl+C / Tab / 方向键） */
+.terminal-mobile-keys {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  flex: none;
+}
+.terminal-mobile-keys::-webkit-scrollbar { display: none; }
+.terminal-mobile-keys > button {
+  flex: 0 0 auto;
+  min-width: 38px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-input);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 550;
+}
+.terminal-mobile-keys > button:active {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* 移动端终端会话：全宽单视图切换（点击顶栏「世界线」在对话视图与终端视图之间切换） */
+:root[data-mobile="1"] .terminal-session-view .chat-actions > button[title*="外部终端"],
+:root[data-mobile="1"] .terminal-session-view .chat-actions > button[title*="资源管理器"] {
+  display: none;
+}
+:root[data-mobile="1"] .terminal-split-resizer,
+:root[data-mobile="1"] .terminal-split-guide {
+  display: none;
+}
+:root[data-mobile="1"] .terminal-agy-workspace {
+  flex-direction: column;
+}
+:root[data-mobile="1"] .terminal-agy-workspace.mobile-show-worldline .terminal-session-body {
+  display: none;
+}
+:root[data-mobile="1"] .terminal-agy-workspace.mobile-show-worldline .terminal-agy-pane {
+  width: 100% !important;
+  min-width: 0;
+  flex: 1;
+  border-right: 0;
+}
+:root[data-mobile="1"] .terminal-agy-workspace:not(.mobile-show-worldline) .terminal-agy-pane {
+  width: 100%;
+  min-width: 0;
+  border-right: 0;
+}
+:root[data-mobile="1"] .terminal-agy-workspace:not(.mobile-show-worldline) .terminal-session-body {
+  flex: 1;
+  min-width: 0;
+}
+:root[data-mobile="1"] .workspace-terminal-status {
+  padding-bottom: calc(4px + env(safe-area-inset-bottom, 0px));
+}
+:root[data-mobile="1"] .workspace-terminal-status > span:nth-child(3) {
+  display: none;
+}
+
 :root[data-theme="rainbow"] .workspace-terminal-status {
   border-top-color: color-mix(in srgb, var(--accent) 22%, var(--border));
   background: linear-gradient(90deg, color-mix(in srgb, var(--cyan) 5%, var(--bg-panel)), color-mix(in srgb, var(--accent) 5%, var(--bg-panel)) 55%, color-mix(in srgb, var(--violet) 5%, var(--bg-panel)));

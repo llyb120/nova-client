@@ -12375,4 +12375,526 @@ button:focus-visible {
 .remote-dir-row.active { background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .remote-dir-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .remote-dir-open { flex: none; font-size: 10.5px; color: var(--text-faint); }
+.remote-dir-enter {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.remote-dir-enter:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); border-color: var(--border-strong); }
 .remote-dir-error { font-size: 12px; color: var(--red, #e06c75); }
+
+/* 输入区附件按钮（移动端/桌面端通用） */
+.composer-btn.attach {
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+}
+.composer-btn.attach:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+/* Web Starlink 统一样式弹框（confirm / ask / message） */
+.web-dialog-backdrop { z-index: 160; }
+.web-dialog-modal { width: 420px; max-width: calc(100vw - 32px); }
+.web-dialog-text {
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.web-dialog-modal.tone-error .modal-head { color: var(--red); }
+.web-dialog-modal.tone-warning .modal-head { color: var(--yellow); }
+
+/* 纯浏览器 Web Starlink 外壳：隐藏桌面原生窗口三键 */
+:root[data-web="1"] .titlebar-window-controls {
+  display: none;
+}
+
+/* ===== 移动端与窄屏响应式适配（<= 768px，由 responsive.ts 设置 data-mobile="1"） ===== */
+
+.mobile-nav-btn,
+.mobile-new-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  color: var(--text-dim);
+}
+.mobile-nav-btn:hover,
+.mobile-new-btn:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+.mobile-titlebar-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 6px;
+}
+
+.mobile-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  background: rgba(5, 8, 15, 0.56);
+  backdrop-filter: blur(2px);
+}
+
+.mobile-sidebar-head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.mobile-sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mobile-sidebar-brand .brand-icon {
+  color: var(--accent);
+}
+.mobile-sidebar-brand .brand-name {
+  font-size: 15px;
+  font-weight: 650;
+}
+.mobile-sidebar-version {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-faint);
+}
+.mobile-sidebar-brand .sidebar-head-toggle {
+  width: 32px;
+  height: 32px;
+}
+.mobile-mode-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+.mobile-mode-tab {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.mobile-mode-tab.active {
+  background: var(--bg-panel);
+  color: var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+
+:root[data-mobile="1"],
+:root[data-mobile="1"] body,
+:root[data-mobile="1"] #root {
+  height: var(--app-height, 100dvh);
+  max-height: var(--app-height, 100dvh);
+  overflow: hidden;
+}
+
+:root[data-mobile="1"] .app {
+  height: var(--app-height, 100dvh);
+  max-height: var(--app-height, 100dvh);
+}
+
+/* 顶部栏：紧凑单行 + 刘海安全区 */
+:root[data-mobile="1"] .window-titlebar {
+  height: calc(48px + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-inline: 6px;
+  align-items: center;
+  gap: 2px;
+}
+:root[data-mobile="1"] .titlebar-side,
+:root[data-mobile="1"] .titlebar-tabs {
+  display: none;
+}
+:root[data-mobile="1"] .titlebar-main {
+  gap: 4px;
+  padding-right: 2px;
+}
+:root[data-mobile="1"] .titlebar-view {
+  flex: 1;
+  min-width: 0;
+}
+:root[data-mobile="1"] .titlebar-view:empty {
+  flex: 0 0 0;
+}
+:root[data-mobile="1"] .titlebar-view .chat-head {
+  height: 46px;
+  padding: 0 2px 0 4px;
+  gap: 4px;
+  border-bottom: 0;
+}
+:root[data-mobile="1"] .chat-title {
+  max-width: none;
+  flex: 1;
+  min-width: 0;
+  font-size: 14.5px;
+}
+:root[data-mobile="1"] .chat-cwd,
+:root[data-mobile="1"] .chat-tokens,
+:root[data-mobile="1"] .chat-head .auto-mode-badge,
+:root[data-mobile="1"] .chat-head .roaming-badge,
+:root[data-mobile="1"] .terminal-session-view .chat-head .agent-badge {
+  display: none;
+}
+:root[data-mobile="1"] .chat-actions {
+  gap: 3px;
+}
+:root[data-mobile="1"] .chat-action-btn {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 8px;
+}
+:root[data-mobile="1"] .chat-files-btn {
+  width: 34px;
+  padding: 0;
+}
+:root[data-mobile="1"] .starlink-pill {
+  max-width: 112px;
+  height: 28px;
+  padding: 0 8px;
+  margin-right: 0;
+  font-size: 11px;
+}
+:root[data-mobile="1"] .starlink-pill-off {
+  display: none;
+}
+:root[data-mobile="1"] .titlebar-window-controls {
+  display: none;
+}
+
+/* 侧栏：0px 占位 + 左侧滑出抽屉 */
+:root[data-mobile="1"] .sidebar-shell {
+  --sidebar-width: min(304px, 84vw);
+  width: 0 !important;
+  flex: 0 0 0;
+  overflow: visible;
+}
+:root[data-mobile="1"] .sidebar-shell > .sidebar {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: min(304px, 84vw);
+  z-index: 60;
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-lg);
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  transform: translateX(-104%);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.22s;
+}
+:root[data-mobile="1"] .sidebar-shell.is-open > .sidebar {
+  visibility: visible;
+  transform: translateX(0);
+}
+:root[data-mobile="1"] .sidebar-shell:not(.is-open) > .sidebar {
+  visibility: hidden;
+  pointer-events: none;
+}
+:root[data-mobile="1"] .sidebar-head {
+  padding: 10px 12px 8px;
+}
+:root[data-mobile="1"] .thread-item {
+  min-height: 40px;
+  padding: 8px 10px;
+}
+:root[data-mobile="1"] .group-project-toggle {
+  min-height: 34px;
+}
+:root[data-mobile="1"] .sidebar-foot {
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+}
+:root[data-mobile="1"] .sidebar-foot .settings-btn {
+  min-height: 36px;
+}
+
+/* 首页：移动端允许纵向滚动、紧凑卡片与 16px 防缩放输入框 */
+:root[data-mobile="1"] .home {
+  padding: 16px 12px calc(16px + env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  align-items: flex-start;
+}
+:root[data-mobile="1"] .home-center {
+  gap: 14px;
+  margin: 0 auto;
+  min-height: auto;
+}
+:root[data-mobile="1"] .home-eyebrow {
+  font-size: 10.5px;
+}
+:root[data-mobile="1"] .home-title {
+  font-size: 22px;
+}
+:root[data-mobile="1"] .home-description {
+  font-size: 13px;
+}
+:root[data-mobile="1"] .home-composer {
+  padding: 12px 12px 8px;
+  border-radius: 16px;
+}
+:root[data-mobile="1"] .home-composer .composer-input {
+  font-size: 16px;
+  min-height: 76px;
+  max-height: 32vh;
+}
+:root[data-mobile="1"] .recent {
+  overflow: visible;
+}
+:root[data-mobile="1"] .recent-grid {
+  grid-template-columns: 1fr;
+}
+
+/* 聊天区：防溢出、世界线悬浮、StageRail 横向顶栏、底部安全区 */
+:root[data-mobile="1"] .chat-shell {
+  position: relative;
+  flex-direction: column;
+}
+:root[data-mobile="1"] .chat-primary {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+:root[data-mobile="1"] .repo-time-machine.expanded {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 25;
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-lg);
+}
+:root[data-mobile="1"] .stage-rail {
+  order: -1;
+  flex: none;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-left: 0;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+:root[data-mobile="1"] .stage-rail-list {
+  flex-direction: row;
+  gap: 6px;
+}
+:root[data-mobile="1"] .stage-rail-item {
+  flex: 0 0 auto;
+  max-width: 160px;
+  padding: 5px 10px 5px 20px;
+}
+:root[data-mobile="1"] .stage-rail-item::after {
+  display: none;
+}
+:root[data-mobile="1"] .chat-foot {
+  padding: 6px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+  max-width: 100%;
+}
+:root[data-mobile="1"] .composer {
+  border-radius: 16px;
+  padding: 10px 12px 8px;
+}
+:root[data-mobile="1"] .composer .composer-input {
+  font-size: 16px;
+  min-height: 44px;
+  max-height: 30vh;
+}
+:root[data-mobile="1"] .composer-bar {
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 38px;
+}
+:root[data-mobile="1"] .composer-btn {
+  width: 36px;
+  height: 36px;
+}
+:root[data-mobile="1"] .composer-stop-slot {
+  width: 36px;
+  height: 36px;
+}
+:root[data-mobile="1"] .composer-run-stats {
+  order: 3;
+  flex-basis: 100%;
+  font-size: 11px;
+}
+:root[data-mobile="1"] .app-toast {
+  left: 12px !important;
+  right: 12px;
+  max-width: calc(100vw - 24px);
+}
+
+/* 弹窗与设置页：移动端铺满视口、页签单行横滑 */
+:root[data-mobile="1"] .modal-backdrop {
+  padding: 0;
+  align-items: stretch;
+  justify-content: stretch;
+}
+:root[data-mobile="1"] .modal:not(.web-dialog-modal) {
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: var(--app-height, 100dvh);
+  max-height: var(--app-height, 100dvh);
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+:root[data-mobile="1"] .modal:not(.web-dialog-modal) > .modal-head {
+  padding: calc(12px + env(safe-area-inset-top, 0px)) 16px 12px;
+}
+:root[data-mobile="1"] .modal:not(.web-dialog-modal) > .modal-body {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 16px 20px;
+}
+:root[data-mobile="1"] .modal:not(.web-dialog-modal) > .modal-foot {
+  padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+}
+:root[data-mobile="1"] .web-dialog-backdrop {
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+:root[data-mobile="1"] .settings-modal:has(> .settings-tabs) {
+  display: flex;
+  flex-direction: column;
+}
+:root[data-mobile="1"] .settings-tabs {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 8px 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+:root[data-mobile="1"] .settings-tabs::-webkit-scrollbar { display: none; }
+:root[data-mobile="1"] .settings-tab-group { display: none; }
+:root[data-mobile="1"] .settings-tab {
+  white-space: nowrap;
+  padding: 0 12px;
+  height: 34px;
+}
+:root[data-mobile="1"] .settings-tab.active::before {
+  left: 10px;
+  right: 10px;
+  top: auto;
+  bottom: 2px;
+  width: auto;
+  height: 2.5px;
+}
+:root[data-mobile="1"] .settings-group {
+  padding: 14px;
+  gap: 14px;
+}
+:root[data-mobile="1"] .settings-modal .field-input,
+:root[data-mobile="1"] .remote-dir-bar > .field-input,
+:root[data-mobile="1"] .session-search-input input {
+  font-size: 16px;
+}
+:root[data-mobile="1"] .remote-dir-list {
+  flex: 1;
+  max-height: none;
+}
+:root[data-mobile="1"] .remote-dir-row {
+  min-height: 42px;
+  padding: 8px 10px;
+}
+:root[data-mobile="1"] .remote-dir-enter {
+  height: 30px;
+  padding: 0 12px;
+}
+
+/* 下拉菜单与浮层不溢出窄屏 */
+:root[data-mobile="1"] .sel-menu,
+:root[data-mobile="1"] .slash-menu,
+:root[data-mobile="1"] .ctx-menu,
+:root[data-mobile="1"] .chat-action-list {
+  max-width: calc(100vw - 16px);
+}
+:root[data-mobile="1"] .sel-menu {
+  max-height: 55vh;
+}
+:root[data-mobile="1"] .perm-card {
+  padding: 12px;
+}
+:root[data-mobile="1"] .perm-actions {
+  flex-wrap: wrap;
+}
+:root[data-mobile="1"] .perm-btn {
+  min-height: 36px;
+}
+
+/* 触屏设备：避免 hover 专属按钮完全不可达 */
+@media (hover: none) {
+  .thread-item .thread-delete,
+  .group-label .group-delete {
+    opacity: 0.65;
+  }
+  .image-chip .image-remove {
+    opacity: 1;
+  }
+}
+
+/* Starlink 手机扫码弹窗（设置 → Starlink） */
+.starlink-qr-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.starlink-qr-url-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.starlink-qr-url-row .remote-qr-url {
+  flex: 1;
+  min-width: 0;
+}

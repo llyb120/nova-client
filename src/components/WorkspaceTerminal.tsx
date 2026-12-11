@@ -1,5 +1,6 @@
 import { createEffect, createSignal, onSettled, Show, untrack } from "solid-js";
-import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, setTerminalGroupFontSize, type TerminalTab } from "../terminalSessions";
+import { isMobileViewport, isTouchDevice } from "../responsive";
+import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, sendTerminalInput, setTerminalGroupFontSize, type TerminalTab } from "../terminalSessions";
 import "@xterm/xterm/css/xterm.css";
 import "./WorkspaceTerminal.css";
 
@@ -96,11 +97,29 @@ export default function WorkspaceTerminal(props: {
     if (!firstLine) return "终端配置可在设置中修改";
     return `默认命令：${firstLine.length > 28 ? `${firstLine.slice(0, 28)}…` : firstLine}`;
   };
+  const sendQuickKey = (seq: string) => {
+    const tab = active();
+    if (!tab) return;
+    void sendTerminalInput(tab, seq, { useTerminalPaste: false });
+    tab.terminal.focus();
+  };
   onSettled(() => { if (!group.tabs().length) add(true); });
   return <section class="workspace-terminal" aria-label="交互式终端">
     <Show when={error() || active()?.error()}><p class="workspace-error" role="alert">{error() || active()?.error()}</p></Show>
     <Show keyed when={active()} fallback={<div class="workspace-empty"><button onClick={() => add(true)}>启动终端</button></div>}>
       {tab => <TerminalSurface tab={tab} autoFocus={props.autoFocus} />}
+    </Show>
+    <Show when={(isMobileViewport() || isTouchDevice()) && active()?.status() === "running"}>
+      <div class="terminal-mobile-keys" role="toolbar" aria-label="终端快捷按键">
+        <button type="button" onClick={() => sendQuickKey("\x1b")}>Esc</button>
+        <button type="button" onClick={() => sendQuickKey("\x03")}>Ctrl+C</button>
+        <button type="button" onClick={() => sendQuickKey("\t")}>Tab</button>
+        <button type="button" onClick={() => sendQuickKey("\x1b[A")} aria-label="上方向键">↑</button>
+        <button type="button" onClick={() => sendQuickKey("\x1b[B")} aria-label="下方向键">↓</button>
+        <button type="button" onClick={() => sendQuickKey("\x1b[D")} aria-label="左方向键">←</button>
+        <button type="button" onClick={() => sendQuickKey("\x1b[C")} aria-label="右方向键">→</button>
+        <button type="button" onClick={() => sendQuickKey("\r")}>Enter</button>
+      </div>
     </Show>
     <div class="workspace-terminal-status">
       <span title={active()?.cwd || props.cwd}>{active()?.cwd || props.cwd || "默认目录"}</span>

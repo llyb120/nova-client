@@ -1,6 +1,10 @@
 import { defineConfig } from "vite";
 import solid from "@solidjs/vite-plugin";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+
+const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as { version?: string };
+const webStarlinkBuild = process.env.NOVA_WEB_STARLINK === "1";
 
 // Univer 文档自动断词字典（~4MB，按语言动态 import）换成空模块：loadPattern 拿不到字典会直接 return，
 // 内联的 en-us 仍可用；表格不用断词，文档断词默认关闭。
@@ -13,12 +17,14 @@ const univerHyphenStub = {
 };
 
 // Starlink：把业务代码对 Tauri API 的 import 指到 src/starlink/*Shim.ts，
-// 由 shim 决定走本机还是目标机（invoke 由 Rust 侧拦截，这里只管 event/core/app/dialog）。
+// 桌面 Tauri 下由 shim 决定走本机还是目标机，纯浏览器 Web Starlink 模式下自动切到 WS 与 Web API。
 // 只改非 src/starlink/ 里的导入，让 shim 自己还能拿到真实模块。
 const starlinkShims: Record<string, string> = {
   "@tauri-apps/api/event": "src/starlink/eventShim.ts",
   "@tauri-apps/api/core": "src/starlink/coreShim.ts",
   "@tauri-apps/api/app": "src/starlink/appShim.ts",
+  "@tauri-apps/api/window": "src/starlink/windowShim.ts",
+  "@tauri-apps/api/webview": "src/starlink/webviewShim.ts",
   "@tauri-apps/plugin-dialog": "src/starlink/dialogShim.ts",
 };
 
@@ -37,6 +43,10 @@ const starlinkTauriShims = {
 const devPort = 5173;
 
 export default defineConfig({
+  base: webStarlinkBuild ? "./" : "/",
+  define: {
+    __NOVA_APP_VERSION__: JSON.stringify(pkg.version ?? "0.0.0"),
+  },
   plugins: [
     {
       name: "nova-dev-cache",
@@ -70,5 +80,6 @@ export default defineConfig({
   },
   build: {
     target: "es2022",
+    outDir: webStarlinkBuild ? "dist-web" : "dist",
   },
 });

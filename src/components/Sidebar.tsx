@@ -23,6 +23,7 @@ import {
   state,
 } from "../store";
 import { isSidebarCollapsed as collapsed, setSidebarCollapsed as setCollapsed, sidebarLayout, setSidebarLayout } from "../sidebarLayout";
+import { closeMobileNav, isMobileViewport, mobileNavOpen } from "../responsive";
 import { SessionSearchModal } from "./SessionSearchModal";
 import { isScratch, scratchParent, threadBadgeInfo } from "../utils";
 import { getThemeMeta, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme, nextTheme } from "../themes";
@@ -104,7 +105,28 @@ export function Sidebar(props: {
   };
   onCleanup(cancelHover);
   const [keyboardFocus, setKeyboardFocus] = createSignal(false);
-  const sidebarOpen = () => !collapsed() || hovered() || keyboardFocus() || !!menu() || !!tmenu() || !!mergeFor();
+  const sidebarOpen = () => (
+    isMobileViewport()
+      ? mobileNavOpen()
+      : (!collapsed() || hovered() || keyboardFocus() || !!menu() || !!tmenu() || !!mergeFor())
+  );
+  let drawerTouchStart: { x: number; y: number } | null = null;
+  const onDrawerTouchStart = (event: TouchEvent) => {
+    if (!isMobileViewport() || !mobileNavOpen() || event.touches.length !== 1) return;
+    drawerTouchStart = { x: event.touches[0].clientX, y: event.touches[0].clientY };
+  };
+  const onDrawerTouchEnd = (event: TouchEvent) => {
+    if (!drawerTouchStart || event.changedTouches.length !== 1) {
+      drawerTouchStart = null;
+      return;
+    }
+    const dx = event.changedTouches[0].clientX - drawerTouchStart.x;
+    const dy = event.changedTouches[0].clientY - drawerTouchStart.y;
+    drawerTouchStart = null;
+    if (dx < -56 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      closeMobileNav();
+    }
+  };
   const [version, setVersion] = createSignal("");
   const [versionButton, setVersionButton] = createSignal<HTMLButtonElement>();
   createEffect(versionButton, button => {
@@ -153,8 +175,12 @@ export function Sidebar(props: {
   const switchView = (view: typeof state.view) => {
     setView(view);
     closeThread();
+    closeMobileNav();
   };
-  const openHome = () => openNewSession();
+  const openHome = () => {
+    openNewSession();
+    closeMobileNav();
+  };
   const currentThemeMeta = () => getThemeMeta(state.theme);
   const upcomingThemeId = () => nextTheme(state.theme, state.settings?.relayToken);
   const upcomingThemeMeta = () => getThemeMeta(upcomingThemeId());
@@ -184,6 +210,7 @@ export function Sidebar(props: {
 
   const [searchOpen, setSearchOpen] = createSignal(false);
   const openHistoryThread = async (id: string) => {
+    closeMobileNav();
     setView("home");
     // 打开时若链上仍有其它阶段未读，仅消费一条未读（聚合徽标 -1）；本 stage 自身清零。
     if (state.unreadTurns[id] && chainUnreadTurns(threadOf(id)) > 1) {
@@ -623,10 +650,13 @@ export function Sidebar(props: {
 
   return (
     <div
-      class={["sidebar-shell", { collapsed: collapsed(), "is-open": sidebarOpen() }]}
-      onPointerLeave={() => { cancelHover(); setHovered(false); }}
+      class={["sidebar-shell", { collapsed: !isMobileViewport() && collapsed(), "is-open": sidebarOpen(), "mobile-drawer": isMobileViewport() }]}
+      onPointerLeave={() => { if (!isMobileViewport()) { cancelHover(); setHovered(false); } }}
     >
-      <Show when={collapsed()}>
+      <Show when={isMobileViewport() && mobileNavOpen()}>
+        <div class="mobile-drawer-backdrop" aria-hidden="true" onClick={closeMobileNav} />
+      </Show>
+      <Show when={!isMobileViewport() && collapsed()}>
         <nav class="sidebar-rail" aria-label="快捷导航"
           onPointerMove={(e) => {
             // 快速移入可能跳过窄边；空白区域都可展开，快捷按钮仍独立操作。
@@ -690,14 +720,85 @@ export function Sidebar(props: {
       id="main-sidebar"
       class="sidebar"
       inert={!sidebarOpen()}
-      onPointerEnter={() => setHovered(true)}
-      onFocusIn={(e) => setKeyboardFocus(e.target.matches(":focus-visible"))}
+      onPointerEnter={() => { if (!isMobileViewport()) setHovered(true); }}
+      onTouchStart={onDrawerTouchStart}
+      onTouchEnd={onDrawerTouchEnd}
+      onFocusIn={(e) => { if (!isMobileViewport()) setKeyboardFocus(e.target.matches(":focus-visible")); }}
       onFocusOut={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setKeyboardFocus(false);
+        if (!isMobileViewport() && !e.currentTarget.contains(e.relatedTarget as Node | null)) setKeyboardFocus(false);
       }}
     >
       <div class="sidebar-head">
-        <Show when={titlebarTabs()} keyed>{(mount) => <Portal mount={mount}>
+        <Show when={isMobileViewport()}>
+          <div class="mobile-sidebar-head">
+            <div class="mobile-sidebar-brand">
+              <IconNovaMark size={20} class="brand-icon" />
+              <span class="brand-name">Nova</span>
+              <Show when={version()}>
+                <span class="mobile-sidebar-version">v{version()}</span>
+              </Show>
+              <span class="brand-spacer" />
+              <Show when={state.inbox.length > 0}>
+                <button
+                  type="button"
+                  class="head-badge alert"
+                  title={`收到 ${state.inbox.length} 个 Flow`}
+                  onClick={() => { closeMobileNav(); props.onOpenInbox(); }}
+                >
+                  <IconBell size={14} />
+                  <span class="badge-count">{state.inbox.length}</span>
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="sidebar-head-toggle sidebar-head-search"
+                title="搜索会话"
+                aria-label="搜索会话"
+                onClick={() => { closeMobileNav(); setSearchOpen(true); }}
+              >
+                <IconSearch size={15} />
+              </button>
+              <button
+                type="button"
+                class="sidebar-head-toggle"
+                title="关闭导航栏"
+                aria-label="关闭导航栏"
+                onClick={closeMobileNav}
+              >
+                <IconX size={16} />
+              </button>
+            </div>
+            <nav class="mobile-mode-tabs" aria-label="主区域">
+              <button
+                type="button"
+                class={["mobile-mode-tab", { active: !!state.currentId || state.view === "home" }]}
+                onClick={() => { if (!state.currentId && state.view !== "home") setView("home"); closeMobileNav(); }}
+              >
+                <IconChat size={14} />
+                <span>对话</span>
+              </button>
+              <button
+                type="button"
+                class={["mobile-mode-tab", { active: !state.currentId && state.view === "schedule" }]}
+                onClick={() => switchView("schedule")}
+              >
+                <IconCalendar size={14} />
+                <span>日程</span>
+              </button>
+              <Show when={state.settings?.knowledgeGraphEnabled}>
+                <button
+                  type="button"
+                  class={["mobile-mode-tab", { active: !state.currentId && (state.view === "knowledge" || state.view === "jianpu") }]}
+                  onClick={() => switchView("knowledge")}
+                >
+                  <IconClue size={14} />
+                  <span>知识图谱</span>
+                </button>
+              </Show>
+            </nav>
+          </div>
+        </Show>
+        <Show when={!isMobileViewport() && titlebarTabs()} keyed>{(mount) => <Portal mount={mount}>
         <nav class="mode-seg secondary" aria-label="主区域">
           <button
             type="button"
@@ -730,7 +831,7 @@ export function Sidebar(props: {
           </Show>
         </nav>
         </Portal>}</Show>
-        <Show when={titlebarSide()} keyed>{(mount) => <Portal mount={mount}>
+        <Show when={!isMobileViewport() && titlebarSide()} keyed>{(mount) => <Portal mount={mount}>
         <div class="brand">
           <IconNovaMark size={20} class="brand-icon" />
           <div class="brand-text">
@@ -971,11 +1072,11 @@ export function Sidebar(props: {
 
       <div class="sidebar-foot">
         <div class="sidebar-foot-actions">
-          <button class="settings-btn" onClick={props.onOpenSettings}>
+          <button class="settings-btn" onClick={() => { closeMobileNav(); props.onOpenSettings(); }}>
             <IconGear size={15} />
             设置
           </button>
-          <button class="settings-btn" onClick={props.onOpenAchievements}>
+          <button class="settings-btn" onClick={() => { closeMobileNav(); props.onOpenAchievements(); }}>
             <IconTrophy size={15} />
             成就
             <Show when={state.unseenAchievementIds.length > 0}>

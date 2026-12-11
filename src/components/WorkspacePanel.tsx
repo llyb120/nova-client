@@ -9,6 +9,7 @@ import WorkspaceGit from "./WorkspaceGit";
 import { api } from "../ipc";
 import { state, ensureHistoryItems } from "../store";
 import { isFileDropBlocked, workspaceFileDropTarget } from "../utils";
+import { isMobileViewport } from "../responsive";
 import { workspaceLayout, setWorkspaceLayout, type WorkspaceMode } from "../workspaceLayout";
 import { collectWorkspaceArtifacts } from "../workspaceArtifacts";
 import { localImagePath } from "../transcriptImage";
@@ -397,7 +398,14 @@ export default function WorkspacePanel(props: { threadId: string; request: { pat
                 e.preventDefault(); setExpanded(old => { const next = new Set(old); if (e.key === 'ArrowRight') next.add(entry.path); else next.delete(entry.path); return next; });
               }
             }}
-            onClick={() => entry.directory ? setExpanded(old => { const next = new Set(old); if (next.has(entry.path)) next.delete(entry.path); else next.add(entry.path); return next; }) : void open(entry.path)}>
+            onClick={() => {
+              if (entry.directory) {
+                setExpanded(old => { const next = new Set(old); if (next.has(entry.path)) next.delete(entry.path); else next.add(entry.path); return next; });
+              } else {
+                void open(entry.path);
+                if (isMobileViewport()) setBrowse(false);
+              }
+            }}>
             <span class="workspace-tree-chevron"><Show when={entry.directory}><IconChevron size={14} open={expanded().has(entry.path)} /></Show></span><FileIcon path={entry.path} directory={entry.directory} /><span>{entry.name}</span>
           </button>
           <Show when={entry.directory && expanded().has(entry.path)}><Directory path={entry.path} depth={props.depth + 1} /></Show>

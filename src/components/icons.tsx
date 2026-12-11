@@ -21,6 +21,7 @@ function svg(d: JSX.Element, p: P, viewBox = "0 0 24 24") {
 }
 
 export const IconPlus = (p: P) => svg(<path d="M12 5v14M5 12h14" />, p);
+export const IconMenu = (p: P) => svg(<path d="M4 7h16M4 12h16M4 17h16" />, p);
 export const IconFolder = (p: P) =>
   svg(<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />, p);
 export const IconGear = (p: P) =>

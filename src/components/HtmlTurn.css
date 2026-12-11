@@ -597,3 +597,6 @@
 .ht-large-markdown .markdown .md-seg > :is(p, ul, ol, blockquote, table, .codeblock) { content-visibility: auto; contain-intrinsic-size: auto 24px; }
 @media (hover: none) { .ht-user-actions { opacity: 1; } .html-turn .codeblock .code-copy { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .ht-spinner { animation: none; } }
+:root[data-mobile="1"] .ht-user { padding: 14px 0 10px; }
+:root[data-mobile="1"] .ht-user-column { max-width: 90%; }
+:root[data-mobile="1"] .ht-user-bubble { padding: 9px 13px; }

@@ -14,8 +14,11 @@ import { Sidebar } from "./components/Sidebar";
 import { SignatureSplash } from "./components/SignatureSplash";
 import { UpdateModal } from "./components/UpdateModal";
 import { TitleBar } from "./components/TitleBar";
+import { WebDialogHost } from "./components/WebDialogHost";
 import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
+import { isMobileViewport } from "./responsive";
+import { isWebStarlinkMode } from "./starlink/env";
 import { scenesReady } from "./types";
 import { selectedChatText } from "./chatSelection";
 import { closeThread, dismissToast, initStore, openNewSession, openNextUnreadThread, setTheme, setView, state, toastPayloadSignal, type ToastPayload } from "./store";
@@ -215,12 +218,33 @@ export default function App() {
     }
   });
 
+  // 同步移动端浏览器地址栏/状态栏 theme-color
+  createEffect(() => state.theme, () => {
+    if (typeof document === "undefined") return;
+    queueMicrotask(() => {
+      const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta && bg) meta.setAttribute("content", bg);
+    });
+  });
+
+  const mobileViewTitle = () => {
+    if (state.currentId) return "";
+    if (state.view === "schedule") return "日程";
+    if (state.view === "knowledge" || state.view === "jianpu") return "知识图谱";
+    return "Nova";
+  };
+
   return (
-    <div class={{ app: true, "app-in-session": Boolean(state.currentId) }}>
+    <div class={{ app: true, "app-in-session": Boolean(state.currentId), "app-mobile": isMobileViewport(), "app-web": isWebStarlinkMode() }}>
       {/* 全局星野：整扇窗口一张画布，压在应用层之下，暗色主题才出银河 */}
       <SkyBackdrop />
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
-      <TitleBar onOpenStarlinkSettings={() => openSettings("starlink")} />
+      <TitleBar
+        onOpenStarlinkSettings={() => openSettings("starlink")}
+        mobileTitle={mobileViewTitle()}
+        onMobileNewSession={() => openNewSession()}
+      />
       <div class="app-body">
         <Sidebar
         onOpenSettings={() => openSettings()}
@@ -305,6 +329,7 @@ export default function App() {
       </Show>
       <RoamRequestModal />
       <RemoteDirPickerModal />
+      <WebDialogHost />
       <UpdateModal show={showUpdate()} onClose={() => setShowUpdate(false)} />
       <SignatureSplash />
       <AppToast />

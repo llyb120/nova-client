@@ -28,6 +28,7 @@ import {
   prepareTerminalPromptWithDelegateBrief,
   resetBriefSentRevision,
 } from "../orchestrator";
+import { isMobileViewport } from "../responsive";
 import { hasTerminalDraft } from "../promptDraft";
 import {
   modelChoices,
@@ -1435,11 +1436,20 @@ export default function TerminalSessionView(props: { threadId: string }) {
         </header>
       </TitleBarPortal>
       <div class="chat-shell">
-        <div ref={workspaceRef} class={["terminal-agy-workspace", { "split-open": showWorldline() }]}>
+        <div
+          ref={workspaceRef}
+          class={[
+            "terminal-agy-workspace",
+            {
+              "split-open": showWorldline(),
+              "mobile-show-worldline": isMobileViewport() && showWorldline(),
+            },
+          ]}
+        >
           <Show when={showComposer()}>
             <section
               class="terminal-agy-pane"
-              style={{ width: showWorldline() ? `${(splitRatio() * 100).toFixed(2)}%` : undefined }}
+              style={{ width: showWorldline() && !isMobileViewport() ? `${(splitRatio() * 100).toFixed(2)}%` : undefined }}
               aria-label={showWorldline() ? `${cliDisplayName()} 对话式世界线` : undefined}
             >
               <Show when={showWorldline()}>

@@ -65,3 +65,13 @@
 :root[data-theme="nyanko-dark"] .html-transcript .transcript-search-hit,
 :root[data-theme="kid-dark"] .html-transcript .transcript-search-hit,
 :root[data-theme="haibara-light"] .html-transcript .transcript-search-hit { outline-color: color-mix(in srgb, var(--accent) 62%, var(--seal)); border-radius: 6px; }
+:root[data-mobile="1"] .html-transcript {
+  scrollbar-gutter: auto;
+  -webkit-overflow-scrolling: touch;
+}
+:root[data-mobile="1"] .html-transcript-row {
+  padding: 0 12px;
+}
+:root[data-mobile="1"] .html-transcript-empty {
+  padding: 18px 12px;
+}

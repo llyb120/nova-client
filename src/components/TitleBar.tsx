@@ -2,9 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { Portal, type JSX } from "@solidjs/web";
+import { isMobileViewport, mobileNavOpen, toggleMobileNav } from "../responsive";
 import { isSidebarCollapsed } from "../sidebarLayout";
 import { disconnectStarlink, starlinkStatus } from "../starlink/bridge";
-import { IconX } from "./icons";
+import { IconMenu, IconPlus, IconX } from "./icons";
 
 const appWindow = getCurrentWindow();
 
@@ -44,10 +45,16 @@ export function TitleBarPortal(props: { children: JSX.Element }) {
 }
 
 /** 自定义标题栏：左列承接侧栏品牌行（Sidebar Portal），右侧承接当前会话头部（ChatView Portal）。 */
-export function TitleBar(props: { onOpenStarlinkSettings?: () => void }) {
+export function TitleBar(props: {
+  onOpenStarlinkSettings?: () => void;
+  mobileTitle?: string;
+  onMobileNewSession?: () => void;
+}) {
   const [maximized, setMaximized] = createSignal(false);
+  const isWebShell = () => typeof document !== "undefined" && document.documentElement.dataset.web === "1";
 
   onSettled(() => {
+    if (isWebShell()) return;
     let active = true;
     const syncMaximized = () => {
       void appWindow.isMaximized().then(value => {
@@ -63,10 +70,12 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void }) {
   });
 
   const toggleMaximize = async () => {
+    if (isWebShell()) return;
     await appWindow.toggleMaximize();
     setMaximized(await appWindow.isMaximized());
   };
   const startDragging = async () => {
+    if (isWebShell()) return;
     try {
       await invoke<void>("start_window_drag");
     } catch {
@@ -80,6 +89,7 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void }) {
   const DRAG_THRESHOLD_PX = 3;
   let dragOrigin: { x: number; y: number } | null = null;
   const handleDown = (event: MouseEvent) => {
+    if (isWebShell() || isMobileViewport()) return;
     if (event.button !== 0 || isInteractive(event.target)) return;
     // 捕获阶段统一接管标题/目录/空白，避免文字选择与局部处理器抢先。
     event.preventDefault();
@@ -101,12 +111,14 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void }) {
   };
   const handleUp = () => { dragOrigin = null; };
   const handleDoubleClick = (event: MouseEvent) => {
+    if (isWebShell() || isMobileViewport()) return;
     if (event.button !== 0 || isInteractive(event.target)) return;
     if (event.target instanceof Element && event.target.closest(".chat-title")) return;
     void toggleMaximize();
   };
   let titlebarElement: HTMLElement | undefined;
   onSettled(() => {
+    if (isWebShell()) return;
     titlebarElement?.addEventListener("mousedown", handleDown, true);
     // 第一次移动可能已经离开标题栏，仍应把这次手势交给原生拖动。
     window.addEventListener("mousemove", handleMove, true);
@@ -131,11 +143,38 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void }) {
       ref={titlebarElement}
       class="window-titlebar"
     >
+      <Show when={isMobileViewport()}>
+        <button
+          type="button"
+          class="mobile-nav-btn"
+          title={mobileNavOpen() ? "关闭导航栏" : "打开导航栏"}
+          aria-label={mobileNavOpen() ? "关闭导航栏" : "打开导航栏"}
+          aria-controls="main-sidebar"
+          aria-expanded={mobileNavOpen() ? "true" : "false"}
+          onClick={toggleMobileNav}
+        >
+          <IconMenu size={19} />
+        </button>
+      </Show>
       <div ref={setTitlebarSide} class={["titlebar-side", { collapsed: isSidebarCollapsed() }]} />
       <div class="titlebar-main">
         <div ref={setTitlebarTabs} class="titlebar-tabs" />
+        <Show when={isMobileViewport() && props.mobileTitle}>
+          <span class="mobile-titlebar-label">{props.mobileTitle}</span>
+        </Show>
         <div ref={titlebarHost} class="titlebar-view" />
         <div ref={setTitlebarView} class="titlebar-staging" aria-hidden="true" inert />
+        <Show when={isMobileViewport() && props.mobileTitle && props.onMobileNewSession}>
+          <button
+            type="button"
+            class="mobile-new-btn"
+            title="新对话"
+            aria-label="新对话"
+            onClick={() => props.onMobileNewSession?.()}
+          >
+            <IconPlus size={18} />
+          </button>
+        </Show>
         {/* Starlink 激活时：一眼看出「现在操作的是别人的电脑」，并且随时能断开回本机。 */}
         <Show when={starlinkStatus().active}>
           <button

@@ -193,3 +193,53 @@
 :root[data-theme="nyanko-dark"] .workspace-tab.active,
 :root[data-theme="kid-dark"] .workspace-tab.active,
 :root[data-theme="haibara-light"] .workspace-tab.active { border-color: color-mix(in srgb, var(--accent) 34%, var(--border-light)); box-shadow: inset 0 2px 0 var(--accent), var(--shadow-sm); }
+
+/* 移动端全屏工作区覆盖层：单行可横滑页签、文件树与预览分屏切换 */
+:root[data-mobile="1"] .workspace-panel {
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  max-width: 100%;
+  min-width: 0;
+  z-index: 45;
+  border-left: 0;
+  background: var(--bg);
+}
+:root[data-mobile="1"] .workspace-resize,
+:root[data-mobile="1"] .workspace-tree-resize {
+  display: none;
+}
+:root[data-mobile="1"] .workspace-panel .workspace-modes {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  gap: 4px;
+  padding: 6px 8px;
+}
+:root[data-mobile="1"] .workspace-panel .workspace-modes::-webkit-scrollbar { display: none; }
+:root[data-mobile="1"] .workspace-panel .workspace-modes > button {
+  flex: 0 0 auto;
+  padding-inline: 10px;
+  min-height: 32px;
+}
+:root[data-mobile="1"] .workspace-panel .workspace-modes > .workspace-panel-close {
+  flex: 0 0 34px;
+  margin-left: auto;
+}
+:root[data-mobile="1"] .workspace-explorer {
+  position: relative;
+}
+:root[data-mobile="1"] .workspace-picker {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  flex: none;
+  width: 100%;
+}
+:root[data-mobile="1"] .workspace-panel .workspace-file {
+  min-height: 36px;
+  padding: 6px 10px;
+}
+:root[data-mobile="1"] .workspace-editor {
+  font-size: 16px;
+}

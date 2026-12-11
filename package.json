@@ -7,6 +7,8 @@
     "dev": "vite",
     "dev:tauri": "vite",
     "build": "vite build",
+    "build:web": "node scripts/build-web-starlink.mjs",
+    "starlink:web": "node scripts/starlink-web-server.mjs",
     "check": "tsc --noEmit",
     "preview": "vite preview",
     "tauri": "tauri",
@@ -23,7 +25,8 @@
     "test:chat-html": "node scripts/transcript-heights.test.mjs && node scripts/html-turn.test.mjs && node scripts/html-prompt-image.test.mjs && node scripts/html-turn-images.test.mjs && node scripts/html-prompt-text.test.mjs && node scripts/markdown-chunks.test.mjs && node scripts/html-transcript.test.mjs",
     "test:solid": "node --test scripts/solid-owner.test.mjs scripts/usage-stats-panel.test.mjs scripts/schedule-view.test.mjs scripts/session-switch.test.mjs scripts/fork-thread.test.mjs scripts/session-export.test.mjs scripts/prompt-draft.test.mjs scripts/prompt-queue.test.mjs scripts/history-loading.test.mjs scripts/output-rate.test.mjs scripts/html-prompt-image.test.mjs scripts/image-commands.test.mjs scripts/tool-completion-switch.test.mjs scripts/titlebar-portal.test.mjs scripts/sidebar-version.test.mjs scripts/terminal-session-state.test.mjs && node --conditions=development --test scripts/session-switch.test.mjs scripts/terminal-session-state.test.mjs",
     "test:chat-scroll": "node scripts/html-transcript.test.mjs --renderer=html --only=scroll-hotpath",
-    "test:model-efforts": "node --test scripts/model-efforts.test.mjs"
+    "test:model-efforts": "node --test scripts/model-efforts.test.mjs",
+    "test:starlink-web": "node --test scripts/starlink-web.test.mjs && node scripts/responsive-mobile.test.mjs"
   },
   "devDependencies": {
     "@solidjs/signals": "2.0.0-rc.20",
