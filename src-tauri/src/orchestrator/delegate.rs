@@ -25,7 +25,7 @@ use crate::AppState;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -39,7 +39,7 @@ const PROGRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const CALLBACK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const CALLBACK_SLOW_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const CALLBACK_WAITER_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
 const CALLBACK_WAITER_SETTLE_POLL: Duration = Duration::from_millis(25);
 const CALLBACK_POST_DELIVERY_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -60,6 +60,8 @@ pub(crate) const SELF_PLANNING_TARGET_OVERRIDE_NOTE: &str =
     "严格按主模型给出的方案与步骤执行，不要自行重新规划。";
 
 static GLOBAL_APP: OnceLock<AppHandle> = OnceLock::new();
+// A closed then re-opened track must never match a still-pending callback from the old track.
+static NEXT_RUN_GENERATION: AtomicU64 = AtomicU64::new(1);
 static LYRA_SESSION_CONFIGS: OnceLock<RwLock<HashMap<String, SessionDelegateConfig>>> =
     OnceLock::new();
 static LYRA_FROZEN_TOOL_THREADS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -204,16 +206,27 @@ pub fn cleanup_deleted_threads(thread_ids: &[String]) {
     }
 }
 
-/// Returns the stable context token injected into Antigravity CLI PTY & ACP sessions
+/// Returns the stable context token injected into Antigravity ACP sessions
 /// so mid-session config edits take effect immediately with zero restart.
 pub fn thread_context_token(thread_id: &str) -> String {
     format!("thread:{}", thread_id.trim())
 }
 
-/// Extracts `<thread_id>` from a `"thread:<thread_id>"` context token.
+/// Multiple PTYs may resume the same thread. Carry the origin in the MCP transport context.
+pub(crate) fn terminal_context_token(thread_id: &str, pty_id: &str) -> String {
+    format!("pty:{pty_id}:{}", thread_id.trim())
+}
+
+fn terminal_context(token: &str) -> Option<(&str, &str)> {
+    let (pty, thread) = token.trim().strip_prefix("pty:")?.split_once(':')?;
+    (!pty.is_empty() && !thread.is_empty()).then_some((pty, thread))
+}
+
 pub(crate) fn parse_thread_context_token(token: &str) -> Option<String> {
-    let trimmed = token.trim();
-    let rest = trimmed.strip_prefix("thread:")?.trim();
+    if let Some((_, thread)) = terminal_context(token) {
+        return Some(thread.to_owned());
+    }
+    let rest = token.trim().strip_prefix("thread:")?.trim();
     (!rest.is_empty()).then(|| rest.to_string())
 }
 
@@ -989,6 +1002,9 @@ impl OrchestratorRuntime {
                     &arguments,
                     commander_thread_id.as_deref(),
                     session_config.as_ref(),
+                    context_token_header.as_deref().and_then(terminal_context)
+                        .filter(|(_, tid)| Some(*tid) == commander_thread_id.as_deref())
+                        .map(|(pty, _)| pty.to_owned()),
                     client_request_id.as_deref(),
                     progress_tx,
                     cancelled,
@@ -1154,6 +1170,7 @@ impl OrchestratorRuntime {
         arguments: &Value,
         commander_thread_id: Option<&str>,
         session_config: Option<&SessionDelegateConfig>,
+        commander_pty: Option<String>,
         client_request_id: Option<&str>,
         progress_tx: Option<mpsc::UnboundedSender<String>>,
         cancelled: Option<Arc<AtomicBool>>,
@@ -1598,8 +1615,9 @@ impl OrchestratorRuntime {
             let eff_model = resolved_model.clone().unwrap_or_default();
             let act_id = uuid::Uuid::new_v4().to_string();
             let act_started = now_ms();
+            let generation = NEXT_RUN_GENERATION.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = watch::channel(RunSignal {
-                generation: 1,
+                generation,
                 running: true,
                 cancelled: false,
                 launch_error: None,
@@ -1617,7 +1635,7 @@ impl OrchestratorRuntime {
                     last_start_item_id: 0,
                     last_started_at: Instant::now(),
                     turns: 1,
-                    generation: 1,
+                    generation,
                     background,
                     notify_on_complete,
                     result_delivered: false,
@@ -1634,7 +1652,7 @@ impl OrchestratorRuntime {
                 alias,
                 name,
                 0,
-                1,
+                generation,
                 tx,
                 rx,
                 1u32,
@@ -1859,6 +1877,7 @@ impl OrchestratorRuntime {
 
             if !cmd_tid_bg.is_empty() && rt_bg.can_still_notify(&tid_bg, generation) {
                 let callback_payload = BackgroundCallbackPayload {
+                    commander_pty,
                     target_name: name_bg,
                     target_alias: alias_bg,
                     status,
@@ -2401,7 +2420,7 @@ impl OrchestratorRuntime {
         entry.last_start_item_id = last_item_id;
         entry.last_started_at = Instant::now();
         entry.turns += 1;
-        entry.generation += 1;
+        entry.generation = NEXT_RUN_GENERATION.fetch_add(1, Ordering::Relaxed);
         entry.background = background;
         entry.notify_on_complete = notify_on_complete;
         entry.result_delivered = false;
@@ -2629,6 +2648,7 @@ impl OrchestratorRuntime {
 }
 
 struct BackgroundCallbackPayload {
+    commander_pty: Option<String>,
     target_name: String,
     target_alias: String,
     status: DelegationStatus,
@@ -2638,7 +2658,7 @@ struct BackgroundCallbackPayload {
     started_config_revision: u64,
 }
 
-/// Waits for the commander session to become idle (up to `CALLBACK_WAIT_TIMEOUT`), atomically
+/// Waits for the commander session to become idle while this generation is pending, atomically
 /// claims `result_delivered = true` (skipping if already read via `status`/`read`), and delivers
 /// the `[后台委派已完成]` notification cleanly to either a live CLI PTY or a normal AI thread.
 async fn deliver_background_completion_callback(
@@ -2659,7 +2679,7 @@ async fn deliver_background_completion_callback(
     }
 
     enum DeliveryTarget {
-        LiveTerminal(crate::workspace_terminal::TerminalManager),
+        LiveTerminal(String, Arc<crate::workspace_terminal::Session>),
         AiThread,
     }
 
@@ -2676,22 +2696,13 @@ async fn deliver_background_completion_callback(
         if !rt.can_still_notify(&driven_thread_id, generation) {
             return;
         }
-        let remaining = CALLBACK_WAIT_TIMEOUT.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            eprintln!(
-                "[orchestrator] 后台委派回调等待指挥会话空闲超时 ({commander_thread_id})，已跳过"
-            );
-            return;
-        }
-
-        // Serialize callback delivery per commander so multiple finishing background tasks
-        // deliver one turn at a time without colliding on the PTY or ACP run reservation.
-        let Ok(cmd_guard) = tokio::time::timeout(remaining, cmd_lock.lock()).await else {
-            eprintln!(
-                "[orchestrator] 后台委派回调等待指挥会话空闲超时 ({commander_thread_id})，已跳过"
-            );
-            return;
+        // A busy commander or a reclaimed CLI tab can take minutes to become ready again.
+        let retry_interval = if start.elapsed() < Duration::from_secs(120) {
+            CALLBACK_POLL_INTERVAL
+        } else {
+            CALLBACK_SLOW_POLL_INTERVAL
         };
+        let cmd_guard = cmd_lock.lock().await;
 
         if !rt.can_still_notify(&driven_thread_id, generation) {
             return;
@@ -2725,32 +2736,17 @@ async fn deliver_background_completion_callback(
                 return;
             }
             CommanderKind::Terminal => {
-                let terminals = state.terminals.clone();
-                let ready = terminals.has_live_session_for_thread(&commander_thread_id)
-                    && matches!(
-                        terminals.thread_phase(&commander_thread_id),
-                        Some(crate::workspace_terminal::AgyAgentPhase::Idle)
-                    );
-                ready.then_some(DeliveryTarget::LiveTerminal(terminals))
+                state.terminals.idle_callback_pty(&commander_thread_id, payload.commander_pty.as_deref())
+                    .map(|(id, session)| DeliveryTarget::LiveTerminal(id, session))
             }
             CommanderKind::Ai { ready } => ready.then_some(DeliveryTarget::AiThread),
         };
 
         let Some(target) = probe else {
             drop(cmd_guard);
-            if start.elapsed() >= CALLBACK_WAIT_TIMEOUT {
-                eprintln!(
-                    "[orchestrator] 后台委派回调等待指挥会话空闲超时 ({commander_thread_id})，已跳过"
-                );
-                return;
-            }
-            tokio::time::sleep(CALLBACK_POLL_INTERVAL).await;
+            tokio::time::sleep(retry_interval).await;
             continue;
         };
-
-        if !rt.claim_callback_delivery(&driven_thread_id, generation) {
-            return;
-        }
 
         let live_config = rt.get_session_config(&commander_thread_id);
         let active_threads = if live_config.as_ref().is_some_and(|c| c.enabled) {
@@ -2775,25 +2771,26 @@ async fn deliver_background_completion_callback(
         );
 
         match target {
-            DeliveryTarget::LiveTerminal(terminals) => {
-                match crate::remote::remote_terminal_ask::write_prompt_to_live_thread(
-                    &terminals,
+            DeliveryTarget::LiveTerminal(pty_id, session) => {
+                match crate::remote::remote_terminal_ask::write_callback_to_pty(
+                    &state.terminals,
                     &commander_thread_id,
+                    &pty_id,
+                    &session,
                     &message,
-                )
-                .await
-                {
-                    Ok(()) => {
+                    || rt.claim_callback_delivery(&driven_thread_id, generation),
+                ).await {
+                    Ok(false) => {
+                        drop(cmd_guard);
+                        tokio::time::sleep(retry_interval).await;
+                        continue;
+                    }
+                    Ok(true) => {
                         // Hold `cmd_guard` briefly until the PTY transitions off `Idle` so a second
                         // queued callback waits for this turn instead of writing concurrently.
                         let handoff_start = Instant::now();
                         while handoff_start.elapsed() < CALLBACK_POST_DELIVERY_SETTLE_TIMEOUT {
-                            if !terminals.has_live_session_for_thread(&commander_thread_id)
-                                || !matches!(
-                                    terminals.thread_phase(&commander_thread_id),
-                                    Some(crate::workspace_terminal::AgyAgentPhase::Idle)
-                                )
-                            {
+                            if !state.terminals.pty_is_idle(&pty_id) {
                                 break;
                             }
                             tokio::time::sleep(CALLBACK_POST_DELIVERY_POLL).await;
@@ -2808,6 +2805,9 @@ async fn deliver_background_completion_callback(
                 return;
             }
             DeliveryTarget::AiThread => {
+                if !rt.claim_callback_delivery(&driven_thread_id, generation) {
+                    return;
+                }
                 match crate::dispatch_prompt(
                     &app,
                     commander_thread_id.clone(),
@@ -2836,13 +2836,7 @@ async fn deliver_background_completion_callback(
                     Err(err) if is_retryable_callback_busy_error(&err) => {
                         rt.release_callback_delivery(&driven_thread_id, generation);
                         drop(cmd_guard);
-                        if start.elapsed() >= CALLBACK_WAIT_TIMEOUT {
-                            eprintln!(
-                                "[orchestrator] 后台委派回调等待指挥会话空闲超时 ({commander_thread_id})，已跳过"
-                            );
-                            return;
-                        }
-                        tokio::time::sleep(CALLBACK_POLL_INTERVAL).await;
+                        tokio::time::sleep(retry_interval).await;
                         continue;
                     }
                     Err(err) => {

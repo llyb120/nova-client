@@ -455,6 +455,10 @@ mod tests {
         );
         assert_eq!(parse_thread_context_token("thread:   "), None);
         assert_eq!(parse_thread_context_token("orch-legacy-token"), None);
+        let pty = super::delegate::terminal_context_token("tid-abc-123", "pty-5");
+        assert_eq!(resolve_commander_thread_id(&json!({}), Some(&pty), None).as_deref(), Some("tid-abc-123"));
+        assert_eq!(parse_thread_context_token("pty::tid"), None);
+        assert_eq!(parse_thread_context_token("pty:session:"), None);
 
         // 1. Explicit args["context_token"] overrides header & direct_thread_id
         assert_eq!(

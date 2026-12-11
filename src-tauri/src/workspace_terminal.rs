@@ -47,7 +47,7 @@ struct Flow {
     closed: bool,
     reaped: bool,
 }
-struct Session {
+pub(crate) struct Session {
     thread_id: Option<String>,
     cli_kind: Option<TerminalCliKind>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -111,10 +111,10 @@ impl Session {
         flow.pending = flow.pending.saturating_sub(bytes);
         self.ready.notify_all();
     }
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
-    fn write_bytes(&self, data: &[u8]) -> Result<(), String> {
+    pub(crate) fn write_bytes(&self, data: &[u8]) -> Result<(), String> {
         if self.is_closed() {
             return Err("终端已关闭".into());
         }
@@ -266,6 +266,20 @@ pub struct TerminalCliRuntimeState {
     pub has_swarm: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_label: Option<String>,
+}
+
+// If the origin was reclaimed (or is a legacy CLI), only an unambiguous replacement is safe.
+fn select_callback_pty<'a>(live: impl Iterator<Item = &'a str>, origin: Option<&str>) -> Option<&'a str> {
+    let mut count = 0;
+    let mut candidate = None;
+    for id in live {
+        if Some(id) == origin {
+            return Some(id);
+        }
+        count += 1;
+        candidate = Some(id);
+    }
+    candidate.filter(|_| count == 1)
 }
 
 #[derive(Clone, Default)]
@@ -557,6 +571,26 @@ impl TerminalManager {
         map.values()
             .any(|s| s.thread_id.as_deref() == Some(thread_id) && !s.is_closed())
     }
+    pub(crate) fn idle_callback_pty(
+        &self,
+        thread_id: &str,
+        origin: Option<&str>,
+    ) -> Option<(String, Arc<Session>)> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let live = sessions.iter()
+            .filter(|(_, s)| s.thread_id.as_deref() == Some(thread_id) && s.cli_kind.is_some() && !s.is_closed())
+            .map(|(id, _)| id.as_str());
+        let id = select_callback_pty(live, origin)?;
+        let target = (id.to_owned(), sessions.get(id)?.clone());
+        drop(sessions);
+        self.pty_is_idle(&target.0).then_some(target)
+    }
+
+    pub(crate) fn pty_is_idle(&self, id: &str) -> bool {
+        self.agy_states.lock().unwrap_or_else(|e| e.into_inner())
+            .get(id).is_some_and(|s| s.phase == AgyAgentPhase::Idle)
+    }
+
     pub fn write_to_thread(&self, thread_id: &str, data: &[u8]) -> Result<(), String> {
         let session = self
             .live_session_for_thread(thread_id)
@@ -6296,7 +6330,7 @@ pub async fn terminal_create(
         .as_deref()
         .map(str::trim)
         .filter(|tid| !tid.is_empty())
-        .map(crate::orchestrator::thread_context_token);
+        .map(|tid| crate::orchestrator::delegate::terminal_context_token(tid, &id));
 
     let manager_ref = manager.inner().clone();
     let id_for_spawn = id.clone();
@@ -8568,6 +8602,19 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             extract_agy_log_phase_signal("AskQuestion cancelled by user\n", true),
             Some(AgyAgentPhase::Idle)
         );
+    }
+
+    #[test]
+    fn delegate_callback_prefers_origin_and_never_guesses_between_terminals() {
+        let live = ["another", "origin", "third"];
+        for id in live {
+            assert_eq!(select_callback_pty(live.into_iter(), Some(id)), Some(id));
+        }
+        assert_eq!(select_callback_pty(live.into_iter(), None), None);
+        assert_eq!(select_callback_pty(live.into_iter(), Some("closed")), None);
+        assert_eq!(select_callback_pty(["resumed"].into_iter(), Some("closed")), Some("resumed"));
+        assert_eq!(select_callback_pty(["legacy"].into_iter(), None), Some("legacy"));
+        assert_eq!(select_callback_pty([].into_iter(), Some("closed")), None);
     }
 
     #[test]

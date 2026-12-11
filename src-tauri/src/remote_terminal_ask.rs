@@ -863,14 +863,32 @@ pub(crate) async fn execute_key_steps_on_thread(
     .await
 }
 
-/// 将普通提示词以 ConPTY 安全软换行分块直写到已运行的 CLI PTY，并在短暂稳定延迟后发送回车。
-#[allow(dead_code)]
-pub(crate) async fn write_prompt_to_live_thread(
+/// `Ok(false)` means no bytes were written; after any write error replay is unsafe.
+pub(crate) async fn write_callback_to_pty(
     terminals: &TerminalManager,
     thread_id: &str,
+    pty_id: &str,
+    session: &crate::workspace_terminal::Session,
     payload: &str,
+    claim_delivery: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let lock = thread_write_lock(thread_id);
+    let _guard = lock.lock().await;
+    if session.is_closed() || !terminals.pty_is_idle(pty_id) || !claim_delivery() {
+        return Ok(false);
+    }
+    submit_prompt_with(payload, |bytes| session.write_bytes(bytes)).await?;
+    Ok(true)
+}
+
+async fn submit_prompt_with(
+    payload: &str,
+    mut write: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    write_prompt_with_images_to_live_thread(terminals, thread_id, payload, &[], &[]).await
+    write_text_chunks_with(payload, cfg!(windows), &mut write).await?;
+    let settle_ms = (100 + (payload.len() / 2000) * 20).min(240) as u64;
+    sleep(Duration::from_millis(settle_ms)).await;
+    write(KEY_ENTER)
 }
 
 /// 将带图片的提示词直写到已运行的反重力 CLI PTY：
@@ -909,15 +927,7 @@ pub(crate) async fn write_prompt_with_images_to_live_thread(
     if !paste_res.pasted_paths.is_empty() {
         sleep(Duration::from_millis(120)).await;
     }
-    if !payload.is_empty() {
-        write_text_chunks_with(&payload, cfg!(windows), |bytes| {
-            terminals.write_to_thread(thread_id, bytes)
-        })
-        .await?;
-    }
-    let settle_ms = (100 + (payload.len() / 2000) * 20).min(240) as u64;
-    sleep(Duration::from_millis(settle_ms)).await;
-    terminals.write_to_thread(thread_id, KEY_ENTER)
+    submit_prompt_with(&payload, |bytes| terminals.write_to_thread(thread_id, bytes)).await
 }
 
 /// 向运行中的 CLI 终端发送 `esc_count` 次 Esc（多题 `ask_question` 需逐题取消）。
