@@ -2,7 +2,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { titlebarSide, titlebarTabs } from "./TitleBar";
+import { titlebarSide } from "./TitleBar";
 import { api } from "../ipc";
 import { chainGroupAnchor, latestFireStage } from "../threadDisplay";
 import type { TerminalMenuItem, ThreadMeta, Worktree } from "../types";
@@ -17,7 +17,6 @@ import {
   openNewSession,
   openThread,
   runningTaskChains,
-  setTheme,
   setUnreadTurns,
   setView,
   state,
@@ -25,10 +24,8 @@ import {
 import { isSidebarCollapsed as collapsed, setSidebarCollapsed as setCollapsed, sidebarLayout, setSidebarLayout } from "../sidebarLayout";
 import { SessionSearchModal } from "./SessionSearchModal";
 import { isScratch, scratchParent, threadBadgeInfo, terminalCliLabel } from "../utils";
-import { getThemeMeta, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme, nextTheme } from "../themes";
 import {
   IconBell,
-  IconBlueprint,
   IconBroadcast,
   IconCalendar,
   IconChat,
@@ -39,25 +36,17 @@ import {
   IconDownload,
   IconFolder,
   IconGear,
-  IconHaibaraSnow,
-  IconKidHat,
   IconLogo,
   IconAntigravity,
   IconTerminalKind,
   IconLyra,
   IconMerge,
-  IconNanyuanMoon,
-  IconNyankoCat,
   IconNovaMark,
-  IconOldSword,
   IconPlus,
   IconPrism,
   IconSearch,
-  IconStarlight,
   IconTerminal,
   IconTrash,
-  IconTrophy,
-  IconTwinSwords,
   IconX,
 } from "./icons";
 import { TypewriterText } from "./TypewriterText";
@@ -83,8 +72,7 @@ function fmtTime(ts: number): string {
 }
 
 export function Sidebar(props: {
-  onOpenSettings: () => void;
-  onOpenAchievements: () => void;
+  onOpenSettings: (tab?: "appearance") => void;
   onOpenUpdate: () => void;
   onOpenInbox: () => void;
 }) {
@@ -154,10 +142,6 @@ export function Sidebar(props: {
     closeThread();
   };
   const openHome = () => openNewSession();
-  const currentThemeMeta = () => getThemeMeta(state.theme);
-  const upcomingThemeId = () => nextTheme(state.theme, state.settings?.relayToken);
-  const upcomingThemeMeta = () => getThemeMeta(upcomingThemeId());
-
   // 运行中任务链（含父子接力整条链）：整链的忙碌态与「正在运行的任务数」徽标沿用这套口径。
   const chainInfo = createMemo(() => runningTaskChains());
   const completedUnreadCount = createMemo(() => {
@@ -641,6 +625,14 @@ export function Sidebar(props: {
           </button>
           <button title="新对话" aria-label="新对话" onClick={openHome}><IconPlus size={18} /></button>
           <button
+            class={{ active: !!state.currentId }}
+            title="对话工作区"
+            aria-label="对话工作区"
+            onClick={() => { if (!state.currentId && state.view !== "home") setView("home"); }}
+          >
+            <IconChat size={18} />
+          </button>
+          <button
             class={{ active: !state.currentId && state.view === "schedule" }}
             title="日程表"
             aria-label="日程表"
@@ -648,6 +640,16 @@ export function Sidebar(props: {
           >
             <IconCalendar size={18} />
           </button>
+          <Show when={state.settings?.knowledgeGraphEnabled}>
+            <button
+              class={{ active: !state.currentId && (state.view === "knowledge" || state.view === "jianpu") }}
+              title="知识图谱"
+              aria-label="知识图谱"
+              onClick={() => switchView("knowledge")}
+            >
+              <IconClue size={18} />
+            </button>
+          </Show>
           <button class="sidebar-rail-list"
             title={`会话列表（悬停展开）\n运行中：${chainInfo().rootCount}\n已完成未读：${completedUnreadCount()}`}
             aria-label="会话列表" aria-controls="main-sidebar"
@@ -669,11 +671,8 @@ export function Sidebar(props: {
           <Show when={state.update?.staged || state.updateStaging}>
             <button title="版本更新" aria-label="版本更新" onClick={props.onOpenUpdate}><IconDownload size={18} /></button>
           </Show>
-          <button title="成就" aria-label="成就" onClick={props.onOpenAchievements}>
-            <IconTrophy size={18} />
-            <Show when={state.unseenAchievementIds.length > 0}><span class="sidebar-rail-dot" /></Show>
-          </button>
-          <button title="设置" aria-label="设置" onClick={props.onOpenSettings}><IconGear size={18} /></button>
+          <button title="外观" aria-label="外观" onClick={() => props.onOpenSettings("appearance")}><IconPrism size={18} /></button>
+          <button title="设置" aria-label="设置" onClick={() => props.onOpenSettings()}><IconGear size={18} /></button>
         </nav>
       </Show>
     <aside
@@ -687,7 +686,6 @@ export function Sidebar(props: {
       }}
     >
       <div class="sidebar-head">
-        <Show when={titlebarTabs()} keyed>{(mount) => <Portal mount={mount}>
         <nav class="mode-seg secondary" aria-label="主区域">
           <button
             type="button"
@@ -719,7 +717,6 @@ export function Sidebar(props: {
             </button>
           </Show>
         </nav>
-        </Portal>}</Show>
         <Show when={titlebarSide()} keyed>{(mount) => <Portal mount={mount}>
         <div class="brand">
           <IconNovaMark size={20} class="brand-icon" />
@@ -961,71 +958,13 @@ export function Sidebar(props: {
 
       <div class="sidebar-foot">
         <div class="sidebar-foot-actions">
-          <button class="settings-btn" onClick={props.onOpenSettings}>
+          <button class="settings-btn" onClick={() => props.onOpenSettings()}>
             <IconGear size={15} />
             设置
           </button>
-          <button class="settings-btn" onClick={props.onOpenAchievements}>
-            <IconTrophy size={15} />
-            成就
-            <Show when={state.unseenAchievementIds.length > 0}>
-              <span class="sidebar-badge">{state.unseenAchievementIds.length}</span>
-            </Show>
-          </button>
-          <button
-            type="button"
-            class="settings-btn sidebar-theme-btn"
-            title={`当前：${currentThemeMeta().title} · 点击切到${upcomingThemeMeta().title}`}
-            aria-label={`当前${currentThemeMeta().shortLabel}，切换到${upcomingThemeMeta().shortLabel}`}
-            onClick={() => setTheme(upcomingThemeId())}
-          >
-            <Show
-              when={isConanTheme(state.theme)}
-              fallback={
-                <Show
-                  when={isNyankoTheme(state.theme)}
-                  fallback={
-                    <Show
-                      when={isZhaolieTheme(state.theme)}
-                      fallback={
-                        <Show
-                          when={isNanyuanTheme(state.theme)}
-                          fallback={
-                            <Show
-                              when={isGujianTheme(state.theme)}
-                              fallback={
-                                <Show
-                                  when={state.theme === "rainbow"}
-                                  fallback={
-                                    <Show when={state.theme === "ink-light"} fallback={<IconStarlight size={15} />}>
-                                      <IconBlueprint size={15} />
-                                    </Show>
-                                  }
-                                >
-                                  <IconPrism size={15} />
-                                </Show>
-                              }
-                            >
-                              <IconOldSword size={15} />
-                            </Show>
-                          }
-                        >
-                          <IconNanyuanMoon size={15} />
-                        </Show>
-                      }
-                    >
-                      <IconTwinSwords size={15} />
-                    </Show>
-                  }
-                >
-                  <IconNyankoCat size={15} />
-                </Show>
-              }
-            >
-              <Show when={state.theme === "kid-dark"} fallback={<IconHaibaraSnow size={15} />}>
-                <IconKidHat size={15} />
-              </Show>
-            </Show>
+          <button class="settings-btn" onClick={() => props.onOpenSettings("appearance")}>
+            <IconPrism size={15} />
+            外观
           </button>
         </div>
       </div>

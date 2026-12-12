@@ -5,9 +5,13 @@ import { chromium } from 'playwright-core';
 const name=`workspace-terminal-check-${process.pid}`;
 let server,browser,page;
 async function assertTerminalTheme(expectedTheme) {
-  const expected = expectedTheme === 'ink-light'
-    ? { bg: '#eff3f9', fg: '#242d3d', cursor: '#365fe0', cssBg: 'rgba(239, 243, 249, 0.86)' }
-    : { bg: '#141821', fg: '#d6dce8', cursor: '#86a8ff', cssBg: 'rgba(20, 24, 33, 0.86)' };
+  const expected = {
+    'ink-light': { bg: '#eff3f9', fg: '#242d3d', cursor: '#365fe0', cssBg: 'rgba(239, 243, 249, 0.86)' },
+    'ink-dark': { bg: '#141821', fg: '#d6dce8', cursor: '#86a8ff', cssBg: 'rgba(20, 24, 33, 0.86)' },
+    'steins-alpha': { bg: '#fcf5eb', fg: '#382422', cursor: '#a13f34', cssBg: 'rgba(252, 245, 235, 0.94)' },
+    'steins-beta': { bg: '#0e1b20', fg: '#e5f2e7', cursor: '#91dcc5', cssBg: 'rgba(14, 27, 32, 0.94)' },
+    'steins-gate': { bg: '#151620', fg: '#fff4de', cursor: '#f0cb92', cssBg: 'rgba(21, 22, 32, 0.94)' },
+  }[expectedTheme];
   await page.waitForFunction((bg) => {
     const tab = window.termTest.tab(window.termTest.id());
     return tab?.terminal?.options?.theme?.background === bg;
@@ -511,7 +515,7 @@ render(()=><Fixture/>,document.getElementById('root')!);
   assert.equal(await page.evaluate(()=>window.termTest.created.length),1);
   assert.equal(await page.evaluate(()=>window.termTest.created[0].cwd),'/project/a');
   assert.ok((await page.getByRole('tabpanel').boundingBox()).height>500);
-  for(const theme of ['ink-light','ink-dark','ink-light']) {
+  for(const theme of ['ink-light','ink-dark','steins-alpha','steins-beta','steins-gate','ink-light']) {
     await page.evaluate(theme=>window.termTest.setTheme(theme),theme);
     await assertTerminalTheme(theme);
   }

@@ -2,6 +2,7 @@ import nyankoBranchUrl from "./assets/nyanko-light-branch.webp";
 import nyankoChimeUrl from "./assets/nyanko-light-chime.webp";
 import nyankoTanzakuUrl from "./assets/nyanko-light-tanzaku.webp";
 import { createConanWebglController, type ConanWebglController } from "./conanWebglBackdrop";
+import { isWindowResizing, WINDOW_RESIZE_SETTLE_MS } from "./windowResize";
 
 /**
  * 历史与奇谭主题实时动态光影画布引擎（每套皮肤各自拥有独立物理与气质，绝不重样）：
@@ -588,6 +589,7 @@ export function mountZhaolieBackdrop(
   };
 
   const syncSize = (conan: boolean) => {
+    if (isWindowResizing() && width > 0 && height > 0) return true;
     const w = window.innerWidth;
     const h = window.innerHeight;
     if (!w || !h || !ctx) return false;
@@ -2128,6 +2130,10 @@ export function mountZhaolieBackdrop(
     // 首页优先保证发梢与衣摆流畅。进入会话后背景淡出，降低绘制频率给聊天和滚动留出余量。
     const conan = mode === "kid-dark" || mode === "haibara-light";
     const frameMinMs = conan && !canvas.parentElement?.classList.contains("app-in-session") ? 12 : MIN_FRAME_MS;
+    if (isWindowResizing()) {
+      rafId = window.requestAnimationFrame(tick);
+      return;
+    }
     if (lastPaintTs === 0 || now - lastPaintTs >= frameMinMs) {
       const dt = lastPaintTs === 0 ? 0 : Math.min(0.06, Math.max(0.001, (now - lastPaintTs) / 1000));
       lastPaintTs = now;
@@ -2162,7 +2168,7 @@ export function mountZhaolieBackdrop(
       if (!disposed && !document.hidden && mode) {
         renderFrame(mode, 0);
       }
-    }, 100);
+    }, WINDOW_RESIZE_SETTLE_MS + 40);
   };
 
   const mo = new MutationObserver(syncLifecycle);

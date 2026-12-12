@@ -17,7 +17,7 @@ let titlebarRevision = 0;
 export { titlebarSide, titlebarTabs, titlebarView };
 
 /** 各页面迁移原有顶栏到主标题栏。 */
-export function TitleBarPortal(props: { children: JSX.Element }) {
+export function TitleBarPortal(props: { children: JSX.Element; inline?: boolean }) {
   const revision = ++titlebarRevision;
   let staging: HTMLDivElement | undefined;
   onSettled(() => {
@@ -38,13 +38,13 @@ export function TitleBarPortal(props: { children: JSX.Element }) {
     return () => moved.forEach(node => { if (node.parentNode === host) node.remove(); });
   });
   onCleanup(() => { staging = undefined; });
-  return <Show when={titlebarView()} fallback={props.children}>
+  return <Show when={!props.inline && titlebarView()} fallback={props.children}>
     {view => <Portal mount={view()}><div ref={staging}>{props.children}</div></Portal>}
   </Show>;
 }
 
 /** 自定义标题栏：左列承接侧栏品牌行（Sidebar Portal），右侧承接当前会话头部（ChatView Portal）。 */
-export function TitleBar(props: { onOpenStarlinkSettings?: () => void }) {
+export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JSX.Element }) {
   const [maximized, setMaximized] = createSignal(false);
 
   onSettled(() => {
@@ -133,7 +133,7 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void }) {
     >
       <div ref={setTitlebarSide} class={["titlebar-side", { collapsed: isSidebarCollapsed() }]} />
       <div class="titlebar-main">
-        <div ref={setTitlebarTabs} class="titlebar-tabs" />
+        <div ref={setTitlebarTabs} class="titlebar-tabs">{props.tabs}</div>
         <div ref={titlebarHost} class="titlebar-view" />
         <div ref={setTitlebarView} class="titlebar-staging" aria-hidden="true" inert />
         {/* Starlink 激活时：一眼看出「现在操作的是别人的电脑」，并且随时能断开回本机。 */}

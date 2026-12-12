@@ -586,7 +586,7 @@ export interface Settings {
   terminalFontSize: number;
   /** 侧边栏右键自定义终端菜单项。 */
   terminalMenuItems: TerminalMenuItem[];
-  /** 界面皮肤（ink-dark / ink-light / rainbow / gujian-dark / gujian-light / nanyuan-dark / nanyuan-light / zhaolie-dark / zhaolie-light / nyanko-light / nyanko-dark / kid-dark / haibara-light，空 = 未设置） */
+  /** 界面皮肤（标识见 src/themes.ts，空值从前端偏好迁移） */
   theme: string;
   /** 简易模式（面向普通用户）：隐藏模型与项目选择器（统一临时项目与服务端模型）、按时间展示会话。 */
   simpleMode: boolean;
@@ -804,7 +804,6 @@ export interface SkillInfo {
   description: string;
   path: string;
 }
-
 /** worktree「基于分支」下拉的数据：当前分支 + 本地分支列表 */
 export interface BranchList {
   current: string;
@@ -856,19 +855,6 @@ export interface Peer {
 export interface RelayStatus {
   enabled: boolean;
   connected: boolean;
-}
-
-/** 用户成就（由中转站按 token 前缀授予） */
-export interface Achievement {
-  id: string;
-  title: string;
-  description: string;
-  /** 徽章样式键，如 founder / pioneer */
-  icon: string;
-  /** 服务端徽章图 URL（绝对或相对中转站） */
-  imageUrl?: string;
-  /** 先驱者等编号类成就的用户序号 */
-  number?: string;
 }
 
 /** host 侧：收到的一条待确认漫游请求 */

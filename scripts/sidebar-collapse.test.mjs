@@ -9,23 +9,25 @@ try {
   await writeFile(`${name}.html`, `<div id="root"></div><script type="module" src="/${name}.tsx"></script>`);
   await writeFile(`${name}.tsx`, `
     import { render } from '@solidjs/web';
+    import { TitleBar } from './src/components/TitleBar';
     import { Sidebar } from './src/components/Sidebar';
     import { setState } from './src/store';
     window.setSidebarState = setState;
     import './src/app.css';
     window.settingsOpened = 0;
-    render(() => <div class="app"><Sidebar onOpenSettings={() => { window.settingsOpened++; }}
-      onOpenAchievements={() => {}} onOpenUpdate={() => {}} onOpenInbox={() => {}} />
-      <main style={{ flex: 1 }}><button id="content">主区域</button></main></div>, document.getElementById('root'));
+    render(() => <div class="app"><TitleBar /><div class="app-body"><Sidebar onOpenSettings={() => { window.settingsOpened++; }}
+      onOpenUpdate={() => {}} onOpenInbox={() => {}} />
+      <main style={{ flex: 1 }}><button id="content">主区域</button></main></div></div>, document.getElementById('root'));
   `);
   server = await createServer({ optimizeDeps: { entries: [`${name}.html`] }, server: { host: '127.0.0.1', port: 5199, strictPort: false } });
   await server.listen();
   browser = await chromium.launch({ channel: 'msedge', headless: true });
   const page = await browser.newPage({ viewport: { width: 1300, height: 800 } });
+  page.setDefaultTimeout(6500);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => {
-    window.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } }, invoke: async command => command === 'plugin:app|version' ? '0.1.624' : null };
+    window.__TAURI_INTERNALS__ = { transformCallback: () => 0, unregisterCallback: () => {}, metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } }, invoke: async command => command === 'plugin:app|version' ? '0.1.624' : null };
   });
   await page.goto(`${server.resolvedUrls.local[0]}${name}.html`, { waitUntil: 'domcontentloaded', timeout: 90000 });
   const sidebar = page.locator('#main-sidebar');
@@ -73,9 +75,9 @@ try {
   await sidebar.waitFor({ state: 'hidden' });
   assert.equal(await contentLeft(), 52, 'collapsed sidebar keeps only the compact icon rail');
   assert.equal(await sidebar.evaluate(el => el.inert), true);
-  // 收起态按会话单独保存：未收起的会话仍然是展开的。
+  // 侧栏固定状态是全局偏好，跨会话保留。
   await page.evaluate(() => window.setSidebarState(s => { s.currentId = 'other-thread'; }));
-  await sidebar.waitFor({ state: 'visible' });
+  await sidebar.waitFor({ state: 'hidden' });
   await page.evaluate(() => window.setSidebarState(s => { s.currentId = null; }));
   await sidebar.waitFor({ state: 'hidden' });
   const rail = page.getByRole('navigation', { name: '快捷导航' });
@@ -128,7 +130,7 @@ try {
   await page.mouse.move(51, 300);
   await sidebar.waitFor({ state: 'visible' });
   assert.equal(await contentLeft(), 52, 'hover expansion overlays without shifting content');
-  await checkPopup();
+  assert.equal(await relay.isVisible(), false, 'compact titlebar stays collapsed during hover');
   await page.mouse.move(120, 300);
   assert.equal(await sidebar.isVisible(), true, 'moving into the sidebar keeps it open');
   await page.mouse.move(600, 300);
@@ -164,10 +166,11 @@ try {
     'compact navigation stays keyboard accessible');
   await rail.getByRole('button', { name: '会话列表', exact: true }).hover();
   await sidebar.waitFor({ state: 'visible' });
-  await headToggle.click();
+  await railPin.click();
   await page.mouse.move(600, 300);
-  assert.equal(await contentLeft(), pinnedLeft, 'clicking the hover toggle pins the sidebar');
+  assert.equal(await contentLeft(), pinnedLeft, 'clicking the rail pin pins the sidebar');
   assert.equal(await sidebar.isVisible(), true);
+  await checkPopup();
   assert.deepEqual(errors, []);
   console.log('sidebar icon actions / hover overlay / pin / keyboard checks passed');
 } finally {

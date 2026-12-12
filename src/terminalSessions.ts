@@ -103,7 +103,7 @@ const TERMINAL_FONT_FAMILY =
 
 export type TerminalThemeMode = ThemePref;
 
-export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
+const BASE_TERMINAL_THEMES = {
   "ink-dark": {
     background: "#141821",
     foreground: "#d6dce8",
@@ -418,6 +418,25 @@ export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
   },
 };
 
+export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
+  ...BASE_TERMINAL_THEMES,
+  "steins-alpha": {
+    ...BASE_TERMINAL_THEMES["haibara-light"],
+    background: "#fcf5eb", foreground: "#382422", cursor: "#a13f34", cursorAccent: "#fff8ef",
+    selectionBackground: "#f5d4bf", selectionInactiveBackground: "#f2e2d5",
+  },
+  "steins-beta": {
+    ...BASE_TERMINAL_THEMES["kid-dark"],
+    background: "#0e1b20", foreground: "#e5f2e7", cursor: "#91dcc5", cursorAccent: "#0e1b20",
+    selectionBackground: "#2a504b", selectionInactiveBackground: "#233838",
+  },
+  "steins-gate": {
+    ...BASE_TERMINAL_THEMES["kid-dark"],
+    background: "#151620", foreground: "#fff4de", cursor: "#f0cb92", cursorAccent: "#151620",
+    selectionBackground: "#564338", selectionInactiveBackground: "#3e3536",
+  },
+};
+
 const TERMINAL_MIN_CONTRAST: Record<TerminalThemeMode, number> = {
   "ink-dark": 3,
   "ink-light": 4.5,
@@ -432,6 +451,9 @@ const TERMINAL_MIN_CONTRAST: Record<TerminalThemeMode, number> = {
   "nyanko-dark": 3,
   "kid-dark": 3,
   "haibara-light": 4.5,
+  "steins-alpha": 4.5,
+  "steins-beta": 4.5,
+  "steins-gate": 4.5,
 };
 
 function currentTerminalThemeMode(): TerminalThemeMode {

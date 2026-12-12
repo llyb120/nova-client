@@ -1285,7 +1285,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
 
   return (
     <main class="chat terminal-session-view">
-      <TitleBarPortal>
+      <TitleBarPortal inline>
         <header class="chat-head">
           <div class="chat-context">
             <Show

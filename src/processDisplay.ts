@@ -153,6 +153,34 @@ export function processSegments(items: Item[]): ProcessSegment[] {
 
 const ACTION_LABEL: Record<string, string> = { read: "读取文件", edit: "修改文件", delete: "删除文件", search: "搜索文件与资料", execute: "执行命令", think: "分析思路", fetch: "获取资料" };
 
+/**
+ * 工具折叠行应该告诉用户“影响了什么”，而不是只报工具调用次数。
+ * 路径可能来自位置标记，也可能只存在于 diff 内容里。只取最后两级，
+ * 避免把机器上的绝对路径占满聊天宽度；完整路径仍保留在展开详情里。
+ */
+function shortTargetPath(path: string): string {
+  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const parts = normalized.split("/").filter(Boolean);
+  const short = parts.slice(-2).join("/") || normalized;
+  return short.length > 48 ? `…${short.slice(-47)}` : short;
+}
+
+function toolTargets(tool: ToolItem): string[] {
+  const paths = [
+    ...(tool.locations ?? []).map(location => location.path),
+    ...(tool.content ?? []).flatMap(content => content.type === "diff" ? [content.path] : []),
+  ];
+  return [...new Set(paths
+    .filter((path): path is string => typeof path === "string" && !!path.trim())
+    .map(shortTargetPath)
+    .filter(Boolean))];
+}
+
+function processTargets(items: ProcessItem[]): string[] {
+  const targets = items.flatMap(item => item.type === "tool" ? toolTargets(item) : []);
+  return [...new Set(targets)];
+}
+
 /** 折叠行摘要：同类动作带上次数（执行命令 ×3），否则不同段只报类目、看不出做了多少 */
 export function processSummary(items: ProcessItem[]): string {
   const tools = items.filter((item): item is ToolItem => item.type === "tool");
@@ -163,7 +191,11 @@ export function processSummary(items: ProcessItem[]): string {
   }
   const actions = [...counts].map(([label, n]) => `${label} ×${n}`);
   const failed = tools.filter(item => item.status === "failed").length;
-  return (actions.join("、") || "分析思路") + (failed ? `（${failed} 项失败）` : "");
+  const targetList = processTargets(items);
+  const targets = targetList.length
+    ? ` · ${targetList.slice(0, 2).join("、")}${targetList.length > 2 ? ` 等 ${targetList.length} 个目标` : ""}`
+    : "";
+  return (actions.join("、") || "分析思路") + (failed ? `（${failed} 项失败）` : "") + targets;
 }
 
 export function processLiveLines(items: ProcessItem[], wrap = (text: string) => text.split("\n")): string[] {
@@ -173,8 +205,10 @@ export function processLiveLines(items: ProcessItem[], wrap = (text: string) => 
     const status = item.type === "tool"
       ? item.status === "failed" ? "失败" : item.status === "completed" ? "已完成" : "进行中"
       : "";
+    const target = item.type === "tool" ? toolTargets(item)[0] : undefined;
+    const title = item.type === "tool" ? (item.title || item.kind).replace(/\s+/g, " ").trim() : "";
     const text = item.type === "thought" ? item.text.trimEnd() || "思考中…"
-      : `${status} · ${(item.title || item.kind).replace(/\s+/g, " ").trim()}`;
+      : `${status} · ${title}${target && !title.includes(target) ? ` · ${target}` : ""}`;
     lines = [...wrap(text).filter(line => line.trim()).slice(-(2 - lines.length)), ...lines];
   }
   return lines;

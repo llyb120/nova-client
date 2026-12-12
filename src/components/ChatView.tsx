@@ -28,6 +28,8 @@ import type { AgentKind, Item, TimeMachineCheckpoint, TimeMachinePrompt, TimeMac
 import { agentLabel } from "../utils";
 import { HtmlTranscript, type HtmlTranscriptHandle } from "./HtmlTranscript";
 import { Composer } from "./Composer";
+import { isSteinsTheme } from "../themes";
+import { SteinsChatHeader } from "./SteinsHome";
 import { IconBroadcast, IconChevron, IconCopy, IconDownload, IconPanelRight, IconPencil, IconShare, IconStar, IconStopwatch } from "./icons";
 import { PermissionCard } from "./PermissionCard";
 import { LayoutBack } from "./LayoutPanel";
@@ -895,7 +897,7 @@ export function ChatView() {
 
   return (
     <main class="chat" style={`--time-width:${timeMachineWidth()}px`}>
-      <TitleBarPortal>
+      <TitleBarPortal inline>
       <header class="chat-head">
         <div class="chat-context">
         <Show
@@ -1128,6 +1130,7 @@ export function ChatView() {
 
       <div class="chat-shell">
         <div class="chat-primary">
+          <Show when={isSteinsTheme(state.theme)}><SteinsChatHeader /></Show>
       <div class="chat-body">
           <Show keyed when={!isSubagent() && state.currentId}>{(id) => <LayoutBack threadId={id} />}</Show>
           <HtmlTranscript

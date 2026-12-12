@@ -94,26 +94,6 @@ fn host_prompt_is_current(prompt_epoch: &(Arc<AtomicU64>, u64)) -> bool {
 }
 
 /// 一条待接收的分享
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Achievement {
-    pub id: String,
-    pub title: String,
-    pub description: String,
-    pub icon: String,
-    /// 服务端徽章图（绝对或相对中转站）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub number: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AchievementsResponse {
-    #[serde(default)]
-    achievements: Vec<Achievement>,
-}
-
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Share {
@@ -342,30 +322,6 @@ impl RelayManager {
 
     pub fn peers(&self) -> Value {
         self.peers.lock().unwrap().clone()
-    }
-
-    /// 拉取当前 token 已解锁的成就列表。
-    pub async fn list_achievements(&self) -> Result<Vec<Achievement>, String> {
-        let (server, token, name) = self.cfg().ok_or("未配置中转站 token")?;
-        let resp = self
-            .http
-            .get(format!("{server}/v2/achievements"))
-            .header("Authorization", format!("Bearer {token}"))
-            .header("X-Relay-Name-Encoded", urlencode(&name))
-            .header("X-Relay-Groups-Encoded", urlencode(&self.groups_csv()))
-            .header("X-Relay-Device", &self.device_id)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
-        }
-        let mut body: AchievementsResponse = resp.json().await.map_err(|e| e.to_string())?;
-        for a in &mut body.achievements {
-            a.image_url = resolve_relay_asset_url(&server, a.image_url.take());
-        }
-        Ok(body.achievements)
     }
 
     pub fn inbox_list(&self) -> Vec<Share> {
@@ -3619,24 +3575,6 @@ pub(crate) fn urlencode(s: &str) -> String {
         }
     }
     out
-}
-
-/// 把成就图等中转站相对路径拼成绝对 URL；已是 http(s) 则原样返回。
-fn resolve_relay_asset_url(server: &str, url: Option<String>) -> Option<String> {
-    let raw = url?.trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.starts_with("http://") || raw.starts_with("https://") {
-        return Some(raw);
-    }
-    let base = server.trim_end_matches('/');
-    let path = if raw.starts_with('/') {
-        raw
-    } else {
-        format!("/{raw}")
-    };
-    Some(format!("{base}{path}"))
 }
 
 fn sse_url(server: &str, since: i64, server_epoch: &str) -> Result<String, String> {

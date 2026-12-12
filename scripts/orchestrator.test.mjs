@@ -2213,6 +2213,9 @@ async function compileHomeDelegateBundle(dev) {
     export const refreshAntigravityAccounts = async () => state.antigravityAccounts;
     export const refreshProjects = async () => {};
     export const setAutoMode = () => {};
+    export const toggleSteinsGate = () => {};
+    export const selectThemeSeries = () => {};
+    export const setTheme = () => {};
     export const refreshSlashCommands = async () => {};
     export const refreshThreads = async () => {};
     export const roamingPeers = () => state.peers;
@@ -2333,6 +2336,7 @@ test("HomeView renders SessionDelegateBar in draft mode, binds config on submit,
 
   const css = [
     "../src/app.css",
+    "../src/components/ThemePicker.css",
     "../src/components/SessionDelegateBar.css",
   ]
     .map((p) => readFileSync(new URL(p, import.meta.url), "utf8"))
@@ -2384,17 +2388,16 @@ test("HomeView renders SessionDelegateBar in draft mode, binds config on submit,
 
       await page.addScriptTag({ type: "module", content: bundleCode });
 
-      // 1. HomeView shows right-aligned "指挥会话" trigger above .home-composer, clear of .composer-notes
-      const triggerBtn = page.getByRole("button", { name: "指挥会话" });
+      // 1. Home drafting keeps the trigger immediately before Send in the same action row.
+      const triggerBtn = page.locator(".home-composer .composer-actions").getByRole("button", { name: "指挥会话", exact: true });
       await triggerBtn.waitFor();
       const layout = await page.evaluate(() => {
-        const trigger = document.querySelector(".sdb-trigger").getBoundingClientRect();
-        const composer = document.querySelector(".home-composer").getBoundingClientRect();
-        const notes = document.querySelector(".composer-notes").getBoundingClientRect();
-        return { trigger, composer, notes };
+        const rect = (selector) => document.querySelector(`.home-composer ${selector}`).getBoundingClientRect();
+        return { trigger: rect(".sdb-trigger"), bar: rect(".composer-bar"), send: rect(".composer-btn.send") };
       });
-      assert.ok(layout.trigger.bottom <= layout.composer.top + 1, "trigger must sit above .home-composer");
-      assert.ok(layout.trigger.left >= layout.notes.right + 8, "trigger must stay clear of left .composer-notes");
+      assert.ok(layout.trigger.top >= layout.bar.top && layout.trigger.bottom <= layout.bar.bottom + 1);
+      assert.ok(layout.trigger.right <= layout.send.left && layout.send.left - layout.trigger.right <= 10);
+      assert.ok(Math.abs(layout.trigger.y + layout.trigger.height / 2 - layout.send.y - layout.send.height / 2) < 1);
 
       // 2. Configure 指挥会话 in draft mode: does NOT write to backend yet!
       await triggerBtn.click();

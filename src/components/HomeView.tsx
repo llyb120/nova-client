@@ -39,7 +39,9 @@ import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFil
 import { isSupportedAgentKind, type AgentKind, type Peer } from "../types";
 import { resolveSimpleModeTarget } from "../simpleMode";
 import { agentLabel, isScratch, threadBadgeInfo } from "../utils";
-import { getThemeMeta, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme } from "../themes";
+import { SteinsArt, SteinsIntro } from "./SteinsHome";
+import { HomeThemePicker } from "./ThemePicker";
+import { getThemeMeta, isSteinsTheme, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme } from "../themes";
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
@@ -912,40 +914,44 @@ export function HomeView() {
 
   return (
     <main class="home">
+      <Show when={isSteinsTheme(state.theme)}><SteinsArt /></Show>
       <div class="home-center">
         <header class="home-intro">
-          <div class="home-eyebrow">
-            <IconLogo size={24} class="home-logo" />
-            <span>NOVA WORKSPACE</span>
-            <span class="home-eyebrow-sep" aria-hidden="true" />
-            <span class="home-eyebrow-mode">
-              {getThemeMeta(state.theme).eyebrow}
-            </span>
-          </div>
-          <h1 class="home-title">
-            <Show
-              when={isZhaolieTheme(state.theme)}
-              fallback={
-                state.theme === "kid-dark"
-                  ? "月下の奇術師。"
-                  : state.theme === "haibara-light"
-                    ? "雪霁初晴，微光可栖。"
-                    : state.theme === "nyanko-light"
-                      ? "此间温柔，皆可相守。"
-                      : state.theme === "nyanko-dark"
-                        ? "契约既立，护君周全。"
-                        : isNanyuanTheme(state.theme)
-                          ? "杜南明月，遗爱长存。"
-                          : isGujianTheme(state.theme)
-                            ? "微时故剑，不以新易。"
-                            : "让想法，从这里开始。"
-              }
-            >
-              <span class="home-title-zhaolie-a">其德昭昭，</span>
-              <span class="home-title-zhaolie-b">其志烈烈。</span>
-            </Show>
-          </h1>
-          <div class="home-intro-row">
+          <Show when={!isSteinsTheme(state.theme)} fallback={<SteinsIntro />}>
+            <div class="home-theme-row">
+              <div class="home-eyebrow">
+                <IconLogo size={24} class="home-logo" />
+                <span>NOVA WORKSPACE</span>
+                <span class="home-eyebrow-sep" aria-hidden="true" />
+                <span class="home-eyebrow-mode">
+                  {getThemeMeta(state.theme).eyebrow}
+                </span>
+              </div>
+              <HomeThemePicker />
+            </div>
+            <h1 class="home-title">
+              <Show
+                when={isZhaolieTheme(state.theme)}
+                fallback={
+                  state.theme === "kid-dark"
+                    ? "月下の奇術師。"
+                    : state.theme === "haibara-light"
+                      ? "雪霁初晴，微光可栖。"
+                      : state.theme === "nyanko-light"
+                        ? "此间温柔，皆可相守。"
+                        : state.theme === "nyanko-dark"
+                          ? "契约既立，护君周全。"
+                          : isNanyuanTheme(state.theme)
+                            ? "杜南明月，遗爱长存。"
+                            : isGujianTheme(state.theme)
+                              ? "微时故剑，不以新易。"
+                              : "让想法，从这里开始。"
+                }
+              >
+                <span class="home-title-zhaolie-a">其德昭昭，</span>
+                <span class="home-title-zhaolie-b">其志烈烈。</span>
+              </Show>
+            </h1>
             <Show
               when={isConanTheme(state.theme)}
               fallback={
@@ -1021,10 +1027,7 @@ export function HomeView() {
                 </p>
               </Show>
             </Show>
-            <Show when={supportsSessionDelegate()}>
-              <SessionDelegateBar draftMode />
-            </Show>
-          </div>
+          </Show>
         </header>
 
         <div class="home-composer-shell">
@@ -1198,6 +1201,9 @@ export function HomeView() {
             </Show>
             </Show>
             <div class="composer-actions">
+              <Show when={supportsSessionDelegate()}>
+                <SessionDelegateBar draftMode />
+              </Show>
               <button
                 class="composer-btn send"
                 disabled={

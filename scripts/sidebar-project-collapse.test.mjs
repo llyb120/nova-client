@@ -25,7 +25,7 @@ try {
       createdAt: 1, updatedAt: 1, running: false, starred: false, unreadTurns: 0,
     })); }));
     render(() => <div class="app"><Sidebar onOpenSettings={() => {}}
-      onOpenAchievements={() => {}} onOpenUpdate={() => {}} onOpenInbox={() => {}} />
+      onOpenUpdate={() => {}} onOpenInbox={() => {}} />
       <main style={{ flex: 1 }}>主区域</main></div>, document.getElementById('root'));
   `);
   server = await createServer({ optimizeDeps: { entries: [`${name}.html`] }, server: { host: '127.0.0.1', port: 5199, strictPort: false } });

@@ -1014,3 +1014,56 @@
     flex: 1 1 100%;
   }
 }
+
+/* 首页的指挥入口属于任务配置，与发送按钮共用一排。窄面板保留图标和可访问名称。 */
+.home-composer .composer-bar { container: home-actions / inline-size; }
+/* 多账号和用量控件出现时允许整组换行，指挥和发送仍在同一操作区。 */
+.home-composer .composer-bar:has(.agy-account-pill, .agy-quota-pill) { flex-wrap: wrap; }
+.home-composer .composer-actions .sdb-wrap {
+  width: auto;
+  margin: 0;
+  padding: 0;
+}
+.home-composer .sdb-bar { width: auto; container-type: normal; }
+.home-composer .sdb-trigger {
+  height: 30px;
+  border-radius: 9px;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-dim);
+  background: var(--bg-hover);
+}
+.home-composer .sdb-trigger-icon { width: 15px; height: 15px; opacity: 1; }
+.home-composer .sdb-active-strip {
+  padding: 2px;
+  flex-wrap: nowrap;
+  gap: 3px;
+  max-width: min(32cqw, 216px);
+}
+.home-composer .sdb-status-pill { border-radius: 7px; height: 24px; }
+.home-composer .sdb-bar-btn-off {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  width: 24px;
+  height: 24px;
+  background: transparent;
+  border-color: transparent;
+}
+.home-composer .sdb-stages,
+.home-composer .sdb-status-mode,
+.home-composer .sdb-bar-btn:not(.sdb-bar-btn-off) { display: none; }
+@container home-actions (width < 560px) {
+  .home-composer .sdb-status-text { display: none; }
+  .home-composer .sdb-active-strip { max-width: none; }
+  .home-composer .sdb-status-pill { padding: 0 4px; }
+  .home-composer .composer-actions { gap: 5px; }
+}
+@container home-actions (width < 475px) {
+  .home-composer .sdb-trigger { width: 30px; padding: 0; justify-content: center; }
+  .home-composer .sdb-trigger span { display: none; }
+}
+@container home-actions (width < 430px) {
+  .home-composer .composer-bar .pill { padding-inline: 5px; gap: 3px; }
+  .home-composer .proj-picker .pill > svg:last-child { display: none; }
+}

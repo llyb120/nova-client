@@ -18,7 +18,6 @@ import { migrateStoredModelSelections } from "./modelSelectionMigration";
 import { rememberPromptDraft, saveSessionDraft, terminalDraftKey, type PromptDraft } from "./promptDraft";
 import { fetchSimpleModeTarget, mergeSimpleModeServerScenes } from "./simpleMode";
 import type {
-  Achievement,
   AntigravityAccount,
   AntigravityAccountsExportResult,
   AntigravityAccountsImportResult,
@@ -62,7 +61,7 @@ import { taskChains } from "./taskChains";
 import { latestFireStage } from "./threadDisplay";
 import { buildEasyPrompt, buildIntegrateModelPrompt, buildPlanPrompt, buildSetupImagePrompt, buildGenerateImagePrompt } from "./builtinPrompts";
 import { rememberPromptDisplay } from "./promptDisplay";
-import { canAccessTheme, isThemePref, type ThemePref } from "./themes";
+import { canAccessTheme, isLightTheme, isThemePref, seriesForTheme, type ThemePref, type ThemeSeries } from "./themes";
 import { onScheduleRunUpdated, type ScheduleRunStatus } from "./schedule";
 import {
   applyDelegateActivityUpdate,
@@ -213,10 +212,6 @@ interface AppStore {
   peerModels: Record<string, PeerModels>;
   peerBranches: Record<string, BranchList>;
   inbox: IncomingShare[];
-  achievements: Achievement[];
-  achievementsLoaded: boolean;
-  achievementsError: string;
-  unseenAchievementIds: string[];
   inboxPromptAt: number;
   incomingRoams: IncomingRoamRequest[];
   roamingFolders: string[];
@@ -275,10 +270,6 @@ export const [state, setState] = createStore<AppStore>({
   peerModels: {},
   peerBranches: {},
   inbox: [],
-  achievements: [],
-  achievementsLoaded: false,
-  achievementsError: "",
-  unseenAchievementIds: [],
   inboxPromptAt: 0,
   incomingRoams: [],
   roamingFolders: [],
@@ -315,9 +306,38 @@ function persistThemeToBackend(theme: ThemePref) {
 
 /** 只改本地：localStorage + DOM + store，不碰后端。 */
 function applyThemeLocal(theme: ThemePref) {
+  // 首次离开旧版本的主题时也要记住它。彩蛋另存来路，重启后仍能原路返回。
+  const previous = state.theme;
+  if (previous !== theme) {
+    localStorage.setItem(`${THEME_KEY}:${seriesForTheme(previous).id}`, previous);
+    if (theme === "steins-gate" && (previous === "steins-alpha" || previous === "steins-beta")) {
+      localStorage.setItem(`${THEME_KEY}:steins-origin`, previous);
+    }
+  }
   localStorage.setItem(THEME_KEY, theme);
   applyThemeToDom(theme);
   setState(s => { s.theme = theme; });
+}
+
+export function toggleSteinsGate() {
+  if (state.theme === "steins-gate") {
+    setTheme(localStorage.getItem(`${THEME_KEY}:steins-origin`) === "steins-beta" ? "steins-beta" : "steins-alpha");
+  } else if (state.theme === "steins-alpha" || state.theme === "steins-beta") {
+    setTheme("steins-gate");
+  }
+}
+
+export function selectThemeSeries(series: ThemeSeries) {
+  if (seriesForTheme(state.theme).id === series.id) return;
+  const token = state.settings?.relayToken;
+  const saved = localStorage.getItem(`${THEME_KEY}:${series.id}`);
+  if (isThemePref(saved) && seriesForTheme(saved).id === series.id && canAccessTheme(saved, token)) {
+    setTheme(saved);
+    return;
+  }
+  const available = series.themeIds.filter(theme => canAccessTheme(theme, token));
+  const next = available.find(theme => isLightTheme(theme) === isLightTheme(state.theme)) ?? available[0];
+  if (next) setTheme(next);
 }
 
 /** 切换并持久化界面皮肤，立即应用到 DOM */
@@ -822,99 +842,6 @@ export async function refreshInbox() {
   } catch {
     // 忽略
   }
-}
-
-// ===== 成就 =====
-
-const ACHIEVEMENT_IMAGE_CACHE_KEY = "nova.achievementImageRefresh";
-const SEEN_ACHIEVEMENTS_KEY = "nova.seenAchievements";
-
-function createAchievementImageCacheKey(): string {
-  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-function loadAchievementImageCacheKey(): string {
-  const saved = localStorage.getItem(ACHIEVEMENT_IMAGE_CACHE_KEY);
-  if (saved) return saved;
-
-  const created = createAchievementImageCacheKey();
-  localStorage.setItem(ACHIEVEMENT_IMAGE_CACHE_KEY, created);
-  return created;
-}
-
-/** 给徽章图追加/替换刷新参数，强制重新拉取（服务器可能按身份换图） */
-function reloadAchievementImage(url: string, cacheKey: string): string {
-  const hashIndex = url.indexOf("#");
-  const resource = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
-  const hash = hashIndex >= 0 ? url.slice(hashIndex) : "";
-  const encodedCacheKey = encodeURIComponent(cacheKey);
-  const existingKey = /([?&])_nova_refresh=[^&#]*/;
-  if (existingKey.test(resource)) {
-    return `${resource.replace(existingKey, `$1_nova_refresh=${encodedCacheKey}`)}${hash}`;
-  }
-  const separator = resource.includes("?") ? "&" : "?";
-  return `${resource}${separator}_nova_refresh=${encodedCacheKey}${hash}`;
-}
-
-let achievementImageCacheKey = loadAchievementImageCacheKey();
-
-function loadSeenAchievementIds(): string[] {
-  try {
-    const raw = localStorage.getItem(SEEN_ACHIEVEMENTS_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed)
-      ? parsed.filter((v): v is string => typeof v === "string")
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-export async function refreshAchievements(reloadImages = false) {
-  if (!state.settings?.relayToken?.trim()) {
-    setState(s => { Object.assign(s, {
-      achievements: [],
-      achievementsLoaded: true,
-      achievementsError: "",
-      unseenAchievementIds: [],
-    }); });
-    return;
-  }
-  if (reloadImages) {
-    achievementImageCacheKey = createAchievementImageCacheKey();
-    localStorage.setItem(ACHIEVEMENT_IMAGE_CACHE_KEY, achievementImageCacheKey);
-  }
-  try {
-    const list = await api.listAchievements();
-    const seen = new Set(loadSeenAchievementIds());
-    setState(s => { Object.assign(s, {
-      achievements: list.map((achievement) => ({
-        ...achievement,
-        imageUrl: achievement.imageUrl
-          ? reloadAchievementImage(achievement.imageUrl, achievementImageCacheKey)
-          : achievement.imageUrl,
-      })),
-      achievementsLoaded: true,
-      achievementsError: "",
-      unseenAchievementIds: list.filter((a) => !seen.has(a.id)).map((a) => a.id),
-    }); });
-  } catch (error) {
-    setState(s => { Object.assign(s, {
-      achievements: [],
-      achievementsLoaded: true,
-      achievementsError: String(error),
-      unseenAchievementIds: [],
-    }); });
-  }
-}
-
-/** 打开成就页后调用：当前成就全部标记为已看，清掉侧栏角标 */
-export function markAchievementsSeen() {
-  if (state.unseenAchievementIds.length === 0) return;
-  const seen = new Set(loadSeenAchievementIds());
-  for (const achievement of state.achievements) seen.add(achievement.id);
-  localStorage.setItem(SEEN_ACHIEVEMENTS_KEY, JSON.stringify([...seen]));
-  setState(s => { s.unseenAchievementIds = []; });
 }
 
 export async function refreshRoamingFolders() {
@@ -4164,8 +4091,6 @@ export async function initStore() {
   void refreshInbox();
   // 会话内指挥状态预拉：确保打开会话即可看到已启用的指挥条与活跃协作者
   void refreshDelegateSnapshot().catch(() => {});
-  // 成就后台预拉：有新成就时侧栏入口直接亮角标，不必等用户打开成就页
-  void refreshAchievements();
   void refreshRoamingFolders();
 
   // Starlink 重连恢复：断线期间的事件全丢了，静默重拉一次清单类数据。

@@ -1,6 +1,5 @@
 import { createEffect, createSignal, Errored, lazy, onSettled, Show, Loading } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
-import { AchievementsModal } from "./components/AchievementsModal";
 import { ChatView } from "./components/ChatView";
 import { SkyBackdrop } from "./components/SkyBackdrop";
 import { HomeView } from "./components/HomeView";
@@ -14,6 +13,7 @@ import { Sidebar } from "./components/Sidebar";
 import { SignatureSplash } from "./components/SignatureSplash";
 import { UpdateModal } from "./components/UpdateModal";
 import { TitleBar } from "./components/TitleBar";
+import { SessionTabs } from "./components/SessionTabs";
 import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";
@@ -23,6 +23,7 @@ import { canAccessTheme } from "./themes";
 import { disconnectStarlink, starlinkStatus } from "./starlink/bridge";
 import { mountSessionShortcuts, setShortcutRecordingActive } from "./sessionShortcuts";
 import { syncWorkspaceOpen } from "./workspaceLayout";
+import { initWindowResizeGuard } from "./windowResize";
 const TerminalSessionView = lazy(() => import("./components/TerminalSessionView"));
 const KnowledgeGraphView = lazy(() => import("./components/KnowledgeGraphView"));
 const JianpuView = lazy(() => import("./components/JianpuView"));
@@ -152,7 +153,6 @@ export default function App() {
       }
     },
   );
-  const [showAchievements, setShowAchievements] = createSignal(false);
   const [showUpdate, setShowUpdate] = createSignal(false);
   const [showInbox, setShowInbox] = createSignal(false);
   createEffect(
@@ -166,6 +166,7 @@ export default function App() {
     setShortcutRecordingActive(false);
     void initStore();
     initLayoutEvents();
+    const disposeWindowResizeGuard = initWindowResizeGuard();
 
     // Native global shortcut events also arrive while the WebView is unfocused/minimized.
     let disposed = false;
@@ -178,6 +179,7 @@ export default function App() {
     onGlobalShortcut("session-shortcut:new-session", () => openNewSession(selectedChatText()));
     onGlobalShortcut("session-shortcut:open-unread", () => void openNextUnreadThread());
     return () => {
+      disposeWindowResizeGuard();
       disposed = true;
       for (const unlisten of unlistens) unlisten();
     };
@@ -211,11 +213,10 @@ export default function App() {
       {/* 全局星野：整扇窗口一张画布，压在应用层之下，暗色主题才出银河 */}
       <SkyBackdrop />
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
-      <TitleBar onOpenStarlinkSettings={() => openSettings("starlink")} />
+      <TitleBar onOpenStarlinkSettings={() => openSettings("starlink")} tabs={<SessionTabs />} />
       <div class="app-body">
         <Sidebar
-        onOpenSettings={() => openSettings()}
-        onOpenAchievements={() => setShowAchievements(true)}
+        onOpenSettings={openSettings}
         onOpenUpdate={() => setShowUpdate(true)}
         onOpenInbox={() => setShowInbox(true)}
       />
@@ -287,9 +288,6 @@ export default function App() {
         >
           <SettingsModal onClose={() => setShowSettings(false)} initialTab={settingsTab()} onEnterSimpleMode={() => { setShowSettings(false); setOnboardingFlow("simple"); }} />
         </Show>
-      </Show>
-      <Show when={showAchievements()}>
-        <AchievementsModal onClose={() => setShowAchievements(false)} />
       </Show>
       <Show when={showInbox()}>
         <ShareInboxModal onClose={() => setShowInbox(false)} />

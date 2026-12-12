@@ -7,7 +7,7 @@ import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
-import { getThemeMeta, visibleThemeSeries, visibleThemes, type ThemePref } from "../themes";
+import { ThemeGallery } from "./ThemePicker";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
   ALL_AGENT_KINDS,
@@ -27,7 +27,6 @@ import {
   refreshRelayStatus,
   renameAntigravityAccount,
   setState,
-  setTheme,
   state,
   switchAntigravityAccount,
   syncAntigravityAccount,
@@ -3340,6 +3339,124 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               </div>
             </div>
 
+            <div class="field">
+              <span class="field-label">后端适配状态</span>
+              <Show
+                when={globalInstructionTargets().length > 0}
+                fallback={<div class="sel-empty">{globalInstructionsLoading() ? "加载中…" : "暂无状态"}</div>}
+              >
+                <div class="wt-list">
+                  <For each={globalInstructionTargets()}>
+                    {(target) => (
+                      <div class="wt-row">
+                        <div class="wt-row-main">
+                          <label class="agent-config-toggle">
+                            <input
+                              type="checkbox"
+                              checked={target.enabled}
+                              disabled={globalInstructionsLoading() || globalInstructionsBusy()}
+                              onChange={(event) => {
+                                const enabled = event.currentTarget.checked;
+                                setGlobalInstructionTargets((targets) =>
+                                  targets.map((item) =>
+                                    item.agentKind === target.agentKind
+                                      ? { ...item, enabled, status: "inactive", detail: enabled ? "待同步" : "已取消适配" }
+                                      : item,
+                                  ),
+                                );
+                                setGlobalInstructionsDirty(true);
+                                setGlobalInstructionsMsg("");
+                              }}
+                            />
+                            <span class={`agent-badge ${target.agentKind}`}>{target.label}</span>
+                          </label>
+                          <span class={`agent-config-status ${target.status}`}>{target.detail}</span>
+                        </div>
+                        <div class="wt-row-sub">
+                          <span class="wt-path" title={target.path}>
+                            {target.path}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </Show>
+            </div>
+          </Show>
+
+          {/* ===== 外观 ===== */}
+          <Show when={tab() === "appearance"}>
+            <ThemeGallery />
+            <AppearanceLayoutSettings />
+          </Show>
+
+          {/* ===== 团队 ===== */}
+          <Show when={tab() === "team"}>
+            {/* Starlink 激活时这里的字段改的是目标机配置，先说清楚再让人动手。 */}
+            <Show when={starlinkStatus().active}>
+              <p class="starlink-note">
+                当前正在操作 {starlinkStatus().hostName || "目标机"}：下面的团队配置读写的是<b>目标机</b>。切换目标机或断开请到「设置 → Starlink」。
+              </p>
+            </Show>
+            <div class="field">
+              <span class="field-label">
+                团队 / 漫游中转站
+                <Show when={state.settings?.relayToken}>
+                  <span class={`relay-state ${state.relay.connected ? "on" : "off"}`}>
+                    {state.relay.connected ? "已连接" : "未连接"}
+                  </span>
+                </Show>
+              </span>
+              <input
+                class="field-input"
+                value={relayServer()}
+                onInput={(e) => setRelayServer(e.currentTarget.value)}
+                placeholder={RELAY_SERVER_PLACEHOLDER}
+              />
+              <span class="field-hint">中转服务地址，一般用默认即可（留空也会回退到默认）。</span>
+            </div>
+
+            <label class="field">
+              <span class="field-label">身份 token</span>
+              <div class="relay-token-row">
+                <input
+                  class="field-input"
+                  value={relayToken()}
+                  onInput={(e) => setRelayToken(e.currentTarget.value)}
+                  placeholder="填写服务端配置的 token"
+                />
+                <button
+                  class="btn secondary small"
+                  disabled={verifying() || !relayToken().trim()}
+                  onClick={() => void verifyRelay()}
+                >
+                  {verifying() ? "验证中…" : "验证"}
+                </button>
+              </div>
+              <span class="field-hint">
+                填写服务端为你配置的身份 token，客户端不会修改或自动生成。<b>填了 token 即开启团队/漫游，清空 token 即关闭。</b>
+              </span>
+              <Show when={verifyMsg()}>
+                <span class={`relay-verify ${verifyMsg().startsWith("✗") ? "bad" : "ok"}`}>
+                  {verifyMsg()}
+                </span>
+              </Show>
+            </label>
+
+            <label class="field">
+              <span class="field-label">群组</span>
+              <input
+                class="field-input"
+                value={relayGroups()}
+                onInput={(e) => setRelayGroups(e.currentTarget.value)}
+                placeholder="如：backend, infra（逗号或空格分隔，可多个）"
+              />
+              <span class="field-hint">
+                只有<b>相同群组</b>的人才能在在线名单里看到彼此、互相分享/漫游；一个人可归属多个群组。<b>留空 = 默认群组</b>（与其他同样未配置群组的人互相可见）。
+              </span>
+            </label>
+
             {/* 团队 Skills：只缓存到 team-skills/，只有 /team:<name> 显式使用时才对当前会话生效 */}
             <div class="field">
               <div class="remote-control-row">
@@ -3525,312 +3642,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </Show>
               </div>
             </Show>
-
-            <div class="field">
-              <span class="field-label">后端适配状态</span>
-              <Show
-                when={globalInstructionTargets().length > 0}
-                fallback={<div class="sel-empty">{globalInstructionsLoading() ? "加载中…" : "暂无状态"}</div>}
-              >
-                <div class="wt-list">
-                  <For each={globalInstructionTargets()}>
-                    {(target) => (
-                      <div class="wt-row">
-                        <div class="wt-row-main">
-                          <label class="agent-config-toggle">
-                            <input
-                              type="checkbox"
-                              checked={target.enabled}
-                              disabled={globalInstructionsLoading() || globalInstructionsBusy()}
-                              onChange={(event) => {
-                                const enabled = event.currentTarget.checked;
-                                setGlobalInstructionTargets((targets) =>
-                                  targets.map((item) =>
-                                    item.agentKind === target.agentKind
-                                      ? { ...item, enabled, status: "inactive", detail: enabled ? "待同步" : "已取消适配" }
-                                      : item,
-                                  ),
-                                );
-                                setGlobalInstructionsDirty(true);
-                                setGlobalInstructionsMsg("");
-                              }}
-                            />
-                            <span class={`agent-badge ${target.agentKind}`}>{target.label}</span>
-                          </label>
-                          <span class={`agent-config-status ${target.status}`}>{target.detail}</span>
-                        </div>
-                        <div class="wt-row-sub">
-                          <span class="wt-path" title={target.path}>
-                            {target.path}
-                          </span>
-                        </div>
-                      </div>
-                    )}
-                  </For>
-                </div>
-              </Show>
-            </div>
-          </Show>
-
-          {/* ===== 外观 ===== */}
-          <Show when={tab() === "appearance"}>
-            {(() => {
-              const renderThemeCard = (themeId: ThemePref) => {
-                const theme = getThemeMeta(themeId);
-                return (
-                  <button
-                    type="button"
-                    class={{
-                      "theme-card": true,
-                      "theme-card-light": theme.id === "ink-light",
-                      "theme-card-dark": theme.id === "ink-dark",
-                      "theme-card-rainbow": theme.id === "rainbow",
-                      "theme-card-gujian-dark": theme.id === "gujian-dark",
-                      "theme-card-gujian-light": theme.id === "gujian-light",
-                      "theme-card-nanyuan-dark": theme.id === "nanyuan-dark",
-                      "theme-card-nanyuan-light": theme.id === "nanyuan-light",
-                      "theme-card-zhaolie-dark": theme.id === "zhaolie-dark",
-                      "theme-card-zhaolie-light": theme.id === "zhaolie-light",
-                      "theme-card-nyanko-light": theme.id === "nyanko-light",
-                      "theme-card-nyanko-dark": theme.id === "nyanko-dark",
-                      "theme-card-kid-dark": theme.id === "kid-dark",
-                      "theme-card-haibara-light": theme.id === "haibara-light",
-                      active: state.theme === theme.id,
-                    }}
-                    aria-pressed={state.theme === theme.id ? "true" : "false"}
-                    onClick={() => setTheme(theme.id)}
-                  >
-                    <Show when={theme.id === "ink-light"}>
-                      <div class="theme-card-preview light" aria-hidden="true">
-                        <span class="theme-preview-tag light">{theme.badgeTag}</span>
-                        <span class="theme-preview-grid" />
-                        <span class="theme-preview-bar" />
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-compass" />
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "ink-dark"}>
-                      <div class="theme-card-preview dark" aria-hidden="true">
-                        <span class="theme-preview-tag dark">{theme.badgeTag}</span>
-                        <span class="theme-preview-stars" />
-                        <span class="theme-preview-bar" />
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-constellation" />
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "rainbow"}>
-                      <div class="theme-card-preview rainbow" aria-hidden="true">
-                        <span class="theme-preview-tag rainbow">{theme.badgeTag}</span>
-                        <span class="theme-preview-aurora" />
-                        <span class="theme-preview-spectrum" />
-                        <span class="theme-preview-bar" />
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-prism" />
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "gujian-dark"}>
-                      <div class="theme-card-preview gujian-dark" aria-hidden="true">
-                        <span class="theme-preview-tag gujian-dark">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">故剑</span>
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "gujian-light"}>
-                      <div class="theme-card-preview gujian-light" aria-hidden="true">
-                        <span class="theme-preview-tag gujian-light">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">素诏</span>
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "nanyuan-dark"}>
-                      <div class="theme-card-preview nanyuan-dark" aria-hidden="true">
-                        <span class="theme-preview-tag nanyuan-dark">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">南园</span>
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "nanyuan-light"}>
-                      <div class="theme-card-preview nanyuan-light" aria-hidden="true">
-                        <span class="theme-preview-tag nanyuan-light">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">少陵</span>
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "zhaolie-dark"}>
-                      <div class="theme-card-preview zhaolie-dark" aria-hidden="true">
-                        <span class="theme-preview-tag zhaolie-dark">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">志烈</span>
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "zhaolie-light"}>
-                      <div class="theme-card-preview zhaolie-light" aria-hidden="true">
-                        <span class="theme-preview-tag zhaolie-light">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">德昭</span>
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "nyanko-light"}>
-                      <div class="theme-card-preview nyanko-light" aria-hidden="true">
-                        <span class="theme-preview-tag nyanko-light">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">老师</span>
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "nyanko-dark"}>
-                      <div class="theme-card-preview nyanko-dark" aria-hidden="true">
-                        <span class="theme-preview-tag nyanko-dark">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">大斑</span>
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "kid-dark"}>
-                      <div class="theme-card-preview kid-dark" aria-hidden="true">
-                        <span class="theme-preview-tag kid-dark">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">1412</span>
-                      </div>
-                    </Show>
-                    <Show when={theme.id === "haibara-light"}>
-                      <div class="theme-card-preview haibara-light" aria-hidden="true">
-                        <span class="theme-preview-tag haibara-light">{theme.badgeTag}</span>
-                        <span class="theme-preview-sheet" />
-                        <span class="theme-preview-seal">霁雪</span>
-                      </div>
-                    </Show>
-                    <div class="theme-card-meta">
-                      <span class="theme-card-title">{theme.title}</span>
-                      <span class="theme-card-sub">{theme.subtitle}</span>
-                    </div>
-                  </button>
-                );
-              };
-
-              const activeSeries = () => visibleThemeSeries(state.settings?.relayToken);
-              const totalVisibleThemes = () => visibleThemes(state.settings?.relayToken).length;
-              return (
-                <section class="settings-group">
-                  <h3 class="settings-group-title">主题风格</h3>
-                  <p class="settings-group-desc">
-                    {totalVisibleThemes() > 11
-                      ? `按系列分组归类，共 ${totalVisibleThemes()} 套主题即点即换，选择会自动记住；含实时风铃物理、森夜灵萤、飞牌白羽、棱镜细雪与国画动态特效。`
-                      : `按系列分组归类，共 ${totalVisibleThemes()} 套主题即点即换，选择会自动记住；含飞牌白羽、棱镜细雪、晨曦星火与汉风国画动态特效。`}
-                  </p>
-                  <div class="theme-series-list">
-                    <For each={activeSeries()}>
-                      {(series) => {
-                        const count = series.subgroups
-                          ? series.subgroups.reduce((sum, g) => sum + g.themeIds.length, 0)
-                          : (series.themeIds?.length ?? 0);
-                        return (
-                          <div class="theme-series">
-                            <div class="theme-series-head">
-                              <div class="theme-series-left">
-                                <span class={`theme-series-badge ${series.id}`}>{series.badge}</span>
-                                <span class="theme-series-name">{series.title}</span>
-                                <span class="theme-series-count">{count} 套</span>
-                              </div>
-                              <span class="theme-series-note">{series.note}</span>
-                            </div>
-                            <Show when={series.subgroups}>
-                              <For each={series.subgroups!}>
-                                {(sub) => (
-                                  <div class="theme-subgroup">
-                                    <div class="theme-subgroup-head">
-                                      <span class="theme-subgroup-title">
-                                        <span class={`theme-subgroup-dot ${sub.tone}`} aria-hidden="true" />
-                                        {sub.title}
-                                      </span>
-                                      <span class="theme-subgroup-quote">{sub.quote}</span>
-                                    </div>
-                                    <div class="theme-cards cols-2">
-                                      <For each={sub.themeIds}>{(id) => renderThemeCard(id)}</For>
-                                    </div>
-                                  </div>
-                                )}
-                              </For>
-                            </Show>
-                            <Show when={series.themeIds}>
-                              <div class={`theme-cards cols-${series.columns}`}>
-                                <For each={series.themeIds!}>{(id) => renderThemeCard(id)}</For>
-                              </div>
-                            </Show>
-                          </div>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </section>
-              );
-            })()}
-            <AppearanceLayoutSettings />
-          </Show>
-
-          {/* ===== 团队 ===== */}
-          <Show when={tab() === "team"}>
-            {/* Starlink 激活时这里的字段改的是目标机配置，先说清楚再让人动手。 */}
-            <Show when={starlinkStatus().active}>
-              <p class="starlink-note">
-                当前正在操作 {starlinkStatus().hostName || "目标机"}：下面的团队配置读写的是<b>目标机</b>。切换目标机或断开请到「设置 → Starlink」。
-              </p>
-            </Show>
-            <div class="field">
-              <span class="field-label">
-                团队 / 漫游中转站
-                <Show when={state.settings?.relayToken}>
-                  <span class={`relay-state ${state.relay.connected ? "on" : "off"}`}>
-                    {state.relay.connected ? "已连接" : "未连接"}
-                  </span>
-                </Show>
-              </span>
-              <input
-                class="field-input"
-                value={relayServer()}
-                onInput={(e) => setRelayServer(e.currentTarget.value)}
-                placeholder={RELAY_SERVER_PLACEHOLDER}
-              />
-              <span class="field-hint">中转服务地址，一般用默认即可（留空也会回退到默认）。</span>
-            </div>
-
-            <label class="field">
-              <span class="field-label">身份 token</span>
-              <div class="relay-token-row">
-                <input
-                  class="field-input"
-                  value={relayToken()}
-                  onInput={(e) => setRelayToken(e.currentTarget.value)}
-                  placeholder="填写服务端配置的 token"
-                />
-                <button
-                  class="btn secondary small"
-                  disabled={verifying() || !relayToken().trim()}
-                  onClick={() => void verifyRelay()}
-                >
-                  {verifying() ? "验证中…" : "验证"}
-                </button>
-              </div>
-              <span class="field-hint">
-                填写服务端为你配置的身份 token，客户端不会修改或自动生成。<b>填了 token 即开启团队/漫游，清空 token 即关闭。</b>
-              </span>
-              <Show when={verifyMsg()}>
-                <span class={`relay-verify ${verifyMsg().startsWith("✗") ? "bad" : "ok"}`}>
-                  {verifyMsg()}
-                </span>
-              </Show>
-            </label>
-
-            <label class="field">
-              <span class="field-label">群组</span>
-              <input
-                class="field-input"
-                value={relayGroups()}
-                onInput={(e) => setRelayGroups(e.currentTarget.value)}
-                placeholder="如：backend, infra（逗号或空格分隔，可多个）"
-              />
-              <span class="field-hint">
-                只有<b>相同群组</b>的人才能在在线名单里看到彼此、互相分享/漫游；一个人可归属多个群组。<b>留空 = 默认群组</b>（与其他同样未配置群组的人互相可见）。
-              </span>
-            </label>
 
             <div class="field">
               <div class="remote-control-row">

@@ -88,7 +88,7 @@ try {
     // 侧栏内层不能比外壳宽（否则盖住主区域），标题栏左列也必须与侧栏同宽。
     assert.ok(p.sidebarPanel.width <= p.sidebarShell.width + 1, `${w}x${h}: 侧栏面板 ${p.sidebarPanel.width} 宽于外壳 ${p.sidebarShell.width}`);
     assert.ok(Math.abs(p.titlebarSide.width - p.sidebarShell.width) < 1, `${w}x${h}: 标题栏左列 ${p.titlebarSide.width} 与侧栏 ${p.sidebarShell.width} 错位`);
-    // 设置/成就入口不能被紧凑化隐藏。
+    // 设置/外观入口不能被紧凑化隐藏。
     assert.notEqual(p.footDisplay, 'none', `${w}x${h}: 侧栏底部入口被隐藏`);
   }
   assert.ok((await probe()).sidebarShell.width <= 216, '窄窗侧栏让出宽度');

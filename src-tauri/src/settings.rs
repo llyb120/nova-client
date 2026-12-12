@@ -315,7 +315,7 @@ pub struct Settings {
     /// 侧边栏右键自定义终端菜单项。
     #[serde(default)]
     pub terminal_menu_items: Vec<TerminalMenuItem>,
-    /// 界面皮肤（ink-dark / ink-light / rainbow / gujian-dark / gujian-light / nanyuan-dark / nanyuan-light / zhaolie-dark / zhaolie-light / nyanko-light / nyanko-dark / kid-dark / haibara-light，空 = 未设置，由前端 localStorage 迁移）
+    /// 界面皮肤（标识见 src/themes.ts，空值从前端偏好迁移）
     pub theme: String,
     /// 简易模式（面向普通用户）：隐藏模型与项目选择器（统一临时目录与服务端模型）、按时间展示会话。
     #[serde(default)]

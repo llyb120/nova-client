@@ -20,10 +20,10 @@ try {
     window.setSidebarState = setState;
     window.setShown = setShown;
     render(() => <><TitleBar /><Show when={shown()}><Sidebar onOpenSettings={() => {}}
-      onOpenAchievements={() => {}} onOpenUpdate={() => {}} onOpenInbox={() => {}} /></Show></>,
+      onOpenUpdate={() => {}} onOpenInbox={() => {}} /></Show></>,
       document.getElementById('root'));
   `);
-  server = await createServer({ optimizeDeps: { entries: [`${name}.html`] }, server: { host: '127.0.0.1', port: 0 } });
+  server = await createServer({ optimizeDeps: { entries: [`${name}.html`] }, server: { host: '127.0.0.1', port: 5199, strictPort: false } });
   await server.listen();
   browser = await chromium.launch({ channel: 'msedge', headless: true });
   const page = await browser.newPage({ viewport: { width: 1100, height: 700 } });

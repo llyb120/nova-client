@@ -732,6 +732,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
               <button
                 type="button"
                 class="sdb-trigger"
+                aria-label="指挥会话"
                 disabled={isPendingThread()}
                 title={
                   isDraft()
@@ -749,10 +750,11 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
               <button
                 type="button"
                 class="sdb-status-pill"
+                aria-label={isDraft() ? `配置指挥会话，${primarySummary()}` : undefined}
                 disabled={isPendingThread()}
                 title={
                   isDraft()
-                    ? "点击修改新会话的指挥目标与参与阶段"
+                    ? `${primarySummary()} · 点击修改指挥目标与参与阶段`
                     : "点击修改当前会话的指挥目标与参与阶段"
                 }
                 onClick={openModal}
@@ -813,11 +815,12 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                 <button
                   type="button"
                   class="sdb-bar-btn sdb-bar-btn-off"
+                  aria-label={isDraft() ? "关闭指挥会话" : undefined}
                   disabled={saving() || isPendingThread()}
                   title={isDraft() ? "暂时关闭新会话的指挥模式" : "暂时关闭当前会话的指挥模式"}
                   onClick={() => void handleQuickDisable()}
                 >
-                  关闭
+                  <Show when={isDraft()} fallback="关闭"><IconX size={14} /></Show>
                 </button>
               </div>
             </div>

@@ -1,0 +1,16 @@
+<svg fill="none" xmlns="http://www.w3.org/2000/svg" viewBox="-350 0 2200 1000" aria-hidden="true">
+   <defs>
+    <linearGradient id="staves"><stop stop-color="#ffeab5" stop-opacity="0"/><stop offset=".25" stop-color="#ffd387"/><stop offset=".42" stop-color="#ffefbf"/><stop offset=".48" stop-color="#ffeca9" stop-opacity="0"/><stop offset=".72" stop-color="#fff5c9" stop-opacity="0"/><stop offset=".84" stop-color="#7ce8dc"/><stop offset="1" stop-color="#fff4bc" stop-opacity="0"/></linearGradient>
+    <radialGradient id="glint"><stop stop-color="#fff"/><stop offset=".08" stop-color="#fffbd3"/><stop offset=".28" stop-color="#ffe5a0" stop-opacity=".45"/><stop offset="1" stop-color="#fba65b" stop-opacity="0"/></radialGradient>
+    <g id="spark"><circle r="24" fill="url(#glint)"/><ellipse rx="2.1" ry="37" fill="url(#glint)"/><ellipse rx="41" ry="1.7" fill="url(#glint)"/></g>
+   </defs>
+   <g stroke="url(#staves)" stroke-width="1" opacity=".47">
+    <path id="threadline" d="M310 790 C705 468 841 881 1150 868 S1564 607 1840 777"/>
+    <use href="#threadline" y="-8"/><use href="#threadline" y="-16"/><use href="#threadline" y="-24"/><use href="#threadline" y="-32"/>
+    <path d="M320 963 Q662 597 1165 820 T1840 584 M325 1082 C845 502 880 861 1250 862 S1620 620 1845 551"/>
+   </g>
+   <g color="#ffecc5" stroke="none"><use href="#spark" x="845" y="728"/><use href="#spark" x="945" y="602"/><use href="#spark" x="1520" y="535"/><use href="#spark" transform="translate(1301 925) scale(.6)"/><use href="#spark" x="1460" y="730"/>
+   <ellipse cx="1164" cy="392" rx="86" ry="2.4" fill="url(#glint)"/>
+   <circle cx="1164" cy="392" r="59" fill="url(#glint)" opacity=".6"/>
+   <path fill="#fff5ca" d="M1164 371l1.7 18 8 3-8 2-1.7 19-2-19-8-2 8-3z"/></g>
+  </svg>

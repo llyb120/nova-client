@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ExclusiveChatIdentity } from "./components/ExclusiveChatMark";
 import type {
-  Achievement,
   AgentKind,
   AgySwarmState,
   AgyTerminalHandoffResult,
@@ -426,7 +425,6 @@ export const api = {
   verifyRelay: (server: string, token: string, groups: string) =>
     invoke<number>("verify_relay", { server, token, groups }),
   getRelayPeers: () => invoke<{ peers: Peer[] } | Peer[]>("get_relay_peers"),
-  listAchievements: () => invoke<Achievement[]>("list_achievements"),
   getRelayInbox: () => invoke<IncomingShare[]>("get_relay_inbox"),
   shareThread: (threadId: string, to: string) =>
     invoke<void>("share_thread", { threadId, to }),

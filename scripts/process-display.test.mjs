@@ -4,6 +4,7 @@ import { backgroundDeliveryNotice, liveModel, processSegments, processSummary, p
 
 const thought = (id, text = "分析\n下一步") => ({ type: "thought", id, text });
 const tool = (id, kind, status = "completed") => ({ type: "tool", id, kind, status, title: `${kind}\nfile.ts` });
+const locatedTool = (id, kind, path, status = "completed") => ({ ...tool(id, kind, status), locations: [{ path }] });
 const items = [thought(1), tool(2, "read"), tool(3, "edit"), { type: "assistant", id: 4, text: "进展" }, thought(5)];
 const segments = processSegments(items);
 assert.deepEqual(segments.map(s => [s.type, s.id]), [["process", 1], ["item", 4], ["process", 5]]);
@@ -13,6 +14,12 @@ assert.equal(processSummary([tool(1, "read"), tool(2, "read", "failed")]), "读�
 assert.equal(processSummary([tool(1, "execute"), tool(2, "execute"), tool(3, "execute")]), "执行命令 ×3");
 assert.equal(processSummary([tool(1, "execute"), tool(2, "read"), tool(3, "execute")]), "执行命令 ×2、读取文件 ×1");
 assert.equal(processSummary([thought(1)]), "分析思路");
+assert.equal(processSummary([locatedTool(1, "edit", "C:\\repo\\src\\components\\ChatView.tsx")]), "修改文件 ×1 · components/ChatView.tsx");
+assert.equal(processSummary([
+  locatedTool(1, "edit", "/repo/src/components/ChatView.tsx"),
+  locatedTool(2, "edit", "/repo/src/processDisplay.ts"),
+  locatedTool(3, "edit", "/repo/src/components/ChatView.tsx"),
+]), "修改文件 ×3 · components/ChatView.tsx、src/processDisplay.ts");
 assert.deepEqual(processLiveLines(segments[0].items), ["已完成 · read file.ts", "已完成 · edit file.ts"]);
 assert.deepEqual(processLiveLines([thought(1), tool(2, "search", "in_progress")]), ["下一步", "进行中 · search file.ts"]);
 assert.deepEqual(processLiveLines([tool(1, "read"), thought(2, "开始思考")]), ["已完成 · read file.ts", "开始思考"]);

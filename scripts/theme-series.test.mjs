@@ -1,0 +1,343 @@
+// Exercise the real home, appearance dialog and sidebar with only native IPC stubbed.
+import assert from 'node:assert/strict';
+import { mkdir, writeFile, rm } from 'node:fs/promises';
+import { createServer } from 'vite';
+import { chromium } from 'playwright-core';
+
+const name = `theme-series-${process.pid}`;
+const output = process.env.TEST_OUTPUT_DIR;
+let server, browser;
+try {
+  await writeFile(`${name}.html`, `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="icon" href="data:,"><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`);
+  await writeFile(`${name}.tsx`, `
+    import { createSignal, Show, flush } from 'solid-js';
+    import { render } from '@solidjs/web';
+    import { ChatView } from './src/components/ChatView';
+    import { createBlankTarget, createBlankStage, setNewSessionDelegateDraft } from './src/orchestrator';
+    import { HomeView } from './src/components/HomeView';
+    import { TitleBar } from './src/components/TitleBar';
+    import { Sidebar } from './src/components/Sidebar';
+    import { SkyBackdrop } from './src/components/SkyBackdrop';
+    import { SettingsModal } from './src/components/SettingsModal';
+    import { initTheme, setState, state } from './src/store';
+    import { THEMES, THEME_SERIES } from './src/themes';
+    import '@fontsource-variable/inter';
+    import '@fontsource-variable/jetbrains-mono';
+    import './src/app.css';
+    initTheme();
+    const [tab, setTab] = createSignal('');
+    const home = () => !state.currentId;
+    const titles = ['轻量版界面微调', '整理项目文档', '接入模型选择器', '检查版本更新', '项目结构梳理', '检查窗口布局'];
+    flush(() => setState(s => {
+      s.settings = { lyraEnabled: true, relayToken: '', sceneModels: {}, terminalMenus: [], autoMode: false };
+      s.threads = titles.map((title, i) => ({ id: 'id'+i, title, agentKind: 'lyra', cwd: 'D:/code/nova', createdAt: 1, updatedAt: 1 }));
+    }));
+    const route = enabled => flush(() => {
+      setState(s => {
+        s.currentId = enabled ? null : 'id0';
+        s.title = titles[0];
+        s.agentKind = 'lyra';
+        s.cwd = 'D:/code/nova';
+        s.items = enabled ? [] : [
+          {id:1, type:'user', text:'帮我整理一下这段钢琴二重奏的结构。', ts:1},
+          {id:2, type:'assistant', text:'整段有 **16 小节**。高声部先奏出主题，低声部在下一拍应答。\\n\\n- 第一声部由红莉栖领奏\\n- 第二声部是真帆的回应\\n\\n> 最后的长音落在同一个和弦里。', ts:2},
+          {id:3, type:'turn', ts:2, durationMs:2000, stopReason:'end_turn'},
+          {id:4, type:'user', text:'怎样表示每个小节的旋律？', ts:3},
+          {id:5, type:'assistant', text:'用音高数组保存每个声部，0 表示休止。\\n\\n~~~js\\nconst melody = [74, 76, 77, 81, 79, 77];\\n~~~', ts:4},
+          {id:6, type:'turn', ts:5, durationMs:3000, stopReason:'end_turn'},
+        ];
+      });
+    });
+    const draft = () => setNewSessionDelegateDraft({ enabled:true, targets:[createBlankTarget(1, {name:'长名称的会话协作者',model:'custom-model'})], stages:[createBlankStage(),createBlankStage(2)] });
+    window.test = { setState, setHome:route, setTab, draft, theme: () => state.theme,
+      ids: THEME_SERIES.flatMap(s => s.themeIds.concat(s.hiddenTheme || [])), themes: THEMES.map(t=>t.id) };
+    render(() => <div class={{ app: true, "app-in-session": !home() }}><SkyBackdrop/><TitleBar/><div class="app-body">
+      <Sidebar onOpenSettings={t=>setTab(t || 'general')} onOpenInbox={()=>{}} onOpenUpdate={()=>{}} />
+      <Show when={home()} fallback={<ChatView />}><HomeView /></Show>
+      </div><Show when={tab()}><SettingsModal initialTab={tab()} onClose={()=>setTab('')} /></Show>
+      </div>, document.getElementById('root'));
+  `);
+  server = await createServer({ optimizeDeps: { entries: [`${name}.html`] }, server: { host: '127.0.0.1', port: 21300 + process.pid % 900, strictPort: false } });
+  await server.listen();
+  browser = await chromium.launch({ ...(process.env.TEST_BROWSER ? {executablePath: process.env.TEST_BROWSER} : {channel:'msedge'}), headless: true });
+  const page = await browser.newPage({ viewport: {width: 1440, height: 900} });
+  page.setDefaultTimeout(9000);
+  const errors = [], art = new Set();
+  page.on('pageerror', e => { errors.push(e.message); console.error(e.stack); });
+  page.on('request', req => { if (req.url().includes('/assets/steins/')) art.add(req.url().split('/').pop()); });
+  page.on('response', r => { if (!r.ok() && r.status() !== 304) errors.push(`${r.status()} ${r.url()}`); });
+  await page.addInitScript(() => {
+    window.calls = [];
+    window.audio = [];
+    window.sweeps = 0;
+    document.addEventListener('animationstart', e => { if (e.animationName === 'sg-sweep') window.sweeps++; });
+    window.AudioContext = class extends AudioContext { constructor() { super(); window.audio.push(this); } };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener() {}};
+    window.__TAURI_INTERNALS__ = {
+      metadata: {currentWindow: {label:'main'}, currentWebview: {label:'main'}},
+      transformCallback: () => 0, unregisterCallback: () => {},
+      invoke: async (cmd, args) => {
+        window.calls.push([cmd,args]);
+        if (cmd === 'scratch_dir') return 'D:/code/nova';
+        if (cmd === 'plugin:app|version') return '0.1.809';
+        if (cmd.startsWith('list_') || cmd === 'get_model_options') return [];
+        return null;
+      },
+    };
+  });
+  const shot = async label => {
+    if (!output) return;
+    await mkdir(output, {recursive:true});
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(720);
+    await page.screenshot({path:`${output}/${label}.png`});
+  };
+  const theme = id => page.waitForFunction(id => window.test.theme() === id && document.documentElement.dataset.theme === id, id);
+  const gallery = async () => {
+    await page.getByRole('button', {name:'外观',exact:true}).click();
+    await page.locator('.theme-gallery').waitFor();
+  };
+  const dismiss = async () => {
+    await page.evaluate(() => window.test.setTab(''));
+    await page.locator('.settings-modal').waitFor({state:'detached'});
+  };
+  const card = id => page.locator(`.theme-series-card[data-series=${id}]`);
+  const picker = page.locator('.home-theme-picker button');
+  const input = page.locator('.home-composer textarea');
+  const meter = page.locator('.sg-meter');
+  const sweepCount = () => page.evaluate(() => window.sweeps);
+  const noScore = async () => {
+    assert.equal(await page.locator('.sg-runner').evaluateAll(nodes => nodes.flatMap(n => n.getAnimations()).length), 0);
+    assert.equal(await page.locator('.sg-wave').isVisible(), false);
+  };
+  const checkReadingChange = async reading => {
+    await page.waitForFunction(() => document.querySelector('.sg-tubes.is-changing') !== null);
+    await page.waitForFunction(reading => document.querySelector('.sg-meter')?.getAttribute('aria-label')?.includes(reading), reading);
+    assert.equal(await sweepCount(), 0);
+  };
+  const checkScore = async path => {
+    await page.waitForFunction(path => {
+      const runners = [...document.querySelectorAll('.sg-runner')];
+      return runners.length === 2 && runners.every(el => el.getAnimations().some(a => a.animationName === path));
+    }, path);
+    const runners = page.locator('.sg-runner');
+    const x = await runners.first().evaluate(el => el.getBoundingClientRect().x);
+    await page.waitForFunction(x => Math.abs(document.querySelector('.sg-runner').getBoundingClientRect().x-x) > 3, x);
+    const distance = await runners.evaluateAll(([a,b]) => Math.abs(a.getBoundingClientRect().x-b.getBoundingClientRect().x));
+    assert.ok(distance > 100, 'The two voices should be offset by half a cycle');
+  };
+  // Use the actual computed foreground and surface colors, including color-mix and opacity.
+  const checkContrast = async selectors => {
+    const report = await page.evaluate(selectors => {
+      const ctx = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
+      function luminance() {
+        const rgb = Array.from(ctx.getImageData(0,0,1,1).data.slice(0,3), c => {
+          const v = c/255;
+          return v <= .04045 ? v/12.92 : ((v+.055)/1.055)**2.4;
+        });
+        return .2126*rgb[0] + .7152*rgb[1] + .0722*rgb[2];
+      }
+      const paint = color => { ctx.fillStyle=color; ctx.fillRect(0,0,1,1); };
+      return selectors.map(selector => {
+        const node = document.querySelector(selector);
+        if (!node) throw Error(selector);
+        ctx.clearRect(0,0,1,1);
+        const layers = [];
+        for (let el=node;el;el=el.parentElement) layers.unshift(getComputedStyle(el).backgroundColor);
+        layers.forEach(paint);
+        const bg = luminance();
+        paint(getComputedStyle(node).color);
+        const fg = luminance();
+        return [selector,(Math.max(fg,bg)+.05)/(Math.min(fg,bg)+.05)];
+      });
+    },selectors);
+    for (const [selector,ratio] of report) assert.ok(ratio>=4.5, `${selector} contrast ${ratio}`);
+    console.log(`Minimum solid color contrast ${Math.min(...report.map(([,v])=>v)).toFixed(2)}`);
+  };
+  const checkActions = async () => {
+    const { theme, size, trigger, send, bar } = await page.evaluate(() => {
+      const box = selector => document.querySelector(`.home-composer ${selector}`).getBoundingClientRect().toJSON();
+      return { theme: window.test.theme(), size: [innerWidth,innerHeight], trigger: box('.sdb-trigger, .sdb-active-strip'),
+        send: box('.composer-btn.send'), bar: box('.composer-bar') };
+    });
+    const context = `${theme} ${size.join('x')} ${JSON.stringify({ trigger, send, bar })}`;
+    assert.ok(trigger.width >= 28 && trigger.left >= bar.left-1 && trigger.right <= send.left, context);
+    assert.ok(send.right <= bar.right+1 && send.bottom <= size[1] && send.width > 0, context);
+    assert.ok(Math.abs(trigger.top+trigger.height/2 - send.top-send.height/2) < 1, context);
+  };
+  await page.goto(`${server.resolvedUrls.local[0]}${name}.html`, {waitUntil:'domcontentloaded', timeout:90000});
+  await input.waitFor();
+  const {themes, ids} = await page.evaluate(() => ({themes:window.test.themes,ids:window.test.ids}));
+  assert.deepEqual(ids.sort(), themes.sort());
+  assert.equal(await picker.count(),3);
+  await picker.first().click();
+  await theme('ink-light');
+  await gallery();
+  assert.equal(await page.locator('.theme-series-card').count(),5);
+  assert.equal(await card('natsume').count(),0);
+  assert.equal(await page.locator('.settings-modal .home-theme-picker').count(),0);
+  assert.equal(art.size,0,'Other themes should not load Steins artwork');
+  await shot('gallery');
+  await card('steins').click();
+  await theme('steins-alpha');
+  await dismiss();
+  await meter.waitFor();
+  assert.equal(await picker.count(),2);
+  assert.equal(await page.locator('.sg-intro h1').innerText(), '莫扎特Mozart');
+  const homeText = ['.sg-intro p','.sg-kicker','.new-thread-btn','.composer-bar .pill','.recent-title','.recent-cwd','.sdb-trigger','.composer-input'];
+  await checkContrast(homeText);
+  await shot('alpha');
+  assert.equal(await sweepCount(),0);
+  await checkScore('sg-solo-score');
+  await page.locator('.home-composer .sdb-trigger').click();
+  await page.locator('.sdb-modal').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('.sdb-modal').waitFor({state:'detached'});
+  await input.fill('跨越世界线的草稿');
+  await page.locator('.sg-music').click();
+  await page.waitForFunction(() => window.audio[0]?.state === 'running');
+  await page.mouse.move(1, 1);
+  await checkScore('sg-solo-score');
+  await page.locator('.sg-wave').waitFor();
+  await page.locator('.sg-still').click();
+  await noScore();
+  assert.equal(await page.evaluate(() => window.audio[0].state),'running');
+  await page.locator('.sg-still').click();
+  await checkScore('sg-solo-score');
+  assert.equal(await sweepCount(),0);
+  await picker.last().click();
+  await theme('steins-beta');
+  await checkReadingChange('1.129848');
+  await checkContrast([...homeText, '.composer-btn.send']);
+  assert.equal(await sweepCount(),0);
+  await checkScore('sg-solo-score');
+  await shot('beta');
+  await meter.click();
+  await theme('steins-gate');
+  await checkReadingChange('1.048596');
+  assert.match(await meter.getAttribute('aria-label'), /1\.048596%/);
+  assert.equal(await page.locator('.sg-tube').count(),7);
+  assert.equal(await input.inputValue(),'跨越世界线的草稿');
+  assert.deepEqual(await page.evaluate(() => window.audio.map(a=>a.state)),['running']);
+  assert.equal(await sweepCount(),0);
+  await checkScore('sg-duet-score');
+  await shot('gate-playing');
+  await page.emulateMedia({ reducedMotion:'reduce' });
+  await noScore();
+  await page.emulateMedia({ reducedMotion:'no-preference' });
+  await checkScore('sg-duet-score');
+  await page.locator('.sg-music').click();
+  await page.waitForFunction(() => window.audio[0].state === 'suspended');
+  await checkScore('sg-duet-score');
+  await input.fill('');
+  await checkContrast(homeText);
+  await shot('gate');
+  await page.emulateMedia({ reducedMotion:'reduce' });
+  assert.equal(await page.locator('.sg-pulse').evaluate(el=>el.getAnimations().length),0);
+  await page.emulateMedia({ reducedMotion:'no-preference' });
+  await page.locator('.sg-clean').click();
+  assert.equal(await input.isVisible(),false);
+  await shot('gate-art');
+  if (output) {
+    await page.setViewportSize({width:2560, height:1080});
+    await shot('gate-art-wide');
+    await page.setViewportSize({width:1440, height:900});
+  }
+  await page.locator('.sg-clean').click();
+  await page.locator('.sg-still').click();
+  assert.equal(await page.locator('.sg-pulse').evaluate(el=>el.getAnimations().length),0);
+  await gallery();
+  await card('steins').click();
+  await theme('steins-gate');
+  await card('classic').click();
+  await theme('ink-light');
+  await card('steins').click();
+  await theme('steins-gate');
+  await dismiss();
+  await page.waitForFunction(() => window.audio[0].state === 'closed');
+  await page.reload({waitUntil:'domcontentloaded'});
+  await meter.waitFor();
+  await theme('steins-gate');
+  assert.equal(await page.locator('.sg-sweep').count(), 0);
+  assert.equal(await sweepCount(),0);
+  await meter.click();
+  await theme('steins-beta');
+  await meter.click();
+  await theme('steins-gate');
+  await page.evaluate(()=>window.test.draft());
+  await page.locator('.composer-actions .sdb-status-pill').waitFor();
+  for (const [width,height] of [[1366,768],[1100,700],[960,600],[900,620],[800,550],[680,480],[640,470]]) {
+    await page.setViewportSize({width,height});
+    await checkActions();
+    await shot(`gate-${width}`);
+    const bounds = await page.evaluate(() => ['.home','.sg-meter','.composer-btn.send','.recent','.sg-music','.sdb-status-pill','.sdb-bar-btn-off'].map(sel=>document.querySelector(sel).getBoundingClientRect().toJSON()));
+    for (const box of bounds.slice(1)) {
+      assert.ok(box.x>=bounds[0].x && box.right<=width+1 && box.top>=bounds[0].top-1 && box.bottom<=height+1 && box.height>0, `${width}x${height} ${JSON.stringify(box)}`);
+    }
+  }
+  await page.locator('.sdb-status-pill').click();
+  await page.locator('.sdb-modal').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('.sdb-modal').waitFor({state:'detached'});
+  await page.getByRole('button',{name:'关闭指挥会话',exact:true}).click();
+  await page.setViewportSize({width:1440,height:900});
+  await page.locator('.sdb-trigger').waitFor();
+  for (const id of ['alpha','beta','gate']) {
+    if (id === 'gate') await meter.click();
+    else await picker.nth(id === 'alpha' ? 0 : 1).click();
+    await theme(`steins-${id}`);
+    await page.evaluate(() => window.test.setHome(false));
+    await page.locator('.ht-assistant').first().waitFor();
+    await page.locator('.ht-assistant pre').first().waitFor();
+    await shot(`chat-${id}`);
+    await checkContrast(['.sg-chat-title strong','.sg-chat-title small','.ht-user-text','.ht-assistant','.ht-assistant pre','.composer-input','.composer-bar .pill','.sdb-trigger']);
+    if (id !== 'gate') {
+      const before = await sweepCount();
+      await page.locator('.new-thread-btn').click();
+      await picker.first().waitFor();
+      assert.equal(await page.locator('.sg-sweep').count(),0);
+      assert.equal(await sweepCount(),before, 'New conversation must not trigger a worldline sweep');
+      await checkScore('sg-solo-score');
+    }
+  }
+  assert.equal(await page.locator('.sg-chat-header .sg-tube').count(), 7);
+  assert.equal(await meter.count(), 0);
+  assert.equal(await picker.count(),0);
+  await page.locator('.sidebar-head-toggle[aria-controls="main-sidebar"]').click();
+  await page.locator('.titlebar-side.collapsed').waitFor();
+  await gallery();
+  await card('xuandi').click();
+  await dismiss();
+  await page.evaluate(() => window.test.setHome(true));
+  await picker.first().waitFor();
+  assert.equal(await picker.count(),4);
+  await picker.last().click();
+  await theme('nanyuan-light');
+  await shot('xuandi');
+  await page.locator('.sidebar-rail-pin').click();
+  await page.locator('.titlebar-side:not(.collapsed)').waitFor();
+  for (const [id, count] of [['conan',2],['zhaolie',2],['classic',3],['xuandi',4]]) {
+    await gallery();
+    await card(id).click();
+    await dismiss();
+    assert.equal(await picker.count(), count);
+    assert.equal(await page.locator('.home-composer .sdb-trigger').count(), 1);
+    if (id === 'xuandi') await theme('nanyuan-light');
+    for (const button of await picker.all()) {
+      await button.click();
+      assert.equal(await button.getAttribute('aria-pressed'), 'true');
+      await checkActions();
+      await page.setViewportSize({width: 960, height: 600});
+      await checkActions();
+      await page.setViewportSize({width: 640, height: 470});
+      await checkActions();
+      await page.setViewportSize({width: 1440, height: 900});
+    }
+  }
+  assert.deepEqual(errors,[]);
+  console.log('Theme series, native home layout, divergence, audio, draft and preference checks passed.');
+} finally {
+  await browser?.close();
+  await server?.close();
+  await Promise.all([`${name}.html`,`${name}.tsx`].map(path=>rm(path,{force:true})));
+}
