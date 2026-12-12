@@ -12,14 +12,7 @@ import haiHairInnerUrl from "./assets/conan/hai-hair-inner.webp";
 import haiHairLocksUrl from "./assets/conan/hai-hair-locks.webp";
 import haiHairWispsUrl from "./assets/conan/hai-hair-wisps.webp";
 
-/**
- * 《名侦探柯南》双主题（基德 · 月下の奇術師 / 灰原哀 · 霁雪初晴）GPU WebGL 多层视差物理渲染引擎：
- * - 拆分独立轻量化着色器（静底直通 + 基德物理 + 灰原哀物理），降低集显 SIMD 寄存器压力；
- * - 基德：双层 3D 披风错层翻卷（上层月光白帆覆盖下层钢蓝暗面折摆）+ 不可伸长布料定长内缩 + 碎发与西装下摆联动；
- * - 灰原哀：三层 Live2D 分离短发（内层主体卷发 / 外层飘逸发束 / 凌空飞丝）+ 白大褂与百褶裙独立开合 + 雪枝与瓶花纯定长弧摆；
- * - 完整上下文丢失保护与自愈：任何 webglcontextlost 或未就绪状态下立即隐藏 WebGL 画布并无痕展示静态底图，杜绝白屏，待 contextrestored 后自动恢复。
- */
-
+/** 两套主题共享原画坐标系和静态网格，WebGL 不可用时由 CSS 原画兜底。 */
 export type ConanThemeMode = "kid-dark" | "haibara-light";
 
 type LayerKey =
@@ -87,347 +80,258 @@ const THEME_KEYS: Record<ConanThemeMode, readonly LayerKey[]> = {
   ],
 };
 
-const VS_SRC = `
-attribute vec2 aPos;
-uniform vec2 uViewport;
-uniform vec4 uQuadArt;
-uniform vec3 uLayout;
-varying vec2 vArtPos;
+const MODES: Record<LayerKey, number> = {
+  kidBase: 0, kidJacket: 1, kidHair: 2, kidCapeUnder: 31, kidCapeUpper: 32,
+  haiBase: 0, haiBranch: 4, haiFlower: 5, haiSkirt: 61, haiCoat: 62,
+  haiHairInner: 71, haiHairLocks: 72, haiHairWisps: 73,
+};
 
-void main() {
-  vec2 art = uQuadArt.xy + aPos * uQuadArt.zw;
-  vArtPos = art;
-  vec2 screen = uLayout.xy + art * uLayout.z;
-  vec2 clip = (screen / uViewport) * 2.0 - 1.0;
-  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-}
-`;
+// 所有动画层共享一张规则网格。纹理坐标不变，只移动顶点，细线随原画一起弯曲。
+// 相邻层使用相同的网格与接缝位移，避免分层边缘在阵风中露底。
+const COLS = 48;
+const ROWS = 36;
 
-// 静态底图专用极简直通着色器：避免全屏 1344×756 像素背负物理分支寄存器压力
-const FS_BASE_SRC = `
-precision mediump float;
-
-uniform sampler2D uTex;
-uniform vec4 uTexArt;
-varying vec2 vArtPos;
-
-void main() {
-  vec2 uv = (vArtPos - uTexArt.xy) / uTexArt.zw;
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-    gl_FragColor = vec4(0.0);
-    return;
+function createMesh() {
+  // 前四个顶点供底图和减弱动态模式直接绘制。
+  const vertices = [0, 0, 1, 0, 0, 1, 1, 1];
+  const indices: number[] = [];
+  for (let y = 0; y <= ROWS; y++) {
+    for (let x = 0; x <= COLS; x++) {
+      vertices.push(x / COLS, y / ROWS);
+      if (x === COLS || y === ROWS) continue;
+      const a = 4 + y * (COLS + 1) + x;
+      const b = a + COLS + 1;
+      indices.push(a, b, a + 1, a + 1, b, b + 1);
+    }
   }
-  gl_FragColor = texture2D(uTex, uv);
+  return { vertices: new Float32Array(vertices), indices: new Uint16Array(indices) };
+}
+
+const VS_COMMON = `
+attribute vec2 aPos;
+uniform vec4 uRect;
+uniform vec4 uClip;
+varying mediump vec2 vUV;
+
+void project(vec2 p) {
+  vUV = aPos;
+  gl_Position = vec4(p * uClip.xy + uClip.zw, 0.0, 1.0);
 }
 `;
 
-const FS_COMMON = `
-precision highp float;
+const VS_BASE = `
+${VS_COMMON}
+void main() {
+  project(uRect.xy + aPos * uRect.zw);
+}
+`;
 
+const FS_BASE = `
+precision mediump float;
 uniform sampler2D uTex;
-uniform vec4 uTexArt;
+varying mediump vec2 vUV;
+void main() {
+  gl_FragColor = texture2D(uTex, vUV);
+}
+`;
+
+const FS_MOTION = `
+precision mediump float;
+uniform sampler2D uTex;
+varying mediump vec2 vUV;
+varying mediump vec4 vLight;
+
+void main() {
+  vec4 c = texture2D(uTex, vUV);
+  // 在预乘空间调节亮部，保留线稿、透明边缘与水彩底色。
+  float ink = smoothstep(0.18, 0.54, dot(c.rgb, vec3(0.299, 0.587, 0.114)));
+  gl_FragColor = vec4(min(c.rgb * (1.0 + ink * vLight.rgb), vec3(c.a)), c.a) * vLight.a;
+}
+`;
+
+const VS_MOTION = `
+${VS_COMMON}
 uniform int uMode;
 uniform float uPhase;
 uniform float uWind;
-uniform float uAmp;
+uniform float uWindRate;
+varying mediump vec4 vLight;
 
-varying vec2 vArtPos;
-
-vec4 sampleArt(vec2 artP) {
-  vec2 uv = (artP - uTexArt.xy) / uTexArt.zw;
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-    return vec4(0.0);
-  }
-  return texture2D(uTex, uv);
+// 按传播时间近似稍早的风力。轻的发梢先响应，厚衣料与披风背面随后回落。
+float breeze(float delay) {
+  return clamp(uWind - uWindRate * delay, 0.10, 1.55);
 }
 
-// GLSL ES 1.00 安全幂次：规避 ANGLE D3D11 在 x <= 0 时产生未定义或 NaN
-float safePow(float x, float y) {
-  return x <= 0.0001 ? 0.0 : pow(x, y);
-}
-
-// 刚体定长逆旋转：严格保持发丝/树枝/衣摆长度与描边粗细，绝不产生橡皮筋拉伸感
-vec2 rotAround(vec2 p, vec2 pivot, float theta) {
-  float cs = cos(-theta);
-  float sn = sin(-theta);
-  vec2 r = p - pivot;
-  return pivot + vec2(r.x * cs - r.y * sn, r.x * sn + r.y * cs);
-}
-
-// 预乘 Alpha 织物明暗折光，保护黑色动漫线稿不被冲淡发灰
-vec4 applyClothShade(vec4 pm, float shade, vec3 tintMul) {
-  if (pm.a < 0.004) return pm;
-  vec3 rgb = pm.rgb / pm.a;
-  float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
-  float inkProtect = smoothstep(0.20, 0.46, lum);
-  vec3 factor = mix(vec3(1.0), vec3(1.0) + shade * tintMul, inkProtect);
-  rgb = clamp(rgb * factor, 0.0, 1.0);
-  return vec4(rgb * pm.a, pm.a);
+vec2 bend(vec2 p, vec2 root, float angle) {
+  vec2 r = p - root;
+  return root + r * cos(angle) + vec2(-r.y, r.x) * sin(angle);
 }
 `;
 
-// 基德专属物理着色器（西装下摆 / 碎发 / 3D 双层披风）
-const FS_KID_SRC = `
-${FS_COMMON}
+// 基德的风向朝右。帽檐、肩扣、西装腰线分别固定，避免牵动头颈和手臂。
+const VS_KID = `
+${VS_MOTION}
+
+vec2 jacket(vec2 p) {
+  float v = smoothstep(330.0, 391.0, p.y);
+  float split = smoothstep(1009.0, 1031.0, p.x);
+  float w = breeze(0.22 + 0.28 * v);
+  float ph = uPhase - 0.6 - v * 0.85 - split * 0.52;
+  float flutter = sin(1.93 * ph + p.x * 0.063);
+  float swing = (w - 0.32) * 0.036 + (sin(ph) + 0.21 * flutter) * (0.014 + 0.022 * w);
+  vLight.rgb = vec3(0.022, 0.026, 0.030) * v * cos(ph);
+  return bend(p, vec2(mix(990.0, 1020.0, split), 326.0), -v * swing);
+}
+
+vec2 hair(vec2 p) {
+  float edge = smoothstep(980.0, 1021.0, p.x);
+  float tip = smoothstep(0.0, 14.0, p.y - (154.0 - (p.x - 968.0) * 0.36));
+  float flex = edge * tip;
+  float w = breeze(0.06);
+  float ph = uPhase * 1.32 - edge * 1.22 - tip * 0.55;
+  float flick = sin(ph * 1.85 + (p.y - 145.0) * 0.29);
+  float lift = (w - 0.30) * 0.044 + (0.023 + w * 0.033) * (sin(ph) + 0.28 * flick);
+  return bend(p, vec2(971.0, 151.0), -flex * lift);
+}
+
+vec2 cape(vec2 p, bool under) {
+  float s = clamp((p.x - 1018.0) / 326.0, 0.0, 1.0);
+  float pin = smoothstep(193.0, 244.0, p.y) * smoothstep(957.0, 1030.0, p.x);
+  float span = s * (0.54 + 0.46 * s);
+  float flex = mix(span, 1.0, 0.18 * pin);
+  // 披肩下缘在月面上方，两片布在折线处共用同一波形，越靠近下摆越滞后。
+  float fold = mix(250.0, 187.0, smoothstep(1050.0, 1250.0, p.x));
+  float back = under ? smoothstep(fold + 3.0, fold + 93.0, p.y) : 0.0;
+  float crest = 1.0 - smoothstep(60.0, 184.0, p.y);
+  float w = breeze(0.12 + 0.42 * s + 0.24 * back);
+  float ph = uPhase - 3.65 * s - back * 0.83 + crest * 0.48 - pin * 0.32;
+  float ripple = uPhase * 1.79 - s * 7.85 - back * 1.34 + crest * 0.96;
+  float curl = uPhase * 2.43 - s * 11.8 + p.y * 0.021;
+  float edge = smoothstep(0.35, 1.0, s);
+  float wave = sin(ph) + 0.25 * sin(ripple) + edge * (0.05 + 0.09 * w) * sin(curl);
+  float amp = flex * (4.5 + 8.6 * w) * (1.0 + 0.20 * back);
+  float dy = amp * wave - flex * (w - 0.34) * 10.5;
+  // 布面倾斜时收短水平投影，最右侧出画的布边保持贴边。
+  float slope = amp * (3.65 * cos(ph) + 1.96 * cos(ripple)) / 326.0;
+  float dx = (flex * (3.6 * (w - 0.34) + 1.6 * cos(ripple)) - 112.0 * slope * slope)
+             * (1.0 - smoothstep(1314.0, 1344.0, p.x));
+  float light = (cos(ph) + 0.32 * cos(ripple)) * flex * (0.043 + 0.035 * w);
+  vLight.rgb = vec3(0.84, 0.94, 1.12) * (light - back * 0.022 * sin(ph));
+  return p + vec2(dx, dy);
+}
 
 void main() {
-  vec2 p = vArtPos;
-
-  // Mode 1: 基德白西装后开衩下摆轻拂
-  if (uMode == 1) {
-    float v = clamp((p.y - 328.0) / 62.0, 0.0, 1.0);
-    float flex = v * v;
-    float gust = uWind - 0.36;
-    float sideLag = step(1019.0, p.x) * 0.45;
-    float ph = uPhase * 0.95 - 0.40 - sideLag - v * 0.55;
-    float theta = flex * (-gust * 0.028 + sin(ph) * (0.018 + uWind * 0.014)) * uAmp;
-    vec4 c = sampleArt(rotAround(p, vec2(990.0, 324.0), theta));
-    gl_FragColor = applyClothShade(c, cos(ph) * flex * 0.04 * uAmp, vec3(0.92, 0.98, 1.12));
-    return;
-  }
-
-  // Mode 2: 基德礼帽下黑色碎发定长弧拂
-  if (uMode == 2) {
-    float u = clamp((p.x - 968.0) / 52.0, 0.0, 1.0);
-    float brimY = mix(154.0, 131.0, u);
-    float brimDist = clamp((p.y - brimY) / 22.0, 0.0, 1.0);
-    float flex = safePow(u, 1.25) * (0.42 + 0.58 * brimDist);
-    float gust = uWind - 0.35;
-    float ph = uPhase * 1.42 - u * 2.2;
-    float theta = flex * (-gust * 0.036 + sin(ph) * (0.022 + uWind * 0.018)) * uAmp;
-    gl_FragColor = sampleArt(rotAround(p, vec2(968.0, 148.0), theta));
-    return;
-  }
-
-  // Mode 31: 基德 3D 披风下层钢蓝暗面折摆（滞后 0.78 rad 形成真前后错层视差）
-  if (uMode == 31) {
-    float s = clamp((p.x - 952.0) / 392.0, 0.0, 1.0);
-    float u = clamp((p.x - 1020.0) / 324.0, 0.0, 1.0);
-    float flex = smoothstep(0.0, 0.08, u) * (0.30 * u + 0.70 * u * u);
-    float botEdge = mix(248.0, 326.0, safePow(clamp((p.x - 1055.0) / 285.0, 0.0, 1.0), 1.08));
-    float v = clamp((p.y - 175.0) / max(55.0, botEdge - 175.0), 0.0, 1.0);
-
-    float gust = uWind - 0.36;
-    float ph1 = uPhase - 0.78 - s * 2.65 - v * 0.42;
-    float ph2 = uPhase * 1.62 - 0.65 - s * 4.85 + 1.1;
-
-    float waveAmp = (5.8 + uWind * 5.6) * uAmp;
-    float waveY = sin(ph1) + sin(ph2) * (0.20 * smoothstep(0.32, 0.92, s));
-    float dy = flex * (0.72 + 0.46 * v) * (waveY * waveAmp - gust * 7.2 * uAmp);
-
-    float slope = (2.65 / 392.0) * flex * waveAmp * cos(ph1);
-    float dxFore = -s * 392.0 * 0.42 * (slope * slope);
-    float dxSail = flex * gust * 4.2 * uAmp;
-    float dx = dxSail + dxFore;
-    float edgeLock = smoothstep(1343.0, 1320.0, p.x);
-    dx = mix(max(0.0, dx), dx, edgeLock);
-
-    vec4 c = sampleArt(p - vec2(dx, dy));
-    float upperWave = sin(uPhase - s * 2.65);
-    float openLight = (upperWave - sin(ph1)) * 0.045 * flex * uAmp;
-    float sh = cos(ph1) * 0.085 * flex * uAmp + openLight;
-    gl_FragColor = applyClothShade(c, sh, vec3(0.86, 0.94, 1.18));
-    return;
-  }
-
-  // Mode 32: 基德 3D 披风上层月光白帆 + 肩背披肩（从肩扣下方一路连贯翻涌）
-  if (uMode == 32) {
-    float pinY = mix(195.0, 189.0, clamp((p.x - 950.0) / 98.0, 0.0, 1.0));
-    float claspGuard = mix(smoothstep(pinY + 2.0, pinY + 14.0, p.y), 1.0, smoothstep(1042.0, 1068.0, p.x));
-    claspGuard *= smoothstep(948.0, 962.0, p.x);
-
-    float cowlV = clamp((p.y - pinY - 3.0) / 60.0, 0.0, 1.0);
-    float cowlU = smoothstep(950.0, 1004.0, p.x);
-    float cowlFlex = safePow(cowlV, 1.12) * cowlU * 0.28;
-
-    float u = clamp((p.x - 1016.0) / 328.0, 0.0, 1.0);
-    float wingFlex = smoothstep(0.0, 0.07, u) * (0.30 * u + 0.70 * u * u);
-    float flex = max(cowlFlex, wingFlex) * claspGuard;
-
-    float uWing = clamp((p.x - 1058.0) / 270.0, 0.0, 1.0);
-    float topEdge = mix(190.0, 52.0, safePow(uWing, 0.90));
-    float foldEdge = mix(252.0, 190.0, smoothstep(1040.0, 1270.0, p.x));
-    float v = clamp((p.y - topEdge) / max(42.0, foldEdge - topEdge), 0.0, 1.0);
-
-    float s = clamp((p.x - 952.0) / 392.0, 0.0, 1.0);
-    float gust = uWind - 0.36;
-    float ph1 = uPhase - s * 2.65 - v * 0.35;
-    float ph2 = uPhase * 1.68 - s * 5.00 + 0.65;
-
-    float waveAmp = (6.4 + uWind * 5.8) * uAmp;
-    float waveY = sin(ph1) + sin(ph2) * (0.18 * smoothstep(0.28, 0.88, s));
-    float dy = flex * (0.66 + 0.44 * v) * (waveY * waveAmp - gust * 9.2 * uAmp);
-
-    float slope = (2.65 / 392.0) * flex * waveAmp * cos(ph1);
-    float dxFore = -s * 392.0 * 0.42 * (slope * slope);
-    float dxSail = flex * gust * 4.8 * uAmp;
-    float dx = dxSail + dxFore;
-
-    vec4 c = sampleArt(p - vec2(dx, dy));
-    float sh = (cos(ph1) * 0.78 + cos(ph2) * 0.22 * smoothstep(0.25, 0.9, s)) * flex * 0.105 * uAmp;
-    gl_FragColor = applyClothShade(c, sh, vec3(0.90, 0.97, 1.15));
-    return;
-  }
-
-  gl_FragColor = sampleArt(p);
+  vec2 p = uRect.xy + aPos * uRect.zw;
+  vLight = vec4(0.0, 0.0, 0.0, 1.0);
+  if (uMode == 1) p = jacket(p);
+  else if (uMode == 2) p = hair(p);
+  else p = cape(p, uMode == 31);
+  project(p);
 }
 `;
 
-// 灰原哀专属物理着色器（雪枝 / 瓶花 / 百褶裙 / 白大褂 / 三层短发）
-const FS_HAI_SRC = `
-${FS_COMMON}
+// 灰原哀的风从画面右侧吹来，根部共用位移，只有飘离轮廓的部分增加独立摆动。
+const VS_HAI = `
+${VS_MOTION}
 
-vec2 haibaraInnerHairSrc(vec2 p, float gust) {
-  vec2 scalpPivot = vec2(908.0, 128.0);
-  float nx = (p.x - 904.0) / 86.0;
-  float crownY = 114.0 + nx * nx * 22.0;
-  float v = clamp((p.y - crownY) / 128.0, 0.0, 1.0);
-  float flex = smoothstep(0.06, 0.96, v);
-  float uWindDir = clamp((1004.0 - p.x) / 206.0, 0.0, 1.0);
-  float ph = uPhase * 0.92 - 0.42 - uWindDir * 1.35 - v * 0.65;
-  float theta = flex * (gust * 0.032 + sin(ph) * (0.015 + uWind * 0.014)) * uAmp;
-  return rotAround(p, scalpPivot, theta);
-}
-
-void main() {
-  vec2 p = vArtPos;
-
-  // Mode 4: 灰原哀右上雪枝冬花（定长木质悬臂弧摆）
-  if (uMode == 4) {
-    vec2 anchor = vec2(1344.0, 96.0);
-    float u = clamp((1344.0 - p.x) / 290.0, 0.0, 1.0);
-    float flex = safePow(u, 1.38);
-    float gust = uWind - 0.34;
-    float ph = uPhase * 0.66 - u * 1.45;
-    float theta = flex * (-gust * 0.036 + sin(ph) * (0.016 + uWind * 0.012)) * uAmp;
-    gl_FragColor = sampleArt(rotAround(p, anchor, theta));
-    return;
+vec2 hair(vec2 p) {
+  float left = 1.0 - smoothstep(812.0, 876.0, p.x);
+  float right = smoothstep(956.0, 991.0, p.x);
+  float side = left + right;
+  float v = smoothstep(137.0, 262.0, p.y);
+  float w = breeze(0.16 + 0.14 * v);
+  float ph = uPhase - 0.62 - (1004.0 - p.x) * 0.006 - v * 0.94;
+  float sway = (w - 0.33) * 0.028 + (0.009 + 0.016 * w) * sin(ph);
+  // 耳边和领口与静态底图相接，减小内层在该处的摆幅。
+  vec2 q = bend(p, vec2(908.0, 132.0), sway * v * (0.54 + 0.46 * side));
+  float light = v * 0.021 * cos(ph);
+  if (uMode != 71) {
+    float tips = side * smoothstep(142.0, 237.0, p.y);
+    float ph2 = uPhase * 1.13 - 0.72 * left - v * 1.46;
+    float flick = sin(2.08 * ph2 + p.x * 0.095 + p.y * 0.042);
+    float wind = breeze(0.09 + 0.10 * v);
+    float sweep = (wind - 0.30) * 0.052 + (0.021 + 0.037 * wind) * (sin(ph2) + 0.24 * flick);
+    vec2 pivot = vec2(mix(875.0, 956.0, smoothstep(880.0, 940.0, p.x)), 151.0);
+    q = bend(q, pivot, tips * sweep);
+    q.y -= tips * (0.7 + 2.3 * left) * (wind - 0.30);
+    light += tips * 0.033 * cos(ph2);
   }
-
-  // Mode 5: 灰原哀锥形瓶中冬花（瓶口枢轴轻点）
-  if (uMode == 5) {
-    vec2 pivot = vec2(1174.0, 376.0);
-    float hFrac = clamp((pivot.y - p.y) / 76.0, 0.0, 1.0);
-    float flex = safePow(hFrac, 1.12);
-    float gust = uWind - 0.34;
-    float theta = flex * (-gust * 0.055 + sin(uPhase * 0.92 + 0.5) * (0.028 + uWind * 0.022)) * uAmp;
-    gl_FragColor = sampleArt(rotAround(p, pivot, theta));
-    return;
-  }
-
-  // Mode 61: 灰原哀下层深色百褶裙（独立较轻布料惯性）
-  if (uMode == 61) {
-    vec2 pivot = vec2(902.0, 530.0);
-    float v = clamp((p.y - 548.0) / 184.0, 0.0, 1.0);
-    float flex = safePow(v, 1.15);
-    float uWindDir = clamp((1015.0 - p.x) / 225.0, 0.0, 1.0);
-    float gust = uWind - 0.34;
-    float ph = uPhase * 1.02 - 0.32 - uWindDir * 1.55 - v * 0.55;
-    float theta = flex * (gust * 0.038 + sin(ph) * (0.018 + uWind * 0.014)) * uAmp;
-    vec4 c = sampleArt(rotAround(p, pivot, theta));
-    gl_FragColor = applyClothShade(c, cos(ph) * flex * 0.05 * uAmp, vec3(1.04, 1.01, 0.96));
-    return;
-  }
-
-  // Mode 62: 灰原哀上层镂空开衩白大褂（右袖口锁死，左大褂翼随风开合露出独立百褶裙）
-  if (uMode == 62) {
-    float anchorY = mix(486.0, 568.0, smoothstep(862.0, 956.0, p.x));
-    float v = clamp((p.y - anchorY) / (724.0 - anchorY), 0.0, 1.0);
-    float tailBoost = smoothstep(885.0, 728.0, p.x);
-    float rightHemBoost = smoothstep(955.0, 1048.0, p.x) * 0.25;
-    float flex = safePow(v, 1.16) * (0.44 + 0.78 * tailBoost + rightHemBoost);
-
-    float uWindDir = clamp((1054.0 - p.x) / 338.0, 0.0, 1.0);
-    float gust = uWind - 0.34;
-    float ph = uPhase * 0.84 - 0.72 - uWindDir * 1.75 - v * 0.65;
-    vec2 pivot = vec2(mix(856.0, 940.0, smoothstep(780.0, 980.0, p.x)), anchorY);
-    float theta = flex * (gust * 0.052 + sin(ph) * (0.026 + uWind * 0.020)) * uAmp;
-    vec2 src = rotAround(p, pivot, theta);
-    src.y += tailBoost * flex * (gust * 2.2 - sin(ph) * 1.4) * uAmp;
-    vec4 c = sampleArt(src);
-    gl_FragColor = applyClothShade(c, cos(ph) * flex * 0.065 * uAmp, vec3(1.06, 1.02, 0.92));
-    return;
-  }
-
-  // Mode 71: 灰原哀短发内层主体卷发（定长圆弧稳重微摆）
-  if (uMode == 71) {
-    float gust = uWind - 0.34;
-    vec4 c = sampleArt(haibaraInnerHairSrc(p, gust));
-    float v = clamp((p.y - 122.0) / 140.0, 0.0, 1.0);
-    float sh = cos(uPhase * 0.92 - 0.42 - v * 0.65) * v * 0.045 * uAmp;
-    gl_FragColor = applyClothShade(c, sh, vec3(1.14, 1.02, 0.86));
-    return;
-  }
-
-  // Mode 72: 灰原哀短发外层左右飘逸发束（发根对齐内层，发梢更轻盈领先掠过）
-  if (uMode == 72) {
-    float gust = uWind - 0.34;
-    vec2 src = haibaraInnerHairSrc(p, gust);
-    float isLeft = smoothstep(878.0, 812.0, p.x);
-    float isRight = smoothstep(948.0, 996.0, p.x);
-    float v = clamp((p.y - 134.0) / 122.0, 0.0, 1.0);
-
-    float phL = uPhase * 1.04 - 0.12 - isLeft * 0.85 - v * 0.55;
-    float phR = uPhase * 1.08 + 0.35 - v * 0.50;
-
-    float extraL = isLeft * (0.45 + 0.55 * v) * (gust * 0.058 + sin(phL) * (0.032 + uWind * 0.024)) * uAmp;
-    float extraR = isRight * (0.42 + 0.58 * v) * (gust * 0.044 + sin(phR) * (0.024 + uWind * 0.018)) * uAmp;
-
-    if (isLeft > 0.001) {
-      src = rotAround(src, vec2(878.0, 146.0), extraL);
-      src.y += isLeft * v * max(0.0, gust) * 2.2 * uAmp;
-    }
-    if (isRight > 0.001) {
-      src = rotAround(src, vec2(950.0, 148.0), extraR);
-    }
-
-    vec4 c = sampleArt(src);
-    float sunSide = smoothstep(860.0, 988.0, p.x);
-    float sh = cos(mix(phL, phR, sunSide)) * (isLeft + isRight) * (0.4 + 0.6 * sunSide) * 0.075 * uAmp;
-    gl_FragColor = applyClothShade(c, sh, vec3(1.18, 1.03, 0.82));
-    return;
-  }
-
-  // Mode 73: 灰原哀最外层凌空飞丝（最轻盈领先飘起与落回）
   if (uMode == 73) {
-    float gust = uWind - 0.34;
-    vec2 src = p;
-    if (p.x < 900.0) {
-      vec2 rootL = vec2(862.0, 146.0);
-      float dist = clamp(length(p - rootL) / 76.0, 0.0, 1.0);
-      float flex = safePow(dist, 1.12);
-      float ph = uPhase * 1.26 + 0.45 - dist * 1.2;
-      float theta = flex * (gust * 0.095 + sin(ph) * (0.052 + uWind * 0.036)) * uAmp;
-      src = rotAround(p, rootL, theta);
-    } else {
-      vec2 rootR = vec2(976.0, 152.0);
-      float dist = clamp(length(p - rootR) / 34.0, 0.0, 1.0);
-      float flex = safePow(dist, 1.05);
-      float ph = uPhase * 1.32 + 0.85 - dist * 0.9;
-      float theta = flex * (gust * 0.085 + sin(ph) * (0.048 + uWind * 0.032)) * uAmp;
-      src = rotAround(p, rootR, theta);
-    }
-    gl_FragColor = sampleArt(src);
-    return;
+    bool rear = p.x < 900.0;
+    vec2 root = rear ? vec2(862.0, 146.0) : vec2(976.0, 152.0);
+    float d = clamp(length(p - root) / (rear ? 69.0 : 30.0), 0.0, 1.0);
+    float ph3 = uPhase * 1.48 + (rear ? 0.4 : 1.35) - d * 1.82;
+    float flutter = sin(ph3) + 0.26 * sin(1.93 * ph3 - d);
+    float angle = (0.048 + 0.051 * uWind) * flutter + 0.092 * (uWind - 0.34);
+    q = bend(q, root, (rear ? 1.0 : -1.0) * d * angle);
   }
+  vLight.rgb = light * vec3(1.15, 1.02, 0.84);
+  return q;
+}
 
-  gl_FragColor = sampleArt(p);
+vec2 hem(vec2 p, bool skirt) {
+  float tail = 1.0 - smoothstep(729.0, 891.0, p.x);
+  float across = clamp((1054.0 - p.x) / 338.0, 0.0, 1.0);
+  float waist = mix(483.0, 577.0, smoothstep(861.0, 963.0, p.x));
+  float v = clamp((p.y - waist) / (711.0 - waist), 0.0, 1.0);
+  float flex = v * v * (2.0 - v);
+  float w = breeze(0.23 + 0.31 * v + 0.18 * across);
+  float ph = uPhase * 0.89 - 0.42 - 2.12 * across - 0.94 * v;
+  float fold = uPhase * 1.64 - 4.8 * across - 1.58 * v;
+  float wave = sin(ph) + 0.23 * sin(fold);
+  float angle = flex * (0.55 + 0.76 * tail) * ((w - 0.32) * 0.055 + (0.016 + 0.029 * w) * wave);
+  vec2 pivot = vec2(mix(863.0, 938.0, smoothstep(783.0, 980.0, p.x)), waist);
+  vec2 q = bend(p, pivot, angle);
+  float light = flex * (0.032 * cos(ph) + 0.012 * cos(fold));
+  if (skirt) {
+    // 裙摆从大褂下方露出后才产生相对位移，开衩顶部保持贴合。
+    float freeHem = smoothstep(620.0, 733.0, p.y) * smoothstep(793.0, 840.0, p.x);
+    float pleat = uPhase * 1.24 - across * 3.35 - 1.2 * freeHem;
+    float ripple = sin(pleat * 1.72 + p.x * 0.085);
+    q.x -= freeHem * (1.55 + w * 2.6) * (sin(pleat) + 0.22 * ripple);
+    q.y += freeHem * (1.2 * cos(pleat) + 0.52 * ripple);
+    light += freeHem * 0.023 * cos(pleat);
+  } else {
+    // 大褂切片底部残留了一小段裙边描线，淡掉它以免和独立裙摆形成重影。
+    vLight.a = 1.0 - smoothstep(679.0, 689.0, p.y) * (1.0 - smoothstep(842.0, 861.0, p.x));
+    float lift = tail * flex;
+    q.y -= lift * ((w - 0.30) * 5.8 + (1.6 + 2.4 * w) * sin(fold));
+  }
+  vLight.rgb = vec3(1.06, 1.02, 0.93) * light;
+  return q;
+}
+
+void main() {
+  vec2 p = uRect.xy + aPos * uRect.zw;
+  vLight = vec4(0.0, 0.0, 0.0, 1.0);
+  if (uMode == 4) {
+    float u = clamp((1344.0 - p.x) / 290.0, 0.0, 1.0);
+    float angle = -(uWind - 0.34) * 0.036 + sin(uPhase * 0.66 - u * 1.45) * (0.016 + uWind * 0.012);
+    p = bend(p, vec2(1344.0, 96.0), pow(u, 1.38) * angle);
+  } else if (uMode == 5) {
+    float v = clamp((376.0 - p.y) / 76.0, 0.0, 1.0);
+    float angle = -(uWind - 0.34) * 0.055 + sin(uPhase * 0.92 + 0.5) * (0.028 + uWind * 0.022);
+    p = bend(p, vec2(1174.0, 376.0), pow(v, 1.12) * angle);
+  } else if (uMode < 70) {
+    p = hem(p, uMode == 61);
+  } else {
+    p = hair(p);
+  }
+  project(p);
 }
 `;
 
 interface ProgramBundle {
   program: WebGLProgram;
   aPos: number;
-  viewport: WebGLUniformLocation | null;
-  quadArt: WebGLUniformLocation | null;
-  layout: WebGLUniformLocation | null;
-  tex: WebGLUniformLocation | null;
-  texArt: WebGLUniformLocation | null;
+  rect: WebGLUniformLocation | null;
+  clip: WebGLUniformLocation | null;
   mode: WebGLUniformLocation | null;
   phase: WebGLUniformLocation | null;
   wind: WebGLUniformLocation | null;
-  amp: WebGLUniformLocation | null;
+  windRate: WebGLUniformLocation | null;
 }
+
 
 export interface ConanWebglController {
   /** 渲染一帧（若该主题纹理尚未加载完毕或无 WebGL 支持则返回 false，由静态 CSS 背景无痕兜底） */
@@ -438,6 +342,7 @@ export interface ConanWebglController {
     wind: number,
     phase: number,
     reduced: boolean,
+    windRate?: number,
   ) => boolean;
   /** 切离柯南主题时释放画布缓冲并清除就绪标记 */
   release: () => void;
@@ -455,7 +360,8 @@ export function createConanWebglController(
   let baseProg: ProgramBundle | null = null;
   let kidProg: ProgramBundle | null = null;
   let haiProg: ProgramBundle | null = null;
-  let quadBuf: WebGLBuffer | null = null;
+  let vertexBuf: WebGLBuffer | null = null;
+  let indexBuf: WebGLBuffer | null = null;
   let disposed = false;
   let activeReadyTheme: ConanThemeMode | null = null;
 
@@ -488,8 +394,8 @@ export function createConanWebglController(
     return shader;
   };
 
-  const linkProgram = (ctx: WebGLRenderingContext, fsSrc: string): ProgramBundle | null => {
-    const vs = compileShader(ctx, ctx.VERTEX_SHADER, VS_SRC);
+  const linkProgram = (ctx: WebGLRenderingContext, vsSrc: string, fsSrc: string): ProgramBundle | null => {
+    const vs = compileShader(ctx, ctx.VERTEX_SHADER, vsSrc);
     const fs = compileShader(ctx, ctx.FRAGMENT_SHADER, fsSrc);
     if (!vs || !fs) {
       if (vs) ctx.deleteShader(vs);
@@ -518,15 +424,12 @@ export function createConanWebglController(
     return {
       program: prog,
       aPos,
-      viewport: ctx.getUniformLocation(prog, "uViewport"),
-      quadArt: ctx.getUniformLocation(prog, "uQuadArt"),
-      layout: ctx.getUniformLocation(prog, "uLayout"),
-      tex: texLoc,
-      texArt: ctx.getUniformLocation(prog, "uTexArt"),
+      rect: ctx.getUniformLocation(prog, "uRect"),
+      clip: ctx.getUniformLocation(prog, "uClip"),
       mode: ctx.getUniformLocation(prog, "uMode"),
       phase: ctx.getUniformLocation(prog, "uPhase"),
       wind: ctx.getUniformLocation(prog, "uWind"),
-      amp: ctx.getUniformLocation(prog, "uAmp"),
+      windRate: ctx.getUniformLocation(prog, "uWindRate"),
     };
   };
 
@@ -551,7 +454,8 @@ export function createConanWebglController(
     baseProg = null;
     kidProg = null;
     haiProg = null;
-    quadBuf = null;
+    vertexBuf = null;
+    indexBuf = null;
   };
 
   const initGL = (): WebGLRenderingContext | null => {
@@ -563,7 +467,7 @@ export function createConanWebglController(
         setReadyAttr(null);
         return null;
       }
-      if (baseProg && kidProg && haiProg && quadBuf) return gl;
+      if (baseProg && kidProg && haiProg && vertexBuf && indexBuf) return gl;
     }
 
     let ctx: WebGLRenderingContext | null = null;
@@ -592,15 +496,17 @@ export function createConanWebglController(
       return null;
     }
 
-    const bProg = linkProgram(ctx, FS_BASE_SRC);
-    const kProg = bProg ? linkProgram(ctx, FS_KID_SRC) : null;
-    const hProg = kProg ? linkProgram(ctx, FS_HAI_SRC) : null;
+    const bProg = linkProgram(ctx, VS_BASE, FS_BASE);
+    const kProg = bProg ? linkProgram(ctx, VS_KID, FS_MOTION) : null;
+    const hProg = kProg ? linkProgram(ctx, VS_HAI, FS_MOTION) : null;
     const buf = hProg ? ctx.createBuffer() : null;
-    if (!bProg || !kProg || !hProg || !buf) {
+    const elements = buf ? ctx.createBuffer() : null;
+    if (!bProg || !kProg || !hProg || !buf || !elements) {
       if (bProg) ctx.deleteProgram(bProg.program);
       if (kProg) ctx.deleteProgram(kProg.program);
       if (hProg) ctx.deleteProgram(hProg.program);
       if (buf) ctx.deleteBuffer(buf);
+      if (elements) ctx.deleteBuffer(elements);
       if (ctx.isContextLost()) {
         contextLost = true;
         clearGlObjects();
@@ -611,8 +517,11 @@ export function createConanWebglController(
       return null;
     }
 
+    const mesh = createMesh();
     ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
-    ctx.bufferData(ctx.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]), ctx.STATIC_DRAW);
+    ctx.bufferData(ctx.ARRAY_BUFFER, mesh.vertices, ctx.STATIC_DRAW);
+    ctx.bindBuffer(ctx.ELEMENT_ARRAY_BUFFER, elements);
+    ctx.bufferData(ctx.ELEMENT_ARRAY_BUFFER, mesh.indices, ctx.STATIC_DRAW);
     ctx.enable(ctx.BLEND);
     ctx.blendFunc(ctx.ONE, ctx.ONE_MINUS_SRC_ALPHA);
 
@@ -620,7 +529,8 @@ export function createConanWebglController(
     baseProg = bProg;
     kidProg = kProg;
     haiProg = hProg;
-    quadBuf = buf;
+    vertexBuf = buf;
+    indexBuf = elements;
 
     // 恢复已解码完成的图片纹理（用于 contextrestored）
     for (const [k, im] of images) {
@@ -661,48 +571,6 @@ export function createConanWebglController(
     }
   };
 
-  const bindProgram = (
-    ctx: WebGLRenderingContext,
-    bundle: ProgramBundle,
-    width: number,
-    height: number,
-    ox: number,
-    oy: number,
-    scale: number,
-  ) => {
-    ctx.useProgram(bundle.program);
-    ctx.bindBuffer(ctx.ARRAY_BUFFER, quadBuf);
-    if (bundle.aPos >= 0) {
-      ctx.enableVertexAttribArray(bundle.aPos);
-      ctx.vertexAttribPointer(bundle.aPos, 2, ctx.FLOAT, false, 0, 0);
-    }
-    ctx.uniform2f(bundle.viewport, width, height);
-    ctx.uniform3f(bundle.layout, ox, oy, scale);
-  };
-
-  const drawLayer = (
-    ctx: WebGLRenderingContext,
-    bundle: ProgramBundle,
-    key: LayerKey,
-    shaderMode: number,
-    pad: number,
-    phase: number,
-    wind: number,
-    amp: number,
-  ) => {
-    const tex = textures.get(key);
-    if (!tex) return;
-    const [x0, y0, rw, rh] = LAYER_RECTS[key];
-    ctx.bindTexture(ctx.TEXTURE_2D, tex);
-    ctx.uniform4f(bundle.texArt, x0, y0, rw, rh);
-    ctx.uniform4f(bundle.quadArt, x0 - pad, y0 - pad, rw + pad * 2, rh + pad * 2);
-    if (bundle.mode) ctx.uniform1i(bundle.mode, shaderMode);
-    if (bundle.phase) ctx.uniform1f(bundle.phase, phase);
-    if (bundle.wind) ctx.uniform1f(bundle.wind, wind);
-    if (bundle.amp) ctx.uniform1f(bundle.amp, amp);
-    ctx.drawArrays(ctx.TRIANGLES, 0, 6);
-  };
-
   const onContextLost = (ev: Event) => {
     ev.preventDefault();
     contextLost = true;
@@ -733,13 +601,14 @@ export function createConanWebglController(
     wind: number,
     phase: number,
     reduced: boolean,
+    windRate = 0,
   ): boolean => {
     if (disposed || contextLost || width <= 0 || height <= 0) {
       setReadyAttr(null);
       return false;
     }
     const ctx = initGL();
-    if (!ctx || !baseProg || !kidProg || !haiProg || !quadBuf || ctx.isContextLost()) {
+    if (!ctx || !baseProg || !kidProg || !haiProg || !vertexBuf || !indexBuf || ctx.isContextLost()) {
       if (ctx?.isContextLost()) {
         contextLost = true;
         clearGlObjects();
@@ -770,43 +639,32 @@ export function createConanWebglController(
     const scale = Math.min(width / IMG_W, height / IMG_H);
     const ox = width - IMG_W * scale;
     const oy = height - IMG_H * scale;
-    const amp = reduced ? 0 : 1;
-
-    // 1. 静态底图走极简直通着色器（reduced 模式下全部图层均直通）
-    bindProgram(ctx, baseProg, width, height, ox, oy, scale);
-    if (mode === "kid-dark") {
-      drawLayer(ctx, baseProg, "kidBase", 0, 0, 0, wind, 0);
-      if (reduced) {
-        drawLayer(ctx, baseProg, "kidJacket", 0, 0, 0, wind, 0);
-        drawLayer(ctx, baseProg, "kidHair", 0, 0, 0, wind, 0);
-        drawLayer(ctx, baseProg, "kidCapeUnder", 0, 0, 0, wind, 0);
-        drawLayer(ctx, baseProg, "kidCapeUpper", 0, 0, 0, wind, 0);
-      } else {
-        bindProgram(ctx, kidProg, width, height, ox, oy, scale);
-        drawLayer(ctx, kidProg, "kidJacket", 1, 16, phase, wind, amp);
-        drawLayer(ctx, kidProg, "kidHair", 2, 16, phase, wind, amp);
-        drawLayer(ctx, kidProg, "kidCapeUnder", 31, 40, phase, wind, amp);
-        drawLayer(ctx, kidProg, "kidCapeUpper", 32, 40, phase, wind, amp);
+    const motion = mode === "kid-dark" ? kidProg : haiProg;
+    let current: ProgramBundle | null = null;
+    ctx.bindBuffer(ctx.ARRAY_BUFFER, vertexBuf);
+    ctx.bindBuffer(ctx.ELEMENT_ARRAY_BUFFER, indexBuf);
+    for (const key of THEME_KEYS[mode]) {
+      const layer = reduced ? 0 : MODES[key];
+      const bundle = layer === 0 ? baseProg : motion;
+      if (current !== bundle) {
+        current = bundle;
+        ctx.useProgram(bundle.program);
+        ctx.enableVertexAttribArray(bundle.aPos);
+        ctx.vertexAttribPointer(bundle.aPos, 2, ctx.FLOAT, false, 0, 0);
+        ctx.uniform4f(bundle.clip, 2 * scale / width, -2 * scale / height, 2 * ox / width - 1, 1 - 2 * oy / height);
+        if (layer !== 0) {
+          ctx.uniform1f(bundle.phase, phase);
+          ctx.uniform1f(bundle.wind, wind);
+          ctx.uniform1f(bundle.windRate, windRate);
+        }
       }
-    } else {
-      drawLayer(ctx, baseProg, "haiBase", 0, 0, 0, wind, 0);
-      if (reduced) {
-        drawLayer(ctx, baseProg, "haiBranch", 0, 0, 0, wind, 0);
-        drawLayer(ctx, baseProg, "haiFlower", 0, 0, 0, wind, 0);
-        drawLayer(ctx, baseProg, "haiSkirt", 0, 0, 0, wind, 0);
-        drawLayer(ctx, baseProg, "haiCoat", 0, 0, 0, wind, 0);
-        drawLayer(ctx, baseProg, "haiHairInner", 0, 0, 0, wind, 0);
-        drawLayer(ctx, baseProg, "haiHairLocks", 0, 0, 0, wind, 0);
-        drawLayer(ctx, baseProg, "haiHairWisps", 0, 0, 0, wind, 0);
+      ctx.bindTexture(ctx.TEXTURE_2D, textures.get(key)!);
+      ctx.uniform4f(bundle.rect, ...LAYER_RECTS[key]);
+      if (layer === 0) {
+        ctx.drawArrays(ctx.TRIANGLE_STRIP, 0, 4);
       } else {
-        bindProgram(ctx, haiProg, width, height, ox, oy, scale);
-        drawLayer(ctx, haiProg, "haiBranch", 4, 28, phase, wind, amp);
-        drawLayer(ctx, haiProg, "haiFlower", 5, 16, phase, wind, amp);
-        drawLayer(ctx, haiProg, "haiSkirt", 61, 24, phase, wind, amp);
-        drawLayer(ctx, haiProg, "haiCoat", 62, 36, phase, wind, amp);
-        drawLayer(ctx, haiProg, "haiHairInner", 71, 24, phase, wind, amp);
-        drawLayer(ctx, haiProg, "haiHairLocks", 72, 28, phase, wind, amp);
-        drawLayer(ctx, haiProg, "haiHairWisps", 73, 32, phase, wind, amp);
+        ctx.uniform1i(bundle.mode, layer);
+        ctx.drawElements(ctx.TRIANGLES, COLS * ROWS * 6, ctx.UNSIGNED_SHORT, 0);
       }
     }
 
@@ -836,7 +694,8 @@ export function createConanWebglController(
     canvas.removeEventListener("webglcontextrestored", onContextRestored);
     if (gl && !gl.isContextLost()) {
       for (const tex of textures.values()) gl.deleteTexture(tex);
-      if (quadBuf) gl.deleteBuffer(quadBuf);
+      if (vertexBuf) gl.deleteBuffer(vertexBuf);
+      if (indexBuf) gl.deleteBuffer(indexBuf);
       if (baseProg) gl.deleteProgram(baseProg.program);
       if (kidProg) gl.deleteProgram(kidProg.program);
       if (haiProg) gl.deleteProgram(haiProg.program);

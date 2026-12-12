@@ -515,6 +515,7 @@ export function mountZhaolieBackdrop(
   let conanWindV = 0;
   let conanKidPhase = 0;
   let conanHaiPhase = 0;
+  let lastConanFxTime = 0;
 
   const kidMists = Array.from({ length: 5 }, (_, i) => ({
     x: 0.58 + i * 0.11,
@@ -530,7 +531,9 @@ export function mountZhaolieBackdrop(
     const calm = 0.26 + 0.09 * Math.sin(t * 0.44) + 0.05 * Math.sin(t * 0.81 + 1.4);
     const swell1 = Math.pow(Math.max(0, Math.sin(t * 0.29 + 0.35)), 3.0) * 0.62;
     const swell2 = Math.pow(Math.max(0, Math.sin(t * 0.19 + 2.30)), 4.0) * 0.48;
-    const targetWind = calm + swell1 + swell2;
+    // 长风中夹几次短促起伏，让发梢先感到风，布料的惯性由着色器按位置处理。
+    const gust = Math.max(0, Math.sin(t * 1.17 + 0.65 * Math.sin(t * 0.37)));
+    const targetWind = calm + swell1 + swell2 + gust * gust * (0.09 + 0.13 * swell1);
     const wSpring = 2.0;
     const zSpring = 0.78;
     const acc = -wSpring * wSpring * (conanWind - targetWind) - 2 * zSpring * wSpring * conanWindV;
@@ -584,16 +587,18 @@ export function mountZhaolieBackdrop(
       : null;
   };
 
-  const syncSize = () => {
+  const syncSize = (conan: boolean) => {
     const w = window.innerWidth;
     const h = window.innerHeight;
     if (!w || !h || !ctx) return false;
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    // 光雾和粒子单独限制像素量，人物仍由 WebGL 按原有分辨率绘制。
+    const dpr = Math.min(window.devicePixelRatio || 1, conan ? Math.min(1.25, 1600 / Math.max(w, h)) : 1.5);
     const pw = Math.max(1, Math.round(w * dpr));
     const ph = Math.max(1, Math.round(h * dpr));
     if (canvas.width !== pw || canvas.height !== ph) {
       canvas.width = pw;
       canvas.height = ph;
+      lastConanFxTime = 0;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     width = w;
@@ -1560,7 +1565,7 @@ export function mountZhaolieBackdrop(
   };
 
   // 怪盗基德 · 月下の奇術師：GPU WebGL 双层 3D 披风错层翻卷 + 碎发与西装下摆联动 + 明月银辉 + 夜雾 + 探照灯 + 牌尖礼帽星芒 + 3D 翻转扑克飞牌 + 白鸽落羽
-  const drawKidDark = (t: number, dt: number) => {
+  const drawKidDark = (t: number, dt: number, glActive: boolean) => {
     if (!ctx) return;
     ctx.clearRect(0, 0, width, height);
 
@@ -1572,9 +1577,6 @@ export function mountZhaolieBackdrop(
     const isSession = Boolean(canvas.parentElement?.classList.contains("app-in-session"));
     const isNarrow = width < 1120;
     const reduced = Boolean(reducedMotionQuery?.matches);
-
-    if (!reduced) stepConanWind(t, dt);
-    const glActive = conanGl?.render("kid-dark", width, height, conanWind, conanKidPhase, reduced) ?? false;
 
     const [baseOpacity, nextKidEl] = readBackdropOpacity(kidBackdropEl, ".kid-dark-backdrop", isSession ? 0.28 : 0.84);
     kidBackdropEl = nextKidEl;
@@ -1605,7 +1607,7 @@ export function mountZhaolieBackdrop(
     moonHalo.addColorStop(0.38, `rgba(104, 152, 232, ${(0.088 * moonPulse * fxScale).toFixed(4)})`);
     moonHalo.addColorStop(1, "rgba(8, 16, 29, 0)");
     ctx.fillStyle = moonHalo;
-    ctx.fillRect(0, 0, width, height);
+    ctx.fillRect(moonX - 410 * scale, moonY - 410 * scale, 820 * scale, 820 * scale);
 
     // 1.5 飘过哥特尖塔的轻薄夜雾（同风场缓行）
     for (const m of kidMists) {
@@ -1873,7 +1875,7 @@ export function mountZhaolieBackdrop(
   };
 
   // 灰原哀 · 霁雪初晴：GPU WebGL 三层 Live2D 分离短发 + 白大褂与百褶裙独立开合 + 雪枝瓶花弧摆 + 初晴棱光束 + 水晶棱镜色散 + 六瓣细雪与冬花瓣
-  const drawHaibaraLight = (t: number, dt: number) => {
+  const drawHaibaraLight = (t: number, dt: number, glActive: boolean) => {
     if (!ctx) return;
     ctx.clearRect(0, 0, width, height);
 
@@ -1885,9 +1887,6 @@ export function mountZhaolieBackdrop(
     const isSession = Boolean(canvas.parentElement?.classList.contains("app-in-session"));
     const isNarrow = width < 1120;
     const reduced = Boolean(reducedMotionQuery?.matches);
-
-    if (!reduced) stepConanWind(t, dt);
-    const glActive = conanGl?.render("haibara-light", width, height, conanWind, conanHaiPhase, reduced) ?? false;
 
     const [baseOpacity, nextHaiEl] = readBackdropOpacity(haibaraBackdropEl, ".haibara-light-backdrop", isSession ? 0.28 : 0.72);
     haibaraBackdropEl = nextHaiEl;
@@ -1911,20 +1910,16 @@ export function mountZhaolieBackdrop(
 
     // 1. 右侧破晓晨曦暖金与冰蓝天光呼吸晕（精准锚定远空日出方向 1265, 315）
     const dawnPulse = 0.88 + 0.12 * Math.sin(t * 0.36);
-    const dawnGlow = ctx.createRadialGradient(
-      ox + 1265 * scale,
-      oy + 315 * scale,
-      0,
-      ox + 1265 * scale,
-      oy + 315 * scale,
-      Math.max(width * 0.40, height * 0.58),
-    );
+    const dawnX = ox + 1265 * scale;
+    const dawnY = oy + 315 * scale;
+    const radius = Math.max(width * 0.40, height * 0.58);
+    const dawnGlow = ctx.createRadialGradient(dawnX, dawnY, 0, dawnX, dawnY, radius);
     dawnGlow.addColorStop(0, `rgba(255, 240, 210, ${(0.24 * dawnPulse * fxScale).toFixed(4)})`);
     dawnGlow.addColorStop(0.36, `rgba(176, 212, 246, ${(0.11 * dawnPulse * fxScale).toFixed(4)})`);
     dawnGlow.addColorStop(0.72, `rgba(196, 182, 232, ${(0.055 * dawnPulse * fxScale).toFixed(4)})`);
     dawnGlow.addColorStop(1, "rgba(244, 245, 250, 0)");
     ctx.fillStyle = dawnGlow;
-    ctx.fillRect(0, 0, width, height);
+    ctx.fillRect(dawnX - radius, dawnY - radius, radius * 2, radius * 2);
 
     // 3 缕斜拂过雪枝与白大褂的轻盈晨曦棱光束
     const shafts = [
@@ -2096,19 +2091,30 @@ export function mountZhaolieBackdrop(
   };
 
   const renderFrame = (mode: AmbientBackdropMode, dt: number) => {
-    if (!syncSize()) return;
-    // 切离柯南主题时立刻释放 WebGL 画布缓冲，避免任何显存滞留
-    if (mode !== "kid-dark" && mode !== "haibara-light") {
-      conanGl?.release();
+    const conan = mode === "kid-dark" || mode === "haibara-light";
+    if (!syncSize(conan)) return;
+    if (conan) {
+      const reduced = Boolean(reducedMotionQuery?.matches);
+      if (!reduced) stepConanWind(simTime, dt);
+      const phase = mode === "kid-dark" ? conanKidPhase : conanHaiPhase;
+      const ready = conanGl?.render(mode, width, height, conanWind, phase, reduced, conanWindV) ?? false;
+
+      // 独立更新低速粒子层，累积实际经过的时间，避免降帧后雪花和飞牌减速。
+      const elapsed = simTime - lastConanFxTime;
+      if (dt > 0 && elapsed * 1000 < MIN_FRAME_MS) return;
+      const fxDt = dt > 0 && lastConanFxTime > 0 ? elapsed : dt;
+      lastConanFxTime = simTime;
+      if (mode === "kid-dark") drawKidDark(simTime, fxDt, ready);
+      else drawHaibaraLight(simTime, fxDt, ready);
+      return;
     }
+    conanGl?.release();
     if (mode === "zhaolie-dark") drawZhaolieDark(simTime, dt);
     else if (mode === "zhaolie-light") drawZhaolieLight(simTime, dt);
     else if (mode === "gujian-light") drawGujianLight(simTime, dt);
     else if (mode === "nanyuan-light") drawNanyuanLight(simTime, dt);
     else if (mode === "nyanko-light") drawNyankoLight(simTime, dt);
-    else if (mode === "nyanko-dark") drawNyankoDark(simTime, dt);
-    else if (mode === "kid-dark") drawKidDark(simTime, dt);
-    else drawHaibaraLight(simTime, dt);
+    else drawNyankoDark(simTime, dt);
   };
 
   const tick = (now: number) => {
@@ -2119,8 +2125,9 @@ export function mountZhaolieBackdrop(
       releaseCanvas();
       return;
     }
-    // 柯南双主题 12ms 帧门限：60Hz 显示器零掉帧稳跑 60fps，高刷屏（120/144/240Hz）限频 ~60–72fps 保护集显稳定
-    const frameMinMs = mode === "kid-dark" || mode === "haibara-light" ? 12 : MIN_FRAME_MS;
+    // 首页优先保证发梢与衣摆流畅。进入会话后背景淡出，降低绘制频率给聊天和滚动留出余量。
+    const conan = mode === "kid-dark" || mode === "haibara-light";
+    const frameMinMs = conan && !canvas.parentElement?.classList.contains("app-in-session") ? 12 : MIN_FRAME_MS;
     if (lastPaintTs === 0 || now - lastPaintTs >= frameMinMs) {
       const dt = lastPaintTs === 0 ? 0 : Math.min(0.06, Math.max(0.001, (now - lastPaintTs) / 1000));
       lastPaintTs = now;
