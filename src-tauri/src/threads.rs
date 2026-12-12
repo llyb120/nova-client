@@ -653,6 +653,9 @@ pub struct Thread {
     /// 因此随会话文件落盘，由前端在计数变化时写回。
     #[serde(default)]
     pub unread_turns: u32,
+    /// 本会话通过 /team:<name> 显式追加的团队 skill 名称列表（仅当前会话生效，不会自动带入其他会话）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_skills: Vec<String>,
     /// 漫游角色：None = 本地会话；Some("host") = 我替别人在本机执行；
     /// Some("guest") = 我在别人机器上执行、本机只接收展示
     #[serde(default)]
@@ -845,6 +848,7 @@ impl Thread {
             ephemeral,
             starred: false,
             unread_turns: 0,
+            team_skills: Vec::new(),
             roaming_role: None,
             roaming_peer: None,
             roaming_peer_name: None,
@@ -894,6 +898,23 @@ impl Thread {
     /// 是否为漫游 guest 会话（本机只接收展示，真正执行在对端）
     pub fn is_roaming_guest(&self) -> bool {
         self.roaming_role.as_deref() == Some("guest")
+    }
+
+    /// 把团队 skill 追加到本会话（去重）；返回是否新增。
+    pub fn append_team_skill(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.team_skills.iter().any(|item| item == name) {
+            return false;
+        }
+        self.team_skills.push(name.to_string());
+        true
+    }
+
+    /// 从本会话移出某条已追加的团队 skill；返回是否真的移除。
+    pub fn remove_team_skill(&mut self, name: &str) -> bool {
+        let before = self.team_skills.len();
+        self.team_skills.retain(|item| item != name.trim());
+        self.team_skills.len() != before
     }
 
     pub fn next_item_id(&self) -> u64 {
@@ -1422,6 +1443,9 @@ pub struct ThreadMeta {
     /// 未读轮次数：前端据此在重启后恢复未读点。
     #[serde(default)]
     pub unread_turns: u32,
+    /// 本会话显式启用的团队 skill（前端标签条与会话切换时同步）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roaming_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

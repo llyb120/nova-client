@@ -25,6 +25,7 @@ mod lyra_complete;
 mod model_cache;
 mod meteor;
 mod nova_tools_native;
+mod nova_control;
 mod path_env;
 mod relay;
 mod relay_socket;
@@ -37,6 +38,7 @@ mod skills;
 mod sleep_inhibitor;
 mod starlink;
 mod sys_notify;
+mod team_skills;
 mod threads;
 mod thread_storage;
 mod session_diagnostics;
@@ -1063,6 +1065,7 @@ fn thread_metas(state: &AppState) -> Vec<ThreadMeta> {
             auto_scene: t.auto_scene.clone(),
             scheduled_task_id: t.scheduled_task_id.clone(),
             scheduled_task_name: t.scheduled_task_name.clone(),
+            team_skills: t.team_skills.clone(),
         })
         .collect();
     metas.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -4050,7 +4053,16 @@ async fn get_slash_commands(
         return Ok(Vec::new());
     }
     match agent_kind {
-        AgentKind::Lyra => Ok(list_lyra_skill_commands(&state.config_dir)),
+        AgentKind::Lyra => {
+            let mut commands = list_lyra_skill_commands(&state.config_dir);
+            // 团队 skill 只作为 `/team:<name>` 候选项出现，不会自动注入任何 prompt。
+            let settings = state.settings.lock().unwrap();
+            commands.extend(team_skills::list_team_skill_commands(
+                &state.config_dir,
+                &settings,
+            ));
+            Ok(commands)
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -4102,6 +4114,89 @@ fn sync_skills(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), 
     skills::sync_skills_to_backends(&state.config_dir)?;
     let _ = app.emit("skills:changed", json!({}));
     Ok(())
+}
+
+#[tauri::command]
+fn list_team_skills(state: State<'_, AppState>) -> Vec<team_skills::TeamSkillInfo> {
+    team_skills::cached_skills(&state.config_dir, &state.settings.lock().unwrap())
+}
+
+#[tauri::command]
+async fn sync_team_skills(
+    app: tauri::AppHandle,
+) -> Result<Vec<team_skills::TeamSkillInfo>, String> {
+    team_skills::sync_from_relay(&app).await
+}
+
+#[tauri::command]
+async fn get_team_skill(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<team_skills::TeamSkillDetail, String> {
+    team_skills::get_skill_detail(&app, &name).await
+}
+
+#[tauri::command]
+async fn publish_team_skill(
+    app: tauri::AppHandle,
+    name: String,
+    description: String,
+    content: String,
+    files: Option<Vec<team_skills::TeamSkillFile>>,
+) -> Result<team_skills::TeamSkillInfo, String> {
+    team_skills::publish_skill(&app, &name, &description, &content, files.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+async fn publish_team_skill_path(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<team_skills::TeamSkillInfo, String> {
+    team_skills::publish_skill_from_path(&app, Path::new(&path)).await
+}
+
+#[tauri::command]
+async fn publish_team_skill_zip_bytes(
+    app: tauri::AppHandle,
+    _file_name: String,
+    data_base64: String,
+) -> Result<team_skills::TeamSkillInfo, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|error| format!("团队 skill 压缩包解码失败：{error}"))?;
+    team_skills::publish_skill_from_zip_bytes(&app, &bytes).await
+}
+
+#[tauri::command]
+async fn remove_team_skill(app: tauri::AppHandle, name: String) -> Result<(), String> {
+    team_skills::remove_skill(&app, &name).await
+}
+
+/// 从指定会话移除一条已追加的团队 skill（只影响该会话，服务端缓存不动）。
+#[tauri::command]
+fn remove_thread_team_skill(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    name: String,
+) -> Result<Vec<String>, String> {
+    let names = {
+        let mut store = state.store.lock().unwrap();
+        let names = {
+            let thread = store.get_mut(&thread_id).ok_or("线程不存在")?;
+            thread.remove_team_skill(&name);
+            thread.team_skills.clone()
+        };
+        store.save_thread(&thread_id);
+        names
+    };
+    let _ = app.emit(
+        "thread:meta-changed",
+        json!({ "threadId": thread_id, "teamSkills": names }),
+    );
+    Ok(names)
 }
 
 #[tauri::command]
@@ -4688,7 +4783,7 @@ async fn apply_runtime_settings(
         settings.automation_mcp_token = uuid::Uuid::new_v4().to_string();
     }
     // 只有 agent 启动配置变化才需要重启进程；编辑器等本地偏好直接生效
-    let (restart_lyra, restart_antigravity, antigravity_path_changed, restart_relay, refresh_relay_models, headless, mcp_visibility_changed, sync_automation_mcp, saved_settings) = {
+    let (restart_lyra, restart_antigravity, antigravity_path_changed, restart_relay, refresh_relay_models, headless, mcp_visibility_changed, sync_automation_mcp, team_skills_changed, team_skills_sync, saved_settings) = {
         let mut s = state.settings.lock().unwrap();
         // 自定义环境变量：先应用（新启动的 agent 子进程继承），再做后续比较。
         settings.apply_custom_env_vars(&s.custom_env_vars);
@@ -4732,6 +4827,12 @@ async fn apply_runtime_settings(
         let starlink_endpoint_changed = s.starlink_host_enabled != settings.starlink_host_enabled
             || s.relay_server != settings.relay_server
             || s.relay_token != settings.relay_token;
+        // 团队 Skills 开关或中转站配置变了：刷新斜杠候选与设置页；刚打开开关时顺手同步一次。
+        let team_skills_changed = s.team_skills_enabled != settings.team_skills_enabled
+            || s.relay_server != settings.relay_server
+            || s.relay_token != settings.relay_token
+            || s.relay_groups != settings.relay_groups;
+        let team_skills_sync = settings.team_skills_enabled && !s.team_skills_enabled;
         *s = settings;
         if persist {
             s.save(&state.config_dir);
@@ -4742,10 +4843,16 @@ async fn apply_runtime_settings(
             // 开关/token/地址变了：唤醒 host supervisor 立即断开重连或停掉。
             app.state::<starlink::StarlinkState>().host.notify_config_changed();
         }
-        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed || codex_cli_path_changed, restart_relay, refresh_relay_models, headless, mcp_visibility_changed, sync_automation_mcp, saved)
+        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed || codex_cli_path_changed, restart_relay, refresh_relay_models, headless, mcp_visibility_changed, sync_automation_mcp, team_skills_changed, team_skills_sync, saved)
     };
     // 设置是跨机同步的一部分：本机前端和所有已接入的 Starlink 客户端都靠这个事件刷新。
     let _ = app.emit("settings:changed", &saved_settings);
+    if team_skills_changed {
+        let _ = app.emit(team_skills::EV_TEAM_SKILLS_CHANGED, json!({}));
+    }
+    if team_skills_sync {
+        team_skills::sync_from_relay_quiet(app.clone());
+    }
     if mcp_visibility_changed {
         let _ = app.emit(acp::EV_THREADS, json!({}));
     }
@@ -5484,6 +5591,8 @@ pub fn run() {
             automation_mcp.sync_from_settings(&initial_automation_settings);
             browser::init(app.handle());
             meteor::start(app.handle());
+            // nova_control（团队/个人 Skill 自操作）需要 AppHandle 才能读写中转站与个人 skills 目录。
+            nova_control::init(app.handle().clone());
 
             #[cfg(windows)]
             {
@@ -5867,6 +5976,14 @@ pub fn run() {
             install_skill,
             remove_skill,
             sync_skills,
+            list_team_skills,
+            sync_team_skills,
+            get_team_skill,
+            publish_team_skill,
+            publish_team_skill_path,
+            publish_team_skill_zip_bytes,
+            remove_team_skill,
+            remove_thread_team_skill,
             get_automation_mcp_status,
             regenerate_automation_mcp_token,
             starlink::starlink_status,

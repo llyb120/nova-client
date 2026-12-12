@@ -32,6 +32,9 @@ import type {
   TerminalCliRuntimeState,
   Status,
   TerminalSessionConfig,
+  TeamSkillDetail,
+  TeamSkillFile,
+  TeamSkillInfo,
   Thread,
   ThreadMeta,
   TimeMachinePrompt,
@@ -521,6 +524,26 @@ export const api = {
   }) => invoke<Settings>("patch_ui_preferences", { patch }),
   removeSkill: (name: string) => invoke<void>("remove_skill", { name }),
   syncSkills: () => invoke<void>("sync_skills"),
+
+  // 团队 Skills（中转站 /v2/skills；只在会话里 /team:<name> 显式启用）
+  listTeamSkills: () => invoke<TeamSkillInfo[]>("list_team_skills"),
+  syncTeamSkills: () => invoke<TeamSkillInfo[]>("sync_team_skills"),
+  getTeamSkill: (name: string) => invoke<TeamSkillDetail>("get_team_skill", { name }),
+  publishTeamSkill: (
+    name: string,
+    description: string,
+    content: string,
+    files: TeamSkillFile[] = [],
+  ) => invoke<TeamSkillInfo>("publish_team_skill", { name, description, content, files }),
+  publishTeamSkillPath: (path: string) =>
+    invoke<TeamSkillInfo>("publish_team_skill_path", { path }),
+  /** Starlink：A 机读出 zip 字节，实际上传发生在目标机。 */
+  publishTeamSkillZipBytes: (fileName: string, dataBase64: string) =>
+    invoke<TeamSkillInfo>("publish_team_skill_zip_bytes", { fileName, dataBase64 }),
+  removeTeamSkill: (name: string) => invoke<void>("remove_team_skill", { name }),
+  /** 把自己从当前会话的团队 skill 列表里移除（不动服务端缓存）。 */
+  removeThreadTeamSkill: (threadId: string, name: string) =>
+    invoke<string[]>("remove_thread_team_skill", { threadId, name }),
   getAutomationMcpStatus: () => invoke<AutomationMcpStatus>("get_automation_mcp_status"),
   regenerateAutomationMcpToken: () => invoke<AutomationMcpStatus>("regenerate_automation_mcp_token"),
 

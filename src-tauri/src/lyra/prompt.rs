@@ -432,6 +432,149 @@ pub fn expand_skill_command(text: &str, skills: &[Skill]) -> String {
     expanded
 }
 
+/// 本会话显式启用的团队技能：只进可变段（dynamic prompt），绝不进缓存前缀。
+pub fn format_session_team_skills_prompt(skills: &[Skill]) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![
+        "当前会话已显式启用的团队技能（用户用 /team:<name> 追加，仅本会话生效；技能正文需自行 read）：".to_string(),
+        String::new(),
+    ];
+    if skills.len() >= SKILL_COMPRESSION_MIN_COUNT {
+        for skill in skills {
+            lines.push(format!(
+                "- {}: {} ({})",
+                skill.name,
+                skill.description,
+                skill.path.display()
+            ));
+        }
+    } else {
+        for skill in skills {
+            lines.push(format!("## {}", skill.name));
+            if !skill.description.is_empty() {
+                lines.push(skill.description.clone());
+            }
+            lines.push(format!("Skill file: {}", skill.path.display()));
+            lines.push(String::new());
+        }
+    }
+    lines.join("\n")
+}
+
+fn is_team_token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')
+}
+
+/// 提取 `/team:<name>`：只认字符串开头或空白之后的位置，避免误匹配 URL（`https://x/team:y`）。
+/// 按出现顺序去重。
+pub fn extract_team_skill_names(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut names: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let boundary = index == 0 || bytes[index - 1].is_ascii_whitespace();
+        if boundary && bytes[index..].starts_with(b"/team:") {
+            let start = index + "/team:".len();
+            let mut end = start;
+            while end < bytes.len() && is_team_token_char(bytes[end] as char) {
+                end += 1;
+            }
+            let name = text[start..end].trim_end_matches(['.', '-']);
+            if !name.is_empty() && !names.iter().any(|item| item == name) {
+                names.push(name.to_string());
+            }
+            index = end.max(index + 1);
+            continue;
+        }
+        index += 1;
+    }
+    names
+}
+
+/// 只取文本开头连续出现的 `/team:<name>`（如 `/team:a /team:b 任务`）。
+pub fn leading_team_skill_names(text: &str) -> Vec<String> {
+    let mut rest = text.trim_start();
+    let mut names = Vec::new();
+    while let Some(after) = rest.strip_prefix("/team:") {
+        let end = after
+            .find(|ch: char| !is_team_token_char(ch))
+            .unwrap_or(after.len());
+        let name = after[..end].trim_end_matches(['.', '-']);
+        if name.is_empty() {
+            break;
+        }
+        if !names.iter().any(|item| item == name) {
+            names.push(name.to_string());
+        }
+        rest = after[end..].trim_start();
+    }
+    names
+}
+
+/// 把 `/team:<name>` 展开成「先 read 技能文件、再照其规范执行」的指令。
+/// - 只剥离开头的**已知** token：遇到未知 token 立即停止，不吞掉用户正文；
+/// - 本次消息里所有命中的已知团队技能（开头 + 内联引用）都列入 read 指令，不遗漏。
+/// 没命中任何已知技能时原样返回（由运行时负责报错，不白跑模型）。
+pub fn expand_team_skill_command(text: &str, team_skills: &[Skill]) -> String {
+    if team_skills.is_empty() {
+        return text.to_string();
+    }
+    let known = |name: &str| team_skills.iter().find(|skill| skill.name == name);
+    // 按出现顺序去重：开头追加的排在前，内联引用紧随其后。
+    let mut referenced: Vec<&Skill> = Vec::new();
+    for name in extract_team_skill_names(text) {
+        if let Some(skill) = known(&name) {
+            if !referenced.iter().any(|item| item.name == skill.name) {
+                referenced.push(skill);
+            }
+        }
+    }
+    if referenced.is_empty() {
+        return text.to_string();
+    }
+    let names = referenced
+        .iter()
+        .map(|skill| skill.name.clone())
+        .collect::<Vec<_>>()
+        .join("、");
+    let paths = referenced
+        .iter()
+        .map(|skill| skill.path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("、");
+    if leading_team_skill_names(text)
+        .first()
+        .is_some_and(|name| known(name).is_some())
+    {
+        let mut rest = text.trim_start();
+        while let Some(after) = rest.strip_prefix("/team:") {
+            let end = after
+                .find(|ch: char| !is_team_token_char(ch))
+                .unwrap_or(after.len());
+            let name = after[..end].trim_end_matches(['.', '-']);
+            // 未知 token：停止剥离，让用户正文（含未知引用）留在任务里。
+            if known(name).is_none() {
+                break;
+            }
+            rest = after[end..].trim_start();
+        }
+        let head = format!("已将团队技能 {names} 追加到当前会话。");
+        if rest.is_empty() {
+            return format!(
+                "{head}请先用 read 阅读技能文件 {paths}，了解其中的规范并在本会话后续对话中遵循，然后简短确认已加载。"
+            );
+        }
+        return format!(
+            "{head}请先用 read 阅读技能文件 {paths} 并严格遵循其中的说明完成下面的任务。\n\n任务：{rest}"
+        );
+    }
+    format!(
+        "（本会话已启用团队技能「{names}」，技能文件 {paths}：请先用 read 阅读并遵循其中的规范。）\n\n{text}"
+    )
+}
+
 /// 应用级 AGENTS.md（共享数据目录）。
 pub fn load_agent_instructions(roots: &crate::lyra::config::Roots) -> String {
     std::fs::read_to_string(roots.data().join("AGENTS.md"))
@@ -525,6 +668,8 @@ pub fn subagent_policy_line(enabled: bool) -> Option<&'static str> {
     (!enabled).then_some(SUBAGENT_OFF)
 }
 
+/// 非流式一次性生成已移除，只剩测试用它拼装 prompt。
+#[cfg(test)]
 pub fn model_system_prompt<'a>(system_prompt: &'a str, model_id: &str, thinking_level: Option<&str>) -> std::borrow::Cow<'a, str> {
     match boost(model_id, thinking_level) {
         Some(boost) => format!("{system_prompt}\n\n{boost}").into(),
@@ -611,6 +756,9 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         ),
         polaris.then_some(
             "- polaris: 一次委派完整代码检索目标；内部感知仓库结构与 Git 提交并由轻量模型并行探索筛选，从磁盘核验返回精确定义、关键行段、配置清单与紧凑一跳依赖，重叠合并、不整类倾倒。跨项目用 root，不改变会话 cwd",
+        ),
+        (!read_only && coding_tools).then_some(
+            "- nova_control: 操作 Nova 客户端自身功能（如管理团队/个人 Skill）；【只能由用户明确触发，严禁自发调用】",
         ),
         if read_only || !coding_tools {
             None
@@ -746,6 +894,11 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         },
         // 会话级稳定内容：进缓存前缀，改文件只对新会话生效（bridge 按 thread 快照）。
         if coding_tools { options.skills_text.clone() } else { String::new() },
+        if coding_tools && !read_only {
+            crate::nova_control::PROMPT_RULE.into()
+        } else {
+            String::new()
+        },
         if coding_tools { options.custom_instructions.clone() } else { String::new() },
     ];
     stable.retain(|part| !part.is_empty());
@@ -757,6 +910,10 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
     // 统一为正斜杠并去掉 Windows 的 \\?\ 前缀。
     let cwd = options.cwd.trim_start_matches(r"\\?\").replace('\\', "/");
     dynamic.push(format!("Current working directory: {cwd}"));
+    // 会话显式启用的团队 Skills：只进可变段，既不动缓存前缀，也不影响其他会话。
+    if coding_tools && !options.team_skills_text.is_empty() {
+        dynamic.push(options.team_skills_text.clone());
+    }
     dynamic.retain(|part| !part.is_empty());
 
     (stable.join("\n\n"), dynamic.join("\n\n"))
@@ -812,6 +969,8 @@ pub struct SystemPromptOptions {
     pub subagents: bool,
     /// 可选精简工具档位（`nova_automation` 显式指定 `tool_profile="minimal"` 时生效：`chrome`/`desktop`/`both`）。
     pub minimal_scope: Option<String>,
+    /// 本会话经 /team:<name> 显式启用的团队技能（只进可变段）。
+    pub team_skills_text: String,
 }
 
 #[cfg(test)]
@@ -833,6 +992,7 @@ mod tests {
             desktop: false,
             subagents: false,
             minimal_scope: None,
+            team_skills_text: String::new(),
         };
         let (prompt, dynamic) = build_system_prompt(&options);
         assert!(!prompt.contains("change_working_directory"));
@@ -863,6 +1023,7 @@ mod tests {
             desktop: false,
             subagents: true,
             minimal_scope: None,
+            team_skills_text: String::new(),
         };
         let listed = build_system_prompt(&options).0;
         assert!(listed.contains("spawn_agent") && listed.contains("只在确实能省时间时派"));
@@ -1072,6 +1233,7 @@ mod tests {
             desktop: true,
             subagents: true,
             minimal_scope: None,
+            team_skills_text: String::new(),
         };
         let (full, _) = build_system_prompt(&base);
         assert!(full.contains("- browser_*"));
@@ -1126,6 +1288,113 @@ mod tests {
         assert!(!minimal_desktop.contains("browser_*"), "minimal desktop prompt must not reference stripped browser_*");
         assert!(minimal_desktop.contains("jianlai_act(actions)"), "minimal desktop prompt must keep UI batching guidance");
         assert_eq!(minimal_desktop.matches("减少模型往返、合理批处理：").count(), 1);
+    }
+
+    fn team_skill(name: &str) -> Skill {
+        Skill {
+            name: name.into(),
+            description: format!("{name} 说明"),
+            path: std::path::PathBuf::from(format!("/tmp/team-skills/items/{name}/SKILL.md")),
+        }
+    }
+
+    #[test]
+    fn team_skill_names_are_extracted_from_whole_words_only() {
+        assert_eq!(extract_team_skill_names("/team:deploy 上线"), vec!["deploy"]);
+        assert_eq!(
+            extract_team_skill_names("先看 https://x.example/team:fake 再用 /team:review"),
+            vec!["review"]
+        );
+        assert!(extract_team_skill_names("路径 a/team:fake").is_empty());
+        assert_eq!(
+            extract_team_skill_names("/team:a, /team:b 与 /team:a"),
+            vec!["a", "b"]
+        );
+        // 标点/行尾结束名字，标题行里的目录名不会被吃进去
+        assert_eq!(extract_team_skill_names("/team:demo.\n任务"), vec!["demo"]);
+        assert_eq!(leading_team_skill_names("/team:a /team:b 任务"), vec!["a", "b"]);
+        assert!(leading_team_skill_names("任务 /team:a").is_empty());
+    }
+
+    #[test]
+    fn team_skill_command_expands_to_read_instructions() {
+        let skills = vec![team_skill("deploy"), team_skill("review")];
+        let expanded = expand_team_skill_command("/team:deploy /team:review 上线", &skills);
+        assert!(expanded.contains("已将团队技能 deploy、review 追加到当前会话"));
+        assert!(expanded.contains("team-skills/items/deploy/SKILL.md"));
+        assert!(expanded.contains("任务：上线"));
+        assert!(!expanded.contains("/team:"), "开头的 token 必须剥掉");
+
+        let bare = expand_team_skill_command("/team:deploy", &skills);
+        assert!(bare.contains("简短确认已加载"));
+
+        let inline = expand_team_skill_command("请按 /team:review 检查", &skills);
+        assert!(inline.starts_with("（本会话已启用团队技能「review」"));
+        assert!(inline.contains("请按 /team:review 检查"));
+
+        // 不认识的技能和普通输入原样返回
+        assert_eq!(expand_team_skill_command("/team:missing 任务", &skills), "/team:missing 任务");
+        assert_eq!(expand_team_skill_command("普通输入", &skills), "普通输入");
+    }
+
+    #[test]
+    fn team_skill_command_keeps_unknown_tokens_and_lists_inline_references() {
+        let skills = vec![team_skill("deploy"), team_skill("review")];
+
+        // 开头追加一个，正文里又内联引用另一个：两者都要进 read 指令。
+        let expanded = expand_team_skill_command("/team:deploy 配合 /team:review 处理", &skills);
+        assert!(expanded.contains("已将团队技能 deploy、review 追加到当前会话"), "{expanded}");
+        assert!(expanded.contains("items/deploy/SKILL.md"));
+        assert!(expanded.contains("items/review/SKILL.md"));
+        assert!(expanded.contains("任务：配合 /team:review 处理"), "{expanded}");
+
+        // 未知 token 在后：只剥离已知部分，未知文本原样留给任务。
+        let expanded = expand_team_skill_command("/team:deploy /team:missing 处理", &skills);
+        assert!(expanded.contains("已将团队技能 deploy 追加到当前会话"), "{expanded}");
+        assert!(expanded.contains("任务：/team:missing 处理"), "{expanded}");
+
+        // 未知 token 在最前：一个也不剥离，原文保留并只提示内联命中的技能。
+        let expanded = expand_team_skill_command("/team:missing /team:deploy 处理", &skills);
+        assert!(expanded.starts_with("（本会话已启用团队技能「deploy」"), "{expanded}");
+        assert!(expanded.contains("/team:missing /team:deploy 处理"));
+    }
+
+    #[test]
+    fn session_team_skills_go_to_dynamic_prompt_only() {
+        let options = SystemPromptOptions {
+            cwd: "/tmp/project".into(),
+            read_only: false,
+            fast_context: false,
+            auto_change_project: false,
+            shell: None,
+            skills_text: "skills".into(),
+            custom_instructions: String::new(),
+            ponytail: false,
+            ponytail_level: "full".into(),
+            desktop: false,
+            subagents: false,
+            minimal_scope: None,
+            team_skills_text: format_session_team_skills_prompt(&[team_skill("deploy")]),
+        };
+        let (stable, dynamic) = build_system_prompt(&options);
+        // 前缀缓存保护：团队技能绝不进 system 稳定段，新会话默认也不带。
+        assert!(!stable.contains("团队技能"));
+        assert!(dynamic.contains("当前会话已显式启用的团队技能"));
+        assert!(dynamic.contains("Skill file: /tmp/team-skills/items/deploy/SKILL.md"));
+        let (_, empty_dynamic) = build_system_prompt(&SystemPromptOptions {
+            team_skills_text: String::new(),
+            ..options.clone()
+        });
+        assert!(!empty_dynamic.contains("团队技能"));
+
+        // nova_control 只在非只读编码会话暴露，且规则明确禁止自发调用。
+        assert!(stable.contains("nova_control"));
+        assert!(stable.contains(crate::nova_control::PROMPT_RULE));
+        let (read_only_prompt, _) = build_system_prompt(&SystemPromptOptions {
+            read_only: true,
+            ..options
+        });
+        assert!(!read_only_prompt.contains("nova_control"));
     }
 }
 

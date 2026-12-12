@@ -5,7 +5,8 @@ use crate::lyra::config::{self, Resolved, Roots};
 use crate::lyra::context::ContextWindow;
 use crate::lyra::history::{user_message, History};
 use crate::lyra::prompt::{
-    self, build_system_prompt, expand_skill_command, format_skills_prompt, image_media_type,
+    self, build_system_prompt, expand_skill_command, expand_team_skill_command,
+    format_session_team_skills_prompt, format_skills_prompt, image_media_type,
     load_agent_instructions, load_skills, merge_usage, SystemPromptOptions,
 };
 use crate::lyra::provider::{stream_chat, StreamEvent};
@@ -23,6 +24,32 @@ use std::time::{Duration, Instant};
 /// 会话级上下文快照：同一 thread 内 skills / AGENTS.md 不变，用户改动只对新会话生效。
 /// ponytail: 只按 thread 常驻内存，超过 256 个整体丢弃重读。
 static THREAD_CONTEXT: OnceLock<Mutex<std::collections::HashMap<String, (Vec<prompt::Skill>, String)>>> = OnceLock::new();
+
+/// 请求里携带的本会话团队技能（`[{ name, description, path }]`）：由运行时就地解析后下发。
+fn parse_request_skills(value: Option<&Value>) -> Vec<prompt::Skill> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.trim();
+            let path = item.get("path").and_then(Value::as_str)?.trim();
+            if name.is_empty() || path.is_empty() {
+                return None;
+            }
+            Some(prompt::Skill {
+                name: name.to_string(),
+                description: item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                path: PathBuf::from(path),
+            })
+        })
+        .collect()
+}
 
 fn thread_context(roots: &Roots, key: Option<&str>) -> (Vec<prompt::Skill>, String) {
     let Some(key) = key else {
@@ -531,6 +558,9 @@ async fn handle_prompt(
     );
     let thread_key = request.get("novaThreadId").and_then(Value::as_str);
     let (skills, agent_instructions) = thread_context(roots, thread_key);
+    // 团队技能只按本会话显式追加（/team:<name>）生效；先展开它，再展开个人 /skill:。
+    let session_team_skills = parse_request_skills(request.get("teamSkills"));
+    text = expand_team_skill_command(&text, &session_team_skills);
     text = expand_skill_command(&text, &skills);
     let auto_change_project = settings.auto_change_project_enabled;
     // 自动模式在本会话内临时切场景模型（含请求失败时的同场景模型降级）。
@@ -602,6 +632,12 @@ async fn handle_prompt(
             desktop,
             subagents: subagents && minimal_scope.is_none(),
             minimal_scope: minimal_scope.clone(),
+            // 团队技能进可变段：不动缓存前缀，也不影响其他会话。
+            team_skills_text: if minimal_scope.is_none() {
+                format_session_team_skills_prompt(&session_team_skills)
+            } else {
+                String::new()
+            },
         };
         let (mut system_prompt, mut dynamic_prompt) = build_system_prompt(&prompt_options);
         if minimal_scope.is_none() {
@@ -845,6 +881,18 @@ async fn handle_prompt(
                                 .unwrap_or_default()
                                 .as_slice(),
                         );
+                        // 运行中新追加的团队技能：展开 /team:<name> 并把技能清单附在这一条正文里，
+                        // 让正在跑的轮次立刻看得到（轮次开始后的 dynamic prompt 已经发过）。
+                        let steer_team_skills = parse_request_skills(value.get("teamSkills"));
+                        let text = if steer_team_skills.is_empty() {
+                            text
+                        } else {
+                            format!(
+                                "{}\n\n{}",
+                                expand_team_skill_command(&text, &steer_team_skills),
+                                format_session_team_skills_prompt(&steer_team_skills)
+                            )
+                        };
                         // 裸 user 消息落在工具循环中间会被读成新指令，原任务就此丢掉：和后台命令/分身交付一样
                         // 标明这是轮中补充（合成注入自带「[...]」框架，不再包一层）。
                         let text = if text.trim_start().starts_with('[') {

@@ -14,6 +14,28 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 
+/// 会话当前已追加的团队 skill 名称。
+fn thread_team_skills(app: &AppHandle, thread_id: &str) -> Vec<String> {
+    let state = app.state::<AppState>();
+    let store = state.store.lock().unwrap();
+    store
+        .get(thread_id)
+        .map(|thread| thread.team_skills.clone())
+        .unwrap_or_default()
+}
+
+/// 下发给 bridge 的团队 skill 列表（只影响本会话）。
+fn team_skills_request(skills: &[crate::lyra::prompt::Skill]) -> Value {
+    json!(skills
+        .iter()
+        .map(|skill| json!({
+            "name": skill.name,
+            "description": skill.description,
+            "path": skill.path.to_string_lossy(),
+        }))
+        .collect::<Vec<_>>())
+}
+
 struct RunningBridge {
     control: tokio::sync::mpsc::UnboundedSender<String>,
     /// 注册代数（run_epoch），用于区分同一 session 的新旧回合。
@@ -204,6 +226,54 @@ impl LyraRuntime {
                 fallback,
             );
         }
+        // `/team:<name>`：显式追加团队 skill 到本会话（仅本会话生效）。
+        // 开头引用的技能找不到（未配置中转站/已关闭团队 Skills/不存在）就直接报错，不白跑模型。
+        let requested_team = crate::lyra::prompt::extract_team_skill_names(&text);
+        if !requested_team.is_empty() {
+            let leading_team = crate::lyra::prompt::leading_team_skill_names(&text);
+            // 先全部校验/落地，任一开头的 /team: 失败就整体放弃，一条也不追加（原子性）。
+            let mut resolved: Vec<crate::lyra::prompt::Skill> = Vec::new();
+            for name in &requested_team {
+                match crate::team_skills::ensure_local_skill(&self.app, name).await {
+                    Ok(skill) => resolved.push(skill),
+                    Err(error) => {
+                        if leading_team.iter().any(|item| item == name) {
+                            self.push_system(
+                                &thread_id,
+                                format!("/team:{name} 无法启用：{error}"),
+                                "error",
+                            );
+                            self.set_running(&thread_id, false, Some("error"));
+                            return true;
+                        }
+                        // 正文中间引用了不可用的技能：不阻塞会话，交给模型按原文处理。
+                    }
+                }
+            }
+            if !resolved.is_empty() {
+                let appended = {
+                    let state = self.app.state::<AppState>();
+                    let mut store = state.store.lock().unwrap();
+                    let mut appended = false;
+                    if let Some(thread) = store.get_mut(&thread_id) {
+                        for skill in &resolved {
+                            appended |= thread.append_team_skill(&skill.name);
+                        }
+                    }
+                    if appended {
+                        store.save_thread(&thread_id);
+                    }
+                    appended
+                };
+                if appended {
+                    let names = thread_team_skills(&self.app, &thread_id);
+                    let _ = self.app.emit(
+                        "thread:meta-changed",
+                        json!({ "threadId": thread_id, "teamSkills": names }),
+                    );
+                }
+            }
+        }
         let run_epoch = self.next_run_epoch.fetch_add(1, Ordering::Relaxed);
         self.run_epochs
             .lock()
@@ -245,6 +315,15 @@ impl LyraRuntime {
         }
         if let Some(auto) = options.auto_confirm_high_risk {
             request["autoConfirmHighRisk"] = json!(auto);
+        }
+        // 本会话已启用的团队 skill：本地缺失则按需拉一次，已删除/不可解析的优雅跳过。
+        let session_team_skills = crate::team_skills::resolve_session_skills(
+            &self.app,
+            &thread_team_skills(&self.app, &thread_id),
+        )
+        .await;
+        if !session_team_skills.is_empty() {
+            request["teamSkills"] = team_skills_request(&session_team_skills);
         }
         let outcome = self
             .run_prompt_inprocess(&thread_id, request, run_epoch)
@@ -376,6 +455,52 @@ impl LyraRuntime {
             return;
         };
 
+        // 运行中的 /team:<name>：同样落地并追加到会话（开头引用失败就直接报错，不发无效引导）。
+        let requested_team = crate::lyra::prompt::extract_team_skill_names(&text);
+        if !requested_team.is_empty() {
+            let leading_team = crate::lyra::prompt::leading_team_skill_names(&text);
+            // 先全部校验/落地，任一开头的 /team: 失败就一条也不追加。
+            let mut resolved: Vec<crate::lyra::prompt::Skill> = Vec::new();
+            for name in &requested_team {
+                match crate::team_skills::ensure_local_skill(&self.app, name).await {
+                    Ok(skill) => resolved.push(skill),
+                    Err(error) => {
+                        if leading_team.iter().any(|item| item == name) {
+                            self.push_system(
+                                thread_id,
+                                format!("/team:{name} 无法启用：{error}"),
+                                "error",
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            if !resolved.is_empty() {
+                let appended = {
+                    let state = self.app.state::<AppState>();
+                    let mut store = state.store.lock().unwrap();
+                    let mut appended = false;
+                    if let Some(thread) = store.get_mut(thread_id) {
+                        for skill in &resolved {
+                            appended |= thread.append_team_skill(&skill.name);
+                        }
+                    }
+                    if appended {
+                        store.save_thread(thread_id);
+                    }
+                    appended
+                };
+                if appended {
+                    let names = thread_team_skills(&self.app, thread_id);
+                    let _ = self.app.emit(
+                        "thread:meta-changed",
+                        json!({ "threadId": thread_id, "teamSkills": names }),
+                    );
+                }
+            }
+        }
+
         // 先落 UI transcript，保证 bridge 注入后产生的新输出一定排在引导消息之后。
         if show_user {
             let state = self.app.state::<AppState>();
@@ -389,9 +514,19 @@ impl LyraRuntime {
         }
 
         let parts = prompt_parts(&text, &images);
-        if let Err(error) =
-            write_control(&control, &json!({ "action": "steer", "parts": parts })).await
-        {
+        let mut message = json!({ "action": "steer", "parts": parts });
+        // 只有本条 steer 显式引用了 /team:<name> 才附带清单：普通引导不再重复拼整段列表。
+        if !requested_team.is_empty() {
+            let session_team_skills = crate::team_skills::resolve_session_skills(
+                &self.app,
+                &thread_team_skills(&self.app, thread_id),
+            )
+            .await;
+            if !session_team_skills.is_empty() {
+                message["teamSkills"] = team_skills_request(&session_team_skills);
+            }
+        }
+        if let Err(error) = write_control(&control, &message).await {
             self.push_system(thread_id, format!("引导发送失败：{error}"), "error");
         }
     }

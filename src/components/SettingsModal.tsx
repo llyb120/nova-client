@@ -70,6 +70,8 @@ import type {
   SessionShortcutAction,
   Settings,
   SkillInfo,
+  TeamSkillFile,
+  TeamSkillInfo,
   TerminalMenuItem,
   TerminalMenuMode,
   WorktreeRecord,
@@ -673,6 +675,20 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   const [relayServer, setRelayServer] = createSignal(s?.relayServer || DEFAULT_RELAY_SERVER);
   const [relayToken, setRelayToken] = createSignal(s?.relayToken ?? "");
   const [relayGroups, setRelayGroups] = createSignal(s?.relayGroups ?? "");
+  // 团队 Skills：缓存落在 <configDir>/team-skills/，只有 /team:<name> 显式使用才对会话生效。
+  const [teamSkillsEnabled, setTeamSkillsEnabled] = createSignal(s?.teamSkillsEnabled ?? true);
+  const [teamSkillList, setTeamSkillList] = createSignal<TeamSkillInfo[]>([]);
+  const [teamSkillBusy, setTeamSkillBusy] = createSignal(false);
+  const [teamSkillMsg, setTeamSkillMsg] = createSignal("");
+  const [teamSkillDraft, setTeamSkillDraft] = createSignal<{
+    name: string;
+    description: string;
+    content: string;
+    /** 新建可改名；编辑已有 skill 锁定名称，避免改出重复条目 */
+    isNew: boolean;
+    /** 辅助文件原样回传，发布时不会被清空 */
+    files: TeamSkillFile[];
+  } | null>(null);
   const [remoteControlEnabled, setRemoteControlEnabled] = createSignal(
     s?.remoteControlEnabled ?? false,
   );
@@ -1157,6 +1173,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     relayServer: relayServer().trim(),
     relayToken: relayToken().trim(),
     relayGroups: relayGroups().trim(),
+    teamSkillsEnabled: teamSkillsEnabled(),
     // Starlink 开关/地址由独立命令即时落盘，设置页只是展示：
     // 激活时保留磁盘原值（否则保存会回滚目标机的配置），否则取本机 host 的实时状态。
     starlinkHostEnabled: starlinkStatus().active ? (s?.starlinkHostEnabled ?? true) : starlinkStatus().host.enabled,
@@ -1222,6 +1239,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     }));
     track(listen("worktrees:changed", () => {
       if (tab() === "worktree") void refreshWorktrees();
+    }));
+    track(listen("team-skills:changed", () => {
+      if (tab() === "team") void refreshTeamSkills();
     }));
     track(listen<GlobalAgentInstructions>("instructions:changed", (event) => {
       // 用户有未保存的修改时不覆盖。
@@ -1442,6 +1462,126 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     } finally {
       setSkillsBusy(false);
     }
+  };
+
+  // ===== 团队 Skills =====
+  const refreshTeamSkills = async () => {
+    setTeamSkillBusy(true);
+    try {
+      setTeamSkillList(await api.listTeamSkills());
+    } catch (e) {
+      setTeamSkillMsg(`加载团队 Skill 失败：${String(e)}`);
+    } finally {
+      setTeamSkillBusy(false);
+    }
+  };
+  createEffect(tab, (selected) => {
+    if (selected === "team") void refreshTeamSkills();
+  });
+  const syncTeamSkillList = async () => {
+    setTeamSkillBusy(true);
+    setTeamSkillMsg("");
+    try {
+      const list = await api.syncTeamSkills();
+      setTeamSkillList(list);
+      setTeamSkillMsg(`已同步：${list.length} 个团队 Skill`);
+    } catch (e) {
+      setTeamSkillMsg(`同步失败：${String(e)}`);
+    } finally {
+      setTeamSkillBusy(false);
+    }
+  };
+  const editTeamSkill = async (name: string) => {
+    setTeamSkillBusy(true);
+    setTeamSkillMsg("");
+    try {
+      const detail = await api.getTeamSkill(name);
+      setTeamSkillDraft({
+        name: detail.name,
+        description: detail.description,
+        content: detail.content,
+        isNew: false,
+        files: detail.files ?? [],
+      });
+    } catch (e) {
+      setTeamSkillMsg(`读取失败：${String(e)}`);
+    } finally {
+      setTeamSkillBusy(false);
+    }
+  };
+  const saveTeamSkill = async () => {
+    const draft = teamSkillDraft();
+    if (!draft) return;
+    if (!draft.name.trim()) {
+      setTeamSkillMsg("请填写技能名称（字母/数字/点/下划线/中划线）");
+      return;
+    }
+    if (!draft.content.trim()) {
+      setTeamSkillMsg("请填写 SKILL.md 正文");
+      return;
+    }
+    setTeamSkillBusy(true);
+    setTeamSkillMsg("");
+    try {
+      const info = await api.publishTeamSkill(
+        draft.name.trim(),
+        draft.description.trim(),
+        draft.content,
+        draft.files,
+      );
+      setTeamSkillMsg(`已保存：/team:${info.name}（在会话里输入才会生效）`);
+      setTeamSkillDraft(null);
+      await refreshTeamSkills();
+    } catch (e) {
+      setTeamSkillMsg(`保存失败：${String(e)}`);
+    } finally {
+      setTeamSkillBusy(false);
+    }
+  };
+  const removeTeamSkillItem = async (skill: TeamSkillInfo) => {
+    const ok = await confirm(
+      `删除团队 Skill「${skill.name}」？同群组的所有人都会失去它，已经在用的会话也会失效。`,
+      { title: "删除团队 Skill", kind: "warning" },
+    );
+    if (!ok) return;
+    setTeamSkillBusy(true);
+    try {
+      await api.removeTeamSkill(skill.name);
+      setTeamSkillMsg(`已删除：${skill.name}`);
+      await refreshTeamSkills();
+    } catch (e) {
+      await message(String(e), { kind: "error" });
+    } finally {
+      setTeamSkillBusy(false);
+    }
+  };
+  /** zip/文件夹统一走 publishPath；Starlink 下 zip 在 A 机，要先读本机字节再交给目标机。 */
+  const publishTeamSkillFromLocal = async (path: string, isZip: boolean) => {
+    setTeamSkillBusy(true);
+    setTeamSkillMsg("");
+    try {
+      const info = isZip && isStarlinkActive()
+        ? await api.starlinkReadLocalFile(path).then((file) => api.publishTeamSkillZipBytes(file.name, file.dataBase64))
+        : await api.publishTeamSkillPath(path);
+      setTeamSkillMsg(`已上传：/team:${info.name}（在会话里输入才会生效）`);
+      await refreshTeamSkills();
+    } catch (e) {
+      setTeamSkillMsg(`上传失败：${String(e)}`);
+    } finally {
+      setTeamSkillBusy(false);
+    }
+  };
+  const pickTeamSkillZip = async () => {
+    const selected = await openDialog({
+      multiple: false,
+      title: "选择团队 Skill 压缩包（含 SKILL.md）",
+      filters: [{ name: "Skill 包", extensions: ["zip"] }],
+    });
+    if (typeof selected === "string" && selected) await publishTeamSkillFromLocal(selected, true);
+  };
+  const pickTeamSkillFolder = async () => {
+    const dir = await openDialog({ directory: true, title: "选择团队 Skill 文件夹（含 SKILL.md）" });
+    if (typeof dir === "string" && dir) await publishTeamSkillFromLocal(dir, false);
   };
 
   // 设置弹层打开期间屏蔽聊天区拖放；Skills 页接管 zip/文件夹拖入
@@ -3199,6 +3339,192 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </button>
               </div>
             </div>
+
+            {/* 团队 Skills：只缓存到 team-skills/，只有 /team:<name> 显式使用时才对当前会话生效 */}
+            <div class="field">
+              <div class="remote-control-row">
+                <label class="remote-control-toggle">
+                  <input
+                    type="checkbox"
+                    checked={teamSkillsEnabled()}
+                    onChange={(event) => setTeamSkillsEnabled(event.currentTarget.checked)}
+                  />
+                  <span>启用团队 Skills（通过中转站按群组同步）</span>
+                </label>
+              </div>
+              <span class="field-hint">
+                团队 Skill 不会自动生效；仅在会话中输入 /team:&lt;名称&gt; 显式使用时，才会追加到当前会话的 Skill 列表。
+                也可在对话中直接让 Nova「整理并保存为团队 skill」。
+              </span>
+            </div>
+
+            <Show
+              when={teamSkillsEnabled() && !!relayToken().trim() && !!relayServer().trim()}
+              fallback={
+                <div class="field">
+                  <span class="field-hint">
+                    填写并保存中转站地址与身份 token 后，才能新建、上传与同步团队 Skill。
+                  </span>
+                </div>
+              }
+            >
+              <div class="field team-skills">
+                <div class="team-skills-head">
+                  <span class="field-label">团队 Skills（共 {teamSkillList().length} 个）</span>
+                  <div class="team-skills-actions">
+                    <button
+                      type="button"
+                      class="btn secondary small"
+                      disabled={teamSkillBusy()}
+                      onClick={() => setTeamSkillDraft({ name: "", description: "", content: "", isNew: true, files: [] })}
+                    >
+                      新建 Skill
+                    </button>
+                    <button
+                      type="button"
+                      class="btn secondary small"
+                      disabled={teamSkillBusy()}
+                      onClick={() => void pickTeamSkillZip()}
+                    >
+                      上传 zip…
+                    </button>
+                    <button
+                      type="button"
+                      class="btn secondary small"
+                      disabled={teamSkillBusy()}
+                      onClick={() => void pickTeamSkillFolder()}
+                    >
+                      选择文件夹…
+                    </button>
+                    <button
+                      type="button"
+                      class="btn secondary small"
+                      disabled={teamSkillBusy()}
+                      onClick={() => void syncTeamSkillList()}
+                    >
+                      <IconRefresh size={12} />
+                      同步刷新
+                    </button>
+                  </div>
+                </div>
+
+                <Show when={teamSkillMsg()}>
+                  <div class="field-hint">{teamSkillMsg()}</div>
+                </Show>
+
+                <Show when={teamSkillDraft()}>
+                  {(draft) => (
+                    <div class="team-skill-editor">
+                      <label class="field">
+                        <span class="field-label">名称</span>
+                        <input
+                          class="field-input"
+                          value={draft().name}
+                          readonly={!draft().isNew}
+                          placeholder="如：release-notes（字母/数字/点/下划线/中划线）"
+                          onInput={(event) => {
+                            if (!draft().isNew) return;
+                            setTeamSkillDraft({ ...draft(), name: event.currentTarget.value });
+                          }}
+                        />
+                        <Show when={!draft().isNew}>
+                          <span class="field-hint">
+                            已有团队 Skill 不能改名（那会变成另一个 skill）；只修改描述正文与辅助文件。
+                          </span>
+                        </Show>
+                      </label>
+                      <label class="field">
+                        <span class="field-label">描述</span>
+                        <input
+                          class="field-input"
+                          value={draft().description}
+                          placeholder="一句话说明这个技能解决什么问题"
+                          onInput={(event) => setTeamSkillDraft({ ...draft(), description: event.currentTarget.value })}
+                        />
+                      </label>
+                      <label class="field">
+                        <span class="field-label">SKILL.md 正文</span>
+                        <textarea
+                          class="field-input team-skill-content"
+                          rows={8}
+                          value={draft().content}
+                          placeholder="---\nname: release-notes\ndescription: 整理发布说明\n---\n\n1. 读取 git log…"
+                          onInput={(event) => setTeamSkillDraft({ ...draft(), content: event.currentTarget.value })}
+                        />
+                        <span class="field-hint">
+                          可带或不带 YAML frontmatter；改描述会以输入框为准覆写 frontmatter。
+                          <Show when={!draft().isNew && draft().files.length > 0}>
+                            {" "}辅助文件（{draft().files.length} 个）原样保留。
+                          </Show>
+                        </span>
+                      </label>
+                      <div class="team-skills-actions">
+                        <button
+                          type="button"
+                          class="btn primary small"
+                          disabled={teamSkillBusy()}
+                          onClick={() => void saveTeamSkill()}
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          class="btn secondary small"
+                          onClick={() => setTeamSkillDraft(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </Show>
+
+                <Show
+                  when={teamSkillList().length > 0}
+                  fallback={
+                    <div class="sel-empty">
+                      {teamSkillBusy()
+                        ? "加载中…"
+                        : "还没有团队 Skill。新建或上传后，同群组成员在会话里输入 /team:<名称> 即可使用。"}
+                    </div>
+                  }
+                >
+                  <div class="wt-list">
+                    <For each={teamSkillList()}>
+                      {(skill) => (
+                        <div class="wt-row">
+                          <div class="wt-row-main">
+                            <span class="wt-branch" title={skill.name}>
+                              /team:{skill.name}
+                            </span>
+                          </div>
+                          <div class="wt-row-sub">
+                            <span class="wt-path" title={skill.description || skill.localPath}>
+                              {skill.description || "团队 skill"}
+                              <Show when={skill.authorName}> · {skill.authorName}</Show>
+                            </span>
+                            <button
+                              class="btn secondary small"
+                              disabled={teamSkillBusy()}
+                              onClick={() => void editTeamSkill(skill.name)}
+                            >
+                              编辑
+                            </button>
+                            <button
+                              class="btn danger small"
+                              disabled={teamSkillBusy()}
+                              onClick={() => void removeTeamSkillItem(skill)}
+                            >
+                              删除
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+            </Show>
 
             <div class="field">
               <span class="field-label">后端适配状态</span>

@@ -183,6 +183,8 @@ interface AppStore {
   model: string;
   mode: string;
   reasoningEffort: string;
+  /** 当前会话通过 /team:<name> 显式追加的团队 skill（仅本会话生效） */
+  teamSkills: string[];
   /** 当前打开线程若是漫游 guest，其对端（host）token；否则 null。用于取对端模型列表 */
   roamingPeer: string | null;
   /** 各会话未读新轮次结论数：每次轮次正常结束且该会话非当前打开则 +1，stage 链各自累计 */
@@ -249,6 +251,7 @@ export const [state, setState] = createStore<AppStore>({
   model: "",
   mode: "",
   reasoningEffort: "",
+  teamSkills: [],
   roamingPeer: null,
   running: {},
   dreaming: {},
@@ -1132,6 +1135,7 @@ export async function createRoamingThread(
       model: t.model ?? "",
       mode: t.mode ?? "",
       reasoningEffort: t.reasoningEffort ?? "",
+      teamSkills: t.teamSkills ?? [],
       roamingPeer: peer.token,
       loadingThread: false,
       threadLoadError: null,
@@ -1180,7 +1184,13 @@ function getThreadSnapshot(id: string): Thread | undefined {
 /** 会话元数据被外部改动（另一窗口/另一台机器）：只原地补缓存快照，不回写后端，也不清除过期标记。 */
 function patchThreadSnapshotMeta(
   id: string,
-  patch: { cwd?: string; mode?: string; reasoningEffort?: string; unreadTurns?: number },
+  patch: {
+    cwd?: string;
+    mode?: string;
+    reasoningEffort?: string;
+    unreadTurns?: number;
+    teamSkills?: string[];
+  },
 ) {
   const cached = threadSnapshots.peek(id);
   if (cached) {
@@ -1189,6 +1199,7 @@ function patchThreadSnapshotMeta(
     if (patch.cwd !== undefined) { next.cwd = patch.cwd; changed = true; }
     if (patch.mode !== undefined) { next.mode = patch.mode; changed = true; }
     if (patch.reasoningEffort !== undefined) { next.reasoningEffort = patch.reasoningEffort; changed = true; }
+    if (patch.teamSkills !== undefined) { next.teamSkills = patch.teamSkills; changed = true; }
     if (changed) threadSnapshots.replace(id, next);
   }
   if (patch.unreadTurns !== undefined) setState(s => {
@@ -1210,6 +1221,7 @@ function rememberCurrentThreadSnapshot() {
     model: state.model || null,
     mode: state.mode || null,
     reasoningEffort: state.reasoningEffort || null,
+    teamSkills: [...state.teamSkills],
     // snapshot 保留未修改子树的身份，避免切换时深拷贝整段 transcript。
     items: snapshot(state.items),
     plan: state.plan ? snapshot(state.plan) : null,
@@ -1232,6 +1244,7 @@ function showThreadSnapshot(thread: Thread, loadingThread: boolean, reconcileIte
       model: thread.model ?? "",
       mode: thread.mode ?? "",
       reasoningEffort: thread.reasoningEffort ?? "",
+      teamSkills: thread.teamSkills ?? [],
       roamingPeer: thread.roamingRole === "guest" ? thread.roamingPeer ?? null : null,
       loadingThread,
       threadLoadError: null,
@@ -1402,6 +1415,7 @@ export async function openThread(id: string) {
         model: meta?.model ?? "",
         mode: "",
         reasoningEffort: "",
+        teamSkills: meta?.teamSkills ?? [],
         roamingPeer: null,
         loadingThread: true,
         threadLoadError: null,
@@ -1526,6 +1540,7 @@ export function closeThread() {
     model: lastUsed.model(agentKind),
     mode: lastUsed.mode(agentKind),
     reasoningEffort: lastUsed.reasoningEffort(agentKind),
+    teamSkills: [],
     roamingPeer: null,
     loadingThread: false,
     threadLoadError: null,
@@ -1590,6 +1605,7 @@ export async function createThread(
       model: t.model ?? "",
       mode: t.mode ?? "",
       reasoningEffort: t.reasoningEffort ?? "",
+      teamSkills: t.teamSkills ?? [],
       loadingThread: false,
       threadLoadError: null,
     });
@@ -1690,6 +1706,7 @@ export async function createTerminalThread(
       model: "",
       mode: "",
       reasoningEffort: "",
+      teamSkills: [],
       roamingPeer: null,
       loadingThread: false,
       threadLoadError: null,
@@ -1761,6 +1778,7 @@ export async function handoffAgyTerminalThread(
       model: "",
       mode: "",
       reasoningEffort: "",
+      teamSkills: [],
       roamingPeer: null,
       loadingThread: false,
       threadLoadError: null,
@@ -1891,6 +1909,7 @@ export function createThreadOptimistic(
     model,
     mode,
     reasoningEffort,
+    teamSkills: [],
     loadingThread: false,
     threadLoadError: null,
   }); });
@@ -1948,6 +1967,7 @@ export function createThreadOptimistic(
             model: t.model ?? "",
             mode: t.mode ?? "",
             reasoningEffort: t.reasoningEffort ?? "",
+            teamSkills: t.teamSkills ?? [],
             loadingThread: false,
             threadLoadError: null,
           });
@@ -1976,7 +1996,7 @@ export function createThreadOptimistic(
         rememberPromptDraft(text, images);
         if (hasDelegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
         setState(s => { s.items = []; });
-        setState(s => { s.currentId = null; });
+        setState(s => { s.currentId = null; s.teamSkills = []; });
         setView("home");
       } else if (!createdId && hasDelegateDraft) {
         restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
@@ -3376,6 +3396,20 @@ export async function refreshSlashCommands(agentKind: AgentKind) {
   }
 }
 
+/** 从当前会话移出一条已追加的团队 skill（只改本会话，不动中转站缓存）。 */
+export async function removeCurrentThreadTeamSkill(name: string) {
+  const id = state.currentId;
+  if (!id) return;
+  try {
+    const names = await api.removeThreadTeamSkill(id, name);
+    const cached = threadSnapshots.peek(id);
+    if (cached) threadSnapshots.replace(id, { ...cached, teamSkills: names });
+    setState(s => { s.teamSkills = names; });
+  } catch (err) {
+    showToast(`移除团队 skill 失败：${String(err)}`, 5000);
+  }
+}
+
 /** 升级重启的会话恢复是否已有结论（恢复完成或确认无需恢复）。启动签名据此等待目标视图稳定。 */
 export const [restoreSettled, setRestoreSettled] = createSignal(false);
 
@@ -3881,15 +3915,21 @@ export async function initStore() {
       void refreshSlashCommands("lyra");
     }),
 
+    // 团队 Skills 同步/增删后刷新 /team:<name> 候选（不影响已开启的会话）
+    listen("team-skills:changed", () => {
+      void refreshSlashCommands("lyra");
+    }),
+
     // 会话元数据被其他窗口/另一台机器改动：只更新本地，不再回写后端。
-    listen<{ threadId: string; mode?: string | null; reasoningEffort?: string | null; unreadTurns?: number }>(
+    listen<{ threadId: string; mode?: string | null; reasoningEffort?: string | null; unreadTurns?: number; teamSkills?: string[] }>(
       "thread:meta-changed",
       (e) => {
-        const { threadId, mode, reasoningEffort, unreadTurns } = e.payload;
+        const { threadId, mode, reasoningEffort, unreadTurns, teamSkills } = e.payload;
         patchThreadSnapshotMeta(threadId, {
           mode: mode === undefined ? undefined : mode ?? "",
           reasoningEffort: reasoningEffort === undefined ? undefined : reasoningEffort ?? "",
           unreadTurns,
+          teamSkills,
         });
         // 未读恰恰是给「没打开的那个会话」看的（侧栏红点）：必须先于 currentId 判断落地。
         // 只写本地 state，不再调 api.setThreadUnread，否则与发送方形成回环。
@@ -3897,6 +3937,7 @@ export async function initStore() {
         if (state.currentId !== threadId) return;
         if (mode !== undefined) setState(s => { s.mode = mode ?? ""; });
         if (reasoningEffort !== undefined) setState(s => { s.reasoningEffort = reasoningEffort ?? ""; });
+        if (teamSkills !== undefined) setState(s => { s.teamSkills = teamSkills; });
       },
     ),
 

@@ -15,6 +15,7 @@
 
 use crate::http_stream::{decode_sse_json, SseDecoder, SSE_IDLE_TIMEOUT_SECS};
 use crate::settings::Settings;
+use crate::team_skills::{TeamSkillDetail, TeamSkillInfo};
 use crate::threads::{now_ms, AgentKind, Item, PromptImage, Thread, Worktree};
 use crate::AppState;
 use base64::Engine;
@@ -521,6 +522,8 @@ impl RelayManager {
         self.publish_folders();
         self.rebuild_hosted();
         self.resync_guest_threads();
+        // 连上就顺手同步一次团队 Skills（未启用/未配置时自会跳过）。
+        crate::team_skills::sync_from_relay_quiet(self.app.clone());
     }
 
     fn consume_v2_sse_events(&self, events: Vec<String>) -> Result<(), String> {
@@ -586,6 +589,10 @@ impl RelayManager {
             }
             "remote.device" => crate::remote::publish_main_sse(env.data),
             "share" => self.on_share(&env),
+            // 服务端（或另一台机器）广播 skill 变更：静默重同步，斜杠候选由前端事件刷新。
+            "skills.changed" | "team_skills.changed" => {
+                crate::team_skills::sync_from_relay_quiet(self.app.clone())
+            }
             // guest -> host
             "roaming.create" => self.on_roaming_create(&env),
             "roaming.prompt" => self.on_roaming_prompt(&env),
@@ -882,6 +889,78 @@ impl RelayManager {
             .and_then(|m| m.as_array())
             .cloned()
             .unwrap_or_default())
+    }
+
+    // ===== 团队 Skills（/v2/skills）=====
+
+    /// 当前团队 Skills 的作用域键（与 `team_skills::scope_key` 完全一致）。
+    pub fn team_scope_key(&self) -> Option<String> {
+        let (server, _token, _name) = self.cfg()?;
+        Some(crate::team_skills::scope_key(&server, &self.groups_csv()))
+    }
+
+    /// 远端团队 skill 列表（条目自带 content/files 时一并解析成详情，省一次往返）。
+    pub async fn team_skills_list(
+        &self,
+    ) -> Result<(Vec<TeamSkillInfo>, Vec<TeamSkillDetail>), String> {
+        let (server, token, name) = self.cfg().ok_or("未配置中转站 token")?;
+        team_skills_list_http(
+            &self.http,
+            &server,
+            &token,
+            &name,
+            &self.groups_csv(),
+            &self.device_id,
+        )
+        .await
+    }
+
+    /// `GET /v2/skills?name=<name>`：单个团队 skill 详情。
+    pub async fn team_skill_get(&self, name: &str) -> Result<TeamSkillDetail, String> {
+        let (server, token, relay_name) = self.cfg().ok_or("未配置中转站 token")?;
+        team_skill_get_http(
+            &self.http,
+            &server,
+            &token,
+            &relay_name,
+            &self.groups_csv(),
+            &self.device_id,
+            name,
+        )
+        .await
+    }
+
+    /// `POST /v2/skills/publish`：新建或覆盖团队 skill。
+    pub async fn team_skill_publish(
+        &self,
+        detail: &TeamSkillDetail,
+    ) -> Result<TeamSkillInfo, String> {
+        let (server, token, name) = self.cfg().ok_or("未配置中转站 token")?;
+        team_skill_publish_http(
+            &self.http,
+            &server,
+            &token,
+            &name,
+            &self.groups_csv(),
+            &self.device_id,
+            detail,
+        )
+        .await
+    }
+
+    /// `POST /v2/skills/remove`：删除团队 skill。
+    pub async fn team_skill_remove(&self, name: &str) -> Result<(), String> {
+        let (server, token, relay_name) = self.cfg().ok_or("未配置中转站 token")?;
+        team_skill_remove_http(
+            &self.http,
+            &server,
+            &token,
+            &relay_name,
+            &self.groups_csv(),
+            &self.device_id,
+            name,
+        )
+        .await
     }
 
     /// 上报本机「允许漫游」的目录列表
@@ -3252,6 +3331,246 @@ pub async fn probe_relay(server: &str, token: &str, groups: &str) -> Result<i64,
     Ok(online)
 }
 
+/// 团队 Skills 请求：身份走头部（Authorization + `X-Relay-*`），群组走 query。
+/// 只有查询单个 skill 时才附加 `?name=<skill>`；列表/发布/删除绝不带 `name`，
+/// 否则服务端会把列表请求当成「查名为此名的单条 skill」。
+/// 纯函数形式便于脱离 `AppHandle` 用本地 mock 服务端单测。
+#[allow(clippy::too_many_arguments)]
+fn team_api_builder(
+    client: &reqwest::Client,
+    server: &str,
+    token: &str,
+    relay_name: &str,
+    groups: &str,
+    device_id: &str,
+    method: reqwest::Method,
+    path: &str,
+    skill_name: Option<&str>,
+    timeout: Duration,
+) -> reqwest::RequestBuilder {
+    let request = client
+        .request(method, format!("{}{path}", server.trim_end_matches('/')))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("X-Relay-Name-Encoded", urlencode(relay_name))
+        .header("X-Relay-Groups-Encoded", urlencode(groups))
+        .header("X-Relay-Device", device_id)
+        .query(&[("groups", groups)])
+        .timeout(timeout);
+    match skill_name {
+        Some(skill) => request.query(&[("name", skill)]),
+        None => request,
+    }
+}
+
+/// 团队 Skills 接口的清晰错误：服务端未升级 / token 失效 / 无权限分别给出可操作提示。
+async fn decode_team_api_json(resp: reqwest::Response) -> Result<Value, String> {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if status.is_success() {
+        if body.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        return serde_json::from_str(&body)
+            .map_err(|error| format!("中转站返回了无法解析的响应：{error}"));
+    }
+    let error = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|text| !text.trim().is_empty());
+    Err(match status.as_u16() {
+        404 => "当前中转站暂未提供团队 Skills 接口（/v2/skills），请先升级中转站服务端".to_string(),
+        401 => "中转站身份 Token 未授权，请检查「设置 → 团队」配置".to_string(),
+        403 => error.unwrap_or_else(|| "无权限操作该团队 Skill".to_string()),
+        _ => error.unwrap_or_else(|| format!("HTTP {status}")),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn team_skills_list_http(
+    client: &reqwest::Client,
+    server: &str,
+    token: &str,
+    relay_name: &str,
+    groups: &str,
+    device_id: &str,
+) -> Result<(Vec<TeamSkillInfo>, Vec<TeamSkillDetail>), String> {
+    let request = team_api_builder(
+        client,
+        server,
+        token,
+        relay_name,
+        groups,
+        device_id,
+        reqwest::Method::GET,
+        "/v2/skills",
+        None,
+        Duration::from_secs(20),
+    );
+    let resp = request
+        .send()
+        .await
+        .map_err(|error| format!("请求团队 Skills 失败：{error}"))?;
+    let value = decode_team_api_json(resp).await?;
+    let items = value
+        .get("skills")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| value.as_array().cloned())
+        .unwrap_or_default();
+    let mut infos = Vec::new();
+    let mut details = Vec::new();
+    for item in items {
+        let Ok(info) = serde_json::from_value::<TeamSkillInfo>(item.clone()) else {
+            continue;
+        };
+        if info.name.trim().is_empty() {
+            continue;
+        }
+        if item.get("content").and_then(Value::as_str).is_some() || item.get("files").is_some() {
+            if let Ok(detail) = serde_json::from_value::<TeamSkillDetail>(item.clone()) {
+                details.push(detail);
+            }
+        }
+        infos.push(info);
+    }
+    Ok((infos, details))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn team_skill_get_http(
+    client: &reqwest::Client,
+    server: &str,
+    token: &str,
+    relay_name: &str,
+    groups: &str,
+    device_id: &str,
+    name: &str,
+) -> Result<TeamSkillDetail, String> {
+    let request = team_api_builder(
+        client,
+        server,
+        token,
+        relay_name,
+        groups,
+        device_id,
+        reqwest::Method::GET,
+        "/v2/skills",
+        Some(name),
+        Duration::from_secs(20),
+    );
+    let resp = request
+        .send()
+        .await
+        .map_err(|error| format!("请求团队 skill「{name}」失败：{error}"))?;
+    let value = decode_team_api_json(resp).await?;
+    let raw = value
+        .get("skill")
+        .cloned()
+        .filter(Value::is_object)
+        .or_else(|| Some(value).filter(Value::is_object))
+        .ok_or_else(|| format!("中转站未返回团队 skill「{name}」详情"))?;
+    let mut detail = serde_json::from_value::<TeamSkillDetail>(raw)
+        .map_err(|error| format!("团队 skill 详情格式不正确：{error}"))?;
+    if detail.name.trim().is_empty() {
+        detail.name = name.to_string();
+    }
+    Ok(detail)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn team_skill_publish_http(
+    client: &reqwest::Client,
+    server: &str,
+    token: &str,
+    relay_name: &str,
+    groups: &str,
+    device_id: &str,
+    detail: &TeamSkillDetail,
+) -> Result<TeamSkillInfo, String> {
+    let body = json!({
+        "name": detail.name,
+        "description": detail.description,
+        "content": detail.content,
+        "files": detail.files,
+    });
+    let request = team_api_builder(
+        client,
+        server,
+        token,
+        relay_name,
+        groups,
+        device_id,
+        reqwest::Method::POST,
+        "/v2/skills/publish",
+        None,
+        Duration::from_secs(30),
+    )
+    .json(&body);
+    let resp = request
+        .send()
+        .await
+        .map_err(|error| format!("发布团队 skill「{}」失败：{error}", detail.name))?;
+    let value = decode_team_api_json(resp).await?;
+    // 兼容 { skill: {...} } / { ok: true, skill: {...} } / 平铺对象 / { ok: true }
+    let raw = value
+        .get("skill")
+        .cloned()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| value.clone());
+    let mut info = serde_json::from_value::<TeamSkillInfo>(raw).unwrap_or_default();
+    if info.name.trim().is_empty() {
+        info.name = detail.name.clone();
+    }
+    if info.description.trim().is_empty() {
+        info.description = detail.description.clone();
+    }
+    if info.file_count == 0 {
+        info.file_count = detail.files.len() + 1;
+    }
+    Ok(info)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn team_skill_remove_http(
+    client: &reqwest::Client,
+    server: &str,
+    token: &str,
+    relay_name: &str,
+    groups: &str,
+    device_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let request = team_api_builder(
+        client,
+        server,
+        token,
+        relay_name,
+        groups,
+        device_id,
+        reqwest::Method::POST,
+        "/v2/skills/remove",
+        None,
+        Duration::from_secs(20),
+    )
+    .json(&json!({ "name": name }));
+    let resp = request
+        .send()
+        .await
+        .map_err(|error| format!("删除团队 skill「{name}」失败：{error}"))?;
+    // 删除只看 HTTP 状态：服务端可能回纯文本 ok，不必要求 JSON。
+    if resp.status().is_success() {
+        return Ok(());
+    }
+    decode_team_api_json(resp).await?;
+    Ok(())
+}
+
 pub(crate) fn relay_display_name(s: &Settings) -> String {
     if let Some(name) = relay_token_username(&s.relay_token) {
         return name.to_string();
@@ -3521,5 +3840,166 @@ mod tests {
         assert!(!host_prompt_is_current(&pending));
         let next = (epoch.clone(), epoch.load(Ordering::SeqCst));
         assert!(host_prompt_is_current(&next));
+    }
+
+    /// 单请求 mock 服务端：返回 server 地址与「原始请求文本」的接收端，用于校验头/query/body。
+    async fn serve_once(
+        status: u16,
+        body: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok(read) = socket.read(&mut buf).await else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..read]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let length = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+            let _ = tx.send(String::from_utf8_lossy(&raw).to_string());
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    /// 单测客户端：mock 服务端就在 127.0.0.1，必须绕过系统/环境 HTTP 代理，
+    /// 否则开了代理的机器会拿到 502。
+    fn test_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test http client")
+    }
+
+    #[tokio::test]
+    async fn team_skills_list_never_sends_a_skill_name_query() {
+        let (server, request) = serve_once(
+            200,
+            r#"{"skills":[{"name":"demo","description":"演示","digest":"d1","updatedAt":5}]}"#,
+        )
+        .await;
+        let client = test_http_client();
+        let (infos, details) =
+            team_skills_list_http(&client, &server, "alice/token", "alice", "alpha,beta", "dev-1")
+                .await
+                .unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].name, "demo");
+        assert_eq!(infos[0].digest, "d1");
+        assert!(details.is_empty(), "列表项没有正文时不应伪造详情");
+
+        let raw = request.await.unwrap();
+        let line = raw.lines().next().unwrap_or_default().to_string();
+        // 列表请求带上 `?name=` 会被服务端当成查询单个 skill。
+        assert!(line.starts_with("GET /v2/skills?"), "{line}");
+        assert!(!line.contains("name="), "列表请求不能带 ?name=：{line}");
+        assert!(
+            line.contains("groups=alpha%2Cbeta") || line.contains("groups=alpha,beta"),
+            "{line}"
+        );
+        let lower = raw.to_lowercase();
+        assert!(lower.contains("authorization: bearer alice/token"));
+        assert!(lower.contains("x-relay-name-encoded: alice"));
+        assert!(lower.contains("x-relay-groups-encoded: alpha%2cbeta"));
+        assert!(lower.contains("x-relay-device: dev-1"));
+    }
+
+    #[tokio::test]
+    async fn team_skill_get_addresses_the_skill_by_name_query() {
+        let (server, request) =
+            serve_once(200, r#"{"skill":{"name":"deploy","content":"正文"}}"#).await;
+        let client = test_http_client();
+        let detail = team_skill_get_http(&client, &server, "alice/token", "alice", "", "dev-1", "deploy")
+            .await
+            .unwrap();
+        assert_eq!(detail.name, "deploy");
+
+        let raw = request.await.unwrap();
+        let line = raw.lines().next().unwrap_or_default().to_string();
+        assert!(line.starts_with("GET /v2/skills?"), "{line}");
+        assert!(line.contains("name=deploy"), "{line}");
+        // 展示名只走头部，不占查询参数。
+        assert!(!line.contains("name=alice"), "{line}");
+        let lower = raw.to_lowercase();
+        assert!(lower.contains("x-relay-name-encoded: alice"));
+    }
+
+    #[tokio::test]
+    async fn team_skills_api_explains_missing_route_and_unauthenticated_token() {
+        let client = test_http_client();
+        let (server, _request) = serve_once(404, "{}").await;
+        let error = team_skills_list_http(&client, &server, "t", "n", "", "d")
+            .await
+            .unwrap_err();
+        assert!(error.contains("/v2/skills") && error.contains("升级"), "{error}");
+
+        let (server, _request) = serve_once(401, "{}").await;
+        let error = team_skill_get_http(&client, &server, "t", "n", "", "d", "demo")
+            .await
+            .unwrap_err();
+        assert!(error.contains("Token"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn team_skill_publish_tolerates_every_documented_response_shape() {
+        let detail = TeamSkillDetail {
+            name: "demo".into(),
+            description: "演示".into(),
+            content: "---\nname: demo\n---\n正文\n".into(),
+            ..Default::default()
+        };
+        let client = test_http_client();
+
+        // { ok: true }：服务端不回详情时用本地规范值兜底。
+        let (server, request) = serve_once(200, r#"{"ok":true}"#).await;
+        let info = team_skill_publish_http(&client, &server, "t", "n", "", "d", &detail)
+            .await
+            .unwrap();
+        assert_eq!(info.name, "demo");
+        assert_eq!(info.description, "演示");
+        assert_eq!(info.file_count, 1);
+        let raw = request.await.unwrap();
+        assert!(raw.starts_with("POST /v2/skills/publish?"));
+        assert!(raw.contains("\"content\":\"---\\nname: demo\\n---\\n正文\\n\""), "{raw}");
+
+        // { ok: true, skill: {...} }：服务端规范化后的描述生效。
+        let (server, _request) = serve_once(
+            200,
+            r#"{"ok":true,"skill":{"name":"demo","description":"服务端"}}"#,
+        )
+        .await;
+        let info = team_skill_publish_http(&client, &server, "t", "n", "", "d", &detail)
+            .await
+            .unwrap();
+        assert_eq!(info.description, "服务端");
     }
 }

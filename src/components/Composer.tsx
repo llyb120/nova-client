@@ -33,6 +33,7 @@ import {
   pickThreadModel,
   resolveAvailableModel,
   refreshSlashCommands,
+  removeCurrentThreadTeamSkill,
   sendPrompt,
   showToast,
   STAGE_COMMAND_PATTERN,
@@ -44,7 +45,7 @@ import { ConfigSelects, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { fmtDuration, fmtTokens } from "./TurnGroup";
-import { IconChevron, IconFile, IconSend, IconStop, IconUndo } from "./icons";
+import { IconChevron, IconFile, IconSend, IconStop, IconUndo, IconX } from "./icons";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import { splitEffort, watchAltWheel } from "../modelEfforts";
 import { createNoteFlow } from "./NoteFlow";
@@ -704,6 +705,28 @@ export function Composer() {
     >
       <noteFlow.Notes />
       <ImageAttachmentStrip images={attach.images()} onRemove={attach.remove} />
+      {/* 本会话通过 /team:<name> 显式追加的团队 skill：不对其他会话生效，可随时移出。 */}
+      <Show when={state.teamSkills.length > 0}>
+        <div class="composer-team-skills" aria-label="本会话团队 Skill">
+          <span class="composer-team-skills-label">本会话团队 Skill</span>
+          <For each={state.teamSkills}>
+            {(name) => (
+              <span class="composer-team-skill">
+                /team:{name}
+                <button
+                  type="button"
+                  class="composer-team-skill-remove"
+                  title={`从本会话移除 /team:${name}`}
+                  aria-label={`从本会话移除 /team:${name}`}
+                  onClick={() => void removeCurrentThreadTeamSkill(name)}
+                >
+                  <IconX size={10} />
+                </button>
+              </span>
+            )}
+          </For>
+        </div>
+      </Show>
       <Show when={slashQuery() !== null}>
         <div ref={slashMenuRef} class="slash-menu">
           <div class="slash-menu-head">

@@ -227,6 +227,39 @@ export interface ThreadMeta {
   /** 由日程表定时任务自动启动的会话关联字段 */
   scheduledTaskId?: string | null;
   scheduledTaskName?: string | null;
+  /** 本会话通过 /team:<name> 显式追加的团队 skill */
+  teamSkills?: string[];
+}
+
+/** 团队 Skill 的辅助文件（相对路径 + 文本或 base64）。 */
+export interface TeamSkillFile {
+  path: string;
+  content?: string | null;
+  contentBase64?: string | null;
+}
+
+/** 中转站团队 Skill 列表项（缓存落在 <configDir>/team-skills/，绝不进 system prompt）。 */
+export interface TeamSkillInfo {
+  name: string;
+  description: string;
+  author: string;
+  authorName: string;
+  updatedAt: number;
+  digest: string;
+  fileCount: number;
+  localPath: string;
+}
+
+/** 团队 Skill 详情（SKILL.md 正文 + 辅助文件）。 */
+export interface TeamSkillDetail {
+  name: string;
+  description: string;
+  content: string;
+  files: TeamSkillFile[];
+  author: string;
+  authorName: string;
+  updatedAt: number;
+  digest: string;
 }
 
 /** 用户随 prompt 带上的附件。图片可带 base64，普通文件走 file:// resource_link。 */
@@ -394,6 +427,8 @@ export interface Thread {
   parentThreadId?: string | null;
   /** Stage 会话动态引用的源会话。 */
   stageSourceThreadId?: string | null;
+  /** 本会话通过 /team:<name> 显式追加的团队 skill（仅本会话生效） */
+  teamSkills?: string[];
   createdAt: number;
   updatedAt: number;
   items: Item[];
@@ -563,6 +598,8 @@ export interface Settings {
   relayToken: string;
   /** 归属的群组（逗号/空格分隔，可多个）；只有相同群组的人能互相看到（空 = 默认群组） */
   relayGroups: string;
+  /** 是否启用团队 Skills（通过中转站按群组同步；仅在 /team:<name> 显式使用时生效） */
+  teamSkillsEnabled?: boolean;
   /** 允许其他 Nova 通过 Starlink 连接本机（默认开启，配了团队 token 即生效）。 */
   starlinkHostEnabled?: boolean;
   /** 最近一次用过的 Starlink 中转地址（空 = 回退 relayServer）。 */

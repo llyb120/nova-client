@@ -12206,3 +12206,73 @@ button:focus-visible {
 .remote-dir-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .remote-dir-open { flex: none; font-size: 10.5px; color: var(--text-faint); }
 .remote-dir-error { font-size: 12px; color: var(--red, #e06c75); }
+
+/* ===== 团队 Skills：仅在 /team:<name> 显式使用时生效，此处只有编辑器与会话标签条 ===== */
+.team-skills-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.team-skills-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.team-skill-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-light));
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--bg-float) 94%, var(--accent) 6%);
+}
+.team-skill-content {
+  min-height: 140px;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.composer-team-skills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+.composer-team-skills-label {
+  color: var(--text-dim);
+}
+.composer-team-skill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-light));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.composer-team-skill-remove {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+.composer-team-skill-remove:hover {
+  background: color-mix(in srgb, var(--red) 18%, transparent);
+  color: var(--red);
+}

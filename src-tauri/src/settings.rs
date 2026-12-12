@@ -329,6 +329,9 @@ pub struct Settings {
     /// 归属的群组（逗号/空格分隔，可多个）。只有相同群组的人才能在在线名单里看到彼此；
     /// 空 = 默认群组（与其他同样未配置群组的人互相可见，向后兼容）。
     pub relay_groups: String,
+    /// 是否启用团队 Skills（通过中转站按群组同步；仅在会话通过 /team:<name> 显式启用）。默认开启。
+    #[serde(default = "default_true")]
+    pub team_skills_enabled: bool,
     /// 允许其他 Nova 通过 Starlink 连接本机（用本机后端）。默认开启，配了团队 token 即生效。
     #[serde(default = "default_true")]
     pub starlink_host_enabled: bool,
@@ -443,6 +446,7 @@ impl Default for Settings {
             relay_server: DEFAULT_RELAY_SERVER.into(),
             relay_token: String::new(),
             relay_groups: String::new(),
+            team_skills_enabled: true,
             starlink_host_enabled: true,
             starlink_server: String::new(),
             workspace_layout: None,

@@ -1,7 +1,10 @@
 //! 统一 Skill 管理：集中存放在 `~/.nova/skills/`，启动后端时用软链接/目录联接
 //! 同步到各 agent 的全局 skills 目录（不拷贝，保持一处修改处处生效）。
 
+use base64::Engine as _;
 use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -54,7 +57,7 @@ fn clean_frontmatter_value(value: &str) -> String {
         .to_string()
 }
 
-fn frontmatter_value(contents: &str, key: &str) -> Option<String> {
+pub(crate) fn frontmatter_value(contents: &str, key: &str) -> Option<String> {
     let mut lines = contents.lines();
     if lines.next()?.trim() != "---" {
         return None;
@@ -76,7 +79,7 @@ fn frontmatter_value(contents: &str, key: &str) -> Option<String> {
     None
 }
 
-fn read_skill_meta(skill_md: &Path) -> (String, String) {
+pub(crate) fn read_skill_meta(skill_md: &Path) -> (String, String) {
     let fallback = skill_md
         .parent()
         .and_then(|p| p.file_name())
@@ -90,7 +93,7 @@ fn read_skill_meta(skill_md: &Path) -> (String, String) {
     (name, description)
 }
 
-fn is_skill_dir(dir: &Path) -> bool {
+pub(crate) fn is_skill_dir(dir: &Path) -> bool {
     dir.is_dir() && dir.join("SKILL.md").is_file()
 }
 
@@ -186,7 +189,7 @@ fn remove_path_quiet(path: &Path) {
     }
 }
 
-fn sanitize_skill_name(name: &str) -> String {
+pub(crate) fn sanitize_skill_name(name: &str) -> String {
     let trimmed = name.trim();
     let mut out = String::new();
     for ch in trimmed.chars() {
@@ -220,7 +223,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn find_skill_md(dir: &Path, depth: usize) -> Option<PathBuf> {
+pub(crate) fn find_skill_md(dir: &Path, depth: usize) -> Option<PathBuf> {
     if depth == 0 || !dir.is_dir() {
         return None;
     }
@@ -498,6 +501,174 @@ pub fn install_skill_zip_bytes(config_dir: &Path, bytes: &[u8]) -> Result<SkillI
     result
 }
 
+/// 个人 Skill 详情：`<config_dir>/skills/<name>/SKILL.md` 正文 + 相对路径文件列表。
+pub fn get_skill_detail(config_dir: &Path, name: &str) -> Result<Value, String> {
+    let name = sanitize_skill_name(name);
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("无效的 skill 名称".into());
+    }
+    let dir = skills_dir(config_dir).join(&name);
+    if !is_skill_dir(&dir) {
+        return Err(format!("个人 skill 不存在：{name}"));
+    }
+    let content = fs::read_to_string(dir.join("SKILL.md"))
+        .map_err(|e| format!("读取 SKILL.md 失败：{e}"))?;
+    let description = frontmatter_value(&content, "description").unwrap_or_default();
+    let files: Vec<Value> = collect_skill_files(&dir)?
+        .into_iter()
+        .map(|(path, content, content_base64)| {
+            json!({ "path": path, "content": content, "contentBase64": content_base64 })
+        })
+        .collect();
+    Ok(json!({
+        "name": name,
+        "description": description,
+        "content": content,
+        "files": files,
+        "path": dir.to_string_lossy(),
+        "slashCommand": format!("/skill:{name}"),
+    }))
+}
+
+/// 递归收集 skill 目录下的文件（跳过根目录的 SKILL.md）：UTF-8 文本进第二个值，二进制进 base64。
+/// 团队 skill 与个人 skill 共用同一套「目录 ↔ 文件列表」表示。
+pub(crate) fn collect_skill_files(
+    dir: &Path,
+) -> Result<Vec<(String, Option<String>, Option<String>)>, String> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        depth: usize,
+        out: &mut Vec<(String, Option<String>, Option<String>)>,
+    ) -> Result<(), String> {
+        if depth == 0 {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir).map_err(|e| format!("读取目录失败：{e}"))?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, depth - 1, out)?;
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.eq_ignore_ascii_case("SKILL.md") {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|e| format!("读取 {rel} 失败：{e}"))?;
+            match String::from_utf8(bytes) {
+                Ok(text) => out.push((rel, Some(text), None)),
+                Err(error) => out.push((
+                    rel,
+                    None,
+                    Some(base64::engine::general_purpose::STANDARD.encode(error.into_bytes())),
+                )),
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if dir.is_dir() {
+        walk(dir, dir, 8, &mut out)?;
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// 整体重写个人 Skill（`<config_dir>/skills/<name>/`）：先完整校验（路径/数量/体积），
+/// 再写临时目录并原子替换，任何一步失败都不会破坏已有 skill。
+pub fn save_skill_content(
+    config_dir: &Path,
+    name: &str,
+    description: &str,
+    content: &str,
+    extra_files: &[(String, String)],
+) -> Result<SkillInfo, String> {
+    let name = sanitize_skill_name(name);
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("无效的 skill 名称".into());
+    }
+    if content.trim().is_empty() {
+        return Err("SKILL.md 正文不能为空".into());
+    }
+    let (content, description) =
+        crate::team_skills::normalize_skill_markdown(&name, description, content);
+    // 校验先于落盘：任何一条辅助文件非法（穿越/越限）都不能动已有 skill。
+    let mut files: Vec<(String, &str)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert("skill.md".into());
+    let mut total = content.len();
+    for (path, text) in extra_files {
+        let rel = crate::team_skills::validate_relative_path(path)?;
+        if !seen.insert(rel.to_ascii_lowercase()) {
+            continue;
+        }
+        total += text.len();
+        files.push((rel, text));
+    }
+    check_skill_limits(content.len(), files.len() + 1, total)?;
+
+    let root = ensure_skills_dir(config_dir);
+    let dest = root.join(&name);
+    let staging = root.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+    let _ = fs::remove_dir_all(&staging);
+    let write = (|| -> Result<(), String> {
+        fs::create_dir_all(&staging).map_err(|e| format!("创建 skill 目录失败：{e}"))?;
+        fs::write(staging.join("SKILL.md"), content.as_bytes())
+            .map_err(|e| format!("写入 SKILL.md 失败：{e}"))?;
+        for (rel, text) in &files {
+            let mut target = staging.clone();
+            for part in rel.split('/') {
+                target.push(part);
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+            }
+            fs::write(&target, text.as_bytes()).map_err(|e| format!("写入 {rel} 失败：{e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if dest.exists() || is_any_symlink(&dest) {
+        remove_path_quiet(&dest);
+    }
+    if let Err(error) = fs::rename(&staging, &dest) {
+        // 跨盘/被占用时退回逐文件复制，失败也要把旧目录清掉避免半截状态。
+        let copied = copy_dir_all(&staging, &dest);
+        let _ = fs::remove_dir_all(&staging);
+        copied.map_err(|copy| format!("落盘 skill 失败：{error} / {copy}"))?;
+    }
+    let _ = sync_skills_to_backends(config_dir);
+    Ok(SkillInfo {
+        name,
+        description,
+        path: dest.to_string_lossy().to_string(),
+    })
+}
+
+/// 与团队 skill 同一套上限（超限直接报错，不写盘）。
+fn check_skill_limits(md_bytes: usize, file_count: usize, total_bytes: usize) -> Result<(), String> {
+    if md_bytes > crate::team_skills::MAX_SKILL_MD_BYTES {
+        return Err("SKILL.md 超过 512 KiB 上限".into());
+    }
+    if file_count > crate::team_skills::MAX_SKILL_FILES {
+        return Err(format!(
+            "单个 skill 最多 {} 个文件",
+            crate::team_skills::MAX_SKILL_FILES
+        ));
+    }
+    if total_bytes > crate::team_skills::MAX_SKILL_TOTAL_BYTES {
+        return Err("skill 解码后超过 20 MiB 上限".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +684,38 @@ mod tests {
         .unwrap();
         zip.write_all(body.as_bytes()).unwrap();
         zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn save_skill_content_keeps_the_existing_skill_when_extra_files_are_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = save_skill_content(dir.path(), "demo", "旧描述", "旧正文", &[]).unwrap();
+        let skill_dir = PathBuf::from(&info.path);
+        let skill_md = skill_dir.join("SKILL.md");
+        let before = fs::read_to_string(&skill_md).unwrap();
+
+        let error = save_skill_content(
+            dir.path(),
+            "demo",
+            "新描述",
+            "新正文",
+            &[
+                ("scripts/ok.ps1".into(), "ok".into()),
+                ("../escape.md".into(), "x".into()),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains(".."), "{error}");
+        // 旧 skill 必须完好：内容不变、没有部分写入，也没留下 staging 残留。
+        assert_eq!(fs::read_to_string(&skill_md).unwrap(), before);
+        assert!(!skill_dir.join("scripts").exists());
+        assert!(!dir.path().join("escape.md").exists());
+        let leftovers: Vec<_> = fs::read_dir(skills_dir(dir.path()))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging 未清理：{leftovers:?}");
     }
 
     #[test]

@@ -79,6 +79,7 @@ pub fn tool_set(
         }
         let vault = crate::vault::tool_definition();
         tools.push(Tool { name: "vault", description: vault["description"].as_str().unwrap().into(), parameters: schema(vault["inputSchema"].clone()) });
+        tools.push(crate::nova_control::tool_definition());
         for browser in crate::browser::tools::definitions() {
             tools.push(Tool { name: browser["name"].as_str().unwrap(), description: browser["description"].as_str().unwrap().into(), parameters: schema(browser["parameters"].clone()) });
         }
@@ -3278,6 +3279,16 @@ async fn execute_inner(
         "vault" => {
             if shell.is_none() { return ToolOutcome::error("当前为只读模式，密码本工具不可用"); }
             match crate::vault::execute_tool(args) {
+                Ok(value) => ToolOutcome::text(value.to_string()).with_details(value),
+                Err(error) => ToolOutcome::error(error),
+            }
+        }
+        // Nova 自操作：只能由用户明确触发（规则写进 description 与 system prompt）。
+        name if name == crate::nova_control::TOOL_NAME => {
+            if shell.is_none() {
+                return ToolOutcome::error("当前为只读模式，nova_control 不可用");
+            }
+            match crate::nova_control::execute_tool(root, args).await {
                 Ok(value) => ToolOutcome::text(value.to_string()).with_details(value),
                 Err(error) => ToolOutcome::error(error),
             }
