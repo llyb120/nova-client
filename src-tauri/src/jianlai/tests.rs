@@ -5,6 +5,49 @@ use enigo::{Key, Mouse};
 #[cfg(windows)]
 use xcap::{Monitor, Window};
 
+#[cfg(windows)]
+#[test]
+fn automation_input_readback_never_confirms_other_editors_or_masked_values() {
+    let mut a: Action = serde_json::from_value(json!({"action":"type","text":"test","clear":true})).unwrap();
+    let mut f = uia::FocusedInfo {
+        role: "edit".into(), name: "Query".into(), runtime_id: vec![2, 5], value: Some("test".into()),
+        editable: true, is_top_level_window: false,
+    };
+    assert_eq!(input_readback(&a, &f), None);
+    a.semantic_target = Some(SemanticMeta {
+        hwnd: 7, runtime_id: vec![2, 5], role: "edit".into(), name: "Query".into(),
+        automation_id: "q".into(), patterns: 0, in_overlay: false, disabled: false, is_plain_button: false,
+    });
+    assert_eq!(input_readback(&a, &f), Some(true));
+    f.value = Some("tes".into());
+    assert_eq!(input_readback(&a, &f), Some(false));
+    f.value = Some(String::new());
+    assert_eq!(input_readback(&a, &f), Some(false));
+    f.value = Some(" test ".into());
+    assert_eq!(input_readback(&a, &f), Some(false));
+    f.value = Some("***".into());
+    assert_eq!(input_readback(&a, &f), None);
+    f.value = Some("test".into());
+    f.runtime_id = vec![2, 6];
+    assert_eq!(input_readback(&a, &f), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn automation_check_editor_across_waits_but_not_after_switching_controls() {
+    let mut steps: Vec<Action> = serde_json::from_value(json!([
+        {"action":"type","id":1,"text":"test"},
+        {"action":"wait","ms":50},
+        {"action":"press","key":"Ctrl+Enter"},
+        {"action":"click","id":2}
+    ])).unwrap();
+    assert!(editor_before_enter(&steps[..2], &steps[2]).is_some());
+    assert!(editor_before_enter(&steps, &steps[2]).is_none());
+    assert!(editor_before_enter(&steps[..2], &steps[3]).is_none());
+    steps[0].submit = Some(true);
+    assert!(editor_before_enter(&steps[..2], &steps[2]).is_none());
+}
+
 #[test]
 fn automation_unknown_ui_is_not_absence_and_ties_never_choose_by_order() {
     assert_eq!(control_presence(false, true), None);

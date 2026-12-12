@@ -1,4 +1,4 @@
-// Nova Chrome Extension v0.2.22 — Zero-Focus Background, Anthropomorphic Drag & Jianlai Co-Op Executor.
+// Nova Chrome Extension v0.2.23 — Zero-Focus Background, Anthropomorphic Drag & Jianlai Co-Op Executor.
 // Receives hash-stamped page_runtime.js from Nova on WS hello (single source of truth).
 let model, loading;
 const sockets = new Map(); // origin -> { ws, open, binaryFrames, callHost }
@@ -2161,6 +2161,9 @@ async function doAct(tab, args, cancelToken = null) {
   }
 
   const actions = [];
+  const actionReceipts = [];
+  let pendingInput = null;
+  const confirmed = v => v?.ok === true && v.focused === true && v.matched === true && !v.softWarn;
   const expectResults = [];
   let collected = null;
   let capturedClipboard = null;
@@ -2263,6 +2266,22 @@ async function doAct(tab, args, cancelToken = null) {
     const isMiddleStep = steps.length > 2 && stepIdx > 0 && stepIdx < steps.length - 1;
     const glideMs = isMiddleStep ? 28 : (steps.length > 1 ? 75 : 110);
     try {
+      if (!['wait', 'wait_until', 'expect'].includes(step.op)) {
+        const last = actionReceipts.at(-1);
+        if (last?.inputVerification === 'unconfirmed') {
+          throw Error('上一步输入未确认，已停止后续操作。请先核对当前内容，勿重复输入');
+        }
+        // A separate Enter after type (possibly with a wait) needs a fresh readback.
+        if (pendingInput && step.op === 'press' && /(?:^|\+)\s*(enter|return)\s*$/i.test(step.key)) {
+          const { targetSid, targetFid, verifyExpr } = pendingInput;
+          const check = await evalFrame(tab.id, targetSid, targetFid, verifyExpr).catch(() => null);
+          if (!confirmed(check)) {
+            last.inputVerification = 'unconfirmed';
+            throw Error('输入值或焦点已变化，未按回车。请先核对当前内容，勿重复输入');
+          }
+        }
+        pendingInput = null;
+      }
       if (st.dialog && step.op !== 'dialog') {
         throw Error(`当前页面存在未处理的原生弹窗（${st.dialog.type}: "${clip(st.dialog.message || '', 120)}"），请先使用 op="dialog"（accept=true/false）处理`);
       }
@@ -2332,6 +2351,7 @@ async function doAct(tab, args, cancelToken = null) {
         const candY = resolved ? resolved.y : step.y;
         const coalescedClick = lastPointerTarget?.kind === 'click'
           && samePointerTarget(lastPointerTarget, hasId ? effectiveId : null, candX, candY);
+        let needFocus = !isAx;
         if (resolved) {
           isSelect = resolved?.tag === 'select';
           isDateLike = resolved?.tag === 'input' && DATE_LIKE_TYPES.has(resolved?.inputType || '');
@@ -2349,20 +2369,8 @@ async function doAct(tab, args, cancelToken = null) {
             if (!coalescedClick && !alreadyFocused) {
               await clickPoint(tab.id, resolved.x, resolved.y, 'left', 1, showFx);
             }
-            if (!isAx && !alreadyFocused) {
-              const fi = await evalFrame(
-                tab.id,
-                targetSid,
-                targetFid,
-                `__novaBrowser.waitEditableFocus ? __novaBrowser.waitEditableFocus(${effectiveId}, 90) : __novaBrowser.focusEditableTarget(${effectiveId})`,
-              ).catch(() => null);
-              if (fi && typeof fi === 'object') {
-                if (typeof fi.currentValue === 'string') beforeVal = fi.currentValue;
-                if (fi.isRichEditor) isRich = true;
-              }
-            } else if (isAx && !coalescedClick) {
-              await sleep(15);
-            }
+            needFocus = !isAx && !alreadyFocused;
+            if (isAx && !coalescedClick) await sleep(15);
           }
           targetDesc = `[${effectiveId}]`;
         } else if (typeof step.x === 'number' && typeof step.y === 'number') {
@@ -2370,21 +2378,7 @@ async function doAct(tab, args, cancelToken = null) {
             await moveCursor(tab.id, step.x, step.y, glideMs, showFx);
             await clickPoint(tab.id, step.x, step.y, 'left', 1, showFx);
           }
-          const fi = await evalFrame(tab.id, targetSid, targetFid, '__novaBrowser.waitEditableFocus ? __novaBrowser.waitEditableFocus(null, 90) : null').catch(() => null);
-          if (fi && typeof fi === 'object') {
-            if (typeof fi.currentValue === 'string') beforeVal = fi.currentValue;
-            if (fi.isRichEditor) isRich = true;
-          } else if (!coalescedClick) {
-            await sleep(15);
-          }
           targetDesc = 'target';
-        } else if (!isAx && targetFid) {
-          // Mid-batch [click, type(no-id)]: wait up to 90ms for async mounted modal/inline input to take focus!
-          const fi = await evalFrame(tab.id, targetSid, targetFid, '__novaBrowser.waitEditableFocus ? __novaBrowser.waitEditableFocus(null, 90) : null').catch(() => null);
-          if (fi && typeof fi === 'object') {
-            if (typeof fi.currentValue === 'string') beforeVal = fi.currentValue;
-            if (fi.isRichEditor) isRich = true;
-          }
         }
         if (isSelect) {
           const sel = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.selectOption(${effectiveId},${JSON.stringify(step.text || '')})`);
@@ -2393,16 +2387,25 @@ async function doAct(tab, args, cancelToken = null) {
           const dl = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.setDateLikeValue(${effectiveId},${JSON.stringify(step.text || '')})`);
           actions.push(`set date/time "${dl?.value || step.text || ''}" in ${targetDesc}`);
         } else {
-          if (beforeVal === null && !isAx && (step.text || step.clear === true)) {
-            const pre = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.readEditableValue?.(${hasId ? effectiveId : 'null'}, true) ?? null`).catch(() => null);
-            if (typeof pre === 'string') beforeVal = pre;
+          if (isAx && step.submit === true) throw Error('该控件无法核对输入值，未输入或提交，请先重新观察');
+          if (needFocus) {
+            const fi = await evalFrame(tab.id, targetSid, targetFid,
+              '__novaBrowser.waitEditableFocus(' + (hasId ? effectiveId : 'null') + ', 180)');
+            if (fi?.focused !== true) throw Error('未确认目标输入焦点，已停止输入');
+            if (typeof fi.currentValue === 'string') beforeVal = fi.currentValue;
+            if (fi.isRichEditor) isRich = true;
           }
+          const receipt = { step: stepIdx + 1, op: 'type', inputVerification: 'unconfirmed' };
+          if (step.text || step.clear !== false || step.submit === true) actionReceipts.push(receipt);
           // Skip redundant clear sequence when input is already known empty!
           const alreadyEmpty = typeof beforeVal === 'string' && beforeVal.length === 0;
           if (step.clear !== false && !alreadyEmpty) {
             await pressKey(tab.id, isMac ? 'Meta+A' : 'Ctrl+A', false);
             await pressKey(tab.id, 'Backspace', false);
-            await evalFrame(tab.id, targetSid, targetFid, '__novaBrowser.ensureCleared()').catch(() => {});
+            if (!isAx && await evalFrame(tab.id, targetSid, targetFid,
+              '__novaBrowser.clearFocusedInput(' + (hasId ? effectiveId : 'null') + ')').catch(() => false) !== true) {
+              throw Error('清空后焦点变化，已停止后续输入，请先核对内容');
+            }
           }
           if (step.text) {
             if (isRich && step.text.includes('\n')) {
@@ -2416,11 +2419,11 @@ async function doAct(tab, args, cancelToken = null) {
             }
           }
           // Always verify typed/cleared state BEFORE pressing Enter on submit=true!
-          let typeSoftWarn = false;
-          if (!isAx && (step.text || step.clear === true)) {
+          if (step.submit === true) await sleep(12);
+          if (!isAx && (step.text || step.clear !== false || step.submit === true)) {
             const verifyExpr = `__novaBrowser.verifyTyped(${hasId ? effectiveId : 'null'},${JSON.stringify(step.text || '')},${step.clear !== false},${JSON.stringify(beforeVal)},${step.submit === true})`;
             let ver = await evalFrame(tab.id, targetSid, targetFid, verifyExpr).catch(() => null);
-            if (ver && typeof ver === 'object' && ver.ok === false && step.text && !isRich) {
+            if (ver?.ok === false && ver.canRepair === true && step.text && !isRich && !step.submit) {
               const fb = await evalFrame(
                 tab.id,
                 targetSid,
@@ -2431,18 +2434,22 @@ async function doAct(tab, args, cancelToken = null) {
                 ver = await evalFrame(tab.id, targetSid, targetFid, verifyExpr).catch(() => ver);
               }
             }
-            if (ver && typeof ver === 'object' && ver.softWarn === true) {
-              typeSoftWarn = true;
-            } else if (ver && typeof ver === 'object' && ver.ok === false) {
+            if (step.submit === true && !confirmed(ver)) {
+              throw Error(ver?.reason || '无法确认输入值和焦点，未按回车，请先核对当前内容');
+            }
+            if (confirmed(ver)) {
+              receipt.inputVerification = 'matched';
+              if (!step.submit) pendingInput = { targetSid, targetFid, verifyExpr };
+            }
+            if (ver?.ok === false) {
               throw Error(`向 ${targetDesc} 输入失败：${ver.reason || '值未写入或焦点丢失'}`);
             }
           }
           if (step.submit === true) {
             mayNavigate = true;
-            await sleep(12);
             await pressKey(tab.id, 'Enter', showFx);
           }
-          actions.push(`typed "${String(step.text || '').slice(0, 40)}" into ${targetDesc}${step.submit ? ' + Enter' : ''}${typeSoftWarn ? ' (unverified)' : ''}`);
+          actions.push(`typed into ${targetDesc}${step.submit ? ' + Enter' : ''}`);
         }
         if (step.submit === true || isSelect || isDateLike) {
           lastPointerTarget = null;
@@ -3317,7 +3324,8 @@ async function doAct(tab, args, cancelToken = null) {
   let view = null;
   // When rendererFrozen === true (e.g. window.print() / sync OS modal), skip doView so Nova releases desktop lock in ~1.2s!
   if (!rendererFrozen && args.viewOpts && !cancelToken?.isCancelled()) {
-    const vOpts = error ? { ...args.viewOpts, forceShot: true } : args.viewOpts;
+    const uncertain = error || actionReceipts.at(-1)?.inputVerification === 'unconfirmed' || expectResults.some(r => !r?.ok);
+    const vOpts = uncertain ? { ...args.viewOpts, forceShot: true } : args.viewOpts;
     view = await doView(targetTab, vOpts, cancelToken).catch(() => null);
   }
   if (pendingDismiss && !error && !rendererFrozen && !st.dialog && openedTabs.length === 0 && targetTab.id === tab.id && view && !view.dialog) {
@@ -3339,6 +3347,7 @@ async function doAct(tab, args, cancelToken = null) {
     completed,
     error,
     actions,
+    ...(actionReceipts.length ? { actionReceipts } : {}),
     openedTabs,
     view,
     actionMs: Date.now() - started,
@@ -3570,7 +3579,7 @@ async function executeCommand(op, args = {}, cancelToken = null) {
       collectActiveTabs(),
     ]);
     return {
-      version: chrome.runtime.getManifest?.().version || '0.2.22',
+      version: chrome.runtime.getManifest?.().version || '0.2.23',
       incognitoAllowed,
       userAgent: detectUserAgent(),
       activeTabs,

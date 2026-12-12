@@ -3632,6 +3632,10 @@ impl CdpClient {
         }
 
         let mut actions_log = Vec::with_capacity(steps.len());
+        let mut action_receipts: Vec<Value> = Vec::new();
+        let mut pending_input: Option<(String, String, String)> = None;
+        let confirmed = |v: &Value| v["ok"] == true && v["focused"] == true
+            && v["matched"] == true && v["softWarn"] != true;
         let mut expect_results: Vec<Value> = Vec::new();
         let mut collected: Option<Value> = None;
         let mut captured_clipboard: Option<Value> = None;
@@ -3668,6 +3672,25 @@ impl CdpClient {
             }
             if !matches!(step, Step::Wait { .. } | Step::WaitUntil { .. }) {
                 pending_dismiss = None;
+            }
+            if !matches!(step, Step::Wait { .. } | Step::WaitUntil { .. } | Step::Expect { .. }) {
+                if action_receipts.last().is_some_and(|r| r["inputVerification"] == "unconfirmed") {
+                    failure = Some("上一步输入未确认，已停止后续操作。请先核对当前内容，勿重复输入".into());
+                    break;
+                }
+                // A separate Enter after type (possibly with a wait) needs a fresh readback.
+                if let (Some((frame_sid, fid, verify)), Step::Press { key }) = (pending_input.take(), step) {
+                    let k = key.rsplit('+').next().unwrap_or("").trim();
+                    if (k.eq_ignore_ascii_case("Enter") || k.eq_ignore_ascii_case("Return"))
+                        && !self.eval_in_frame(&sid, &frame_sid, &fid, &verify).await.as_ref().is_ok_and(confirmed)
+                    {
+                        if let Some(last) = action_receipts.last_mut() {
+                            last["inputVerification"] = json!("unconfirmed");
+                        }
+                        failure = Some("输入值或焦点已变化，未按回车。请先核对当前内容，勿重复输入".into());
+                        break;
+                    }
+                }
             }
             let mut step_pending_dismiss: Option<Value> = None;
             let outcome: Result<String, String> = async {
@@ -3794,6 +3817,7 @@ impl CdpClient {
                         cand_pt,
                     );
                     let mut before_val: Option<String> = None;
+                    let mut need_focus = !is_ax;
                     let target_desc = if let Some((eid, r)) = resolved {
                         let (mut tx, mut ty) = (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0));
                         is_select = r["tag"].as_str() == Some("select");
@@ -3814,24 +3838,8 @@ impl CdpClient {
                             if !coalesced_click && !already_focused {
                                 self.click_point(&sid, tx, ty, "left", 1, active_cast).await?;
                             }
-                            if !is_ax && !already_focused {
-                                if let Ok(fi) = self
-                                    .eval_in_frame(
-                                        &sid,
-                                        &target_sid,
-                                        &target_fid,
-                                        &format!("__novaBrowser.waitEditableFocus ? __novaBrowser.waitEditableFocus({eid}, 90) : __novaBrowser.focusEditableTarget({eid})"),
-                                    )
-                                    .await
-                                {
-                                    if let Some(cv) = fi["currentValue"].as_str() {
-                                        before_val = Some(cv.to_string());
-                                    }
-                                    if fi["isRichEditor"] == true {
-                                        is_rich = true;
-                                    }
-                                }
-                            } else if is_ax && !coalesced_click {
+                            need_focus &= !already_focused;
+                            if is_ax && !coalesced_click {
                                 tokio::time::sleep(Duration::from_millis(15)).await;
                             }
                         }
@@ -3841,35 +3849,8 @@ impl CdpClient {
                             self.move_cursor(&sid, *px, *py, glide_ms, active_cast).await?;
                             self.click_point(&sid, *px, *py, "left", 1, active_cast).await?;
                         }
-                        if let Ok(fi) = self
-                            .eval_in_frame(&sid, &target_sid, &target_fid, "__novaBrowser.waitEditableFocus ? __novaBrowser.waitEditableFocus(null, 90) : null")
-                            .await
-                        {
-                            if let Some(cv) = fi["currentValue"].as_str() {
-                                before_val = Some(cv.to_string());
-                            }
-                            if fi["isRichEditor"] == true {
-                                is_rich = true;
-                            }
-                        } else if !coalesced_click {
-                            tokio::time::sleep(Duration::from_millis(15)).await;
-                        }
                         "target".to_string()
                     } else {
-                        // Mid-batch [click, type(no-id)] 90ms async editable focus wait!
-                        if !is_ax {
-                            if let Ok(fi) = self
-                                .eval_in_frame(&sid, &target_sid, &target_fid, "__novaBrowser.waitEditableFocus ? __novaBrowser.waitEditableFocus(null, 90) : null")
-                                .await
-                            {
-                                if let Some(cv) = fi["currentValue"].as_str() {
-                                    before_val = Some(cv.to_string());
-                                }
-                                if fi["isRichEditor"] == true {
-                                    is_rich = true;
-                                }
-                            }
-                        }
                         "focused".to_string()
                     };
                     if is_select {
@@ -3900,17 +3881,25 @@ impl CdpClient {
                         Ok(format!("set date/time \"{val}\" in {target_desc}"))
                     } else {
                         let id_js = eff_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
-                        if before_val.is_none() && !is_ax && (!text.is_empty() || clear == &Some(true)) {
-                            before_val = self
-                                .eval_in_frame(
-                                    &sid,
-                                    &target_sid,
-                                    &target_fid,
-                                    &format!("__novaBrowser.readEditableValue?.({id_js}, true) ?? null"),
-                                )
-                                .await
-                                .ok()
-                                .and_then(|v| v.as_str().map(str::to_string));
+                        if is_ax && submit == &Some(true) {
+                            return Err("该控件无法核对输入值，未输入或提交，请先重新观察".into());
+                        }
+                        if need_focus {
+                            let fi = self.eval_in_frame(&sid, &target_sid, &target_fid,
+                                &format!("__novaBrowser.waitEditableFocus({id_js}, 180)")).await?;
+                            if fi["focused"] != true {
+                                return Err("未确认目标输入焦点，已停止输入".into());
+                            }
+                            if let Some(cv) = fi["currentValue"].as_str() {
+                                before_val = Some(cv.to_owned());
+                            }
+                            is_rich |= fi["isRichEditor"] == true;
+                        }
+                        let check_input = !text.is_empty() || clear.unwrap_or(true) || submit == &Some(true);
+                        if check_input {
+                            action_receipts.push(json!({
+                                "step": step_idx + 1, "op": "type", "inputVerification": "unconfirmed"
+                            }));
                         }
                         let already_empty = before_val.as_deref() == Some("");
                         if clear.unwrap_or(true) && !already_empty {
@@ -3918,11 +3907,13 @@ impl CdpClient {
                             let select_all = "Meta+A";
                             #[cfg(not(target_os = "macos"))]
                             let select_all = "Ctrl+A";
-                            let _ = self.press_key(&sid, select_all, false, active_cast).await;
-                            let _ = self.press_key(&sid, "Backspace", false, active_cast).await;
-                            let _ = self
-                                .eval_in_frame(&sid, &target_sid, &target_fid, "__novaBrowser.ensureCleared()")
-                                .await;
+                            self.press_key(&sid, select_all, false, active_cast).await?;
+                            self.press_key(&sid, "Backspace", false, active_cast).await?;
+                            if !is_ax && self.eval_in_frame(&sid, &target_sid, &target_fid,
+                                &format!("__novaBrowser.clearFocusedInput({id_js})")).await? != true
+                            {
+                                return Err("清空后焦点变化，已停止后续输入，请先核对内容".into());
+                            }
                         }
                         if !text.is_empty() {
                             if is_rich && text.contains('\n') {
@@ -3940,8 +3931,10 @@ impl CdpClient {
                             }
                         }
                         // Verify typed/cleared state BEFORE pressing Enter on submit=true!
-                        let mut type_soft_warn = false;
-                        if !is_ax && (!text.is_empty() || clear == &Some(true)) {
+                        if submit == &Some(true) {
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                        }
+                        if !is_ax && check_input {
                             let verify_expr = format!(
                                 "__novaBrowser.verifyTyped({id_js},{},{},{},{})",
                                 json!(text),
@@ -3953,7 +3946,9 @@ impl CdpClient {
                                 .eval_in_frame(&sid, &target_sid, &target_fid, &verify_expr)
                                 .await
                                 .ok();
-                            if ver.as_ref().is_some_and(|v| v["ok"] == false) && !text.is_empty() && !is_rich {
+                            if ver.as_ref().is_some_and(|v| v["ok"] == false && v["canRepair"] == true)
+                                && !text.is_empty() && !is_rich && submit != &Some(true)
+                            {
                                 let fb_expr = format!(
                                     "__novaBrowser.fallbackSetInputValue?.({id_js},{},{})",
                                     json!(text),
@@ -3968,9 +3963,17 @@ impl CdpClient {
                                     ver = self.eval_in_frame(&sid, &target_sid, &target_fid, &verify_expr).await.ok();
                                 }
                             }
-                            if ver.as_ref().is_some_and(|v| v["softWarn"] == true) {
-                                type_soft_warn = true;
-                            } else if let Some(v) = ver.filter(|v| v["ok"] == false) {
+                            if ver.as_ref().is_some_and(confirmed) {
+                                if let Some(last) = action_receipts.last_mut() {
+                                    last["inputVerification"] = json!("matched");
+                                }
+                                if submit != &Some(true) {
+                                    pending_input = Some((target_sid, target_fid, verify_expr));
+                                }
+                            } else if submit == &Some(true) {
+                                return Err("无法确认输入值和焦点，未按回车，请先核对当前内容".into());
+                            }
+                            if let Some(v) = ver.filter(|v| v["ok"] == false) {
                                 let reason = v["reason"].as_str().unwrap_or("值未写入或焦点丢失");
                                 return Err(format!("向 {target_desc} 输入失败：{reason}"));
                             }
@@ -3978,7 +3981,6 @@ impl CdpClient {
                         if submit == &Some(true) {
                             may_navigate = true;
                             last_pointer_target = None;
-                            tokio::time::sleep(Duration::from_millis(12)).await;
                             self.press_key(&sid, "Enter", true, active_cast).await?;
                         } else if let Some((cx, cy)) = cand_pt {
                             last_pointer_target = Some(LastPointerTarget {
@@ -3989,11 +3991,9 @@ impl CdpClient {
                                 nav_seq: cur_nav_seq,
                             });
                         }
-                        let preview: String = text.chars().take(40).collect();
                         Ok(format!(
-                            "typed \"{preview}\" into {target_desc}{}{}",
+                            "typed into {target_desc}{}",
                             if submit == &Some(true) { " + Enter" } else { "" },
-                            if type_soft_warn { " (unverified)" } else { "" },
                         ))
                     }
                 }
@@ -4989,7 +4989,9 @@ impl CdpClient {
 
         let mut eff_view_opts = view_opts.cloned();
         if let Some(ref mut vo) = eff_view_opts {
-            if vo.screenshot_auto && (failure.is_some() || expect_results.iter().any(|r| r["ok"] != true)) {
+            if vo.screenshot_auto && (failure.is_some() || expect_results.iter().any(|r| r["ok"] != true)
+                || action_receipts.last().is_some_and(|r| r["inputVerification"] == "unconfirmed"))
+            {
                 vo.screenshot = true;
                 vo.screenshot_auto = false;
             }
@@ -5048,7 +5050,7 @@ impl CdpClient {
             clipboard: captured_clipboard,
             renderer_frozen,
             dismissed: dismissed_outcome,
-            action_receipts: Vec::new(),
+            action_receipts,
         })
     }
 
@@ -7309,6 +7311,7 @@ header{position:fixed;top:0;left:0;right:0;height:60px;background:#0f172a;color:
   <div id="chip" role="button" class="tag"><span>Filter</span><button id="chip-x" class="x">×</button></div>
 </div>
 <button id="sticky-victim" style="margin-top:20px">底部按钮</button>
+<input id="draft" aria-label="Draft"><input id="other" value="keep" aria-label="Other">
 <div id="out" style="margin-top:16px"></div>
 <script>
 const out=document.getElementById('out');
@@ -7318,6 +7321,14 @@ document.getElementById('city').onchange=e=>out.textContent='CITY:'+e.target.val
 document.getElementById('chip').onclick=()=>out.textContent='CHIP_BODY';
 document.getElementById('chip-x').onclick=e=>{e.stopPropagation();out.textContent='CHIP_X';};
 document.getElementById('sticky-victim').onclick=()=>out.textContent='VICTIM';
+document.body.dataset.enters='0';
+document.addEventListener('keydown',e=>{if(e.key==='Enter') document.body.dataset.enters++});
+const other=document.getElementById('other');
+document.getElementById('draft').oninput=e=>{
+  if(e.target.value==='redirect') other.focus();
+  if(e.target.value==='late') setTimeout(()=>other.focus(),30);
+  if(e.target.value==='truncated') e.target.value='trunc';
+};
 </script></html>"#;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7394,6 +7405,27 @@ document.getElementById('sticky-victim').onclick=()=>out.textContent='VICTIM';
         ).await.unwrap();
         assert!(act2.ok, "act2 failed: {:?}", act2.error);
         assert!(act2.view.as_ref().unwrap().text.contains("VICTIM"), "sticky-header auto-scroll must uncover target: {}", act2.view.as_ref().unwrap().text);
+
+        // Exercise actual key dispatch: both submit and a separate Enter must respect readback.
+        let draft_id = view.items.iter().find(|i| i["name"] == "Draft").expect("draft input")["id"].as_u64().unwrap() as u32;
+        for (text, submit, expected) in [("redirect", true, false), ("truncated", true, false),
+            ("truncated", false, false), ("late", false, false), ("complete", true, true)]
+        {
+            let mut steps = vec![Step::Type {
+                text: text.into(), id: Some(draft_id), target: None, x: None, y: None,
+                clear: Some(true), submit: Some(submit),
+            }];
+            if !submit {
+                steps.push(Step::Wait { ms: 100 });
+                steps.push(Step::Press { key: "Enter".into() });
+            }
+            let act = client.act(&tab.tag, &steps, dir.path(), None).await.unwrap();
+            assert_eq!(act.ok, expected, "case {text}: {:?}", act.error);
+            let status = if expected { "matched" } else { "unconfirmed" };
+            assert_eq!(act.action_receipts[0]["inputVerification"], status);
+            let page = client.eval(&tab.tag, "[Number(document.body.dataset.enters),document.getElementById('other').value]", false).await.unwrap();
+            assert_eq!(page["value"], json!([u32::from(expected), "keep"]), "case {text}");
+        }
 
         let _ = child.kill();
         let _ = child.wait();

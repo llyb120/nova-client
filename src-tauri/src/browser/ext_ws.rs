@@ -1,4 +1,4 @@
-//! Persistent local WebSocket bridge for the Nova Chrome extension (v0.2.22+).
+//! Persistent local WebSocket bridge for the Nova Chrome extension (v0.2.23+).
 //! Full-duplex WebSocket frames (JSON + optional binary JPEG frames), cooperative cancel
 //! propagation, semver upgrade verification, and connection-status event emission.
 use crate::browser::protocol::{runtime_hash as proto_runtime_hash, stamped_page_runtime};
@@ -2056,23 +2056,24 @@ mod tests {
 
     #[test]
     fn semver_version_is_older_never_downgrades_newer_builds() {
-        assert_eq!(bundled_version().as_deref(), Some("0.2.22"));
-        assert!(version_is_older(None, Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.21"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.20"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.19"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.18"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.17"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.16"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.15"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.14"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.13"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.12"), Some("0.2.22")));
-        assert!(version_is_older(Some("0.2.9"), Some("0.2.22")));
-        assert!(!version_is_older(Some("0.2.22"), Some("0.2.22")));
-        assert!(!version_is_older(Some("0.2.23"), Some("0.2.22")));
-        assert!(!version_is_older(Some("0.10.0"), Some("0.2.22")));
-        assert!(!version_is_older(Some("1.0.0"), Some("0.2.22")));
+        assert_eq!(bundled_version().as_deref(), Some("0.2.23"));
+        assert!(version_is_older(None, Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.22"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.21"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.20"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.19"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.18"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.17"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.16"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.15"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.14"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.13"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.12"), Some("0.2.23")));
+        assert!(version_is_older(Some("0.2.9"), Some("0.2.23")));
+        assert!(!version_is_older(Some("0.2.23"), Some("0.2.23")));
+        assert!(!version_is_older(Some("0.2.24"), Some("0.2.23")));
+        assert!(!version_is_older(Some("0.10.0"), Some("0.2.23")));
+        assert!(!version_is_older(Some("1.0.0"), Some("0.2.23")));
         assert!(!version_is_older(Some("0.2.19"), None));
     }
 
@@ -2399,23 +2400,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("nova-chrome");
 
-        // 1. Fresh directory writes bundled 0.2.22 files cleanly.
-        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.22")).unwrap();
+        // 1. Fresh directory writes bundled 0.2.23 files cleanly.
+        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.23")).unwrap();
         let m1: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m1["version"], "0.2.22");
+        assert_eq!(m1["version"], "0.2.23");
 
-        // 2. Older disk version ("0.2.20") IS upgraded to bundled "0.2.22".
+        // 2. Older disk version ("0.2.20") IS upgraded to bundled "0.2.23".
         std::fs::write(dir.join("manifest.json"), r#"{"version":"0.2.20"}"#).unwrap();
         std::fs::write(dir.join("worker.js"), "// old worker").unwrap();
-        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.22")).unwrap();
+        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.23")).unwrap();
         let m2: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m2["version"], "0.2.22");
-        assert!(std::fs::read_to_string(dir.join("worker.js")).unwrap().contains("v0.2.22"));
+        assert_eq!(m2["version"], "0.2.23");
+        assert!(std::fs::read_to_string(dir.join("worker.js")).unwrap().contains("v0.2.23"));
 
-        // 3. Newer unpacked build on disk ("0.2.99") MUST NOT be overwritten by an older Nova binary ("0.2.22")!
+        // 3. Newer unpacked build on disk ("0.2.99") MUST NOT be overwritten by an older Nova binary ("0.2.23")!
         std::fs::write(dir.join("manifest.json"), r#"{"version":"0.2.99"}"#).unwrap();
         std::fs::write(dir.join("worker.js"), "// future v0.2.99 worker").unwrap();
-        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.22")).unwrap();
+        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.23")).unwrap();
         let m3: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(m3["version"], "0.2.99", "older Nova build must never downgrade newer manifest.json on disk");
         assert_eq!(std::fs::read_to_string(dir.join("worker.js")).unwrap(), "// future v0.2.99 worker");

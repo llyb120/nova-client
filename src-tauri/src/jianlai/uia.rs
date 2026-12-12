@@ -31,7 +31,7 @@ use windows::{
                 SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
                 SafeArrayUnaccessData,
             },
-            Variant::{VARIANT, VT_ARRAY, VT_I4},
+            Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_I4},
         },
         UI::Accessibility::*,
     },
@@ -679,8 +679,11 @@ unsafe fn focused_info_from_cached(node: &IUIAutomationElement) -> FocusedInfo {
     let value = node
         .GetCachedPropertyValue(UIA_ValueValuePropertyId)
         .ok()
-        .and_then(|v| var_str_max(&v, 240))
-        .map(|s| if is_pwd { "***".to_string() } else { s });
+        // Distinguish a genuine empty edit from an unsupported UIA property.
+        // Keep whitespace for the input readback comparison.
+        .filter(|v| v.Anonymous.Anonymous.vt == VT_BSTR)
+        .and_then(|v| BSTR::try_from(&v).ok())
+        .map(|s| if is_pwd { "***".to_string() } else { s.to_string().chars().take(240).collect() });
     let is_top_level_window = kind == UIA_WindowControlTypeId
         || role.eq_ignore_ascii_case("window")
         || role == "窗口";

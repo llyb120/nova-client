@@ -81,6 +81,8 @@ function createHarness(overrides = {}) {
         if (method === 'Page.captureScreenshot') return { data: 'jpegdata' };
         if (method === 'Runtime.evaluate') {
           const expr = String(params?.expression || '');
+          if (expr.includes('__novaBrowser.waitEditableFocus')) return { result: { value: { focused: true } } };
+          if (expr.includes('__novaBrowser.verifyTyped(')) return { result: { value: { ok: true, focused: true, matched: true } } };
           if (expr.includes('__novaBrowser.resolve(')) return { result: { value: { x: 240, y: 120, rect: [200, 100, 80, 40], name: 'Search', editable: true } } };
           if (expr.includes('__novaBrowser.observe(')) return { result: { value: { url: tab.url, title: tab.title, readyState: 'complete', viewport: [1280, 800, 1], scroll: [0, 0, 1280, 800], cursor: [240, 120], items: [], text: 'hello', observeMs: 3 } } };
           if (expr.includes('document.readyState')) return { result: { value: 'complete' } };
@@ -716,6 +718,43 @@ test('worker type fails cleanly when verifyTyped reports lost focus or unchanged
   });
   assert.equal(res.ok, false);
   assert.match(res.error, /焦点被页面转移/);
+});
+
+test('worker blocks Enter on missing readback, truncated value and lost focus, including separate press', async () => {
+  const good = { ok: true, focused: true, matched: true };
+  const bad = { ...good, softWarn: true, matched: false };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  for (const { submit, checks, focus = true, ok = false, completed = 0 } of [
+    { submit: true, checks: [null] },
+    { submit: true, checks: [{ ...good, focused: false }] },
+    { submit: true, checks: [bad] },
+    { submit: true, checks: [], focus: false },
+    { submit: false, checks: [bad], completed: 1 },
+    { submit: false, checks: [good, { ...good, focused: false }], completed: 1 },
+    { submit: false, checks: [good, good], completed: 2, ok: true },
+  ]) {
+    const { scope, cdpCalls } = createHarness({
+      onCdp: async (method, params) => {
+        if (method !== 'Runtime.evaluate') return;
+        const expr = String(params.expression || '');
+        if (expr.includes('__novaBrowser.waitEditableFocus(')) return { result: { value: { focused: focus, currentValue: '' } } };
+        if (expr.includes('__novaBrowser.verifyTyped(')) return { result: { value: checks.shift() } };
+      },
+    });
+    runInNewContext(source + '\nglobalThis.__exec = executeCommand;', scope);
+    const { tabs } = await scope.__exec('tabs', {});
+    const steps = [{ op: 'type', id: 1, text: 'draft-content', submit }];
+    if (!submit) steps.push({ op: 'press', key: 'Enter' });
+    const res = await scope.__exec('act', { tabTag: tabs[0].tag, steps, viewOpts: { screenshot: false } });
+    assert.equal(res.ok, ok, res.error);
+    assert.equal(res.completed, completed);
+    assert.equal(checks.length, 0);
+    assert.equal(cdpCalls.some(([m, p]) => m === 'Input.dispatchKeyEvent' && p.key === 'Enter'), ok);
+    assert.equal(cdpCalls.filter(([m]) => m === 'Input.insertText').length, Number(focus));
+    assert.equal(cdpCalls.some(([m, p]) => m === 'Runtime.evaluate' && p.expression?.includes('__novaBrowser.fallbackSetInputValue')), false);
+    if (focus) assert.equal(res.actionReceipts[0].inputVerification, ok ? 'matched' : 'unconfirmed');
+    assert.doesNotMatch(JSON.stringify([res.actions, res.actionReceipts]), /draft-content/);
+  }
 });
 
 test('worker stops idle port reconnect polling once connected and bypasses cmdQueue for read-only ops', async () => {
@@ -3477,9 +3516,9 @@ test('findOverlayClosePoint recognizes sole unlabeled top-right close SVG/i on p
   assert.deepEqual(Array.from((await bootPageRuntime(domNested)).overlayState().closePoint || []), [1386, 171], 'nested span>button>svg close icon must fall back to clickable inner button');
 });
 
-test('v0.2.22 manifest + status fallback, about:blank open parity, and hello reloadedFor 120s TTL + clear on !newer', async () => {
+test('v0.2.23 manifest + status fallback, about:blank open parity, and hello reloadedFor 120s TTL + clear on !newer', async () => {
   const manifest = JSON.parse(await readFile(new URL('./manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.2.22');
+  assert.equal(manifest.version, '0.2.23');
 
   const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
   let reloadCount = 0;
@@ -3509,7 +3548,7 @@ test('v0.2.22 manifest + status fallback, about:blank open parity, and hello rel
   const { scope, chrome } = createHarness({
     WebSocket: HelloWS,
     fetch: async url => {
-      if (url === 'http://127.0.0.1:47653/health') return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.22' }) };
+      if (url === 'http://127.0.0.1:47653/health') return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.23' }) };
       throw new TypeError('refused');
     },
   });
@@ -3533,34 +3572,34 @@ test('v0.2.22 manifest + status fallback, about:blank open parity, and hello rel
   runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
   await new Promise(r => globalThis.setTimeout(r, 30));
 
-  // 1. Fallback status version when getManifest() omits version is 0.2.22, and open("about:blank" / "ABOUT:BLANK") works!
+  // 1. Fallback status version when getManifest() omits version is 0.2.23, and open("about:blank" / "ABOUT:BLANK") works!
   myVer = '';
   const stFallback = await scope.__exec('status', {});
-  assert.equal(stFallback.version, '0.2.22');
+  assert.equal(stFallback.version, '0.2.23');
   const blank1 = await scope.__exec('open', { url: 'about:blank' });
   assert.ok(blank1.tabTag, 'open(about:blank) must succeed');
   const blank2 = await scope.__exec('open', { url: 'ABOUT:BLANK' });
   assert.ok(blank2.tabTag, 'open(ABOUT:BLANK) must succeed case-insensitively');
 
-  // 2. First hello with newer version (0.2.19 -> 0.2.22) stores { from, to, at } and reloads once!
+  // 2. First hello with newer version (0.2.19 -> 0.2.23) stores { from, to, at } and reloads once!
   myVer = '0.2.19';
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.22', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.23', binaryFrames: true }) });
   assert.equal(reloadCount, 1);
-  assert.deepEqual({ ...localStore.reloadedFor }, { from: '0.2.19', to: '0.2.22', at: 1_000_000 });
+  assert.deepEqual({ ...localStore.reloadedFor }, { from: '0.2.19', to: '0.2.23', at: 1_000_000 });
 
   // 3. Immediate reconnect within 120s TTL (e.g. custom-path unpacked extension still at 0.2.19) does NOT loop!
   nowMs += 500;
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.22', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.23', binaryFrames: true }) });
   assert.equal(reloadCount, 1, 'must suppress duplicate reload within 120s TTL');
 
   // 4. After 120_000ms TTL expires, reload is allowed again!
   nowMs += 120_000;
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.22', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.23', binaryFrames: true }) });
   assert.equal(reloadCount, 2, 'must re-allow reload after 120s TTL expires');
 
   // 5. Connecting when !newer(msg.version, myVer) clears reloadedFor so branch switches never permanently lock out reload!
-  myVer = '0.2.22';
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.22', binaryFrames: true }) });
+  myVer = '0.2.23';
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.23', binaryFrames: true }) });
   assert.equal(localStore.reloadedFor ?? null, null, 'reloadedFor must be cleared when !newer(msg.version, myVer)');
 });
 

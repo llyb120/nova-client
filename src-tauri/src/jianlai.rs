@@ -1000,8 +1000,13 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 if !wait_reports.is_empty() {
                     result["waitUntil"] = json!(wait_reports);
                 }
-                if request.feedback.as_deref() == Some("elements") && status == "executed" {
-                    attach_elements_feedback(&owner, fg_hwnd.or(window_id), &mut state, &mut result);
+                let auto = request.feedback.as_deref() == Some("auto");
+                let control_wait = actions.iter().all(|a| matches!(a.condition.as_deref(),
+                    Some("control_appear" | "control_disappear")));
+                if status == "executed" && (request.feedback.as_deref() == Some("elements") || (auto && control_wait)) {
+                    attach_elements_feedback(&owner, fg_hwnd.or(window_id), &mut state, &mut result, auto.then_some(actions));
+                }
+                if result["feedbackMode"] == "elements" || (request.feedback.as_deref() == Some("elements") && status == "executed") {
                     store_snapshot(&owner, bg, state);
                 } else if request.feedback.as_deref() != Some("none") {
                     let desktop = request.feedback.as_deref() == Some("desktop");
@@ -1510,8 +1515,11 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                         Some(target_hwnd),
                         &mut state,
                         &mut result,
+                        (request.feedback.as_deref() == Some("auto")).then_some(&actions),
                     );
-                } else if has_failure || request.feedback.as_deref() != Some("none") {
+                }
+                let needs_capture = !use_elements_fb || (request.feedback.as_deref() == Some("auto") && result["feedbackMode"] != "elements");
+                if needs_capture && (has_failure || request.feedback.as_deref() != Some("none")) {
                     let scroll_only_settle = trailing_wait_absorbed_ms.is_none()
                         && is_scroll_only_settle(&actions, completed);
                     observe_with_opts(
@@ -1542,7 +1550,7 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                         &mut state,
                         &mut result,
                     );
-                } else if state.as_ref().is_some_and(|s| s.invalidated.is_some()) {
+                } else if needs_capture && state.as_ref().is_some_and(|s| s.invalidated.is_some()) {
                     result["snapshotInvalidated"] = json!(true);
                 }
                 let after_seen = state
@@ -1700,6 +1708,15 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 if actions[index].target.is_some() {
                     failure = Some("实时 target 定位当前支持 Windows，其它平台请使用 id 或 x/y".into());
                     break;
+                }
+                #[cfg(windows)]
+                if let Some(editor) = editor_before_enter(&actions[..index], &actions[index]) {
+                    if let Err(e) = verify_editor_before_enter(editor) {
+                        actions[index].target_input = Some("not_dispatched");
+                        actions[index].evidence = Some("input_unconfirmed");
+                        failure = Some(e);
+                        break;
+                    }
                 }
                 if !matches!(actions[index].action.as_str(), "wait" | "wait_until") {
                     if let Err(e) = check_target(&snap, &shot, &actions[index]) {
@@ -1994,13 +2011,16 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 }
             };
 
-            // J5.4: `feedback="auto"` returns fast UIA `elements` + minted `Snapshot` when every step in the
-            // batch succeeded via verified semantic action without foreground window switches; otherwise full screenshot!
+            // A single physical edit is eligible only if fast UIA verifies
+            // the value on the original editor. Otherwise capture as usual.
+            let single_edit = actions.len() == 1 && actions[0].action == "type"
+                && actions[0].clear == Some(true) && actions[0].submit != Some(true)
+                && actions[0].semantic_target.as_ref().is_some_and(|m| !m.runtime_id.is_empty());
             let use_elements_fb = !has_failure
                 && (request.feedback.as_deref() == Some("elements")
                     || (request.feedback.as_deref() == Some("auto")
                         && completed > 0
-                        && all_semantic_verified
+                        && (all_semantic_verified || single_edit)
                         && frames.is_empty()
                         && foreground().ok().flatten() == pre_fg));
 
@@ -2049,8 +2069,13 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                     target_hwnd,
                     &mut state,
                     &mut result,
+                    (request.feedback.as_deref() == Some("auto")).then_some(&actions),
                 );
-            } else if status != "user_intervened" && (has_failure || request.feedback.as_deref() != Some("none")) {
+            }
+            let needs_capture = !use_elements_fb || (request.feedback.as_deref() == Some("auto") && result["feedbackMode"] != "elements");
+            if !preserve_pre_input_snap && needs_capture && status != "user_intervened"
+                && (has_failure || request.feedback.as_deref() != Some("none"))
+            {
                 let scroll_only_settle = trailing_wait_absorbed_ms.is_none()
                     && is_scroll_only_settle(&actions, completed);
                 observe_with_opts(
@@ -2084,7 +2109,7 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                     &mut state,
                     &mut result,
                 );
-            } else if request.feedback.as_deref() == Some("none")
+            } else if !preserve_pre_input_snap && request.feedback.as_deref() == Some("none")
                 && state.as_ref().is_some_and(|s| s.invalidated.is_some())
             {
                 result["snapshotInvalidated"] = json!(true);
@@ -2117,6 +2142,19 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 let focused = cached.or_else(|| {
                     (request.feedback.as_deref() == Some("none")).then(uia::focused_element).flatten()
                 });
+                if result["status"] == "executed" && pre_snap_id != result["snapshotId"].as_str().unwrap_or("")
+                    && result["snapshotId"].is_string() && result["observationError"].is_null()
+                    && actions[completed - 1].submit != Some(true)
+                {
+                    match focused.as_ref().and_then(|f| input_readback(&actions[completed - 1], f)) {
+                        Some(true) => result["inputVerification"] = json!("matched"),
+                        Some(false) => {
+                            result["inputVerification"] = json!("unconfirmed");
+                            result["recoveryHint"] = json!("输入框回读与目标文字不一致，请检查当前输入框和格式，勿重复粘贴。");
+                        }
+                        None => {}
+                    }
+                }
                 focused.map(|f| format_focus_delta(&f))
             } else {
                 None

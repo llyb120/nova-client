@@ -366,6 +366,7 @@ pub(super) fn role_matches_selector(item_role: &str, wanted_role: &str) -> bool 
         return true;
     }
     let il = item_role.trim().to_lowercase();
+    if il.is_empty() { return false; }
     let wl = w.to_lowercase();
     if il.contains(&wl) || wl.contains(&il) {
         return true;
@@ -1309,6 +1310,32 @@ fn click_for_typing(enigo: &mut Enigo, _point: (i32, i32)) -> Result<Option<(u32
     foreground()
 }
 
+// A wait between type and Enter does not release the original editor binding.
+// Any other intervening action can intentionally change the target.
+#[cfg(windows)]
+pub(super) fn editor_before_enter<'a>(previous: &'a [Action], next: &Action) -> Option<&'a Action> {
+    if next.action != "press" || !keys(next.key.as_deref()?).ok()?.contains(&Key::Return) {
+        return None;
+    }
+    previous.iter().rev()
+        .find(|a| !matches!(a.action.as_str(), "wait" | "wait_until"))
+        .filter(|a| a.action == "type" && a.submit != Some(true))
+}
+
+#[cfg(windows)]
+pub(super) fn verify_editor_before_enter(a: &Action) -> Result<()> {
+    if let Some(meta) = a.semantic_target.as_ref().filter(|m| !m.runtime_id.is_empty()) {
+        if let Some(f) = uia::focused_element() {
+            if (!f.runtime_id.is_empty() && f.runtime_id != meta.runtime_id)
+                || input_readback(a, &f) == Some(false)
+            {
+                return Err("输入值或焦点与目标不符，未按回车。请核对当前内容，勿重复输入".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn type_at_focus(
     enigo: &mut Enigo,
     a: &Action,
@@ -1342,8 +1369,11 @@ fn type_at_focus(
         }
         sleep_cancellable(Duration::from_millis(25))?;
         #[cfg(windows)]
-        text_input::verify_focus(_expected, target)
-            .map_err(|e| format!("可能已输入，未按回车，请核验，勿重放：{e}"))?;
+        {
+            verify_editor_before_enter(a)?;
+            text_input::verify_focus(_expected, target)
+                .map_err(|e| format!("可能已输入，未按回车，请核验，勿重放：{e}"))?;
+        }
         send_keys(enigo, "Enter")?;
     }
     Ok(())
@@ -1416,7 +1446,7 @@ pub(super) fn unique_best_target<T>(candidates: impl Iterator<Item = (u32, T)>) 
 }
 
 /// R3 M3: Resolves `a.target` (`{ name, role?, automationId?, exact? }`) live against the current
-/// target/foreground window (polling up to 1200ms every 60ms for newly opened menus/dialogs).
+/// target window (event-driven wakeup with bounded polling for newly opened menus/dialogs).
 #[cfg(windows)]
 pub(super) fn resolve_live_target(
     a: &mut Action,
@@ -1428,6 +1458,8 @@ pub(super) fn resolve_live_target(
         return Ok(());
     };
     let deadline = Instant::now() + Duration::from_millis(1200);
+    let mut saw_disabled = false;
+    let initial_foreground = if bg { None } else { real_foreground()? };
     let filter_hint = sel
         .automation_id
         .as_deref()
@@ -1452,7 +1484,12 @@ pub(super) fn resolve_live_target(
                 candidates.push(h);
             }
         } else {
-            if let Some((fg_h, fg_p)) = real_foreground().ok().flatten() {
+            if let Some((fg_h, fg_p)) = real_foreground()? {
+                if let Some((old_h, old_p)) = initial_foreground {
+                    if !privilege::is_same_window_or_owned_modal(old_h, old_p, fg_h, fg_p) {
+                        return Err("定位期间前台窗口已改变，已停止本步。请核对新窗口，勿重放已完成动作".into());
+                    }
+                }
                 if fg_p != 0 && fg_p != std::process::id() {
                     candidates.push(fg_h);
                 }
@@ -1462,6 +1499,7 @@ pub(super) fn resolve_live_target(
             }
         }
 
+        let epoch = reactive_bus::begin_action_epoch(candidates.first().copied());
         uia::invalidate_cache();
         for hwnd in &candidates {
             if Instant::now() >= deadline { break; }
@@ -1469,9 +1507,15 @@ pub(super) fn resolve_live_target(
                 let best = unique_best_target(rep
                     .items
                     .iter()
-                    .filter(|it| !it.disabled || a.action == "click")
                     .filter_map(|it| match_uia_item_score(it, &sel).map(|sc| (sc, it))))?;
                 if let Some(item) = best {
+                    if item.disabled && matches!(a.action.as_str(), "click" | "double_click" | "type" | "toggle" | "select") {
+                        saw_disabled = true;
+                        break;
+                    }
+                    if !bg && real_foreground()?.map(|(h, _)| h) != candidates.first().copied() {
+                        break;
+                    }
                     let scx = item.rect.0 + item.rect.2 / 2;
                     let scy = item.rect.1 + item.rect.3 / 2;
                     let owner_h = if item.owner_hwnd != 0 {
@@ -1513,6 +1557,9 @@ pub(super) fn resolve_live_target(
 
         let now = Instant::now();
         if now >= deadline {
+            if saw_disabled {
+                return Err("匹配控件尚未确认可用，未派发本步。请核对必填项和最新控件状态".into());
+            }
             // Foreground-only OCR fallback on the last attempt when looking up a plain text label on a canvas app!
             if !bg
                 && sel.role.is_none()
@@ -1559,7 +1606,10 @@ pub(super) fn resolve_live_target(
                 sel
             ));
         }
-        sleep_cancellable(Duration::from_millis(60).min(deadline.saturating_duration_since(now)))?;
+        let cap = Duration::from_millis(90).min(deadline.saturating_duration_since(now));
+        reactive_bus::wait_causal_quiet_with_min_floor(
+            epoch, Duration::from_millis(20), cap, Duration::from_millis(12), cap,
+        )?;
     }
 }
 

@@ -1857,6 +1857,66 @@ pub(super) fn format_focus_delta(f: &uia::FocusedInfo) -> Value {
     obj
 }
 
+// Compare a short, unmasked value only on the same UIA runtime ID.
+#[cfg(windows)]
+pub(super) fn input_readback(action: &Action, focus: &uia::FocusedInfo) -> Option<bool> {
+    if action.action != "type" || action.clear != Some(true) || !focus.editable || focus.runtime_id.is_empty()
+        || action.semantic_target.as_ref()?.runtime_id != focus.runtime_id
+    {
+        return None;
+    }
+    let actual = focus.value.as_deref()?;
+    let text = action.text.as_deref()?;
+    if text.is_empty() || text.trim() != text || actual == "***" || actual.chars().count() >= 240
+        || text.chars().count() >= 240 || text.contains(['\n', '\r'])
+    {
+        return None;
+    }
+    Some(actual == text)
+}
+
+// Keep all current numbers and labels. Drop only duplicate coordinates
+// when every control still has the same identity and number.
+#[cfg(windows)]
+fn compact_stable_controls(previous: &[ElementSummary], current: &[ElementSummary], lines: &mut [String]) {
+    if current.len() < 8 || current.len() != lines.len() || previous.len() != current.len()
+        || !previous.iter().zip(current).all(|(a,b)| a.key == b.key && a.label == b.label)
+    {
+        return;
+    }
+    for ((old, now), line) in previous.iter().zip(current).zip(lines) {
+        if old.state == now.state {
+            if let Some(at) = line.rfind(" @(") {
+                line.truncate(at);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn automation_compact_feedback_keeps_changed_controls_and_reordered_lists() {
+    let mut previous: Vec<_> = (1..=10).map(|id| ElementSummary {
+        key: format!("checkbox|c{id}"),
+        label: format!("[{id}] checkbox Option{id}"),
+        state: "unchecked".into(),
+    }).collect();
+    let mut current = previous.clone();
+    current[4].state = "checked".into();
+    let full: Vec<_> = current.iter()
+        .map(|item| format!("{} [{}] @(19,20) screen=(100,200)", item.label, item.state))
+        .collect();
+    let mut lines = full.clone();
+    compact_stable_controls(&previous, &current, &mut lines);
+    assert_eq!(lines[4], full[4]);
+    assert_eq!(lines[0], "[1] checkbox Option1 [unchecked]");
+    assert!(lines.iter().zip(&current).all(|(line, item)| line.starts_with(&item.label)));
+    previous.swap(2, 3);
+    let mut reordered = full.clone();
+    compact_stable_controls(&previous, &current, &mut reordered);
+    assert_eq!(reordered, full);
+}
+
 /// Wave B2 + J6.1 Text-First `feedback: "elements" | "auto"`: skips screenshot capture/encode,
 /// mints an actionable UIA-backed `Snapshot` (`snapshotId` + `imageId`), and returns fresh
 /// structured UIA/AX controls + compact `elementsDiff` + overlay/scroll hints directly.
@@ -1865,7 +1925,10 @@ pub(super) fn attach_elements_feedback(
     target_hwnd: Option<u32>,
     state: &mut Option<Snapshot>,
     result: &mut Value,
+    auto_actions: Option<&[Action]>,
 ) {
+    #[cfg(not(windows))]
+    if auto_actions.is_some() { return; }
     #[cfg(windows)]
     {
         let bg = background::active();
@@ -1877,10 +1940,42 @@ pub(super) fn attach_elements_feedback(
             }
         });
         let Some(hwnd) = hwnd else { return };
-        let Ok(report) = uia::start_fast(hwnd, DEFAULT_FAST_UIA_MAX_ITEMS, None).and_then(|p| p.wait()) else {
-            return;
-        };
-        if let Some((minted, lines, diff)) = mint_uia_snapshot(owner, hwnd, bg, &report, state.as_ref()) {
+        if auto_actions.is_some() {
+            uia::invalidate_cache();
+        }
+        let deadline = auto_actions.map(|_| Instant::now() + Duration::from_millis(180));
+        let Ok(report) = uia::start_fast(hwnd, DEFAULT_FAST_UIA_MAX_ITEMS, None)
+            .and_then(|p| p.wait_before(deadline)) else { return };
+        if let Some(actions) = auto_actions {
+            if report.truncated || report.overlay.is_some() || report.items.is_empty()
+                || (!bg && foreground().ok().flatten().map(|(h,_)| h) != Some(hwnd))
+                || actions.iter().any(|a| a.action == "type" && a.evidence != Some("control_readback")
+                    && report.focused.as_ref().and_then(|f| input_readback(a, f)) != Some(true))
+            {
+                return;
+            }
+        }
+        if let Some((minted, mut lines, diff)) = mint_uia_snapshot(owner, hwnd, bg, &report, state.as_ref()) {
+            if auto_actions.is_some() {
+                if lines.is_empty() || minted.controls.is_empty()
+                    || (!bg && minted.foreground.map(|(h, _)| h) != Some(hwnd))
+                {
+                    return;
+                }
+                if let Some(prev) = state.as_ref() {
+                    let same_layout = prev.controls.len() == minted.controls.len()
+                        && prev.controls.iter().zip(&minted.controls).all(|(a, b)| {
+                            (a.id, a.x, a.y, a.screen_x, a.screen_y) == (b.id, b.x, b.y, b.screen_x, b.screen_y)
+                        });
+                    if let (Some((old_h, old)), Some((new_h, new))) =
+                        (prev.last_elements_sig.as_ref(), minted.last_elements_sig.as_ref())
+                    {
+                        if same_layout && old_h == new_h {
+                            compact_stable_controls(old, new, &mut lines);
+                        }
+                    }
+                }
+            }
             result["snapshotId"] = json!(minted.id);
             result["windowId"] = json!(hwnd);
             result["coordinateSpace"] = json!("image-pixels");
@@ -1897,6 +1992,8 @@ pub(super) fn attach_elements_feedback(
                 result["elementsDiff"] = json!(d);
             }
             *state = Some(minted);
+        } else if auto_actions.is_some() {
+            return;
         } else if let Some(snap) = state.as_mut() {
             snap.last_focused = report.focused.clone();
             result["coordinateSpace"] = json!("image-pixels");

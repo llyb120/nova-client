@@ -13,6 +13,7 @@
  *   7. Async loader (reactive MutationObserver waitUntilInPage)
  *   8. Canvas coordinate grid + deterministic Ctrl+C TSV clipboard capture
  *   9. Async report, recycled rows, name ambiguity and Shadow DOM predicates
+ *  10. Delayed form validation, DOM remount, truncated values and redirected focus
  *
  * Usage:
  *   node bench/automation-fixtures/run-bench.mjs --self-test [--json]
@@ -41,6 +42,7 @@ export const FIXTURES = [
   { id: "07-async-loader", file: "07-async-loader.html", requiredMarkers: ['id="confirm-ready"', "3000", 'data-testid="async-result"'] },
   { id: "08-canvas-grid", file: "08-canvas-grid.html", requiredMarkers: ['<canvas id="grid"', "clipboardData", 'data-testid="canvas-state"'] },
   { id: "09-report", file: "09-report.html", requiredMarkers: ["PO-217", "aria-busy", "attachShadow"] },
+  { id: "10-edit", file: "10-edit.html", requiredMarkers: ["Validate draft", "redirect", "truncated"] },
 ];
 
 function percentile(values, p) {
@@ -429,7 +431,10 @@ async function verifySceneInHeadless(cdp, id, url) {
     assert.ok(!pending.items.some(i => i.name.includes("详情")));
     await run("beginActionEpoch()");
     await click(pending.items.find(i => i.name === "查询").id);
-    await run("awaitActionSettle(30,90,20,1000)");
+    await Promise.all([
+      run("awaitActionSettle(30,90,20,1000)"),
+      assert.rejects(run('locateTarget({selector:"tr:first-child button"},"click")'), /目标行已变化/),
+    ]);
     assert.equal((await run('checkExpect({text:"本月报表已更新"})')).ok, true);
     await assert.rejects(click(row.id), /目标行已变化/);
     const next = await run("observe()");
@@ -447,6 +452,45 @@ async function verifySceneInHeadless(cdp, id, url) {
     const edit = await run("awaitActionSettle(30,90,20,1000)");
     assert.ok(edit.changed && edit.ms < 800, JSON.stringify(edit));
     return { opened, unrelatedEditMs: edit.ms };
+  }
+  if (id === "10-edit") {
+    const { ctxId } = await cdp.gotoAndReady(url);
+    const run = expr => cdp.evalNova(ctxId, "__novaBrowser." + expr);
+    const first = await run("observe()");
+    const number = name => first.items.find(i => i.name === name).id;
+    const draft = number("Draft");
+    const preview = number("Open preview");
+    const click = async pt => cdp.clickAt(pt.x, pt.y);
+    const validate = async () => click(await run(`resolve(${number("Validate draft")},"click")`));
+    await validate();
+    await click(await run(`resolve(${preview},"click")`));
+    await validate();
+    await click(await run('locateTarget({name:"Open preview",role:"button"},"click")'));
+    assert.equal(await cdp.evalMain('document.querySelector("#status").textContent'), "preview 2");
+    await cdp.evalMain(`(() => {
+      const edit = document.querySelector("#draft");
+      const marker = document.createElement("span");
+      edit.replaceWith(marker);
+      setTimeout(() => marker.replaceWith(edit), 80);
+    })()`);
+    await click(await run(`resolve(${draft},"type")`));
+    for (const value of ["complete", "truncated", "redirect"]) {
+      assert.ok((await run(`waitEditableFocus(${draft},180)`)).focused);
+      assert.ok(await run(`clearFocusedInput(${draft})`));
+      await cdp.call("Input.insertText", { text: value }, cdp.sid);
+      const ver = await run(`verifyTyped(${draft},"${value}",true,"",true)`);
+      assert.equal(ver.ok, value === "complete", JSON.stringify(ver));
+    }
+    assert.equal(await run(`clearFocusedInput(${draft})`), false);
+    assert.equal(await cdp.evalMain('document.querySelector("#other").value'), "keep");
+    await cdp.evalMain(`(() => {
+      const original = document.querySelector("#open");
+      const different = original.cloneNode(true);
+      different.dataset.testid = "preview-other-order";
+      original.replaceWith(different);
+    })()`);
+    assert.equal(await run(`resolve(${preview},"click").then(() => false, () => true)`), true);
+    return { previews: 2, blockedSubmissions: 2, wrongTargetBlocked: true };
   }
   return {};
 }

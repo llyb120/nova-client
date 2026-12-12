@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Delayed edit and focus shift</title>
+<label>Draft <input id="draft" aria-label="Draft"></label>
+<label>Other <input id="other" aria-label="Other" value="keep"></label>
+<button id="check">Validate draft</button>
+<button id="open" data-testid="preview-original">Open preview</button>
+<output id="status"></output>
+<script>
+  const draft = document.querySelector('#draft');
+  const other = document.querySelector('#other');
+  const statusEl = document.querySelector('#status');
+  draft.oninput = () => {
+    if (draft.value === 'redirect') other.focus();
+    if (draft.value === 'truncated') draft.value = 'trunc';
+  };
+  let count = 0;
+  document.querySelector('#open').onclick = () => { statusEl.textContent = 'preview ' + (++count); };
+  document.querySelector('#check').onclick = () => {
+    const button = document.querySelector('#open');
+    button.disabled = true;
+    setTimeout(() => { button.disabled = false; }, 110);
+  };
+</script>

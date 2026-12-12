@@ -589,7 +589,9 @@
       || row.getAttribute('data-id') || row.getAttribute('row-id') || '';
     const label = compact(row.innerText, 160);
     return {
+      key, label,
       identity: JSON.stringify([key, label, state?.loaded || '', elementAttrKey(el)]),
+      loading: !state?.needsApply && (state?.loading || row.getAttribute('aria-busy') === 'true'),
       blocked: state?.needsApply ? '筛选与结果不一致，请先应用筛选或查询'
         : state?.loading || row.getAttribute('aria-busy') === 'true' ? '结果正在刷新，请等待新结果' : '',
     };
@@ -3012,6 +3014,7 @@
       const nodeMeta = {
         ref: new WeakRef(el),
         rowIdentity: row?.identity,
+        stableKey: el.getAttribute('data-testid') || el.getAttribute('data-id') || '',
         tag: el.tagName,
         role,
         name,
@@ -3025,6 +3028,7 @@
       nodes.set(id, nodeMeta);
       recordElementMeta(id, {
         rowIdentity: row?.identity,
+        stableKey: el.getAttribute('data-testid') || el.getAttribute('data-id') || '',
         tag: el.tagName,
         role,
         name,
@@ -3235,6 +3239,8 @@
   function healDisconnectedEntry(id, entry) {
     if (!entry) return null;
     const hasAttr = Boolean(entry.attrKey);
+    const sameStableKey = el => !entry.stableKey ||
+      (el.getAttribute('data-testid') || el.getAttribute('data-id')) === entry.stableKey;
     const wantNorm = normAccName(entry.name);
     const hasName = wantNorm.length >= 1;
     if (!hasAttr && !hasName) return null;
@@ -3275,6 +3281,8 @@
         role: updated.role,
         name: updated.name,
         attrKey: updated.attrKey,
+        stableKey: updated.stableKey,
+        rowIdentity: updated.rowIdentity,
         rect: hRect,
         cx: hCx,
         cy: hCy,
@@ -3302,7 +3310,7 @@
         const cxp = (vr[0] + vr[2]) * 0.5, cyp = (vr[1] + vr[3]) * 0.5;
         if (Math.hypot(cxp - oldCx, cyp - oldCy) > 36) return;
         const cName = normAccName(elementName(cand, { width: vr[2] - vr[0], height: vr[3] - vr[1] }));
-        if (cName !== wantNorm) return;
+        if (cName !== wantNorm || !sameStableKey(cand)) return;
         if (entry.rowIdentity && rowEvidence(cand)?.identity !== entry.rowIdentity) return;
         tight.push({ el: cand, exactTag: cTag === wantTag });
       };
@@ -3339,6 +3347,7 @@
         if (upperTag(cand) !== wantTag && computedRole(cand) !== wantRole) continue;
         const vr = vis.visibleRect(cand, 'all');
         if (!vr) continue;
+        if (!sameStableKey(cand)) continue;
         const candAttr = elementAttrKey(cand);
         const attrMatch = hasAttr && candAttr === entry.attrKey;
         const nameMatch = wantNorm.length >= 2 && normAccName(elementName(cand, { width: vr[2] - vr[0], height: vr[3] - vr[1] })) === wantNorm;
@@ -3492,13 +3501,28 @@
       return candidates[0];
     };
 
+    let waitingRow = null;
     for (;;) {
       const hit = findOnce();
       if (hit?.error) throw Error(hit.error);
       if (hit?.el) {
         const el = hit.el;
         const row = rowEvidence(el);
+        // The caller supplied a live selector. Re-run the whole match after
+        // loading; never carry the old DOM object across a refresh.
+        if (waitingRow && (waitingRow.key !== row?.key || waitingRow.label !== row?.label)) {
+          throw Error('TARGET_BLOCKED: 等待期间目标行已变化，请按最新行标识重新定位');
+        }
+        const disabled = (actionKind === 'click' || actionKind === 'type') && isNativeDisabled(el);
+        if ((row?.loading || disabled) && performance.now() < deadline) {
+          if (row) waitingRow = row;
+          await pause(Math.min(35, deadline - performance.now()));
+          continue;
+        }
         if (row?.blocked) throw Error('TARGET_BLOCKED: ' + row.blocked);
+        if (disabled) {
+          throw Error('TARGET_BLOCKED: 匹配的控件仍禁用，未操作');
+        }
         const previous = nodes.get(elToId.get(el)) || elementMetaById.get(elToId.get(el));
         if (previous?.rowIdentity && previous.rowIdentity !== row?.identity) elToId.delete(el);
         const id = assignElementId(el, 0);
@@ -3512,6 +3536,7 @@
         nodes.set(id, {
           ref: new WeakRef(el),
           rowIdentity: row?.identity,
+          stableKey: el.getAttribute('data-testid') || el.getAttribute('data-id') || '',
           tag: el.tagName,
           role,
           name,
@@ -3524,6 +3549,7 @@
         });
         recordElementMeta(id, {
           rowIdentity: row?.identity,
+          stableKey: el.getAttribute('data-testid') || el.getAttribute('data-id') || '',
           tag: el.tagName,
           role,
           name,
@@ -3574,9 +3600,21 @@
 
   async function resolve(id, actionKind = '') {
     keepAlive();
-    const origEntry = nodes.get(Number(id));
+    const origEntry = nodes.get(Number(id)) || elementMetaById.get(Number(id));
     const origEl = origEntry?.ref?.deref();
-    const el = getEntryElement(id);
+    let el = getEntryElement(id);
+    // Async validation may temporarily disable a button or remount a field.
+    // Retry only the lookup. The original row identity and ambiguity checks
+    // still apply, and no input is replayed during this interval.
+    if (origEntry && (actionKind === 'click' || actionKind === 'type')) {
+      const deadline = performance.now() + 350;
+      while (performance.now() < deadline && (el ? isNativeDisabled(el)
+          : (!origEntry.inDataRow && !DESTRUCTIVE_ROW_RE.test(origEntry.name || '')))) {
+        if (el) checkRow(el, origEntry);
+        await pause(35);
+        el = getEntryElement(id);
+      }
+    }
     const entry = nodes.get(Number(id));
     if (!el || !el.isConnected) throw Error(`元素 [${id}] 已消失或页面已变化，请重新查看视图`);
     checkRow(el, entry);
@@ -3785,7 +3823,10 @@
 
   function verifyTyped(id, expectedText, wasCleared, beforeVal, isSubmit = false) {
     const active = activeDeep();
-    const orig = (id !== undefined && id !== null) ? getEntryElement(id) : null;
+    const bound = id !== undefined && id !== null;
+    const orig = bound ? getEntryElement(id) : null;
+    if (bound && !orig) return { ok: false, focused: false, matched: false, reason: '原输入目标已失效，先核对当前内容' };
+    if (orig) checkRow(orig, nodes.get(Number(id)));
     const el = (orig ? resolveEditableNode(orig) : null)
       || (active && isNativeEditable(active) && (!orig || containsDeep(orig, active) || active === orig) ? active : null)
       || (id === undefined || id === null ? resolveEditableNode(active) : null)
@@ -3794,7 +3835,8 @@
     if (!el || !el.isConnected) {
       return { ok: false, focused: false, matched: false, reason: '输入后目标元素已消失或失去焦点' };
     }
-    const focused = Boolean(active && (active === el || containsDeep(el, active) || (orig && containsDeep(orig, active))));
+    const focused = Boolean(active && (active === el || containsDeep(el, active))
+      && (bound || !unnumberedEditor || unnumberedEditor.deref() === el));
     const isPwd = el.tagName === 'INPUT' && el.type === 'password';
     const rawVal = el.isContentEditable ? (el.innerText || '') : ('value' in el ? String(el.value ?? '') : null);
     if (rawVal === null) {
@@ -3820,10 +3862,16 @@
       };
     }
     const exp = String(expectedText ?? '');
-    const matched = exp.length === 0
-      ? (wasCleared ? rawVal.trim().length === 0 : true)
-      : (rawVal === exp || rawVal.includes(exp) || rawVal.trim() === exp.trim());
     const hasBefore = typeof beforeVal === 'string';
+    const normalizeLines = s => s.replace(/\r\n/g, '\n');
+    const matched = wasCleared
+      ? normalizeLines(rawVal) === normalizeLines(exp)
+      : hasBefore && exp.length > 0 && normalizeLines(rawVal) === normalizeLines(beforeVal + exp);
+    // A partial match, a format mask or an auto-cleared suggestion does not
+    // authorize Enter. Focus can move while the input event is being handled.
+    if (isSubmit && (!matched || !focused)) {
+      return { ok: false, focused, matched, reason: '输入值或焦点未确认，未按回车。请先核对现状，勿重复输入' };
+    }
     // Reject controlled inputs whose non-empty pre-existing value stayed strictly unchanged
     // when both clear and insertText silently failed.
     const unchangedStale = hasBefore && beforeVal.length > 0 && rawVal === beforeVal;
@@ -3845,6 +3893,8 @@
       ok,
       focused,
       matched,
+      softWarn: ok && (!matched || !focused),
+      canRepair: !isSubmit && focused && !isPwd && wasCleared && !rich && rawVal === '' && !isCombobox,
       actual: isPwd ? '***' : compact(rawVal, 100),
       reason: ok ? '' : (focused
         ? (unchangedStale
@@ -3936,9 +3986,9 @@
           try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
         }
         const now = activeDeep();
-        return Boolean(now && (now === target || containsDeep(target, now) || isNativeEditable(now)));
+        return Boolean(now && (now === target || containsDeep(target, now)));
       }
-      return isNativeEditable(activeDeep());
+      return Boolean(orig && containsDeep(orig, activeDeep()) && isNativeEditable(activeDeep()));
     }
     const active = activeDeep();
     if (isNativeEditable(active)) return true;
@@ -3950,6 +4000,19 @@
     return false;
   }
 
+  // Keep coordinate-only typing bound to the element that actually got focus.
+  // An input handler may move focus to a second field between clear and insert.
+  let unnumberedEditor = null;
+  function hasInputFocus(id) {
+    const active = activeDeep();
+    if (!active) return false;
+    const orig = id == null ? unnumberedEditor?.deref() : getEntryElement(id);
+    if (!orig) return false;
+    if (id != null) checkRow(orig, nodes.get(Number(id)));
+    const ed = resolveEditableNode(orig) || orig;
+    return active === ed || containsDeep(ed, active);
+  }
+
   async function waitEditableFocus(id = null, maxMs = 90) {
     keepAlive();
     const deadline = performance.now() + clamp(Number(maxMs) || 0, 0, 500);
@@ -3959,9 +4022,11 @@
       await pause(15);
     }
     const orig = (id !== undefined && id !== null) ? getEntryElement(id) : null;
-    const ed = resolveEditableNode(orig) || resolveEditableNode(activeDeep());
     const active = activeDeep();
+    const ed = id == null ? resolveEditableNode(active)
+      : resolveEditableNode(orig) || (orig && containsDeep(orig, active) ? resolveEditableNode(active) : null);
     const focused = Boolean(ed && active && (active === ed || containsDeep(ed, active)));
+    if (id == null) unnumberedEditor = focused ? new WeakRef(ed) : null;
     const currentValue = ed
       ? (ed.isContentEditable ? (ed.innerText || '') : ('value' in ed ? String(ed.value ?? '') : null))
       : null;
@@ -3976,12 +4041,13 @@
   function fallbackSetInputValue(id, rawText, append = false) {
     keepAlive();
     const orig = (id !== undefined && id !== null) ? getEntryElement(id) : null;
-    const el = resolveEditableNode(orig) || resolveEditableNode(activeDeep());
-    if (!el || !el.isConnected || el.disabled || el.readOnly) return { ok: false };
+    const el = resolveEditableNode(id == null ? activeDeep() : orig);
+    if (!el || !hasInputFocus(id) || el !== activeDeep() || !el.isConnected || el.disabled || el.readOnly
+        || el.type === 'password' || append || el.value !== '') return { ok: false };
+    if (orig) checkRow(orig, nodes.get(Number(id)));
     const val = String(rawText ?? '');
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-      try { el.focus({ preventScroll: true }); } catch {}
-      const next = append ? `${el.value || ''}${val}` : val;
+      const next = val;
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
       if (setter) setter.call(el, next);
@@ -4766,6 +4832,11 @@
     focusEditableTarget,
     waitEditableFocus,
     fallbackSetInputValue,
+    clearFocusedInput(id) {
+      if (!hasInputFocus(id)) return false;
+      ensureCleared();
+      return hasInputFocus(id);
+    },
     ensureCleared,
     focused: focusedInfo,
     overlayState,

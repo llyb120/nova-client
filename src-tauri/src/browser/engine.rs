@@ -657,6 +657,8 @@ struct TabSnapshot {
     overlay_open: bool,
     overlay_sig: Option<(String, [i32; 4])>,
     item_sig: u64,
+    text_sig: u64,
+    compact_turns: u8,
     /// Full-viewport parent coordinate mapping (preserved across zoom crops and `screenshot: false`
     /// whenever viewport width/height stay unchanged).
     mapping: Option<ShotMapping>,
@@ -871,6 +873,19 @@ fn reconcile_trailing_dismiss_log(
     false
 }
 
+fn page_text_signature(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+fn compact_repeat_text(prev: &TabSnapshot, text: &str, url: &str, scroll: &[f64; 4]) -> bool {
+    prev.url == url && !prev.is_zoomed && !prev.overlay_open && prev.compact_turns < 2
+        && text.len() >= 480 && prev.scroll[..2] == scroll[..2]
+        && prev.text_sig == page_text_signature(text)
+}
+
 fn items_signature(items: &[Value]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -879,6 +894,7 @@ fn items_signature(items: &[Value]) -> u64 {
         it["role"].as_str().unwrap_or_default().hash(&mut h);
         it["name"].as_str().unwrap_or_default().hash(&mut h);
         it["val"].as_str().unwrap_or_default().hash(&mut h);
+        it["disabled"].as_bool().hash(&mut h);
         it["checked"].as_bool().hash(&mut h);
         it["expanded"].as_bool().hash(&mut h);
         it["inOverlay"].as_bool().hash(&mut h);
@@ -2744,6 +2760,14 @@ async fn exec_act<L>(
     if let Some(d) = act_res.dismissed {
         out["dismissed"] = json!(d);
     }
+    if let Some(status) = act_res.action_receipts.iter().rev()
+        .find_map(|r| r["inputVerification"].as_str())
+    {
+        out["inputVerification"] = json!(status);
+        if status == "unconfirmed" {
+            out["recoveryHint"] = json!("输入可能已生效，请先核对目标框和已完成步骤，勿重复输入或直接提交。");
+        }
+    }
     if !act_res.ok && !act_res.action_receipts.is_empty() {
         out["actionReceipts"] = json!(act_res.action_receipts);
     }
@@ -2792,17 +2816,21 @@ async fn exec_act<L>(
             )
         });
         let items_changed = prev_snap.as_ref().is_none_or(|p| p.item_sig != after_item_sig);
+        let text_changed = prev_snap.as_ref().is_some_and(|p| p.text_sig != page_text_signature(&raw_view.text));
 
         // If screenshot="auto" skipped the shot, and the action failed, stalled, or assertion failed -> capture visual fallback!
         let pre_changed = url_changed
             || scroll_changed
             || overlay_changed
             || items_changed
+            || text_changed
             || after_dialog.is_some()
             || after_fc.is_some()
             || handoff.is_some()
             || !act_res.opened_tabs.is_empty();
-        if !act_res.renderer_frozen && is_auto && !shot_taken && (!act_res.ok || !pre_changed || act_res.verified == Some(false)) {
+        if !act_res.renderer_frozen && is_auto && !shot_taken && (!act_res.ok || !pre_changed
+            || act_res.verified == Some(false) || out["inputVerification"] == "unconfirmed")
+        {
             let fallback_opts = ViewOptions { screenshot: true, background: is_background, ..Default::default() };
             let fallback_mutex = state.lock_for(mode, &final_tag);
             let fallback_view = {
@@ -2845,7 +2873,12 @@ async fn exec_act<L>(
             }
         }
 
-        let use_diff = is_auto && !shot_taken;
+        let use_diff = is_auto && !shot_taken && act_res.ok && act_res.verified != Some(false)
+            && out["inputVerification"] != "unconfirmed"
+            && raw_view.loading_hint.is_none() && raw_view.overlay.is_none() && handoff.is_none()
+            && raw_view.file_chooser.is_none() && raw_view.dialog.is_none() && !url_changed
+            && !scroll_changed && !overlay_changed && act_res.opened_tabs.is_empty()
+            && prev_snap.as_ref().is_some_and(|p| p.compact_turns < 2);
         let fv = format_view_opts_with_steps_async(
             app,
             state,
@@ -2868,6 +2901,7 @@ async fn exec_act<L>(
             || scroll_changed
             || overlay_changed
             || items_changed
+            || text_changed
             || visual_changed
             || !fv.enabled_actions.is_empty()
             || after_dialog.is_some()
@@ -2908,6 +2942,7 @@ async fn exec_act<L>(
         if act_res.renderer_frozen {
             delta["rendererFrozen"] = json!(true);
         }
+        if text_changed { delta["textChanged"] = json!(true); }
         if let Some(f) = after_focused {
             delta["focus"] = f;
         }
@@ -2939,7 +2974,7 @@ async fn exec_act<L>(
         let status_str = out.get("status").and_then(Value::as_str);
         if should_taint_auto_trail(
             act_res.ok,
-            has_error,
+            has_error || out["inputVerification"] == "unconfirmed",
             status_str,
             act_res.verified,
             act_res.renderer_frozen,
@@ -3637,6 +3672,9 @@ async fn format_view_opts_with_steps_async(
 
     let overlay_open = overlay_out.is_some();
     let item_sig = items_signature(&raw.items);
+    let compact = diff_mode && record_enabled_actions && !is_zoomed && !overlay_open;
+    let skip_text = compact && prev_snap.as_ref().is_some_and(|p|
+        compact_repeat_text(p, &raw.text, &raw.url, &scroll_for_snap));
     let same_url_prev_lines = prev_snap
         .as_ref()
         .filter(|ps| ps.url == raw.url && !ps.item_lines.is_empty())
@@ -3655,6 +3693,8 @@ async fn format_view_opts_with_steps_async(
             overlay_open,
             overlay_sig,
             item_sig,
+            text_sig: page_text_signature(&raw.text),
+            compact_turns: if compact { prev_snap.as_ref().map_or(1, |p| p.compact_turns.saturating_add(1)) } else { 0 },
             mapping: merged.parent_mapping,
             mapping_snapshot_id: merged.parent_snapshot_id,
             mapping_image_id: merged.parent_image_id,
@@ -3702,6 +3742,10 @@ async fn format_view_opts_with_steps_async(
     if let Some(vsr) = raw.viewport_screen_rect {
         out["viewportScreenRect"] = json!(vsr);
     }
+    if skip_text {
+        out["text"] = json!("(页面文字与上次相同)");
+        out["textUnchanged"] = json!(true);
+    }
     if diff_mode {
         if let Some((prev_lines, prev_sy)) = same_url_prev_lines {
             match compute_elements_diff_with_scroll(&prev_lines, &item_lines, prev_sy, scroll_for_snap[1]) {
@@ -3709,7 +3753,7 @@ async fn format_view_opts_with_steps_async(
                     out["elements"] = json!("(元素清单与上次相同，无变化)");
                     out["elementsUnchanged"] = json!(true);
                 }
-                Some(diff_str) if diff_str.len() + 60 < full_elements.len() => {
+                Some(diff_str) if !diff_str.contains("more changes)") && diff_str.len() + 60 < full_elements.len() => {
                     out["elementsDiff"] = json!(diff_str);
                     out["elements"] = json!("(见 elementsDiff；其余未列出元素与上次相同，需全量清单传 diff=false)");
                 }
@@ -3840,6 +3884,8 @@ mod tests {
             overlay_open: false,
             overlay_sig: None,
             item_sig: 1,
+            text_sig: 0,
+            compact_turns: 0,
             mapping: None,
             mapping_snapshot_id: None,
             mapping_image_id: None,
@@ -3921,6 +3967,20 @@ mod tests {
         assert!(!key_matches_thread("t10:/repo", "t1"), "t1 must NOT match t10!");
         assert!(!key_matches_thread("ui:t10:/repo:H1", "t1"));
         assert!(!key_matches_thread("owner:/path/containing/t1/sub", "t1"));
+    }
+
+    #[test]
+    fn automation_repeat_text_is_scoped_and_periodically_refreshed() {
+        let mut snap = mk_snap("owner", "tab", 0);
+        let text = "Order ID, quantity, status\n".repeat(100);
+        snap.text_sig = page_text_signature(&text);
+        let skip = |p: &TabSnapshot| compact_repeat_text(p, &text, &p.url, &p.scroll);
+        assert!(skip(&snap));
+        assert!(!compact_repeat_text(&snap, &format!("{text}Error"), &snap.url, &snap.scroll));
+        assert!(!compact_repeat_text(&snap, &text, "other", &snap.scroll));
+        assert!(!compact_repeat_text(&snap, &text, &snap.url, &[0., 20., 0., 0.]));
+        snap.compact_turns = 2;
+        assert!(!skip(&snap));
     }
 
     #[test]
@@ -4259,6 +4319,8 @@ mod tests {
             overlay_open: false,
             overlay_sig: None,
             item_sig: 1,
+            text_sig: 0,
+            compact_turns: 0,
             mapping: m_full.parent_mapping,
             mapping_snapshot_id: m_full.parent_snapshot_id,
             mapping_image_id: m_full.parent_image_id,

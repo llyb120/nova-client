@@ -321,6 +321,7 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                 "title",
                 "snapshotId",
                 "basedOnSnapshotId",
+                "inputVerification",
                 "actionReceipts",
                 "documentPath",
                 "archivedToolOutput",
@@ -3120,6 +3121,7 @@ fn project_action_feedback(name: &str, value: &mut Value) {
     }
     let completed = value["completed"].as_u64().or_else(|| value["completedActions"].as_u64()).unwrap_or(0);
     let uncertain = value["status"] == "needs_review" || value["rendererFrozen"] == true
+        || !value["observationError"].is_null() || value["inputVerification"] == "unconfirmed"
         || value["verified"] == false || value["foregroundChangedDuringCapture"] == true;
     let failed = value["ok"] == false || !value["error"].is_null();
     if uncertain || failed {
@@ -3140,7 +3142,7 @@ fn project_action_feedback(name: &str, value: &mut Value) {
         return;
     }
     let map = value.as_object_mut().unwrap();
-    for key in ["timingsMs", "observeMs", "actionMs", "notes"] {
+    for key in ["timingsMs", "observeMs", "actionMs", "rustMs", "notes"] {
         map.remove(key);
     }
     if let Some(images) = map.get_mut("images").and_then(Value::as_array_mut) {
@@ -3173,6 +3175,42 @@ pub(crate) fn visual_outcome(name: &str, mut value: Value) -> ToolOutcome {
     outcome
 }
 
+// Apply only to the model's live invocation. Keep public defaults, recipe
+// arguments, explicit observation requests and previous messages unchanged.
+fn adaptive_visual_args(name: &str, args: &Value) -> Option<Value> {
+    if args.get("screenshot").is_some() || args.get("feedback").is_some()
+        || args.get("imageId").is_some() || args["coordinateSpace"] == "screen"
+    {
+        return None;
+    }
+    let (key, list, op) = match name {
+        "browser_act" => ("screenshot", "steps", "op"),
+        "jianlai_act" if cfg!(windows) => ("feedback", "actions", "action"),
+        _ => return None,
+    };
+    let steps = args[list].as_array()?;
+    if steps.is_empty() || !steps.iter().all(|step| {
+        let numbered = step["id"].as_u64().is_some_and(|id| id > 0)
+            && step.get("x").is_none() && step.get("y").is_none();
+        match step[op].as_str() {
+            Some("expect" | "wait_until") if name == "browser_act" => true,
+            Some("click") if name == "browser_act" => numbered
+                && step["clicks"].as_u64().unwrap_or(1) == 1
+                && step["button"].as_str().unwrap_or("left") == "left",
+            Some("type") => numbered && step["submit"] != true,
+            Some("toggle" | "select") if name == "jianlai_act" => numbered,
+            Some("wait_until") if name == "jianlai_act" =>
+                matches!(step["condition"].as_str(), Some("control_appear" | "control_disappear")),
+            _ => false,
+        }
+    }) || detect_high_risk_action(name, args).is_some() {
+        return None;
+    }
+    let mut live = args.clone();
+    live[key] = json!("auto");
+    Some(live)
+}
+
 /// Shared execution after the host has authorized a desktop/browser operation.
 /// Wires cooperative cancellation directly into `browser::execute_tool_cancellable` and
 /// `jianlai::execute_cancellable`, bounded by a dynamic hard timeout.
@@ -3183,7 +3221,8 @@ pub(crate) async fn execute_visual(
     owner: &str,
     cancelled: Option<&Arc<AtomicBool>>,
 ) -> ToolOutcome {
-    match execute_visual_raw(root, name, args, owner, cancelled).await {
+    let adaptive = adaptive_visual_args(name, args);
+    match execute_visual_raw(root, name, adaptive.as_ref().unwrap_or(args), owner, cancelled).await {
         Ok(value) => visual_outcome(name, value),
         Err(error) => ToolOutcome::error(error),
     }
@@ -3394,6 +3433,28 @@ mod tool_tests {
     use serde_json::json;
 
     #[test]
+    fn automation_adaptive_feedback_respects_explicit_options_and_risky_steps() {
+        let act = json!({"steps":[{"op":"type","id":7,"text":"abc"},{"op":"expect","text":"Ready"}]});
+        let live = super::adaptive_visual_args("browser_act", &act).unwrap();
+        assert_eq!(live["screenshot"], "auto");
+        assert_eq!(live["steps"], act["steps"]);
+        assert!(act.get("screenshot").is_none());
+        for case in [json!({"op":"click","x":3,"y":4}), json!({"op":"hover","id":5}),
+            json!({"op":"type","id":1,"text":"abc","submit":true}), json!({"op":"press","key":"Enter"})] {
+            assert!(super::adaptive_visual_args("browser_act", &json!({"steps":[case]})).is_none());
+        }
+        for v in [json!(true),json!(false),json!("auto")] {
+            let mut explicit = act.clone();
+            explicit["screenshot"] = v;
+            assert!(super::adaptive_visual_args("browser_act", &explicit).is_none());
+        }
+        let desktop = json!({"actions":[{"action":"toggle","id":5}]});
+        assert_eq!(super::adaptive_visual_args("jianlai_act", &desktop).is_some(), cfg!(windows));
+        assert!(super::adaptive_visual_args("jianlai_act",
+            &json!({"feedback":"desktop","actions":desktop["actions"]})).is_none());
+    }
+
+    #[test]
     fn automation_feedback_preserves_evidence_and_recovery() {
         let ok = json!({"status":"executed","completedActions":1,"snapshotId":"s","elements":"[7] Open",
             "timingsMs":{"uia":34},"images":[{"path":"shot.jpg","imageId":"i","width":600,"pixelWidth":600}],
@@ -3411,6 +3472,11 @@ mod tool_tests {
         let mut pending = ok.clone();
         pending["loadingHint"] = json!({"needsApply":true});
         assert_eq!(project(pending.clone()), pending);
+        let mut uncertain = ok.clone();
+        uncertain["inputVerification"] = json!("unconfirmed");
+        let result = project(uncertain);
+        assert_eq!(result["timingsMs"]["uia"], 34);
+        assert!(result["recoveryHint"].is_string());
         let mut failed = ok;
         failed["status"] = json!("needs_review");
         let result = project(failed);
@@ -3454,6 +3520,13 @@ mod tool_tests {
             "nextCall":{"tool":"jianlai_windows","arguments":{"action":"activate","windowId":42}},"opaque":"x".repeat(10000)});
         let compact: serde_json::Value = serde_json::from_str(&super::compact_browser_result(&value,1024)).unwrap();
         for key in ["status","completedActions","inputAttempted","actionReceipts","nextTool","nextArguments","nextCall"] { assert_eq!(compact[key],value[key]); }
+        let browser = json!({"ok":false,"completed":1,"inputVerification":"unconfirmed",
+            "actionReceipts":[{"step":1,"op":"type","inputVerification":"unconfirmed"}],
+            "recoveryHint":"check current content","opaque":"x".repeat(10000)});
+        let compact: serde_json::Value = serde_json::from_str(&super::compact_browser_result(&browser,1024)).unwrap();
+        for key in ["ok","completed","inputVerification","actionReceipts","recoveryHint"] {
+            assert_eq!(compact[key], browser[key]);
+        }
     }
 
     #[tokio::test]
