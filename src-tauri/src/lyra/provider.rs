@@ -1501,6 +1501,11 @@ pub(super) fn output_recovery_model(resolved: &Resolved) -> Option<Resolved> {
         if matches!(resolved.thinking_level.as_deref(), Some("low" | "minimal")) { return None; }
         "low"
     } else { return None; };
+    Some(with_reduced_thinking(resolved, level))
+}
+
+pub(super) fn with_reduced_thinking(resolved: &Resolved, level: &str) -> Resolved {
+    debug_assert!(matches!(level, "off" | "low"));
     let mut recovery = resolved.clone();
     recovery.thinking_level = Some(level.into());
     let options = &mut recovery.model.extra_options;
@@ -1529,7 +1534,7 @@ pub(super) fn output_recovery_model(resolved: &Resolved) -> Option<Resolved> {
             }
         }
     }
-    Some(recovery)
+    recovery
 }
 
 pub(super) fn completions_body(

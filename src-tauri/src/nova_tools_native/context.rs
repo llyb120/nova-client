@@ -2058,7 +2058,7 @@ fn signature(line: &str) -> String {
     js_utf16_slice(&compact, 120)
 }
 
-fn declaration(text: &str, depth: usize) -> Option<(String, String)> {
+fn declaration(text: &str, depth: usize, rust: bool) -> Option<(String, String)> {
     static DECLS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let decls = DECLS.get_or_init(|| vec![
         (Regex::new(r#"^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?fn\s+([A-Za-z_]\w*)"#).unwrap(), "fn"),
@@ -2120,7 +2120,9 @@ fn declaration(text: &str, depth: usize) -> Option<(String, String)> {
                     | "not"
             )
         };
-        if let Some(captures) = re.captures(text) {
+        // Rust methods are already matched by the fn rule. A bare name(...) inside
+        // a Rust block is a call, even when the last expression has no semicolon.
+        if let Some(captures) = (!rust).then(|| re.captures(text)).flatten() {
             if !control(&captures[1]) {
                 return Some((captures[1].to_string(), "method".into()));
             }
@@ -2329,7 +2331,7 @@ fn scan_source(text: &str, file: &str) -> FileEntry {
             continue;
         }
         let stripped = code[i].trim_start();
-        let Some((name, kind)) = declaration(stripped, depth) else {
+        let Some((name, kind)) = declaration(stripped, depth, file.ends_with(".rs")) else {
             continue;
         };
         let callable = matches!(kind.as_str(), "fn" | "method");
@@ -6294,6 +6296,15 @@ fn fast_context_with_search(root: &Path, params: &Value, search: &SearchSession)
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn rust_tail_call_is_not_a_second_definition() {
+        let source = "async fn wrapper() {\n    target_entry().await\n}\nasync fn target_entry() {\n    work();\n}\n";
+        let entry = scan_source(source, "entry.rs");
+        let defs = entry.syms.iter().filter(|s| s.name == "target_entry")
+            .map(|s| (s.ln, s.end)).collect::<Vec<_>>();
+        assert_eq!(defs, vec![(4, 6)]);
+    }
 
     #[test]
     fn catalog_returns_complete_definitions_without_whole_files_or_test_noise() {

@@ -7,6 +7,9 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod candidates;
+mod compact;
+
 const PROJECT_FILE_CACHE_TTL_MS: u64 = 15_000;
 const MAX_PROJECT_FILES: usize = 30_000;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -31,10 +34,10 @@ const MAX_AUTO_DEP_LINES: usize = 80;
 const MAX_AUTO_DEPS_PER_FILE: usize = 8;
 const MAX_AUTO_DEPS_BYTES: usize = 32 * 1024;
 const MAX_ASSEMBLED_BYTES: usize = 220 * 1024;
-const COMPACT_MAX_FULL_LINES: usize = 80;
 const COMPACT_MAX_INLINE_BLOCK_LINES: usize = 45;
 
-pub(crate) struct CompactAssembleOptions {
+pub(crate) struct CompactAssembleOptions<'a> {
+    pub(crate) task: &'a str,
     pub(crate) max_total_bytes: usize,
     pub(crate) want_tests: bool,
 }
@@ -58,7 +61,11 @@ pub(crate) struct Workspace {
     file_cache: Mutex<HashMap<String, Option<Arc<Vec<String>>>>>,
 }
 
+#[derive(Default)]
 pub(crate) struct Briefing {
+    pub(crate) direct: Option<Selection>,
+    pub(crate) candidates: Vec<Selection>,
+    pub(crate) related: Vec<Selection>,
     pub(crate) text: String,
     pub(crate) preflight_selections: Vec<Selection>,
 }
@@ -416,7 +423,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     dp[m][n]
 }
 
-fn read_lines_confined(root: &Path, rel: &str) -> Result<Vec<String>, String> {
+fn read_bytes_confined(root: &Path, rel: &str) -> Result<Vec<u8>, String> {
     if Path::new(rel)
         .components()
         .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
@@ -438,6 +445,11 @@ fn read_lines_confined(root: &Path, rel: &str) -> Result<Vec<String>, String> {
     if bytes.iter().take(4096).any(|&b| b == 0) {
         return Err(format!("{rel} 为二进制文件"));
     }
+    Ok(bytes)
+}
+
+fn read_lines_confined(root: &Path, rel: &str) -> Result<Vec<String>, String> {
+    let bytes = read_bytes_confined(root, rel)?;
     let text = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<String> = text
         .split('\n')
@@ -602,6 +614,11 @@ impl Workspace {
 
     /// Step 0 local pre-flight: Repo Map + Git Commit introspection + Explicit/Route/Exact-Anchor hits.
     pub(crate) fn briefing(&self, task: &str, keywords: &[String]) -> Briefing {
+        if keywords.is_empty() && self.explicit.is_empty() {
+            if let Some(direct) = self.exact_definition(task) {
+                return Briefing { direct: Some(direct), ..Default::default() };
+            }
+        }
         let want_tests = retrieval_plan(task).tests;
         let (commits, path_matches) = std::thread::scope(|s| {
             let h_commits = s.spawn(|| self.inspect_task_commits(task));
@@ -676,10 +693,20 @@ impl Workspace {
         if !preflight_hits.0.is_empty() {
             out.push_str("\n## 精确符号/路由预探测命中\n");
             out.push_str(&preflight_hits.0);
-            preflight_selections.extend(preflight_hits.1);
+            preflight_selections.extend(preflight_hits.1.iter().map(|row| Selection {
+                file: row.file.clone(),
+                start: Some(row.ln.saturating_sub(5).max(1)),
+                end: Some(row.ln + 10),
+                ..Default::default()
+            }));
         }
 
+        let candidates = self.rank_candidates(task, &preflight_files, &preflight_hits.1,
+            &path_matches, want_tests, &mut out);
         Briefing {
+            direct: None,
+            related: candidates::related_selections(task, &candidates, &preflight_hits.1),
+            candidates,
             text: out,
             preflight_selections,
         }
@@ -884,7 +911,7 @@ impl Workspace {
         let mut seen = HashSet::new();
         for src in std::iter::once(task).chain(keywords.iter().map(String::as_str)) {
             for w in split_code_words(src) {
-                if w.len() >= 2 && !stop_word(&w) && seen.insert(w.clone()) {
+                if w.len() >= 2 && (w == "polaris" || !stop_word(&w)) && seen.insert(w.clone()) {
                     tokens.push(w);
                 }
             }
@@ -977,7 +1004,7 @@ impl Workspace {
         matches
     }
 
-    fn preflight_exact_anchors(&self, task: &str, keywords: &[String]) -> (String, Vec<Selection>) {
+    fn preflight_exact_anchors(&self, task: &str, keywords: &[String]) -> (String, Vec<SearchRow>) {
         static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
         let re = TOKEN_RE.get_or_init(|| Regex::new(r"[A-Za-z_.$][A-Za-z0-9_./:-]{2,}").unwrap());
         let mut anchors = Vec::new();
@@ -988,6 +1015,7 @@ impl Workspace {
                 anchors.push(t.to_string());
             }
         }
+        let has_non_ascii = !task.is_ascii();
         for m in re.find_iter(task) {
             let raw = m
                 .as_str()
@@ -1011,7 +1039,9 @@ impl Workspace {
             } else {
                 raw.to_string()
             };
-            if (has_inner_upper || has_code_sep)
+            let named_module = raw.len() >= 4 && has_non_ascii
+                && raw.bytes().all(|c| c.is_ascii_alphabetic());
+            if (has_inner_upper || has_code_sep || named_module)
                 && !stop_word(&raw.to_ascii_lowercase())
                 && seen.insert(needle.to_ascii_lowercase())
             {
@@ -1020,6 +1050,9 @@ impl Workspace {
                     break;
                 }
             }
+        }
+        if anchors.is_empty() {
+            anchors.extend(task_tokens(task).into_iter().filter(|t| !t.is_ascii()).take(6));
         }
         if anchors.is_empty() {
             return (String::new(), Vec::new());
@@ -1036,7 +1069,7 @@ impl Workspace {
             .collect();
         let results = self.run_grep_batch(&queries, 10, deadline);
         let mut out = String::new();
-        let mut sels = Vec::new();
+        let mut hits = Vec::new();
         let want_tests = retrieval_plan(task).tests;
         for (idx, mut rows) in results.into_iter().enumerate() {
             rows.retain(|r| {
@@ -1045,7 +1078,14 @@ impl Workspace {
             if rows.is_empty() {
                 continue;
             }
-            out.push_str(&format!("[{}]\n", queries[idx].q));
+            // Put likely declarations ahead of imports and repeated call sites.
+            let needle = queries[idx].q.as_str();
+            rows.sort_by_key(|row| {
+                let prefix = row.text.split_once(needle).map(|(prefix, _)| prefix.trim_end());
+                !prefix.is_some_and(|p| ["fn", "function", "func", "def", "struct", "class", "const", "type"]
+                    .contains(&p.split_whitespace().next_back().unwrap_or_default()))
+            });
+            out.push_str(&format!("[{}]\n", needle));
             for row in rows.iter().take(8) {
                 out.push_str(&format!(
                     "  {}:{}: {}\n",
@@ -1053,20 +1093,13 @@ impl Workspace {
                     row.ln,
                     clip_line(&row.text, 120)
                 ));
-                if sels.len() < 12 {
-                    sels.push(Selection {
-                        file: row.file.clone(),
-                        start: Some(row.ln.saturating_sub(5).max(1)),
-                        end: Some(row.ln + 10),
-                        ..Default::default()
-                    });
-                }
+                if hits.len() < 24 { hits.push(row.clone()); }
             }
             if out.len() > 4_000 {
                 break;
             }
         }
-        (out, sels)
+        (out, hits)
     }
 
     pub(crate) fn execute_batch(&self, req: &BatchRequest, want_tests: bool) -> String {
@@ -2127,7 +2160,7 @@ impl Workspace {
             let Some(lines) = file_lines.get(rel) else { continue };
             let total = lines.len();
             let Some(sels) = by_file.get(rel) else { continue };
-            let needs_scan = sels.iter().any(|s| !s.symbols.is_empty());
+            let needs_scan = sels.iter().any(|s| !s.symbols.is_empty() || s.lines.is_some() || s.start.is_some());
             if needs_scan && !file_entries.contains_key(rel) {
                 file_entries.insert(rel.clone(), scan_source(&lines.join("\n"), rel));
             }
@@ -2242,6 +2275,9 @@ impl Workspace {
             }
         }
 
+        if auto_deps {
+            add_range_seeds(&file_order, &primary_ranges, &file_entries, &mut symbol_seeds);
+        }
         let mut dep_ranges: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         if auto_deps && !symbol_seeds.is_empty() {
             self.collect_compact_deps(
@@ -2371,7 +2407,7 @@ impl Workspace {
         &self,
         selections: &[Selection],
         extra_notes: &[String],
-        opts: CompactAssembleOptions,
+        opts: CompactAssembleOptions<'_>,
     ) -> Result<Assembled, String> {
         if selections.is_empty() {
             return Err("Polaris 未确定目标源码范围".into());
@@ -2440,19 +2476,22 @@ impl Workspace {
         }
 
         let mut primary_ranges: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut explicit_ranges: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         for rel in &file_order {
             let Some(lines) = file_lines.get(rel) else { continue };
             let total = lines.len();
             let Some(sels) = by_file.get(rel) else { continue };
-            let needs_scan = sels.iter().any(|s| !s.symbols.is_empty());
+            let needs_scan = sels.iter().any(|s| !s.symbols.is_empty() || s.lines.is_some() || s.start.is_some());
             if needs_scan && !file_entries.contains_key(rel) {
                 file_entries.insert(rel.clone(), scan_source(&lines.join("\n"), rel));
             }
+            let preferred = explicit_ranges.entry(rel.clone()).or_default();
             for sel in sels {
                 let mut added_any = false;
                 if let Some(start) = sel.start {
                     let s = start.max(1).min(total);
                     let e = sel.end.unwrap_or(s).max(s).min(total);
+                    preferred.push((s, e));
                     primary_ranges.entry(rel.clone()).or_default().push((s, e));
                     added_any = true;
                 }
@@ -2460,6 +2499,7 @@ impl Workspace {
                     for (s, e) in parse_line_ranges(spec) {
                         let s = s.max(1).min(total);
                         let e = e.max(s).min(total);
+                        preferred.push((s, e));
                         primary_ranges.entry(rel.clone()).or_default().push((s, e));
                         added_any = true;
                     }
@@ -2539,11 +2579,17 @@ impl Workspace {
                     primary_ranges
                         .entry(rel.clone())
                         .or_default()
-                        .push((1, total.min(COMPACT_MAX_FULL_LINES)));
+                        .push((1, total));
                 }
             }
         }
 
+        let mut seeds = Vec::new();
+        add_range_seeds(&file_order, &primary_ranges, &file_entries, &mut seeds);
+        let mut deps = HashMap::new();
+        if !seeds.is_empty() {
+            self.collect_compact_deps(&seeds, &mut file_lines, &mut file_entries, &mut deps);
+        }
         let mut final_files: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
         for rel in &file_order {
             let Some(lines) = file_lines.get(rel) else { continue };
@@ -2557,6 +2603,25 @@ impl Workspace {
             return Err("Polaris 选定范围为空".into());
         }
 
+        // Keep dependencies after all primary ranges, even for helpers early in the same file.
+        let primary_count = final_files.len();
+        let mut helpers = Vec::new();
+        for (file, ranges) in deps {
+            if !opts.want_tests && is_test_or_fixture_path(&file) { continue; }
+            let primary = final_files.iter().find(|(f, _)| *f == file);
+            for (s, e) in merge_ranges(ranges) {
+                if primary.is_some_and(|(_, rs)| rs.iter().any(|&(a,b)| a <= e && b >= s)) { continue; }
+                helpers.push((file.clone(), s, e));
+            }
+        }
+        helpers.sort_by(|a, b| (a.2 - a.1, &a.0, a.1).cmp(&(b.2 - b.1, &b.0, b.1)));
+        for (file, s, e) in helpers.into_iter().take(4) {
+            if let Some((_, ranges)) = final_files.iter_mut().find(|(f,_)| *f == file) {
+                ranges.push((s,e));
+            } else {
+                final_files.push((file, vec![(s,e)]));
+            }
+        }
         const LIST_OMIT_RESERVE: usize = 48;
         const OMITTED_FOOTER: &str = "\n（仅内联部分核心片段；如需未展开代码，请按上方源码地图直接并行 read_file 原文件对应行段。）";
 
@@ -2612,62 +2677,38 @@ impl Workspace {
         let mut block_count = 0usize;
         let mut any_omitted = false;
 
-        'outer: for (rel, ranges) in &final_files {
-            let Some(lines) = file_lines.get(rel) else { continue };
-            let abs = self.root.join(rel);
-            for &(s, e) in ranges {
-                let cap_end = e.min(s.saturating_add(COMPACT_MAX_INLINE_BLOCK_LINES).saturating_sub(1));
-                let capped_by_lines = cap_end < e;
-                let formatted_lines: Vec<String> = (s..=cap_end)
-                    .map(|ln| format!("{ln}|{}\n", lines[ln - 1]))
-                    .collect();
-                let header_full = format!("\n## {}:{s}-{cap_end}\n", abs.display());
-                let all_lines_bytes: usize = formatted_lines.iter().map(String::len).sum();
-
-                if !capped_by_lines
-                    && text.len() + header_full.len() + all_lines_bytes <= inline_budget
-                {
-                    text.push_str(&header_full);
-                    for line in &formatted_lines {
-                        text.push_str(line);
-                    }
-                    block_count += 1;
-                    continue;
-                }
-
-                any_omitted = true;
-                let trunc_note = format!("...（完整片段见原文件 {rel}:{s}-{e}）\n");
-                let min_lines = 3.min(formatted_lines.len());
-                let mut fit_k = 0usize;
-                let mut acc_bytes = 0usize;
-                for (i, line) in formatted_lines.iter().enumerate() {
-                    let next_bytes = acc_bytes + line.len();
-                    let cand_end = s + i;
-                    let cand_header = format!("\n## {}:{s}-{cand_end}\n", abs.display());
-                    if text.len() + cand_header.len() + next_bytes + trunc_note.len()
-                        <= inline_budget
-                    {
-                        acc_bytes = next_bytes;
-                        fit_k = i + 1;
-                    } else {
-                        break;
-                    }
-                }
-                if fit_k >= min_lines && fit_k > 0 {
-                    let shown_end = s + fit_k - 1;
-                    text.push_str(&format!("\n## {}:{s}-{shown_end}\n", abs.display()));
-                    for line in &formatted_lines[..fit_k] {
-                        text.push_str(line);
-                    }
-                    text.push_str(&trunc_note);
-                    block_count += 1;
-                    if fit_k < formatted_lines.len() {
-                        break 'outer;
-                    }
-                } else {
-                    break 'outer;
-                }
+        let focus = compact::Focus::new(opts.task);
+        let mut blocks = final_files.iter().enumerate().flat_map(|(idx, (rel, ranges))| {
+            ranges.iter().enumerate().map(move |(i, &(s,e))| (i + usize::from(idx >= primary_count), rel, s, e))
+        }).collect::<Vec<_>>();
+        // Show the first range of each selected file before consuming space on additional ranges.
+        blocks.sort_by_key(|&(i, _, _, _)| i);
+        let block_size = |rel: &String, s, e| compact::formatted_size(&file_lines[rel], s, e)
+            + format!("\n## {rel}:{s}-{e}\n").len();
+        let mut demand = blocks.iter().map(|&(_, rel, s, e)| block_size(rel, s, e)).sum::<usize>();
+        let mut remaining = blocks.len();
+        for (_, rel, s, e) in blocks {
+            let lines = &file_lines[rel];
+            let available = inline_budget.saturating_sub(text.len());
+            let size = block_size(rel, s, e);
+            let budget = if demand <= available { size } else { available / remaining.min(3) };
+            demand -= size;
+            remaining -= 1;
+            let header_size = format!("\n## {rel}:{s}-{e}\n").len();
+            let preferred = explicit_ranges.get(rel).map_or(&[][..], Vec::as_slice);
+            let windows = focus.windows(lines, s, e, budget.saturating_sub(header_size), preferred);
+            let mut left = windows.len();
+            let mut spare = budget;
+            let mut shown = 0;
+            for window in windows {
+                let before = text.len();
+                let n = compact::write_window(&mut text, rel, lines, window, spare / left);
+                if n > 0 { block_count += 1; }
+                shown += n;
+                spare -= text.len() - before;
+                left -= 1;
             }
+            any_omitted |= shown < e - s + 1;
         }
 
         if any_omitted && text.len() + OMITTED_FOOTER.len() <= opts.max_total_bytes {
@@ -2874,6 +2915,27 @@ impl Workspace {
                 if added_for_seed >= MAX_AUTO_DEPS_PER_FILE {
                     break;
                 }
+            }
+        }
+    }
+}
+
+// A line selection often points into a function. Resolve dependencies only from the selected
+// body, so a narrow range in a huge function does not pull in helpers from unrelated branches.
+fn add_range_seeds(order: &[String], ranges: &HashMap<String, Vec<(usize, usize)>>,
+    entries: &HashMap<String, FileEntry>, seeds: &mut Vec<(String, Symbol)>) {
+    for file in order {
+        let (Some(entry), Some(rs)) = (entries.get(file), ranges.get(file)) else { continue };
+        for (s, e) in merge_ranges(rs.clone()) {
+            if seeds.len() >= 16 { return; }
+            if seeds.iter().any(|(f, sym)| f == file && sym.ln <= e && sym.end >= s) { continue; }
+            if let Some(sym) = entry.syms.iter()
+                .filter(|sym| sym.ln <= e && sym.end >= s && matches!(sym.kind.as_str(), "fn" | "method" | "const"))
+                .max_by_key(|sym| sym.end.min(e) - sym.ln.max(s)) {
+                let mut seed = sym.clone();
+                seed.ln = seed.ln.max(s);
+                seed.end = seed.end.min(e);
+                seeds.push((file.clone(), seed));
             }
         }
     }
@@ -3255,6 +3317,39 @@ func (b *browserBridge) status() string {
     }
 
     #[test]
+    fn compact_long_function_includes_late_branch_and_local_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = format!("fn run_task() {{\n{}    recover_failed_call(); // 关键分支\n{}}}\nfn recover_failed_call() {{ repair(); }}\n",
+            "    process();\n".repeat(120), "    process();\n".repeat(80));
+        fs::write(dir.path().join("core.rs"), src).unwrap();
+        let ws = Workspace::open(dir.path(), None, &[]).unwrap();
+        let sel = Selection { file: "core.rs".into(), symbols: vec!["run_task".into()], ..Default::default() };
+        let output = ws.assemble_compact(&[sel], &[], CompactAssembleOptions {
+            task: "分析 run_task 中 recover_failed_call 的处理", max_total_bytes: 2048, want_tests: false,
+        }).unwrap();
+        assert!(output.text.len() <= 2048);
+        for part in ["core.rs: 1-203", "1|fn run_task()", "122|    recover_failed_call(); // 关键分支",
+            "204|fn recover_failed_call() { repair(); }", "仅内联部分"] {
+            assert!(output.text.contains(part), "missing {part}: {}", output.text);
+        }
+        let whole = ws.assemble_compact(&[Selection { file: "core.rs".into(), full: true, ..Default::default() }],
+            &[], CompactAssembleOptions { task: "run_task", max_total_bytes: 9_000, want_tests: false }).unwrap();
+        assert!(whole.text.contains("90|    process();") && whole.text.contains("204|fn recover_failed_call()"));
+        assert!(!whole.text.contains("仅内联部分"));
+        let narrow = Selection { file: "core.rs".into(), start: Some(122), end: Some(122), ..Default::default() };
+        let merged = ws.assemble_compact(&[narrow.clone(), Selection {
+            file: "core.rs".into(), symbols: vec!["run_task".into()], ..Default::default()
+        }], &[], CompactAssembleOptions {
+            task: "分析 run_task", max_total_bytes: 2048, want_tests: false,
+        }).unwrap();
+        assert!(merged.text.contains("122|    recover_failed_call();"), "{}", merged.text);
+        assert!(merged.text.len() <= 2048);
+        let lyra = ws.assemble(&[narrow], &[], true).unwrap();
+        assert!(lyra.text.contains("fn recover_failed_call()"), "{}", lyra.text);
+        assert!(!lyra.text.contains("process();"));
+    }
+
+    #[test]
     fn assemble_compact_filters_tests_prioritizes_core_files_and_fits_budget() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("scripts")).unwrap();
@@ -3310,6 +3405,7 @@ func (b *browserBridge) status() string {
                 &selections,
                 &[],
                 CompactAssembleOptions {
+                    task: "",
                     max_total_bytes: 2048,
                     want_tests: false,
                 },
@@ -3328,6 +3424,7 @@ func (b *browserBridge) status() string {
                 &selections,
                 &[],
                 CompactAssembleOptions {
+                    task: "",
                     max_total_bytes: 2048,
                     want_tests: true,
                 },
