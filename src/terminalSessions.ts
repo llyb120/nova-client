@@ -17,6 +17,7 @@ import {
   findActivePendingAgyAsk,
   formatAgyPromptAfterImagePaste,
   isAgySlashUiCommand,
+  isTerminalAutoReplyBytes,
   TERMINAL_CONTROL_REPLY_GUARD_MS,
   TERMINAL_ESC_GUARD_MS,
   type AgyAskSubmissionItem,
@@ -26,13 +27,37 @@ import {
 import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
 import { isThemePref, type ThemePref } from "./themes";
+import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
 import type { AgyTurn } from "./types";
 
 export type TerminalEvent =
   | { type: "windowsPty"; build: number | null }
+  | { type: "attached"; sessionId: string; viewerId: number; primary: boolean }
+  | { type: "replay"; data: number[] }
+  | { type: "role"; primary: boolean }
   | { type: "data"; data: number[] }
   | { type: "exit"; code: number | null }
   | { type: "error"; message: string };
+export type TerminalCreateInfo = {
+  initCommand?: string;
+  altScreen?: boolean;
+  cliKind?: TerminalCliKind;
+  sessionId?: string;
+  viewerId?: number;
+  reused?: boolean;
+  primary?: boolean;
+  cols?: number;
+  rows?: number;
+};
+export type TerminalAttachInfo = {
+  sessionId: string;
+  viewerId: number;
+  primary: boolean;
+  altScreen: boolean;
+  cliKind?: TerminalCliKind;
+  cols: number;
+  rows: number;
+};
 export type TerminalCliKind = "antigravity" | "devin";
 export type TerminalRuntimeSnapshotItem = {
   id: string;
@@ -57,7 +82,7 @@ export const terminalApi = {
     initCommand?: string | null,
     allowResume?: boolean,
   ) =>
-    invoke<{ initCommand?: string; altScreen?: boolean; cliKind?: TerminalCliKind } | void>("terminal_create", {
+    invoke<TerminalCreateInfo | void>("terminal_create", {
       id,
       threadId,
       cwd,
@@ -67,9 +92,15 @@ export const terminalApi = {
       initCommand: initCommand ?? null,
       allowResume: !!allowResume,
     }),
+  /** 接上目标机上已在运行的 PTY（不重新拉起 CLI）；后端回放最近历史输出。 */
+  attach: (id: string, onEvent: Channel<TerminalEvent>) =>
+    invoke<TerminalAttachInfo>("terminal_attach", { id, onEvent }),
+  /** 只解除本视图订阅，保留对端进程。 */
+  detach: (id: string, viewerId: number) => invoke<void>("terminal_detach", { id, viewerId }),
   write: (id: string, data: number[]) => invoke<void>("terminal_write", { id, data }),
   resize: (id: string, cols: number, rows: number) => invoke<void>("terminal_resize", { id, cols, rows }),
-  ack: (id: string, bytes: number) => invoke<void>("terminal_ack", { id, bytes }),
+  ack: (id: string, bytes: number, viewerId?: number | null) =>
+    invoke<void>("terminal_ack", { id, bytes, viewerId: viewerId ?? null }),
   close: (id: string) => invoke<void>("terminal_close", { id }),
   snapshot: (checkShellChildren?: string[]) =>
     invoke<TerminalRuntimeSnapshotItem[]>("terminal_runtime_snapshot", {
@@ -510,7 +541,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   let lastUserDataCompGen = 0;
   const normalizedInit = normalizeInitCommand(options?.initCommand);
   const tab = {
-    id: crypto.randomUUID(), threadId, cwd, terminal, fit, host: document.createElement("div"),
+    id: crypto.randomUUID() as string, threadId, cwd, terminal, fit, host: document.createElement("div"),
     title, status, setStatus, error, setError, cliReady, setCliReady,
     initCommand: normalizedInit,
     effectiveInitCommand: normalizedInit,
@@ -520,6 +551,14 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     initTimer: undefined as ReturnType<typeof setTimeout> | undefined,
     opened: false, disposed: false, ready: undefined as Promise<void> | undefined,
     attached: false,
+    /// 后端分配的本视图编号；`undefined` 表示尚未拿到 `attached` 事件。
+    viewerId: undefined as number | undefined,
+    /// 启用的 PTY 是后端已有的（目标机正在跑）：绝不再注入 initCommand。
+    attachedExisting: false,
+    /// 非主视图：回放期间与平时都不应答终端查询，避免打断目标机 CLI。
+    suppressAutoReplies: false,
+    replaying: 0,
+    attachGen: 0,
     lastActiveAt: Date.now(),
     detachedAt: 0,
     cliKind: null as TerminalCliKind | null,
@@ -628,6 +667,74 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         tab.sendBytes(new TextEncoder().encode(payload));
       }, delayMs);
     },
+    adoptSessionIdentity(sessionId: string) {
+      if (!sessionId || tab.id === sessionId) return;
+      const previous = tab.id;
+      tab.id = sessionId;
+      // 临时 UUID 可能已被选为 tab 选中值，同步到后端真实 sessionId。
+      for (const group of groups.values()) {
+        if (untrack(() => group.activeId()) === previous) group.setActiveId(sessionId);
+      }
+    },
+    syncReattachedSize(cols: number, rows: number) {
+      if (tab.disposed || !tab.attached) return;
+      // 以目标机真实尺寸为基线，再按当前视口补一次 resize。
+      ptySize = { cols: cols || terminal.cols, rows: rows || terminal.rows };
+      void syncPtySize();
+    },
+    /** 统一绑定终端 channel：`attachGen` 让旧 channel 的残留帧无法乱入新视图。 */
+    bindTerminalChannel(channel: Channel<TerminalEvent>, opts?: { resetOnFirstChunk?: boolean }) {
+      tab.attachGen += 1;
+      const gen = tab.attachGen;
+      let resetPending = !!opts?.resetOnFirstChunk;
+      tab.channel = channel;
+      channel.onmessage = (event) => {
+        if (tab.disposed || gen !== tab.attachGen) return;
+        if (event.type === "windowsPty") {
+          // ConPTY repaints on resize, and older builds need different wrap handling.
+          tab.terminal.options.windowsPty = { backend: "conpty", buildNumber: event.build ?? undefined };
+        } else if (event.type === "attached") {
+          tab.adoptSessionIdentity(event.sessionId);
+          tab.viewerId = event.viewerId;
+          tab.suppressAutoReplies = !event.primary;
+        } else if (event.type === "role") {
+          tab.suppressAutoReplies = !event.primary;
+        } else if (event.type === "replay") {
+          if (resetPending) {
+            resetPending = false;
+            tab.terminal.reset();
+          }
+          // 回放不走 ack，也不触发 initCommand。
+          tab.replaying += 1;
+          tab.terminal.write(Uint8Array.from(event.data), () => {
+            tab.replaying = Math.max(0, tab.replaying - 1);
+          });
+        } else if (event.type === "data") {
+          if (resetPending) {
+            resetPending = false;
+            tab.terminal.reset();
+          }
+          const now = Date.now();
+          tab.lastOutputAt = now;
+          tab.lastActiveAt = now;
+          // xterm's streaming decoder preserves UTF-8 characters split across reads.
+          tab.terminal.write(Uint8Array.from(event.data), () => {
+            if (!tab.disposed && tab.status() !== "exited") void terminalApi.ack(tab.id, event.data.length, tab.viewerId).catch((error) => {
+              if (!tab.disposed && tab.status() !== "exited") tab.setError(String(error));
+            });
+            if (tab.effectiveInitCommand && !tab.initSent) tab.scheduleInitCommand(150);
+          });
+        } else if (event.type === "exit") {
+          tab.setCliReady(false);
+          tab.setStatus("exited");
+          tab.terminal.options.disableStdin = true;
+          tab.terminal.write(`\r\n[进程已退出，退出码 ${event.code ?? "未知"}]\r\n`);
+          if (tab.threadId) resetBriefSentRevision(tab.threadId);
+        } else {
+          tab.setError(event.message);
+        }
+      };
+    },
     async startPty(channel: Channel<TerminalEvent>): Promise<void> {
       const { cols, rows } = terminal;
       const created = await terminalApi.create(
@@ -641,6 +748,26 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         tab.allowResume,
       );
       if (tab.disposed || terminal.options.disableStdin) return;
+      if (created?.sessionId) {
+        tab.adoptSessionIdentity(created.sessionId);
+        if (typeof created.viewerId === "number") tab.viewerId = created.viewerId;
+        if (typeof created.primary === "boolean") tab.suppressAutoReplies = !created.primary;
+      }
+      if (created?.reused) {
+        // 已有 PTY：直接当运行中，绝不重发 initCommand（否则会重开 conversation 打断对端）。
+        tab.attachedExisting = true;
+        tab.effectiveInitCommand = "";
+        tab.initSent = true;
+        if (created.cliKind === "antigravity" || created.cliKind === "devin") tab.cliKind = created.cliKind;
+        if (created.altScreen && !tab.altScreen) tab.setAltScreen(true);
+        ptySize = { cols: created.cols ?? cols, rows: created.rows ?? rows };
+        tab.lastActiveAt = Date.now();
+        setStatus("running");
+        // 未挂载（headless）时不要拿 80×24 去改目标机尺寸。
+        if (tab.attached) void syncPtySize();
+        scheduleTerminalReclaim(5_000);
+        return;
+      }
       if (created && typeof created.initCommand === "string") {
         tab.effectiveInitCommand = normalizeInitCommand(created.initCommand);
       }
@@ -725,12 +852,18 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       .finally(() => { tab.queuedInput -= data.length; });
   };
   tab.sendBytes = send;
-  terminal.onData(data => send(new TextEncoder().encode(data)));
+  terminal.onData((data) => {
+    const bytes = new TextEncoder().encode(data);
+    // 次视图或回放期间的自动应答会作为裸 ESC 注入目标机 CLI stdin，直接丢弃。
+    if ((tab.replaying > 0 || tab.suppressAutoReplies) && isTerminalAutoReplyBytes(bytes)) return;
+    send(bytes);
+  });
   terminal.onBinary(data => send(Uint8Array.from(data, char => char.charCodeAt(0))));
   terminal.onResize(() => { void syncPtySize(); });
   // 响应 OSC 10（前景色）/ OSC 11（背景色）查询，让 Devin CLI 等 TUI 正确感知 Nova 当前浅/深色主题。
   terminal.parser.registerOscHandler(10, (data) => {
     if (data.trim() !== "?") return false;
+    if (tab.replaying > 0 || tab.suppressAutoReplies) return true;
     const rgb = hexColorToOscRgb(TERMINAL_THEMES[currentTerminalThemeMode()]?.foreground);
     if (!rgb) return false;
     send(new TextEncoder().encode(`\x1b]10;${rgb}\x1b\\`));
@@ -738,6 +871,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   });
   terminal.parser.registerOscHandler(11, (data) => {
     if (data.trim() !== "?") return false;
+    if (tab.replaying > 0 || tab.suppressAutoReplies) return true;
     const rgb = hexColorToOscRgb(TERMINAL_THEMES[currentTerminalThemeMode()]?.background);
     if (!rgb) return false;
     send(new TextEncoder().encode(`\x1b]11;${rgb}\x1b\\`));
@@ -992,7 +1126,11 @@ export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus 
     tab.host.remove();
   };
 }
-export async function closeTerminalTab(group: TerminalGroup, tab: TerminalTab): Promise<void> {
+export async function closeTerminalTab(
+  group: TerminalGroup,
+  tab: TerminalTab,
+  options?: { detachOnly?: boolean },
+): Promise<void> {
   if (tab.disposed) return;
   tab.disposed = true;
   if (tab.initTimer !== undefined) {
@@ -1007,7 +1145,12 @@ export async function closeTerminalTab(group: TerminalGroup, tab: TerminalTab): 
   if (tab.ready) {
     // Close during spawn must not orphan a process that has not appeared yet.
     try { await tab.ready; } catch { /* create can fail after allocation */ }
-    await terminalApi.close(tab.id);
+    if (options?.detachOnly) {
+      // 只解绑本视图：对端机器上正在跑的 CLI 必须继续活着。
+      if (tab.viewerId != null) await terminalApi.detach(tab.id, tab.viewerId).catch(() => {});
+    } else {
+      await terminalApi.close(tab.id);
+    }
   }
 }
 export async function closeTerminalGroup(key: string): Promise<void> {
@@ -1211,33 +1354,7 @@ function activeThreadTerminalTab(threadId: string): TerminalTab | undefined {
 export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
   if (tab.ready) return tab.ready;
   const channel = new Channel<TerminalEvent>();
-  tab.channel = channel;
-  channel.onmessage = (event) => {
-    if (tab.disposed) return;
-    if (event.type === "windowsPty") {
-      // ConPTY repaints on resize, and older builds need different wrap handling.
-      tab.terminal.options.windowsPty = { backend: "conpty", buildNumber: event.build ?? undefined };
-    } else if (event.type === "data") {
-      const now = Date.now();
-      tab.lastOutputAt = now;
-      tab.lastActiveAt = now;
-      // xterm's streaming decoder preserves UTF-8 characters split across reads.
-      tab.terminal.write(Uint8Array.from(event.data), () => {
-        if (!tab.disposed && tab.status() !== "exited") void terminalApi.ack(tab.id, event.data.length).catch((error) => {
-          if (!tab.disposed && tab.status() !== "exited") tab.setError(String(error));
-        });
-        if (tab.effectiveInitCommand && !tab.initSent) tab.scheduleInitCommand(150);
-      });
-    } else if (event.type === "exit") {
-      tab.setCliReady(false);
-      tab.setStatus("exited");
-      tab.terminal.options.disableStdin = true;
-      tab.terminal.write(`\r\n[进程已退出，退出码 ${event.code ?? "未知"}]\r\n`);
-      if (tab.threadId) resetBriefSentRevision(tab.threadId);
-    } else {
-      tab.setError(event.message);
-    }
-  };
+  tab.bindTerminalChannel(channel);
   tab.ready = tab.startPty(channel).catch((error) => {
     if (!tab.disposed) {
       tab.setCliReady(false);
@@ -1251,13 +1368,13 @@ export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
   return tab.ready;
 }
 
-async function waitForAgyIdleOrTimeout(
+function waitForAgyIdleOrTimeout(
   threadId: string,
-  sessionId: string,
   tab: TerminalTab,
   timeoutMs = 45_000,
-): Promise<boolean> {
-  return await new Promise<boolean>((resolve) => {
+): { promise: Promise<boolean>; cancel: (ok?: boolean) => void } {
+  let cancel: (ok?: boolean) => void = () => {};
+  const promise = new Promise<boolean>((resolve) => {
     let settled = false;
     let disposeFn: (() => void) | undefined;
     const finish = (ok: boolean) => {
@@ -1268,6 +1385,7 @@ async function waitForAgyIdleOrTimeout(
       disposeFn?.();
       resolve(ok);
     };
+    cancel = (ok = true) => finish(ok);
     const timer = window.setTimeout(() => finish(tab.status() === "running" && !tab.disposed), timeoutMs);
     const statusPoll = window.setInterval(() => {
       const status = tab.status();
@@ -1275,7 +1393,8 @@ async function waitForAgyIdleOrTimeout(
     }, 100);
     void listen<{ threadId: string; sessionId: string; state: string }>("terminal:agy-state", (event) => {
       if (event.payload.threadId !== threadId) return;
-      if (event.payload.sessionId !== sessionId) return;
+      // 动态读 tab.id：复用的 PTY 会把它从临时 UUID 改成目标机的真实 sessionId。
+      if (event.payload.sessionId !== tab.id) return;
       if (event.payload.state === "idle") finish(true);
       else if (event.payload.state === "error") finish(false);
     })
@@ -1285,6 +1404,7 @@ async function waitForAgyIdleOrTimeout(
       })
       .catch(() => finish(false));
   });
+  return { promise, cancel };
 }
 
 /** 远程向反重力 CLI 终端会话发送提示词（未启动 PTY 时先在后台无界面拉起并等待空闲）。 */
@@ -1300,6 +1420,7 @@ export async function dispatchRemoteTerminalSend(
   let tab = activeThreadTerminalTab(threadId);
   const spawnedHere = !tab;
   let idlePromise: Promise<boolean> | undefined;
+  let cancelIdleWait: ((ok?: boolean) => void) | undefined;
   if (!tab) {
     // 若先前远程中止蜂群或进程异常退出留下了 exited/error 旧标签，先清理它，
     // 避免 WorkspaceTerminal（默认挂载 group.tabs()[0]）一直停留在旧的已退出标签上。
@@ -1310,13 +1431,26 @@ export async function dispatchRemoteTerminalSend(
       await closeTerminalTab(group, stale).catch(() => {});
     }
     tab = createTerminalTab(group, threadId, safeCwd, { allowResume: true, fontSize });
-    idlePromise = waitForAgyIdleOrTimeout(threadId, tab.id, tab, 45_000);
+    const idle = waitForAgyIdleOrTimeout(threadId, tab, 45_000);
+    idlePromise = idle.promise;
+    cancelIdleWait = idle.cancel;
   }
   await ensureTerminalTabStarted(tab);
   if (tab.disposed || tab.status() !== "running") {
     throw new Error(tab.error() || "CLI 终端启动失败");
   }
   if (spawnedHere && idlePromise) {
+    if (tab.attachedExisting) {
+      // 复用的 PTY 可能早已发过启动空闲事件，直接查当前态，不死等 45s。
+      try {
+        const live = await api.getTerminalCliState(threadId, tab.id);
+        const ready = !!live && (!!live.phase || live.coordinatorBusy || (live.taskCount ?? 0) > 0);
+        // 短路前先清掉 45s 定时器、100ms 轮询与 terminal:agy-state 监听。
+        if (ready) cancelIdleWait?.();
+      } catch {
+        // 查不到就继续等启动空闲事件
+      }
+    }
     const idleReady = await idlePromise;
     if (!idleReady) {
       throw new Error(tab.error() || "终端 CLI 尚未就绪");
@@ -1653,7 +1787,9 @@ export async function reclaimIdleTerminals(policy?: TerminalReclaimPolicy): Prom
       if (!victimSet.has(tab.id) || tab.disposed || tab.attached || tab.host.isConnected) continue;
       if (isThreadGuardedFromReclaim(tab.threadId)) continue;
       try {
-        await closeTerminalTab(group, tab);
+        await closeTerminalTab(group, tab, {
+          detachOnly: isStarlinkActive() || tab.attachedExisting,
+        });
         closed.push(tab.id);
       } catch {
         // 忽略并发已关闭错误
@@ -1672,6 +1808,49 @@ function findTerminalTabById(sessionId: string): TerminalTab | undefined {
     }
   }
   return undefined;
+}
+
+/** Starlink 断线重连后把运行中的标签重新挂回目标机 PTY，并回放历史输出。 */
+function reattachRunningTerminals(): void {
+  for (const group of groups.values()) {
+    for (const tab of untrack(() => group.tabs())) {
+      if (tab.disposed || !tab.ready || untrack(tab.status) !== "running") continue;
+      const channel = new Channel<TerminalEvent>();
+      tab.bindTerminalChannel(channel, { resetOnFirstChunk: true });
+      // 连续两次重连时，旧请求的回调不能影响已由新 channel 接手的标签。
+      const gen = tab.attachGen;
+      void terminalApi
+        .attach(tab.id, channel)
+        .then((info) => {
+          if (tab.disposed || gen !== tab.attachGen) return;
+          tab.attachedExisting = true;
+          tab.adoptSessionIdentity(info.sessionId);
+          tab.viewerId = info.viewerId;
+          tab.suppressAutoReplies = !info.primary;
+          // 重连后 CLI 早已启动，绝不能再注入 initCommand。
+          tab.initSent = true;
+          tab.effectiveInitCommand = "";
+          if (info.cliKind === "antigravity" || info.cliKind === "devin") tab.cliKind = info.cliKind;
+          if (info.altScreen && !tab.altScreen) tab.setAltScreen(true);
+          tab.syncReattachedSize(info.cols, info.rows);
+        })
+        .catch((error) => {
+          if (tab.disposed || gen !== tab.attachGen) return;
+          // 瞬态错误（重连中/超时）只保留 running，等下一次重连；只有后端明确说会话没了才判 exited。
+          if (!isTerminalGoneError(error)) return;
+          tab.setCliReady(false);
+          tab.setStatus("exited");
+          tab.terminal.options.disableStdin = true;
+          tab.terminal.write("\r\n[进程已退出]\r\n");
+        });
+    }
+  }
+}
+
+/** 只有后端明确表示会话不存在/已关闭/已退出时，才把标签永久标成 exited。 */
+function isTerminalGoneError(error: unknown): boolean {
+  const text = String((error as { message?: string } | undefined)?.message ?? error ?? "");
+  return /终端已关闭|终端已退出/.test(text);
 }
 
 if (typeof window !== "undefined") {
@@ -1708,6 +1887,11 @@ if (typeof window !== "undefined") {
   reclaimIntervalTimer = setInterval(() => {
     void reclaimIdleTerminals();
   }, TERMINAL_RECLAIM_INTERVAL_MS);
+  try {
+    onStarlinkReconnected(reattachRunningTerminals);
+  } catch {
+    // 非 Starlink 环境忽略
+  }
   window.addEventListener("pagehide", () => {
     if (reclaimDebounceTimer !== undefined) {
       clearTimeout(reclaimDebounceTimer);
@@ -1717,6 +1901,11 @@ if (typeof window !== "undefined") {
       clearInterval(reclaimIntervalTimer);
       reclaimIntervalTimer = undefined;
     }
-    for (const group of groups.values()) for (const tab of group.tabs()) void closeTerminalTab(group, tab).catch(() => {});
+    for (const group of groups.values())
+      for (const tab of group.tabs())
+        void closeTerminalTab(group, tab, {
+          // 关窗/重载/断开 Starlink 都不得杀掉目标机正在展示的 CLI。
+          detachOnly: isStarlinkActive() || tab.attachedExisting,
+        }).catch(() => {});
   });
 }

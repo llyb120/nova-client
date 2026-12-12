@@ -5,7 +5,7 @@ use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, Master
 use regex::Regex;
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -16,6 +16,11 @@ use std::{
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State, Webview};
 const MAX_TERMINALS: usize = 32;
 const OUTPUT_WINDOW: usize = 128 * 1024;
+/// 供新附着视图回放的历史输出上限；`agy` 等 TUI 靠它重绘当前帧。
+const REPLAY_BUFFER_BYTES: usize = 256 * 1024;
+const REPLAY_CHUNK_BYTES: usize = 32 * 1024;
+/// 次级视图积压超过该值说明对端已卡死（Starlink WS 队列快满），直接解除订阅。
+const SECONDARY_MAX_PENDING: usize = 2 * 1024 * 1024;
 const INPUT_LIMIT: usize = 64 * 1024;
 const WATCHER_ACTIVE_POLL_MS: u64 = 250;
 const WATCHER_IDLE_POLL_MS: u64 = 1500;
@@ -40,24 +45,64 @@ pub enum TerminalEvent {
     Error {
         message: String,
     },
+    /// 视图已挂上会话：随后才是 `Replay`（历史）与持续 `Data`。
+    Attached {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "viewerId")]
+        viewer_id: u64,
+        primary: bool,
+    },
+    Replay {
+        data: Vec<u8>,
+    },
+    /// 主视图易主（原主视图断开或退出）时通知新的 `subscribers[0]`。
+    Role {
+        primary: bool,
+    },
 }
-#[derive(Default)]
-struct Flow {
+
+struct OutputSubscriber {
+    viewer_id: u64,
+    channel_id: Option<u32>,
     pending: usize,
+    send: Box<dyn Fn(TerminalEvent) -> Result<(), String> + Send + Sync>,
+}
+
+/// 单个锁保护输出背压、回放缓冲与订阅者列表：附着/广播/确认三者的原子性靠它保证。
+struct OutputHub {
     closed: bool,
     reaped: bool,
+    next_viewer_id: u64,
+    replay: VecDeque<u8>,
+    subscribers: Vec<OutputSubscriber>,
 }
+
+impl Default for OutputHub {
+    fn default() -> Self {
+        Self {
+            closed: false,
+            reaped: false,
+            next_viewer_id: 1,
+            replay: VecDeque::new(),
+            subscribers: Vec::new(),
+        }
+    }
+}
+
 pub(crate) struct Session {
     thread_id: Option<String>,
     cli_kind: Option<TerminalCliKind>,
+    alt_screen: bool,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     last_activity_ms: AtomicI64,
     watcher_notify: tokio::sync::Notify,
-    flow: Mutex<Flow>,
+    output: Mutex<OutputHub>,
     ready: Condvar,
+    size: Mutex<(u16, u16)>,
 }
 impl Session {
     fn touch_activity(&self) {
@@ -74,16 +119,16 @@ impl Session {
             .max(0) as u64
     }
     fn stop(&self) {
-        let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
-        if flow.closed {
+        let mut hub = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        if hub.closed {
             return;
         }
-        flow.closed = true;
-        let reaped = flow.reaped;
+        hub.closed = true;
+        let reaped = hub.reaped;
         self.ready.notify_all();
         // The output thread must drain while process termination/ConPTY close
         // runs. Never hold its flow-control mutex across blocking OS calls.
-        drop(flow);
+        drop(hub);
         self.watcher_notify.notify_waiters();
         if !reaped {
             if let Some(pid) = self.pid {
@@ -102,17 +147,102 @@ impl Session {
         let _ = writer.write_all(b"\x1b[1;1R").and_then(|_| writer.flush());
     }
     fn finish(&self) {
-        self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.output.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         self.ready.notify_all();
         self.watcher_notify.notify_waiters();
     }
-    fn acknowledge(&self, bytes: usize) {
-        let mut flow = self.flow.lock().unwrap_or_else(|e| e.into_inner());
-        flow.pending = flow.pending.saturating_sub(bytes);
+    fn acknowledge(&self, viewer_id: Option<u64>, bytes: usize) {
+        let mut hub = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let target = match viewer_id {
+            Some(id) => hub.subscribers.iter_mut().find(|s| s.viewer_id == id),
+            None => hub.subscribers.first_mut(),
+        };
+        if let Some(sub) = target {
+            sub.pending = sub.pending.saturating_sub(bytes);
+        }
+        drop(hub);
         self.ready.notify_all();
     }
     pub(crate) fn is_closed(&self) -> bool {
-        self.flow.lock().unwrap_or_else(|e| e.into_inner()).closed
+        self.output.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+    fn current_size(&self) -> (u16, u16) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn set_size(&self, cols: u16, rows: u16) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = (cols, rows);
+    }
+    /// 把新视图原子地接上会话：`Attached` + 历史 `Replay` 必须在同一次持锁内完成，
+    /// 否则并发读线程的新输出会插到历史之前，造成乱序或丢帧。
+    fn attach(
+        &self,
+        session_id: &str,
+        channel_id: Option<u32>,
+        send: Box<dyn Fn(TerminalEvent) -> Result<(), String> + Send + Sync>,
+    ) -> Result<(u64, bool), String> {
+        let mut hub = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        if hub.closed {
+            return Err("终端已退出".into());
+        }
+        let viewer_id = hub.next_viewer_id;
+        hub.next_viewer_id = hub.next_viewer_id.saturating_add(1);
+        let primary = hub.subscribers.is_empty();
+        #[cfg(windows)]
+        send(TerminalEvent::WindowsPty {
+            build: conpty_build_number(),
+        })?;
+        send(TerminalEvent::Attached {
+            session_id: session_id.to_string(),
+            viewer_id,
+            primary,
+        })?;
+        if !hub.replay.is_empty() {
+            let replay: Vec<u8> = hub.replay.iter().copied().collect();
+            for chunk in replay.chunks(REPLAY_CHUNK_BYTES) {
+                send(TerminalEvent::Replay {
+                    data: chunk.to_vec(),
+                })?;
+            }
+        }
+        hub.subscribers.push(OutputSubscriber {
+            viewer_id,
+            channel_id,
+            pending: 0,
+            send,
+        });
+        drop(hub);
+        self.ready.notify_all();
+        Ok((viewer_id, primary))
+    }
+    fn detach_matching(&self, matches: impl Fn(&OutputSubscriber) -> bool) {
+        let mut hub = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let was_primary = hub.subscribers.first().is_some_and(&matches);
+        let before = hub.subscribers.len();
+        hub.subscribers.retain(|sub| !matches(sub));
+        if hub.subscribers.len() != before && was_primary {
+            if let Some(next) = hub.subscribers.first() {
+                let _ = (next.send)(TerminalEvent::Role { primary: true });
+            }
+        }
+        drop(hub);
+        self.ready.notify_all();
+    }
+    fn detach_viewer(&self, viewer_id: u64) {
+        self.detach_matching(|sub| sub.viewer_id == viewer_id);
+    }
+    fn detach_by_channel_ids(&self, channel_ids: &HashSet<u32>) {
+        self.detach_matching(|sub| sub.channel_id.is_some_and(|id| channel_ids.contains(&id)));
+    }
+    fn broadcast(&self, event: TerminalEvent, clear: bool) {
+        let mut hub = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        for sub in &hub.subscribers {
+            let _ = (sub.send)(event.clone());
+        }
+        if clear {
+            hub.subscribers.clear();
+        }
+        drop(hub);
+        self.ready.notify_all();
     }
     pub(crate) fn write_bytes(&self, data: &[u8]) -> Result<(), String> {
         if self.is_closed() {
@@ -132,7 +262,7 @@ impl Session {
 fn wait_for_exit(mut child: Box<dyn Child + Send + Sync>, session: &Session) -> Option<u32> {
     let code = child.wait().ok().map(|status| status.exit_code());
     session
-        .flow
+        .output
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reaped = true;
@@ -286,8 +416,47 @@ fn select_callback_pty<'a>(live: impl Iterator<Item = &'a str>, origin: Option<&
 pub struct TerminalManager {
     sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     agy_states: Arc<Mutex<HashMap<String, AgySessionState>>>,
+    /// 同一 thread 的 terminal_create 串行化：避免并发重复拉起 `agy --resume`。
+    creating_threads: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 impl TerminalManager {
+    async fn lock_thread_create(&self, thread_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.creating_threads.lock().unwrap_or_else(|e| e.into_inner());
+            gates
+                .entry(thread_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        gate.lock_owned().await
+    }
+    fn find_live_session_for_thread(&self, thread_id: &str) -> Option<(String, Arc<Session>)> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .find(|(_, s)| s.thread_id.as_deref() == Some(thread_id) && !s.is_closed())
+            .map(|(id, s)| (id.clone(), s.clone()))
+    }
+    /// Starlink 远端断开时解除对应 channel 的订阅，让回放缓冲继续供重连使用。
+    pub fn detach_by_channel_ids(&self, channel_ids: &[u32]) {
+        if channel_ids.is_empty() {
+            return;
+        }
+        let ids: HashSet<u32> = channel_ids.iter().copied().collect();
+        let sessions: Vec<Arc<Session>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for session in sessions {
+            session.detach_by_channel_ids(&ids);
+        }
+    }
+    pub fn detach_viewer(&self, id: &str, viewer_id: u64) -> Result<(), String> {
+        self.get(id)?.detach_viewer(viewer_id);
+        Ok(())
+    }
     pub fn is_thread_running(&self, thread_id: &str) -> bool {
         let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
         states
@@ -725,6 +894,32 @@ pub struct TerminalCreateResult {
     /// 可自动 `--resume` 续聊的托管 CLI 类型（`"antigravity"` / `"devin"`），普通 Shell 为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer_id: Option<u64>,
+    /// 复用了已在该会话上运行的 PTY（未重新拉起 CLI）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalAttachResult {
+    pub session_id: String,
+    pub viewer_id: u64,
+    pub primary: bool,
+    pub alt_screen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_kind: Option<&'static str>,
+    pub cols: u16,
+    pub rows: u16,
 }
 
 const AGY_LOG_ENV_VAR: &str = "NOVA_AGY_LOG_FILE";
@@ -5976,9 +6171,9 @@ fn start<F>(
     send: F,
 ) -> Result<(), String>
 where
-    F: Fn(TerminalEvent) -> Result<(), String> + Send + 'static,
+    F: Fn(TerminalEvent) -> Result<(), String> + Send + Sync + 'static,
 {
-    start_with_kind(manager, id, thread_id, None, command, size, send)
+    start_with_kind(manager, id, thread_id, None, false, command, size, None, send)
 }
 
 fn start_with_kind<F>(
@@ -5986,18 +6181,15 @@ fn start_with_kind<F>(
     id: String,
     thread_id: Option<String>,
     cli_kind: Option<TerminalCliKind>,
+    alt_screen: bool,
     command: CommandBuilder,
     size: PtySize,
+    channel_id: Option<u32>,
     send: F,
 ) -> Result<(), String>
 where
-    F: Fn(TerminalEvent) -> Result<(), String> + Send + 'static,
+    F: Fn(TerminalEvent) -> Result<(), String> + Send + Sync + 'static,
 {
-    // The channel must configure xterm before any ConPTY output can arrive.
-    #[cfg(windows)]
-    send(TerminalEvent::WindowsPty {
-        build: conpty_build_number(),
-    })?;
     let mut sessions = manager.sessions.lock().map_err(|e| e.to_string())?;
     if sessions.contains_key(&id) {
         return Err("终端标识已存在".into());
@@ -6023,17 +6215,26 @@ where
     let session = Arc::new(Session {
         thread_id,
         cli_kind,
+        alt_screen,
         master: Mutex::new(Some(pair.master)),
         writer: Mutex::new(writer),
         killer: Mutex::new(child.clone_killer()),
         pid,
         last_activity_ms: AtomicI64::new(crate::threads::now_ms()),
         watcher_notify: tokio::sync::Notify::new(),
-        flow: Mutex::new(Flow::default()),
+        output: Mutex::new(OutputHub::default()),
         ready: Condvar::new(),
+        size: Mutex::new((size.cols, size.rows)),
     });
     sessions.insert(id.clone(), session.clone());
     drop(sessions);
+    // 首视图必须在读线程启动前接上：`WindowsPty` 要先于任何输出送达前端。
+    if let Err(error) = session.attach(&id, channel_id, Box::new(send)) {
+        session.stop();
+        let _ = child.wait();
+        manager.close(&id)?;
+        return Err(error);
+    }
     let (exit_tx, exit_rx) = std::sync::mpsc::channel();
     let live = session.clone();
     let cleanup = manager.clone();
@@ -6045,11 +6246,16 @@ where
             #[cfg(windows)]
             let mut cursor_query = 0usize;
             loop {
-                let mut flow = live.flow.lock().unwrap_or_else(|e| e.into_inner());
-                while !flow.closed && flow.pending >= OUTPUT_WINDOW {
-                    flow = live.ready.wait(flow).unwrap_or_else(|e| e.into_inner());
+                let mut hub = live.output.lock().unwrap_or_else(|e| e.into_inner());
+                // 无订阅者（如 Starlink 断网）也继续读入回放缓冲，让 CLI 照常跑；
+                // 多订阅者时采用“全员都满才停”，慢视图不会卡住快视图。
+                while !hub.closed
+                    && !hub.subscribers.is_empty()
+                    && hub.subscribers.iter().all(|s| s.pending >= OUTPUT_WINDOW)
+                {
+                    hub = live.ready.wait(hub).unwrap_or_else(|e| e.into_inner());
                 }
-                drop(flow); // Closed sessions still drain output so ConPTY can finish.
+                drop(hub); // Closed sessions still drain output so ConPTY can finish.
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => {
@@ -6070,25 +6276,57 @@ where
                                 cursor_query = usize::from(byte == 0x1b);
                             }
                         }
-                        let mut flow = live.flow.lock().unwrap_or_else(|e| e.into_inner());
-                        if flow.closed {
-                            drop(flow);
+                        let mut hub = live.output.lock().unwrap_or_else(|e| e.into_inner());
+                        if hub.closed {
+                            drop(hub);
                             #[cfg(windows)]
                             if queried_cursor {
                                 live.finish_cursor_handshake();
                             }
                             continue;
                         }
-                        flow.pending += count;
-                        drop(flow);
-                        live.touch_activity();
-                        if send(TerminalEvent::Data {
-                            data: buffer[..count].to_vec(),
-                        })
-                        .is_err()
-                        {
-                            live.stop();
+                        hub.replay.extend(buffer[..count].iter().copied());
+                        let excess = hub.replay.len().saturating_sub(REPLAY_BUFFER_BYTES);
+                        if excess > 0 {
+                            hub.replay.drain(..excess);
                         }
+                        let multi = hub.subscribers.len() > 1;
+                        let mut removed = false;
+                        let mut index = 0;
+                        while index < hub.subscribers.len() {
+                            let delivered = {
+                                let sub = &hub.subscribers[index];
+                                // 积压失控的视图直接摘掉，不让它掩埋 Starlink WS 发送队列。
+                                if multi && sub.pending >= SECONDARY_MAX_PENDING {
+                                    false
+                                } else {
+                                    (sub.send)(TerminalEvent::Data {
+                                        data: buffer[..count].to_vec(),
+                                    })
+                                    .is_ok()
+                                }
+                            };
+                            if delivered {
+                                let sub = &mut hub.subscribers[index];
+                                sub.pending = sub.pending.saturating_add(count);
+                                index += 1;
+                                continue;
+                            }
+                            // 单个视图写失败只摘掉它自己：绝不因前端断开就杀掉机器上正在跑的 CLI。
+                            let was_primary = index == 0;
+                            hub.subscribers.remove(index);
+                            removed = true;
+                            if was_primary {
+                                if let Some(next) = hub.subscribers.first() {
+                                    let _ = (next.send)(TerminalEvent::Role { primary: true });
+                                }
+                            }
+                        }
+                        drop(hub);
+                        if removed {
+                            live.ready.notify_all();
+                        }
+                        live.touch_activity();
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) if cfg!(unix) && error.raw_os_error() == Some(5) => break,
@@ -6098,9 +6336,9 @@ where
                         break
                     }
                     Err(error) => {
-                        let _ = send(TerminalEvent::Error {
+                        live.broadcast(TerminalEvent::Error {
                             message: error.to_string(),
-                        });
+                        }, false);
                         live.stop();
                         break;
                     }
@@ -6112,7 +6350,7 @@ where
             if let Ok(mut all) = cleanup.sessions.lock() {
                 all.remove(&thread_id);
             }
-            let _ = send(TerminalEvent::Exit { code });
+            live.broadcast(TerminalEvent::Exit { code }, true);
         });
     if let Err(error) = spawned {
         session.stop();
@@ -6158,6 +6396,37 @@ pub async fn terminal_create(
     require_main(&webview)?;
     uuid::Uuid::parse_str(&id).map_err(|_| "无效的终端标识")?;
     let size = size(cols, rows)?;
+    let channel_id = Some(on_event.id());
+    // 同一 thread 的创建串行化；已有存活 PTY 时只接上新视图，绝不重复拉起 `agy --resume`。
+    let _create_guard = match thread_id.as_deref() {
+        Some(tid) => Some(manager.lock_thread_create(tid).await),
+        None => None,
+    };
+    if let Some(tid) = thread_id.as_deref() {
+        if let Some((existing_id, existing_session)) = manager.find_live_session_for_thread(tid) {
+            let (cur_cols, cur_rows) = existing_session.current_size();
+            let viewer = on_event.clone();
+            let target = existing_id.clone();
+            if let Ok((viewer_id, primary)) = existing_session.attach(
+                &target,
+                Some(viewer.id()),
+                Box::new(move |event| viewer.send(event).map_err(|e| e.to_string())),
+            ) {
+                return Ok(TerminalCreateResult {
+                    init_command: None,
+                    alt_screen: existing_session.alt_screen,
+                    cli_kind: existing_session.cli_kind.map(TerminalCliKind::as_str),
+                    session_id: Some(existing_id),
+                    viewer_id: Some(viewer_id),
+                    reused: true,
+                    primary,
+                    cols: Some(cur_cols),
+                    rows: Some(cur_rows),
+                });
+            }
+        }
+    }
+    let session_id = id.clone();
     let cwd = match thread_id.as_deref() {
         Some(id) => crate::workspace_files::root(&state, id)?,
         None => match cwd.filter(|p| !p.trim().is_empty()) {
@@ -6358,6 +6627,7 @@ pub async fn terminal_create(
         let model_for_spawn = agy_model.clone();
         let automation_for_spawn = automation_endpoint.clone();
         let orchestrator_ctx_for_spawn = orchestrator_context.clone();
+        let alt_screen = effective_settings.is_some();
         tauri::async_runtime::spawn_blocking(move || {
             let mut command = agy_command(
                 &program,
@@ -6381,15 +6651,16 @@ pub async fn terminal_create(
                 id_for_spawn,
                 thread_id_for_spawn,
                 Some(TerminalCliKind::Antigravity),
+                alt_screen,
                 command,
                 size,
+                channel_id,
                 move |event| on_event.send(event).map_err(|e| e.to_string()),
             )
         })
         .await
         .map_err(|e| e.to_string())??;
 
-        let alt_screen = effective_settings.is_some();
         if let Some(tid) = thread_id {
             let bind_conversation = allow_resume.unwrap_or(false) || !has_saved_agy_id;
             let expect_model_override = agy_model.is_some();
@@ -6422,6 +6693,12 @@ pub async fn terminal_create(
             init_command: None,
             alt_screen,
             cli_kind: Some(TerminalCliKind::Antigravity.as_str()),
+            session_id: Some(session_id),
+            viewer_id: Some(1),
+            reused: false,
+            primary: true,
+            cols: Some(size.cols),
+            rows: Some(size.rows),
         });
     }
 
@@ -6460,8 +6737,10 @@ pub async fn terminal_create(
                 id_for_spawn,
                 thread_id_for_spawn,
                 Some(TerminalCliKind::Devin),
+                false,
                 command,
                 size,
+                channel_id,
                 move |event| on_event.send(event).map_err(|e| e.to_string()),
             )
         })
@@ -6499,6 +6778,12 @@ pub async fn terminal_create(
             init_command: None,
             alt_screen: false,
             cli_kind: Some(TerminalCliKind::Devin.as_str()),
+            session_id: Some(session_id),
+            viewer_id: Some(1),
+            reused: false,
+            primary: true,
+            cols: Some(size.cols),
+            rows: Some(size.rows),
         });
     }
 
@@ -6581,6 +6866,7 @@ pub async fn terminal_create(
     let automation_for_spawn = automation_endpoint.clone();
     let orchestrator_ctx_for_spawn = orchestrator_context.clone();
     let cwd_for_spawn = cwd.clone();
+    let alt_screen = agy_settings_path.is_some();
     let shell_spawn_result = tauri::async_runtime::spawn_blocking(move || {
         let mut command = shell_command(&shell, &args, &cwd_for_spawn)?;
         apply_terminal_env(&mut command, env_cli_kind);
@@ -6619,8 +6905,10 @@ pub async fn terminal_create(
             id_for_spawn,
             thread_id_for_spawn,
             shell_cli_kind,
+            alt_screen,
             command,
             size,
+            channel_id,
             move |event| on_event.send(event).map_err(|e| e.to_string()),
         )
     })
@@ -6634,7 +6922,6 @@ pub async fn terminal_create(
         return Err(err);
     }
 
-    let alt_screen = agy_settings_path.is_some();
     if let (Some(tid), Some(log_path)) = (thread_id.as_ref(), agy_log_path) {
         let bind_conversation = allow_resume.unwrap_or(false) || !has_saved_agy_id;
         let expect_model_override = effective_init
@@ -6681,6 +6968,12 @@ pub async fn terminal_create(
         init_command: effective_init,
         alt_screen,
         cli_kind: shell_cli_kind.map(TerminalCliKind::as_str),
+        session_id: Some(session_id),
+        viewer_id: Some(1),
+        reused: false,
+        primary: true,
+        cols: Some(size.cols),
+        rows: Some(size.rows),
     })
 }
 #[tauri::command]
@@ -6725,7 +7018,9 @@ pub async fn terminal_resize(
             .as_ref()
             .ok_or("终端已退出")?
             .resize(size)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        session.set_size(size.cols, size.rows);
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -6736,11 +7031,64 @@ pub fn terminal_ack(
     manager: State<'_, TerminalManager>,
     id: String,
     bytes: usize,
+    viewer_id: Option<u64>,
 ) -> Result<(), String> {
     require_main(&webview)?;
     if let Ok(session) = manager.get(&id) {
-        session.acknowledge(bytes.min(OUTPUT_WINDOW));
+        session.acknowledge(viewer_id, bytes.min(OUTPUT_WINDOW));
     }
+    Ok(())
+}
+/// 把另一次前端（如 Starlink 重连、第二个窗口）接到已在运行的 PTY 上并回放历史输出。
+#[tauri::command]
+pub async fn terminal_attach(
+    webview: Webview,
+    manager: State<'_, TerminalManager>,
+    id: String,
+    on_event: Channel<TerminalEvent>,
+) -> Result<TerminalAttachResult, String> {
+    require_main(&webview)?;
+    let session = manager.get(&id)?;
+    let (cols, rows) = session.current_size();
+    let alt_screen = session.alt_screen;
+    let cli_kind = session.cli_kind.map(TerminalCliKind::as_str);
+    let session_id = id.clone();
+    let channel_id = Some(on_event.id());
+    let (viewer_id, primary) = tauri::async_runtime::spawn_blocking(move || {
+        session.attach(
+            &session_id,
+            channel_id,
+            Box::new(move |event| on_event.send(event).map_err(|e| e.to_string())),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(TerminalAttachResult {
+        session_id: id,
+        viewer_id,
+        primary,
+        alt_screen,
+        cli_kind,
+        cols,
+        rows,
+    })
+}
+/// 只解除当前视图的订阅，保留对端机器上的 PTY。
+#[tauri::command]
+pub async fn terminal_detach(
+    webview: Webview,
+    manager: State<'_, TerminalManager>,
+    id: String,
+    viewer_id: u64,
+) -> Result<(), String> {
+    require_main(&webview)?;
+    let manager = manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // 与 terminal_ack / terminal_close 一致：会话刚好退出时不报无意义的错。
+        let _ = manager.detach_viewer(&id, viewer_id);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 #[tauri::command]
@@ -8936,11 +9284,11 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             let event = rx.recv_timeout(std::time::Duration::from_secs(20));
             if event.is_err() {
                 if let Ok(session) = manager.get(id) {
-                    let flow = session.flow.lock().unwrap();
+                    let hub = session.output.lock().unwrap();
                     eprintln!(
                         "PTY timeout: closed={}, reaped={}, output={:?}",
-                        flow.closed,
-                        flow.reaped,
+                        hub.closed,
+                        hub.reaped,
                         String::from_utf8_lossy(&output)
                     );
                 }
@@ -8951,7 +9299,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                 TerminalEvent::WindowsPty { .. } => assert!(output.is_empty()),
                 TerminalEvent::Data { data } => {
                     if let Ok(session) = manager.get(id) {
-                        session.acknowledge(data.len());
+                        session.acknowledge(None, data.len());
                     }
                     let previous_len = output.len();
                     output.extend(data);
@@ -8973,6 +9321,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                     }
                 }
                 TerminalEvent::Error { message } => panic!("{message}"),
+                TerminalEvent::Attached { .. } | TerminalEvent::Replay { .. } | TerminalEvent::Role { .. } => {}
                 TerminalEvent::Exit { code } => {
                     return (String::from_utf8_lossy(&output).into_owned(), code)
                 }
@@ -9022,6 +9371,201 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             assert!(output.contains(dir.path().to_str().unwrap()), "{output:?}");
         }
     }
+
+    fn recv_text(
+        session: &Session,
+        rx: &std::sync::mpsc::Receiver<TerminalEvent>,
+        needle: &str,
+        timeout: std::time::Duration,
+    ) -> String {
+        let mut text = Vec::new();
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(TerminalEvent::Data { data }) => {
+                    let previous_len = text.len();
+                    text.extend(data);
+                    // ConPTY 等继承光标位置应答；测试里没有 xterm，必须自己回答。
+                    // Retain the tail so a query split across reads is still seen.
+                    let queries = text[previous_len.saturating_sub(3)..]
+                        .windows(4)
+                        .filter(|bytes| *bytes == b"\x1b[6n")
+                        .count();
+                    if queries > 0 {
+                        let mut writer = session.writer.lock().unwrap();
+                        for _ in 0..queries {
+                            writer.write_all(b"\x1b[1;1R").unwrap();
+                        }
+                        writer.flush().unwrap();
+                    }
+                    let rendered = String::from_utf8_lossy(&text);
+                    if rendered.contains(needle) {
+                        return rendered.into_owned();
+                    }
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+        }
+        panic!(
+            "PTY 未在超时内输出 {needle}: {:?}",
+            String::from_utf8_lossy(&text)
+        );
+    }
+
+    fn spawn_shell(thread_id: Option<String>) -> (TerminalManager, String, std::sync::mpsc::Receiver<TerminalEvent>) {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let manager = TerminalManager::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        start(
+            manager.clone(),
+            id.clone(),
+            thread_id,
+            shell_command(shell, &[], dir.path()).unwrap(),
+            size(80, 24).unwrap(),
+            move |event| tx.send(event).map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        drop(dir);
+        (manager, id, rx)
+    }
+
+    #[test]
+    fn attaching_a_second_viewer_replays_history_and_promotes_it_on_primary_detach() {
+        let (manager, id, rx) = spawn_shell(Some("thread-attach".into()));
+        let session = manager.get(&id).unwrap();
+        session.write_bytes(b"echo nova-attach-probe\r").unwrap();
+        recv_text(&session, &rx, "nova-attach-probe", std::time::Duration::from_secs(20));
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let (viewer_id, primary) = session
+            .attach(
+                &id,
+                Some(7),
+                Box::new(move |event| tx2.send(event).map_err(|e| e.to_string())),
+            )
+            .unwrap();
+        assert_eq!(viewer_id, 2);
+        assert!(!primary, "第二个视图必须是次级");
+        let mut replay = Vec::new();
+        let mut attached = None;
+        while attached.is_none() || replay.is_empty() {
+            match rx2
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("attach 事件流中断")
+            {
+                #[cfg(windows)]
+                TerminalEvent::WindowsPty { .. } => {}
+                TerminalEvent::Attached {
+                    session_id,
+                    viewer_id,
+                    primary,
+                } => attached = Some((session_id, viewer_id, primary)),
+                TerminalEvent::Replay { data } => replay.extend(data),
+                // 回放为空时不会走到这里；否则说明后面已经是实时输出。
+                _ => break,
+            }
+        }
+        assert_eq!(attached, Some((id.clone(), 2, false)));
+        assert!(
+            String::from_utf8_lossy(&replay).contains("nova-attach-probe"),
+            "历史输出必须回放给新视图"
+        );
+
+        // 主视图解绑：次级自动晋升，PTY 绝不能被杀。
+        session.detach_viewer(1);
+        let mut promoted = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !promoted && std::time::Instant::now() < deadline {
+            if let Ok(event) = rx2.recv_timeout(std::time::Duration::from_millis(200)) {
+                if let TerminalEvent::Role { primary } = event {
+                    promoted = primary;
+                }
+            }
+        }
+        assert!(promoted, "次级视图必须收到 Role{{primary: true}}");
+        assert!(!session.is_closed(), "解绑视图不得关闭 PTY");
+        session.write_bytes(b"echo nova-after-detach\r").unwrap();
+        recv_text(&session, &rx2, "nova-after-detach", std::time::Duration::from_secs(20));
+
+        manager.close(&id).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            match rx2.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(TerminalEvent::Exit { .. }) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_viewer_failures_and_channel_detach_never_kill_the_pty() {
+        let (manager, id, rx) = spawn_shell(None);
+        let session = manager.get(&id).unwrap();
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        let (failing, _) = session
+            .attach(
+                &id,
+                Some(4242),
+                Box::new(move |event| match event {
+                    // 写失败只该摘掉这个视图本身。
+                    TerminalEvent::Data { .. } => Err("boom".into()),
+                    other => tx2.send(other).map_err(|e| e.to_string()),
+                }),
+            )
+            .unwrap();
+        session.write_bytes(b"echo nova-survivor\r").unwrap();
+        recv_text(&session, &rx, "nova-survivor", std::time::Duration::from_secs(20));
+        assert!(!session.is_closed(), "次级视图写失败绝不能杀 PTY");
+        {
+            let hub = session.output.lock().unwrap();
+            assert!(
+                hub.subscribers.iter().all(|sub| sub.viewer_id != failing),
+                "写失败的次级视图必须被摘除"
+            );
+        }
+
+        // Starlink 客户端断开：只解绑它那些合成 channel。
+        let (tx3, _rx3) = std::sync::mpsc::channel();
+        let (detached, _) = session
+            .attach(
+                &id,
+                Some(7777),
+                Box::new(move |event| tx3.send(event).map_err(|e| e.to_string())),
+            )
+            .unwrap();
+        manager.detach_by_channel_ids(&[7777]);
+        {
+            let hub = session.output.lock().unwrap();
+            assert!(hub.subscribers.iter().all(|sub| sub.viewer_id != detached));
+            assert_eq!(hub.subscribers.len(), 1, "只应剩下主视图");
+        }
+        assert!(!session.is_closed());
+
+        manager.close(&id).unwrap();
+        let _ = collect_events(&manager, &id, &rx);
+    }
+
+    #[test]
+    fn find_live_session_for_thread_skips_exited_sessions() {
+        let (manager, id, rx) = spawn_shell(Some("thread-find".into()));
+        let (found_id, found) = manager
+            .find_live_session_for_thread("thread-find")
+            .expect("应复用运行中的会话");
+        assert_eq!(found_id, id);
+        assert!(Arc::ptr_eq(&found, &manager.get(&id).unwrap()));
+        assert!(manager.find_live_session_for_thread("thread-other").is_none());
+        manager.close(&id).unwrap();
+        assert!(
+            manager.find_live_session_for_thread("thread-find").is_none(),
+            "已关闭的会话不可复用"
+        );
+        let _ = collect_events(&manager, &id, &rx);
+    }
+
     #[test]
     fn closing_a_running_terminal_releases_the_process_and_reader() {
         let dir = tempfile::tempdir().unwrap();
@@ -9049,7 +9593,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             .unwrap();
         manager.close(&id).unwrap();
         let _ = collect_events(&manager, &id, &rx);
-        assert!(session.flow.lock().unwrap().reaped);
+        assert!(session.output.lock().unwrap().reaped);
         assert!(manager.get(&id).is_err());
     }
     #[test]
@@ -9072,7 +9616,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             let session = manager.get(&id).unwrap();
             manager.close_all();
             let _ = collect_events(&manager, &id, &rx);
-            assert!(session.flow.lock().unwrap().reaped);
+            assert!(session.output.lock().unwrap().reaped);
             assert!(manager.get(&id).is_err());
         }
     }
@@ -9641,8 +10185,10 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             sid.clone(),
             Some("thread-snap".into()),
             Some(TerminalCliKind::Antigravity),
+            false,
             command,
             size(80, 24).unwrap(),
+            None,
             move |ev| tx.send(ev).map_err(|e| e.to_string()),
         )
         .unwrap();

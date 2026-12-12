@@ -251,6 +251,68 @@ export function classifyTerminalOutboundBytes(data: Uint8Array): TerminalOutboun
   return "userText";
 }
 
+/**
+ * 判定一段按键字节是否为终端自动应答/焦点回报（而非用户输入）。
+ * 多前端共享同一个 PTY 时，只有主视图可以回答这些查询：次视图的应答会作为
+ * 裸 ESC / 控制序列注入目标机 CLI 的 stdin，被打断成一次 Esc 取消。
+ */
+export function isTerminalAutoReplyBytes(data: Uint8Array): boolean {
+  if (data.length < 2 || data[0] !== 0x1b) return false;
+  // OSC / DCS 应答（含颜色查询回报、DECRQSS 等）。
+  if (data[1] === 0x5d || data[1] === 0x50) return true;
+  if (data[1] !== 0x5b || data.length < 3) return false;
+  const end = data.length - 1;
+  const isDigits = (from: number, to: number) => {
+    if (from >= to) return false;
+    for (let i = from; i < to; i += 1) if (data[i] < 0x30 || data[i] > 0x39) return false;
+    return true;
+  };
+  const isNumberList = (from: number, to: number, needSemicolon: boolean) => {
+    if (from >= to) return false;
+    let semicolons = 0;
+    for (let i = from; i < to; i += 1) {
+      const byte = data[i];
+      if (byte === 0x3b) {
+        semicolons += 1;
+        continue;
+      }
+      if (byte < 0x30 || byte > 0x39) return false;
+    }
+    return !needSemicolon || semicolons > 0;
+  };
+  // `?` / `>` 私有前缀 + 数字参数列表
+  const privateNumberList = (from: number, to: number, needSemicolon: boolean) => {
+    const start = from < to && (data[from] === 0x3f || data[from] === 0x3e) ? from + 1 : from;
+    return isNumberList(start, to, needSemicolon);
+  };
+  switch (data[end]) {
+    // 焦点回报必须恰好是 ESC [ I / ESC [ O
+    case 0x49:
+    case 0x4f:
+      return data.length === 3;
+    // CPR：ESC [ <row> ; <col> R
+    case 0x52:
+      return isNumberList(2, end, true);
+    // DSR：ESC [ <digits> n
+    case 0x6e:
+      return isDigits(2, end);
+    // DA1/DA2：ESC [ (?|>) <params> c（裸 ESC [ c 是查询，不算应答）
+    case 0x63:
+      return privateNumberList(2, end, false);
+    // 窗口尺寸回报：ESC [ <n> ; <m> t
+    case 0x74:
+      return isNumberList(2, end, true);
+    // DECRPM：ESC [ ? <params> $ y
+    case 0x79:
+      return data[end - 1] === 0x24 && privateNumberList(2, end - 1, false);
+    // Kitty 键盘查询应答必以 `?` 开头；用户按键是 ESC [ <keycode> ; <mods> u
+    case 0x75:
+      return data[2] === 0x3f && isNumberList(3, end, false);
+    default:
+      return false;
+  }
+}
+
 /** 按 Unicode 码点比对已发送文本与落盘首轮输入，判定是否仅丢失了第一个字符。 */
 export function detectDroppedFirstChar(sentPrompt: string, actualPrompt: string): boolean {
   const sentNorm = sentPrompt.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();

@@ -764,3 +764,48 @@ test("deriveAgyBackgroundTasks trims stale timers and oldest tasks when liveTask
     [["c/task-161", true, "running"]],
   );
 });
+
+test("isTerminalAutoReplyBytes matches terminal auto replies but not user keys", () => {
+  const { isTerminalAutoReplyBytes } = loadModule(new Map());
+  const bytes = (s) => new Uint8Array(Array.from(Buffer.from(s, "latin1")));
+  // 自动应答/焦点回报：次视图与回放期间必须被吞掉，否则会打断目标机 CLI。
+  for (const seq of [
+    "\x1b[I", // focus in
+    "\x1b[O", // focus out
+    "\x1b[12;40R", // CPR
+    "\x1b[0n", // DSR
+    "\x1b[?1;2c", // DA1
+    "\x1b[>0;276;0c", // DA2
+    "\x1b[?1;2$y", // DECRPM
+    "\x1b[?0u", // Kitty 键盘查询应答
+    "\x1b[?1u", // Kitty 键盘查询应答 (flags=1)
+    "\x1b[8;24;80t", // window report
+    "\x1b]11;rgb:1418/1418/2121\x1b\\", // OSC colour reply
+    "\x1bP1$r0m\x1b\\", // DCS reply
+  ]) {
+    assert.equal(isTerminalAutoReplyBytes(bytes(seq)), true, `expected auto reply: ${JSON.stringify(seq)}`);
+  }
+  // 用户真实按键绝不能被误判成自动应答。
+  for (const seq of [
+    "\x1b", // bare Esc（取消）
+    "\x1b\r", // Shift+Enter 软换行
+    "\x1bm", // Alt+M
+    "\x1bs", // Alt+S
+    "\x1b[A",
+    "\x1b[B",
+    "\x1b[C",
+    "\x1b[D",
+    "\x1b[H",
+    "\x1b[F",
+    "\x1b[15~",
+    "\x1b[200~",
+    "\x1b[13;2u", // Kitty Shift+Enter
+    "\x1b[27u", // Kitty Esc
+    "\x1b[99;5u", // Kitty Ctrl+C
+    "\r",
+    "a",
+    "/clear",
+  ]) {
+    assert.equal(isTerminalAutoReplyBytes(bytes(seq)), false, `expected user input: ${JSON.stringify(seq)}`);
+  }
+});

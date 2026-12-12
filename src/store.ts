@@ -3703,6 +3703,8 @@ export async function initStore() {
     }>(
       "remote-terminal:send",
       (e) => {
+        // Starlink 下这条指令由目标机后端自己广播，前端再执行一次会双端重复打字。
+        if (isStarlinkActive()) return;
         const { threadId, cwd, payload, text, nativeImagePaths, fallbackPaths } = e.payload;
         const resolvedCwd = cwd || state.threads.find((t) => t.id === threadId)?.cwd || "";
         const attachments =
@@ -3729,6 +3731,7 @@ export async function initStore() {
     listen<{ threadId: string }>(
       "remote-terminal:cancel",
       (e) => {
+        if (isStarlinkActive()) return;
         void dispatchRemoteTerminalCancel(e.payload.threadId).then((ok) => {
           if (!ok) showToast("CLI 终端未运行，无法中断");
         }).catch((error) => {
@@ -3741,6 +3744,7 @@ export async function initStore() {
     listen<{ threadId: string; askId: string; skip?: boolean; submissions?: AgyAskSubmissionItem[] }>(
       "remote-terminal:ask",
       (e) => {
+        if (isStarlinkActive()) return;
         const { threadId, askId, skip, submissions } = e.payload;
         void dispatchRemoteTerminalAsk(threadId, askId, !!skip, submissions ?? []).then((ok) => {
           if (!ok) showToast("反重力提问已失效或终端未就绪");
