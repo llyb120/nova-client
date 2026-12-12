@@ -53,8 +53,8 @@ jianlai_act({ actions: [{ action: "drag", id: 2, toId: 8 }] })
   - 正向探测：导出 `scan_browser_native_overlays(browser_pid)`（2–6ms 剪枝 `UIA_Document` 极速扫描 Chromium 权限/WebAuthn/密码/下载气泡、`#32770` 文件/打印框与 `Credential Dialog Xaml Host`）与 `<0.2ms` `browser_render_widget_screen_rect(browser_pid, title_hint)`（读取 `Chrome_RenderWidgetHostHWND` 物理屏幕矩形 `[sx, sy, pw, ph, dpi]` 供跨栈拖拽对齐）。
   - 反向交接：当 `jianlai_act` 确认或关闭原生文件框/安全弹窗并使前台焦点回到浏览器主窗口时，自动在顶层与 `delta.handoff` 输出 `{ target: "browser", reason: "dialog_closed_to_browser", windowId, nextTool: "browser_view" }`。
 - **UAC / UIPI / 锁屏 / RDP 预检（Windows）**：执行前台激活或输入前，先读 `GetLastError` 并经 `OnceLock` 自检 + 250ms TTL `check_session_ready` 检测目标窗口提权级别（UIPI 完整性等级、PPL/SYSTEM 提示）与安全桌面/锁屏/断开 RDP 会话；支持 UWP `CoreWindow` 解析与原生弹层白名单。
-- **零抓屏遮挡校验**：点击/双击/拖拽前不再做旧版像素邻域比对，改用 Win32 `WindowFromPoint` 与目标窗口/PID 校验配合快照时效、显示器布局/WGC 窗口状态、任务栏状态区及指针落点回读（±2 原生像素容差），避免额外抓屏开销并防止点穿遮挡窗口。
-- **单次缩放防渗色**：排除区域（Nova/Butterfly 自身可见区域与系统原生时钟）在单次 `resize` 后外扩 `ceil(1/scale)+1` px，避免 Triangle 滤波边缘渗色造成误判变化。
+- **零抓屏遮挡校验**：点击/双击/拖拽前不再做旧版像素邻域比对，改用 Win32 `WindowFromPoint` 与目标窗口/PID 校验配合快照时效、显示器布局/WGC 窗口状态及指针落点回读（±2 原生像素容差），避免额外抓屏开销并防止点穿遮挡窗口。
+- **单次缩放防渗色**：排除区域（Nova 自身可见区域与系统原生时钟）在单次 `resize` 后外扩 `ceil(1/scale)+1` px，避免 Triangle 滤波边缘渗色造成误判变化。
 - **状态语义**：
   - `not_executed`：尚未发送输入（参数错误、快照过期/模式不匹配、焦点/布局/UIPI 预检失败），附恢复观察图（即使 `feedback="none"`）。
   - `executed`：输入已发送（`verification="unverified"`，业务结果以最新图与 `delta` 为准）。
@@ -98,7 +98,7 @@ jianlai_act({ actions: [{ action: "drag", id: 2, toId: 8 }] })
 - `automation_mcp` 默认 `tool_profile="full"`，持久化到 `automation-mcp-profiles.json`；补齐线程创建前预取消消费与 `cancelled_threads` 空窗、原子 `running` 占坑、SSE `: keepalive` 保活与写错断连即时取消、`Content-Length` 提前 EOF 报 400。
 - **高危操作分层确认**：`detect_high_risk_action` 识别显式 `confirm: true`、支付/转账/不可逆删除/对外发布与 `Shift+Delete`；前台经 `EV_PERMISSION` 弹出确认卡片（「允许一次 / 本会话信任 / 拒绝」），后台 MCP 干净暂停返回 `status="needs_confirmation"` + `confirm_token`。
 - **遥测与离线复盘**：Lyra 异步写入有界滚动 `metrics.jsonl`（4MiB / 2000 行轮转，修正 `cacheHitRate` 分母，并将 `status="needs_review"` 计入 `softError: true`）；会话结束离线运行 `analyze_session_outcomes_async` 沉淀高频避坑 `pitfalls` 并对连续 2 次失败的路径自动降权（`auto_demoted`）。
-- **剑谱（Windows）**：全局快捷键（默认 `Alt+R`）或 Butterfly 面板录制用户桌面操作，同步抓取 UIA `controlRole`/`controlName`/`automationId` 锚点并覆盖 Chrome/Edge/Brave/Arc URL，暖金光效与剑来天蓝光效经 `INPUT_LEASE` 互斥。
+- **剑谱（Windows）**：全局快捷键（默认 `Alt+R`）录制用户桌面操作，同步抓取 UIA `controlRole`/`controlName`/`automationId` 锚点并覆盖 Chrome/Edge/Brave/Arc URL，暖金光效与剑来天蓝光效经 `INPUT_LEASE` 互斥。
 
 ## 应用规则的双键渐进式披露
 

@@ -205,30 +205,24 @@ fn eval_transient_loading_with_cooldown(
 /// Capture once; animations and loading indicators are for the model to interpret, not a wait gate.
 pub(super) fn sample_image(
     grab: impl FnOnce() -> Result<CapturedFrame>,
-    desktop_surface: Option<&Surface>,
-) -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)> {
+) -> Result<(Arc<xcap::image::RgbaImage>, Value)> {
     let started = Instant::now();
-    let relevant_overlay = || desktop_surface.and_then(|s| overlay_on_surface(s, overlay_bounds(true)));
-    let overlay = relevant_overlay();
     let frame = grab()?;
-    let overlay = overlay.filter(|bounds| Some(*bounds) == relevant_overlay());
     let report = json!({"status":"not_checked","samples":1,"elapsedMs":started.elapsed().as_millis()});
-    Ok((frame.image, report, overlay))
+    Ok((frame.image, report))
 }
 
-/// Builds source-pixel exclusion list for settle sampling from both `taskbar_status` overlay
-/// and `nova_regions` self-UI / taskbar chip / clock rectangles, padded by 2px against DWM edge bleed.
+/// Builds source-pixel exclusion list for settle sampling from `nova_regions` self-UI / clock
+/// rectangles, padded by 2px against DWM edge bleed.
 pub(super) fn build_settle_excludes(
     desktop_surface: Option<&Surface>,
     dims: (u32, u32),
-    ov1: Option<crate::taskbar_status::Rect>,
-    ov2: Option<crate::taskbar_status::Rect>,
-    self_masks: &[crate::taskbar_status::Rect],
+    self_masks: &[nova_regions::Rect],
 ) -> Vec<crate::visual_guard::PixelRect> {
     let Some(s) = desktop_surface else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(self_masks.len() + 2);
+    let mut out = Vec::with_capacity(self_masks.len());
     let mut push_padded = |r: crate::visual_guard::PixelRect| {
         let padded = crate::visual_guard::PixelRect {
             left: r.left.saturating_sub(2).min(dims.0),
@@ -240,14 +234,8 @@ pub(super) fn build_settle_excludes(
             out.push(padded);
         }
     };
-    if let Some(u) = union_pixel_rect(
-        overlay_region(s, dims, ov1),
-        overlay_region(s, dims, ov2),
-    ) {
-        push_padded(u);
-    }
     for &mask in self_masks {
-        if let Some(pr) = overlay_region(s, dims, Some(mask)) {
+        if let Some(pr) = surface_region(s, dims, mask) {
             push_padded(pr);
         }
     }
@@ -263,12 +251,12 @@ pub(super) fn build_settle_excludes(
 pub(super) fn sample_settled_progressive_checked<F>(
     grab: impl FnMut() -> Result<CapturedFrame>,
     desktop_surface: Option<&Surface>,
-    self_masks: &[crate::taskbar_status::Rect],
+    self_masks: &[nova_regions::Rect],
     pre_action_raw: Option<&Arc<xcap::image::RgbaImage>>,
     intervals: &[Duration],
     max_samples: usize,
     sleep_fn: F,
-) -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)>
+) -> Result<(Arc<xcap::image::RgbaImage>, Value)>
 where
     F: FnMut(Duration) -> Result<()>,
 {
@@ -289,13 +277,13 @@ where
 pub(super) fn sample_settled_progressive_bounded<F>(
     grab: impl FnMut() -> Result<CapturedFrame>,
     desktop_surface: Option<&Surface>,
-    self_masks: &[crate::taskbar_status::Rect],
+    self_masks: &[nova_regions::Rect],
     pre_action_raw: Option<&Arc<xcap::image::RgbaImage>>,
     intervals: &[Duration],
     max_samples: usize,
     hard_cap: Option<Duration>,
     sleep_fn: F,
-) -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)>
+) -> Result<(Arc<xcap::image::RgbaImage>, Value)>
 where
     F: FnMut(Duration) -> Result<()>,
 {
@@ -316,14 +304,14 @@ where
 fn sample_settled_progressive_with_causal<R, F>(
     mut grab: impl FnMut() -> Result<CapturedFrame>,
     desktop_surface: Option<&Surface>,
-    self_masks: &[crate::taskbar_status::Rect],
+    self_masks: &[nova_regions::Rect],
     pre_action_raw: Option<&Arc<xcap::image::RgbaImage>>,
     intervals: &[Duration],
     max_samples: usize,
     hard_cap: Option<Duration>,
     mut has_causal_reaction: R,
     mut sleep_fn: F,
-) -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)>
+) -> Result<(Arc<xcap::image::RgbaImage>, Value)>
 where
     R: FnMut() -> bool,
     F: FnMut(Duration) -> Result<()>,
@@ -332,16 +320,9 @@ where
     let max_samples = max_samples.max(2);
     let mut virtual_sleep = Duration::ZERO;
     let elapsed_now = |vs: Duration| started.elapsed().max(vs);
-    let relevant_overlay = || desktop_surface.and_then(|s| overlay_on_surface(s, overlay_bounds(true)));
-    let mut grab_one = || {
-        let overlay = relevant_overlay();
-        let frame = grab()?;
-        let overlay = overlay.filter(|bounds| Some(*bounds) == relevant_overlay());
-        Ok::<_, String>((frame, overlay))
-    };
 
     let t_grab0 = Instant::now();
-    let (mut prev, mut prev_overlay) = grab_one()?;
+    let mut prev = grab()?;
     let mut last_grab_cost = t_grab0.elapsed();
     // Measure `hard_cap` settle budget from right AFTER Sample 1 finishes so a one-time cold DXGI
     // initialization inside Sample 1 never aborts the loop before Sample 2 (`samples: 1, timed_out`).
@@ -355,8 +336,6 @@ where
             let excludes = build_settle_excludes(
                 desktop_surface,
                 prev.image.dimensions(),
-                prev_overlay,
-                None,
                 self_masks,
             );
             crate::visual_guard::changed_tiles_excluding(baseline, &prev.image, &excludes)
@@ -413,21 +392,13 @@ where
             }
         }
         let step_t0 = Instant::now();
-        let (curr, curr_overlay) = grab_one()?;
+        let curr = grab()?;
         last_grab_cost = step_t0.elapsed();
         taken_samples = sample;
         let no_update_reuse = !curr.fresh || Arc::ptr_eq(&prev.image, &curr.image);
-        let changed = count_non_self_changed_tiles(
-            &prev,
-            prev_overlay,
-            &curr,
-            curr_overlay,
-            desktop_surface,
-            self_masks,
-        );
+        let changed = count_non_self_changed_tiles(&prev, &curr, desktop_surface, self_masks);
         last_changed = changed;
         prev = curr;
-        prev_overlay = curr_overlay;
 
         // #49 P0-1 guard: if Sample 1 barely differed from pre-action baseline AND Sample 2 returned
         // DXGI NoUpdate (`Arc::ptr_eq`), do NOT early-exit on Sample 2 — confirm with at least Sample 3!
@@ -450,7 +421,7 @@ where
                 "elapsedMs": elapsed_now(virtual_sleep).as_millis(),
                 "changedTiles": changed,
             });
-            return Ok((prev.image, report, prev_overlay));
+            return Ok((prev.image, report));
         }
         if micro_motion {
             let report = json!({
@@ -460,7 +431,7 @@ where
                 "changedTiles": changed,
                 "microMotion": true,
             });
-            return Ok((prev.image, report, prev_overlay));
+            return Ok((prev.image, report));
         }
         prev_changed = changed;
     }
@@ -475,7 +446,7 @@ where
         "elapsedMs": elapsed_now(virtual_sleep).as_millis(),
         "changedTiles": last_changed,
     });
-    Ok((prev.image, report, prev_overlay))
+    Ok((prev.image, report))
 }
 
 #[cfg(test)]
@@ -485,8 +456,8 @@ pub(super) fn sample_settled_with(
     interval: Duration,
     max_samples: usize,
     mut sleep_fn: impl FnMut(Duration),
-) -> Result<(xcap::image::RgbaImage, Value, Option<crate::taskbar_status::Rect>)> {
-    let (img, report, overlay) = sample_settled_progressive_checked(
+) -> Result<(xcap::image::RgbaImage, Value)> {
+    let (img, report) = sample_settled_progressive_checked(
         || {
             Ok(CapturedFrame {
                 image: Arc::new(grab()?),
@@ -504,7 +475,7 @@ pub(super) fn sample_settled_with(
             Ok(())
         },
     )?;
-    Ok((Arc::try_unwrap(img).unwrap_or_else(|arc| (*arc).clone()), report, overlay))
+    Ok((Arc::try_unwrap(img).unwrap_or_else(|arc| (*arc).clone()), report))
 }
 
 pub(super) const DEFAULT_SETTLE_BUDGET_MS: u64 = 420;
@@ -650,22 +621,14 @@ pub(super) fn count_changed_tiles_in_dirty_rects(
 /// and hardware DXGI `dirty_rects` zero-full-frame-scan evaluation.
 pub(super) fn count_non_self_changed_tiles(
     prev: &CapturedFrame,
-    prev_overlay: Option<crate::taskbar_status::Rect>,
     curr: &CapturedFrame,
-    curr_overlay: Option<crate::taskbar_status::Rect>,
     desktop_surface: Option<&Surface>,
-    self_masks: &[crate::taskbar_status::Rect],
+    self_masks: &[nova_regions::Rect],
 ) -> usize {
     if Arc::ptr_eq(&prev.image, &curr.image) {
         return 0;
     }
-    let excludes = build_settle_excludes(
-        desktop_surface,
-        curr.image.dimensions(),
-        prev_overlay,
-        curr_overlay,
-        self_masks,
-    );
+    let excludes = build_settle_excludes(desktop_surface, curr.image.dimensions(), self_masks);
     if let Some(rects) = curr.dirty_rects.as_deref() {
         #[cfg(windows)]
         {
@@ -692,14 +655,14 @@ pub(super) fn count_non_self_changed_tiles(
 pub(super) fn sample_settled_causal_checked<R, B, S>(
     grab: impl FnMut() -> Result<CapturedFrame>,
     desktop_surface: Option<&Surface>,
-    self_masks: &[crate::taskbar_status::Rect],
+    self_masks: &[nova_regions::Rect],
     pre_action_raw: Option<&Arc<xcap::image::RgbaImage>>,
     trailing_wait_ms: u64,
     already_elapsed: Duration,
     has_win_event_reacted: R,
     has_win_event_burst_since_last: B,
     sleep_fn: S,
-) -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)>
+) -> Result<(Arc<xcap::image::RgbaImage>, Value)>
 where
     R: FnMut() -> bool,
     B: FnMut() -> bool,
@@ -724,7 +687,7 @@ where
 pub(super) fn sample_settled_causal_with_policy<R, B, L, S>(
     mut grab: impl FnMut() -> Result<CapturedFrame>,
     desktop_surface: Option<&Surface>,
-    self_masks: &[crate::taskbar_status::Rect],
+    self_masks: &[nova_regions::Rect],
     pre_action_raw: Option<&Arc<xcap::image::RgbaImage>>,
     trailing_wait_ms: u64,
     already_elapsed: Duration,
@@ -733,7 +696,7 @@ pub(super) fn sample_settled_causal_with_policy<R, B, L, S>(
     mut has_win_event_burst_since_last: B,
     mut is_transient_loading: L,
     mut sleep_fn: S,
-) -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)>
+) -> Result<(Arc<xcap::image::RgbaImage>, Value)>
 where
     R: FnMut() -> bool,
     B: FnMut() -> bool,
@@ -779,17 +742,8 @@ where
         virtual_sleep += floor_sleep;
     }
 
-    let relevant_overlay =
-        || desktop_surface.and_then(|s| overlay_on_surface(s, overlay_bounds(true)));
-    let mut grab_one = || {
-        let overlay = relevant_overlay();
-        let frame = grab()?;
-        let overlay = overlay.filter(|bounds| Some(*bounds) == relevant_overlay());
-        Ok::<_, String>((frame, overlay))
-    };
-
     let step0 = Instant::now();
-    let (mut prev, mut prev_overlay) = grab_one()?;
+    let mut prev = grab()?;
     // Prime incremental WinEvent sequence baseline at Sample 1.
     let _ = has_win_event_burst_since_last();
 
@@ -800,8 +754,6 @@ where
             let excludes = build_settle_excludes(
                 desktop_surface,
                 prev.image.dimensions(),
-                prev_overlay,
-                None,
                 self_masks,
             );
             crate::visual_guard::changed_tiles_excluding(baseline, &prev.image, &excludes)
@@ -868,22 +820,14 @@ where
             }
 
             let step_t0 = Instant::now();
-            let (curr, curr_overlay) = grab_one()?;
+            let curr = grab()?;
             samples += 1;
-            let changed = count_non_self_changed_tiles(
-                &prev,
-                prev_overlay,
-                &curr,
-                curr_overlay,
-                desktop_surface,
-                self_masks,
-            );
+            let changed = count_non_self_changed_tiles(&prev, &curr, desktop_surface, self_masks);
             last_step_cost = step_t0.elapsed();
             let event_burst = has_win_event_burst_since_last();
             let _ = has_win_event_reacted();
             last_changed = changed;
             prev = curr;
-            prev_overlay = curr_overlay;
 
             // Intentionally omit `microMotion` early-exit in explicit long waits (> 1500ms):
             // centered loading spinners frequently occupy <= 4 32x32 tiles and must keep waiting
@@ -921,7 +865,7 @@ where
                 if loading_retried {
                     report["loadingRetried"] = json!(true);
                 }
-                return Ok((prev.image, report, prev_overlay));
+                return Ok((prev.image, report));
             }
         }
 
@@ -942,7 +886,7 @@ where
         if loading_retried {
             report["loadingRetried"] = json!(true);
         }
-        return Ok((prev.image, report, prev_overlay));
+        return Ok((prev.image, report));
     }
 
     let mut ui_reacted = changed_vs_pre || has_win_event_reacted();
@@ -1009,16 +953,9 @@ where
         }
 
         let step_t0 = Instant::now();
-        let (curr, curr_overlay) = grab_one()?;
+        let curr = grab()?;
         samples += 1;
-        let changed = count_non_self_changed_tiles(
-            &prev,
-            prev_overlay,
-            &curr,
-            curr_overlay,
-            desktop_surface,
-            self_masks,
-        );
+        let changed = count_non_self_changed_tiles(&prev, &curr, desktop_surface, self_masks);
         last_step_cost = step_t0.elapsed();
         let event_burst = has_win_event_burst_since_last();
         if changed > 0 || event_burst || has_win_event_reacted() {
@@ -1026,7 +963,6 @@ where
         }
         last_changed = changed;
         prev = curr;
-        prev_overlay = curr_overlay;
 
         let micro_motion = is_micro_motion_frame(prev.image.dimensions(), changed, prev_changed);
         if (changed <= SETTLE_NOISE_TILES || micro_motion) && !event_burst {
@@ -1066,21 +1002,13 @@ where
                         .min(rem_after_check);
                     sleep_fn(beat)?;
                     virtual_sleep += beat;
-                    let (post_load, post_ov) = grab_one()?;
+                    let post_load = grab()?;
                     samples += 1;
-                    last_changed = count_non_self_changed_tiles(
-                        &prev,
-                        prev_overlay,
-                        &post_load,
-                        post_ov,
-                        desktop_surface,
-                        self_masks,
-                    );
+                    last_changed = count_non_self_changed_tiles(&prev, &post_load, desktop_surface, self_masks);
                     if last_changed <= SETTLE_NOISE_TILES {
                         settled_micro_motion = false;
                     }
                     prev = post_load;
-                    prev_overlay = post_ov;
                 }
             }
             let mut report = json!({
@@ -1096,7 +1024,7 @@ where
             if settled_micro_motion {
                 report["microMotion"] = json!(true);
             }
-            return Ok((prev.image, report, prev_overlay));
+            return Ok((prev.image, report));
         }
     }
 
@@ -1118,21 +1046,13 @@ where
                     .min(rem_after_check);
                 sleep_fn(beat)?;
                 virtual_sleep += beat;
-                let (post_load, post_ov) = grab_one()?;
+                let post_load = grab()?;
                 samples += 1;
-                last_changed = count_non_self_changed_tiles(
-                    &prev,
-                    prev_overlay,
-                    &post_load,
-                    post_ov,
-                    desktop_surface,
-                    self_masks,
-                );
+                last_changed = count_non_self_changed_tiles(&prev, &post_load, desktop_surface, self_masks);
                 if last_changed <= SETTLE_NOISE_TILES {
                     settled_micro_motion = false;
                 }
                 prev = post_load;
-                prev_overlay = post_ov;
             }
         }
     }
@@ -1155,7 +1075,7 @@ where
     if settled_micro_motion {
         report["microMotion"] = json!(true);
     }
-    Ok((prev.image, report, prev_overlay))
+    Ok((prev.image, report))
 }
 
 #[cfg(windows)]
@@ -1327,10 +1247,10 @@ pub(super) fn detect_frame_transient_loading(
 pub(super) fn sample_frame(
     grab: impl FnMut() -> Result<CapturedFrame>,
     desktop_surface: Option<&Surface>,
-    self_masks: &[crate::taskbar_status::Rect],
+    self_masks: &[nova_regions::Rect],
     pre_action_raw: Option<&Arc<xcap::image::RgbaImage>>,
     opts: &CaptureOpts<'_>,
-) -> Result<(Arc<xcap::image::RgbaImage>, Value, Option<crate::taskbar_status::Rect>)> {
+) -> Result<(Arc<xcap::image::RgbaImage>, Value)> {
     if let Some(wait_ms) = opts.trailing_wait_budget_ms {
         #[cfg(windows)]
         let epoch = opts.causal_epoch;
@@ -1345,7 +1265,7 @@ pub(super) fn sample_frame(
         let policy = CausalSettlePolicy {
             post_input_debounce: opts.post_input_debounce,
         };
-        let (img, rep, ov) = sample_settled_causal_with_policy(
+        let (img, rep) = sample_settled_causal_with_policy(
             grab,
             desktop_surface,
             self_masks,
@@ -1416,7 +1336,7 @@ pub(super) fn sample_frame(
         if rep.get("loadingRetried") == Some(&json!(true)) {
             uia::invalidate_cache();
         }
-        Ok((img, rep, ov))
+        Ok((img, rep))
     } else if opts.settle {
         let intervals: &[Duration] = if opts.fast_scroll_settle {
             &SCROLL_SETTLE_INTERVALS
@@ -1457,7 +1377,7 @@ pub(super) fn sample_frame(
             sleep_cancellable,
         )
     } else {
-        sample_image(grab, desktop_surface)
+        sample_image(grab)
     }
 }
 
@@ -1607,7 +1527,7 @@ mod tests {
     fn progressive_settle_shortens_sample3_when_causal_bus_is_quiet() {
         let frame_old = Arc::new(RgbaImage::from_pixel(128, 128, Rgba([240, 240, 240, 255])));
         let mut slept = Vec::new();
-        let (_, rep, _) = sample_settled_progressive_with_causal(
+        let (_, rep) = sample_settled_progressive_with_causal(
             || {
                 Ok(CapturedFrame {
                     image: Arc::clone(&frame_old),
@@ -1646,7 +1566,7 @@ mod tests {
         // Short folded wait (<= 1500ms): alternating 4 changed tiles settles cleanly instead of timing out.
         let mut idx_short = 0usize;
         let mut slept_short = Duration::ZERO;
-        let (_, rep_short, _) = sample_settled_causal_with_policy(
+        let (_, rep_short) = sample_settled_causal_with_policy(
             || {
                 let img = if idx_short % 2 == 0 {
                     Arc::clone(&fa)
@@ -1684,7 +1604,7 @@ mod tests {
         // it keeps waiting until explicit_cap (5000ms) and reports `timed_out`.
         let mut idx_spin = 0usize;
         let mut slept_spin = Duration::ZERO;
-        let (_, rep_spin, _) = sample_settled_causal_with_policy(
+        let (_, rep_spin) = sample_settled_causal_with_policy(
             || {
                 let img = if idx_spin % 2 == 0 {
                     Arc::clone(&fa)
@@ -1721,7 +1641,7 @@ mod tests {
         // the real page renders and stays static (`changedTiles == 0`) for 2 quiet polls.
         let mut idx_finish = 0usize;
         let mut slept_finish = Duration::ZERO;
-        let (_, rep_finish, _) = sample_settled_causal_with_policy(
+        let (_, rep_finish) = sample_settled_causal_with_policy(
             || {
                 let img = if idx_finish < 5 {
                     if idx_finish % 2 == 0 {
@@ -1762,7 +1682,7 @@ mod tests {
 
         // Long folded wait dead click on a truly static screen stays bounded by 750ms dead-click cap.
         let mut slept_dead = Duration::ZERO;
-        let (_, rep_dead, _) = sample_settled_causal_with_policy(
+        let (_, rep_dead) = sample_settled_causal_with_policy(
             || {
                 Ok(CapturedFrame {
                     image: Arc::clone(&fa),

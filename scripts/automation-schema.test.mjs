@@ -134,7 +134,7 @@ test('Jianlai keeps pre-confirmed step rules and screenshot invariants', async()
 });
 
 test('Jianlai keeps the latest two full images of each screen independent', async()=>{
-  const [jianlai, source, nova, provider, context, taskbar] = await Promise.all([
+  const [jianlai, source, nova, provider, context] = await Promise.all([
     tool('jianlai'),
     Promise.all([
       'jianlai.rs',
@@ -149,11 +149,10 @@ test('Jianlai keeps the latest two full images of each screen independent', asyn
     readFile(new URL('../src-tauri/src/jianlai/nova_regions.rs',import.meta.url),'utf8'),
     readFile(new URL('../src-tauri/src/lyra/provider.rs',import.meta.url),'utf8'),
     readFile(new URL('../src-tauri/src/lyra/context.rs',import.meta.url),'utf8'),
-    readFile(new URL('../src-tauri/src/taskbar_status/windows.rs',import.meta.url),'utf8'),
   ]);
   assert.match(jianlai.description,/不跨屏拼接.*每屏最近2张完整图独立保留.*无需read\/recall/);
   assert.match(jianlai.inputSchema.properties.imageId.description,/每屏只保留最新2张不同内容的完整图.*unchanged复用同一图/);
-  assert.match(jianlai.inputSchema.properties.feedback.description,/Butterfly.*与Nova是否前台无关/);
+  assert.match(jianlai.inputSchema.properties.feedback.description,/Nova自身可见界面.*与Nova是否前台无关/);
   assert.match(jianlai.inputSchema.properties.feedback.description,/images\[\]\.unchanged=true.*复用上一张同内容图.*本次snapshotId\/imageId.*不代表动作失败.*不重放输入或循环截图/);
   assert.match(jianlai.inputSchema.properties.feedback.description,/局部操作后也回整屏.*background:true仍反馈原目标/);
   assert.match(jianlai.inputSchema.properties.actions.description,/images\[\]\.frame.*scroll在actions中的0起始下标.*仅供阅读、不参与普通帧流替换或定位/);
@@ -168,7 +167,6 @@ test('Jianlai keeps the latest two full images of each screen independent', asyn
   assert.match(nova,/GetTopWindow\(parent\)/);
   assert.match(nova,/TrayClockWClass/);
   assert.match(source,/nova_regions::stable\(&nova_bounds, &nova_regions::visible\(\)\)/);
-  assert.match(taskbar,/IsWindowVisible\(hwnd\) == 0 \|\| GetTopWindow\(parent\) != hwnd/,'restore the chip after Explorer changes sibling Z order without moving it');
   assert.match(provider,/Screenshots|Direct image pixels/);
   assert.doesNotMatch(provider,/stream\.starts_with\("monitor-"\).*"desktop"/);
   assert.match(context,/KEEP_FRAMES.*keep\[index\] = true/);

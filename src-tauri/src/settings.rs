@@ -37,7 +37,7 @@ pub struct ModelTarget {
     pub model: String,
 }
 
-/// 预设场景：自动模式、Stage、Butterfly/Meteor 等入口按场景取模型。
+/// 预设场景：自动模式、Stage、Meteor 等入口按场景取模型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scene {
     Lightweight,
@@ -300,7 +300,7 @@ pub struct Settings {
     pub checkpoint_enabled: bool,
     /// 新会话默认模式（统一模式 build / plan，空 = 跟随 agent 默认；旧值 bypass 视同 build）
     pub default_mode: String,
-    /// 场景模型：轻量化（标题/摘要/Stage/Butterfly/Meteor）、编码、剑来。
+    /// 场景模型：轻量化（标题/摘要/Stage/Meteor）、编码、剑来。
     pub scene_models: SceneModels,
     /// 打开文件用的编辑器命令（cursor / code / zed / windsurf 等，依赖 PATH）
     pub editor: String,
@@ -317,7 +317,7 @@ pub struct Settings {
     pub terminal_menu_items: Vec<TerminalMenuItem>,
     /// 界面皮肤（ink-dark / ink-light / rainbow / gujian-dark / gujian-light / nanyuan-dark / nanyuan-light / zhaolie-dark / zhaolie-light / nyanko-light / nyanko-dark / kid-dark / haibara-light，空 = 未设置，由前端 localStorage 迁移）
     pub theme: String,
-    /// 简易模式（面向普通用户）：隐藏 Butterfly 显示、隐藏模型与项目选择器（统一临时目录与服务端模型）、按时间展示会话。
+    /// 简易模式（面向普通用户）：隐藏模型与项目选择器（统一临时目录与服务端模型）、按时间展示会话。
     #[serde(default)]
     pub simple_mode: bool,
     /// 会话历史展示方式（project / time）。
@@ -350,7 +350,7 @@ pub struct Settings {
     pub session_shortcuts: Vec<SessionShortcut>,
     /// Meteor 屏幕标注入口；开发实例运行时正式版自动让出触发权。
     pub meteor_enabled: bool,
-    /// 全局组合键；空表示不设置快捷键（连按两次 Alt 固定用于 Butterfly）。
+    /// 全局组合键；空表示不设置快捷键。
     pub meteor_shortcut: String,
     /// Meteor 提交时附加触发时的最近剪贴板（文字/图片/文件路径）；默认关闭。
     pub meteor_clipboard: bool,
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn removed_taskbar_status_toggle_still_loads() {
-        // Butterfly is always on; old configs carrying the toggle must still parse.
+        // 旧配置里的 Butterfly 开关已移除；带着它的配置仍须能解析。
         assert!(serde_json::from_str::<Settings>(r#"{"taskbarStatusEnabled":false}"#).is_ok());
     }
 
@@ -1117,7 +1117,7 @@ impl Settings {
         {
             settings.context_retrieval_mode = ContextRetrievalMode::None;
         }
-        // 旧版单独的轻量级模型迁移为轻量化场景的第一项；Stage/Butterfly/Meteor 模型配置已移除。
+        // 旧版单独的轻量级模型迁移为轻量化场景的第一项；Stage/Meteor 模型配置已移除。
         if settings.scene_models.lightweight.is_empty() {
             let legacy = |keys: [&str; 2]| raw_value.as_ref().and_then(|value| {
                 keys.iter().find_map(|key| value.get(*key).and_then(serde_json::Value::as_str)).map(str::to_string)
@@ -1140,7 +1140,7 @@ impl Settings {
             settings.lyra_enabled = true;
         }
         settings.migrate_legacy_vega();
-        // 连按两次 Alt 现在固定用于弹出/关闭 Butterfly，不再是流星快捷键。
+        // 连按两次 Alt 不是合法的全局组合键，旧配置里残留的流星快捷键直接清空。
         if settings.meteor_shortcut.trim().eq_ignore_ascii_case("Alt+Alt") { settings.meteor_shortcut.clear(); }
         // 暂时隐藏 Antigravity ACP 对话后端，默认关闭；保留 CLI 路径、账号切换、模型探测与用量查询能力。
         settings.antigravity_enabled = false;

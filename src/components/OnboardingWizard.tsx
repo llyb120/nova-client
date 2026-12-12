@@ -218,7 +218,7 @@ export function OnboardingWizard(props: {
                 <p class="onboarding-mode-sub">面向普通用户 · 填写地址和 Token 即可开箱使用</p>
                 <ul class="onboarding-mode-list">
                   <li>自动连接团队中转站并配置服务端模型</li>
-                  <li>自动开启远程控制，隐藏 Butterfly 桌面浮标</li>
+                  <li>自动开启远程控制</li>
                   <li>简化界面：无需选择模型与项目，会话按时间展示</li>
                 </ul>
               </button>
@@ -235,7 +235,7 @@ export function OnboardingWizard(props: {
                 <ul class="onboarding-mode-list">
                   <li>手动配置 Lyra 模型服务商与三个场景模型</li>
                   <li>保留项目选择器、模型选择器与 Git Worktree</li>
-                  <li>保留完整的 Butterfly 与高级工具控制</li>
+                  <li>保留完整的高级工具控制</li>
                 </ul>
               </button>
             </div>
@@ -290,7 +290,7 @@ export function OnboardingWizard(props: {
 
           <Show when={props.step === "chrome"}>
             <div class="onboarding-summary">
-              <div>✓ 已启用简易模式（Butterfly 浮标已隐藏，会话按时间展示）</div>
+              <div>✓ 已启用简易模式（会话按时间展示）</div>
               <div>✓ 已连接团队中转站并自动开启远程控制</div>
               <div>✓ 已自动配置场景模型：{configuredModelName() || "服务端默认模型"}</div>
             </div>

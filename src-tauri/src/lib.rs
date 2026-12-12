@@ -8,7 +8,6 @@ mod backend_migration;
 mod jianlai;
 mod jianlai_tools;
 mod jianpu;
-mod orbit;
 mod orchestrator;
 mod vault;
 mod layout;
@@ -23,7 +22,6 @@ pub mod automation_mcp;
 mod automation_schema;
 mod lyra;
 mod lyra_complete;
-mod text_generation;
 mod model_cache;
 mod meteor;
 mod nova_tools_native;
@@ -39,7 +37,6 @@ mod skills;
 mod sleep_inhibitor;
 mod starlink;
 mod sys_notify;
-mod taskbar_status;
 mod threads;
 mod thread_storage;
 mod session_diagnostics;
@@ -377,7 +374,7 @@ fn run_session_auto_cleanup(app: &tauri::AppHandle) -> usize {
         remove_threads(app, &state, deletable);
     }
     let now = now_ms();
-    // 隐藏后台会话（星尘摘要与已移除的旧数字员工会话）：用户看不到也不会手动删，不受自动清理开关限制，
+    // 隐藏后台会话（已移除的旧数字员工会话）：用户看不到也不会手动删，不受自动清理开关限制，
     // 按同一保留时长永久删除；运行中的会话由 collect_deletable_thread_ids 排除。
     let hidden: Vec<String> = state.store.lock().unwrap().threads.iter()
         .filter(|thread| is_hidden_auto_thread_expired(thread, now, hours))
@@ -4691,7 +4688,7 @@ async fn apply_runtime_settings(
         settings.automation_mcp_token = uuid::Uuid::new_v4().to_string();
     }
     // 只有 agent 启动配置变化才需要重启进程；编辑器等本地偏好直接生效
-    let (restart_lyra, restart_antigravity, antigravity_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp, saved_settings) = {
+    let (restart_lyra, restart_antigravity, antigravity_path_changed, restart_relay, refresh_relay_models, headless, mcp_visibility_changed, sync_automation_mcp, saved_settings) = {
         let mut s = state.settings.lock().unwrap();
         // 自定义环境变量：先应用（新启动的 agent 子进程继承），再做后续比较。
         settings.apply_custom_env_vars(&s.custom_env_vars);
@@ -4745,7 +4742,7 @@ async fn apply_runtime_settings(
             // 开关/token/地址变了：唤醒 host supervisor 立即断开重连或停掉。
             app.state::<starlink::StarlinkState>().host.notify_config_changed();
         }
-        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed || codex_cli_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp, saved)
+        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed || codex_cli_path_changed, restart_relay, refresh_relay_models, headless, mcp_visibility_changed, sync_automation_mcp, saved)
     };
     // 设置是跨机同步的一部分：本机前端和所有已接入的 Starlink 客户端都靠这个事件刷新。
     let _ = app.emit("settings:changed", &saved_settings);
@@ -4754,9 +4751,6 @@ async fn apply_runtime_settings(
     }
     if let Some(next_settings) = sync_automation_mcp {
         state.automation_mcp.sync_from_settings(&next_settings);
-    }
-    if simple_mode_changed {
-        taskbar_status::sync_visibility(app);
     }
     if let Some(enabled) = headless {
         browser::apply_headless(app, enabled);
@@ -5594,7 +5588,6 @@ pub fn run() {
             register_experience_trails(app.handle());
             register_roaming_forwarders(app.handle(), relay.clone());
             register_remote_permission_capture(app.handle());
-            taskbar_status::start(app.handle());
             // 连接中转站（未配置 token 时内部直接返回）
             relay.restart();
             // Starlink 本机 host：开关打开且配了团队 token 时连中转站等远端接入。
@@ -5689,35 +5682,10 @@ pub fn run() {
             meteor::meteor_paste,
             meteor::meteor_cancel,
             meteor::meteor_set_shortcut_recording,
-            taskbar_status::capsules::capsule_list,
-            taskbar_status::capsules::capsule_preview,
-            taskbar_status::capsules::capsule_capture,
-            taskbar_status::capsules::capsule_remove,
-            taskbar_status::capsules::capsule_open,
-            taskbar_status::assistant::taskbar_assistant_history,
-            taskbar_status::assistant::taskbar_assistant_send,
-            taskbar_status::assistant::taskbar_assistant_search,
-            taskbar_status::assistant::taskbar_assistant_sessions,
-            taskbar_status::taskbar_bubble,
-            taskbar_status::taskbar_bubble_place,
-            taskbar_status::taskbar_ask,
-            taskbar_status::taskbar_ask_place,
-            taskbar_status::taskbar_bubble_hide,
-            taskbar_status::taskbar_bubble_activate,
-            taskbar_status::taskbar_bubble_open,
-            taskbar_status::taskbar_bubble_dismiss,
-            taskbar_status::taskbar_bubble_reply,
-            taskbar_status::taskbar_quick,
             layout::layout_cmd,
             vault::vault_list,
             vault::vault_save,
             vault::vault_delete,
-            orbit::orbit_list,
-            orbit::orbit_add,
-            orbit::orbit_done,
-            orbit::orbit_edit,
-            orbit::orbit_remove,
-            orbit::orbit_clear_done,
             schedule::schedule_list,
             schedule::schedule_create,
             schedule::schedule_update,
@@ -5942,8 +5910,8 @@ pub fn run() {
             if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
                 if label == "main" {
                     app.state::<workspace_terminal::TerminalManager>().close_all();
-                    // Hidden Meteor/bubble windows would otherwise keep a closed instance alive,
-                    // still owning the taskbar island, Meteor shortcut and dev-priority marker.
+                    // A hidden Meteor window would otherwise keep a closed instance alive,
+                    // still owning the Meteor shortcut and dev-priority marker.
                     app.exit(0);
                 }
             }

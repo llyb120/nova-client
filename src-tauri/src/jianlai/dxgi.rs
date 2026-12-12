@@ -241,7 +241,7 @@ pub(super) fn dirty_rects_tile_estimate_excluding(
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
-        // Skip dirty rect entirely contained inside any excluded Nova self-UI / taskbar / clock rect.
+        // Skip dirty rect entirely contained inside any excluded Nova self-UI / clock rect.
         if excludes
             .iter()
             .any(|ex| x0 >= ex.left && x1 <= ex.right && y0 >= ex.top && y1 <= ex.bottom)

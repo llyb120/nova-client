@@ -18,7 +18,7 @@ import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";
 import { selectedChatText } from "./chatSelection";
-import { closeThread, dismissToast, initStore, openNewSession, openNextUnreadThread, setTheme, setView, state, toastPayloadSignal, type ToastPayload } from "./store";
+import { dismissToast, initStore, openNewSession, openNextUnreadThread, setTheme, setView, state, toastPayloadSignal, type ToastPayload } from "./store";
 import { canAccessTheme } from "./themes";
 import { disconnectStarlink, starlinkStatus } from "./starlink/bridge";
 import { mountSessionShortcuts, setShortcutRecordingActive } from "./sessionShortcuts";
@@ -177,15 +177,6 @@ export default function App() {
       });
     onGlobalShortcut("session-shortcut:new-session", () => openNewSession(selectedChatText()));
     onGlobalShortcut("session-shortcut:open-unread", () => void openNextUnreadThread());
-    // Butterfly 快捷入口：关闭当前会话并切换主区域。
-    void listen<{ view: "knowledge" | "schedule" }>("nova:open-view", event => {
-      const view = event.payload?.view;
-      if (view !== "knowledge" && view !== "schedule") return;
-      if (view === "knowledge" && !state.settings?.knowledgeGraphEnabled) return;
-      closeThread();
-      setView(view);
-    })
-      .then(remove => { if (disposed) remove(); else unlistens.push(remove); });
     return () => {
       disposed = true;
       for (const unlisten of unlistens) unlisten();

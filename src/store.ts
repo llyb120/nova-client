@@ -15,7 +15,7 @@ import type { AgyAskSubmissionItem } from "./agyTerminalPrompt";
 import { applyPendingPreset } from "./layoutStore";
 import { api } from "./ipc";
 import { migrateStoredModelSelections } from "./modelSelectionMigration";
-import { rememberPromptDraft, saveSessionDraft, takeSessionDraft, terminalDraftKey, type PromptDraft } from "./promptDraft";
+import { rememberPromptDraft, saveSessionDraft, terminalDraftKey, type PromptDraft } from "./promptDraft";
 import { fetchSimpleModeTarget, mergeSimpleModeServerScenes } from "./simpleMode";
 import type {
   Achievement,
@@ -3661,15 +3661,7 @@ export async function initStore() {
       );
     }),
 
-    listen<{ text: string; images: PromptImage[] }>("capsules:compose", (e) => {
-      const { text, images } = e.payload;
-      // 直接进入新会话页（草稿首页）并带入内容，不预先创建会话；HomeView 挂载时或已挂载时各取走一次。
-      const prev = takeSessionDraft(null);
-      saveSessionDraft(null, [prev?.text, text].filter(Boolean).join("\n\n"), [...(prev?.images ?? []), ...images]);
-      openNewSession();
-    }),
-
-    listen<{ threadId: string | null; text: string; images?: PromptImage[]; restored?: boolean }>(
+    listen<{ threadId: string; text: string; images?: PromptImage[]; restored?: boolean }>(
       "remote-prompt:dispatch",
       (e) => {
         const { threadId, text, images = [], restored } = e.payload;
@@ -3677,15 +3669,7 @@ export async function initStore() {
         if (restored && state.currentId === threadId) {
           setState(s => { s.items = s.items.filter(item => item.id >= 0); });
         }
-        void (async () => {
-          let target = threadId;
-          if (target === null) {
-            // Butterfly 使用轻量化场景模型，不跟随最近使用的模型/后端。
-            const { agentKind, model } = sceneModel("lightweight");
-            target = await createThread(await api.scratchDir(), agentKind, model, "build", "");
-          }
-          await sendPromptTo(target, text, images);
-        })().catch((error) => {
+        void sendPromptTo(threadId, text, images).catch((error) => {
           if (restored && threadId) setState(s => { s.running[threadId] = false; });
           showToast(`${restored ? "编辑后重新发送" : "消息发送"}失败：${String(error)}`);
           console.error("Prompt dispatch failed", error);

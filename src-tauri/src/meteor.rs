@@ -190,10 +190,6 @@ fn validate_annotations(annotations: &[Annotation], context: &Context) -> Result
     Ok(())
 }
 
-/// A running dev build takes over per-user desktop surfaces (Meteor, taskbar island) from release.
-#[cfg(windows)]
-pub(crate) fn release_yields_to_dev() -> bool { !cfg!(debug_assertions) && platform::dev_present() }
-
 fn allowed(dev: bool, dev_present: bool, enabled: bool) -> bool {
     enabled && (dev || !dev_present)
 }
@@ -270,7 +266,7 @@ pub(crate) fn validate(settings: &crate::settings::Settings) -> Result<(), Strin
     Ok(())
 }
 
-/// Empty means no Meteor shortcut (double Alt is reserved for the Butterfly).
+/// Empty means no Meteor shortcut.
 pub(crate) fn validate_shortcut(keys: &str) -> Result<(), String> {
     #[cfg(windows)]
     return platform::parse_optional(keys).map(|_| ());
@@ -759,48 +755,6 @@ pub(crate) async fn meteor_paste(app: AppHandle, window: WebviewWindow, capture_
     result
 }
 
-/// Two short, pure taps of the same Alt key (0xA4 left / 0xA5 right), times in milliseconds.
-#[cfg(any(windows, test))]
-#[derive(Default)]
-struct DoubleAlt {
-    held: [bool; 2],
-    pressed: Option<(u32, u64)>,
-    previous_up: Option<(u32, u64)>,
-}
-#[cfg(any(windows, test))]
-impl DoubleAlt {
-    fn key(&mut self, vk: u32, down: bool, injected: bool, other_modifiers: bool, now: u64) -> bool {
-        let side = match vk {
-            0xA4 => 0,
-            0xA5 => 1,
-            _ => {
-                // Launchers/AutoHotkey inject a mask key around a lone Alt release; only physical keys break a tap.
-                if !injected { self.reset(); }
-                return false;
-            }
-        };
-        if injected { self.reset(); return false; }
-        let repeat = down && self.held[side];
-        self.held[side] = down;
-        if other_modifiers { self.reset(); return false; }
-        if down {
-            if !repeat {
-                if self.pressed.is_some() { self.reset(); } else { self.pressed = Some((vk, now)); }
-            }
-            return false;
-        }
-        let Some((pressed, started)) = self.pressed.take() else { return false; };
-        if pressed != vk || now.checked_sub(started).is_none_or(|elapsed| elapsed > 350) { self.reset(); return false; }
-        if self.previous_up.take().is_some_and(|(key, previous)| key == vk && now.checked_sub(previous).is_some_and(|elapsed| elapsed <= 500)) { return true; }
-        self.previous_up = Some((vk, now));
-        false
-    }
-    fn reset(&mut self) {
-        self.pressed = None;
-        self.previous_up = None;
-    }
-}
-
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -808,12 +762,10 @@ mod platform {
     use std::sync::{atomic::AtomicUsize, OnceLock};
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HWND, LPARAM, POINT},
+        Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HWND, POINT},
         System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
         UI::{
-            Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-                RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD},
-            Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+            Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
                 KEYBDINPUT, KEYEVENTF_KEYUP, VK_LMENU},
             WindowsAndMessaging::*,
         },
@@ -919,10 +871,8 @@ mod platform {
         if unsafe { GetCursorPos(&mut point) } == 0 { return Err("无法获取鼠标位置".into()); }
         Ok((point.x, point.y))
     }
-    /// Chords are system hotkeys (RegisterHotKey). Double Alt, which no hotkey can express, is read
-    /// from passive raw input for the Butterfly. Neither is a keyboard hook that Windows can time out and remove.
+    /// Chords are system hotkeys (RegisterHotKey), never a keyboard hook that Windows can time out and remove.
     pub(super) fn parse_shortcut(keys: &str) -> Result<Shortcut, String> {
-        if keys.trim().eq_ignore_ascii_case("Alt+Alt") { return Err("连按两次 Alt 已固定用于 Butterfly，请录制组合键".into()); }
         let shortcut = crate::normalize_global_shortcut(keys).parse::<Shortcut>().map_err(|e| format!("Meteor 快捷键无效：{e}"))?;
         if shortcut.mods.is_empty() { return Err("Meteor 全局快捷键至少需要 Ctrl、Alt、Shift 或 Win 修饰键".into()); }
         Ok(shortcut)
@@ -946,32 +896,6 @@ mod platform {
         let worker = WORKER.load(Ordering::Acquire);
         if worker != 0 { unsafe { PostMessageW(worker as HWND, WAKE, 0, 0); } }
     }
-    /// A hotkey grants the foreground right; raw input does not, and Windows 11 then leaves the
-    /// overlay without keyboard focus (Esc dead). A no-op mouse input makes Nova the last input
-    /// source, which SetForegroundWindow accepts.
-    fn grant_foreground() {
-        let input = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
-        unsafe { SendInput(1, &input, size_of::<INPUT>() as i32); }
-    }
-    /// (virtual key with Alt split into 0xA4/0xA5, key down, injected)
-    fn read_key(input: LPARAM) -> Option<(u32, bool, bool)> {
-        let mut data = RAWINPUT::default();
-        let mut size = size_of::<RAWINPUT>() as u32;
-        let read = unsafe {
-            GetRawInputData(input as HRAWINPUT, RID_INPUT, &mut data as *mut RAWINPUT as *mut _, &mut size, size_of::<RAWINPUTHEADER>() as u32)
-        };
-        if read == u32::MAX || data.header.dwType != RIM_TYPEKEYBOARD { return None; }
-        let key = unsafe { data.data.keyboard };
-        let flags = u32::from(key.Flags);
-        let vk = match key.VKey {
-            0xFF => return None, // no virtual key: fake/overrun scancode
-            0x12 if flags & RI_KEY_E0 != 0 => 0xA5,
-            0x12 => 0xA4,
-            vk => u32::from(vk),
-        };
-        // SendInput has no source device.
-        Some((vk, flags & RI_KEY_BREAK == 0, data.header.hDevice.is_null()))
-    }
     fn register(app: &AppHandle, slot: &mut Option<Shortcut>, want: Option<Shortcut>, paste: bool) -> Result<(), String> {
         let shortcuts = app.global_shortcut();
         // Session-shortcut sync unregisters everything; re-register whatever went missing.
@@ -986,20 +910,17 @@ mod platform {
         *slot = Some(shortcut);
         Ok(())
     }
-    struct Listener { window: HWND, registered: Option<Shortcut>, paste: Option<Shortcut>, listening: bool, failures: u32, taps: DoubleAlt }
+    struct Listener { registered: Option<Shortcut>, paste: Option<Shortcut>, failures: u32 }
     impl Listener {
         fn sync(&mut self, app: &AppHandle) {
             let allowed = ensure_allowed().is_ok();
             let active = allowed && !RECORDING.load(Ordering::Acquire);
             let hotkey = WANTED.lock().unwrap().filter(|_| active);
             let paste = WANTED_PASTE.lock().unwrap().filter(|shortcut| active && hotkey != Some(*shortcut));
-            // The Butterfly toggle is independent of Meteor's switch; only dev priority and recording pause it.
-            let tap = !RECORDING.load(Ordering::Acquire) && (cfg!(debug_assertions) || !dev_present());
             let result = {
-                let listen = self.listen(tap);
                 let main = register(app, &mut self.registered, hotkey, false);
                 let paste = register(app, &mut self.paste, paste, true);
-                listen.and(main).and(paste)
+                main.and(paste)
             };
             match result {
                 Ok(()) => self.failures = 0,
@@ -1012,32 +933,6 @@ mod platform {
             }
             // Dev took over or Meteor was disabled while the overlay was open.
             if !allowed && CAPTURE.lock().unwrap().is_some() { dismiss(app); }
-        }
-        fn listen(&mut self, on: bool) -> Result<(), String> {
-            if on == self.listening { return Ok(()); }
-            // One keyboard raw-input target per process. tao's default filter only wants focused
-            // device events and Nova never changes it, so nothing claims the registration back.
-            let device = RAWINPUTDEVICE {
-                usUsagePage: 0x01, usUsage: 0x06,
-                dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
-                hwndTarget: if on { self.window } else { std::ptr::null_mut() },
-            };
-            if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
-                return Err(format!("无法监听连按两次 Alt（Windows {}），Butterfly 快捷弹出不可用", unsafe { GetLastError() }));
-            }
-            self.listening = on;
-            self.taps = DoubleAlt::default();
-            Ok(())
-        }
-        fn key(&mut self, input: LPARAM, time: u32) {
-            if !self.listening { return; }
-            let Some((vk, down, injected)) = read_key(input) else { return; };
-            let held = |vk| unsafe { GetAsyncKeyState(vk) } < 0;
-            let modifiers = held(0x10) || held(0x11) || held(0x5B) || held(0x5C);
-            if self.taps.key(vk, down, injected, modifiers, u64::from(time)) {
-                grant_foreground();
-                crate::taskbar_status::toggle_bubble();
-            }
         }
     }
     fn trigger(app: &AppHandle, paste: bool) {
@@ -1058,22 +953,17 @@ mod platform {
         let app = app.clone();
         std::thread::spawn(move || unsafe {
             let class = "STATIC".encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-            // Message-only: never shown or activated; it only receives raw input, timers and wakes.
+            // Message-only: never shown or activated; it only receives timers and wakes.
             let window = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE,
                 std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
             if window.is_null() { report(&app, format!("Meteor 快捷键服务启动失败（Windows {}）", GetLastError())); return; }
             WORKER.store(window as usize, Ordering::Release);
             SetTimer(window, 1, 500, None);
-            let mut listener = Listener { window, registered: None, paste: None, listening: false, failures: 0, taps: DoubleAlt::default() };
+            let mut listener = Listener { registered: None, paste: None, failures: 0 };
             listener.sync(&app);
             let mut message = MSG::default();
             while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
-                match message.message {
-                    WM_INPUT => listener.key(message.lParam, message.time),
-                    WM_TIMER | WAKE => listener.sync(&app),
-                    _ => {}
-                }
-                // WM_INPUT still needs DefWindowProc cleanup, which the STATIC procedure falls back to.
+                if matches!(message.message, WM_TIMER | WAKE) { listener.sync(&app); }
                 DispatchMessageW(&message);
             }
         });
@@ -1348,47 +1238,6 @@ mod tests {
         settings.meteor_enabled = true;
         settings.meteor_shortcut.clear();
         assert!(validate(&settings).is_ok());
-    }
-    #[test]
-    fn double_alt_requires_two_short_pure_presses() {
-        let mut tap = DoubleAlt::default();
-        assert!(!tap.key(0xA4, true, false, false, 0));
-        assert!(!tap.key(0xA4, false, false, false, 60));
-        // An AutoHotkey-style injected mask key does not break the physical sequence.
-        assert!(!tap.key(0xE8, true, true, false, 61));
-        assert!(!tap.key(0xE8, false, true, false, 62));
-        assert!(!tap.key(0xA4, true, false, false, 100));
-        assert!(tap.key(0xA4, false, false, false, 150));
-        assert!(!tap.key(0xA4, false, false, false, 160));
-    }
-    #[test]
-    fn alt_tab_altgr_injected_alt_and_held_alt_do_not_trigger() {
-        for (other, injected, modifier, release) in [(0x09, false, false, 60), (0xA5, false, true, 60), (0xA4, true, false, 60), (0xA4, false, false, 400)] {
-            let mut tap = DoubleAlt::default();
-            tap.key(0xA4, true, false, false, 0);
-            tap.key(0xA4, false, false, false, 1);
-            tap.key(0xA4, true, false, false, 2);
-            tap.key(other, true, injected, modifier, 10);
-            assert!(!tap.key(0xA4, false, false, false, release));
-            tap.key(0xA4, true, false, false, release + 50);
-            assert!(!tap.key(0xA4, false, false, false, release + 100));
-        }
-        // Auto-repeat while Alt is held keeps arriving; the hold is still not a tap.
-        let mut tap = DoubleAlt::default();
-        tap.key(0xA4, true, false, false, 0);
-        tap.key(0xA4, false, false, false, 60);
-        for time in (100..1000).step_by(33) { tap.key(0xA4, true, false, false, time); }
-        assert!(!tap.key(0xA4, false, false, false, 1000));
-    }
-    #[test]
-    fn alternating_alt_sides_and_expired_sequences_do_not_trigger() {
-        for (second_key, second_time) in [(0xA5, 100), (0xA4, 600)] {
-            let mut tap = DoubleAlt::default();
-            tap.key(0xA4, true, false, false, 0);
-            tap.key(0xA4, false, false, false, 60);
-            tap.key(second_key, true, false, false, second_time);
-            assert!(!tap.key(second_key, false, false, false, second_time + 60));
-        }
     }
     #[test]
     fn selection_is_bounded_and_accepts_points_or_rectangles() {

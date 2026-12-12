@@ -9,6 +9,7 @@ const result = await build({
   stdin: {
     contents: `export { HtmlTurn } from './src/components/HtmlTurn';
       export { state } from './src/store';
+      export { rememberPromptDisplay } from './src/promptDisplay';
       export { renderToString } from '@solidjs/web';`,
     resolveDir: process.cwd(), loader: 'ts',
   },
@@ -40,7 +41,7 @@ const result = await build({
     },
   }],
 });
-const { HtmlTurn, state, renderToString } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
+const { HtmlTurn, state, rememberPromptDisplay, renderToString } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 const render = (group, expanded = {}, options = {}) => {
   state.expanded = expanded;
   // Solid 2 encodes static non-ASCII text as numeric entities; compare displayed text, not that encoding.
@@ -104,7 +105,8 @@ assert(html.includes('a'.repeat(999) + '…'));
 assert(!html.includes('\uD83D…'), 'collapsed preview must not leave an unpaired surrogate');
 assert(!html.includes('z'.repeat(1000)));
 assert(render({ user: { ...user, text: longPrompt }, body: [] }, { 'user-text-1': true }).includes(longPrompt));
-const rewritten = '[蝴蝶助理投递 test]\n用户原文：\nshort prompt\n\n补充上下文（不得扩大用户授权）：\nsecret system suffix';
+const rewritten = 'rewritten system prompt with a secret system suffix';
+rememberPromptDisplay(rewritten, 'short prompt');
 html = render({ user: { ...user, text: rewritten }, body: [] });
 assert.match(html, /short prompt/);
 assert.doesNotMatch(html, /secret system suffix/);

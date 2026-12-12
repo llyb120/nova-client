@@ -36,7 +36,7 @@ const WORKTREE_READY_TIMEOUT_SECS: u64 = 120;
 /// Maximum number of scheduled tasks launching concurrently at the same tick.
 const MAX_CONCURRENT_LAUNCHES: usize = 5;
 /// Threshold after which a tracked running thread that is no longer running and lacks a Turn
-/// item is considered orphaned/stalled (mirrors `taskbar_status/assistant.rs`).
+/// item is considered orphaned/stalled.
 const STALLED_RUN_MS: i64 = 60_000;
 
 struct ActiveRunTrack {

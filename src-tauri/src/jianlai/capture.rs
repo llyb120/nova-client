@@ -272,23 +272,14 @@ pub(crate) fn paint_pointer(size: i32, shape: fn(f32, f32) -> (f32, (f32, f32, f
     pixels
 }
 
-pub(super) fn overlay_bounds(desktop_capture: bool) -> Option<crate::taskbar_status::Rect> {
-    desktop_capture.then(crate::taskbar_status::bounds).flatten()
-}
-
-pub(super) fn overlay_on_surface(surface: &Surface, bounds: Option<crate::taskbar_status::Rect>) -> Option<crate::taskbar_status::Rect> {
-    bounds.filter(|r| (r.left as i64) < surface.x as i64 + surface.width as i64 && r.right as i64 > surface.x as i64
-        && (r.top as i64) < surface.y as i64 + surface.height as i64 && r.bottom as i64 > surface.y as i64)
-}
-
-pub(super) fn overlay_region(surface: &Surface, pixels: (u32, u32), bounds: Option<crate::taskbar_status::Rect>) -> Option<crate::visual_guard::PixelRect> {
-    let r = bounds?;
+/// Maps a screen-space rectangle onto a captured surface's pixels, rounding inward so pixels
+/// partly outside the rectangle at fractional scales are never exempted.
+pub(super) fn surface_region(surface: &Surface, pixels: (u32, u32), r: nova_regions::Rect) -> Option<crate::visual_guard::PixelRect> {
     if surface.width == 0 || surface.height == 0 || pixels.0 == 0 || pixels.1 == 0
         || r.left >= r.right || r.top >= r.bottom { return None; }
     let axis = |start: i32, end: i32, origin: i32, size: u32, pixels: u32| {
         let start = (start as i64 - origin as i64).clamp(0, size as i64) as u64 * pixels as u64;
         let end = (end as i64 - origin as i64).clamp(0, size as i64) as u64 * pixels as u64;
-        // Round inward: never exempt pixels partly outside the overlay at fractional scales.
         (start.div_ceil(size as u64) as u32, (end / size as u64) as u32)
     };
     let (left, right) = axis(r.left, r.right, surface.x, surface.width, pixels.0);
@@ -687,7 +678,6 @@ impl Default for CaptureOpts<'_> {
 }
 
 pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u32>, region: Option<Region>, max_edge: u32, opts: CaptureOpts<'_>, state: &mut Option<Snapshot>) -> Result<Value> {
-    let _activity = crate::taskbar_status::activity("截取画面");
     let started = Instant::now();
     let mut capture_ms = 0;
     let mut resize_ms = 0;
@@ -932,7 +922,7 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
     let mut next_control_id: u32 = 1;
     let host_mon_for_wgc = monitor_id;
 
-    let mut save = |surface: Surface, image_arc: Arc<xcap::image::RgbaImage>, stability: Value, overlay, desktop_capture, current_fg: Option<(u32, u32)>, is_wgc: bool, frame_changed_vs_pre: bool, _monitor: Option<&Monitor>| -> Result<()> {
+    let mut save = |surface: Surface, image_arc: Arc<xcap::image::RgbaImage>, stability: Value, desktop_capture, current_fg: Option<(u32, u32)>, is_wgc: bool, frame_changed_vs_pre: bool, _monitor: Option<&Monitor>| -> Result<()> {
         #[cfg(not(windows))]
         let _ = frame_changed_vs_pre;
         #[cfg(windows)]
@@ -1045,7 +1035,7 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
         };
         let ignored: Vec<_> = ignored_bounds
             .into_iter()
-            .filter_map(|r| overlay_region(&surface, image.dimensions(), Some(r)))
+            .filter_map(|r| surface_region(&surface, image.dimensions(), r))
             .collect();
         let padded_ignored = nova_regions::expand_scaled_regions(&ignored, original_pixels, image.dimensions());
         let plain = if !padded_ignored.is_empty() {
@@ -1062,8 +1052,6 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
             pixels: image.dimensions(),
             source_pixels: original_pixels,
             region,
-            overlay,
-            desktop_capture,
             wgc_window: is_wgc.then_some(surface.id),
             host_monitor_id: if is_wgc {
                 host_mon_for_wgc
@@ -1228,7 +1216,6 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
                                     extra_excluded.push(ov.phys_rect);
                                 }
                                 probe_live_outside_point(
-                                    &shot,
                                     hh,
                                     hr,
                                     Some(ov.surface_rect),
@@ -2032,7 +2019,7 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
             .find(|c| c.stream == win_stream && c.region.is_none())
             .map(|c| &c.raw);
         let capture_started = Instant::now();
-        let (wgc_img, stability, _) = sample_frame(
+        let (wgc_img, stability) = sample_frame(
             || {
                 if let Some(first) = first_grab.take() {
                     return Ok(CapturedFrame {
@@ -2055,7 +2042,7 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
         )?;
         capture_ms += capture_started.elapsed().as_millis();
         let frame_changed = !pre_action_raw.is_some_and(|b| Arc::ptr_eq(b, &wgc_img));
-        save(surface, wgc_img, stability, None, false, before, true, frame_changed, None)?;
+        save(surface, wgc_img, stability, false, before, true, frame_changed, None)?;
         true
     } else {
         false
@@ -2072,7 +2059,7 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
         }
         let surface = window_surface(&w)?;
         let capture_started = Instant::now();
-        let (image, stability, overlay) = sample_frame(
+        let (image, stability) = sample_frame(
             || {
                 Ok(CapturedFrame {
                     image: Arc::new(w.capture_image().map_err(err)?),
@@ -2089,11 +2076,11 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
         if window_surface(&w)? != surface {
             return Err("截图期间窗口移动，请重新截图".into());
         }
-        save(surface, image, stability, overlay, false, before, false, true, None)?;
+        save(surface, image, stability, false, before, false, true, None)?;
     } else if bg {
         let surface = background::seat_surface()?;
         let capture_started = Instant::now();
-        let (image, stability, overlay) = sample_frame(
+        let (image, stability) = sample_frame(
             || {
                 Ok(CapturedFrame {
                     image: Arc::new(background::seat_grab()?),
@@ -2107,7 +2094,7 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
             &opts,
         )?;
         capture_ms += capture_started.elapsed().as_millis();
-        save(surface, image, stability, overlay, false, before, false, true, None)?;
+        save(surface, image, stability, false, before, false, true, None)?;
     } else {
         let monitors = Monitor::all().map_err(err)?;
         if monitors.is_empty() || monitors.len() > 16 {
@@ -2126,7 +2113,7 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
             let mut last_verified_fg = prev_snap_fg;
             let mut last_verified_raw = pre_action_raw.cloned();
             let mut require_fresh_next = opts.require_fresh;
-            let (image, stability, overlay) = sample_frame(
+            let (image, stability) = sample_frame(
                 || {
                     let fg_start = foreground()?;
                     if (!opts.settle && !opts.allow_fg_change && fg_start != before) || monitor_surface(&m)? != surface {
@@ -2169,7 +2156,7 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
             }
             capture_ms += capture_started.elapsed().as_millis();
             let frame_changed = !pre_action_raw.is_some_and(|b| Arc::ptr_eq(b, &image));
-            save(surface, image, stability, overlay, true, before, false, frame_changed, Some(&m))?;
+            save(surface, image, stability, true, before, false, frame_changed, Some(&m))?;
         }
         if shots.is_empty() { return Err("显示器不存在，请重新截图".into()); }
     }

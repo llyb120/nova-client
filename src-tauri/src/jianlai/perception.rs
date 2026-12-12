@@ -79,21 +79,6 @@ pub(super) fn count_controls_in_rect(controls: &[ControlTarget], rect: [u32; 4])
         .count()
 }
 
-pub(super) fn union_pixel_rect(
-    a: Option<crate::visual_guard::PixelRect>,
-    b: Option<crate::visual_guard::PixelRect>,
-) -> Option<crate::visual_guard::PixelRect> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(crate::visual_guard::PixelRect {
-            left: a.left.min(b.left),
-            top: a.top.min(b.top),
-            right: a.right.max(b.right),
-            bottom: a.bottom.max(b.bottom),
-        }),
-        (a, b) => a.or(b),
-    }
-}
-
 #[cfg(all(windows, test))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1119,8 +1104,6 @@ pub(super) fn mint_uia_snapshot_with_geom(
         pixels: minted_pixels,
         source_pixels: minted_source_pixels,
         region: None,
-        overlay: None,
-        desktop_capture: false,
         wgc_window: Some(hwnd),
         host_monitor_id: host_mon,
     };
@@ -1248,7 +1231,6 @@ pub(super) fn mint_uia_snapshot_with_geom(
                 extra_excluded.push(ov.rect);
             }
             let screen_pt = probe_live_outside_point(
-                &shot,
                 hh,
                 hr,
                 Some(ov.surface_rect),

@@ -106,20 +106,6 @@ pub(super) fn resolve_point(
     }
 }
 
-pub(super) fn action_activity(a: &Action) -> &'static str {
-    match a.action.as_str() {
-        "click" | "double_click" | "toggle" | "select" => "点击控件",
-        "type" => "输入内容",
-        "press" => "发送按键",
-        "scroll" => "滚动页面",
-        "drag" => "拖动控件",
-        "dismiss" => "关闭弹层",
-        "wait" | "wait_until" => "等待界面",
-        "move" => "移动指针",
-        _ => "操作桌面",
-    }
-}
-
 /// Splits a key combination string on `+` while preserving literal `+` as a key token
 /// (e.g. `"Ctrl++"` -> `["Ctrl", "+"]`, `"Ctrl+Shift++"` -> `["Ctrl", "Shift", "+"]`, `"+"` -> `["+"]`).
 pub(super) fn split_key_combo(raw: &str) -> Vec<&str> {
@@ -2085,17 +2071,8 @@ fn physical_click_outside_pt(
 
 #[cfg(windows)]
 #[inline]
-fn is_allowed_outside_pt(
-    shot: &Shot,
-    cur_tb: Option<crate::taskbar_status::Rect>,
-    x: i32,
-    y: i32,
-) -> bool {
-    ![shot.overlay, cur_tb]
-        .into_iter()
-        .flatten()
-        .any(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-        && privilege::check_point_target(x, y, None).is_ok()
+fn is_allowed_outside_pt(x: i32, y: i32) -> bool {
+    privilege::check_point_target(x, y, None).is_ok()
 }
 
 /// Maps `shot`-scoped `ControlTarget` image-pixel rectangles back to physical screen rectangles
@@ -2161,7 +2138,6 @@ pub(super) fn should_probe_bare_dismiss_outside(
 /// `control_rects`. Never returns an unverified geometric point.
 #[cfg(windows)]
 pub(super) fn probe_live_outside_point(
-    shot: &Shot,
     host_hwnd: u32,
     host_rect: (i32, i32, i32, i32),
     ov_rect: Option<(i32, i32, i32, i32)>,
@@ -2169,12 +2145,11 @@ pub(super) fn probe_live_outside_point(
     control_rects: &[(i32, i32, i32, i32)],
     preferred: Option<(i32, i32)>,
 ) -> Option<(i32, i32)> {
-    let cur_tb = overlay_on_surface(&shot.surface, overlay_bounds(shot.desktop_capture));
     let mut cands: Vec<(i32, i32)> = Vec::new();
     if let Some((px, py)) = preferred {
         let inside_ov = ov_rect.is_some_and(|r| uia::point_excluded_by_rects((px, py), &[r], 6));
         let inside_extra = uia::point_excluded_by_rects((px, py), extra_excluded, 6);
-        if !inside_ov && !inside_extra && is_allowed_outside_pt(shot, cur_tb, px, py) {
+        if !inside_ov && !inside_extra && is_allowed_outside_pt(px, py) {
             cands.push((px, py));
         }
     }
@@ -2185,7 +2160,7 @@ pub(super) fn probe_live_outside_point(
             extra_excluded,
             control_rects,
         ) {
-            if is_allowed_outside_pt(shot, cur_tb, pt.0, pt.1) && !cands.contains(&pt) {
+            if is_allowed_outside_pt(pt.0, pt.1) && !cands.contains(&pt) {
                 cands.push(pt);
             }
         }
@@ -2269,7 +2244,7 @@ pub(super) fn input(
                 .map(|(_, _, _, r)| r)
                 .collect();
             let base_ov = snap.overlay_rect.or_else(|| popup_rects.first().copied());
-            probe_live_outside_point(shot, hh, hr, base_ov, &popup_rects, &ctrl_rects, orig)
+            probe_live_outside_point(hh, hr, base_ov, &popup_rects, &ctrl_rects, orig)
         });
         if let Some(safe) = safe {
             a.exact_screen = Some(safe);
@@ -2290,7 +2265,6 @@ pub(super) fn input(
     }
 
     let mut expected_foreground = snap.foreground;
-    let _activity = crate::taskbar_status::activity(action_activity(a));
     let button = match a.button.as_deref() {
         Some("right") => Button::Right,
         Some("middle") => Button::Middle,
@@ -2510,7 +2484,7 @@ pub(super) fn input(
                                     .collect()
                             };
                             let base_ov = snap.overlay_rect.or_else(|| host_popups.first().copied());
-                            probe_live_outside_point(shot, hh, hr, base_ov, &host_popups, &ctrl_rects, None)
+                            probe_live_outside_point(hh, hr, base_ov, &host_popups, &ctrl_rects, None)
                         });
                         if let Some((ox, oy)) = chosen_out {
                             if physical_click_outside_pt(
@@ -2660,7 +2634,6 @@ pub(super) fn screen_input(
     if a.target.is_some() {
         return Err("实时 target 定位当前支持 Windows，其它平台请使用屏幕 x/y".into());
     }
-    let _activity = crate::taskbar_status::activity(action_activity(a));
     let button = match a.button.as_deref() {
         Some("right") => Button::Right,
         Some("middle") => Button::Middle,
@@ -2846,22 +2819,6 @@ pub(super) fn act_on_screen(request: &Request, raw_actions: &[Action]) -> Result
         if !matches!(actions[index].action.as_str(), "type" | "wait" | "wait_until" | "move") && batch.active() {
             if let Err(e) = batch.finish() {
                 failure = Some(e);
-                break;
-            }
-        }
-        if guarded_pointer(&actions[index]) && actions[index].target.is_none() {
-            let start = resolve_point(None, Space::Screen, actions[index].x, actions[index].y)?;
-            let end = if actions[index].action == "drag" {
-                resolve_point(None, Space::Screen, actions[index].to_x, actions[index].to_y)?
-            } else {
-                start
-            };
-            if overlay_bounds(true).is_some_and(|r| {
-                [start, end]
-                    .iter()
-                    .any(|&(x, y)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-            }) {
-                failure = Some("工具不能点击或拖动任务栏状态提示，请选择提示区域之外的目标".into());
                 break;
             }
         }

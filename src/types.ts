@@ -24,7 +24,7 @@ export interface ModelTarget {
 export type SceneKey = "lightweight" | "coding" | "computer";
 export type SceneModels = Record<SceneKey, ModelTarget[]>;
 export const SCENES: { key: SceneKey; label: string; hint: string }[] = [
-  { key: "lightweight", label: "轻量化", hint: "自动模式会话的起手模型；标题、摘要、上下文压缩、/stage、Butterfly、Meteor" },
+  { key: "lightweight", label: "轻量化", hint: "自动模式会话的起手模型；标题、摘要、上下文压缩、/stage、Meteor" },
   { key: "coding", label: "编码", hint: "写代码、改仓库、调试和构建测试" },
   { key: "computer", label: "剑来", hint: "操作桌面应用与浏览器" },
 ];
@@ -205,7 +205,7 @@ export interface ThreadMeta {
   worktree?: Worktree | null;
   /** 兼容旧版本训练记录，仅用于保持历史隔离。 */
   experienceThread?: boolean;
-  /** 隐藏后台会话（如星尘摘要）及兼容旧版隐藏记录：不进普通列表。 */
+  /** 隐藏后台会话及兼容旧版隐藏记录：不进普通列表。 */
   employeeThread?: boolean;
   /** 由主会话调度的子 Agent 执行记录，仅供查看。 */
   subagent?: boolean;
@@ -377,7 +377,7 @@ export interface Thread {
   worktree?: Worktree | null;
   /** 兼容旧版本训练记录，仅用于保持历史隔离。 */
   experienceThread?: boolean;
-  /** 隐藏后台会话（如星尘摘要）及兼容旧版隐藏记录：不进普通列表。 */
+  /** 隐藏后台会话及兼容旧版隐藏记录：不进普通列表。 */
   employeeThread?: boolean;
   /** 由主会话调度的子 Agent 执行记录，仅供查看。 */
   subagent?: boolean;
@@ -553,7 +553,7 @@ export interface Settings {
   terminalMenuItems: TerminalMenuItem[];
   /** 界面皮肤（ink-dark / ink-light / rainbow / gujian-dark / gujian-light / nanyuan-dark / nanyuan-light / zhaolie-dark / zhaolie-light / nyanko-light / nyanko-dark / kid-dark / haibara-light，空 = 未设置） */
   theme: string;
-  /** 简易模式（面向普通用户）：隐藏 Butterfly 显示、隐藏模型与项目选择器（统一临时项目与服务端模型）、按时间展示会话。 */
+  /** 简易模式（面向普通用户）：隐藏模型与项目选择器（统一临时项目与服务端模型）、按时间展示会话。 */
   simpleMode: boolean;
   /** 会话历史展示方式（按项目 / 按时间） */
   historyDisplayMode: "project" | "time";

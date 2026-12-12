@@ -653,9 +653,6 @@ pub struct Thread {
     /// 因此随会话文件落盘，由前端在计数变化时写回。
     #[serde(default)]
     pub unread_turns: u32,
-    /// Butterfly 已查看的结果版本；随会话保存，重启后不重复提醒。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub taskbar_seen_at: Option<i64>,
     /// 漫游角色：None = 本地会话；Some("host") = 我替别人在本机执行；
     /// Some("guest") = 我在别人机器上执行、本机只接收展示
     #[serde(default)]
@@ -675,7 +672,7 @@ pub struct Thread {
     /// 旧版本训练记录标记：仅为保持本地隔离而兼容，不再创建此类会话。
     #[serde(default)]
     pub experience_thread: bool,
-    /// 隐藏后台会话标记（星尘摘要与兼容旧版数字员工会话）：不进普通会话列表与远程同步。
+    /// 隐藏后台会话标记（兼容旧版数字员工会话）：不进普通会话列表与远程同步。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub employee_thread: bool,
     /// 由主会话调度的子 Agent 执行记录；前端仅供查看。
@@ -848,7 +845,6 @@ impl Thread {
             ephemeral,
             starred: false,
             unread_turns: 0,
-            taskbar_seen_at: None,
             roaming_role: None,
             roaming_peer: None,
             roaming_peer_name: None,
@@ -1436,7 +1432,7 @@ pub struct ThreadMeta {
     /// 兼容旧版本训练记录，避免混入普通历史。
     #[serde(default)]
     pub experience_thread: bool,
-    /// 隐藏后台会话标记（星尘摘要与兼容旧版数字员工会话）：不进普通会话列表与远程同步。
+    /// 隐藏后台会话标记（兼容旧版数字员工会话）：不进普通会话列表与远程同步。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub employee_thread: bool,
     /// 由主会话调度的子 Agent 执行记录；前端仅供查看。
@@ -2186,7 +2182,6 @@ impl ThreadStore {
             copy.pending_stage_context = None;
             copy.handoff_from = (!copy.items.is_empty()).then(|| copy.agent_kind.clone());
             copy.unread_turns = 0;
-            copy.taskbar_seen_at = None;
             copy.ephemeral = false;
             copy.employee_thread = false;
             copy.experience_thread = false;
@@ -3082,12 +3077,10 @@ mod tests {
         let object = value.as_object_mut().expect("线程应序列化为对象");
         object.remove("starred");
         object.remove("unreadTurns");
-        object.remove("taskbarSeenAt");
 
         let restored: Thread = serde_json::from_value(value).expect("旧线程应可反序列化");
         assert!(!restored.starred);
         assert_eq!(restored.unread_turns, 0);
-        assert_eq!(restored.taskbar_seen_at, None);
     }
 }
 

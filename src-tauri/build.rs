@@ -42,7 +42,7 @@ fn build_windows_shell_shim() {
 }
 
 /// Tauri's default manifest plus a Windows 8+ compatibility declaration: layered *child*
-/// windows (the taskbar island on Windows 11) are only created for 8-aware applications.
+/// windows are only created for 8-aware applications.
 const APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
     <dependentAssembly>

@@ -424,7 +424,6 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
         return Ok(json!({"images":[{"path":path}],"historical":true}));
     }
     if request.operation == "elements" {
-        let _activity = crate::taskbar_status::activity("观察控件");
         let mut state = load_snapshot(&owner, bg);
         let prior = state.clone();
         let mut res = elements(&request, &mut state, &owner, bg)?;
@@ -458,13 +457,6 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
         None
     };
     let mut state = load_snapshot(&owner, bg);
-    let _activity = crate::taskbar_status::activity(match request.operation.as_str() {
-        "windows" => "观察窗口",
-        "screenshot" => "截取画面",
-        "act" => "操作桌面",
-        "activate" => "切换窗口",
-        _ => "查看桌面记录",
-    });
     match request.operation.as_str() {
         "windows" => {
             // One round-trip start: list windows and, on request, observe the bound target immediately.

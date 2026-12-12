@@ -42,7 +42,7 @@ pub(crate) fn changed_tiles(a: &RgbaImage, b: &RgbaImage, exclude: Option<PixelR
     changed_tiles_excluding(a, b, exclude.as_slice())
 }
 
-/// Same as `changed_tiles`, allowing multiple excluded self-UI / taskbar status / clock rectangles.
+/// Same as `changed_tiles`, allowing multiple excluded self-UI / clock rectangles.
 pub(crate) fn changed_tiles_excluding(
     a: &RgbaImage,
     b: &RgbaImage,

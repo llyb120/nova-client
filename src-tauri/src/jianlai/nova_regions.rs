@@ -1,5 +1,7 @@
-//! Ignore visible Nova/Butterfly refreshes and the native taskbar clock, never foreign windows.
-use crate::taskbar_status::Rect;
+//! Ignore visible Nova self-UI refreshes and the native taskbar clock, never foreign windows.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
 
 // Only the comparison copy is masked; screenshots and stale-target guards keep real pixels.
 pub(super) fn comparison_pixels(image: &xcap::image::RgbaImage, regions: &[crate::visual_guard::PixelRect]) -> xcap::image::RgbaImage {
@@ -86,7 +88,7 @@ pub(super) fn visible() -> Vec<Rect> {
         Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         UI::{HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2}, WindowsAndMessaging::*},
     };
-    unsafe fn children(parent: HWND, bounds: Rect, above: &[Rect], nova_pids: &[u32], shell_pid: u32, remaining: &mut usize) -> Option<Vec<Rect>> {
+    unsafe fn children(parent: HWND, bounds: Rect, above: &[Rect], shell_pid: u32, remaining: &mut usize) -> Option<Vec<Rect>> {
         let mut covers = above.to_vec();
         let mut ignored = Vec::new();
         let mut child = GetTopWindow(parent);
@@ -105,7 +107,7 @@ pub(super) fn visible() -> Vec<Rect> {
                 let class = String::from_utf16_lossy(&class[..len as usize]);
                 let rect = Rect { left:r.left.max(bounds.left), top:r.top.max(bounds.top), right:r.right.min(bounds.right), bottom:r.bottom.min(bounds.bottom) };
                 if rect.left < rect.right && rect.top < rect.bottom {
-                    if (nova_pids.contains(&pid) && class == "Nova.TaskbarStatus") || (pid == shell_pid && class == "TrayClockWClass") {
+                    if pid == shell_pid && class == "TrayClockWClass" {
                         let mut parts = vec![rect];
                         for cover in &covers {
                             parts = subtract(parts, *cover);
@@ -115,11 +117,11 @@ pub(super) fn visible() -> Vec<Rect> {
                         ignored.extend(parts);
                     } else if pid == shell_pid && class == "TrayNotifyWnd" {
                         // The native clock is nested here; never mask the whole notification area.
-                        ignored.extend(children(child, rect, &covers, nova_pids, shell_pid, remaining)?);
+                        ignored.extend(children(child, rect, &covers, shell_pid, remaining)?);
                     }
                     // Windows 11's full-taskbar XAML / ReBar layout containers sit as siblings inside
-                    // `Shell_TrayWnd` while DWM composites `WS_EX_LAYERED` `Nova.TaskbarStatus` above them;
-                    // never let Explorer's internal layout hosts wipe out `Nova.TaskbarStatus` or `TrayClockWClass`!
+                    // `Shell_TrayWnd` and are composited above the clock; never let Explorer's internal
+                    // layout hosts wipe out `TrayClockWClass`!
                     let is_shell_layout_host = pid == shell_pid
                         && matches!(
                             class.as_str(),
@@ -144,20 +146,11 @@ pub(super) fn visible() -> Vec<Rect> {
         if previous.is_null() { return Vec::new(); }
         let regions = (|| {
             let mut pid = 0;
-            // Butterfly is a native Explorer child. Its PID also identifies peer Nova/Dev windows.
+            let self_pid = std::process::id();
+            // Only the shell's native clock inside Shell_TrayWnd is ignored.
             let taskbar = FindWindowW(windows_sys::core::w!("Shell_TrayWnd"), std::ptr::null());
             let mut shell_pid = 0;
-            GetWindowThreadProcessId(taskbar, &mut shell_pid);
-            let mut nova_pids = vec![std::process::id()];
-            let mut chip = std::ptr::null_mut();
-            if !taskbar.is_null() {
-                // ponytail: at most 16 simultaneous Nova instances; use a process registry if exceeded.
-                for _ in 0..16 {
-                    chip = FindWindowExW(taskbar, chip, windows_sys::core::w!("Nova.TaskbarStatus"), std::ptr::null());
-                    if chip.is_null() { break; }
-                    if GetWindowThreadProcessId(chip, &mut pid) != 0 && !nova_pids.contains(&pid) { nova_pids.push(pid); }
-                }
-            }
+            if !taskbar.is_null() { GetWindowThreadProcessId(taskbar, &mut shell_pid); }
             let mut above = Vec::new();
             let mut ignored = Vec::new();
             let mut hwnd = GetTopWindow(std::ptr::null_mut());
@@ -194,7 +187,7 @@ pub(super) fn visible() -> Vec<Rect> {
                         if !capture_excluded && bounds.left < bounds.right && bounds.top < bounds.bottom {
                             // Transparent/layered overlays block exclusions, but are never themselves ignored.
                             let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                            if nova_pids.contains(&pid) && style & (WS_EX_LAYERED | WS_EX_TRANSPARENT) == 0 {
+                            if pid == self_pid && style & (WS_EX_LAYERED | WS_EX_TRANSPARENT) == 0 {
                                 let mut parts = vec![Rect { left:bounds.left, top:bounds.top, right:bounds.right, bottom:bounds.bottom }];
                                 for cover in &above {
                                     parts = subtract(parts, *cover);
@@ -206,7 +199,7 @@ pub(super) fn visible() -> Vec<Rect> {
                             if hwnd == taskbar {
                                 // ponytail: 256 native taskbar descendants; unvisited UI stays observed.
                                 let rect = Rect { left:bounds.left, top:bounds.top, right:bounds.right, bottom:bounds.bottom };
-                                ignored.extend(children(hwnd, rect, &above, &nova_pids, shell_pid, &mut 256)?);
+                                ignored.extend(children(hwnd, rect, &above, shell_pid, &mut 256)?);
                             }
                             above.push(Rect { left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom });
                         }
@@ -227,15 +220,15 @@ mod tests {
 
     #[test]
     fn stable_masks_do_not_depend_on_other_screens_or_enumeration_order() {
-        let chip = Rect { left:1290,top:1046,right:1590,bottom:1074 };
+        let self_ui = Rect { left:1290,top:1046,right:1590,bottom:1074 };
         let clock = Rect { left:1794,top:1040,right:1867,bottom:1080 };
         let nova = Rect { left:-1600,top:100,right:-200,bottom:900 };
-        assert_eq!(stable(&[nova,chip,clock],&[clock,chip]),vec![chip,clock]);
-        assert_eq!(stable(&[chip,clock],&[clock,chip]),vec![chip,clock]);
+        assert_eq!(stable(&[nova,self_ui,clock],&[clock,self_ui]),vec![self_ui,clock]);
+        assert_eq!(stable(&[self_ui,clock],&[clock,self_ui]),vec![self_ui,clock]);
         let menu = Rect { left:1400,top:1000,right:1500,bottom:1080 };
-        let visible = subtract(vec![chip],menu);
-        assert_eq!(stable(&[chip],&visible).iter().map(|r|(r.right-r.left)*(r.bottom-r.top)).sum::<i32>(),200*28);
-        assert!(stable(&[chip],&[]).is_empty(),"a disappeared mask must expose new content");
+        let visible = subtract(vec![self_ui],menu);
+        assert_eq!(stable(&[self_ui],&visible).iter().map(|r|(r.right-r.left)*(r.bottom-r.top)).sum::<i32>(),200*28);
+        assert!(stable(&[self_ui],&[]).is_empty(),"a disappeared mask must expose new content");
     }
 
     #[test]
@@ -243,19 +236,19 @@ mod tests {
         use xcap::image::{imageops::{resize, FilterType}, Rgba, RgbaImage};
         use crate::visual_guard::PixelRect;
         let page = RgbaImage::from_pixel(1920,1080,Rgba([255,255,255,255]));
-        let chip = PixelRect { left:1290,top:1046,right:1590,bottom:1074 };
+        let self_ui = PixelRect { left:1290,top:1046,right:1590,bottom:1074 };
         let clock = PixelRect { left:1794,top:1040,right:1867,bottom:1080 };
         let mut refresh = page.clone();
-        for r in [chip,clock] { for y in r.top..r.bottom { for x in r.left..r.right { refresh.put_pixel(x,y,Rgba([0,0,0,255])); } } }
-        let compare = |image: &RgbaImage| resize(&comparison_pixels(image,&[chip,clock]),1600,900,FilterType::Triangle);
+        for r in [self_ui,clock] { for y in r.top..r.bottom { for x in r.left..r.right { refresh.put_pixel(x,y,Rgba([0,0,0,255])); } } }
+        let compare = |image: &RgbaImage| resize(&comparison_pixels(image,&[self_ui,clock]),1600,900,FilterType::Triangle);
         assert_eq!(compare(&page),compare(&refresh),"mask before resizing so animation cannot bleed out");
-        refresh.put_pixel(chip.left-1,chip.top,Rgba([0,0,0,255]));
+        refresh.put_pixel(self_ui.left-1,self_ui.top,Rgba([0,0,0,255]));
         assert_ne!(compare(&page),compare(&refresh));
-        assert_eq!(page.get_pixel(chip.left,chip.top)[0],255,"real screenshots remain unmasked");
+        assert_eq!(page.get_pixel(self_ui.left,self_ui.top)[0],255,"real screenshots remain unmasked");
         let slot = Rect { left:1290,top:1046,right:1590,bottom:1074 };
         let menu = Rect { left:1400,top:1000,right:1500,bottom:1080 };
         assert_eq!(subtract(vec![slot],menu).iter().map(|r|(r.right-r.left)*(r.bottom-r.top)).sum::<i32>(),200*28);
-        assert!(subtract(subtract(vec![slot],menu),slot).is_empty(),"overlapping peer chips share one mask");
+        assert!(subtract(subtract(vec![slot],menu),slot).is_empty(),"overlapping self masks collapse cleanly");
     }
 
     #[cfg(windows)]
@@ -267,7 +260,7 @@ mod tests {
         let after = visible();
         let masks = stable(&before,&after);
         println!("visible masks before={before:?} after={after:?} stable={masks:?}");
-        assert!(!masks.is_empty(),"requires a visible Nova/Butterfly or native taskbar clock");
+        assert!(!masks.is_empty(),"requires a visible Nova window or the native taskbar clock");
     }
 
     #[test]

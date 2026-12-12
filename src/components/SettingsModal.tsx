@@ -1723,7 +1723,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   <ShortcutKeyCapture value={meteorShortcut() || "未设置"} onChange={setMeteorShortcut} />
                   <button type="button" class="btn secondary" onClick={() => setMeteorShortcut("")}>清除</button>
                 </div>
-                <span class="field-hint">目前支持 Windows。默认不设置（连按两次 Alt 用于弹出/关闭 Butterfly）；点击上方按钮可录制组合键（需包含 Ctrl、Alt、Shift 或 Win，以系统全局快捷键注册），Esc 取消录制。若组合键已被其他程序占用会提示注册失败，请换一个。</span>
+                <span class="field-hint">目前支持 Windows。默认不设置；点击上方按钮可录制组合键（需包含 Ctrl、Alt、Shift 或 Win，以系统全局快捷键注册），Esc 取消录制。若组合键已被其他程序占用会提示注册失败，请换一个。</span>
               </div>
               <div class="field">
                 <span class="field-label">星移（StartShift）快捷键</span>
@@ -1741,7 +1741,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   <button type="button" class="btn secondary" onClick={() => setJianpuShortcut("Alt+R")}>恢复 Alt+R</button>
                   <button type="button" class="btn secondary" onClick={() => setJianpuShortcut("")}>关闭</button>
                 </div>
-                <span class="field-hint">目前支持 Windows。按一次开始录制你的桌面操作（暖金边框 + 带录制圆点的箭头指针），再按一次停止；也可在 Butterfly 悬停面板里开始/停止。注册为全局快捷键后，其他程序自己的同名快捷键（如 Word 的 Alt+R）会被占用。录制的打字内容按原文保存在本机。</span>
+                <span class="field-hint">目前支持 Windows。按一次开始录制你的桌面操作（暖金边框 + 带录制圆点的箭头指针），再按一次停止。注册为全局快捷键后，其他程序自己的同名快捷键（如 Word 的 Alt+R）会被占用。录制的打字内容按原文保存在本机。</span>
               </div>
               <div class="field">
                 <span class="field-label">最近剪贴板</span>
@@ -1767,7 +1767,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
             <section class="settings-group">
               <h3 class="settings-group-title">场景模型</h3>
               <p class="settings-group-desc">
-                每个场景按顺序使用第一个可用的模型，失效时自动切换到下一个。自动模式以轻量化模型开局，在同一会话内按需临时切换编码或剑来模型，工作完成后自动切回原模型，不另开场景会话。轻量化场景还用于标题、摘要、上下文压缩、/stage、Butterfly 和 Meteor。每个场景至少配置一个模型。
+                每个场景按顺序使用第一个可用的模型，失效时自动切换到下一个。自动模式以轻量化模型开局，在同一会话内按需临时切换编码或剑来模型，工作完成后自动切回原模型，不另开场景会话。轻量化场景还用于标题、摘要、上下文压缩、/stage 和 Meteor。每个场景至少配置一个模型。
               </p>
               <For each={SCENES}>
                 {(scene) => (
@@ -1845,7 +1845,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   <span>开启简易模式（面向普通用户）</span>
                 </label>
                 <span class="field-hint">
-                  开启后将隐藏桌面 Butterfly 浮标、隐藏模型与项目选择器（统一使用服务端模型与临时项目），并按时间展示会话列表。
+                  开启后将隐藏模型与项目选择器（统一使用服务端模型与临时项目），并按时间展示会话列表。
                 </span>
               </div>
 

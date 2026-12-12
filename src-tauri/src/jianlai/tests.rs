@@ -66,8 +66,6 @@ fn control_rects_round_trip_to_the_image_pixels_they_will_click() {
         pixels: (1600, 900),
         source_pixels: (1920, 1080),
         region: Some(Region { x: 100, y: 50, width: 800, height: 600 }),
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(0),
     };
@@ -142,7 +140,7 @@ fn monitor_frames_keep_independent_bases() {
     let dir = tempfile::tempdir().unwrap();
     let page = RgbaImage::from_pixel(320, 320, Rgba([255,255,255,255]));
     let shot = Shot { image_id:"monitor-1".into(), surface:Surface{id:1,pid:None,x:-1920,y:-100,width:1920,height:1080},
-        pixels:(320,320), source_pixels:(3840,2160), region:None, overlay:None, desktop_capture:true, wgc_window:None, host_monitor_id:Some(1) };
+        pixels:(320,320), source_pixels:(3840,2160), region:None, wgc_window:None, host_monitor_id:Some(1) };
     let other = Shot { image_id:"monitor-2".into(), surface:Surface{id:2,x:0,y:0,..shot.surface.clone()}, ..shot.clone() };
     let deliver = |shot: &Shot, prior: Option<&Delivered>, name: &str, pixels: &RgbaImage| {
         let mut entry = json!({"imageId":shot.image_id,"snapshotId":name,
@@ -212,12 +210,12 @@ fn target_actions_map_through_the_guarded_point() {
     assert!(!has_target(&json!({"actions":[{"action":"click","x":1,"y":2}]})));
     // Image pixel (800,400) → desktop surface, through the same region/DPI mapping as x/y input.
     let shot = Shot { image_id:"crop".into(), surface:Surface{id:1,pid:None,x:-1920,y:-100,width:1920,height:1080},
-        pixels:(1600,800),source_pixels:(3840,2160),region:Some(Region{x:200,y:100,width:800,height:400}),overlay:None,desktop_capture:false,wgc_window:None,host_monitor_id:Some(1) };
+        pixels:(1600,800),source_pixels:(3840,2160),region:Some(Region{x:200,y:100,width:800,height:400}),wgc_window:None,host_monitor_id:Some(1) };
     assert_eq!(point(&shot, Some(800), Some(400)).unwrap(), (-1620,50));
 }    #[test]
 fn local_image_regions_and_actual_pointer_validation() {
     let shot=Shot {image_id:"crop".into(),surface:Surface{id:1,pid:None,x:-1920,y:-100,width:1920,height:1080},
-        pixels:(400,200),source_pixels:(3840,2160),region:Some(Region{x:200,y:100,width:800,height:400}),overlay:None,desktop_capture:false,wgc_window:None,host_monitor_id:Some(1)};
+        pixels:(400,200),source_pixels:(3840,2160),region:Some(Region{x:200,y:100,width:800,height:400}),wgc_window:None,host_monitor_id:Some(1)};
     let region=image_region(&shot,Region{x:50,y:25,width:100,height:50}).unwrap();
     assert_eq!((region.x,region.y,region.width,region.height),(300,150,200,100));
     assert!(image_region(&shot,Region{x:399,y:0,width:2,height:1}).is_err());
@@ -254,26 +252,25 @@ fn observation_samples_once_even_with_animation_or_delayed_content() {
         let mut calls = 0;
         for expected in [&old, moving, &old, moving] {
             let before = calls;
-            let (frame, report, overlay) = sample_image(|| {
+            let (frame, report) = sample_image(|| {
                 calls += 1;
                 Ok(CapturedFrame {
                     image: Arc::new(if calls % 2 == 1 { old.clone() } else { moving.clone() }),
                     fresh: true,
                     dirty_rects: None,
                 })
-            }, None).unwrap();
+            }).unwrap();
             assert_eq!(calls, before + 1);
             assert_eq!(frame.as_ref(), expected);
             assert_eq!(report["samples"], 1);
             assert_eq!(report["status"], "not_checked");
             assert!(report.get("ignoredMotion").is_none());
-            assert!(overlay.is_none());
         }
     }
     // Delayed content is not polled implicitly; return the current frame without claiming readiness.
-    let (frame, _, _) = sample_image(|| Ok(CapturedFrame { image: Arc::new(old), fresh: true, dirty_rects: None }), None).unwrap();
+    let (frame, _) = sample_image(|| Ok(CapturedFrame { image: Arc::new(old), fresh: true, dirty_rects: None })).unwrap();
     assert_ne!(frame.as_ref(), &new);
-    assert!(matches!(sample_image(|| Err("capture failed".into()), None), Err(e) if e == "capture failed"));
+    assert!(matches!(sample_image(|| Err("capture failed".into())), Err(e) if e == "capture failed"));
     let result = run("validation".into(), json!({"operation":"act", "snapshotId":"old", "unexpected":true, "notes":"unverified notes"})).unwrap();
     assert_eq!(result["operation"], "act");
     assert_eq!(result["basedOnSnapshotId"], "old");
@@ -296,7 +293,7 @@ fn post_action_settle_waits_for_async_ui_switch_and_bounds_video_motion() {
     // 1) Async UI transition: frame 1 is half-rendered, frame 2 switches, frame 3 stabilizes.
     let mut seq = [transition.clone(), switched.clone(), switched.clone()].into_iter();
     let mut sleeps = 0;
-    let (frame, report, _) = sample_settled_with(
+    let (frame, report) = sample_settled_with(
         || Ok(seq.next().unwrap()),
         None,
         Duration::from_millis(140),
@@ -310,7 +307,7 @@ fn post_action_settle_waits_for_async_ui_switch_and_bounds_video_motion() {
 
     // 2) Blinking caret (<=2 changed tiles) settles on the second sample without extra waiting.
     let mut caret_seq = [switched.clone(), caret.clone()].into_iter();
-    let (frame, report, _) = sample_settled_with(
+    let (frame, report) = sample_settled_with(
         || Ok(caret_seq.next().unwrap()),
         None,
         Duration::from_millis(140),
@@ -324,7 +321,7 @@ fn post_action_settle_waits_for_async_ui_switch_and_bounds_video_motion() {
 
     // 3) Full-screen continuous motion stops at max_samples with timed_out and returns latest frame.
     let mut ticks = 0usize;
-    let (frame, report, _) = sample_settled_with(
+    let (frame, report) = sample_settled_with(
         || {
             ticks += 1;
             Ok(if ticks % 2 == 1 { transition.clone() } else { switched.clone() })
@@ -408,15 +405,16 @@ fn screen_space_skips_the_shot_and_keeps_keyboard_out() {
 }
 
 #[test]
-fn taskbar_overlay_updates_only_exempt_unchanged_geometry() {
+fn surface_region_maps_screen_rects_for_unchanged_geometry_exclusion() {
     use xcap::image::{Rgba, RgbaImage};
-    use crate::taskbar_status::Rect;
+    use super::nova_regions::Rect;
     let original = RgbaImage::from_pixel(200, 200, Rgba([20,20,20,255]));
     let bounds = Rect { left:-50, top:-30, right:-20, bottom:30 };
-    let shot = Shot { image_id:"crop".into(), surface:Surface{id:1,pid:None,x:-100,y:-50,width:100,height:100},
+    let surface = Surface{id:1,pid:None,x:-100,y:-50,width:100,height:100};
+    let shot = Shot { image_id:"crop".into(), surface:surface.clone(),
         pixels:(100,100), source_pixels:(200,200), region:Some(Region{x:40,y:40,width:100,height:100}),
-        overlay:Some(bounds), desktop_capture:true, wgc_window:None, host_monitor_id:Some(1) };
-    let exclude = overlay_region(&shot.surface, shot.source_pixels, shot.overlay).unwrap();
+        wgc_window:None, host_monitor_id:Some(1) };
+    let exclude = surface_region(&surface, shot.source_pixels, bounds).unwrap();
     assert_eq!(exclude, crate::visual_guard::PixelRect { left:100, top:40, right:160, bottom:160 });
     let mut updated = original.clone();
     for y in exclude.top..exclude.bottom { for x in exclude.left..exclude.right {
@@ -429,26 +427,12 @@ fn taskbar_overlay_updates_only_exempt_unchanged_geometry() {
     assert!(!still(&original,&updated,None));
     // Comparisons never mask or alter the pixels returned to the model.
     assert_eq!(updated.get_pixel(100,100).0,[220,220,220,255]);
-    for current in [None, Some(Rect{left:-49,..bounds}), Some(Rect{right:-19,..bounds}),
-        Some(Rect{top:-29,..bounds}), Some(Rect{bottom:31,..bounds})] {
-        assert!(check_overlay(&shot,&action,current).unwrap().is_none());
-    }
-    let absent = Shot { overlay:None, ..shot.clone() };
-    assert!(check_overlay(&absent,&action,Some(bounds)).unwrap().is_none());
-    for value in [json!({"action":"click","x":60,"y":60}),
-        json!({"action":"drag","x":56,"y":60,"toX":60,"toY":60})] {
-        let inside:Action = serde_json::from_value(value).unwrap();
-        assert!(check_overlay(&shot,&inside,Some(bounds)).is_err());
-    }
     for y in 96..105 { for x in 92..100 { updated.put_pixel(x,y,Rgba([200,0,0,255])); } }
     assert!(!still(&original,&updated,Some(exclude)));
-    let other_monitor = Surface { x:0,y:0,..shot.surface.clone() };
-    assert!(overlay_region(&other_monitor,shot.source_pixels,Some(bounds)).is_none());
-    let other_shot = Shot { surface:other_monitor, overlay:None, ..shot.clone() };
-    assert!(check_overlay(&other_shot,&action,Some(bounds)).is_ok());
-    let fractional = Surface { x:0,y:0,width:3,height:3,..shot.surface.clone() };
-    assert!(overlay_region(&fractional,(2,2),Some(Rect{left:1,top:1,right:2,bottom:2})).is_none());
-    assert!(overlay_region(&shot.surface,shot.source_pixels,None).is_none());
+    let other_monitor = Surface { x:0,y:0,..surface.clone() };
+    assert!(surface_region(&other_monitor,shot.source_pixels,bounds).is_none());
+    let fractional = Surface { x:0,y:0,width:3,height:3,..surface.clone() };
+    assert!(surface_region(&fractional,(2,2),Rect{left:1,top:1,right:2,bottom:2}).is_none());
 }
 #[test]
 fn cursor_marker_tracks_actual_position_in_scaled_regions() {
@@ -701,7 +685,7 @@ fn scroll_frames_respect_feedback_and_skip_consecutive_scrolls_and_trailing_wait
 
 #[test]
 fn coordinates_keys_and_validation() {
-    let shot = Shot { overlay:None, desktop_capture:false,
+    let shot = Shot {
         wgc_window: None,
         host_monitor_id: Some(1),
         image_id: "test".into(),
@@ -768,8 +752,6 @@ fn resolve_actions_maps_control_ids_primary_scroll_and_overlay_dismiss() {
         pixels: (1600, 900),
         source_pixels: (1920, 1080),
         region: None,
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(1),
     };
@@ -897,7 +879,7 @@ fn omitted_snapshot_binds_only_the_owned_live_mode_without_refreshing_it() {
 
 #[test]
 fn invalid_wait_rejects_whole_batch_before_input() {
-    let shot = Shot { overlay:None, desktop_capture:false, image_id:"monitor-1".into(),
+    let shot = Shot { image_id:"monitor-1".into(),
         surface:Surface {id:1,pid:None,x:0,y:0,width:100,height:100}, pixels:(100,100), source_pixels:(100,100), region:None,
         wgc_window:None, host_monitor_id:Some(1) };
     store_snapshot("validation", false, Some(Snapshot {id:"validation".into(),owner:"validation".into(),
@@ -1040,7 +1022,7 @@ fn jjj_settle_prevents_premature_exit_on_dxgi_no_update_and_preserves_trailing_d
         CapturedFrame { image: Arc::clone(&frame_switched), fresh: false, dirty_rects: None },
     ].into_iter();
     let mut slept = Vec::new();
-    let (final_img, report, _) = sample_settled_progressive_checked(
+    let (final_img, report) = sample_settled_progressive_checked(
         || Ok(seq.next().unwrap()),
         None,
         &[],
@@ -1067,26 +1049,9 @@ fn resize_rgba_fast_matches_imageops_triangle_exact() {
 }
 
 #[test]
-fn wgc_crop_requires_window_id_and_drag_overlay_checks_exact_to_screen() {
+fn wgc_crop_requires_window_id() {
     let err = run("validation".into(), json!({"operation":"screenshot","crop":true})).unwrap_err();
     assert!(err.contains("windowId"), "crop:true without windowId must fail clearly: {err}");
-
-    use crate::taskbar_status::Rect;
-    let bounds = Rect { left: 500, top: 400, right: 600, bottom: 500 };
-    let shot = Shot {
-        image_id: "window-42".into(),
-        surface: Surface { id: 42, pid: Some(99), x: 0, y: 0, width: 1000, height: 800 },
-        pixels: (1000, 800),
-        source_pixels: (1000, 800),
-        region: None,
-        overlay: Some(bounds),
-        desktop_capture: true,
-        wgc_window: Some(42),
-        host_monitor_id: Some(7),
-    };
-    let mut drag: Action = serde_json::from_value(json!({"action":"drag","x":100,"y":100,"toX":200,"toY":200})).unwrap();
-    drag.exact_to_screen = Some((550, 450));
-    assert!(check_overlay(&shot, &drag, Some(bounds)).is_err(), "exact_to_screen inside taskbar overlay must be blocked");
 }
 
 #[cfg(windows)]
@@ -1239,8 +1204,6 @@ fn wait_until_and_semantic_actions_validation_and_normalization() {
         pixels: (200, 200),
         source_pixels: (200, 200),
         region: None,
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(1),
     };
@@ -1510,8 +1473,6 @@ fn r3_win_bg_requires_foreground_and_zero_cursor_clipboard_invariants() {
                         pixels: (info.rect.2, info.rect.3),
                         source_pixels: (info.rect.2, info.rect.3),
                         region: None,
-                        overlay: None,
-                        desktop_capture: false,
                         wgc_window: Some(hwnd),
                         host_monitor_id: None,
                     };
@@ -1576,8 +1537,6 @@ fn r3_drag_to_alias_scroll_coalesce_live_target_and_screen_type_dismiss() {
         pixels: (1600, 900),
         source_pixels: (1920, 1080),
         region: None,
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(1),
     };
@@ -1750,8 +1709,6 @@ fn r3_elements_remints_synchronized_snapshot_on_existing_state_with_window_and_f
         pixels: (400, 300),
         source_pixels: (400, 300),
         region: None,
-        overlay: None,
-        desktop_capture: false,
         wgc_window: Some(1000),
         host_monitor_id: None,
     };
@@ -1901,13 +1858,13 @@ fn r3_elements_remints_synchronized_snapshot_on_existing_state_with_window_and_f
 }
 
 #[test]
-fn session_733072b5_settle_ignores_glow_dirty_rects_and_self_taskbar_pill_and_validates_window_scope() {
-    use crate::taskbar_status::Rect;
+fn session_733072b5_settle_ignores_glow_dirty_rects_and_self_ui_refreshes_and_validates_window_scope() {
+    use super::nova_regions::Rect;
 
     // 1. Reproduce session `733072b5` `2880x1800` settle stall (`changedTiles: 42, status: "timed_out"`):
     //    - Pre-action baseline differs from post-click Sample 1 (real UI updated);
     //    - Sample 2 has 42 hardware `dirty_rects` tiles from `WDA_EXCLUDEFROMCAPTURE` `agent-glow` edges
-    //      PLUS live pixel animation inside `Nova.TaskbarStatus` (`[12, 1726, 465, 1780]`, `"剑来 · 截取画面 2:15"`).
+    //      PLUS live pixel animation inside Nova's own visible UI (`[12, 1726, 465, 1780]`, a repainting clock).
     //    Settle MUST verify actual non-self pixels via `changed_tiles_excluding` and settle on Sample 2 in 55ms!
     let surface = Surface {
         id: 65537,
@@ -1918,7 +1875,7 @@ fn session_733072b5_settle_ignores_glow_dirty_rects_and_self_taskbar_pill_and_va
         height: 1800,
     };
     let self_masks = vec![
-        Rect { left: 12, top: 1726, right: 465, bottom: 1780 }, // `Nova.TaskbarStatus` pill
+        Rect { left: 12, top: 1726, right: 465, bottom: 1780 }, // self-UI strip
         Rect { left: 172, top: 1716, right: 2733, bottom: 1731 }, // Nova window edge behind Chrome
     ];
     let mut pre = xcap::image::RgbaImage::from_pixel(2880, 1800, xcap::image::Rgba([250, 250, 250, 255]));
@@ -1929,14 +1886,14 @@ fn session_733072b5_settle_ignores_glow_dirty_rects_and_self_taskbar_pill_and_va
     }
     let pre_arc = Arc::new(pre);
 
-    // Post-action Sample 1: target UI genuinely changed at (400..520, 200..260), taskbar pill shows "2:14".
+    // Post-action Sample 1: target UI genuinely changed at (400..520, 200..260), self-UI strip shows "2:14".
     let mut s1 = xcap::image::RgbaImage::from_pixel(2880, 1800, xcap::image::Rgba([250, 250, 250, 255]));
     for y in 1728..1776 {
         for x in 20..440 {
             s1.put_pixel(x, y, xcap::image::Rgba([16, 16, 18, 255]));
         }
     }
-    // Post-action Sample 2: target UI is 100% settled, while taskbar pill repaints to bright white text
+    // Post-action Sample 2: target UI is 100% settled, while the self-UI strip repaints to bright white text
     // AND DWM reports 42+ hardware dirty-rect tiles from `WDA_EXCLUDEFROMCAPTURE` `agent-glow` border!
     let mut s2 = s1.clone();
     for y in 1732..1772 {
@@ -1955,13 +1912,13 @@ fn session_733072b5_settle_ignores_glow_dirty_rects_and_self_taskbar_pill_and_va
             fresh: true,
             dirty_rects: Some(vec![
                 (0, 0, 2880, 16),       // 90 tiles of `WDA_EXCLUDEFROMCAPTURE` top glow border
-                (12, 1726, 465, 1780),  // 42 tiles of `Nova.TaskbarStatus` timer tick
+                (12, 1726, 465, 1780),  // 42 tiles of self-UI clock tick
             ]),
         },
     ]
     .into_iter();
     let mut slept = Vec::new();
-    let (_, report, _) = sample_settled_progressive_checked(
+    let (_, report) = sample_settled_progressive_checked(
         || Ok(seq.next().unwrap()),
         Some(&surface),
         &self_masks,
@@ -1974,7 +1931,7 @@ fn session_733072b5_settle_ignores_glow_dirty_rects_and_self_taskbar_pill_and_va
         },
     )
     .unwrap();
-    assert_eq!(report["status"], "settled", "must not time out on glow dirty rects or self taskbar pill");
+    assert_eq!(report["status"], "settled", "must not time out on glow dirty rects or self-UI refresh");
     assert_eq!(report["samples"], 2);
     assert_eq!(report["changedTiles"], 0);
     assert_eq!(slept, vec![Duration::from_millis(55)]);
@@ -2053,8 +2010,6 @@ fn session_733072b5_windows_query_disambiguates_app_name_and_act_preserves_bound
     // 2. Reproduce session `733072b5` L25..L51 (`basedOnSnapshotId: null` when `snapshotId` is omitted):
     let owner = "based-on-7330-owner";
     let shot = Shot {
-        overlay: None,
-        desktop_capture: false,
         image_id: "monitor-1".into(),
         surface: Surface { id: 1, pid: None, x: 0, y: 0, width: 100, height: 100 },
         pixels: (100, 100),
@@ -2433,7 +2388,7 @@ fn trailing_wait_folds_into_causal_settle_while_standalone_and_feedback_none_pre
     ]
     .into_iter();
     let mut slept_fast = Vec::new();
-    let (img_fast, rep_fast, _) = sample_settled_causal_checked(
+    let (img_fast, rep_fast) = sample_settled_causal_checked(
         || Ok(seq_fast.next().unwrap()),
         None,
         &[],
@@ -2469,7 +2424,7 @@ fn trailing_wait_folds_into_causal_settle_while_standalone_and_feedback_none_pre
     .into_iter();
     let mut bursts = vec![false, false, true, false].into_iter();
     let mut slept_async = Vec::new();
-    let (img_async, rep_async, _) = sample_settled_causal_checked(
+    let (img_async, rep_async) = sample_settled_causal_checked(
         || Ok(seq_async.next().unwrap()),
         None,
         &[],
@@ -2498,7 +2453,7 @@ fn trailing_wait_folds_into_causal_settle_while_standalone_and_feedback_none_pre
     //    waits (`5000ms`) poll at ~250ms intervals up to `5000ms` (`<= 10_000ms`).
     let mut tick = 0u8;
     let mut slept_cap = Vec::new();
-    let (_, rep_cap, _) = sample_settled_causal_checked(
+    let (_, rep_cap) = sample_settled_causal_checked(
         || {
             tick = tick.wrapping_add(37);
             Ok(CapturedFrame {
@@ -2527,7 +2482,7 @@ fn trailing_wait_folds_into_causal_settle_while_standalone_and_feedback_none_pre
 
     let mut tick_long = 0u8;
     let mut slept_long = Vec::new();
-    let (_, rep_long, _) = sample_settled_causal_checked(
+    let (_, rep_long) = sample_settled_causal_checked(
         || {
             tick_long = tick_long.wrapping_add(29);
             Ok(CapturedFrame {
@@ -2560,7 +2515,7 @@ fn trailing_wait_folds_into_causal_settle_while_standalone_and_feedback_none_pre
     //    instead of bailing early at `~450ms` (`samples == 2`).
     let wall_t0 = Instant::now();
     let mut slow_tick = 0u8;
-    let (_, rep_slow, _) = sample_settled_causal_checked(
+    let (_, rep_slow) = sample_settled_causal_checked(
         || {
             std::thread::sleep(Duration::from_millis(180));
             slow_tick = slow_tick.wrapping_add(41);
@@ -2825,8 +2780,6 @@ fn non_destructive_zoom_preserves_parent_snapshot_and_pads_tiny_crops() {
         pixels: (1356, 848),
         source_pixels: (2880, 1800),
         region: None,
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(65537),
     };
@@ -2860,8 +2813,6 @@ fn non_destructive_zoom_preserves_parent_snapshot_and_pads_tiny_crops() {
         pixels: (1480, 777),
         source_pixels: (2880, 1800),
         region: Some(Region { x: 374, y: 1073, width: 221, height: 116 }),
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(65537),
     };
@@ -3086,8 +3037,6 @@ fn popup_overlay_tags_sort_first_and_single_monitor_zoom_defaults_auto_bind() {
         pixels: (1356, 848),
         source_pixels: (2880, 1800),
         region: None,
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(mid),
     };
@@ -3405,8 +3354,6 @@ fn active_window_bounds_in_image_pixels_and_cold_sample1_activate_settle() {
         pixels: (1356, 848),
         source_pixels: (2880, 1800),
         region: None,
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(65537),
     };
@@ -3434,7 +3381,7 @@ fn active_window_bounds_in_image_pixels_and_cold_sample1_activate_settle() {
     let mut grab_calls = 0usize;
     let mut settle_sleep = Duration::ZERO;
     let sf = Arc::clone(&static_frame);
-    let (_, rep, _) = sample_settled_progressive_bounded(
+    let (_, rep) = sample_settled_progressive_bounded(
         || {
             grab_calls += 1;
             if grab_calls == 1 {
@@ -3527,7 +3474,7 @@ fn post_input_debounce_and_transient_loading_wait_settle_plus_fast_activate_cap(
     let sim_clock_ms = std::cell::Cell::new(120u64);
     let loading_ref = Arc::clone(&loading_raw);
     let stickers_ref = Arc::clone(&stickers_raw);
-    let (final_img, rep, _) = sample_settled_causal_with_policy(
+    let (final_img, rep) = sample_settled_causal_with_policy(
         || {
             let img = if sim_clock_ms.get() >= 700 {
                 Arc::clone(&stickers_ref)
@@ -3573,7 +3520,7 @@ fn post_input_debounce_and_transient_loading_wait_settle_plus_fast_activate_cap(
         xcap::image::Rgba([40, 40, 40, 255]),
     ));
     let sf = Arc::clone(&static_frame);
-    let (_, vis_rep, _) = sample_settled_progressive_bounded(
+    let (_, vis_rep) = sample_settled_progressive_bounded(
         || {
             Ok(CapturedFrame {
                 image: Arc::clone(&sf),
@@ -3709,7 +3656,7 @@ fn active_transition_folded_wait_and_spinner_loading_retry_plus_forensic_6d64() 
     let f_sent = Arc::new(RgbaImage::from_pixel(128, 128, Rgba([90, 180, 90, 255])));
     let clock_l18 = std::cell::Cell::new(100u64);
     let l18_step = std::cell::Cell::new(0u8);
-    let (img_l18, rep_l18, _) = sample_settled_causal_with_policy(
+    let (img_l18, rep_l18) = sample_settled_causal_with_policy(
         || {
             let t = clock_l18.get();
             let img = if t < 620 {
@@ -3762,7 +3709,7 @@ fn active_transition_folded_wait_and_spinner_loading_retry_plus_forensic_6d64() 
     // 3. Static frame (`changedTiles == 0`) with `foldedWaitMs = 1200` STILL early-exits immediately!
     let mut static_slept = Duration::ZERO;
     let f_static = Arc::clone(&f_sent);
-    let (_, rep_static, _) = sample_settled_causal_with_policy(
+    let (_, rep_static) = sample_settled_causal_with_policy(
         || {
             Ok(CapturedFrame {
                 image: Arc::clone(&f_static),
@@ -3812,7 +3759,7 @@ fn active_transition_folded_wait_and_spinner_loading_retry_plus_forensic_6d64() 
     let f_loaded = Arc::new(RgbaImage::from_pixel(128, 128, Rgba([60, 60, 200, 255])));
     let clock_l14 = std::cell::Cell::new(120u64);
     let spin_phase = std::cell::Cell::new(10u8);
-    let (img_l14, rep_l14, _) = sample_settled_causal_with_policy(
+    let (img_l14, rep_l14) = sample_settled_causal_with_policy(
         || {
             let t = clock_l14.get();
             if t >= 1500 {
@@ -3867,7 +3814,7 @@ fn active_transition_folded_wait_and_spinner_loading_retry_plus_forensic_6d64() 
     // 5. Explicit non-debounce `click + wait(1000)` (`foldedWaitMs >= 800`) also triggers loading retry:
     let clock_click_load = std::cell::Cell::new(0u64);
     let f_spin_static = mk_spinner_frame(90);
-    let (img_cl, rep_cl, _) = sample_settled_causal_with_policy(
+    let (img_cl, rep_cl) = sample_settled_causal_with_policy(
         || {
             let img = if clock_click_load.get() >= 350 {
                 Arc::clone(&f_loaded)
@@ -4073,8 +4020,6 @@ fn j3_j5_j6_sparse_pane_ocr_occluded_auto_wgc_close_context_and_minted_scale() {
             pixels: (1399, 822),
             source_pixels: (2880, 1704),
             region: None,
-            overlay: None,
-            desktop_capture: false,
             wgc_window: Some(12454670),
             host_monitor_id: Some(65537),
         };
@@ -4412,7 +4357,7 @@ fn jianlai_333_ux_and_latency_fixes_browser_engagement_long_waits_rebind_zoom_an
     let f_nav_mid = Arc::new(RgbaImage::from_pixel(128, 128, Rgba([235, 235, 240, 255])));
     let f_asc_done = Arc::new(RgbaImage::from_pixel(128, 128, Rgba([30, 120, 210, 255])));
     let nav_clock = std::cell::Cell::new(100u64);
-    let (img_nav, rep_nav, _) = sample_settled_causal_with_policy(
+    let (img_nav, rep_nav) = sample_settled_causal_with_policy(
         || {
             let img = if nav_clock.get() >= 3200 {
                 Arc::clone(&f_asc_done)
@@ -4453,7 +4398,7 @@ fn jianlai_333_ux_and_latency_fixes_browser_engagement_long_waits_rebind_zoom_an
 
     //    (b) `#43` dead click (`!saw_change && !transient_loading`) on `wait(9000)` early-exits in `<= 2000ms`!
     let dead_clock = std::cell::Cell::new(0u64);
-    let (_, rep_dead, _) = sample_settled_causal_with_policy(
+    let (_, rep_dead) = sample_settled_causal_with_policy(
         || {
             Ok(CapturedFrame {
                 image: Arc::clone(&f_pre),
@@ -4497,8 +4442,6 @@ fn jianlai_333_ux_and_latency_fixes_browser_engagement_long_waits_rebind_zoom_an
         pixels: (1356, 848),
         source_pixels: (2880, 1800),
         region: None,
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(1),
     };
@@ -4917,7 +4860,7 @@ fn dxgi_cached_frame_reuse_and_scroll_settle_behavior() {
     let pre = mk_px(0);
     let instant_seq = [mk_px(100), mk_px(100)];
     let mut idx = 0usize;
-    let (_, rep_fast, _) = sample_settled_progressive_bounded(
+    let (_, rep_fast) = sample_settled_progressive_bounded(
         || {
             let img = Arc::clone(&instant_seq[idx.min(instant_seq.len() - 1)]);
             idx += 1;
@@ -4937,7 +4880,7 @@ fn dxgi_cached_frame_reuse_and_scroll_settle_behavior() {
 
     let smooth_seq = [mk_px(20), mk_px(40), mk_px(60), mk_px(60)];
     let mut sidx = 0usize;
-    let (_, rep_smooth, _) = sample_settled_progressive_bounded(
+    let (_, rep_smooth) = sample_settled_progressive_bounded(
         || {
             let img = Arc::clone(&smooth_seq[sidx.min(smooth_seq.len() - 1)]);
             sidx += 1;
@@ -4973,7 +4916,7 @@ fn dxgi_cached_frame_reuse_and_scroll_settle_behavior() {
     let micro_seq = [Arc::clone(&fa), Arc::clone(&fb), Arc::clone(&fa), Arc::clone(&fb), Arc::clone(&fa)];
     let micro_pre = Arc::clone(&fb);
     let mut midx = 0usize;
-    let (_, rep_micro, _) = sample_settled_progressive_bounded(
+    let (_, rep_micro) = sample_settled_progressive_bounded(
         || {
             let img = Arc::clone(&micro_seq[midx.min(micro_seq.len() - 1)]);
             midx += 1;
@@ -5064,7 +5007,7 @@ fn accuracy_speed_settle_disabled_merge_ocr_gate_and_browser_nav_engagement() {
     let pre = Arc::new(RgbaImage::from_pixel(96, 96, Rgba([240, 240, 240, 255])));
     let final_open = Arc::new(RgbaImage::from_pixel(96, 96, Rgba([40, 120, 220, 255])));
     let mut static_slept = Duration::ZERO;
-    let (_, rep_static, _) = sample_settled_causal_checked(
+    let (_, rep_static) = sample_settled_causal_checked(
         || Ok(CapturedFrame { image: Arc::clone(&final_open), fresh: true, dirty_rects: None }),
         None,
         &[],
@@ -5082,7 +5025,7 @@ fn accuracy_speed_settle_disabled_merge_ocr_gate_and_browser_nav_engagement() {
 
     let fade_clock = std::cell::Cell::new(0u64);
     let fade_step = std::cell::Cell::new(0u8);
-    let (fade_img, rep_fade, _) = sample_settled_causal_checked(
+    let (fade_img, rep_fade) = sample_settled_causal_checked(
         || {
             let t = fade_clock.get();
             if t < 400 {
@@ -5435,8 +5378,6 @@ fn shot_control_screen_rects_and_bare_dismiss_popup_gate() {
         pixels: (1600, 900),
         source_pixels: (1920, 1080),
         region: None,
-        overlay: None,
-        desktop_capture: true,
         wgc_window: None,
         host_monitor_id: Some(1),
     };

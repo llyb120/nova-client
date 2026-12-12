@@ -678,7 +678,7 @@ pub(crate) fn lease_input_cancellable(
         }
         // 用户正在演示剑谱：剑来的输入会混进录制，也会和用户抢鼠标。
         if tool == "jianlai" && crate::jianpu::recording() {
-            return Err("剑谱录制中，桌面正由用户演示，本次未执行；等用户停止录制（Alt+R 或 Butterfly 面板）后再调用".into());
+            return Err("剑谱录制中，桌面正由用户演示，本次未执行；等用户停止录制（Alt+R）后再调用".into());
         }
         // 用户刚按 Esc 叫停：仅拦截前台物理桌面操作（jianlai），不中断隔离 CDP 的 Chrome 标签页自动化。
         #[cfg(windows)]
@@ -755,9 +755,6 @@ pub(super) struct Shot {
     pub(super) pixels: (u32, u32),
     pub(super) source_pixels: (u32, u32),
     pub(super) region: Option<Region>,
-    pub(super) overlay: Option<crate::taskbar_status::Rect>,
-    /// Only visible desktop pixels contain the taskbar; PrintWindow/WGC/private seats do not.
-    pub(super) desktop_capture: bool,
     /// Set when captured via WGC (`crop: true`): `check_target` validates window geometry instead of `Monitor::all()`.
     pub(super) wgc_window: Option<u32>,
     /// Hosting monitor ID so `wait`/`act` feedback never passes a window HWND as `monitor_id`.
@@ -931,8 +928,6 @@ pub(super) fn bootstrap_focused_window_snapshot(
             host_monitor_id: Some(surface.id),
             surface,
             region: None,
-            overlay: None,
-            desktop_capture: true,
             wgc_window: None,
         };
         let same_owner_prev = prev.filter(|s| s.owner == owner && !s.background);
@@ -1278,24 +1273,7 @@ pub(super) fn attach_act_enabled_actions(
     }
 }
 
-pub(super) fn check_overlay(shot: &Shot, action: &Action, current: Option<crate::taskbar_status::Rect>) -> Result<Option<crate::visual_guard::PixelRect>> {
-    let current = overlay_on_surface(&shot.surface, current);
-    if guarded_pointer(action) {
-        let start = action.exact_screen.map(Ok).unwrap_or_else(|| point(shot, action.x, action.y))?;
-        let end = if action.action == "drag" {
-            action.exact_to_screen.map(Ok).unwrap_or_else(|| point(shot, action.to_x, action.to_y))?
-        } else {
-            start
-        };
-        if [shot.overlay, current].into_iter().flatten().any(|r|
-            [start, end].iter().any(|&(x,y)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)) {
-            return Err("工具不能点击或拖动任务栏状态提示，请选择提示区域之外的目标".into());
-        }
-    }
-    Ok((shot.overlay == current).then(|| overlay_region(&shot.surface, shot.source_pixels, current)).flatten())
-}
-
-// Scroll is excluded: it never lands on the taskbar status strip in a harmful way and is reversible.
+// Scroll is excluded: it never lands on an unguarded target in a harmful way and is reversible.
 pub(super) fn guarded_pointer(action: &Action) -> bool {
     matches!(action.action.as_str(), "click" | "double_click" | "drag" | "toggle" | "select")
         || (matches!(action.action.as_str(), "type" | "dismiss")
@@ -1307,7 +1285,7 @@ pub(super) fn pointer_matches(expected:(i32,i32),actual:(i32,i32)) -> bool {
 }
 /// Read-only snapshot geometry & TTL validator for `jianlai_view(target="zoom")`.
 /// Validates 180s expiry and monitor/WGC surface stability WITHOUT checking foreground
-/// `check_window_writable(fg_hwnd)`, `regain`, or taskbar input overlay — so zooming a
+/// `check_window_writable(fg_hwnd)`, `regain`, or self-UI guards — so zooming a
 /// previously captured screenshot while Nova itself is foreground never fails with self-UI block.
 pub(super) fn check_snapshot_geometry(snap: &Snapshot, shot: &Shot) -> Result<()> {
     if snap.taken.elapsed() > Duration::from_secs(180) {
@@ -1386,8 +1364,6 @@ pub(super) fn check_target(snap: &Snapshot, shot: &Shot, a: &Action) -> Result<(
         regain(snap.foreground)?;
     }
     let bg = background::active();
-    let overlay = overlay_on_surface(&shot.surface, overlay_bounds(shot.desktop_capture));
-    check_overlay(shot, a, overlay)?;
     #[cfg(windows)]
     if !bg {
         if guarded_pointer(a) {
@@ -1410,7 +1386,6 @@ pub(super) fn check_target(snap: &Snapshot, shot: &Shot, a: &Action) -> Result<(
         return Err("旧窗口快照不再用于桌面输入，请重新截屏".into());
     }
     check_snapshot_geometry(snap, shot)?;
-    if overlay != overlay_on_surface(&shot.surface, overlay_bounds(shot.desktop_capture)) { return Err("落点校验期间任务栏状态条范围改变，请重新截图".into()); }
     Ok(())
 }
 
