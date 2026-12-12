@@ -96,17 +96,17 @@
 }
 
 :root[data-theme="kid-dark"] .signature-pen {
-  background: #7eb2ff;
+  background: var(--accent-2);
   filter:
-    drop-shadow(0 0 4px rgba(116, 169, 255, 0.92))
-    drop-shadow(0 0 10px rgba(223, 77, 100, 0.44));
+    drop-shadow(0 0 4px var(--accent))
+    drop-shadow(0 0 10px var(--blue));
 }
 
 :root[data-theme="haibara-light"] .signature-pen {
-  background: #6d5a9e;
+  background: var(--accent);
   filter:
-    drop-shadow(0 0 4px rgba(109, 90, 158, 0.84))
-    drop-shadow(0 0 9px rgba(74, 130, 181, 0.44));
+    drop-shadow(0 0 4px color-mix(in srgb, var(--accent) 80%, transparent))
+    drop-shadow(0 0 9px color-mix(in srgb, var(--accent-2) 44%, transparent));
 }
 
 .signature-pen.done {

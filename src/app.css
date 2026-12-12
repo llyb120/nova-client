@@ -588,146 +588,6 @@
   --shadow-lg: 0 24px 68px -10px rgba(0, 0, 0, 0.64), 0 8px 20px rgba(0, 0, 0, 0.36);
 }
 
-/* ===== 名侦探柯南 · 基德 · 月下の奇術師（Kaitou Kid Midnight Moonlight Dark） =====
-   精准对齐基德原画深蓝夜幕 #08101d + 月光宝石蓝 + 纯白高礼帽银辉 + 领带/红心绯红。 */
-:root[data-theme="kid-dark"] {
-  color-scheme: dark;
-  --bg: #08101d;
-  --bg-sidebar: #0b1424;
-  --bg-panel: #111c30;
-  --bg-hover: rgba(116, 169, 255, 0.085);
-  --bg-active: rgba(116, 169, 255, 0.155);
-  --bg-float: #16243d;
-  --border: rgba(188, 214, 255, 0.095);
-  --border-light: rgba(188, 214, 255, 0.16);
-  --border-strong: rgba(188, 214, 255, 0.28);
-  --bg-input: #0e1829;
-  --bg-code: rgba(11, 19, 34, 0.95);
-  --bg-code-inline: rgba(116, 169, 255, 0.12);
-  --card-border: rgba(188, 214, 255, 0.12);
-  --card-surface: rgba(16, 26, 44, 0.78);
-  --card-surface-hover: rgba(23, 37, 62, 0.92);
-  --text: #edf3ff;
-  --text-dim: #c1cfe8;
-  --text-muted: #8498ba;
-  --text-faint: #5c7094;
-  --canvas-text: #edf3ff;
-  --canvas-text-dim: #c1cfe8;
-  --canvas-text-muted: #8498ba;
-  --canvas-text-faint: #5c7094;
-  --canvas-glow-accent: rgba(116, 169, 255, 0.075);
-  --canvas-glow-cyan: rgba(182, 220, 255, 0.05);
-  --canvas-glow-corner: rgba(223, 77, 100, 0.042);
-  --accent: #74a9ff;
-  --accent-dim: rgba(116, 169, 255, 0.16);
-  --on-accent: #071224;
-  --accent-2: #e2eeff;
-  --cyan: #82d0f2;
-  --inset-hi: inset 0 1px 0 rgba(218, 234, 255, 0.09);
-  --seal: #df4d64;
-  --on-seal: #fff7f8;
-  --blue: #74a9ff;
-  --red: #e65c70;
-  --yellow: #ebcb7e;
-  --violet: #b89ae8;
-  --green: #62c7a8;
-  --tea: #d89b78;
-  --amber: #f0ca78;
-  --purple: var(--violet);
-  --ok: var(--green);
-  --scroll: rgba(188, 214, 255, 0.15);
-  --scroll-hover: rgba(116, 169, 255, 0.34);
-  --shadow: rgba(0, 0, 0, 0.52);
-  --backdrop: rgba(4, 8, 16, 0.68);
-  --wash-1: rgba(116, 169, 255, 0.052);
-  --wash-2: rgba(223, 77, 100, 0.032);
-  --grid-dot: rgba(188, 214, 255, 0.032);
-  --titlebar-bg: rgba(8, 16, 29, 0.86);
-  --sidebar-veil: rgba(10, 19, 34, 0.76);
-  --panel-veil: rgba(15, 25, 43, 0.88);
-  --composer-veil: rgba(15, 25, 44, 0.88);
-  --bubble-bg: linear-gradient(135deg, rgba(116, 169, 255, 0.18) 0%, rgba(223, 77, 100, 0.08) 64%, rgba(16, 27, 46, 0.90) 100%);
-  --bubble-border: rgba(116, 169, 255, 0.30);
-  --bubble-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(218, 234, 255, 0.10);
-  --conan-line: linear-gradient(90deg, transparent 4%, rgba(79, 134, 247, 0.58) 28%, rgba(226, 240, 255, 0.80) 56%, rgba(223, 77, 100, 0.58) 84%, transparent 96%);
-  --r-sm: 8px;
-  --r-md: 12px;
-  --r-lg: 16px;
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30), 0 2px 6px rgba(0, 0, 0, 0.18);
-  --shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.52), 0 3px 10px rgba(0, 0, 0, 0.26);
-  --shadow-lg: 0 24px 68px -10px rgba(0, 0, 0, 0.66), 0 8px 20px rgba(0, 0, 0, 0.38);
-}
-
-/* ===== 名侦探柯南 · 灰原哀 · 霁雪初晴（Sherry Clear Morning Snow Light） =====
-   精准对齐灰原哀水彩冷雪宣白底 #f4f5fa + 暮梅紫罗兰针织主色 + 冰蓝清眸辅助色 + 红茶茶发微暖点缀。 */
-:root[data-theme="haibara-light"] {
-  color-scheme: light;
-  --bg: #f4f5fa;
-  --bg-sidebar: #eef0f7;
-  --bg-panel: #ffffff;
-  --bg-hover: rgba(109, 90, 158, 0.068);
-  --bg-active: rgba(109, 90, 158, 0.12);
-  --bg-float: #ffffff;
-  --border: rgba(42, 48, 76, 0.088);
-  --border-light: rgba(42, 48, 76, 0.145);
-  --border-strong: rgba(42, 48, 76, 0.25);
-  --bg-input: #eff1f8;
-  --bg-code: rgba(251, 252, 255, 0.96);
-  --bg-code-inline: rgba(109, 90, 158, 0.09);
-  --card-border: rgba(74, 86, 128, 0.115);
-  --card-surface: rgba(255, 255, 255, 0.87);
-  --card-surface-hover: rgba(255, 255, 255, 0.98);
-  --text: #232638;
-  --text-dim: #4c526b;
-  --text-muted: #727996;
-  --text-faint: #969db8;
-  --canvas-text: #232638;
-  --canvas-text-dim: #4c526b;
-  --canvas-text-muted: #727996;
-  --canvas-text-faint: #969db8;
-  --canvas-glow-accent: rgba(109, 90, 158, 0.05);
-  --canvas-glow-cyan: rgba(74, 130, 181, 0.045);
-  --canvas-glow-corner: rgba(194, 123, 76, 0.032);
-  --accent: #6d5a9e;
-  --accent-dim: rgba(109, 90, 158, 0.125);
-  --on-accent: #faf9ff;
-  --accent-2: #4a82b5;
-  --cyan: #3a85a8;
-  --inset-hi: inset 0 1px 0 rgba(255, 255, 255, 0.96);
-  --seal: #c27b4c;
-  --on-seal: #fffaf5;
-  --blue: #3c72a8;
-  --red: #bf435b;
-  --yellow: #a8752c;
-  --violet: #6d5a9e;
-  --green: #2b7e6b;
-  --tea: #c27b4c;
-  --amber: #c28738;
-  --purple: var(--violet);
-  --ok: var(--green);
-  --scroll: rgba(42, 48, 76, 0.16);
-  --scroll-hover: rgba(109, 90, 158, 0.32);
-  --shadow: rgba(34, 40, 68, 0.09);
-  --backdrop: rgba(24, 28, 46, 0.24);
-  --wash-1: rgba(109, 90, 158, 0.042);
-  --wash-2: rgba(74, 130, 181, 0.038);
-  --grid-dot: rgba(42, 48, 76, 0.024);
-  --titlebar-bg: rgba(244, 245, 250, 0.86);
-  --sidebar-veil: rgba(238, 240, 248, 0.72);
-  --panel-veil: rgba(255, 255, 255, 0.89);
-  --composer-veil: rgba(255, 255, 255, 0.93);
-  --bubble-bg: linear-gradient(135deg, rgba(242, 239, 252, 0.95) 0%, rgba(252, 253, 255, 0.94) 58%, rgba(236, 246, 255, 0.92) 100%);
-  --bubble-border: rgba(109, 90, 158, 0.24);
-  --bubble-shadow: 0 3px 12px -3px rgba(38, 44, 74, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98);
-  --conan-line: linear-gradient(90deg, transparent 4%, rgba(74, 130, 181, 0.50) 26%, rgba(109, 90, 158, 0.72) 56%, rgba(194, 123, 76, 0.48) 84%, transparent 96%);
-  --r-sm: 8px;
-  --r-md: 12px;
-  --r-lg: 16px;
-  --shadow-sm: 0 1px 2px rgba(34, 40, 68, 0.045), 0 2px 6px rgba(34, 40, 68, 0.03);
-  --shadow-md: 0 10px 26px -8px rgba(34, 40, 68, 0.095), 0 3px 8px -2px rgba(34, 40, 68, 0.045);
-  --shadow-lg: 0 22px 60px -12px rgba(34, 40, 68, 0.15), 0 6px 18px -4px rgba(34, 40, 68, 0.06);
-}
-
 /* ===== 汉昭烈帝 · 晨曦昭明（Zhaolie Morning Dawn Light · 其德昭昭） =====
    澄澈暖玉白基底（精确对齐晨光诗境中庭 #f3f3ee）+ 洁白卡片 + 克制朱砂点睛 + 实时 Canvas 晨曦光束与四芒星微尘。 */
 :root[data-theme="zhaolie-light"] {
@@ -938,144 +798,152 @@
   --shadow-lg: 0 24px 68px -10px rgba(0, 0, 0, 0.64), 0 8px 20px rgba(0, 0, 0, 0.36);
 }
 
-/* ===== 名侦探柯南 · 基德 · 月下の奇術師（Kaitou Kid Midnight Moonlight Dark） =====
-   精准对齐基德原画深蓝夜幕 #08101d + 月光宝石蓝 + 纯白高礼帽银辉 + 领带/红心绯红。 */
-:root[data-theme="kid-dark"] {
+/* 名侦探柯南 · 基德。靛蓝夜幕、银白月光，绯红留给方片和印记。 */
+:root[data-theme="kid-dark"],
+.theme-card-preview.kid-dark {
   color-scheme: dark;
-  --bg: #08101d;
-  --bg-sidebar: #0b1424;
-  --bg-panel: #111c30;
-  --bg-hover: rgba(116, 169, 255, 0.085);
-  --bg-active: rgba(116, 169, 255, 0.155);
-  --bg-float: #16243d;
-  --border: rgba(188, 214, 255, 0.095);
-  --border-light: rgba(188, 214, 255, 0.16);
-  --border-strong: rgba(188, 214, 255, 0.28);
-  --bg-input: #0e1829;
-  --bg-code: rgba(11, 19, 34, 0.95);
-  --bg-code-inline: rgba(116, 169, 255, 0.12);
-  --card-border: rgba(188, 214, 255, 0.12);
-  --card-surface: rgba(16, 26, 44, 0.78);
-  --card-surface-hover: rgba(23, 37, 62, 0.92);
-  --text: #edf3ff;
-  --text-dim: #c1cfe8;
-  --text-muted: #8498ba;
-  --text-faint: #5c7094;
-  --canvas-text: #edf3ff;
-  --canvas-text-dim: #c1cfe8;
-  --canvas-text-muted: #8498ba;
-  --canvas-text-faint: #5c7094;
-  --canvas-glow-accent: rgba(116, 169, 255, 0.075);
-  --canvas-glow-cyan: rgba(182, 220, 255, 0.05);
-  --canvas-glow-corner: rgba(223, 77, 100, 0.042);
-  --accent: #74a9ff;
-  --accent-dim: rgba(116, 169, 255, 0.16);
-  --on-accent: #071224;
-  --accent-2: #e2eeff;
-  --cyan: #82d0f2;
-  --inset-hi: inset 0 1px 0 rgba(218, 234, 255, 0.09);
-  --seal: #df4d64;
-  --on-seal: #fff7f8;
-  --blue: #74a9ff;
-  --red: #e65c70;
-  --yellow: #ebcb7e;
-  --violet: #b89ae8;
-  --green: #62c7a8;
-  --tea: #d89b78;
+  --bg: #08101d; /* 与原画边缘同色，宽高比变化时不露接缝。 */
+  --bg-sidebar: #0d132b;
+  --bg-panel: #151e3a;
+  --bg-hover: rgba(166, 214, 255, 0.085);
+  --bg-active: rgba(139, 181, 255, 0.17);
+  --bg-float: #1b2747;
+  --border: rgba(194, 216, 255, 0.11);
+  --border-light: rgba(194, 216, 255, 0.19);
+  --border-strong: rgba(194, 224, 255, 0.34);
+  --bg-input: #101832;
+  --bg-code: rgba(11, 17, 39, 0.96);
+  --bg-code-inline: rgba(160, 202, 255, 0.13);
+  --card-border: rgba(186, 218, 255, 0.19);
+  --card-surface: rgba(19, 30, 60, 0.86);
+  --card-surface-hover: rgba(30, 47, 85, 0.95);
+  --text: #f3f7ff;
+  --text-dim: #d0def8;
+  --text-muted: #aabadb;
+  --text-faint: #8a9dc4;
+  --canvas-text: var(--text);
+  --canvas-text-dim: var(--text-dim);
+  --canvas-text-muted: #bccceb;
+  --canvas-text-faint: #aabadb;
+  --canvas-glow-accent: rgba(137, 154, 255, 0.12);
+  --canvas-glow-cyan: rgba(162, 224, 255, 0.09);
+  --canvas-glow-corner: rgba(135, 118, 255, 0.06);
+  --accent: #abdeff;
+  --accent-dim: rgba(145, 207, 255, 0.15);
+  --on-accent: #0a1531;
+  --accent-2: #f6fbff;
+  --cyan: #8ee8ff;
+  --inset-hi: inset 0 1px 0 rgba(226, 240, 255, 0.13);
+  --seal: #ff6b87;
+  --on-seal: #280c20;
+  --blue: #97baff;
+  --red: #ff8299;
+  --yellow: #f4d492;
+  --violet: #bfafff;
+  --green: #73d8be;
+  --tea: #e6ab94;
   --amber: #f0ca78;
   --purple: var(--violet);
   --ok: var(--green);
-  --scroll: rgba(188, 214, 255, 0.15);
-  --scroll-hover: rgba(116, 169, 255, 0.34);
-  --shadow: rgba(0, 0, 0, 0.52);
-  --backdrop: rgba(4, 8, 16, 0.68);
-  --wash-1: rgba(116, 169, 255, 0.052);
-  --wash-2: rgba(223, 77, 100, 0.032);
-  --grid-dot: rgba(188, 214, 255, 0.032);
-  --titlebar-bg: rgba(8, 16, 29, 0.86);
-  --sidebar-veil: rgba(10, 19, 34, 0.76);
-  --panel-veil: rgba(15, 25, 43, 0.88);
-  --composer-veil: rgba(15, 25, 44, 0.88);
-  --bubble-bg: linear-gradient(135deg, rgba(116, 169, 255, 0.18) 0%, rgba(223, 77, 100, 0.08) 64%, rgba(16, 27, 46, 0.90) 100%);
-  --bubble-border: rgba(116, 169, 255, 0.30);
-  --bubble-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(218, 234, 255, 0.10);
-  --conan-line: linear-gradient(90deg, transparent 4%, rgba(79, 134, 247, 0.58) 28%, rgba(226, 240, 255, 0.80) 56%, rgba(223, 77, 100, 0.58) 84%, transparent 96%);
+  --scroll: rgba(194, 216, 255, 0.18);
+  --scroll-hover: rgba(171, 222, 255, 0.38);
+  --shadow: rgba(2, 5, 20, 0.54);
+  --backdrop: rgba(3, 6, 22, 0.68);
+  --wash-1: rgba(137, 154, 255, 0.075);
+  --wash-2: rgba(162, 224, 255, 0.055);
+  --grid-dot: rgba(194, 216, 255, 0.04);
+  --titlebar-bg: rgba(8, 13, 33, 0.94);
+  --sidebar-veil: rgba(13, 19, 43, 0.92);
+  --panel-veil: rgba(17, 25, 52, 0.93);
+  --composer-veil: rgba(16, 25, 53, 0.94);
+  --bubble-bg: linear-gradient(118deg, #223762f5, #161f43fa 76%, #19264afa);
+  --bubble-border: rgba(177, 221, 255, 0.42);
+  --bubble-shadow: inset 0 0 0 4px rgba(8, 14, 33, 0.5), inset 0 0 0 5px rgba(193, 223, 255, 0.18), 0 8px 22px -10px var(--shadow);
+  --conan-stops: #8b9dff 22%, var(--accent) 48%, var(--accent-2) 68%, #86caff 85%;
+  --conan-action: linear-gradient(135deg, var(--accent-2), var(--accent) 50%, #a6afff);
+  --conan-art-opacity: 0.96;
   --r-sm: 8px;
   --r-md: 12px;
   --r-lg: 16px;
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30), 0 2px 6px rgba(0, 0, 0, 0.18);
-  --shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.52), 0 3px 10px rgba(0, 0, 0, 0.26);
-  --shadow-lg: 0 24px 68px -10px rgba(0, 0, 0, 0.66), 0 8px 20px rgba(0, 0, 0, 0.38);
+  --shadow-md: 0 10px 28px -6px rgba(2, 5, 20, 0.52), 0 3px 10px rgba(2, 5, 20, 0.26);
+  --shadow-lg: 0 24px 68px -10px rgba(2, 5, 20, 0.66), 0 8px 20px rgba(2, 5, 20, 0.38);
 }
 
-/* ===== 名侦探柯南 · 灰原哀 · 霁雪初晴（Sherry Clear Morning Snow Light） =====
-   精准对齐灰原哀水彩冷雪宣白底 #f4f5fa + 暮梅紫罗兰针织主色 + 冰蓝清眸辅助色 + 红茶茶发微暖点缀。 */
-:root[data-theme="haibara-light"] {
+/* 名侦探柯南 · 灰原哀。雪白纸面、雾梅紫和冰蓝，红茶色呼应发梢。 */
+:root[data-theme="haibara-light"],
+.theme-card-preview.haibara-light {
   color-scheme: light;
-  --bg: #f4f5fa;
-  --bg-sidebar: #eef0f7;
-  --bg-panel: #ffffff;
-  --bg-hover: rgba(109, 90, 158, 0.068);
-  --bg-active: rgba(109, 90, 158, 0.12);
+  --bg: #f4f5fa; /* 与原画边缘同色。 */
+  --bg-sidebar: #f1ebf3;
+  --bg-panel: #fffdfd;
+  --bg-hover: rgba(121, 75, 115, 0.075);
+  --bg-active: rgba(134, 78, 122, 0.13);
   --bg-float: #ffffff;
-  --border: rgba(42, 48, 76, 0.088);
-  --border-light: rgba(42, 48, 76, 0.145);
-  --border-strong: rgba(42, 48, 76, 0.25);
-  --bg-input: #eff1f8;
-  --bg-code: rgba(251, 252, 255, 0.96);
-  --bg-code-inline: rgba(109, 90, 158, 0.09);
-  --card-border: rgba(74, 86, 128, 0.115);
-  --card-surface: rgba(255, 255, 255, 0.87);
-  --card-surface-hover: rgba(255, 255, 255, 0.98);
-  --text: #232638;
-  --text-dim: #4c526b;
-  --text-muted: #727996;
-  --text-faint: #969db8;
-  --canvas-text: #232638;
-  --canvas-text-dim: #4c526b;
-  --canvas-text-muted: #727996;
-  --canvas-text-faint: #969db8;
-  --canvas-glow-accent: rgba(109, 90, 158, 0.05);
-  --canvas-glow-cyan: rgba(74, 130, 181, 0.045);
-  --canvas-glow-corner: rgba(194, 123, 76, 0.032);
-  --accent: #6d5a9e;
-  --accent-dim: rgba(109, 90, 158, 0.125);
-  --on-accent: #faf9ff;
-  --accent-2: #4a82b5;
-  --cyan: #3a85a8;
+  --border: rgba(83, 60, 93, 0.11);
+  --border-light: rgba(93, 65, 103, 0.18);
+  --border-strong: rgba(113, 76, 119, 0.33);
+  --bg-input: #f4eff6;
+  --bg-code: rgba(250, 248, 253, 0.97);
+  --bg-code-inline: rgba(121, 75, 115, 0.095);
+  --card-border: rgba(115, 79, 120, 0.17);
+  --card-surface: rgba(255, 253, 254, 0.93);
+  --card-surface-hover: #ffffff;
+  --text: #30283c;
+  --text-dim: #54475e;
+  --text-muted: #685c74;
+  --text-faint: #71647a;
+  --canvas-text: var(--text);
+  --canvas-text-dim: var(--text-dim);
+  --canvas-text-muted: #5f526a;
+  --canvas-text-faint: #695b74;
+  --canvas-glow-accent: rgba(176, 111, 156, 0.06);
+  --canvas-glow-cyan: rgba(111, 183, 212, 0.08);
+  --canvas-glow-corner: rgba(210, 130, 87, 0.055);
+  --accent: #794b73;
+  --accent-dim: rgba(139, 83, 130, 0.12);
+  --on-accent: #ffffff;
+  --accent-2: #346c85;
+  --cyan: #276f82;
   --inset-hi: inset 0 1px 0 rgba(255, 255, 255, 0.96);
-  --seal: #c27b4c;
+  --seal: #a3533c;
   --on-seal: #fffaf5;
-  --blue: #3c72a8;
-  --red: #bf435b;
-  --yellow: #a8752c;
-  --violet: #6d5a9e;
-  --green: #2b7e6b;
-  --tea: #c27b4c;
-  --amber: #c28738;
+  --blue: #386699;
+  --red: #b63956;
+  --yellow: #8e601d;
+  --violet: #745492;
+  --green: #257363;
+  --tea: var(--seal);
+  --amber: #995b29;
   --purple: var(--violet);
   --ok: var(--green);
-  --scroll: rgba(42, 48, 76, 0.16);
-  --scroll-hover: rgba(109, 90, 158, 0.32);
-  --shadow: rgba(34, 40, 68, 0.09);
-  --backdrop: rgba(24, 28, 46, 0.24);
-  --wash-1: rgba(109, 90, 158, 0.042);
-  --wash-2: rgba(74, 130, 181, 0.038);
-  --grid-dot: rgba(42, 48, 76, 0.024);
-  --titlebar-bg: rgba(244, 245, 250, 0.86);
-  --sidebar-veil: rgba(238, 240, 248, 0.72);
-  --panel-veil: rgba(255, 255, 255, 0.89);
-  --composer-veil: rgba(255, 255, 255, 0.93);
-  --bubble-bg: linear-gradient(135deg, rgba(242, 239, 252, 0.95) 0%, rgba(252, 253, 255, 0.94) 58%, rgba(236, 246, 255, 0.92) 100%);
-  --bubble-border: rgba(109, 90, 158, 0.24);
-  --bubble-shadow: 0 3px 12px -3px rgba(38, 44, 74, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98);
-  --conan-line: linear-gradient(90deg, transparent 4%, rgba(74, 130, 181, 0.50) 26%, rgba(109, 90, 158, 0.72) 56%, rgba(194, 123, 76, 0.48) 84%, transparent 96%);
+  --scroll: rgba(83, 60, 93, 0.18);
+  --scroll-hover: rgba(121, 75, 115, 0.36);
+  --shadow: rgba(63, 41, 78, 0.12);
+  --backdrop: rgba(34, 26, 50, 0.24);
+  --wash-1: rgba(176, 111, 156, 0.06);
+  --wash-2: rgba(111, 183, 212, 0.055);
+  --grid-dot: rgba(83, 60, 93, 0.032);
+  --titlebar-bg: rgba(251, 248, 252, 0.92);
+  --sidebar-veil: rgba(241, 235, 243, 0.91);
+  --panel-veil: rgba(255, 253, 254, 0.93);
+  --composer-veil: rgba(255, 254, 255, 0.96);
+  --bubble-bg: linear-gradient(118deg, #ecf7fdf7, #f5eef9fa 56%, #fff4effa);
+  --bubble-border: rgba(121, 75, 115, 0.25);
+  --bubble-shadow: 0 6px 18px -10px rgba(68, 47, 90, 0.22), var(--inset-hi);
+  --conan-stops: #79bcd8 23%, #9c78aa 51%, #bd7e8e 72%, #dda47e 86%;
+  --conan-action: linear-gradient(125deg, var(--accent), #675082 58%, var(--accent-2));
+  --conan-art-opacity: 0.84;
   --r-sm: 8px;
   --r-md: 12px;
   --r-lg: 16px;
-  --shadow-sm: 0 1px 2px rgba(34, 40, 68, 0.045), 0 2px 6px rgba(34, 40, 68, 0.03);
-  --shadow-md: 0 10px 26px -8px rgba(34, 40, 68, 0.095), 0 3px 8px -2px rgba(34, 40, 68, 0.045);
-  --shadow-lg: 0 22px 60px -12px rgba(34, 40, 68, 0.15), 0 6px 18px -4px rgba(34, 40, 68, 0.06);
+  --shadow-sm: 0 1px 2px rgba(63, 41, 78, 0.055), 0 2px 6px rgba(63, 41, 78, 0.04);
+  --shadow-md: 0 10px 26px -8px rgba(63, 41, 78, 0.13), 0 3px 8px -2px rgba(63, 41, 78, 0.05);
+  --shadow-lg: 0 22px 60px -12px rgba(63, 41, 78, 0.17), 0 6px 18px -4px rgba(63, 41, 78, 0.06);
+}
+:root[data-theme="kid-dark"],
+:root[data-theme="haibara-light"] {
+  --conan-line: linear-gradient(90deg, transparent 4%, var(--conan-stops), transparent 96%);
 }
 
 * {
@@ -1960,39 +1828,25 @@ button {
     0 5px 16px -2px rgba(0, 0, 0, 0.46),
     inset 0 1px 0 rgba(212, 248, 234, 0.16);
 }
-/* 名侦探柯南 · 基德：月光宝石蓝银边按钮。 */
+/* 名侦探柯南 · 新对话 */
 :root[data-theme="kid-dark"] .new-thread-btn {
-  background: linear-gradient(180deg, rgba(116, 169, 255, 0.16) 0%, rgba(226, 240, 255, 0.06) 100%);
-  border-color: rgba(116, 169, 255, 0.28);
-  color: #eef4ff;
-  box-shadow:
-    0 3px 12px -2px rgba(0, 0, 0, 0.40),
-    inset 0 1px 0 rgba(218, 234, 255, 0.14);
+  background: linear-gradient(112deg, #1d2849, #223963 72%, #2a4469);
+  color: var(--accent-2);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm), var(--inset-hi);
 }
-:root[data-theme="kid-dark"] .new-thread-btn:hover {
-  background: linear-gradient(180deg, rgba(116, 169, 255, 0.24) 0%, rgba(223, 77, 100, 0.10) 100%);
-  border-color: rgba(116, 169, 255, 0.48);
-  color: #ffffff;
-  box-shadow:
-    0 5px 16px -2px rgba(0, 0, 0, 0.50),
-    inset 0 1px 0 rgba(218, 234, 255, 0.18);
-}
-/* 名侦探柯南 · 灰原哀：清雪暮梅紫微边按钮。 */
 :root[data-theme="haibara-light"] .new-thread-btn {
-  background: linear-gradient(180deg, #ffffff 0%, #f5f3fc 100%);
-  border-color: rgba(109, 90, 158, 0.26);
-  color: #554286;
-  box-shadow:
-    0 2px 8px -2px rgba(38, 44, 74, 0.08),
-    inset 0 1px 0 #ffffff;
+  background: linear-gradient(112deg, #fffafd, #faf4fb 64%, #edf8fd);
+  color: var(--accent);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm), var(--inset-hi);
 }
+:root[data-theme="kid-dark"] .new-thread-btn:hover,
 :root[data-theme="haibara-light"] .new-thread-btn:hover {
-  background: linear-gradient(180deg, #ffffff 0%, #ece8fa 100%);
-  border-color: rgba(109, 90, 158, 0.46);
-  color: #41316d;
-  box-shadow:
-    0 4px 12px -2px rgba(38, 44, 74, 0.12),
-    inset 0 1px 0 #ffffff;
+  background: var(--conan-action);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  box-shadow: var(--shadow-sm), 0 0 14px var(--accent-dim);
 }
 
 /* 视图切换（Portal 到标题栏 .titlebar-tabs 中） */
@@ -2296,11 +2150,15 @@ button {
 }
 /* 夏目友人帐双主题：选中会话左侧渐转三花暖橘/幽森灵萤丝棱 */
 :root[data-theme="nyanko-light"] .thread-item.active::after,
-:root[data-theme="nyanko-dark"] .thread-item.active::after,
+:root[data-theme="nyanko-dark"] .thread-item.active::after {
+  width: 2.5px;
+  background: linear-gradient(180deg, var(--accent) 0%, var(--accent-2) 60%, var(--seal) 100%);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 44%, transparent);
+}
 :root[data-theme="kid-dark"] .thread-item.active::after,
 :root[data-theme="haibara-light"] .thread-item.active::after {
   width: 2.5px;
-  background: linear-gradient(180deg, var(--accent) 0%, var(--accent-2) 60%, var(--seal) 100%);
+  background: linear-gradient(180deg, var(--conan-stops));
   box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 44%, transparent);
 }
 .thread-item.child {
@@ -3505,8 +3363,8 @@ button {
   margin-right: 7px;
   font-size: 11px;
   vertical-align: 1px;
-  color: #df4d64;
-  text-shadow: 0 0 8px rgba(223, 77, 100, 0.45);
+  color: var(--seal);
+  text-shadow: 0 0 8px color-mix(in srgb, var(--seal) 40%, transparent);
 }
 :root[data-theme="haibara-light"] .chat-title::before {
   content: "✦";
@@ -3514,7 +3372,7 @@ button {
   margin-right: 7px;
   font-size: 11px;
   vertical-align: 1px;
-  color: #6d5a9e;
+  color: var(--accent-2);
 }
 
 .chat-title {
@@ -4944,7 +4802,7 @@ button {
   top: calc(100% + 5px);
   font-size: 9.5px;
   letter-spacing: 0.14em;
-  color: rgba(168, 204, 255, 0.48);
+  color: var(--text-faint);
   text-shadow: 0 1px 4px rgba(4, 10, 22, 0.72);
   pointer-events: none;
   white-space: nowrap;
@@ -4956,21 +4814,13 @@ button {
   top: calc(100% + 5px);
   font-size: 9.5px;
   letter-spacing: 0.14em;
-  color: rgba(109, 90, 158, 0.50);
+  color: var(--text-faint);
   pointer-events: none;
   white-space: nowrap;
 }
-:root[data-theme="kid-dark"] .chat-foot .composer {
-  box-shadow:
-    var(--shadow-md),
-    var(--inset-hi),
-    inset 0 0 0 1px rgba(146, 188, 255, 0.16);
-}
+:root[data-theme="kid-dark"] .chat-foot .composer,
 :root[data-theme="haibara-light"] .chat-foot .composer {
-  box-shadow:
-    var(--shadow-md),
-    var(--inset-hi),
-    inset 0 0 0 1px rgba(109, 90, 158, 0.12);
+  box-shadow: var(--shadow-md), var(--inset-hi), inset 0 0 0 1px var(--accent-dim);
 }
 
 .composer {
@@ -5136,17 +4986,10 @@ button {
     0 0 6px rgba(92, 214, 166, 0.68),
     0 0 11px rgba(224, 88, 76, 0.34);
 }
-:root[data-theme="kid-dark"] .composer-note {
-  color: #a6cbff;
-  text-shadow:
-    0 0 6px rgba(116, 169, 255, 0.72),
-    0 0 11px rgba(223, 77, 100, 0.32);
-}
+:root[data-theme="kid-dark"] .composer-note,
 :root[data-theme="haibara-light"] .composer-note {
-  color: #6d5a9e;
-  text-shadow:
-    0 0 5px rgba(109, 90, 158, 0.38),
-    0 0 9px rgba(74, 130, 181, 0.24);
+  color: var(--accent);
+  text-shadow: 0 0 6px color-mix(in srgb, var(--accent) 50%, transparent), 0 0 12px var(--accent-dim);
 }
 @keyframes composer-note-flow {
   0% {
@@ -5671,19 +5514,10 @@ button {
     0 3px 12px rgba(92, 214, 166, 0.32),
     inset 0 1px 0 rgba(228, 255, 244, 0.36);
 }
-:where(:root[data-theme="kid-dark"]) .composer-btn.send {
-  background: linear-gradient(135deg, #86b6ff 0%, #4b86ec 100%);
+:where(:root[data-theme="kid-dark"], :root[data-theme="haibara-light"]) .composer-btn.send {
+  background: var(--conan-action);
   color: var(--on-accent);
-  box-shadow:
-    0 3px 12px rgba(116, 169, 255, 0.34),
-    inset 0 1px 0 rgba(232, 244, 255, 0.38);
-}
-:where(:root[data-theme="haibara-light"]) .composer-btn.send {
-  background: linear-gradient(135deg, #7c68b0 0%, #58468a 100%);
-  color: var(--on-accent);
-  box-shadow:
-    0 3px 10px rgba(109, 90, 158, 0.28),
-    inset 0 1px 0 rgba(245, 242, 255, 0.34);
+  box-shadow: 0 3px 12px color-mix(in srgb, var(--accent) 26%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.32);
 }
 .composer-btn.send:hover:not(:disabled) {
   transform: translateY(-0.5px);
@@ -5916,7 +5750,8 @@ button {
 :root[data-theme="kid-dark"] .home-title {
   font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "Yu Mincho", "SimSun", Georgia, serif;
   letter-spacing: 0.04em;
-  background: linear-gradient(105deg, #f8fbff 0%, #cce0ff 56%, #74a9ff 100%);
+  background: linear-gradient(110deg, #bbc6ff, var(--accent-2) 36%, #fff 58%, var(--accent));
+  filter: drop-shadow(0 0 14px rgba(126, 181, 255, 0.32));
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -5924,7 +5759,7 @@ button {
 :root[data-theme="haibara-light"] .home-title {
   font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", Georgia, serif;
   letter-spacing: 0.03em;
-  background: linear-gradient(105deg, #232638 0%, #594788 56%, #4a82b5 100%);
+  background: linear-gradient(108deg, #443046, var(--accent) 38%, #675582 65%, var(--accent-2));
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -5941,6 +5776,31 @@ button {
   margin: auto 0;
   /* 根据窗口宽高动态扣减右侧画卷占比 min(38vw, 68vh)，在 1280/1440/1920 及各类高宽比下均不遮挡右侧大老师 */
   max-width: min(700px, max(440px, calc(100% - min(38vw, 68vh))));
+}
+/* 让原画的光线延伸到左侧留白，右侧保留原图明暗。 */
+:root[data-theme="kid-dark"] .home {
+  background:
+    radial-gradient(ellipse 58% 68% at 36% 34%, rgba(83, 129, 224, 0.22), transparent 72%),
+    linear-gradient(112deg, #0c102c 2%, rgba(21, 26, 68, 0.72) 26%, transparent 53%);
+}
+:root[data-theme="haibara-light"] .home {
+  background:
+    radial-gradient(ellipse 52% 66% at 8% 68%, rgba(248, 213, 214, 0.38), transparent 78%),
+    linear-gradient(112deg, #ddecf9, rgba(252, 249, 253, 0.92) 26%, transparent 51%);
+}
+:root[data-theme="kid-dark"] .home-description,
+:root[data-theme="haibara-light"] .home-description {
+  color: var(--text-dim);
+}
+:root[data-theme="kid-dark"] .home-description-cite,
+:root[data-theme="haibara-light"] .home-description-cite {
+  color: var(--text-muted);
+}
+:root[data-theme="kid-dark"] .home-composer {
+  background: linear-gradient(112deg, transparent 46%, rgba(115, 174, 255, 0.11)), var(--composer-veil);
+}
+:root[data-theme="haibara-light"] .home-composer {
+  background: linear-gradient(112deg, transparent 46%, rgba(184, 222, 245, 0.16)), var(--composer-veil);
 }
 /* 基德 & 灰原哀：按两幅背影原画的实际留白与重心定制微抬首页排版，彻底避开右下哥特尖塔石座与飘扬白大褂衣摆 */
 :root[data-theme="kid-dark"] .home-center {
@@ -5972,6 +5832,12 @@ button {
   :root[data-theme="haibara-light"] .home {
     justify-content: center;
     padding: clamp(20px, 4vh, 44px) 24px;
+  }
+  :root[data-theme="kid-dark"] .home {
+    background: linear-gradient(100deg, #101633 4%, rgba(14, 23, 54, 0.65) 42%, transparent 75%);
+  }
+  :root[data-theme="haibara-light"] .home {
+    background: linear-gradient(100deg, #f9f3f8 4%, rgba(248, 247, 253, 0.54) 42%, transparent 74%);
   }
   :root[data-theme="nyanko-light"] .home-center,
   :root[data-theme="nyanko-dark"] .home-center,
@@ -6202,26 +6068,16 @@ button {
   border-color: rgba(92, 214, 166, 0.32);
   color: var(--text);
 }
-:root[data-theme="kid-dark"] .composer-bar .pill {
-  background: rgba(188, 214, 255, 0.058);
-  border-color: rgba(188, 214, 255, 0.15);
-  color: var(--text-dim);
-}
-:root[data-theme="kid-dark"] .composer-bar .pill:hover,
-:root[data-theme="kid-dark"] .composer-bar .pill[aria-expanded="true"] {
-  background: rgba(116, 169, 255, 0.14);
-  border-color: rgba(116, 169, 255, 0.34);
-  color: var(--text);
-}
+:root[data-theme="kid-dark"] .composer-bar .pill,
 :root[data-theme="haibara-light"] .composer-bar .pill {
-  background: rgba(238, 240, 248, 0.88);
-  border-color: rgba(109, 90, 158, 0.16);
+  background: var(--bg-hover);
+  border-color: var(--border-light);
   color: var(--text-dim);
 }
-:root[data-theme="haibara-light"] .composer-bar .pill:hover,
-:root[data-theme="haibara-light"] .composer-bar .pill[aria-expanded="true"] {
-  background: rgba(242, 239, 252, 0.96);
-  border-color: rgba(109, 90, 158, 0.34);
+:root[data-theme="kid-dark"] .composer-bar .pill:is(:hover, [aria-expanded="true"]),
+:root[data-theme="haibara-light"] .composer-bar .pill:is(:hover, [aria-expanded="true"]) {
+  background: var(--accent-dim);
+  border-color: var(--border-strong);
   color: var(--text);
 }
 :where(:root[data-theme="rainbow"]) .composer-bar .pill {
@@ -7428,19 +7284,10 @@ button {
     0 2px 12px rgba(92, 214, 166, 0.30),
     inset 0 1px 0 rgba(228, 255, 244, 0.34);
 }
-:where(:root[data-theme="kid-dark"]) .btn.primary {
-  background: linear-gradient(135deg, #86b6ff 0%, #4b86ec 100%);
+:where(:root[data-theme="kid-dark"], :root[data-theme="haibara-light"]) .btn.primary {
+  background: var(--conan-action);
   color: var(--on-accent);
-  box-shadow:
-    0 2px 12px rgba(116, 169, 255, 0.32),
-    inset 0 1px 0 rgba(232, 244, 255, 0.36);
-}
-:where(:root[data-theme="haibara-light"]) .btn.primary {
-  background: linear-gradient(135deg, #7c68b0 0%, #58468a 100%);
-  color: var(--on-accent);
-  box-shadow:
-    0 2px 10px rgba(109, 90, 158, 0.26),
-    inset 0 1px 0 rgba(245, 242, 255, 0.32);
+  box-shadow: 0 3px 12px color-mix(in srgb, var(--accent) 26%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.32);
 }
 .btn.primary:hover:not(:disabled) {
   filter: brightness(1.07);
@@ -8798,8 +8645,8 @@ body,
 .theme-preview-tag.zhaolie-light { background: rgba(197, 141, 50, 0.18); color: #9c681c; }
 .theme-preview-tag.nyanko-light { background: rgba(217, 119, 50, 0.16); color: #b45a1d; }
 .theme-preview-tag.nyanko-dark { background: rgba(92, 214, 166, 0.20); color: #7be8be; }
-.theme-preview-tag.kid-dark { background: rgba(116, 169, 255, 0.22); color: #9fc7ff; }
-.theme-preview-tag.haibara-light { background: rgba(109, 90, 158, 0.15); color: #5b488e; }
+.theme-preview-tag.kid-dark,
+.theme-preview-tag.haibara-light { background: var(--accent-dim); color: var(--accent); }
 .theme-card {
   display: flex;
   flex-direction: column;
@@ -9370,20 +9217,16 @@ body,
   background: rgba(224, 88, 76, 0.90);
   border-color: rgba(212, 248, 234, 0.40);
 }
-/* 名侦探柯南 · 基德 / 灰原哀微缩画布 */
+/* 微缩画布使用对应主题的色板，与当前生效的主题无关。 */
 .theme-card-preview.kid-dark {
   background:
-    radial-gradient(circle 28px at 84% 20%, rgba(196, 224, 255, 0.34), transparent 72%),
-    url("./assets/kid-dark-backdrop.webp") right bottom / cover no-repeat,
-    #08101d;
-  border-color: rgba(116, 169, 255, 0.32);
+    linear-gradient(105deg, #111739, transparent 65%),
+    url("./assets/kid-dark-backdrop.webp") right 14% / cover no-repeat, var(--bg);
 }
 .theme-card-preview.haibara-light {
   background:
-    radial-gradient(circle 34px at 88% 14%, rgba(176, 208, 246, 0.32), transparent 72%),
-    url("./assets/haibara-light-backdrop.webp") right bottom / cover no-repeat,
-    #f4f5fa;
-  border-color: rgba(109, 90, 158, 0.26);
+    linear-gradient(105deg, #faedf4, transparent 65%),
+    url("./assets/haibara-light-backdrop.webp") right 30% / cover no-repeat, var(--bg);
 }
 .theme-card-preview.kid-dark .theme-preview-sheet,
 .theme-card-preview.haibara-light .theme-preview-sheet {
@@ -9393,16 +9236,9 @@ body,
   top: 24px;
   bottom: 13px;
   border-radius: 6px;
-}
-.theme-card-preview.kid-dark .theme-preview-sheet {
-  background: rgba(15, 25, 44, 0.86);
-  border: 1px solid rgba(116, 169, 255, 0.28);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.42), inset 0 1.5px 0 rgba(116, 169, 255, 0.66);
-}
-.theme-card-preview.haibara-light .theme-preview-sheet {
-  background: rgba(255, 255, 255, 0.92);
-  border: 1px solid rgba(109, 90, 158, 0.24);
-  box-shadow: 0 3px 10px rgba(34, 40, 68, 0.08), inset 0 1.5px 0 rgba(109, 90, 158, 0.56);
+  background: var(--composer-veil);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-sm), inset 0 1.5px 0 var(--accent);
 }
 .theme-card-preview.kid-dark .theme-preview-sheet::before,
 .theme-card-preview.haibara-light .theme-preview-sheet::before {
@@ -9413,24 +9249,9 @@ body,
   top: 9px;
   height: 2.5px;
   border-radius: 999px;
+  background: linear-gradient(90deg, var(--conan-stops));
 }
-.theme-card-preview.kid-dark .theme-preview-sheet::before {
-  background: linear-gradient(90deg, #74a9ff, #e8f1ff, #df4d64);
-}
-.theme-card-preview.haibara-light .theme-preview-sheet::before {
-  background: linear-gradient(90deg, #4a82b5, #6d5a9e);
-}
-.theme-card-preview.kid-dark .theme-preview-sheet::after {
-  content: "";
-  position: absolute;
-  left: 7px;
-  right: 9px;
-  top: 19px;
-  height: 2px;
-  border-radius: 999px;
-  background: rgba(237, 243, 255, 0.28);
-  box-shadow: 0 7px 0 rgba(237, 243, 255, 0.16), 0 14px 0 rgba(116, 169, 255, 0.30);
-}
+.theme-card-preview.kid-dark .theme-preview-sheet::after,
 .theme-card-preview.haibara-light .theme-preview-sheet::after {
   content: "";
   position: absolute;
@@ -9439,18 +9260,20 @@ body,
   top: 19px;
   height: 2px;
   border-radius: 999px;
-  background: rgba(42, 48, 76, 0.20);
-  box-shadow: 0 7px 0 rgba(42, 48, 76, 0.13), 0 14px 0 rgba(109, 90, 158, 0.26);
+  background: var(--border-strong);
+  box-shadow: 0 7px 0 var(--border-light), 0 14px 0 var(--accent-dim);
 }
 .theme-card-preview.kid-dark .theme-preview-seal {
-  background: rgba(223, 77, 100, 0.92);
-  border-color: rgba(218, 234, 255, 0.44);
+  background: var(--seal);
+  color: var(--on-seal);
+  border-color: var(--border-strong);
   font-size: 8.5px;
   letter-spacing: 0.02em;
 }
 .theme-card-preview.haibara-light .theme-preview-seal {
-  background: rgba(109, 90, 158, 0.90);
-  border-color: rgba(244, 245, 250, 0.50);
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--border-light);
 }
 .theme-card-meta {
   display: flex;
@@ -11043,14 +10866,14 @@ button:focus-visible {
   background:
     radial-gradient(ellipse 430px 168px at calc(100% - 130px) calc(100% - 42px), rgba(8, 16, 29, 0.86) 0%, rgba(8, 16, 29, 0.56) 50%, rgba(8, 16, 29, 0) 100%),
     url("./assets/kid-dark-backdrop.webp") right bottom / contain no-repeat;
-  opacity: 0.84;
+  opacity: var(--conan-art-opacity);
   transition: opacity 0.28s ease;
 }
 .haibara-light-backdrop {
   background:
     radial-gradient(ellipse 430px 168px at calc(100% - 130px) calc(100% - 42px), rgba(244, 245, 250, 0.94) 0%, rgba(244, 245, 250, 0.78) 48%, rgba(244, 245, 250, 0) 100%),
     url("./assets/haibara-light-backdrop.webp") right bottom / contain no-repeat;
-  opacity: 0.72;
+  opacity: var(--conan-art-opacity);
   transition: opacity 0.28s ease;
 }
 .conan-webgl-canvas {
@@ -11061,11 +10884,11 @@ button:focus-visible {
 }
 :root[data-theme="kid-dark"] .conan-webgl-canvas {
   display: block;
-  opacity: 0.84;
+  opacity: var(--conan-art-opacity);
 }
 :root[data-theme="haibara-light"] .conan-webgl-canvas {
   display: block;
-  opacity: 0.72;
+  opacity: var(--conan-art-opacity);
 }
 /* 仅当对应主题的 WebGL 首帧成功绘制且上下文健康时才显示 WebGL 画布并隐藏静态底图；
    纹理加载中、切换主题瞬间或 GPU 上下文丢失（webglcontextlost）时自动隐藏画布，避免 Chromium/WebView2 绘制白块覆盖全屏 */

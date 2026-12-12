@@ -53,11 +53,11 @@
   color-scheme:dark;
 }
 :root[data-theme="kid-dark"] .workspace-terminal-surface {
-  --term-bg:#0b1322; --term-surface-bg:rgba(11, 19, 34, 0.86); --term-fg:#e4ecf9; --term-ime-bg:#14223a;
+  --term-bg:#0b1127; --term-surface-bg:rgba(11, 17, 39, 0.86); --term-fg:var(--text); --term-ime-bg:#1b2747;
   color-scheme:dark;
 }
 :root[data-theme="haibara-light"] .workspace-terminal-surface {
-  --term-bg:#f4f5fa; --term-surface-bg:rgba(244, 245, 250, 0.86); --term-fg:#232638; --term-ime-bg:#e8eaf5;
+  --term-bg:#faf7fa; --term-surface-bg:rgba(250, 247, 250, 0.86); --term-fg:var(--text); --term-ime-bg:#efe6f0;
   color-scheme:light;
 }
 .workspace-terminal-instance { position:relative; height:100%; width:100%; overflow:clip; }
