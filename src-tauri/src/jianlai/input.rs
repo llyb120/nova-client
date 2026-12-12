@@ -1254,40 +1254,99 @@ pub(super) fn send_keys(enigo: &mut Enigo, raw: &str) -> Result<()> {
     Ok(())
 }
 
+// Bind the click to the actual top-level window. A different window in the
+// same process (e.g. another conversation) is not a safe keyboard target.
 #[cfg(windows)]
-pub(super) fn wait_for_focus_ready(max_wait: Duration, expected_hwnd: Option<u32>) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
-    };
+fn wait_for_focus_ready(
+    expected: (u32, u32),
+    max_wait: Duration,
+    mut current: impl FnMut() -> Result<Option<(u32, u32)>>,
+) -> Result<()> {
     let deadline = Instant::now() + max_wait;
     loop {
         if is_cancelled() {
-            return;
+            return Err(CANCELLED.into());
         }
-        let fg = unsafe { GetForegroundWindow() };
-        let fg_matches = expected_hwnd.is_none_or(|exp| {
-            let fg_u32 = fg as usize as u32;
-            fg_u32 == exp || {
-                let mut pid = 0u32;
-                let mut exp_pid = 0u32;
-                unsafe {
-                    GetWindowThreadProcessId(fg, &mut pid);
-                    GetWindowThreadProcessId(exp as usize as _, &mut exp_pid);
-                }
-                pid != 0 && pid == exp_pid
-            }
-        });
-        let thread = unsafe { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
-        let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
-        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-        if fg_matches && thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) } != 0 && !info.hwndFocus.is_null() {
-            return;
+        if current()? == Some(expected) {
+            return Ok(());
         }
         if Instant::now() >= deadline {
-            return;
+            return Err("目标窗口未获得焦点，未输入。请重新观察窗口和输入位置".into());
         }
-        std::thread::sleep(Duration::from_millis(10));
+        sleep_cancellable(Duration::from_millis(10))?;
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn typing_requires_the_clicked_window_even_within_one_process() {
+    let target = (11, 7);
+    for other in [None, Some((12, 7)), Some((11, 8))] {
+        assert!(wait_for_focus_ready(target, Duration::ZERO, || Ok(other)).is_err());
+    }
+    assert!(wait_for_focus_ready(target, Duration::ZERO, || Ok(Some(target))).is_ok());
+}
+
+fn click_for_typing(enigo: &mut Enigo, _point: (i32, i32)) -> Result<Option<(u32, u32)>> {
+    #[cfg(windows)]
+    let clicked = privilege::top_window_at_point(_point.0, _point.1)
+        .ok_or("无法确认输入位置的窗口，未点击")?;
+    click_button_checked(enigo, Button::Left, |_| {
+        check_user_intervened()?;
+        #[cfg(windows)]
+        if privilege::top_window_at_point(_point.0, _point.1) != Some(clicked) {
+            return Err("输入位置的窗口已改变，未点击".into());
+        }
+        Ok(())
+    })?;
+    sleep_cancellable(Duration::from_millis(15))?;
+    #[cfg(windows)]
+    {
+        wait_for_focus_ready(clicked, Duration::from_millis(40), foreground)?;
+        Ok(Some(clicked))
+    }
+    #[cfg(not(windows))]
+    foreground()
+}
+
+fn type_at_focus(
+    enigo: &mut Enigo,
+    a: &Action,
+    _expected: Option<(u32, u32)>,
+    #[cfg(windows)] batch: &mut text_input::BatchClipboard,
+) -> Result<()> {
+    let text = a.text.as_deref().unwrap_or_default();
+    #[cfg(windows)]
+    let target = text_input::focus(_expected)?;
+    if a.clear == Some(true) {
+        send_keys(enigo, if cfg!(target_os = "macos") { "Meta+A" } else { "Ctrl+A" })?;
+        sleep_cancellable(Duration::from_millis(12))?;
+        if text.is_empty() {
+            #[cfg(windows)]
+            text_input::verify_focus(_expected, target)?;
+            send_keys(enigo, "Backspace")?;
+            sleep_cancellable(Duration::from_millis(12))?;
+        }
+    }
+    #[cfg(windows)]
+    batch.paste(enigo, text, _expected, target)?;
+    #[cfg(target_os = "macos")]
+    background::mac_paste_text(enigo, text)?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    enigo.text(text).map_err(err)?;
+    if a.submit == Some(true) {
+        #[cfg(windows)]
+        {
+            batch.wait_grace()?;
+            batch.clear_focus_guard();
+        }
+        sleep_cancellable(Duration::from_millis(25))?;
+        #[cfg(windows)]
+        text_input::verify_focus(_expected, target)
+            .map_err(|e| format!("可能已输入，未按回车，请核验，勿重放：{e}"))?;
+        send_keys(enigo, "Enter")?;
+    }
+    Ok(())
 }
 
 /// Scores a UIA `Item` against a live `TargetSelector` (`None` when rejected, higher score = better match).
@@ -1333,6 +1392,27 @@ pub(super) fn match_uia_item_score(item: &uia::Item, sel: &TargetSelector) -> Op
         score += 25;
     }
     Some(score)
+}
+
+/// Don't let UIA traversal order decide which same-name control receives input.
+#[cfg(any(windows, test))]
+pub(super) fn unique_best_target<T>(candidates: impl Iterator<Item = (u32, T)>) -> Result<Option<T>> {
+    let mut best = None;
+    let mut score = 0;
+    let mut count = 0;
+    for (s, item) in candidates {
+        if best.is_none() || s > score {
+            score = s;
+            best = Some(item);
+            count = 1;
+        } else if s == score {
+            count += 1;
+        }
+    }
+    if count > 1 {
+        return Err(format!("有 {count} 个同等匹配的控件，未执行此步。请根据最新视图的上下文选择编号，或指定唯一 automationId；必要时用 zoom 核对"));
+    }
+    Ok(best)
 }
 
 /// R3 M3: Resolves `a.target` (`{ name, role?, automationId?, exact? }`) live against the current
@@ -1384,14 +1464,14 @@ pub(super) fn resolve_live_target(
 
         uia::invalidate_cache();
         for hwnd in &candidates {
-            if let Ok(rep) = uia::start_fast(*hwnd, DEFAULT_FAST_UIA_MAX_ITEMS, filter_hint).and_then(|p| p.wait()) {
-                let best = rep
+            if Instant::now() >= deadline { break; }
+            if let Ok(rep) = uia::start_fast(*hwnd, DEFAULT_FAST_UIA_MAX_ITEMS, filter_hint).and_then(|p| p.wait_before(Some(deadline))) {
+                let best = unique_best_target(rep
                     .items
                     .iter()
                     .filter(|it| !it.disabled || a.action == "click")
-                    .filter_map(|it| match_uia_item_score(it, &sel).map(|sc| (sc, it)))
-                    .max_by_key(|(sc, _)| *sc);
-                if let Some((_, item)) = best {
+                    .filter_map(|it| match_uia_item_score(it, &sel).map(|sc| (sc, it))))?;
+                if let Some(item) = best {
                     let scx = item.rect.0 + item.rect.2 / 2;
                     let scy = item.rect.1 + item.rect.3 / 2;
                     let owner_h = if item.owner_hwnd != 0 {
@@ -1450,14 +1530,12 @@ pub(super) fn resolve_live_target(
                             40,
                             ocr::DEFAULT_OCR_TIMEOUT,
                         );
-                        if let Some(hit) = ocr_items.iter().find(|it| {
+                        if let Some(hit) = unique_best_target(ocr_items.iter().filter_map(|it| {
                             let t = it.text.trim().to_lowercase();
-                            if sel.exact == Some(true) {
-                                t == want
-                            } else {
-                                t == want || t.contains(&want)
-                            }
-                        }) {
+                            if t == want { Some((2, it)) }
+                            else if sel.exact != Some(true) && t.contains(&want) { Some((1, it)) }
+                            else { None }
+                        }))? {
                             let scx = info.rect.0 + (hit.rect[0] + hit.rect[2] / 2) as i32;
                             let scy = info.rect.1 + (hit.rect[1] + hit.rect[3] / 2) as i32;
                             a.exact_screen = Some((scx, scy));
@@ -1633,8 +1711,8 @@ pub(super) fn execute_win_bg_action(
             .iter()
             .find(|c| c.stream == shot.image_id)
             .map(|c| &c.raw);
-        let _ = execute_wait_until(a, Some(shot), base_raw, Some(target_hwnd))
-            .map_err(WinBgStepError::Fatal)?;
+        a.wait_report = Some(execute_wait_until(a, Some(shot), base_raw, Some(target_hwnd))
+            .map_err(WinBgStepError::Fatal)?);
         return Ok(None);
     }
     if a.mode.as_deref() == Some("physical") {
@@ -1742,6 +1820,12 @@ pub(super) fn execute_win_bg_action(
     }
 }
 
+// None means the provider could not establish absence. Never negate a failed query.
+#[cfg(any(windows, test))]
+pub(super) fn control_presence(found: bool, truncated: bool) -> Option<bool> {
+    (found || !truncated).then_some(found)
+}
+
 /// Wave A3: Cancellable conditional wait (`wait_until`) up to 60s for window title,
 /// control appear/disappear, or screen pixel change (foreground DXGI + Windows background WGC).
 pub(super) fn execute_wait_until(
@@ -1791,6 +1875,7 @@ pub(super) fn execute_wait_until(
         }
     }
 
+    let mut unknown = false;
     loop {
         if is_cancelled() {
             return Err(CANCELLED.into());
@@ -1798,6 +1883,12 @@ pub(super) fn execute_wait_until(
         if !bg {
             check_user_intervened()?;
         }
+        if Instant::now() >= deadline {
+            let detail = if unknown { "；控件读取失败或不完整，无法确认状态，请重新观察" } else { "" };
+            return Err(format!("wait_until({cond}) 在 {}ms 内未满足条件{detail}", timeout.as_millis()));
+        }
+        #[cfg(windows)]
+        let mut watch = None;
         let matched = match cond {
             "window_title" => {
                 let bound_match = target_hwnd
@@ -1815,25 +1906,26 @@ pub(super) fn execute_wait_until(
                     });
                 bound_match
                     || fg_match
-                    || Window::all().ok().is_some_and(|all| {
+                    || (!bg && Window::all().ok().is_some_and(|all| {
                         all.into_iter().any(|w| {
                             w.is_minimized().ok() == Some(false)
                                 && (w.title().ok().is_some_and(|t| t.to_lowercase().contains(&needle))
                                     || w.app_name().ok().is_some_and(|a| a.to_lowercase().contains(&needle)))
                         })
-                    })
+                    }))
             }
             "control_appear" | "control_disappear" => {
                 #[cfg(windows)]
                 let has_ctrl = {
                     uia::invalidate_cache();
-                    let hwnd = target_hwnd.or_else(|| foreground().ok().flatten().map(|(h, _)| h));
+                    let hwnd = target_hwnd.or_else(|| (!bg).then(|| foreground().ok().flatten().map(|(h, _)| h)).flatten());
+                    watch = hwnd.map(|h| reactive_bus::begin_action_epoch(Some(h)));
                     let raw_needle = uia::strip_contextual_in_suffix(&needle);
                     let fast_filter = (raw_needle == needle.trim()).then_some(needle.as_str());
                     hwnd.and_then(|h| uia::start_fast(h, DEFAULT_FAST_UIA_MAX_ITEMS, fast_filter).ok())
-                        .and_then(|p| p.wait().ok())
-                        .is_some_and(|rep| {
-                            if fast_filter.is_some() {
+                        .and_then(|p| p.wait_before(Some(deadline)).ok())
+                        .and_then(|rep| {
+                            let found = if fast_filter.is_some() {
                                 !rep.items.is_empty()
                             } else {
                                 rep.items
@@ -1843,20 +1935,24 @@ pub(super) fn execute_wait_until(
                                         && !raw_needle.is_empty()
                                         && !rep.items.iter().any(|it| it.name.contains(" (in: "))
                                         && rep.items.iter().any(|it| it.name.trim().to_lowercase() == raw_needle))
-                            }
+                            };
+                            control_presence(found, rep.truncated)
                         })
                 };
                 #[cfg(target_os = "macos")]
                 let has_ctrl = {
-                    let pid = target_hwnd
-                        .and_then(|wid| window(wid).ok().and_then(|w| w.pid().ok()))
-                        .or_else(|| foreground().ok().flatten().map(|(_, p)| p));
+                    let pid = match target_hwnd {
+                        Some(wid) => window(wid).ok().and_then(|w| w.pid().ok()),
+                        None if !bg => foreground().ok().flatten().map(|(_, p)| p),
+                        None => None,
+                    };
                     pid.and_then(|p| background::mac_collect_ax(p, 6, 80, Some(&needle)).ok())
-                        .is_some_and(|items| !items.is_empty())
+                        .map(|items| !items.is_empty())
                 };
                 #[cfg(not(any(windows, target_os = "macos")))]
-                let has_ctrl = false;
-                if cond == "control_appear" { has_ctrl } else { !has_ctrl }
+                let has_ctrl: Option<bool> = None;
+                unknown = has_ctrl.is_none();
+                has_ctrl == Some(cond == "control_appear")
             }
             "screen_change" => {
                 #[cfg(windows)]
@@ -1896,10 +1992,17 @@ pub(super) fn execute_wait_until(
                 "elapsedMs": started.elapsed().as_millis(),
             }));
         }
-        if Instant::now() >= deadline {
-            return Err(format!("wait_until({cond}) 在 {}ms 内未满足条件", timeout.as_millis()));
-        }
         let rem = deadline.saturating_duration_since(Instant::now());
+        #[cfg(windows)]
+        if let Some(epoch) = watch {
+            // Events can arrive during the query. Debounce noisy applications
+            // and still re-query at the requested interval if events are lost.
+            let cap = poll.min(rem);
+            reactive_bus::wait_causal_quiet_with_min_floor(
+                epoch, Duration::from_millis(35), cap, Duration::from_millis(18), cap,
+            )?;
+            continue;
+        }
         sleep_cancellable(poll.min(rem))?;
     }
 }
@@ -2285,39 +2388,11 @@ pub(super) fn input(
             #[cfg(windows)]
             batch.wait_grace()?;
             if has_target_pt && !skip_type_click {
-                #[cfg(windows)]
-                let clicked_hwnd = pointer_target_screen
-                    .and_then(|(sx, sy)| privilege::top_window_at_point(sx, sy).map(|(h, _)| h));
-                click_button(enigo, Button::Left)?;
-                sleep_cancellable(Duration::from_millis(15))?;
-                #[cfg(windows)]
-                wait_for_focus_ready(Duration::from_millis(40), clicked_hwnd);
-                expected_foreground = foreground()?;
+                expected_foreground = click_for_typing(enigo, pointer_target_screen.ok_or("缺少输入位置")?)?;
                 snap.foreground = expected_foreground;
             }
-            if a.clear == Some(true) {
-                let select_all = if cfg!(target_os = "macos") { "Meta+A" } else { "Ctrl+A" };
-                send_keys(enigo, select_all)?;
-                sleep_cancellable(Duration::from_millis(12))?;
-                if a.text.as_deref().unwrap_or("").is_empty() {
-                    send_keys(enigo, "Backspace")?;
-                    sleep_cancellable(Duration::from_millis(12))?;
-                }
-            }
-            #[cfg(windows)]
-            batch.paste(enigo, a.text.as_deref().unwrap(), expected_foreground)?;
-            #[cfg(target_os = "macos")]
-            background::mac_paste_text(enigo, a.text.as_deref().unwrap())?;
-            #[cfg(not(any(windows, target_os = "macos")))]
-            enigo.text(a.text.as_deref().unwrap()).map_err(err)?;
+            type_at_focus(enigo, a, expected_foreground, #[cfg(windows)] batch)?;
             if a.submit == Some(true) {
-                #[cfg(windows)]
-                {
-                    batch.wait_grace()?;
-                    batch.clear_focus_guard();
-                }
-                sleep_cancellable(Duration::from_millis(25))?;
-                send_keys(enigo, "Enter")?;
                 click_focus.clear();
             } else if has_target_pt && !skip_type_click {
                 click_focus.record_click(
@@ -2632,37 +2707,10 @@ pub(super) fn screen_input(
             let expected_foreground = if skip_type_click {
                 pre_fg
             } else {
-                #[cfg(windows)]
-                let clicked_hwnd = privilege::top_window_at_point(at.0, at.1).map(|(h, _)| h);
-                click_button(enigo, Button::Left)?;
-                sleep_cancellable(Duration::from_millis(15))?;
-                #[cfg(windows)]
-                wait_for_focus_ready(Duration::from_millis(40), clicked_hwnd);
-                foreground()?
+                click_for_typing(enigo, at)?
             };
-            if a.clear == Some(true) {
-                let select_all = if cfg!(target_os = "macos") { "Meta+A" } else { "Ctrl+A" };
-                send_keys(enigo, select_all)?;
-                sleep_cancellable(Duration::from_millis(12))?;
-                if a.text.as_deref().unwrap_or("").is_empty() {
-                    send_keys(enigo, "Backspace")?;
-                    sleep_cancellable(Duration::from_millis(12))?;
-                }
-            }
-            #[cfg(windows)]
-            batch.paste(enigo, a.text.as_deref().unwrap(), expected_foreground)?;
-            #[cfg(target_os = "macos")]
-            background::mac_paste_text(enigo, a.text.as_deref().unwrap())?;
-            #[cfg(not(any(windows, target_os = "macos")))]
-            enigo.text(a.text.as_deref().unwrap()).map_err(err)?;
+            type_at_focus(enigo, a, expected_foreground, #[cfg(windows)] batch)?;
             if a.submit == Some(true) {
-                #[cfg(windows)]
-                {
-                    batch.wait_grace()?;
-                    batch.clear_focus_guard();
-                }
-                sleep_cancellable(Duration::from_millis(25))?;
-                send_keys(enigo, "Enter")?;
                 click_focus.clear();
             } else if has_xy && !skip_type_click {
                 click_focus.record_click(None, Some(at), expected_foreground.map(|(h, _)| h));

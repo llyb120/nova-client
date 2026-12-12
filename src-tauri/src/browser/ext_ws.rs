@@ -1,4 +1,4 @@
-//! Persistent local WebSocket bridge for the Nova Chrome extension (v0.2.21+).
+//! Persistent local WebSocket bridge for the Nova Chrome extension (v0.2.22+).
 //! Full-duplex WebSocket frames (JSON + optional binary JPEG frames), cooperative cancel
 //! propagation, semver upgrade verification, and connection-status event emission.
 use crate::browser::protocol::{runtime_hash as proto_runtime_hash, stamped_page_runtime};
@@ -1045,21 +1045,39 @@ pub(crate) async fn probe_nudge_single_port(sibling_port: u16, target_port: u16)
     );
     let io_res = tokio::time::timeout(Duration::from_millis(200), async move {
         stream.write_all(req.as_bytes()).await?;
-        let mut resp = [0u8; 256];
-        let n = stream.read(&mut resp).await?;
-        let is_2xx = std::str::from_utf8(&resp[..n])
-            .ok()
-            .and_then(|s| s.lines().next())
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse::<u16>().ok())
-            .is_some_and(|code| (200..300).contains(&code));
-        Ok::<bool, std::io::Error>(is_2xx)
+        read_nudge_status(&mut stream).await
     })
     .await;
     match io_res {
-        Ok(Ok(true)) => SiblingNudgeStatus::Nudged,
-        _ => SiblingNudgeStatus::Unsupported,
+        Ok(Ok(status)) => status,
+        _ => SiblingNudgeStatus::Unreachable,
     }
+}
+
+// A TCP read can end anywhere in the status line. Never cache a timeout,
+// connection reset or partial response as evidence of an outdated sibling.
+async fn read_nudge_status(stream: &mut (impl AsyncReadExt + Unpin)) -> std::io::Result<SiblingNudgeStatus> {
+    let mut buf = [0u8; 256];
+    let mut used = 0;
+    while used < buf.len() {
+        let n = stream.read(&mut buf[used..]).await?;
+        if n == 0 {
+            break;
+        }
+        used += n;
+        if let Some(end) = buf[..used].iter().position(|&b| b == b'\n') {
+            let code = std::str::from_utf8(&buf[..end]).ok()
+                .filter(|line| line.starts_with("HTTP/"))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok());
+            return Ok(match code {
+                Some(200..=299) => SiblingNudgeStatus::Nudged,
+                Some(100..=599) => SiblingNudgeStatus::Unsupported,
+                _ => SiblingNudgeStatus::Unreachable,
+            });
+        }
+    }
+    Ok(SiblingNudgeStatus::Unreachable)
 }
 
 #[cfg(test)]
@@ -2038,22 +2056,23 @@ mod tests {
 
     #[test]
     fn semver_version_is_older_never_downgrades_newer_builds() {
-        assert_eq!(bundled_version().as_deref(), Some("0.2.21"));
-        assert!(version_is_older(None, Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.20"), Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.19"), Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.18"), Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.17"), Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.16"), Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.15"), Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.14"), Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.13"), Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.12"), Some("0.2.21")));
-        assert!(version_is_older(Some("0.2.9"), Some("0.2.21")));
-        assert!(!version_is_older(Some("0.2.21"), Some("0.2.21")));
-        assert!(!version_is_older(Some("0.2.22"), Some("0.2.21")));
-        assert!(!version_is_older(Some("0.10.0"), Some("0.2.21")));
-        assert!(!version_is_older(Some("1.0.0"), Some("0.2.21")));
+        assert_eq!(bundled_version().as_deref(), Some("0.2.22"));
+        assert!(version_is_older(None, Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.21"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.20"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.19"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.18"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.17"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.16"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.15"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.14"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.13"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.12"), Some("0.2.22")));
+        assert!(version_is_older(Some("0.2.9"), Some("0.2.22")));
+        assert!(!version_is_older(Some("0.2.22"), Some("0.2.22")));
+        assert!(!version_is_older(Some("0.2.23"), Some("0.2.22")));
+        assert!(!version_is_older(Some("0.10.0"), Some("0.2.22")));
+        assert!(!version_is_older(Some("1.0.0"), Some("0.2.22")));
         assert!(!version_is_older(Some("0.2.19"), None));
     }
 
@@ -2380,23 +2399,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("nova-chrome");
 
-        // 1. Fresh directory writes bundled 0.2.21 files cleanly.
-        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.21")).unwrap();
+        // 1. Fresh directory writes bundled 0.2.22 files cleanly.
+        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.22")).unwrap();
         let m1: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m1["version"], "0.2.21");
+        assert_eq!(m1["version"], "0.2.22");
 
-        // 2. Older disk version ("0.2.20") IS upgraded to bundled "0.2.21".
+        // 2. Older disk version ("0.2.20") IS upgraded to bundled "0.2.22".
         std::fs::write(dir.join("manifest.json"), r#"{"version":"0.2.20"}"#).unwrap();
         std::fs::write(dir.join("worker.js"), "// old worker").unwrap();
-        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.21")).unwrap();
+        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.22")).unwrap();
         let m2: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m2["version"], "0.2.21");
-        assert!(std::fs::read_to_string(dir.join("worker.js")).unwrap().contains("v0.2.21"));
+        assert_eq!(m2["version"], "0.2.22");
+        assert!(std::fs::read_to_string(dir.join("worker.js")).unwrap().contains("v0.2.22"));
 
-        // 3. Newer unpacked build on disk ("0.2.99") MUST NOT be overwritten by an older Nova binary ("0.2.21")!
+        // 3. Newer unpacked build on disk ("0.2.99") MUST NOT be overwritten by an older Nova binary ("0.2.22")!
         std::fs::write(dir.join("manifest.json"), r#"{"version":"0.2.99"}"#).unwrap();
         std::fs::write(dir.join("worker.js"), "// future v0.2.99 worker").unwrap();
-        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.21")).unwrap();
+        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.22")).unwrap();
         let m3: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(m3["version"], "0.2.99", "older Nova build must never downgrade newer manifest.json on disk");
         assert_eq!(std::fs::read_to_string(dir.join("worker.js")).unwrap(), "// future v0.2.99 worker");
@@ -2520,6 +2539,15 @@ mod tests {
 
         drop(ws);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn automation_nudge_needs_a_complete_http_status() {
+        let mut split = b"HTTP/1.1 2".as_slice().chain(b"00 OK\r\n".as_slice());
+        assert_eq!(read_nudge_status(&mut split).await.unwrap(), SiblingNudgeStatus::Nudged);
+        for mut incomplete in [b"HTTP/1.1 4".as_slice(), b"not-http 404\r\n", b""] {
+            assert_eq!(read_nudge_status(&mut incomplete).await.unwrap(), SiblingNudgeStatus::Unreachable);
+        }
     }
 
     #[tokio::test]

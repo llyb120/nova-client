@@ -4,6 +4,16 @@ use crate::visual_guard::{changed_tiles, Delivered};
 use enigo::{Key, Mouse};
 #[cfg(windows)]
 use xcap::{Monitor, Window};
+
+#[test]
+fn automation_unknown_ui_is_not_absence_and_ties_never_choose_by_order() {
+    assert_eq!(control_presence(false, true), None);
+    assert_eq!(control_presence(true, true), Some(true));
+    assert_eq!(control_presence(false, false), Some(false));
+    assert!(unique_best_target([(10, 1), (10, 2)].into_iter()).is_err());
+    assert_eq!(unique_best_target([(10, 1), (10, 2), (30, 3)].into_iter()).unwrap(), Some(3));
+    assert_eq!(unique_best_target(std::iter::empty::<(u32, u32)>()).unwrap(), None);
+}
 #[test]
 fn control_rects_round_trip_to_the_image_pixels_they_will_click() {
     // 负坐标屏 + 裁剪 + 缩放：UIA 矩形按屏幕像素给出，换算回来必须落在同一格附近。
@@ -1819,18 +1829,12 @@ fn r3_elements_remints_synchronized_snapshot_on_existing_state_with_window_and_f
     assert_eq!(resolved[0].target_pid, Some(7788));
 
     // End-to-end live check through `elements()` when a writable visible window is available:
-    let live_win = xcap::Window::all()
-        .ok()
-        .and_then(|all| {
-            let self_pid = std::process::id();
-            all.into_iter().find(|w| {
-                w.pid().ok() != Some(self_pid)
-                    && w.is_minimized().ok() == Some(false)
-                    && w.width().ok().unwrap_or(0) > 120
-            })
-        })
-        .and_then(|w| w.id().ok())
-        .filter(|&wid| privilege::check_window_writable(wid).is_ok());
+    let live_win = xcap::Window::all().ok().and_then(|all| {
+        all.into_iter()
+            .filter(|w| w.width().unwrap_or(0) > 120 && w.height().unwrap_or(0) > 120)
+            .filter_map(|w| resolve_visible_uia_root(w.id().ok()?, false))
+            .find(|&wid| privilege::check_window_writable(wid).is_ok())
+    });
     if let Some(wid) = live_win {
         store_snapshot("handoff-owner", false, Some(old_snap));
         let live_res = run(

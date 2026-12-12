@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Delayed report</title>
+<button id="choose">本月</button>
+<button id="apply">查询</button>
+<p id="filter">筛选：上月</p>
+<p id="summary">上月报表已更新</p>
+<table>
+  <tr><td>PO-217</td><td><button>详情</button></td></tr>
+  <tr><td>PO-341</td><td><button>详情</button></td></tr>
+</table>
+<output id="opened"></output>
+<input value="SAVING">
+<div id="host"></div>
+<script>
+  const table = document.querySelector('table');
+  const summary = document.querySelector('#summary');
+  document.querySelector('#host').attachShadow({mode:'open'}).innerHTML =
+    '<style>/*STYLE_ONLY*/</style><span hidden>HIDDEN_ONLY</span><span>ACTIVE_JOB</span>';
+  document.querySelector('#choose').onclick = () => {
+    document.querySelector('#filter').textContent = '筛选：本月';
+  };
+  document.querySelector('#apply').onclick = () => {
+    summary.textContent = '正在加载…';
+    table.setAttribute('aria-busy', 'true');
+    setTimeout(() => {
+      table.rows[0].cells[0].textContent = 'PO-341';
+      table.rows[1].cells[0].textContent = 'PO-217';
+      summary.textContent = '本月报表已更新';
+      table.removeAttribute('aria-busy');
+    }, 160);
+  };
+  table.onclick = e => {
+    document.querySelector('#opened').textContent = summary.textContent + '/' + e.target.closest('tr').cells[0].textContent;
+  };
+</script>

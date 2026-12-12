@@ -546,8 +546,62 @@
 
   function isInDataRow(el) {
     if (!el || !el.closest) return false;
-    if (el.closest('[role=listitem],[role=gridcell],td,li')) return true;
+    if (el.closest('[role=listitem],[role=option],[role=gridcell],td,li')) return true;
     return Boolean(el.closest('tr,[role=row]') && !el.closest('thead,th,[role=columnheader]'));
+  }
+
+  // A selected filter is not proof that the table underneath has been refreshed.
+  // Only interpret explicit, adjacent result labels. Never infer readiness from
+  // a page-wide spinner or a word found in an unrelated table cell.
+  const resultContainers = 'table,[role=table],[role=grid],[role=treegrid],[role=listbox],[role=list]';
+  let observedResults = [];
+  function resultState(table) {
+    if (table.closest('[aria-busy="true"],.ant-spin-spinning')) return { loading: true };
+    const status = table.previousElementSibling;
+    if (!status || status.childElementCount > 4 || !isChildElVisible(document, status)) return null;
+    const label = compact(status.innerText, 100);
+    if (/^(?:正在加载|正在查询|正在刷新|加载中|查询中|刷新中|loading\b|refreshing\b)/i.test(label)) {
+      return { loading: true };
+    }
+    const filter = status.previousElementSibling;
+    if (!filter || filter.childElementCount > 4 || !isChildElVisible(document, filter)) return null;
+    const selected = compact(filter.innerText, 80).match(/^(?:筛选(?:条件)?|所选期间|filter)\s*[:：]\s*(.{1,40})$/i)?.[1];
+    if (!selected) return null;
+    const loaded = label.match(/^(?:结果范围|当前结果|已应用|applied filter)\s*[:：]\s*(.{1,40})$/i)?.[1]
+      || label.match(/^(.{1,40}?)(?:报表|数据|结果)已(?:更新|加载)$/)?.[1];
+    if (!loaded) return null;
+    return { selected, loaded, needsApply: normAccName(selected) !== normAccName(loaded) };
+  }
+
+  function rowEvidence(el, regions) {
+    const row = el.closest?.('tr,[role=row],[role=option],[role=listitem],li');
+    if (!row || el.closest('thead,th,[role=columnheader]')) return null;
+    const table = row.closest(resultContainers);
+    let state;
+    if (table) {
+      if (regions && !regions.has(table)) regions.set(table, resultState(table));
+      state = regions ? regions.get(table) : resultState(table);
+    }
+    // Virtualizers reuse connected nodes. Preserve digits and business keys,
+    // even if the action label, DOM object and screen location are unchanged.
+    if (!table && upperTag(row) === 'LI' && !row.closest('[role=list]')) return null;
+    const key = row.getAttribute('data-row-id') || row.getAttribute('data-key')
+      || row.getAttribute('data-id') || row.getAttribute('row-id') || '';
+    const label = compact(row.innerText, 160);
+    return {
+      identity: JSON.stringify([key, label, state?.loaded || '', elementAttrKey(el)]),
+      blocked: state?.needsApply ? '筛选与结果不一致，请先应用筛选或查询'
+        : state?.loading || row.getAttribute('aria-busy') === 'true' ? '结果正在刷新，请等待新结果' : '',
+    };
+  }
+
+  function checkRow(el, entry) {
+    if (!entry?.inDataRow && !entry?.rowIdentity) return;
+    const current = rowEvidence(el);
+    if (current?.blocked) throw Error('TARGET_BLOCKED: ' + current.blocked);
+    if (entry.rowIdentity && current?.identity !== entry.rowIdentity) {
+      throw Error('TARGET_BLOCKED: 目标行已变化，请按最新结果中的行标识和控件编号重新定位');
+    }
   }
 
   // Passive capture-phase copy/cut capture (up to 16KB TSV/text, zero OS clipboard contention).
@@ -2326,7 +2380,10 @@
     const numId = (prev.id !== undefined && prev.id !== null && Number.isFinite(Number(prev.id))) ? Number(prev.id) : null;
     if (numId !== null) {
       const cur = nodes.get(numId)?.ref?.deref(), r = visibleBox(cur);
-      if (r) return { el: cur, r, dist: Math.hypot((r.left + r.width * 0.5) - prev.cx, (r.top + r.height * 0.5) - prev.cy), remounted: false };
+      if (r) {
+        checkRow(cur, nodes.get(numId));
+        return { el: cur, r, dist: Math.hypot((r.left + r.width * 0.5) - prev.cx, (r.top + r.height * 0.5) - prev.cy), remounted: false };
+      }
     }
     const wantName = normAccName(prev.name), wantAttr = String(prev.attrKey || ''), maxDist = (wantName || wantAttr) ? 64 : 16;
     let best = null;
@@ -2343,7 +2400,9 @@
     }
     if (best && numId !== null) {
       const { el, r } = best, inRow = isInDataRow(el);
+      checkRow(el, nodes.get(numId) || elementMetaById.get(numId));
       const meta = {
+        rowIdentity: rowEvidence(el)?.identity,
         tag: el.tagName, role: computedRole(el), name: elementName(el, r), attrKey: elementAttrKey(el),
         rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
         cx: Math.round(r.left + r.width * 0.5), cy: Math.round(r.top + r.height * 0.5), inRow, inDataRow: inRow,
@@ -2674,6 +2733,7 @@
       sparseOpaqueCount: 0,
     };
     const allRoots = collectRoots(rootMeta, vis);
+    const regions = new Map();
 
     const seen = new Set();
     const raw = [];
@@ -2939,6 +2999,10 @@
       }
       if (skipDup) continue;
 
+      const row = rowEvidence(el, regions);
+      if (row?.blocked) continue;
+      const previous = nodes.get(elToId.get(el)) || elementMetaById.get(elToId.get(el));
+      if (previous?.rowIdentity && previous.rowIdentity !== row?.identity) elToId.delete(el);
       const id = assignElementId(el, idOffset);
       const itemRect = [Math.round(cl), Math.round(ct), Math.round(Math.max(0, rw)), Math.round(Math.max(0, rh))];
       const cxp = hitPt ? Math.round(hitPt.x) : Math.round(rcx);
@@ -2947,6 +3011,7 @@
       const attrKey = elementAttrKey(el);
       const nodeMeta = {
         ref: new WeakRef(el),
+        rowIdentity: row?.identity,
         tag: el.tagName,
         role,
         name,
@@ -2959,6 +3024,7 @@
       };
       nodes.set(id, nodeMeta);
       recordElementMeta(id, {
+        rowIdentity: row?.identity,
         tag: el.tagName,
         role,
         name,
@@ -3102,6 +3168,18 @@
       text,
       observeMs: Math.round(performance.now() - started),
     };
+    // A list that was already busy before the action (e.g. a live sidebar)
+    // must not consume the extra settle budget for unrelated input.
+    observedResults = [];
+    for (const [el, state] of regions) {
+      if (!state?.loading) observedResults.push(new WeakRef(el));
+    }
+    const pending = Array.from(regions.values()).find(s => s?.needsApply || s?.loading);
+    if (pending) {
+      out.loadingHint = { ...pending, hint: pending.needsApply
+        ? '筛选与已加载结果不同，请先应用筛选或查询，再按新编号操作。'
+        : '列表正在更新，旧行不可操作。请等待结果区更新。' };
+    }
     if (isTop) {
       out.screenMetrics = [
         Number(window.screenX ?? window.screenLeft ?? 0) || 0,
@@ -3115,7 +3193,7 @@
       const ag = detectAuthGate(allRoots, vis, preAuth);
       if (ag) out.authGate = ag;
       const lh = detectLoadingHint(allRoots, vis, preLoading);
-      if (lh) out.loadingHint = lh;
+      if (lh) out.loadingHint = { ...lh, ...out.loadingHint };
       const pdf = detectPdfInfo();
       if (pdf) out.pdfInfo = pdf;
       const vg = detectVirtualGrid(allRoots, vis, preGrids, scrollables);
@@ -3225,6 +3303,7 @@
         if (Math.hypot(cxp - oldCx, cyp - oldCy) > 36) return;
         const cName = normAccName(elementName(cand, { width: vr[2] - vr[0], height: vr[3] - vr[1] }));
         if (cName !== wantNorm) return;
+        if (entry.rowIdentity && rowEvidence(cand)?.identity !== entry.rowIdentity) return;
         tight.push({ el: cand, exactTag: cTag === wantTag });
       };
       const filter = makeElementFilter(vis);
@@ -3370,7 +3449,7 @@
           + (inView ? 15 : 0)
           + (!inChrome ? 10 : 0)
           - Math.min(8, (rw * rh) / 50000);
-        candidates.push({ el, vr, rw, rh, score });
+        candidates.push({ el, vr, rw, rh, score, tier: (inOverlay ? 1000 : 0) + nameTierScore + rScore * 30 });
       };
 
       // Always scan active overlay subtree first so body-tail portals are never missed by tree-walk budgets!
@@ -3405,6 +3484,11 @@
       }
       if (!candidates.length) return null;
       candidates.sort((a, b) => b.score - a.score);
+      const first = candidates[0];
+      if ((wantName || wantSel || wantRole) && candidates.some(c => c.tier === first.tier
+          && !containsDeep(first.el, c.el) && !containsDeep(c.el, first.el))) {
+        return { error: 'TARGET_BLOCKED: 多个目标同等匹配，未操作。请按行上下文选择唯一编号，或用更具体的 selector' };
+      }
       return candidates[0];
     };
 
@@ -3413,6 +3497,10 @@
       if (hit?.error) throw Error(hit.error);
       if (hit?.el) {
         const el = hit.el;
+        const row = rowEvidence(el);
+        if (row?.blocked) throw Error('TARGET_BLOCKED: ' + row.blocked);
+        const previous = nodes.get(elToId.get(el)) || elementMetaById.get(elToId.get(el));
+        if (previous?.rowIdentity && previous.rowIdentity !== row?.identity) elToId.delete(el);
         const id = assignElementId(el, 0);
         const role = computedRole(el);
         const name = elementName(el, { width: hit.rw, height: hit.rh });
@@ -3423,6 +3511,7 @@
         const locInRow = isInDataRow(el);
         nodes.set(id, {
           ref: new WeakRef(el),
+          rowIdentity: row?.identity,
           tag: el.tagName,
           role,
           name,
@@ -3434,6 +3523,7 @@
           inDataRow: locInRow,
         });
         recordElementMeta(id, {
+          rowIdentity: row?.identity,
           tag: el.tagName,
           role,
           name,
@@ -3489,6 +3579,7 @@
     const el = getEntryElement(id);
     const entry = nodes.get(Number(id));
     if (!el || !el.isConnected) throw Error(`元素 [${id}] 已消失或页面已变化，请重新查看视图`);
+    checkRow(el, entry);
     const sameConnectedNode = Boolean(origEl && origEl === el && origEl.isConnected);
     const notes = [];
     const st = getComputedStyle(el);
@@ -3632,6 +3723,9 @@
       }
       best = { x: mx, y: my };
     }
+    // Scrolling or animation frames can synchronously recycle a virtualized row.
+    if (!el.isConnected) throw Error(`元素 [${id}] 已消失或页面已变化，请重新查看视图`);
+    checkRow(el, entry);
     const innerEd = actionKind === 'type' ? resolveEditableNode(el) : null;
     const typeNode = innerEd || el;
     const activeNow = actionKind === 'type' ? activeDeep() : null;
@@ -3654,6 +3748,7 @@
       editable: isEditable(el),
       isRichEditor: isRichEditor(typeNode),
       password: typeNode.tagName === 'INPUT' && typeNode.type === 'password',
+      ...(entry.rowIdentity ? { guardedRow: true } : {}),
       ...(notes.length ? { note: notes.join('; ') } : {}),
       ...(actionKind === 'type' ? { currentValue: readEditableValue(id, true), alreadyFocused } : {}),
     };
@@ -4012,13 +4107,26 @@
     });
   }
 
-  async function awaitActionSettle(quietMs = 65, maxMs = 450, fastNoChangeMs = 28) {
+  async function awaitActionSettle(quietMs = 65, maxMs = 450, fastNoChangeMs = 28, busyBudgetMs = 0) {
     const pre = actionEpoch;
     actionEpoch = null;
     if (pre?.obs) {
       try { pre.obs.disconnect(); } catch {}
     }
+    const started = performance.now();
     const res = await waitQuiet(quietMs, maxMs, fastNoChangeMs, pre);
+    // Spend the remaining settle budget only on a previously observed, busy
+    // result container. A pending filter needs an action, not more waiting.
+    if (res.changed && !document.hidden && observedResults.length) {
+      const stillLoading = el => el?.isConnected && isChildElVisible(document, el) && resultState(el)?.loading;
+      const busy = observedResults.map(ref => ref.deref()).filter(stillLoading);
+      const budget = Math.max(maxMs, busyBudgetMs);
+      while (busy.length && performance.now() - started < budget) {
+        await pause(Math.min(40, budget - (performance.now() - started)));
+        if (!busy.some(stillLoading)) break;
+      }
+      res.ms = Math.round(performance.now() - started);
+    }
     if (res.changed && !document.hidden) {
       try {
         const remBudget = Math.min(150, Math.max(0, maxMs - (res.ms || 0)));
@@ -4084,6 +4192,7 @@
   function isChildElVisible(doc, el) {
     if (!el || isIgnored(el)) return false;
     try {
+      if (el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return false;
       const cs = doc?.defaultView?.getComputedStyle?.(el);
       if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;
       const r = el.getBoundingClientRect?.();
@@ -4140,7 +4249,7 @@
     for (const r of topRoots) {
       walkRoot(r, document, 0);
     }
-    return { sameOriginDocs, hasAnyIframe, hasCrossOriginIframe };
+    return { topRoots, sameOriginDocs, hasAnyIframe, hasCrossOriginIframe };
   }
 
   function normWaitText(s) {
@@ -4157,27 +4266,41 @@
   }
 
   function collectVisibleControlText(roots, sameOriginDocs) {
-    const out = [];
+    const values = [], placeholders = [];
     const scan = (root, doc) => {
       let els;
       try { els = root?.querySelectorAll?.('input, textarea') || []; } catch { return; }
       for (const el of els) {
-        if (out.length >= 64) break;
         if (!el || isIgnored(el)) continue;
         const t = String(el.type || '').toLowerCase();
         if (t === 'hidden' || t === 'password') continue;
         if (doc && !isChildElVisible(doc, el)) continue;
         const val = typeof el.value === 'string' ? el.value.trim() : '';
-        if (val) out.push(val);
+        if (val) { values.push(val); continue; }
         const ph = typeof el.getAttribute === 'function'
           ? String(el.getAttribute('placeholder') || '').trim()
           : String(el.placeholder || '').trim();
-        if (ph) out.push(ph);
+        if (ph) placeholders.push(ph);
       }
     };
     for (const r of roots) scan(r, document);
     for (const d of sameOriginDocs) scan(d, d);
-    return out.join('\n');
+    return { values: values.join('\n'), placeholders: placeholders.join('\n') };
+  }
+
+  // ShadowRoot has no innerText. textContent also includes hidden nodes and CSS.
+  function visibleShadowText(root) {
+    const chunks = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let t; (t = walker.nextNode());) {
+      const parent = t.parentElement || root.host;
+      if (!parent || isIgnored(parent) || parent.closest?.('script,style,noscript,template')) continue;
+      if (!t.nodeValue?.trim() || parent.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue;
+      range.selectNodeContents(t);
+      if (range.getClientRects().length) chunks.push(t.nodeValue);
+    }
+    return chunks.join(' ');
   }
 
   async function waitUntilInPage(spec = {}, timeoutMs = 5000) {
@@ -4196,39 +4319,10 @@
       const p2 = await waitUntilInPage(phase2Spec, rem);
       return { ...p2, ms: Math.round(performance.now() - started), twoPhase: true };
     }
-    const evalOnce = () => {
-      const checks = checkExpect(spec);
-      if (checks.ok) return checks;
-      // Also check open shadowRoot text (combined with accessible same-origin iframe text) if spec.text/goneText was requested!
-      if ((typeof spec.text === 'string' && spec.text) || (typeof spec.goneText === 'string' && spec.goneText)) {
-        const roots = collectRoots();
-        if (roots.length > 1) {
-          const fi = inspectIframes();
-          const frameTexts = [];
-          for (const d of fi.sameOriginDocs) {
-            try {
-              const t = d.body?.innerText || d.documentElement?.innerText || '';
-              if (t) frameTexts.push(t);
-            } catch {}
-          }
-          const fullText = [
-            ...roots.map(r => (r === document ? (document.body?.innerText || '') : (r.textContent || ''))),
-            ...frameTexts,
-          ].join('\n');
-          const textOk = !(typeof spec.text === 'string' && spec.text)
-            || textMatches(fullText, spec.text)
-            || textMatches(collectVisibleControlText(roots, fi.sameOriginDocs), spec.text);
-          const goneOk = !(typeof spec.goneText === 'string' && spec.goneText) || !textMatches(fullText, spec.goneText);
-          const othersOk = checks.checks.every(c => (c.kind === 'text' ? textOk : (c.kind === 'goneText' ? goneOk : c.ok)));
-          if (othersOk && textOk && goneOk) {
-            return { ok: true, checks: checks.checks, detail: 'all checks passed', hasIframes: checks.hasIframes };
-          }
-        }
-      }
-      return checks;
-    };
-
-    const first = evalOnce();
+    // Reuse roots only within this probe. A later mutation may attach a new shadow tree.
+    const evalOnce = () => checkExpect(spec);
+    const initialFrames = inspectIframes();
+    const first = checkExpect(spec, initialFrames);
     if (first.ok || maxWait <= 0 || first.hasCrossOriginIframe) {
       return { ...first, ms: Math.round(performance.now() - started) };
     }
@@ -4269,8 +4363,8 @@
         queueMicrotask(runCheck);
       }
 
-      for (const r of collectRoots()) {
-        const target = r === document ? document.documentElement : r;
+      for (const r of [...initialFrames.topRoots, ...initialFrames.sameOriginDocs]) {
+        const target = r.documentElement || r;
         if (!target) continue;
         const obs = new MutationObserver(scheduleCheck);
         try {
@@ -4284,16 +4378,16 @@
       deadlineTimer = setTimeout(() => {
         lastRes = evalOnce();
         finish(lastRes);
-      }, maxWait);
+      }, Math.max(0, maxWait - (performance.now() - started)));
     });
   }
 
   // -------------------- Expect / WaitUntil / HTML5 Drag / Virtual List Collector --------------------
-  function checkExpect(spec = {}) {
+  function checkExpect(spec = {}, frameInfo = inspectIframes()) {
     keepAlive();
     const checks = [];
     let allOk = true;
-    const frameInfo = inspectIframes();
+    const allRoots = frameInfo.topRoots;
     const sameOriginDocs = frameInfo.sameOriginDocs;
     if (typeof spec.urlContains === 'string' && spec.urlContains) {
       let pass = location.href.includes(spec.urlContains);
@@ -4308,7 +4402,6 @@
     if (typeof spec.selector === 'string' && spec.selector) {
       let found = false;
       try {
-        const allRoots = collectRoots();
         const vis = createVisHelper(innerWidth || 1, innerHeight || 1);
         for (const root of allRoots) {
           for (const el of root.querySelectorAll(spec.selector)) {
@@ -4349,18 +4442,25 @@
         if (extra.length > 0) pageText = pageText ? `${pageText}\n${extra.join('\n')}` : extra.join('\n');
       }
     }
-    if (typeof spec.text === 'string' && spec.text) {
-      let pass = textMatches(pageText, spec.text);
-      if (!pass) {
-        let topRoots;
-        try { topRoots = collectRoots(); } catch { topRoots = [document]; }
-        pass = textMatches(collectVisibleControlText(topRoots, sameOriginDocs), spec.text);
+    let controls, shadowText;
+    const matchesVisibleText = (needle, includePlaceholder) => {
+      if (textMatches(pageText, needle)) return true;
+      if (allRoots.length > 1) {
+        shadowText ??= allRoots.slice(1).map(visibleShadowText).join('\n');
+        if (textMatches(shadowText, needle)) return true;
       }
+      controls ??= collectVisibleControlText(allRoots, sameOriginDocs);
+      // Placeholder hints can locate an empty field, but aren't actual field content.
+      return textMatches(controls.values, needle)
+        || (includePlaceholder && textMatches(controls.placeholders, needle));
+    };
+    if (typeof spec.text === 'string' && spec.text) {
+      const pass = matchesVisibleText(spec.text, true);
       checks.push({ kind: 'text', expected: spec.text, ok: pass });
       if (!pass) allOk = false;
     }
     if (typeof spec.goneText === 'string' && spec.goneText) {
-      const pass = !textMatches(pageText, spec.goneText);
+      const pass = !matchesVisibleText(spec.goneText, false);
       checks.push({ kind: 'goneText', expected: spec.goneText, ok: pass });
       if (!pass) allOk = false;
     }
@@ -4552,6 +4652,32 @@
       return added;
     };
 
+    // Virtualizers may coalesce two scrolls if the second arrives before the
+    // first render. Only wait on the slow path, while we still see old rows.
+    const waitForRows = () => new Promise((resolve, reject) => {
+      let scanTimer;
+      const stop = () => {
+        observer.disconnect();
+        clearTimeout(deadline);
+        clearTimeout(scanTimer);
+      };
+      const scan = final => {
+        if (!final) scanTimer = undefined;
+        try {
+          const added = harvest();
+          if (added || final) { stop(); resolve(added); }
+        } catch (error) {
+          stop();
+          reject(error);
+        }
+      };
+      const observer = new MutationObserver(() => {
+        if (!scanTimer) scanTimer = setTimeout(() => scan(false), 12);
+      });
+      observer.observe(searchRoot, { childList: true, subtree: true, characterData: true, attributes: true });
+      const deadline = setTimeout(() => scan(true), 350);
+    });
+
     harvest();
     let scrollsDone = 0;
     let emptyStreak = 0;
@@ -4564,17 +4690,15 @@
       if (before >= maxY - 2 && maxY > 0) { reachedEnd = true; break; }
       if (isDoc) window.scrollBy({ top: scrollStep, behavior: 'instant' });
       else container.scrollBy({ top: scrollStep, behavior: 'instant' });
-      await pause(24);
       await nextFrame();
       let added = harvest();
       const after = isDoc ? scrollY : container.scrollTop;
-      if (added === 0 && Math.abs(after - before) >= 2) {
-        await pause(50);
-        added = harvest();
-      }
+      const moved = Math.abs(after - before) >= 2;
+      if (added === 0 && moved) added = await waitForRows();
       if (added === 0) {
         emptyStreak++;
-        if (emptyStreak >= 2 || Math.abs(after - before) < 2) { reachedEnd = true; break; }
+        if (!moved) { reachedEnd = true; break; }
+        if (emptyStreak >= 2) break;
       } else {
         emptyStreak = 0;
       }

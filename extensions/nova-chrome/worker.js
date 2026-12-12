@@ -1,4 +1,4 @@
-// Nova Chrome Extension v0.2.21 — Zero-Focus Background, Anthropomorphic Drag & Jianlai Co-Op Executor.
+// Nova Chrome Extension v0.2.22 — Zero-Focus Background, Anthropomorphic Drag & Jianlai Co-Op Executor.
 // Receives hash-stamped page_runtime.js from Nova on WS hello (single source of truth).
 let model, loading;
 const sockets = new Map(); // origin -> { ws, open, binaryFrames, callHost }
@@ -1064,7 +1064,7 @@ async function resolveStepTarget(tabId, step, actionKind = '') {
     const st = getState(tabId);
     const expr = `__novaBrowser.locateTarget(${JSON.stringify(step.target)},${JSON.stringify(actionKind)})`;
     const mainHit = st.mainFrameId ? await evalFrame(tabId, null, st.mainFrameId, expr).catch(err => ({ error: String(err?.message || err) })) : null;
-    if (mainHit?.error && mainHit.error.includes('selector 无效')) throw Error(mainHit.error);
+    if (mainHit?.error && /selector 无效|TARGET_BLOCKED:/.test(mainHit.error)) throw Error(mainHit.error);
     if (mainHit && !mainHit.notFound && !mainHit.error && Number.isFinite(mainHit.x)) {
       return mainHit;
     }
@@ -1075,7 +1075,8 @@ async function resolveStepTarget(tabId, step, actionKind = '') {
       let hadEvalErr = false;
       for (const child of [...st.allFrames.values()]) {
         const subSpec = { ...step.target, timeoutMs: 220 };
-        const subHit = await evalFrame(tabId, child.sessionId, child.frameId, `__novaBrowser.locateTarget(${JSON.stringify(subSpec)},${JSON.stringify(actionKind)})`).catch(() => {
+        const subHit = await evalFrame(tabId, child.sessionId, child.frameId, `__novaBrowser.locateTarget(${JSON.stringify(subSpec)},${JSON.stringify(actionKind)})`).catch(err => {
+          if (String(err?.message || err).includes('TARGET_BLOCKED:')) throw err;
           hadEvalErr = true;
           return null;
         });
@@ -2303,6 +2304,10 @@ async function doAct(tab, args, cancelToken = null) {
           && Math.hypot(x - lastPointerTarget.x, y - lastPointerTarget.y) <= 4;
         if (!alreadyAtPoint) {
           await moveCursor(tab.id, x, y, glideMs, showFx);
+          if (showFx && resolved?.guardedRow) {
+            const fresh = await resolveElement(tab.id, clickedId, 'click');
+            x = fresh.x; y = fresh.y;
+          }
         }
         await clickPoint(tab.id, x, y, btn, cnt, showFx);
         lastPointerTarget = (btn === 'left' && cnt === 1)
@@ -2335,6 +2340,10 @@ async function doAct(tab, args, cancelToken = null) {
           if (typeof resolved?.currentValue === 'string') beforeVal = resolved.currentValue;
           if (!coalescedClick && !alreadyFocused) {
             await moveCursor(tab.id, resolved.x, resolved.y, glideMs, showFx);
+            if (showFx && resolved.guardedRow) {
+              const fresh = await resolveElement(tab.id, effectiveId, 'type');
+              resolved.x = fresh.x; resolved.y = fresh.y;
+            }
           }
           if (!isSelect && !isDateLike) {
             if (!coalescedClick && !alreadyFocused) {
@@ -3252,7 +3261,7 @@ async function doAct(tab, args, cancelToken = null) {
                 tab.id,
                 null,
                 st.mainFrameId,
-                `__novaBrowser.awaitActionSettle ? __novaBrowser.awaitActionSettle(65, ${settleMax}, ${fastNoChange}) : __novaBrowser.waitQuiet(80, ${Math.max(500, settleMax)}, 35)`,
+                `__novaBrowser.awaitActionSettle ? __novaBrowser.awaitActionSettle(65, ${settleMax}, ${fastNoChange}, 1000) : __novaBrowser.waitQuiet(80, ${Math.max(500, settleMax)}, 35)`,
                 evalTimeout,
               );
             } catch (settleErr) {
@@ -3561,7 +3570,7 @@ async function executeCommand(op, args = {}, cancelToken = null) {
       collectActiveTabs(),
     ]);
     return {
-      version: chrome.runtime.getManifest?.().version || '0.2.21',
+      version: chrome.runtime.getManifest?.().version || '0.2.22',
       incognitoAllowed,
       userAgent: detectUserAgent(),
       activeTabs,

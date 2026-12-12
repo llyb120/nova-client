@@ -36,7 +36,17 @@
         spacer.appendChild(row);
       }
     }
-    viewport.addEventListener('scroll', render);
+    // A slow render may be superseded by the next scroll on a busy UI thread.
+    if (location.search === '?delayed') {
+      let pending, tick = 0;
+      viewport.addEventListener('scroll', () => {
+        clearTimeout(pending);
+        if (++tick % 13 === 1) pending = setTimeout(render, 150);
+        else render();
+      });
+    } else {
+      viewport.addEventListener('scroll', render);
+    }
     render();
   </script>
 </body>

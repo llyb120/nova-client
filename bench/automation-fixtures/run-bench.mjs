@@ -2,8 +2,8 @@
 /**
  * Offline L1 Automation Benchmark & Headless Runtime Verifier for Nova.
  *
- * Serves 8 deterministic local HTML fixtures covering high-risk browser automation patterns
- * and verifies real Headless Chrome + page_runtime.js execution across all 8 scenes:
+ * Serves deterministic local HTML fixtures covering high-risk browser automation patterns
+ * and verifies real Headless Chrome + page_runtime.js execution across all scenes:
  *   1. Multi-step form (type + selectOption + locateTarget)
  *   2. No-confirm overlay dropdown (overlay detection + outsidePoint dismiss)
  *   3. Native JS confirm/prompt dialogs (CDP dialog interception + handling)
@@ -12,12 +12,14 @@
  *   6. Hidden file input upload (findFileInput + DOM.setFileInputFiles)
  *   7. Async loader (reactive MutationObserver waitUntilInPage)
  *   8. Canvas coordinate grid + deterministic Ctrl+C TSV clipboard capture
+ *   9. Async report, recycled rows, name ambiguity and Shadow DOM predicates
  *
  * Usage:
  *   node bench/automation-fixtures/run-bench.mjs --self-test [--json]
  *   node bench/automation-fixtures/run-bench.mjs --serve [--port 4179]
  */
 
+import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
@@ -38,6 +40,7 @@ export const FIXTURES = [
   { id: "06-upload", file: "06-upload.html", requiredMarkers: ['type="file"', 'id="attachment-input"', 'data-testid="upload-status"'] },
   { id: "07-async-loader", file: "07-async-loader.html", requiredMarkers: ['id="confirm-ready"', "3000", 'data-testid="async-result"'] },
   { id: "08-canvas-grid", file: "08-canvas-grid.html", requiredMarkers: ['<canvas id="grid"', "clipboardData", 'data-testid="canvas-state"'] },
+  { id: "09-report", file: "09-report.html", requiredMarkers: ["PO-217", "aria-busy", "attachShadow"] },
 ];
 
 function percentile(values, p) {
@@ -343,7 +346,14 @@ async function verifySceneInHeadless(cdp, id, url) {
     if (collected.totalCollected !== 500 || !(collected.scrollsDone >= 15)) {
       throw new Error(`05-virtual-list expected 500 collected rows, got ${collected.totalCollected} (scrollsDone=${collected.scrollsDone})`);
     }
-    return { totalCollected: collected.totalCollected, scrollsDone: collected.scrollsDone };
+    const delayed = await cdp.gotoAndReady(url + "?delayed");
+    const slow = await cdp.evalNova(delayed.ctxId,
+      '__novaBrowser.collectList({containerSelector:"#viewport", maxItems:500})');
+    const codes = Array.from({ length: 500 }, (_, i) => "ITEM-" + String(i + 1).padStart(4, "0"));
+    for (const batch of [collected, slow]) {
+      assert.deepEqual(batch.items.map(item => item.text.match(/ITEM-\d+/)?.[0]), codes);
+    }
+    return { totalCollected: collected.totalCollected, scrollsDone: collected.scrollsDone, delayedRows: slow.totalCollected };
   }
 
   if (id === "06-upload") {
@@ -393,6 +403,51 @@ async function verifySceneInHeadless(cdp, id, url) {
     return { rowsCopied: String(tsv).split("\n").length };
   }
 
+  if (id === "09-report") {
+    const { ctxId } = await cdp.gotoAndReady(url);
+    const run = expr => cdp.evalNova(ctxId, "__novaBrowser." + expr);
+    const click = async id => {
+      const pt = await run(`resolve(${id}, "click")`);
+      await cdp.clickAt(pt.x, pt.y);
+    };
+    for (const text of ["SAVING", "ACTIVE_JOB", "HIDDEN_ONLY", "STYLE_ONLY"]) {
+      const present = text === "SAVING" || text === "ACTIVE_JOB";
+      const wait = await run(`waitUntilInPage({text:"${text}"},0)`);
+      assert.equal(wait.ok, present, text);
+      assert.equal(wait.checks[0].ok, present);
+      assert.equal((await run(`checkExpect({goneText:"${text}"})`)).ok, !present);
+    }
+    const first = await run("observe()");
+    const row = first.items.find(i => i.name.includes("PO-217"));
+    assert.ok(row);
+    await assert.rejects(run('locateTarget({name:"详情",role:"button"},"click")'), /同等匹配/);
+    await assert.rejects(run('locateTarget({role:"button"},"click")'), /同等匹配/);
+    await click(first.items.find(i => i.name === "本月").id);
+    await assert.rejects(click(row.id), /筛选/);
+    const pending = await run("observe()");
+    assert.equal(pending.loadingHint.needsApply, true);
+    assert.ok(!pending.items.some(i => i.name.includes("详情")));
+    await run("beginActionEpoch()");
+    await click(pending.items.find(i => i.name === "查询").id);
+    await run("awaitActionSettle(30,90,20,1000)");
+    assert.equal((await run('checkExpect({text:"本月报表已更新"})')).ok, true);
+    await assert.rejects(click(row.id), /目标行已变化/);
+    const next = await run("observe()");
+    await click(next.items.find(i => i.name.includes("PO-217")).id);
+    const opened = await cdp.evalMain('document.querySelector("#opened").textContent');
+    assert.equal(opened, "本月报表已更新/PO-217");
+    // A permanently busy sidebar should neither expose its old controls
+    // nor add a one-second wait to an unrelated edit.
+    await cdp.evalMain(`document.body.insertAdjacentHTML("beforeend",
+      '<aside role="list" aria-busy="true"><div role="listitem"><button>Old alert</button></div></aside>')`);
+    const withSidebar = await run("observe()");
+    assert.ok(!withSidebar.items.some(i => i.name.includes("Old alert")));
+    await run("beginActionEpoch()");
+    await cdp.evalMain('document.querySelector("#opened").textContent = "Edited"');
+    const edit = await run("awaitActionSettle(30,90,20,1000)");
+    assert.ok(edit.changed && edit.ms < 800, JSON.stringify(edit));
+    return { opened, unrelatedEditMs: edit.ms };
+  }
   return {};
 }
 

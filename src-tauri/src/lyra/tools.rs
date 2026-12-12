@@ -338,6 +338,9 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                 "actions",
                 "actionNotice",
                 "executedNotice",
+                "loadingHint",
+                "recoveryHint",
+                "waitUntil",
                 "enabledActions",
                 "verification",
                 "vision",
@@ -3109,12 +3112,58 @@ pub(crate) fn is_not_executed_error_payload(value: &Value) -> bool {
             .is_some_and(|e| !e.is_null() && e.as_str().is_none_or(|s| !s.is_empty()))
 }
 
+// Only project a newly completed action, never historical messages. Preserve
+// identifiers, controls, geometry, and the original image references for binding.
+fn project_action_feedback(name: &str, value: &mut Value) {
+    if !matches!(name, "browser_act" | "jianlai_act") || !value.is_object() {
+        return;
+    }
+    let completed = value["completed"].as_u64().or_else(|| value["completedActions"].as_u64()).unwrap_or(0);
+    let uncertain = value["status"] == "needs_review" || value["rendererFrozen"] == true
+        || value["verified"] == false || value["foregroundChangedDuringCapture"] == true;
+    let failed = value["ok"] == false || !value["error"].is_null();
+    if uncertain || failed {
+        if (completed > 0 || uncertain || value["inputAttempted"] == true)
+            && value["nextCall"].is_null() && value["recoveryHint"].is_null()
+        {
+            value["recoveryHint"] = json!("先核对已执行步数和最新状态，只处理剩余目标。发送、提交、删除等结果不明时只查回执，不重试。");
+        }
+        return;
+    }
+    if !(value["ok"] == true || value["status"] == "executed")
+        || ["loadingHint", "handoff", "overlay", "authGate", "dialog", "fileChooser", "uiaWarning"]
+            .iter().any(|k| !value[*k].is_null())
+        || value["delta"]["changed"] == false || !value["delta"]["handoff"].is_null()
+        || value["images"].as_array().is_some_and(|a| a.len() > 1 || a.iter()
+            .any(|img| img["animating"] == true || !img["region"].is_null()))
+    {
+        return;
+    }
+    let map = value.as_object_mut().unwrap();
+    for key in ["timingsMs", "observeMs", "actionMs", "notes"] {
+        map.remove(key);
+    }
+    if let Some(images) = map.get_mut("images").and_then(Value::as_array_mut) {
+        for image in images {
+            if let Some(fields) = image.as_object_mut() {
+                if fields.get("stability").is_some_and(|s| s["status"] == "settled") {
+                    fields.remove("stability");
+                }
+                for (dim, pixel) in [("width", "pixelWidth"), ("height", "pixelHeight")] {
+                    if fields.get(dim) == fields.get(pixel) { fields.remove(dim); }
+                }
+            }
+        }
+    }
+}
+
 /// Convert a structured visual tool payload into a `ToolOutcome`.
 /// Flags `browser_eval` `ok: false` failures and screenshot-less `status: "not_executed"` errors
 /// (e.g. `observation_required` / self-click guard) as `is_error: true`, while leaving
 /// screenshot-bearing results (e.g. partial-batch `browser_act`, `browser_eval(view=true)`, or
 /// `jianlai_act` `not_executed` with a fresh observation) at `is_error: false` so image delivery stays intact.
-pub(crate) fn visual_outcome(name: &str, value: Value) -> ToolOutcome {
+pub(crate) fn visual_outcome(name: &str, mut value: Value) -> ToolOutcome {
+    project_action_feedback(name, &mut value);
     let eval_failed =
         name == "browser_eval" && value.get("ok").and_then(Value::as_bool) == Some(false);
     let not_executed = is_not_executed_error_payload(&value);
@@ -3343,6 +3392,31 @@ async fn execute_inner(
 mod tool_tests {
     use super::{capture_bash_pipe, drain_bash_pipes, tool_set};
     use serde_json::json;
+
+    #[test]
+    fn automation_feedback_preserves_evidence_and_recovery() {
+        let ok = json!({"status":"executed","completedActions":1,"snapshotId":"s","elements":"[7] Open",
+            "timingsMs":{"uia":34},"images":[{"path":"shot.jpg","imageId":"i","width":600,"pixelWidth":600}],
+            "waitUntil":[{"matched":true}],"delta":{"changed":true,"focus":"open"}});
+        let project = |value| {
+            let out = super::visual_outcome("jianlai_act", value);
+            serde_json::from_str::<serde_json::Value>(out.content[0]["text"].as_str().unwrap()).unwrap()
+        };
+        let compact = project(ok.clone());
+        assert!(compact.get("timingsMs").is_none());
+        assert_eq!(compact["images"][0]["path"], "shot.jpg");
+        for key in ["elements", "delta", "waitUntil", "snapshotId", "completedActions"] {
+            assert_eq!(compact[key], ok[key]);
+        }
+        let mut pending = ok.clone();
+        pending["loadingHint"] = json!({"needsApply":true});
+        assert_eq!(project(pending.clone()), pending);
+        let mut failed = ok;
+        failed["status"] = json!("needs_review");
+        let result = project(failed);
+        assert!(result["recoveryHint"].as_str().unwrap().contains("不重试"));
+        assert_eq!(result["timingsMs"]["uia"], 34);
+    }
 
     #[tokio::test]
     async fn image_tools_work_without_polaris_and_are_blocked_in_read_only_mode() {

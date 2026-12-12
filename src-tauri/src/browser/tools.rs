@@ -64,6 +64,13 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<Value, String> {
         return Err(format!("未知浏览器工具：{name}"));
     };
     let normalized = normalize_args(name, args);
+    if name == "browser_act" {
+        if let Some(i) = normalized["steps"].as_array().and_then(|steps| steps.iter()
+            .position(|s| s["op"] == "wait_until" && s.get("condition").is_some()))
+        {
+            return Err(format!("参数.steps[{i}] 不接受字段 condition；网页 wait_until 请用 text、goneText、selector 或 urlContains 表达实际目标，screen_change 仅适用于桌面。本批尚未执行"));
+        }
+    }
     check(&def["parameters"], &normalized, "参数")
 }
 

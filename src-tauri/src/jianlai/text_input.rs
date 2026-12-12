@@ -568,17 +568,27 @@ fn send_key_chord(enigo: &mut Enigo, keys: &[Key]) -> Result<()> {
     released
 }
 
+pub(super) fn verify_focus(expected: Option<(u32, u32)>, target: HWND) -> Result<()> {
+    if super::is_cancelled() {
+        return Err(super::CANCELLED.into());
+    }
+    if focus(expected)? != target {
+        return Err("输入焦点已改变，停止输入".into());
+    }
+    Ok(())
+}
+
 /// Resolves the focused Win32/UWP/Console window handle (`J8.3`):
 /// - Queries `GetGUIThreadInfo` on `fg_hwnd`'s thread first;
 /// - If `hwndFocus` is null on UWP `ApplicationFrameWindow`, drills into child `Windows.UI.Core.CoreWindow`'s thread;
 /// - Accepts `ConsoleWindowClass`, `CASCADIA_HOSTING_WINDOW_CLASS`, `Credential Dialog Xaml Host`, or `hwndActive` fallback.
-fn focus(expected: Option<(u32, u32)>) -> Result<HWND> {
+pub(super) fn focus(expected: Option<(u32, u32)>) -> Result<HWND> {
     if expected.is_none() {
         return Err("无法确认前台窗口，停止输入".into());
     }
     super::regain(expected)?;
     let fg_hwnd = unsafe { GetForegroundWindow() };
-    if fg_hwnd.is_null() {
+    if fg_hwnd.is_null() || expected.map(|(h, _)| h) != Some(fg_hwnd as usize as u32) {
         return Err("无法确认前台窗口，停止输入".into());
     }
     super::privilege::check_window_writable(fg_hwnd as usize as u32)?;
@@ -736,6 +746,7 @@ impl BatchClipboard {
         enigo: &mut Enigo,
         text: &str,
         expected_foreground: Option<(u32, u32)>,
+        target: HWND,
     ) -> Result<()> {
         if text.is_empty() {
             return Ok(());
@@ -747,7 +758,7 @@ impl BatchClipboard {
         let not_sent = |error| format!("未输入：{error}");
         let bytes = payload(text).map_err(not_sent)?;
         modifiers_released().map_err(not_sent)?;
-        let target = focus(expected_foreground).map_err(not_sent)?;
+        verify_focus(expected_foreground, target).map_err(not_sent)?;
         let owner_hwnd = match &self.owner {
             Some(owner) => owner.0,
             None => {
@@ -774,9 +785,6 @@ impl BatchClipboard {
         let mut attempted = false;
         let mut unread = false;
         let sent = (|| -> Result<()> {
-            if focus(expected_foreground)? != target {
-                return Err("输入焦点已改变，停止粘贴".into());
-            }
             modifiers_released()?;
             settle_listeners()?;
             if self.swap.as_ref().is_some_and(|s| !s.owned()) {
@@ -788,6 +796,7 @@ impl BatchClipboard {
             let is_terminal = term_kind != super::privilege::TerminalPasteKind::None;
             let is_pwd_or_sec = is_password_or_security_edit(fg_hwnd, target);
 
+            verify_focus(expected_foreground, target)?;
             attempted = true;
             ARMED.with(|armed| armed.set(true));
 
@@ -798,6 +807,7 @@ impl BatchClipboard {
                     if first {
                         true
                     } else {
+                        verify_focus(expected_foreground, target)?;
                         send_key_chord(enigo, &[Key::Control, Key::Shift, Key::Other(0x56)])?;
                         wait_for_render(TERMINAL_PASTE_ACK)?
                     }
@@ -808,6 +818,7 @@ impl BatchClipboard {
                     if first {
                         true
                     } else {
+                        verify_focus(expected_foreground, target)?;
                         send_key_chord(enigo, &[Key::Control, Key::Other(0x56)])?;
                         wait_for_render(TERMINAL_PASTE_ACK)?
                     }
@@ -912,7 +923,7 @@ pub(super) fn type_text(
     expected_foreground: Option<(u32, u32)>,
 ) -> Result<()> {
     let mut batch = BatchClipboard::new();
-    batch.paste(enigo, text, expected_foreground)?;
+    batch.paste(enigo, text, expected_foreground, focus(expected_foreground)?)?;
     batch.finish()
 }
 

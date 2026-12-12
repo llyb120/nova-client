@@ -1734,7 +1734,7 @@ test('trailing wait(ms) folds into causal network + DOM settle barrier while sta
   assert.equal(folded.ok, true);
   assert.equal(folded.completed, 2);
   assert.ok(foldedElapsed >= 55 && foldedElapsed < 500, `trailing wait(1400) must fold into causal settle (~60-250ms), got ${foldedElapsed}ms`);
-  assert.match(settleExpr, /awaitActionSettle\(65,\s*\d+,\s*60\)/);
+  assert.match(settleExpr, /awaitActionSettle\(65,\s*\d+,\s*60,\s*1000\)/);
 
   // 2. Standalone [{ op: 'wait', ms: 240 }] MUST still sleep exact >= 220ms!
   const t1 = Date.now();
@@ -3477,9 +3477,9 @@ test('findOverlayClosePoint recognizes sole unlabeled top-right close SVG/i on p
   assert.deepEqual(Array.from((await bootPageRuntime(domNested)).overlayState().closePoint || []), [1386, 171], 'nested span>button>svg close icon must fall back to clickable inner button');
 });
 
-test('v0.2.21 manifest + status fallback, about:blank open parity, and hello reloadedFor 120s TTL + clear on !newer', async () => {
+test('v0.2.22 manifest + status fallback, about:blank open parity, and hello reloadedFor 120s TTL + clear on !newer', async () => {
   const manifest = JSON.parse(await readFile(new URL('./manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.2.21');
+  assert.equal(manifest.version, '0.2.22');
 
   const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
   let reloadCount = 0;
@@ -3509,7 +3509,7 @@ test('v0.2.21 manifest + status fallback, about:blank open parity, and hello rel
   const { scope, chrome } = createHarness({
     WebSocket: HelloWS,
     fetch: async url => {
-      if (url === 'http://127.0.0.1:47653/health') return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.21' }) };
+      if (url === 'http://127.0.0.1:47653/health') return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.22' }) };
       throw new TypeError('refused');
     },
   });
@@ -3533,34 +3533,34 @@ test('v0.2.21 manifest + status fallback, about:blank open parity, and hello rel
   runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
   await new Promise(r => globalThis.setTimeout(r, 30));
 
-  // 1. Fallback status version when getManifest() omits version is 0.2.21, and open("about:blank" / "ABOUT:BLANK") works!
+  // 1. Fallback status version when getManifest() omits version is 0.2.22, and open("about:blank" / "ABOUT:BLANK") works!
   myVer = '';
   const stFallback = await scope.__exec('status', {});
-  assert.equal(stFallback.version, '0.2.21');
+  assert.equal(stFallback.version, '0.2.22');
   const blank1 = await scope.__exec('open', { url: 'about:blank' });
   assert.ok(blank1.tabTag, 'open(about:blank) must succeed');
   const blank2 = await scope.__exec('open', { url: 'ABOUT:BLANK' });
   assert.ok(blank2.tabTag, 'open(ABOUT:BLANK) must succeed case-insensitively');
 
-  // 2. First hello with newer version (0.2.19 -> 0.2.21) stores { from, to, at } and reloads once!
+  // 2. First hello with newer version (0.2.19 -> 0.2.22) stores { from, to, at } and reloads once!
   myVer = '0.2.19';
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.21', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.22', binaryFrames: true }) });
   assert.equal(reloadCount, 1);
-  assert.deepEqual({ ...localStore.reloadedFor }, { from: '0.2.19', to: '0.2.21', at: 1_000_000 });
+  assert.deepEqual({ ...localStore.reloadedFor }, { from: '0.2.19', to: '0.2.22', at: 1_000_000 });
 
   // 3. Immediate reconnect within 120s TTL (e.g. custom-path unpacked extension still at 0.2.19) does NOT loop!
   nowMs += 500;
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.21', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.22', binaryFrames: true }) });
   assert.equal(reloadCount, 1, 'must suppress duplicate reload within 120s TTL');
 
   // 4. After 120_000ms TTL expires, reload is allowed again!
   nowMs += 120_000;
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.21', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.22', binaryFrames: true }) });
   assert.equal(reloadCount, 2, 'must re-allow reload after 120s TTL expires');
 
   // 5. Connecting when !newer(msg.version, myVer) clears reloadedFor so branch switches never permanently lock out reload!
-  myVer = '0.2.21';
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.21', binaryFrames: true }) });
+  myVer = '0.2.22';
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.22', binaryFrames: true }) });
   assert.equal(localStore.reloadedFor ?? null, null, 'reloadedFor must be cleared when !newer(msg.version, myVer)');
 });
 

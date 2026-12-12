@@ -1098,6 +1098,32 @@ fn tool_result_unchanged(result: &Value) -> bool {
         .is_some_and(|imgs| !imgs.is_empty() && imgs.iter().all(|img| img["unchanged"] == true))
 }
 
+fn stalled_visual_result(result: &Value) -> bool {
+    result["isError"] == true || tool_result_unchanged(result)
+        || (payload_is_soft_failure(&result["details"])
+            && result["details"]["delta"]["changed"] != true)
+}
+
+fn visual_recovery_advice(tool: &str, result: &Value) -> &'static str {
+    let payload = extract_tool_payload(result);
+    if payload["loadingHint"]["needsApply"] == true {
+        "筛选与当前结果不一致，请核对查询或应用按钮，暂勿操作旧行。"
+    } else if !payload["loadingHint"].is_null() {
+        "存在加载信号，等待结果区出现新标识，勿重复触发。"
+    } else if !payload["overlay"].is_null() || !payload["dialog"].is_null() {
+        "先核对活动弹窗及其控件，勿点击被遮挡的目标。"
+    } else if payload["status"] == "needs_review" || payload["inputAttempted"] == true
+        || payload["completed"].as_u64().unwrap_or(0) > 0
+        || payload["completedActions"].as_u64().unwrap_or(0) > 0
+    {
+        "先查已执行步骤及回执，核对窗口和输入焦点，不要重放可能已生效的操作。"
+    } else if tool == "jianlai_act" {
+        "核对当前窗口和输入焦点。可用 jianlai_view 的 zoom 放大局部，按最新编号定位。"
+    } else {
+        "核对最新视图和目标上下文，必要时局部放大或按名称查询。"
+    }
+}
+
 impl StuckLoopDetector {
     const PROGRESSING_REPEAT_BACKSTOP: usize = 12;
 
@@ -1132,7 +1158,7 @@ impl StuckLoopDetector {
         let all_visual_noop_or_err = visual_indices.iter().all(|&i| {
             results
                 .get(i)
-                .is_some_and(|r| r["isError"] == true || tool_result_unchanged(r))
+                .is_some_and(stalled_visual_result)
         });
         // Check consecutive identical visual calls.
         let sig = visual_indices
@@ -1178,7 +1204,7 @@ impl StuckLoopDetector {
         let act_all_noop_or_err = act_indices.iter().all(|&i| {
             results
                 .get(i)
-                .is_some_and(|r| r["isError"] == true || tool_result_unchanged(r))
+                .is_some_and(stalled_visual_result)
         });
         if has_act {
             if act_all_noop_or_err {
@@ -1242,9 +1268,11 @@ impl StuckLoopDetector {
         }
 
         if self.stalled_repeat_count == 2 {
-            return StuckVerdict::Warn(
-                "[自动化护栏提醒] 你刚刚连续 2 次发出了完全相同且无画面变化/报错的界面操作。禁止原地重复同一调用：请立即核对最新截图/状态，换用不同控件、坐标、快捷键或结束并向用户报告阻塞。".into()
-            );
+            let i = *visual_indices.last().unwrap();
+            let advice = visual_recovery_advice(&calls[i].1, &results[i]);
+            return StuckVerdict::Warn(format!(
+                "[自动化护栏提醒] 连续 2 次相同操作未确认进展，停止重复。{advice}"
+            ));
         }
         if ping_pong_warn {
             return StuckVerdict::Warn(
@@ -3062,6 +3090,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn automation_recovery_keeps_wire_prefix_and_tool_order() {
+        // Reject both malformed waits before any browser or physical desktop access.
+        let call = |name: &str, args: Value| Some(vec![json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":name,
+                "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}
+        })]);
+        let (url, bodies) = capturing_server(vec![
+            call("browser_act", json!({"steps":[{"op":"wait_until","condition":"screen_change"}]})),
+            call("jianlai_act", json!({"actions":[{"action":"wait_until","condition":"control_appear",
+                "target":{"name":"Save","exact":true}}]})),
+            text_reply("done"),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = test_session(url, dir.path().into());
+        s.read_only = false;
+        s.shell = Some(crate::lyra::prompt::detect_shell());
+        s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+        let memory = json!({"key":"fixture","path":"unused","workspace":400000,
+            "prefixMessages":[{"role":"user","content":[{"type":"text","text":"<project-memory>fixture</project-memory>"}]},
+                {"role":"assistant","content":[{"type":"text","text":"已了解。"}]}]});
+        s.context.restore_project_memory(Some(serde_json::from_value(memory).unwrap()));
+        let definitions = json!(s.tools.iter().map(|tool| json!({"name":tool.name,"description":tool.description,"parameters":tool.parameters})).collect::<Vec<_>>());
+        s.cache_key = s.context.memory_prompt_cache_key(&s.system_prompt, &definitions);
+        let key = s.cache_key.clone().unwrap();
+        let result = run_turn(&mut s, Some(user_message("go", &[])), &mut |_| {}).await;
+        assert!(result.error.is_none(), "{result:?}");
+        let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[1]["messages"].to_string().contains("不接受字段 condition"));
+        assert!(bodies[2]["messages"].to_string().contains("等待控件请用"));
+        for pair in bodies.windows(2) {
+            assert_eq!(pair[0]["prompt_cache_key"], key);
+            assert_eq!(pair[1]["prompt_cache_key"], key);
+            assert_eq!(pair[0]["tools"].to_string(), pair[1]["tools"].to_string());
+            let prior = pair[0]["messages"].as_array().unwrap();
+            let next = pair[1]["messages"].as_array().unwrap();
+            assert!(next.len() > prior.len());
+            assert_eq!(serde_json::to_vec(prior).unwrap(), serde_json::to_vec(&next[..prior.len()]).unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn polaris_is_blocked_without_changing_the_project_memory_prefix() {
         let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"blocked",
             "function":{"name":"polaris","arguments":json!({"task":"find code"}).to_string()}}]},"finish_reason":"tool_calls"}],
@@ -4205,6 +4276,12 @@ pub(crate) mod tests {
         assert!(matches!(failing.observe(&call, &err_res), StuckVerdict::Ok));
         assert!(matches!(failing.observe(&call_same, &err_res), StuckVerdict::Warn(_)));
         assert!(matches!(failing.observe(&call_same, &err_res), StuckVerdict::Trip(_)));
+
+        let mut pending = StuckLoopDetector::default();
+        let waiting = vec![json!({"isError":false,"details":{"ok":false,"inputAttempted":true,
+            "loadingHint":{"needsApply":true}}})];
+        assert!(matches!(pending.observe(&call, &waiting), StuckVerdict::Ok));
+        assert!(matches!(pending.observe(&call_same, &waiting), StuckVerdict::Warn(msg) if msg.contains("旧行")));
 
         // 3. Consecutive unchanged / delta.changed=false visual acts (even with distinct args) trip at 5 rounds (warn at 3).
         let mut noop = StuckLoopDetector::default();

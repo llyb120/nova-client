@@ -2677,7 +2677,7 @@ impl CdpClient {
                 let eid = v["id"].as_u64().unwrap_or(0) as u32;
                 return Ok(Some((eid, v.clone())));
             }
-            Err(e) if e.contains("selector 无效") => return Err(e.clone()),
+            Err(e) if e.contains("selector 无效") || e.contains("TARGET_BLOCKED:") => return Err(e.clone()),
             _ => {}
         }
         let (mut child_frames, dirty) = self
@@ -2723,6 +2723,7 @@ impl CdpClient {
                             return Ok(Some((eid, sub_hit)));
                         }
                     }
+                    Err(e) if e.contains("TARGET_BLOCKED:") => return Err(e),
                     Err(_) => {
                         had_eval_err = true;
                     }
@@ -3709,7 +3710,8 @@ impl CdpClient {
                     let btn = button.as_deref().unwrap_or("left");
                     let cnt = clicks.unwrap_or(1);
                     let resolved = self.resolve_step_target(&sid, *id, target.as_ref(), "click").await?;
-                    let (tx, ty, clicked_id, desc) = if let Some((eid, r)) = resolved {
+                    let guarded = resolved.as_ref().is_some_and(|(_, r)| r["guardedRow"] == true);
+                    let (mut tx, mut ty, clicked_id, desc) = if let Some((eid, r)) = resolved {
                         let nm = r["name"].as_str().unwrap_or_default();
                         let note = r["note"].as_str().filter(|s| !s.is_empty());
                         let label = match note {
@@ -3735,6 +3737,11 @@ impl CdpClient {
                     });
                     if !already_at_pt {
                         self.move_cursor(&sid, tx, ty, glide_ms, active_cast).await?;
+                        if let Some(eid) = clicked_id.filter(|_| active_cast && guarded) {
+                            let fresh = self.resolve_element(&sid, eid, "click").await?;
+                            tx = fresh["x"].as_f64().ok_or("无法确认目标行坐标")?;
+                            ty = fresh["y"].as_f64().ok_or("无法确认目标行坐标")?;
+                        }
                     }
                     self.click_point(&sid, tx, ty, btn, cnt, active_cast).await?;
                     last_pointer_target = if btn == "left" && cnt == 1 {
@@ -3788,7 +3795,7 @@ impl CdpClient {
                     );
                     let mut before_val: Option<String> = None;
                     let target_desc = if let Some((eid, r)) = resolved {
-                        let (tx, ty) = (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0));
+                        let (mut tx, mut ty) = (r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0));
                         is_select = r["tag"].as_str() == Some("select");
                         is_date_like = r["tag"].as_str() == Some("input")
                             && matches!(r["inputType"].as_str(), Some("date" | "time" | "datetime-local" | "month" | "week"));
@@ -3797,6 +3804,11 @@ impl CdpClient {
                         before_val = r["currentValue"].as_str().map(str::to_string);
                         if !coalesced_click && !already_focused {
                             self.move_cursor(&sid, tx, ty, glide_ms, active_cast).await?;
+                            if active_cast && r["guardedRow"] == true {
+                                let fresh = self.resolve_element(&sid, eid, "type").await?;
+                                tx = fresh["x"].as_f64().ok_or("无法确认输入行坐标")?;
+                                ty = fresh["y"].as_f64().ok_or("无法确认输入行坐标")?;
+                            }
                         }
                         if !is_select && !is_date_like {
                             if !coalesced_click && !already_focused {
@@ -4912,7 +4924,7 @@ impl CdpClient {
                             28
                         };
                         let settle_expr = format!(
-                            "__novaBrowser.awaitActionSettle ? __novaBrowser.awaitActionSettle(65, {settle_max}, {fast_no_change}) : __novaBrowser.waitQuiet(80, {}, 35)",
+                            "__novaBrowser.awaitActionSettle ? __novaBrowser.awaitActionSettle(65, {settle_max}, {fast_no_change}, 1000) : __novaBrowser.waitQuiet(80, {}, 35)",
                             settle_max.max(500)
                         );
                         let eval_timeout = Duration::from_millis((settle_max + 700).max(1200));
@@ -8531,6 +8543,8 @@ window.__mountCrossOrigin = () => setTimeout(() => {{
   f.src = 'http://127.0.0.1:{port2}/oopif';
   document.getElementById('root').appendChild(f);
 }}, 120);
+document.addEventListener('mountSame', window.__mountSameOrigin);
+document.addEventListener('mountCross', window.__mountCrossOrigin);
 </script></body></html>"#
         );
         let same_origin_iframe_html = r#"<!doctype html><meta charset="utf-8"><body><div id="app">加载中...</div>
@@ -8599,7 +8613,10 @@ window.__mountCrossOrigin = () => setTimeout(() => {{
         assert!(v0.frames.is_empty(), "precondition: blank SPA shell has no iframes yet");
 
         // 2. Dynamically mount same-origin iframe -> wait_until discovers it immediately instead of timing out!
-        client.eval(&tab.tag, "window.__mountSameOrigin()", false).await.unwrap();
+        // eval() runs in the isolated world. Use a DOM event to reach the
+        // fixture's main-world handler and assert that the trigger succeeded.
+        let trigger = client.eval(&tab.tag, "document.dispatchEvent(new Event('mountSame'))", false).await.unwrap();
+        assert_eq!(trigger["ok"], true, "{trigger}");
         let t1 = Instant::now();
         let r1 = client
             .act(
@@ -8633,7 +8650,8 @@ window.__mountCrossOrigin = () => setTimeout(() => {{
         assert!(t1.elapsed() < Duration::from_secs(4), "same-origin dynamic iframe took too long: {:?}", t1.elapsed());
 
         // 3. Replace with cross-origin OOPIF on port2 -> wait_until refreshes frame tree & matches cross-origin content!
-        client.eval(&tab.tag, "window.__mountCrossOrigin()", false).await.unwrap();
+        let trigger = client.eval(&tab.tag, "document.dispatchEvent(new Event('mountCross'))", false).await.unwrap();
+        assert_eq!(trigger["ok"], true, "{trigger}");
         let t2 = Instant::now();
         let r2 = client
             .act(

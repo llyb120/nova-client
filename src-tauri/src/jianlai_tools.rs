@@ -52,6 +52,23 @@ fn check_act_items(actions: &mut [Value]) -> Result<(), String> {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("参数.actions[{idx}] 缺少 action"))?
             .to_owned();
+        // The public action union also accepts target on a wait. Only a bare name
+        // can be expressed by the wait predicate without dropping constraints.
+        if kind == "wait_until" && map.contains_key("target") {
+            let name = map["target"].as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            if let Some(name) = name.filter(|_| !map.contains_key("text")
+                && matches!(map.get("condition").and_then(Value::as_str), Some("control_appear" | "control_disappear"))) {
+                let text = json!(name);
+                map.remove("target");
+                map.insert("text".into(), text);
+            } else {
+                return Err(format!("参数.actions[{idx}] 等待控件请用 condition 和 text，不支持 target 的附加约束或与 text 混用；本批尚未执行"));
+            }
+        }
         let allowed: &[&str] = match kind.as_str() {
             "click" => &["action", "id", "target", "x", "y", "button", "glide", "mode"],
             "double_click" => &["action", "id", "target", "x", "y", "button", "glide"],
@@ -446,6 +463,19 @@ pub(crate) fn result(mut value: Value, args: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_wait_alias_preserves_constraints() {
+        let wait = json!({"action":"wait_until","condition":"control_appear","target":{"name":"查看结果"},"timeoutMs":1000});
+        let mapped = arguments("jianlai_act", &json!({"actions":[wait]})).unwrap();
+        assert_eq!(mapped["actions"][0], json!({"action":"wait_until","condition":"control_appear","text":"查看结果","timeoutMs":1000}));
+        for conflict in [json!({"text":"另一个"}), json!({"target":{"name":"结果","role":"button"}}),
+            json!({"target":{"name":"结果","exact":true}}), json!({"condition":"screen_change"}), json!({"condition":null})] {
+            let mut item = wait.clone();
+            item.as_object_mut().unwrap().extend(conflict.as_object().unwrap().clone());
+            assert!(arguments("jianlai_act", &json!({"actions":[item]})).is_err());
+        }
+    }
 
     #[test]
     fn five_desktop_tools_map_cleanly_to_executor() {
