@@ -365,7 +365,6 @@ async fn mcp_discovery_preserves_project_memory_cache_key_and_sent_prefix() {
         if index != 0 { session.dynamic_prompt.push_str(&mcp.discovery_prompt()); }
         session.tools.push(tool());
         session.context.set_window(1_000_000);
-        session.context.enable_acp();
         session.context.restore_project_memory(Some(serde_json::from_value(memory.clone()).unwrap()));
         let definitions = json!(session.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>());
         session.cache_key = session.context.memory_prompt_cache_key(&session.system_prompt, &definitions);
@@ -373,7 +372,7 @@ async fn mcp_discovery_preserves_project_memory_cache_key_and_sent_prefix() {
         let outcome = run_turn(&mut session, Some(user_message("go", &[])), &mut |_| {}).await;
         assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
         if index == 2 {
-            session.dynamic_prompt = "Current working directory: /repo\n\nupdated service index".into();
+            session.dynamic_prompt = format!("Current working directory: /new{}\n\n{}", mcp.discovery_prompt(), crate::lyra::prompt::BOOST);
             let outcome = run_turn(&mut session, Some(user_message("next", &[])), &mut |_| {}).await;
             assert!(outcome.error.is_none() && !outcome.cancelled, "{outcome:?}");
         }
@@ -390,6 +389,9 @@ async fn mcp_discovery_preserves_project_memory_cache_key_and_sent_prefix() {
     let messages = |i: usize| bodies[i]["messages"].as_array().unwrap();
     assert_ne!(messages(0).last(), messages(1).last(), "the new hint must be outside the stable prefix");
     assert_ne!(messages(1).last(), messages(2).last(), "a renamed service must only change the workspace tail");
+    assert_eq!(bodies[3].to_string().matches("renamed-service").count(), 1);
+    let tail = messages(3).last().unwrap()["content"][0]["text"].as_str().unwrap();
+    assert!(tail.contains("/new") && tail.contains(crate::lyra::prompt::BOOST));
     assert!(messages(3).starts_with(messages(2)), "the next turn must replay the old dynamic snapshot unchanged");
 }
 

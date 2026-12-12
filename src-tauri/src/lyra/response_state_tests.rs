@@ -396,7 +396,7 @@ async fn run_turn_preserves_reasoning_across_user_turns_and_dispatches_tools_onc
             assert_eq!(requests[1]["input"][0]["type"], "function_call_output");
             assert_eq!(requests[2]["previous_response_id"], "turn_end");
             assert_eq!(requests[2]["input"].as_array().unwrap().len(), 2);
-            assert_eq!(requests[2]["input"][0]["content"][0]["text"], "next");
+            assert_eq!(requests[2]["input"][0]["content"][0]["text"], "[m00004] next");
             assert_eq!(requests[2]["input"][1]["content"][0]["text"], "Current working directory: /changed");
         } else {
             assert!(requests[2].get("previous_response_id").is_none());
@@ -430,7 +430,7 @@ async fn run_turn_reuses_checkpoint_across_user_turns_without_history_rewrite() 
     let requests = server.await.unwrap();
     assert_eq!(requests[1]["previous_response_id"], "plain_first");
     assert_eq!(requests[1]["input"].as_array().unwrap().len(), 2);
-    assert_eq!(requests[1]["input"][0]["content"][0]["text"], "two");
+    assert_eq!(requests[1]["input"][0]["content"][0]["text"], "[m00002] two");
     assert_eq!(requests[1]["input"][1]["content"][0]["text"], "Current working directory: /two");
 }
 
@@ -473,7 +473,7 @@ async fn run_turn_completions_preserves_dynamic_context_in_the_sent_prefix() {
     let suffix = &inputs[2][inputs[1].len()..];
     assert_eq!(suffix.len(), 3);
     assert_eq!(suffix[0]["content"], "ok");
-    assert_eq!(suffix[1]["content"][0]["text"], "next");
+    assert_eq!(suffix[1]["content"][0]["text"], "[m00004] next");
     assert_eq!(suffix[2]["content"][0]["text"], "Current working directory: /changed");
     assert_eq!(session.history.items().iter().filter(|m| m["role"] == "user").count(), 2,
         "dynamic snapshots must not become extra user turns in canonical history");
@@ -518,7 +518,7 @@ async fn dynamic_context_follows_new_turns_and_successful_directory_changes_not_
     assert_eq!(inputs[0].last().unwrap()["content"][0]["text"], "Current working directory: /fixture");
     let suffix = &inputs[1][inputs[0].len()..];
     assert_eq!(suffix.len(), 3, "a steer after a tool does not append dynamic context");
-    assert_eq!(suffix[2]["content"][0]["text"], "steer");
+    assert_eq!(suffix[2]["content"][0]["text"], "[m00003] steer");
     let suffix = &inputs[2][inputs[1].len()..];
     assert_eq!(suffix.len(), 3, "successful change adds exactly one dynamic segment");
     assert_eq!(suffix[2]["content"][0]["text"], next_dynamic);
@@ -526,10 +526,10 @@ async fn dynamic_context_follows_new_turns_and_successful_directory_changes_not_
     assert_eq!(suffix.len(), 2, "a failed change adds no dynamic segment");
     let suffix = &inputs[4][inputs[3].len()..];
     assert_eq!(suffix.len(), 2, "late steer resumes the same turn without dynamic context");
-    assert_eq!(suffix[1]["content"][0]["text"], "late steer");
+    assert_eq!(suffix[1]["content"][0]["text"], "[m00009] late steer");
     let suffix = &inputs[5][inputs[4].len()..];
     assert_eq!(suffix.len(), 3, "a new turn appends dynamic context even when unchanged");
-    assert_eq!(suffix[1]["content"][0]["text"], "next turn");
+    assert_eq!(suffix[1]["content"][0]["text"], "[m00011] next turn");
     assert_eq!(suffix[2]["content"][0]["text"], next_dynamic);
 
     // Anthropic 需把同一助手调用的全部 tool_result 排在 user 消息开头。

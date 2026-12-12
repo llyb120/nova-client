@@ -1128,10 +1128,7 @@ async fn get_thread_items(state: State<'_, AppState>, thread_id: String, item_id
 async fn inspect_thread_context(state: State<'_, AppState>, thread_id: String) -> Result<Value, String> {
     // 要读整个会话文件再重算 token，放到阻塞线程里跑，不要占着 IPC 线程让界面一起卡。
     let thread = state.store.lock().unwrap().get(&thread_id).cloned();
-    let (acp, project_memory_enabled) = {
-        let settings = state.settings.lock().unwrap();
-        (settings.context_compaction == settings::ContextCompaction::Acp, settings.project_memory_enabled)
-    };
+    let project_memory_enabled = state.settings.lock().unwrap().project_memory_enabled;
     let root = state.config_dir.join("alkaid").join("sessions");
     tauri::async_runtime::spawn_blocking(move || -> Result<Value, String> {
         let empty = |reason: &str| json!({
@@ -1151,7 +1148,6 @@ async fn inspect_thread_context(state: State<'_, AppState>, thread_id: String) -
         }
         let mut ctx = lyra::context::ContextWindow::load_for_inspect(&root, &session_id);
         if project_memory_enabled { ctx.load_project_memory(); }
-        if acp { ctx.enable_acp(); }
         let messages = lyra::rollout::load_messages(&root, &session_id);
         let inspect = ctx.inspect(&messages);
         if inspect.system_prompt.is_empty() && inspect.prefix.is_empty() && inspect.workspace.is_empty() && inspect.project_memory.is_none() {

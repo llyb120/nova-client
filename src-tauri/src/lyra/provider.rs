@@ -902,11 +902,18 @@ fn ephemeral_visual_window_items(messages: &[Value], model: &ResolvedModel) -> V
     out
 }
 
+/// 保存实际裁剪的图片索引，不把图片或整条消息复制进 ACP 账本。
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub(super) enum ImageTrim {
+    Loose,
+    Frames(Vec<usize>),
+}
+
 /// 413 后改写上下文时使用（二阶段降级）：
 /// - Stage 1：未分组图片只留最近 RECENT_TOOL_IMAGES 条带图工具结果，更早的换成路径说明；
 /// - Stage 2：若无未分组旧图可省，则将各 `(tool, frameStream)` 活跃截图流按最旧优先削减至仅保留最新 1 帧，
 ///   彻底避免 `MAX_ACTIVE_FRAMES=6` 多流并存触发 HTTP 413 时兜底返回 `None`。
-pub(crate) fn drop_old_tool_images(messages: &[Value]) -> Option<Vec<Value>> {
+pub(super) fn image_trims(messages: &[Value]) -> Vec<(usize, ImageTrim)> {
     let loose = |m: &Value, i: &Value| frame_of(m, i).is_none() && i["path"].is_string();
     let has_images = |m: &Value| m["role"] == "toolResult"
         && (m["content"].as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "image"))
@@ -915,31 +922,7 @@ pub(crate) fn drop_old_tool_images(messages: &[Value]) -> Option<Vec<Value>> {
     let old: Vec<usize> = messages.iter().enumerate().rev().filter(|(_, m)| has_images(m))
         .skip(RECENT_TOOL_IMAGES).map(|(i, _)| i).collect();
     if !old.is_empty() {
-        let mut out = messages.to_vec();
-        for i in old {
-            let message = &out[i];
-            let mut paths: Vec<String> = detail_images(message).iter().filter(|i| loose(message, i))
-                .map(|i| format!("imageId={} path={}", i["imageId"], i["path"].as_str().unwrap_or_default())).collect();
-            paths.extend(message.pointer("/details/imagePath").and_then(Value::as_str).map(|p| format!("path={p}")));
-            let keep: Vec<bool> = detail_images(message).iter().map(|i| !loose(message, i)).collect();
-            let message = &mut out[i];
-            if let Some(images) = message.pointer_mut("/details/images").and_then(Value::as_array_mut) {
-                for (image, keep) in images.iter_mut().zip(keep) {
-                    if !keep { image.as_object_mut().map(|o| o.remove("path")); }
-                }
-            }
-            message.pointer_mut("/details").and_then(Value::as_object_mut).map(|d| d.remove("imagePath"));
-            let note = if paths.is_empty() {
-                "[Earlier image omitted from context because the request was too large; rerun the tool if you need to see it again.]".to_string()
-            } else {
-                format!("[Earlier screenshot omitted from context because the request was too large: {}. Use read on the path if you need to look again; its imageId is stale, take a fresh screenshot before acting on coordinates.]", paths.join("; "))
-            };
-            if !message["content"].is_array() { message["content"] = json!([]); }
-            let parts = message["content"].as_array_mut().unwrap();
-            parts.retain(|p| p["type"] != "image");
-            parts.push(json!({"type":"text","text":note}));
-        }
-        return Some(out);
+        return old.into_iter().map(|i| (i, ImageTrim::Loose)).collect();
     }
 
     // Stage 2: Trim active frame-stream screenshots down to the single latest active frame per stream.
@@ -963,40 +946,57 @@ pub(crate) fn drop_old_tool_images(messages: &[Value]) -> Option<Vec<Value>> {
             }
         }
     }
-    if to_drop.is_empty() {
-        return None;
-    }
-    let mut out = messages.to_vec();
-    for (mi, indices) in to_drop {
+    to_drop.into_iter().map(|(mi, mut indices)| {
+        // 多条流同属一条消息时，HashMap 的迭代顺序不能影响重放的文本。
+        indices.sort_unstable();
+        (mi, ImageTrim::Frames(indices))
+    }).collect()
+}
+
+impl ImageTrim {
+    pub(super) fn apply(&self, message: &mut Value) {
+        let loose = matches!(self, Self::Loose);
         let mut paths = Vec::new();
-        for &ii in &indices {
-            if let Some(img) = detail_images(&out[mi]).get(ii) {
-                let id = img.get("imageId").and_then(Value::as_str).unwrap_or_default();
-                let path = img.get("path").and_then(Value::as_str).unwrap_or_default();
-                if !id.is_empty() {
-                    paths.push(format!("imageId={id} path={path}"));
-                } else {
+        let images = detail_images(message);
+        let indices = match self {
+            Self::Loose => images.iter().enumerate()
+                .filter(|(_, img)| frame_of(message, img).is_none() && img["path"].is_string())
+                .map(|(i, _)| i).collect::<Vec<_>>(),
+            Self::Frames(indices) => indices.clone(),
+        };
+        for &i in &indices {
+            let Some(img) = images.get(i) else { continue };
+            let Some(path) = img["path"].as_str() else { continue };
+            if let Some(id) = img["imageId"].as_str().filter(|id| !id.is_empty()) {
+                paths.push(format!("imageId={id} path={path}"));
+            } else {
+                paths.push(format!("path={path}"));
+            }
+        }
+        if let Some(images) = message.pointer_mut("/details/images").and_then(Value::as_array_mut) {
+            for i in indices {
+                if let Some(image) = images.get_mut(i).and_then(Value::as_object_mut) {
+                    image.remove("path");
+                }
+            }
+        }
+        if loose {
+            if let Some(details) = message.get_mut("details").and_then(Value::as_object_mut) {
+                if let Some(Value::String(path)) = details.remove("imagePath") {
                     paths.push(format!("path={path}"));
                 }
             }
         }
-        if let Some(images) = out[mi].pointer_mut("/details/images").and_then(Value::as_array_mut) {
-            for &ii in &indices {
-                if let Some(obj) = images.get_mut(ii).and_then(Value::as_object_mut) {
-                    obj.remove("path");
-                }
-            }
-        }
-        let note = format!(
-            "[Earlier screenshot omitted from context because the request was too large: {}. Use read on the path if you need to look again; its imageId is stale, take a fresh screenshot before acting on coordinates.]",
-            paths.join("; ")
-        );
-        if !out[mi]["content"].is_array() {
-            out[mi]["content"] = json!([]);
-        }
-        out[mi]["content"].as_array_mut().unwrap().push(json!({"type":"text","text":note}));
+        let note = if paths.is_empty() {
+            "[Earlier image omitted from context because the request was too large; rerun the tool if you need to see it again.]".to_string()
+        } else {
+            format!("[Earlier screenshot omitted from context because the request was too large: {}. Use read on the path if you need to look again; its imageId is stale, take a fresh screenshot before acting on coordinates.]", paths.join("; "))
+        };
+        if !message["content"].is_array() { message["content"] = json!([]); }
+        let parts = message["content"].as_array_mut().unwrap();
+        if loose { parts.retain(|part| part["type"] != "image"); }
+        parts.push(json!({"type":"text","text":note}));
     }
-    Some(out)
 }
 
 /// 工具结果文本与要内嵌的图片；分桶淘汰的旧图与未变化复用帧按紧凑单行标注。
@@ -4354,13 +4354,16 @@ mod tests {
         assert!(frame_of(&messages[7],&json!({"frame":0,"frameStream":"monitor-1","path":"intermediate"})).is_none());
         assert!(frame_of(&messages[7],&json!({"path":"crop"})).is_none());
         // Stage 2 413 fallback trims multi-frame active streams (monitor-1 has 3 active frames) down to latest 1.
-        let trimmed = drop_old_tool_images(&messages).expect("stage 2 413 fallback must trim multi-frame streams");
+        let mut trimmed = messages.clone();
+        let trims = image_trims(&messages);
+        assert!(!trims.is_empty(), "stage 2 413 fallback must trim multi-frame streams");
+        for (i, trim) in trims { trim.apply(&mut trimmed[i]); }
         assert!(trimmed[5]["details"]["images"][0].get("path").is_none());
         assert!(trimmed[6]["details"]["images"][0].get("path").is_none());
         assert_eq!(trimmed[7]["details"]["images"][0]["path"], "6", "latest frame of stream must survive");
-        assert!(drop_old_tool_images(&trimmed).is_none(), "once each stream has <=1 active frame, no further trim");
+        assert!(image_trims(&trimmed).is_empty(), "once each stream has <=1 active frame, no further trim");
         messages.truncate(2);
-        assert!(drop_old_tool_images(&messages).is_none(), "single active frame per stream needs no trim");
+        assert!(image_trims(&messages).is_empty(), "single active frame per stream needs no trim");
     }
 
     #[test]

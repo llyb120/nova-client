@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  PONYTAIL_LEVELS,
+  PONYTAIL_LITE,
+  PONYTAIL_ULTRA,
   PONYTAIL_RULES,
   ponytailEnabled,
   ponytailPrompt,
@@ -18,16 +19,16 @@ function rustConstant(name) {
 
 test("Node prompt mirrors the Rust rules and levels", () => {
   assert.equal(PONYTAIL_RULES, rustConstant("PONYTAIL_RULES"));
-  assert.equal(PONYTAIL_LEVELS, rustConstant("PONYTAIL_LEVELS"));
+  assert.equal(PONYTAIL_LITE, rustConstant("PONYTAIL_LITE"));
+  assert.equal(PONYTAIL_ULTRA, rustConstant("PONYTAIL_ULTRA"));
 });
 
 test("Ponytail modes stay compatible with legacy environment values", () => {
-  const expected = (level) => `${PONYTAIL_RULES}\n\n${PONYTAIL_LEVELS}\n\nActive level: ${level}.`;
-  assert.equal(ponytailPrompt({}), expected("full"));
-  assert.equal(ponytailPrompt({ NOVA_PONYTAIL: "1" }), expected("full"));
-  assert.equal(ponytailPrompt({ NOVA_PONYTAIL: "unexpected" }), expected("full"));
-  assert.equal(ponytailPrompt({ NOVA_PONYTAIL: "lite" }), expected("lite"));
-  assert.equal(ponytailPrompt({ NOVA_PONYTAIL: "ultra" }), expected("ultra"));
+  assert.equal(ponytailPrompt({}), PONYTAIL_RULES);
+  assert.equal(ponytailPrompt({ NOVA_PONYTAIL: "1" }), PONYTAIL_RULES);
+  assert.equal(ponytailPrompt({ NOVA_PONYTAIL: "unexpected" }), PONYTAIL_RULES);
+  assert.equal(ponytailPrompt({ NOVA_PONYTAIL: "lite" }), `${PONYTAIL_RULES}\n\n${PONYTAIL_LITE}`);
+  assert.equal(ponytailPrompt({ NOVA_PONYTAIL: "ultra" }), `${PONYTAIL_RULES}\n\n${PONYTAIL_ULTRA}`);
   for (const mode of ["0", "off"]) {
     assert.equal(ponytailPrompt({ NOVA_PONYTAIL: mode }), "");
     assert.equal(ponytailEnabled({ NOVA_PONYTAIL: mode }), false);

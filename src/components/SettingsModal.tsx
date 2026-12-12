@@ -330,10 +330,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   const [contextRetrievalMode, setContextRetrievalMode] = createSignal<"none" | "fast">(
     s?.contextRetrievalMode === "fast" ? "fast" : "none",
   );
-  const [contextCompaction, setContextCompaction] = createSignal<"acp" | "legacy">(
-    s?.contextCompaction === "legacy" ? "legacy" : "acp",
-  );
-
   const [sessionShortcuts, setSessionShortcuts] = createSignal<SessionShortcut[]>(
     (s?.sessionShortcuts ?? []).map((item) => ({ ...item })),
   );
@@ -1164,7 +1160,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     headlessBrowserEnabled: state.settings?.headlessBrowserEnabled ?? false,
     autoMode: state.settings?.autoMode ?? false,
     contextRetrievalMode: contextRetrievalMode(),
-    contextCompaction: contextCompaction(),
     projectMemoryEnabled: false,
 
     defaultMode: "build",
@@ -2545,22 +2540,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </select>
                 <span class="field-hint">
                   默认关闭。开启后将完整检索目标交给轻量模型，从本地索引候选中选择相关定义和证据片段，必要时在同一次工具调用内补查一次；本地合并并返回原文，不返回整份无关文件；支持 root 指定其它项目，不改变会话目录。
-                </span>
-              </label>
-              <label class="field">
-                <span class="field-label">Lyra 上下文压缩</span>
-                <select
-                  class="field-input"
-                  value={contextCompaction()}
-                  onChange={(e) =>
-                    setContextCompaction(e.currentTarget.value === "legacy" ? "legacy" : "acp")
-                  }
-                >
-                  <option value="acp">ACP 主动压缩（默认）</option>
-                  <option value="legacy">旧版自动摘要折叠</option>
-                </select>
-                <span class="field-hint">
-                  ACP：模型自己决定何时、压缩哪一段并撰写摘要，可还原，临近上限时自动截断兜底。旧版：达到阈值后由系统自动折叠。只对新开始的会话生效。
                 </span>
               </label>
               <div class="field">

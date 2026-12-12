@@ -356,7 +356,7 @@ mod tests {
         }
         assert_eq!(finished, ["code", "screen", "proof"]);
         assert_eq!(s.model.model.id, "m");
-        assert_eq!(s.context.window(), 0);
+        assert_eq!(s.context.window(), 200_000, "未声明窗口时恢复 ACP 默认值");
         assert_eq!(s.session_id, "scene-nested");
         assert_eq!(s.system_prompt, original_system);
         assert_eq!(s.tools.iter().map(|t| t.name).collect::<Vec<_>>(), original_tools);

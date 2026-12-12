@@ -7,7 +7,7 @@ use crate::lyra::config::Resolved;
 use crate::lyra::context::{ContextWindow, Receipt, Trigger, SUMMARY_OUTPUT_MAX_TOKENS};
 use crate::lyra::history::{now_ms, user_message, History};
 use crate::lyra::prompt::{is_context_window_error, is_output_length_error, is_retryable_provider_error, ShellConfig};
-use crate::lyra::provider::{drop_old_tool_images, is_payload_too_large, is_retryable_stream_error, output_recovery_model, stream_chat, StreamEvent, REPETITIVE_OUTPUT_ERROR};
+use crate::lyra::provider::{is_payload_too_large, is_retryable_stream_error, output_recovery_model, stream_chat, StreamEvent, REPETITIVE_OUTPUT_ERROR};
 use crate::lyra::session::{self, AgentHandle};
 
 use crate::lyra::tools::{execute, Tool, ToolOutcome};
@@ -1370,13 +1370,6 @@ impl Session {
         self.http.clone().unwrap_or_else(super::provider::http_client)
     }
 
-    fn last_user_index(&self) -> Option<usize> {
-        self.history
-            .items()
-            .iter()
-            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-    }
-
     fn cancel(&mut self) -> TurnOutcome {
         if let Some(agents) = &self.agents { agents.cancel_all(); }
         crate::lyra::provider::reset_response_state(&self.session_id);
@@ -1739,7 +1732,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     }));
                     // 其他工具的图片平时原样保留以护住缓存；请求体超限时先把更早的图换成路径并写回上下文，
                     // 后续请求沿用；没有可省的图时再交给压缩。
-                    if output_recovery.is_none() && is_payload_too_large(&error) && s.context.rewrite_view(s.history.items(), drop_old_tool_images) {
+                    if output_recovery.is_none() && is_payload_too_large(&error) && s.context.trim_old_images(s.history.items()) {
                         crate::lyra::provider::reset_response_state(&s.session_id);
                         on_event(TurnEvent::Retry { attempt: retries + 1, error, context_recovery: true });
                         continue;
@@ -1763,13 +1756,12 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         if context_recoveries < MAX_CONTEXT_RECOVERIES {
                             context_recoveries += 1;
                             match compact(s, Trigger::Overflow, on_event).await {
-                                Some(r) if r.status == "applied" && r.saved_tokens > 0 => {
+                                r if r.status == "applied" && r.saved_tokens > 0 => {
                                     // The next pass rechecks the real wire budget before any HTTP request.
                                     on_event(TurnEvent::Retry { attempt: context_recoveries, error, context_recovery: true });
                                     continue;
                                 }
-                                Some(r) => error.push_str(&format!("；上下文恢复未继续腾出空间：{}", r.reason)),
-                                None => error.push_str("；上下文恢复失败"),
+                                r => error.push_str(&format!("；上下文恢复未继续腾出空间：{}", r.reason)),
                             }
                         } else {
                             error.push_str(&format!("；已达到 {MAX_CONTEXT_RECOVERIES} 次上下文恢复上限"));
@@ -2873,8 +2865,7 @@ fn recall(s: &mut Session, args: &Value) -> ToolOutcome {
 }
 
 /// 折叠一次；摘要走无工具的流式请求，用轻量模型（若配置）且关闭思考。
-async fn compact(s: &mut Session, trigger: Trigger, on_event: Sink<'_>) -> Option<Receipt> {
-    let active = s.last_user_index();
+async fn compact(s: &mut Session, trigger: Trigger, on_event: Sink<'_>) -> Receipt {
     let http = s.http();
     let mut model = s.summarizer.clone();
     if model.model.max_output_tokens == 0 || model.model.max_output_tokens > SUMMARY_OUTPUT_MAX_TOKENS {
@@ -2907,18 +2898,11 @@ async fn compact(s: &mut Session, trigger: Trigger, on_event: Sink<'_>) -> Optio
             reason => Err(result.error_message.unwrap_or_else(|| format!("摘要未完成（stop_reason={reason}）"))),
         }
     };
-    match s.context.compact(s.history.items(), active, trigger, summarize).await {
-        Ok(receipt) => {
-            if receipt.status != "noop" {
-                on_event(TurnEvent::Compacted(receipt.clone()));
-            }
-            Some(receipt)
-        }
-        Err(error) => {
-            eprintln!("lyra: 上下文折叠失败：{error}");
-            None
-        }
+    let receipt = s.context.acp_emergency(s.history.items(), trigger, summarize).await;
+    if receipt.status != "noop" {
+        on_event(TurnEvent::Compacted(receipt.clone()));
     }
+    receipt
 }
 
 #[cfg(test)]
@@ -3658,7 +3642,6 @@ pub(crate) mod tests {
         s.model.model.context_window = 32_000;
         s.summarizer.model.context_window = 100;
         s.context = ContextWindow::ephemeral(32_000, 1000);
-        s.context.enable_acp();
         s.history.record(user_message("finished investigation", &[]));
         for i in 0..40 {
             s.history.record(json!({"role":"assistant","content":[{"type":"toolCall","id":format!("old-{i}"),"name":"read","arguments":{"path":"a"}}]}));
@@ -3691,7 +3674,6 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut s = test_session(url, dir.path().into());
             s.context = ContextWindow::ephemeral(1_000_000, 1000);
-            s.context.enable_acp();
             if foldable {
                 for i in 0..40 {
                     s.history.record(json!({"role":"assistant","content":[{"type":"toolCall","id":format!("old-{i}"),"name":"read","arguments":{}}]}));

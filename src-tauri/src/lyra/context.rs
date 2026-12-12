@@ -1,6 +1,4 @@
-//! 上下文窗口（Reasonix studio 投影/折叠机制的移植）：规范历史只追加、从不改写，
-//! 发给模型的是「投影」——被折叠的前缀换成一条 `<compaction-summary>` 用户消息，
-//! 其后接规范历史未覆盖的尾部。投影与账本另存 `<id>.context.json`，校验失败即回退规范历史。
+//! 规范历史只追加。ACP 在可见视图上压缩已完成片段，原文可检索、召回或还原。
 
 use crate::lyra::history::{now_ms, text_content, History};
 use crate::lyra::tokens::{TokenBreakdown, TokenCounter, IMAGE_TOKENS};
@@ -10,33 +8,15 @@ use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-const COMPACT_RATIO: f64 = 0.85;
-const CHECKPOINT_CEILING_RATIO: f64 = 0.50;
-const RECENT_TAIL_RATIO: f64 = 0.10;
-const MIN_TAIL_TOKENS: u64 = 32_000;
-const MAX_TAIL_TOKENS: u64 = 96_000;
 pub const SUMMARY_OUTPUT_MAX_TOKENS: u64 = 16_000;
-const EXCEPTIONAL_SAVINGS_RATIO: f64 = 0.25;
-const MIN_RECENT_KEEP: usize = 2;
-const PINNED_FIRST_USER_TOKENS: u64 = 1500;
-const PINNED_FIRST_USER_FRAC: f64 = 0.15;
-const KEPT_USER_TURNS_FRAC: f64 = 0.05;
 const PROTOCOL_RESERVE: u64 = 256;
 /// 输出预留最多占窗口的比例：max_output_tokens 接近窗口时仍给输入留出折叠空间。
 const MAX_OUTPUT_RESERVE_RATIO: f64 = 0.25;
-const MIN_FOLD_TOKENS: u64 = 100;
 const MIN_SUMMARY_SPAN: u64 = 4000;
 const SUMMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 const RECALL_RATIO: f64 = 0.10;
 const MIN_RECALL_TOKENS: u64 = 2000;
-const NOTICE_RUNGS: [f64; 2] = [0.75, 0.92];
 const MIN_PRUNE_BYTES: usize = 1024;
-
-const TAG_OPEN: &str = "<compaction-summary>";
-const TAG_CLOSE: &str = "</compaction-summary>";
-const INDEX_HEADING: &str = "## Folded work index (#n = transcript position)";
-const BACKSTOP_HEADING: &str = "## Host-retained fold facts";
-const ELISION_MARKER: &str = " lines omitted …";
 
 pub const SUMMARY_SYSTEM_PROMPT: &str = r#"You are compacting the earlier part of a coding agent's conversation to save context.
 The agent keeps your summary alongside the user's own turns (kept verbatim) and the recent tail; your job is to fold the assistant/tool work into a briefing it can resume from.
@@ -72,20 +52,11 @@ What is still in progress or unstarted, and the single most concrete next action
 
 Rules: be terse — bullet points and fragments, not prose. Preserve identifiers, paths, and numbers exactly. Write the summary in the SAME language the user is using in the conversation (e.g. 中文 if the user writes in Chinese). Do NOT invent anything not present in the messages or reconstruct missing, redacted or encrypted reasoning. Material unknown outcomes stay explicitly unverified. Preserve these distinctions when summarizing earlier summaries too."#;
 
-/// 触发原因：Auto 仅在超过阈值时折叠；Overflow（provider 报超长）与 Manual 强制折叠。
+/// ACP 应急压缩由窗口压力或上游拒绝触发。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trigger {
     Auto,
     Overflow,
-    Manual,
-}
-
-#[derive(Serialize, Deserialize, Default, Clone)]
-#[serde(rename_all = "camelCase", default)]
-struct Projection {
-    messages: Vec<Value>,
-    covered_count: usize,
-    covered_prefix_hash: String,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -110,7 +81,6 @@ pub struct Receipt {
 struct State {
     version: u32,
     generation: u64,
-    projection: Option<Projection>,
     /// provider 实测 prompt tokens / 本地估算，校准后续估算。
     calibration: f64,
     /// 估算口径（计数方法 + 请求规范化）变化时校准作废；不改变投影版本。
@@ -118,7 +88,6 @@ struct State {
     last_actual_usage: Option<Value>,
     /// 上次 provider 实测对应的已发送前缀；当前视图仍以它开头时以实测为准，只估算新增部分。
     anchor: Option<Anchor>,
-    notice_rung: usize,
     recall_spent: u64,
     last_receipt: Option<Receipt>,
     acp: acp::AcpState,
@@ -207,8 +176,6 @@ pub struct ContextWindow {
     accounting_key: String,
     path: Option<PathBuf>,
     state: State,
-    /// ACP 模式：模型主动压缩，取代下面的自动摘要折叠（后者仅用于旧会话遗留的投影）。
-    acp_enabled: bool,
     /// 项目记忆前缀不进入可压缩的工作区。
     project_memory: Option<ProjectMemory>,
 }
@@ -226,8 +193,6 @@ pub(crate) struct ProjectMemory {
     /// 固定前缀只数一次，随校准调整估算而不重数正文。
     #[serde(skip)]
     raw_prefix_tokens: std::sync::OnceLock<u64>,
-    /// 旧摘要模式的半窗预算；ACP 按实际固定占用另算。
-    workspace: u64,
     /// 本会话内的文件命中，只在会话结束时交给整理。
     #[serde(default)]
     session_hits: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
@@ -241,7 +206,6 @@ impl Clone for ProjectMemory {
             frozen_messages: self.frozen_messages.clone(),
             prefix_messages: self.prefix_messages.clone(),
             raw_prefix_tokens: self.raw_prefix_tokens.clone(),
-            workspace: self.workspace,
             session_hits: std::sync::Mutex::new(
                 self.session_hits.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             ),
@@ -264,20 +228,20 @@ impl ContextWindow {
     pub fn load_for_inspect(root: &Path, session_id: &str) -> Self {
         let mut context = Self::load(root, session_id, crate::lyra::memory::MIN_WINDOW, 0);
         if let Some(budget) = context.state.inspect_budget {
-            context.window = budget.window;
+            context.set_window(budget.window);
             context.reserved_output = budget.reserved_output;
             context.fixed.overhead = budget.fixed_tokens;
         }
         context
     }
 
-    /// 分身 用：只在内存里；旧调用的合计开销仍有效，但无法拆为 system/tools。
+    /// 分身只在内存里记录 ACP 状态。
     pub fn ephemeral(window: u64, overhead: u64) -> Self {
         let counter = TokenCounter::default();
         let fixed = TokenBreakdown { overhead, ..TokenBreakdown::default() };
-        // Old anchors excluded a dynamic tail that is now part of the sent view.
         let accounting_key = hash_values(&[counter.metadata(), json!("dynamic-events-v1")]);
-        Self { window, counter, fixed, reserved_output: 0, accounting_key, path: None, state: State::default(), acp_enabled: false, project_memory: None }
+        let window = if window == 0 { acp::DEFAULT_WINDOW } else { window };
+        Self { window, counter, fixed, reserved_output: 0, accounting_key, path: None, state: State::default(), project_memory: None }
     }
 
     /// 动态段随触发事件进入消息视图，不计入固定 system 开销。
@@ -302,7 +266,6 @@ impl ContextWindow {
             self.state.inspect_budget = Some(budget);
             self.save();
         }
-        self.sync_project_memory_budget();
     }
 
     pub(crate) fn set_output_exhausted(&mut self, key: String) {
@@ -330,17 +293,14 @@ impl ContextWindow {
     fn normalize_prompt(&self, messages: &[Value]) -> Vec<Value> {
         let messages = coalesce_user_runs(History::for_prompt(messages));
         let mut out = Vec::with_capacity(messages.len());
+        // 规范历史保留完整快照。仅向前比较当前可见视图，折叠后第一份自然重新出现。
+        let mut previous_mcp = None;
         for message in messages {
-            // 旧会话的动态快照附在助手消息上，仍在助手输出前回放。
-            if role(&message) == "assistant" {
-                if let Some(dynamic) = message["dynamicPrompt"].as_str() {
-                    crate::lyra::prompt::attach_dynamic(&mut out, dynamic);
-                }
-            }
             let after = message["dynamicPromptAfter"].as_str().map(str::to_owned);
             out.push(message);
             if let Some(dynamic) = after {
-                crate::lyra::prompt::attach_dynamic(&mut out, &dynamic);
+                let visible = super::mcp::visible_dynamic(&dynamic, &mut previous_mcp);
+                crate::lyra::prompt::attach_dynamic(&mut out, &visible);
             }
         }
         out
@@ -367,8 +327,7 @@ impl ContextWindow {
 
     pub fn set_window(&mut self, window: u64) {
         // ACP 模式下没有声明窗口的模型按 200k 算。
-        self.window = if window == 0 && self.acp_enabled { acp::DEFAULT_WINDOW } else { window };
-        self.sync_project_memory_budget();
+        self.window = if window == 0 { acp::DEFAULT_WINDOW } else { window };
     }
 
     /// 只恢复已经固定的会话前缀，不创建项目快照。
@@ -384,7 +343,6 @@ impl ContextWindow {
     pub fn enable_project_memory(&mut self, store_dir: &Path, cwd: &Path) {
         self.load_project_memory();
         if self.project_memory.is_some() {
-            self.sync_project_memory_budget();
             return;
         }
         if !crate::lyra::memory::eligible(true, self.window) {
@@ -419,7 +377,6 @@ impl ContextWindow {
             frozen_messages,
             prefix_messages,
             raw_prefix_tokens: Default::default(),
-            workspace,
             session_hits: Default::default(),
         });
         self.persist_project_memory();
@@ -485,7 +442,6 @@ impl ContextWindow {
 
     pub fn restore_project_memory(&mut self, memory: Option<ProjectMemory>) {
         self.project_memory = memory;
-        self.sync_project_memory_budget();
     }
 
     #[cfg(test)]
@@ -510,26 +466,8 @@ impl ContextWindow {
         (memory, cached.saturating_sub(before).min(memory), prefix, cached.min(prefix))
     }
 
-    fn sync_project_memory_budget(&mut self) {
-        if self.project_memory.is_none() {
-            return;
-        }
-        // 前缀一旦挂上就不再摘掉或重写；窗口变化只调整工作区额度。
-        let (_, workspace, _, _) = crate::lyra::memory::budgets(self.window, self.output_reserve());
-        if let Some(mem) = self.project_memory.as_mut() {
-            mem.workspace = workspace;
-        }
-    }
-
     pub fn project_memory_key(&self) -> Option<&str> {
         self.project_memory.as_ref().map(|m| m.key.as_str())
-    }
-
-    #[cfg(test)]
-    fn force_workspace(&mut self, workspace: u64) {
-        if let Some(mem) = &mut self.project_memory {
-            mem.workspace = workspace;
-        }
     }
 
     fn prefix_messages(&self) -> &[Value] {
@@ -541,11 +479,6 @@ impl ContextWindow {
         let frozen = self.project_memory.as_ref().map(|m| m.frozen_messages.as_slice()).unwrap_or(&[]);
         let messages = if frozen.is_empty() { self.prefix_messages() } else { frozen };
         crate::lyra::memory::prompt_cache_key(system, tools, &messages[..messages.len().min(2)])
-    }
-
-    #[cfg(test)]
-    fn prefix_len(&self) -> usize {
-        self.prefix_messages().len()
     }
 
     fn memory_prefix_tokens(&self) -> u64 {
@@ -561,7 +494,6 @@ impl ContextWindow {
     /// ACP 只为实际加载的固定前缀留空间，不浪费项目记忆未使用的额度。
     fn billing_window(&self) -> u64 {
         match &self.project_memory {
-            Some(mem) if !self.acp_enabled => mem.workspace,
             Some(mem) if !mem.prefix_messages.is_empty() => self.hard_ceiling().saturating_sub(self.fixed_prefix_tokens()),
             _ => self.window,
         }
@@ -573,7 +505,7 @@ impl ContextWindow {
 
     fn billing_used(&self, prompt_messages: &[Value]) -> u64 {
         let used = self.prompt_tokens(prompt_messages);
-        if self.project_memory.is_none() || (self.acp_enabled && self.prefix_messages().is_empty()) {
+        if self.prefix_messages().is_empty() {
             return used;
         }
         used.saturating_sub(self.fixed_prefix_tokens())
@@ -583,7 +515,6 @@ impl ContextWindow {
     pub fn reset_model_usage(&mut self) {
         self.state.anchor = None;
         self.state.calibration = 1.0;
-        self.state.notice_rung = 0;
         self.state.last_actual_usage = None;
         self.save();
     }
@@ -681,10 +612,6 @@ impl ContextWindow {
         self.save();
     }
 
-    pub fn trigger_tokens(&self) -> u64 {
-        ((self.billing_window() as f64 * COMPACT_RATIO) as u64).min(self.billing_ceiling())
-    }
-
     pub(crate) fn output_reserve(&self) -> u64 {
         self.reserved_output.min((self.window as f64 * MAX_OUTPUT_RESERVE_RATIO) as u64)
     }
@@ -694,56 +621,13 @@ impl ContextWindow {
     }
 
     fn input_budget_exhausted(&self) -> bool {
-        let fixed = if self.acp_enabled { self.fixed_prefix_tokens() } else { self.scaled(self.overhead()) };
+        let fixed = self.fixed_prefix_tokens();
         self.window > 0 && self.hard_ceiling() <= fixed
-    }
-
-    fn tail_budget(&self) -> u64 {
-        let mut budget = (self.billing_window() as f64 * RECENT_TAIL_RATIO) as u64;
-        if self.billing_window() >= 64_000 {
-            budget = budget.max(MIN_TAIL_TOKENS);
-        }
-        budget.min(MAX_TAIL_TOKENS).min(self.billing_window() / 2).min(self.trigger_tokens() / 2)
-    }
-
-    // ponytail: 每次取视图都对已覆盖前缀做一次 sha256（O(历史大小)）；真成瓶颈再缓存 (len, hash)。
-    fn valid_projection(&self, canonical: &[Value]) -> Option<&Projection> {
-        let prefix = self.prefix_messages();
-        self.state.projection.as_ref().filter(|p| {
-            let Some(first) = p.messages.first() else { return false };
-            // 旧版投影可能误存无时间戳的记忆前缀，关闭项目记忆后也必须回退规范历史。
-            let legacy_memory_prefix = first.get("timestamp").is_none() && first["role"] == "user"
-                && first.pointer("/content/0/text").and_then(Value::as_str)
-                    .is_some_and(|text| text.starts_with("<project-memory>\n"));
-            !legacy_memory_prefix
-                && p.covered_count > 0
-                && p.covered_count <= canonical.len()
-                && hash_values(&canonical[..p.covered_count]) == p.covered_prefix_hash
-                && (prefix.is_empty() || !p.messages.starts_with(prefix))
-        })
     }
 
     /// 工作区视图（压缩只看见这一段）。项目记忆前缀不在其中。
     pub fn workspace_view(&self, canonical: &[Value]) -> Vec<Value> {
-        if self.acp_enabled {
-            return self.acp_view(canonical).0;
-        }
-        match self.valid_projection(canonical) {
-            Some(p) => {
-                let mut out = p.messages.clone();
-                out.extend_from_slice(&canonical[p.covered_count..]);
-                if let Some(dynamic) = canonical.iter().rev().find_map(|m| m["dynamicPromptAfter"].as_str().filter(|s| !s.is_empty())) {
-                    let last = out.iter().rev().find_map(|m| m["dynamicPromptAfter"].as_str().filter(|s| !s.is_empty()));
-                    if last != Some(dynamic) {
-                        if let Some(end) = p.messages.len().checked_sub(1).and_then(|i| out.get_mut(i)) {
-                            end["dynamicPromptAfter"] = json!(dynamic);
-                        }
-                    }
-                }
-                out
-            }
-            None => canonical.to_vec(),
-        }
+        self.acp_view(canonical).0
     }
 
     /// 模型可见视图：稳定的项目记忆前缀 + 工作区。
@@ -758,102 +642,31 @@ impl ContextWindow {
         out
     }
 
-    /// 按 rewrite 改写工作区视图（不含项目记忆前缀，如 413 后省略旧图）并写入投影持久化，后续请求沿用；条数不变，无改动返回 false。
-    /// 投影只覆盖到最后一条被改写的消息，之后的规范历史照常追加，不改动折叠代数。
-    pub fn rewrite_view(&mut self, canonical: &[Value], rewrite: impl FnOnce(&[Value]) -> Option<Vec<Value>>) -> bool {
-        if self.acp_enabled {
-            // ACP 视图每次渲染时套用同一个图片裁剪（唯一调用方就是 drop_old_tool_images），这里只记开关。
-            if self.state.acp.trim_images { return false; }
-            let before = self.acp_view(canonical).0;
-            self.state.acp.trim_images = true;
-            if self.acp_view(canonical).0 == before {
-                self.state.acp.trim_images = false;
-                return false;
-            }
-            self.save();
-            return true;
-        }
-        // 必须基于工作区视图：投影里存的是工作区消息，在带前缀的完整视图上算下标会整体偏移，
-        // 把冻结区/浅层复制进工作区并造成重复。
-        let view = self.workspace_view(canonical);
-        let Some(rewritten) = rewrite(&view).filter(|r| r.len() == view.len()) else { return false };
-        let Some(last) = (0..view.len()).rev().find(|&i| view[i] != rewritten[i]) else { return false };
-        let (prior, prior_covered) = self.valid_projection(canonical).map_or((0, 0), |p| (p.messages.len(), p.covered_count));
-        let covered = prior_covered + (last + 1).saturating_sub(prior);
-        self.state.projection = Some(Projection {
-            messages: rewritten[..prior + covered - prior_covered].to_vec(),
-            covered_count: covered,
-            covered_prefix_hash: hash_values(&canonical[..covered]),
-        });
-        self.save();
-        true
-    }
-
-    fn workspace_index(&self, canonical: &[Value], index: usize) -> Option<usize> {
-        if self.acp_enabled {
-            return self.acp_view(canonical).1.get(index).copied();
-        }
-        match self.valid_projection(canonical) {
-            Some(p) if index >= p.covered_count => Some(p.messages.len() + index - p.covered_count),
-            Some(_) => None,
-            None => Some(index),
-        }
-    }
-
-    /// 规范下标 → 视图下标；已被折叠（或保留在投影体里）的返回 None。
-    #[cfg(test)]
-    pub fn view_index(&self, canonical: &[Value], index: usize) -> Option<usize> {
-        self.workspace_index(canonical, index).map(|i| i + self.prefix_len())
-    }
-
     pub fn should_compact(&self, canonical: &[Value]) -> bool {
         if self.billing_window() == 0 || self.input_budget_exhausted() {
             return false;
         }
         let used = self.billing_used(&self.prompt_view(canonical));
-        if self.acp_enabled {
-            return used >= self.acp_emergency_tokens();
-        }
-        used >= self.trigger_tokens()
+        used >= self.acp_emergency_tokens()
     }
 
-    /// 快到阈值时提醒模型收拢（75% / 92%，每代每档一次）。
     pub fn budget_notice(&mut self, canonical: &[Value]) -> Option<String> {
-        if self.acp_enabled {
-            return self.acp_nudge(canonical);
-        }
-        if self.window == 0 || self.input_budget_exhausted() {
-            return None;
-        }
-        let trigger = self.trigger_tokens();
-        let used = self.billing_used(&self.prompt_view(canonical));
-        let rung = NOTICE_RUNGS.iter().rposition(|r| used as f64 >= trigger as f64 * r)? + 1;
-        if rung <= self.state.notice_rung {
-            return None;
-        }
-        self.state.notice_rung = rung;
-        self.save();
-        let room = trigger.saturating_sub(used);
-        Some(if rung == 1 {
-            format!("<context-budget>\nAbout {room} tokens of room remain before this conversation is automatically compacted ({used} used of a {} -token window; the fold triggers at {trigger}).\nCompaction folds earlier assistant and tool messages into a summary. Selected user turns stay verbatim within the retention budget; other turns may be summarized. Anything you are holding only in your own earlier replies — exact paths, line numbers, a half-finished plan — survives only if you restate it or put it in the todo list.\nWork narrower from here: scope searches, read ranges rather than whole files, and do not start work whose output you cannot finish reading. Call context_budget when you need the current figure.\n</context-budget>", self.billing_window())
-        } else {
-            format!("<context-budget>\nAbout {room} tokens of room remain before this conversation is automatically compacted.\nLand what you know now: state the current result, the exact next step, and any path, identifier, or number the summary would otherwise have to carry for you.\n</context-budget>")
-        })
+        self.acp_nudge(canonical)
     }
 
-    /// `context_budget` 工具的回答：分项保持原始口径，校准差额单列，不能把总量称为精确。
+    /// context_budget 报告实际计量与本地估算。
     pub fn budget_report(&self, canonical: &[Value]) -> String {
         let view = self.prompt_view(canonical);
         let parts = self.token_breakdown(&view);
         let raw = parts.total();
         let used = self.prompt_tokens(&view);
         let billing_used = self.billing_used(&view);
-        let trigger = if self.acp_enabled { self.acp_emergency_tokens() } else { self.trigger_tokens() };
-        let recall_budget = MIN_RECALL_TOKENS.max((self.billing_window() as f64 * RECALL_RATIO) as u64);
+        let trigger = self.acp_emergency_tokens();
+        let recall_budget = self.recall_budget();
         let mut report = json!({
             "tokenizer": self.counter.metadata(),
             "contextWindow": self.window,
-            "automaticCompaction": self.window > 0 && !self.input_budget_exhausted(),
+            "automaticCompaction": false,
             "inputBudgetExhausted": self.input_budget_exhausted(),
             "promptNormalization": { "stripReasoning": false },
             "foldTrigger": trigger,
@@ -871,12 +684,9 @@ impl ContextWindow {
             "folds": self.state.generation,
             "recall": { "budget": recall_budget, "spent": self.state.recall_spent, "remaining": recall_budget.saturating_sub(self.state.recall_spent) },
             "lastActualUsage": self.state.last_actual_usage,
-            "notes": format!("Breakdown fields are uncalibrated and additive (messageCount/imageCount/unknownPartCount are counts). Counts are character-heuristic estimates; images ({IMAGE_TOKENS} each, including candidate screenshot paths), protocol overhead, reasoning replay and unknown content are placeholders. When anchoredToActualUsage is true, estimatedPromptTokens is the last provider-measured prompt plus estimates for messages added since. Legacy constructors leave system/tools unsplit in overhead until configured. Last actual usage belongs to its previous request, not necessarily this projection. No declared window disables automatic compaction; exhausted input budget means the fixed system prompt/tools fill the window."),
+            "notes": format!("Breakdown fields are uncalibrated and additive (messageCount/imageCount/unknownPartCount are counts). Counts are character-heuristic estimates; images ({IMAGE_TOKENS} each, including candidate screenshot paths), protocol overhead, reasoning replay and unknown content are placeholders. When anchoredToActualUsage is true, estimatedPromptTokens is the last provider-measured prompt plus estimates for messages added since. Last actual usage belongs to its previous request, not necessarily this projection. ACP uses a 200k fallback for undeclared windows; exhausted input budget means the fixed system prompt/tools fill the window."),
         });
-        if self.acp_enabled {
-            report["automaticCompaction"] = json!(false);
-            report["acp"] = self.acp_status_value(canonical);
-        }
+        report["acp"] = self.acp_status_value(canonical);
         if let Some(mem) = &self.project_memory {
             report["projectMemory"] = json!({
                 "enabled": true,
@@ -899,308 +709,12 @@ impl ContextWindow {
         }
     }
 
-    /// 折叠一次：计划 → 分区（保留/折叠）→ 摘要 → 验收 → 提交。`active` 为当前轮用户消息的规范下标。
-    /// `summarize(system, transcript)` 只调用一次；摘要失败且必须腾空间时退化为机械摘要。
-    pub async fn compact<F, Fut>(
-        &mut self,
-        canonical: &[Value],
-        active: Option<usize>,
-        trigger: Trigger,
-        summarize: F,
-    ) -> Result<Receipt, String>
-    where
-        F: FnOnce(String, String) -> Fut,
-        Fut: Future<Output = Result<String, String>>,
-    {
-        if self.acp_enabled {
-            return Ok(self.acp_emergency(canonical, trigger, summarize).await);
-        }
-        if self.window == 0 {
-            return Ok(self.receipt("noop", trigger, "no context window declared"));
-        }
-        // 溢出恢复不看本地预算：provider 已拒绝，只能尽量折叠。
-        if self.input_budget_exhausted() && trigger != Trigger::Overflow {
-            return Ok(self.receipt("rejected", trigger, "fixed system prompt/tools exhaust the context window"));
-        }
-        let (body_len, prior_covered, projected) = match self.valid_projection(canonical) {
-            Some(p) => (p.messages.len(), p.covered_count, true),
-            None => (0, 0, false),
-        };
-        let visible = self.workspace_view(canonical);
-        let input_hash = hash_values(&visible);
-        if let Some(last) = &self.state.last_receipt {
-            if last.status == "applied" && last.input_hash == input_hash {
-                return Ok(self.receipt("noop", trigger, "view unchanged since the last fold"));
-            }
-        }
-        let source = self.billing_used(&self.prompt_view(canonical));
-        if trigger == Trigger::Auto && source < self.trigger_tokens() {
-            return Ok(self.receipt("noop", trigger, "below trigger"));
-        }
-        let must_free = trigger == Trigger::Overflow || source >= self.billing_ceiling();
-        let force = trigger != Trigger::Auto;
-        let active = active.and_then(|a| self.workspace_index(canonical, a));
-        let Some((head, start)) = self.plan_fold(&visible, active, force) else {
-            return Ok(self.receipt("noop", trigger, "nothing foldable outside the recent tail"));
-        };
-        if projected && !must_free {
-            if start <= body_len {
-                return Ok(self.receipt("noop", trigger, "fold would only refold the projection"));
-            }
-            if !force && self.messages_tokens(&visible[body_len..start]) < self.tail_budget() {
-                return Ok(self.receipt("noop", trigger, "too little new material to fold"));
-            }
-        }
-
-        let region = &visible[head..start];
-        let keep = self.keep_indexes(region, active.filter(|a| (head..start).contains(a)).map(|a| a - head), &visible[start..]);
-        let mut kept = Vec::new();
-        let mut fold = Vec::new();
-        for (message, keep) in region.iter().zip(&keep) {
-            if *keep {
-                kept.push(snip_failed_result(message));
-            } else {
-                fold.push(message.clone());
-            }
-        }
-        if fold.is_empty() || self.messages_tokens(&fold) < MIN_FOLD_TOKENS {
-            return Ok(self.receipt("noop", trigger, "fold too small to be worth a summary"));
-        }
-        let (fold, prior_index) = strip_fold_index(&fold);
-        let origin = |i: usize| -> Option<usize> {
-            let pos = head + i;
-            match projected {
-                true if pos < body_len => None,
-                true => Some(prior_covered + pos - body_len),
-                false => Some(pos),
-            }
-        };
-        let entries = build_fold_index(region, &keep, origin);
-        let fixed_prefix = self.workspace_prompt_tokens(&visible[..head]);
-        if fixed_prefix >= self.trigger_tokens() {
-            return Ok(self.receipt("noop", trigger, "fixed prefix alone exceeds the trigger"));
-        }
-
-        let (digest, degraded) = match self.summarize_fold(&fold, summarize).await {
-            Ok(text) if !text.trim().is_empty() => (text.trim().to_string(), false),
-            outcome if must_free => {
-                let cause = outcome.err().unwrap_or_else(|| "empty summary".into());
-                eprintln!("lyra: compaction summary unavailable ({cause}); folded mechanically");
-                (mechanical_digest(fold.len()), true)
-            }
-            Ok(_) => return Err("compaction summary was empty".into()),
-            Err(error) => return Err(error),
-        };
-        let coverage = fold_coverage(&fold, &digest);
-        if !must_free && !degraded && coverage.lost_every_change() {
-            let mut receipt = self.receipt("rejected", trigger, format!("the digest carried none of the fold's changes ({})", coverage.reason()));
-            receipt.input_hash = input_hash;
-            self.state.last_receipt = Some(receipt.clone());
-            self.save();
-            return Ok(receipt);
-        }
-        let digest = attach_fold_index(&backstop(digest, &coverage), &prior_index, &entries, self.index_budget(), |t| self.text_tokens(t));
-
-        let mut body = visible[..head].to_vec();
-        body.push(summary_message(&digest));
-        body.extend(kept);
-        if start < body_len {
-            body.extend_from_slice(&visible[start..body_len]);
-        }
-        let covered = prior_covered + start.saturating_sub(body_len);
-        let mut candidate = body.clone();
-        candidate.extend_from_slice(&canonical[covered..]);
-        let result = self.workspace_prompt_tokens(&candidate);
-        if let Err(reason) = self.accept(result, source, fixed_prefix, trigger == Trigger::Manual, must_free) {
-            let mut receipt = self.receipt("rejected", trigger, reason);
-            receipt.input_hash = input_hash;
-            receipt.source_tokens = source;
-            receipt.result_tokens = result;
-            self.state.last_receipt = Some(receipt.clone());
-            self.save();
-            return Ok(receipt);
-        }
-
-        self.state.projection = Some(Projection {
-            messages: body,
-            covered_count: covered,
-            covered_prefix_hash: hash_values(&canonical[..covered]),
-        });
-        self.state.generation += 1;
-        self.state.notice_rung = 0;
-        self.state.recall_spent = 0;
-        let mut receipt = self.receipt("applied", trigger, "");
-        receipt.input_hash = input_hash;
-        receipt.source_tokens = source;
-        receipt.result_tokens = result;
-        receipt.saved_tokens = source.saturating_sub(result);
-        receipt.covered_count = covered;
-        receipt.folded_messages = fold.len();
-        receipt.degraded = degraded;
-        self.state.last_receipt = Some(receipt.clone());
-        self.save();
-        Ok(receipt)
-    }
-
-    /// 计划折叠区间 [head, start)：固定头（小的首条用户消息）之后、最近尾部之前；
-    /// 当前轮之内只折到其已闭合的工具调用为止。
-    fn plan_fold(&self, messages: &[Value], active: Option<usize>, force: bool) -> Option<(usize, usize)> {
-        let head = self.pinned_len(messages);
-        let mut budget = self.tail_budget();
-        if force {
-            budget = budget.min(self.messages_tokens(messages) / 2);
-        }
-        for min in [2usize, 1] {
-            let mut start = self.tail_start(messages, head, budget);
-            if let Some(a) = active.filter(|a| (head..start).contains(a)) {
-                let closed = closed_prefix_end(&messages[a + 1..]);
-                start = start.min(a + 1 + closed);
-                if closed == 0 && a == head {
-                    return None;
-                }
-            }
-            if start > head && start - head >= min {
-                return Some((head, start));
-            }
-        }
-        None
-    }
-
-    fn pinned_len(&self, messages: &[Value]) -> usize {
-        let limit = if self.window > 0 {
-            PINNED_FIRST_USER_TOKENS.min((self.window as f64 * PINNED_FIRST_USER_FRAC) as u64)
-        } else {
-            PINNED_FIRST_USER_TOKENS
-        };
-        match messages.first() {
-            Some(m) if role(m) == "user" && !is_summary(m) && self.messages_tokens(std::slice::from_ref(m)) <= limit => 1,
-            _ => 0,
-        }
-    }
-
-    /// 从最新往回累计，超出尾部预算即停（至少保留 MIN_RECENT_KEEP 条），起点不落在工具结果上。
-    fn tail_start(&self, messages: &[Value], head: usize, budget: u64) -> usize {
-        let mut start = messages.len();
-        let mut acc = 0;
-        while start > head {
-            let cost = self.messages_tokens(&messages[start - 1..start]);
-            if acc + cost > budget && messages.len() - start >= MIN_RECENT_KEEP {
-                break;
-            }
-            acc += cost;
-            start -= 1;
-        }
-        while start > head && start < messages.len() && role(&messages[start]) == "toolResult" {
-            start -= 1;
-        }
-        start
-    }
-
-    /// 区间内必须原样保留的消息：失败的工具结果（连同调用组）、`[[keep]]` 用户消息、
-    /// 当前轮用户消息，以及预算内（窗口 5%）从旧到新的用户原话。上一份摘要之前的不再保留。
-    fn keep_indexes(&self, region: &[Value], active: Option<usize>, tail: &[Value]) -> Vec<bool> {
-        let n = region.len();
-        let mut keep = vec![false; n];
-        // Keep the latest KEEP_FRAMES distinct (non-unchanged) screenshots of EACH stream, isolated by toolName + frameStream.
-        // Skip `unchanged: true` frames when counting quota so trailing unchanged observations never fold away the base image.
-        let mut screens: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
-        for index in (0..n + tail.len()).rev() {
-            let message = if index < n { &region[index] } else { &tail[index - n] };
-            for image in message.pointer("/details/images").and_then(Value::as_array).into_iter().flatten() {
-                if image["unchanged"] == true {
-                    continue;
-                }
-                if let Some(stream) = super::provider::frame_of(message, image) {
-                    let seen = screens.entry(stream).or_default();
-                    if *seen < super::provider::KEEP_FRAMES && index < n { keep[index] = true; }
-                    *seen += 1;
-                }
-            }
-        }
-        let policy_start = region.iter().rposition(is_summary).map_or(0, |i| i + 1);
-        for i in policy_start..n {
-            let m = &region[i];
-            if is_error_result(m) || (role(m) == "user" && has_keep_marker(m)) || Some(i) == active {
-                keep[i] = true;
-            }
-        }
-        let budget = if self.billing_window() > 0 { (self.billing_window() as f64 * KEPT_USER_TURNS_FRAC) as u64 } else { 1024 };
-        let mut spent = 0;
-        for i in policy_start..n {
-            let m = &region[i];
-            if keep[i] || role(m) != "user" || is_summary(m) {
-                continue;
-            }
-            let cost = self.messages_tokens(std::slice::from_ref(m));
-            if spent + cost <= budget {
-                spent += cost;
-                keep[i] = true;
-            }
-        }
-        // 保留的工具结果带上整组调用者：assistant 与它的全部结果。
-        let kept_results: Vec<&str> = (0..n)
-            .filter(|&i| keep[i] && role(&region[i]) == "toolResult")
-            .filter_map(|i| region[i].get("toolCallId").and_then(Value::as_str))
-            .collect();
-        for id in kept_results {
-            let Some(caller) = region.iter().position(|m| tool_calls(m).any(|(cid, _, _)| cid == id)) else {
-                continue;
-            };
-            keep[caller] = true;
-            let ids: Vec<&str> = tool_calls(&region[caller]).map(|(cid, _, _)| cid).collect();
-            for (i, m) in region.iter().enumerate() {
-                if m.get("toolCallId").and_then(Value::as_str).is_some_and(|cid| ids.contains(&cid)) {
-                    keep[i] = true;
-                }
-            }
-        }
-        keep
-    }
-
-    fn accept(&self, candidate: u64, source: u64, fixed_prefix: u64, manual: bool, must_free: bool) -> Result<(), String> {
-        let trigger = self.trigger_tokens();
-        if candidate >= source {
-            return Err(format!("candidate ({candidate}) is not smaller than the source ({source})"));
-        }
-        if manual && candidate < trigger {
-            return Ok(());
-        }
-        let ceiling = (self.billing_window() as f64 * CHECKPOINT_CEILING_RATIO) as u64;
-        if fixed_prefix > ceiling {
-            let needed = (self.billing_window() as f64 * EXCEPTIONAL_SAVINGS_RATIO) as u64;
-            if source - candidate < needed || candidate >= trigger || candidate >= self.billing_ceiling() {
-                return Err(format!("fixed prefix above the checkpoint ceiling and the fold saved only {}", source - candidate));
-            }
-            return Ok(());
-        }
-        if candidate > ceiling && !must_free {
-            return Err(format!("candidate ({candidate}) is above the checkpoint ceiling ({ceiling})"));
-        }
-        if candidate >= trigger {
-            return Err(format!("candidate ({candidate}) is still above the trigger ({trigger})"));
-        }
-        Ok(())
-    }
-
-    fn index_budget(&self) -> u64 {
-        256u64.max(self.billing_window() / 100)
-    }
-
     fn summary_input_budget(&self) -> u64 {
         let framing = self.text_tokens(SUMMARY_SYSTEM_PROMPT);
         let budget = self
             .billing_window()
             .saturating_sub(SUMMARY_OUTPUT_MAX_TOKENS + framing + PROTOCOL_RESERVE);
         if budget < MIN_SUMMARY_SPAN { 0 } else { budget }
-    }
-
-    fn workspace_prompt_tokens(&self, messages: &[Value]) -> u64 {
-        let raw = self.messages_tokens(messages);
-        if self.project_memory.is_some() {
-            raw
-        } else {
-            self.prompt_tokens(&self.normalize_prompt(messages))
-        }
     }
 
     /// 摘要输入只为这一次请求缩短：长工具结果取头尾 → 仍超则省略中段；原文仍在规范历史里。
@@ -1227,7 +741,7 @@ impl ContextWindow {
             .map_err(|_| "compaction summary timed out".to_string())?
     }
 
-    /// 首尾交替（头部约占 2/3）装入预算，优先留摘要与失败结果，中间换成一行省略说明。
+    /// 首尾交替（头部约占 2/3）装入预算，优先留失败结果，中间换成一行省略说明。
     fn omit_middle(&self, fold: &[Value], budget: u64) -> Vec<Value> {
         let marker_cost = self.text_tokens("[... 000 messages of this part omitted to fit the summarizer ...]");
         let Some(avail) = budget.checked_sub(marker_cost).filter(|a| *a >= MIN_SUMMARY_SPAN / 2) else {
@@ -1241,7 +755,7 @@ impl ContextWindow {
             let m = if from_head { &fold[i] } else { &fold[j - 1] };
             let c = cost(m);
             if acc + c > avail {
-                if !(is_summary(m) || is_error_result(m)) {
+                if !is_error_result(m) {
                     if from_head { i += 1 } else { j -= 1 }
                     continue;
                 }
@@ -1265,7 +779,11 @@ impl ContextWindow {
         head
     }
 
-    /// `recall` 工具：按 #n 读回折叠掉的原文，或在折叠区内搜索；每代共享窗口 10% 的预算，超出整单拒绝。
+    fn recall_budget(&self) -> u64 {
+        MIN_RECALL_TOKENS.max((self.billing_window() as f64 * RECALL_RATIO) as u64)
+    }
+
+    /// 只召回活动 ACP 块中的原文。#n 与 search_context 返回的规范下标一致。
     pub fn recall(&mut self, canonical: &[Value], positions: &[usize], query: Option<&str>) -> Result<String, String> {
         let query = query.map(str::trim).filter(|q| !q.is_empty());
         match (query.is_some(), positions.is_empty()) {
@@ -1273,51 +791,12 @@ impl ContextWindow {
             (false, true) => return Err("recall: no positions given".into()),
             _ => {}
         }
-        let covered = self.valid_projection(canonical).map_or(0, |p| p.covered_count);
-        if covered == 0 {
-            return Err("recall: nothing has been folded in this session yet, so every position is still in your context".into());
-        }
-        let budget = MIN_RECALL_TOKENS.max((self.window as f64 * RECALL_RATIO) as u64);
-        let left = budget.saturating_sub(self.state.recall_spent);
-        let mut body = String::new();
-        if let Some(query) = query {
-            let needle = query.to_lowercase();
-            let mut hits = 0;
-            for (i, m) in canonical[..covered].iter().enumerate() {
-                let rendered = render_transcript(std::slice::from_ref(m), true);
-                let lower = rendered.to_lowercase();
-                let Some(at) = lower.find(&needle) else { continue };
-                let from = floor_char_boundary(&rendered, at.saturating_sub(160));
-                let to = floor_char_boundary(&rendered, (at + needle.len() + 160).min(rendered.len()));
-                body.push_str(&format!("#{i} …{}…\n", rendered[from..to].trim()));
-                hits += 1;
-                if hits == 20 {
-                    body.push_str("(more matches not shown; narrow the query)\n");
-                    break;
-                }
-            }
-            if hits == 0 {
-                return Err(format!("recall: no folded message matches {query:?}"));
-            }
+        let left = self.recall_budget().saturating_sub(self.state.recall_spent);
+        let body = if let Some(query) = query {
+            self.acp_search(canonical, &json!({ "query": query }))?
         } else {
-            let mut missing = Vec::new();
-            for &pos in positions {
-                if pos >= canonical.len() {
-                    missing.push(format!("#{pos}"));
-                    continue;
-                }
-                if pos >= covered {
-                    return Err(format!("recall: #{pos} is not folded — it is still in your context, so read it there"));
-                }
-                body.push_str(&format!("#{pos}\n{}\n", render_transcript(&recall_span(canonical, pos), true).trim_end()));
-            }
-            if body.is_empty() {
-                return Err(format!("recall: {} named nothing the transcript still holds", missing.join(", ")));
-            }
-            if !missing.is_empty() {
-                body.push_str(&format!("(missing: {})\n", missing.join(", ")));
-            }
-        }
+            self.recall_originals(canonical, positions)?
+        };
         let cost = self.text_tokens(&body);
         if cost > left {
             return Err(format!("recall: {cost} tokens exceeds the {left} left in this generation's recall budget — ask for fewer positions"));
@@ -1364,10 +843,6 @@ fn tool_calls(m: &Value) -> impl Iterator<Item = (&str, &str, &Value)> {
         })
 }
 
-fn is_summary(m: &Value) -> bool {
-    role(m) == "user" && text_content(&m["content"]).starts_with(TAG_OPEN)
-}
-
 fn is_error_result(m: &Value) -> bool {
     if role(m) != "toolResult" {
         return false;
@@ -1377,11 +852,6 @@ fn is_error_result(m: &Value) -> bool {
     }
     let text = text_content(&m["content"]).to_lowercase();
     text.starts_with("error:") || text.starts_with("blocked:")
-}
-
-fn has_keep_marker(m: &Value) -> bool {
-    let text = text_content(&m["content"]).to_lowercase();
-    ["[[keep]]", "[keep]", "<keep>", "<!-- keep -->"].iter().any(|marker| text.contains(marker))
 }
 
 /// 前缀内所有工具调用都已有结果的最长长度。
@@ -1398,18 +868,6 @@ fn closed_prefix_end(messages: &[Value]) -> usize {
         }
     }
     closed
-}
-
-fn summary_message(digest: &str) -> Value {
-    json!({
-        "role": "user",
-        "content": [{ "type": "text", "text": format!("{TAG_OPEN}\nSummary of earlier conversation (older messages were compacted to save context):\n{digest}\n{TAG_CLOSE}") }],
-        "timestamp": now_ms(),
-    })
-}
-
-fn mechanical_digest(n: usize) -> String {
-    format!("{n} earlier message(s) were folded here to free context, but the automatic summary was unavailable. Ask the user if you need details from before this point.")
 }
 
 /// 相邻用户消息合并处的边界说明：原任务与随后的一条消息粘成一段会被读成同一句话，
@@ -1552,261 +1010,6 @@ fn sketch_tool_result(m: &Value) -> Value {
     with_text(m, sketch)
 }
 
-/// 保留的失败结果只留带失败信息的行（前 3 行、末 12 行、失败词 ±2 行，最多 60 行），其余标注省略。
-fn snip_failed_result(m: &Value) -> Value {
-    if !is_error_result(m) {
-        return m.clone();
-    }
-    let text = text_content(&m["content"]);
-    let snipped = snip_failure(&text);
-    if snipped == text { m.clone() } else { with_text(m, snipped) }
-}
-
-fn snip_failure(content: &str) -> String {
-    const MARKERS: [&str; 14] = [
-        "fail", "error", "panic:", "fatal", "assert", "expected", "want:", "got:", "exit status",
-        "undefined:", "cannot ", "no such", "timeout", "timed out",
-    ];
-    if content.contains(ELISION_MARKER) {
-        return content.to_string();
-    }
-    let lines: Vec<&str> = content.split('\n').collect();
-    if lines.len() < 24 {
-        return content.to_string();
-    }
-    let mut keep = vec![false; lines.len()];
-    for i in (0..3).chain(lines.len() - 12..lines.len()) {
-        keep[i] = true;
-    }
-    for (i, line) in lines.iter().enumerate() {
-        if keep.iter().filter(|k| **k).count() >= 60 {
-            break;
-        }
-        let lower = line.to_lowercase();
-        if MARKERS.iter().any(|marker| lower.contains(marker)) {
-            keep[i.saturating_sub(2)..=(i + 2).min(lines.len() - 1)].fill(true);
-        }
-    }
-    if keep.iter().all(|k| *k) {
-        return content.to_string();
-    }
-    let mut out = String::new();
-    let mut omitted = 0;
-    for (line, keep) in lines.iter().zip(&keep) {
-        if !keep {
-            omitted += 1;
-            continue;
-        }
-        if omitted > 0 {
-            out.push_str(&format!("… {omitted}{ELISION_MARKER}\n"));
-            omitted = 0;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    if omitted > 0 {
-        out.push_str(&format!("… {omitted}{ELISION_MARKER}\n"));
-    }
-    out.trim_end_matches('\n').to_string()
-}
-
-/// 摘要必须带走的事实：改过的文件与失败过的命令。
-#[derive(Default)]
-struct Coverage {
-    missing_changes: Vec<String>,
-    missing_failures: Vec<String>,
-    changes: usize,
-}
-
-impl Coverage {
-    fn lost_every_change(&self) -> bool {
-        self.changes > 0 && self.missing_changes.len() == self.changes
-    }
-
-    fn reason(&self) -> String {
-        let mut parts = Vec::new();
-        if !self.missing_changes.is_empty() {
-            parts.push(format!("changed files not mentioned: {}", self.missing_changes.join(", ")));
-        }
-        if !self.missing_failures.is_empty() {
-            parts.push(format!("failures not mentioned: {}", self.missing_failures.join(", ")));
-        }
-        parts.join("; ")
-    }
-}
-
-fn command_signature(args: &Value) -> Option<String> {
-    let command = args.get("command").and_then(Value::as_str)?.trim();
-    let first = command.lines().next()?;
-    let sig = first.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    (!sig.is_empty()).then_some(sig)
-}
-
-fn changed_path(name: &str, args: &Value) -> Option<String> {
-    matches!(name, "edit" | "write")
-        .then(|| args.get("path").and_then(Value::as_str).map(str::trim))
-        .flatten()
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-}
-
-/// 摘要必须负责的调用：成功的改文件，或失败的命令。其余交给折叠索引，两者不留缝。
-fn coverage_demands(name: &str, args: &Value, failed: bool) -> bool {
-    if failed { command_signature(args).is_some() } else { changed_path(name, args).is_some() }
-}
-
-/// 对区间内每个工具结果回调 (调用所在下标, 名称, 参数, 结果消息)。
-fn for_each_result<'a>(region: &'a [Value], mut f: impl FnMut(usize, &'a str, &'a Value, &'a Value)) {
-    let mut calls = std::collections::HashMap::new();
-    for (i, m) in region.iter().enumerate() {
-        for (id, name, args) in tool_calls(m) {
-            calls.insert(id, (i, name, args));
-        }
-        if let Some(&(at, name, args)) = m.get("toolCallId").and_then(Value::as_str).and_then(|id| calls.get(id)) {
-            f(at, name, args, m);
-        }
-    }
-}
-
-fn fold_coverage(fold: &[Value], digest: &str) -> Coverage {
-    let (mut changes, mut failures) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-    for_each_result(fold, |_, name, args, result| {
-        if is_error_result(result) {
-            failures.extend(command_signature(args));
-        } else {
-            changes.extend(changed_path(name, args));
-        }
-    });
-    let haystack = digest.to_lowercase();
-    let mentions_path = |p: &String| {
-        let lower = p.to_lowercase();
-        let base = lower.rsplit(['/', '\\']).next().unwrap_or_default();
-        haystack.contains(&lower) || (!base.is_empty() && haystack.contains(base))
-    };
-    Coverage {
-        changes: changes.len(),
-        missing_changes: changes.iter().filter(|p| !mentions_path(p)).cloned().collect(),
-        missing_failures: failures.into_iter().filter(|c| !haystack.contains(&c.to_lowercase())).collect(),
-    }
-}
-
-/// 摘要漏掉的改动/失败由宿主补一段清单，不再二次调用模型。
-fn backstop(digest: String, coverage: &Coverage) -> String {
-    if coverage.missing_changes.is_empty() && coverage.missing_failures.is_empty() {
-        return digest;
-    }
-    let mut block = format!("{BACKSTOP_HEADING}\nThe summary above does not cover these, and the fold index omits them. The full transcript still holds them.\n");
-    for (label, facts) in [("changed", &coverage.missing_changes), ("failed", &coverage.missing_failures)] {
-        for fact in facts.iter().take(20) {
-            block.push_str(&format!("- {label}: {fact}\n"));
-        }
-        if facts.len() > 20 {
-            block.push_str(&format!("- ({} more {label}, not listed)\n", facts.len() - 20));
-        }
-    }
-    format!("{}\n\n{}", digest.trim_end(), block.trim_end())
-}
-
-struct IndexEntry {
-    line: String,
-    /// 越小越先留：丢掉的用户原话 < 失败调用 < 命令 < 读取。
-    rank: u8,
-}
-
-fn build_fold_index(region: &[Value], keep: &[bool], origin: impl Fn(usize) -> Option<usize>) -> Vec<IndexEntry> {
-    let address = |i: usize| origin(i).map(|p| format!("#{p} ")).unwrap_or_default();
-    let mut entries: Vec<(usize, IndexEntry)> = Vec::new();
-    for (i, m) in region.iter().enumerate() {
-        if role(m) == "user" && !keep[i] && !is_summary(m) {
-            let flat = text_content(&m["content"]).split_whitespace().collect::<Vec<_>>().join(" ");
-            let opening: String = flat.chars().take(60).collect();
-            let ellipsis = if flat.chars().count() > 60 { "…" } else { "" };
-            entries.push((i, IndexEntry { line: format!("- {}you  {:?}  (summary only)", address(i), format!("{opening}{ellipsis}")), rank: 0 }));
-        }
-    }
-    for_each_result(region, |at, name, args, result| {
-        let failed = is_error_result(result);
-        if coverage_demands(name, args, failed) {
-            return;
-        }
-        let (subject, mut rank) = if let Some(command) = args.get("command").and_then(Value::as_str) {
-            (command.lines().next().unwrap_or_default().to_string(), 2)
-        } else if let Some(path) = args.get("path").and_then(Value::as_str) {
-            (path.to_string(), 3)
-        } else {
-            (summarize_args(args), 3)
-        };
-        let note = if failed {
-            rank = 1;
-            "  (failed)"
-        } else {
-            ""
-        };
-        entries.push((at, IndexEntry { line: format!("- {}{name}  {subject}{note}", address(at)), rank }));
-    });
-    entries.sort_by_key(|(i, _)| *i);
-    entries.into_iter().map(|(_, e)| e).collect()
-}
-
-/// 拆出摘要里宿主写的索引段，摘要器永远看不到它（重写地址只会出错）。
-fn strip_fold_index(fold: &[Value]) -> (Vec<Value>, String) {
-    let mut carried = Vec::new();
-    let out = fold
-        .iter()
-        .map(|m| {
-            if !is_summary(m) {
-                return m.clone();
-            }
-            let text = text_content(&m["content"]);
-            let Some(at) = text.find(INDEX_HEADING) else { return m.clone() };
-            carried.push(text[at..].trim_end_matches(TAG_CLOSE).trim().to_string());
-            with_text(m, format!("{}\n{TAG_CLOSE}", text[..at].trim_end()))
-        })
-        .collect();
-    (out, carried.join("\n"))
-}
-
-/// 新索引按排名装入预算，再接在旧索引之后；超预算从最旧的行开始丢。
-fn attach_fold_index(digest: &str, prior: &str, entries: &[IndexEntry], budget: u64, tokens: impl Fn(&str) -> u64) -> String {
-    let mut spent = tokens(INDEX_HEADING);
-    let mut chosen = vec![false; entries.len()];
-    for rank in 0..=3 {
-        for (i, entry) in entries.iter().enumerate().filter(|(_, e)| e.rank == rank) {
-            let cost = tokens(&entry.line);
-            if spent + cost <= budget {
-                spent += cost;
-                chosen[i] = true;
-            }
-        }
-    }
-    let mut lines: Vec<String> = prior
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| l.starts_with("- ") && !l.starts_with("- ("))
-        .map(str::to_string)
-        .collect();
-    lines.extend(entries.iter().zip(&chosen).filter(|(_, c)| **c).map(|(e, _)| e.line.clone()));
-    let mut spent = tokens(INDEX_HEADING);
-    let mut first = lines.len();
-    while first > 0 {
-        let cost = tokens(&lines[first - 1]);
-        if spent + cost > budget {
-            break;
-        }
-        spent += cost;
-        first -= 1;
-    }
-    if first == lines.len() {
-        return digest.to_string();
-    }
-    let mut section = format!("{INDEX_HEADING}\n");
-    if first > 0 {
-        section.push_str(&format!("- ({first} older entries dropped; recall with a query still finds them)\n"));
-    }
-    section.push_str(&lines[first..].join("\n"));
-    format!("{}\n\n{section}", digest.trim_end())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,49 +1066,6 @@ mod tests {
         assert_eq!(fold, original);
     }
 
-    #[test]
-    fn rewritten_view_persists_and_later_history_still_appends() {
-        let mut ctx = ContextWindow::ephemeral(4096, 0);
-        let mut canonical: Vec<Value> = (0..4).map(|i| user(&format!("m{i}"))).collect();
-        assert!(!ctx.rewrite_view(&canonical, |v| Some(v.to_vec())), "no change, no projection");
-        assert!(!ctx.rewrite_view(&canonical, |_| None));
-        assert!(ctx.rewrite_view(&canonical, |v| { let mut v = v.to_vec(); v[1] = user("trimmed"); Some(v) }));
-        canonical.push(user("m4"));
-        let view = ctx.view(&canonical);
-        assert_eq!(view.len(), 5);
-        assert_eq!((view[1].clone(), view[2].clone(), view[4].clone()), (user("trimmed"), user("m2"), user("m4")));
-        assert_eq!(ctx.view_index(&canonical, 2), Some(2), "only the rewritten prefix is covered");
-        // A second rewrite inside the existing projection keeps its coverage.
-        assert!(ctx.rewrite_view(&canonical, |v| { let mut v = v.to_vec(); v[0] = user("t0"); Some(v) }));
-        assert_eq!(ctx.view(&canonical)[..3], [user("t0"), user("trimmed"), user("m2")]);
-        assert_eq!(ctx.view_index(&canonical, 2), Some(2));
-    }
-
-    /// 前缀不能进工作区投影：带上前缀算下标会把「已了解。」复制进工作区，并让下一轮请求的前缀重复。
-    #[test]
-    fn rewrite_never_copies_the_project_memory_prefix_into_the_workspace() {
-        let mut ctx = ContextWindow::ephemeral(1_000_000, 0);
-        install_memory(&mut ctx, 900_000);
-        let mut canonical: Vec<Value> = (0..4).map(|i| user(&format!("m{i}"))).collect();
-        assert!(ctx.rewrite_view(&canonical, |v| { let mut v = v.to_vec(); v[1] = user("trimmed"); Some(v) }));
-        canonical.push(user("m4"));
-        assert_eq!(
-            ctx.workspace_view(&canonical),
-            vec![user("m0"), user("trimmed"), user("m2"), user("m3"), user("m4")]
-        );
-        let view = ctx.view(&canonical);
-        assert_eq!(&view[..memory_prefix().len()], &memory_prefix()[..], "前缀只出现一次");
-        assert_eq!(view.len(), memory_prefix().len() + canonical.len());
-        assert_eq!(ctx.view_index(&canonical, 2), Some(2 + memory_prefix().len()));
-        // 旧版本落盘的坏投影（含前缀）必须失效，否则「已了解。」会留在工作区。
-        ctx.state.projection = Some(Projection {
-            messages: [memory_prefix(), vec![user("m0")]].concat(),
-            covered_count: 3,
-            covered_prefix_hash: hash_values(&canonical[..3]),
-        });
-        assert_eq!(ctx.workspace_view(&canonical), canonical);
-    }
-
     fn user(text: &str) -> Value {
         json!({ "role": "user", "content": [{ "type": "text", "text": text }] })
     }
@@ -1944,9 +1104,12 @@ mod tests {
         assert_eq!(parts.images, IMAGE_TOKENS);
         assert_eq!(parts.image_count, 1);
         assert_eq!(parts.message_count, 4);
-        let raw = parts.total();
+        assert_eq!(ctx.prompt_tokens(&messages), parts.total());
+        let canonical = messages;
+        let messages = ctx.prompt_view(&canonical);
+        let raw = ctx.token_breakdown(&messages).total();
         assert_eq!(ctx.prompt_tokens(&messages), raw);
-        let report: Value = serde_json::from_str(&ctx.budget_report(&messages)).unwrap();
+        let report: Value = serde_json::from_str(&ctx.budget_report(&canonical)).unwrap();
         assert_eq!(report["uncalibratedPromptTokens"], raw);
         assert_eq!(report["estimatedTotalWithReserves"], raw + 512 + PROTOCOL_RESERVE);
         assert_eq!(report["foldTrigger"], 3328);
@@ -1956,7 +1119,7 @@ mod tests {
         ctx.state = serde_json::from_value(json!({ "version": 1, "calibration": 4.0, "recallSpent": 7 })).unwrap();
         assert_eq!(ctx.prompt_tokens(&messages), raw);
         ctx.record_usage(&messages, "", &json!({ "input": raw - 30, "cacheRead": 20, "cacheWrite": 10, "output": 8, "reasoning": 3 }));
-        let report: Value = serde_json::from_str(&ctx.budget_report(&messages)).unwrap();
+        let report: Value = serde_json::from_str(&ctx.budget_report(&canonical)).unwrap();
         assert_eq!(report["lastActualUsage"]["promptTokens"], raw);
         assert_eq!(report["lastActualUsage"]["usage"]["reasoning"], 3);
         assert_eq!(report["recall"]["spent"], 7);
@@ -1964,7 +1127,7 @@ mod tests {
         // 实测 = 3×估算：已发送前缀直接用实测，新增消息按校准系数估算。
         ctx.calibrate(&messages, raw * 3);
         assert_eq!(ctx.prompt_tokens(&messages), raw * 3);
-        let report: Value = serde_json::from_str(&ctx.budget_report(&messages)).unwrap();
+        let report: Value = serde_json::from_str(&ctx.budget_report(&canonical)).unwrap();
         assert_eq!(report["calibrationAdjustment"], raw * 2);
         assert_eq!(report["anchoredToActualUsage"], true);
         let mut next = messages.clone();
@@ -1992,7 +1155,7 @@ mod tests {
         let mut ctx = ContextWindow::ephemeral(4096, 0);
         ctx.configure_tokens(counter.clone(), "system", "", &Value::Null, 512);
         let sent = ctx.prompt_view(&canonical);
-        assert_eq!(sent, coalesce_user_runs(History::for_prompt(&canonical)));
+        assert_eq!(sent, coalesce_user_runs(History::for_prompt(&ctx.workspace_view(&canonical))));
         assert_eq!(ctx.token_breakdown(&sent).reasoning, counter.count_text("private reasoning"));
         assert_eq!(sent.len(), 3);
         let raw = ctx.prompt_tokens(&sent);
@@ -2010,10 +1173,10 @@ mod tests {
         // 输出预留封顶为窗口的一定比例：max_output_tokens 接近窗口不应卡死自动折叠。
         for reserved in [4096 - PROTOCOL_RESERVE, 8192, u64::MAX] {
             ctx.configure_tokens(TokenCounter::default(), "system", "", &Value::Null, reserved);
-            assert_eq!(ctx.trigger_tokens(), 4096 - 1024 - PROTOCOL_RESERVE);
+            assert_eq!(ctx.acp_emergency_tokens(), 4096 - 1024 - PROTOCOL_RESERVE);
             let report: Value = serde_json::from_str(&ctx.budget_report(&canonical)).unwrap();
             assert_eq!(report["inputBudgetExhausted"], false);
-            assert_eq!(report["automaticCompaction"], true);
+            assert_eq!(report["automaticCompaction"], false);
             assert_eq!(report["reservedOutputTokens"], 1024);
         }
         // 只有固定提示本身占满窗口才算耗尽。
@@ -2023,227 +1186,71 @@ mod tests {
 
     #[test]
     fn dynamic_events_preserve_sent_prefix_and_usage_anchor() {
-        for acp in [false, true] {
-            let dynamic = "Current working directory: /repo";
-            let mut ctx = ContextWindow::ephemeral(4096, 0);
-            ctx.configure_tokens(TokenCounter, "sys", dynamic, &Value::Null, 0);
-            if acp { ctx.enable_acp(); }
-            let mut first = user("read a");
-            first["dynamicPromptAfter"] = json!(dynamic);
-            let mut canonical = vec![first];
-            let sent = ctx.prompt_view(&canonical);
-            assert_eq!(sent.len(), 2);
-            assert_eq!(text_content(&sent[1]["content"]), dynamic);
-            let raw = ctx.prompt_tokens(&sent);
-            ctx.record_usage(&sent, dynamic, &json!({"input": raw}));
-            canonical.extend([user("steer"), call("c1", "read", json!({"path":"a"})), result("c1", "read", "contents", false)]);
-            let before = canonical.clone();
-            let next = ctx.prompt_view(&canonical);
-            assert!(next.starts_with(&sent), "acp={acp}: steer cannot move the dynamic segment");
-            assert_eq!(canonical, before, "projection must not add canonical user turns");
-            assert_eq!(next.len(), sent.len() + 3);
-            assert!(ctx.anchor(&next).is_some());
-            assert_eq!(ctx.prompt_tokens(&next), raw + ctx.messages_tokens(&next[sent.len()..]));
-            let inspect = ctx.inspect(&canonical);
-            assert_eq!(inspect.workspace.iter().map(|m| m.text.clone()).collect::<Vec<_>>(),
-                next.iter().map(|m| text_content(&m["content"])).collect::<Vec<_>>());
-            // 旧助手快照仍回放；用户上的旧同名字段不是助手快照。
-            let mut legacy = user("legacy");
-            legacy["dynamicPrompt"] = json!("not an assistant snapshot");
-            let mut assistant = call("old", "read", json!({}));
-            assistant["dynamicPrompt"] = json!(dynamic);
-            let legacy_view = ctx.prompt_view(&[legacy, assistant, result("old", "read", "ok", false)]);
-            assert_eq!(legacy_view.len(), 4);
-            assert_eq!(text_content(&legacy_view[1]["content"]), dynamic);
-
-            // 取消后连续两条 user 仍保留边界，但新一轮的快照不能合并丢失。
-            let mut restart = user("restart");
-            restart["dynamicPromptAfter"] = json!("Current working directory: /next");
-            let adjacent = ctx.prompt_view(&[user("aborted"), restart.clone()]);
-            assert!(text_content(&adjacent[0]["content"]).contains(USER_RUN_SEPARATOR.trim()));
-            assert_eq!(text_content(&adjacent[1]["content"]), "Current working directory: /next");
-            let mut changed = result("change", "change_working_directory", "ok", false);
-            changed["dynamicPromptAfter"] = json!(dynamic);
-            let grouped = ctx.prompt_view(&[call("change", "change_working_directory", json!({})), changed]);
-            assert_eq!(text_content(&grouped.last().unwrap()["content"]), dynamic);
-        }
-    }
-
-    #[test]
-    fn legacy_projection_keeps_the_latest_dynamic_event_without_duplication() {
-        let mut initial = user("task");
-        initial["dynamicPromptAfter"] = json!("Current working directory: /old");
-        let mut change = result("change", "change_working_directory", "ok", false);
-        change["dynamicPromptAfter"] = json!("Current working directory: /next");
-        let canonical = vec![initial, call("change", "change_working_directory", json!({})), change, user("steer")];
+        let dynamic = "Current working directory: /repo";
         let mut ctx = ContextWindow::ephemeral(4096, 0);
-        ctx.state.projection = Some(Projection { messages: vec![summary_message("done"), canonical[0].clone()],
-            covered_count: 3, covered_prefix_hash: hash_values(&canonical[..3]) });
-        let view = ctx.prompt_view(&canonical);
-        assert_eq!(view.iter().rev().find_map(|m| {
-            let text = text_content(&m["content"]);
-            text.starts_with("Current working directory:").then_some(text)
-        }).as_deref(), Some("Current working directory: /next"));
-        let mut continued = canonical.clone();
-        let mut next = user("next turn");
-        next["dynamicPromptAfter"] = json!("Current working directory: /next");
-        continued.push(next);
-        let view = ctx.prompt_view(&continued);
-        assert_eq!(view.iter().filter(|m| text_content(&m["content"]) == "Current working directory: /next").count(), 1);
+        ctx.configure_tokens(TokenCounter, "sys", dynamic, &Value::Null, 0);
+        let mut first = user("read a");
+        first["dynamicPromptAfter"] = json!(dynamic);
+        let mut canonical = vec![first];
+        let sent = ctx.prompt_view(&canonical);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(text_content(&sent[1]["content"]), dynamic);
+        let raw = ctx.prompt_tokens(&sent);
+        ctx.record_usage(&sent, dynamic, &json!({"input": raw}));
+        canonical.extend([user("steer"), call("c1", "read", json!({"path":"a"})), result("c1", "read", "contents", false)]);
+        let before = canonical.clone();
+        let next = ctx.prompt_view(&canonical);
+        assert!(next.starts_with(&sent), "steer cannot move the dynamic segment");
+        assert_eq!(canonical, before, "projection must not add canonical user turns");
+        assert_eq!(next.len(), sent.len() + 3);
+        assert!(ctx.anchor(&next).is_some());
+        assert_eq!(ctx.prompt_tokens(&next), raw + ctx.messages_tokens(&next[sent.len()..]));
+        let inspect = ctx.inspect(&canonical);
+        assert_eq!(inspect.workspace.iter().map(|m| m.text.clone()).collect::<Vec<_>>(),
+            next.iter().map(|m| text_content(&m["content"])).collect::<Vec<_>>());
+        // 取消后连续两条 user 仍保留边界，但新一轮的快照不能合并丢失。
+        let mut restart = user("restart");
+        restart["dynamicPromptAfter"] = json!("Current working directory: /next");
+        let adjacent = ctx.prompt_view(&[user("aborted"), restart.clone()]);
+        assert!(text_content(&adjacent[0]["content"]).contains(USER_RUN_SEPARATOR.trim()));
+        assert_eq!(text_content(&adjacent[1]["content"]), "Current working directory: /next");
+        let mut changed = result("change", "change_working_directory", "ok", false);
+        changed["dynamicPromptAfter"] = json!(dynamic);
+        let grouped = ctx.prompt_view(&[call("change", "change_working_directory", json!({})), changed]);
+        assert_eq!(text_content(&grouped.last().unwrap()["content"]), dynamic);
     }
 
     #[test]
     fn new_user_turn_preserves_reasoning_prefix_and_usage_anchor() {
-        for acp in [false, true] {
-            let mut ctx = ContextWindow::ephemeral(4096, 0);
-            if acp { ctx.enable_acp(); }
-            let mut canonical = vec![user("first"), json!({ "role": "assistant", "content": [
-                { "type": "thinking", "thinking": "reasoning to replay", "thinkingSignature": "opaque" },
-                { "type": "text", "text": "answer" }
-            ] })];
-            let before = ctx.prompt_view(&canonical);
-            ctx.record_usage(&before, "", &json!({ "input": 100, "cacheRead": 20 }));
-            canonical.push(user("next"));
-            let after = ctx.prompt_view(&canonical);
-            assert_eq!(&after[..before.len()], before, "acp={acp}: new turns only extend the prefix");
-            assert_eq!(after[1], canonical[1], "reasoning and its signature remain intact");
-            let report: Value = serde_json::from_str(&ctx.budget_report(&canonical)).unwrap();
-            assert_eq!(report["anchoredToActualUsage"], true);
-            assert_eq!(report["promptNormalization"]["stripReasoning"], false);
-            assert!(report["breakdown"]["reasoning"].as_u64().unwrap() > 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn compaction_keeps_each_screenshot_streams_latest_state_and_call_pair() {
-        let root = tempfile::tempdir().unwrap();
-        let shot = |id: &str, tool: &str, stream: &str, group: &str| {
-            let mut m = result(id,tool,"observed",false);
-            m["details"] = json!({"snapshotId":id,"images":[{"imageId":stream,"frameStream":stream,"path":format!("{stream}-{group}.jpg")}]});
-            m
-        };
-        for (session, streams) in [
-            ("screens", [("jianlai","monitor-1"),("jianlai","monitor-2"),("jianlai","monitor-3")]),
-            ("tabs", [("chrome","tab-a:document-0"),("chrome","tab-a:document-1"),("chrome","tab-b:document-0")]),
-            ("tools", [("chrome","shared"),("webview","shared"),("jianlai","shared")]),
-        ] {
-            let mut canonical = vec![user("observe screenshot streams")];
-            for (id,(tool,stream),group) in [
-                ("oldest",streams[0],"a"),("second",streams[1],"b"),("third",streams[2],"c"),("mid",streams[0],"d"),("new",streams[0],"e"),
-            ] {
-                canonical.push(call(id,tool,json!({"operation":"screenshot"})));
-                canonical.push(shot(id,tool,stream,group));
-            }
-            let mut ctx = ContextWindow::load(root.path(),session,20_000,500);
-            let keep = ctx.keep_indexes(&canonical[1..7],None,&canonical[7..]);
-            assert_eq!(keep,vec![false,false,true,true,true,true],"{session}: tail screenshots supersede only their own stream beyond KEEP_FRAMES and keep the others' callers");
-            let filler = "context line\n".repeat(500);
-            for i in 0..12 {
-                canonical.push(call(&format!("r{i}"),"read",json!({"path":"notes.txt"})));
-                canonical.push(result(&format!("r{i}"),"read",&filler,false));
-            }
-            canonical.push(user("continue"));
-            let receipt = ctx.compact(&canonical,None,Trigger::Manual,|_,_|async { Ok("Continue with all screenshot streams.".into()) }).await.unwrap();
-            assert_eq!(receipt.status,"applied","{session}: {receipt:?}");
-            let view = ctx.prompt_view(&canonical);
-            for id in ["second","third","mid","new"] {
-                assert_eq!(view.iter().find(|m|m["toolCallId"] == id),canonical.iter().find(|m|m["toolCallId"] == id),"{session}: preserve the complete latest state");
-                assert_eq!(view.iter().find(|m|tool_calls(m).any(|(cid,_,_)|cid == id)),canonical.iter().find(|m|tool_calls(m).any(|(cid,_,_)|cid == id)),"{session}: preserve real tool pairs, not synthetic orphan results");
-            }
-            assert!(!view.iter().any(|m|m["toolCallId"] == "oldest"),"{session}: superseded state is folded");
-            let reloaded = ContextWindow::load(root.path(),session,20_000,500);
-            assert_eq!(reloaded.prompt_view(&canonical),view,"{session}: screenshot state survives projection persistence");
-        }
-    }
-
-    #[tokio::test]
-    async fn folds_into_projection_with_index_recall_and_reload() {
-        let root = std::env::temp_dir().join(format!("lyra-context-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        // 真实 BPE 下仍超过触发线；有分词边界，避免长串重复字符的最坏性能。
-        let filler = "context line\n".repeat(500);
-        let mut canonical = vec![user("fix the parser")];
-        canonical.push(call("e1", "edit", json!({ "path": "src/parser.rs", "edits": [] })));
-        canonical.push(result("e1", "edit", "ok", false));
-        let failing = (0..40).map(|i| if i == 20 { "test parse FAILED".to_string() } else { format!("line {i}") }).collect::<Vec<_>>().join("\n");
-        canonical.push(call("b1", "bash", json!({ "command": "cargo test parse" })));
-        canonical.push(result("b1", "bash", &failing, true));
-        canonical.push(call("e2", "write", json!({ "path": "src/lexer.rs", "content": "" })));
-        canonical.push(result("e2", "write", "ok", false));
-        for i in 0..12 {
-            if i == 6 {
-                canonical.push(user("also check the lexer"));
-            }
-            canonical.push(call(&format!("r{i}"), "read", json!({ "path": format!("src/f{i}.rs") })));
-            canonical.push(result(&format!("r{i}"), "read", &filler, false));
-        }
-        canonical.push(user("keep going"));
-        canonical.push(json!({ "role": "assistant", "content": [{ "type": "text", "text": "done" }] }));
-
-        let mut exhausted = ContextWindow::ephemeral(4096, 4000);
-        let rejected = exhausted.compact(&canonical, None, Trigger::Manual, |_, _| async { panic!("must not summarize with no input budget") }).await.unwrap();
-        assert_eq!(rejected.status, "rejected");
-        // provider 已报溢出时仍要尝试折叠，不能因本地预算耗尽拒绝。
-        let overflow = exhausted.compact(&canonical, None, Trigger::Overflow, |_, _| async { Err("offline".to_string()) }).await.unwrap();
-        assert_ne!(overflow.reason, rejected.reason, "{overflow:?}");
-        let mut ctx = ContextWindow::load(&root, "s", 20_000, 500);
-        assert!(ctx.should_compact(&canonical));
-        let source_tokens = ctx.prompt_tokens(&ctx.prompt_view(&canonical));
-        let receipt = ctx
-            .compact(&canonical, Some(canonical.len() - 2), Trigger::Auto, |system, transcript| async move {
-                assert!(system.contains("## Pending & next step"));
-                assert!(transcript.contains("[assistant calls read] {path} (1 keys)"));
-                Ok("## Goal\n- fix the parser\n## Files & code\n- src/parser.rs edited".to_string())
-            })
-            .await
-            .unwrap();
-        assert_eq!(receipt.status, "applied", "{receipt:?}");
-        assert_eq!(receipt.source_tokens, source_tokens);
-        assert_eq!(receipt.result_tokens, ctx.prompt_tokens(&ctx.prompt_view(&canonical)));
-        let view = ctx.view(&canonical);
-        assert!(view.len() < canonical.len());
-        assert_eq!(view[0], canonical[0], "small first user turn stays pinned");
-        let digest = text_content(&view[1]["content"]);
-        assert!(digest.starts_with(TAG_OPEN) && digest.contains(INDEX_HEADING) && digest.contains("#7 read  src/f0.rs"));
-        // 摘要没提改过的文件和失败的命令 → 宿主补清单；失败结果连同调用组被保留并裁剪。
-        assert!(digest.contains("- changed: src/lexer.rs") && !digest.contains("- changed: src/parser.rs"));
-        assert!(view.iter().any(|m| text_content(&m["content"]).contains("test parse FAILED") && text_content(&m["content"]).contains(ELISION_MARKER)));
-        assert!(ctx.prompt_tokens(&view) < ctx.trigger_tokens());
-        // 用户原话原样保留在视图里；相邻的用户消息出站时合并。
-        assert!(view.iter().any(|m| text_content(&m["content"]) == "also check the lexer"));
-        assert!(coalesce_user_runs(view.clone()).len() < view.len());
-
-        let recalled = ctx.recall(&canonical, &[7], None).unwrap();
-        assert!(recalled.contains("src/f0.rs") && recalled.contains(&filler[..100]));
-        assert!(ctx.recall(&canonical, &[], Some("f3.rs")).unwrap().contains("#13"));
-        assert!(ctx.recall(&canonical, &[canonical.len() - 1], None).is_err());
-
-        // 规范历史继续追加，重新加载后投影仍有效。
+        let mut ctx = ContextWindow::ephemeral(4096, 0);
+        let mut canonical = vec![user("first"), json!({ "role": "assistant", "content": [
+            { "type": "thinking", "thinking": "reasoning to replay", "thinkingSignature": "opaque" },
+            { "type": "text", "text": "answer" }
+        ] })];
+        let before = ctx.prompt_view(&canonical);
+        ctx.record_usage(&before, "", &json!({ "input": 100, "cacheRead": 20 }));
         canonical.push(user("next"));
-        let reloaded = ContextWindow::load(&root, "s", 20_000, 500);
-        assert_eq!(reloaded.view(&canonical).len(), view.len() + 1);
-        // 规范前缀变化（例如回滚）→ 投影失效，回退规范历史。
-        canonical[0] = user("different");
-        assert_eq!(reloaded.view(&canonical).len(), canonical.len());
-        let _ = std::fs::remove_dir_all(&root);
+        let after = ctx.prompt_view(&canonical);
+        assert_eq!(&after[..before.len()], before, "new turns only extend the prefix");
+        assert_eq!(after[1], canonical[1], "reasoning and its signature remain intact");
+        let report: Value = serde_json::from_str(&ctx.budget_report(&canonical)).unwrap();
+        assert_eq!(report["anchoredToActualUsage"], true);
+        assert_eq!(report["promptNormalization"]["stripReasoning"], false);
+        assert!(report["breakdown"]["reasoning"].as_u64().unwrap() > 0);
     }
 
     #[test]
     fn standalone_dynamic_event_preserves_sent_user_prefix() {
-        for acp in [false, true] {
-            let mut ctx = ContextWindow::ephemeral(4096, 0);
-            if acp { ctx.enable_acp(); }
-            let before = ctx.prompt_view(&[user("earlier")]);
-            let mut event = user("[运行时状态更新]");
-            event["dynamicPromptStandalone"] = json!(true);
-            event["dynamicPromptAfter"] = json!("updated dynamic");
-            let after = ctx.prompt_view(&[user("earlier"), event, user("next")]);
-            assert_eq!(&after[..before.len()], &before[..]);
-            assert_eq!(after.len(), 4);
-            assert!(text_content(&after[1]["content"]).contains("[运行时状态更新]"));
-            assert_eq!(text_content(&after[2]["content"]), "updated dynamic");
-        }
+        let ctx = ContextWindow::ephemeral(4096, 0);
+        let before = ctx.prompt_view(&[user("earlier")]);
+        let mut event = user("[运行时状态更新]");
+        event["dynamicPromptStandalone"] = json!(true);
+        event["dynamicPromptAfter"] = json!("updated dynamic");
+        let after = ctx.prompt_view(&[user("earlier"), event, user("next")]);
+        assert_eq!(&after[..before.len()], &before[..]);
+        assert_eq!(after.len(), 4);
+        assert!(text_content(&after[1]["content"]).contains("[运行时状态更新]"));
+        assert_eq!(text_content(&after[2]["content"]), "updated dynamic");
     }
 
     #[test]
@@ -2271,17 +1278,15 @@ mod tests {
         ]
     }
 
-    fn install_memory(ctx: &mut ContextWindow, workspace: u64) {
+    fn install_memory(ctx: &mut ContextWindow) {
         ctx.restore_project_memory(Some(ProjectMemory {
             key: "github.com/llyb120/nova-client".into(),
             path: PathBuf::from("/tmp/project-memory-unused"),
             frozen_messages: memory_prefix(),
             prefix_messages: memory_prefix(),
             raw_prefix_tokens: Default::default(),
-            workspace,
             session_hits: Default::default(),
         }));
-        ctx.force_workspace(workspace);
     }
 
     #[test]
@@ -2293,7 +1298,7 @@ mod tests {
         let tools = vec![Tool { name: "read", description: "read a file".into(),
             parameters: json!({"type":"object", "properties":{"_after":{"type":"array"}}}) }];
         assert_eq!(ctx.project_memory_usage(100, system, &tools), (0, 0, 0, 0));
-        install_memory(&mut ctx, 400_000);
+        install_memory(&mut ctx);
         let definitions = json!([{"name":"read","description":"read a file","parameters":tools[0].parameters}]);
         let before = ctx.scaled(ctx.counter.count_text(system) + ctx.counter.count_json(&definitions) + 4);
         assert!(before > ctx.scaled(ctx.fixed.total()), "使用本次工具定义而非旧快照");
@@ -2323,41 +1328,11 @@ mod tests {
         assert_eq!(total["memoryPrefixCacheRead"], before + memory / 2 + prefix);
     }
 
-    #[test]
-    fn project_memory_bills_and_views_only_the_workspace() {
-        let window = 1_000_000u64;
-        let mut ctx = ContextWindow::ephemeral(window, 0);
-        let (_, natural, _, _) = crate::lyra::memory::budgets(window, 0);
-        install_memory(&mut ctx, natural);
-        assert_eq!(ctx.billing_window(), natural);
-        assert_eq!(ctx.trigger_tokens(), ((natural as f64 * COMPACT_RATIO) as u64).min(natural));
-        assert!(ctx.trigger_tokens() < ((window as f64 * COMPACT_RATIO) as u64));
-
-        let canonical = vec![user("fix the parser"), user("keep going")];
-        let view = ctx.view(&canonical);
-        assert_eq!(view.len(), memory_prefix().len() + canonical.len());
-        assert_eq!(text_content(&view[1]["content"]), "已了解。");
-        assert_eq!(ctx.workspace_view(&canonical), canonical);
-        let used = ctx.billing_used(&ctx.prompt_view(&canonical));
-        let full = ctx.prompt_tokens(&ctx.prompt_view(&canonical));
-        assert!(used < full, "billing excludes the stable prefix and fixed prompt");
-        assert!(!ctx.should_compact(&canonical));
-
-        ctx.set_window(200_000);
-        assert_eq!(ctx.project_memory_key(), Some("github.com/llyb120/nova-client"));
-        let (_, shrunk, _, _) = crate::lyra::memory::budgets(200_000, 0);
-        assert_eq!(ctx.billing_window(), shrunk);
-        let view = ctx.view(&canonical);
-        assert_eq!(&view[..memory_prefix().len()], &memory_prefix());
-        assert_eq!(&view[memory_prefix().len()..], &canonical[..]);
-    }
-
     #[tokio::test]
     async fn acp_project_memory_compacts_against_the_remaining_window() {
         let root = tempfile::tempdir().unwrap();
         let mut ctx = ContextWindow::load(root.path(), "s", 1_000_000, 0);
-        ctx.enable_acp();
-        install_memory(&mut ctx, 400_000);
+        install_memory(&mut ctx);
         let (system, tools, output) = ("fixed system prompt", json!([{"name":"read"}]), 2_000);
         ctx.configure_tokens(TokenCounter, system, "", &tools, output);
         let mut canonical = vec![user("fix the parser")];
@@ -2389,12 +1364,11 @@ mod tests {
 
         let mut inspected = ContextWindow::load_for_inspect(root.path(), "s");
         inspected.load_project_memory();
-        inspected.enable_acp();
         assert_eq!(inspected.inspect(&canonical).project_memory, ctx.inspect(&canonical).project_memory);
 
         ctx.set_window(used + fixed + output + PROTOCOL_RESERVE);
         assert!(ctx.should_compact(&canonical));
-        let receipt = ctx.compact(&canonical, None, Trigger::Auto, |_, _| async { Err("offline".into()) }).await.unwrap();
+        let receipt = ctx.acp_emergency(&canonical, Trigger::Auto, |_, _| async { Err("offline".into()) }).await;
         assert_eq!(receipt.status, "applied", "{receipt:?}");
         assert_eq!(receipt.source_tokens, used);
         assert!(receipt.saved_tokens > 0);
@@ -2404,10 +1378,9 @@ mod tests {
     #[test]
     fn acp_project_memory_handles_an_empty_or_exhausted_budget() {
         let mut ctx = ContextWindow::ephemeral(5_000, 100);
-        ctx.enable_acp();
         let canonical = [user("hello")];
         let ordinary = ctx.acp_status_value(&canonical);
-        install_memory(&mut ctx, 2_000);
+        install_memory(&mut ctx);
         let memory = ctx.project_memory_state().unwrap();
         ctx.restore_project_memory(Some(ProjectMemory { prefix_messages: Vec::new(), ..memory.clone() }));
         assert_eq!(ctx.acp_status_value(&canonical), ordinary, "an unavailable prefix consumes no workspace");
@@ -2417,25 +1390,6 @@ mod tests {
         assert_eq!(ctx.acp_status_value(&canonical)["contextWindow"], 0);
         assert!(ctx.input_budget_exhausted());
         assert!(!ctx.should_compact(&canonical), "compaction cannot free the fixed prefix");
-    }
-
-    #[test]
-    fn project_memory_trigger_is_workspace_ratio() {
-        let mut ctx = ContextWindow::ephemeral(1_000_000, 0);
-        install_memory(&mut ctx, 8_000);
-        let filler = "context line\n".repeat(400);
-        let mut canonical = vec![user("fix the parser")];
-        for i in 0..8 {
-            canonical.push(call(&format!("r{i}"), "read", json!({ "path": format!("src/f{i}.rs") })));
-            canonical.push(result(&format!("r{i}"), "read", &filler, false));
-        }
-        canonical.push(user("keep going"));
-        let used = ctx.billing_used(&ctx.prompt_view(&canonical));
-        assert!(used >= ctx.trigger_tokens(), "workspace used {used} should meet remapped trigger {}", ctx.trigger_tokens());
-        assert!(ctx.should_compact(&canonical));
-        let full = ctx.prompt_tokens(&ctx.prompt_view(&canonical));
-        let without = ContextWindow::ephemeral(1_000_000, 0);
-        assert!(full < without.trigger_tokens(), "full window would not have triggered");
     }
 
     fn mem_repo() -> PathBuf {
@@ -2500,7 +1454,7 @@ mod tests {
 
         let mut reloaded = ContextWindow::load(&root, "s", 1_000_000, 0);
         let history = vec![user("hello")];
-        assert_eq!(reloaded.prompt_view(&history), history, "disabled memory must not inject a saved prefix");
+        assert_eq!(reloaded.prompt_view(&history), vec![user("[m00000] hello")], "disabled memory must not inject a saved prefix");
         assert_eq!(reloaded.billing_window(), 1_000_000, "disabled memory leaves the full window available");
         assert!(reloaded.project_memory_snapshot_path().is_none(), "disabled memory must not start background distillation");
         assert!(reloaded.memory_prompt_cache_key("sys", &Value::Null).is_none());
@@ -2565,21 +1519,7 @@ mod tests {
     }
 
     #[test]
-    fn project_memory_disabled_ignores_prefix_in_legacy_projection() {
-        let mut ctx = ContextWindow::ephemeral(1_000_000, 0);
-        let history = vec![user("hello")];
-        let mut messages = memory_prefix();
-        messages.extend_from_slice(&history);
-        ctx.state.projection = Some(Projection {
-            messages,
-            covered_count: history.len(),
-            covered_prefix_hash: hash_values(&history),
-        });
-        assert_eq!(ctx.prompt_view(&history), history);
-    }
-
-    #[test]
-    fn rewrite_view_does_not_copy_memory_ack_into_the_workspace() {
+    fn image_recovery_does_not_copy_memory_ack_into_the_workspace() {
         let repo = mem_repo();
         let root = std::env::temp_dir().join(format!("nova-ctx-rw-{}", uuid::Uuid::new_v4()));
         let store = std::env::temp_dir().join(format!("nova-ctx-rw-store-{}", uuid::Uuid::new_v4()));
@@ -2590,16 +1530,7 @@ mod tests {
         ctx.configure_tokens(TokenCounter::default(), "system", "", &serde_json::Value::Null, 0);
         ctx.enable_project_memory(&store, &repo);
         let history = vec![user("hello")];
-        ctx.rewrite_view(&history, |view| {
-            assert!(
-                view.iter().all(|m| {
-                    let text = text_content(&m["content"]);
-                    !text.contains("<project-memory>") && !text.contains(crate::lyra::memory::ACK)
-                }),
-                "projection must not include the frozen prefix"
-            );
-            Some(view.to_vec())
-        });
+        assert!(!ctx.trim_old_images(&history));
         let inspect = ctx.inspect(&history);
         assert!(inspect.prefix.iter().any(|m| m.text == crate::lyra::memory::ACK));
         assert!(inspect.workspace.iter().all(|m| m.text != crate::lyra::memory::ACK && !m.text.contains("<project-memory>")));
@@ -2610,7 +1541,7 @@ mod tests {
         ctx.configure_tokens(TokenCounter::default(), "系统", "Current working directory: /repo", &Value::Null, 0);
         let inspect = ctx.inspect(&[user("hello")]);
         assert_eq!(inspect.system_prompt, "系统");
-        assert_eq!(inspect.workspace.last().map(|m| m.text.as_str()), Some("hello"));
+        assert_eq!(inspect.workspace.last().map(|m| m.text.as_str()), Some("[m00000] hello"));
 
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&root);
@@ -2618,7 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn anchored_prompt_tokens_reflect_unchanged_and_batch_eviction_and_keep_indexes_skips_unchanged() {
+    fn anchored_prompt_tokens_reflect_unchanged_and_batch_eviction() {
         let mut ctx = ContextWindow::ephemeral(128_000, 0);
         ctx.configure_tokens(TokenCounter::default(), "sys", "", &Value::Null, 0);
         let shot = |id: &str, path: &str, unchanged: bool| {
@@ -2654,21 +1585,5 @@ mod tests {
             evict_est + 2 * IMAGE_TOKENS < baseline,
             "7th frame batch eviction must reduce anchored prompt_tokens: baseline={baseline}, est={evict_est}"
         );
-
-        // keep_indexes must skip trailing unchanged frames so the real base frame in region is preserved.
-        let region = vec![
-            call("b0", "browser_act", json!({})),
-            shot("b0", "base0.jpg", false),
-            call("b1", "browser_act", json!({})),
-            shot("b1", "base1.jpg", false),
-        ];
-        let tail = vec![
-            call("u1", "browser_act", json!({})),
-            shot("u1", "base1.jpg", true),
-            call("u2", "browser_act", json!({})),
-            shot("u2", "base1.jpg", true),
-        ];
-        let keep = ctx.keep_indexes(&region, None, &tail);
-        assert!(keep[1] && keep[3], "both real base frames in region must be kept despite 2 trailing unchanged frames: {keep:?}");
     }
 }

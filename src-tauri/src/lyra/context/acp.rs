@@ -1,6 +1,6 @@
 //! ACP（Active Context Pruning）的 Rust 实现，机制取自 ranxianglei/billion-context 的 acp-kernel：
 //! 由模型决定何时、压缩哪一段，摘要也由模型撰写；宿主只负责引用编号、区间校验、块账本、提示（nudge）
-//! 与兜底截断。规范历史仍只追加；块按规范下标记账，渲染时叠加在 Lyra 旧投影（若有）之后。
+//! 与兜底截断。规范历史仍只追加；块按规范下标记账，渲染时只替换活动块覆盖的区间。
 //! 与原 acp-kernel 的差异（shortcut）：kernel 的 young/old 分代只是没人读取的标签，未实现；旧块的再压缩走 tier 机制（bN 作区间端点）；
 //! 用户消息在块里原文保留（Lyra 一贯做法），不由模型转述。
 
@@ -48,11 +48,17 @@ Context management (ACP): Nova never summarizes your history behind your back; y
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct AcpState {
     blocks: Vec<Block>,
+    /// 仅分身在内存里保留父视图的 m 编号。已折叠块无 m 编号。
+    #[serde(skip)]
+    inherited_refs: Vec<Option<usize>>,
+    #[serde(skip)]
+    ref_offset: usize,
     next_id: u32,
     /// 被应急截断的工具结果（规范下标，升序）。
     truncated: Vec<usize>,
-    /// 413 后永久省略旧图（渲染时套用 drop_old_tool_images）。
-    pub(super) trim_images: bool,
+    /// 只在 413 时选图。后续请求按规范下标原位重放，避免新增截图改变已发送的前缀。
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    image_trims: std::collections::BTreeMap<usize, Vec<crate::lyra::provider::ImageTrim>>,
     /// 上次提示时的 prompt tokens；0 = 没有待处理的提示（kernel: lastNudgeShownTokens）。
     nudge_shown: u64,
     /// 增长基线（只随观测值下降）；compress 成功后清零（kernel: lastPerMessageNudgeTokens）。
@@ -77,6 +83,9 @@ struct Block {
     tier: u8,
     /// 被本块并入的旧块；decompress 本块时恢复它们。
     children: Vec<u32>,
+    /// 记录压缩时该块承接的最后一份动态快照，避免下一轮追加消息后它从前缀消失。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dynamic_at: Option<usize>,
     at: u64,
 }
 
@@ -113,9 +122,9 @@ fn is_text_assistant(m: &Value) -> bool {
     role(m) == "assistant" && tool_calls(m).next().is_none()
 }
 
-fn units(canonical: &[Value], from: usize) -> Vec<Unit> {
+fn units(canonical: &[Value]) -> Vec<Unit> {
     let mut out = Vec::new();
-    let mut i = from;
+    let mut i = 0;
     while i < canonical.len() {
         let m = &canonical[i];
         if role(m) == "user" {
@@ -208,8 +217,12 @@ fn block_message(b: &Block, canonical: &[Value]) -> Value {
     if !users.is_empty() {
         text.push_str(&format!("\nUser messages in this section (verbatim):\n{users}"));
     }
-    text.push_str(&format!("</acp-block>\n(originals are stored; decompress block \"b{}\" if you need exact details)", b.id));
-    json!({ "role": "user", "content": [{ "type": "text", "text": text }], "timestamp": b.at })
+    text.push_str(&format!("</acp-block>\n(recall originals #{}–#{} or decompress block \"b{}\" for exact details)", b.start, b.end, b.id));
+    let mut message = json!({ "role": "user", "content": [{ "type": "text", "text": text }], "timestamp": b.at });
+    if let Some(at) = b.dynamic_at.filter(|i| (b.start..=b.end).contains(i)) {
+        message["dynamicPromptAfter"] = canonical[at]["dynamicPromptAfter"].clone();
+    }
+    message
 }
 
 fn mechanical_summary(msgs: &[Value]) -> String {
@@ -244,20 +257,11 @@ fn snippet(text: &str, needle: &str) -> Option<String> {
 }
 
 impl ContextWindow {
-    pub fn enable_acp(&mut self) {
-        self.acp_enabled = true;
-        self.set_window(self.window);
-    }
-
-    fn acp_from(&self, canonical: &[Value]) -> usize {
-        self.valid_projection(canonical).map_or(0, |p| p.covered_count)
-    }
-
     /// 校验通过、互不重叠的活动块（按起点升序）。
     // ponytail: 每次渲染对块覆盖区间做 sha256（O(被压缩历史)）；成为瓶颈时缓存 (len, hash)。
-    fn live_blocks(&self, canonical: &[Value], from: usize) -> Vec<&Block> {
+    fn live_blocks(&self, canonical: &[Value]) -> Vec<&Block> {
         let mut blocks: Vec<&Block> = self.state.acp.blocks.iter()
-            .filter(|b| b.active && b.start >= from && b.start <= b.end && b.end < canonical.len()
+            .filter(|b| b.active && b.start <= b.end && b.end < canonical.len()
                 && hash_values(&canonical[b.start..=b.end]) == b.hash)
             .collect();
         blocks.sort_by_key(|b| b.start);
@@ -272,55 +276,78 @@ impl ContextWindow {
 
     /// 模型可见视图及「规范下标 → 视图下标」（被折叠的下标指向其块消息）。
     pub(super) fn acp_view(&self, canonical: &[Value]) -> (Vec<Value>, Vec<usize>) {
-        let (mut out, from) = match self.valid_projection(canonical) {
-            Some(p) => (p.messages.clone(), p.covered_count),
-            None => (Vec::new(), 0),
-        };
-        let projection_len = out.len();
+        self.render_workspace(canonical, None)
+    }
+
+    /// 仅带入可见原文，保留父视图的编号。不能把已压缩原文交给分身，也不能按压缩后的位置重编号。
+    pub(crate) fn child_workspace(&self, canonical: &[Value]) -> (Vec<Value>, Self) {
+        let mut child = Self::ephemeral(self.window(), self.overhead());
+        child.state.acp.next_id = self.state.acp.next_id;
+        let (view, _) = self.render_workspace(canonical, Some(&mut child.state.acp.inherited_refs));
+        (view, child)
+    }
+
+    pub(crate) fn retain_inherited_refs(&mut self, count: usize) {
+        let acp = &mut self.state.acp;
+        acp.inherited_refs.truncate(count);
+        let next = acp.inherited_refs.iter().rev().flatten().next().map_or(0, |n| n + 1);
+        acp.ref_offset = next.saturating_sub(count);
+    }
+
+    fn display_ref(&self, index: usize) -> Option<usize> {
+        let acp = &self.state.acp;
+        acp.inherited_refs.get(index).copied().unwrap_or(Some(index + acp.ref_offset))
+    }
+
+    fn render_workspace(&self, canonical: &[Value], mut inherited: Option<&mut Vec<Option<usize>>>) -> (Vec<Value>, Vec<usize>) {
+        let mut out = Vec::with_capacity(canonical.len());
         let mut map = vec![0usize; canonical.len()];
-        let blocks = self.live_blocks(canonical, from);
-        let refs: HashSet<usize> = units(canonical, from).iter().filter_map(|u| u.ref_at).collect();
-        let (mut i, mut next) = (from, 0);
+        let blocks = self.live_blocks(canonical);
+        let refs: HashSet<usize> = units(canonical).iter().filter_map(|u| u.ref_at).collect();
+        let (mut i, mut next) = (0, 0);
         while i < canonical.len() {
             if let Some(b) = blocks.get(next).filter(|b| b.start == i) {
                 map[b.start..=b.end].fill(out.len());
+                if let Some(ids) = &mut inherited { ids.push(None); }
                 out.push(block_message(b, canonical));
                 i = b.end + 1;
                 next += 1;
                 continue;
             }
             map[i] = out.len();
-            out.push(self.render_message(i, &canonical[i], refs.contains(&i)));
+            let reference = refs.contains(&i).then(|| self.display_ref(i)).flatten();
+            if let Some(ids) = &mut inherited { ids.push(reference); }
+            out.push(self.render_message(i, &canonical[i], reference.filter(|_| inherited.is_none())));
             i += 1;
-        }
-        if self.state.acp.trim_images {
-            // 条数不变；与 rewrite_view 的 413 恢复共用 drop_old_tool_images。
-            if let Some(trimmed) = crate::lyra::provider::drop_old_tool_images(&out) {
-                out = trimmed;
-            }
-        }
-        // 折叠或应急截断可以覆盖最近一次触发消息，但不能让当前 cwd / 场景提示消失。
-        if let Some((index, dynamic)) = canonical.iter().enumerate().rev()
-            .find_map(|(i, m)| m["dynamicPromptAfter"].as_str().filter(|s| !s.is_empty()).map(|s| (i, s))) {
-            if index < from || blocks.iter().any(|b| b.start <= index && index <= b.end) {
-                let last = out.iter().rev().find_map(|m| m["dynamicPromptAfter"].as_str().filter(|s| !s.is_empty()));
-                if last != Some(dynamic) {
-                    let at = if index < from { projection_len.saturating_sub(1) } else { map[index] };
-                    if let Some(message) = out.get_mut(at) { message["dynamicPromptAfter"] = json!(dynamic); }
-                }
-            }
         }
         (out, map)
     }
 
-    fn render_message(&self, i: usize, m: &Value, has_ref: bool) -> Value {
+    /// 按当前可见视图选择裁剪项，只记录工具结果的规范下标和裁剪方式。
+    pub fn trim_old_images(&mut self, canonical: &[Value]) -> bool {
+        let (view, map) = self.acp_view(canonical);
+        let trims = crate::lyra::provider::image_trims(&view);
+        if trims.is_empty() { return false; }
+        for (visible, trim) in trims {
+            // 块消息为 user，裁剪只会选中未压缩的工具结果，对应唯一的规范下标。
+            let index = map.partition_point(|&i| i < visible);
+            self.state.acp.image_trims.entry(index).or_default().push(trim);
+        }
+        self.save();
+        true
+    }
+
+    fn render_message(&self, i: usize, m: &Value, reference: Option<usize>) -> Value {
         let mut out = if role(m) == "toolResult" && self.state.acp.truncated.binary_search(&i).is_ok() {
             sketch_tool_result(m)
         } else {
             m.clone()
         };
-        if has_ref {
-            tag_ref(&mut out, i);
+        if let Some(trims) = self.state.acp.image_trims.get(&i) {
+            for trim in trims { trim.apply(&mut out); }
+        }
+        if let Some(id) = reference {
+            tag_ref(&mut out, id);
         }
         out
     }
@@ -330,18 +357,17 @@ impl ContextWindow {
     }
 
     fn acp_runs(&self, canonical: &[Value]) -> Vec<Run> {
-        let from = self.acp_from(canonical);
-        let units = units(canonical, from);
+        let units = units(canonical);
         let limit = unit_limit(&units, canonical.len());
-        let blocks = self.live_blocks(canonical, from);
+        let blocks = self.live_blocks(canonical);
         let mut runs = Vec::new();
         let mut cur: Vec<&Unit> = Vec::new();
         let finish = |cur: &mut Vec<&Unit>, runs: &mut Vec<Run>| {
-            let refd: Vec<&&Unit> = cur.iter().filter(|u| u.ref_at.is_some()).collect();
-            if let (Some(first), Some(last)) = (refd.first(), refd.last()) {
+            let refd: Vec<_> = cur.iter().filter_map(|u| Some((u, self.display_ref(u.ref_at?)?))).collect();
+            if let (Some((first, start)), Some((last, end))) = (refd.first(), refd.last()) {
                 let tokens = self.messages_tokens(&canonical[first.start..last.end]);
                 if tokens >= MIN_RUN_TOKENS {
-                    runs.push(Run { start_ref: ref_name(first.ref_at.unwrap()), end_ref: ref_name(last.ref_at.unwrap()), tokens });
+                    runs.push(Run { start_ref: ref_name(*start), end_ref: ref_name(*end), tokens });
                 }
             }
             cur.clear();
@@ -434,7 +460,6 @@ impl ContextWindow {
 
     /// 相邻的同层级活动块组（中间隔着其它层级的块就断开，至少 2 块才有精炼价值）。
     fn tier_groups(&self, canonical: &[Value], tier: u8) -> Vec<Group> {
-        let from = self.acp_from(canonical);
         let mut out = Vec::new();
         let mut cur: Vec<&Block> = Vec::new();
         let mut flush = |cur: &mut Vec<&Block>| {
@@ -443,7 +468,7 @@ impl ContextWindow {
             }
             cur.clear();
         };
-        for b in self.live_blocks(canonical, from) {
+        for b in self.live_blocks(canonical) {
             if b.tier.max(1) == tier { cur.push(b) } else { flush(&mut cur) }
         }
         flush(&mut cur);
@@ -452,8 +477,7 @@ impl ContextWindow {
 
     pub fn acp_status_value(&self, canonical: &[Value]) -> Value {
         let used = self.billing_used(&self.prompt_view(canonical));
-        let from = self.acp_from(canonical);
-        let blocks: Vec<Value> = self.live_blocks(canonical, from).iter().map(|b| json!({
+        let blocks: Vec<Value> = self.live_blocks(canonical).iter().map(|b| json!({
             "id": format!("b{}", b.id), "tier": b.tier.max(1), "messages": b.end - b.start + 1, "topic": b.topic, "mechanical": b.mechanical,
             "summaryTokens": self.text_tokens(&b.summary),
             "originalTokens": self.messages_tokens(&canonical[b.start..=b.end]),
@@ -480,9 +504,8 @@ impl ContextWindow {
         let mut ranges: Vec<String> = self.acp_runs(canonical).iter().take(MAX_RUNS_SHOWN)
             .map(|r| format!("{}..{}", r.start_ref, r.end_ref)).collect();
         if ranges.is_empty() {
-            let from = self.acp_from(canonical);
-            let limit = unit_limit(&units(canonical, from), canonical.len());
-            let eligible: HashSet<u32> = self.live_blocks(canonical, from).iter()
+            let limit = unit_limit(&units(canonical), canonical.len());
+            let eligible: HashSet<u32> = self.live_blocks(canonical).iter()
                 .filter(|b| b.end < limit).map(|b| b.id).collect();
             ranges = (1..MAX_TIER).flat_map(|tier| self.tier_groups(canonical, tier))
                 .filter(|g| eligible.contains(&g.first) && eligible.contains(&g.last))
@@ -517,6 +540,7 @@ impl ContextWindow {
             return Err(format!("{}{}", notes.join("\n"), self.compression_recovery(canonical)));
         }
         self.state.generation += 1;
+        self.state.recall_spent = 0;
         // 成功压缩后清空基线与各层节奏，让下一轮从新的低点重新开始（kernel 同步做法）。
         let acp = &mut self.state.acp;
         (acp.baseline, acp.nudge_shown, acp.shown_by_tier) = (0, 0, [0; 4]);
@@ -537,16 +561,15 @@ impl ContextWindow {
         if summary.chars().count() < MIN_SUMMARY_CHARS {
             return Err("summary is too short to stand in for the originals".into());
         }
-        let from = self.acp_from(canonical);
-        let units = units(canonical, from);
+        let units = units(canonical);
         let limit = unit_limit(&units, canonical.len());
-        let bounds: Vec<(u32, usize, usize)> = self.live_blocks(canonical, from).iter().map(|b| (b.id, b.start, b.end)).collect();
+        let bounds: Vec<(u32, usize, usize)> = self.live_blocks(canonical).iter().map(|b| (b.id, b.start, b.end)).collect();
         let resolve = |reference: &str, is_start: bool| -> Result<usize, String> {
             match parse_ref(reference).ok_or_else(|| format!("unrecognized ref {reference:?}"))? {
                 Ref::Block(id) => bounds.iter().find(|b| b.0 == id)
                     .map(|b| if is_start { b.1 } else { b.2 })
                     .ok_or_else(|| format!("block b{id} is not active")),
-                Ref::Msg(n) => units.iter().find(|u| u.ref_at == Some(n))
+                Ref::Msg(n) => units.iter().find(|u| u.ref_at.and_then(|i| self.display_ref(i)) == Some(n))
                     .map(|u| if is_start { u.start } else { u.end - 1 })
                     .ok_or_else(|| format!("unknown ref {}", ref_name(n))),
             }
@@ -567,9 +590,6 @@ impl ContextWindow {
                 }
             }
             if !grew { break; }
-        }
-        if s < from {
-            return Err("range reaches into the earlier legacy-folded history".into());
         }
         if e >= limit {
             return Err("range reaches the protected recent messages or an unfinished tool call; end it earlier".into());
@@ -599,11 +619,14 @@ impl ContextWindow {
         if new as f64 > current as f64 * MAX_BLOCK_RATIO {
             return Err(format!("the block (~{new} tokens incl. kept user messages) is not much smaller than the ~{current} tokens it replaces; write a denser summary or take a larger range"));
         }
-        self.commit_block(block);
+        self.commit_block(block, canonical);
         Ok(format!("Compressed {} messages into b{} (~{current} → ~{new} tokens).", e - s + 1, self.state.acp.next_id))
     }
 
-    fn commit_block(&mut self, block: Block) {
+    fn commit_block(&mut self, mut block: Block, canonical: &[Value]) {
+        // 在压缩时固定最新快照所属的位置，后续追加消息不再重新判定。
+        block.dynamic_at = canonical.iter().rposition(|m| m["dynamicPromptAfter"].as_str().is_some_and(|s| !s.is_empty()))
+            .filter(|i| (block.start..=block.end).contains(i));
         let acp = &mut self.state.acp;
         for b in acp.blocks.iter_mut().filter(|b| block.children.contains(&b.id)) {
             b.active = false;
@@ -620,8 +643,7 @@ impl ContextWindow {
             (_, Some(Ref::Block(id))) => id,
             _ => return Err("decompress: block must look like \"b3\"".into()),
         };
-        let from = self.acp_from(canonical);
-        let live = self.live_blocks(canonical, from);
+        let live = self.live_blocks(canonical);
         let Some(block) = live.iter().find(|b| b.id == id) else {
             return Err(format!("decompress: b{id} is not active (already restored, or merged into a larger block — decompress that one)"));
         };
@@ -632,19 +654,31 @@ impl ContextWindow {
             if children.contains(&b.id) { b.active = true; }
         }
         self.state.generation += 1;
+        self.state.recall_spent = 0;
         self.save();
         let nested = if children.is_empty() { String::new() } else { format!(" Its earlier blocks are active again: {}.", children.iter().map(|c| format!("b{c}")).collect::<Vec<_>>().join(", ")) };
         Ok(format!("Restored b{id}: {count} messages (~{tokens} tokens) are visible again.{nested}"))
+    }
+
+    pub(super) fn recall_originals(&self, canonical: &[Value], positions: &[usize]) -> Result<String, String> {
+        let blocks = self.live_blocks(canonical);
+        let mut out = String::new();
+        for &pos in positions {
+            let block = blocks.iter().find(|b| (b.start..=b.end).contains(&pos))
+                .ok_or_else(|| format!("recall: #{pos} is outside active ACP blocks"))?;
+            let span = recall_span(&canonical[..=block.end], pos);
+            out.push_str(&format!("#{pos}\n{}\n", render_transcript(&span, true).trim_end()));
+        }
+        Ok(out)
     }
 
     /// `search_context` 工具：在活动块的摘要与被压缩的原文里找关键词。
     pub fn acp_search(&self, canonical: &[Value], args: &Value) -> Result<String, String> {
         let needle = args.get("query").and_then(Value::as_str).map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty())
             .ok_or("search_context: give a query")?;
-        let from = self.acp_from(canonical);
         let mut out = String::new();
         let mut hits = 0;
-        'blocks: for b in self.live_blocks(canonical, from) {
+        'blocks: for b in self.live_blocks(canonical) {
             if let Some(s) = snippet(&format!("{} {}", b.topic, b.summary), &needle) {
                 out.push_str(&format!("b{} (summary): …{s}…\n", b.id));
                 hits += 1;
@@ -670,7 +704,7 @@ impl ContextWindow {
     /// 一段已完成单元压成块。对齐 billion-context 的 preflight：块摘要优先交给 `summarize`（独立
     /// 无工具的摘要请求，失败/超时/空摘要则退回机械轮廓，即官方的 deterministicDigest 定位）。
     /// 模型主动 compress 才是常态路径。
-    pub(super) async fn acp_emergency<F, Fut>(&mut self, canonical: &[Value], trigger: Trigger, summarize: F) -> Receipt
+    pub(crate) async fn acp_emergency<F, Fut>(&mut self, canonical: &[Value], trigger: Trigger, summarize: F) -> Receipt
     where
         F: FnOnce(String, String) -> Fut,
         Fut: Future<Output = Result<String, String>>,
@@ -690,13 +724,12 @@ impl ContextWindow {
         if need == 0 {
             return self.receipt("noop", trigger, "below target");
         }
-        let from = self.acp_from(canonical);
-        let units = units(canonical, from);
+        let units = units(canonical);
         let limit = unit_limit(&units, canonical.len());
-        let covered: Vec<(usize, usize)> = self.live_blocks(canonical, from).iter().map(|b| (b.start, b.end)).collect();
+        let covered: Vec<(usize, usize)> = self.live_blocks(canonical).iter().map(|b| (b.start, b.end)).collect();
         let is_covered = |i: usize| covered.iter().any(|c| c.0 <= i && i <= c.1);
 
-        let mut cands: Vec<(usize, u64)> = (from..limit)
+        let mut cands: Vec<(usize, u64)> = (0..limit)
             .filter(|&i| role(&canonical[i]) == "toolResult" && !is_covered(i) && self.state.acp.truncated.binary_search(&i).is_err())
             .filter_map(|i| {
                 let sketch = sketch_tool_result(&canonical[i]);
@@ -752,7 +785,7 @@ impl ContextWindow {
                     llm = false;
                 }
                 if self.messages_tokens(&[block_message(&block, canonical)]) < current {
-                    self.commit_block(block);
+                    self.commit_block(block, canonical);
                     folded = e - s + 1;
                 }
             }
@@ -761,6 +794,7 @@ impl ContextWindow {
             return self.receipt("rejected", trigger, "no finished tool output or older messages outside the protected tail to release");
         }
         self.state.generation += 1;
+        self.state.recall_spent = 0;
         let after = self.billing_used(&self.prompt_view(canonical));
         let mut receipt = self.receipt("applied", trigger, format!("truncated {} tool result(s), compressed {folded} message(s)", cut.len()));
         receipt.source_tokens = used;
@@ -795,12 +829,56 @@ mod tests {
     }
 
     fn ctx(window: u64) -> ContextWindow {
-        let mut c = ContextWindow::ephemeral(window, 0);
-        c.enable_acp();
-        c
+        ContextWindow::ephemeral(window, 0)
     }
 
     const SUMMARY: &str = "Read a.rs three times; the bug is in parse(): off-by-one at line 42, fix pending.";
+
+    #[test]
+    fn mcp_index_survives_compression_without_repeating_or_rewriting_history() {
+        let mut c = ctx(100_000);
+        let mut canon = convo();
+        let dynamic = "Current working directory: /repo\n\n[MCP] alpha";
+        canon[0]["dynamicPromptAfter"] = json!(dynamic);
+        canon[10]["dynamicPromptAfter"] = json!(dynamic);
+        let count = |view: &[Value], needle: &str| view.iter()
+            .filter(|m| text_content(&m["content"]).contains(needle)).count();
+        let original = c.prompt_view(&canon);
+        assert_eq!(count(&original, "[MCP] alpha"), 1);
+        assert_eq!(count(&original, "Current working directory"), 2);
+        c.acp_compress(&canon, &json!({"ranges":[{"startRef":"m00000","endRef":"m00004","summary":SUMMARY}]})).unwrap();
+        assert_eq!(count(&c.prompt_view(&canon), "[MCP] alpha"), 1);
+        c.acp_decompress(&canon, &json!({"block":"b1"})).unwrap();
+        assert_eq!(c.prompt_view(&canon), original);
+        for index in ["beta", "beta", "alpha"] {
+            let mut next = user("next");
+            next["dynamicPromptAfter"] = json!(format!("cwd\n\n[MCP] {index}"));
+            canon.push(next);
+        }
+        let view = c.prompt_view(&canon);
+        assert!(view.starts_with(&original));
+        assert_eq!(count(&view, "[MCP] alpha"), 2);
+        assert_eq!(count(&view, "[MCP] beta"), 1);
+    }
+
+    #[test]
+    fn compressed_parent_and_child_send_the_same_visible_prefix() {
+        let mut parent = ctx(100_000);
+        let mut canon = convo();
+        canon[0]["dynamicPromptAfter"] = json!("cwd\n\n[MCP] alpha");
+        parent.acp_compress(&canon, &json!({"ranges":[{"startRef":"m00002","endRef":"m00004","summary":SUMMARY}]})).unwrap();
+        let sent = parent.prompt_view(&canon);
+        let (mut fork, mut child) = parent.child_workspace(&canon);
+        child.retain_inherited_refs(fork.len());
+        assert_eq!(child.prompt_view(&fork), sent);
+        fork.push(said("ok"));
+        fork.push(user("child task"));
+        assert!(child.prompt_view(&fork).starts_with(&sent));
+        assert!(child.acp_compress(&fork, &json!({"ranges":[{"startRef":"m00006","endRef":"m00006","summary":SUMMARY}]})).is_ok());
+        assert!(child.acp_decompress(&fork, &json!({"block":"b1"})).is_err());
+        assert!(child.acp_decompress(&fork, &json!({"block":"b2"})).is_ok());
+        assert!(child.prompt_view(&fork).starts_with(&sent));
+    }
 
     #[test]
     fn refs_are_stable_and_compress_replaces_range_with_block() {
@@ -830,6 +908,12 @@ mod tests {
         c.acp_compress(&canon, &json!({ "ranges": [{ "startRef": "m00000", "endRef": "m00004", "summary": SUMMARY }] })).unwrap();
         let texts = |view: &[Value]| view.iter().map(|m| text_content(&m["content"])).collect::<Vec<_>>();
         let projected = c.prompt_view(&canon);
+        let mut appended = canon.clone();
+        appended.push(said("ready"));
+        let mut next = user("continue");
+        next["dynamicPromptAfter"] = json!("Current working directory: /new");
+        appended.push(next);
+        assert!(c.prompt_view(&appended).starts_with(&projected), "新状态不得移走已发送的块快照");
         let view = texts(&projected);
         assert_eq!(c.inspect(&canon).workspace.iter().map(|m| m.text.clone()).collect::<Vec<_>>(), view,
             "the panel must show the same compressed view without a synthetic tail");
@@ -842,19 +926,68 @@ mod tests {
     }
 
     #[test]
-    fn acp_over_legacy_projection_keeps_current_dynamic_once() {
+    fn image_recovery_does_not_move_the_cutoff_when_more_images_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ContextWindow::load(dir.path(), "s", 100_000, 0);
         let mut canon = convo();
-        canon[0]["dynamicPromptAfter"] = json!("Current working directory: /old");
+        c.acp_compress(&canon, &json!({"startRef":"m00002","endRef":"m00004","summary":SUMMARY})).unwrap();
+        let image = |id: &str| {
+            let mut message = result(id, "shot");
+            message["details"] = json!({"imagePath": format!("/{id}.png")});
+            [call(id, "read"), message]
+        };
+        for id in ["i1", "i2", "i3", "i4"] { canon.extend(image(id)); }
+        assert!(c.trim_old_images(&canon));
+        assert!(!c.trim_old_images(&canon));
+        let sent = c.prompt_view(&canon);
+        assert!(sent.iter().any(|m| text_content(&m["content"]).contains("path=/i1.png")));
+        canon.extend(image("i5"));
+        let mut resumed = ContextWindow::load(dir.path(), "s", 100_000, 0);
+        assert!(resumed.prompt_view(&canon).starts_with(&sent));
+        assert!(resumed.trim_old_images(&canon));
+        let next = resumed.prompt_view(&canon);
+        assert!(next.iter().any(|m| text_content(&m["content"]).contains("path=/i2.png")));
+        assert!(!resumed.trim_old_images(&canon));
+    }
+
+    #[test]
+    fn resumed_block_keeps_dynamic_snapshot_and_mcp_prefix_after_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ContextWindow::load(dir.path(), "s", 100_000, 0);
+        let mut canon = convo();
+        let dynamic = format!("cwd\n\n[MCP] alpha\n\n{}", crate::lyra::prompt::BOOST);
+        canon[0]["dynamicPromptAfter"] = json!(dynamic);
+        c.acp_compress(&canon, &json!({"startRef":"m00000","endRef":"m00004","summary":SUMMARY})).unwrap();
+        let before = c.prompt_view(&canon);
+        let resumed = ContextWindow::load(dir.path(), "s", 100_000, 0);
+        assert_eq!(resumed.prompt_view(&canon), before);
+        let mut next = user("continue");
+        next["dynamicPromptAfter"] = json!(dynamic);
+        canon.extend([said("done"), next]);
+        let after = resumed.prompt_view(&canon);
+        assert!(after.starts_with(&before));
+        let text = after.iter().map(|m| text_content(&m["content"])).collect::<String>();
+        assert_eq!(text.matches("[MCP] alpha").count(), 1);
+        assert_eq!(text.matches(crate::lyra::prompt::BOOST).count(), 2);
+    }
+
+    #[test]
+    fn recall_tracks_active_acp_ranges_and_resets_its_budget() {
+        let mut canon = convo();
+        canon[2] = result("a", &format!("{}needle", big()));
         let mut c = ctx(100_000);
-        c.state.projection = Some(Projection { messages: vec![summary_message("legacy"), canon[0].clone()],
-            covered_count: 1, covered_prefix_hash: hash_values(&canon[..1]) });
-        let count = |view: &[Value]| view.iter().filter(|m| text_content(&m["content"]) == "Current working directory: /old").count();
-        assert_eq!(count(&c.prompt_view(&canon)), 1, "a retained legacy event is not duplicated");
-        canon[4]["dynamicPromptAfter"] = json!("Current working directory: /next");
-        c.state.projection = Some(Projection { messages: vec![summary_message("legacy"), canon[0].clone()],
-            covered_count: 5, covered_prefix_hash: hash_values(&canon[..5]) });
-        let view = c.prompt_view(&canon);
-        assert_eq!(text_content(&view[1]["content"]), "Current working directory: /next");
+        c.acp_compress(&canon, &json!({"startRef":"m00002","endRef":"m00004","summary":SUMMARY})).unwrap();
+        assert!(c.prompt_view(&canon).iter().any(|m| text_content(&m["content"]).contains("recall originals #1–#4")));
+        assert!(c.recall(&canon, &[], Some("needle")).unwrap().contains("original #2"));
+        assert!(c.recall(&canon, &[1], None).unwrap().contains("needle"));
+        assert!(c.recall(&canon, &[0], None).is_err());
+        assert!(c.recall(&canon, &[5], None).is_err());
+        assert!(c.state.recall_spent > 0);
+        c.state.recall_spent = c.recall_budget();
+        assert!(c.recall(&canon, &[2], None).is_err());
+        c.acp_decompress(&canon, &json!({"block":"b1"})).unwrap();
+        assert_eq!(c.state.recall_spent, 0);
+        assert!(c.recall(&canon, &[2], None).is_err());
     }
 
     #[test]
@@ -998,7 +1131,6 @@ mod tests {
     #[test]
     fn missing_window_defaults_to_200k_in_acp_mode() {
         let mut c = ContextWindow::ephemeral(0, 0);
-        c.enable_acp();
         assert_eq!(c.window(), 200_000);
         c.set_window(0);
         assert_eq!(c.window(), 200_000);

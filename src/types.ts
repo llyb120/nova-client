@@ -528,8 +528,6 @@ export interface Settings {
   checkpointEnabled: boolean;
   /** 代码上下文检索模式：无 / FastContext。 */
   contextRetrievalMode: "none" | "fast";
-  /** Lyra 上下文压缩：模型主动压缩（acp，默认）/ 旧的自动摘要折叠。 */
-  contextCompaction: "acp" | "legacy";
   /** 项目记忆固定关闭；保留字段以兼容旧配置。 */
   projectMemoryEnabled: boolean;
   defaultMode: string;

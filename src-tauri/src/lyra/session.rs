@@ -459,9 +459,10 @@ fn spawn(
 ) -> Result<Value, String> {
     let (task_name, message, path, mut agents) = reserve(handle, args)?;
     let context = args.get("context").and_then(Value::as_str).unwrap_or("");
-    let view = parent.context.workspace_view(parent.history.items());
+    let (view, mut child_context) = parent.context.child_workspace(parent.history.items());
     let users = user_turns(&view);
     let mut forked = without_open_tail(inherit_view(&view, &users, context));
+    child_context.retain_inherited_refs(forked.len());
     forked.extend(batch_suffix.iter().cloned());
     // 分身线程的模型串由 Stage 从父线程原样继承（含 provider 与 variant）。
     let stage = handle
@@ -469,7 +470,7 @@ fn spawn(
         .as_ref()
         .and_then(|(app, parent_id)| Stage::new(app, parent_id, task_name, parent.cwd.to_string_lossy().into_owned()));
     let child = new_child(task_name, stage);
-    let session = match child_session(parent, &child, forked) {
+    let session = match child_session(parent, &child, forked, child_context) {
         Ok(session) => session,
         // 启动就失败：注册表未被占用，Stage 留一条失败记录供回看。
         Err(error) => {
@@ -499,13 +500,15 @@ fn child_session(
     parent: &Session,
     child: &Child,
     forked: Vec<Value>,
+    mut context: ContextWindow,
 ) -> Result<Session, String> {
     let mut settings = ChildSettings::from_parent(parent);
     // 工具与 system 原样沿用父会话只为命中前缀缓存；在可变段说清分身不能再派分身。
+    settings.dynamic_prompt = settings.dynamic_prompt.split("\n\n")
+        .filter(|part| *part != super::prompt::SUBAGENT_ON).collect::<Vec<_>>().join("\n\n");
     settings.dynamic_prompt.push_str("\n\n你是分身：只执行父会话交代的范围。工具表为共享缓存而保留，但你不能再派生或调度分身，不要调用 spawn_agent / interrupt_agent / wait_agent。自己的后台命令会自动交回，不需要用分身工具等待。直接回复实际结论、改动、验证结果与未完成项，失败写清原因；父会话只收到这份报告。上文 read / polaris 的完整正文视为已读，同一路径和行段不要重读；仅摘要、缺正文或文件已变更时才读。");
     let mut history = History::new(forked, None);
     history.close_pending_calls("（父会话未完成的工具调用，没有结果）");
-    let mut context = ContextWindow::ephemeral(parent.context.window(), parent.context.overhead());
     configure_context(
         &mut context,
         &settings.system_prompt,
@@ -1068,7 +1071,8 @@ mod tests {
         assert!(handle.await_pending(&AtomicBool::new(false), &Mutex::new(VecDeque::new())).await.is_some());
         let requests = bodies.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].contains("earlier request"), "{requests:?}");
+        assert!(requests[0].contains("[m00000] earlier request"), "{requests:?}");
+        assert!(!requests[0].contains("[m00000] [m00000]"), "分身不得重复添加 ACP 引用");
         assert!(!requests[0].contains("current request"), "前缀必须在本次任务之前截断");
         assert!(requests[0].contains("\"prompt_cache_key\":\"t\""), "分身必须锁父会话的缓存键");
         assert!(requests[0].contains("不能再派生或调度分身"), "分身工具为缓存保留，可变段必须说明不能用");
