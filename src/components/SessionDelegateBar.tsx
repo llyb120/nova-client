@@ -1,7 +1,6 @@
 import { createEffect, createMemo, createSignal, createStore, For, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import {
-  cancelDelegateActivity,
   clearNewSessionDelegateDraft,
   clearSessionDelegateConfig,
   cloneStages,
@@ -9,13 +8,10 @@ import {
   createBlankStage,
   createBlankTarget,
   createBuiltInDelegateTemplates,
-  DELEGATION_STATUS_META,
   delegateState,
   deleteDelegatePreset,
   detectPreferredGptModel,
-  formatElapsed,
   getNewSessionDelegateDraft,
-  getSessionActivities,
   getSessionDelegateConfig,
   hasStickyTargetSession,
   isPendingDelegateThreadId,
@@ -31,22 +27,18 @@ import {
   type DelegateStage,
   type DelegateTarget,
   type DelegateTargetMode,
-  type DelegationActivity,
 } from "../orchestrator";
 import { setShortcutCaptureActive } from "../sessionShortcuts";
 import {
   ensureModelOptions,
   modelChoices,
-  openThread,
   refreshAntigravityAccounts,
-  refreshThreads,
-  setView,
   showToast,
   state,
 } from "../store";
 import type { AgentKind } from "../types";
 import { ModelPicker } from "./ConfigSelects";
-import { IconOrchestrator, IconPlus, IconStop, IconX } from "./icons";
+import { IconOrchestrator, IconPlus, IconX } from "./icons";
 import "./SessionDelegateBar.css";
 
 export interface SessionDelegateBarProps {
@@ -57,7 +49,6 @@ export interface SessionDelegateBarProps {
   draftMode?: boolean;
 }
 
-const MAX_VISIBLE_ACTIVITIES = 4;
 const PLANNING_STAGE_RE = /规划|方案|设计|plan/i;
 const SELF_PLANNING_TARGET_ROLE_NOTE =
   "严格按主模型给出的方案与要求落地执行，不要擅自重新规划。";
@@ -68,18 +59,6 @@ function runnerToAgentKind(runner: DelegateRunnerKind): AgentKind {
 
 function agentKindToRunner(kind: AgentKind): DelegateRunnerKind {
   return kind === "antigravity" ? "antigravity_acp" : "lyra";
-}
-
-function formatActivityTooltip(act: DelegationActivity): string {
-  const statusLabel = DELEGATION_STATUS_META[act.status]?.label ?? act.status;
-  const lines = [
-    `${act.targetName || act.targetAlias || "协作者"} · ${statusLabel}${act.turns > 0 ? ` · 第 ${act.turns} 轮` : ""}`,
-  ];
-  if (act.model) lines.push(`模型：${act.model}`);
-  if (act.promptPreview?.trim()) lines.push(`指令：${act.promptPreview.trim()}`);
-  if (act.error?.trim()) lines.push(`错误：${act.error.trim()}`);
-  else if (act.outputPreview?.trim()) lines.push(`结果：${act.outputPreview.trim()}`);
-  return lines.join("\n");
 }
 
 function isAutoTargetName(name: string): boolean {
@@ -103,9 +82,6 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   const [presetNameDraft, setPresetNameDraft] = createSignal("");
   const [savingPreset, setSavingPreset] = createSignal(false);
   const [resettingSession, setResettingSession] = createSignal(false);
-  const [cancellingIds, setCancellingIds] = createSignal<Set<string>>(new Set());
-  const [nowMs, setNowMs] = createSignal(Date.now());
-  const [showAllActivities, setShowAllActivities] = createSignal(false);
 
   onSettled(() => {
     if (!delegateState.loaded) {
@@ -116,13 +92,12 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   const isDraft = () => Boolean(props.draftMode);
   const isPendingThread = () => !isDraft() && isPendingDelegateThreadId(props.threadId);
 
-  // 切换会话或草稿模式时自动收起配置弹窗与展开态
+  // 切换会话或草稿模式时自动收起配置弹窗
   createEffect(
     () => `${isDraft() ? "draft" : "session"}:${props.threadId ?? ""}`,
     () => {
       setModalOpen(false);
       setPresetSaveOpen(false);
-      setShowAllActivities(false);
     },
   );
 
@@ -154,31 +129,6 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     const cfg = config();
     return Boolean(cfg?.enabled && cfg.targets.length > 0);
   });
-  const activities = createMemo(() => (isDraft() ? [] : getSessionActivities(props.threadId)));
-  const hasRunningActivity = createMemo(() => activities().some((a) => a.status === "running"));
-  const visibleActivities = createMemo(() => {
-    const all = activities();
-    if (showAllActivities() || all.length <= MAX_VISIBLE_ACTIVITIES) return all;
-    const running = all.filter((a) => a.status === "running");
-    const rest = all.filter((a) => a.status !== "running");
-    const limit = Math.max(MAX_VISIBLE_ACTIVITIES, running.length);
-    return [...running, ...rest].slice(0, limit);
-  });
-  const hiddenActivityCount = createMemo(() =>
-    Math.max(0, activities().length - visibleActivities().length),
-  );
-
-  // 有正在运行的被驱动会话时每秒刷新经过时长
-  createEffect(
-    () => hasRunningActivity(),
-    (running) => {
-      if (!running) return;
-      setNowMs(Date.now());
-      const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-      return () => window.clearInterval(timer);
-    },
-  );
-
   const lyraModels = createMemo(() => modelChoices("lyra"));
   const agyModels = createMemo(() => modelChoices("antigravity"));
   const agyAccounts = createMemo(() => state.antigravityAccounts?.accounts ?? []);
@@ -677,28 +627,6 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     }
   };
 
-  const handleOpenDrivenThread = (threadId: string) => {
-    if (!threadId) return;
-    setView("home");
-    void refreshThreads().then(() => openThread(threadId));
-  };
-
-  const handleCancelActivity = async (activityId: string) => {
-    if (!activityId || cancellingIds().has(activityId)) return;
-    setCancellingIds((prev) => new Set(prev).add(activityId));
-    try {
-      await cancelDelegateActivity(activityId);
-    } catch (err) {
-      showToast(`停止协作者失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setCancellingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(activityId);
-        return next;
-      });
-    }
-  };
-
   const handleResetTargetSession = async (targetAlias?: string | null) => {
     const tid = props.threadId;
     if (!tid || resettingSession()) return;
@@ -721,7 +649,6 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
           {
             "sdb-compact": !!props.compact,
             "sdb-enabled": enabled(),
-            "sdb-has-activities": activities().length > 0,
           },
         ]}
       >
@@ -823,73 +750,6 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
             </div>
           </Show>
         </div>
-
-        <Show when={activities().length > 0}>
-          <div class="sdb-activities" role="region" aria-label="已驱动的协作会话">
-            <For each={visibleActivities()}>
-              {(act) => {
-                const statusMeta = () => DELEGATION_STATUS_META[act.status] ?? DELEGATION_STATUS_META.running;
-                const modelText = () => {
-                  if (!act.model) return "";
-                  const short = shortModelLabel(
-                    act.model,
-                    act.agentKind === "antigravity" ? agyModels() : lyraModels(),
-                  );
-                  return short === act.targetName ? "" : short;
-                };
-                const isCancelling = () => cancellingIds().has(act.id);
-                return (
-                  <div
-                    class={["sdb-activity-chip", `tone-${statusMeta().tone}`]}
-                    title={formatActivityTooltip(act)}
-                  >
-                    <span class={["sdb-dot", `tone-${statusMeta().tone}`]} aria-hidden="true" />
-                    <span class="sdb-chip-name">{act.targetName || act.targetAlias || "协作者"}</span>
-                    <Show when={modelText()}>
-                      <span class="sdb-chip-model">{modelText()}</span>
-                    </Show>
-                    <span class="sdb-chip-meta">
-                      {act.turns > 0 ? `第 ${act.turns} 轮` : statusMeta().label}
-                      <Show when={act.status === "running"}>
-                        {` · ${formatElapsed(act.startedAt, null, nowMs())}`}
-                      </Show>
-                    </span>
-                    <Show when={act.threadId}>
-                      <button
-                        type="button"
-                        class="sdb-chip-link"
-                        onClick={() => handleOpenDrivenThread(act.threadId)}
-                      >
-                        查看会话 →
-                      </button>
-                    </Show>
-                    <Show when={act.status === "running"}>
-                      <button
-                        type="button"
-                        class="sdb-chip-stop"
-                        disabled={isCancelling()}
-                        title="停止该被驱动会话的当前执行"
-                        onClick={() => void handleCancelActivity(act.id)}
-                      >
-                        <IconStop size={10} />
-                        <span>{isCancelling() ? "停止中" : "停止"}</span>
-                      </button>
-                    </Show>
-                  </div>
-                );
-              }}
-            </For>
-            <Show when={hiddenActivityCount() > 0}>
-              <button
-                type="button"
-                class="sdb-activities-more"
-                onClick={() => setShowAllActivities(true)}
-              >
-                +{hiddenActivityCount()} 条记录
-              </button>
-            </Show>
-          </div>
-        </Show>
 
         <Show when={modalOpen()}>
           <Portal>

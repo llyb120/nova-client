@@ -1095,21 +1095,13 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
       });
 
       const chip = page.locator(".sdb-activity-chip");
-      await chip.waitFor();
-      assert.match(await chip.innerText(), /第 2 轮/);
-      const chipLayout = await page.evaluate(() => {
-        const activities = document.querySelector(".sdb-activities").getBoundingClientRect();
-        const chipRect = document.querySelector(".sdb-activity-chip").getBoundingClientRect();
-        const notes = document.querySelector(".composer-notes").getBoundingClientRect();
-        return { activities, chipRect, notes };
-      });
-      assert.ok(
-        Math.abs(chipLayout.chipRect.right - chipLayout.activities.right) <= 1.5,
-        `activity chip should be right-aligned (chip.right=${chipLayout.chipRect.right}, activities.right=${chipLayout.activities.right})`,
-      );
-      assert.ok(
-        chipLayout.chipRect.left >= chipLayout.notes.right,
-        `activity chip must sit right of .composer-notes (chip.left=${chipLayout.chipRect.left}, notes.right=${chipLayout.notes.right})`,
+      await page.locator(".sdb-status-text", { hasText: "指挥: 本地 Codex / GPT-5.4" }).waitFor();
+      assert.equal(await page.locator(".sdb-activities").count(), 0, ".sdb-activities 已被移除（由 StageRail 承接）");
+      assert.equal(await chip.count(), 0, ".sdb-activity-chip 已被移除（由 StageRail 承接）");
+      assert.equal(
+        await page.getByRole("button", { name: "查看会话 →" }).count(),
+        0,
+        "查看会话 → 入口必须已从指挥条移除",
       );
       assert.equal(
         await page.getByRole("button", { name: "重开新会话" }).count(),
@@ -1131,23 +1123,7 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
       assert.equal(resetCalls.length, 1);
       assert.equal(resetCalls[0].args.commanderThreadId, "thread-main");
 
-      await chip.getByRole("button", { name: "查看会话 →" }).click();
-      await page.waitForFunction(() => window.__testEvents.openedThreads.includes("thread-driven-gpt-1"));
-      const navState = await page.evaluate(() => ({
-        opened: window.__testEvents.openedThreads,
-        refreshed: window.__testEvents.refreshedThreads,
-      }));
-      assert.deepEqual(navState.opened, ["thread-driven-gpt-1"]);
-      assert.ok(navState.refreshed >= 1);
-
-      await chip.getByRole("button", { name: "停止" }).click();
-      const cancelCalls = await page.evaluate(() =>
-        window.__testEvents.ipcCalls.filter((c) => c.cmd === "delegate_cancel_activity"),
-      );
-      assert.equal(cancelCalls.length, 1);
-      assert.equal(cancelCalls[0].args.activityId, "act-1");
-
-      // Completed update hides "停止" while keeping "查看会话 →"
+      // Completed update must still not render any driven-session chip
       await page.evaluate(() => {
         window.__applyDelegateActivity({
           id: "act-1",
@@ -1167,8 +1143,9 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
           finishedAt: Date.now(),
         });
       });
-      assert.equal(await chip.getByRole("button", { name: "停止" }).count(), 0);
-      assert.equal(await chip.getByRole("button", { name: "查看会话 →" }).count(), 1);
+      assert.equal(await page.locator(".sdb-activities").count(), 0);
+      assert.equal(await chip.count(), 0);
+      assert.equal(await page.getByRole("button", { name: "查看会话 →" }).count(), 0);
 
       // 7. Quick toggle off from compact bar -> returns to subtle pill
       await page.locator(".sdb-bar-btn-off", { hasText: "关闭" }).click();
@@ -1253,7 +1230,8 @@ test("legacy orchestrator page removed and in-session delegation wired cleanly",
   assert.doesNotMatch(barTsx, /AntigravityAccountPicker/, "must NOT use AntigravityAccountPicker in forms");
   assert.doesNotMatch(barCss, /backdrop-filter/i, "must NOT use backdrop-filter");
   assert.match(barCss, /\.sdb-bar\s*\{[^}]*justify-content:\s*flex-end/, ".sdb-bar must be right-aligned");
-  assert.match(barCss, /\.sdb-activities\s*\{[^}]*justify-content:\s*flex-end/, ".sdb-activities must be right-aligned");
+  assert.doesNotMatch(barTsx, /sdb-activities|sdb-activity-chip|查看会话 →/, "会话胶囊列表已移除，改由 StageRail 承接");
+  assert.doesNotMatch(barCss, /\.sdb-activities|\.sdb-activity-chip/, "不得保留已移除的会话胶囊死样式");
   assert.match(barCss, /\.sdb-active-strip\s*\{[^}]*width:\s*fit-content/, ".sdb-active-strip must size to content instead of stretching over left notes");
 
   // StageRail + CLI /stage wiring checks
@@ -1740,7 +1718,11 @@ test("TerminalSessionView renders far-right StageRail and TerminalComposer inter
 
       // Optional screenshot capture on prod bundle when requested by env var
       if (!dev && process.env.STAGE_RAIL_SCREENSHOT_PATH) {
-        await page.locator(".sdb-activity-chip").waitFor();
+        assert.equal(
+          await page.locator(".sdb-activity-chip").count(),
+          0,
+          "被驱动会话胶囊已移除，协作子会话由 StageRail 呈现",
+        );
         await page.screenshot({ path: process.env.STAGE_RAIL_SCREENSHOT_PATH, fullPage: false });
       }
 
@@ -2226,6 +2208,7 @@ async function compileHomeDelegateBundle(dev) {
       setModel: () => {},
     };
     export const setHeadlessBrowserEnabled = (v) => setState((s) => { s.settings.headlessBrowserEnabled = v; });
+    export const setAutoMode = (v) => setState((s) => { s.settings.autoMode = v; });
     export const setView = (v) => setState((s) => { s.view = v; });
     export const openThread = async (threadId) => { window.__homeEvents.openedThreads.push(threadId); };
     export const showToast = (msg) => { window.__homeEvents.toasts.push(msg); };
