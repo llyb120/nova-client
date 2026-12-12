@@ -199,6 +199,7 @@ interface AppStore {
   modelOptions: Record<AgentKind, ModelOptions | null>;
   logs: string[];
   loadingThread: boolean;
+  threadLoadError: string | null;
   liveUsage: LiveUsage | null;
   update: UpdateInfo | null;
   updateStaging: boolean;
@@ -259,6 +260,7 @@ export const [state, setState] = createStore<AppStore>({
   modelOptions: { lyra: null, antigravity: null },
   logs: [],
   loadingThread: false,
+  threadLoadError: null,
   liveUsage: null,
   update: null,
   updateStaging: false,
@@ -509,7 +511,12 @@ export async function refreshThreads() {
   // 完整 transcript 只在 WebView 中保留少量 LRU 快照。旧实现会在启动和每次刷新时
   // 把所有会话补齐进 JS，运行过的长会话越多，内存与 GC 停顿越明显，最终连点击和发送都会卡。
   const ids = new Set(threads.map((thread) => thread.id));
-  for (const id of threadSnapshots.keys()) if (!ids.has(id)) threadSnapshots.delete(id);
+  for (const id of threadSnapshots.keys()) {
+    if (!ids.has(id)) {
+      threadSnapshots.delete(id);
+      staleThreadSnapshots.delete(id);
+    }
+  }
   for (const thread of threads) {
     const snapshot = threadSnapshots.peek(thread.id);
     if (snapshot && thread.updatedAt > snapshot.updatedAt) staleThreadSnapshots.add(thread.id);
@@ -1127,6 +1134,7 @@ export async function createRoamingThread(
       reasoningEffort: t.reasoningEffort ?? "",
       roamingPeer: peer.token,
       loadingThread: false,
+      threadLoadError: null,
     });
     s.running[t.id] = false;
   }));
@@ -1169,10 +1177,20 @@ function getThreadSnapshot(id: string): Thread | undefined {
   return threadSnapshots.get(id);
 }
 
-/** 会话元数据被外部改动（另一窗口/另一台机器）：只补缓存快照，不回写后端。 */
-function patchThreadSnapshotMeta(id: string, patch: { mode?: string; reasoningEffort?: string; unreadTurns?: number }) {
+/** 会话元数据被外部改动（另一窗口/另一台机器）：只原地补缓存快照，不回写后端，也不清除过期标记。 */
+function patchThreadSnapshotMeta(
+  id: string,
+  patch: { cwd?: string; mode?: string; reasoningEffort?: string; unreadTurns?: number },
+) {
   const cached = threadSnapshots.peek(id);
-  if (cached) rememberThreadSnapshot({ ...cached, ...patch } as Thread);
+  if (cached) {
+    const next: Thread = { ...cached };
+    let changed = false;
+    if (patch.cwd !== undefined) { next.cwd = patch.cwd; changed = true; }
+    if (patch.mode !== undefined) { next.mode = patch.mode; changed = true; }
+    if (patch.reasoningEffort !== undefined) { next.reasoningEffort = patch.reasoningEffort; changed = true; }
+    if (changed) threadSnapshots.replace(id, next);
+  }
   if (patch.unreadTurns !== undefined) setState(s => {
     const target = s.threads.find((thread) => thread.id === id);
     if (target) target.unreadTurns = patch.unreadTurns!;
@@ -1181,7 +1199,7 @@ function patchThreadSnapshotMeta(id: string, patch: { mode?: string; reasoningEf
 
 function rememberCurrentThreadSnapshot() {
   const id = state.currentId;
-  if (!id) return;
+  if (!id || state.loadingThread || state.threadLoadError || staleThreadSnapshots.has(id)) return;
   const thread = threadSnapshots.peek(id);
   if (!thread) return;
   rememberThreadSnapshot({
@@ -1216,6 +1234,7 @@ function showThreadSnapshot(thread: Thread, loadingThread: boolean, reconcileIte
       reasoningEffort: thread.reasoningEffort ?? "",
       roamingPeer: thread.roamingRole === "guest" ? thread.roamingPeer ?? null : null,
       loadingThread,
+      threadLoadError: null,
       // 会话交接之后的同步读取必须看到新快照。
       liveUsage: s.running[thread.id] ? (liveUsageByThread.get(thread.id) ?? null) : null,
     });
@@ -1350,6 +1369,10 @@ export async function openThread(id: string) {
   }
 
   const cached = getThreadSnapshot(id);
+  // 后台刚进入运行态（含乐观发消息尚未收到 acp:turn 的空档）的缓存必须视为过期，避免复用旧/空快照。
+  if (switching && cached && state.running[id]) {
+    staleThreadSnapshots.add(id);
+  }
   // 已知过期的缓存（离开时还在跑、分身、后端已更新）不先上屏：旧尾巴会先画一帧，
   // 权威快照到达后再被替换，消息区就在原地上下跳一下。与冷启动一样等一次快照再落定。
   const staleCache = !!cached && (cached.subagent || staleThreadSnapshots.has(id));
@@ -1381,8 +1404,14 @@ export async function openThread(id: string) {
         reasoningEffort: "",
         roamingPeer: null,
         loadingThread: true,
+        threadLoadError: null,
         liveUsage: s.running[id] ? (liveUsageByThread.get(id) ?? null) : null,
       }); });
+    });
+  } else if (!switching && state.threadLoadError) {
+    setState(s => {
+      s.threadLoadError = null;
+      if (!s.items.length) s.loadingThread = true;
     });
   }
 
@@ -1394,6 +1423,7 @@ export async function openThread(id: string) {
 
   const toolUpdates = { threadId: id, items: new Map<number, Item>(), deltaVersions: new Map<number, number>(), removed: new Set<number>(), version: 0 };
   snapshotToolUpdates = toolUpdates;
+  let loaded = false;
   try {
     // 先接通前台推流再取快照，避免工具在快照之后、active_thread 切换之前完成而漏报。
     // 缓存仍在 await 前显示；只让后台校准等待这次交接。
@@ -1402,7 +1432,8 @@ export async function openThread(id: string) {
     lastActivityReport = Date.now();
     if (request !== openThreadRequest) return;
     // 空闲子 Agent 仍可收到排队消息/关闭日志，不一定伴随新轮次使缓存失效。
-    if (cached && switching && !cached.subagent && !staleThreadSnapshots.has(id)) {
+    // 已经按 staleCache 清屏进入加载态时，绝不能因等待期间的元数据事件中途跳过 getThreadView。
+    if (cached && switching && !staleCache && !cached.subagent && !staleThreadSnapshots.has(id)) {
       if (!cached.terminalThread) {
         const agentKind = cached.agentKind;
         const roamingPeer = cached.roamingRole === "guest" ? cached.roamingPeer ?? null : null;
@@ -1415,14 +1446,15 @@ export async function openThread(id: string) {
     traceThreadSwitch(id, "getThread(IPC) 返回");
     if (request !== openThreadRequest) return;
     rememberThreadSnapshot(t);
+    if (state.currentId !== id) return;
     const agentKind = t.agentKind;
     if (cached) {
-      if (state.currentId !== id) return;
       showThreadSnapshot(t, false, true);
     } else {
       commitSnapshot(t, false);
       if (request !== openThreadRequest || state.currentId !== id) return;
     }
+    loaded = true;
     // IPC 返回途中收到的终态可能比快照更新，冷加载不能丢，暖加载不能被旧快照覆盖。
     flush(() => {
       for (const item of toolUpdates.items.values()) applyOp({ t: "upsert", item });
@@ -1450,16 +1482,36 @@ export async function openThread(id: string) {
       if (roamingPeer) ensurePeerModels(roamingPeer);
       else void ensureModelOptions(agentKind);
     }
-  } catch {
-    if (state.currentId === id) setState(s => { s.loadingThread = false; });
+  } catch (error) {
+    if (request !== openThreadRequest) return;
+    if (threadSnapshots.has(id)) staleThreadSnapshots.add(id);
+    const reason = (error instanceof Error ? error.message : String(error)) || "未知错误";
+    console.error("Open thread failed", id, error);
+    if (state.currentId === id) {
+      setState(s => {
+        s.loadingThread = false;
+        if (!loaded) s.threadLoadError = reason;
+      });
+    }
+    if (!loaded) {
+      showToast(`加载会话失败：${reason}`, 5000, {
+        label: "重试",
+        onClick: () => { void openThread(id); },
+      });
+    }
   } finally {
     if (snapshotToolUpdates === toolUpdates) snapshotToolUpdates = undefined;
   }
 }
 
 export function closeThread() {
+  const previousId = state.currentId;
+  ++openThreadRequest;
   flushPendingStreamUpdates();
   rememberCurrentThreadSnapshot();
+  if (previousId && state.running[previousId] && threadSnapshots.has(previousId)) {
+    staleThreadSnapshots.add(previousId);
+  }
   discardPendingStreamUpdates();
   resetExpanded();
   const agentKind = lastUsed.agentKind();
@@ -1475,6 +1527,8 @@ export function closeThread() {
     mode: lastUsed.mode(agentKind),
     reasoningEffort: lastUsed.reasoningEffort(agentKind),
     roamingPeer: null,
+    loadingThread: false,
+    threadLoadError: null,
     liveUsage: null,
   }); }));
   reportActivity(true);
@@ -1537,6 +1591,7 @@ export async function createThread(
       mode: t.mode ?? "",
       reasoningEffort: t.reasoningEffort ?? "",
       loadingThread: false,
+      threadLoadError: null,
     });
     s.running[t.id] = false;
   }));
@@ -1637,6 +1692,7 @@ export async function createTerminalThread(
       reasoningEffort: "",
       roamingPeer: null,
       loadingThread: false,
+      threadLoadError: null,
       liveUsage: null,
     });
     s.running[t.id] = false;
@@ -1707,6 +1763,7 @@ export async function handoffAgyTerminalThread(
       reasoningEffort: "",
       roamingPeer: null,
       loadingThread: false,
+      threadLoadError: null,
       liveUsage: null,
     });
     s.running[t.id] = false;
@@ -1835,6 +1892,7 @@ export function createThreadOptimistic(
     mode,
     reasoningEffort,
     loadingThread: false,
+    threadLoadError: null,
   }); });
   // 用户消息立即上屏，与 deliverPrompt 的乐观项同一约定（负 id 临时项）。
   setState(s => { s.items[0] = {
@@ -1862,7 +1920,6 @@ export function createThreadOptimistic(
         autoScene || null,
       );
       createdId = t.id;
-      rememberThreadSnapshot(t);
       void applyPendingPreset(t.id);
       if (hasDelegateDraft) {
         try {
@@ -1874,8 +1931,10 @@ export function createThreadOptimistic(
       const storedAgentKind = t.agentKind;
       lastUsed.setMode(storedAgentKind, t.mode ?? "");
       lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
-      // 用户可能已切走：仅在仍停留在该占位会话时才接管界面。
+      // 用户可能已切走：仅在仍停留在该占位会话时才缓存并接管界面，
+      // 避免把刚创建的空快照塞进缓存后直接在后台发消息。
       if (state.currentId === pendingId) {
+        rememberThreadSnapshot(t);
         optimisticHandoffs.set(t.id, pendingId);
         flush(() => setState(s => {
           Object.assign(s, {
@@ -1890,6 +1949,7 @@ export function createThreadOptimistic(
             mode: t.mode ?? "",
             reasoningEffort: t.reasoningEffort ?? "",
             loadingThread: false,
+            threadLoadError: null,
           });
           s.running[t.id] = true;
         }));
@@ -3513,8 +3573,7 @@ export async function initStore() {
 
     listen<{ threadId: string; cwd: string }>("thread:cwd-changed", (e) => {
       const { threadId, cwd } = e.payload;
-      const cached = threadSnapshots.peek(threadId);
-      if (cached) rememberThreadSnapshot({ ...cached, cwd });
+      patchThreadSnapshotMeta(threadId, { cwd });
       setState(s => { for (const thread of s.threads) if (thread.id === threadId) thread.cwd = cwd; });
       if (state.currentId === threadId) setState(s => { s.cwd = cwd; });
     }),
@@ -3867,7 +3926,10 @@ export async function initStore() {
     // DOM 与滚动位置、思考/工具展开状态，避免整段重渲染导致的闪烁与跳动。
     listen<{ threadId: string }>("acp:reload", (e) => {
       const id = e.payload.threadId;
-      if (state.currentId !== id) return;
+      if (state.currentId !== id) {
+        if (threadSnapshots.has(id)) staleThreadSnapshots.add(id);
+        return;
+      }
       void api.getThread(id).then((t) => {
         if (state.currentId !== id) return;
         flushPendingStreamUpdates();

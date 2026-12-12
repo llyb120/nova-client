@@ -1139,6 +1139,8 @@ export function ChatView() {
             running={isRunning() && !previewItems()}
             readOnly={isSubagent()}
             loading={state.loadingThread}
+            loadError={state.threadLoadError}
+            onRetryLoad={() => { if (state.currentId) void openThread(state.currentId); }}
             preview={!!previewCheckpointId()}
             onReturnToCurrent={returnToCurrentTimeline}
             onScroll={(top, max, user) => {

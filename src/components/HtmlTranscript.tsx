@@ -29,6 +29,8 @@ interface HtmlTranscriptProps {
   running: boolean;
   readOnly?: boolean;
   loading: boolean;
+  loadError?: string | null;
+  onRetryLoad?: () => void;
   emptyHint: string;
   preview: boolean;
   onReturnToCurrent: () => void;
@@ -632,7 +634,27 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     <Show when={windowLoading()}><div class="html-transcript-loading" role="status">正在加载会话…</div></Show>
     <div ref={space} class="html-transcript-space" aria-busy={windowLoading() ? "true" : "false"}
       style={{ height: `${(revision(), heights.total + TOP + BOTTOM)}px`, visibility: windowLoading() ? "hidden" : undefined }}>
-      <Show when={props.groups.length} fallback={<div class="html-transcript-empty" role="status" aria-busy={props.loading ? "true" : "false"}>{props.loading ? "正在加载会话…" : props.emptyHint}</div>}>
+      <Show when={props.groups.length} fallback={
+        <div
+          class="html-transcript-empty"
+          role={!props.loading && props.loadError ? "alert" : "status"}
+          aria-busy={props.loading ? "true" : "false"}
+        >
+          <Show when={!props.loading && props.loadError} fallback={props.loading ? "正在加载会话…" : props.emptyHint}>
+            <span>加载会话失败：{props.loadError}</span>
+            <Show when={props.onRetryLoad}>
+              <button
+                type="button"
+                class="btn secondary small"
+                style={{ "margin-left": "10px" }}
+                onClick={() => props.onRetryLoad?.()}
+              >
+                重试
+              </button>
+            </Show>
+          </Show>
+        </div>
+      }>
         <Show when={session()} keyed><For each={visible()}>{index => <Row index={index} />}</For></Show>
       </Show>
     </div>

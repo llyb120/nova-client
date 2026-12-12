@@ -273,10 +273,11 @@ test("文件面板开关跨会话保持，重新挂载恢复全局偏好", () =>
 
 test("空闲子 Agent 重新打开时校准快照，显示后台追加的排队和关闭记录", () => {
   const condition = store.match(/if \((cached && switching[^\n]+)\) \{/)[1];
-  const skipRefresh = new Function("cached", "switching", "staleThreadSnapshots", "id", `return ${condition};`);
-  assert.equal(skipRefresh({ subagent: true }, true, new Set(), "agent"), false);
-  assert.equal(skipRefresh({ subagent: false }, true, new Set(), "ordinary"), true);
-  assert.equal(skipRefresh({}, true, new Set(["ordinary"]), "ordinary"), false);
+  const skipRefresh = new Function("cached", "switching", "staleCache", "staleThreadSnapshots", "id", `return ${condition};`);
+  assert.equal(skipRefresh({ subagent: true }, true, true, new Set(), "agent"), false);
+  assert.equal(skipRefresh({ subagent: false }, true, false, new Set(), "ordinary"), true);
+  assert.equal(skipRefresh({}, true, false, new Set(["ordinary"]), "ordinary"), false);
+  assert.equal(skipRefresh({ subagent: false }, true, true, new Set(), "ordinary"), false);
 });
 
 test("过期缓存不先上屏：等一次权威快照，旧尾巴不会在切过去后原地跳一下", () => {

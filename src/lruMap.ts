@@ -18,6 +18,13 @@ export class LruMap<K, V> {
     return this.values.get(key);
   }
 
+  /** 原地更新已存在键的值，不改变 LRU 顺位，也不触发淘汰。 */
+  replace(key: K, value: V): boolean {
+    if (!this.values.has(key)) return false;
+    this.values.set(key, value);
+    return true;
+  }
+
   set(key: K, value: V, protectedKey?: K): K[] {
     this.values.delete(key);
     this.values.set(key, value);
