@@ -15,6 +15,8 @@ mod background;
 mod capture;
 #[cfg(windows)]
 mod dxgi;
+#[cfg(windows)]
+mod feedback;
 mod input;
 mod nova_regions;
 #[cfg(windows)]
@@ -239,6 +241,15 @@ pub(super) fn should_abort_mid_batch_focus_shift(
     !unbounded_shift_allowed
 }
 
+// A takeover must never qualify for the keyboard-only rebind after a successful action.
+fn snapshot_invalidation(status: &str, attempted: bool) -> &'static str {
+    match (status, attempted) {
+        ("user_intervened", false) => "用户已接管，本批未派发输入。恢复后先重新观察窗口",
+        ("user_intervened", true) => "用户已接管，部分输入可能已生效。恢复后先检查现场，勿重放",
+        _ => "动作已执行，请先观察新画面，不重放输入",
+    }
+}
+
 fn compute_act_verification(result: &Value, feedback: Option<&str>) -> &'static str {
     if result["status"] != "executed" || result["completedActions"].as_u64().unwrap_or(0) == 0 {
         return "unverified";
@@ -290,6 +301,9 @@ fn run(owner: String, mut args: Value) -> Result<Value> {
         }
         result["verification"] = json!(verification);
         if result["status"] == "not_executed" { result["inputAttempted"] = json!(false); }
+    }
+    if result["status"] == "user_intervened" {
+        result["recoveryHint"] = json!("用户已接管。暂停桌面操作，勿换工具重试。用户继续后先重新观察窗口并核对已执行步骤。");
     }
     Ok(result)
 }
@@ -553,6 +567,10 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
             #[cfg(windows)]
             {
                 if let Err(e) = begin_mutating_desktop_action() {
+                    if let Some(snap) = state.as_mut() {
+                        snap.invalidated = Some(snapshot_invalidation("user_intervened", false).into());
+                        store_snapshot(&owner, bg, state);
+                    }
                     let msg = e.strip_prefix(USER_INTERVENED_PREFIX).unwrap_or(&e).to_string();
                     return Ok(json!({"status":"user_intervened","activated":false,"error":msg}));
                 }
@@ -570,6 +588,10 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                     Ok(r) => r,
                     Err(e) => {
                         if let Some(msg) = e.strip_prefix(USER_INTERVENED_PREFIX) {
+                            if let Some(snap) = state.as_mut() {
+                                snap.invalidated = Some(snapshot_invalidation("user_intervened", true).into());
+                                store_snapshot(&owner, bg, state);
+                            }
                             return Ok(json!({"status":"user_intervened","activated":false,"error":msg}));
                         }
                         return Err(e);
@@ -973,7 +995,26 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 let mut wait_failure: Option<String> = None;
                 for a in actions {
                     if a.action == "wait" {
-                        if let Err(e) = sleep_cancellable(Duration::from_millis(a.ms.unwrap_or(250))) {
+                        let duration = Duration::from_millis(a.ms.unwrap_or(250));
+                        let started = Instant::now();
+                        #[cfg(windows)]
+                        if actions.len() == 1 && request.feedback.as_deref() == Some("auto") && !bg
+                            && duration >= Duration::from_millis(1500) && request.image_id.is_none()
+                        {
+                            if let Some(s) = snap.filter(|s| request.snapshot_id.as_ref().is_none_or(|id| *id == s.id)
+                                && s.foreground.map(|f| f.0) == fg_hwnd) {
+                                match feedback::wait_for_report(s, duration) {
+                                    Ok(Some(report)) => {
+                                        wait_reports.push(report);
+                                        completed_waits += 1;
+                                        continue;
+                                    }
+                                    Err(e) => { wait_failure = Some(e); break; }
+                                    Ok(None) => {}
+                                }
+                            }
+                        }
+                        if let Err(e) = sleep_cancellable(duration.saturating_sub(started.elapsed())) {
                             wait_failure = Some(e);
                             break;
                         }
@@ -1034,6 +1075,8 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                         Ok(value) => result.as_object_mut().unwrap().extend(value.as_object().unwrap().clone()),
                         Err(e) => result["observationError"] = json!(e),
                     }
+                    #[cfg(windows)]
+                    feedback::attach_observation(&mut result, state.as_ref());
                     store_snapshot(&owner, bg, state);
                 }
                 return Ok(result);
@@ -1963,7 +2006,7 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
             let (status, error_out) = finalize_status_and_error(failure.clone(), attempted);
             let preserve_pre_input_snap = status == "not_executed" && completed == 0 && !attempted;
             if !preserve_pre_input_snap {
-                snap.invalidated = Some("动作已执行，请先观察新画面，不重放输入".into());
+                snap.invalidated = Some(snapshot_invalidation(status, attempted).into());
             }
             state = Some(snap);
             #[cfg(windows)]
@@ -2011,16 +2054,23 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 }
             };
 
-            // A single physical edit is eligible only if fast UIA verifies
-            // the value on the original editor. Otherwise capture as usual.
-            let single_edit = actions.len() == 1 && actions[0].action == "type"
+            // A short folded wait does not change the target of the preceding input.
+            // Retain visual context for open overlays and ambiguous physical clicks.
+            #[cfg(windows)]
+            let prior_order = state.as_ref().and_then(feedback::document_order);
+            #[cfg(windows)]
+            let single_click = !bg && real_actions_len == 1 && feedback::click_candidate(&actions[0]);
+            #[cfg(not(windows))]
+            let single_click = false;
+            let single_edit = real_actions_len == 1 && actions[0].action == "type"
                 && actions[0].clear == Some(true) && actions[0].submit != Some(true)
                 && actions[0].semantic_target.as_ref().is_some_and(|m| !m.runtime_id.is_empty());
             let use_elements_fb = !has_failure
                 && (request.feedback.as_deref() == Some("elements")
                     || (request.feedback.as_deref() == Some("auto")
                         && completed > 0
-                        && (all_semantic_verified || single_edit)
+                        && (all_semantic_verified || single_edit || single_click)
+                        && state.as_ref().is_some_and(|s| s.overlay_rect.is_none())
                         && frames.is_empty()
                         && foreground().ok().flatten() == pre_fg));
 
@@ -2034,6 +2084,7 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                     result["snapshotId"] = json!(pre_snap_id);
                 }
             } else if use_elements_fb {
+                let readback_started = Instant::now();
                 #[cfg(windows)]
                 if let (Some(wait_ms), Some(ep)) = (trailing_wait_absorbed_ms, last_real_epoch) {
                     let total_cap =
@@ -2071,6 +2122,9 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                     &mut result,
                     (request.feedback.as_deref() == Some("auto")).then_some(&actions),
                 );
+                // A failed auto readback falls back to capture within the same wait budget.
+                trailing_wait_pre_elapsed_ms = trailing_wait_pre_elapsed_ms
+                    .saturating_add(readback_started.elapsed().as_millis() as u64);
             }
             let needs_capture = !use_elements_fb || (request.feedback.as_deref() == Some("auto") && result["feedbackMode"] != "elements");
             if !preserve_pre_input_snap && needs_capture && status != "user_intervened"
@@ -2144,9 +2198,10 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 });
                 if result["status"] == "executed" && pre_snap_id != result["snapshotId"].as_str().unwrap_or("")
                     && result["snapshotId"].is_string() && result["observationError"].is_null()
-                    && actions[completed - 1].submit != Some(true)
+                    && real_actions_len > 0 && real_actions_len <= completed
+                    && actions[real_actions_len - 1].submit != Some(true)
                 {
-                    match focused.as_ref().and_then(|f| input_readback(&actions[completed - 1], f)) {
+                    match focused.as_ref().and_then(|f| input_readback(&actions[real_actions_len - 1], f)) {
                         Some(true) => result["inputVerification"] = json!("matched"),
                         Some(false) => {
                             result["inputVerification"] = json!("unconfirmed");
@@ -2180,6 +2235,12 @@ fn run_inner(owner: String, mut args: Value) -> Result<Value> {
                 pre_disabled_buttons.as_ref(),
                 state.as_ref(),
             );
+
+            #[cfg(windows)]
+            if !bg && pre_fg == after_fg && pre_snap_id != result["snapshotId"].as_str().unwrap_or("") {
+                feedback::attach_observation(&mut result, state.as_ref());
+                feedback::attach_action(&mut result, &actions, prior_order, state.as_ref());
+            }
 
             // Chrome × Jianlai Co-Op: emit reverse `handoff` when accepting/dismissing a dialog returns focus to Chrome!
             #[cfg(windows)]

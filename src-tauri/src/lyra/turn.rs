@@ -38,6 +38,8 @@ pub enum TurnEvent {
     AwaitingBackground { id: String, output: String, done: bool },
     /// 无工具回复的明确边界；后续等待/工具不能把已显示的答复折进过程。
     AnswerBoundary,
+    /// The user took control of the desktop. Yield without cancelling unrelated jobs.
+    DesktopPaused(&'static str),
     /// Some 给出真实等待对象，None 清除同一条状态。
     Waiting(Option<&'static str>),
     MessageEnd { usage: Value },
@@ -1104,10 +1106,21 @@ fn stalled_visual_result(result: &Value) -> bool {
             && result["details"]["delta"]["changed"] != true)
 }
 
+fn desktop_taken_over(result: &Value) -> bool {
+    matches!(result["toolName"].as_str(), Some("jianlai_act" | "jianlai_windows" | "jianlai"))
+        && result["details"]["status"] == "user_intervened"
+}
+
+const DESKTOP_PAUSED: &str = "检测到用户接管，已暂停桌面操作。继续后请先重新观察窗口并核对已执行步骤。";
+
 fn visual_recovery_advice(tool: &str, result: &Value) -> &'static str {
     let payload = extract_tool_payload(result);
-    if payload["loadingHint"]["needsApply"] == true {
+    if desktop_taken_over(result) {
+        DESKTOP_PAUSED
+    } else if payload["loadingHint"]["needsApply"] == true {
         "筛选与当前结果不一致，请核对查询或应用按钮，暂勿操作旧行。"
+    } else if payload["loadingHint"]["applyControlId"].is_number() {
+        "筛选区有可用按钮，先核对条件是否生效，勿重复点击。"
     } else if !payload["loadingHint"].is_null() {
         "存在加载信号，等待结果区出现新标识，勿重复触发。"
     } else if !payload["overlay"].is_null() || !payload["dialog"].is_null() {
@@ -1981,8 +1994,18 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     }));
                 }
             }
+            let takeover = results.iter().any(desktop_taken_over);
             for message in results {
                 s.history.record(message);
+            }
+            // Yield at the tool boundary, even when loop detection is disabled. A queued
+            // user message is handled normally at the beginning of the next iteration.
+            if takeover && pending_confirmation.is_none() {
+                if let Some(governor) = s.governor.as_mut() { governor.reset(); }
+                crate::lyra::provider::reset_response_state(&s.session_id);
+                if !s.steer.lock().unwrap().is_empty() { continue; }
+                on_event(TurnEvent::DesktopPaused(DESKTOP_PAUSED));
+                return TurnOutcome::default();
             }
             if let Some(action) = pending_confirmation {
                 crate::lyra::provider::reset_response_state(&s.session_id);
@@ -2126,7 +2149,7 @@ impl Drop for SpeculativePool {
 fn payload_is_soft_failure(val: &Value) -> bool {
     val.get("ok").and_then(Value::as_bool) == Some(false)
         || crate::lyra::tools::is_not_executed_error_payload(val)
-        || val.get("status").and_then(Value::as_str) == Some("needs_review")
+        || matches!(val.get("status").and_then(Value::as_str), Some("needs_review" | "user_intervened"))
 }
 
 fn outcome_is_soft_error(outcome: &ToolOutcome) -> bool {
@@ -2230,6 +2253,10 @@ fn resolve_chained_call(
 ) -> ChainedCallGate {
     if cancelled.load(Ordering::SeqCst) {
         return ChainedCallGate::HardBlocked(CANCELLED_TEXT.into());
+    }
+    if (requires_screen_lock(&calls[i].1, &calls[i].2) || matches!(calls[i].1.as_str(), "bash" | "bash_input"))
+        && results.iter().flatten().any(desktop_taken_over) {
+        return ChainedCallGate::HardBlocked(DESKTOP_PAUSED.into());
     }
     let dep_list = match &deps[i] {
         Err(error) => return ChainedCallGate::HardBlocked(error.clone()),
@@ -2460,6 +2487,7 @@ async fn run_tools_with_speculative(
                     }
                 }
             }
+            append_table_guidance(s, name, &mut outcome);
             note_project_hit(s, name, raw_args, &outcome);
             results[start] = Some(finish(id, name, outcome, on_event));
             if paused_confirmation.is_some() {
@@ -2685,7 +2713,7 @@ async fn run_tools_with_speculative(
                     Some((p, output)) = progress_rx.recv() => on_event(TurnEvent::ToolProgress { id: calls[p].0.clone(), output }),
                 }
             };
-            let Some((i, outcome)) = next else {
+            let Some((i, mut outcome)) = next else {
                 break;
             };
             if concurrency_slot(&calls[i].1) {
@@ -2698,6 +2726,7 @@ async fn run_tools_with_speculative(
                     output,
                 });
             }
+            append_table_guidance(s, &calls[i].1, &mut outcome);
             note_project_hit(s, &calls[i].1, &calls[i].2, &outcome);
             results[i] = Some(finish(&calls[i].0, &calls[i].1, outcome, on_event));
         }
@@ -2710,7 +2739,72 @@ async fn run_tools_with_speculative(
     (collected, paused_confirmation)
 }
 
+// Hints are attached only to a newly produced observation. Never infer a final
+// answer, force a stop or change sorting on the user's behalf.
+fn table_guidance(request: &str, evidence: &Value) -> Option<String> {
+    static LIMIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:(?:^|[^a-z0-9_])top|前)\s*([1-9][0-9]*)").unwrap()
+    });
+    let mut matches = LIMIT.captures_iter(request);
+    let digits = matches.next()?.get(1)?;
+    let count = digits.as_str().parse::<u64>().ok()?;
+    let suffix = request[digits.end()..].trim_start();
+    if matches.next().is_some()
+        || evidence["visibleFromRankOne"].as_u64()? < count
+        || suffix.starts_with(['%', '％', '天', '年', '周', '月', '页', '次', '行'])
+        || suffix
+            .strip_prefix('.')
+            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        || [
+            "逐月",
+            "每月",
+            "各月",
+            "分别",
+            "每个",
+            "每一",
+            "各自",
+            "对比",
+            "比较",
+            "per month",
+            "each month",
+        ]
+        .iter()
+        .any(|word| request.contains(word))
+    {
+        return None;
+    }
+    let mut hint = format!("表格已连续显示第 1 至 {count} 名。核对范围、筛选、排序箭头和所需列。若已覆盖全部要求，直接按当前顺序回答，保留页面状态，不另查反向榜单。");
+    if evidence["placeholders"] == true {
+        hint.push_str(" 表中有占位符，原样报告，不能推断为零或没有记录。");
+    }
+    Some(hint)
+}
 
+fn append_table_guidance(s: &Session, name: &str, outcome: &mut ToolOutcome) {
+    if name != "jianlai_act" || outcome.is_error {
+        return;
+    }
+    let Some(d) = outcome.details.as_ref() else {
+        return;
+    };
+    if d["status"] != "executed"
+        || !d["tableEvidence"].is_object()
+        || !d["loadingHint"].is_null()
+        || !d["archivedToolOutput"].is_null()
+        || !d["originalBytes"].is_null()
+        || !d["handoff"].is_null()
+        || d["inputVerification"] == "unconfirmed"
+    {
+        return;
+    }
+    let Some(idx) = s.last_user_index() else {
+        return;
+    };
+    let text = crate::lyra::history::text_content(&s.history.items()[idx]["content"]);
+    if let Some(text) = table_guidance(&text, &d["tableEvidence"]) {
+        outcome.content.push(json!({"type":"text", "text":text}));
+    }
+}
 
 fn note_project_hit(s: &Session, name: &str, args: &Value, outcome: &ToolOutcome) {
     if outcome.is_error || !matches!(name, "read" | "edit" | "write") {
@@ -3087,6 +3181,72 @@ pub(crate) mod tests {
             .filter(|message| message["role"] == "user")
             .filter_map(|message| message.pointer("/content/0/text").and_then(Value::as_str))
             .find(|text| text.contains(POLARIS_STATUS))
+    }
+
+    #[test]
+    fn automation_report_guidance_only_on_complete_rank_prefix() {
+        let facts = json!({"visibleFromRankOne":6,"placeholders":true});
+        for query in ["升序排列，取top5，不要用chrome", "top 5", "前5名"] {
+            let hint = table_guidance(query, &facts).unwrap();
+            assert!(hint.contains("不能推断为零") && hint.contains("保留页面状态"));
+        }
+        for query in [
+            "top10",
+            "每月 top5",
+            "前10名中的前5名",
+            "desktop5",
+            "top 5%",
+            "逐月取前5名",
+            "top5 和 top4",
+            "top5和top4",
+            "前5天",
+            "top 2.5%",
+        ] {
+            assert!(table_guidance(query, &facts).is_none(), "{query}");
+        }
+        let mut session = test_session(String::new(), std::env::temp_dir());
+        session
+            .history
+            .record(user_message("升序排列，取top5", &[]));
+        let history = session.history.items().to_vec();
+        let mut outcome = crate::lyra::tools::visual_outcome(
+            "jianlai_act",
+            json!({
+                "status":"executed","tableEvidence":facts, "loadingHint":{"needsApply":true}}),
+        );
+        append_table_guidance(&session, "jianlai_act", &mut outcome);
+        assert_eq!(outcome.content.len(), 1);
+        let mut ok = crate::lyra::tools::visual_outcome(
+            "jianlai_act",
+            json!({"status":"executed","tableEvidence":facts}),
+        );
+        append_table_guidance(&session, "jianlai_act", &mut ok);
+        assert_eq!(ok.content.len(), 2);
+        assert_eq!(session.history.items(), history.as_slice());
+    }
+
+    #[test]
+    fn automation_takeover_blocks_unlaunched_desktop_calls_including_unguarded_retries() {
+        let first = json!({"toolName":"jianlai_act","details":{"status":"user_intervened","completedActions":0,"inputAttempted":false}});
+        assert!(desktop_taken_over(&first));
+        assert!(payload_is_soft_failure(&first["details"]));
+        assert!(!desktop_taken_over(
+            &json!({"toolName":"read","details":{"status":"user_intervened"}})
+        ));
+        for name in ["jianlai_act", "jianlai_windows", "bash"] {
+            let calls = [
+                ("a".into(), "jianlai_act".into(), json!({})),
+                ("b".into(), name.into(), json!({"action":"activate"})),
+            ];
+            let gate = resolve_chained_call(
+                1,
+                &calls,
+                &[Ok(vec![]), Ok(vec![])],
+                &[Some(first.clone()), None],
+                &AtomicBool::new(false),
+            );
+            assert!(matches!(gate, ChainedCallGate::HardBlocked(e) if e == DESKTOP_PAUSED));
+        }
     }
 
     #[tokio::test]

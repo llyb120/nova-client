@@ -1330,6 +1330,8 @@ pub(super) fn capture(owner: &str, window_id: Option<u32>, monitor_id: Option<u3
                         patterns: item.patterns,
                         in_overlay: in_ov,
                         disabled: item.disabled,
+                        checked: item.checked,
+                        sort: item.sort,
                         is_plain_button: item.is_plain_button,
                     });
                     let mut body = item.role.clone();

@@ -385,6 +385,9 @@ fn turn_event_sink_with_permissions<'a>(
                 } }));
             }
         }
+        TurnEvent::DesktopPaused(message) => emit(&json!({ "type": "item", "item": {
+            "id": format!("desktop-paused-{agent_message_index}"), "type": "system", "message": message
+        } })),
         TurnEvent::Waiting(label) => emit(&json!({ "type": "item", "item": {
             "id": "task-wait", "type": "system", "level": "task-wait",
             "message": label.unwrap_or_default()
@@ -1223,12 +1226,15 @@ mod tests {
         sink(TurnEvent::AnswerBoundary);
         sink(TurnEvent::Waiting(Some("等待后台命令")));
         sink(TurnEvent::Waiting(None));
+        sink(TurnEvent::DesktopPaused("已暂停桌面操作"));
         let events = events.lock().unwrap();
         assert_eq!(events[1]["item"]["level"], "answer-boundary");
         assert_eq!(events[2]["item"]["id"], events[3]["item"]["id"]);
         assert_eq!(events[2]["item"]["level"], "task-wait");
         assert_eq!(events[2]["item"]["message"], "等待后台命令");
         assert_eq!(events[3]["item"]["message"], "");
+        assert_eq!(events[4]["item"]["type"], "system");
+        assert_eq!(events[4]["item"]["message"], "已暂停桌面操作");
     }
 
     #[test]

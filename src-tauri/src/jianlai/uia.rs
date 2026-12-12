@@ -6257,7 +6257,7 @@ mod tests {
     fn remounted_identity_rebinds_only_for_the_same_control() {
         let mut m: crate::jianlai::SemanticMeta = crate::jianlai::SemanticMeta {
             hwnd: 1, runtime_id: vec![42, 7], role: "按钮".into(), name: "Confirm".into(),
-            automation_id: String::new(), patterns: PAT_INVOKE, in_overlay: false, disabled: false, is_plain_button: true,
+            automation_id: String::new(), patterns: PAT_INVOKE, in_overlay: false, disabled: false, checked: None, sort: None, is_plain_button: true,
         };
         // Same name + same role under a fresh runtime id is the same button after a re-render.
         assert!(same_control_remounted(&m, &[42, 99], "Confirm", "按钮", ""));

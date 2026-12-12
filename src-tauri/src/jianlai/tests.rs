@@ -16,7 +16,7 @@ fn automation_input_readback_never_confirms_other_editors_or_masked_values() {
     assert_eq!(input_readback(&a, &f), None);
     a.semantic_target = Some(SemanticMeta {
         hwnd: 7, runtime_id: vec![2, 5], role: "edit".into(), name: "Query".into(),
-        automation_id: "q".into(), patterns: 0, in_overlay: false, disabled: false, is_plain_button: false,
+        automation_id: "q".into(), patterns: 0, in_overlay: false, disabled: false, checked: None, sort: None, is_plain_button: false,
     });
     assert_eq!(input_readback(&a, &f), Some(true));
     f.value = Some("tes".into());
@@ -1785,6 +1785,8 @@ fn r3_elements_remints_synchronized_snapshot_on_existing_state_with_window_and_f
                     patterns: uia::PAT_INVOKE,
                     in_overlay: false,
                     disabled: false,
+                    checked: None,
+                    sort: None,
                     is_plain_button: true,
                 }),
             },
@@ -4036,6 +4038,8 @@ fn j3_j5_j6_sparse_pane_ocr_occluded_auto_wgc_close_context_and_minted_scale() {
                     patterns: uia::PAT_INVOKE,
                     in_overlay: true,
                     disabled: false,
+                    checked: None,
+                    sort: None,
                     is_plain_button: true,
                 }),
                 in_overlay: true,
@@ -4738,7 +4742,7 @@ fn receipts_omit_routine_dispatched_clicks_and_keep_exceptions_and_readback() {
     bound.detail = Some("h0:k50000/p01x/Confirm".into());
     bound.semantic_target = Some(SemanticMeta {
         hwnd: 1, runtime_id: vec![1, 69], role: "按钮".into(), name: "Confirm".into(),
-        automation_id: String::new(), patterns: 1, in_overlay: false, disabled: false, is_plain_button: true,
+        automation_id: String::new(), patterns: 1, in_overlay: false, disabled: false, checked: None, sort: None, is_plain_button: true,
     });
     // Pre-dismiss preparation is emitted factually without `activation_unverified` or opaque `detail`.
     let mut predismissed = bare.clone();
@@ -4818,6 +4822,8 @@ fn factual_enabled_actions_matches_by_runtime_id_or_nearby_name_never_som_id() {
             patterns: 1,
             in_overlay: false,
             disabled,
+            checked: None,
+            sort: None,
             is_plain_button: true,
         }),
     };
@@ -5146,6 +5152,8 @@ fn accuracy_speed_settle_disabled_merge_ocr_gate_and_browser_nav_engagement() {
             patterns: 1,
             in_overlay: false,
             disabled,
+            checked: None,
+            sort: None,
             is_plain_button: true,
         }),
     };

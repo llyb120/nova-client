@@ -1539,6 +1539,8 @@ pub(super) fn resolve_live_target(
                         patterns: item.patterns,
                         in_overlay: item.in_overlay,
                         disabled: item.disabled,
+                        checked: item.checked,
+                        sort: item.sort,
                         is_plain_button: item.is_plain_button,
                     });
                     if let Some(sh) = shot {

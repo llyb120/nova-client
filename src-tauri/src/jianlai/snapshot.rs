@@ -794,6 +794,10 @@ pub(super) struct SemanticMeta {
     pub(super) in_overlay: bool,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) disabled: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) checked: Option<bool>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) sort: Option<&'static str>,
     #[allow(dead_code)]
     pub(super) is_plain_button: bool,
 }

@@ -1180,6 +1180,8 @@ pub(super) fn mint_uia_snapshot_with_geom(
                 patterns: item.patterns,
                 in_overlay: item.in_overlay,
                 disabled: item.disabled,
+                checked: item.checked,
+                sort: item.sort,
                 is_plain_button: item.is_plain_button,
             }),
         });
@@ -1557,6 +1559,8 @@ pub(super) fn elements(request: &Request, state: &mut Option<Snapshot>, owner: &
                 patterns: item.patterns,
                 in_overlay: item.in_overlay,
                 disabled: item.disabled,
+                checked: item.checked,
+                sort: item.sort,
                 is_plain_button: item.is_plain_button,
             }),
         });
@@ -1956,8 +1960,10 @@ pub(super) fn attach_elements_feedback(
             }
         }
         if let Some((minted, mut lines, diff)) = mint_uia_snapshot(owner, hwnd, bg, &report, state.as_ref()) {
-            if auto_actions.is_some() {
-                if lines.is_empty() || minted.controls.is_empty()
+            if let Some(actions) = auto_actions {
+                if actions.iter().any(|a| a.action == "click" && !feedback::verified_click(a, &minted))
+                    || feedback::has_busy_control(&minted)
+                    || lines.is_empty() || minted.controls.is_empty()
                     || (!bg && minted.foreground.map(|(h, _)| h) != Some(hwnd))
                 {
                     return;

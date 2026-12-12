@@ -340,6 +340,9 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                 "actionNotice",
                 "executedNotice",
                 "loadingHint",
+                "controlReadback",
+                "selectionHint",
+                "orderHint",
                 "recoveryHint",
                 "waitUntil",
                 "enabledActions",
@@ -529,6 +532,12 @@ fn slim_visual_details(details: Value) -> Value {
         "executedNotice",
         "enabledActions",
         "inputAttempted",
+        "inputVerification",
+        "loadingHint",
+        "controlReadback",
+        "selectionHint",
+        "orderHint",
+        "tableEvidence",
         "verification",
         "errorCode",
         "invalidationReason",
@@ -3189,7 +3198,19 @@ fn adaptive_visual_args(name: &str, args: &Value) -> Option<Value> {
         _ => return None,
     };
     let steps = args[list].as_array()?;
-    if steps.is_empty() || !steps.iter().all(|step| {
+    // Only the already foldable tail is transparent. An intervening wait can
+    // change the target of the next action and cannot be discarded.
+    let mut operations = steps.as_slice();
+    if name == "jianlai_act" && args["background"] != true {
+        if let [action, wait] = operations {
+            if wait[op] == "wait" && matches!(action[op].as_str(), Some("type" | "toggle" | "select" | "click"))
+                && wait["ms"].as_u64().unwrap_or(250) <= 1500
+            {
+                operations = &steps[..1];
+            }
+        }
+    }
+    if operations.is_empty() || !operations.iter().all(|step| {
         let numbered = step["id"].as_u64().is_some_and(|id| id > 0)
             && step.get("x").is_none() && step.get("y").is_none();
         match step[op].as_str() {
@@ -3197,6 +3218,10 @@ fn adaptive_visual_args(name: &str, args: &Value) -> Option<Value> {
             Some("click") if name == "browser_act" => numbered
                 && step["clicks"].as_u64().unwrap_or(1) == 1
                 && step["button"].as_str().unwrap_or("left") == "left",
+            Some("wait") if name == "jianlai_act" => steps.len() == 1 && args["background"] != true
+                && step["ms"].as_u64().is_some_and(|ms| ms >= 1500),
+            Some("click") if name == "jianlai_act" => numbered && operations.len() == 1
+                && args["background"] != true && step["button"].as_str().unwrap_or("left") == "left",
             Some("type") => numbered && step["submit"] != true,
             Some("toggle" | "select") if name == "jianlai_act" => numbered,
             Some("wait_until") if name == "jianlai_act" =>
@@ -3452,6 +3477,30 @@ mod tool_tests {
         assert_eq!(super::adaptive_visual_args("jianlai_act", &desktop).is_some(), cfg!(windows));
         assert!(super::adaptive_visual_args("jianlai_act",
             &json!({"feedback":"desktop","actions":desktop["actions"]})).is_none());
+    }
+
+    #[test]
+    fn automation_adaptive_desktop_waits_keep_the_original_actions() {
+        for a in [json!({"action":"type","id":75,"text":"USA","clear":true}), json!({"action":"click","id":93})] {
+            let raw = json!({"actions":[a, {"action":"wait","ms":800}]});
+            let adapted = super::adaptive_visual_args("jianlai_act", &raw);
+            assert_eq!(adapted.is_some(), cfg!(windows));
+            if let Some(live) = adapted {
+                assert_eq!(live["actions"], raw["actions"]);
+                assert_eq!(live["feedback"], "auto");
+            }
+        }
+        for raw in [
+            json!({"actions":[{"action":"click","x":30,"y":50},{"action":"wait","ms":800}]}),
+            json!({"actions":[{"action":"click","id":1,"button":"right"}]}),
+            json!({"actions":[{"action":"click","id":1},{"action":"wait","ms":800},{"action":"click","id":2}]}),
+            json!({"actions":[{"action":"type","id":1,"submit":true},{"action":"wait","ms":500}]}),
+            json!({"actions":[{"action":"wait","ms":100}]}),
+            json!({"feedback":"screenshot","actions":[{"action":"wait","ms":8000}]}),
+            json!({"background":true,"actions":[{"action":"wait","ms":6000}]}),
+        ] {
+            assert!(super::adaptive_visual_args("jianlai_act", &raw).is_none(), "{raw}");
+        }
     }
 
     #[test]
