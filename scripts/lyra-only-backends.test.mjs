@@ -20,7 +20,10 @@ for (const source of [lib, relay, remote, sdk]) {
 assert.doesNotMatch(lib, /AcpManager::new|CodexManager::new|CodexAdapter|pub (?:claude|codex|codexplus):/);
 assert.doesNotMatch(lib, /\b(?:cli_manager|codex_app_server|codex_radar)\b/);
 assert.match(lib, /AgentKind::Lyra => s\.lyra_enabled/);
-assert.match(lib, /AgentKind::Antigravity => s\.antigravity_enabled/);
+assert.match(lib, /AgentKind::Antigravity => !s\.simple_mode && s\.antigravity_enabled/);
+// The Codex TUI is a terminal preset. Legacy Codex agent sessions still require migration.
+assert.match(read('src-tauri/src/workspace_terminal.rs'), /TerminalMenuMode::Codex/);
+assert.doesNotMatch(lib, /AgentKind::Codex\b/);
 assert.match(lib, /if !t\.agent_kind\.is_supported\(\)/);
 assert.match(lib, /if !thread\.agent_kind\.is_supported\(\)[\s\S]*?编辑重发/);
 assert.doesNotMatch(sdk, /codex_launch|codex_app_server::(?:run|spawn_prompt)/);

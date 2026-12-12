@@ -38,8 +38,9 @@ export interface Worktree {
   branch: string;
 }
 
-/** 自定义终端菜单模式：自定义命令、Antigravity CLI 或 Devin CLI。 */
-export type TerminalMenuMode = "command" | "antigravity" | "devin";
+/** 自定义终端菜单模式：自定义命令或托管 CLI。 */
+export type TerminalCliKind = "antigravity" | "devin" | "codex";
+export type TerminalMenuMode = "command" | TerminalCliKind;
 
 /** 终端会话专属启动配置（由自定义终端菜单项写入）。 */
 export interface TerminalSessionConfig {
@@ -216,6 +217,7 @@ export interface ThreadMeta {
   agyConversationId?: string | null;
   /** 终端中绑定的 Devin CLI 会话 ID。 */
   devinSessionId?: string | null;
+  codexSessionId?: string | null;
   /** 会话树父节点：预检会话后的开发子会话会指向预检会话 */
   parentThreadId?: string | null;
   /** 普通 /stage 引用的源会话；用于导航显示 Stage 自己的会话名。 */
@@ -387,6 +389,7 @@ export interface Thread {
   agyConversationId?: string | null;
   /** 终端中绑定的 Devin CLI 会话 ID。 */
   devinSessionId?: string | null;
+  codexSessionId?: string | null;
   /** 会话树父节点：预检会话后的开发子会话会指向预检会话 */
   parentThreadId?: string | null;
   /** Stage 会话动态引用的源会话。 */
@@ -509,6 +512,7 @@ export interface Settings {
   claudePath: string;
   /** 仅 Lyra 本地 provider 连接设置，不启用独立后端。 */
   devinPath: string;
+  codexCliPath?: string;
   /** 空 = 自动查找 Windows 默认安装目录；支持安装目录、WorkBuddy.exe（仅定位内置 CLI）或内置 CodeBuddy CLI 路径。 */
   workbuddyPath: string;
   codexPath: string;

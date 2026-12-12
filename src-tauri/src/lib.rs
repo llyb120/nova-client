@@ -846,7 +846,7 @@ pub const EV_BACKENDS: &str = "backends:availability";
 
 /// 发布各后端 CLI 可用性（Lyra 内置始终可用；Antigravity/Devin 仅按 PATH 解析，零成本不拉起进程）。
 fn spawn_backend_availability_check(app: tauri::AppHandle) {
-    let (agy_program, devin_program) = {
+    let (agy_program, devin_program, codex_program) = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().unwrap();
         let agy_trimmed = s.antigravity_path.trim();
@@ -861,7 +861,7 @@ fn spawn_backend_availability_check(app: tauri::AppHandle) {
         } else {
             devin_trimmed.to_string()
         };
-        (agy, devin)
+        (agy, devin, s.codex_cli_path.clone())
     };
     let agy_available = acp::resolve_program_on_path(&agy_program).is_some();
     let devin_available = acp::resolve_program_on_path(&devin_program).is_some();
@@ -869,6 +869,7 @@ fn spawn_backend_availability_check(app: tauri::AppHandle) {
         ("lyra".to_string(), true),
         ("antigravity".to_string(), agy_available),
         ("devin".to_string(), devin_available),
+        ("codex".to_string(), workspace_terminal::codex::resolve_program(&codex_program).is_ok()),
     ]);
     *app.state::<AppState>().backend_availability.lock().unwrap() = result.clone();
     let _ = app.emit(EV_BACKENDS, json!({ "availability": result }));
@@ -1059,6 +1060,7 @@ fn thread_metas(state: &AppState) -> Vec<ThreadMeta> {
             terminal_config: t.terminal_config.clone(),
             agy_conversation_id: t.agy_conversation_id.clone(),
             devin_session_id: t.devin_session_id.clone(),
+            codex_session_id: t.codex_session_id.clone(),
             parent_thread_id: t.parent_thread_id.clone(),
             stage_source_thread_id: t.stage_source_thread_id.clone(),
             auto_scene: t.auto_scene.clone(),
@@ -2028,10 +2030,10 @@ async fn create_terminal_thread(
                 shell: String::new(),
                 args: Vec::new(),
             }
-        } else if cfg.mode == settings::TerminalMenuMode::Devin {
+        } else if matches!(cfg.mode, settings::TerminalMenuMode::Devin | settings::TerminalMenuMode::Codex) {
             threads::TerminalSessionConfig {
-                mode: settings::TerminalMenuMode::Devin,
-                bypass_permissions: cfg.bypass_permissions,
+                mode: cfg.mode,
+                bypass_permissions: cfg.mode == settings::TerminalMenuMode::Devin && cfg.bypass_permissions,
                 model: cfg.model.trim().to_string(),
                 agy_account_id: None,
                 unlock_region: false,
@@ -2072,6 +2074,7 @@ async fn create_terminal_thread(
         Some(custom) => custom.to_string(),
         None if is_antigravity_mode => "Antigravity".to_string(),
         None if is_devin_mode => "Devin".to_string(),
+        None if thread.terminal_config.as_ref().is_some_and(|cfg| cfg.mode == settings::TerminalMenuMode::Codex) => "Codex".to_string(),
         None => {
             let init_cmd = thread
                 .terminal_config
@@ -4701,6 +4704,7 @@ async fn apply_runtime_settings(
             settings.apply_context_retrieval_environment();
         }
         let devin_path_changed = s.devin_path != settings.devin_path;
+        let codex_cli_path_changed = s.codex_cli_path != settings.codex_cli_path;
         let restart_lyra = restart_all_agents
             || context_runtime_changed
             || auto_change_project_changed
@@ -4741,7 +4745,7 @@ async fn apply_runtime_settings(
             // 开关/token/地址变了：唤醒 host supervisor 立即断开重连或停掉。
             app.state::<starlink::StarlinkState>().host.notify_config_changed();
         }
-        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp, saved)
+        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed || codex_cli_path_changed, restart_relay, refresh_relay_models, headless, simple_mode_changed, mcp_visibility_changed, sync_automation_mcp, saved)
     };
     // 设置是跨机同步的一部分：本机前端和所有已接入的 Starlink 客户端都靠这个事件刷新。
     let _ = app.emit("settings:changed", &saved_settings);

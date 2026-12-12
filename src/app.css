@@ -2300,6 +2300,9 @@ button {
   flex-shrink: 0;
 }
 
+.thread-agent.codex-cli,
+.agent-badge.codex-cli,
+.terminal-menu-mode-btn.codex-cli.active,
 .thread-agent.codex,
 .agent-badge.codex {
   color: var(--blue);
@@ -2340,6 +2343,11 @@ button {
   color: var(--green, #38a169);
   border-color: color-mix(in srgb, var(--green, #38a169) 38%, transparent);
   background: color-mix(in srgb, var(--green, #38a169) 12%, transparent);
+}
+
+.cli-icon.codex-cli,
+.ctx-item svg.cli-icon.codex-cli {
+  color: var(--blue);
 }
 
 .cli-icon.antigravity-cli {
@@ -7681,14 +7689,13 @@ button {
   flex-shrink: 0;
 }
 
-.terminal-menu-head-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
+.terminal-menu-config .session-shortcut-head {
+  flex-wrap: wrap;
 }
 
+.terminal-menu-head-actions,
 .terminal-menu-mode-row {
+  flex-wrap: wrap;
   display: inline-flex;
   align-items: center;
   gap: 6px;

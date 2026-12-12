@@ -189,6 +189,7 @@ pub enum TerminalMenuMode {
     Command,
     Antigravity,
     Devin,
+    Codex,
 }
 
 impl TerminalMenuMode {
@@ -273,6 +274,8 @@ impl Default for TerminalMenuItem {
 pub struct Settings {
     /// Devin CLI 可执行文件名或绝对路径（默认 devin，依赖 PATH；同时用于终端 Devin CLI 与 Lyra 本地 Devin provider）。
     pub devin_path: String,
+    /// 仅供终端预设使用，不改变 Lyra 本地 Codex provider。
+    pub codex_cli_path: String,
     /// Lyra 本地 WorkBuddy provider 的安装目录或内置 CLI；空 = 自动发现。
     pub workbuddy_path: String,
     /// Windows 下为 agent shell 子进程注入无窗口 shim（保存后重启应用生效）
@@ -417,6 +420,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             devin_path: "devin".into(),
+            codex_cli_path: "codex".into(),
             workbuddy_path: String::new(),
             windows_shell_shim_enabled: false,
             powershell_utf8_enabled: true,

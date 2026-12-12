@@ -32,17 +32,17 @@ import {
   switchAntigravityAccount,
   syncAntigravityAccount,
 } from "../store";
-import { isScratch, setFileDropBlocked, threadBadgeInfo } from "../utils";
+import { isScratch, setFileDropBlocked, threadBadgeInfo, terminalCliLabel } from "../utils";
 import { groupedModelOptions, ModelPicker } from "./ConfigSelects";
 import {
   IconAntigravityCli,
+  IconTerminalKind,
   IconCheck,
   IconDevinCli,
   IconDownload,
   IconPencil,
   IconPlus,
   IconRefresh,
-  IconTerminal,
   IconTrash,
   IconUpload,
   IconX,
@@ -297,7 +297,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     (s?.terminalMenuItems ?? []).map((item) => ({
       id: item.id || newSessionShortcutId(),
       name: item.name ?? "",
-      mode: item.mode === "antigravity" ? "antigravity" : item.mode === "devin" ? "devin" : "command",
+      mode: item.mode ?? "command",
       bypassPermissions: item.bypassPermissions !== false,
       model: item.model ?? "",
       agyAccountId: item.agyAccountId ?? "",
@@ -307,6 +307,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       argsText: (item.args ?? []).join("\n"),
     })),
   );
+  const [codexCliPath, setCodexCliPath] = createSignal(s?.codexCliPath ?? "codex");
   const [devinPath, setDevinPath] = createSignal(s?.devinPath ?? "devin");
   const devinPathNeedsSave = () => (devinPath().trim() || "devin") !== (s?.devinPath?.trim() || "devin");
   const [workbuddyPath, setWorkbuddyPath] = createSignal(s?.workbuddyPath ?? "");
@@ -891,14 +892,15 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   const removeSessionShortcut = (index: number) => {
     setSessionShortcuts((current) => current.filter((_, itemIndex) => itemIndex !== index));
   };
-  const addTerminalMenuItem = () => {
+  const terminalMenuNames = { command: "", antigravity: "Antigravity", devin: "Devin", codex: "Codex" };
+  const addTerminalMenuItem = (mode: TerminalMenuMode) => {
     setTerminalMenuItems((current) => [
       ...current,
       {
         id: newSessionShortcutId(),
-        name: "",
-        mode: "command",
-        bypassPermissions: true,
+        name: terminalMenuNames[mode],
+        mode,
+        bypassPermissions: mode !== "codex",
         model: "",
         agyAccountId: "",
         unlockRegion: false,
@@ -908,39 +910,15 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       },
     ]);
   };
-  const addAntigravityMenuItem = () => {
-    setTerminalMenuItems((current) => [
-      ...current,
-      {
-        id: newSessionShortcutId(),
-        name: "Antigravity",
-        mode: "antigravity",
-        bypassPermissions: true,
-        model: "",
-        agyAccountId: "",
-        unlockRegion: false,
-        command: "",
-        shell: "",
-        argsText: "",
-      },
-    ]);
-  };
-  const addDevinMenuItem = () => {
-    setTerminalMenuItems((current) => [
-      ...current,
-      {
-        id: newSessionShortcutId(),
-        name: "Devin",
-        mode: "devin",
-        bypassPermissions: true,
-        model: "",
-        agyAccountId: "",
-        unlockRegion: false,
-        command: "",
-        shell: "",
-        argsText: "",
-      },
-    ]);
+  const switchTerminalMenuMode = (index: number, item: DraftTerminalMenuItem, mode: TerminalMenuMode) => {
+    if (item.mode === mode) return;
+    const defaultName = !item.name.trim() || item.name.trim() === terminalMenuNames[item.mode];
+    updateTerminalMenuItem(index, {
+      mode,
+      name: defaultName ? terminalMenuNames[mode] : item.name,
+      model: "",
+      bypassPermissions: mode !== "codex" && item.bypassPermissions,
+    });
   };
   const updateTerminalMenuItem = (
     index: number,
@@ -966,16 +944,15 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     terminalMenuItems()
       .map((item): TerminalMenuItem => {
         const isAgy = item.mode === "antigravity";
-        const isDevin = item.mode === "devin";
-        const isCli = isAgy || isDevin;
+        const isCli = item.mode !== "command";
         return {
           id: item.id || newSessionShortcutId(),
           name: item.name.trim(),
-          mode: isAgy ? "antigravity" : isDevin ? "devin" : "command",
-          bypassPermissions: item.bypassPermissions,
+          mode: item.mode,
+          bypassPermissions: item.mode !== "codex" && item.bypassPermissions,
           model: isCli ? item.model.trim() : "",
           agyAccountId: isAgy && item.agyAccountId ? item.agyAccountId : undefined,
-          unlockRegion: item.unlockRegion ? true : undefined,
+          unlockRegion: (isAgy || !isCli) && item.unlockRegion ? true : undefined,
           command: isCli ? "" : item.command.replace(/\r\n/g, "\n").trimEnd(),
           shell: isCli ? "" : item.shell.trim(),
           args: isCli ? [] : item.argsText.split(/\r?\n/).filter((arg) => arg.length > 0),
@@ -1150,6 +1127,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     // 保留本地 provider 连接参数；独立 ACP/app-server 设置不再暴露。
     claudePath: state.settings?.claudePath ?? s?.claudePath ?? "claude-agent-acp",
     devinPath: devinPath().trim() || "devin",
+    codexCliPath: codexCliPath().trim() || "codex",
     workbuddyPath: workbuddyPath().trim(),
     codexPath: state.settings?.codexPath ?? s?.codexPath ?? "codex",
     windowsShellShimEnabled: windowsShellShimEnabled(),
@@ -1550,7 +1528,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       terminalMenuItems().some(
         (item) =>
           !item.name.trim() &&
-          (item.mode === "antigravity" || item.command.trim() || item.shell.trim() || item.argsText.trim()),
+          (item.mode !== "command" || item.command.trim() || item.shell.trim() || item.argsText.trim()),
       )
     ) {
       setTab("general");
@@ -2088,38 +2066,53 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   <div class="session-shortcut-copy">
                     <div class="field-label">自定义终端菜单</div>
                     <div class="field-hint">
-                      在侧边栏右键菜单的「新终端」下方追加快捷入口。可选「反重力 CLI」、「Devin CLI」（自带系统代理、Bypass 模式与世界线/标题/恢复联动）或自定义命令。
+                      在侧边栏右键菜单的「新终端」下方追加快捷入口。反重力 CLI、Devin CLI 和 Codex CLI 支持对话世界线、标题同步和会话恢复。
                     </div>
                   </div>
                   <div class="terminal-menu-head-actions">
                     <button
                       type="button"
                       class="btn secondary session-shortcut-add"
-                      onClick={addAntigravityMenuItem}
+                      onClick={() => addTerminalMenuItem("antigravity")}
                     >
                       + 反重力 CLI
                     </button>
                     <button
                       type="button"
                       class="btn secondary session-shortcut-add"
-                      onClick={addDevinMenuItem}
+                      onClick={() => addTerminalMenuItem("devin")}
                     >
                       + Devin CLI
                     </button>
                     <button
                       type="button"
                       class="btn secondary session-shortcut-add"
-                      onClick={addTerminalMenuItem}
+                      onClick={() => addTerminalMenuItem("codex")}
+                    >
+                      + Codex CLI
+                    </button>
+                    <button
+                      type="button"
+                      class="btn secondary session-shortcut-add"
+                      onClick={() => addTerminalMenuItem("command")}
                     >
                       添加菜单
                     </button>
                   </div>
                 </div>
+                <Show when={terminalMenuItems().some((item) => item.mode === "codex")}>
+                  <label class="field">
+                    <span class="field-label">Codex CLI 路径（所有 Codex 终端共用）</span>
+                    <input class="field-input" value={codexCliPath()} placeholder="codex"
+                      onInput={(e) => setCodexCliPath(e.currentTarget.value)} />
+                    <span class="field-hint">默认从 PATH 查找，也可指定可执行文件路径。需要支持 --remote 和 --remote-auth-token-env 的版本。</span>
+                  </label>
+                </Show>
                 <Show
                   when={terminalMenuItems().length > 0}
                   fallback={
                     <div class="session-shortcut-empty">
-                      暂无自定义终端菜单，点击右上角添加「反重力 CLI」、「Devin CLI」或自定义终端命令（如 Claude Code、Codex、开发服务等）。
+                      点击右上角添加 CLI 快捷入口或自定义终端命令。
                     </div>
                   }
                 >
@@ -2132,13 +2125,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                               class="field-input"
                               type="text"
                               value={item().name}
-                              placeholder={
-                                item().mode === "antigravity"
-                                  ? "菜单名称，如 Antigravity"
-                                  : item().mode === "devin"
-                                    ? "菜单名称，如 Devin"
-                                    : "菜单名称，如 Claude Code"
-                              }
+                              placeholder={"菜单名称，如 " + (terminalMenuNames[item().mode] || "Claude Code")}
                               aria-label="自定义终端菜单名称"
                               onInput={(e) =>
                                 updateTerminalMenuItem(index, { name: e.currentTarget.value })
@@ -2177,51 +2164,42 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                             </div>
                           </div>
                           <div class="terminal-menu-mode-row" role="group" aria-label="终端菜单启动方式">
-                            <button
-                              type="button"
-                              class={["terminal-menu-mode-btn", { active: item().mode === "command" }]}
-                              aria-pressed={item().mode === "command" ? "true" : "false"}
-                              onClick={() => updateTerminalMenuItem(index, { mode: "command" })}
-                            >
-                              <IconTerminal size={12} />
-                              <span>自定义命令</span>
-                            </button>
-                            <button
-                              type="button"
-                              class={["terminal-menu-mode-btn antigravity-cli", { active: item().mode === "antigravity" }]}
-                              aria-pressed={item().mode === "antigravity" ? "true" : "false"}
-                              onClick={() =>
-                                updateTerminalMenuItem(index, {
-                                  mode: "antigravity",
-                                  name: !item().name.trim() || item().name.trim() === "Devin" ? "Antigravity" : item().name,
-                                })
-                              }
-                            >
-                              <IconAntigravityCli size={12} class="cli-icon antigravity-cli" />
-                              <span>反重力 CLI</span>
-                            </button>
-                            <button
-                              type="button"
-                              class={["terminal-menu-mode-btn devin-cli", { active: item().mode === "devin" }]}
-                              aria-pressed={item().mode === "devin" ? "true" : "false"}
-                              onClick={() =>
-                                updateTerminalMenuItem(index, {
-                                  mode: "devin",
-                                  name: !item().name.trim() || item().name.trim() === "Antigravity" ? "Devin" : item().name,
-                                })
-                              }
-                            >
-                              <IconDevinCli size={12} class="cli-icon devin-cli" />
-                              <span>Devin CLI</span>
-                            </button>
+                            <For each={["command", "antigravity", "devin", "codex"] as const}>
+                              {(mode) => (
+                                <button
+                                  type="button"
+                                  class={["terminal-menu-mode-btn", mode + "-cli", { active: item().mode === mode }]}
+                                  aria-pressed={item().mode === mode ? "true" : "false"}
+                                  onClick={() => switchTerminalMenuMode(index, item(), mode)}
+                                >
+                                  <IconTerminalKind kind={mode} size={12} class={"cli-icon " + mode + "-cli"} />
+                                  <span>{terminalCliLabel(mode) ?? "自定义命令"}</span>
+                                </button>
+                              )}
+                            </For>
                           </div>
+                          <Show when={item().mode === "codex"}>
+                            <div class="terminal-menu-agy-box">
+                              <label class="terminal-menu-agy-model">
+                                <span class="terminal-menu-agy-model-label">启动模型（--model）</span>
+                                <input
+                                  class="field-input"
+                                  aria-label="Codex CLI 启动模型"
+                                  placeholder="留空跟随 Codex 默认模型"
+                                  value={item().model}
+                                  onInput={(e) => updateTerminalMenuItem(index, { model: e.currentTarget.value })}
+                                />
+                              </label>
+                              <div class="field-hint">使用 Codex 本机登录和权限设置。首次启动时请在终端完成登录或目录信任确认。</div>
+                            </div>
+                          </Show>
                           <Show
                             when={item().mode === "antigravity"}
                             fallback={
                               <Show
                                 when={item().mode === "devin"}
                                 fallback={
-                                  <>
+                                  <Show when={item().mode === "command"}>
                                     <textarea
                                       class="field-input"
                                       rows={2}
@@ -2257,7 +2235,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                         />
                                       </div>
                                     </details>
-                                  </>
+                                  </Show>
                                 }
                               >
                                 <div class="terminal-menu-agy-box">
@@ -2415,7 +2393,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                               </div>
                             </div>
                           </Show>
-                          <Show when={item().mode !== "devin"}>
+                          <Show when={item().mode === "antigravity" || item().mode === "command"}>
                             <div class="terminal-menu-agy-box">
                               <label class="terminal-menu-agy-toggle">
                                 <input
@@ -4187,16 +4165,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                             </span>
                             <span class={`thread-agent ${badge().cls}`} title={badge().title}>
                               <Show when={t.terminalThread}>
-                                <Show
-                                  when={badge().cliKind === "antigravity"}
-                                  fallback={
-                                    <Show when={badge().cliKind === "devin"} fallback={<IconTerminal size={11} />}>
-                                      <IconDevinCli size={11} />
-                                    </Show>
-                                  }
-                                >
-                                  <IconAntigravityCli size={11} />
-                                </Show>
+                                <IconTerminalKind kind={badge().cliKind} size={11} />
                               </Show>
                               <span>{badge().label}</span>
                             </span>

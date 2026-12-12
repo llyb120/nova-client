@@ -519,13 +519,13 @@ test("background fallback dispatch pastes Antigravity images natively and degrad
   }
 });
 
-test("Devin CLI waits for startup readiness and supports mid-turn steer dispatch", async () => {
-  const tid = "term-devin-startup-steer";
+for (const kind of ["devin", "codex"]) test(`${kind} CLI waits for startup readiness and supports mid-turn steer dispatch`, async () => {
+  const tid = `term-${kind}-startup-steer`;
   mod.sentInputs.length = 0;
 
   try {
-    // 1. Cold start: Devin CLI not ready yet -> queued prompt must wait.
-    mod.setFakeTabCli("devin", false);
+    // A queued prompt must wait for CLI readiness.
+    mod.setFakeTabCli(kind, false);
     mod.setState((s) => {
       s.running[tid] = false;
     });
@@ -534,8 +534,8 @@ test("Devin CLI waits for startup readiness and supports mid-turn steer dispatch
     await new Promise(setImmediate);
     assert.equal(mod.sentInputs.length, 0);
 
-    // Once ACP ready fires, queued prompt dispatches cleanly with normal submit.
-    mod.setFakeTabCli("devin", true);
+    // Once ready, dispatch with normal submit.
+    mod.setFakeTabCli(kind, true);
     mod.flush();
     await new Promise(setImmediate);
     await new Promise(setImmediate);
@@ -544,7 +544,7 @@ test("Devin CLI waits for startup readiness and supports mid-turn steer dispatch
       [{ payload: "只看最近一个commit就可以了", submit: true }],
     );
 
-    // 2. While Devin is running, explicit mid-turn steer dispatches with submit="steer".
+    // Explicit mid-turn steer dispatches with submit="steer".
     mod.setState((s) => {
       s.running[tid] = true;
     });
