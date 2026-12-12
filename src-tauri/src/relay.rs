@@ -2770,13 +2770,8 @@ impl RelayManager {
         if ops.len() == 1 {
             self.emit_update(&thread_id, ops.into_iter().next().unwrap());
         } else {
-            // 同 emit_update：只给前台会话推批。后台会话已落库，切回时快照补齐。
-            let active = {
-                let state = self.app.state::<AppState>();
-                let a = state.active_thread.lock().unwrap();
-                a.as_deref() == Some(thread_id.as_str())
-            };
-            if active {
+            // 同 emit_update：只给前台（本机或 Starlink 在线客户端）正在查看的会话推批。
+            if crate::is_thread_observed(&self.app, thread_id.as_str()) {
                 let _ = self
                     .app
                     .emit(EV_UPDATE, json!({ "threadId": thread_id, "ops": ops }));
@@ -2948,15 +2943,9 @@ impl RelayManager {
     }
 
     fn emit_update(&self, thread_id: &str, op: Value) {
-        // 同 acp.rs：只给前台正在查看的会话推流。漫游 guest 多开会话时，后台会话的
-        // 增量若也广播到 WebView 只会被前端丢弃却仍全量反序列化，徒增 WebView2 内存压力。
-        // 增量已落库，切回时经 get_thread 快照补齐。
-        {
-            let state = self.app.state::<AppState>();
-            let active = state.active_thread.lock().unwrap();
-            if active.as_deref() != Some(thread_id) {
-                return;
-            }
+        // 同 acp.rs：只给前台（本机或 Starlink 在线客户端）正在查看的会话推流。
+        if !crate::is_thread_observed(&self.app, thread_id) {
+            return;
         }
         let _ = self
             .app

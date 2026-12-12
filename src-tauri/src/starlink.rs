@@ -80,7 +80,6 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "clipboard_file_paths",
     "read_local_attachment",
     "open_url",
-    "report_activity",
     "take_restore_thread",
     "signature_pending",
     "meteor_set_shortcut_recording",
@@ -449,6 +448,11 @@ impl StarlinkClient {
         // 需要落到 B 的两项（图片资源地址、版本号）分别由 coreShim / appShim 单独接管。
         if cmd.starts_with("plugin:") || LOCAL_ONLY_COMMANDS.contains(&cmd.as_str()) {
             return Err(invoke);
+        }
+        // `report_activity` 需要转发给目标机以开启对应会话的实时推流，同时也顺带刷新本机活跃时间戳。
+        if cmd == "report_activity" {
+            *invoke.message.webview_ref().state::<crate::AppState>().last_activity_ms.lock().unwrap() =
+                crate::threads::now_ms();
         }
         // 激活状态下绝不在 A 机悄悄执行远端命令：重连中直接拒绝，避免动到本机文件/会话。
         let Some(out) = self.session_out() else {
@@ -824,6 +828,8 @@ pub struct StarlinkHost {
     channel_batches: Mutex<HashMap<String, ChannelBatchBuf>>,
     events: Mutex<HashMap<String, EventSub>>,
     clients: Mutex<HashMap<String, ClientCaps>>,
+    /// 每个在线 Starlink 客户端当前打开的会话 ID：用于流式输出门控放行，且不覆盖本机主窗口的 active_thread。
+    client_active_threads: Mutex<HashMap<String, String>>,
     next_channel: AtomicU32,
 }
 
@@ -839,12 +845,45 @@ impl StarlinkHost {
             channel_batches: Mutex::new(HashMap::new()),
             events: Mutex::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),
+            client_active_threads: Mutex::new(HashMap::new()),
             next_channel: AtomicU32::new(SYNTHETIC_CHANNEL_BASE),
         }
     }
 
     pub fn notify_config_changed(&self) {
         self.notify.notify_one();
+    }
+
+    fn set_client_active_thread(&self, client_id: &str, thread_id: Option<&str>) {
+        if client_id.is_empty() {
+            return;
+        }
+        let mut active = self.client_active_threads.lock().unwrap();
+        match thread_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                active.insert(client_id.to_string(), id.to_string());
+            }
+            None => {
+                active.remove(client_id);
+            }
+        }
+    }
+
+    pub fn is_thread_active_on_any_client(&self, thread_id: &str) -> bool {
+        self.client_active_threads
+            .lock()
+            .unwrap()
+            .values()
+            .any(|id| id == thread_id)
+    }
+
+    pub fn any_active_client_thread(&self) -> Option<String> {
+        self.client_active_threads
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .cloned()
     }
 
     fn status(&self, app: &AppHandle) -> HostStatus {
@@ -1070,6 +1109,7 @@ impl StarlinkHost {
             clients.len()
         };
         self.channel_batches.lock().unwrap().remove(client_id);
+        self.client_active_threads.lock().unwrap().remove(client_id);
         self.channels.lock().unwrap().retain(|_, binding| binding.client_id != client_id);
         let stale: Vec<String> = {
             let mut events = self.events.lock().unwrap();
@@ -1179,6 +1219,7 @@ impl StarlinkHost {
         *self.conn.lock().unwrap() = None;
         self.relay_binary.store(false, Ordering::Relaxed);
         self.clients.lock().unwrap().clear();
+        self.client_active_threads.lock().unwrap().clear();
         self.channels.lock().unwrap().clear();
         self.channel_batches.lock().unwrap().clear();
         let stale: Vec<EventSub> = self.events.lock().unwrap().drain().map(|(_, sub)| sub).collect();
@@ -1240,6 +1281,26 @@ impl StarlinkHost {
                                     }
                                 }
                                 "invoke" => {
+                                    // `report_activity` 同步内联处理：
+                                    //   1) 严格保证先于紧随其后的 `send_prompt` / `get_thread_view` 生效，绝不竞态丢首段流式输出；
+                                    //   2) 按 clientId 独立登记在 `client_active_threads`，不覆盖本机主窗口的 `active_thread`；
+                                    //   3) 同步刷新目标机 `last_activity_ms`，防止静默更新在远端对话期间重启目标机。
+                                    if frame.get("cmd").and_then(Value::as_str) == Some("report_activity") {
+                                        let client_id = frame.get("clientId").and_then(Value::as_str).unwrap_or_default();
+                                        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                                        let thread_id = frame
+                                            .get("payload")
+                                            .and_then(|p| p.get("threadId").or_else(|| p.get("thread_id")))
+                                            .and_then(Value::as_str);
+                                        self.set_client_active_thread(client_id, thread_id);
+                                        *app.state::<crate::AppState>().last_activity_ms.lock().unwrap() =
+                                            crate::threads::now_ms();
+                                        let _ = self.send(
+                                            client_id,
+                                            json!({"op": "invoke.res", "id": id, "ok": true, "kind": "json", "data": "null"}),
+                                        );
+                                        continue;
+                                    }
                                     let host = self.clone();
                                     let app = app.clone();
                                     tauri::async_runtime::spawn(async move {
@@ -2552,9 +2613,32 @@ mod tests {
         ] {
             assert!(LOCAL_ONLY_COMMANDS.contains(&cmd), "{cmd} 必须留在 A 本机");
         }
-        // 目录浏览必须在目标机上跑，其余业务命令全部转发。
+        // 目录浏览与活跃会话上报必须在目标机生效，其余业务命令全部转发。
         assert!(!LOCAL_ONLY_COMMANDS.contains(&"starlink_browse_dir"));
+        assert!(!LOCAL_ONLY_COMMANDS.contains(&"report_activity"));
         assert!(!LOCAL_ONLY_COMMANDS.contains(&"get_status"));
+    }
+
+    #[test]
+    fn client_active_threads_track_per_client_and_clear() {
+        let host = StarlinkHost::new();
+        assert!(!host.is_thread_active_on_any_client("t-1"));
+        host.set_client_active_thread("c-1", Some("t-1"));
+        host.set_client_active_thread("c-2", Some("t-2"));
+        assert!(host.is_thread_active_on_any_client("t-1"));
+        assert!(host.is_thread_active_on_any_client("t-2"));
+        assert!(!host.is_thread_active_on_any_client("t-3"));
+
+        // c-1 切换到 t-3，不应影响 c-2 对 t-2 的流式观察。
+        host.set_client_active_thread("c-1", Some("t-3"));
+        assert!(!host.is_thread_active_on_any_client("t-1"));
+        assert!(host.is_thread_active_on_any_client("t-2"));
+        assert!(host.is_thread_active_on_any_client("t-3"));
+
+        // 退出会话页（None）时移除。
+        host.set_client_active_thread("c-1", None);
+        assert!(!host.is_thread_active_on_any_client("t-3"));
+        assert_eq!(host.any_active_client_thread().as_deref(), Some("t-2"));
     }
 
     #[test]

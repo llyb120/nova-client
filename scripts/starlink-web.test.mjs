@@ -99,8 +99,27 @@ async function loadEnvModule() {
   return import(dataUrl);
 }
 
+async function loadWebLocalCommandsModule() {
+  const result = await build({
+    entryPoints: [path.resolve("src/starlink/webLocalCommands.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+  });
+  const code = result.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
+  return import(dataUrl);
+}
+
 const mod = await loadWebClientModule();
 const envMod = await loadEnvModule();
+const webLocalMod = await loadWebLocalCommandsModule();
+
+test("report_activity is forwarded to Host so streaming updates stay enabled", () => {
+  assert.equal(webLocalMod.isWebLocalCommand("report_activity"), false);
+  assert.equal(webLocalMod.isWebLocalCommand("starlink_status"), true);
+});
 
 test("deriveWebStarlinkBaseUrl preserves reverse-proxy subpath prefixes", () => {
   assert.equal(envMod.deriveWebStarlinkBaseUrl("https://relay.example.com", "/starlink/"), "https://relay.example.com");

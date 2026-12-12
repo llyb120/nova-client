@@ -27,7 +27,6 @@ export const WEB_LOCAL_COMMANDS = new Set([
   "clipboard_file_paths",
   "read_local_attachment",
   "open_url",
-  "report_activity",
   "take_restore_thread",
   "signature_pending",
   "meteor_set_shortcut_recording",
@@ -144,7 +143,6 @@ export async function invokeWebLocalCommand<T = unknown>(
     case "start_window_drag":
     case "show_main_window":
     case "set_window_layout":
-    case "report_activity":
     case "meteor_set_shortcut_recording":
     default:
       return undefined as T;

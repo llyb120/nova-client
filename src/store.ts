@@ -4017,8 +4017,9 @@ export async function initStore() {
   void refreshAchievements();
   void refreshRoamingFolders();
 
-  // Starlink 重连恢复：断线期间的事件全丢了，静默重拉一次清单类数据。
+  // Starlink 重连恢复：断线期间的事件全丢了，重新上报当前活跃会话恢复推流并静默重拉清单类数据。
   onStarlinkReconnected(() => {
+    reportActivity(true);
     void api.getSettings().then(applySettingsFromBackend).catch(() => {});
     void refreshThreads().catch(() => {});
     void refreshProjects().catch(() => {});

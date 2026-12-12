@@ -1089,12 +1089,8 @@ impl LyraRuntime {
         };
         // 后台不推高频文本和工具增量。请求结算与 Turn 每次只发小量数据，切回时无需等下一次请求。
         let always = matches!(op["t"].as_str(), Some("plan" | "usage")) || op["item"]["type"] == "turn";
-        if !always {
-            let state = self.app.state::<AppState>();
-            let active = state.active_thread.lock().unwrap();
-            if active.as_deref() != Some(thread_id) {
-                return Ok(());
-            }
+        if !always && !crate::is_thread_observed(&self.app, thread_id) {
+            return Ok(());
         }
         self.app.emit(
             EV_UPDATE,

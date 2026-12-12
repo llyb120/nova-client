@@ -2450,6 +2450,18 @@ fn report_activity(state: State<'_, AppState>, thread_id: Option<String>) {
     *state.active_thread.lock().unwrap() = thread_id;
 }
 
+/// 判断会话当前是否正在前台被查看（本机主窗口或任意在线 Starlink 客户端）。
+/// 后台未查看的会话屏蔽高频文本/工具增量以节省开销；只要任一端在查看就必须放行，
+/// 避免本机与其他 Starlink 客户端互相遮断流式输出。
+pub(crate) fn is_thread_observed(app: &tauri::AppHandle, thread_id: &str) -> bool {
+    let state = app.state::<AppState>();
+    if state.active_thread.lock().unwrap().as_deref() == Some(thread_id) {
+        return true;
+    }
+    app.try_state::<starlink::StarlinkState>()
+        .is_some_and(|sl| sl.host.is_thread_active_on_any_client(thread_id))
+}
+
 /// 前端在可靠主题已经写入 DOM 后调用；窗口此前始终隐藏，避免启动时露出默认底色。
 #[tauri::command]
 fn show_main_window(app: tauri::AppHandle) {

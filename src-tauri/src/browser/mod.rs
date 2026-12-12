@@ -264,6 +264,10 @@ pub async fn chrome_browser_ui(
         .lock()
         .unwrap()
         .clone()
+        .or_else(|| {
+            app.try_state::<crate::starlink::StarlinkState>()
+                .and_then(|sl| sl.host.any_active_client_thread())
+        })
         .ok_or("请先打开会话")?;
     let root = state
         .store

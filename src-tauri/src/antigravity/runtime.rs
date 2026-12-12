@@ -2880,12 +2880,8 @@ impl AntigravityRuntime {
         // 与 LyraRuntime 一致：高频文本/工具增量仅推给前台当前会话，plan/usage/turn 始终推送。
         let always = matches!(op["t"].as_str(), Some("plan" | "usage"))
             || op["item"]["type"] == "turn";
-        if !always {
-            let state = self.app.state::<AppState>();
-            let active = state.active_thread.lock().unwrap();
-            if active.as_deref() != Some(thread_id) {
-                return Ok(());
-            }
+        if !always && !crate::is_thread_observed(&self.app, thread_id) {
+            return Ok(());
         }
         self.app
             .emit(EV_UPDATE, json!({ "threadId": thread_id, "op": op }))
