@@ -65,7 +65,25 @@ export function isCookieAuthWebHost(): boolean {
   return meta?.trim().toLowerCase() === "cookie";
 }
 
-/** 默认中转站地址：在浏览器托管时优先回退当前站点 origin。 */
+/**
+ * 根据浏览器当前页面位置推导同源中转站根地址：
+ *   - `https://host/starlink/` → `https://host`
+ *   - `https://host/nova/starlink/` → `https://host/nova`（兼容子路径反代，保证 WS 连向 `/nova/v2/starlink/client`）
+ *   - 独立托管路径 `/` → `https://host`
+ */
+export function deriveWebStarlinkBaseUrl(origin: string, pathname: string): string {
+  const cleanOrigin = origin.trim().replace(/\/+$/, "");
+  if (!cleanOrigin) return "";
+  const normalizedPath = pathname || "/";
+  const match = normalizedPath.match(/^(.*)\/starlink(?:\/.*)?$/i);
+  if (match) {
+    const prefix = (match[1] || "").replace(/\/+$/, "");
+    return prefix ? `${cleanOrigin}${prefix}` : cleanOrigin;
+  }
+  return cleanOrigin;
+}
+
+/** 默认中转站地址：在浏览器托管时优先回退当前站点（保留反向代理子路径前缀）。 */
 export function defaultWebStarlinkServer(): string {
   if (typeof window === "undefined") return "";
   const injected = (window as unknown as { __NOVA_STARLINK_DEFAULT_SERVER__?: string }).__NOVA_STARLINK_DEFAULT_SERVER__;
@@ -75,7 +93,7 @@ export function defaultWebStarlinkServer(): string {
     : null;
   if (meta?.trim()) return meta.trim().replace(/\/+$/, "");
   if (window.location.protocol === "http:" || window.location.protocol === "https:") {
-    return window.location.origin.replace(/\/+$/, "");
+    return deriveWebStarlinkBaseUrl(window.location.origin, window.location.pathname);
   }
   return "";
 }

@@ -354,6 +354,10 @@ function escapeHtml(value) {
     .replace(/>/g, "&gt;");
 }
 
+function rewriteHtmlRootAssetPaths(html) {
+  return String(html).replace(/(\b(?:src|href)\s*=\s*["'])\/([^/"'<>\s][^"'<>]*)(["'])/gi, "$1./$2$3");
+}
+
 function injectMetaTags(html, tags) {
   const snippet = tags.filter(Boolean).join("\n    ");
   if (!snippet) return html;
@@ -551,7 +555,8 @@ export function createStarlinkRelayServer(options = {}) {
     }
 
     if (pathname === mountPath) {
-      res.writeHead(302, { Location: `${mountPath}/${parsedUrl.search}` });
+      const leaf = mountPath.split("/").filter(Boolean).pop() || "starlink";
+      res.writeHead(302, { Location: `${leaf}/${parsedUrl.search}` });
       res.end();
       return;
     }
@@ -603,7 +608,7 @@ export function createStarlinkRelayServer(options = {}) {
           return;
         }
         res.writeHead(303, {
-          Location: `${mountPath}/`,
+          Location: "./",
           "Set-Cookie": cookie,
           "Cache-Control": "no-store",
         });
@@ -620,7 +625,7 @@ export function createStarlinkRelayServer(options = {}) {
     if (queryToken && (pathname === `${mountPath}/` || pathname === `${mountPath}/index.html`)) {
       parsedUrl.searchParams.delete("token");
       const restQuery = parsedUrl.searchParams.toString();
-      const target = restQuery ? `${mountPath}/?${restQuery}` : `${mountPath}/`;
+      const target = restQuery ? `./?${restQuery}` : "./";
       res.writeHead(302, {
         Location: target,
         "Set-Cookie": formatAuthCookie(queryToken, secure, false),
@@ -668,7 +673,7 @@ export function createStarlinkRelayServer(options = {}) {
       const asset = await requestHostWebAsset(host, assetPath);
       const isHtml = asset.mime.toLowerCase().startsWith("text/html");
       if (isHtml) {
-        const html = injectMetaTags(asset.bytes.toString("utf8"), [
+        const html = injectMetaTags(rewriteHtmlRootAssetPaths(asset.bytes.toString("utf8")), [
           `<meta name="nova-starlink-auth" content="cookie" />`,
         ]);
         const buf = Buffer.from(html, "utf8");

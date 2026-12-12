@@ -11,10 +11,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use flate2::read::GzDecoder;
@@ -56,8 +56,11 @@ const LOCAL_FILE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const DEV_BUILD_TIMEOUT: Duration = Duration::from_secs(40);
 const CLIENT_ASSET_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const RECONNECT_DELAYS_SECS: [u64; 4] = [1, 2, 5, 10];
+
+static DEV_WEB_BUILD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 /// 只能在 A 本机执行的命令：窗口/剪贴板/本机文件，以及 Starlink 自身的控制面。
 /// `starlink_browse_dir` 是例外——它必须在目标机上跑。
@@ -1164,7 +1167,7 @@ impl StarlinkHost {
                     "X-Relay-Device",
                     app.state::<crate::AppState>().relay.device_id().to_string(),
                 ),
-                ("X-Relay-Version", app.package_info().version.to_string()),
+                ("X-Relay-Version", starlink_host_version(app)),
             ],
         )
         .await?;
@@ -1306,7 +1309,7 @@ impl StarlinkHost {
                                     let path = frame.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
                                     tauri::async_runtime::spawn(async move {
                                         let use_binary = host.relay_binary.load(Ordering::Relaxed);
-                                        let version = app.package_info().version.to_string();
+                                        let version = starlink_host_version(&app);
                                         match read_web_asset(&app, &path).await {
                                             Ok(asset) if use_binary => {
                                                 send_web_asset_binary(&host, client_id.as_deref(), id, &version, asset);
@@ -1885,6 +1888,7 @@ async fn read_asset(path: &str) -> Result<(String, Vec<u8>), String> {
     Ok((mime, bytes))
 }
 
+#[derive(Debug)]
 struct WebAssetPayload {
     path: String,
     mime: String,
@@ -1967,6 +1971,181 @@ fn web_asset_mime(normalized: &str, fallback: &str) -> String {
     }
 }
 
+fn is_dev_unbundled_assets(app: &AppHandle) -> bool {
+    app.asset_resolver().iter().next().is_none()
+}
+
+fn starlink_host_version(app: &AppHandle) -> String {
+    let base = app.package_info().version.to_string();
+    if is_dev_unbundled_assets(app) {
+        format!("{base}-dev")
+    } else {
+        base
+    }
+}
+
+fn dev_project_root() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
+    if root.join("package.json").is_file() {
+        Some(root.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn newest_mtime_in_tree(dir: &Path) -> Option<SystemTime> {
+    let mut latest: Option<SystemTime> = None;
+    for entry in walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_str().unwrap_or_default();
+            entry.depth() == 0 || (!name.starts_with('.') && name != "node_modules")
+        })
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Some(mtime) = entry.metadata().ok().and_then(|meta| meta.modified().ok()) {
+            if latest.is_none_or(|prev| mtime > prev) {
+                latest = Some(mtime);
+            }
+        }
+    }
+    latest
+}
+
+fn dev_dist_needs_build(root: &Path) -> bool {
+    let dist_index = root.join("dist").join("index.html");
+    let Ok(dist_mtime) = std::fs::metadata(&dist_index).and_then(|meta| meta.modified()) else {
+        return true;
+    };
+    for file in ["index.html", "vite.config.ts", "package.json"] {
+        if let Ok(mtime) = std::fs::metadata(root.join(file)).and_then(|meta| meta.modified()) {
+            if mtime > dist_mtime {
+                return true;
+            }
+        }
+    }
+    for dir in ["src", "public"] {
+        let tree = root.join(dir);
+        if tree.is_dir() {
+            if let Some(mtime) = newest_mtime_in_tree(&tree) {
+                if mtime > dist_mtime {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+async fn run_dev_frontend_build(root: &Path) -> Result<(), (u16, String)> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("npm.cmd");
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = tokio::process::Command::new("npm");
+
+    cmd.args(["run", "build"])
+        .current_dir(root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = timeout(DEV_BUILD_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            (
+                504,
+                "开发模式自动构建 Starlink 前端（npm run build）超时，请先手动执行 npm run build".to_string(),
+            )
+        })?
+        .map_err(|error| (500, format!("开发模式无法启动 npm run build：{error}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let raw = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
+        let tail: String = raw
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return Err((
+            500,
+            format!("开发模式自动构建 Starlink 前端（npm run build）失败：{tail}"),
+        ));
+    }
+    Ok(())
+}
+
+async fn ensure_dev_dist_dir(root: &Path, check_stale: bool) -> Result<PathBuf, (u16, String)> {
+    let dist_dir = root.join("dist");
+    let needs = {
+        let root_owned = root.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            if check_stale {
+                dev_dist_needs_build(&root_owned)
+            } else {
+                !root_owned.join("dist").join("index.html").is_file()
+            }
+        })
+        .await
+        .map_err(|error| (500, error.to_string()))?
+    };
+    if !needs {
+        return Ok(dist_dir);
+    }
+    let lock = DEV_WEB_BUILD_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+    let still_needs = {
+        let root_owned = root.to_path_buf();
+        tokio::task::spawn_blocking(move || dev_dist_needs_build(&root_owned))
+            .await
+            .map_err(|error| (500, error.to_string()))?
+    };
+    if still_needs {
+        run_dev_frontend_build(root).await?;
+    }
+    Ok(dist_dir)
+}
+
+fn read_disk_web_asset(dist_dir: &Path, normalized: &str) -> Result<WebAssetPayload, (u16, String)> {
+    let candidate = dist_dir.join(normalized);
+    let (resolved_path, target_file) = if candidate.is_file() {
+        (normalized.to_string(), candidate)
+    } else if normalized != "index.html" && !has_file_extension(normalized) {
+        let fallback = dist_dir.join("index.html");
+        if !fallback.is_file() {
+            return Err((404, "前端入口 index.html 不存在（请先执行 npm run build）".to_string()));
+        }
+        ("index.html".to_string(), fallback)
+    } else {
+        return Err((404, format!("前端资源不存在：{normalized}")));
+    };
+    let metadata = std::fs::metadata(&target_file)
+        .map_err(|error| (500, format!("无法读取前端资源元信息：{error}")))?;
+    if metadata.len() > ASSET_MAX_BYTES {
+        return Err((413, "前端资源超过 20 MiB".to_string()));
+    }
+    let bytes = std::fs::read(&target_file)
+        .map_err(|error| (500, format!("无法读取前端资源：{error}")))?;
+    let mime = web_asset_mime(&resolved_path, "");
+    Ok(WebAssetPayload {
+        immutable: is_immutable_web_asset(&resolved_path),
+        path: resolved_path,
+        mime,
+        bytes,
+    })
+}
+
 fn lookup_embedded_web_asset(app: &AppHandle, normalized: &str) -> Option<(String, Vec<u8>)> {
     let resolver = app.asset_resolver();
     let mut has_embedded_index = false;
@@ -1988,9 +2167,20 @@ fn lookup_embedded_web_asset(app: &AppHandle, normalized: &str) -> Option<(Strin
     Some((mime, asset.bytes))
 }
 
-/// 读取桌面端内嵌的前端静态资源，供中转站在纯中转模式下按需拉取并缓存。
+/// 读取桌面端内嵌的前端静态资源，供中转站在纯中转模式下按需拉取并缓存；
+/// 在 `npm run tauri dev` 等未内嵌产物的开发模式下，自动检查 `dist/` 并在缺失或源码更新时按需构建后直读。
 async fn read_web_asset(app: &AppHandle, raw_path: &str) -> Result<WebAssetPayload, (u16, String)> {
     let normalized = normalize_web_asset_path(raw_path).map_err(|error| (400, error.to_string()))?;
+    if is_dev_unbundled_assets(app) {
+        if let Some(root) = dev_project_root() {
+            let check_stale = normalized == "index.html" || !has_file_extension(&normalized);
+            let dist_dir = ensure_dev_dist_dir(&root, check_stale).await?;
+            let path_owned = normalized.clone();
+            return tokio::task::spawn_blocking(move || read_disk_web_asset(&dist_dir, &path_owned))
+                .await
+                .map_err(|error| (500, error.to_string()))?;
+        }
+    }
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         let (resolved_path, (mime, bytes)) = match lookup_embedded_web_asset(&app, &normalized) {
@@ -2556,5 +2746,41 @@ mod tests {
         assert!(cache.get("a.png").is_some());
         cache.clear();
         assert!(cache.get("a.png").is_none());
+    }
+
+    #[test]
+    fn dev_dist_needs_build_and_disk_asset_reader_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(root.join("src").join("app.ts"), "export const a = 1;").unwrap();
+
+        // dist 不存在时必须触发构建。
+        assert!(dev_dist_needs_build(root));
+
+        // 创建较新的 dist/index.html 与静态资源后无需重建，且能正常读取及 SPA 回退。
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::create_dir_all(root.join("dist").join("assets")).unwrap();
+        std::fs::write(root.join("dist").join("index.html"), "<!doctype html>ok").unwrap();
+        std::fs::write(root.join("dist").join("assets").join("main-abc.js"), "console.log(1)").unwrap();
+        assert!(!dev_dist_needs_build(root));
+
+        let html = read_disk_web_asset(&root.join("dist"), "index.html").unwrap();
+        assert_eq!(html.mime, "text/html; charset=utf-8");
+        assert!(!html.immutable);
+        let js = read_disk_web_asset(&root.join("dist"), "assets/main-abc.js").unwrap();
+        assert!(js.immutable);
+        assert_eq!(js.mime, "text/javascript; charset=utf-8");
+        // 无后缀 SPA 路由回退 index.html，缺失静态文件返回 404。
+        let spa = read_disk_web_asset(&root.join("dist"), "chat/123").unwrap();
+        assert_eq!(spa.path, "index.html");
+        assert_eq!(read_disk_web_asset(&root.join("dist"), "assets/missing.js").unwrap_err().0, 404);
+
+        // 源码更新后自动判定需要重建。
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(root.join("src").join("app.ts"), "export const a = 2;").unwrap();
+        assert!(dev_dist_needs_build(root));
     }
 }

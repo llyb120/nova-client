@@ -86,7 +86,37 @@ function connectRawWs(port, reqPath, headers = {}, handlers = {}) {
   });
 }
 
+async function loadEnvModule() {
+  const result = await build({
+    entryPoints: [path.resolve("src/starlink/env.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+  });
+  const code = result.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
+  return import(dataUrl);
+}
+
 const mod = await loadWebClientModule();
+const envMod = await loadEnvModule();
+
+test("deriveWebStarlinkBaseUrl preserves reverse-proxy subpath prefixes", () => {
+  assert.equal(envMod.deriveWebStarlinkBaseUrl("https://relay.example.com", "/starlink/"), "https://relay.example.com");
+  assert.equal(envMod.deriveWebStarlinkBaseUrl("https://relay.example.com", "/starlink"), "https://relay.example.com");
+  assert.equal(envMod.deriveWebStarlinkBaseUrl("https://relay.example.com", "/nova/starlink/"), "https://relay.example.com/nova");
+  assert.equal(envMod.deriveWebStarlinkBaseUrl("https://relay.example.com", "/a/b/starlink/index.html"), "https://relay.example.com/a/b");
+  assert.equal(envMod.deriveWebStarlinkBaseUrl("http://127.0.0.1:4173", "/"), "http://127.0.0.1:4173");
+  assert.equal(
+    mod.buildStarlinkClientWsUrl(
+      envMod.deriveWebStarlinkBaseUrl("https://relay.example.com", "/nova/starlink/"),
+      "",
+      { cookieAuth: true, caps: "bin,batch" },
+    ),
+    "wss://relay.example.com/nova/v2/starlink/client?caps=bin%2Cbatch",
+  );
+});
 
 test("normalizeServerUrl and buildStarlinkClientWsUrl support direct, proxy, and cookie-auth modes", () => {
   assert.equal(mod.normalizeServerUrl("relay.example.com/"), "https://relay.example.com");
@@ -347,10 +377,10 @@ test("pure-relay server relays frontend via Host web.asset with (version, path) 
       jsBody: "console.log('v1');",
     });
 
-    // 3) 手机扫码 `/starlink/?token=...` -> 302 去 token + 种 HttpOnly Cookie。
+    // 3) 手机扫码 `/starlink/?token=...` -> 302 相对重定向 ./ 去 token + 种 HttpOnly Cookie。
     const qrRes = await fetch(`${origin}/starlink/?token=pure-relay-tok`, { redirect: "manual" });
     assert.equal(qrRes.status, 302);
-    assert.equal(qrRes.headers.get("location"), "/starlink/");
+    assert.equal(qrRes.headers.get("location"), "./");
     const setCookie = qrRes.headers.get("set-cookie") || "";
     assert.match(setCookie, /starlink_token=pure-relay-tok/);
     assert.match(setCookie, /HttpOnly/i);

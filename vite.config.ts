@@ -75,7 +75,7 @@ export default defineConfig({
     strictPort: true,
     hmr: false,
     watch: {
-      ignored: ["**/src-tauri/**", "**/.cargo-target/**", "**/tmp/**", "**/artifacts/**"],
+      ignored: ["**/dist/**", "**/src-tauri/**", "**/.cargo-target/**", "**/tmp/**", "**/artifacts/**"],
     },
   },
   build: {
