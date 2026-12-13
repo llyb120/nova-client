@@ -1,7 +1,7 @@
 import { onSettled } from "solid-js";
-import { backdropPixelRatio, paintCanvasBackdrop, readBackdropTheme, STAR_MAP_UPDATE_MS } from "../canvasTranscript/base";
+import { readBackdropTheme, resolveCanvasBackdropSurface, STAR_MAP_UPDATE_MS } from "../canvasTranscript/base";
 import { mountZhaolieBackdrop } from "../zhaolieBackdrop";
-import { WINDOW_RESIZE_SETTLE_MS } from "../windowResize";
+import { isWindowResizing, WINDOW_RESIZE_SETTLE_MS } from "../windowResize";
 
 /**
  * 全局星野背景：整扇窗口只有这一张画布，压在应用层之下，侧栏（历史会话）也能透出银河。
@@ -16,17 +16,22 @@ export function SkyBackdrop() {
     let resizeTimer: number | undefined;
     let disposed = false;
     const paint = () => {
-      if (disposed || document.hidden) return;
+      if (disposed || document.hidden || isWindowResizing()) return;
       const activeTheme = document.documentElement.dataset.theme;
       if (activeTheme && activeTheme !== "ink-dark") return;
       const canvas = canvasEl;
       const w = window.innerWidth;
       const h = window.innerHeight;
       if (!w || !h) return;
-      // 画布正好铺满视口，投影不用再做坐标系换算（参考系即自身）。
-      const dpr = backdropPixelRatio(w, h);
-      const pixelW = Math.max(1, Math.round(w * dpr));
-      const pixelH = Math.max(1, Math.round(h * dpr));
+      // 先在离屏构建好目标位图，再原子调整 canvas 尺寸并立即 drawImage，避免尺寸变更瞬间黑闪。
+      const { surface, pixelW, pixelH, dpr } = resolveCanvasBackdropSurface(
+        w,
+        h,
+        readBackdropTheme(),
+        Date.now(),
+        paint,
+        () => !disposed && !document.hidden,
+      );
       if (canvas.width !== pixelW || canvas.height !== pixelH) {
         canvas.width = pixelW;
         canvas.height = pixelH;
@@ -34,8 +39,7 @@ export function SkyBackdrop() {
       const ctx = canvas.getContext("2d", { alpha: false });
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      // 星图按 30s 时桶缓存，新桶 idle 构建完成后经 onReady 重绘。
-      paintCanvasBackdrop(ctx, w, h, readBackdropTheme(), Date.now(), paint, () => !disposed && !document.hidden);
+      ctx.drawImage(surface, 0, 0, pixelW, pixelH, 0, 0, w, h);
     };
     paint();
     // 拖动窗口时先让 CSS 拉伸旧位图，停手后再按新尺寸重绘一次，避免连续重建整幅星图。

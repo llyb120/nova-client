@@ -24,7 +24,17 @@ fn deserialize_session_shortcuts<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Vec<SessionShortcut>, D::Error> {
     let mut shortcuts = Vec::<SessionShortcut>::deserialize(deserializer)?;
     shortcuts.retain(|shortcut| matches!(shortcut.action.as_str(),
-        "selectProject" | "selectModel" | "newSession" | "openUnread" | "insertText"
+        "selectProject"
+            | "selectModel"
+            | "newSession"
+            | "openUnread"
+            | "insertText"
+            | "closeTab"
+            | "reopenClosedTab"
+            | "nextTab"
+            | "prevTab"
+            | "openAllSessions"
+            | "openProjects"
     ));
     Ok(shortcuts)
 }
@@ -840,7 +850,19 @@ mod tests {
 
     #[test]
     fn session_shortcuts_discard_removed_actions_without_reassigning_them() {
-        let actions = ["selectProject", "selectModel", "newSession", "openUnread", "insertText"];
+        let actions = [
+            "selectProject",
+            "selectModel",
+            "newSession",
+            "openUnread",
+            "insertText",
+            "closeTab",
+            "reopenClosedTab",
+            "nextTab",
+            "prevTab",
+            "openAllSessions",
+            "openProjects",
+        ];
         let shortcuts: Vec<_> = actions.iter().copied().chain(["toggleTerminal", "selectWorkflow", "unknown"])
             .map(|action| serde_json::json!({
                 "id": action, "keys": "Ctrl+1", "action": action, "target": "original-target"

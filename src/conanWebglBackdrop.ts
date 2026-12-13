@@ -478,6 +478,8 @@ export function createConanWebglController(
         antialias: false,
         depth: false,
         stencil: false,
+        // 保留已绘制的帧缓冲，窗口拖动期间暂停 rAF 时仍平滑拉伸上一帧而不闪空。
+        preserveDrawingBuffer: true,
         // 使用 low-power 避免笔记本/双显卡与 Intel 集显在 WebView2 下切换高功耗设备触发上下文丢失
         powerPreference: "low-power",
       });

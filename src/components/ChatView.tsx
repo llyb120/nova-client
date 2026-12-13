@@ -1,12 +1,12 @@
 import { message, save } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, Errored, flush, For, lazy, onCleanup, onSettled, Show, Loading, untrack } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { titlebarView, TitleBarPortal } from "./TitleBar";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
 import { workspaceLayout, setWorkspaceLayout } from "../workspaceLayout";
 import { buildTimeNotesPrompt } from "../builtinPrompts";
 import {
+  cancelTurn,
   chatScrollToBottomSignal,
   createThread,
   isSubagentThread,
@@ -19,6 +19,7 @@ import {
   state,
   timeMachineChangedSignal,
 } from "../store";
+import { registerCurrentSessionActions, unregisterCurrentSessionActions } from "../sessionTabsStore";
 import { mountSessionShortcuts, setShortcutCaptureActive } from "../sessionShortcuts";
 import { ensureHistoryItems, searchReveal, setSearchReveal } from "../store";
 import { resolveUserScrollStick } from "../scrollStick";
@@ -30,7 +31,7 @@ import { HtmlTranscript, type HtmlTranscriptHandle } from "./HtmlTranscript";
 import { Composer } from "./Composer";
 import { isSteinsTheme } from "../themes";
 import { SteinsChatHeader } from "./SteinsHome";
-import { IconBroadcast, IconChevron, IconCopy, IconDownload, IconPanelRight, IconPencil, IconShare, IconStar, IconStopwatch } from "./icons";
+import { IconBroadcast, IconPencil, IconStopwatch } from "./icons";
 import { PermissionCard } from "./PermissionCard";
 import { LayoutBack } from "./LayoutPanel";
 import { PlanActionCard } from "./PlanActionCard";
@@ -38,7 +39,6 @@ import { SessionDelegateBar } from "./SessionDelegateBar";
 import { ShareModal } from "./ShareModal";
 import { StageRail } from "./StageRail";
 import { TimeNotesModal } from "./TimeNotesModal";
-import { TypewriterText } from "./TypewriterText";
 import { fmtTokens, groupItems } from "./TurnGroup";
 
 function fmtSessionCost(n: number, incomplete = false): string {
@@ -369,26 +369,10 @@ export function ChatView() {
     enableBottomFollow();
   });
 
-  const [editing, setEditing] = createSignal(false);
-  const [draft, setDraft] = createSignal("");
   const [showShare, setShowShare] = createSignal(false);
   const [timeline, setTimeline] = createSignal<TimeMachineTimeline | null>(null);
   const [timeMachineExpanded, setTimeMachineExpanded] = createSignal(false);
-  const [timeMachineHintTurn, setTimeMachineHintTurn] = createSignal(0);
   const [restoringCheckpoint, setRestoringCheckpoint] = createSignal<string | null>(null);
-  let observedTimeMachineThread: string | null = null;
-  let observedTimeMachineChange = timeMachineChangedSignal();
-
-  createEffect(() => [state.currentId, timeMachineChangedSignal(), timeMachineExpanded()] as const, ([threadId, change, expanded]) => {
-    const changedCurrentTimeline =
-      threadId !== null && threadId === observedTimeMachineThread && change !== observedTimeMachineChange;
-    observedTimeMachineThread = threadId;
-    observedTimeMachineChange = change;
-    if (changedCurrentTimeline && !expanded) {
-      // 世界线收起时，让操作入口提示历史编辑已生成新分支。
-      setTimeMachineHintTurn((turn) => turn + 1);
-    }
-  });
 
 
   createEffect(() => [state.currentId, timeMachineChangedSignal(), isSubagent()] as const, ([threadId, , subagent]) => {
@@ -519,12 +503,6 @@ export function ChatView() {
 
   // worktree 会话的 cwd 是 uuid 工作目录，展示时用源仓库路径更直观
   const cwdDisplay = () => currentMeta()?.worktree?.repo || state.cwd;
-
-  const startRename = () => {
-    if (isSubagent()) return;
-    setDraft(state.title);
-    setEditing(true);
-  };
 
   type GraphNode = {
     id: string;
@@ -849,224 +827,81 @@ export function ChatView() {
     }
   };
 
-  const commitRename = async () => {
-    setEditing(false);
-    const id = state.currentId;
-    const title = draft().trim();
-    if (!id || isSubagent() || !title || title === state.title) return;
-    await api.renameThread(id, title);
-    setState(s => { if (s.currentId === id) s.title = title; });
-  };
-
-  const worldlineOpen = () => timeMachineExpanded() && !workspaceOpen();
-  const toggleWorldline = () => {
-    const next = !worldlineOpen();
-    if (next && workspaceOpen()) setWorkspaceOpen(false);
-    setTimeMachineExpanded(next);
-  };
-  let actionMenu: HTMLDetailsElement | undefined;
-  const closeActionMenu = (restoreFocus = false) => {
-    if (!actionMenu?.open) return;
-    actionMenu.open = false;
-    if (restoreFocus) actionMenu.querySelector("summary")?.focus();
-  };
-  const chooseAction = (action: () => void) => {
-    closeActionMenu(true);
-    action();
-  };
-  createEffect(() => state.currentId, () => closeActionMenu());
-  onSettled(() => {
-    const closeOutside = (event: Event) => {
-      if (actionMenu?.open && !event.composedPath().includes(actionMenu)) closeActionMenu();
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || !actionMenu?.open) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      closeActionMenu(true);
-    };
-    window.addEventListener("pointerdown", closeOutside, true);
-    window.addEventListener("focusin", closeOutside);
-    window.addEventListener("keydown", closeOnEscape, true);
-    return () => {
-      window.removeEventListener("pointerdown", closeOutside, true);
-      window.removeEventListener("focusin", closeOutside);
-      window.removeEventListener("keydown", closeOnEscape, true);
-    };
+  // 向左侧当前会话卡片、顶部标签右键菜单与顶栏右侧栏按钮同步当前聊天会话元数据与专属操作。
+  createEffect(
+    () => {
+      const id = state.currentId;
+      if (!id) return null;
+      const meta = currentMeta();
+      const tokens = totalTokens();
+      const wsOpen = workspaceOpen();
+      const tmOpen = timeMachineExpanded();
+      const roam = roamingRole();
+      const sub = isSubagent();
+      return {
+        id,
+        hasMeta: !!meta,
+        modelLabel: state.model || meta?.model || "",
+        cliLabel: agentLabel(state.agentKind),
+        tokensLabel: tokens > 0 ? `${fmtTokens(tokens)} tokens${shownSessionCost()}` : "",
+        worldlineCount: timeline()?.checkpoints.length ?? 0,
+        worldlineOpen: tmOpen && !wsOpen,
+        canWorldline: showTimeMachine(),
+        canFork: !!meta && !forkUnavailable(),
+        exportBusy: exportBusy(),
+        canShare: canShare(),
+        canToggleWorkspace: !sub && roam !== "guest",
+        workspaceOpen: wsOpen,
+        canRecall: state.relay.connected && roam === "guest",
+        recalling: recalling(),
+        canStar: canStar(),
+      };
+    },
+    (snap) => {
+      if (!snap) return;
+      registerCurrentSessionActions({
+        threadId: snap.id,
+        kind: "chat",
+        modelLabel: snap.modelLabel,
+        cliLabel: snap.cliLabel,
+        tokensLabel: snap.tokensLabel,
+        worldlineCount: snap.worldlineCount,
+        worldlineOpen: snap.worldlineOpen,
+        canWorldline: snap.canWorldline,
+        toggleWorldline: () => {
+          const next = !(timeMachineExpanded() && !workspaceOpen());
+          if (next && workspaceOpen()) setWorkspaceOpen(false);
+          setTimeMachineExpanded(next);
+        },
+        stopTask: () => { void cancelTurn("user_cancelled", false); },
+        canFork: snap.canFork,
+        forkSession: startFork,
+        exportSession: snap.hasMeta ? () => { void exportSession(); } : undefined,
+        exportBusy: snap.exportBusy,
+        canShare: snap.canShare,
+        openShare: () => setShowShare(true),
+        canToggleWorkspace: snap.canToggleWorkspace,
+        workspaceOpen: snap.workspaceOpen,
+        toggleWorkspace: () => setWorkspaceOpen(!workspaceOpen()),
+        canRecall: snap.canRecall,
+        recallSession: () => { void recall(); },
+        recalling: snap.recalling,
+        toggleStar: snap.canStar ? () => { void toggleStar(); } : undefined,
+      });
+    },
+  );
+  onCleanup(() => {
+    const id = untrack(() => state.currentId);
+    if (id) unregisterCurrentSessionActions(id);
   });
+
+  const hasComposerStatusBadges = () =>
+    (!state.settings?.simpleMode && !!currentMeta()?.autoScene && !currentMeta()?.employeeThread) ||
+    (state.agentKind === "antigravity" && state.backendAvailability.antigravity === false) ||
+    !!roamingRole();
 
   return (
     <main class="chat" style={`--time-width:${timeMachineWidth()}px`}>
-      <TitleBarPortal inline>
-      <header class="chat-head">
-        <div class="chat-context">
-        <Show
-          when={editing()}
-          fallback={
-            <div class="chat-title" onDblClick={startRename} title={isSubagent() ? "分身执行记录（只读）" : "双击重命名"}>
-              <TypewriterText
-                text={state.title}
-                title={state.title}
-                animate={!!state.currentId && state.titleTyping[state.currentId]}
-              />
-            </div>
-          }
-        >
-          <input
-            class="chat-title-input"
-            value={draft()}
-            onInput={(e) => setDraft(e.currentTarget.value)}
-            onBlur={() => void commitRename()}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void commitRename();
-              if (e.key === "Escape") setEditing(false);
-            }}
-            ref={(el) => queueMicrotask(() => el.focus())}
-          />
-        </Show>
-        <Show when={canStar()}>
-          <button
-            type="button"
-            class={["chat-star", { starred: !!currentMeta()?.starred }]}
-            title={currentMeta()?.starred ? "取消星标" : "加星标并在项目内置顶"}
-            aria-pressed={!!currentMeta()?.starred ? "true" : "false"}
-            onClick={() => void toggleStar()}
-          >
-            <IconStar size={15} filled={!!currentMeta()?.starred} />
-          </button>
-        </Show>
-        <Show when={!state.settings?.simpleMode && currentMeta()?.autoScene && !currentMeta()?.employeeThread}>
-          <span class="agent-badge auto-mode-badge" title="自动模式会话：可按任务切换场景模型，失败时切换备用模型">
-            自动模式
-          </span>
-        </Show>
-        <Show when={state.agentKind === "antigravity" && state.backendAvailability.antigravity === false}>
-          <span
-            class="agent-badge backend-missing-badge"
-            title="当前 PATH 中未检测到 Antigravity CLI（agy），请安装 agy 或在「设置 → 模型后端」中配置路径"
-          >
-            agy 未安装
-          </span>
-        </Show>
-        <Show when={roamingRole()}>
-          <span
-            class={`roaming-badge ${roamingRole()}`}
-            title={
-              roamingRole() === "guest"
-                ? `漫游中：在 ${currentMeta()?.roamingPeerName ?? "队友"} 的机器上执行`
-                : `漫游中：替 ${currentMeta()?.roamingPeerName ?? "队友"} 在本机执行`
-            }
-          >
-            <IconBroadcast size={11} />
-            {roamingRole() === "guest"
-              ? `漫游 @ ${currentMeta()?.roamingPeerName ?? "队友"}`
-              : `代执行 · ${currentMeta()?.roamingPeerName ?? "队友"}`}
-          </span>
-        </Show>
-        <Show when={!state.settings?.simpleMode}>
-        <div
-          class="chat-cwd"
-          title={
-            currentMeta()?.worktree
-              ? `源仓库：${currentMeta()!.worktree!.repo}\n分支：${currentMeta()!.worktree!.branch}${
-                  state.cwd && state.cwd !== currentMeta()!.worktree!.repo
-                    ? `\n工作目录：${state.cwd}`
-                    : ""
-                }`
-              : state.cwd
-          }
-        >
-          <Show when={currentMeta()?.worktree} fallback={state.cwd}>
-            <span class="chat-cwd-repo">{currentMeta()!.worktree!.repo}</span>
-            <span class="chat-cwd-wt">⎇ {currentMeta()!.worktree!.branch}</span>
-          </Show>
-        </div>
-        </Show>
-        </div>
-        <div class="chat-actions">
-        <span
-          ref={el => { usageBadge = el; }}
-          class={["chat-tokens", { "chat-tokens-empty": totalTokens() === 0 }]}
-          title={sessionCost() == null ? totalTokensTitle() : `${totalTokensTitle()}\n模型估价 ${sessionCost()}`}
-        >
-          {fmtTokens(usageRoll()?.tokens ?? totalTokens())} tokens{shownSessionCost()}
-        </span>
-        <Show when={state.currentId && (currentMeta() || canShare() || showTimeMachine())}>
-          <details class="chat-action-menu" ref={(el) => { actionMenu = el; }}>
-            <summary class="chat-action-btn" title="会话操作">
-              操作
-              <span class="chat-action-chevron" aria-hidden="true">
-                <IconChevron size={13} open />
-                <Show keyed when={showTimeMachine() && !workspaceOpen() && !timeMachineExpanded() && timeMachineHintTurn()}>
-                  <span class="repo-time-toggle-hand" />
-                </Show>
-              </span>
-            </summary>
-            <div class="chat-action-list">
-              <Show when={canShare()}>
-                <button type="button" title="线索与 Flow 分享" aria-label="线索与 Flow 分享"
-                  onClick={() => chooseAction(() => setShowShare(true))}>
-                  <IconShare size={14} /><span>Flow</span>
-                </button>
-              </Show>
-              <Show when={currentMeta()}>
-                <button
-                  type="button"
-                  title={forkUnavailable() ? "漫游会话不支持 Fork" : "Fork：复制整条会话及全部 Stage，不影响原会话；使用同一工作目录，不复制文件"}
-                  aria-label={forkUnavailable() ? "Fork（漫游会话不可用）" : "Fork 整条会话"}
-                  aria-haspopup="dialog"
-                  disabled={forkUnavailable()}
-                  onClick={() => chooseAction(startFork)}
-                >
-                  <IconCopy size={14} /><span>Fork</span>
-                </button>
-                <button
-                  type="button"
-                  title="导出当前会话 ZIP：本地会话记录、上下文和错误日志（可能含敏感内容）"
-                  aria-label={exportBusy() ? "正在导出会话" : "导出会话"}
-                  aria-busy={exportBusy() ? "true" : "false"}
-                  disabled={exportBusy()}
-                  onClick={() => chooseAction(() => void exportSession())}
-                >
-                  <IconDownload size={14} /><span>{exportBusy() ? "导出中…" : "导出"}</span>
-                </button>
-              </Show>
-              <Show when={showTimeMachine()}>
-                <button type="button" aria-expanded={worldlineOpen() ? "true" : "false"}
-                  onClick={() => chooseAction(toggleWorldline)}>
-                  <IconStopwatch size={14} /><span>{worldlineOpen() ? "收起世界线" : "展开世界线"}</span>
-                </button>
-              </Show>
-            </div>
-          </details>
-        </Show>
-        <Show when={state.relay.connected && state.currentId && roamingRole() === "guest"}>
-          <button
-            type="button"
-            class="chat-action-btn"
-            title={`把这段漫游会话拿回本机：${currentMeta()?.roamingPeerName ?? "对方"} 会自动回传完整快照（等价于对方 Flow 给你），到收件箱选择本地项目即可接收`}
-            disabled={recalling()}
-            onClick={() => void recall()}
-          >
-            <IconDownload size={14} />
-            {recalling() ? "召回中…" : "召回"}
-          </button>
-        </Show>
-        <Show when={!!state.currentId && !isSubagent() && roamingRole() !== "guest"}>
-          <button
-            type="button"
-            class="chat-action-btn chat-files-btn"
-            title={workspaceOpen() ? "收起右侧栏" : "打开右侧栏（文件与产物）"}
-            aria-label={workspaceOpen() ? "收起右侧栏" : "打开右侧栏"}
-            aria-expanded={workspaceOpen() ? "true" : "false"}
-            onClick={() => setWorkspaceOpen(!workspaceOpen())}
-          >
-            <IconPanelRight size={15} />
-          </button>
-        </Show>
-        </div>
-      </header>
-      </TitleBarPortal>
       <Show when={forkSourceId()}>
         <Portal>
           <dialog
@@ -1192,10 +1027,54 @@ export function ChatView() {
         </Show>
         {/* 暂时隐藏「计划」面板；内部 plan 状态与事件仍照常更新 */}
         <PlanActionCard />
-        <Show when={state.currentId && roamingRole() !== "guest"}>
-          <SessionDelegateBar threadId={state.currentId} />
+        <Show when={hasComposerStatusBadges() || (state.currentId && roamingRole() !== "guest")}>
+          <div class="chat-foot-meta-row">
+            <Show when={hasComposerStatusBadges()}>
+              <div class="chat-foot-badges">
+                <Show when={!state.settings?.simpleMode && currentMeta()?.autoScene && !currentMeta()?.employeeThread}>
+                  <span class="agent-badge auto-mode-badge" title="自动模式会话：可按任务切换场景模型，失败时切换备用模型">
+                    自动模式
+                  </span>
+                </Show>
+                <Show when={state.agentKind === "antigravity" && state.backendAvailability.antigravity === false}>
+                  <span
+                    class="agent-badge backend-missing-badge"
+                    title="当前 PATH 中未检测到 Antigravity CLI（agy），请安装 agy 或在「设置 → 模型后端」中配置路径"
+                  >
+                    agy 未安装
+                  </span>
+                </Show>
+                <Show when={roamingRole()}>
+                  <span
+                    class={`roaming-badge ${roamingRole()}`}
+                    title={
+                      roamingRole() === "guest"
+                        ? `漫游中：在 ${currentMeta()?.roamingPeerName ?? "队友"} 的机器上执行`
+                        : `漫游中：替 ${currentMeta()?.roamingPeerName ?? "队友"} 在本机执行`
+                    }
+                  >
+                    <IconBroadcast size={11} />
+                    {roamingRole() === "guest"
+                      ? `漫游 @ ${currentMeta()?.roamingPeerName ?? "队友"}`
+                      : `代执行 · ${currentMeta()?.roamingPeerName ?? "队友"}`}
+                  </span>
+                </Show>
+              </div>
+            </Show>
+            <Show when={state.currentId && roamingRole() !== "guest"}>
+              <SessionDelegateBar threadId={state.currentId} />
+            </Show>
+          </div>
         </Show>
-        <Composer />
+        <Composer
+          sessionUsage={{
+            tokens: () => usageRoll()?.tokens ?? totalTokens(),
+            rawTokens: totalTokens,
+            costText: shownSessionCost,
+            title: () => sessionCost() == null ? totalTokensTitle() : `${totalTokensTitle()}\n模型估价 ${sessionCost()}`,
+            badgeRef: (el) => { usageBadge = el; },
+          }}
+        />
         </Show>
       </footer>
         </div>

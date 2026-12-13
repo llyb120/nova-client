@@ -52,7 +52,15 @@ import { createNoteFlow } from "./NoteFlow";
 import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
 
-export function Composer() {
+export interface ComposerSessionUsage {
+  tokens: () => number;
+  rawTokens: () => number;
+  costText: () => string;
+  title: () => string;
+  badgeRef?: (el: HTMLSpanElement) => void;
+}
+
+export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
   let draftThreadId = untrack(() => state.currentId);
   const initialDraft = takeSessionDraft(draftThreadId);
   const [text, setText] = createSignal(initialDraft?.text ?? "");
@@ -821,7 +829,7 @@ export function Composer() {
             <AntigravityQuotaBadge model={shownModel()} />
           </Show>
         </Show>
-        <Show when={running() || contextUsage() || cacheUsage()}>
+        <Show when={running() || contextUsage() || cacheUsage() || (props.sessionUsage?.rawTokens() ?? 0) > 0}>
           <span class="composer-run-stats">
             <Show when={running()}>
               <span class="composer-run-dot" aria-hidden="true" />
@@ -855,6 +863,18 @@ export function Composer() {
                   </span>
                 )}
               </Show>
+            </Show>
+            <Show when={props.sessionUsage && props.sessionUsage.rawTokens() > 0}>
+              <Show when={running() || contextUsage() || cacheUsage()}>
+                <span class="composer-run-sep">·</span>
+              </Show>
+              <span
+                ref={(el) => props.sessionUsage?.badgeRef?.(el)}
+                class="chat-tokens composer-session-tokens"
+                title={props.sessionUsage!.title()}
+              >
+                {fmtTokens(props.sessionUsage!.tokens())} tokens{props.sessionUsage!.costText()}
+              </span>
             </Show>
           </span>
         </Show>

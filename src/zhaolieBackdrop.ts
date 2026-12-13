@@ -2093,6 +2093,7 @@ export function mountZhaolieBackdrop(
   };
 
   const renderFrame = (mode: AmbientBackdropMode, dt: number) => {
+    if (isWindowResizing()) return;
     const conan = mode === "kid-dark" || mode === "haibara-light";
     if (!syncSize(conan)) return;
     if (conan) {

@@ -884,6 +884,23 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       [next[index], next[target]] = [next[target], next[index]];
       return next;
     });
+  const VALID_SHORTCUT_ACTIONS = new Set<SessionShortcutAction>([
+    "selectProject",
+    "selectModel",
+    "newSession",
+    "openUnread",
+    "insertText",
+    "closeTab",
+    "reopenClosedTab",
+    "nextTab",
+    "prevTab",
+    "openAllSessions",
+    "openProjects",
+  ]);
+  const normalizeShortcutAction = (action: string): SessionShortcutAction =>
+    VALID_SHORTCUT_ACTIONS.has(action as SessionShortcutAction)
+      ? (action as SessionShortcutAction)
+      : "selectModel";
   const updateSessionShortcut = (
     index: number,
     patch: Partial<Pick<SessionShortcut, "keys" | "action" | "target">>,
@@ -2117,17 +2134,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                               class="field-input session-shortcut-action"
                               value={item().action}
                               onChange={(event) => {
-                                const action = event.currentTarget.value as SessionShortcutAction;
-                                const nextAction: SessionShortcutAction =
-                                  action === "selectProject"
-                                    ? "selectProject"
-                                    : action === "newSession"
-                                      ? "newSession"
-                                      : action === "openUnread"
-                                        ? "openUnread"
-                                        : action === "insertText"
-                                        ? "insertText"
-                                        : "selectModel";
+                                const nextAction = normalizeShortcutAction(event.currentTarget.value);
                                 updateSessionShortcut(index, {
                                   action: nextAction,
                                   target: "",
@@ -2139,13 +2146,25 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                               <option value="selectProject">选择项目</option>
                               <option value="newSession">快速新会话</option>
                               <option value="openUnread">未读 / 进行中会话</option>
+                              <option value="closeTab">关闭当前标签</option>
+                              <option value="reopenClosedTab">恢复最近关闭的标签</option>
+                              <option value="nextTab">切换下一个标签</option>
+                              <option value="prevTab">切换上一个标签</option>
+                              <option value="openAllSessions">打开全部会话</option>
+                              <option value="openProjects">打开项目管理</option>
                               <option value="insertText">快捷输入</option>
                             </select>
                             <div class="session-shortcut-target">
                               <Show
                                 when={
                                   item().action === "newSession" ||
-                                  item().action === "openUnread"
+                                  item().action === "openUnread" ||
+                                  item().action === "closeTab" ||
+                                  item().action === "reopenClosedTab" ||
+                                  item().action === "nextTab" ||
+                                  item().action === "prevTab" ||
+                                  item().action === "openAllSessions" ||
+                                  item().action === "openProjects"
                                 }
                                 fallback={
                                   <Show
@@ -2198,7 +2217,19 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                 <div class="session-shortcut-target-none">
                                   {item().action === "openUnread"
                                     ? "优先未读；无未读时循环切换进行中的会话"
-                                    : "任意页 · 继承当前目录与模型"}
+                                    : item().action === "newSession"
+                                      ? "任意页 · 继承当前目录与模型（覆盖默认 Ctrl/Cmd+T）"
+                                      : item().action === "closeTab"
+                                        ? "仅关闭当前标签视图，后台任务继续运行（默认 Ctrl/Cmd+W）"
+                                        : item().action === "reopenClosedTab"
+                                          ? "恢复最近关闭的会话标签（默认 Ctrl/Cmd+Shift+T）"
+                                          : item().action === "nextTab"
+                                            ? "切换到右侧下一个已打开标签（默认 Ctrl/Cmd+Tab）"
+                                            : item().action === "prevTab"
+                                              ? "切换到左侧上一个已打开标签（默认 Ctrl/Cmd+Shift+Tab）"
+                                              : item().action === "openAllSessions"
+                                                ? "打开全部会话管理器与全文搜索（默认 Ctrl/Cmd+K）"
+                                                : "打开项目管理对话框（默认 Ctrl/Cmd+Shift+P）"}
                                 </div>
                               </Show>
                             </div>

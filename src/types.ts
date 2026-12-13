@@ -505,7 +505,13 @@ export type SessionShortcutAction =
   | "newSession"
   /** 优先未读；无未读时循环打开进行中的会话；无 target。可注册为全局快捷键（最小化也生效）。 */
   | "openUnread"
-  | "insertText";
+  | "insertText"
+  | "closeTab"
+  | "reopenClosedTab"
+  | "nextTab"
+  | "prevTab"
+  | "openAllSessions"
+  | "openProjects";
 
 /** 会话快捷键：一键切到指定项目或模型、快速新会话、插入文本。 */
 export interface SessionShortcut {

@@ -21,7 +21,16 @@ import { selectedChatText } from "./chatSelection";
 import { dismissToast, initStore, openNewSession, openNextUnreadThread, setTheme, setView, state, toastPayloadSignal, type ToastPayload } from "./store";
 import { canAccessTheme } from "./themes";
 import { disconnectStarlink, starlinkStatus } from "./starlink/bridge";
-import { mountSessionShortcuts, setShortcutRecordingActive } from "./sessionShortcuts";
+import { mountBrowserTabShortcuts, mountSessionShortcuts, setShortcutRecordingActive } from "./sessionShortcuts";
+import {
+  activeTabRootId,
+  closeTab,
+  openAllSessionsModal,
+  reopenLastClosedTab,
+  switchTabByIndex,
+  switchTabRelative,
+  toggleRailPanel,
+} from "./sessionTabsStore";
 import { syncWorkspaceOpen } from "./workspaceLayout";
 import { initWindowResizeGuard } from "./windowResize";
 const TerminalSessionView = lazy(() => import("./components/TerminalSessionView"));
@@ -189,6 +198,21 @@ export default function App() {
   mountSessionShortcuts({
     allowedActions: ["openUnread"],
     onOpenUnread: () => void openNextUnreadThread(),
+  });
+
+  // Chrome 风格默认标签快捷键（支持在设置页覆盖自定义组合键）。
+  mountBrowserTabShortcuts({
+    onNewSession: () => openNewSession(selectedChatText()),
+    onCloseTab: () => {
+      const rootId = activeTabRootId();
+      if (rootId) void closeTab(rootId);
+    },
+    onReopenClosedTab: () => void reopenLastClosedTab(),
+    onNextTab: () => void switchTabRelative(1),
+    onPrevTab: () => void switchTabRelative(-1),
+    onOpenAllSessions: () => openAllSessionsModal("all"),
+    onOpenProjects: () => toggleRailPanel("projects"),
+    onSwitchTabIndex: (index) => void switchTabByIndex(index),
   });
 
   // 空闲时后端请求更新（update:prompt）→ 自动弹出更新对话框，由用户选择是否现在更新。

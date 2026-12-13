@@ -2,7 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { Portal, type JSX } from "@solidjs/web";
-import { isSidebarCollapsed } from "../sidebarLayout";
 import { disconnectStarlink, starlinkStatus } from "../starlink/bridge";
 import { IconX } from "./icons";
 
@@ -16,14 +15,13 @@ let titlebarHost: HTMLDivElement | undefined;
 let titlebarRevision = 0;
 export { titlebarSide, titlebarTabs, titlebarView };
 
-/** 各页面迁移原有顶栏到主标题栏。 */
+/** 各页面迁移原有顶栏到主标题栏（inline 时保留在页面自身内渲染）。 */
 export function TitleBarPortal(props: { children: JSX.Element; inline?: boolean }) {
   const revision = ++titlebarRevision;
   let staging: HTMLDivElement | undefined;
   onSettled(() => {
     const host = titlebarHost;
     if (!host) return;
-    // 新页头先在下屏暂存区渲染，等到真实 DOM 存在才替换旧页头，切页不再闪空白。
     const prepared = staging;
     if (!prepared?.firstElementChild) return;
     let moved: ChildNode[] = [];
@@ -32,33 +30,44 @@ export function TitleBarPortal(props: { children: JSX.Element; inline?: boolean 
       moved = Array.from(prepared.childNodes);
       host.replaceChildren(...moved);
     };
-    // 页面卸载后页头已被搬进标题栏，Portal 清理管不到；不清掉会残留到没有页头的页面（如新建会话），连带展开的弹层。
     if (document.fonts.status === "loaded") commit();
     else void document.fonts.ready.then(commit);
-    return () => moved.forEach(node => { if (node.parentNode === host) node.remove(); });
+    return () => moved.forEach((node) => { if (node.parentNode === host) node.remove(); });
   });
   onCleanup(() => { staging = undefined; });
-  return <Show when={!props.inline && titlebarView()} fallback={props.children}>
-    {view => <Portal mount={view()}><div ref={staging}>{props.children}</div></Portal>}
-  </Show>;
+  return (
+    <Show when={!props.inline && titlebarView()} fallback={props.children}>
+      {(view) => <Portal mount={view()}><div ref={staging}>{props.children}</div></Portal>}
+    </Show>
+  );
 }
 
-/** 自定义标题栏：左列承接侧栏品牌行（Sidebar Portal），右侧承接当前会话头部（ChatView Portal）。 */
+/** 自定义标题栏：左列 52px 与左侧图标轨道对齐承接 Nova 图标，主区完整交给 Chrome 风格会话标签页。 */
 export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JSX.Element }) {
   const [maximized, setMaximized] = createSignal(false);
 
   onSettled(() => {
     let active = true;
+    let syncTimer: number | undefined;
     const syncMaximized = () => {
-      void appWindow.isMaximized().then(value => {
-        if (active) setMaximized(value);
+      void appWindow.isMaximized().then((value) => {
+        if (active && value !== maximized()) setMaximized(value);
       }).catch(() => {});
     };
+    const scheduleMaximizedSync = () => {
+      if (syncTimer !== undefined) window.clearTimeout(syncTimer);
+      // 拖动调整窗口时防抖读取最大化状态，避免每像素触发原生 IPC 桥接。
+      syncTimer = window.setTimeout(() => {
+        syncTimer = undefined;
+        syncMaximized();
+      }, 160);
+    };
     syncMaximized();
-    const unlisten = appWindow.onResized(syncMaximized);
+    const unlisten = appWindow.onResized(scheduleMaximizedSync);
     return () => {
       active = false;
-      void unlisten.then(remove => remove());
+      if (syncTimer !== undefined) window.clearTimeout(syncTimer);
+      void unlisten.then((remove) => remove());
     };
   });
 
@@ -74,14 +83,14 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JS
     }
   };
   const isInteractive = (target: EventTarget | null) =>
-    target instanceof Element && !!target.closest('button, input, textarea, select, a, summary, label, [role="button"], [contenteditable="true"]');
-  // 按下后真正移动超过阈值才开始原生拖动：按下就拖会进入系统移动循环、吞掉鼠标抬起，双击就识别不到了；
-  // 同时过滤 WebView2 聚焦/重排时的 0px 合成 mousemove 与点击微抖动，避免过早消耗待拖动状态。
+    target instanceof Element &&
+    !!target.closest(
+      'button, input, textarea, select, a, summary, label, [role="button"], [role="tab"], [draggable="true"], [contenteditable="true"], .session-tab, .ctx-menu, .all-tabs-popover, .relay-pop',
+    );
   const DRAG_THRESHOLD_PX = 3;
   let dragOrigin: { x: number; y: number } | null = null;
   const handleDown = (event: MouseEvent) => {
     if (event.button !== 0 || isInteractive(event.target)) return;
-    // 捕获阶段统一接管标题/目录/空白，避免文字选择与局部处理器抢先。
     event.preventDefault();
     event.stopPropagation();
     dragOrigin = { x: event.clientX, y: event.clientY };
@@ -108,7 +117,6 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JS
   let titlebarElement: HTMLElement | undefined;
   onSettled(() => {
     titlebarElement?.addEventListener("mousedown", handleDown, true);
-    // 第一次移动可能已经离开标题栏，仍应把这次手势交给原生拖动。
     window.addEventListener("mousemove", handleMove, true);
     titlebarElement?.addEventListener("dblclick", handleDoubleClick);
     window.addEventListener("mouseup", handleUp, true);
@@ -127,16 +135,12 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JS
   });
 
   return (
-    <header
-      ref={titlebarElement}
-      class="window-titlebar"
-    >
-      <div ref={setTitlebarSide} class={["titlebar-side", { collapsed: isSidebarCollapsed() }]} />
+    <header ref={titlebarElement} class="window-titlebar">
+      <div ref={setTitlebarSide} class="titlebar-side rail-aligned" />
       <div class="titlebar-main">
         <div ref={setTitlebarTabs} class="titlebar-tabs">{props.tabs}</div>
         <div ref={titlebarHost} class="titlebar-view" />
         <div ref={setTitlebarView} class="titlebar-staging" aria-hidden="true" inert />
-        {/* Starlink 激活时：一眼看出「现在操作的是别人的电脑」，并且随时能断开回本机。 */}
         <Show when={starlinkStatus().active}>
           <button
             type="button"
@@ -159,7 +163,13 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JS
           </button>
         </Show>
         <div class="titlebar-window-controls">
-          <button type="button" class="titlebar-window-btn" title="最小化" aria-label="最小化" onClick={() => void appWindow.minimize()}>
+          <button
+            type="button"
+            class="titlebar-window-btn"
+            title="最小化"
+            aria-label="最小化"
+            onClick={() => void appWindow.minimize()}
+          >
             <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M1.5 6h9" /></svg>
           </button>
           <button
@@ -175,7 +185,13 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JS
               </Show>
             </svg>
           </button>
-          <button type="button" class="titlebar-window-btn close" title="关闭" aria-label="关闭" onClick={() => void appWindow.close()}>
+          <button
+            type="button"
+            class="titlebar-window-btn close"
+            title="关闭"
+            aria-label="关闭"
+            onClick={() => void appWindow.close()}
+          >
             <IconX size={12} />
           </button>
         </div>

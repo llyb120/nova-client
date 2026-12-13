@@ -1055,6 +1055,8 @@ pub fn restore_window_on_launch(app: &AppHandle) {
 static WINDOW_LAYOUT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static WINDOW_LAYOUT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static WINDOW_LAYOUT_SAVE_SCHEDULED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static REMEMBER_WINDOW_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 // Windows 的 normalPosition 在最大化/最小化期间仍保留还原后的尺寸，避免保存成整屏大小。
@@ -1142,14 +1144,29 @@ pub fn remember_window_layout(app: &AppHandle, flush: bool) {
     use std::sync::atomic::Ordering;
     if !WINDOW_LAYOUT_READY.load(Ordering::SeqCst) || !REMEMBER_WINDOW_LAYOUT.load(Ordering::SeqCst) { return; }
     let revision = WINDOW_LAYOUT_REVISION.fetch_add(1, Ordering::SeqCst) + 1;
-    if flush { save_window_layout(app); return; }
+    if flush {
+        WINDOW_LAYOUT_SAVE_SCHEDULED.store(false, Ordering::SeqCst);
+        save_window_layout(app);
+        return;
+    }
+    if WINDOW_LAYOUT_SAVE_SCHEDULED.swap(true, Ordering::SeqCst) { return; }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let capture = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if WINDOW_LAYOUT_REVISION.load(Ordering::SeqCst) == revision && REMEMBER_WINDOW_LAYOUT.load(Ordering::SeqCst) { save_window_layout(&capture); }
-        });
+        let mut settled_revision = revision;
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let latest = WINDOW_LAYOUT_REVISION.load(Ordering::SeqCst);
+            if latest != settled_revision {
+                settled_revision = latest;
+                continue;
+            }
+            WINDOW_LAYOUT_SAVE_SCHEDULED.store(false, Ordering::SeqCst);
+            let capture = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if WINDOW_LAYOUT_REVISION.load(Ordering::SeqCst) == settled_revision && REMEMBER_WINDOW_LAYOUT.load(Ordering::SeqCst) { save_window_layout(&capture); }
+            });
+            break;
+        }
     });
 }
 

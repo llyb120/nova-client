@@ -130,7 +130,7 @@ export default function JianpuView() {
   const showRoute = (id: string) => { setFocusRouteId(id); setView("knowledge"); };
 
   return <main class="jianpu-page">
-    <TitleBarPortal><header class="jianpu-header">
+    <TitleBarPortal inline><header class="jianpu-header">
       <div><h1>剑谱</h1><p>你演示的桌面操作，交给 AI 整理成知识图谱路径；打字内容按原文保存在本机。</p></div>
       <div class="jianpu-header-actions">
         <Show when={state.settings?.knowledgeGraphEnabled}>

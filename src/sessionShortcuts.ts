@@ -5,6 +5,41 @@ import type { AgentKind, SessionShortcut, SessionShortcutAction } from "./types"
 
 const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "OS"]);
 
+export const TARGETLESS_SHORTCUT_ACTIONS: ReadonlySet<SessionShortcutAction> = new Set([
+  "newSession",
+  "openUnread",
+  "closeTab",
+  "reopenClosedTab",
+  "nextTab",
+  "prevTab",
+  "openAllSessions",
+  "openProjects",
+]);
+
+export type BrowserTabShortcutAction =
+  | "newSession"
+  | "closeTab"
+  | "reopenClosedTab"
+  | "nextTab"
+  | "prevTab"
+  | "openAllSessions"
+  | "openProjects";
+
+export const DEFAULT_BROWSER_SHORTCUT_HINTS: ReadonlyArray<{
+  action: BrowserTabShortcutAction | "switchTab";
+  keys: string;
+  label: string;
+}> = [
+  { action: "newSession", keys: "Ctrl/Cmd + T", label: "新建会话" },
+  { action: "closeTab", keys: "Ctrl/Cmd + W", label: "关闭当前标签" },
+  { action: "reopenClosedTab", keys: "Ctrl/Cmd + Shift + T", label: "恢复最近关闭的标签" },
+  { action: "nextTab", keys: "Ctrl/Cmd + Tab", label: "切换下一个标签" },
+  { action: "prevTab", keys: "Ctrl/Cmd + Shift + Tab", label: "切换上一个标签" },
+  { action: "openAllSessions", keys: "Ctrl/Cmd + K", label: "打开全部会话" },
+  { action: "openProjects", keys: "Ctrl/Cmd + Shift + P", label: "打开项目管理" },
+  { action: "switchTab", keys: "Alt + 1 ~ 9", label: "切换前九个标签" },
+];
+
 /** 仅暂停页面内快捷键；普通弹窗不能禁用前台 Meteor。 */
 let shortcutCaptureActive = false;
 let shortcutRecordingActive = false;
@@ -107,6 +142,10 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
+function isTerminalTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && !!target.closest(".workspace-terminal");
+}
+
 export function findSessionShortcut(
   event: KeyboardEvent,
   shortcuts: SessionShortcut[],
@@ -128,11 +167,6 @@ export function mountSessionShortcuts(options: {
   onNewSession?: () => void;
   /** 循环打开普通模式下有未读轮次的会话。 */
   onOpenUnread?: () => void;
-  /**
-   * 返回 true 表示已插入到当前会话输入框。
-   * mayFocus=true 表示允许先聚焦输入框再插入（焦点在别处时的全局触发）；
-   * false 表示仅在输入框已聚焦时处理（避免抢走其它可编辑区的无修饰键输入）。
-   */
   onInsertText?: (text: string, mayFocus: boolean) => boolean;
 }): void {
   const allowed = new Set(options.allowedActions);
@@ -145,16 +179,15 @@ export function mountSessionShortcuts(options: {
     const hit = findSessionShortcut(event, shortcuts);
     if (!hit?.keys) return;
     if (!allowed.has(hit.action)) return;
-    if (event.target instanceof HTMLElement && event.target.closest(".workspace-terminal") &&
-        !["openUnread", "newSession"].includes(hit.action)) return;
     if (
-      hit.action !== "newSession" &&
-      hit.action !== "openUnread" &&
-      !hit.target
+      isTerminalTarget(event.target) &&
+      !["openUnread", "newSession"].includes(hit.action)
     ) {
       return;
     }
-    // insertText 允许无修饰键；其它动作在可编辑区需 Ctrl/Alt/Meta。
+    if (!TARGETLESS_SHORTCUT_ACTIONS.has(hit.action) && !hit.target) {
+      return;
+    }
     if (
       hit.action !== "insertText" &&
       isEditableTarget(event.target) &&
@@ -164,8 +197,6 @@ export function mountSessionShortcuts(options: {
     }
 
     if (hit.action === "insertText") {
-      // 任意位置可触发：焦点不在会话输入框时先聚焦再插入。
-      // 无修饰键的快捷键只作用于已聚焦的输入框，避免抢走其它可编辑区的正常输入。
       const mayFocus = !(isEditableTarget(event.target) && !shortcutHasModifier(hit.keys));
       const handled = options.onInsertText?.(hit.target, mayFocus) ?? false;
       if (!handled) return;
@@ -202,6 +233,169 @@ export function mountSessionShortcuts(options: {
       event.preventDefault();
       event.stopPropagation();
       options.onSelectModel?.(parsed.agentKind, parsed.model);
+    }
+  };
+
+  onSettled(() => {
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  });
+}
+
+/**
+ * 浏览器风格默认标签页快捷键（支持设置页自定义覆盖）：
+ * - Ctrl/Cmd + T: 新建会话
+ * - Ctrl/Cmd + W: 关闭当前标签（终端内不抢占 Ctrl+W 删词）
+ * - Ctrl/Cmd + Shift + T: 恢复最近关闭的标签
+ * - Ctrl/Cmd + Tab / Ctrl/Cmd + Shift + Tab: 切换上/下一个标签
+ * - Ctrl/Cmd + K: 打开全部会话管理器
+ * - Ctrl/Cmd + Shift + P: 打开项目管理面板
+ * - Alt + 1 ~ Alt + 9: 切换前九个标签
+ */
+export function mountBrowserTabShortcuts(handlers: {
+  onNewSession: () => void;
+  onCloseTab: () => void;
+  onReopenClosedTab: () => void;
+  onNextTab: () => void;
+  onPrevTab: () => void;
+  onOpenAllSessions: () => void;
+  onOpenProjects: () => void;
+  onSwitchTabIndex: (oneBasedIndex: number) => void;
+}): void {
+  const dispatchAction = (action: BrowserTabShortcutAction) => {
+    switch (action) {
+      case "newSession":
+        handlers.onNewSession();
+        return;
+      case "closeTab":
+        handlers.onCloseTab();
+        return;
+      case "reopenClosedTab":
+        handlers.onReopenClosedTab();
+        return;
+      case "nextTab":
+        handlers.onNextTab();
+        return;
+      case "prevTab":
+        handlers.onPrevTab();
+        return;
+      case "openAllSessions":
+        handlers.onOpenAllSessions();
+        return;
+      case "openProjects":
+        handlers.onOpenProjects();
+        return;
+    }
+  };
+
+  const tabActions = new Set<SessionShortcutAction>([
+    "closeTab",
+    "reopenClosedTab",
+    "nextTab",
+    "prevTab",
+    "openAllSessions",
+    "openProjects",
+  ]);
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (shortcutCaptureActive || shortcutRecordingActive || event.defaultPrevented || event.isComposing) {
+      return;
+    }
+
+    const customShortcuts = state.settings?.sessionShortcuts ?? [];
+    const customHit = customShortcuts.length > 0 ? findSessionShortcut(event, customShortcuts) : null;
+    if (customHit?.keys) {
+      if (tabActions.has(customHit.action)) {
+        if (isEditableTarget(event.target) && !shortcutHasModifier(customHit.keys)) return;
+        if (isTerminalTarget(event.target) && customHit.action === "closeTab") return;
+        event.preventDefault();
+        event.stopPropagation();
+        dispatchAction(customHit.action as BrowserTabShortcutAction);
+      }
+      // 如果用户已把此按键绑定给了其它自定义动作（如 selectModel / openUnread），不落回浏览器默认。
+      return;
+    }
+
+    const primaryMod = (event.ctrlKey || event.metaKey) && !event.altKey;
+    const inTerminal = isTerminalTarget(event.target);
+    const hasCustomOverride = (action: SessionShortcutAction) =>
+      customShortcuts.some((item) => item.action === action && item.keys.trim().length > 0);
+
+    // Alt + 1 ~ Alt + 9：切换前九个标签
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      let digit = 0;
+      if (event.code >= "Digit1" && event.code <= "Digit9") {
+        digit = Number(event.code.slice(5));
+      } else if (event.key >= "1" && event.key <= "9") {
+        digit = Number(event.key);
+      }
+      if (digit >= 1 && digit <= 9) {
+        event.preventDefault();
+        event.stopPropagation();
+        handlers.onSwitchTabIndex(digit);
+        return;
+      }
+    }
+
+    if (!primaryMod) return;
+    if (event.repeat && event.key !== "Tab") return;
+
+    // Ctrl/Cmd + Tab / Ctrl/Cmd + Shift + Tab
+    if (event.key === "Tab") {
+      const action: BrowserTabShortcutAction = event.shiftKey ? "prevTab" : "nextTab";
+      if (hasCustomOverride(action)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dispatchAction(action);
+      return;
+    }
+
+    const key = event.key.toLowerCase();
+
+    // Ctrl/Cmd + Shift + T -> 恢复最近关闭的标签
+    if (event.shiftKey && key === "t") {
+      if (hasCustomOverride("reopenClosedTab")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onReopenClosedTab();
+      return;
+    }
+
+    // Ctrl/Cmd + Shift + P -> 打开项目管理
+    if (event.shiftKey && key === "p") {
+      if (hasCustomOverride("openProjects")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onOpenProjects();
+      return;
+    }
+
+    if (event.shiftKey) return;
+
+    // Ctrl/Cmd + T -> 新建会话
+    if (key === "t") {
+      if (hasCustomOverride("newSession")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onNewSession();
+      return;
+    }
+
+    // Ctrl/Cmd + W -> 关闭当前标签（终端内保留 Ctrl+W 删词）
+    if (key === "w") {
+      if (inTerminal || hasCustomOverride("closeTab")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onCloseTab();
+      return;
+    }
+
+    // Ctrl/Cmd + K -> 打开全部会话
+    if (key === "k") {
+      if (hasCustomOverride("openAllSessions")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onOpenAllSessions();
     }
   };
 

@@ -145,18 +145,17 @@ function createCompleteBackdrop(
 }
 
 /**
- * 绘制独立背景 Canvas：星图与静态层共用缓存位图，热路径只做一次 drawImage。
- * 分桶失效时先沿用旧位图，并在 idle 时生成新桶；首次绘制同步生成以避免空白。
+ * 先在离屏缓存准备完整背景位图，再由调用方原子切换目标画布尺寸并立即 drawImage，
+ * 避免先改 canvas.width 清空缓冲再同步生成星图导致的单帧黑闪。
  */
-export function paintCanvasBackdrop(
-  ctx: CanvasRenderingContext2D,
+export function resolveCanvasBackdropSurface(
   width: number,
   height: number,
   theme: BackdropTheme,
   now = Date.now(),
   onReady?: () => void,
   canBuild: () => boolean = () => true,
-): void {
+): { surface: HTMLCanvasElement; pixelW: number; pixelH: number; dpr: number } {
   const dpr = backdropPixelRatio(width, height);
   const pixelW = Math.max(1, Math.round(width * dpr));
   const pixelH = Math.max(1, Math.round(height * dpr));
@@ -190,5 +189,22 @@ export function paintCanvasBackdrop(
       }
     }
   }
+  return { surface, pixelW, pixelH, dpr };
+}
+
+/**
+ * 绘制独立背景 Canvas：星图与静态层共用缓存位图，热路径只做一次 drawImage。
+ * 分桶失效时先沿用旧位图，并在 idle 时生成新桶；首次绘制同步生成以避免空白。
+ */
+export function paintCanvasBackdrop(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  theme: BackdropTheme,
+  now = Date.now(),
+  onReady?: () => void,
+  canBuild: () => boolean = () => true,
+): void {
+  const { surface, pixelW, pixelH } = resolveCanvasBackdropSurface(width, height, theme, now, onReady, canBuild);
   ctx.drawImage(surface, 0, 0, pixelW, pixelH, 0, 0, width, height);
 }

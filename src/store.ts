@@ -486,6 +486,8 @@ export function sceneModel(scene: SceneKey): ModelTarget {
 }
 
 let refreshThreadsRequest = 0;
+const [threadsLoaded, setThreadsLoaded] = createSignal(false);
+export { threadsLoaded };
 // 事件版本比单纯比较 running 值可靠：同一状态的重复事件也不能被旧快照覆盖。
 const runningEventVersions = new Map<string, number>();
 // send_prompt 先乐观置忙，后端随后才会登记 manager.running；在这段窗口内刷新
@@ -505,6 +507,7 @@ export async function refreshThreads() {
   // 按 id reconcile 而非整体替换：保留未变线程的对象身份，
   // 避免 <For> 重建整个列表 DOM 导致侧边栏滚动位置被重置
   setState(s => { reconcile(threads, "id")(s.threads); });
+  setThreadsLoaded(true);
   // 重启后从会话文件恢复未读点：只在本地还没记过这个会话时采纳后端计数，
   // 避免刷新期间并行发出的旧快照把刚清零的未读又顶回来。
   for (const t of threads) {
@@ -4118,13 +4121,32 @@ export async function initStore() {
   // 让对端后端配置变化（启用/关闭某后端、换模型）能被及时同步，而无需用户手动重试。
   setInterval(() => preloadPeerModels(true), 5 * 60 * 1000);
 
-  // 升级（手动/静默）重启后：自动恢复打开升级前正在查看的会话。
-  // 普通启动时后端返回 null，不会恢复任何会话。
+  // 升级（手动/静默）重启后优先恢复升级前正在查看的会话；
+  // 普通重启时也按浏览器标签页习惯恢复上次打开的激活标签会话（若用户关闭前停留在首页则保持首页）。
   void api
     .takeRestoreThread()
     .then(async (id) => {
       if (id && !state.currentId && state.threads.some((t) => t.id === id)) {
         await openThread(id).catch(() => {});
+        return;
+      }
+      if (!state.currentId) {
+        let savedActive = "";
+        let savedTabs: string[] = [];
+        try {
+          savedActive = localStorage.getItem("fd:activeSessionTab") ?? "";
+          const rawTabs = JSON.parse(localStorage.getItem("fd:sessionTabs") ?? "[]");
+          if (Array.isArray(rawTabs)) savedTabs = rawTabs.filter((x): x is string => typeof x === "string");
+        } catch {
+          // ignore storage errors
+        }
+        const candidate =
+          (savedActive && state.threads.some((t) => t.id === savedActive) ? savedActive : "") ||
+          savedTabs.find((tid) => state.threads.some((t) => t.id === tid)) ||
+          "";
+        if (candidate && savedActive) {
+          await openThread(candidate).catch(() => {});
+        }
       }
     })
     .catch(() => {})

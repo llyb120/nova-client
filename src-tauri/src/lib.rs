@@ -2456,6 +2456,14 @@ fn show_main_window(app: tauri::AppHandle) {
     updater::restore_window_on_launch(&app);
 }
 
+/// 同步原生窗口（WM_ERASEBKGND）与 WebView2 的背景色，避免改变窗口尺寸时露出白色默认底色闪烁。
+#[tauri::command]
+fn set_window_background_color(app: tauri::AppHandle, r: u8, g: u8, b: u8) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_background_color(Some(tauri::window::Color(r, g, b, 255)));
+    }
+}
+
 #[cfg(windows)]
 fn pack_screen_point_lparam(x: i32, y: i32) -> isize {
     (((y as i16 as u16 as u32) << 16) | (x as i16 as u16 as u32)) as usize as isize
@@ -5851,6 +5859,7 @@ pub fn run() {
             apply_staged_update,
             report_activity,
             show_main_window,
+            set_window_background_color,
             start_window_drag,
             updater::get_window_layout,
             updater::set_window_layout,

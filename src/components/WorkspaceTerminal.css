@@ -1008,6 +1008,22 @@
   border-color: var(--border-strong);
   color: var(--text);
 }
+.terminal-composer-attach.terminal-worldline-toggle.active {
+  background: var(--accent-dim);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  color: var(--accent);
+}
+.terminal-composer-attach .terminal-worldline-count {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+}
 .terminal-composer-fill:disabled {
   opacity: 0.42;
   cursor: default;

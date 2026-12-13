@@ -1612,7 +1612,7 @@ export default function ScheduleView() {
 
   return (
     <main class="sched-page" aria-label="日程表">
-      <TitleBarPortal>
+      <TitleBarPortal inline>
         <header class="schedule-header">
           <div class="schedule-header-title">
             <h1>日程表</h1>

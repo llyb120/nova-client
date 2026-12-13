@@ -515,6 +515,12 @@ export function HomeView() {
   // 快捷键/侧栏「新会话」后聚焦首页输入框（含已在首页、组件未重挂载的情况）。
   createEffect(() => state.homeComposerFocusAt, at => {
     if (at <= 0) return;
+    const seed = untrack(takePendingNewSessionSeed);
+    if (seed && !seed.roam && seed.cwd) {
+      setRoam(null);
+      setCwd(seed.cwd);
+    }
+    if (seed?.quote) setQuote(seed.quote);
     queueMicrotask(() => textareaRef?.focus());
   });
   onCleanup(() => {

@@ -232,6 +232,12 @@ function startPromptQueueDispatcher() {
 
 /** 远程控制忙碌时入队：与桌面 Composer 共用同一条提示词队列和操作界面。 */
 function startRemotePromptQueueBridge() {
+  if (
+    typeof window === "undefined" ||
+    typeof (window as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__?.invoke !== "function"
+  ) {
+    return;
+  }
   void listen<{ threadId: string; text: string; images?: PromptImage[]; id?: string }>(
     "prompt-queue:enqueue",
     (event) => {

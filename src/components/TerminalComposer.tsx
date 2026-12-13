@@ -66,6 +66,7 @@ export function TerminalComposer(props: {
   onWithdrawQueued?: (item: TerminalQueuedPrompt) => void;
   onSendQueuedNow?: (item: TerminalQueuedPrompt, steerNow: boolean) => void;
   topSlot?: JSX.Element;
+  barSlot?: JSX.Element;
 }) {
   let draftThreadId = untrack(() => props.threadId);
   const initialDraft = takeSessionDraft(terminalDraftKey(draftThreadId));
@@ -863,6 +864,7 @@ export function TerminalComposer(props: {
             <IconPaperclip size={14} />
             <span>附件</span>
           </button>
+          {props.barSlot}
           <span class="terminal-composer-hint" title={hintText()}>
             {hintText()}
           </span>

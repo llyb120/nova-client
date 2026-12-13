@@ -81,11 +81,14 @@ import {
   type TerminalAgyConversationHandle,
 } from "./TerminalAgyConversation";
 import { TerminalComposer } from "./TerminalComposer";
-import { TitleBarPortal } from "./TitleBar";
-import { TypewriterText } from "./TypewriterText";
+import {
+  registerCurrentSessionActions,
+  reportThreadCliLive,
+  unregisterCurrentSessionActions,
+} from "../sessionTabsStore";
 import "./HtmlTurn.css";
 import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
-import { IconAntigravityCli, IconDevinCli, IconFolder, IconStar, IconStopwatch, IconTerminal } from "./icons";
+import { IconStopwatch } from "./icons";
 
 export default function TerminalSessionView(props: { threadId: string }) {
   const currentMeta = () => state.threads.find((thread) => thread.id === props.threadId);
@@ -144,8 +147,6 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const cfg = currentMeta()?.terminalConfig;
     return cfg != null ? (cfg.initCommand ?? "") : (state.settings?.terminalInitCommand ?? "");
   };
-  const [editing, setEditing] = createSignal(false);
-  const [draft, setDraft] = createSignal("");
   const [starUpdating, setStarUpdating] = createSignal(false);
   const [agyPhase, setAgyPhase] = createSignal<AgyAgentPhase | null>(null);
   const [agyLiveTaskCount, setAgyLiveTaskCount] = createSignal<number | null>(null);
@@ -1228,27 +1229,6 @@ export default function TerminalSessionView(props: { threadId: string }) {
     }
   };
 
-  const startRename = () => {
-    setDraft(title());
-    setEditing(true);
-  };
-
-  const commitRename = async () => {
-    setEditing(false);
-    const next = draft().trim();
-    if (!next || next === title()) return;
-    try {
-      await api.renameThread(props.threadId, next);
-      setState(s => {
-        if (s.currentId === props.threadId) s.title = next;
-        const thread = s.threads.find((item) => item.id === props.threadId);
-        if (thread) thread.title = next;
-      });
-    } catch (error) {
-      void message(String(error), { kind: "error" });
-    }
-  };
-
   const toggleStar = async () => {
     const meta = currentMeta();
     if (!meta || starUpdating()) return;
@@ -1272,168 +1252,110 @@ export default function TerminalSessionView(props: { threadId: string }) {
     }
   };
 
-  const openExternalTerminal = () => {
-    const dir = cwd();
-    if (!dir) return;
-    void api.openInTerminal(dir).catch((error) => {
-      void message(String(error), { kind: "error" });
-    });
+  let resumingCli = false;
+  const resumeCliSession = async () => {
+    if (resumingCli || !isCliSession()) return;
+    const tid = props.threadId;
+    const tab = activeTerminalTab();
+    resumingCli = true;
+    try {
+      holdTerminalPromptQueue(tid);
+      resetLiveCliSessionState(tid);
+      resetBriefSentRevision(tid);
+      const group = getTerminalGroup(`thread:${tid}`);
+      const targetCwd = tab?.cwd || untrack(cwd);
+      const opts = {
+        initCommand: untrack(initCommand),
+        fontSize: state.settings?.terminalFontSize ?? 13,
+        altScreen: untrack(isAgySession),
+        allowResume: true,
+      };
+      if (tab) {
+        await closeTerminalTab(group, tab);
+      }
+      if (!disposedView && untrack(() => props.threadId) === tid && group.tabs().length === 0) {
+        createTerminalTab(group, tid, targetCwd, opts);
+      }
+      showToast(`正在恢复 ${cliDisplayName()} 会话…`);
+    } catch (error) {
+      if (!disposedView) showToast(`恢复 CLI 会话失败：${String(error)}`);
+    } finally {
+      resumingCli = false;
+    }
   };
 
-  const openExplorer = () => {
-    const dir = cwd();
-    if (!dir) return;
-    void api.openInExplorer(dir).catch((error) => {
-      void message(String(error), { kind: "error" });
-    });
-  };
+  // 向标签栏与活动面板上报当前终端 CLI 运行阶段（运行/等待确认/错误/子代理与世界线数）。
+  createEffect(
+    () => {
+      const tid = props.threadId;
+      const phase = agyPhase() ?? null;
+      const subagents = agyLiveSubagentCount() ?? 0;
+      const hasSwarm = agyHasSwarm();
+      const coordinatorBusy = agyCoordinatorBusy();
+      const turns = displayedTurns();
+      const waitingAsk = phase === "reviewing" || turns.some((t) => t.asks?.some((a) => a.status === "pending"));
+      const modelLabel = isAgySession()
+        ? (agyLiveModelLabel() || agyModelLabel())
+        : isDevinSession()
+          ? (agyLiveModelLabel() || devinModelLabel())
+          : null;
+      return {
+        tid,
+        info: {
+          phase,
+          subagents,
+          hasSwarm,
+          coordinatorBusy,
+          waitingAsk,
+          error: phase === "error",
+          worldlineCount: turns.length,
+          modelLabel,
+        },
+      };
+    },
+    ({ tid, info }) => {
+      reportThreadCliLive(tid, info);
+    },
+  );
+
+  // 向当前会话卡片与标签右键菜单注册终端会话专属操作。
+  createEffect(
+    () => {
+      const tid = props.threadId;
+      const cli = isCliSession();
+      const wlOpen = splitOpen();
+      const wlCount = displayedTurns().length;
+      const cliName = cliDisplayName();
+      const modelLabel = isAgySession()
+        ? (agyLiveModelLabel() || agyModelLabel())
+        : isDevinSession()
+          ? (agyLiveModelLabel() || devinModelLabel())
+          : "";
+      return { tid, cli, wlOpen, wlCount, cliName, modelLabel };
+    },
+    ({ tid, cli, wlOpen, wlCount, cliName, modelLabel }) => {
+      registerCurrentSessionActions({
+        threadId: tid,
+        kind: "terminal",
+        cliLabel: cli ? cliName : "终端",
+        modelLabel,
+        worldlineCount: wlCount,
+        worldlineOpen: wlOpen,
+        canWorldline: cli,
+        toggleWorldline: () => setSplitOpen((open) => !open),
+        canResumeCli: cli,
+        resumeCliSession: () => { void resumeCliSession(); },
+        stopTask: handleStop,
+        toggleStar: () => { void toggleStar(); },
+      });
+    },
+  );
+  onCleanup(() => {
+    unregisterCurrentSessionActions(props.threadId);
+  });
 
   return (
     <main class="chat terminal-session-view">
-      <TitleBarPortal inline>
-        <header class="chat-head">
-          <div class="chat-context">
-            <Show
-              when={editing()}
-              fallback={
-                <div class="chat-title" onDblClick={startRename} title="双击重命名">
-                  <TypewriterText
-                    text={title()}
-                    title={title()}
-                    animate={!!state.titleTyping[props.threadId]}
-                  />
-                </div>
-              }
-            >
-              <input
-                class="chat-title-input"
-                value={draft()}
-                onInput={(e) => setDraft(e.currentTarget.value)}
-                onBlur={() => void commitRename()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void commitRename();
-                  if (e.key === "Escape") setEditing(false);
-                }}
-                ref={(el) => queueMicrotask(() => el.focus())}
-              />
-            </Show>
-            <Show when={currentMeta() && !currentMeta()?.roamingRole}>
-              <button
-                type="button"
-                class={["chat-star", { starred: !!currentMeta()?.starred }]}
-                title={currentMeta()?.starred ? "取消星标" : "加星标并在项目内置顶"}
-                aria-pressed={!!currentMeta()?.starred ? "true" : "false"}
-                onClick={() => void toggleStar()}
-              >
-                <IconStar size={15} filled={!!currentMeta()?.starred} />
-              </button>
-            </Show>
-            <span
-              class={`agent-badge ${
-                isAgySession() ? "antigravity-cli" : isDevinSession() ? "devin-cli" : "terminal"
-              }`}
-              title={
-                isAgyMode()
-                  ? `反重力 CLI（${agyBypass() ? "Bypass 模式" : "标准权限"}${agyModelLabel() ? ` · 模型 ${agyModelLabel()}` : ""}）${
-                      currentMeta()?.agyConversationId
-                        ? ` · 已绑定会话 ${currentMeta()!.agyConversationId!.slice(0, 8)}（下次进入自动恢复）`
-                        : ""
-                    }`
-                  : isDevinMode()
-                    ? `Devin CLI（${agyBypass() ? "Bypass 模式" : "标准权限"}${devinModelLabel() ? ` · 模型 ${devinModelLabel()}` : ""}）${
-                        currentMeta()?.devinSessionId
-                          ? ` · 已绑定会话 ${currentMeta()!.devinSessionId}（下次进入自动恢复）`
-                          : ""
-                      }`
-                    : currentMeta()?.agyConversationId
-                      ? `反重力 CLI · 已绑定会话 ${currentMeta()!.agyConversationId!.slice(0, 8)}（下次进入自动恢复）`
-                      : currentMeta()?.devinSessionId
-                        ? `Devin CLI · 已绑定会话 ${currentMeta()!.devinSessionId}（下次进入自动恢复）`
-                        : "终端会话"
-              }
-            >
-              <Show
-                when={isAgySession()}
-                fallback={
-                  <Show when={isDevinSession()} fallback={<IconTerminal size={12} />}>
-                    <IconDevinCli size={12} />
-                  </Show>
-                }
-              >
-                <IconAntigravityCli size={12} />
-              </Show>
-              <span>{isAgySession() ? "反重力 CLI" : isDevinSession() ? "Devin CLI" : "终端"}</span>
-            </span>
-            <div
-              class="chat-cwd"
-              title={
-                currentMeta()?.worktree
-                  ? `源仓库：${currentMeta()!.worktree!.repo}\n分支：${currentMeta()!.worktree!.branch}${
-                      cwd() && cwd() !== currentMeta()!.worktree!.repo
-                        ? `\n工作目录：${cwd()}`
-                        : ""
-                    }`
-                  : cwd()
-              }
-            >
-              <Show when={currentMeta()?.worktree} fallback={cwd()}>
-                <span class="chat-cwd-repo">{currentMeta()!.worktree!.repo}</span>
-                <span class="chat-cwd-wt">⎇ {currentMeta()!.worktree!.branch}</span>
-              </Show>
-            </div>
-          </div>
-          <div class="chat-actions">
-            <Show when={isAgySession()}>
-              <TerminalAgyHandoffPicker
-                threadId={props.threadId}
-                currentAccountId={agyAccountId()}
-                model={agyModel()}
-              />
-              <AntigravityQuotaBadge model={agyModel()} accountId={agyAccountId()} />
-            </Show>
-            <Show when={isCliSession()}>
-              <button
-                type="button"
-                class={["chat-action-btn", "terminal-worldline-toggle", { active: splitOpen() }]}
-                title={splitOpen() ? "收起世界线分屏" : "展开世界线分屏（查看用户输入与 AI 最终结论）"}
-                aria-expanded={splitOpen() ? "true" : "false"}
-                onClick={() => setSplitOpen((open) => !open)}
-              >
-                <span class="chat-action-chevron" aria-hidden="true">
-                  <IconStopwatch size={14} />
-                  <Show keyed when={!splitOpen() && worldlineHintTurn()}>
-                    <span class="repo-time-toggle-hand" />
-                  </Show>
-                </span>
-                <span>世界线</span>
-                <Show when={displayedTurns().length > 0}>
-                  <span class="terminal-worldline-count">{displayedTurns().length}</span>
-                </Show>
-              </button>
-            </Show>
-            <button
-              type="button"
-              class="chat-action-btn"
-              title="在外部终端窗口中打开当前目录"
-              disabled={!cwd()}
-              onClick={openExternalTerminal}
-            >
-              <IconTerminal size={14} />
-              <span>外部终端</span>
-            </button>
-            <button
-              type="button"
-              class="chat-action-btn"
-              title="在资源管理器中打开当前目录"
-              disabled={!cwd()}
-              onClick={openExplorer}
-            >
-              <IconFolder size={14} />
-              <span>资源管理器</span>
-            </button>
-          </div>
-        </header>
-      </TitleBarPortal>
       <div class="chat-shell">
         <div ref={workspaceRef} class={["terminal-agy-workspace", { "split-open": showWorldline() }]}>
           <Show when={showComposer()}>
@@ -1477,6 +1399,38 @@ export default function TerminalSessionView(props: { threadId: string }) {
                     <Show when={isAgySession()}>
                       <SessionDelegateBar threadId={props.threadId} compact />
                     </Show>
+                  }
+                  barSlot={
+                    <>
+                      <Show when={isAgySession()}>
+                        <TerminalAgyHandoffPicker
+                          threadId={props.threadId}
+                          currentAccountId={agyAccountId()}
+                          model={agyModel()}
+                        />
+                        <AntigravityQuotaBadge model={agyModel()} accountId={agyAccountId()} />
+                      </Show>
+                      <Show when={isCliSession()}>
+                        <button
+                          type="button"
+                          class={["terminal-composer-attach", "terminal-worldline-toggle", { active: splitOpen() }]}
+                          title={splitOpen() ? "收起世界线分屏" : "展开世界线分屏（查看用户输入与 AI 最终结论）"}
+                          aria-expanded={splitOpen() ? "true" : "false"}
+                          onClick={() => setSplitOpen((open) => !open)}
+                        >
+                          <span class="chat-action-chevron" aria-hidden="true">
+                            <IconStopwatch size={13} />
+                            <Show keyed when={!splitOpen() && worldlineHintTurn()}>
+                              <span class="repo-time-toggle-hand" />
+                            </Show>
+                          </span>
+                          <span>世界线</span>
+                          <Show when={displayedTurns().length > 0}>
+                            <span class="terminal-worldline-count">{displayedTurns().length}</span>
+                          </Show>
+                        </button>
+                      </Show>
+                    </>
                   }
                   agy={isCliSession()}
                   nativeImagePaste={isAgySession()}
