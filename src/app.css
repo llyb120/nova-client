@@ -956,6 +956,12 @@ body,
   height: 100%;
 }
 
+/* WebView2 在原生窗口重排的瞬间可能先露出根文档背景，根层颜色必须跟随主题。 */
+html,
+body {
+  background-color: var(--bg);
+}
+
 body {
   font-family: var(--sans);
   font-size: 14px;
@@ -11111,8 +11117,24 @@ html.is-window-resizing *::after {
   transition: none !important;
   animation-play-state: paused !important;
 }
-html.is-window-resizing .sky-backdrop,
-html.is-window-resizing .conan-webgl-canvas,
-html.is-window-resizing .zhaolie-ambient-canvas {
-  contain: strict;
+
+/* 固定背景保持在同一个合成层，窗口尺寸变化时只拉伸已有纹理，不重新分配页面层。 */
+.sky-backdrop,
+.dawn-backdrop,
+.rainbow-backdrop,
+.gujian-dark-backdrop,
+.gujian-light-backdrop,
+.nanyuan-dark-backdrop,
+.nanyuan-light-backdrop,
+.zhaolie-dark-backdrop,
+.zhaolie-light-backdrop,
+.nyanko-light-backdrop,
+.nyanko-dark-backdrop,
+.kid-dark-backdrop,
+.haibara-light-backdrop,
+.conan-webgl-canvas,
+.zhaolie-ambient-canvas {
+  backface-visibility: hidden;
+  transform: translateZ(0);
+  will-change: transform;
 }

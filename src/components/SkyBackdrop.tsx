@@ -1,7 +1,7 @@
 import { onSettled } from "solid-js";
 import { backdropPixelRatio, paintCanvasBackdrop, readBackdropTheme, STAR_MAP_UPDATE_MS } from "../canvasTranscript/base";
 import { mountZhaolieBackdrop } from "../zhaolieBackdrop";
-import { WINDOW_RESIZE_SETTLE_MS } from "../windowResize";
+import { isWindowResizing, WINDOW_RESIZE_SETTLE_MS } from "../windowResize";
 
 /**
  * 全局星野背景：整扇窗口只有这一张画布，压在应用层之下，侧栏（历史会话）也能透出银河。
@@ -16,7 +16,7 @@ export function SkyBackdrop() {
     let resizeTimer: number | undefined;
     let disposed = false;
     const paint = () => {
-      if (disposed || document.hidden) return;
+      if (disposed || document.hidden || isWindowResizing()) return;
       const activeTheme = document.documentElement.dataset.theme;
       if (activeTheme && activeTheme !== "ink-dark") return;
       const canvas = canvasEl;

@@ -49,15 +49,26 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JS
 
   onSettled(() => {
     let active = true;
+    let syncTimer: number | undefined;
     const syncMaximized = () => {
       void appWindow.isMaximized().then(value => {
-        if (active) setMaximized(value);
+        if (active && value !== maximized()) setMaximized(value);
       }).catch(() => {});
     };
+    const scheduleMaximizedSync = () => {
+      if (syncTimer !== undefined) window.clearTimeout(syncTimer);
+      // Native onResized fires for every edge movement. Read the maximize state
+      // once after the burst instead of invoking the Tauri bridge on every tick.
+      syncTimer = window.setTimeout(() => {
+        syncTimer = undefined;
+        syncMaximized();
+      }, 220);
+    };
     syncMaximized();
-    const unlisten = appWindow.onResized(syncMaximized);
+    const unlisten = appWindow.onResized(scheduleMaximizedSync);
     return () => {
       active = false;
+      if (syncTimer !== undefined) window.clearTimeout(syncTimer);
       void unlisten.then(remove => remove());
     };
   });
