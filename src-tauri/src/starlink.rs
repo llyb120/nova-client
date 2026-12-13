@@ -782,7 +782,8 @@ impl StarlinkHost {
                 client_id: binding.client_id.clone(),
                 client_cb: binding.client_cb,
             },
-            None => return false,
+            // 已断开的远端客户端残留帧：吞掉，绝不回落到本机 webview。
+            None => return true,
         };
         let mut frame = json!({
             "op": "channel",
@@ -823,7 +824,21 @@ impl StarlinkHost {
             clients.remove(client_id);
             clients.len()
         };
-        self.channels.lock().unwrap().retain(|_, binding| binding.client_id != client_id);
+        let dropped: Vec<u32> = {
+            let mut channels = self.channels.lock().unwrap();
+            let dropped: Vec<u32> = channels
+                .iter()
+                .filter(|(_, binding)| binding.client_id == client_id)
+                .map(|(id, _)| *id)
+                .collect();
+            channels.retain(|_, binding| binding.client_id != client_id);
+            dropped
+        };
+        // 远端断开只解绑终端视图订阅，`agy --resume` 进程继续在目标机跑。
+        // 退出阶段状态可能已释放，用 try_state 避免后台任务 panic。
+        if let Some(terminals) = app.try_state::<crate::workspace_terminal::TerminalManager>() {
+            terminals.detach_by_channel_ids(&dropped);
+        }
         let stale: Vec<String> = {
             let mut events = self.events.lock().unwrap();
             let mut stale = Vec::new();
@@ -929,7 +944,15 @@ impl StarlinkHost {
         let result = self.socket_loop(app, socket, &mut out_rx).await;
         *self.conn.lock().unwrap() = None;
         self.clients.lock().unwrap().clear();
-        self.channels.lock().unwrap().clear();
+        let dropped: Vec<u32> = {
+            let mut channels = self.channels.lock().unwrap();
+            let dropped: Vec<u32> = channels.keys().copied().collect();
+            channels.clear();
+            dropped
+        };
+        if let Some(terminals) = app.try_state::<crate::workspace_terminal::TerminalManager>() {
+            terminals.detach_by_channel_ids(&dropped);
+        }
         let stale: Vec<EventSub> = self.events.lock().unwrap().drain().map(|(_, sub)| sub).collect();
         for sub in stale {
             if sub.event_id != 0 {
@@ -1638,6 +1661,16 @@ mod tests {
         assert!(!valid_event_name(""));
         assert!(!valid_event_name("bad name"));
         assert!(!valid_event_name(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn stale_synthetic_channel_frames_are_swallowed() {
+        let host = StarlinkHost::new();
+        // 远端客户端断开后残留的合成 channel：必须吞掉，不能回落到本机 webview。
+        let stale = CallbackFn(SYNTHETIC_CHANNEL_BASE + 9);
+        assert!(host.intercept_channel(stale, 0, &InvokeResponseBody::Json("{}".into())));
+        // 本机 channel 不受影响。
+        assert!(!host.intercept_channel(CallbackFn(17), 0, &InvokeResponseBody::Json("{}".into())));
     }
 
     #[test]

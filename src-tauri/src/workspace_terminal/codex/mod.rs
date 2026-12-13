@@ -726,6 +726,7 @@ pub(super) async fn launch(
         crate::acp::assign_pid_to_agent_job(pid);
     }
 
+    let channel_id = Some(channel.id());
     let (m, sid, thread, out) = (manager.clone(), id.clone(), tid.clone(), channel.clone());
     tauri::async_runtime::spawn_blocking(move || {
         start_with_kind(
@@ -733,8 +734,10 @@ pub(super) async fn launch(
             sid,
             Some(thread),
             Some(TerminalCliKind::Codex),
+            true,
             tui,
             size,
+            channel_id,
             move |event| out.send(event).map_err(|e| e.to_string()),
         )
     })
@@ -759,6 +762,7 @@ pub(super) async fn launch(
         );
     }
 
+    let session_id = id.clone();
     let tid_cleanup = tid.clone();
     let sid_cleanup = id.clone();
     tauri::async_runtime::spawn(async move {
@@ -814,6 +818,12 @@ pub(super) async fn launch(
         init_command: None,
         alt_screen: true,
         cli_kind: Some(TerminalCliKind::Codex.as_str()),
+        session_id: Some(session_id),
+        viewer_id: Some(1),
+        reused: false,
+        primary: true,
+        cols: Some(size.cols),
+        rows: Some(size.rows),
     })
 }
 
