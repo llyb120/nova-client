@@ -4,7 +4,7 @@ import { api } from "../ipc";
 import { setSearchReveal, state } from "../store";
 import type { ThreadMeta } from "../types";
 import { threadBadgeInfo } from "../utils";
-import { IconTerminalKind, IconSearch } from "./icons";
+import { IconAntigravityCli, IconDevinCli, IconSearch, IconTerminal } from "./icons";
 
 type Result = Awaited<ReturnType<typeof api.searchThreads>>[number];
 
@@ -12,7 +12,16 @@ function ThreadBadgeIcon(props: { thread: ThreadMeta }) {
   const badge = () => threadBadgeInfo(props.thread);
   return (
     <Show when={props.thread.terminalThread}>
-      <IconTerminalKind kind={badge().cliKind} size={11} />
+      <Show
+        when={badge().cliKind === "antigravity"}
+        fallback={
+          <Show when={badge().cliKind === "devin"} fallback={<IconTerminal size={11} />}>
+            <IconDevinCli size={11} />
+          </Show>
+        }
+      >
+        <IconAntigravityCli size={11} />
+      </Show>
     </Show>
   );
 }

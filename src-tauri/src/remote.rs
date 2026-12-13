@@ -1114,7 +1114,10 @@ fn eligible(t: &Thread) -> bool {
 }
 
 fn cli_agent_kind_str(cli_kind: crate::workspace_terminal::TerminalCliKind) -> &'static str {
-    cli_kind.as_str()
+    match cli_kind {
+        crate::workspace_terminal::TerminalCliKind::Antigravity => AgentKind::Antigravity.as_str(),
+        crate::workspace_terminal::TerminalCliKind::Devin => "devin",
+    }
 }
 
 fn thread_metas(app: &AppHandle) -> Vec<RemoteThreadMeta> {
@@ -1247,7 +1250,6 @@ fn terminal_menus(app: &AppHandle) -> Vec<RemoteTerminalMenu> {
                     item.mode,
                     crate::settings::TerminalMenuMode::Antigravity
                         | crate::settings::TerminalMenuMode::Devin
-                        | crate::settings::TerminalMenuMode::Codex
                 ) && !item.name.trim().is_empty()
             })
             .map(|item| RemoteTerminalMenu {
@@ -1258,25 +1260,17 @@ fn terminal_menus(app: &AppHandle) -> Vec<RemoteTerminalMenu> {
             .collect()
     };
     if menus.is_empty() {
-        let (agy_available, devin_available, codex_available) = {
+        let (agy_available, devin_available) = {
             let avail = state.backend_availability.lock().unwrap();
             (
                 avail.get(AgentKind::Antigravity.as_str()).copied().unwrap_or(false),
                 avail.get("devin").copied().unwrap_or(false),
-                avail.get("codex").copied().unwrap_or(false),
             )
         };
         if agy_available {
             menus.push(RemoteTerminalMenu {
                 id: "__default_agy__".to_string(),
                 name: "Antigravity CLI".to_string(),
-                model: String::new(),
-            });
-        }
-        if codex_available {
-            menus.push(RemoteTerminalMenu {
-                id: "__default_codex__".to_string(),
-                name: "Codex CLI".to_string(),
                 model: String::new(),
             });
         }
@@ -3409,11 +3403,9 @@ async fn create_agy_terminal_thread(app: &AppHandle, cmd: &RemoteCommand) -> Res
                     item.mode,
                     crate::settings::TerminalMenuMode::Antigravity
                         | crate::settings::TerminalMenuMode::Devin
-                        | crate::settings::TerminalMenuMode::Codex
                 ) && !preset_id.is_empty()
                     && preset_id != "__default_agy__"
                     && preset_id != "__default_devin__"
-                    && preset_id != "__default_codex__"
                     && item.id == preset_id
             })
             .cloned()
@@ -3422,14 +3414,10 @@ async fn create_agy_terminal_thread(app: &AppHandle, cmd: &RemoteCommand) -> Res
         .as_ref()
         .is_some_and(|p| p.mode == crate::settings::TerminalMenuMode::Devin)
         || (matched_preset.is_none() && preset_id == "__default_devin__");
-    let is_codex = matched_preset
-        .as_ref()
-        .is_some_and(|p| p.mode == crate::settings::TerminalMenuMode::Codex)
-        || (matched_preset.is_none() && preset_id == "__default_codex__");
     let mut terminal_config = match matched_preset.as_ref() {
         Some(preset) => crate::threads::TerminalSessionConfig {
             mode: preset.mode,
-            bypass_permissions: !is_codex && preset.bypass_permissions,
+            bypass_permissions: preset.bypass_permissions,
             model: preset.model.trim().to_string(),
             agy_account_id: if preset.mode == crate::settings::TerminalMenuMode::Antigravity {
                 preset.agy_account_id.clone()
@@ -3443,14 +3431,12 @@ async fn create_agy_terminal_thread(app: &AppHandle, cmd: &RemoteCommand) -> Res
             args: Vec::new(),
         },
         None => crate::threads::TerminalSessionConfig {
-            mode: if is_codex {
-                crate::settings::TerminalMenuMode::Codex
-            } else if is_devin {
+            mode: if is_devin {
                 crate::settings::TerminalMenuMode::Devin
             } else {
                 crate::settings::TerminalMenuMode::Antigravity
             },
-            bypass_permissions: !is_codex,
+            bypass_permissions: true,
             model: String::new(),
             agy_account_id: None,
             unlock_region: false,
@@ -3481,7 +3467,7 @@ async fn create_agy_terminal_thread(app: &AppHandle, cmd: &RemoteCommand) -> Res
         .as_ref()
         .map(|p| p.name.trim().to_string())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| if is_codex { "Codex" } else if is_devin { "Devin" } else { "Antigravity" }.to_string());
+        .unwrap_or_else(|| if is_devin { "Devin" } else { "Antigravity" }.to_string());
     thread.updated_at = crate::threads::now_ms();
     {
         let mut store = state.store.lock().unwrap();
@@ -3606,7 +3592,7 @@ async fn send_agy_terminal_prompt(
         return Err("内容和附件不能同时为空".into());
     }
     let state = app.state::<AppState>();
-    let (thread_cwd, is_agy_terminal, is_codex) = {
+    let (thread_cwd, is_agy_terminal) = {
         let store = state.store.lock().unwrap();
         let thread = store.get(thread_id).ok_or("会话不存在")?;
         if !eligible(thread) {
@@ -3615,11 +3601,10 @@ async fn send_agy_terminal_prompt(
         (
             thread.cwd.clone(),
             crate::workspace_terminal::is_agy_terminal_thread(thread),
-            crate::workspace_terminal::terminal_cli_kind(thread) == Some(crate::workspace_terminal::TerminalCliKind::Codex),
         )
     };
     let paths = crate::workspace_terminal::save_remote_terminal_attachments(images)?;
-    let (native_image_paths, fallback_paths) = if is_agy_terminal || is_codex {
+    let (native_image_paths, fallback_paths) = if is_agy_terminal {
         crate::workspace_terminal::partition_agy_attachment_paths(&paths)
     } else {
         (Vec::new(), paths.clone())
@@ -3922,7 +3907,7 @@ fn strip_fire_prefix(input: &str) -> &str {
 }
 
 async fn stop_thread(app: &AppHandle, thread_id: &str) -> Result<(), String> {
-    let (is_cli, is_agy_terminal, is_codex) = {
+    let (is_cli, is_agy_terminal) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
         let thread = store.get(thread_id).ok_or("会话不存在")?;
@@ -3934,16 +3919,13 @@ async fn stop_thread(app: &AppHandle, thread_id: &str) -> Result<(), String> {
         if !is_cli && !thread.agent_kind.is_supported() {
             return Err("已移除后端不可用".into());
         }
-        (is_cli, is_agy, crate::workspace_terminal::terminal_cli_kind(thread) == Some(crate::workspace_terminal::TerminalCliKind::Codex))
+        (is_cli, is_agy)
     };
     if is_cli {
         let state = app.state::<AppState>();
         let terminals = state.terminals.clone();
         if !terminals.has_live_session_for_thread(thread_id) {
             return Err("CLI 终端未运行，无法中断".into());
-        }
-        if is_codex {
-            return remote_terminal_ask::send_cancel_to_live_thread(&terminals, thread_id, 1).await;
         }
         let phase = terminals.thread_phase(thread_id);
         let turns = if is_agy_terminal {

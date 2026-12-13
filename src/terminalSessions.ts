@@ -26,14 +26,14 @@ import {
 import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
 import { isThemePref, type ThemePref } from "./themes";
-import type { AgyTurn, TerminalCliKind } from "./types";
+import type { AgyTurn } from "./types";
 
 export type TerminalEvent =
   | { type: "windowsPty"; build: number | null }
   | { type: "data"; data: number[] }
   | { type: "exit"; code: number | null }
   | { type: "error"; message: string };
-export type { TerminalCliKind };
+export type TerminalCliKind = "antigravity" | "devin";
 export type TerminalRuntimeSnapshotItem = {
   id: string;
   threadId?: string | null;
@@ -666,7 +666,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       if (created && typeof created.initCommand === "string") {
         tab.effectiveInitCommand = normalizeInitCommand(created.initCommand);
       }
-      if (created?.cliKind) {
+      if (created?.cliKind === "antigravity" || created?.cliKind === "devin") {
         tab.cliKind = created.cliKind;
       }
       if (created?.altScreen && !tab.altScreen) {
@@ -1083,15 +1083,7 @@ export async function sendTerminalInput(
     const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
     if (normalized.length > 0) {
       const isWindowsConpty = tab.terminal.options.windowsPty?.backend === "conpty";
-      if (tab.cliKind === "codex") {
-        // ConPTY 可能吞掉启用 bracketed paste 的控制序列。Codex 需要整段粘贴，逐行 Enter 会提前提交。
-        const bytes = new TextEncoder().encode("\x1b[200~" + normalized.replace(/\x1b/g, "") + "\x1b[201~");
-        for (let i = 0; i < bytes.length; i += 4096) {
-          tab.sendBytes(bytes.slice(i, i + 4096));
-          await tab.input;
-          if (!ready()) return false;
-        }
-      } else if (options?.useTerminalPaste || (!isWindowsConpty && tab.terminal.modes.bracketedPasteMode)) {
+      if (options?.useTerminalPaste || (!isWindowsConpty && tab.terminal.modes.bracketedPasteMode)) {
         tab.terminal.paste(normalized);
       } else {
         const chunks = encodeSoftMultilineTerminalChunks(normalized, isWindowsConpty ? 256 : 4096);
@@ -1118,15 +1110,15 @@ export async function sendTerminalInput(
     await tab.input;
     if (!ready()) return false;
     if (options?.submit !== false) {
-      if ((tab.cliKind === "devin" || tab.cliKind === "codex") && normalized) {
-        // PTY 写完不代表 CLI 已消费粘贴；等输入框重绘趋稳，再单独发一次 Enter（空闲提交与运行中引导均为 Enter）。
+      if (tab.cliKind === "devin" && normalized) {
+        // PTY 写完不代表 Devin 已消费粘贴；等输入框重绘趋稳，再单独发一次 Enter（空闲提交与运行中引导均为 Enter）。
         if (!await waitForTerminalIdleSettle(tab, { isCancelled: () => !ready() })) return false;
       } else {
         await sleep(Math.min(240, 100 + Math.floor(normalized.length / 2000) * 20));
       }
       if (!ready()) return false;
       const submitBytes =
-        options?.submit === "steer" && tab.cliKind !== "devin" && tab.cliKind !== "codex"
+        options?.submit === "steer" && tab.cliKind !== "devin"
           ? new Uint8Array([0x1b, 0x6d])
           : new Uint8Array([0x0d]);
       tab.sendBytes(submitBytes);
@@ -1298,11 +1290,10 @@ async function waitForAgyIdleOrTimeout(
       disposeFn?.();
       resolve(ok);
     };
-    const timer = window.setTimeout(() => finish(tab.cliKind !== "codex" && tab.status() === "running" && !tab.disposed), timeoutMs);
+    const timer = window.setTimeout(() => finish(tab.status() === "running" && !tab.disposed), timeoutMs);
     const statusPoll = window.setInterval(() => {
       const status = tab.status();
       if (tab.disposed || status === "exited" || status === "error") finish(false);
-      else if (tab.cliReady()) finish(true);
     }, 100);
     void listen<{ threadId: string; sessionId: string; state: string }>("terminal:agy-state", (event) => {
       if (event.payload.threadId !== threadId) return;
@@ -1347,10 +1338,7 @@ export async function dispatchRemoteTerminalSend(
   if (tab.disposed || tab.status() !== "running") {
     throw new Error(tab.error() || "CLI 终端启动失败");
   }
-  if (!spawnedHere && tab.cliKind === "codex" && !tab.cliReady()) {
-    idlePromise = waitForAgyIdleOrTimeout(threadId, tab.id, tab);
-  }
-  if (idlePromise) {
+  if (spawnedHere && idlePromise) {
     const idleReady = await idlePromise;
     if (!idleReady) {
       throw new Error(tab.error() || "终端 CLI 尚未就绪");

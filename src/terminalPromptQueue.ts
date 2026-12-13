@@ -254,7 +254,7 @@ async function fallbackDispatchTerminalItem(
 ): Promise<boolean> {
   const tab = untrack(() => getTerminalGroup(`thread:${item.threadId}`).tabs()[0]);
   if (!tab || tab.disposed || tab.status() !== "running") return false;
-  if (tab.cliKind && tab.cliReady && !untrack(tab.cliReady)) {
+  if ((tab.cliKind === "antigravity" || tab.cliKind === "devin") && tab.cliReady && !untrack(tab.cliReady)) {
     return false;
   }
   const paths = item.images.length > 0
@@ -264,7 +264,6 @@ async function fallbackDispatchTerminalItem(
     throw new Error("部分附件未能写入终端草稿");
   }
   const threadMeta = untrack(() => state.threads?.find((t) => t.id === item.threadId));
-  const isCodex = tab.cliKind === "codex" || threadMeta?.terminalConfig?.mode === "codex";
   const isDevin = tab.cliKind === "devin" || threadMeta?.terminalConfig?.mode === "devin";
   const isAgy =
     tab.cliKind === "antigravity" ||
@@ -273,7 +272,7 @@ async function fallbackDispatchTerminalItem(
     !!threadMeta?.agyConversationId;
   const submitMode: boolean | "steer" =
     steerNow && untrack(() => !!state.running[item.threadId]) ? "steer" : true;
-  const partitioned = (isAgy || isCodex) && !isDevin && paths.length > 0
+  const partitioned = isAgy && !isDevin && paths.length > 0
     ? partitionAgyAttachmentPaths(paths)
     : null;
   if (partitioned && partitioned.nativeImagePaths.length > 0) {
@@ -331,7 +330,7 @@ async function fallbackDispatchTerminalItem(
   const isClearCmd = /^\/clear(?:\s|$)/i.test(payload.trim());
   let outboundPayload = payload;
   let preparedBrief: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null = null;
-  if ((isAgy || isCodex) && !isAgySlashUiCommand(payload)) {
+  if (isAgy && !isAgySlashUiCommand(payload)) {
     preparedBrief = await prepareTerminalPromptWithDelegateBrief(item.threadId, payload);
     outboundPayload = preparedBrief.payload;
   }
@@ -346,7 +345,7 @@ async function fallbackDispatchTerminalItem(
     preparedBrief?.rollback();
   } else {
     preparedBrief?.commit();
-    if ((isAgy || isCodex) && isClearCmd) {
+    if (isAgy && isClearCmd) {
       resetBriefSentRevision(item.threadId);
     }
   }
@@ -452,7 +451,7 @@ function startTerminalPromptQueueDispatcher() {
           !tab ||
           tab.disposed ||
           tab.status() !== "running" ||
-          (tab.cliKind && tab.cliReady && !tab.cliReady())
+          ((tab.cliKind === "antigravity" || tab.cliKind === "devin") && tab.cliReady && !tab.cliReady())
         ) {
           seenThreads.add(item.threadId);
           continue;

@@ -2188,7 +2188,6 @@ async function compileHomeDelegateBundle(dev) {
         headlessBrowserEnabled: false,
         terminalMenuItems: [
           { id: "term-agy", name: "反重力 CLI", mode: "antigravity", model: "gemini-3-pro", command: "", shell: "", args: [] },
-          { id: "term-codex", name: "Codex CLI", mode: "codex", model: "local-custom", command: "", shell: "", args: [] },
           { id: "term-devin", name: "Devin CLI", mode: "devin", model: "", command: "", shell: "", args: [] },
           { id: "term-cmd", name: "PowerShell", mode: "command", command: "", shell: "powershell", args: [] },
         ],
@@ -2453,9 +2452,6 @@ test("HomeView renders SessionDelegateBar in draft mode, binds config on submit,
 
       // Switch model picker to Antigravity CLI terminal preset -> SessionDelegateBar remains visible!
       await pickTerminalPreset("反重力 CLI");
-      await page.locator(".sdb-active-strip").waitFor();
-
-      await pickTerminalPreset("Codex CLI");
       await page.locator(".sdb-active-strip").waitFor();
 
       // Switch to Devin CLI preset -> SessionDelegateBar is hidden and draft is NOT lost

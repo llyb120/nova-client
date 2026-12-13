@@ -47,13 +47,15 @@ import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import {
   IconAntigravity,
-  IconTerminalKind,
+  IconAntigravityCli,
   IconClue,
+  IconDevinCli,
   IconFile,
   IconFolder,
   IconLogo,
   IconLyra,
   IconSend,
+  IconTerminal,
   IconX,
 } from "./icons";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
@@ -133,7 +135,7 @@ export function HomeView() {
   const effectiveRoaming = () => !simpleMode() && !auto() && !!roam();
   const supportsSessionDelegate = () =>
     !effectiveRoaming() &&
-    (terminalTargetId() === undefined || terminalPreset()?.mode === "antigravity" || terminalPreset()?.mode === "codex");
+    (terminalTargetId() === undefined || terminalPreset()?.mode === "antigravity");
   // worktree：在独立 git worktree（分支 + 工作目录）中执行，不干扰主工作区正在进行的任务。
   // 通过 Alt+Enter 或工具条按钮弹窗填分支名后创建（不占用输入行空间）。
   const [cwdIsRepo, setCwdIsRepo] = createSignal(false);
@@ -577,7 +579,7 @@ export function HomeView() {
       if (terminalId !== undefined) {
         const preset = terminalPreset();
         if (!preset) throw new Error("所选终端菜单已移除，请重新选择");
-        const delegateDraft = preset.mode === "antigravity" || preset.mode === "codex" ? takeNewSessionDelegateDraft() : null;
+        const delegateDraft = preset.mode === "antigravity" ? takeNewSessionDelegateDraft() : null;
         await createTerminalThread(
           cwd(),
           preset,
@@ -1269,7 +1271,16 @@ export function HomeView() {
                             </Show>
                           }
                         >
-                          <IconTerminalKind kind={badge().cliKind} size={11} />
+                          <Show
+                            when={badge().cliKind === "antigravity"}
+                            fallback={
+                              <Show when={badge().cliKind === "devin"} fallback={<IconTerminal size={11} />}>
+                                <IconDevinCli size={11} />
+                              </Show>
+                            }
+                          >
+                            <IconAntigravityCli size={11} />
+                          </Show>
                         </Show>
                         <span>{badge().label}</span>
                       </span>

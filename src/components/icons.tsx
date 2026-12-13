@@ -1,5 +1,4 @@
 import type { JSX } from "@solidjs/web";
-import type { TerminalMenuMode } from "../types";
 
 type P = { size?: number; class?: string };
 
@@ -165,18 +164,6 @@ export const IconAntigravityCli = (p: P) =>
     </>,
     p,
   );
-export const IconCodexCli = (p: P) =>
-  svg(<><path d="M8 19H6a5 5 0 0 1-1-9.9 7 7 0 0 1 13.5 0A5 5 0 0 1 18 19h-2" /><path d="m9 11-3 3 3 3m6-6 3 3-3 3m-2-6-2 6" /></>, p);
-
-export const IconTerminalKind = (p: P & { kind?: TerminalMenuMode | null }) => (
-  <>
-    {p.kind === "antigravity" ? <IconAntigravityCli size={p.size} class={p.class} />
-      : p.kind === "devin" ? <IconDevinCli size={p.size} class={p.class} />
-      : p.kind === "codex" ? <IconCodexCli size={p.size} class={p.class} />
-      : <IconTerminal size={p.size} />}
-  </>
-);
-
 export const IconDevinCli = (p: P) =>
   svg(
     <>

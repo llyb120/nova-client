@@ -424,7 +424,6 @@ const resizeGates=new Map();
 terminalApi.create=async (id,threadId,cwd,cols,rows,channel,initCommand,allowResume)=>{
   created.push({id,threadId,cwd,cols,rows,initCommand:initCommand??null,allowResume:!!allowResume});channels.set(id,channel);
   if(created.length===1)channel.onmessage({type:'windowsPty',build:19045});
-  if(threadId==='codex-layout')return {cliKind:'codex'};
   if(fail){fail=false;throw Error('test: shell not found');}
   if(deferred){deferred=false;await new Promise(resolve=>pending.set(id,resolve));}
   if(rewrittenInit!==null){const next=rewrittenInit;rewrittenInit=null;return {initCommand:next};}
@@ -436,10 +435,7 @@ terminalApi.resize=async(id,cols,rows)=>{
 };
 terminalApi.ack=async(id,bytes)=>{acknowledged.push({id,bytes});};
 terminalApi.close=async id=>{closed.push(id);};
-api.getAgyTerminalTurns=async(tid)=>tid==='codex-layout'?[{
-  index:1,prompt:'Codex 测试提问',promptTimestamp:1700000000000,response:'Codex 模拟回复',
-  responseTimestamp:1700000005000,model:'local-test',responses:[],
-}]:tid==='agy-layout'?[{
+api.getAgyTerminalTurns=async(tid)=>tid==='agy-layout'?[{
   index:1,
   prompt:'第一行\\n第二行\\n第三行\\n第四行\\n第五行\\n第六行\\n第七行包含 搜索关键字 用于校验展开与高亮',
   promptTimestamp:1700000000000,
@@ -452,10 +448,6 @@ api.getAgyTerminalTurns=async(tid)=>tid==='codex-layout'?[{
 }]:[];
 flush(() => setState(s => {
   Object.assign(s, {currentId:'a',cwd:'/project/a',theme:'ink-light',items:[]});
-  s.threads.push({id:'codex-layout',title:'Codex',cwd:'/project/codex-layout',agentKind:'lyra',
-    createdAt:1,updatedAt:1,running:false,starred:false,unreadTurns:0,terminalThread:true,
-    terminalConfig:{mode:'codex',model:'local-test',initCommand:'',shell:'',args:[]},
-    codexSessionId:'01a26afa-3f5b-7033-a9d6-136a407fc836'});
   s.threads.push({id:'agy-layout',title:'Antigravity',cwd:'/project/agy-layout',agentKind:'lyra',
     createdAt:1,updatedAt:1,running:false,starred:false,unreadTurns:0,terminalThread:true,
     terminalConfig:{mode:'antigravity',agyAccountId:'fixture-account',initCommand:'',shell:'',args:[]}});
@@ -483,10 +475,10 @@ window.termTest={created,closed,writes,resized,acknowledged,
  sendCancel:()=>sendTerminalCancel(active()),
  gateResize:()=>{gatedResize=true;},hasResizeGate:id=>resizeGates.has(id),
  releaseResize:id=>{resizeGates.get(id)?.();resizeGates.delete(id);},
- closeAll:async()=>{for(const id of ['a','b','err','gated','init','agy','agy-layout','codex-layout']){const g=getTerminalGroup('thread:'+id);for(const tab of g.tabs())await closeTerminalTab(g,tab);}},
+ closeAll:async()=>{for(const id of ['a','b','err','gated','init','agy','agy-layout']){const g=getTerminalGroup('thread:'+id);for(const tab of g.tabs())await closeTerminalTab(g,tab);}},
 };
 function Fixture(){
- return <div style="display:flex;height:100vh;width:100vw"><div style="flex:1;min-width:0;display:flex"><Show when={open()}><Show when={thread()} keyed>{id=>id==='agy-layout'||id==='codex-layout'
+ return <div style="display:flex;height:100vh;width:100vw"><div style="flex:1;min-width:0;display:flex"><Show when={open()}><Show when={thread()} keyed>{id=>id==='agy-layout'
    ? <TerminalSessionView threadId={id}/>
    : <WorkspaceTerminal threadId={id} cwd={'/project/'+id} initCommand={initCommand()} fontSize={fontSize()}/>}</Show></Show></div></div>;
 }
@@ -679,21 +671,8 @@ render(()=><Fixture/>,document.getElementById('root')!);
   await page.waitForFunction(id=>String.fromCharCode(...window.termTest.writes.filter(w=>w.id===id).flatMap(w=>w.data)).includes('agy --resume conv-1 --log-file "%NOVA_AGY_LOG_FILE%"\r'),agyCreated.id);
   await assertAgyWorldlineLayout();
   if(process.env.TEST_SCREENSHOT)await page.screenshot({path:process.env.TEST_SCREENSHOT});
-  await page.evaluate(()=>window.termTest.switch('codex-layout'));
-  await page.waitForFunction(()=>window.termTest.created.at(-1)?.threadId==='codex-layout'&&window.termTest.status()==='running');
-  const worldline=page.getByRole('region',{name:'Codex CLI 对话式世界线'});
-  await worldline.getByText('Codex 模拟回复').waitFor({timeout:5000});
-  const inputResult=await page.evaluate(async()=>{
-    const test=window.termTest, last=test.created.at(-1);
-    const start=test.writes.length;
-    const cancelled=test.sendCancel();
-    const sent=await test.sendInput('中文行一\r\n第二行',{submit:'steer'});
-    const writes=test.writes.slice(start).filter(w=>w.id===last.id).flatMap(w=>w.data);
-    return {cancelled,sent,kind:test.tab(last.id).cliKind,allowResume:last.allowResume,bytes:new TextDecoder().decode(new Uint8Array(writes))};
-  });
-  assert.deepEqual(inputResult,{cancelled:true,sent:true,kind:'codex',allowResume:true,bytes:'\x1b\x1b[200~中文行一\n第二行\x1b[201~\r'});
   await page.evaluate(()=>window.termTest.closeAll());
   await page.waitForFunction(()=>window.termTest.closed.length===window.termTest.created.length);
   assert.deepEqual(errors,[]);
-  console.log('Workspace terminal: Nova eye-friendly light/dark themes, no horizontal drift, TUI shortcuts, stable OSC titles/tab DOM, footer status, UTF-8, control keys, tabs, hide/remount, wheel after restore, stable scroll on resize, conversation retention, paste, spawn/close races, errors, AGY and Codex split layouts and Codex input passed');
+  console.log('Workspace terminal: Nova eye-friendly light/dark themes, no horizontal drift, TUI shortcuts, stable OSC titles/tab DOM, footer status, UTF-8, control keys, tabs, hide/remount, wheel after restore, stable scroll on resize, conversation retention, paste, spawn/close races, errors and AGY split layout passed');
 } catch(error) { if(process.env.TEST_SCREENSHOT&&page)await page.screenshot({path:process.env.TEST_SCREENSHOT}).catch(()=>{}); throw error; } finally { await browser?.close();server?.kill();await Promise.all([`${name}.html`,`${name}.tsx`].map(path=>rm(path,{force:true}))); }

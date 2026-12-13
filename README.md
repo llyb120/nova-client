@@ -50,12 +50,6 @@ SolidJS 前端通过 Tauri 命令与事件连接 Rust 后端：
 
 配置来源、模型别名解析及认证边界见 [Lyra provider](docs/lyra-provider-models.md)。CLI 登录配置与凭据保留在原位置，不随独立后端清理而删除。
 
-### Codex CLI 终端会话
-
-先安装并登录 [Codex CLI](https://developers.openai.com/codex/cli/)。在「设置 → 通用 → 终端会话」点击「+ Codex CLI」，按需填写可执行文件路径和启动模型，保存后从首页的「终端」分组或项目右键菜单启动。留空时从 PATH 查找 `codex`，模型和权限沿用 Codex 本机设置。
-
-Nova 通过本机回环连接将原生终端界面接入同一安装的 `codex app-server`，需要支持 `--remote` 和 `--remote-auth-token-env` 的版本（已验证 0.177.3）。Nova 记录当前会话 ID 和可见问答，供世界线与搜索使用。重开时按 ID 恢复，审批和交互式提问在右侧终端处理。自定义命令中的 `codex` 仍按普通 Shell 命令运行。
-
 ## 运行前提
 
 - 使用 Lyra 普通 API provider 时配置模型服务凭据即可；仅使用本地 provider 时需要对应 CLI/桌面版的配置或登录

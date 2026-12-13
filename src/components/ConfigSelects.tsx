@@ -9,7 +9,7 @@ import {
   state,
 } from "../store";
 import { isSupportedAgentKind, type AgentKind, type ModelOptions, type TerminalMenuItem } from "../types";
-import { agentLabel, terminalCliLabel } from "../utils";
+import { agentLabel } from "../utils";
 import { acpVariants, foldEfforts as foldModelEfforts, splitEffort, stepEffort } from "../modelEfforts";
 import { recentModelRank, rememberModelPick } from "../modelRecency";
 import { SearchSelect, type SelectOption } from "./SearchSelect";
@@ -279,7 +279,7 @@ export function ModelPicker(props: {
     label: item.name.trim(),
     selectedLabel: `终端 · ${item.name.trim()}`,
     group: "终端",
-    detail: terminalCliLabel(item.mode),
+    detail: item.mode === "antigravity" ? "反重力 CLI" : item.mode === "devin" ? "Devin CLI" : undefined,
   })) ?? []);
   const modelValue = createMemo(() => {
     const terminalId = props.terminalMenus?.selectedId;

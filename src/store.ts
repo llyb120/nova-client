@@ -1558,8 +1558,8 @@ export async function createTerminalThread(
   delegateDraft?: SessionDelegateDraft | null,
 ): Promise<string> {
   const isAgy = preset?.mode === "antigravity";
-  const supportsDelegate = isAgy || preset?.mode === "codex";
-  const isCli = supportsDelegate || preset?.mode === "devin";
+  const isDevin = preset?.mode === "devin";
+  const isCli = isAgy || isDevin;
   const terminalConfig: TerminalSessionConfig | null = !preset ? null : isAgy ? {
     mode: "antigravity",
     bypassPermissions: preset.bypassPermissions !== false,
@@ -1569,9 +1569,9 @@ export async function createTerminalThread(
     initCommand: "",
     shell: "",
     args: [],
-  } : isCli ? {
-    mode: preset.mode,
-    bypassPermissions: preset.mode === "devin" && preset.bypassPermissions !== false,
+  } : isDevin ? {
+    mode: "devin",
+    bypassPermissions: preset.bypassPermissions !== false,
     model: (preset.model ?? "").trim(),
     initCommand: "",
     shell: "",
@@ -1588,12 +1588,12 @@ export async function createTerminalThread(
   try {
     t = await api.createTerminalThread(cwd, preset?.name.trim() || null, terminalConfig);
   } catch (err) {
-    if (supportsDelegate && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
+    if (isAgy && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
     throw err;
   }
   if (draft) saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli);
   rememberThreadSnapshot(t);
-  if (supportsDelegate && delegateDraft?.enabled && delegateDraft.targets.length > 0) {
+  if (isAgy && delegateDraft?.enabled && delegateDraft.targets.length > 0) {
     try {
       await applyDelegateDraftToThread(t.id, delegateDraft);
     } catch (err) {
