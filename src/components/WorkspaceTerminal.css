@@ -60,6 +60,13 @@
   --term-bg:#faf7fa; --term-surface-bg:rgba(250, 247, 250, 0.86); --term-fg:var(--text); --term-ime-bg:#efe6f0;
   color-scheme:light;
 }
+:root[data-theme="fate-saber"] .workspace-terminal-surface {
+  --term-bg:#f7f9ff; --term-surface-bg:rgba(247, 249, 255, 0.94); --term-fg:#142e54; --term-ime-bg:#e4edf9;
+  color-scheme:light;
+}
+:root[data-theme="fate-archer"] .workspace-terminal-surface {
+  --term-bg:#151014; --term-surface-bg:rgba(21, 16, 20, 0.94); --term-fg:#fff3df; --term-ime-bg:#42272a;
+}
 :root[data-theme="steins-alpha"] .workspace-terminal-surface {
   --term-bg:#fcf5eb; --term-surface-bg:rgba(252, 245, 235, 0.94); --term-fg:#382422; --term-ime-bg:#f2e2d5;
   color-scheme:light;

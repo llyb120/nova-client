@@ -1,5 +1,5 @@
 import { message } from "@tauri-apps/plugin-dialog";
-import { createEffect, createMemo, createSignal, deep, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, lazy, Loading, deep, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 
 import { api } from "../ipc";
 import { latestFireStage } from "../threadDisplay";
@@ -41,7 +41,7 @@ import { resolveSimpleModeTarget } from "../simpleMode";
 import { agentLabel, isScratch, threadBadgeInfo } from "../utils";
 import { SteinsArt, SteinsIntro } from "./SteinsHome";
 import { HomeThemePicker } from "./ThemePicker";
-import { getThemeMeta, isSteinsTheme, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme } from "../themes";
+import { getThemeMeta, isFateTheme, isSteinsTheme, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme } from "../themes";
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
@@ -65,6 +65,8 @@ import { SessionDelegateBar } from "./SessionDelegateBar";
 import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
 import { TypewriterText } from "./TypewriterText";
+
+const FateHome = lazy(() => import("./fate/FateHome"));
 
 const LAST_NEW_THREAD_PROJECT_KEY = "fd:lastNewThreadProject";
 const AUTO_MODE_KEY = "fd:newThreadAutoMode";
@@ -927,7 +929,9 @@ export function HomeView() {
   return (
     <main class="home">
       <Show when={isSteinsTheme(state.theme)}><SteinsArt /></Show>
+      <Show when={isFateTheme(state.theme)}><Loading><FateHome hasRecent={recent().length > 0} /></Loading></Show>
       <div class="home-center">
+        <Show when={!isFateTheme(state.theme)}>
         <header class="home-intro">
           <Show when={!isSteinsTheme(state.theme)} fallback={<SteinsIntro />}>
             <div class="home-theme-row">
@@ -1041,6 +1045,7 @@ export function HomeView() {
             </Show>
           </Show>
         </header>
+        </Show>
 
         <div class="home-composer-shell">
           <div

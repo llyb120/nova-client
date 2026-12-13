@@ -30,6 +30,7 @@
 :root[data-theme="nanyuan-light"],
 :root[data-theme="zhaolie-light"],
 :root[data-theme="nyanko-light"],
+:root[data-theme="fate-saber"],
 :root[data-theme="haibara-light"] {
   --agent-lyra: #bf623e;
   --agent-antigravity-cli: #0b76c2;
@@ -43,6 +44,7 @@
 :root[data-theme="zhaolie-light"],
 :root[data-theme="nyanko-light"],
 :root[data-theme="haibara-light"],
+:root[data-theme="fate-saber"],
 :root[data-theme="steins-alpha"] {
   /* 浅色模式：Chrome 官方饱和实色分组胶囊 + 纯白字 */
   --tab-group-c0: #1a73e8;
@@ -1048,6 +1050,7 @@ button {
 :root[data-theme="zhaolie-light"] .window-titlebar,
 :root[data-theme="nyanko-light"] .window-titlebar,
 :root[data-theme="haibara-light"] .window-titlebar,
+:root[data-theme="fate-saber"] .window-titlebar,
 :root[data-theme="steins-alpha"] .window-titlebar {
   background: color-mix(in srgb, var(--bg-sidebar) 80%, var(--text) 10%);
 }

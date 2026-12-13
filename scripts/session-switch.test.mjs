@@ -4,12 +4,28 @@ import { test } from "node:test";
 import { transformSync } from "esbuild";
 import ts from "typescript";
 import { createEffect, createMemo, createRoot, createSignal, createStore, flush, onFlush, reconcile } from "@solidjs/signals";
+import { chapterForThread, drawChapter } from "../src/fateSession.ts";
 import { taskChains } from "../src/taskChains.ts";
 import { splitEffort } from "../src/modelEfforts.ts";
 
 const store = readFileSync(new URL("../src/store.ts", import.meta.url), "utf8");
 const sidebar = readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
 const js = (source) => transformSync(source, { loader: "ts", target: "esnext" }).code;
+
+test("Fate 新会话按权重抽取，连续不重复，旧会话稳定映射", () => {
+  let seed = 0x2026;
+  const random = () => ((seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 2 ** 32);
+  let previous = null;
+  const counts = [0, 0, 0, 0, 0];
+  for (let n = 0; n < 100000; n++) {
+    const next = drawChapter(previous, random);
+    assert.notEqual(next, previous);
+    counts[next]++;
+    previous = next;
+  }
+  for (const [i, count] of counts.entries()) assert.ok(Math.abs(count - (i === 4 ? 12000 : 22000)) < 500);
+  assert.equal(chapterForThread("old-thread"), chapterForThread("old-thread"));
+});
 
 test("worktree 首条提示词按创建结果路由，不因后台建树失败发到源目录", async () => {
   const start = store.slice(store.indexOf("export async function createThread("), store.indexOf("export async function createTerminalThread("));
@@ -23,7 +39,10 @@ test("worktree 首条提示词按创建结果路由，不因后台建树失败�
     const sent = [];
     const noop = () => {};
     const thread = { id: "session", cwd, worktree, agentKind: "lyra" };
+    const bound = [];
     const deps = {
+      state: { fateChapter: 3 },
+      rememberChapter: (id, chapter) => bound.push([id, chapter]),
       api: {
         createThread: async () => thread,
         getThread: async () => ({ ...thread, cwd: latestCwd, worktree: latestWorktree }),
@@ -39,6 +58,7 @@ test("worktree 首条提示词按创建结果路由，不因后台建树失败�
     const draft = { text: "one prompt", images: [] };
     await createThread("repo", "lyra", "", "build", "", false, true, "", "topic", draft);
     await new Promise(setImmediate);
+    assert.deepEqual(bound, [["session", 3]]);
     assert.deepEqual(sent, expectedCwd ? [{ id: "session", ...draft, cwd: expectedCwd }] : []);
   }
 });

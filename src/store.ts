@@ -67,7 +67,8 @@ import { taskChains } from "./taskChains";
 import { latestFireStage } from "./threadDisplay";
 import { buildEasyPrompt, buildIntegrateModelPrompt, buildPlanPrompt, buildSetupImagePrompt, buildGenerateImagePrompt } from "./builtinPrompts";
 import { rememberPromptDisplay } from "./promptDisplay";
-import { canAccessTheme, isLightTheme, isThemePref, seriesForTheme, type ThemePref, type ThemeSeries } from "./themes";
+import { drawChapter, rememberChapter } from "./fateSession";
+import { canAccessTheme, isFateTheme, isLightTheme, isThemePref, seriesForTheme, type ThemePref, type ThemeSeries } from "./themes";
 import { onScheduleRunUpdated, type ScheduleRunStatus } from "./schedule";
 import {
   applyDelegateActivityUpdate,
@@ -228,6 +229,7 @@ interface AppStore {
   pendingNewSessionSeed: PendingNewSessionSeed | null;
   homeComposerFocusAt: number;
   theme: ThemePref;
+  fateChapter: number | null;
   backendAvailability: Record<string, boolean>;
   antigravityAccounts: AntigravityAccountsSnapshot | null;
   antigravityAccountBusy: boolean;
@@ -247,6 +249,7 @@ interface AppStore {
   codexQuotaErrorByAccount: Record<string, string | null>;
 }
 
+const initialTheme = readThemePref();
 export const [state, setState] = createStore<AppStore>({
   threads: [],
   projects: [],
@@ -293,7 +296,8 @@ export const [state, setState] = createStore<AppStore>({
   view: "home",
   pendingNewSessionSeed: null,
   homeComposerFocusAt: 0,
-  theme: readThemePref(),
+  theme: initialTheme,
+  fateChapter: isFateTheme(initialTheme) ? drawChapter(null) : null,
   backendAvailability: {},
   antigravityAccounts: null,
   antigravityAccountBusy: false,
@@ -338,7 +342,10 @@ function applyThemeLocal(theme: ThemePref) {
   }
   localStorage.setItem(THEME_KEY, theme);
   applyThemeToDom(theme);
-  setState(s => { s.theme = theme; });
+  setState(s => {
+    s.theme = theme;
+    s.fateChapter = isFateTheme(theme) ? s.fateChapter ?? drawChapter(null) : null;
+  });
 }
 
 export function toggleSteinsGate() {
@@ -1122,6 +1129,7 @@ export function setView(view: AppStore["view"]) {
 
 /** 打开新会话页；若当前在会话中，把工作目录与模型带给 HomeView。 */
 export function openNewSession(quote = "") {
+  if (isFateTheme(state.theme)) setState(s => { s.fateChapter = drawChapter(s.fateChapter); });
   const id = state.currentId;
   if (id) {
     const meta = state.threads.find((thread) => thread.id === id);
@@ -1299,6 +1307,7 @@ export async function createRoamingThread(
   worktreeBase = "",
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
+  const submittedChapter = state.fateChapter;
   const t = await api.createRoamingThread(
     peer.token,
     peer.name,
@@ -1312,6 +1321,7 @@ export async function createRoamingThread(
     worktreeBase.trim() || null,
   );
   rememberThreadSnapshot(t);
+  if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
   flush(() => setState(s => {
     Object.assign(s, {
       expanded: {},
@@ -1753,6 +1763,7 @@ export async function createThread(
   delegateDraft?: SessionDelegateDraft | null,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
+  const submittedChapter = state.fateChapter;
   let t: Thread;
   try {
     t = await api.createThread(
@@ -1771,6 +1782,7 @@ export async function createThread(
     throw err;
   }
   rememberThreadSnapshot(t);
+  if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
   void applyPendingPreset(t.id);
   if (delegateDraft?.enabled && delegateDraft.targets.length > 0) {
     try {
@@ -2161,6 +2173,7 @@ export function createThreadOptimistic(
   delegateDraft?: SessionDelegateDraft | null,
 ): void {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
+  const submittedChapter = state.fateChapter;
   const pendingId = PENDING_THREAD_PREFIX + crypto.randomUUID();
   const hasDelegateDraft = Boolean(delegateDraft?.enabled && delegateDraft.targets.length > 0);
   if (hasDelegateDraft) {
@@ -2208,6 +2221,7 @@ export function createThreadOptimistic(
         autoScene || null,
       );
       createdId = t.id;
+      if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
       void applyPendingPreset(t.id);
       if (hasDelegateDraft) {
         try {

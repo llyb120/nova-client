@@ -452,6 +452,16 @@ const BASE_TERMINAL_THEMES = {
 
 export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
   ...BASE_TERMINAL_THEMES,
+  "fate-saber": {
+    ...BASE_TERMINAL_THEMES["ink-light"],
+    background: "#f7f9ff", foreground: "#142e54", cursor: "#164d96", cursorAccent: "#ffffff",
+    selectionBackground: "#c9dcf7", selectionInactiveBackground: "#e4edf9",
+  },
+  "fate-archer": {
+    ...BASE_TERMINAL_THEMES["kid-dark"],
+    background: "#151014", foreground: "#fff3df", cursor: "#ffac7f", cursorAccent: "#151014",
+    selectionBackground: "#613732", selectionInactiveBackground: "#42272a",
+  },
   "steins-alpha": {
     ...BASE_TERMINAL_THEMES["haibara-light"],
     background: "#fcf5eb", foreground: "#382422", cursor: "#a13f34", cursorAccent: "#fff8ef",
@@ -483,6 +493,8 @@ const TERMINAL_MIN_CONTRAST: Record<TerminalThemeMode, number> = {
   "nyanko-dark": 3,
   "kid-dark": 3,
   "haibara-light": 4.5,
+  "fate-saber": 4.5,
+  "fate-archer": 4.5,
   "steins-alpha": 4.5,
   "steins-beta": 4.5,
   "steins-gate": 4.5,
