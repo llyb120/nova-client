@@ -215,6 +215,7 @@ export function ActivityPanel() {
                     ]}
                   >
                     <div
+                      data-folder-nav-item="true"
                       class="activity-item-main"
                       role="button"
                       tabindex={0}

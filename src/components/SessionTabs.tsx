@@ -3,7 +3,6 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show
 import { Portal } from "@solidjs/web";
 import { api } from "../ipc";
 import {
-  activeRailPanel,
   activeTabRootId,
   activateTab,
   allSessionsOpen,
@@ -36,7 +35,6 @@ import {
   tabIdsInGroup,
   threadChainStatus,
   togglePinTab,
-  toggleRailPanel,
   toggleTabGroupCollapsed,
   visibleThreadsList,
 } from "../sessionTabsStore";
@@ -46,7 +44,6 @@ import {
   markThreadSwitchPointerDown,
   openNewSession,
   refreshThreads,
-  runningTaskChains,
   setState,
   showToast,
   state,
@@ -54,7 +51,6 @@ import {
 import type { ThreadMeta } from "../types";
 import { isScratch, threadBadgeInfo } from "../utils";
 import {
-  IconActivity,
   IconChevron,
   IconChevronLeft,
   IconChevronRight,
@@ -164,20 +160,6 @@ export function SessionTabs() {
     }
     list.sort((a, b) => (b.threads[0]?.updatedAt ?? 0) - (a.threads[0]?.updatedAt ?? 0));
     return list;
-  });
-
-  // 活动任务总数（运行中链 + 待确认 + 已完成未读）
-  const activityBadge = createMemo(() => {
-    const chains = runningTaskChains();
-    const { active, rootCount } = chains;
-    let unread = 0;
-    const waiting = state.permissions.length;
-    for (const t of visibleThreads()) {
-      if (!active.has(t.id) && t.id !== state.currentId) {
-        unread += state.unreadTurns[t.id] ?? 0;
-      }
-    }
-    return { running: rootCount, unread, waiting, total: rootCount + unread };
   });
 
   let scrollSyncFrame: number | undefined;
@@ -782,6 +764,7 @@ export function SessionTabs() {
             setDropGroupTarget(null);
           }}
         >
+          <span class="chrome-tab-group-dot" aria-hidden="true" />
           <span class="chrome-tab-group-name">{groupName}</span>
           <Show when={collapsed()}>
             <span class="chrome-tab-group-count">{groupTabIds().length}</span>
@@ -878,7 +861,7 @@ export function SessionTabs() {
       {/* 留白拖动区：模拟 Chrome 标签栏空白处，支持拖动与双击最大化窗口 */}
       <div class="session-tabs-drag-fill" aria-hidden="true" />
 
-      {/* 右侧快捷动作组：全部会话下拉 / 搜索 / 活动任务 */}
+      {/* 右侧快捷动作组：全部会话下拉 / 搜索 / 右侧栏 */}
       <div class="session-tabs-tools">
         <button
           ref={allMenuBtnRef}
@@ -901,40 +884,6 @@ export function SessionTabs() {
         >
           <IconSearch size={13} />
           <span class="session-tabs-tool-label">搜索</span>
-        </button>
-
-        <button
-          type="button"
-          class={[
-            "session-tabs-tool-btn",
-            "session-tabs-activity-btn",
-            {
-              active: activeRailPanel() === "activity",
-              "has-running": activityBadge().running > 0,
-              "has-waiting": activityBadge().waiting > 0,
-              "has-unread": activityBadge().unread > 0,
-            },
-          ]}
-          title={`活动任务 · 运行中 ${activityBadge().running} / 未读 ${activityBadge().unread}`}
-          aria-label="活动任务"
-          onClick={() => toggleRailPanel("activity")}
-        >
-          <IconActivity size={13} />
-          <span class="session-tabs-tool-label">活动</span>
-          <Show when={activityBadge().total > 0 || activityBadge().waiting > 0}>
-            <span
-              class={[
-                "session-tabs-activity-count",
-                {
-                  running: activityBadge().running > 0,
-                  unread: activityBadge().unread > 0,
-                  waiting: activityBadge().waiting > 0,
-                },
-              ]}
-            >
-              {activityBadge().total > 99 ? "99+" : activityBadge().total || activityBadge().waiting}
-            </span>
-          </Show>
         </button>
 
         <Show when={currentSessionBridge()?.canToggleWorkspace && currentSessionBridge()?.toggleWorkspace}>

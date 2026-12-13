@@ -68,6 +68,7 @@ export function initWindowResizeGuard(): () => void {
 
   const root = document.documentElement;
   syncNativeWindowBackground();
+  const rafSync = window.requestAnimationFrame(() => syncNativeWindowBackground());
   const themeObserver = new MutationObserver(() => syncNativeWindowBackground());
   themeObserver.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
 
@@ -87,6 +88,7 @@ export function initWindowResizeGuard(): () => void {
 
   window.addEventListener("resize", onResize, { passive: true });
   cleanup = () => {
+    window.cancelAnimationFrame(rafSync);
     if (settleTimer !== undefined) window.clearTimeout(settleTimer);
     settleTimer = undefined;
     active = false;

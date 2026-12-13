@@ -29,7 +29,7 @@ import {
   reopenLastClosedTab,
   switchTabByIndex,
   switchTabRelative,
-  toggleRailPanel,
+  toggleFolderPanel,
 } from "./sessionTabsStore";
 import { syncWorkspaceOpen } from "./workspaceLayout";
 import { initWindowResizeGuard } from "./windowResize";
@@ -211,7 +211,7 @@ export default function App() {
     onNextTab: () => void switchTabRelative(1),
     onPrevTab: () => void switchTabRelative(-1),
     onOpenAllSessions: () => openAllSessionsModal("all"),
-    onOpenProjects: () => toggleRailPanel("projects"),
+    onOpenProjects: () => toggleFolderPanel(),
     onSwitchTabIndex: (index) => void switchTabByIndex(index),
   });
 

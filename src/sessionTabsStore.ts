@@ -844,7 +844,7 @@ export function toggleRailPanel(panel: RailPanelId): void {
 
 export function toggleFolderPanel(): void {
   const cur = untrack(activeRailPanel);
-  if (cur === "projects" || cur === "sessions") {
+  if (cur !== null) {
     setActiveRailPanel(null);
     return;
   }

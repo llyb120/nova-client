@@ -36,7 +36,7 @@ export const DEFAULT_BROWSER_SHORTCUT_HINTS: ReadonlyArray<{
   { action: "nextTab", keys: "Ctrl/Cmd + Tab", label: "切换下一个标签" },
   { action: "prevTab", keys: "Ctrl/Cmd + Shift + Tab", label: "切换上一个标签" },
   { action: "openAllSessions", keys: "Ctrl/Cmd + K", label: "打开全部会话" },
-  { action: "openProjects", keys: "Ctrl/Cmd + Shift + P", label: "打开项目管理" },
+  { action: "openProjects", keys: "Ctrl/Cmd + P", label: "打开项目与会话" },
   { action: "switchTab", keys: "Alt + 1 ~ 9", label: "切换前九个标签" },
 ];
 
@@ -361,7 +361,7 @@ export function mountBrowserTabShortcuts(handlers: {
       return;
     }
 
-    // Ctrl/Cmd + Shift + P -> 打开项目管理
+    // Ctrl/Cmd + Shift + P -> 兼容打开左侧项目与会话管理
     if (event.shiftKey && key === "p") {
       if (hasCustomOverride("openProjects")) return;
       event.preventDefault();
@@ -371,6 +371,15 @@ export function mountBrowserTabShortcuts(handlers: {
     }
 
     if (event.shiftKey) return;
+
+    // Ctrl/Cmd + P -> 直接打开左侧 Folder（项目与会话管理对话框），同时拦截浏览器打印弹窗
+    if (key === "p") {
+      if (hasCustomOverride("openProjects")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onOpenProjects();
+      return;
+    }
 
     // Ctrl/Cmd + T -> 新建会话
     if (key === "t") {

@@ -1,6 +1,6 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { confirm, message } from "@tauri-apps/plugin-dialog";
-import { createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { Portal, type JSX } from "@solidjs/web";
 import { api } from "../ipc";
 import {
@@ -45,7 +45,6 @@ import {
 import type { TerminalMenuItem, ThreadMeta, Worktree } from "../types";
 import { isScratch } from "../utils";
 import { ActivityPanel } from "./ActivityPanel";
-import { CurrentSessionCard } from "./CurrentSessionCard";
 import {
   IconBell,
   IconBroadcast,
@@ -431,7 +430,119 @@ export function Sidebar(props: {
     }
   };
 
-  // 点击外部关闭右键菜单，按 Escape 关闭菜单或项目/会话管理对话框
+  // ===== Folder 居中管理对话框的键盘上下键导航（项目 / 会话 / 活动通用） =====
+  let folderModalRef: HTMLDivElement | undefined;
+  let selectedNavEl: HTMLElement | null = null;
+  let navSyncScheduled = false;
+
+  const getFolderNavItems = (): HTMLElement[] =>
+    folderModalRef ? Array.from(folderModalRef.querySelectorAll<HTMLElement>("[data-folder-nav-item]")) : [];
+
+  const clearFolderNavSelection = () => {
+    if (selectedNavEl) {
+      selectedNavEl.classList.remove("kbd-selected");
+      selectedNavEl.removeAttribute("data-kbd-selected");
+      selectedNavEl = null;
+    }
+  };
+
+  const selectFolderNavElement = (el: HTMLElement | null, scroll = false) => {
+    if (selectedNavEl && selectedNavEl !== el) {
+      selectedNavEl.classList.remove("kbd-selected");
+      selectedNavEl.removeAttribute("data-kbd-selected");
+    }
+    selectedNavEl = el;
+    if (el) {
+      el.classList.add("kbd-selected");
+      el.setAttribute("data-kbd-selected", "true");
+      if (scroll) el.scrollIntoView({ block: "nearest" });
+    }
+  };
+
+  const syncFolderNavSelection = (resetToFirst = false) => {
+    const items = getFolderNavItems();
+    if (items.length === 0) {
+      clearFolderNavSelection();
+      return;
+    }
+    if (!resetToFirst && selectedNavEl && selectedNavEl.isConnected && items.includes(selectedNavEl)) {
+      selectFolderNavElement(selectedNavEl, false);
+      return;
+    }
+    selectFolderNavElement(items[0], false);
+  };
+
+  const scheduleFolderNavSync = (resetToFirst = false) => {
+    if (resetToFirst) {
+      navSyncScheduled = false;
+      queueMicrotask(() => syncFolderNavSelection(true));
+      return;
+    }
+    if (navSyncScheduled) return;
+    navSyncScheduled = true;
+    queueMicrotask(() => {
+      navSyncScheduled = false;
+      syncFolderNavSelection(false);
+    });
+  };
+
+  const moveFolderNavSelection = (delta: 1 | -1) => {
+    const items = getFolderNavItems();
+    if (items.length === 0) {
+      clearFolderNavSelection();
+      return;
+    }
+    const curIdx = selectedNavEl ? items.indexOf(selectedNavEl) : -1;
+    const nextIdx =
+      curIdx < 0
+        ? delta > 0
+          ? 0
+          : items.length - 1
+        : (curIdx + delta + items.length) % items.length;
+    selectFolderNavElement(items[nextIdx], true);
+  };
+
+  createEffect(
+    () => activeRailPanel(),
+    (panel) => {
+      if (!panel) {
+        clearFolderNavSelection();
+        return;
+      }
+      let disposed = false;
+      let observer: MutationObserver | undefined;
+      let userMovedBeforeInit = false;
+      const onInit = () => {
+        if (disposed) return;
+        const modal = folderModalRef;
+        if (!modal) return;
+        const searchInput = modal.querySelector<HTMLInputElement>(".rail-panel-search input");
+        if (searchInput) {
+          searchInput.focus({ preventScroll: true });
+        } else {
+          modal.focus({ preventScroll: true });
+        }
+        syncFolderNavSelection(!userMovedBeforeInit);
+        observer = new MutationObserver(() => scheduleFolderNavSync(false));
+        observer.observe(modal, { childList: true, subtree: true });
+      };
+      queueMicrotask(() => {
+        if (disposed) return;
+        if (folderModalRef) {
+          onInit();
+        } else {
+          window.requestAnimationFrame(onInit);
+        }
+      });
+      return () => {
+        disposed = true;
+        userMovedBeforeInit = true;
+        observer?.disconnect();
+      };
+    },
+  );
+
+  // 点击外部关闭右键菜单，按 Escape 关闭菜单或项目/会话管理对话框，按 ↑/↓/Enter 快速选择条目
   onSettled(() => {
     const onDocDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
@@ -444,13 +555,45 @@ export function Sidebar(props: {
         } else if (activeRailPanel() && !mergeFor()) {
           closeRailPanel();
         }
+        return;
+      }
+      if (!activeRailPanel() || mergeFor() || menu() || tmenu() || renamingId()) return;
+      if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const items = getFolderNavItems();
+        if (items.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        moveFolderNavSelection(e.key === "ArrowDown" ? 1 : -1);
+        return;
+      }
+
+      if (e.key === "Enter" && !e.shiftKey) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (
+          activeEl &&
+          folderModalRef?.contains(activeEl) &&
+          activeEl.tagName === "BUTTON" &&
+          !activeEl.hasAttribute("data-folder-nav-item")
+        ) {
+          return;
+        }
+        const target =
+          selectedNavEl && selectedNavEl.isConnected
+            ? selectedNavEl
+            : getFolderNavItems()[0] ?? null;
+        if (!target) return;
+        e.preventDefault();
+        e.stopPropagation();
+        target.click();
       }
     };
     document.addEventListener("mousedown", onDocDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("mousedown", onDocDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
     };
   });
 
@@ -472,6 +615,7 @@ export function Sidebar(props: {
     return (
       <div class="session-panel-row-wrap">
         <div
+          data-folder-nav-item="true"
           class={[
             "thread-item",
             "session-panel-item",
@@ -653,6 +797,7 @@ export function Sidebar(props: {
               {(child) => (
                 <button
                   type="button"
+                  data-folder-nav-item="true"
                   class={[
                     "session-panel-child",
                     {
@@ -779,8 +924,8 @@ export function Sidebar(props: {
             style={{ "--rail-project-color": currentProjectMeta().color }}
             title={
               currentProjectMeta().key
-                ? `项目与会话管理 (Ctrl+Shift+P)\n当前项目：${currentProjectMeta().name}（${currentProjectMeta().sessionCount} 个会话）\n${currentProjectMeta().key}${currentProjectMeta().worktreeCount > 0 ? `\nWorktree：${currentProjectMeta().worktreeCount}` : ""}`
-                : `项目与会话管理 (Ctrl+Shift+P)\n共 ${currentProjectMeta().sessionCount} 个会话`
+                ? `项目与会话管理 (Ctrl+P)\n当前项目：${currentProjectMeta().name}（${currentProjectMeta().sessionCount} 个会话）\n${currentProjectMeta().key}${currentProjectMeta().worktreeCount > 0 ? `\nWorktree：${currentProjectMeta().worktreeCount}` : ""}`
+                : `项目与会话管理 (Ctrl+P)\n共 ${currentProjectMeta().sessionCount} 个会话`
             }
             aria-label="项目与会话"
             aria-expanded={activeRailPanel() === "projects" || activeRailPanel() === "sessions" ? "true" : "false"}
@@ -886,7 +1031,7 @@ export function Sidebar(props: {
         </div>
       </nav>
 
-      {/* ===== 居中管理对话框（点击左侧 Folder / Ctrl+Shift+P / 顶栏「活动」弹出，不在侧边栏展开） ===== */}
+      {/* ===== 居中管理对话框（点击左侧 Folder / Ctrl+P 弹出，支持 ↑↓ 选择与 Enter 打开） ===== */}
       <Show when={activeRailPanel()}>
         <Portal>
           <div
@@ -897,11 +1042,24 @@ export function Sidebar(props: {
           >
             <div
               id="main-sidebar"
+              ref={folderModalRef}
+              tabindex={-1}
               class="modal folder-manager-modal"
               role="dialog"
               aria-modal="true"
               aria-label="项目与会话管理"
               onMouseDown={(e) => e.stopPropagation()}
+              onInput={(e) => {
+                if ((e.target as HTMLElement | null)?.closest(".rail-panel-search")) {
+                  scheduleFolderNavSync(true);
+                }
+              }}
+              onMouseMove={(e) => {
+                const navEl = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-folder-nav-item]");
+                if (navEl && navEl !== selectedNavEl && folderModalRef?.contains(navEl)) {
+                  selectFolderNavElement(navEl, false);
+                }
+              }}
             >
               <div class="rail-panel-header">
                 <div class="rail-panel-tabs" role="tablist">
@@ -937,7 +1095,7 @@ export function Sidebar(props: {
                   </button>
                 </div>
                 <div class="folder-manager-head-right">
-                  <span class="folder-manager-esc-hint">Esc 关闭</span>
+                  <span class="folder-manager-esc-hint">↑↓ 选择 · Enter 打开 · Esc 关闭</span>
                   <button
                     type="button"
                     class="rail-panel-close"
@@ -960,8 +1118,6 @@ export function Sidebar(props: {
 
           <Show when={activeRailPanel() === "sessions"}>
             <div class="rail-panel-body sessions-panel">
-              <CurrentSessionCard />
-
               <div class="rail-panel-toolbar">
                 <label class="rail-panel-search">
                   <IconSearch size={13} />
@@ -1049,6 +1205,7 @@ export function Sidebar(props: {
                           <div class="session-panel-hit-group">
                             <button
                               type="button"
+                              data-folder-nav-item="true"
                               class="session-panel-hit-title"
                               onClick={() => {
                                 const q = sessionQuery().trim();
@@ -1074,6 +1231,7 @@ export function Sidebar(props: {
                               {(sn) => (
                                 <button
                                   type="button"
+                                  data-folder-nav-item="true"
                                   class="session-panel-hit-snippet"
                                   onClick={() => {
                                     const q = sessionQuery().trim();
@@ -1185,6 +1343,7 @@ export function Sidebar(props: {
                               <Show when={collapsible()}>
                                 <button
                                   type="button"
+                                  data-folder-nav-item="true"
                                   class={["thread-group-toggle", { expanded: expanded() }]}
                                   onClick={() => toggleGroupExpand(cwd)}
                                 >

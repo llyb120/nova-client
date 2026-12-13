@@ -48,6 +48,8 @@ mod usage;
 mod workspace_files;
 mod workspace_terminal;
 #[cfg(windows)]
+mod window_chrome;
+#[cfg(windows)]
 mod windows_shell_shim;
 
 /// 临时会话目录的统一父目录名（前端据此识别并显示「临时会话」）
@@ -2667,11 +2669,32 @@ fn show_main_window(app: tauri::AppHandle) {
     updater::restore_window_on_launch(&app);
 }
 
-/// 同步原生窗口（WM_ERASEBKGND）与 WebView2 的背景色，避免改变窗口尺寸时露出白色默认底色闪烁。
+/// 同步原生窗口（WM_ERASEBKGND / 类画刷 / DWM）与 WebView2 的背景色，避免改变窗口尺寸或最大化/还原时露出白色默认底色闪烁。
 #[tauri::command]
 fn set_window_background_color(app: tauri::AppHandle, r: u8, g: u8, b: u8) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_background_color(Some(tauri::window::Color(r, g, b, 255)));
+        #[cfg(windows)]
+        window_chrome::update_background_color(&win, r, g, b);
+    }
+}
+
+/// 切换主窗口最大化/还原：Windows 上走原生 `WM_SYSCOMMAND` 绕过 tao `apply_diff` 的白屏闪动。
+#[tauri::command]
+async fn toggle_window_maximize(window: tauri::WebviewWindow) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        window_chrome::toggle_maximize(window).await
+    }
+    #[cfg(not(windows))]
+    {
+        let next = !window.is_maximized().map_err(|e| e.to_string())?;
+        if next {
+            window.maximize().map_err(|e| e.to_string())?;
+        } else {
+            window.unmaximize().map_err(|e| e.to_string())?;
+        }
+        window.is_maximized().map_err(|e| e.to_string())
     }
 }
 
@@ -5849,6 +5872,9 @@ pub fn run() {
 
             #[cfg(windows)]
             {
+                if let Some(win) = app.get_webview_window("main") {
+                    window_chrome::install(&win);
+                }
                 agent_glow::init(app.handle());
                 jianlai::warm_up_ocr();
             }
@@ -6120,6 +6146,7 @@ pub fn run() {
             report_activity,
             show_main_window,
             set_window_background_color,
+            toggle_window_maximize,
             start_window_drag,
             updater::get_window_layout,
             updater::set_window_layout,

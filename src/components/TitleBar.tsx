@@ -72,6 +72,15 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JS
   });
 
   const toggleMaximize = async () => {
+    try {
+      const next = await invoke<boolean>("toggle_window_maximize");
+      if (typeof next === "boolean") {
+        setMaximized(next);
+        return;
+      }
+    } catch {
+      // 非桌面或降级环境回落到 Tauri 默认接口
+    }
     await appWindow.toggleMaximize();
     setMaximized(await appWindow.isMaximized());
   };

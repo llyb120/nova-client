@@ -227,6 +227,7 @@ export function ProjectsPanel() {
     return (
       <div class={["project-panel-card", { current: proj.isCurrent }]}>
         <div
+          data-folder-nav-item="true"
           class="project-panel-card-main"
           role="button"
           tabindex={0}
@@ -343,6 +344,7 @@ export function ProjectsPanel() {
                 <div class="project-panel-wt-row">
                   <button
                     type="button"
+                    data-folder-nav-item="true"
                     class="project-panel-wt-main"
                     title={wt.path}
                     onClick={() => {

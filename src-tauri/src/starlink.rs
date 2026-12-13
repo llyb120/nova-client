@@ -62,6 +62,8 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "starlink_emit",
     "start_window_drag",
     "show_main_window",
+    "set_window_background_color",
+    "toggle_window_maximize",
     "get_window_layout",
     "set_window_layout",
     "clipboard_image",
