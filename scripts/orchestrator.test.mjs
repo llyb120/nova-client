@@ -1401,6 +1401,7 @@ async function compileTerminalStageBundle(dev) {
     export const ensureModelOptions = async () => {};
     export const refreshAntigravityAccounts = async () => state.antigravityAccounts;
     export const refreshAntigravityQuota = async () => {};
+    export const refreshCodexQuota = async () => {};
     export const refreshThreads = async () => { window.__stageEvents.refreshedThreads += 1; };
     export const modelChoices = (kind) => state.modelOptions[kind]?.configOptions?.[0]?.options ?? [];
     export const modelFavoriteIds = () => [];
@@ -1422,6 +1423,10 @@ async function compileTerminalStageBundle(dev) {
     export const deleteThread = async (threadId) => {
       window.__stageEvents.deletedThreads.push(threadId);
     };
+    export const closeThread = () => {};
+    export const sendPrompt = async () => {};
+    export const sendPromptTo = async () => {};
+    export const setPromptQueuedThreads = () => {};
     export const startStageThread = async (sourceThreadId, prompt) => {
       window.__stageEvents.startedStages.push({ sourceThreadId, prompt });
       if (window.__unmountOnStageStart) {
@@ -1457,6 +1462,7 @@ async function compileTerminalStageBundle(dev) {
     export const closeTerminalTab = async () => {};
     export const createTerminalTab = () => mockTab;
     export const sendTerminalCancel = () => true;
+    export const dispatchRemoteTerminalCancel = async () => true;
     export const sendTerminalSwarmBoardToggle = async () => true;
     export const sendTerminalKeySteps = async () => true;
     export const waitForTerminalIdleSettle = async () => true;
@@ -1522,6 +1528,9 @@ async function compileTerminalStageBundle(dev) {
         ],
         getAgyTerminalSwarm: async () => null,
         getDevinTerminalModels: async () => ({ configOptions: [] }),
+        getCodexTerminalModels: async () => ({ configOptions: [] }),
+        submitCodexTerminalAsk: async () => {},
+        skipCodexTerminalAsk: async () => {},
         saveTerminalAttachments: async (attachments) => {
           window.__stageEvents.savedAttachments.push(attachments.length);
           return attachments.map((_, i) => "C:/tmp/att-" + i + ".png");
@@ -1536,7 +1545,9 @@ async function compileTerminalStageBundle(dev) {
     `,
     TitleBar: `export function TitleBarPortal(props) { return <div class="titlebar-view" style="height:44px;flex:none;display:flex;align-items:center;padding:0 12px;border-bottom:1px solid var(--border-light);">{props.children}</div>; }`,
     AntigravityQuotaBadge: `export function AntigravityQuotaBadge() { return null; }`,
+    CodexQuotaBadge: `export function CodexQuotaBadge() { return null; }`,
     TerminalAgyHandoffPicker: `export function TerminalAgyHandoffPicker() { return null; }`,
+    TerminalCodexHandoffPicker: `export function TerminalCodexHandoffPicker() { return null; }`,
     WorkspaceTerminal: mockWorkspaceTerminal,
   };
 
@@ -1561,7 +1572,7 @@ async function compileTerminalStageBundle(dev) {
             ({ path }) => ({ path, namespace: "mock" }),
           );
           builder.onResolve(
-            { filter: /^(\.\.\/|\.\/src\/|\.\/)(store|terminalSessions|sessionShortcuts|ipc|TitleBar|AntigravityQuotaBadge|TerminalAgyHandoffPicker|WorkspaceTerminal)$/ },
+            { filter: /^(\.\.\/|\.\/src\/|\.\/)(store|terminalSessions|sessionShortcuts|ipc|TitleBar|AntigravityQuotaBadge|CodexQuotaBadge|TerminalAgyHandoffPicker|TerminalCodexHandoffPicker|WorkspaceTerminal)$/ },
             ({ path }) => ({
               path: path.replace(/^(\.\.\/|\.\/src\/|\.\/)/, ""),
               namespace: "mock",
@@ -2188,6 +2199,7 @@ async function compileHomeDelegateBundle(dev) {
         headlessBrowserEnabled: false,
         terminalMenuItems: [
           { id: "term-agy", name: "反重力 CLI", mode: "antigravity", model: "gemini-3-pro", command: "", shell: "", args: [] },
+          { id: "term-codex", name: "Codex CLI", mode: "codex", model: "gpt-5.4", command: "", shell: "", args: [] },
           { id: "term-devin", name: "Devin CLI", mode: "devin", model: "", command: "", shell: "", args: [] },
           { id: "term-cmd", name: "PowerShell", mode: "command", command: "", shell: "powershell", args: [] },
         ],
@@ -2278,6 +2290,7 @@ async function compileHomeDelegateBundle(dev) {
     `,
     AntigravityAccountPicker: `export function AntigravityAccountPicker() { return null; }`,
     AntigravityQuotaBadge: `export function AntigravityQuotaBadge() { return null; }`,
+    CodexQuotaBadge: `export function CodexQuotaBadge() { return null; }`,
   };
 
   const { outputFiles } = await build({
@@ -2301,7 +2314,7 @@ async function compileHomeDelegateBundle(dev) {
             ({ path }) => ({ path, namespace: "mock" }),
           );
           builder.onResolve(
-            { filter: /^(\.\.\/|\.\/src\/|\.\/)(store|ipc|sessionShortcuts|AntigravityAccountPicker|AntigravityQuotaBadge)$/ },
+            { filter: /^(\.\.\/|\.\/src\/|\.\/)(store|ipc|sessionShortcuts|AntigravityAccountPicker|AntigravityQuotaBadge|CodexQuotaBadge)$/ },
             ({ path }) => ({
               path: path.replace(/^(\.\.\/|\.\/src\/|\.\/)/, ""),
               namespace: "mock",
@@ -2452,6 +2465,10 @@ test("HomeView renders SessionDelegateBar in draft mode, binds config on submit,
 
       // Switch model picker to Antigravity CLI terminal preset -> SessionDelegateBar remains visible!
       await pickTerminalPreset("反重力 CLI");
+      await page.locator(".sdb-active-strip").waitFor();
+
+      // Switch to Codex CLI terminal preset -> SessionDelegateBar remains visible too!
+      await pickTerminalPreset("Codex CLI");
       await page.locator(".sdb-active-strip").waitFor();
 
       // Switch to Devin CLI preset -> SessionDelegateBar is hidden and draft is NOT lost

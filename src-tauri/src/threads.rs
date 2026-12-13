@@ -584,6 +584,8 @@ pub struct TerminalSessionConfig {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_account_id: Option<String>,
     /// 解除地区限制：该菜单项启动的 agy（直启或自定义命令里的 agy）改用补丁副本（原二进制不改动）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub unlock_region: bool,
@@ -602,6 +604,7 @@ impl Default for TerminalSessionConfig {
             bypass_permissions: true,
             model: String::new(),
             agy_account_id: None,
+            codex_account_id: None,
             unlock_region: false,
             init_command: String::new(),
             shell: String::new(),
@@ -693,6 +696,12 @@ pub struct Thread {
     /// 终端中当前绑定的 Devin CLI 会话 ID（slug，供进入时 --resume 恢复）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devin_session_id: Option<String>,
+    /// 终端中当前绑定的 Codex CLI 会话 UUID（供进入时 `resume <uuid>` 恢复与读取原生 rollout）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_session_id: Option<String>,
+    /// Codex CLI 原生 rollout JSONL 路径提示（加速离线读取，不持久化对话正文）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_rollout_path: Option<String>,
     /// 用户手动重命名过标题时锁定，避免被自动提取的首条提示词/摘要覆盖。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_locked: bool,
@@ -855,6 +864,8 @@ impl Thread {
             terminal_config: None,
             agy_conversation_id: None,
             devin_session_id: None,
+            codex_session_id: None,
+            codex_rollout_path: None,
             title_locked: false,
             parent_thread_id: None,
             stage_source_thread_id: None,
@@ -1466,6 +1477,9 @@ pub struct ThreadMeta {
     /// 终端中当前绑定的 Devin CLI 会话 ID（slug，供进入时 --resume 恢复）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devin_session_id: Option<String>,
+    /// 终端中当前绑定的 Codex CLI 会话 UUID（供进入时 `resume <uuid>` 恢复）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_session_id: Option<String>,
     /// 会话树父节点：用于关联 Fire 和 Stage 会话。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<String>,
@@ -2202,6 +2216,8 @@ impl ThreadStore {
             copy.terminal_config = None;
             copy.agy_conversation_id = None;
             copy.devin_session_id = None;
+            copy.codex_session_id = None;
+            copy.codex_rollout_path = None;
             copy.title_locked = false;
             copy.created_at = now + index as i64;
             copy.updated_at = copy.created_at;

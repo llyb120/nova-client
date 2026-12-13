@@ -20,7 +20,8 @@ for (const source of [lib, relay, remote, sdk]) {
 assert.doesNotMatch(lib, /AcpManager::new|CodexManager::new|CodexAdapter|pub (?:claude|codex|codexplus):/);
 assert.doesNotMatch(lib, /\b(?:cli_manager|codex_app_server|codex_radar)\b/);
 assert.match(lib, /AgentKind::Lyra => s\.lyra_enabled/);
-assert.match(lib, /AgentKind::Antigravity => s\.antigravity_enabled/);
+assert.match(lib, /AgentKind::Antigravity => (?:!s\.simple_mode && )?s\.antigravity_enabled/);
+assert.doesNotMatch(lib, /AgentKind::Codex\b/);
 assert.match(lib, /if !t\.agent_kind\.is_supported\(\)/);
 assert.match(lib, /if !thread\.agent_kind\.is_supported\(\)[\s\S]*?编辑重发/);
 assert.doesNotMatch(sdk, /codex_launch|codex_app_server::(?:run|spawn_prompt)/);
@@ -28,6 +29,7 @@ assert.match(sdk, /if thread\.agent_kind != AgentKind::Lyra\s*\{[^}]*return true
 assert.doesNotMatch(read('src-tauri/src/acp.rs'), /\bAcpManager\b|\bspawn_conn\b/);
 const settings = read('src-tauri/src/settings.rs');
 assert.doesNotMatch(settings, /pub (?:claude_enabled|codex_enabled|codexplus_enabled|codex_integration|codex_args):/);
+assert.match(settings, /pub enum TerminalMenuMode[\s\S]*?Codex,/);
 for (const file of ['cli_manager.rs', 'codex_app_server.rs', 'codex_app_server', 'codex_radar.rs']) {
   assert.equal(existsSync(new URL(`../src-tauri/src/${file}`, import.meta.url)), false, `${file} must stay removed`);
 }

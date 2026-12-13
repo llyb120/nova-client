@@ -26,6 +26,12 @@ import type {
   AntigravityQuotaSnapshot,
   AgentKind,
   BranchList,
+  CodexAccount,
+  CodexAccountsExportResult,
+  CodexAccountsImportResult,
+  CodexAccountsSnapshot,
+  CodexAccountSwitchOutcome,
+  CodexQuotaSnapshot,
   IncomingRoamRequest,
   IncomingShare,
   Item,
@@ -231,6 +237,14 @@ interface AppStore {
   antigravityQuotaByAccount: Record<string, AntigravityQuotaSnapshot | null>;
   antigravityQuotaLoadingByAccount: Record<string, boolean>;
   antigravityQuotaErrorByAccount: Record<string, string | null>;
+  codexAccounts: CodexAccountsSnapshot | null;
+  codexAccountBusy: boolean;
+  codexQuota: CodexQuotaSnapshot | null;
+  codexQuotaLoading: boolean;
+  codexQuotaError: string | null;
+  codexQuotaByAccount: Record<string, CodexQuotaSnapshot | null>;
+  codexQuotaLoadingByAccount: Record<string, boolean>;
+  codexQuotaErrorByAccount: Record<string, string | null>;
 }
 
 export const [state, setState] = createStore<AppStore>({
@@ -289,6 +303,14 @@ export const [state, setState] = createStore<AppStore>({
   antigravityQuotaByAccount: {},
   antigravityQuotaLoadingByAccount: {},
   antigravityQuotaErrorByAccount: {},
+  codexAccounts: null,
+  codexAccountBusy: false,
+  codexQuota: null,
+  codexQuotaLoading: false,
+  codexQuotaError: null,
+  codexQuotaByAccount: {},
+  codexQuotaLoadingByAccount: {},
+  codexQuotaErrorByAccount: {},
 });
 
 /**
@@ -799,6 +821,244 @@ export async function importAntigravityAccounts(
     return result;
   } finally {
     setState(s => { s.antigravityAccountBusy = false; });
+  }
+}
+
+// ===== Codex CLI 多账号管理、实时配额与一键切换 =====
+
+export function activeCodexAccount(): CodexAccount | null {
+  const snap = state.codexAccounts;
+  if (!snap || !snap.activeAccountId) return null;
+  return snap.accounts.find((a) => a.id === snap.activeAccountId) ?? null;
+}
+
+export async function refreshCodexAccounts(): Promise<CodexAccountsSnapshot | null> {
+  try {
+    const snap = await api.listCodexAccounts();
+    setState(s => { s.codexAccounts = snap; });
+    return snap;
+  } catch {
+    return null;
+  }
+}
+
+function applyCodexSwitchOutcome(outcome: CodexAccountSwitchOutcome) {
+  setState(s => {
+    s.codexAccounts = outcome.snapshot;
+    s.codexQuota = null;
+    s.codexQuotaError = null;
+  });
+  void refreshCodexQuota(true);
+}
+
+const CODEX_QUOTA_TTL_MS = 60_000;
+const codexQuotaInFlight = new Map<string, Promise<CodexQuotaSnapshot | null>>();
+
+export function codexQuotaSnapshotFor(
+  accountId?: string | null,
+): CodexQuotaSnapshot | null {
+  const id = normalizeQuotaAccountId(accountId);
+  if (id) {
+    return (
+      state.codexQuotaByAccount[id] ??
+      (state.codexQuota?.accountId === id ? state.codexQuota : null)
+    );
+  }
+  return state.codexQuota;
+}
+
+export function codexQuotaLoadingFor(accountId?: string | null): boolean {
+  const id = normalizeQuotaAccountId(accountId);
+  return id ? !!state.codexQuotaLoadingByAccount[id] : state.codexQuotaLoading;
+}
+
+export function codexQuotaErrorFor(accountId?: string | null): string | null {
+  const id = normalizeQuotaAccountId(accountId);
+  return id ? (state.codexQuotaErrorByAccount[id] ?? null) : state.codexQuotaError;
+}
+
+export async function refreshCodexQuota(
+  force = false,
+  accountId?: string | null,
+): Promise<CodexQuotaSnapshot | null> {
+  const targetId = normalizeQuotaAccountId(accountId);
+  const key = targetId ?? "__active__";
+  const pending = codexQuotaInFlight.get(key);
+  if (pending) return pending;
+
+  setState(s => {
+    if (targetId) {
+      s.codexQuotaLoadingByAccount[targetId] = true;
+      if (force) s.codexQuotaErrorByAccount[targetId] = null;
+    } else {
+      s.codexQuotaLoading = true;
+      if (force) s.codexQuotaError = null;
+    }
+  });
+  const task = (async () => {
+    try {
+      const snap = await api.getCodexQuota(force, targetId);
+      setState(s => {
+        if (targetId) {
+          s.codexQuotaByAccount[targetId] = snap;
+          s.codexQuotaErrorByAccount[targetId] = null;
+          if (targetId === s.codexAccounts?.activeAccountId) {
+            s.codexQuota = snap;
+            s.codexQuotaError = null;
+          }
+        } else {
+          s.codexQuota = snap;
+          s.codexQuotaError = null;
+          if (snap.accountId) {
+            s.codexQuotaByAccount[snap.accountId] = snap;
+            s.codexQuotaErrorByAccount[snap.accountId] = null;
+          }
+        }
+      });
+      return snap;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const errText = msg.trim() || "获取用量失败";
+      setState(s => {
+        if (targetId) {
+          s.codexQuotaErrorByAccount[targetId] = errText;
+        } else {
+          s.codexQuotaError = errText;
+        }
+      });
+      return null;
+    } finally {
+      codexQuotaInFlight.delete(key);
+      setState(s => {
+        if (targetId) {
+          s.codexQuotaLoadingByAccount[targetId] = false;
+        } else {
+          s.codexQuotaLoading = false;
+        }
+      });
+    }
+  })();
+  codexQuotaInFlight.set(key, task);
+  return task;
+}
+
+export async function ensureCodexQuota(
+  accountId?: string | null,
+): Promise<CodexQuotaSnapshot | null> {
+  const targetId = normalizeQuotaAccountId(accountId);
+  const cached = codexQuotaSnapshotFor(targetId);
+  const activeAccountId = state.codexAccounts?.activeAccountId ?? null;
+  if (targetId) {
+    if (cached && Date.now() - cached.fetchedAt < CODEX_QUOTA_TTL_MS) {
+      return cached;
+    }
+  } else if (
+    cached &&
+    (cached.accountId ?? null) === activeAccountId &&
+    Date.now() - cached.fetchedAt < CODEX_QUOTA_TTL_MS
+  ) {
+    return cached;
+  }
+  return refreshCodexQuota(false, targetId);
+}
+
+export async function switchCodexAccount(
+  accountId: string,
+): Promise<CodexAccountSwitchOutcome> {
+  if (state.codexAccountBusy) {
+    throw new Error("正在切换或登录 Codex 账号，请稍候");
+  }
+  setState(s => { s.codexAccountBusy = true; });
+  try {
+    const outcome = await api.switchCodexAccount(accountId);
+    applyCodexSwitchOutcome(outcome);
+    return outcome;
+  } finally {
+    setState(s => { s.codexAccountBusy = false; });
+  }
+}
+
+export async function loginCodexAccount(
+  targetAccountId?: string | null,
+): Promise<CodexAccountSwitchOutcome> {
+  if (state.codexAccountBusy) {
+    throw new Error("正在切换或登录 Codex 账号，请稍候");
+  }
+  setState(s => { s.codexAccountBusy = true; });
+  try {
+    const outcome = await api.loginCodexAccount(targetAccountId ?? null);
+    applyCodexSwitchOutcome(outcome);
+    return outcome;
+  } finally {
+    setState(s => { s.codexAccountBusy = false; });
+  }
+}
+
+export async function syncCodexAccount(): Promise<CodexAccountSwitchOutcome> {
+  if (state.codexAccountBusy) {
+    throw new Error("正在切换或登录 Codex 账号，请稍候");
+  }
+  setState(s => { s.codexAccountBusy = true; });
+  try {
+    const outcome = await api.syncCodexAccount();
+    applyCodexSwitchOutcome(outcome);
+    return outcome;
+  } finally {
+    setState(s => { s.codexAccountBusy = false; });
+  }
+}
+
+export async function renameCodexAccount(
+  accountId: string,
+  label: string,
+): Promise<CodexAccountsSnapshot> {
+  const snap = await api.renameCodexAccount(accountId, label);
+  setState(s => { s.codexAccounts = snap; });
+  return snap;
+}
+
+export async function deleteCodexAccount(
+  accountId: string,
+): Promise<CodexAccountsSnapshot> {
+  const snap = await api.deleteCodexAccount(accountId);
+  setState(s => { s.codexAccounts = snap; });
+  return snap;
+}
+
+export async function exportCodexAccounts(
+  accountIds: string[],
+  path: string,
+): Promise<CodexAccountsExportResult> {
+  if (!isStarlinkActive()) return api.exportCodexAccounts(accountIds, path);
+  const { result, content } = await api.exportCodexAccountsContent(accountIds);
+  await api.starlinkWriteLocalFile(path, utf8ToBase64(content));
+  return { ...result, path };
+}
+
+export async function importCodexAccounts(
+  path: string,
+): Promise<CodexAccountsImportResult> {
+  if (state.codexAccountBusy) {
+    throw new Error("正在切换或登录 Codex 账号，请稍候");
+  }
+  setState(s => { s.codexAccountBusy = true; });
+  try {
+    const result = isStarlinkActive()
+      ? await api.importCodexAccountsContent(base64ToUtf8((await api.starlinkReadLocalFile(path)).dataBase64))
+      : await api.importCodexAccounts(path);
+    setState(s => {
+      s.codexAccounts = result.snapshot;
+      if (result.activeUpdated) {
+        s.codexQuota = null;
+        s.codexQuotaError = null;
+      }
+    });
+    if (result.activeUpdated) {
+      void refreshCodexQuota(true);
+    }
+    return result;
+  } finally {
+    setState(s => { s.codexAccountBusy = false; });
   }
 }
 
@@ -1562,7 +1822,9 @@ export async function createTerminalThread(
 ): Promise<string> {
   const isAgy = preset?.mode === "antigravity";
   const isDevin = preset?.mode === "devin";
-  const isCli = isAgy || isDevin;
+  const isCodex = preset?.mode === "codex";
+  const isCli = isAgy || isDevin || isCodex;
+  const supportsDelegate = isAgy || isCodex;
   const terminalConfig: TerminalSessionConfig | null = !preset ? null : isAgy ? {
     mode: "antigravity",
     bypassPermissions: preset.bypassPermissions !== false,
@@ -1579,6 +1841,14 @@ export async function createTerminalThread(
     initCommand: "",
     shell: "",
     args: [],
+  } : isCodex ? {
+    mode: "codex",
+    bypassPermissions: preset.bypassPermissions !== false,
+    model: (preset.model ?? "").trim(),
+    codexAccountId: preset.codexAccountId,
+    initCommand: "",
+    shell: "",
+    args: [],
   } : {
     mode: "command",
     bypassPermissions: true,
@@ -1591,12 +1861,12 @@ export async function createTerminalThread(
   try {
     t = await api.createTerminalThread(cwd, preset?.name.trim() || null, terminalConfig);
   } catch (err) {
-    if (isAgy && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
+    if (supportsDelegate && delegateDraft) restoreNewSessionDelegateDraftIfEmpty(delegateDraft);
     throw err;
   }
   if (draft) saveSessionDraft(terminalDraftKey(t.id), draft.text, draft.images, isCli);
   rememberThreadSnapshot(t);
-  if (isAgy && delegateDraft?.enabled && delegateDraft.targets.length > 0) {
+  if (supportsDelegate && delegateDraft?.enabled && delegateDraft.targets.length > 0) {
     try {
       await applyDelegateDraftToThread(t.id, delegateDraft);
     } catch (err) {
@@ -1720,6 +1990,75 @@ export async function handoffAgyTerminalThread(
   const accName = targetAcc?.label?.trim() || targetAcc?.email?.trim() || "新账号";
   const detail = result.turnCount > 0
     ? `已带入 ${result.turnCount} 轮对话${result.artifactCount > 0 ? `与 ${result.artifactCount} 份文档` : ""}`
+    : "已生成当前工作区交接文档";
+  showToast(`已新建 ${accName} 接力会话（${detail}）`);
+  reportActivity(true);
+  void refreshThreads();
+  void refreshProjects();
+  return t.id;
+}
+
+export async function handoffCodexTerminalThread(
+  sourceThreadId: string,
+  targetAccountId: string,
+  extraNote?: string,
+): Promise<string> {
+  const result = await api.handoffCodexTerminalThread(
+    sourceThreadId,
+    targetAccountId,
+    extraNote?.trim() || null,
+  );
+  const t = result.thread;
+  const isCodexMode = t.terminalConfig?.mode === "codex";
+  if (result.prompt) {
+    saveSessionDraft(terminalDraftKey(t.id), result.prompt, [], isCodexMode);
+  }
+  rememberThreadSnapshot(t);
+  const meta: ThreadMeta = {
+    id: t.id,
+    title: t.title,
+    cwd: t.cwd,
+    agentKind: t.agentKind,
+    model: t.model ?? null,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    running: false,
+    ephemeral: !!t.ephemeral,
+    starred: !!t.starred,
+    unreadTurns: 0,
+    worktree: t.worktree ?? null,
+    terminalThread: true,
+    terminalConfig: t.terminalConfig ?? null,
+  };
+  flush(() => setState(s => {
+    if (!s.threads.some(item => item.id === t.id)) {
+      s.threads.unshift(meta);
+    }
+    Object.assign(s, {
+      expanded: {},
+      view: "home",
+      currentId: t.id,
+      items: [],
+      plan: null,
+      proposedPlan: null,
+      cwd: t.cwd,
+      title: t.title,
+      agentKind: t.agentKind,
+      model: "",
+      mode: "",
+      reasoningEffort: "",
+      teamSkills: [],
+      roamingPeer: null,
+      loadingThread: false,
+      threadLoadError: null,
+      liveUsage: null,
+    });
+    s.running[t.id] = false;
+  }));
+  const targetAcc = state.codexAccounts?.accounts.find((acc) => acc.id === targetAccountId);
+  const accName = targetAcc?.label?.trim() || targetAcc?.email?.trim() || "新账号";
+  const detail = result.turnCount > 0
+    ? `已带入 ${result.turnCount} 轮对话`
     : "已生成当前工作区交接文档";
   showToast(`已新建 ${accName} 接力会话（${detail}）`);
   reportActivity(true);
@@ -3745,6 +4084,33 @@ export async function initStore() {
       });
     }),
 
+    listen<CodexAccountsSnapshot>("acp:codex-accounts", (e) => {
+      setState(s => { s.codexAccounts = e.payload; });
+    }),
+
+    listen<CodexQuotaSnapshot | null>("acp:codex-quota", (e) => {
+      const payload = e.payload ?? null;
+      setState(s => {
+        if (!payload) {
+          s.codexQuota = null;
+          s.codexQuotaError = null;
+          s.codexQuotaByAccount = {};
+          s.codexQuotaErrorByAccount = {};
+          return;
+        }
+        if (payload.accountId) {
+          s.codexQuotaByAccount[payload.accountId] = payload;
+          s.codexQuotaErrorByAccount[payload.accountId] = null;
+          s.codexQuotaLoadingByAccount[payload.accountId] = false;
+        }
+        if (!payload.accountId || payload.accountId === s.codexAccounts?.activeAccountId) {
+          s.codexQuota = payload;
+          s.codexQuotaError = null;
+          s.codexQuotaLoading = false;
+        }
+      });
+    }),
+
     listen<string>("acp:log", (e) => {
       setState(s => {
         s.logs.push(e.payload);
@@ -4073,6 +4439,7 @@ export async function initStore() {
       // 拉取失败按「全部可用」处理，不影响使用
     });
   void refreshAntigravityAccounts();
+  void refreshCodexAccounts();
 
   // 主题以后端 settings.json 为准；后端未设置（老版本/首次升级）时，
   // 把当前 localStorage 里的偏好迁移上去，使其成为可靠真相来源。
@@ -4102,6 +4469,7 @@ export async function initStore() {
     void refreshThreads().catch(() => {});
     void refreshProjects().catch(() => {});
     void refreshRoamingFolders().catch(() => {});
+    void refreshCodexAccounts().catch(() => {});
   });
 
   // 会话/项目列表也是快的本地读取；升级重启后的会话恢复依赖 threads 已就绪，故这里 await 等它俩。

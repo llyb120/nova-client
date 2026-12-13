@@ -38,8 +38,11 @@ export interface Worktree {
   branch: string;
 }
 
-/** 自定义终端菜单模式：自定义命令、Antigravity CLI 或 Devin CLI。 */
-export type TerminalMenuMode = "command" | "antigravity" | "devin";
+/** 终端内受管 CLI 类型：反重力 CLI、Devin CLI 或 Codex CLI。 */
+export type TerminalCliKind = "antigravity" | "devin" | "codex";
+
+/** 自定义终端菜单模式：自定义命令、Antigravity CLI、Devin CLI 或 Codex CLI。 */
+export type TerminalMenuMode = "command" | TerminalCliKind;
 
 /** 终端会话专属启动配置（由自定义终端菜单项写入）。 */
 export interface TerminalSessionConfig {
@@ -47,6 +50,7 @@ export interface TerminalSessionConfig {
   bypassPermissions?: boolean;
   model?: string;
   agyAccountId?: string;
+  codexAccountId?: string;
   /** 解除地区限制：该菜单项启动的 agy（直启或自定义命令里的 agy）改用补丁副本。 */
   unlockRegion?: boolean;
   initCommand: string;
@@ -62,6 +66,7 @@ export interface TerminalMenuItem {
   bypassPermissions?: boolean;
   model?: string;
   agyAccountId?: string;
+  codexAccountId?: string;
   /** 解除地区限制：该菜单项启动的 agy（直启或自定义命令里的 agy）改用补丁副本。 */
   unlockRegion?: boolean;
   command: string;
@@ -216,6 +221,8 @@ export interface ThreadMeta {
   agyConversationId?: string | null;
   /** 终端中绑定的 Devin CLI 会话 ID。 */
   devinSessionId?: string | null;
+  /** 终端中绑定的 Codex CLI 会话 ID（UUID）。 */
+  codexSessionId?: string | null;
   /** 会话树父节点：预检会话后的开发子会话会指向预检会话 */
   parentThreadId?: string | null;
   /** 普通 /stage 引用的源会话；用于导航显示 Stage 自己的会话名。 */
@@ -420,6 +427,8 @@ export interface Thread {
   agyConversationId?: string | null;
   /** 终端中绑定的 Devin CLI 会话 ID。 */
   devinSessionId?: string | null;
+  /** 终端中绑定的 Codex CLI 会话 ID（UUID）。 */
+  codexSessionId?: string | null;
   /** 会话树父节点：预检会话后的开发子会话会指向预检会话 */
   parentThreadId?: string | null;
   /** Stage 会话动态引用的源会话。 */
@@ -553,6 +562,8 @@ export interface Settings {
   /** 空 = 自动查找 Windows 默认安装目录；支持安装目录、WorkBuddy.exe（仅定位内置 CLI）或内置 CodeBuddy CLI 路径。 */
   workbuddyPath: string;
   codexPath: string;
+  /** Codex CLI 可执行文件名或绝对路径（默认 `codex`），用于终端「Codex CLI」模式与账号/用量管理。 */
+  codexCliPath?: string;
   /** Windows shell 启动 shim（保存后重启应用生效） */
   windowsShellShimEnabled: boolean;
   /** PowerShell 输出按 UTF-8 捕获，避免 GBK 与 UTF-8 解码错配乱码；默认开启。 */
@@ -738,6 +749,61 @@ export interface AntigravityQuotaSnapshot {
   accountId?: string | null;
   fetchedAt: number;
   description?: string | null;
+  groups: AntigravityQuotaGroup[];
+}
+
+/** 单个已保存的 Codex CLI（`codex`）账号元数据（不含敏感令牌）。 */
+export interface CodexAccount {
+  id: string;
+  email: string;
+  label: string;
+  authMethod: string;
+  planType?: string | null;
+  chatgptAccountId?: string | null;
+  profileDir: string;
+  addedAt: number;
+  lastUsedAt: number;
+}
+
+/** 后端推送/返回的 Codex 多账号状态快照。 */
+export interface CodexAccountsSnapshot {
+  accounts: CodexAccount[];
+  activeAccountId: string | null;
+  currentEmail: string | null;
+  currentAuthMethod: string | null;
+  canInteractiveLogin: boolean;
+}
+
+/** 切换、登录或同步 Codex 账号后的结果。 */
+export interface CodexAccountSwitchOutcome {
+  snapshot: CodexAccountsSnapshot;
+  warning?: string | null;
+}
+
+/** 批量导出 Codex 账号的结果。 */
+export interface CodexAccountsExportResult {
+  exportedCount: number;
+  skippedCount: number;
+  warnings: string[];
+  path: string;
+}
+
+/** 批量导入 Codex 账号的结果。 */
+export interface CodexAccountsImportResult {
+  snapshot: CodexAccountsSnapshot;
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  warnings: string[];
+  activeUpdated: boolean;
+}
+
+/** 当前 Codex 账号的配额快照（复用 5h / 周限额分组结构，额外携带订阅档位 planType）。 */
+export interface CodexQuotaSnapshot {
+  accountId?: string | null;
+  fetchedAt: number;
+  description?: string | null;
+  planType?: string | null;
   groups: AntigravityQuotaGroup[];
 }
 

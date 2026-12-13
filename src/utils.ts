@@ -1,4 +1,4 @@
-import type { AgentKind, ThreadMeta } from "./types";
+import type { AgentKind, TerminalCliKind, TerminalMenuMode, ThreadMeta } from "./types";
 
 /** agent 展示名；未迁移/未知标识原样显示，不能伪装成 Lyra。 */
 export function agentLabel(kind: AgentKind): string {
@@ -14,16 +14,30 @@ export function agentShort(kind: AgentKind): string {
   return "?";
 }
 
-export type ThreadCliKind = "antigravity" | "devin" | null;
+export type ThreadCliKind = TerminalCliKind | null;
+
+/** 终端受管 CLI 的统一中文/品牌展示名。 */
+export function terminalCliLabel(kind?: TerminalMenuMode | null): string {
+  if (kind === "antigravity") return "反重力 CLI";
+  if (kind === "devin") return "Devin CLI";
+  if (kind === "codex") return "Codex CLI";
+  return "终端";
+}
 
 type ThreadBadgeSource = Pick<
   ThreadMeta,
-  "agentKind" | "terminalThread" | "terminalConfig" | "agyConversationId" | "devinSessionId"
+  "agentKind" | "terminalThread" | "terminalConfig" | "agyConversationId" | "devinSessionId" | "codexSessionId"
 >;
 
-/** 识别终端会话对应的 CLI 类型（反重力 CLI / Devin CLI）；普通终端与非终端会话返回 null。 */
+/** 识别终端会话对应的 CLI 类型（反重力 CLI / Devin CLI / Codex CLI）；普通终端与非终端会话返回 null。 */
 export function threadCliKind(
-  t: Pick<ThreadMeta, "terminalThread" | "terminalConfig" | "agyConversationId" | "devinSessionId"> | null | undefined,
+  t:
+    | Pick<
+        ThreadMeta,
+        "terminalThread" | "terminalConfig" | "agyConversationId" | "devinSessionId" | "codexSessionId"
+      >
+    | null
+    | undefined,
 ): ThreadCliKind {
   if (!t?.terminalThread) return null;
   if (t.terminalConfig?.mode === "antigravity" || !!t.terminalConfig?.agyAccountId || !!t.agyConversationId) {
@@ -31,6 +45,9 @@ export function threadCliKind(
   }
   if (t.terminalConfig?.mode === "devin" || !!t.devinSessionId) {
     return "devin";
+  }
+  if (t.terminalConfig?.mode === "codex" || !!t.terminalConfig?.codexAccountId || !!t.codexSessionId) {
+    return "codex";
   }
   return null;
 }
@@ -50,6 +67,9 @@ export function threadBadgeInfo(t: ThreadBadgeSource): {
     }
     if (cliKind === "devin") {
       return { cls: "devin-cli", label: "Devin CLI", shortLabel: "Devin CLI", title: "Devin CLI", cliKind };
+    }
+    if (cliKind === "codex") {
+      return { cls: "codex-cli", label: "Codex CLI", shortLabel: "Codex CLI", title: "Codex CLI", cliKind };
     }
     return { cls: "terminal", label: "终端", shortLabel: "终端", title: "终端会话", cliKind: null };
   }

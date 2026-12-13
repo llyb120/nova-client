@@ -296,6 +296,35 @@ async function assertImeAndInputGuards(id) {
     'Devin steer must never send Alt+M (which opens the model picker)',
   );
   assert.deepEqual(devinWrites.at(-1).data, [13], 'Devin steer must submit with Enter (0x0d)');
+
+  // 6. Codex CLI cancel sends single Esc, multiline prompt uses bracketed paste, and steer submits with Enter (0x0d).
+  const beforeCodex = await page.evaluate(() => window.termTest.writes.length);
+  const codexResult = await page.evaluate(async (tid) => {
+    const tab = window.termTest.tab(tid);
+    const prevKind = tab.cliKind;
+    tab.cliKind = 'codex';
+    try {
+      const cancelled = window.termTest.sendCancel();
+      const sent = await window.termTest.sendInput('第一行\n第二行', { submit: 'steer' });
+      return { cancelled, sent };
+    } finally {
+      tab.cliKind = prevKind;
+    }
+  }, id);
+  assert.deepEqual(codexResult, { cancelled: true, sent: true });
+  const codexWrites = await page.evaluate(({ since, tid }) =>
+    window.termTest.writes.slice(since).filter(w => w.id === tid),
+    { since: beforeCodex, tid: id },
+  );
+  assert.deepEqual(codexWrites[0].data, [27], 'Codex cancel must emit a single Esc');
+  const codexCombined = new TextDecoder().decode(Uint8Array.from(codexWrites.slice(1, -1).flatMap(w => w.data)));
+  assert.equal(codexCombined, '\x1b[200~第一行\n第二行\x1b[201~', 'Codex must wrap multiline prompts in bracketed paste');
+  assert.equal(
+    codexWrites.some(w => w.data.length === 2 && w.data[0] === 0x1b && w.data[1] === 0x6d),
+    false,
+    'Codex steer must never send Alt+M',
+  );
+  assert.deepEqual(codexWrites.at(-1).data, [13], 'Codex steer must submit with Enter (0x0d)');
 }
 async function assertAgyWorldlineLayout() {
   await page.evaluate(()=>{

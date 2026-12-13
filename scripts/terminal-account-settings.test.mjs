@@ -16,29 +16,40 @@ import { api } from './src/ipc';
 import { setState } from './src/store';
 import './src/app.css';
 const accounts = ['alice', 'bob'].map(id => ({ id, label:id, email:id+'@example.test', authMethod:'oauth-personal' }));
+const codexAccounts = ['work', 'personal'].map(id => ({ id, label:id, email:id+'@codex.test', authMethod:'chatgpt', planType:'Plus', profileDir:id, addedAt:1, lastUsedAt:1 }));
 const snap = ids => ({ accounts:accounts.filter(a => ids.includes(a.id)).map(a => ({...a})), activeAccountId:'alice', credentialSupported:true });
+const codexSnap = ids => ({ accounts:codexAccounts.filter(a => ids.includes(a.id)).map(a => ({...a})), activeAccountId:'work', canInteractiveLogin:true });
 const [open, setOpen] = createSignal(true);
 const modelOptions = ids => ({ configOptions:[{ id:'model', options:ids.map(id => ({ value:id, name:'Model '+id })) }], modes:null });
-let loadAccounts, loadModels;
+let loadAccounts, loadModels, loadCodexAccounts, loadCodexModels;
 let saved;
 let switches = 0;
+let codexSwitches = 0;
 api.listAntigravityAccounts = () => new Promise(resolve => { loadAccounts = resolve; });
 api.getModelOptions = () => new Promise(resolve => { loadModels = resolve; });
+api.listCodexAccounts = () => new Promise(resolve => { loadCodexAccounts = resolve; });
+api.getCodexTerminalModels = () => new Promise(resolve => { loadCodexModels = resolve; });
 api.setSettings = async settings => { saved = structuredClone(settings.terminalMenuItems); };
 api.switchAntigravityAccount = async () => { switches++; };
+api.switchCodexAccount = async () => { codexSwitches++; };
 flush(() => setState(s => { s.settings = { simpleMode:true, terminalMenuItems:[
   { id:'first', name:'AGY 1', mode:'antigravity', agyAccountId:'alice', model:'pro', command:'', shell:'', args:[] },
   { id:'second', name:'AGY 2', mode:'antigravity', command:'', shell:'', args:[] },
+  { id:'third', name:'Codex 1', mode:'codex', codexAccountId:'work', model:'gpt-5.4', command:'', shell:'', args:[] },
 ] }; }));
 window.fixture = {
-  loaded: () => !!loadAccounts && !!loadModels,
+  loaded: () => !!loadAccounts && !!loadModels && !!loadCodexAccounts && !!loadCodexModels,
   resolveAccounts: () => loadAccounts(snap(['alice', 'bob'])),
   resolveModels: () => loadModels(modelOptions(['flash', 'pro'])),
+  resolveCodexAccounts: () => loadCodexAccounts(codexSnap(['work', 'personal'])),
+  resolveCodexModels: () => loadCodexModels(modelOptions(['gpt-5.4', 'gpt-5.3-codex'])),
   refreshModels: ids => flush(() => setState(s => { s.modelOptions.antigravity = modelOptions(ids); })),
   refresh: ids => flush(() => setState(s => { s.antigravityAccounts = snap(ids); })),
+  refreshCodex: ids => flush(() => setState(s => { s.codexAccounts = codexSnap(ids); })),
   reopen: () => setOpen(true),
   saved: () => saved,
   switches: () => switches,
+  codexSwitches: () => codexSwitches,
 };
 render(() => <Show when={open()}><SettingsModal onClose={() => setOpen(false)}/></Show>, document.getElementById('root')!);
 `);
@@ -77,46 +88,66 @@ render(() => <Show when={open()}><SettingsModal onClose={() => setOpen(false)}/>
   const fields = page.getByLabel('反重力 CLI 登录账号', { exact:true });
   const first = fields.first(), second = fields.nth(1);
   const models = page.getByLabel('反重力 CLI 启动模型', { exact:true });
+  const codexAccountField = page.getByLabel('Codex CLI 登录账号', { exact:true }).first();
+  const codexModelField = page.getByLabel('Codex CLI 启动模型', { exact:true }).first();
   await page.waitForFunction(() => window.fixture?.loaded());
   assert.equal(await first.inputValue(), 'alice');
   assert.equal(await models.first().inputValue(), 'pro', 'show the saved model before discovery completes');
+  assert.equal(await codexAccountField.inputValue(), 'work');
+  assert.equal(await codexModelField.inputValue(), 'gpt-5.4');
   await page.evaluate(() => window.fixture.resolveModels());
+  await page.evaluate(() => window.fixture.resolveCodexModels());
   await models.first().locator('option', { hasText:'Model pro' }).waitFor({ state:'attached' });
+  await codexModelField.locator('option', { hasText:'Model gpt-5.4' }).waitFor({ state:'attached' });
   assert.equal(await models.first().inputValue(), 'pro', 'retain selection when discovery replaces the fallback option');
+  assert.equal(await codexModelField.inputValue(), 'gpt-5.4', 'retain Codex model selection when discovery completes');
   await models.first().selectOption('flash');
   await models.nth(1).selectOption('pro');
+  await codexModelField.selectOption('gpt-5.3-codex');
   await page.evaluate(() => window.fixture.refreshModels(['pro']));
   assert.equal(await models.first().inputValue(), 'flash', 'do not fall back to default when a model goes missing');
   await page.evaluate(() => window.fixture.refreshModels(['flash', 'pro']));
   assert.equal(await models.first().inputValue(), 'flash', 'retain selection after refresh');
   await models.nth(1).selectOption('');
   await page.evaluate(() => window.fixture.resolveAccounts());
+  await page.evaluate(() => window.fixture.resolveCodexAccounts());
   await first.locator('option', { hasText:'bob@example.test' }).waitFor({ state:'attached' });
+  await codexAccountField.locator('option', { hasText:'personal@codex.test' }).waitFor({ state:'attached' });
   assert.equal(await first.inputValue(), 'alice', 'keep the saved choice when accounts finish loading');
+  assert.equal(await codexAccountField.inputValue(), 'work', 'keep the saved Codex choice when accounts finish loading');
   await first.selectOption('bob');
   await second.selectOption('alice');
+  await codexAccountField.selectOption('personal');
   assert.equal(await first.inputValue(), 'bob');
   assert.equal(await second.inputValue(), 'alice');
+  assert.equal(await codexAccountField.inputValue(), 'personal');
   await page.evaluate(() => window.fixture.refresh(['alice']));
   assert.equal(await first.inputValue(), 'bob', 'missing account must not reset to current login');
   await page.evaluate(() => window.fixture.refresh(['alice', 'bob']));
   assert.equal(await first.inputValue(), 'bob', 'account refresh must not reset the selection');
+  await page.evaluate(() => window.fixture.refreshCodex(['work']));
+  assert.equal(await codexAccountField.inputValue(), 'personal', 'missing Codex account must not reset to current login');
+  await page.evaluate(() => window.fixture.refreshCodex(['work', 'personal']));
+  assert.equal(await codexAccountField.inputValue(), 'personal', 'Codex account refresh must not reset the selection');
   await second.selectOption('');
   await page.getByRole('button', { name:'保存', exact:true }).click();
   await page.waitForFunction(() => !!window.fixture.saved());
   const saved = await page.evaluate(() => window.fixture.saved());
   assert.equal(saved[0].agyAccountId, 'bob');
   assert.equal(saved[1].agyAccountId, undefined);
-  assert.deepEqual(saved.map(item => item.model), ['flash', '']);
+  assert.equal(saved[2].codexAccountId, 'personal');
+  assert.deepEqual(saved.map(item => item.model), ['flash', '', 'gpt-5.3-codex']);
   await fields.first().waitFor({ state:'hidden' });
   await page.evaluate(() => window.fixture.reopen());
   assert.equal(await first.inputValue(), 'bob');
   assert.equal(await second.inputValue(), '');
+  assert.equal(await codexAccountField.inputValue(), 'personal');
   assert.equal(await models.first().inputValue(), 'flash', 'show the saved model when reopening with a cached list');
   assert.equal(await models.nth(1).inputValue(), '');
   assert.equal(await page.evaluate(() => window.fixture.switches()), 0, 'editing terminal presets must not switch global accounts');
+  assert.equal(await page.evaluate(() => window.fixture.codexSwitches()), 0, 'editing Codex presets must not switch global Codex accounts');
   assert.deepEqual(errors, []);
-  console.log('Terminal settings: account and model selections survive refresh and save without switching the global login');
+  console.log('Terminal settings: Antigravity & Codex account and model selections survive refresh and save without switching global logins');
 } finally {
   await browser?.close();
   server?.kill();

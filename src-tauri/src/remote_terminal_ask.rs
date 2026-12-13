@@ -877,15 +877,23 @@ pub(crate) async fn write_callback_to_pty(
     if session.is_closed() || !terminals.pty_is_idle(pty_id) || !claim_delivery() {
         return Ok(false);
     }
-    submit_prompt_with(payload, |bytes| session.write_bytes(bytes)).await?;
+    submit_prompt_with(payload, session.is_codex(), |bytes| session.write_bytes(bytes)).await?;
     Ok(true)
 }
 
 async fn submit_prompt_with(
     payload: &str,
+    codex: bool,
     mut write: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    write_text_chunks_with(payload, cfg!(windows), &mut write).await?;
+    if codex {
+        let frame = format!("\x1b[200~{}\x1b[201~", payload.replace('\x1b', ""));
+        for chunk in frame.as_bytes().chunks(4096) {
+            write(chunk)?;
+        }
+    } else {
+        write_text_chunks_with(payload, cfg!(windows), &mut write).await?;
+    }
     let settle_ms = (100 + (payload.len() / 2000) * 20).min(240) as u64;
     sleep(Duration::from_millis(settle_ms)).await;
     write(KEY_ENTER)
@@ -927,7 +935,13 @@ pub(crate) async fn write_prompt_with_images_to_live_thread(
     if !paste_res.pasted_paths.is_empty() {
         sleep(Duration::from_millis(120)).await;
     }
-    submit_prompt_with(&payload, |bytes| terminals.write_to_thread(thread_id, bytes)).await
+    let session = terminals
+        .live_session_for_thread(thread_id)
+        .ok_or("CLI 终端未运行")?;
+    submit_prompt_with(&payload, session.is_codex(), |bytes| {
+        session.write_bytes(bytes)
+    })
+    .await
 }
 
 /// 向运行中的 CLI 终端发送 `esc_count` 次 Esc（多题 `ask_question` 需逐题取消）。

@@ -199,6 +199,7 @@ pub enum TerminalMenuMode {
     Command,
     Antigravity,
     Devin,
+    Codex,
 }
 
 impl TerminalMenuMode {
@@ -254,6 +255,8 @@ pub struct TerminalMenuItem {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_account_id: Option<String>,
     pub command: String,
     /// 解除地区限制：该菜单项启动的 agy（直启或自定义命令里的 agy）改用补丁副本（原二进制不改动）。
     #[serde(default, skip_serializing_if = "crate::threads::is_false")]
@@ -271,6 +274,7 @@ impl Default for TerminalMenuItem {
             bypass_permissions: true,
             model: String::new(),
             agy_account_id: None,
+            codex_account_id: None,
             command: String::new(),
             unlock_region: false,
             shell: String::new(),
@@ -283,6 +287,9 @@ impl Default for TerminalMenuItem {
 pub struct Settings {
     /// Devin CLI 可执行文件名或绝对路径（默认 devin，依赖 PATH；同时用于终端 Devin CLI 与 Lyra 本地 Devin provider）。
     pub devin_path: String,
+    /// Codex CLI 可执行文件名或绝对路径（默认 codex，依赖 PATH；仅供终端 Codex CLI 与多账号管理使用）。
+    #[serde(default = "default_codex_cli_path")]
+    pub codex_cli_path: String,
     /// Lyra 本地 WorkBuddy provider 的安装目录或内置 CLI；空 = 自动发现。
     pub workbuddy_path: String,
     /// Windows 下为 agent shell 子进程注入无窗口 shim（保存后重启应用生效）
@@ -426,10 +433,15 @@ fn default_automation_mcp_port() -> u16 {
     DEFAULT_AUTOMATION_MCP_PORT
 }
 
+fn default_codex_cli_path() -> String {
+    "codex".into()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             devin_path: "devin".into(),
+            codex_cli_path: default_codex_cli_path(),
             workbuddy_path: String::new(),
             windows_shell_shim_enabled: false,
             powershell_utf8_enabled: true,

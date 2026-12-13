@@ -13,29 +13,38 @@ import {
   ALL_AGENT_KINDS,
   checkAndStageUpdate,
   deleteAntigravityAccount,
+  deleteCodexAccount,
   deleteThreads,
   enabledAgentKinds,
   ensureModelOptions,
   exportAntigravityAccounts,
+  exportCodexAccounts,
   importAntigravityAccounts,
+  importCodexAccounts,
   chromeExtStatus,
   installChromeExtensionWithJianlai,
   openChromeExtensionQuickGuide,
   loginAntigravityAccount,
+  loginCodexAccount,
   modelChoices,
   refreshAntigravityAccounts,
+  refreshCodexAccounts,
   refreshRelayStatus,
   renameAntigravityAccount,
+  renameCodexAccount,
   setState,
   state,
   switchAntigravityAccount,
+  switchCodexAccount,
   syncAntigravityAccount,
+  syncCodexAccount,
 } from "../store";
 import { isScratch, setFileDropBlocked, threadBadgeInfo } from "../utils";
 import { groupedModelOptions, ModelPicker } from "./ConfigSelects";
 import {
   IconAntigravityCli,
   IconCheck,
+  IconCodexCli,
   IconDevinCli,
   IconDownload,
   IconPencil,
@@ -51,6 +60,8 @@ import { LyraConfigPanel } from "./LyraConfigPanel";
 import { ProjectPicker } from "./ProjectPicker";
 import VaultPop from "./VaultPop";
 import {
+  DEFAULT_BROWSER_SHORTCUT_HINTS,
+  TARGETLESS_SHORTCUT_ACTIONS,
   encodeModelTarget,
   encodeRoamTarget,
   formatShortcutKeys,
@@ -289,6 +300,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     bypassPermissions: boolean;
     model: string;
     agyAccountId: string;
+    codexAccountId: string;
     unlockRegion: boolean;
     command: string;
     shell: string;
@@ -298,10 +310,18 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     (s?.terminalMenuItems ?? []).map((item) => ({
       id: item.id || newSessionShortcutId(),
       name: item.name ?? "",
-      mode: item.mode === "antigravity" ? "antigravity" : item.mode === "devin" ? "devin" : "command",
+      mode:
+        item.mode === "antigravity"
+          ? "antigravity"
+          : item.mode === "devin"
+            ? "devin"
+            : item.mode === "codex"
+              ? "codex"
+              : "command",
       bypassPermissions: item.bypassPermissions !== false,
       model: item.model ?? "",
       agyAccountId: item.agyAccountId ?? "",
+      codexAccountId: item.codexAccountId ?? "",
       unlockRegion: item.unlockRegion === true,
       command: item.command ?? "",
       shell: item.shell ?? "",
@@ -310,6 +330,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   );
   const [devinPath, setDevinPath] = createSignal(s?.devinPath ?? "devin");
   const devinPathNeedsSave = () => (devinPath().trim() || "devin") !== (s?.devinPath?.trim() || "devin");
+  const [codexCliPath, setCodexCliPath] = createSignal(s?.codexCliPath ?? "codex");
+  const codexCliPathNeedsSave = () =>
+    (codexCliPath().trim() || "codex") !== (s?.codexCliPath?.trim() || "codex");
   const [workbuddyPath, setWorkbuddyPath] = createSignal(s?.workbuddyPath ?? "");
   const [windowsShellShimEnabled, setWindowsShellShimEnabled] = createSignal(
     s?.windowsShellShimEnabled ?? false,
@@ -626,13 +649,249 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       setDevinRefreshing(false);
     }
   };
+  const codexAccountBusy = () => state.codexAccountBusy;
+  const codexAccountSnap = () => state.codexAccounts;
+  const codexAccounts = createMemo(() => codexAccountSnap()?.accounts ?? []);
+  const canInteractiveCodexLogin = () => codexAccountSnap()?.canInteractiveLogin ?? true;
+  const [codexAccountMessage, setCodexAccountMessage] = createSignal("");
+  const [codexAccountMessageError, setCodexAccountMessageError] = createSignal(false);
+  const [editingCodexAccountId, setEditingCodexAccountId] = createSignal<string | null>(null);
+  const [editingCodexAccountLabel, setEditingCodexAccountLabel] = createSignal("");
+  const [codexExportSelectMode, setCodexExportSelectMode] = createSignal(false);
+  const [selectedCodexExportIds, setSelectedCodexExportIds] = createSignal<string[]>([]);
+  const [codexAccountTransferBusy, setCodexAccountTransferBusy] = createSignal(false);
+  const codexAccountOpBusy = () => codexAccountBusy() || codexAccountTransferBusy();
+  const validSelectedCodexExportIds = createMemo(() => {
+    const ids = new Set(codexAccounts().map((acc) => acc.id));
+    return selectedCodexExportIds().filter((id) => ids.has(id));
+  });
+  const allCodexExportSelected = createMemo(() => {
+    const accs = codexAccounts();
+    if (accs.length === 0) return false;
+    const selected = new Set(validSelectedCodexExportIds());
+    return accs.every((acc) => selected.has(acc.id));
+  });
+  const handleEnterCodexExportMode = () => {
+    if (codexAccountOpBusy() || codexAccounts().length === 0) return;
+    setEditingCodexAccountId(null);
+    setSelectedCodexExportIds(codexAccounts().map((acc) => acc.id));
+    setCodexExportSelectMode(true);
+    setCodexAccountMessageError(false);
+    setCodexAccountMessage("请勾选要导出的 Codex 账号，点击「导出所选」保存文件。");
+  };
+  const toggleCodexExportAccount = (accountId: string) => {
+    setSelectedCodexExportIds((prev) =>
+      prev.includes(accountId) ? prev.filter((id) => id !== accountId) : [...prev, accountId],
+    );
+  };
+  const toggleSelectAllCodexExport = () => {
+    if (allCodexExportSelected()) {
+      setSelectedCodexExportIds([]);
+    } else {
+      setSelectedCodexExportIds(codexAccounts().map((acc) => acc.id));
+    }
+  };
+  const handleExportSelectedCodexAccounts = async () => {
+    const ids = validSelectedCodexExportIds();
+    if (codexAccountOpBusy() || ids.length === 0) return;
+    setCodexAccountTransferBusy(true);
+    try {
+      const day = new Date().toISOString().slice(0, 10);
+      const path = await saveDialog({
+        title: "导出 Codex 账号（包含登录凭据，请妥善保管）",
+        defaultPath: `nova-codex-accounts-${day}.json`,
+        filters: [{ name: "JSON 账号文件", extensions: ["json"] }],
+      });
+      if (!path) return;
+      const res = await exportCodexAccounts(ids, path);
+      setCodexExportSelectMode(false);
+      setCodexAccountMessageError(false);
+      const skipNote = res.skippedCount > 0 ? `，跳过 ${res.skippedCount} 个` : "";
+      const warnNote = res.warnings.length > 0 ? `（${res.warnings[0]}）` : "";
+      setCodexAccountMessage(
+        `已导出 ${res.exportedCount} 个账号${skipNote}至 ${res.path}。文件含登录凭据，请妥善保管，可在另一台 Nova 导入${warnNote}。`,
+      );
+    } catch (error) {
+      setCodexAccountMessageError(true);
+      setCodexAccountMessage(String(error));
+    } finally {
+      setCodexAccountTransferBusy(false);
+    }
+  };
+  const handleImportCodexAccounts = async () => {
+    if (codexAccountOpBusy()) return;
+    setCodexAccountTransferBusy(true);
+    try {
+      const selected = await openDialog({
+        title: "导入 Codex 账号",
+        multiple: false,
+        directory: false,
+        filters: [{ name: "JSON 账号文件", extensions: ["json"] }],
+      });
+      const path = Array.isArray(selected) ? selected[0] : selected;
+      if (!path) return;
+      setCodexAccountMessageError(false);
+      setCodexAccountMessage("正在导入 Codex 账号凭据…");
+      const res = await importCodexAccounts(path);
+      setCodexExportSelectMode(false);
+      const parts: string[] = [];
+      if (res.importedCount > 0) parts.push(`新增 ${res.importedCount} 个`);
+      if (res.updatedCount > 0) parts.push(`更新 ${res.updatedCount} 个`);
+      if (res.skippedCount > 0) parts.push(`跳过 ${res.skippedCount} 个`);
+      const summary = parts.join("、") || "已处理";
+      const activeNote = res.snapshot.activeAccountId
+        ? res.activeUpdated
+          ? "；已同步刷新当前活跃账号凭据"
+          : ""
+        : "；可在列表中点击「切换」启用导入的账号";
+      const warnNote = res.warnings.length > 0 ? `（${res.warnings[0]}）` : "";
+      setCodexAccountMessageError(false);
+      setCodexAccountMessage(`导入完成：${summary}${activeNote}${warnNote}。`);
+    } catch (error) {
+      setCodexAccountMessageError(true);
+      setCodexAccountMessage(String(error));
+    } finally {
+      setCodexAccountTransferBusy(false);
+    }
+  };
+  const handleSwitchCodexAccount = async (accountId: string, name: string) => {
+    if (codexAccountBusy()) return;
+    setCodexAccountMessageError(false);
+    setCodexAccountMessage(`正在切换到「${name}」…`);
+    try {
+      const outcome = await switchCodexAccount(accountId);
+      if (outcome.warning) {
+        setCodexAccountMessageError(true);
+        setCodexAccountMessage(outcome.warning);
+      } else {
+        setCodexAccountMessageError(false);
+        setCodexAccountMessage(`已切换到「${name}」。新开的 Codex 终端或默认登录均已更新。`);
+      }
+    } catch (error) {
+      setCodexAccountMessageError(true);
+      setCodexAccountMessage(String(error));
+    }
+  };
+  const handleLoginCodexAccount = async (targetAccountId?: string) => {
+    if (codexAccountBusy()) return;
+    setCodexAccountMessageError(false);
+    setCodexAccountMessage("请在浏览器或弹出的 Codex 登录窗口完成 ChatGPT 授权…");
+    try {
+      const outcome = await loginCodexAccount(targetAccountId);
+      if (outcome.warning) {
+        setCodexAccountMessageError(true);
+        setCodexAccountMessage(outcome.warning);
+      } else {
+        const cur = outcome.snapshot.accounts.find((a) => a.id === outcome.snapshot.activeAccountId);
+        setCodexAccountMessageError(false);
+        setCodexAccountMessage(
+          cur ? `已登录并切换到「${cur.label || cur.email}」。` : "已登录新 Codex 账号。",
+        );
+      }
+    } catch (error) {
+      setCodexAccountMessageError(true);
+      setCodexAccountMessage(String(error));
+    }
+  };
+  const handleSyncCodexAccount = async () => {
+    if (codexAccountBusy()) return;
+    setCodexAccountMessageError(false);
+    setCodexAccountMessage("正在同步本机 ~/.codex 当前登录…");
+    try {
+      const outcome = await syncCodexAccount();
+      if (outcome.warning) {
+        setCodexAccountMessageError(true);
+        setCodexAccountMessage(outcome.warning);
+      } else {
+        const cur = outcome.snapshot.accounts.find((a) => a.id === outcome.snapshot.activeAccountId);
+        setCodexAccountMessageError(false);
+        setCodexAccountMessage(
+          cur ? `已同步当前登录「${cur.label || cur.email}」。` : "已同步本机 Codex 登录。",
+        );
+      }
+    } catch (error) {
+      setCodexAccountMessageError(true);
+      setCodexAccountMessage(String(error));
+    }
+  };
+  const commitRenameCodexAccount = async (accountId: string) => {
+    const label = editingCodexAccountLabel().trim();
+    if (!label) {
+      setEditingCodexAccountId(null);
+      return;
+    }
+    try {
+      await renameCodexAccount(accountId, label);
+      setEditingCodexAccountId(null);
+      setCodexAccountMessageError(false);
+      setCodexAccountMessage(`已更新 Codex 账号名称为「${label}」。`);
+    } catch (error) {
+      setCodexAccountMessageError(true);
+      setCodexAccountMessage(String(error));
+    }
+  };
+  const handleDeleteCodexAccount = async (accountId: string, name: string) => {
+    if (codexAccountBusy()) return;
+    try {
+      await deleteCodexAccount(accountId);
+      if (editingCodexAccountId() === accountId) setEditingCodexAccountId(null);
+      setCodexAccountMessageError(false);
+      setCodexAccountMessage(`已从列表移除 Codex 账号「${name}」。`);
+    } catch (error) {
+      setCodexAccountMessageError(true);
+      setCodexAccountMessage(String(error));
+    }
+  };
+  const [codexModelList, setCodexModelList] = createSignal<{ value: string; name: string; group: string }[]>([]);
+  const [codexRefreshing, setCodexRefreshing] = createSignal(false);
+  const [codexRefreshError, setCodexRefreshError] = createSignal("");
+  const codexGroupedModels = createMemo(() => {
+    const order: string[] = [];
+    const map = new Map<string, { value: string; label: string }[]>();
+    for (const opt of codexModelList()) {
+      const g = opt.group || "OpenAI";
+      if (!map.has(g)) {
+        map.set(g, []);
+        order.push(g);
+      }
+      map.get(g)!.push({ value: opt.value, label: opt.name });
+    }
+    return order.map((group) => ({ group, items: map.get(group)! }));
+  });
+  const loadCodexModels = async (force = false) => {
+    if (untrack(codexRefreshing)) return;
+    if (!force && untrack(codexModelList).length > 0) return;
+    setCodexRefreshing(true);
+    setCodexRefreshError("");
+    try {
+      const opts = await api.getCodexTerminalModels(force);
+      const raw = opts?.configOptions?.[0]?.options ?? [];
+      setCodexModelList(
+        raw
+          .filter((item) => item?.value)
+          .map((item) => ({
+            value: item.value,
+            name: item.name || item.value,
+            group: typeof item._meta?.group === "string" && item._meta.group.trim()
+              ? item._meta.group.trim()
+              : "OpenAI",
+          })),
+      );
+    } catch (error) {
+      setCodexRefreshError(String(error));
+    } finally {
+      setCodexRefreshing(false);
+    }
+  };
   createEffect(
     () => tab() === "backends",
     (inBackends) => {
       if (inBackends) {
         void refreshAntigravityAccounts();
+        void refreshCodexAccounts();
       } else {
         setExportSelectMode(false);
+        setCodexExportSelectMode(false);
       }
     },
   );
@@ -650,6 +909,15 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     (shouldLoad) => {
       if (shouldLoad) {
         void loadDevinModels(false);
+      }
+    },
+  );
+  createEffect(
+    () => tab() === "general" && terminalMenuItems().some((item) => item.mode === "codex"),
+    (shouldLoad) => {
+      if (shouldLoad) {
+        void refreshCodexAccounts();
+        void loadCodexModels(false);
       }
     },
   );
@@ -884,23 +1152,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       [next[index], next[target]] = [next[target], next[index]];
       return next;
     });
-  const VALID_SHORTCUT_ACTIONS = new Set<SessionShortcutAction>([
-    "selectProject",
-    "selectModel",
-    "newSession",
-    "openUnread",
-    "insertText",
-    "closeTab",
-    "reopenClosedTab",
-    "nextTab",
-    "prevTab",
-    "openAllSessions",
-    "openProjects",
-  ]);
-  const normalizeShortcutAction = (action: string): SessionShortcutAction =>
-    VALID_SHORTCUT_ACTIONS.has(action as SessionShortcutAction)
-      ? (action as SessionShortcutAction)
-      : "selectModel";
   const updateSessionShortcut = (
     index: number,
     patch: Partial<Pick<SessionShortcut, "keys" | "action" | "target">>,
@@ -933,6 +1184,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
         bypassPermissions: true,
         model: "",
         agyAccountId: "",
+        codexAccountId: "",
         unlockRegion: false,
         command: "",
         shell: "",
@@ -950,6 +1202,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
         bypassPermissions: true,
         model: "",
         agyAccountId: "",
+        codexAccountId: "",
         unlockRegion: false,
         command: "",
         shell: "",
@@ -967,6 +1220,25 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
         bypassPermissions: true,
         model: "",
         agyAccountId: "",
+        codexAccountId: "",
+        unlockRegion: false,
+        command: "",
+        shell: "",
+        argsText: "",
+      },
+    ]);
+  };
+  const addCodexMenuItem = () => {
+    setTerminalMenuItems((current) => [
+      ...current,
+      {
+        id: newSessionShortcutId(),
+        name: "Codex",
+        mode: "codex",
+        bypassPermissions: true,
+        model: "",
+        agyAccountId: "",
+        codexAccountId: "",
         unlockRegion: false,
         command: "",
         shell: "",
@@ -999,41 +1271,52 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       .map((item): TerminalMenuItem => {
         const isAgy = item.mode === "antigravity";
         const isDevin = item.mode === "devin";
-        const isCli = isAgy || isDevin;
+        const isCodex = item.mode === "codex";
+        const isCli = isAgy || isDevin || isCodex;
         return {
           id: item.id || newSessionShortcutId(),
           name: item.name.trim(),
-          mode: isAgy ? "antigravity" : isDevin ? "devin" : "command",
+          mode: isAgy ? "antigravity" : isDevin ? "devin" : isCodex ? "codex" : "command",
           bypassPermissions: item.bypassPermissions,
           model: isCli ? item.model.trim() : "",
           agyAccountId: isAgy && item.agyAccountId ? item.agyAccountId : undefined,
-          unlockRegion: item.unlockRegion ? true : undefined,
+          codexAccountId: isCodex && item.codexAccountId ? item.codexAccountId : undefined,
+          unlockRegion: !isDevin && !isCodex && item.unlockRegion ? true : undefined,
           command: isCli ? "" : item.command.replace(/\r\n/g, "\n").trimEnd(),
           shell: isCli ? "" : item.shell.trim(),
           args: isCli ? [] : item.argsText.split(/\r?\n/).filter((arg) => arg.length > 0),
         };
       })
       .filter((item) => item.name.length > 0);
+  const VALID_SHORTCUT_ACTIONS: ReadonlySet<SessionShortcutAction> = new Set([
+    "selectProject",
+    "selectModel",
+    "newSession",
+    "openUnread",
+    "insertText",
+    "closeTab",
+    "reopenClosedTab",
+    "nextTab",
+    "prevTab",
+    "openAllSessions",
+    "openProjects",
+  ]);
+  const normalizeShortcutAction = (action: string): SessionShortcutAction =>
+    VALID_SHORTCUT_ACTIONS.has(action as SessionShortcutAction)
+      ? (action as SessionShortcutAction)
+      : "selectModel";
+
   const draftSessionShortcuts = (): SessionShortcut[] =>
     sessionShortcuts()
       .map((item): SessionShortcut => ({
         id: item.id || newSessionShortcutId(),
         keys: item.keys.trim(),
-        action:
-          item.action === "selectProject"
-            ? "selectProject"
-            : item.action === "newSession"
-              ? "newSession"
-              : item.action === "openUnread"
-                ? "openUnread"
-                : item.action === "insertText"
-                ? "insertText"
-                : "selectModel",
+        action: normalizeShortcutAction(item.action),
         target: item.target.trim(),
       }))
       .filter((item) => {
         if (!item.keys) return false;
-        if (item.action === "newSession" || item.action === "openUnread") return true;
+        if (TARGETLESS_SHORTCUT_ACTIONS.has(item.action)) return true;
         return item.target.length > 0;
       });
 
@@ -1184,6 +1467,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     devinPath: devinPath().trim() || "devin",
     workbuddyPath: workbuddyPath().trim(),
     codexPath: state.settings?.codexPath ?? s?.codexPath ?? "codex",
+    codexCliPath: codexCliPath().trim() || "codex",
     windowsShellShimEnabled: windowsShellShimEnabled(),
     powershellUtf8Enabled: powershellUtf8Enabled(),
     autoChangeProjectEnabled: autoChangeProjectEnabled(),
@@ -2094,9 +2378,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               <div class="session-shortcut-config">
                 <div class="session-shortcut-head">
                   <div class="session-shortcut-copy">
-                    <div class="field-label">会话快捷键</div>
+                    <div class="field-label">会话与标签页快捷键</div>
                     <div class="field-hint">
-                      一键切换项目/模型、快速新会话，或向输入框插入文本。新会话页项目与模型均生效；会话中仅模型切换有效；快速新会话任意页可用；快捷输入仅在会话输入框聚焦时生效。「快速新会话」「打开未读消息」会注册为全局快捷键，程序最小化或失焦时也能触发。
+                      内置 Chrome 风格默认标签快捷键，也可以在下方添加条目覆盖任意默认组合键。「快速新会话」「打开未读消息」会注册为全局快捷键，程序最小化或失焦时也能触发。
                     </div>
                   </div>
                   <button
@@ -2106,6 +2390,16 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   >
                     添加
                   </button>
+                </div>
+                <div class="session-shortcut-defaults" aria-label="默认标签页快捷键">
+                  <For each={DEFAULT_BROWSER_SHORTCUT_HINTS}>
+                    {(hint) => (
+                      <div class="session-shortcut-default-chip">
+                        <kbd>{hint.keys}</kbd>
+                        <span>{hint.label}</span>
+                      </div>
+                    )}
+                  </For>
                 </div>
                 <Show
                   when={sessionShortcuts().length > 0}
@@ -2156,16 +2450,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                             </select>
                             <div class="session-shortcut-target">
                               <Show
-                                when={
-                                  item().action === "newSession" ||
-                                  item().action === "openUnread" ||
-                                  item().action === "closeTab" ||
-                                  item().action === "reopenClosedTab" ||
-                                  item().action === "nextTab" ||
-                                  item().action === "prevTab" ||
-                                  item().action === "openAllSessions" ||
-                                  item().action === "openProjects"
-                                }
+                                when={TARGETLESS_SHORTCUT_ACTIONS.has(item().action)}
                                 fallback={
                                   <Show
                                     when={item().action === "insertText"}
@@ -2229,7 +2514,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                               ? "切换到左侧上一个已打开标签（默认 Ctrl/Cmd+Shift+Tab）"
                                               : item().action === "openAllSessions"
                                                 ? "打开全部会话管理器与全文搜索（默认 Ctrl/Cmd+K）"
-                                                : "打开项目管理对话框（默认 Ctrl/Cmd+Shift+P）"}
+                                                : "打开左侧项目管理面板（默认 Ctrl/Cmd+Shift+P）"}
                                 </div>
                               </Show>
                             </div>
@@ -2258,7 +2543,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   <div class="session-shortcut-copy">
                     <div class="field-label">自定义终端菜单</div>
                     <div class="field-hint">
-                      在侧边栏右键菜单的「新终端」下方追加快捷入口。可选「反重力 CLI」、「Devin CLI」（自带系统代理、Bypass 模式与世界线/标题/恢复联动）或自定义命令。
+                      在侧边栏右键菜单的「新终端」下方追加快捷入口。可选「反重力 CLI」、「Devin CLI」、「Codex CLI」（自带系统代理、Bypass 模式与世界线/标题/恢复联动）或自定义命令。
                     </div>
                   </div>
                   <div class="terminal-menu-head-actions">
@@ -2279,6 +2564,13 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                     <button
                       type="button"
                       class="btn secondary session-shortcut-add"
+                      onClick={addCodexMenuItem}
+                    >
+                      + Codex CLI
+                    </button>
+                    <button
+                      type="button"
+                      class="btn secondary session-shortcut-add"
                       onClick={addTerminalMenuItem}
                     >
                       添加菜单
@@ -2289,7 +2581,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   when={terminalMenuItems().length > 0}
                   fallback={
                     <div class="session-shortcut-empty">
-                      暂无自定义终端菜单，点击右上角添加「反重力 CLI」、「Devin CLI」或自定义终端命令（如 Claude Code、Codex、开发服务等）。
+                      暂无自定义终端菜单，点击右上角添加「反重力 CLI」、「Devin CLI」、「Codex CLI」或自定义终端命令（如 Claude Code、开发服务等）。
                     </div>
                   }
                 >
@@ -2307,7 +2599,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                   ? "菜单名称，如 Antigravity"
                                   : item().mode === "devin"
                                     ? "菜单名称，如 Devin"
-                                    : "菜单名称，如 Claude Code"
+                                    : item().mode === "codex"
+                                      ? "菜单名称，如 Codex"
+                                      : "菜单名称，如 Claude Code"
                               }
                               aria-label="自定义终端菜单名称"
                               onInput={(e) =>
@@ -2363,7 +2657,12 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                               onClick={() =>
                                 updateTerminalMenuItem(index, {
                                   mode: "antigravity",
-                                  name: !item().name.trim() || item().name.trim() === "Devin" ? "Antigravity" : item().name,
+                                  name:
+                                    !item().name.trim() ||
+                                    item().name.trim() === "Devin" ||
+                                    item().name.trim() === "Codex"
+                                      ? "Antigravity"
+                                      : item().name,
                                 })
                               }
                             >
@@ -2377,12 +2676,36 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                               onClick={() =>
                                 updateTerminalMenuItem(index, {
                                   mode: "devin",
-                                  name: !item().name.trim() || item().name.trim() === "Antigravity" ? "Devin" : item().name,
+                                  name:
+                                    !item().name.trim() ||
+                                    item().name.trim() === "Antigravity" ||
+                                    item().name.trim() === "Codex"
+                                      ? "Devin"
+                                      : item().name,
                                 })
                               }
                             >
                               <IconDevinCli size={12} class="cli-icon devin-cli" />
                               <span>Devin CLI</span>
+                            </button>
+                            <button
+                              type="button"
+                              class={["terminal-menu-mode-btn codex-cli", { active: item().mode === "codex" }]}
+                              aria-pressed={item().mode === "codex" ? "true" : "false"}
+                              onClick={() =>
+                                updateTerminalMenuItem(index, {
+                                  mode: "codex",
+                                  name:
+                                    !item().name.trim() ||
+                                    item().name.trim() === "Antigravity" ||
+                                    item().name.trim() === "Devin"
+                                      ? "Codex"
+                                      : item().name,
+                                })
+                              }
+                            >
+                              <IconCodexCli size={12} class="cli-icon codex-cli" />
+                              <span>Codex CLI</span>
                             </button>
                           </div>
                           <Show
@@ -2391,43 +2714,145 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                               <Show
                                 when={item().mode === "devin"}
                                 fallback={
-                                  <>
-                                    <textarea
-                                      class="field-input"
-                                      rows={2}
-                                      value={item().command}
-                                      placeholder="进入后执行的命令，如 claude、codex 或 npm run dev（留空仅打开 shell）"
-                                      aria-label="自定义终端执行命令"
-                                      onInput={(e) =>
-                                        updateTerminalMenuItem(index, { command: e.currentTarget.value })
-                                      }
-                                    />
-                                    <details class="terminal-menu-advanced">
-                                      <summary>自定义 Shell 与启动参数（可选，留空沿用默认 Shell）</summary>
-                                      <div class="terminal-menu-advanced-body">
-                                        <input
-                                          class="field-input"
-                                          type="text"
-                                          value={item().shell}
-                                          placeholder="Shell 程序或路径（留空沿用默认 Shell）"
-                                          aria-label="自定义终端 Shell"
-                                          onInput={(e) =>
-                                            updateTerminalMenuItem(index, { shell: e.currentTarget.value })
-                                          }
-                                        />
+                                  <Show
+                                    when={item().mode === "codex"}
+                                    fallback={
+                                      <>
                                         <textarea
                                           class="field-input"
                                           rows={2}
-                                          value={item().argsText}
-                                          placeholder="启动参数（每行一个，留空按上方规则处理）"
-                                          aria-label="自定义终端启动参数"
+                                          value={item().command}
+                                          placeholder="进入后执行的命令，如 claude、codex 或 npm run dev（留空仅打开 shell）"
+                                          aria-label="自定义终端执行命令"
                                           onInput={(e) =>
-                                            updateTerminalMenuItem(index, { argsText: e.currentTarget.value })
+                                            updateTerminalMenuItem(index, { command: e.currentTarget.value })
                                           }
                                         />
+                                        <details class="terminal-menu-advanced">
+                                          <summary>自定义 Shell 与启动参数（可选，留空沿用默认 Shell）</summary>
+                                          <div class="terminal-menu-advanced-body">
+                                            <input
+                                              class="field-input"
+                                              type="text"
+                                              value={item().shell}
+                                              placeholder="Shell 程序或路径（留空沿用默认 Shell）"
+                                              aria-label="自定义终端 Shell"
+                                              onInput={(e) =>
+                                                updateTerminalMenuItem(index, { shell: e.currentTarget.value })
+                                              }
+                                            />
+                                            <textarea
+                                              class="field-input"
+                                              rows={2}
+                                              value={item().argsText}
+                                              placeholder="启动参数（每行一个，留空按上方规则处理）"
+                                              aria-label="自定义终端启动参数"
+                                              onInput={(e) =>
+                                                updateTerminalMenuItem(index, { argsText: e.currentTarget.value })
+                                              }
+                                            />
+                                          </div>
+                                        </details>
+                                      </>
+                                    }
+                                  >
+                                    <div class="terminal-menu-agy-box">
+                                      <label class="terminal-menu-agy-toggle">
+                                        <input
+                                          type="checkbox"
+                                          checked={item().bypassPermissions}
+                                          onChange={(e) =>
+                                            updateTerminalMenuItem(index, {
+                                              bypassPermissions: e.currentTarget.checked,
+                                            })
+                                          }
+                                        />
+                                        <span>Bypass 权限模式（--dangerously-bypass-approvals-and-sandbox）</span>
+                                      </label>
+                                      <label class="terminal-menu-agy-model">
+                                        <span class="terminal-menu-agy-model-label">登录账号</span>
+                                        <select
+                                          class="field-input"
+                                          aria-label="Codex CLI 登录账号"
+                                          onChange={(e) =>
+                                            updateTerminalMenuItem(index, { codexAccountId: e.currentTarget.value })
+                                          }
+                                        >
+                                          <option value="" selected={!item().codexAccountId}>使用当前登录的账号</option>
+                                          <Show when={item().codexAccountId && !codexAccounts().some((acc) => acc.id === item().codexAccountId)}>
+                                            <option value={item().codexAccountId} selected>所选账号不可用</option>
+                                          </Show>
+                                          <For each={codexAccounts()}>
+                                            {(acc) => (
+                                              <option value={acc.id} selected={acc.id === item().codexAccountId}>
+                                                {[
+                                                  acc.label,
+                                                  acc.email !== acc.label ? acc.email : "",
+                                                  acc.planType ?? "",
+                                                ]
+                                                  .filter(Boolean)
+                                                  .join(" · ") || "Codex 账号"}
+                                              </option>
+                                            )}
+                                          </For>
+                                        </select>
+                                        <span class="field-hint">新终端固定使用选定或创建时登录的独立 CODEX_HOME，重开或切号互不串号。</span>
+                                      </label>
+                                      <div class="terminal-menu-agy-model">
+                                        <span class="terminal-menu-agy-model-label">
+                                          启动模型（--model）
+                                          <Show when={codexModelList().length > 0}>
+                                            <span class="backend-model-count">（{codexModelList().length} 个可用模型）</span>
+                                          </Show>
+                                        </span>
+                                        <div class="terminal-menu-agy-model-row">
+                                          <select
+                                            class="field-input"
+                                            aria-label="Codex CLI 启动模型"
+                                            onChange={(e) =>
+                                              updateTerminalMenuItem(index, {
+                                                model: e.currentTarget.value,
+                                              })
+                                            }
+                                          >
+                                            <option value="" selected={!item().model}>跟随 codex 默认模型</option>
+                                            <Show when={item().model && !codexModelList().some((m) => m.value === item().model)}>
+                                              <option value={item().model} selected>{item().model}</option>
+                                            </Show>
+                                            <For each={codexGroupedModels()}>
+                                              {(group) => (
+                                                <optgroup label={group.group}>
+                                                  <For each={group.items}>
+                                                    {(opt) => (
+                                                      <option value={opt.value} selected={opt.value === item().model}>
+                                                        {opt.label}
+                                                      </option>
+                                                    )}
+                                                  </For>
+                                                </optgroup>
+                                              )}
+                                            </For>
+                                          </select>
+                                          <button
+                                            type="button"
+                                            class="btn secondary small"
+                                            disabled={codexRefreshing() || codexCliPathNeedsSave()}
+                                            onClick={() => void loadCodexModels(true)}
+                                          >
+                                            {codexRefreshing() ? "探测中…" : "刷新模型"}
+                                          </button>
+                                        </div>
+                                        <Show when={codexRefreshError()}>
+                                          <span role="status" class="field-hint">
+                                            拉取失败：{codexRefreshError()}
+                                          </span>
+                                        </Show>
                                       </div>
-                                    </details>
-                                  </>
+                                      <div class="field-hint">
+                                        直接启动 Codex CLI（路径与账号管理见「模型后端」），自动适配系统代理、对话世界线、交互提问卡片与重进自动恢复。
+                                      </div>
+                                    </div>
+                                  </Show>
                                 }
                               >
                                 <div class="terminal-menu-agy-box">
@@ -2585,7 +3010,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                               </div>
                             </div>
                           </Show>
-                          <Show when={item().mode !== "devin"}>
+                          <Show when={item().mode !== "devin" && item().mode !== "codex"}>
                             <div class="terminal-menu-agy-box">
                               <label class="terminal-menu-agy-toggle">
                                 <input
@@ -3260,7 +3685,298 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </span>
               </label>
             </section>
-            <p class="field-hint">Codex / Claude Code 通过 Lyra 本地 provider 使用；历史会话由启动迁移接入，无法映射的模型不会自动替换。</p>
+            <section class="settings-group">
+              <h3 class="settings-group-title">
+                <IconCodexCli size={15} class="cli-icon codex-cli" />
+                <span>Codex CLI</span>
+                <Show
+                  when={state.backendAvailability.codex !== undefined}
+                  fallback={<span class="backend-status-badge pending">检测中</span>}
+                >
+                  <span
+                    class={`backend-status-badge ${state.backendAvailability.codex ? "ok" : "missing"}`}
+                    title={
+                      state.backendAvailability.codex
+                        ? "已在本机检测到可用的 Codex CLI"
+                        : "未在 PATH 或配置路径中检测到 codex"
+                    }
+                  >
+                    {state.backendAvailability.codex ? "CLI 已安装" : "未检测到 codex"}
+                  </span>
+                </Show>
+              </h3>
+              <label class="field">
+                <span class="field-label">Codex CLI 路径</span>
+                <input
+                  class="field-input"
+                  value={codexCliPath()}
+                  onInput={(e) => setCodexCliPath(e.currentTarget.value)}
+                  placeholder="codex"
+                />
+                <span class="field-hint">
+                  用于终端「Codex CLI」启动、模型探测与账号/用量管理；默认 `codex`（从 PATH 查找），也可填写可执行文件绝对路径。
+                  <Show when={state.backendAvailability.codex === false}>
+                    {" "}当前 PATH 中未检测到 CLI，请先安装 `@openai/codex` 或填写可执行文件路径。
+                  </Show>
+                </span>
+              </label>
+              <div class="field">
+                <span class="field-label">
+                  Codex 账号与一键切换
+                  <Show when={codexAccounts().length > 0}>
+                    <span class="backend-model-count">（已保存 {codexAccounts().length} 个账号）</span>
+                  </Show>
+                </span>
+                <span class="field-hint">
+                  可保存多个 ChatGPT / Codex 账号并在设置页一键切换本机 `~/.codex` 登录；终端会话按账号隔离独立 `CODEX_HOME`，支持顶栏实时配额与换号接力。
+                  <Show when={codexCliPathNeedsSave()}>
+                    {" "}请先保存修改后的 CLI 路径，再登录账号。
+                  </Show>
+                </span>
+                <div class="agy-accounts-card">
+                  <Show when={codexExportSelectMode() && codexAccounts().length > 0}>
+                    <div class="agy-accounts-select-bar">
+                      <label class="agy-account-select-all">
+                        <input
+                          type="checkbox"
+                          checked={allCodexExportSelected()}
+                          disabled={codexAccountOpBusy()}
+                          onChange={() => toggleSelectAllCodexExport()}
+                        />
+                        <span>全选</span>
+                        <span class="agy-account-select-count">
+                          已选 {validSelectedCodexExportIds().length} / {codexAccounts().length}
+                        </span>
+                      </label>
+                      <div class="agy-accounts-select-actions">
+                        <button
+                          type="button"
+                          class="btn primary small"
+                          disabled={codexAccountOpBusy() || validSelectedCodexExportIds().length === 0}
+                          onClick={() => void handleExportSelectedCodexAccounts()}
+                        >
+                          <IconDownload size={12} />
+                          <span>导出所选 ({validSelectedCodexExportIds().length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="btn secondary small"
+                          disabled={codexAccountTransferBusy()}
+                          onClick={() => setCodexExportSelectMode(false)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
+                  <Show
+                    when={codexAccounts().length > 0}
+                    fallback={
+                      <div class="agy-accounts-empty">
+                        尚未保存任何 Codex 账号。点击下方按钮登录新账号，或同步当前终端 `~/.codex` 已登录的账号。
+                      </div>
+                    }
+                  >
+                    <For each={codexAccounts()}>
+                      {(acc) => {
+                        const isActive = () => codexAccountSnap()?.activeAccountId === acc.id;
+                        const isEditing = () => editingCodexAccountId() === acc.id;
+                        const isSelectedForExport = () =>
+                          codexExportSelectMode() && validSelectedCodexExportIds().includes(acc.id);
+                        const displayName = () => acc.label || acc.email || "Codex 账号";
+                        return (
+                          <div
+                            class={[
+                              "agy-account-row",
+                              {
+                                active: isActive(),
+                                selectable: codexExportSelectMode(),
+                                selected: isSelectedForExport(),
+                              },
+                            ]}
+                            onClick={() => {
+                              if (codexExportSelectMode() && !codexAccountOpBusy()) {
+                                toggleCodexExportAccount(acc.id);
+                              }
+                            }}
+                          >
+                            <Show when={codexExportSelectMode()}>
+                              <input
+                                type="checkbox"
+                                class="agy-account-checkbox"
+                                aria-label={`选择导出 ${displayName()}`}
+                                checked={isSelectedForExport()}
+                                disabled={codexAccountOpBusy()}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={() => toggleCodexExportAccount(acc.id)}
+                              />
+                            </Show>
+                            <div class="agy-account-row-main">
+                              <Show
+                                when={isEditing()}
+                                fallback={
+                                  <div class="agy-account-row-title">
+                                    <span class="agy-account-row-name">{displayName()}</span>
+                                    <Show when={isActive()}>
+                                      <span class="agy-account-active-badge">
+                                        <IconCheck size={11} />
+                                        当前使用
+                                      </span>
+                                    </Show>
+                                    <Show when={acc.planType}>
+                                      <span class="agy-account-tier-chip">{acc.planType}</span>
+                                    </Show>
+                                  </div>
+                                }
+                              >
+                                <div class="agy-account-rename-row">
+                                  <input
+                                    class="field-input agy-account-rename-input"
+                                    value={editingCodexAccountLabel()}
+                                    maxlength={48}
+                                    placeholder="输入账号备注名称"
+                                    onInput={(e) => setEditingCodexAccountLabel(e.currentTarget.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        void commitRenameCodexAccount(acc.id);
+                                      } else if (e.key === "Escape") {
+                                        e.preventDefault();
+                                        setEditingCodexAccountId(null);
+                                      }
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    class="btn secondary small"
+                                    onClick={() => void commitRenameCodexAccount(acc.id)}
+                                  >
+                                    保存
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn secondary small"
+                                    onClick={() => setEditingCodexAccountId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              </Show>
+                              <div
+                                class="agy-account-row-meta"
+                                title={acc.profileDir ? `独立 CODEX_HOME：~/.nova/terminal-codex-profiles/${acc.profileDir}` : undefined}
+                              >
+                                <span>{acc.email || acc.authMethod || "已保存凭据"}</span>
+                                <Show when={acc.profileDir}>
+                                  <span> · {acc.profileDir.slice(0, 8)}</span>
+                                </Show>
+                              </div>
+                            </div>
+                            <Show when={!codexExportSelectMode()}>
+                              <div class="agy-account-row-actions">
+                                <Show when={!isActive()}>
+                                  <button
+                                    type="button"
+                                    class="btn secondary small agy-account-switch-btn"
+                                    disabled={codexAccountOpBusy() || codexRefreshing()}
+                                    onClick={() => void handleSwitchCodexAccount(acc.id, displayName())}
+                                  >
+                                    切换
+                                  </button>
+                                </Show>
+                                <Show when={canInteractiveCodexLogin()}>
+                                  <button
+                                    type="button"
+                                    class="btn secondary small"
+                                    title="在隔离环境中重新授权此 Codex 账号"
+                                    disabled={codexAccountOpBusy() || codexRefreshing() || codexCliPathNeedsSave()}
+                                    onClick={() => void handleLoginCodexAccount(acc.id)}
+                                  >
+                                    重新登录
+                                  </button>
+                                </Show>
+                                <button
+                                  type="button"
+                                  class="icon-btn agy-account-mini-btn"
+                                  title="修改账号备注名"
+                                  disabled={codexAccountOpBusy()}
+                                  onClick={() => {
+                                    setEditingCodexAccountId(acc.id);
+                                    setEditingCodexAccountLabel(acc.label || acc.email || "");
+                                  }}
+                                >
+                                  <IconPencil size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  class="icon-btn agy-account-mini-btn danger"
+                                  title="从 Nova 移除此账号"
+                                  disabled={codexAccountOpBusy()}
+                                  onClick={() => void handleDeleteCodexAccount(acc.id, displayName())}
+                                >
+                                  <IconTrash size={13} />
+                                </button>
+                              </div>
+                            </Show>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </Show>
+                </div>
+                <div class="backend-model-row agy-account-toolbar">
+                  <Show when={canInteractiveCodexLogin()}>
+                    <button
+                      type="button"
+                      class="btn secondary small"
+                      disabled={codexAccountOpBusy() || codexRefreshing() || codexCliPathNeedsSave()}
+                      onClick={() => void handleLoginCodexAccount()}
+                    >
+                      <IconPlus size={12} />
+                      <span>登录新账号…</span>
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="btn secondary small"
+                    disabled={codexAccountOpBusy() || codexRefreshing()}
+                    onClick={() => void handleSyncCodexAccount()}
+                  >
+                    <IconRefresh size={12} />
+                    <span>同步终端登录</span>
+                  </button>
+                  <Show when={!codexExportSelectMode()}>
+                    <button
+                      type="button"
+                      class="btn secondary small"
+                      disabled={codexAccountOpBusy() || codexAccounts().length === 0}
+                      onClick={handleEnterCodexExportMode}
+                    >
+                      <IconDownload size={12} />
+                      <span>导出账号</span>
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="btn secondary small"
+                    disabled={codexAccountOpBusy()}
+                    onClick={() => void handleImportCodexAccounts()}
+                  >
+                    <IconUpload size={12} />
+                    <span>导入账号</span>
+                  </button>
+                </div>
+                <Show when={codexAccountMessage()}>
+                  <span
+                    role="status"
+                    class={`field-hint agy-account-feedback ${codexAccountMessageError() ? "error" : "ok"}`}
+                  >
+                    {codexAccountMessage()}
+                  </span>
+                </Show>
+              </div>
+            </section>
+            <p class="field-hint">Claude Code 通过 Lyra 本地 provider 使用；Codex CLI 既可在终端「Codex CLI」模式直启，也可通过 Lyra 本地 provider 使用；历史会话由启动迁移接入，无法映射的模型不会自动替换。</p>
             <div class="field">
               <button
                 class="btn secondary"

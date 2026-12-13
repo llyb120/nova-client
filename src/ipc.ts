@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { AgyAskSubmissionItem } from "./agyTerminalPrompt";
 import type { ExclusiveChatIdentity } from "./components/ExclusiveChatMark";
 import type {
   AgentKind,
@@ -13,6 +14,11 @@ import type {
   AntigravityQuotaSnapshot,
   AutomationMcpStatus,
   BranchList,
+  CodexAccountsExportResult,
+  CodexAccountsImportResult,
+  CodexAccountsSnapshot,
+  CodexAccountSwitchOutcome,
+  CodexQuotaSnapshot,
   GlobalAgentInstructions,
   HeadlessBrowserView,
   HeadlessBrowserAction,
@@ -219,6 +225,33 @@ export const api = {
   /** Starlink：从 JSON 文本导入（内容由 A 机从自己的文件读出）。 */
   importAntigravityAccountsContent: (content: string) =>
     invoke<AntigravityAccountsImportResult>("import_antigravity_accounts_content", { content }),
+  listCodexAccounts: () => invoke<CodexAccountsSnapshot>("list_codex_accounts"),
+  getCodexQuota: (force = false, accountId?: string | null) =>
+    invoke<CodexQuotaSnapshot>("get_codex_quota", {
+      force,
+      ...(accountId ? { accountId } : {}),
+    }),
+  switchCodexAccount: (accountId: string) =>
+    invoke<CodexAccountSwitchOutcome>("switch_codex_account", { accountId }),
+  loginCodexAccount: (targetAccountId?: string | null) =>
+    invoke<CodexAccountSwitchOutcome>("login_codex_account", {
+      targetAccountId: targetAccountId ?? null,
+    }),
+  syncCodexAccount: () => invoke<CodexAccountSwitchOutcome>("sync_codex_account"),
+  renameCodexAccount: (accountId: string, label: string) =>
+    invoke<CodexAccountsSnapshot>("rename_codex_account", { accountId, label }),
+  deleteCodexAccount: (accountId: string) =>
+    invoke<CodexAccountsSnapshot>("delete_codex_account", { accountId }),
+  exportCodexAccounts: (accountIds: string[], path: string) =>
+    invoke<CodexAccountsExportResult>("export_codex_accounts", { accountIds, path }),
+  importCodexAccounts: (path: string) =>
+    invoke<CodexAccountsImportResult>("import_codex_accounts", { path }),
+  /** Starlink：导出 Codex 账号为 JSON 文本，由 A 机写成自己的文件。 */
+  exportCodexAccountsContent: (accountIds: string[]) =>
+    invoke<{ result: CodexAccountsExportResult; content: string }>("export_codex_accounts_content", { accountIds }),
+  /** Starlink：从 JSON 文本导入 Codex 账号。 */
+  importCodexAccountsContent: (content: string) =>
+    invoke<CodexAccountsImportResult>("import_codex_accounts_content", { content }),
   warmAntigravityDraft: (cwd: string) => invoke<void>("warm_antigravity_draft", { cwd }),
   createThread: (
     cwd: string,
@@ -271,6 +304,8 @@ export const api = {
     invoke<TerminalCliRuntimeState | null>("get_terminal_cli_state", { threadId, sessionId }),
   getDevinTerminalModels: (refresh = false) =>
     invoke<ModelOptions>("get_devin_terminal_models", { refresh }),
+  getCodexTerminalModels: (refresh = false) =>
+    invoke<ModelOptions>("get_codex_terminal_models", { refresh }),
   saveTerminalAttachments: (attachments: PromptImage[]) =>
     invoke<string[]>("save_terminal_attachments", { attachments }),
   pasteAgyTerminalImages: (id: string, paths: string[]) =>
@@ -287,6 +322,31 @@ export const api = {
       sourceThreadId,
       targetAccountId,
       extraNote: extraNote ?? null,
+    }),
+  handoffCodexTerminalThread: (
+    sourceThreadId: string,
+    targetAccountId: string,
+    extraNote?: string | null,
+  ) =>
+    invoke<AgyTerminalHandoffResult>("handoff_codex_terminal_thread", {
+      sourceThreadId,
+      targetAccountId,
+      extraNote: extraNote ?? null,
+    }),
+  submitCodexTerminalAsk: (
+    threadId: string,
+    askId: string,
+    submissions: AgyAskSubmissionItem[],
+  ) =>
+    invoke<void>("submit_codex_terminal_ask", {
+      threadId,
+      askId,
+      submissions,
+    }),
+  skipCodexTerminalAsk: (threadId: string, askId: string) =>
+    invoke<void>("skip_codex_terminal_ask", {
+      threadId,
+      askId,
     }),
   deleteThread: (threadId: string) => invoke<void>("delete_thread", { threadId }),
   deleteThreads: (threadIds: string[]) => invoke<number>("delete_threads", { threadIds }),

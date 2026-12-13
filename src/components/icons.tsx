@@ -73,6 +73,69 @@ export const IconWrench = (p: P) =>
 export const IconMove = (p: P) =>
   svg(<><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20" /></>, p);
 export const IconCheck = (p: P) => svg(<path d="M20 6 9 17l-5-5" />, p);
+export const IconPin = (p: P & { filled?: boolean }) =>
+  svg(
+    <path
+      d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
+      fill={p.filled ? "currentColor" : "none"}
+    />,
+    p,
+  );
+export const IconActivity = (p: P) =>
+  svg(<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" />, p);
+export const IconLayers = (p: P) =>
+  svg(
+    <>
+      <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
+      <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" />
+      <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />
+    </>,
+    p,
+  );
+export const IconGitBranch = (p: P) =>
+  svg(
+    <>
+      <line x1="6" y1="3" x2="6" y2="15" />
+      <circle cx="18" cy="6" r="3" />
+      <circle cx="6" cy="18" r="3" />
+      <path d="M18 9a9 9 0 0 1-9 9" />
+    </>,
+    p,
+  );
+export const IconAlertCircle = (p: P) =>
+  svg(
+    <>
+      <circle cx="12" cy="12" r="10" />
+      <line x1="12" y1="8" x2="12" y2="12" />
+      <line x1="12" y1="16" x2="12.01" y2="16" />
+    </>,
+    p,
+  );
+export const IconClock = (p: P) =>
+  svg(
+    <>
+      <circle cx="12" cy="12" r="10" />
+      <polyline points="12 6 12 12 16 14" />
+    </>,
+    p,
+  );
+export const IconMoreHorizontal = (p: P) =>
+  svg(
+    <>
+      <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    </>,
+    p,
+  );
+export const IconCodexCli = (p: P) =>
+  svg(
+    <>
+      <path d="M8 19H6a5 5 0 0 1-1-9.9 7 7 0 0 1 13.5 0A5 5 0 0 1 18 19h-2" />
+      <path d="m9 11-3 3 3 3m6-6 3 3-3 3m-2-6-2 6" />
+    </>,
+    p,
+  );
 export const IconStar = (p: P & { filled?: boolean }) =>
   svg(
     <path
@@ -189,77 +252,31 @@ export const IconLyra = (p: P) =>
     </>,
     p,
   );
-export const IconCodexCli = (p: P) =>
-  svg(
-    <>
-      <path d="M9.5 7.5 5 12l4.5 4.5" />
-      <path d="M14.5 7.5 19 12l-4.5 4.5" />
-      <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
-    </>,
-    p,
-  );
-export const IconPin = (p: P & { filled?: boolean }) =>
-  svg(
-    <path
-      d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z"
-      fill={p.filled ? "currentColor" : "none"}
-    />,
-    p,
-  );
-export const IconActivity = (p: P) => svg(<path d="M22 12h-4l-3 9L9 3l-3 9H2" />, p);
-export const IconLayers = (p: P) =>
-  svg(
-    <>
-      <path d="m12 2 9 4.5-9 4.5-9-4.5L12 2Z" />
-      <path d="m3 12 9 4.5 9-4.5" />
-      <path d="m3 17.5 9 4.5 9-4.5" />
-    </>,
-    p,
-  );
-export const IconGitBranch = (p: P) =>
-  svg(
-    <>
-      <line x1="6" y1="3" x2="6" y2="15" />
-      <circle cx="18" cy="6" r="3" />
-      <circle cx="6" cy="18" r="3" />
-      <path d="M18 9a9 9 0 0 1-9 9" />
-    </>,
-    p,
-  );
-export const IconAlertCircle = (p: P) =>
-  svg(
-    <>
-      <circle cx="12" cy="12" r="10" />
-      <line x1="12" y1="8" x2="12" y2="12" />
-      <line x1="12" y1="16" x2="12.01" y2="16" />
-    </>,
-    p,
-  );
-export const IconClock = (p: P) =>
-  svg(
-    <>
-      <circle cx="12" cy="12" r="10" />
-      <polyline points="12 6 12 12 16 14" />
-    </>,
-    p,
-  );
-export const IconMoreHorizontal = (p: P) =>
-  svg(
-    <>
-      <circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
-      <circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none" />
-    </>,
-    p,
-  );
-export function IconTerminalKind(p: P & { kind: TerminalMenuMode | "codex" | null | undefined }) {
-  if (p.kind === "antigravity") return <IconAntigravityCli size={p.size} class={p.class} />;
-  if (p.kind === "devin") return <IconDevinCli size={p.size} class={p.class} />;
-  if (p.kind === "codex") return <IconCodexCli size={p.size} class={p.class} />;
-  return <IconTerminal size={p.size} class={p.class} />;
-}
-export function ThreadKindIcon(props: { thread: ThreadMeta; size?: number; class?: string }) {
-  const size = () => props.size ?? 14;
+
+export const IconTerminalKind = (p: P & { kind?: TerminalMenuMode | "codex" | null }) => (
+  <>
+    {p.kind === "antigravity" ? (
+      <IconAntigravityCli size={p.size} class={p.class} />
+    ) : p.kind === "devin" ? (
+      <IconDevinCli size={p.size} class={p.class} />
+    ) : p.kind === "codex" ? (
+      <IconCodexCli size={p.size} class={p.class} />
+    ) : (
+      <IconTerminal size={p.size} class={p.class} />
+    )}
+  </>
+);
+
+/** 根据会话元数据统一解析图标：Lyra / 反重力 CLI / Devin CLI / Codex / 普通终端 / Antigravity ACP。 */
+export function ThreadKindIcon(props: {
+  thread: Pick<
+    ThreadMeta,
+    "agentKind" | "model" | "terminalThread" | "terminalConfig" | "agyConversationId" | "devinSessionId" | "codexSessionId"
+  >;
+  size?: number;
+  class?: string;
+}) {
+  const size = () => props.size ?? 13;
   const isCodexHint = () => {
     const t = props.thread;
     if (t.terminalThread) {
@@ -276,7 +293,7 @@ export function ThreadKindIcon(props: { thread: ThreadMeta; size?: number; class
           const cliKind = threadCliKind(props.thread);
           if (cliKind === "antigravity") return <IconAntigravityCli size={size()} class={props.class} />;
           if (cliKind === "devin") return <IconDevinCli size={size()} class={props.class} />;
-          if (isCodexHint()) return <IconCodexCli size={size()} class={props.class} />;
+          if (cliKind === "codex" || isCodexHint()) return <IconCodexCli size={size()} class={props.class} />;
           return <IconTerminal size={size()} class={props.class} />;
         })()
       ) : isCodexHint() ? (

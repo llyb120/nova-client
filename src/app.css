@@ -10,6 +10,8 @@
   --agent-antigravity-cli: #56b8ff;
   /* Devin CLI：电光靛紫 */
   --agent-devin-cli: #b08cff;
+  /* Codex CLI：祖母绿 */
+  --agent-codex-cli: #3dd68c;
   /* ===== Chrome 标签分组色板（深色模式：高辨识度柔和粉彩 + 深色字） ===== */
   --tab-group-c0: #8ab4f8;
   --tab-group-c1: #78d9ec;
@@ -32,6 +34,7 @@
   --agent-lyra: #bf623e;
   --agent-antigravity-cli: #0b76c2;
   --agent-devin-cli: #7445db;
+  --agent-codex-cli: #0d8a55;
 }
 :root[data-theme="ink-light"],
 :root[data-theme="rainbow"],
@@ -3069,6 +3072,13 @@ button {
   background: color-mix(in srgb, var(--agent-devin-cli) 13%, transparent);
 }
 
+.thread-agent.codex-cli,
+.agent-badge.codex-cli {
+  color: var(--agent-codex-cli);
+  border-color: color-mix(in srgb, var(--agent-codex-cli) 34%, transparent);
+  background: color-mix(in srgb, var(--agent-codex-cli) 13%, transparent);
+}
+
 .thread-agent.terminal,
 .agent-badge.terminal {
   color: var(--green, #38a169);
@@ -3082,6 +3092,10 @@ button {
 
 .cli-icon.devin-cli {
   color: var(--agent-devin-cli);
+}
+
+.cli-icon.codex-cli {
+  color: var(--agent-codex-cli);
 }
 
 .agent-badge.backend-missing-badge {
@@ -7635,6 +7649,9 @@ button {
 .ctx-item svg.cli-icon.devin-cli {
   color: var(--agent-devin-cli);
 }
+.ctx-item svg.cli-icon.codex-cli {
+  color: var(--agent-codex-cli);
+}
 
 /* ===== 设置：会话批量管理 ===== */
 .tm-toolbar {
@@ -8430,6 +8447,10 @@ button {
 .terminal-menu-mode-btn.devin-cli.active {
   border-color: color-mix(in srgb, var(--agent-devin-cli) 55%, transparent);
   background: color-mix(in srgb, var(--agent-devin-cli) 13%, transparent);
+}
+.terminal-menu-mode-btn.codex-cli.active {
+  border-color: color-mix(in srgb, var(--agent-codex-cli) 55%, transparent);
+  background: color-mix(in srgb, var(--agent-codex-cli) 13%, transparent);
 }
 
 .terminal-menu-agy-box {

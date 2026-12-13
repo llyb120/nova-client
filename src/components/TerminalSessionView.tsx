@@ -33,6 +33,7 @@ import {
   modelChoices,
   parseStageInput,
   refreshAntigravityQuota,
+  refreshCodexQuota,
   refreshThreads,
   searchReveal,
   setSearchReveal,
@@ -70,10 +71,13 @@ import {
   type TerminalTab,
 } from "../terminalSessions";
 import type { AgyAskBlock, AgySwarmState, AgyTurn, PromptImage } from "../types";
+import { terminalCliLabel } from "../utils";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
+import { CodexQuotaBadge } from "./CodexQuotaBadge";
 import { SessionDelegateBar } from "./SessionDelegateBar";
 import { StageRail } from "./StageRail";
 import { TerminalAgyHandoffPicker } from "./TerminalAgyHandoffPicker";
+import { TerminalCodexHandoffPicker } from "./TerminalCodexHandoffPicker";
 import {
   isRunningAgyPhase,
   TerminalAgyConversation,
@@ -96,24 +100,35 @@ export default function TerminalSessionView(props: { threadId: string }) {
   const title = () => state.title || currentMeta()?.title || "终端";
   const isAgyMode = () => currentMeta()?.terminalConfig?.mode === "antigravity";
   const isDevinMode = () => currentMeta()?.terminalConfig?.mode === "devin";
+  const isCodexMode = () => currentMeta()?.terminalConfig?.mode === "codex";
+  const isManagedCliMode = () => isAgyMode() || isDevinMode() || isCodexMode();
   const agyAccountId = () => currentMeta()?.terminalConfig?.agyAccountId;
+  const codexAccountId = () => currentMeta()?.terminalConfig?.codexAccountId;
   const cliKind = () =>
     isAgyMode() || !!agyAccountId() || !!currentMeta()?.agyConversationId
       ? ("antigravity" as const)
       : isDevinMode() || !!currentMeta()?.devinSessionId
         ? ("devin" as const)
-        : null;
+        : isCodexMode() || !!codexAccountId() || !!currentMeta()?.codexSessionId
+          ? ("codex" as const)
+          : null;
   const isAgySession = () => cliKind() === "antigravity";
   const isDevinSession = () => cliKind() === "devin";
+  const isCodexSession = () => cliKind() === "codex";
   const isCliSession = () => cliKind() !== null;
-  const cliDisplayName = () => (isDevinSession() ? "Devin CLI" : "反重力 CLI");
+  const cliDisplayName = () => terminalCliLabel(cliKind());
   const cliConversationId = () =>
-    isDevinSession() ? currentMeta()?.devinSessionId : currentMeta()?.agyConversationId;
+    isDevinSession()
+      ? currentMeta()?.devinSessionId
+      : isCodexSession()
+        ? currentMeta()?.codexSessionId
+        : currentMeta()?.agyConversationId;
   const hasForwardedDraft = untrack(() => hasTerminalDraft(props.threadId));
   const showComposer = () => isCliSession() || hasForwardedDraft;
   const agyBypass = () => currentMeta()?.terminalConfig?.bypassPermissions !== false;
   const agyModel = () => currentMeta()?.terminalConfig?.model?.trim() || "";
   const [devinModelLabels, setDevinModelLabels] = createSignal<Record<string, string>>({});
+  const [codexModelLabels, setCodexModelLabels] = createSignal<Record<string, string>>({});
   const agyModelLabel = () => {
     const id = agyModel();
     if (!id) return "";
@@ -123,6 +138,11 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const id = agyModel();
     if (!id) return "";
     return devinModelLabels()[id] || id;
+  };
+  const codexModelLabel = () => {
+    const id = agyModel();
+    if (!id) return "";
+    return codexModelLabels()[id] || id;
   };
   const agyStatusSummary = () => {
     const parts = ["Antigravity CLI"];
@@ -142,8 +162,19 @@ export default function TerminalSessionView(props: { threadId: string }) {
     if (agyBypass()) parts.push("Bypass 模式");
     return parts.join(" · ");
   };
+  const codexStatusSummary = () => {
+    const parts = ["Codex CLI"];
+    if (codexAccountId()) {
+      const account = state.codexAccounts?.accounts.find((acc) => acc.id === codexAccountId());
+      parts.push(account?.label || account?.email || "独立账号");
+    }
+    const modelText = agyLiveModelLabel() || codexModelLabel();
+    if (modelText) parts.push(modelText);
+    if (agyBypass()) parts.push("Bypass 模式");
+    return parts.join(" · ");
+  };
   const initCommand = () => {
-    if (isAgyMode() || isDevinMode()) return "";
+    if (isManagedCliMode()) return "";
     const cfg = currentMeta()?.terminalConfig;
     return cfg != null ? (cfg.initCommand ?? "") : (state.settings?.terminalInitCommand ?? "");
   };
@@ -382,6 +413,22 @@ export default function TerminalSessionView(props: { threadId: string }) {
   );
 
   createEffect(
+    () => [isCodexSession(), agyModel()] as const,
+    ([codex, modelId]) => {
+      if (!codex || !modelId || untrack(codexModelLabels)[modelId]) return;
+      void api.getCodexTerminalModels(false)
+        .then((opts) => {
+          const map: Record<string, string> = {};
+          for (const opt of opts?.configOptions?.[0]?.options ?? []) {
+            if (opt?.value) map[opt.value] = opt.name || opt.value;
+          }
+          setCodexModelLabels(map);
+        })
+        .catch(() => {});
+    },
+  );
+
+  createEffect(
     () => [props.threadId, cliConversationId(), isCliSession()] as const,
     ([tid, , cli]) => {
       if (!cli) {
@@ -523,6 +570,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
           setCompletedOnce(true);
           if (untrack(isAgySession)) {
             void refreshAntigravityQuota(false, untrack(agyAccountId));
+          } else if (untrack(isCodexSession)) {
+            void refreshCodexQuota(false, untrack(codexAccountId));
           }
           scheduleOptimisticPrune(tid);
         } else if (next === "error") {
@@ -663,14 +712,13 @@ export default function TerminalSessionView(props: { threadId: string }) {
     () =>
       [
         props.threadId,
-        isAgyMode(),
-        isDevinMode(),
+        isManagedCliMode(),
         activeTerminalTab(),
         activeTerminalTab()?.status(),
         idleSessionId(),
       ] as const,
-    ([, agy, devin, tab, status, idleId]) => {
-      if ((!agy && !devin) || !tab || status !== "running" || idleId !== tab.id) {
+    ([, managed, tab, status, idleId]) => {
+      if (!managed || !tab || status !== "running" || idleId !== tab.id) {
         return;
       }
       let cancelled = false;
@@ -693,7 +741,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const tab = activeTerminalTab();
     if (terminalInteracted() || tab?.error() || tab?.status() === "error" || tab?.status() === "exited") return "cancelled" as const;
     // shortcut: 除空闲信号外额外等待短暂输出静默，避开 TUI 初始化/resize 未稳态导致首字被吞。
-    const readyByMode = isAgyMode() || isDevinMode();
+    const readyByMode = isManagedCliMode();
     return readyByMode && tab?.status() === "running" && idleSessionId() === tab.id && settledIdleSessionId() === tab.id
       ? "ready" as const : "waiting" as const;
   };
@@ -749,13 +797,19 @@ export default function TerminalSessionView(props: { threadId: string }) {
     activeTerminalTab()?.status() === "running" &&
     agyPhase() === null &&
     !state.running[props.threadId];
+  const isCodexSessionStarting = () =>
+    isCodexMode() &&
+    activeTerminalTab()?.status() === "running" &&
+    agyPhase() === null &&
+    !state.running[props.threadId];
   const isAgyStarting = () =>
     (isAgyMode() && (activeTerminalTab()?.status() === "starting" || isAgyModelStarting())) ||
-    (isDevinMode() && (activeTerminalTab()?.status() === "starting" || isDevinSessionStarting()));
+    (isDevinMode() && (activeTerminalTab()?.status() === "starting" || isDevinSessionStarting())) ||
+    (isCodexMode() && (activeTerminalTab()?.status() === "starting" || isCodexSessionStarting()));
   const canStop = () =>
     isCoordinatorBusy() ||
     isSwarmParked() ||
-    (isDevinSession() && isActuallyRunning()) ||
+    ((isDevinSession() || isCodexSession()) && isActuallyRunning()) ||
     hasPendingOptimistic();
   const isComposerRunning = () => isActuallyRunning() || hasPendingOptimistic() || isTerminalPromptPendingStart(props.threadId);
   const currentQueuedPrompts = () =>
@@ -847,26 +901,70 @@ export default function TerminalSessionView(props: { threadId: string }) {
     }
   };
 
+  const sendCodexAskAction = async (
+    ask: AgyAskBlock,
+    action: () => Promise<void>,
+  ) => {
+    const tab = activeTerminalTab();
+    const tid = props.threadId;
+    const key = `${tid}:${ask.id}`;
+    if (!tab || tab.status() !== "running" || agyPhase() === "idle" || agyPhase() === "error") {
+      showToast(`${cliDisplayName()} 当前未处于等待回答状态`);
+      return;
+    }
+    if (activeAskKey() !== key || submittingAskKey() === key || touchedAskKey() === key) {
+      return;
+    }
+    setSubmittingAskKey(key);
+    if (askSubmitTimer !== undefined) window.clearTimeout(askSubmitTimer);
+    askSubmitTimer = window.setTimeout(() => {
+      askSubmitTimer = undefined;
+      if (
+        untrack(submittingAskKey) === key &&
+        untrack(activeAskKey) === key &&
+        untrack(agyPhase) !== "idle" &&
+        untrack(agyPhase) !== "error"
+      ) {
+        setSubmittingAskKey(null);
+        showToast("未检测到 Codex 响应，请在右侧终端确认");
+      }
+    }, 6000);
+    try {
+      await action();
+    } catch (error) {
+      if (askSubmitTimer !== undefined) {
+        window.clearTimeout(askSubmitTimer);
+        askSubmitTimer = undefined;
+      }
+      if (untrack(submittingAskKey) === key) setSubmittingAskKey(null);
+      showToast(`提交 Codex 回答失败：${String(error)}`);
+    }
+  };
+
   const handleSubmitAsk = (ask: AgyAskBlock, submissions: AgyAskSubmissionItem[]) =>
-    sendAskSteps(ask, buildAgyAskKeySteps(ask.questions, submissions));
+    isCodexSession()
+      ? sendCodexAskAction(ask, () => api.submitCodexTerminalAsk(props.threadId, ask.id, submissions))
+      : sendAskSteps(ask, buildAgyAskKeySteps(ask.questions, submissions));
 
   const handleSkipAsk = (ask: AgyAskBlock) =>
-    sendAskSteps(ask, buildAgyAskSkipSteps(ask.questions.length));
+    isCodexSession()
+      ? sendCodexAskAction(ask, () => api.skipCodexTerminalAsk(props.threadId, ask.id))
+      : sendAskSteps(ask, buildAgyAskSkipSteps(ask.questions.length));
 
   const handleFocusTerminal = () => {
     activeTerminalTab()?.terminal.focus();
   };
 
   const waitForAgyStartupReady = async (tid: string, tab: TerminalTab): Promise<boolean> => {
-    const agy = isAgyMode();
-    const deadline = Date.now() + (agy ? 45_000 : 12_000);
+    const strictReady = isAgyMode() || isCodexMode();
+    const deadline = Date.now() + (strictReady ? 45_000 : 12_000);
     while (!disposedView && props.threadId === tid && activeTerminalTab() === tab && !tab.disposed) {
       if (tab.status() === "error" || tab.status() === "exited" || (tab.status() !== "running" && tab.error())) return false;
       const phase = phaseSessionId() === tab.id ? agyPhase() : null;
       if (phase === "error" && settledIdleSessionId() !== tab.id) return false;
       if (tab.status() === "running" && (settledIdleSessionId() === tab.id || isRunningAgyPhase(phase))) return true;
       // Devin 优先等待 ACP 初始化就绪；兼容无 wire 日志的旧版在超时后退回 PTY 存活判定。
-      if (Date.now() >= deadline) return !agy && tab.status() === "running";
+      if (Date.now() >= deadline) return !strictReady && tab.status() === "running";
       await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
     }
     return false;
@@ -880,13 +978,14 @@ export default function TerminalSessionView(props: { threadId: string }) {
     const tab = activeTerminalTab();
     if (!tab) return false;
     const tid = props.threadId;
-    if ((isAgyMode() || isDevinMode()) && !await waitForAgyStartupReady(tid, tab)) return false;
+    if (isManagedCliMode() && !await waitForAgyStartupReady(tid, tab)) return false;
     const agy = isCliSession();
+    const supportsRichCli = isAgySession() || isCodexSession();
     const shouldSubmit = submitMode !== false;
     const isSteer = submitMode === "steer";
     const timestamp = Date.now();
     const realLen = untrack(() => agyTurns().length);
-    const nativeImagePaths = isAgySession() ? (attachments?.nativeImagePaths ?? []) : [];
+    const nativeImagePaths = supportsRichCli ? (attachments?.nativeImagePaths ?? []) : [];
     const extraFallbackPaths = attachments?.fallbackPaths ?? [];
     const hasAttachments = nativeImagePaths.length > 0 || extraFallbackPaths.length > 0;
     const isPromptTurn = hasAttachments || !isAgySlashUiCommand(payload);
@@ -926,7 +1025,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
               shouldSubmit,
             );
             outboundPayload = displayPrompt;
-            if (isAgySession() && shouldSubmit && isPromptTurn && displayPrompt) {
+            if (supportsRichCli && shouldSubmit && isPromptTurn && displayPrompt) {
               preparedBrief = await prepareTerminalPromptWithDelegateBrief(tid, displayPrompt);
               outboundPayload = preparedBrief.payload;
             }
@@ -942,7 +1041,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
           },
         });
       } else {
-        if (isAgySession() && shouldSubmit && isPromptTurn) {
+        if (supportsRichCli && shouldSubmit && isPromptTurn) {
           preparedBrief = await prepareTerminalPromptWithDelegateBrief(tid, payload);
           outboundPayload = preparedBrief.payload;
         }
@@ -973,7 +1072,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
       }
     } else {
       preparedBrief?.commit();
-      if (isAgySession() && shouldSubmit && isClearCmd) {
+      if (supportsRichCli && shouldSubmit && isClearCmd) {
         resetBriefSentRevision(tid);
       }
     }
@@ -1078,14 +1177,14 @@ export default function TerminalSessionView(props: { threadId: string }) {
     if (paths.length !== item.images.length) {
       throw new Error("部分附件未能写入终端草稿");
     }
-    // 仅在协调者自身运行中（或 Devin 运行中）使用引导提交；AGY 蜂群停泊或空闲时直接按 Enter 提交。
+    // 仅在协调者自身运行中（或 Devin / Codex 运行中）使用引导提交；AGY 蜂群停泊或空闲时直接按 Enter 提交。
     const submitMode: boolean | "steer" =
       steerNow &&
       untrack(isCliSession) &&
-      (untrack(isDevinSession) || untrack(isCoordinatorBusy))
+      (untrack(isDevinSession) || untrack(isCodexSession) || untrack(isCoordinatorBusy))
         ? "steer"
         : true;
-    if (untrack(isAgySession) && paths.length > 0) {
+    if ((untrack(isAgySession) || untrack(isCodexSession)) && paths.length > 0) {
       const partitioned = partitionAgyAttachmentPaths(paths);
       if (partitioned.nativeImagePaths.length > 0) {
         return sendPayloadToTerminal(item.text.replace(/\r\n/g, "\n").trim(), submitMode, partitioned);
@@ -1166,7 +1265,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
       const opts = {
         initCommand: untrack(initCommand),
         fontSize: state.settings?.terminalFontSize ?? 13,
-        altScreen: untrack(isAgySession),
+        altScreen: untrack(isAgySession) || untrack(isCodexSession),
         allowResume: true,
       };
       await closeTerminalTab(group, tab);
@@ -1195,7 +1294,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
 
   const agentState = (): { label: string; tone: TerminalAgentTone } | undefined => {
     const phase = agyPhase();
-    if (!isAgyMode() && !isDevinMode() && phase === null) return undefined;
+    if (!isManagedCliMode() && phase === null) return undefined;
     const subagents = agyLiveSubagentCount() ?? 0;
     const swarmMode = agyHasSwarm() || !!agySwarmDisplay();
     if (isRunningAgyPhase(phase) && phase !== "reviewing" && subagents > 0) {
@@ -1223,7 +1322,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
       default:
         return isAgyModelStarting()
           ? { label: "加载模型中…", tone: "waiting" }
-          : isDevinSessionStarting()
+          : isDevinSessionStarting() || isCodexSessionStarting()
             ? { label: "启动中…", tone: "waiting" }
             : { label: "空闲", tone: "idle" };
     }
@@ -1267,7 +1366,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
       const opts = {
         initCommand: untrack(initCommand),
         fontSize: state.settings?.terminalFontSize ?? 13,
-        altScreen: untrack(isAgySession),
+        altScreen: untrack(isAgySession) || untrack(isCodexSession),
         allowResume: true,
       };
       if (tab) {
@@ -1298,7 +1397,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
         ? (agyLiveModelLabel() || agyModelLabel())
         : isDevinSession()
           ? (agyLiveModelLabel() || devinModelLabel())
-          : null;
+          : isCodexSession()
+            ? (agyLiveModelLabel() || codexModelLabel())
+            : null;
       return {
         tid,
         info: {
@@ -1318,7 +1419,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
     },
   );
 
-  // 向当前会话卡片与标签右键菜单注册终端会话专属操作。
+  // 向左侧当前会话卡片与标签右键菜单注册终端会话专属操作。
   createEffect(
     () => {
       const tid = props.threadId;
@@ -1330,7 +1431,9 @@ export default function TerminalSessionView(props: { threadId: string }) {
         ? (agyLiveModelLabel() || agyModelLabel())
         : isDevinSession()
           ? (agyLiveModelLabel() || devinModelLabel())
-          : "";
+          : isCodexSession()
+            ? (agyLiveModelLabel() || codexModelLabel())
+            : "";
       return { tid, cli, wlOpen, wlCount, cliName, modelLabel };
     },
     ({ tid, cli, wlOpen, wlCount, cliName, modelLabel }) => {
@@ -1369,7 +1472,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   threadId={props.threadId}
                   turns={displayedTurns()}
                   cliLabel={cliDisplayName()}
-                  allowInteractiveAsk={isAgySession()}
+                  allowInteractiveAsk={isAgySession() || isCodexSession()}
                   agyPhase={agyPhase()}
                   subagentCount={agyLiveSubagentCount() ?? 0}
                   coordinatorBusy={isCoordinatorBusy()}
@@ -1396,7 +1499,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                 <TerminalComposer
                   threadId={props.threadId}
                   topSlot={
-                    <Show when={isAgySession()}>
+                    <Show when={isAgySession() || isCodexSession()}>
                       <SessionDelegateBar threadId={props.threadId} compact />
                     </Show>
                   }
@@ -1409,6 +1512,13 @@ export default function TerminalSessionView(props: { threadId: string }) {
                           model={agyModel()}
                         />
                         <AntigravityQuotaBadge model={agyModel()} accountId={agyAccountId()} />
+                      </Show>
+                      <Show when={isCodexSession()}>
+                        <TerminalCodexHandoffPicker
+                          threadId={props.threadId}
+                          currentAccountId={codexAccountId()}
+                        />
+                        <CodexQuotaBadge accountId={codexAccountId()} />
                       </Show>
                       <Show when={isCliSession()}>
                         <button
@@ -1433,7 +1543,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
                     </>
                   }
                   agy={isCliSession()}
-                  nativeImagePaste={isAgySession()}
+                  nativeImagePaste={isAgySession() || isCodexSession()}
                   cliLabel={cliDisplayName()}
                   autoFocus={showWorldline()}
                   autoSendState={autoSendState()}
@@ -1444,10 +1554,10 @@ export default function TerminalSessionView(props: { threadId: string }) {
                   supportsSteer={
                     isActuallyRunning() &&
                     agyPhase() !== "reviewing" &&
-                    (isDevinSession() || isAgySession())
+                    (isDevinSession() || isAgySession() || isCodexSession())
                   }
                   steerKeyLabel={
-                    isDevinSession() || !isCoordinatorBusy() ? "Enter" : "Alt+M"
+                    isDevinSession() || isCodexSession() || !isCoordinatorBusy() ? "Enter" : "Alt+M"
                   }
                   stopTitle={isDevinSession() ? "停止当前任务（向 Devin CLI 发送两次 Esc）" : undefined}
                   swarmParked={isSwarmParked()}
@@ -1498,9 +1608,17 @@ export default function TerminalSessionView(props: { threadId: string }) {
               threadId={props.threadId}
               cwd={cwd()}
               initCommand={initCommand()}
-              altScreen={isAgySession()}
+              altScreen={isAgySession() || isCodexSession()}
               autoFocus={!showWorldline()}
-              statusSummary={isAgyMode() ? agyStatusSummary() : isDevinMode() ? devinStatusSummary() : undefined}
+              statusSummary={
+                isAgyMode()
+                  ? agyStatusSummary()
+                  : isDevinMode()
+                    ? devinStatusSummary()
+                    : isCodexMode()
+                      ? codexStatusSummary()
+                      : undefined
+              }
               agentStateLabel={agentState()?.label}
               agentStateTone={agentState()?.tone}
               fontSize={state.settings?.terminalFontSize ?? 13}

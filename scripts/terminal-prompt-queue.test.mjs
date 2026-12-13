@@ -571,3 +571,67 @@ test("Devin CLI waits for startup readiness and supports mid-turn steer dispatch
     mod.flush();
   }
 });
+
+test("Codex CLI waits for startup readiness, supports native image paste, delegate brief injection, and mid-turn steer", async () => {
+  const tid = "term-codex-startup-steer";
+  mod.sentInputs.length = 0;
+  mod.pasteCalls.length = 0;
+  mod.briefState.prepared.length = 0;
+  mod.briefState.committed = 0;
+  mod.briefState.resetThreads.length = 0;
+
+  try {
+    mod.setNextBrief("[会话内指挥协作者] target=gpt");
+    mod.setFakeTabCli("codex", false);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.enqueueTerminalPrompt(
+      tid,
+      "修复 Codex 终端单测",
+      [{ name: "diag.png", mimeType: "image/png", data: "AA==" }],
+      "codex-start-1",
+    );
+    mod.flush();
+    await new Promise(setImmediate);
+    assert.equal(mod.sentInputs.length, 0, "Codex CLI must wait until startup ready before dispatching");
+
+    mod.setFakeTabCli("codex", true);
+    mod.flush();
+    await new Promise((r) => setTimeout(r, 160));
+    assert.deepEqual(mod.pasteCalls.at(-1), { id: "tab-1", paths: ["/tmp/0-diag.png"] });
+    assert.equal(mod.sentInputs.at(-1)?.payload, "[会话内指挥协作者] target=gpt\n\n修复 Codex 终端单测");
+    assert.equal(mod.briefState.committed, 1);
+
+    // /clear resets delegate brief revision on Codex CLI
+    mod.setNextBrief(null);
+    mod.clearTerminalPromptDispatched(tid);
+    mod.enqueueTerminalPrompt(tid, "/clear", [], "codex-clear");
+    mod.flush();
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.ok(mod.briefState.resetThreads.includes(tid));
+
+    // Mid-turn steer dispatches with submit="steer"
+    mod.setState((s) => {
+      s.running[tid] = true;
+    });
+    mod.flush();
+    mod.enqueueTerminalPrompt(tid, "顺便检查 Windows 路径", [], "codex-steer-1");
+    mod.flush();
+    const steered = await mod.dispatchTerminalQueuedPrompt(mod.terminalQueuedPrompts()[0], true);
+    assert.equal(steered, true);
+    assert.deepEqual(mod.sentInputs.at(-1), {
+      payload: "顺便检查 Windows 路径",
+      options: { submit: "steer", useTerminalPaste: false },
+    });
+  } finally {
+    mod.setNextBrief(null);
+    mod.setFakeTabCli(null, true);
+    mod.setState((s) => {
+      s.running[tid] = false;
+    });
+    mod.clearTerminalPromptQueue(tid);
+    mod.flush();
+  }
+});

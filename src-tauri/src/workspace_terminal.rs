@@ -1,4 +1,5 @@
 //! Main-webview-only interactive PTYs, retained while the workspace is hidden.
+pub(crate) mod codex;
 use crate::antigravity::accounts::{terminal_account_home, terminal_cli_dir};
 use crate::AppState;
 use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -60,6 +61,9 @@ pub(crate) struct Session {
     ready: Condvar,
 }
 impl Session {
+    pub(crate) fn is_codex(&self) -> bool {
+        self.cli_kind == Some(TerminalCliKind::Codex)
+    }
     fn touch_activity(&self) {
         self.last_activity_ms
             .store(crate::threads::now_ms(), Ordering::Relaxed);
@@ -151,6 +155,7 @@ fn wait_for_exit(mut child: Box<dyn Child + Send + Sync>, session: &Session) -> 
 pub(crate) enum TerminalCliKind {
     Antigravity,
     Devin,
+    Codex,
 }
 
 impl TerminalCliKind {
@@ -158,6 +163,7 @@ impl TerminalCliKind {
         match self {
             Self::Antigravity => "antigravity",
             Self::Devin => "devin",
+            Self::Codex => "codex",
         }
     }
 
@@ -167,6 +173,8 @@ impl TerminalCliKind {
             (Self::Antigravity, false) => "反重力 CLI 已完成",
             (Self::Devin, true) => "Devin CLI 执行出错",
             (Self::Devin, false) => "Devin CLI 已完成",
+            (Self::Codex, true) => "Codex CLI 执行出错",
+            (Self::Codex, false) => "Codex CLI 已完成",
         }
     }
 }
@@ -597,7 +605,7 @@ impl TerminalManager {
             .ok_or_else(|| "终端未运行".to_string())?;
         session.write_bytes(data)
     }
-    fn live_session_for_thread(&self, thread_id: &str) -> Option<Arc<Session>> {
+    pub(crate) fn live_session_for_thread(&self, thread_id: &str) -> Option<Arc<Session>> {
         let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         map.values()
             .find(|s| s.thread_id.as_deref() == Some(thread_id) && !s.is_closed())
@@ -5776,6 +5784,9 @@ fn apply_terminal_env(command: &mut CommandBuilder, cli: Option<TerminalCliKind>
                 }
             }
         }
+        if cli == Some(TerminalCliKind::Codex) {
+            return;
+        }
         // 终端里手输的 `agy` 也走同一个监控拦截代理（见 antigravity::monitor_bypass）。
         if let Some(bypass) = crate::antigravity::monitor_bypass::spawn(upstream) {
             for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
@@ -6165,7 +6176,7 @@ pub async fn terminal_create(
             None => std::env::current_dir().map_err(|e| e.to_string())?,
         },
     };
-    let (thread_config, mut saved_agy_id, saved_devin_id) = match thread_id.as_deref() {
+    let (thread_config, mut saved_agy_id, saved_devin_id, saved_codex_id, saved_codex_rollout) = match thread_id.as_deref() {
         Some(id) => {
             let store = state.store.lock().map_err(|e| e.to_string())?;
             store
@@ -6175,13 +6186,15 @@ pub async fn terminal_create(
                         thread.terminal_config.clone(),
                         thread.agy_conversation_id.clone(),
                         thread.devin_session_id.clone(),
+                        thread.codex_session_id.clone(),
+                        thread.codex_rollout_path.clone(),
                     )
                 })
-                .unwrap_or((None, None, None))
+                .unwrap_or((None, None, None, None, None))
         }
-        None => (None, None, None),
+        None => (None, None, None, None, None),
     };
-    let (shell, args, antigravity_path, devin_path) = {
+    let (shell, args, antigravity_path, devin_path, codex_cli_path) = {
         let settings = state.settings.lock().map_err(|e| e.to_string())?;
         let (shell, args) = resolve_shell_and_args(
             &settings.terminal_shell,
@@ -6193,8 +6206,28 @@ pub async fn terminal_create(
             args,
             settings.antigravity_path.clone(),
             settings.devin_path.clone(),
+            settings.codex_cli_path.clone(),
         )
     };
+    if let Some(cfg) = thread_config
+        .as_ref()
+        .filter(|cfg| cfg.mode == crate::settings::TerminalMenuMode::Codex)
+    {
+        let tid = thread_id.ok_or("Codex CLI 必须绑定终端会话")?;
+        return codex::launch(
+            app,
+            &state,
+            manager.inner().clone(),
+            id,
+            tid,
+            cwd,
+            size,
+            on_event,
+            cfg,
+            allow_resume.unwrap_or(false),
+        )
+        .await;
+    }
     let is_direct_agy = thread_config
         .as_ref()
         .is_some_and(|cfg| cfg.mode == crate::settings::TerminalMenuMode::Antigravity);
@@ -6553,6 +6586,26 @@ pub async fn terminal_create(
     } else {
         None
     };
+    let codex_resume_id = if allow_resume.unwrap_or(false) {
+        let codex_home = codex::accounts::resolve_codex_home_for_account(
+            &state.config_dir,
+            thread_config.as_ref().and_then(|c| c.codex_account_id.as_deref()),
+        );
+        saved_codex_id.filter(|sid| {
+            codex_home.as_deref().is_some_and(|dir| {
+                codex::rollout::codex_session_exists(dir, sid, saved_codex_rollout.as_deref())
+            })
+        })
+    } else {
+        None
+    };
+    let codex_init_rewritten = if rewritten_init.is_none() && devin_init_rewritten.is_none() {
+        raw_init.and_then(|raw| {
+            codex::rewrite_codex_init_command(raw, &codex_cli_path, codex_resume_id.as_deref())
+        })
+    } else {
+        None
+    };
     let devin_watch_program = if devin_init_rewritten.is_some() {
         resolve_devin_terminal_program(&devin_path).ok()
     } else {
@@ -6569,11 +6622,17 @@ pub async fn terminal_create(
         Some(TerminalCliKind::Antigravity)
     } else if thread_id.is_some() && devin_watch_program.is_some() {
         Some(TerminalCliKind::Devin)
+    } else if thread_id.is_some() && codex_init_rewritten.is_some() {
+        Some(TerminalCliKind::Codex)
     } else {
         None
     };
-    let env_cli_kind = devin_init_rewritten.as_ref().map(|_| TerminalCliKind::Devin).or(shell_cli_kind);
-    let effective_init = rewritten_init.or(devin_init_rewritten);
+    let env_cli_kind = devin_init_rewritten
+        .as_ref()
+        .map(|_| TerminalCliKind::Devin)
+        .or_else(|| codex_init_rewritten.as_ref().map(|_| TerminalCliKind::Codex))
+        .or(shell_cli_kind);
+    let effective_init = rewritten_init.or(devin_init_rewritten).or(codex_init_rewritten);
     let log_for_spawn = agy_log_path.clone();
     let settings_for_spawn = agy_settings_path.clone();
     let state_for_spawn = agy_state_path.clone();
@@ -6781,14 +6840,11 @@ pub fn get_agy_terminal_prompts(
     let Some(thread) = thread else {
         return Ok(Vec::new());
     };
-    if terminal_cli_kind(&thread) == Some(TerminalCliKind::Devin) {
-        let Some(sid) = thread.devin_session_id.as_deref() else {
-            return Ok(Vec::new());
-        };
-        let Some(dir) = devin_cli_dir() else {
-            return Ok(Vec::new());
-        };
-        return Ok(read_devin_turns(&dir, sid)
+    if matches!(
+        terminal_cli_kind(&thread),
+        Some(TerminalCliKind::Devin | TerminalCliKind::Codex)
+    ) {
+        return Ok(agy_turns_for_thread_ref(&state.config_dir, &thread)
             .into_iter()
             .map(|t| AgyUserPrompt {
                 index: t.index,
@@ -6963,6 +7019,12 @@ pub(crate) fn terminal_cli_kind(thread: &crate::threads::Thread) -> Option<Termi
     {
         return Some(TerminalCliKind::Devin);
     }
+    if thread.terminal_config.as_ref().is_some_and(|cfg| {
+        cfg.mode == crate::settings::TerminalMenuMode::Codex || cfg.codex_account_id.is_some()
+    }) || thread.codex_session_id.is_some()
+    {
+        return Some(TerminalCliKind::Codex);
+    }
     None
 }
 
@@ -6983,6 +7045,24 @@ pub(crate) fn agy_turns_for_thread_ref(
             Ok(Some((dir, cid))) => read_agy_turns(&dir, &cid),
             _ => Vec::new(),
         },
+        Some(TerminalCliKind::Codex) => {
+            if let Some(live) = codex::live_turns_for_thread(&thread.id) {
+                return live;
+            }
+            let Some(sid) = thread.codex_session_id.as_deref() else {
+                return Vec::new();
+            };
+            let Some(home) = codex::accounts::resolve_codex_home_for_account(
+                config_dir,
+                thread
+                    .terminal_config
+                    .as_ref()
+                    .and_then(|c| c.codex_account_id.as_deref()),
+            ) else {
+                return Vec::new();
+            };
+            codex::rollout::read_codex_turns(&home, sid, thread.codex_rollout_path.as_deref())
+        }
         Some(TerminalCliKind::Devin) => {
             let Some(sid) = thread.devin_session_id.as_deref() else {
                 return Vec::new();
@@ -7027,7 +7107,25 @@ impl CliTurnsSearchCache {
                 }
                 _ => Vec::new(),
             },
-            Some(TerminalCliKind::Devin) => {
+            Some(TerminalCliKind::Codex) => {
+            if let Some(live) = codex::live_turns_for_thread(&thread.id) {
+                return live;
+            }
+            let Some(sid) = thread.codex_session_id.as_deref() else {
+                return Vec::new();
+            };
+            let Some(home) = codex::accounts::resolve_codex_home_for_account(
+                config_dir,
+                thread
+                    .terminal_config
+                    .as_ref()
+                    .and_then(|c| c.codex_account_id.as_deref()),
+            ) else {
+                return Vec::new();
+            };
+            codex::rollout::read_codex_turns(&home, sid, thread.codex_rollout_path.as_deref())
+        }
+        Some(TerminalCliKind::Devin) => {
                 let Some(sid) = thread.devin_session_id.as_deref() else {
                     return Vec::new();
                 };
@@ -7166,7 +7264,6 @@ pub(crate) fn format_agy_prompt_after_image_paste(
     String::new()
 }
 
-#[cfg(any(not(windows), test))]
 fn build_bracketed_paste_path_frame(path: &str) -> Option<Vec<u8>> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n' | '\x1b')) {
@@ -7193,7 +7290,11 @@ fn paste_agy_images_to_session(
     if paths.is_empty() {
         return TerminalAgyImagePasteResult::default();
     }
-    if session.cli_kind != Some(TerminalCliKind::Antigravity) || session.is_closed() {
+    if !matches!(
+        session.cli_kind,
+        Some(TerminalCliKind::Antigravity | TerminalCliKind::Codex)
+    ) || session.is_closed()
+    {
         return TerminalAgyImagePasteResult {
             pasted_paths: Vec::new(),
             fallback_paths: paths,
@@ -7221,15 +7322,20 @@ fn paste_agy_images_to_session(
         };
     }
 
+    // Codex 在 Windows 下同样通过 bracketed paste 识别本地图片路径，不污染系统剪贴板。
     #[cfg(windows)]
-    let (pasted_paths, mut failed_paths) = {
+    if !session.is_codex() {
         let res = crate::clipboard::paste_files_via_hdrop(&eligible, || {
             session.write_bytes(&[0x16])
         });
-        (res.pasted_paths, res.fallback_paths)
-    };
+        let mut fallback_paths = ineligible;
+        fallback_paths.extend(res.fallback_paths);
+        return TerminalAgyImagePasteResult {
+            pasted_paths: res.pasted_paths,
+            fallback_paths,
+        };
+    }
 
-    #[cfg(not(windows))]
     let (pasted_paths, mut failed_paths) = {
         let mut pasted = Vec::with_capacity(eligible.len());
         let mut failed = Vec::new();
@@ -7648,6 +7754,7 @@ fn build_handoff_terminal_config(
                 bypass_permissions: cfg.bypass_permissions,
                 model: String::new(),
                 agy_account_id: Some(target_account_id),
+                codex_account_id: None,
                 unlock_region: cfg.unlock_region,
                 init_command: cfg.init_command.clone(),
                 shell: cfg.shell.clone(),
@@ -7659,6 +7766,7 @@ fn build_handoff_terminal_config(
             bypass_permissions: cfg.bypass_permissions,
             model: cfg.model.trim().to_string(),
             agy_account_id: Some(target_account_id),
+            codex_account_id: None,
             unlock_region: cfg.unlock_region,
             init_command: String::new(),
             shell: String::new(),
@@ -7669,6 +7777,7 @@ fn build_handoff_terminal_config(
             bypass_permissions: true,
             model: String::new(),
             agy_account_id: Some(target_account_id),
+            codex_account_id: None,
             unlock_region: false,
             init_command: String::new(),
             shell: String::new(),
@@ -9464,6 +9573,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             bypass_permissions: false,
             model: "gemini-3".into(),
             agy_account_id: Some(src_acc),
+            codex_account_id: None,
             unlock_region: true,
             init_command: String::new(),
             shell: String::new(),

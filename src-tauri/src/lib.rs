@@ -97,6 +97,8 @@ pub struct AppState {
     pub lyra: Arc<LyraRuntime>,
     /// Google Antigravity CLI（`agy acp`）后端。
     pub antigravity: Arc<AntigravityRuntime>,
+    /// Codex CLI 终端多账号、配额与模型目录管理器。
+    pub codex_accounts: Arc<workspace_terminal::codex::accounts::CodexAccountManager>,
     pub terminals: workspace_terminal::TerminalManager,
     pub automation_mcp: Arc<automation_mcp::AutomationMcpManager>,
     pub relay: Arc<RelayManager>,
@@ -843,9 +845,9 @@ fn normalize_global_shortcut(keys: &str) -> String {
 /// 后端可用性检测完成事件：payload = { availability: { lyra: bool, codex: bool, ... } }
 pub const EV_BACKENDS: &str = "backends:availability";
 
-/// 发布各后端 CLI 可用性（Lyra 内置始终可用；Antigravity/Devin 仅按 PATH 解析，零成本不拉起进程）。
+/// 发布各后端 CLI 可用性（Lyra 内置始终可用；Antigravity/Devin/Codex 仅按 PATH 解析，零成本不拉起进程）。
 fn spawn_backend_availability_check(app: tauri::AppHandle) {
-    let (agy_program, devin_program) = {
+    let (agy_program, devin_program, codex_program) = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().unwrap();
         let agy_trimmed = s.antigravity_path.trim();
@@ -860,14 +862,16 @@ fn spawn_backend_availability_check(app: tauri::AppHandle) {
         } else {
             devin_trimmed.to_string()
         };
-        (agy, devin)
+        (agy, devin, s.codex_cli_path.clone())
     };
     let agy_available = acp::resolve_program_on_path(&agy_program).is_some();
     let devin_available = acp::resolve_program_on_path(&devin_program).is_some();
+    let codex_available = workspace_terminal::codex::resolve_program(&codex_program).is_ok();
     let result = HashMap::from([
         ("lyra".to_string(), true),
         ("antigravity".to_string(), agy_available),
         ("devin".to_string(), devin_available),
+        ("codex".to_string(), codex_available),
     ]);
     *app.state::<AppState>().backend_availability.lock().unwrap() = result.clone();
     let _ = app.emit(EV_BACKENDS, json!({ "availability": result }));
@@ -1058,6 +1062,7 @@ fn thread_metas(state: &AppState) -> Vec<ThreadMeta> {
             terminal_config: t.terminal_config.clone(),
             agy_conversation_id: t.agy_conversation_id.clone(),
             devin_session_id: t.devin_session_id.clone(),
+            codex_session_id: t.codex_session_id.clone(),
             parent_thread_id: t.parent_thread_id.clone(),
             stage_source_thread_id: t.stage_source_thread_id.clone(),
             auto_scene: t.auto_scene.clone(),
@@ -1789,6 +1794,179 @@ async fn import_antigravity_accounts_content(
     state.antigravity.import_accounts_content(&content).await
 }
 
+// ===== Codex CLI 多账号与实时配额管理 =====
+
+#[tauri::command]
+async fn list_codex_accounts(
+    state: State<'_, AppState>,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountsSnapshot, String> {
+    state.codex_accounts.list_accounts()
+}
+
+#[tauri::command]
+async fn get_codex_quota(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+    account_id: Option<String>,
+) -> Result<workspace_terminal::codex::quota::CodexQuotaSnapshot, String> {
+    let account_id = account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if !force.unwrap_or(false) {
+        if let Some(cached) = state
+            .codex_accounts
+            .cached_quota(account_id.as_deref(), now_ms())
+        {
+            return Ok(cached);
+        }
+    }
+    let configured_path = state.settings.lock().unwrap().codex_cli_path.clone();
+    let program = workspace_terminal::codex::resolve_program(&configured_path)?;
+    let codex_home = if let Some(ref acc_id) = account_id {
+        let mgr = state.codex_accounts.clone();
+        let id_owned = acc_id.clone();
+        let home = tauri::async_runtime::spawn_blocking(move || {
+            mgr.prepare_terminal_account_home(&id_owned)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Some(home)
+    } else {
+        None
+    };
+    let snap = workspace_terminal::codex::quota::fetch_codex_quota(
+        &program,
+        codex_home.as_deref(),
+        account_id,
+    )
+    .await?;
+    state
+        .codex_accounts
+        .ingest_quota_snapshot(snap.clone(), Some(&app));
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn switch_codex_account(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountSwitchOutcome, String> {
+    workspace_terminal::require_main(&webview)?;
+    let mgr = state.codex_accounts.clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.switch_account(&account_id, Some(&app)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn login_codex_account(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    target_account_id: Option<String>,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountSwitchOutcome, String> {
+    workspace_terminal::require_main(&webview)?;
+    let configured_path = state.settings.lock().unwrap().codex_cli_path.clone();
+    let program = workspace_terminal::codex::resolve_program(&configured_path)?;
+    state
+        .codex_accounts
+        .login_account(program, target_account_id, Some(app))
+        .await
+}
+
+#[tauri::command]
+async fn sync_codex_account(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountSwitchOutcome, String> {
+    workspace_terminal::require_main(&webview)?;
+    let mgr = state.codex_accounts.clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.sync_active_account(Some(&app)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rename_codex_account(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    account_id: String,
+    label: String,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountsSnapshot, String> {
+    workspace_terminal::require_main(&webview)?;
+    state
+        .codex_accounts
+        .rename_account(&account_id, &label, Some(&app))
+}
+
+#[tauri::command]
+async fn delete_codex_account(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountsSnapshot, String> {
+    workspace_terminal::require_main(&webview)?;
+    state.codex_accounts.delete_account(&account_id, Some(&app))
+}
+
+#[tauri::command]
+async fn export_codex_accounts(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    account_ids: Vec<String>,
+    path: String,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountsExportResult, String> {
+    workspace_terminal::require_main(&webview)?;
+    state
+        .codex_accounts
+        .export_accounts(&account_ids, std::path::Path::new(&path))
+}
+
+#[tauri::command]
+async fn import_codex_accounts(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountsImportResult, String> {
+    workspace_terminal::require_main(&webview)?;
+    state
+        .codex_accounts
+        .import_accounts(std::path::Path::new(&path), Some(&app))
+}
+
+#[tauri::command]
+async fn export_codex_accounts_content(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    account_ids: Vec<String>,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountsContent, String> {
+    workspace_terminal::require_main(&webview)?;
+    let (result, content) = state.codex_accounts.export_accounts_content(&account_ids)?;
+    Ok(workspace_terminal::codex::accounts::CodexAccountsContent { result, content })
+}
+
+#[tauri::command]
+async fn import_codex_accounts_content(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    content: String,
+) -> Result<workspace_terminal::codex::accounts::CodexAccountsImportResult, String> {
+    workspace_terminal::require_main(&webview)?;
+    state
+        .codex_accounts
+        .import_accounts_content(&content, Some(&app))
+}
+
 #[tauri::command]
 async fn create_thread(
     app: tauri::AppHandle,
@@ -2023,7 +2201,20 @@ async fn create_terminal_thread(
                 bypass_permissions: cfg.bypass_permissions,
                 model: cfg.model.trim().to_string(),
                 agy_account_id: cfg.agy_account_id,
+                codex_account_id: None,
                 unlock_region: cfg.unlock_region,
+                init_command: String::new(),
+                shell: String::new(),
+                args: Vec::new(),
+            }
+        } else if cfg.mode == settings::TerminalMenuMode::Codex {
+            threads::TerminalSessionConfig {
+                mode: settings::TerminalMenuMode::Codex,
+                bypass_permissions: cfg.bypass_permissions,
+                model: cfg.model.trim().to_string(),
+                agy_account_id: None,
+                codex_account_id: cfg.codex_account_id,
+                unlock_region: false,
                 init_command: String::new(),
                 shell: String::new(),
                 args: Vec::new(),
@@ -2034,6 +2225,7 @@ async fn create_terminal_thread(
                 bypass_permissions: cfg.bypass_permissions,
                 model: cfg.model.trim().to_string(),
                 agy_account_id: None,
+                codex_account_id: None,
                 unlock_region: false,
                 init_command: String::new(),
                 shell: String::new(),
@@ -2045,6 +2237,7 @@ async fn create_terminal_thread(
                 bypass_permissions: cfg.bypass_permissions,
                 model: String::new(),
                 agy_account_id: None,
+                codex_account_id: None,
                 unlock_region: cfg.unlock_region,
                 init_command: cfg.init_command.replace("\r\n", "\n"),
                 shell: cfg.shell.trim().to_string(),
@@ -2060,6 +2253,10 @@ async fn create_terminal_thread(
         .terminal_config
         .as_ref()
         .is_some_and(|cfg| cfg.mode == settings::TerminalMenuMode::Devin);
+    let is_codex_mode = thread
+        .terminal_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.mode == settings::TerminalMenuMode::Codex);
     if let Some(config) = thread.terminal_config.as_mut().filter(|cfg| cfg.mode == settings::TerminalMenuMode::Antigravity) {
         if config.agy_account_id.is_none() {
             let antigravity = state.antigravity.clone();
@@ -2068,10 +2265,24 @@ async fn create_terminal_thread(
             }).await.map_err(|e| e.to_string())??);
         }
     }
+    if let Some(config) = thread.terminal_config.as_mut().filter(|cfg| cfg.mode == settings::TerminalMenuMode::Codex) {
+        if config.codex_account_id.is_none() {
+            let codex_accounts = state.codex_accounts.clone();
+            let app_clone = app.clone();
+            if let Ok(Ok(Some(acc_id))) = tauri::async_runtime::spawn_blocking(move || {
+                codex_accounts.resolve_or_sync_current_terminal_account(Some(&app_clone))
+            })
+            .await
+            {
+                config.codex_account_id = Some(acc_id);
+            }
+        }
+    }
     thread.title = match title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => custom.to_string(),
         None if is_antigravity_mode => "Antigravity".to_string(),
         None if is_devin_mode => "Devin".to_string(),
+        None if is_codex_mode => "Codex".to_string(),
         None => {
             let init_cmd = thread
                 .terminal_config
@@ -3879,6 +4090,46 @@ async fn get_devin_terminal_models(
 }
 
 #[tauri::command]
+async fn get_codex_terminal_models(
+    state: State<'_, AppState>,
+    refresh: Option<bool>,
+) -> Result<Value, String> {
+    let force = refresh.unwrap_or(false);
+    if !force {
+        if let Some(cached) = state.codex_accounts.cached_models() {
+            return Ok(cached);
+        }
+        if let Some(home) = state.codex_accounts.base_codex_home() {
+            if let Some(from_disk) =
+                workspace_terminal::codex::quota::read_codex_models_from_cache(&home)
+            {
+                state.codex_accounts.set_cached_models(from_disk.clone());
+                return Ok(from_disk);
+            }
+        }
+    }
+    let configured_path = state.settings.lock().unwrap().codex_cli_path.clone();
+    let program = workspace_terminal::codex::resolve_program(&configured_path)?;
+    match workspace_terminal::codex::quota::fetch_codex_models_live(&program, None).await {
+        Ok(opts) => {
+            state.codex_accounts.set_cached_models(opts.clone());
+            Ok(opts)
+        }
+        Err(err) => {
+            if let Some(home) = state.codex_accounts.base_codex_home() {
+                if let Some(from_disk) =
+                    workspace_terminal::codex::quota::read_codex_models_from_cache(&home)
+                {
+                    state.codex_accounts.set_cached_models(from_disk.clone());
+                    return Ok(from_disk);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
 async fn get_model_options(
     state: State<'_, AppState>,
     agent_kind: Option<AgentKind>,
@@ -4801,6 +5052,7 @@ async fn apply_runtime_settings(
             settings.apply_context_retrieval_environment();
         }
         let devin_path_changed = s.devin_path != settings.devin_path;
+        let codex_cli_path_changed = s.codex_cli_path != settings.codex_cli_path;
         let restart_lyra = restart_all_agents
             || context_runtime_changed
             || auto_change_project_changed
@@ -4847,7 +5099,7 @@ async fn apply_runtime_settings(
             // 开关/token/地址变了：唤醒 host supervisor 立即断开重连或停掉。
             app.state::<starlink::StarlinkState>().host.notify_config_changed();
         }
-        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed, restart_relay, refresh_relay_models, headless, mcp_visibility_changed, sync_automation_mcp, team_skills_changed, team_skills_sync, saved)
+        (restart_lyra, restart_antigravity, antigravity_path_changed || devin_path_changed || codex_cli_path_changed, restart_relay, refresh_relay_models, headless, mcp_visibility_changed, sync_automation_mcp, team_skills_changed, team_skills_sync, saved)
     };
     // 设置是跨机同步的一部分：本机前端和所有已接入的 Starlink 客户端都靠这个事件刷新。
     let _ = app.emit("settings:changed", &saved_settings);
@@ -5573,6 +5825,9 @@ pub fn run() {
                 _context_service: context_service,
                 lyra,
                 antigravity,
+                codex_accounts: Arc::new(
+                    workspace_terminal::codex::accounts::CodexAccountManager::new(dir.clone()),
+                ),
                 terminals,
                 automation_mcp: automation_mcp.clone(),
                 relay: relay.clone(),
@@ -5824,6 +6079,9 @@ pub fn run() {
             workspace_terminal::save_terminal_attachments,
             workspace_terminal::terminal_paste_agy_images,
             workspace_terminal::handoff_agy_terminal_thread,
+            workspace_terminal::codex::handoff_codex_terminal_thread,
+            workspace_terminal::codex::submit_codex_terminal_ask,
+            workspace_terminal::codex::skip_codex_terminal_ask,
             browser::chrome_browser_ui,
             browser::chrome_dependency_status,
             browser::headless_browser_view,
@@ -5876,6 +6134,15 @@ pub fn run() {
             delete_antigravity_account,
             export_antigravity_accounts,
             import_antigravity_accounts,
+            list_codex_accounts,
+            get_codex_quota,
+            switch_codex_account,
+            login_codex_account,
+            sync_codex_account,
+            rename_codex_account,
+            delete_codex_account,
+            export_codex_accounts,
+            import_codex_accounts,
             create_thread,
             create_terminal_thread,
             create_stage_thread,
@@ -5915,6 +6182,7 @@ pub fn run() {
             set_thread_agent,
             bind_thread_to_lyra,
             get_devin_terminal_models,
+            get_codex_terminal_models,
             get_model_options,
             refresh_lyra_config,
             get_lyra_config,
@@ -5998,6 +6266,8 @@ pub fn run() {
             patch_ui_preferences,
             export_antigravity_accounts_content,
             import_antigravity_accounts_content,
+            export_codex_accounts_content,
+            import_codex_accounts_content,
             session_diagnostics::export_thread_diagnostics_bytes
         ]);
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| match client.maybe_forward_invoke(invoke) {
