@@ -14,6 +14,8 @@
   color-scheme: light;
   --sg-art: url("../assets/steins/kurisu.avif");
   --sg-hot: #ffd194;
+  --sg-clock-ink: #9c592f;
+  --sg-vignette: radial-gradient(ellipse 44% 24% at 98% 105%, #34181252, transparent);
   --bg: #fcf6ed;
   --bg-sidebar: #f6ece2;
   --bg-panel: #fffbf5;
@@ -43,10 +45,13 @@
   --agent-lyra: #b15738;
   --agent-antigravity-cli: #0769b1;
   --agent-devin-cli: #7445db;
+  --agent-codex-cli: #0c7c4d;
 }
 :root[data-theme="steins-beta"] {
   --sg-art: url("../assets/steins/maho.avif");
   --sg-hot: #9cfff4;
+  --sg-clock-ink: #80dfc9;
+  --sg-vignette: radial-gradient(ellipse 50% 28% at 94% 104%, #030b19c4, transparent);
   --bg: #0b1320;
   --bg-sidebar: #0d1b26;
   --bg-panel: #102332;
@@ -69,6 +74,8 @@
 :root[data-theme="steins-gate"] {
   --sg-art: url("../assets/steins/plate.avif");
   --sg-hot: #ffe8ad;
+  --sg-clock-ink: #ffe6ad;
+  --sg-vignette: radial-gradient(ellipse 46% 24% at 94% 104%, #09071d9c, transparent);
   --bg: #131420;
   --bg-sidebar: #171824;
   --bg-panel: #23212d;
@@ -123,7 +130,8 @@
   --wash-2: transparent;
   --grid-dot: var(--border);
 }
-/* 明暗跨越时让文字和底色同时落位，过渡交给钟面扫光。 */
+/* 明暗跨越时让文字和底色同步落位，画幅与文案通过柔和淡入过渡（不使用流光扫光）。 */
+:root[data-theme^="steins-"],
 :root[data-theme^="steins-"] :is(body, .sidebar, .new-thread-btn, .composer, .home-composer,
   .recent-item, .sdb-trigger, .composer-btn, .pill, .btn, .modal, .chat-head) {
   transition-property: box-shadow, border-color, transform;
@@ -134,19 +142,35 @@
     var(--sg-art) 56% 50% / cover no-repeat;
 }
 
-/* 以首页实际尺寸（扣除侧栏和标题栏）定位 2200 × 1000 的钟面。 */
+/* 以首页实际尺寸（扣除侧栏和标题栏）定位 2200 × 1000 的钟面。所有持续动效严格限定为纯合成层 transform/opacity。 */
 :root[data-theme^="steins-"] .home {
   container: steins / size;
   color: var(--text);
   padding: 0;
   background: var(--bg);
 }
-.sg-scene, .sg-frame, .sg-pulse, .sg-staves, .sg-duo {
+.sg-scene, .sg-frame, .sg-prev-frame, .sg-pulse, .sg-staves, .sg-duo,
+.sg-coda-aura, .sg-clockwork, .sg-glints, .sg-dust {
   position: absolute;
   pointer-events: none;
 }
-.sg-scene { inset: 0; overflow: hidden; }
-.sg-frame {
+.sg-scene {
+  inset: 0;
+  overflow: hidden;
+  contain: layout style paint;
+}
+.sg-scene.is-clean { pointer-events: auto; cursor: zoom-out; }
+.sg-scene::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--sg-vignette);
+  transition: opacity .35s ease;
+}
+.sg-scene.is-clean::after { opacity: 0; }
+
+.sg-frame, .sg-prev-frame {
   --height: min(100cqh, 78cqw);
   height: var(--height);
   aspect-ratio: 2.2;
@@ -155,26 +179,160 @@
   background: var(--sg-art) center / 100% 100% no-repeat;
   mask-image: linear-gradient(90deg, transparent, #000 9% 96%, transparent);
 }
-:root[data-theme="steins-gate"] .sg-frame { --height: min(100cqh, 68cqw); left: calc(75% - var(--height) * 1.5); }
+.sg-frame {
+  transition: left .42s cubic-bezier(.22, 1, .36, 1), top .42s cubic-bezier(.22, 1, .36, 1), height .42s cubic-bezier(.22, 1, .36, 1);
+}
+:root[data-theme="steins-gate"] .sg-frame,
+.sg-prev-frame[data-prev-theme="steins-gate"] {
+  --height: min(100cqh, 68cqw);
+  left: calc(75% - var(--height) * 1.5);
+}
+.sg-prev-frame {
+  z-index: 1;
+  animation: sg-crossfade .38s ease-out forwards;
+}
+.sg-prev-frame[data-prev-theme="steins-alpha"] { --sg-art: url("../assets/steins/kurisu.avif"); }
+.sg-prev-frame[data-prev-theme="steins-beta"] { --sg-art: url("../assets/steins/maho.avif"); }
+.sg-prev-frame[data-prev-theme="steins-gate"] { --sg-art: url("../assets/steins/plate.avif"); }
+@keyframes sg-crossfade { from { opacity: 1; } to { opacity: 0; } }
+
+/* 二重奏世界线专属：红莉栖暖橙 × 真帆青碧双侧氛围光晕（静态光层，零重绘开销）。 */
+.sg-coda-aura {
+  inset: 0;
+  background:
+    radial-gradient(ellipse 13% 44% at 45% 60%, #ff8e552c, transparent),
+    radial-gradient(ellipse 12% 46% at 91% 65%, #5bc3d938, transparent);
+}
+
+/* 独立紧凑双环钟面 SVG：圆心对齐 (1524, 434)，整张 SVG 仅做 GPU 旋转合成，零逐帧重绘。 */
+.sg-clockwork {
+  inset: 0;
+  color: var(--sg-clock-ink);
+  opacity: .32;
+}
+:root[data-theme="steins-alpha"] .sg-clockwork,
+:root[data-theme="steins-beta"] .sg-clockwork {
+  mask-image: radial-gradient(ellipse 26% 58% at 72% 62%, transparent 0 58%, #000 84%);
+  opacity: .26;
+}
+:root[data-theme="steins-gate"] .sg-clockwork { opacity: .4; }
+.sg-clock-outer, .sg-clock-inner {
+  position: absolute;
+  left: 69.2727%;
+  top: 43.4%;
+  aspect-ratio: 1;
+  translate: -50% -50%;
+}
+.sg-clock-outer {
+  width: 39.2727%;
+  animation: sg-clock-cw 135s linear infinite;
+}
+.sg-clock-inner {
+  width: 25.4545%;
+  animation: sg-clock-ccw 92s linear infinite;
+}
+@keyframes sg-clock-cw { to { transform: rotate(360deg); } }
+@keyframes sg-clock-ccw { to { transform: rotate(-360deg); } }
+
 .sg-duo {
   inset: 9% auto auto 47.59091%;
   width: 41.63636%;
   height: 91.6%;
   background: url("../assets/steins/duo.avif") center / contain no-repeat;
   mask-image: linear-gradient(90deg, transparent, #0005 6%, #000 20% 87%, transparent);
+  animation: sg-duo-enter .38s cubic-bezier(.22, 1, .36, 1) both;
 }
+@keyframes sg-duo-enter {
+  from { opacity: .45; transform: scale(.992); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+/* 静态缓存总谱位图，星芒微闪由下方 5 枚独立小合成层 .sg-glint 承担，避免整幅 SVG 重绘。 */
 .sg-staves { inset: 0; background: url("../assets/steins/staves.svg") center / contain no-repeat; }
+
+/* 对齐插画固有星光位置的独立小合成层微闪（单人/二重奏共用）。 */
+.sg-glints { inset: 0; }
+.sg-glint {
+  position: absolute;
+  aspect-ratio: 1;
+  translate: -50% -50%;
+  background: radial-gradient(
+    circle,
+    #fff 0%,
+    color-mix(in srgb, var(--sg-hot) 78%, transparent) 9%,
+    color-mix(in srgb, var(--sg-hot) 28%, transparent) 26%,
+    transparent 62%
+  );
+  animation: sg-glint-twinkle var(--sg-dur, 4.4s) ease-in-out var(--sg-delay, 0s) infinite;
+}
+.sg-glint::before, .sg-glint::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--sg-hot) 55%, #fff) 44%, #fff 50%, color-mix(in srgb, var(--sg-hot) 55%, #fff) 56%, transparent);
+  border-radius: 999px;
+}
+.sg-glint::before { width: 148%; height: 1.3px; opacity: .72; }
+.sg-glint::after { width: 128%; height: 1.1px; transform: rotate(90deg); opacity: .66; }
+:root[data-theme="steins-gate"] .sg-glint.is-cool {
+  background: radial-gradient(circle, #fff 0%, #9cfff4c8 9%, #7ce8dc45 26%, transparent 62%);
+}
+@keyframes sg-glint-twinkle {
+  0%, 100% { opacity: .12; transform: scale(.58); }
+  50% { opacity: .82; transform: scale(1.08); }
+}
+
+/* 钟面核心星芒脉动（原稿 #pulse + 柔和十字星芒折射）。 */
 .sg-pulse {
   left: 56.18%;
   top: 36.6%;
   width: 6.8%;
   aspect-ratio: 1;
   translate: -50% -50%;
-  background: radial-gradient(circle, #fff, var(--sg-hot) 3%, transparent 56%);
+  background: radial-gradient(circle, #fff, var(--sg-hot) 4%, transparent 56%);
   animation: sg-pulse 3.3s ease-in-out infinite;
 }
+.sg-pulse::before, .sg-pulse::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--sg-hot) 42%, #fff 50%, var(--sg-hot) 58%, transparent);
+}
+.sg-pulse::before { width: 112%; height: 1.5px; opacity: .58; }
+.sg-pulse::after { width: 84%; height: 1.2px; transform: rotate(90deg); opacity: .48; }
 .sg-duo ~ .sg-pulse { left: 68.81818%; top: 39.2%; width: 4%; }
-/* 以插画的 2200 × 1000 坐标采样谱线。两个声部相隔半个周期，只移动小光点。 */
+@keyframes sg-pulse { 0%, 100% { opacity: .14; transform: scale(.64); } 50% { opacity: .92; transform: scale(1.2); } }
+
+/* 原稿漂浮光尘（#dust / .mote）：避开人像面部，纯合成层位移与淡入淡出。 */
+.sg-dust { inset: 0; overflow: hidden; }
+.sg-mote {
+  position: absolute;
+  border-radius: 50%;
+  background: #fff9e8;
+  box-shadow: 0 0 4px 1px var(--sg-hot), 0 0 11px 3px var(--sg-hot);
+  animation: sg-drift var(--duration) ease-in-out var(--delay) infinite both;
+}
+:root[data-theme="steins-alpha"] .sg-mote {
+  background: #fffdf6;
+  box-shadow: 0 0 3px 1px #ffbf6b, 0 0 9px 2px #d9783482;
+}
+:root[data-theme="steins-gate"] .sg-mote.is-cool {
+  background: #f0fffd;
+  box-shadow: 0 0 4px 1px #9cfff4, 0 0 11px 3px #6ad8cc9e;
+}
+@keyframes sg-drift {
+  0%, 100% { opacity: 0; }
+  15%, 73% { opacity: .89; }
+  55% { opacity: .4; }
+  100% { transform: translate3d(var(--dx), var(--dy), 0); }
+}
+
+/* 以插画的 2200 × 1000 坐标 41 帧精采谱线。两个声部相隔半个周期，在谱线上交错追逐。 */
 .sg-runner {
   --u: calc(var(--height) / 1000);
   position: absolute;
@@ -188,12 +346,27 @@
   background: #fff;
   box-shadow: 0 0 3px 2px var(--sg-hot), 0 0 9px 4px var(--sg-hot), 0 0 20px 6px var(--accent);
 }
+:root[data-theme="steins-alpha"] .sg-runner {
+  box-shadow: 0 0 3px 2px #ffcf82, 0 0 10px 4px #e27834a6, 0 0 22px 6px var(--accent);
+}
 .sg-echo {
-  width: 3px;
-  height: 3px;
+  width: 3.5px;
+  height: 3.5px;
   box-shadow: 0 0 3px 2px var(--sg-hot), 0 0 13px 4px var(--accent);
 }
-.sg-staves ~ .sg-runner { --score-path: sg-duet-score; }
+:root[data-theme="steins-gate"] .sg-echo {
+  background: #f2fffe;
+  box-shadow: 0 0 3px 2px #b6fff6, 0 0 11px 4px #7ce8dc, 0 0 18px 5px #49b7b0;
+}
+/* 播放二重奏时静态加强光点光晕（仅在开关瞬间变更一次，不逐帧重绘）。 */
+.sg-scene.is-scoring .sg-runner {
+  box-shadow: 0 0 4px 2.5px #fff, 0 0 11px 5px var(--sg-hot), 0 0 24px 8px var(--accent);
+}
+:root[data-theme="steins-gate"] .sg-scene.is-scoring .sg-echo {
+  box-shadow: 0 0 4px 2.5px #fff, 0 0 13px 5px #8ef8ec, 0 0 22px 7px #49b7b0;
+}
+.sg-staves ~ .sg-runner,
+:root[data-theme="steins-gate"] .sg-runner { --score-path: sg-duet-score; }
 .home:not(:has(.sg-still[aria-pressed=true])) .sg-runner {
   animation: var(--score-path, sg-solo-score) 8.4165s linear infinite, sg-score-fade 8.4165s linear infinite;
 }
@@ -201,51 +374,91 @@
 @keyframes sg-score-fade { 0%, 100% { opacity: 0; } 12.5%, 85% { opacity: 1; } }
 @keyframes sg-solo-score {
   0% { transform: translate3d(calc(750 * var(--u)), calc(754.0 * var(--u)), 0); }
+  2.5% { transform: translate3d(calc(783 * var(--u)), calc(735.4 * var(--u)), 0); }
   5% { transform: translate3d(calc(816 * var(--u)), calc(720.1 * var(--u)), 0); }
+  7.5% { transform: translate3d(calc(849 * var(--u)), calc(708.3 * var(--u)), 0); }
   10% { transform: translate3d(calc(882 * var(--u)), calc(700.0 * var(--u)), 0); }
+  12.5% { transform: translate3d(calc(915 * var(--u)), calc(695.2 * var(--u)), 0); }
   15% { transform: translate3d(calc(948 * var(--u)), calc(693.8 * var(--u)), 0); }
+  17.5% { transform: translate3d(calc(981 * var(--u)), calc(695.7 * var(--u)), 0); }
   20% { transform: translate3d(calc(1014 * var(--u)), calc(700.6 * var(--u)), 0); }
+  22.5% { transform: translate3d(calc(1047 * var(--u)), calc(708.2 * var(--u)), 0); }
   25% { transform: translate3d(calc(1080 * var(--u)), calc(718.3 * var(--u)), 0); }
+  27.5% { transform: translate3d(calc(1113 * var(--u)), calc(730.4 * var(--u)), 0); }
   30% { transform: translate3d(calc(1146 * var(--u)), calc(744.1 * var(--u)), 0); }
+  32.5% { transform: translate3d(calc(1179 * var(--u)), calc(759.0 * var(--u)), 0); }
   35% { transform: translate3d(calc(1212 * var(--u)), calc(774.7 * var(--u)), 0); }
+  37.5% { transform: translate3d(calc(1245 * var(--u)), calc(790.6 * var(--u)), 0); }
   40% { transform: translate3d(calc(1278 * var(--u)), calc(806.3 * var(--u)), 0); }
+  42.5% { transform: translate3d(calc(1311 * var(--u)), calc(821.5 * var(--u)), 0); }
   45% { transform: translate3d(calc(1344 * var(--u)), calc(835.6 * var(--u)), 0); }
+  47.5% { transform: translate3d(calc(1377 * var(--u)), calc(848.4 * var(--u)), 0); }
   50% { transform: translate3d(calc(1410 * var(--u)), calc(859.4 * var(--u)), 0); }
+  52.5% { transform: translate3d(calc(1443 * var(--u)), calc(868.5 * var(--u)), 0); }
   55% { transform: translate3d(calc(1476 * var(--u)), calc(875.5 * var(--u)), 0); }
+  57.5% { transform: translate3d(calc(1509 * var(--u)), calc(880.1 * var(--u)), 0); }
   60% { transform: translate3d(calc(1542 * var(--u)), calc(882.3 * var(--u)), 0); }
+  62.5% { transform: translate3d(calc(1575 * var(--u)), calc(882.2 * var(--u)), 0); }
   65% { transform: translate3d(calc(1608 * var(--u)), calc(879.7 * var(--u)), 0); }
+  67.5% { transform: translate3d(calc(1641 * var(--u)), calc(875.1 * var(--u)), 0); }
   70% { transform: translate3d(calc(1674 * var(--u)), calc(868.6 * var(--u)), 0); }
+  72.5% { transform: translate3d(calc(1707 * var(--u)), calc(860.3 * var(--u)), 0); }
   75% { transform: translate3d(calc(1740 * var(--u)), calc(850.6 * var(--u)), 0); }
+  77.5% { transform: translate3d(calc(1773 * var(--u)), calc(840.0 * var(--u)), 0); }
   80% { transform: translate3d(calc(1806 * var(--u)), calc(828.8 * var(--u)), 0); }
+  82.5% { transform: translate3d(calc(1839 * var(--u)), calc(817.3 * var(--u)), 0); }
   85% { transform: translate3d(calc(1872 * var(--u)), calc(806.2 * var(--u)), 0); }
+  87.5% { transform: translate3d(calc(1905 * var(--u)), calc(795.8 * var(--u)), 0); }
   90% { transform: translate3d(calc(1938 * var(--u)), calc(786.6 * var(--u)), 0); }
+  92.5% { transform: translate3d(calc(1971 * var(--u)), calc(779.0 * var(--u)), 0); }
   95% { transform: translate3d(calc(2004 * var(--u)), calc(773.5 * var(--u)), 0); }
+  97.5% { transform: translate3d(calc(2037 * var(--u)), calc(770.4 * var(--u)), 0); }
   100% { transform: translate3d(calc(2070 * var(--u)), calc(770.0 * var(--u)), 0); }
 }
 @keyframes sg-duet-score {
   0% { transform: translate3d(calc(750 * var(--u)), calc(710.3 * var(--u)), 0); }
+  2.5% { transform: translate3d(calc(783 * var(--u)), calc(692.1 * var(--u)), 0); }
   5% { transform: translate3d(calc(816 * var(--u)), calc(677.1 * var(--u)), 0); }
+  7.5% { transform: translate3d(calc(849 * var(--u)), calc(665.3 * var(--u)), 0); }
   10% { transform: translate3d(calc(882 * var(--u)), calc(656.9 * var(--u)), 0); }
+  12.5% { transform: translate3d(calc(915 * var(--u)), calc(652.1 * var(--u)), 0); }
   15% { transform: translate3d(calc(948 * var(--u)), calc(651.0 * var(--u)), 0); }
+  17.5% { transform: translate3d(calc(981 * var(--u)), calc(653.5 * var(--u)), 0); }
   20% { transform: translate3d(calc(1014 * var(--u)), calc(659.6 * var(--u)), 0); }
+  22.5% { transform: translate3d(calc(1047 * var(--u)), calc(669.3 * var(--u)), 0); }
   25% { transform: translate3d(calc(1080 * var(--u)), calc(682.0 * var(--u)), 0); }
+  27.5% { transform: translate3d(calc(1113 * var(--u)), calc(697.5 * var(--u)), 0); }
   30% { transform: translate3d(calc(1146 * var(--u)), calc(715.1 * var(--u)), 0); }
+  32.5% { transform: translate3d(calc(1179 * var(--u)), calc(734.1 * var(--u)), 0); }
   35% { transform: translate3d(calc(1212 * var(--u)), calc(753.8 * var(--u)), 0); }
+  37.5% { transform: translate3d(calc(1245 * var(--u)), calc(773.2 * var(--u)), 0); }
   40% { transform: translate3d(calc(1278 * var(--u)), calc(791.7 * var(--u)), 0); }
+  42.5% { transform: translate3d(calc(1311 * var(--u)), calc(808.5 * var(--u)), 0); }
   45% { transform: translate3d(calc(1344 * var(--u)), calc(823.0 * var(--u)), 0); }
+  47.5% { transform: translate3d(calc(1377 * var(--u)), calc(834.9 * var(--u)), 0); }
   50% { transform: translate3d(calc(1410 * var(--u)), calc(843.8 * var(--u)), 0); }
+  52.5% { transform: translate3d(calc(1443 * var(--u)), calc(849.6 * var(--u)), 0); }
   55% { transform: translate3d(calc(1476 * var(--u)), calc(852.2 * var(--u)), 0); }
+  57.5% { transform: translate3d(calc(1509 * var(--u)), calc(851.6 * var(--u)), 0); }
   60% { transform: translate3d(calc(1542 * var(--u)), calc(848.7 * var(--u)), 0); }
+  62.5% { transform: translate3d(calc(1575 * var(--u)), calc(843.9 * var(--u)), 0); }
   65% { transform: translate3d(calc(1608 * var(--u)), calc(837.2 * var(--u)), 0); }
+  67.5% { transform: translate3d(calc(1641 * var(--u)), calc(828.4 * var(--u)), 0); }
   70% { transform: translate3d(calc(1674 * var(--u)), calc(817.8 * var(--u)), 0); }
+  72.5% { transform: translate3d(calc(1707 * var(--u)), calc(805.4 * var(--u)), 0); }
   75% { transform: translate3d(calc(1740 * var(--u)), calc(791.5 * var(--u)), 0); }
+  77.5% { transform: translate3d(calc(1773 * var(--u)), calc(776.5 * var(--u)), 0); }
   80% { transform: translate3d(calc(1806 * var(--u)), calc(761.1 * var(--u)), 0); }
+  82.5% { transform: translate3d(calc(1839 * var(--u)), calc(745.9 * var(--u)), 0); }
   85% { transform: translate3d(calc(1872 * var(--u)), calc(731.8 * var(--u)), 0); }
+  87.5% { transform: translate3d(calc(1905 * var(--u)), calc(719.6 * var(--u)), 0); }
   90% { transform: translate3d(calc(1938 * var(--u)), calc(710.1 * var(--u)), 0); }
+  92.5% { transform: translate3d(calc(1971 * var(--u)), calc(704.0 * var(--u)), 0); }
   95% { transform: translate3d(calc(2004 * var(--u)), calc(701.7 * var(--u)), 0); }
+  97.5% { transform: translate3d(calc(2037 * var(--u)), calc(703.3 * var(--u)), 0); }
   100% { transform: translate3d(calc(2070 * var(--u)), calc(709.0 * var(--u)), 0); }
 }
-@keyframes sg-pulse { 0%, 100% { opacity: .1; transform: scale(.63); } 50% { opacity: .88; transform: scale(1.18); } }
+
 .sg-art-tools {
   position: absolute;
   z-index: 2;
@@ -270,9 +483,28 @@
   color: var(--on-accent);
 }
 .home:has(.sg-clean[aria-pressed=true]) .home-center { visibility: hidden; pointer-events: none; }
-.home:has(.sg-still[aria-pressed=true]) :is(.sg-pulse, .sg-runner, .sg-tube svg) { animation: none; }
+
+/* 窗口不可见时暂停动画保相位；暂停特效或减弱动态时彻底移除动画与颗粒层。 */
+.sg-scene.is-asleep *,
+.sg-chat-header.is-asleep * {
+  animation-play-state: paused !important;
+}
+.home:has(.sg-still[aria-pressed=true]) :is(
+  .sg-scene *, .sg-tube svg, .sg-wave i, .sg-disc::after, .sg-intro *
+) {
+  animation: none !important;
+}
+.home:has(.sg-still[aria-pressed=true]) :is(.sg-dust, .sg-glints, .sg-wave) {
+  display: none !important;
+}
+.home:has(.sg-still[aria-pressed=true]) .sg-frame { transition: none; }
+
 @media (prefers-reduced-motion: reduce) {
-  .sg-scene *, .sg-tube svg { animation: none !important; }
+  .sg-scene *, .sg-tube svg, .sg-wave i, .sg-disc::after, .sg-intro *, .sg-chat-header * {
+    animation: none !important;
+    transition: none !important;
+  }
+  .sg-dust, .sg-glints, .sg-wave, .sg-chat-dust, .sg-chat-spark { display: none !important; }
   .sg-still { display: none !important; }
 }
 
@@ -294,6 +526,18 @@
 :root[data-theme^="steins-"] .recent-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 :root[data-theme^="steins-"] .recent-item { padding: 9px 11px; gap: 4px; }
 .sg-intro { width: 100%; font-family: var(--sg-serif); }
+.sg-intro.is-entering .sg-kicker { animation: sg-text-rise .28s cubic-bezier(.22, 1, .36, 1) both; }
+.sg-intro.is-entering h1 { animation: sg-text-rise .32s cubic-bezier(.22, 1, .36, 1) .03s both; }
+.sg-intro.is-entering h1 span { animation: sg-sign-settle .36s cubic-bezier(.22, 1, .36, 1) .06s both; }
+.sg-intro.is-entering p { animation: sg-text-rise .34s cubic-bezier(.22, 1, .36, 1) .05s both; }
+@keyframes sg-text-rise {
+  from { opacity: .28; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes sg-sign-settle {
+  from { opacity: .2; transform: translateY(.48em) rotate(-13deg); }
+  to { opacity: 1; transform: translateY(.35em) rotate(-9deg); }
+}
 .sg-kicker {
   display: flex;
   gap: 12px;
@@ -338,30 +582,50 @@
 .sg-meter:hover { color: var(--accent); }
 .sg-meter > span:first-child { font: 600 10px var(--sans); letter-spacing: .08em; }
 .sg-meter small { margin-left: 3px; font: 500 9px var(--mono); }
-.sg-music { display: flex; gap: 9px; align-items: center; flex: none; text-align: left; }
-.sg-wave { display: none; }
-@media (prefers-reduced-motion: no-preference) {
-  .home:not(:has(.sg-still[aria-pressed=true])) .sg-music:not(:hover, :focus-visible) .sg-disc:has(.sg-wave) {
-    svg { display: none; }
-    .sg-wave { display: flex; align-items: center; gap: 2px; }
-  }
+.sg-swap { display: inline-block; font-style: normal; transition: transform .2s ease; }
+.sg-meter:hover .sg-swap { transform: translateX(2px); }
+.sg-meter:hover .sg-tube {
+  border-color: #8f6249;
+  box-shadow: inset 0 1px 2px #ffebc8d0, inset 0 -3px 3px #200e08, 0 2px 6px #461b0c34, 0 0 16px #ff913838;
 }
+
+.sg-music { position: relative; display: flex; gap: 9px; align-items: center; flex: none; text-align: left; }
+.sg-disc { position: relative; flex: none; }
+/* 以 6/8 拍单小节 2.058s 周期做纯 GPU 合成光环脉动，无需 JS 节拍定时器。 */
+.sg-music.is-sounding .sg-disc::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--accent) 56%, transparent);
+  pointer-events: none;
+  animation: sg-disc-ring 2.058s ease-out infinite;
+}
+@keyframes sg-disc-ring {
+  0% { opacity: .68; transform: scale(.96); }
+  100% { opacity: 0; transform: scale(1.26); }
+}
+
+.sg-wave { display: none; align-items: center; gap: 2px; height: 22px; color: var(--accent); }
 .sg-wave i {
+  display: block;
   width: 2px;
-  height: 16px;
+  height: var(--h, 14px);
   background: currentColor;
-  border-radius: 1px;
-  animation: sg-bars .68s ease-in-out infinite alternate;
+  border-radius: 1.5px;
+  opacity: .88;
+  animation: sg-bars .68s ease-in-out var(--d, 0s) infinite alternate;
 }
-.sg-wave i:first-child { height: 8px; animation-delay: -.48s; }
-.sg-wave i:nth-child(2) { height: 13px; animation-delay: -.24s; }
-.sg-wave i:nth-child(4) { height: 11px; animation-delay: -.84s; }
-.sg-wave i:last-child { height: 8px; animation-delay: -.36s; }
-@keyframes sg-bars { from { transform: scaleY(.24); } to { transform: scaleY(1); } }
+@keyframes sg-bars { from { transform: scaleY(.24); } to { transform: scaleY(1.06); } }
 .sg-track { font: 12px var(--sg-serif); letter-spacing: .05em; }
 .sg-track small { display: block; margin-top: 3px; color: var(--text-muted); font: 550 10px var(--mono); }
+
 .sg-tubes .unit { font: italic .8em Georgia, serif; align-self: flex-end; padding-left: .2em; }
-@keyframes sg-ignite { 0%, 42% { opacity: .12; } 29%, 100% { opacity: 1; } }
+@keyframes sg-ignite { 0%, 42% { opacity: .16; } 29%, 100% { opacity: 1; } }
+@keyframes sg-tube-lock {
+  0% { opacity: .55; transform: scale(1.07); }
+  100% { opacity: 1; transform: scale(1); }
+}
 .sg-tubes {
   display: flex;
   gap: .13em;
@@ -377,6 +641,7 @@
     radial-gradient(ellipse at 44% 56%,#984328 1%,#642008 31%,#381909 52%,#251a14 65%,#685443 84%,#241818);
   border: 1px solid #674736;
   box-shadow: inset 0 1px 2px #ffebc8b0,inset 0 -3px 3px #200e08,0 2px 4px #461b0c28,0 0 14px #ff913817;
+  transition: border-color .2s ease, box-shadow .2s ease;
 }
 .sg-tube::before {
   content: "";
@@ -400,7 +665,6 @@
   background: linear-gradient(90deg,#312622,#a49375,#4d3526,#241814 70%,#725c48);
   box-shadow: 0 1px 4px #180a0644;
 }
-.sg-tubes.is-changing .sg-tube svg { animation: sg-ignite .46s steps(2, end); }
 .sg-tube svg {
   position: absolute;
   inset: 17% 14% auto;
@@ -410,6 +674,8 @@
   stroke-width: 1.5;
   filter: drop-shadow(0 0 1px #ff6900) drop-shadow(0 0 3px #ff5400) drop-shadow(0 0 5px #ff4200);
 }
+.sg-tube.is-scrambling svg { animation: sg-ignite .22s steps(2, end) infinite; }
+.sg-tube.is-just-locked svg { animation: sg-tube-lock .22s ease-out both; }
 .sg-tube i {
   position: absolute;
   left: 13%;
@@ -429,14 +695,37 @@
 }
 
 @container steins (width >= 1160px) {
-  .sg-music { background: var(--card-surface); border: 1px solid var(--card-border); padding: 4px 10px 4px 4px; border-radius: 24px; }
+  .sg-music {
+    background: var(--card-surface);
+    border: 1px solid var(--card-border);
+    padding: 4px 12px 4px 4px;
+    border-radius: 24px;
+  }
+  .home:not(:has(.sg-still[aria-pressed=true])) .sg-music.is-sounding .sg-wave {
+    display: flex;
+    margin-left: 2px;
+  }
 }
 @container steins (width < 1160px) {
   .sg-track { display: none; }
+  .home:not(:has(.sg-still[aria-pressed=true])) .sg-music.is-sounding:not(:hover, :focus-visible) .sg-disc svg {
+    display: none;
+  }
+  .home:not(:has(.sg-still[aria-pressed=true])) .sg-music.is-sounding:not(:hover, :focus-visible) .sg-wave {
+    display: flex;
+    position: absolute;
+    inset: 0;
+    justify-content: center;
+    height: auto;
+    color: var(--on-accent);
+    pointer-events: none;
+  }
+  .sg-wave i:first-child, .sg-wave i:last-child { display: none; }
+  .sg-wave i { max-height: 15px; }
 }
 @container steins (aspect-ratio < 3/2) {
   .sg-scene { mask-image: linear-gradient(90deg, transparent, #000 62%); }
-  .sg-frame { mask-image: linear-gradient(#000 92%, transparent); }
+  .sg-frame, .sg-prev-frame { mask-image: linear-gradient(#000 92%, transparent); }
 }
 @container steins (width < 900px) {
   :root[data-theme^="steins-"] .home-center { margin-left: 3cqw; width: max(420px, 50cqw); }
@@ -449,7 +738,8 @@
   :root[data-theme^="steins-"] .home-center { width: 94cqw; max-width: 94cqw; }
   .sg-controls { gap: 14px; }
   .sg-scene { mask-image: linear-gradient(95deg, transparent 10%, #0002 34%, #000 67%); }
-  .sg-frame, :root[data-theme="steins-gate"] .sg-frame {
+  .sg-frame, :root[data-theme="steins-gate"] .sg-frame,
+  .sg-prev-frame, .sg-prev-frame[data-prev-theme="steins-gate"] {
     --height: min(80cqh, 57cqw);
     top: -7cqw;
     left: calc(80% - var(--height) * 1.5);
@@ -474,7 +764,8 @@
   :root[data-theme^="steins-"] .home-composer .composer-input { min-height: 64px; max-height: 102px; }
 }
 @container steins (width < 720px) and (height < 540px) {
-  .sg-frame, :root[data-theme="steins-gate"] .sg-frame { top: -14cqw; }
+  .sg-frame, :root[data-theme="steins-gate"] .sg-frame,
+  .sg-prev-frame, .sg-prev-frame[data-prev-theme="steins-gate"] { top: -14cqw; }
   .sg-controls .home-theme-picker svg, .sg-tubes .unit { display: none; }
   .sg-art-tools { right: 42%; }
   .sg-controls { gap: 9px; }
@@ -520,7 +811,7 @@
 :root[data-theme^="steins-"] .recent-item { background: color-mix(in srgb, var(--bg-panel) 95%, transparent); }
 :root[data-theme^="steins-"] .recent-item:hover { background: var(--card-surface-hover); border-color: var(--border-strong); }
 
-/* 聊天页将插画收在窄幅钟面里，不改变消息的排版和虚拟滚动测量。 */
+/* 聊天页将插画收在窄幅钟面里，加入隔离绘制的微尘与星光呼吸，不影响对话滚动性能。 */
 .sg-chat-header {
   position: relative;
   flex: none;
@@ -533,6 +824,7 @@
   background: linear-gradient(100deg, var(--bg-sidebar), var(--bg-panel) 42%, var(--bg-sidebar));
   container: worldline / inline-size;
   overflow: hidden;
+  contain: layout style paint;
 }
 .sg-chat-header::before {
   content: "";
@@ -543,6 +835,24 @@
   background: repeating-linear-gradient(transparent 0 3px, var(--accent) 3px 4px);
   mask-image: linear-gradient(90deg, transparent, #000 40% 70%, transparent);
   opacity: .22;
+}
+.sg-chat-spark {
+  position: absolute;
+  left: 24%;
+  top: 63%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: #fff;
+  box-shadow: 0 0 4px 1px var(--sg-hot), 0 0 11px 3px var(--accent);
+  animation: sg-chat-glide 10.6s linear infinite;
+}
+@keyframes sg-chat-glide {
+  0% { opacity: 0; transform: translate3d(0, 10px, 0); }
+  14% { opacity: .76; }
+  82% { opacity: .68; }
+  100% { opacity: 0; transform: translate3d(42cqw, -14px, 0); }
 }
 .sg-chat-portrait {
   position: absolute;
@@ -561,6 +871,23 @@
   mask-image: linear-gradient(90deg, transparent, #000 38% 84%, transparent);
 }
 :root[data-theme="steins-gate"] .sg-chat-clock { height: clamp(190px, 23cqw, 280px); transform: translate(-68.18%, -40%); }
+.sg-chat-pulse {
+  position: absolute;
+  left: 56.18%;
+  top: 36.6%;
+  width: 7%;
+  aspect-ratio: 1;
+  translate: -50% -50%;
+  background: radial-gradient(circle, #fff, var(--sg-hot) 8%, transparent 62%);
+  animation: sg-pulse 3.8s ease-in-out infinite;
+}
+:root[data-theme="steins-gate"] .sg-chat-pulse { left: 68.81818%; top: 39.2%; width: 5%; }
+.sg-chat-dust {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: .56;
+}
 .sg-chat-title { position: relative; display: grid; gap: 5px; white-space: nowrap; }
 .sg-chat-title small { font: 600 10px var(--mono); color: var(--accent); letter-spacing: .12em; }
 .sg-chat-title strong { font: 17px var(--sg-serif); letter-spacing: .06em; }
@@ -573,13 +900,13 @@
   .sg-chat-title strong { font-size: 14px; }
 }
 @container worldline (width < 510px) {
-  .sg-chat-portrait, .sg-chat-title small { display: none; }
+  .sg-chat-portrait, .sg-chat-title small, .sg-chat-spark { display: none; }
   .sg-chat-title { overflow: hidden; }
   .sg-chat-title strong { overflow: hidden; text-overflow: ellipsis; }
 }
 @media (max-height: 640px) {
   .sg-chat-header { height: 40px; }
-  .sg-chat-title small, .sg-chat-sign { display: none; }
+  .sg-chat-title small, .sg-chat-sign, .sg-chat-spark { display: none; }
   .sg-chat-title strong { font-size: 13px; }
   .sg-chat-meter .sg-tubes { font-size: 14px; }
 }
