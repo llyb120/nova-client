@@ -27,7 +27,7 @@ import {
 import { api } from "./ipc";
 import { prepareTerminalPromptWithDelegateBrief, resetBriefSentRevision } from "./orchestrator";
 import { isThemePref, type ThemePref } from "./themes";
-import { isStarlinkActive, onStarlinkReconnected } from "./starlink/bridge";
+import { isStarlinkActive, isStarlinkReloading, onStarlinkReconnected } from "./starlink/bridge";
 import type { AgyTurn, TerminalCliKind } from "./types";
 
 export type { TerminalCliKind };
@@ -98,6 +98,8 @@ export const terminalApi = {
     invoke<TerminalAttachInfo>("terminal_attach", { id, onEvent }),
   /** 只解除本视图订阅，保留对端进程。 */
   detach: (id: string, viewerId: number) => invoke<void>("terminal_detach", { id, viewerId }),
+  /** 同尺寸重附着时一次性 nudge，让 TUI 立刻全屏重绘。 */
+  redraw: (id: string) => invoke<void>("terminal_redraw", { id }),
   write: (id: string, data: number[]) => invoke<void>("terminal_write", { id, data }),
   resize: (id: string, cols: number, rows: number) => invoke<void>("terminal_resize", { id, cols, rows }),
   ack: (id: string, bytes: number, viewerId?: number | null) =>
@@ -582,6 +584,8 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
     suppressAutoReplies: false,
     replaying: 0,
     attachGen: 0,
+    /// 挂载前发现需要重绘（headless 复用/重连）：等 `attachTerminal` fit 完再消费。
+    pendingRedraw: false,
     lastActiveAt: Date.now(),
     detachedAt: 0,
     cliKind: null as TerminalCliKind | null,
@@ -699,10 +703,33 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         if (untrack(() => group.activeId()) === previous) group.setActiveId(sessionId);
       }
     },
+    /** 复用/重连到已有 PTY：尺寸不同先 resize，尺寸相同则主动 nudge 一次全屏重绘。 */
+    requestReuseRedraw() {
+      if (tab.disposed) return;
+      const isCli = !!(tab.altScreen || tab.cliKind);
+      if (!tab.attached) {
+        if (isCli) tab.pendingRedraw = true;
+        return;
+      }
+      if (!ptySize || terminal.cols !== ptySize.cols || terminal.rows !== ptySize.rows) {
+        // 任何终端类型（含普通 Shell）都要先跟目标机对齐尺寸，resize 本身会触发 TUI 重画。
+        void syncPtySize();
+        return;
+      }
+      if (!isCli) return;
+      void terminalApi.redraw?.(tab.id)?.catch(() => {});
+    },
+    /** `attachTerminal` fit 后消费挂载前挂起的重绘请求。 */
+    consumePendingRedraw() {
+      if (!tab.pendingRedraw) return;
+      tab.pendingRedraw = false;
+      tab.requestReuseRedraw();
+    },
     syncReattachedSize(cols: number, rows: number) {
-      if (tab.disposed || !tab.attached) return;
-      // 以目标机真实尺寸为基线，再按当前视口补一次 resize。
+      if (tab.disposed) return;
+      // 即使未挂载也先记住目标机真实尺寸：后续 consumePendingRedraw 依赖它对比。
       ptySize = { cols: cols || terminal.cols, rows: rows || terminal.rows };
+      if (!tab.attached) return;
       void syncPtySize();
     },
     /** 统一绑定终端 channel：`attachGen` 让旧 channel 的残留帧无法乱入新视图。 */
@@ -788,8 +815,8 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
         ptySize = { cols: created.cols ?? cols, rows: created.rows ?? rows };
         tab.lastActiveAt = Date.now();
         setStatus("running");
-        // 未挂载（headless）时不要拿 80×24 去改目标机尺寸。
-        if (tab.attached) void syncPtySize();
+        // 未挂载（headless）时不要拿 80×24 去改目标机尺寸；同尺寸时 nudge 一次重绘。
+        tab.requestReuseRedraw();
         scheduleTerminalReclaim(5_000);
         return;
       }
@@ -1086,6 +1113,8 @@ export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus 
   }
   let frame = requestAnimationFrame(() => {
     fit();
+    // headless 期间复用的 PTY 已写好回放，但空闲 TUI 不会自己重画。
+    tab.consumePendingRedraw();
     if (autoFocus && !document.hidden && !tab.disposed) tab.terminal.focus();
   });
   const scheduleFit = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(fit); };
@@ -1917,6 +1946,7 @@ function reattachRunningTerminals(): void {
           }
           if (info.altScreen && !tab.altScreen) tab.setAltScreen(true);
           tab.syncReattachedSize(info.cols, info.rows);
+          tab.requestReuseRedraw();
         })
         .catch((error) => {
           if (tab.disposed || gen !== tab.attachGen) return;
@@ -1985,6 +2015,9 @@ if (typeof window !== "undefined") {
       clearInterval(reclaimIntervalTimer);
       reclaimIntervalTimer = undefined;
     }
+    // 切入/退出 Starlink 的重载：本机旧视图由 Rust 侧解绑、目标机侧由 drop_client 解绑，
+    // 此时再发 close/detach 会打到错误的一端。
+    if (isStarlinkReloading()) return;
     for (const group of groups.values())
       for (const tab of group.tabs())
         void closeTerminalTab(group, tab, {
