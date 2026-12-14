@@ -1097,8 +1097,11 @@ pub(crate) fn analyze_session_outcomes(
             }
         } else if crate::jianlai_tools::is_tool(tool_name) {
             let app_candidate = details.and_then(|d| {
-                d.pointer("/foreground/1")
+                d.get("app_name")
                     .and_then(Value::as_str)
+                    .or_else(|| d.pointer("/observation/app_name").and_then(Value::as_str))
+                    .or_else(|| d.pointer("/window/app_name").and_then(Value::as_str))
+                    .or_else(|| d.pointer("/foreground/1").and_then(Value::as_str))
                     .or_else(|| d.pointer("/foreground/app").and_then(Value::as_str))
                     .or_else(|| d.pointer("/activeWindow/app").and_then(Value::as_str))
                     .or_else(|| d.get("app").and_then(Value::as_str))

@@ -251,14 +251,15 @@ fn detect_chrome_handoff(
         "target": "jianlai",
         "reason": reason,
         "windowId": after_hwnd,
+        "pid": after_pid,
         "app": app,
         "class": class,
         "title": title,
         "suggestedCall": {
-            "tool": "jianlai_view",
+            "tool": "get_window_state",
             "arguments": {
-                "target": "window",
-                "windowId": after_hwnd
+                "pid": after_pid,
+                "window_id": after_hwnd
             }
         }
     }))
@@ -416,29 +417,39 @@ fn enrich_or_promote_overlay_handoff(
         return;
     };
     let wid = ov["windowId"].as_u64().unwrap_or(0);
+    let pid = ov["pid"].as_u64().unwrap_or(0);
     let kind = ov["kind"].as_str().unwrap_or("browser_bubble");
     let class = ov["class"].as_str().unwrap_or_default();
     let title = ov["title"].as_str().unwrap_or_default();
     let reason = match kind {
-        "file_or_print_dialog" => "检测到系统原生文件/保存/打印对话框，浏览器 DOM 无法直接操作，请切用剑来接管",
-        "security_dialog" => "检测到系统身份认证/WebAuthn 安全对话框，请切用剑来查看并按需交由用户处理",
-        "browser_bubble" => "检测到浏览器原生权限/认证/密码气泡弹窗（DOM 不可见），请用剑来按 controls 屏幕坐标或 windowId 处理",
-        _ => "检测到浏览器原生弹出菜单接管输入焦点，请切用剑来处理",
+        "file_or_print_dialog" => "检测到系统原生文件/保存/打印对话框，浏览器 DOM 无法直接操作，请切用桌面工具接管",
+        "security_dialog" => "检测到系统身份认证/WebAuthn 安全对话框，请切用桌面工具查看并按需交由用户处理",
+        "browser_bubble" => "检测到浏览器原生权限/认证/密码气泡弹窗（DOM 不可见），请用桌面工具按 controls 屏幕坐标或 window_id 处理",
+        _ => "检测到浏览器原生弹出菜单接管输入焦点，请切用桌面工具处理",
+    };
+    let suggested = if pid > 0 {
+        json!({
+            "tool": "get_window_state",
+            "arguments": {
+                "pid": pid,
+                "window_id": wid
+            }
+        })
+    } else {
+        json!({
+            "tool": "list_windows",
+            "arguments": {}
+        })
     };
     let mut h = json!({
         "target": "jianlai",
         "reason": reason,
         "kind": kind,
         "windowId": wid,
+        "pid": pid,
         "class": class,
         "title": title,
-        "suggestedCall": {
-            "tool": "jianlai_view",
-            "arguments": {
-                "target": "window",
-                "windowId": wid
-            }
-        }
+        "suggestedCall": suggested
     });
     if let Some(rect) = ov.get("screenRect") {
         h["screenRect"] = rect.clone();
@@ -4046,8 +4057,8 @@ mod tests {
         assert_eq!(h_save["windowId"], 2001);
         assert_eq!(h_save["class"], "#32770");
         assert_eq!(h_save["title"], "另存为");
-        assert_eq!(h_save["suggestedCall"]["tool"], "jianlai_view");
-        assert_eq!(h_save["suggestedCall"]["arguments"], json!({ "target": "window", "windowId": 2001 }));
+        assert_eq!(h_save["suggestedCall"]["tool"], "get_window_state");
+        assert_eq!(h_save["suggestedCall"]["arguments"], json!({ "pid": 4000, "window_id": 2001 }));
         let h_same_dlg = detect_chrome_handoff(Some(&save_dialog), Some(&save_dialog), 7777).expect("same-HWND #32770 must still handoff");
         assert_eq!(h_same_dlg["windowId"], 2001);
 
@@ -4062,7 +4073,7 @@ mod tests {
         assert_eq!(h_wx["target"], "jianlai");
         assert_eq!(h_wx["windowId"], 3001);
         assert_eq!(h_wx["app"], "微信");
-        assert_eq!(h_wx["suggestedCall"]["arguments"]["windowId"], 3001);
+        assert_eq!(h_wx["suggestedCall"]["arguments"]["window_id"], 3001);
 
         // Nova -> act focuses Chrome -> opens WeChat: MUST handoff!
         assert!(detect_chrome_handoff(Some(&nova), Some(&wechat), 7777).is_some());
@@ -4235,7 +4246,8 @@ mod tests {
         assert_eq!(h_perm["windowId"], 1099);
         assert_eq!(h_perm["controls"][0]["name"], "允许");
         assert_eq!(h_perm["controls"][0]["screen"], json!([420, 285]));
-        assert_eq!(h_perm["suggestedCall"]["arguments"]["windowId"], 1099);
+        assert_eq!(h_perm["suggestedCall"]["tool"], "get_window_state");
+        assert_eq!(h_perm["suggestedCall"]["arguments"], json!({ "pid": 4000, "window_id": 1099 }));
 
         let save_fg = json!({
             "hwnd": 2001, "pid": 4000, "class": "#32770",

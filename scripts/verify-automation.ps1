@@ -1,4 +1,4 @@
-# Automation regression checks for Nova (6 browser_* + 5 jianlai_* + Lyra/MCP orchestration).
+# Automation regression checks for Nova (6 browser_* + 34 Cua Driver desktop tools + jianlai_experience + Lyra/MCP orchestration).
 # Runs all Node and Rust automation unit/E2E tests (no --ignored real-desktop input tests).
 [CmdletBinding()]
 param(

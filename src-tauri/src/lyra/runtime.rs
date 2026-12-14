@@ -1523,41 +1523,133 @@ fn tool_detail(tool: &str, arguments: Option<&Value>) -> Option<String> {
             let scope = arguments.get("scope").and_then(Value::as_str).unwrap_or_default();
             if scope.is_empty() { action.to_string() } else { format!("{action} {scope}") }
         }
-        "jianlai_windows" => {
-            let action = arguments.get("action").and_then(Value::as_str).unwrap_or("list");
-            if let Some(q) = arguments.get("query").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                format!("{action} {q}")
-            } else if let Some(wid) = arguments.get("windowId").and_then(Value::as_u64) {
-                format!("{action} #{wid}")
-            } else {
-                action.to_string()
-            }
-        }
-        "jianlai_view" => {
-            let target = arguments.get("target").and_then(Value::as_str).unwrap_or("desktop");
-            let filter = arguments.get("filter").and_then(Value::as_str).filter(|s| !s.is_empty());
-            match filter {
-                Some(f) => format!("{target} filter={f}"),
-                None if arguments.get("screenshot") == Some(&json!(false)) => "elements".into(),
-                None => target.to_string(),
-            }
-        }
-        "jianlai_act" => arguments
-            .get("notes")
+        "list_apps" => arguments
+            .get("filter")
+            .or_else(|| arguments.get("query"))
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .or_else(|| {
-                let ops: Vec<&str> = arguments
-                    .get("actions")
-                    .and_then(Value::as_array)?
-                    .iter()
-                    .filter_map(|s| s.get("action").and_then(Value::as_str))
-                    .collect();
-                (!ops.is_empty()).then(|| ops.join(" → "))
-            })?,
-        "jianlai_recall" => arguments.get("imagePath")?.as_str()?.to_string(),
+            .unwrap_or_else(|| "apps".into()),
+        "list_windows" => {
+            if let Some(app) = arguments.get("app_name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                app.to_string()
+            } else if let Some(pid) = arguments.get("pid").and_then(Value::as_u64) {
+                format!("pid={pid}")
+            } else {
+                "windows".into()
+            }
+        }
+        "launch_app" => arguments
+            .get("name")
+            .or_else(|| arguments.get("app_name"))
+            .or_else(|| arguments.get("bundle_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("app")
+            .to_string(),
+        "kill_app" => {
+            if let Some(pid) = arguments.get("pid").and_then(Value::as_u64) {
+                format!("pid={pid}")
+            } else {
+                arguments.get("name").and_then(Value::as_str).unwrap_or("app").to_string()
+            }
+        }
+        "bring_to_front" => {
+            if let Some(wid) = arguments.get("window_id").and_then(Value::as_u64) {
+                format!("#{wid}")
+            } else if let Some(pid) = arguments.get("pid").and_then(Value::as_u64) {
+                format!("pid={pid}")
+            } else {
+                "front".into()
+            }
+        }
+        "set_window_frame" => {
+            let wid = arguments.get("window_id").and_then(Value::as_u64).unwrap_or(0);
+            format!("#{wid}")
+        }
+        "get_window_state" => {
+            let wid = arguments.get("window_id").and_then(Value::as_u64);
+            let query = arguments.get("query").and_then(Value::as_str).filter(|s| !s.is_empty());
+            match (wid, query) {
+                (Some(w), Some(q)) => format!("#{w} query={q}"),
+                (Some(w), None) if arguments.get("include_screenshot") == Some(&json!(false)) => format!("#{w} tree"),
+                (Some(w), None) => format!("#{w}"),
+                (None, Some(q)) => format!("query={q}"),
+                (None, None) => "window".into(),
+            }
+        }
+        "get_desktop_state" => "desktop".into(),
+        "zoom" => arguments.get("capture_id").and_then(Value::as_str).unwrap_or("zoom").to_string(),
+        "verify_state" => {
+            let count = arguments.get("predicates").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            if count > 0 { format!("{count} checks") } else { "verify".into() }
+        }
+        "run_steps" => {
+            let ops: Vec<&str> = arguments
+                .get("steps")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(|s| s.get("tool").or_else(|| s.get("op")).and_then(Value::as_str))
+                .collect();
+            (!ops.is_empty()).then(|| ops.join(" → "))?
+        }
+        "run_script" => arguments
+            .get("script")
+            .or_else(|| arguments.get("code"))
+            .and_then(Value::as_str)?
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        "click" | "double_click" | "right_click" => {
+            if let Some(tok) = arguments.get("element_token").and_then(Value::as_str) {
+                tok.to_string()
+            } else if let (Some(x), Some(y)) = (arguments.get("x").and_then(Value::as_f64), arguments.get("y").and_then(Value::as_f64)) {
+                format!("({:.0},{:.0})", x, y)
+            } else {
+                tool.to_string()
+            }
+        }
+        "type_text" | "set_value" => arguments
+            .get("text")
+            .or_else(|| arguments.get("value"))
+            .and_then(Value::as_str)
+            .map(|s| s.chars().take(40).collect())
+            .unwrap_or_else(|| tool.to_string()),
+        "press_key" => arguments.get("key").and_then(Value::as_str).unwrap_or("key").to_string(),
+        "hotkey" => arguments
+            .get("keys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("+")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "hotkey".into()),
+        "scroll" => arguments.get("direction").and_then(Value::as_str).unwrap_or("scroll").to_string(),
+        "drag" => {
+            if let (Some(fx), Some(fy), Some(tx), Some(ty)) = (
+                arguments.get("from_x").and_then(Value::as_f64),
+                arguments.get("from_y").and_then(Value::as_f64),
+                arguments.get("to_x").and_then(Value::as_f64),
+                arguments.get("to_y").and_then(Value::as_f64),
+            ) {
+                format!("({:.0},{:.0})→({:.0},{:.0})", fx, fy, tx, ty)
+            } else {
+                "drag".into()
+            }
+        }
+        "invoke_menu" => arguments
+            .get("path")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" › "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "menu".into()),
+        "clipboard_read" => "read".into(),
+        "clipboard_write" => "write".into(),
+        "get_guide" => arguments.get("topic").and_then(Value::as_str).unwrap_or("guide").to_string(),
         _ => return None,
     };
     Some(value.chars().take(160).collect())
@@ -1979,20 +2071,24 @@ mod tests {
             Some("console")
         );
         assert_eq!(
-            super::tool_detail("jianlai_view", Some(&json!({"target": "window", "filter": "Save"}))).as_deref(),
-            Some("window filter=Save")
+            super::tool_detail("get_window_state", Some(&json!({"pid": 1, "window_id": 42, "query": "Save"}))).as_deref(),
+            Some("#42 query=Save")
         );
         assert_eq!(
             super::tool_detail(
-                "jianlai_act",
-                Some(&json!({"actions": [{"action": "click"}, {"action": "type"}]}))
+                "run_steps",
+                Some(&json!({"steps": [{"tool": "click"}, {"tool": "type_text"}]}))
             )
             .as_deref(),
-            Some("click → type")
+            Some("click → type_text")
         );
         assert_eq!(
-            super::tool_detail("jianlai_windows", Some(&json!({"action": "focus", "windowId": 42}))).as_deref(),
-            Some("focus #42")
+            super::tool_detail("bring_to_front", Some(&json!({"pid": 1, "window_id": 42}))).as_deref(),
+            Some("#42")
+        );
+        assert_eq!(
+            super::tool_detail("invoke_menu", Some(&json!({"pid": 1, "window_id": 42, "path": ["File", "Save"]}))).as_deref(),
+            Some("File › Save")
         );
     }
 
