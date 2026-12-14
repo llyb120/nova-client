@@ -944,6 +944,74 @@ class GenerateDeltasTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(rebuilt_path.read_bytes(), new_exe)
 
+    def test_merge_manifest_preserves_existing_platforms_and_ignores_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_dir = root / "win"
+            mac_dir = root / "mac"
+            linux_dir = root / "linux"
+            out_win = root / "out_win"
+            out_mac = root / "out_mac"
+            out_linux = root / "out_linux"
+            delta_bin = create_fake_delta_bin(root / "bin")
+
+            make_zip(win_dir / "nova-2.1.0.zip", {"Nova.exe": b"WIN-2.1.0" * 100})
+            make_zip(mac_dir / "nova-macos-aarch64-2.1.0.zip", {"Nova": b"MAC-2.1.0" * 100})
+            make_zip(linux_dir / "nova-linux-x86_64-2.1.0.zip", {"Nova": b"LIN-2.1.0" * 100})
+
+            # Step 1: Primary Windows release generates initial manifest
+            m1 = gd.generate_deltas(
+                version="2.1.0",
+                channel="develop",
+                assets_dir=win_dir,
+                out_dir=out_win,
+                delta_bin=delta_bin,
+                max_prev=0,
+            )
+            self.assertEqual(set(m1["platforms"].keys()), {"windows-x86_64"})
+
+            # Step 2: Async macOS attach merges into Windows manifest
+            m2 = gd.generate_deltas(
+                version="2.1.0",
+                channel="develop",
+                assets_dir=mac_dir,
+                out_dir=out_mac,
+                delta_bin=delta_bin,
+                max_prev=0,
+                merge_manifest=out_win / "update-manifest.json",
+            )
+            self.assertEqual(set(m2["platforms"].keys()), {"windows-x86_64", "macos-aarch64"})
+            self.assertEqual(m2["platforms"]["windows-x86_64"], m1["platforms"]["windows-x86_64"])
+
+            # Step 3: Async Linux attach merges into Windows+macOS manifest
+            m3 = gd.generate_deltas(
+                version="2.1.0",
+                channel="develop",
+                assets_dir=linux_dir,
+                out_dir=out_linux,
+                delta_bin=delta_bin,
+                max_prev=0,
+                merge_manifest=out_mac / "update-manifest.json",
+            )
+            self.assertEqual(
+                set(m3["platforms"].keys()),
+                {"windows-x86_64", "macos-aarch64", "linux-x86_64"},
+            )
+
+            # Mismatched version/channel merge manifest must be ignored safely
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            m4 = gd.generate_deltas(
+                version="2.1.1",
+                channel="develop",
+                assets_dir=empty_dir,
+                out_dir=root / "out_mismatch",
+                delta_bin=delta_bin,
+                max_prev=0,
+                merge_manifest=out_linux / "update-manifest.json",
+            )
+            self.assertEqual(m4["platforms"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

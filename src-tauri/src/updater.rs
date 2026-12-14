@@ -1645,16 +1645,16 @@ where
     if latest.is_empty() {
         return empty_plan(None);
     }
-    if record_discovered {
-        // 必须在检查结果返回、以及最新版开始下载前立即记录。这样一旦发现更高版本，
-        // 已暂存的中间版本便不再能被提示或应用。
-        remember_latest_discovered(&latest);
-    }
 
     let want = asset_name_for(&latest);
     let Some(full_asset) = resolve_release_asset(release, &want) else {
         return empty_plan(Some(latest));
     };
+    if record_discovered {
+        // 仅在确认该版本已提供本平台更新包后才记录发现版本，避免 Windows 先发版、
+        // macOS/Linux 尚在异步追加的窗口期内把本机已暂存的可用更新包误判过期。
+        remember_latest_discovered(&latest);
+    }
 
     let has_update = compute_has_update(&latest, current);
     let staged = has_update && is_already_staged(&latest, channel);

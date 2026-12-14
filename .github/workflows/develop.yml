@@ -1,6 +1,9 @@
 name: Develop
 run-name: ${{ github.ref_name }} build
 
+# push 到 develop → 预占唯一版本号(draft) → Windows 主包优先构建发布 → macOS/Linux 异步附加到同一 Release
+# macOS/Linux 排队、超时或失败不会阻塞 Windows 发布，也不会阻塞下一次 push。
+
 on:
   push:
     branches: [develop]
@@ -12,41 +15,52 @@ env:
 permissions:
   contents: write
 
-concurrency:
-  group: develop-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   prepare:
+    name: Reserve next version
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: nova-prepare-${{ env.RELEASE_CHANNEL }}
+      cancel-in-progress: false
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      release_id: ${{ steps.ver.outputs.release_id }}
     steps:
       - uses: actions/checkout@v4
       - id: ver
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           CUR=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
-          # 远端已存在的渠道标签受保护、不能覆盖，所以取「文件版本」与「本渠道远端最高标签版本」的较大者再 +1
-          REMOTE=$(git ls-remote --tags origin "refs/tags/${TAG_PREFIX}*" | sed -n "s#.*refs/tags/${TAG_PREFIX}\([0-9][0-9.]*\)\$#\1#p" | sort -V | tail -1)
-          BASE=$(printf '%s\n%s\n' "$CUR" "$REMOTE" | grep -v '^$' | sort -V | tail -1)
+          REMOTE_TAGS=$(git ls-remote --tags origin "refs/tags/${TAG_PREFIX}*" | sed -n "s#.*refs/tags/${TAG_PREFIX}\([0-9][0-9.]*\)\$#\1#p" || true)
+          # 同时扫描远端所有同渠道 Release（含并发构建中刚预占的 draft），防止并发 push 撞号
+          REMOTE_RELEASES=$(gh api "repos/${REPO}/releases?per_page=100" --jq ".[].tag_name" 2>/dev/null | sed -n "s#^${TAG_PREFIX}\([0-9][0-9.]*\)\$#\1#p" || true)
+          BASE=$(printf '%s\n%s\n%s\n' "$CUR" "$REMOTE_TAGS" "$REMOTE_RELEASES" | grep -v '^$' | sort -V | tail -1)
           IFS=. read -r A B C <<< "$BASE"
           NEW="${A:-0}.${B:-0}.$((${C:-0}+1))"
-          echo "version=$NEW" >> "$GITHUB_OUTPUT"
+          TAG="${TAG_PREFIX}${NEW}"
+          RELEASE_ID=$(gh api -X POST "repos/${REPO}/releases" \
+            -f tag_name="$TAG" \
+            -f target_commitish="${GITHUB_SHA}" \
+            -f name="Nova ${RELEASE_CHANNEL} v${NEW}" \
+            -F draft=true \
+            -F prerelease=true \
+            --jq '.id')
+          echo "reserved ${TAG} (draft release_id=${RELEASE_ID}, base=${BASE})"
+          echo "version=${NEW}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
 
-  build:
+  build-windows:
+    name: Build (windows, primary)
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: windows, os: windows-latest, target: "" }
-          - { name: macos-aarch64, os: macos-latest, target: aarch64-apple-darwin }
-          - { name: macos-x86_64, os: macos-latest, target: x86_64-apple-darwin }
-          # xcap / libspa 0.10 requires newer PipeWire headers than Jammy's 0.3.48.
-          - { name: linux, os: ubuntu-24.04, target: "" }
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
+    timeout-minutes: 35
     env:
       NOVA_BUILD_CHANNEL: ${{ github.ref_name }}
     steps:
@@ -63,54 +77,30 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
-      - if: runner.os == 'macOS'
-        run: rustup target add "${{ matrix.target }}"
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
       - run: npm ci
       - run: npm run check
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libclang-dev
       - shell: bash
         run: python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --bump-only
-      - if: runner.os == 'Windows'
-        run: npx tauri build --no-bundle
-      - if: runner.os == 'macOS'
-        run: npx tauri build --target "${{ matrix.target }}" --bundles dmg
-      - if: runner.os == 'Linux'
-        run: npx tauri build --bundles deb,appimage
+      - run: npx tauri build --no-bundle
       - shell: bash
-        run: |
-          TARGET="${{ matrix.target }}"
-          if [ -n "$TARGET" ]; then
-            python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --no-build --target "$TARGET"
-          else
-            python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --no-build
-          fi
+        run: python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --no-build
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.RELEASE_CHANNEL }}-update-${{ matrix.name }}
+          name: ${{ env.RELEASE_CHANNEL }}-update-windows
           path: release/nova*${{ needs.prepare.outputs.version }}.zip
           if-no-files-found: error
-      - if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
-        with:
-          name: Nova-${{ env.RELEASE_CHANNEL }}-${{ matrix.name }}-dmg
-          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-      - if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: Nova-${{ env.RELEASE_CHANNEL }}-linux
-          path: |
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/appimage/*.AppImage
 
-  release:
-    needs: [prepare, build]
+  publish-windows:
+    name: Publish Release (Windows primary)
+    needs: [prepare, build-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: nova-publish-${{ env.RELEASE_CHANNEL }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -131,8 +121,9 @@ jobs:
         run: cargo build --release --manifest-path crates/nova-delta/Cargo.toml
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-      - name: Generate incremental deltas and update manifest
+          name: ${{ env.RELEASE_CHANNEL }}-update-windows
+          path: dist/windows
+      - name: Generate Windows deltas and update manifest
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -149,57 +140,83 @@ jobs:
             --max-prev 5 \
             --jobs 4
           test -f dist/deltas/update-manifest.json
-      - name: Write version & commit & push & tag
+      - name: Write version & push tag (non-downgrading)
         shell: bash
         run: |
           set -euo pipefail
           VER="${{ needs.prepare.outputs.version }}"
-          python3 scripts/package.py --version "$VER" --bump-only
+          TAG="${{ needs.prepare.outputs.tag }}"
+          BRANCH="${{ env.RELEASE_CHANNEL }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src-tauri/tauri.conf.json package.json
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: ${RELEASE_CHANNEL} v${VER} [skip ci]"
-            git push origin "HEAD:${RELEASE_CHANNEL}"
-          fi
-          git tag "${TAG_PREFIX}${VER}"
-          git push origin "${TAG_PREFIX}${VER}"
-      - name: Create draft prerelease and upload assets
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.TAG_PREFIX }}${{ needs.prepare.outputs.version }}
-          name: Nova ${{ env.RELEASE_CHANNEL }} v${{ needs.prepare.outputs.version }}
-          target_commitish: ${{ github.ref_name }}
-          draft: true
-          prerelease: true
-          generate_release_notes: true
-          fail_on_unmatched_files: false
-          files: |
-            dist/**/*.zip
-            dist/deltas/*.patch
-            dist/deltas/update-manifest.json
-            dist/**/*.dmg
-            dist/**/*.deb
-            dist/**/*.AppImage
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish prerelease after assets are uploaded
+          git fetch origin "$BRANCH"
+          ORIGIN_SHA=$(git rev-parse "origin/${BRANCH}")
+          TAG_TARGET="${GITHUB_SHA}"
+
+          # 仅当本版本号大于分支当前版本时才回写 tauri.conf.json，避免乱序完成时版本回退
+          REMOTE_CUR=$(git show "origin/${BRANCH}:src-tauri/tauri.conf.json" | python3 -c "import json, sys; print(json.load(sys.stdin)['version'])")
+          SHOULD_BUMP=$(python3 -c 'import sys; k=lambda v: tuple(int(x) for x in v.split(".") if x.isdigit()); print("1" if k(sys.argv[1]) > k(sys.argv[2]) else "0")' "$VER" "$REMOTE_CUR")
+
+          if [ "$SHOULD_BUMP" = "1" ]; then
+            git checkout -B "$BRANCH" "origin/${BRANCH}"
+            python3 scripts/package.py --version "$VER" --bump-only
+            git add src-tauri/tauri.conf.json package.json
+            if ! git diff --staged --quiet; then
+              git commit -m "chore: ${BRANCH} v${VER} [skip ci]"
+              if git push origin "HEAD:${BRANCH}"; then
+                if [ "$ORIGIN_SHA" = "${GITHUB_SHA}" ]; then
+                  TAG_TARGET=$(git rev-parse HEAD)
+                fi
+              else
+                echo "::warning::Version writeback push raced with a newer commit; continuing with tag on ${GITHUB_SHA}"
+              fi
+            fi
+          fi
+
+          git tag "$TAG" "$TAG_TARGET"
+          git push origin "$TAG"
+      - name: Upload Windows assets & publish reserved prerelease
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${TAG_PREFIX}${{ needs.prepare.outputs.version }}" --draft=false --prerelease
-
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          mapfile -t FILES < <(find dist -type f \( -name '*.zip' -o -name '*.patch' -o -name 'update-manifest.json' \) | sort)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::No Windows release files found to upload."
+            exit 1
+          fi
+          for f in "${FILES[@]}"; do
+            NAME=$(basename "$f")
+            echo "Uploading ${NAME} to draft release ${RELEASE_ID}..."
+            curl --fail-with-body --retry 3 --retry-delay 5 -sS \
+              -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@${f}" \
+              "https://uploads.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${NAME}" >/dev/null
+          done
+          NOTES=$(gh api -X POST "repos/${REPO}/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            --jq '.body' 2>/dev/null || true)
+          env NOTES="$NOTES" python3 -c 'import json, os; print(json.dumps({"draft": False, "prerelease": True, "body": os.environ.get("NOTES", "")}))' \
+            | gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" --input - --jq '.html_url'
       - name: Keep only the 10 most recent ${{ env.RELEASE_CHANNEL }} releases
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # 只看本渠道标签，按 createdAt 升序取除最新 10 个之外的 release
+          # 仅清理已发布的本渠道 Release，绝不删并发构建中的 draft
           mapfile -t TO_DELETE < <(gh release list --limit 1000 \
-            --json createdAt,tagName \
-            --jq "map(select(.tagName | startswith(\"${TAG_PREFIX}\"))) | sort_by(.createdAt) | .[:-10] | .[].tagName")
+            --json createdAt,tagName,isDraft \
+            --jq "map(select(.isDraft == false and (.tagName | startswith(\"${TAG_PREFIX}\")))) | sort_by(.createdAt) | .[:-10] | .[].tagName")
           if [ ${#TO_DELETE[@]} -eq 0 ]; then
             echo "无需清理（${RELEASE_CHANNEL} 数量 ≤ 10）"
             exit 0
@@ -208,3 +225,262 @@ jobs:
             echo "删除旧 ${RELEASE_CHANNEL} release: $tag"
             gh release delete "$tag" --cleanup-tag -y || echo "警告：删除 $tag 失败"
           done
+
+  cleanup-draft:
+    name: Cleanup unused draft on Windows failure
+    needs: [prepare, build-windows]
+    if: ${{ always() && needs.prepare.result == 'success' && needs.build-windows.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete empty reserved draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          IS_DRAFT=$(gh api "repos/${REPO}/releases/${RELEASE_ID}" --jq '.draft' 2>/dev/null || echo "false")
+          if [ "$IS_DRAFT" = "true" ]; then
+            gh api -X DELETE "repos/${REPO}/releases/${RELEASE_ID}"
+            echo "Deleted unused draft release ${RELEASE_ID}"
+          fi
+
+  build-linux:
+    name: Build (linux, addon)
+    needs: prepare
+    # xcap / libspa 0.10 requires newer PipeWire headers than Jammy's 0.3.48.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    outputs:
+      built: ${{ steps.mark.outputs.built }}
+    env:
+      NOVA_BUILD_CHANNEL: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - run: npm run check
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libclang-dev
+      - shell: bash
+        run: python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --bump-only
+      - run: npx tauri build --bundles deb,appimage
+      - shell: bash
+        run: python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --no-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.RELEASE_CHANNEL }}-update-linux
+          path: release/nova*${{ needs.prepare.outputs.version }}.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nova-${{ env.RELEASE_CHANNEL }}-linux
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+      - id: mark
+        shell: bash
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
+
+  attach-linux:
+    name: Attach Linux to Release
+    needs: [prepare, publish-windows, build-linux]
+    if: ${{ !cancelled() && needs.publish-windows.result == 'success' && needs.build-linux.outputs.built == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: nova-attach-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use crates.io (skip China mirror on GitHub runners)
+        shell: bash
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: crates/nova-delta -> target
+      - name: Build nova-delta
+        run: cargo build --release --manifest-path crates/nova-delta/Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.RELEASE_CHANNEL }}-update-linux
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Nova-${{ env.RELEASE_CHANNEL }}-linux
+          path: dist
+      - name: Generate Linux deltas, merge manifest & upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p existing
+          gh release download "$TAG" --repo "$REPO" -p "update-manifest.json" -D existing || true
+          DELTA_BIN="${CARGO_TARGET_DIR:-crates/nova-delta/target}/release/nova-delta"
+          python3 scripts/generate_deltas.py \
+            --version "$VER" \
+            --channel "${{ env.RELEASE_CHANNEL }}" \
+            --assets-dir dist \
+            --out-dir dist/deltas \
+            --delta-bin "$DELTA_BIN" \
+            --github-repo "$REPO" \
+            --merge-manifest existing/update-manifest.json \
+            --max-prev 5 \
+            --jobs 4
+          test -f dist/deltas/update-manifest.json
+          mapfile -t FILES < <(find dist -type f \( -name '*.zip' -o -name '*.patch' -o -name 'update-manifest.json' -o -name '*.deb' -o -name '*.AppImage' \) | sort)
+          gh release upload "$TAG" "${FILES[@]}" --repo "$REPO" --clobber
+
+  build-macos:
+    name: Build (${{ matrix.name }}, addon)
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-aarch64, target: aarch64-apple-darwin }
+          - { name: macos-x86_64, target: x86_64-apple-darwin }
+    runs-on: macos-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    env:
+      NOVA_BUILD_CHANNEL: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup target add "${{ matrix.target }}"
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - run: npm run check
+      - shell: bash
+        run: python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --bump-only
+      - run: npx tauri build --target "${{ matrix.target }}" --bundles dmg
+      - shell: bash
+        run: python3 scripts/package.py --version "${{ needs.prepare.outputs.version }}" --no-build --target "${{ matrix.target }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.RELEASE_CHANNEL }}-update-${{ matrix.name }}
+          path: release/nova*${{ needs.prepare.outputs.version }}.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nova-${{ env.RELEASE_CHANNEL }}-${{ matrix.name }}-dmg
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+
+  attach-macos:
+    name: Attach macOS to Release
+    needs: [prepare, publish-windows, build-macos]
+    if: ${{ !cancelled() && needs.publish-windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: nova-attach-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.RELEASE_CHANNEL }}-update-macos-*
+          path: ${{ runner.temp }}/addon-dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Nova-${{ env.RELEASE_CHANNEL }}-macos-*-dmg
+          path: ${{ runner.temp }}/addon-dist
+      - name: Check macOS artifacts
+        id: check
+        shell: bash
+        run: |
+          if [ -d "${{ runner.temp }}/addon-dist" ] && find "${{ runner.temp }}/addon-dist" -type f -name '*.zip' | grep -q .; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No macOS artifacts built; skipping attach."
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.check.outputs.has_files == 'true'
+        uses: actions/checkout@v4
+      - if: steps.check.outputs.has_files == 'true'
+        name: Use crates.io (skip China mirror on GitHub runners)
+        shell: bash
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[net]' 'git-fetch-with-cli = true' > .cargo/config.toml
+      - if: steps.check.outputs.has_files == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: steps.check.outputs.has_files == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.check.outputs.has_files == 'true'
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: crates/nova-delta -> target
+      - if: steps.check.outputs.has_files == 'true'
+        name: Build nova-delta
+        run: cargo build --release --manifest-path crates/nova-delta/Cargo.toml
+      - if: steps.check.outputs.has_files == 'true'
+        name: Generate macOS deltas, merge manifest & upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.version }}
+          ADDON_DIST: ${{ runner.temp }}/addon-dist
+        run: |
+          set -euo pipefail
+          mkdir -p existing "${ADDON_DIST}/deltas"
+          gh release download "$TAG" --repo "$REPO" -p "update-manifest.json" -D existing || true
+          DELTA_BIN="${CARGO_TARGET_DIR:-crates/nova-delta/target}/release/nova-delta"
+          python3 scripts/generate_deltas.py \
+            --version "$VER" \
+            --channel "${{ env.RELEASE_CHANNEL }}" \
+            --assets-dir "$ADDON_DIST" \
+            --out-dir "${ADDON_DIST}/deltas" \
+            --delta-bin "$DELTA_BIN" \
+            --github-repo "$REPO" \
+            --merge-manifest existing/update-manifest.json \
+            --max-prev 5 \
+            --jobs 4
+          test -f "${ADDON_DIST}/deltas/update-manifest.json"
+          mapfile -t FILES < <(find "$ADDON_DIST" -type f \( -name '*.zip' -o -name '*.patch' -o -name 'update-manifest.json' -o -name '*.dmg' \) | sort)
+          gh release upload "$TAG" "${FILES[@]}" --repo "$REPO" --clobber

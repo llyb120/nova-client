@@ -358,7 +358,7 @@ def match_channel_release(release: dict[str, Any], channel: str, target_version:
 
     if not VERSION_RE.match(version):
         return None
-    if version == target_version:
+    if parse_version_key(version) >= parse_version_key(target_version):
         return None
     return version
 
@@ -722,6 +722,35 @@ def _generate_platform_entry(
     }
 
 
+def _load_merge_manifest_platforms(
+    merge_manifest: Path | None,
+    normalized_version: str,
+    channel: str,
+) -> dict[str, Any]:
+    if merge_manifest is None or not merge_manifest.is_file():
+        return {}
+    try:
+        existing = json.loads(merge_manifest.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log_warn(f"Failed to read merge manifest {merge_manifest}: {exc}")
+        return {}
+    if not isinstance(existing, dict):
+        return {}
+    if (
+        existing.get("schemaVersion") != SCHEMA_VERSION
+        or normalize_version(str(existing.get("version") or "")) != normalized_version
+        or existing.get("channel") != channel
+    ):
+        log_warn(
+            f"Ignoring merge manifest {merge_manifest} (mismatched version/channel: "
+            f"got {existing.get('channel')!r} v{existing.get('version')!r}, "
+            f"expected {channel!r} v{normalized_version!r})"
+        )
+        return {}
+    platforms = existing.get("platforms")
+    return dict(platforms) if isinstance(platforms, dict) else {}
+
+
 def generate_deltas(
     *,
     version: str,
@@ -733,6 +762,7 @@ def generate_deltas(
     max_ratio: float = DEFAULT_MAX_RATIO,
     prev_dir: Path | None = None,
     github_repo: str | None = None,
+    merge_manifest: Path | None = None,
     jobs: int = 1,
     api_base: str | None = None,
     opener: urllib.request.OpenerDirector | None = None,
@@ -781,7 +811,9 @@ def generate_deltas(
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    platforms_manifest: dict[str, Any] = {}
+    platforms_manifest: dict[str, Any] = _load_merge_manifest_platforms(
+        merge_manifest, normalized_version, channel
+    )
 
     with tempfile.TemporaryDirectory(prefix="nova-deltas-") as temp_root_str:
         temp_root = Path(temp_root_str)
@@ -901,6 +933,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Skip patch if patch_size >= max_ratio * full_zip_size (default: {DEFAULT_MAX_RATIO})",
     )
     parser.add_argument(
+        "--merge-manifest",
+        type=Path,
+        default=None,
+        help="Optional existing update-manifest.json for the same version/channel whose platforms entries will be preserved and merged",
+    )
+    parser.add_argument(
         "--jobs",
         type=int,
         default=1,
@@ -935,6 +973,7 @@ def main(argv: list[str] | None = None) -> int:
         max_ratio=args.max_ratio,
         prev_dir=args.prev_dir,
         github_repo=args.github_repo,
+        merge_manifest=args.merge_manifest,
         jobs=args.jobs,
     )
     return 0
