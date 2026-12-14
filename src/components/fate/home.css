@@ -245,58 +245,6 @@
 [data-scene="archer"] .fate-verse p:last-child {
   color: #ffd6bb;
 }
-.fate-poem nav {
-  display: flex;
-  margin-top: 4cqh;
-  pointer-events: auto;
-}
-.fate-poem nav button {
-  position: relative;
-  width: clamp(46px, 5cqw, 80px);
-  height: 41px;
-  padding: 14px 0 0;
-  background: transparent;
-  font: 500 clamp(12px, 1.08cqw, 16px) var(--fate-serif);
-  color: #485d77;
-  letter-spacing: 0.07em;
-}
-.fate-poem nav button:before {
-  content: "";
-  height: 1px;
-  position: absolute;
-  top: 6px;
-  left: 0;
-  right: 0;
-  background: #b59150a8;
-}
-.fate-poem nav button:first-child:before {
-  left: 50%;
-}
-.fate-poem nav button:last-child:before {
-  right: 50%;
-}
-.fate-poem nav button:after {
-  content: "";
-  width: 6px;
-  height: 6px;
-  position: absolute;
-  top: 3px;
-  left: 50%;
-  border: 1px solid #b18c42;
-  background: #fffdf9;
-  transform: translateX(-50%) rotate(45deg);
-}
-.fate-poem nav button[aria-pressed="true"],
-.fate-poem nav button:hover {
-  color: #12488a;
-  font-weight: 700;
-}
-.fate-poem nav button[aria-pressed="true"]:after {
-  background: #1b528c;
-  outline: 1px solid #c1a367;
-  outline-offset: 2px;
-  border-color: white;
-}
 .home:has(.fate-gallery) .home-center,
 .fate-gallery :is(.fate-poem, .fate-veil, .fate-controls > *:not(.fate-expand)) {
   display: none;
@@ -322,9 +270,6 @@
   .fate-kicker:before,
   .fate-kicker:after {
     width: 2em;
-  }
-  .fate-poem nav {
-    margin-top: 2cqh;
   }
   .fate-controls .home-theme-picker svg {
     display: none;
@@ -359,10 +304,6 @@
   .fate-verse p + p {
     margin-top: 1cqh;
   }
-  .fate-poem nav button {
-    height: 32px;
-    width: 14cqw;
-  }
 }
 @container painting (max-height:440px) {
   .fate-poem {
@@ -374,16 +315,11 @@
     display: none;
   }
   .fate-verse p + p,
-  .fate-verse,
-  .fate-poem nav {
+  .fate-verse {
     margin-top: 1.4cqh;
   }
   .fate-poem h1 {
     font-size: 13cqh;
-  }
-  .fate-poem nav button {
-    height: 29px;
-    font-size: 11px;
   }
 }
 @container painting (max-height:295px) {
@@ -427,9 +363,5 @@
     top: 0;
     height: 100%;
     padding-top: 39px;
-  }
-  .fate-poem nav button {
-    height: 27px;
-    width: 7.8cqw;
   }
 }
