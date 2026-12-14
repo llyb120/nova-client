@@ -1,0 +1,144 @@
+:root[data-theme="fate-saber"] {
+  color-scheme: light;
+  --bg: #f7f9ff;
+  --bg-sidebar: #f1f5fc;
+  --bg-panel: #fcfdff;
+  --bg-float: #fff;
+  --bg-input: #f4f7fe;
+  --bg-code: #f2f5fc;
+  --text: #142e54;
+  --text-dim: #354f71;
+  --text-muted: #52647e;
+  --text-faint: #596c85;
+  --accent: #164d96;
+  --accent-2: #2b67b6;
+  --on-accent: white;
+  --seal: #a77724;
+  --on-seal: white;
+  --blue: #2e589e;
+  --cyan: #246877;
+  --red: #ad322f;
+  --green: #277056;
+  --violet: #694e9b;
+  --yellow: #91641d;
+  --tea: #a65c3e;
+  --amber: #966120;
+  --shadow: #1e335b2b;
+  --backdrop: #1c2c4461;
+  --inset-hi: inset 0 1px #fffc;
+  --fate-gold: #a47224;
+  --fate-flare: #ffe58b;
+}
+:root[data-theme="fate-archer"] {
+  color-scheme: dark;
+  --bg: #151014;
+  --bg-sidebar: #1d191c;
+  --bg-panel: #211c20;
+  --bg-float: #2a2326;
+  --bg-input: #1f191d;
+  --bg-code: #1b161a;
+  --text: #fff3df;
+  --text-dim: #edd5c9;
+  --text-muted: #c4b0ab;
+  --text-faint: #bfa49d;
+  --accent: #ffac7f;
+  --accent-2: #ff8f66;
+  --on-accent: #30120c;
+  --seal: #f87f55;
+  --on-seal: #1a0d09;
+  --blue: #ffba86;
+  --cyan: #e8c5ab;
+  --red: #ff8e85;
+  --green: #8cd5a1;
+  --violet: #deadd9;
+  --yellow: #f5ce8c;
+  --tea: #edba97;
+  --amber: #ffaa80;
+  --shadow: #08040978;
+  --backdrop: #0e0809a8;
+  --inset-hi: inset 0 1px #ffffff0a;
+  --fate-gold: #fba777;
+  --fate-flare: #ff7132;
+}
+:root[data-theme^="fate-"] {
+  --bg-hover: color-mix(in srgb, var(--accent) 8%, transparent);
+  --bg-active: color-mix(in srgb, var(--accent) 15%, transparent);
+  --accent-dim: var(--bg-active);
+  --bg-code-inline: var(--bg-hover);
+  --border: color-mix(in srgb, var(--text) 11%, transparent);
+  --border-light: color-mix(in srgb, var(--text) 17%, transparent);
+  --border-strong: color-mix(in srgb, var(--accent) 36%, transparent);
+  --card-border: color-mix(in srgb, var(--accent) 22%, transparent);
+  --card-surface: color-mix(in srgb, var(--bg-panel) 88%, transparent);
+  --card-surface-hover: color-mix(in srgb, var(--accent) 6%, var(--bg-panel));
+  --canvas-text: var(--text);
+  --canvas-text-dim: var(--text-dim);
+  --canvas-text-muted: var(--text-muted);
+  --canvas-text-faint: var(--text-muted);
+  --canvas-glow-accent: var(--bg-hover);
+  --canvas-glow-cyan: transparent;
+  --canvas-glow-corner: transparent;
+  --scroll: var(--border-light);
+  --scroll-hover: var(--border-strong);
+  --titlebar-bg: var(--bg);
+  --sidebar-veil: var(--bg-sidebar);
+  --panel-veil: var(--bg-panel);
+  --composer-veil: color-mix(in srgb, var(--bg-panel) 94%, transparent);
+  --bubble-bg: color-mix(in srgb, var(--accent) 12%, var(--bg-panel));
+  --bubble-border: var(--card-border);
+  --bubble-shadow: var(--shadow-sm);
+  --shadow-sm: 0 2px 5px -2px var(--shadow);
+  --shadow-md: 0 8px 25px -10px var(--shadow);
+  --shadow-lg: 0 18px 50px -8px var(--shadow);
+  --wash-1: var(--bg-hover);
+  --wash-2: transparent;
+  --grid-dot: var(--border);
+}
+/* 明暗跨越时让文字和底色同步落位，画幅与文案通过柔和淡入过渡（不使用流光扫光）。 */
+:root[data-theme^="fate-"],
+:root[data-theme^="fate-"]
+  :is(
+    body,
+    .sidebar,
+    .new-thread-btn,
+    .composer,
+    .home-composer,
+    .recent-item,
+    .sdb-trigger,
+    .composer-btn,
+    .pill,
+    .btn,
+    .modal,
+    .chat-head
+  ) {
+  transition-property: box-shadow, border-color, transform;
+}
+:root[data-theme^="fate-"] .sky-backdrop {
+  visibility: hidden;
+}
+:root[data-theme^="fate-"] {
+  --fate-serif:
+    "Times New Roman", "Liberation Serif", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", SimSun, serif;
+}
+:root[data-theme="fate-archer"]
+  :is(.home-theme-picker button[aria-pressed="true"], .composer-btn.send, .new-thread-btn) {
+  background: linear-gradient(115deg, #992624, #ce462e);
+  color: white;
+}
+:root[data-theme^="fate-"] :is(.home-composer, .chat-foot .composer) {
+  border-color: color-mix(in srgb, var(--fate-gold) 44%, transparent);
+  border-radius: 18px;
+}
+:root[data-theme^="fate-"] :is(.home-composer, .chat-foot .composer):focus-within {
+  border-color: var(--accent);
+}
+:root[data-theme^="fate-"] .composer-bar .pill {
+  background: var(--bg-input);
+  color: var(--text-dim);
+  border-color: var(--border-light);
+}
+:root[data-theme^="fate-"] :is(.composer-bar .pill:hover, .composer-bar .pill[aria-expanded="true"]) {
+  background: var(--card-surface-hover);
+  border-color: var(--accent);
+  color: var(--text);
+}

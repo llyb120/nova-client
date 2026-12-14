@@ -129,49 +129,47 @@ render(()=><Fixture/>,document.getElementById('root')!);
 
   // Spaces with opaque cell backgrounds cover ANSI, indexed and truecolor paths.
   await page.evaluate(() => window.homeTest.write('\x1b[2J\x1b[H\x1b[41m  \x1b[0m\x1b[48;5;202m  \x1b[0m\x1b[48;2;12;150;225m  \x1b[0m\r\nANSI / indexed / truecolor\r\n'));
-  const sample = async theme => {
+  const sample = async (theme, background, red) => {
     await page.evaluate(theme => window.homeTest.theme(theme), theme);
     const info = await page.evaluate(() => {
       const surface = document.querySelector('.workspace-terminal-surface');
       const screen = surface.querySelector('.xterm-screen').getBoundingClientRect();
-      const rect = surface.getBoundingClientRect(), tab = window.homeTest.active();
+      const tab = window.homeTest.active();
       const cellWidth = screen.width / tab.terminal.cols, cellHeight = screen.height / tab.terminal.rows;
-      return { id: tab.id, theme: tab.terminal.options.theme, filter: getComputedStyle(surface).filter,
+      return { id: tab.id, theme: tab.terminal.options.theme, surface: getComputedStyle(surface).backgroundColor, filter: getComputedStyle(surface).filter,
         footerFilter: getComputedStyle(document.querySelector('.workspace-terminal-status')).filter,
-        points: [[rect.left + 1, rect.top + 1], ...[.75,2.75,4.75].map(col => [screen.left + col * cellWidth, screen.top + .5 * cellHeight])] };
+        points: [[screen.left + 8.5 * cellWidth, screen.top + .5 * cellHeight], ...[.75,2.75,4.75].map(col => [screen.left + col * cellWidth, screen.top + .5 * cellHeight])] };
     });
-    const png = await page.screenshot({ path: path.join(output, `terminal-${theme}.png`) });
+    const png = await page.screenshot({ animations: 'disabled', path: path.join(output, `terminal-${theme}.png`) });
     const pixels = await page.evaluate(async ({base64,points}) => {
       const img = new Image(); img.src = 'data:image/png;base64,' + base64; await img.decode();
       const canvas = document.createElement('canvas'); canvas.width=img.width;canvas.height=img.height;
       const ctx=canvas.getContext('2d');ctx.drawImage(img,0,0);
       return points.map(([x,y])=>Array.from(ctx.getImageData(Math.floor(x),Math.floor(y),1,1).data).slice(0,3));
     }, { base64: png.toString('base64'), points: info.points });
-    assert.equal(info.id, first); assert.equal(info.theme.background, '#000000');
+    assert.equal(info.id, first);
+    assert.equal(info.theme.background, background);
+    assert.equal(info.filter, 'none');
     assert.equal(info.footerFilter, 'none');
+    // Xterm now owns each palette. Only background and ANSI red vary with the theme.
+    const rgb = hex => Array.from(Buffer.from(hex.slice(1), 'hex'));
+    const alpha = theme.startsWith('fate-') ? 0.94 : 0.86;
+    const bg = rgb(background);
+    assert.equal(info.surface, `rgba(${bg.join(', ')}, ${alpha})`);
+    // Transparent cells composite over the window background.
+    assert.ok(pixels[0].every((v, i) => Math.abs(v - bg[i]) <= Math.ceil(255 * (1 - alpha))), theme);
+    assert.deepEqual(pixels.slice(1), [rgb(red), [255,95,0], [12,150,225]], theme);
     return { ...info, pixels };
   };
-  const dark = await sample('ink-dark');
-  const light = await sample('ink-light');
-  assert.equal(dark.filter, 'none');
-  assert.equal(light.filter, 'invert(1) hue-rotate(180deg)');
-  assert.deepEqual(dark.pixels[0], [0,0,0]);
-  assert.deepEqual(light.pixels[0], [255,255,255]);
-  assert.deepEqual(dark.pixels[3], [12,150,225]);
-  const inverted = rgb => {
-    const [r,g,b] = rgb.map(v => 255-v);
-    // W3C hue-rotate(180deg) color matrix, after per-channel invert().
-    return [-.574*r + 1.43*g + .144*b, .426*r + .43*g + .144*b, .426*r + 1.43*g - .856*b].map(v => Math.round(Math.min(255,Math.max(0,v))));
-  };
-  for (let i=1;i<4;i++) {
-    const expected=inverted(dark.pixels[i]);
-    assert.ok(light.pixels[i].every((v,j)=>Math.abs(v-expected[j])<=4), `palette ${i}: ${light.pixels[i]} != ${expected}`);
-  }
-  const restored = await sample('ink-dark');
+  const dark = await sample('ink-dark', '#141821', '#e06c75');
+  const light = await sample('ink-light', '#eff3f9', '#c23d46');
+  const saber = await sample('fate-saber', '#f7f9ff', '#c23d46');
+  const archer = await sample('fate-archer', '#151014', '#ff8299');
+  const restored = await sample('ink-dark', '#141821', '#e06c75');
   assert.deepEqual(restored.pixels, dark.pixels);
   assert.equal(await page.evaluate(() => window.homeTest.created.length), 1);
-  await writeFile(path.join(output,'palette-pixels.json'),JSON.stringify({dark,light,restored},null,2));
-  record('actual screenshot pixels invert only the terminal; ANSI-16/256/truecolor and dark restoration verified');
+  await writeFile(path.join(output,'palette-pixels.json'),JSON.stringify({dark,light,saber,archer,restored},null,2));
+  record('Ink and Fate terminal pixels match their palettes, with indexed and truecolor preserved on switch and restore');
 
   const stable = await page.evaluate(async () => {
     const bar=document.querySelector('.workspace-terminal-status'),before=bar.innerHTML;

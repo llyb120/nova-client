@@ -62,7 +62,8 @@ try {
   browser = await chromium.launch({ ...(process.env.TEST_BROWSER ? {executablePath: process.env.TEST_BROWSER} : {channel:'msedge'}), headless: true });
   const page = await browser.newPage({ viewport: {width: 1440, height: 900} });
   page.setDefaultTimeout(9000);
-  const errors = [], art = new Set();
+  const errors = [], art = new Set(), fateArt = new Set();
+  page.on('request', req => { if (req.url().includes('/assets/fate/')) fateArt.add(req.url().split('/').pop()); });
   page.on('pageerror', e => { errors.push(e.message); console.error(e.stack); });
   page.on('request', req => { if (req.url().includes('/assets/steins/')) art.add(req.url().split('/').pop()); });
   page.on('response', r => { if (!r.ok() && r.status() !== 304) errors.push(`${r.status()} ${r.url()}`); });
@@ -128,6 +129,9 @@ try {
   };
   // Use the actual computed foreground and surface colors, including color-mix and opacity.
   const checkContrast = async selectors => {
+    // The rail color transitions between palettes. Measure the settled colors.
+    await page.locator('.sidebar-rail [aria-label="新建会话"]').evaluate(el =>
+      Promise.allSettled(el.getAnimations().map(animation=>animation.finished)));
     const report = await page.evaluate(selectors => {
       const ctx = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
       function luminance() {
@@ -173,18 +177,75 @@ try {
   await picker.first().click();
   await theme('ink-light');
   await gallery();
-  assert.equal(await page.locator('.theme-series-card').count(),5);
+  assert.equal(await page.locator('.theme-series-card').count(),6);
   assert.equal(await card('natsume').count(),0);
   assert.equal(await page.locator('.settings-modal .home-theme-picker').count(),0);
   assert.equal(art.size,0,'Other themes should not load Steins artwork');
   await shot('gallery');
+  assert.equal(fateArt.size,0,'No Fate artwork before selecting the series');
+  await card('fate').click();
+  await theme('fate-saber');
+  await dismiss();
+  const painting = page.locator('.fate-art');
+  await painting.waitFor();
+  await painting.evaluate(el=>el.decode());
+  assert.equal(fateArt.size,1,'Only decode the selected chapter');
+  const chapters = page.locator('.fate-poem nav button');
+  assert.equal(await chapters.count(),5);
+  const chosen = () => page.locator('.fate-poem nav [aria-pressed=true]').innerText();
+  const first = await chosen();
+  await page.locator('.sidebar-rail [aria-label="新建会话"]').click();
+  await page.waitForFunction(first=>document.querySelector('.fate-poem nav [aria-pressed=true]')?.innerText!==first,first);
+  for (const button of await chapters.all()) {
+    await button.click();
+    assert.equal(await chosen(),await button.innerText());
+    await painting.evaluate(el=>el.decode());
+    await checkActions();
+    await shot('saber-'+await button.innerText());
+  }
+  assert.equal(fateArt.size,5);
+  await page.locator('.fate-expand').click();
+  await page.locator('.fate-gallery').waitFor();
+  await page.keyboard.press('Escape');
+  await input.waitFor();
+  await picker.last().click();
+  await theme('fate-archer');
+  await page.locator('.fate-cloth:not([hidden])').waitFor();
+  assert.equal(await page.locator('.fate-cloth canvas').count(),2);
+  assert.match(await page.locator('.fate-verse').innerText(),/喂，前方可是地狱啊/);
+  await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
+  await shot('archer');
+  for (const [width,height] of [[960,600],[640,470],[1440,900]]) {
+    await page.setViewportSize({width,height});
+    await checkActions();
+    await shot('archer-'+width);
+  }
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.locator('.fate-cloth[hidden]').waitFor({state:'attached'});
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await page.locator('.fate-cloth:not([hidden])').waitFor();
+  await page.evaluate(()=>window.test.setHome(false));
+  await page.locator('.fate-banner').waitFor();
+  assert.equal(await page.locator('.fate-cloth').count(),0);
+  await shot('archer-chat');
+  await page.evaluate(()=>window.test.setHome(true));
+  await picker.first().click();
+  await theme('fate-saber');
+  await chapters.nth(3).click();
+  await page.evaluate(()=>window.test.setState(s=>{s.currentId='__pending__example'}));
+  await page.getByText('Saber  ⁄  最后的敕命').waitFor();
+  await page.evaluate(()=>window.test.setHome(false));
+  await page.locator('.ht-assistant').first().waitFor();
+  await shot('saber-chat');
+  await page.evaluate(()=>window.test.setHome(true));
+  await gallery();
   await card('steins').click();
   await theme('steins-alpha');
   await dismiss();
   await meter.waitFor();
   assert.equal(await picker.count(),2);
   assert.equal(await page.locator('.sg-intro h1').innerText(), '莫扎特Mozart');
-  const homeText = ['.sg-intro p','.sg-kicker','.new-thread-btn','.composer-bar .pill','.recent-title','.recent-cwd','.sdb-trigger','.composer-input'];
+  const homeText = ['.sg-intro p','.sg-kicker','.sidebar-rail [aria-label="新建会话"]','.composer-bar .pill','.recent-title','.recent-cwd','.sdb-trigger','.composer-input'];
   await checkContrast(homeText);
   await shot('alpha');
   assert.equal(await sweepCount(),0);
@@ -293,7 +354,7 @@ try {
     await checkContrast(['.sg-chat-title strong','.sg-chat-title small','.ht-user-text','.ht-assistant','.ht-assistant pre','.composer-input','.composer-bar .pill','.sdb-trigger']);
     if (id !== 'gate') {
       const before = await sweepCount();
-      await page.locator('.new-thread-btn').click();
+      await page.locator('.sidebar-rail [aria-label="新建会话"]').click();
       await picker.first().waitFor();
       assert.equal(await page.locator('.sg-sweep').count(),0);
       assert.equal(await sweepCount(),before, 'New conversation must not trigger a worldline sweep');
@@ -303,8 +364,11 @@ try {
   assert.equal(await page.locator('.sg-chat-header .sg-tube').count(), 7);
   assert.equal(await meter.count(), 0);
   assert.equal(await picker.count(),0);
-  await page.locator('.sidebar-head-toggle[aria-controls="main-sidebar"]').click();
-  await page.locator('.titlebar-side.collapsed').waitFor();
+  const rail = page.locator('.sidebar-rail .rail-project-btn');
+  await rail.click();
+  await page.locator('.sidebar-shell.panel-open').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('.sidebar-shell:not(.panel-open)').waitFor();
   await gallery();
   await card('xuandi').click();
   await dismiss();
@@ -314,8 +378,7 @@ try {
   await picker.last().click();
   await theme('nanyuan-light');
   await shot('xuandi');
-  await page.locator('.sidebar-rail-pin').click();
-  await page.locator('.titlebar-side:not(.collapsed)').waitFor();
+  await page.locator('.titlebar-side.rail-aligned').waitFor();
   for (const [id, count] of [['conan',2],['zhaolie',2],['classic',3],['xuandi',4]]) {
     await gallery();
     await card(id).click();

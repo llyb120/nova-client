@@ -46,6 +46,7 @@
 [data-series=natsume] { --series-sky: #f6e1a7; --series-mid: #588974; --series-night: #173e46; }
 [data-series=conan] { --series-sky: #f5dfed; --series-mid: #7878ad; --series-night: #191e44; }
 [data-series=steins] { --series-sky: #ffe1af; --series-mid: #b25c43; --series-night: #173d3d; }
+[data-series=fate] { --series-sky: #fbda91; --series-mid: #35649f; --series-night: #922d27; }
 .series-info { display: grid; flex: 1; gap: 5px; }
 .series-info strong { color: var(--text); font-size: 14px; font-weight: 600; }
 .series-info small { color: var(--text-muted); font-size: 11.5px; }

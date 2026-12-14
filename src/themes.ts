@@ -15,6 +15,8 @@ export type ThemePref =
   | "nyanko-dark"
   | "kid-dark"
   | "haibara-light"
+  | "fate-saber"
+  | "fate-archer"
   | SteinsTheme;
 
 export const STEINS_TITLES = {
@@ -33,7 +35,7 @@ export interface ThemeMeta {
 }
 
 export interface ThemeSeries {
-  id: "classic" | "xuandi" | "zhaolie" | "natsume" | "conan" | "steins";
+  id: "classic" | "xuandi" | "zhaolie" | "natsume" | "conan" | "steins" | "fate";
   title: string;
   note: string;
   themeIds: readonly ThemePref[];
@@ -140,6 +142,8 @@ export const THEMES: readonly ThemeMeta[] = [
   steinsMeta("steins-alpha", "light", "KURISU MAKISE", "α 世界线"),
   steinsMeta("steins-beta", "dark", "MAHO HIYAJO", "β 世界线"),
   steinsMeta("steins-gate", "dark", "STEINS GATE", "二重奏"),
+  { id: "fate-saber", mode: "light", title: "Saber · 遥远的理想乡", eyebrow: "AVALON", shortLabel: "Saber" },
+  { id: "fate-archer", mode: "dark", title: "Archer · 无限剑制", eyebrow: "UNLIMITED BLADE WORKS", shortLabel: "Archer" },
 ];
 
 /** 外观页只选择系列。首页展示 themeIds，隐藏世界线仅通过变动率仪进入。 */
@@ -180,6 +184,12 @@ export const THEME_SERIES: readonly ThemeSeries[] = [
     note: "未完成的二重奏",
     themeIds: ["steins-alpha", "steins-beta"],
     hiddenTheme: "steins-gate",
+  },
+  {
+    id: "fate",
+    title: "Fate/stay night",
+    note: "Saber · Archer",
+    themeIds: ["fate-saber", "fate-archer"],
   },
 ];
 
@@ -224,6 +234,10 @@ export function canAccessTheme(theme: ThemePref, relayToken?: string | null): bo
   if (!isNyankoTheme(theme)) return true;
   const num = exclusiveNumberForToken(relayToken ?? "");
   return Boolean(num && NYANKO_ALLOWED_NUMBERS.has(num));
+}
+
+export function isFateTheme(theme: ThemePref): boolean {
+  return theme === "fate-saber" || theme === "fate-archer";
 }
 
 export function isSteinsTheme(theme: ThemePref): theme is SteinsTheme {

@@ -29,7 +29,7 @@ import type { AgentKind, Item, TimeMachineCheckpoint, TimeMachinePrompt, TimeMac
 import { agentLabel } from "../utils";
 import { HtmlTranscript, type HtmlTranscriptHandle } from "./HtmlTranscript";
 import { Composer } from "./Composer";
-import { isSteinsTheme } from "../themes";
+import { isFateTheme, isSteinsTheme } from "../themes";
 import { SteinsChatHeader } from "./SteinsHome";
 import { IconBroadcast, IconPencil, IconStopwatch } from "./icons";
 import { PermissionCard } from "./PermissionCard";
@@ -48,6 +48,7 @@ function fmtSessionCost(n: number, incomplete = false): string {
 }
 import { interruptedTurn } from "../turnResume";
 
+const FateHeader = lazy(() => import("./fate/FateHeader"));
 const WorkspacePanel = lazy(() => import("./WorkspacePanel"));
 
 export function ChatView() {
@@ -966,6 +967,7 @@ export function ChatView() {
       <div class="chat-shell">
         <div class="chat-primary">
           <Show when={isSteinsTheme(state.theme)}><SteinsChatHeader /></Show>
+          <Show when={isFateTheme(state.theme)}><Loading><FateHeader /></Loading></Show>
       <div class="chat-body">
           <Show keyed when={!isSubagent() && state.currentId}>{(id) => <LayoutBack threadId={id} />}</Show>
           <HtmlTranscript

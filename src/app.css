@@ -25,9 +25,10 @@
   --tab-group-slate: #8e9bb0;
   --tab-group-pill-ink: #0f172a;
 }
-/* 暖绒 / 古风 / 暮光深色（steins-gate / gujian-dark / zhaolie-dark / nanyuan-dark / nyanko-dark）
-   微暖矿彩与丝绒宝石色，既保留完整八色缤纷区分，又与黑漆错金、香槟紫夜、松烟森夜自然融为一体 */
+/* 暖绒 / 古风 / 暮光深色（steins-gate / fate-archer / gujian-dark / zhaolie-dark / nanyuan-dark / nyanko-dark）
+   微暖矿彩与丝绒宝石色，既保留完整八色缤纷区分，又与黑漆错金、香槟紫夜、松烟森夜与剑丘余烬自然融为一体 */
 :root[data-theme="steins-gate"],
+:root[data-theme="fate-archer"],
 :root[data-theme="gujian-dark"],
 :root[data-theme="zhaolie-dark"],
 :root[data-theme="nanyuan-dark"],
@@ -48,14 +49,16 @@
 :root[data-theme="nanyuan-light"],
 :root[data-theme="zhaolie-light"],
 :root[data-theme="nyanko-light"],
+:root[data-theme="fate-saber"],
 :root[data-theme="haibara-light"] {
   --agent-lyra: #bf623e;
   --agent-antigravity-cli: #0b76c2;
   --agent-devin-cli: #7445db;
   --agent-codex-cli: #0d8a55;
 }
-/* 冷调云白浅色（ink-light）—— 清晰明快的工程图纸墨色 */
-:root[data-theme="ink-light"] {
+/* 冷调云白 / 晴空浅色（ink-light / fate-saber）—— 清晰明快的工程图纸与晴空墨色 */
+:root[data-theme="ink-light"],
+:root[data-theme="fate-saber"] {
   --tab-group-c0: #356be8;
   --tab-group-c1: #0e9aa7;
   --tab-group-c2: #7c56e0;
@@ -1102,6 +1105,7 @@ button {
 :root[data-theme="zhaolie-light"] .window-titlebar,
 :root[data-theme="nyanko-light"] .window-titlebar,
 :root[data-theme="haibara-light"] .window-titlebar,
+:root[data-theme="fate-saber"] .window-titlebar,
 :root[data-theme="steins-alpha"] .window-titlebar {
   background: color-mix(in srgb, var(--bg-sidebar) 84%, var(--text) 7%);
 }
@@ -1587,6 +1591,7 @@ button {
 :root[data-theme="zhaolie-light"] .chrome-tab-group-pill,
 :root[data-theme="nyanko-light"] .chrome-tab-group-pill,
 :root[data-theme="haibara-light"] .chrome-tab-group-pill,
+:root[data-theme="fate-saber"] .chrome-tab-group-pill,
 :root[data-theme="steins-alpha"] .chrome-tab-group-pill {
   background: color-mix(in srgb, var(--group-color, var(--accent)) 14%, var(--bg-panel));
   border-color: color-mix(in srgb, var(--group-color, var(--accent)) 36%, transparent);
@@ -1603,6 +1608,7 @@ button {
 :root[data-theme="zhaolie-light"] .chrome-tab-group-pill:hover,
 :root[data-theme="nyanko-light"] .chrome-tab-group-pill:hover,
 :root[data-theme="haibara-light"] .chrome-tab-group-pill:hover,
+:root[data-theme="fate-saber"] .chrome-tab-group-pill:hover,
 :root[data-theme="steins-alpha"] .chrome-tab-group-pill:hover {
   background: color-mix(in srgb, var(--group-color, var(--accent)) 22%, var(--bg-panel));
   border-color: color-mix(in srgb, var(--group-color, var(--accent)) 52%, transparent);

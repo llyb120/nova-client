@@ -8,6 +8,8 @@ async function assertTerminalTheme(expectedTheme) {
   const expected = {
     'ink-light': { bg: '#eff3f9', fg: '#242d3d', cursor: '#365fe0', cssBg: 'rgba(239, 243, 249, 0.86)' },
     'ink-dark': { bg: '#141821', fg: '#d6dce8', cursor: '#86a8ff', cssBg: 'rgba(20, 24, 33, 0.86)' },
+    'fate-saber': { bg: '#f7f9ff', fg: '#142e54', cursor: '#164d96', cssBg: 'rgba(247, 249, 255, 0.94)' },
+    'fate-archer': { bg: '#151014', fg: '#fff3df', cursor: '#ffac7f', cssBg: 'rgba(21, 16, 20, 0.94)' },
     'steins-alpha': { bg: '#fcf5eb', fg: '#382422', cursor: '#a13f34', cssBg: 'rgba(252, 245, 235, 0.94)' },
     'steins-beta': { bg: '#0e1b20', fg: '#e5f2e7', cursor: '#91dcc5', cssBg: 'rgba(14, 27, 32, 0.94)' },
     'steins-gate': { bg: '#151620', fg: '#fff4de', cursor: '#f0cb92', cssBg: 'rgba(21, 22, 32, 0.94)' },
@@ -536,7 +538,7 @@ render(()=><Fixture/>,document.getElementById('root')!);
   assert.equal(await page.evaluate(()=>window.termTest.created.length),1);
   assert.equal(await page.evaluate(()=>window.termTest.created[0].cwd),'/project/a');
   assert.ok((await page.getByRole('tabpanel').boundingBox()).height>500);
-  for(const theme of ['ink-light','ink-dark','steins-alpha','steins-beta','steins-gate','ink-light']) {
+  for(const theme of ['ink-light','ink-dark','steins-alpha','steins-beta','steins-gate','fate-saber','fate-archer','ink-light']) {
     await page.evaluate(theme=>window.termTest.setTheme(theme),theme);
     await assertTerminalTheme(theme);
   }

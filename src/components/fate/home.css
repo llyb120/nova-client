@@ -1,0 +1,435 @@
+:root[data-theme^="fate-"] .home {
+  container: fate / size;
+  flex-direction: column;
+  align-items: center;
+  background: var(--bg);
+  padding: 0;
+  isolation: isolate;
+}
+:root[data-theme^="fate-"] .home-center {
+  position: static;
+  margin: 0 0 clamp(14px, 4cqh, 56px);
+  width: min(94%, 980px);
+  max-width: none;
+  flex: none;
+  max-height: 90%;
+  gap: 0;
+  z-index: auto;
+}
+:root[data-theme^="fate-"] .home-composer-shell {
+  position: relative;
+}
+:root[data-theme^="fate-"] .home-composer-shell:before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  position: absolute;
+  top: -4px;
+  left: 50%;
+  transform: rotate(45deg);
+  border: 1px solid var(--fate-gold);
+  background: var(--bg-panel);
+  box-shadow:
+    inset 0 0 0 2px var(--bg-panel),
+    inset 0 0 0 6px var(--fate-gold);
+  z-index: 1;
+  pointer-events: none;
+}
+:root[data-theme^="fate-"] .home-composer .composer-input {
+  min-height: clamp(42px, 7cqh, 76px);
+  max-height: 32cqh;
+}
+:root[data-theme^="fate-"] .home .recent {
+  display: none;
+  position: absolute;
+  top: 54px;
+  left: 2%;
+  width: min(600px, 96%);
+  max-height: 65%;
+  z-index: 4;
+  padding: 16px;
+  border-radius: 16px;
+  background: var(--bg-float);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--shadow-lg);
+}
+:root[data-theme^="fate-"] .home:has(.fate-history[aria-expanded="true"]) .recent {
+  display: flex;
+}
+.fate-home {
+  flex: 1;
+  position: relative;
+  width: 100%;
+  min-height: 0;
+  container: painting / size;
+}
+.fate-film,
+.fate-veil,
+.fate-weather,
+.fate-art,
+.fate-cloth,
+.fate-cloth canvas {
+  position: absolute;
+  pointer-events: none;
+}
+.fate-film {
+  inset: 0 0 -14%;
+  overflow: hidden;
+}
+.fate-art {
+  top: 0;
+  right: 0;
+  width: min(100%, 203cqh);
+  height: 100%;
+  object-fit: cover;
+  object-position: 55% 12%;
+  mask-image: linear-gradient(90deg, transparent, #000 19%), linear-gradient(#000 86%, transparent);
+  mask-composite: intersect;
+}
+.fate-cloth {
+  overflow: hidden;
+}
+.fate-veil,
+.fate-weather {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.fate-veil {
+  background: linear-gradient(90deg, #f6f8feef, #f6f8fecc 19%, #f6f8fe94 31%, transparent 52%);
+}
+.fate-weather {
+  mask-image: linear-gradient(#000 76%, transparent);
+}
+.fate-home[data-scene="archer"] .fate-art {
+  object-position: 65% 40%;
+}
+.fate-home[data-scene="archer"] .fate-veil {
+  background: linear-gradient(90deg, #100d12cd, #100d124a 35%, transparent 60%);
+}
+.fate-home[data-scene="camelot"] .fate-veil {
+  mask-image: linear-gradient(#000 74%, transparent 93%);
+}
+.fate-controls {
+  position: absolute;
+  left: 16px;
+  top: 12px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.fate-controls .home-theme-picker,
+.fate-controls > button,
+.fate-banner button {
+  background: color-mix(in srgb, var(--bg-panel) 94%, transparent);
+  border: 1px solid var(--card-border);
+  border-radius: 22px;
+  box-shadow: var(--shadow-sm);
+  color: var(--text);
+  font: 500 12px var(--sans);
+}
+.fate-controls > button,
+.fate-banner button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 11px;
+}
+.fate-controls .fate-expand {
+  width: 32px;
+  padding: 0;
+}
+.fate-controls > button:hover,
+.fate-banner button:hover {
+  background: var(--bg);
+  color: var(--accent);
+}
+.fate-poem {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 39%;
+  height: 100%;
+  padding-top: 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: var(--text);
+  font: 500 clamp(13px, min(1.47cqw, 3cqh), 23px)/1.78 var(--fate-serif);
+  text-align: center;
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 8px var(--bg);
+}
+.fate-poem:before {
+  content: "";
+  position: absolute;
+  inset: 0 -10%;
+  background: radial-gradient(ellipse, var(--bg), transparent 72%);
+  opacity: 0.87;
+  z-index: -1;
+}
+.fate-poem h1 {
+  font: 400 clamp(48px, min(9cqw, 17cqh), 150px)/1.09 var(--fate-serif);
+  letter-spacing: -0.065em;
+  margin: 0.07em 0;
+  position: relative;
+}
+.fate-poem h1:after {
+  content: "";
+  position: absolute;
+  top: 12%;
+  right: -0.28em;
+  width: 0.21em;
+  height: 0.29em;
+  background: linear-gradient(#ffeb99, var(--fate-gold));
+  clip-path: polygon(50% 0, 57% 43%, 100% 50%, 57% 57%, 50% 100%, 43% 57%, 0 50%, 43% 43%);
+}
+.fate-kicker,
+.fate-name {
+  display: flex;
+  align-items: center;
+  font-size: 0.79em;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+}
+.fate-kicker:before,
+.fate-kicker:after {
+  content: "";
+  height: 1px;
+  width: 4em;
+  margin: 0 1em;
+  background: linear-gradient(90deg, transparent, var(--fate-gold));
+}
+.fate-kicker:after {
+  transform: rotate(180deg);
+}
+.fate-name {
+  color: var(--fate-gold);
+  letter-spacing: 0.26em;
+}
+.fate-verse {
+  margin-top: 3.4cqh;
+  white-space: pre-line;
+}
+.fate-verse p {
+  margin: 0;
+}
+.fate-verse p + p {
+  margin-top: 2.2cqh;
+}
+.fate-verse p:last-child {
+  color: var(--accent);
+}
+[data-scene="camelot"] .fate-verse p:first-child,
+[data-scene="avalon"] .fate-verse p:last-child {
+  font-size: 1.13em;
+  font-weight: 600;
+  color: var(--accent);
+}
+[data-scene="archer"] .fate-poem {
+  width: 43%;
+  letter-spacing: 0.08em;
+}
+[data-scene="archer"] .fate-verse p:first-child {
+  font-size: 1.42em;
+  font-weight: 600;
+  color: #ffe0b9;
+  text-shadow:
+    0 2px 6px #160c0b,
+    0 0 19px #f16f3580;
+}
+[data-scene="archer"] .fate-verse p:last-child {
+  color: #ffd6bb;
+}
+.fate-poem nav {
+  display: flex;
+  margin-top: 4cqh;
+  pointer-events: auto;
+}
+.fate-poem nav button {
+  position: relative;
+  width: clamp(46px, 5cqw, 80px);
+  height: 41px;
+  padding: 14px 0 0;
+  background: transparent;
+  font: 500 clamp(12px, 1.08cqw, 16px) var(--fate-serif);
+  color: #485d77;
+  letter-spacing: 0.07em;
+}
+.fate-poem nav button:before {
+  content: "";
+  height: 1px;
+  position: absolute;
+  top: 6px;
+  left: 0;
+  right: 0;
+  background: #b59150a8;
+}
+.fate-poem nav button:first-child:before {
+  left: 50%;
+}
+.fate-poem nav button:last-child:before {
+  right: 50%;
+}
+.fate-poem nav button:after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  position: absolute;
+  top: 3px;
+  left: 50%;
+  border: 1px solid #b18c42;
+  background: #fffdf9;
+  transform: translateX(-50%) rotate(45deg);
+}
+.fate-poem nav button[aria-pressed="true"],
+.fate-poem nav button:hover {
+  color: #12488a;
+  font-weight: 700;
+}
+.fate-poem nav button[aria-pressed="true"]:after {
+  background: #1b528c;
+  outline: 1px solid #c1a367;
+  outline-offset: 2px;
+  border-color: white;
+}
+.home:has(.fate-gallery) .home-center,
+.fate-gallery :is(.fate-poem, .fate-veil, .fate-controls > *:not(.fate-expand)) {
+  display: none;
+}
+.fate-gallery .fate-film {
+  inset: 0;
+}
+.fate-home.fate-gallery .fate-art {
+  width: 100%;
+  height: 100%;
+  object-position: 50% 50%;
+  object-fit: contain;
+  mask: none;
+}
+.fate-gallery .fate-weather {
+  mask: none;
+}
+@container painting (max-width:920px) {
+  .fate-poem {
+    width: 46%;
+    padding-top: 42px;
+  }
+  .fate-kicker:before,
+  .fate-kicker:after {
+    width: 2em;
+  }
+  .fate-poem nav {
+    margin-top: 2cqh;
+  }
+  .fate-controls .home-theme-picker svg {
+    display: none;
+  }
+}
+@container painting (max-aspect-ratio: 6/5) {
+  .fate-home:not(.fate-gallery) .fate-film {
+    inset: 0 0 47%;
+  }
+  .fate-home:not(.fate-gallery) .fate-art {
+    object-position: var(--crop) 0%;
+    width: 100%;
+    mask-image: linear-gradient(black 75%, transparent);
+  }
+  .fate-home:not(.fate-gallery) .fate-veil {
+    display: none;
+  }
+  .fate-home .fate-poem {
+    width: 100%;
+    top: 48%;
+    height: 52%;
+    padding: 0;
+    line-height: 1.45;
+    font-size: clamp(12px, 2.15cqh, 19px);
+  }
+  .fate-poem h1 {
+    font-size: 7cqh;
+  }
+  .fate-verse {
+    margin-top: 1cqh;
+  }
+  .fate-verse p + p {
+    margin-top: 1cqh;
+  }
+  .fate-poem nav button {
+    height: 32px;
+    width: 14cqw;
+  }
+}
+@container painting (max-height:440px) {
+  .fate-poem {
+    padding-top: 40px;
+    line-height: 1.4;
+    font-size: clamp(11px, 3.5cqh, 14px);
+  }
+  .fate-kicker {
+    display: none;
+  }
+  .fate-verse p + p,
+  .fate-verse,
+  .fate-poem nav {
+    margin-top: 1.4cqh;
+  }
+  .fate-poem h1 {
+    font-size: 13cqh;
+  }
+  .fate-poem nav button {
+    height: 29px;
+    font-size: 11px;
+  }
+}
+@container painting (max-height:295px) {
+  .fate-poem h1 {
+    display: block;
+    font-size: 13cqh;
+  }
+  .fate-name {
+    display: none;
+  }
+  .fate-poem {
+    overflow: auto;
+    justify-content: safe center;
+  }
+}
+@container painting (max-width:510px) {
+  .fate-controls {
+    top: 6px;
+    left: 4px;
+    gap: 2px;
+  }
+  .fate-controls > button,
+  .fate-controls .home-theme-picker button {
+    font-size: 11px;
+    padding: 4px;
+  }
+}
+
+:root[data-theme^="fate-"] .home-composer .composer-input:placeholder-shown {
+  height: clamp(46px, 8cqh, 80px) !important;
+}
+@container painting (max-height:335px) {
+  .fate-home:not(.fate-gallery) .fate-film {
+    inset: 0 0 -7%;
+  }
+  .fate-home:not(.fate-gallery) .fate-art {
+    width: min(94%, 187cqh);
+  }
+  .fate-home .fate-poem {
+    width: 45%;
+    top: 0;
+    height: 100%;
+    padding-top: 39px;
+  }
+  .fate-poem nav button {
+    height: 27px;
+    width: 7.8cqw;
+  }
+}

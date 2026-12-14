@@ -5,6 +5,7 @@ import {
   IconBlueprint, IconCheck, IconKidHat, IconNyankoCat, IconOldSword, IconPrism, IconStarlight, IconTwinSwords,
 } from "./icons";
 import "./ThemePicker.css";
+import "./fate/palette.css";
 
 function WorldlineIcon() {
   return (
@@ -17,7 +18,7 @@ function WorldlineIcon() {
 
 const seriesIcons = {
   classic: IconPrism, xuandi: IconOldSword, zhaolie: IconTwinSwords,
-  natsume: IconNyankoCat, conan: IconKidHat, steins: WorldlineIcon,
+  natsume: IconNyankoCat, conan: IconKidHat, steins: WorldlineIcon, fate: IconTwinSwords,
 };
 
 export function ThemeGallery() {

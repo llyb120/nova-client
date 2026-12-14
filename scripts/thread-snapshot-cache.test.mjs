@@ -426,10 +426,12 @@ test("createThreadOptimistic 创建完成前用户已切走时，不缓存空快
   const created = deferred();
   const remembered = [];
   const sent = [];
-  const state = { currentId: null, items: [], running: {}, threads: [] };
+  const bound = [];
+  const state = { fateChapter: 2, currentId: null, items: [], running: {}, threads: [] };
   const noop = () => {};
   const deps = {
     state,
+    rememberChapter: (id, chapter) => bound.push([id, chapter]),
     isSupportedAgentKind: () => true,
     PENDING_THREAD_PREFIX: "__pending__",
     optimisticHandoffs: new Map(),
@@ -463,9 +465,11 @@ test("createThreadOptimistic 创建完成前用户已切走时，不缓存空快
   assert.ok(state.currentId.startsWith("__pending__"));
   // 后端返回前用户切去了其他会话
   state.currentId = "other-thread";
+  state.fateChapter = 4;
   created.resolve({ id: "new-1", title: "", cwd: "/repo", agentKind: "lyra", items: [], updatedAt: 1000 });
   await new Promise((resolve) => setImmediate(resolve));
 
+  assert.deepEqual(bound, [["new-1", 2]], "创建成功时应绑定提交时的场景");
   assert.deepEqual(remembered, [], "切走后不能把新会话的空 items 写进缓存");
   assert.deepEqual(sent, [{ id: "new-1", text: "hello", images: [] }]);
 });
