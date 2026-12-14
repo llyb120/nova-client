@@ -223,9 +223,15 @@ fn outcome(
     let mut images = Vec::new();
     let observed = data
         .get("observation")
+        .and_then(|v| v.get("state").filter(|s| s.is_object()).or(Some(v)))
         .filter(|v| v.is_object())
         .unwrap_or(&data);
-    let field = |key: &str| observed.get(key).unwrap_or(&args[key]);
+    let field = |key: &str| {
+        observed
+            .get(key)
+            .or_else(|| data.get(key))
+            .unwrap_or(&args[key])
+    };
     // Zoom crops are loose read-only details: omit `frameStream` so they stay inline
     // and never evict the full window screenshot from `ephemeral_tail`.
     let frame_stream = (tool != "zoom").then(|| {
@@ -275,13 +281,29 @@ fn outcome(
                     Some(path)
                 });
                 if let Some(path) = saved {
+                    let is_tail_zoom = tool == "run_steps"
+                        && !images.is_empty()
+                        && data["reads"]
+                            .as_array()
+                            .is_some_and(|r| r.iter().any(|item| item["tool"] == "zoom"));
                     let mut meta = json!({
                         "path": path,
                         "mimeType": mime,
-                        "imageId": observed["capture_id"],
                     });
-                    if let Some(ref stream) = frame_stream {
-                        meta["frameStream"] = json!(stream);
+                    if images.is_empty() {
+                        if let Some(id) = observed
+                            .get("capture_id")
+                            .or_else(|| data.get("capture_id"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            meta["imageId"] = json!(id);
+                        }
+                    }
+                    if !is_tail_zoom {
+                        if let Some(ref stream) = frame_stream {
+                            meta["frameStream"] = json!(stream);
+                        }
                     }
                     if let Some((w, h)) = dims {
                         meta["pixelWidth"] = json!(w);
@@ -320,7 +342,7 @@ fn outcome(
             "next_call",
             "ok",
         ] {
-            if let Some(value) = data.get(key) {
+            if let Some(value) = data.get(key).or_else(|| observed.get(key)) {
                 meta.insert(key.into(), value.clone());
             }
         }
@@ -644,6 +666,54 @@ mod tests {
         assert!(!z.is_error);
         let zdetails = z.details.unwrap();
         assert!(zdetails["images"][0].get("frameStream").is_none());
+        assert!(zdetails["images"][0].get("imageId").is_none());
+    }
+
+    #[test]
+    fn run_steps_observation_state_populates_image_id_snapshot_and_owned_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = outcome(
+            "run_steps",
+            json!({
+                "content": [
+                    {"type": "text", "text": "run_steps: 1/1 steps ok"},
+                    {"type": "image", "mimeType": "image/png", "data": "AQID"}
+                ],
+                "structuredContent": {
+                    "ok": true,
+                    "executed": 1,
+                    "total": 1,
+                    "failed_step": null,
+                    "observation": {
+                        "ok": true,
+                        "tool": "get_window_state",
+                        "summary": "no change since s00000001",
+                        "state": {
+                            "app_name": "WXWork.exe",
+                            "pid": 12752,
+                            "window_id": 329702,
+                            "snapshot_id": "s00000002",
+                            "capture_id": "capture_abc_0001",
+                            "owned_windows": [{"window_id": 38406744, "title": ""}]
+                        }
+                    }
+                }
+            }),
+            Some(dir.path()),
+            &json!({"steps": [{"tool": "click", "args": {"x": 10, "y": 20}}]}),
+            false,
+        );
+        assert!(!r.is_error);
+        let details = r.details.unwrap();
+        assert_eq!(details["snapshotId"], "s00000002");
+        assert_eq!(details["windowId"], 329702);
+        assert_eq!(details["images"][0]["imageId"], "capture_abc_0001");
+        assert_eq!(details["images"][0]["frameStream"], "cua:12752:329702");
+        let header: Value = serde_json::from_str(r.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(header["capture_id"], "capture_abc_0001");
+        assert_eq!(header["snapshot_id"], "s00000002");
+        assert_eq!(header["owned_windows"][0]["window_id"], 38406744);
+        assert_eq!(header["ok"], true);
     }
 
     #[test]
