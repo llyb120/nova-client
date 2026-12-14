@@ -1034,6 +1034,25 @@ fn bind_tab(state: &EngineState, skey: &str, tag: &str, headless_epoch: u64) {
     );
 }
 
+fn bound_tab_for(
+    state: &EngineState,
+    skey: &str,
+    current_headless_epoch: Option<u64>,
+) -> Option<String> {
+    let active = state.active_tabs.lock().unwrap();
+    let binding = active.get(skey)?;
+    if let Some(cur_ep) = current_headless_epoch {
+        if binding.tag.starts_with('H')
+            && binding.headless_epoch != 0
+            && cur_ep != 0
+            && binding.headless_epoch != cur_ep
+        {
+            return None;
+        }
+    }
+    Some(binding.tag.clone())
+}
+
 fn resolve_tab(
     state: &EngineState,
     skey: &str,
@@ -1481,13 +1500,19 @@ fn recover_stale_tab(
 
 async fn fetch_live_tabs(
     app: &AppHandle,
+    state: &EngineState,
+    skey: &str,
+    owner: &str,
     headless: bool,
+    current_headless_epoch: Option<u64>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<TabInfo>, String> {
     if headless {
-        return Ok(cdp_direct::current_client(app)
-            .map(|c| c.list_tabs())
-            .unwrap_or_default());
+        let Some(client) = cdp_direct::current_client(app) else {
+            return Ok(Vec::new());
+        };
+        let preferred = bound_tab_for(state, skey, current_headless_epoch);
+        return Ok(cdp_direct::list_tabs_for_owner(app, &client, owner, preferred.as_deref()));
     }
     let res = ext_ws::request_cancellable(app, "tabs", json!({}), cancelled).await?;
     serde_json::from_value(res["tabs"].clone()).map_err(|e| format!("无法解析 Chrome 标签列表：{e}"))
@@ -1506,13 +1531,18 @@ async fn resolve_or_auto_bind_tab(
     cancelled: Option<&AtomicBool>,
 ) -> Result<String, String> {
     match resolve_tab(state, skey, explicit, current_headless_epoch) {
-        Ok(tag) => Ok(tag),
+        Ok(tag) => {
+            if headless {
+                cdp_direct::verify_headless_tab_access(app, owner, &tag)?;
+            }
+            Ok(tag)
+        }
         Err(err) => {
             let omitted = explicit.map(str::trim).is_none_or(str::is_empty);
             if !allow_auto_bind || !omitted || !err.starts_with("尚未绑定标签页") {
                 return Err(err);
             }
-            let live_tabs = fetch_live_tabs(app, headless, cancelled).await?;
+            let live_tabs = fetch_live_tabs(app, state, skey, owner, headless, current_headless_epoch, cancelled).await?;
             if let Some(picked) = pick_auto_bind_tab(&live_tabs) {
                 let ep = if headless {
                     current_headless_epoch.unwrap_or(0)
@@ -1522,6 +1552,7 @@ async fn resolve_or_auto_bind_tab(
                 bind_tab(state, skey, &picked.tag, ep);
                 if headless {
                     cdp_direct::claim_tab(app, owner, &picked.tag);
+                    cdp_direct::mark_active_tab(app, owner, &picked.tag);
                 }
                 return Ok(picked.tag.clone());
             }
@@ -1555,7 +1586,8 @@ async fn try_recover_stale_tab(
     let prev_url = state
         .get_snapshot(&format!("{skey}:{stale_tag}"))
         .map(|s| s.url);
-    let Ok(live_tabs) = fetch_live_tabs(app, headless, cancelled).await else {
+    let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
+    let Ok(live_tabs) = fetch_live_tabs(app, state, skey, owner, headless, cur_epoch, cancelled).await else {
         return Err(err);
     };
     match recover_stale_tab(stale_tag, prev_url.as_deref(), &live_tabs, allow_auto_resolve) {
@@ -1568,6 +1600,7 @@ async fn try_recover_stale_tab(
             bind_tab(state, skey, &new_tag, ep);
             if headless {
                 cdp_direct::claim_tab(app, owner, &new_tag);
+                cdp_direct::mark_active_tab(app, owner, &new_tag);
             }
             state.migrate_snapshot(
                 &format!("{skey}:{stale_tag}"),
@@ -1895,14 +1928,15 @@ async fn exec_tabs<L>(
                 state.active_tabs.lock().unwrap().retain(|_, b| {
                     !(b.tag.starts_with('H') && b.headless_epoch != 0 && b.headless_epoch != epoch)
                 });
-                let all_tabs = client.list_tabs();
+                let preferred = bound_tab_for(state, skey, Some(epoch));
+                let all_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, preferred.as_deref());
                 if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     let prev_url = state.get_snapshot(&format!("{skey}:{q}")).map(|s| s.url);
                     let filtered = filter_tabs_with_query(&all_tabs, q, prev_url.as_deref());
                     if filtered.tabs.len() == 1 && filtered.tabs[0].controllable {
                         let tag = filtered.tabs[0].tag.clone();
                         bind_tab(state, skey, &tag, epoch);
-                        cdp_direct::claim_tab(app, owner, &tag);
+                        cdp_direct::mark_active_tab(app, owner, &tag);
                         if let Some(ref old_q) = filtered.rebound_from {
                             state.migrate_snapshot(&format!("{skey}:{old_q}"), &format!("{skey}:{tag}"));
                         }
@@ -1936,7 +1970,9 @@ async fn exec_tabs<L>(
                 let tag = tab.tag.clone();
                 bind_tab(state, skey, &tag, epoch);
                 cdp_direct::claim_tab(app, owner, &tag);
-                let mut out = json!({ "tab": tag, "tabs": compact_tabs(&client.list_tabs()) });
+                cdp_direct::mark_active_tab(app, owner, &tag);
+                let session_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, Some(&tag));
+                let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
                 let view_res = if with_view && !url.eq_ignore_ascii_case("about:blank") {
                     Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
                 } else {
@@ -1955,18 +1991,55 @@ async fn exec_tabs<L>(
                 Ok(out)
             }
             "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
-                let mut tag = resolve_or_auto_bind_tab(
+                let explicit_tab = args["tab"].as_str();
+                let resolved = resolve_or_auto_bind_tab(
                     app,
                     state,
                     skey,
                     owner,
                     true,
-                    args["tab"].as_str(),
+                    explicit_tab,
                     Some(epoch),
                     action != "close",
                     cancelled,
                 )
-                .await?;
+                .await;
+                let mut tag = match resolved {
+                    Ok(t) => t,
+                    // Headless session calling `goto(url)` before owning any tab opens its own
+                    // fresh tab instead of failing or hijacking another session's active tab.
+                    Err(err)
+                        if action == "goto"
+                            && explicit_tab.map(str::trim).is_none_or(str::is_empty)
+                            && err.starts_with("尚未绑定标签页") =>
+                    {
+                        let url = args["url"].as_str().ok_or("goto 需要 url")?;
+                        let tab = client.open_tab(url).await?;
+                        let tag = tab.tag.clone();
+                        bind_tab(state, skey, &tag, epoch);
+                        cdp_direct::claim_tab(app, owner, &tag);
+                        cdp_direct::mark_active_tab(app, owner, &tag);
+                        let session_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, Some(&tag));
+                        let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
+                        let view_res = if with_view {
+                            Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        if let Some(res) = view_res {
+                            match res {
+                                Ok(raw) => {
+                                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
+                                    merge_object(&mut out, formatted);
+                                }
+                                Err(e) => out["viewError"] = json!(e),
+                            }
+                        }
+                        return Ok(out);
+                    }
+                    Err(err) => return Err(err),
+                };
                 let mut retried = false;
                 loop {
                     let op_res = match action {
@@ -2004,11 +2077,14 @@ async fn exec_tabs<L>(
                 if action == "close" {
                     state.active_tabs.lock().unwrap().retain(|k, b| !(k == skey && b.tag == tag));
                     state.snapshots.lock().unwrap().remove(&format!("{skey}:{tag}"));
-                    return Ok(json!({ "closed": tag, "tabs": compact_tabs(&client.list_tabs()) }));
+                    cdp_direct::release_tab(app, &tag);
+                    let remaining = cdp_direct::list_tabs_for_owner(app, &client, owner, None);
+                    return Ok(json!({ "closed": tag, "tabs": compact_tabs(&remaining) }));
                 }
                 bind_tab(state, skey, &tag, epoch);
-                cdp_direct::claim_tab(app, owner, &tag);
-                let mut out = json!({ "tab": tag, "tabs": compact_tabs(&client.list_tabs()) });
+                cdp_direct::mark_active_tab(app, owner, &tag);
+                let session_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, Some(&tag));
+                let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
                 let view_res = if with_view {
                     Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
                 } else {
@@ -2262,10 +2338,14 @@ async fn exec_view(
             let _guard = tab_mutex.lock().await;
             if headless {
                 let client = cdp_direct::ensure_headless(app).await?;
+                cdp_direct::verify_headless_tab_access(app, owner, &tag)?;
                 let epoch = cdp_direct::headless_epoch(app);
-                bind_tab(state, skey, &tag, epoch);
-                cdp_direct::claim_tab(app, owner, &tag);
-                client.view_cancellable(&tag, &opts, cancelled).await
+                let res = client.view_cancellable(&tag, &opts, cancelled).await;
+                if res.is_ok() {
+                    bind_tab(state, skey, &tag, epoch);
+                    cdp_direct::mark_active_tab(app, owner, &tag);
+                }
+                res
             } else {
                 ext_ws::request_with_binary_cancellable(
                     app,
@@ -2330,9 +2410,13 @@ async fn dispatch_act_rpc(
 ) -> Result<RawActResult, String> {
     if headless {
         let client = cdp_direct::ensure_headless(app).await?;
-        bind_tab(state, skey, tag, cdp_direct::headless_epoch(app));
-        cdp_direct::claim_tab(app, owner, tag);
-        client.act_with_options(tag, chunk, root, v_opts, expect_st, cancelled).await
+        cdp_direct::verify_headless_tab_access(app, owner, tag)?;
+        let res = client.act_with_options(tag, chunk, root, v_opts, expect_st, cancelled).await;
+        if res.is_ok() {
+            bind_tab(state, skey, tag, cdp_direct::headless_epoch(app));
+            cdp_direct::mark_active_tab(app, owner, tag);
+        }
+        res
     } else {
         let mut payload = json!({ "tabTag": tag, "steps": chunk, "background": is_background });
         if let Some(vo) = v_opts {
@@ -2693,13 +2777,19 @@ async fn exec_act<L>(
         .then(|| detect_chrome_handoff(fg_before.as_ref(), fg_after.as_ref(), std::process::id()))
         .flatten();
 
+    // Claim every popup tab spawned by this session's action so none can leak or orphan.
+    if headless {
+        for opened in &act_res.opened_tabs {
+            cdp_direct::claim_tab(app, owner, &opened.tag);
+        }
+    }
     // If a single controllable popup tab opened, automatically bind the session to it!
     let final_tag = if act_res.opened_tabs.len() == 1 && act_res.opened_tabs[0].controllable {
         let new_tag = act_res.opened_tabs[0].tag.clone();
         let epoch = if headless { cdp_direct::headless_epoch(app) } else { 0 };
         bind_tab(state, skey, &new_tag, epoch);
         if headless {
-            cdp_direct::claim_tab(app, owner, &new_tag);
+            cdp_direct::mark_active_tab(app, owner, &new_tag);
         }
         new_tag
     } else {
@@ -3075,10 +3165,9 @@ async fn exec_eval(
             let _guard = tab_mutex.lock().await;
             if headless {
                 let client = cdp_direct::ensure_headless(app).await?;
+                cdp_direct::verify_headless_tab_access(app, owner, &tag)?;
                 let epoch = cdp_direct::headless_epoch(app);
-                bind_tab(state, skey, &tag, epoch);
-                cdp_direct::claim_tab(app, owner, &tag);
-                client
+                let out = client
                     .eval_with_options(&tag, code, frame_id, element_id, with_view, cancelled)
                     .await
                     .map(|mut res| {
@@ -3088,7 +3177,12 @@ async fn exec_eval(
                             .and_then(|o| o.remove("rawView"))
                             .and_then(|v| serde_json::from_value::<RawView>(v).ok());
                         (res, raw_opt)
-                    })
+                    });
+                if out.is_ok() {
+                    bind_tab(state, skey, &tag, epoch);
+                    cdp_direct::mark_active_tab(app, owner, &tag);
+                }
+                out
             } else {
                 let mut payload = json!({ "tabTag": tag, "code": code, "withView": with_view });
                 if let Some(fid) = frame_id {
@@ -3199,7 +3293,7 @@ async fn exec_debug(
             let _guard = tab_mutex.lock().await;
             if headless {
                 let client = cdp_direct::ensure_headless(app).await?;
-                cdp_direct::claim_tab(app, owner, &tag);
+                cdp_direct::verify_headless_tab_access(app, owner, &tag)?;
                 client
                     .debug(
                         &tag,

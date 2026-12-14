@@ -37,6 +37,7 @@ pub async fn headless_browser_control(
     if !cdp_direct::session_tags(&app, &thread_id).contains(&tab_tag) {
         return Err("该标签不属于当前会话，请刷新面板".into());
     }
+    cdp_direct::mark_active_tab_for_thread(&app, &thread_id, &tab_tag);
     let parsed: cdp_direct::ManualBrowserAction =
         serde_json::from_value(action).map_err(|error| format!("无效的操作：{error}"))?;
     let client = cdp_direct::current_client(&app).ok_or("无头浏览器未启动")?;
@@ -321,11 +322,17 @@ pub async fn headless_browser_view(
 
     let mut chosen = tab_tag.filter(|tag| list.iter().any(|t| t["tag"] == *tag));
     if chosen.is_none() {
-        chosen = list
-            .iter()
-            .find(|t| t["active"] == true)
-            .and_then(|t| t["tag"].as_str().map(str::to_string))
-            .or_else(|| list.first().and_then(|t| t["tag"].as_str().map(str::to_string)));
+        let thread_active = thread_id
+            .as_deref()
+            .and_then(|id| cdp_direct::active_tab_for_thread(&app, id));
+        chosen = thread_active
+            .filter(|tag| list.iter().any(|t| t["tag"] == *tag))
+            .or_else(|| {
+                list.iter()
+                    .find(|t| t["active"] == true)
+                    .and_then(|t| t["tag"].as_str().map(str::to_string))
+            })
+            .or_else(|| list.last().and_then(|t| t["tag"].as_str().map(str::to_string)));
     }
     let Some(tag) = chosen else {
         return Ok(json!({

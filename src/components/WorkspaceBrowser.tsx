@@ -526,7 +526,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
       if (disposed) return;
       const p = e.payload;
       if (!p?.tabTag || !p?.image) return;
-      if (p.threadId && p.threadId !== props.threadId) return;
+      if (p.threadId !== props.threadId) return;
       lastLiveFrameAt = Date.now();
       setLiveFrame({ tabTag: p.tabTag, image: p.image });
       // New tab or cold state observed via live stream: sync tab list metadata once.
@@ -540,7 +540,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
     // 手动导航（回退/前往/跳转）后标签地址变了：更新顶部标签与地址栏。
     void listen<{ threadId?: string | null }>("headless:manual", (e) => {
       if (disposed) return;
-      if (e.payload?.threadId && e.payload.threadId !== props.threadId) return;
+      if (e.payload?.threadId !== props.threadId) return;
       refresh();
     }).then((fn) => {
       if (disposed) fn();

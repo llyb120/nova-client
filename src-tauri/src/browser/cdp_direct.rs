@@ -839,6 +839,10 @@ impl CdpClient {
         }
     }
 
+    pub(crate) fn has_tab(&self, tag: &str) -> bool {
+        self.inner.tag_to_target.lock().unwrap().contains_key(tag)
+    }
+
     fn resolve_target_id(&self, tag: &str) -> Result<String, String> {
         self.inner
             .tag_to_target
@@ -5618,10 +5622,16 @@ fn collect_child_frames_with_map(
 }
 
 fn upsert_target(inner: &CdpInner, info: &Value) -> String {
+    upsert_target_with_meta(inner, info).0
+}
+
+fn upsert_target_with_meta(inner: &CdpInner, info: &Value) -> (String, bool, Option<String>) {
     if info["type"].as_str() != Some("page") {
-        return String::new();
+        return (String::new(), false, None);
     }
-    let Some(target_id) = info["targetId"].as_str() else { return String::new() };
+    let Some(target_id) = info["targetId"].as_str() else {
+        return (String::new(), false, None);
+    };
     let mut targets = inner.targets.lock().unwrap();
     if let Some(existing) = targets.get_mut(target_id) {
         if let Some(title) = info["title"].as_str() {
@@ -5630,8 +5640,12 @@ fn upsert_target(inner: &CdpInner, info: &Value) -> String {
         if let Some(url) = info["url"].as_str() {
             existing.url = url.to_string();
         }
-        return existing.tag.clone();
+        return (existing.tag.clone(), false, None);
     }
+    let opener_id = info["openerId"].as_str().map(str::to_string);
+    let opener_tag = opener_id
+        .as_deref()
+        .and_then(|oid| targets.get(oid).map(|t| t.tag.clone()));
     let n = inner.next_tag.fetch_add(1, Ordering::Relaxed);
     let tag = format!("H{n}");
     targets.insert(
@@ -5641,18 +5655,21 @@ fn upsert_target(inner: &CdpInner, info: &Value) -> String {
             tag: tag.clone(),
             title: info["title"].as_str().unwrap_or_default().to_string(),
             url: info["url"].as_str().unwrap_or_default().to_string(),
-            opener_id: info["openerId"].as_str().map(str::to_string),
+            opener_id,
             created_at: Instant::now(),
         },
     );
     inner.tag_to_target.lock().unwrap().insert(tag.clone(), target_id.to_string());
-    tag
+    (tag, true, opener_tag)
 }
 
-fn remove_target(inner: &CdpInner, target_id: &str) {
-    if let Some(removed) = inner.targets.lock().unwrap().remove(target_id) {
+fn remove_target(inner: &CdpInner, target_id: &str) -> Option<String> {
+    let removed_tag = if let Some(removed) = inner.targets.lock().unwrap().remove(target_id) {
         inner.tag_to_target.lock().unwrap().remove(&removed.tag);
-    }
+        Some(removed.tag)
+    } else {
+        None
+    };
     if let Some(sid) = inner.target_sessions.lock().unwrap().remove(target_id) {
         inner.sessions.lock().unwrap().remove(&sid);
         inner.child_to_tab.lock().unwrap().retain(|_, root| root != &sid);
@@ -5661,6 +5678,7 @@ fn remove_target(inner: &CdpInner, target_id: &str) {
             *sc = None;
         }
     }
+    removed_tag
 }
 
 fn hash_str_fast(s: &str) -> u64 {
@@ -5740,11 +5758,19 @@ fn finalize_headless_download_path(download_dir: &Path, guid: &str, suggested: &
 fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params: &Value) {
     match method {
         "Target.targetCreated" | "Target.targetInfoChanged" => {
-            upsert_target(inner, &params["targetInfo"]);
+            let (tag, is_new, opener_tag) = upsert_target_with_meta(inner, &params["targetInfo"]);
+            if is_new && !tag.is_empty() {
+                if let (Some(app), Some(opener)) = (&inner.app, opener_tag) {
+                    inherit_opener_owner(app, &opener, &tag);
+                }
+            }
         }
         "Target.targetDestroyed" => {
             if let Some(tid) = params["targetId"].as_str() {
-                remove_target(inner, tid);
+                let removed_tag = remove_target(inner, tid);
+                if let (Some(app), Some(tag)) = (&inner.app, removed_tag) {
+                    release_tab(app, &tag);
+                }
                 inner.target_notify.notify_waiters();
             }
         }
@@ -6270,6 +6296,9 @@ pub(crate) struct HeadlessManager {
     threads: Mutex<HashMap<String, Vec<String>>>,
     headed_threads: Mutex<HashSet<String>>,
     tabs: Mutex<Vec<(String, String)>>,
+    /// Per-thread active headless tab tag so background/foreground sessions never clobber
+    /// each other's active tab selection via the single process-global `CdpInner.active_tag`.
+    active_by_thread: Mutex<HashMap<String, String>>,
     last_used: Mutex<Instant>,
 }
 
@@ -6290,6 +6319,7 @@ pub(crate) fn init_headless(app: &AppHandle) {
         threads: Mutex::new(HashMap::new()),
         headed_threads: Mutex::new(HashSet::new()),
         tabs: Mutex::new(Vec::new()),
+        active_by_thread: Mutex::new(HashMap::new()),
         last_used: Mutex::new(Instant::now()),
     });
     let reclaimer = app.clone();
@@ -6348,6 +6378,7 @@ pub(crate) fn stop_headless(app: &AppHandle) {
         let _ = child.wait();
     }
     mgr.tabs.lock().unwrap().clear();
+    mgr.active_by_thread.lock().unwrap().clear();
     *mgr.failure.lock().unwrap() = None;
     *mgr.last_cookie_sync.lock().unwrap() = None;
     mgr.synced_storage_origins.lock().unwrap().clear();
@@ -6402,28 +6433,288 @@ fn headed_owner_is_scoped_to_cli_session_and_its_children() {
     assert!(!headed_owner(&headed, &threads, "session2"));
 }
 
+/// Resolves the ownership scope (all root prefixes belonging to the same thread) for `owner`.
+/// Unifies parent sessions, their subagents, and manual `"ui:{thread_id}"` tabs within one
+/// thread while keeping distinct threads strictly isolated.
+fn owner_scope_roots(threads: &HashMap<String, Vec<String>>, owner: &str) -> (Option<String>, Vec<String>) {
+    if let Some((tid, roots)) = threads.iter().find(|(_, roots)| owned_by(roots, owner)) {
+        return (Some(tid.clone()), roots.clone());
+    }
+    (None, vec![owner.to_string()])
+}
+
+/// Pure ownership classification for headless tabs against a session's `my_roots`:
+/// - `Ok(true)`  -> `tag` is owned by this session (same thread/roots)
+/// - `Ok(false)` -> `tag` is currently unowned
+/// - `Err(other)` -> `tag` is owned by a different session (`other`)
+fn check_tab_owner_for_roots(
+    my_roots: &[String],
+    tabs: &[(String, String)],
+    tag: &str,
+) -> Result<bool, String> {
+    let Some((_, existing_owner)) = tabs.iter().find(|(t, _)| t == tag) else {
+        return Ok(false);
+    };
+    if owned_by(my_roots, existing_owner) {
+        Ok(true)
+    } else {
+        Err(existing_owner.clone())
+    }
+}
+
+/// Pure access check combining `check_tab_owner_for_roots` with live-tab status.
+fn verify_tab_access_in(
+    my_roots: &[String],
+    tabs: &[(String, String)],
+    tag: &str,
+    is_live: bool,
+) -> Result<(), String> {
+    match check_tab_owner_for_roots(my_roots, tabs, tag) {
+        Ok(true) => Ok(()),
+        Err(_) => Err(format!(
+            "标签 {tag} 属于其他会话，当前会话无权操作；请调用 browser_tabs(action=\"list\") 查看本会话标签，或 browser_tabs(action=\"open\", url=...) 新建标签页"
+        )),
+        Ok(false) => {
+            if is_live {
+                Err(format!(
+                    "标签 {tag} 不属于当前会话；请调用 browser_tabs(action=\"open\", url=...) 打开新标签页，或 browser_tabs(action=\"list\") 查看本会话标签"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Filters a headless Chrome process's full tab list to ONLY tabs owned by `owner`'s session,
+/// and computes per-session `active` from `preferred_active` (session-scoped) instead of the
+/// process-global `CdpInner.active_tag`.
+fn filter_tabs_for_owner_in(
+    my_roots: &[String],
+    owned_tabs: &[(String, String)],
+    all_tabs: Vec<TabInfo>,
+    preferred_active: Option<&str>,
+) -> Vec<TabInfo> {
+    let my_tags: HashSet<&str> = owned_tabs
+        .iter()
+        .filter(|(_, tab_owner)| owned_by(my_roots, tab_owner))
+        .map(|(tag, _)| tag.as_str())
+        .collect();
+    let mut out: Vec<TabInfo> = all_tabs
+        .into_iter()
+        .filter(|t| my_tags.contains(t.tag.as_str()))
+        .collect();
+    let has_preferred = preferred_active.is_some_and(|pref| out.iter().any(|t| t.tag == pref));
+    if has_preferred {
+        for t in &mut out {
+            t.active = Some(t.tag.as_str()) == preferred_active;
+        }
+    } else if !out.iter().any(|t| t.active) {
+        if let Some(last) = out.last_mut() {
+            last.active = true;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn headless_session_tab_isolation_blocks_cross_session_hijack_and_unifies_manual_tabs() {
+    let sep = std::path::MAIN_SEPARATOR;
+    let arch_a = format!("data{sep}tool-results{sep}sess-a");
+    let sub_a = format!("{arch_a}{sep}agents{sep}child-1");
+    let arch_b = format!("data{sep}tool-results{sep}sess-b");
+    let ui_b = "ui:thread-b".to_string();
+
+    let threads = HashMap::from([
+        ("thread-a".into(), vec![arch_a.clone()]),
+        // User opened manual tab in B before Lyra ran, then Lyra started on thread-b:
+        ("thread-b".into(), vec![ui_b.clone(), arch_b.clone()]),
+    ]);
+    // H1 = unowned Chrome bootstrap about:blank
+    // H2 = B's manually opened tab (overwrote process-global active_tag -> active: true!)
+    // H3 = A's tab (active: false because B touched global active_tag)
+    let owned_tabs = vec![
+        ("H2".into(), ui_b.clone()),
+        ("H3".into(), arch_a.clone()),
+    ];
+    let mk = |tag: &str, active: bool, url: &str| TabInfo {
+        tag: tag.into(),
+        title: tag.into(),
+        url: url.into(),
+        active,
+        incognito: false,
+        loading: false,
+        controllable: true,
+        opener_tag: None,
+    };
+    let all_tabs = vec![
+        mk("H1", false, "about:blank"),
+        mk("H2", true, "https://site-b.example/"),
+        mk("H3", false, "https://site-a.example/"),
+    ];
+
+    // 1. Session A sees ONLY H3 (active: true even though global active_tag is H2!), never H1 or H2.
+    let (_, roots_a) = owner_scope_roots(&threads, &arch_a);
+    let a_tabs = filter_tabs_for_owner_in(&roots_a, &owned_tabs, all_tabs.clone(), None);
+    assert_eq!(a_tabs.len(), 1);
+    assert_eq!(a_tabs[0].tag, "H3");
+    assert!(a_tabs[0].active);
+
+    // 2. Session A's subagent shares Thread A's scope and still cannot access B's H2 or unowned H1.
+    let (_, roots_sub_a) = owner_scope_roots(&threads, &sub_a);
+    assert!(verify_tab_access_in(&roots_sub_a, &owned_tabs, "H3", true).is_ok());
+    assert!(verify_tab_access_in(&roots_sub_a, &owned_tabs, "H2", true).unwrap_err().contains("其他会话"));
+    assert!(verify_tab_access_in(&roots_sub_a, &owned_tabs, "H1", true).unwrap_err().contains("不属于当前会话"));
+    // Closed/non-existent tab passes through for normal stale-tab recovery.
+    assert!(verify_tab_access_in(&roots_sub_a, &owned_tabs, "H99", false).is_ok());
+
+    // 3. Session B's AI shares Thread B's manually opened `ui:thread-b` tab H2, never sees A's H3!
+    let all_tabs_a_active = vec![
+        mk("H1", false, "about:blank"),
+        mk("H2", false, "https://site-b.example/"),
+        mk("H3", true, "https://site-a.example/"),
+    ];
+    let (_, roots_b) = owner_scope_roots(&threads, &arch_b);
+    let b_tabs = filter_tabs_for_owner_in(&roots_b, &owned_tabs, all_tabs_a_active, None);
+    assert_eq!(b_tabs.len(), 1);
+    assert_eq!(b_tabs[0].tag, "H2");
+    assert!(b_tabs[0].active, "B's own manual tab must remain active even when A overwrote global active_tag");
+    assert!(verify_tab_access_in(&roots_b, &owned_tabs, "H2", true).is_ok());
+    assert!(verify_tab_access_in(&roots_b, &owned_tabs, "H3", true).unwrap_err().contains("其他会话"));
+
+    // 4. Brand-new unbound Session C sees zero tabs (cannot auto-bind to B's H2 or bootstrap H1!).
+    let (_, roots_c) = owner_scope_roots(&threads, "data\\tool-results\\sess-c");
+    let c_tabs = filter_tabs_for_owner_in(&roots_c, &owned_tabs, all_tabs, None);
+    assert!(c_tabs.is_empty());
+}
+
+pub(crate) fn list_tabs_for_owner(
+    app: &AppHandle,
+    client: &CdpClient,
+    owner: &str,
+    preferred_active: Option<&str>,
+) -> Vec<TabInfo> {
+    let all_tabs = client.list_tabs();
+    let Some(mgr) = app.try_state::<HeadlessManager>() else {
+        return all_tabs;
+    };
+    let (thread_id, my_roots) = {
+        let threads = mgr.threads.lock().unwrap();
+        owner_scope_roots(&threads, owner)
+    };
+    let thread_active = thread_id.as_deref().and_then(|tid| {
+        mgr.active_by_thread.lock().unwrap().get(tid).cloned()
+    });
+    let owned_tabs = mgr.tabs.lock().unwrap().clone();
+    let effective_active = preferred_active.or(thread_active.as_deref());
+    filter_tabs_for_owner_in(&my_roots, &owned_tabs, all_tabs, effective_active)
+}
+
+/// Verifies whether `owner`'s session is allowed to operate on headless tab `tag`.
+/// - Rejects any live tab owned by a DIFFERENT session or unowned bootstrap tabs (`H1` `about:blank`);
+/// - Allows dead/already-closed tags through so callers trigger normal stale-tab recovery
+///   strictly within this session's own tabs.
+pub(crate) fn verify_headless_tab_access(app: &AppHandle, owner: &str, tag: &str) -> Result<(), String> {
+    let Some(mgr) = app.try_state::<HeadlessManager>() else {
+        return Ok(());
+    };
+    let (_, my_roots) = {
+        let threads = mgr.threads.lock().unwrap();
+        owner_scope_roots(&threads, owner)
+    };
+    let owned_tabs = mgr.tabs.lock().unwrap().clone();
+    let is_live = current_client(app).is_some_and(|c| c.has_tab(tag));
+    verify_tab_access_in(&my_roots, &owned_tabs, tag, is_live)
+}
+
+pub(crate) fn mark_active_tab(app: &AppHandle, owner: &str, tag: &str) {
+    let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
+    if let Some(tid) = thread_of(&mgr, owner) {
+        mgr.active_by_thread.lock().unwrap().insert(tid, tag.to_string());
+    }
+}
+
+pub(crate) fn mark_active_tab_for_thread(app: &AppHandle, thread_id: &str, tag: &str) {
+    let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
+    mgr.active_by_thread
+        .lock()
+        .unwrap()
+        .insert(thread_id.to_string(), tag.to_string());
+}
+
+pub(crate) fn active_tab_for_thread(app: &AppHandle, thread_id: &str) -> Option<String> {
+    let mgr = app.try_state::<HeadlessManager>()?;
+    let tag = mgr.active_by_thread.lock().unwrap().get(thread_id).cloned();
+    tag
+}
+
+pub(crate) fn release_tab(app: &AppHandle, tag: &str) {
+    let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
+    mgr.tabs.lock().unwrap().retain(|(t, _)| t != tag);
+    mgr.active_by_thread.lock().unwrap().retain(|_, v| v != tag);
+}
+
+fn inherit_opener_owner(app: &AppHandle, opener_tag: &str, new_tag: &str) {
+    let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
+    let opener_owner = mgr
+        .tabs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(t, _)| t == opener_tag)
+        .map(|(_, o)| o.clone());
+    drop(mgr);
+    if let Some(owner) = opener_owner {
+        claim_tab(app, &owner, new_tag);
+    }
+}
+
 pub(crate) fn claim_tab(app: &AppHandle, owner: &str, tag: &str) {
     let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
+    let (thread_id, my_roots) = {
+        let threads = mgr.threads.lock().unwrap();
+        owner_scope_roots(&threads, owner)
+    };
     let (added, evicted) = {
         let mut tabs = mgr.tabs.lock().unwrap();
-        if tabs.iter().any(|(t, o)| t == tag && o != owner) {
-            return;
-        }
-        let added = !tabs.iter().any(|(t, _)| t == tag);
-        if added {
+        if let Some((_, existing_owner)) = tabs.iter().find(|(t, _)| t == tag) {
+            if !owned_by(&my_roots, existing_owner) {
+                return;
+            }
+            (false, Vec::new())
+        } else {
             tabs.push((tag.to_string(), owner.to_string()));
+            let mine: Vec<String> = tabs
+                .iter()
+                .filter(|(_, o)| owned_by(&my_roots, o))
+                .map(|(t, _)| t.clone())
+                .collect();
+            let extra = mine.len().saturating_sub(TABS_PER_SESSION);
+            let evicted: Vec<String> = mine
+                .into_iter()
+                .filter(|t| t != tag)
+                .take(extra)
+                .collect();
+            if !evicted.is_empty() {
+                tabs.retain(|(t, _)| !evicted.contains(t));
+            }
+            (true, evicted)
         }
-        let mine: Vec<String> = tabs.iter().filter(|(_, o)| o == owner).map(|(t, _)| t.clone()).collect();
-        let extra = mine.len().saturating_sub(TABS_PER_SESSION);
-        let evicted: Vec<String> = mine.into_iter().take(extra).collect();
-        if !evicted.is_empty() {
-            tabs.retain(|(t, _)| !evicted.contains(t));
-        }
-        (added, evicted)
     };
+    if !evicted.is_empty() {
+        mgr.active_by_thread
+            .lock()
+            .unwrap()
+            .retain(|_, v| !evicted.contains(v));
+    }
     if added {
-        if let Some(thread_id) = thread_of(&mgr, owner) {
-            let _ = app.emit(EV_OPENED, json!({ "threadId": thread_id }));
+        if let Some(tid) = thread_id {
+            mgr.active_by_thread
+                .lock()
+                .unwrap()
+                .insert(tid.clone(), tag.to_string());
+            let _ = app.emit(EV_OPENED, json!({ "threadId": tid }));
         }
     }
     if !evicted.is_empty() {
@@ -6441,6 +6732,7 @@ pub(crate) fn claim_tab(app: &AppHandle, owner: &str, tag: &str) {
 pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
     let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
     mgr.headed_threads.lock().unwrap().remove(thread_id);
+    mgr.active_by_thread.lock().unwrap().remove(thread_id);
     let Some(roots) = mgr.threads.lock().unwrap().remove(thread_id) else { return };
     let closing: Vec<String> = {
         let mut tabs = mgr.tabs.lock().unwrap();
@@ -6558,9 +6850,7 @@ pub(crate) async fn close_manual_tab(app: &AppHandle, thread_id: &str, tag: &str
     }
     let client = current_client(app).ok_or("无头浏览器未启动")?;
     client.close_tab(tag).await?;
-    if let Some(mgr) = app.try_state::<HeadlessManager>() {
-        mgr.tabs.lock().unwrap().retain(|(t, _)| t != tag);
-    }
+    release_tab(app, tag);
     Ok(())
 }
 
@@ -6593,6 +6883,7 @@ pub(crate) async fn ensure_headless(app: &AppHandle) -> Result<CdpClient, String
         let _ = old.wait();
     }
     mgr.tabs.lock().unwrap().clear();
+    mgr.active_by_thread.lock().unwrap().clear();
     match launch_headless(app, &mgr).await {
         Ok(client) => {
             *mgr.client.lock().unwrap() = Some(client.clone());
@@ -6865,6 +7156,10 @@ pub(crate) fn notice(app: &AppHandle) -> Option<String> {
 pub(crate) fn prune_dead_tabs(app: &AppHandle, live_tags: &HashSet<String>) {
     if let Some(mgr) = app.try_state::<HeadlessManager>() {
         mgr.tabs.lock().unwrap().retain(|(tag, _)| live_tags.contains(tag));
+        mgr.active_by_thread
+            .lock()
+            .unwrap()
+            .retain(|_, tag| live_tags.contains(tag));
     }
 }
 
