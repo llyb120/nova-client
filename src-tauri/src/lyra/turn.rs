@@ -2908,9 +2908,13 @@ async fn call_tool(
             .mcp
             .lock()
             .await
-            .execute(args.clone(), &s.cancelled, |outcome| {
-                crate::lyra::tools::govern(outcome, name, id, s.archive_dir.as_deref())
-            })
+            .execute_with_archive(
+                args.clone(),
+                &s.cancelled,
+                id,
+                s.archive_dir.as_deref(),
+                |outcome| crate::lyra::tools::govern(outcome, name, id, s.archive_dir.as_deref()),
+            )
             .await;
     }
     let owner = s

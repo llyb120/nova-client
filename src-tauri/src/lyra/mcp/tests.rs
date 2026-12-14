@@ -1291,3 +1291,126 @@ async fn probe_servers_flat_map_with_sibling_and_invalid_mcp_entry() {
     assert_eq!(lone_env[0].error_code.as_deref(), Some("config_invalid"));
     assert!(!serde_json::to_string(&lone_env).unwrap().contains("literal-secret-12345"));
 }
+
+#[tokio::test]
+async fn mcp_call_extracts_validated_images_and_rejects_untrusted_mime() {
+    let fixture = Fixture::new("image_result", &[]);
+    let mut session = fixture.session(false);
+    assert!(!describe(&mut session, "lookup").await.is_error);
+
+    // 1. With archive_dir: PNG is written to disk and exposed in details.images; raw base64 is stripped
+    //    from JSON text; SVG is never promoted to a visible image block.
+    let archive = tempfile::tempdir().unwrap();
+    let out = session
+        .execute_with_archive(
+            json!({"op":"call","server":"test","tool":"lookup"}),
+            &uncancelled(),
+            "call_img_1",
+            Some(archive.path()),
+            |out| crate::lyra::tools::govern(out, TOOL_NAME, "call_img_1", Some(archive.path())),
+        )
+        .await;
+    assert!(!out.is_error, "{}", value(&out));
+    let parsed = value(&out);
+    assert_eq!(parsed["content"][0]["text"], "Screenshot captured for window 42");
+    assert!(parsed["content"][1].get("data").is_none(), "raw base64 must be stripped from text");
+    assert_eq!(parsed["content"][1]["mimeType"], "image/png");
+    assert_eq!(parsed["content"][1]["width"], 1);
+    assert_eq!(parsed["content"][1]["height"], 1);
+    let saved_path = parsed["content"][1]["path"].as_str().expect("saved png path");
+    assert!(std::path::Path::new(saved_path).is_file());
+    let details_imgs = out
+        .details
+        .as_ref()
+        .and_then(|d| d.get("images"))
+        .and_then(Value::as_array)
+        .expect("details.images must carry saved PNG metadata");
+    assert_eq!(details_imgs.len(), 1, "SVG must not be extracted into details.images");
+    assert_eq!(details_imgs[0]["path"], saved_path);
+    assert_eq!(details_imgs[0]["pixelWidth"], 1);
+    assert_eq!(details_imgs[0]["pixelHeight"], 1);
+    assert_eq!(out.content.len(), 1, "disk-backed image uses details.images without duplicate inline base64");
+
+    // 2. Without archive_dir: PNG is moved into a dedicated inline image content block and stripped from JSON text.
+    let out_inline = session
+        .execute_with_archive(
+            json!({"op":"call","server":"test","tool":"lookup"}),
+            &uncancelled(),
+            "call_img_2",
+            None,
+            |out| crate::lyra::tools::govern(out, TOOL_NAME, "call_img_2", None),
+        )
+        .await;
+    assert!(!out_inline.is_error);
+    let parsed_inline = value(&out_inline);
+    assert!(parsed_inline["content"][1].get("data").is_none());
+    assert_eq!(parsed_inline["content"][1]["omittedFromText"], true);
+    assert_eq!(out_inline.content.len(), 2);
+    assert_eq!(out_inline.content[1]["type"], "image");
+    assert_eq!(out_inline.content[1]["mimeType"], "image/png");
+    assert!(out_inline.content[1]["data"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn mcp_call_handles_large_wire_response_and_compacts_structured_content_cleanly() {
+    // 1. Oversized structuredContent (>32 KiB) keeps valid JSON, full content text summary,
+    //    sample array entries + total count + archive path.
+    let fixture = Fixture::new("large_structured", &[]);
+    let mut session = fixture.session(false);
+    assert!(!describe(&mut session, "lookup").await.is_error);
+    let archive = tempfile::tempdir().unwrap();
+    let out = session
+        .execute_with_archive(
+            json!({"op":"call","server":"test","tool":"lookup"}),
+            &uncancelled(),
+            "call_apps_1",
+            Some(archive.path()),
+            |out| crate::lyra::tools::govern(out, TOOL_NAME, "call_apps_1", Some(archive.path())),
+        )
+        .await;
+    assert!(!out.is_error);
+    let raw_text = out.content[0]["text"].as_str().unwrap();
+    assert!(
+        raw_text.len() <= crate::lyra::prompt::TOOL_OUTPUT_CONTEXT_MAX_BYTES,
+        "compacted MCP JSON exceeded budget: {} bytes",
+        raw_text.len()
+    );
+    let parsed: Value = serde_json::from_str(raw_text).expect("governed MCP output must remain valid JSON");
+    assert_eq!(parsed["contextCompacted"], true);
+    assert_eq!(
+        parsed["content"][0]["text"],
+        "✅ Found 400 running app(s); WXWork.exe (pid 12752) is running."
+    );
+    assert_eq!(parsed["structuredContent"]["appsTotalCount"], 400);
+    assert_eq!(parsed["structuredContent"]["previewTruncated"], true);
+    assert!(parsed["structuredContent"]["apps"].as_array().is_some_and(|a| !a.is_empty() && a.len() <= 24));
+    let archive_path = parsed["archivedToolOutput"].as_str().expect("archive path");
+    assert!(std::path::Path::new(archive_path).is_file());
+
+    // 2. tools/call response > 1 MiB (exceeds MAX_WIRE_BYTES, under MAX_TOOL_CALL_WIRE_BYTES) succeeds
+    //    over stdio, extracts the PNG, and compacts the huge structuredContent cleanly.
+    let big_fixture = Fixture::new("large_wire_call", &[]);
+    let mut big_session = big_fixture.session(false);
+    assert!(!describe(&mut big_session, "lookup").await.is_error);
+    let big_out = big_session
+        .execute_with_archive(
+            json!({"op":"call","server":"test","tool":"lookup"}),
+            &uncancelled(),
+            "call_big_1",
+            Some(archive.path()),
+            |out| crate::lyra::tools::govern(out, TOOL_NAME, "call_big_1", Some(archive.path())),
+        )
+        .await;
+    assert!(!big_out.is_error, "expected >1 MiB tools/call to succeed: {}", big_out.content[0]["text"]);
+    let big_parsed = value(&big_out);
+    assert_eq!(big_parsed["content"][0]["text"], "Large screenshot payload");
+    assert_eq!(big_parsed["contextCompacted"], true);
+    let imgs = big_out
+        .details
+        .as_ref()
+        .and_then(|d| d.get("images"))
+        .and_then(Value::as_array)
+        .expect("image metadata must survive governance");
+    assert_eq!(imgs.len(), 1);
+    assert!(std::path::Path::new(imgs[0]["path"].as_str().unwrap()).is_file());
+}

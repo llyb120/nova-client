@@ -155,7 +155,7 @@ async fn serve(stream: TcpStream, mode: &str, records: Arc<Mutex<Vec<Value>>>) {
         }
         if mode == "oversize" {
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
-            let bytes = vec![b'x'; MAX_WIRE_BYTES + 1];
+            let bytes = vec![b'x'; MAX_TOOL_CALL_WIRE_BYTES + 1];
             let _ = stream.write_all(&bytes).await;
             return;
         }

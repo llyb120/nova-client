@@ -76,6 +76,47 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'mock failure ' + (process.env.MCP_TEST_SECRET ?? ''), data: { hidden: 'do not disclose' } } });
       return;
     }
+    if (mode === 'image_result') {
+      // Valid 1x1 PNG + untrusted SVG (must not be extracted as image block) + short text.
+      const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      result(m.id, {
+        content: [
+          { type: 'text', text: 'Screenshot captured for window 42' },
+          { type: 'image', mimeType: 'image/png', data: png1x1 },
+          { type: 'image', mimeType: 'image/svg+xml', data: Buffer.from('<svg></svg>').toString('base64') },
+        ],
+        structuredContent: { window_id: 42, ok: true },
+        isError: false,
+      });
+      return;
+    }
+    if (mode === 'large_structured') {
+      const apps = Array.from({ length: 400 }, (_, i) => ({
+        pid: 1000 + i,
+        name: `App${i}.exe`,
+        bundle_id: `com.example.app.${i}`,
+        path: `C:\\Program Files\\Vendor${i}\\App${i}\\App${i}.exe`,
+      }));
+      result(m.id, {
+        content: [{ type: 'text', text: '✅ Found 400 running app(s); WXWork.exe (pid 12752) is running.' }],
+        structuredContent: { apps, count: apps.length },
+        isError: false,
+      });
+      return;
+    }
+    if (mode === 'large_wire_call') {
+      const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      // > 1 MiB response payload (exceeds MAX_WIRE_BYTES, fits under MAX_TOOL_CALL_WIRE_BYTES).
+      result(m.id, {
+        content: [
+          { type: 'text', text: 'Large screenshot payload' },
+          { type: 'image', mimeType: 'image/png', data: png1x1 },
+        ],
+        structuredContent: { pad: 'A'.repeat(1_200_000) },
+        isError: false,
+      });
+      return;
+    }
     const text = mode === 'secret' ? process.env.MCP_TEST_SECRET
       : mode === 'large_result' ? 'X'.repeat(100000) : `called ${m.params.name}`;
     result(m.id, { content: [{ type: 'text', text }], structuredContent: mode === 'secret' ? { [text]: text } : { ok: true }, isError: mode === 'tool_error' });

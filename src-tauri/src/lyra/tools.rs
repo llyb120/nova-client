@@ -240,6 +240,26 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                         out.insert("previewTruncated".into(), json!(true));
                     }
                 }
+                let mut total_counts: Vec<(String, usize)> = Vec::new();
+                for (k, orig_v) in map {
+                    if k == "rows" {
+                        continue;
+                    }
+                    if let (Some(orig_arr), Some(out_arr)) = (
+                        orig_v.as_array(),
+                        out.get(k).and_then(Value::as_array),
+                    ) {
+                        if orig_arr.len() > out_arr.len() {
+                            total_counts.push((format!("{k}TotalCount"), orig_arr.len()));
+                        }
+                    }
+                }
+                if !total_counts.is_empty() {
+                    out.insert("previewTruncated".into(), json!(true));
+                    for (tk, n) in total_counts {
+                        out.entry(tk).or_insert_with(|| json!(n));
+                    }
+                }
                 if ["items", "text", "headings", "elements"]
                     .iter()
                     .any(|k| out.get(*k) != map.get(*k))
@@ -252,7 +272,13 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                 let count = match key {
                     "items" | "headings" | "canvases" => limit / 100,
                     "rows" => (limit / 400).max(1),
-                    _ => values.len(),
+                    "images"
+                    | "actionReceipts"
+                    | "steps"
+                    | "actions"
+                    | "completedActions"
+                    | "nativeOverlays" => values.len(),
+                    _ => (limit / 160).max(2),
                 };
                 Value::Array(
                     values
@@ -361,6 +387,16 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                 "nextCall",
                 "nextArguments",
                 "nextTool",
+                "tool",
+                "app_name",
+                "pid",
+                "window_id",
+                "windowId",
+                "snapshot_id",
+                "summary",
+                "hint",
+                "next_call",
+                "text",
             ] {
                 if let Some(v) = compact.get(key) {
                     let val = match key {
@@ -368,6 +404,12 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                         "actionReceipts" => match slim_action_receipts(v) {
                             Some(kept) => kept,
                             None => continue,
+                        },
+                        "text" | "summary" => match v.as_str() {
+                            Some(s) if s.chars().count() > 2048 => {
+                                json!(format!("{}…[compacted]", s.chars().take(2048).collect::<String>()))
+                            }
+                            _ => v.clone(),
                         },
                         _ => v.clone(),
                     };
@@ -575,6 +617,189 @@ fn slim_visual_details(details: Value) -> Value {
     Value::Object(out)
 }
 
+/// Structured compaction for oversized MCP `tools/call` JSON responses:
+/// preserves readable `content` text summaries first, shrinks huge `structuredContent` /
+/// large arrays into valid JSON samples with `*TotalCount` + `archivedToolOutput`, and
+/// strictly guarantees the returned string fits within `max_bytes`.
+pub(crate) fn compact_mcp_result(
+    value: &Value,
+    max_bytes: usize,
+    archive_path: Option<&str>,
+    original_bytes: usize,
+) -> Option<String> {
+    if !value.is_object() {
+        return None;
+    }
+    fn trim_str_middle(text: &str, max_chars: usize) -> String {
+        let total = text.chars().count();
+        if total <= max_chars {
+            return text.to_string();
+        }
+        let notice = format!("\n…[compacted — {total} chars; full output in archivedToolOutput]\n");
+        let budget = max_chars.saturating_sub(notice.chars().count());
+        let head_len = budget * 3 / 5;
+        let tail_len = budget.saturating_sub(head_len);
+        let head: String = text.chars().take(head_len).collect();
+        let tail: String = text
+            .chars()
+            .skip(total.saturating_sub(tail_len))
+            .collect();
+        format!("{head}{notice}{tail}")
+    }
+    fn bound_structured(value: &Value, array_cap: usize, str_cap: usize, depth: usize) -> Value {
+        if depth > 8 {
+            return json!("…[depth-compacted]");
+        }
+        match value {
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                let mut truncated_arrays: Vec<(String, usize)> = Vec::new();
+                let key_cap = (array_cap * 2).max(16);
+                for (idx, (k, v)) in map.iter().enumerate() {
+                    if idx >= key_cap {
+                        out.insert("_omittedKeys".into(), json!(map.len() - key_cap));
+                        out.insert("previewTruncated".into(), json!(true));
+                        break;
+                    }
+                    let next = bound_structured(v, array_cap, str_cap, depth + 1);
+                    if let (Some(orig), Some(kept)) = (v.as_array(), next.as_array()) {
+                        if orig.len() > kept.len() {
+                            truncated_arrays.push((format!("{k}TotalCount"), orig.len()));
+                        }
+                    }
+                    out.insert(k.clone(), next);
+                }
+                if !truncated_arrays.is_empty() {
+                    out.insert("previewTruncated".into(), json!(true));
+                    for (tk, n) in truncated_arrays {
+                        out.entry(tk).or_insert_with(|| json!(n));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => {
+                let kept: Vec<Value> = items
+                    .iter()
+                    .take(array_cap)
+                    .map(|v| bound_structured(v, array_cap.min(8), str_cap, depth + 1))
+                    .collect();
+                Value::Array(kept)
+            }
+            Value::String(s) if s.chars().count() > str_cap => {
+                json!(format!(
+                    "{}…[compacted]",
+                    s.chars().take(str_cap).collect::<String>()
+                ))
+            }
+            _ => value.clone(),
+        }
+    }
+    fn bound_content(content: &Value, text_cap: usize, array_cap: usize) -> Value {
+        let Some(parts) = content.as_array() else {
+            return content.clone();
+        };
+        let mut out = Vec::with_capacity(parts.len().min(array_cap.max(8)));
+        for part in parts.iter().take(array_cap.max(8)) {
+            let Some(obj) = part.as_object() else {
+                out.push(part.clone());
+                continue;
+            };
+            let mut next = obj.clone();
+            if next.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(t) = next.get("text").and_then(Value::as_str) {
+                    if t.chars().count() > text_cap {
+                        let trimmed = t.trim();
+                        let compacted = if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                            && serde_json::from_str::<Value>(trimmed).is_ok()
+                        {
+                            let parsed: Value = serde_json::from_str(trimmed).unwrap();
+                            let slim = bound_structured(&parsed, array_cap, text_cap / 2, 0).to_string();
+                            if slim.chars().count() <= text_cap {
+                                slim
+                            } else {
+                                trim_str_middle(&slim, text_cap)
+                            }
+                        } else {
+                            trim_str_middle(t, text_cap)
+                        };
+                        next.insert("text".into(), json!(compacted));
+                    }
+                }
+            } else if let Some(data) = next.get("data").and_then(Value::as_str) {
+                if data.len() > 256 {
+                    next.insert("dataBytes".into(), json!(data.len()));
+                    next.remove("data");
+                    next.insert("omittedFromText".into(), json!(true));
+                }
+            }
+            out.push(Value::Object(next));
+        }
+        Value::Array(out)
+    }
+
+    let next_read = "Structured MCP preview: full unmodified output is archived at archivedToolOutput; use read with offset/limit only if omitted entries are needed.";
+    let schedules: &[(usize, usize, usize)] = &[
+        (24, 16_000, 1024),
+        (12, 12_000, 512),
+        (6, 8_000, 256),
+        (3, 4_000, 160),
+        (2, 2_000, 120),
+        (1, 1_000, 80),
+    ];
+    for &(array_cap, text_cap, str_cap) in schedules {
+        let mut out = serde_json::Map::new();
+        if let Some(map) = value.as_object() {
+            for (k, v) in map {
+                match k.as_str() {
+                    "content" => {
+                        out.insert(k.clone(), bound_content(v, text_cap, array_cap));
+                    }
+                    "isError" | "ok" | "tool" | "server" => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                    _ => {
+                        out.insert(k.clone(), bound_structured(v, array_cap, str_cap, 0));
+                    }
+                }
+            }
+        }
+        out.insert("contextCompacted".into(), json!(true));
+        out.insert("originalBytes".into(), json!(original_bytes));
+        if let Some(path) = archive_path {
+            out.insert("archivedToolOutput".into(), json!(path));
+        }
+        out.insert("nextRead".into(), json!(next_read));
+        let rendered = Value::Object(out).to_string();
+        if rendered.len() <= max_bytes {
+            return Some(rendered);
+        }
+    }
+
+    let mut fallback = serde_json::Map::new();
+    if let Some(is_err) = value.get("isError") {
+        fallback.insert("isError".into(), is_err.clone());
+    }
+    if let Some(content) = value.get("content") {
+        fallback.insert("content".into(), bound_content(content, 512, 4));
+    }
+    if let Some(sc) = value.get("structuredContent").and_then(Value::as_object) {
+        let keys: Vec<&str> = sc.keys().take(24).map(String::as_str).collect();
+        fallback.insert(
+            "structuredContent".into(),
+            json!({ "omitted": true, "keys": keys, "totalKeys": sc.len() }),
+        );
+    }
+    fallback.insert("contextCompacted".into(), json!(true));
+    fallback.insert("evidenceOmitted".into(), json!(true));
+    fallback.insert("originalBytes".into(), json!(original_bytes));
+    if let Some(path) = archive_path {
+        fallback.insert("archivedToolOutput".into(), json!(path));
+    }
+    fallback.insert("nextRead".into(), json!(next_read));
+    let rendered = Value::Object(fallback).to_string();
+    (rendered.len() <= max_bytes).then_some(rendered)
+}
+
 pub(crate) fn govern(
     mut outcome: ToolOutcome,
     name: &str,
@@ -582,6 +807,7 @@ pub(crate) fn govern(
     archive_dir: Option<&Path>,
 ) -> ToolOutcome {
     let is_visual = crate::browser::tools::is_tool(name) || crate::jianlai_tools::is_tool(name);
+    let is_mcp = name == crate::lyra::mcp::TOOL_NAME;
     let text = text_of(&json!({ "content": outcome.content }));
     let max_bytes = if name == "polaris" {
         POLARIS_OUTPUT_MAX_BYTES
@@ -601,6 +827,14 @@ pub(crate) fn govern(
             if value.is_object() {
                 value["archivedToolOutput"] = json!(archive_path);
                 governed = compact_browser_result(&value, max_bytes);
+            }
+        }
+    } else if is_mcp {
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if let Some(compacted) =
+                compact_mcp_result(&value, max_bytes, archive_path.as_deref(), original_bytes)
+            {
+                governed = compacted;
             }
         }
     }
@@ -4929,5 +5163,66 @@ mod browser_governance_tests {
         assert!(still_rejects_bogus.get("_comment").is_none());
         assert_eq!(still_rejects_bogus["actions"][0]["bogusField"], 123);
         assert!(crate::jianlai_tools::arguments("jianlai_act", &still_rejects_bogus).is_err());
+    }
+
+    #[test]
+    fn govern_compacts_large_mcp_json_and_generic_visual_arrays_preserving_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps: Vec<Value> = (0..500)
+            .map(|i| {
+                json!({
+                    "pid": 1000 + i,
+                    "name": format!("Process{i}.exe"),
+                    "path": format!("C:\\Program Files\\Vendor{i}\\Process{i}\\bin\\Process{i}.exe"),
+                })
+            })
+            .collect();
+
+        // 1. MCP oversized response keeps valid JSON, exact content text summary, and archived path.
+        let mcp_raw = json!({
+            "content": [
+                { "type": "text", "text": "✅ Found 500 running app(s); WXWork.exe (pid 12752)." }
+            ],
+            "structuredContent": {
+                "apps": apps,
+                "count": 500
+            },
+            "isError": false
+        });
+        assert!(mcp_raw.to_string().len() > TOOL_OUTPUT_CONTEXT_MAX_BYTES);
+        let governed_mcp = govern(
+            ToolOutcome::text(mcp_raw.to_string()),
+            crate::lyra::mcp::TOOL_NAME,
+            "c_mcp_big",
+            Some(dir.path()),
+        );
+        let text = governed_mcp.content[0]["text"].as_str().unwrap();
+        assert!(text.len() <= TOOL_OUTPUT_CONTEXT_MAX_BYTES);
+        let parsed: Value = serde_json::from_str(text).expect("valid JSON");
+        assert_eq!(
+            parsed["content"][0]["text"],
+            "✅ Found 500 running app(s); WXWork.exe (pid 12752)."
+        );
+        assert_eq!(parsed["structuredContent"]["appsTotalCount"], 500);
+        assert!(parsed["archivedToolOutput"].as_str().is_some_and(|p| Path::new(p).is_file()));
+
+        // 2. compact_browser_result compacts generic large arrays (`apps`) instead of dropping `text`.
+        let visual_raw = json!({
+            "ok": true,
+            "tool": "list_apps",
+            "text": "✅ Found 500 running app(s); WXWork.exe (pid 12752).",
+            "apps": apps,
+            "archivedToolOutput": "dummy.txt"
+        });
+        assert!(visual_raw.to_string().len() > TOOL_OUTPUT_CONTEXT_MAX_BYTES);
+        let compacted = compact_browser_result(&visual_raw, TOOL_OUTPUT_CONTEXT_MAX_BYTES);
+        assert!(compacted.len() <= TOOL_OUTPUT_CONTEXT_MAX_BYTES);
+        let vparsed: Value = serde_json::from_str(&compacted).expect("valid visual JSON");
+        assert_eq!(
+            vparsed["text"],
+            "✅ Found 500 running app(s); WXWork.exe (pid 12752)."
+        );
+        assert_eq!(vparsed["appsTotalCount"], 500);
+        assert_eq!(vparsed["previewTruncated"], true);
     }
 }

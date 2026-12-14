@@ -11,6 +11,7 @@ pub(super) struct Http {
     response: Option<reqwest::Response>,
     sse: bool,
     bytes: usize,
+    max_response_bytes: usize,
     buffer: Vec<u8>,
     events: VecDeque<Value>,
     parser: Sse,
@@ -41,6 +42,7 @@ impl Http {
             response: None,
             sse: false,
             bytes: 0,
+            max_response_bytes: MAX_WIRE_BYTES,
             buffer: Vec::new(),
             events: VecDeque::new(),
             parser: Sse::default(),
@@ -50,6 +52,11 @@ impl Http {
     pub(super) async fn send(&mut self, value: Value) -> Result<()> {
         let request = value.get("method").is_some() && value.get("id").is_some();
         let initialize = value["method"] == "initialize";
+        let max_response_bytes = if value["method"] == "tools/call" {
+            MAX_TOOL_CALL_WIRE_BYTES
+        } else {
+            MAX_WIRE_BYTES
+        };
         let bytes = serde_json::to_vec(&value).map_err(|_| protocol())?;
         if bytes.len() > MAX_WIRE_BYTES {
             return Err(error("request_too_large", "MCP request exceeds wire limit"));
@@ -97,7 +104,7 @@ impl Http {
         }
         if response
             .content_length()
-            .is_some_and(|n| n > MAX_WIRE_BYTES as u64)
+            .is_some_and(|n| n > max_response_bytes as u64)
         {
             return Err(protocol());
         }
@@ -120,6 +127,7 @@ impl Http {
         };
         self.response = Some(response);
         self.bytes = 0;
+        self.max_response_bytes = max_response_bytes;
         self.buffer.clear();
         self.events.clear();
         self.parser = Sse::default();
@@ -139,11 +147,12 @@ impl Http {
             match chunk {
                 Some(chunk) => {
                     self.bytes += chunk.len();
-                    if self.bytes > MAX_WIRE_BYTES {
+                    if self.bytes > self.max_response_bytes {
                         return Err(protocol());
                     }
                     if self.sse {
-                        self.parser.feed(&chunk, &mut self.events)?;
+                        self.parser
+                            .feed(&chunk, &mut self.events, self.max_response_bytes)?;
                     } else {
                         self.buffer.extend_from_slice(&chunk);
                     }
@@ -203,7 +212,12 @@ struct Sse {
 }
 
 impl Sse {
-    fn feed(&mut self, chunk: &[u8], events: &mut VecDeque<Value>) -> Result<()> {
+    fn feed(
+        &mut self,
+        chunk: &[u8],
+        events: &mut VecDeque<Value>,
+        max_bytes: usize,
+    ) -> Result<()> {
         for &byte in chunk {
             if self.after_cr {
                 self.after_cr = false;
@@ -213,12 +227,12 @@ impl Sse {
             }
             match byte {
                 b'\r' | b'\n' => {
-                    self.line(events)?;
+                    self.line(events, max_bytes)?;
                     self.after_cr = byte == b'\r';
                 }
                 _ => {
                     self.line.push(byte);
-                    if self.line.len() > MAX_WIRE_BYTES {
+                    if self.line.len() > max_bytes {
                         return Err(protocol());
                     }
                 }
@@ -227,7 +241,7 @@ impl Sse {
         Ok(())
     }
 
-    fn line(&mut self, events: &mut VecDeque<Value>) -> Result<()> {
+    fn line(&mut self, events: &mut VecDeque<Value>, max_bytes: usize) -> Result<()> {
         let bytes = std::mem::take(&mut self.line);
         let mut line = std::str::from_utf8(&bytes).map_err(|_| protocol())?;
         if !self.first_line {
@@ -255,7 +269,7 @@ impl Sse {
             "data" => {
                 self.data.extend_from_slice(value.as_bytes());
                 self.data.push(b'\n');
-                if self.data.len() > MAX_WIRE_BYTES {
+                if self.data.len() > max_bytes {
                     return Err(protocol());
                 }
             }
