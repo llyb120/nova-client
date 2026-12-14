@@ -116,6 +116,9 @@ export function SessionTabs() {
 
   const visibleThreads = createMemo(() => visibleThreadsList(state.threads));
   const threadById = createMemo(() => new Map(visibleThreads().map((t) => [t.id, t])));
+  const canToggleWorkspace = createMemo(
+    () => !!(currentSessionBridge()?.canToggleWorkspace && currentSessionBridge()?.toggleWorkspace),
+  );
 
   const closedTabs = createMemo(() => {
     if (!allMenuOpen() && !ctxMenu()) return [];
@@ -179,9 +182,9 @@ export function SessionTabs() {
       if (ensureActiveId) {
         const activeEl = el.querySelector<HTMLElement>(`.session-tab[data-tab-id="${CSS.escape(ensureActiveId)}"]`);
         if (activeEl) {
-          const left = activeEl.offsetLeft;
-          const right = left + activeEl.offsetWidth;
-          if (left < el.scrollLeft + 8 || right > el.scrollLeft + el.clientWidth - 8) {
+          const stripRect = el.getBoundingClientRect();
+          const tabRect = activeEl.getBoundingClientRect();
+          if (tabRect.left < stripRect.left + 8 || tabRect.right > stripRect.right - 8) {
             activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
           }
         }
@@ -709,7 +712,10 @@ export function SessionTabs() {
             "drop-after": isDropAfter(),
           },
         ]}
-        style={{ "--group-color": groupColor }}
+        style={{
+          "--group-color": groupColor,
+          "--group-tabs": String(Math.max(1, groupTabIds().length)),
+        }}
         onDragOver={(e) => {
           const dragKey = draggingGroupKey();
           if (!dragKey || dragKey === groupKey) return;
@@ -833,16 +839,6 @@ export function SessionTabs() {
 
         {/* 2. 按项目自动归组的 Chrome 标签组 */}
         <For each={openTabGroupKeys()}>{(groupKey) => renderTabGroup(groupKey)}</For>
-
-        <button
-          type="button"
-          class="session-tabs-new"
-          title="新建会话 (Ctrl+T)"
-          aria-label="新建会话"
-          onClick={() => openNewSession()}
-        >
-          <IconPlus size={14} />
-        </button>
       </div>
 
       <Show when={canScrollRight()}>
@@ -856,6 +852,16 @@ export function SessionTabs() {
           <IconChevronRight size={13} />
         </button>
       </Show>
+
+      <button
+        type="button"
+        class="session-tabs-new"
+        title="新建会话 (Ctrl+T)"
+        aria-label="新建会话"
+        onClick={() => openNewSession()}
+      >
+        <IconPlus size={14} />
+      </button>
 
       {/* 留白拖动区：模拟 Chrome 标签栏空白处，支持拖动与双击最大化窗口 */}
       <div class="session-tabs-drag-fill" aria-hidden="true" />
@@ -874,22 +880,40 @@ export function SessionTabs() {
           <IconChevron size={13} open />
         </button>
 
-        <Show when={currentSessionBridge()?.canToggleWorkspace && currentSessionBridge()?.toggleWorkspace}>
-          <button
-            type="button"
-            class={[
-              "session-tabs-tool-btn",
-              "session-tabs-workspace-btn",
-              { active: !!currentSessionBridge()?.workspaceOpen },
-            ]}
-            title={currentSessionBridge()?.workspaceOpen ? "收起右侧栏（文件与产物）" : "打开右侧栏（文件与产物）"}
-            aria-label={currentSessionBridge()?.workspaceOpen ? "收起右侧栏" : "打开右侧栏"}
-            aria-expanded={currentSessionBridge()?.workspaceOpen ? "true" : "false"}
-            onClick={() => currentSessionBridge()?.toggleWorkspace?.()}
-          >
-            <IconPanelRight size={14} />
-          </button>
-        </Show>
+        <button
+          type="button"
+          class={[
+            "session-tabs-tool-btn",
+            "session-tabs-workspace-btn",
+            {
+              active: canToggleWorkspace() && !!currentSessionBridge()?.workspaceOpen,
+              placeholder: !canToggleWorkspace(),
+            },
+          ]}
+          disabled={!canToggleWorkspace()}
+          tabindex={canToggleWorkspace() ? 0 : -1}
+          aria-hidden={!canToggleWorkspace() ? "true" : undefined}
+          title={
+            canToggleWorkspace()
+              ? currentSessionBridge()?.workspaceOpen
+                ? "收起右侧栏（文件与产物）"
+                : "打开右侧栏（文件与产物）"
+              : undefined
+          }
+          aria-label={
+            canToggleWorkspace()
+              ? currentSessionBridge()?.workspaceOpen
+                ? "收起右侧栏"
+                : "打开右侧栏"
+              : undefined
+          }
+          aria-expanded={canToggleWorkspace() ? (currentSessionBridge()?.workspaceOpen ? "true" : "false") : undefined}
+          onClick={() => {
+            if (canToggleWorkspace()) currentSessionBridge()?.toggleWorkspace?.();
+          }}
+        >
+          <IconPanelRight size={14} />
+        </button>
       </div>
 
       {/* 全部会话下拉菜单（按项目分组 + 最近关闭恢复） */}

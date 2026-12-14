@@ -1448,6 +1448,8 @@ button {
   padding: 0 4px 0 2px;
 }
 .session-tab-strip {
+  --tab-max-w: 200px;
+  --tab-min-w: 100px;
   display: flex;
   align-items: flex-end;
   gap: 2px;
@@ -1500,15 +1502,21 @@ button {
   pointer-events: none;
 }
 
-/* 项目分组：取消笨重外框与占宽胶囊，改用「顶缘小角标 + 底部连续圆角导轨线」串联同组所有标签 */
+/* 项目分组：取消笨重外框与占宽胶囊，改用「顶缘小角标 + 底部连续圆角导轨线」串联同组所有标签。
+ * 严格按组内标签数 --group-tabs 等比例缩放，最小宽度锁定为组内标签最小宽度之和 + 左右内边距，
+ * 杜绝多分组拥挤时标签溢出到相邻分组或遮挡关闭按钮（×）。 */
 .chrome-tab-group {
   /* 100% 不透明线色，混入 8% 主题底色自然落位并消除内凹圆角重叠处的半透明接缝 */
   --group-line: color-mix(in srgb, var(--group-color, var(--accent)) 92%, var(--bg) 8%);
+  --group-pad-x: 16px;
   position: relative;
   display: inline-flex;
   align-items: flex-end;
-  flex: 0 1 auto;
-  min-width: 0;
+  width: calc(var(--group-tabs, 1) * var(--tab-max-w, 200px) + var(--group-pad-x));
+  flex-grow: 0;
+  flex-shrink: calc(var(--group-tabs, 1) / (var(--group-tabs, 1) + 0.08));
+  flex-basis: calc(var(--group-tabs, 1) * var(--tab-max-w, 200px) + var(--group-pad-x));
+  min-width: calc(var(--group-tabs, 1) * var(--tab-min-w, 100px) + var(--group-pad-x));
   height: 100%;
   padding: 15px 8px 0 8px;
   margin-right: 6px;
@@ -1519,6 +1527,9 @@ button {
     transparent 74%
   );
   border-radius: 8px 8px 0 0;
+}
+.chrome-tab-group:last-child {
+  margin-right: 0;
 }
 /* 贯穿同组底部的 2px 连续色线：与激活标签左右 2px 边框通过内凹圆角无缝连接 */
 .chrome-tab-group::after {
@@ -1534,9 +1545,15 @@ button {
   z-index: 2;
 }
 .chrome-tab-group.collapsed {
+  width: auto;
+  flex: none;
+  min-width: 0;
   padding: 0 3px;
   margin-right: 6px;
   background: none;
+}
+.chrome-tab-group.collapsed:last-child {
+  margin-right: 0;
 }
 .chrome-tab-group.collapsed::after {
   opacity: 0;
@@ -1691,23 +1708,25 @@ button {
   display: inline-flex;
   align-items: flex-end;
   gap: 0;
+  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
 }
 
-/* 单标签：激活与非激活严格等宽等高、同为 2px 边框厚度（非激活透明），切换标签 0px 布局抖动 */
+/* 单标签：激活与非激活严格等宽等高、同为 2px 边框厚度（非激活透明），切换标签 0px 布局抖动；
+ * 参考 Chrome：所有未固定标签跨分组统一等宽缩放，关闭按钮绝对锚定右内缘永不被内容或相邻分组挤掉。 */
 .session-tab {
   position: relative;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  flex: 0 1 200px;
-  width: 200px;
-  min-width: 120px;
-  max-width: 236px;
+  gap: 5px;
+  flex: 1 1 0%;
+  min-width: var(--tab-min-w, 100px);
+  max-width: var(--tab-max-w, 200px);
   height: 29px;
   margin: 0;
-  padding: 0 6px 2px 9px;
+  padding: 0 8px 2px 8px;
   border: 2px solid transparent;
   border-bottom: 0;
   border-radius: 9px 9px 0 0;
@@ -1716,6 +1735,11 @@ button {
   cursor: pointer;
   user-select: none;
   z-index: 1;
+}
+.session-tab:not(.pinned).active,
+.session-tab:not(.pinned):hover,
+.session-tab:not(.pinned):focus-within {
+  padding-right: 26px;
 }
 /* 同组相邻非激活标签之间的极细竖分隔线 */
 .session-tab:not(.active) + .session-tab:not(.active)::before {
@@ -1923,6 +1947,7 @@ button {
 /* 保持激活/非激活态一致显示，避免切换标签时分支徽标显隐引起宽度抖动 */
 .session-tab-branch {
   flex: 0 1 auto;
+  min-width: 0;
   max-width: 52px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1975,10 +2000,25 @@ button {
   color: var(--text-faint);
   transition: opacity 0.1s ease, background-color 0.12s ease, color 0.12s ease;
 }
-.session-tab-close { opacity: 0; }
+.session-tab-close {
+  position: absolute;
+  right: 5px;
+  top: calc(50% - 1px);
+  transform: translateY(-50%);
+  z-index: 3;
+  opacity: 0;
+  pointer-events: none;
+}
 .session-tab:hover .session-tab-close,
-.session-tab-close:focus-visible { opacity: 0.78; }
-.session-tab.active .session-tab-close { opacity: 0.68; }
+.session-tab:focus-within .session-tab-close,
+.session-tab-close:focus-visible {
+  opacity: 0.78;
+  pointer-events: auto;
+}
+.session-tab.active .session-tab-close {
+  opacity: 0.68;
+  pointer-events: auto;
+}
 .session-tab-close:hover {
   opacity: 1 !important;
   color: var(--text);
@@ -2000,7 +2040,7 @@ button {
   flex: none;
   width: 26px;
   height: 26px;
-  margin: 0 0 4px 2px;
+  margin: 0 0 4px 0;
   border-radius: 7px;
   color: var(--text-muted);
   transition: background-color 0.12s ease, color 0.12s ease;
@@ -2063,6 +2103,10 @@ button {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, var(--bg-float));
   border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.session-tabs-workspace-btn.placeholder {
+  visibility: hidden;
+  pointer-events: none;
 }
 .session-tabs-activity-count {
   min-width: 16px;
