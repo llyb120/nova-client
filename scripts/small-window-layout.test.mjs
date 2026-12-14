@@ -110,6 +110,85 @@ try {
     }, width);
     assert.ok(box.statsRight <= box.barRight + 1 && box.scroll <= box.client + 1, `${width}px: 统计栏横向溢出`);
   }
+
+  // 聊天输入框运行态实时跳动费用/token/速率时：
+  // 1) 操作按钮（停止/发送）永远与模型选择器同行（不单独被挤到下一行落单）
+  // 2) 数字位数增长（如 $0.00 -> $0.000083 -> $0.0019 -> $12.3456）导致输入框总高度与按钮坐标 0px 抖动
+  await page.setContent(`<style>${css}</style>
+    <div class="composer">
+      <textarea class="composer-input" rows="3"></textarea>
+      <div class="composer-bar">
+        <div class="composer-bar-controls">
+          <div class="sel wide"><button class="pill"><span class="pill-text">模型: CodeBuddy / DeepSeek-V4.1-Flash · High</span></button></div>
+        </div>
+        <span class="composer-run-stats">
+          <span class="composer-run-dot"></span>
+          <span id="s-time">0:14</span>
+          <span class="composer-run-sep">·</span>
+          <span id="s-ctx">上下文 59.5K/1M</span>
+          <span class="composer-run-sep">·</span>
+          <span id="s-spd">≈84 tok/s</span>
+          <span class="composer-run-sep">·</span>
+          <span id="s-cache">98.9%</span>
+          <span class="composer-run-sep">·</span>
+          <span id="s-cost" class="chat-tokens composer-session-tokens">980 tokens · $0.00</span>
+        </span>
+        <div class="composer-actions">
+          <span class="composer-stop-slot"><button class="composer-btn stop">■</button></span>
+          <button class="composer-btn send">↑</button>
+        </div>
+      </div>
+    </div>`);
+  const ticks = [
+    { spd: '≈84 tok/s', ctx: '上下文 59.5K/1M', cost: '980 tokens · $0.00' },
+    { spd: '≈184 tok/s', ctx: '上下文 59.5K/1M', cost: '213.6k tokens · $0.0019' },
+    { spd: '≈248 tok/s', ctx: '上下文 159.5K/1M', cost: '213.6k tokens · ≥$0.000083' },
+    { spd: '≈184 tok/s', ctx: '上下文 59.5K/1M', cost: '1.2M tokens · $12.34' },
+  ];
+  for (const width of [940, 884, 880, 876, 760, 620]) {
+    const snapshots = await page.evaluate(({ width, ticks }) => {
+      const composer = document.querySelector('.composer');
+      composer.style.width = `${width}px`;
+      const measure = () => {
+        const cr = composer.getBoundingClientRect();
+        const ctrl = document.querySelector('.composer-bar-controls').getBoundingClientRect();
+        const act = document.querySelector('.composer-actions').getBoundingClientRect();
+        const stats = document.querySelector('.composer-run-stats');
+        const sr = stats.getBoundingClientRect();
+        const cost = document.querySelector('#s-cost').getBoundingClientRect();
+        return {
+          composerH: Math.round(cr.height * 10) / 10,
+          ctrlTop: Math.round(ctrl.top * 10) / 10,
+          ctrlW: Math.round(ctrl.width * 10) / 10,
+          actTop: Math.round(act.top * 10) / 10,
+          actLeft: Math.round(act.left * 10) / 10,
+          actCenterY: Math.round((act.top + act.height / 2) * 10) / 10,
+          ctrlCenterY: Math.round((ctrl.top + ctrl.height / 2) * 10) / 10,
+          costVisible: cost.right <= sr.right + 2,
+          statsScroll: stats.scrollWidth,
+          statsClient: stats.clientWidth,
+        };
+      };
+      return ticks.map(t => {
+        document.querySelector('#s-spd').textContent = t.spd;
+        document.querySelector('#s-ctx').textContent = t.ctx;
+        document.querySelector('#s-cost').textContent = t.cost;
+        return measure();
+      });
+    }, { width, ticks });
+    const base = snapshots[0];
+    for (let i = 0; i < snapshots.length; i++) {
+      const s = snapshots[i];
+      // 操作按钮与模型选择器必须始终在同一水平行（绝不落单换行）
+      assert.ok(Math.abs(s.actCenterY - s.ctrlCenterY) <= 3, `${width}px tick#${i}: 操作按钮被挤出模型选择器同行 (actY=${s.actCenterY}, ctrlY=${s.ctrlCenterY})`);
+      // 费用/token/速率位数变化期间，输入框高度、模型选择器宽度、按钮坐标必须完全稳定（0px 抖动）
+      assert.equal(s.composerH, base.composerH, `${width}px tick#${i}: 费用跳动导致输入框高度变化 (${base.composerH} -> ${s.composerH})`);
+      assert.equal(s.actTop, base.actTop, `${width}px tick#${i}: 费用跳动导致发送按钮纵坐标变化`);
+      assert.equal(s.actLeft, base.actLeft, `${width}px tick#${i}: 费用跳动导致发送按钮横坐标变化`);
+      assert.equal(s.ctrlW, base.ctrlW, `${width}px tick#${i}: 费用跳动导致模型选择器宽度抖动`);
+      assert.equal(s.costVisible, true, `${width}px tick#${i}: 费用文本被裁剪不可见 (scroll=${s.statsScroll}, client=${s.statsClient})`);
+    }
+  }
   // 许多后台任务时，标题保持可见，列表而非整个聊天区域滚动。
   await page.setContent(`<style>${css}</style><section class="background-tasks" style="width:260px">
     <div class="background-tasks-head"><span class="background-tasks-title">后台任务</span><span class="background-tasks-count">12 运行中</span><button class="background-tasks-toggle">查看已结束 3</button></div>

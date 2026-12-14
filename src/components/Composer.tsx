@@ -814,20 +814,22 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
       </div>
       <div class="composer-bar">
         <Show when={!simpleMode()}>
-          <ConfigSelects
-            agentKind={state.agentKind}
-            agentKinds={agentKinds()}
-            model={shownModel()}
-            modelSource={usesPeerModels() ? guestModelSource : undefined}
-            onPickModel={(k, m) => { setPicked(true); void pickThreadModel(k, m); }}
-            anchorTo=".composer"
-            favorites
-            disabled={running()}
-          />
-          <Show when={!usesPeerModels() && state.agentKind === "antigravity" && state.settings?.antigravityEnabled}>
-            <AntigravityAccountPicker disabled={running()} />
-            <AntigravityQuotaBadge model={shownModel()} />
-          </Show>
+          <div class="composer-bar-controls">
+            <ConfigSelects
+              agentKind={state.agentKind}
+              agentKinds={agentKinds()}
+              model={shownModel()}
+              modelSource={usesPeerModels() ? guestModelSource : undefined}
+              onPickModel={(k, m) => { setPicked(true); void pickThreadModel(k, m); }}
+              anchorTo=".composer"
+              favorites
+              disabled={running()}
+            />
+            <Show when={!usesPeerModels() && state.agentKind === "antigravity" && state.settings?.antigravityEnabled}>
+              <AntigravityAccountPicker disabled={running()} />
+              <AntigravityQuotaBadge model={shownModel()} />
+            </Show>
+          </div>
         </Show>
         <Show when={running() || contextUsage() || cacheUsage() || (props.sessionUsage?.rawTokens() ?? 0) > 0}>
           <span class="composer-run-stats">

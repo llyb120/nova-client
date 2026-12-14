@@ -41,10 +41,11 @@ import { StageRail } from "./StageRail";
 import { TimeNotesModal } from "./TimeNotesModal";
 import { fmtTokens, groupItems } from "./TurnGroup";
 
-function fmtSessionCost(n: number, incomplete = false): string {
+function fmtSessionCost(n: number, incomplete = false, precisionRef = n): string {
   const prefix = incomplete ? "≥$" : "$";
-  if (!(n > 0)) return `${prefix}0.00`;
-  return `${prefix}${n.toFixed(n < 0.0001 ? 6 : n < 1 ? 4 : 2)}`;
+  if (!(precisionRef > 0) && !(n > 0)) return `${prefix}0.00`;
+  const ref = precisionRef > 0 ? precisionRef : n;
+  return `${prefix}${n.toFixed(ref < 0.0001 ? 6 : ref < 1 ? 4 : 2)}`;
 }
 import { interruptedTurn } from "../turnResume";
 
@@ -304,7 +305,9 @@ export function ChatView() {
   });
   const shownSessionCost = () => {
     const estimate = sessionEstimate();
-    return estimate ? ` · ${fmtSessionCost(usageRoll()?.usd ?? estimate.usd, estimate.incomplete)}` : "";
+    if (!estimate) return "";
+    const rolled = usageRoll()?.usd;
+    return ` · ${fmtSessionCost(rolled ?? estimate.usd, estimate.incomplete, estimate.usd)}`;
   };
   onCleanup(stopUsageRoll);
 

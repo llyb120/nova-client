@@ -7051,17 +7051,26 @@ button {
 .composer-run-stats {
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 4px;
+  flex: 1 1 0%;
+  min-width: 0;
   max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 4px 6px 4px 3px;
+  margin: -4px 0 -4px -3px;
   color: var(--text-faint);
   font-family: var(--mono);
   font-size: 11px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+.composer-run-stats::-webkit-scrollbar {
+  display: none;
+}
 .composer-run-dot {
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -7129,16 +7138,97 @@ button {
   text-align: left;
   max-width: none;
 }
-.composer .composer-bar {
-  flex-wrap: wrap;
+/* 聊天输入框工具栏：操作按钮始终锚定右侧不落单，用量/费用跳动时 0px 换行抖动。 */
+.composer:not(.terminal-composer) {
+  container: chat-composer / inline-size;
 }
-.composer .composer-bar .sel.wide {
-  flex: 0 1 max-content;
+.composer:not(.terminal-composer) .composer-bar {
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+.composer:not(.terminal-composer) .composer-bar-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.composer:not(.terminal-composer) .composer-bar:has(.composer-run-stats) .composer-bar-controls {
+  max-width: clamp(140px, 34cqi, 310px);
+}
+.composer:not(.terminal-composer) .composer-bar .sel.wide {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
 }
-.composer .composer-bar .sel.wide .pill-text {
-  white-space: normal;
-  overflow-wrap: anywhere;
+.composer:not(.terminal-composer) .composer-bar .sel.wide .pill-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 宽度不足以单排舒适容纳「模型选择器 + 全量实时指标 + 操作按钮」时，
+ * 按容器宽度（而非实时跳动的数字字数）确定性地将指标收至上方细行，彻底消除费用跳动时的上下跳行。 */
+@container chat-composer (width < 880px) {
+  .composer:not(.terminal-composer) .composer-bar:has(:is(.composer-bar-controls, .sel.wide)):has(.composer-run-stats) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    align-items: center;
+    column-gap: 8px;
+    row-gap: 7px;
+    padding-top: 8px;
+  }
+  .composer:not(.terminal-composer) .composer-bar:has(:is(.composer-bar-controls, .sel.wide)):has(.composer-run-stats) .composer-run-stats {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    padding-left: 4px;
+    margin-left: -2px;
+  }
+  .composer:not(.terminal-composer) .composer-bar:has(:is(.composer-bar-controls, .sel.wide)):has(.composer-run-stats) > :is(.composer-bar-controls, .sel.wide) {
+    grid-column: 1;
+    grid-row: 2;
+    max-width: 100%;
+  }
+  .composer:not(.terminal-composer) .composer-bar:has(:is(.composer-bar-controls, .sel.wide)):has(.composer-run-stats) .composer-actions {
+    grid-column: 2;
+    grid-row: 2;
+    margin-left: 0;
+  }
+}
+@container chat-composer (width < 1020px) {
+  .composer:not(.terminal-composer) .composer-bar:has(.agy-account-pill, .agy-quota-pill):has(.composer-run-stats) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    align-items: center;
+    column-gap: 8px;
+    row-gap: 7px;
+    padding-top: 8px;
+  }
+  .composer:not(.terminal-composer) .composer-bar:has(.agy-account-pill, .agy-quota-pill):has(.composer-run-stats) .composer-run-stats {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    padding-left: 4px;
+    margin-left: -2px;
+  }
+  .composer:not(.terminal-composer) .composer-bar:has(.agy-account-pill, .agy-quota-pill):has(.composer-run-stats) > :is(.composer-bar-controls, .sel.wide) {
+    grid-column: 1;
+    grid-row: 2;
+    max-width: 100%;
+  }
+  .composer:not(.terminal-composer) .composer-bar:has(.agy-account-pill, .agy-quota-pill):has(.composer-run-stats) .composer-actions {
+    grid-column: 2;
+    grid-row: 2;
+    margin-left: 0;
+  }
+}
+@container chat-composer (width < 520px) {
+  .composer:not(.terminal-composer) .composer-run-stats {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    padding: 0;
+    margin: 0;
+  }
 }
 .pill svg {
   flex-shrink: 0;
