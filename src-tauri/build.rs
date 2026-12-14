@@ -64,6 +64,7 @@ fn build_cua_driver() {
     println!("cargo:rerun-if-changed=../scripts/prepare_cua.py");
     println!("cargo:rerun-if-env-changed=NOVA_CUA_ARCHIVE");
     println!("cargo:rerun-if-env-changed=NOVA_CUA_SRC");
+    println!("cargo:rerun-if-env-changed=NOVA_CUA_REFRESH");
     println!("cargo:rerun-if-env-changed=PYTHON");
     if let Some(source) = std::env::var_os("NOVA_CUA_ARCHIVE") {
         println!(
