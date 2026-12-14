@@ -220,7 +220,10 @@ export function SessionTabs() {
 
   onSettled(() => {
     const onDown = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
+      const target =
+        e.target instanceof Element
+          ? e.target
+          : ((e.target as Node | null)?.parentElement ?? null);
       if (ctxMenu() && !target?.closest(".tab-ctx-menu")) {
         setCtxMenu(null);
       }
@@ -1065,24 +1068,24 @@ export function SessionTabs() {
         </Portal>
       </Show>
 
-      {/* Chrome 风格项目分组右键菜单 */}
-      <Show when={groupCtxMeta()} keyed>
+      {/* Chrome 风格项目分组右键菜单（不使用 keyed：避免后台刷新重算 memo 时销毁重建 Portal DOM 吞掉点击） */}
+      <Show when={groupCtxMeta()}>
         {(gm) => (
           <Portal>
             <div
               class="ctx-menu group-ctx-menu"
-              style={{ left: `${gm.x}px`, top: `${gm.y}px` }}
+              style={{ left: `${gm().x}px`, top: `${gm().y}px` }}
               role="menu"
               onMouseDown={(e) => e.stopPropagation()}
             >
               <div class="tab-ctx-summary">
                 <div class="tab-ctx-summary-top">
-                  <span class="tab-ctx-dot" style={{ background: gm.group.color }} />
-                  <span class="tab-ctx-summary-title">{gm.group.name}</span>
-                  <span class="tab-ctx-summary-badge">{gm.group.tabs.length} 个标签</span>
+                  <span class="tab-ctx-dot" style={{ background: gm().group.color }} />
+                  <span class="tab-ctx-summary-title">{gm().group.name}</span>
+                  <span class="tab-ctx-summary-badge">{gm().group.tabs.length} 个标签</span>
                 </div>
-                <div class="tab-ctx-summary-meta" title={gm.group.key}>
-                  <span class="tab-ctx-path">{gm.group.key}</span>
+                <div class="tab-ctx-summary-meta" title={gm().group.key}>
+                  <span class="tab-ctx-path">{gm().group.key}</span>
                 </div>
               </div>
 
@@ -1092,21 +1095,23 @@ export function SessionTabs() {
                 type="button"
                 class="ctx-item"
                 onClick={() => {
-                  toggleTabGroupCollapsed(gm.group.key);
+                  const key = gm().group.key;
                   setGroupCtxMenu(null);
+                  toggleTabGroupCollapsed(key);
                 }}
               >
-                <IconChevron size={13} open={!gm.group.collapsed} />
-                {gm.group.collapsed ? "展开分组" : "折叠分组"}
+                <IconChevron size={13} open={!gm().group.collapsed} />
+                {gm().group.collapsed ? "展开分组" : "折叠分组"}
               </button>
 
-              <Show when={gm.isRealDir}>
+              <Show when={gm().isRealDir}>
                 <button
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const key = gm().group.key;
                     setGroupCtxMenu(null);
-                    openNewSessionForProject(gm.group.key);
+                    openNewSessionForProject(key);
                   }}
                 >
                   <IconPlus size={13} />
@@ -1116,8 +1121,9 @@ export function SessionTabs() {
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const key = gm().group.key;
                     setGroupCtxMenu(null);
-                    void createTerminalThread(gm.group.key).catch((e) => showToast(String(e)));
+                    void createTerminalThread(key).catch((e) => showToast(String(e)));
                   }}
                 >
                   <IconTerminal size={13} />
@@ -1127,8 +1133,9 @@ export function SessionTabs() {
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const key = gm().group.key;
                     setGroupCtxMenu(null);
-                    openAllSessionsModal("all", gm.group.key);
+                    openAllSessionsModal("all", key);
                   }}
                 >
                   <IconLayers size={13} />
@@ -1138,8 +1145,9 @@ export function SessionTabs() {
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const key = gm().group.key;
                     setGroupCtxMenu(null);
-                    void api.openInExplorer(gm.group.key).catch((e) => showToast(String(e)));
+                    void api.openInExplorer(key).catch((e) => showToast(String(e)));
                   }}
                 >
                   <IconFolder size={13} />
@@ -1152,10 +1160,11 @@ export function SessionTabs() {
               <button
                 type="button"
                 class="ctx-item"
-                disabled={!gm.hasOtherGroups}
+                disabled={!gm().hasOtherGroups}
                 onClick={() => {
+                  const key = gm().group.key;
                   setGroupCtxMenu(null);
-                  void closeOtherTabGroups(gm.group.key);
+                  void closeOtherTabGroups(key);
                 }}
               >
                 <IconX size={13} />
@@ -1165,8 +1174,9 @@ export function SessionTabs() {
                 type="button"
                 class="ctx-item danger-soft"
                 onClick={() => {
+                  const key = gm().group.key;
                   setGroupCtxMenu(null);
-                  void closeTabGroup(gm.group.key);
+                  void closeTabGroup(key);
                 }}
               >
                 <IconX size={13} />
@@ -1177,55 +1187,55 @@ export function SessionTabs() {
         )}
       </Show>
 
-      {/* Chrome 风格单标签右键菜单 */}
-      <Show when={ctxMeta()} keyed>
+      {/* Chrome 风格单标签右键菜单（不使用 keyed：避免任意后台会话/CLI/用量刷新重建 Portal DOM 吞掉点击） */}
+      <Show when={ctxMeta()}>
         {(m) => (
           <Portal>
             <div
               class="ctx-menu tab-ctx-menu"
-              style={{ left: `${m.x}px`, top: `${m.y}px` }}
+              style={{ left: `${m().x}px`, top: `${m().y}px` }}
               role="menu"
               onMouseDown={(e) => e.stopPropagation()}
             >
               <div class="tab-ctx-summary">
                 <div class="tab-ctx-summary-top">
-                  <ThreadKindIcon thread={m.root} size={14} />
-                  <span class="tab-ctx-summary-title">{m.root.title || "未命名会话"}</span>
-                  <span class="tab-ctx-summary-badge">{m.badge.label}</span>
+                  <ThreadKindIcon thread={m().root} size={14} />
+                  <span class="tab-ctx-summary-title">{m().root.title || "未命名会话"}</span>
+                  <span class="tab-ctx-summary-badge">{m().badge.label}</span>
                 </div>
-                <div class="tab-ctx-summary-meta" title={m.pKey}>
-                  <span class="tab-ctx-dot" style={{ background: m.projectColor }} />
-                  <span class="tab-ctx-path">{m.pKey}</span>
+                <div class="tab-ctx-summary-meta" title={m().pKey}>
+                  <span class="tab-ctx-dot" style={{ background: m().projectColor }} />
+                  <span class="tab-ctx-path">{m().pKey}</span>
                 </div>
                 <div class="tab-ctx-summary-tags">
-                  <Show when={m.root.worktree?.branch}>
+                  <Show when={m().root.worktree?.branch}>
                     <span class="tab-ctx-tag">
                       <IconGitBranch size={10} />
-                      {m.root.worktree!.branch}
+                      {m().root.worktree?.branch}
                     </span>
                   </Show>
-                  <Show when={!m.root.terminalThread && m.root.model}>
-                    <span class="tab-ctx-tag">{m.root.model}</span>
+                  <Show when={!m().root.terminalThread && m().root.model}>
+                    <span class="tab-ctx-tag">{m().root.model}</span>
                   </Show>
-                  <Show when={m.activeBridge?.worldlineCount != null && m.activeBridge.worldlineCount > 0}>
-                    <span class="tab-ctx-tag">世界线 {m.activeBridge!.worldlineCount}</span>
+                  <Show when={m().activeBridge?.worldlineCount != null && (m().activeBridge?.worldlineCount ?? 0) > 0}>
+                    <span class="tab-ctx-tag">世界线 {m().activeBridge?.worldlineCount}</span>
                   </Show>
-                  <Show when={m.activeBridge?.tokensLabel}>
-                    <span class="tab-ctx-tag">{m.activeBridge!.tokensLabel}</span>
+                  <Show when={m().activeBridge?.tokensLabel}>
+                    <span class="tab-ctx-tag">{m().activeBridge?.tokensLabel}</span>
                   </Show>
-                  <Show when={m.status.phaseLabel !== "空闲"}>
-                    <span class={["tab-ctx-tag", { running: m.status.running, waiting: m.status.waiting, error: m.status.error }]}>
-                      {m.status.phaseLabel}
+                  <Show when={m().status.phaseLabel !== "空闲"}>
+                    <span class={["tab-ctx-tag", { running: m().status.running, waiting: m().status.waiting, error: m().status.error }]}>
+                      {m().status.phaseLabel}
                     </span>
                   </Show>
                 </div>
               </div>
 
-              <Show when={m.status.members.length > 1}>
+              <Show when={m().status.members.length > 1}>
                 <div class="tab-ctx-divider" />
-                <div class="tab-ctx-section-label">Stage 与子 Agent ({m.status.members.length})</div>
+                <div class="tab-ctx-section-label">Stage 与子 Agent ({m().status.members.length})</div>
                 <div class="tab-ctx-stages">
-                  <For each={m.status.members}>
+                  <For each={m().status.members}>
                     {(member) => (
                       <button
                         type="button"
@@ -1236,7 +1246,7 @@ export function SessionTabs() {
                         }}
                       >
                         <span class={["tab-ctx-stage-dot", { running: !!state.running[member.id], subagent: !!member.subagent }]} />
-                        <span class="tab-ctx-stage-name">{stageDisplayLabel(member, m.root.id)}</span>
+                        <span class="tab-ctx-stage-name">{stageDisplayLabel(member, m().root.id)}</span>
                         <Show when={(state.unreadTurns[member.id] ?? 0) > 0}>
                           <span class="tab-ctx-stage-unread">{state.unreadTurns[member.id]}</span>
                         </Show>
@@ -1248,7 +1258,7 @@ export function SessionTabs() {
 
               <div class="tab-ctx-divider" />
 
-              <button type="button" class="ctx-item" onClick={() => startRename(m.root)}>
+              <button type="button" class="ctx-item" onClick={() => startRename(m().root)}>
                 <IconPencil size={13} />
                 重命名会话
               </button>
@@ -1256,37 +1266,40 @@ export function SessionTabs() {
                 type="button"
                 class="ctx-item"
                 onClick={() => {
-                  togglePinTab(m.root.id);
+                  const id = m().root.id;
                   setCtxMenu(null);
+                  togglePinTab(id);
                 }}
               >
-                <IconPin size={13} filled={m.pinned} />
-                {m.pinned ? "取消固定标签" : "固定标签"}
+                <IconPin size={13} filled={m().pinned} />
+                {m().pinned ? "取消固定标签" : "固定标签"}
               </button>
-              <Show when={!m.root.roamingRole}>
+              <Show when={!m().root.roamingRole}>
                 <button
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const root = m().root;
                     setCtxMenu(null);
-                    void toggleStar(m.root);
+                    void toggleStar(root);
                   }}
                 >
-                  <IconStar size={13} filled={!!m.root.starred} />
-                  {m.root.starred ? "取消星标" : "加星标置顶"}
+                  <IconStar size={13} filled={!!m().root.starred} />
+                  {m().root.starred ? "取消星标" : "加星标置顶"}
                 </button>
               </Show>
 
               <div class="tab-ctx-divider" />
 
-              <Show when={m.status.running}>
+              <Show when={m().status.running}>
                 <button
                   type="button"
                   class="ctx-item danger-soft"
                   onClick={() => {
+                    const snap = m();
                     setCtxMenu(null);
-                    if (m.activeBridge?.stopTask) m.activeBridge.stopTask();
-                    else void stopThreadTask(m.root.id);
+                    if (snap.activeBridge?.stopTask) snap.activeBridge.stopTask();
+                    else void stopThreadTask(snap.root.id);
                   }}
                 >
                   <IconStop size={13} />
@@ -1294,30 +1307,32 @@ export function SessionTabs() {
                 </button>
               </Show>
 
-              <Show when={m.activeBridge?.canWorldline && m.activeBridge.toggleWorldline}>
+              <Show when={m().activeBridge?.canWorldline && m().activeBridge?.toggleWorldline}>
                 <button
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const toggle = m().activeBridge?.toggleWorldline;
                     setCtxMenu(null);
-                    m.activeBridge!.toggleWorldline!();
+                    toggle?.();
                   }}
                 >
                   <IconStopwatch size={13} />
-                  {m.activeBridge!.worldlineOpen ? "收起世界线分屏" : "展开世界线分屏"}
-                  <Show when={(m.activeBridge!.worldlineCount ?? 0) > 0}>
-                    <span class="tab-ctx-kbd">{m.activeBridge!.worldlineCount}</span>
+                  {m().activeBridge?.worldlineOpen ? "收起世界线分屏" : "展开世界线分屏"}
+                  <Show when={(m().activeBridge?.worldlineCount ?? 0) > 0}>
+                    <span class="tab-ctx-kbd">{m().activeBridge?.worldlineCount}</span>
                   </Show>
                 </button>
               </Show>
 
-              <Show when={m.activeBridge?.canResumeCli && m.activeBridge.resumeCliSession}>
+              <Show when={m().activeBridge?.canResumeCli && m().activeBridge?.resumeCliSession}>
                 <button
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const resume = m().activeBridge?.resumeCliSession;
                     setCtxMenu(null);
-                    m.activeBridge!.resumeCliSession!();
+                    resume?.();
                   }}
                 >
                   <IconRefresh size={13} />
@@ -1325,13 +1340,14 @@ export function SessionTabs() {
                 </button>
               </Show>
 
-              <Show when={m.activeBridge?.canShare && m.activeBridge.openShare}>
+              <Show when={m().activeBridge?.canShare && m().activeBridge?.openShare}>
                 <button
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const openShare = m().activeBridge?.openShare;
                     setCtxMenu(null);
-                    m.activeBridge!.openShare!();
+                    openShare?.();
                   }}
                 >
                   <IconShare size={13} />
@@ -1339,13 +1355,14 @@ export function SessionTabs() {
                 </button>
               </Show>
 
-              <Show when={m.activeBridge?.canFork && m.activeBridge.forkSession}>
+              <Show when={m().activeBridge?.canFork && m().activeBridge?.forkSession}>
                 <button
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const fork = m().activeBridge?.forkSession;
                     setCtxMenu(null);
-                    m.activeBridge!.forkSession!();
+                    fork?.();
                   }}
                 >
                   <IconCopy size={13} />
@@ -1353,57 +1370,61 @@ export function SessionTabs() {
                 </button>
               </Show>
 
-              <Show when={m.activeBridge?.exportSession}>
+              <Show when={m().activeBridge?.exportSession}>
                 <button
                   type="button"
                   class="ctx-item"
-                  disabled={m.activeBridge!.exportBusy}
+                  disabled={m().activeBridge?.exportBusy}
                   onClick={() => {
+                    const exp = m().activeBridge?.exportSession;
                     setCtxMenu(null);
-                    m.activeBridge!.exportSession!();
+                    exp?.();
                   }}
                 >
                   <IconDownload size={13} />
-                  {m.activeBridge!.exportBusy ? "导出中…" : "导出会话 ZIP"}
+                  {m().activeBridge?.exportBusy ? "导出中…" : "导出会话 ZIP"}
                 </button>
               </Show>
 
-              <Show when={m.activeBridge?.canRecall && m.activeBridge.recallSession}>
+              <Show when={m().activeBridge?.canRecall && m().activeBridge?.recallSession}>
                 <button
                   type="button"
                   class="ctx-item"
-                  disabled={m.activeBridge!.recalling}
+                  disabled={m().activeBridge?.recalling}
                   onClick={() => {
+                    const recall = m().activeBridge?.recallSession;
                     setCtxMenu(null);
-                    m.activeBridge!.recallSession!();
+                    recall?.();
                   }}
                 >
                   <IconDownload size={13} />
-                  {m.activeBridge!.recalling ? "召回中…" : "召回漫游会话"}
+                  {m().activeBridge?.recalling ? "召回中…" : "召回漫游会话"}
                 </button>
               </Show>
 
-              <Show when={m.activeBridge?.canToggleWorkspace && m.activeBridge.toggleWorkspace}>
+              <Show when={m().activeBridge?.canToggleWorkspace && m().activeBridge?.toggleWorkspace}>
                 <button
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const toggle = m().activeBridge?.toggleWorkspace;
                     setCtxMenu(null);
-                    m.activeBridge!.toggleWorkspace!();
+                    toggle?.();
                   }}
                 >
                   <IconPanelRight size={13} />
-                  {m.activeBridge!.workspaceOpen ? "收起右侧栏（文件与产物）" : "打开右侧栏（文件与产物）"}
+                  {m().activeBridge?.workspaceOpen ? "收起右侧栏（文件与产物）" : "打开右侧栏（文件与产物）"}
                 </button>
               </Show>
 
-              <Show when={m.dir && m.root.roamingRole !== "guest"}>
+              <Show when={m().dir && m().root.roamingRole !== "guest"}>
                 <button
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const dir = m().dir;
                     setCtxMenu(null);
-                    void api.openInTerminal(m.dir).catch((e) => showToast(String(e)));
+                    if (dir) void api.openInTerminal(dir).catch((e) => showToast(String(e)));
                   }}
                 >
                   <IconTerminal size={13} />
@@ -1413,8 +1434,9 @@ export function SessionTabs() {
                   type="button"
                   class="ctx-item"
                   onClick={() => {
+                    const dir = m().dir;
                     setCtxMenu(null);
-                    void api.openInExplorer(m.dir).catch((e) => showToast(String(e)));
+                    if (dir) void api.openInExplorer(dir).catch((e) => showToast(String(e)));
                   }}
                 >
                   <IconFolder size={13} />
@@ -1428,8 +1450,9 @@ export function SessionTabs() {
                 type="button"
                 class="ctx-item"
                 onClick={() => {
+                  const id = m().root.id;
                   setCtxMenu(null);
-                  void closeTab(m.root.id, { force: true });
+                  void closeTab(id, { force: true });
                 }}
               >
                 <IconX size={13} />
@@ -1439,10 +1462,11 @@ export function SessionTabs() {
               <button
                 type="button"
                 class="ctx-item"
-                disabled={!m.hasOtherUnpinned}
+                disabled={!m().hasOtherUnpinned}
                 onClick={() => {
+                  const id = m().root.id;
                   setCtxMenu(null);
-                  void closeOtherTabs(m.root.id);
+                  void closeOtherTabs(id);
                 }}
               >
                 <IconX size={13} />
@@ -1451,16 +1475,17 @@ export function SessionTabs() {
               <button
                 type="button"
                 class="ctx-item"
-                disabled={!m.hasRightUnpinned}
+                disabled={!m().hasRightUnpinned}
                 onClick={() => {
+                  const id = m().root.id;
                   setCtxMenu(null);
-                  void closeTabsToRight(m.root.id);
+                  void closeTabsToRight(id);
                 }}
               >
                 <IconChevronRight size={13} />
                 关闭右侧标签
               </button>
-              <Show when={m.hasClosed}>
+              <Show when={m().hasClosed}>
                 <button
                   type="button"
                   class="ctx-item"
@@ -1480,7 +1505,7 @@ export function SessionTabs() {
               <button
                 type="button"
                 class="ctx-item danger"
-                onClick={() => void confirmDeleteSession(m.root)}
+                onClick={() => void confirmDeleteSession(m().root)}
               >
                 <IconTrash size={13} />
                 删除会话…

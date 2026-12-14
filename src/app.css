@@ -1827,8 +1827,11 @@ button {
     color-mix(in srgb, var(--group-color, var(--accent)) 9%, var(--bg)) 0%,
     var(--bg) 64%
   );
+  /* 覆盖 125%/150% 非整数缩放下底部 2px 分组线可能露出的亚像素细边 */
+  box-shadow: 0 1px 0 0 var(--bg);
 }
-/* 激活标签底角内凹圆角导流（::before / ::after）：将底部 2px 分组线丝滑弯折并无缝衔接至激活标签 2px 左右竖边 */
+/* 激活标签底角内凹圆角导流（::before / ::after）：使用原生 border-radius + box-shadow 绘制，
+ * 与顶部圆角同走 Skia 解析抗锯齿，彻底消除 radial-gradient 在 1x/非整数缩放下的锯齿毛边。 */
 .session-tab.in-group.active::before,
 .session-tab.in-group.active::after {
   content: "";
@@ -1836,28 +1839,25 @@ button {
   bottom: 0;
   width: 8px;
   height: 8px;
+  box-sizing: border-box;
   pointer-events: none;
   z-index: 5;
 }
 .session-tab.in-group.active::before {
   left: -8px;
-  background: radial-gradient(
-    circle at 0 0,
-    transparent 5.6px,
-    var(--group-line) 6.05px,
-    var(--group-line) 7.95px,
-    var(--bg) 8.3px
-  );
+  border-right: 2px solid var(--group-line);
+  border-bottom: 2px solid var(--group-line);
+  border-bottom-right-radius: 8px;
+  box-shadow: 5px 5px 0 4px var(--bg);
+  clip-path: inset(0 -1px -1px 0);
 }
 .session-tab.in-group.active::after {
   right: -8px;
-  background: radial-gradient(
-    circle at 100% 0,
-    transparent 5.6px,
-    var(--group-line) 6.05px,
-    var(--group-line) 7.95px,
-    var(--bg) 8.3px
-  );
+  border-left: 2px solid var(--group-line);
+  border-bottom: 2px solid var(--group-line);
+  border-bottom-left-radius: 8px;
+  box-shadow: -5px 5px 0 4px var(--bg);
+  clip-path: inset(0 0 -1px -1px);
 }
 .session-tab.pinned {
   flex: none;

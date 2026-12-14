@@ -838,6 +838,7 @@ export function ChatView() {
       if (!id) return null;
       const meta = currentMeta();
       const tokens = totalTokens();
+      const cost = sessionCost();
       const wsOpen = workspaceOpen();
       const tmOpen = timeMachineExpanded();
       const roam = roamingRole();
@@ -847,7 +848,7 @@ export function ChatView() {
         hasMeta: !!meta,
         modelLabel: state.model || meta?.model || "",
         cliLabel: agentLabel(state.agentKind),
-        tokensLabel: tokens > 0 ? `${fmtTokens(tokens)} tokens${shownSessionCost()}` : "",
+        tokensLabel: tokens > 0 ? `${fmtTokens(tokens)} tokens${cost ? ` · ${cost}` : ""}` : "",
         worldlineCount: timeline()?.checkpoints.length ?? 0,
         worldlineOpen: tmOpen && !wsOpen,
         canWorldline: showTimeMachine(),

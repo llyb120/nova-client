@@ -334,7 +334,38 @@ const [sessionPanelProjectFilter, setSessionPanelProjectFilter] = createSignal<s
 const [allSessionsOpen, setAllSessionsOpen] = createSignal(false);
 const [allSessionsInitialTab, setAllSessionsInitialTab] = createSignal<AllSessionsTab>("all");
 const [allSessionsProjectFilter, setAllSessionsProjectFilter] = createSignal<string | null>(null);
-const [threadRunningSince, setThreadRunningSince] = createSignal<Record<string, number>>({});
+// 记录每个运行中会话的启动时间戳（纯派生 memo，避免 effect 写入触发二次 flush 撕裂）。
+const threadRunningSince = createRoot(() =>
+  createMemo<Record<string, number>>((prev) => {
+    const runningIds = state.threads
+      .filter((t) => !!state.running[t.id] || t.running)
+      .map((t) => t.id);
+    const base = prev ?? {};
+    const stillRunning = new Set<string>(runningIds);
+    let changed = false;
+    for (const id of runningIds) {
+      if (!(id in base)) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) {
+      for (const id of Object.keys(base)) {
+        if (!stillRunning.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return base;
+    const now = Date.now();
+    const next: Record<string, number> = {};
+    for (const id of runningIds) {
+      next[id] = base[id] ?? now;
+    }
+    return next;
+  }),
+);
 const [threadCliLiveMap, setThreadCliLiveMap] = createSignal<Record<string, ThreadCliLiveInfo>>({});
 const [threadErrorsMap, setThreadErrorsMap] = createSignal<Record<string, string>>({});
 const [currentSessionBridge, setCurrentSessionBridge] = createSignal<CurrentSessionActions | null>(null);
@@ -1145,33 +1176,4 @@ createRoot(() => {
   createEffect(collapsedTabGroups, (keys) => writeStringList(COLLAPSED_GROUPS_KEY, keys));
   createEffect(tabGroupOrder, (keys) => writeStringList(GROUP_ORDER_KEY, keys));
   createEffect(favoriteProjects, (items) => writeStringList(FAVORITE_PROJECTS_KEY, items));
-
-  // 3. 记录每个运行中会话的启动时间戳，供活动面板展示实时耗时。
-  createEffect(
-    () =>
-      state.threads
-        .filter((t) => !!state.running[t.id] || t.running)
-        .map((t) => t.id),
-    (runningIds) => {
-      const now = Date.now();
-      setThreadRunningSince((prev) => {
-        let changed = false;
-        const next: Record<string, number> = { ...prev };
-        const stillRunning = new Set<string>(runningIds);
-        for (const id of runningIds) {
-          if (!(id in next)) {
-            next[id] = now;
-            changed = true;
-          }
-        }
-        for (const id of Object.keys(next)) {
-          if (!stillRunning.has(id)) {
-            delete next[id];
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-    },
-  );
 });

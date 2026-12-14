@@ -147,7 +147,7 @@ export function Sidebar(props: {
           <button
             type="button"
             class={["rail-btn", { active: allSessionsOpen() }]}
-            title="搜索与全部会话 (Ctrl+K / Ctrl+P)"
+            title="搜索与全部会话 (Ctrl+K / Ctrl+P / Alt+Alt)"
             aria-label="搜索全部会话"
             aria-expanded={allSessionsOpen() ? "true" : "false"}
             onClick={() => toggleAllSessionsModal("all")}

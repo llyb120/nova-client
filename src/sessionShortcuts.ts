@@ -37,6 +37,7 @@ export const DEFAULT_BROWSER_SHORTCUT_HINTS: ReadonlyArray<{
   { action: "prevTab", keys: "Ctrl/Cmd + Shift + Tab", label: "切换上一个标签" },
   { action: "openAllSessions", keys: "Ctrl/Cmd + K", label: "搜索与全部会话" },
   { action: "openProjects", keys: "Ctrl/Cmd + P", label: "快速搜索会话" },
+  { action: "openAllSessions", keys: "Alt + Alt", label: "双击 Alt 搜索会话" },
   { action: "switchTab", keys: "Alt + 1 ~ 9", label: "切换前九个标签" },
 ];
 
@@ -248,10 +249,13 @@ export function mountSessionShortcuts(options: {
  * - Ctrl/Cmd + W: 关闭当前标签（终端内不抢占 Ctrl+W 删词）
  * - Ctrl/Cmd + Shift + T: 恢复最近关闭的标签
  * - Ctrl/Cmd + Tab / Ctrl/Cmd + Shift + Tab: 切换上/下一个标签
- * - Ctrl/Cmd + K: 打开全部会话管理器
+ * - Ctrl/Cmd + K / Alt + Alt: 打开或收起全部会话搜索窗口
  * - Ctrl/Cmd + Shift + P: 打开项目管理面板
  * - Alt + 1 ~ Alt + 9: 切换前九个标签
  */
+const ALT_DOUBLE_TAP_WINDOW_MS = 400;
+const ALT_TAP_MAX_HOLD_MS = 350;
+
 export function mountBrowserTabShortcuts(handlers: {
   onNewSession: () => void;
   onCloseTab: () => void;
@@ -297,8 +301,90 @@ export function mountBrowserTabShortcuts(handlers: {
     "openProjects",
   ]);
 
+  let altDownAt = 0;
+  let altSoloDown = false;
+  let altSecondTapCandidate = false;
+  let lastAltTapAt = 0;
+
+  const resetAltTap = () => {
+    altDownAt = 0;
+    altSoloDown = false;
+    altSecondTapCandidate = false;
+    lastAltTapAt = 0;
+  };
+
+  const onKeyUp = (event: KeyboardEvent) => {
+    if (event.key !== "Alt") {
+      if (altSoloDown) resetAltTap();
+      return;
+    }
+    if (
+      !altSoloDown ||
+      shortcutCaptureActive ||
+      shortcutRecordingActive ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    ) {
+      resetAltTap();
+      return;
+    }
+    const now = performance.now();
+    const holdMs = now - altDownAt;
+    const isSecondTap = altSecondTapCandidate;
+    altDownAt = 0;
+    altSoloDown = false;
+    altSecondTapCandidate = false;
+    if (holdMs > ALT_TAP_MAX_HOLD_MS) {
+      lastAltTapAt = 0;
+      return;
+    }
+    if (isSecondTap) {
+      lastAltTapAt = 0;
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onOpenAllSessions();
+      return;
+    }
+    lastAltTapAt = now;
+  };
+
+  const onVisibilityChange = () => {
+    if (document.hidden) resetAltTap();
+  };
+
   const onKeyDown = (event: KeyboardEvent) => {
-    if (shortcutCaptureActive || shortcutRecordingActive || event.defaultPrevented || event.isComposing) {
+    if (shortcutCaptureActive || shortcutRecordingActive || event.isComposing) {
+      resetAltTap();
+      return;
+    }
+
+    if (event.key === "Alt") {
+      if (
+        event.repeat ||
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        altSoloDown
+      ) {
+        resetAltTap();
+        return;
+      }
+      const now = performance.now();
+      altDownAt = now;
+      altSoloDown = true;
+      altSecondTapCandidate =
+        lastAltTapAt > 0 && now - lastAltTapAt <= ALT_DOUBLE_TAP_WINDOW_MS;
+      return;
+    }
+
+    // 任意其它按键都会打断单击/双击 Alt（如 Alt+1、Alt+Tab、Alt+V 等），防止误触发。
+    resetAltTap();
+
+    if (event.defaultPrevented) {
       return;
     }
 
@@ -410,6 +496,17 @@ export function mountBrowserTabShortcuts(handlers: {
 
   onSettled(() => {
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("pointerdown", resetAltTap, true);
+    window.addEventListener("blur", resetAltTap);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      resetAltTap();
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("pointerdown", resetAltTap, true);
+      window.removeEventListener("blur", resetAltTap);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   });
 }

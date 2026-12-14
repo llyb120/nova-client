@@ -42,7 +42,11 @@ export function createFileContextMenu() {
   const [menu, setMenu] = createSignal<FileMenu | null>(null);
   const closeMenu = () => setMenu(null);
   const onDocDown = (e: MouseEvent) => {
-    if (!(e.target as HTMLElement).closest(".ctx-menu")) closeMenu();
+    const target =
+      e.target instanceof Element
+        ? e.target
+        : ((e.target as Node | null)?.parentElement ?? null);
+    if (!target?.closest(".ctx-menu")) closeMenu();
   };
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") closeMenu();

@@ -545,6 +545,65 @@ try {
   await page.locator('.tab-ctx-menu').getByRole('button', { name: '线索与 Flow 分享' }).click();
   assert.deepEqual(await page.evaluate(() => window.__bridgeEvents), ['workspace', 'flow']);
 
+  // 3c. Regression: background reactive updates (other tab running / threads list / bridge refresh)
+  // between mousedown and mouseup MUST NOT tear down the context menu Portal DOM or swallow clicks.
+  await page.locator('.session-tab[data-tab-id="t1"]').click({ button: 'right' });
+  await page.locator('.tab-ctx-menu').waitFor();
+  const wlItem = page.locator('.tab-ctx-menu button.ctx-item', { hasText: '展开世界线分屏' });
+  const wlBox = await wlItem.boundingBox();
+  assert.ok(wlBox, 'worldline menu item should be visible');
+  await page.evaluate(() => { window.__tabCtxNode = document.querySelector('.tab-ctx-menu'); });
+  await page.mouse.move(wlBox.x + wlBox.width / 2, wlBox.y + wlBox.height / 2);
+  await page.mouse.down({ button: 'left' });
+  await page.evaluate(() => {
+    window.__setState((s) => {
+      s.running.t3 = true;
+      s.threads.push({
+        id: 't-bg-tick',
+        title: '后台刷新',
+        cwd: 'D:/proj/api-server',
+        agentKind: 'lyra',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        running: false,
+        starred: false,
+        unreadTurns: 0,
+      });
+    });
+  });
+  await page.waitForTimeout(40);
+  const tabCtxSameNode = await page.evaluate(() => document.querySelector('.tab-ctx-menu') === window.__tabCtxNode);
+  await page.mouse.up({ button: 'left' });
+  await page.locator('.tab-ctx-menu').waitFor({ state: 'hidden' });
+  assert.equal(tabCtxSameNode, true, 'tab context menu DOM node must stay intact across background updates');
+  assert.deepEqual(await page.evaluate(() => window.__bridgeEvents), ['workspace', 'flow', 'worldline']);
+
+  // Group context menu must likewise survive background thread mutations between mousedown and mouseup.
+  await novaGroup.locator('.chrome-tab-group-pill').click({ button: 'right' });
+  await page.locator('.group-ctx-menu').waitFor();
+  const collapseItem = page.locator('.group-ctx-menu button.ctx-item', { hasText: '折叠分组' });
+  const collapseBox = await collapseItem.boundingBox();
+  assert.ok(collapseBox, 'group collapse menu item should be visible');
+  await page.evaluate(() => { window.__groupCtxNode = document.querySelector('.group-ctx-menu'); });
+  await page.mouse.move(collapseBox.x + collapseBox.width / 2, collapseBox.y + collapseBox.height / 2);
+  await page.mouse.down({ button: 'left' });
+  await page.evaluate(() => {
+    window.__setState((s) => {
+      s.running.t3 = false;
+      const idx = s.threads.findIndex((t) => t.id === 't-bg-tick');
+      if (idx >= 0) s.threads.splice(idx, 1);
+    });
+  });
+  await page.waitForTimeout(40);
+  const groupCtxSameNode = await page.evaluate(() => document.querySelector('.group-ctx-menu') === window.__groupCtxNode);
+  await page.mouse.up({ button: 'left' });
+  await page.locator('.group-ctx-menu').waitFor({ state: 'hidden' });
+  assert.equal(groupCtxSameNode, true, 'group context menu DOM node must stay intact across background updates');
+  await page.waitForFunction(() => document.querySelector('.chrome-tab-group[data-group-key="D:/proj/nova"]')?.classList.contains('collapsed'));
+  // Restore expanded state for downstream Ctrl+Tab checks
+  await novaGroup.locator('.chrome-tab-group-pill').click();
+  await page.waitForFunction(() => document.querySelectorAll('.chrome-tab-group[data-group-key="D:/proj/nova"] .session-tab').length === 2);
+
   // 4. Test Ctrl+Tab -> cycles in visual order (t1 -> t3 inside nova group -> t2 in api-server group)
   // Also assert ZERO DOM teardown: tab & group DOM nodes keep exact element identity across tab switches!
   const beforeSwitchNodes = await page.evaluate(() => {
@@ -616,6 +675,29 @@ try {
   await searchModal.waitFor();
   await page.keyboard.press('Escape');
   await searchModal.waitFor({ state: 'hidden' });
+
+  // 10b. Double-tap Alt (Alt + Alt) -> toggles Search modal; Alt+1 combo & slow taps must NOT false-trigger
+  await page.keyboard.press('Alt');
+  await page.keyboard.press('Alt');
+  await searchModal.waitFor();
+  await page.keyboard.press('Alt');
+  await page.keyboard.press('Alt');
+  await searchModal.waitFor({ state: 'hidden' });
+
+  // Solo Alt followed quickly by Alt+1 combo must switch tabs without opening search modal
+  await page.keyboard.press('Alt');
+  await page.keyboard.down('Alt');
+  await page.keyboard.press('Digit1');
+  await page.keyboard.up('Alt');
+  await page.waitForTimeout(80);
+  assert.equal(await searchModal.count(), 0, 'Alt followed by Alt+1 must not trigger Alt+Alt search modal');
+
+  // Slow Alt taps separated by >450ms must not trigger search modal
+  await page.keyboard.press('Alt');
+  await page.waitForTimeout(460);
+  await page.keyboard.press('Alt');
+  await page.waitForTimeout(80);
+  assert.equal(await searchModal.count(), 0, 'Slow separate Alt taps must not trigger Alt+Alt search modal');
 
   // 11. Multi-directory tightening (recent 5 + expand/collapse per project + collapse-all) & single-project filter override
   await page.evaluate(() => {
