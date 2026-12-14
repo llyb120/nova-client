@@ -165,8 +165,14 @@ export function HomeView() {
 
   const resizeInput = () => {
     if (!textareaRef) return;
-    textareaRef.style.height = "auto";
-    textareaRef.style.height = Math.min(textareaRef.scrollHeight, 220) + "px";
+    if (!textareaRef.value) {
+      textareaRef.style.height = "";
+      return;
+    }
+    textareaRef.style.height = "0px";
+    const contentH = textareaRef.scrollHeight;
+    const minH = parseFloat(getComputedStyle(textareaRef).minHeight) || 0;
+    textareaRef.style.height = contentH <= minH + 1 ? "" : `${Math.min(contentH, 220)}px`;
   };
 
   createEffect(text, () => queueMicrotask(resizeInput));
@@ -686,7 +692,7 @@ export function HomeView() {
       setSlashStart(null);
       setRoam(null);
       attach.clear();
-      if (textareaRef) textareaRef.style.height = "auto";
+      if (textareaRef) textareaRef.style.height = "";
       submittingPrompt = false;
     } catch (error) {
       submittingPrompt = false;

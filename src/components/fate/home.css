@@ -1,4 +1,7 @@
 :root[data-theme^="fate-"] .home {
+  --fate-input-min: clamp(46px, 8cqh, 80px);
+  --fate-dock-gap: clamp(14px, 4cqh, 56px);
+  --fate-dock-h: calc(83px + var(--fate-input-min) + var(--fate-dock-gap));
   container: fate / size;
   flex-direction: column;
   align-items: center;
@@ -8,7 +11,7 @@
 }
 :root[data-theme^="fate-"] .home-center {
   position: static;
-  margin: 0 0 clamp(14px, 4cqh, 56px);
+  margin: auto 0 var(--fate-dock-gap);
   width: min(94%, 980px);
   max-width: none;
   flex: none;
@@ -36,7 +39,8 @@
   pointer-events: none;
 }
 :root[data-theme^="fate-"] .home-composer .composer-input {
-  min-height: clamp(42px, 7cqh, 76px);
+  height: var(--fate-input-min);
+  min-height: var(--fate-input-min);
   max-height: 32cqh;
 }
 :root[data-theme^="fate-"] .home .recent {
@@ -56,11 +60,10 @@
 :root[data-theme^="fate-"] .home:has(.fate-history[aria-expanded="true"]) .recent {
   display: flex;
 }
+/* 画幅区域独立绝对定位并按空态底部槽位预留高度，输入多行或粘贴附件撑高输入框时画幅与诗文 0px 缩放抖动 */
 .fate-home {
-  flex: 1;
-  position: relative;
-  width: 100%;
-  min-height: 0;
+  position: absolute;
+  inset: 0 0 var(--fate-dock-h) 0;
   container: painting / size;
 }
 .fate-film,
@@ -249,6 +252,9 @@
 .fate-gallery :is(.fate-poem, .fate-veil, .fate-controls > *:not(.fate-expand)) {
   display: none;
 }
+.fate-home.fate-gallery {
+  inset: 0;
+}
 .fate-gallery .fate-film {
   inset: 0;
 }
@@ -348,9 +354,6 @@
   }
 }
 
-:root[data-theme^="fate-"] .home-composer .composer-input:placeholder-shown {
-  height: clamp(46px, 8cqh, 80px) !important;
-}
 @container painting (max-height:335px) {
   .fate-home:not(.fate-gallery) .fate-film {
     inset: 0 0 -7%;

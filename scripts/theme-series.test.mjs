@@ -200,8 +200,31 @@ try {
     return next && next !== first;
   }, first);
   const drawn = await scene();
+  const fateBox = () => page.evaluate(() => {
+    const snap = s => {
+      const r = document.querySelector(s).getBoundingClientRect();
+      return { x: Math.round(r.x * 10) / 10, y: Math.round(r.y * 10) / 10, w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 };
+    };
+    return { home: snap('.fate-home'), art: snap('.fate-art'), poem: snap('.fate-poem'), input: snap('.home-composer .composer-input') };
+  });
+  const beforeInput = await fateBox();
   await input.fill('留在这一幕');
+  await page.waitForTimeout(30);
+  const afterSingleLine = await fateBox();
+  assert.deepEqual(afterSingleLine.input.h, beforeInput.input.h, 'typing a single line keeps Fate home input height unchanged');
+  assert.deepEqual(afterSingleLine.home, beforeInput.home, 'typing single line causes 0px shift on .fate-home');
+  assert.deepEqual(afterSingleLine.art, beforeInput.art, 'typing single line causes 0px shrink/shift on .fate-art');
+  assert.deepEqual(afterSingleLine.poem, beforeInput.poem, 'typing single line causes 0px shift on .fate-poem');
+  await input.fill('第一行\n第二行\n第三行\n第四行\n第五行\n第六行');
+  await page.waitForTimeout(30);
+  const afterMultiLine = await fateBox();
+  assert.ok(afterMultiLine.input.h > beforeInput.input.h + 20, `multi-line input should still expand (${beforeInput.input.h} -> ${afterMultiLine.input.h})`);
+  assert.deepEqual(afterMultiLine.home, beforeInput.home, 'multi-line input expansion causes 0px shrink/shift on .fate-home');
+  assert.deepEqual(afterMultiLine.art, beforeInput.art, 'multi-line input expansion causes 0px shrink/shift on .fate-art');
+  assert.deepEqual(afterMultiLine.poem, beforeInput.poem, 'multi-line input expansion causes 0px shift on .fate-poem');
   await input.fill('');
+  await page.waitForTimeout(30);
+  assert.deepEqual((await fateBox()).input.h, beforeInput.input.h, 'clearing input restores exact initial height');
   assert.equal(await scene(),drawn);
   // Cover all five compositions without relying on the random draw to find Avalon.
   for (const [index, key] of ['caliburn','camelot','camlann','excalibur','avalon'].entries()) {
