@@ -21,7 +21,7 @@ Nova 原生桌面自动化完全由内置的 **Cua Driver**（基于 fork [`http
   - `lyra/mcp/cua.rs` 将驱动返回的 `image` 内容块解码落盘、只读头部解析像素尺寸，直接挂载到 `details.images` 送入视觉模型（无需额外 `read`）。
   - `zoom` 局部特写省略 `frameStream`，避免驱逐整窗主截图。
   - `lyra/provider.rs` 在 Cua 写操作成功但未返回新截图时，自动从 `EphemeralVisualWindow` 省略动作前旧图，防止模型对已关闭弹窗重复点击。
-  - Windows 下 `agent_glow` 的 8ms 人类物理键鼠/Esc 检测在 `delivery_mode="foreground"` 期间实时护航，遇人工接管立即返回 `status="user_intervened"`。
+  - Cua 桌面操作直接由驱动自身管理后台/前台输入与虚拟光标，不再叠加旧版剑来天蓝光效或剑形系统指针；用户随时可通过 Nova 停止按钮立即中止 `cua-driver` 进程。
 
 ## 构建与验证
 

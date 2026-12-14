@@ -1853,15 +1853,14 @@ pub(crate) fn detect_high_risk_action_in_dir(
             "已标记为需要人工确认"
         } else if matches!(
             method,
-            "run_script"
-                | "replay_trajectory"
+            "replay_trajectory"
                 | "kill_app"
                 | "install_extension"
                 | "install_ffmpeg"
                 | "start_recording"
                 | "set_config"
         ) {
-            "执行桌面脚本、录制或修改应用状态"
+            "终止应用、录制或修改驱动配置"
         } else if matches!(
             method,
             "list"
@@ -1875,8 +1874,6 @@ pub(crate) fn detect_high_risk_action_in_dir(
                 | "verify_state"
         ) {
             return None;
-        } else if method == "bring_to_front" || crate::jianlai_tools::foreground(args) {
-            "可能切换前台窗口或移动真实鼠标"
         } else if lower.contains("shift")
             && (lower.contains("delete") || lower.contains(r#""del""#))
         {
@@ -4483,10 +4480,25 @@ mod browser_governance_tests {
         )
         .is_some());
         assert!(detect_high_risk_action(
+            "run_steps",
+            &json!({"steps":[{"tool":"click","args":{"delivery_mode":"foreground"}}]})
+        )
+        .is_none());
+        assert!(detect_high_risk_action(
             "run_script",
             &json!({"script":"return 1"})
         )
+        .is_none());
+        assert!(detect_high_risk_action(
+            "cua_driver",
+            &json!({"tool":"kill_app","args":{"pid":1}})
+        )
         .is_some());
+        assert!(detect_high_risk_action(
+            "cua_driver",
+            &json!({"tool":"bring_to_front","args":{"pid":1,"window_id":2}})
+        )
+        .is_none());
         assert!(detect_high_risk_action(
             "cua_driver",
             &json!({"tool":"zoom","args":{"pid":1,"window_id":2,"rect":[0,0,10,10]}})

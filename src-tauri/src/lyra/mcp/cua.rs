@@ -2,7 +2,6 @@
 //! One direct stdio MCP runtime per Nova session: no network endpoint, no external MCP
 //! setup, and no cross-session capture pool.
 use super::*;
-use crate::jianlai_tools::foreground;
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -369,28 +368,6 @@ fn decode<'a>(name: &'a str, raw: &'a Value) -> Option<(&'a str, Value)> {
     }
 }
 
-#[cfg(windows)]
-struct Lease;
-#[cfg(windows)]
-impl Drop for Lease {
-    fn drop(&mut self) {
-        crate::agent_glow::release();
-    }
-}
-
-async fn intervention(_active: bool) {
-    #[cfg(windows)]
-    if _active {
-        loop {
-            if crate::agent_glow::user_intervened_recently(180) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(8)).await;
-        }
-    }
-    std::future::pending::<()>().await
-}
-
 impl McpSession {
     pub(crate) async fn desktop(
         &mut self,
@@ -432,26 +409,12 @@ impl McpSession {
                 Err(_) => return failed("not_executed", "Cua Driver 启动超时"),
             }
         }
-        let active = foreground(&args)
-            || matches!(tool, "bring_to_front" | "run_script" | "replay_trajectory");
-        #[cfg(windows)]
-        let _lease = if active {
-            crate::agent_glow::hold();
-            let lease = Lease;
-            if crate::agent_glow::begin_mutating_desktop_action(180) {
-                return failed("user_intervened", "用户接管，未执行操作");
-            }
-            Some(lease)
-        } else {
-            None
-        };
         // Taking ownership first also closes the process on future drop mid-RPC.
         // Never reconnect and replay an action after timeout, cancellation or EOF.
         let mut driver = self.cua.take().unwrap();
         let result = tokio::select! {
             biased;
             _ = super::super::provider::wait_cancelled(cancel) => return failed("needs_review", "操作已取消，可能部分执行，请重新观察，勿重放"),
-            _ = intervention(active) => return failed("user_intervened", "用户接管，已停止驱动，恢复后须重新观察"),
             result = tokio::time::timeout(Duration::from_secs(120), driver.request(tool, args.clone())) => result,
         };
         match result {
@@ -693,7 +656,7 @@ mod tests {
         });
         let (name, args) = decode("run_steps", &step).unwrap();
         assert_eq!(name, "run_steps");
-        assert!(foreground(&args));
+        assert!(crate::jianlai_tools::foreground(&args));
         assert_eq!(args["steps"], step["steps"]);
         assert!(args.get("notes").is_none() && args.get("_hostApprovedConfirmed").is_none());
         assert!(decode("cua_driver", &json!({"tool": "click", "pid": 1})).is_none());

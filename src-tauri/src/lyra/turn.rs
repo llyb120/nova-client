@@ -3191,6 +3191,19 @@ pub(crate) mod tests {
         let args = json!({"steps": [{"tool": "hotkey", "args": {"keys": ["SHIFT", "DELETE"]}}]});
         for (name, raw) in [
             ("run_steps", args.clone()),
+            ("cua_driver", json!({"tool": "run_steps", "args": args})),
+            ("cua_driver", json!({"tool": "kill_app", "args": {"pid": 1}})),
+            ("run_script", json!({"script": "return 42", "confirm": true})),
+        ] {
+            assert!(requires_screen_lock(name, &raw), "{name} should require screen lock");
+            assert!(
+                crate::lyra::tools::detect_high_risk_action(name, &raw).is_some(),
+                "{name} should trigger high-risk confirmation"
+            );
+        }
+        // Routine foreground clicks / bring_to_front / benign scripts serialize via screen lock
+        // without nagging the user with a permission card.
+        for (name, raw) in [
             (
                 "run_steps",
                 json!({"steps": [{"tool": "click", "args": {"delivery_mode": "foreground"}}]}),
@@ -3199,13 +3212,13 @@ pub(crate) mod tests {
                 "cua_driver",
                 json!({"tool": "run_steps", "args": {"foreground_fallback": true, "steps": [{}]}}),
             ),
-            ("cua_driver", json!({"tool": "run_steps", "args": args})),
+            ("cua_driver", json!({"tool": "bring_to_front", "args": {"pid": 1, "window_id": 2}})),
             ("run_script", json!({"script": "return 42"})),
         ] {
             assert!(requires_screen_lock(name, &raw), "{name} should require screen lock");
             assert!(
-                crate::lyra::tools::detect_high_risk_action(name, &raw).is_some(),
-                "{name} should trigger high-risk confirmation"
+                crate::lyra::tools::detect_high_risk_action(name, &raw).is_none(),
+                "{name} should not nag with high-risk confirmation"
             );
         }
     }
