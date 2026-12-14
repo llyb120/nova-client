@@ -660,7 +660,7 @@ pub(crate) fn screen_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// 从 `toolResult` 消息中提取合并后的结构化负载（优先解析 `content[0].text` JSON，并补齐 `details` 元数据）。
-fn extract_tool_payload(result: &Value) -> Value {
+pub(super) fn extract_tool_payload(result: &Value) -> Value {
     let mut map = serde_json::Map::new();
     if let Some(parts) = result.get("content").and_then(Value::as_array) {
         for part in parts {
@@ -1524,30 +1524,20 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 let is_screen = screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
                     if is_screen {
+                        // Shared instructions live once in the prompt, not in every UI schema.
                         properties.entry("_after").or_insert_with(|| json!({
-                            "type": "array",
-                            "items": { "type": "integer", "minimum": 1 },
-                            "maxItems": 64,
-                            "description": "可选：同轮前置调用序号（从1开始）。前置为界面工具时必须同时附带非空 _when 条件守卫，并可用 \"$1.delta.handoff.windowId\"、\"$1.clipboard.text\"、\"$1.viewportScreenRect\" 或 _bind 引用前置输出。不传给实际工具。"
+                            "type":"array","items":{"type":"integer","minimum":1},"maxItems":64
                         }));
                         properties.entry("_when").or_insert_with(|| json!({
-                            "type": "object",
-                            "properties": {
-                                "ok": { "type": "boolean" },
-                                "handoff": { "type": ["boolean", "string"] },
-                                "changed": { "type": "boolean" },
-                                "urlContains": { "type": "string" },
-                                "windowContains": { "type": "string" },
-                                "hasClipboard": { "type": "boolean" },
-                                "from": { "type": "integer", "minimum": 1 }
-                            },
-                            "additionalProperties": false,
-                            "description": "可选：跨工具/跨端前置条件守卫。满足时自动插值 $N.<path> 并同轮零往返执行；不满足时安全标记 skipped: precondition_unmet 并附带前置最新观察返回。"
+                            "type":"object","properties":{
+                                "ok":{"type":"boolean"},"handoff":{"type":["boolean","string"]},
+                                "changed":{"type":"boolean"},"urlContains":{"type":"string"},
+                                "windowContains":{"type":"string"},"hasClipboard":{"type":"boolean"},
+                                "from":{"type":"integer","minimum":1}
+                            },"additionalProperties":false
                         }));
                         properties.entry("_bind").or_insert_with(|| json!({
-                            "type": "object",
-                            "additionalProperties": { "type": "string" },
-                            "description": "可选：将前置输出按原始类型注入参数路径，如 {\"windowId\":\"$1.delta.handoff.windowId\",\"viewportScreenRect\":\"$1.viewportScreenRect\"}。"
+                            "type":"object","additionalProperties":{"type":"string"}
                         }));
                     } else {
                         properties.entry("_after").or_insert_with(|| json!({
@@ -1995,6 +1985,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 }
             }
             let takeover = results.iter().any(desktop_taken_over);
+            super::builtin_skill::attach(&s.tools, &base_messages, &mut results);
             for message in results {
                 s.history.record(message);
             }
@@ -3279,6 +3270,10 @@ pub(crate) mod tests {
         assert!(result.error.is_none(), "{result:?}");
         let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
         assert_eq!(bodies.len(), 3);
+        assert!(!bodies[0].to_string().contains("Nova built-in skill"));
+        assert!(bodies[1]["messages"].to_string().contains("Nova built-in skill: chrome"));
+        assert!(!bodies[1]["messages"].to_string().contains("Nova built-in skill: jianlai"));
+        assert!(bodies[2]["messages"].to_string().contains("Nova built-in skill: jianlai"));
         assert!(bodies[1]["messages"].to_string().contains("不接受字段 condition"));
         assert!(bodies[2]["messages"].to_string().contains("等待控件请用"));
         for pair in bodies.windows(2) {

@@ -338,7 +338,13 @@ impl ContextWindow {
                 }
             }
             let after = message["dynamicPromptAfter"].as_str().map(str::to_owned);
+            let skills = (role(&message) == "toolResult")
+                .then(|| message["builtinSkillsAfter"].as_object()).flatten()
+                .map(|map| map.values().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n"));
             out.push(message);
+            if let Some(skills) = skills {
+                crate::lyra::prompt::attach_dynamic(&mut out, &skills);
+            }
             if let Some(dynamic) = after {
                 crate::lyra::prompt::attach_dynamic(&mut out, &dynamic);
             }

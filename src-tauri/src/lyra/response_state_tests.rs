@@ -35,6 +35,8 @@ async fn server(replies: Vec<(u16, String)>) -> (String, tokio::task::JoinHandle
                 bytes.extend_from_slice(&buf[..n]);
                 if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
                     let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+                    // Native CodeBuddy obtains its catalog before the first POST.
+                    if headers.starts_with("get /v3/config ") { break; }
                     let size: usize = headers.lines().find_map(|l| l.strip_prefix("content-length:").map(|s| s.trim().parse().unwrap())).unwrap();
                     if bytes.len() >= end + 4 + size {
                         requests.push(serde_json::from_slice(&bytes[end + 4..end + 4 + size]).unwrap());
@@ -557,4 +559,158 @@ fn client_options_are_retained_for_counting_but_never_forwarded() {
     assert_eq!(model.extra_options["tokenizer"], "o200k_base");
     let body = json!({"messages":[{"role":"user","content":"code \\ \"中文\" <|endoftext|>"}],"tools":[{"schema":{"type":"object"}}]});
     assert!(request_input_budget(&body) >= crate::lyra::tokens::TokenCounter.count_json(&body));
+}
+
+/// Use the same in-process bridge as the client, including JSONL resume, tool
+/// scheduling decorators, catalog lookup and the final HTTP serialization.
+#[tokio::test]
+async fn builtin_skill_wire_and_rollout() {
+    for api in ["openai-completions", "openai-responses", "anthropic-messages", "codebuddy"] {
+        let mut replies = Vec::new();
+        if api == "codebuddy" {
+            replies.push((200, json!({"code":0,"data":{"models":[{"id":"m","supportsToolCall":true}]}}).to_string()));
+        }
+        // Exercise a real file read, Chrome twice, then desktop and resume.
+        // Malformed UI actions stop at native validation, before physical input.
+        for (i, (name, args)) in [
+            ("read", json!({"path":"fixture.rs"})),
+            ("", Value::Null),
+            ("browser_act", json!({"steps":[{"op":"wait_until","condition":"screen_change"}]})),
+            ("browser_act", json!({"steps":[{"op":"click","bogus":0}]})),
+            ("jianlai_act", json!({"actions":[{"action":"wait","x":0}]})),
+            ("", Value::Null),
+            ("", Value::Null),
+        ].into_iter().enumerate() {
+            let id = format!("call_{i}");
+            let done = name.is_empty();
+            let reply = match api {
+                "openai-responses" if done => sse(&[text_response(&id)]),
+                "openai-responses" => {
+                    let item = json!({"type":"function_call","id":format!("fc_{i}"),"call_id":id,
+                        "name":name,"arguments":args.to_string()});
+                    sse(&[json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                        json!({"type":"response.completed","response":{"id":format!("resp_{i}"),"status":"completed","output":[item]}})])
+                }
+                "anthropic-messages" => {
+                    let block = if done { json!({"type":"text","text":"ok"}) }
+                        else { json!({"type":"tool_use","id":id,"name":name,"input":args}) };
+                    sse(&[json!({"type":"message_start","message":{"usage":{"input_tokens":10}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":block}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":if done {"end_turn"} else {"tool_use"}},"usage":{"output_tokens":2}}),
+                        json!({"type":"message_stop"})])
+                }
+                _ => {
+                    let delta = if done { json!({"content":"ok"}) } else {
+                        json!({"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args.to_string()}}]})
+                    };
+                    sse(&[json!({"choices":[{"index":0,"delta":delta,"finish_reason":if done {"stop"} else {"tool_calls"}}],
+                        "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}})]) + "data: [DONE]\n\n"
+                }
+            };
+            replies.push((200, reply));
+        }
+        let (url, captured) = server(replies).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("alkaid")).unwrap();
+        std::fs::write(root.join("fixture.rs"), "fn fixture_entry() {}").unwrap();
+        let config = json!({"model":"local/m","provider":{"local":{"api":api,
+            "options":{"baseURL":url,"apiKey":"fixture"},"models":{"m":{"name":"M"}}}}});
+        std::fs::write(root.join("alkaid/config.jsonc"), config.to_string()).unwrap();
+        let mut session_id = Value::Null;
+        // A pre-upgrade rollout has real visual calls but no skill event. It
+        // should replay unchanged until a *new* call requests the reference.
+        if api == "openai-completions" {
+            let (mut log, _) = crate::lyra::rollout::Rollout::open(
+                &root.join("alkaid/sessions"), "legacy-skills", false, None).unwrap();
+            log.append(&user("prior task"));
+            log.append(&json!({"role":"assistant","content":[{"type":"toolCall","id":"old",
+                "name":"chrome_inspect","arguments":{}}]}));
+            log.append(&json!({"role":"toolResult","toolName":"chrome_inspect","toolCallId":"old",
+                "content":[{"type":"text","text":"legacy observation"}]}));
+            log.append(&json!({"role":"assistant","content":[{"type":"text","text":"done"}]}));
+            session_id = json!("legacy-skills");
+        }
+        for text in ["read fixture.rs", "browser then desktop", "resume"] {
+            let request = json!({"action":"prompt","cwd":root,"mode":"agent","sessionId":session_id,
+                "parts":[{"type":"text","text":text}]});
+            let mut session = crate::lyra::spawn_prompt(None, request, false, Some(root.into()), None);
+            let mut done = false;
+            while let Some(line) = session.events.recv().await {
+                let event: Value = serde_json::from_str(&line).unwrap();
+                assert_ne!(event["ok"], false, "{api} {line}");
+                if event["sessionId"].is_string() { session_id = event["sessionId"].clone(); }
+                done |= event["type"] == "done";
+            }
+            session.task.await.unwrap();
+            assert!(done && session_id.is_string(), "{api}");
+        }
+        let bodies = captured.await.unwrap();
+        assert_eq!(bodies.len(), 7, "{api}");
+        let field = if api == "openai-responses" { "input" } else { "messages" };
+        let mut prior = Vec::new();
+        for (i, body) in bodies.iter().enumerate() {
+            for key in ["tools", "system", "instructions", "prompt_cache_key"] {
+                assert_eq!(body[key], bodies[0][key], "{api} {i} {key}");
+            }
+            let tools = body["tools"].to_string();
+            assert!(tools.contains("browser_tabs") && tools.contains("jianlai_windows") && tools.contains("_after"));
+            assert!(!tools.contains("containerSelector") && !tools.contains("pollMs"));
+            let mut messages = body[field].as_array().unwrap().clone();
+            let wire = body[field].to_string();
+            assert_eq!(wire.matches("Nova built-in skill: chrome").count(), usize::from(i >= 3), "{api} {i}");
+            assert_eq!(wire.matches("Nova built-in skill: jianlai").count(), usize::from(i >= 5), "{api} {i}");
+            assert_eq!(wire.contains("containerSelector"), i >= 3);
+            assert_eq!(wire.contains("pollMs"), i >= 5);
+            if i > 0 { assert!(wire.contains("fixture_entry")); }
+            if api == "openai-completions" { assert!(wire.contains("legacy observation")); }
+            if i == 0 {
+                let ui: Vec<_> = body["tools"].as_array().unwrap().iter().filter(|t| {
+                    let name = t["name"].as_str().or_else(|| t["function"]["name"].as_str()).unwrap();
+                    name.starts_with("browser_") || name.starts_with("jianlai_")
+                }).collect();
+                assert_eq!(ui.len(), 11);
+                eprintln!("{api} UI tools on wire: {} bytes", serde_json::to_vec(&ui).unwrap().len());
+            }
+            // Anthropic moves its cache breakpoints as the tail grows.
+            if api == "anthropic-messages" {
+                for msg in &mut messages {
+                    for block in msg["content"].as_array_mut().unwrap() {
+                        block.as_object_mut().unwrap().remove("cache_control");
+                    }
+                }
+            }
+            assert!(messages.len() > prior.len() && messages.starts_with(&prior), "{api} {i}");
+            prior = messages;
+        }
+    }
+}
+
+#[tokio::test]
+async fn builtin_skill_activation_keeps_responses_checkpoint() {
+    use crate::lyra::{history::user_message, turn::{run_turn, tests::test_session}};
+    let item = json!({"type":"function_call","id":"fc_a","call_id":"call_a",
+        "name":"browser_act","arguments":json!({"steps":[]}).to_string()});
+    let (url, captured) = server(vec![
+        (200, sse(&[json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"id":"resp_skill","status":"completed","output":[item]}})])),
+        (200, sse(&[text_response("resp_done")])),
+    ]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = test_session(url.clone(), dir.path().into());
+    session.model.model = configured(url);
+    session.session_id = "builtin-skill-delta".into();
+    session.read_only = false;
+    session.shell = Some(crate::lyra::prompt::detect_shell());
+    session.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+    let outcome = run_turn(&mut session, Some(user_message("browser", &[])), &mut |_| {}).await;
+    assert!(outcome.error.is_none(), "{outcome:?}");
+    let bodies = captured.await.unwrap();
+    assert_eq!(bodies[1]["tools"], bodies[0]["tools"]);
+    assert_eq!(bodies[1]["previous_response_id"], "resp_skill");
+    let delta = bodies[1]["input"].as_array().unwrap();
+    assert_eq!(delta.len(), 2);
+    assert_eq!(delta[0]["type"], "function_call_output");
+    assert!(delta[1].to_string().contains("Nova built-in skill: chrome"));
 }

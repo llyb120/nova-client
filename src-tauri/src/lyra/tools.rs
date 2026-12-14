@@ -75,13 +75,13 @@ pub fn tool_set(
     });
     if !read_only {
         for desktop in crate::jianlai_tools::definitions() {
-            tools.push(Tool { name: desktop["name"].as_str().unwrap(), description: desktop["description"].as_str().unwrap().into(), parameters: schema(desktop["parameters"].clone()) });
+            tools.push(super::builtin_skill::entry(desktop));
         }
         let vault = crate::vault::tool_definition();
         tools.push(Tool { name: "vault", description: vault["description"].as_str().unwrap().into(), parameters: schema(vault["inputSchema"].clone()) });
         tools.push(crate::nova_control::tool_definition());
         for browser in crate::browser::tools::definitions() {
-            tools.push(Tool { name: browser["name"].as_str().unwrap(), description: browser["description"].as_str().unwrap().into(), parameters: schema(browser["parameters"].clone()) });
+            tools.push(super::builtin_skill::entry(browser));
         }
         for definition in crate::image_generation::tool_definitions() {
             tools.push(Tool {
@@ -3700,7 +3700,11 @@ mod tool_tests {
         assert_eq!(super::pending_bash("await-test"), Some(first), "只挑 waitable 的最早任务");
         assert_eq!(super::pending_bash("other-session"), None, "只看本会话");
 
-        let run = super::spawn_bash(root.path(), &shell, "Write-Output awaited-done", 30, "await-test-2").unwrap();
+        let quick = match shell.kind {
+            crate::lyra::prompt::ShellKind::Bash => "echo awaited-done",
+            crate::lyra::prompt::ShellKind::PowerShell => "Write-Output awaited-done",
+        };
+        let run = super::spawn_bash(root.path(), &shell, quick, 30, "await-test-2").unwrap();
         super::detach_bash(run, None, true);
         let delivered = super::await_pending_bash("await-test-2", None, None, None).await.expect("应交付后台结果");
         assert!(delivered.contains("awaited-done"), "{delivered}");

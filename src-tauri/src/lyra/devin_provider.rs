@@ -679,6 +679,54 @@ mod tests {
     }
 
     #[test]
+    fn builtin_skill_native_protobuf_prefix() {
+        use crate::lyra::{builtin_skill, context::ContextWindow, tools::tool_set};
+        let model = model("https://example.com");
+        let tools = tool_set(false, false, false);
+        let context = ContextWindow::ephemeral(0, 0);
+        let mut history = vec![json!({"role":"user","content":"task"})];
+        let mut prior = Vec::new();
+        let mut definitions = None;
+        for name in ["browser_tabs", "browser_view", "jianlai_windows", ""] {
+            let sent = context.prompt_view(&history);
+            let body = provider::completions_body(&model, "system", &sent, &tools, None, None);
+            let request = encode_request(&body, "fixture", "3000.11.205").unwrap();
+            let fields = decode(&request[5..]).unwrap();
+            let parts = |n| fields.iter().filter(|(id,_)| *id == n)
+                .map(|(_,v)| v.bytes().unwrap().to_vec()).collect::<Vec<_>>();
+            let mut messages = parts(3);
+            for msg in &mut messages {
+                // Field 1 is Devin's per-request UUID. Compare every other byte,
+                // including the model-visible history, arguments and call IDs.
+                let fields = decode(msg).unwrap();
+                let id = value(&fields, 1).text().unwrap();
+                uuid::Uuid::parse_str(id).unwrap();
+                let mut prefix = Vec::new();
+                bytes(&mut prefix, 1, id);
+                assert!(msg.starts_with(&prefix));
+                msg.drain(..prefix.len());
+            }
+            assert!(messages.len() > prior.len() && messages.starts_with(&prior));
+            prior = messages;
+            assert_eq!(value(&fields, 2).text().unwrap(), "system");
+            let defs = parts(10);
+            assert_eq!(&defs, definitions.get_or_insert_with(|| defs.clone()));
+            assert!(!String::from_utf8_lossy(&defs.concat()).contains("containerSelector"));
+            let text = prior.iter().map(|m| {
+                let msg = decode(m).unwrap();
+                value(&msg, 3).text().unwrap().to_owned()
+            }).collect::<String>();
+            assert_eq!(text.matches("Nova built-in skill: chrome").count(), usize::from(name != "browser_tabs"));
+            assert_eq!(text.matches("Nova built-in skill: jianlai").count(), usize::from(name.is_empty()));
+            if name.is_empty() { break; }
+            history.push(json!({"role":"assistant","content":[{"type":"toolCall","id":name,"name":name,"arguments":{}}]}));
+            let mut result = [json!({"role":"toolResult","toolName":name,"toolCallId":name,"content":[{"type":"text","text":"ok"}]})];
+            builtin_skill::attach(&tools, &sent, &mut result);
+            history.extend(result);
+        }
+    }
+
+    #[test]
     fn native_request_preserves_history_tools_images_and_sampling() {
         let mut body = provider::completions_body(&model("https://example.com"), "system", &[
             json!({"role":"user","content":[{"type":"text","text":"你好"},{"type":"image","mimeType":"image/png","data":"AQID"}]}),
