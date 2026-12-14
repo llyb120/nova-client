@@ -63,6 +63,7 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "start_window_drag",
     "show_main_window",
     "set_window_background_color",
+    "minimize_window",
     "toggle_window_maximize",
     "get_window_layout",
     "set_window_layout",

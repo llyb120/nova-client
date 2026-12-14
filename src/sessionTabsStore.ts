@@ -333,6 +333,7 @@ const [activeRailPanel, setActiveRailPanel] = createSignal<RailPanelId | null>(n
 const [sessionPanelProjectFilter, setSessionPanelProjectFilter] = createSignal<string | null>(null);
 const [allSessionsOpen, setAllSessionsOpen] = createSignal(false);
 const [allSessionsInitialTab, setAllSessionsInitialTab] = createSignal<AllSessionsTab>("all");
+const [allSessionsProjectFilter, setAllSessionsProjectFilter] = createSignal<string | null>(null);
 const [threadRunningSince, setThreadRunningSince] = createSignal<Record<string, number>>({});
 const [threadCliLiveMap, setThreadCliLiveMap] = createSignal<Record<string, ThreadCliLiveInfo>>({});
 const [threadErrorsMap, setThreadErrorsMap] = createSignal<Record<string, string>>({});
@@ -350,6 +351,8 @@ export {
   setSessionPanelProjectFilter,
   allSessionsOpen,
   allSessionsInitialTab,
+  allSessionsProjectFilter,
+  setAllSessionsProjectFilter,
   threadRunningSince,
   threadCliLiveMap,
   threadErrorsMap,
@@ -864,13 +867,24 @@ export function closeRailPanel(): void {
   setActiveRailPanel(null);
 }
 
-export function openAllSessionsModal(tab: AllSessionsTab = "all"): void {
+export function openAllSessionsModal(tab: AllSessionsTab = "all", projectFilter: string | null = null): void {
   setAllSessionsInitialTab(tab);
+  setAllSessionsProjectFilter(projectFilter ? normalizeProjectPath(projectFilter) : null);
   setAllSessionsOpen(true);
+}
+
+export function toggleAllSessionsModal(tab: AllSessionsTab = "all", projectFilter: string | null = null): void {
+  if (untrack(allSessionsOpen)) {
+    setAllSessionsOpen(false);
+    setAllSessionsProjectFilter(null);
+    return;
+  }
+  openAllSessionsModal(tab, projectFilter);
 }
 
 export function closeAllSessionsModal(): void {
   setAllSessionsOpen(false);
+  setAllSessionsProjectFilter(null);
 }
 
 export function isFavoriteProject(path: string): boolean {

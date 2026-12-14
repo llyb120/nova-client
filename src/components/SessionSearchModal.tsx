@@ -1,10 +1,11 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { api } from "../ipc";
 import {
   activeTabRootId,
   allSessionsInitialTab,
+  allSessionsProjectFilter,
   chainMembersOf,
   closedTabIds,
   closeTab,
@@ -15,16 +16,19 @@ import {
   projectKeyForThread,
   projectShortName,
   reopenLastClosedTab,
+  setAllSessionsProjectFilter,
   stopThreadTask,
   threadChainStatus,
   togglePinTab,
   visibleThreadsList,
   type AllSessionsTab,
 } from "../sessionTabsStore";
+import { setSidebarLayout, sidebarLayout } from "../sidebarLayout";
 import { deleteThread, setSearchReveal, state } from "../store";
 import type { ThreadMeta } from "../types";
 import { threadBadgeInfo } from "../utils";
 import {
+  IconChevron,
   IconPin,
   IconSearch,
   IconStop,
@@ -33,6 +37,8 @@ import {
   IconX,
   ThreadKindIcon,
 } from "./icons";
+
+const PROJECT_RECENT_LIMIT = 5;
 
 type Result = Awaited<ReturnType<typeof api.searchThreads>>[number];
 
@@ -63,6 +69,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
   const [activeTab, setActiveTab] = createSignal<AllSessionsTab>(untrack(allSessionsInitialTab));
   const [results, setResults] = createSignal<Result[]>([]);
   const [searched, setSearched] = createSignal(false);
+  const [expandedGroups, setExpandedGroups] = createSignal<Set<string>>(new Set());
   let timer: number | undefined;
   let seq = 0;
 
@@ -73,16 +80,171 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
   const allRoots = createMemo(() => {
     const all = visible();
     const validIds = new Set(all.map((t) => t.id));
+    const projFilter = allSessionsProjectFilter();
     return all
-      .filter((t) => !t.parentThreadId || !validIds.has(t.parentThreadId))
+      .filter((t) => {
+        if (t.parentThreadId && validIds.has(t.parentThreadId)) return false;
+        if (projFilter && projectKeyForThread(all, t) !== projFilter) return false;
+        return true;
+      })
       .sort((a, b) => b.updatedAt - a.updatedAt);
   });
 
-  const openList = createMemo(() => {
+  const filteredResults = createMemo(() => {
+    const projFilter = allSessionsProjectFilter();
+    const list = results();
+    if (!projFilter) return list;
+    const all = visible();
     const map = threadById();
+    return list.filter((r) => {
+      const t = map.get(r.threadId);
+      return t ? projectKeyForThread(all, t) === projFilter : false;
+    });
+  });
+
+  // ===== 搜索弹窗键盘上下键选择（↑/↓ 移动高亮，Enter 直接打开选中会话或命中片段，Esc 关闭） =====
+  let modalRef: HTMLDivElement | undefined;
+  let resultsRef: HTMLDivElement | undefined;
+  let inputRef: HTMLInputElement | undefined;
+  let selectedNavEl: HTMLElement | null = null;
+  let navSyncScheduled = false;
+
+  const getNavItems = (): HTMLElement[] =>
+    resultsRef ? Array.from(resultsRef.querySelectorAll<HTMLElement>("[data-search-nav-item]")) : [];
+
+  const clearNavSelection = () => {
+    if (selectedNavEl) {
+      selectedNavEl.classList.remove("kbd-selected");
+      selectedNavEl.removeAttribute("data-kbd-selected");
+      selectedNavEl = null;
+    }
+  };
+
+  const selectNavElement = (el: HTMLElement | null, scroll = false) => {
+    if (selectedNavEl && selectedNavEl !== el) {
+      selectedNavEl.classList.remove("kbd-selected");
+      selectedNavEl.removeAttribute("data-kbd-selected");
+    }
+    selectedNavEl = el;
+    if (el) {
+      el.classList.add("kbd-selected");
+      el.setAttribute("data-kbd-selected", "true");
+      if (scroll) el.scrollIntoView({ block: "nearest" });
+    }
+  };
+
+  const syncNavSelection = (resetToFirst = false) => {
+    const items = getNavItems();
+    if (items.length === 0) {
+      clearNavSelection();
+      return;
+    }
+    if (!resetToFirst && selectedNavEl && selectedNavEl.isConnected && items.includes(selectedNavEl)) {
+      selectNavElement(selectedNavEl, false);
+      return;
+    }
+    selectNavElement(items[0], false);
+  };
+
+  const scheduleNavSync = (resetToFirst = false) => {
+    if (resetToFirst) {
+      navSyncScheduled = false;
+      queueMicrotask(() => syncNavSelection(true));
+      return;
+    }
+    if (navSyncScheduled) return;
+    navSyncScheduled = true;
+    queueMicrotask(() => {
+      navSyncScheduled = false;
+      syncNavSelection(false);
+    });
+  };
+
+  const moveNavSelection = (delta: 1 | -1) => {
+    const items = getNavItems();
+    if (items.length === 0) {
+      clearNavSelection();
+      return;
+    }
+    const curIdx = selectedNavEl ? items.indexOf(selectedNavEl) : -1;
+    const nextIdx =
+      curIdx < 0
+        ? delta > 0
+          ? 0
+          : items.length - 1
+        : (curIdx + delta + items.length) % items.length;
+    selectNavElement(items[nextIdx], true);
+  };
+
+  // 切换页签、筛选项目或搜索结果更新后自动回到第一项高亮
+  createEffect(
+    () => [activeTab(), query().trim(), allSessionsProjectFilter(), filteredResults().length] as const,
+    () => {
+      scheduleNavSync(true);
+    },
+  );
+
+  onSettled(() => {
+    inputRef?.focus({ preventScroll: true });
+    syncNavSelection(true);
+    const observer = resultsRef
+      ? new MutationObserver(() => scheduleNavSync(false))
+      : undefined;
+    if (observer && resultsRef) {
+      observer.observe(resultsRef, { childList: true, subtree: true });
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        props.onClose();
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const items = getNavItems();
+        if (items.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        moveNavSelection(e.key === "ArrowDown" ? 1 : -1);
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (
+          activeEl &&
+          modalRef?.contains(activeEl) &&
+          activeEl.tagName === "BUTTON" &&
+          !activeEl.hasAttribute("data-search-nav-item")
+        ) {
+          return;
+        }
+        const target =
+          selectedNavEl && selectedNavEl.isConnected
+            ? selectedNavEl
+            : getNavItems()[0] ?? null;
+        if (!target) return;
+        e.preventDefault();
+        e.stopPropagation();
+        target.click();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener("keydown", onKeyDown, true);
+      clearNavSelection();
+    };
+  });
+
+  const openList = createMemo(() => {
+    const all = visible();
+    const map = threadById();
+    const projFilter = allSessionsProjectFilter();
     return orderedOpenTabIds()
       .map((id) => map.get(id))
-      .filter((t): t is ThreadMeta => !!t);
+      .filter((t): t is ThreadMeta => !!t && (!projFilter || projectKeyForThread(all, t) === projFilter));
   });
 
   const runningList = createMemo(() =>
@@ -100,10 +262,12 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
   );
 
   const closedList = createMemo(() => {
+    const all = visible();
     const map = threadById();
+    const projFilter = allSessionsProjectFilter();
     return closedTabIds()
       .map((id) => map.get(id))
-      .filter((t): t is ThreadMeta => !!t && !isTabOpen(t.id));
+      .filter((t): t is ThreadMeta => !!t && !isTabOpen(t.id) && (!projFilter || projectKeyForThread(all, t) === projFilter));
   });
 
   const groupedByProject = createMemo(() => {
@@ -120,6 +284,44 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     }
     return [...map.values()];
   });
+
+  // 多目录时收紧每个项目默认仅展示最近 5 条，并支持按项目折叠/展开（复用 collapsedProjects 持久化）
+  const isMultiProject = createMemo(() => groupedByProject().length > 1);
+  const isProjectCollapsed = (key: string) =>
+    !allSessionsProjectFilter() && sidebarLayout.collapsedProjects.includes(key);
+  const toggleProjectCollapse = (key: string) => {
+    const paths = sidebarLayout.collapsedProjects;
+    setSidebarLayout({
+      collapsedProjects: paths.includes(key) ? paths.filter((p) => p !== key) : [...paths, key],
+    });
+    inputRef?.focus({ preventScroll: true });
+  };
+  const toggleGroupExpand = (key: string) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+    inputRef?.focus({ preventScroll: true });
+  };
+  const allProjectsCollapsed = createMemo(() => {
+    const groups = groupedByProject();
+    return groups.length > 1 && groups.every((g) => sidebarLayout.collapsedProjects.includes(g.key));
+  });
+  const toggleAllProjectsCollapsed = () => {
+    const groupKeys = groupedByProject().map((g) => g.key);
+    const groupSet = new Set(groupKeys);
+    if (allProjectsCollapsed()) {
+      setSidebarLayout({
+        collapsedProjects: sidebarLayout.collapsedProjects.filter((p) => !groupSet.has(p)),
+      });
+    } else {
+      const merged = new Set([...sidebarLayout.collapsedProjects, ...groupKeys]);
+      setSidebarLayout({ collapsedProjects: [...merged] });
+    }
+    inputRef?.focus({ preventScroll: true });
+  };
 
   const search = (value: string) => {
     setQuery(value);
@@ -173,6 +375,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
 
     return (
       <div
+        data-search-nav-item="true"
         class={["session-search-recent", "session-manager-row", { active: active(), opened: opened() }]}
         role="button"
         tabindex={0}
@@ -264,26 +467,40 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
 
   return (
     <div class="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
-      <div class="modal session-search-modal" role="dialog" aria-label="全部会话管理器">
+      <div ref={modalRef} class="modal session-search-modal" role="dialog" aria-modal="true" aria-label="全部会话管理器">
         <label class="session-search-input">
           <IconSearch size={15} />
           <input
+            ref={inputRef}
             type="search"
-            placeholder="搜索全部会话标题、提问和回复…（Esc 关闭）"
+            placeholder="搜索全部会话标题、提问和回复…"
             value={query()}
-            ref={(el) => queueMicrotask(() => el.focus())}
             onInput={(e) => search(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") props.onClose();
-              const first = results()[0];
-              if (e.key === "Enter" && !query().trim() && allRoots()[0]) void open(allRoots()[0].id);
-              else if (e.key === "Enter" && first) void open(first.threadId, first.hits[0]?.itemId);
-            }}
           />
+          <span class="session-search-kbd-hint">↑↓ 选择 · Enter 打开 · Esc 关闭</span>
           <button type="button" class="icon-btn" title="关闭" onClick={props.onClose}>
             <IconX size={15} />
           </button>
         </label>
+
+        <Show when={allSessionsProjectFilter()}>
+          {(projPath) => (
+            <div class="rail-project-filter-bar session-search-proj-bar">
+              <span class="rail-project-filter-dot" style={{ background: projectColor(projPath()) }} />
+              <span class="rail-project-filter-name" title={projPath()}>
+                仅看项目：{projectShortName(projPath())}
+              </span>
+              <button
+                type="button"
+                class="rail-project-filter-clear"
+                title="清除项目筛选"
+                onClick={() => setAllSessionsProjectFilter(null)}
+              >
+                <IconX size={11} />
+              </button>
+            </div>
+          )}
+        </Show>
 
         <Show when={!query().trim()}>
           <div class="session-manager-tabs" role="tablist">
@@ -291,7 +508,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               type="button"
               role="tab"
               class={["session-manager-tab", { active: activeTab() === "all" }]}
-              onClick={() => setActiveTab("all")}
+              onClick={() => { setActiveTab("all"); inputRef?.focus({ preventScroll: true }); }}
             >
               全部 ({allRoots().length})
             </button>
@@ -299,7 +516,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               type="button"
               role="tab"
               class={["session-manager-tab", { active: activeTab() === "open" }]}
-              onClick={() => setActiveTab("open")}
+              onClick={() => { setActiveTab("open"); inputRef?.focus({ preventScroll: true }); }}
             >
               已打开标签 ({openList().length})
             </button>
@@ -307,7 +524,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               type="button"
               role="tab"
               class={["session-manager-tab", { active: activeTab() === "running" }]}
-              onClick={() => setActiveTab("running")}
+              onClick={() => { setActiveTab("running"); inputRef?.focus({ preventScroll: true }); }}
             >
               运行中 ({runningList().length})
             </button>
@@ -315,7 +532,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               type="button"
               role="tab"
               class={["session-manager-tab", { active: activeTab() === "unread" }]}
-              onClick={() => setActiveTab("unread")}
+              onClick={() => { setActiveTab("unread"); inputRef?.focus({ preventScroll: true }); }}
             >
               未读 ({unreadList().length})
             </button>
@@ -323,31 +540,83 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               type="button"
               role="tab"
               class={["session-manager-tab", { active: activeTab() === "closed" }]}
-              onClick={() => setActiveTab("closed")}
+              onClick={() => { setActiveTab("closed"); inputRef?.focus({ preventScroll: true }); }}
             >
               最近关闭 ({closedList().length})
             </button>
+            <Show when={activeTab() === "all" && isMultiProject()}>
+              <button
+                type="button"
+                class="session-manager-collapse-all"
+                title={allProjectsCollapsed() ? "展开全部项目分组" : "折叠全部项目分组"}
+                onClick={toggleAllProjectsCollapsed}
+              >
+                {allProjectsCollapsed() ? "全部展开" : "全部折叠"}
+              </button>
+            </Show>
           </div>
         </Show>
 
-        <div class="session-search-results">
+        <div
+          ref={resultsRef}
+          class="session-search-results"
+          onMouseMove={(e) => {
+            const navEl = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-search-nav-item]");
+            if (navEl && navEl !== selectedNavEl && resultsRef?.contains(navEl)) {
+              selectNavElement(navEl, false);
+            }
+          }}
+        >
           <Show when={!query().trim()}>
             <Show when={activeTab() === "all"}>
               <For
                 each={groupedByProject()}
                 fallback={<div class="session-search-empty">暂无会话记录</div>}
               >
-                {(group) => (
-                  <div class="session-manager-group">
-                    <div class="session-search-section session-manager-group-head" title={group.key}>
-                      <span class="session-manager-proj-dot" style={{ background: group.color }} />
-                      <span>{group.name}</span>
-                      <span class="session-manager-group-path">{group.key}</span>
-                      <span class="session-manager-group-count">{group.threads.length}</span>
+                {(group) => {
+                  const collapsed = () => isProjectCollapsed(group.key);
+                  const collapsible = () => isMultiProject() && group.threads.length > PROJECT_RECENT_LIMIT;
+                  const expanded = () => expandedGroups().has(group.key);
+                  const visibleThreads = () =>
+                    collapsible() && !expanded()
+                      ? group.threads.slice(0, PROJECT_RECENT_LIMIT)
+                      : group.threads;
+
+                  return (
+                    <div class={["session-manager-group", { collapsed: collapsed() }]} data-project-group={group.key}>
+                      <button
+                        type="button"
+                        class={["session-search-section", "session-manager-group-head", { collapsed: collapsed() }]}
+                        aria-expanded={!collapsed() ? "true" : "false"}
+                        title={`${group.key}（点击${collapsed() ? "展开" : "折叠"}项目）`}
+                        onClick={() => toggleProjectCollapse(group.key)}
+                      >
+                        <span class="session-manager-proj-dot" style={{ background: group.color }} />
+                        <span class="session-manager-group-name">{group.name}</span>
+                        <span class="session-manager-group-path">{group.key}</span>
+                        <span class="session-manager-group-count">{group.threads.length}</span>
+                        <IconChevron size={12} open={!collapsed()} />
+                      </button>
+                      <Show when={!collapsed()}>
+                        <For each={visibleThreads()}>{(t) => renderSessionRow(t, false)}</For>
+                        <Show when={collapsible()}>
+                          <button
+                            type="button"
+                            class={["session-manager-group-more", { expanded: expanded() }]}
+                            onClick={() => toggleGroupExpand(group.key)}
+                          >
+                            <IconChevron size={12} open={expanded()} />
+                            <span>
+                              {expanded()
+                                ? "收起"
+                                : `展开其余 ${group.threads.length - PROJECT_RECENT_LIMIT} 个会话`}
+                            </span>
+                          </button>
+                        </Show>
+                      </Show>
                     </div>
-                    <For each={group.threads}>{(t) => renderSessionRow(t, false)}</For>
-                  </div>
-                )}
+                  );
+                }}
               </For>
             </Show>
 
@@ -406,7 +675,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
 
           <Show when={!!query().trim()}>
             <For
-              each={results()}
+              each={filteredResults()}
               fallback={
                 <Show when={searched()}>
                   <div class="session-search-empty">没有匹配的会话</div>
@@ -418,7 +687,12 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
                 const title = () => meta()?.title || "未命名会话";
                 return (
                   <div class="session-search-thread">
-                    <button type="button" class="session-search-title" onClick={() => void open(r.threadId)}>
+                    <button
+                      type="button"
+                      data-search-nav-item="true"
+                      class="session-search-title"
+                      onClick={() => void open(r.threadId)}
+                    >
                       <Show when={meta()}>
                         {(m) => (
                           <span class={`thread-agent ${threadBadgeInfo(m()).cls}`} title={threadBadgeInfo(m()).title}>
@@ -437,6 +711,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
                       {(hit) => (
                         <button
                           type="button"
+                          data-search-nav-item="true"
                           class="session-search-snippet"
                           onClick={() => void open(r.threadId, hit.itemId)}
                         >

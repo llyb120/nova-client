@@ -17,12 +17,11 @@ try {
     import {
       activeTabRootId,
       closeTab,
-      openAllSessionsModal,
       registerCurrentSessionActions,
       reopenLastClosedTab,
       switchTabByIndex,
       switchTabRelative,
-      toggleFolderPanel,
+      toggleAllSessionsModal,
     } from './src/sessionTabsStore';
     import { mountBrowserTabShortcuts } from './src/sessionShortcuts';
     import { initWindowResizeGuard } from './src/windowResize';
@@ -41,8 +40,8 @@ try {
         onReopenClosedTab: () => void reopenLastClosedTab(),
         onNextTab: () => void switchTabRelative(1),
         onPrevTab: () => void switchTabRelative(-1),
-        onOpenAllSessions: () => openAllSessionsModal('all'),
-        onOpenProjects: () => toggleFolderPanel(),
+        onOpenAllSessions: () => toggleAllSessionsModal('all'),
+        onOpenProjects: () => toggleAllSessionsModal('all'),
         onSwitchTabIndex: (index) => void switchTabByIndex(index),
       });
       return (
@@ -85,6 +84,7 @@ try {
     window.__bgCalls = [];
     window.__cancelled = [];
     window.__maximizeCalls = 0;
+    window.__minimizeCalls = 0;
     let isMax = false;
     localStorage.clear();
     const threadsById = {};
@@ -99,6 +99,10 @@ try {
         if (cmd === 'plugin:app|version') return '0.1.809';
         if (cmd === 'set_window_background_color') {
           window.__bgCalls.push(args);
+          return null;
+        }
+        if (cmd === 'minimize_window') {
+          window.__minimizeCalls += 1;
           return null;
         }
         if (cmd === 'toggle_window_maximize') {
@@ -171,16 +175,19 @@ try {
     syncBridge();
   });
 
-  // 1. Verify 52px narrow rail with single Folder icon (no duplicate Layers/Activity on rail)
+  // 1. Verify 52px narrow rail: Folder button removed, Search button moved to left rail, top-right Search & Activity removed
   const contentBox = await page.locator('#content-pane').boundingBox();
   assert.equal(Math.round(contentBox.x), 52, 'main content starts right after 52px icon rail');
-  assert.equal(await page.locator('.sidebar-rail button[aria-label="项目与会话"]').count(), 1, 'single Folder button manages projects & sessions');
+  assert.equal(await page.locator('.sidebar-rail button[aria-label="搜索全部会话"]').count(), 1, 'Search button lives in left icon rail');
+  assert.equal(await page.locator('.sidebar-rail button[aria-label="项目与会话"]').count(), 0, 'Folder button removed from left rail');
   assert.equal(await page.locator('.sidebar-rail button[aria-label="会话管理"]').count(), 0, 'duplicate Layers rail button removed');
   assert.equal(await page.locator('.sidebar-rail button[aria-label="活动任务"]').count(), 0, 'duplicate rail Activity button removed');
 
-  // 1b. Verify top-right Activity button is removed, refined group colors & group dots are present,
-  // and native toggle_window_maximize command is wired on the titlebar maximize button.
+  // 1b. Verify top-right Search & Activity buttons are removed, and native minimize/maximize commands are wired.
+  assert.equal(await page.locator('.session-tabs-tools button[aria-label="搜索全部会话"]').count(), 0, 'top-right Search button moved out of titlebar');
   assert.equal(await page.locator('.session-tabs-tools button[aria-label="活动任务"]').count(), 0, 'top-right Activity button removed');
+  await page.locator('button[aria-label="最小化"]').click();
+  assert.equal(await page.evaluate(() => window.__minimizeCalls), 1, 'titlebar minimize uses native minimize_window');
   await page.locator('button[aria-label="最大化"]').click();
   await page.locator('button[aria-label="还原"]').waitFor();
   assert.equal(await page.evaluate(() => window.__maximizeCalls), 1, 'titlebar maximize uses native toggle_window_maximize');
@@ -196,19 +203,47 @@ try {
   assert.equal(await page.locator('.session-tab').count(), 3, 'three cross-project root tabs open; stage stays nested under t1');
   assert.equal(await page.locator('.chrome-tab-group').count(), 2, 'tabs automatically grouped into two project groups');
   assert.equal(await page.locator('.chrome-tab-group-dot').count(), 2, 'each group pill renders its refined color dot');
-  const lightC7 = await page.evaluate(() => {
+  const paletteCheck = await page.evaluate(() => {
     const prev = document.documentElement.dataset.theme;
-    document.documentElement.dataset.theme = 'haibara-light';
-    const val = getComputedStyle(document.documentElement).getPropertyValue('--tab-group-c7').trim().toLowerCase();
+    const readPalette = (theme) => {
+      document.documentElement.dataset.theme = theme;
+      const cs = getComputedStyle(document.documentElement);
+      return Array.from({ length: 8 }, (_, i) => cs.getPropertyValue(`--tab-group-c${i}`).trim().toLowerCase());
+    };
+    const res = {
+      inkDark: readPalette('ink-dark'),
+      steinsGate: readPalette('steins-gate'),
+      haibaraLight: readPalette('haibara-light'),
+      gujianLight: readPalette('gujian-light'),
+      rainbow: readPalette('rainbow'),
+    };
     if (prev) document.documentElement.dataset.theme = prev;
     else delete document.documentElement.dataset.theme;
-    return val;
+    return res;
   });
-  assert.notEqual(lightC7, '#d93025', 'harsh Google alarm red removed from default light tab group palette');
+  for (const [themeName, colors] of Object.entries(paletteCheck)) {
+    assert.equal(new Set(colors).size, 8, `${themeName} defines 8 distinct colorful tab group hues`);
+    assert.ok(!colors.includes('#d93025'), `${themeName} excludes harsh Google alarm red`);
+  }
+  assert.notDeepEqual(paletteCheck.inkDark, paletteCheck.steinsGate, 'warm dark themes adapt palette to theme mood');
+  assert.notDeepEqual(paletteCheck.haibaraLight, paletteCheck.gujianLight, 'light theme families adapt palette to theme mood');
   const novaGroup = page.locator('.chrome-tab-group[data-group-key="D:/proj/nova"]');
   assert.equal(await novaGroup.locator('.session-tab').count(), 2, 'same-project tabs (t1 worktree + t3) live in one group');
   assert.equal(await page.locator('.session-tab[data-tab-id="t1"] .session-tab-sub-badge').textContent(), '+1', 'stage badge appears on root tab');
   assert.equal(await page.locator('.session-tab[data-tab-id="t2"] .session-tab-unread').textContent(), '2', 'unread badge shown on t2 tab');
+
+  // 2a. Verify expanded group pill is a top-edge corner badge (occupies ZERO horizontal width next to tabs)
+  const cornerBadgeCheck = await page.evaluate(() => {
+    const group = document.querySelector('.chrome-tab-group');
+    const pill = group.querySelector('.chrome-tab-group-pill');
+    const firstTab = group.querySelector('.session-tab');
+    const pr = pill.getBoundingClientRect();
+    const tr = firstTab.getBoundingClientRect();
+    return { pillBottom: pr.bottom, tabTop: tr.top, pillHeight: pr.height, alignedLeft: Math.abs(pr.left - tr.left) < 12 };
+  });
+  assert.ok(cornerBadgeCheck.pillHeight <= 16, `expanded group badge is compact corner tag (h=${cornerBadgeCheck.pillHeight})`);
+  assert.ok(cornerBadgeCheck.pillBottom <= cornerBadgeCheck.tabTop + 1, 'corner badge sits above tab row without consuming horizontal tab width');
+  assert.ok(cornerBadgeCheck.alignedLeft, 'corner badge aligns cleanly above first tab of group');
 
   // 2b. Verify ZERO layout shift when switching tabs: every tab, group container, and + button keep exact (x, y, width, height)!
   const measureStripRects = () => page.evaluate(() => {
@@ -294,64 +329,103 @@ try {
   await page.keyboard.press('Control+Shift+T');
   await page.waitForFunction(() => document.querySelectorAll('.session-tab').length === 3);
 
-  // 8. Press Ctrl+P -> opens centered Folder Modal Dialog directly (without CurrentSessionCard!),
-  // and supports ArrowDown / ArrowUp / Enter keyboard selection!
-  await page.keyboard.press('Control+p');
-  const dialog = page.locator('.folder-manager-modal[role="dialog"]');
-  await dialog.waitFor();
-  const dialogBox = await dialog.boundingBox();
-  assert.ok(dialogBox.x > 120, `folder manager opens as centered dialog via Ctrl+P (x=${dialogBox.x})`);
-  assert.equal(await page.locator('.current-session-card').count(), 0, 'CurrentSessionCard removed from Folder dialog');
-  const contentBoxWhileDialog = await page.locator('#content-pane').boundingBox();
-  assert.equal(Math.round(contentBoxWhileDialog.x), 52, 'dialog does not push main content');
-  assert.equal(Math.round(contentBoxWhileDialog.width), Math.round(contentBox.width), 'main content keeps original width');
+  // 8. Click left rail Search icon -> opens Search / All-Sessions Modal with Up/Down/Enter keyboard selection!
+  await page.locator('.sidebar-rail button[aria-label="搜索全部会话"]').click();
+  const searchModal = page.locator('.session-search-modal');
+  await searchModal.waitFor();
+  assert.equal(await page.locator('.folder-manager-modal').count(), 0, 'legacy Folder manager dialog completely removed');
+  assert.ok(await page.locator('.session-manager-tabs').isVisible());
 
   // Verify initial keyboard highlight + ArrowDown/ArrowUp navigation + Enter opens the highlighted session
-  await page.waitForFunction(() => document.querySelectorAll('.folder-manager-modal .kbd-selected').length === 1);
-  const firstSelectedTitle = await page.locator('.folder-manager-modal .kbd-selected .thread-title').textContent();
+  await page.waitForFunction(() => document.querySelectorAll('.session-search-modal .kbd-selected').length === 1);
+  const firstSearchTitle = await page.locator('.session-search-modal .kbd-selected .session-search-title-text').textContent();
   await page.keyboard.press('ArrowDown');
-  const secondSelectedTitle = await page.locator('.folder-manager-modal .kbd-selected .thread-title').textContent();
-  assert.notEqual(secondSelectedTitle, firstSelectedTitle, 'ArrowDown moves selection to next session row');
+  const secondSearchTitle = await page.locator('.session-search-modal .kbd-selected .session-search-title-text').textContent();
+  assert.notEqual(secondSearchTitle, firstSearchTitle, 'ArrowDown moves selection to next session row in Search modal');
   await page.keyboard.press('ArrowUp');
-  assert.equal(await page.locator('.folder-manager-modal .kbd-selected .thread-title').textContent(), firstSelectedTitle, 'ArrowUp moves selection back');
+  assert.equal(await page.locator('.session-search-modal .kbd-selected .session-search-title-text').textContent(), firstSearchTitle, 'ArrowUp moves selection back');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Enter');
-  await dialog.waitFor({ state: 'hidden' });
+  await searchModal.waitFor({ state: 'hidden' });
 
-  // Reopen via Ctrl+P, switch to Projects tab, verify keyboard selection works there too
+  // 9. Press Ctrl+P -> also opens Search modal; typing query supports ArrowDown/ArrowUp across search hits & snippets!
   await page.keyboard.press('Control+p');
-  await dialog.waitFor();
-  await page.locator('.rail-panel-tabs').getByRole('tab', { name: '项目' }).click();
-  await page.locator('.projects-panel').waitFor();
-  await page.waitForFunction(() => document.querySelectorAll('.projects-panel .kbd-selected').length === 1);
-  const firstProjSelected = await page.locator('.projects-panel .kbd-selected').textContent();
+  await searchModal.waitFor();
+  await page.locator('.session-search-input input').fill('API');
+  await page.locator('.session-search-snippet').first().waitFor();
+  await page.waitForFunction(() => document.querySelector('.session-search-modal .kbd-selected')?.classList.contains('session-search-title'));
   await page.keyboard.press('ArrowDown');
-  const secondProjSelected = await page.locator('.projects-panel .kbd-selected').textContent();
-  assert.notEqual(secondProjSelected, firstProjSelected, 'ArrowDown moves selection inside Projects tab');
+  await page.waitForFunction(() => document.querySelector('.session-search-modal .kbd-selected')?.classList.contains('session-search-snippet'));
+  await page.keyboard.press('Enter');
+  await searchModal.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('#active-id')?.textContent === 't2');
 
-  // 10. Switch to Activity tab -> running task t1 listed and stoppable
-  await page.locator('.rail-panel-tabs').getByRole('tab', { name: /活动/ }).click();
-  await page.locator('.activity-panel').waitFor();
-  await page.locator('.activity-item').first().waitFor();
-  await page.locator('.activity-act-btn.danger').first().click();
-  assert.deepEqual(await page.evaluate(() => window.__cancelled), ['t1']);
-
-  // 11. Press Ctrl+P again -> toggles Folder dialog closed
-  await page.keyboard.press('Control+p');
-  await dialog.waitFor({ state: 'hidden' });
-
-  // Reopen via Folder button and verify Escape closes it cleanly
-  await page.locator('.sidebar-rail button[aria-label="项目与会话"]').click();
-  await dialog.waitFor();
-  await page.keyboard.press('Escape');
-  await dialog.waitFor({ state: 'hidden' });
-
-  // 12. Press Ctrl+K -> opens All-Sessions Manager modal
+  // 10. Press Ctrl+K -> opens Search modal, Escape closes it cleanly
   await page.keyboard.press('Control+k');
-  await page.locator('.session-search-modal').waitFor();
-  assert.ok(await page.locator('.session-manager-tabs').isVisible());
+  await searchModal.waitFor();
   await page.keyboard.press('Escape');
-  await page.locator('.session-search-modal').waitFor({ state: 'hidden' });
+  await searchModal.waitFor({ state: 'hidden' });
+
+  // 11. Multi-directory tightening (recent 5 + expand/collapse per project + collapse-all) & single-project filter override
+  await page.evaluate(() => {
+    const now = Date.now();
+    window.__setState((s) => {
+      const extra = Array.from({ length: 5 }, (_, i) => ({
+        id: `t-extra-${i}`,
+        title: `Nova 历史会话 ${i + 1}`,
+        cwd: 'D:/proj/nova',
+        agentKind: 'lyra',
+        createdAt: now - 10000 - i * 1000,
+        updatedAt: now - 10000 - i * 1000,
+        running: false,
+        starred: false,
+        unreadTurns: 0,
+      }));
+      s.threads = [...s.threads, ...extra];
+    });
+  });
+  await page.keyboard.press('Control+k');
+  await searchModal.waitFor();
+  const novaModalGroup = searchModal.locator('.session-manager-group[data-project-group="D:/proj/nova"]');
+  assert.equal(await novaModalGroup.locator('.session-manager-row').count(), 5, 'multi-directory Search modal limits each project to 5 recent sessions');
+  const expandMoreBtn = novaModalGroup.locator('.session-manager-group-more');
+  assert.equal((await expandMoreBtn.textContent())?.trim(), '展开其余 2 个会话');
+  await expandMoreBtn.click();
+  assert.equal(await novaModalGroup.locator('.session-manager-row').count(), 7, 'clicking expand-more reveals remaining sessions in that project');
+  assert.equal((await expandMoreBtn.textContent())?.trim(), '收起');
+  await expandMoreBtn.click();
+  assert.equal(await novaModalGroup.locator('.session-manager-row').count(), 5, 'clicking collapse-more tightens back to 5 sessions');
+
+  // Collapse project group via header click -> hides its rows and keeps keyboard selection on remaining visible group
+  const novaHead = novaModalGroup.locator('.session-manager-group-head');
+  await novaHead.click();
+  assert.equal(await novaHead.getAttribute('aria-expanded'), 'false', 'clicking group header folds the project');
+  assert.equal(await novaModalGroup.locator('.session-manager-row').count(), 0, 'folded project hides its session rows');
+  await page.waitForFunction(() => document.querySelector('.session-search-modal .kbd-selected .session-search-title-text')?.textContent === 'API 重构');
+
+  // Collapse-all & Expand-all toggle
+  const collapseAllBtn = searchModal.locator('.session-manager-collapse-all');
+  await collapseAllBtn.click();
+  assert.equal((await collapseAllBtn.textContent())?.trim(), '全部展开');
+  assert.equal(await searchModal.locator('.session-manager-row').count(), 0, 'collapse-all folds all project groups');
+  await collapseAllBtn.click();
+  assert.equal((await collapseAllBtn.textContent())?.trim(), '全部折叠');
+  assert.equal(await novaModalGroup.locator('.session-manager-row').count(), 5, 'expand-all restores all project groups');
+
+  // Fold nova again, close modal, then open single-project view via tab group context menu -> must show all 7 sessions uncollapsed!
+  await novaHead.click();
+  await page.keyboard.press('Escape');
+  await searchModal.waitFor({ state: 'hidden' });
+
+  // Group context menu "查看此项目全部会话" opens Search modal pre-filtered to that project
+  await novaGroup.locator('.chrome-tab-group-pill').click({ button: 'right' });
+  await page.locator('.group-ctx-menu').waitFor();
+  await page.locator('.group-ctx-menu').getByRole('button', { name: '查看此项目全部会话' }).click();
+  await searchModal.waitFor();
+  await page.locator('.session-search-proj-bar').waitFor();
+  assert.equal(await novaModalGroup.locator('.session-manager-row').count(), 7, 'single-project filter overrides collapsed state and shows all sessions without 5-item cap');
+  await page.keyboard.press('Escape');
+  await searchModal.waitFor({ state: 'hidden' });
 
   // 13. Verify resize flicker fix: html bg synced, canvas contain stays stable without toggling strict
   const initialBgCalls = await page.evaluate(() => window.__bgCalls.length);

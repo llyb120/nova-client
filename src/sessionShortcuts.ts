@@ -35,8 +35,8 @@ export const DEFAULT_BROWSER_SHORTCUT_HINTS: ReadonlyArray<{
   { action: "reopenClosedTab", keys: "Ctrl/Cmd + Shift + T", label: "恢复最近关闭的标签" },
   { action: "nextTab", keys: "Ctrl/Cmd + Tab", label: "切换下一个标签" },
   { action: "prevTab", keys: "Ctrl/Cmd + Shift + Tab", label: "切换上一个标签" },
-  { action: "openAllSessions", keys: "Ctrl/Cmd + K", label: "打开全部会话" },
-  { action: "openProjects", keys: "Ctrl/Cmd + P", label: "打开项目与会话" },
+  { action: "openAllSessions", keys: "Ctrl/Cmd + K", label: "搜索与全部会话" },
+  { action: "openProjects", keys: "Ctrl/Cmd + P", label: "快速搜索会话" },
   { action: "switchTab", keys: "Alt + 1 ~ 9", label: "切换前九个标签" },
 ];
 

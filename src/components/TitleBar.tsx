@@ -71,6 +71,15 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JS
     };
   });
 
+  const minimizeWindow = async () => {
+    try {
+      await invoke<void>("minimize_window");
+      return;
+    } catch {
+      // 非桌面或降级环境回落到 Tauri 默认接口
+    }
+    await appWindow.minimize();
+  };
   const toggleMaximize = async () => {
     try {
       const next = await invoke<boolean>("toggle_window_maximize");
@@ -177,7 +186,7 @@ export function TitleBar(props: { onOpenStarlinkSettings?: () => void; tabs?: JS
             class="titlebar-window-btn"
             title="最小化"
             aria-label="最小化"
-            onClick={() => void appWindow.minimize()}
+            onClick={() => void minimizeWindow()}
           >
             <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M1.5 6h9" /></svg>
           </button>

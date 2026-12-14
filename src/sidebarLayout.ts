@@ -19,9 +19,34 @@ try {
 export const [sidebarLayout, updateSidebarLayout] = createStore(initial);
 export function setSidebarLayout(patch: Partial<typeof defaultSidebarLayout>) {
   updateSidebarLayout(draft => {
-    const next = validated({ ...draft, ...patch });
-    Object.assign(draft, next);
-    try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* 本次窗口内仍然生效。 */ }
+    const next = validated({
+      collapsed: patch.collapsed ?? draft.collapsed,
+      collapsedProjects: patch.collapsedProjects ?? draft.collapsedProjects,
+    });
+    if (draft.collapsed !== next.collapsed) {
+      draft.collapsed = next.collapsed;
+    }
+    if (patch.collapsedProjects !== undefined) {
+      const nextSet = new Set(next.collapsedProjects);
+      for (let i = draft.collapsedProjects.length - 1; i >= 0; i -= 1) {
+        if (!nextSet.has(draft.collapsedProjects[i])) {
+          draft.collapsedProjects.splice(i, 1);
+        }
+      }
+      const existing = new Set(draft.collapsedProjects);
+      for (const path of next.collapsedProjects) {
+        if (!existing.has(path)) {
+          draft.collapsedProjects.push(path);
+          existing.add(path);
+        }
+      }
+    }
+    try {
+      localStorage.setItem(key, JSON.stringify({
+        collapsed: draft.collapsed,
+        collapsedProjects: [...draft.collapsedProjects],
+      }));
+    } catch { /* 本次窗口内仍然生效。 */ }
   });
 }
 

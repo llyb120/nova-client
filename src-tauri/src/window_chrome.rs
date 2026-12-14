@@ -1,13 +1,13 @@
-//! Windows 原生主窗口防闪烁与无边框最大化/还原优化。
+//! Windows 原生主窗口防闪烁与无边框最小化/最大化/还原优化。
 //!
-//! 解决 Tauri 2（tao + wry/WebView2）在 Windows `decorations: false` 下最大化/还原闪白屏的根因：
-//! 1. tao 的 `set_maximized` 在 `ShowWindow` 后还会额外调用 `SetWindowLongW` + `SetWindowPos(SWP_FRAMECHANGED)`
-//!    + 第二次 `ShowWindow`，导致 DWM 丢弃过渡帧并整窗闪白；改用原生 `WM_SYSCOMMAND(SC_MAXIMIZE/SC_RESTORE)` 绕过。
-//! 2. tao 主窗口缺少 `WS_CLIPCHILDREN` 且与 `WRY_WEBVIEW` 容器类均带 `CS_HREDRAW | CS_VREDRAW`，导致每次
-//!    缩放/还原都会整窗失效并重擦背景；补齐 `WS_CLIPCHILDREN`、移除重绘类标志并在 `WM_STYLECHANGING` 持续守护。
-//! 3. `WRY_WEBVIEW` 容器窗口无背景画刷、不处理 `WM_ERASEBKGND`，且 wry 在 `WM_SIZE` 用 `SWP_ASYNCWINDOWPOS`
-//!    异步滞后调整容器尺寸；改在主窗口 `WM_SIZE` 同步预调容器尺寸，并为两层窗口同步主题色 `HBRUSH` 与 `WM_ERASEBKGND`。
-//! 4. 无边框窗口保留 `WS_CAPTION`（供 Aero Snap）时，拦截 `WM_NCPAINT` 防止经典白色标题栏闪现，并同步 DWM 深浅色与标题栏色。
+//! 解决 Tauri 2（tao + wry/WebView2）在 Windows `decorations: false` 下的闪白与残影问题：
+//! 1. tao 的 `set_maximized` / `set_minimized` 在 `ShowWindow` 后还会额外调用 `SetWindowLongW` +
+//!    `SetWindowPos(SWP_FRAMECHANGED)` + 第二次 `ShowWindow`，导致 DWM 闪白/重刷；
+//!    改用原生 `WM_SYSCOMMAND(SC_MINIMIZE / SC_MAXIMIZE / SC_RESTORE)` 直接执行。
+//! 2. 为主窗口补齐并守护 `WS_CLIPCHILDREN`，使父窗口 `WM_ERASEBKGND` 不会覆盖 WebView2 子窗口区域。
+//! 3. 同步主窗口与 `WRY_WEBVIEW` 容器的主题色 `HBRUSH`（`GCLP_HBRBACKGROUND` + `WM_ERASEBKGND`）与
+//!    DWM 深浅色模式，并在 `WM_SIZE` 同步调整 `WRY_WEBVIEW` 尺寸（不使用 `SWP_NOREDRAW` / `WM_NCPAINT`
+//!    吞消息，避免最小化还原或最大化时露出未重绘的脏表面背景）。
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -16,17 +16,15 @@ use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSI
 use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassLongPtrW, GetClassNameW, GetClientRect, GetWindow, GetWindowLongPtrW, IsWindow,
-    IsZoomed, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, CS_HREDRAW,
-    CS_VREDRAW, GCLP_HBRBACKGROUND, GCL_STYLE, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, SC_MAXIMIZE,
-    SC_RESTORE, SIZE_MINIMIZED, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_NOZORDER,
-    WM_DESTROY, WM_ERASEBKGND, WM_NCPAINT, WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND,
-    WS_CLIPCHILDREN,
+    GetClassNameW, GetClientRect, GetWindow, GetWindowLongPtrW, IsWindow, IsZoomed, PostMessageW,
+    SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, GCLP_HBRBACKGROUND,
+    GWL_STYLE, GW_CHILD, GW_HWNDNEXT, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MINIMIZED,
+    STYLESTRUCT, SWP_NOACTIVATE, SWP_NOZORDER, WM_DESTROY, WM_ERASEBKGND, WM_SIZE,
+    WM_STYLECHANGING, WM_SYSCOMMAND, WS_CLIPCHILDREN,
 };
 
 const MAIN_SUBCLASS_ID: usize = 0x4E4F_5641; // "NOVA"
 const CONTAINER_SUBCLASS_ID: usize = 0x4E4F_5642; // "NOVB"
-const DWMWA_CAPTION_COLOR_ATTR: u32 = 35;
 /// 启动初始底色（与 `tauri.conf.json` 的 `#07090e` 一致，COLORREF 为 0x00BBGGRR）。
 const INITIAL_BG_COLORREF: u32 = rgb_to_colorref(0x07, 0x09, 0x0e);
 
@@ -53,7 +51,6 @@ unsafe fn find_wry_container_child(parent: HWND) -> Option<HWND> {
         let len = GetClassNameW(child, buf.as_mut_ptr(), buf.len() as i32);
         if len > 0 {
             let name = &buf[..len as usize];
-            // "WRY_WEBVIEW"
             const TARGET: &[u16] = &[
                 b'W' as u16,
                 b'R' as u16,
@@ -98,14 +95,6 @@ unsafe fn current_brush() -> HBRUSH {
     ensure_brush_for_color(BG_COLORREF.load(Ordering::SeqCst))
 }
 
-unsafe fn strip_class_redraw_flags(hwnd: HWND) {
-    let style = GetClassLongPtrW(hwnd, GCL_STYLE);
-    let cleaned = style & !((CS_HREDRAW | CS_VREDRAW) as usize);
-    if cleaned != style {
-        SetClassLongPtrW(hwnd, GCL_STYLE, cleaned as isize);
-    }
-}
-
 unsafe fn apply_brush_to_window_class(hwnd: HWND, brush: HBRUSH) {
     if !hwnd.is_null() && !brush.is_null() {
         SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
@@ -120,7 +109,6 @@ unsafe fn ensure_container_hardened(parent: HWND) -> Option<HWND> {
         if (style & WS_CLIPCHILDREN as isize) == 0 {
             SetWindowLongPtrW(child, GWL_STYLE, style | WS_CLIPCHILDREN as isize);
         }
-        strip_class_redraw_flags(child);
         apply_brush_to_window_class(child, current_brush());
         let _ = SetWindowSubclass(child, Some(container_subclass_proc), CONTAINER_SUBCLASS_ID, 0);
         CONTAINER_SUBCLASSED_HWND.store(child_key, Ordering::SeqCst);
@@ -181,15 +169,13 @@ unsafe extern "system" fn main_subclass_proc(
             }
         }
         WM_ERASEBKGND => return paint_background(hwnd, wparam as HDC),
-        // 主窗口为无边框自定义标题栏（decorations: false），抑制经典非客户区重绘避免白条闪现。
-        WM_NCPAINT => return 0,
         WM_SIZE if wparam != SIZE_MINIMIZED as usize => {
             let width = (lparam as u32 & 0xFFFF) as i32;
             let height = ((lparam as u32 >> 16) & 0xFFFF) as i32;
             if width > 0 && height > 0 {
                 if let Some(child) = ensure_container_hardened(hwnd) {
-                    // 在 wry 的 parent_subclass_proc 调用 SetBounds + SWP_ASYNCWINDOWPOS 之前，
-                    // 先同步调整容器窗口尺寸并加 SWP_NOREDRAW，消除多帧滞后与白底露缝。
+                    // 在 wry 调用 SetBounds + SWP_ASYNCWINDOWPOS 之前同步对齐容器尺寸，
+                    // 允许正常重绘（不加 SWP_NOREDRAW）以避免最小化还原时出现脏表面残影。
                     let _ = SetWindowPos(
                         child,
                         std::ptr::null_mut(),
@@ -197,7 +183,7 @@ unsafe extern "system" fn main_subclass_proc(
                         0,
                         width,
                         height,
-                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                 }
             }
@@ -210,7 +196,6 @@ unsafe extern "system" fn main_subclass_proc(
             }
             let old = BG_BRUSH.swap(0, Ordering::SeqCst) as HBRUSH;
             if !old.is_null() {
-                // 先清掉类画刷引用再释放旧画刷，防止销毁期间悬空指针。
                 SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0);
                 let _ = DeleteObject(old as _);
             }
@@ -227,13 +212,6 @@ unsafe fn sync_dwm_appearance(hwnd: HWND, r: u8, g: u8, b: u8) {
         DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
         &dark as *const i32 as *const c_void,
         std::mem::size_of::<i32>() as u32,
-    );
-    let caption_color = rgb_to_colorref(r, g, b);
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_CAPTION_COLOR_ATTR,
-        &caption_color as *const COLORREF as *const c_void,
-        std::mem::size_of::<COLORREF>() as u32,
     );
 }
 
@@ -252,7 +230,6 @@ pub fn install(window: &tauri::WebviewWindow) {
         if (style & WS_CLIPCHILDREN as isize) == 0 {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_CLIPCHILDREN as isize);
         }
-        strip_class_redraw_flags(hwnd);
         let brush = current_brush();
         apply_brush_to_window_class(hwnd, brush);
         let _ = ensure_container_hardened(hwnd);
@@ -261,7 +238,7 @@ pub fn install(window: &tauri::WebviewWindow) {
     });
 }
 
-/// 同步原生类画刷、子容器画刷与 DWM 标题栏底色，确保与前端当前主题的 `--bg` 保持一致。
+/// 同步原生类画刷、子容器画刷与 DWM 深浅色模式，确保与前端当前主题的 `--bg` 保持一致。
 pub fn update_background_color(window: &tauri::WebviewWindow, r: u8, g: u8, b: u8) {
     let Ok(raw_hwnd) = window.hwnd() else {
         return;
@@ -308,6 +285,19 @@ pub async fn toggle_maximize(window: tauri::WebviewWindow) -> Result<bool, Strin
         })
         .map_err(|e| e.to_string())?;
     rx.await.map_err(|e| e.to_string())
+}
+
+/// 原生最小化：直接投递 `WM_SYSCOMMAND(SC_MINIMIZE)`，绕过 tao `apply_diff` 的重刷与二次 `ShowWindow`。
+pub fn minimize(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let hwnd_val = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    window
+        .run_on_main_thread(move || unsafe {
+            let hwnd = hwnd_val as HWND;
+            if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                let _ = PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as WPARAM, 0);
+            }
+        })
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

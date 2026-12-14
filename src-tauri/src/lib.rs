@@ -2679,6 +2679,19 @@ fn set_window_background_color(app: tauri::AppHandle, r: u8, g: u8, b: u8) {
     }
 }
 
+/// 最小化主窗口：Windows 上走原生 `WM_SYSCOMMAND(SC_MINIMIZE)` 绕过 tao `apply_diff` 的闪动与二次 ShowWindow。
+#[tauri::command]
+fn minimize_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        window_chrome::minimize(&window)
+    }
+    #[cfg(not(windows))]
+    {
+        window.minimize().map_err(|e| e.to_string())
+    }
+}
+
 /// 切换主窗口最大化/还原：Windows 上走原生 `WM_SYSCOMMAND` 绕过 tao `apply_diff` 的白屏闪动。
 #[tauri::command]
 async fn toggle_window_maximize(window: tauri::WebviewWindow) -> Result<bool, String> {
@@ -6146,6 +6159,7 @@ pub fn run() {
             report_activity,
             show_main_window,
             set_window_background_color,
+            minimize_window,
             toggle_window_maximize,
             start_window_drag,
             updater::get_window_layout,

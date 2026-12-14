@@ -25,11 +25,10 @@ import { mountBrowserTabShortcuts, mountSessionShortcuts, setShortcutRecordingAc
 import {
   activeTabRootId,
   closeTab,
-  openAllSessionsModal,
   reopenLastClosedTab,
   switchTabByIndex,
   switchTabRelative,
-  toggleFolderPanel,
+  toggleAllSessionsModal,
 } from "./sessionTabsStore";
 import { syncWorkspaceOpen } from "./workspaceLayout";
 import { initWindowResizeGuard } from "./windowResize";
@@ -210,8 +209,8 @@ export default function App() {
     onReopenClosedTab: () => void reopenLastClosedTab(),
     onNextTab: () => void switchTabRelative(1),
     onPrevTab: () => void switchTabRelative(-1),
-    onOpenAllSessions: () => openAllSessionsModal("all"),
-    onOpenProjects: () => toggleFolderPanel(),
+    onOpenAllSessions: () => toggleAllSessionsModal("all"),
+    onOpenProjects: () => toggleAllSessionsModal("all"),
     onSwitchTabIndex: (index) => void switchTabByIndex(index),
   });
 

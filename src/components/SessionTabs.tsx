@@ -20,7 +20,6 @@ import {
   isTabPinned,
   openAllSessionsModal,
   openNewSessionForProject,
-  openRailPanel,
   openTabGroupKeys,
   openTabGroups,
   orderedOpenTabIds,
@@ -861,7 +860,7 @@ export function SessionTabs() {
       {/* 留白拖动区：模拟 Chrome 标签栏空白处，支持拖动与双击最大化窗口 */}
       <div class="session-tabs-drag-fill" aria-hidden="true" />
 
-      {/* 右侧快捷动作组：全部会话下拉 / 搜索 / 右侧栏 */}
+      {/* 右侧快捷动作组：全部会话下拉 / 右侧栏 */}
       <div class="session-tabs-tools">
         <button
           ref={allMenuBtnRef}
@@ -873,17 +872,6 @@ export function SessionTabs() {
           onClick={openAllMenu}
         >
           <IconChevron size={13} open />
-        </button>
-
-        <button
-          type="button"
-          class={["session-tabs-tool-btn", { active: allSessionsOpen() }]}
-          title="搜索与全部会话 (Ctrl+K)"
-          aria-label="搜索全部会话"
-          onClick={() => openAllSessionsModal("all")}
-        >
-          <IconSearch size={13} />
-          <span class="session-tabs-tool-label">搜索</span>
         </button>
 
         <Show when={currentSessionBridge()?.canToggleWorkspace && currentSessionBridge()?.toggleWorkspace}>
@@ -1114,7 +1102,7 @@ export function SessionTabs() {
                   class="ctx-item"
                   onClick={() => {
                     setGroupCtxMenu(null);
-                    openRailPanel("sessions", gm.group.key);
+                    openAllSessionsModal("all", gm.group.key);
                   }}
                 >
                   <IconLayers size={13} />
@@ -1478,12 +1466,14 @@ export function SessionTabs() {
 
       {/* 全部会话管理器 / 全局搜索弹窗 (Ctrl+K) */}
       <Show when={allSessionsOpen()}>
-        <SessionSearchModal
-          onOpen={async (id) => {
-            await activateTab(id, { exactThread: true });
-          }}
-          onClose={closeAllSessionsModal}
-        />
+        <Portal>
+          <SessionSearchModal
+            onOpen={async (id) => {
+              await activateTab(id, { exactThread: true });
+            }}
+            onClose={closeAllSessionsModal}
+          />
+        </Portal>
       </Show>
     </div>
   );
