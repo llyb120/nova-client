@@ -29,11 +29,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GA_ROOT, GWL_EXSTYLE,
-    GWL_STYLE, GW_HWNDPREV, GW_OWNER, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetWindow, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, GW_OWNER,
 };
 
 #[derive(Debug, Clone)]
@@ -306,311 +304,15 @@ pub(crate) fn window_owner(hwnd: u64) -> Option<u64> {
     (!owner.0.is_null()).then_some(owner.0 as usize as u64)
 }
 
-/// Visible windows `owner` owns (its dialogs and floating popups), as
-/// `(window_id, title)`. Titled dialogs match `list_windows`; untitled owned
-/// popups (emoji pickers, menus, popovers) are included while visible,
-/// uncloaked, non-tiny and interactive so callers can inspect or target them.
+/// Visible, titled windows `owner` directly owns (its dialogs), as
+/// `(window_id, title)`. These are separate `window_id`s in `list_windows`
+/// whose UIA elements appear in the owner's tree.
 pub(crate) fn owned_windows(owner: u64) -> Vec<(u64, String)> {
-    let Some(owner_pid) = window_owner_pid(owner) else {
-        return Vec::new();
-    };
-    struct OwnedScan {
-        owner: u64,
-        owner_pid: u32,
-        found: Vec<(u64, String)>,
-    }
-    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let scan = &mut *(lparam.0 as *mut OwnedScan);
-        let raw = hwnd.0 as usize as u64;
-        if raw == scan.owner || !IsWindowVisible(hwnd).as_bool() {
-            return TRUE;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != scan.owner_pid || !owner_chain_reaches_target(scan.owner, raw, window_owner) {
-            return TRUE;
-        }
-        let title = read_window_title(hwnd);
-        if !title.trim().is_empty() {
-            scan.found.push((raw, title));
-            return TRUE;
-        }
-        // Untitled owned popups: require a live, visible, interactive surface
-        // so hidden helper/shadow HWNDs never pollute `owned_windows`.
-        let minimized = IsIconic(hwnd).as_bool();
-        let cloaked = window_is_cloaked(hwnd);
-        let (_, _, width, height) = get_window_bounds(hwnd);
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let class = window_class_name(hwnd);
-        if is_addressable_untitled_popup(UntitledPopupFacts {
-            minimized,
-            cloaked,
-            width,
-            height,
-            has_owner: true,
-            has_popup_style: (style & WS_POPUP.0) != 0,
-            has_caption_style: (style & WS_CAPTION.0) == WS_CAPTION.0,
-            is_click_through_layered: is_click_through_layered_ex(ex_style),
-            is_shadow_class: is_shadow_window_class(&class),
-        }) {
-            scan.found.push((raw, String::new()));
-        }
-        TRUE
-    }
-    let mut scan = OwnedScan {
-        owner,
-        owner_pid,
-        found: Vec::new(),
-    };
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut scan as *mut OwnedScan as isize));
-    }
-    scan.found
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AboveWindowKind {
-    /// Invisible, cloaked, tiny (<= 1px), driver cursor overlay, shadow helper
-    /// (`SysShadow`), or click-through layered overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`).
-    Ignored,
-    /// Floating popup, menu, or owned dialog belonging to the same process and
-    /// associated with `target` (never an unrelated titled sibling main window).
-    SameProcessOverlay,
-    /// Foreign process window or unrelated sibling window of the same process.
-    Occluding,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct AboveWindowFacts {
-    target_pid: u32,
-    above_pid: u32,
-    owned_by_target: bool,
-    has_other_owner: bool,
-    has_popup_style: bool,
-    has_caption_style: bool,
-    title_empty: bool,
-    is_tool_or_noactivate: bool,
-    is_menu_class: bool,
-    is_click_through_layered: bool,
-    is_shadow_class: bool,
-    width: i32,
-    height: i32,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct UntitledPopupFacts {
-    minimized: bool,
-    cloaked: Option<bool>,
-    width: i32,
-    height: i32,
-    has_owner: bool,
-    has_popup_style: bool,
-    has_caption_style: bool,
-    is_click_through_layered: bool,
-    is_shadow_class: bool,
-}
-
-fn is_click_through_layered_ex(ex_style: u32) -> bool {
-    (ex_style & WS_EX_LAYERED.0) != 0 && (ex_style & WS_EX_TRANSPARENT.0) != 0
-}
-
-fn is_shadow_window_class(class: &str) -> bool {
-    class == "SysShadow"
-}
-
-fn is_addressable_untitled_popup(f: UntitledPopupFacts) -> bool {
-    window_is_on_screen(f.minimized, f.cloaked, f.width, f.height)
-        && f.width >= 8
-        && f.height >= 8
-        && !f.is_click_through_layered
-        && !f.is_shadow_class
-        && (f.has_owner || f.has_popup_style || !f.has_caption_style)
-}
-
-fn classify_above_window(f: AboveWindowFacts) -> AboveWindowKind {
-    if f.width <= 1 || f.height <= 1 || f.is_shadow_class || f.is_click_through_layered {
-        return AboveWindowKind::Ignored;
-    }
-    if f.above_pid != f.target_pid {
-        return AboveWindowKind::Occluding;
-    }
-    if f.owned_by_target {
-        return AboveWindowKind::SameProcessOverlay;
-    }
-    if f.has_other_owner {
-        return AboveWindowKind::Occluding;
-    }
-    let non_tiny = f.width >= 8 && f.height >= 8;
-    let unowned_popup = non_tiny
-        && !f.has_caption_style
-        && (f.title_empty
-            || (f.has_popup_style && (f.is_tool_or_noactivate || f.is_menu_class)));
-    if unowned_popup {
-        AboveWindowKind::SameProcessOverlay
-    } else {
-        AboveWindowKind::Occluding
-    }
-}
-
-fn rects_intersect_bounds(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
-    a.0.max(b.0) < a.2.min(b.2) && a.1.max(b.1) < a.3.min(b.3)
-}
-
-fn read_window_title(hwnd: HWND) -> String {
-    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
-    if title_len <= 0 {
-        return String::new();
-    }
-    let mut buf = vec![0u16; (title_len + 1) as usize];
-    unsafe { GetWindowTextW(hwnd, &mut buf) };
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..n])
-}
-
-fn classify_top_level_above(
-    target_root: u64,
-    target_pid: u32,
-    above: HWND,
-    exclude_hwnd: Option<u64>,
-) -> AboveWindowKind {
-    let above_u64 = above.0 as usize as u64;
-    if above_u64 == 0 || above_u64 == target_root || Some(above_u64) == exclude_hwnd {
-        return AboveWindowKind::Ignored;
-    }
-    if !unsafe { IsWindowVisible(above) }.as_bool()
-        || unsafe { IsIconic(above) }.as_bool()
-        || window_is_cloaked(above) == Some(true)
-    {
-        return AboveWindowKind::Ignored;
-    }
-    let Some(above_pid) = window_owner_pid(above_u64) else {
-        return AboveWindowKind::Ignored;
-    };
-    let (_, _, width, height) = get_window_bounds(above);
-    let ex_style = unsafe { GetWindowLongPtrW(above, GWL_EXSTYLE) } as u32;
-    let class = window_class_name(above);
-    let is_click_through_layered = is_click_through_layered_ex(ex_style);
-    let is_shadow_class = is_shadow_window_class(&class);
-    if width <= 1 || height <= 1 || is_shadow_class || is_click_through_layered {
-        return AboveWindowKind::Ignored;
-    }
-    if above_pid != target_pid {
-        return AboveWindowKind::Occluding;
-    }
-    let owned_by_target = owner_chain_reaches_target(target_root, above_u64, window_owner);
-    let has_other_owner = !owned_by_target && window_owner(above_u64).is_some();
-    let style = unsafe { GetWindowLongPtrW(above, GWL_STYLE) } as u32;
-    let has_popup_style = (style & WS_POPUP.0) != 0;
-    let has_caption_style = (style & WS_CAPTION.0) == WS_CAPTION.0;
-    let is_tool_or_noactivate =
-        (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0;
-    let is_menu_class = class == "#32768";
-    let title_empty = if owned_by_target || has_other_owner {
-        false
-    } else {
-        read_window_title(above).trim().is_empty()
-    };
-    classify_above_window(AboveWindowFacts {
-        target_pid,
-        above_pid,
-        owned_by_target,
-        has_other_owner,
-        has_popup_style,
-        has_caption_style,
-        title_empty,
-        is_tool_or_noactivate,
-        is_menu_class,
-        is_click_through_layered,
-        is_shadow_class,
-        width,
-        height,
-    })
-}
-
-/// Result of inspecting visible top-level windows stacked above `target` that
-/// intersect `frame` (in bottom-to-top painter's order).
-#[derive(Debug, Default)]
-pub(crate) struct OverlayScan {
-    /// Same-process floating popups / owned overlays overlapping `frame`,
-    /// ordered bottom-to-top (first is just above `target`, last is topmost).
-    pub same_process_overlays: Vec<u64>,
-    /// True when any foreign window or unrelated sibling window covers `frame`.
-    pub covered_by_other: bool,
-}
-
-/// Inspect visible top-level windows strictly above `target` in z-order whose
-/// bounds intersect `frame` `(left, top, right, bottom)`.
-pub(crate) fn scan_overlays_above(
-    target: u64,
-    frame: (i32, i32, i32, i32),
-    exclude_hwnd: Option<u64>,
-) -> OverlayScan {
-    let target_hwnd = HWND(target as *mut _);
-    if target == 0 || !unsafe { IsWindow(Some(target_hwnd)) }.as_bool() {
-        return OverlayScan::default();
-    }
-    let root = unsafe { GetAncestor(target_hwnd, GA_ROOT) };
-    let root = if root.0.is_null() { target_hwnd } else { root };
-    let root_u64 = root.0 as usize as u64;
-    let Some(target_pid) = window_owner_pid(root_u64) else {
-        return OverlayScan::default();
-    };
-
-    let mut scan = OverlayScan::default();
-    // GW_HWNDPREV walks upward in z-order (from directly above `root` to the
-    // topmost window), so collected overlays are already in bottom-to-top
-    // painter's order.
-    let mut cursor = unsafe { GetWindow(root, GW_HWNDPREV) }.ok();
-    let mut visited = 0usize;
-    while let Some(above) = cursor.filter(|h| !h.is_invalid()) {
-        visited += 1;
-        if visited > 4096 {
-            break;
-        }
-        cursor = unsafe { GetWindow(above, GW_HWNDPREV) }.ok();
-        let (x, y, w, h) = get_window_bounds(above);
-        if w <= 1 || h <= 1 || !rects_intersect_bounds((x, y, x.saturating_add(w), y.saturating_add(h)), frame) {
-            continue;
-        }
-        match classify_top_level_above(root_u64, target_pid, above, exclude_hwnd) {
-            AboveWindowKind::Ignored => {}
-            AboveWindowKind::SameProcessOverlay => {
-                scan.same_process_overlays.push(above.0 as usize as u64);
-            }
-            AboveWindowKind::Occluding => {
-                scan.covered_by_other = true;
-            }
-        }
-    }
-    scan
-}
-
-/// True when `candidate` is a visible same-process floating popup / owned
-/// overlay of `target` (e.g. an emoji picker, dropdown, context menu or owned
-/// dialog) rather than a foreign occluding window or unrelated sibling.
-pub(crate) fn is_same_process_overlay_of(target: u64, candidate: u64) -> bool {
-    if target == 0 || candidate == 0 || target == candidate {
-        return false;
-    }
-    let target_root = unsafe { GetAncestor(HWND(target as *mut _), GA_ROOT) };
-    let cand_root = unsafe { GetAncestor(HWND(candidate as *mut _), GA_ROOT) };
-    if target_root.0.is_null() || cand_root.0.is_null() || target_root == cand_root {
-        return false;
-    }
-    let root_u64 = target_root.0 as usize as u64;
-    let Some(target_pid) = window_owner_pid(root_u64) else {
-        return false;
-    };
-    classify_top_level_above(root_u64, target_pid, cand_root, None)
-        == AboveWindowKind::SameProcessOverlay
-}
-
-/// Return the topmost visible same-process floating popup / owned overlay
-/// stacked above `target` that contains screen point `(sx, sy)`, if any.
-pub(crate) fn topmost_same_process_overlay_at_point(target: u64, sx: i32, sy: i32) -> Option<u64> {
-    let scan = scan_overlays_above(target, (sx, sy, sx.saturating_add(1), sy.saturating_add(1)), None);
-    scan.same_process_overlays.into_iter().last()
+    enumerate_via_enum_windows()
+        .into_iter()
+        .filter(|window| window_owner(window.hwnd) == Some(owner))
+        .map(|window| (window.hwnd, window.title))
+        .collect()
 }
 
 /// Whether `hwnd` is destroyed or hidden.
@@ -654,59 +356,27 @@ fn foreground_matches(target: ForegroundTarget, actual: u64, after_click: bool) 
 fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
     let minimized = unsafe { IsIconic(native) }.as_bool();
-    let cloaked = window_is_cloaked(native);
-    window_info_with_state_allow_untitled_popup(hwnd, minimized, cloaked, true)
+    window_info_with_state(hwnd, minimized, window_is_cloaked(native))
 }
 
 fn window_info_with_state(hwnd: u64, minimized: bool, cloaked: Option<bool>) -> Option<WindowInfo> {
-    window_info_with_state_allow_untitled_popup(hwnd, minimized, cloaked, false)
-}
-
-fn window_info_with_state_allow_untitled_popup(
-    hwnd: u64,
-    minimized: bool,
-    cloaked: Option<bool>,
-    allow_untitled_popup: bool,
-) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
     let pid = window_owner_pid(hwnd)?;
     if !unsafe { IsWindowVisible(native) }.as_bool() {
         return None;
     }
-    let title = read_window_title(native);
-    let (x, y, width, height) = get_window_bounds(native);
-    if title.trim().is_empty() {
-        if !allow_untitled_popup {
-            return None;
-        }
-        let style = unsafe { GetWindowLongPtrW(native, GWL_STYLE) } as u32;
-        let ex_style = unsafe { GetWindowLongPtrW(native, GWL_EXSTYLE) } as u32;
-        let class = window_class_name(native);
-        if !is_addressable_untitled_popup(UntitledPopupFacts {
-            minimized,
-            cloaked,
-            width,
-            height,
-            has_owner: window_owner(hwnd).is_some(),
-            has_popup_style: (style & WS_POPUP.0) != 0,
-            has_caption_style: (style & WS_CAPTION.0) == WS_CAPTION.0,
-            is_click_through_layered: is_click_through_layered_ex(ex_style),
-            is_shadow_class: is_shadow_window_class(&class),
-        }) {
-            return None;
-        }
-        return Some(WindowInfo {
-            hwnd,
-            pid,
-            title: String::new(),
-            x,
-            y,
-            width,
-            height,
-            is_on_screen: window_is_on_screen(minimized, cloaked, width, height),
-            minimized,
-        });
+    let title_len = unsafe { GetWindowTextLengthW(native) };
+    if title_len == 0 {
+        return None;
     }
+    let mut buf = vec![0u16; (title_len + 1) as usize];
+    unsafe { GetWindowTextW(native, &mut buf) };
+    let title_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let title = String::from_utf16_lossy(&buf[..title_len]);
+    if title.trim().is_empty() {
+        return None;
+    }
+    let (x, y, width, height) = get_window_bounds(native);
     Some(WindowInfo {
         hwnd,
         pid,
@@ -1041,11 +711,9 @@ pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
 #[cfg(test)]
 mod exact_window_tests {
     use super::{
-        classify_above_window, exact_window_from_probe, is_addressable_untitled_popup,
-        lookup_window_for_pid_with, merge_top_level_windows, owner_chain_reaches_target,
-        post_action_foreground_allowed, rects_intersect_bounds, target_dismissed,
-        window_is_on_screen, AboveWindowFacts, AboveWindowKind, PidWindowLookup,
-        PostActionForegroundRelation, UntitledPopupFacts, WindowInfo,
+        exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
+        owner_chain_reaches_target, post_action_foreground_allowed, target_dismissed,
+        window_is_on_screen, PidWindowLookup, PostActionForegroundRelation, WindowInfo,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1235,167 +903,6 @@ mod exact_window_tests {
         assert!(!window_is_on_screen(false, Some(false), 396, 0));
         assert!(!window_is_on_screen(false, Some(false), 0, 100));
         assert!(!window_is_on_screen(false, Some(false), -1, 100));
-    }
-
-    fn above_facts() -> AboveWindowFacts {
-        AboveWindowFacts {
-            target_pid: 12752,
-            above_pid: 12752,
-            owned_by_target: false,
-            has_other_owner: false,
-            has_popup_style: false,
-            has_caption_style: false,
-            title_empty: true,
-            is_tool_or_noactivate: false,
-            is_menu_class: false,
-            is_click_through_layered: false,
-            is_shadow_class: false,
-            width: 360,
-            height: 280,
-        }
-    }
-
-    #[test]
-    fn floating_same_process_popups_and_owned_dialogs_are_overlays_not_occluders() {
-        // Owned untitled emoji popup / popover
-        let mut owned_popup = above_facts();
-        owned_popup.owned_by_target = true;
-        owned_popup.has_popup_style = true;
-        assert_eq!(
-            classify_above_window(owned_popup),
-            AboveWindowKind::SameProcessOverlay
-        );
-
-        // Owned titled modal dialog (#32770 Save As)
-        let mut owned_dialog = above_facts();
-        owned_dialog.owned_by_target = true;
-        owned_dialog.has_caption_style = true;
-        owned_dialog.title_empty = false;
-        assert_eq!(
-            classify_above_window(owned_dialog),
-            AboveWindowKind::SameProcessOverlay
-        );
-
-        // Unowned untitled WS_POPUP (Qt / Duilib / WeCom popup panel)
-        let mut unowned_untitled = above_facts();
-        unowned_untitled.has_popup_style = true;
-        unowned_untitled.title_empty = true;
-        assert_eq!(
-            classify_above_window(unowned_untitled),
-            AboveWindowKind::SameProcessOverlay
-        );
-
-        // Unowned titled WS_POPUP with WS_EX_TOOLWINDOW (floating panel with internal name)
-        let mut unowned_tool_popup = above_facts();
-        unowned_tool_popup.has_popup_style = true;
-        unowned_tool_popup.title_empty = false;
-        unowned_tool_popup.is_tool_or_noactivate = true;
-        assert_eq!(
-            classify_above_window(unowned_tool_popup),
-            AboveWindowKind::SameProcessOverlay
-        );
-
-        // Win32 #32768 context menu
-        let mut context_menu = above_facts();
-        context_menu.has_popup_style = true;
-        context_menu.is_menu_class = true;
-        assert_eq!(
-            classify_above_window(context_menu),
-            AboveWindowKind::SameProcessOverlay
-        );
-    }
-
-    #[test]
-    fn foreign_windows_and_unrelated_siblings_remain_occluders_and_helpers_are_ignored() {
-        // Another process's window always occludes
-        let mut foreign = above_facts();
-        foreign.above_pid = 99999;
-        assert_eq!(classify_above_window(foreign), AboveWindowKind::Occluding);
-
-        // Second independent main window of the same process (titled, unowned, not a tool popup)
-        let mut sibling_main = above_facts();
-        sibling_main.has_caption_style = true;
-        sibling_main.title_empty = false;
-        assert_eq!(
-            classify_above_window(sibling_main),
-            AboveWindowKind::Occluding
-        );
-
-        // Frameless second main window of the same process (titled, not tool/noactivate)
-        let mut frameless_sibling = above_facts();
-        frameless_sibling.has_popup_style = true;
-        frameless_sibling.title_empty = false;
-        assert_eq!(
-            classify_above_window(frameless_sibling),
-            AboveWindowKind::Occluding
-        );
-
-        // Popup owned by a DIFFERENT window of the same process
-        let mut other_owned = above_facts();
-        other_owned.has_other_owner = true;
-        assert_eq!(
-            classify_above_window(other_owned),
-            AboveWindowKind::Occluding
-        );
-
-        // Click-through layered overlay (cursor overlay / agent glow) & SysShadow & 1x1 helper are ignored
-        let mut click_through = above_facts();
-        click_through.above_pid = 99999;
-        click_through.is_click_through_layered = true;
-        assert_eq!(
-            classify_above_window(click_through),
-            AboveWindowKind::Ignored
-        );
-
-        let mut shadow = above_facts();
-        shadow.is_shadow_class = true;
-        assert_eq!(classify_above_window(shadow), AboveWindowKind::Ignored);
-
-        let mut tiny = above_facts();
-        tiny.width = 1;
-        tiny.height = 1;
-        assert_eq!(classify_above_window(tiny), AboveWindowKind::Ignored);
-    }
-
-    #[test]
-    fn untitled_popup_addressability_and_rect_intersection() {
-        let valid_popup = UntitledPopupFacts {
-            minimized: false,
-            cloaked: Some(false),
-            width: 320,
-            height: 240,
-            has_owner: true,
-            has_popup_style: true,
-            has_caption_style: false,
-            is_click_through_layered: false,
-            is_shadow_class: false,
-        };
-        assert!(is_addressable_untitled_popup(valid_popup));
-        assert!(!is_addressable_untitled_popup(UntitledPopupFacts {
-            cloaked: Some(true),
-            ..valid_popup
-        }));
-        assert!(!is_addressable_untitled_popup(UntitledPopupFacts {
-            width: 4,
-            ..valid_popup
-        }));
-        assert!(!is_addressable_untitled_popup(UntitledPopupFacts {
-            is_click_through_layered: true,
-            ..valid_popup
-        }));
-        assert!(!is_addressable_untitled_popup(UntitledPopupFacts {
-            is_shadow_class: true,
-            ..valid_popup
-        }));
-
-        assert!(rects_intersect_bounds(
-            (2017, 80, 3063, 840),
-            (2200, 260, 2600, 610)
-        ));
-        assert!(!rects_intersect_bounds(
-            (2017, 80, 3063, 840),
-            (0, 0, 1920, 1080)
-        ));
     }
 }
 

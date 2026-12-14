@@ -343,12 +343,7 @@ unsafe fn target_is_obscured(target: HWND) -> bool {
             continue;
         }
         let owner_root = GetAncestor(owner, GA_ROOT);
-        if owner_root != target_root
-            && !crate::win32::is_same_process_overlay_of(
-                target_root.0 as usize as u64,
-                owner_root.0 as usize as u64,
-            )
-        {
+        if owner_root != target_root {
             covered_samples += 1;
         }
     }
@@ -574,94 +569,6 @@ pub(crate) fn screenshot_window_click_target(
 }
 
 fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, CaptureSource, Option<FrameGeometry>)> {
-    let target = HWND(hwnd as *mut _);
-    let iconic = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::IsIconic(target).as_bool()
-    };
-    let overlays = if iconic {
-        crate::win32::windows::OverlayScan::default()
-    } else if let Ok((geom, dwm)) = unsafe { window_geometry(target) } {
-        let frame = geom.cropped(dwm);
-        crate::win32::scan_overlays_above(
-            hwnd,
-            (
-                frame.left,
-                frame.top,
-                frame.left.saturating_add(frame.width),
-                frame.top.saturating_add(frame.height),
-            ),
-            None,
-        )
-    } else {
-        crate::win32::windows::OverlayScan::default()
-    };
-
-    // When the same process has a visible floating popup / owned overlay
-    // (emoji picker, dropdown, context menu, owned dialog) stacked above
-    // `hwnd`, `PrintWindow(hwnd)` and `WGC(hwnd)` only render `hwnd`'s own
-    // surface and omit the floating popup. When no foreign or unrelated
-    // sibling window covers `hwnd`, read the exact DWM-cropped region from the
-    // composited desktop while excluding the Driver's own cursor overlay
-    // (matching Linux X11's `overlays.covers_window` path).
-    if !overlays.same_process_overlays.is_empty() && !overlays.covered_by_other {
-        use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
-        let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |cursor| {
-            let (geom, dwm) = unsafe { window_geometry(target) }?;
-            let frame = geom.cropped(dwm);
-            let live = crate::win32::scan_overlays_above(
-                hwnd,
-                (
-                    frame.left,
-                    frame.top,
-                    frame.left.saturating_add(frame.width),
-                    frame.top.saturating_add(frame.height),
-                ),
-                cursor.map(|h| *h as usize as u64),
-            );
-            if live.same_process_overlays.is_empty() || live.covered_by_other {
-                bail!("overlay state changed during composited capture");
-            }
-            let frame_data = unsafe { screenshot_via_screen_region(target) }?;
-            Ok((frame_data, ResidualCheck::Clean))
-        });
-        if let Ok(((pixels, width, height, geometry), _)) = captured {
-            return Ok((
-                cua_driver_core::image_utils::encode_bgra_to_png(
-                    &pixels,
-                    width as u32,
-                    height as u32,
-                )?,
-                CaptureSource::Screen { occluded: false },
-                Some(geometry),
-            ));
-        }
-    }
-
-    let (png, source, geometry) = screenshot_window_base_mapped(hwnd)?;
-
-    // Occluded/background fallback: `hwnd` was captured off-screen (PrintWindow
-    // or WGC, so no covering foreign window leaked), but same-process floating
-    // popups above `hwnd` were omitted. Composite each popup's own off-screen
-    // capture onto `png` in bottom-to-top z-order without reading screen pixels.
-    if !overlays.same_process_overlays.is_empty() && source == CaptureSource::Window {
-        if let Some(base_geom) = geometry {
-            let (composited_png, did_composite) =
-                composite_overlays_onto_png(png, base_geom, &overlays.same_process_overlays);
-            let final_source = if did_composite {
-                CaptureSource::Screen { occluded: false }
-            } else {
-                source
-            };
-            return Ok((composited_png, final_source, geometry));
-        }
-    }
-
-    Ok((png, source, geometry))
-}
-
-fn screenshot_window_base_mapped(
-    hwnd: u64,
-) -> Result<(Vec<u8>, CaptureSource, Option<FrameGeometry>)> {
     // Issue #5783: `WS_EX_LAYERED` windows (the Wails floating ball is one)
     // are not drawn through the ordinary GDI window surface. Calling
     // PrintWindow on them drives the compositor into a path that kills the
@@ -732,258 +639,6 @@ fn screenshot_window_base_mapped(
             }
         }
     }
-}
-
-/// Composite `overlay_bgra` (positioned at `overlay_geom` in screen pixels)
-/// onto `base_bgra` (positioned at `base_geom`). Returns `true` when at least
-/// one pixel overlapped and was blended/copied.
-fn composite_bgra_overlay(
-    base_bgra: &mut [u8],
-    base_geom: FrameGeometry,
-    overlay_bgra: &[u8],
-    overlay_geom: FrameGeometry,
-    is_layered: bool,
-) -> bool {
-    let base_expected = (base_geom.width as usize)
-        .checked_mul(base_geom.height as usize)
-        .and_then(|n| n.checked_mul(4));
-    let overlay_expected = (overlay_geom.width as usize)
-        .checked_mul(overlay_geom.height as usize)
-        .and_then(|n| n.checked_mul(4));
-    if base_expected != Some(base_bgra.len()) || overlay_expected != Some(overlay_bgra.len()) {
-        return false;
-    }
-
-    let x0 = i64::from(base_geom.left).max(i64::from(overlay_geom.left));
-    let y0 = i64::from(base_geom.top).max(i64::from(overlay_geom.top));
-    let x1 = (i64::from(base_geom.left) + i64::from(base_geom.width))
-        .min(i64::from(overlay_geom.left) + i64::from(overlay_geom.width));
-    let y1 = (i64::from(base_geom.top) + i64::from(base_geom.height))
-        .min(i64::from(overlay_geom.top) + i64::from(overlay_geom.height));
-    if x0 >= x1 || y0 >= y1 {
-        return false;
-    }
-
-    let use_alpha = is_layered && overlay_bgra.chunks_exact(4).any(|px| px[3] > 0);
-    let base_stride = base_geom.width as usize * 4;
-    let overlay_stride = overlay_geom.width as usize * 4;
-    let dst_x0 = (x0 - i64::from(base_geom.left)) as usize;
-    let dst_y0 = (y0 - i64::from(base_geom.top)) as usize;
-    let src_x0 = (x0 - i64::from(overlay_geom.left)) as usize;
-    let src_y0 = (y0 - i64::from(overlay_geom.top)) as usize;
-    let copy_w = (x1 - x0) as usize;
-    let copy_h = (y1 - y0) as usize;
-
-    for row in 0..copy_h {
-        let dst_row = (dst_y0 + row) * base_stride + dst_x0 * 4;
-        let src_row = (src_y0 + row) * overlay_stride + src_x0 * 4;
-        if !use_alpha {
-            for col in 0..copy_w {
-                let d = dst_row + col * 4;
-                let s = src_row + col * 4;
-                base_bgra[d] = overlay_bgra[s];
-                base_bgra[d + 1] = overlay_bgra[s + 1];
-                base_bgra[d + 2] = overlay_bgra[s + 2];
-                base_bgra[d + 3] = 255;
-            }
-        } else {
-            for col in 0..copy_w {
-                let d = dst_row + col * 4;
-                let s = src_row + col * 4;
-                let sa = overlay_bgra[s + 3];
-                if sa == 0 {
-                    continue;
-                }
-                let sb = overlay_bgra[s];
-                let sg = overlay_bgra[s + 1];
-                let sr = overlay_bgra[s + 2];
-                if sa == 255 {
-                    base_bgra[d] = sb;
-                    base_bgra[d + 1] = sg;
-                    base_bgra[d + 2] = sr;
-                    base_bgra[d + 3] = 255;
-                    continue;
-                }
-                let inv = 255u32 - u32::from(sa);
-                let premultiplied = sb <= sa && sg <= sa && sr <= sa;
-                for ch in 0..3 {
-                    let sc = u32::from(overlay_bgra[s + ch]);
-                    let dc = u32::from(base_bgra[d + ch]);
-                    let out = if premultiplied {
-                        (sc + (dc * inv + 127) / 255).min(255)
-                    } else {
-                        ((sc * u32::from(sa) + dc * inv + 127) / 255).min(255)
-                    };
-                    base_bgra[d + ch] = out as u8;
-                }
-                let da = u32::from(base_bgra[d + 3]);
-                base_bgra[d + 3] = (u32::from(sa) + (da * inv + 127) / 255).min(255) as u8;
-            }
-        }
-    }
-    true
-}
-
-/// Capture an overlay popup's own surface off-screen (PrintWindow for non-layered,
-/// WGC for layered or black PrintWindow). Never reads screen DC pixels, so it
-/// never leaks foreign windows when the target is occluded.
-fn capture_overlay_offscreen_bgra(popup_hwnd: u64) -> Option<(Vec<u8>, FrameGeometry, bool)> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, IsIconic, GWL_EXSTYLE, WS_EX_LAYERED,
-    };
-    let target = HWND(popup_hwnd as *mut _);
-    if unsafe { IsIconic(target) }.as_bool() {
-        return None;
-    }
-    let layered =
-        (unsafe { GetWindowLongPtrW(target, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED.0) != 0;
-    if layered {
-        let (pixels, _, _, geom) = screenshot_window_via_wgc_checked(popup_hwnd).ok()?;
-        return Some((pixels, geom, true));
-    }
-    if let Ok((pixels, geom)) = unsafe { capture_printwindow_bgra(target) } {
-        if !is_mostly_black_bgra(&pixels) {
-            return Some((pixels, geom, false));
-        }
-    }
-    let (pixels, _, _, geom) = screenshot_window_via_wgc_checked(popup_hwnd).ok()?;
-    Some((pixels, geom, false))
-}
-
-/// Off-screen fallback compositor: decode the window's PNG, blend each
-/// same-process popup's off-screen surface onto it in bottom-to-top order, and
-/// re-encode. Returns `(original_png, false)` if no popup could be composited.
-fn composite_overlays_onto_png(
-    base_png: Vec<u8>,
-    base_geom: FrameGeometry,
-    overlay_hwnds: &[u64],
-) -> (Vec<u8>, bool) {
-    let Ok(decoded) = image::load_from_memory(&base_png) else {
-        return (base_png, false);
-    };
-    let rgba = decoded.to_rgba8();
-    if rgba.width() as i32 != base_geom.width || rgba.height() as i32 != base_geom.height {
-        return (base_png, false);
-    }
-    let mut base_bgra = rgba.into_raw();
-    for px in base_bgra.chunks_exact_mut(4) {
-        px.swap(0, 2); // R ↔ B
-    }
-    let mut composited_any = false;
-    for &popup_hwnd in overlay_hwnds {
-        if let Some((popup_bgra, popup_geom, is_layered)) = capture_overlay_offscreen_bgra(popup_hwnd)
-        {
-            if composite_bgra_overlay(&mut base_bgra, base_geom, &popup_bgra, popup_geom, is_layered)
-            {
-                composited_any = true;
-            }
-        }
-    }
-    if !composited_any {
-        return (base_png, false);
-    }
-    match cua_driver_core::image_utils::encode_bgra_to_png(
-        &base_bgra,
-        base_geom.width as u32,
-        base_geom.height as u32,
-    ) {
-        Ok(encoded) => (encoded, true),
-        Err(_) => (base_png, false),
-    }
-}
-
-/// Capture `hwnd`'s own GDI surface via `PrintWindow(PW_RENDERFULLCONTENT)` and
-/// crop to its DWM extended frame bounds.
-unsafe fn capture_printwindow_bgra(hwnd: HWND) -> Result<(Vec<u8>, FrameGeometry)> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-    let mut win_rect = RECT::default();
-    GetWindowRect(hwnd, &mut win_rect)?;
-    let geometry =
-        FrameGeometry::from_bounds((win_rect.left, win_rect.top, win_rect.right, win_rect.bottom))
-            .ok_or_else(|| anyhow::anyhow!("Window has invalid bounds"))?;
-    let w = geometry.width;
-    let h = geometry.height;
-
-    let screen_dc = GetWindowDC(Some(hwnd));
-    let mem_dc = CreateCompatibleDC(Some(screen_dc));
-    let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-    let old_bitmap = SelectObject(mem_dc, bitmap.into());
-
-    let pw_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
-    if !pw_ok.as_bool() {
-        BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY)?;
-    }
-
-    let dwm_rect: Option<RECT> = {
-        let mut r = RECT::default();
-        let hr = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut r as *mut _ as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        );
-        hr.ok().map(|_| r)
-    };
-
-    let mut bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            biSizeImage: (w * h * 4) as u32,
-            ..Default::default()
-        },
-        bmiColors: [RGBQUAD::default(); 1],
-    };
-
-    let pixel_count = (w * h) as usize;
-    let mut pixels = vec![0u8; pixel_count * 4];
-    SelectObject(mem_dc, old_bitmap);
-    let ok = GetDIBits(
-        mem_dc,
-        bitmap,
-        0,
-        h as u32,
-        Some(pixels.as_mut_ptr() as *mut _),
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
-
-    let _ = DeleteObject(bitmap.into());
-    let _ = DeleteDC(mem_dc);
-    ReleaseDC(Some(hwnd), screen_dc);
-
-    if ok != h {
-        bail!("window capture: GetDIBits copied {ok} of {h} scanlines");
-    }
-
-    let cropped_geometry =
-        geometry.cropped(dwm_rect.map(|dwm| (dwm.left, dwm.top, dwm.right, dwm.bottom)));
-    let pixels = if cropped_geometry != geometry {
-        let off_x = cropped_geometry.left - geometry.left;
-        let off_y = cropped_geometry.top - geometry.top;
-        let crop_w = cropped_geometry.width;
-        let crop_h = cropped_geometry.height;
-        let stride_full = (w * 4) as usize;
-        let stride_crop = (crop_w * 4) as usize;
-        let mut cropped = vec![0u8; (crop_w * crop_h * 4) as usize];
-        for row in 0..crop_h as usize {
-            let src_row = (off_y as usize + row) * stride_full + (off_x as usize) * 4;
-            let dst_row = row * stride_crop;
-            cropped[dst_row..dst_row + stride_crop]
-                .copy_from_slice(&pixels[src_row..src_row + stride_crop]);
-        }
-        cropped
-    } else {
-        pixels
-    };
-    Ok((pixels, cropped_geometry))
 }
 
 /// Capture a window by HWND, returning (base64_png, width, height).
@@ -1206,7 +861,8 @@ unsafe fn window_is_shown(window: HWND) -> bool {
 unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
     hwnd: u64,
 ) -> Result<(Vec<u8>, CaptureSource, Option<FrameGeometry>)> {
-    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
 
     let hwnd_raw = hwnd;
     let hwnd = HWND(hwnd as *mut _);
@@ -1313,8 +969,116 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
     // black margin around it (issue #1879). It also kept the
     // DWMWA_EXTENDED_FRAME_BOUNDS crop below (physical pixels) from
     // matching the bitmap.
-    let (pixels, cropped_geometry) = capture_printwindow_bgra(hwnd)?;
-    let (w, h) = (cropped_geometry.width, cropped_geometry.height);
+    let mut win_rect = RECT::default();
+    GetWindowRect(hwnd, &mut win_rect)?;
+    let geometry =
+        FrameGeometry::from_bounds((win_rect.left, win_rect.top, win_rect.right, win_rect.bottom))
+            .ok_or_else(|| anyhow::anyhow!("Window has invalid bounds"))?;
+    let w = geometry.width;
+    let h = geometry.height;
+
+    let screen_dc = GetWindowDC(Some(hwnd));
+    let mem_dc = CreateCompatibleDC(Some(screen_dc));
+    let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
+    let old_bitmap = SelectObject(mem_dc, bitmap.into());
+
+    let pw_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+    if !pw_ok.as_bool() {
+        BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY)?;
+    }
+
+    // Compute the DWM-extended-frame bounds. On Win10+ the OS draws an
+    // invisible drop-shadow margin around every top-level window that
+    // GetWindowRect counts in its dimensions but PrintWindow does NOT
+    // actually paint into — leaving a black trim around the body in the
+    // captured bitmap (except the title bar, which spans the full width
+    // and so doesn't pick up the artifact). DWMWA_EXTENDED_FRAME_BOUNDS
+    // returns the rectangle WITHOUT the shadow margin. We compute the
+    // offsets relative to GetWindowRect and crop the bitmap below.
+    //
+    // Best-effort: if the DWM call fails (e.g. very old Windows, hooked
+    // by some shell extension), we keep the full-window bitmap as-is —
+    // user sees a small dark border but no clipping.
+    let dwm_rect: Option<RECT> = {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+        let mut r = RECT::default();
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        );
+        hr.ok().map(|_| r)
+    };
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: (w * h * 4) as u32,
+            ..Default::default()
+        },
+        bmiColors: [RGBQUAD::default(); 1],
+    };
+
+    let pixel_count = (w * h) as usize;
+    let mut pixels = vec![0u8; pixel_count * 4];
+    SelectObject(mem_dc, old_bitmap);
+    let ok = GetDIBits(
+        mem_dc,
+        bitmap,
+        0,
+        h as u32,
+        Some(pixels.as_mut_ptr() as *mut _),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(mem_dc);
+    ReleaseDC(Some(hwnd), screen_dc);
+
+    if ok != h {
+        bail!("window capture: GetDIBits copied {ok} of {h} scanlines");
+    }
+
+    // Crop the bitmap to the DWM extended-frame bounds (computed above)
+    // to remove the invisible-shadow margin PrintWindow doesn't paint.
+    // Skipped on the DWM-failed branch — caller sees a thin dark trim
+    // around the body but the body itself is intact.
+    //
+    // INSET: DWMWA_EXTENDED_FRAME_BOUNDS reports the rect WITHOUT the
+    // invisible shadow margin, but Win11 dialogs paint a 1-2 px dark
+    // stroke at the rounded-corner edge that ends up at the very edge
+    // of the DWM-extended-frame rect. The visual artifact is a thin
+    // black hairline along (typically) the bottom or right edge of the
+    // captured bitmap. A 1-px inset on each side removes the hairline
+    // without losing actual UI content — anything that close to the
+    // edge is window-frame chrome, not content.
+    let cropped_geometry =
+        geometry.cropped(dwm_rect.map(|dwm| (dwm.left, dwm.top, dwm.right, dwm.bottom)));
+    let (pixels, w, h) = if cropped_geometry != geometry {
+        let off_x = cropped_geometry.left - geometry.left;
+        let off_y = cropped_geometry.top - geometry.top;
+        let crop_w = cropped_geometry.width;
+        let crop_h = cropped_geometry.height;
+        let stride_full = (w * 4) as usize;
+        let stride_crop = (crop_w * 4) as usize;
+        let mut cropped = vec![0u8; (crop_w * crop_h * 4) as usize];
+        for row in 0..crop_h as usize {
+            let src_row = (off_y as usize + row) * stride_full + (off_x as usize) * 4;
+            let dst_row = row * stride_crop;
+            cropped[dst_row..dst_row + stride_crop]
+                .copy_from_slice(&pixels[src_row..src_row + stride_crop]);
+        }
+        (cropped, crop_w, crop_h)
+    } else {
+        (pixels, w, h)
+    };
 
     // CUA-542: detect the all-black bitmap PrintWindow returns for
     // DirectComposition-backed UWP / WinUI3 surfaces. Recovery order:
@@ -1687,52 +1451,5 @@ mod wgc_validation_tests {
             error.to_string(),
             "WGC returned an entirely RGB-black frame"
         );
-    }
-
-    #[test]
-    fn composite_bgra_overlay_clips_and_respects_layered_alpha() {
-        use super::composite_bgra_overlay;
-
-        // 4x4 blue base window at screen (100, 100)..(104, 104).
-        let base_geom = FrameGeometry::from_bounds((100, 100, 104, 104)).unwrap();
-        let mut base = vec![200u8, 10, 10, 255].repeat(16);
-
-        // 2x2 opaque green popup overlapping bottom-right corner at (103, 103)..(105, 105),
-        // with alpha=0 (typical GDI PrintWindow output for non-layered windows).
-        let popup_geom = FrameGeometry::from_bounds((103, 103, 105, 105)).unwrap();
-        let popup = vec![0u8, 250, 0, 0].repeat(4);
-        assert!(composite_bgra_overlay(
-            &mut base,
-            base_geom,
-            &popup,
-            popup_geom,
-            false
-        ));
-        // Only pixel (3, 3) overlaps and must become opaque green; (2, 2) stays blue.
-        assert_eq!(&base[(3 * 4 + 3) * 4..(3 * 4 + 3) * 4 + 4], &[0, 250, 0, 255]);
-        assert_eq!(&base[(2 * 4 + 2) * 4..(2 * 4 + 2) * 4 + 4], &[200, 10, 10, 255]);
-
-        // 2x1 layered popup at (100, 100)..(102, 101): left pixel transparent, right pixel opaque red.
-        let layered_geom = FrameGeometry::from_bounds((100, 100, 102, 101)).unwrap();
-        let layered = vec![0, 0, 0, 0, 0, 0, 240, 255];
-        assert!(composite_bgra_overlay(
-            &mut base,
-            base_geom,
-            &layered,
-            layered_geom,
-            true
-        ));
-        assert_eq!(&base[0..4], &[200, 10, 10, 255]);
-        assert_eq!(&base[4..8], &[0, 0, 240, 255]);
-
-        // Disjoint popup does nothing and returns false.
-        let disjoint_geom = FrameGeometry::from_bounds((500, 500, 502, 502)).unwrap();
-        assert!(!composite_bgra_overlay(
-            &mut base,
-            base_geom,
-            &popup,
-            disjoint_geom,
-            false
-        ));
     }
 }
