@@ -138,3 +138,22 @@ test('schemas stay within the shared runtime validator vocabulary', () => {
   };
   for (const tool of tools) visit(tool.parameters);
 });
+
+test('Cua desktop exposes compact native calls while validating batches before dispatch', async () => {
+  const cua = JSON.parse(await readFile(new URL('./cua-tools.json', import.meta.url), 'utf8'));
+  const schemas = Object.fromEntries(cua.map(t => [t.name, validator.getValidator(t.parameters)]));
+  const check = (name, args) => schemas['jianlai_' + name](args).valid;
+  assert.equal(cua.length, 5);
+  assert.ok(check('list_windows', {app: 'Notepad'}));
+  assert.ok(check('get_window_state', {pid: 2, window_id: 4, since: 'latest', query: 'Save'}));
+  assert.ok(check('run_steps', {pid: 2, window_id: 4, steps: [
+    {tool: 'click', args: {element_token: 's00000001:3'}},
+    {tool: 'type_text', args: {text: '你好'}, wait_for: {role: 'Edit'}}
+  ], observe: {}, delivery_mode: 'background'}));
+  assert.ok(check('run_script', {script: 'return 42'}));
+  assert.ok(check('driver', {tool: 'describe', args: {name: 'zoom'}}));
+  assert.ok(!check('driver', {tool: 'click', x: 15}));
+  assert.ok(!check('run_steps', {steps: []}));
+  assert.ok(!check('run_steps', {steps: [{}], background: true}));
+  assert.ok(!check('get_window_state', {windowId: 4}));
+});

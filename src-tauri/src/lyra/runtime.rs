@@ -1533,6 +1533,12 @@ fn tool_detail(tool: &str, arguments: Option<&Value>) -> Option<String> {
                 action.to_string()
             }
         }
+        "jianlai_list_windows" => arguments["app"].as_str().unwrap_or("列出窗口").to_owned(),
+        "jianlai_get_window_state" => format!("窗口 {} {}", arguments["window_id"], arguments["query"].as_str().unwrap_or("")),
+        "jianlai_run_steps" => arguments["steps"].as_array()?.iter()
+            .filter_map(|s| s["tool"].as_str()).collect::<Vec<_>>().join(" → "),
+        "jianlai_run_script" => "Cua 脚本".to_owned(),
+        "jianlai_driver" => arguments["tool"].as_str()?.to_owned(),
         "jianlai_view" => {
             let target = arguments.get("target").and_then(Value::as_str).unwrap_or("desktop");
             let filter = arguments.get("filter").and_then(Value::as_str).filter(|s| !s.is_empty());

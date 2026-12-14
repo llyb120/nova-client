@@ -690,33 +690,21 @@ pub fn boost_prompts(system_prompt: &mut String, dynamic: &mut String, frozen: b
 }
 
 /// 静态截图规则（从每条消息重复的 screenshot_caption 迁至 system prompt，省去每步 ~200 token 样板）。
-pub const SCREENSHOT_RULES: &str = "截图与坐标：返回截图已自动入上下文，无需再用 read/recall 重读；\
+pub const SCREENSHOT_RULES: &str = "浏览器截图与坐标：返回截图已自动入上下文，无需再用 read/recall 重读；\
 坐标直接按当前截图像素（与 imageId 对应）传参，不手动换算 CSS/DPI，不复用旧图坐标。\
 unchanged=true 表示画面未变，直接沿用最新 snapshotId；带 frame 标记的滚屏中间帧仅供阅读，不可点击。";
 
-/// Chrome × 剑来 双端协同、跨端拖拽与全后台无感速查。
-pub const CROSS_TOOL_HANDOFF_RULES: &str = "Chrome × 剑来协同：\n\
-- 弹窗：上传优先 `op=\"upload\"`；必弹系统框（#32770/打印/认证）用 `_after:[1], _when:{\"handoff\":true}` 绑 `\"$1.delta.handoff.windowId\"` 接管（无头 Chrome 无桌面画面）。\n\
-- 跨端：传 `viewportScreenRect: \"$1.viewportScreenRect\"` + `viewportPoint`/`toViewportPoint` 自动 DPI 投影；`\"$1.clipboard.text\"` 直传 ≤16KB TSV。\n\
-- 后台/配方：`background: true` 无感并发（纯画布返回 `requiresForeground: true`）；`hasProgram=true` 优先 `replay`，漂移用 `patch` + `fromStep`。";
+/// Hand off native dialogs by exact process and window, never stale viewport pixels.
+pub const CROSS_TOOL_HANDOFF_RULES: &str = r#"Chrome × 剑来协同：网页优先用 browser_*，用户明确指定操作方式时遵从。上传优先用 upload。遇原生对话框检查 delta.handoff.suggestedCall，用 jianlai_get_window_state 读取 pid 和 window_id 对应窗口，缺少 PID 则用 jianlai_list_windows。可用 _after 和 _when 守卫交接。不要把 viewportScreenRect 或浏览器编号当作窗口像素或 Cua token。Chrome 的 background: true 与剑来的 delivery_mode:"background" 分开使用。返回网页后用 browser_view。"#;
 
-/// 浏览器/桌面共享操作节奏：果断批执行、不盲补 wait、注意 delta.enabledActions 提交、遵从用户显式工具指定。
-fn ui_style_guidance(coding_tools: bool, allow_browser: bool, allow_jianlai: bool) -> String {
-    let mut parts: Vec<&str> = vec![
-        "操作节奏：果断流畅，常规点击简短思考；同屏确定步骤批执行（如 [click, type, click]、[press(Ctrl+K), type, press(Enter)]，`target={name,role}`），普通 click/type/scroll 后勿补 `wait()`（已自动收敛）。",
-        "若 `delta.enabledActions` 提示此前禁用的提交/应用按钮变为可用，按需点击生效；最新截图已达标即汇报结束，不额外复查。",
-    ];
-    if coding_tools && allow_jianlai {
-        parts.push("未打开的应用/URL 优先 shell 启动（`Start-Process`/`open`）配短轮询就绪，勿盲目长 sleep 或在任务栏找图标。");
+fn ui_style_guidance(allow_browser: bool) -> String {
+    let mut rules = "同屏已知步骤一起做，核对目标是否达成，勿盲重放不可逆操作。验证码或授权弹窗交给用户。".to_string();
+    if allow_browser {
+        rules.push_str("网页若有 delta.enabledActions，核对提交按钮是否需要点击。");
     }
-    if allow_browser && allow_jianlai {
-        parts.push("用户明确指定 `jianlai` 或 `browser_*` 时直接遵从，不自行切换。");
-    }
-    parts.push("支付/发送/删除等不可逆操作谨慎且不盲目重放，遇验证码/`authGate` 不绕过。");
-    parts.join("")
+    rules
 }
 
-/// 稳定段进 system；可变段随新轮次或切目录事件保存，后续原位回放。
 pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
     let minimal = options.minimal_scope.as_deref();
     let allow_browser = !options.read_only
@@ -735,12 +723,7 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         ),
         Some("- read: 读取单个文件（图片直接返回图像）"),
         allow_browser.then_some("- browser_*（Chrome 浏览器）: 操作网页标签、查看带 [编号] 截图与 DOM、批执行指针/键盘动作与 JS 提取"),
-        allow_jianlai.then_some(match (coding_tools, allow_browser) {
-            (true, true) => "- jianlai_*（剑来）: 以拟人键鼠、UIA 语义与截图操作桌面界面；本地文件用 read，命令/启动应用用 bash，网页默认用 browser_*（用户明确指定剑来时除外）",
-            (true, false) => "- jianlai_*（剑来）: 以拟人键鼠、UIA 语义与截图操作桌面界面；本地文件用 read，命令/启动应用用 bash",
-            (false, true) => "- jianlai_*（剑来）: 以拟人键鼠、UIA 语义与截图操作桌面界面；本地文件用 read，网页默认用 browser_*（用户明确指定剑来时除外）",
-            (false, false) => "- jianlai_*（剑来）: 以拟人键鼠、UIA 语义与截图操作桌面界面；本地文件用 read",
-        }),
+        allow_jianlai.then_some("- jianlai_*（剑来）使用 Cua Driver 操作本机桌面应用，打开应用用 launch_app，读取文件用 read"),
         if read_only || !coding_tools {
             None
         } else {
@@ -791,23 +774,12 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         ui_rules.push(rules);
     }
     if allow_jianlai {
-        let mut rules = crate::jianlai_tools::RULES.to_string();
-        if !coding_tools {
-            rules = rules
-                .replace("、命令用 bash", "")
-                .replace("；若目标应用未打开且有 bash，可直接快速启动应用或 URL 而非反复找图标", "");
-        }
-        if !allow_browser {
-            rules = rules.replace("、Chrome 网页优先 browser_*，用户明确要求仅用桌面时尊重指令", "");
-        }
-        ui_rules.push(rules);
-    }
-    if allow_jianlai {
+        ui_rules.push(crate::jianlai_tools::RULES.into());
         ui_rules.push(crate::jianlai::COMPLETION_GUIDANCE.into());
     }
     if allow_browser || allow_jianlai {
-        ui_rules.push(SCREENSHOT_RULES.into());
-        ui_rules.push(ui_style_guidance(coding_tools, allow_browser, allow_jianlai));
+        if allow_browser { ui_rules.push(SCREENSHOT_RULES.into()); }
+        ui_rules.push(ui_style_guidance(allow_browser));
     }
     if allow_browser && allow_jianlai {
         ui_rules.push(CROSS_TOOL_HANDOFF_RULES.into());
@@ -826,9 +798,9 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
         if !coding_tools {
             if allow_browser || allow_jianlai {
                 let ui_batch_hint = match (allow_browser, allow_jianlai) {
-                    (true, true) => "browser_act(steps) / jianlai_act(actions)",
+                    (true, true) => "browser_act(steps) / jianlai_run_steps(steps)",
                     (true, false) => "browser_act(steps)",
-                    (false, true) => "jianlai_act(actions)",
+                    (false, true) => "jianlai_run_steps(steps)",
                     (false, false) => "批动作接口",
                 };
                 format!(
@@ -855,9 +827,9 @@ pub fn build_system_prompt(options: &SystemPromptOptions) -> (String, String) {
             String::new()
         } else {
             let ui_batch_hint = match (allow_browser, allow_jianlai) {
-                (true, true) => "browser_act(steps) / jianlai_act(actions)",
+                (true, true) => "browser_act(steps) / jianlai_run_steps(steps)",
                 (true, false) => "browser_act(steps)",
-                (false, true) => "jianlai_act(actions)",
+                (false, true) => "jianlai_run_steps(steps)",
                 (false, false) => "批动作接口",
             };
             format!(
@@ -1242,9 +1214,9 @@ mod tests {
         assert!(full.contains(SCREENSHOT_RULES));
         assert!(full.contains(CROSS_TOOL_HANDOFF_RULES));
         assert!(!full.contains("界面工具的 run 操作"), "outdated `run` reference must be removed");
-        assert!(full.contains("browser_act(steps) / jianlai_act(actions)"));
+        assert!(full.contains("browser_act(steps) / jianlai_run_steps(steps)"));
         assert!(full.contains("delta.enabledActions"));
-        assert!(full.contains("Start-Process"));
+        assert!(full.contains("launch_app"));
 
         let (minimal_chrome, _) = build_system_prompt(&SystemPromptOptions {
             minimal_scope: Some("chrome".into()),
@@ -1282,11 +1254,12 @@ mod tests {
         });
         assert!(minimal_desktop.contains("- jianlai_*"));
         assert!(minimal_desktop.contains(crate::jianlai::COMPLETION_GUIDANCE));
-        assert!(minimal_desktop.contains("delta.enabledActions"));
+        assert!(minimal_desktop.contains("element_token"));
+        assert!(!minimal_desktop.contains("jianlai_act("));
         assert!(!minimal_desktop.contains("Start-Process"), "minimal desktop prompt must not suggest stripped shell launch");
         assert!(!minimal_desktop.contains("bash"), "minimal desktop prompt must not reference stripped bash");
         assert!(!minimal_desktop.contains("browser_*"), "minimal desktop prompt must not reference stripped browser_*");
-        assert!(minimal_desktop.contains("jianlai_act(actions)"), "minimal desktop prompt must keep UI batching guidance");
+        assert!(minimal_desktop.contains("jianlai_run_steps(steps)"), "minimal desktop prompt must keep UI batching guidance");
         assert_eq!(minimal_desktop.matches("减少模型往返、合理批处理：").count(), 1);
     }
 

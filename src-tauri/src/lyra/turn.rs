@@ -523,6 +523,11 @@ pub(crate) fn requires_screen_lock(name: &str, args: &Value) -> bool {
     if !screen_tool(name) {
         return false;
     }
+    // Native Cua actions may contain nested foreground steps. A stray legacy
+    // background flag must never bypass serialization with headed Chrome.
+    if crate::jianlai_tools::is_cua(name) {
+        return !matches!(name, "jianlai_list_windows" | "jianlai_get_window_state");
+    }
     if args.get("background") == Some(&json!(true)) {
         return false;
     }
@@ -1065,6 +1070,8 @@ fn normalized_call_signature(name: &str, args: &Value) -> String {
 
 fn is_visual_act_tool(name: &str, args: &Value) -> bool {
     match name {
+        "jianlai_run_steps" | "jianlai_run_script" => true,
+        "jianlai_driver" => !matches!(args["tool"].as_str(), Some("list" | "describe" | "get_guide" | "verify_state")),
         "browser_act" | "jianlai_act" | "chrome_act" | "jianlai" => true,
         "browser_tabs" => args.get("action").and_then(Value::as_str) != Some("list"),
         "jianlai_windows" => args.get("action").and_then(Value::as_str) == Some("activate"),
@@ -1107,7 +1114,7 @@ fn stalled_visual_result(result: &Value) -> bool {
 }
 
 fn desktop_taken_over(result: &Value) -> bool {
-    matches!(result["toolName"].as_str(), Some("jianlai_act" | "jianlai_windows" | "jianlai"))
+    result["toolName"].as_str().is_some_and(crate::jianlai_tools::is_tool)
         && result["details"]["status"] == "user_intervened"
 }
 
@@ -2948,6 +2955,18 @@ async fn call_tool(
         return text_outcome(CANCELLED_TEXT, true);
     }
     let exec_start = std::time::Instant::now();
+    if crate::jianlai_tools::is_cua(name) {
+        if s.read_only { return text_outcome("只读模式下剑来不可用", true); }
+        let mut session = tokio::select! {
+            session = s.mcp.lock() => session,
+            _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => return text_outcome(CANCELLED_TEXT, true),
+        };
+        let result = session.desktop(name, args, &s.cancelled, s.archive_dir.as_deref()).await;
+        drop(session);
+        let outcome = crate::lyra::tools::govern(result, name, id, s.archive_dir.as_deref());
+        record_tool_metric(name, exec_start.elapsed().as_millis() as u64, lock_wait_ms, &outcome, false);
+        return outcome;
+    }
     let outcome = execute(
         &s.cwd,
         name,
@@ -3176,6 +3195,31 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cua_is_session_scoped_and_confirmation_covers_both_dispatch_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = test_session(String::new(), root.path().into());
+        s.tools = crate::lyra::tools::tool_set(false, false, false);
+        let list = json!({"tool":"list"});
+        assert!(call_tool(&s,"ro","jianlai_driver",&list,None,&[]).await.is_error);
+        s.read_only = false;
+        *s.mcp.get_mut() = crate::lyra::mcp::McpSession::new(Default::default(), root.path().into(), false).unwrap();
+        let out = call_tool(&s,"ok","jianlai_driver",&list,None,&[]).await;
+        assert!(!out.is_error && out.content[0]["text"].as_str().unwrap().contains("run_steps"));
+        assert!(call_tool(&s,"old","jianlai_act",&json!({}),None,&[]).await.is_error);
+        let args = json!({"steps":[{"tool":"hotkey","args":{"keys":["SHIFT","DELETE"]}}]});
+        for (name, raw) in [
+            ("jianlai_run_steps", args.clone()),
+            ("jianlai_run_steps", json!({"steps":[{"tool":"click","args":{"delivery_mode":"foreground"}}]})),
+            ("jianlai_driver", json!({"tool":"run_steps","args":{"foreground_fallback":true,"steps":[{}]}})),
+            ("jianlai_driver", json!({"tool":"run_steps","args":args})),
+            ("jianlai_run_script", json!({"script":"return 42"})),
+        ] {
+            assert!(requires_screen_lock(name,&raw));
+            assert!(crate::lyra::tools::detect_high_risk_action(name,&raw).is_some());
+        }
+    }
+
     fn last_polaris_status(body: &Value) -> Option<&str> {
         body["messages"].as_array()?.iter().rev()
             .filter(|message| message["role"] == "user")
@@ -3268,6 +3312,9 @@ pub(crate) mod tests {
         s.read_only = false;
         s.shell = Some(crate::lyra::prompt::detect_shell());
         s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+        // This fixture explicitly exercises validation of a pre-Cua historical call.
+        let legacy = crate::jianlai_tools::definitions().iter().find(|t|t["name"]=="jianlai_act").unwrap();
+        s.tools.push(Tool { name:"jianlai_act", description:legacy["description"].as_str().unwrap().into(), parameters:legacy["parameters"].clone() });
         let memory = json!({"key":"fixture","path":"unused","workspace":400000,
             "prefixMessages":[{"role":"user","content":[{"type":"text","text":"<project-memory>fixture</project-memory>"}]},
                 {"role":"assistant","content":[{"type":"text","text":"已了解。"}]}]});

@@ -1,0 +1,246 @@
+[
+  {
+    "name": "jianlai_list_windows",
+    "description": "列出窗口，按 app 或 pid 缩小范围。使用目标 pid 和 window_id 读取状态。",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "on_screen_only": {
+          "type": "boolean"
+        },
+        "pid": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "jianlai_get_window_state",
+    "description": "观察指定窗口。优先用 query 定位控件，复查用 since=\"latest\"。需要看画面才传 include_screenshot=true。保留 snapshot_id 和 capture_id。",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "capture_mode": {
+          "enum": [
+            "ax",
+            "vision"
+          ],
+          "type": "string"
+        },
+        "display_only": {
+          "type": "boolean"
+        },
+        "full_output": {
+          "type": "boolean"
+        },
+        "include_accessibility_tree": {
+          "type": "boolean"
+        },
+        "include_screenshot": {
+          "type": "boolean"
+        },
+        "max_depth": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_dimension": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_elements": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_image_dimension": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "query": {
+          "type": "string"
+        },
+        "screenshot_out_file": {
+          "type": "string"
+        },
+        "since": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 120000,
+          "minimum": 100,
+          "type": "integer"
+        },
+        "tree_format": {
+          "enum": [
+            "markdown",
+            "elements",
+            "both"
+          ],
+          "type": "string"
+        },
+        "verbose": {
+          "type": "boolean"
+        },
+        "window_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "jianlai_run_steps",
+    "description": "一次执行所有已知动作，首错停止。传 pid、window_id、steps 和 observe={}。步骤如 {\"tool\":\"click\",\"args\":{\"element_token\":\"s00000001:3\"}}，支持 type_text、press_key、hotkey、scroll、drag、set_value 等。动态控件可用 role/name、wait_for、expect。默认后台，前台与自动前台重试须用户授权。",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "delay_ms": {
+          "maximum": 2000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "delivery_mode": {
+          "enum": [
+            "background",
+            "foreground"
+          ],
+          "type": "string"
+        },
+        "foreground_fallback": {
+          "type": "boolean"
+        },
+        "observe": {
+          "type": "object"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "steps": {
+          "items": {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string"
+              },
+              "args": {
+                "type": "object"
+              },
+              "wait_for": {
+                "type": "object"
+              },
+              "expect": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "timeout_ms": {
+                "type": "integer"
+              }
+            }
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array"
+        },
+        "window": {
+          "type": "string"
+        },
+        "window_id": {
+          "type": "integer"
+        },
+        "notes": {
+          "type": "string",
+          "description": "本次操作意图"
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "需要用户确认的不可逆操作设为 true"
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "jianlai_run_script",
+    "description": "需要判断或循环时在 Cua 沙箱内一次运行 JavaScript。用 jianlai_driver 的 describe 查询 run_script 的当前用法。脚本可能改变界面，须限定目标并核对结果。",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "max_calls": {
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "script": {
+          "maxLength": 65536,
+          "minLength": 1,
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 120000,
+          "minimum": 100,
+          "type": "integer"
+        },
+        "notes": {
+          "type": "string",
+          "description": "本次操作意图"
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "需要用户确认的不可逆操作设为 true"
+        }
+      },
+      "required": [
+        "script"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "jianlai_driver",
+    "description": "按需使用当前平台其余 Cua Driver 工具。tool=\"list\" 列出名称，tool=\"describe\" 加 args={\"name\":\"zoom\"} 查原生定义。调用时直接传 tool 和 args。例：tool=\"get_guide\",args={\"topic\":\"batching\"}。支持 launch_app、verify_state、get_desktop_state、zoom、end_session 等。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object"
+        },
+        "notes": {
+          "type": "string",
+          "description": "本次操作意图"
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "需要用户确认的不可逆操作设为 true"
+        },
+        "structured": {
+          "type": "boolean",
+          "description": "需要完整原生 structuredContent 时设为 true，大结果按 Nova 的上限归档。"
+        }
+      },
+      "required": [
+        "tool"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

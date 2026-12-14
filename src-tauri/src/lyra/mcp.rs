@@ -40,6 +40,8 @@ use tokio::sync::Semaphore;
 
 #[path = "mcp/configuration.rs"]
 mod configuration;
+#[path = "mcp/cua.rs"]
+mod cua;
 #[path = "mcp/http.rs"]
 mod http;
 pub use configuration::{config_from_root, validate_config};
@@ -230,6 +232,7 @@ struct Server {
 
 /// No Clone/Serialize/Debug: authority and processes belong to exactly one host Session.
 pub struct McpSession {
+    cua: Option<cua::Driver>,
     servers: BTreeMap<String, Server>,
     root: PathBuf,
     read_only: bool,
@@ -265,6 +268,7 @@ impl McpSession {
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         secrets.dedup();
         Ok(Self {
+            cua: None,
             servers,
             root,
             read_only,
@@ -284,6 +288,7 @@ impl McpSession {
 
     /// Synchronously closes processes; Tokio Child's kill_on_drop also arranges child reaping.
     pub fn close(&mut self) {
+        self.cua = None;
         for server in self.servers.values_mut() {
             server.connection = None;
         }
@@ -590,6 +595,7 @@ struct Page {
 }
 
 struct StdioConnection {
+    desktop: bool,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -612,6 +618,8 @@ struct Connection {
 
 impl Drop for StdioConnection {
     fn drop(&mut self) {
+        // Do not kill GUI apps opened by the driver. kill_on_drop stops the driver.
+        if self.desktop { return; }
         // Tree kill may block (pgrep/snapshots): never on a Tokio worker. kill_on_drop kills the root.
         if let Some(pid) = self.child.id() {
             std::thread::spawn(move || crate::acp::kill_process_tree(pid));
@@ -621,6 +629,10 @@ impl Drop for StdioConnection {
 
 impl Connection {
     fn spawn(server: &Server, root: &std::path::Path, secrets: &[String]) -> Result<Self> {
+        Self::spawn_inner(server, root, secrets, false)
+    }
+
+    fn spawn_inner(server: &Server, root: &std::path::Path, secrets: &[String], desktop: bool) -> Result<Self> {
         let Transport::Stdio {
             command, args, cwd, ..
         } = &server.config.transport
@@ -691,12 +703,13 @@ impl Connection {
             e
         })?;
         #[cfg(windows)]
-        crate::acp::assign_to_agent_job(&child);
+        if !desktop { crate::acp::assign_to_agent_job(&child); }
         // These are guaranteed by Stdio::piped; Child already has kill_on_drop enabled.
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Ok(Self {
             wire: Wire::Stdio(StdioConnection {
+                desktop,
                 child,
                 stdin,
                 stdout,
@@ -747,16 +760,18 @@ impl Connection {
             let v: Value = match &mut self.wire {
                 Wire::Http(http) => http.receive().await?,
                 Wire::Stdio(stdio) => {
+                    // Only the bundled driver may return full-resolution screenshots.
+                    let limit = if stdio.desktop { 32 * 1024 * 1024 } else { MAX_WIRE_BYTES };
                     let mut line = Vec::new();
                     (&mut stdio.stdout)
-                        .take((MAX_WIRE_BYTES + 1) as u64)
+                        .take((limit + 1) as u64)
                         .read_until(b'\n', &mut line)
                         .await
                         .map_err(|_| error("io_error", "MCP stdout failed"))?;
                     if line.is_empty() {
                         return Err(error("disconnected", "MCP process disconnected"));
                     }
-                    if line.len() > MAX_WIRE_BYTES || line.last() != Some(&b'\n') {
+                    if line.len() > limit || line.last() != Some(&b'\n') {
                         return Err(protocol());
                     }
                     serde_json::from_slice(&line).map_err(|_| protocol())?

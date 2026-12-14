@@ -58,7 +58,28 @@ const APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1"
   </compatibility>
 </assembly>"#;
 
+// Nova's updater replaces only the main executable. Embed compressed helpers
+// in that same binary so an upgrade cannot leave a mismatched driver behind.
+fn build_cua_driver() {
+    println!("cargo:rerun-if-changed=../scripts/prepare_cua.py");
+    println!("cargo:rerun-if-env-changed=NOVA_CUA_ARCHIVE");
+    println!("cargo:rerun-if-env-changed=PYTHON");
+    if let Some(source) = std::env::var_os("NOVA_CUA_ARCHIVE") {
+        println!("cargo:rerun-if-changed={}", std::path::Path::new(&source).display());
+    }
+    let python = std::env::var_os("PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let status = std::process::Command::new(python)
+        .arg("../scripts/prepare_cua.py")
+        .arg(std::env::var_os("OUT_DIR").unwrap())
+        .arg(std::env::var_os("CARGO_CFG_TARGET_OS").unwrap())
+        .arg(std::env::var_os("CARGO_CFG_TARGET_ARCH").unwrap())
+        .status().expect("Cua Driver packaging requires Python 3");
+    assert!(status.success(), "Cannot package Cua Driver. For offline builds set NOVA_CUA_ARCHIVE to the pinned release archive.");
+}
+
 fn main() {
+    build_cua_driver();
     tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(
         tauri_build::WindowsAttributes::new().app_manifest(APP_MANIFEST),
     ))

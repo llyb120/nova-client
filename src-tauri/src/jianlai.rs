@@ -202,7 +202,7 @@ struct Action {
     detail: Option<String>,
 }
 
-pub(crate) const COMPLETION_GUIDANCE: &str = "主动截图只采一帧；交互动作后自动短窗口收敛，勿在普通 click/type/scroll 后补无意义 wait（长加载用 wait_until）。同屏确定的 2–5 步尽量合并为 1 次 jianlai_act；非阻断浮层无需反复点关。用最新反馈（含动作附图与状态）核对目标；已满足即刻汇报结束，verification=unverified 无需额外复查，绝不重放发送/提交/删除等不可逆动作。";
+pub(crate) const COMPLETION_GUIDANCE: &str = "根据 observe 的增量反馈或 verify_state 核对目标。批次失败时只核对 failed_step 及其前序结果，不重放已执行步骤。完成后用 jianlai_driver 调用 end_session 释放当前会话资源。";
 
 /// Whether a non-pointer step may switch foreground without a specific `clicked_window` target
 /// (e.g. `press("Win")`/`Alt+Tab`, `dismiss` closing a dialog, or `type(submit=true)`).

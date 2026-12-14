@@ -1,4 +1,48 @@
-# 剑来（jianlai）
+# 剑来与 Cua Driver
+
+Nova 的 Lyra 桌面场景默认启动 [Cua Driver 0.73.7](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.73.7)。驱动直接操作这台电脑上的应用。它不创建虚拟机，也不安装后台服务。运行时无需 Python、Node 或单独配置 MCP。网页仍可交给 Nova 的 Chrome 工具。
+
+## 从一次任务开始
+
+可以直接对 Nova 说「用剑来在后台找到已打开的记事本，输入一行测试文字。如果需要切到前台就停下，不要保存。」
+
+| 工具 | 用法 |
+| --- | --- |
+| `jianlai_list_windows` | 按应用名或 PID 找窗口。核对标题、进程和窗口编号。 |
+| `jianlai_get_window_state` | 用 `pid` 和 `window_id` 观察窗口。用 `query` 缩小范围，复查时用 `since: "latest"`。需要截图时传 `include_screenshot: true`。 |
+| `jianlai_run_steps` | 将已知动作合成一批，传 `observe: {}` 获取最后的变化。中途失败时先查失败步骤和已执行的动作。 |
+| `jianlai_run_script` | 在驱动的 JavaScript 沙箱内按界面状态分支、等待和循环。遵从 Nova 的高风险操作确认设置。 |
+| `jianlai_driver` | 用 `tool: "list"` 查看当前平台支持的工具。用 `tool: "describe", args: {"name":"zoom"}` 查询定义。传原生工具名及 `args` 直接调用。需要完整结构化返回时在外层传 `structured: true`。 |
+
+每个 Nova 会话按需启动独立的驱动进程，复用其隐式会话。快照与截图标识只对原目标、原会话有效。不要把旧剑来的编号、Chrome 的坐标或其他窗口的截图用于输入。Chrome 遇到文件框时会建议读取对应进程和窗口，无法确定进程时先列出窗口。
+
+使用后台模式时，窗口遮挡、应用控件支持程度和操作系统权限都会影响结果。运行时没有主动启用前台回退。只有用户明确允许前台操作时才使用 `delivery_mode: "foreground"` 或 `foreground_fallback`。显式前台输入、切窗和前台回退纳入 Nova 原有确认策略。开启自动确认或已经允许整个会话时不会重复弹窗。Windows 的显式前台操作和脚本受用户接管检测保护。取消、超时或断线会关闭本次驱动进程，已执行的操作无法撤销，重新观察后再继续。结束任务可调用 `end_session`。
+
+## 构建与验证
+
+构建机需要 Python 3。首次构建从官方 Release 下载目标架构的 binary 压缩包，按固定 SHA-256 校验，只嵌入驱动可执行文件和 Windows UIA 辅助程序。离线构建可设置 `NOVA_CUA_ARCHIVE` 指向对应原始压缩包的绝对路径。运行时将文件解压到 Nova 数据目录的 `drivers` 下，启动前检查哈希。[许可与第三方声明](CUA-NOTICES.md)随驱动一起释放。不包含可选视觉模型。
+
+不提升 Nova 权限。Windows 受保护应用可能拒绝访问。macOS 需用户为宿主授予必要的辅助功能和屏幕录制权限。Linux 依赖当前图形会话及系统可访问性服务，Wayland 能力取决于桌面环境。
+
+```sh
+node --test scripts/jianlai-tools.test.mjs
+cargo test --manifest-path src-tauri/Cargo.toml --lib lyra::mcp::cua
+cargo test --manifest-path src-tauri/Cargo.toml --lib cua_is_session_scoped
+```
+
+Windows 交互验收会临时打开两个测试窗口，读取控件树与截图，在后台填写测试框，通过测试窗口自身事件核对结果，并比较操作前后的焦点与鼠标位置。运行期间请保持桌面解锁，不要动鼠标。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --lib cua_windows_background_roundtrip -- --ignored --nocapture
+```
+
+## 兼容范围
+
+保留 `jianlai_experience` 和 `jianlai_recall`。旧配方、旧截图回看和原有上下文服务的旧接口仍走原引擎。新快照不能交给旧引擎回放。下面保留旧实现的接口和维护说明，供排查旧配方时查阅。
+
+---
+
+# 旧版剑来接口与实现
 
 支持按任务检索、成功后提炼和复用反馈的本机[操作经验](tool-experiences.md)：统一经由 `jianlai_experience`（`action=search | save | feedback`）读写与打分。
 

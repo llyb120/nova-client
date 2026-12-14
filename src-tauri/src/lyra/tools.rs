@@ -74,7 +74,7 @@ pub fn tool_set(
         })),
     });
     if !read_only {
-        for desktop in crate::jianlai_tools::definitions() {
+        for desktop in crate::jianlai_tools::live_definitions() {
             tools.push(Tool { name: desktop["name"].as_str().unwrap(), description: desktop["description"].as_str().unwrap().into(), parameters: schema(desktop["parameters"].clone()) });
         }
         let vault = crate::vault::tool_definition();
@@ -301,7 +301,7 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
     loop {
         let mut compact = bounded(value, limit, "", "");
         compact["contextCompacted"] = json!(true);
-        compact["nextRead"] = json!("Bounded preview: missing targets or rows are not absent. Use browser_view(query=...), jianlai_view(filter=...), documentPath or archivedToolOutput for exact evidence.");
+        compact["nextRead"] = json!("Bounded preview: missing targets or rows are not absent. Use browser_view(query=...), jianlai_get_window_state(query=...), documentPath or archivedToolOutput for exact evidence.");
         let text = compact.to_string();
         if text.len() <= max_bytes {
             return text;
@@ -596,7 +596,7 @@ pub(crate) fn govern(
     }
     let (mut governed, archive_path, original_bytes) =
         govern_tool_text(&text, max_bytes, archive_dir, call_id, name);
-    if is_visual {
+    if is_visual && !crate::jianlai_tools::is_cua(name) {
         if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
             if value.is_object() {
                 value["archivedToolOutput"] = json!(archive_path);
@@ -1605,6 +1605,31 @@ pub(crate) fn detect_high_risk_action_in_dir(
             }
         }
         return None;
+    }
+
+    if crate::jianlai_tools::is_cua(name) {
+        let method = if name == "jianlai_driver" { args["tool"].as_str().unwrap_or("") }
+            else { name.trim_start_matches("jianlai_") };
+        let text = args.to_string();
+        let lower = text.to_lowercase();
+        let reason = if args["confirm"] == true || text.contains(r#""confirm":true"#) {
+            "已标记为需要人工确认"
+        } else if matches!(method, "run_script" | "replay_trajectory" | "kill_app" | "install_extension" | "install_ffmpeg" | "start_recording" | "set_config") {
+            "执行桌面脚本、录制或修改应用状态"
+        } else if matches!(method, "list" | "describe" | "list_windows" | "get_window_state" | "verify_state") {
+            return None;
+        } else if method == "bring_to_front" || crate::jianlai_tools::foreground(args) {
+            "可能切换前台窗口或移动真实鼠标"
+        } else if lower.contains("shift") && (lower.contains("delete") || lower.contains(r#""del""#)) {
+            "可能永久删除目标"
+        } else {
+            contains_high_risk_cue(&text)?
+        };
+        return Some(HighRiskAction {
+            tool: name.to_string(), reason: reason.into(),
+            summary: format!("剑来 {method}（{reason}）"),
+            confirm_token: stable_confirm_token(name, &token_args),
+        });
     }
 
     if !matches!(name, "browser_act" | "jianlai_act" | "jianlai") {
@@ -3552,7 +3577,9 @@ mod tool_tests {
                 assert_eq!(tools.iter().any(|tool| tool.name == name), !read_only);
             }
             assert_eq!(tools.iter().filter(|tool| crate::browser::tools::is_tool(tool.name)).count(), if read_only { 0 } else { 6 });
-            assert_eq!(tools.iter().filter(|tool| crate::jianlai_tools::is_tool(tool.name)).count(), if read_only { 0 } else { 5 });
+            assert_eq!(tools.iter().filter(|tool| crate::jianlai_tools::is_tool(tool.name)).count(), if read_only { 0 } else { 7 });
+            assert_eq!(tools.iter().any(|t| t.name == "jianlai_run_steps"), !read_only);
+            assert!(!tools.iter().any(|t| t.name == "jianlai_act"));
             assert!(tools.iter().all(|tool| !matches!(tool.name, "webview" | "chrome" | "jianlai")));
         }
         let root = tempfile::tempdir().unwrap();
