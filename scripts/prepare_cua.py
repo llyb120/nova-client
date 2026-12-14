@@ -33,7 +33,7 @@ FORK_COMMIT = "b9029bd83eb21dabc370d11da78316cdc04104a5"
 # Optional strict release pinning. Leave RELEASE_TAG = None and DIGESTS = {} to auto-fetch
 # the latest prebuilt GitHub Release from FORK_REPO during clean builds / NOVA_CUA_REFRESH=1.
 RELEASE_TAG: str | None = None
-SPARSE_PATHS = ["libs/cua-driver", "libs/cua/crates", "libs/cua/skills", "libs/images"]
+SPARSE_PATHS = ["libs/cua-driver", "libs/cua", "libs/images"]
 DIGESTS: dict[str, str] = {}
 
 
