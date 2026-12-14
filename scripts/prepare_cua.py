@@ -9,8 +9,10 @@ Resolution order (build-time only; runtime is 100% offline):
    - Clean builds (e.g. CI) or explicit `NOVA_CUA_REFRESH=1` fetch the latest prebuilt release
      from `https://github.com/llyb120/cua/releases/latest/download/` (no GitHub API rate limits),
      verifying the archive against the release's `release-meta.json` / `SHA256SUMS.txt`.
+   - If the fork release has no prebuilt archive for this platform (e.g. macOS runner still
+     queued), falls back to downloading the verified official `trycua/cua` prebuilt release.
    - Falls back to local cache or sparse-checkout Cargo build at `FORK_COMMIT` if offline or
-     no release exists yet.
+     both release downloads are unavailable.
 """
 import gzip
 import hashlib
@@ -29,12 +31,23 @@ import zipfile
 
 FORK_REPO = "https://github.com/llyb120/cua"
 VERSION = "0.75.4"
-FORK_COMMIT = "b9029bd83eb21dabc370d11da78316cdc04104a5"
+FORK_COMMIT = "019f024477f7f77a07a986290f8fbe178b26d238"
 # Optional strict release pinning. Leave RELEASE_TAG = None and DIGESTS = {} to auto-fetch
 # the latest prebuilt GitHub Release from FORK_REPO during clean builds / NOVA_CUA_REFRESH=1.
 RELEASE_TAG: str | None = None
 SPARSE_PATHS = ["libs/cua-driver", "libs/cua", "libs/images"]
 DIGESTS: dict[str, str] = {}
+
+# Verified official trycua/cua fallback when the fork release does not carry this platform yet.
+OFFICIAL_REPO = "https://github.com/trycua/cua"
+OFFICIAL_VERSION = "0.73.7"
+OFFICIAL_DIGESTS: dict[str, str] = {
+    "darwin-universal": "5a20e20d1decb87a411edbc9bacc5da3496761abd09033a50fba56fe5876c9b9",
+    "linux-arm64": "78fb9aa5808d9957a5d2fa1f6d65bd490ca1a724806760a71d38c51afd26d680",
+    "linux-x86_64": "dd1fe766084961b7b13117b87321d7fc501ace870eb2d50330ef94921ba1081e",
+    "windows-arm64": "61699be20963de8b535d60717da7c5205e416656da2d4e112dd13ccf46590190",
+    "windows-x86_64": "6c631eabe1504c613d16567a2df245c441a7f37f11ca7818416e5085f9b2d8c3",
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -136,6 +149,43 @@ def resolve_latest_release(target: str) -> dict[str, str] | None:
     except Exception:
         pass
     return None
+
+
+def resolve_official_release(target: str, suffix: str) -> dict[str, str] | None:
+    """Resolve an official trycua/cua prebuilt release archive with verified SHA-256."""
+    # First probe whether upstream trycua/cua has published the matching VERSION tag.
+    matching_tag = f"cua-driver-rs-v{VERSION}"
+    matching_base = f"{OFFICIAL_REPO}/releases/download/{matching_tag}"
+    try:
+        sums_text = http_get_text(f"{matching_base}/SHA256SUMS")
+        parsed = parse_sha256sums_for_target(sums_text, target)
+        if parsed:
+            ver, fname, sha = parsed
+            return {
+                "version": ver,
+                "commit": "official",
+                "tag": matching_tag,
+                "file": fname,
+                "sha256": sha,
+                "url": f"{matching_base}/{fname}",
+            }
+    except Exception:
+        pass
+
+    # Pinned verified official release fallback (zero extra metadata round-trips).
+    expected_sha = OFFICIAL_DIGESTS.get(target)
+    if not expected_sha:
+        return None
+    tag = f"cua-driver-rs-v{OFFICIAL_VERSION}"
+    fname = f"cua-driver-rs-{OFFICIAL_VERSION}-{target}-binary.{suffix}"
+    return {
+        "version": OFFICIAL_VERSION,
+        "commit": "official",
+        "tag": tag,
+        "file": fname,
+        "sha256": expected_sha,
+        "url": f"{OFFICIAL_REPO}/releases/download/{tag}/{fname}",
+    }
 
 
 def load_cached_latest(latest_dir: Path, target: str) -> tuple[Path, str, str] | None:
@@ -280,8 +330,10 @@ def prepare(out: Path, system: str, arch: str) -> None:
     target_root = find_target_root(out)
     pinned_cache_dir = target_root / "cua-fork-cache" / FORK_COMMIT
     latest_cache_dir = target_root / "cua-fork-cache" / "latest"
+    official_cache_dir = target_root / "cua-fork-cache" / "official"
     pinned_cache_dir.mkdir(parents=True, exist_ok=True)
     latest_cache_dir.mkdir(parents=True, exist_ok=True)
+    official_cache_dir.mkdir(parents=True, exist_ok=True)
 
     refresh = os.environ.get("NOVA_CUA_REFRESH", "").strip().lower() in {"1", "true", "yes"}
     source = os.environ.get("NOVA_CUA_ARCHIVE")
@@ -306,25 +358,56 @@ def prepare(out: Path, system: str, arch: str) -> None:
         # Auto-latest prebuilt release mode (offline-friendly for daily local dev).
         cached_latest = load_cached_latest(latest_cache_dir, target)
         cached_pinned = pinned_cache_dir / asset
+        cached_official = load_cached_latest(official_cache_dir, target)
         if not refresh and cached_latest is not None:
             archive, resolved_version, resolved_commit = cached_latest
         elif not refresh and valid(cached_pinned, None):
             archive = cached_pinned
+        elif not refresh and cached_official is not None:
+            archive, resolved_version, resolved_commit = cached_official
         else:
             info = resolve_latest_release(target)
             if info is not None:
-                dest = latest_cache_dir / info["file"]
-                if not valid(dest, info["sha256"]):
-                    http_download(info["url"], dest, info["sha256"])
-                save_cached_latest(latest_cache_dir, target, info, dest)
-                archive = dest
-                resolved_version = info["version"]
-                resolved_commit = info["commit"]
-            elif cached_latest is not None:
+                try:
+                    dest = latest_cache_dir / info["file"]
+                    if not valid(dest, info["sha256"]):
+                        http_download(info["url"], dest, info["sha256"])
+                    save_cached_latest(latest_cache_dir, target, info, dest)
+                    archive = dest
+                    resolved_version = info["version"]
+                    resolved_commit = info["commit"]
+                except Exception as exc:
+                    print(
+                        f"[prepare_cua] warning: fork release download failed for {target}: {exc}",
+                        file=sys.stderr,
+                    )
+            if archive is None:
+                official = resolve_official_release(target, suffix)
+                if official is not None:
+                    try:
+                        dest = official_cache_dir / official["file"]
+                        if not valid(dest, official["sha256"]):
+                            http_download(official["url"], dest, official["sha256"])
+                        save_cached_latest(official_cache_dir, target, official, dest)
+                        archive = dest
+                        resolved_version = official["version"]
+                        resolved_commit = official["commit"]
+                        print(
+                            f"[prepare_cua] fork prebuilt unavailable for {target}; using official trycua/cua {resolved_version}",
+                            file=sys.stderr,
+                        )
+                    except Exception as exc:
+                        print(
+                            f"[prepare_cua] warning: official fallback download failed for {target}: {exc}",
+                            file=sys.stderr,
+                        )
+            if archive is None and cached_latest is not None:
                 archive, resolved_version, resolved_commit = cached_latest
-            elif valid(cached_pinned, None):
+            elif archive is None and valid(cached_pinned, None):
                 archive = cached_pinned
-            else:
+            elif archive is None and cached_official is not None:
+                archive, resolved_version, resolved_commit = cached_official
+            elif archive is None:
                 build_from_fork(pinned_cache_dir, target_root, system, cached_pinned, names)
                 archive = cached_pinned
 
