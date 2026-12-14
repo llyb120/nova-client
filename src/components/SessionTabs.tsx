@@ -555,65 +555,67 @@ export function SessionTabs() {
           >
             <span class="session-tab-accent" aria-hidden="true" />
 
-            <span class="session-tab-icon-wrap">
-              <ThreadKindIcon thread={t()} size={13} class="session-tab-kind-icon" />
-              <Show when={status().waiting || status().error || status().running}>
-                <span
-                  class={[
-                    "session-tab-status-dot",
-                    {
-                      waiting: status().waiting,
-                      error: !status().waiting && status().error,
-                      running: !status().waiting && !status().error && status().running,
-                    },
-                  ]}
-                  title={status().phaseLabel}
-                />
+            <span class="session-tab-body">
+              <span class="session-tab-icon-wrap">
+                <ThreadKindIcon thread={t()} size={13} class="session-tab-kind-icon" />
+                <Show when={status().waiting || status().error || status().running}>
+                  <span
+                    class={[
+                      "session-tab-status-dot",
+                      {
+                        waiting: status().waiting,
+                        error: !status().waiting && status().error,
+                        running: !status().waiting && !status().error && status().running,
+                      },
+                    ]}
+                    title={status().phaseLabel}
+                  />
+                </Show>
+              </span>
+
+              <Show when={!pinned()}>
+                <Show
+                  when={!isRenaming()}
+                  fallback={
+                    <input
+                      class="session-tab-rename-input"
+                      value={renameDraft()}
+                      onClick={(e) => e.stopPropagation()}
+                      onInput={(e) => setRenameDraft(e.currentTarget.value)}
+                      onBlur={() => void commitRename(t())}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.key === "Enter") void commitRename(t());
+                        if (e.key === "Escape") setRenamingId(null);
+                      }}
+                      ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
+                    />
+                  }
+                >
+                  <span class="session-tab-title">{t().title || "未命名会话"}</span>
+                </Show>
+
+                <Show when={t().worktree?.branch}>
+                  <span class="session-tab-branch" title={`worktree 分支：${t().worktree!.branch}`}>
+                    ⎇ {t().worktree!.branch}
+                  </span>
+                </Show>
+
+                <Show when={subCount() > 0}>
+                  <button
+                    type="button"
+                    class="session-tab-sub-badge"
+                    title="点击查看关联的 Stage 与子 Agent"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openContextMenu(e, tabId);
+                    }}
+                  >
+                    +{subCount()}
+                  </button>
+                </Show>
               </Show>
             </span>
-
-            <Show when={!pinned()}>
-              <Show
-                when={!isRenaming()}
-                fallback={
-                  <input
-                    class="session-tab-rename-input"
-                    value={renameDraft()}
-                    onClick={(e) => e.stopPropagation()}
-                    onInput={(e) => setRenameDraft(e.currentTarget.value)}
-                    onBlur={() => void commitRename(t())}
-                    onKeyDown={(e) => {
-                      e.stopPropagation();
-                      if (e.key === "Enter") void commitRename(t());
-                      if (e.key === "Escape") setRenamingId(null);
-                    }}
-                    ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
-                  />
-                }
-              >
-                <span class="session-tab-title">{t().title || "未命名会话"}</span>
-              </Show>
-
-              <Show when={t().worktree?.branch}>
-                <span class="session-tab-branch" title={`worktree 分支：${t().worktree!.branch}`}>
-                  ⎇ {t().worktree!.branch}
-                </span>
-              </Show>
-
-              <Show when={subCount() > 0}>
-                <button
-                  type="button"
-                  class="session-tab-sub-badge"
-                  title="点击查看关联的 Stage 与子 Agent"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    openContextMenu(e, tabId);
-                  }}
-                >
-                  +{subCount()}
-                </button>
-              </Show>
-            </Show>
 
             <Show when={status().unread > 0}>
               <span class="session-tab-unread" title={`${status().unread} 条未读结果`}>

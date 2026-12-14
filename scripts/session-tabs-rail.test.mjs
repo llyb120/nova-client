@@ -290,8 +290,8 @@ try {
   });
   assert.equal(compressedWithWsBtn.wsVisibility, 'visible', 'workspace button is visible for chat session');
   assert.ok(
-    compressedWithWsBtn.tabs.every(([, r]) => r.w >= 100 && r.w < 200),
-    `expected compressed tab widths between 100px and 200px, got ${compressedWithWsBtn.tabs.map(([, r]) => r.w).join(', ')}`,
+    compressedWithWsBtn.tabs.every(([, r]) => r.w >= 60 && r.w < 200),
+    `expected compressed tab widths between 60px and 200px, got ${compressedWithWsBtn.tabs.map(([, r]) => r.w).join(', ')}`,
   );
   await page.evaluate(() => {
     window.__registerBridge({
@@ -332,15 +332,16 @@ try {
   await page.evaluate(() => window.__syncChatBridge());
   await page.setViewportSize({ width: 1280, height: 800 });
 
-  // 2b-3. Chrome-style multi-group crowding & overflow:
-  // 7 tabs in Group 1 + 1 active tab in Group 2 -> uniform tab width across groups, ZERO group overlap,
-  // and hovering Group 1's last tab exposes a 100% unclipped, clickable × button (never covered by Group 2)!
+  // 2b-3. Chrome-style multi-group crowding, progressive compaction & overflow:
+  // 7 tabs in Group 1 (last tab with worktree branch, matching user report) + 1 active tab in Group 2,
+  // followed by 3-group 14-tab extreme crowding reaching Chrome's 60px tight tier + horizontal scroll.
   await page.evaluate(async () => {
     const now = Date.now();
     const extra = Array.from({ length: 5 }, (_, i) => ({
       id: `t-crowd-${i}`,
       title: i === 4 ? 'Branch 调试分支' : `拥挤标签 ${i + 1}`,
-      cwd: 'D:/proj/nova',
+      cwd: i === 4 ? 'D:/wt/release' : 'D:/proj/nova',
+      ...(i === 4 ? { worktree: { repo: 'D:/proj/nova', path: 'D:/wt/release', branch: 'release/v2' } } : {}),
       agentKind: 'lyra',
       createdAt: now - 6000 - i * 100,
       updatedAt: now - 6000 - i * 100,
@@ -354,16 +355,15 @@ try {
       window.__setState((s) => { s.currentId = item.id; s.title = item.title; s.cwd = item.cwd; });
       await new Promise((r) => setTimeout(r, 0));
     }
-    // Activate Group 2's single tab (t2) just like the bug report screenshot
+    // Activate Group 2's single tab (t2)
     window.__setState((s) => { s.currentId = 't2'; s.title = 'API 重构'; s.cwd = 'D:/proj/api-server'; });
   });
   await page.waitForFunction(() => document.querySelectorAll('.session-tab').length === 8);
 
-  // Test both crowded-shrinking width (1120px -> ~110px per tab) AND overflowing width (860px -> clamped at 100px + horizontal scroll)
-  for (const vpWidth of [1120, 860]) {
+  // At both 1120px (~96px/tab) and 960px (~76px/tab), all 8 tabs fit cleanly without overlap and hover × is directly clickable
+  for (const vpWidth of [1120, 960]) {
     await page.setViewportSize({ width: vpWidth, height: 800 });
     await page.waitForTimeout(60);
-    // Scroll strip to right end so Group 1's last tab & Group 2's active tab are both in view
     await page.evaluate(() => {
       const strip = document.querySelector('.session-tab-strip');
       if (strip) strip.scrollLeft = strip.scrollWidth;
@@ -383,43 +383,136 @@ try {
       const closeBtn = lastTab.querySelector('.session-tab-close');
       const closeRect = closeBtn.getBoundingClientRect();
       const hitEl = document.elementFromPoint(closeRect.left + closeRect.width / 2, closeRect.top + closeRect.height / 2);
-      const strip = document.querySelector('.session-tab-strip');
-      const addBtn = document.querySelector('.session-tabs-new');
-      const addRect = addBtn.getBoundingClientRect();
+      const branchEl = lastTab.querySelector('.session-tab-branch');
+      const addRect = document.querySelector('.session-tabs-new').getBoundingClientRect();
       return {
         allWidths: [...g1Tabs, ...g2Tabs].map((el) => Math.round(el.getBoundingClientRect().width * 10) / 10),
         g1Right: g1Rect.right,
         g2Left: g2Rect.left,
         lastTabRight: lastTabRect.right,
-        closeLeft: closeRect.left,
         closeRight: closeRect.right,
         closeOpacity: Number(getComputedStyle(closeBtn).opacity),
         closeHitSelf: !!hitEl && (hitEl === closeBtn || closeBtn.contains(hitEl)),
-        stripScrolls: strip.scrollWidth > strip.clientWidth + 2,
+        branchHidden: !branchEl || getComputedStyle(branchEl).display === 'none',
         addBtnVisibleInViewport: addRect.right <= window.innerWidth && addRect.width > 0,
       };
     });
     const minW = Math.min(...crowdCheck.allWidths);
     const maxW = Math.max(...crowdCheck.allWidths);
     assert.ok(maxW - minW <= 1.2, `vp=${vpWidth}: all unpinned tabs across groups keep uniform width (got ${crowdCheck.allWidths.join(', ')})`);
-    assert.ok(minW >= 99.5, `vp=${vpWidth}: tabs never shrink below 100px min-width (min=${minW})`);
+    assert.ok(minW >= 72, `vp=${vpWidth}: 8 tabs comfortably stay >= 72px (min=${minW})`);
     assert.ok(crowdCheck.lastTabRight <= crowdCheck.g1Right - 6, `vp=${vpWidth}: last tab stays inside its group (tabRight=${crowdCheck.lastTabRight}, g1Right=${crowdCheck.g1Right})`);
     assert.ok(crowdCheck.g1Right <= crowdCheck.g2Left + 0.5, `vp=${vpWidth}: Group 1 and Group 2 never overlap (g1Right=${crowdCheck.g1Right}, g2Left=${crowdCheck.g2Left})`);
+    assert.equal(crowdCheck.branchHidden, true, `vp=${vpWidth}: compact tab hides worktree branch badge so text never collides`);
     assert.ok(crowdCheck.closeRight <= crowdCheck.lastTabRight && crowdCheck.closeRight <= crowdCheck.g2Left, `vp=${vpWidth}: hovered tab × stays completely inside its tab and clear of Group 2`);
     assert.ok(crowdCheck.closeOpacity > 0.5, `vp=${vpWidth}: hovered tab × is clearly visible`);
     assert.equal(crowdCheck.closeHitSelf, true, `vp=${vpWidth}: hovered tab × is directly clickable via elementFromPoint (not covered by Group 2)`);
     assert.equal(crowdCheck.addBtnVisibleInViewport, true, `vp=${vpWidth}: + new-tab button remains visible outside scroll strip`);
-    if (vpWidth === 860) {
-      assert.equal(crowdCheck.stripScrolls, true, 'vp=860: strip scrolls horizontally once tabs hit min-width');
+  }
+
+  // 2b-4. 3-group 14-tab stress test (Group 1 = 10, Group 2 = 2, Group 3 = 2) at 860px:
+  // Hits Chrome 60px tight floor -> zero group overlap, horizontal scroll activates, inactive hides × (anti-misclick),
+  // active keeps icon + clickable × with zero shift on switch!
+  await page.evaluate(async () => {
+    const now = Date.now();
+    const more = [
+      ...Array.from({ length: 3 }, (_, i) => ({
+        id: `t-crowd-${5 + i}`,
+        title: `海量标签 ${i + 1}`,
+        cwd: 'D:/proj/nova',
+        agentKind: 'lyra',
+        createdAt: now - 7000 - i * 100,
+        updatedAt: now - 7000 - i * 100,
+        running: false,
+        starred: false,
+        unreadTurns: 0,
+      })),
+      { id: 't-crowd-8', title: '终止517端口', cwd: 'D:/proj/api-server', agentKind: 'lyra', createdAt: now - 7500, updatedAt: now - 7500, running: false, starred: false, unreadTurns: 0 },
+      { id: 't-crowd-9', title: 'Unread Tab 1', cwd: 'D:/proj/vega', agentKind: 'lyra', createdAt: now - 7600, updatedAt: now - 7600, running: false, starred: false, unreadTurns: 0 },
+      { id: 't-crowd-10', title: 'Unread Tab 2', cwd: 'D:/proj/vega', agentKind: 'lyra', createdAt: now - 7700, updatedAt: now - 7700, running: false, starred: false, unreadTurns: 0 },
+    ];
+    window.__seedThreads(more);
+    window.__setState((s) => {
+      s.projects.push({ path: 'D:/proj/vega' });
+      s.threads.push(...more);
+    });
+    for (const item of more) {
+      window.__setState((s) => { s.currentId = item.id; s.title = item.title; s.cwd = item.cwd; });
+      await new Promise((r) => setTimeout(r, 0));
     }
-  }
-  // Clean up the 5 extra crowded tabs so subsequent assertions keep the original 3-tab baseline
-  for (let i = 4; i >= 0; i--) {
-    await page.locator(`.session-tab[data-tab-id="t-crowd-${i}"] .session-tab-close`).click({ force: true });
-  }
+  });
+  await page.waitForFunction(() => document.querySelectorAll('.session-tab').length === 14);
+  await page.setViewportSize({ width: 860, height: 800 });
+  await page.waitForTimeout(60);
+  await page.evaluate(() => {
+    const strip = document.querySelector('.session-tab-strip');
+    if (strip) strip.scrollLeft = strip.scrollWidth;
+  });
+  await page.waitForTimeout(40);
+  const tightCheck = await page.evaluate(() => {
+    const groups = Array.from(document.querySelectorAll('.chrome-tab-group'));
+    const groupRects = groups.map((g) => g.getBoundingClientRect());
+    const tabs = Array.from(document.querySelectorAll('.session-tab'));
+    const allWidths = tabs.map((el) => Math.round(el.getBoundingClientRect().width * 10) / 10);
+    const activeTab = document.querySelector('.session-tab.active');
+    const activeRect = activeTab.getBoundingClientRect();
+    const activeIcon = activeTab.querySelector('.session-tab-icon-wrap').getBoundingClientRect();
+    const activeClose = activeTab.querySelector('.session-tab-close');
+    const activeCloseRect = activeClose.getBoundingClientRect();
+    const activeCloseHit = document.elementFromPoint(
+      activeCloseRect.left + activeCloseRect.width / 2,
+      activeCloseRect.top + activeCloseRect.height / 2,
+    );
+    const inactiveTab = document.querySelector('.session-tab:not(.active)');
+    const inactiveCloseDisplay = getComputedStyle(inactiveTab.querySelector('.session-tab-close')).display;
+    const strip = document.querySelector('.session-tab-strip');
+    const addRect = document.querySelector('.session-tabs-new').getBoundingClientRect();
+    return {
+      groupCount: groups.length,
+      nonOverlappingGroups: groupRects.every((r, idx) => idx === 0 || groupRects[idx - 1].right <= r.left + 0.5),
+      tabsInsideGroups: groups.every((g) => {
+        const gr = g.getBoundingClientRect();
+        return Array.from(g.querySelectorAll('.session-tab')).every((t) => {
+          const tr = t.getBoundingClientRect();
+          return tr.left >= gr.left + 6 && tr.right <= gr.right - 6;
+        });
+      }),
+      allWidths,
+      activeCloseHitSelf: !!activeCloseHit && (activeCloseHit === activeClose || activeClose.contains(activeCloseHit)),
+      activeIconClearsClose: activeIcon.right <= activeCloseRect.left + 1,
+      activeCloseInsideTab: activeCloseRect.right <= activeRect.right,
+      inactiveCloseDisplay,
+      stripScrolls: strip.scrollWidth > strip.clientWidth + 2,
+      addBtnVisible: addRect.right <= window.innerWidth && addRect.width > 0,
+    };
+  });
+  assert.equal(tightCheck.groupCount, 3, 'three project groups rendered');
+  assert.equal(tightCheck.nonOverlappingGroups, true, '3 crowded groups never overlap');
+  assert.equal(tightCheck.tabsInsideGroups, true, 'all 14 tabs stay strictly inside their own group');
+  assert.ok(Math.max(...tightCheck.allWidths) - Math.min(...tightCheck.allWidths) <= 1.2, `all 14 tabs clamp uniformly at 60px (${tightCheck.allWidths.join(', ')})`);
+  assert.ok(Math.min(...tightCheck.allWidths) >= 59.5 && Math.max(...tightCheck.allWidths) <= 61, `tabs clamp at 60px floor (got ${tightCheck.allWidths[0]})`);
+  assert.equal(tightCheck.inactiveCloseDisplay, 'none', 'tight (<72px) inactive tabs hide × to prevent misclick (Chrome behavior)');
+  assert.equal(tightCheck.activeCloseHitSelf, true, 'tight (<72px) active tab keeps directly clickable ×');
+  assert.equal(tightCheck.activeIconClearsClose, true, 'tight active tab icon and × do not collide');
+  assert.equal(tightCheck.activeCloseInsideTab, true, 'tight active tab × stays inside tab bounds');
+  assert.equal(tightCheck.stripScrolls, true, '14 tabs trigger smooth horizontal strip scrolling');
+  assert.equal(tightCheck.addBtnVisible, true, '+ new-tab button stays pinned outside scroll strip');
+
+  // Clean up the 11 extra crowded tabs so subsequent assertions keep the original 3-tab baseline
+  await page.evaluate(async () => {
+    const ids = Array.from({ length: 11 }, (_, i) => `t-crowd-${i}`);
+    for (const id of ids.reverse()) {
+      const btn = document.querySelector(`.session-tab[data-tab-id="${id}"] .session-tab-close`);
+      btn?.click();
+    }
+  });
   await page.evaluate(() => {
     window.__setState((s) => {
-      s.threads = s.threads.filter((t) => !t.id.startsWith('t-crowd-'));
+      const pi = s.projects.findIndex((p) => p.path === 'D:/proj/vega');
+      if (pi >= 0) s.projects.splice(pi, 1);
+      for (let i = s.threads.length - 1; i >= 0; i--) {
+        if (s.threads[i].id.startsWith('t-crowd-')) s.threads.splice(i, 1);
+      }
       s.currentId = 't3';
       s.title = '反重力调试';
       s.cwd = 'D:/proj/nova';

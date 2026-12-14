@@ -1449,7 +1449,7 @@ button {
 }
 .session-tab-strip {
   --tab-max-w: 200px;
-  --tab-min-w: 100px;
+  --tab-min-w: 60px;
   display: flex;
   align-items: flex-end;
   gap: 2px;
@@ -1514,9 +1514,9 @@ button {
   align-items: flex-end;
   width: calc(var(--group-tabs, 1) * var(--tab-max-w, 200px) + var(--group-pad-x));
   flex-grow: 0;
-  flex-shrink: calc(var(--group-tabs, 1) / (var(--group-tabs, 1) + 0.08));
+  flex-shrink: 1;
   flex-basis: calc(var(--group-tabs, 1) * var(--tab-max-w, 200px) + var(--group-pad-x));
-  min-width: calc(var(--group-tabs, 1) * var(--tab-min-w, 100px) + var(--group-pad-x));
+  min-width: calc(var(--group-tabs, 1) * var(--tab-min-w, 60px) + var(--group-pad-x));
   height: 100%;
   padding: 15px 8px 0 8px;
   margin-right: 6px;
@@ -1714,7 +1714,8 @@ button {
 }
 
 /* 单标签：激活与非激活严格等宽等高、同为 2px 边框厚度（非激活透明），切换标签 0px 布局抖动；
- * 参考 Chrome：所有未固定标签跨分组统一等宽缩放，关闭按钮绝对锚定右内缘永不被内容或相邻分组挤掉。 */
+ * 参考 Chrome：所有未固定标签跨分组统一等宽缩放至 60px，按容器宽度逐级收敛次要徽标与非激活关闭按钮，
+ * 超出最小宽度后再平滑横向滚动，彻底杜绝内容溢出或分组冲突。 */
 .session-tab {
   position: relative;
   box-sizing: border-box;
@@ -1722,7 +1723,7 @@ button {
   align-items: center;
   gap: 5px;
   flex: 1 1 0%;
-  min-width: var(--tab-min-w, 100px);
+  min-width: var(--tab-min-w, 60px);
   max-width: var(--tab-max-w, 200px);
   height: 29px;
   margin: 0;
@@ -1736,10 +1737,62 @@ button {
   user-select: none;
   z-index: 1;
 }
-.session-tab:not(.pinned).active,
-.session-tab:not(.pinned):hover,
-.session-tab:not(.pinned):focus-within {
-  padding-right: 26px;
+.session-tab:not(.pinned) {
+  container: tab / inline-size;
+}
+.session-tab-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 0%;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.session-tab:not(.pinned):is(.active, :hover, :focus-within):not(:has(> .session-tab-unread)) .session-tab-body {
+  padding-right: 18px;
+}
+.session-tab:not(.pinned):is(.active, :hover, :focus-within) > .session-tab-unread {
+  margin-right: 18px;
+}
+/* Chrome 渐进压缩：随单标签实际宽度收敛次要元素，确保内容绝不撑出标签或覆盖相邻分组 */
+@container tab (width < 116px) {
+  .session-tab-branch {
+    display: none;
+  }
+}
+@container tab (width < 96px) {
+  .session-tab-sub-badge {
+    display: none;
+  }
+  .session-tab:not(.pinned) > .session-tab-unread {
+    position: absolute;
+    top: 1px;
+    left: 16px;
+    margin-right: 0;
+    min-width: 13px;
+    height: 13px;
+    padding: 0 3px;
+    font-size: 8px;
+    line-height: 13px;
+    box-shadow: 0 0 0 1.5px var(--bg-panel);
+    z-index: 2;
+  }
+  .session-tab:not(.pinned):is(.active, :hover, :focus-within) .session-tab-body {
+    padding-right: 18px;
+  }
+}
+@container tab (width < 52px) {
+  /* 参考 Chrome 紧凑标签：过窄时非激活标签隐藏 × 防止点击切换时误关，激活标签始终保留图标 + × */
+  .session-tab:not(.active):not(.pinned) .session-tab-close {
+    display: none;
+  }
+  .session-tab:not(.active):not(.pinned) .session-tab-body {
+    padding-right: 0;
+  }
+  .session-tab.active:not(.pinned) .session-tab-title {
+    display: none;
+  }
 }
 /* 同组相邻非激活标签之间的极细竖分隔线 */
 .session-tab:not(.active) + .session-tab:not(.active)::before {
@@ -1814,6 +1867,10 @@ button {
   padding: 0 6px 2px;
   justify-content: center;
   gap: 3px;
+}
+.session-tab.pinned .session-tab-body {
+  flex: none;
+  overflow: visible;
 }
 .session-tab.pinned .session-tab-unread {
   position: absolute;
