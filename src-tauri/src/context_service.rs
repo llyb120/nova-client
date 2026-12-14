@@ -71,8 +71,7 @@ fn dispatch(request: ContextRequest, token: &str) -> Result<Value, String> {
         ));
     }
     let mut params = request.params;
-    if request.method == "jianlai"
-        || crate::jianlai_tools::is_tool(&request.method)
+    if crate::jianlai_tools::is_experience(&request.method)
         || crate::browser::tools::is_tool(&request.method)
     {
         return tauri::async_runtime::block_on(async {

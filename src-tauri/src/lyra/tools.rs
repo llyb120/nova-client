@@ -327,7 +327,7 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
     loop {
         let mut compact = bounded(value, limit, "", "");
         compact["contextCompacted"] = json!(true);
-        compact["nextRead"] = json!("Bounded preview: missing targets or rows are not absent. Use browser_view(query=...), jianlai_view(filter=...), documentPath or archivedToolOutput for exact evidence.");
+        compact["nextRead"] = json!("Bounded preview: missing targets or rows are not absent. Use browser_view(query=...), get_window_state(query=...), documentPath or archivedToolOutput for exact evidence.");
         let text = compact.to_string();
         if text.len() <= max_bytes {
             return text;
@@ -822,14 +822,14 @@ pub(crate) fn govern(
     }
     let (mut governed, archive_path, original_bytes) =
         govern_tool_text(&text, max_bytes, archive_dir, call_id, name);
-    if is_visual {
+    if is_visual && !crate::jianlai_tools::is_cua(name) {
         if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
             if value.is_object() {
                 value["archivedToolOutput"] = json!(archive_path);
                 governed = compact_browser_result(&value, max_bytes);
             }
         }
-    } else if is_mcp {
+    } else if is_mcp || crate::jianlai_tools::is_cua(name) {
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
             if let Some(compacted) =
                 compact_mcp_result(&value, max_bytes, archive_path.as_deref(), original_bytes)
@@ -1841,7 +1841,58 @@ pub(crate) fn detect_high_risk_action_in_dir(
         return None;
     }
 
-    if !matches!(name, "browser_act" | "jianlai_act" | "jianlai") {
+    if crate::jianlai_tools::is_cua(name) {
+        let method = if name == "cua_driver" {
+            args["tool"].as_str().unwrap_or("")
+        } else {
+            name
+        };
+        let text = args.to_string();
+        let lower = text.to_lowercase();
+        let reason = if args["confirm"] == true || text.contains(r#""confirm":true"#) {
+            "已标记为需要人工确认"
+        } else if matches!(
+            method,
+            "run_script"
+                | "replay_trajectory"
+                | "kill_app"
+                | "install_extension"
+                | "install_ffmpeg"
+                | "start_recording"
+                | "set_config"
+        ) {
+            "执行桌面脚本、录制或修改应用状态"
+        } else if matches!(
+            method,
+            "list"
+                | "describe"
+                | "get_guide"
+                | "list_apps"
+                | "list_windows"
+                | "get_window_state"
+                | "get_desktop_state"
+                | "zoom"
+                | "verify_state"
+        ) {
+            return None;
+        } else if method == "bring_to_front" || crate::jianlai_tools::foreground(args) {
+            "可能切换前台窗口或移动真实鼠标"
+        } else if lower.contains("shift")
+            && (lower.contains("delete") || lower.contains(r#""del""#))
+        {
+            "可能永久删除目标"
+        } else {
+            contains_high_risk_cue(&text)?
+        };
+        return Some(HighRiskAction {
+            tool: name.to_string(),
+            reason: reason.into(),
+            summary: format!("Cua {method}（{reason}）"),
+            confirm_token: stable_confirm_token(name, &token_args),
+        });
+    }
+
+    if name != "browser_act" {
         return None;
     }
     let items = args
@@ -2270,20 +2321,12 @@ async fn execute_visual_leaf(
             crate::browser::execute_tool_cancellable(root, name, &normalized, owner, Some(call_cancel))
         })
         .await
+    } else if crate::jianlai_tools::is_experience(name) {
+        crate::jianlai::execute_experience(&normalized, owner)
     } else {
-        let mapped = crate::jianlai_tools::arguments(name, &normalized)?;
-        run_visual_with_guard(name, timeout, cancelled, |call_cancel| async move {
-            crate::jianlai::execute_cancellable(root, &mapped, owner, Some(call_cancel))
-                .await
-                .map(|value| {
-                    if name == "jianlai" {
-                        value
-                    } else {
-                        crate::jianlai_tools::result(value, &mapped)
-                    }
-                })
-        })
-        .await
+        Err(format!(
+            "桌面工具 `{name}` 须经内置 Cua MCP 会话执行，旧版剑来动作已移除"
+        ))
     }
 }
 
@@ -3273,7 +3316,7 @@ pub(crate) async fn execute_visual_raw(
                 if name == "browser_experience" {
                     crate::browser::tools::validate(name, &val_args)?;
                 } else {
-                    let _ = crate::jianlai_tools::arguments(name, &val_args)?;
+                    let _ = crate::jianlai_tools::experience_arguments(&val_args)?;
                 }
                 let route_id = args
                     .get("routeId")
@@ -3360,7 +3403,7 @@ pub(crate) fn is_not_executed_error_payload(value: &Value) -> bool {
 // Only project a newly completed action, never historical messages. Preserve
 // identifiers, controls, geometry, and the original image references for binding.
 fn project_action_feedback(name: &str, value: &mut Value) {
-    if !matches!(name, "browser_act" | "jianlai_act") || !value.is_object() {
+    if name != "browser_act" || !value.is_object() {
         return;
     }
     let completed = value["completed"].as_u64().or_else(|| value["completedActions"].as_u64()).unwrap_or(0);
@@ -3429,38 +3472,19 @@ fn adaptive_visual_args(name: &str, args: &Value) -> Option<Value> {
     }
     let (key, list, op) = match name {
         "browser_act" => ("screenshot", "steps", "op"),
-        "jianlai_act" if cfg!(windows) => ("feedback", "actions", "action"),
         _ => return None,
     };
     let steps = args[list].as_array()?;
-    // Only the already foldable tail is transparent. An intervening wait can
-    // change the target of the next action and cannot be discarded.
-    let mut operations = steps.as_slice();
-    if name == "jianlai_act" && args["background"] != true {
-        if let [action, wait] = operations {
-            if wait[op] == "wait" && matches!(action[op].as_str(), Some("type" | "toggle" | "select" | "click"))
-                && wait["ms"].as_u64().unwrap_or(250) <= 1500
-            {
-                operations = &steps[..1];
-            }
-        }
-    }
+    let operations = steps.as_slice();
     if operations.is_empty() || !operations.iter().all(|step| {
         let numbered = step["id"].as_u64().is_some_and(|id| id > 0)
             && step.get("x").is_none() && step.get("y").is_none();
         match step[op].as_str() {
-            Some("expect" | "wait_until") if name == "browser_act" => true,
-            Some("click") if name == "browser_act" => numbered
+            Some("expect" | "wait_until") => true,
+            Some("click") => numbered
                 && step["clicks"].as_u64().unwrap_or(1) == 1
                 && step["button"].as_str().unwrap_or("left") == "left",
-            Some("wait") if name == "jianlai_act" => steps.len() == 1 && args["background"] != true
-                && step["ms"].as_u64().is_some_and(|ms| ms >= 1500),
-            Some("click") if name == "jianlai_act" => numbered && operations.len() == 1
-                && args["background"] != true && step["button"].as_str().unwrap_or("left") == "left",
             Some("type") => numbered && step["submit"] != true,
-            Some("toggle" | "select") if name == "jianlai_act" => numbered,
-            Some("wait_until") if name == "jianlai_act" =>
-                matches!(step["condition"].as_str(), Some("control_appear" | "control_disappear")),
             _ => false,
         }
     }) || detect_high_risk_action(name, args).is_some() {
@@ -3718,34 +3742,7 @@ mod tool_tests {
             explicit["screenshot"] = v;
             assert!(super::adaptive_visual_args("browser_act", &explicit).is_none());
         }
-        let desktop = json!({"actions":[{"action":"toggle","id":5}]});
-        assert_eq!(super::adaptive_visual_args("jianlai_act", &desktop).is_some(), cfg!(windows));
-        assert!(super::adaptive_visual_args("jianlai_act",
-            &json!({"feedback":"desktop","actions":desktop["actions"]})).is_none());
-    }
-
-    #[test]
-    fn automation_adaptive_desktop_waits_keep_the_original_actions() {
-        for a in [json!({"action":"type","id":75,"text":"USA","clear":true}), json!({"action":"click","id":93})] {
-            let raw = json!({"actions":[a, {"action":"wait","ms":800}]});
-            let adapted = super::adaptive_visual_args("jianlai_act", &raw);
-            assert_eq!(adapted.is_some(), cfg!(windows));
-            if let Some(live) = adapted {
-                assert_eq!(live["actions"], raw["actions"]);
-                assert_eq!(live["feedback"], "auto");
-            }
-        }
-        for raw in [
-            json!({"actions":[{"action":"click","x":30,"y":50},{"action":"wait","ms":800}]}),
-            json!({"actions":[{"action":"click","id":1,"button":"right"}]}),
-            json!({"actions":[{"action":"click","id":1},{"action":"wait","ms":800},{"action":"click","id":2}]}),
-            json!({"actions":[{"action":"type","id":1,"submit":true},{"action":"wait","ms":500}]}),
-            json!({"actions":[{"action":"wait","ms":100}]}),
-            json!({"feedback":"screenshot","actions":[{"action":"wait","ms":8000}]}),
-            json!({"background":true,"actions":[{"action":"wait","ms":6000}]}),
-        ] {
-            assert!(super::adaptive_visual_args("jianlai_act", &raw).is_none(), "{raw}");
-        }
+        assert!(super::adaptive_visual_args("run_steps", &json!({"steps":[{"tool":"click"}]})).is_none());
     }
 
     #[test]
@@ -3754,7 +3751,7 @@ mod tool_tests {
             "timingsMs":{"uia":34},"images":[{"path":"shot.jpg","imageId":"i","width":600,"pixelWidth":600}],
             "waitUntil":[{"matched":true}],"delta":{"changed":true,"focus":"open"}});
         let project = |value| {
-            let out = super::visual_outcome("jianlai_act", value);
+            let out = super::visual_outcome("browser_act", value);
             serde_json::from_str::<serde_json::Value>(out.content[0]["text"].as_str().unwrap()).unwrap()
         };
         let compact = project(ok.clone());
@@ -3786,7 +3783,10 @@ mod tool_tests {
                 assert_eq!(tools.iter().any(|tool| tool.name == name), !read_only);
             }
             assert_eq!(tools.iter().filter(|tool| crate::browser::tools::is_tool(tool.name)).count(), if read_only { 0 } else { 6 });
-            assert_eq!(tools.iter().filter(|tool| crate::jianlai_tools::is_tool(tool.name)).count(), if read_only { 0 } else { 5 });
+            assert_eq!(tools.iter().filter(|tool| crate::jianlai_tools::is_tool(tool.name)).count(), if read_only { 0 } else { 6 });
+            assert_eq!(tools.iter().any(|t| t.name == "run_steps"), !read_only);
+            assert_eq!(tools.iter().any(|t| t.name == "jianlai_experience"), !read_only);
+            assert!(!tools.iter().any(|t| matches!(t.name, "jianlai_act" | "jianlai_view" | "jianlai_windows" | "jianlai_recall")));
             assert!(tools.iter().all(|tool| !matches!(tool.name, "webview" | "chrome" | "jianlai")));
         }
         let root = tempfile::tempdir().unwrap();
@@ -3796,8 +3796,10 @@ mod tool_tests {
         }
         let invalid = super::execute_inner(root.path(),"browser_act",&json!({"steps":[{"op":"click","bogus":0}]}),Some(&crate::lyra::prompt::detect_shell()),None,"test","test",None).await;
         assert!(invalid.is_error && invalid.content[0]["text"].as_str().unwrap().contains("不接受字段 bogus"));
-        let invalid = super::execute_inner(root.path(),"jianlai_act",&json!({"actions":[{"action":"wait","x":0}]}),Some(&crate::lyra::prompt::detect_shell()),None,"test","test",None).await;
-        assert!(invalid.is_error && invalid.content[0]["text"].as_str().unwrap().contains("不接受字段 x"));
+        let invalid_exp = super::execute_inner(root.path(),"jianlai_experience",&json!({"action":"search","bogus":0}),Some(&crate::lyra::prompt::detect_shell()),None,"test","test",None).await;
+        assert!(invalid_exp.is_error && invalid_exp.content[0]["text"].as_str().unwrap().contains("不接受字段 bogus"));
+        let removed_jl = super::execute_inner(root.path(),"jianlai_act",&json!({}),Some(&crate::lyra::prompt::detect_shell()),None,"test","test",None).await;
+        assert!(removed_jl.is_error && removed_jl.content[0]["text"] == "未知工具：jianlai_act");
         let result = super::execute_inner(root.path(), "edit_image", &json!({}), None, None, "test", "test", None).await;
         assert!(result.is_error);
         assert!(result.content[0]["text"].as_str().unwrap().contains("只读"));
@@ -4476,10 +4478,20 @@ mod browser_governance_tests {
         .expect("payment commit should trigger high-risk confirmation");
         assert!(pay.confirm_token.starts_with("hr-"));
         assert!(detect_high_risk_action(
-            "jianlai_act",
-            &json!({"actions":[{"action":"press","key":"Shift+Delete"}]})
+            "run_steps",
+            &json!({"steps":[{"tool":"hotkey","args":{"keys":["SHIFT","DELETE"]}}]})
         )
         .is_some());
+        assert!(detect_high_risk_action(
+            "run_script",
+            &json!({"script":"return 1"})
+        )
+        .is_some());
+        assert!(detect_high_risk_action(
+            "cua_driver",
+            &json!({"tool":"zoom","args":{"pid":1,"window_id":2,"rect":[0,0,10,10]}})
+        )
+        .is_none());
         assert!(detect_high_risk_action(
             "browser_act",
             &json!({"steps":[{"op":"click","id":2}],"confirm":true})
@@ -5114,25 +5126,21 @@ mod browser_governance_tests {
         let empty_receipts = slim_visual_details(json!({ "status": "executed", "actionReceipts": [] }));
         assert!(empty_receipts.get("actionReceipts").is_none());
 
-        // 3. `normalize_visual_args` strips `_comment` from top-level args AND nested `actions[*]` / `steps[*]` / `target`,
+        // 3. `normalize_visual_args` strips `_comment` from top-level args AND nested `steps[*]` / `target`,
         //    passing strict `additionalProperties: false` schema validation while still preserving unknown bogus keys!
-        let jl_with_comments = normalize_visual_args(
-            "jianlai_act",
+        let exp_with_comments = normalize_visual_args(
+            "jianlai_experience",
             &json!({
-                "_comment": "wait for window then click confirm",
-                "windowId": 920184,
-                "actions": [
-                    { "_comment": "T07 wait_until", "action": "wait_until", "condition": "window_title", "text": "Chrome", "timeoutMs": 3000 },
-                    { "_comment": "click confirm", "action": "click", "id": 73 }
-                ]
+                "_comment": "search desktop recipe",
+                "action": "search",
+                "scope": "WeCom",
+                "task": "发送消息"
             }),
         );
-        assert!(jl_with_comments.get("_comment").is_none());
-        assert!(jl_with_comments["actions"][0].get("_comment").is_none());
-        assert!(jl_with_comments["actions"][1].get("_comment").is_none());
+        assert!(exp_with_comments.get("_comment").is_none());
         assert!(
-            crate::jianlai_tools::arguments("jianlai_act", &jl_with_comments).is_ok(),
-            "jianlai_act with stripped _comment must pass strict schema validation"
+            crate::jianlai_tools::experience_arguments(&exp_with_comments).is_ok(),
+            "jianlai_experience with stripped _comment must pass strict schema validation"
         );
 
         let br_with_comments = normalize_visual_args(
@@ -5157,12 +5165,12 @@ mod browser_governance_tests {
         );
 
         let still_rejects_bogus = normalize_visual_args(
-            "jianlai_act",
-            &json!({ "_comment": "benign", "actions": [{ "action": "click", "id": 1, "bogusField": 123 }] }),
+            "jianlai_experience",
+            &json!({ "_comment": "benign", "action": "search", "bogusField": 123 }),
         );
         assert!(still_rejects_bogus.get("_comment").is_none());
-        assert_eq!(still_rejects_bogus["actions"][0]["bogusField"], 123);
-        assert!(crate::jianlai_tools::arguments("jianlai_act", &still_rejects_bogus).is_err());
+        assert_eq!(still_rejects_bogus["bogusField"], 123);
+        assert!(crate::jianlai_tools::experience_arguments(&still_rejects_bogus).is_err());
     }
 
     #[test]

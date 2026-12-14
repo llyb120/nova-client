@@ -441,8 +441,8 @@ fn tools_conflict_with_headless(
                     }
                 }
             } else {
-                let win_a = left.2.get("windowId").and_then(Value::as_u64);
-                let win_b = right.2.get("windowId").and_then(Value::as_u64);
+                let win_a = left.2.get("windowId").or_else(|| left.2.get("window_id")).and_then(Value::as_u64);
+                let win_b = right.2.get("windowId").or_else(|| right.2.get("window_id")).and_then(Value::as_u64);
                 if let (Some(wa), Some(wb)) = (win_a, win_b) {
                     if wa != wb {
                         return false;
@@ -498,7 +498,8 @@ fn screen_tool(name: &str) -> bool {
 /// 纯只读、零焦点/零指针副作用的查询（不抢 `physical_desktop_lock`，也不抢 `SurfaceLock`）。
 pub(crate) fn is_lock_free_readonly(name: &str, args: &Value) -> bool {
     match name {
-        "browser_debug" | "jianlai_recall" => true,
+        "browser_debug" | "list_windows" | "get_window_state" => true,
+        "cua_driver" => !crate::jianlai_tools::is_mutating_cua(name, args),
         "browser_experience" | "jianlai_experience" => {
             args.get("action").and_then(Value::as_str) != Some("replay")
         }
@@ -508,20 +509,20 @@ pub(crate) fn is_lock_free_readonly(name: &str, args: &Value) -> bool {
             args.get("action").and_then(Value::as_str) == Some("list")
                 && args.get("query").is_none()
         }
-        "jianlai_windows" => {
-            args.get("action").and_then(Value::as_str).unwrap_or("list") == "list"
-                && args.get("observe") != Some(&json!(true))
-        }
-        "jianlai_view" => args.get("screenshot") == Some(&json!(false)),
         _ => false,
     }
 }
 
 /// 仅前台物理桌面/截图类写操作需要前台屏幕互斥锁；
-/// 纯只读查询（eval(view=false)/debug/experience/recall/纯列表/纯控件树）与双端全后台无感模式（`background=true`）均免抢物理锁。
+/// 纯只读查询（eval(view=false)/debug/experience/Cua 只读查询）与 Chrome 后台模式（`background=true`）免抢物理锁。
 pub(crate) fn requires_screen_lock(name: &str, args: &Value) -> bool {
     if !screen_tool(name) {
         return false;
+    }
+    // Native Cua actions may contain nested foreground steps. A stray legacy
+    // background flag must never bypass serialization with headed Chrome.
+    if crate::jianlai_tools::is_cua(name) {
+        return !is_lock_free_readonly(name, args);
     }
     if args.get("background") == Some(&json!(true)) {
         return false;
@@ -559,17 +560,13 @@ pub(crate) fn is_speculative_readonly(name: &str, args: &Value) -> bool {
         return false;
     }
     match name {
-        "read" | "jianlai_recall" => true,
-        "browser_view" | "jianlai_view" => args.get("screenshot") == Some(&json!(false)),
+        "read" => true,
+        "browser_view" => args.get("screenshot") == Some(&json!(false)),
         "browser_tabs" => {
             args.get("action").and_then(Value::as_str) == Some("list")
                 && args.get("query").is_none()
         }
         "browser_debug" => args.get("clear") != Some(&json!(true)),
-        "jianlai_windows" => {
-            args.get("action").and_then(Value::as_str).unwrap_or("list") == "list"
-                && args.get("observe") != Some(&json!(true))
-        }
         "browser_experience" | "jianlai_experience" => {
             args.get("action").and_then(Value::as_str) == Some("search")
         }
@@ -1064,10 +1061,12 @@ fn normalized_call_signature(name: &str, args: &Value) -> String {
 }
 
 fn is_visual_act_tool(name: &str, args: &Value) -> bool {
+    if crate::jianlai_tools::is_cua(name) {
+        return crate::jianlai_tools::is_mutating_cua(name, args);
+    }
     match name {
-        "browser_act" | "jianlai_act" | "chrome_act" | "jianlai" => true,
+        "browser_act" | "chrome_act" => true,
         "browser_tabs" => args.get("action").and_then(Value::as_str) != Some("list"),
-        "jianlai_windows" => args.get("action").and_then(Value::as_str) == Some("activate"),
         "browser_experience" | "jianlai_experience" => {
             args.get("action").and_then(Value::as_str) == Some("replay")
         }
@@ -1107,7 +1106,9 @@ fn stalled_visual_result(result: &Value) -> bool {
 }
 
 fn desktop_taken_over(result: &Value) -> bool {
-    matches!(result["toolName"].as_str(), Some("jianlai_act" | "jianlai_windows" | "jianlai"))
+    result["toolName"]
+        .as_str()
+        .is_some_and(crate::jianlai_tools::is_tool)
         && result["details"]["status"] == "user_intervened"
 }
 
@@ -1130,8 +1131,8 @@ fn visual_recovery_advice(tool: &str, result: &Value) -> &'static str {
         || payload["completedActions"].as_u64().unwrap_or(0) > 0
     {
         "先查已执行步骤及回执，核对窗口和输入焦点，不要重放可能已生效的操作。"
-    } else if tool == "jianlai_act" {
-        "核对当前窗口和输入焦点。可用 jianlai_view 的 zoom 放大局部，按最新编号定位。"
+    } else if crate::jianlai_tools::is_cua(tool) {
+        "核对当前窗口和输入焦点。可用 get_window_state 重新观察或 cua_driver(tool=\"zoom\") 放大局部。"
     } else {
         "核对最新视图和目标上下文，必要时局部放大或按名称查询。"
     }
@@ -1572,36 +1573,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                         }));
                     }
 
-                    if tool.name == "jianlai_act" {
-                        properties.entry("viewportScreenRect").or_insert_with(|| json!({
-                            "type": "array",
-                            "items": { "type": "number" },
-                            "minItems": 4,
-                            "maxItems": 5,
-                            "description": "可选：Chrome 视口屏幕几何 [screenX, screenY, physW, physH, dpr]（可由 browser_view 返回或通过 \"$1.viewportScreenRect\" 绑定），配合动作中的 viewportPoint / toViewportPoint 自动完成零误差 DPI 屏幕坐标投影。"
-                        }));
-                        if let Some(item_props) = properties
-                            .get_mut("actions")
-                            .and_then(|a| a.get_mut("items"))
-                            .and_then(|it| it.get_mut("properties"))
-                            .and_then(Value::as_object_mut)
-                        {
-                            item_props.entry("viewportPoint").or_insert_with(|| json!({
-                                "type": "array",
-                                "items": { "type": "number" },
-                                "minItems": 2,
-                                "maxItems": 2,
-                                "description": "可选：Chrome CSS 视口起点坐标 [cx, cy]，自动按 viewportScreenRect 投影为物理屏幕 (x, y)。"
-                            }));
-                            item_props.entry("toViewportPoint").or_insert_with(|| json!({
-                                "type": "array",
-                                "items": { "type": "number" },
-                                "minItems": 2,
-                                "maxItems": 2,
-                                "description": "可选：跨应用拖拽到 Chrome CSS 视口终点坐标 [tcx, tcy]，自动按 viewportScreenRect 投影为物理屏幕 (toX, toY)。"
-                            }));
-                        }
-                    } else if matches!(tool.name, "browser_experience" | "jianlai_experience") {
+                    if matches!(tool.name, "browser_experience" | "jianlai_experience") {
                         if let Some(enum_arr) = properties
                             .get_mut("action")
                             .and_then(|a| a.get_mut("enum"))
@@ -2952,6 +2924,28 @@ async fn call_tool(
         return text_outcome(CANCELLED_TEXT, true);
     }
     let exec_start = std::time::Instant::now();
+    if crate::jianlai_tools::is_cua(name) {
+        if s.read_only {
+            return text_outcome("只读模式下桌面自动化不可用", true);
+        }
+        let mut session = tokio::select! {
+            session = s.mcp.lock() => session,
+            _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => return text_outcome(CANCELLED_TEXT, true),
+        };
+        let result = session
+            .desktop(name, args, &s.cancelled, s.archive_dir.as_deref())
+            .await;
+        drop(session);
+        let outcome = crate::lyra::tools::govern(result, name, id, s.archive_dir.as_deref());
+        record_tool_metric(
+            name,
+            exec_start.elapsed().as_millis() as u64,
+            lock_wait_ms,
+            &outcome,
+            false,
+        );
+        return outcome;
+    }
     let outcome = execute(
         &s.cwd,
         name,
@@ -3180,6 +3174,42 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cua_is_session_scoped_and_confirmation_covers_both_dispatch_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = test_session(String::new(), root.path().into());
+        s.tools = crate::lyra::tools::tool_set(false, false, false);
+        let list = json!({"tool": "list"});
+        assert!(call_tool(&s, "ro", "cua_driver", &list, None, &[]).await.is_error);
+        s.read_only = false;
+        *s.mcp.get_mut() =
+            crate::lyra::mcp::McpSession::new(Default::default(), root.path().into(), false)
+                .unwrap();
+        let out = call_tool(&s, "ok", "cua_driver", &list, None, &[]).await;
+        assert!(!out.is_error && out.content[0]["text"].as_str().unwrap().contains("run_steps"));
+        assert!(call_tool(&s, "old", "jianlai_act", &json!({}), None, &[]).await.is_error);
+        let args = json!({"steps": [{"tool": "hotkey", "args": {"keys": ["SHIFT", "DELETE"]}}]});
+        for (name, raw) in [
+            ("run_steps", args.clone()),
+            (
+                "run_steps",
+                json!({"steps": [{"tool": "click", "args": {"delivery_mode": "foreground"}}]}),
+            ),
+            (
+                "cua_driver",
+                json!({"tool": "run_steps", "args": {"foreground_fallback": true, "steps": [{}]}}),
+            ),
+            ("cua_driver", json!({"tool": "run_steps", "args": args})),
+            ("run_script", json!({"script": "return 42"})),
+        ] {
+            assert!(requires_screen_lock(name, &raw), "{name} should require screen lock");
+            assert!(
+                crate::lyra::tools::detect_high_risk_action(name, &raw).is_some(),
+                "{name} should trigger high-risk confirmation"
+            );
+        }
+    }
+
     fn last_polaris_status(body: &Value) -> Option<&str> {
         body["messages"].as_array()?.iter().rev()
             .filter(|message| message["role"] == "user")
@@ -3231,16 +3261,16 @@ pub(crate) mod tests {
 
     #[test]
     fn automation_takeover_blocks_unlaunched_desktop_calls_including_unguarded_retries() {
-        let first = json!({"toolName":"jianlai_act","details":{"status":"user_intervened","completedActions":0,"inputAttempted":false}});
+        let first = json!({"toolName":"run_steps","details":{"status":"user_intervened","completedActions":0,"inputAttempted":false}});
         assert!(desktop_taken_over(&first));
         assert!(payload_is_soft_failure(&first["details"]));
         assert!(!desktop_taken_over(
             &json!({"toolName":"read","details":{"status":"user_intervened"}})
         ));
-        for name in ["jianlai_act", "jianlai_windows", "bash"] {
+        for name in ["run_steps", "cua_driver", "bash"] {
             let calls = [
-                ("a".into(), "jianlai_act".into(), json!({})),
-                ("b".into(), name.into(), json!({"action":"activate"})),
+                ("a".into(), "run_steps".into(), json!({})),
+                ("b".into(), name.into(), json!({"tool":"bring_to_front"})),
             ];
             let gate = resolve_chained_call(
                 1,
@@ -3255,7 +3285,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn automation_recovery_keeps_wire_prefix_and_tool_order() {
-        // Reject both malformed waits before any browser or physical desktop access.
+        // Reject malformed browser/experience arguments before any browser or physical desktop access.
         let call = |name: &str, args: Value| Some(vec![json!({
             "choices":[{"delta":{"tool_calls":[{"index":0,"id":name,
                 "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}],
@@ -3263,8 +3293,7 @@ pub(crate) mod tests {
         })]);
         let (url, bodies) = capturing_server(vec![
             call("browser_act", json!({"steps":[{"op":"wait_until","condition":"screen_change"}]})),
-            call("jianlai_act", json!({"actions":[{"action":"wait_until","condition":"control_appear",
-                "target":{"name":"Save","exact":true}}]})),
+            call("jianlai_experience", json!({"action":"search","bogus":true})),
             text_reply("done"),
         ]).await;
         let dir = tempfile::tempdir().unwrap();
@@ -3284,7 +3313,7 @@ pub(crate) mod tests {
         let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
         assert_eq!(bodies.len(), 3);
         assert!(bodies[1]["messages"].to_string().contains("不接受字段 condition"));
-        assert!(bodies[2]["messages"].to_string().contains("等待控件请用"));
+        assert!(bodies[2]["messages"].to_string().contains("不接受字段 bogus"));
         for pair in bodies.windows(2) {
             assert_eq!(pair[0]["prompt_cache_key"], key);
             assert_eq!(pair[1]["prompt_cache_key"], key);
@@ -3582,18 +3611,16 @@ pub(crate) mod tests {
         std::fs::hard_link(cwd.join("a"), cwd.join("alias")).unwrap();
         let call = |name: &str, args| (String::new(), name.to_string(), args);
         let conflict = |left, right| tools_conflict(cwd, &left, &right);
-        assert!(conflict(call("chrome", json!({})), call("jianlai", json!({}))));
+        assert!(conflict(call("browser_act", json!({})), call("run_steps", json!({}))));
         for tool in crate::browser::tools::definitions().iter().chain(crate::jianlai_tools::definitions()) {
             let name = tool["name"].as_str().unwrap();
             assert!(screen_tool(name)); assert!(!tool_barrier(name));
             let needs_phys = requires_screen_lock(name, &json!({}));
             if crate::browser::tools::is_tool(name) {
                 assert!(conflict(call(name, json!({})), call("browser_act", json!({}))));
-                assert_eq!(conflict(call(name, json!({})), call("jianlai", json!({}))), needs_phys);
-                assert_eq!(conflict(call(name, json!({})), call("jianlai_act", json!({}))), needs_phys);
+                assert_eq!(conflict(call(name, json!({})), call("run_steps", json!({}))), needs_phys);
             } else {
-                assert!(conflict(call(name, json!({})), call("jianlai", json!({}))));
-                assert!(conflict(call(name, json!({})), call("jianlai_act", json!({}))));
+                assert!(conflict(call(name, json!({})), call("run_steps", json!({}))));
                 assert_eq!(conflict(call(name, json!({})), call("browser_act", json!({}))), needs_phys);
             }
         }
@@ -4330,17 +4357,17 @@ pub(crate) mod tests {
         assert!(requires_screen_lock("browser_eval", &json!({"code":"1+1","view":true})));
         assert!(!requires_screen_lock("browser_tabs", &json!({"action":"list"})));
         assert!(requires_screen_lock("browser_tabs", &json!({"action":"open","url":"https://a.com"})));
-        assert!(!requires_screen_lock("jianlai_view", &json!({"screenshot":false})));
-        assert!(requires_screen_lock("jianlai_view", &json!({"screenshot":true})));
-        assert!(!requires_screen_lock("jianlai_recall", &json!({"imagePath":"a.jpg"})));
+        assert!(!requires_screen_lock("list_windows", &json!({})));
+        assert!(!requires_screen_lock("get_window_state", &json!({"pid": 1, "window_id": 2})));
+        assert!(!requires_screen_lock("cua_driver", &json!({"tool": "zoom", "args": {}})));
+        assert!(requires_screen_lock("run_steps", &json!({"steps": []})));
+        assert!(requires_screen_lock("run_steps", &json!({"background": true, "steps": []})));
         assert!(!requires_screen_lock("jianlai_experience", &json!({"action":"search"})));
         // Two read-only visual queries can run concurrently; any read paired with act stays ordered.
         assert!(!tools_conflict(cwd, &call("browser_debug", json!({"kind":"console"})), &call("browser_eval", json!({"code":"1"}))));
+        assert!(!tools_conflict(cwd, &call("list_windows", json!({})), &call("get_window_state", json!({"pid": 1, "window_id": 2}))));
         assert!(tools_conflict(cwd, &call("browser_debug", json!({"kind":"console"})), &call("browser_act", json!({}))));
-        // Background desktop operations never need the physical screen lock.
-        assert!(!requires_screen_lock("jianlai_act", &json!({"background":true})));
-        assert!(!requires_screen_lock("jianlai_view", &json!({"background":true,"screenshot":true})));
-        // Headless browser never conflicts with jianlai or with distinct explicit browser tabs.
+        // Headless browser never conflicts with Cua desktop actions or distinct explicit browser tabs.
         assert!(!tools_conflict_with_headless(
             cwd,
             &call("browser_act", json!({"tab":"H1","steps":[{"op":"click","id":1}]})),
@@ -4356,13 +4383,13 @@ pub(crate) mod tests {
         assert!(!tools_conflict_with_headless(
             cwd,
             &call("browser_act", json!({"tab":"H1","steps":[{"op":"click","id":1}]})),
-            &call("jianlai_act", json!({"actions":[{"action":"wait","ms":0}]})),
+            &call("run_steps", json!({"steps":[]})),
             true,
         ));
         assert!(tools_conflict_with_headless(
             cwd,
             &call("browser_act", json!({"tab":"C1","steps":[{"op":"click","id":1}]})),
-            &call("jianlai_act", json!({"actions":[{"action":"wait","ms":0}]})),
+            &call("run_steps", json!({"steps":[]})),
             false,
         ));
     }
@@ -4515,53 +4542,38 @@ pub(crate) mod tests {
         //    - `browser_eval(view=false)`, `jianlai_*(background=true)`, `browser_*(background=true)` and read-only queries
         //      do NOT acquire `physical_desktop_lock` and run concurrently across distinct surfaces.
         assert!(!requires_screen_lock("browser_view", &json!({"screenshot":false})));
-        assert!(!requires_screen_lock("jianlai_view", &json!({"screenshot":false})));
-        assert!(!requires_screen_lock("jianlai_windows", &json!({"action":"list"})));
-        assert!(requires_screen_lock("jianlai_windows", &json!({"action":"list","observe":true})));
+        assert!(!requires_screen_lock("list_windows", &json!({})));
+        assert!(!requires_screen_lock("get_window_state", &json!({"pid":1,"window_id":2})));
+        assert!(requires_screen_lock("run_steps", &json!({"steps":[]})));
         assert!(!requires_physical_desktop_lock("browser_eval", &json!({"code":"1+1","view":false}), "headed-owner-check"));
         assert!(requires_physical_desktop_lock("browser_eval", &json!({"code":"1+1","view":true}), "headed-owner-check"));
-        assert!(!requires_physical_desktop_lock("jianlai_act", &json!({"windowId":101,"background":true,"actions":[{"action":"click","id":1}]}), "headed-owner-check"));
         assert!(!requires_physical_desktop_lock("browser_act", &json!({"tab":"t1","background":true,"steps":[{"op":"click","id":1}]}), "headed-owner-check"));
         let cwd = std::env::temp_dir();
         assert!(tools_conflict_with_headless(
             &cwd,
             &(String::new(), "browser_eval".into(), json!({"code":"1+1","view":true})),
-            &(String::new(), "jianlai_act".into(), json!({"actions":[{"action":"wait","ms":0}]})),
+            &(String::new(), "run_steps".into(), json!({"steps":[]})),
             false,
         ));
         assert!(!tools_conflict_with_headless(
             &cwd,
             &(String::new(), "browser_eval".into(), json!({"code":"1+1","view":false})),
-            &(String::new(), "jianlai_act".into(), json!({"actions":[{"action":"wait","ms":0}]})),
+            &(String::new(), "run_steps".into(), json!({"steps":[]})),
             false,
         ));
         assert!(!tools_conflict_with_headless(
             &cwd,
-            &(String::new(), "jianlai_act".into(), json!({"windowId":101,"background":true,"actions":[{"action":"click","id":1}]})),
-            &(String::new(), "jianlai_act".into(), json!({"windowId":202,"background":true,"actions":[{"action":"click","id":2}]})),
-            false,
-        ));
-        assert!(tools_conflict_with_headless(
-            &cwd,
-            &(String::new(), "jianlai_act".into(), json!({"windowId":101,"background":true,"actions":[{"action":"click","id":1}]})),
-            &(String::new(), "jianlai_act".into(), json!({"windowId":101,"background":true,"actions":[{"action":"click","id":2}]})),
-            false,
-        ));
-        assert!(!tools_conflict_with_headless(
-            &cwd,
-            &(String::new(), "jianlai_act".into(), json!({"windowId":101,"background":true,"actions":[{"action":"click","id":1}]})),
-            &(String::new(), "browser_act".into(), json!({"tab":"t1","steps":[{"op":"click","id":1}]})),
+            &(String::new(), "browser_act".into(), json!({"tab":"t1","background":true,"steps":[{"op":"click","id":1}]})),
+            &(String::new(), "run_steps".into(), json!({"steps":[]})),
             false,
         ));
         assert!(is_speculative_readonly("read", &json!({"path":"a.txt"})));
         assert!(is_speculative_readonly("browser_view", &json!({"screenshot":false})));
-        assert!(is_speculative_readonly("jianlai_view", &json!({"screenshot":false})));
-        assert!(is_speculative_readonly("jianlai_recall", &json!({"query":"save"})));
+        assert!(is_speculative_readonly("jianlai_experience", &json!({"action":"search","scope":"WeCom","task":"*"})));
         assert!(!is_speculative_readonly("browser_view", &json!({"screenshot":true})));
         assert!(!is_speculative_readonly("browser_debug", &json!({"kind":"console","clear":true})));
         assert!(is_speculative_readonly("browser_debug", &json!({"kind":"status"})));
-        assert!(is_speculative_readonly("jianlai_windows", &json!({"action":"list"})));
-        assert!(!is_speculative_readonly("jianlai_windows", &json!({"action":"list","observe":true})));
+        assert!(!is_speculative_readonly("list_windows", &json!({})));
         assert!(is_speculative_readonly("browser_experience", &json!({"action":"search","scope":"https://a.com","task":"*"})));
         assert!(!is_speculative_readonly("read", &json!({"path":"a.txt","_after":[1]})));
         assert!(!is_speculative_readonly("read", &json!({"path":"$1.path"})));
@@ -4718,7 +4730,7 @@ pub(crate) mod tests {
             1,
             &[
                 ("s1".into(), "browser_view".into(), json!({"screenshot":false})),
-                ("s2".into(), "jianlai_view".into(), json!({"screenshot":false,"_after":[1]})),
+                ("s2".into(), "get_window_state".into(), json!({"pid":1,"window_id":2,"_after":[1]})),
             ],
             &[Ok(vec![]), Ok(vec![0])],
             &[Some(json!({"isError":false,"content":[{"type":"text","text":"{}"}]})) , None],
@@ -4726,11 +4738,11 @@ pub(crate) mod tests {
         );
         assert!(matches!(gate, ChainedCallGate::HardBlocked(msg) if msg.contains("_when")));
 
-        // 3. Period-2 Chrome <-> Jianlai stalled ping-pong warns at cycle 2 and trips at cycle 3,
-        //    while progressing Chrome <-> Jianlai cycles do NOT false-trip.
+        // 3. Period-2 Chrome <-> Cua stalled ping-pong warns at cycle 2 and trips at cycle 3,
+        //    while progressing Chrome <-> Cua cycles do NOT false-trip.
         let mut pp = StuckLoopDetector::default();
         let b_act = vec![("b".into(), "browser_act".into(), json!({"steps":[{"op":"click","id":2}]}))];
-        let j_view = vec![("j".into(), "jianlai_view".into(), json!({"screenshot":false}))];
+        let j_view = vec![("j".into(), "get_window_state".into(), json!({"pid":1,"window_id":2}))];
         let noop_res = vec![json!({"isError":false,"details":{"unchanged":true}})];
         let ok_res = vec![json!({"isError":false,"details":{"unchanged":false}})];
 
@@ -4748,16 +4760,16 @@ pub(crate) mod tests {
         assert!(matches!(pp.observe(&b_act, &noop_res), StuckVerdict::Warn(_)));
         assert!(matches!(pp.observe(&j_view, &ok_res), StuckVerdict::Trip(_)));
 
-        // Verify background cross-domain and multi-window calls do not conflict, while foreground stays ordered.
+        // Verify read-only Cua and background browser calls do not conflict, while foreground stays ordered.
         let tmp = tempfile::tempdir().unwrap();
         assert!(!tools_conflict(
             tmp.path(),
-            &("1".into(), "jianlai_act".into(), json!({"background":true,"windowId":101})),
-            &("2".into(), "jianlai_act".into(), json!({"background":true,"windowId":202})),
+            &("1".into(), "list_windows".into(), json!({})),
+            &("2".into(), "get_window_state".into(), json!({"pid":1,"window_id":2})),
         ));
         assert!(!tools_conflict(
             tmp.path(),
-            &("1".into(), "jianlai_act".into(), json!({"background":true,"windowId":101})),
+            &("1".into(), "run_steps".into(), json!({"steps":[]})),
             &("2".into(), "browser_act".into(), json!({"background":true,"tab":"T1"})),
         ));
     }

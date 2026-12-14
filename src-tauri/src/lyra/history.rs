@@ -467,10 +467,10 @@ mod tests {
             "images": [{"imageId": stream, "frameStream": stream, "path": format!("{id}.jpg")}]
         });
         let mut results = vec![
-            ("jianlai_view", obs("monitor-1", "s1")),
-            ("jianlai_view", obs("monitor-2", "s2-other")),
-            ("jianlai_act", obs("monitor-1", "s2")),
-            ("jianlai_act", obs("monitor-1", "s3")),
+            ("get_window_state", obs("cua:1:1", "s1")),
+            ("get_window_state", obs("cua:1:2", "s2-other")),
+            ("run_steps", obs("cua:1:1", "s2")),
+            ("run_steps", obs("cua:1:1", "s3")),
         ];
         let build = |items: &[(&str, Value)]| {
             let mut canonical = Vec::new();
@@ -485,9 +485,9 @@ mod tests {
         let under = build(&results);
         assert_eq!(History::for_prompt(&under), under);
 
-        // Reach 9 entries on monitor-1: oldest 7 batch-evict, newest 2 and monitor-2 stay intact.
+        // Reach 9 entries on cua:1:1: oldest 7 batch-evict, newest 2 and cua:1:2 stay intact.
         for n in 4..=9 {
-            results.push(("jianlai_act", obs("monitor-1", &format!("s{n}"))));
+            results.push(("run_steps", obs("cua:1:1", &format!("s{n}"))));
         }
         let canonical = build(&results);
         let projected = History::for_prompt(&canonical);
@@ -534,21 +534,21 @@ mod tests {
 
         // 8 mixed turns (4 WGC + 4 feedback="elements") on windowId=920184 + 1 on windowId=777 -> 0 evictions yet!
         let mut seq = vec![
-            ("jianlai_view", wgc_obs(920184, "w1")),
-            ("jianlai_act", elements_only_obs(920184, "w2")),
-            ("jianlai_view", elements_only_obs(777, "other-win")),
-            ("jianlai_act", wgc_obs(920184, "w3")),
-            ("jianlai_act", elements_only_obs(920184, "w4")),
-            ("jianlai_act", wgc_obs(920184, "w5")),
-            ("jianlai_act", elements_only_obs(920184, "w6")),
-            ("jianlai_act", wgc_obs(920184, "w7")),
-            ("jianlai_act", elements_only_obs(920184, "w8")),
+            ("get_window_state", wgc_obs(920184, "w1")),
+            ("run_steps", elements_only_obs(920184, "w2")),
+            ("get_window_state", elements_only_obs(777, "other-win")),
+            ("run_steps", wgc_obs(920184, "w3")),
+            ("run_steps", elements_only_obs(920184, "w4")),
+            ("run_steps", wgc_obs(920184, "w5")),
+            ("run_steps", elements_only_obs(920184, "w6")),
+            ("run_steps", wgc_obs(920184, "w7")),
+            ("run_steps", elements_only_obs(920184, "w8")),
         ];
         let under = build(&seq);
         assert_eq!(History::for_prompt(&under), under, "8 unified window-920184 observations must perform 0 mutations");
 
-        // 9th observation on windowId=920184 (via feedback="elements") triggers single stepped batch eviction of oldest 7!
-        seq.push(("jianlai_act", elements_only_obs(920184, "w9")));
+        // 9th observation on windowId=920184 triggers single stepped batch eviction of oldest 7!
+        seq.push(("run_steps", elements_only_obs(920184, "w9")));
         let canonical = build(&seq);
         let projected = History::for_prompt(&canonical);
         for &call_idx in &[0usize, 1, 3, 4, 5, 6, 7] {

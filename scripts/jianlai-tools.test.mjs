@@ -3,61 +3,59 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 
-const tools = JSON.parse(await readFile(new URL('./jianlai-tools.json', import.meta.url), 'utf8'));
-const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+const cuaTools = JSON.parse(await readFile(new URL('./cua-tools.json', import.meta.url), 'utf8'));
+const expTools = JSON.parse(await readFile(new URL('./jianlai-tools.json', import.meta.url), 'utf8'));
+const allTools = [...cuaTools, ...expTools];
+const byName = Object.fromEntries(allTools.map((t) => [t.name, t]));
 const validator = new AjvJsonSchemaValidator();
 const valid = (name, args) => validator.getValidator(byName[name].parameters)(args).valid;
 
-test('five compact desktop tools cover windows, view, act, recall, and experience', () => {
+test('built-in desktop surface exposes five pure Cua tools plus jianlai_experience only', () => {
   const cases = {
-    jianlai_windows: { action: 'list', query: 'Editor', observe: true, background: false, maxEdge: 0 },
-    jianlai_view: { target: 'desktop', controls: true, maxItems: 60 },
-    jianlai_act: {
-      snapshotId: 's',
-      imageId: 'i',
-      background: false,
-      actions: [
-        { action: 'click', id: 3 },
-        { action: 'type', id: 4, text: 'hello', clear: true, submit: true },
-        { action: 'scroll', delta: 6 },
-        { action: 'dismiss' },
-        { action: 'press', key: 'Ctrl+C' },
+    list_windows: { pid: 1234 },
+    get_window_state: { pid: 1234, window_id: 5678, query: 'Save', include_screenshot: true },
+    run_steps: {
+      pid: 1234,
+      window_id: 5678,
+      observe: {},
+      steps: [
+        { tool: 'click', args: { element_token: 'e1' } },
+        { tool: 'type_text', args: { text: 'hello' } },
       ],
     },
-    jianlai_recall: { imagePath: 'old.jpg' },
+    run_script: {
+      script: 'return list_windows();',
+      timeout_ms: 5000,
+    },
+    cua_driver: {
+      tool: 'zoom',
+      args: { pid: 1234, window_id: 5678, rect: [0, 0, 200, 100] },
+    },
     jianlai_experience: {
       action: 'save',
       recordingId: 'demo',
-      scope: 'Editor',
-      task: 'Open',
-      conditions: ['Home'],
-      steps: ['Open'],
-      checks: ['Visible'],
+      scope: 'WeCom',
+      task: 'Send message',
+      conditions: ['Chat window open'],
+      steps: ['Click send'],
+      checks: ['Message visible'],
       evidence: 'Visible',
       redacted: true,
     },
   };
+  assert.deepEqual(
+    cuaTools.map((t) => t.name).sort(),
+    ['cua_driver', 'get_window_state', 'list_windows', 'run_script', 'run_steps'],
+  );
+  assert.deepEqual(
+    expTools.map((t) => t.name),
+    ['jianlai_experience'],
+  );
   assert.deepEqual(Object.keys(byName).sort(), Object.keys(cases).sort());
   for (const [name, args] of Object.entries(cases)) {
     assert.equal(valid(name, args), true, name);
     assert.equal(valid(name, { ...args, operation: 'act' }), false, `${name} rejects stray operation`);
   }
-  assert.equal(valid('jianlai_windows', { action: 'activate', windowId: 42 }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'wait', ms: 10000 }], feedback: 'none' }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'click', id: 1, mode: 'auto' }], feedback: 'elements' }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'click', id: 1, mode: 'auto' }], feedback: 'auto' }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'click', target: { name: '保存', role: 'button', exact: true } }], feedback: 'auto' }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'drag', id: 1, to: { id: 2 } }] }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'drag', x: 10, y: 20, to: { x: 400, y: 300 } }] }), true);
-  assert.equal(valid('jianlai_view', { screenshot: false, windowId: 42, background: true }), true);
-  assert.equal(valid('jianlai_act', { coordinateSpace: 'screen', actions: [{ action: 'type', x: -300, y: 120, text: 'hello' }, { action: 'dismiss', x: 100, y: 100 }] }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'toggle', id: 2, mode: 'semantic' }, { action: 'select', id: 3, mode: 'physical' }] }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'wait_until', condition: 'control_appear', text: '发送', timeoutMs: 30000, pollMs: 250 }] }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'wait_until', condition: 'screen_change', timeoutMs: 60000 }] }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'wait_until', condition: 'screen_change', timeoutMs: 60001 }] }), false);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'click', id: 1, mode: 'bogus' }] }), false);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'press', key: 'Enter' }] }), true);
-  assert.equal(valid('jianlai_act', { actions: [{ action: 'drag', id: 1, toId: 2 }] }), true);
   assert.equal(
     valid('jianlai_experience', {
       action: 'replay',
@@ -69,59 +67,12 @@ test('five compact desktop tools cover windows, view, act, recall, and experienc
     }),
     true,
   );
-});
-
-test('jianlai_view unifies full screenshot, zoom, and screenshot=false UIA control queries', () => {
-  for (const args of [
-    {},
-    { target: 'desktop', background: false, maxEdge: 1200 },
-    { target: 'window', windowId: 42, filter: '保存' },
-    { target: 'window', windowId: 42, query: '保存', crop: true },
-    { target: 'monitor', monitorId: 0, controls: false },
-    { target: 'zoom', zoom: { id: 5 } },
-    { target: 'zoom', zoom: { x: 370, y: 445, width: 430, height: 90 } },
-    { snapshotId: 's', target: 'zoom', zoom: { x: 370, y: 445, width: 430, height: 90, space: 'image' } },
-    { snapshotId: 's', target: 'zoom', zoom: { x: 570, y: 1150, width: 460, height: 40, space: 'source' } },
-    { snapshotId: 's', imageId: 'i', zoom: { x: 0, y: 1, width: 20, height: 30, space: 'image' } },
-    { windowId: 42, zoom: { x: 0, y: 1, width: 20, height: 30, space: 'source' } },
-    { screenshot: false, windowId: 42, depth: 12, maxItems: 100, filter: '确定' },
-    { screenshot: false, snapshotId: 's', imageId: 'i', x: 10, y: 20 },
-  ]) {
-    assert.equal(valid('jianlai_view', args), true, JSON.stringify(args));
-  }
-  for (const bad of [
-    { depth: 0 },
-    { depth: 13 },
-    { maxItems: 0 },
-    { maxItems: 121 },
-    { x: -1 },
-    { filter: 'x'.repeat(61) },
-    { zoom: { id: 0 } },
-    { zoom: { x: 0, y: 0, width: 0, height: 10 } },
-    { target: 'invalid' },
-  ]) {
-    assert.equal(valid('jianlai_view', bad), false, JSON.stringify(bad));
-  }
-});
-
-test('jianlai_act validates bounds, screen coordinateSpace, and wait cap up to 10000ms', () => {
-  assert.deepEqual(byName.jianlai_act.parameters.properties.coordinateSpace.enum, ['image', 'screen']);
-  assert.equal(valid('jianlai_act', { coordinateSpace: 'screen', actions: [{ action: 'click', x: -5, y: 7 }] }), true);
-  assert.equal(valid('jianlai_act', { coordinateSpace: 'px', actions: [{ action: 'click', x: 0, y: 0 }] }), false);
-  for (const bad of [
-    { actions: [] },
-    { actions: [{ action: 'wait', ms: 10001 }] },
-    { actions: [{ action: 'wait', ms: -1 }] },
-    { actions: [{ action: 'click', id: 0 }] },
-    { actions: [{ action: 'scroll', delta: 101 }] },
-    { actions: [{ action: 'wait' }], feedback: 'invalid' },
-    { actions: [{ action: 'wait' }], unexpected: true },
-    { actions: Array(17).fill({ action: 'wait' }) },
-  ]) {
-    assert.equal(valid('jianlai_act', bad), false, JSON.stringify(bad));
-  }
-  for (const maxEdge of [0, 640, 1200, 3840]) assert.equal(valid('jianlai_windows', { maxEdge }), true);
-  for (const maxEdge of [-1, 1, 639, 3841]) assert.equal(valid('jianlai_windows', { maxEdge }), false);
+  assert.equal(valid('cua_driver', { tool: 'list' }), true);
+  assert.equal(valid('cua_driver', { tool: 'describe', args: { name: 'click' } }), true);
+  assert.equal(valid('cua_driver', { args: {} }), false);
+  assert.equal(valid('run_steps', { steps: [] }), false);
+  assert.equal(valid('run_script', { script: '' }), false);
+  assert.equal(valid('get_window_state', { window_id: 1 }), false);
 });
 
 test('schemas stay within the shared runtime validator vocabulary', () => {
@@ -136,5 +87,5 @@ test('schemas stay within the shared runtime validator vocabulary', () => {
     for (const v of s.anyOf || []) visit(v);
     if (s.items) visit(s.items);
   };
-  for (const tool of tools) visit(tool.parameters);
+  for (const tool of allTools) visit(tool.parameters);
 });

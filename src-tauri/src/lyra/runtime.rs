@@ -1523,26 +1523,25 @@ fn tool_detail(tool: &str, arguments: Option<&Value>) -> Option<String> {
             let scope = arguments.get("scope").and_then(Value::as_str).unwrap_or_default();
             if scope.is_empty() { action.to_string() } else { format!("{action} {scope}") }
         }
-        "jianlai_windows" => {
-            let action = arguments.get("action").and_then(Value::as_str).unwrap_or("list");
-            if let Some(q) = arguments.get("query").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                format!("{action} {q}")
-            } else if let Some(wid) = arguments.get("windowId").and_then(Value::as_u64) {
-                format!("{action} #{wid}")
+        "list_windows" => {
+            if let Some(pid) = arguments.get("pid").and_then(Value::as_u64) {
+                format!("pid={pid}")
             } else {
-                action.to_string()
+                "all".into()
             }
         }
-        "jianlai_view" => {
-            let target = arguments.get("target").and_then(Value::as_str).unwrap_or("desktop");
-            let filter = arguments.get("filter").and_then(Value::as_str).filter(|s| !s.is_empty());
-            match filter {
-                Some(f) => format!("{target} filter={f}"),
-                None if arguments.get("screenshot") == Some(&json!(false)) => "elements".into(),
-                None => target.to_string(),
+        "get_window_state" => {
+            let pid = arguments.get("pid").and_then(Value::as_u64);
+            let wid = arguments.get("window_id").and_then(Value::as_u64);
+            let q = arguments.get("query").and_then(Value::as_str).filter(|s| !s.is_empty());
+            match (pid, wid, q) {
+                (Some(p), Some(w), Some(q)) => format!("pid={p} #{w} query={q}"),
+                (Some(p), Some(w), None) => format!("pid={p} #{w}"),
+                (_, _, Some(q)) => format!("query={q}"),
+                _ => "window".into(),
             }
         }
-        "jianlai_act" => arguments
+        "run_steps" => arguments
             .get("notes")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -1550,14 +1549,22 @@ fn tool_detail(tool: &str, arguments: Option<&Value>) -> Option<String> {
             .map(str::to_string)
             .or_else(|| {
                 let ops: Vec<&str> = arguments
-                    .get("actions")
+                    .get("steps")
                     .and_then(Value::as_array)?
                     .iter()
-                    .filter_map(|s| s.get("action").and_then(Value::as_str))
+                    .filter_map(|s| s.get("tool").and_then(Value::as_str))
                     .collect();
                 (!ops.is_empty()).then(|| ops.join(" → "))
             })?,
-        "jianlai_recall" => arguments.get("imagePath")?.as_str()?.to_string(),
+        "run_script" => arguments
+            .get("script")
+            .and_then(Value::as_str)?
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        "cua_driver" => arguments.get("tool")?.as_str()?.to_string(),
         _ => return None,
     };
     Some(value.chars().take(160).collect())
@@ -1979,20 +1986,24 @@ mod tests {
             Some("console")
         );
         assert_eq!(
-            super::tool_detail("jianlai_view", Some(&json!({"target": "window", "filter": "Save"}))).as_deref(),
-            Some("window filter=Save")
+            super::tool_detail("get_window_state", Some(&json!({"pid": 12, "window_id": 42, "query": "Save"}))).as_deref(),
+            Some("pid=12 #42 query=Save")
         );
         assert_eq!(
             super::tool_detail(
-                "jianlai_act",
-                Some(&json!({"actions": [{"action": "click"}, {"action": "type"}]}))
+                "run_steps",
+                Some(&json!({"steps": [{"tool": "click"}, {"tool": "type"}]}))
             )
             .as_deref(),
             Some("click → type")
         );
         assert_eq!(
-            super::tool_detail("jianlai_windows", Some(&json!({"action": "focus", "windowId": 42}))).as_deref(),
-            Some("focus #42")
+            super::tool_detail("list_windows", Some(&json!({"pid": 42}))).as_deref(),
+            Some("pid=42")
+        );
+        assert_eq!(
+            super::tool_detail("cua_driver", Some(&json!({"tool": "zoom"}))).as_deref(),
+            Some("zoom")
         );
     }
 

@@ -653,24 +653,12 @@ fn is_snapshot_invalidating_tool_result(messages: &[Value], mi: usize) -> bool {
     }
     let raw_tool = message["toolName"].as_str().unwrap_or_default();
     match raw_tool {
-        "jianlai_view" | "jianlai_activate" | "browser_view" => true,
-        "jianlai_windows" => {
-            // Treat `activate`, `observe: true`, or calls without an inspectable assistant toolCall as invalidating;
-            // skip pure read-only `list` without `observe: true`.
-            match find_tool_call_args(messages, mi) {
-                Some(args) => {
-                    let act = args.get("action").and_then(Value::as_str).unwrap_or_default();
-                    let obs = args.get("observe").and_then(Value::as_bool) == Some(true);
-                    act == "activate" || obs || (act.is_empty() && args.get("windowId").is_some())
-                }
-                None => true,
-            }
-        }
-        "jianlai" => match find_tool_call_args(messages, mi) {
+        "get_window_state" | "browser_view" => true,
+        "cua_driver" => match find_tool_call_args(messages, mi) {
             Some(args) => matches!(
-                args.get("operation").and_then(Value::as_str),
-                Some("activate" | "screenshot" | "view")
-            ) || args.get("observe").and_then(Value::as_bool) == Some(true),
+                args.get("tool").and_then(Value::as_str),
+                Some("get_window_state" | "get_desktop_state" | "bring_to_front")
+            ),
             None => true,
         },
         _ => false,
@@ -712,6 +700,7 @@ fn ephemeral_visual_window_items(messages: &[Value], model: &ResolvedModel) -> V
     let mut streams: HashMap<(&str, &str), Vec<Cand<'_>>> = HashMap::new();
     let mut latest_image_by_tool: HashMap<&str, (usize, usize)> = HashMap::new(); // tool -> (turn_id, mi)
     let mut latest_invalidation_by_tool: HashMap<&str, usize> = HashMap::new(); // tool -> mi
+    let mut latest_mutation_no_image_by_tool: HashMap<&str, usize> = HashMap::new(); // tool -> mi
 
     for (mi, message) in messages.iter().enumerate() {
         let Some(turn_id) = turn_ids[mi] else { continue };
@@ -752,9 +741,25 @@ fn ephemeral_visual_window_items(messages: &[Value], model: &ResolvedModel) -> V
                 });
             }
         }
-        if !produced_valid_image && is_snapshot_invalidating_tool_result(messages, mi) {
-            if let Some(tool) = visual_tool_family(message) {
-                latest_invalidation_by_tool.insert(tool, mi);
+        if !produced_valid_image {
+            if is_snapshot_invalidating_tool_result(messages, mi) {
+                if let Some(tool) = visual_tool_family(message) {
+                    latest_invalidation_by_tool.insert(tool, mi);
+                }
+            } else if message.get("isError").and_then(Value::as_bool) != Some(true)
+                && message.pointer("/details/ok") != Some(&json!(false))
+            {
+                let raw_tool = message["toolName"].as_str().unwrap_or_default();
+                if crate::jianlai_tools::is_cua(raw_tool)
+                    && crate::jianlai_tools::is_mutating_cua(
+                        raw_tool,
+                        find_tool_call_args(messages, mi).unwrap_or(&Value::Null),
+                    )
+                {
+                    if let Some(tool) = visual_tool_family(message) {
+                        latest_mutation_no_image_by_tool.insert(tool, mi);
+                    }
+                }
             }
         }
     }
@@ -791,6 +796,14 @@ fn ephemeral_visual_window_items(messages: &[Value], model: &ResolvedModel) -> V
             .is_some_and(|&inv_mi| inv_mi > newest.last_seen_mi);
         let stale_tool_turns = total_turns.saturating_sub(newest.last_seen_turn + 1);
         if invalidated && stale_tool_turns > EPHEMERAL_TAIL_INVALIDATED_MAX_STALE_TURNS {
+            continue;
+        }
+        // Rule (iii): If a strictly newer mutating Cua action succeeded without returning a fresh
+        // screenshot, omit the pre-action frame so the model never re-clicks a dismissed dialog.
+        if latest_mutation_no_image_by_tool
+            .get(tool)
+            .is_some_and(|&mut_mi| mut_mi > newest.last_seen_mi)
+        {
             continue;
         }
         let start = entries.len().saturating_sub(EPHEMERAL_TAIL_KEEP_FRAMES);
@@ -4052,8 +4065,16 @@ mod tests {
 
     #[test]
     fn tool_payloads_preserve_optional_automation_arguments() {
-        let mut schemas = vec![("jianlai", crate::jianlai::tool_definition())];
-        schemas.extend(crate::browser::tools::definitions().iter().chain(crate::jianlai_tools::definitions()).map(|tool| (tool["name"].as_str().unwrap(), json!({"description":tool["description"],"inputSchema":tool["parameters"]}))));
+        let schemas: Vec<(&str, Value)> = crate::browser::tools::definitions()
+            .iter()
+            .chain(crate::jianlai_tools::definitions())
+            .map(|tool| {
+                (
+                    tool["name"].as_str().unwrap(),
+                    json!({"description":tool["description"],"inputSchema":tool["parameters"]}),
+                )
+            })
+            .collect();
         let tools = schemas.iter().map(|(name, schema)| Tool {
             name,
             description: schema["description"].as_str().unwrap().into(),
@@ -4272,18 +4293,18 @@ mod tests {
         let message = |name: &str, path: &str, stream: &str| json!({"role":"toolResult","toolName":name,"content":[],
             "details":{"images":[{"frameStream":stream,"path":path}]}});
         let mut messages = vec![
-            message("jianlai","0","monitor-1"),
-            message("jianlai_view","other","monitor-2"),
-            message("jianlai_windows","1","monitor-1"),
-            message("jianlai_act","2","monitor-1"),
-            message("jianlai_act","3","monitor-1"),
-            message("jianlai_act","4","monitor-1"),
-            message("jianlai_act","5","monitor-1"),
-            message("jianlai_act","6","monitor-1"),
-            message("chrome_inspect","chrome","monitor-1"),
+            message("get_window_state","0","cua:1:10"),
+            message("get_window_state","other","cua:1:20"),
+            message("cua_driver","1","cua:1:10"),
+            message("run_steps","2","cua:1:10"),
+            message("run_steps","3","cua:1:10"),
+            message("run_steps","4","cua:1:10"),
+            message("run_steps","5","cua:1:10"),
+            message("run_steps","6","cua:1:10"),
+            message("chrome_inspect","chrome","cua:1:10"),
         ];
-        // monitor-1 has 7 distinct frames -> first 4 evicted (indices 0,2,3,4), last 3 kept (5,6,7);
-        // monitor-2 (index 1) and chrome (index 8) are independent streams.
+        // cua:1:10 has 7 distinct frames -> first 4 evicted (indices 0,2,3,4), last 3 kept (5,6,7);
+        // cua:1:20 (index 1) and chrome (index 8) are independent streams.
         assert_eq!(
             tool_image_embeds(&messages),
             vec![
@@ -4292,8 +4313,8 @@ mod tests {
                 vec![Embed::Image],
             ]
         );
-        assert_eq!(frame_of(&messages[7],&messages[7]["details"]["images"][0]),Some(("jianlai","monitor-1")));
-        assert!(frame_of(&messages[7],&json!({"frame":0,"frameStream":"monitor-1","path":"intermediate"})).is_none());
+        assert_eq!(frame_of(&messages[7],&messages[7]["details"]["images"][0]),Some(("jianlai","cua:1:10")));
+        assert!(frame_of(&messages[7],&json!({"frame":0,"frameStream":"cua:1:10","path":"intermediate"})).is_none());
         assert!(frame_of(&messages[7],&json!({"path":"crop"})).is_none());
         // Stage 2 413 fallback trims multi-frame active streams (monitor-1 has 3 active frames) down to latest 1.
         let trimmed = drop_old_tool_images(&messages).expect("stage 2 413 fallback must trim multi-frame streams");
@@ -5988,19 +6009,19 @@ mod tests {
             .extra_options
             .insert("visualWireMode".into(), json!("ephemeral_tail"));
 
-        // 1. Fresh jianlai image in the immediately preceding toolResult batch has NO historical banner.
+        // 1. Fresh Cua desktop image in the immediately preceding toolResult batch has NO historical banner.
         let mut msgs = vec![
             json!({"role":"user","content":"go"}),
-            json!({"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"jianlai_windows","arguments":{"action":"list","observe":true}}]}),
-            json!({"role":"toolResult","toolCallId":"c1","toolName":"jianlai_windows","content":[{"type":"text","text":"ok"}],
-                "details":{"snapshotId":"s1","images":[{"imageId":"monitor-65537","frameStream":"monitor-65537","path":jl_p1,"pixelWidth":2,"pixelHeight":2}]}}),
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"get_window_state","arguments":{"pid":100,"window_id":65537}}]}),
+            json!({"role":"toolResult","toolCallId":"c1","toolName":"get_window_state","content":[{"type":"text","text":"ok"}],
+                "details":{"snapshotId":"s1","images":[{"imageId":"cua-1","frameStream":"cua:100:65537","path":jl_p1,"pixelWidth":2,"pixelHeight":2}]}}),
         ];
         let items = ephemeral_visual_window_items(&msgs, &model);
         assert_eq!(items.len(), 1);
         assert!(!items[0].0.contains("HISTORICAL"));
         assert!(!items[0].0.contains("INVALIDATED"));
 
-        // 2. Non-visual bash call after jianlai keeps the image with explicit [HISTORICAL ...] banner (not invalidated).
+        // 2. Non-visual bash call after Cua keeps the image with explicit [HISTORICAL ...] banner (not invalidated).
         msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"echo hi"}}]}));
         msgs.push(json!({"role":"toolResult","toolCallId":"c2","toolName":"bash","content":[{"type":"text","text":"hi"}]}));
         let items = ephemeral_visual_window_items(&msgs, &model);
@@ -6008,32 +6029,47 @@ mod tests {
         assert!(items[0].0.contains("[HISTORICAL keyframe from earlier call — latest tool call returned no new image]"));
         assert!(!items[0].0.contains("INVALIDATED"));
 
-        // 3. Same-tool invalidation (`jianlai_windows(activate)` isError: true) marks `[INVALIDATED SNAPSHOT]`
-        //    while <= 2 tool turns stale (here 2 turns after c1: c2 bash, c3 activate-error).
-        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"jianlai_windows","arguments":{"action":"activate","windowId":67444}}]}));
-        msgs.push(json!({"role":"toolResult","toolCallId":"c3","toolName":"jianlai_windows","isError":true,"content":[{"type":"text","text":"panic"}]}));
+        // 3. Same-tool invalidation (`cua_driver(tool="bring_to_front")` isError: true) marks `[INVALIDATED SNAPSHOT]`
+        //    while <= 2 tool turns stale (here 2 turns after c1: c2 bash, c3 bring_to_front-error).
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"cua_driver","arguments":{"tool":"bring_to_front","args":{"pid":100,"window_id":67444}}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c3","toolName":"cua_driver","isError":true,"content":[{"type":"text","text":"panic"}]}));
         let items = ephemeral_visual_window_items(&msgs, &model);
         assert_eq!(items.len(), 1);
         assert!(items[0].0.contains("[INVALIDATED SNAPSHOT — do not target directly]"));
         assert!(items[0].0.contains("[HISTORICAL keyframe from earlier call — latest tool call returned no new image]"));
 
         // 4. On the 3rd tool turn after c1 (>2 turns stale) while invalidated, drop completely!
-        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c4","name":"jianlai_act","arguments":{"actions":[]}}]}));
-        msgs.push(json!({"role":"toolResult","toolCallId":"c4","toolName":"jianlai_act","content":[{"type":"text","text":"observation_required"}],"details":{"errorCode":"observation_required"}}));
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c4","name":"run_steps","arguments":{"steps":[]}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c4","toolName":"run_steps","content":[{"type":"text","text":"observation_required"}],"details":{"errorCode":"observation_required"}}));
         let items = ephemeral_visual_window_items(&msgs, &model);
         assert!(items.is_empty(), "invalidated snapshot >2 tool turns stale must be omitted");
 
-        // 5. A fresh jianlai_view resets invalidation and keeps only EPHEMERAL_TAIL_KEEP_FRAMES (1) frame.
-        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c5","name":"jianlai_view","arguments":{}}]}));
-        msgs.push(json!({"role":"toolResult","toolCallId":"c5","toolName":"jianlai_view","content":[{"type":"text","text":"ok"}],
-            "details":{"snapshotId":"s2","images":[{"imageId":"monitor-65537","frameStream":"monitor-65537","path":jl_p2,"pixelWidth":2,"pixelHeight":2}]}}));
+        // 5. A fresh get_window_state resets invalidation and keeps only EPHEMERAL_TAIL_KEEP_FRAMES (1) frame.
+        msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c5","name":"get_window_state","arguments":{"pid":100,"window_id":65537}}]}));
+        msgs.push(json!({"role":"toolResult","toolCallId":"c5","toolName":"get_window_state","content":[{"type":"text","text":"ok"}],
+            "details":{"snapshotId":"s2","images":[{"imageId":"cua-2","frameStream":"cua:100:65537","path":jl_p2,"pixelWidth":2,"pixelHeight":2}]}}));
         let items = ephemeral_visual_window_items(&msgs, &model);
         assert_eq!(items.len(), 1);
         assert!(items[0].0.contains("snapshot=s2"));
         assert!(!items[0].0.contains("INVALIDATED"));
         assert!(!items[0].0.contains("HISTORICAL"));
 
-        // 6. Switching to Chrome (`browser_view`) drops stale `jianlai` `monitor-65537` immediately,
+        // 5b. A successful mutating Cua action (`run_steps` with no fresh image) omits the stale pre-action screenshot
+        //     so models never re-click an already-dismissed dialog! A subsequent read-only `get_window_state` restores it.
+        let mut post_act = msgs.clone();
+        post_act.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c5b","name":"run_steps","arguments":{"steps":[{"tool":"click","args":{"x":10,"y":10}}]}}]}));
+        post_act.push(json!({"role":"toolResult","toolCallId":"c5b","toolName":"run_steps","content":[{"type":"text","text":"{\"ok\":true,\"executed\":1}"}],"details":{"ok":true}}));
+        assert!(
+            ephemeral_visual_window_items(&post_act, &model).is_empty(),
+            "stale pre-action Cua screenshot must be omitted after a successful mutating action with no fresh image"
+        );
+        // Read-only `list_windows` does NOT suppress the active screenshot.
+        let mut after_ro = msgs.clone();
+        after_ro.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c5r","name":"list_windows","arguments":{}}]}));
+        after_ro.push(json!({"role":"toolResult","toolCallId":"c5r","toolName":"list_windows","content":[{"type":"text","text":"[]"}],"details":{"ok":true}}));
+        assert_eq!(ephemeral_visual_window_items(&after_ro, &model).len(), 1);
+
+        // 6. Switching to Chrome (`browser_view`) drops stale Cua `cua:100:65537` immediately,
         //    keeps only 1 latest frame for `C1:viewport`, and preserves sibling Chrome tab `C2:viewport`!
         msgs.push(json!({"role":"assistant","content":[{"type":"toolCall","id":"c6","name":"browser_view","arguments":{}}]}));
         msgs.push(json!({"role":"toolResult","toolCallId":"c6","toolName":"browser_view","content":[{"type":"text","text":"ok"}],
@@ -6045,8 +6081,8 @@ mod tests {
         msgs.push(json!({"role":"toolResult","toolCallId":"c8","toolName":"browser_act","content":[{"type":"text","text":"ok"}],
             "details":{"snapshotId":"b3","images":[{"imageId":"vp-3","frameStream":"C1:viewport","path":br_p2,"pixelWidth":2,"pixelHeight":2}]}}));
         let items = ephemeral_visual_window_items(&msgs, &model);
-        assert_eq!(items.len(), 2, "must drop jianlai and keep 1 frame each for C2:viewport & C1:viewport");
-        assert!(items.iter().all(|(h, _)| !h.contains("monitor-65537")), "cross-tool jianlai stream must be dropped");
+        assert_eq!(items.len(), 2, "must drop Cua desktop stream and keep 1 frame each for C2:viewport & C1:viewport");
+        assert!(items.iter().all(|(h, _)| !h.contains("cua:100:65537")), "cross-tool Cua stream must be dropped");
         assert!(items.iter().all(|(h, _)| !h.contains("snapshot=b1")), "older C1:viewport frame must be dropped by EPHEMERAL_TAIL_KEEP_FRAMES=1");
         // C2:viewport (c7) is from an earlier turn -> tagged HISTORICAL; C1:viewport (c8) is fresh -> untagged.
         assert!(items[0].0.contains("snapshot=b2") && items[0].0.contains("HISTORICAL"));
@@ -6074,16 +6110,16 @@ mod tests {
 
         // 9. Multi-stream message: only mark `confirmed screen unchanged` if ALL retained frames in that message were confirmed unchanged.
         let dual_msgs = vec![
-            json!({"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"jianlai_view","arguments":{}}]}),
-            json!({"role":"toolResult","toolCallId":"d1","toolName":"jianlai_view","content":[{"type":"text","text":"ok"}],
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"get_window_state","arguments":{}}]}),
+            json!({"role":"toolResult","toolCallId":"d1","toolName":"get_window_state","content":[{"type":"text","text":"ok"}],
                 "details":{"snapshotId":"ds1","images":[
-                    {"imageId":"m1","frameStream":"monitor-1","path":jl_p1,"pixelWidth":2,"pixelHeight":2},
-                    {"imageId":"m2","frameStream":"monitor-2","path":jl_p2,"pixelWidth":2,"pixelHeight":2}
+                    {"imageId":"m1","frameStream":"cua:1:1","path":jl_p1,"pixelWidth":2,"pixelHeight":2},
+                    {"imageId":"m2","frameStream":"cua:1:2","path":jl_p2,"pixelWidth":2,"pixelHeight":2}
                 ]}}),
-            json!({"role":"assistant","content":[{"type":"toolCall","id":"d2","name":"jianlai_view","arguments":{}}]}),
-            json!({"role":"toolResult","toolCallId":"d2","toolName":"jianlai_view","content":[{"type":"text","text":"ok"}],
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"d2","name":"get_window_state","arguments":{}}]}),
+            json!({"role":"toolResult","toolCallId":"d2","toolName":"get_window_state","content":[{"type":"text","text":"ok"}],
                 "details":{"snapshotId":"ds2","images":[
-                    {"imageId":"m1b","frameStream":"monitor-1","path":jl_p1,"unchanged":true,"pixelWidth":2,"pixelHeight":2}
+                    {"imageId":"m1b","frameStream":"cua:1:1","path":jl_p1,"unchanged":true,"pixelWidth":2,"pixelHeight":2}
                 ]}}),
         ];
         let dual_items = ephemeral_visual_window_items(&dual_msgs, &model);

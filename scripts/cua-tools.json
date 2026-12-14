@@ -1,0 +1,221 @@
+[
+  {
+    "name": "list_windows",
+    "description": "列出当前系统窗口（Cua Driver）。按 app 或 pid 缩小范围，使用返回的 pid 和 window_id 读取或操作目标窗口。",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "type": "string",
+          "description": "按应用名过滤（不区分大小写）"
+        },
+        "on_screen_only": {
+          "type": "boolean",
+          "description": "仅列出当前屏幕可见窗口"
+        },
+        "pid": {
+          "type": "integer",
+          "description": "按进程 PID 过滤"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_window_state",
+    "description": "观察指定窗口的控件树与画面（Cua Driver）。优先用 query 定位控件，复查用 since=\"latest\"；需要看画面时传 include_screenshot=true。保留返回的 snapshot_id 和 capture_id。",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "capture_mode": {
+          "enum": ["ax", "vision"],
+          "type": "string"
+        },
+        "display_only": {
+          "type": "boolean"
+        },
+        "full_output": {
+          "type": "boolean"
+        },
+        "include_accessibility_tree": {
+          "type": "boolean"
+        },
+        "include_screenshot": {
+          "type": "boolean"
+        },
+        "max_depth": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_dimension": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_elements": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_image_dimension": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "query": {
+          "type": "string"
+        },
+        "screenshot_out_file": {
+          "type": "string"
+        },
+        "since": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 120000,
+          "minimum": 100,
+          "type": "integer"
+        },
+        "tree_format": {
+          "enum": ["markdown", "elements", "both"],
+          "type": "string"
+        },
+        "verbose": {
+          "type": "boolean"
+        },
+        "window_id": {
+          "type": "integer"
+        }
+      },
+      "required": ["pid"],
+      "type": "object"
+    }
+  },
+  {
+    "name": "run_steps",
+    "description": "在单个调用里按顺序执行一批已知桌面动作（Cua Driver），遇首错即停。传 pid、window_id、steps 与 observe={}。步骤如 {\"tool\":\"click\",\"args\":{\"element_token\":\"s00000001:3\"}}，支持 type_text、press_key、hotkey、scroll、drag、set_value 等；动态控件可用 role/name、wait_for、expect。默认后台投递，前台与自动前台重试须用户授权。",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "delay_ms": {
+          "maximum": 2000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "delivery_mode": {
+          "enum": ["background", "foreground"],
+          "type": "string"
+        },
+        "foreground_fallback": {
+          "type": "boolean"
+        },
+        "observe": {
+          "type": "object"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "steps": {
+          "items": {
+            "type": "object",
+            "properties": {
+              "tool": { "type": "string" },
+              "args": { "type": "object" },
+              "wait_for": { "type": "object" },
+              "expect": {
+                "type": "array",
+                "items": { "type": "object" }
+              },
+              "timeout_ms": { "type": "integer" }
+            }
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array"
+        },
+        "window": {
+          "type": "string"
+        },
+        "window_id": {
+          "type": "integer"
+        },
+        "notes": {
+          "type": "string",
+          "description": "本次操作意图"
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "需要用户确认的不可逆操作设为 true"
+        }
+      },
+      "required": ["steps"],
+      "type": "object"
+    }
+  },
+  {
+    "name": "run_script",
+    "description": "需要条件分支、等待或循环时在 Cua Driver 沙箱内一次运行 JavaScript。可用 cua_driver(tool=\"describe\", args={\"name\":\"run_script\"}) 查询用法。脚本可能改变界面，须限定目标并核对结果。",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "max_calls": {
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "script": {
+          "maxLength": 65536,
+          "minLength": 1,
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 120000,
+          "minimum": 100,
+          "type": "integer"
+        },
+        "notes": {
+          "type": "string",
+          "description": "本次操作意图"
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "需要用户确认的不可逆操作设为 true"
+        }
+      },
+      "required": ["script"],
+      "type": "object"
+    }
+  },
+  {
+    "name": "cua_driver",
+    "description": "按需调用当前平台其余 Cua Driver 原生工具。tool=\"list\" 列出全部工具名，tool=\"describe\" 加 args={\"name\":\"zoom\"} 查原生定义；调用时直接传 tool 与 args（如 launch_app、list_apps、zoom、click、bring_to_front、verify_state、get_desktop_state、clipboard_read、clipboard_write、get_guide、end_session 等）。需要完整 structuredContent 时传 structured=true。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object"
+        },
+        "notes": {
+          "type": "string",
+          "description": "本次操作意图"
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "需要用户确认的不可逆操作设为 true"
+        },
+        "structured": {
+          "type": "boolean",
+          "description": "需要完整原生 structuredContent 时设为 true，大结果按 Nova 上限结构化归档。"
+        }
+      },
+      "required": ["tool"],
+      "additionalProperties": false
+    }
+  }
+]

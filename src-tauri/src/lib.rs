@@ -5889,7 +5889,6 @@ pub fn run() {
                     window_chrome::install(&win);
                 }
                 agent_glow::init(app.handle());
-                jianlai::warm_up_ocr();
             }
             jianpu::init(app.handle());
 
