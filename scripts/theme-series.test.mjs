@@ -15,6 +15,7 @@ try {
     import { ChatView } from './src/components/ChatView';
     import { createBlankTarget, createBlankStage, setNewSessionDelegateDraft } from './src/orchestrator';
     import { HomeView } from './src/components/HomeView';
+    import { SessionTabs } from './src/components/SessionTabs';
     import { TitleBar } from './src/components/TitleBar';
     import { Sidebar } from './src/components/Sidebar';
     import { SkyBackdrop } from './src/components/SkyBackdrop';
@@ -51,7 +52,7 @@ try {
     const draft = () => setNewSessionDelegateDraft({ enabled:true, targets:[createBlankTarget(1, {name:'长名称的会话协作者',model:'custom-model'})], stages:[createBlankStage(),createBlankStage(2)] });
     window.test = { setState, setHome:route, setTab, draft, theme: () => state.theme,
       ids: THEME_SERIES.flatMap(s => s.themeIds.concat(s.hiddenTheme || [])), themes: THEMES.map(t=>t.id) };
-    render(() => <div class={{ app: true, "app-in-session": !home() }}><SkyBackdrop/><TitleBar/><div class="app-body">
+    render(() => <div class={{ app: true, "app-in-session": !home() }}><SkyBackdrop/><TitleBar tabs={<SessionTabs/>}/><div class="app-body">
       <Sidebar onOpenSettings={t=>setTab(t || 'general')} onOpenInbox={()=>{}} onOpenUpdate={()=>{}} />
       <Show when={home()} fallback={<ChatView />}><HomeView /></Show>
       </div><Show when={tab()}><SettingsModal initialTab={tab()} onClose={()=>setTab('')} /></Show>
@@ -190,18 +191,25 @@ try {
   await painting.waitFor();
   await painting.evaluate(el=>el.decode());
   assert.equal(fateArt.size,1,'Only decode the selected chapter');
-  const chapters = page.locator('.fate-poem nav button');
-  assert.equal(await chapters.count(),5);
-  const chosen = () => page.locator('.fate-poem nav [aria-pressed=true]').innerText();
-  const first = await chosen();
+  const scene = () => page.locator('.fate-home').getAttribute('data-scene');
+  const first = await scene();
+  assert.equal(await page.locator('.fate-poem :is(nav,button,[role="button"])').count(),0);
   await page.locator('.sidebar-rail [aria-label="新建会话"]').click();
-  await page.waitForFunction(first=>document.querySelector('.fate-poem nav [aria-pressed=true]')?.innerText!==first,first);
-  for (const button of await chapters.all()) {
-    await button.click();
-    assert.equal(await chosen(),await button.innerText());
+  await page.waitForFunction(first => {
+    const next = document.querySelector('.fate-home')?.dataset.scene;
+    return next && next !== first;
+  }, first);
+  const drawn = await scene();
+  await input.fill('留在这一幕');
+  await input.fill('');
+  assert.equal(await scene(),drawn);
+  // Cover all five compositions without relying on the random draw to find Avalon.
+  for (const [index, key] of ['caliburn','camelot','camlann','excalibur','avalon'].entries()) {
+    await page.evaluate(i => window.test.setState(s => { s.fateChapter = i; }), index);
+    await page.locator('.fate-home[data-scene="'+key+'"]').waitFor();
     await painting.evaluate(el=>el.decode());
     await checkActions();
-    await shot('saber-'+await button.innerText());
+    await shot('saber-'+key);
   }
   assert.equal(fateArt.size,5);
   await page.locator('.fate-expand').click();
@@ -231,9 +239,9 @@ try {
   await page.evaluate(()=>window.test.setHome(true));
   await picker.first().click();
   await theme('fate-saber');
-  await chapters.nth(3).click();
+  await page.locator('.fate-home[data-scene="avalon"]').waitFor();
   await page.evaluate(()=>window.test.setState(s=>{s.currentId='__pending__example'}));
-  await page.getByText('Saber  ⁄  最后的敕命').waitFor();
+  await page.getByText('Saber  ⁄  遥远的理想乡').waitFor();
   await page.evaluate(()=>window.test.setHome(false));
   await page.locator('.ht-assistant').first().waitFor();
   await shot('saber-chat');
@@ -364,11 +372,11 @@ try {
   assert.equal(await page.locator('.sg-chat-header .sg-tube').count(), 7);
   assert.equal(await meter.count(), 0);
   assert.equal(await picker.count(),0);
-  const rail = page.locator('.sidebar-rail .rail-project-btn');
-  await rail.click();
-  await page.locator('.sidebar-shell.panel-open').waitFor();
+  const sessions = page.getByRole('dialog',{name:'全部会话管理器'});
+  await page.getByRole('button',{name:'搜索全部会话',exact:true}).click();
+  await sessions.waitFor();
   await page.keyboard.press('Escape');
-  await page.locator('.sidebar-shell:not(.panel-open)').waitFor();
+  await sessions.waitFor({state:'detached'});
   await gallery();
   await card('xuandi').click();
   await dismiss();

@@ -1,7 +1,6 @@
 export const chapters = [
   [
     "caliburn",
-    "王选",
     "选定之剑",
     "Caliburn",
     "晨光里，少女握住石中的选王之剑",
@@ -9,7 +8,6 @@ export const chapters = [
   ],
   [
     "camelot",
-    "圆桌",
     "圆桌的空席",
     "Camelot",
     "卡美洛，王独自望向圆桌旁的空席",
@@ -17,7 +15,6 @@ export const chapters = [
   ],
   [
     "camlann",
-    "卡姆兰",
     "亚瑟王之死",
     "Camlann",
     "卡姆兰的夕阳下，王独自倚靠在树下",
@@ -25,7 +22,6 @@ export const chapters = [
   ],
   [
     "excalibur",
-    "还剑",
     "最后的敕命",
     "Excalibur",
     "暮色中的湖畔，王将圣剑递向湖光",
@@ -33,13 +29,12 @@ export const chapters = [
   ],
   [
     "avalon",
-    "阿瓦隆",
     "遥远的理想乡",
     "Last Episode",
     "阿瓦隆的花海里，长发披散的少女含泪微笑",
     "想说的话，明明有那么多。\n\n可那个人越走越近，\n漫长得近乎永恒的岁月，\n竟只够她轻轻地吸一口气。\n\n「欢迎回来，士郎。」",
   ],
-].map(([key, short, name, latin, alt, poem]) => ({ key, short, name, latin, alt, poem }));
+].map(([key, name, latin, alt, poem]) => ({ key, name, latin, alt, poem }));
 export const archerPoem =
   "「喂，前方可是地狱啊。」\n\n风大得连眼睛也睁不开。\n只消低一低头，\n那抹红色就会消失在视野里。\n\n——再一步。别让他一个人走。";
 export const crops = [85, 43, 72, 58, 82],

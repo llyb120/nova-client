@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, Show, onSettled } from "solid-js";
-import { state, setState } from "../../store";
+import { state } from "../../store";
 import { HomeThemePicker } from "../ThemePicker";
 import { chapters, archerPoem, paintings, crops } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
@@ -126,26 +126,6 @@ export default function FateHome(props: { hasRecent: boolean }) {
         <div class="fate-verse" aria-live="polite">
           <For each={entry().poem.split("\n\n")}>{(line) => <p>{line}</p>}</For>
         </div>
-        <Show when={!red()}>
-          <nav aria-label="Saber 五幕">
-            <For each={chapters}>
-              {(c, i) => (
-                <button
-                  type="button"
-                  title={c.name}
-                  aria-pressed={index() === i() ? "true" : "false"}
-                  onClick={() =>
-                    setState((s) => {
-                      s.fateChapter = i();
-                    })
-                  }
-                >
-                  {c.short}
-                </button>
-              )}
-            </For>
-          </nav>
-        </Show>
       </div>
     </div>
   );
