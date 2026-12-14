@@ -543,6 +543,8 @@ fn slim_visual_details(details: Value) -> Value {
         "window_id",
         "app_name",
         "window_title",
+        "owned_windows",
+        "screenshot_composited",
         "coordinateSpace",
         "viewportScreenRect",
         "nativeOverlays",

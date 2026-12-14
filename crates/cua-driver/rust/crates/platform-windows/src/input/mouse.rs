@@ -158,7 +158,13 @@ pub fn post_click(root: u64, x: i32, y: i32, count: usize, button: &str) -> Resu
 pub fn post_click_screen(root: u64, sx: i32, sy: i32, count: usize, button: &str) -> Result<()> {
     let root_hwnd = HWND(root as *mut _);
     let screen_pt = POINT { x: sx, y: sy };
-    let (target, client) = deepest_child(root_hwnd, screen_pt);
+    // When a same-process floating popup (WS_POPUP / owned overlay) covers
+    // `(sx, sy)` above `root`, route the posted click into that popup instead
+    // of the underlying window behind it.
+    let click_root = crate::win32::topmost_same_process_overlay_at_point(root, sx, sy)
+        .map(|h| HWND(h as *mut _))
+        .unwrap_or(root_hwnd);
+    let (target, client) = deepest_child(click_root, screen_pt);
     post_click_on(target, client.x, client.y, count, button)
 }
 
@@ -674,15 +680,6 @@ fn send_click_synthesized_mods_impl(
         // Capture whether the target was ALREADY always-on-top so we don't strip
         // that state on restore — only demote below if WE promoted it.
         let was_topmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
-        if activate && !crate::input::force_foreground_assisted(target).0 {
-            let actual = GetForegroundWindow();
-            bail!(
-                "foreground_unavailable: Windows did not activate exact target HWND {:?} \
-                 (actual foreground HWND {:?}); no mouse input was sent",
-                target.0,
-                actual.0
-            );
-        }
         let foreground_target = if activate {
             match crate::win32::capture_foreground_target(target.0 as usize as u64) {
                 Some(target) => Some(target),
@@ -695,6 +692,28 @@ fn send_click_synthesized_mods_impl(
         } else {
             None
         };
+        // If a live, visible, same-process owned popup of `target` is already
+        // foreground (e.g. an open popup panel or modal dialog), keep it
+        // focused so activating `target` does not dismiss the popup before
+        // SendInput lands.
+        let already_on_target_or_owned_popup = foreground_target.is_some_and(|fg_target| {
+            crate::win32::foreground_matches_target_or_owned_window(
+                fg_target,
+                prev_fg.0 as usize as u64,
+            )
+        });
+        if activate
+            && !already_on_target_or_owned_popup
+            && !crate::input::force_foreground_assisted(target).0
+        {
+            let actual = GetForegroundWindow();
+            bail!(
+                "foreground_unavailable: Windows did not activate exact target HWND {:?} \
+                 (actual foreground HWND {:?}); no mouse input was sent",
+                target.0,
+                actual.0
+            );
+        }
         let noactivate = (!activate).then(|| crate::input::NoActivateGuard::arm(target));
         if !activate {
             let _ = SetWindowPos(

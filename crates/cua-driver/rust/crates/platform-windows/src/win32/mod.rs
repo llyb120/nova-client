@@ -16,8 +16,9 @@ pub use apps::{
 pub use installed_apps::{list_installed_apps, InstalledApp};
 pub(crate) use windows::{
     capture_foreground_target, find_window_by_pid_and_handle, foreground_after_click_matches,
-    foreground_matches_target_or_owned_window, hosted_app_pid, list_windows_via_win32,
-    lookup_window_for_pid, owned_windows, resolve_uwp_app_pid, window_closed_or_hidden,
+    foreground_matches_target_or_owned_window, hosted_app_pid, is_same_process_overlay_of,
+    list_windows_via_win32, lookup_window_for_pid, owned_windows, resolve_uwp_app_pid,
+    scan_overlays_above, topmost_same_process_overlay_at_point, window_closed_or_hidden,
     window_owner, window_owner_pid, PidWindowLookup,
 };
 pub use windows::{list_windows, resolve_uwp_host_window, WindowInfo};

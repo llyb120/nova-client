@@ -469,7 +469,12 @@ pub(crate) unsafe fn target_visible_at_point(target: HWND, sx: i32, sy: i32) -> 
     }
     let top_root = GetAncestor(top, GA_ROOT);
     let target_root = GetAncestor(target, GA_ROOT);
-    !top_root.0.is_null() && top_root == target_root
+    !top_root.0.is_null()
+        && (top_root == target_root
+            || crate::win32::is_same_process_overlay_of(
+                target_root.0 as usize as u64,
+                top_root.0 as usize as u64,
+            ))
 }
 
 /// True when screen point `(x, y)` lies within `hwnd`'s window rectangle.
