@@ -24,7 +24,7 @@ export default function FateHeader() {
       scope.style.setProperty("--fate-pos", faces[chapter] ?? "75% 0%");
       const animation = animate(canvas, true, setting, async (ctx) => ({
         paint(t, w, h) {
-          drawHeader(ctx, w, h, chapter === 5 ? 1 : 0, chapter, t, animation.progress(), setting === "ambient");
+          drawHeader(ctx, w, h, chapter === 5 ? 1 : 0, chapter, t, animation.progress());
         },
       }));
       burst = animation.burst;
@@ -60,7 +60,13 @@ export default function FateHeader() {
         <small>{red() ? "Archer  ⁄  无限剑制" : "Saber  ⁄  " + chapters[index()]?.name}</small>
         <strong>{state.title || "新会话"}</strong>
       </div>
-      <button type="button" title={"特效 · " + labels[mode()]} onClick={nextMode}>
+      <button
+        type="button"
+        class="fate-motion"
+        aria-pressed={mode() === "on" ? "true" : "false"}
+        title={mode() === "on" ? "关闭特效" : "开启特效"}
+        onClick={nextMode}
+      >
         ✧ {labels[mode()]}
       </button>
     </div>

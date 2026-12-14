@@ -93,9 +93,10 @@ export default function FateHome(props: { hasRecent: boolean }) {
         <HomeThemePicker />
         <button
           type="button"
+          class="fate-motion"
+          aria-pressed={mode() === "on" ? "true" : "false"}
           onClick={nextMode}
-          title="切换工作模式、持续特效和关闭特效"
-          aria-label={"特效 · " + labels[mode()]}
+          title={mode() === "on" ? "关闭特效" : "开启特效"}
         >
           ✧ {labels[mode()]}
         </button>

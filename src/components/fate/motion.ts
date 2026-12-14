@@ -1,13 +1,12 @@
 import { createSignal, onSettled } from "solid-js";
-const modes = ["work", "ambient", "off"] as const;
-export type Mode = (typeof modes)[number];
+export type Mode = "on" | "off";
 const preference = "fd:fate:motion";
 const [selected, setSelected] = createSignal<Mode>(
-  modes.find((m) => m === localStorage.getItem(preference)) ?? "work",
+  localStorage.getItem(preference) === "off" ? "off" : "on",
 );
-export const labels = { work: "工作模式", ambient: "持续特效", off: "关闭特效" };
+export const labels: Record<Mode, string> = { on: "特效开", off: "特效关" };
 export function nextMode() {
-  const mode = modes[(modes.indexOf(selected()) + 1) % modes.length];
+  const mode: Mode = selected() === "on" ? "off" : "on";
   setSelected(mode);
   localStorage.setItem(preference, mode);
 }
@@ -34,7 +33,7 @@ export interface Painter {
   paint: (seconds: number, width: number, height: number) => void;
 }
 
-// One clock per mounted surface. No polling in idle chat, hidden tabs or during input.
+// One clock per mounted surface. Pauses in hidden/offscreen tabs or while scrolling chat; typing never stops it.
 export function animate(
   canvas: HTMLCanvasElement,
   chat: boolean,
@@ -56,6 +55,9 @@ export function animate(
   const duration = document.documentElement.dataset.theme === "fate-archer" ? 2050 : 2950;
   let start = performance.now();
   const clear = () => ctx?.clearRect(0, 0, width, height);
+  function canRun() {
+    return Boolean(painter && !signal.aborted && !document.hidden && awake && !quiet && width && height);
+  }
   function pause() {
     if (frame) cancelAnimationFrame(frame);
     frame = 0;
@@ -63,16 +65,7 @@ export function animate(
     if (chat) clear();
   }
   function sync() {
-    if (
-      !painter ||
-      signal.aborted ||
-      document.hidden ||
-      !awake ||
-      quiet ||
-      !width ||
-      !height ||
-      (chat && mode === "work" && performance.now() - start >= duration)
-    ) {
+    if (!canRun()) {
       pause();
       return;
     }
@@ -93,28 +86,25 @@ export function animate(
     const dpr = Math.min(devicePixelRatio, chat ? 1.65 : 2);
     const w = Math.round(width * dpr),
       h = Math.round(height * dpr);
-    if (canvas.width !== w || canvas.height !== h) {
+    const resized = canvas.width !== w || canvas.height !== h;
+    if (resized) {
       canvas.width = w;
       canvas.height = h;
       ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
     painter?.layout?.();
+    if (resized && canRun()) painter!.paint(seconds, width, height);
     sync();
   }
-  function silent(e: Event) {
-    if (e.type === "input" && !(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement))
-      return;
+  function silent() {
     quiet = true;
     pause();
-    if (chat) scope.classList.remove("fate-arrive");
+    scope.classList.remove("fate-arrive");
     clearTimeout(timer);
-    timer = window.setTimeout(
-      () => {
-        quiet = false;
-        sync();
-      },
-      e.type === "input" ? 1200 : 660,
-    );
+    timer = window.setTimeout(() => {
+      quiet = false;
+      sync();
+    }, 660);
   }
   function burst() {
     if (quiet || document.hidden || mode === "off" || signal.aborted) return;
@@ -134,7 +124,6 @@ export function animate(
     resize.observe(canvas);
     visibility.observe(canvas);
     document.addEventListener("visibilitychange", sync, { signal });
-    scope.addEventListener("input", silent, { signal });
     if (chat) {
       scope.addEventListener("wheel", silent, { signal, passive: true });
       scope.addEventListener("touchmove", silent, { signal, passive: true });

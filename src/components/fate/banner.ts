@@ -8,13 +8,11 @@ export function drawHeader(
   chapter: number,
   clock: number,
   p: number,
-  ambient: boolean,
 ) {
   c.clearRect(0, 0, w, h);
   if (!w || !h) return;
   const burst = Math.min(1, p * 7) * Math.min(1, (1 - p) * 2.35);
-  const level = ambient ? 0.55 + burst * 0.45 : burst;
-  if (level <= 0.001) return;
+  const level = 0.55 + burst * 0.45;
   const t = clock;
   c.save();
   const count = w < 520 ? 23 : 41;

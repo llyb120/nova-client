@@ -221,6 +221,25 @@ try {
   await page.locator('.fate-cloth:not([hidden])').waitFor();
   assert.equal(await page.locator('.fate-cloth canvas').count(),2);
   assert.match(await page.locator('.fate-verse').innerText(),/喂，前方可是地狱啊/);
+  const fateMotion = page.locator('.fate-motion');
+  assert.equal(await fateMotion.innerText(),'✧ 特效开');
+  assert.equal(await fateMotion.getAttribute('aria-pressed'),'true');
+  await input.click();
+  await page.keyboard.type('无限剑制');
+  const transformAtInput = await page.locator('.fate-film').evaluate(el=>el.style.transform);
+  await page.waitForFunction(prev=>{
+    const el = document.querySelector('.fate-film');
+    return Boolean(el && el.style.transform && el.style.transform !== prev);
+  }, transformAtInput, { timeout: 600 });
+  await input.fill('');
+  await fateMotion.click();
+  assert.equal(await fateMotion.innerText(),'✧ 特效关');
+  assert.equal(await fateMotion.getAttribute('aria-pressed'),'false');
+  await page.locator('.fate-cloth[hidden]').waitFor({state:'attached'});
+  await fateMotion.click();
+  assert.equal(await fateMotion.innerText(),'✧ 特效开');
+  assert.equal(await fateMotion.getAttribute('aria-pressed'),'true');
+  await page.locator('.fate-cloth:not([hidden])').waitFor();
   await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
   await shot('archer');
   for (const [width,height] of [[960,600],[640,470],[1440,900]]) {
@@ -234,6 +253,7 @@ try {
   await page.locator('.fate-cloth:not([hidden])').waitFor();
   await page.evaluate(()=>window.test.setHome(false));
   await page.locator('.fate-banner').waitFor();
+  assert.equal(await page.locator('.fate-banner .fate-motion').innerText(),'✧ 特效开');
   assert.equal(await page.locator('.fate-cloth').count(),0);
   await shot('archer-chat');
   await page.evaluate(()=>window.test.setHome(true));
