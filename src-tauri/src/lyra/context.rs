@@ -342,8 +342,11 @@ impl ContextWindow {
                 .then(|| message["builtinSkillsAfter"].as_object()).flatten()
                 .map(|map| map.values().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n"));
             out.push(message);
-            if let Some(skills) = skills {
-                crate::lyra::prompt::attach_dynamic(&mut out, &skills);
+            if let Some(skills) = skills.filter(|s| !s.is_empty()) {
+                // Projection only. Claude needs to distinguish this from real user
+                // input and cwd reminders even when their text happens to match.
+                out.push(json!({"role":"user", "builtinSkillSnapshot":true,
+                    "content":[{"type":"text", "text":skills}]}));
             }
             if let Some(dynamic) = after {
                 crate::lyra::prompt::attach_dynamic(&mut out, &dynamic);

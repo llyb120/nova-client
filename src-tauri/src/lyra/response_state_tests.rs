@@ -675,6 +675,13 @@ async fn builtin_skill_wire_and_rollout() {
             }
             // Anthropic moves its cache breakpoints as the tail grows.
             if api == "anthropic-messages" {
+                if matches!(i, 3 | 5) {
+                    let blocks = messages.last().unwrap()["content"].as_array().unwrap();
+                    assert_eq!(blocks.len(), 1);
+                    assert_eq!(blocks[0]["type"], "tool_result");
+                    assert_eq!(blocks[0]["tool_use_id"], format!("call_{}", i - 1));
+                    assert!(blocks[0]["content"][1]["text"].as_str().unwrap().starts_with("[Nova built-in skill:"));
+                }
                 for msg in &mut messages {
                     for block in msg["content"].as_array_mut().unwrap() {
                         block.as_object_mut().unwrap().remove("cache_control");
@@ -713,4 +720,63 @@ async fn builtin_skill_activation_keeps_responses_checkpoint() {
     assert_eq!(delta.len(), 2);
     assert_eq!(delta[0]["type"], "function_call_output");
     assert!(delta[1].to_string().contains("Nova built-in skill: chrome"));
+}
+
+#[tokio::test]
+async fn builtin_skill_claude_keeps_signed_thinking_parallel_results_and_images() {
+    use crate::lyra::{builtin_skill, context::ContextWindow, tools::tool_set};
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tool_set(false, false, false);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let context = ContextWindow::ephemeral(0, 0);
+    for ephemeral in [false, true] {
+        // Capture otherwise identical requests with and without an activation.
+        let (url, captured) = server(vec![(400, r#"{"error":"fixture"}"#.into()); 2]).await;
+        let mut model = test_model("anthropic-messages");
+        model.base_url = url;
+        if ephemeral {
+            model.extra_options.insert("visualWireMode".into(), json!("ephemeral_tail"));
+        }
+        let mut history = vec![user("inspect both tabs"), json!({
+            "role":"assistant","api":model.api,"model":model.id,"provider":model.provider,
+            "content":[
+                {"type":"thinking","thinking":"inspect","thinkingSignature":"sig"},
+                {"type":"thinking","thinkingSignature":"opaque","redacted":true},
+                {"type":"toolCall","id":"c1","name":"browser_view","arguments":{"tab":"H1"}},
+                {"type":"toolCall","id":"c2","name":"browser_view","arguments":{"tab":"H2"}}
+            ]
+        })];
+        for i in 1..=2 {
+            let path = dir.path().join(format!("{i}.png"));
+            xcap::image::RgbaImage::from_pixel(2, 2, xcap::image::Rgba([i, 0, 0, 255])).save(&path).unwrap();
+            history.push(json!({"role":"toolResult","toolName":"browser_view","toolCallId":format!("c{i}"),
+                "content":[{"type":"text","text":format!("view {i}")}],
+                "details":{"images":[{"frameStream":format!("H{i}:vp"),"path":path,"pixelWidth":2,"pixelHeight":2}]}}));
+        }
+        for activate in [false, true] {
+            if activate { builtin_skill::attach(&tools, &[], &mut history[2..]); }
+            let sent = context.prompt_view(&history);
+            let result = stream_chat(&client, &model, "fixture", None, "sys", &sent, &tools,
+                Some("claude-skill-batch"), None, &Arc::new(AtomicBool::new(false)), &mut |_| {}).await;
+            assert!(result.unwrap_err().contains("400"));
+        }
+        let mut bodies = captured.await.unwrap();
+        let messages = bodies[1]["messages"].as_array_mut().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["content"][0], json!({"type":"thinking","thinking":"inspect","signature":"sig"}));
+        assert_eq!(messages[1]["content"][1], json!({"type":"redacted_thinking","data":"opaque"}));
+        let blocks = messages[2]["content"].as_array_mut().unwrap();
+        assert_eq!(blocks[0]["tool_use_id"], "c1");
+        assert_eq!(blocks[1]["tool_use_id"], "c2");
+        assert_eq!(blocks[2..].iter().filter(|b| b["type"] == "image").count(), 2);
+        if ephemeral {
+            assert!(blocks[1]["cache_control"].is_object());
+            assert!(!blocks[2..].iter().any(|b| b["cache_control"].is_object()));
+        }
+        let extra = blocks[1]["content"].as_array_mut().unwrap().pop().unwrap();
+        assert_eq!(extra["text"], history[3]["builtinSkillsAfter"]["chrome"]);
+        assert!(extra["text"].as_str().unwrap().contains("containerSelector"));
+        // Only the extra nested block may differ, including cache placement and image captions.
+        assert_eq!(bodies[0], bodies[1]);
+    }
 }

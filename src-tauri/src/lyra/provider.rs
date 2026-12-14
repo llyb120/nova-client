@@ -3306,6 +3306,16 @@ fn unsigned_thinking(messages: &[Value]) -> Vec<Value> {
     messages
 }
 
+// Skill snapshots follow the last result of their batch in the shared view.
+// In Messages they must stay inside that result to continue signed thinking.
+fn anthropic_skill_snapshot(message: &Value) -> Option<&str> {
+    if message["builtinSkillSnapshot"] == true && message["role"] == "user" {
+        message["content"][0]["text"].as_str()
+    } else {
+        None
+    }
+}
+
 fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
     let mut attachment_budget = super::attachments::REQUEST_BYTES;
     let mut out: Vec<Value> = Vec::new();
@@ -3318,6 +3328,7 @@ fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
         }
     };
     for (index, message) in messages.iter().enumerate() {
+        if anthropic_skill_snapshot(message).is_some() { continue; }
         if message.get("role").and_then(Value::as_str) != Some("toolResult") {
             flush(&mut out, &mut screenshots);
         }
@@ -3405,10 +3416,16 @@ fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
             Some("toolResult") => {
                 let is_error = message.get("isError").and_then(Value::as_bool) == Some(true);
                 let (text, images) = tool_result_parts(message, model, &embeds[index]);
+                // Append after output clamping. Keep the original observation,
+                // error flag and tool_use_id intact, ahead of all screenshots.
+                let mut result = vec![json!({"type":"text", "text":text})];
+                if let Some(skills) = messages.get(index + 1).and_then(anthropic_skill_snapshot) {
+                    result.push(json!({"type":"text", "text":skills}));
+                }
                 let block = json!({
                     "type": "tool_result",
                     "tool_use_id": replay_tool_id(message.get("toolCallId").and_then(Value::as_str).unwrap_or_default()),
-                    "content": [{ "type": "text", "text": text }],
+                    "content": result,
                     "is_error": is_error,
                 });
                 match out.last_mut().and_then(|m| m["content"].as_array_mut()) {
@@ -3454,7 +3471,12 @@ fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
         }
     }
     flush(&mut out, &mut screenshots);
-    let tail_items = ephemeral_visual_window_items(messages, model);
+    // A projection after a screenshot does not make the latest batch historical.
+    let visual_history = match messages.split_last() {
+        Some((last, rest)) if anthropic_skill_snapshot(last).is_some() => rest,
+        _ => messages,
+    };
+    let tail_items = ephemeral_visual_window_items(visual_history, model);
     if !tail_items.is_empty() {
         let mut tail_blocks = Vec::new();
         for (header, images) in tail_items {
@@ -3593,7 +3615,7 @@ fn anthropic_body(
                     let mut ucount = 0usize;
                     for idx in 0..mi {
                         let role = messages[idx]["role"].as_str();
-                        if role == Some("user")
+                        if (role == Some("user") && anthropic_skill_snapshot(&messages[idx]).is_none())
                             || (role == Some("toolResult")
                                 && (idx == 0 || messages[idx - 1]["role"] != "toolResult"))
                         {
