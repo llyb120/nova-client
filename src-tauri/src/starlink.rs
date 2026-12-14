@@ -671,11 +671,47 @@ struct EventSub {
     event_id: tauri::EventId,
 }
 
+/// 确实由 `register_channel` 分配过、随后被移除的合成 channel。
+/// 只有这些 ID 的残留帧该被吞掉：本机 `new Channel()` 的随机 u32 有一半 ≥ `SYNTHETIC_CHANNEL_BASE`，
+/// 绝不能因为高位就当成远端 channel 拦下（否则本机终端会白屏）。
+#[derive(Default)]
+struct RetiredChannels {
+    set: HashSet<u32>,
+    order: std::collections::VecDeque<u32>,
+}
+
+impl RetiredChannels {
+    const LIMIT: usize = 4096;
+
+    fn insert(&mut self, id: u32) {
+        if !self.set.insert(id) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > Self::LIMIT {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: u32) {
+        if self.set.remove(&id) {
+            self.order.retain(|item| *item != id);
+        }
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.set.contains(&id)
+    }
+}
+
 pub struct StarlinkHost {
     conn: Mutex<Option<HostConn>>,
     notify: tokio::sync::Notify,
     status: Mutex<HostStatus>,
     channels: Mutex<HashMap<u32, ChannelBinding>>,
+    retired_channels: Mutex<RetiredChannels>,
     events: Mutex<HashMap<String, EventSub>>,
     clients: Mutex<HashSet<String>>,
     next_channel: AtomicU32,
@@ -688,6 +724,7 @@ impl StarlinkHost {
             notify: tokio::sync::Notify::new(),
             status: Mutex::new(HostStatus::default()),
             channels: Mutex::new(HashMap::new()),
+            retired_channels: Mutex::new(RetiredChannels::default()),
             events: Mutex::new(HashMap::new()),
             clients: Mutex::new(HashSet::new()),
             next_channel: AtomicU32::new(SYNTHETIC_CHANNEL_BASE),
@@ -765,6 +802,8 @@ impl StarlinkHost {
 
     fn register_channel(&self, client_id: &str, client_cb: u32) -> u32 {
         let synthetic = self.next_channel.fetch_add(1, Ordering::Relaxed);
+        // 极端回绕下该 ID 可能曾退役过：重新启用前先从退役表移除。
+        self.retired_channels.lock().unwrap().remove(synthetic);
         self.channels.lock().unwrap().insert(
             synthetic,
             ChannelBinding {
@@ -775,7 +814,23 @@ impl StarlinkHost {
         synthetic
     }
 
-    /// `Builder::channel_interceptor`：命中合成 id 就把消息推回发起方，返回 true 表示已消费。
+    /// 记录退役的合成 channel（必须在 `detach_by_channel_ids` 之前调用）。
+    fn remember_retired(&self, dropped: &[u32]) {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut retired = self.retired_channels.lock().unwrap();
+        for id in dropped {
+            retired.insert(*id);
+        }
+    }
+
+    /// 精确判断某 Channel ID 是否属于当前活跃的远端合成 channel。
+    pub fn is_remote_channel(&self, id: u32) -> bool {
+        self.channels.lock().unwrap().contains_key(&id)
+    }
+
+    /// `Builder::channel_interceptor`：命中活跃合成 id 就推回发起方，命中退役合成 id 就吞掉。
     pub fn intercept_channel(&self, callback: CallbackFn, index: usize, body: &InvokeResponseBody) -> bool {
         if callback.0 < SYNTHETIC_CHANNEL_BASE {
             return false;
@@ -785,8 +840,8 @@ impl StarlinkHost {
                 client_id: binding.client_id.clone(),
                 client_cb: binding.client_cb,
             },
-            // 已断开的远端客户端残留帧：吞掉，绝不回落到本机 webview。
-            None => return true,
+            // 只有确实退役的远端合成 channel 才吞掉；本机随机高位 Channel 一律放行。
+            None => return self.retired_channels.lock().unwrap().contains(callback.0),
         };
         let mut frame = json!({
             "op": "channel",
@@ -828,15 +883,21 @@ impl StarlinkHost {
             clients.len()
         };
         let dropped: Vec<u32> = {
-            let mut channels = self.channels.lock().unwrap();
-            let dropped: Vec<u32> = channels
+            let channels = self.channels.lock().unwrap();
+            channels
                 .iter()
                 .filter(|(_, binding)| binding.client_id == client_id)
                 .map(|(id, _)| *id)
-                .collect();
-            channels.retain(|_, binding| binding.client_id != client_id);
-            dropped
+                .collect()
         };
+        // 先记退役再移除：否则这段窗口里到达的残留帧会回落到本机 webview。
+        self.remember_retired(&dropped);
+        if !dropped.is_empty() {
+            self.channels
+                .lock()
+                .unwrap()
+                .retain(|_, binding| binding.client_id != client_id);
+        }
         // 远端断开只解绑终端视图订阅，`agy --resume` 进程继续在目标机跑。
         // 退出阶段状态可能已释放，用 try_state 避免后台任务 panic。
         if let Some(terminals) = app.try_state::<crate::workspace_terminal::TerminalManager>() {
@@ -948,11 +1009,12 @@ impl StarlinkHost {
         *self.conn.lock().unwrap() = None;
         self.clients.lock().unwrap().clear();
         let dropped: Vec<u32> = {
-            let mut channels = self.channels.lock().unwrap();
-            let dropped: Vec<u32> = channels.keys().copied().collect();
-            channels.clear();
-            dropped
+            let channels = self.channels.lock().unwrap();
+            channels.keys().copied().collect()
         };
+        // 先记退役再清空：消除“已离开 channels、尚未进入退役表”的窗口。
+        self.remember_retired(&dropped);
+        self.channels.lock().unwrap().clear();
         if let Some(terminals) = app.try_state::<crate::workspace_terminal::TerminalManager>() {
             terminals.detach_by_channel_ids(&dropped);
         }
@@ -1446,6 +1508,11 @@ pub async fn starlink_connect(app: AppHandle, server: String, token: String) -> 
     }
     let client = app.state::<StarlinkState>().client.clone();
     let status = client.connect(&app, server.clone(), token).await?;
+    // 马上要 reload 切入目标机：先把本机 PTY 上的旧本机视图摘干净，
+    // 否则旧 webview 的僵尸订阅者会占着 primary 并卡死本机读线程。
+    if let Some(terminals) = app.try_state::<crate::workspace_terminal::TerminalManager>() {
+        terminals.detach_local_viewers();
+    }
     // 记住中转地址：与本机 relay_server 相同时不必单独存（空 = 回退 relay_server）。
     let updated = {
         let state = app.state::<crate::AppState>();
@@ -1667,13 +1734,52 @@ mod tests {
     }
 
     #[test]
-    fn stale_synthetic_channel_frames_are_swallowed() {
+    fn intercept_channel_never_swallows_local_high_bit_channels() {
         let host = StarlinkHost::new();
-        // 远端客户端断开后残留的合成 channel：必须吞掉，不能回落到本机 webview。
-        let stale = CallbackFn(SYNTHETIC_CHANNEL_BASE + 9);
-        assert!(host.intercept_channel(stale, 0, &InvokeResponseBody::Json("{}".into())));
-        // 本机 channel 不受影响。
-        assert!(!host.intercept_channel(CallbackFn(17), 0, &InvokeResponseBody::Json("{}".into())));
+        // 回归保护：本机 `new Channel()` 的随机 u32 有一半落在高位段，
+        // 它们从未经 register_channel 分配，必须一律放行（否则本机终端白屏）。
+        for id in [SYNTHETIC_CHANNEL_BASE + 99_999, 0xFFFF_1234, 17] {
+            assert!(
+                !host.intercept_channel(CallbackFn(id), 0, &InvokeResponseBody::Json("{}".into())),
+                "本机 channel {id:#x} 被误吞"
+            );
+            assert!(!host.is_remote_channel(id));
+        }
+    }
+
+    #[test]
+    fn retired_synthetic_channels_are_swallowed_but_not_reported_remote() {
+        let host = StarlinkHost::new();
+        let active = host.register_channel("client-a", 17);
+        assert_eq!(active, SYNTHETIC_CHANNEL_BASE);
+        assert!(host.is_remote_channel(active));
+        assert!(host.intercept_channel(
+            CallbackFn(active),
+            0,
+            &InvokeResponseBody::Json("{}".into())
+        ));
+        // 模拟客户端断开：移入退役表后到达的残留帧应被吞掉。
+        let dropped: Vec<u32> = {
+            let mut channels = host.channels.lock().unwrap();
+            let dropped: Vec<u32> = channels.keys().copied().collect();
+            channels.clear();
+            dropped
+        };
+        host.remember_retired(&dropped);
+        assert!(!host.is_remote_channel(active));
+        assert!(host.intercept_channel(
+            CallbackFn(active),
+            0,
+            &InvokeResponseBody::Json("{}".into())
+        ));
+
+        // 退役表有上限，超限 FIFO 淘汰后不应再拦截。
+        let mut retired = RetiredChannels::default();
+        for offset in 0..(RetiredChannels::LIMIT as u32 + 8) {
+            retired.insert(SYNTHETIC_CHANNEL_BASE + offset);
+        }
+        assert!(!retired.contains(SYNTHETIC_CHANNEL_BASE));
+        assert!(retired.contains(SYNTHETIC_CHANNEL_BASE + 8));
     }
 
     #[test]

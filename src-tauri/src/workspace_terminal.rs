@@ -10,7 +10,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Condvar, Mutex, OnceLock,
     },
 };
@@ -66,6 +66,8 @@ pub enum TerminalEvent {
 struct OutputSubscriber {
     viewer_id: u64,
     channel_id: Option<u32>,
+    /// 远端（Starlink 客户端）视图：本机只有一个 main webview，新本机视图可以顶掉旧本机视图。
+    is_remote: bool,
     pending: usize,
     send: Box<dyn Fn(TerminalEvent) -> Result<(), String> + Send + Sync>,
 }
@@ -104,6 +106,8 @@ pub(crate) struct Session {
     output: Mutex<OutputHub>,
     ready: Condvar,
     size: Mutex<(u16, u16)>,
+    /// 防并发重复 nudge（`terminal_redraw`）。
+    redrawing: AtomicBool,
 }
 impl Session {
     pub(crate) fn is_codex(&self) -> bool {
@@ -182,11 +186,23 @@ impl Session {
         &self,
         session_id: &str,
         channel_id: Option<u32>,
+        is_remote: bool,
         send: Box<dyn Fn(TerminalEvent) -> Result<(), String> + Send + Sync>,
     ) -> Result<(u64, bool), String> {
         let mut hub = self.output.lock().unwrap_or_else(|e| e.into_inner());
         if hub.closed {
             return Err("终端已退出".into());
+        }
+        if !is_remote {
+            // 本机只有一个 main webview：F5 / 切入或退出 Starlink 的重载可能留下
+            // 永远收不到回调的僵尸本地视图，它占着 primary 且 pending 满了会卡死读线程。
+            let removed_primary = hub.subscribers.first().is_some_and(|sub| !sub.is_remote);
+            hub.subscribers.retain(|sub| sub.is_remote);
+            if removed_primary {
+                if let Some(next) = hub.subscribers.first() {
+                    let _ = (next.send)(TerminalEvent::Role { primary: true });
+                }
+            }
         }
         let viewer_id = hub.next_viewer_id;
         hub.next_viewer_id = hub.next_viewer_id.saturating_add(1);
@@ -207,10 +223,16 @@ impl Session {
                     data: chunk.to_vec(),
                 })?;
             }
+            // 环形截断可能把某个 OSC/DCS/APC 或多行同步输出块切在半截：补一帧极短的
+            // 复位序列，否则新 xterm 解析器会一直卡在未闭合状态。
+            send(TerminalEvent::Replay {
+                data: b"\x1b\\\x1b[?2026l\x1b[0m".to_vec(),
+            })?;
         }
         hub.subscribers.push(OutputSubscriber {
             viewer_id,
             channel_id,
+            is_remote,
             pending: 0,
             send,
         });
@@ -464,6 +486,19 @@ impl TerminalManager {
     pub fn detach_viewer(&self, id: &str, viewer_id: u64) -> Result<(), String> {
         self.get(id)?.detach_viewer(viewer_id);
         Ok(())
+    }
+    /// 切入 Starlink / 重载前摘掉本机遗留视图：旧 webview 即将消失，不能再占着 primary。
+    pub fn detach_local_viewers(&self) {
+        let sessions: Vec<Arc<Session>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for session in sessions {
+            session.detach_matching(|sub| !sub.is_remote);
+        }
     }
     pub fn is_thread_running(&self, thread_id: &str) -> bool {
         let states = self.agy_states.lock().unwrap_or_else(|e| e.into_inner());
@@ -867,6 +902,12 @@ pub(crate) fn require_main(webview: &Webview) -> Result<(), String> {
     }
     Ok(())
 }
+/// 该 Channel 是否属于 Starlink 远端客户端（而不是本机 main webview）。
+fn is_remote_channel(app: &AppHandle, channel_id: u32) -> bool {
+    app.try_state::<crate::starlink::StarlinkState>()
+        .is_some_and(|state| state.host.is_remote_channel(channel_id))
+}
+
 fn size(cols: u16, rows: u16) -> Result<PtySize, String> {
     if !(1..=1000).contains(&cols) || !(1..=1000).contains(&rows) {
         return Err("终端尺寸必须为 1–1000 行/列".into());
@@ -6184,7 +6225,19 @@ fn start<F>(
 where
     F: Fn(TerminalEvent) -> Result<(), String> + Send + Sync + 'static,
 {
-    start_with_kind(manager, id, thread_id, None, false, command, size, None, send)
+    start_with_kind(manager, id, thread_id, None, false, command, size, None, false, send)
+}
+
+/// 回放缓冲裁剪：超限时从队首丢弃，并跳过残缺的 UTF-8 续字节，保证新视图从完整字符开始。
+fn trim_replay(replay: &mut VecDeque<u8>) {
+    let excess = replay.len().saturating_sub(REPLAY_BUFFER_BYTES);
+    if excess == 0 {
+        return;
+    }
+    replay.drain(..excess);
+    while replay.front().is_some_and(|byte| (*byte & 0xC0) == 0x80) {
+        replay.pop_front();
+    }
 }
 
 fn start_with_kind<F>(
@@ -6196,6 +6249,7 @@ fn start_with_kind<F>(
     command: CommandBuilder,
     size: PtySize,
     channel_id: Option<u32>,
+    is_remote: bool,
     send: F,
 ) -> Result<(), String>
 where
@@ -6236,11 +6290,12 @@ where
         output: Mutex::new(OutputHub::default()),
         ready: Condvar::new(),
         size: Mutex::new((size.cols, size.rows)),
+        redrawing: AtomicBool::new(false),
     });
     sessions.insert(id.clone(), session.clone());
     drop(sessions);
     // 首视图必须在读线程启动前接上：`WindowsPty` 要先于任何输出送达前端。
-    if let Err(error) = session.attach(&id, channel_id, Box::new(send)) {
+    if let Err(error) = session.attach(&id, channel_id, is_remote, Box::new(send)) {
         session.stop();
         let _ = child.wait();
         manager.close(&id)?;
@@ -6297,10 +6352,7 @@ where
                             continue;
                         }
                         hub.replay.extend(buffer[..count].iter().copied());
-                        let excess = hub.replay.len().saturating_sub(REPLAY_BUFFER_BYTES);
-                        if excess > 0 {
-                            hub.replay.drain(..excess);
-                        }
+                        trim_replay(&mut hub.replay);
                         let multi = hub.subscribers.len() > 1;
                         let mut removed = false;
                         let mut index = 0;
@@ -6408,6 +6460,7 @@ pub async fn terminal_create(
     uuid::Uuid::parse_str(&id).map_err(|_| "无效的终端标识")?;
     let size = size(cols, rows)?;
     let channel_id = Some(on_event.id());
+    let is_remote = is_remote_channel(&app, on_event.id());
     // 同一 thread 的创建串行化；已有存活 PTY 时只接上新视图，绝不重复拉起 `agy --resume`。
     let _create_guard = match thread_id.as_deref() {
         Some(tid) => Some(manager.lock_thread_create(tid).await),
@@ -6421,6 +6474,7 @@ pub async fn terminal_create(
             if let Ok((viewer_id, primary)) = existing_session.attach(
                 &target,
                 Some(viewer.id()),
+                is_remote,
                 Box::new(move |event| viewer.send(event).map_err(|e| e.to_string())),
             ) {
                 return Ok(TerminalCreateResult {
@@ -6688,6 +6742,7 @@ pub async fn terminal_create(
                 command,
                 size,
                 channel_id,
+                is_remote,
                 move |event| on_event.send(event).map_err(|e| e.to_string()),
             )
         })
@@ -6774,6 +6829,7 @@ pub async fn terminal_create(
                 command,
                 size,
                 channel_id,
+                is_remote,
                 move |event| on_event.send(event).map_err(|e| e.to_string()),
             )
         })
@@ -6968,6 +7024,7 @@ pub async fn terminal_create(
             command,
             size,
             channel_id,
+            is_remote,
             move |event| on_event.send(event).map_err(|e| e.to_string()),
         )
     })
@@ -7101,6 +7158,7 @@ pub fn terminal_ack(
 /// 把另一次前端（如 Starlink 重连、第二个窗口）接到已在运行的 PTY 上并回放历史输出。
 #[tauri::command]
 pub async fn terminal_attach(
+    app: AppHandle,
     webview: Webview,
     manager: State<'_, TerminalManager>,
     id: String,
@@ -7113,10 +7171,12 @@ pub async fn terminal_attach(
     let cli_kind = session.cli_kind.map(TerminalCliKind::as_str);
     let session_id = id.clone();
     let channel_id = Some(on_event.id());
+    let is_remote = is_remote_channel(&app, on_event.id());
     let (viewer_id, primary) = tauri::async_runtime::spawn_blocking(move || {
         session.attach(
             &session_id,
             channel_id,
+            is_remote,
             Box::new(move |event| on_event.send(event).map_err(|e| e.to_string())),
         )
     })
@@ -7150,6 +7210,94 @@ pub async fn terminal_detach(
     .map_err(|e| e.to_string())?;
     Ok(())
 }
+/// 让 TUI 立刻全屏重绘：临时改一列（或一行）尺寸再恢复，只发 SIGWINCH / ConPTY RerenderAll。
+/// 绝不把临时尺寸写回 `session.size`：那是真实终端尺寸。
+#[tauri::command]
+pub async fn terminal_redraw(
+    webview: Webview,
+    manager: State<'_, TerminalManager>,
+    id: String,
+) -> Result<(), String> {
+    require_main(&webview)?;
+    let session = match manager.get(&id) {
+        Ok(session) => session,
+        Err(_) => return Ok(()),
+    };
+    if session.is_closed() {
+        return Ok(());
+    }
+    if session
+        .redrawing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let guard = RedrawGuard(session);
+    let (cols, rows) = guard.0.current_size();
+    if cols < 2 && rows < 2 {
+        return Ok(());
+    }
+    let (nudge_cols, nudge_rows) = if rows > 2 {
+        (cols, rows - 1)
+    } else if cols > 2 {
+        (cols - 1, rows)
+    } else {
+        (cols + 1, rows)
+    };
+    let live = guard.0.clone();
+    let nudged = tauri::async_runtime::spawn_blocking(move || {
+        live.master
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .ok_or_else(|| "终端已退出".to_string())?
+            .resize(PtySize {
+                cols: nudge_cols,
+                rows: nudge_rows,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if nudged.is_err() {
+        return Ok(());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // 期间发生过真实 resize 或进程已退出，就不要用旧尺寸覆盖回去。
+    if guard.0.is_closed() || guard.0.current_size() != (cols, rows) {
+        return Ok(());
+    }
+    let live = guard.0.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        live.master
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .ok_or_else(|| "终端已退出".to_string())?
+            .resize(PtySize {
+                cols,
+                rows,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    Ok(())
+}
+
+/// 无论中途成功、失败还是提前返回，都释放 `redrawing` 标记。
+struct RedrawGuard(Arc<Session>);
+
+impl Drop for RedrawGuard {
+    fn drop(&mut self) {
+        self.0.redrawing.store(false, Ordering::Release);
+    }
+}
+
 #[tauri::command]
 pub async fn terminal_close(
     webview: Webview,
@@ -9554,6 +9702,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             .attach(
                 &id,
                 Some(7),
+                true,
                 Box::new(move |event| tx2.send(event).map_err(|e| e.to_string())),
             )
             .unwrap();
@@ -9619,6 +9768,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             .attach(
                 &id,
                 Some(4242),
+                true,
                 Box::new(move |event| match event {
                     // 写失败只该摘掉这个视图本身。
                     TerminalEvent::Data { .. } => Err("boom".into()),
@@ -9643,6 +9793,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             .attach(
                 &id,
                 Some(7777),
+                true,
                 Box::new(move |event| tx3.send(event).map_err(|e| e.to_string())),
             )
             .unwrap();
@@ -9656,6 +9807,109 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
 
         manager.close(&id).unwrap();
         let _ = collect_events(&manager, &id, &rx);
+    }
+
+    #[test]
+    fn attaching_a_local_viewer_replaces_the_stale_local_view_and_stays_primary() {
+        let (manager, id, _rx) = spawn_shell(None);
+        let session = manager.get(&id).unwrap();
+        assert_eq!(session.output.lock().unwrap().subscribers[0].viewer_id, 1);
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        let (viewer_id, primary) = session
+            .attach(
+                &id,
+                Some(11),
+                false,
+                Box::new(move |event| tx2.send(event).map_err(|e| e.to_string())),
+            )
+            .unwrap();
+        assert_eq!(viewer_id, 2);
+        assert!(primary, "旧本机僵尸视图必须先被顶掉，新本机视图直接是主视图");
+        let hub = session.output.lock().unwrap();
+        assert_eq!(hub.subscribers.len(), 1);
+        assert_eq!(hub.subscribers[0].viewer_id, 2);
+        assert!(!hub.subscribers[0].is_remote);
+        drop(hub);
+        manager.close(&id).unwrap();
+    }
+
+    #[test]
+    fn detach_local_viewers_promotes_remote_viewer_and_keeps_the_pty() {
+        let (manager, id, _rx) = spawn_shell(None);
+        let session = manager.get(&id).unwrap();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let (remote, primary) = session
+            .attach(
+                &id,
+                Some(4242),
+                true,
+                Box::new(move |event| tx2.send(event).map_err(|e| e.to_string())),
+            )
+            .unwrap();
+        assert!(!primary, "本机视图还在时远端视图只能是次级");
+        manager.detach_local_viewers();
+        {
+            let hub = session.output.lock().unwrap();
+            assert_eq!(hub.subscribers.len(), 1);
+            assert_eq!(hub.subscribers[0].viewer_id, remote);
+            assert!(hub.subscribers[0].is_remote);
+        }
+        assert!(!session.is_closed(), "解绑本机视图不得关闭 PTY");
+        let mut promoted = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !promoted && std::time::Instant::now() < deadline {
+            if let Ok(TerminalEvent::Role { primary }) =
+                rx2.recv_timeout(std::time::Duration::from_millis(200))
+            {
+                promoted = primary;
+            }
+        }
+        assert!(promoted, "剩余的远端视图必须收到 Role{{primary: true}}");
+        manager.close(&id).unwrap();
+    }
+
+    #[test]
+    fn replay_trim_keeps_utf8_boundaries_and_attach_ends_with_parser_reset() {
+        const RESET: &[u8] = b"\x1b\\\x1b[?2026l\x1b[0m";
+        let mut replay = VecDeque::new();
+        replay.extend([0xE4, 0xB8, 0xAD]); // “中” 的三个字节
+        replay.extend(std::iter::repeat(0x41u8).take(REPLAY_BUFFER_BYTES - 1));
+        // 总长 = REPLAY_BUFFER_BYTES + 2：drain(..2) 后队首恰好是残缺的 0xAD
+        trim_replay(&mut replay);
+        assert_eq!(replay.len(), REPLAY_BUFFER_BYTES - 1);
+        assert_eq!(replay.front(), Some(&0x41), "截断后必须越过残缺的 UTF-8 续字节");
+
+        let (manager, id, rx) = spawn_shell(None);
+        let session = manager.get(&id).unwrap();
+        session.write_bytes(b"echo nova-replay-reset\r").unwrap();
+        recv_text(&session, &rx, "nova-replay-reset", std::time::Duration::from_secs(20));
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        session
+            .attach(
+                &id,
+                Some(9),
+                true,
+                Box::new(move |event| tx2.send(event).map_err(|e| e.to_string())),
+            )
+            .unwrap();
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !frames.iter().any(|frame| frame.as_slice() == RESET) {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            if let Ok(TerminalEvent::Replay { data }) =
+                rx2.recv_timeout(std::time::Duration::from_millis(200))
+            {
+                frames.push(data);
+            }
+        }
+        assert_eq!(
+            frames.last().map(Vec::as_slice),
+            Some(RESET),
+            "回放末尾必须是解析器复位序列"
+        );
+        manager.close(&id).unwrap();
     }
 
     #[test]
@@ -10299,6 +10553,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             command,
             size(80, 24).unwrap(),
             None,
+            false,
             move |ev| tx.send(ev).map_err(|e| e.to_string()),
         )
         .unwrap();

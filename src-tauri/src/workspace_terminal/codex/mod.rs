@@ -727,6 +727,7 @@ pub(super) async fn launch(
     }
 
     let channel_id = Some(channel.id());
+    let is_remote = super::is_remote_channel(&app, channel.id());
     let (m, sid, thread, out) = (manager.clone(), id.clone(), tid.clone(), channel.clone());
     tauri::async_runtime::spawn_blocking(move || {
         start_with_kind(
@@ -738,6 +739,7 @@ pub(super) async fn launch(
             tui,
             size,
             channel_id,
+            is_remote,
             move |event| out.send(event).map_err(|e| e.to_string()),
         )
     })

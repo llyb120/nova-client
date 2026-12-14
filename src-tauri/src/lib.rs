@@ -6110,6 +6110,7 @@ pub fn run() {
             workspace_terminal::terminal_ack,
             workspace_terminal::terminal_attach,
             workspace_terminal::terminal_detach,
+            workspace_terminal::terminal_redraw,
             workspace_terminal::terminal_close,
             workspace_terminal::terminal_runtime_snapshot,
             workspace_terminal::get_agy_terminal_prompts,

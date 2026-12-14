@@ -66,6 +66,8 @@ export function isStarlinkActive(): boolean {
 
 const reconnectHandlers = new Set<() => void>();
 
+let starlinkReloading = false;
+
 /**
  * 断线重连恢复后回调：重连期间漏掉的事件（事件订阅、文件列表、会话增量）需要主动补。
  * 只在「之前不是 connected、现在变成 connected」时触发，首次连接不算。
@@ -104,6 +106,8 @@ export async function refreshStarlinkStatus(): Promise<StarlinkStatus> {
 export async function connectStarlink(server: string, token: string): Promise<StarlinkStatus> {
   const status = await invoke<StarlinkStatus>("starlink_connect", { server, token });
   setStarlinkStatus({ ...EMPTY_STATUS, ...status, host: { ...EMPTY_HOST, ...status.host } });
+  // 即将切到目标机：pagehide 不得再向目标机（或本机旧视图）发 close/detach。
+  starlinkReloading = true;
   window.location.reload();
   return status;
 }
@@ -111,8 +115,15 @@ export async function connectStarlink(server: string, token: string): Promise<St
 export async function disconnectStarlink(): Promise<StarlinkStatus> {
   const status = await invoke<StarlinkStatus>("starlink_disconnect");
   setStarlinkStatus({ ...EMPTY_STATUS, ...status, host: { ...EMPTY_HOST, ...status.host } });
+  // 重连回本机：目标机侧的频道已由 drop_client 解绑，本机旧视图交给新页面接管。
+  starlinkReloading = true;
   window.location.reload();
   return status;
+}
+
+/** `location.reload()` 前的瞬间标记：此时 pagehide 不得再发任何跨机终端 RPC。 */
+export function isStarlinkReloading(): boolean {
+  return starlinkReloading;
 }
 
 /** 本机是否允许被其他 Nova 接入；命令已落盘，回值里带最新状态。 */
