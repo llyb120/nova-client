@@ -102,11 +102,7 @@ fn trim_browser_dom(messages: &mut [Value]) {
                 let key = format!("browser:{tab}");
                 buckets.entry(key).or_default().push((mi, pi, true, prefix.len(), result));
             } else {
-                let has_controls = result["tree_markdown"].is_string()
-                    || result["tree_diff"].is_string()
-                    || result["elements"].is_string()
-                    || result["elements"].as_array().is_some_and(|a| !a.is_empty())
-                    || result["observations"].as_array().is_some_and(|a| !a.is_empty())
+                let has_controls = result["elements"].is_string()
                     || result["items"].as_array().is_some_and(|a| !a.is_empty());
                 if !has_controls { continue; }
                 let stream = result["images"]
@@ -115,12 +111,7 @@ fn trim_browser_dom(messages: &mut [Value]) {
                     .and_then(|i| i["frameStream"].as_str().or_else(|| i["imageId"].as_str()))
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| {
-                        result["window_id"]
-                            .as_u64()
-                            .or_else(|| result["windowId"].as_u64())
-                            .map(|w| format!("window-{w}"))
-                    })
+                    .or_else(|| result["windowId"].as_u64().map(|w| format!("window-{w}")))
                     .unwrap_or_else(|| "desktop".to_string());
                 buckets.entry(format!("jianlai:{stream}")).or_default().push((mi, pi, false, prefix.len(), result));
             }
@@ -140,10 +131,7 @@ fn trim_browser_dom(messages: &mut [Value]) {
                 result["domOmitted"] = json!("[DOM 已裁剪] 历史观察正文已省略。");
             } else {
                 if let Some(obj) = result.as_object_mut() {
-                    obj.remove("tree_markdown");
-                    obj.remove("tree_diff");
                     obj.remove("elements");
-                    obj.remove("observations");
                     obj.remove("items");
                 }
                 result["elementsOmitted"] = json!("[控件清单已裁剪] 历史桌面控件列表已省略。");
@@ -156,10 +144,7 @@ fn trim_browser_dom(messages: &mut [Value]) {
             messages[mi]["content"][pi]["text"] = json!(updated);
             if let Some(details) = messages[mi]["details"].as_object_mut() {
                 details.remove("pages");
-                details.remove("tree_markdown");
-                details.remove("tree_diff");
                 details.remove("elements");
-                details.remove("observations");
                 details.remove("items");
                 details.remove("text");
             }
@@ -482,10 +467,10 @@ mod tests {
             "images": [{"imageId": stream, "frameStream": stream, "path": format!("{id}.jpg")}]
         });
         let mut results = vec![
-            ("get_window_state", obs("monitor-1", "s1")),
-            ("get_window_state", obs("monitor-2", "s2-other")),
-            ("run_steps", obs("monitor-1", "s2")),
-            ("click", obs("monitor-1", "s3")),
+            ("jianlai_view", obs("monitor-1", "s1")),
+            ("jianlai_view", obs("monitor-2", "s2-other")),
+            ("jianlai_act", obs("monitor-1", "s2")),
+            ("jianlai_act", obs("monitor-1", "s3")),
         ];
         let build = |items: &[(&str, Value)]| {
             let mut canonical = Vec::new();
@@ -502,7 +487,7 @@ mod tests {
 
         // Reach 9 entries on monitor-1: oldest 7 batch-evict, newest 2 and monitor-2 stay intact.
         for n in 4..=9 {
-            results.push(("run_steps", obs("monitor-1", &format!("s{n}"))));
+            results.push(("jianlai_act", obs("monitor-1", &format!("s{n}"))));
         }
         let canonical = build(&results);
         let projected = History::for_prompt(&canonical);
@@ -520,19 +505,22 @@ mod tests {
     #[test]
     fn prompt_unifies_jianlai_elements_only_and_wgc_window_stream_buckets() {
         let wgc_obs = |win_id: u64, sid: &str| json!({
-            "snapshot_id": sid,
-            "window_id": win_id,
-            "tree_markdown": format!("[1] Button \"{sid}\""),
+            "snapshotId": sid,
+            "windowId": win_id,
+            "status": "executed",
+            "elements": format!("[1] 按钮 \"{sid}\" @(324,313)"),
             "images": [{
                 "imageId": format!("window-{win_id}"),
                 "frameStream": format!("window-{win_id}"),
-                "path": format!("{sid}.png")
+                "path": format!("{sid}.jpg")
             }]
         });
         let elements_only_obs = |win_id: u64, sid: &str| json!({
-            "snapshot_id": sid,
-            "window_id": win_id,
-            "tree_markdown": format!("[1] Button \"{sid}\"")
+            "snapshotId": sid,
+            "windowId": win_id,
+            "status": "executed",
+            "feedbackMode": "elements",
+            "elements": format!("[1] 按钮 \"{sid}\" @(324,313)")
         });
         let build = |items: &[(&str, Value)]| {
             let mut canonical = Vec::new();
@@ -544,30 +532,30 @@ mod tests {
             canonical
         };
 
-        // 8 mixed turns (4 screenshot + 4 tree-only) on window_id=920184 + 1 on window_id=777 -> 0 evictions yet!
+        // 8 mixed turns (4 WGC + 4 feedback="elements") on windowId=920184 + 1 on windowId=777 -> 0 evictions yet!
         let mut seq = vec![
-            ("get_window_state", wgc_obs(920184, "w1")),
-            ("get_window_state", elements_only_obs(920184, "w2")),
-            ("get_window_state", elements_only_obs(777, "other-win")),
-            ("run_steps", wgc_obs(920184, "w3")),
-            ("click", elements_only_obs(920184, "w4")),
-            ("run_steps", wgc_obs(920184, "w5")),
-            ("click", elements_only_obs(920184, "w6")),
-            ("run_steps", wgc_obs(920184, "w7")),
-            ("click", elements_only_obs(920184, "w8")),
+            ("jianlai_view", wgc_obs(920184, "w1")),
+            ("jianlai_act", elements_only_obs(920184, "w2")),
+            ("jianlai_view", elements_only_obs(777, "other-win")),
+            ("jianlai_act", wgc_obs(920184, "w3")),
+            ("jianlai_act", elements_only_obs(920184, "w4")),
+            ("jianlai_act", wgc_obs(920184, "w5")),
+            ("jianlai_act", elements_only_obs(920184, "w6")),
+            ("jianlai_act", wgc_obs(920184, "w7")),
+            ("jianlai_act", elements_only_obs(920184, "w8")),
         ];
         let under = build(&seq);
         assert_eq!(History::for_prompt(&under), under, "8 unified window-920184 observations must perform 0 mutations");
 
-        // 9th observation on window_id=920184 triggers single stepped batch eviction of oldest 7!
-        seq.push(("get_window_state", elements_only_obs(920184, "w9")));
+        // 9th observation on windowId=920184 (via feedback="elements") triggers single stepped batch eviction of oldest 7!
+        seq.push(("jianlai_act", elements_only_obs(920184, "w9")));
         let canonical = build(&seq);
         let projected = History::for_prompt(&canonical);
         for &call_idx in &[0usize, 1, 3, 4, 5, 6, 7] {
             let mi = call_idx * 2 + 1;
             let v: Value = serde_json::from_str(projected[mi]["content"][0]["text"].as_str().unwrap()).unwrap();
             assert!(
-                v.get("tree_markdown").is_none() && v["elementsOmitted"].is_string(),
+                v.get("elements").is_none() && v["elementsOmitted"].is_string(),
                 "call_idx={call_idx} should be evicted in unified jianlai:window-920184 bucket"
             );
         }

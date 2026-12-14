@@ -452,10 +452,16 @@ fn watch_lit() {
             }
             s.generation
         };
-        // Cua Driver 接管桌面时使用其独立的 125Hz 虚拟 Agent 光标覆盖层，绝不篡改用户真实系统指针或铺满蓝光边框；
-        // 这里仅维护低级键鼠钩子（Esc 急停与人类物理介入检测），剑谱录制（recording=true）仍保留暖金边框与录制指针。
+        // 每次新的剑来调用都换好指针、重新置顶并按当前显示器布局铺满。
         if generation != shown {
             shown = generation;
+            if !CURSOR.load(Ordering::Acquire) { brand_cursor(false); }
+            if !OVERLAY_OFF.load(Ordering::Relaxed) {
+                if let Err(e) = show(app) {
+                    eprintln!("[agent-glow] {e}");
+                    if e.starts_with(FATAL) { OVERLAY_OFF.store(true, Ordering::Relaxed); }
+                }
+            }
         }
         std::thread::sleep(TICK);
     }

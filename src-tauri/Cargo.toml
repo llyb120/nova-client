@@ -25,11 +25,7 @@ chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1"
 dunce = "1"
 base64 = "0.22"
-# 剑来底层引擎：直接进程内集成 trycua/cua (MIT) cua-driver 跨平台桌面自动化运行时与 125Hz 虚拟光标引擎。
-cua-driver-contract = { path = "../crates/cua-driver/rust/crates/cua-driver-contract" }
-cua-driver-core = { path = "../crates/cua-driver/rust/crates/cua-driver-core" }
-cua-cursor-motion = { path = "../crates/cua-driver/rust/crates/cua-cursor-motion", features = ["serde"] }
-cursor-overlay = { path = "../crates/cua-driver/rust/crates/cursor-overlay" }
+enigo = "0.6.1"
 # 锁死 0.9.8：0.9.9 的 Wayland 录制器写了 SourceType::Monitor/Window（ashpd 0.14 只有 MONITOR/WINDOW），Linux CI 编译不过。
 xcap = "=0.9.8"
 # Reuse xcap's image crate for compact screenshots and Windows clipboard DIB decoding.
@@ -69,21 +65,18 @@ portable-pty = "0.9"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# 剑来平台层：直接集成 cua-driver 跨平台后端（Linux AT-SPI/X11/Wayland；macOS AX/CGEvent/SkyLight/AppKit 虚拟光标）。
+# 剑来后台操作：Linux 私有 Xvfb 座席截图；macOS 按进程投递输入事件（enigo 只能发给 HID 层）。
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
-platform-linux = { path = "../crates/cua-driver/rust/crates/platform-linux" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.25", features = ["highsierra", "elcapitan"] }
-platform-macos = { path = "../crates/cua-driver/rust/crates/platform-macos" }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 
 tauri-plugin-global-shortcut = "2.3.2"
 
 [target.'cfg(windows)'.dependencies]
-platform-windows = { path = "../crates/cua-driver/rust/crates/platform-windows" }
 windows = { version = "0.62", features = [
     "Win32_UI_Accessibility",
     "Win32_System_Com",
@@ -210,11 +203,4 @@ opt-level = 3
 
 # Screen capture converts every BGRA pixel; unoptimized it is ~4x slower per desktop observation.
 [profile.dev.package.xcap]
-opt-level = 3
-
-# Keep Cua Driver's 125Hz tiny-skia virtual agent cursor overlay silky smooth even in dev builds.
-[profile.dev.package.tiny-skia]
-opt-level = 3
-
-[profile.dev.package.tiny-skia-path]
 opt-level = 3

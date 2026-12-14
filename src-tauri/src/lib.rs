@@ -5889,9 +5889,8 @@ pub fn run() {
                     window_chrome::install(&win);
                 }
                 agent_glow::init(app.handle());
+                jianlai::warm_up_ocr();
             }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            jianlai::init(app.handle());
             jianpu::init(app.handle());
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -240,7 +240,7 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                         out.insert("previewTruncated".into(), json!(true));
                     }
                 }
-                if ["items", "text", "headings", "elements", "tree_markdown", "tree_diff", "observations"]
+                if ["items", "text", "headings", "elements"]
                     .iter()
                     .any(|k| out.get(*k) != map.get(*k))
                 {
@@ -250,7 +250,7 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
             }
             Value::Array(values) => {
                 let count = match key {
-                    "items" | "headings" | "canvases" | "observations" => limit / 100,
+                    "items" | "headings" | "canvases" => limit / 100,
                     "rows" => (limit / 400).max(1),
                     _ => values.len(),
                 };
@@ -262,10 +262,7 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
                         .collect(),
                 )
             }
-            Value::String(text)
-                if matches!(key, "elements" | "tree_markdown" | "tree_diff")
-                    && text.chars().count() > limit =>
-            {
+            Value::String(text) if key == "elements" && text.chars().count() > limit => {
                 let mut kept = String::new();
                 for line in text.lines() {
                     if !kept.is_empty() && kept.chars().count() + line.chars().count() + 1 > limit {
@@ -304,7 +301,7 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
     loop {
         let mut compact = bounded(value, limit, "", "");
         compact["contextCompacted"] = json!(true);
-        compact["nextRead"] = json!("Bounded preview: missing targets or rows are not absent. Use browser_view(query=...), get_window_state(query=...), documentPath or archivedToolOutput for exact evidence.");
+        compact["nextRead"] = json!("Bounded preview: missing targets or rows are not absent. Use browser_view(query=...), jianlai_view(filter=...), documentPath or archivedToolOutput for exact evidence.");
         let text = compact.to_string();
         if text.len() <= max_bytes {
             return text;
@@ -320,26 +317,6 @@ pub(crate) fn compact_browser_result(value: &Value, max_bytes: usize) -> String 
             for key in [
                 "status",
                 "ok",
-                "isError",
-                "effect",
-                "code",
-                "route",
-                "delivery",
-                "evidence",
-                "committed",
-                "hint",
-                "next_call",
-                "escalation",
-                "refusal",
-                "failed_step",
-                "pid",
-                "window_id",
-                "app_name",
-                "window_title",
-                "snapshot_id",
-                "result",
-                "console",
-                "calls",
                 "tab",
                 "url",
                 "title",
@@ -526,23 +503,7 @@ fn slim_visual_details(details: Value) -> Value {
         "images",
         "imagePath",
         "snapshotId",
-        "snapshot_id",
         "basedOnSnapshotId",
-        "isError",
-        "effect",
-        "code",
-        "route",
-        "delivery",
-        "committed",
-        "hint",
-        "next_call",
-        "escalation",
-        "refusal",
-        "failed_step",
-        "pid",
-        "window_id",
-        "app_name",
-        "window_title",
         "coordinateSpace",
         "viewportScreenRect",
         "nativeOverlays",
@@ -1646,8 +1607,7 @@ pub(crate) fn detect_high_risk_action_in_dir(
         return None;
     }
 
-    let is_cua_act = crate::jianlai_tools::is_cua_tool(name) && crate::jianlai_tools::is_act_tool(name, args);
-    if name != "browser_act" && !is_cua_act {
+    if !matches!(name, "browser_act" | "jianlai_act" | "jianlai") {
         return None;
     }
     let items = args
@@ -1656,117 +1616,39 @@ pub(crate) fn detect_high_risk_action_in_dir(
         .and_then(Value::as_array);
     let explicit_confirm = args.get("confirm").and_then(Value::as_bool) == Some(true)
         || items.is_some_and(|list| {
-            list.iter().any(|item| {
-                item.get("confirm").and_then(Value::as_bool) == Some(true)
-                    || item
-                        .pointer("/args/confirm")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-            })
+            list.iter()
+                .any(|item| item.get("confirm").and_then(Value::as_bool) == Some(true))
         });
 
-    let is_destructive_key = |tool_kind: &str, payload: &Value| -> bool {
-        match tool_kind {
-            "press" | "press_key" => {
-                let key = payload
-                    .get("key")
-                    .or_else(|| payload.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if key == "shift+delete" || key == "shift+del" {
-                    return true;
-                }
-                if matches!(key.as_str(), "delete" | "del") {
-                    if let Some(mods) = payload.get("modifiers").and_then(Value::as_array) {
-                        if mods
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|m| m.eq_ignore_ascii_case("shift"))
-                        {
-                            return true;
-                        }
-                    }
-                }
-                false
-            }
-            "hotkey" => {
-                if let Some(keys) = payload.get("keys").and_then(Value::as_array) {
-                    let lowered: Vec<String> = keys
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| s.to_lowercase())
-                        .collect();
-                    return lowered.iter().any(|k| k == "shift")
-                        && lowered.iter().any(|k| k == "delete" || k == "del");
-                }
-                false
-            }
-            _ => false,
-        }
-    };
-
-    let mut has_commit_step = matches!(
-        name,
-        "click" | "double_click" | "invoke_menu" | "kill_app"
-    );
-    let mut destructive_hotkey = is_destructive_key(name, args);
-    if name == "press_key" {
-        let key = args.get("key").and_then(Value::as_str).unwrap_or_default().to_lowercase();
-        if key == "enter" || key == "return" || key.ends_with("+enter") {
-            has_commit_step = true;
-        }
-    } else if name == "hotkey" {
-        if let Some(keys) = args.get("keys").and_then(Value::as_array) {
-            if keys
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|k| k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return"))
-            {
-                has_commit_step = true;
-            }
-        }
-    }
+    let mut has_commit_step = false;
+    let mut destructive_hotkey = false;
     if let Some(list) = items {
         for item in list {
             let kind = item
                 .get("op")
                 .or_else(|| item.get("action"))
-                .or_else(|| item.get("tool"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let sub_payload = item.get("args").filter(|v| v.is_object()).unwrap_or(item);
-            if is_destructive_key(kind, sub_payload) {
-                destructive_hotkey = true;
-            }
             match kind {
-                "click" | "double_click" | "invoke_menu" | "kill_app" => has_commit_step = true,
-                "dialog" if sub_payload.get("accept").and_then(Value::as_bool) != Some(false) => {
+                "click" | "double_click" => has_commit_step = true,
+                "dialog" if item.get("accept").and_then(Value::as_bool) != Some(false) => {
                     has_commit_step = true;
                 }
-                "type" if sub_payload.get("submit").and_then(Value::as_bool) == Some(true) => {
+                "type" if item.get("submit").and_then(Value::as_bool) == Some(true) => {
                     has_commit_step = true;
                 }
-                "press" | "press_key" => {
-                    let key = sub_payload
+                "press" => {
+                    let key = item
                         .get("key")
-                        .or_else(|| sub_payload.get("text"))
+                        .or_else(|| item.get("text"))
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_lowercase();
                     if key == "enter" || key == "return" || key.ends_with("+enter") {
                         has_commit_step = true;
                     }
-                }
-                "hotkey" => {
-                    if let Some(keys) = sub_payload.get("keys").and_then(Value::as_array) {
-                        if keys
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|k| k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return"))
-                        {
-                            has_commit_step = true;
-                        }
+                    if key == "shift+delete" || key == "shift+del" {
+                        destructive_hotkey = true;
                     }
                 }
                 _ => {}
@@ -1774,31 +1656,17 @@ pub(crate) fn detect_high_risk_action_in_dir(
         }
     }
 
-    let menu_text = if name == "invoke_menu" {
-        args.get("path")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
     let notes = args
         .get("notes")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    let cue_text = if notes.is_empty() { menu_text.as_str() } else { notes };
     let reason = if explicit_confirm {
         Some("动作已标记为需要人工确认（confirm=true）")
     } else if destructive_hotkey {
         Some("快捷键 Shift+Delete 将永久删除目标且无法从回收站恢复")
     } else if has_commit_step {
-        contains_high_risk_cue(cue_text)
+        contains_high_risk_cue(notes)
     } else {
         None
     }?;
@@ -1870,13 +1738,10 @@ fn parse_point_2d(val: &Value, field: &str) -> Result<(f64, f64), String> {
 }
 
 /// Project Chrome CSS viewport coordinates (`viewportPoint` / `toViewportPoint`) onto physical OS screen
-/// pixels (`vx + cx * dpr, vy + cy * dpr`) using `viewportScreenRect: [vx, vy, vw, vh, dpr]` for Cua Driver
-/// pointer tools (`click`, `double_click`, `right_click`, `move_cursor`, `scroll`, `drag`, and `run_steps`).
+/// pixels (`vx + cx * dpr, vy + cy * dpr`) using `viewportScreenRect: [vx, vy, vw, vh, dpr]`, setting
+/// `coordinateSpace: "screen"` and stripping orchestrator projection keys before `jianlai` validation.
 pub(crate) fn project_cross_stack_coords(name: &str, args: &Value) -> Result<Value, String> {
-    if !matches!(
-        name,
-        "click" | "double_click" | "right_click" | "move_cursor" | "scroll" | "drag" | "run_steps"
-    ) {
+    if name != "jianlai_act" {
         return Ok(args.clone());
     }
     let mut out = args.clone();
@@ -1887,90 +1752,57 @@ pub(crate) fn project_cross_stack_coords(name: &str, args: &Value) -> Result<Val
         Some(v) if !v.is_null() => Some(parse_viewport_screen_rect(&v)?),
         _ => None,
     };
-
-    fn project_map(
-        tool_name: &str,
-        map: &mut serde_json::Map<String, Value>,
-        outer_rect: Option<(f64, f64, f64, f64, f64)>,
-    ) -> Result<bool, String> {
-        let item_rect = match map.remove("viewportScreenRect") {
-            Some(v) if !v.is_null() => Some(parse_viewport_screen_rect(&v)?),
-            _ => outer_rect,
+    let mut projected_any = false;
+    for list_key in ["actions", "steps"] {
+        let Some(items) = obj.get_mut(list_key).and_then(Value::as_array_mut) else {
+            continue;
         };
-        let mut projected = false;
-        let is_drag = tool_name == "drag";
-        if let Some(vp_val) = map.remove("viewportPoint") {
-            if !vp_val.is_null() {
-                let (vx, vy, vw, vh, dpr) = item_rect.ok_or(
-                    "使用 viewportPoint 时必须提供 viewportScreenRect（如来自 browser_view 返回的 [screenX, screenY, physW, physH, dpr]）",
-                )?;
-                let (cx, cy) = parse_point_2d(&vp_val, "viewportPoint")?;
-                let dx = cx * dpr;
-                let dy = cy * dpr;
-                if cx < 0.0 || cy < 0.0 || (vw > 0.0 && dx > vw + 2.0) || (vh > 0.0 && dy > vh + 2.0) {
-                    return Err(format!(
-                        "viewportPoint ({cx}, {cy}) 乘以 dpr={dpr} 后超出浏览器物理视口尺寸 ({vw}×{vh})"
-                    ));
+        for item in items {
+            let Some(map) = item.as_object_mut() else { continue };
+            let item_rect = match map.remove("viewportScreenRect") {
+                Some(v) if !v.is_null() => Some(parse_viewport_screen_rect(&v)?),
+                _ => outer_rect,
+            };
+            if let Some(vp_val) = map.remove("viewportPoint") {
+                if !vp_val.is_null() {
+                    let (vx, vy, vw, vh, dpr) = item_rect.ok_or(
+                        "使用 viewportPoint 时必须提供 viewportScreenRect（如来自 browser_view 返回的 [screenX, screenY, physW, physH, dpr]）",
+                    )?;
+                    let (cx, cy) = parse_point_2d(&vp_val, "viewportPoint")?;
+                    let dx = cx * dpr;
+                    let dy = cy * dpr;
+                    if cx < 0.0 || cy < 0.0 || (vw > 0.0 && dx > vw + 2.0) || (vh > 0.0 && dy > vh + 2.0) {
+                        return Err(format!(
+                            "viewportPoint ({cx}, {cy}) 乘以 dpr={dpr} 后超出浏览器物理视口尺寸 ({vw}×{vh})"
+                        ));
+                    }
+                    map.insert("x".into(), json!((vx + dx).round() as i64));
+                    map.insert("y".into(), json!((vy + dy).round() as i64));
+                    projected_any = true;
                 }
-                let px = (vx + dx).round() as i64;
-                let py = (vy + dy).round() as i64;
-                if is_drag {
-                    map.insert("from_x".into(), json!(px));
-                    map.insert("from_y".into(), json!(py));
-                } else {
-                    map.insert("x".into(), json!(px));
-                    map.insert("y".into(), json!(py));
+            }
+            if let Some(tvp_val) = map.remove("toViewportPoint") {
+                if !tvp_val.is_null() {
+                    let (vx, vy, vw, vh, dpr) = item_rect.ok_or(
+                        "使用 toViewportPoint 时必须提供 viewportScreenRect（如来自 browser_view 返回的 [screenX, screenY, physW, physH, dpr]）",
+                    )?;
+                    let (tcx, tcy) = parse_point_2d(&tvp_val, "toViewportPoint")?;
+                    let dx = tcx * dpr;
+                    let dy = tcy * dpr;
+                    if tcx < 0.0 || tcy < 0.0 || (vw > 0.0 && dx > vw + 2.0) || (vh > 0.0 && dy > vh + 2.0) {
+                        return Err(format!(
+                            "toViewportPoint ({tcx}, {tcy}) 乘以 dpr={dpr} 后超出浏览器物理视口尺寸 ({vw}×{vh})"
+                        ));
+                    }
+                    map.insert("toX".into(), json!((vx + dx).round() as i64));
+                    map.insert("toY".into(), json!((vy + dy).round() as i64));
+                    projected_any = true;
                 }
-                projected = true;
             }
         }
-        if let Some(tvp_val) = map.remove("toViewportPoint") {
-            if !tvp_val.is_null() {
-                let (vx, vy, vw, vh, dpr) = item_rect.ok_or(
-                    "使用 toViewportPoint 时必须提供 viewportScreenRect（如来自 browser_view 返回的 [screenX, screenY, physW, physH, dpr]）",
-                )?;
-                let (tcx, tcy) = parse_point_2d(&tvp_val, "toViewportPoint")?;
-                let dx = tcx * dpr;
-                let dy = tcy * dpr;
-                if tcx < 0.0 || tcy < 0.0 || (vw > 0.0 && dx > vw + 2.0) || (vh > 0.0 && dy > vh + 2.0) {
-                    return Err(format!(
-                        "toViewportPoint ({tcx}, {tcy}) 乘以 dpr={dpr} 后超出浏览器物理视口尺寸 ({vw}×{vh})"
-                    ));
-                }
-                map.insert("to_x".into(), json!((vx + dx).round() as i64));
-                map.insert("to_y".into(), json!((vy + dy).round() as i64));
-                projected = true;
-            }
-        }
-        if projected {
-            if !map.contains_key("target") && !map.contains_key("scope") && !map.contains_key("pid") && !map.contains_key("window_id") {
-                map.insert("target".into(), json!({ "kind": "desktop", "display_id": "primary" }));
-            }
-            if matches!(tool_name, "click" | "double_click" | "right_click" | "scroll") {
-                map.entry("delivery_mode").or_insert_with(|| json!("foreground"));
-            }
-        }
-        Ok(projected)
     }
-
-    if name == "run_steps" {
-        if let Some(steps) = obj.get_mut("steps").and_then(Value::as_array_mut) {
-            for step in steps {
-                let Some(smap) = step.as_object_mut() else { continue };
-                let tool_kind = smap
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if let Some(sargs) = smap.get_mut("args").and_then(Value::as_object_mut) {
-                    project_map(&tool_kind, sargs, outer_rect)?;
-                } else {
-                    project_map(&tool_kind, smap, outer_rect)?;
-                }
-            }
-        }
-    } else {
-        project_map(name, obj, outer_rect)?;
+    if projected_any {
+        obj.entry("coordinateSpace").or_insert_with(|| json!("screen"));
     }
     Ok(out)
 }
@@ -2073,6 +1905,74 @@ pub(crate) fn normalize_visual_args(name: &str, args: &Value) -> Value {
                 }
             }
         }
+    } else if name == "jianlai_act" {
+        if !obj.contains_key("actions") {
+            if let Some(steps) = obj.remove("steps") {
+                obj.insert("actions".into(), steps);
+            }
+        }
+        if !obj.contains_key("feedback") {
+            if let Some(screenshot) = obj.get("screenshot").and_then(Value::as_bool) {
+                obj.remove("screenshot");
+                obj.insert("feedback".into(), json!(if screenshot { "screenshot" } else { "none" }));
+            }
+        }
+        if let Some(actions) = obj.get_mut("actions").and_then(Value::as_array_mut) {
+            for item in actions {
+                let Some(map) = item.as_object_mut() else { continue };
+                map.remove("confirm");
+                if !map.contains_key("action") {
+                    if let Some(op) = map.remove("op") {
+                        map.insert("action".into(), op);
+                    }
+                }
+                let action = map.get("action").and_then(Value::as_str).map(str::to_string);
+                match action.as_deref() {
+                    Some("click") => {
+                        if let Some(clicks) = map.remove("clicks").and_then(|v| v.as_u64()) {
+                            if clicks >= 2 {
+                                map.insert("action".into(), json!("double_click"));
+                            }
+                        }
+                    }
+                    Some("hover") => {
+                        map.insert("action".into(), json!("move"));
+                    }
+                    Some("press") => {
+                        if !map.contains_key("key") {
+                            if let Some(text) = map.remove("text") {
+                                map.insert("key".into(), text);
+                            }
+                        }
+                    }
+                    Some("drag") => {
+                        if !map.contains_key("x") && map.contains_key("x1") && map.contains_key("x2") {
+                            for (from, to) in [("x1", "x"), ("y1", "y"), ("x2", "toX"), ("y2", "toY")] {
+                                if let Some(v) = map.remove(from).and_then(|v| v.as_f64()) {
+                                    map.insert(to.into(), json!(v.round() as i64));
+                                }
+                            }
+                        }
+                    }
+                    Some("scroll") => {
+                        if !map.contains_key("delta") {
+                            if let Some(dy) = map.remove("dy").and_then(|v| v.as_i64()) {
+                                let steps = if dy == 0 { 0 } else { (dy / 100).clamp(-100, 100) };
+                                let steps = if dy != 0 && steps == 0 { dy.signum() } else { steps };
+                                map.insert("delta".into(), json!(steps));
+                                map.entry("axis").or_insert_with(|| json!("vertical"));
+                            } else if let Some(dx) = map.remove("dx").and_then(|v| v.as_i64()) {
+                                let steps = if dx == 0 { 0 } else { (dx / 100).clamp(-100, 100) };
+                                let steps = if dx != 0 && steps == 0 { dx.signum() } else { steps };
+                                map.insert("delta".into(), json!(steps));
+                                map.insert("axis".into(), json!("horizontal"));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     out
 }
@@ -2139,9 +2039,15 @@ async fn execute_visual_leaf(
     } else {
         let mapped = crate::jianlai_tools::arguments(name, &normalized)?;
         run_visual_with_guard(name, timeout, cancelled, |call_cancel| async move {
-            crate::jianlai::execute_tool_cancellable(root, name, &mapped, owner, Some(call_cancel))
+            crate::jianlai::execute_cancellable(root, &mapped, owner, Some(call_cancel))
                 .await
-                .map(|value| crate::jianlai_tools::result(value, &mapped))
+                .map(|value| {
+                    if name == "jianlai" {
+                        value
+                    } else {
+                        crate::jianlai_tools::result(value, &mapped)
+                    }
+                })
         })
         .await
     }
@@ -2194,10 +2100,9 @@ fn is_negated_substring(haystack_lower: &str, needle_lower: &str) -> bool {
     NEGATION_SUFFIXES.iter().any(|neg| prefix.ends_with(neg))
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ResolvedLocatorTarget {
     pub id: Option<u32>,
-    pub element_token: Option<String>,
     pub screen_point: Option<(f64, f64)>,
 }
 
@@ -2358,29 +2263,15 @@ pub(crate) fn match_structured_item_by_locator(
     }
 
     let extract_target = |item: &Value| -> Option<ResolvedLocatorTarget> {
-        let id = item
-            .get("id")
-            .or_else(|| item.get("element_index"))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
-        let element_token = item
-            .get("element_token")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string);
+        let id = item.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
         let screen_point = item
             .get("screen")
             .and_then(extract_point_from_json)
-            .or_else(|| item.get("center").and_then(extract_point_from_json))
-            .or_else(|| item.get("frame").and_then(extract_point_from_json));
-        if id.is_none() && element_token.is_none() && screen_point.is_none() {
+            .or_else(|| item.get("center").and_then(extract_point_from_json));
+        if id.is_none() && screen_point.is_none() {
             None
         } else {
-            Some(ResolvedLocatorTarget {
-                id,
-                element_token,
-                screen_point,
-            })
+            Some(ResolvedLocatorTarget { id, screen_point })
         }
     };
 
@@ -2427,7 +2318,7 @@ pub(crate) fn match_structured_item_by_locator(
             if name.contains(wn.as_str()) && !is_negated_substring(&name, wn.as_str()) {
                 if let Some(t) = extract_target(item) {
                     let delta = name.chars().count().saturating_sub(wn.chars().count());
-                    if best_partial.as_ref().is_none_or(|(best_d, _)| delta < *best_d) {
+                    if best_partial.is_none_or(|(best_d, _)| delta < best_d) {
                         best_partial = Some((delta, t));
                     }
                 }
@@ -2440,19 +2331,8 @@ pub(crate) fn match_structured_item_by_locator(
 fn recipe_step_needs_target(step: &crate::tool_experience::RecipeStep) -> bool {
     matches!(
         step.op.as_str(),
-        "click"
-            | "double_click"
-            | "right_click"
-            | "type"
-            | "type_text"
-            | "set_value"
-            | "hover"
-            | "move"
-            | "move_cursor"
-            | "toggle"
-            | "select"
+        "click" | "double_click" | "type" | "hover" | "move" | "toggle" | "select"
     ) && step.args.get("id").is_none()
-        && step.args.get("element_token").is_none()
         && step.args.get("x").is_none()
         && step.args.get("selector").is_none()
 }
@@ -2481,7 +2361,6 @@ pub(crate) fn recipe_step_to_tool_call(
         step,
         ResolvedLocatorTarget {
             id: resolved_id,
-            element_token: None,
             screen_point: None,
         },
     )
@@ -2563,169 +2442,70 @@ pub(crate) fn recipe_step_to_tool_call_resolved(
                 Ok(("browser_act", Value::Object(outer)))
             }
         },
-        "jianlai" | "desktop" => {
-            let mut obj = serde_json::Map::new();
-            if let Some(m) = args_map {
-                for (k, v) in m {
-                    match k.as_str() {
-                        "windowId" => {
-                            obj.entry("window_id").or_insert_with(|| v.clone());
-                        }
-                        "filter" => {
-                            obj.entry("query").or_insert_with(|| v.clone());
-                        }
-                        "screenshot" if op == "view" => {
-                            obj.entry("include_screenshot").or_insert_with(|| v.clone());
-                        }
-                        "snapshotId" | "imageId" | "feedback" | "notes" | "background" | "coordinateSpace" | "maxEdge" => {}
-                        _ => {
-                            obj.insert(k.clone(), v.clone());
+        "jianlai" | "desktop" => match op.as_str() {
+            "activate" | "windows" | "list" => {
+                let mut obj = args_map.cloned().unwrap_or_default();
+                let act = if op == "activate" { "activate" } else { "list" };
+                obj.insert("action".into(), json!(act));
+                Ok(("jianlai_windows", Value::Object(obj)))
+            }
+            "view" => Ok(("jianlai_view", step.args.clone())),
+            _ => {
+                let mut item = serde_json::Map::new();
+                let mapped_op = if op == "hover" { "move" } else { op.as_str() };
+                item.insert("action".into(), json!(mapped_op));
+                let mut outer = serde_json::Map::new();
+                if let Some(m) = args_map {
+                    for (k, v) in m {
+                        if matches!(
+                            k.as_str(),
+                            "snapshotId" | "imageId" | "windowId" | "feedback" | "notes" | "background" | "coordinateSpace" | "maxEdge" | "viewportScreenRect"
+                        ) {
+                            outer.insert(k.clone(), v.clone());
+                        } else {
+                            item.insert(k.clone(), v.clone());
                         }
                     }
                 }
-            }
-            match op.as_str() {
-                "activate" => Ok(("bring_to_front", Value::Object(obj))),
-                "windows" | "list" => Ok(("list_windows", Value::Object(obj))),
-                "apps" => Ok(("list_apps", Value::Object(obj))),
-                "launch" | "launch_app" => Ok(("launch_app", Value::Object(obj))),
-                "view" => Ok(("get_window_state", Value::Object(obj))),
-                "invoke_menu" => Ok(("invoke_menu", Value::Object(obj))),
-                "verify" | "verify_state" => Ok(("verify_state", Value::Object(obj))),
-                _ => {
-                    let tool_name: &'static str = match op.as_str() {
-                        "click" | "toggle" | "select" | "dismiss" => "click",
-                        "double_click" => "double_click",
-                        "right_click" => "right_click",
-                        "type" | "type_text" => {
-                            if resolved.element_token.is_some()
-                                && obj.get("submit") != Some(&json!(true))
-                                && obj.get("value").is_some()
-                            {
-                                "set_value"
-                            } else {
-                                "type_text"
-                            }
-                        }
-                        "set_value" => "set_value",
-                        "press" | "press_key" => {
-                            let key = obj
-                                .get("key")
-                                .or_else(|| obj.get("text"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            if key.contains('+') {
-                                let keys: Vec<String> = key
-                                    .split('+')
-                                    .map(|s| s.trim().to_lowercase())
-                                    .filter(|s| !s.is_empty())
-                                    .collect();
-                                obj.remove("key");
-                                obj.remove("text");
-                                obj.insert("keys".into(), json!(keys));
-                                "hotkey"
-                            } else {
-                                if !obj.contains_key("key") {
-                                    if let Some(t) = obj.remove("text") {
-                                        obj.insert("key".into(), t);
-                                    }
-                                }
-                                "press_key"
-                            }
-                        }
-                        "hotkey" => "hotkey",
-                        "scroll" => {
-                            if !obj.contains_key("direction") {
-                                let delta = obj.remove("delta").and_then(|v| v.as_i64()).unwrap_or(3);
-                                let horiz = obj.remove("axis").and_then(|v| v.as_str().map(|s| s == "horizontal")).unwrap_or(false);
-                                let dir = match (horiz, delta >= 0) {
-                                    (false, true) => "down",
-                                    (false, false) => "up",
-                                    (true, true) => "right",
-                                    (true, false) => "left",
-                                };
-                                obj.insert("direction".into(), json!(dir));
-                                obj.entry("amount").or_insert_with(|| json!(delta.unsigned_abs().max(1)));
-                            }
-                            "scroll"
-                        }
-                        "drag" => {
-                            if let Some(v) = obj.remove("x") { obj.entry("from_x").or_insert(v); }
-                            if let Some(v) = obj.remove("y") { obj.entry("from_y").or_insert(v); }
-                            if let Some(v) = obj.remove("toX") { obj.entry("to_x").or_insert(v); }
-                            if let Some(v) = obj.remove("toY") { obj.entry("to_y").or_insert(v); }
-                            "drag"
-                        }
-                        "move" | "hover" | "move_cursor" => "move_cursor",
-                        other => {
-                            return Err(format!("不支持的桌面配方动作：{other}"));
-                        }
-                    };
-
-                    if let Some(tok) = resolved.element_token {
-                        obj.entry("element_token").or_insert_with(|| json!(tok));
-                    } else if !obj.contains_key("element_token") && !obj.contains_key("x") {
-                        if let Some((sx, sy)) = resolved.screen_point {
-                            if matches!(
-                                tool_name,
-                                "click" | "double_click" | "right_click" | "move_cursor" | "scroll"
-                            ) {
-                                obj.insert("x".into(), json!(sx.round() as i64));
-                                obj.insert("y".into(), json!(sy.round() as i64));
-                                obj.remove("pid");
-                                obj.remove("window_id");
-                                obj.insert("target".into(), json!({ "kind": "desktop", "display_id": "primary" }));
-                                if matches!(tool_name, "click" | "double_click" | "right_click" | "scroll") {
-                                    obj.entry("delivery_mode").or_insert_with(|| json!("foreground"));
-                                }
-                            } else if tool_name == "type_text" {
-                                // Type after focusing via desktop coordinates when no element_token is available.
-                                obj.insert("x".into(), json!(sx.round() as i64));
-                                obj.insert("y".into(), json!(sy.round() as i64));
-                                obj.remove("pid");
-                                obj.remove("window_id");
-                                obj.insert("target".into(), json!({ "kind": "desktop", "display_id": "primary" }));
-                                obj.entry("delivery_mode").or_insert_with(|| json!("foreground"));
-                            } else {
-                                return Err(format!(
-                                    "桌面动作 `{tool_name}` 需要快照 element_token，仅凭屏幕坐标无法安全执行"
-                                ));
-                            }
-                        } else if recipe_step_needs_target(step) && has_semantic {
+                if let Some(id) = resolved.id {
+                    item.entry("id").or_insert_with(|| json!(id));
+                } else if !item.contains_key("id") && !item.contains_key("x") {
+                    if let Some((sx, sy)) = resolved.screen_point {
+                        if matches!(
+                            mapped_op,
+                            "click" | "double_click" | "move" | "scroll" | "type" | "dismiss" | "toggle" | "select"
+                        ) {
+                            item.insert("x".into(), json!(sx.round() as i64));
+                            item.insert("y".into(), json!(sy.round() as i64));
+                            outer.entry("coordinateSpace").or_insert_with(|| json!("screen"));
+                        } else {
                             return Err(format!(
-                                "语义定位未命中当前桌面控件（role={:?}, name={:?}, automationId={:?}），拒绝盲点历史像素坐标，需触发局部自愈",
-                                step.locator.role, step.locator.name, step.locator.automation_id
+                                "桌面动作 `{mapped_op}` 需要快照元素 [id]，仅凭屏幕坐标无法安全执行"
                             ));
-                        } else if let Some((fx, fy)) = step.locator.fallback_point {
-                            if matches!(
-                                tool_name,
-                                "click" | "double_click" | "right_click" | "move_cursor" | "scroll" | "type_text"
-                            ) {
-                                obj.insert("x".into(), json!(fx));
-                                obj.insert("y".into(), json!(fy));
-                                obj.remove("pid");
-                                obj.remove("window_id");
-                                obj.insert("target".into(), json!({ "kind": "desktop", "display_id": "primary" }));
-                                obj.entry("delivery_mode").or_insert_with(|| json!("foreground"));
-                            }
+                        }
+                    } else if recipe_step_needs_target(step) && has_semantic {
+                        return Err(format!(
+                            "语义定位未命中当前桌面控件（role={:?}, name={:?}, automationId={:?}），拒绝盲点历史像素坐标，需触发局部自愈",
+                            step.locator.role, step.locator.name, step.locator.automation_id
+                        ));
+                    } else if let Some((fx, fy)) = step.locator.fallback_point {
+                        if matches!(
+                            mapped_op,
+                            "click" | "double_click" | "move" | "scroll" | "type" | "dismiss" | "toggle" | "select"
+                        ) {
+                            item.insert("x".into(), json!(fx));
+                            item.insert("y".into(), json!(fy));
+                            outer.entry("coordinateSpace").or_insert_with(|| json!("screen"));
                         }
                     }
-                    if tool_name == "set_value" {
-                        if !obj.contains_key("value") {
-                            if let Some(t) = obj.remove("text") {
-                                obj.insert("value".into(), t);
-                            }
-                        }
-                    }
-                    if tool_name == "type_text" {
-                        obj.remove("clear");
-                        obj.remove("submit");
-                    }
-                    Ok((tool_name, Value::Object(obj)))
                 }
+                outer.insert("actions".into(), json!([Value::Object(item)]));
+                if outer.get("coordinateSpace").and_then(Value::as_str) != Some("screen") {
+                    outer.entry("feedback").or_insert_with(|| json!("elements"));
+                }
+                Ok(("jianlai_act", Value::Object(outer)))
             }
-        }
+        },
         other => Err(format!("不支持的配方工具域：{other}（仅支持 chrome / jianlai）")),
     }
 }
@@ -2736,52 +2516,28 @@ pub(crate) fn extract_step_observation(
     value: &Value,
 ) -> crate::tool_experience::StepObservation {
     let status = value.get("status").and_then(Value::as_str).unwrap_or_default();
-    let effect = value.get("effect").and_then(Value::as_str).unwrap_or_default();
-    let is_cua_err = value.get("isError").and_then(Value::as_bool) == Some(true)
-        || effect == "refused";
-    let err = value
-        .get("error")
-        .and_then(Value::as_str)
-        .or_else(|| is_cua_err.then(|| value.get("text").and_then(Value::as_str)).flatten())
-        .map(str::to_string);
+    let err = value.get("error").and_then(Value::as_str).map(str::to_string);
     let is_browser = matches!(tool_domain.to_ascii_lowercase().as_str(), "chrome" | "browser");
     let ok = if is_browser {
         value.get("ok").and_then(Value::as_bool).unwrap_or(true)
             && status != "user_intervened"
             && err.is_none()
     } else {
-        !is_cua_err
-            && !matches!(
-                status,
-                "not_executed" | "needs_review" | "user_intervened" | "requires_foreground"
-            )
-            && err.is_none()
+        !matches!(
+            status,
+            "not_executed" | "needs_review" | "user_intervened" | "requires_foreground"
+        ) && err.is_none()
     };
 
     let url = value.get("url").and_then(Value::as_str).map(str::to_string);
     let active_window = {
         let mut parts: Vec<&str> = Vec::new();
-        for key in ["app_name", "window_title"] {
-            if let Some(s) = value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                parts.push(s);
-            }
-        }
         for key in ["activeWindow", "foreground", "window"] {
             if let Some(obj) = value.get(key).and_then(Value::as_object) {
-                if let Some(app) = obj
-                    .get("app")
-                    .or_else(|| obj.get("app_name"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(app) = obj.get("app").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     parts.push(app);
                 }
-                if let Some(title) = obj
-                    .get("title")
-                    .or_else(|| obj.get("window_title"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(title) = obj.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     parts.push(title);
                 }
             } else if let Some(arr) = value.get(key).and_then(Value::as_array) {
@@ -2808,7 +2564,7 @@ pub(crate) fn extract_step_observation(
     };
 
     let mut text_parts: Vec<&str> = Vec::new();
-    for key in ["title", "window_title", "text", "tree_markdown", "tree_diff", "elements", "elementsDiff"] {
+    for key in ["title", "text", "elements", "elementsDiff"] {
         if let Some(s) = value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
             text_parts.push(s);
         }
@@ -2829,21 +2585,11 @@ pub(crate) fn extract_step_observation(
 
 fn extract_handoff_window_id(val: &Value) -> Option<u64> {
     val.pointer("/delta/handoff/windowId")
-        .or_else(|| val.pointer("/delta/handoff/window_id"))
         .or_else(|| val.pointer("/handoff/windowId"))
-        .or_else(|| val.pointer("/handoff/window_id"))
         .or_else(|| val.pointer("/nativeDialog/windowId"))
         .or_else(|| val.pointer("/nativeOverlays/0/windowId"))
         .and_then(Value::as_u64)
         .filter(|&w| w > 0)
-}
-
-fn extract_handoff_pid(val: &Value) -> Option<u64> {
-    val.pointer("/delta/handoff/pid")
-        .or_else(|| val.pointer("/handoff/pid"))
-        .or_else(|| val.pointer("/nativeOverlays/0/pid"))
-        .and_then(Value::as_u64)
-        .filter(|&p| p > 0)
 }
 
 fn can_coalesce_recipe_calls(
@@ -2861,6 +2607,13 @@ fn can_coalesce_recipe_calls(
                 && args_a.get("background") == args_b.get("background")
                 && args_a.get("steps").and_then(Value::as_array).is_some()
                 && args_b.get("steps").and_then(Value::as_array).is_some_and(|s| s.len() == 1)
+        }
+        "jianlai_act" => {
+            args_a.get("windowId") == args_b.get("windowId")
+                && args_a.get("coordinateSpace") == args_b.get("coordinateSpace")
+                && args_a.get("background") == args_b.get("background")
+                && args_a.get("actions").and_then(Value::as_array).is_some()
+                && args_b.get("actions").and_then(Value::as_array).is_some_and(|s| s.len() == 1)
         }
         _ => false,
     }
@@ -2909,36 +2662,12 @@ where
     }
     let resolved = resolve_recipe_params(steps, params)?;
     let mut last_browser_elements: Option<String> = None;
-    let mut last_jianlai_snapshot_id: Option<String> = None;
     let mut last_jianlai_elements: Option<String> = None;
     let mut last_jianlai_items: Option<Vec<Value>> = None;
     let mut pending_handoff_window_id: Option<u64> = None;
-    let mut pending_handoff_pid: Option<u64> = None;
     let mut last_obs = StepObservation {
         ok: true,
         ..StepObservation::default()
-    };
-
-    let resolve_desktop_target = |tree: Option<&str>,
-                                  snapshot_id: Option<&str>,
-                                  items: Option<&[Value]>,
-                                  locator: &crate::tool_experience::StepLocator|
-     -> ResolvedLocatorTarget {
-        let mut t = ResolvedLocatorTarget::default();
-        if let Some(arr) = items {
-            if let Some(matched) = match_structured_item_by_locator(arr, locator) {
-                t = matched;
-            }
-        }
-        if t.element_token.is_none() {
-            if let Some(id) = t.id.or_else(|| tree.and_then(|els| parse_element_id_by_locator(els, locator))) {
-                t.id = Some(id);
-                if let Some(sid) = snapshot_id {
-                    t.element_token = Some(format!("{sid}:{id}"));
-                }
-            }
-        }
-        t
     };
 
     let mut idx = from_step;
@@ -2964,23 +2693,12 @@ where
             step.tool.trim().to_ascii_lowercase().as_str(),
             "chrome" | "browser"
         );
-        if !is_browser {
-            if step.args.get("window_id").is_none() && step.args.get("windowId").is_none() {
-                if let Some(hwid) = pending_handoff_window_id {
-                    if let Some(obj) = step.args.as_object_mut() {
-                        obj.insert("window_id".into(), json!(hwid));
-                    } else if step.args.is_null() {
-                        step.args = json!({ "window_id": hwid });
-                    }
-                }
-            }
-            if step.args.get("pid").is_none() {
-                if let Some(hpid) = pending_handoff_pid {
-                    if let Some(obj) = step.args.as_object_mut() {
-                        obj.insert("pid".into(), json!(hpid));
-                    } else if step.args.is_null() {
-                        step.args = json!({ "pid": hpid });
-                    }
+        if !is_browser && step.args.get("windowId").is_none() {
+            if let Some(hwid) = pending_handoff_window_id {
+                if let Some(obj) = step.args.as_object_mut() {
+                    obj.insert("windowId".into(), json!(hwid));
+                } else if step.args.is_null() {
+                    step.args = json!({ "windowId": hwid });
                 }
             }
         }
@@ -2992,17 +2710,20 @@ where
                     .as_deref()
                     .and_then(|els| parse_element_id_by_locator(els, &step.locator));
             } else {
-                target = resolve_desktop_target(
-                    last_jianlai_elements.as_deref(),
-                    last_jianlai_snapshot_id.as_deref(),
-                    last_jianlai_items.as_deref(),
-                    &step.locator,
-                );
+                target.id = last_jianlai_elements
+                    .as_deref()
+                    .and_then(|els| parse_element_id_by_locator(els, &step.locator));
+                if target.id.is_none() {
+                    if let Some(ref items) = last_jianlai_items {
+                        if let Some(t) = match_structured_item_by_locator(items, &step.locator) {
+                            target = t;
+                        }
+                    }
+                }
             }
 
-            // Cache miss: perform a fast tree-first read-only view to resolve live `[id]` / `element_token`.
+            // Cache miss: perform a fast Text-First read-only view to resolve live `[id]` or structured `items`.
             if target.id.is_none()
-                && target.element_token.is_none()
                 && target.screen_point.is_none()
                 && (step.locator.name.is_some()
                     || step.locator.role.is_some()
@@ -3018,52 +2739,59 @@ where
                     }
                     ("browser_view", q)
                 } else {
-                    let mut q = json!({ "include_screenshot": false, "tree_format": "both" });
-                    if let Some(pid) = step.args.get("pid") {
-                        q["pid"] = pid.clone();
-                    }
-                    if let Some(wid) = step.args.get("window_id").or_else(|| step.args.get("windowId")) {
-                        q["window_id"] = wid.clone();
+                    let mut q = json!({ "screenshot": false });
+                    if let Some(wid) = step.args.get("windowId") {
+                        q["windowId"] = wid.clone();
                     }
                     if let Some(name) = step.locator.name.as_deref().filter(|s| !s.is_empty()) {
-                        q["query"] = json!(name);
+                        q["filter"] = json!(name);
                     }
-                    ("get_window_state", q)
+                    ("jianlai_view", q)
                 };
                 if let Ok(view_val) = exec_tool(probe_tool, probe_args).await {
-                    if is_browser {
-                        if let Some(els) = view_val.get("elements").and_then(Value::as_str) {
+                    if let Some(els) = view_val.get("elements").and_then(Value::as_str) {
+                        if is_browser {
                             last_browser_elements = Some(els.to_string());
+                        } else {
+                            last_jianlai_elements = Some(els.to_string());
+                        }
+                        target.id = parse_element_id_by_locator(els, &step.locator);
+                    }
+                    if !is_browser && target.id.is_none() {
+                        if let Some(items) = view_val.get("items").and_then(Value::as_array) {
+                            last_jianlai_items = Some(items.clone());
+                            if let Some(t) = match_structured_item_by_locator(items, &step.locator) {
+                                target = t;
+                            }
+                        }
+                    }
+                }
+
+                // If Jianlai returned structured `items` without `[id]` or `screen_point` (or the op is
+                // `press` / needs `StepExpect` window/text assertions), materialize a compact window
+                // snapshot once so `jianlai_act` gets a real `[id]` and window metadata.
+                let op_lower = step.op.trim().to_ascii_lowercase();
+                let needs_jianlai_snapshot = !is_browser
+                    && target.id.is_none()
+                    && (op_lower == "press"
+                        || (target.screen_point.is_none()
+                            && matches!(
+                                op_lower.as_str(),
+                                "type" | "dismiss" | "toggle" | "select"
+                            ))
+                        || step.expect.as_ref().is_some_and(|e| {
+                            e.window_contains.is_some() || e.text_contains.is_some()
+                        }));
+                if needs_jianlai_snapshot {
+                    let mut snap_q = json!({ "target": "window", "crop": true });
+                    if let Some(wid) = step.args.get("windowId") {
+                        snap_q["windowId"] = wid.clone();
+                    }
+                    if let Ok(snap_val) = exec_tool("jianlai_view", snap_q).await {
+                        if let Some(els) = snap_val.get("elements").and_then(Value::as_str) {
+                            last_jianlai_elements = Some(els.to_string());
                             target.id = parse_element_id_by_locator(els, &step.locator);
                         }
-                    } else {
-                        if let Some(sid) = view_val
-                            .get("snapshot_id")
-                            .or_else(|| view_val.get("snapshotId"))
-                            .and_then(Value::as_str)
-                        {
-                            last_jianlai_snapshot_id = Some(sid.to_string());
-                        }
-                        if let Some(tree) = view_val
-                            .get("tree_markdown")
-                            .or_else(|| view_val.get("elements"))
-                            .and_then(Value::as_str)
-                        {
-                            last_jianlai_elements = Some(tree.to_string());
-                        }
-                        if let Some(items) = view_val
-                            .get("elements")
-                            .and_then(Value::as_array)
-                            .or_else(|| view_val.get("items").and_then(Value::as_array))
-                        {
-                            last_jianlai_items = Some(items.clone());
-                        }
-                        target = resolve_desktop_target(
-                            last_jianlai_elements.as_deref(),
-                            last_jianlai_snapshot_id.as_deref(),
-                            last_jianlai_items.as_deref(),
-                            &step.locator,
-                        );
                     }
                 }
             }
@@ -3082,12 +2810,12 @@ where
             }
         };
 
-        // Intra-recipe same-domain batch coalescing (`B8`): merge consecutive non-`confirm` browser steps
+        // Intra-recipe same-domain batch coalescing (`B8`): merge consecutive non-`confirm` steps
         // whose intermediate `expect` is empty and whose locators already resolve in the current view.
         let mut batch_end = idx;
         while batch_end + 1 < resolved.len() {
             let cur_step = &resolved[batch_end];
-            let next_step = resolved[batch_end + 1].clone();
+            let mut next_step = resolved[batch_end + 1].clone();
             if cur_step.confirm || next_step.confirm || cur_step.expect.is_some() {
                 break;
             }
@@ -3095,14 +2823,36 @@ where
                 next_step.tool.trim().to_ascii_lowercase().as_str(),
                 "chrome" | "browser"
             );
-            if !is_browser || !next_is_browser {
+            if next_is_browser != is_browser {
                 break;
+            }
+            if !next_is_browser && next_step.args.get("windowId").is_none() {
+                if let Some(hwid) = pending_handoff_window_id {
+                    if let Some(obj) = next_step.args.as_object_mut() {
+                        obj.insert("windowId".into(), json!(hwid));
+                    } else if next_step.args.is_null() {
+                        next_step.args = json!({ "windowId": hwid });
+                    }
+                }
             }
             let mut next_target = ResolvedLocatorTarget::default();
             if recipe_step_needs_target(&next_step) {
-                next_target.id = last_browser_elements
-                    .as_deref()
-                    .and_then(|els| parse_element_id_by_locator(els, &next_step.locator));
+                if next_is_browser {
+                    next_target.id = last_browser_elements
+                        .as_deref()
+                        .and_then(|els| parse_element_id_by_locator(els, &next_step.locator));
+                } else {
+                    next_target.id = last_jianlai_elements
+                        .as_deref()
+                        .and_then(|els| parse_element_id_by_locator(els, &next_step.locator));
+                    if next_target.id.is_none() {
+                        if let Some(ref items) = last_jianlai_items {
+                            if let Some(t) = match_structured_item_by_locator(items, &next_step.locator) {
+                                next_target = t;
+                            }
+                        }
+                    }
+                }
                 if next_target.id.is_none() && next_target.screen_point.is_none() && step_has_semantic_locator(&next_step) {
                     break;
                 }
@@ -3113,9 +2863,10 @@ where
             if !can_coalesce_recipe_calls(tool_name, &batch_args, next_tool, &next_args) {
                 break;
             }
+            let list_key = if tool_name == "browser_act" { "steps" } else { "actions" };
             if let (Some(dst), Some(mut src)) = (
-                batch_args.get_mut("steps").and_then(Value::as_array_mut),
-                next_args.get_mut("steps").and_then(Value::as_array_mut).map(std::mem::take),
+                batch_args.get_mut(list_key).and_then(Value::as_array_mut),
+                next_args.get_mut(list_key).and_then(Value::as_array_mut).map(std::mem::take),
             ) {
                 dst.append(&mut src);
                 batch_end += 1;
@@ -3138,45 +2889,26 @@ where
             }
         };
 
-        if is_browser {
-            if let Some(els) = val.get("elements").and_then(Value::as_str) {
+        if let Some(els) = val.get("elements").and_then(Value::as_str) {
+            if is_browser {
                 last_browser_elements = Some(els.to_string());
+            } else {
+                last_jianlai_elements = Some(els.to_string());
+                last_jianlai_items = None;
             }
+        } else if !is_browser {
+            // After a mutating desktop action without new elements, clear stale UIA items cache.
+            last_jianlai_items = None;
+        }
+
+        if is_browser {
             if let Some(hwid) = extract_handoff_window_id(&val) {
                 pending_handoff_window_id = Some(hwid);
-                pending_handoff_pid = extract_handoff_pid(&val);
-                last_jianlai_snapshot_id = None;
                 last_jianlai_elements = None;
                 last_jianlai_items = None;
             }
-        } else {
-            if let Some(sid) = val
-                .get("snapshot_id")
-                .or_else(|| val.get("snapshotId"))
-                .and_then(Value::as_str)
-            {
-                last_jianlai_snapshot_id = Some(sid.to_string());
-            }
-            if let Some(tree) = val
-                .get("tree_markdown")
-                .or_else(|| val.get("elements"))
-                .and_then(Value::as_str)
-            {
-                last_jianlai_elements = Some(tree.to_string());
-            }
-            if let Some(items) = val
-                .get("elements")
-                .and_then(Value::as_array)
-                .or_else(|| val.get("items").and_then(Value::as_array))
-            {
-                last_jianlai_items = Some(items.clone());
-            } else {
-                last_jianlai_items = None;
-            }
-            if val.pointer("/handoff/target").and_then(Value::as_str) == Some("browser") {
-                pending_handoff_window_id = None;
-                pending_handoff_pid = None;
-            }
+        } else if val.pointer("/handoff/target").and_then(Value::as_str) == Some("browser") {
+            pending_handoff_window_id = None;
         }
 
         let obs = extract_step_observation(&resolved[batch_end].tool, &val);
@@ -3385,20 +3117,16 @@ fn has_visual_screenshot(value: &Value) -> bool {
 }
 
 pub(crate) fn is_not_executed_error_payload(value: &Value) -> bool {
-    value.get("isError").and_then(Value::as_bool) == Some(true)
-        || value.get("effect").and_then(Value::as_str) == Some("refused")
-        || (value.get("status").and_then(Value::as_str) == Some("not_executed")
-            && value
-                .get("error")
-                .is_some_and(|e| !e.is_null() && e.as_str().is_none_or(|s| !s.is_empty())))
+    value.get("status").and_then(Value::as_str) == Some("not_executed")
+        && value
+            .get("error")
+            .is_some_and(|e| !e.is_null() && e.as_str().is_none_or(|s| !s.is_empty()))
 }
 
 // Only project a newly completed action, never historical messages. Preserve
 // identifiers, controls, geometry, and the original image references for binding.
 fn project_action_feedback(name: &str, value: &mut Value) {
-    if !matches!(name, "browser_act" | "run_steps" | "click" | "double_click" | "right_click" | "type_text" | "set_value" | "press_key" | "hotkey" | "scroll" | "drag")
-        || !value.is_object()
-    {
+    if !matches!(name, "browser_act" | "jianlai_act") || !value.is_object() {
         return;
     }
     let completed = value["completed"].as_u64().or_else(|| value["completedActions"].as_u64()).unwrap_or(0);
@@ -3460,37 +3188,52 @@ pub(crate) fn visual_outcome(name: &str, mut value: Value) -> ToolOutcome {
 // Apply only to the model's live invocation. Keep public defaults, recipe
 // arguments, explicit observation requests and previous messages unchanged.
 fn adaptive_visual_args(name: &str, args: &Value) -> Option<Value> {
-    if name != "browser_act"
-        || args.get("screenshot").is_some()
-        || args.get("feedback").is_some()
-        || args.get("imageId").is_some()
-        || args["coordinateSpace"] == "screen"
+    if args.get("screenshot").is_some() || args.get("feedback").is_some()
+        || args.get("imageId").is_some() || args["coordinateSpace"] == "screen"
     {
         return None;
     }
-    let steps = args["steps"].as_array()?;
-    if steps.is_empty()
-        || !steps.iter().all(|step| {
-            let numbered = step["id"].as_u64().is_some_and(|id| id > 0)
-                && step.get("x").is_none()
-                && step.get("y").is_none();
-            match step["op"].as_str() {
-                Some("expect" | "wait_until") => true,
-                Some("click") => {
-                    numbered
-                        && step["clicks"].as_u64().unwrap_or(1) == 1
-                        && step["button"].as_str().unwrap_or("left") == "left"
-                }
-                Some("type") => numbered && step["submit"] != true,
-                _ => false,
+    let (key, list, op) = match name {
+        "browser_act" => ("screenshot", "steps", "op"),
+        "jianlai_act" if cfg!(windows) => ("feedback", "actions", "action"),
+        _ => return None,
+    };
+    let steps = args[list].as_array()?;
+    // Only the already foldable tail is transparent. An intervening wait can
+    // change the target of the next action and cannot be discarded.
+    let mut operations = steps.as_slice();
+    if name == "jianlai_act" && args["background"] != true {
+        if let [action, wait] = operations {
+            if wait[op] == "wait" && matches!(action[op].as_str(), Some("type" | "toggle" | "select" | "click"))
+                && wait["ms"].as_u64().unwrap_or(250) <= 1500
+            {
+                operations = &steps[..1];
             }
-        })
-        || detect_high_risk_action(name, args).is_some()
-    {
+        }
+    }
+    if operations.is_empty() || !operations.iter().all(|step| {
+        let numbered = step["id"].as_u64().is_some_and(|id| id > 0)
+            && step.get("x").is_none() && step.get("y").is_none();
+        match step[op].as_str() {
+            Some("expect" | "wait_until") if name == "browser_act" => true,
+            Some("click") if name == "browser_act" => numbered
+                && step["clicks"].as_u64().unwrap_or(1) == 1
+                && step["button"].as_str().unwrap_or("left") == "left",
+            Some("wait") if name == "jianlai_act" => steps.len() == 1 && args["background"] != true
+                && step["ms"].as_u64().is_some_and(|ms| ms >= 1500),
+            Some("click") if name == "jianlai_act" => numbered && operations.len() == 1
+                && args["background"] != true && step["button"].as_str().unwrap_or("left") == "left",
+            Some("type") => numbered && step["submit"] != true,
+            Some("toggle" | "select") if name == "jianlai_act" => numbered,
+            Some("wait_until") if name == "jianlai_act" =>
+                matches!(step["condition"].as_str(), Some("control_appear" | "control_disappear")),
+            _ => false,
+        }
+    }) || detect_high_risk_action(name, args).is_some() {
         return None;
     }
     let mut live = args.clone();
-    live["screenshot"] = json!("auto");
+    live[key] = json!("auto");
     Some(live)
 }
 
@@ -3741,9 +3484,34 @@ mod tool_tests {
             explicit["screenshot"] = v;
             assert!(super::adaptive_visual_args("browser_act", &explicit).is_none());
         }
-        // Cua Driver tools manage observe/include_screenshot natively; adaptive_visual_args never mutates them.
-        assert!(super::adaptive_visual_args("click", &json!({"element_token":"s00000001:5"})).is_none());
-        assert!(super::adaptive_visual_args("run_steps", &json!({"steps":[{"tool":"click","args":{"element_token":"s00000001:5"}}]})).is_none());
+        let desktop = json!({"actions":[{"action":"toggle","id":5}]});
+        assert_eq!(super::adaptive_visual_args("jianlai_act", &desktop).is_some(), cfg!(windows));
+        assert!(super::adaptive_visual_args("jianlai_act",
+            &json!({"feedback":"desktop","actions":desktop["actions"]})).is_none());
+    }
+
+    #[test]
+    fn automation_adaptive_desktop_waits_keep_the_original_actions() {
+        for a in [json!({"action":"type","id":75,"text":"USA","clear":true}), json!({"action":"click","id":93})] {
+            let raw = json!({"actions":[a, {"action":"wait","ms":800}]});
+            let adapted = super::adaptive_visual_args("jianlai_act", &raw);
+            assert_eq!(adapted.is_some(), cfg!(windows));
+            if let Some(live) = adapted {
+                assert_eq!(live["actions"], raw["actions"]);
+                assert_eq!(live["feedback"], "auto");
+            }
+        }
+        for raw in [
+            json!({"actions":[{"action":"click","x":30,"y":50},{"action":"wait","ms":800}]}),
+            json!({"actions":[{"action":"click","id":1,"button":"right"}]}),
+            json!({"actions":[{"action":"click","id":1},{"action":"wait","ms":800},{"action":"click","id":2}]}),
+            json!({"actions":[{"action":"type","id":1,"submit":true},{"action":"wait","ms":500}]}),
+            json!({"actions":[{"action":"wait","ms":100}]}),
+            json!({"feedback":"screenshot","actions":[{"action":"wait","ms":8000}]}),
+            json!({"background":true,"actions":[{"action":"wait","ms":6000}]}),
+        ] {
+            assert!(super::adaptive_visual_args("jianlai_act", &raw).is_none(), "{raw}");
+        }
     }
 
     #[test]
@@ -3752,7 +3520,7 @@ mod tool_tests {
             "timingsMs":{"uia":34},"images":[{"path":"shot.jpg","imageId":"i","width":600,"pixelWidth":600}],
             "waitUntil":[{"matched":true}],"delta":{"changed":true,"focus":"open"}});
         let project = |value| {
-            let out = super::visual_outcome("run_steps", value);
+            let out = super::visual_outcome("jianlai_act", value);
             serde_json::from_str::<serde_json::Value>(out.content[0]["text"].as_str().unwrap()).unwrap()
         };
         let compact = project(ok.clone());
@@ -3784,9 +3552,8 @@ mod tool_tests {
                 assert_eq!(tools.iter().any(|tool| tool.name == name), !read_only);
             }
             assert_eq!(tools.iter().filter(|tool| crate::browser::tools::is_tool(tool.name)).count(), if read_only { 0 } else { 6 });
-            let expected_desktop = if read_only { 0 } else { crate::jianlai_tools::definitions().len() };
-            assert_eq!(tools.iter().filter(|tool| crate::jianlai_tools::is_tool(tool.name)).count(), expected_desktop);
-            assert!(tools.iter().all(|tool| !matches!(tool.name, "webview" | "chrome" | "jianlai" | "jianlai_view" | "jianlai_act" | "jianlai_windows" | "jianlai_recall")));
+            assert_eq!(tools.iter().filter(|tool| crate::jianlai_tools::is_tool(tool.name)).count(), if read_only { 0 } else { 5 });
+            assert!(tools.iter().all(|tool| !matches!(tool.name, "webview" | "chrome" | "jianlai")));
         }
         let root = tempfile::tempdir().unwrap();
         for tool in crate::browser::tools::definitions().iter().chain(crate::jianlai_tools::definitions()) {
@@ -3795,8 +3562,8 @@ mod tool_tests {
         }
         let invalid = super::execute_inner(root.path(),"browser_act",&json!({"steps":[{"op":"click","bogus":0}]}),Some(&crate::lyra::prompt::detect_shell()),None,"test","test",None).await;
         assert!(invalid.is_error && invalid.content[0]["text"].as_str().unwrap().contains("不接受字段 bogus"));
-        let invalid = super::execute_inner(root.path(),"jianlai_experience",&json!({"action":"save","scope":"notepad","task":"t","conditions":["open"],"steps":["s"],"checks":["saved"],"evidence":"ok"}),Some(&crate::lyra::prompt::detect_shell()),None,"test","test",None).await;
-        assert!(invalid.is_error && invalid.content[0]["text"].as_str().unwrap().contains("redacted"));
+        let invalid = super::execute_inner(root.path(),"jianlai_act",&json!({"actions":[{"action":"wait","x":0}]}),Some(&crate::lyra::prompt::detect_shell()),None,"test","test",None).await;
+        assert!(invalid.is_error && invalid.content[0]["text"].as_str().unwrap().contains("不接受字段 x"));
         let result = super::execute_inner(root.path(), "edit_image", &json!({}), None, None, "test", "test", None).await;
         assert!(result.is_error);
         assert!(result.content[0]["text"].as_str().unwrap().contains("只读"));
@@ -3807,11 +3574,12 @@ mod tool_tests {
 
     #[test]
     fn jianlai_compaction_preserves_recovery_hints_and_input_receipts() {
-        let value = json!({"effect":"refused","code":"background_unavailable","hint":"escalate to foreground",
-            "next_call":{"tool":"click","arguments":{"pid":1,"window_id":42,"delivery_mode":"foreground"}},
-            "escalation":{"recommended":"foreground"},"opaque":"x".repeat(10000)});
+        let value = json!({"status":"not_executed","completedActions":0,"inputAttempted":false,
+            "actionReceipts":[{"index":0,"preparation":"overlay_closed","targetInput":"not_dispatched","evidence":"target_still_disabled"}],
+            "nextTool":"jianlai_act","nextArguments":{"snapshotId":"s","imageId":"i"},
+            "nextCall":{"tool":"jianlai_windows","arguments":{"action":"activate","windowId":42}},"opaque":"x".repeat(10000)});
         let compact: serde_json::Value = serde_json::from_str(&super::compact_browser_result(&value,1024)).unwrap();
-        for key in ["effect","code","hint","next_call","escalation"] { assert_eq!(compact[key],value[key]); }
+        for key in ["status","completedActions","inputAttempted","actionReceipts","nextTool","nextArguments","nextCall"] { assert_eq!(compact[key],value[key]); }
         let browser = json!({"ok":false,"completed":1,"inputVerification":"unconfirmed",
             "actionReceipts":[{"step":1,"op":"type","inputVerification":"unconfirmed"}],
             "recoveryHint":"check current content","opaque":"x".repeat(10000)});
@@ -4378,7 +4146,7 @@ mod browser_governance_tests {
         let seen_timeout_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> = Default::default();
         let timeout_slot = seen_timeout_cancel.clone();
         let timeout_err = run_visual_with_guard(
-            "run_steps",
+            "jianlai_act",
             std::time::Duration::from_millis(25),
             None,
             move |call_cancel| {
@@ -4398,7 +4166,7 @@ mod browser_governance_tests {
         let seen_drop_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> = Default::default();
         let drop_slot = seen_drop_cancel.clone();
         let mut fut = Box::pin(run_visual_with_guard(
-            "run_steps",
+            "jianlai_act",
             std::time::Duration::from_secs(30),
             None,
             move |call_cancel| {
@@ -4441,12 +4209,31 @@ mod browser_governance_tests {
         assert_eq!(norm_browser["steps"][1]["key"], "Enter");
         assert_eq!(norm_browser["steps"][2]["dy"], 500);
 
+        let norm_jianlai = normalize_visual_args(
+            "jianlai_act",
+            &json!({
+                "steps": [
+                    {"op": "click", "id": 1, "clicks": 2},
+                    {"op": "hover", "id": 2},
+                    {"op": "press", "text": "Ctrl+C"},
+                    {"op": "scroll", "dy": 600}
+                ],
+                "screenshot": false
+            }),
+        );
+        assert!(norm_jianlai.get("steps").is_none());
+        assert_eq!(norm_jianlai["feedback"], "none");
+        assert_eq!(norm_jianlai["actions"][0]["action"], "double_click");
+        assert_eq!(norm_jianlai["actions"][1]["action"], "move");
+        assert_eq!(norm_jianlai["actions"][2]["key"], "Ctrl+C");
+        assert_eq!(norm_jianlai["actions"][3]["delta"], 6);
+
         // Unknown fields must NOT be silently stripped.
         let keeps_bogus = normalize_visual_args("browser_act", &json!({"steps":[{"op":"click","bogus":0}]}));
         assert_eq!(keeps_bogus["steps"][0]["bogus"], 0);
 
-        // High-risk detection catches explicit confirm, payment/delete commits, and Shift+Delete
-        // across both browser_act and Cua Driver native tools, while allowing benign clicks/typing.
+        // High-risk detection catches explicit confirm, payment/delete commits, and Shift+Delete,
+        // while allowing benign clicks/typing.
         assert!(detect_high_risk_action("browser_act", &json!({"steps":[{"op":"click","id":1}],"notes":"点击搜索"})).is_none());
         let pay = detect_high_risk_action(
             "browser_act",
@@ -4455,13 +4242,8 @@ mod browser_governance_tests {
         .expect("payment commit should trigger high-risk confirmation");
         assert!(pay.confirm_token.starts_with("hr-"));
         assert!(detect_high_risk_action(
-            "hotkey",
-            &json!({"keys":["shift","delete"]})
-        )
-        .is_some());
-        assert!(detect_high_risk_action(
-            "run_steps",
-            &json!({"steps":[{"tool":"hotkey","args":{"keys":["shift","delete"]}}]})
+            "jianlai_act",
+            &json!({"actions":[{"action":"press","key":"Shift+Delete"}]})
         )
         .is_some());
         assert!(detect_high_risk_action(
@@ -4588,8 +4370,8 @@ mod browser_governance_tests {
         assert!(matches!(paused, RecipeRunOutcome::NeedsConfirmation { step_index: 2, .. }));
         assert_eq!(calls.lock().unwrap().len(), 2);
 
-        // 2. Replay with allow_confirmed=true executes both chrome & Cua desktop domains end-to-end
-        //    (performing a tree-first get_window_state(include_screenshot=false) probe to dynamically resolve element_token).
+        // 2. Replay with allow_confirmed=true executes both chrome & jianlai domains end-to-end
+        //    (performing a Text-First jianlai_view(screenshot=false) probe to dynamically resolve [4] Button "保存").
         let full_calls: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Default::default();
         let full_ref = full_calls.clone();
         let completed = replay_recipe_steps_with(&loaded, &params, true, None, move |tool, args| {
@@ -4604,31 +4386,22 @@ mod browser_governance_tests {
                     "browser_act" => Ok(json!({
                         "ok": true,
                         "url": "https://portal.example/orders?q=Q4",
-                        "delta": { "handoff": { "pid": 100, "windowId": 2001, "title": "另存为", "app": "Google Chrome" } }
+                        "delta": { "handoff": { "title": "另存为", "app": "Google Chrome" } }
                     })),
-                    "get_window_state" => {
-                        assert_eq!(args["include_screenshot"], false);
-                        assert_eq!(args["query"], "保存");
-                        assert_eq!(args["pid"], 100);
-                        assert_eq!(args["window_id"], 2001);
+                    "jianlai_view" => {
+                        assert_eq!(args["screenshot"], false);
+                        assert_eq!(args["filter"], "保存");
                         Ok(json!({
-                            "snapshot_id": "s00000001",
-                            "tree_markdown": "[4] Button \"保存\" automationId=btn_save",
-                            "elements": [{
-                                "element_index": 4,
-                                "element_token": "s00000001:4",
-                                "role": "Button",
-                                "name": "保存",
-                                "automation_id": "btn_save"
-                            }]
+                            "elements": "[4] Button \"保存\" automationId=btn_save @(880,620)"
                         }))
                     }
-                    "click" => {
-                        assert_eq!(args["element_token"], "s00000001:4", "must resolve live Cua element_token from get_window_state");
+                    "jianlai_act" => {
+                        assert_eq!(args["actions"][0]["action"], "click");
+                        assert_eq!(args["actions"][0]["id"], 4, "must resolve live UIA [4] from jianlai_view");
+                        assert_eq!(args["feedback"], "elements");
                         Ok(json!({
-                            "effect": "confirmed",
-                            "app_name": "Google Chrome",
-                            "window_title": "订单列表",
+                            "status": "executed",
+                            "activeWindow": { "app": "Google Chrome", "title": "订单列表" },
                             "text": "导出已保存成功"
                         }))
                     }
@@ -4640,7 +4413,7 @@ mod browser_governance_tests {
         .unwrap();
         assert!(matches!(completed, RecipeRunOutcome::Completed { executed_steps: 3, .. }));
         let names: Vec<String> = full_calls.lock().unwrap().iter().map(|(t, _)| t.clone()).collect();
-        assert_eq!(names, vec!["browser_tabs", "browser_act", "get_window_state", "click"]);
+        assert_eq!(names, vec!["browser_tabs", "browser_act", "jianlai_view", "jianlai_act"]);
 
         // 3. Cancellation flag immediately halts replay before invoking tools.
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -4665,34 +4438,31 @@ mod browser_governance_tests {
     async fn r3_cross_stack_projection_negation_guard_batch_replay_and_clipboard_preservation() {
         use crate::tool_experience::{RecipeRunOutcome, RecipeStep, StepLocator};
 
-        // 1. Cross-stack viewportPoint / toViewportPoint -> physical screen coordinate projection for Cua Driver tools.
+        // 1. Cross-stack viewportPoint / toViewportPoint -> physical screen coordinate projection.
         let drag_in = json!({
             "viewportScreenRect": [120, 160, 1600, 900, 1.25],
-            "from_x": 60,
-            "from_y": 300,
-            "toViewportPoint": [400, 240]
+            "actions": [{
+                "action": "drag",
+                "x": 60,
+                "y": 300,
+                "toViewportPoint": [400, 240]
+            }, {
+                "action": "click",
+                "viewportPoint": [80, 40]
+            }]
         });
-        let projected_drag = project_cross_stack_coords("drag", &drag_in).unwrap();
-        assert!(projected_drag.get("viewportScreenRect").is_none());
-        assert_eq!(projected_drag["target"], json!({"kind": "desktop", "display_id": "primary"}));
-        assert_eq!(projected_drag["to_x"], 620);
-        assert_eq!(projected_drag["to_y"], 460);
-        assert!(projected_drag.get("toViewportPoint").is_none());
-
-        let click_in = json!({
-            "viewportScreenRect": [120, 160, 1600, 900, 1.25],
-            "viewportPoint": [80, 40]
-        });
-        let projected_click = project_cross_stack_coords("click", &click_in).unwrap();
-        assert_eq!(projected_click["x"], 220);
-        assert_eq!(projected_click["y"], 210);
-        assert_eq!(projected_click["target"], json!({"kind": "desktop", "display_id": "primary"}));
-        assert_eq!(projected_click["delivery_mode"], "foreground");
-
+        let projected = project_cross_stack_coords("jianlai_act", &drag_in).unwrap();
+        assert!(projected.get("viewportScreenRect").is_none());
+        assert_eq!(projected["coordinateSpace"], "screen");
+        assert_eq!(projected["actions"][0]["toX"], 620);
+        assert_eq!(projected["actions"][0]["toY"], 460);
+        assert!(projected["actions"][0].get("toViewportPoint").is_none());
+        assert_eq!(projected["actions"][1]["x"], 220);
+        assert_eq!(projected["actions"][1]["y"], 210);
         // Out-of-viewport coordinates are rejected cleanly before clicking random desktop icons.
-        assert!(project_cross_stack_coords("click", &json!({
+        assert!(project_cross_stack_coords("jianlai_act", &json!({
             "viewportScreenRect": [0, 0, 1000, 800, 2.0],
-            "viewportPoint": [600, 100]
+            "actions": [{ "action": "click", "viewportPoint": [600, 100] }]
         })).is_err());
 
         // 2. Negation collision & role-only guards in `parse_element_id_by_locator`.
@@ -4766,26 +4536,24 @@ mod browser_governance_tests {
                         assert_eq!(args["steps"].as_array().unwrap().len(), 2);
                         Ok(json!({
                             "ok": true,
-                            "delta": { "handoff": { "pid": 4242u64, "windowId": 778899u64, "class": "#32770", "title": "打开" } }
+                            "delta": { "handoff": { "windowId": 778899u64, "class": "#32770", "title": "打开" } }
                         }))
                     }
-                    "get_window_state" => {
-                        assert_eq!(args["pid"], 4242u64, "handoff.pid must propagate automatically");
-                        assert_eq!(args["window_id"], 778899u64, "handoff.windowId must propagate automatically");
+                    "jianlai_view" => {
+                        assert_eq!(args["windowId"], 778899u64, "handoff.windowId must propagate automatically");
                         Ok(json!({
-                            "snapshot_id": "s00000002",
-                            "elements": [
-                                { "role": "Button", "name": "取消打开", "frame": { "x": 660, "y": 480, "width": 80, "height": 40 } },
-                                { "role": "Button", "name": "打开", "frame": { "x": 580, "y": 480, "width": 80, "height": 40 } }
+                            "items": [
+                                { "role": "Button", "name": "取消打开", "screen": { "x": 660, "y": 480, "width": 80, "height": 40 } },
+                                { "role": "Button", "name": "打开", "screen": { "x": 580, "y": 480, "width": 80, "height": 40 }, "center": { "x": 310, "y": 250 } }
                             ]
                         }))
                     }
-                    "click" => {
-                        assert_eq!(args["target"], json!({"kind": "desktop", "display_id": "primary"}));
-                        assert_eq!(args["delivery_mode"], "foreground");
-                        assert_eq!(args["x"], 620);
-                        assert_eq!(args["y"], 500);
-                        Ok(json!({ "effect": "confirmed" }))
+                    "jianlai_act" => {
+                        assert_eq!(args["windowId"], 778899u64);
+                        assert_eq!(args["coordinateSpace"], "screen");
+                        assert_eq!(args["actions"][0]["x"], 620);
+                        assert_eq!(args["actions"][0]["y"], 500);
+                        Ok(json!({ "status": "executed" }))
                     }
                     other => panic!("unexpected tool: {other}"),
                 }
@@ -4794,7 +4562,7 @@ mod browser_governance_tests {
         assert!(matches!(res, RecipeRunOutcome::Completed { executed_steps: 3, .. }));
         assert_eq!(log.lock().unwrap().len(), 4, "2 browser steps coalesced into 1 browser_act RPC");
 
-        // Verify object-shaped `center` fallback and desktop `type_text` / `click` resolution.
+        // Verify object-shaped `center` fallback and screen-space `type` / `dismiss` resolution in `jianlai`.
         let center_only_items = vec![
             json!({ "role": "Edit", "name": "文件名(N):", "center": { "x": 410, "y": 445 } }),
         ];
@@ -4814,11 +4582,12 @@ mod browser_governance_tests {
             confirm: false,
         };
         let (t_tool, t_args) = recipe_step_to_tool_call_resolved(&type_step, matched_edit).unwrap();
-        assert_eq!(t_tool, "type_text");
-        assert_eq!(t_args["target"], json!({"kind": "desktop", "display_id": "primary"}));
-        assert_eq!(t_args["x"], 410);
-        assert_eq!(t_args["y"], 445);
-        assert_eq!(t_args["text"], "report.pdf");
+        assert_eq!(t_tool, "jianlai_act");
+        assert_eq!(t_args["coordinateSpace"], "screen");
+        assert_eq!(t_args["actions"][0]["action"], "type");
+        assert_eq!(t_args["actions"][0]["x"], 410);
+        assert_eq!(t_args["actions"][0]["y"], 445);
+        assert_eq!(t_args["actions"][0]["text"], "report.pdf");
 
         let dismiss_step = RecipeStep {
             tool: "jianlai".into(),
@@ -4829,10 +4598,11 @@ mod browser_governance_tests {
             confirm: false,
         };
         let (d_tool, d_args) = recipe_step_to_tool_call_resolved(&dismiss_step, ResolvedLocatorTarget::default()).unwrap();
-        assert_eq!(d_tool, "click");
-        assert_eq!(d_args["target"], json!({"kind": "desktop", "display_id": "primary"}));
-        assert_eq!(d_args["x"], 200);
-        assert_eq!(d_args["y"], 180);
+        assert_eq!(d_tool, "jianlai_act");
+        assert_eq!(d_args["coordinateSpace"], "screen");
+        assert_eq!(d_args["actions"][0]["action"], "dismiss");
+        assert_eq!(d_args["actions"][0]["x"], 200);
+        assert_eq!(d_args["actions"][0]["y"], 180);
 
         // 5. ConfirmPolicy high-risk replay detection + 16KB clipboard TSV preservation in `compact_browser_result`.
         let dir = tempfile::tempdir().unwrap();
@@ -4956,31 +4726,31 @@ mod browser_governance_tests {
         assert_eq!(act_details["images"][0]["path"], "/tmp/act.jpg");
 
         let jl_not_exec_no_shot = visual_outcome(
-            "click",
+            "jianlai_act",
             json!({
-                "isError": true,
-                "effect": "refused",
-                "code": "stale_element_token",
-                "error": "element_token is stale"
+                "status": "not_executed",
+                "completedActions": 0,
+                "errorCode": "observation_required",
+                "error": "先前快照已失效"
             }),
         );
         assert!(
             jl_not_exec_no_shot.is_error,
-            "refused / isError with 0 screenshots must be flagged is_error=true"
+            "not_executed with error and 0 screenshots must be flagged is_error=true"
         );
 
         let jl_not_exec_with_shot = visual_outcome(
-            "click",
+            "jianlai_act",
             json!({
-                "effect": "refused",
-                "code": "background_unavailable",
-                "error": "background unavailable, attached observation",
-                "images": [{ "imageId": "window-1", "path": "/tmp/desk.png" }]
+                "status": "not_executed",
+                "completedActions": 0,
+                "error": "旧snapshotId已失效，附当前观察",
+                "images": [{ "imageId": "monitor-1", "path": "/tmp/desk.jpg" }]
             }),
         );
         assert!(
             !jl_not_exec_with_shot.is_error,
-            "screenshot-bearing refused outcome keeps is_error=false so image is delivered"
+            "screenshot-bearing not_executed keeps is_error=false so image is delivered"
         );
     }
 
@@ -5110,21 +4880,25 @@ mod browser_governance_tests {
         let empty_receipts = slim_visual_details(json!({ "status": "executed", "actionReceipts": [] }));
         assert!(empty_receipts.get("actionReceipts").is_none());
 
-        // 3. `normalize_visual_args` strips `_comment` from top-level args AND nested `steps[*]` / `target`,
+        // 3. `normalize_visual_args` strips `_comment` from top-level args AND nested `actions[*]` / `steps[*]` / `target`,
         //    passing strict `additionalProperties: false` schema validation while still preserving unknown bogus keys!
         let jl_with_comments = normalize_visual_args(
-            "jianlai_experience",
+            "jianlai_act",
             &json!({
-                "_comment": "search experience",
-                "action": "search",
-                "scope": "notepad",
-                "task": "save"
+                "_comment": "wait for window then click confirm",
+                "windowId": 920184,
+                "actions": [
+                    { "_comment": "T07 wait_until", "action": "wait_until", "condition": "window_title", "text": "Chrome", "timeoutMs": 3000 },
+                    { "_comment": "click confirm", "action": "click", "id": 73 }
+                ]
             }),
         );
         assert!(jl_with_comments.get("_comment").is_none());
+        assert!(jl_with_comments["actions"][0].get("_comment").is_none());
+        assert!(jl_with_comments["actions"][1].get("_comment").is_none());
         assert!(
-            crate::jianlai_tools::arguments("jianlai_experience", &jl_with_comments).is_ok(),
-            "jianlai_experience with stripped _comment must pass strict schema validation"
+            crate::jianlai_tools::arguments("jianlai_act", &jl_with_comments).is_ok(),
+            "jianlai_act with stripped _comment must pass strict schema validation"
         );
 
         let br_with_comments = normalize_visual_args(
@@ -5149,11 +4923,11 @@ mod browser_governance_tests {
         );
 
         let still_rejects_bogus = normalize_visual_args(
-            "jianlai_experience",
-            &json!({ "_comment": "benign", "action": "search", "bogusField": 123 }),
+            "jianlai_act",
+            &json!({ "_comment": "benign", "actions": [{ "action": "click", "id": 1, "bogusField": 123 }] }),
         );
         assert!(still_rejects_bogus.get("_comment").is_none());
-        assert_eq!(still_rejects_bogus["bogusField"], 123);
-        assert!(crate::jianlai_tools::arguments("jianlai_experience", &still_rejects_bogus).is_err());
+        assert_eq!(still_rejects_bogus["actions"][0]["bogusField"], 123);
+        assert!(crate::jianlai_tools::arguments("jianlai_act", &still_rejects_bogus).is_err());
     }
 }

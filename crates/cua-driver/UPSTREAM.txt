@@ -1,5 +1,0 @@
-Repository: https://github.com/trycua/cua
-Commit: 35a52b1cc816f6b4f227ada223587ea7f91a4c53
-License: MIT (see LICENSE.md)
-Subtree: libs/cua-driver (7 runtime crates + Skills + wayland-helper)
-

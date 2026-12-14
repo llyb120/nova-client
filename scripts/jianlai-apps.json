@@ -4,11 +4,11 @@
     "match": ["wechat", "weixin", "wxwork", "企业微信", "微信", "qq", "qq.exe", "tim", "tim.exe", "dingtalk", "钉钉", "feishu", "lark", "飞书"],
     "rules": [
       "找人：目标已在当前可见的会话列表里就直接点它（不要重搜）；否则点左上搜索框（企业微信不响应 Ctrl+F），只 type 姓名（不要传 submit=true，也不要立刻按 Enter），等下拉列表明确出现「联系人」分区与目标人名后再点击该联系人项；企业微信搜索是异步的，群聊常比联系人先出现，盲按 Enter 极易误进含该人的群聊；不在会话列表里滚动猜。",
-      "发消息：直接对底部输入区用 element_token 执行 set_value/type_text（或 click 聚焦后 type_text）；Enter 发送、Shift+Enter 换行；用户只要草稿时不要 press_key Enter。",
+      "发消息：直接对底部输入区用带 x/y（或 id）的 type 自动点击聚焦并输入（若前一步已 click 聚焦则 type 同时省略 x 和 y）；Enter（或 submit=true）发送、Shift+Enter 换行；用户只要草稿时不要 press Enter 或传 submit=true。",
       "发送前必须核对标题栏/会话名与左侧高亮项均为目标对话，群名与人名高度相似，发错不可撤。",
       "发送完成：目标会话出现本次内容的消息气泡、输入框已清空且没有明确失败或发送中提示，就按已发送结束。企业微信气泡旁的空心圆/未读标记不代表仍在发送；用户未要求时不等已读或回复。明确发送中才短暂等待复查，失败时先核对状态，不重复发送。",
       "严禁在微信/企微主窗口无独立模态框时按 Escape（Esc 会将微信主窗口直接隐藏到系统托盘；若已隐藏可用快捷键 Ctrl+Alt+W 唤出）。",
-      "输入区工具条纯图标按钮（如左下角 😊表情、📁文件、✂截图）无文字无标签：点击后若 effect=suspected_noop，先对工具条调 zoom(capture_id=...) 放大定位修正坐标，切勿在原坐标 ±2px 盲目连点；发图片或文件用该工具条按钮，拖拽与剪贴板粘贴常不生效。",
+      "输入区工具条纯图标按钮（如左下角 😊表情、📁文件、✂截图）无文字无 OCR 标号：点击后若 delta.changed=false，必须对照新截图中光标剑尖与目标图标的实际像素位置修正坐标（或先对工具条调 jianlai_view(zoom=...) 放大定位），切勿在原坐标 ±2px 盲目连点；发图片或文件用该工具条按钮，拖拽与剪贴板粘贴常不生效。",
       "撤回、删除会话、退群不可逆，未明确授权不做。"
     ]
   },
@@ -55,7 +55,7 @@
     "match": ["systemsettings", "applicationframehost", "设置", "system settings", "system preferences"],
     "rules": [
       "优先通过左侧搜索框输入设置项名称再点击结果，少靠多级菜单盲翻。",
-      "开关、复选框和单选项优先传 element_token（后台 UIA 语义直调，不抢焦点）。"
+      "开关、复选框和单选项优先传控件编号 id（支持 UIA 语义直调 toggle/select）。"
     ]
   },
   {

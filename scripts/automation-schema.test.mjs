@@ -2,6 +2,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+const tool = async name=>JSON.parse(await readFile(new URL(`./${name}-tool.json`,import.meta.url),'utf8'));
 test('password book uses one freeform secret and never derives public names from it', async()=>{
   const [vault,view] = await Promise.all([
     readFile(new URL('../src-tauri/src/vault.rs',import.meta.url),'utf8'),
@@ -94,35 +95,81 @@ test('New browser_* engine uses pointer-driven virtual cursor, SoM badges, and 6
   assert.match(annotate, /draw_som_overlay/);
 });
 
-test('Jianlai embeds MIT Cua Driver in-process with background-first posture and virtual cursor overlay', async()=>{
-  const [license, upstream, jianlaiRs, jianlaiToolsRs, glowRs, cargoToml, provider, context] = await Promise.all([
-    readFile(new URL('../crates/cua-driver/LICENSE.md', import.meta.url), 'utf8'),
-    readFile(new URL('../crates/cua-driver/UPSTREAM.txt', import.meta.url), 'utf8'),
-    readFile(new URL('../src-tauri/src/jianlai.rs', import.meta.url), 'utf8'),
-    readFile(new URL('../src-tauri/src/jianlai_tools.rs', import.meta.url), 'utf8'),
-    readFile(new URL('../src-tauri/src/agent_glow.rs', import.meta.url), 'utf8'),
-    readFile(new URL('../src-tauri/Cargo.toml', import.meta.url), 'utf8'),
-    readFile(new URL('../src-tauri/src/lyra/provider.rs', import.meta.url), 'utf8'),
-    readFile(new URL('../src-tauri/src/lyra/context.rs', import.meta.url), 'utf8'),
+test('Jianlai keeps pre-confirmed step rules and screenshot invariants', async()=>{
+  const jianlai = await tool('jianlai');
+  const guidance = jianlai.inputSchema.properties.actions.description;
+  assert.match(guidance, /无论有无经验/);
+  assert.match(guidance, /没有经验或检索无命中也直接根据界面和任务推演/);
+  assert.match(guidance, /2–4步/);
+  assert.match(guidance, /不猜未来坐标/);
+  const typing = jianlai.inputSchema.properties.actions.items.properties.text.description;
+  assert.match(typing, /Windows的type整段粘贴，目标读取后自动恢复原剪贴板，从不逐字模拟按键/);
+  assert.doesNotMatch(jianlai.description, /Unicode/);
+  assert.match(typing, /clipboard\.text.*相等就不重输/);
+  assert.match(typing, /未核验前不发送/);
+  assert.match(jianlai.inputSchema.properties.snapshotId.description, /可选.*省略.*本会话.*同模式/);
+  assert.match(jianlai.inputSchema.properties.snapshotId.description, /不因漏填ID要求补参/);
+  assert.match(jianlai.inputSchema.properties.snapshotId.description, /纯wait不依赖快照/);
+  assert(jianlai.description.length < 650, 'Keep operation-specific instructions beside their parameters');
+  assert.match(jianlai.description, /已满足就立即汇报并结束/);
+  assert.match(jianlai.description, /verification=unverified不要求额外检查/);
+  assert.match(jianlai.description, /executed只表示输入已发送，不代表界面加载完成或业务成功/);
+  assert.match(jianlai.description, /禁止再截图、查状态/);
+  assert.match(jianlai.inputSchema.properties.feedback.description, /截图只采一帧.*显式wait后观察/);
+  assert.match(jianlai.inputSchema.properties.notes.description, /原样返回，未经工具验证/);
+  assert.match(jianlai.inputSchema.properties.experience.description, /返回accepted即可收尾/);
+  assert.match(jianlai.inputSchema.properties.observe.description, /无匹配或有歧义/);
+  assert.match(jianlai.inputSchema.properties.observe.description, /普通模式查询不激活窗口.*focused\/observedWindowFocused=false.*先显式activate\(windowId\)并核对反馈.*nextCall.*不得把命中窗口等同当前输入目标/);
+  assert.match(jianlai.inputSchema.properties.windowId.description, /不激活窗口.*observe中的focused\/observedWindowFocused规则/);
+  assert.match(jianlai.inputSchema.properties.actions.description, /普通模式指针操作不因焦点隐式activate/);
+  assert.match(jianlai.inputSchema.properties.region.description, /新snapshotId\/imageId.*左上角\(0,0\).*images中的width\/height.*不加region偏移或使用显示放大后的坐标/);
+  assert.match(jianlai.inputSchema.properties.imagePath.description, /仅供阅读，不产生可操作快照.*当前截图的snapshotId\/imageId/);
+  assert.equal(jianlai.inputSchema.properties.plan, undefined);
+  assert.deepEqual(jianlai.inputSchema.properties.actions.items.allOf[0].then, { required: ['x', 'y'] });
+  assert(!jianlai.inputSchema.properties.operation.enum.includes('advise'));
+  assert.equal(jianlai.inputSchema.properties.advice, undefined);
+  assert(jianlai.inputSchema.properties.operation.enum.includes('run'));
+  assert.equal(jianlai.inputSchema.properties.vision, undefined);
+  assert.equal(jianlai.inputSchema.properties.look, undefined);
+});
+
+test('Jianlai keeps the latest two full images of each screen independent', async()=>{
+  const [jianlai, source, nova, provider, context] = await Promise.all([
+    tool('jianlai'),
+    Promise.all([
+      'jianlai.rs',
+      'jianlai/capture.rs',
+      'jianlai/input.rs',
+      'jianlai/perception.rs',
+      'jianlai/platform.rs',
+      'jianlai/settle.rs',
+      'jianlai/snapshot.rs',
+      'jianlai/tests.rs',
+    ].map(file => readFile(new URL(`../src-tauri/src/${file}`,import.meta.url),'utf8'))).then(parts => parts.join('\n')),
+    readFile(new URL('../src-tauri/src/jianlai/nova_regions.rs',import.meta.url),'utf8'),
+    readFile(new URL('../src-tauri/src/lyra/provider.rs',import.meta.url),'utf8'),
+    readFile(new URL('../src-tauri/src/lyra/context.rs',import.meta.url),'utf8'),
   ]);
-  assert.match(license, /MIT License/);
-  assert.match(upstream, /trycua\/cua/);
-  assert.match(cargoToml, /cua-driver-core/);
-  assert.match(cargoToml, /cua-driver-contract/);
-  assert.match(cargoToml, /cua-cursor-motion/);
-  assert.match(cargoToml, /cursor-overlay/);
-  assert.doesNotMatch(cargoToml, /enigo/);
-  assert.match(jianlaiRs, /is_foreground_desktop_call/);
-  assert.match(jianlaiRs, /overlay::run_on_thread|attach_to_existing_main_thread/);
-  assert.match(jianlaiRs, /init_self_weak/);
-  assert.match(jianlaiToolsRs, /EXPOSED_CUA_TOOLS/);
-  assert.match(jianlaiToolsRs, /delivery_mode=\\"background\\"/);
-  const exposedSlice = jianlaiToolsRs.match(/pub\(crate\) const EXPOSED_CUA_TOOLS:[\s\S]*?\];/)?.[0] ?? '';
-  assert.ok(exposedSlice.length > 0, 'EXPOSED_CUA_TOOLS declaration must exist');
-  assert.doesNotMatch(exposedSlice, /"parse_visual_regions"|"browser_click"|"get_browser_state"/);
-  assert.doesNotMatch(glowRs, /watch_lit[\s\S]{0,160}active\(true\)/);
-  assert.match(provider, /Screenshots|Direct image pixels/);
-  assert.match(context, /KEEP_FRAMES.*keep\[index\] = true/);
+  assert.match(jianlai.description,/不跨屏拼接.*每屏最近2张完整图独立保留.*无需read\/recall/);
+  assert.match(jianlai.inputSchema.properties.imageId.description,/每屏只保留最新2张不同内容的完整图.*unchanged复用同一图/);
+  assert.match(jianlai.inputSchema.properties.feedback.description,/Nova自身可见界面.*与Nova是否前台无关/);
+  assert.match(jianlai.inputSchema.properties.feedback.description,/images\[\]\.unchanged=true.*复用上一张同内容图.*本次snapshotId\/imageId.*不代表动作失败.*不重放输入或循环截图/);
+  assert.match(jianlai.inputSchema.properties.feedback.description,/局部操作后也回整屏.*background:true仍反馈原目标/);
+  assert.match(jianlai.inputSchema.properties.actions.description,/images\[\]\.frame.*scroll在actions中的0起始下标.*仅供阅读、不参与普通帧流替换或定位/);
+  assert.match(jianlai.inputSchema.properties.imageId.description,/顶层最新snapshotId.*最终观察中不带frame/);
+  assert.doesNotMatch(source,/"(?:deltaNotice|unchangedNotice|framesNotice|coordinateNotice)"|局部操作后的反馈恢复所属完整屏幕|历史截图仅供阅读，不产生可操作快照/);
+  assert.doesNotMatch(source,/deltaPolicy|adaptive-grid|latestDeltas/);
+  assert.match(source,/nova_regions::expand_scaled_regions\(&ignored, original_pixels, image\.dimensions\(\)\)/);
+  assert.match(source,/nova_regions::comparison_pixels\(&image, &padded_ignored\)/);
+  assert.match(source,/DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2/);
+  assert.doesNotMatch(source,/mod desktop|desktop::compose|context-region/);
+  assert.doesNotMatch(nova,/GetForegroundWindow/);
+  assert.match(nova,/GetTopWindow\(parent\)/);
+  assert.match(nova,/TrayClockWClass/);
+  assert.match(source,/nova_regions::stable\(&nova_bounds, &nova_regions::visible\(\)\)/);
+  assert.match(provider,/Screenshots|Direct image pixels/);
+  assert.doesNotMatch(provider,/stream\.starts_with\("monitor-"\).*"desktop"/);
+  assert.match(context,/KEEP_FRAMES.*keep\[index\] = true/);
 });
 
 test('R3 orchestration wires two-tier surface lock, guarded _when chaining, cross-stack DPI projection, and EphemeralVisualWindow', async()=>{
@@ -166,7 +213,7 @@ test('jianlai-apps.json schema and WeChat 4.x chat rules stay valid and actionab
     'chat rules must warn against Escape hiding WeChat to system tray and document Ctrl+Alt+W',
   );
   assert(
-    chat.rules.some((r) => r.includes('suspected_noop') && r.includes('zoom(capture_id=...)')),
-    'chat rules must guide pure-icon toolbar calibration via zoom when suspected_noop',
+    chat.rules.some((r) => r.includes('delta.changed=false') && r.includes('jianlai_view(zoom=...)')),
+    'chat rules must guide pure-icon toolbar calibration when delta.changed=false',
   );
 });
