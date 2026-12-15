@@ -57,6 +57,9 @@ pub const SCRATCH_MARK: &str = "Nova-scratch";
 /// Native global shortcut event for creating a new session.
 const EV_NEW_SESSION_SHORTCUT: &str = "session-shortcut:new-session";
 const EV_OPEN_UNREAD_SHORTCUT: &str = "session-shortcut:open-unread";
+/// Native global double-Alt event for waking Nova and opening the session search modal.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const EV_OPEN_SEARCH_SHORTCUT: &str = "session-shortcut:open-search";
 
 pub use path_env::init_process_path;
 pub use server::configure_from_args as configure_server_mode;

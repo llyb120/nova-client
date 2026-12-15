@@ -25,6 +25,7 @@ import { mountBrowserTabShortcuts, mountSessionShortcuts, setShortcutRecordingAc
 import {
   activeTabRootId,
   closeTab,
+  openAllSessionsModal,
   reopenLastClosedTab,
   switchTabByIndex,
   switchTabRelative,
@@ -186,6 +187,7 @@ export default function App() {
       });
     onGlobalShortcut("session-shortcut:new-session", () => openNewSession(selectedChatText()));
     onGlobalShortcut("session-shortcut:open-unread", () => void openNextUnreadThread());
+    onGlobalShortcut("session-shortcut:open-search", () => openAllSessionsModal("all"));
     return () => {
       disposeWindowResizeGuard();
       disposed = true;

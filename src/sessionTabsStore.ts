@@ -334,6 +334,7 @@ const [sessionPanelProjectFilter, setSessionPanelProjectFilter] = createSignal<s
 const [allSessionsOpen, setAllSessionsOpen] = createSignal(false);
 const [allSessionsInitialTab, setAllSessionsInitialTab] = createSignal<AllSessionsTab>("all");
 const [allSessionsProjectFilter, setAllSessionsProjectFilter] = createSignal<string | null>(null);
+const [allSessionsFocusAt, setAllSessionsFocusAt] = createSignal(0);
 // 记录每个运行中会话的启动时间戳（纯派生 memo，避免 effect 写入触发二次 flush 撕裂）。
 const threadRunningSince = createRoot(() =>
   createMemo<Record<string, number>>((prev) => {
@@ -384,6 +385,7 @@ export {
   allSessionsInitialTab,
   allSessionsProjectFilter,
   setAllSessionsProjectFilter,
+  allSessionsFocusAt,
   threadRunningSince,
   threadCliLiveMap,
   threadErrorsMap,
@@ -902,6 +904,7 @@ export function openAllSessionsModal(tab: AllSessionsTab = "all", projectFilter:
   setAllSessionsInitialTab(tab);
   setAllSessionsProjectFilter(projectFilter ? normalizeProjectPath(projectFilter) : null);
   setAllSessionsOpen(true);
+  setAllSessionsFocusAt((n) => n + 1);
 }
 
 export function toggleAllSessionsModal(tab: AllSessionsTab = "all", projectFilter: string | null = null): void {

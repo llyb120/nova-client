@@ -2513,7 +2513,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                             : item().action === "prevTab"
                                               ? "切换到左侧上一个已打开标签（默认 Ctrl/Cmd+Shift+Tab）"
                                               : item().action === "openAllSessions"
-                                                ? "打开全部会话管理器与全文搜索（默认 Ctrl/Cmd+K / Alt+Alt）"
+                                                ? "打开全部会话管理器与全文搜索（默认 Ctrl/Cmd+K / 全局 Alt+Alt）"
                                                 : "打开左侧项目管理面板（默认 Ctrl/Cmd+Shift+P）"}
                                 </div>
                               </Show>

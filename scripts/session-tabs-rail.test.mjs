@@ -17,6 +17,7 @@ try {
     import {
       activeTabRootId,
       closeTab,
+      openAllSessionsModal,
       registerCurrentSessionActions,
       reopenLastClosedTab,
       switchTabByIndex,
@@ -30,6 +31,7 @@ try {
     window.__setState = setState;
     window.__state = state;
     window.__registerBridge = registerCurrentSessionActions;
+    window.__openAllSessions = openAllSessionsModal;
     window.__newSessionCalls = 0;
 
     function TestApp() {
@@ -698,6 +700,33 @@ try {
   await page.keyboard.press('Alt');
   await page.waitForTimeout(80);
   assert.equal(await searchModal.count(), 0, 'Slow separate Alt taps must not trigger Alt+Alt search modal');
+
+  // Simulated global background Alt+Alt wake (session-shortcut:open-search -> openAllSessionsModal('all')):
+  // opens modal with search input focused, and calling it again while already open keeps modal open,
+  // resets to "all" tab, and re-focuses & selects any existing search input text instead of closing it.
+  await page.evaluate(() => window.__openAllSessions('all'));
+  await searchModal.waitFor();
+  await page.waitForFunction(() => document.activeElement === document.querySelector('.session-search-input input'));
+  await searchModal.locator('.session-manager-tab').nth(1).click();
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.evaluate(() => window.__openAllSessions('all'));
+  await page.waitForFunction(() => document.activeElement === document.querySelector('.session-search-input input'));
+  const resetTabState = await page.evaluate(() => ({
+    modalOpen: !!document.querySelector('.session-search-modal'),
+    firstTabActive: document.querySelector('.session-manager-tab')?.classList.contains('active') ?? false,
+  }));
+  assert.deepEqual(resetTabState, { modalOpen: true, firstTabActive: true }, 'global wake keeps search modal open and switches back to "all" tab');
+  await searchModal.locator('.session-search-input input').fill('API');
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.evaluate(() => window.__openAllSessions('all'));
+  await page.waitForFunction(() => document.activeElement === document.querySelector('.session-search-input input'));
+  const selectedText = await page.evaluate(() => {
+    const input = document.querySelector('.session-search-input input');
+    return input ? input.value.slice(input.selectionStart ?? 0, input.selectionEnd ?? 0) : '';
+  });
+  assert.equal(selectedText, 'API', 'global wake re-focuses and selects existing search query for immediate replacement');
+  await page.keyboard.press('Escape');
+  await searchModal.waitFor({ state: 'hidden' });
 
   // 11. Multi-directory tightening (recent 5 + expand/collapse per project + collapse-all) & single-project filter override
   await page.evaluate(() => {

@@ -4,6 +4,7 @@ import type { JSX } from "@solidjs/web";
 import { api } from "../ipc";
 import {
   activeTabRootId,
+  allSessionsFocusAt,
   allSessionsInitialTab,
   allSessionsProjectFilter,
   chainMembersOf,
@@ -176,6 +177,51 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     selectNavElement(items[nextIdx], true);
   };
 
+  let focusRafId = 0;
+  let pendingWindowFocus: (() => void) | null = null;
+
+  const cancelPendingFocus = () => {
+    if (focusRafId) {
+      cancelAnimationFrame(focusRafId);
+      focusRafId = 0;
+    }
+    if (pendingWindowFocus) {
+      window.removeEventListener("focus", pendingWindowFocus);
+      pendingWindowFocus = null;
+    }
+  };
+
+  const scheduleInputFocus = () => {
+    cancelPendingFocus();
+    const apply = () => {
+      if (!inputRef || !inputRef.isConnected) return;
+      inputRef.focus({ preventScroll: true });
+      if (inputRef.value) inputRef.select();
+    };
+    apply();
+    focusRafId = requestAnimationFrame(() => {
+      focusRafId = 0;
+      apply();
+    });
+    if (!document.hasFocus()) {
+      pendingWindowFocus = () => {
+        cancelPendingFocus();
+        apply();
+      };
+      window.addEventListener("focus", pendingWindowFocus, { once: true });
+    }
+  };
+
+  // 从后台经全局 Alt+Alt 唤醒时，即使弹窗已处于打开状态也确保切回目标页签并聚焦搜索框
+  createEffect(
+    () => allSessionsFocusAt(),
+    (at) => {
+      if (at <= 0) return;
+      setActiveTab(untrack(allSessionsInitialTab));
+      scheduleInputFocus();
+    },
+  );
+
   // 切换页签、筛选项目或搜索结果更新后自动回到第一项高亮
   createEffect(
     () => [activeTab(), query().trim(), allSessionsProjectFilter(), filteredResults().length] as const,
@@ -185,7 +231,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
   );
 
   onSettled(() => {
-    inputRef?.focus({ preventScroll: true });
+    scheduleInputFocus();
     syncNavSelection(true);
     const observer = resultsRef
       ? new MutationObserver(() => scheduleNavSync(false))
@@ -232,6 +278,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
+      cancelPendingFocus();
       observer?.disconnect();
       document.removeEventListener("keydown", onKeyDown, true);
       clearNavSelection();
