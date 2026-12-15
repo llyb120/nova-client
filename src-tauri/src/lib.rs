@@ -6168,6 +6168,7 @@ pub fn run() {
             workspace_terminal::codex::submit_codex_terminal_ask,
             workspace_terminal::codex::skip_codex_terminal_ask,
             browser::chrome_browser_ui,
+            browser::chrome_cdp_connection,
             browser::chrome_dependency_status,
             browser::headless_browser_view,
             browser::headless_browser_open,

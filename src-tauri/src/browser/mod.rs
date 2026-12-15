@@ -1,10 +1,11 @@
 //! Unified next-gen browser automation subsystem:
 //! - Top-Layer animated virtual mouse cursor & pointer-driven interaction (`page_runtime.js`)
-//! - Direct native CDP WebSocket + Page.startScreencast for Headless Chrome (`cdp_direct.rs`)
+//! - Direct CDP for managed headless or explicitly attached Chrome (`cdp_direct.rs`, `cdp_attached.rs`)
 //! - Persistent local WebSocket + compound macro commands for Real Chrome (`ext_ws.rs`)
 //! - Fast JPEG + Rust-side crisp Set-of-Mark (`[1][2]`) annotation (`annotate.rs`)
 //! - Compact 6-tool model interface (`tools.rs`) & unified engine (`engine.rs`)
 pub(crate) mod annotate;
+mod cdp_attached;
 pub(crate) mod cdp_direct;
 pub(crate) mod engine;
 pub(crate) mod ext_ws;
@@ -232,6 +233,20 @@ pub async fn chrome_dependency_status(
     Ok(out)
 }
 
+/// Connection control stays on this machine, outside the browser_* and Starlink APIs.
+#[tauri::command]
+pub async fn chrome_cdp_connection(
+    app: AppHandle,
+    webview: tauri::Webview,
+    operation: String,
+    args: Value,
+) -> Result<Value, String> {
+    if webview.label() != "main" {
+        return Err("仅 Nova 主界面可用".into());
+    }
+    cdp_attached::control(&app, &operation, &args).await
+}
+
 #[tauri::command]
 pub async fn chrome_browser_ui(
     app: AppHandle,
@@ -245,12 +260,17 @@ pub async fn chrome_browser_ui(
     if matches!(operation.as_str(), "connect" | "status") {
         let port = ext_ws::ensure_listening(&app).await?;
         let mut browsers = ext_ws::live_browsers(&app);
+        let direct = cdp_attached::current(&app).is_some();
+        if direct {
+            browsers.push("Chrome (CDP)".into());
+        }
         let headless_connected = cdp_direct::current_client(&app).is_some();
         if headless_connected {
             browsers.push("Google Chrome (无头)".into());
         }
         return Ok(json!({
-            "connected": ext_ws::is_connected(&app) || headless_connected,
+            "connected": direct || ext_ws::is_connected(&app) || headless_connected,
+            "cdpConnected": direct,
             "browser": ext_ws::primary_browser(&app),
             "browsers": browsers,
             "origin": format!("http://127.0.0.1:{port}"),
@@ -382,7 +402,7 @@ pub async fn headless_browser_view(
     }))
 }
 
-/// Open the current headless tab in Real Chrome, syncing cookies + localStorage back,
+/// Open the current headless tab in Real Chrome (only the extension transfers login state),
 /// and optionally switching this thread's active AI browser control to that headed Chrome tab.
 #[tauri::command]
 pub async fn headless_browser_open(
@@ -395,6 +415,20 @@ pub async fn headless_browser_open(
     if webview.label() != "main" {
         return Err("仅 Nova 主界面可用".into());
     }
+    open_headless_in_chrome(app, tab_tag, thread_id, switch_control).await
+}
+
+async fn open_headless_in_chrome(
+    app: AppHandle,
+    tab_tag: String,
+    thread_id: Option<String>,
+    switch_control: Option<bool>,
+) -> Result<Value, String> {
+    if let Some(tid) = thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !cdp_direct::session_tags(&app, tid).contains(&tab_tag) {
+            return Err("该标签不属于当前会话".into());
+        }
+    }
     let client = cdp_direct::current_client(&app).ok_or("无头浏览器未启动")?;
     let tab = client
         .list_tabs()
@@ -406,48 +440,52 @@ pub async fn headless_browser_open(
         return Err("只能在真实浏览器打开 HTTP(S) 页面".into());
     }
     let mut warnings = Vec::new();
-    let cookies = client.export_cookies().await.unwrap_or_else(|e| {
-        warnings.push(format!("读取无头 cookie 失败：{e}"));
-        Vec::new()
-    });
-    let storage = client.export_storage(&tab_tag).await.unwrap_or_else(|e| {
-        warnings.push(format!("读取无头 localStorage 失败：{e}"));
-        Vec::new()
-    });
-    if !ext_ws::is_connected(&app) {
+    // An attached browser uses its own session. Never move credentials between
+    // profiles via this path, even when the extension is also installed.
+    let (real_tag, imported, restored) = if let Some(direct) = cdp_attached::current(&app) {
+        let opened = direct.open_tab(&url).await?;
+        warnings.push("已通过 CDP 打开，使用目标 Chrome 自己的登录态".into());
+        (Some(opened.tag), 0, 0)
+    } else if !ext_ws::is_connected(&app) {
         let chrome = ext_ws::find_chrome().ok_or("未找到 Google Chrome")?;
         Command::new(chrome)
             .arg(&url)
             .spawn()
             .map_err(|e| format!("打开真实 Chrome 失败：{e}"))?;
-        warnings.push("真实 Chrome 未连接 Nova 扩展：只打开了页面，未回写无头登录态，也未切换 AI 控制权".into());
+        warnings.push("真实 Chrome 未连接 CDP 或扩展：只打开了页面，未回写无头登录态，也未切换 AI 控制权".into());
         return Ok(json!({
-            "opened": true,
-            "switched": false,
-            "browser": "system",
-            "cookies": 0,
-            "localStorage": 0,
-            "warnings": warnings,
+            "opened": true, "switched": false, "browser": "system",
+            "cookies": 0, "localStorage": 0, "warnings": warnings,
         }));
-    }
-    if cookies.is_empty() && storage.is_empty() {
-        warnings.push("无头浏览器当前没有登录态可回写".into());
-    }
-    let imported = ext_ws::import_cookies(&app, &cookies).await.unwrap_or_else(|e| {
-        warnings.push(format!("回写 cookie 失败：{e}"));
-        0
-    });
-    let opened = ext_ws::request(&app, "open", json!({ "url": url, "focus": true })).await?;
-    let real_tag = opened["tabTag"].as_str().map(str::to_string);
-    let mut restored = 0usize;
-    if let Some(ref rt) = real_tag {
-        if !storage.is_empty() {
-            match ext_ws::request(&app, "apply_storage", json!({ "tabTag": rt, "pairs": storage })).await {
-                Ok(r) => restored = r["count"].as_u64().unwrap_or(0) as usize,
-                Err(e) => warnings.push(format!("回写 localStorage 失败：{e}")),
+    } else {
+        let cookies = client.export_cookies().await.unwrap_or_else(|e| {
+            warnings.push(format!("读取无头 cookie 失败：{e}"));
+            Vec::new()
+        });
+        let storage = client.export_storage(&tab_tag).await.unwrap_or_else(|e| {
+            warnings.push(format!("读取无头 localStorage 失败：{e}"));
+            Vec::new()
+        });
+        if cookies.is_empty() && storage.is_empty() {
+            warnings.push("无头浏览器当前没有登录态可回写".into());
+        }
+        let imported = ext_ws::import_cookies(&app, &cookies).await.unwrap_or_else(|e| {
+            warnings.push(format!("回写 cookie 失败：{e}"));
+            0
+        });
+        let opened = ext_ws::request(&app, "open", json!({ "url": url, "focus": true })).await?;
+        let real_tag = opened["tabTag"].as_str().map(str::to_string);
+        let mut restored = 0usize;
+        if let Some(ref rt) = real_tag {
+            if !storage.is_empty() {
+                match ext_ws::request(&app, "apply_storage", json!({ "tabTag": rt, "pairs": storage })).await {
+                    Ok(r) => restored = r["count"].as_u64().unwrap_or(0) as usize,
+                    Err(e) => warnings.push(format!("回写 localStorage 失败：{e}")),
+                }
             }
         }
-    }
+        (real_tag, imported, restored)
+    };
     let should_switch = switch_control.unwrap_or(true);
     let mut switched = false;
     if should_switch {

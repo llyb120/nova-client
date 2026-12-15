@@ -68,6 +68,7 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "get_window_layout",
     "set_window_layout",
     "clipboard_image",
+    "chrome_cdp_connection",
     "clipboard_file_paths",
     "read_local_attachment",
     "open_url",
@@ -1140,6 +1141,9 @@ async fn dispatch_invoke(host: Arc<StarlinkHost>, app: AppHandle, client_id: &st
     let cmd = frame.get("cmd").and_then(Value::as_str).unwrap_or_default().to_string();
     let fail = |error: Value| json!({"op": "invoke.res", "id": id, "ok": false, "error": error});
     let fail_text = |error: String| fail(Value::String(error));
+    if cmd == "chrome_cdp_connection" {
+        return fail_text("请在目标机本地管理 Chrome 调试连接".into());
+    }
     if cmd.starts_with("starlink_") && cmd != "starlink_browse_dir" {
         return fail_text("Starlink 控制命令不能在远端执行".into());
     }
@@ -1821,6 +1825,7 @@ mod tests {
             "starlink_status",
             "start_window_drag",
             "clipboard_image",
+            "chrome_cdp_connection",
             "read_local_attachment",
             // 跨机文件读写：原生文件框在 A，字节必须在 A 落盘/读取。
             "starlink_read_local_file",

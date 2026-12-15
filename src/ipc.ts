@@ -168,6 +168,8 @@ export const api = {
   listProjects: () => invoke<ProjectEntry[]>("list_projects"),
   removeProject: (cwd: string) => invoke<void>("remove_project", { cwd }),
   scratchDir: () => invoke<string>("scratch_dir"),
+  chromeCdp: (operation: "cdp_status" | "cdp_connect" | "cdp_disconnect", args: { source?: string; endpoint?: string }) =>
+    invoke<{ connected: boolean }>("chrome_cdp_connection", { operation, args }),
   chromeDependencyStatus: (quick?: boolean) =>
     invoke<{
       chromePath: string | null;

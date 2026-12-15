@@ -7,6 +7,7 @@ import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
+import { ChromeCdpConnection } from "./ChromeCdpConnection";
 import { ThemeGallery } from "./ThemePicker";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
@@ -2139,10 +2140,13 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
             </div>
           </Show>
           <Show when={tab() === "jianlai"}>
+            <Show when={!isStarlinkActive()} fallback={<p class="field-hint">请在目标机本地管理 Chrome 调试连接。</p>}>
+              <ChromeCdpConnection />
+            </Show>
             <section class="settings-group">
-              <h3 class="settings-group-title">剑来 · Chrome 依赖</h3>
+              <h3 class="settings-group-title">Nova Chrome 扩展（可选）</h3>
               <p class="settings-group-desc">
-                browser_* 工具操作真实 Chrome 时需要本机安装 Google Chrome 并加载 Nova 自带的 Chrome 扩展。自动安装会使用「电脑操作」场景模型在临时目录开启新会话，由剑来操作 Chrome 完成安装并开启无痕模式。
+                如果不希望开启远程调试，或需要无痕窗口、标签分组和下载文件路径，可以使用扩展。自动安装会使用「电脑操作」场景模型在临时目录开启新会话，由剑来操作 Chrome 完成安装并开启无痕模式。
               </p>
               <div class="field">
                 <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>

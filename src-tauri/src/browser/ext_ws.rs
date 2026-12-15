@@ -113,7 +113,7 @@ pub(crate) struct ExtBridge {
 }
 
 impl ExtBridge {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             start: tokio::sync::Mutex::new(()),
             port: Mutex::new(None),
@@ -788,7 +788,7 @@ pub(crate) fn disconnected_extension_error_with_sibling(
             return "Chrome 扩展未连接（本地桥接端口 47653–47662 未就绪；请在 Chrome 中加载/刷新 Nova Chrome 扩展，或开启「无头浏览器」开关）".into();
         }
     }
-    "Chrome 扩展未连接；请在 Chrome 中加载 Nova Chrome 扩展，或开启「无头浏览器」开关".into()
+    "Chrome 扩展未连接。可在「设置 → 剑来」授权 CDP 直连，或使用 Nova Chrome 扩展、开启「无头浏览器」".into()
 }
 
 /// Event-driven cancellable variant using `Notify` (`<1ms` abort wakeup, zero polling timers).
@@ -2449,7 +2449,7 @@ mod tests {
 
         // 5. Secondary-port disconnected diagnostic preserves exact "Chrome 扩展未连接" prefix!
         let primary_err = disconnected_extension_error(Some(47653), true);
-        assert_eq!(primary_err, "Chrome 扩展未连接；请在 Chrome 中加载 Nova Chrome 扩展，或开启「无头浏览器」开关");
+        assert_eq!(primary_err, "Chrome 扩展未连接。可在「设置 → 剑来」授权 CDP 直连，或使用 Nova Chrome 扩展、开启「无头浏览器」");
         let sec_err = disconnected_extension_error(Some(47654), true);
         assert!(sec_err.starts_with("Chrome 扩展未连接"), "must preserve exact prefix: {sec_err}");
         assert!(sec_err.contains("47654") && sec_err.contains("47653"), "must surface secondary port conflict: {sec_err}");

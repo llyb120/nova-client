@@ -192,7 +192,7 @@ export function OnboardingWizard(props: {
               ? "欢迎使用 Nova · 选择配置方式"
               : props.step === "simple"
                 ? "简易模式 · 连接团队中转站"
-                : "简易模式已就绪 · 安装 Chrome 扩展"}
+                : "简易模式已就绪 · 选择浏览器连接方式"}
           </span>
         </div>
 
@@ -295,9 +295,9 @@ export function OnboardingWizard(props: {
               <div>✓ 已自动配置场景模型：{configuredModelName() || "服务端默认模型"}</div>
             </div>
             <div class="onboarding-chrome-box">
-              <h3 class="settings-group-title">安装 Nova Chrome 扩展</h3>
+              <h3 class="settings-group-title">Nova Chrome 扩展（可选）</h3>
               <p class="settings-group-desc">
-                安装 Chrome 扩展后，Nova 可以直接在你的 Chrome 浏览器中帮你浏览网页、填写表单或完成线上操作。点击下方按钮将自动开启安装会话。
+                Chrome 144 及以上可跳过安装，稍后在「设置 → 剑来」中直接连接已开启远程调试的浏览器。也可在此安装扩展，无需开启远程调试。
               </p>
               <div class="field-hint">
                 <Show when={!chromeChecking()} fallback={<span>正在检测 Chrome 与扩展状态…</span>}>

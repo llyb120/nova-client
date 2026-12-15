@@ -1,4 +1,4 @@
-//! Direct native CDP WebSocket engine for Headless Chrome (zero extension overhead!).
+//! Native CDP transport for managed headless and explicitly attached Chrome.
 //! Manages the headless Chrome lifecycle, multiplexed CDP WebSocket, event-driven navigation
 //! waits, virtual cursor execution, iframe mapping, and live Page.startScreencast sidebar frames.
 use crate::browser::protocol::{
@@ -552,6 +552,8 @@ struct ScreencastState {
 }
 
 struct CdpInner {
+    attached: Option<super::cdp_attached::Scope>,
+    shutdown: Mutex<Option<oneshot::Sender<()>>>,
     tx: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     alive: AtomicBool,
@@ -590,17 +592,40 @@ pub(crate) struct CdpClient {
 
 impl CdpClient {
     pub(crate) async fn connect(ws_url: &str, app: Option<AppHandle>) -> Result<Self, String> {
+        Self::connect_inner(ws_url, app, None).await
+    }
+
+    pub(super) async fn connect_attached(ws_url: &str) -> Result<Self, String> {
+        Self::connect_inner(ws_url, None, Some(Default::default())).await
+    }
+
+    pub(super) fn disconnect(&self) {
+        self.inner.alive.store(false, Ordering::Release);
+        if let Some(stop) = self.inner.shutdown.lock().unwrap().take() {
+            let _ = stop.send(());
+        }
+    }
+
+    async fn connect_inner(
+        ws_url: &str, app: Option<AppHandle>, attached: Option<super::cdp_attached::Scope>,
+    ) -> Result<Self, String> {
         let req = ws_url.into_client_request().map_err(|e| e.to_string())?;
         let parsed = tauri::Url::parse(ws_url).map_err(|e| e.to_string())?;
-        let host = parsed.host_str().unwrap_or("127.0.0.1");
-        let port = parsed.port().ok_or("CDP WebSocket 缺少端口")?;
-        let stream = tokio::net::TcpStream::connect((host, port))
+        if parsed.scheme() != "ws" || parsed.host_str() != Some("127.0.0.1")
+            || !parsed.username().is_empty() || parsed.password().is_some()
+            || parsed.query().is_some() || parsed.fragment().is_some()
+            || !(parsed.path() == "/devtools/browser" || parsed.path().starts_with("/devtools/browser/"))
+        {
+            return Err("仅允许本机浏览器 CDP 端点".into());
+        }
+        let port = parsed.port_or_known_default().filter(|p| *p > 0).ok_or("CDP WebSocket 缺少端口")?;
+        let stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
             .await
-            .map_err(|e| format!("连接无头浏览器 CDP 失败：{e}"))?;
+            .map_err(|e| format!("连接浏览器 CDP 失败：{e}"))?;
         let _ = stream.set_nodelay(true);
         let (ws, _) = tokio_tungstenite::client_async(req, stream)
             .await
-            .map_err(|e| format!("无头浏览器 CDP 握手失败：{e}"))?;
+            .map_err(|e| format!("浏览器 CDP 握手失败：{e}"))?;
         let (mut sink, mut source) = ws.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
@@ -608,9 +633,13 @@ impl CdpClient {
             .as_ref()
             .and_then(|a| a.try_state::<crate::AppState>().map(|s| s.config_dir.join("headless-downloads")))
             .unwrap_or_else(|| std::env::temp_dir().join("nova-headless-downloads"));
-        let _ = std::fs::create_dir_all(&download_dir);
-
+        if attached.is_none() {
+            let _ = std::fs::create_dir_all(&download_dir);
+        }
+        let (stop, mut shutdown) = oneshot::channel();
         let inner = Arc::new(CdpInner {
+            attached,
+            shutdown: Mutex::new(Some(stop)),
             tx,
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
@@ -635,21 +664,30 @@ impl CdpClient {
             app,
         });
 
-        // Writer task
-        let write_inner = inner.clone();
+        // One socket owner. A weak reference also tears down a failed or timed-out
+        // handshake: a task holding the sender would otherwise keep itself alive.
+        let weak = Arc::downgrade(&inner);
         tauri::async_runtime::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if sink.send(Message::Text(msg.into())).await.is_err() {
-                    break;
-                }
-            }
-            write_inner.alive.store(false, Ordering::SeqCst);
-        });
-
-        // Reader & event router task
-        let read_inner = inner.clone();
-        tauri::async_runtime::spawn(async move {
-            while let Some(Ok(msg)) = source.next().await {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => break,
+                    outbound = rx.recv() => {
+                        let Some(outbound) = outbound else { break };
+                        tokio::select! {
+                            _ = &mut shutdown => break,
+                            sent = sink.send(Message::Text(outbound.into())) => {
+                                if sent.is_err() { break; }
+                            }
+                        }
+                        continue;
+                    }
+                    input = source.next() => {
+                        let Some(Ok(msg)) = input else { break };
+                        msg
+                    }
+                };
+                let Some(read_inner) = weak.upgrade() else { break };
                 let text = match msg {
                     Message::Text(t) => t,
                     Message::Close(_) => break,
@@ -672,37 +710,41 @@ impl CdpClient {
                     handle_event(&read_inner, session_id, method, params);
                 }
             }
+            let Some(read_inner) = weak.upgrade() else { return };
             read_inner.alive.store(false, Ordering::SeqCst);
             let mut pending = read_inner.pending.lock().unwrap();
             for (_, tx) in pending.drain() {
-                let _ = tx.send(Err("无头浏览器 CDP 连接已断开".into()));
+                let _ = tx.send(Err("浏览器 CDP 连接已断开".into()));
             }
         });
 
         let client = Self { inner };
-        // Pipeline target discovery, initial target list, and headless download tracking.
-        let (disc_res, list_res, _) = tokio::join!(
-            client.call("Target.setDiscoverTargets", json!({"discover": true}), None),
-            client.call("Target.getTargets", json!({}), None),
-            client.call(
-                "Browser.setDownloadBehavior",
-                json!({
-                    "behavior": "allowAndName",
-                    "downloadPath": download_dir.to_string_lossy(),
-                    "eventsEnabled": true
-                }),
-                None
-            ),
-        );
-        disc_res?;
-        if let Ok(list) = list_res {
-            if let Some(infos) = list["targetInfos"].as_array() {
-                for info in infos {
-                    upsert_target(&client.inner, info);
-                }
+        if let Some(scope) = &client.inner.attached {
+            // Do not infer the default context from the first tab; it can be private.
+            let default_id = super::cdp_attached::default_context(&client).await?;
+            let _ = scope.context.set(default_id);
+        } else {
+            // The user's browser keeps its own download policy, prompts and paths.
+            let _ = client.call("Browser.setDownloadBehavior", json!({
+                "behavior": "allowAndName",
+                "downloadPath": download_dir.to_string_lossy(),
+                "eventsEnabled": true
+            }), None).await;
+        }
+        client.call("Target.setDiscoverTargets", json!({"discover": true}), None).await?;
+        client.refresh_targets().await?;
+        Ok(client)
+    }
+
+    // Target.targetInfoChanged can omit title changes before the first attach.
+    pub(super) async fn refresh_targets(&self) -> Result<(), String> {
+        let list = self.call("Target.getTargets", json!({}), None).await?;
+        if let Some(infos) = list["targetInfos"].as_array() {
+            for info in infos {
+                upsert_target(&self.inner, info);
             }
         }
-        Ok(client)
+        Ok(())
     }
 
     pub(crate) fn list_downloads(&self, download_id: Option<&str>, since: Option<i64>) -> Value {
@@ -722,10 +764,10 @@ impl CdpClient {
             })
             .cloned()
             .collect();
-        json!({
-            "downloads": items,
-            "downloadDir": self.inner.download_dir.to_string_lossy(),
-        })
+        if self.inner.attached.is_some() {
+            return json!({"downloads": items, "notice": "仅记录连接后已操作页面报告的下载事件，保存路径和权限由 Chrome 管理。"});
+        }
+        json!({"downloads": items, "downloadDir": self.inner.download_dir.to_string_lossy()})
     }
 
     pub(crate) fn download_dir(&self) -> PathBuf {
@@ -765,7 +807,7 @@ impl CdpClient {
             return Err("操作已取消".into());
         }
         if !self.is_alive() {
-            return Err("无头浏览器已断开".into());
+            return Err("浏览器 CDP 已断开".into());
         }
         let root_sid_for_dialog = if abort_on_dialog {
             session_id.map(|sid| {
@@ -794,7 +836,7 @@ impl CdpClient {
         }
         if self.inner.tx.send(payload.to_string()).is_err() {
             self.inner.pending.lock().unwrap().remove(&id);
-            return Err("无头浏览器连接已关闭".into());
+            return Err("浏览器 CDP 连接已关闭".into());
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -823,7 +865,7 @@ impl CdpClient {
                 res = &mut rx => {
                     return match res {
                         Ok(r) => r,
-                        Err(_) => Err("无头浏览器响应中断".into()),
+                        Err(_) => Err("浏览器 CDP 响应中断".into()),
                     };
                 }
                 _ = dialog_wait, if abort_on_dialog => {
@@ -856,8 +898,8 @@ impl CdpClient {
     pub(crate) fn list_tabs(&self) -> Vec<TabInfo> {
         let active = self.inner.active_tag.lock().unwrap().clone();
         let targets = self.inner.targets.lock().unwrap();
-        let sessions = self.inner.sessions.lock().unwrap();
         let target_sessions = self.inner.target_sessions.lock().unwrap();
+        let sessions = self.inner.sessions.lock().unwrap();
         let id_to_tag: HashMap<&str, &str> = targets.iter().map(|(id, t)| (id.as_str(), t.tag.as_str())).collect();
         let mut list: Vec<(&TargetEntry, TabInfo)> = targets
             .values()
@@ -900,6 +942,9 @@ impl CdpClient {
                 .clone()
         };
         let _guard = lock.lock().await;
+        if self.inner.attached.is_some() {
+            self.resolve_target_id(tag)?;
+        }
         if let Some(sid) = self.inner.target_sessions.lock().unwrap().get(&target_id).cloned() {
             return Ok(sid);
         }
@@ -908,25 +953,28 @@ impl CdpClient {
             .await?;
         let sid = attached["sessionId"]
             .as_str()
-            .ok_or("无法附加到无头标签")?
+            .ok_or("无法附加到浏览器标签")?
             .to_string();
+        if self.inner.attached.is_some() && !self.has_tab(tag) {
+            let _ = self.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;
+            return Err("标签已离开允许操作的页面".into());
+        }
         // Pipeline Page.enable, FileChooser interception, Runtime.enable, lightweight Network.enable,
-        // upfront Target.setAutoAttach (C-06), stamped runtime registration, and Page.getFrameTree.
-        let (_, _, _, _, _, _, tree_res) = tokio::join!(
+        // stamped runtime registration, and Page.getFrameTree.
+        let (_, _, _, _, _, tree_res) = tokio::join!(
             self.call("Page.enable", json!({}), Some(&sid)),
             self.call("Page.setInterceptFileChooserDialog", json!({"enabled": true}), Some(&sid)),
             self.call("Runtime.enable", json!({}), Some(&sid)),
             self.call("Network.enable", json!({"maxTotalBufferSize": 4 * 1024 * 1024, "maxResourceBufferSize": 1024 * 1024}), Some(&sid)),
-            self.call(
-                "Target.setAutoAttach",
-                json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
-                Some(&sid),
-            ),
-            self.call(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({"source": stamped_page_runtime(), "worldName": "nova"}),
-                Some(&sid),
-            ),
+            async {
+                // Only managed profiles need a persistent preload. The attached
+                // browser installs the isolated world lazily on allowed pages.
+                if self.inner.attached.is_none() {
+                    self.call("Page.addScriptToEvaluateOnNewDocument",
+                        json!({"source": stamped_page_runtime(), "worldName": "nova"}), Some(&sid)).await?;
+                }
+                Ok::<(), String>(())
+            },
             self.call("Page.getFrameTree", json!({}), Some(&sid)),
         );
         let tree = tree_res?;
@@ -946,6 +994,14 @@ impl CdpClient {
                 },
             );
         }
+        // An already loaded page can emit attachedToTarget for out-of-process
+        // iframes before setAutoAttach returns. Register the parent first so
+        // root_tab_sid can associate those events with the correct tab.
+        let _ = self.call(
+            "Target.setAutoAttach",
+            json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+            Some(&sid),
+        ).await;
         Ok(sid)
     }
 
@@ -1225,21 +1281,32 @@ impl CdpClient {
     }
 
     pub(crate) async fn open_tab(&self, url: &str) -> Result<TabInfo, String> {
+        self.open_tab_with_options(url, false).await
+    }
+
+    pub(super) async fn open_tab_with_options(&self, url: &str, background: bool) -> Result<TabInfo, String> {
         let href = if url.is_empty() || url == "about:blank" {
             "about:blank".to_string()
         } else {
             normalized_url(url)?.to_string()
         };
         // Create as about:blank first so Page.enable and loading tracking are active before navigation starts.
-        let created = self
-            .call("Target.createTarget", json!({"url": "about:blank"}), None)
-            .await?;
+        let mut params = json!({"url": "about:blank", "background": background});
+        if let Some(scope) = &self.inner.attached {
+            // Pin creation to the context approved at connection time, even
+            // after the user activates another profile in the same process.
+            params["browserContextId"] = json!(scope.context.get().ok_or("缺少浏览器上下文")?);
+        }
+        let created = self.call("Target.createTarget", params, None).await?;
         let target_id = created["targetId"].as_str().ok_or("创建标签失败")?.to_string();
-        // Register immediately even before Target.targetCreated arrives.
-        let tag = upsert_target(
-            &self.inner,
-            &json!({"targetId": target_id, "type": "page", "url": "about:blank", "title": ""}),
-        );
+        let tag = if self.inner.attached.is_some() {
+            let result = self.call("Target.getTargetInfo", json!({"targetId": target_id}), None).await?;
+            let tag = upsert_target(&self.inner, &result["targetInfo"]);
+            if tag.is_empty() { return Err("该标签不在允许操作的默认浏览器上下文中".into()); }
+            tag
+        } else {
+            upsert_target(&self.inner, &json!({"targetId": target_id, "type": "page", "url": "about:blank", "title": ""}))
+        };
         *self.inner.active_tag.lock().unwrap() = Some(tag.clone());
         let sid = self.ensure_session(&tag).await?;
         if href != "about:blank" {
@@ -1266,7 +1333,7 @@ impl CdpClient {
 
     pub(crate) async fn close_tab(&self, tag: &str) -> Result<(), String> {
         let target_id = self.resolve_target_id(tag)?;
-        let _ = self.call("Target.closeTarget", json!({"targetId": target_id}), None).await;
+        self.call("Target.closeTarget", json!({"targetId": target_id}), None).await?;
         // Wait briefly for Target.targetDestroyed so a `beforeunload` dialog blocking close
         // does not orphan the still-alive tab by prematurely removing it from `inner.targets`!
         let deadline = Instant::now() + Duration::from_millis(400);
@@ -1305,7 +1372,7 @@ impl CdpClient {
 
     pub(crate) async fn select_tab(&self, tag: &str) -> Result<(), String> {
         let target_id = self.resolve_target_id(tag)?;
-        let _ = self.call("Target.activateTarget", json!({"targetId": target_id}), None).await;
+        self.call("Target.activateTarget", json!({"targetId": target_id}), None).await?;
         *self.inner.active_tag.lock().unwrap() = Some(tag.to_string());
         Ok(())
     }
@@ -2040,6 +2107,9 @@ impl CdpClient {
         if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("操作已取消".into());
         }
+        if self.inner.attached.is_some() && opts.focus_window && !opts.background {
+            self.select_tab(tag).await?;
+        }
         let sid = self.ensure_session(tag).await?;
         let main_frame = self.main_frame(&sid)?;
         let (saved_cursor, open_dialog, open_fc) = {
@@ -2566,7 +2636,9 @@ impl CdpClient {
             title: main_val["title"].as_str().unwrap_or_default().to_string(),
             ready_state: main_val["readyState"].as_str().unwrap_or("complete").to_string(),
             viewport,
-            viewport_screen_rect: None,
+            viewport_screen_rect: if self.inner.attached.is_some() && !opts.background {
+                super::cdp_attached::viewport_rect(&main_val["screenMetrics"])
+            } else { None },
             scroll,
             scroll_info,
             cursor,
@@ -2747,7 +2819,7 @@ impl CdpClient {
     }
 
     async fn move_cursor(&self, tab_sid: &str, x: f64, y: f64, duration_ms: u64, active_cast: bool) -> Result<(), String> {
-        // When nobody is watching the headless sidebar screencast, skip JS cursor animation RPC (saves 1 RTT/step)!
+        // Skip cursor animation RPCs when no preview is visible.
         if active_cast {
             let main_frame = self.main_frame(tab_sid)?;
             let _ = self
@@ -2796,10 +2868,12 @@ impl CdpClient {
                         json!({"type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": n}),
                         Some(tab_sid),
                     ),
-                    self.call(
+                    // A JS alert can hold the mouseReleased reply until it is
+                    // dismissed. Surface the dialog without waiting 12 seconds.
+                    self.call_opts(
                         "Input.dispatchMouseEvent",
                         json!({"type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": n}),
-                        Some(tab_sid),
+                        Some(tab_sid), None, self.inner.attached.is_some(), Duration::from_secs(12),
                     ),
                 )?;
             }
@@ -4674,9 +4748,11 @@ impl CdpClient {
                     Ok(format!("collected {count} list item(s)"))
                 }
                 Step::Upload { selector, id, target, files } => {
-                    let extra_dirs = [self.download_dir()];
-                    let extra_files = self.completed_download_paths();
-                    let resolved_files = upload_files_with_allowlist(root, files, &extra_dirs, &extra_files)?;
+                    let resolved_files = if self.inner.attached.is_some() {
+                        upload_files_with_allowlist(root, files, &[], &[])?
+                    } else {
+                        upload_files_with_allowlist(root, files, &[self.download_dir()], &self.completed_download_paths())?
+                    };
                     let mut eff_id = *id;
                     let mut resolved_btn: Option<Value> = None;
                     if eff_id.is_none() && target.is_some() {
@@ -5632,6 +5708,18 @@ fn upsert_target_with_meta(inner: &CdpInner, info: &Value) -> (String, bool, Opt
     let Some(target_id) = info["targetId"].as_str() else {
         return (String::new(), false, None);
     };
+    if inner.attached.as_ref().is_some_and(|scope| !scope.accepts(info)) {
+        // Stop receiving events and injecting the runtime if an attached page
+        // becomes a restricted target (e.g. user navigated to chrome://).
+        if let Some(sid) = inner.target_sessions.lock().unwrap().get(target_id).cloned() {
+            let _ = inner.tx.send(json!({
+                "id": inner.next_id.fetch_add(1, Ordering::Relaxed),
+                "method": "Target.detachFromTarget", "params": {"sessionId": sid}
+            }).to_string());
+        }
+        remove_target(inner, target_id);
+        return (String::new(), false, None);
+    }
     let mut targets = inner.targets.lock().unwrap();
     if let Some(existing) = targets.get_mut(target_id) {
         if let Some(title) = info["title"].as_str() {
@@ -5647,7 +5735,7 @@ fn upsert_target_with_meta(inner: &CdpInner, info: &Value) -> (String, bool, Opt
         .as_deref()
         .and_then(|oid| targets.get(oid).map(|t| t.tag.clone()));
     let n = inner.next_tag.fetch_add(1, Ordering::Relaxed);
-    let tag = format!("H{n}");
+    let tag = inner.attached.as_ref().map_or_else(|| format!("H{n}"), |scope| scope.tag(n));
     targets.insert(
         target_id.to_string(),
         TargetEntry {
@@ -5795,6 +5883,9 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                                 ("Network.enable", json!({"maxTotalBufferSize": 1024 * 1024, "maxResourceBufferSize": 256 * 1024})),
                                 ("Page.addScriptToEvaluateOnNewDocument", json!({"source": stamped_page_runtime(), "worldName": "nova"})),
                             ] {
+                                if inner.attached.is_some() && m_name == "Page.addScriptToEvaluateOnNewDocument" {
+                                    continue;
+                                }
                                 let cmd = json!({
                                     "id": inner.next_id.fetch_add(1, Ordering::Relaxed),
                                     "method": m_name,
@@ -5999,7 +6090,12 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                 }
             }
         }
-        "Browser.downloadWillBegin" => {
+        "Page.downloadWillBegin" | "Page.downloadProgress" if inner.attached.is_some() => {
+            if session_id.and_then(|sid| root_tab_sid(inner, sid)).is_some() {
+                super::cdp_attached::record_download(&mut inner.downloads.lock().unwrap(), method, params);
+            }
+        }
+        "Browser.downloadWillBegin" if inner.attached.is_none() => {
             let guid = params["guid"].as_str().unwrap_or_default().to_string();
             if !guid.is_empty() {
                 let suggested = params["suggestedFilename"].as_str().unwrap_or_default();
@@ -6021,7 +6117,7 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                 }
             }
         }
-        "Browser.downloadProgress" => {
+        "Browser.downloadProgress" if inner.attached.is_none() => {
             let guid = params["guid"].as_str().unwrap_or_default();
             if !guid.is_empty() {
                 let mut dl = inner.downloads.lock().unwrap();
@@ -6303,7 +6399,10 @@ pub(crate) struct HeadlessManager {
 }
 
 pub(crate) fn init_headless(app: &AppHandle) {
-    let profile = app.state::<crate::AppState>().config_dir.join("headless-browser");
+    init_headless_at(app, app.state::<crate::AppState>().config_dir.join("headless-browser"));
+}
+
+pub(super) fn init_headless_at(app: &AppHandle, profile: PathBuf) {
     app.manage(HeadlessManager {
         child: Mutex::new(None),
         client: Mutex::new(None),
@@ -6925,7 +7024,7 @@ pub(crate) async fn ensure_headless(app: &AppHandle) -> Result<CdpClient, String
 }
 
 async fn maybe_resync_cookies(app: &AppHandle, client: &CdpClient) {
-    if !crate::browser::ext_ws::is_connected(app) {
+    if super::cdp_attached::current(app).is_some() || !crate::browser::ext_ws::is_connected(app) {
         return;
     }
     let needs_sync = app.try_state::<HeadlessManager>().is_some_and(|mgr| {
@@ -6950,6 +7049,10 @@ async fn maybe_resync_cookies(app: &AppHandle, client: &CdpClient) {
 async fn sync_cookies_bounded(app: &AppHandle, headless: &CdpClient, budget: Duration) {
     let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
     let _guard = mgr.cookie_sync.lock().await;
+    if super::cdp_attached::current(app).is_some() {
+        *mgr.notice.lock().unwrap() = Some("CDP 直连期间不向无头配置导入真实浏览器的登录态".into());
+        return;
+    }
     let disk_cookies = *mgr.cookies_from_disk.lock().unwrap();
     if !crate::browser::ext_ws::is_connected(app) {
         *mgr.notice.lock().unwrap() = if disk_cookies {
@@ -7000,7 +7103,7 @@ fn build_origin_storage_preload_script(origin: &str, pairs: &[Vec<String>]) -> O
 }
 
 async fn prepare_origin_storage_preload_script(app: &AppHandle, href: &str) -> Option<String> {
-    if !crate::browser::ext_ws::is_connected(app) {
+    if super::cdp_attached::current(app).is_some() || !crate::browser::ext_ws::is_connected(app) {
         return None;
     }
     let parsed = tauri::Url::parse(href).ok()?;
@@ -7082,11 +7185,14 @@ async fn launch_headless(app: &AppHandle, mgr: &HeadlessManager) -> Result<CdpCl
     let chrome = crate::browser::ext_ws::find_chrome()
         .ok_or("未找到 Google Chrome：无头浏览器需要本机安装 Chrome")?;
     let profile = mgr.profile.clone();
+    let attached = super::cdp_attached::current(app).is_some();
     // Run filesystem profile seeding off the async runtime thread so Tokio workers never block!
     let (copied, cookies_from_disk, warnings) = tokio::task::spawn_blocking(move || {
         let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
         cleanup_stale_seed_tmp(&profile);
-        seed_profile(&profile)
+        // Permission to operate a running browser is not permission to copy
+        // its files to another profile.
+        if attached { (0, false, Vec::new()) } else { seed_profile(&profile) }
     })
     .await
     .map_err(|e| format!("初始化无头配置目录失败：{e}"))?;
@@ -7102,6 +7208,7 @@ async fn launch_headless(app: &AppHandle, mgr: &HeadlessManager) -> Result<CdpCl
         .arg(format!("--disable-features={HEADLESS_DISABLED_FEATURES}"))
         .arg(format!("--window-size={HEADLESS_WINDOW_WIDTH},{HEADLESS_WINDOW_HEIGHT}"))
         .arg("--force-device-scale-factor=1")
+        .arg("--remote-debugging-address=127.0.0.1")
         .arg("--remote-debugging-port=0")
         .arg("about:blank");
     #[cfg(windows)]

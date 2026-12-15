@@ -1860,7 +1860,7 @@ fn mcp_tool_definitions(internal: bool) -> Vec<Value> {
     let mut auto_tool = nova_automation_tool_definition();
     if internal {
         auto_tool["description"] = json!(format!(
-            "{} 浏览器操作仅支持已连接 Nova Chrome 扩展的有头浏览器，不回退到无头模式。",
+            "{} 浏览器操作仅支持通过 CDP 或 Nova Chrome 扩展连接的有头浏览器，不回退到无头模式。",
             auto_tool["description"].as_str().unwrap_or_default()
         ));
     }

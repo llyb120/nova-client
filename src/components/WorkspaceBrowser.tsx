@@ -648,8 +648,8 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
           class={{ "browser-operate-btn": true, active: !!switchedRealTag() }}
           aria-label="在真实浏览器打开并切换控制"
           title={switchedRealTag()
-            ? `已切换本会话控制到真实 Chrome（${switchedRealTag()}）；再次点击可重新同步打开`
-            : "在真实 Chrome 打开当前页面、回写登录态，并将本会话 AI 控制切换到该有头标签"}
+            ? `已切换本会话控制到真实 Chrome（${switchedRealTag()}）；再次点击可重新打开`
+            : "在真实 Chrome 打开并切换 AI 控制。CDP 直连使用目标浏览器自己的登录态，扩展可回写登录态"}
           disabled={!tabTag() || opening()}
           onClick={() => void openInChrome()}
         >
