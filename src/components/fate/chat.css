@@ -5,8 +5,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: clamp(78px, 14vh, 154px);
-  padding: 0 clamp(22px, 5vw, 92px);
+  height: clamp(64px, 9.5vh, 102px);
+  padding: 0 clamp(18px, 4vw, 64px);
   gap: 10px;
   background-size: cover;
   border-bottom: 1px solid var(--card-border);
@@ -51,6 +51,7 @@
     0 0 12px var(--bg);
 }
 .fate-banner small {
+  font-size: 11px;
   font-weight: bold;
   letter-spacing: 0.16em;
   color: var(--fate-gold);
@@ -61,18 +62,18 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: clamp(16px, 2.5vh, 25px);
-  margin-top: 6px;
+  font-size: clamp(15px, 2.1vh, 20px);
+  margin-top: 3px;
 }
 .fate-banner button {
   position: absolute;
-  top: 10px;
+  top: 8px;
   right: 12px;
-  padding: 6px 10px;
+  padding: 4px 9px;
   border: 1px solid var(--card-border);
   background: var(--bg-panel);
   border-radius: 18px;
-  font: 12px var(--sans);
+  font: 11.5px var(--sans);
   color: var(--text);
 }
 :root[data-theme^="fate-"] .chat-primary {

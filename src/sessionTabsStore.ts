@@ -37,6 +37,8 @@ import {
   sendTerminalCancel,
 } from "./terminalSessions";
 import { chainGroupAnchor, latestFireStage } from "./threadDisplay";
+import { drawChapter } from "./fateSession";
+import { isFateTheme } from "./themes";
 import type { ThreadMeta } from "./types";
 import { isScratch, scratchParent } from "./utils";
 
@@ -1369,6 +1371,7 @@ export function openNewSessionForProject(cwd: string, columnId?: string | null):
       : ps,
   );
   setState((s) => {
+    if (isFateTheme(s.theme)) s.fateChapter = drawChapter(s.fateChapter);
     s.pendingNewSessionSeed = {
       cwd: normalized,
       agentKind,

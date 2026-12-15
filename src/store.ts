@@ -1954,6 +1954,41 @@ export async function openThread(id: string) {
     return;
   }
 
+  // 分屏场景下的终端/CLI 会话由 TerminalSessionView 独立加载轮次，不经 paneThreads 缓存；
+  // 焦点切入已挂载的终端列时保留其 paneExpanded，避免 resetExpanded 折叠已展开的过程卡片导致上方滚动条跳动。
+  const switchingTerminalMeta = switching ? state.threads.find((thread) => thread.id === id) : undefined;
+  if (switching && switchingTerminalMeta?.terminalThread && visiblePaneThreadIds.has(id)) {
+    const restoredExpanded = paneExpanded[id] ? { ...snapshot(paneExpanded[id]) } : {};
+    discardPendingStreamUpdates();
+    flush(() => {
+      setState(s => {
+        s.expanded = restoredExpanded;
+        s.items = [];
+        Object.assign(s, {
+          currentId: id,
+          plan: null,
+          proposedPlan: null,
+          cwd: switchingTerminalMeta.cwd ?? "",
+          title: switchingTerminalMeta.title ?? "",
+          agentKind: switchingTerminalMeta.agentKind ?? "",
+          model: switchingTerminalMeta.model ?? "",
+          mode: "",
+          reasoningEffort: "",
+          teamSkills: switchingTerminalMeta.teamSkills ?? [],
+          roamingPeer: null,
+          loadingThread: false,
+          threadLoadError: null,
+          liveUsage: null,
+        });
+      });
+      setPaneExpanded(s => { delete s[id]; });
+    });
+    const visible = visibleThreadIdsForReport(id);
+    await (visible ? api.reportActivity(id, visible) : api.reportActivity(id)).catch(() => {});
+    lastActivityReport = Date.now();
+    return;
+  }
+
   const cached = getThreadSnapshot(id);
   // 后台刚进入运行态（含乐观发消息尚未收到 acp:turn 的空档）的缓存必须视为过期，避免复用旧/空快照。
   if (switching && cached && state.running[id]) {

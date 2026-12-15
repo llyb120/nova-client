@@ -984,6 +984,7 @@
   padding: 13px 16px 10px;
   border-radius: 18px;
   background: var(--composer-veil);
+  contain: layout style;
 }
 .chat-foot .terminal-composer-bar {
   flex-wrap: wrap;

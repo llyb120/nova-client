@@ -189,7 +189,7 @@ export function TerminalComposer(props: {
     setText(next);
     queueMicrotask(() => {
       if (!textareaRef) return;
-      textareaRef.focus();
+      textareaRef.focus({ preventScroll: true });
       textareaRef.setSelectionRange(nextCursor, nextCursor);
       resizeInput();
     });
@@ -300,7 +300,7 @@ export function TerminalComposer(props: {
     setCursor(nextCursor);
     queueMicrotask(() => {
       if (!textareaRef) return;
-      textareaRef.focus();
+      textareaRef.focus({ preventScroll: true });
       textareaRef.setSelectionRange(nextCursor, nextCursor);
       resizeInput();
     });
@@ -321,7 +321,7 @@ export function TerminalComposer(props: {
     attach.set([...item.images, ...attach.images()]);
     queueMicrotask(() => {
       if (!textareaRef) return;
-      textareaRef.focus();
+      textareaRef.focus({ preventScroll: true });
       textareaRef.setSelectionRange(restored.length, restored.length);
       resizeInput();
     });

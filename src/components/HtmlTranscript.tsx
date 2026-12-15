@@ -103,28 +103,33 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const height = viewHeight || host.clientHeight;
     // Refill at the inner half-screen boundary, not on every row boundary.
     // This hysteresis keeps native scrolling DOM-free inside the mounted buffer.
-    if (!force && !pinsChanged && windowEnd > windowStart
+    const withinHysteresis = !force && windowEnd > windowStart && windowEnd <= heights.length
       && (windowStart === 0 || offset(windowStart) <= top - height / 2)
-      && (windowEnd === heights.length || offset(windowEnd) >= top + height * 1.5)) return;
+      && (windowEnd === heights.length || offset(windowEnd) >= top + height * 1.5);
+    if (withinHysteresis && !pinsChanged) return;
     pinsChanged = false;
-    let start = at(Math.max(0, top - height * 1.5));
-    let end = at(top + height * 2.5) + 1;
-    // Unknown history is estimated at 240px. In a run of tiny messages that
-    // would refill only a handful per layout. Use adjacent measured density to
-    // mount the next buffer in one batch, without reading any offscreen text.
-    if (windowEnd > windowStart && start < windowEnd && end > windowStart) {
-      let sum = 0, count = 0;
-      for (const index of rows.keys()) {
-        if (index >= windowStart && index < windowEnd && !unmeasured.has(index)) { sum += heights.get(index); count++; }
+    let start = windowStart;
+    let end = windowEnd;
+    if (!withinHysteresis) {
+      start = at(Math.max(0, top - height * 1.5));
+      end = at(top + height * 2.5) + 1;
+      // Unknown history is estimated at 240px. In a run of tiny messages that
+      // would refill only a handful per layout. Use adjacent measured density to
+      // mount the next buffer in one batch, without reading any offscreen text.
+      if (windowEnd > windowStart && start < windowEnd && end > windowStart) {
+        let sum = 0, count = 0;
+        for (const index of rows.keys()) {
+          if (index >= windowStart && index < windowEnd && !unmeasured.has(index)) { sum += heights.get(index); count++; }
+        }
+        if (count) {
+          const average = Math.max(24, sum / count);
+          if (end > windowEnd) end = Math.min(heights.length, windowEnd + Math.ceil(Math.max(0, top + height * 2.5 - offset(windowEnd)) / average));
+          if (start < windowStart) start = Math.max(0, windowStart - Math.ceil(Math.max(0, offset(windowStart) - (top - height * 1.5)) / average));
+        }
       }
-      if (count) {
-        const average = Math.max(24, sum / count);
-        if (end > windowEnd) end = Math.min(heights.length, windowEnd + Math.ceil(Math.max(0, top + height * 2.5 - offset(windowEnd)) / average));
-        if (start < windowStart) start = Math.max(0, windowStart - Math.ceil(Math.max(0, offset(windowStart) - (top - height * 1.5)) / average));
-      }
+      windowStart = start;
+      windowEnd = end;
     }
-    windowStart = start;
-    windowEnd = end;
     // ponytail: explicit cross-screen selection retains selected turns for native copy;
     // enormous selections can grow DOM. Upgrade to source-offset selection if needed.
     if (selected) { start = Math.min(start, selected[0]); end = Math.max(end, selected[1] + 1); }
@@ -518,17 +523,37 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     observer.observe(host);
     observer.observe(space);
     for (const row of rows.values()) observer.observe(row);
+    const hasOffscreenIndex = (index: number | null) =>
+      index !== null && (index < windowStart || index >= windowEnd);
+    const hasOffscreenSelection = (range: [number, number] | null) =>
+      range !== null && (range[0] < windowStart || range[1] >= windowEnd);
     const selectionChanged = () => {
       const selection = window.getSelection();
       const a = rowIndex(selection?.anchorNode ?? null), b = rowIndex(selection?.focusNode ?? null);
-      selected = selection && !selection.isCollapsed && a !== null && b !== null ? [Math.min(a, b), Math.max(a, b)] : null;
+      const next: [number, number] | null =
+        selection && !selection.isCollapsed && a !== null && b !== null
+          ? [Math.min(a, b), Math.max(a, b)]
+          : null;
+      if (
+        next === selected ||
+        (next !== null && selected !== null && next[0] === selected[0] && next[1] === selected[1])
+      ) {
+        return;
+      }
+      const prev = selected;
+      selected = next;
+      // 仅当选区钉住或释放窗口外的行时才重算 pin，避免输入框聚焦/键入触发 selectionchange 引起滚动条抖动。
+      if (!hasOffscreenSelection(prev) && !hasOffscreenSelection(next)) return;
       pinsChanged = true;
       schedule();
     };
     const focusChanged = () => {
       const next = host.contains(document.activeElement) ? rowIndex(document.activeElement) : null;
       if (next === focused) return;
+      const prev = focused;
       focused = next;
+      // 焦点在已挂载窗口内与输入框之间切换时不重开窗口，避免顺带挂载未测量行引起滚动条微动。
+      if (!hasOffscreenIndex(prev) && !hasOffscreenIndex(next)) return;
       pinsChanged = true;
       schedule();
     };

@@ -295,14 +295,6 @@
   backdrop-filter: blur(10px);
   animation: terminal-pip-fade-in 0.14s ease-out;
 }
-.terminal-pip-expanded-backdrop.is-portal {
-  position: fixed;
-  inset: 44px 0 0 52px;
-  z-index: 64;
-  padding: 20px;
-  background: color-mix(in srgb, var(--bg) 62%, transparent);
-  backdrop-filter: blur(14px);
-}
 @keyframes terminal-pip-fade-in {
   from { opacity: 0; }
   to { opacity: 1; }
@@ -318,11 +310,6 @@
   box-shadow: var(--shadow-md), 0 8px 28px color-mix(in srgb, var(--text) 8%, transparent);
   overflow: hidden;
   animation: terminal-pip-scale-in 0.16s cubic-bezier(0.16, 1, 0.3, 1);
-}
-.terminal-pip-expanded-backdrop.is-portal .terminal-pip-expanded-dialog {
-  width: min(1040px, 88vw);
-  height: min(760px, 82vh);
-  box-shadow: var(--shadow-lg), 0 20px 56px color-mix(in srgb, var(--text) 14%, transparent);
 }
 @keyframes terminal-pip-scale-in {
   from { opacity: 0.92; transform: scale(0.985); }

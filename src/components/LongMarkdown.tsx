@@ -30,6 +30,8 @@ export function LongMarkdown(props: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let ready = false;
   let searchPins = new Set<Entry>();
+  let hasSelectionPin = false;
+  let hasFocusPin = false;
   let markFiles = !!props.markFiles;
   let anchor: { element: HTMLElement; offset: number } | undefined;
   let bottom = false;
@@ -99,14 +101,32 @@ export function LongMarkdown(props: {
     rememberAnchor();
   }
 
-  function refresh(candidates: Iterable<Entry> = entries) {
+  function refresh(candidates: Iterable<Entry> = entries, forceAnchor = false) {
     if (root && Math.abs(root.scrollTop - anchorScrollTop) > 1) rememberAnchor();
     const selection = window.getSelection(), active = document.activeElement;
     const measured: Entry[] = [];
-    for (const entry of candidates) if (paint(entry, selection, active)) measured.push(entry);
+    let domChanged = false;
+    let pinnedBySelection = false;
+    let pinnedByFocus = false;
+    for (const entry of candidates) {
+      const pin = selected(entry, selection);
+      const focused = entry.element.contains(active);
+      if (pin) pinnedBySelection = true;
+      if (focused) pinnedByFocus = true;
+      const change = paint(entry, pin, focused);
+      if (change === "mounted") { measured.push(entry); domChanged = true; }
+      else if (change === "unmounted") { domChanged = true; }
+    }
+    if (candidates === entries) {
+      hasSelectionPin = pinnedBySelection;
+      hasFocusPin = pinnedByFocus;
+    } else {
+      if (pinnedBySelection) hasSelectionPin = true;
+      if (pinnedByFocus) hasFocusPin = true;
+    }
     // Batch writes before reads; ordinary scroll/IO never scans native children.
     if (measured.length) { measured.forEach(entry => measure(entry)); indexHeights(); }
-    restoreAnchor();
+    if (domChanged || forceAnchor) restoreAnchor();
   }
 
   function selected(entry: Entry, selection: Selection | null) {
@@ -117,8 +137,7 @@ export function LongMarkdown(props: {
     return false;
   }
 
-  function paint(entry: Entry, selection: Selection | null, active: Element | null) {
-    const pin = selected(entry, selection), focused = entry.element.contains(active);
+  function paint(entry: Entry, pin: boolean, focused: boolean): "mounted" | "unmounted" | "unchanged" {
     const wanted = entry.near || pin || searchPins.has(entry) || focused;
     if (wanted) {
       if (!entry.mounted || (entry.dirty && !pin && !focused)) {
@@ -127,7 +146,7 @@ export function LongMarkdown(props: {
         entry.mounted = true;
         entry.dirty = false;
         sizes?.observe(entry.element, { box: "border-box" });
-        return true;
+        return "mounted";
       }
     } else if (entry.mounted) {
       sizes?.unobserve(entry.element);
@@ -135,8 +154,9 @@ export function LongMarkdown(props: {
       entry.element.replaceChildren();
       entry.mounted = false;
       entry.blocks = [];
+      return "unmounted";
     }
-    return false;
+    return "unchanged";
   }
 
   function sync() {
@@ -168,7 +188,8 @@ export function LongMarkdown(props: {
         entry.chunk = chunk;
       }
     }
-    for (const entry of entries.splice(model.chunks.length)) {
+    const removed = entries.splice(model.chunks.length);
+    for (const entry of removed) {
       observer?.unobserve(entry.element);
       sizes?.unobserve(entry.element);
       byElement.delete(entry.element);
@@ -176,7 +197,7 @@ export function LongMarkdown(props: {
       entry.element.remove();
     }
     indexHeights();
-    refresh();
+    refresh(entries, removed.length > 0);
   }
 
   // The shared Markdown stream animation can tick every frame. Only lex its
@@ -190,11 +211,24 @@ export function LongMarkdown(props: {
   });
 
   function selectionChanged() {
+    const selection = window.getSelection();
+    let intersectsHost = false;
+    if (selection && !selection.isCollapsed) {
+      for (let i = 0; i < selection.rangeCount; i++) {
+        if (selection.getRangeAt(i).intersectsNode(host)) { intersectsHost = true; break; }
+      }
+    }
+    if (!intersectsHost && !hasSelectionPin) return;
     // ponytail: explicit cross-screen selections pin their native DOM (unbounded
     // only by user selection); source-offset copy is the upgrade for Select All.
     refresh();
   }
-  function focusChanged() { queueMicrotask(selectionChanged); }
+  function focusChanged() {
+    queueMicrotask(() => {
+      if (!hasFocusPin && !host.contains(document.activeElement)) return;
+      refresh();
+    });
+  }
 
   function reveal(event: Event) {
     const detail = (event as CustomEvent<MarkdownRevealDetail>).detail;

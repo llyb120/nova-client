@@ -85,7 +85,12 @@ import {
   type AgyAgentPhase,
 } from "./TerminalAgyConversation";
 import { TerminalComposer } from "./TerminalComposer";
-import { TerminalPipOverlay, type TerminalPipMode } from "./TerminalPipOverlay";
+import {
+  loadThreadPipState,
+  saveThreadPipState,
+  TerminalPipOverlay,
+  type TerminalPipMode,
+} from "./TerminalPipOverlay";
 import {
   registerCurrentSessionActions,
   reportThreadCliLive,
@@ -199,18 +204,32 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   let disposedView = false;
   let stoppingSwarm = false;
   const [completedOnce, setCompletedOnce] = createSignal(false);
-  // 受管 CLI 默认以右下角画中画小窗悬浮，支持最小化胶囊与点击放大操作；
-  // 最小化时记住最小化前的形态（画中画或放大态），再次点开原样恢复。
-  const [pipMode, setPipModeState] = createSignal<TerminalPipMode>("pip");
-  const [pipRestoreMode, setPipRestoreMode] = createSignal<"pip" | "expanded">("pip");
+  // 受管 CLI 记住每个会话的画中画状态（含最小化与最小化前的展开形态），切换会话或重开后保持不丢。
+  const initialPipState = loadThreadPipState(untrack(() => props.threadId));
+  const [pipMode, setPipModeState] = createSignal<TerminalPipMode>(initialPipState.mode);
+  const [pipRestoreMode, setPipRestoreMode] = createSignal<"pip" | "expanded">(initialPipState.restoreMode);
+  createEffect(
+    () => props.threadId,
+    (tid, prev) => {
+      if (!tid || prev === undefined || tid === prev) return;
+      const saved = loadThreadPipState(tid);
+      setPipModeState(saved.mode);
+      setPipRestoreMode(saved.restoreMode);
+    },
+  );
   const setPipMode = (next: TerminalPipMode | ((prev: TerminalPipMode) => TerminalPipMode)) => {
+    const tid = untrack(() => props.threadId);
     setPipModeState((prev) => {
       const resolved = typeof next === "function" ? next(prev) : next;
+      let nextRestore = untrack(pipRestoreMode);
       if (resolved === "minimized" && (prev === "pip" || prev === "expanded")) {
+        nextRestore = prev;
         setPipRestoreMode(prev);
       } else if (resolved === "pip" || resolved === "expanded") {
+        nextRestore = resolved;
         setPipRestoreMode(resolved);
       }
+      saveThreadPipState(tid, resolved, nextRestore);
       return resolved;
     });
   };
@@ -1401,14 +1420,22 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     }
   };
 
-  const cliGroups = createMemo(() =>
-    isCliSession()
-      ? cliTurnsToGroups(displayedTurns(), {
-          running: isActuallyRunning() || hasPendingOptimistic(),
-          phase: agyPhase(),
-        })
-      : [],
-  );
+  let lastCliGroupsThreadId = untrack(() => props.threadId);
+  const cliGroups = createMemo<ReturnType<typeof cliTurnsToGroups>>((prev = []) => {
+    const tid = props.threadId;
+    const basePrev = tid === lastCliGroupsThreadId ? prev : [];
+    lastCliGroupsThreadId = tid;
+    return isCliSession()
+      ? cliTurnsToGroups(
+          displayedTurns(),
+          {
+            running: isActuallyRunning() || hasPendingOptimistic(),
+            phase: agyPhase(),
+          },
+          basePrev,
+        )
+      : [];
+  });
 
   // 轮次、进度或回复变化时保持吸底跟随（与普通聊天页一致）。
   createEffect(() => {
@@ -1592,7 +1619,11 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
           <div class="chat-primary">
             <div ref={pipHostRef} class="cli-pip-stage-host">
               <Show when={isSteinsTheme(state.theme)}><SteinsChatHeader /></Show>
-              <Show when={isFateTheme(state.theme)}><Loading><FateHeader /></Loading></Show>
+              <Show when={isFateTheme(state.theme)}>
+                <Loading>
+                  <FateHeader threadId={props.threadId} title={currentMeta()?.title || undefined} />
+                </Loading>
+              </Show>
               <div ref={chatBodyRef} class="chat-body">
                 <HtmlTranscript
                   ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); scheduleBottomPin(); }}

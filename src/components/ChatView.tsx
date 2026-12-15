@@ -679,7 +679,11 @@ export function ChatView(props: ChatViewProps = {}) {
       <div class="chat-shell">
         <div class="chat-primary">
           <Show when={isSteinsTheme(state.theme)}><SteinsChatHeader /></Show>
-          <Show when={isFateTheme(state.theme)}><Loading><FateHeader /></Loading></Show>
+          <Show when={isFateTheme(state.theme)}>
+            <Loading>
+              <FateHeader threadId={threadId() || undefined} title={view.title() || currentMeta()?.title || undefined} />
+            </Loading>
+          </Show>
           <div class="chat-body">
             <Show keyed when={!isSubagent() && threadId()}>{(id) => <LayoutBack threadId={id} />}</Show>
             <HtmlTranscript

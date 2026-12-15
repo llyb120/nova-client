@@ -138,3 +138,43 @@ test("cliTurnsToGroups shows thinking placeholder when running turn has no items
   assert.equal(groups[0].body[0].type, "thought");
   assert.equal(groups[0].body[0].text, "思考中…");
 });
+
+test("cliTurnsToGroups preserves Group identity for unchanged turns and reuses array when identical", () => {
+  const baseTurns = [
+    {
+      index: 0,
+      prompt: "第一轮",
+      promptTimestamp: 1_700_000_000_000,
+      response: "第一轮回答",
+      responseTimestamp: 1_700_000_002_000,
+      model: "gemini-4-neon",
+    },
+    {
+      index: 1,
+      prompt: "第二轮",
+      promptTimestamp: 1_700_000_010_000,
+      response: "第二轮回答",
+      responseTimestamp: 1_700_000_012_000,
+      model: "gemini-4-neon",
+    },
+  ];
+  const first = cliTurnsToGroups(structuredClone(baseTurns), { running: false, phase: null });
+  const sameAfterPhaseIdle = cliTurnsToGroups(structuredClone(baseTurns), { running: false, phase: "idle" }, first);
+  assert.equal(sameAfterPhaseIdle, first, "unchanged turns across null->idle must reuse exact prev array");
+
+  const extended = [
+    ...structuredClone(baseTurns),
+    {
+      index: 2,
+      prompt: "第三轮",
+      promptTimestamp: 1_700_000_020_000,
+      response: "",
+      responses: [],
+    },
+  ];
+  const next = cliTurnsToGroups(extended, { running: true, phase: "working" }, first);
+  assert.equal(next.length, 3);
+  assert.equal(next[0], first[0], "historical turn 0 must keep exact object reference");
+  assert.equal(next[1], first[1], "historical turn 1 must keep exact object reference");
+  assert.notEqual(next[2], undefined);
+});

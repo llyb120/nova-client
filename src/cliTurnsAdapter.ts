@@ -142,16 +142,112 @@ export interface CliTurnsAdapterOptions {
   phase?: AgyAgentPhase | null;
 }
 
+function sameImages(a?: PromptImage[], b?: PromptImage[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].name !== b[i].name || a[i].mimeType !== b[i].mimeType || a[i].uri !== b[i].uri) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameUserItem(a?: UserItem, b?: UserItem): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id && a.text === b.text && a.ts === b.ts && sameImages(a.images, b.images);
+}
+
+function sameToolContent(a: ToolContent[], b: ToolContent[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ca = a[i], cb = b[i];
+    if (ca.type !== cb.type) return false;
+    if (ca.type === "content" && cb.type === "content") {
+      const ta = (ca.content as { text?: string } | undefined)?.text;
+      const tb = (cb.content as { text?: string } | undefined)?.text;
+      if (ta !== tb) return false;
+    }
+  }
+  return true;
+}
+
+function sameToolLocations(a: ToolItem["locations"], b: ToolItem["locations"]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].path !== b[i].path || a[i].line !== b[i].line) return false;
+  }
+  return true;
+}
+
+function sameBodyItem(a: Item, b: Item): boolean {
+  if (a === b) return true;
+  if (a.type !== b.type || a.id !== b.id || a.ts !== b.ts) return false;
+  if (a.type === "thought" && b.type === "thought") return a.text === b.text;
+  if (a.type === "assistant" && b.type === "assistant") return a.text === b.text;
+  if (a.type === "tool" && b.type === "tool") {
+    const durA = (a.rawOutput as { durationMs?: number } | undefined)?.durationMs;
+    const durB = (b.rawOutput as { durationMs?: number } | undefined)?.durationMs;
+    return (
+      a.toolCallId === b.toolCallId &&
+      a.title === b.title &&
+      a.kind === b.kind &&
+      a.status === b.status &&
+      a.rawInput === b.rawInput &&
+      durA === durB &&
+      sameToolLocations(a.locations, b.locations) &&
+      sameToolContent(a.content, b.content)
+    );
+  }
+  return false;
+}
+
+function sameTurnItem(a?: TurnItem, b?: TurnItem): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.ts === b.ts &&
+    a.durationMs === b.durationMs &&
+    a.inputTokens === b.inputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.cacheReadTokens === b.cacheReadTokens &&
+    a.totalTokens === b.totalTokens &&
+    a.actualModel === b.actualModel &&
+    a.stopReason === b.stopReason
+  );
+}
+
+function sameCliGroup(a: Group | undefined, b: Group): boolean {
+  if (!a) return false;
+  if (!sameUserItem(a.user, b.user) || !sameTurnItem(a.turn, b.turn) || a.body.length !== b.body.length) {
+    return false;
+  }
+  for (let i = 0; i < a.body.length; i++) {
+    if (!sameBodyItem(a.body[i], b.body[i])) return false;
+  }
+  return true;
+}
+
 /**
  * 将托管 CLI（反重力 / Codex / Devin）的结构化轮次与实时过程步骤，
  * 1:1 投影为 Nova 正常聊天页（HtmlTranscript / HtmlTurn）消费的标准 Group[]。
+ *
+ * 传入上一次的 `prev` 时，对未变化的轮次严格复用旧 Group 引用（与普通聊天页 `groupItems`
+ * 一致），防止阶段切换或尾轮增量更新把所有屏外轮次的已测高度重置回 240px 估算值导致滚动条跳动。
  */
 export function cliTurnsToGroups(
   turns: AgyTurn[],
   options: CliTurnsAdapterOptions,
+  prev: Group[] = [],
 ): Group[] {
   const total = turns.length;
-  return turns.map((turn, idx) => {
+  let allReused = prev.length === total;
+  const result = turns.map((turn, idx) => {
+    const prevGroup = prev[idx];
     const isLast = idx === total - 1;
     const hasPendingAsk = (turn.asks ?? []).some((a) => a.status === "pending");
     const turnActive = isLast && (options.running || hasPendingAsk);
@@ -205,11 +301,16 @@ export function cliTurnsToGroups(
     }
 
     if (turnActive && body.length === 0 && !hasPendingAsk) {
+      const placeholderId = turn.index * CLI_TURN_ITEM_STRIDE + PROCESS_ITEM_OFFSET + 49_995;
+      const prevPlaceholder =
+        prevGroup?.body.length === 1 && prevGroup.body[0].id === placeholderId
+          ? prevGroup.body[0]
+          : undefined;
       const thinking: ThoughtItem = {
         type: "thought",
-        id: turn.index * CLI_TURN_ITEM_STRIDE + PROCESS_ITEM_OFFSET + 49_995,
+        id: placeholderId,
         text: "思考中…",
-        ts: turn.promptTimestamp || Date.now(),
+        ts: turn.promptTimestamp || prevPlaceholder?.ts || Date.now(),
       };
       body.push(thinking);
     }
@@ -244,10 +345,16 @@ export function cliTurnsToGroups(
       };
     }
 
-    return {
+    const built: Group = {
       user,
       body,
       turn: turnMarker,
     };
+    if (prevGroup && sameCliGroup(prevGroup, built)) {
+      return prevGroup;
+    }
+    allReused = false;
+    return built;
   });
+  return allReused ? prev : result;
 }

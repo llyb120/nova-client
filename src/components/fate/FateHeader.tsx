@@ -1,23 +1,30 @@
 import { createEffect, createMemo } from "solid-js";
-import { state, isPendingThreadId } from "../../store";
-import { chapterForThread } from "../../fateSession";
+import { createThreadViewAccessor, state } from "../../store";
 import { chapters, paintings, bylines, faces } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
 import { drawHeader } from "./banner";
 import "./chat.css";
 
-export default function FateHeader() {
+export default function FateHeader(props: { threadId?: string; title?: string } = {}) {
   const mode = useMode();
   const red = () => state.theme === "fate-archer";
-  const index = createMemo(() => {
-    if (red()) return 5;
-    const id = state.currentId;
-    return !id || isPendingThreadId(id) ? (state.fateChapter ?? 0) : chapterForThread(id);
+  const tid = () => props.threadId ?? state.currentId ?? "";
+  const view = createThreadViewAccessor(tid);
+  // Saber 顶部立绘/章节跟随当前 state.fateChapter：切换会话或分屏不跳变，仅回到新会话页时重新抽取。
+  const index = createMemo(() => (red() ? 5 : (state.fateChapter ?? 0)));
+  const displayTitle = createMemo(() => {
+    const id = tid();
+    return (
+      props.title ||
+      view.title() ||
+      (id ? state.threads.find((t) => t.id === id)?.title : "") ||
+      "新会话"
+    );
   });
   let canvas!: HTMLCanvasElement;
   let burst: (() => void) | undefined;
   createEffect(
-    () => [index(), mode(), state.currentId] as const,
+    () => [index(), mode()] as const,
     ([chapter, setting]) => {
       const scope = canvas.closest<HTMLElement>(".chat-primary")!;
       scope.style.setProperty("--fate-face", "url(" + paintings[chapter] + ")");
@@ -40,7 +47,7 @@ export default function FateHeader() {
   // Streamed tokens share an item ID. Only a new reply retriggers the ornament.
   createEffect(
     () => {
-      const item = state.items.at(-1);
+      const item = view.items().at(-1);
       return item?.type === "assistant" ? item.id : null;
     },
     (id) => {
@@ -58,7 +65,7 @@ export default function FateHeader() {
       <canvas ref={canvas} aria-hidden="true" />
       <div>
         <small>{red() ? "Archer  ⁄  无限剑制" : "Saber  ⁄  " + chapters[index()]?.name}</small>
-        <strong>{state.title || "新会话"}</strong>
+        <strong>{displayTitle()}</strong>
       </div>
       <button
         type="button"

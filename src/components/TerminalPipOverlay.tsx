@@ -1,15 +1,96 @@
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
-import { Portal } from "@solidjs/web";
 import { createTerminalTab, getTerminalGroup } from "../terminalSessions";
 import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
 import { IconTerminal } from "./icons";
 import "./TerminalPipOverlay.css";
 
 export type TerminalPipMode = "pip" | "expanded" | "minimized";
+export interface ThreadPipState {
+  mode: TerminalPipMode;
+  restoreMode: "pip" | "expanded";
+}
 type PipCorner = "br" | "tr" | "bl" | "tl";
 
 const PIP_CORNER_KEY = "nova:cli-pip-corner";
 const PIP_SIZE_KEY = "nova:cli-pip-size";
+const PIP_THREAD_STATES_KEY = "nova:cli-pip-thread-states";
+const PIP_DEFAULT_MODE_KEY = "nova:cli-pip-default-mode";
+const MAX_SAVED_PIP_THREADS = 200;
+
+function isValidPipMode(v: unknown): v is TerminalPipMode {
+  return v === "pip" || v === "expanded" || v === "minimized";
+}
+
+function isValidRestoreMode(v: unknown): v is "pip" | "expanded" {
+  return v === "pip" || v === "expanded";
+}
+
+const pipThreadStates = new Map<string, ThreadPipState>();
+let pipDefaultMode: "pip" | "minimized" = "pip";
+let pipStatesHydrated = false;
+
+function ensurePipStatesHydrated(): void {
+  if (pipStatesHydrated) return;
+  pipStatesHydrated = true;
+  try {
+    const savedDefault = localStorage.getItem(PIP_DEFAULT_MODE_KEY);
+    if (savedDefault === "minimized" || savedDefault === "pip") {
+      pipDefaultMode = savedDefault;
+    }
+    const raw = JSON.parse(localStorage.getItem(PIP_THREAD_STATES_KEY) ?? "null") as
+      | Record<string, { mode?: unknown; restoreMode?: unknown }>
+      | null;
+    if (raw && typeof raw === "object") {
+      for (const [id, entry] of Object.entries(raw)) {
+        if (!id || !entry || typeof entry !== "object") continue;
+        if (!isValidPipMode(entry.mode)) continue;
+        const restoreMode: "pip" | "expanded" = isValidRestoreMode(entry.restoreMode)
+          ? entry.restoreMode
+          : entry.mode === "expanded"
+            ? "expanded"
+            : "pip";
+        pipThreadStates.set(id, { mode: entry.mode, restoreMode });
+      }
+    }
+  } catch { /* ignore storage errors */ }
+}
+
+function persistPipStates(): void {
+  try {
+    localStorage.setItem(PIP_DEFAULT_MODE_KEY, pipDefaultMode);
+    const out: Record<string, ThreadPipState> = {};
+    for (const [id, st] of pipThreadStates) {
+      out[id] = st;
+    }
+    localStorage.setItem(PIP_THREAD_STATES_KEY, JSON.stringify(out));
+  } catch { /* ignore storage errors */ }
+}
+
+export function loadThreadPipState(threadId: string): ThreadPipState {
+  ensurePipStatesHydrated();
+  const saved = threadId ? pipThreadStates.get(threadId) : undefined;
+  if (saved) return { ...saved };
+  return { mode: pipDefaultMode, restoreMode: "pip" };
+}
+
+export function saveThreadPipState(
+  threadId: string,
+  mode: TerminalPipMode,
+  restoreMode: "pip" | "expanded",
+): void {
+  ensurePipStatesHydrated();
+  if (threadId) {
+    pipThreadStates.delete(threadId);
+    pipThreadStates.set(threadId, { mode, restoreMode });
+    while (pipThreadStates.size > MAX_SAVED_PIP_THREADS) {
+      const oldest = pipThreadStates.keys().next().value;
+      if (oldest === undefined) break;
+      pipThreadStates.delete(oldest);
+    }
+  }
+  pipDefaultMode = mode === "minimized" ? "minimized" : "pip";
+  persistPipStates();
+}
 const LOGICAL_STAGE_W = 880;
 const LOGICAL_STAGE_H = 544;
 const PIP_HEAD_H = 29;
@@ -18,7 +99,6 @@ const MIN_PIP_W = 264;
 const MAX_PIP_W = 500;
 const DEFAULT_PIP_W = 340;
 const DEFAULT_PIP_H = 216;
-const NARROW_PANE_THRESHOLD = 620;
 
 function loadPipCorner(): PipCorner {
   try {
@@ -98,7 +178,7 @@ export function TerminalPipOverlay(props: {
     props.onTerminalBodyRef?.(undefined);
   });
 
-  // 监测宿主窗格尺寸：窄分屏下点击放大自动升格为窗口级居中大浮层，同时约束画中画不溢出。
+  // 监测宿主窗格尺寸：约束画中画不溢出所属分屏窗格。
   onSettled(() => {
     const syncHost = () => {
       const el = props.hostEl();
@@ -249,13 +329,12 @@ export function TerminalPipOverlay(props: {
     stopDrag = cleanup;
   };
 
-  const usePortalExpanded = () => hostWidth() < NARROW_PANE_THRESHOLD;
   const toneClass = () => (props.agentStateTone ? `tone-${props.agentStateTone}` : "");
   const restoreTarget = (): "pip" | "expanded" => props.restoreMode ?? "pip";
 
   const renderExpandedDialog = () => (
     <div
-      class={["terminal-pip-expanded-backdrop", { "is-portal": usePortalExpanded() }]}
+      class="terminal-pip-expanded-backdrop"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) props.onModeChange("pip");
       }}
@@ -461,9 +540,7 @@ export function TerminalPipOverlay(props: {
       </Show>
 
       <Show when={props.mode === "expanded"}>
-        <Show when={usePortalExpanded()} fallback={renderExpandedDialog()}>
-          <Portal>{renderExpandedDialog()}</Portal>
-        </Show>
+        {renderExpandedDialog()}
       </Show>
     </>
   );
