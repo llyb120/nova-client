@@ -1080,8 +1080,27 @@ export function setTerminalGroupFontSize(group: TerminalGroup, fontSize: number)
     fitTerminal(tab);
   }
 }
+export interface AttachTerminalOptions {
+  autoFocus?: boolean;
+  /** 画中画预览态：锁定逻辑列行（默认 104×30），跳过 CSS transform 缩放下的 FitAddon 误测，绝不压碎 PTY 尺寸。 */
+  freezeFit?: boolean;
+}
+
+const PIP_DEFAULT_COLS = 104;
+const PIP_DEFAULT_ROWS = 30;
+
 /** Remount the same instance; hiding the panel never restarts the shell. */
-export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus = true): () => void {
+export function attachTerminal(
+  tab: TerminalTab,
+  parent: HTMLElement,
+  autoFocusOrOptions: boolean | AttachTerminalOptions = true,
+): () => void {
+  const opts: AttachTerminalOptions =
+    typeof autoFocusOrOptions === "boolean"
+      ? { autoFocus: autoFocusOrOptions, freezeFit: false }
+      : autoFocusOrOptions;
+  const autoFocus = opts.autoFocus ?? !opts.freezeFit;
+  const freezeFit = Boolean(opts.freezeFit);
   tab.attached = true;
   tab.lastActiveAt = Date.now();
   parent.append(tab.host);
@@ -1099,7 +1118,9 @@ export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus 
         const gen = activeCompGen;
         activeCompGen = 0;
         const committed = typeof event.data === "string" ? event.data : "";
-        tab.endComposition(gen, committed, () => fitTerminal(tab));
+        tab.endComposition(gen, committed, () => {
+          if (!freezeFit) fitTerminal(tab);
+        });
       };
       textarea.addEventListener("compositionstart", onCompositionStart);
       textarea.addEventListener("compositionend", onCompositionEnd);
@@ -1115,19 +1136,36 @@ export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus 
   };
   const fit = () => {
     resetHorizontalScroll();
+    if (freezeFit) {
+      if (tab.terminal.cols < 60 || tab.terminal.rows < 16) {
+        tab.terminal.resize(PIP_DEFAULT_COLS, PIP_DEFAULT_ROWS);
+      }
+      resetHorizontalScroll();
+      return;
+    }
+    const core = (tab.terminal as Terminal & {
+      _core?: { _charSizeService?: { measure?: () => void } };
+    })._core;
+    core?._charSizeService?.measure?.();
     fitTerminal(tab);
     resetHorizontalScroll();
   };
   if (!tab.ready) {
-    // Size a new PTY before spawn; on reattach, let the next frame settle the layout.
-    fit();
+    // Size a new PTY before spawn; in PiP mode use clean desktop cols/rows instead of scaled measurements.
+    if (freezeFit) {
+      if (tab.terminal.cols !== PIP_DEFAULT_COLS || tab.terminal.rows !== PIP_DEFAULT_ROWS) {
+        tab.terminal.resize(PIP_DEFAULT_COLS, PIP_DEFAULT_ROWS);
+      }
+    } else {
+      fit();
+    }
     void ensureTerminalTabStarted(tab).catch(() => {});
   }
   let frame = requestAnimationFrame(() => {
     fit();
     // headless 期间复用的 PTY 已写好回放，但空闲 TUI 不会自己重画。
     tab.consumePendingRedraw();
-    if (autoFocus && !document.hidden && !tab.disposed) tab.terminal.focus();
+    if (autoFocus && !freezeFit && !document.hidden && !tab.disposed) tab.terminal.focus();
   });
   const scheduleFit = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(fit); };
   const wheelState: AltScreenWheelState = { accumPx: 0, lastAt: 0 };
@@ -1169,7 +1207,7 @@ export function attachTerminal(tab: TerminalTab, parent: HTMLElement, autoFocus 
   window.addEventListener("focus", scheduleFit);
   let detached = false;
   void document.fonts?.ready.then(() => {
-    if (detached || tab.disposed) return;
+    if (detached || tab.disposed || freezeFit) return;
     const core = (tab.terminal as Terminal & {
       _core?: { _charSizeService?: { measure?: () => void } };
     })._core;

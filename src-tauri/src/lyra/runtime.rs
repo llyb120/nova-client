@@ -1226,8 +1226,7 @@ impl LyraRuntime {
         let always = matches!(op["t"].as_str(), Some("plan" | "usage")) || op["item"]["type"] == "turn";
         if !always {
             let state = self.app.state::<AppState>();
-            let active = state.active_thread.lock().unwrap();
-            if active.as_deref() != Some(thread_id) {
+            if !state.is_thread_visible(thread_id) {
                 return Ok(());
             }
         }

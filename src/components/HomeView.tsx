@@ -120,7 +120,9 @@ export function HomeView() {
   const [model, setModel] = createSignal(sessionSeed?.model ?? lastUsed.model(untrack(agentKind)));
   const [mode, setMode] = createSignal("build");
   const [busy, setBusy] = createSignal(false);
-  const [terminalMenuId, setTerminalMenuId] = createSignal<string>();
+  const [terminalMenuId, setTerminalMenuId] = createSignal<string | undefined>(
+    sessionSeed && !sessionSeed.roam ? sessionSeed.terminalMenuId : undefined,
+  );
   const simpleMode = () => !!state.settings?.simpleMode;
   // 自动模式：按提示词自动选择项目目录与场景模型；场景模型配置只在此模式下用于新会话。
   // 真相源是 settings.json（跨机同步）；settings 未就绪时先用本机缓存避免首帧闪烁。
@@ -528,6 +530,10 @@ export function HomeView() {
     if (seed && !seed.roam && seed.cwd) {
       setRoam(null);
       setCwd(seed.cwd);
+    }
+    if (seed && !seed.roam && seed.terminalMenuId !== undefined) {
+      setTerminalMenuId(seed.terminalMenuId);
+      setSlashStart(null);
     }
     if (seed?.quote) setQuote(seed.quote);
     queueMicrotask(() => textareaRef?.focus());

@@ -330,63 +330,50 @@ async function assertImeAndInputGuards(id) {
 }
 async function assertAgyWorldlineLayout() {
   await page.evaluate(()=>{
-    localStorage.setItem('nova:agy-split-open','false'); // An old close preference must not hide a newly opened worldline.
+    localStorage.removeItem('nova:terminal-pip-prefs:v1');
     window.termTest.switch('agy-layout');
   });
-  const worldline=page.getByRole('region',{name:'反重力 CLI 对话式世界线'});
+  const chatView=page.locator('main.chat.cli-chat-view');
+  const pipCard=page.locator('.terminal-pip-card');
   const terminal=page.getByRole('region',{name:'交互式终端'});
   const input=page.locator('.terminal-composer-input');
-  const divider=page.getByRole('separator',{name:'调整 CLI 与世界线分屏比例'});
-  await worldline.waitFor();
+  await chatView.waitFor();
+  await pipCard.waitFor();
   await page.waitForFunction(()=>window.termTest.status()==='running');
   assert.ok(await input.evaluate(async field=>{
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
     return document.activeElement===field;
-  }),'the Nova composer should keep focus after the CLI mounts');
-  const left=await worldline.boundingBox(),right=await terminal.boundingBox();
-  const dock=await worldline.locator('.terminal-composer-dock').boundingBox();
-  assert.ok(left.x+left.width<=right.x,'worldline must be left of the raw CLI');
-  assert.ok(Math.abs(left.width/(left.width+right.width)-2/3)<0.01,'the worldline should start at a 2:1 split');
-  assert.equal(dock.width,left.width,'the composer must not span both panes');
-  assert.ok(dock.y>left.y&&Math.abs(dock.y+dock.height-right.y-right.height)<1);
-  assert.ok((await input.boundingBox()).height>=76,'the AGY composer should start with more writing room');
+  }),'the Nova CLI composer should keep focus after the floating PiP CLI mounts');
 
-  const handle=await divider.boundingBox();
-  const x=handle.x+handle.width/2,y=handle.y+handle.height/2;
-  await page.mouse.move(x,y); await page.mouse.down(); await page.mouse.move(x-80,y);
-  const guide=await page.locator('.terminal-split-guide').boundingBox();
-  assert.ok(Math.abs(guide.x-(x-80))<2,'preview should track the dragged boundary');
-  assert.equal((await worldline.boundingBox()).width,left.width,'dragging must only preview the new split');
-  await page.mouse.up();
-  assert.ok((await worldline.boundingBox()).width<left.width-60,'dragging left must narrow the worldline');
-  await divider.dblclick();
-  assert.ok(Math.abs((await worldline.boundingBox()).width-left.width)<1);
+  // Default state on open must be floating PiP mini-window inside the chat pane (no side-by-side split).
+  const chatBox=await chatView.boundingBox();
+  const pipBox=await pipCard.boundingBox();
+  assert.ok(pipBox.width < chatBox.width * 0.6,'CLI terminal should default to a compact floating PiP mini-window');
+  assert.ok(pipBox.x >= chatBox.x && pipBox.x + pipBox.width <= chatBox.x + chatBox.width + 2,'floating PiP must stay inside the chat pane');
+  assert.ok((await input.boundingBox()).height>=76,'the AGY composer should start with comfortable writing room');
 
+  // Preserve composer draft and PTY session across PiP -> minimized -> PiP -> expanded transitions.
   const session=await page.evaluate(()=>window.termTest.id());
   await input.fill('保留这个草稿');
-  await worldline.getByRole('button',{name:'收起世界线分屏'}).click();
-  await worldline.waitFor({state:'hidden'});
-  assert.ok((await terminal.boundingBox()).width>right.width,'the CLI should expand when the worldline is hidden');
-  assert.equal(await input.inputValue(),'保留这个草稿');
-  assert.equal(await page.evaluate(()=>window.termTest.id()),session,'closing the worldline must not restart the terminal');
-  await page.evaluate(()=>window.termTest.toggle());
-  await terminal.waitFor({state:'hidden'});
-  await page.evaluate(()=>window.termTest.toggle());
-  await worldline.waitFor();
+
+  // Minimize to compact pill
+  await pipCard.getByRole('button',{name:'最小化画中画'}).click();
+  const pill=page.locator('.terminal-pip-pill');
+  await pill.waitFor();
+  assert.equal(await page.evaluate(()=>window.termTest.id()),session,'minimizing PiP must not restart the terminal');
+
+  // Reopen PiP from pill
+  await pill.locator('.terminal-pip-pill-main').click();
+  await pipCard.waitFor();
   assert.equal(await input.inputValue(),'保留这个草稿');
 
-  // Search reveal on a collapsed worldline should reopen it, unfold long prompts, and highlight the target item.
-  await worldline.getByRole('button',{name:'收起世界线分屏'}).click();
-  await worldline.waitFor({state:'hidden'});
-  await page.evaluate(()=>window.termTest.revealSearch({threadId:'agy-layout',itemId:100000,query:'搜索关键字'}));
-  await worldline.waitFor();
-  const userHit=worldline.locator('[data-item-id="100000"]');
-  await page.waitForFunction(()=>document.querySelector('[data-item-id="100000"]')?.classList.contains('transcript-search-hit'));
-  assert.equal(await userHit.locator('.terminal-agy-user-text').evaluate(el=>el.classList.contains('folded')),false,'revealing a folded CLI prompt should expand it');
-
-  await page.evaluate(()=>window.termTest.revealSearch({threadId:'agy-layout',itemId:100002,query:'第二段结论'}));
-  await page.waitForFunction(()=>document.querySelector('[data-item-id="100002"]')?.classList.contains('transcript-search-hit'));
-  assert.equal(await userHit.evaluate(el=>el.classList.contains('transcript-search-hit')),false,'moving to another hit should clear the previous hit outline');
+  // Expand to full interactive overlay by clicking the PiP preview shield
+  await pipCard.locator('.terminal-pip-click-shield').click();
+  const expanded=page.locator('.terminal-pip-expanded-dialog');
+  await expanded.waitFor();
+  const expandedBox=await expanded.boundingBox();
+  assert.ok(expandedBox.width > pipBox.width * 1.5,'expanding PiP must enlarge the interactive CLI terminal');
+  assert.equal(await page.evaluate(()=>window.termTest.id()),session,'expanding PiP must reuse the same live PTY session');
 
   // Alt-screen AGY terminal disables xterm scrollback/native scrollbar and bridges wheel to Shift+Up/Down when ConPTY strips mouse tracking.
   const altState = await page.evaluate(async () => {
@@ -435,6 +422,25 @@ async function assertAgyWorldlineLayout() {
   await page.waitForFunction((n) => window.termTest.writes.length > n, writesBeforeNativeMouse);
   const nativeWheel = await page.evaluate((n) => window.termTest.writes.slice(n).map((w) => new TextDecoder().decode(new Uint8Array(w.data))), writesBeforeNativeMouse);
   assert.ok(nativeWheel.every((s) => !s.includes('\x1b[1;2A')), 'native mouse tracking must not duplicate Shift+Up fallback');
+
+  // Shrink back to floating PiP and verify search reveal in unified HtmlTranscript.
+  await expanded.getByRole('button',{name:'画中画'}).click();
+  await pipCard.waitFor();
+  assert.equal(await input.inputValue(),'保留这个草稿');
+
+  await page.evaluate(()=>window.termTest.toggle());
+  await chatView.waitFor({state:'hidden'});
+  await page.evaluate(()=>window.termTest.toggle());
+  await chatView.waitFor();
+  assert.equal(await input.inputValue(),'保留这个草稿');
+
+  // Search reveal should highlight the target item inside HtmlTranscript and unfold long prompts.
+  await page.evaluate(()=>window.termTest.revealSearch({threadId:'agy-layout',itemId:100000,query:'搜索关键字'}));
+  await page.waitForFunction(()=>document.querySelector('[data-item-id="100000"]')?.classList.contains('transcript-search-hit'));
+
+  await page.evaluate(()=>window.termTest.revealSearch({threadId:'agy-layout',itemId:100002,query:'第二段结论'}));
+  await page.waitForFunction(()=>document.querySelector('[data-item-id="100002"]')?.classList.contains('transcript-search-hit'));
+  await page.waitForFunction(()=>!document.querySelector('[data-item-id="100000"]')?.classList.contains('transcript-search-hit'));
 }
 try {
   await writeFile(`${name}.html`,`<div id="root"></div><script type="module" src="/${name}.tsx"></script>`);

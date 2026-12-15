@@ -91,12 +91,22 @@ assert.equal(savedImport.model, imported.model);
 assert.deepEqual(savedImport.provider["local-claude-code"].models.custom.variants, imported.provider["local-claude-code"].models.custom.variants);
 
 // 本地 provider 无需手填地址/协议/Key；凭证跟随对应登录，不能把旧导入的 Key 固化回去。
-for (const id of ["local-codex", "local-claude-code", "devin", "codebuddy"]) {
+for (const id of ["local-codex", "local-claude-code", "codebuddy"]) {
   const provider = providerDraft(id, { preset: id, options: { apiKey: "old-key" } });
   assert.equal(validate([provider], [{ id, name: id, baseURL: "", local: true }]), null);
   const config = configFromDraft({}, { model: "", providers: [provider], mcpServers: "{}" });
   assert.deepEqual(config.provider[id], { preset: id, options: {} });
 }
+// 已下线的 devin / antigravity provider 从草稿中剔除，避免阻塞保存；手动命名的普通 provider 保留。
+const retiredDraft = draftFromConfig({
+  provider: {
+    oldDevin: { preset: "devin", models: { m: {} } },
+    oldDevinApi: { api: "devin" },
+    oldAgy: { preset: "antigravity" },
+    devin: { api: "openai-completions", options: { baseURL: "https://example.invalid/v1" }, models: { custom: {} } },
+  },
+});
+assert.deepEqual(retiredDraft.providers.map((p) => p.id), ["devin"]);
 // 旧 workbuddy 预设归一为 codebuddy，并丢弃已废弃的 codebuddySource。
 const legacyBuddy = { model: "workbuddy/workbuddy", provider: { workbuddy: { preset: "workbuddy", models: { workbuddy: { name: "旧模型" } }, options: { temperature: 0.5, codebuddySource: "workbuddy" } } } };
 const buddyDraft = draftFromConfig(legacyBuddy);

@@ -248,16 +248,14 @@ mod tests {
     }
 
     #[test]
-    fn codebuddy_and_devin_migration_discards_explicit_models_and_expires_catalogs() {
+    fn codebuddy_migration_discards_explicit_models_and_expires_catalogs_while_devin_stays_legacy() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alkaid")).unwrap();
         std::fs::write(root.path().join("alkaid/config.jsonc"), r#"{"provider":{
-            "devin":{"preset":"devin","models":{"stale":{}}},
             "codebuddy":{"preset":"codebuddy","models":{"stale":{}}},
             "other":{"preset":"local-codex","models":{"keep":{}}}
         }}"#).unwrap();
         std::fs::write(root.path().join("alkaid/models-cache.json"), json!({
-            "devin": {"fetchedAt":u64::MAX,"models":{"stale":{}}},
             "codebuddy": {"fetchedAt":u64::MAX,"models":{"stale":{}}},
             "other": {"fetchedAt":u64::MAX,"models":{"keep":{}}}
         }).to_string()).unwrap();
@@ -265,16 +263,18 @@ mod tests {
         for source in ["devin", "codebuddy"] {
             store.threads.push(Thread::new(".".into(), AgentKind::Legacy(source.into()), Some("current".into()), None, None, false));
         }
-        migrate(root.path(), &mut store, &mut Settings::default()).unwrap();
+        let warnings = migrate(root.path(), &mut store, &mut Settings::default()).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(store.threads[0].agent_kind, AgentKind::Legacy("devin".into()));
+        assert_eq!(store.threads[1].agent_kind, AgentKind::Lyra);
         let config: Value = serde_json::from_slice(&std::fs::read(root.path().join("alkaid/config.jsonc")).unwrap()).unwrap();
-        assert_eq!(config["provider"]["devin"]["models"], json!({}));
+        assert!(config["provider"].get("devin").is_none());
         assert_eq!(config["provider"]["codebuddy"]["models"], json!({}));
         assert!(config["provider"]["other"]["models"]["keep"].is_object());
         let cache: Value = serde_json::from_slice(&std::fs::read(root.path().join("alkaid/models-cache.json")).unwrap()).unwrap();
-        assert_eq!(cache["devin"]["fetchedAt"], 0);
         assert_eq!(cache["codebuddy"]["fetchedAt"], 0);
         assert_eq!(cache["other"]["fetchedAt"], json!(u64::MAX));
-        assert!(cache["devin"]["models"]["stale"].is_object(), "刷新失败时保留旧目录回退");
+        assert!(cache["codebuddy"]["models"]["stale"].is_object(), "刷新失败时保留旧目录回退");
     }
 
     #[test]

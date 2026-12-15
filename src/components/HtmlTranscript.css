@@ -19,18 +19,30 @@
 }
 .html-transcript-space {
   position: relative;
-  width: min(calc(100% + var(--transcript-gutter, 0px)), clamp(720px, 78vw, 980px));
-  margin-left: max(0px, calc((100% + var(--transcript-gutter, 0px) - clamp(720px, 78vw, 980px)) / 2));
+  width: min(calc(100% + var(--transcript-gutter, 0px)), clamp(320px, 92cqi, 960px));
+  margin-left: max(0px, calc((100% + var(--transcript-gutter, 0px) - clamp(320px, 92cqi, 960px)) / 2));
 }
 .html-transcript-row {
   position: absolute;
   top: 0;
   left: 0;
   width: 100%;
-  padding: 0 calc(clamp(14px, 3vw, 24px) + 10px);
+  padding: 0 calc(clamp(12px, 3cqi, 24px) + 8px);
   display: flow-root;
   /* Layout stays local, but do not paint-contain: menus and focus rings may escape. */
   contain: layout style;
+}
+@container chat-pane (max-width: 600px) {
+  .html-transcript-space {
+    width: calc(100% + var(--transcript-gutter, 0px));
+    margin-left: 0;
+  }
+  .html-transcript-row {
+    padding: 0 12px;
+  }
+  .html-transcript-empty {
+    padding: 20px 14px;
+  }
 }
 .html-transcript-loading { position: absolute; inset: 24px 34px auto; color: var(--text-faint); font-size: 13px; z-index: 1; }
 /* Fast switches resolve within a few frames: only reveal the loading text once it is a real wait, not a flash. */

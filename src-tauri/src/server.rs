@@ -62,7 +62,7 @@ const HELP: &str = r#"Nova Headless Server
   relay-server, token, groups, name, proxy, default-mode
   context（none / fast / super，默认 super）
   lyra-enabled（Lyra 跟随系统代理，无单独代理配置）
-  devin-path, workbuddy-path（仅 Lyra 本地 provider）
+  devin-path（Devin CLI 终端）, workbuddy-path（仅 Lyra 本地 provider）
   env.<NAME>（例如 config.toml 中自定义 provider 的 env_key）
 
 环境变量：NOVA_SERVER_RELAY_URL、NOVA_SERVER_TOKEN、NOVA_SERVER_NAME、

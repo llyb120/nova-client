@@ -1,4 +1,5 @@
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { fileUriPath } from "../ipc";
 import { createHtmlPromptImage } from "../createHtmlPromptImage";
 import { backgroundDeliveryNotice, processLiveLines, processSegments, processSummary, splitTurnBody } from "../processDisplay";
@@ -26,8 +27,10 @@ type HtmlTurnProps = {
   onBrowseDetail?: () => void;
   onReturnToCurrent: () => void;
   loadItems?: (ids: number[]) => Promise<void>;
+  extra?: JSX.Element;
 };
 type DetailProps = {
+  threadId?: string | null;
   onBrowseDetail?: () => void;
   onFileMenu: (event: MouseEvent, path: string) => void;
 };
@@ -39,7 +42,7 @@ export function HtmlTurn(props: HtmlTurnProps) {
   const active = () => props.running && !props.group.turn;
   const turnKey = () => `turn-${props.group.turn?.id ?? props.group.user?.id ?? body().process[0]?.id ?? 0}`;
   const turnOpen = () => isExpanded(turnKey(), body().process.some(item =>
-    isExpanded(item.type === "tool" ? `tool-${item.id}` : item.type === "thought" ? `thought-${item.id}` : String(item.id))));
+    isExpanded(item.type === "tool" ? `tool-${item.id}` : item.type === "thought" ? `thought-${item.id}` : String(item.id), false, props.threadId)), props.threadId);
   const foldedTurn = () => !!props.group.turn && body().process.length > 0;
   const deferredIds = createMemo(() => props.group.body.filter(item => item.deferred).map(item => item.id));
   // Deferred tools/thoughts inside a collapsed turn are never painted: show the turn and hydrate them silently,
@@ -92,17 +95,18 @@ export function HtmlTurn(props: HtmlTurnProps) {
       </Show>
       <Show when={foldedTurn()}>
         <button type="button" class="ht-fold ht-turn-fold" title={turnTokenTitle(props.group.turn)} aria-expanded={turnOpen() ? "true" : "false"}
-          onClick={() => { props.onBrowseDetail?.(); toggleExpanded(turnKey(), !turnOpen()); }}>
+          onClick={() => { props.onBrowseDetail?.(); toggleExpanded(turnKey(), !turnOpen(), props.threadId); }}>
           <span>{turnLabel()}</span><IconChevron size={12} open={turnOpen()} />
         </button>
       </Show>
       {/* A closed finished process mounts no item/Markdown/tool bodies. */}
       <Show when={!foldedTurn() || turnOpen()}>
         <div class={{ "ht-turn-process": foldedTurn() }}>
-          <HtmlProcess items={body().process} live={active()} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+          <HtmlProcess items={body().process} live={active()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
         </div>
       </Show>
-      <HtmlItems items={body().conclusion} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+      <HtmlItems items={body().conclusion} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+      {props.extra}
     </Show>
     <fileMenu.Menu />
   </section>;
@@ -124,9 +128,9 @@ function HtmlUser(props: DetailProps & { item: UserItem; running: boolean; readO
   const sysKey = () => `user-sys-${props.item.id}`;
   const textKey = () => `user-text-${props.item.id}`;
   const typed = createMemo(() => promptDisplayOf(props.item.text));
-  const source = () => typed() !== undefined && !isExpanded(sysKey()) ? typed()! : props.item.text;
+  const source = () => typed() !== undefined && !isExpanded(sysKey(), false, props.threadId) ? typed()! : props.item.text;
   const long = () => source().length > 4000;
-  const text = () => long() && !isExpanded(textKey()) ? source().slice(0, 1000).replace(/[\uD800-\uDBFF]$/, "") + "…" : source();
+  const text = () => long() && !isExpanded(textKey(), false, props.threadId) ? source().slice(0, 1000).replace(/[\uD800-\uDBFF]$/, "") + "…" : source();
   const canEdit = () => !props.running && !props.readOnly && !!props.threadId;
   const delivery = () => backgroundDeliveryNotice(props.item.text);
   const beginEdit = () => {
@@ -170,7 +174,7 @@ function HtmlUser(props: DetailProps & { item: UserItem; running: boolean; readO
                   const path = () => image().uri ? fileUriPath(image().uri!) : "";
                   const name = () => image().name || "图片附件";
                   return <Show when={image().mimeType.startsWith("image/")} fallback={
-                    <button type="button" class="ht-attachment" disabled={!path()} onClick={() => openWorkspaceFile(path())}
+                    <button type="button" class="ht-attachment" disabled={!path()} onClick={() => openWorkspaceFile(path(), undefined, props.threadId ?? undefined)}
                       onContextMenu={e => { if (path()) props.onFileMenu(e, path()); }}><IconFile size={14} />{image().name}</button>
                   }>{isImage => {
                     // Stable positional img: persisted URI commits only after decode, with its natural size.
@@ -186,8 +190,8 @@ function HtmlUser(props: DetailProps & { item: UserItem; running: boolean; readO
                         if (img.currentSrc === shown().src && img.complete && !img.naturalWidth) setFailed(shown());
                       }}
                       class={{ "ht-clickable": !!path(), "ht-image-broken": broken() }} role={path() ? "button" : undefined} tabindex={path() ? 0 : undefined}
-                      onClick={() => { if (path()) openWorkspaceFile(path()); }}
-                      onKeyDown={e => { if (path() && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openWorkspaceFile(path()); } }}
+                      onClick={() => { if (path()) openWorkspaceFile(path(), undefined, props.threadId ?? undefined); }}
+                      onKeyDown={e => { if (path() && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openWorkspaceFile(path(), undefined, props.threadId ?? undefined); } }}
                       onContextMenu={e => { if (path()) props.onFileMenu(e, path()); }} />;
                   }}</Show>;
                 }}</For></div>}</For>
@@ -196,16 +200,16 @@ function HtmlUser(props: DetailProps & { item: UserItem; running: boolean; readO
             </div>
           </div>
           <Show when={typed() !== undefined}>
-            <button type="button" class="ht-fold ht-user-fold" aria-expanded={isExpanded(sysKey()) ? "true" : "false"}
-              onClick={() => { props.onBrowseDetail?.(); toggleExpanded(sysKey()); }}>
-              <span>{isExpanded(sysKey()) ? "收起系统修改内容" : "该提示词经过系统修改，展开查看完整内容"}</span><IconChevron size={12} open={isExpanded(sysKey())} />
+            <button type="button" class="ht-fold ht-user-fold" aria-expanded={isExpanded(sysKey(), false, props.threadId) ? "true" : "false"}
+              onClick={() => { props.onBrowseDetail?.(); toggleExpanded(sysKey(), undefined, props.threadId); }}>
+              <span>{isExpanded(sysKey(), false, props.threadId) ? "收起系统修改内容" : "该提示词经过系统修改，展开查看完整内容"}</span><IconChevron size={12} open={isExpanded(sysKey(), false, props.threadId)} />
             </button>
           </Show>
           <Show when={long()}>
             <div class="ht-long-prompt">
-              <button type="button" class="ht-fold ht-user-fold" aria-expanded={isExpanded(textKey()) ? "true" : "false"}
-                onClick={() => { props.onBrowseDetail?.(); toggleExpanded(textKey()); }}>
-                <span>{isExpanded(textKey()) ? "收起长提示词" : `展开完整提示词（${fmtTokens(source().length)} 字符）`}</span><IconChevron size={12} open={isExpanded(textKey())} />
+              <button type="button" class="ht-fold ht-user-fold" aria-expanded={isExpanded(textKey(), false, props.threadId) ? "true" : "false"}
+                onClick={() => { props.onBrowseDetail?.(); toggleExpanded(textKey(), undefined, props.threadId); }}>
+                <span>{isExpanded(textKey(), false, props.threadId) ? "收起长提示词" : `展开完整提示词（${fmtTokens(source().length)} 字符）`}</span><IconChevron size={12} open={isExpanded(textKey(), false, props.threadId)} />
               </button>
               <button type="button" class="ht-copy-prompt" title="复制完整提示词" aria-label="复制完整提示词" onClick={() => void copy()}>
                 <Show when={copied()} fallback={<IconCopy size={13} />}><IconCheck size={13} /></Show>
@@ -250,25 +254,25 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
     const lines = () => live() ? processLiveLines(items()) : [processSummary(items())];
     return <Show when={segment().type === "process"} fallback={
       <HtmlItem item={(segment() as Extract<ProcessSegment, { type: "item" }>).item} active={props.live && id === props.items.at(-1)?.id}
-        onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />
+        threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />
     }>
       <div class="ht-process-segment">
-        <button type="button" class="ht-fold ht-process-fold" aria-expanded={isExpanded(key()) ? "true" : "false"}
-          onClick={() => { props.onBrowseDetail?.(); toggleExpanded(key()); }}>
+        <button type="button" class="ht-fold ht-process-fold" aria-expanded={isExpanded(key(), false, props.threadId) ? "true" : "false"}
+          onClick={() => { props.onBrowseDetail?.(); toggleExpanded(key(), undefined, props.threadId); }}>
           <Show when={live()} fallback={
-            <span class="ht-process-line" title={lines()[0]}><span>{lines()[0]}</span><IconChevron size={12} open={isExpanded(key())} /></span>
+            <span class="ht-process-line" title={lines()[0]}><span>{lines()[0]}</span><IconChevron size={12} open={isExpanded(key(), false, props.threadId)} /></span>
           }>
             {/* At most two source lines suffice: wrap natively, bottom-align and clip to the last two visual lines.
                 Keep the chevron out of line measurement, like Canvas's width-40 text + trailing icon. */}
             <span class="ht-live-preview" title={lines().join("\n")}>
               <span class="ht-live-lines"><For each={lines()}>{(line, index) => <span class="ht-live-line">{line}
-                <Show when={index() === lines().length - 1}><span class="ht-live-chevron"><IconChevron size={12} open={isExpanded(key())} /></span></Show>
+                <Show when={index() === lines().length - 1}><span class="ht-live-chevron"><IconChevron size={12} open={isExpanded(key(), false, props.threadId)} /></span></Show>
               </span>}</For></span>
             </span>
           </Show>
         </button>
-        <Show when={isExpanded(key())}>
-          <div class="ht-process-items"><HtmlItems items={items()} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} /></div>
+        <Show when={isExpanded(key(), false, props.threadId)}>
+          <div class="ht-process-items"><HtmlItems items={items()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} /></div>
         </Show>
       </div>
     </Show>;
@@ -278,7 +282,7 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
 function HtmlItems(props: DetailProps & { items: Item[] }) {
   const items = createMemo(() => new Map(props.items.map(item => [item.id, item])));
   return <For each={[...items().keys()]}>{id => <HtmlItem item={items().get(id)!} active={false}
-    onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />}</For>;
+    threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />}</For>;
 }
 
 function systemNoticeKind(item: Item, text: string): "quota" | "notice" | undefined {
@@ -303,7 +307,7 @@ function HtmlItem(props: DetailProps & { item: Item; active: boolean }) {
   const text = () => "text" in props.item ? props.item.text : "";
   const noticeKind = () => systemNoticeKind(props.item, text());
   const thoughtKey = () => `thought-${props.item.id}`;
-  const thoughtOpen = () => isExpanded(thoughtKey(), props.active);
+  const thoughtOpen = () => isExpanded(thoughtKey(), props.active, props.threadId);
   return <Switch>
     <Match when={props.item.type === "assistant" && !!text().trim() && text().trim() !== "None"}>
       <div class={["ht-assistant", { "ht-large-markdown": text().length > 32_768 }]} data-item-id={props.item.id}><Markdown text={text()} markFiles live={props.active} virtual /></div>
@@ -312,7 +316,7 @@ function HtmlItem(props: DetailProps & { item: Item; active: boolean }) {
       <div class="ht-thought" data-item-id={props.item.id}>
         <Show when={text() !== "思考中…"} fallback={<div class="ht-thinking" role="status">● 思考中…</div>}>
           <button type="button" class="ht-fold ht-thought-fold" aria-expanded={thoughtOpen() ? "true" : "false"}
-            onClick={() => { props.onBrowseDetail?.(); toggleExpanded(thoughtKey(), !thoughtOpen()); }}>
+            onClick={() => { props.onBrowseDetail?.(); toggleExpanded(thoughtKey(), !thoughtOpen(), props.threadId); }}>
             <IconChevron size={12} open={thoughtOpen()} /><span>思考过程</span>
           </button>
           <Show when={thoughtOpen()}><div class={["ht-thought-body", { "ht-large-markdown": text().length > 32_768 }]}><Markdown text={text()} markFiles live={props.active} virtual /></div></Show>
@@ -320,7 +324,7 @@ function HtmlItem(props: DetailProps & { item: Item; active: boolean }) {
       </div>
     </Match>
     <Match when={props.item.type === "tool"}>
-      <HtmlTool item={props.item as ToolItem} active={props.active} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />
+      <HtmlTool item={props.item as ToolItem} active={props.active} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />
     </Match>
     <Match when={props.item.type === "system" && text().startsWith("模型切换：")}>
       <div class="ht-model-switch" data-item-id={props.item.id} title={text()}>↪ {text().split(" → ").at(-1)!.split("/").at(-1)}</div>
@@ -360,7 +364,7 @@ function contentText(content: ToolContent): string {
 function HtmlTool(props: DetailProps & { item: ToolItem; active: boolean }) {
   const busy = () => props.item.status === "pending" || props.item.status === "in_progress";
   const key = () => `tool-${props.item.id}`;
-  const open = () => isExpanded(key(), props.active || busy());
+  const open = () => isExpanded(key(), props.active || busy(), props.threadId);
   const hasBody = () => !!(props.item.content.length || props.item.locations.length || props.item.rawInput !== undefined || props.item.rawOutput !== undefined);
   const title = () => displayToolTitle(stripAnsi(props.item.title || props.item.kind));
   const [now, setNow] = createSignal(Date.now());
@@ -380,7 +384,7 @@ function HtmlTool(props: DetailProps & { item: ToolItem; active: boolean }) {
   };
   return <div class="ht-tool" data-item-id={props.item.id} data-status={props.item.status}>
     <button type="button" class="ht-tool-line" aria-expanded={hasBody() ? (open() ? "true" : "false") : undefined} aria-disabled={!hasBody() ? "true" : "false"}
-      title={title()} onClick={() => { if (hasBody()) { props.onBrowseDetail?.(); toggleExpanded(key(), !open()); } }}>
+      title={title()} onClick={() => { if (hasBody()) { props.onBrowseDetail?.(); toggleExpanded(key(), !open(), props.threadId); } }}>
       <span class="ht-tool-icon">{toolIcon(props.item.kind)}</span>
       <Show when={props.item.parallel}><span class="ht-tool-parallel" title="与其他工具并行调度">并行</span></Show>
       <span class="ht-tool-title">{title()}</span>
@@ -394,7 +398,7 @@ function HtmlTool(props: DetailProps & { item: ToolItem; active: boolean }) {
         <Show when={props.item.locations.some(loc => !!loc.path)}>
           <div class="ht-locations"><For each={props.item.locations}>{loc => <Show when={!!loc.path}>
             <button type="button" class="ht-location" title={`在侧栏中打开 ${loc.path}`}
-              onClick={() => openWorkspaceFile(loc.path!, loc.line)} onContextMenu={e => props.onFileMenu(e, loc.path!)}>
+              onClick={() => openWorkspaceFile(loc.path!, loc.line, props.threadId ?? undefined)} onContextMenu={e => props.onFileMenu(e, loc.path!)}>
               {loc.path!.split(/[\\/]/).pop()}{loc.line != null ? `:${loc.line}` : ""}
             </button>
           </Show>}</For></div>
@@ -405,14 +409,18 @@ function HtmlTool(props: DetailProps & { item: ToolItem; active: boolean }) {
           const text = createMemo(() => contentText(content()));
           const pathLabel = () => {
             const path = String(diff().path).replace(/\\/g, "/");
-            const cwd = state.cwd?.replace(/\\/g, "/").replace(/\/$/, "");
+            const rawCwd =
+              props.threadId && props.threadId !== state.currentId
+                ? (state.threads?.find((t) => t.id === props.threadId)?.cwd ?? state.cwd)
+                : state.cwd;
+            const cwd = rawCwd?.replace(/\\/g, "/").replace(/\/$/, "");
             return cwd && path.toLowerCase().startsWith(cwd.toLowerCase() + "/") ? path.slice(cwd.length + 1) : String(diff().path);
           };
           return <Switch>
             <Match when={content().type === "diff"}>
               <div class="ht-diff">
                 <button type="button" class="ht-diff-path" title={`在侧栏中打开 ${diff().path}`}
-                  onClick={() => openWorkspaceFile(diff().path)} onContextMenu={e => props.onFileMenu(e, diff().path)}>{pathLabel()}</button>
+                  onClick={() => openWorkspaceFile(diff().path, undefined, props.threadId ?? undefined)} onContextMenu={e => props.onFileMenu(e, diff().path)}>{pathLabel()}</button>
                 <pre class="ht-tool-output" tabindex={0}>{(diff().oldText ?? "").slice(0, 200) + "\n→\n" + diff().newText.slice(0, 200)}</pre>
               </div>
             </Match>

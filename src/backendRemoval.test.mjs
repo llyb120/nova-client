@@ -35,8 +35,8 @@ let fallbackKind;
 const api = new Proxy({}, { get: (target, method) => method in target ? target[method] : method === 'getThread'
   ? async () => ({ agentKind: fallbackKind })
   : () => assert.fail(`Unexpected IPC: ${String(method)}`) });
-const store = new Function('state', 'api', 'isSupportedAgentKind', 'isSubagentThread', 'batch', 'setState', 'recoverProposedPlan', 'message', 'openThread',
-  `${code}; return { ${names.join(', ')} };`)(state, api, isSupportedAgentKind, () => false, fn => fn(), patch => Object.assign(state, patch), () => null, async () => {}, async () => {});
+const store = new Function('state', 'api', 'isSupportedAgentKind', 'isSubagentThread', 'batch', 'flush', 'setState', 'recoverProposedPlan', 'message', 'openThread', 'streamSeqByThread',
+  `${code}; return { ${names.join(', ')} };`)(state, api, isSupportedAgentKind, () => false, fn => fn(), fn => fn(), patch => typeof patch === 'function' ? patch(state) : Object.assign(state, patch), () => null, async () => {}, async () => {}, new Map());
 // Rust owns the binding check: only retired (Legacy) sources may be rebound to Lyra.
 const legacyKinds = ['claude', 'codex', 'codexplus', 'devin', 'codebuddy', 'codebuddyplus', 'workbuddy'];
 const bound = [];
@@ -121,7 +121,8 @@ for (const kind of ['codex', 'claude', 'future-backend', '']) {
   assert.equal(lastUsed.model('lyra'), '');
 }
 
-for (const id of ['local-codex', 'local-claude-code', 'devin', 'codebuddy']) {
+assert.equal(isLocalPreset('devin'), false, 'Devin Lyra provider is removed');
+for (const id of ['local-codex', 'local-claude-code', 'codebuddy']) {
   assert.equal(isLocalPreset(id), true);
   const raw = { model: `${id}/test`, provider: { [id]: { preset: id, options: { proxy: 'http://localhost:8000' }, models: { test: { cost: { input: 1, output: 2, cache_read: 0.1 } } } } } };
   const draft = draftFromConfig(raw);
@@ -139,12 +140,15 @@ const settings = readFileSync(new URL('./components/SettingsModal.tsx', import.m
 const lyraPane = settings.slice(settings.indexOf('<div class="settings-tab-pane lyra-settings"'), settings.indexOf('{/* ===== 模型后端 ===== */}'));
 assert.match(lyraPane, /仅用于 Lyra 的本地 provider/);
 assert.doesNotMatch(settings, /Proxy\b|ProxyField/, 'Lyra follows the system proxy');
-for (const field of ['devinPath', 'workbuddyPath']) {
+for (const field of ['workbuddyPath']) {
   const setter = `set${field[0].toUpperCase()}${field.slice(1)}`;
   assert.ok(lyraPane.includes(`value={${field}()}`), `${field} remains visible`);
   assert.ok(lyraPane.includes(setter), `${field} remains editable`);
   assert.ok(settings.includes(`${field}: ${field}().trim()`), `${field} remains saved`);
 }
-assert.match(settings, /connected: settings\.lyraEnabled !== false/, 'saving the Lyra switch updates connected');
+assert.ok(!lyraPane.includes('value={devinPath()}'), 'devinPath is no longer shown under Lyra local provider settings');
+assert.ok(settings.includes('value={devinPath()}'), 'devinPath remains configurable for Devin CLI terminal');
+assert.ok(settings.includes('devinPath: devinPath().trim()'), 'devinPath remains saved for Devin CLI terminal');
+assert.match(settings, /(?:connected:|s\.connected =) settings\.lyraEnabled !== false/, 'saving the Lyra switch updates connected');
 assert.doesNotMatch(settings, /\b(?:devinEnabled|codebuddyEnabled|codebuddyplusEnabled|workbuddyEnabled|codebuddyPath|codebuddyIntegration|acpArgs|codebuddyArgs)\b/);
 console.log('Unmapped backend rejection, raw migration fields and Lyra local provider configuration passed.');

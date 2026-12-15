@@ -1,8 +1,7 @@
-import { createEffect, createSignal, Errored, lazy, onSettled, Show, Loading } from "solid-js";
+import { createEffect, createMemo, createSignal, lazy, onSettled, Show, Loading } from "solid-js";
+import { Portal } from "@solidjs/web";
 import { listen } from "@tauri-apps/api/event";
-import { ChatView } from "./components/ChatView";
 import { SkyBackdrop } from "./components/SkyBackdrop";
-import { HomeView } from "./components/HomeView";
 import { ExclusiveChatMark } from "./components/ExclusiveChatMark";
 import { RoamRequestModal } from "./components/RoamRequestModal";
 import { OnboardingWizard, type OnboardingStep } from "./components/OnboardingWizard";
@@ -12,20 +11,39 @@ import { RemoteDirPickerModal } from "./components/RemoteDirPickerModal";
 import { Sidebar } from "./components/Sidebar";
 import { SignatureSplash } from "./components/SignatureSplash";
 import { UpdateModal } from "./components/UpdateModal";
-import { TitleBar } from "./components/TitleBar";
+import { setTitlebarSide, useWindowDragRegion } from "./components/TitleBar";
 import { SessionTabs } from "./components/SessionTabs";
+import { SessionSearchModal } from "./components/SessionSearchModal";
+import { PaneColumnsHost } from "./components/PaneColumnsHost";
+import { GlobalRightDock, rightDockDocked } from "./components/GlobalRightDock";
+import { HomeView } from "./components/HomeView";
 import "./promptQueue";
 import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";
 import { selectedChatText } from "./chatSelection";
-import { dismissToast, initStore, openNewSession, openNextUnreadThread, setTheme, setView, state, toastPayloadSignal, type ToastPayload } from "./store";
+import {
+  dismissToast,
+  initStore,
+  openNextUnreadThread,
+  setTheme,
+  setView,
+  state,
+  toastPayloadSignal,
+  type ToastPayload,
+} from "./store";
 import { canAccessTheme } from "./themes";
 import { disconnectStarlink, starlinkStatus } from "./starlink/bridge";
 import { mountBrowserTabShortcuts, mountSessionShortcuts, setShortcutRecordingActive } from "./sessionShortcuts";
 import {
   activeTabRootId,
+  activateTab,
+  allSessionsOpen,
+  closeAllSessionsModal,
   closeTab,
+  focusedColumnId,
   openAllSessionsModal,
+  openNewSessionInColumn,
+  paneColumns,
   reopenLastClosedTab,
   switchTabByIndex,
   switchTabRelative,
@@ -33,7 +51,7 @@ import {
 } from "./sessionTabsStore";
 import { syncWorkspaceOpen } from "./workspaceLayout";
 import { initWindowResizeGuard } from "./windowResize";
-const TerminalSessionView = lazy(() => import("./components/TerminalSessionView"));
+
 const KnowledgeGraphView = lazy(() => import("./components/KnowledgeGraphView"));
 const JianpuView = lazy(() => import("./components/JianpuView"));
 const ScheduleView = lazy(() => import("./components/ScheduleView"));
@@ -67,7 +85,7 @@ function SettingsLoadingModal(props: { onClose: () => void }) {
   );
 }
 
-/** 全局轻提示：优先贴着提示词输入框显示（发送后用户视线停留在输入框处），找不到输入框退回底部居中。 */
+/** 全局轻提示：优先贴着焦点分屏的提示词输入框显示，找不到输入框退回底部居中。 */
 export function AppToast() {
   return (
     <Show when={toastPayloadSignal()} keyed>
@@ -80,25 +98,25 @@ function AppToastChip(props: { toast: ToastPayload }) {
   let el: HTMLDivElement | undefined;
   onSettled(() => {
     if (!el) return;
-    // 发送方随后才会清空输入框/附件/引用，首页居中布局随之收缩下移；
-    // 先隐藏，等下一帧布局稳定后再测量定位，避免贴着「收缩前」的输入框。
     el.style.visibility = "hidden";
     requestAnimationFrame(() => {
-      const composer = document.querySelector(".home-composer") ?? document.querySelector(".composer");
+      const composer =
+        document.querySelector(".pane-column.is-focused .home-composer") ??
+        document.querySelector(".pane-column.is-focused .composer") ??
+        document.querySelector(".home-composer") ??
+        document.querySelector(".composer");
       if (!el) return;
       if (composer) {
         const rect = composer.getBoundingClientRect();
         const gap = 10;
         el.style.bottom = "auto";
         el.classList.add("bubble");
-        // 左对齐到输入框左上角，不再水平居中。
         el.style.left = `${rect.left}px`;
         el.style.transform = "none";
         const above = rect.top - el.offsetHeight - gap;
         if (above >= 8) {
           el.style.top = `${above}px`;
         } else {
-          // 上方放不下时退到输入框下方，气泡尾巴翻到上侧。
           el.classList.add("below");
           el.style.top = `${rect.bottom + gap}px`;
         }
@@ -141,17 +159,61 @@ function AppToastChip(props: { toast: ToastPayload }) {
   );
 }
 
+function FullScreenStageView(props: {
+  onOpenStarlinkSettings: () => void;
+}) {
+  let barEl: HTMLElement | undefined;
+  useWindowDragRegion(() => barEl);
+  return (
+    <div class="app-fullview-column">
+      <header ref={barEl} class="pane-titlebar is-focused">
+        <SessionTabs
+          columnId={focusedColumnId()}
+          columnIndex={0}
+          columnCount={1}
+          focused
+          allColumns
+          showGlobalTools
+          showWindowControls
+          onOpenStarlinkSettings={props.onOpenStarlinkSettings}
+        />
+      </header>
+      <div class="app-fullview-body">
+        <Show
+          when={state.view === "home"}
+          fallback={
+            <Show
+              when={state.view === "schedule"}
+              fallback={
+                <Show
+                  when={state.view === "knowledge" && state.settings?.knowledgeGraphEnabled}
+                  fallback={<Loading><JianpuView /></Loading>}
+                >
+                  <Loading><KnowledgeGraphView /></Loading>
+                </Show>
+              }
+            >
+              <Loading><ScheduleView /></Loading>
+            </Show>
+          }
+        >
+          <HomeView />
+        </Show>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
-  const currentIsTerminal = () => !!state.threads.find((thread) => thread.id === state.currentId)?.terminalThread;
+  let leftBrandEl: HTMLDivElement | undefined;
+  useWindowDragRegion(() => leftBrandEl);
+
   const [showSettings, setShowSettings] = createSignal(false);
-  // 点 Starlink 胶囊直接落到 Starlink 设置页。
   const [settingsTab, setSettingsTab] = createSignal<SettingsTab | undefined>(undefined);
   const openSettings = (tab?: SettingsTab) => {
     setSettingsTab(tab);
     setShowSettings(true);
   };
-  // 先决条件：三个场景都至少配置一个模型，否则启动即弹出不可关闭的新手引导（简易模式 / 手动模式）。
-  // 用显式状态保存引导进度，避免简易模式写完场景模型后提前卸载后续的「安装 Chrome 扩展」提示页。
   const scenesMissing = () => !!state.settings && !scenesReady(state.settings.sceneModels);
   const [onboardingFlow, setOnboardingFlow] = createSignal<OnboardingStep | "manual" | null>(null);
   createEffect(
@@ -168,8 +230,16 @@ export default function App() {
     () => state.view === "knowledge" && !state.settings?.knowledgeGraphEnabled,
     disabled => { if (disabled) setView("home"); },
   );
-  // 侧栏开合跟着会话走：切走时记下、切回来恢复，不在会话之间串。
-  createEffect(() => state.currentId, id => syncWorkspaceOpen(id));
+
+  // 侧栏开合同步：单列按会话记忆；多分屏模式下保持开合稳定、仅跟随焦点列切换内容（零抖动）。
+  createEffect(
+    () => [state.currentId, paneColumns().length > 1] as const,
+    ([id, multiPane]) => syncWorkspaceOpen(id, multiPane),
+  );
+
+  const inAnySession = createMemo(() =>
+    state.view === "home" && Boolean(state.currentId),
+  );
 
   onSettled(() => {
     setShortcutRecordingActive(false);
@@ -177,7 +247,6 @@ export default function App() {
     initLayoutEvents();
     const disposeWindowResizeGuard = initWindowResizeGuard();
 
-    // Native global shortcut events also arrive while the WebView is unfocused/minimized.
     let disposed = false;
     const unlistens: Array<() => void> = [];
     const onGlobalShortcut = (event: string, handler: () => void) =>
@@ -185,7 +254,9 @@ export default function App() {
         if (disposed) remove();
         else unlistens.push(remove);
       });
-    onGlobalShortcut("session-shortcut:new-session", () => openNewSession(selectedChatText()));
+    onGlobalShortcut("session-shortcut:new-session", () =>
+      openNewSessionInColumn(focusedColumnId(), selectedChatText()),
+    );
     onGlobalShortcut("session-shortcut:open-unread", () => void openNextUnreadThread());
     onGlobalShortcut("session-shortcut:open-search", () => openAllSessionsModal("all"));
     return () => {
@@ -195,97 +266,104 @@ export default function App() {
     };
   });
 
-  // 「打开未读消息」在应用聚焦时的按键处理；全局注册（Rust 侧）覆盖最小化/失焦场景。
+  // 仅保留既有快捷键，全部作用于当前焦点分屏（不新增任何快捷键）。
   mountSessionShortcuts({
     allowedActions: ["openUnread"],
     onOpenUnread: () => void openNextUnreadThread(),
   });
 
-  // Chrome 风格默认标签快捷键（支持在设置页覆盖自定义组合键）。
   mountBrowserTabShortcuts({
-    onNewSession: () => openNewSession(selectedChatText()),
+    onNewSession: () => openNewSessionInColumn(focusedColumnId(), selectedChatText()),
     onCloseTab: () => {
-      const rootId = activeTabRootId();
-      if (rootId) void closeTab(rootId);
+      if (!state.currentId) return;
+      const rootId = activeTabRootId(focusedColumnId());
+      if (rootId) void closeTab(rootId, { columnId: focusedColumnId() });
     },
-    onReopenClosedTab: () => void reopenLastClosedTab(),
-    onNextTab: () => void switchTabRelative(1),
-    onPrevTab: () => void switchTabRelative(-1),
+    onReopenClosedTab: () => void reopenLastClosedTab(focusedColumnId()),
+    onNextTab: () => void switchTabRelative(1, focusedColumnId()),
+    onPrevTab: () => void switchTabRelative(-1, focusedColumnId()),
     onOpenAllSessions: () => toggleAllSessionsModal("all"),
     onOpenProjects: () => toggleAllSessionsModal("all"),
-    onSwitchTabIndex: (index) => void switchTabByIndex(index),
+    onSwitchTabIndex: (index) => void switchTabByIndex(index, focusedColumnId()),
   });
 
-  // 空闲时后端请求更新（update:prompt）→ 自动弹出更新对话框，由用户选择是否现在更新。
   createEffect(() => state.updatePromptAt, at => {
     if (at > 0) setShowUpdate(true);
   });
 
-  // 漫游召回的快照到达 → 自动弹出收件箱，用户直接选项目接收
   createEffect(() => state.inboxPromptAt, at => {
     if (at > 0) setShowInbox(true);
   });
 
-  // 专属主题可见性守卫：若切换或清空 relayToken 后不再属于 No.000 / No.004，则自动回落至默认主题
   createEffect(() => state.settings?.relayToken, tok => {
     if (state.settings && !canAccessTheme(state.theme, tok)) {
       setTheme("ink-dark");
     }
   });
 
+  // 新会话页（!state.currentId）与日程/知识图谱永远保持全屏单视图，不进入分屏。
+  const showSplitWorkbench = () => state.view === "home" && Boolean(state.currentId);
+
   return (
-    <div class={{ app: true, "app-in-session": Boolean(state.currentId) }}>
+    <div
+      class={{
+        app: true,
+        "app-in-session": inAnySession(),
+        "app-multi-pane": showSplitWorkbench() && paneColumns().length > 1,
+      }}
+    >
       {/* 全局星野：整扇窗口一张画布，压在应用层之下，暗色主题才出银河 */}
       <SkyBackdrop />
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
-      <TitleBar onOpenStarlinkSettings={() => openSettings("starlink")} tabs={<SessionTabs />} />
-      <div class="app-body">
-        <Sidebar
-        onOpenSettings={openSettings}
-        onOpenUpdate={() => setShowUpdate(true)}
-        onOpenInbox={() => setShowInbox(true)}
-      />
-      <Show
-        when={state.currentId}
-        fallback={
+
+      <div class="app-workbench">
+        {/* 左侧 52px 贯通窄轨：顶部 44px 承接 Nova 图标 + 下方 Sidebar */}
+        <div class="app-left-shell">
+          <div
+            ref={(el) => {
+              leftBrandEl = el;
+              setTitlebarSide(el);
+            }}
+            class="titlebar-side rail-aligned"
+          />
+          <Sidebar
+            onOpenSettings={openSettings}
+            onOpenUpdate={() => setShowUpdate(true)}
+            onOpenInbox={() => setShowInbox(true)}
+          />
+        </div>
+
+        {/* 主工作区：自 TitleBar 顶部开始竖向分列，新会话页与工具视图永远全屏 */}
+        <div class="app-main-stage">
           <Show
-            when={state.view === "schedule"}
-            fallback={
-              <Show when={state.view === "knowledge" && state.settings?.knowledgeGraphEnabled} fallback={
-                <Show when={state.view === "jianpu"} fallback={<HomeView />}>
-                  <Loading><JianpuView /></Loading>
-                </Show>
-              }>
-                <Loading><KnowledgeGraphView /></Loading>
-              </Show>
-            }
+            when={showSplitWorkbench()}
+            fallback={<FullScreenStageView onOpenStarlinkSettings={() => openSettings("starlink")} />}
           >
-            <Loading><ScheduleView /></Loading>
+            <PaneColumnsHost
+              rightDockOpen={rightDockDocked()}
+              onOpenStarlinkSettings={() => openSettings("starlink")}
+            />
           </Show>
-        }
-      >
-        <Show
-          when={currentIsTerminal()}
-          fallback={<ChatView />}
-        >
-          <Show keyed when={state.currentId}>
-            {(id) => (
-              <Errored
-                fallback={(error) => (
-                  <main class="chat terminal-session-view">
-                    <p role="alert" class="workspace-error">终端会话加载失败：{String(error())}</p>
-                  </main>
-                )}
-              >
-                <Loading fallback={<main class="chat terminal-session-view"><p role="status">正在加载终端…</p></main>}>
-                  <TerminalSessionView threadId={id} />
-                </Loading>
-              </Errored>
-            )}
-          </Show>
+        </div>
+
+        {/* 全窗唯一右侧侧边栏：实时跟随当前焦点分屏（普通聊天 / CLI 均支持） */}
+        <Show when={showSplitWorkbench()}>
+          <GlobalRightDock onOpenStarlinkSettings={() => openSettings("starlink")} />
         </Show>
-      </Show>
       </div>
+
+      {/* 全部会话管理器 / 全局搜索弹窗 (Ctrl+K)，全窗仅挂载一份 */}
+      <Show when={allSessionsOpen()}>
+        <Portal>
+          <SessionSearchModal
+            onOpen={async (id) => {
+              await activateTab(id, { exactThread: true });
+            }}
+            onClose={closeAllSessionsModal}
+          />
+        </Portal>
+      </Show>
+
       <Show when={onboardingFlow() === "choose" || onboardingFlow() === "simple" || onboardingFlow() === "chrome"}>
         <OnboardingWizard
           step={onboardingFlow() as OnboardingStep}
@@ -297,7 +375,7 @@ export default function App() {
       <Show when={onboardingFlow() === "manual"}>
         <Show
           when={state.settings}
-          fallback={<SettingsLoadingModal onClose={() => setOnboardingFlow(null)} />}
+          fallback={<SettingsLoadingModal onClose={() => setOnboardingFlow("choose")} />}
         >
           <SettingsModal
             onboarding
@@ -311,7 +389,11 @@ export default function App() {
           when={state.settings}
           fallback={<SettingsLoadingModal onClose={() => setShowSettings(false)} />}
         >
-          <SettingsModal onClose={() => setShowSettings(false)} initialTab={settingsTab()} onEnterSimpleMode={() => { setShowSettings(false); setOnboardingFlow("simple"); }} />
+          <SettingsModal
+            onClose={() => setShowSettings(false)}
+            initialTab={settingsTab()}
+            onEnterSimpleMode={() => { setShowSettings(false); setOnboardingFlow("simple"); }}
+          />
         </Show>
       </Show>
       <Show when={showInbox()}>

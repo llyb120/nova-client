@@ -1,4 +1,5 @@
 .workspace-panel { position: relative; flex: 0 0 auto; max-width: 70%; min-width: 280px; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--panel-veil, color-mix(in srgb, var(--bg) 88%, transparent)); color: var(--text); font-size: 12px; }
+.workspace-panel.is-embedded { flex: 1 1 auto; width: 100% !important; max-width: 100%; min-width: 0; height: 100%; border-left: none; position: relative !important; box-shadow: none !important; }
 .workspace-toolbar { display: flex; align-items: center; gap: 4px; padding: 5px 8px; min-height: 34px; flex-shrink: 0; border-bottom: 1px solid var(--border); }
 .workspace-panel button:not(:where(.workspace-sheet-host *)) { display: inline-flex; align-items: center; justify-content: center; gap: 5px; color: inherit; cursor: pointer; border-radius: 6px; min-height: 26px; padding: 3px 7px; background: transparent; border: 1px solid transparent; white-space: nowrap; transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease; }
 .workspace-panel button:not(:where(.workspace-sheet-host *)):hover, .workspace-panel button:not(:where(.workspace-sheet-host *))[aria-pressed=true] { background: var(--bg-hover); border-color: var(--border); }
@@ -193,3 +194,18 @@
 :root[data-theme="nyanko-dark"] .workspace-tab.active,
 :root[data-theme="kid-dark"] .workspace-tab.active,
 :root[data-theme="haibara-light"] .workspace-tab.active { border-color: color-mix(in srgb, var(--accent) 34%, var(--border-light)); box-shadow: inset 0 2px 0 var(--accent), var(--shadow-sm); }
+
+/* 嵌入全局右侧停靠栏时始终填满父容器，不触发窄屏绝对定位覆盖 */
+.workspace-panel.is-embedded {
+  position: relative !important;
+  top: auto !important;
+  right: auto !important;
+  bottom: auto !important;
+  width: 100% !important;
+  max-width: none !important;
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+  border-left: none !important;
+  box-shadow: none !important;
+  z-index: auto !important;
+}

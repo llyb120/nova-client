@@ -113,6 +113,8 @@ pub struct AppState {
     pub last_activity_ms: Mutex<i64>,
     /// 前端当前打开的会话 id（None = 停在主页）。升级重启前写入恢复标记，重启后据此恢复显示。
     pub active_thread: Mutex<Option<String>>,
+    /// 分屏中所有当前可见的会话 id 集合（含焦点列），用于并发推送实时流式更新。
+    pub visible_threads: Mutex<HashSet<String>>,
     /// 后端可用性检测结果（agent_kind → 是否可用）。
     pub backend_availability: Mutex<HashMap<String, bool>>,
     /// 编辑历史消息后正在后台 restore/fork、等待自动重发的会话。
@@ -126,6 +128,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// 判断指定会话当前是否在前台（焦点列或任意可见分屏列）展示，用于门控实时 `acp:update` 推送。
+    pub fn is_thread_visible(&self, thread_id: &str) -> bool {
+        if self.active_thread.lock().unwrap().as_deref() == Some(thread_id) {
+            return true;
+        }
+        self.visible_threads.lock().unwrap().contains(thread_id)
+    }
+
     /// 某后端在设置里是否启用（关闭的后端不参与标题/分享等自动路由）。
     pub fn agent_enabled(&self, kind: &AgentKind) -> bool {
         let s = self.settings.lock().unwrap();
@@ -2200,8 +2210,15 @@ async fn create_terminal_thread(
     let mut thread = Thread::new(cwd, AgentKind::Lyra, None, None, None, false);
     thread.terminal_thread = true;
     thread.terminal_config = terminal_config.map(|cfg| {
+        let menu_item_id = cfg
+            .menu_item_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if cfg.mode == settings::TerminalMenuMode::Antigravity {
             threads::TerminalSessionConfig {
+                menu_item_id,
                 mode: settings::TerminalMenuMode::Antigravity,
                 bypass_permissions: cfg.bypass_permissions,
                 model: cfg.model.trim().to_string(),
@@ -2214,6 +2231,7 @@ async fn create_terminal_thread(
             }
         } else if cfg.mode == settings::TerminalMenuMode::Codex {
             threads::TerminalSessionConfig {
+                menu_item_id,
                 mode: settings::TerminalMenuMode::Codex,
                 bypass_permissions: cfg.bypass_permissions,
                 model: cfg.model.trim().to_string(),
@@ -2226,6 +2244,7 @@ async fn create_terminal_thread(
             }
         } else if cfg.mode == settings::TerminalMenuMode::Devin {
             threads::TerminalSessionConfig {
+                menu_item_id,
                 mode: settings::TerminalMenuMode::Devin,
                 bypass_permissions: cfg.bypass_permissions,
                 model: cfg.model.trim().to_string(),
@@ -2238,6 +2257,7 @@ async fn create_terminal_thread(
             }
         } else {
             threads::TerminalSessionConfig {
+                menu_item_id,
                 mode: settings::TerminalMenuMode::Command,
                 bypass_permissions: cfg.bypass_permissions,
                 model: String::new(),
@@ -2659,10 +2679,31 @@ async fn apply_staged_update(app: tauri::AppHandle) -> Result<(), String> {
     updater::apply_staged(app).await
 }
 
-/// 前端上报用户活动：记录最近操作时间与当前打开的会话，供静默升级判定空闲与恢复会话。
+/// 前端上报用户活动：记录最近操作时间、焦点会话与当前分屏中所有可见会话，
+/// 供静默升级判定空闲、恢复会话以及多列分屏并发流式推送使用。
 #[tauri::command]
-fn report_activity(state: State<'_, AppState>, thread_id: Option<String>) {
+fn report_activity(
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+    visible_thread_ids: Option<Vec<String>>,
+) {
     *state.last_activity_ms.lock().unwrap() = now_ms();
+    {
+        let mut visible = state.visible_threads.lock().unwrap();
+        visible.clear();
+        if let Some(ids) = visible_thread_ids {
+            for id in ids {
+                if !id.is_empty() {
+                    visible.insert(id);
+                }
+            }
+        }
+        if let Some(ref tid) = thread_id {
+            if !tid.is_empty() {
+                visible.insert(tid.clone());
+            }
+        }
+    }
     *state.active_thread.lock().unwrap() = thread_id;
 }
 
@@ -4125,7 +4166,7 @@ async fn get_devin_terminal_models(
     refresh: Option<bool>,
 ) -> Result<Value, String> {
     let devin_path = state.settings.lock().unwrap().devin_path.clone();
-    lyra::devin_provider::terminal_model_options(&devin_path, refresh.unwrap_or(false)).await
+    workspace_terminal::devin::terminal_model_options(&devin_path, refresh.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -4211,7 +4252,7 @@ fn get_lyra_presets() -> Value {
     lyra::presets::list()
 }
 
-/// 本地登录型 provider（Devin / CodeBuddy）是否已可用；不可用时返回原因。
+/// 本地登录型 provider（CodeBuddy）是否已可用；不可用时返回原因。
 #[tauri::command]
 fn lyra_login_status(preset: String) -> Value {
     match lyra::presets::login_status(&preset, &lyra::config::nova_root()) {
@@ -5097,7 +5138,6 @@ async fn apply_runtime_settings(
             || auto_change_project_changed
             || custom_env_changed
             || s.lyra_enabled != settings.lyra_enabled
-            || devin_path_changed
             || s.workbuddy_path != settings.workbuddy_path;
         let antigravity_path_changed = s.antigravity_path != settings.antigravity_path;
         let restart_antigravity = restart_all_agents
@@ -5874,6 +5914,7 @@ pub fn run() {
                 // 启动即视为一次活动，避免刚开机就触发静默升级
                 last_activity_ms: Mutex::new(now_ms()),
                 active_thread: Mutex::new(None),
+                visible_threads: Mutex::new(HashSet::new()),
                 backend_availability: Mutex::new(HashMap::new()),
                 pending_prompt_restores: Mutex::new(HashSet::new()),
                 time_machine_lock: Mutex::new(()),

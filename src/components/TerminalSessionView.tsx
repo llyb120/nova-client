@@ -1,11 +1,9 @@
 import { listen } from "@tauri-apps/api/event";
 import { confirm, message } from "@tauri-apps/plugin-dialog";
-import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, lazy, Loading, onCleanup, onSettled, Show, untrack } from "solid-js";
 import {
   buildAgyAskKeySteps,
   buildAgyAskSkipSteps,
-  clampAgySplitRatio,
-  DEFAULT_AGY_SPLIT_RATIO,
   deriveAgyBackgroundTasks,
   deriveAgySwarmDisplay,
   detectDroppedFirstChar,
@@ -13,22 +11,22 @@ import {
   formatAgyPromptAfterImagePaste,
   formatTerminalPromptWithPaths,
   isAgySlashUiCommand,
-  loadAgySplitRatio,
   mergeAgyTurnsWithOptimistic,
   partitionAgyAttachmentPaths,
   reconcileOptimisticTurns,
-  saveAgySplitRatio,
   type AgyAskSubmissionItem,
   type OptimisticAgyTurn,
   type TerminalKeyStep,
   type TerminalSendAttachments,
 } from "../agyTerminalPrompt";
+import { cliTurnsToGroups } from "../cliTurnsAdapter";
 import { api } from "../ipc";
 import {
   prepareTerminalPromptWithDelegateBrief,
   resetBriefSentRevision,
 } from "../orchestrator";
 import { hasTerminalDraft } from "../promptDraft";
+import { resolveUserScrollStick } from "../scrollStick";
 import {
   modelChoices,
   parseStageInput,
@@ -70,21 +68,24 @@ import {
   waitForTerminalIdleSettle,
   type TerminalTab,
 } from "../terminalSessions";
+import { isFateTheme, isSteinsTheme } from "../themes";
 import type { AgyAskBlock, AgySwarmState, AgyTurn, PromptImage } from "../types";
 import { terminalCliLabel } from "../utils";
+import { setWorkspaceLayout, workspaceLayout } from "../workspaceLayout";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { CodexQuotaBadge } from "./CodexQuotaBadge";
+import { HtmlTranscript, type HtmlTranscriptHandle } from "./HtmlTranscript";
 import { SessionDelegateBar } from "./SessionDelegateBar";
-import { StageRail } from "./StageRail";
+import { SteinsChatHeader } from "./SteinsHome";
+import { TerminalAgyAskCard } from "./TerminalAgyAskCard";
 import { TerminalAgyHandoffPicker } from "./TerminalAgyHandoffPicker";
 import { TerminalCodexHandoffPicker } from "./TerminalCodexHandoffPicker";
 import {
   isRunningAgyPhase,
-  TerminalAgyConversation,
   type AgyAgentPhase,
-  type TerminalAgyConversationHandle,
 } from "./TerminalAgyConversation";
 import { TerminalComposer } from "./TerminalComposer";
+import { TerminalPipOverlay, type TerminalPipMode } from "./TerminalPipOverlay";
 import {
   registerCurrentSessionActions,
   reportThreadCliLive,
@@ -92,12 +93,15 @@ import {
 } from "../sessionTabsStore";
 import "./HtmlTurn.css";
 import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
-import { IconStopwatch } from "./icons";
+import { IconTerminal } from "./icons";
 
-export default function TerminalSessionView(props: { threadId: string }) {
+const FateHeader = lazy(() => import("./fate/FateHeader"));
+
+export default function TerminalSessionView(props: { threadId: string; focused?: boolean }) {
+  const isFocused = () => props.focused !== false;
   const currentMeta = () => state.threads.find((thread) => thread.id === props.threadId);
-  const cwd = () => state.cwd || currentMeta()?.cwd || "";
-  const title = () => state.title || currentMeta()?.title || "终端";
+  const cwd = () => currentMeta()?.worktree?.path || currentMeta()?.cwd || (state.currentId === props.threadId ? state.cwd : "") || "";
+  const cwdDisplay = () => currentMeta()?.worktree?.repo || cwd();
   const isAgyMode = () => currentMeta()?.terminalConfig?.mode === "antigravity";
   const isDevinMode = () => currentMeta()?.terminalConfig?.mode === "devin";
   const isCodexMode = () => currentMeta()?.terminalConfig?.mode === "codex";
@@ -195,38 +199,84 @@ export default function TerminalSessionView(props: { threadId: string }) {
   let disposedView = false;
   let stoppingSwarm = false;
   const [completedOnce, setCompletedOnce] = createSignal(false);
-  const [splitOpen, setSplitOpen] = createSignal(true);
-  const showWorldline = () => isCliSession() && splitOpen();
-  const [splitRatio, setSplitRatio] = createSignal(loadAgySplitRatio());
-  const [draggingSplit, setDraggingSplit] = createSignal(false);
-  const [dragPreviewRatio, setDragPreviewRatio] = createSignal<number | null>(null);
+  // 受管 CLI 默认以右下角画中画小窗悬浮，支持最小化胶囊与点击放大操作。
+  const [pipMode, setPipMode] = createSignal<TerminalPipMode>("pip");
   const [agyTurns, setAgyTurns] = createSignal<AgyTurn[]>([]);
   const [turnsLoadedThreadId, setTurnsLoadedThreadId] = createSignal<string | null>(null);
-  let convRef: TerminalAgyConversationHandle | null = null;
-  const [convEpoch, setConvEpoch] = createSignal(0);
-  const bindConvHandle = (handle: TerminalAgyConversationHandle | null) => {
-    convRef = handle;
-    if (handle) setConvEpoch((n) => n + 1);
-  };
+  let transcriptRef: HtmlTranscriptHandle | undefined;
+  const [transcriptReady, setTranscriptReady] = createSignal(false);
+  const [stickToBottom, setStickToBottom] = createSignal(true);
+  let lastScrollTop = 0;
+  let scrollQueued = false;
   const [optimisticByThread, setOptimisticByThread] = createSignal<Record<string, OptimisticAgyTurn[]>>({});
-  const [worldlineHintTurn, setWorldlineHintTurn] = createSignal(0);
   const [submittingAskKey, setSubmittingAskKey] = createSignal<string | null>(null);
   const [touchedAskKey, setTouchedAskKey] = createSignal<string | null>(null);
-  let workspaceRef: HTMLDivElement | undefined;
+  let chatBodyRef: HTMLDivElement | undefined;
   let terminalBodyRef: HTMLDivElement | undefined;
+  let detachTerminalBodyListeners: (() => void) | undefined;
   let turnRequestSeq = 0;
   let swarmRequestSeq = 0;
   let optimisticSeq = 0;
   let optimisticPruneTimer: number | undefined;
   let optimisticStaleTimer: number | undefined;
   let askSubmitTimer: number | undefined;
-  let stopSplitDrag: (() => void) | undefined;
   let lastSentPrompt: {
     threadId: string;
     payload: string;
     sentAt: number;
     diagnostics: ReturnType<TerminalTab["getInputDiagnostics"]>;
   } | null = null;
+
+  const cancelBottomFollow = () => setStickToBottom(false);
+  const pinBottom = () => {
+    if (!stickToBottom()) return;
+    transcriptRef?.scrollToBottom();
+    lastScrollTop = transcriptRef?.scrollTop() ?? 0;
+  };
+  const scheduleBottomPin = () => {
+    if (scrollQueued) return;
+    scrollQueued = true;
+    queueMicrotask(() => {
+      scrollQueued = false;
+      pinBottom();
+    });
+  };
+  const enableBottomFollow = () => {
+    setStickToBottom(true);
+    scheduleBottomPin();
+  };
+
+  const bindTerminalBodyRef = (el: HTMLDivElement | undefined) => {
+    if (terminalBodyRef === el) return;
+    detachTerminalBodyListeners?.();
+    detachTerminalBodyListeners = undefined;
+    terminalBodyRef = el;
+    if (!el) return;
+    const cancelAutoSend = () => setTerminalInteracted(true);
+    const onTerminalKeyDown = (e: KeyboardEvent) => {
+      setTerminalInteracted(true);
+      const key = untrack(activeAskKey);
+      if (!key) return;
+      if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "c" && activeTerminalTab()?.terminal.hasSelection()) {
+        return;
+      }
+      setTouchedAskKey(key);
+    };
+    const onTerminalPaste = () => {
+      setTerminalInteracted(true);
+      const key = untrack(activeAskKey);
+      if (key) setTouchedAskKey(key);
+    };
+    el.addEventListener("keydown", onTerminalKeyDown, true);
+    el.addEventListener("paste", onTerminalPaste, true);
+    el.addEventListener("pointerdown", cancelAutoSend, true);
+    detachTerminalBodyListeners = () => {
+      el.removeEventListener("keydown", onTerminalKeyDown, true);
+      el.removeEventListener("paste", onTerminalPaste, true);
+      el.removeEventListener("pointerdown", cancelAutoSend, true);
+    };
+  };
 
   const clearOptimisticTimers = () => {
     if (optimisticPruneTimer !== undefined) {
@@ -337,7 +387,8 @@ export default function TerminalSessionView(props: { threadId: string }) {
 
   onCleanup(() => {
     disposedView = true;
-    stopSplitDrag?.();
+    detachTerminalBodyListeners?.();
+    detachTerminalBodyListeners = undefined;
     clearOptimisticTimers();
     if (askSubmitTimer !== undefined) {
       window.clearTimeout(askSubmitTimer);
@@ -474,30 +525,26 @@ export default function TerminalSessionView(props: { threadId: string }) {
     },
   );
 
-  // 会话搜索点击命中：自动展开世界线分屏，待目标 CLI 会话轮次加载完成后滚动并高亮命中内容。
+  // 会话搜索点击命中：待目标 CLI 会话轮次加载完成后滚动并高亮命中内容。
   createEffect(
     () => {
       const hit = searchReveal();
       if (!hit || hit.threadId !== props.threadId || !isCliSession()) return null;
       return {
         hit,
-        open: splitOpen(),
-        epoch: convEpoch(),
+        ready: transcriptReady(),
         loaded: turnsLoadedThreadId() === props.threadId,
       };
     },
     (target) => {
-      if (!target) return;
-      if (!target.open) {
-        setSplitOpen(true);
-        return;
-      }
-      const handle = convRef;
-      if (!handle || !target.loaded) return;
+      if (!target || !target.ready || !target.loaded) return;
+      const handle = transcriptRef;
+      if (!handle) return;
       setSearchReveal(null);
+      cancelBottomFollow();
       const { hit } = target;
       queueMicrotask(() => {
-        if (props.threadId === hit.threadId && handle === convRef) {
+        if (props.threadId === hit.threadId && handle === transcriptRef) {
           handle.revealMatch(hit.itemId, hit.query);
         }
       });
@@ -506,26 +553,6 @@ export default function TerminalSessionView(props: { threadId: string }) {
 
   onSettled(() => {
     let disposed = false;
-    const terminalBody = terminalBodyRef;
-    const cancelAutoSend = () => setTerminalInteracted(true);
-    const onTerminalKeyDown = (e: KeyboardEvent) => {
-      setTerminalInteracted(true);
-      const key = untrack(activeAskKey);
-      if (!key) return;
-      if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "c" && activeTerminalTab()?.terminal.hasSelection()) {
-        return;
-      }
-      setTouchedAskKey(key);
-    };
-    const onTerminalPaste = () => {
-      setTerminalInteracted(true);
-      const key = untrack(activeAskKey);
-      if (key) setTouchedAskKey(key);
-    };
-    terminalBody?.addEventListener("keydown", onTerminalKeyDown, true);
-    terminalBody?.addEventListener("paste", onTerminalPaste, true);
-    terminalBody?.addEventListener("pointerdown", cancelAutoSend, true);
     let unlistenState: (() => void) | undefined;
     let unlistenTurns: (() => void) | undefined;
     let unlistenSwarm: (() => void) | undefined;
@@ -602,11 +629,6 @@ export default function TerminalSessionView(props: { threadId: string }) {
         const tid = event.payload.threadId;
         const nextTurns = event.payload.turns ?? [];
         const prevTurns = untrack(agyTurns);
-        const prevPendingId = findActivePendingAgyAsk(prevTurns)?.id;
-        const nextPendingId = findActivePendingAgyAsk(nextTurns)?.id;
-        if ((nextTurns.length > prevTurns.length || (nextPendingId && nextPendingId !== prevPendingId)) && !untrack(splitOpen)) {
-          setWorldlineHintTurn((n) => n + 1);
-        }
         if (nextTurns.length > prevTurns.length && lastSentPrompt) {
           const pending = lastSentPrompt;
           const now = Date.now();
@@ -657,54 +679,31 @@ export default function TerminalSessionView(props: { threadId: string }) {
       .catch(() => {});
     return () => {
       disposed = true;
-      terminalBody?.removeEventListener("keydown", onTerminalKeyDown, true);
-      terminalBody?.removeEventListener("paste", onTerminalPaste, true);
-      terminalBody?.removeEventListener("pointerdown", cancelAutoSend, true);
       unlistenState?.();
       unlistenTurns?.();
       unlistenSwarm?.();
     };
   });
 
-  const startSplitResize = (e: PointerEvent) => {
-    if (e.button !== 0 || !workspaceRef) return;
-    e.preventDefault();
-    stopSplitDrag?.();
-    setDraggingSplit(true);
-    setDragPreviewRatio(untrack(splitRatio));
-    const onMove = (ev: PointerEvent) => {
-      if (!workspaceRef) return;
-      const rect = workspaceRef.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      const next = clampAgySplitRatio((ev.clientX - rect.left) / rect.width);
-      setDragPreviewRatio(next);
+  // 键盘滚动仅响应聚焦分屏，与普通聊天页一致；终端放大态时让位给终端原生按键。
+  onSettled(() => {
+    const scrollUpKeys = new Set(["ArrowUp", "PageUp", "Home"]);
+    const scrollDownKeys = new Set(["ArrowDown", "PageDown", "End"]);
+    const handleScrollKey = (event: KeyboardEvent) => {
+      if (!isCliSession() || !isFocused() || pipMode() === "expanded") return;
+      const scrollsUp = scrollUpKeys.has(event.key) || (event.key === " " && event.shiftKey);
+      const scrollsDown = scrollDownKeys.has(event.key) || (event.key === " " && !event.shiftKey);
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      if (!scrollsUp && !scrollsDown) return;
+      if (transcriptRef?.hasFocusedInput()) return;
+      event.preventDefault();
+      transcriptRef?.scrollBy(scrollsDown ? 100 : -100);
+      if (scrollsDown && (transcriptRef?.isAtBottom() ?? true) && !stickToBottom()) enableBottomFollow();
+      else if (!(transcriptRef?.isAtBottom() ?? true)) cancelBottomFollow();
     };
-    const cleanup = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onEnd);
-      window.removeEventListener("pointercancel", onEnd);
-      stopSplitDrag = undefined;
-      setDraggingSplit(false);
-    };
-    const onEnd = () => {
-      const finalRatio = untrack(dragPreviewRatio);
-      cleanup();
-      setDragPreviewRatio(null);
-      if (finalRatio !== null) {
-        setSplitRatio(finalRatio);
-        saveAgySplitRatio(finalRatio);
-      }
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onEnd);
-    window.addEventListener("pointercancel", onEnd);
-    stopSplitDrag = cleanup;
-  };
-
-  const resetSplitRatio = () => {
-    setSplitRatio(DEFAULT_AGY_SPLIT_RATIO);
-    saveAgySplitRatio(DEFAULT_AGY_SPLIT_RATIO);
-  };
+    window.addEventListener("keydown", handleScrollKey, true);
+    return () => window.removeEventListener("keydown", handleScrollKey, true);
+  });
 
   const terminalReady = () => activeTerminalTab()?.status() === "running";
 
@@ -887,7 +886,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
         untrack(agyPhase) !== "error"
       ) {
         setSubmittingAskKey(null);
-        showToast("未检测到 CLI 响应，请在右侧终端确认");
+        showToast("未检测到 CLI 响应，请放大终端窗口确认");
       }
     }, 6000);
     const ok = await sendTerminalKeySteps(tab, steps);
@@ -897,7 +896,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
         askSubmitTimer = undefined;
       }
       if (untrack(submittingAskKey) === key) setSubmittingAskKey(null);
-      showToast("未能写入终端，请在右侧终端回答");
+      showToast("未能写入终端，请放大终端窗口回答");
     }
   };
 
@@ -926,7 +925,7 @@ export default function TerminalSessionView(props: { threadId: string }) {
         untrack(agyPhase) !== "error"
       ) {
         setSubmittingAskKey(null);
-        showToast("未检测到 Codex 响应，请在右侧终端确认");
+        showToast("未检测到 Codex 响应，请放大终端窗口确认");
       }
     }, 6000);
     try {
@@ -952,6 +951,11 @@ export default function TerminalSessionView(props: { threadId: string }) {
       : sendAskSteps(ask, buildAgyAskSkipSteps(ask.questions.length));
 
   const handleFocusTerminal = () => {
+    if (isCliSession()) {
+      setPipMode("expanded");
+      requestAnimationFrame(() => activeTerminalTab()?.terminal.focus());
+      return;
+    }
     activeTerminalTab()?.terminal.focus();
   };
 
@@ -1383,7 +1387,50 @@ export default function TerminalSessionView(props: { threadId: string }) {
     }
   };
 
-  // 向标签栏与活动面板上报当前终端 CLI 运行阶段（运行/等待确认/错误/子代理与世界线数）。
+  const cliGroups = createMemo(() =>
+    isCliSession()
+      ? cliTurnsToGroups(displayedTurns(), {
+          running: isActuallyRunning() || hasPendingOptimistic(),
+          phase: agyPhase(),
+        })
+      : [],
+  );
+
+  // 轮次、进度或回复变化时保持吸底跟随（与普通聊天页一致）。
+  createEffect(() => {
+    const groups = cliGroups();
+    const last = groups[groups.length - 1];
+    void last?.body.length;
+    void agyPhase();
+  }, scheduleBottomPin);
+
+  createEffect(
+    () => props.threadId,
+    () => {
+      enableBottomFollow();
+    },
+  );
+
+  const pendingStatusText = () => {
+    if (agyPhase() === "reviewing") {
+      return `${cliDisplayName()} 正在等待确认，请放大终端查看…`;
+    }
+    const subagents = agyLiveSubagentCount() ?? 0;
+    if (subagents > 0) {
+      if (agyHasSwarm() || !!agySwarmDisplay()) {
+        return isCoordinatorBusy()
+          ? `蜂群协调中（协调者与 ${subagents} 个成员执行中）…`
+          : `蜂群协作中（${subagents} 个成员执行中）…`;
+      }
+      return `${cliDisplayName()} 有 ${subagents} 个子代理执行中…`;
+    }
+    if (agyPhase() === "tool_use") {
+      return `${cliDisplayName()} 正在调用工具…`;
+    }
+    return `${cliDisplayName()} 正在执行…`;
+  };
+
+  // 向标签栏与活动面板上报当前终端 CLI 运行阶段（运行/等待确认/错误/子代理）。
   createEffect(
     () => {
       const tid = props.threadId;
@@ -1409,7 +1456,6 @@ export default function TerminalSessionView(props: { threadId: string }) {
           coordinatorBusy,
           waitingAsk,
           error: phase === "error",
-          worldlineCount: turns.length,
           modelLabel,
         },
       };
@@ -1419,14 +1465,14 @@ export default function TerminalSessionView(props: { threadId: string }) {
     },
   );
 
-  // 向左侧当前会话卡片与标签右键菜单注册终端会话专属操作。
+  // 仅焦点分屏向顶栏与右键菜单注册当前终端会话操作（CLI 接入全局唯一右侧栏）。
   createEffect(
     () => {
+      if (!isFocused()) return null;
       const tid = props.threadId;
       const cli = isCliSession();
-      const wlOpen = splitOpen();
-      const wlCount = displayedTurns().length;
       const cliName = cliDisplayName();
+      const wsOpen = workspaceLayout.open;
       const modelLabel = isAgySession()
         ? (agyLiveModelLabel() || agyModelLabel())
         : isDevinSession()
@@ -1434,20 +1480,20 @@ export default function TerminalSessionView(props: { threadId: string }) {
           : isCodexSession()
             ? (agyLiveModelLabel() || codexModelLabel())
             : "";
-      return { tid, cli, wlOpen, wlCount, cliName, modelLabel };
+      return { tid, cli, cliName, modelLabel, wsOpen };
     },
-    ({ tid, cli, wlOpen, wlCount, cliName, modelLabel }) => {
+    (snap) => {
+      if (!snap) return;
       registerCurrentSessionActions({
-        threadId: tid,
+        threadId: snap.tid,
         kind: "terminal",
-        cliLabel: cli ? cliName : "终端",
-        modelLabel,
-        worldlineCount: wlCount,
-        worldlineOpen: wlOpen,
-        canWorldline: cli,
-        toggleWorldline: () => setSplitOpen((open) => !open),
-        canResumeCli: cli,
+        cliLabel: snap.cli ? snap.cliName : "终端",
+        modelLabel: snap.modelLabel,
+        canResumeCli: snap.cli,
         resumeCliSession: () => { void resumeCliSession(); },
+        canToggleWorkspace: true,
+        workspaceOpen: snap.wsOpen,
+        toggleWorkspace: () => setWorkspaceLayout({ open: !workspaceLayout.open }),
         stopTask: handleStop,
         toggleStar: () => { void toggleStar(); },
       });
@@ -1457,176 +1503,300 @@ export default function TerminalSessionView(props: { threadId: string }) {
     unregisterCurrentSessionActions(props.threadId);
   });
 
+  const terminalStatusSummary = () =>
+    isAgyMode()
+      ? agyStatusSummary()
+      : isDevinMode()
+        ? devinStatusSummary()
+        : isCodexMode()
+          ? codexStatusSummary()
+          : undefined;
+
+  const composerAutoFocus = createMemo(() => isFocused() && pipMode() !== "expanded");
+  const composerNativeImagePaste = createMemo(() => isAgySession() || isCodexSession());
+  const composerWaitingAsk = createMemo(
+    () => !!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error",
+  );
+  const composerSupportsSteer = createMemo(
+    () =>
+      isActuallyRunning() &&
+      agyPhase() !== "reviewing" &&
+      (isDevinSession() || isAgySession() || isCodexSession()),
+  );
+  const composerSteerKeyLabel = createMemo(() =>
+    isDevinSession() || isCodexSession() || !isCoordinatorBusy() ? "Enter" : "Alt+M",
+  );
+
   return (
-    <main class="chat terminal-session-view">
-      <div class="chat-shell">
-        <div ref={workspaceRef} class={["terminal-agy-workspace", { "split-open": showWorldline() }]}>
-          <Show when={showComposer()}>
-            <section
-              class="terminal-agy-pane"
-              style={{ width: showWorldline() ? `${(splitRatio() * 100).toFixed(2)}%` : undefined }}
-              aria-label={showWorldline() ? `${cliDisplayName()} 对话式世界线` : undefined}
-            >
-              <Show when={showWorldline()}>
-                <TerminalAgyConversation
-                  threadId={props.threadId}
-                  turns={displayedTurns()}
-                  cliLabel={cliDisplayName()}
-                  allowInteractiveAsk={isAgySession() || isCodexSession()}
-                  agyPhase={agyPhase()}
-                  subagentCount={agyLiveSubagentCount() ?? 0}
-                  coordinatorBusy={isCoordinatorBusy()}
-                  hasSwarm={agyHasSwarm() || !!agySwarmDisplay()}
-                  swarmParked={isSwarmParked()}
-                  hasConversationId={!!cliConversationId()}
-                  hasPendingOptimistic={hasPendingOptimistic()}
-                  activeAskId={activePendingAsk()?.id ?? null}
-                  submittingAskId={threadScopedAskId(submittingAskKey())}
-                  touchedAskId={threadScopedAskId(touchedAskKey())}
-                  terminalReady={terminalReady()}
-                  onSubmitAsk={handleSubmitAsk}
-                  onSkipAsk={handleSkipAsk}
-                  onFocusTerminal={handleFocusTerminal}
-                  onToggleSwarmBoard={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) ? handleToggleSwarmBoard : undefined}
-                  onManageSwarmAgents={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) ? handleOpenSwarmAgents : undefined}
-                  onStop={canStop() ? handleStop : undefined}
-                  stopTitle={isDevinSession() ? "停止当前任务（向 Devin CLI 发送两次 Esc）" : undefined}
-                  onCollapse={() => setSplitOpen(false)}
-                  onHandle={bindConvHandle}
-                />
+    <Show
+      when={isCliSession()}
+      fallback={
+        <main class="chat terminal-session-view" data-pane-thread-id={props.threadId}>
+          <div class="chat-shell">
+            <div class="terminal-agy-workspace">
+              <Show when={showComposer()}>
+                <section class="terminal-agy-pane">
+                  <div class="terminal-composer-dock">
+                    <TerminalComposer
+                      threadId={props.threadId}
+                      agy={false}
+                      cliLabel={cliDisplayName()}
+                      autoFocus={false}
+                      autoSendState={autoSendState()}
+                      starting={false}
+                      terminalReady={terminalReady()}
+                      waitingAsk={false}
+                      running={isComposerRunning()}
+                      supportsSteer={false}
+                      canStop={canStop()}
+                      onStop={handleStop}
+                      onSend={handleComposerSend}
+                    />
+                  </div>
+                </section>
               </Show>
-              <div class={["terminal-composer-dock", { "is-agy": isCliSession() }]}>
-                <TerminalComposer
+              <div ref={bindTerminalBodyRef} class="terminal-session-body">
+                <WorkspaceTerminal
                   threadId={props.threadId}
-                  topSlot={
-                    <Show when={isAgySession() || isCodexSession()}>
-                      <SessionDelegateBar threadId={props.threadId} compact />
-                    </Show>
-                  }
-                  barSlot={
-                    <>
-                      <Show when={isAgySession()}>
-                        <TerminalAgyHandoffPicker
-                          threadId={props.threadId}
-                          currentAccountId={agyAccountId()}
-                          model={agyModel()}
-                        />
-                        <AntigravityQuotaBadge model={agyModel()} accountId={agyAccountId()} />
-                      </Show>
-                      <Show when={isCodexSession()}>
-                        <TerminalCodexHandoffPicker
-                          threadId={props.threadId}
-                          currentAccountId={codexAccountId()}
-                        />
-                        <CodexQuotaBadge accountId={codexAccountId()} />
-                      </Show>
-                      <Show when={isCliSession()}>
-                        <button
-                          type="button"
-                          class={["terminal-composer-attach", "terminal-worldline-toggle", { active: splitOpen() }]}
-                          title={splitOpen() ? "收起世界线分屏" : "展开世界线分屏（查看用户输入与 AI 最终结论）"}
-                          aria-expanded={splitOpen() ? "true" : "false"}
-                          onClick={() => setSplitOpen((open) => !open)}
-                        >
-                          <span class="chat-action-chevron" aria-hidden="true">
-                            <IconStopwatch size={13} />
-                            <Show keyed when={!splitOpen() && worldlineHintTurn()}>
-                              <span class="repo-time-toggle-hand" />
-                            </Show>
-                          </span>
-                          <span>世界线</span>
-                          <Show when={displayedTurns().length > 0}>
-                            <span class="terminal-worldline-count">{displayedTurns().length}</span>
-                          </Show>
-                        </button>
-                      </Show>
-                    </>
-                  }
-                  agy={isCliSession()}
-                  nativeImagePaste={isAgySession() || isCodexSession()}
-                  cliLabel={cliDisplayName()}
-                  autoFocus={showWorldline()}
-                  autoSendState={autoSendState()}
-                  starting={isAgyStarting()}
-                  terminalReady={terminalReady()}
-                  waitingAsk={!!activePendingAsk() && agyPhase() !== "idle" && agyPhase() !== "error"}
-                  running={isComposerRunning()}
-                  supportsSteer={
-                    isActuallyRunning() &&
-                    agyPhase() !== "reviewing" &&
-                    (isDevinSession() || isAgySession() || isCodexSession())
-                  }
-                  steerKeyLabel={
-                    isDevinSession() || isCodexSession() || !isCoordinatorBusy() ? "Enter" : "Alt+M"
-                  }
-                  stopTitle={isDevinSession() ? "停止当前任务（向 Devin CLI 发送两次 Esc）" : undefined}
-                  swarmParked={isSwarmParked()}
-                  swarm={agySwarmDisplay()}
-                  onToggleSwarmBoard={isAgySession() ? handleToggleSwarmBoard : undefined}
-                  onManageSwarmAgents={isAgySession() ? handleOpenSwarmAgents : undefined}
-                  backgroundTasks={agyBackgroundTasks()}
-                  onOpenTasks={isAgySession() ? handleOpenBackgroundTasks : undefined}
-                  queuedItems={currentQueuedPrompts()}
-                  queueHeld={currentQueueHeld()}
-                  dispatchingQueueIds={terminalQueueDispatchingIds()}
-                  failedQueueIds={terminalQueueFailedIds()}
-                  canStop={canStop()}
-                  onStop={handleStop}
-                  onSend={handleComposerSend}
-                  isStageCommand={isCliSession() ? isStageCommand : undefined}
-                  isStageOnlyCommand={isCliSession() ? isStageOnlyCommand : undefined}
-                  onStageSubmit={isCliSession() ? handleStageSubmit : undefined}
-                  onEnqueue={(text, images) => enqueueTerminalPrompt(props.threadId, text, images)}
-                  onWithdrawQueued={(item) => removeTerminalQueuedPrompt(item.id)}
-                  onSendQueuedNow={(item, steerNow) => {
-                    void dispatchTerminalQueuedPrompt(item, steerNow);
-                  }}
+                  cwd={cwd()}
+                  initCommand={initCommand()}
+                  altScreen={false}
+                  autoFocus={isFocused()}
+                  statusSummary={terminalStatusSummary()}
+                  agentStateLabel={agentState()?.label}
+                  agentStateTone={agentState()?.tone}
+                  fontSize={state.settings?.terminalFontSize ?? 13}
                 />
               </div>
-            </section>
-          </Show>
-          <Show when={showWorldline()}>
-            <div
-              class={["terminal-split-resizer", { dragging: draggingSplit() }]}
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="调整 CLI 与世界线分屏比例"
-              title="拖拽调整分屏宽度，双击恢复 2:1"
-              onPointerDown={startSplitResize}
-              onDblClick={resetSplitRatio}
-            />
-            <Show when={dragPreviewRatio() !== null}>
-              <div
-                class="terminal-split-guide"
-                style={{ left: `${(dragPreviewRatio()! * 100).toFixed(2)}%` }}
-                aria-hidden="true"
+            </div>
+          </div>
+        </main>
+      }
+    >
+      <main class="chat cli-chat-view" data-pane-thread-id={props.threadId}>
+        <div class="chat-shell">
+          <div class="chat-primary">
+            <Show when={isSteinsTheme(state.theme)}><SteinsChatHeader /></Show>
+            <Show when={isFateTheme(state.theme)}><Loading><FateHeader /></Loading></Show>
+            <div ref={chatBodyRef} class="chat-body">
+              <HtmlTranscript
+                ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); scheduleBottomPin(); }}
+                threadId={props.threadId}
+                groups={cliGroups()}
+                permissions={[]}
+                running={isActuallyRunning() || hasPendingOptimistic()}
+                readOnly
+                loading={turnsLoadedThreadId() !== props.threadId && displayedTurns().length === 0 && !!cliConversationId()}
+                preview={false}
+                onReturnToCurrent={enableBottomFollow}
+                onScroll={(top, max, user) => {
+                  if (user) {
+                    setStickToBottom(resolveUserScrollStick(lastScrollTop, top, max));
+                  }
+                  lastScrollTop = top;
+                }}
+                onBrowseDetail={cancelBottomFollow}
+                emptyHint={`在下方输入任务，${cliDisplayName()} 将在 ${cwdDisplay()} 中工作。`}
+                renderTurnExtras={(_group, idx) => {
+                  const turn = () => displayedTurns()[idx];
+                  const isLast = () => idx === displayedTurns().length - 1;
+                  const asks = () => turn()?.asks ?? [];
+                  const hasPendingAsk = () => asks().some((a) => a.status === "pending");
+                  const showPendingStrip = () =>
+                    !hasPendingAsk() &&
+                    isLast() &&
+                    (isRunningAgyPhase(agyPhase()) || hasPendingOptimistic());
+                  const showErrorNote = () =>
+                    isLast() &&
+                    !showPendingStrip() &&
+                    !hasPendingAsk() &&
+                    agyPhase() === "error" &&
+                    !(turn()?.responses?.length || turn()?.response);
+                  return (
+                    <Show when={asks().length > 0 || showPendingStrip() || showErrorNote()}>
+                      <div class="cli-turn-extras">
+                        <Show when={asks().length > 0}>
+                          <div class="terminal-agy-asks">
+                            <For each={asks()}>
+                              {(ask) => (
+                                <TerminalAgyAskCard
+                                  ask={ask}
+                                  cliLabel={cliDisplayName()}
+                                  interactive={
+                                    (isAgySession() || isCodexSession()) &&
+                                    ask.status === "pending" &&
+                                    activePendingAsk()?.id === ask.id &&
+                                    terminalReady() &&
+                                    agyPhase() !== "idle" &&
+                                    agyPhase() !== "error"
+                                  }
+                                  submitting={threadScopedAskId(submittingAskKey()) === ask.id}
+                                  touchedInTerminal={threadScopedAskId(touchedAskKey()) === ask.id}
+                                  terminalReady={terminalReady()}
+                                  agyPhase={agyPhase()}
+                                  onSubmit={handleSubmitAsk}
+                                  onSkip={handleSkipAsk}
+                                  onFocusTerminal={handleFocusTerminal}
+                                />
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                        <Show when={showPendingStrip()}>
+                          <div class="terminal-agy-pending" role="status">
+                            <span class="terminal-agy-pulse" aria-hidden="true" />
+                            <span>{pendingStatusText()}</span>
+                            <button
+                              type="button"
+                              class="terminal-agy-pending-board"
+                              title={`放大 ${cliDisplayName()} 终端窗口`}
+                              onClick={handleFocusTerminal}
+                            >
+                              查看终端
+                            </button>
+                            <Show when={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) && terminalReady()}>
+                              <button
+                                type="button"
+                                class="terminal-agy-pending-board"
+                                title="放大终端并打开/关闭蜂群看板（Alt+S）"
+                                onClick={handleToggleSwarmBoard}
+                              >
+                                看板
+                              </button>
+                            </Show>
+                            <Show when={isSwarmParked() && isAgySession() && terminalReady()}>
+                              <button
+                                type="button"
+                                class="terminal-agy-pending-board"
+                                title="放大终端并打开 /agents 查看或按 K 终止单个蜂群成员"
+                                onClick={handleOpenSwarmAgents}
+                              >
+                                管理
+                              </button>
+                            </Show>
+                            <Show when={canStop()}>
+                              <button
+                                type="button"
+                                class="terminal-agy-pending-stop"
+                                title={isSwarmParked() ? "停止蜂群（中止后台成员并恢复会话）" : (isDevinSession() ? "停止当前任务（向 Devin CLI 发送两次 Esc）" : "停止当前任务（向 CLI 发送 Esc）")}
+                                onClick={handleStop}
+                              >
+                                停止
+                              </button>
+                            </Show>
+                          </div>
+                        </Show>
+                        <Show when={showErrorNote()}>
+                          <div class="terminal-agy-status-note">
+                            本轮执行出错，请点击画中画放大终端查看详情
+                          </div>
+                        </Show>
+                      </div>
+                    </Show>
+                  );
+                }}
               />
-            </Show>
-          </Show>
-          <div ref={terminalBodyRef} class="terminal-session-body">
-            <WorkspaceTerminal
-              threadId={props.threadId}
-              cwd={cwd()}
-              initCommand={initCommand()}
-              altScreen={isAgySession() || isCodexSession()}
-              autoFocus={!showWorldline()}
-              statusSummary={
-                isAgyMode()
-                  ? agyStatusSummary()
-                  : isDevinMode()
-                    ? devinStatusSummary()
-                    : isCodexMode()
-                      ? codexStatusSummary()
-                      : undefined
-              }
-              agentStateLabel={agentState()?.label}
-              agentStateTone={agentState()?.tone}
-              fontSize={state.settings?.terminalFontSize ?? 13}
-            />
+              <TerminalPipOverlay
+                threadId={props.threadId}
+                mode={pipMode()}
+                onModeChange={setPipMode}
+                cliLabel={cliDisplayName()}
+                cwd={cwd()}
+                initCommand={initCommand()}
+                altScreen={isAgySession() || isCodexSession()}
+                statusSummary={terminalStatusSummary()}
+                agentStateLabel={agentState()?.label}
+                agentStateTone={agentState()?.tone}
+                attention={agyPhase() === "reviewing" || agyPhase() === "error"}
+                fontSize={state.settings?.terminalFontSize ?? 13}
+                hostEl={() => chatBodyRef}
+                onTerminalBodyRef={bindTerminalBodyRef}
+              />
+            </div>
+            <footer class="chat-foot">
+              <Show when={isAgySession() || isCodexSession()}>
+                <div class="chat-foot-meta-row">
+                  <SessionDelegateBar threadId={props.threadId} />
+                </div>
+              </Show>
+              <TerminalComposer
+                threadId={props.threadId}
+                barSlot={
+                  <>
+                    <Show when={isAgySession()}>
+                      <TerminalAgyHandoffPicker
+                        threadId={props.threadId}
+                        currentAccountId={agyAccountId()}
+                        model={agyModel()}
+                      />
+                      <AntigravityQuotaBadge model={agyModel()} accountId={agyAccountId()} />
+                    </Show>
+                    <Show when={isCodexSession()}>
+                      <TerminalCodexHandoffPicker
+                        threadId={props.threadId}
+                        currentAccountId={codexAccountId()}
+                      />
+                      <CodexQuotaBadge accountId={codexAccountId()} />
+                    </Show>
+                    <button
+                      type="button"
+                      class={["terminal-composer-attach", "terminal-pip-toggle", { active: pipMode() !== "minimized" }]}
+                      title={
+                        pipMode() === "expanded"
+                          ? "缩回画中画小窗"
+                          : pipMode() === "pip"
+                            ? "放大 CLI 终端进行操作"
+                            : "显示 CLI 画中画小窗"
+                      }
+                      onClick={() =>
+                        setPipMode((m) => (m === "minimized" ? "pip" : m === "pip" ? "expanded" : "pip"))
+                      }
+                    >
+                      <IconTerminal size={13} />
+                      <span>
+                        {pipMode() === "expanded" ? "缩回小窗" : pipMode() === "pip" ? "放大终端" : "终端小窗"}
+                      </span>
+                    </button>
+                  </>
+                }
+                agy
+                nativeImagePaste={composerNativeImagePaste()}
+                cliLabel={cliDisplayName()}
+                autoFocus={composerAutoFocus()}
+                autoSendState={autoSendState()}
+                starting={isAgyStarting()}
+                terminalReady={terminalReady()}
+                waitingAsk={composerWaitingAsk()}
+                running={isComposerRunning()}
+                supportsSteer={composerSupportsSteer()}
+                steerKeyLabel={composerSteerKeyLabel()}
+                stopTitle={isDevinSession() ? "停止当前任务（向 Devin CLI 发送两次 Esc）" : undefined}
+                swarmParked={isSwarmParked()}
+                swarm={agySwarmDisplay()}
+                onToggleSwarmBoard={isAgySession() ? handleToggleSwarmBoard : undefined}
+                onManageSwarmAgents={isAgySession() ? handleOpenSwarmAgents : undefined}
+                backgroundTasks={agyBackgroundTasks()}
+                onOpenTasks={isAgySession() ? handleOpenBackgroundTasks : undefined}
+                queuedItems={currentQueuedPrompts()}
+                queueHeld={currentQueueHeld()}
+                dispatchingQueueIds={terminalQueueDispatchingIds()}
+                failedQueueIds={terminalQueueFailedIds()}
+                canStop={canStop()}
+                onStop={handleStop}
+                onSend={handleComposerSend}
+                isStageCommand={isStageCommand}
+                isStageOnlyCommand={isStageOnlyCommand}
+                onStageSubmit={handleStageSubmit}
+                onEnqueue={(text, images) => enqueueTerminalPrompt(props.threadId, text, images)}
+                onWithdrawQueued={(item) => removeTerminalQueuedPrompt(item.id)}
+                onSendQueuedNow={(item, steerNow) => {
+                  void dispatchTerminalQueuedPrompt(item, steerNow);
+                }}
+              />
+            </footer>
           </div>
         </div>
-        <StageRail threadId={props.threadId} />
-      </div>
-    </main>
+      </main>
+    </Show>
   );
 }

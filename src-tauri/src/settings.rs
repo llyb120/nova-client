@@ -285,7 +285,7 @@ impl Default for TerminalMenuItem {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    /// Devin CLI 可执行文件名或绝对路径（默认 devin，依赖 PATH；同时用于终端 Devin CLI 与 Lyra 本地 Devin provider）。
+    /// Devin CLI 可执行文件名或绝对路径（默认 devin，依赖 PATH；用于终端「Devin CLI」模式与模型列表读取）。
     pub devin_path: String,
     /// Codex CLI 可执行文件名或绝对路径（默认 codex，依赖 PATH；仅供终端 Codex CLI 与多账号管理使用）。
     #[serde(default = "default_codex_cli_path")]

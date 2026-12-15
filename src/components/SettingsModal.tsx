@@ -2916,7 +2916,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                                     </Show>
                                   </div>
                                   <div class="field-hint">
-                                    直接启动 Devin CLI（路径配置见「Lyra → 模型后端」），自动适配系统代理，并接入对话世界线、标题同步与重进自动恢复。
+                                    直接启动 Devin CLI（路径配置见「模型后端」），自动适配系统代理，并接入对话世界线、标题同步与重进自动恢复。
                                   </div>
                                 </div>
                               </Show>
@@ -3310,10 +3310,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               <div class="lyra-detail-body">
                 <p class="field-hint">以下设置仅用于 Lyra 的本地 provider，不会启用独立后端。需先在对应产品中登录，再在下方添加 provider。</p>
                 <label class="field">
-                  <span class="field-label">Devin 可执行文件</span>
-                  <input class="field-input" value={devinPath()} onInput={(e) => setDevinPath(e.currentTarget.value)} placeholder="devin" />
-                </label>
-                <label class="field">
                   <span class="field-label">WorkBuddy 路径</span>
                   <input class="field-input" value={workbuddyPath()} onInput={(e) => setWorkbuddyPath(e.currentTarget.value)} placeholder="留空自动查找 WorkBuddy" />
                   <span class="field-hint">支持安装目录、WorkBuddy.exe 或内置 CLI 路径；用于定位本地 provider 登录和连接信息。</span>
@@ -3678,7 +3674,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   placeholder="devin"
                 />
                 <span class="field-hint">
-                  用于终端「Devin CLI」启动及模型列表读取（同时供 Lyra 本地 Devin provider 使用）；默认 `devin`（从 PATH 查找），也可填写可执行文件绝对路径。
+                  用于终端「Devin CLI」启动及模型列表读取；默认 `devin`（从 PATH 查找），也可填写可执行文件绝对路径。
                   <Show when={state.backendAvailability.devin === false}>
                     {" "}当前 PATH 中未检测到 CLI，请先安装 `devin` 或填写可执行文件路径。
                   </Show>

@@ -994,14 +994,9 @@ mod tests {
         AgyTurn {
             index,
             prompt: prompt.to_string(),
-            images: Vec::new(),
             prompt_timestamp: 1000 * index as i64,
-            response: None,
-            response_timestamp: None,
-            model: None,
-            responses: Vec::new(),
             asks,
-            background_tasks: Vec::new(),
+            ..Default::default()
         }
     }
 

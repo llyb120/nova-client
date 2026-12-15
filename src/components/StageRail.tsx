@@ -1,6 +1,7 @@
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
+import { activateTab } from "../sessionTabsStore";
 import {
   deleteThread,
   isSubagentThread,
@@ -12,6 +13,8 @@ import type { ThreadMeta } from "../types";
 
 export interface StageRailProps {
   threadId?: string | null;
+  horizontal?: boolean;
+  columnId?: string;
 }
 
 export function StageRail(props: StageRailProps) {
@@ -89,7 +92,11 @@ export function StageRail(props: StageRailProps) {
     setPendingStageId(threadId);
     await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
     try {
-      await openThread(threadId);
+      if (props.columnId) {
+        await activateTab(threadId, { exactThread: true, columnId: props.columnId });
+      } else {
+        await openThread(threadId);
+      }
     } finally {
       setPendingStageId(null);
     }
@@ -131,7 +138,7 @@ export function StageRail(props: StageRailProps) {
   return (
     <>
       <Show when={showStageRail()}>
-        <aside class="stage-rail" aria-label="会话阶段导航">
+        <aside class={["stage-rail", { horizontal: !!props.horizontal }]} aria-label="会话阶段导航">
           <div class="stage-rail-count">
             {stageThreads().length} {stageThreads().some((t) => isStageTitle(t.title)) ? "个节点" : "个事件"}
           </div>

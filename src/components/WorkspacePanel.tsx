@@ -7,7 +7,7 @@ import { EditorView } from "@codemirror/view";
 import WorkspaceCode from "./WorkspaceCode";
 import WorkspaceGit from "./WorkspaceGit";
 import { api } from "../ipc";
-import { state, ensureHistoryItems } from "../store";
+import { state, ensureHistoryItems, threadCwdOf } from "../store";
 import { isFileDropBlocked, workspaceFileDropTarget } from "../utils";
 import { workspaceLayout, setWorkspaceLayout, type WorkspaceMode } from "../workspaceLayout";
 import { collectWorkspaceArtifacts } from "../workspaceArtifacts";
@@ -49,11 +49,27 @@ function FileIcon(props: { path: string; directory?: boolean }) {
     <Match when={kind() === "table"}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></svg></Match>
   </Switch></span>;
 }
-export default function WorkspacePanel(props: { threadId: string; request: { path: string; line?: number } | null; onClose: () => void }) {
+const CLI_SUPPORTED_MODES: ReadonlySet<WorkspaceMode> = new Set(["files", "git", "memory"]);
+
+export default function WorkspacePanel(props: {
+  threadId: string;
+  request: { path: string; line?: number } | null;
+  onClose: () => void;
+  isCliThread?: boolean;
+  embedded?: boolean;
+  canTimeline?: boolean;
+  onOpenTimeline?: () => void;
+}) {
   const threadId = props.threadId;
   const remembered = panels.get(threadId);
+  const currentCwd = () => threadCwdOf(props.threadId);
   // 视图选择是全局偏好：在一个会话里切到 Git，别的会话也默认停在 Git。
-  const mode = () => workspaceLayout.mode;
+  // CLI 会话不支持看板/产物/浏览器/上下文，自动就地回落到文件页（不破坏普通会话偏好）。
+  const mode = (): WorkspaceMode => {
+    const m = workspaceLayout.mode;
+    if (props.isCliThread && !CLI_SUPPORTED_MODES.has(m)) return "files";
+    return m;
+  };
   const setMode = (mode: WorkspaceMode) => setWorkspaceLayout({ mode });
   const hideFileChrome = () => {
     const m = mode();
@@ -441,26 +457,37 @@ export default function WorkspacePanel(props: { threadId: string; request: { pat
     const tab = remembered.tabs.find(tab => tab.file.path === remembered.activePath);
     if (tab) activate(tab);
   }
-  return <aside ref={panel} class={["workspace-panel", { 'is-dragging': dragging() }]} style={{ width: `${width()}px` }} aria-label="产物与项目文件"
+  return <aside ref={panel} class={["workspace-panel", { "is-dragging": dragging(), "is-embedded": !!props.embedded }]} style={props.embedded ? undefined : { width: `${width()}px` }} aria-label="产物与项目文件"
     onKeyDown={e => { if (!hideFileChrome() && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); e.stopPropagation(); if (mode() !== "git") void save(); } }}>
-    <div class="workspace-resize" role="separator" aria-label="调整文件面板宽度" aria-orientation="vertical" tabindex="0"
-      aria-valuenow={width()} onKeyDown={e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); resize(width() + (e.key === "ArrowLeft" ? 24 : -24)); } }}
-      onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); }}
-      onPointerMove={e => {
-        if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
-        const value = panel.getBoundingClientRect().right - e.clientX;
-        cancelAnimationFrame(frame); frame = requestAnimationFrame(() => resize(value));
-      }} />
+    <Show when={!props.embedded}>
+      <div class="workspace-resize" role="separator" aria-label="调整文件面板宽度" aria-orientation="vertical" tabindex="0"
+        aria-valuenow={width()} onKeyDown={e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); resize(width() + (e.key === "ArrowLeft" ? 24 : -24)); } }}
+        onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); }}
+        onPointerMove={e => {
+          if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+          const value = panel.getBoundingClientRect().right - e.clientX;
+          cancelAnimationFrame(frame); frame = requestAnimationFrame(() => resize(value));
+        }} />
+    </Show>
     <nav class="workspace-toolbar workspace-modes" aria-label="文件来源">
-      <button aria-pressed={mode() === "layout" ? "true" : "false"} title="本会话的看板：根据会话内容自动更新" onClick={() => { setMode("layout"); setBrowse(false); }}>看板</button>
+      <Show when={!props.isCliThread}>
+        <button aria-pressed={mode() === "layout" ? "true" : "false"} title="本会话的看板：根据会话内容自动更新" onClick={() => { setMode("layout"); setBrowse(false); }}>看板</button>
+      </Show>
       <button class="workspace-picker-toggle" aria-pressed={mode() === "files" ? "true" : "false"} onClick={() => { setMode("files"); setBrowse(true); }}>文件</button>
-      <button aria-pressed={mode() === "artifacts" ? "true" : "false"} onClick={() => { setMode("artifacts"); setBrowse(false); refreshArtifacts(); }}>产物 · {artifacts().length}</button>
+      <Show when={!props.isCliThread}>
+        <button aria-pressed={mode() === "artifacts" ? "true" : "false"} onClick={() => { setMode("artifacts"); setBrowse(false); refreshArtifacts(); }}>产物 · {artifacts().length}</button>
+      </Show>
       <button aria-pressed={mode() === "git" ? "true" : "false"} onClick={() => { setMode("git"); setBrowse(false); }}>Git 变动</button>
-      <Show when={state.settings?.headlessBrowserEnabled}>
+      <Show when={!props.isCliThread && state.settings?.headlessBrowserEnabled}>
         <button aria-pressed={mode() === "browser" ? "true" : "false"} title="无头浏览器实时画面" onClick={() => { setMode("browser"); setBrowse(false); }}>浏览器</button>
       </Show>
-      <button aria-pressed={mode() === "context" ? "true" : "false"} title="查看模型当前看到的上下文" onClick={() => { setMode("context"); setBrowse(false); }}>上下文</button>
+      <Show when={!props.isCliThread}>
+        <button aria-pressed={mode() === "context" ? "true" : "false"} title="查看模型当前看到的上下文" onClick={() => { setMode("context"); setBrowse(false); }}>上下文</button>
+      </Show>
       <button aria-pressed={mode() === "memory" ? "true" : "false"} title="查看这个项目已保存的冻结区和浅层记忆" onClick={() => { setMode("memory"); setBrowse(false); }}>记忆</button>
+      <Show when={props.canTimeline && props.onOpenTimeline}>
+        <button aria-pressed="false" title="查看会话与工作目录分支时间线" onClick={() => props.onOpenTimeline?.()}>时间线</button>
+      </Show>
       <button class="workspace-panel-close" aria-label="关闭文件面板" title="关闭（未保存草稿保留至应用退出）" disabled={saving()} onClick={async () => { if (await commitSheet()) props.onClose(); }}><IconX size={14} /></button>
     </nav>
     <Show when={mode() === "layout"}><LayoutPanel threadId={threadId} /></Show>
@@ -502,9 +529,9 @@ export default function WorkspacePanel(props: { threadId: string; request: { pat
     </header>
     <Show when={mode() === "git"}><WorkspaceGit threadId={threadId} onOpen={(path, line) => { setMode("files"); void open(path, false, line); }} /></Show>
     <div class="workspace-file-view" style={{ display: mode() === "git" || hideFileChrome() ? "none" : undefined }}>
-    <div class="workspace-toolbar workspace-location" onContextMenu={e => menu.open(e, preview()?.path ?? state.cwd)}>
-      <button class="workspace-picker-toggle workspace-breadcrumb" aria-label="切换目录栏" aria-expanded={mode() === "files" && browse() ? "true" : "false"} title={preview()?.path ?? state.cwd} onClick={() => { if (mode() !== "files") { setMode("files"); setBrowse(true); } else setBrowse(v => !v); }}>
-        <IconFolder size={16} /><span class="workspace-breadcrumb-text">{preview()?.path ?? state.cwd}</span><IconChevron size={14} open={mode() === "files" && browse()} />
+    <div class="workspace-toolbar workspace-location" onContextMenu={e => menu.open(e, preview()?.path ?? currentCwd())}>
+      <button class="workspace-picker-toggle workspace-breadcrumb" aria-label="切换目录栏" aria-expanded={mode() === "files" && browse() ? "true" : "false"} title={preview()?.path ?? currentCwd()} onClick={() => { if (mode() !== "files") { setMode("files"); setBrowse(true); } else setBrowse(v => !v); }}>
+        <IconFolder size={16} /><span class="workspace-breadcrumb-text">{preview()?.path ?? currentCwd()}</span><IconChevron size={14} open={mode() === "files" && browse()} />
       </button>
       <Show when={preview()?.text != null}>
         <button aria-pressed={editing() ? "true" : "false"} onClick={() => { setSource(false); setEditing(v => !v); }}>{editing() ? '预览' : '编辑'}</button>
@@ -540,7 +567,7 @@ export default function WorkspacePanel(props: { threadId: string; request: { pat
           rows[next]?.focus();
         }
       }}>
-        <div class="workspace-toolbar workspace-tree-heading"><IconFolder size={16} /><span title={state.cwd}>{label(state.cwd)}</span>
+        <div class="workspace-toolbar workspace-tree-heading"><IconFolder size={16} /><span title={currentCwd()}>{label(currentCwd())}</span>
           <button aria-label="折叠全部目录" title="折叠全部目录" onClick={() => setExpanded(new Set<string>())}>−</button>
         </div>
         <div class="workspace-toolbar"><input aria-label="按文件名搜索项目" placeholder="搜索文件名…" value={filter()} onInput={e => setFilter(e.currentTarget.value)} />

@@ -555,6 +555,7 @@ fn pin_codex_terminal_account(
     let config = thread
         .terminal_config
         .get_or_insert_with(|| crate::threads::TerminalSessionConfig {
+            menu_item_id: None,
             mode: crate::settings::TerminalMenuMode::Codex,
             bypass_permissions: true,
             model: String::new(),
@@ -1064,12 +1065,8 @@ impl Tracker {
             prompt,
             images,
             prompt_timestamp: ts,
-            response: None,
-            response_timestamp: None,
             model,
-            responses: Vec::new(),
-            asks: Vec::new(),
-            background_tasks: Vec::new(),
+            ..Default::default()
         });
         if !turn_id.is_empty() {
             self.turn_index_by_id.insert(turn_id.to_string(), idx);
@@ -1123,6 +1120,283 @@ impl Tracker {
         true
     }
 
+    fn upsert_process_item(&mut self, turn_id: &str, item: AgyProcessItem) -> bool {
+        let target_idx = self
+            .turn_index_by_id
+            .get(turn_id)
+            .copied()
+            .or_else(|| self.turns.len().checked_sub(1));
+        let Some(idx) = target_idx else {
+            return false;
+        };
+        let Some(turn) = self.turns.get_mut(idx) else {
+            return false;
+        };
+        if let Some(existing) = turn.process_items.iter_mut().find(|p| p.id == item.id) {
+            if !item.title.is_empty() {
+                existing.title = item.title;
+            }
+            if item.status.is_some() {
+                existing.status = item.status;
+            }
+            if !item.locations.is_empty() {
+                existing.locations = item.locations;
+            }
+            if item.input_preview.is_some() {
+                existing.input_preview = item.input_preview;
+            }
+            if item.output_preview.is_some() {
+                existing.output_preview = item.output_preview;
+            }
+            if item.duration_ms.is_some() {
+                existing.duration_ms = item.duration_ms;
+            }
+        } else {
+            turn.process_items.push(item);
+        }
+        true
+    }
+
+    fn ingest_codex_progress_item(
+        &mut self,
+        item: &Value,
+        turn_id: &str,
+        started: bool,
+        ts: i64,
+    ) -> bool {
+        let item_type = item["type"].as_str().unwrap_or("");
+        let raw_id = item["id"].as_str().unwrap_or("");
+        let proc_status = if started {
+            "in_progress"
+        } else {
+            let st = item["status"].as_str().unwrap_or("").to_ascii_lowercase();
+            let exit_code = item["exitCode"].as_i64().or_else(|| item["exit_code"].as_i64());
+            if matches!(st.as_str(), "failed" | "error" | "declined" | "cancelled" | "canceled")
+                || exit_code.is_some_and(|c| c != 0)
+            {
+                "failed"
+            } else {
+                "completed"
+            }
+        };
+        let duration_ms = item["durationMs"]
+            .as_i64()
+            .or_else(|| item["duration_ms"].as_i64())
+            .or_else(|| {
+                match (
+                    item["startedAtMs"].as_i64(),
+                    item["completedAtMs"].as_i64(),
+                ) {
+                    (Some(s), Some(e)) if e >= s => Some(e - s),
+                    _ => None,
+                }
+            });
+
+        match item_type {
+            "reasoning" | "Reasoning" => {
+                let text = item["summary"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().or_else(|| v["text"].as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .or_else(|| item["summary"].as_str().map(str::to_string))
+                    .or_else(|| item["text"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                self.step_counter += 1;
+                let id = if raw_id.is_empty() {
+                    format!("codex-thought:{}", self.step_counter)
+                } else {
+                    format!("codex-thought:{raw_id}")
+                };
+                self.upsert_process_item(
+                    turn_id,
+                    AgyProcessItem {
+                        id,
+                        step_index: self.step_counter,
+                        item_type: "thought".into(),
+                        kind: None,
+                        title: truncate_cli_preview(trimmed, 4000),
+                        status: None,
+                        locations: Vec::new(),
+                        input_preview: None,
+                        output_preview: None,
+                        timestamp: (ts > 0).then_some(ts),
+                        duration_ms,
+                    },
+                )
+            }
+            "commandExecution" => {
+                let cmd = item["command"]
+                    .as_str()
+                    .or_else(|| item["commandActions"].as_array().and_then(|a| a.first()).and_then(|v| v["command"].as_str()))
+                    .unwrap_or("")
+                    .trim();
+                let title = if cmd.is_empty() {
+                    "执行终端命令".to_string()
+                } else {
+                    format!("执行 {}", truncate_cli_preview(cmd, 96))
+                };
+                let out = item["aggregatedOutput"]
+                    .as_str()
+                    .or_else(|| item["output"].as_str())
+                    .or_else(|| item["stdout"].as_str())
+                    .map(|s| truncate_cli_preview(s, 2400))
+                    .filter(|s| !s.is_empty());
+                self.step_counter += 1;
+                let id = if raw_id.is_empty() {
+                    format!("codex-cmd:{}", self.step_counter)
+                } else {
+                    format!("codex-cmd:{raw_id}")
+                };
+                self.upsert_process_item(
+                    turn_id,
+                    AgyProcessItem {
+                        id,
+                        step_index: self.step_counter,
+                        item_type: "tool".into(),
+                        kind: Some("execute".into()),
+                        title,
+                        status: Some(proc_status.into()),
+                        locations: Vec::new(),
+                        input_preview: (!cmd.is_empty()).then(|| truncate_cli_preview(cmd, 1200)),
+                        output_preview: out,
+                        timestamp: (ts > 0).then_some(ts),
+                        duration_ms,
+                    },
+                )
+            }
+            "fileChange" => {
+                let mut locations = Vec::new();
+                let mut names = Vec::new();
+                if let Some(changes) = item["changes"].as_array() {
+                    for ch in changes {
+                        if let Some(p) = ch["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            let base = p.rsplit(['/', '\\']).next().unwrap_or(p);
+                            names.push(base.to_string());
+                            locations.push(AgyProcessLocation {
+                                path: p.to_string(),
+                                line: None,
+                            });
+                        }
+                    }
+                }
+                let title = if names.is_empty() {
+                    "修改文件".to_string()
+                } else if names.len() == 1 {
+                    format!("编辑 {}", names[0])
+                } else {
+                    format!("编辑 {} 等 {} 个文件", names[0], names.len())
+                };
+                self.step_counter += 1;
+                let id = if raw_id.is_empty() {
+                    format!("codex-file:{}", self.step_counter)
+                } else {
+                    format!("codex-file:{raw_id}")
+                };
+                self.upsert_process_item(
+                    turn_id,
+                    AgyProcessItem {
+                        id,
+                        step_index: self.step_counter,
+                        item_type: "tool".into(),
+                        kind: Some("edit".into()),
+                        title,
+                        status: Some(proc_status.into()),
+                        locations,
+                        input_preview: None,
+                        output_preview: None,
+                        timestamp: (ts > 0).then_some(ts),
+                        duration_ms,
+                    },
+                )
+            }
+            "webSearch" => {
+                let query = item["query"].as_str().unwrap_or("").trim();
+                let title = if query.is_empty() {
+                    "搜索网页".to_string()
+                } else {
+                    format!("搜索网页 {}", truncate_cli_preview(query, 80))
+                };
+                self.step_counter += 1;
+                let id = if raw_id.is_empty() {
+                    format!("codex-web:{}", self.step_counter)
+                } else {
+                    format!("codex-web:{raw_id}")
+                };
+                self.upsert_process_item(
+                    turn_id,
+                    AgyProcessItem {
+                        id,
+                        step_index: self.step_counter,
+                        item_type: "tool".into(),
+                        kind: Some("search".into()),
+                        title,
+                        status: Some(proc_status.into()),
+                        locations: Vec::new(),
+                        input_preview: (!query.is_empty()).then(|| truncate_cli_preview(query, 1200)),
+                        output_preview: None,
+                        timestamp: (ts > 0).then_some(ts),
+                        duration_ms,
+                    },
+                )
+            }
+            "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" | "subAgentActivity" => {
+                let tool_name = item["tool"]
+                    .as_str()
+                    .or_else(|| item["name"].as_str())
+                    .or_else(|| item["server"].as_str())
+                    .unwrap_or(item_type);
+                let args = if !item["arguments"].is_null() {
+                    &item["arguments"]
+                } else {
+                    &item["input"]
+                };
+                let (kind, title, locations, input_preview) =
+                    classify_cli_tool_call(tool_name, args);
+                let out = item["result"]
+                    .as_str()
+                    .or_else(|| item["output"].as_str())
+                    .map(|s| truncate_cli_preview(s, 2400))
+                    .or_else(|| {
+                        (!item["result"].is_null())
+                            .then(|| serde_json::to_string_pretty(&item["result"]).ok())
+                            .flatten()
+                            .map(|s| truncate_cli_preview(&s, 2400))
+                    });
+                self.step_counter += 1;
+                let id = if raw_id.is_empty() {
+                    format!("codex-tool:{}", self.step_counter)
+                } else {
+                    format!("codex-tool:{raw_id}")
+                };
+                self.upsert_process_item(
+                    turn_id,
+                    AgyProcessItem {
+                        id,
+                        step_index: self.step_counter,
+                        item_type: "tool".into(),
+                        kind: Some(kind),
+                        title,
+                        status: Some(proc_status.into()),
+                        locations,
+                        input_preview,
+                        output_preview: out,
+                        timestamp: (ts > 0).then_some(ts),
+                        duration_ms,
+                    },
+                )
+            }
+            _ => false,
+        }
+    }
+
     fn ingest_item(
         &mut self,
         item: &Value,
@@ -1148,6 +1422,15 @@ impl Tracker {
                 let (text, _) = parse_item_text_and_images(item);
                 self.append_turn_response(turn_id, item_id, text, item_ts, model)
             }
+            "reasoning"
+            | "Reasoning"
+            | "commandExecution"
+            | "fileChange"
+            | "webSearch"
+            | "mcpToolCall"
+            | "dynamicToolCall"
+            | "collabAgentToolCall"
+            | "subAgentActivity" => self.ingest_codex_progress_item(item, turn_id, false, item_ts),
             _ => false,
         }
     }
@@ -1305,6 +1588,11 @@ impl Tracker {
                 "turn/completed" => {
                     self.active_subagents.clear();
                     self.active_commands.clear();
+                    let failed = p["turn"]["status"] == "failed";
+                    if let Some(turn) = self.turns.last_mut() {
+                        settle_inflight_process_items(turn, if failed { "failed" } else { "completed" });
+                        update.turns_changed = true;
+                    }
                     for entry in &mut self.live_asks {
                         if entry.block.status == AgyAskStatus::Pending {
                             entry.block.status = AgyAskStatus::Cancelled;
@@ -1341,6 +1629,13 @@ impl Tracker {
                         if self.ingest_item(item, turn_id, crate::threads::now_ms(), model) {
                             update.turns_changed = true;
                         }
+                    } else if self.ingest_codex_progress_item(
+                        item,
+                        turn_id,
+                        true,
+                        crate::threads::now_ms(),
+                    ) {
+                        update.turns_changed = true;
                     }
 
                     match item_type {
@@ -1818,6 +2113,7 @@ fn build_codex_handoff_terminal_config(
 ) -> crate::threads::TerminalSessionConfig {
     match source_cfg {
         Some(cfg) => crate::threads::TerminalSessionConfig {
+            menu_item_id: cfg.menu_item_id.clone(),
             mode: crate::settings::TerminalMenuMode::Codex,
             bypass_permissions: cfg.bypass_permissions,
             model: cfg.model.trim().to_string(),
@@ -1829,6 +2125,7 @@ fn build_codex_handoff_terminal_config(
             args: Vec::new(),
         },
         None => crate::threads::TerminalSessionConfig {
+            menu_item_id: None,
             mode: crate::settings::TerminalMenuMode::Codex,
             bypass_permissions: true,
             model: String::new(),

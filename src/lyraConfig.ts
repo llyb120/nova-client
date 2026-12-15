@@ -38,7 +38,11 @@ export type ProviderDraft = {
 export const APIS = ["openai-completions", "openai-responses", "anthropic-messages"];
 /** 后端 lyra/presets.rs 的自适应预设：只填 Key 即自动拉取模型列表；baseURL 为空表示需自填。 */
 export type Preset = { id: string; name: string; baseURL: string; local?: boolean };
-export const isLocalPreset = (id: string) => id === "local-codex" || id === "local-claude-code" || id === "server-support" || id === "devin" || id === "codebuddy";
+export const isLocalPreset = (id: string) => id === "local-codex" || id === "local-claude-code" || id === "server-support" || id === "codebuddy";
+const RETIRED_PROVIDERS = new Set(["antigravity", "devin"]);
+const isRetiredProvider = (raw: Record<string, any>) =>
+  (typeof raw.preset === "string" && RETIRED_PROVIDERS.has(raw.preset)) ||
+  (typeof raw.api === "string" && RETIRED_PROVIDERS.has(raw.api));
 const OPTION_KEYS = ["baseURL", "baseUrl", "apiKey", "autoRoute", "proxy", "headers"];
 
 export const isObject = (v: unknown): v is Record<string, any> =>
@@ -618,7 +622,9 @@ export function draftFromConfig(raw: Record<string, any>): LyraDraft {
   const providers = isObject(raw.provider) ? raw.provider : {};
   return {
     model: typeof raw.model === "string" ? raw.model : "",
-    providers: Object.entries(providers).map(([id, p]) => providerDraft(id, isObject(p) ? p : {})),
+    providers: Object.entries(providers)
+      .filter(([, p]) => !isObject(p) || !isRetiredProvider(p))
+      .map(([id, p]) => providerDraft(id, isObject(p) ? p : {})),
     mcpServers: JSON.stringify(raw.mcpServers === undefined ? {} : raw.mcpServers, null, 2),
   };
 }

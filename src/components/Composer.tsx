@@ -25,6 +25,7 @@ import { backgroundDeliveryNotice, liveModel } from "../processDisplay";
 import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFilePaths";
 import {
   cancelTurn,
+  createThreadViewAccessor,
   enabledAgentKinds,
   ensureModelOptions,
   ensurePeerModels,
@@ -35,6 +36,7 @@ import {
   refreshSlashCommands,
   removeCurrentThreadTeamSkill,
   sendPrompt,
+  sendPromptTo,
   showToast,
   STAGE_COMMAND_PATTERN,
   state,
@@ -60,8 +62,11 @@ export interface ComposerSessionUsage {
   badgeRef?: (el: HTMLSpanElement) => void;
 }
 
-export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
-  let draftThreadId = untrack(() => state.currentId);
+export function Composer(props: { threadId?: string; focused?: boolean; sessionUsage?: ComposerSessionUsage } = {}) {
+  const threadId = () => props.threadId ?? state.currentId ?? "";
+  const isFocused = () => props.focused !== false;
+  const view = createThreadViewAccessor(threadId);
+  let draftThreadId: string | null = untrack(() => threadId() || null);
   const initialDraft = takeSessionDraft(draftThreadId);
   const [text, setText] = createSignal(initialDraft?.text ?? "");
   const [cursor, setCursor] = createSignal(0);
@@ -96,7 +101,7 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
   createEffect(text, resizeInput);
 
   const insertShortcutText = (snippet: string, mayFocus: boolean): boolean => {
-    if (!textareaRef) return false;
+    if (!textareaRef || !isFocused()) return false;
     const focused = document.activeElement === textareaRef;
     // 焦点不在输入框：允许全局触发时先聚焦并追加到末尾；否则忽略（如其它输入框里的无修饰键输入）。
     if (!focused && !mayFocus) return false;
@@ -124,14 +129,15 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
   const attach = createImageAttachments({ enableFileDrop: true });
   onSettled(() => { attach.set(initialDraft?.images ?? []); });
 
-  const running = () => !!(state.currentId && state.running[state.currentId]);
+  const running = () => !!(threadId() && state.running[threadId()]);
   // 自动模式场景切换只改本轮会话模型、不落线程配置；选择器跟随最近一轮实际使用的模型（含轮次结束后），
   // 直到用户手动选择或开始新一轮。
   const [picked, setPicked] = createSignal(false);
-  createEffect(() => [state.currentId, running()], () => { setPicked(false); });
+  createEffect(() => [threadId(), running()], () => { setPicked(false); });
   const shownModel = () => {
-    const live = picked() ? "" : liveModel(state.items);
-    return !live || state.model === live || state.model.startsWith(`${live}/`) ? state.model : live;
+    const live = picked() ? "" : liveModel(view.items());
+    const model = view.model();
+    return !live || model === live || model.startsWith(`${live}/`) ? model : live;
   };
   const [runClock, setRunClock] = createSignal(Date.now());
   // 从会话尾部向前找本轮 user 项作为计时起点。找不到返回 null 的两种情形：
@@ -140,13 +146,14 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
   // 第二种绝不能回退 Date.now()，否则切到运行中的会话会从 0 重计；
   // 保持响应式读取 items，快照到达后自动得出真实起点。
   const runStartTs = createMemo<number | null>(() => {
-    const threadId = state.currentId;
-    if (!threadId || !state.running[threadId]) return null;
+    const tid = threadId();
+    if (!tid || !state.running[tid]) return null;
     // 轮中引导（steer）会追加 user 项，但那是同一轮的补充：起点要取最后一条 turn
     // 之后最早的那条 user，否则每次引导计时都从 0 重来。
     let start: number | null = null;
-    for (let index = state.items.length - 1; index >= 0; index--) {
-      const item = state.items[index];
+    const items = view.items();
+    for (let index = items.length - 1; index >= 0; index--) {
+      const item = items[index];
       if (item.type === "turn") break;
       if (item.type === "user") start = item.ts;
     }
@@ -172,22 +179,23 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
   // 共享采样器定时刷新，停顿时也会归零。
   const waitingForResults = createMemo(() => {
     if (!running()) return "";
-    for (let i = state.items.length - 1; i >= 0; i--) {
-      const item = state.items[i];
+    const items = view.items();
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
       if (item.type === "turn") break;
       if (item.type === "system" && item.level === "task-wait") return item.text;
     }
     return "";
   });
   // 后台任务单独浮在输入框上方：会话记录里不再逐行插播「等待/已结束」状态。
-  const background = createMemo(() => (running() ? backgroundTasks(state.items) : []));
+  const background = createMemo(() => (running() ? backgroundTasks(view.items()) : []));
   const [showFinishedTasks, setShowFinishedTasks] = createSignal(false);
   const [stoppingTasks, setStoppingTasks] = createSignal(new Set<number>());
   const backgroundRunning = () => background().filter(task => task.running && !stoppingTasks().has(task.id)).length;
   const backgroundStopping = () => background().filter(task => task.running && stoppingTasks().has(task.id)).length;
   const backgroundHidden = () => background().length - backgroundRunning();
   const visibleBackground = createMemo(() => background().filter(task => (task.running && !stoppingTasks().has(task.id)) || showFinishedTasks()));
-  createEffect(() => state.currentId, () => { setShowFinishedTasks(false); setStoppingTasks(new Set<number>()); });
+  createEffect(() => threadId(), () => { setShowFinishedTasks(false); setStoppingTasks(new Set<number>()); });
   // 后台交付可能没有可见的本轮 user 项，此时仍要刷新任务计时。
   createEffect(() => backgroundRunning() > 0 && runStartTs() === null, active => {
     if (!active) return;
@@ -196,29 +204,31 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
     return () => window.clearInterval(timer);
   });
   const stopBackgroundTask = async (id: number) => {
-    const threadId = state.currentId;
-    if (!threadId || stoppingTasks().has(id)) return;
+    const tid = threadId();
+    if (!tid || stoppingTasks().has(id)) return;
     setStoppingTasks(previous => new Set(previous).add(id));
-    try { await api.cancelBackgroundTask(threadId, id); }
+    try { await api.cancelBackgroundTask(tid, id); }
     catch (error) {
       setStoppingTasks(previous => { const next = new Set(previous); next.delete(id); return next; });
       showToast(`停止后台任务失败：${error}`);
     }
   };
-  const tokenSpeed = () => getOutputRate(state.currentId);
+  const tokenSpeed = () => getOutputRate(threadId());
   const formatContextTokens = (value: number) =>
     new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(value);
   const noteFlow = createNoteFlow(running);
   const empty = () => !text().trim() && attach.images().length === 0;
-  const providerName = () => agentLabel(state.agentKind);
-  const backendAvailable = () => isSupportedAgentKind(state.agentKind);
+  const providerName = () => agentLabel(view.agentKind());
+  const backendAvailable = () => isSupportedAgentKind(view.agentKind());
   const simpleMode = () => !!state.settings?.simpleMode;
   // 仅 Lyra 支持运行中原生注入当前轮（steer）；Antigravity ACP 等后端需等本轮结束后自动发送。
-  const supportsSteer = () => state.agentKind === "lyra";
+  const supportsSteer = () => view.agentKind() === "lyra";
   const [stopDialogOpen, setStopDialogOpen] = createSignal(false);
   const requestStop = () => {
-    if (currentQueuedPrompts().length > 0) holdPromptQueue(state.currentId);
-    void cancelTurn();
+    const tid = threadId();
+    if (!tid) return;
+    if (currentQueuedPrompts().length > 0) holdPromptQueue(tid);
+    void cancelTurn(undefined, false, tid);
   };
 
   mountSessionShortcuts({
@@ -228,33 +238,35 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
 
   // 进行中 / 漫游会话不开放跨后端切换，退回当前后端单选；否则可在已启用后端间切换
   const isGuest = () =>
-    (state.threads.find((t) => t.id === state.currentId)?.roamingRole ?? null) === "guest";
+    (state.threads.find((t) => t.id === threadId())?.roamingRole ?? null) === "guest";
   const usesPeerModels = () => isGuest();
   const agentKinds = (): AgentKind[] =>
-    !running() && !usesPeerModels() ? enabledAgentKinds() : [state.agentKind];
+    !running() && !usesPeerModels() ? enabledAgentKinds() : [view.agentKind()];
   // 漫游 guest：模型选择用对端（host）的列表（本机模型对方可能没有）
   const guestModels = () => {
-    const t = state.roamingPeer;
+    const t = view.roamingPeer();
     return usesPeerModels() && t ? state.peerModels[t] : undefined;
   };
   const guestModelSource = (k: AgentKind) => guestModels()?.options[k] ?? null;
   // 会话页：按住 Alt 滚动滚轮按档调当前模型的思考强度（运行中禁止换模型，与选择器一致）。
   onSettled(() => watchAltWheel(delta => {
-    const source = usesPeerModels() ? guestModelSource(state.agentKind) : undefined;
-    const current = state.model || resolveAvailableModel(state.agentKind, "", source);
-    const next = stepModelEffort(state.agentKind, current, delta, source);
+    const kind = view.agentKind();
+    const source = usesPeerModels() ? guestModelSource(kind) : undefined;
+    const current = view.model() || resolveAvailableModel(kind, "", source);
+    const next = stepModelEffort(kind, current, delta, source);
     if (!next) return;
     setPicked(true);
-    void pickThreadModel(state.agentKind, next);
-  }, () => !running() && !simpleMode()));
+    void pickThreadModel(kind, next);
+  }, () => isFocused() && !running() && !simpleMode()));
   // createMemo 会立即求值，必须在本地/漫游模型依赖初始化后创建。
   const contextUsage = createMemo(() => {
-    const latestTurn = state.items.findLast(item => item.type === "turn" && item.contextTokens != null);
-    const used = state.liveUsage?.contextTokens ?? (latestTurn?.type === "turn" ? latestTurn.contextTokens : null);
+    const latestTurn = view.items().findLast(item => item.type === "turn" && item.contextTokens != null);
+    const used = view.liveUsage()?.contextTokens ?? (latestTurn?.type === "turn" ? latestTurn.contextTokens : null);
     // 实际模型会带显示档位后缀，模型上限仍按列表里的基础模型读取。
     const model = shownModel().split(" · ")[0];
-    const source = usesPeerModels() ? guestModelSource(state.agentKind) : undefined;
-    const choices = modelChoices(state.agentKind, source);
+    const kind = view.agentKind();
+    const source = usesPeerModels() ? guestModelSource(kind) : undefined;
+    const choices = modelChoices(kind, source);
     const base = splitEffort(model, true)?.[0] ?? model;
     const choice = choices.find(item => item.value === model || (!model && !!item.value))
       ?? (model ? choices.find(item => (splitEffort(item.value, true)?.[0] ?? item.value) === base) : undefined);
@@ -266,8 +278,8 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
   });
   const cacheUsage = createMemo(() => {
     let input = 0, read = 0, reported = false;
-    const live = running() && state.liveUsage ? [state.liveUsage] : [];
-    for (const usage of [...state.items.filter(item => item.type === "turn"), ...live]) {
+    const live = running() && view.liveUsage() ? [view.liveUsage()!] : [];
+    for (const usage of [...view.items().filter(item => item.type === "turn"), ...live]) {
       const total = usage.inputTokens, cached = usage.cacheReadTokens;
       if (typeof total !== "number" || !Number.isFinite(total) || total <= 0) continue;
       if (cached != null && (typeof cached !== "number" || !Number.isFinite(cached) || cached < 0 || cached > total)) continue;
@@ -278,11 +290,11 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
     return { input, read, rate: (read / input * 100).toFixed(1) };
   });
   // 只加载当前后端；其他后端在用户打开模型选择器时按需加载。
-  createEffect(() => usesPeerModels() ? null : state.agentKind, kind => {
+  createEffect(() => usesPeerModels() ? null : view.agentKind(), kind => {
     if (kind) void ensureModelOptions(kind);
   });
   // 漫游 guest：确保已拉取对端模型列表
-  createEffect(() => usesPeerModels() ? state.roamingPeer : null, peer => {
+  createEffect(() => usesPeerModels() ? view.roamingPeer() : null, peer => {
     if (peer) ensurePeerModels(peer);
   });
   const updateSlashState = (el = textareaRef, allowOpen = false) => {
@@ -309,7 +321,8 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
   const slashSuggestions = createMemo(() => {
     const query = slashQuery();
     if (query === null) return [];
-    return getSlashSuggestions(state.agentKind, state.slashCommands[state.agentKind], query);
+    const kind = view.agentKind();
+    return getSlashSuggestions(kind, state.slashCommands[kind], query);
   });
 
   createEffect(() => [slashSuggestions().length, activeSlashIndex()] as const, ([count, index]) => {
@@ -323,12 +336,12 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
 
   // 打开已有会话时，把后端保存的用户输入并入全局历史，供新会话页使用。
   createEffect(
-    () => [state.currentId, state.loadingThread] as const,
+    () => [threadId(), view.loadingThread()] as const,
     ([currentId, loadingThread]) => {
       // 缓存未命中时 currentId 会先于快照切换；等快照提交后只扫描一次，
       // 不再让每个流式 item 追加都全量遍历越来越长的 transcript。
       if (!currentId || loadingThread) return;
-      for (const item of state.items) {
+      for (const item of view.items()) {
         if (item.type === "user" && !backgroundDeliveryNotice(item.text)) {
           rememberPromptHistory(item.text, item.images ?? [], item.ts, `${currentId}:item:${item.id}`);
         }
@@ -376,7 +389,7 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
   });
 
   createEffect(
-    () => state.currentId,
+    () => threadId(),
     (currentId, previousId) => {
       if (!currentId || previousId === undefined || currentId === previousId) return;
       saveSessionDraft(draftThreadId, text(), attach.images());
@@ -397,11 +410,11 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
   });
 
   const currentQueuedPrompts = createMemo(() => {
-    const currentId = state.currentId;
+    const currentId = threadId();
     return currentId ? queuedPrompts().filter((item) => item.threadId === currentId) : [];
   });
   const currentQueueHeld = createMemo(() => {
-    const currentId = state.currentId;
+    const currentId = threadId();
     return !!(currentId && queueHeldThreadIds().has(currentId));
   });
 
@@ -439,7 +452,7 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
     const value = text().trim();
     if (empty() || !backendAvailable()) return;
     const images = attach.images().map((image) => ({ ...image }));
-    const currentId = state.currentId;
+    const currentId = threadId();
     if (!currentId) return;
     rememberPromptHistory(value, images);
     clearInput();
@@ -452,7 +465,10 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
     dropQueuedPromptsMatching(currentId, value, images);
     // 解挂必须晚于本轮 running 置位（与 store 里「编辑历史消息重发」同样的问题）：
     // 提前解挂会让 dispatcher 在 running 置位前把队列里剩余的条目并发投递出去。
-    void sendPrompt(value, images).finally(() => releasePromptQueue(currentId));
+    const sendPromise = currentId === state.currentId
+      ? sendPrompt(value, images)
+      : sendPromptTo(currentId, value, images);
+    void sendPromise.finally(() => releasePromptQueue(currentId));
   };
 
   const insertSlashSuggestion = (item: SlashSuggestion) => {
@@ -613,7 +629,7 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
     setText(el.value);
     noteFlow.bump();
     if (historyOpen()) setHistoryOpen(false);
-    if (typedSlash) void refreshSlashCommands(state.agentKind);
+    if (typedSlash) void refreshSlashCommands(view.agentKind());
     updateSlashState(el, typedSlash || trackingSlash);
   };
 
@@ -714,10 +730,10 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
       <noteFlow.Notes />
       <ImageAttachmentStrip images={attach.images()} onRemove={attach.remove} />
       {/* 本会话通过 /team:<name> 显式追加的团队 skill：不对其他会话生效，可随时移出。 */}
-      <Show when={state.teamSkills.length > 0}>
+      <Show when={view.teamSkills().length > 0}>
         <div class="composer-team-skills" aria-label="本会话团队 Skill">
           <span class="composer-team-skills-label">本会话团队 Skill</span>
-          <For each={state.teamSkills}>
+          <For each={view.teamSkills()}>
             {(name) => (
               <span class="composer-team-skill">
                 /team:{name}
@@ -726,7 +742,7 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
                   class="composer-team-skill-remove"
                   title={`从本会话移除 /team:${name}`}
                   aria-label={`从本会话移除 /team:${name}`}
-                  onClick={() => void removeCurrentThreadTeamSkill(name)}
+                  onClick={() => void removeCurrentThreadTeamSkill(name, threadId() || undefined)}
                 >
                   <IconX size={10} />
                 </button>
@@ -816,7 +832,7 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
         <Show when={!simpleMode()}>
           <div class="composer-bar-controls">
             <ConfigSelects
-              agentKind={state.agentKind}
+              agentKind={view.agentKind()}
               agentKinds={agentKinds()}
               model={shownModel()}
               modelSource={usesPeerModels() ? guestModelSource : undefined}
@@ -825,7 +841,7 @@ export function Composer(props: { sessionUsage?: ComposerSessionUsage } = {}) {
               favorites
               disabled={running()}
             />
-            <Show when={!usesPeerModels() && state.agentKind === "antigravity" && state.settings?.antigravityEnabled}>
+            <Show when={!usesPeerModels() && view.agentKind() === "antigravity" && state.settings?.antigravityEnabled}>
               <AntigravityAccountPicker disabled={running()} />
               <AntigravityQuotaBadge model={shownModel()} />
             </Show>

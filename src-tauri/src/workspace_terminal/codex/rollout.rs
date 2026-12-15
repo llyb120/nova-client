@@ -4,7 +4,8 @@
 //! 离线历史、搜索索引与换号接力文档均直接读取 Codex 原生落盘文件，不在 Nova `threads/*.json` 中冗余复制对话正文。
 
 use super::{
-    parse_rfc3339_ms, AgyAskBlock, AgyAskQuestion, AgyAskStatus, AgyTurn, AgyTurnResponse,
+    classify_cli_tool_call, parse_rfc3339_ms, truncate_cli_preview, AgyAskBlock, AgyAskQuestion,
+    AgyAskStatus, AgyProcessItem, AgyTurn, AgyTurnResponse,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -408,12 +409,8 @@ pub(crate) fn read_codex_rollout_turns(rollout_path: &Path) -> Vec<AgyTurn> {
                                     prompt,
                                     images,
                                     prompt_timestamp: ts,
-                                    response: None,
-                                    response_timestamp: None,
                                     model: current_model.clone(),
-                                    responses: Vec::new(),
-                                    asks: Vec::new(),
-                                    background_tasks: Vec::new(),
+                                    ..Default::default()
                                 });
                             }
                             "AgentMessage" | "agentMessage" | "Plan" | "plan" => {
@@ -475,12 +472,8 @@ pub(crate) fn read_codex_rollout_turns(rollout_path: &Path) -> Vec<AgyTurn> {
                             prompt: text,
                             images,
                             prompt_timestamp: entry_ts,
-                            response: None,
-                            response_timestamp: None,
                             model: current_model.clone(),
-                            responses: Vec::new(),
-                            asks: Vec::new(),
-                            background_tasks: Vec::new(),
+                            ..Default::default()
                         });
                     }
                     "agent_message" => {
@@ -594,6 +587,30 @@ pub(crate) fn read_codex_rollout_turns(rollout_path: &Path) -> Vec<AgyTurn> {
                                     }
                                 }
                             }
+                        } else if !name.is_empty() {
+                            if let Some(turn) = turns.last_mut() {
+                                step_counter += 1;
+                                let call_id = payload["call_id"].as_str().unwrap_or("");
+                                let (kind, title, locations, input_preview) =
+                                    classify_cli_tool_call(name, &payload["arguments"]);
+                                turn.process_items.push(AgyProcessItem {
+                                    id: if call_id.is_empty() {
+                                        format!("codex-call:{step_counter}")
+                                    } else {
+                                        format!("codex-call:{call_id}")
+                                    },
+                                    step_index: step_counter,
+                                    item_type: "tool".into(),
+                                    kind: Some(kind),
+                                    title,
+                                    status: Some("in_progress".into()),
+                                    locations,
+                                    input_preview,
+                                    output_preview: None,
+                                    timestamp: (entry_ts > 0).then_some(entry_ts),
+                                    duration_ms: None,
+                                });
+                            }
                         }
                     }
                     "function_call_output" => {
@@ -611,6 +628,52 @@ pub(crate) fn read_codex_rollout_turns(rollout_path: &Path) -> Vec<AgyTurn> {
                                     ask.status = status;
                                     ask.raw_answer = raw;
                                 }
+                            } else {
+                                let target_id = format!("codex-call:{call_id}");
+                                if let Some(proc_item) = turns
+                                    .iter_mut()
+                                    .rev()
+                                    .find_map(|t| t.process_items.iter_mut().find(|p| p.id == target_id))
+                                {
+                                    proc_item.status = Some("completed".into());
+                                    let out = payload["output"]
+                                        .as_str()
+                                        .map(|s| truncate_cli_preview(s, 2400))
+                                        .filter(|s| !s.is_empty());
+                                    if out.is_some() {
+                                        proc_item.output_preview = out;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "reasoning" => {
+                        let summary = payload["summary"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v["text"].as_str().or_else(|| v.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default();
+                        let trimmed = summary.trim();
+                        if !trimmed.is_empty() {
+                            if let Some(turn) = turns.last_mut() {
+                                step_counter += 1;
+                                turn.process_items.push(AgyProcessItem {
+                                    id: format!("codex-thought:{step_counter}"),
+                                    step_index: step_counter,
+                                    item_type: "thought".into(),
+                                    kind: None,
+                                    title: truncate_cli_preview(trimmed, 4000),
+                                    status: None,
+                                    locations: Vec::new(),
+                                    input_preview: None,
+                                    output_preview: None,
+                                    timestamp: (entry_ts > 0).then_some(entry_ts),
+                                    duration_ms: None,
+                                });
                             }
                         }
                     }
@@ -635,12 +698,8 @@ pub(crate) fn read_codex_rollout_turns(rollout_path: &Path) -> Vec<AgyTurn> {
                                 prompt: trimmed.to_string(),
                                 images,
                                 prompt_timestamp: entry_ts,
-                                response: None,
-                                response_timestamp: None,
                                 model: current_model.clone(),
-                                responses: Vec::new(),
-                                asks: Vec::new(),
-                                background_tasks: Vec::new(),
+                                ..Default::default()
                             });
                         } else if role == "assistant" {
                             let (text, _) = extract_content_parts(&payload["content"]);

@@ -1727,11 +1727,11 @@ button {
   max-width: var(--tab-max-w, 200px);
   height: 29px;
   margin: 0;
-  padding: 0 8px 2px 8px;
+  padding: 0 7px 2px 7px;
   border: 2px solid transparent;
   border-bottom: 0;
   border-radius: 9px 9px 0 0;
-  color: color-mix(in srgb, var(--text-muted) 92%, transparent);
+  color: color-mix(in srgb, var(--text-muted) 86%, transparent);
   background: transparent;
   cursor: pointer;
   user-select: none;
@@ -1750,25 +1750,25 @@ button {
   overflow: hidden;
 }
 .session-tab:not(.pinned):is(.active, :hover, :focus-within):not(:has(> .session-tab-unread)) .session-tab-body {
-  padding-right: 18px;
+  padding-right: 17px;
 }
 .session-tab:not(.pinned):is(.active, :hover, :focus-within) > .session-tab-unread {
-  margin-right: 18px;
+  margin-right: 17px;
 }
 /* Chrome 渐进压缩：随单标签实际宽度收敛次要元素，确保内容绝不撑出标签或覆盖相邻分组 */
-@container tab (width < 116px) {
+@container tab (width < 118px) {
   .session-tab-branch {
     display: none;
   }
 }
-@container tab (width < 96px) {
+@container tab (width < 98px) {
   .session-tab-sub-badge {
     display: none;
   }
   .session-tab:not(.pinned) > .session-tab-unread {
     position: absolute;
-    top: 1px;
-    left: 16px;
+    top: 2px;
+    right: 4px;
     margin-right: 0;
     min-width: 13px;
     height: 13px;
@@ -1777,21 +1777,42 @@ button {
     line-height: 13px;
     box-shadow: 0 0 0 1.5px var(--bg-panel);
     z-index: 2;
+    transition: opacity 0.1s ease;
+  }
+  .session-tab:not(.pinned):is(.active, :hover, :focus-within) > .session-tab-unread {
+    opacity: 0;
+    pointer-events: none;
   }
   .session-tab:not(.pinned):is(.active, :hover, :focus-within) .session-tab-body {
-    padding-right: 18px;
+    padding-right: 17px;
   }
 }
-@container tab (width < 52px) {
-  /* 参考 Chrome 紧凑标签：过窄时非激活标签隐藏 × 防止点击切换时误关，激活标签始终保留图标 + × */
+@container tab (width < 66px) {
+  .session-tab-title {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 8px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 8px), transparent 100%);
+  }
+}
+@container tab (width < 54px) {
+  /* 参考 Chrome 紧凑标签：过窄时非激活标签隐藏 × 防止误关；去图标后激活标签仍完整保留标题 + × */
   .session-tab:not(.active):not(.pinned) .session-tab-close {
     display: none;
   }
   .session-tab:not(.active):not(.pinned) .session-tab-body {
     padding-right: 0;
+    gap: 3.5px;
   }
-  .session-tab.active:not(.pinned) .session-tab-title {
+  .session-tab.active:not(.pinned) .session-tab-body {
+    padding-right: 15px;
+    gap: 3.5px;
+  }
+  .session-tab.active:not(.pinned) .session-tab-star-mark {
     display: none;
+  }
+  .session-tab.active:not(.pinned) .session-tab-close {
+    right: 3px;
+    width: 16px;
+    height: 16px;
   }
 }
 /* 同组相邻非激活标签之间的极细竖分隔线 */
@@ -1799,10 +1820,10 @@ button {
   content: "";
   position: absolute;
   left: -2px;
-  top: 6px;
-  bottom: 8px;
+  top: 8px;
+  bottom: 9px;
   width: 1px;
-  background: color-mix(in srgb, var(--text) 14%, transparent);
+  background: color-mix(in srgb, var(--text) 16%, transparent);
   pointer-events: none;
 }
 .session-tab:not(.active):hover::before,
@@ -1811,7 +1832,7 @@ button {
 }
 .session-tab:not(.active):hover {
   color: var(--text);
-  background: color-mix(in srgb, var(--bg) 42%, transparent);
+  background: color-mix(in srgb, var(--bg) 50%, transparent);
 }
 /* 激活标签：实体基底直接融接下方内容区，底部敞开覆盖底线，一眼清晰 */
 .session-tab.active {
@@ -1928,6 +1949,29 @@ button {
   border-radius: 50%;
   border: 1.5px solid var(--bg-float);
 }
+.session-tab-status-dot.inline {
+  position: static;
+  right: auto;
+  bottom: auto;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: 0;
+}
+.session-tab-star-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  color: var(--blue);
+  opacity: 0.78;
+}
+.session-tab.active .session-tab-star-mark,
+.session-tab:hover .session-tab-star-mark {
+  opacity: 0.96;
+}
 .session-tab-status-dot.running {
   background: var(--accent);
   box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 70%, transparent);
@@ -1950,11 +1994,13 @@ button {
   flex: 1 1 0%;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
   white-space: nowrap;
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: -0.005em;
+  font-size: 11.5px;
+  font-weight: 450;
+  letter-spacing: 0.005em;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
 }
 .session-tab.active .session-tab-title {
   font-weight: 600;
@@ -5725,8 +5771,8 @@ button {
 
 /* ===== 输入区 ===== */
 .chat-foot {
-  padding: 10px clamp(16px, 3vw, 32px) 18px;
-  max-width: clamp(720px, 78vw, 980px);
+  padding: 10px clamp(12px, 3cqi, 32px) 18px;
+  max-width: min(100%, 960px);
   margin: 0 auto;
   width: 100%;
 }
@@ -13764,6 +13810,7 @@ button:focus-visible {
 .session-manager-pill.running { background: rgba(37, 99, 235, 0.18); color: #60a5fa; }
 .session-manager-pill.waiting { background: rgba(245, 158, 11, 0.2); color: #f59e0b; }
 .session-manager-pill.unread { background: rgba(194, 65, 12, 0.2); color: #f97316; }
+.session-manager-pill.starred { background: color-mix(in srgb, var(--blue) 16%, transparent); color: var(--blue); }
 .session-manager-pill.pinned { background: var(--accent-dim); color: var(--accent); }
 .session-manager-pill.opened { background: var(--bg-hover); color: var(--text-faint); }
 .session-manager-actions {
@@ -13787,6 +13834,11 @@ button:focus-visible {
 }
 .session-manager-act:hover { color: var(--text); background: var(--bg-hover); }
 .session-manager-act.active { color: var(--accent); }
+.session-manager-act.starred { color: var(--blue); }
+.session-manager-act.starred:hover {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 14%, transparent);
+}
 .session-manager-act.danger:hover {
   color: var(--red, #ef4444);
   background: color-mix(in srgb, var(--red, #ef4444) 15%, transparent);
@@ -13842,4 +13894,671 @@ html.is-window-resizing *::before,
 html.is-window-resizing *::after {
   transition: none !important;
   animation-play-state: paused !important;
+}
+
+/* ==========================================================================
+   贯通式左右分屏工作台 & 全窗唯一右侧侧边栏 (TitleBar-Up Column Split)
+   ========================================================================== */
+
+body.pane-resizing,
+body.pane-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+.app-workbench {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* 左侧 52px 贯通窄轨（顶 44px Nova 图标 + 下方 Sidebar） */
+.app-left-shell {
+  position: relative;
+  z-index: 32;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 52px;
+  min-height: 0;
+}
+
+.app-left-shell > .titlebar-side.rail-aligned {
+  position: relative;
+  height: 44px;
+  width: 52px;
+  flex: none;
+  background: color-mix(in srgb, var(--bg) 66%, #000 34%);
+  border-bottom: 1px solid var(--border);
+  border-right: none;
+}
+
+.app-left-shell > .sidebar-shell {
+  flex: 1;
+  min-height: 0;
+}
+
+.app-main-stage {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.app-fullview-column {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.app-fullview-body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.app-fullview-body > .home {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* 贯通式左右分屏宿主（仅左右分列，严禁横向分屏） */
+.pane-columns-host {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.pane-column {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* 列顶 44px 独立 TitleBar（全部列底色与视觉完全统一，不区分明暗、无割裂感） */
+.pane-titlebar,
+.global-right-dock-header {
+  position: relative;
+  z-index: 30;
+  display: flex;
+  align-items: stretch;
+  flex: none;
+  height: 44px;
+  min-width: 0;
+  background: color-mix(in srgb, var(--bg) 66%, #000 34%);
+  border-bottom: 1px solid var(--border);
+}
+
+/* 浅色/专属皮肤底色与底部装饰细线对齐 */
+:root[data-theme="ink-light"] .app-left-shell > .titlebar-side.rail-aligned,
+:root[data-theme="rainbow"] .app-left-shell > .titlebar-side.rail-aligned,
+:root[data-theme="gujian-light"] .app-left-shell > .titlebar-side.rail-aligned,
+:root[data-theme="nanyuan-light"] .app-left-shell > .titlebar-side.rail-aligned,
+:root[data-theme="zhaolie-light"] .app-left-shell > .titlebar-side.rail-aligned,
+:root[data-theme="nyanko-light"] .app-left-shell > .titlebar-side.rail-aligned,
+:root[data-theme="haibara-light"] .app-left-shell > .titlebar-side.rail-aligned,
+:root[data-theme="fate-saber"] .app-left-shell > .titlebar-side.rail-aligned,
+:root[data-theme="steins-alpha"] .app-left-shell > .titlebar-side.rail-aligned,
+:root[data-theme="ink-light"] .pane-titlebar,
+:root[data-theme="rainbow"] .pane-titlebar,
+:root[data-theme="gujian-light"] .pane-titlebar,
+:root[data-theme="nanyuan-light"] .pane-titlebar,
+:root[data-theme="zhaolie-light"] .pane-titlebar,
+:root[data-theme="nyanko-light"] .pane-titlebar,
+:root[data-theme="haibara-light"] .pane-titlebar,
+:root[data-theme="fate-saber"] .pane-titlebar,
+:root[data-theme="steins-alpha"] .pane-titlebar,
+:root[data-theme="ink-light"] .global-right-dock-header,
+:root[data-theme="rainbow"] .global-right-dock-header,
+:root[data-theme="gujian-light"] .global-right-dock-header,
+:root[data-theme="nanyuan-light"] .global-right-dock-header,
+:root[data-theme="zhaolie-light"] .global-right-dock-header,
+:root[data-theme="nyanko-light"] .global-right-dock-header,
+:root[data-theme="haibara-light"] .global-right-dock-header,
+:root[data-theme="fate-saber"] .global-right-dock-header,
+:root[data-theme="steins-alpha"] .global-right-dock-header {
+  background: color-mix(in srgb, var(--bg-sidebar) 84%, var(--text) 7%);
+}
+
+:root[data-theme="rainbow"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="rainbow"] .pane-titlebar::after,
+:root[data-theme="rainbow"] .global-right-dock-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--prism-line);
+  opacity: 0.42;
+  pointer-events: none;
+}
+:root[data-theme="gujian-dark"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="gujian-light"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="gujian-dark"] .pane-titlebar::after,
+:root[data-theme="gujian-light"] .pane-titlebar::after,
+:root[data-theme="gujian-dark"] .global-right-dock-header::after,
+:root[data-theme="gujian-light"] .global-right-dock-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--sword-line);
+  opacity: 0.50;
+  pointer-events: none;
+}
+:root[data-theme="nanyuan-dark"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="nanyuan-light"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="nanyuan-dark"] .pane-titlebar::after,
+:root[data-theme="nanyuan-light"] .pane-titlebar::after,
+:root[data-theme="nanyuan-dark"] .global-right-dock-header::after,
+:root[data-theme="nanyuan-light"] .global-right-dock-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--moon-line);
+  opacity: 0.48;
+  pointer-events: none;
+}
+:root[data-theme="zhaolie-dark"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="zhaolie-light"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="zhaolie-dark"] .pane-titlebar::after,
+:root[data-theme="zhaolie-light"] .pane-titlebar::after,
+:root[data-theme="zhaolie-dark"] .global-right-dock-header::after,
+:root[data-theme="zhaolie-light"] .global-right-dock-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--zhaolie-line);
+  opacity: 0.64;
+  pointer-events: none;
+}
+:root[data-theme="nyanko-light"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="nyanko-dark"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="nyanko-light"] .pane-titlebar::after,
+:root[data-theme="nyanko-dark"] .pane-titlebar::after,
+:root[data-theme="nyanko-light"] .global-right-dock-header::after,
+:root[data-theme="nyanko-dark"] .global-right-dock-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--nyanko-line);
+  opacity: 0.58;
+  pointer-events: none;
+}
+:root[data-theme="kid-dark"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="haibara-light"] .app-left-shell > .titlebar-side.rail-aligned::after,
+:root[data-theme="kid-dark"] .pane-titlebar::after,
+:root[data-theme="haibara-light"] .pane-titlebar::after,
+:root[data-theme="kid-dark"] .global-right-dock-header::after,
+:root[data-theme="haibara-light"] .global-right-dock-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--conan-line);
+  opacity: 0.60;
+  pointer-events: none;
+}
+
+/* 竖向分屏分隔条：0px 占位，1px 分割线从 y=0 贯通穿透 TitleBar 直至底部，悬停/拖拽时高亮 */
+.pane-column-resizer {
+  position: relative;
+  flex: none;
+  width: 0;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 35;
+  touch-action: none;
+}
+.pane-column-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 6px;
+}
+.pane-column-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  background: var(--border);
+  transition: background-color 0.14s ease, width 0.14s ease;
+}
+.pane-column-resizer:hover::after,
+.pane-column-resizer.is-resizing::after {
+  left: -1px;
+  width: 2px;
+  background: color-mix(in srgb, var(--accent) 72%, transparent);
+}
+
+/* 列内主内容区：启用 CSS Container Queries，确保窄分屏列优雅自适应 */
+.pane-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: chat-pane;
+}
+
+.pane-body > .chat,
+.pane-body > .home {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* 列内拖拽分屏 3 区落点覆层（仅左/中/右，无上下横向） */
+.pane-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 45;
+  pointer-events: none;
+  padding: 10px;
+  display: flex;
+}
+.pane-drop-overlay.zone-left {
+  justify-content: flex-start;
+}
+.pane-drop-overlay.zone-right {
+  justify-content: flex-end;
+}
+.pane-drop-overlay.zone-center {
+  justify-content: center;
+}
+.pane-drop-ghost {
+  height: 100%;
+  border-radius: 10px;
+  border: 2px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.pane-drop-overlay.zone-left .pane-drop-ghost,
+.pane-drop-overlay.zone-right .pane-drop-ghost {
+  width: 48%;
+}
+.pane-drop-overlay.zone-center .pane-drop-ghost {
+  width: 100%;
+}
+
+/* 每列标签栏的跨列拖入高亮与相邻列呼吸留白 */
+.session-tabs-shell {
+  width: 100%;
+}
+.pane-column.is-multi + .pane-column-resizer + .pane-column .session-tabs-shell {
+  padding-left: 8px;
+}
+.session-tabs-shell.is-tab-drop-host {
+  box-shadow: inset 0 -2px 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+/* 全部会话下拉菜单行内的「右侧分屏打开」悬停按钮 */
+.all-tabs-row-split {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: var(--text-faint);
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+  flex: none;
+}
+.all-tabs-row:hover .all-tabs-row-split,
+.all-tabs-row-split:focus-visible {
+  opacity: 1;
+}
+.all-tabs-row-split:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+/* 标签/分组右键菜单：横向 N+1 分屏位置切换条 [ 1 ● | 2 | 3 | + ] */
+.tab-ctx-split-section {
+  padding: 4px 10px 6px;
+}
+.tab-ctx-split-section .tab-ctx-section-label {
+  padding: 0 0 5px;
+}
+.tab-ctx-split-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+.tab-ctx-split-btn {
+  position: relative;
+  flex: 1 1 0%;
+  min-width: 30px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-input, var(--bg-panel));
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.tab-ctx-split-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--text);
+}
+.tab-ctx-split-btn.current {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+  color: var(--accent);
+}
+.tab-ctx-split-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.tab-ctx-split-btn.add {
+  border-style: dashed;
+  color: var(--text-muted);
+}
+.tab-ctx-split-btn.add:hover:not(:disabled) {
+  border-style: solid;
+  color: var(--accent);
+}
+.tab-ctx-split-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+/* 紧凑横向 Stage/子 Agent 导航条（位于分屏列 TitleBar 正下方，避免 128px 竖条挤压窄分屏） */
+.stage-rail.horizontal {
+  width: 100%;
+  height: 30px;
+  min-height: 30px;
+  flex: none;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px;
+  border-left: none;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-panel) 55%, transparent);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.stage-rail.horizontal::-webkit-scrollbar {
+  display: none;
+}
+.stage-rail.horizontal .stage-rail-count {
+  padding: 0 4px 0 0;
+  white-space: nowrap;
+  flex: none;
+  font-size: 11px;
+}
+.stage-rail.horizontal .stage-rail-item {
+  width: auto;
+  flex: none;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  min-height: 22px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.stage-rail.horizontal .stage-rail-item small {
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+/* 全窗唯一右侧侧边栏（始终以停靠推挤式展开，不覆盖聊天区；正文区 y>=44px 保留左侧分隔线） */
+.global-right-dock {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  height: 100%;
+  min-width: 280px;
+  max-width: 65vw;
+  background: var(--panel-veil, color-mix(in srgb, var(--bg) 92%, transparent));
+  z-index: 31;
+}
+.global-right-dock-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 40;
+}
+.global-right-dock-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background-color 0.14s ease;
+}
+.global-right-dock-resizer:hover::after {
+  background: var(--accent);
+}
+
+.global-right-dock-header {
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 0 0 12px;
+}
+.dock-attribution {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+}
+.dock-attribution-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.dock-attribution-pane {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.dock-attribution-proj {
+  flex: none;
+  font-weight: 600;
+  color: var(--text);
+  max-width: 92px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-attribution-sep {
+  flex: none;
+  opacity: 0.45;
+}
+.dock-attribution-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+.dock-header-controls {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 100%;
+}
+.global-right-dock-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-left: 1px solid var(--border);
+}
+.dock-loading {
+  margin: auto;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+/* 共享右侧栏内的普通会话分支时间线面板 */
+.dock-timeline-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.dock-timeline-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  min-height: 34px;
+  flex: none;
+}
+.dock-timeline-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.dock-timeline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.dock-timeline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.dock-timeline-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.dock-timeline-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.dock-timeline-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.dock-timeline-track {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 20px;
+}
+
+/* 窄分屏列容器查询适配 */
+@container chat-pane (max-width: 640px) {
+  .chat-foot {
+    padding: 8px 10px 14px;
+  }
+  .composer-bar {
+    gap: 4px;
+  }
+  .composer-run-stats {
+    font-size: 10.5px;
+  }
+  .cli-chat-view .chat-foot {
+    padding: 8px 10px 12px;
+  }
 }

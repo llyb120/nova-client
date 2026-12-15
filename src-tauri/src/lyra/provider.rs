@@ -3058,7 +3058,7 @@ async fn stream_chat_once(
     let thinking_level = thinking_level.map(|level| super::config::boosted_effort(level).unwrap_or(level));
     if model.api != "openai-responses" { response_state::reset(session_id); }
     let (mut body, field) = match model.api.as_str() {
-        "codebuddy" | "devin" | "openai-completions" =>
+        "codebuddy" | "openai-completions" =>
             (completions_body(model, system_prompt, messages, tools, thinking_level, session_id), model.max_tokens_field),
         "openai-responses" => (responses_body(model, system_prompt, messages, tools, thinking_level, session_id), "max_output_tokens"),
         "anthropic-messages" => (anthropic_body(model, system_prompt, messages, tools, thinking_level), "max_tokens"),
@@ -3067,14 +3067,13 @@ async fn stream_chat_once(
     // OpenAI 系协议（含本地订阅转发）的缓存路由键可以和 session_id 解耦：
     // 分身 用自己的会话占用 response_state，但锁父会话的 prompt_cache_key。
     if let Some(key) = cache_key.and_then(clamp_prompt_cache_key) {
-        if matches!(model.api.as_str(), "codebuddy" | "devin" | "openai-completions" | "openai-responses") {
+        if matches!(model.api.as_str(), "codebuddy" | "openai-completions" | "openai-responses") {
             body["prompt_cache_key"] = json!(key);
         }
     }
     ensure_output_budget(&body, model, field)?;
     match model.api.as_str() {
         "codebuddy" => super::codebuddy_provider::stream(&native_transport_model(model), api_key, body, session_id, cancel, on_event).await,
-        "devin" => super::devin_provider::stream(&native_transport_model(model), api_key, body, cancel, on_event).await,
         "openai-completions" => stream_completions(http, model, api_key, body, session_id, cancel, on_event).await,
         "openai-responses" => stream_responses(http, model, api_key, body, session_id, cancel, on_event).await,
         "anthropic-messages" => {
@@ -3147,7 +3146,7 @@ fn build_client(local_login: bool) -> reqwest::Client {
         .connect_timeout(std::time::Duration::from_secs(10))
         .pool_max_idle_per_host(4)
         .tcp_keepalive(std::time::Duration::from_secs(20));
-    // Devin embeds credentials in the protobuf body; never replay that body after a redirect.
+    // Local login/subscription endpoints must never replay credentials after a redirect.
     if local_login { builder = builder.redirect(reqwest::redirect::Policy::none()); }
     builder.build().expect("Lyra HTTP client")
 }
@@ -4489,7 +4488,7 @@ mod tests {
     #[tokio::test]
     async fn output_budget_preflight_rejects_squeezed_requests_before_transport() {
         for (api, field) in [("openai-completions", "max_completion_tokens"), ("openai-responses", "max_output_tokens"),
-            ("anthropic-messages", "max_tokens"), ("codebuddy", "max_completion_tokens"), ("devin", "max_completion_tokens")] {
+            ("anthropic-messages", "max_tokens"), ("codebuddy", "max_completion_tokens")] {
             let mut model = test_model(api);
             model.base_url = "http://127.0.0.1:1".into();
             model.context_window = 100;

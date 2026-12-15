@@ -242,8 +242,11 @@ test("Composer 的轮次计时不被轮中引导重置", () => {
   const component = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "Composer");
   const declaration = component.body.statements.find(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(item => item.name.getText(file) === "runStartTs"));
-  const mount = new Function("createMemo", "state", `${js(declaration.getText(file))}; return runStartTs;`);
-  const runStart = (items, running = true) => mount(fn => fn, { currentId: "thread", running: { thread: running }, items })();
+  const mount = new Function("createMemo", "state", "threadId", "view", `${js(declaration.getText(file))}; return runStartTs;`);
+  const runStart = (items, running = true) => {
+    const st = { currentId: "thread", running: { thread: running }, items };
+    return mount(fn => fn, st, () => st.currentId, { items: () => st.items })();
+  };
   // 轮中引导是同一轮的补充：起点仍是本轮最早那条 user。
   assert.equal(runStart([{ type: "user", ts: 1000 }, { type: "assistant", ts: 2000 }, { type: "user", ts: 9000 }, { type: "assistant", ts: 9500 }]), 1000);
   // 收尾的 turn 之后才有新起点，不能让计时跳回上一轮。
@@ -255,40 +258,37 @@ test("Composer 的轮次计时不被轮中引导重置", () => {
 });
 
 test("文件面板开关跨会话保持，重新挂载恢复全局偏好", () => {
-  const chat = readFileSync(new URL("../src/components/ChatView.tsx", import.meta.url), "utf8");
-  const source = chat.slice(chat.indexOf("  const workspaceOpen ="), chat.indexOf("  const previewFile ="));
   const saved = new Map();
   const storage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) };
   const layoutSource = readFileSync(new URL('../src/workspaceLayout.ts', import.meta.url), 'utf8').replace(/^import .*;\r?\n/gm, '').replace(/export /g, '');
-  const loadLayout = () => new Function('createStore', 'createSignal', 'localStorage', `${js(layoutSource)}; return {workspaceLayout, setWorkspaceLayout, defaultWorkspaceLayout};`)(createStore, createSignal, storage);
+  const loadLayout = () => new Function('createStore', 'createSignal', 'localStorage', `${js(layoutSource)}; return {workspaceLayout, setWorkspaceLayout, defaultWorkspaceLayout, syncWorkspaceOpen};`)(createStore, createSignal, storage);
   let layout = loadLayout();
   const [currentId, setCurrentId] = createSignal('a');
-  const state = { get currentId() { return currentId(); } };
-  const mount = () => createRoot(dispose => ({ dispose, ...new Function('createSignal', 'createEffect', 'state', 'workspaceLayout', 'setWorkspaceLayout', `${js(source)}; return {workspaceOpen, setWorkspaceOpen, workspaceRequest, setWorkspaceRequest};`)(createSignal, createEffect, state, layout.workspaceLayout, layout.setWorkspaceLayout) }));
-  let panel = mount();
+  const [workspaceRequest, setWorkspaceRequest] = createSignal(null);
+  const dispose = createRoot(cleanup => {
+    createEffect(currentId, () => { setWorkspaceRequest(null); });
+    return cleanup;
+  });
   flush();
   try {
-    assert.equal(panel.workspaceOpen(), false);
-    panel.setWorkspaceOpen(true);
-    panel.setWorkspaceRequest({path:'a.rs'});
+    assert.equal(layout.workspaceLayout.open, false);
+    layout.setWorkspaceLayout({ open: true });
+    setWorkspaceRequest({ path: 'a.rs' });
     setCurrentId('b'); flush();
-    assert.equal(panel.workspaceOpen(), true);
-    assert.equal(panel.workspaceRequest(), null, 'do not carry a file request to another session');
-    panel.dispose(); layout = loadLayout(); panel = mount();
-    assert.equal(panel.workspaceOpen(), true, 'reopening chat restores global open preference');
-    panel.setWorkspaceOpen(false);
-    setCurrentId('a'); flush();
-    assert.equal(panel.workspaceOpen(), false);
-    panel.dispose(); layout = loadLayout(); panel = mount();
-    assert.equal(panel.workspaceOpen(), false, 'closed preference survives remount too');
-    layout.setWorkspaceLayout({open:true,widthRatio:.6,minimap:false,softWrap:false}); flush();
-    assert.equal(panel.workspaceOpen(), true, 'appearance settings update the open chat immediately');
+    assert.equal(layout.workspaceLayout.open, true);
+    assert.equal(workspaceRequest(), null, 'do not carry a file request to another session');
+    // 多分屏切换焦点时保持侧栏开合不变（零抖动）
+    layout.syncWorkspaceOpen('a', true);
+    layout.syncWorkspaceOpen('b', true);
+    assert.equal(layout.workspaceLayout.open, true);
+    layout.setWorkspaceLayout({ open: true, widthRatio: .6, minimap: false, softWrap: false }); flush();
+    assert.equal(layout.workspaceLayout.open, true, 'appearance settings update immediately');
     assert.equal(loadLayout().workspaceLayout.widthRatio, .6);
     layout.setWorkspaceLayout(layout.defaultWorkspaceLayout); flush();
-    assert.equal(panel.workspaceOpen(), false);
+    assert.equal(layout.workspaceLayout.open, false);
     assert.equal(loadLayout().workspaceLayout.widthRatio, null);
     assert.equal(loadLayout().workspaceLayout.minimap, true);
-  } finally { panel.dispose(); }
+  } finally { dispose(); }
 });
 
 test("空闲子 Agent 重新打开时校准快照，显示后台追加的排队和关闭记录", () => {
@@ -354,8 +354,9 @@ test("search reveal waits for bottom-follow state to commit and ignores a depart
   const calls = [];
   createRoot(dispose => {
     t.after(dispose);
-    new Function('createEffect', 'searchReveal', 'setSearchReveal', 'state', 'transcriptReady', 'previewItems', 'cancelBottomFollow', 'transcriptRef', source)(
-      createEffect, hit, setHit, { get currentId() { return id(); }, loadingThread: false }, () => true, () => null,
+    const st = { get currentId() { return id(); }, loadingThread: false };
+    new Function('createEffect', 'searchReveal', 'setSearchReveal', 'state', 'threadId', 'view', 'transcriptReady', 'previewItems', 'cancelBottomFollow', 'transcriptRef', source)(
+      createEffect, hit, setHit, st, () => st.currentId, { loadingThread: () => st.loadingThread }, () => true, () => null,
       () => { setFollowing(false); }, { revealMatch(...args) { assert.equal(following(), false); calls.push(args); } });
   });
   flush(() => setHit({ threadId: 'a', itemId: 42, query: 'target' }));

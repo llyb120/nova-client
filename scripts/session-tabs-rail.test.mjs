@@ -116,6 +116,11 @@ try {
           return threadsById[args.threadId] || { id: args.threadId, title: args.threadId, cwd: 'D:/proj/nova', agentKind: 'lyra', createdAt: 1, updatedAt: 1, items: [] };
         }
         if (cmd === 'set_thread_unread') return null;
+        if (cmd === 'set_thread_starred') {
+          window.__starredCalls = window.__starredCalls || [];
+          window.__starredCalls.push(args);
+          return null;
+        }
         if (cmd === 'cancel_turn') { window.__cancelled.push(args.threadId); return null; }
         if (cmd === 'list_worktrees') return [{ id: 'wt1', repo: 'D:/proj/nova', path: 'D:/wt/fix-login', branch: 'fix/login', threadId: 't1', createdAt: 1 }];
         if (cmd === 'list_branches') return { current: 'develop', branches: ['develop', 'main'] };
@@ -458,7 +463,10 @@ try {
     const allWidths = tabs.map((el) => Math.round(el.getBoundingClientRect().width * 10) / 10);
     const activeTab = document.querySelector('.session-tab.active');
     const activeRect = activeTab.getBoundingClientRect();
-    const activeIcon = activeTab.querySelector('.session-tab-icon-wrap').getBoundingClientRect();
+    const activeHasIcon = !!activeTab.querySelector('.session-tab-icon-wrap');
+    const activeTitleEl = activeTab.querySelector('.session-tab-title');
+    const activeTitleRect = activeTitleEl.getBoundingClientRect();
+    const activeTitleDisplay = getComputedStyle(activeTitleEl).display;
     const activeClose = activeTab.querySelector('.session-tab-close');
     const activeCloseRect = activeClose.getBoundingClientRect();
     const activeCloseHit = document.elementFromPoint(
@@ -466,6 +474,7 @@ try {
       activeCloseRect.top + activeCloseRect.height / 2,
     );
     const inactiveTab = document.querySelector('.session-tab:not(.active)');
+    const inactiveHasIcon = !!inactiveTab.querySelector('.session-tab-icon-wrap');
     const inactiveCloseDisplay = getComputedStyle(inactiveTab.querySelector('.session-tab-close')).display;
     const strip = document.querySelector('.session-tab-strip');
     const addRect = document.querySelector('.session-tabs-new').getBoundingClientRect();
@@ -480,8 +489,11 @@ try {
         });
       }),
       allWidths,
+      activeHasIcon,
+      inactiveHasIcon,
+      activeTitleVisible: activeTitleDisplay !== 'none' && activeTitleRect.width > 12,
+      activeTitleClearsClose: activeTitleRect.right <= activeCloseRect.left + 1,
       activeCloseHitSelf: !!activeCloseHit && (activeCloseHit === activeClose || activeClose.contains(activeCloseHit)),
-      activeIconClearsClose: activeIcon.right <= activeCloseRect.left + 1,
       activeCloseInsideTab: activeCloseRect.right <= activeRect.right,
       inactiveCloseDisplay,
       stripScrolls: strip.scrollWidth > strip.clientWidth + 2,
@@ -493,9 +505,12 @@ try {
   assert.equal(tightCheck.tabsInsideGroups, true, 'all 14 tabs stay strictly inside their own group');
   assert.ok(Math.max(...tightCheck.allWidths) - Math.min(...tightCheck.allWidths) <= 1.2, `all 14 tabs clamp uniformly at 60px (${tightCheck.allWidths.join(', ')})`);
   assert.ok(Math.min(...tightCheck.allWidths) >= 59.5 && Math.max(...tightCheck.allWidths) <= 61, `tabs clamp at 60px floor (got ${tightCheck.allWidths[0]})`);
+  assert.equal(tightCheck.activeHasIcon, false, 'unpinned active tab omits type icon to maximize title space');
+  assert.equal(tightCheck.inactiveHasIcon, false, 'unpinned inactive tab omits type icon to maximize title space');
+  assert.equal(tightCheck.activeTitleVisible, true, 'tight (60px) active tab keeps its title visible instead of hiding it');
+  assert.equal(tightCheck.activeTitleClearsClose, true, 'tight active tab title clears × cleanly');
   assert.equal(tightCheck.inactiveCloseDisplay, 'none', 'tight (<72px) inactive tabs hide × to prevent misclick (Chrome behavior)');
   assert.equal(tightCheck.activeCloseHitSelf, true, 'tight (<72px) active tab keeps directly clickable ×');
-  assert.equal(tightCheck.activeIconClearsClose, true, 'tight active tab icon and × do not collide');
   assert.equal(tightCheck.activeCloseInsideTab, true, 'tight active tab × stays inside tab bounds');
   assert.equal(tightCheck.stripScrolls, true, '14 tabs trigger smooth horizontal strip scrolling');
   assert.equal(tightCheck.addBtnVisible, true, '+ new-tab button stays pinned outside scroll strip');
@@ -630,6 +645,7 @@ try {
   await page.locator('.tab-ctx-menu').getByRole('button', { name: '固定标签' }).click();
   await page.waitForFunction(() => document.querySelectorAll('.chrome-pinned-zone .session-tab')[0]?.getAttribute('data-tab-id') === 't2');
   assert.equal(await page.locator('.session-tab[data-tab-id="t2"]').evaluate((el) => el.classList.contains('pinned')), true);
+  assert.equal(await page.locator('.session-tab[data-tab-id="t2"] .session-tab-icon-wrap').count(), 1, 'pinned tab keeps its type icon since it hides the title');
   assert.equal(await page.locator('.chrome-tab-group').count(), 1, 'pinning sole tab removes empty project group');
 
   // 6. Close unpinned tab t3 with button -> tab closes, thread remains intact in store
@@ -776,6 +792,34 @@ try {
 
   // Fold nova again, close modal, then open single-project view via tab group context menu -> must show all 7 sessions uncollapsed!
   await novaHead.click();
+
+  // 12. Verify "收藏" (starred) tab displays starred sessions and supports toggling star right in the modal
+  const starredTab = searchModal.getByRole('tab', { name: /收藏/ });
+  await starredTab.click();
+  assert.equal(await starredTab.getAttribute('aria-selected'), 'true');
+  assert.equal((await starredTab.textContent())?.trim(), '收藏 (1)');
+  assert.equal(await searchModal.locator('.session-manager-row').count(), 1, 'starred tab lists only starred sessions');
+  assert.equal(
+    await searchModal.locator('.session-manager-row .session-search-title-text').first().textContent(),
+    'API 重构',
+  );
+  // Unstar from the starred tab -> list updates immediately and calls set_thread_starred
+  await searchModal.locator('.session-manager-row button[title="取消收藏"]').click();
+  assert.equal((await starredTab.textContent())?.trim(), '收藏 (0)');
+  assert.equal(await searchModal.locator('.session-manager-row').count(), 0);
+  assert.equal((await searchModal.locator('.session-search-empty').textContent())?.trim(), '暂无收藏的会话');
+  // Re-star from "全部" tab so subsequent assertions keep t2 starred
+  await searchModal.getByRole('tab', { name: /全部/ }).click();
+  const apiRow = searchModal.locator('.session-manager-row', { hasText: 'API 重构' });
+  await apiRow.locator('button[title="收藏会话"]').click();
+  assert.equal((await starredTab.textContent())?.trim(), '收藏 (1)');
+  const starCalls = await page.evaluate(() => window.__starredCalls || []);
+  assert.deepEqual(
+    starCalls.map((c) => [c.threadId, c.starred]),
+    [['t2', false], ['t2', true]],
+    'toggling star in search modal calls set_thread_starred IPC',
+  );
+
   await page.keyboard.press('Escape');
   await searchModal.waitFor({ state: 'hidden' });
 

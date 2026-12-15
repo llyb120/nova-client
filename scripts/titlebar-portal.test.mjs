@@ -23,7 +23,13 @@ const fixture = `
   const [name, setName] = createSignal('first header');
   const [previewItems, setPreviewItems] = createSignal(null);
   const [state, setState] = createStore({ currentId: 'first', relay: { connected: true }, loadingThread: false,
-    items: [{ type: 'turn', totalTokens: 1600000, costUsd: 1.51 }], liveUsage: null });
+    model: '', items: [{ type: 'turn', totalTokens: 1600000, costUsd: 1.51 }], liveUsage: null });
+  const threadId = () => state.currentId ?? '';
+  const view = {
+    liveUsage: () => state.liveUsage,
+    model: () => state.model,
+    loadingThread: () => state.loadingThread,
+  };
   const displayedItems = () => previewItems() ?? state.items;
   const timeMachineChangedSignal = () => 0;
   const api = { priceSession: async () => null };

@@ -580,9 +580,7 @@ fn reduced_model(model: &Resolved, default: &crate::lyra::config::ResolvedModel)
 
 // shortcut: 只识别适配器保留的校验错误；若端点隐藏了原因，需由适配器提供能力信号。
 fn rejects_thinking_off(error: &str) -> bool {
-    if matches!(error, "CodeBuddy 模型不支持此思考档位" | "Devin 模型不支持切换思考档位，请选择对应模型 ID")
-        || (error.starts_with("Devin 模型或档位不存在：") && error.contains("/none，"))
-    {
+    if error == "CodeBuddy 模型不支持此思考档位" {
         return true;
     }
     let message = error.to_lowercase().replace(['"', '`'], "'");

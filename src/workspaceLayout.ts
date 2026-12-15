@@ -69,11 +69,11 @@ export function setWorkspaceLayout(patch: Partial<typeof defaultWorkspaceLayout>
   if (changedPrefs) persistPrefs?.(changedPrefs);
 }
 
-/** 侧栏开合按会话记：一个会话打开不代表别的会话也打开；首页没有侧栏，切过去只保存不恢复。 */
+/** 侧栏开合按会话记：单列模式按会话记住开合；多分屏模式下切换焦点列保持右侧栏开合稳定，仅切换内部归属内容（零抖动）。 */
 const opens = new Map<string, boolean>();
 const pendingBrowsers = new Set<string>();
 let shownThread: string | null = null;
-export function syncWorkspaceOpen(threadId: string | null) {
+export function syncWorkspaceOpen(threadId: string | null, preserveOpenAcrossFocus = false) {
   if (threadId === shownThread) return;
   if (shownThread) {
     // ponytail: 只记最近 64 个会话的开合，更早的会话下次重新点开。
@@ -83,6 +83,10 @@ export function syncWorkspaceOpen(threadId: string | null) {
   shownThread = threadId;
   if (threadId) {
     const browser = pendingBrowsers.delete(threadId);
+    if (preserveOpenAcrossFocus) {
+      if (browser) setWorkspaceLayout({ open: true, mode: "browser" });
+      return;
+    }
     setWorkspaceLayout({ open: browser || opens.get(threadId) === true, ...(browser ? { mode: "browser" } : {}) });
   }
 }

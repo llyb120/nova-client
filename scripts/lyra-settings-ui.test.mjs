@@ -36,7 +36,6 @@ api.getLyraConfig = async () => structuredClone(config);
 api.getLyraPresets = async () => [
   { id: 'commandcode', name: 'Command Code', baseURL: 'https://api.commandcode.ai/provider/v1' },
   { id: 'local-codex', name: '本地 Codex', baseURL: '', local: true },
-  { id: 'devin', name: 'Devin（本地 API）', baseURL: '', local: true },
   { id: 'codebuddy', name: 'CodeBuddy（本地 API）', baseURL: '', local: true },
   { id: 'openai-compatible', name: 'OpenAI 兼容', baseURL: '' },
 ];
@@ -142,7 +141,7 @@ render(() => <div class="modal-backdrop"><div class="modal settings-modal">
   await addedModel.getByLabel("模型 ID", { exact: true }).fill("temporary-model");
   await addedModel.getByRole("button", { name: "删除", exact: true }).click();
   assert.equal(await primary.locator("details.lyra-model").count(), 2);
-  for (const presetId of ["local-codex", "devin", "codebuddy"]) {
+  for (const presetId of ["local-codex", "codebuddy"]) {
     await page.getByLabel("添加 Provider", { exact: true }).selectOption(presetId);
     const addedProvider = providers.first();
     assert.equal(await addedProvider.evaluate(el => el.open), true, "new provider opens for editing");

@@ -2139,6 +2139,7 @@ mod tests {
                 responses: Vec::new(),
                 asks: Vec::new(),
                 background_tasks: Vec::new(),
+                ..Default::default()
             }],
             phase: Some("idle".into()),
             terminal_ready: true,
@@ -2221,6 +2222,7 @@ mod tests {
                 timestamp: Some(1500),
             }],
             background_tasks: Vec::new(),
+            ..Default::default()
         }]
     }
 
@@ -3494,6 +3496,7 @@ async fn create_agy_terminal_thread(app: &AppHandle, cmd: &RemoteCommand) -> Res
         || (matched_preset.is_none() && preset_id == "__default_codex__");
     let mut terminal_config = match matched_preset.as_ref() {
         Some(preset) => crate::threads::TerminalSessionConfig {
+            menu_item_id: Some(preset.id.clone()),
             mode: preset.mode,
             bypass_permissions: preset.bypass_permissions,
             model: preset.model.trim().to_string(),
@@ -3514,6 +3517,7 @@ async fn create_agy_terminal_thread(app: &AppHandle, cmd: &RemoteCommand) -> Res
             args: Vec::new(),
         },
         None => crate::threads::TerminalSessionConfig {
+            menu_item_id: None,
             mode: if is_codex {
                 crate::settings::TerminalMenuMode::Codex
             } else if is_devin {

@@ -277,13 +277,11 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                 continue;
             }
             let model_name = model.get("name").and_then(Value::as_str).unwrap_or(&model_id);
-            let native_variant = if provider["api"] == "devin" {
-                super::devin_provider::model_variant(&model_id, model_name)
-            } else { None };
-            let value = format!("{provider_id}/{}", native_variant.as_ref().map_or(model_id.as_str(), |(base, _, _)| base));
-            let name = format!("{} / {}",
+            let value = format!("{provider_id}/{model_id}");
+            let name = format!(
+                "{} / {model_name}",
                 provider.get("name").and_then(Value::as_str).unwrap_or(provider_id),
-                native_variant.as_ref().map_or(model_name, |(_, name, _)| name));
+            );
             let supports_images = model
                 .pointer("/modalities/input")
                 .and_then(Value::as_array)
@@ -300,8 +298,8 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                     .or_else(|| provider.pointer("/options/reasoningEffort"))
                     .and_then(Value::as_str).unwrap_or(""),
             });
-            let native_variants = native_variant.as_ref().map(|(_, _, effort)| json!({(effort): {}}));
-            let variants: Vec<(&String, &Value)> = native_variants.as_ref().or_else(|| model.get("variants"))
+            let variants: Vec<(&String, &Value)> = model
+                .get("variants")
                 .and_then(Value::as_object)
                 .map(|v| v.iter().collect())
                 .unwrap_or_default();
@@ -323,9 +321,7 @@ pub fn model_options(config: &Value) -> Vec<Value> {
                 }
             }
             // Epic / Legend = max 档 + 牛提示词（Legend 另外无条件开放并行分身），只在能落到 max 的 DeepSeek Flash 上出现。
-            if is_deepseek_flash(&model_id)
-                && native_variant.as_ref().is_none_or(|(_, _, effort)| Some(effort.as_str()) == boosted_effort("niu-m"))
-            {
+            if is_deepseek_flash(&model_id) {
                 for variant in ["niu-m", "legend"] {
                     out.push(json!({
                         "value": format!("{value}/variant/{variant}"),
@@ -350,18 +346,6 @@ pub fn default_model(config: &Value) -> Result<String, String> {
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_string);
-    if let Some(current) = selection.clone() {
-        let (base, effort) = current.rsplit_once("/variant/").map_or((current.as_str(), None), |(base, effort)| (base, Some(effort)));
-        if let Some((provider_id, id)) = base.split_once('/') {
-            if let Some(provider) = config.get("provider").and_then(|p| p.get(provider_id)).filter(|p| p["api"] == "devin") {
-                if let Some((base, _, level)) = model_by_id(provider, id).and_then(|m|
-                    super::devin_provider::model_variant(id, m["name"].as_str().unwrap_or(id))) {
-                    let canonical = format!("{provider_id}/{base}/variant/{}", effort.unwrap_or(&level));
-                    if has(&canonical) { selection = Some(canonical); }
-                }
-            }
-        }
-    }
     if let Some(current) = selection.clone() {
         if !has(&current) {
             // 兼容旧配置：model 无 variant 后缀时按 options.reasoningEffort 补全。
@@ -506,23 +490,10 @@ pub fn resolve_model(
         .get("provider")
         .and_then(|providers| providers.get(provider_id))
         .ok_or_else(|| format!("Lyra provider 不存在：{provider_id}"))?;
-    let configured_model = model_by_id(provider, model_id);
-    let native_selection = if provider["api"] == "devin"
-        && (configured_model.is_none() || variant.is_some())
-        && !variant.is_some_and(|v| configured_model.is_some_and(|m| m["variants"].get(v).is_some())) {
-        let base = configured_model.and_then(|m| super::devin_provider::model_variant(model_id,
-            m["name"].as_str().unwrap_or(model_id))).map(|(base, _, _)| base).unwrap_or_else(|| model_id.to_string());
-        let effort = variant.map(|v| if is_deepseek_flash(&base) { boosted_effort(v).unwrap_or(v) } else { v });
-        model_entries(provider).into_iter().find_map(|(id, model)| {
-            let (candidate, _, level) = super::devin_provider::model_variant(&id, model["name"].as_str().unwrap_or(&id))?;
-            (candidate == base && effort.is_none_or(|e| e == level)).then_some((id, model, level))
-        })
-    } else { None };
-    let model = native_selection.as_ref().map(|(_, model, _)| *model).or(configured_model)
+    let model = model_by_id(provider, model_id)
         .ok_or_else(|| format!("Lyra model 不存在：{base_selection}"))?;
-    let model_id = native_selection.as_ref().map_or(model_id, |(id, _, _)| id.as_str());
     let boosted = variant.and_then(boosted_effort).is_some() && is_deepseek_flash(model_id);
-    if let Some(variant) = variant.filter(|_| !boosted && native_selection.is_none()) {
+    if let Some(variant) = variant.filter(|_| !boosted) {
         if model
             .get("variants")
             .and_then(|variants| variants.get(variant))
@@ -558,16 +529,17 @@ pub fn resolve_model(
     let api = model_api(model, provider)?;
     if !matches!(
         api.as_str(),
-        "openai-completions" | "openai-responses" | "anthropic-messages" | "devin" | "codebuddy"
+        "openai-completions" | "openai-responses" | "anthropic-messages" | "codebuddy"
     ) {
         return Err(format!(
-            "Lyra 暂不支持协议 {api}（仅 openai-completions / openai-responses / anthropic-messages / devin / codebuddy）"
+            "Lyra 暂不支持协议 {api}（仅 openai-completions / openai-responses / anthropic-messages / codebuddy）"
         ));
     }
-    let variant_options = native_selection.as_ref().map(|(_, _, effort)| json!({"reasoningEffort": effort}))
-        .or_else(|| variant.and_then(|name| {
+    let variant_options = variant
+        .and_then(|name| {
             model.get("variants").and_then(|variants| variants.get(if boosted { boosted_effort(name).unwrap() } else { name }))
-        }).cloned())
+        })
+        .cloned()
         .unwrap_or(Value::Null);
     let service_tier = variant_options
         .get("serviceTier")
@@ -611,7 +583,7 @@ pub fn resolve_model(
             .or_else(|| model.pointer("/options/reasoningEffort").or_else(|| provider.pointer("/options/reasoningEffort"))
                 .and_then(Value::as_str).map(str::to_string))
     };
-    let reasoning = boosted || native_selection.is_some() || model
+    let reasoning = boosted || model
         .get("reasoning")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| {

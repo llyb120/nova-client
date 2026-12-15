@@ -3,15 +3,33 @@ import { api } from "./ipc";
 import { holdPromptQueue, queuedPrompts } from "./promptQueue";
 import {
   closeThread,
+  isPendingThreadId,
   lastUsed,
+  openNewSession,
   openThread,
   restoreSettled,
   setState,
   setView,
   showToast,
   state,
+  syncVisiblePaneThreads,
   threadsLoaded,
 } from "./store";
+import {
+  canAddPaneColumn,
+  closeColumnMergePure,
+  equalizeColumnsPure,
+  moveTabsBatchPure,
+  moveTabToColumnPure,
+  normalizeColumnSizes,
+  PANE_COLUMNS_STORAGE_KEY,
+  paneHostWidth,
+  readPersistedPaneColumns,
+  resizeColumnPairPure,
+  splitColumnPure,
+  type PaneColumn,
+  type PaneColumnsState,
+} from "./paneLayoutStore";
 import { holdTerminalPromptQueue, terminalQueuedPrompts } from "./terminalPromptQueue";
 import {
   dispatchRemoteTerminalCancel,
@@ -49,7 +67,7 @@ export interface OpenTabGroup {
 }
 
 export type RailPanelId = "projects" | "sessions" | "activity";
-export type AllSessionsTab = "all" | "open" | "running" | "unread" | "closed";
+export type AllSessionsTab = "all" | "starred" | "open" | "running" | "unread" | "closed";
 
 export interface ThreadCliLiveInfo {
   phase: string | null;
@@ -317,7 +335,105 @@ export function projectKeyForThread(
 }
 
 // ===== Signals =====
-const [openTabIds, setOpenTabIds] = createSignal<string[]>(readStringList(OPEN_TABS_KEY));
+const initialLegacyTabs = readStringList(OPEN_TABS_KEY);
+const initialLegacyActive = (() => {
+  try {
+    return localStorage.getItem(ACTIVE_TAB_KEY) || null;
+  } catch {
+    return null;
+  }
+})();
+const [paneState, setPaneState] = createSignal<PaneColumnsState>(
+  readPersistedPaneColumns(initialLegacyTabs, initialLegacyActive),
+);
+
+export const paneColumns = createRoot(() => createMemo(() => paneState().columns));
+export const focusedColumnId = createRoot(() => createMemo(() => paneState().focusedColumnId));
+export const focusedColumn = createRoot(() =>
+  createMemo(() => {
+    const ps = paneState();
+    return ps.columns.find((c) => c.id === ps.focusedColumnId) ?? ps.columns[0];
+  }),
+);
+
+export function columnById(columnId?: string | null): PaneColumn | undefined {
+  const cols = paneColumns();
+  if (!columnId) return focusedColumn();
+  return cols.find((c) => c.id === columnId);
+}
+
+export function columnIndexById(columnId?: string | null): number {
+  const cols = paneColumns();
+  if (!columnId) return cols.findIndex((c) => c.id === focusedColumnId());
+  return cols.findIndex((c) => c.id === columnId);
+}
+
+export function columnOfTab(rootId: string | null | undefined): PaneColumn | undefined {
+  if (!rootId) return undefined;
+  return paneColumns().find((c) => c.tabIds.includes(rootId));
+}
+
+export function columnActiveTabRootId(columnId?: string | null): string | null {
+  const col = columnById(columnId);
+  if (!col) return null;
+  return col.activeTabId ?? resolveRootId(col.activeThreadId);
+}
+
+export function columnActiveThreadId(columnId?: string | null): string | null {
+  const col = columnById(columnId);
+  return col?.activeThreadId ?? null;
+}
+
+export function canAddNewColumn(): boolean {
+  return canAddPaneColumn(paneColumns().length, paneHostWidth());
+}
+
+export function canSplitTabToNewColumn(rootId: string): { allowed: boolean; reason?: string } {
+  const cols = paneColumns();
+  if (!canAddPaneColumn(cols.length, paneHostWidth())) {
+    return { allowed: false, reason: "窗口宽度不足，无法继续新增分屏" };
+  }
+  const srcCol = cols.find((c) => c.tabIds.includes(rootId));
+  if (!srcCol || srcCol.tabIds.length <= 1) {
+    return {
+      allowed: false,
+      reason: cols.length <= 1 ? "当前仅有一个会话，无法分屏" : "当前分屏仅剩此标签，无需再新开分屏",
+    };
+  }
+  return { allowed: true };
+}
+
+/** 扁平化全部分屏列中已打开的根标签 ID 列表（兼容旧调用方）。 */
+const openTabIds = createRoot(() =>
+  createMemo<string[]>((prev) => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const col of paneColumns()) {
+      for (const id of col.tabIds) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      }
+    }
+    return prev && arraysEqual(prev, out) ? prev : out;
+  }),
+);
+
+function setColumnTabs(columnId: string, updater: (prev: string[]) => string[]): void {
+  setPaneState((ps) => {
+    let changed = false;
+    const cols = ps.columns.map((col) => {
+      if (col.id !== columnId) return col;
+      const nextIds = updater(col.tabIds);
+      if (arraysEqual(col.tabIds, nextIds)) return col;
+      changed = true;
+      return { ...col, tabIds: nextIds };
+    });
+    return changed ? { ...ps, columns: cols } : ps;
+  });
+}
+
 const [pinnedTabIds, setPinnedTabIds] = createSignal<string[]>(readStringList(PINNED_TABS_KEY));
 const [closedTabIds, setClosedTabIds] = createSignal<string[]>(readStringList(CLOSED_TABS_KEY));
 const [collapsedTabGroups, setCollapsedTabGroups] = createSignal<string[]>(
@@ -444,136 +560,149 @@ export function reportThreadError(threadId: string, error: string | null): void 
 const pinnedTabSet = createRoot(() => createMemo(() => new Set(pinnedTabIds())));
 const collapsedGroupSet = createRoot(() => createMemo(() => new Set(collapsedTabGroups())));
 
-/** 规范化已打开根标签 ID 列表：当在已打开的标签间切换时保持原数组引用，彻底避免重算标签组和重建 DOM。 */
-const effectiveOpenTabIds = createRoot(() =>
-  createMemo<string[]>((prev) => {
-    const { rootIdById } = threadGraph();
-    const normalized: string[] = [];
-    const seen = new Set<string>();
-    for (const id of openTabIds()) {
-      const rootId = rootIdById.get(id);
-      if (rootId && !seen.has(rootId)) {
-        seen.add(rootId);
-        normalized.push(rootId);
-      }
-    }
-    const currentId = state.currentId;
-    if (currentId) {
-      const currentRoot = rootIdById.get(currentId);
-      if (currentRoot && !seen.has(currentRoot)) {
-        seen.add(currentRoot);
-        normalized.push(currentRoot);
-      }
-    }
-    return prev && arraysEqual(prev, normalized) ? prev : normalized;
-  }),
-);
+/** 计算单个分屏列的 Chrome 标签分组布局（固定区 + 项目分组 + 视觉顺序）。 */
+function computeTabLayoutForIds(rawIds: readonly string[]) {
+  const { byId, rootIdById, projectKeyByRootId } = threadGraph();
+  const pSet = pinnedTabSet();
+  const seen = new Set<string>();
+  const pinnedIds: string[] = [];
+  const pinnedTabs: ThreadMeta[] = [];
+  const groupedIdsMap = new Map<string, string[]>();
+  const groupedTabsMap = new Map<string, ThreadMeta[]>();
 
-/**
- * Chrome 标签分组布局（同帧 O(N) 派生）：
- * 1) 固定标签排在最左（不归入项目分组，与 Chrome 行为一致）
- * 2) 普通标签自动按所属项目归组，分组顺序按 tabGroupOrder 稳定排列，组内保留拖拽/打开顺序
- * 3) orderedOpenTabIds 与视觉从左到右顺序严格一致；切换已打开标签时不重算此 memo，实现零 DOM 重建
- */
-const derivedTabLayout = createRoot(() =>
+  for (const rawId of rawIds) {
+    const id = rootIdById.get(rawId);
+    if (!id || seen.has(id)) continue;
+    const thread = byId.get(id);
+    if (!thread) continue;
+    seen.add(id);
+    if (pSet.has(id)) {
+      pinnedIds.push(id);
+      pinnedTabs.push(thread);
+      continue;
+    }
+    const pKey = projectKeyByRootId.get(id) ?? "__scratch__";
+    const idBucket = groupedIdsMap.get(pKey);
+    if (idBucket) {
+      idBucket.push(id);
+      groupedTabsMap.get(pKey)!.push(thread);
+    } else {
+      groupedIdsMap.set(pKey, [id]);
+      groupedTabsMap.set(pKey, [thread]);
+    }
+  }
+
+  const groupKeys: string[] = [];
+  const keySeen = new Set<string>();
+  for (const key of tabGroupOrder()) {
+    if (groupedIdsMap.has(key) && !keySeen.has(key)) {
+      keySeen.add(key);
+      groupKeys.push(key);
+    }
+  }
+  for (const key of groupedIdsMap.keys()) {
+    if (!keySeen.has(key)) {
+      keySeen.add(key);
+      groupKeys.push(key);
+    }
+  }
+
+  const orderedIds = [...pinnedIds];
+  for (const key of groupKeys) {
+    for (const id of groupedIdsMap.get(key)!) orderedIds.push(id);
+  }
+
+  return {
+    pinnedIds,
+    pinnedTabs,
+    groupKeys,
+    groupedIdsMap,
+    groupedTabsMap,
+    orderedIds,
+    openSet: new Set(orderedIds),
+  };
+}
+
+const allColumnsOpenSet = createRoot(() =>
   createMemo(() => {
-    const { byId, projectKeyByRootId } = threadGraph();
-    const normalized = effectiveOpenTabIds();
-    const pSet = pinnedTabSet();
-    const pinnedIds: string[] = [];
-    const pinnedTabs: ThreadMeta[] = [];
-    const groupedIdsMap = new Map<string, string[]>();
-    const groupedTabsMap = new Map<string, ThreadMeta[]>();
-
-    for (const id of normalized) {
-      const thread = byId.get(id);
-      if (!thread) continue;
-      if (pSet.has(id)) {
-        pinnedIds.push(id);
-        pinnedTabs.push(thread);
-        continue;
-      }
-      const pKey = projectKeyByRootId.get(id) ?? "__scratch__";
-      const idBucket = groupedIdsMap.get(pKey);
-      if (idBucket) {
-        idBucket.push(id);
-        groupedTabsMap.get(pKey)!.push(thread);
-      } else {
-        groupedIdsMap.set(pKey, [id]);
-        groupedTabsMap.set(pKey, [thread]);
-      }
+    const { rootIdById } = threadGraph();
+    const set = new Set<string>();
+    for (const id of openTabIds()) {
+      const root = rootIdById.get(id);
+      if (root) set.add(root);
     }
-
-    // 按持久化分组顺序排列；新出现的项目依次追加在末尾。
-    const groupKeys: string[] = [];
-    const keySeen = new Set<string>();
-    for (const key of tabGroupOrder()) {
-      if (groupedIdsMap.has(key) && !keySeen.has(key)) {
-        keySeen.add(key);
-        groupKeys.push(key);
-      }
+    if (state.currentId) {
+      const root = rootIdById.get(state.currentId);
+      if (root) set.add(root);
     }
-    for (const key of groupedIdsMap.keys()) {
-      if (!keySeen.has(key)) {
-        keySeen.add(key);
-        groupKeys.push(key);
-      }
-    }
-
-    const orderedIds = [...pinnedIds];
-    for (const key of groupKeys) {
-      for (const id of groupedIdsMap.get(key)!) orderedIds.push(id);
-    }
-
-    return {
-      pinnedIds,
-      pinnedTabs,
-      groupKeys,
-      groupedIdsMap,
-      groupedTabsMap,
-      orderedIds,
-      openSet: new Set(orderedIds),
-    };
+    return set;
   }),
 );
 
-/** 稳定引用的原始字符串键数组，供 <For> 复用每个分组与标签的 DOM 节点（零销毁重建）。 */
-const stableOpenTabGroupKeys = createRoot(() =>
-  createMemo<string[]>((prev) => {
-    const next = derivedTabLayout().groupKeys;
-    return prev && arraysEqual(prev, next) ? prev : next;
+export const ALL_COLUMNS_SCOPE = "__all__";
+
+/** 派生当前所有列的分组布局映射表（仅在列结构/分组变化时重算），另附跨列汇总视图供全屏首页/工具视图顶栏使用。 */
+const columnLayoutsMap = createRoot(() =>
+  createMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeTabLayoutForIds>>();
+    const allIds: string[] = [];
+    const allSeen = new Set<string>();
+    for (const col of paneColumns()) {
+      const ids = [...col.tabIds];
+      if (col.activeThreadId && !isPendingThreadId(col.activeThreadId)) {
+        const root = resolveRootId(col.activeThreadId);
+        if (root && !ids.includes(root)) ids.push(root);
+      }
+      map.set(col.id, computeTabLayoutForIds(ids));
+      for (const id of ids) {
+        if (!allSeen.has(id)) {
+          allSeen.add(id);
+          allIds.push(id);
+        }
+      }
+    }
+    map.set(ALL_COLUMNS_SCOPE, computeTabLayoutForIds(allIds));
+    return map;
   }),
 );
 
-const stablePinnedOpenTabIds = createRoot(() =>
-  createMemo<string[]>((prev) => {
-    const next = derivedTabLayout().pinnedIds;
-    return prev && arraysEqual(prev, next) ? prev : next;
-  }),
-);
+const emptyLayout = {
+  pinnedIds: EMPTY_STRINGS,
+  pinnedTabs: [] as ThreadMeta[],
+  groupKeys: EMPTY_STRINGS,
+  groupedIdsMap: new Map<string, string[]>(),
+  groupedTabsMap: new Map<string, ThreadMeta[]>(),
+  orderedIds: EMPTY_STRINGS,
+  openSet: new Set<string>(),
+};
 
-export function openTabGroupKeys(): string[] {
-  return stableOpenTabGroupKeys();
+export function columnTabLayout(columnId?: string | null) {
+  const targetId = columnId ?? focusedColumnId();
+  return columnLayoutsMap().get(targetId) ?? emptyLayout;
 }
 
-export function pinnedOpenTabIds(): string[] {
-  return stablePinnedOpenTabIds();
+export function openTabGroupKeys(columnId?: string | null): string[] {
+  return columnTabLayout(columnId).groupKeys;
 }
 
-export function tabIdsInGroup(groupKey: string): string[] {
-  return derivedTabLayout().groupedIdsMap.get(groupKey) ?? EMPTY_STRINGS;
+export function pinnedOpenTabIds(columnId?: string | null): string[] {
+  return columnTabLayout(columnId).pinnedIds;
 }
 
-export function orderedOpenTabIds(): string[] {
-  return derivedTabLayout().orderedIds;
+export function tabIdsInGroup(groupKey: string, columnId?: string | null): string[] {
+  return columnTabLayout(columnId).groupedIdsMap.get(groupKey) ?? EMPTY_STRINGS;
 }
 
-export function pinnedOpenTabs(): ThreadMeta[] {
-  return derivedTabLayout().pinnedTabs;
+export function orderedOpenTabIds(columnId?: string | null): string[] {
+  return columnTabLayout(columnId).orderedIds;
 }
 
-export function openTabGroups(): OpenTabGroup[] {
-  const layout = derivedTabLayout();
+export function pinnedOpenTabs(columnId?: string | null): ThreadMeta[] {
+  return columnTabLayout(columnId).pinnedTabs;
+}
+
+export function openTabGroups(columnId?: string | null): OpenTabGroup[] {
+  const layout = columnTabLayout(columnId);
   const cSet = collapsedGroupSet();
   return layout.groupKeys.map((key) => ({
     key,
@@ -601,9 +730,14 @@ export function expandTabGroup(projectKey: string): void {
 }
 
 /** 拖拽分组标题胶囊调整整个项目分组在标签栏中的顺序（Chrome Tab Group 拖拽体验）。 */
-export function reorderTabGroups(dragKey: string, targetKey: string, placeAfter = false): void {
+export function reorderTabGroups(
+  dragKey: string,
+  targetKey: string,
+  placeAfter = false,
+  columnId?: string | null,
+): void {
   if (dragKey === targetKey) return;
-  const currentKeys = openTabGroups().map((g) => g.key);
+  const currentKeys = openTabGroups(columnId).map((g) => g.key);
   if (!currentKeys.includes(dragKey) || !currentKeys.includes(targetKey)) return;
   const without = currentKeys.filter((k) => k !== dragKey);
   const targetIdx = without.indexOf(targetKey);
@@ -615,17 +749,169 @@ export function reorderTabGroups(dragKey: string, targetKey: string, placeAfter 
   });
 }
 
+/** 同步全局 store.currentId 与当前焦点列一致（焦点切换/分屏变动后统一落定）。 */
+async function syncFocusedColumnToStore(targetCol: PaneColumn): Promise<void> {
+  if (targetCol.activeThreadId) {
+    if (isPendingThreadId(targetCol.activeThreadId)) return;
+    if (state.currentId !== targetCol.activeThreadId) {
+      await openThread(targetCol.activeThreadId);
+    }
+  } else if (state.currentId !== null) {
+    closeThread();
+    setView("home");
+  }
+}
+
+/** 聚焦指定分屏列，并同步全窗唯一右侧侧边栏与全局焦点会话。 */
+export async function focusColumn(columnId: string): Promise<void> {
+  const ps = paneState();
+  const target = ps.columns.find((c) => c.id === columnId);
+  if (!target) return;
+  if (ps.focusedColumnId !== columnId) {
+    setPaneState({ ...ps, focusedColumnId: columnId });
+  }
+  await syncFocusedColumnToStore(target);
+}
+
+/** 打开全屏新会话页（记录发起列作为新建完成后的归属列，不清空各分屏已打开会话）。 */
+export function openNewSessionInColumn(columnId?: string | null, quote = ""): void {
+  const targetId = columnId ?? focusedColumnId();
+  setPaneState((ps) =>
+    ps.columns.some((c) => c.id === targetId) && ps.focusedColumnId !== targetId
+      ? { ...ps, focusedColumnId: targetId }
+      : ps,
+  );
+  openNewSession(quote);
+}
+
+/** 新建左右分屏列（可选把指定标签移入新列，或直接在新列打开指定会话/首页）。 */
+export async function splitColumn(options?: {
+  anchorColumnId?: string;
+  side?: "left" | "right";
+  moveTabId?: string | null;
+  openThreadId?: string | null;
+}): Promise<boolean> {
+  const openRootId = options?.openThreadId ? (resolveRootId(options.openThreadId) ?? options.openThreadId) : null;
+  const next = splitColumnPure(paneState(), {
+    anchorColumnId: options?.anchorColumnId,
+    side: options?.side ?? "right",
+    moveTabId: options?.moveTabId ?? null,
+    openThreadId: options?.openThreadId ?? null,
+    openTabRootId: openRootId,
+    hostWidthPx: paneHostWidth(),
+  });
+  if (!next) {
+    if (!canAddPaneColumn(paneColumns().length, paneHostWidth())) {
+      showToast("窗口宽度不足，无法继续新增分屏");
+    }
+    return false;
+  }
+  setPaneState(next);
+  setView("home");
+  const focused = next.columns.find((c) => c.id === next.focusedColumnId) ?? next.columns[0];
+  if (focused) {
+    if (focused.activeTabId && !isTabPinned(focused.activeTabId)) {
+      const meta = visibleThreadsList().find((t) => t.id === focused.activeTabId);
+      if (meta) expandTabGroup(projectKeyForThread(visibleThreadsList(), meta));
+    }
+    await syncFocusedColumnToStore(focused);
+  }
+  return true;
+}
+
+/** 把单个标签移至已有目标列（或调整跨列插入位置）并聚焦目标列。 */
+export async function moveTabToColumn(
+  rootId: string,
+  targetColumnId: string,
+  insertTarget?: { tabId: string; after: boolean },
+): Promise<boolean> {
+  const next = moveTabToColumnPure(paneState(), rootId, targetColumnId, insertTarget);
+  if (!next) return false;
+  setPaneState(next);
+  setView("home");
+  const focused = next.columns.find((c) => c.id === next.focusedColumnId) ?? next.columns[0];
+  if (focused) {
+    if (!isTabPinned(rootId)) {
+      const meta = visibleThreadsList().find((t) => t.id === rootId);
+      if (meta) expandTabGroup(projectKeyForThread(visibleThreadsList(), meta));
+    }
+    await syncFocusedColumnToStore(focused);
+  }
+  return true;
+}
+
+/** 把某个项目分组在源列内的全部非固定标签批量移至目标列或新建右侧分屏。 */
+export async function moveGroupToColumn(
+  projectKey: string,
+  sourceColumnId: string,
+  targetColumnId: string | "new-right",
+): Promise<boolean> {
+  const group = openTabGroups(sourceColumnId).find((g) => g.key === projectKey);
+  if (!group || group.tabs.length === 0) return false;
+  const tabIds = group.tabs.map((t) => t.id);
+  const next = moveTabsBatchPure(paneState(), tabIds, targetColumnId, paneHostWidth());
+  if (!next) {
+    if (targetColumnId === "new-right" && !canAddPaneColumn(paneColumns().length, paneHostWidth())) {
+      showToast("窗口宽度不足，无法继续新增分屏");
+    }
+    return false;
+  }
+  setPaneState(next);
+  setView("home");
+  expandTabGroup(projectKey);
+  const focused = next.columns.find((c) => c.id === next.focusedColumnId) ?? next.columns[0];
+  if (focused) await syncFocusedColumnToStore(focused);
+  return true;
+}
+
+/** 关闭指定分屏列并将其全部标签合并回相邻列（优先左列）。 */
+export async function closeColumnMerge(columnId: string): Promise<boolean> {
+  const next = closeColumnMergePure(paneState(), columnId);
+  if (!next) return false;
+  setPaneState(next);
+  const focused = next.columns.find((c) => c.id === next.focusedColumnId) ?? next.columns[0];
+  if (focused) await syncFocusedColumnToStore(focused);
+  return true;
+}
+
+/** 拖动相邻两列之间的竖向分隔条。 */
+export function resizeColumnPair(leftIndex: number, deltaPx: number): void {
+  const next = resizeColumnPairPure(paneState(), leftIndex, deltaPx, paneHostWidth());
+  if (next) setPaneState(next);
+}
+
+/** 双击分隔条将所有列均分宽度。 */
+export function equalizeColumns(): void {
+  setPaneState((ps) => equalizeColumnsPure(ps));
+}
+
+/** 若某列关闭标签后变空且存在多列，自动塌缩该空列并把焦点切给相邻列。 */
+function collapseIfEmptyAfterClose(ps: PaneColumnsState, colId: string): PaneColumnsState {
+  if (ps.columns.length <= 1) return ps;
+  const idx = ps.columns.findIndex((c) => c.id === colId);
+  if (idx === -1 || ps.columns[idx].tabIds.length > 0) return ps;
+  const targetIdx = idx > 0 ? idx - 1 : 1;
+  const cols = ps.columns.map((c) => ({ ...c }));
+  cols[targetIdx].size += cols[idx].size;
+  const remaining = cols.filter((_, i) => i !== idx);
+  const nextFocused = ps.focusedColumnId === colId ? cols[targetIdx].id : ps.focusedColumnId;
+  return {
+    columns: normalizeColumnSizes(remaining),
+    focusedColumnId: remaining.some((c) => c.id === nextFocused) ? nextFocused : remaining[0].id,
+  };
+}
+
 /** 关闭整个项目分组下的全部非固定标签（后台任务继续运行，可按 Ctrl+Shift+T 恢复）。 */
-export async function closeTabGroup(projectKey: string): Promise<void> {
-  const group = openTabGroups().find((g) => g.key === projectKey);
+export async function closeTabGroup(projectKey: string, columnId?: string | null): Promise<void> {
+  const targetColId = columnId ?? focusedColumnId();
+  const group = openTabGroups(targetColId).find((g) => g.key === projectKey);
   if (!group || group.tabs.length === 0) return;
-  const ordered = orderedOpenTabIds();
+  const ordered = orderedOpenTabIds(targetColId);
   const toClose = group.tabs.map((t) => t.id);
   const toCloseSet = new Set(toClose);
-  const active = activeTabRootId();
+  const active = columnActiveTabRootId(targetColId);
   const wasActiveInGroup = !!active && toCloseSet.has(active);
 
-  // 找该分组右侧或左侧最近的未关闭标签作为落脚点。
   const firstIdx = ordered.findIndex((id) => toCloseSet.has(id));
   const lastIdx = ordered.reduce((acc, id, idx) => (toCloseSet.has(id) ? idx : acc), -1);
   const nextId =
@@ -633,36 +919,66 @@ export async function closeTabGroup(projectKey: string): Promise<void> {
     [...ordered.slice(0, Math.max(0, firstIdx))].reverse().find((id) => !toCloseSet.has(id)) ??
     null;
 
-  setOpenTabIds((prev) => prev.filter((id) => !toCloseSet.has(id)));
   setClosedTabIds((prev) =>
     [...toClose.reverse(), ...prev.filter((id) => !toCloseSet.has(id))].slice(0, MAX_CLOSED_HISTORY),
   );
   setCollapsedTabGroups((prev) => prev.filter((k) => k !== projectKey));
 
-  if (!wasActiveInGroup) return;
-  if (nextId && visibleThreadsList().some((t) => t.id === nextId)) {
-    await activateTab(nextId);
-  } else {
-    closeThread();
-    setView("home");
+  let nextState = paneState();
+  nextState = {
+    ...nextState,
+    columns: nextState.columns.map((c) => {
+      if (c.id !== targetColId) return c;
+      const tabIds = c.tabIds.filter((id) => !toCloseSet.has(id));
+      return {
+        ...c,
+        tabIds,
+        activeTabId: wasActiveInGroup ? nextId : c.activeTabId,
+        activeThreadId: wasActiveInGroup ? nextId : c.activeThreadId,
+      };
+    }),
+  };
+  nextState = collapseIfEmptyAfterClose(nextState, targetColId);
+  setPaneState(nextState);
+
+  const stayingOnFullView = state.view !== "home" || !state.currentId;
+  const focused = nextState.columns.find((c) => c.id === nextState.focusedColumnId) ?? nextState.columns[0];
+  if (!stayingOnFullView && focused && (wasActiveInGroup || nextState.focusedColumnId !== targetColId)) {
+    await syncFocusedColumnToStore(focused);
   }
 }
 
-/** 仅保留指定项目分组，关闭其它所有分组的非固定标签。 */
-export async function closeOtherTabGroups(keepProjectKey: string): Promise<void> {
-  const otherGroups = openTabGroups().filter((g) => g.key !== keepProjectKey);
+/** 仅保留指定项目分组，关闭本列其它所有分组的非固定标签。 */
+export async function closeOtherTabGroups(keepProjectKey: string, columnId?: string | null): Promise<void> {
+  const targetColId = columnId ?? focusedColumnId();
+  const otherGroups = openTabGroups(targetColId).filter((g) => g.key !== keepProjectKey);
   const toClose = otherGroups.flatMap((g) => g.tabs.map((t) => t.id));
   if (toClose.length === 0) return;
   const toCloseSet = new Set(toClose);
-  const active = activeTabRootId();
-  setOpenTabIds((prev) => prev.filter((id) => !toCloseSet.has(id)));
+  const active = columnActiveTabRootId(targetColId);
+  const keepGroup = openTabGroups(targetColId).find((g) => g.key === keepProjectKey);
+  const fallbackId = keepGroup?.tabs[0]?.id ?? null;
+
   setClosedTabIds((prev) =>
     [...toClose.reverse(), ...prev.filter((id) => !toCloseSet.has(id))].slice(0, MAX_CLOSED_HISTORY),
   );
-  if (active && toCloseSet.has(active)) {
-    const keepGroup = openTabGroups().find((g) => g.key === keepProjectKey);
-    const fallbackId = keepGroup?.tabs[0]?.id;
-    if (fallbackId) await activateTab(fallbackId);
+  setPaneState((ps) => ({
+    ...ps,
+    columns: ps.columns.map((c) => {
+      if (c.id !== targetColId) return c;
+      const tabIds = c.tabIds.filter((id) => !toCloseSet.has(id));
+      const needsSwitch = !!active && toCloseSet.has(active);
+      return {
+        ...c,
+        tabIds,
+        activeTabId: needsSwitch ? fallbackId : c.activeTabId,
+        activeThreadId: needsSwitch ? fallbackId : c.activeThreadId,
+      };
+    }),
+  }));
+  const stayingOnFullView = state.view !== "home" || !state.currentId;
+  if (!stayingOnFullView && active && toCloseSet.has(active) && fallbackId && targetColId === focusedColumnId()) {
+    await activateTab(fallbackId, { columnId: targetColId });
   }
 }
 
@@ -671,7 +987,7 @@ export function isTabPinned(rootId: string): boolean {
 }
 
 export function isTabOpen(rootId: string): boolean {
-  return derivedTabLayout().openSet.has(rootId);
+  return allColumnsOpenSet().has(rootId);
 }
 
 export function resolveRootId(threadId: string | null | undefined): string | null {
@@ -683,26 +999,77 @@ const activeTabRootIdMemo = createRoot(() =>
   createMemo(() => resolveRootId(state.currentId)),
 );
 
-export function activeTabRootId(): string | null {
+export function activeTabRootId(columnId?: string | null): string | null {
+  if (columnId) return columnActiveTabRootId(columnId);
   return activeTabRootIdMemo();
 }
 
-export function ensureTabOpen(threadId: string): string | null {
+export function ensureTabOpen(threadId: string, columnId?: string | null): string | null {
   const rootId = resolveRootId(threadId) ?? threadId;
-  setOpenTabIds((prev) => (prev.includes(rootId) ? prev : [...prev, rootId]));
+  const existingCol = columnOfTab(rootId);
+  if (!existingCol) {
+    const targetColId = columnId ?? focusedColumnId();
+    setColumnTabs(targetColId, (prev) => (prev.includes(rootId) ? prev : [...prev, rootId]));
+  }
   setClosedTabIds((prev) => (prev.includes(rootId) ? prev.filter((id) => id !== rootId) : prev));
   return rootId;
 }
 
 export async function activateTab(
   threadId: string,
-  options?: { exactThread?: boolean; closeOverlay?: boolean },
+  options?: { exactThread?: boolean; closeOverlay?: boolean; columnId?: string },
 ): Promise<void> {
   const visible = visibleThreadsList();
   const targetMeta = visible.find((t) => t.id === threadId);
   if (!targetMeta) return;
   const root = chainGroupAnchor(visible, targetMeta);
-  ensureTabOpen(root.id);
+
+  const resolved = options?.exactThread
+    ? targetMeta
+    : latestFireStage(
+        state.threads,
+        root,
+        (id) => !!state.running[id],
+        (id) => state.unreadTurns[id] ?? 0,
+        "running",
+      ) ?? targetMeta;
+
+  // 若指定了目标列则放入该列；否则若标签已在某列打开则直接聚焦该列（避免重复标签）；否则在焦点列打开。
+  const existingCol = columnOfTab(root.id);
+  const ps = paneState();
+  const targetColId = options?.columnId
+    ? (ps.columns.some((c) => c.id === options.columnId) ? options.columnId : ps.focusedColumnId)
+    : (existingCol?.id ?? ps.focusedColumnId);
+
+  if (existingCol && existingCol.id !== targetColId) {
+    const moved = moveTabToColumnPure(ps, root.id, targetColId);
+    if (moved) {
+      setPaneState({
+        ...moved,
+        columns: moved.columns.map((c) =>
+          c.id === targetColId ? { ...c, activeTabId: root.id, activeThreadId: resolved.id } : c,
+        ),
+        focusedColumnId: targetColId,
+      });
+    }
+  } else {
+    setPaneState((cur) => ({
+      ...cur,
+      focusedColumnId: targetColId,
+      columns: cur.columns.map((c) => {
+        if (c.id !== targetColId) return c;
+        const tabIds = c.tabIds.includes(root.id) ? c.tabIds : [...c.tabIds, root.id];
+        return {
+          ...c,
+          tabIds,
+          activeTabId: root.id,
+          activeThreadId: resolved.id,
+        };
+      }),
+    }));
+  }
+
+  setClosedTabIds((prev) => (prev.includes(root.id) ? prev.filter((id) => id !== root.id) : prev));
   // 激活处于折叠分组内的标签时，自动展开该分组（Chrome 行为）。
   if (!isTabPinned(root.id)) {
     expandTabGroup(projectKeyForThread(visible, root));
@@ -713,77 +1080,119 @@ export async function activateTab(
   setView("home");
   reportThreadError(root.id, null);
   reportThreadError(threadId, null);
-  const resolved = options?.exactThread
-    ? targetMeta
-    : latestFireStage(
-        state.threads,
-        root,
-        (id) => !!state.running[id],
-        (id) => state.unreadTurns[id] ?? 0,
-        "running",
-      ) ?? targetMeta;
   await openThread(resolved.id);
 }
 
 export async function closeTab(
   rootId: string,
-  options?: { force?: boolean },
+  options?: { force?: boolean; columnId?: string },
 ): Promise<boolean> {
   if (!options?.force && isTabPinned(rootId)) {
     showToast("该标签已固定，右键或点击图钉取消固定后再关闭");
     return false;
   }
-  const ordered = orderedOpenTabIds();
+  const ownerCol = options?.columnId ? columnById(options.columnId) : columnOfTab(rootId);
+  if (!ownerCol) return false;
+  const colId = ownerCol.id;
+  const ordered = orderedOpenTabIds(colId);
   const index = ordered.indexOf(rootId);
   if (index === -1) return false;
   const nextId = ordered[index + 1] ?? ordered[index - 1] ?? null;
-  const wasActive = activeTabRootId() === rootId;
+  const wasActiveInCol = columnActiveTabRootId(colId) === rootId;
+  const wasFocusedCol = focusedColumnId() === colId;
 
-  setOpenTabIds((prev) => prev.filter((id) => id !== rootId));
   if (options?.force) {
     setPinnedTabIds((prev) => prev.filter((id) => id !== rootId));
   }
   setClosedTabIds((prev) => [rootId, ...prev.filter((id) => id !== rootId)].slice(0, MAX_CLOSED_HISTORY));
 
-  if (!wasActive) return true;
-  if (nextId && visibleThreadsList().some((t) => t.id === nextId)) {
-    await activateTab(nextId);
-  } else {
-    closeThread();
-    setView("home");
+  let nextState = paneState();
+  nextState = {
+    ...nextState,
+    columns: nextState.columns.map((c) => {
+      if (c.id !== colId) return c;
+      const tabIds = c.tabIds.filter((id) => id !== rootId);
+      return {
+        ...c,
+        tabIds,
+        activeTabId: wasActiveInCol ? nextId : c.activeTabId,
+        activeThreadId: wasActiveInCol ? nextId : c.activeThreadId,
+      };
+    }),
+  };
+  nextState = collapseIfEmptyAfterClose(nextState, colId);
+  setPaneState(nextState);
+
+  const stayingOnFullView = state.view !== "home" || !state.currentId;
+  const focused = nextState.columns.find((c) => c.id === nextState.focusedColumnId) ?? nextState.columns[0];
+  if (!stayingOnFullView && wasFocusedCol && wasActiveInCol && focused) {
+    await syncFocusedColumnToStore(focused);
   }
   return true;
 }
 
-export async function closeOtherTabs(keepRootId: string): Promise<void> {
-  const ordered = orderedOpenTabIds();
+export async function closeOtherTabs(keepRootId: string, columnId?: string | null): Promise<void> {
+  const ownerCol = columnId ? columnById(columnId) : columnOfTab(keepRootId);
+  const targetColId = ownerCol?.id ?? focusedColumnId();
+  const ordered = orderedOpenTabIds(targetColId);
   const pinnedSet = new Set(pinnedTabIds());
   const toClose = ordered.filter((id) => id !== keepRootId && !pinnedSet.has(id));
   if (toClose.length === 0) return;
   const toCloseSet = new Set(toClose);
-  setOpenTabIds((prev) => prev.filter((id) => !toCloseSet.has(id)));
+  const active = columnActiveTabRootId(targetColId);
+  const needsSwitch = !!active && toCloseSet.has(active);
+
   setClosedTabIds((prev) =>
     [...toClose.reverse(), ...prev.filter((id) => !toCloseSet.has(id))].slice(0, MAX_CLOSED_HISTORY),
   );
-  if (activeTabRootId() && toCloseSet.has(activeTabRootId()!)) {
-    await activateTab(keepRootId);
+  setPaneState((ps) => ({
+    ...ps,
+    columns: ps.columns.map((c) => {
+      if (c.id !== targetColId) return c;
+      return {
+        ...c,
+        tabIds: c.tabIds.filter((id) => !toCloseSet.has(id)),
+        activeTabId: needsSwitch ? keepRootId : c.activeTabId,
+        activeThreadId: needsSwitch ? keepRootId : c.activeThreadId,
+      };
+    }),
+  }));
+  const stayingOnFullView = state.view !== "home" || !state.currentId;
+  if (!stayingOnFullView && needsSwitch && targetColId === focusedColumnId()) {
+    await activateTab(keepRootId, { columnId: targetColId });
   }
 }
 
-export async function closeTabsToRight(anchorRootId: string): Promise<void> {
-  const ordered = orderedOpenTabIds();
+export async function closeTabsToRight(anchorRootId: string, columnId?: string | null): Promise<void> {
+  const ownerCol = columnId ? columnById(columnId) : columnOfTab(anchorRootId);
+  const targetColId = ownerCol?.id ?? focusedColumnId();
+  const ordered = orderedOpenTabIds(targetColId);
   const anchorIndex = ordered.indexOf(anchorRootId);
   if (anchorIndex === -1) return;
   const pinnedSet = new Set(pinnedTabIds());
   const toClose = ordered.slice(anchorIndex + 1).filter((id) => !pinnedSet.has(id));
   if (toClose.length === 0) return;
   const toCloseSet = new Set(toClose);
-  setOpenTabIds((prev) => prev.filter((id) => !toCloseSet.has(id)));
+  const active = columnActiveTabRootId(targetColId);
+  const needsSwitch = !!active && toCloseSet.has(active);
+
   setClosedTabIds((prev) =>
     [...toClose.reverse(), ...prev.filter((id) => !toCloseSet.has(id))].slice(0, MAX_CLOSED_HISTORY),
   );
-  if (activeTabRootId() && toCloseSet.has(activeTabRootId()!)) {
-    await activateTab(anchorRootId);
+  setPaneState((ps) => ({
+    ...ps,
+    columns: ps.columns.map((c) => {
+      if (c.id !== targetColId) return c;
+      return {
+        ...c,
+        tabIds: c.tabIds.filter((id) => !toCloseSet.has(id)),
+        activeTabId: needsSwitch ? anchorRootId : c.activeTabId,
+        activeThreadId: needsSwitch ? anchorRootId : c.activeThreadId,
+      };
+    }),
+  }));
+  if (needsSwitch && targetColId === focusedColumnId()) {
+    await activateTab(anchorRootId, { columnId: targetColId });
   }
 }
 
@@ -794,9 +1203,22 @@ export function togglePinTab(rootId: string): void {
   );
 }
 
-/** Chrome 风格拖拽重排：固定区内部重排；普通标签在所属项目分组内重排（跨组拖到其它组时顺带调整整个分组顺序）。 */
-export function reorderTabs(dragId: string, targetId: string, placeAfter = false): void {
+/** Chrome 风格拖拽重排：同列内按固定区/项目分组重排；跨列拖拽则直接移动到目标列并落位。 */
+export function reorderTabs(
+  dragId: string,
+  targetId: string,
+  placeAfter = false,
+  targetColumnId?: string | null,
+): void {
   if (dragId === targetId) return;
+  const srcCol = columnOfTab(dragId);
+  const dstCol = targetColumnId ? columnById(targetColumnId) : columnOfTab(targetId);
+  if (srcCol && dstCol && srcCol.id !== dstCol.id) {
+    void moveTabToColumn(dragId, dstCol.id, { tabId: targetId, after: placeAfter });
+    return;
+  }
+
+  const colId = dstCol?.id ?? srcCol?.id ?? focusedColumnId();
   const dragPinned = isTabPinned(dragId);
   const targetPinned = isTabPinned(targetId);
   if (dragPinned !== targetPinned) return;
@@ -809,7 +1231,7 @@ export function reorderTabs(dragId: string, targetId: string, placeAfter = false
       const dragKey = projectKeyForThread(visible, dragThread);
       const targetKey = projectKeyForThread(visible, targetThread);
       if (dragKey !== targetKey) {
-        reorderTabGroups(dragKey, targetKey, placeAfter);
+        reorderTabGroups(dragKey, targetKey, placeAfter, colId);
         return;
       }
     }
@@ -824,13 +1246,13 @@ export function reorderTabs(dragId: string, targetId: string, placeAfter = false
     return without;
   };
 
-  setOpenTabIds(moveIn);
+  setColumnTabs(colId, moveIn);
   if (dragPinned) {
     setPinnedTabIds(moveIn);
   }
 }
 
-export async function reopenLastClosedTab(): Promise<boolean> {
+export async function reopenLastClosedTab(columnId?: string | null): Promise<boolean> {
   const visibleIds = new Set(visibleThreadsList().map((t) => t.id));
   const openSet = new Set(openTabIds());
   const stack = closedTabIds();
@@ -841,14 +1263,15 @@ export async function reopenLastClosedTab(): Promise<boolean> {
   }
   const targetId = stack[hitIndex];
   setClosedTabIds(stack.filter((_, idx) => idx !== hitIndex));
-  await activateTab(targetId);
+  await activateTab(targetId, { columnId: columnId ?? focusedColumnId() });
   return true;
 }
 
-export async function switchTabRelative(delta: 1 | -1): Promise<void> {
-  const ordered = orderedOpenTabIds();
+export async function switchTabRelative(delta: 1 | -1, columnId?: string | null): Promise<void> {
+  const targetColId = columnId ?? focusedColumnId();
+  const ordered = orderedOpenTabIds(targetColId);
   if (ordered.length === 0) return;
-  const active = activeTabRootId();
+  const active = columnActiveTabRootId(targetColId);
   const idx = active ? ordered.indexOf(active) : -1;
   let nextIdx: number;
   if (idx === -1) {
@@ -856,11 +1279,12 @@ export async function switchTabRelative(delta: 1 | -1): Promise<void> {
   } else {
     nextIdx = (idx + delta + ordered.length) % ordered.length;
   }
-  await activateTab(ordered[nextIdx]);
+  await activateTab(ordered[nextIdx], { columnId: targetColId });
 }
 
-export async function switchTabByIndex(oneBasedIndex: number): Promise<void> {
-  const ordered = orderedOpenTabIds();
+export async function switchTabByIndex(oneBasedIndex: number, columnId?: string | null): Promise<void> {
+  const targetColId = columnId ?? focusedColumnId();
+  const ordered = orderedOpenTabIds(targetColId);
   if (ordered.length === 0 || oneBasedIndex < 1) return;
   // Chrome 习惯：9 在标签多于 9 个时跳到最后一个标签，否则跳第 9 个（如果存在）。
   const targetIdx =
@@ -868,7 +1292,7 @@ export async function switchTabByIndex(oneBasedIndex: number): Promise<void> {
       ? ordered.length - 1
       : oneBasedIndex - 1;
   if (targetIdx < 0 || targetIdx >= ordered.length) return;
-  await activateTab(ordered[targetIdx]);
+  await activateTab(ordered[targetIdx], { columnId: targetColId });
 }
 
 let lastFolderPanel: "projects" | "sessions" = "sessions";
@@ -934,10 +1358,16 @@ export function toggleFavoriteProject(path: string): void {
   );
 }
 
-/** 切到首页新建会话并预选指定项目（保留上次使用的模型与模式）。 */
-export function openNewSessionForProject(cwd: string): void {
+/** 切到全屏新会话首页并预选指定项目（保留上次使用的模型与模式，不破坏已有分屏会话）。 */
+export function openNewSessionForProject(cwd: string, columnId?: string | null): void {
   const normalized = normalizeProjectPath(cwd);
   const agentKind = lastUsed.agentKind();
+  const targetColId = columnId ?? focusedColumnId();
+  setPaneState((ps) =>
+    ps.columns.some((c) => c.id === targetColId) && ps.focusedColumnId !== targetColId
+      ? { ...ps, focusedColumnId: targetColId }
+      : ps,
+  );
   setState((s) => {
     s.pendingNewSessionSeed = {
       cwd: normalized,
@@ -1122,7 +1552,12 @@ export function formatElapsedDuration(sinceMs: number | null, nowMs: number): st
 
 // ===== Global reactive synchronizers =====
 createRoot(() => {
-  // 1. 异步落盘同步：严格等待线程列表加载完成后再做清理，绝不在启动空列表阶段误清空已记住的标签页！
+  // 仅当 state.currentId 实际完成列同步（或清空为 null）时才推进；
+  // 新建会话在 refreshThreads() 返回前尚未进入 threadGraph，不能提前消耗同步标记，否则新会话会从标签与视图中消失。
+  let syncedCurrentId: string | null | undefined = undefined;
+
+  // 1. 同步外部直接调用 openThread/createThread/closeThread 导致的 state.currentId 变化，
+  //    并严格等待线程列表加载完成后再清理无效/已删除标签，绝不在启动空列表阶段误清空。
   createEffect(
     () => {
       const g = threadGraph();
@@ -1133,38 +1568,149 @@ createRoot(() => {
       return { ready, settled, byId: g.byId, rootIdById: g.rootIdById, currentId, currentRoot };
     },
     ({ ready, settled, byId, rootIdById, currentId, currentRoot }) => {
-      if (!ready) return;
-      // 启动恢复完成前不把空 currentId 写回存储，避免冲掉待恢复的上次激活标签。
-      if (currentId || settled) {
-        scheduleStorageWrite(ACTIVE_TAB_KEY, currentId ?? "");
+      // 乐观创建（pending-...）或刚建好尚未进入 state.threads 的新会话：
+      // 立即同步焦点列的 activeThreadId，避免分屏列短暂指向旧会话或空值导致新会话闪退消失。
+      if (currentId && (isPendingThreadId(currentId) || !currentRoot)) {
+        const ps = untrack(paneState);
+        const focusCol = ps.columns.find((c) => c.id === ps.focusedColumnId) ?? ps.columns[0];
+        if (focusCol && focusCol.activeThreadId !== currentId) {
+          setPaneState({
+            ...ps,
+            columns: ps.columns.map((c) =>
+              c.id === focusCol.id ? { ...c, activeTabId: null, activeThreadId: currentId } : c,
+            ),
+          });
+        }
       }
+
+      if (currentId === null) {
+        syncedCurrentId = null;
+      }
+
+      if (!ready) return;
+      if (currentId || settled) {
+        scheduleStorageWrite(ACTIVE_TAB_KEY, currentId && !isPendingThreadId(currentId) ? currentId : "");
+      }
+
       queueMicrotask(() => {
-        const existingOpen = untrack(openTabIds);
-        const normalizedOpen: string[] = [];
-        const seen = new Set<string>();
-        for (const id of existingOpen) {
-          const rootId = rootIdById.get(id);
-          if (rootId && !seen.has(rootId)) {
-            seen.add(rootId);
-            normalizedOpen.push(rootId);
+        const ps = untrack(paneState);
+        const liveCurrentId = state.currentId;
+        const liveCurrentRoot = liveCurrentId ? (rootIdById.get(liveCurrentId) ?? null) : null;
+        const seenAll = new Set<string>();
+        let changed = false;
+
+        let nextFocused = ps.focusedColumnId;
+        let nextCols: PaneColumn[] = ps.columns.map((col) => {
+          const normalizedIds: string[] = [];
+          for (const id of col.tabIds) {
+            const rootId = rootIdById.get(id);
+            if (rootId && !seenAll.has(rootId)) {
+              seenAll.add(rootId);
+              normalizedIds.push(rootId);
+            }
+          }
+          let activeTabId = col.activeTabId ? (rootIdById.get(col.activeTabId) ?? null) : null;
+          let activeThreadId = col.activeThreadId;
+          // 正在创建/展示中的新会话（含 pending-... 及尚未经 refreshThreads 落入列表的真实 ID）必须保留，严禁误清空。
+          const isInFlightNew =
+            !!activeThreadId &&
+            activeThreadId === liveCurrentId &&
+            (isPendingThreadId(activeThreadId) || !byId.has(activeThreadId));
+
+          if (activeThreadId && !isInFlightNew && !byId.has(activeThreadId)) {
+            activeThreadId = null;
+          }
+          if (activeTabId && !normalizedIds.includes(activeTabId)) {
+            activeTabId = normalizedIds[0] ?? null;
+            if (!isInFlightNew) activeThreadId = activeTabId;
+          }
+          if (!activeTabId && normalizedIds.length > 0 && !isInFlightNew) {
+            activeTabId = normalizedIds[0];
+            activeThreadId = activeTabId;
+          }
+          if (!activeTabId && activeThreadId && !isInFlightNew) {
+            const r = rootIdById.get(activeThreadId) ?? null;
+            if (r && normalizedIds.includes(r)) activeTabId = r;
+            else activeThreadId = null;
+          }
+          if (liveCurrentId === null && isPendingThreadId(activeThreadId)) {
+            activeTabId = normalizedIds[0] ?? null;
+            activeThreadId = activeTabId;
+          }
+          if (
+            !arraysEqual(col.tabIds, normalizedIds) ||
+            col.activeTabId !== activeTabId ||
+            col.activeThreadId !== activeThreadId
+          ) {
+            changed = true;
+            return { ...col, tabIds: normalizedIds, activeTabId, activeThreadId };
+          }
+          return col;
+        });
+
+        // 当外部绕过 activateTab 直接修改了 state.currentId（如新建会话、Fork、/stage、系统通知跳转），
+        // 或新建会话刚刚通过 refreshThreads() 进入 threadGraph 时，补入对应分屏列并激活。
+        if (liveCurrentId && liveCurrentRoot && !isPendingThreadId(liveCurrentId) && syncedCurrentId !== liveCurrentId) {
+          const existingOwnerIdx = nextCols.findIndex((c) => c.tabIds.includes(liveCurrentRoot));
+          if (existingOwnerIdx >= 0) {
+            const owner = nextCols[existingOwnerIdx];
+            if (nextFocused !== owner.id || owner.activeTabId !== liveCurrentRoot || owner.activeThreadId !== liveCurrentId) {
+              nextFocused = owner.id;
+              nextCols = nextCols.map((c, idx) =>
+                idx === existingOwnerIdx
+                  ? { ...c, activeTabId: liveCurrentRoot, activeThreadId: liveCurrentId }
+                  : c,
+              );
+              changed = true;
+            }
+          } else {
+            const focusIdx = Math.max(0, nextCols.findIndex((c) => c.id === nextFocused));
+            seenAll.add(liveCurrentRoot);
+            nextCols = nextCols.map((c, idx) =>
+              idx === focusIdx
+                ? {
+                    ...c,
+                    tabIds: [...c.tabIds, liveCurrentRoot],
+                    activeTabId: liveCurrentRoot,
+                    activeThreadId: liveCurrentId,
+                  }
+                : c,
+            );
+            changed = true;
+          }
+          syncedCurrentId = liveCurrentId;
+        }
+
+        // 若删会话导致某非唯一列完全变空，自动塌缩（新会话永远全屏，严禁留空白分屏列）
+        if (nextCols.length > 1) {
+          const nonEmpty = nextCols.filter(
+            (c) =>
+              c.tabIds.length > 0 ||
+              (!!c.activeThreadId && c.activeThreadId === liveCurrentId),
+          );
+          if (nonEmpty.length !== nextCols.length && nonEmpty.length > 0) {
+            nextCols = normalizeColumnSizes(nonEmpty);
+            changed = true;
           }
         }
-        if (currentRoot && !seen.has(currentRoot)) {
-          seen.add(currentRoot);
-          normalizedOpen.push(currentRoot);
+
+        if (!nextCols.some((c) => c.id === nextFocused)) {
+          nextFocused = nextCols[0].id;
+          changed = true;
         }
-        if (!arraysEqual(existingOpen, normalizedOpen)) {
-          setOpenTabIds(normalizedOpen);
+
+        if (changed) {
+          setPaneState({ columns: nextCols, focusedColumnId: nextFocused });
         }
 
         const existingPinned = untrack(pinnedTabIds);
-        const nextPinned = existingPinned.filter((id) => seen.has(id));
+        const nextPinned = existingPinned.filter((id) => seenAll.has(id));
         if (!arraysEqual(existingPinned, nextPinned)) {
           setPinnedTabIds(nextPinned);
         }
 
         const existingClosed = untrack(closedTabIds);
-        const nextClosed = existingClosed.filter((id) => byId.has(id) && !seen.has(id));
+        const nextClosed = existingClosed.filter((id) => byId.has(id) && !seenAll.has(id));
         if (!arraysEqual(existingClosed, nextClosed)) {
           setClosedTabIds(nextClosed);
         }
@@ -1172,7 +1718,35 @@ createRoot(() => {
     },
   );
 
-  // 2. 持久化本地标签、分组与收藏项目偏好。
+  // 2. 将所有分屏列当前可见的 threadId 实时同步给 store 与 Rust 后端（支持多屏并发流式推送）
+  createEffect(
+    () => {
+      const ready = threadsLoaded() || state.threads.length > 0;
+      const inSplitWorkbench = state.view === "home" && Boolean(state.currentId);
+      const ids = inSplitWorkbench
+        ? paneColumns()
+            .map((c) => c.activeThreadId)
+            .filter((id): id is string => !!id && !isPendingThreadId(id))
+        : [];
+      return { ready, ids };
+    },
+    ({ ready, ids }) => {
+      if (!ready) return;
+      syncVisiblePaneThreads(ids);
+    },
+  );
+
+  // 3. 持久化分屏列配置及本地标签、分组与收藏项目偏好。
+  createEffect(paneState, (ps) => {
+    const cleanCols = ps.columns.map((c) => ({
+      ...c,
+      activeThreadId: c.activeThreadId && !isPendingThreadId(c.activeThreadId) ? c.activeThreadId : null,
+    }));
+    scheduleStorageWrite(
+      PANE_COLUMNS_STORAGE_KEY,
+      JSON.stringify({ columns: cleanCols, focusedColumnId: ps.focusedColumnId }),
+    );
+  });
   createEffect(openTabIds, (ids) => writeStringList(OPEN_TABS_KEY, ids));
   createEffect(pinnedTabIds, (ids) => writeStringList(PINNED_TABS_KEY, ids));
   createEffect(closedTabIds, (ids) => writeStringList(CLOSED_TABS_KEY, ids));

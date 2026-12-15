@@ -66,7 +66,7 @@ function createHarness(overrides = {}) {
     .replaceAll("export async function ", "async function ")
     .replaceAll("export function ", "function ");
   const cwdListener = section('    listen<{ threadId: string; cwd: string }>("thread:cwd-changed",', '    listen<TurnEvent>("acp:turn",').trim().replace(/,$/, ";");
-  const metaListener = section('    listen<{ threadId: string; mode?: string | null; reasoningEffort?: string | null; unreadTurns?: number }>(', '    // 系统通知点击：').trim().replace(/,$/, ";");
+  const metaListener = section('    listen<{ threadId: string; mode?: string | null; reasoningEffort?: string | null; unreadTurns?: number; teamSkills?: string[] }>(', '    // 系统通知点击：').trim().replace(/,$/, ";");
   const reloadListener = section('    listen<{ threadId: string }>("acp:reload",', '    // 团队/漫游中转站事件').trim().replace(/,$/, ";");
 
   const deps = {
@@ -81,6 +81,16 @@ function createHarness(overrides = {}) {
       target.push(...structuredClone(next));
     },
     streamSeqByThread: new Map(),
+    paneThreads: {},
+    paneExpanded: {},
+    visiblePaneThreadIds: new Set(),
+    lostStreamOps: new Set(),
+    flushPendingPaneDeltas: () => {},
+    stashCurrentStateToPane: () => {},
+    setPaneThreads: () => {},
+    setPaneExpanded: () => {},
+    visibleThreadIdsForReport: () => undefined,
+    resyncFinishedTurn: () => {},
     recoverProposedPlan: () => null,
     setUnreadTurns: (id, count) => {
       calls.setUnread.push([id, count]);

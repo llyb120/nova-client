@@ -66,7 +66,6 @@ impl Migration {
         let (canonical, preset) = match source.as_str() {
             "codex" | "codexplus" => ("codex", "local-codex"),
             "claude" | "claudecode" => ("claude", "local-claude-code"),
-            "devin" => ("devin", "devin"),
             "codebuddy" | "codebuddyplus" => ("codebuddy", "codebuddy"),
             // WorkBuddy 与 CodeBuddy 同源，旧 workbuddy 会话按 CodeBuddy 继续。
             "workbuddy" => ("codebuddy", "codebuddy"),
@@ -98,8 +97,6 @@ impl Migration {
             return Err("旧模型 ID 无法无损编码为 Lyra selector".into());
         }
         let variant = effort.map(|e| json!({ "reasoningEffort": e }));
-        // Catalog disables effort emission; migrated explicit choices must reach native UID validation.
-        let devin_flags = json!({ "supportsReasoningEffort": true, "supportsThinkingToggle": true });
         if self.config.get("provider").is_none() { self.config["provider"] = json!({}); }
         let providers = self.config["provider"].as_object_mut().unwrap();
         let reusable = providers.iter().find(|(key, p)| {
@@ -109,8 +106,7 @@ impl Migration {
                 && p.get("models").is_none_or(Value::is_object)
                 && p["models"].get(id).is_none_or(|m| m.as_object().is_some_and(|m| {
                     // Reuse metadata, but not model-specific routing/default overrides or conflicting variants.
-                    m.keys().all(|k| matches!(k.as_str(), "name" | "limit" | "cost" | "modalities" | "reasoning" | "variants")
-                        || (k == "options" && canonical == "devin" && m[k] == devin_flags))
+                    m.keys().all(|k| matches!(k.as_str(), "name" | "limit" | "cost" | "modalities" | "reasoning" | "variants"))
                         && (effort.is_none() || m.get("reasoning") != Some(&json!(false)))
                         && m.get("variants").is_none_or(Value::is_object)
                         && effort.is_none_or(|e| m.get("variants").and_then(|v| v.get(e)).is_none_or(|v| Some(v) == variant.as_ref()))
@@ -124,12 +120,11 @@ impl Migration {
             providers.insert(key.clone(), json!({ "preset": preset, "models": {} }));
             key
         });
-        if matches!(canonical, "devin" | "codebuddy") { self.refetch_providers.insert(key.clone()); }
+        if canonical == "codebuddy" { self.refetch_providers.insert(key.clone()); }
         let provider = &mut providers[&key];
         if provider.get("models").is_none() { provider["models"] = json!({}); }
         let entry = provider["models"].as_object_mut().unwrap().entry(id.to_owned()).or_insert_with(|| json!({}));
         if let (Some(effort), Some(variant)) = (effort, variant) {
-            if canonical == "devin" { entry["options"] = devin_flags; }
             if entry.get("variants").is_none() { entry["variants"] = json!({}); }
             entry["variants"].as_object_mut().unwrap().entry(effort.to_owned()).or_insert(variant);
         }
@@ -179,14 +174,6 @@ impl Migration {
                 let variable = |key: &str| settings["env"].get(key).and_then(Value::as_str).or_else(|| self.env.get(key).map(String::as_str)).map(str::trim).filter(|s| !s.is_empty());
                 (variable("ANTHROPIC_MODEL").or_else(|| text(&settings["model"])).or_else(|| variable("ANTHROPIC_DEFAULT_MODEL")).map(str::to_owned),
                     variable("CLAUDE_CODE_EFFORT_LEVEL").or_else(|| text(&settings["effortLevel"])).map(str::to_owned))
-            }
-            "devin" => {
-                let root = self.variable("DEVIN_CONFIG_HOME").map(PathBuf::from).or_else(|| {
-                    if cfg!(windows) { self.variable("APPDATA").map(PathBuf::from) }
-                    else { self.variable("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| self.variable("HOME").map(|h| Path::new(h).join(".config"))) }
-                });
-                let config = root.map(|r| json_file(&r.join("devin/config.json"))).transpose()?.unwrap_or_else(|| json!({}));
-                (self.variable("DEVIN_MODEL").or_else(|| text(&config["agent"]["model"])).map(str::to_owned), None)
             }
             _ => {
                 let prefix = canonical.to_ascii_uppercase();
@@ -284,17 +271,15 @@ mod tests {
     #[test]
     fn native_efforts_are_independent_and_defaults_do_not_invent_variants() {
         let (_root, mut m) = setup(None);
-        assert_eq!(m.target("devin", Some("swe-medium:max"), Some("low")).unwrap(), "devin/swe-medium/variant/max");
-        assert_eq!(m.target("devin", Some("swe-medium:high"), None).unwrap(), "devin/swe-medium/variant/high");
-        let model = &m.config["provider"]["devin"]["models"]["swe-medium"];
-        assert!(model["options"].get("reasoningEffort").is_none());
-        assert_eq!(model["options"]["supportsReasoningEffort"], true);
-        assert_eq!(model["variants"]["max"], json!({"reasoningEffort":"max"}));
-        assert_eq!(model["variants"]["high"]["reasoningEffort"], "high");
+        assert!(m.target("devin", Some("swe-medium:max"), Some("low")).is_err());
         assert_eq!(m.target("codexplus", Some("gpt:high"), Some("low")).unwrap(), "local-codex/gpt/variant/high");
         assert_eq!(m.target("claudecode", Some("sonnet[1m]:default"), Some("high")).unwrap(), "local-claude-code/sonnet[1m]");
         assert_eq!(m.target("codebuddyplus", Some("hy"), Some("high")).unwrap(), "codebuddy/hy/variant/high");
         assert_eq!(m.target("workbuddy", Some("hy"), Some("low")).unwrap(), "codebuddy/hy/variant/low");
+        let model = &m.config["provider"]["codebuddy"]["models"]["hy"];
+        assert!(model["options"].get("reasoningEffort").is_none());
+        assert_eq!(model["variants"]["high"], json!({"reasoningEffort":"high"}));
+        assert_eq!(model["variants"]["low"]["reasoningEffort"], "low");
         assert_eq!(m.target("codex", Some("custom:unknown"), None).unwrap(), "local-codex/custom:unknown");
         assert_eq!(m.target("alkaid", Some("p/a:b/variant/fast"), None).unwrap(), "p/a:b/variant/fast");
     }
@@ -339,9 +324,9 @@ mod tests {
         let mut m = Migration::load(root.path(), &env).unwrap();
         assert_eq!(m.target("codex", None, Some("low")).unwrap(), "local-codex/configured/variant/low");
         assert_eq!(m.target("claude", None, None).unwrap(), "local-claude-code/opus[1m]/variant/max");
-        assert!(m.target("devin", None, None).is_err());
-        put(root.path(), "model-options/devin.json", r#"{"configOptions":[{"id":"model","currentValue":"adaptive","options":[]}]}"#);
-        assert_eq!(m.target("devin", None, None).unwrap(), "devin/adaptive");
+        assert!(m.target("codebuddy", None, None).is_err());
+        put(root.path(), "model-options/codebuddy.json", r#"{"configOptions":[{"id":"model","currentValue":"hy","options":[]}]}"#);
+        assert_eq!(m.target("codebuddy", None, None).unwrap(), "codebuddy/hy");
         let serialized = m.config.to_string();
         assert!(!serialized.contains("secret") && !serialized.contains("apiKey"));
     }
@@ -392,7 +377,7 @@ mod tests {
     #[test]
     fn unsupported_and_unconfigured_targets_fail_without_mutation() {
         let (_root, mut m) = setup(Some(r#"{"provider":{"known":{"api":"openai-completions","models":{"nested/id":{"variants":{"high":{"reasoningEffort":"high"}}}}}}}"#));
-        for source in ["", "unsupported", "cursor", "kimi", "future"] {
+        for source in ["", "unsupported", "cursor", "kimi", "devin", "future"] {
             assert!(m.target(source, Some("gpt"), None).is_err());
         }
         assert!(m.target("opencode", Some("missing/model"), None).is_err());
@@ -421,7 +406,7 @@ mod tests {
         assert!(!again.changed());
         again.save().unwrap();
         assert_eq!(fs::read(&path).unwrap(), written);
-        m.target("devin", Some("adaptive"), None).unwrap();
+        m.target("codebuddy", Some("hy"), None).unwrap();
         m.save().unwrap();
         assert_eq!(fs::read_to_string(&backup).unwrap(), original);
         m.target("workbuddy", Some("another"), None).unwrap();

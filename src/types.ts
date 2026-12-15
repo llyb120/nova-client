@@ -46,6 +46,8 @@ export type TerminalMenuMode = "command" | TerminalCliKind;
 
 /** 终端会话专属启动配置（由自定义终端菜单项写入）。 */
 export interface TerminalSessionConfig {
+  /** 来源终端菜单项 ID（设置页自定义终端菜单），用于从此会话点「新会话」时继承同一终端项。 */
+  menuItemId?: string;
   mode?: TerminalMenuMode;
   bypassPermissions?: boolean;
   model?: string;
@@ -159,6 +161,25 @@ export interface TerminalCliRuntimeState {
   modelLabel?: string | null;
 }
 
+export interface AgyProcessLocation {
+  path: string;
+  line?: number | null;
+}
+
+export interface AgyProcessItem {
+  id: string;
+  stepIndex: number;
+  itemType: "thought" | "tool" | "note" | string;
+  kind?: string | null;
+  title: string;
+  status?: "in_progress" | "completed" | "failed" | string | null;
+  locations?: AgyProcessLocation[];
+  inputPreview?: string | null;
+  outputPreview?: string | null;
+  timestamp?: number | null;
+  durationMs?: number | null;
+}
+
 export interface AgyTurn {
   index: number;
   prompt: string;
@@ -170,6 +191,10 @@ export interface AgyTurn {
   responses?: AgyTurnResponse[];
   asks?: AgyAskBlock[];
   backgroundTasks?: AgyBackgroundTask[];
+  processItems?: AgyProcessItem[];
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  cacheReadTokens?: number | null;
 }
 
 export interface AgyTerminalHandoffResult {
@@ -544,6 +569,8 @@ export interface PendingNewSessionSeed {
   freshScratch: boolean;
   /** 快捷键触发时，聊天记录中选中的引用文本。 */
   quote: string;
+  /** 若源会话由自定义终端菜单启动，继承该菜单项 ID（不存在或已删除时为空）。 */
+  terminalMenuId?: string;
 }
 
 /** 文件侧栏全局偏好：不含按会话记的 open。 */
@@ -557,7 +584,7 @@ export interface WorkspaceLayoutPrefs {
 
 export interface Settings {
   claudePath: string;
-  /** 仅 Lyra 本地 provider 连接设置，不启用独立后端。 */
+  /** Devin CLI 可执行文件名或绝对路径（默认 devin），用于终端「Devin CLI」模式与模型列表读取。 */
   devinPath: string;
   /** 空 = 自动查找 Windows 默认安装目录；支持安装目录、WorkBuddy.exe（仅定位内置 CLI）或内置 CodeBuddy CLI 路径。 */
   workbuddyPath: string;

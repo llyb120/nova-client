@@ -1,6 +1,6 @@
 # Nova
 
-一个仿 Codex App 的本地桌面客户端，由 Lyra 原生代理引擎执行任务；Codex、Claude Code、Devin、CodeBuddy 的本地登录与 API 配置通过 Lyra provider 复用，不再提供独立 agent 后端。
+一个仿 Codex App 的本地桌面客户端，由 Lyra 原生代理引擎执行任务；Codex、Claude Code、CodeBuddy 的本地登录与 API 配置通过 Lyra provider 复用，不再提供独立 agent 后端。
 你选择项目目录、下达任务，agent 在本地 shell 中干活，所有过程（思考、工具调用、文件 diff、终端输出、权限审批）实时呈现在界面里。
 
 技术栈：**Rust (Tauri 2) + SolidJS + TypeScript**。
@@ -40,9 +40,9 @@ SolidJS 前端通过 Tauri 命令与事件连接 Rust 后端：
 
 ## Lyra 本地 API provider
 
-在「设置 → Lyra → 添加 Provider」选择 Devin / CodeBuddy（本地 API）。CodeBuddy 统一在 Nova 内登录（国内站/国际站），不再读取 CLI 或桌面端登录；推理由 Rust 直接请求上游，工具由 Lyra 执行，不依赖独立 ACP 桥。
+在「设置 → Lyra → 添加 Provider」选择 CodeBuddy。CodeBuddy 统一在 Nova 内登录（国内站/国际站），不再读取 CLI 或桌面端登录；推理由 Rust 直接请求上游，工具由 Lyra 执行，不依赖独立 ACP 桥。
 
-接入说明见 [Lyra provider](docs/lyra-provider-models.md)、[Devin](docs/devin-openai-api.md) 和 [CodeBuddy](docs/codebuddy-openai-api.md)。面向其他客户端的可选 OpenAI 兼容服务及协议测试仍保留；运行 `npm run test:lyra-providers` 可检查原生 provider 连接点、兼容接口与登录隔离，避免清理独立后端时误删。
+接入说明见 [Lyra provider](docs/lyra-provider-models.md) 和 [CodeBuddy](docs/codebuddy-openai-api.md)。面向其他客户端的可选 OpenAI 兼容服务及协议测试仍保留；运行 `npm run test:lyra-providers` 可检查原生 provider 连接点、兼容接口与登录隔离，避免清理独立后端时误删。
 
 ### 本地 Codex / Claude Code
 
@@ -53,7 +53,6 @@ SolidJS 前端通过 Tauri 命令与事件连接 Rust 后端：
 ## 运行前提
 
 - 使用 Lyra 普通 API provider 时配置模型服务凭据即可；仅使用本地 provider 时需要对应 CLI/桌面版的配置或登录
-- 仅使用 Devin 本地 API provider 时需要已登录的 [Devin CLI](https://docs.devin.ai/)（`devin auth login`）
 - Node.js ≥ 20、Rust ≥ 1.80
   - **Windows**：需 MSVC 工具链
   - **macOS**：需 Xcode Command Line Tools（`xcode-select --install`）
@@ -122,7 +121,7 @@ package.bat           # Windows
 会话与设置持久化在 `~/.nova/`（各平台一致）。
 ## 任务卡住怎么办
 
-先点输入框旁的**停止**按钮，再检查 Lyra provider 的网络、系统代理和登录状态。Devin / CodeBuddy 本地 API provider 仍需访问各自的云端推理服务；不要尝试重启已移除的独立 agent 后端。
+先点输入框旁的**停止**按钮，再检查 Lyra provider 的网络、系统代理和登录状态。CodeBuddy 本地 API provider 仍需访问云端推理服务；不要尝试重启已移除的独立 agent 后端。
 
 ## 目录结构
 

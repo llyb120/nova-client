@@ -96,10 +96,10 @@ export function TerminalAgyAskCard(props: {
 
   const pendingBadge = () => {
     if (props.submitting) return "已提交，同步中…";
-    if (props.touchedInTerminal) return "已在右侧操作";
+    if (props.touchedInTerminal) return "已在终端操作";
     if (props.interactive) return "等待回答";
     if (!props.terminalReady) return "等待 CLI 就绪…";
-    return "待右侧终端响应";
+    return "待终端响应";
   };
 
   const totalQuestions = () => props.ask.questions.length;
@@ -322,14 +322,14 @@ export function TerminalAgyAskCard(props: {
 
         <Show when={props.touchedInTerminal}>
           <div class="terminal-agy-ask-touched" role="status">
-            <span>检测到已在右侧终端键盘操作，为避免选项错位，请继续在右侧终端完成回答。</span>
+            <span>检测到已在终端内键盘操作，为避免选项错位，请继续在终端窗口中完成回答。</span>
             <button
               type="button"
               class="terminal-agy-ask-focus-btn"
               disabled={!props.terminalReady}
               onClick={() => props.onFocusTerminal?.()}
             >
-              聚焦右侧终端
+              放大终端操作
             </button>
           </div>
         </Show>

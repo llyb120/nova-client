@@ -2811,11 +2811,10 @@ impl RelayManager {
         if ops.len() == 1 {
             self.emit_update(&thread_id, ops.into_iter().next().unwrap());
         } else {
-            // 同 emit_update：只给前台会话推批。后台会话已落库，切回时快照补齐。
+            // 同 emit_update：只给前台可见会话推批。后台会话已落库，切回时快照补齐。
             let active = {
                 let state = self.app.state::<AppState>();
-                let a = state.active_thread.lock().unwrap();
-                a.as_deref() == Some(thread_id.as_str())
+                state.is_thread_visible(&thread_id)
             };
             if active {
                 let _ = self
@@ -2994,8 +2993,7 @@ impl RelayManager {
         // 增量已落库，切回时经 get_thread 快照补齐。
         {
             let state = self.app.state::<AppState>();
-            let active = state.active_thread.lock().unwrap();
-            if active.as_deref() != Some(thread_id) {
+            if !state.is_thread_visible(thread_id) {
                 return;
             }
         }

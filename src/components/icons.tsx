@@ -389,6 +389,15 @@ export const IconHaibaraSnow = (p: P) =>
     </>,
     p,
   );
+export const IconSplitRight = (p: P) =>
+  svg(
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M12 4v16" />
+      <path d="M15.5 12h3M17 10.5v3" />
+    </>,
+    p,
+  );
 
 export function toolIcon(kind: string, size = 14) {
   switch (kind) {

@@ -953,7 +953,8 @@
   border-top: 1px solid var(--border);
   background: color-mix(in srgb, var(--bg-panel) 74%, transparent);
 }
-.terminal-composer-dock.is-agy {
+.terminal-composer-dock.is-agy,
+.cli-chat-view {
   --terminal-input-min-height: 76px;
 }
 .terminal-composer-stack {
@@ -974,9 +975,29 @@
   height: auto;
   padding: 6px 12px 10px;
 }
-.terminal-agy-workspace.split-open .terminal-composer-stack {
+.terminal-agy-workspace.split-open .terminal-composer-stack,
+.chat-foot .terminal-composer-stack {
   position: relative;
   inset: auto;
+}
+.chat-foot .terminal-composer {
+  padding: 13px 16px 10px;
+  border-radius: 18px;
+  background: var(--composer-veil);
+}
+.chat-foot .terminal-composer-bar {
+  flex-wrap: wrap;
+}
+.cli-turn-extras {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+.terminal-composer-attach.terminal-pip-toggle.active {
+  background: var(--accent-dim);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  color: var(--accent);
 }
 .terminal-composer .terminal-composer-input {
   min-height: var(--terminal-input-min-height);

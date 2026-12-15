@@ -1,0 +1,458 @@
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { Portal } from "@solidjs/web";
+import { createTerminalTab, getTerminalGroup } from "../terminalSessions";
+import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
+import { IconTerminal } from "./icons";
+import "./TerminalPipOverlay.css";
+
+export type TerminalPipMode = "pip" | "expanded" | "minimized";
+type PipCorner = "br" | "tr" | "bl" | "tl";
+
+const PIP_CORNER_KEY = "nova:cli-pip-corner";
+const PIP_SIZE_KEY = "nova:cli-pip-size";
+const LOGICAL_STAGE_W = 880;
+const LOGICAL_STAGE_H = 544;
+const PIP_HEAD_H = 29;
+const PIP_MARGIN = 14;
+const MIN_PIP_W = 264;
+const MAX_PIP_W = 500;
+const DEFAULT_PIP_W = 340;
+const DEFAULT_PIP_H = 216;
+const NARROW_PANE_THRESHOLD = 620;
+
+function loadPipCorner(): PipCorner {
+  try {
+    const saved = localStorage.getItem(PIP_CORNER_KEY);
+    if (saved === "br" || saved === "tr" || saved === "bl" || saved === "tl") return saved;
+  } catch { /* ignore */ }
+  return "br";
+}
+
+function loadPipSize(): { w: number; h: number } {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PIP_SIZE_KEY) ?? "null") as { w?: number; h?: number } | null;
+    if (raw && typeof raw.w === "number" && typeof raw.h === "number") {
+      return {
+        w: Math.max(MIN_PIP_W, Math.min(MAX_PIP_W, Math.round(raw.w))),
+        h: Math.max(168, Math.min(340, Math.round(raw.h))),
+      };
+    }
+  } catch { /* ignore */ }
+  return { w: DEFAULT_PIP_W, h: DEFAULT_PIP_H };
+}
+
+function IconExpand(props: { size?: number }) {
+  const s = () => props.size ?? 13;
+  return (
+    <svg width={s()} height={s()} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5l-4.5 4.5M2.5 13.5l4.5-4.5" />
+    </svg>
+  );
+}
+
+function IconCollapsePip(props: { size?: number }) {
+  const s = () => props.size ?? 13;
+  return (
+    <svg width={s()} height={s()} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="2" y="2.5" width="12" height="11" rx="2" />
+      <rect x="7.5" y="7.5" width="5" height="4" rx="0.8" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+function IconMinimize(props: { size?: number }) {
+  const s = () => props.size ?? 13;
+  return (
+    <svg width={s()} height={s()} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <path d="M3.5 8h9" />
+    </svg>
+  );
+}
+
+export function TerminalPipOverlay(props: {
+  threadId: string;
+  mode: TerminalPipMode;
+  onModeChange: (mode: TerminalPipMode) => void;
+  cliLabel: string;
+  cwd: string;
+  initCommand?: string;
+  altScreen?: boolean;
+  statusSummary?: string;
+  agentStateLabel?: string;
+  agentStateTone?: TerminalAgentTone;
+  attention?: boolean;
+  fontSize?: number;
+  hostEl: () => HTMLElement | undefined;
+  onTerminalBodyRef?: (el: HTMLDivElement | undefined) => void;
+}) {
+  const [corner, setCorner] = createSignal<PipCorner>(loadPipCorner());
+  const [pipSize, setPipSize] = createSignal(loadPipSize());
+  const [dragPos, setDragPos] = createSignal<{ x: number; y: number } | null>(null);
+  const [hostWidth, setHostWidth] = createSignal(900);
+  const [hostHeight, setHostHeight] = createSignal(640);
+
+  let stopDrag: (() => void) | undefined;
+  onCleanup(() => {
+    stopDrag?.();
+    props.onTerminalBodyRef?.(undefined);
+  });
+
+  // 监测宿主窗格尺寸：窄分屏下点击放大自动升格为窗口级居中大浮层，同时约束画中画不溢出。
+  onSettled(() => {
+    const syncHost = () => {
+      const el = props.hostEl();
+      if (!el) return;
+      if (el.clientWidth > 0) setHostWidth(el.clientWidth);
+      if (el.clientHeight > 0) setHostHeight(el.clientHeight);
+    };
+    syncHost();
+    const el = props.hostEl();
+    if (!el) return;
+    const ro = new ResizeObserver(syncHost);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  // 即使在最小化态进入，也确保底层 PTY 启动，不依赖是否展开画中画。
+  createEffect(
+    () => [props.threadId, props.mode] as const,
+    ([tid, mode]) => {
+      if (mode !== "minimized" || !tid) return;
+      const group = getTerminalGroup(`thread:${tid}`);
+      if (group.tabs().length === 0) {
+        try {
+          createTerminalTab(group, tid, untrack(() => props.cwd), {
+            initCommand: untrack(() => props.initCommand),
+            fontSize: untrack(() => props.fontSize),
+            altScreen: untrack(() => props.altScreen),
+            allowResume: true,
+          });
+        } catch { /* error displayed when opened */ }
+      }
+    },
+  );
+
+  const effectiveSize = createMemo(() => {
+    const maxW = Math.max(220, Math.min(MAX_PIP_W, hostWidth() - PIP_MARGIN * 2));
+    const maxH = Math.max(150, Math.min(340, hostHeight() - PIP_MARGIN * 2));
+    return {
+      w: Math.min(pipSize().w, maxW),
+      h: Math.min(pipSize().h, maxH),
+    };
+  });
+
+  const pipScale = createMemo(() => {
+    const innerW = Math.max(120, effectiveSize().w);
+    const innerH = Math.max(90, effectiveSize().h - PIP_HEAD_H);
+    return Math.min(innerW / LOGICAL_STAGE_W, innerH / LOGICAL_STAGE_H);
+  });
+
+  const cornerCoords = (c: PipCorner, w: number, h: number) => {
+    const hw = hostWidth();
+    const hh = hostHeight();
+    const x = c === "bl" || c === "tl" ? PIP_MARGIN : Math.max(PIP_MARGIN, hw - w - PIP_MARGIN);
+    const y = c === "tl" || c === "tr" ? PIP_MARGIN : Math.max(PIP_MARGIN, hh - h - PIP_MARGIN);
+    return { x, y };
+  };
+
+  const cardStyle = createMemo(() => {
+    const { w, h } = effectiveSize();
+    const pos = dragPos() ?? cornerCoords(corner(), w, h);
+    return {
+      width: `${w}px`,
+      height: `${h}px`,
+      left: `${pos.x}px`,
+      top: `${pos.y}px`,
+    };
+  });
+
+  const startHeaderDrag = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest("button")) return;
+    e.preventDefault();
+    stopDrag?.();
+    const { w, h } = effectiveSize();
+    const origin = cornerCoords(corner(), w, h);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let moved = false;
+    let latest = origin;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!moved && dx * dx + dy * dy < 16) return;
+      moved = true;
+      const nx = Math.max(PIP_MARGIN, Math.min(hostWidth() - w - PIP_MARGIN, origin.x + dx));
+      const ny = Math.max(PIP_MARGIN, Math.min(hostHeight() - h - PIP_MARGIN, origin.y + dy));
+      latest = { x: nx, y: ny };
+      setDragPos(latest);
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      stopDrag = undefined;
+    };
+    const onUp = () => {
+      cleanup();
+      if (moved) {
+        const cx = latest.x + w / 2;
+        const cy = latest.y + h / 2;
+        const nextCorner: PipCorner =
+          cy < hostHeight() / 2
+            ? (cx < hostWidth() / 2 ? "tl" : "tr")
+            : (cx < hostWidth() / 2 ? "bl" : "br");
+        setCorner(nextCorner);
+        try { localStorage.setItem(PIP_CORNER_KEY, nextCorner); } catch { /* ignore */ }
+      }
+      setDragPos(null);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    stopDrag = cleanup;
+  };
+
+  const startCornerResize = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopDrag?.();
+    const c = corner();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startW = effectiveSize().w;
+    const startH = effectiveSize().h;
+    const signX = c === "br" || c === "tr" ? -1 : 1;
+    const signY = c === "br" || c === "bl" ? -1 : 1;
+
+    const onMove = (ev: PointerEvent) => {
+      const nw = Math.max(MIN_PIP_W, Math.min(MAX_PIP_W, Math.round(startW + (ev.clientX - startX) * signX)));
+      const nh = Math.max(168, Math.min(340, Math.round(startH + (ev.clientY - startY) * signY)));
+      setPipSize({ w: nw, h: nh });
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      stopDrag = undefined;
+    };
+    const onUp = () => {
+      cleanup();
+      try { localStorage.setItem(PIP_SIZE_KEY, JSON.stringify(untrack(pipSize))); } catch { /* ignore */ }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    stopDrag = cleanup;
+  };
+
+  const usePortalExpanded = () => hostWidth() < NARROW_PANE_THRESHOLD;
+  const toneClass = () => (props.agentStateTone ? `tone-${props.agentStateTone}` : "");
+
+  const renderExpandedDialog = () => (
+    <div
+      class={["terminal-pip-expanded-backdrop", { "is-portal": usePortalExpanded() }]}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) props.onModeChange("pip");
+      }}
+    >
+      <div
+        class="terminal-pip-expanded-dialog"
+        role="dialog"
+        aria-label={`${props.cliLabel} 终端交互窗口`}
+      >
+        <div class="terminal-pip-expanded-head">
+          <span class="terminal-pip-expanded-title">
+            <span class={["terminal-pip-dot", toneClass()]} aria-hidden="true" />
+            <IconTerminal size={13} />
+            <span>{props.cliLabel}</span>
+          </span>
+          <Show when={props.statusSummary}>
+            <span class="terminal-pip-expanded-summary" title={props.statusSummary}>
+              {props.statusSummary}
+            </span>
+          </Show>
+          <Show when={props.agentStateLabel}>
+            <span class={["terminal-pip-state-chip", toneClass()]}>{props.agentStateLabel}</span>
+          </Show>
+          <div class="terminal-pip-expanded-actions">
+            <button
+              type="button"
+              class="terminal-pip-action-btn"
+              title="缩回右下角画中画小窗"
+              onClick={() => props.onModeChange("pip")}
+            >
+              <IconCollapsePip size={12} />
+              <span>画中画</span>
+            </button>
+            <button
+              type="button"
+              class="terminal-pip-icon-btn"
+              title="最小化为状态胶囊"
+              aria-label="最小化为状态胶囊"
+              onClick={() => props.onModeChange("minimized")}
+            >
+              <IconMinimize size={13} />
+            </button>
+          </div>
+        </div>
+        <div
+          ref={(el) => props.onTerminalBodyRef?.(el)}
+          class="terminal-pip-expanded-body"
+        >
+          <WorkspaceTerminal
+            threadId={props.threadId}
+            cwd={props.cwd}
+            initCommand={props.initCommand}
+            altScreen={props.altScreen}
+            autoFocus
+            freezeFit={false}
+            statusSummary={props.statusSummary}
+            agentStateLabel={props.agentStateLabel}
+            agentStateTone={props.agentStateTone}
+            fontSize={props.fontSize}
+          />
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <>
+      <Show when={props.mode === "minimized"}>
+        <div
+          class={[
+            "terminal-pip-pill",
+            toneClass(),
+            { attention: !!props.attention },
+          ]}
+          role="region"
+          aria-label={`${props.cliLabel} 终端状态`}
+        >
+          <button
+            type="button"
+            class="terminal-pip-pill-main"
+            title={`展开 ${props.cliLabel} 画中画小窗`}
+            onClick={() => props.onModeChange("pip")}
+          >
+            <span class={["terminal-pip-dot", toneClass()]} aria-hidden="true" />
+            <IconTerminal size={13} />
+            <span class="terminal-pip-pill-label">{props.cliLabel}</span>
+            <Show when={props.agentStateLabel}>
+              <span class="terminal-pip-pill-state">· {props.agentStateLabel}</span>
+            </Show>
+          </button>
+          <button
+            type="button"
+            class="terminal-pip-pill-expand"
+            title={`直接放大 ${props.cliLabel} 终端进行操作`}
+            aria-label="放大终端"
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onModeChange("expanded");
+            }}
+          >
+            <IconExpand size={12} />
+          </button>
+        </div>
+      </Show>
+
+      <Show when={props.mode === "pip"}>
+        <section
+          class={[
+            "terminal-pip-card",
+            `corner-${corner()}`,
+            toneClass(),
+            { dragging: dragPos() !== null, attention: !!props.attention },
+          ]}
+          style={cardStyle()}
+          aria-label={`${props.cliLabel} 画中画终端`}
+        >
+          <div
+            class="terminal-pip-resize-grip"
+            title="拖拽调整画中画尺寸"
+            onPointerDown={startCornerResize}
+          />
+          <header
+            class="terminal-pip-head"
+            title="拖动移动位置，松手自动吸附四角"
+            onPointerDown={startHeaderDrag}
+          >
+            <span class={["terminal-pip-dot", toneClass()]} aria-hidden="true" />
+            <span class="terminal-pip-title">{props.cliLabel}</span>
+            <Show when={props.agentStateLabel}>
+              <span class={["terminal-pip-state-chip", toneClass()]}>{props.agentStateLabel}</span>
+            </Show>
+            <div class="terminal-pip-head-actions">
+              <button
+                type="button"
+                class="terminal-pip-icon-btn"
+                title="放大终端并直接操作"
+                aria-label="放大终端"
+                onClick={() => props.onModeChange("expanded")}
+              >
+                <IconExpand size={12} />
+              </button>
+              <button
+                type="button"
+                class="terminal-pip-icon-btn"
+                title="最小化为状态胶囊"
+                aria-label="最小化画中画"
+                onClick={() => props.onModeChange("minimized")}
+              >
+                <IconMinimize size={12} />
+              </button>
+            </div>
+          </header>
+          <div class="terminal-pip-viewport">
+            <div
+              class="terminal-pip-stage"
+              style={{ transform: `scale(${pipScale().toFixed(4)})` }}
+            >
+              <WorkspaceTerminal
+                threadId={props.threadId}
+                cwd={props.cwd}
+                initCommand={props.initCommand}
+                altScreen={props.altScreen}
+                autoFocus={false}
+                freezeFit
+                hideStatus
+                statusSummary={props.statusSummary}
+                agentStateLabel={props.agentStateLabel}
+                agentStateTone={props.agentStateTone}
+                fontSize={props.fontSize}
+              />
+            </div>
+            <div
+              class="terminal-pip-click-shield"
+              role="button"
+              tabindex={0}
+              title={`点击放大 ${props.cliLabel} 终端进行操作`}
+              aria-label={`点击放大 ${props.cliLabel} 终端`}
+              onClick={() => props.onModeChange("expanded")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  props.onModeChange("expanded");
+                }
+              }}
+            >
+              <span class="terminal-pip-hover-cta">
+                <IconExpand size={12} />
+                <span>点击放大操作</span>
+              </span>
+            </div>
+          </div>
+        </section>
+      </Show>
+
+      <Show when={props.mode === "expanded"}>
+        <Show when={usePortalExpanded()} fallback={renderExpandedDialog()}>
+          <Portal>{renderExpandedDialog()}</Portal>
+        </Show>
+      </Show>
+    </>
+  );
+}

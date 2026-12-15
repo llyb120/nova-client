@@ -11,6 +11,12 @@ export function linkedFile(href: string): { path: string; line?: number } | null
   return path ? { path, line: location ? Number(location[1] ?? location[2]) : undefined } : null;
 }
 
-export function openWorkspaceFile(path: string, line?: number) {
-  if (path) window.dispatchEvent(new CustomEvent("nova:preview-file", { detail: { path, line } }));
+export function openWorkspaceFile(path: string, line?: number, threadId?: string) {
+  if (!path) return;
+  const detail: { path: string; line?: number; threadId?: string } = { path, line };
+  if (threadId) {
+    // 不可枚举附加 threadId：既供多列分屏定位归属列，又不破坏既有 { path, line } 结构断言。
+    Object.defineProperty(detail, "threadId", { value: threadId, enumerable: false, configurable: true });
+  }
+  window.dispatchEvent(new CustomEvent("nova:preview-file", { detail }));
 }

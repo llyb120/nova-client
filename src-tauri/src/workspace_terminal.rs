@@ -1,5 +1,6 @@
 //! Main-webview-only interactive PTYs, retained while the workspace is hidden.
 pub(crate) mod codex;
+pub(crate) mod devin;
 use crate::antigravity::accounts::{terminal_account_home, terminal_cli_dir};
 use crate::AppState;
 use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -1097,6 +1098,39 @@ pub struct AgySwarmState {
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct AgyProcessLocation {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyProcessItem {
+    pub id: String,
+    pub step_index: u64,
+    /// `"thought"` | `"tool"` | `"note"`
+    pub item_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub title: String,
+    /// `"in_progress"` | `"completed"` | `"failed"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<AgyProcessLocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct AgyTurn {
     pub index: usize,
     pub prompt: String,
@@ -1115,6 +1149,14 @@ pub struct AgyTurn {
     pub asks: Vec<AgyAskBlock>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_tasks: Vec<AgyBackgroundTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_items: Vec<AgyProcessItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
 }
 
 /// Antigravity CLI `title` 状态回调子模式（`nova --agy-state-sink`）：
@@ -2679,6 +2721,248 @@ fn is_agy_terminal_step_status(status: &str) -> bool {
     )
 }
 
+pub(crate) fn truncate_cli_preview(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+pub(crate) fn unquote_cli_arg(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+            if let Ok(inner) = serde_json::from_str::<String>(trimmed) {
+                let inner_trimmed = inner.trim();
+                return (!inner_trimmed.is_empty()).then(|| inner_trimmed.to_string());
+            }
+        }
+        return Some(trimmed.to_string());
+    }
+    if val.is_number() || val.is_boolean() {
+        return Some(val.to_string());
+    }
+    None
+}
+
+fn cli_path_basename(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+fn cli_arg_u64(args: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        let v = &args[*key];
+        if let Some(n) = v.as_u64() {
+            return Some(n);
+        }
+        if let Some(s) = unquote_cli_arg(v) {
+            if let Ok(n) = s.parse::<u64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn cli_arg_str(args: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = unquote_cli_arg(&args[*key]) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+pub(crate) fn classify_cli_tool_call(
+    raw_name: &str,
+    raw_args: &serde_json::Value,
+) -> (String, String, Vec<AgyProcessLocation>, Option<String>) {
+    let parsed_str;
+    let args = if raw_args.is_object() {
+        raw_args
+    } else if let Some(s) = raw_args.as_str() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+            parsed_str = v;
+            &parsed_str
+        } else {
+            raw_args
+        }
+    } else {
+        raw_args
+    };
+
+    let short_name = raw_name
+        .trim()
+        .rsplit_once(':')
+        .map(|(_, tail)| tail)
+        .unwrap_or(raw_name.trim());
+    let lower = short_name.to_ascii_lowercase();
+
+    let path = cli_arg_str(
+        args,
+        &[
+            "Path",
+            "path",
+            "AbsolutePath",
+            "file_path",
+            "filePath",
+            "TargetFile",
+            "DirectoryPath",
+            "SearchPath",
+        ],
+    );
+    let line = cli_arg_u64(args, &["StartLine", "start_line", "line", "Line"]);
+    let mut locations = Vec::new();
+    if let Some(ref p) = path {
+        if !p.contains('\n') && p.len() < 400 {
+            locations.push(AgyProcessLocation {
+                path: p.clone(),
+                line,
+            });
+        }
+    }
+
+    let summary_arg = cli_arg_str(args, &["toolSummary", "summary", "Description", "description"]);
+    let cmd_arg = cli_arg_str(args, &["CommandLine", "command", "cmd"]);
+    let query_arg = cli_arg_str(args, &["query", "Query", "Pattern", "pattern"]);
+    let url_arg = cli_arg_str(args, &["url", "Url", "URL"]);
+
+    let (kind, title) = if matches!(
+        lower.as_str(),
+        "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "read" | "read_resource"
+    ) {
+        let target = path.as_deref().map(cli_path_basename).unwrap_or(short_name);
+        ("read".to_string(), format!("读取 {target}"))
+    } else if matches!(
+        lower.as_str(),
+        "edit_file"
+            | "write_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "apply_patch"
+            | "str_replace"
+            | "edit"
+            | "write"
+    ) {
+        let target = path.as_deref().map(cli_path_basename).unwrap_or(short_name);
+        let verb = if lower.contains("write") { "写入" } else { "编辑" };
+        ("edit".to_string(), format!("{verb} {target}"))
+    } else if matches!(
+        lower.as_str(),
+        "run_command" | "bash" | "shell" | "exec" | "exec_command" | "commandexecution"
+    ) {
+        let desc = summary_arg
+            .as_deref()
+            .or(cmd_arg.as_deref())
+            .unwrap_or(short_name);
+        ("execute".to_string(), format!("执行 {}", truncate_cli_preview(desc, 96)))
+    } else if matches!(
+        lower.as_str(),
+        "grep_search" | "find_by_name" | "list_dir" | "search_web" | "websearch" | "grep" | "glob" | "find"
+    ) {
+        let q = query_arg
+            .as_deref()
+            .or_else(|| path.as_deref().map(cli_path_basename))
+            .unwrap_or(short_name);
+        let verb = if lower.contains("web") {
+            "搜索网页"
+        } else if lower.contains("list") {
+            "浏览目录"
+        } else {
+            "搜索"
+        };
+        ("search".to_string(), format!("{verb} {}", truncate_cli_preview(q, 80)))
+    } else if lower.contains("fetch") || url_arg.is_some() {
+        let target = url_arg.as_deref().unwrap_or(short_name);
+        ("fetch".to_string(), format!("访问 {}", truncate_cli_preview(target, 80)))
+    } else if lower.contains("subagent") || lower.contains("swarm") || lower.contains("agent") {
+        let role = cli_arg_str(args, &["Role", "role", "name", "action", "brief"]);
+        let title = match role {
+            Some(r) => format!("{short_name}: {}", truncate_cli_preview(&r, 72)),
+            None => short_name.to_string(),
+        };
+        ("think".to_string(), title)
+    } else {
+        let extra = summary_arg
+            .as_deref()
+            .or(cmd_arg.as_deref())
+            .or(query_arg.as_deref())
+            .or_else(|| path.as_deref().map(cli_path_basename));
+        let title = match extra {
+            Some(detail) => format!("{short_name}: {}", truncate_cli_preview(detail, 76)),
+            None => short_name.to_string(),
+        };
+        ("other".to_string(), title)
+    };
+
+    let input_preview = if let Some(cmd) = cmd_arg {
+        Some(truncate_cli_preview(&cmd, 1200))
+    } else if let Some(p) = path {
+        Some(match line {
+            Some(l) => format!("{p}:{l}"),
+            None => p,
+        })
+    } else if let Some(q) = query_arg {
+        Some(truncate_cli_preview(&q, 1200))
+    } else if args.is_object() && !args.as_object().is_some_and(|m| m.is_empty()) {
+        serde_json::to_string_pretty(args)
+            .ok()
+            .map(|s| truncate_cli_preview(&s, 1200))
+    } else if let Some(s) = raw_args.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(truncate_cli_preview(s, 1200))
+    } else {
+        None
+    };
+
+    (kind, title, locations, input_preview)
+}
+
+fn parse_agy_step_duration_ms(raw_content: &str) -> Option<i64> {
+    let mut created: Option<i64> = None;
+    let mut completed: Option<i64> = None;
+    for line in raw_content.lines().take(6) {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Created At:") {
+            let ms = parse_rfc3339_ms(Some(rest.trim()));
+            if ms > 0 {
+                created = Some(ms);
+            }
+        } else if let Some(rest) = t.strip_prefix("Completed At:") {
+            let ms = parse_rfc3339_ms(Some(rest.trim()));
+            if ms > 0 {
+                completed = Some(ms);
+            }
+        }
+    }
+    match (created, completed) {
+        (Some(s), Some(e)) if e >= s => Some(e - s),
+        _ => None,
+    }
+}
+
+fn settle_inflight_process_items(turn: &mut AgyTurn, target_status: &str) {
+    for item in &mut turn.process_items {
+        if item.item_type == "tool" && item.status.as_deref() == Some("in_progress") {
+            item.status = Some(target_status.to_string());
+        }
+    }
+}
+
 fn read_agy_transcript_turns_with_signals(
     transcript_path: &Path,
     include_aux: bool,
@@ -2688,6 +2972,7 @@ fn read_agy_transcript_turns_with_signals(
     };
     let mut turns: Vec<AgyTurn> = Vec::new();
     let mut pending_tool_calls: usize = 0;
+    let mut inflight_tool_indices: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
     for (line_idx, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
         if !include_aux
             && !line.contains("\"USER_INPUT\"")
@@ -2702,6 +2987,7 @@ fn read_agy_transcript_turns_with_signals(
         let source = val["source"].as_str().unwrap_or("");
         if step_type == "USER_INPUT" && source == "USER_EXPLICIT" {
             pending_tool_calls = 0;
+            inflight_tool_indices.clear();
             let raw = val["content"].as_str().unwrap_or("");
             let (prompt, images) = parse_agy_user_input_content(raw);
             if prompt.trim().is_empty() && images.is_empty() {
@@ -2709,6 +2995,7 @@ fn read_agy_transcript_turns_with_signals(
             }
             if include_aux {
                 if let Some(prev) = turns.last_mut() {
+                    settle_inflight_process_items(prev, "completed");
                     for ask in &mut prev.asks {
                         if ask.status == AgyAskStatus::Pending {
                             ask.status = AgyAskStatus::Cancelled;
@@ -2721,17 +3008,18 @@ fn read_agy_transcript_turns_with_signals(
                 prompt,
                 images: if include_aux { images } else { Vec::new() },
                 prompt_timestamp: parse_rfc3339_ms(val["created_at"].as_str()),
-                response: None,
-                response_timestamp: None,
-                model: None,
-                responses: Vec::new(),
-                asks: Vec::new(),
-                background_tasks: Vec::new(),
+                ..Default::default()
             });
             continue;
         }
         if step_type == "ERROR_MESSAGE" {
             pending_tool_calls = 0;
+            inflight_tool_indices.clear();
+            if include_aux {
+                if let Some(last) = turns.last_mut() {
+                    settle_inflight_process_items(last, "failed");
+                }
+            }
             continue;
         }
         if step_type == "SYSTEM_MESSAGE" {
@@ -2749,11 +3037,54 @@ fn read_agy_transcript_turns_with_signals(
         }
         if step_type == "PLANNER_RESPONSE" && source == "MODEL" {
             let step_index = val["step_index"].as_u64().unwrap_or(line_idx as u64);
+            let ts = parse_rfc3339_ms(val["created_at"].as_str());
+            let step_ts = (ts > 0).then_some(ts);
             if include_aux {
+                inflight_tool_indices.clear();
                 if let Some(last) = turns.last_mut() {
+                    settle_inflight_process_items(last, "completed");
                     for ask in &mut last.asks {
                         if ask.step_index < step_index && ask.status == AgyAskStatus::Pending {
                             ask.status = AgyAskStatus::Answered;
+                        }
+                    }
+                    if let Some(n) = val["input_tokens"]
+                        .as_u64()
+                        .or_else(|| val["usage"]["input_tokens"].as_u64())
+                    {
+                        last.input_tokens = Some(last.input_tokens.unwrap_or(0).saturating_add(n));
+                    }
+                    if let Some(n) = val["output_tokens"]
+                        .as_u64()
+                        .or_else(|| val["usage"]["output_tokens"].as_u64())
+                    {
+                        last.output_tokens = Some(last.output_tokens.unwrap_or(0).saturating_add(n));
+                    }
+                    if let Some(n) = val["cache_read_tokens"]
+                        .as_u64()
+                        .or_else(|| val["usage"]["cache_read_tokens"].as_u64())
+                    {
+                        last.cache_read_tokens = Some(last.cache_read_tokens.unwrap_or(0).saturating_add(n));
+                    }
+                    if let Some(thinking) = val["thinking"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let thought_id = format!("thought:{step_index}");
+                        let text = truncate_cli_preview(thinking, 4000);
+                        if let Some(existing) = last.process_items.iter_mut().find(|p| p.id == thought_id) {
+                            existing.title = text;
+                        } else {
+                            last.process_items.push(AgyProcessItem {
+                                id: thought_id,
+                                step_index,
+                                item_type: "thought".into(),
+                                kind: None,
+                                title: text,
+                                status: None,
+                                locations: Vec::new(),
+                                input_preview: None,
+                                output_preview: None,
+                                timestamp: step_ts,
+                                duration_ms: None,
+                            });
                         }
                     }
                 }
@@ -2786,14 +3117,37 @@ fn read_agy_transcript_turns_with_signals(
                             Some((call_idx, questions))
                         })
                         .collect();
-                    if !ask_calls.is_empty() {
+                    if ask_calls.is_empty() {
+                        if let Some(mid_text) = val["content"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let note_id = format!("note:{step_index}");
+                            let text = truncate_cli_preview(mid_text, 2000);
+                            if !last.process_items.iter().any(|p| p.id == note_id) {
+                                last.process_items.push(AgyProcessItem {
+                                    id: note_id,
+                                    step_index,
+                                    item_type: "note".into(),
+                                    kind: None,
+                                    title: text,
+                                    status: None,
+                                    locations: Vec::new(),
+                                    input_preview: None,
+                                    output_preview: None,
+                                    timestamp: step_ts,
+                                    duration_ms: None,
+                                });
+                            }
+                        }
+                    } else {
                         let preamble = val["content"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
-                        let ts = parse_rfc3339_ms(val["created_at"].as_str());
-                        let timestamp = (ts > 0).then_some(ts);
+                        let timestamp = step_ts;
                         let multi_call = ask_calls.len() > 1;
                         for (call_idx, questions) in ask_calls {
                             let id = if multi_call {
@@ -2820,6 +3174,39 @@ fn read_agy_transcript_turns_with_signals(
                             }
                         }
                     }
+                    for (call_idx, tc) in calls.iter().enumerate() {
+                        let Some(name) = tc["name"].as_str().filter(|s| !s.trim().is_empty()) else {
+                            continue;
+                        };
+                        if is_ask_question_tool_name(name) {
+                            continue;
+                        }
+                        let raw_args = if !tc["args"].is_null() {
+                            &tc["args"]
+                        } else {
+                            &tc["arguments"]
+                        };
+                        let (kind, title, locations, input_preview) =
+                            classify_cli_tool_call(name, raw_args);
+                        let item_id = format!("tool:{step_index}:{call_idx}");
+                        let pos = last.process_items.len();
+                        last.process_items.push(AgyProcessItem {
+                            id: item_id,
+                            step_index,
+                            item_type: "tool".into(),
+                            kind: Some(kind),
+                            title,
+                            status: Some("in_progress".into()),
+                            locations,
+                            input_preview,
+                            output_preview: None,
+                            timestamp: step_ts,
+                            duration_ms: None,
+                        });
+                        if !is_swarm_wait_tool_name(name) {
+                            inflight_tool_indices.push_back(pos);
+                        }
+                    }
                 }
             }
             if has_tool_calls {
@@ -2833,8 +3220,7 @@ fn read_agy_transcript_turns_with_signals(
                 continue;
             };
             if let Some(last) = turns.last_mut() {
-                let ts = parse_rfc3339_ms(val["created_at"].as_str());
-                let resp_ts = (ts > 0).then_some(ts);
+                let resp_ts = step_ts;
                 let model = val["model"]
                     .as_str()
                     .map(str::trim)
@@ -2901,6 +3287,42 @@ fn read_agy_transcript_turns_with_signals(
             let is_bg_task_start = bg_task_start.is_some();
             if is_agy_terminal_step_status(&status_str) || is_bg_task_start {
                 pending_tool_calls = pending_tool_calls.saturating_sub(1);
+            }
+            if let Some(last) = turns.last_mut() {
+                if let Some(&tool_pos) = inflight_tool_indices.front() {
+                    if let Some(proc_item) = last.process_items.get_mut(tool_pos) {
+                        let is_failed = matches!(
+                            status_str.as_str(),
+                            "ERROR"
+                                | "FAILED"
+                                | "CANCELED"
+                                | "CANCELLED"
+                                | "CORTEX_STEP_STATUS_ERROR"
+                                | "CORTEX_STEP_STATUS_CANCELED"
+                                | "CORTEX_STEP_STATUS_CANCELLED"
+                        );
+                        let is_terminal = is_agy_terminal_step_status(&status_str) || is_bg_task_start;
+                        proc_item.status = Some(
+                            if is_failed {
+                                "failed"
+                            } else if is_terminal {
+                                "completed"
+                            } else {
+                                "in_progress"
+                            }
+                            .into(),
+                        );
+                        if let Some(dur) = parse_agy_step_duration_ms(raw_content) {
+                            proc_item.duration_ms = Some(dur);
+                        }
+                        if !cleaned.trim().is_empty() {
+                            proc_item.output_preview = Some(truncate_cli_preview(&cleaned, 2400));
+                        }
+                        if is_terminal {
+                            inflight_tool_indices.pop_front();
+                        }
+                    }
+                }
             }
             if let Some(bg_task) = bg_task_start {
                 if let Some(last) = turns.last_mut() {
@@ -2994,14 +3416,8 @@ fn merge_agy_transcript_and_history(
             .map(|p| AgyTurn {
                 index: p.index,
                 prompt: p.text,
-                images: Vec::new(),
                 prompt_timestamp: p.timestamp,
-                response: None,
-                response_timestamp: None,
-                model: None,
-                responses: Vec::new(),
-                asks: Vec::new(),
-                background_tasks: Vec::new(),
+                ..Default::default()
             })
             .collect();
     }
@@ -3036,14 +3452,8 @@ fn merge_agy_transcript_and_history(
         turns.push(AgyTurn {
             index: turns.len() + 1,
             prompt: p.text,
-            images: Vec::new(),
             prompt_timestamp: p.timestamp,
-            response: None,
-            response_timestamp: None,
-            model: None,
-            responses: Vec::new(),
-            asks: Vec::new(),
-            background_tasks: Vec::new(),
+            ..Default::default()
         });
     }
     turns
@@ -3790,14 +4200,8 @@ fn read_devin_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
             turns.push(AgyTurn {
                 index: turns.len() + 1,
                 prompt,
-                images: Vec::new(),
                 prompt_timestamp: parse_rfc3339_ms(step["timestamp"].as_str()),
-                response: None,
-                response_timestamp: None,
-                model: None,
-                responses: Vec::new(),
-                asks: Vec::new(),
-                background_tasks: Vec::new(),
+                ..Default::default()
             });
             continue;
         }
@@ -3876,6 +4280,50 @@ fn read_devin_transcript_turns(transcript_path: &Path) -> Vec<AgyTurn> {
                             timestamp,
                         });
                     }
+                }
+                let step_ts_raw = parse_rfc3339_ms(step["timestamp"].as_str());
+                let step_ts = (step_ts_raw > 0).then_some(step_ts_raw);
+                for (call_idx, tc) in calls.iter().enumerate() {
+                    let Some(name) = tc["function_name"]
+                        .as_str()
+                        .or_else(|| tc["name"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    else {
+                        continue;
+                    };
+                    if is_devin_ask_tool_name(name) {
+                        continue;
+                    }
+                    let raw_args = if !tc["arguments"].is_null() {
+                        &tc["arguments"]
+                    } else {
+                        &tc["args"]
+                    };
+                    let (kind, title, locations, input_preview) =
+                        classify_cli_tool_call(name, raw_args);
+                    let call_id = tc["tool_call_id"].as_str().unwrap_or("");
+                    let obs = (!call_id.is_empty())
+                        .then(|| obs_by_id.get(call_id))
+                        .flatten();
+                    last.process_items.push(AgyProcessItem {
+                        id: if call_id.is_empty() {
+                            format!("devin-tool:{step_index}:{call_idx}")
+                        } else {
+                            call_id.to_string()
+                        },
+                        step_index,
+                        item_type: "tool".into(),
+                        kind: Some(kind),
+                        title,
+                        status: Some(if obs.is_some() { "completed" } else { "in_progress" }.into()),
+                        locations,
+                        input_preview,
+                        output_preview: obs
+                            .map(|s| truncate_cli_preview(s, 2400))
+                            .filter(|s| !s.is_empty()),
+                        timestamp: step_ts,
+                        duration_ms: None,
+                    });
                 }
             }
             if has_tool_calls {
@@ -4308,14 +4756,8 @@ impl DevinWireTracker {
                     self.turns.push(AgyTurn {
                         index: self.turns.len() + 1,
                         prompt: trimmed.to_string(),
-                        images: Vec::new(),
                         prompt_timestamp: prompt_ts,
-                        response: None,
-                        response_timestamp: None,
-                        model: None,
-                        responses: Vec::new(),
-                        asks: Vec::new(),
-                        background_tasks: Vec::new(),
+                        ..Default::default()
                     });
                     delta.turns_changed = true;
                 }
@@ -4428,6 +4870,41 @@ impl DevinWireTracker {
                 self.session_persisted = true;
                 self.active_anon_msg_step = None;
                 self.active_user_msg_id = None;
+                let raw_thought = extract_devin_wire_content_text(&update_obj["content"]);
+                if !raw_thought.is_empty() {
+                    if let Some(turn) = self.turns.last_mut() {
+                        if let Some(last_proc) = turn
+                            .process_items
+                            .last_mut()
+                            .filter(|p| p.item_type == "thought")
+                        {
+                            if last_proc.title.chars().count() < 4000 {
+                                last_proc.title.push_str(&raw_thought);
+                                if last_proc.title.chars().count() > 4000 {
+                                    last_proc.title = truncate_cli_preview(&last_proc.title, 4000);
+                                }
+                                delta.turns_changed = true;
+                            }
+                        } else {
+                            let step = self.next_step_index;
+                            self.next_step_index = self.next_step_index.saturating_add(1);
+                            turn.process_items.push(AgyProcessItem {
+                                id: format!("devin-thought:{step}"),
+                                step_index: step,
+                                item_type: "thought".into(),
+                                kind: None,
+                                title: truncate_cli_preview(&raw_thought, 4000),
+                                status: None,
+                                locations: Vec::new(),
+                                input_preview: None,
+                                output_preview: None,
+                                timestamp: self.session_ready.then(crate::threads::now_ms),
+                                duration_ms: None,
+                            });
+                            delta.turns_changed = true;
+                        }
+                    }
+                }
                 if self.session_ready && !self.phase.is_some_and(AgyAgentPhase::is_running) {
                     self.set_phase(AgyAgentPhase::Working, &mut delta);
                 }
@@ -4528,19 +5005,86 @@ impl DevinWireTracker {
                             self.set_phase(AgyAgentPhase::Working, &mut delta);
                         }
                     }
-                } else if self.session_ready {
-                    match status.as_deref() {
-                        Some("in_progress") => {
-                            self.set_phase(AgyAgentPhase::ToolUse, &mut delta);
-                        }
-                        Some("completed" | "failed" | "cancelled" | "canceled") => {
-                            if self.phase == Some(AgyAgentPhase::Reviewing) {
-                                self.set_phase(AgyAgentPhase::Working, &mut delta);
+                } else {
+                    if let Some(turn) = self.turns.last_mut() {
+                        let proc_id = if !tool_call_id.is_empty() {
+                            format!("devin-tool:{tool_call_id}")
+                        } else {
+                            let step = self.next_step_index;
+                            self.next_step_index = self.next_step_index.saturating_add(1);
+                            format!("devin-tool:{step}")
+                        };
+                        let (kind, classified_title, locations, input_preview) =
+                            classify_cli_tool_call(tool_name, &update_obj["rawInput"]);
+                        let explicit_title = update_obj["title"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| truncate_cli_preview(s, 110));
+                        let proc_status = match status.as_deref() {
+                            Some("completed") => "completed",
+                            Some("failed" | "cancelled" | "canceled") => "failed",
+                            _ => "in_progress",
+                        };
+                        let raw_out = {
+                            let primary = extract_devin_wire_content_text(&update_obj["rawOutput"]);
+                            if !primary.trim().is_empty() {
+                                primary
+                            } else {
+                                extract_devin_wire_content_text(&update_obj["content"])
                             }
+                        };
+                        let out_preview = (!raw_out.trim().is_empty())
+                            .then(|| truncate_cli_preview(&raw_out, 2400));
+                        if let Some(existing) = turn.process_items.iter_mut().find(|p| p.id == proc_id) {
+                            existing.status = Some(proc_status.into());
+                            if let Some(t) = explicit_title {
+                                existing.title = t;
+                            } else if !classified_title.is_empty() && existing.title.is_empty() {
+                                existing.title = classified_title;
+                            }
+                            if !locations.is_empty() && existing.locations.is_empty() {
+                                existing.locations = locations;
+                            }
+                            if input_preview.is_some() && existing.input_preview.is_none() {
+                                existing.input_preview = input_preview;
+                            }
+                            if out_preview.is_some() {
+                                existing.output_preview = out_preview;
+                            }
+                        } else {
+                            let step = self.next_step_index;
+                            self.next_step_index = self.next_step_index.saturating_add(1);
+                            turn.process_items.push(AgyProcessItem {
+                                id: proc_id,
+                                step_index: step,
+                                item_type: "tool".into(),
+                                kind: Some(kind),
+                                title: explicit_title.unwrap_or(classified_title),
+                                status: Some(proc_status.into()),
+                                locations,
+                                input_preview,
+                                output_preview: out_preview,
+                                timestamp: self.session_ready.then(crate::threads::now_ms),
+                                duration_ms: None,
+                            });
                         }
-                        _ => {
-                            if self.phase != Some(AgyAgentPhase::Reviewing) {
+                        delta.turns_changed = true;
+                    }
+                    if self.session_ready {
+                        match status.as_deref() {
+                            Some("in_progress") => {
                                 self.set_phase(AgyAgentPhase::ToolUse, &mut delta);
+                            }
+                            Some("completed" | "failed" | "cancelled" | "canceled") => {
+                                if self.phase == Some(AgyAgentPhase::Reviewing) {
+                                    self.set_phase(AgyAgentPhase::Working, &mut delta);
+                                }
+                            }
+                            _ => {
+                                if self.phase != Some(AgyAgentPhase::Reviewing) {
+                                    self.set_phase(AgyAgentPhase::ToolUse, &mut delta);
+                                }
                             }
                         }
                     }
@@ -8246,6 +8790,7 @@ fn build_handoff_terminal_config(
     match source_cfg {
         Some(cfg) if cfg.mode == crate::settings::TerminalMenuMode::Command => {
             crate::threads::TerminalSessionConfig {
+                menu_item_id: cfg.menu_item_id.clone(),
                 mode: crate::settings::TerminalMenuMode::Command,
                 bypass_permissions: cfg.bypass_permissions,
                 model: String::new(),
@@ -8258,6 +8803,7 @@ fn build_handoff_terminal_config(
             }
         }
         Some(cfg) => crate::threads::TerminalSessionConfig {
+            menu_item_id: cfg.menu_item_id.clone(),
             mode: crate::settings::TerminalMenuMode::Antigravity,
             bypass_permissions: cfg.bypass_permissions,
             model: cfg.model.trim().to_string(),
@@ -8269,6 +8815,7 @@ fn build_handoff_terminal_config(
             args: Vec::new(),
         },
         None => crate::threads::TerminalSessionConfig {
+            menu_item_id: None,
             mode: crate::settings::TerminalMenuMode::Antigravity,
             bypass_permissions: true,
             model: String::new(),
@@ -8731,6 +9278,58 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             ensure_attachment_extension("shot.jpg", "image/png"),
             "shot.jpg"
         );
+    }
+
+    #[test]
+    fn read_agy_transcript_turns_extracts_live_process_items_and_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_id = "33333333-3333-4333-8333-333333333333";
+        let logs_dir = dir
+            .path()
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript_full.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-26T06:00:00Z\",\"content\":\"<USER_REQUEST>\\n检查并运行测试\\n</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-26T06:00:01Z\",\"model\":\"gemini-4-neon-high\",\"thinking\":\"先读主模块\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":350,\"cache_read_tokens\":400},\"tool_calls\":[{\"id\":\"tc-1\",\"name\":\"read_file\",\"arguments\":{\"Path\":\"D:/repo/src/main.rs\",\"StartLine\":10}}]}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"TOOL_RESULT\",\"created_at\":\"2026-11-26T06:00:02Z\",\"tool_call_id\":\"tc-1\",\"content\":\"fn main() {}\"}\n",
+                "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-26T06:00:03Z\",\"model\":\"gemini-4-neon-high\",\"tool_calls\":[{\"id\":\"tc-2\",\"name\":\"run_command\",\"arguments\":{\"CommandLine\":\"cargo test\"}}]}\n"
+            ),
+        )
+        .unwrap();
+
+        let (full_turns, _) = read_agy_transcript_turns_with_signals(&transcript, true);
+        assert_eq!(full_turns.len(), 1);
+        let t = &full_turns[0];
+        assert_eq!(t.input_tokens, Some(1200));
+        assert_eq!(t.output_tokens, Some(350));
+        assert_eq!(t.cache_read_tokens, Some(400));
+        assert!(t.process_items.iter().any(|p| p.item_type == "thought" && p.title.contains("先读主模块")));
+        let read_item = t
+            .process_items
+            .iter()
+            .find(|p| p.kind.as_deref() == Some("read"))
+            .expect("read tool item");
+        assert_eq!(read_item.status.as_deref(), Some("completed"));
+        assert_eq!(read_item.locations.len(), 1);
+        assert_eq!(read_item.locations[0].path, "D:/repo/src/main.rs");
+        assert_eq!(read_item.locations[0].line, Some(10));
+        let cmd_item = t
+            .process_items
+            .iter()
+            .find(|p| p.kind.as_deref() == Some("execute"))
+            .expect("execute tool item");
+        assert_eq!(cmd_item.status.as_deref(), Some("in_progress"));
+
+        // Search/handoff mode (include_aux = false) keeps process_items empty for lightweight indexing.
+        let (light_turns, _) = read_agy_transcript_turns_with_signals(&transcript, false);
+        assert_eq!(light_turns.len(), 1);
+        assert!(light_turns[0].process_items.is_empty());
     }
 
     #[test]
@@ -10321,18 +10920,13 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                     timestamp: Some(1500),
                 }],
                 background_tasks: Vec::new(),
+                ..Default::default()
             },
             AgyTurn {
                 index: 2,
                 prompt: "继续写单测".into(),
-                images: Vec::new(),
                 prompt_timestamp: 3000,
-                response: None,
-                response_timestamp: None,
-                model: None,
-                responses: Vec::new(),
-                asks: Vec::new(),
-                background_tasks: Vec::new(),
+                ..Default::default()
             },
         ];
 
@@ -10367,6 +10961,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         assert_eq!(handoff_thread_title("   "), "Antigravity · 接力");
 
         let src_cfg = crate::threads::TerminalSessionConfig {
+            menu_item_id: Some("menu-agy".into()),
             mode: crate::settings::TerminalMenuMode::Antigravity,
             bypass_permissions: false,
             model: "gemini-3".into(),
@@ -10378,6 +10973,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             args: Vec::new(),
         };
         let next_cfg = build_handoff_terminal_config(Some(&src_cfg), dst_acc.clone());
+        assert_eq!(next_cfg.menu_item_id.as_deref(), Some("menu-agy"));
         assert_eq!(next_cfg.mode, crate::settings::TerminalMenuMode::Antigravity);
         assert!(!next_cfg.bypass_permissions);
         assert_eq!(next_cfg.model, "gemini-3");
@@ -10431,6 +11027,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                     }],
                     asks: Vec::new(),
                     background_tasks: Vec::new(),
+                    ..Default::default()
                 }
             })
             .collect();
@@ -11502,23 +12099,19 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                     make_task("c/task-52", "52", "Timer: 20s, Prompt: check build", 1_000),
                     make_task("c/task-146", "146", "npx.cmd vite --config old", 2_000),
                 ],
+                ..Default::default()
             },
             AgyTurn {
                 index: 2,
                 prompt: "重启预览".into(),
-                images: Vec::new(),
                 prompt_timestamp: 3_000,
-                response: None,
-                response_timestamp: None,
-                model: None,
-                responses: Vec::new(),
-                asks: Vec::new(),
                 background_tasks: vec![make_task(
                     "c/task-161",
                     "161",
                     "npx.cmd vite --config web",
                     5_000,
                 )],
+                ..Default::default()
             },
         ];
 
@@ -11552,6 +12145,7 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                 make_task("c/task-1", "1", "npm run dev", 1_000),
                 make_task("c/task-2", "2", "Timer: 10s, Prompt: ping", 9_000),
             ],
+            ..Default::default()
         }];
         reconcile_agy_turns_with_live_task_count(&mut timer_later, Some(1));
         assert!(timer_later[0].background_tasks[0].running);

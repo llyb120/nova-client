@@ -209,7 +209,6 @@ const PRESETS: &[Preset] = &[
     preset("server-support", "server support", "", false),
     preset("local-codex", "本地 Codex", "", false),
     preset("local-claude-code", "本地 Claude Code", "", false),
-    preset("devin", "Devin（本地 API）", "", false),
     preset("codebuddy", "CodeBuddy", "", false),
     preset("commandcode", "Command Code", "https://api.commandcode.ai/provider/v1", false),
     preset("opendesign", "OpenDesign", "https://amr-link.open-design.ai/v1", false),
@@ -252,17 +251,14 @@ pub(crate) fn login_status(preset: &str, nova_root: &Path) -> Result<(), String>
 pub(crate) async fn login_start(preset: &str, site: &str) -> Result<Value, String> {
     match preset {
         "codebuddy" => super::codebuddy_provider::login_start(site).await,
-        "devin" => super::devin_provider::login_start().await,
         _ => Err("该服务商暂不支持在 Nova 里登录".into()),
     }
 }
 
 /// 网页登录轮询：完成并保存后返回 true。
-/// pasted：Devin 未自动收到回调时，用户粘贴的跳转地址。
-pub(crate) async fn login_poll(preset: &str, site: &str, state: &str, pasted: Option<&str>, nova_root: &Path) -> Result<bool, String> {
+pub(crate) async fn login_poll(preset: &str, site: &str, state: &str, _pasted: Option<&str>, nova_root: &Path) -> Result<bool, String> {
     match preset {
         "codebuddy" => super::codebuddy_provider::login_poll(nova_root, site, state).await,
-        "devin" => super::devin_provider::login_poll(nova_root, state, pasted).await,
         _ => Err("该服务商暂不支持在 Nova 里登录".into()),
     }
 }
@@ -272,7 +268,6 @@ fn local_source(preset: &str) -> Option<&str> {
         "server-support" => Some("server-support"),
         "local-codex" => Some("codex"),
         "local-claude-code" => Some("claude-code"),
-        "devin" => Some("devin"),
         "codebuddy" => Some("codebuddy"),
         _ => None,
     }
@@ -292,8 +287,6 @@ fn resolve_local(provider: &Value, source: &str, env: &std::collections::HashMap
         }
         json!({ "name": "server support", "api": DEFAULT_API,
             "relayServer": server, "options": { "baseURL": format!("{server}/cc"), "apiKey": token }, "models": {} })
-    } else if source == "devin" {
-        super::devin_provider::load(nova_root, env)?
     } else if source == "codebuddy" {
         super::codebuddy_provider::load(nova_root, env)?
     } else {
@@ -329,7 +322,7 @@ fn resolve_local(provider: &Value, source: &str, env: &std::collections::HashMap
             if let Some(model) = model.as_object_mut() { model.remove("localModel"); }
         }
     }
-    if matches!(source, "devin" | "codebuddy") { local["api"] = json!(source); }
+    if source == "codebuddy" { local["api"] = json!(source); }
     super::config::resolve_config_env(&local, env)
 }
 
@@ -360,7 +353,10 @@ pub(crate) fn expand(config: &mut Value, nova_root: &Path) {
         return;
     };
     // Retired subscription configs must not fall through to the generic HTTP transport.
-    providers.retain(|_, provider| provider["preset"] != "antigravity" && provider["api"] != "antigravity");
+    providers.retain(|_, provider| {
+        !matches!(provider["preset"].as_str(), Some("antigravity" | "devin"))
+            && !matches!(provider["api"].as_str(), Some("antigravity" | "devin"))
+    });
     let cache = read_cache(nova_root);
     let env = super::config::process_env();
     for (id, provider) in providers.iter_mut() {
@@ -533,9 +529,7 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
             continue;
         }
         let mut team_meta: Option<(String, String, String)> = None;
-        let result = if preset.id == "devin" {
-            super::devin_provider::models(&provider["options"], force).await
-        } else if preset.id == "codebuddy" {
+        let result = if preset.id == "codebuddy" {
             super::codebuddy_provider::models(&provider["options"], force).await
         } else if preset.id == "server-support" {
             match fetch_team_models(
@@ -1563,17 +1557,23 @@ mod tests {
     }
 
     #[test]
-    fn retired_antigravity_provider_is_not_a_generic_http_provider() {
+    fn retired_antigravity_and_devin_providers_are_not_generic_http_providers() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!super::list().as_array().unwrap().iter().any(|p| p["id"] == "antigravity"));
+        let list = super::list();
+        assert!(!list.as_array().unwrap().iter().any(|p| p["id"] == "antigravity"));
+        assert!(!list.as_array().unwrap().iter().any(|p| p["id"] == "devin"));
         let mut cfg = json!({"provider": {
-            "old": {"preset":"antigravity", "api":"openai-completions", "models":{"m":{}}},
-            "old-protocol": {"api":"antigravity"},
-            "antigravity": {"api":"openai-completions", "models":{"custom":{}}}
+            "old-agy": {"preset":"antigravity", "api":"openai-completions", "models":{"m":{}}},
+            "old-agy-protocol": {"api":"antigravity"},
+            "old-devin": {"preset":"devin", "api":"openai-completions", "models":{"m":{}}},
+            "old-devin-protocol": {"api":"devin"},
+            "antigravity": {"api":"openai-completions", "models":{"custom":{}}},
+            "devin": {"api":"openai-completions", "models":{"custom":{}}}
         }});
         super::expand(&mut cfg, dir.path());
-        assert_eq!(cfg["provider"].as_object().unwrap().len(), 1);
+        assert_eq!(cfg["provider"].as_object().unwrap().len(), 2);
         assert!(cfg["provider"]["antigravity"]["models"]["custom"].is_object());
+        assert!(cfg["provider"]["devin"]["models"]["custom"].is_object());
     }
 
     #[test]
@@ -1599,41 +1599,38 @@ mod tests {
 
     #[test]
     fn local_cli_apis_use_native_transport_and_cli_model_limits() {
-        for source in ["devin", "codebuddy"] {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::create_dir(dir.path().join("devin")).unwrap();
-            std::fs::write(dir.path().join("devin/credentials.toml"), "windsurf_api_key = 'native-key'\n").unwrap();
-            let path = dir.path().to_string_lossy().to_string();
-            let env = std::collections::HashMap::from([
-                ("APPDATA".into(), path.clone()), ("XDG_CONFIG_HOME".into(), path.clone()),
-                ("HOME".into(), path.clone()), ("USERPROFILE".into(), path.clone()),
-                ("CODEBUDDY_CONFIG_DIR".into(), path), ("CODEBUDDY_AUTH_TOKEN".into(), "native-key".into()),
-            ]);
-            let list = json!({ "data": [{ "id": "gpt-5-5-high", "name": "GPT-5.5 High Thinking",
-                "context_length": 272000, "top_provider": { "max_completion_tokens": 128000 }, "reasoning_options": [] }] });
-            let catalog = json!({ "openai": { "npm": "@ai-sdk/openai", "models": {
-                "gpt-5-5-high": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }] }
-            } } });
-            let models = convert(&list, None, Some(&catalog), source);
-            let raw = json!({ "provider": { (source): { "preset": source, "options": { "apiKey": "stale-key" }, "models": models } } });
-            let mut local = resolve_local(&raw["provider"][source], source, &env, dir.path()).unwrap();
-            local["models"] = raw["provider"][source]["models"].clone();
-            let config = json!({ "provider": { (source): local } });
-            let resolved = super::super::config::resolve_model(&config, Some(&format!("{source}/gpt-5-5-high")), &Default::default()).unwrap();
-            assert!(resolved.model.base_url.starts_with("https://"));
-            assert_eq!(resolved.model.api, source);
-            assert!(!resolved.api_key.is_empty());
-            assert_ne!(resolved.api_key, "stale-key");
-            if source == "codebuddy" { assert!(resolved.model.requires_reasoning_content); }
-            assert_eq!(resolved.model.context_window, 272000);
-            assert_eq!(resolved.model.max_output_tokens, 128000);
-            assert!(!resolved.model.supports_reasoning_effort);
-            assert!(!resolved.model.supports_thinking_toggle);
-            assert!(config["provider"][source]["models"]["gpt-5-5-high"].get("variants").is_none());
-            assert_eq!(super::list().as_array().unwrap().iter().find(|p| p["id"] == source).unwrap()["local"], true);
-            assert_eq!(resolved.api_key, "native-key");
-            assert!(!dir.path().join("runtime").exists(), "native loading must not unpack or launch Node");
-        }
+        let source = "codebuddy";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().to_string();
+        let env = std::collections::HashMap::from([
+            ("APPDATA".into(), path.clone()), ("XDG_CONFIG_HOME".into(), path.clone()),
+            ("HOME".into(), path.clone()), ("USERPROFILE".into(), path.clone()),
+            ("CODEBUDDY_CONFIG_DIR".into(), path), ("CODEBUDDY_AUTH_TOKEN".into(), "native-key".into()),
+        ]);
+        let list = json!({ "data": [{ "id": "gpt-5-5-high", "name": "GPT-5.5 High Thinking",
+            "context_length": 272000, "top_provider": { "max_completion_tokens": 128000 }, "reasoning_options": [] }] });
+        let catalog = json!({ "openai": { "npm": "@ai-sdk/openai", "models": {
+            "gpt-5-5-high": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }] }
+        } } });
+        let models = convert(&list, None, Some(&catalog), source);
+        let raw = json!({ "provider": { (source): { "preset": source, "options": { "apiKey": "stale-key" }, "models": models } } });
+        let mut local = resolve_local(&raw["provider"][source], source, &env, dir.path()).unwrap();
+        local["models"] = raw["provider"][source]["models"].clone();
+        let config = json!({ "provider": { (source): local } });
+        let resolved = super::super::config::resolve_model(&config, Some(&format!("{source}/gpt-5-5-high")), &Default::default()).unwrap();
+        assert!(resolved.model.base_url.starts_with("https://"));
+        assert_eq!(resolved.model.api, source);
+        assert!(!resolved.api_key.is_empty());
+        assert_ne!(resolved.api_key, "stale-key");
+        assert!(resolved.model.requires_reasoning_content);
+        assert_eq!(resolved.model.context_window, 272000);
+        assert_eq!(resolved.model.max_output_tokens, 128000);
+        assert!(!resolved.model.supports_reasoning_effort);
+        assert!(!resolved.model.supports_thinking_toggle);
+        assert!(config["provider"][source]["models"]["gpt-5-5-high"].get("variants").is_none());
+        assert_eq!(super::list().as_array().unwrap().iter().find(|p| p["id"] == source).unwrap()["local"], true);
+        assert_eq!(resolved.api_key, "native-key");
+        assert!(!dir.path().join("runtime").exists(), "native loading must not unpack or launch Node");
     }
 
     #[test]

@@ -559,7 +559,7 @@ export function TerminalComposer(props: {
     }
     if (!props.agy) return "草稿不会自动执行；核对后点击发送，内容可能作为命令执行";
     if (props.waitingAsk) {
-      return `${cliLabel()} 正在等待上方提问的回答，请在世界线卡片中选择或前往右侧终端响应`;
+      return `${cliLabel()} 正在等待上方提问的回答，请在卡片中选择或放大终端窗口响应`;
     }
     if (queuedCount() > 0 && props.running && props.supportsSteer) {
       return props.swarmParked
@@ -607,7 +607,7 @@ export function TerminalComposer(props: {
                 <button
                   type="button"
                   class="terminal-swarm-action"
-                  title="在右侧终端打开 /agents 查看或按 K 终止单个蜂群成员"
+                  title="放大终端并打开 /agents 查看或按 K 终止单个蜂群成员"
                   onClick={() => props.onManageSwarmAgents?.()}
                 >
                   管理
@@ -617,7 +617,7 @@ export function TerminalComposer(props: {
                 <button
                   type="button"
                   class="terminal-swarm-action"
-                  title="在右侧终端打开/关闭蜂群看板（Alt+S）"
+                  title="放大终端并打开/关闭蜂群看板（Alt+S）"
                   onClick={() => props.onToggleSwarmBoard?.()}
                 >
                   <IconTerminal size={12} />看板
@@ -716,7 +716,7 @@ export function TerminalComposer(props: {
                       <button
                         type="button"
                         class="background-tasks-stop"
-                        title="在右侧终端打开 /tasks 查看或停止后台任务"
+                        title="放大终端并打开 /tasks 查看或停止后台任务"
                         aria-label={`在终端管理后台任务 ${task.shortId}`}
                         onClick={() => props.onOpenTasks?.()}
                       >
@@ -829,7 +829,7 @@ export function TerminalComposer(props: {
               !props.agy
                 ? "终端草稿 · 核对后点击发送"
                 : props.waitingAsk
-                  ? `${cliLabel()} 正在等待上方提问的回答，请在世界线卡片或右侧终端响应`
+                  ? `${cliLabel()} 正在等待上方提问的回答，请在卡片中作答或放大终端响应`
                   : props.running
                     ? props.swarmParked
                       ? "蜂群成员后台执行中…输入并回车加入队列；输入为空时回车可直接发给协调者"

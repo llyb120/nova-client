@@ -9,8 +9,8 @@ const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.Scri
 function mount({ save = async () => "chosen.zip", invoke = async () => {} } = {}) {
   const state = { currentId: "original" }, calls = [], notices = [];
   const signal = value => [() => value, next => { value = next; }];
-  const ui = new Function("createSignal", "state", "save", "api", "message", `${compiled}; return { exportSession, exportBusy };`)(
-    signal, state, save,
+  const ui = new Function("createSignal", "state", "threadId", "isStarlinkActive", "save", "api", "message", `${compiled}; return { exportSession, exportBusy };`)(
+    signal, state, () => state.currentId, () => false, save,
     { exportThreadDiagnostics: async (...args) => { calls.push(args); await invoke(...args); } },
     async (...args) => { notices.push(args); },
   );

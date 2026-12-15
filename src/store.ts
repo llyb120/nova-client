@@ -62,7 +62,7 @@ import type {
 } from "./types";
 import { ALL_AGENT_KINDS, isSupportedAgentKind, SCENES, type ModelTarget, type SceneKey, type SceneModels } from "./types";
 export { ALL_AGENT_KINDS } from "./types";
-import { isScratch, scratchParent } from "./utils";
+import { isScratch, resolveTerminalMenuId, scratchParent } from "./utils";
 import { taskChains } from "./taskChains";
 import { latestFireStage } from "./threadDisplay";
 import { buildEasyPrompt, buildIntegrateModelPrompt, buildPlanPrompt, buildSetupImagePrompt, buildGenerateImagePrompt } from "./builtinPrompts";
@@ -377,23 +377,87 @@ export function setTheme(theme: ThemePref) {
   persistThemeToBackend(effective);
 }
 
+export interface PaneThreadView {
+  id: string;
+  items: Item[];
+  plan: PlanEntry[] | null;
+  proposedPlan: string | null;
+  cwd: string;
+  title: string;
+  agentKind: AgentKind;
+  model: string;
+  mode: string;
+  reasoningEffort: string;
+  teamSkills: string[];
+  roamingPeer: string | null;
+  loadingThread: boolean;
+  threadLoadError: string | null;
+  liveUsage: LiveUsage | null;
+}
+
+/** 分屏中「非焦点但可见」列的实时会话视图；焦点列始终保留在顶层 state 上兼容既有订阅。 */
+export const [paneThreads, setPaneThreads] = createStore<Record<string, PaneThreadView>>({});
+const [paneExpanded, setPaneExpanded] = createStore<Record<string, Record<string, boolean>>>({});
+
+/** 供多列 ChatView / Composer 使用的统一响应式视图读取器。 */
+export function createThreadViewAccessor(threadId: () => string) {
+  const isCurrent = () => threadId() === state.currentId;
+  const bg = () => paneThreads[threadId()];
+  const meta = () => state.threads.find((t) => t.id === threadId());
+  return {
+    id: threadId,
+    isCurrent,
+    items: (): Item[] => (isCurrent() ? state.items : (bg()?.items ?? [])),
+    plan: (): PlanEntry[] | null => (isCurrent() ? state.plan : (bg()?.plan ?? null)),
+    proposedPlan: (): string | null => (isCurrent() ? state.proposedPlan : (bg()?.proposedPlan ?? null)),
+    cwd: (): string => (isCurrent() ? state.cwd : (bg()?.cwd ?? meta()?.cwd ?? "")),
+    title: (): string => (isCurrent() ? state.title : (bg()?.title ?? meta()?.title ?? "")),
+    agentKind: (): AgentKind => (isCurrent() ? state.agentKind : (bg()?.agentKind ?? meta()?.agentKind ?? "lyra")),
+    model: (): string => (isCurrent() ? state.model : (bg()?.model ?? meta()?.model ?? "")),
+    mode: (): string => (isCurrent() ? state.mode : (bg()?.mode ?? "")),
+    reasoningEffort: (): string => (isCurrent() ? state.reasoningEffort : (bg()?.reasoningEffort ?? "")),
+    teamSkills: (): string[] => (isCurrent() ? state.teamSkills : (bg()?.teamSkills ?? meta()?.teamSkills ?? [])),
+    roamingPeer: (): string | null => (isCurrent() ? state.roamingPeer : (bg()?.roamingPeer ?? null)),
+    loadingThread: (): boolean => (isCurrent() ? state.loadingThread : (bg()?.loadingThread ?? false)),
+    threadLoadError: (): string | null => (isCurrent() ? state.threadLoadError : (bg()?.threadLoadError ?? null)),
+    liveUsage: (): LiveUsage | null => (isCurrent() ? state.liveUsage : (bg()?.liveUsage ?? null)),
+  };
+}
+
+export function threadCwdOf(threadId: string | null | undefined): string {
+  if (!threadId || threadId === state.currentId) return state.cwd;
+  return paneThreads[threadId]?.cwd ?? state.threads.find((t) => t.id === threadId)?.cwd ?? state.cwd;
+}
+
 /**
  * 详情展开状态放在 store 而非组件本地：
  * 流式更新会重建分组对象导致组件重挂载，本地 signal 会丢失（手动展开被收起）
  */
-export function isExpanded(key: number | string, fallback = false): boolean {
+export function isExpanded(key: number | string, fallback = false, threadId?: string | null): boolean {
   // 必须无条件读取 state.expanded[k] 来建立 Solid 响应式订阅：
   // hasOwnProperty 之类的存在性检查不会被 Solid 跟踪，首次赋值新 key 时组件不会重渲染，
   // 表现为「首次点击展不开 / 展开后收不回」。读取值后再判断 undefined 区分未设置与显式 false。
-  const v = state.expanded[String(key)];
+  const k = String(key);
+  if (threadId && threadId !== state.currentId) {
+    const v = paneExpanded[threadId]?.[k];
+    return v === undefined ? fallback : !!v;
+  }
+  const v = state.expanded[k];
   return v === undefined ? fallback : !!v;
 }
 
 /** 会话搜索点击命中后，由 ChatView 滚到对应消息并高亮关键词。 */
 export const [searchReveal, setSearchReveal] = createSignal<{ threadId: string; itemId: number; query: string } | null>(null);
 
-export function toggleExpanded(key: number | string, value?: boolean) {
+export function toggleExpanded(key: number | string, value?: boolean, threadId?: string | null) {
   const k = String(key);
+  if (threadId && threadId !== state.currentId) {
+    setPaneExpanded(s => {
+      if (!s[threadId]) s[threadId] = {};
+      s[threadId][k] = value ?? !s[threadId][k];
+    });
+    return;
+  }
   setState(s => { s.expanded[k] = value ?? !s.expanded[k]; });
 }
 
@@ -1139,6 +1203,16 @@ export function openNewSession(quote = "") {
     // 临时目录不复用：否则多次「新会话」会把互不相关的任务堆在同一个临时目录里。
     const freshScratch = isScratch(cwd);
     const agentKind = meta?.terminalThread ? lastUsed.agentKind() : state.agentKind;
+    const terminalMenuId = meta?.terminalThread
+      ? resolveTerminalMenuId(
+          {
+            terminalThread: meta.terminalThread,
+            terminalConfig: meta.terminalConfig ?? threadSnapshots.get(id)?.terminalConfig ?? null,
+            title: meta.title || state.title,
+          },
+          state.settings?.terminalMenuItems,
+        )
+      : undefined;
     const seed: PendingNewSessionSeed = {
       cwd: freshScratch ? "" : cwd,
       agentKind,
@@ -1148,6 +1222,7 @@ export function openNewSession(quote = "") {
       roam: null,
       freshScratch,
       quote: quote.trim(),
+      terminalMenuId,
     };
     if (meta?.roamingRole === "guest" && state.roamingPeer) {
       seed.roam = { peerToken: state.roamingPeer, folder: state.cwd };
@@ -1269,15 +1344,239 @@ let lastActivityReport = 0;
 /** 活动上报节流窗口：鼠标移动等高频事件最多每 5 秒上报一次，足够后端判断空闲 */
 const ACTIVITY_REPORT_MS = 5000;
 
+/** 当前窗口所有可见分屏列正在展示的 threadId（含焦点列与非焦点列）。 */
+const visiblePaneThreadIds = new Set<string>();
+const paneLoadRequests = new Map<string, number>();
+
+export function isThreadVisibleInAnyPane(threadId: string | null | undefined): boolean {
+  if (!threadId) return false;
+  return threadId === state.currentId || visiblePaneThreadIds.has(threadId);
+}
+
+function visibleThreadIdsForReport(primaryId: string | null = state.currentId): string[] | undefined {
+  const all = new Set<string>();
+  if (primaryId && !isPendingThreadId(primaryId)) all.add(primaryId);
+  for (const id of visiblePaneThreadIds) {
+    if (id && !isPendingThreadId(id)) all.add(id);
+  }
+  // 单列模式或无额外分屏时不传第二个参数，保持与既有单列调用及测试桩签名完全一致。
+  if (all.size === 0) return undefined;
+  if (all.size === 1 && primaryId && all.has(primaryId)) return undefined;
+  return [...all];
+}
+
+function buildPaneViewFromThread(thread: Thread, loadingThread = false): PaneThreadView {
+  return {
+    id: thread.id,
+    items: thread.items,
+    plan: (thread.plan as PlanEntry[] | null) ?? null,
+    proposedPlan: recoverProposedPlan(thread),
+    cwd: thread.cwd,
+    title: thread.title,
+    agentKind: thread.agentKind,
+    model: thread.model ?? "",
+    mode: thread.mode ?? "",
+    reasoningEffort: thread.reasoningEffort ?? "",
+    teamSkills: thread.teamSkills ?? [],
+    roamingPeer: thread.roamingRole === "guest" ? thread.roamingPeer ?? null : null,
+    loadingThread,
+    threadLoadError: null,
+    liveUsage: state.running[thread.id] ? (liveUsageByThread.get(thread.id) ?? null) : null,
+  };
+}
+
+function stashCurrentStateToPane(id: string) {
+  if (!id || state.currentId !== id || state.loadingThread || state.threadLoadError) return;
+  const view: PaneThreadView = {
+    id,
+    items: snapshot(state.items),
+    plan: state.plan ? snapshot(state.plan) : null,
+    proposedPlan: state.proposedPlan,
+    cwd: state.cwd,
+    title: state.title,
+    agentKind: state.agentKind,
+    model: state.model,
+    mode: state.mode,
+    reasoningEffort: state.reasoningEffort,
+    teamSkills: [...state.teamSkills],
+    roamingPeer: state.roamingPeer,
+    loadingThread: false,
+    threadLoadError: null,
+    liveUsage: state.liveUsage,
+  };
+  const expandedCopy = { ...snapshot(state.expanded) };
+  setPaneThreads(s => { s[id] = view; });
+  setPaneExpanded(s => { s[id] = expandedCopy; });
+}
+
+function savePaneThreadSnapshot(id: string) {
+  const view = paneThreads[id];
+  if (!view || view.loadingThread || view.threadLoadError || staleThreadSnapshots.has(id)) return;
+  const base = threadSnapshots.peek(id);
+  if (!base) return;
+  rememberThreadSnapshot({
+    ...base,
+    title: view.title,
+    cwd: view.cwd,
+    agentKind: view.agentKind,
+    model: view.model || null,
+    mode: view.mode || null,
+    reasoningEffort: view.reasoningEffort || null,
+    teamSkills: [...view.teamSkills],
+    items: snapshot(view.items),
+    plan: view.plan ? snapshot(view.plan) : null,
+  });
+}
+
+async function hydrateBackgroundPaneThread(id: string, forceReload = false) {
+  if (!id || isPendingThreadId(id) || id === state.currentId) return;
+  const meta = state.threads.find((t) => t.id === id);
+  // 终端/CLI 会话由 TerminalSessionView 自行轮询 transcript，无需拉取 Lyra items。
+  if (meta?.terminalThread) return;
+  const existing = paneThreads[id];
+  if (existing && !existing.loadingThread && !existing.threadLoadError && !forceReload && !staleThreadSnapshots.has(id)) {
+    return;
+  }
+  const req = (paneLoadRequests.get(id) ?? 0) + 1;
+  paneLoadRequests.set(id, req);
+
+  const cached = !forceReload ? getThreadSnapshot(id) : undefined;
+  const paneStaleCache = !!cached && (cached.subagent || staleThreadSnapshots.has(id) || !!state.running[id]);
+  if (cached && !paneStaleCache) {
+    streamSeqByThread.delete(id);
+    setPaneThreads(s => { s[id] = buildPaneViewFromThread(cached, false); });
+    if (!cached.terminalThread) {
+      const roamingPeer = cached.roamingRole === "guest" ? cached.roamingPeer ?? null : null;
+      if (roamingPeer) ensurePeerModels(roamingPeer);
+      else void ensureModelOptions(cached.agentKind);
+    }
+    return;
+  }
+
+  if (!existing || forceReload) {
+    setPaneThreads(s => {
+      s[id] = {
+        id,
+        items: [],
+        plan: null,
+        proposedPlan: null,
+        cwd: meta?.cwd ?? "",
+        title: meta?.title ?? "",
+        agentKind: meta?.agentKind ?? "lyra",
+        model: meta?.model ?? "",
+        mode: "",
+        reasoningEffort: "",
+        teamSkills: meta?.teamSkills ?? [],
+        roamingPeer: null,
+        loadingThread: true,
+        threadLoadError: null,
+        liveUsage: state.running[id] ? (liveUsageByThread.get(id) ?? null) : null,
+      };
+    });
+  }
+
+  try {
+    const t = await api.getThreadView(id);
+    if (paneLoadRequests.get(id) !== req || !visiblePaneThreadIds.has(id)) return;
+    rememberThreadSnapshot(t);
+    if (t.terminalThread) {
+      setPaneThreads(s => { delete s[id]; });
+      return;
+    }
+    if (state.currentId === id) {
+      // 加载期间该列刚被聚焦：直接交接给顶层 state。
+      if (state.loadingThread) showThreadSnapshot(t, false, true);
+      setPaneThreads(s => { delete s[id]; });
+      return;
+    }
+    streamSeqByThread.delete(id);
+    setPaneThreads(s => {
+      const prev = s[id];
+      if (prev && prev.items.length > 0 && !prev.loadingThread) {
+        reconcile(t.items, "id")(prev.items);
+        Object.assign(prev, buildPaneViewFromThread({ ...t, items: prev.items }, false));
+      } else {
+        s[id] = buildPaneViewFromThread(t, false);
+      }
+    });
+    const roamingPeer = t.roamingRole === "guest" ? t.roamingPeer ?? null : null;
+    if (roamingPeer) ensurePeerModels(roamingPeer);
+    else void ensureModelOptions(t.agentKind);
+  } catch (error) {
+    if (paneLoadRequests.get(id) !== req || !visiblePaneThreadIds.has(id) || state.currentId === id) return;
+    const reason = (error instanceof Error ? error.message : String(error)) || "未知错误";
+    setPaneThreads(s => {
+      if (s[id]) {
+        s[id].loadingThread = false;
+        s[id].threadLoadError = reason;
+      }
+    });
+  }
+}
+
+export function reloadPaneThread(id: string) {
+  if (!id) return;
+  if (id === state.currentId) {
+    void openThread(id);
+    return;
+  }
+  void hydrateBackgroundPaneThread(id, true);
+}
+
 /**
- * 上报一次用户活动（最近操作时间 + 当前打开的会话），供后端静默升级判断空闲与恢复会话。
- * force=true 用于会话切换等关键时刻立即上报，确保后端记录的「当前会话」始终最新。
+ * 同步当前窗口所有分屏列的可见会话集合：
+ * - 上报给后端以同时推送多个可见列的流式事件；
+ * - 为非焦点可见列加载并维护独立实时视图；
+ * - 卸载已关闭/切走列的内存视图并回存 LRU 快照。
+ */
+export function syncVisiblePaneThreads(visibleIds: readonly string[]) {
+  const next = new Set(visibleIds.filter((id) => !!id && !isPendingThreadId(id)));
+  let changed = next.size !== visiblePaneThreadIds.size;
+  if (!changed) {
+    for (const id of next) {
+      if (!visiblePaneThreadIds.has(id)) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  const removed: string[] = [];
+  for (const id of visiblePaneThreadIds) {
+    if (!next.has(id)) removed.push(id);
+  }
+  visiblePaneThreadIds.clear();
+  for (const id of next) visiblePaneThreadIds.add(id);
+
+  if (removed.length > 0) {
+    flushPendingPaneDeltas();
+    for (const id of removed) {
+      if (id === state.currentId) continue;
+      savePaneThreadSnapshot(id);
+      if (state.running[id] && threadSnapshots.has(id)) staleThreadSnapshots.add(id);
+      paneLoadRequests.delete(id);
+      setPaneThreads(s => { delete s[id]; });
+      setPaneExpanded(s => { delete s[id]; });
+    }
+  }
+
+  if (changed) reportActivity(true);
+
+  for (const id of next) {
+    if (id === state.currentId) continue;
+    void hydrateBackgroundPaneThread(id);
+  }
+}
+
+/**
+ * 上报一次用户活动（最近操作时间 + 当前打开的会话 + 所有可见分屏列），供后端静默升级与多屏推流判定。
+ * force=true 用于会话切换等关键时刻立即上报，确保后端记录的可见会话始终最新。
  */
 export function reportActivity(force = false) {
   const now = Date.now();
   if (!force && now - lastActivityReport < ACTIVITY_REPORT_MS) return;
   lastActivityReport = now;
-  void api.reportActivity(state.currentId).catch(() => {
+  const visible = visibleThreadIdsForReport(state.currentId);
+  void (visible ? api.reportActivity(state.currentId, visible) : api.reportActivity(state.currentId)).catch(() => {
     // 上报失败仅影响静默升级判定，不打断使用
   });
 }
@@ -1522,31 +1821,38 @@ export function setPromptQueuedThreads(ids: ReadonlySet<string>) {
 const historyLoads = new Map<string, Promise<void>>();
 
 /** Hydrate display placeholders without letting an old request overwrite live updates or a new branch. */
-export async function ensureHistoryItems(ids?: number[]) {
-  const id = state.currentId;
+export async function ensureHistoryItems(ids?: number[], targetThreadId?: string) {
+  const id = targetThreadId ?? state.currentId;
   if (!id) return;
-  const request = openThreadRequest;
+  const isCurrentTarget = id === state.currentId;
+  if (!isCurrentTarget && !paneThreads[id]) return;
+  const request = isCurrentTarget ? openThreadRequest : (paneLoadRequests.get(id) ?? 0);
   const wanted = ids ? new Set(ids) : undefined;
-  const deferred = snapshot(state.items).filter(item => item.deferred && (!wanted || wanted.has(item.id)));
+  const sourceItems = isCurrentTarget ? snapshot(state.items) : snapshot(paneThreads[id]!.items);
+  const deferred = sourceItems.filter(item => item.deferred && (!wanted || wanted.has(item.id)));
   for (let offset = 0; offset < deferred.length; offset += 256) {
-    if (state.currentId !== id || request !== openThreadRequest) return;
+    if (isCurrentTarget ? (state.currentId !== id || request !== openThreadRequest) : (!paneThreads[id] || (paneLoadRequests.get(id) ?? 0) !== request)) {
+      return;
+    }
     const page = deferred.slice(offset, offset + 256);
     const key = `${id}:${request}:${page.map(item => item.id).join(",")}`;
     let pending = historyLoads.get(key);
     if (!pending) {
       pending = (async () => {
         const loaded = await api.getThreadItems(id, page.map(item => item.id));
-        if (state.currentId !== id || request !== openThreadRequest) return;
+        const stillCurrent = id === state.currentId;
+        if (isCurrentTarget ? (!stillCurrent || request !== openThreadRequest) : (!paneThreads[id] && !stillCurrent)) return;
         const originals = new Map(page.map(item => [item.id, item]));
         const found = new Set(loaded.map(item => item.id));
         if (page.some(item => !found.has(item.id))) {
           // History was truncated/restored while the page was in flight.
           staleThreadSnapshots.add(id);
-          await openThread(id);
+          if (stillCurrent) await openThread(id);
+          else await hydrateBackgroundPaneThread(id, true);
           return;
         }
         flush(() => {
-          const current = snapshot(state.items);
+          const current = stillCurrent ? snapshot(state.items) : snapshot(paneThreads[id]!.items);
           const positions = new Map(current.map((item, index) => [item.id, index]));
           const replacements = new Map<number, Item>();
           for (const item of loaded) {
@@ -1555,9 +1861,16 @@ export async function ensureHistoryItems(ids?: number[]) {
             replacements.set(item.id, item);
           }
           // Replace identity so closed group caches/layouts invalidate, too.
-          if (replacements.size) setState(s => { s.items = current.map(item => replacements.get(item.id) ?? item); });
+          if (replacements.size) {
+            if (stillCurrent) {
+              setState(s => { s.items = current.map(item => replacements.get(item.id) ?? item); });
+            } else if (paneThreads[id]) {
+              setPaneThreads(s => { if (s[id]) s[id].items = current.map(item => replacements.get(item.id) ?? item); });
+            }
+          }
         });
-        rememberCurrentThreadSnapshot();
+        if (stillCurrent) rememberCurrentThreadSnapshot();
+        else savePaneThreadSnapshot(id);
       })().finally(() => historyLoads.delete(key));
       historyLoads.set(key, pending);
     }
@@ -1574,11 +1887,71 @@ export async function openThread(id: string) {
   const previousId = state.currentId;
   if (switching && !switchTraceStart) markThreadSwitchStart();
   flushPendingStreamUpdates();
+  flushPendingPaneDeltas();
+
+  // 分屏场景：若要切换的会话已经在另一列实时渲染，直接做无闪烁交接（零清屏、零丢流）。
+  const promotedPane = switching ? paneThreads[id] : undefined;
+  const canPromotePane = !!(promotedPane && !promotedPane.loadingThread && !promotedPane.threadLoadError);
+  const keepPreviousLive = !!(switching && previousId && visiblePaneThreadIds.has(previousId));
+
   if (switching) {
     rememberCurrentThreadSnapshot();
-    if (previousId && state.running[previousId] && threadSnapshots.has(previousId)) {
+    if (keepPreviousLive) {
+      stashCurrentStateToPane(previousId!);
+    } else if (previousId && state.running[previousId] && threadSnapshots.has(previousId)) {
       staleThreadSnapshots.add(previousId);
     }
+  }
+
+  if (canPromotePane && promotedPane) {
+    const restoredExpanded = paneExpanded[id] ? { ...snapshot(paneExpanded[id]) } : {};
+    const promotedItems = snapshot(promotedPane.items);
+    const promotedPlan = promotedPane.plan ? snapshot(promotedPane.plan) : null;
+    const promotedMeta = {
+      proposedPlan: promotedPane.proposedPlan,
+      cwd: promotedPane.cwd,
+      title: promotedPane.title,
+      agentKind: promotedPane.agentKind,
+      model: promotedPane.model,
+      mode: promotedPane.mode,
+      reasoningEffort: promotedPane.reasoningEffort,
+      teamSkills: [...promotedPane.teamSkills],
+      roamingPeer: promotedPane.roamingPeer,
+      liveUsage: state.running[id] ? (liveUsageByThread.get(id) ?? promotedPane.liveUsage) : null,
+    };
+    discardPendingStreamUpdates();
+    flush(() => {
+      setState(s => {
+        s.expanded = restoredExpanded;
+        s.items = promotedItems;
+        Object.assign(s, {
+          currentId: id,
+          plan: promotedPlan,
+          proposedPlan: promotedMeta.proposedPlan,
+          cwd: promotedMeta.cwd,
+          title: promotedMeta.title,
+          agentKind: promotedMeta.agentKind,
+          model: promotedMeta.model,
+          mode: promotedMeta.mode,
+          reasoningEffort: promotedMeta.reasoningEffort,
+          teamSkills: promotedMeta.teamSkills,
+          roamingPeer: promotedMeta.roamingPeer,
+          loadingThread: false,
+          threadLoadError: null,
+          liveUsage: promotedMeta.liveUsage,
+        });
+      });
+      setPaneThreads(s => { delete s[id]; });
+      setPaneExpanded(s => { delete s[id]; });
+    });
+    const visible = visibleThreadIdsForReport(id);
+    await (visible ? api.reportActivity(id, visible) : api.reportActivity(id)).catch(() => {});
+    lastActivityReport = Date.now();
+    if (request !== openThreadRequest || state.currentId !== id) return;
+    if (lostStreamOps.has(id)) {
+      void resyncFinishedTurn(id);
+    }
+    return;
   }
 
   const cached = getThreadSnapshot(id);
@@ -1641,7 +2014,8 @@ export async function openThread(id: string) {
   try {
     // 先接通前台推流再取快照，避免工具在快照之后、active_thread 切换之前完成而漏报。
     // 缓存仍在 await 前显示；只让后台校准等待这次交接。
-    await api.reportActivity(id);
+    const visible = visibleThreadIdsForReport(id);
+    await (visible ? api.reportActivity(id, visible) : api.reportActivity(id));
     traceThreadSwitch(id, "reportActivity 返回");
     lastActivityReport = Date.now();
     if (request !== openThreadRequest) return;
@@ -1723,7 +2097,9 @@ export function closeThread() {
   ++openThreadRequest;
   flushPendingStreamUpdates();
   rememberCurrentThreadSnapshot();
-  if (previousId && state.running[previousId] && threadSnapshots.has(previousId)) {
+  if (previousId && visiblePaneThreadIds.has(previousId)) {
+    stashCurrentStateToPane(previousId);
+  } else if (previousId && state.running[previousId] && threadSnapshots.has(previousId)) {
     staleThreadSnapshots.add(previousId);
   }
   discardPendingStreamUpdates();
@@ -1838,6 +2214,7 @@ export async function createTerminalThread(
   const isCli = isAgy || isDevin || isCodex;
   const supportsDelegate = isAgy || isCodex;
   const terminalConfig: TerminalSessionConfig | null = !preset ? null : isAgy ? {
+    menuItemId: preset.id,
     mode: "antigravity",
     bypassPermissions: preset.bypassPermissions !== false,
     model: (preset.model ?? "").trim(),
@@ -1847,6 +2224,7 @@ export async function createTerminalThread(
     shell: "",
     args: [],
   } : isDevin ? {
+    menuItemId: preset.id,
     mode: "devin",
     bypassPermissions: preset.bypassPermissions !== false,
     model: (preset.model ?? "").trim(),
@@ -1854,6 +2232,7 @@ export async function createTerminalThread(
     shell: "",
     args: [],
   } : isCodex ? {
+    menuItemId: preset.id,
     mode: "codex",
     bypassPermissions: preset.bypassPermissions !== false,
     model: (preset.model ?? "").trim(),
@@ -1862,6 +2241,7 @@ export async function createTerminalThread(
     shell: "",
     args: [],
   } : {
+    menuItemId: preset.id,
     mode: "command",
     bypassPermissions: true,
     unlockRegion: preset.unlockRegion === true ? true : undefined,
@@ -2443,16 +2823,28 @@ export async function setThreadMode(mode: string) {
 }
 
 /** Plan 模式收尾：切换到 Build 并提交实施指令 */
-export async function implementProposedPlan() {
-  const plan = state.proposedPlan;
-  if (!plan || !state.currentId || isSubagentThread()) return;
-  setState(s => { s.proposedPlan = null; });
-  await setThreadMode("build");
-  await sendPrompt(`请按以下计划开始实施：\n\n${plan}`);
+export async function implementProposedPlan(targetThreadId?: string) {
+  const id = targetThreadId ?? state.currentId;
+  const plan = id === state.currentId ? state.proposedPlan : (id ? paneThreads[id]?.proposedPlan ?? null : null);
+  if (!plan || !id || isSubagentThread(id)) return;
+  if (id === state.currentId) setState(s => { s.proposedPlan = null; });
+  else setPaneThreads(s => { if (s[id]) s[id].proposedPlan = null; });
+  if (id === state.currentId) {
+    await setThreadMode("build");
+    await sendPrompt(`请按以下计划开始实施：\n\n${plan}`);
+  } else {
+    await api.setThreadMode(id, "build");
+    await sendPromptTo(id, `请按以下计划开始实施：\n\n${plan}`, []);
+  }
 }
 
-export function dismissProposedPlan() {
-  setState(s => { s.proposedPlan = null; });
+export function dismissProposedPlan(targetThreadId?: string) {
+  const id = targetThreadId ?? state.currentId;
+  if (!id || id === state.currentId) {
+    setState(s => { s.proposedPlan = null; });
+  } else {
+    setPaneThreads(s => { if (s[id]) s[id].proposedPlan = null; });
+  }
 }
 
 export async function deleteThread(id: string) {
@@ -2471,6 +2863,10 @@ export async function deleteThread(id: string) {
   for (const removedId of removedIds) {
     void closeTerminalGroup(`thread:${removedId}`).catch(() => {});
     threadSnapshots.delete(removedId);
+    visiblePaneThreadIds.delete(removedId);
+    paneLoadRequests.delete(removedId);
+    if (paneThreads[removedId]) setPaneThreads(s => { delete s[removedId]; });
+    if (paneExpanded[removedId]) setPaneExpanded(s => { delete s[removedId]; });
   }
   const activeId = state.currentId;
   if (activeId && removedIds.has(activeId)) closeThread();
@@ -2486,6 +2882,10 @@ export async function deleteThreads(ids: string[]): Promise<number> {
   for (const id of ids) {
     void closeTerminalGroup(`thread:${id}`).catch(() => {});
     threadSnapshots.delete(id);
+    visiblePaneThreadIds.delete(id);
+    paneLoadRequests.delete(id);
+    if (paneThreads[id]) setPaneThreads(s => { delete s[id]; });
+    if (paneExpanded[id]) setPaneExpanded(s => { delete s[id]; });
   }
   if (state.currentId && ids.includes(state.currentId)) closeThread();
   await refreshThreads();
@@ -2499,6 +2899,10 @@ export async function deleteProjectThreads(ids: string[]): Promise<number> {
   for (const id of ids) {
     void closeTerminalGroup(`thread:${id}`).catch(() => {});
     threadSnapshots.delete(id);
+    visiblePaneThreadIds.delete(id);
+    paneLoadRequests.delete(id);
+    if (paneThreads[id]) setPaneThreads(s => { delete s[id]; });
+    if (paneExpanded[id]) setPaneExpanded(s => { delete s[id]; });
   }
   await refreshThreads();
   if (activeId && !state.threads.some((thread) => thread.id === activeId)) closeThread();
@@ -3295,8 +3699,8 @@ export async function editUserMessage(itemId: number, text: string, images: Prom
   }
 }
 
-export async function cancelTurn(stopReason?: string, deleteWork = false) {
-  const id = state.currentId;
+export async function cancelTurn(stopReason?: string, deleteWork = false, targetThreadId?: string) {
+  const id = targetThreadId ?? state.currentId;
   if (!id || isSubagentThread(id)) return;
   optimisticRunningThreads.delete(id);
   await api.cancelTurn(id, stopReason, deleteWork);
@@ -3532,6 +3936,110 @@ function flushPendingStreamUpdates() {
   });
 }
 
+// 非焦点可见分屏列的文本增量批处理，避免每个 chunk 都触发 store 写放大。
+const pendingPaneDeltas = new Map<string, Map<number, string>>();
+let paneDeltaFlushTimer: number | undefined;
+
+function flushPendingPaneDeltas(onlyThreadId?: string) {
+  if (!onlyThreadId && paneDeltaFlushTimer !== undefined) {
+    window.clearTimeout(paneDeltaFlushTimer);
+    paneDeltaFlushTimer = undefined;
+  }
+  if (pendingPaneDeltas.size === 0) return;
+  const batches: Array<[string, Array<[number, string]>]> = [];
+  if (onlyThreadId) {
+    const map = pendingPaneDeltas.get(onlyThreadId);
+    if (!map || map.size === 0) return;
+    batches.push([onlyThreadId, Array.from(map.entries())]);
+    pendingPaneDeltas.delete(onlyThreadId);
+  } else {
+    for (const [tid, map] of pendingPaneDeltas.entries()) {
+      if (map.size > 0) batches.push([tid, Array.from(map.entries())]);
+    }
+    pendingPaneDeltas.clear();
+  }
+  if (batches.length === 0) return;
+  setPaneThreads(s => {
+    for (const [tid, entries] of batches) {
+      const pane = s[tid];
+      if (!pane) continue;
+      for (const [itemId, text] of entries) {
+        for (let i = pane.items.length - 1; i >= 0; i--) {
+          const it = pane.items[i];
+          if (it.id === itemId && "text" in it) {
+            it.text += text;
+            break;
+          }
+        }
+      }
+    }
+  });
+}
+
+function queuePaneDelta(threadId: string, op: Extract<UpdateOp, { t: "delta" }>) {
+  let map = pendingPaneDeltas.get(threadId);
+  if (!map) {
+    map = new Map<number, string>();
+    pendingPaneDeltas.set(threadId, map);
+  }
+  map.set(op.itemId, (map.get(op.itemId) ?? "") + op.text);
+  if (paneDeltaFlushTimer !== undefined) return;
+  paneDeltaFlushTimer = window.setTimeout(() => flushPendingPaneDeltas(), DELTA_FLUSH_MS);
+}
+
+function applyPaneOp(threadId: string, op: UpdateOp) {
+  const pane = paneThreads[threadId];
+  if (!pane) return;
+  if (op.t === "usage") {
+    setPaneThreads(s => { if (s[threadId]) s[threadId].liveUsage = op.usage; });
+    return;
+  }
+  if (op.t === "plan") {
+    flushPendingPaneDeltas(threadId);
+    setPaneThreads(s => { if (s[threadId]) s[threadId].plan = op.plan; });
+    return;
+  }
+  if (op.t === "proposed_plan") {
+    flushPendingPaneDeltas(threadId);
+    setPaneThreads(s => { if (s[threadId]) s[threadId].proposedPlan = op.text; });
+    return;
+  }
+  if (op.t === "mode") {
+    flushPendingPaneDeltas(threadId);
+    const mode = normalizeUnifiedMode(op.mode) ?? "build";
+    setPaneThreads(s => { if (s[threadId]) s[threadId].mode = mode; });
+    return;
+  }
+  if (pane.loadingThread) return;
+  if (op.t === "delta") {
+    queuePaneDelta(threadId, op);
+    return;
+  }
+  flushPendingPaneDeltas(threadId);
+  if (op.t === "remove") {
+    setPaneThreads(s => {
+      if (s[threadId]) s[threadId].items = s[threadId].items.filter(item => item.id !== op.itemId);
+    });
+    return;
+  }
+  const item = op.item;
+  setPaneThreads(s => {
+    const draft = s[threadId];
+    if (!draft) return;
+    if (item.type === "turn") {
+      liveUsageByThread.delete(threadId);
+      draft.liveUsage = null;
+    }
+    if (item.type === "user") {
+      const optimistic = draft.items.findIndex(current => current.type === "user" && current.id < 0);
+      if (optimistic >= 0) draft.items.splice(optimistic, 1);
+    }
+    const idx = draft.items.findIndex(current => current.id === item.id);
+    if (idx >= 0) reconcile(item)(draft.items[idx]);
+    else draft.items.push(item);
+  });
+}
+
 function applyOp(op: UpdateOp) {
   if (op.t === "usage") {
     // 本轮进行中的实时累计用量；按会话缓存，切换回来无需等待下一次工具/usage 事件。
@@ -3679,15 +4187,16 @@ export async function refreshSlashCommands(agentKind: AgentKind) {
   }
 }
 
-/** 从当前会话移出一条已追加的团队 skill（只改本会话，不动中转站缓存）。 */
-export async function removeCurrentThreadTeamSkill(name: string) {
-  const id = state.currentId;
+/** 从当前或指定会话移出一条已追加的团队 skill（只改本会话，不动中转站缓存）。 */
+export async function removeCurrentThreadTeamSkill(name: string, targetThreadId?: string) {
+  const id = targetThreadId ?? state.currentId;
   if (!id) return;
   try {
     const names = await api.removeThreadTeamSkill(id, name);
     const cached = threadSnapshots.peek(id);
     if (cached) threadSnapshots.replace(id, { ...cached, teamSkills: names });
-    setState(s => { s.teamSkills = names; });
+    if (state.currentId === id) setState(s => { s.teamSkills = names; });
+    if (paneThreads[id]) setPaneThreads(s => { if (s[id]) s[id].teamSkills = names; });
   } catch (err) {
     showToast(`移除团队 skill 失败：${String(err)}`, 5000);
   }
@@ -3847,7 +4356,18 @@ export async function initStore() {
         else if (op.t === "upsert" && op.item.type === "user") setUnreadTurns(e.payload.threadId, 0);
       }
       if (e.payload.threadId !== state.currentId) {
-        if (threadSnapshots.has(e.payload.threadId)) staleThreadSnapshots.add(e.payload.threadId);
+        const bgId = e.payload.threadId;
+        if (paneThreads[bgId]) {
+          if (ops.length > 1) {
+            flush(() => {
+              for (const op of ops) applyPaneOp(bgId, op);
+            });
+          } else if (ops[0]) {
+            applyPaneOp(bgId, ops[0]);
+          }
+          return;
+        }
+        if (threadSnapshots.has(bgId)) staleThreadSnapshots.add(bgId);
         return;
       }
       // 切换会话加载快照期间忽略增量：此刻 items 还是旧会话的，getThread 快照会包含
@@ -3893,6 +4413,7 @@ export async function initStore() {
       patchThreadSnapshotMeta(threadId, { cwd });
       setState(s => { for (const thread of s.threads) if (thread.id === threadId) thread.cwd = cwd; });
       if (state.currentId === threadId) setState(s => { s.cwd = cwd; });
+      if (paneThreads[threadId]) setPaneThreads(s => { if (s[threadId]) s[threadId].cwd = cwd; });
     }),
 
     listen<TurnEvent>("acp:turn", (e) => {
@@ -3902,7 +4423,7 @@ export async function initStore() {
       runningEventVersions.set(threadId, (runningEventVersions.get(threadId) ?? 0) + 1);
       optimisticRunningThreads.delete(threadId);
       setState(s => { s.running[threadId] = e.payload.running; });
-      if (!isTerminal && threadId !== state.currentId && threadSnapshots.has(threadId)) {
+      if (!isTerminal && threadId !== state.currentId && !paneThreads[threadId] && threadSnapshots.has(threadId)) {
         staleThreadSnapshots.add(threadId);
       }
       if (e.payload.running) {
@@ -3911,21 +4432,23 @@ export async function initStore() {
           liveUsageByThread.delete(threadId);
           clearDeltaRate(threadId);
           if (threadId === state.currentId) setState(s => { s.liveUsage = null; });
+          if (paneThreads[threadId]) setPaneThreads(s => { if (s[threadId]) s[threadId].liveUsage = null; });
         }
         // 非 store.sendPrompt 入口（远程、后台重发等）开始 turn 时，重新挂上 Fire 跟踪。
         resumeFireRelay(e.payload.threadId);
       } else {
-        // 轮次收尾（正常或出错）且该会话未打开 → 标记未读，提醒回看结论或错误；
+        // 轮次收尾（正常或出错）且该会话在任何分屏均未打开 → 标记未读，提醒回看结论或错误；
         // 与后端 notify_done 的分类一致，只有用户主动取消不算未读。
         const manuallyInterrupted =
           e.payload.stopReason === "cancelled" || e.payload.stopReason === "force_cancelled";
-        if (!manuallyInterrupted && threadId !== state.currentId) {
+        if (!manuallyInterrupted && !isThreadVisibleInAnyPane(threadId)) {
           setUnreadTurns(threadId, (state.unreadTurns[threadId] ?? 0) + 1);
         }
         // 轮次结束的兜底清理：正常路径下 Turn upsert 已清零，这里覆盖异常收尾。
         liveUsageByThread.delete(threadId);
         clearDeltaRate(threadId);
         if (threadId === state.currentId) setState(s => { s.liveUsage = null; });
+        if (paneThreads[threadId]) setPaneThreads(s => { if (s[threadId]) s[threadId].liveUsage = null; });
         if (isTerminal) return;
         if (pendingSetupConfigRefresh.delete(threadId)) {
           void api.refreshLyraConfig().catch((error) =>
@@ -3965,6 +4488,14 @@ export async function initStore() {
             state.items.at(-1)?.type === "turn"
           ) {
             lostStreamOps.delete(threadId);
+          } else if (paneThreads[threadId]) {
+            const paneTail = paneThreads[threadId].items.at(-1);
+            if (!lostStreamOps.has(threadId) && paneTail?.type === "turn") {
+              lostStreamOps.delete(threadId);
+            } else {
+              lostStreamOps.delete(threadId);
+              void hydrateBackgroundPaneThread(threadId, true);
+            }
           } else {
             void resyncFinishedTurn(threadId);
           }
@@ -4204,11 +4735,28 @@ export async function initStore() {
       // （那会把整段历史 items 走一遍 IPC 序列化，长会话时每轮结束都白搬几 MB）
       void refreshThreads().then(() => {
         const id = state.currentId;
-        if (!id) return;
-        const meta = state.threads.find((t) => t.id === id);
-        if (!meta) return;
-        if (meta.title !== state.title) setState(s => { s.title = meta.title; });
-        syncThreadAgentFromMeta(meta);
+        if (id) {
+          const meta = state.threads.find((t) => t.id === id);
+          if (meta) {
+            if (meta.title !== state.title) setState(s => { s.title = meta.title; });
+            syncThreadAgentFromMeta(meta);
+          }
+        }
+        // 同步非焦点可见分屏列的标题/模型元数据
+        for (const paneId of Object.keys(paneThreads)) {
+          const meta = state.threads.find((t) => t.id === paneId);
+          if (!meta) continue;
+          const pane = paneThreads[paneId];
+          if (pane && (pane.title !== meta.title || pane.agentKind !== meta.agentKind || pane.model !== (meta.model ?? ""))) {
+            setPaneThreads(s => {
+              if (s[paneId]) {
+                s[paneId].title = meta.title;
+                s[paneId].agentKind = meta.agentKind;
+                s[paneId].model = meta.model ?? "";
+              }
+            });
+          }
+        }
       });
       // 项目列表由后端合并会话目录生成，会话增删后同步刷新
       void refreshProjects();
@@ -4248,6 +4796,15 @@ export async function initStore() {
         // 未读恰恰是给「没打开的那个会话」看的（侧栏红点）：必须先于 currentId 判断落地。
         // 只写本地 state，不再调 api.setThreadUnread，否则与发送方形成回环。
         if (typeof unreadTurns === "number") setState(s => { s.unreadTurns[threadId] = unreadTurns; });
+        if (paneThreads[threadId]) {
+          setPaneThreads(s => {
+            const p = s[threadId];
+            if (!p) return;
+            if (mode !== undefined) p.mode = mode ?? "";
+            if (reasoningEffort !== undefined) p.reasoningEffort = reasoningEffort ?? "";
+            if (teamSkills !== undefined) p.teamSkills = teamSkills;
+          });
+        }
         if (state.currentId !== threadId) return;
         if (mode !== undefined) setState(s => { s.mode = mode ?? ""; });
         if (reasoningEffort !== undefined) setState(s => { s.reasoningEffort = reasoningEffort ?? ""; });
@@ -4266,6 +4823,20 @@ export async function initStore() {
     listen<{ threadId: string }>("acp:reload", (e) => {
       const id = e.payload.threadId;
       if (state.currentId !== id) {
+        if (paneThreads[id]) {
+          void api.getThread(id).then((t) => {
+            if (!paneThreads[id]) return;
+            flushPendingPaneDeltas(id);
+            setPaneThreads(s => {
+              const p = s[id];
+              if (!p) return;
+              reconcile(t.items, "id")(p.items);
+              p.plan = (t.plan as PlanEntry[] | null) ?? null;
+              p.title = t.title;
+            });
+          });
+          return;
+        }
         if (threadSnapshots.has(id)) staleThreadSnapshots.add(id);
         return;
       }
@@ -4333,9 +4904,10 @@ export async function initStore() {
     listen<{ threadId: string }>("acp:worktree-ready", (e) => {
       const id = e.payload.threadId;
       void refreshThreads();
-      if (state.currentId === id) {
+      if (state.currentId === id || paneThreads[id]) {
         void api.getThread(id).then((t) => {
           if (state.currentId === id) setState(s => { s.cwd = t.cwd; });
+          if (paneThreads[id]) setPaneThreads(s => { if (s[id]) s[id].cwd = t.cwd; });
         });
       }
       flushWorktreePrompt(id);

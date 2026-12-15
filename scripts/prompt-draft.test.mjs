@@ -60,12 +60,12 @@ test("opening a terminal preset seeds its draft before navigating without changi
   const shell = { id: "shell", name: " Shell ", command: "start cli", shell: " pwsh ", args: ["-NoProfile"] };
   const first = await open("D:/project", shell, draft);
   assert.deepEqual(calls[0], { cwd: "D:/project", title: "Shell", config: {
-    mode: "command", bypassPermissions: true, initCommand: "start cli", shell: "pwsh", args: ["-NoProfile"],
+    menuItemId: "shell", mode: "command", bypassPermissions: true, initCommand: "start cli", shell: "pwsh", args: ["-NoProfile"],
   } });
   assert.deepEqual(drafts.takeSessionDraft(drafts.terminalDraftKey(first)), draft);
   const second = await open("D:/other", { ...shell, id: "agy", mode: "antigravity", agyAccountId: "saved-account", model: " model-x ", bypassPermissions: false }, draft);
   assert.deepEqual(calls[1].config, {
-    mode: "antigravity", bypassPermissions: false, model: "model-x", agyAccountId: "saved-account",
+    menuItemId: "agy", mode: "antigravity", bypassPermissions: false, model: "model-x", agyAccountId: "saved-account",
     initCommand: "", shell: "", args: [],
   });
   const key = drafts.terminalDraftKey(second);
@@ -273,12 +273,14 @@ test("Composer restores on switch and remount, clears sent drafts, and saves und
   const start = source.lastIndexOf("  createEffect(", source.indexOf("saveSessionDraft(draftThreadId"));
   const lifecycle = source.slice(start, source.indexOf("  const currentQueuedPrompts"));
   const mount = new Function("state", "api", `
+    const props = {};
+    const threadId = () => props.threadId ?? state.currentId ?? "";
     const { createEffect, createSignal, untrack, onCleanup, saveSessionDraft, takeSessionDraft, rememberPromptDraft } = api;
-    ${init}
+    ${transformSync(init, { loader: "ts" }).code}
     const [images, set] = createSignal(initialDraft?.images ?? []);
     const attach = { images, set };
     const setCursor = () => {}, setSlashStart = () => {}, setHistoryOpen = () => {};
-    ${lifecycle}
+    ${transformSync(lifecycle, { loader: "ts" }).code}
     return { text, setText, attach };
   `);
   const [currentId, setCurrentId] = createSignal("first");
@@ -309,4 +311,137 @@ test("Composer restores on switch and remount, clears sent drafts, and saves und
   createRoot((cleanup) => { dispose = cleanup; composer = mount(state, api); });
   assert.equal(composer.text(), "survives unmount");
   dispose();
+});
+
+test("openNewSession inherits terminal menu from the originating terminal session like normal models", () => {
+  const utilsMod = { exports: {} };
+  new Function("module", "exports", transformSync(read("../src/utils.ts"), {
+    loader: "ts", format: "cjs",
+  }).code)(utilsMod, utilsMod.exports);
+  const { resolveTerminalMenuId } = utilsMod.exports;
+
+  const menus = [
+    { id: "m-agy-default", name: "反重力默认", mode: "antigravity", bypassPermissions: true, model: "", command: "", shell: "", args: [] },
+    { id: "m-agy-work", name: "反重力工作号", mode: "antigravity", bypassPermissions: true, model: "", agyAccountId: "acc-work", command: "", shell: "", args: [] },
+    { id: "m-codex", name: "Codex CLI", mode: "codex", bypassPermissions: true, model: "gpt-5", command: "", shell: "", args: [] },
+    { id: "m-devin", name: "Devin CLI", mode: "devin", bypassPermissions: true, model: "", command: "", shell: "", args: [] },
+    { id: "m-claude", name: "Claude Code", mode: "command", command: "claude", shell: "pwsh", args: ["-NoLogo"] },
+  ];
+
+  // 1. Explicit menuItemId wins even if preset settings changed later.
+  assert.equal(
+    resolveTerminalMenuId(
+      { terminalThread: true, title: "旧标题", terminalConfig: { menuItemId: "m-codex", mode: "codex", model: "old-model", initCommand: "", shell: "", args: [] } },
+      menus,
+    ),
+    "m-codex",
+  );
+  // 2. Deleted menuItemId returns undefined (never hijacks another menu item).
+  assert.equal(
+    resolveTerminalMenuId(
+      { terminalThread: true, title: "已删除", terminalConfig: { menuItemId: "m-deleted", mode: "codex", model: "gpt-5", initCommand: "", shell: "", args: [] } },
+      menus,
+    ),
+    undefined,
+  );
+  // 3. Plain terminal (no terminalConfig) and non-terminal threads do not inherit a menu item.
+  assert.equal(resolveTerminalMenuId({ terminalThread: true, title: "终端", terminalConfig: null }, menus), undefined);
+  assert.equal(resolveTerminalMenuId({ terminalThread: false, title: "Chat", terminalConfig: { menuItemId: "m-codex", initCommand: "", shell: "", args: [] } }, menus), undefined);
+  // 4. Legacy threads (no menuItemId) match pinned account before unpinned, and match exact command presets.
+  assert.equal(
+    resolveTerminalMenuId(
+      { terminalThread: true, title: "反重力", terminalConfig: { mode: "antigravity", agyAccountId: "acc-work", initCommand: "", shell: "", args: [] } },
+      menus,
+    ),
+    "m-agy-work",
+  );
+  assert.equal(
+    resolveTerminalMenuId(
+      { terminalThread: true, title: "反重力", terminalConfig: { mode: "antigravity", agyAccountId: "acc-personal", initCommand: "", shell: "", args: [] } },
+      menus,
+    ),
+    "m-agy-default",
+  );
+  assert.equal(
+    resolveTerminalMenuId(
+      { terminalThread: true, title: "Claude Code", terminalConfig: { mode: "command", initCommand: "claude", shell: "pwsh", args: ["-NoLogo"] } },
+      menus,
+    ),
+    "m-claude",
+  );
+  assert.equal(
+    resolveTerminalMenuId(
+      { terminalThread: true, title: "自定义", terminalConfig: { mode: "command", initCommand: "npm run dev", shell: "", args: [] } },
+      menus,
+    ),
+    undefined,
+  );
+
+  // 5. Exercise real openNewSession from src/store.ts across terminal, plain terminal, and normal chat sessions.
+  const storeSource = read("../src/store.ts");
+  const start = storeSource.indexOf("export function openNewSession(");
+  const end = storeSource.indexOf("/** HomeView 挂载时取走一次继承种子。", start);
+  const openNewSession = new Function("deps", `
+    const { state, setState, isFateTheme, drawChapter, isScratch, lastUsed, resolveTerminalMenuId, threadSnapshots, closeThread, setView } = deps;
+    ${transformSync(storeSource.slice(start, end).replace("export ", ""), { loader: "ts" }).code}
+    return openNewSession;
+  `);
+
+  const state = {
+    theme: "ink-dark",
+    fateChapter: null,
+    currentId: null,
+    cwd: "",
+    title: "",
+    agentKind: "lyra",
+    model: "p/session-model",
+    mode: "build",
+    reasoningEffort: "high",
+    roamingPeer: null,
+    pendingNewSessionSeed: null,
+    homeComposerFocusAt: 0,
+    settings: { terminalMenuItems: menus },
+    threads: [
+      { id: "t-codex", title: "Codex CLI", cwd: "D:/repo-a", terminalThread: true, terminalConfig: { menuItemId: "m-codex", mode: "codex", model: "gpt-5", initCommand: "", shell: "", args: [] } },
+      { id: "t-plain", title: "终端", cwd: "D:/repo-b", terminalThread: true, terminalConfig: null },
+      { id: "t-chat", title: "普通会话", cwd: "D:/repo-c", terminalThread: false, agentKind: "lyra", model: "p/session-model" },
+    ],
+  };
+  const invokeOpen = openNewSession({
+    state,
+    setState: (fn) => fn(state),
+    isFateTheme: () => false,
+    drawChapter: () => null,
+    isScratch: () => false,
+    lastUsed: { agentKind: () => "lyra", model: () => "p/last-model", mode: () => "build", reasoningEffort: () => "" },
+    resolveTerminalMenuId,
+    threadSnapshots: new Map(),
+    closeThread: () => { state.currentId = null; },
+    setView: () => {},
+  });
+
+  // From terminal preset session -> inherits that session's terminalMenuId + cwd
+  state.currentId = "t-codex";
+  state.cwd = "D:/repo-a";
+  invokeOpen();
+  assert.equal(state.pendingNewSessionSeed?.cwd, "D:/repo-a");
+  assert.equal(state.pendingNewSessionSeed?.terminalMenuId, "m-codex");
+
+  // From plain terminal session -> terminalMenuId is undefined, falls back to lastUsed model
+  state.currentId = "t-plain";
+  state.cwd = "D:/repo-b";
+  invokeOpen();
+  assert.equal(state.pendingNewSessionSeed?.cwd, "D:/repo-b");
+  assert.equal(state.pendingNewSessionSeed?.terminalMenuId, undefined);
+  assert.equal(state.pendingNewSessionSeed?.model, "p/last-model");
+
+  // From normal chat session -> terminalMenuId is undefined, inherits chat session's own model (not lastUsed)
+  state.currentId = "t-chat";
+  state.cwd = "D:/repo-c";
+  state.agentKind = "lyra";
+  state.model = "p/session-model";
+  invokeOpen();
+  assert.equal(state.pendingNewSessionSeed?.cwd, "D:/repo-c");
+  assert.equal(state.pendingNewSessionSeed?.terminalMenuId, undefined);
+  assert.equal(state.pendingNewSessionSeed?.model, "p/session-model");
 });

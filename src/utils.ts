@@ -1,4 +1,4 @@
-import type { AgentKind, TerminalCliKind, TerminalMenuMode, ThreadMeta } from "./types";
+import type { AgentKind, TerminalCliKind, TerminalMenuItem, TerminalMenuMode, ThreadMeta } from "./types";
 
 /** agent 展示名；未迁移/未知标识原样显示，不能伪装成 Lyra。 */
 export function agentLabel(kind: AgentKind): string {
@@ -50,6 +50,74 @@ export function threadCliKind(
     return "codex";
   }
   return null;
+}
+
+/** 解析终端会话对应的自定义终端菜单项 ID（供从该终端会话点「新会话」时继承）。
+ *  优先按持久化的 menuItemId 精确匹配；若菜单项已删除则返回 undefined；
+ *  对早于 menuItemId 创建的历史终端会话按配置回退匹配现存菜单项。 */
+export function resolveTerminalMenuId(
+  meta: Pick<ThreadMeta, "terminalThread" | "terminalConfig" | "title"> | null | undefined,
+  items: readonly TerminalMenuItem[] | null | undefined,
+): string | undefined {
+  if (!meta?.terminalThread || !meta.terminalConfig || !items?.length) return undefined;
+  const menus = items.filter((item) => item.name.trim());
+  if (menus.length === 0) return undefined;
+  const cfg = meta.terminalConfig;
+  const explicitId = cfg.menuItemId?.trim();
+  if (explicitId) {
+    return menus.find((item) => item.id === explicitId)?.id;
+  }
+  const mode = cfg.mode ?? "command";
+  const byMode = menus.filter((item) => (item.mode ?? "command") === mode);
+  if (byMode.length === 0) return undefined;
+  const title = meta.title?.trim() ?? "";
+  const pickPreferred = (candidates: TerminalMenuItem[]): string | undefined => {
+    if (candidates.length === 0) return undefined;
+    return (candidates.find((item) => item.name.trim() === title) ?? candidates[0]).id;
+  };
+  if (mode === "command") {
+    const normCmd = (s?: string) => (s ?? "").replace(/\r\n/g, "\n");
+    const normArgs = (a?: string[]) => (a ?? []).filter((x) => x.length > 0);
+    const exact = byMode.filter((item) => {
+      if (
+        normCmd(item.command) !== normCmd(cfg.initCommand) ||
+        (item.shell ?? "").trim() !== (cfg.shell ?? "").trim() ||
+        Boolean(item.unlockRegion) !== Boolean(cfg.unlockRegion)
+      ) {
+        return false;
+      }
+      const a = normArgs(item.args);
+      const b = normArgs(cfg.args);
+      return a.length === b.length && a.every((v, i) => v === b[i]);
+    });
+    return pickPreferred(exact);
+  }
+  const cfgBypass = cfg.bypassPermissions !== false;
+  const cfgModel = (cfg.model ?? "").trim();
+  const cfgUnlock = mode === "antigravity" ? Boolean(cfg.unlockRegion) : false;
+  const cfgAccount =
+    mode === "antigravity" ? cfg.agyAccountId?.trim() || "" :
+    mode === "codex" ? cfg.codexAccountId?.trim() || "" : "";
+  const itemAccount = (item: TerminalMenuItem) =>
+    mode === "antigravity" ? item.agyAccountId?.trim() || "" :
+    mode === "codex" ? item.codexAccountId?.trim() || "" : "";
+  const baseMatches = byMode.filter(
+    (item) =>
+      (item.bypassPermissions !== false) === cfgBypass &&
+      (item.model ?? "").trim() === cfgModel &&
+      (mode !== "antigravity" || Boolean(item.unlockRegion) === cfgUnlock),
+  );
+  if (cfgAccount) {
+    const pinned = baseMatches.filter((item) => itemAccount(item) === cfgAccount);
+    if (pinned.length > 0) return pickPreferred(pinned);
+    const unpinned = baseMatches.filter((item) => !itemAccount(item));
+    if (unpinned.length > 0) return pickPreferred(unpinned);
+  } else if (baseMatches.length > 0) {
+    const unpinned = baseMatches.filter((item) => !itemAccount(item));
+    return pickPreferred(unpinned.length > 0 ? unpinned : baseMatches);
+  }
+  if (byMode.length === 1) return byMode[0].id;
+  return byMode.find((item) => item.name.trim() === title)?.id;
 }
 
 /** 统一返回会话徽标的样式类、文案与 CLI 类型，供侧边栏/首页/搜索/设置复用。 */

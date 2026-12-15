@@ -576,6 +576,9 @@ pub fn is_false(value: &bool) -> bool {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TerminalSessionConfig {
+    /// 来源终端菜单项 ID（设置页自定义终端菜单），用于从此终端会话点「新会话」时继承同一终端项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "crate::settings::TerminalMenuMode::is_command")]
     pub mode: crate::settings::TerminalMenuMode,
     #[serde(default = "default_bypass_permissions", skip_serializing_if = "is_true")]
@@ -600,6 +603,7 @@ pub struct TerminalSessionConfig {
 impl Default for TerminalSessionConfig {
     fn default() -> Self {
         Self {
+            menu_item_id: None,
             mode: crate::settings::TerminalMenuMode::Command,
             bypass_permissions: true,
             model: String::new(),
@@ -774,6 +778,7 @@ fn subagent_metadata_defaults_and_roundtrips() {
     assert_eq!(round_trip["subagent"], true);
     assert_eq!(round_trip["terminalThread"], true);
     assert_eq!(round_trip["terminalConfig"]["initCommand"], "claude");
+    assert!(round_trip["terminalConfig"].get("menuItemId").is_none());
     assert!(round_trip["terminalConfig"].get("mode").is_none());
     assert!(round_trip["terminalConfig"].get("bypassPermissions").is_none());
     assert!(round_trip["terminalConfig"].get("model").is_none());
@@ -783,16 +788,19 @@ fn subagent_metadata_defaults_and_roundtrips() {
 
     let account_id = "ee99a531-5154-4d14-a7b1-f99ce54ae455";
     let agy_cfg: TerminalSessionConfig = serde_json::from_value(serde_json::json!({
+        "menuItemId": "menu-agy-1",
         "mode": "antigravity", "bypassPermissions": false, "model": "gemini-4-neon-high",
         "agyAccountId": account_id,
     }))
     .unwrap();
+    assert_eq!(agy_cfg.menu_item_id.as_deref(), Some("menu-agy-1"));
     assert_eq!(agy_cfg.agy_account_id.as_deref(), Some(account_id));
     assert_eq!(serde_json::to_value(&agy_cfg).unwrap()["agyAccountId"], account_id);
     assert_eq!(agy_cfg.mode, crate::settings::TerminalMenuMode::Antigravity);
     assert!(!agy_cfg.bypass_permissions);
     assert_eq!(agy_cfg.model, "gemini-4-neon-high");
     let agy_round_trip = serde_json::to_value(&agy_cfg).unwrap();
+    assert_eq!(agy_round_trip["menuItemId"], "menu-agy-1");
     assert_eq!(agy_round_trip["mode"], "antigravity");
     assert_eq!(agy_round_trip["bypassPermissions"], false);
     assert_eq!(agy_round_trip["model"], "gemini-4-neon-high");
@@ -1283,6 +1291,7 @@ fn render_cli_stage_context_handles_empty_single_and_multi_turn_fallbacks() {
         responses: Vec::new(),
         asks: Vec::new(),
         background_tasks: Vec::new(),
+        ..Default::default()
     }]);
     assert!(blank_only.contains("（源会话暂无对话）"));
 
@@ -1298,6 +1307,7 @@ fn render_cli_stage_context_handles_empty_single_and_multi_turn_fallbacks() {
         responses: Vec::new(),
         asks: Vec::new(),
         background_tasks: Vec::new(),
+        ..Default::default()
     }]);
     assert!(single.contains("第 1 轮\n提示词：先排查端口冲突\n结论：（本轮尚无结论）"));
 
@@ -1333,6 +1343,7 @@ fn render_cli_stage_context_handles_empty_single_and_multi_turn_fallbacks() {
             ],
             asks: Vec::new(),
             background_tasks: Vec::new(),
+            ..Default::default()
         },
         AgyTurn {
             index: 2,
@@ -1345,6 +1356,7 @@ fn render_cli_stage_context_handles_empty_single_and_multi_turn_fallbacks() {
             responses: Vec::new(),
             asks: Vec::new(),
             background_tasks: Vec::new(),
+            ..Default::default()
         },
     ]);
     assert!(multi.contains("第 1 轮\n提示词：排查 MCP 超时\n结论：最终结论：已切后台异步回调"));
@@ -1385,6 +1397,7 @@ fn search_cli_thread_matches_title_prompts_and_segmented_responses() {
             ],
             asks: Vec::new(),
             background_tasks: Vec::new(),
+            ..Default::default()
         },
         AgyTurn {
             index: 2,
@@ -1397,6 +1410,7 @@ fn search_cli_thread_matches_title_prompts_and_segmented_responses() {
             responses: Vec::new(),
             asks: Vec::new(),
             background_tasks: Vec::new(),
+            ..Default::default()
         },
     ];
 

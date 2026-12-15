@@ -3,9 +3,12 @@ import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, 
 import "@xterm/xterm/css/xterm.css";
 import "./WorkspaceTerminal.css";
 
-function TerminalSurface(props: { tab: TerminalTab; autoFocus?: boolean }) {
+function TerminalSurface(props: { tab: TerminalTab; autoFocus?: boolean; freezeFit?: boolean }) {
   let host!: HTMLDivElement;
-  onSettled(() => attachTerminal(props.tab, host, untrack(() => props.autoFocus)));
+  createEffect(
+    () => [props.tab, !!props.freezeFit, props.autoFocus !== false] as const,
+    ([tab, freezeFit, autoFocus]) => attachTerminal(tab, host, { autoFocus, freezeFit }),
+  );
   return (
     <div
       ref={host}
@@ -13,6 +16,7 @@ function TerminalSurface(props: { tab: TerminalTab; autoFocus?: boolean }) {
       role="tabpanel"
       aria-label={props.tab.title()}
       onMouseDown={(event) => {
+        if (props.freezeFit) return;
         const target = event.target as HTMLElement | null;
         if (target === host) {
           event.preventDefault();
@@ -20,6 +24,7 @@ function TerminalSurface(props: { tab: TerminalTab; autoFocus?: boolean }) {
         }
       }}
       onContextMenu={(event) => {
+        if (props.freezeFit) return;
         event.preventDefault();
         if (props.tab.terminal.hasSelection() && navigator.clipboard) {
           void navigator.clipboard
@@ -39,6 +44,8 @@ export default function WorkspaceTerminal(props: {
   initCommand?: string;
   altScreen?: boolean;
   autoFocus?: boolean;
+  freezeFit?: boolean;
+  hideStatus?: boolean;
   statusSummary?: string;
   agentStateLabel?: string;
   agentStateTone?: TerminalAgentTone;
@@ -100,26 +107,28 @@ export default function WorkspaceTerminal(props: {
   return <section class="workspace-terminal" aria-label="交互式终端">
     <Show when={error() || active()?.error()}><p class="workspace-error" role="alert">{error() || active()?.error()}</p></Show>
     <Show keyed when={active()} fallback={<div class="workspace-empty"><button onClick={() => add(true)}>启动终端</button></div>}>
-      {tab => <TerminalSurface tab={tab} autoFocus={props.autoFocus} />}
+      {tab => <TerminalSurface tab={tab} autoFocus={props.autoFocus} freezeFit={props.freezeFit} />}
     </Show>
-    <div class="workspace-terminal-status">
-      <span title={active()?.cwd || props.cwd}>{active()?.cwd || props.cwd || "默认目录"}</span>
-      <span
-        class={[
-          "workspace-terminal-state",
-          showingAgentState() && props.agentStateTone ? `tone-${props.agentStateTone}` : "",
-        ]}
-        role="status"
-      >
-        {statusLabel()}
-      </span>
-      <span title={props.statusSummary || props.initCommand?.trim() || "终端配置可在设置中修改"}>{initSummary()}</span>
-      <span class="workspace-terminal-status-actions">
-        <Show when={active()?.status() === "exited" || active()?.status() === "error"}>
-          <button type="button" class="workspace-status-btn" aria-label="重启终端" title="重新启动当前终端" onClick={restart}>重启</button>
-        </Show>
-        <button type="button" class="workspace-status-btn" aria-label="清空终端显示" disabled={!active()} onClick={() => { active()?.terminal.clear(); active()?.terminal.focus(); }}>清空</button>
-      </span>
-    </div>
+    <Show when={!props.hideStatus}>
+      <div class="workspace-terminal-status">
+        <span title={active()?.cwd || props.cwd}>{active()?.cwd || props.cwd || "默认目录"}</span>
+        <span
+          class={[
+            "workspace-terminal-state",
+            showingAgentState() && props.agentStateTone ? `tone-${props.agentStateTone}` : "",
+          ]}
+          role="status"
+        >
+          {statusLabel()}
+        </span>
+        <span title={props.statusSummary || props.initCommand?.trim() || "终端配置可在设置中修改"}>{initSummary()}</span>
+        <span class="workspace-terminal-status-actions">
+          <Show when={active()?.status() === "exited" || active()?.status() === "error"}>
+            <button type="button" class="workspace-status-btn" aria-label="重启终端" title="重新启动当前终端" onClick={restart}>重启</button>
+          </Show>
+          <button type="button" class="workspace-status-btn" aria-label="清空终端显示" disabled={!active()} onClick={() => { active()?.terminal.clear(); active()?.terminal.focus(); }}>清空</button>
+        </span>
+      </div>
+    </Show>
   </section>;
 }

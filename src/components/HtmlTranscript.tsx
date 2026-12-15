@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createSignal, flush, onCleanup, onSettled, untrack } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { optimisticHandoffs, toggleExpanded, traceThreadSwitchLayoutDone } from "../store";
 import { promptDisplayOf } from "../promptDisplay";
 import { processSegments, splitTurnBody } from "../processDisplay";
@@ -37,6 +38,7 @@ interface HtmlTranscriptProps {
   onScroll?: (top: number, max: number, user: boolean) => void;
   loadItems?: (ids: number[]) => Promise<void>;
   onBrowseDetail?: () => void;
+  renderTurnExtras?: (group: Group, index: number) => JSX.Element;
   ref?: (handle: HtmlTranscriptHandle) => void;
 }
 
@@ -352,18 +354,18 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const q = query.toLowerCase();
     if (group.user?.id === itemId) {
       const typed = promptDisplayOf(group.user.text);
-      if (typed !== undefined && !typed.toLowerCase().includes(q)) toggleExpanded(`user-sys-${itemId}`, true);
-      if (group.user.text.length > 4000) toggleExpanded(`user-text-${itemId}`, true);
+      if (typed !== undefined && !typed.toLowerCase().includes(q)) toggleExpanded(`user-sys-${itemId}`, true, props.threadId);
+      if (group.user.text.length > 4000) toggleExpanded(`user-text-${itemId}`, true, props.threadId);
     } else {
       const { process } = splitTurnBody(group.body, !!group.turn);
-      if (group.turn && process.some(it => it.id === itemId)) toggleExpanded(`turn-${group.turn.id}`, true);
+      if (group.turn && process.some(it => it.id === itemId)) toggleExpanded(`turn-${group.turn.id}`, true, props.threadId);
       for (const segment of processSegments(process)) {
         if (segment.type === "process" && segment.items.some(it => it.id === itemId)) {
-          toggleExpanded(`process-${segment.id}`, true);
+          toggleExpanded(`process-${segment.id}`, true, props.threadId);
         }
       }
       const item = group.body.find(it => it.id === itemId);
-      if (item?.type === "tool" || item?.type === "thought") toggleExpanded(`${item.type}-${itemId}`, true);
+      if (item?.type === "tool" || item?.type === "thought") toggleExpanded(`${item.type}-${itemId}`, true, props.threadId);
     }
     markedElement = null;
     scrollToGroup(index);
@@ -625,6 +627,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         <HtmlTurn group={props.groups[rowProps.index]} running={props.running} readOnly={props.readOnly}
           preview={props.preview} threadId={props.threadId} loadItems={loadRowItems}
           onReturnToCurrent={props.onReturnToCurrent}
+          extra={props.renderTurnExtras?.(props.groups[rowProps.index], rowProps.index)}
           onBrowseDetail={() => { if (keepBottom) return; keepBottom = false; props.onBrowseDetail?.(); schedule(); }} />
       </Show>
     </div>;

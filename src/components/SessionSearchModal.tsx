@@ -1,4 +1,4 @@
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { api } from "../ipc";
@@ -7,17 +7,21 @@ import {
   allSessionsFocusAt,
   allSessionsInitialTab,
   allSessionsProjectFilter,
+  canAddNewColumn,
+  canSplitTabToNewColumn,
   chainMembersOf,
   closedTabIds,
   closeTab,
+  focusedColumnId,
   isTabOpen,
   isTabPinned,
-  orderedOpenTabIds,
+  openTabIds,
   projectColor,
   projectKeyForThread,
   projectShortName,
   reopenLastClosedTab,
   setAllSessionsProjectFilter,
+  splitColumn,
   stopThreadTask,
   threadChainStatus,
   togglePinTab,
@@ -25,13 +29,15 @@ import {
   type AllSessionsTab,
 } from "../sessionTabsStore";
 import { setSidebarLayout, sidebarLayout } from "../sidebarLayout";
-import { deleteThread, setSearchReveal, state } from "../store";
+import { deleteThread, setSearchReveal, setState, state } from "../store";
 import type { ThreadMeta } from "../types";
 import { threadBadgeInfo } from "../utils";
 import {
   IconChevron,
   IconPin,
   IconSearch,
+  IconSplitRight,
+  IconStar,
   IconStop,
   IconTrash,
   IconUndo,
@@ -64,7 +70,7 @@ function fmtTime(ts: number): string {
     : d.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
 }
 
-/** 全部会话管理器 + 全局全文搜索（Ctrl/Cmd+K）：支持按项目分组、按打开/运行/未读/最近关闭筛选，以及固定、关闭标签、停止任务、删除会话。 */
+/** 全部会话管理器 + 全局全文搜索（Ctrl/Cmd+K）：支持按项目分组、按收藏/打开/运行/未读/最近关闭筛选，以及收藏、固定、关闭标签、停止任务、删除会话。 */
 export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void>; onClose: () => void }) {
   const [query, setQuery] = createSignal("");
   const [activeTab, setActiveTab] = createSignal<AllSessionsTab>(untrack(allSessionsInitialTab));
@@ -285,11 +291,16 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     };
   });
 
+  const isChainStarred = (rootId: string) =>
+    chainMembersOf(visible(), rootId).some((m) => !!m.starred);
+
+  const starredList = createMemo(() => allRoots().filter((t) => isChainStarred(t.id)));
+
   const openList = createMemo(() => {
     const all = visible();
     const map = threadById();
     const projFilter = allSessionsProjectFilter();
-    return orderedOpenTabIds()
+    return openTabIds()
       .map((id) => map.get(id))
       .filter((t): t is ThreadMeta => !!t && (!projFilter || projectKeyForThread(all, t) === projFilter));
   });
@@ -398,6 +409,30 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     setSearchReveal(itemId != null ? { threadId, itemId, query: q } : null);
   };
 
+  const toggleStar = async (thread: ThreadMeta) => {
+    if (thread.roamingRole || thread.subagent) return;
+    const members = chainMembersOf(visible(), thread.id);
+    const starredMembers = members.filter((m) => !!m.starred);
+    const nextStarred = starredMembers.length === 0;
+    const targets = nextStarred ? [thread] : starredMembers;
+    const targetIds = new Set(targets.map((m) => m.id));
+    setState((s) => {
+      for (const item of s.threads) {
+        if (targetIds.has(item.id)) item.starred = nextStarred;
+      }
+    });
+    try {
+      await Promise.all(targets.map((m) => api.setThreadStarred(m.id, nextStarred)));
+    } catch (err) {
+      setState((s) => {
+        for (const item of s.threads) {
+          if (targetIds.has(item.id)) item.starred = !nextStarred;
+        }
+      });
+      void message(String(err), { kind: "error" });
+    }
+  };
+
   const confirmDelete = async (thread: ThreadMeta) => {
     const members = chainMembersOf(visible(), thread.id);
     const childCount = Math.max(0, members.length - 1);
@@ -417,6 +452,8 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
     const st = () => threadChainStatus(t.id);
     const opened = () => isTabOpen(t.id);
     const pinned = () => isTabPinned(t.id);
+    const starred = () => isChainStarred(t.id);
+    const canStar = () => !t.roamingRole && !t.subagent;
     const active = () => activeTabRootId() === t.id;
     const badge = () => threadBadgeInfo(t);
 
@@ -453,6 +490,9 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             <Show when={st().unread > 0}>
               <span class="session-manager-pill unread">{st().unread} 未读</span>
             </Show>
+            <Show when={starred()}>
+              <span class="session-manager-pill starred">已收藏</span>
+            </Show>
             <Show when={pinned()}>
               <span class="session-manager-pill pinned">已固定</span>
             </Show>
@@ -479,6 +519,39 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               onClick={() => void stopThreadTask(t.id)}
             >
               <IconStop size={12} />
+            </button>
+          </Show>
+          <Show
+            when={
+              canAddNewColumn() &&
+              openTabIds().length > 0 &&
+              (!opened() || canSplitTabToNewColumn(t.id).allowed)
+            }
+          >
+            <button
+              type="button"
+              class="session-manager-act"
+              title="在右侧分屏打开"
+              onClick={() => {
+                props.onClose();
+                void splitColumn({
+                  anchorColumnId: focusedColumnId(),
+                  side: "right",
+                  openThreadId: t.id,
+                });
+              }}
+            >
+              <IconSplitRight size={12} />
+            </button>
+          </Show>
+          <Show when={canStar()}>
+            <button
+              type="button"
+              class={["session-manager-act", { starred: starred() }]}
+              title={starred() ? "取消收藏" : "收藏会话"}
+              onClick={() => void toggleStar(t)}
+            >
+              <IconStar size={12} filled={starred()} />
             </button>
           </Show>
           <button
@@ -554,6 +627,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             <button
               type="button"
               role="tab"
+              aria-selected={activeTab() === "all" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "all" }]}
               onClick={() => { setActiveTab("all"); inputRef?.focus({ preventScroll: true }); }}
             >
@@ -562,6 +636,16 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             <button
               type="button"
               role="tab"
+              aria-selected={activeTab() === "starred" ? "true" : "false"}
+              class={["session-manager-tab", { active: activeTab() === "starred" }]}
+              onClick={() => { setActiveTab("starred"); inputRef?.focus({ preventScroll: true }); }}
+            >
+              收藏 ({starredList().length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab() === "open" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "open" }]}
               onClick={() => { setActiveTab("open"); inputRef?.focus({ preventScroll: true }); }}
             >
@@ -570,6 +654,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             <button
               type="button"
               role="tab"
+              aria-selected={activeTab() === "running" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "running" }]}
               onClick={() => { setActiveTab("running"); inputRef?.focus({ preventScroll: true }); }}
             >
@@ -578,6 +663,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             <button
               type="button"
               role="tab"
+              aria-selected={activeTab() === "unread" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "unread" }]}
               onClick={() => { setActiveTab("unread"); inputRef?.focus({ preventScroll: true }); }}
             >
@@ -586,6 +672,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
             <button
               type="button"
               role="tab"
+              aria-selected={activeTab() === "closed" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "closed" }]}
               onClick={() => { setActiveTab("closed"); inputRef?.focus({ preventScroll: true }); }}
             >
@@ -664,6 +751,15 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
                     </div>
                   );
                 }}
+              </For>
+            </Show>
+
+            <Show when={activeTab() === "starred"}>
+              <For
+                each={starredList()}
+                fallback={<div class="session-search-empty">暂无收藏的会话</div>}
+              >
+                {(t) => renderSessionRow(t, true)}
               </For>
             </Show>
 

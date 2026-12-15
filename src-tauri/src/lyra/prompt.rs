@@ -1173,8 +1173,7 @@ mod tests {
             "Lyra provider 请求失败：CodeBuddy 工具 JSON 参数无效，未执行工具"
         ));
         for error in ["CodeBuddy 工具名称无效，未执行工具", "CodeBuddy 工具参数快照冲突，未执行工具",
-            "CodeBuddy 工具参数缺失，未执行工具", "CodeBuddy 当前模型不支持工具调用",
-            "Devin 工具参数不是完整 JSON 对象，未执行工具"] {
+            "CodeBuddy 工具参数缺失，未执行工具", "CodeBuddy 当前模型不支持工具调用"] {
             assert!(!is_retryable_provider_error(error), "{error}");
         }
     }

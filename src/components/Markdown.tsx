@@ -357,9 +357,10 @@ export function Markdown(props: { text: string; markFiles?: boolean; live?: bool
 
   const onClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement;
+    const paneThreadId = target.closest<HTMLElement>("[data-pane-thread-id]")?.dataset.paneThreadId || state.currentId || undefined;
     const imagePath = target.closest<HTMLImageElement>("img[data-image-path]")?.dataset.imagePath;
-    if (imagePath && state.currentId) {
-      openWorkspaceFile(imagePath);
+    if (imagePath && paneThreadId) {
+      openWorkspaceFile(imagePath, undefined, paneThreadId);
       return;
     }
     const btn = target.closest<HTMLButtonElement>(".code-copy");
@@ -386,14 +387,13 @@ export function Markdown(props: { text: string; markFiles?: boolean; live?: bool
 
     if (href) {
       const file = linkedFile(href);
-      if (file) { e.preventDefault(); openWorkspaceFile(file.path, file.line); return; }
+      if (file) { e.preventDefault(); openWorkspaceFile(file.path, file.line, paneThreadId); return; }
     }
 
     const file = target.closest<HTMLButtonElement>(".md-file-ref");
     const path = file?.dataset.path;
-    const id = state.currentId;
-    if (!path || !id) return;
-    openWorkspaceFile(path, file.dataset.line ? Number(file.dataset.line) : undefined);
+    if (!path || !paneThreadId) return;
+    openWorkspaceFile(path, file.dataset.line ? Number(file.dataset.line) : undefined, paneThreadId);
   };
 
   // md-seg 为 display:contents（不产生盒子），布局与单容器完全一致。

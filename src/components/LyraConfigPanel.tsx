@@ -35,7 +35,7 @@ import {
 } from "../lyraConfig";
 import { effortRank } from "../modelEfforts";
 
-const LOGIN_PRESETS = new Set(["devin", "codebuddy"]);
+const LOGIN_PRESETS = new Set(["codebuddy"]);
 /** 可在 Nova 里网页登录的预设。 */
 const WEB_LOGIN = LOGIN_PRESETS;
 
@@ -47,8 +47,6 @@ function LocalLogin(props: { preset: string; autoStart: boolean; onLoggedIn: () 
   const loginPreset = () => props.preset;
   const [waiting, setWaiting] = createSignal(false);
   const [error, setError] = createSignal("");
-  // 回调自动接收；端口不可用或浏览器在另一台机器时仍可粘贴。
-  const [pasted, setPasted] = createSignal("");
   let cancelled = false;
   onCleanup(() => (cancelled = true));
   const check = async () => {
@@ -60,7 +58,6 @@ function LocalLogin(props: { preset: string; autoStart: boolean; onLoggedIn: () 
   const login = async () => {
     setError("");
     setWaiting(true);
-    setPasted("");
     cancelled = false;
     try {
       const { state, url } = await api.lyraLoginStart(loginPreset(), site());
@@ -68,7 +65,7 @@ function LocalLogin(props: { preset: string; autoStart: boolean; onLoggedIn: () 
       // 与 CLI 一致：最多等 5 分钟。
       for (const end = Date.now() + 5 * 60_000; Date.now() < end && !cancelled; ) {
         await new Promise((r) => setTimeout(r, 1500));
-        if (!cancelled && (await api.lyraLoginPoll(loginPreset(), site(), state, pasted().trim()))) {
+        if (!cancelled && (await api.lyraLoginPoll(loginPreset(), site(), state))) {
           if (await check()) props.onLoggedIn();
           return;
         }
@@ -112,15 +109,6 @@ function LocalLogin(props: { preset: string; autoStart: boolean; onLoggedIn: () 
             <button type="button" class="btn secondary" onClick={() => (cancelled = true)}>取消</button>
           </Show>
         </div>
-        <Show when={waiting() && props.preset === "devin"}>
-          <input
-            class="field-input"
-            placeholder="登录后页面打不开？把地址栏里 http://127.0.0.1…/callback?code=… 粘贴到这里"
-            aria-label="登录跳转地址"
-            value={pasted()}
-            onInput={(e) => setPasted(e.currentTarget.value)}
-          />
-        </Show>
       </Show>
     </div>
   );
@@ -1462,7 +1450,7 @@ export function LyraConfigPanel(props: { section?: "providers" | "mcp" | "subage
         <Show when={!draft.providers.length}>
           <div class="lyra-empty">
             <span class="field-label">添加第一个模型服务商</span>
-            <span class="field-hint">server support 使用团队中转和 token；CodeBuddy 在 Nova 登录并原生直连服务器；本地 Codex / Claude Code / Devin 自动读取本机认证，其他预设填写 API Key。</span>
+            <span class="field-hint">server support 使用团队中转和 token；CodeBuddy 在 Nova 登录并原生直连服务器；本地 Codex / Claude Code 自动读取本机认证，其他预设填写 API Key。</span>
           </div>
         </Show>
         {/* For 按对象跟踪：头部插入时各项的展开状态不会错位。 */}

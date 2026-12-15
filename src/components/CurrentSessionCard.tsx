@@ -214,8 +214,8 @@ export function CurrentSessionCard() {
                     {thread().worktree!.branch}
                   </span>
                 </Show>
-                <Show when={(bridge()?.worldlineCount ?? 0) > 0}>
-                  <span class="csc-pill worldline">世界线 {bridge()!.worldlineCount}</span>
+                <Show when={bridge()?.kind === "chat" && (bridge()?.worldlineCount ?? 0) > 0}>
+                  <span class="csc-pill worldline">时间线 {bridge()!.worldlineCount}</span>
                 </Show>
                 <Show when={bridge()?.tokensLabel}>
                   <span class="csc-pill tokens">{bridge()!.tokensLabel}</span>
@@ -279,18 +279,18 @@ export function CurrentSessionCard() {
                 </button>
               </Show>
 
-              <Show when={bridge()?.canWorldline && bridge()?.toggleWorldline}>
+              <Show when={bridge()?.kind === "chat" && bridge()?.canWorldline && bridge()?.toggleWorldline}>
                 <button
                   type="button"
                   class={["csc-action-btn", { active: !!bridge()?.worldlineOpen }]}
-                  title={bridge()?.worldlineOpen ? "收起世界线分屏" : "展开世界线分屏"}
+                  title={bridge()?.worldlineOpen ? "收起分支时间线" : "打开分支时间线"}
                   onClick={() => {
                     bridge()!.toggleWorldline!();
                     closeRailPanel();
                   }}
                 >
                   <IconStopwatch size={12} />
-                  {bridge()?.worldlineOpen ? "收起世界线" : "世界线分屏"}
+                  {bridge()?.worldlineOpen ? "收起时间线" : "分支时间线"}
                 </button>
               </Show>
 
