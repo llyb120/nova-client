@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: nova-prepare-${{ env.RELEASE_CHANNEL }}
+      group: nova-prepare-develop
       cancel-in-progress: false
     outputs:
       version: ${{ steps.ver.outputs.version }}
@@ -99,7 +99,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
-      group: nova-publish-${{ env.RELEASE_CHANNEL }}
+      group: nova-publish-develop
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
