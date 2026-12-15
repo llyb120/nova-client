@@ -133,9 +133,15 @@ export function TerminalComposer(props: {
   const flushInputResize = () => {
     resizeFrame = undefined;
     if (!textareaRef) return;
-    textareaRef.style.height = "auto";
-    const nextHeight = Math.max(44, Math.min(textareaRef.scrollHeight, 180));
-    textareaRef.style.height = `${nextHeight}px`;
+    if (!textareaRef.value) {
+      textareaRef.style.height = "";
+      return;
+    }
+    textareaRef.style.height = "0px";
+    const style = getComputedStyle(textareaRef);
+    const minH = Number.parseFloat(style.minHeight) || 44;
+    const nextHeight = Math.min(textareaRef.scrollHeight, 180);
+    textareaRef.style.height = nextHeight <= minH + 1 ? "" : `${nextHeight}px`;
   };
 
   const resizeInput = () => {
@@ -303,7 +309,7 @@ export function TerminalComposer(props: {
   const clearInput = () => {
     setText("");
     attach.clear();
-    if (textareaRef) textareaRef.style.height = "44px";
+    if (textareaRef) textareaRef.style.height = "";
   };
 
   const withdrawQueuedPrompt = (item: TerminalQueuedPrompt) => {

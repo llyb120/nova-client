@@ -78,20 +78,24 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
   let slashMenuRef: HTMLDivElement | undefined;
   let historyMenuRef: HTMLDivElement | undefined;
   let resizeFrame: number | undefined;
-  let maxInputHeight: number | undefined;
   let pasteAsPaths = false;
   let pastePathsSeq = 0;
 
   const flushInputResize = () => {
     resizeFrame = undefined;
     if (!textareaRef) return;
-    textareaRef.style.height = "auto";
-    if (maxInputHeight === undefined) {
-      const value = Number.parseFloat(getComputedStyle(textareaRef).maxHeight);
-      maxInputHeight = Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
+    // 输入框为空时清掉行内 height，完全交由 CSS min-height 驱动，避免窗口缩放或分屏拖拽后不同列残留旧像素高度。
+    if (!textareaRef.value) {
+      textareaRef.style.height = "";
+      return;
     }
+    textareaRef.style.height = "0px";
+    const style = getComputedStyle(textareaRef);
+    const minH = Number.parseFloat(style.minHeight) || 0;
+    const maxH = Number.parseFloat(style.maxHeight);
+    const limit = Number.isFinite(maxH) ? maxH : Number.POSITIVE_INFINITY;
     const next = textareaRef.scrollHeight;
-    textareaRef.style.height = Math.min(next, maxInputHeight) + "px";
+    textareaRef.style.height = next <= minH + 1 ? "" : `${Math.min(next, limit)}px`;
   };
 
   const resizeInput = () => {
@@ -99,6 +103,15 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
   };
 
   createEffect(text, resizeInput);
+
+  onSettled(() => {
+    if (!textareaRef) return;
+    const ro = new ResizeObserver(() => {
+      if (textareaRef?.value) resizeInput();
+    });
+    ro.observe(textareaRef);
+    return () => ro.disconnect();
+  });
 
   const insertShortcutText = (snippet: string, mayFocus: boolean): boolean => {
     if (!textareaRef || !isFocused()) return false;
@@ -422,7 +435,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
     setText("");
     setHistoryOpen(false);
     attach.clear();
-    if (textareaRef) textareaRef.style.height = "auto";
+    if (textareaRef) textareaRef.style.height = "";
   };
 
   const sendQueuedPromptNow = (item: QueuedPrompt, steerNow = false) => {

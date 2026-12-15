@@ -955,7 +955,7 @@
 }
 .terminal-composer-dock.is-agy,
 .cli-chat-view {
-  --terminal-input-min-height: 76px;
+  --terminal-input-min-height: clamp(66px, 9.5vh, 92px);
 }
 .terminal-composer-stack {
   position: absolute;
