@@ -7,7 +7,7 @@ import { EditorView } from "@codemirror/view";
 import WorkspaceCode from "./WorkspaceCode";
 import WorkspaceGit from "./WorkspaceGit";
 import { api } from "../ipc";
-import { state, ensureHistoryItems, threadCwdOf } from "../store";
+import { state, ensureHistoryItems, threadCwdOf, headlessAvailable } from "../store";
 import { isFileDropBlocked, workspaceFileDropTarget } from "../utils";
 import { workspaceLayout, setWorkspaceLayout, type WorkspaceMode } from "../workspaceLayout";
 import { collectWorkspaceArtifacts } from "../workspaceArtifacts";
@@ -77,7 +77,7 @@ export default function WorkspacePanel(props: {
   };
   // 关掉无头浏览器开关后「浏览器」页不再存在，退回到文件页。
   createEffect(
-    () => mode() === "browser" && !state.settings?.headlessBrowserEnabled,
+    () => mode() === "browser" && !headlessAvailable(),
     missing => { if (missing) setWorkspaceLayout({ mode: "files" }); },
   );
   const [artifacts, setArtifacts] = createSignal<string[]>([]);
@@ -478,7 +478,7 @@ export default function WorkspacePanel(props: {
         <button aria-pressed={mode() === "artifacts" ? "true" : "false"} onClick={() => { setMode("artifacts"); setBrowse(false); refreshArtifacts(); }}>产物 · {artifacts().length}</button>
       </Show>
       <button aria-pressed={mode() === "git" ? "true" : "false"} onClick={() => { setMode("git"); setBrowse(false); }}>Git 变动</button>
-      <Show when={!props.isCliThread && state.settings?.headlessBrowserEnabled}>
+      <Show when={!props.isCliThread && headlessAvailable()}>
         <button aria-pressed={mode() === "browser" ? "true" : "false"} title="无头浏览器实时画面" onClick={() => { setMode("browser"); setBrowse(false); }}>浏览器</button>
       </Show>
       <Show when={!props.isCliThread}>
@@ -492,7 +492,7 @@ export default function WorkspacePanel(props: {
     </nav>
     <Show when={mode() === "layout"}><LayoutPanel threadId={threadId} /></Show>
     <Show when={mode() === "browser"}>
-      <Show when={state.settings?.headlessBrowserEnabled} fallback={<p class="workspace-empty">纯有头模式（未启动无头进程）：如需双引擎与侧栏无头预览，请在新会话页打开「无头浏览器」开关</p>}>
+      <Show when={headlessAvailable()} fallback={<p class="workspace-empty">纯有头模式（未启动无头进程）：如需双引擎与侧栏无头预览，请在新会话页打开「无头浏览器」开关</p>}>
         <WorkspaceBrowser threadId={threadId} />
       </Show>
     </Show>

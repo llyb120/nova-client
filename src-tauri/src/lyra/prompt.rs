@@ -695,7 +695,7 @@ pub const SCREENSHOT_RULES: &str = "浏览器截图与坐标：返回截图已�
 unchanged=true 表示画面未变，直接沿用最新 snapshotId；带 frame 标记的滚屏中间帧仅供阅读，不可点击。";
 
 /// Hand off native dialogs by exact process and window, never stale viewport pixels.
-pub const CROSS_TOOL_HANDOFF_RULES: &str = "Chrome × 桌面（Cua）协同：网页优先用 browser_*（查看用户真实 Chrome 已开标签或复用登录态用 browser_tabs(action=\"list\") 或 mode=\"real\"），仅系统原生对话框（#32770/打印/认证）或扩展未接管的受限页才用 Cua；用户明确指定操作方式时遵从。上传优先用 upload。遇原生对话框检查 delta.handoff.suggestedCall，用 get_window_state 读取 pid 和 window_id 对应窗口，缺少 PID 则用 list_windows。可用 _after 和 _when 守卫交接。不要把 viewportScreenRect 或浏览器编号当作窗口像素或 Cua token。Chrome 的 background: true 与 Cua 的 delivery_mode:\"background\" 分开使用。返回网页后用 browser_view。";
+pub const CROSS_TOOL_HANDOFF_RULES: &str = "Chrome × 桌面（Cua）协同：网页优先用 browser_*（查看用户真实 Chrome 已开标签或复用登录态用 browser_tabs(action=\"list\") 或 mode=\"real\"），仅系统原生对话框（#32770/打印/认证）或用户要求协助打开 Chrome 调试设置时才用 Cua。未连接 CDP 时仅可使用无头浏览器，开启调试和授权连接必须由用户本人完成；用户明确指定操作方式时遵从。上传优先用 upload。遇原生对话框检查 delta.handoff.suggestedCall，用 get_window_state 读取 pid 和 window_id 对应窗口，缺少 PID 则用 list_windows。可用 _after 和 _when 守卫交接。不要把 viewportScreenRect 或浏览器编号当作窗口像素或 Cua token。Chrome 的 background: true 与 Cua 的 delivery_mode:\"background\" 分开使用。返回网页后用 browser_view。";
 
 fn ui_style_guidance(allow_browser: bool) -> String {
     let mut rules = "同屏已知步骤一起做，核对目标是否达成，勿盲重放不可逆操作。验证码或授权弹窗交给用户。".to_string();

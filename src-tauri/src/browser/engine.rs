@@ -1,11 +1,11 @@
 //! Unified pointer-driven browser engine shared by Headless Chrome (direct CDP WS)
-//! and Real Chrome (extension persistent WS).
+//! and Real Chrome (user-authorized CDP).
 use crate::browser::{
     annotate::{
         process_screenshot_bytes_with_guard_cursors, process_screenshot_with_guard_cursors,
         ShotMapping, SomBox,
     },
-    cdp_direct, ext_ws,
+    cdp_attached, cdp_direct,
     protocol::{
         key_spec, normalized_url, upload_files, upload_files_with_allowlist, RawActResult, RawView,
         Step, TabInfo, ViewOptions,
@@ -23,6 +23,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Listener, Manager};
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "cdp_attached_test.rs"]
+mod cdp_attached_test;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 const SNAPSHOT_MAX: usize = 64;
@@ -81,7 +85,7 @@ pub(crate) fn wait_until_conflict_phase1_ms(
 /// Folds blind `Step::Wait { ms }` runs that immediately precede `Step::WaitUntil` into a tiny
 /// `<= 250ms` settle head-start and adds the remaining budget into `wait_until.timeout_ms`, so
 /// `wait_until` polls immediately and exits as soon as the condition is satisfied instead of
-/// burning multi-second blind sleeps first. Idempotent across Rust engine + extension worker.
+/// burning multi-second blind sleeps first. Idempotent across repeated calls.
 fn fold_wait_before_wait_until(steps: &mut [Step]) {
     let mut i = 0;
     while i < steps.len() {
@@ -277,7 +281,7 @@ fn extract_browser_pid(fg: Option<&Value>) -> Option<u32> {
         .and_then(|p| u32::try_from(p).ok())
 }
 
-/// Calibrates extension-estimated `viewportScreenRect` (`[sx, sy, pw, ph, dpr]`) against `<0.2ms`
+/// Calibrates CDP-estimated `viewportScreenRect` (`[sx, sy, pw, ph, dpr]`) against `<0.2ms`
 /// Win32 Per-Monitor DPI v2 `Chrome_RenderWidgetHostHWND` bounds `[sx, sy, pw, ph, dpi]`.
 /// Eliminates secondary-monitor `window.screenX` DPI virtualization and custom bookmark-bar/chrome
 /// height skew while preserving `ext_vsr` if docked DevTools alters outer client dimensions.
@@ -673,7 +677,6 @@ struct TabSnapshot {
 }
 
 pub(crate) struct EngineState {
-    started_ms: i64,
     /// Fine-grained per-`(mode, tab)` async mutexes replacing global serialization.
     tab_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// `"{owner}:{root}" -> active tab binding (with headless epoch + LRU timestamp)`
@@ -689,7 +692,6 @@ pub(crate) struct EngineState {
 impl Default for EngineState {
     fn default() -> Self {
         Self {
-            started_ms: chrono::Utc::now().timestamp_millis(),
             tab_locks: Mutex::new(HashMap::new()),
             active_tabs: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
@@ -944,7 +946,7 @@ fn items_signature(items: &[Value]) -> u64 {
 
 pub(crate) fn init(app: &AppHandle) {
     app.manage(EngineState::default());
-    ext_ws::init(app);
+    app.manage(cdp_attached::Attachment::default());
     cdp_direct::init_headless(app);
     let enabled = app
         .state::<crate::AppState>()
@@ -952,7 +954,7 @@ pub(crate) fn init(app: &AppHandle) {
         .lock()
         .unwrap()
         .headless_browser_enabled;
-    ext_ws::set_prefer_headless(app, enabled);
+    cdp_direct::set_prefer_headless(app, enabled);
     let _ = APP.set(app.clone());
     // Dismiss any active virtual mouse cursor only when the task/turn finishes, cancels, or errors
     // (never mid-task while another turn is actively driving the browser).
@@ -976,8 +978,8 @@ pub(crate) fn init(app: &AppHandle) {
                 return;
             }
             cdp_direct::dismiss_headless_cursor(&app_handle, None).await;
-            if ext_ws::is_connected(&app_handle) {
-                let _ = ext_ws::request(&app_handle, "cursor_hide", json!({})).await;
+            for client in cdp_attached::clients(&app_handle) {
+                client.dismiss_cursor(None).await;
             }
         });
     });
@@ -1089,15 +1091,8 @@ fn resolve_tab(
     current_headless_epoch: Option<u64>,
 ) -> Result<String, String> {
     if let Some(tag) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        if tag.strip_prefix('C').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
-            let active = state.active_tabs.lock().unwrap();
-            let (_, client) = active
-                .get(skey)
-                .and_then(|b| b.tag.strip_prefix('C'))
-                .and_then(|t| t.split_once('-'))
-                .filter(|(n, id)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !id.is_empty())
-                .ok_or_else(|| format!("短标签 {tag} 缺少浏览器标识；请调用 browser_tabs(action=\"list\") 并使用返回的完整 tag，无需重新打开网页"))?;
-            return Ok(format!("{tag}-{client}"));
+        if tag.starts_with('C') && !cdp_attached::is_tag(tag) {
+            return Err("请用 browser_tabs(action=\"list\") 重新选择完整的 CDP 标签 ID".into());
         }
         return Ok(tag.to_string());
     }
@@ -1351,16 +1346,6 @@ fn is_stale_tab_error(err: &str) -> bool {
     err.contains("不存在或已关闭")
 }
 
-fn tab_prefix_and_client(tag: &str) -> Option<(&str, &str)> {
-    let rest = tag.strip_prefix('C').or_else(|| tag.strip_prefix('c'))?;
-    let (num, client) = rest.split_once('-')?;
-    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && !client.is_empty() {
-        Some((&tag[..1 + num.len()], client))
-    } else {
-        None
-    }
-}
-
 fn normalize_open_url(raw: Option<&str>) -> Result<Option<String>, String> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
@@ -1369,73 +1354,19 @@ fn normalize_open_url(raw: Option<&str>) -> Result<Option<String>, String> {
     }
 }
 
-#[derive(Debug)]
-struct FilteredTabList {
-    tabs: Vec<TabInfo>,
-    rebound_from: Option<String>,
-    include_all_tabs: bool,
-}
-
-fn filter_tabs_with_query(
-    all_tabs: &[TabInfo],
-    query: &str,
-    prev_url_for_stale: Option<&str>,
-) -> FilteredTabList {
-    let q = query.trim();
-    if q.is_empty() {
-        return FilteredTabList {
-            tabs: all_tabs.to_vec(),
-            rebound_from: None,
-            include_all_tabs: false,
-        };
-    }
-    let ql = q.to_lowercase();
-    let matched: Vec<TabInfo> = all_tabs
-        .iter()
-        .filter(|t| {
-            t.tag.to_lowercase().contains(&ql)
-                || t.title.to_lowercase().contains(&ql)
-                || t.url.to_lowercase().contains(&ql)
-        })
-        .cloned()
-        .collect();
-    if !matched.is_empty() {
-        return FilteredTabList {
-            tabs: matched,
-            rebound_from: None,
-            include_all_tabs: false,
-        };
-    }
-    if tab_prefix_and_client(q).is_some() {
-        if let StaleTabRecovery::Resolved(new_tag) =
-            recover_stale_tab(q, prev_url_for_stale, all_tabs, true)
-        {
-            if let Some(rebound) = all_tabs.iter().find(|t| t.tag == new_tag).cloned() {
-                return FilteredTabList {
-                    tabs: vec![rebound],
-                    rebound_from: Some(q.to_string()),
-                    include_all_tabs: false,
-                };
-            }
+fn filter_tabs_with_query(all_tabs: &[TabInfo], query: &str) -> Vec<TabInfo> {
+    let q = query.trim().to_lowercase();
+    // A stale ID or CD-…-1 must never match CD-…-10 or an unrelated page title.
+    let is_id = q.starts_with("cd-") || q.strip_prefix('h')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    all_tabs.iter().filter(|t| {
+        if is_id {
+            t.tag.eq_ignore_ascii_case(&q)
+        } else {
+            t.tag.to_lowercase().contains(&q) || t.title.to_lowercase().contains(&q)
+                || t.url.to_lowercase().contains(&q)
         }
-        return FilteredTabList {
-            tabs: Vec::new(),
-            rebound_from: None,
-            include_all_tabs: true,
-        };
-    }
-    FilteredTabList {
-        tabs: Vec::new(),
-        rebound_from: None,
-        include_all_tabs: false,
-    }
-}
-
-fn same_url_origin(a: &str, b: &str) -> bool {
-    let (Ok(ua), Ok(ub)) = (tauri::Url::parse(a), tauri::Url::parse(b)) else {
-        return false;
-    };
-    ua.origin() == ub.origin()
+    }).cloned().collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1454,77 +1385,39 @@ fn format_stale_tab_error(stale_tag: &str, live_tabs: &[TabInfo]) -> String {
     format!("标签 {stale_tag} 不存在或已关闭；当前打开标签：{summary}")
 }
 
-/// Attempts unambiguous stale-tab recovery (e.g. after a Chrome extension reload rotated the tag
-/// client suffix `C1-2fd12e51` -> `C1-23d293a0` while keeping the same URL or numeric `C1-` prefix).
-/// Falls back to a rich error embedding the live tab list so callers never need an extra `list` turn.
+/// Only rebind a managed tab within the same owner. Each CDP connection has
+/// fresh IDs, even for a page that happens to have the same URL.
 fn recover_stale_tab(
     stale_tag: &str,
     prev_url: Option<&str>,
     live_tabs: &[TabInfo],
     allow_auto_resolve: bool,
 ) -> StaleTabRecovery {
-    if allow_auto_resolve {
+    if allow_auto_resolve && stale_tag.starts_with('H') {
         if let Some(exact) = live_tabs.iter().find(|t| t.tag.eq_ignore_ascii_case(stale_tag)) {
             return StaleTabRecovery::Resolved(exact.tag.clone());
         }
-        let prev_http = prev_url
-            .map(str::trim)
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-        let stale_parts = tab_prefix_and_client(stale_tag);
-        let client_rotated = stale_parts.is_some_and(|(_, old_client)| {
-            !live_tabs.is_empty()
-                && !live_tabs
-                    .iter()
-                    .any(|t| tab_prefix_and_client(&t.tag).is_some_and(|(_, c)| c.eq_ignore_ascii_case(old_client)))
-        });
-
-        // 1. Exact URL match against a live controllable tab.
-        if let Some(url) = prev_http {
-            let url_hits: Vec<&TabInfo> = live_tabs
-                .iter()
-                .filter(|t| t.controllable && t.url == url)
-                .collect();
-            if url_hits.len() == 1 {
-                return StaleTabRecovery::Resolved(url_hits[0].tag.clone());
-            }
-            if url_hits.len() > 1 {
-                if let Some((prefix, _)) = stale_parts.filter(|_| client_rotated) {
-                    let prefix_hits: Vec<&TabInfo> = url_hits
-                        .iter()
-                        .copied()
-                        .filter(|t| tab_prefix_and_client(&t.tag).is_some_and(|(p, _)| p.eq_ignore_ascii_case(prefix)))
-                        .collect();
-                    if prefix_hits.len() == 1 {
-                        return StaleTabRecovery::Resolved(prefix_hits[0].tag.clone());
-                    }
-                }
-            }
-        }
-
-        // 2. Post-extension-reload same numeric `C<n>-` prefix when clientId rotated cleanly.
-        if client_rotated {
-            if let Some((prefix, _)) = stale_parts {
-                let prefix_hits: Vec<&TabInfo> = live_tabs
-                    .iter()
-                    .filter(|t| {
-                        t.controllable
-                            && tab_prefix_and_client(&t.tag).is_some_and(|(p, _)| p.eq_ignore_ascii_case(prefix))
-                    })
-                    .collect();
-                if prefix_hits.len() == 1 {
-                    let candidate = prefix_hits[0];
-                    let origin_compatible = match prev_http {
-                        None => true,
-                        Some(old_u) => same_url_origin(&candidate.url, old_u),
-                    };
-                    if origin_compatible {
-                        return StaleTabRecovery::Resolved(candidate.tag.clone());
-                    }
-                }
+        if let Some(url) = prev_url.filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+            let mut hits = live_tabs.iter().filter(|t| t.tag.starts_with('H') && t.controllable && t.url == url);
+            if let (Some(tab), None) = (hits.next(), hits.next()) {
+                return StaleTabRecovery::Resolved(tab.tag.clone());
             }
         }
     }
     StaleTabRecovery::NotFound(format_stale_tab_error(stale_tag, live_tabs))
+}
+
+/// A CD- tag must stay bound to its original connection,
+/// and a headless tag must retain the existing per-session ownership check.
+async fn direct_for_tab(
+    app: &AppHandle, owner: &str, headless: bool, tag: &str,
+) -> Result<cdp_direct::CdpClient, String> {
+    if !headless {
+        return cdp_attached::for_tab(app, tag);
+    }
+    let client = cdp_direct::ensure_headless(app).await?;
+    cdp_direct::verify_headless_tab_access(app, owner, tag)?;
+    Ok(client)
 }
 
 async fn fetch_live_tabs(
@@ -1536,6 +1429,9 @@ async fn fetch_live_tabs(
     current_headless_epoch: Option<u64>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<TabInfo>, String> {
+    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("操作已取消".into());
+    }
     if headless {
         let Some(client) = cdp_direct::current_client(app) else {
             return Ok(Vec::new());
@@ -1543,8 +1439,9 @@ async fn fetch_live_tabs(
         let preferred = bound_tab_for(state, skey, current_headless_epoch);
         return Ok(cdp_direct::list_tabs_for_owner(app, &client, owner, preferred.as_deref()));
     }
-    let res = ext_ws::request_cancellable(app, "tabs", json!({}), cancelled).await?;
-    serde_json::from_value(res["tabs"].clone()).map_err(|e| format!("无法解析 Chrome 标签列表：{e}"))
+    let client = cdp_attached::current(app).ok_or(cdp_attached::OFFLINE)?;
+    client.refresh_targets().await?;
+    Ok(client.list_tabs())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1609,28 +1506,19 @@ async fn try_recover_stale_tab(
     allow_auto_resolve: bool,
     cancelled: Option<&AtomicBool>,
 ) -> Result<String, String> {
-    if !is_stale_tab_error(&err) {
+    if !headless || !is_stale_tab_error(&err) || cdp_attached::is_tag(stale_tag) {
         return Err(err);
     }
     let prev_url = state
         .get_snapshot(&format!("{skey}:{stale_tag}"))
         .map(|s| s.url);
     let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
-    let Ok(live_tabs) = fetch_live_tabs(app, state, skey, owner, headless, cur_epoch, cancelled).await else {
-        return Err(err);
-    };
+    let live_tabs = fetch_live_tabs(app, state, skey, owner, true, cur_epoch, cancelled).await?;
     match recover_stale_tab(stale_tag, prev_url.as_deref(), &live_tabs, allow_auto_resolve) {
         StaleTabRecovery::Resolved(new_tag) => {
-            let ep = if headless {
-                cdp_direct::headless_epoch(app)
-            } else {
-                0
-            };
-            bind_tab(state, skey, &new_tag, ep);
-            if headless {
-                cdp_direct::claim_tab(app, owner, &new_tag);
-                cdp_direct::mark_active_tab(app, owner, &new_tag);
-            }
+            bind_tab(state, skey, &new_tag, cdp_direct::headless_epoch(app));
+            cdp_direct::claim_tab(app, owner, &new_tag);
+            cdp_direct::mark_active_tab(app, owner, &new_tag);
             state.migrate_snapshot(
                 &format!("{skey}:{stale_tag}"),
                 &format!("{skey}:{new_tag}"),
@@ -1654,18 +1542,6 @@ fn parse_screenshot_arg(val: Option<&Value>, default_bool: bool) -> (bool, bool)
         Some(Value::String(s)) if s.eq_ignore_ascii_case("auto") => (true, true),
         _ => (default_bool, false),
     }
-}
-
-fn extract_raw_view(mut val: Value, binary: Option<Vec<u8>>, nested_key: Option<&str>) -> Option<RawView> {
-    let view_val = match nested_key {
-        Some(k) => val.as_object_mut()?.remove(k)?,
-        None => val,
-    };
-    let mut raw: RawView = serde_json::from_value(view_val).ok()?;
-    if binary.is_some() {
-        raw.screenshot_bytes = binary;
-    }
-    Some(raw)
 }
 
 fn strip_coords_tail(line: &str) -> &str {
@@ -1855,18 +1731,31 @@ fn decide_browser_engine(
     let tab_is_headless = tab.is_some_and(|t| t.starts_with('H'));
     let mode = explicit_mode.map(str::trim).filter(|s| !s.is_empty());
 
+    if !real_connected {
+        // Never redirect a command targeting a disconnected tab to another
+        // user's page. New auto-mode work can still use the managed browser.
+        let new_work = tool == "browser_tabs" && matches!(action, Some("list" | "open"));
+        if mode == Some("real") || tab_is_real || incognito
+            || (!new_work && tab.is_none() && bound_tab.is_some_and(|t|t.starts_with('C'))) {
+            return Err(cdp_attached::OFFLINE.into());
+        }
+        return Ok(EngineRoute::Headless);
+    }
+    if incognito && mode == Some("headless") {
+        return Err("临时无痕窗口需要已授权的真实 Chrome".into());
+    }
     match mode {
         Some("real") => {
             if tab_is_headless {
                 return Err(format!(
-                    "mode=\"real\" 与无头标签 {} 冲突；请省略 mode 或传入真实 Chrome 标签（C*）",
+                    "mode=\"real\" 与无头标签 {} 冲突；请省略 mode 或传入真实 Chrome 标签（CD-*）",
                     tab.unwrap_or_default()
                 ));
             }
             return Ok(EngineRoute::Real);
         }
         Some("headless") => {
-            if !dual_enabled {
+            if !dual_enabled && !headless_running {
                 return Err(
                     "无头浏览器已关闭；请在界面打开「无头浏览器」开关后再使用 mode=\"headless\"，或改用真实 Chrome（mode=\"real\"）"
                         .into(),
@@ -1888,7 +1777,7 @@ fn decide_browser_engine(
         return Ok(EngineRoute::Real);
     }
     if tab_is_headless {
-        if !dual_enabled {
+        if !dual_enabled && !headless_running {
             return Err(format!(
                 "无头浏览器已关闭，无法操作无头标签 {}；请打开「无头浏览器」开关或切换到真实 Chrome 标签",
                 tab.unwrap_or_default()
@@ -1898,6 +1787,11 @@ fn decide_browser_engine(
     }
 
     if !dual_enabled {
+        if headless_running && bound_tab.is_some_and(|t| t.starts_with('H'))
+            && !(tool == "browser_tabs" && matches!(action, Some("list" | "open")))
+        {
+            return Ok(EngineRoute::Headless);
+        }
         return Ok(EngineRoute::Real);
     }
 
@@ -1938,8 +1832,14 @@ fn decide_browser_engine(
 
 pub(crate) fn is_headless_for(owner: &str) -> bool {
     APP.get().is_some_and(|app| {
-        ext_ws::prefers_headless_for(app, owner) && !cdp_direct::requires_headed(app, owner)
+        cdp_attached::current(app).is_none() || (cdp_direct::prefers_headless(app) && !cdp_direct::requires_headed(app, owner))
     })
+}
+
+pub(crate) fn has_cdp_window(app_name: &str) -> bool {
+    let name = app_name.to_ascii_lowercase();
+    ["chrome", "chromium", "msedge", "microsoft edge", "brave"].iter().any(|s| name.contains(s))
+        && APP.get().is_some_and(|app| cdp_attached::current(app).is_some())
 }
 
 /// Public entry point for Lyra tool execution (delegates to cancellable variant).
@@ -1975,17 +1875,19 @@ pub(crate) async fn execute_tool_cancellable(
         }
     }
 
-    let dual_enabled = ext_ws::prefers_headless_for(app, owner);
+    let dual_enabled = cdp_direct::prefers_headless(app);
     let headed_locked = cdp_direct::requires_headed(app, owner);
-    let real_connected = ext_ws::is_connected(app);
+    let attached = cdp_attached::current(app);
+    let real_connected = attached.is_some();
     let headless_running = cdp_direct::current_client(app).is_some();
     let cur_epoch = headless_running.then(|| cdp_direct::headless_epoch(app));
     let bound_tab = bound_tab_for(&state, &skey, cur_epoch);
 
     if name == "browser_debug" && checked["kind"].as_str() == Some("status") {
-        let mut status = crate::browser::extension_status_summary(app).await;
-        status["dualEngineEnabled"] = json!(dual_enabled);
-        status["headlessPreferred"] = json!(dual_enabled && !headed_locked);
+        let mut status = cdp_attached::status(app);
+        status["connected"] = json!(real_connected || headless_running);
+        status["dualEngineEnabled"] = json!(dual_enabled && real_connected);
+        status["headlessPreferred"] = json!(!real_connected || (dual_enabled && !headed_locked));
         status["headlessRunning"] = json!(headless_running);
         status["activeTab"] = json!(bound_tab);
         return Ok(status);
@@ -2004,6 +1906,12 @@ pub(crate) async fn execute_tool_cancellable(
         checked["incognito"] == true,
     )?;
     let headless = matches!(route, EngineRoute::Headless);
+    if checked["incognito"] == true && !matches!(checked["action"].as_str(), Some("list" | "open")) {
+        return Err("incognito 仅适用于列出或新建标签".into());
+    }
+    if checked["incognito"] == true && checked["action"] == "open" && headless {
+        return Err("临时无痕窗口需要已授权的真实 Chrome".into());
+    }
 
     let mutating = name == "browser_act"
         || (name == "browser_eval" && checked["view"] == true)
@@ -2030,9 +1938,9 @@ pub(crate) async fn execute_tool_cancellable(
 
     let mut result = match name {
         "browser_tabs" => {
-            if matches!(route, EngineRoute::DualList) {
+            if checked["action"] == "list" {
                 drop(lease);
-                exec_tabs_dual_list(app, &state, &skey, owner, &checked, cancel_ref).await?
+                exec_tabs_combined_list(app, &state, &skey, owner, &checked, cancel_ref, route).await?
             } else {
                 exec_tabs(app, &state, &skey, owner, headless, &checked, cancel_ref, lease).await?
             }
@@ -2058,7 +1966,7 @@ pub(crate) async fn execute_tool_cancellable(
         if let Some(ag) = result.get_mut("authGate").and_then(Value::as_object_mut) {
             ag.insert(
                 "hint".into(),
-                json!("检测到登录/人机校验拦截（当前为无头浏览器，真实 Chrome 扩展已在线）。严禁绕过验证码；若该站点已在真实 Chrome 登录，可直接调用 browser_tabs(action=\"open\", url=..., mode=\"real\") 切换有头复用登录态，或提示用户在侧栏点击「切到有头」接管控制"),
+                json!("检测到登录/人机校验拦截（当前为无头浏览器，真实 Chrome 已连接）。严禁绕过验证码；若该站点已在真实 Chrome 登录，可直接调用 browser_tabs(action=\"open\", url=..., mode=\"real\") 切换有头复用登录态，或提示用户在侧栏点击「切到有头」接管控制"),
             );
         }
     }
@@ -2075,13 +1983,14 @@ pub(crate) async fn execute_tool_cancellable(
     Ok(result)
 }
 
-async fn exec_tabs_dual_list(
+async fn exec_tabs_combined_list(
     app: &AppHandle,
     state: &EngineState,
     skey: &str,
     owner: &str,
     args: &Value,
     cancelled: Option<&AtomicBool>,
+    route: EngineRoute,
 ) -> Result<Value, String> {
     let with_view = args["view"].as_bool().unwrap_or(true);
     let is_background = args["background"].as_bool().unwrap_or(false);
@@ -2092,34 +2001,45 @@ async fn exec_tabs_dual_list(
     let want_incognito = args["incognito"].as_bool();
 
     let mut all_tabs: Vec<TabInfo> = Vec::new();
-    let mut real_connected = ext_ws::is_connected(app);
-    let mut incognito_allowed: Option<Value> = None;
-
-    // 1. Collect Real Chrome tabs when the extension is connected (non-fatal if offline).
-    if real_connected {
-        let filter = want_incognito.map_or_else(|| json!({}), |v| json!({ "incognito": v }));
-        match ext_ws::request_cancellable(app, "tabs", filter, cancelled).await {
-            Ok(res) => {
-                if let Ok(real_tabs) = serde_json::from_value::<Vec<TabInfo>>(res["tabs"].clone()) {
-                    all_tabs.extend(real_tabs);
-                }
-                if !res["incognitoAllowed"].is_null() {
-                    incognito_allowed = Some(res["incognitoAllowed"].clone());
-                }
+    let real_connected = cdp_attached::current(app).is_some();
+    let mode = match route {
+        EngineRoute::DualList => "dual",
+        EngineRoute::Real => "real",
+        EngineRoute::Headless => "headless",
+    };
+    let mut incognito_allowed = false;
+    let mut labels = std::collections::HashMap::new();
+    if route != EngineRoute::Headless {
+        for (name, client) in cdp_attached::named_clients(app) {
+            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("操作已取消".into());
             }
-            Err(_) => {
-                real_connected = ext_ws::is_connected(app);
+            client.refresh_targets().await?;
+            incognito_allowed |= client.private_allowed();
+            for tab in client.list_tabs() {
+                if want_incognito.is_none_or(|v| tab.incognito == v) {
+                    labels.insert(tab.tag.clone(), name.clone());
+                    all_tabs.push(tab);
+                }
             }
         }
     }
+    let labeled_tabs = |tabs: &[TabInfo]| {
+        let mut values = compact_tabs(tabs);
+        for (v, tab) in values.iter_mut().zip(tabs) {
+            if let Some(name) = labels.get(&tab.tag) {
+                v["browser"] = json!(name);
+            }
+        }
+        values
+    };
 
-    // 2. Collect this session's Headless Chrome tabs ONLY if headless is already running
-    //    (never cold-launch headless just to answer a tab list!).
+    // A list operation must never start a browser process.
     let headless_client = cdp_direct::current_client(app);
     let headless_running = headless_client.is_some();
     let cur_epoch = headless_running.then(|| cdp_direct::headless_epoch(app));
     if let (Some(client), Some(epoch)) = (headless_client, cur_epoch) {
-        if want_incognito != Some(true) {
+        if route != EngineRoute::Real && want_incognito != Some(true) {
             state.active_tabs.lock().unwrap().retain(|_, b| {
                 !(b.tag.starts_with('H') && b.headless_epoch != 0 && b.headless_epoch != epoch)
             });
@@ -2131,10 +2051,9 @@ async fn exec_tabs_dual_list(
     }
 
     if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        let prev_url = state.get_snapshot(&format!("{skey}:{q}")).map(|s| s.url);
-        let filtered = filter_tabs_with_query(&all_tabs, q, prev_url.as_deref());
-        if filtered.tabs.len() == 1 && filtered.tabs[0].controllable {
-            let tag = filtered.tabs[0].tag.clone();
+        let filtered = filter_tabs_with_query(&all_tabs, q);
+        if filtered.len() == 1 && filtered[0].controllable {
+            let tag = filtered[0].tag.clone();
             let is_headless_tab = tag.starts_with('H');
             let mode_str = if is_headless_tab { "headless" } else { "real" };
             let tab_mutex = state.lock_for(mode_str, &tag);
@@ -2146,19 +2065,14 @@ async fn exec_tabs_dual_list(
             } else {
                 bind_tab(state, skey, &tag, 0);
             }
-            if let Some(ref old_q) = filtered.rebound_from {
-                state.migrate_snapshot(&format!("{skey}:{old_q}"), &format!("{skey}:{tag}"));
-            }
             let mut out = json!({
                 "tab": tag,
-                "tabs": compact_tabs(&filtered.tabs),
+                "tabs": labeled_tabs(&filtered),
                 "mode": mode_str,
+                "incognitoAllowed": incognito_allowed,
                 "realConnected": real_connected,
                 "headlessRunning": headless_running,
             });
-            if let Some(ref old_q) = filtered.rebound_from {
-                out["reboundFrom"] = json!(old_q);
-            }
             let raw_opt = if with_view {
                 if is_headless_tab {
                     if let Some(client) = cdp_direct::current_client(app) {
@@ -2167,15 +2081,7 @@ async fn exec_tabs_dual_list(
                         None
                     }
                 } else {
-                    ext_ws::request_with_binary_cancellable(
-                        app,
-                        "view",
-                        json!({ "tabTag": tag, "viewOpts": view_opts }),
-                        cancelled,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|(val, bin)| extract_raw_view(val, bin, None))
+                    cdp_attached::for_tab(app, &tag)?.view_cancellable(&tag, &view_opts, cancelled).await.ok()
                 }
             } else {
                 None
@@ -2193,32 +2099,22 @@ async fn exec_tabs_dual_list(
             return Ok(out);
         }
         let mut out = json!({
-            "tabs": compact_tabs(&filtered.tabs),
-            "mode": "dual",
+            "tabs": labeled_tabs(&filtered),
+            "mode": mode,
             "realConnected": real_connected,
             "headlessRunning": headless_running,
         });
-        if let Some(inc) = incognito_allowed {
-            out["incognitoAllowed"] = inc;
-        }
-        if let Some(old_q) = filtered.rebound_from {
-            out["reboundFrom"] = json!(old_q);
-        }
-        if filtered.include_all_tabs {
-            out["allTabs"] = json!(compact_tabs(&all_tabs));
-        }
+        out["incognitoAllowed"] = json!(incognito_allowed);
         return Ok(out);
     }
 
     let mut out = json!({
-        "tabs": compact_tabs(&all_tabs),
-        "mode": "dual",
+        "tabs": labeled_tabs(&all_tabs),
+        "mode": mode,
         "realConnected": real_connected,
         "headlessRunning": headless_running,
     });
-    if let Some(inc) = incognito_allowed {
-        out["incognitoAllowed"] = inc;
-    }
+    out["incognitoAllowed"] = json!(incognito_allowed);
     Ok(out)
 }
 
@@ -2249,342 +2145,171 @@ async fn exec_tabs<L>(
     let tab_mutex = state.lock_for(mode, &lock_key);
     let guard = tab_mutex.lock().await;
 
-    if headless {
-        let client = cdp_direct::ensure_headless(app).await?;
-        let epoch = cdp_direct::headless_epoch(app);
-        match action {
-            "list" => {
-                // Purge stale active bindings from an older crashed headless epoch
-                state.active_tabs.lock().unwrap().retain(|_, b| {
-                    !(b.tag.starts_with('H') && b.headless_epoch != 0 && b.headless_epoch != epoch)
-                });
-                let preferred = bound_tab_for(state, skey, Some(epoch));
-                let all_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, preferred.as_deref());
-                if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let prev_url = state.get_snapshot(&format!("{skey}:{q}")).map(|s| s.url);
-                    let filtered = filter_tabs_with_query(&all_tabs, q, prev_url.as_deref());
-                    if filtered.tabs.len() == 1 && filtered.tabs[0].controllable {
-                        let tag = filtered.tabs[0].tag.clone();
-                        bind_tab(state, skey, &tag, epoch);
-                        cdp_direct::mark_active_tab(app, owner, &tag);
-                        if let Some(ref old_q) = filtered.rebound_from {
-                            state.migrate_snapshot(&format!("{skey}:{old_q}"), &format!("{skey}:{tag}"));
-                        }
-                        let mut out = json!({ "tab": tag, "tabs": compact_tabs(&filtered.tabs) });
-                        if let Some(ref old_q) = filtered.rebound_from {
-                            out["reboundFrom"] = json!(old_q);
-                        }
-                        let raw_opt = if with_view { client.view_cancellable(&tag, &view_opts, cancelled).await.ok() } else { None };
-                        drop(guard);
-                        if let Some(raw) = raw_opt {
-                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
-                            merge_object(&mut out, formatted);
-                        }
-                        return Ok(out);
-                    }
-                    let mut out = json!({ "tabs": compact_tabs(&filtered.tabs), "mode": "headless" });
-                    if let Some(old_q) = filtered.rebound_from {
-                        out["reboundFrom"] = json!(old_q);
-                    }
-                    if filtered.include_all_tabs {
-                        out["allTabs"] = json!(compact_tabs(&all_tabs));
-                    }
-                    return Ok(out);
-                }
-                Ok(json!({ "tabs": compact_tabs(&all_tabs), "mode": "headless" }))
-            }
-            "open" => {
-                let norm_url = normalize_open_url(args["url"].as_str())?;
-                let url = norm_url.as_deref().unwrap_or("about:blank");
-                let tab = client.open_tab(url).await?;
-                let tag = tab.tag.clone();
-                bind_tab(state, skey, &tag, epoch);
-                cdp_direct::claim_tab(app, owner, &tag);
-                cdp_direct::mark_active_tab(app, owner, &tag);
-                let session_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, Some(&tag));
-                let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
-                let view_res = if with_view && !url.eq_ignore_ascii_case("about:blank") {
-                    Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
-                } else {
-                    None
-                };
-                drop(guard);
-                if let Some(res) = view_res {
-                    match res {
-                        Ok(raw) => {
-                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
-                            merge_object(&mut out, formatted);
-                        }
-                        Err(e) => out["viewError"] = json!(e),
-                    }
-                }
-                Ok(out)
-            }
-            "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
-                let explicit_tab = args["tab"].as_str();
-                let resolved = resolve_or_auto_bind_tab(
-                    app,
-                    state,
-                    skey,
-                    owner,
-                    true,
-                    explicit_tab,
-                    Some(epoch),
-                    action != "close",
-                    cancelled,
-                )
-                .await;
-                let mut tag = match resolved {
-                    Ok(t) => t,
-                    // Headless session calling `goto(url)` before owning any tab opens its own
-                    // fresh tab instead of failing or hijacking another session's active tab.
-                    Err(err)
-                        if action == "goto"
-                            && explicit_tab.map(str::trim).is_none_or(str::is_empty)
-                            && err.starts_with("尚未绑定标签页") =>
-                    {
-                        let url = args["url"].as_str().ok_or("goto 需要 url")?;
-                        let tab = client.open_tab(url).await?;
-                        let tag = tab.tag.clone();
-                        bind_tab(state, skey, &tag, epoch);
-                        cdp_direct::claim_tab(app, owner, &tag);
-                        cdp_direct::mark_active_tab(app, owner, &tag);
-                        let session_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, Some(&tag));
-                        let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
-                        let view_res = if with_view {
-                            Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
-                        } else {
-                            None
-                        };
-                        drop(guard);
-                        if let Some(res) = view_res {
-                            match res {
-                                Ok(raw) => {
-                                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
-                                    merge_object(&mut out, formatted);
-                                }
-                                Err(e) => out["viewError"] = json!(e),
-                            }
-                        }
-                        return Ok(out);
-                    }
-                    Err(err) => return Err(err),
-                };
-                let mut retried = false;
-                loop {
-                    let op_res = match action {
-                        "goto" => {
-                            let url = args["url"].as_str().ok_or("goto 需要 url")?;
-                            client.goto(&tag, url).await
-                        }
-                        "switch" => client.select_tab(&tag).await,
-                        "close" => client.close_tab(&tag).await,
-                        "back" => client.navigate_history(&tag, -1).await,
-                        "forward" => client.navigate_history(&tag, 1).await,
-                        "reload" => client.reload(&tag).await,
-                        _ => unreachable!(),
-                    };
-                    match op_res {
-                        Ok(()) => break,
-                        Err(err) if !retried && is_stale_tab_error(&err) => {
-                            retried = true;
-                            tag = try_recover_stale_tab(
-                                app,
-                                state,
-                                skey,
-                                owner,
-                                true,
-                                &tag,
-                                err,
-                                action != "close",
-                                cancelled,
-                            )
-                            .await?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                if action == "close" {
-                    state.active_tabs.lock().unwrap().retain(|k, b| !(k == skey && b.tag == tag));
-                    state.snapshots.lock().unwrap().remove(&format!("{skey}:{tag}"));
-                    cdp_direct::release_tab(app, &tag);
-                    let remaining = cdp_direct::list_tabs_for_owner(app, &client, owner, None);
-                    return Ok(json!({ "closed": tag, "tabs": compact_tabs(&remaining) }));
-                }
-                bind_tab(state, skey, &tag, epoch);
-                cdp_direct::mark_active_tab(app, owner, &tag);
-                let session_tabs = cdp_direct::list_tabs_for_owner(app, &client, owner, Some(&tag));
-                let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
-                let view_res = if with_view {
-                    Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
-                } else {
-                    None
-                };
-                drop(guard);
-                if let Some(res) = view_res {
-                    match res {
-                        Ok(raw) => {
-                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
-                            merge_object(&mut out, formatted);
-                        }
-                        Err(e) => out["viewError"] = json!(e),
-                    }
-                }
-                Ok(out)
-            }
-            _ => Err(format!("未知 action：{action}")),
+    let _lease = lease;
+    let client = if headless {
+        cdp_direct::ensure_headless(app).await?
+    } else if action == "open" {
+        match args["tab"].as_str().filter(|t| !t.is_empty()) {
+            Some(tag) => cdp_attached::for_tab(app, tag)?,
+            None => cdp_attached::current(app).ok_or(cdp_attached::OFFLINE)?,
         }
+    } else if lock_key != "_tabs" {
+        cdp_attached::for_tab(app, &lock_key)?
     } else {
-        // Real Chrome via persistent WebSocket extension (supports binary screenshot frames!)
-        match action {
-            "list" => {
-                let filter = args["incognito"].as_bool().map_or_else(|| json!({}), |v| json!({ "incognito": v }));
-                let res = ext_ws::request_cancellable(app, "tabs", filter, cancelled).await?;
-                let all_tabs: Vec<TabInfo> = serde_json::from_value(res["tabs"].clone())
-                    .map_err(|e| format!("无法解析 Chrome 标签列表：{e}"))?;
-                if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let prev_url = state.get_snapshot(&format!("{skey}:{q}")).map(|s| s.url);
-                    let filtered = filter_tabs_with_query(&all_tabs, q, prev_url.as_deref());
-                    if filtered.tabs.len() == 1 && filtered.tabs[0].controllable {
-                        let tag = filtered.tabs[0].tag.clone();
-                        bind_tab(state, skey, &tag, 0);
-                        if let Some(ref old_q) = filtered.rebound_from {
-                            state.migrate_snapshot(&format!("{skey}:{old_q}"), &format!("{skey}:{tag}"));
-                        }
-                        let mut out = json!({ "tab": tag, "tabs": compact_tabs(&filtered.tabs) });
-                        if let Some(ref old_q) = filtered.rebound_from {
-                            out["reboundFrom"] = json!(old_q);
-                        }
-                        let raw_opt = if with_view {
-                            ext_ws::request_with_binary_cancellable(app, "view", json!({ "tabTag": tag, "viewOpts": view_opts }), cancelled)
-                                .await
-                                .ok()
-                                .and_then(|(val, bin)| extract_raw_view(val, bin, None))
-                        } else {
-                            None
-                        };
-                        drop(guard);
-                        if let Some(mut raw) = raw_opt {
-                            enrich_headed_raw_view(&mut raw, false, is_background, None);
-                            let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
-                            merge_object(&mut out, formatted);
-                        }
-                        return Ok(out);
+        cdp_attached::current(app).ok_or(cdp_attached::OFFLINE)?
+    };
+    let epoch = if headless { cdp_direct::headless_epoch(app) } else { 0 };
+    let session_tabs = |preferred: Option<&str>| {
+        if headless {
+            cdp_direct::list_tabs_for_owner(app, &client, owner, preferred)
+        } else {
+            client.list_tabs()
+        }
+    };
+    let bind = |tag: &str, claim: bool| {
+        bind_tab(state, skey, tag, epoch);
+        if headless {
+            if claim { cdp_direct::claim_tab(app, owner, tag); }
+            cdp_direct::mark_active_tab(app, owner, tag);
+        }
+    };
+    match action {
+        "open" => {
+            let norm_url = normalize_open_url(args["url"].as_str())?;
+            let url = norm_url.as_deref().unwrap_or("about:blank");
+            let tab = client.open_tab_with_options(url, !headless && is_background, args["incognito"] == true).await?;
+            let tag = tab.tag.clone();
+            bind(&tag, true);
+            let session_tabs = session_tabs(Some(&tag));
+            let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
+            let view_res = if with_view && !url.eq_ignore_ascii_case("about:blank") {
+                Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
+            } else {
+                None
+            };
+            drop(guard);
+            if let Some(res) = view_res {
+                match res {
+                    Ok(raw) => {
+                        let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
+                        merge_object(&mut out, formatted);
                     }
-                    let mut out = json!({ "tabs": compact_tabs(&filtered.tabs), "incognitoAllowed": res["incognitoAllowed"] });
-                    if let Some(old_q) = filtered.rebound_from {
-                        out["reboundFrom"] = json!(old_q);
-                    }
-                    if filtered.include_all_tabs {
-                        out["allTabs"] = json!(compact_tabs(&all_tabs));
+                    Err(e) => out["viewError"] = json!(e),
+                }
+            }
+            Ok(out)
+        }
+        "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
+            let explicit_tab = args["tab"].as_str();
+            let resolved = resolve_or_auto_bind_tab(
+                app,
+                state,
+                skey,
+                owner,
+                headless,
+                explicit_tab,
+                headless.then_some(epoch),
+                action != "close",
+                cancelled,
+            )
+            .await;
+            let mut tag = match resolved {
+                Ok(t) => t,
+                // Headless session calling `goto(url)` before owning any tab opens its own
+                // fresh tab instead of failing or hijacking another session's active tab.
+                Err(err)
+                    if headless && action == "goto"
+                        && explicit_tab.map(str::trim).is_none_or(str::is_empty)
+                        && err.starts_with("尚未绑定标签页") =>
+                {
+                    let url = args["url"].as_str().ok_or("goto 需要 url")?;
+                    let tab = client.open_tab(url).await?;
+                    let tag = tab.tag.clone();
+                    bind(&tag, true);
+                    let session_tabs = session_tabs(Some(&tag));
+                    let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
+                    let view_res = if with_view {
+                        Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
+                    } else {
+                        None
+                    };
+                    drop(guard);
+                    if let Some(res) = view_res {
+                        match res {
+                            Ok(raw) => {
+                                let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
+                                merge_object(&mut out, formatted);
+                            }
+                            Err(e) => out["viewError"] = json!(e),
+                        }
                     }
                     return Ok(out);
                 }
-                Ok(json!({ "tabs": compact_tabs(&all_tabs), "incognitoAllowed": res["incognitoAllowed"] }))
-            }
-            "open" => {
-                let url = normalize_open_url(args["url"].as_str())?;
-                let is_blank = url.as_deref().is_none_or(|u| u.eq_ignore_ascii_case("about:blank"));
-                let mut payload = json!({ "url": url, "incognito": args.get("incognito"), "background": is_background });
-                if with_view && !is_blank {
-                    payload["viewOpts"] = serde_json::to_value(&view_opts).unwrap();
-                }
-                let (val, bin) = ext_ws::request_with_binary_cancellable(app, "open", payload, cancelled).await?;
-                drop(lease);
-                let tag = val["tabTag"].as_str().ok_or("打开标签失败")?.to_string();
-                bind_tab(state, skey, &tag, 0);
-                let tabs: Vec<TabInfo> = serde_json::from_value(val["tabs"].clone()).unwrap_or_default();
-                let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
-                if let Some(timings) = val.get("timings").filter(|v| v.is_object()) {
-                    out["timings"] = timings.clone();
-                }
-                let raw_opt = extract_raw_view(val, bin, Some("view"));
-                drop(guard);
-                if let Some(mut raw) = raw_opt {
-                    enrich_headed_raw_view(&mut raw, false, is_background, None);
-                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
-                    merge_object(&mut out, formatted);
-                }
-                Ok(out)
-            }
-            "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
-                let mut tag = resolve_or_auto_bind_tab(
-                    app,
-                    state,
-                    skey,
-                    owner,
-                    false,
-                    args["tab"].as_str(),
-                    None,
-                    action != "close",
-                    cancelled,
-                )
-                .await?;
-                let op = match action {
-                    "switch" => "select_tab",
-                    "close" => "close_tab",
-                    other => other,
+                Err(err) => return Err(err),
+            };
+            let mut retried = false;
+            loop {
+                let op_res = match action {
+                    "goto" => {
+                        let url = args["url"].as_str().ok_or("goto 需要 url")?;
+                        client.goto(&tag, url).await
+                    }
+                    "switch" if !headless && is_background && client.has_tab(&tag) => Ok(()),
+                    "switch" => client.select_tab(&tag).await,
+                    "close" => client.close_tab(&tag).await,
+                    "back" => client.navigate_history(&tag, -1).await,
+                    "forward" => client.navigate_history(&tag, 1).await,
+                    "reload" => client.reload(&tag).await,
+                    _ => unreachable!(),
                 };
-                let mut payload = json!({ "tabTag": tag, "background": is_background });
-                if action == "goto" {
-                    let u = args["url"].as_str().ok_or("goto 需要 url")?;
-                    payload["url"] = json!(normalized_url(u)?.to_string());
-                }
-                if action != "close" && with_view {
-                    payload["viewOpts"] = serde_json::to_value(&view_opts).unwrap();
-                }
-                let (val, bin) = match ext_ws::request_with_binary_cancellable(app, op, payload.clone(), cancelled).await {
-                    Ok(pair) => pair,
-                    Err(err) if is_stale_tab_error(&err) => {
-                        match try_recover_stale_tab(
+                match op_res {
+                    Ok(()) => break,
+                    Err(err) if !retried && is_stale_tab_error(&err) => {
+                        retried = true;
+                        tag = try_recover_stale_tab(
                             app,
                             state,
                             skey,
                             owner,
-                            false,
+                            headless,
                             &tag,
                             err,
                             action != "close",
                             cancelled,
                         )
-                        .await
-                        {
-                            Ok(new_tag) => {
-                                tag = new_tag;
-                                payload["tabTag"] = json!(tag);
-                                ext_ws::request_with_binary_cancellable(app, op, payload, cancelled).await?
-                            }
-                            Err(rich_err) => {
-                                drop(lease);
-                                return Err(rich_err);
-                            }
-                        }
+                        .await?;
                     }
-                    Err(err) => {
-                        drop(lease);
-                        return Err(err);
-                    }
-                };
-                drop(lease);
-                let tabs: Vec<TabInfo> = serde_json::from_value(val["tabs"].clone()).unwrap_or_default();
-                if action == "close" {
-                    state.active_tabs.lock().unwrap().retain(|k, b| !(k == skey && b.tag == tag));
-                    state.snapshots.lock().unwrap().remove(&format!("{skey}:{tag}"));
-                    return Ok(json!({ "closed": tag, "tabs": compact_tabs(&tabs) }));
+                    Err(err) => return Err(err),
                 }
-                bind_tab(state, skey, &tag, 0);
-                let mut out = json!({ "tab": tag, "tabs": compact_tabs(&tabs) });
-                let raw_opt = extract_raw_view(val, bin, Some("view"));
-                drop(guard);
-                if let Some(mut raw) = raw_opt {
-                    enrich_headed_raw_view(&mut raw, false, is_background, None);
-                    let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
-                    merge_object(&mut out, formatted);
-                }
-                Ok(out)
             }
-            _ => Err(format!("未知 action：{action}")),
+            if action == "close" {
+                state.active_tabs.lock().unwrap().retain(|k, b| !(k == skey && b.tag == tag));
+                state.snapshots.lock().unwrap().remove(&format!("{skey}:{tag}"));
+                if headless { cdp_direct::release_tab(app, &tag); }
+                let remaining = session_tabs(None);
+                return Ok(json!({ "closed": tag, "tabs": compact_tabs(&remaining) }));
+            }
+            bind(&tag, false);
+            let session_tabs = session_tabs(Some(&tag));
+            let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
+            let view_res = if with_view {
+                Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
+            } else {
+                None
+            };
+            drop(guard);
+            if let Some(res) = view_res {
+                match res {
+                    Ok(raw) => {
+                        let (formatted, _) = format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false).await?;
+                        merge_object(&mut out, formatted);
+                    }
+                    Err(e) => out["viewError"] = json!(e),
+                }
+            }
+            Ok(out)
         }
+        _ => Err(format!("未知 action：{action}")),
     }
 }
 
@@ -2666,26 +2391,14 @@ async fn exec_view(
         let tab_mutex = state.lock_for(mode, &tag);
         let attempt = {
             let _guard = tab_mutex.lock().await;
-            if headless {
-                let client = cdp_direct::ensure_headless(app).await?;
-                cdp_direct::verify_headless_tab_access(app, owner, &tag)?;
-                let epoch = cdp_direct::headless_epoch(app);
-                let res = client.view_cancellable(&tag, &opts, cancelled).await;
-                if res.is_ok() {
-                    bind_tab(state, skey, &tag, epoch);
-                    cdp_direct::mark_active_tab(app, owner, &tag);
-                }
-                res
-            } else {
-                ext_ws::request_with_binary_cancellable(
-                    app,
-                    "view",
-                    json!({ "tabTag": tag, "viewOpts": opts }),
-                    cancelled,
-                )
-                .await
-                .and_then(|(val, bin)| extract_raw_view(val, bin, None).ok_or_else(|| "解析页面视图失败".into()))
+            let client = direct_for_tab(app, owner, headless, &tag).await?;
+            let epoch = cdp_direct::headless_epoch(app);
+            let res = client.view_cancellable(&tag, &opts, cancelled).await;
+            if headless && res.is_ok() {
+                bind_tab(state, skey, &tag, epoch);
+                cdp_direct::mark_active_tab(app, owner, &tag);
             }
+            res
         };
         match attempt {
             Ok(v) => break v,
@@ -2731,38 +2444,19 @@ async fn dispatch_act_rpc(
     root: &Path,
     owner: &str,
     headless: bool,
-    is_background: bool,
     tag: &str,
     chunk: &[Step],
     v_opts: Option<&ViewOptions>,
     expect_st: Option<&Value>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<RawActResult, String> {
-    if headless {
-        let client = cdp_direct::ensure_headless(app).await?;
-        cdp_direct::verify_headless_tab_access(app, owner, tag)?;
-        let res = client.act_with_options(tag, chunk, root, v_opts, expect_st, cancelled).await;
-        if res.is_ok() {
-            bind_tab(state, skey, tag, cdp_direct::headless_epoch(app));
-            cdp_direct::mark_active_tab(app, owner, tag);
-        }
-        res
-    } else {
-        let mut payload = json!({ "tabTag": tag, "steps": chunk, "background": is_background });
-        if let Some(vo) = v_opts {
-            payload["viewOpts"] = json!(vo);
-        }
-        if let Some(exp) = expect_st {
-            payload["expectState"] = exp.clone();
-        }
-        let (val, bin) = ext_ws::request_with_binary_cancellable(app, "act", payload, cancelled).await?;
-        let mut parsed: RawActResult =
-            serde_json::from_value(val).map_err(|e| format!("解析动作结果失败：{e}"))?;
-        if let (Some(bytes), Some(ref mut v)) = (bin, parsed.view.as_mut()) {
-            v.screenshot_bytes = Some(bytes);
-        }
-        Ok(parsed)
+    let client = direct_for_tab(app, owner, headless, tag).await?;
+    let res = client.act_with_options(tag, chunk, root, v_opts, expect_st, cancelled).await;
+    if headless && res.is_ok() {
+        bind_tab(state, skey, tag, cdp_direct::headless_epoch(app));
+        cdp_direct::mark_active_tab(app, owner, tag);
     }
+    res
 }
 
 async fn fetch_raw_view_locked(
@@ -2780,15 +2474,7 @@ async fn fetch_raw_view_locked(
             .await
             .ok()
     } else {
-        ext_ws::request_with_binary_cancellable(
-            app,
-            "view",
-            json!({ "tabTag": tag, "viewOpts": v_opts }),
-            cancelled,
-        )
-        .await
-        .ok()
-        .and_then(|(val, bin)| extract_raw_view(val, bin, None))
+        cdp_attached::for_tab(app, tag).ok()?.view_cancellable(tag, v_opts, cancelled).await.ok()
     }
 }
 
@@ -2937,33 +2623,9 @@ async fn exec_act<L>(
                 match upload_files(root, files) {
                     Ok(ok_files) => *files = ok_files,
                     Err(_) => {
-                        let mut extra_dirs: Vec<PathBuf> = Vec::new();
-                        let mut extra_files: Vec<PathBuf> = Vec::new();
-                        if headless {
-                            let dl_dir = app.state::<crate::AppState>().config_dir.join("headless-downloads");
-                            extra_dirs.push(dl_dir);
-                            if let Some(c) = cdp_direct::current_client(app) {
-                                extra_files.extend(c.completed_download_paths());
-                            }
-                        } else if let Ok(dl) = ext_ws::request_cancellable(
-                            app,
-                            "downloads",
-                            json!({ "since": state.started_ms }),
-                            cancelled,
-                        )
-                        .await
-                        {
-                            if let Some(arr) = dl["downloads"].as_array() {
-                                for d in arr {
-                                    if d["state"].as_str() == Some("complete") && d["exists"] != false {
-                                        if let Some(p) = d["path"].as_str().filter(|s| !s.is_empty()) {
-                                            extra_files.push(PathBuf::from(p));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        *files = upload_files_with_allowlist(root, files, &extra_dirs, &extra_files)?;
+                        let client = direct_for_tab(app, owner, headless, &tag).await?;
+                        let allowed_dirs = if headless { vec![client.download_dir()] } else { Vec::new() };
+                        *files = upload_files_with_allowlist(root, files, &allowed_dirs, &client.completed_download_paths())?;
                     }
                 }
             }
@@ -3030,7 +2692,7 @@ async fn exec_act<L>(
         // Clicks go directly to the requested target (no implicit pre-dismiss blank-click detour;
         // use explicit `op="dismiss"` when closing overlays).
         let attempt = dispatch_act_rpc(
-            app, state, skey, root, owner, headless, is_background, &tag,
+            app, state, skey, root, owner, headless, &tag,
             &steps, Some(&view_opts), expect_state.as_ref(), cancelled,
         )
         .await;
@@ -3062,7 +2724,7 @@ async fn exec_act<L>(
             Err(err) => {
                 drop(lease_slot.take());
                 crate::tool_experience::taint_trail("chrome", skey, before_url_for_taint);
-                // C-01 + SceneBus: Even if ext_ws timed out (e.g. renderer frozen by window.print() / native OS modal /
+                // C-01 + SceneBus: Even if CDP timed out (e.g. renderer frozen by window.print() / native OS modal /
                 // same-PID Chrome permission/WebAuthn sheet), probe foreground_window_summary() AND scan_browser_native_overlays()!
                 if !headless && !is_background {
                     let fg_err = crate::jianlai::foreground_window_summary();
@@ -3493,51 +3155,24 @@ async fn exec_eval(
         let tab_mutex = state.lock_for(mode, &tag);
         let attempt = {
             let _guard = tab_mutex.lock().await;
-            if headless {
-                let client = cdp_direct::ensure_headless(app).await?;
-                cdp_direct::verify_headless_tab_access(app, owner, &tag)?;
-                let epoch = cdp_direct::headless_epoch(app);
-                let out = client
-                    .eval_with_options(&tag, code, frame_id, element_id, with_view, cancelled)
-                    .await
-                    .map(|mut res| {
-                        res["tab"] = json!(tag);
-                        let raw_opt = res
-                            .as_object_mut()
-                            .and_then(|o| o.remove("rawView"))
-                            .and_then(|v| serde_json::from_value::<RawView>(v).ok());
-                        (res, raw_opt)
-                    });
-                if out.is_ok() {
-                    bind_tab(state, skey, &tag, epoch);
-                    cdp_direct::mark_active_tab(app, owner, &tag);
-                }
-                out
-            } else {
-                let mut payload = json!({ "tabTag": tag, "code": code, "withView": with_view });
-                if let Some(fid) = frame_id {
-                    payload["frameId"] = json!(fid);
-                }
-                if let Some(eid) = element_id {
-                    payload["elementId"] = json!(eid);
-                }
-                ext_ws::request_with_binary_cancellable(app, "eval", payload, cancelled)
-                    .await
-                    .map(|(mut res, bin)| {
-                        res["tab"] = json!(tag);
-                        let raw_opt = res
-                            .as_object_mut()
-                            .and_then(|o| o.remove("view"))
-                            .and_then(|v| serde_json::from_value::<RawView>(v).ok())
-                            .map(|mut rv| {
-                                if bin.is_some() {
-                                    rv.screenshot_bytes = bin;
-                                }
-                                rv
-                            });
-                        (res, raw_opt)
-                    })
+            let client = direct_for_tab(app, owner, headless, &tag).await?;
+            let epoch = cdp_direct::headless_epoch(app);
+            let out = client
+                .eval_with_options(&tag, code, frame_id, element_id, with_view, cancelled)
+                .await
+                .map(|mut res| {
+                    res["tab"] = json!(tag);
+                    let raw_opt = res
+                        .as_object_mut()
+                        .and_then(|o| o.remove("rawView"))
+                        .and_then(|v| serde_json::from_value::<RawView>(v).ok());
+                    (res, raw_opt)
+                });
+            if headless && out.is_ok() {
+                bind_tab(state, skey, &tag, epoch);
+                cdp_direct::mark_active_tab(app, owner, &tag);
             }
+            out
         };
         match attempt {
             Ok(pair) => break pair,
@@ -3594,13 +3229,12 @@ async fn exec_debug(
             let client = cdp_direct::ensure_headless(app).await?;
             return Ok(client.list_downloads(args["downloadId"].as_str(), args["since"].as_i64()));
         }
-        return ext_ws::request_cancellable(
-            app,
-            "downloads",
-            json!({ "downloadId": args.get("downloadId"), "since": args.get("since") }),
-            cancelled,
-        )
-        .await;
+        let bound = bound_tab_for(state, skey, None);
+        let client = match args["tab"].as_str().or(bound.as_deref()) {
+            Some(tag) => cdp_attached::for_tab(app, tag)?,
+            None => cdp_attached::current(app).ok_or(cdp_attached::OFFLINE)?,
+        };
+        return Ok(client.list_downloads(args["downloadId"].as_str(), args["since"].as_i64()));
     }
     let cur_epoch = headless.then(|| cdp_direct::headless_epoch(app));
     let mut tag = resolve_or_auto_bind_tab(
@@ -3621,37 +3255,18 @@ async fn exec_debug(
         let tab_mutex = state.lock_for(mode, &tag);
         let attempt = {
             let _guard = tab_mutex.lock().await;
-            if headless {
-                let client = cdp_direct::ensure_headless(app).await?;
-                cdp_direct::verify_headless_tab_access(app, owner, &tag)?;
-                client
-                    .debug(
-                        &tag,
-                        kind,
-                        args["query"].as_str(),
-                        args["level"].as_str(),
-                        args["limit"].as_u64().unwrap_or(100) as usize,
-                        args["requestId"].as_str(),
-                        args["clear"] == true,
-                    )
-                    .await
-            } else {
-                ext_ws::request_cancellable(
-                    app,
-                    "debug",
-                    json!({
-                        "tabTag": tag,
-                        "kind": kind,
-                        "query": args.get("query"),
-                        "level": args.get("level"),
-                        "limit": args.get("limit"),
-                        "requestId": args.get("requestId"),
-                        "clear": args.get("clear"),
-                    }),
-                    cancelled,
+            let client = direct_for_tab(app, owner, headless, &tag).await?;
+            client
+                .debug(
+                    &tag,
+                    kind,
+                    args["query"].as_str(),
+                    args["level"].as_str(),
+                    args["limit"].as_u64().unwrap_or(100) as usize,
+                    args["requestId"].as_str(),
+                    args["clear"] == true,
                 )
                 .await
-            }
         };
         match attempt {
             Ok(mut v) => {
@@ -4271,6 +3886,7 @@ fn compact_tabs(tabs: &[TabInfo]) -> Vec<Value> {
                 "title": t.title,
                 "url": url,
             });
+            if cdp_attached::is_tag(&t.tag) { obj["transport"] = json!("cdp"); }
             if t.active { obj["active"] = json!(true); }
             if t.incognito { obj["incognito"] = json!(true); }
             if t.loading { obj["loading"] = json!(true); }
@@ -4339,15 +3955,13 @@ mod tests {
     }
 
     #[test]
-    fn short_chrome_tags_stay_in_the_bound_browser() {
+    fn only_complete_cdp_ids_are_accepted_and_headless_epoch_is_checked() {
         let state = EngineState::default();
-        bind_tab(&state, "session", "C4-32d2cdd2", 0);
-        assert_eq!(resolve_tab(&state, "session", Some("C3"), None).unwrap(), "C3-32d2cdd2");
-        assert_eq!(resolve_tab(&state, "session", None, None).unwrap(), "C4-32d2cdd2");
-        assert_eq!(resolve_tab(&state, "session", Some("C3-deadbeef"), None).unwrap(), "C3-deadbeef");
-        assert!(resolve_tab(&state, "other", Some("C3"), None).unwrap_err().contains("完整 tag"));
-        bind_tab(&state, "session", "H1", 1);
+        bind_tab(&state, "session", "CD-abcd-4", 0);
+        assert_eq!(resolve_tab(&state, "session", None, None).unwrap(), "CD-abcd-4");
+        assert_eq!(resolve_tab(&state, "session", Some("CD-other-3"), None).unwrap(), "CD-other-3");
         assert!(resolve_tab(&state, "session", Some("C3"), None).is_err());
+        bind_tab(&state, "session", "H1", 1);
         // Headless crash epoch mismatch must refuse silently targeting new H1(about:blank)!
         assert_eq!(resolve_tab(&state, "session", None, Some(1)).unwrap(), "H1");
         let err = resolve_tab(&state, "session", None, Some(2)).unwrap_err();
@@ -4443,7 +4057,7 @@ mod tests {
             Ok(EngineRoute::Headless)
         );
         assert_eq!(
-            decide_browser_engine(true, false, true, false, "browser_tabs", Some("open"), None, None, Some("C3-abc"), false),
+            decide_browser_engine(true, false, true, false, "browser_tabs", Some("open"), None, None, Some("CD-abc-3"), false),
             Ok(EngineRoute::Real)
         );
         assert_eq!(
@@ -4456,16 +4070,16 @@ mod tests {
         );
         // - explicit tab prefix always wins.
         assert_eq!(
-            decide_browser_engine(true, false, true, true, "browser_view", None, None, Some("C5-xyz"), Some("H1"), false),
+            decide_browser_engine(true, false, true, true, "browser_view", None, None, Some("CD-xyz-5"), Some("H1"), false),
             Ok(EngineRoute::Real)
         );
         assert_eq!(
-            decide_browser_engine(true, true, true, true, "browser_view", None, None, Some("H2"), Some("C5-xyz"), false),
+            decide_browser_engine(true, true, true, true, "browser_view", None, None, Some("H2"), Some("CD-xyz-5"), false),
             Ok(EngineRoute::Headless)
         );
         // - bound tab affinity keeps real Chrome after switching control.
         assert_eq!(
-            decide_browser_engine(true, true, true, true, "browser_act", None, None, None, Some("C9-xyz"), false),
+            decide_browser_engine(true, true, true, true, "browser_act", None, None, None, Some("CD-xyz-9"), false),
             Ok(EngineRoute::Real)
         );
         // - view with no bound tab while real Chrome is connected and headless isn't running routes to Real.
@@ -4475,7 +4089,7 @@ mod tests {
         );
         // - conflicting mode and tab prefix is rejected cleanly.
         assert!(decide_browser_engine(true, false, true, true, "browser_tabs", Some("switch"), Some("real"), Some("H1"), None, false).is_err());
-        assert!(decide_browser_engine(true, false, true, true, "browser_tabs", Some("switch"), Some("headless"), Some("C1-x"), None, false).is_err());
+        assert!(decide_browser_engine(true, false, true, true, "browser_tabs", Some("switch"), Some("headless"), Some("CD-x-1"), None, false).is_err());
     }
 
     #[test]
@@ -4701,7 +4315,7 @@ mod tests {
         .expect("calibrated viewportScreenRect");
         assert_eq!(calibrated, [-1920.0, 129.0, 1920.0, 960.0, 1.5]);
 
-        // Docked-DevTools outer client mismatch keeps extension's viewport rect intact;
+        // Docked-DevTools outer client mismatch keeps CDP viewport rect intact;
         // missing `ext_vsr` synthesizes bounded rect from Win32 widget bounds.
         let docked_ext = Some([100.0, 140.0, 900.0, 800.0, 1.0]);
         assert_eq!(
@@ -4986,69 +4600,30 @@ mod tests {
 
         // 1. Auto-bind prefers live active controllable tab, else single controllable tab.
         let tabs = vec![
-            mk_tab("C1-2fd12e51", true, true, "https://app.example/dash", "Dashboard"),
-            mk_tab("C2-2fd12e51", false, true, "https://docs.example", "Docs"),
+            mk_tab("CD-2fd12e51-1", true, true, "https://app.example/dash", "Dashboard"),
+            mk_tab("CD-2fd12e51-2", false, true, "https://docs.example", "Docs"),
         ];
-        assert_eq!(pick_auto_bind_tab(&tabs).unwrap().tag, "C1-2fd12e51");
+        assert_eq!(pick_auto_bind_tab(&tabs).unwrap().tag, "CD-2fd12e51-1");
 
         let with_newtab_active = vec![
-            mk_tab("C1-2fd12e51", true, false, "chrome://newtab/", "New Tab"),
-            mk_tab("C2-2fd12e51", false, true, "https://app.example/dash", "Dashboard"),
+            mk_tab("CD-2fd12e51-1", true, false, "chrome://newtab/", "New Tab"),
+            mk_tab("CD-2fd12e51-2", false, true, "https://app.example/dash", "Dashboard"),
         ];
-        assert_eq!(pick_auto_bind_tab(&with_newtab_active).unwrap().tag, "C2-2fd12e51");
+        assert_eq!(pick_auto_bind_tab(&with_newtab_active).unwrap().tag, "CD-2fd12e51-2");
 
         let only_uncontrollable = vec![
-            mk_tab("C1-2fd12e51", true, false, "chrome://extensions/", "Extensions"),
-            mk_tab("C2-2fd12e51", false, false, "chrome://settings/", "Settings"),
+            mk_tab("CD-2fd12e51-1", true, false, "chrome://extensions/", "Extensions"),
+            mk_tab("CD-2fd12e51-2", false, false, "chrome://settings/", "Settings"),
         ];
         assert!(pick_auto_bind_tab(&only_uncontrollable).is_none());
 
-        // 2. Reproduce `2cf8` L13-L14: extension reload rotated `C1-2fd12e51` -> `C1-23d293a0` (same URL & C1- prefix).
-        let reloaded_tabs = vec![
-            mk_tab("C1-23d293a0", true, true, "https://app.example/dash", "Dashboard"),
-            mk_tab("C2-23d293a0", false, true, "https://docs.example", "Docs"),
-        ];
-        assert_eq!(
-            recover_stale_tab("C1-2fd12e51", Some("https://app.example/dash"), &reloaded_tabs, true),
-            StaleTabRecovery::Resolved("C1-23d293a0".into())
-        );
-        // Even without prior snapshot URL (e.g. only `list` ran before reload), rotated clientId + unique `C1-` prefix resolves!
-        assert_eq!(
-            recover_stale_tab("C1-2fd12e51", None, &reloaded_tabs, true),
-            StaleTabRecovery::Resolved("C1-23d293a0".into())
-        );
-
-        // 3. Different origin after reload MUST NOT silently hijack unrelated tab; returns live tab list instead!
-        let different_site_err = recover_stale_tab(
-            "C1-2fd12e51",
-            Some("https://banking.example/transfer"),
-            &reloaded_tabs,
-            true,
-        );
-        match different_site_err {
-            StaleTabRecovery::NotFound(msg) => {
-                assert!(msg.contains("C1-2fd12e51 不存在或已关闭"), "msg={msg}");
-                assert!(msg.contains("当前打开标签：") && msg.contains("C1-23d293a0") && msg.contains("C2-23d293a0"), "msg={msg}");
-            }
-            other => panic!("must not hijack different origin: {other:?}"),
-        }
-
-        // 4. Tab genuinely closed within the SAME extension session (old clientId `2fd12e51` still live) -> returns live list!
-        let same_session_tabs = vec![
-            mk_tab("C2-2fd12e51", true, true, "https://docs.example", "Docs"),
-        ];
-        match recover_stale_tab("C1-2fd12e51", None, &same_session_tabs, true) {
-            StaleTabRecovery::NotFound(msg) => {
-                assert!(msg.contains("当前打开标签：") && msg.contains("C2-2fd12e51"), "msg={msg}");
-            }
-            other => panic!("must report closed tab with live list: {other:?}"),
-        }
-
-        // 5. Destructive `close` (`allow_auto_resolve=false`) NEVER auto-resolves, always returns live tab list!
-        match recover_stale_tab("C1-2fd12e51", Some("https://app.example/dash"), &reloaded_tabs, false) {
-            StaleTabRecovery::NotFound(msg) => assert!(msg.contains("C1-23d293a0")),
-            other => panic!("close must never auto-resolve: {other:?}"),
-        }
+        let url = "https://app.example/dash";
+        let mut managed = vec![mk_tab("H2", true, true, url, "Dashboard")];
+        assert_eq!(recover_stale_tab("H1", Some(url), &managed, true), StaleTabRecovery::Resolved("H2".into()));
+        assert!(matches!(recover_stale_tab("H1", Some(url), &managed, false), StaleTabRecovery::NotFound(_)));
+        assert!(matches!(recover_stale_tab("CD-previous-1", Some(url), &tabs, true), StaleTabRecovery::NotFound(_)));
+        managed.push(mk_tab("H3", false, true, url, "Dashboard"));
+        assert!(matches!(recover_stale_tab("H1", Some(url), &managed, true), StaleTabRecovery::NotFound(_)));
     }
 
     #[test]
@@ -5220,7 +4795,7 @@ mod tests {
     }
 
     #[test]
-    fn list_query_matches_tab_tag_recovers_stale_tag_and_open_accepts_about_blank() {
+    fn list_query_matches_exact_id_or_keyword_and_open_accepts_about_blank() {
         let mk_tab = |tag: &str, active: bool, controllable: bool, url: &str, title: &str| TabInfo {
             tag: tag.into(),
             title: title.into(),
@@ -5233,51 +4808,18 @@ mod tests {
         };
 
         let live_tabs = vec![
-            mk_tab("C1-2fd12e51", true, true, "https://databrain.example/us", "DataBrain US"),
-            mk_tab("C2-2fd12e51", false, true, "https://docs.example/guide", "Docs"),
+            mk_tab("CD-2fd12e51-1", true, true, "https://databrain.example/us", "DataBrain US"),
+            mk_tab("CD-2fd12e51-2", false, true, "https://docs.example/guide", "Docs"),
             mk_tab("H1", false, true, "https://headless.example/", "Headless"),
         ];
 
-        // 1. Direct `t.tag` matching (exact + case-insensitive) in both Real Chrome (`C1-...`) and Headless (`H1`)!
-        let hit_exact = filter_tabs_with_query(&live_tabs, "C1-2fd12e51", None);
-        assert_eq!(hit_exact.tabs.len(), 1);
-        assert_eq!(hit_exact.tabs[0].tag, "C1-2fd12e51");
-        assert_eq!(hit_exact.rebound_from, None);
-        assert!(!hit_exact.include_all_tabs);
-
-        let hit_lower = filter_tabs_with_query(&live_tabs, "c2-2fd12e51", None);
-        assert_eq!(hit_lower.tabs.len(), 1);
-        assert_eq!(hit_lower.tabs[0].tag, "C2-2fd12e51");
-
-        let hit_headless = filter_tabs_with_query(&live_tabs, "h1", None);
-        assert_eq!(hit_headless.tabs.len(), 1);
-        assert_eq!(hit_headless.tabs[0].tag, "H1");
-
-        // 2. Post-reload stale-tag recovery (`C1-oldclient` -> `C1-2fd12e51`) returns rebound tab + `reboundFrom`!
-        let rebound = filter_tabs_with_query(&live_tabs, "C1-deadbeef", None);
-        assert_eq!(rebound.tabs.len(), 1);
-        assert_eq!(rebound.tabs[0].tag, "C1-2fd12e51");
-        assert_eq!(rebound.rebound_from.as_deref(), Some("C1-deadbeef"));
-        assert!(!rebound.include_all_tabs);
-
-        // 3. Closed or origin-mismatched `C<n>-<client>` query returns empty `tabs` + `include_all_tabs = true` (`allTabs`)!
-        let closed_same_client = filter_tabs_with_query(&live_tabs, "C9-2fd12e51", None);
-        assert!(closed_same_client.tabs.is_empty());
-        assert_eq!(closed_same_client.rebound_from, None);
-        assert!(closed_same_client.include_all_tabs);
-
-        let wrong_origin = filter_tabs_with_query(
-            &live_tabs,
-            "C1-deadbeef",
-            Some("https://other-origin.example/page"),
-        );
-        assert!(wrong_origin.tabs.is_empty());
-        assert!(wrong_origin.include_all_tabs);
-
-        // 4. Ordinary keyword miss does NOT set `include_all_tabs`.
-        let keyword_miss = filter_tabs_with_query(&live_tabs, "nonexistent-keyword", None);
-        assert!(keyword_miss.tabs.is_empty());
-        assert!(!keyword_miss.include_all_tabs);
+        let mut tabs = live_tabs;
+        tabs.push(mk_tab("CD-2fd12e51-10", false, true, "https://other.example/", "CD-previous-1"));
+        assert_eq!(filter_tabs_with_query(&tabs, "cd-2fd12e51-1").len(), 1);
+        assert!(filter_tabs_with_query(&tabs, "CD-previous-1").is_empty());
+        assert_eq!(filter_tabs_with_query(&tabs, "h1")[0].tag, "H1");
+        assert_eq!(filter_tabs_with_query(&tabs, "databrain").len(), 1);
+        assert!(filter_tabs_with_query(&tabs, "nonexistent-keyword").is_empty());
 
         // 5. `normalize_open_url` allows `about:blank` case-insensitively while rejecting unsafe schemes!
         assert_eq!(normalize_open_url(None).unwrap(), None);

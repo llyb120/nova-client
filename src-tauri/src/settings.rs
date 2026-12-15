@@ -405,7 +405,7 @@ pub struct Settings {
     #[serde(default)]
     pub subagent_model_keywords: Vec<String>,
 
-    /// 无头浏览器开关：开启后 chrome 工具改用带本机登录态与 Nova 扩展的无头 Chrome。
+    /// 连接 CDP 后是否同时提供独立无头浏览器。未连接时仅可使用无头模式。
     #[serde(default)]
     pub headless_browser_enabled: bool,
 

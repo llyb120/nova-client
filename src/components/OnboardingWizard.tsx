@@ -1,13 +1,13 @@
-import { createEffect, createSignal, Show, snapshot, untrack } from "solid-js";
+import { ChromeCdpConnection } from "./ChromeCdpConnection";
+import { isStarlinkActive } from "../starlink/bridge";
+import { createSignal, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
 import {
   ensureServerSupportProvider,
   selectServerSceneModels,
 } from "../simpleMode";
 import {
-  chromeExtStatus,
-  installChromeExtensionWithJianlai,
-  openChromeExtensionQuickGuide,
+  guideChromeCdpWithJianlai,
   lastUsed,
   refreshRelayStatus,
   setState,
@@ -30,40 +30,6 @@ export function OnboardingWizard(props: {
   const [statusText, setStatusText] = createSignal("");
   const [errorText, setErrorText] = createSignal("");
   const [configuredModelName, setConfiguredModelName] = createSignal("");
-
-  const [chromeDep, setChromeDep] = createSignal<Awaited<ReturnType<typeof api.chromeDependencyStatus>> | null>(null);
-  const [chromeChecking, setChromeChecking] = createSignal(false);
-  const [chromeInstalling, setChromeInstalling] = createSignal(false);
-  const [chromeError, setChromeError] = createSignal("");
-
-  createEffect(
-    () => props.step === "chrome",
-    (isChrome) => {
-      if (!isChrome) return;
-      let cancelled = false;
-      setChromeChecking(true);
-      setChromeError("");
-      void api
-        .chromeDependencyStatus()
-        .then((dep) => {
-          if (!cancelled) setChromeDep(dep);
-        })
-        .catch((error) => {
-          if (!cancelled) setChromeError(String(error));
-        })
-        .finally(() => {
-          if (!cancelled) setChromeChecking(false);
-        });
-      return () => {
-        cancelled = true;
-      };
-    },
-  );
-
-  const chromeReady = () => {
-    const dep = chromeDep();
-    return !!dep && dep.connected && !dep.outdated;
-  };
 
   const configureSimpleMode = async () => {
     const server = relayServer().trim();
@@ -143,46 +109,6 @@ export function OnboardingWizard(props: {
     }
   };
 
-  const startChromeInstall = async () => {
-    setChromeInstalling(true);
-    setChromeError("");
-    try {
-      const status = await api.chromeDependencyStatus(true);
-      await installChromeExtensionWithJianlai(status);
-      props.onFinish();
-    } catch (error) {
-      setChromeError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setChromeInstalling(false);
-    }
-  };
-
-  const startChromeQuickGuide = async () => {
-    setChromeInstalling(true);
-    setChromeError("");
-    try {
-      const status = await api.chromeDependencyStatus(true);
-      setChromeDep(status);
-      await openChromeExtensionQuickGuide(status);
-    } catch (error) {
-      setChromeError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setChromeInstalling(false);
-    }
-  };
-
-  createEffect(chromeExtStatus, (live) => {
-    if (!live) return;
-    setChromeDep((prev) => prev ? {
-      ...prev,
-      connected: live.connected,
-      incognitoAllowed: live.connected ? (live.incognitoAllowed ?? prev.incognitoAllowed) : null,
-      installedVersion: live.connected ? (live.installedVersion ?? prev.installedVersion) : null,
-      bundledVersion: live.bundledVersion ?? prev.bundledVersion,
-      outdated: live.connected ? (live.outdated ?? prev.outdated) : false,
-    } : prev);
-  });
-
   return (
     <div class="modal-backdrop">
       <div class="modal onboarding-modal" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
@@ -192,7 +118,7 @@ export function OnboardingWizard(props: {
               ? "欢迎使用 Nova · 选择配置方式"
               : props.step === "simple"
                 ? "简易模式 · 连接团队中转站"
-                : "简易模式已就绪 · 安装 Chrome 扩展"}
+                : "简易模式已就绪 · 选择浏览器连接方式"}
           </span>
         </div>
 
@@ -294,32 +220,12 @@ export function OnboardingWizard(props: {
               <div>✓ 已连接团队中转站并自动开启远程控制</div>
               <div>✓ 已自动配置场景模型：{configuredModelName() || "服务端默认模型"}</div>
             </div>
-            <div class="onboarding-chrome-box">
-              <h3 class="settings-group-title">安装 Nova Chrome 扩展</h3>
-              <p class="settings-group-desc">
-                安装 Chrome 扩展后，Nova 可以直接在你的 Chrome 浏览器中帮你浏览网页、填写表单或完成线上操作。点击下方按钮将自动开启安装会话。
-              </p>
-              <div class="field-hint">
-                <Show when={!chromeChecking()} fallback={<span>正在检测 Chrome 与扩展状态…</span>}>
-                  <Show when={chromeDep()}>
-                    {(dep) => (
-                      <>
-                        {dep().chromePath
-                          ? chromeReady()
-                            ? "检测到 Nova Chrome 扩展已安装且已连接 ✓"
-                            : dep().connected && dep().outdated
-                              ? `检测到旧版扩展（当前 ${dep().installedVersion ?? "旧版"}，最新 ${dep().bundledVersion}），建议一键更新。`
-                              : "已检测到 Google Chrome，尚未连接 Nova 扩展。"
-                          : "未检测到 Google Chrome，请先安装 Chrome 浏览器，之后可在「设置 → 剑来」中随时安装扩展。"}
-                      </>
-                    )}
-                  </Show>
-                </Show>
-              </div>
-              <Show when={chromeError()}>
-                <div class="onboarding-error" role="alert">{chromeError()}</div>
-              </Show>
-            </div>
+            <Show when={!isStarlinkActive()} fallback={<p>请在目标机本地连接 Chrome。</p>}>
+              <ChromeCdpConnection onGuide={async () => {
+                await guideChromeCdpWithJianlai();
+                props.onFinish();
+              }} />
+            </Show>
           </Show>
         </div>
 
@@ -346,32 +252,7 @@ export function OnboardingWizard(props: {
             </button>
           </Show>
           <Show when={props.step === "chrome"}>
-            <button
-              type="button"
-              class="btn secondary"
-              disabled={chromeInstalling()}
-              onClick={props.onFinish}
-            >
-              {chromeReady() ? "完成，开始使用" : "暂不安装，稍后再说"}
-            </button>
-            <Show when={!chromeReady()}>
-              <button
-                type="button"
-                class="btn secondary"
-                disabled={chromeInstalling()}
-                onClick={() => void startChromeQuickGuide()}
-              >
-                复制路径并手动加载（0 耗时）
-              </button>
-              <button
-                type="button"
-                class="btn primary"
-                disabled={chromeInstalling() || chromeDep()?.chromePath === null}
-                onClick={() => void startChromeInstall()}
-              >
-                {chromeInstalling() ? "正在启动安装会话…" : "一键自动安装 Chrome 扩展"}
-              </button>
-            </Show>
+            <button type="button" class="btn secondary" onClick={() => props.onFinish()}>完成</button>
           </Show>
         </div>
       </div>

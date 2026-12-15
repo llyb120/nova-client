@@ -1,5 +1,6 @@
+import { cdpConnected } from "../chromeCdp";
 import { listen } from "@tauri-apps/api/event";
-import { For, createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
+import { For, createEffect, createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { api } from "../ipc";
 import { showToast } from "../store";
 import type { HeadlessBrowserAction, HeadlessBrowserView } from "../types";
@@ -32,6 +33,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   const [dragging, setDragging] = createSignal(false);
   const [opening, setOpening] = createSignal(false);
   const [switchedRealTag, setSwitchedRealTag] = createSignal<string | null>(null);
+  createEffect(cdpConnected, connected => { if (!connected) setSwitchedRealTag(null); });
   const [creatingTab, setCreatingTab] = createSignal(false);
   // 手动接管：operating 期间画布把指针/键盘事件直接送给页面。
   const [operating, setOperating] = createSignal(false);
@@ -484,7 +486,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
       const result = await api.headlessBrowserOpen(tag, props.threadId, true);
       const detail = result.warnings.length
         ? result.warnings[0]
-        : `同步 ${result.cookies} 个 cookie、${result.localStorage} 条 localStorage`;
+        : "使用目标浏览器自己的登录态";
       if (result.switched && result.tabTag) {
         setSwitchedRealTag(result.tabTag);
         leaveOperating();
@@ -647,10 +649,10 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
         <button
           class={{ "browser-operate-btn": true, active: !!switchedRealTag() }}
           aria-label="在真实浏览器打开并切换控制"
-          title={switchedRealTag()
-            ? `已切换本会话控制到真实 Chrome（${switchedRealTag()}）；再次点击可重新同步打开`
-            : "在真实 Chrome 打开当前页面、回写登录态，并将本会话 AI 控制切换到该有头标签"}
-          disabled={!tabTag() || opening()}
+          title={!cdpConnected() ? "请先到设置 → 剑来连接 Chrome" : switchedRealTag()
+            ? `已切换本会话控制到真实 Chrome（${switchedRealTag()}）；再次点击可重新打开`
+            : "在真实 Chrome 打开并切换 AI 控制。CDP 直连使用目标浏览器自己的登录态"}
+          disabled={!cdpConnected() || !tabTag() || opening()}
           onClick={() => void openInChrome()}
         >
           <IconBrowser size={14} />
@@ -711,8 +713,8 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
               ? `已将本会话 AI 浏览器控制切换至有头 Chrome（${switchedRealTag()}） · 后续操作将直接作用于真实 Chrome`
               : (view()?.notice
                 ?? (!running()
-                  ? "智能双引擎模式已开启：无头浏览器按需启动，已打开的真实 Chrome 标签可直接接管"
-                  : `点「开始操作」直接操控无头画面，或点「切到有头」打开真实 Chrome 并切换控制 · ${view()?.url ?? ""}${view()?.loading ? " · 加载中" : ""}`))}
+                  ? cdpConnected() ? "可使用无头浏览器和已连接的 Chrome" : "仅无头模式 · 无头浏览器独立保存登录态，可在设置 → 剑来中连接 Chrome"
+                  : `点「开始操作」操控无头画面 · ${view()?.url ?? ""}${view()?.loading ? " · 加载中" : ""}`))}
           </div>
         }
       >

@@ -10,10 +10,10 @@
           "enum": ["list", "open", "goto", "switch", "close", "back", "forward", "reload"]
         },
         "url": { "type": "string", "minLength": 1, "maxLength": 8192, "description": "http(s) 网址（open/goto）" },
-        "tab": { "type": "string", "minLength": 1, "description": "标签 ID（如 H1/C1-xxxx），省则用活跃标签" },
-        "mode": { "type": "string", "enum": ["auto", "real", "headless"], "description": "引擎选择：auto 智能选择（默认：list 合并真实 Chrome C* 与无头 H*，open 新页优先无头、已切有头或操作 C* 时走真实）；real 强制真实 Chrome 扩展；headless 强制无头" },
+        "tab": { "type": "string", "minLength": 1, "description": "标签 ID（如 H1/CD-xxxx-1），省则用活跃标签" },
+        "mode": { "type": "string", "enum": ["auto", "real", "headless"], "description": "auto 默认按会话和标签选择，未连接 CDP 时仅无头。real 使用用户授权的 Chrome，headless 使用独立无头浏览器。双引擎时新页优先无头。" },
         "query": { "type": "string", "description": "list 按标题/URL 过滤；唯一命中时自动绑定" },
-        "incognito": { "type": "boolean", "description": "无痕窗口（open/list）" },
+        "incognito": { "type": "boolean", "description": "打开或列出 Nova 创建的临时无痕页（open/list，需本机连接时单独授权）" },
         "view": { "type": "boolean", "description": "是否附视图与截图，默认 true" },
         "background": { "type": "boolean", "description": "后台执行，不切前台窗口/标签，默认 false" }
       },
@@ -166,7 +166,7 @@
   },
   {
     "name": "browser_debug",
-    "description": "只读查询扩展状态（status，无需 tab）、console、network（含响应体）或 downloads。",
+    "description": "只读查询浏览器状态（status，无需 tab，cdpConnected 表示已连接真实 Chrome，connected 表示有可用连接）、console、network（含响应体）或 downloads。",
     "parameters": {
       "type": "object",
       "properties": {

@@ -11821,7 +11821,7 @@ button:focus-visible {
 }
 
 
-/* 新手引导：模式选择 / 简易模式配置 / Chrome 扩展安装 */
+/* 新手引导：模式选择 / 简易模式配置 / Chrome 调试连接 */
 .onboarding-modal {
   width: min(640px, calc(100vw - 32px));
 }
@@ -11923,7 +11923,12 @@ button:focus-visible {
   font-size: 13px;
   line-height: 1.45;
 }
-.onboarding-chrome-box {
+.cdp-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cdp-actions > span, .cdp-actions > strong { overflow-wrap: anywhere; }
+.cdp-tabs .cdp-actions > span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cdp-tabs {
+  max-height: 240px;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;

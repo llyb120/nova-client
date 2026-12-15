@@ -7,6 +7,7 @@ import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
+import { ChromeCdpConnection } from "./ChromeCdpConnection";
 import { ThemeGallery } from "./ThemePicker";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
@@ -21,9 +22,7 @@ import {
   exportCodexAccounts,
   importAntigravityAccounts,
   importCodexAccounts,
-  chromeExtStatus,
-  installChromeExtensionWithJianlai,
-  openChromeExtensionQuickGuide,
+  guideChromeCdpWithJianlai,
   loginAntigravityAccount,
   loginCodexAccount,
   modelChoices,
@@ -237,53 +236,6 @@ const ONBOARDING_STEPS: { title: string; tabs: SettingsTab[] }[] = [
 export function SettingsModal(props: { onClose: () => void; initialTab?: SettingsTab; onEnterSimpleMode?: () => void; onboarding?: boolean; onBackToModeChoice?: () => void }) {
   const s = untrack(() => snapshot(state.settings));
   const [step, setStep] = createSignal(0);
-  const [chromeDep, setChromeDep] = createSignal<Awaited<ReturnType<typeof api.chromeDependencyStatus>> | null>(null);
-  const [chromeDepBusy, setChromeDepBusy] = createSignal(false);
-  const checkChromeDep = async () => {
-    setChromeDepBusy(true);
-    try {
-      setChromeDep(await api.chromeDependencyStatus());
-    } catch (error) {
-      void message(`检测失败：${String(error)}`, { kind: "error" });
-    } finally {
-      setChromeDepBusy(false);
-    }
-  };
-  const installChromeDep = async () => {
-    setChromeDepBusy(true);
-    try {
-      // 检测放进会话由 AI 执行：这里只快速释放扩展并取静态信息，立即开会话。
-      await installChromeExtensionWithJianlai(await api.chromeDependencyStatus(true));
-      props.onClose();
-    } catch (error) {
-      void message(`启动安装会话失败：${String(error)}`, { kind: "error" });
-    } finally {
-      setChromeDepBusy(false);
-    }
-  };
-  const openChromeDepQuick = async () => {
-    setChromeDepBusy(true);
-    try {
-      const dep = await api.chromeDependencyStatus(true);
-      setChromeDep(dep);
-      await openChromeExtensionQuickGuide(dep);
-    } catch (error) {
-      void message(`打开扩展目录失败：${String(error)}`, { kind: "error" });
-    } finally {
-      setChromeDepBusy(false);
-    }
-  };
-  createEffect(chromeExtStatus, (live) => {
-    if (!live) return;
-    setChromeDep((prev) => prev ? {
-      ...prev,
-      connected: live.connected,
-      incognitoAllowed: live.connected ? (live.incognitoAllowed ?? prev.incognitoAllowed) : null,
-      installedVersion: live.connected ? (live.installedVersion ?? prev.installedVersion) : null,
-      bundledVersion: live.bundledVersion ?? prev.bundledVersion,
-      outdated: live.connected ? (live.outdated ?? prev.outdated) : false,
-    } : prev);
-  });
   const modelsLocked = () => !!state.settings?.simpleMode;
   const allowedTab = (id: SettingsTab) => !modelsLocked() || !["lyra", "scenes"].includes(navTab(id));
   const visibleTabs = () => TABS.filter(t => allowedTab(t.id) && (!props.onboarding || ONBOARDING_STEPS[step()].tabs.includes(t.id)));
@@ -2139,31 +2091,12 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
             </div>
           </Show>
           <Show when={tab() === "jianlai"}>
-            <section class="settings-group">
-              <h3 class="settings-group-title">剑来 · Chrome 依赖</h3>
-              <p class="settings-group-desc">
-                browser_* 工具操作真实 Chrome 时需要本机安装 Google Chrome 并加载 Nova 自带的 Chrome 扩展。自动安装会使用「电脑操作」场景模型在临时目录开启新会话，由剑来操作 Chrome 完成安装并开启无痕模式。
-              </p>
-              <div class="field">
-                <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
-                  <button type="button" class="btn secondary" disabled={chromeDepBusy()} onClick={() => void checkChromeDep()}>检测 Chrome 依赖</button>
-                  <button type="button" class="btn secondary" disabled={chromeDepBusy()} onClick={() => void openChromeDepQuick()}>复制路径并打开扩展目录</button>
-                  <button type="button" class="btn primary" disabled={chromeDepBusy() || chromeDep()?.chromePath === null} onClick={() => void installChromeDep()}>用剑来自动安装</button>
-                </div>
-                <Show when={chromeDep()}>
-                  {(dep) => (
-                    <span class="field-hint">
-                      Chrome：{dep().chromePath ?? "未找到，请先安装 Google Chrome"}
-                      <br />
-                      Nova Chrome 扩展：{dep().connected ? "已连接" : "未连接"}
-                      {dep().connected ? `（${dep().incognitoAllowed ? "已允许无痕" : "未允许无痕"}，版本 ${dep().installedVersion ?? "旧版"}${dep().outdated ? `，有新版 ${dep().bundledVersion}，点「用剑来自动安装」更新` : ""}${dep().upgraded.length ? `，已直接升级：${dep().upgraded.join("、")}` : ""}）` : ""}
-                      <br />
-                      扩展目录：{dep().extensionDir}
-                    </span>
-                  )}
-                </Show>
-              </div>
-            </section>
+            <Show when={!isStarlinkActive()} fallback={<p class="field-hint">请在目标机本地管理 Chrome 调试连接。</p>}>
+              <ChromeCdpConnection onGuide={async () => {
+                await guideChromeCdpWithJianlai();
+                props.onClose();
+              }} />
+            </Show>
           </Show>
           <Show when={tab() === "meteor"}>
             <section class="settings-group">

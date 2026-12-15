@@ -682,7 +682,7 @@ export interface Settings {
   knowledgeGraphEnabled: boolean;
   /** 命中这些关键字的模型才附带并行子 agent 工具（spawn_agents）；空 = 全不启用。 */
   subagentModelKeywords: string[];
-  /** 无头浏览器开关：开启后 chrome 工具改用带本机登录态与 Nova 扩展的无头 Chrome。 */
+  /** 连接 CDP 后是否同时提供独立无头浏览器。未连接时仅可使用无头模式。 */
   headlessBrowserEnabled: boolean;
   /** 用户自定义追加的环境变量（覆盖同名用户变量），注入 agent 进程。 */
   customEnvVars: Record<string, string>;
@@ -843,7 +843,7 @@ export interface HeadlessBrowserView {
   error?: string | null;
   /** 本帧截图失败的原因。 */
   imageError?: string | null;
-  /** 登录态同步告警（如真实 Chrome 未连扩展）。 */
+  /** 当前浏览器状态或登录提示。 */
   notice?: string | null;
   tabs?: { tag: string; title: string; url: string; active: boolean; loading: boolean }[];
   tabTag?: string | null;

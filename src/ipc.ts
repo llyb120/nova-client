@@ -86,6 +86,15 @@ export function fileUriPath(uri: string) {
   return /^\/[A-Za-z]:\//.test(path) ? path.slice(1) : path;
 }
 
+export interface ChromeCdpStatus {
+  connected: boolean;
+  cdpConnected: boolean;
+  headlessConnected?: boolean;
+  primary?: string;
+  browsers: { id: string; name: string; allowPrivate: boolean }[];
+  groups?: { id: string; name: string; tabs: { tag: string; title: string; incognito: boolean; controlled: boolean }[] }[];
+}
+
 export const api = {
   workspaceGitStatus: (threadId: string) =>
     invoke<{ repo: string; files: { path: string; oldPath: string | null; index: string; worktree: string }[] }>("workspace_git_status", { threadId }),
@@ -168,22 +177,11 @@ export const api = {
   listProjects: () => invoke<ProjectEntry[]>("list_projects"),
   removeProject: (cwd: string) => invoke<void>("remove_project", { cwd }),
   scratchDir: () => invoke<string>("scratch_dir"),
-  chromeDependencyStatus: (quick?: boolean) =>
-    invoke<{
-      chromePath: string | null;
-      connected: boolean;
-      incognitoAllowed: boolean | null;
-      installedVersion: string | null;
-      bundledVersion: string | null;
-      outdated: boolean;
-      upgraded: string[];
-      extensions: { browser: string; version: string | null; incognitoAllowed: boolean; outdated: boolean }[];
-      extensionDir: string;
-      extensionId: string;
-    }>(
-      "chrome_dependency_status",
-      { quick },
-    ),
+  chromeCdp: (
+    operation: "cdp_status" | "cdp_connect" | "cdp_disconnect" | "cdp_select" | "cdp_tabs" | "cdp_focus",
+    args: { source?: string; endpoint?: string; id?: string; tab?: string; name?: string; allowPrivate?: boolean } = {},
+  ) => invoke<ChromeCdpStatus>("chrome_cdp_connection", { operation, args }),
+  browserStatus: () => invoke<ChromeCdpStatus>("chrome_browser_ui", { operation: "status", args: {} }),
   directoryExists: (path: string) => invoke<boolean>("directory_exists", { path }),
   clipboardFilePaths: () => invoke<string[]>("clipboard_file_paths"),
   clipboardImage: () => invoke<PromptImage | null>("clipboard_image"),
@@ -446,7 +444,7 @@ export const api = {
   /** 侧栏无头浏览器面板：只返回本会话自己开的标签 + 当前标签一帧画面；无头浏览器未启动时只报 running:false，不会自己拉起（只有 chrome 工具调用才启动）。 */
   headlessBrowserView: (threadId: string, tabTag: string | null) =>
     invoke<HeadlessBrowserView>("headless_browser_view", { threadId, tabTag }),
-  /** 在真实 Chrome 打开该标签、回写无头登录态，并把当前会话的 AI 浏览器控制权切换到该有头标签。 */
+  /** 在已授权的 Chrome 打开该网址，使用目标浏览器自身的登录态，可将会话控制切到新标签。 */
   headlessBrowserOpen: (tabTag: string, threadId?: string, switchControl = true) =>
     invoke<{ opened: boolean; switched: boolean; browser: string; tabTag?: string | null; cookies: number; localStorage: number; warnings: string[] }>(
       "headless_browser_open",

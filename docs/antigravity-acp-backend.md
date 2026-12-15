@@ -49,7 +49,7 @@ Nova 主进程负责 UI 状态、会话落盘与本地特权工具引擎（`Cont
 |  |  Token 鉴权 JSONL 派发:                                                    |  |
 |  |   - lyra::polaris_agent::run / nova_tools_native::context::code_map |  |
 |  |   - jianlai::execute + jianlai_tools::{arguments,result}  (共享 screen_lock)|  |
-|  |   - native_browser::execute_chrome + chrome_tools::arguments (Chrome 扩展) |  |
+|  |   - browser::execute_tool_cancellable (Chrome CDP) |  |
 |  +------------------------------------^--------------------------------------+  |
 +---------------------------------------|-----------------------------------------+
                                         | 本地 IPC 回环 (JSONL + Token)
@@ -270,7 +270,7 @@ Nova 现有事件名常量位于 `src-tauri/src/acp.rs:7-16`，核心数据结�
 |---|---|---|
 | ACP 协议兼容性 | **基线必选能力**（实测 `agy 1.5.15` 已确认 stdio `mcpServers` 生效），不依赖 `mcpCapabilities.http` | `agy` 不同版本对 `mcpCapabilities.http` 宣告不一致 |
 | 复用现有基础设施 | **直接复用** `src-tauri/src/context_service.rs` 现有 Unix Socket / Windows Named Pipe + 随机 Token 鉴权 | 需新写 HTTP 路由、SSE/Streamable framing、端口分配、防 CSRF/Host 校验 |
-| `chrome_*` / `polaris` 进程归属 | `chrome_browser::ChromeBridge`（浏览器扩展通信）与 `polaris::MEMO` 常驻索引都在 Nova 主进程，IPC 回环天然零拷贝/单实例 | 同在主进程，但需处理 HTTP 长连接超时与端口防火墙弹窗 |
+| `chrome_*` / `polaris` 进程归属 | `browser::cdp_attached`（经用户授权的 CDP 连接）与 `polaris::MEMO` 常驻索引都在 Nova 主进程，IPC 回环天然零拷贝/单实例 | 同在主进程，但需处理 HTTP 长连接超时与端口防火墙弹窗 |
 | 生命周期清理 | 作为 `agy acp` 直接子进程，被 PGID / Windows Job Object 原子清理，零残留 | 需手工维护每会话 HTTP server 生命周期 |
 | 代理干扰风险 | **完全免疫** `HTTP_PROXY` / `NO_PROXY` / 企业安全软件拦截 | 仍受本地回环端口策略与代理配置影响 |
 
@@ -317,7 +317,7 @@ agy acp session/new mcpServers:
 
 > 执行链路：`jianlai_tools::arguments(name, args)`（`jianlai_tools.rs:28`）转换为内部 `operation` 载荷 → 持 `screen_lock()` 调 `crate::jianlai::execute` → `jianlai_tools::result(value)`（`jianlai_tools.rs:146`）重写恢复提示中的工具名。
 
-#### (C) Chrome 浏览器操控类（14 个，源码 `scripts/chrome-tools.json:1-1675` + `src-tauri/src/chrome_tools.rs`，紧凑总计 36,574 B ≈ 12,192 tokens）
+#### (C) Chrome 浏览器操控类（历史方案，14 个，源码 `scripts/chrome-tools.json:1-1675` + `src-tauri/src/chrome_tools.rs`，紧凑总计 36,574 B ≈ 12,192 tokens）
 
 | 工具名 | Schema 出处 | 必填参数 | 关键参数 | 紧凑体积 | `anyOf` |
 |---|---|---|---|---|---|
@@ -336,7 +336,7 @@ agy acp session/new mcpServers:
 | `chrome_experience_save` | `scripts/chrome-tools.json:1467-1598` | `scope`, `task`, `conditions`, `steps`, `checks`, `evidence`, `redacted` | `recordingId`, `tabTag`, `snapshotId`, `pitfalls`, `alternatives` | 2,483 B (~828 tok) | 否 |
 | `chrome_experience_feedback` | `scripts/chrome-tools.json:1600-1674` | `tabTag`, `snapshotId`, `scope`, `task`, `routeId`, `outcome`, `reason`, `evidence`, `redacted` | 同左 | 1,447 B (~483 tok) | 否 |
 
-> 执行链路：`chrome_tools::arguments(name, args)`（`chrome_tools.rs:28`）转换载荷 → 持 `screen_lock()` 调 `crate::native_browser::execute_chrome`（主进程通过 `ChromeBridge` 控制用户真实 Chrome 扩展）。
+> 以上为历史预算测算。当前使用六个 `browser_*` 工具，接口见 [browser-tools.json](../scripts/browser-tools.json)，授权方式见[浏览器说明](chrome-browser.md)。
 
 ### 4.3 20k Token 预算超限治理与 Schema 投影（关键发现）
 
@@ -372,7 +372,7 @@ agy acp session/new mcpServers:
 
 ### 4.5 权限归属、会话与 `cwd` 绑定
 
-- **权限归属**：所有经 `mcp_nova_*` 进入 Nova 主进程的工具均运行在 Nova 既有能力与边界内（如 `chrome_browser` 扩展连接授权、`screen_lock` 防并发冲突、`jianlai` 本机桌面权限），**不再通过 ACP 反向弹窗二次审批**；`agy` 自带的 `run_command`/文件编辑等内置工具由 `agy` 自身权限策略（见第 5 节）管理。
+- **权限归属**：所有经 `mcp_nova_*` 进入 Nova 主进程的工具均运行在 Nova 既有能力与边界内（如 本机 Chrome CDP 连接授权、`screen_lock` 防并发冲突、`jianlai` 本机桌面权限），**不再通过 ACP 反向弹窗二次审批**；`agy` 自带的 `run_command`/文件编辑等内置工具由 `agy` 自身权限策略（见第 5 节）管理。
 - **会话与 `cwd` 绑定**：
   - `agy acp` 的 `session/new` 传入规范化后的 `cwd`（`dunce::canonicalize` 失败退回原值），同时将该 `cwd` 与 `thread_id` 通过 `--cwd` / `--owner` 固化在 `nova --antigravity-mcp-bridge` 启动参数中。
   - `ContextService` 收到的 `request.owner` 即 `thread_id`，`request.root` 即会话 `cwd`：

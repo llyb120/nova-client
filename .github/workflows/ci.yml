@@ -70,7 +70,7 @@ jobs:
 
       - name: Node automation & schema tests
         run: |
-          node --test extensions/nova-chrome/worker.test.mjs scripts/chrome-tools.test.mjs scripts/jianlai-tools.test.mjs scripts/automation-schema.test.mjs
+          node --test scripts/chrome-tools.test.mjs scripts/jianlai-tools.test.mjs scripts/automation-schema.test.mjs
           node bench/automation-fixtures/run-bench.mjs --self-test
 
       - name: Python delta generator unit tests

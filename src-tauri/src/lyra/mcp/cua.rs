@@ -364,18 +364,10 @@ fn outcome(
                 .or_else(|| data.get("app_name"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let window_title = observed
-                .get("window_title")
-                .or_else(|| data.get("window_title"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !app_name.is_empty()
-                && crate::browser::ext_ws::is_browser_window_controllable(app_name, window_title)
-                    == Some(true)
-            {
+            if crate::browser::engine::has_cdp_window(&app_name) {
                 content.push(json!({
                     "type": "text",
-                    "text": "[Nova 提示] 该浏览器窗口已由 Nova Chrome 扩展接管，网页读取与操作请优先使用 browser_tabs(action=\"list\", mode=\"real\") / browser_view / browser_act；仅在系统原生弹窗（#32770/打印/认证）或扩展受限页再使用 Cua。"
+                    "text": "[Nova 提示] Nova 已连接 Chrome CDP，请先核对目标标签，网页读取与操作请优先使用 browser_tabs(action=\"list\", mode=\"real\") / browser_view / browser_act；仅在系统原生弹窗（#32770/打印/认证）或用户主动请求协助打开调试设置时再使用 Cua，禁止代用户批准调试。"
                 }));
             }
         }

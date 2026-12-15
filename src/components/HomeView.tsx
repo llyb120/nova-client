@@ -1,3 +1,4 @@
+import { cdpConnected } from "../chromeCdp";
 import { message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, lazy, Loading, deep, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 
@@ -1180,13 +1181,16 @@ export function HomeView() {
             </Show>
             <label
               class="pill composer-auto"
-              title="智能双引擎浏览器：开启后同时支持真实 Chrome 已有标签与后台无头预览（无头画面可一键「切到有头」打开真实 Chrome 并切换 AI 控制）；关闭则为纯有头模式，不启动无头进程"
+              title={cdpConnected()
+                ? "开启后可同时使用已连接的 Chrome 和独立无头浏览器，新页面优先使用无头模式"
+                : "当前仅能使用无头浏览器，可在设置 → 剑来中连接 Chrome"}
             >
               <input
                 type="checkbox"
                 role="switch"
                 aria-label="无头浏览器（双引擎智能模式）"
-                checked={!!state.settings?.headlessBrowserEnabled}
+                disabled={!cdpConnected()}
+                checked={!cdpConnected() || !!state.settings?.headlessBrowserEnabled}
                 onChange={(e) => setHeadlessBrowserEnabled(e.currentTarget.checked)}
               />
               <SwitchGlyph mark="browser" />

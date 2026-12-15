@@ -24,8 +24,9 @@ pub(crate) fn is_tool(name: &str) -> bool {
     ) || name.starts_with("chrome_")
 }
 
-pub(crate) const RULES: &str = "网页用 browser_* 操作（原生桌面对话框与应用用 Cua 桌面工具），经隔离 CDP 静默执行，不抢前台焦点、不被用户键鼠中断；需全后台操作可传 background=true。\
-双引擎智能路由：开启无头开关时 browser_tabs(action=\"list\") 会同时返回真实 Chrome（C*）与无头（H*）标签，传对应 tab 自动路由到对应引擎；新开公开页默认无头，若需看用户真实 Chrome 已开页、复用已登录态或无头遇登录墙，传 mode=\"real\"（关闭无头开关时仅走真实 Chrome）。\
+pub(crate) const RULES: &str = "网页用 browser_* 操作（原生桌面对话框与应用用 Cua 桌面工具），使用 CDP 操作网页，用户键鼠不会中断操作。新建或切换标签时，若需保留当前前台标签请传 background=true。\
+未连接真实 Chrome 时仅使用独立无头浏览器（H*）。复用已登录网页需用户在设置 → 剑来授权 CDP 直连（CD-*，mode=real），禁止代用户开启调试或同意授权。断线后需用户重新连接并重新列出标签。\
+browser_tabs 的 list 合并可用标签，传精确 tab 选择实例。双引擎下新页默认无头，已切有头时优先真实 Chrome。incognito=true 只用于 list/open，需要本机另行授权，仅限 Nova 创建的临时无痕会话。下载再上传仅使用 browser_debug(kind=downloads) 确认存在的完成路径。\
 会话自动记住活跃标签（后续可省 tab）；同文档 [1][2] 编号跨轮稳定，整页截图与 @(x,y) 为 1:1 CSS 视口坐标（zoom 特写默认沿用整页坐标，仅传特写 snapshotId/imageId 时按特写坐标映射）。\
 果断操作：优先用 id，批内刚弹出的菜单/按钮用 target={role,name,selector}，Canvas/无 DOM 图标用 x/y；把同屏确定的连续步骤合并在一次 browser_act（最多 12 步）执行。\
 常规 click/type/scroll 后不要补多余 wait()（运行时自动等待稳定）；异步加载用 op=\"wait_until\"。导航与 browser_act 已返回最新视图，证据满足目标立即结束，不重复 browser_view；常规确定性 id 操作可传 screenshot=\"auto\" 省 token。\

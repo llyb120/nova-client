@@ -118,7 +118,7 @@ pub(crate) struct StepTarget {
     pub exact: Option<bool>,
 }
 
-/// Raw result returned by either Headless Direct CDP or Real Chrome Extension WebSocket.
+/// Raw result returned by the managed or user-authorized CDP client.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RawView {

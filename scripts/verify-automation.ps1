@@ -44,7 +44,6 @@ try {
 
     Invoke-Checked 'node' @(
         '--test',
-        'extensions/nova-chrome/worker.test.mjs',
         'scripts/chrome-tools.test.mjs',
         'scripts/jianlai-tools.test.mjs',
         'scripts/automation-schema.test.mjs'

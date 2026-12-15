@@ -1,3 +1,4 @@
+import { cdpConnected, updateBrowserStatus, chromeCdpGuide, managedRunning, setManagedRunning } from "./chromeCdp";
 import { nextRunningThread } from "./nextRunningThread";
 import { listen } from "@tauri-apps/api/event";
 import { message } from "@tauri-apps/plugin-dialog";
@@ -141,7 +142,10 @@ export function setHeadlessBrowserEnabled(enabled: boolean) {
   // 乐观更新：开关是即时的，失败再回滚，避免等一下才响应。
   const previous = settings.headlessBrowserEnabled === true;
   setState(s => { if (s.settings) s.settings.headlessBrowserEnabled = enabled; });
-  if (!enabled) clearPendingWorkspaceBrowsers();
+  if (!enabled) {
+    clearPendingWorkspaceBrowsers();
+    setManagedRunning(false);
+  }
   // 只记开关；侧栏留到真正用无头打开页面时再顶开（headless:opened），免得每个会话都开着。
   // 单车 patch：整份 setSettings 会跑设置校验并与设置弹层互相覆盖。
   void api.patchUiPreferences({ headlessBrowserEnabled: enabled }).catch(error => {
@@ -3597,89 +3601,17 @@ export async function sendPromptTo(threadId: string, text: string, images: Promp
   await deliverPrompt(threadId, text, images);
 }
 
-export interface ChromeExtLiveStatus {
-  connected: boolean;
-  browser?: string | null;
-  browsers?: string[];
-  incognitoAllowed?: boolean | null;
-  installedVersion?: string | null;
-  bundledVersion?: string | null;
-  outdated?: boolean;
-  extensionDir?: string;
-  extensionId?: string;
-}
+export const headlessAvailable = () => !cdpConnected() || managedRunning() || !!state.settings?.headlessBrowserEnabled;
 
-/** 实时 Chrome 扩展连接状态（由后端 `browser:ext-status` 事件主动推送）。 */
-export const [chromeExtStatus, setChromeExtStatus] = createSignal<ChromeExtLiveStatus | null>(null);
-
-/** 0-LLM 确定性冷启动：复制扩展路径并在资源管理器打开扩展目录，避免每次装扩展都跑 60s LLM RPA。 */
-export async function openChromeExtensionQuickGuide(status: {
-  extensionDir: string;
-  bundledVersion?: string | null;
-}): Promise<void> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(status.extensionDir);
-    }
-  } catch {
-    // 忽略无焦点剪贴板权限错误，仍然打开目录
-  }
-  try {
-    await api.openInExplorer(status.extensionDir);
-  } catch {
-    // 忽略打开目录失败
-  }
-  showToast(
-    `已复制扩展目录并打开文件夹：在 Chrome 打开 chrome://extensions → 开启右上角「开发者模式」→ 点「加载已解压的扩展程序」粘贴路径即可（版本 ${status.bundledVersion ?? "最新"}）`,
-    9000,
-  );
-}
-
-/** 在临时目录检查并安装扩展：默认优先确定性检查/快速引导，需全自动操作时可由剑来接管。 */
-export async function installChromeExtensionWithJianlai(
-  status: {
-    chromePath: string | null;
-    extensionDir: string;
-    extensionId: string;
-    bundledVersion?: string | null;
-    connected?: boolean;
-    incognitoAllowed?: boolean | null;
-    outdated?: boolean;
-  },
-  options?: { useJianlaiAssist?: boolean },
-) {
-  if (status.connected && status.incognitoAllowed && status.outdated === false) {
-    showToast("Nova Chrome 扩展已是最新版本并已开启无痕模式 ✓", 4000);
-    return;
-  }
-  if (options?.useJianlaiAssist === false) {
-    await openChromeExtensionQuickGuide(status);
-    return;
-  }
-  // 顺手复制目录作为零摩擦兜底，再启动精简剑来辅助会话。
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(status.extensionDir);
-    }
-  } catch {
-    // ignore
-  }
-  const version = status.bundledVersion ?? "Nova 自带版本";
+export async function guideChromeCdpWithJianlai() {
+  if (isStarlinkActive()) throw new Error("请在目标机本地设置 Chrome 调试连接");
   const { agentKind, model } = state.settings?.simpleMode ? await fetchSimpleModeTarget(api) : sceneModel("computer");
   const id = await createThread(await api.scratchDir(), agentKind, model, "build", "");
-  await sendPromptTo(id, [
-    `请为 Google Chrome 安装 Nova 自带的 Chrome 扩展（目标版本 ${version}）。速度优先：已确定的动作尽量合并在一次 run_steps 的 steps 数组中，不为经验搜索、保存或反馈增加任何检查。`,
-    `0. 先调用 browser_debug(kind="status") 检测真实 Chrome 扩展连接状态（即使开启了无头模式也会直接返回扩展状态；禁止调用旧的工具名或通过 shell 探测本地端口/配置）：若 connected === true、incognitoAllowed === true、outdated === false，且 version 等于 "${version}"（若返回 extensions 列表，其中每项的 version 也都等于 "${version}"），则说明已是最新且无痕已开，立即用一句话汇报并结束，不要调用桌面工具。否则记下不符合的项（未连接 / 过期 / 未允许无痕 / 哪些浏览器），继续下面步骤。`,
-    `以下用内置 Cua 桌面工具（list_windows / get_window_state / run_steps / cua_driver）操作桌面；优先使用返回树中的 element_token（run_steps 带 observe={} 时已返回最新观察，不要重复调用 get_window_state）；输入文字使用 type_text / set_value：`,
-    `1. 先调用 list_windows(app="Chrome") 查找已有 Chrome 窗口；若有合适窗口则用 get_window_state(pid=..., window_id=..., include_screenshot=true) 观察，若不在扩展页可用 run_steps 打开新标签并进入 "chrome://extensions"；若没有窗口，用 shell 启动 ${status.chromePath ? `"${status.chromePath}"` : "Chrome"} 并传入参数 "chrome://extensions"（或 cua_driver(tool="launch_app")），再用 get_window_state 观察。注意 chrome:// 页面无法用 browser_* 操作，全程用 Cua 桌面工具。`,
-    `2. 若右上角「开发者模式」开关未开启，点击其对应 element_token 开启。`,
-    `3. 查看列表中是否已有 Nova Chrome（ID ${status.extensionId}）：`,
-    `   - 若已有：先核对来源路径是否为 ${status.extensionDir}；一致则直接点该卡片的「重新加载」按钮；不一致（旧位置或损坏）则先点「移除」并确认删除后按下面未安装步骤重新加载。`,
-    `   - 若没有：点击「加载未打包的扩展程序 / 加载已解压的扩展程序」，在弹出的文件夹选择对话框中，用 list_windows / get_window_state 定位对话框，向「文件夹:」输入框填入 "${status.extensionDir}" 并点击「选择文件夹」按钮等待扩展加载。`,
-    `4. 点击 Nova Chrome 卡片上的「详情 / 详细信息」；若「在无痕模式下启用」开关在可视区域下方，先向下滚动；若该开关未开启，点击开启并等待扩展重连（若已开启切勿重复点击关闭）。`,
-    `若第 0 步返回的 extensions 列表中显示 Edge 等其它浏览器也装了该扩展且 outdated 为 true：对每个过期浏览器在其扩展页（如 edge://extensions）按第 2–3 步同样重载或重新加载。`,
-    `5. 最后只调用一次 browser_debug(kind="status") 核对：connected === true、incognitoAllowed === true、outdated === false，且 version 等于 "${version}"（有 extensions 列表时每项也等于 "${version}"）。全部满足后立即用一句话汇报结果并结束，严禁再额外截图、用 shell 探测端口或做其他检查；若仍有失败项，仅针对该失败项修正一次后再调用一次 browser_debug(kind="status")，仍不符合则如实报告具体失败项并停止。`,
-  ].join("\n"), []);
+  await sendPromptTo(id, chromeCdpGuide, []);
+}
+
+function refreshCdpStatus() {
+  void api.browserStatus().then(updateBrowserStatus).catch(() => updateBrowserStatus({ cdpConnected: false }));
 }
 
 /** 编辑历史用户消息并从该处重新开始：界面立即更新，SDK restore/fork 在后端排队完成后再发送。 */
@@ -4259,7 +4191,7 @@ function applySettingsFromBackend(settings: Settings) {
     if (safeTheme !== state.theme) applyThemeLocal(safeTheme);
   }
   if (settings.workspaceLayout) applyWorkspaceLayoutFromBackend(settings.workspaceLayout);
-  if (!settings.headlessBrowserEnabled) clearPendingWorkspaceBrowsers();
+  if (!headlessAvailable()) clearPendingWorkspaceBrowsers();
   // 自动模式：只把后端值同步到本地，绝不反调后端（否则 A/B 两机会来回推）。
   if (typeof settings.autoMode === "boolean") {
     try { localStorage.setItem(AUTO_MODE_KEY, settings.autoMode ? "1" : "0"); } catch { /* 存储不可用。 */ }
@@ -4630,10 +4562,8 @@ export async function initStore() {
       setState(s => { s.permissions = s.permissions.filter(p => p.requestKey !== e.payload.requestKey); });
     }),
 
-    listen<ChromeExtLiveStatus>("browser:ext-status", (e) => {
-      if (e.payload && typeof e.payload.connected === "boolean") {
-        setChromeExtStatus(e.payload);
-      }
+    listen<{ cdpConnected: boolean }>("browser:cdp-status", e => {
+      updateBrowserStatus(e.payload);
     }),
 
     // 后端可用性只用于设置页的 CLI 缺失提示；选择器是否展示完全由启用开关决定。
@@ -4748,7 +4678,7 @@ export async function initStore() {
       const threadId = e.payload?.threadId;
       if (!threadId) return;
       void settingsReady.then(() => {
-        if (state.settings?.headlessBrowserEnabled) openWorkspaceBrowser(threadId, state.currentId);
+        if (headlessAvailable()) openWorkspaceBrowser(threadId, state.currentId);
       });
     }),
 
@@ -5089,7 +5019,9 @@ export async function initStore() {
   void refreshRoamingFolders();
 
   // Starlink 重连恢复：断线期间的事件全丢了，静默重拉一次清单类数据。
+  refreshCdpStatus();
   onStarlinkReconnected(() => {
+    refreshCdpStatus();
     void api.getSettings().then(applySettingsFromBackend).catch(() => {});
     void refreshThreads().catch(() => {});
     void refreshProjects().catch(() => {});

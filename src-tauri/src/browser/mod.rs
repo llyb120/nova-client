@@ -1,21 +1,19 @@
 //! Unified next-gen browser automation subsystem:
 //! - Top-Layer animated virtual mouse cursor & pointer-driven interaction (`page_runtime.js`)
-//! - Direct native CDP WebSocket + Page.startScreencast for Headless Chrome (`cdp_direct.rs`)
-//! - Persistent local WebSocket + compound macro commands for Real Chrome (`ext_ws.rs`)
+//! - Direct CDP for managed headless or explicitly attached Chrome (`cdp_direct.rs`, `cdp_attached.rs`)
 //! - Fast JPEG + Rust-side crisp Set-of-Mark (`[1][2]`) annotation (`annotate.rs`)
 //! - Compact 6-tool model interface (`tools.rs`) & unified engine (`engine.rs`)
 pub(crate) mod annotate;
+mod cdp_attached;
 pub(crate) mod cdp_direct;
 pub(crate) mod engine;
-pub(crate) mod ext_ws;
 pub(crate) mod protocol;
 pub(crate) mod tools;
 
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
-    path::Path,
-    process::Command,
+    path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc},
 };
 use tauri::{AppHandle, Manager};
@@ -100,8 +98,8 @@ pub(crate) fn init(app: &AppHandle) {
 }
 
 pub(crate) fn apply_headless(app: &AppHandle, enabled: bool) {
-    ext_ws::set_prefer_headless(app, enabled);
-    if !enabled {
+    cdp_direct::set_prefer_headless(app, enabled);
+    if !enabled && cdp_attached::current(app).is_some() {
         cdp_direct::stop_headless(app);
     }
 }
@@ -113,8 +111,6 @@ pub(crate) fn stop_headless(app: &AppHandle) {
 #[allow(unused_imports)]
 pub(crate) use cdp_direct::prewarm_headless;
 pub(crate) use cdp_direct::require_headed;
-#[allow(unused_imports)]
-pub(crate) use ext_ws::EV_EXT_STATUS;
 
 pub(crate) fn bind_thread(app: &AppHandle, thread_id: &str, owner: &str) {
     cdp_direct::bind_thread(app, thread_id, owner);
@@ -153,83 +149,18 @@ pub(crate) async fn execute_tool_cancellable(
     engine::execute_tool_cancellable(root, name, args, owner, cancelled).await
 }
 
-/// 查询真实 Chrome 扩展 WebSocket 连接、已装版本、无痕权限与关联浏览器列表（即使开启无头模式也可用）。
-/// 合并升级检测与状态采集为单次每客户端 RPC，避免重复 3x `status` 往返。
-pub(crate) async fn extension_status_summary(app: &AppHandle) -> Value {
-    let _ = ext_ws::ensure_listening(app).await;
-    collect_extension_status_summary(app).await
-}
-
-/// 在 WS 已监听时采集完整扩展状态并广播 `browser:ext-status`（避免与 `ensure_listening` 形成异步递归周期）。
-pub(crate) async fn collect_extension_status_summary(app: &AppHandle) -> Value {
-    let (upgraded, raw_statuses) = ext_ws::upgrade_and_collect_statuses(app).await;
-    let bundled_version = ext_ws::bundled_version();
-    let connected = ext_ws::is_connected(app);
-    let primary_id = ext_ws::primary_client_id(app);
-    let primary_status = primary_id
-        .as_deref()
-        .and_then(|pid| raw_statuses.iter().find(|s| s["clientId"].as_str() == Some(pid)))
-        .or_else(|| raw_statuses.first());
-    let installed_version = primary_status
-        .and_then(|s| s["version"].as_str().map(String::from));
-    let incognito_allowed = primary_status.map(|s| s["incognitoAllowed"] == true);
-    let extensions: Vec<Value> = raw_statuses
-        .into_iter()
-        .map(|mut e| {
-            if let Some(obj) = e.as_object_mut() {
-                obj.remove("clientId");
-            }
-            e["outdated"] = json!(ext_ws::version_is_older(
-                e["version"].as_str(),
-                bundled_version.as_deref()
-            ));
-            e
-        })
-        .collect();
-    let outdated = connected
-        && (ext_ws::version_is_older(installed_version.as_deref(), bundled_version.as_deref())
-            || extensions.iter().any(|e| e["outdated"] == true));
-    let summary = json!({
-        "connected": connected,
-        "listenPort": ext_ws::listen_port(app),
-        "chromiumRunning": ext_ws::is_chromium_running(),
-        "incognitoAllowed": incognito_allowed,
-        "version": installed_version,
-        "installedVersion": installed_version,
-        "bundledVersion": bundled_version,
-        "outdated": outdated,
-        "upgraded": upgraded,
-        "extensions": extensions,
-        "headlessPreferred": ext_ws::prefers_headless(app),
-        "extensionId": ext_ws::EXTENSION_ID,
-    });
-    ext_ws::emit_rich_status(app, &summary);
-    summary
-}
-
-/// Detect Chrome binary, extension WebSocket connection, version & incognito permission,
-/// and release bundled extension files (v0.2.0) to disk.
+/// Connection control stays on this machine, outside the browser_* and Starlink APIs.
 #[tauri::command]
-pub async fn chrome_dependency_status(
+pub async fn chrome_cdp_connection(
     app: AppHandle,
-    quick: Option<bool>,
+    webview: tauri::Webview,
+    operation: String,
+    args: Value,
 ) -> Result<Value, String> {
-    let dir = ext_ws::release_extension(&app)?;
-    let bundled_version = ext_ws::bundled_version();
-    if quick == Some(true) {
-        return Ok(json!({
-            "chromePath": ext_ws::find_chrome().map(|p| p.to_string_lossy().to_string()),
-            "bundledVersion": bundled_version,
-            "extensionDir": dir.to_string_lossy(),
-            "extensionId": ext_ws::EXTENSION_ID,
-        }));
+    if webview.label() != "main" {
+        return Err("仅 Nova 主界面可用".into());
     }
-    let mut out = extension_status_summary(&app).await;
-    if let Some(obj) = out.as_object_mut() {
-        obj.insert("chromePath".into(), json!(ext_ws::find_chrome().map(|p| p.to_string_lossy().to_string())));
-        obj.insert("extensionDir".into(), json!(dir.to_string_lossy()));
-    }
-    Ok(out)
+    cdp_attached::control(&app, &operation, &args).await
 }
 
 #[tauri::command]
@@ -243,21 +174,12 @@ pub async fn chrome_browser_ui(
         return Err("仅 Nova 主界面可用".into());
     }
     if matches!(operation.as_str(), "connect" | "status") {
-        let port = ext_ws::ensure_listening(&app).await?;
-        let mut browsers = ext_ws::live_browsers(&app);
-        let headless_connected = cdp_direct::current_client(&app).is_some();
-        if headless_connected {
-            browsers.push("Google Chrome (无头)".into());
-        }
-        return Ok(json!({
-            "connected": ext_ws::is_connected(&app) || headless_connected,
-            "browser": ext_ws::primary_browser(&app),
-            "browsers": browsers,
-            "origin": format!("http://127.0.0.1:{port}"),
-            "extensionId": ext_ws::EXTENSION_ID,
-            "headlessPreferred": ext_ws::prefers_headless(&app),
-            "headlessConnected": headless_connected,
-        }));
+        let mut status = cdp_attached::status(&app);
+        let running = cdp_direct::current_client(&app).is_some();
+        status["headlessConnected"] = json!(running);
+        status["headlessPreferred"] = json!(cdp_direct::prefers_headless(&app));
+        status["connected"] = json!(running || status["cdpConnected"] == true);
+        return Ok(status);
     }
     let state = app.state::<crate::AppState>();
     let id = state
@@ -294,7 +216,7 @@ pub async fn headless_browser_view(
     if webview.label() != "main" {
         return Err("仅 Nova 主界面可用".into());
     }
-    if !ext_ws::prefers_headless(&app) {
+    if !cdp_direct::prefers_headless(&app) && cdp_direct::current_client(&app).is_none() {
         return Ok(json!({ "enabled": false }));
     }
     let Some(client) = cdp_direct::current_client(&app) else {
@@ -341,7 +263,7 @@ pub async fn headless_browser_view(
             "connected": true,
             "tabs": list,
             "tabTag": Value::Null,
-            "notice": cdp_direct::notice(&app),
+            "notice": "无头使用独立配置，请在此登录。连接 CDP 可使用真实 Chrome 的登录态。",
         }));
     };
     // Highlight chosen tab in list
@@ -375,14 +297,14 @@ pub async fn headless_browser_view(
         "loading": current["loading"],
         "image": image,
         "imageError": image_error,
-        "notice": cdp_direct::notice(&app),
+        "notice": Value::Null,
         "viewportWidth": viewport_width,
         "viewportHeight": viewport_height,
         "editable": editable,
     }))
 }
 
-/// Open the current headless tab in Real Chrome, syncing cookies + localStorage back,
+/// Open the current URL using the connected browser’s own login state,
 /// and optionally switching this thread's active AI browser control to that headed Chrome tab.
 #[tauri::command]
 pub async fn headless_browser_open(
@@ -395,6 +317,20 @@ pub async fn headless_browser_open(
     if webview.label() != "main" {
         return Err("仅 Nova 主界面可用".into());
     }
+    open_headless_in_chrome(app, tab_tag, thread_id, switch_control).await
+}
+
+async fn open_headless_in_chrome(
+    app: AppHandle,
+    tab_tag: String,
+    thread_id: Option<String>,
+    switch_control: Option<bool>,
+) -> Result<Value, String> {
+    if let Some(tid) = thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !cdp_direct::session_tags(&app, tid).contains(&tab_tag) {
+            return Err("该标签不属于当前会话".into());
+        }
+    }
     let client = cdp_direct::current_client(&app).ok_or("无头浏览器未启动")?;
     let tab = client
         .list_tabs()
@@ -405,49 +341,9 @@ pub async fn headless_browser_open(
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("只能在真实浏览器打开 HTTP(S) 页面".into());
     }
-    let mut warnings = Vec::new();
-    let cookies = client.export_cookies().await.unwrap_or_else(|e| {
-        warnings.push(format!("读取无头 cookie 失败：{e}"));
-        Vec::new()
-    });
-    let storage = client.export_storage(&tab_tag).await.unwrap_or_else(|e| {
-        warnings.push(format!("读取无头 localStorage 失败：{e}"));
-        Vec::new()
-    });
-    if !ext_ws::is_connected(&app) {
-        let chrome = ext_ws::find_chrome().ok_or("未找到 Google Chrome")?;
-        Command::new(chrome)
-            .arg(&url)
-            .spawn()
-            .map_err(|e| format!("打开真实 Chrome 失败：{e}"))?;
-        warnings.push("真实 Chrome 未连接 Nova 扩展：只打开了页面，未回写无头登录态，也未切换 AI 控制权".into());
-        return Ok(json!({
-            "opened": true,
-            "switched": false,
-            "browser": "system",
-            "cookies": 0,
-            "localStorage": 0,
-            "warnings": warnings,
-        }));
-    }
-    if cookies.is_empty() && storage.is_empty() {
-        warnings.push("无头浏览器当前没有登录态可回写".into());
-    }
-    let imported = ext_ws::import_cookies(&app, &cookies).await.unwrap_or_else(|e| {
-        warnings.push(format!("回写 cookie 失败：{e}"));
-        0
-    });
-    let opened = ext_ws::request(&app, "open", json!({ "url": url, "focus": true })).await?;
-    let real_tag = opened["tabTag"].as_str().map(str::to_string);
-    let mut restored = 0usize;
-    if let Some(ref rt) = real_tag {
-        if !storage.is_empty() {
-            match ext_ws::request(&app, "apply_storage", json!({ "tabTag": rt, "pairs": storage })).await {
-                Ok(r) => restored = r["count"].as_u64().unwrap_or(0) as usize,
-                Err(e) => warnings.push(format!("回写 localStorage 失败：{e}")),
-            }
-        }
-    }
+    let direct = cdp_attached::current(&app).ok_or(cdp_attached::OFFLINE)?;
+    let opened = direct.open_tab(&url).await?;
+    let real_tag = Some(opened.tag);
     let should_switch = switch_control.unwrap_or(true);
     let mut switched = false;
     if should_switch {
@@ -461,7 +357,7 @@ pub async fn headless_browser_open(
             let _ = tauri::Emitter::emit(
                 &app,
                 "headless:switched-headed",
-                json!({ "threadId": tid, "fromTab": tab_tag, "toTab": rt, "url": url }),
+                json!({ "threadId": tid, "fromTab": tab_tag, "toTab": rt, "realTabTag": rt, "url": url }),
             );
         }
     }
@@ -470,8 +366,59 @@ pub async fn headless_browser_open(
         "switched": switched,
         "browser": "chrome",
         "tabTag": real_tag,
-        "cookies": imported,
-        "localStorage": restored,
-        "warnings": warnings,
+        "cookies": 0,
+        "localStorage": 0,
+        "warnings": ["已在真实 Chrome 打开，使用该浏览器自己的登录态"],
     }))
+}
+
+fn find_chrome() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates: Vec<PathBuf> = {
+        let mut out = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                out.push(PathBuf::from(&base).join(r"Google\Chrome\Application\chrome.exe"));
+            }
+        }
+        // Fallback to Chromium-based Microsoft Edge or Chromium if Google Chrome is absent.
+        for key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                out.push(PathBuf::from(&base).join(r"Microsoft\Edge\Application\msedge.exe"));
+                out.push(PathBuf::from(&base).join(r"Chromium\Application\chrome.exe"));
+            }
+        }
+        out
+    };
+    #[cfg(target_os = "macos")]
+    let candidates: Vec<PathBuf> = {
+        let mut out = vec![
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            let apps = PathBuf::from(home).join("Applications");
+            out.push(apps.join("Google Chrome.app/Contents/MacOS/Google Chrome"));
+            out.push(apps.join("Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+            out.push(apps.join("Chromium.app/Contents/MacOS/Chromium"));
+        }
+        out
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let candidates: Vec<PathBuf> = {
+        let names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable"];
+        let mut out: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .collect();
+        for name in names {
+            out.push(PathBuf::from("/usr/bin").join(name));
+        }
+        out
+    };
+    candidates.into_iter().find(|path| path.is_file())
 }
