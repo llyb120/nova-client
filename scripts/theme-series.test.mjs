@@ -483,33 +483,44 @@ try {
   const stage = page.locator('.sj-stage');
   const phase = (family, value) => page.locator(`.sj-stage[data-team="${family}"][data-phase="${value}"]`).waitFor();
   await phase('deepseek','playing');
-  assert.equal(await page.locator('.sj-picks button').count(),6);
-  await page.locator('.sj-play').click();
+  // 画面只读。唯一的切换入口是 Nova 输入框的原生模型菜单。
+  const checkArtwork = async () => {
+    assert.equal(await stage.locator('button, input, [role="switch"], [tabindex]').count(), 0);
+    assert.equal(await stage.evaluate(el => getComputedStyle(el).pointerEvents), 'none');
+    const picture = await stage.locator('.sj-picture').boundingBox();
+    assert.ok(picture.width > 100 && picture.height > 50);
+  };
+  const pick = async (name) => {
+    await page.locator('.home-composer .sel.wide button.pill').click();
+    await page.locator('.sel-group-row:not(.sel-back)').filter({hasText:name}).first().click();
+    await page.locator('.sel-models .sel-item').first().click();
+  };
   await phase('deepseek','idle');
+  await checkArtwork();
   await shot('shinjuku-home');
   const colors = new Set();
   for (const [index, family] of families.entries()) {
     if (index) {
-      await page.locator('.sj-picks button').nth(index).click();
+      await pick(['DeepSeek','Claude','GPT','千问','MiniMax','Gemini'][index]);
       await phase(family,'playing');
-      await page.locator('.sj-picture').click();
-      await phase(family,'idle');
     }
     colors.add(await stage.evaluate(el => getComputedStyle(el).getPropertyValue('--accent')));
     assert.equal(await input.inputValue(),'跨主题保留的草稿');
   }
+  await phase('gemini','idle');
   assert.equal(colors.size, 6);
   assert.match(await page.evaluate(() => localStorage.getItem('fd:lastUsedModel')), /gemini/);
-  await checkContrast(['.sj-place','.sj-pair','.sj-play','.composer-input','.composer-bar .pill']);
+  await checkContrast(['.sj-place','.sj-pair','.sj-quote','.composer-input','.composer-bar .pill']);
   for (const [width,height] of [[960,600],[640,470],[1440,900]]) {
     await page.setViewportSize({width,height});
     await checkActions();
+    await checkArtwork();
   }
-  await page.locator('.sj-auto').click();
-  await page.locator('.sj-picks button').nth(1).click();
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await pick('Claude');
   await phase('claude','idle');
-  await page.locator('.sj-auto').click();
   await shot('shinjuku-claude');
+  await page.emulateMedia({reducedMotion:'no-preference'});
   await gallery();
   await card('xuandi').click();
   await dismiss();
@@ -528,19 +539,21 @@ try {
   await card('shinjuku').click();
   await dismiss();
   await phase('deepseek','idle');
-  await page.locator('.sj-auto').click();
+  await checkArtwork();
+  const transcript = page.locator('.chat-body');
+  const beforeChange = await transcript.boundingBox();
   const signatures = new Set();
   for (const [index, family] of families.entries()) {
     await page.evaluate(i => window.test.setState(s => {
       s.model = s.modelOptions.lyra.configOptions[0].options[i].value;
     }), index);
-    await phase(family,'idle');
+    await phase(family,index === 0 ? 'idle' : 'playing');
+    assert.deepEqual(await transcript.boundingBox(), beforeChange);
     const names = await page.locator('.sj-mark').evaluate(el => el.getAnimations({subtree:true}).map(a=>a.animationName));
     assert.equal(names.length, 1, family);
     signatures.add(names[0]);
   }
   assert.equal(signatures.size, 6);
-  await page.locator('.sj-auto').click();
   await page.evaluate(() => window.test.setState(s => {s.model='proxy/gpt-5.4';}));
   await phase('gpt','playing');
   await phase('gpt','idle');
@@ -563,13 +576,8 @@ try {
   await phase('minimax','idle');
   assert.equal(await page.locator('.sj-mark .sj-film').count(),1);
   await page.emulateMedia({ reducedMotion:'no-preference' });
-  const transcript = page.locator('.chat-body');
-  const beforeReplay = await transcript.boundingBox();
-  await page.locator('.sj-play').click();
-  await phase('minimax','playing');
-  assert.equal(await stage.getAttribute('data-expanded'),'true');
-  assert.ok((await page.locator('.sj-picture').boundingBox()).width > 400);
-  assert.deepEqual(await transcript.boundingBox(), beforeReplay);
+  await checkArtwork();
+  assert.deepEqual(await transcript.boundingBox(), beforeChange);
   await gallery();
   await card('classic').click();
   await dismiss();
