@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createStore, flush, reconcile } from "solid-js";
+import { splitEffort } from "./modelEfforts";
 import { isAgySlashUiCommand } from "./agyTerminalPrompt";
 import type { ModelChoice } from "./types";
 
@@ -12,6 +13,7 @@ export type DelegateStageOwner = "self" | "target";
 export type DelegationStatus = "running" | "completed" | "failed" | "cancelled";
 
 export interface DelegateTarget {
+  advisorRole?: "planner" | "verifier";
   id: string;
   alias: string;
   name: string;
@@ -767,7 +769,46 @@ export function cloneStages(stages: readonly DelegateStage[]): DelegateStage[] {
   return stages.map((s) => ({ ...s }));
 }
 
-// ======================== Smart GPT Detection & 3 Quick Templates ========================
+/** Keep both pickers visible when a saved configuration only uses one advisor. */
+export function advisorSlots(saved: readonly DelegateTarget[], model = ""): DelegateTarget[] {
+  return (["planner", "verifier"] as const).map((role, index) => {
+    const previous = saved.find((t) => t.advisorRole === role);
+    return previous ? { ...previous } : createBlankTarget(index + 1, {
+      advisorRole: role,
+      alias: role,
+      name: role === "planner" ? "规划器" : "验证器",
+      model,
+      autoConfirm: false,
+    });
+  });
+}
+
+export function advisorStages(targets: readonly DelegateTarget[]): DelegateStage[] {
+  const stage = (index: number, name: string, role?: DelegateTarget["advisorRole"]) => {
+    const target = role && targets.find((t) => t.advisorRole === role && t.model.trim());
+    return createBlankStage(index, {
+      name,
+      owner: target ? "target" : "self",
+      targetAlias: target?.alias ?? "",
+    });
+  };
+  return [stage(1, "规划", "planner"), stage(2, "实现与测试"), stage(3, "验证", "verifier")];
+}
+
+export function shareAdvisorSession(targets: readonly DelegateTarget[]): boolean {
+  const [a, b] = targets;
+  const modelId = (t: DelegateTarget) => {
+    const model = t.model.trim();
+    if (t.runner === "antigravity_acp" && t.reasoningEffort && model.endsWith(`-${t.reasoningEffort}`)) {
+      return model.slice(0, -t.reasoningEffort.length - 1).toLowerCase();
+    }
+    return (splitEffort(model, t.runner === "lyra")?.[0] ?? model).toLowerCase();
+  };
+  return Boolean(a?.advisorRole && b?.advisorRole && a.model && b.model &&
+    a.runner === b.runner && a.agyAccountId === b.agyAccountId && modelId(a) === modelId(b));
+}
+
+// ======================== Smart GPT Detection & Quick Templates ========================
 
 /** 从当前已加载的 Lyra 模型列表中自动匹配最适合编码的 GPT / Codex 模型（找不到返回 ""）。 */
 export function detectPreferredGptModel(lyraChoices: readonly ModelChoice[]): string {
@@ -910,6 +951,15 @@ export function createBuiltInDelegateTemplates(
         ],
         stages: [],
       }),
+    },
+    {
+      id: "advisors",
+      name: "规划器 → 主模型实现 → 验证器",
+      subtitle: "主模型亲自实现与修复，按需配置规划器和验证器。同模型自动共用会话。",
+      build: () => {
+        const targets = advisorSlots([], gptModel);
+        return { targets, stages: advisorStages(targets) };
+      },
     },
   ];
 }

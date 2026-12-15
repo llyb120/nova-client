@@ -1759,7 +1759,7 @@ pub fn nova_delegate_tool_definition() -> Value {
                 },
                 "worker": {
                     "type": "string",
-                    "description": "可选：当前会话配置的目标协作者别名（alias）；省略且未指定 model/session_id 时，自动默认使用当前会话配置的第一个主目标"
+                    "description": "目标别名。规划与验证模式按本轮职责指定 planner 或 verifier，由主模型实现，自动续聊，无需传 model 或 session_id。其他模式可省略以使用主目标。"
                 },
                 "agent_kind": {
                     "type": "string",
@@ -1781,7 +1781,7 @@ pub fn nova_delegate_tool_definition() -> Value {
                 "new_session": {
                     "type": "boolean",
                     "default": false,
-                    "description": "可选：是否强制新建空白目标会话；默认 false，自动续聊同一个目标会话保留上下文；仅当明确需要全新空白会话时设为 true"
+                    "description": "默认 false，自动续聊同一个目标会话保留上下文；规划器和验证器始终续聊，其他目标需要全新会话时才设为 true"
                 },
                 "cwd": {
                     "type": "string",
@@ -2984,7 +2984,7 @@ pub fn sync_agy_profile_automation_rule(profile_home: &Path) -> Result<PathBuf, 
         "- Call `action: \"run\"` with `prompt` (optionally `worker`, `model`, or an existing `session_id`; when omitted, `worker` defaults to the session's configured primary target). Over MCP, `wait_sec` defaults to `60` (max `120`, safely under 180s client limits).\n",
         "- For long-running tasks, prefer `background: true` (shorthand for `wait_sec: 0` + `notify_on_complete: true`): it returns `session_id` and `status: \"running\"` immediately so you can finish your turn or work on other things, and Nova will automatically deliver a `[后台委派已完成]` callback message to this session once the worker completes and you are idle.\n",
         "- Returning `status: \"running\"` means the worker is still running safely in the background (NOT cancelled) — either wait for the automatic callback (when `background: true`) or poll `action: \"status\"` with `session_id` and `wait_sec: 60` until terminal status; never re-run a running task.\n",
-        "- Repeated calls continue the same target session by default to preserve context (`多次调用默认续聊原会话，保留上下文`); pass `new_session: true` only when you explicitly want a brand-new blank session.\n",
+        "- Repeated calls continue the same target session by default to preserve context (`多次调用默认续聊原会话，保留上下文`); for the planner/verifier workflow always specify the configured `worker` and implement changes yourself. Only ordinary workers accept `new_session: true`.\n",
         "- Use `action: \"read\"` to inspect full replies and `action: \"cancel\"` to explicitly stop a running delegation.\n",
     );
     atomic_write_bytes(&rules_file, rule_text.as_bytes())?;

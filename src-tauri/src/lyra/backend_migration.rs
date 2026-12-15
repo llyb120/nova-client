@@ -2,7 +2,7 @@
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::{HashMap, HashSet}, fs, io::{Read, Write}, path::{Path, PathBuf}};
 
-const EFFORTS: &[&str] = &["none", "minimal", "default", "low", "medium", "high", "xhigh", "max", "ultra"];
+pub(crate) const EFFORTS: &[&str] = &["none", "minimal", "default", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 pub(crate) struct Migration {
     root: PathBuf,

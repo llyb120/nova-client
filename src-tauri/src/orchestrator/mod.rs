@@ -5,6 +5,7 @@
 //! (Antigravity CLI/ACP via MCP or Lyra via native tool) can drive other Nova model sessions
 //! or existing threads directly and iterate on their results.
 
+mod advisors;
 pub mod delegate;
 pub mod store;
 pub mod types;
@@ -115,6 +116,7 @@ mod tests {
             thread_id: thread_id.into(),
             enabled: true,
             targets: vec![DelegateTarget {
+                advisor_role: None,
                 id: "t1".into(),
                 alias: "GPT".into(),
                 name: "GPT 编码助手".into(),

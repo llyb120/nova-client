@@ -116,6 +116,7 @@ pub fn validate_and_normalize_targets(
         return Err(format!("最多配置 {MAX_TARGETS} 个被指挥目标"));
     }
 
+    super::advisors::normalize_targets(targets)?;
     let mut used_ids = HashSet::new();
     let mut used_aliases = HashSet::new();
     let mut alias_remap = HashMap::new();
@@ -345,7 +346,13 @@ pub fn reset_sticky_threads_in_file(
     }
     let before = file.sticky_threads.len();
     if let Some(alias) = target_alias.map(str::trim).filter(|s| !s.is_empty()) {
-        file.sticky_threads.remove(&sticky_thread_key(cmd, alias));
+        let key = file
+            .sessions
+            .get(cmd)
+            .and_then(|cfg| cfg.targets.iter().find(|t| t.alias.eq_ignore_ascii_case(alias)))
+            .map(DelegateTarget::session_key)
+            .unwrap_or_else(|| alias.to_string());
+        file.sticky_threads.remove(&sticky_thread_key(cmd, &key));
     } else {
         let prefix = format!("{cmd}::");
         file.sticky_threads.retain(|k, _| !k.starts_with(&prefix));
