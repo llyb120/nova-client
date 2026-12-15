@@ -447,7 +447,7 @@ jobs:
   attach-macos:
     name: Attach macOS to Release
     needs: [prepare, publish-windows, build-macos]
-    if: ${{ !cancelled() && needs.publish-windows.result == 'success' }}
+    if: ${{ always() && !cancelled() && needs.publish-windows.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -455,10 +455,12 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           pattern: update-zip-macos-*
           path: ${{ runner.temp }}/addon-dist
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           pattern: Nova-macos-*-dmg-v${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/addon-dist
