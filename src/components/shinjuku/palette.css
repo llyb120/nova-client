@@ -1,0 +1,77 @@
+:root[data-theme="shinjuku"] {
+  color-scheme: dark;
+  --bg: #0b0d15;
+  --bg-sidebar: #0f121c;
+  --bg-panel: #151925;
+  --bg-float: #1b2030;
+  --bg-input: #101420;
+  --bg-code: #10131e;
+  --text: #f4f3fa;
+  --text-dim: #d3d4e1;
+  --text-muted: #aaafc4;
+  --text-faint: #969db7;
+  --accent: #a1caff;
+  --accent-2: #b7b6ff;
+  --on-accent: #080d17;
+  --seal: #fa877d;
+  --on-seal: #170e13;
+  --blue: #9ac4ff;
+  --cyan: #7ee7f5;
+  --red: #ff9396;
+  --green: #79dcb7;
+  --violet: #d4aaff;
+  --yellow: #f5d283;
+  --tea: #f4b692;
+  --amber: #ffc277;
+  --shadow: #0005;
+  --backdrop: #050813a8;
+  --inset-hi: inset 0 1px #ffffff09;
+  --border: #ecf1ff1a;
+  --border-light: #ecf1ff26;
+  --shadow-sm: 0 2px 5px -2px var(--shadow);
+  --shadow-md: 0 8px 25px -10px var(--shadow);
+  --shadow-lg: 0 18px 50px -8px var(--shadow);
+  --titlebar-bg: var(--bg);
+  --sidebar-veil: var(--bg-sidebar);
+  --panel-veil: var(--bg-panel);
+  --composer-veil: var(--bg-panel);
+  --canvas-text: var(--text);
+  --canvas-text-dim: var(--text-dim);
+  --canvas-text-muted: var(--text-muted);
+  --canvas-text-faint: var(--text-faint);
+  --canvas-glow-accent: transparent;
+  --canvas-glow-cyan: transparent;
+  --canvas-glow-corner: transparent;
+  --scroll: var(--border-light);
+  --scroll-hover: #a1caff60;
+  --bubble-shadow: var(--shadow-sm);
+  --wash-1: #a1caff0b;
+  --wash-2: transparent;
+  --grid-dot: var(--border);
+}
+
+/* 派生色在各自的分屏里计算，不能把某个会话的配色写到根节点。 */
+:root[data-theme="shinjuku"],
+:root[data-theme="shinjuku"] :is(.home, .chat) {
+  --bg-hover: color-mix(in srgb, var(--accent) 8%, transparent);
+  --bg-active: color-mix(in srgb, var(--accent) 15%, transparent);
+  --accent-dim: var(--bg-active);
+  --bg-code-inline: var(--bg-hover);
+  --border-strong: color-mix(in srgb, var(--accent) 36%, transparent);
+  --card-border: color-mix(in srgb, var(--accent) 22%, transparent);
+  --card-surface: color-mix(in srgb, var(--bg-panel) 88%, transparent);
+  --card-surface-hover: color-mix(in srgb, var(--accent) 6%, var(--bg-panel));
+  --bubble-bg: color-mix(in srgb, var(--accent) 11%, var(--bg-panel));
+  --bubble-border: var(--card-border);
+}
+
+:root[data-theme="shinjuku"] .composer-bar .pill {
+  background: var(--bg-input);
+  border-color: var(--border-light);
+  color: var(--text-dim);
+}
+:root[data-theme="shinjuku"] .composer-bar .pill:is(:hover, [aria-expanded="true"]) {
+  background: var(--card-surface-hover);
+  border-color: var(--accent);
+  color: var(--text);
+}

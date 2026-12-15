@@ -6,6 +6,7 @@ import {
 } from "./icons";
 import "./ThemePicker.css";
 import "./fate/palette.css";
+import "./shinjuku/palette.css";
 
 function WorldlineIcon() {
   return (
@@ -19,6 +20,7 @@ function WorldlineIcon() {
 const seriesIcons = {
   classic: IconPrism, xuandi: IconOldSword, zhaolie: IconTwinSwords,
   natsume: IconNyankoCat, conan: IconKidHat, steins: WorldlineIcon, fate: IconTwinSwords,
+  shinjuku: IconStarlight,
 };
 
 export function ThemeGallery() {

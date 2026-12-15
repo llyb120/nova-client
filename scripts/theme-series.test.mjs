@@ -11,10 +11,12 @@ try {
   await writeFile(`${name}.html`, `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="icon" href="data:,"><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`);
   await writeFile(`${name}.tsx`, `
     import { createSignal, Show, flush } from 'solid-js';
-    import { render } from '@solidjs/web';
+    import { Portal, render } from '@solidjs/web';
     import { ChatView } from './src/components/ChatView';
     import { createBlankTarget, createBlankStage, setNewSessionDelegateDraft } from './src/orchestrator';
     import { HomeView } from './src/components/HomeView';
+    import { SessionSearchModal } from './src/components/SessionSearchModal';
+    import { allSessionsOpen, closeAllSessionsModal, activateTab } from './src/sessionTabsStore';
     import { SessionTabs } from './src/components/SessionTabs';
     import { TitleBar } from './src/components/TitleBar';
     import { Sidebar } from './src/components/Sidebar';
@@ -26,6 +28,7 @@ try {
     import '@fontsource-variable/jetbrains-mono';
     import './src/app.css';
     initTheme();
+    const [split, setSplit] = createSignal(false);
     const [tab, setTab] = createSignal('');
     const home = () => !state.currentId;
     const titles = ['轻量版界面微调', '整理项目文档', '接入模型选择器', '检查版本更新', '项目结构梳理', '检查窗口布局'];
@@ -50,12 +53,17 @@ try {
       });
     });
     const draft = () => setNewSessionDelegateDraft({ enabled:true, targets:[createBlankTarget(1, {name:'长名称的会话协作者',model:'custom-model'})], stages:[createBlankStage(),createBlankStage(2)] });
-    window.test = { setState, setHome:route, setTab, draft, theme: () => state.theme,
+    window.test = { setSplit, setState, setHome:route, setTab, draft, theme: () => state.theme,
       ids: THEME_SERIES.flatMap(s => s.themeIds.concat(s.hiddenTheme || [])), themes: THEMES.map(t=>t.id) };
     render(() => <div class={{ app: true, "app-in-session": !home() }}><SkyBackdrop/><TitleBar tabs={<SessionTabs/>}/><div class="app-body">
       <Sidebar onOpenSettings={t=>setTab(t || 'general')} onOpenInbox={()=>{}} onOpenUpdate={()=>{}} />
       <Show when={home()} fallback={<ChatView />}><HomeView /></Show>
-      </div><Show when={tab()}><SettingsModal initialTab={tab()} onClose={()=>setTab('')} /></Show>
+      <Show when={split()}><ChatView threadId="id1" focused={false}/></Show>
+      </div>
+      <Show when={allSessionsOpen()}><Portal>
+        <SessionSearchModal onOpen={async id => { await activateTab(id,{exactThread:true}); }} onClose={closeAllSessionsModal} />
+      </Portal></Show>
+      <Show when={tab()}><SettingsModal initialTab={tab()} onClose={()=>setTab('')} /></Show>
       </div>, document.getElementById('root'));
   `);
   server = await createServer({ optimizeDeps: { entries: [`${name}.html`] }, server: { host: '127.0.0.1', port: 21300 + process.pid % 900, strictPort: false } });
@@ -178,7 +186,7 @@ try {
   await picker.first().click();
   await theme('ink-light');
   await gallery();
-  assert.equal(await page.locator('.theme-series-card').count(),6);
+  assert.equal(await page.locator('.theme-series-card').count(),7);
   assert.equal(await card('natsume').count(),0);
   assert.equal(await page.locator('.settings-modal .home-theme-picker').count(),0);
   assert.equal(art.size,0,'Other themes should not load Steins artwork');
@@ -448,6 +456,126 @@ try {
       await page.setViewportSize({width: 1440, height: 900});
     }
   }
+  // 启用前不能请求任何战斗素材，切出后原来的输入和页面几何必须恢复。
+  assert.equal(await page.evaluate(() => performance.getEntriesByType('resource').filter(e => e.name.includes('/assets/shinjuku/')).length), 0);
+  const audioCount = () => page.evaluate(() => window.audio.length);
+  const beforeSound = await audioCount();
+  const families = ['deepseek', 'claude', 'gpt', 'qwen', 'minimax', 'gemini'];
+  await page.evaluate(() => window.test.setState(s => {
+    s.modelOptions.lyra = {configOptions:[{id:'model', options:[
+      {value:'relay/deepseek-v4', name:'DeepSeek V4'},
+      {value:'openai/claude-opus-4/variant/high', name:'Claude Opus'},
+      {value:'proxy/gpt-5.4', name:'GPT 5.4'},
+      {value:'qwen3.6-plus', name:'千问 Plus'},
+      {value:'relay/abc123', name:'转发 / MiniMax M3'},
+      {value:'google/gemini-3-pro', name:'Gemini 3 Pro'},
+    ]}]};
+  }));
+  const homeLayout = () => page.locator('.home-center').evaluate(el => [
+    getComputedStyle(el).maxWidth, getComputedStyle(el).gap, ...Array.from(el.children).map(c => c.className),
+  ]);
+  await input.fill('跨主题保留的草稿');
+  const originalLayout = await homeLayout();
+  await gallery();
+  await card('shinjuku').click();
+  await theme('shinjuku');
+  await dismiss();
+  const stage = page.locator('.sj-stage');
+  const phase = (family, value) => page.locator(`.sj-stage[data-team="${family}"][data-phase="${value}"]`).waitFor();
+  await phase('deepseek','playing');
+  assert.equal(await page.locator('.sj-picks button').count(),6);
+  await page.locator('.sj-play').click();
+  await phase('deepseek','idle');
+  await shot('shinjuku-home');
+  const colors = new Set();
+  for (const [index, family] of families.entries()) {
+    if (index) {
+      await page.locator('.sj-picks button').nth(index).click();
+      await phase(family,'playing');
+      await page.locator('.sj-picture').click();
+      await phase(family,'idle');
+    }
+    colors.add(await stage.evaluate(el => getComputedStyle(el).getPropertyValue('--accent')));
+    assert.equal(await input.inputValue(),'跨主题保留的草稿');
+  }
+  assert.equal(colors.size, 6);
+  assert.match(await page.evaluate(() => localStorage.getItem('fd:lastUsedModel')), /gemini/);
+  await checkContrast(['.sj-place','.sj-pair','.sj-play','.composer-input','.composer-bar .pill']);
+  for (const [width,height] of [[960,600],[640,470],[1440,900]]) {
+    await page.setViewportSize({width,height});
+    await checkActions();
+  }
+  await page.locator('.sj-auto').click();
+  await page.locator('.sj-picks button').nth(1).click();
+  await phase('claude','idle');
+  await page.locator('.sj-auto').click();
+  await shot('shinjuku-claude');
+  await gallery();
+  await card('xuandi').click();
+  await dismiss();
+  await theme('nanyuan-light');
+  assert.equal(await stage.count(),0);
+  assert.deepEqual(await homeLayout(), originalLayout);
+  assert.equal(await input.inputValue(),'跨主题保留的草稿');
+  await page.evaluate(() => {
+    window.test.setHome(false);
+    window.test.setState(s => {s.model='relay/deepseek-v4';});
+  });
+  await page.locator('.ht-user-text').first().waitFor();
+  const chatLayout = () => page.locator('.chat-primary').evaluate(el => Array.from(el.children).map(c => c.className));
+  const originalChat = await chatLayout();
+  await gallery();
+  await card('shinjuku').click();
+  await dismiss();
+  await phase('deepseek','idle');
+  await page.locator('.sj-auto').click();
+  const signatures = new Set();
+  for (const [index, family] of families.entries()) {
+    await page.evaluate(i => window.test.setState(s => {
+      s.model = s.modelOptions.lyra.configOptions[0].options[i].value;
+    }), index);
+    await phase(family,'idle');
+    const names = await page.locator('.sj-mark').evaluate(el => el.getAnimations({subtree:true}).map(a=>a.animationName));
+    assert.equal(names.length, 1, family);
+    signatures.add(names[0]);
+  }
+  assert.equal(signatures.size, 6);
+  await page.locator('.sj-auto').click();
+  await page.evaluate(() => window.test.setState(s => {s.model='proxy/gpt-5.4';}));
+  await phase('gpt','playing');
+  await phase('gpt','idle');
+  await shot('shinjuku-chat');
+  await page.evaluate(() => {
+    window.test.setState(s => { s.threads[1].model='openai/claude-opus-4/variant/high'; });
+    window.test.setSplit(true);
+  });
+  await phase('claude','idle');
+  const paneColor = id => page.locator('.chat[data-pane-thread-id="'+id+'"]').evaluate(el => getComputedStyle(el).getPropertyValue('--accent'));
+  const right = await paneColor('id1');
+  assert.notEqual(await paneColor('id0'), right);
+  await page.evaluate(() => window.test.setState(s => {s.model='qwen3.6-plus';}));
+  await phase('qwen','playing');
+  assert.equal(await paneColor('id1'),right);
+  await page.evaluate(() => window.test.setSplit(false));
+  await page.locator('.chat[data-pane-thread-id="id1"]').waitFor({state:'detached'});
+  await page.emulateMedia({ reducedMotion:'reduce' });
+  await page.evaluate(() => window.test.setState(s => {s.model='relay/abc123';}));
+  await phase('minimax','idle');
+  assert.equal(await page.locator('.sj-mark .sj-film').count(),1);
+  await page.emulateMedia({ reducedMotion:'no-preference' });
+  const transcript = page.locator('.chat-body');
+  const beforeReplay = await transcript.boundingBox();
+  await page.locator('.sj-play').click();
+  await phase('minimax','playing');
+  assert.equal(await stage.getAttribute('data-expanded'),'true');
+  assert.ok((await page.locator('.sj-picture').boundingBox()).width > 400);
+  assert.deepEqual(await transcript.boundingBox(), beforeReplay);
+  await gallery();
+  await card('classic').click();
+  await dismiss();
+  assert.equal(await stage.count(),0);
+  assert.deepEqual(await chatLayout(), originalChat);
+  assert.equal(await audioCount(),beforeSound);
   assert.deepEqual(errors,[]);
   console.log('Theme series, native home layout, divergence, audio, draft and preference checks passed.');
 } finally {
