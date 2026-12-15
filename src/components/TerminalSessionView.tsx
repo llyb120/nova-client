@@ -199,8 +199,21 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   let disposedView = false;
   let stoppingSwarm = false;
   const [completedOnce, setCompletedOnce] = createSignal(false);
-  // 受管 CLI 默认以右下角画中画小窗悬浮，支持最小化胶囊与点击放大操作。
-  const [pipMode, setPipMode] = createSignal<TerminalPipMode>("pip");
+  // 受管 CLI 默认以右下角画中画小窗悬浮，支持最小化胶囊与点击放大操作；
+  // 最小化时记住最小化前的形态（画中画或放大态），再次点开原样恢复。
+  const [pipMode, setPipModeState] = createSignal<TerminalPipMode>("pip");
+  const [pipRestoreMode, setPipRestoreMode] = createSignal<"pip" | "expanded">("pip");
+  const setPipMode = (next: TerminalPipMode | ((prev: TerminalPipMode) => TerminalPipMode)) => {
+    setPipModeState((prev) => {
+      const resolved = typeof next === "function" ? next(prev) : next;
+      if (resolved === "minimized" && (prev === "pip" || prev === "expanded")) {
+        setPipRestoreMode(prev);
+      } else if (resolved === "pip" || resolved === "expanded") {
+        setPipRestoreMode(resolved);
+      }
+      return resolved;
+    });
+  };
   const [agyTurns, setAgyTurns] = createSignal<AgyTurn[]>([]);
   const [turnsLoadedThreadId, setTurnsLoadedThreadId] = createSignal<string | null>(null);
   let transcriptRef: HtmlTranscriptHandle | undefined;
@@ -211,6 +224,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
   const [optimisticByThread, setOptimisticByThread] = createSignal<Record<string, OptimisticAgyTurn[]>>({});
   const [submittingAskKey, setSubmittingAskKey] = createSignal<string | null>(null);
   const [touchedAskKey, setTouchedAskKey] = createSignal<string | null>(null);
+  let pipHostRef: HTMLDivElement | undefined;
   let chatBodyRef: HTMLDivElement | undefined;
   let terminalBodyRef: HTMLDivElement | undefined;
   let detachTerminalBodyListeners: (() => void) | undefined;
@@ -1576,129 +1590,132 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       <main class="chat cli-chat-view" data-pane-thread-id={props.threadId}>
         <div class="chat-shell">
           <div class="chat-primary">
-            <Show when={isSteinsTheme(state.theme)}><SteinsChatHeader /></Show>
-            <Show when={isFateTheme(state.theme)}><Loading><FateHeader /></Loading></Show>
-            <div ref={chatBodyRef} class="chat-body">
-              <HtmlTranscript
-                ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); scheduleBottomPin(); }}
-                threadId={props.threadId}
-                groups={cliGroups()}
-                permissions={[]}
-                running={isActuallyRunning() || hasPendingOptimistic()}
-                readOnly
-                loading={turnsLoadedThreadId() !== props.threadId && displayedTurns().length === 0 && !!cliConversationId()}
-                preview={false}
-                onReturnToCurrent={enableBottomFollow}
-                onScroll={(top, max, user) => {
-                  if (user) {
-                    setStickToBottom(resolveUserScrollStick(lastScrollTop, top, max));
-                  }
-                  lastScrollTop = top;
-                }}
-                onBrowseDetail={cancelBottomFollow}
-                emptyHint={`在下方输入任务，${cliDisplayName()} 将在 ${cwdDisplay()} 中工作。`}
-                renderTurnExtras={(_group, idx) => {
-                  const turn = () => displayedTurns()[idx];
-                  const isLast = () => idx === displayedTurns().length - 1;
-                  const asks = () => turn()?.asks ?? [];
-                  const hasPendingAsk = () => asks().some((a) => a.status === "pending");
-                  const showPendingStrip = () =>
-                    !hasPendingAsk() &&
-                    isLast() &&
-                    (isRunningAgyPhase(agyPhase()) || hasPendingOptimistic());
-                  const showErrorNote = () =>
-                    isLast() &&
-                    !showPendingStrip() &&
-                    !hasPendingAsk() &&
-                    agyPhase() === "error" &&
-                    !(turn()?.responses?.length || turn()?.response);
-                  return (
-                    <Show when={asks().length > 0 || showPendingStrip() || showErrorNote()}>
-                      <div class="cli-turn-extras">
-                        <Show when={asks().length > 0}>
-                          <div class="terminal-agy-asks">
-                            <For each={asks()}>
-                              {(ask) => (
-                                <TerminalAgyAskCard
-                                  ask={ask}
-                                  cliLabel={cliDisplayName()}
-                                  interactive={
-                                    (isAgySession() || isCodexSession()) &&
-                                    ask.status === "pending" &&
-                                    activePendingAsk()?.id === ask.id &&
-                                    terminalReady() &&
-                                    agyPhase() !== "idle" &&
-                                    agyPhase() !== "error"
-                                  }
-                                  submitting={threadScopedAskId(submittingAskKey()) === ask.id}
-                                  touchedInTerminal={threadScopedAskId(touchedAskKey()) === ask.id}
-                                  terminalReady={terminalReady()}
-                                  agyPhase={agyPhase()}
-                                  onSubmit={handleSubmitAsk}
-                                  onSkip={handleSkipAsk}
-                                  onFocusTerminal={handleFocusTerminal}
-                                />
-                              )}
-                            </For>
-                          </div>
-                        </Show>
-                        <Show when={showPendingStrip()}>
-                          <div class="terminal-agy-pending" role="status">
-                            <span class="terminal-agy-pulse" aria-hidden="true" />
-                            <span>{pendingStatusText()}</span>
-                            <button
-                              type="button"
-                              class="terminal-agy-pending-board"
-                              title={`放大 ${cliDisplayName()} 终端窗口`}
-                              onClick={handleFocusTerminal}
-                            >
-                              查看终端
-                            </button>
-                            <Show when={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) && terminalReady()}>
+            <div ref={pipHostRef} class="cli-pip-stage-host">
+              <Show when={isSteinsTheme(state.theme)}><SteinsChatHeader /></Show>
+              <Show when={isFateTheme(state.theme)}><Loading><FateHeader /></Loading></Show>
+              <div ref={chatBodyRef} class="chat-body">
+                <HtmlTranscript
+                  ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); scheduleBottomPin(); }}
+                  threadId={props.threadId}
+                  groups={cliGroups()}
+                  permissions={[]}
+                  running={isActuallyRunning() || hasPendingOptimistic()}
+                  readOnly
+                  loading={turnsLoadedThreadId() !== props.threadId && displayedTurns().length === 0 && !!cliConversationId()}
+                  preview={false}
+                  onReturnToCurrent={enableBottomFollow}
+                  onScroll={(top, max, user) => {
+                    if (user) {
+                      setStickToBottom(resolveUserScrollStick(lastScrollTop, top, max));
+                    }
+                    lastScrollTop = top;
+                  }}
+                  onBrowseDetail={cancelBottomFollow}
+                  emptyHint={`在下方输入任务，${cliDisplayName()} 将在 ${cwdDisplay()} 中工作。`}
+                  renderTurnExtras={(_group, idx) => {
+                    const turn = () => displayedTurns()[idx];
+                    const isLast = () => idx === displayedTurns().length - 1;
+                    const asks = () => turn()?.asks ?? [];
+                    const hasPendingAsk = () => asks().some((a) => a.status === "pending");
+                    const showPendingStrip = () =>
+                      !hasPendingAsk() &&
+                      isLast() &&
+                      (isRunningAgyPhase(agyPhase()) || hasPendingOptimistic());
+                    const showErrorNote = () =>
+                      isLast() &&
+                      !showPendingStrip() &&
+                      !hasPendingAsk() &&
+                      agyPhase() === "error" &&
+                      !(turn()?.responses?.length || turn()?.response);
+                    return (
+                      <Show when={asks().length > 0 || showPendingStrip() || showErrorNote()}>
+                        <div class="cli-turn-extras">
+                          <Show when={asks().length > 0}>
+                            <div class="terminal-agy-asks">
+                              <For each={asks()}>
+                                {(ask) => (
+                                  <TerminalAgyAskCard
+                                    ask={ask}
+                                    cliLabel={cliDisplayName()}
+                                    interactive={
+                                      (isAgySession() || isCodexSession()) &&
+                                      ask.status === "pending" &&
+                                      activePendingAsk()?.id === ask.id &&
+                                      terminalReady() &&
+                                      agyPhase() !== "idle" &&
+                                      agyPhase() !== "error"
+                                    }
+                                    submitting={threadScopedAskId(submittingAskKey()) === ask.id}
+                                    touchedInTerminal={threadScopedAskId(touchedAskKey()) === ask.id}
+                                    terminalReady={terminalReady()}
+                                    agyPhase={agyPhase()}
+                                    onSubmit={handleSubmitAsk}
+                                    onSkip={handleSkipAsk}
+                                    onFocusTerminal={handleFocusTerminal}
+                                  />
+                                )}
+                              </For>
+                            </div>
+                          </Show>
+                          <Show when={showPendingStrip()}>
+                            <div class="terminal-agy-pending" role="status">
+                              <span class="terminal-agy-pulse" aria-hidden="true" />
+                              <span>{pendingStatusText()}</span>
                               <button
                                 type="button"
                                 class="terminal-agy-pending-board"
-                                title="放大终端并打开/关闭蜂群看板（Alt+S）"
-                                onClick={handleToggleSwarmBoard}
+                                title={`放大 ${cliDisplayName()} 终端窗口`}
+                                onClick={handleFocusTerminal}
                               >
-                                看板
+                                查看终端
                               </button>
-                            </Show>
-                            <Show when={isSwarmParked() && isAgySession() && terminalReady()}>
-                              <button
-                                type="button"
-                                class="terminal-agy-pending-board"
-                                title="放大终端并打开 /agents 查看或按 K 终止单个蜂群成员"
-                                onClick={handleOpenSwarmAgents}
-                              >
-                                管理
-                              </button>
-                            </Show>
-                            <Show when={canStop()}>
-                              <button
-                                type="button"
-                                class="terminal-agy-pending-stop"
-                                title={isSwarmParked() ? "停止蜂群（中止后台成员并恢复会话）" : (isDevinSession() ? "停止当前任务（向 Devin CLI 发送两次 Esc）" : "停止当前任务（向 CLI 发送 Esc）")}
-                                onClick={handleStop}
-                              >
-                                停止
-                              </button>
-                            </Show>
-                          </div>
-                        </Show>
-                        <Show when={showErrorNote()}>
-                          <div class="terminal-agy-status-note">
-                            本轮执行出错，请点击画中画放大终端查看详情
-                          </div>
-                        </Show>
-                      </div>
-                    </Show>
-                  );
-                }}
-              />
+                              <Show when={isAgySession() && (agyHasSwarm() || !!agySwarmDisplay()) && terminalReady()}>
+                                <button
+                                  type="button"
+                                  class="terminal-agy-pending-board"
+                                  title="放大终端并打开/关闭蜂群看板（Alt+S）"
+                                  onClick={handleToggleSwarmBoard}
+                                >
+                                  看板
+                                </button>
+                              </Show>
+                              <Show when={isSwarmParked() && isAgySession() && terminalReady()}>
+                                <button
+                                  type="button"
+                                  class="terminal-agy-pending-board"
+                                  title="放大终端并打开 /agents 查看或按 K 终止单个蜂群成员"
+                                  onClick={handleOpenSwarmAgents}
+                                >
+                                  管理
+                                </button>
+                              </Show>
+                              <Show when={canStop()}>
+                                <button
+                                  type="button"
+                                  class="terminal-agy-pending-stop"
+                                  title={isSwarmParked() ? "停止蜂群（中止后台成员并恢复会话）" : (isDevinSession() ? "停止当前任务（向 Devin CLI 发送两次 Esc）" : "停止当前任务（向 CLI 发送 Esc）")}
+                                  onClick={handleStop}
+                                >
+                                  停止
+                                </button>
+                              </Show>
+                            </div>
+                          </Show>
+                          <Show when={showErrorNote()}>
+                            <div class="terminal-agy-status-note">
+                              本轮执行出错，请点击画中画放大终端查看详情
+                            </div>
+                          </Show>
+                        </div>
+                      </Show>
+                    );
+                  }}
+                />
+              </div>
               <TerminalPipOverlay
                 threadId={props.threadId}
                 mode={pipMode()}
+                restoreMode={pipRestoreMode()}
                 onModeChange={setPipMode}
                 cliLabel={cliDisplayName()}
                 cwd={cwd()}
@@ -1709,7 +1726,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                 agentStateTone={agentState()?.tone}
                 attention={agyPhase() === "reviewing" || agyPhase() === "error"}
                 fontSize={state.settings?.terminalFontSize ?? 13}
-                hostEl={() => chatBodyRef}
+                hostEl={() => pipHostRef}
                 onTerminalBodyRef={bindTerminalBodyRef}
               />
             </div>
@@ -1746,15 +1763,23 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                           ? "缩回画中画小窗"
                           : pipMode() === "pip"
                             ? "放大 CLI 终端进行操作"
-                            : "显示 CLI 画中画小窗"
+                            : pipRestoreMode() === "expanded"
+                              ? "恢复放大 CLI 终端"
+                              : "显示 CLI 画中画小窗"
                       }
                       onClick={() =>
-                        setPipMode((m) => (m === "minimized" ? "pip" : m === "pip" ? "expanded" : "pip"))
+                        setPipMode((m) => (m === "minimized" ? pipRestoreMode() : m === "pip" ? "expanded" : "pip"))
                       }
                     >
                       <IconTerminal size={13} />
                       <span>
-                        {pipMode() === "expanded" ? "缩回小窗" : pipMode() === "pip" ? "放大终端" : "终端小窗"}
+                        {pipMode() === "expanded"
+                          ? "缩回小窗"
+                          : pipMode() === "pip"
+                            ? "放大终端"
+                            : pipRestoreMode() === "expanded"
+                              ? "恢复终端"
+                              : "终端小窗"}
                       </span>
                     </button>
                   </>

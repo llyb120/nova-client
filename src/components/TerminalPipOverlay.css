@@ -1,5 +1,16 @@
 /* ===== CLI 终端三态画中画（最小化胶囊 / 悬浮画中画小窗 / 点击放大可操作） ===== */
 
+/* 画中画活动宿主：包含顶部主题横幅（如 Fate/Steins）与正文区，允许小窗自由拖到顶部横幅之上 */
+.cli-pip-stage-host {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .terminal-pip-pill {
   position: absolute;
   right: 16px;
@@ -100,24 +111,24 @@
   flex-direction: column;
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--border-strong) 86%, var(--accent) 14%);
-  background: color-mix(in srgb, var(--bg-panel) 94%, transparent);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), 0 0 0 1px color-mix(in srgb, var(--bg) 40%, transparent);
+  background: color-mix(in srgb, var(--bg-panel) 96%, transparent);
+  box-shadow: var(--shadow-lg), 0 0 0 1px color-mix(in srgb, var(--bg) 50%, transparent);
   overflow: hidden;
   user-select: none;
   transition: box-shadow 0.18s ease, border-color 0.18s ease, opacity 0.18s ease;
 }
 .terminal-pip-card.dragging {
   transition: none;
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 18px 40px color-mix(in srgb, #000 22%, transparent);
   border-color: var(--accent);
 }
 .terminal-pip-card.attention {
   border-color: color-mix(in srgb, var(--amber, #e5c07a) 72%, var(--border));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--amber, #e5c07a) 22%, transparent), 0 12px 32px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--amber, #e5c07a) 22%, transparent), var(--shadow-lg);
 }
 .terminal-pip-card.tone-error {
   border-color: color-mix(in srgb, var(--red, #f46c75) 72%, var(--border));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--red, #f46c75) 18%, transparent), 0 12px 32px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--red, #f46c75) 18%, transparent), var(--shadow-lg);
 }
 
 .terminal-pip-head {
@@ -220,7 +231,7 @@
   transition: background-color 0.16s ease;
 }
 .terminal-pip-click-shield:hover {
-  background: rgba(0, 0, 0, 0.18);
+  background: color-mix(in srgb, var(--bg) 24%, transparent);
 }
 .terminal-pip-hover-cta {
   display: inline-flex;
@@ -228,8 +239,8 @@
   gap: 5px;
   padding: 5px 12px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--bg-panel) 92%, #000 8%);
-  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--bg-panel) 95%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 52%, var(--border));
   color: var(--text);
   font-size: 11.5px;
   font-weight: 550;
@@ -271,7 +282,7 @@
   cursor: nesw-resize;
 }
 
-/* 放大可操作态（窗格内铺满 OR 窄分屏自动升格为窗口级居中浮层） */
+/* 放大可操作态（跟随主题底色的柔和磨砂融入背景，消除浅色皮肤下的发灰脏块感） */
 .terminal-pip-expanded-backdrop {
   position: absolute;
   inset: 0;
@@ -279,9 +290,9 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 12px;
-  background: rgba(8, 11, 18, 0.46);
-  backdrop-filter: blur(4px);
+  padding: 10px 14px 6px;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  backdrop-filter: blur(10px);
   animation: terminal-pip-fade-in 0.14s ease-out;
 }
 .terminal-pip-expanded-backdrop.is-portal {
@@ -289,7 +300,8 @@
   inset: 44px 0 0 52px;
   z-index: 64;
   padding: 20px;
-  background: rgba(6, 9, 16, 0.56);
+  background: color-mix(in srgb, var(--bg) 62%, transparent);
+  backdrop-filter: blur(14px);
 }
 @keyframes terminal-pip-fade-in {
   from { opacity: 0; }
@@ -301,18 +313,19 @@
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-strong));
+  border: 1px solid color-mix(in srgb, var(--border-strong) 84%, var(--accent) 16%);
   background: var(--bg-panel);
-  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.42);
+  box-shadow: var(--shadow-md), 0 8px 28px color-mix(in srgb, var(--text) 8%, transparent);
   overflow: hidden;
   animation: terminal-pip-scale-in 0.16s cubic-bezier(0.16, 1, 0.3, 1);
 }
 .terminal-pip-expanded-backdrop.is-portal .terminal-pip-expanded-dialog {
   width: min(1040px, 88vw);
   height: min(760px, 82vh);
+  box-shadow: var(--shadow-lg), 0 20px 56px color-mix(in srgb, var(--text) 14%, transparent);
 }
 @keyframes terminal-pip-scale-in {
-  from { opacity: 0.88; transform: scale(0.96); }
+  from { opacity: 0.92; transform: scale(0.985); }
   to { opacity: 1; transform: scale(1); }
 }
 .terminal-pip-expanded-head {
@@ -322,7 +335,7 @@
   min-height: 38px;
   padding: 0 10px 0 14px;
   border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg-sidebar) 88%, var(--bg-panel));
+  background: color-mix(in srgb, var(--bg-panel) 92%, var(--bg-sidebar));
   flex: none;
 }
 .terminal-pip-expanded-title {

@@ -72,6 +72,7 @@ function IconMinimize(props: { size?: number }) {
 export function TerminalPipOverlay(props: {
   threadId: string;
   mode: TerminalPipMode;
+  restoreMode?: "pip" | "expanded";
   onModeChange: (mode: TerminalPipMode) => void;
   cliLabel: string;
   cwd: string;
@@ -250,6 +251,7 @@ export function TerminalPipOverlay(props: {
 
   const usePortalExpanded = () => hostWidth() < NARROW_PANE_THRESHOLD;
   const toneClass = () => (props.agentStateTone ? `tone-${props.agentStateTone}` : "");
+  const restoreTarget = (): "pip" | "expanded" => props.restoreMode ?? "pip";
 
   const renderExpandedDialog = () => (
     <div
@@ -334,8 +336,12 @@ export function TerminalPipOverlay(props: {
           <button
             type="button"
             class="terminal-pip-pill-main"
-            title={`展开 ${props.cliLabel} 画中画小窗`}
-            onClick={() => props.onModeChange("pip")}
+            title={
+              restoreTarget() === "expanded"
+                ? `恢复放大 ${props.cliLabel} 终端`
+                : `展开 ${props.cliLabel} 画中画小窗`
+            }
+            onClick={() => props.onModeChange(restoreTarget())}
           >
             <span class={["terminal-pip-dot", toneClass()]} aria-hidden="true" />
             <IconTerminal size={13} />
@@ -347,14 +353,20 @@ export function TerminalPipOverlay(props: {
           <button
             type="button"
             class="terminal-pip-pill-expand"
-            title={`直接放大 ${props.cliLabel} 终端进行操作`}
-            aria-label="放大终端"
+            title={
+              restoreTarget() === "expanded"
+                ? `以画中画小窗打开 ${props.cliLabel} 终端`
+                : `直接放大 ${props.cliLabel} 终端进行操作`
+            }
+            aria-label={restoreTarget() === "expanded" ? "切换为画中画小窗" : "放大终端"}
             onClick={(e) => {
               e.stopPropagation();
-              props.onModeChange("expanded");
+              props.onModeChange(restoreTarget() === "expanded" ? "pip" : "expanded");
             }}
           >
-            <IconExpand size={12} />
+            <Show when={restoreTarget() === "expanded"} fallback={<IconExpand size={12} />}>
+              <IconCollapsePip size={12} />
+            </Show>
           </button>
         </div>
       </Show>
