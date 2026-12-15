@@ -145,40 +145,12 @@ jobs:
             --max-prev 5 \
             --jobs 4
           test -f dist/deltas/update-manifest.json
-      - name: Write version & push tag (non-downgrading)
+      - name: Push release tag
         shell: bash
         run: |
           set -euo pipefail
-          VER="${{ needs.prepare.outputs.version }}"
           TAG="${{ needs.prepare.outputs.tag }}"
-          BRANCH="${GITHUB_REF_NAME}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git fetch origin "$BRANCH"
-          ORIGIN_SHA=$(git rev-parse "origin/${BRANCH}")
-          TAG_TARGET="${GITHUB_SHA}"
-
-          REMOTE_CUR=$(git show "origin/${BRANCH}:src-tauri/tauri.conf.json" | python3 -c "import json, sys; print(json.load(sys.stdin)['version'])")
-          SHOULD_BUMP=$(python3 -c 'import sys; k=lambda v: tuple(int(x) for x in v.split(".") if x.isdigit()); print("1" if k(sys.argv[1]) > k(sys.argv[2]) else "0")' "$VER" "$REMOTE_CUR")
-
-          if [ "$SHOULD_BUMP" = "1" ]; then
-            git checkout -B "$BRANCH" "origin/${BRANCH}"
-            python3 scripts/package.py --version "$VER" --bump-only
-            git add src-tauri/tauri.conf.json package.json
-            if ! git diff --staged --quiet; then
-              git commit -m "chore: release v${VER} [skip ci]"
-              if git push origin "HEAD:${BRANCH}"; then
-                if [ "$ORIGIN_SHA" = "${GITHUB_SHA}" ]; then
-                  TAG_TARGET=$(git rev-parse HEAD)
-                fi
-              else
-                echo "::warning::Version writeback push raced with a newer commit; continuing with tag on ${GITHUB_SHA}"
-              fi
-            fi
-          fi
-
-          git tag "$TAG" "$TAG_TARGET"
+          git tag "$TAG" "${GITHUB_SHA}"
           git push origin "$TAG"
       - name: Upload Windows assets & publish reserved Release
         shell: bash
