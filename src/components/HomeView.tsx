@@ -951,8 +951,6 @@ export function HomeView() {
               model={terminalPreset()?.model ?? model()}
               peer={effectiveRoaming() ? roamPeerToken() : undefined}
               automatic={auto()}
-              disabled={busy()}
-              onPick={simpleMode() || auto() || terminalTargetId() !== undefined ? undefined : pickModel}
             />
           </Loading>
         </Show>
