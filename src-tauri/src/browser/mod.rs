@@ -382,12 +382,15 @@ pub async fn headless_browser_view(
     }))
 }
 
-/// Open the current headless tab in Real Chrome, syncing cookies + localStorage back!
+/// Open the current headless tab in Real Chrome, syncing cookies + localStorage back,
+/// and optionally switching this thread's active AI browser control to that headed Chrome tab.
 #[tauri::command]
 pub async fn headless_browser_open(
     app: AppHandle,
     webview: tauri::Webview,
     tab_tag: String,
+    thread_id: Option<String>,
+    switch_control: Option<bool>,
 ) -> Result<Value, String> {
     if webview.label() != "main" {
         return Err("仅 Nova 主界面可用".into());
@@ -417,9 +420,10 @@ pub async fn headless_browser_open(
             .arg(&url)
             .spawn()
             .map_err(|e| format!("打开真实 Chrome 失败：{e}"))?;
-        warnings.push("真实 Chrome 未连接 Nova 扩展：只打开页面，未回写无头登录态".into());
+        warnings.push("真实 Chrome 未连接 Nova 扩展：只打开了页面，未回写无头登录态，也未切换 AI 控制权".into());
         return Ok(json!({
             "opened": true,
+            "switched": false,
             "browser": "system",
             "cookies": 0,
             "localStorage": 0,
@@ -444,8 +448,26 @@ pub async fn headless_browser_open(
             }
         }
     }
+    let should_switch = switch_control.unwrap_or(true);
+    let mut switched = false;
+    if should_switch {
+        if let (Some(tid), Some(rt)) = (
+            thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            real_tag.as_deref(),
+        ) {
+            cdp_direct::require_headed(&app, tid);
+            engine::bind_thread_to_real_tab(&app, tid, rt);
+            switched = true;
+            let _ = tauri::Emitter::emit(
+                &app,
+                "headless:switched-headed",
+                json!({ "threadId": tid, "fromTab": tab_tag, "toTab": rt, "url": url }),
+            );
+        }
+    }
     Ok(json!({
         "opened": real_tag.is_some(),
+        "switched": switched,
         "browser": "chrome",
         "tabTag": real_tag,
         "cookies": imported,

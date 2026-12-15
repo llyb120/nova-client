@@ -465,7 +465,7 @@ export default function WorkspacePanel(props: { threadId: string; request: { pat
     </nav>
     <Show when={mode() === "layout"}><LayoutPanel threadId={threadId} /></Show>
     <Show when={mode() === "browser"}>
-      <Show when={state.settings?.headlessBrowserEnabled} fallback={<p class="workspace-empty">无头浏览器已关闭：在新会话页打开「无头浏览器」开关</p>}>
+      <Show when={state.settings?.headlessBrowserEnabled} fallback={<p class="workspace-empty">纯有头模式（未启动无头进程）：如需双引擎与侧栏无头预览，请在新会话页打开「无头浏览器」开关</p>}>
         <WorkspaceBrowser threadId={threadId} />
       </Show>
     </Show>

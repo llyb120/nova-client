@@ -446,11 +446,11 @@ export const api = {
   /** 侧栏无头浏览器面板：只返回本会话自己开的标签 + 当前标签一帧画面；无头浏览器未启动时只报 running:false，不会自己拉起（只有 chrome 工具调用才启动）。 */
   headlessBrowserView: (threadId: string, tabTag: string | null) =>
     invoke<HeadlessBrowserView>("headless_browser_view", { threadId, tabTag }),
-  /** 在真实 Chrome 打开该标签，并把无头浏览器里的登录态回写过去。 */
-  headlessBrowserOpen: (tabTag: string) =>
-    invoke<{ opened: boolean; browser: string; tabTag?: string | null; cookies: number; localStorage: number; warnings: string[] }>(
+  /** 在真实 Chrome 打开该标签、回写无头登录态，并把当前会话的 AI 浏览器控制权切换到该有头标签。 */
+  headlessBrowserOpen: (tabTag: string, threadId?: string, switchControl = true) =>
+    invoke<{ opened: boolean; switched: boolean; browser: string; tabTag?: string | null; cookies: number; localStorage: number; warnings: string[] }>(
       "headless_browser_open",
-      { tabTag },
+      { tabTag, threadId: threadId ?? null, switchControl },
     ),
   /** 手动接管：把画布上的点击/拖拽/滚动/键盘/导航送进目标标签。 */
   headlessBrowserControl: (threadId: string, tabTag: string, action: HeadlessBrowserAction) =>

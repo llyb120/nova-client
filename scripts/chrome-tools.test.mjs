@@ -49,7 +49,10 @@ test('browser_act and browser_view reject invalid arguments cleanly', () => {
   assert.equal(validates('browser_view', { snapshotId: 'snap-1', imageId: 'snap-1-0', zoom: { x: 10, y: 20, width: 100, height: 40 } }), true);
   assert.equal(validates('browser_act', { snapshotId: 'snap-1', imageId: 'snap-1-0', steps: [{ op: 'click', x: 50, y: 20 }] }), true);
   assert.equal(validates('browser_tabs', { action: 'list', query: 'github' }), true);
-  assert.equal(validates('browser_tabs', { action: 'open', url: 'https://example.com', background: true }), true);
+  assert.equal(validates('browser_tabs', { action: 'list', mode: 'auto' }), true);
+  assert.equal(validates('browser_tabs', { action: 'open', url: 'https://example.com', mode: 'real', background: true }), true);
+  assert.equal(validates('browser_tabs', { action: 'open', url: 'https://example.com', mode: 'headless' }), true);
+  assert.equal(validates('browser_tabs', { action: 'open', url: 'https://example.com', mode: 'invalid' }), false);
   assert.equal(validates('browser_tabs', { action: 'switch', tab: 'C1', background: true }), true);
   assert.equal(validates('browser_debug', { kind: 'status' }), true);
   assert.equal(validates('browser_act', { steps: [{ op: 'dialog', accept: false }] }), true);

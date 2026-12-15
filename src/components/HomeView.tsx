@@ -1163,12 +1163,12 @@ export function HomeView() {
             </Show>
             <label
               class="pill composer-auto"
-              title="chrome 工具改用带本机登录态（cookie/localStorage）和 Nova 扩展的无头 Chrome，第一次用无头打开页面时在侧栏同步画面；只影响之后新开的会话，关闭开关会结束无头进程"
+              title="智能双引擎浏览器：开启后同时支持真实 Chrome 已有标签与后台无头预览（无头画面可一键「切到有头」打开真实 Chrome 并切换 AI 控制）；关闭则为纯有头模式，不启动无头进程"
             >
               <input
                 type="checkbox"
                 role="switch"
-                aria-label="无头浏览器"
+                aria-label="无头浏览器（双引擎智能模式）"
                 checked={!!state.settings?.headlessBrowserEnabled}
                 onChange={(e) => setHeadlessBrowserEnabled(e.currentTarget.checked)}
               />

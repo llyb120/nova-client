@@ -6408,6 +6408,25 @@ fn thread_of(mgr: &HeadlessManager, owner: &str) -> Option<String> {
         .map(|(id, _)| id.clone())
 }
 
+pub(crate) fn thread_id_for_owner(app: &AppHandle, owner: &str) -> Option<String> {
+    let mgr = app.try_state::<HeadlessManager>()?;
+    thread_of(&mgr, owner)
+}
+
+pub(crate) fn thread_roots(app: &AppHandle, thread_id: &str) -> Vec<String> {
+    let Some(mgr) = app.try_state::<HeadlessManager>() else {
+        return Vec::new();
+    };
+    let roots = mgr
+        .threads
+        .lock()
+        .unwrap()
+        .get(thread_id)
+        .cloned()
+        .unwrap_or_default();
+    roots
+}
+
 pub(crate) fn require_headed(app: &AppHandle, thread_id: &str) {
     app.state::<HeadlessManager>().headed_threads.lock().unwrap().insert(thread_id.to_owned());
 }

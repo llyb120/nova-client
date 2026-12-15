@@ -31,6 +31,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   const [offset, setOffset] = createSignal<Point>({ x: 0, y: 0 });
   const [dragging, setDragging] = createSignal(false);
   const [opening, setOpening] = createSignal(false);
+  const [switchedRealTag, setSwitchedRealTag] = createSignal<string | null>(null);
   const [creatingTab, setCreatingTab] = createSignal(false);
   // 手动接管：operating 期间画布把指针/键盘事件直接送给页面。
   const [operating, setOperating] = createSignal(false);
@@ -446,6 +447,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
     setCreatingTab(true);
     try {
       const created = await api.headlessBrowserNewTab(props.threadId, url);
+      setSwitchedRealTag(null);
       // 直接切到刚建的标签：否则 poll 会跟回上一个活跃标签。
       if (created?.tag) {
         leaveOperating();
@@ -479,11 +481,19 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
     if (!tag || opening()) return;
     setOpening(true);
     try {
-      const result = await api.headlessBrowserOpen(tag);
+      const result = await api.headlessBrowserOpen(tag, props.threadId, true);
       const detail = result.warnings.length
         ? result.warnings[0]
         : `同步 ${result.cookies} 个 cookie、${result.localStorage} 条 localStorage`;
-      showToast(result.tabTag ? `已在 Chrome 打开：${detail}` : `真实浏览器没有打开新标签：${detail}`);
+      if (result.switched && result.tabTag) {
+        setSwitchedRealTag(result.tabTag);
+        leaveOperating();
+        showToast(`已在有头 Chrome 打开并切换控制（${result.tabTag}）：${detail}`);
+      } else if (result.tabTag) {
+        showToast(`已在 Chrome 打开：${detail}`);
+      } else {
+        showToast(`真实浏览器没有接管新标签：${detail}`);
+      }
     } catch (reason) {
       showToast(`打开到真实浏览器失败：${reason}`);
     } finally {
@@ -511,6 +521,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
 
   let unlistenFrame: (() => void) | null = null;
   let unlistenManual: (() => void) | null = null;
+  let unlistenSwitched: (() => void) | null = null;
   const onVisibilityChange = () => {
     if (document.hidden) {
       // 页面藏起来时松开的手势永远收不到 up：主动补齐，避免页面侧卡住。
@@ -546,6 +557,14 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
       if (disposed) fn();
       else unlistenManual = fn;
     });
+    void listen<{ threadId?: string | null; realTabTag?: string | null }>("headless:switched-headed", (e) => {
+      if (disposed) return;
+      if (e.payload?.threadId !== props.threadId) return;
+      if (e.payload?.realTabTag) setSwitchedRealTag(e.payload.realTabTag);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenSwitched = fn;
+    });
   });
   onCleanup(() => {
     disposed = true;
@@ -553,6 +572,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
     document.removeEventListener("visibilitychange", onVisibilityChange);
     unlistenFrame?.();
     unlistenManual?.();
+    unlistenSwitched?.();
     // 卸载时若还按着鼠标或还有待发滚轮，都补出去，别让目标页永远处于拖拽中。
     flushWheel();
     window.clearTimeout(wheelTimer);
@@ -625,12 +645,16 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
           </button>
         </Show>
         <button
-          aria-label="在真实浏览器打开"
-          title="在真实 Chrome 打开并回写登录态"
+          class={{ "browser-operate-btn": true, active: !!switchedRealTag() }}
+          aria-label="在真实浏览器打开并切换控制"
+          title={switchedRealTag()
+            ? `已切换本会话控制到真实 Chrome（${switchedRealTag()}）；再次点击可重新同步打开`
+            : "在真实 Chrome 打开当前页面、回写登录态，并将本会话 AI 控制切换到该有头标签"}
           disabled={!tabTag() || opening()}
           onClick={() => void openInChrome()}
         >
           <IconBrowser size={14} />
+          {opening() ? "切换中…" : switchedRealTag() ? "已切有头" : "切到有头"}
         </button>
         <button aria-label="刷新画面" title="立即刷新画面（并续命实时推流）" onClick={refresh}>
           <IconRefresh size={14} />
@@ -683,10 +707,12 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
         when={operating()}
         fallback={
           <div class="browser-status" title={view()?.notice ?? ""}>
-            {view()?.notice
-              ?? (!running()
-                ? "无头浏览器未启动"
-                : `点「开始操作」后可直接点击、拖动、滚动和输入网页 · ${view()?.url ?? ""}${view()?.loading ? " · 加载中" : ""}`)}
+            {switchedRealTag()
+              ? `已将本会话 AI 浏览器控制切换至有头 Chrome（${switchedRealTag()}） · 后续操作将直接作用于真实 Chrome`
+              : (view()?.notice
+                ?? (!running()
+                  ? "智能双引擎模式已开启：无头浏览器按需启动，已打开的真实 Chrome 标签可直接接管"
+                  : `点「开始操作」直接操控无头画面，或点「切到有头」打开真实 Chrome 并切换控制 · ${view()?.url ?? ""}${view()?.loading ? " · 加载中" : ""}`))}
           </div>
         }
       >

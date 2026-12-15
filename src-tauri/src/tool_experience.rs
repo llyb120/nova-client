@@ -584,7 +584,11 @@ fn validate_request(tool: &str, args: &Value, observed_scope: Option<&str>) -> R
     if operation == "experience_feedback" && request.outcome == "failed" {
         request.outcome = "invalid".into();
     }
-    let scope = scope(tool, &request.scope)?;
+    let scope = if operation == "experience_search" && request.scope.trim() == "*" {
+        "*".to_string()
+    } else {
+        scope(tool, &request.scope)?
+    };
     if !text_ok(&request.task, 300) { return Err("task需为1–300字符的通用任务目标".into()); }
     if !list_ok(&request.prefix, false) { return Err("prefix最多12个语义步骤，每项1–500字符".into()); }
     let writing = operation != "experience_search";
@@ -646,10 +650,10 @@ pub(crate) fn execute(dir: &Path, tool: &str, owner: &str, args: &Value, observe
         let query = terms(&request.task);
         // ponytail: exact-prefix trie + lexical scan of at most 300 routes; use a
         // state/transition index if semantic merging or a larger store is needed.
-        let mut matches: Vec<_> = entries.iter().filter(|e| e.tool == tool && e.scope == scope && !e.disabled
+        let mut matches: Vec<_> = entries.iter().filter(|e| e.tool == tool && (scope == "*" || e.scope == scope) && !e.disabled
                 && norm_all(&e.steps).starts_with(&norm_all(&request.prefix)))
             .map(|e| {
-                let words = terms(&format!("{} {} {}", e.task, e.conditions.join(" "), e.steps.join(" ")));
+                let words = terms(&format!("{} {} {} {}", e.scope, e.task, e.conditions.join(" "), e.steps.join(" ")));
                 let overlap = query.intersection(&words).count();
                 (overlap * 1000 / query.union(&words).count().max(1), e)
             }).collect();
@@ -1464,6 +1468,38 @@ mod tests {
         assert_eq!(execute(dir.path(), "jianlai", "two", &search, None).unwrap()["experiences"].as_array().unwrap().len(), 1);
         search["experience"]["task"] = json!("发送邮件");
         assert_eq!(execute(dir.path(), "jianlai", "two", &search, None).unwrap()["experiences"], json!([]));
+    }
+
+    #[test]
+    fn search_allows_wildcard_scope_while_save_still_validates_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_a = json!({"operation":"experience_save","snapshotId":"s1","experience":{
+            "scope":"https://vega.example.com","task":"查看 Vega 舆情面板","conditions":["已登录 Vega"],"steps":["打开舆情页"],
+            "checks":["列表加载完成"],"evidence":"列表已显示","outcome":"success","redacted":true}});
+        let save_b = json!({"operation":"experience_save","snapshotId":"s2","experience":{
+            "scope":"https://docs.example.com","task":"导出文档","conditions":["已打开文档"],"steps":["点击导出"],
+            "checks":["开始下载"],"evidence":"下载完成","outcome":"success","redacted":true}});
+        execute(dir.path(), "chrome", "one", &save_a, Some("https://vega.example.com")).unwrap();
+        execute(dir.path(), "chrome", "one", &save_b, Some("https://docs.example.com")).unwrap();
+
+        // Wildcard scope search works across all chrome origins and ranks by domain/task tokens.
+        let found = execute(
+            dir.path(),
+            "chrome",
+            "two",
+            &json!({"operation":"experience_search","experience":{"scope":"*","task":"vega"}}),
+            None,
+        ).unwrap();
+        assert_eq!(found["scope"], "*");
+        assert_eq!(found["totalRoutes"], 2);
+        let exps = found["experiences"].as_array().unwrap();
+        assert_eq!(exps.len(), 1);
+        assert_eq!(exps[0]["scope"], "https://vega.example.com");
+
+        // Saving with wildcard scope must still fail strict origin validation.
+        let mut bad_save = save_a.clone();
+        bad_save["experience"]["scope"] = json!("*");
+        assert!(execute(dir.path(), "chrome", "one", &bad_save, Some("*")).is_err());
     }
 
     #[test]

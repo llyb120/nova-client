@@ -680,6 +680,10 @@ pub(crate) struct EngineState {
     active_tabs: Mutex<HashMap<String, ActiveTabBinding>>,
     /// `"{owner}:{root}:{tag}" -> latest TabSnapshot` (true LRU <= 64, <= 8 per owner, TTL 180s)
     snapshots: Mutex<HashMap<String, TabSnapshot>>,
+    /// Per-thread handoff target (`thread_id -> real Chrome tabTag "C..."`) recorded when the user
+    /// clicks "切到有头" in the headless preview panel so the next `browser_*` call automatically
+    /// controls the newly opened Real Chrome tab.
+    thread_handoffs: Mutex<HashMap<String, String>>,
 }
 
 impl Default for EngineState {
@@ -689,6 +693,7 @@ impl Default for EngineState {
             tab_locks: Mutex::new(HashMap::new()),
             active_tabs: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
+            thread_handoffs: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -772,6 +777,44 @@ fn key_matches_thread(key: &str, thread_id: &str) -> bool {
         || key.starts_with(&format!("{thread_id}:"))
 }
 
+fn key_matches_root_prefix(key: &str, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    key == root
+        || key.starts_with(&format!("{root}:"))
+        || key.strip_prefix(root).is_some_and(|rest| rest.starts_with(sep))
+}
+
+fn key_matches_thread_or_roots(key: &str, thread_id: &str, roots: &[String]) -> bool {
+    key_matches_thread(key, thread_id) || roots.iter().any(|r| key_matches_root_prefix(key, r))
+}
+
+pub(crate) fn bind_thread_to_real_tab(app: &AppHandle, thread_id: &str, real_tag: &str) {
+    if thread_id.trim().is_empty() || real_tag.trim().is_empty() {
+        return;
+    }
+    let Some(state) = app.try_state::<EngineState>() else { return };
+    let roots = cdp_direct::thread_roots(app, thread_id);
+    {
+        let mut active = state.active_tabs.lock().unwrap();
+        let now = Instant::now();
+        for (k, binding) in active.iter_mut() {
+            if key_matches_thread_or_roots(k, thread_id, &roots) {
+                binding.tag = real_tag.to_string();
+                binding.headless_epoch = 0;
+                binding.last_used = now;
+            }
+        }
+    }
+    state
+        .thread_handoffs
+        .lock()
+        .unwrap()
+        .insert(thread_id.to_string(), real_tag.to_string());
+}
+
 pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
     if thread_id.trim().is_empty() {
         return;
@@ -779,6 +822,7 @@ pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
     let Some(state) = app.try_state::<EngineState>() else { return };
     state.active_tabs.lock().unwrap().retain(|k, _| !key_matches_thread(k, thread_id));
     state.snapshots.lock().unwrap().retain(|k, _| !key_matches_thread(k, thread_id));
+    state.thread_handoffs.lock().unwrap().remove(thread_id);
 }
 
 fn extract_overlay_sig(ov: Option<&Value>) -> Option<(String, [i32; 4])> {
@@ -1786,6 +1830,112 @@ fn spill_json_file(app: &AppHandle, owner: &str, prefix: &str, json_text: &str) 
     Ok(path.to_string_lossy().to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineRoute {
+    Headless,
+    Real,
+    DualList,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_browser_engine(
+    dual_enabled: bool,
+    headed_locked: bool,
+    real_connected: bool,
+    headless_running: bool,
+    tool: &str,
+    action: Option<&str>,
+    explicit_mode: Option<&str>,
+    explicit_tab: Option<&str>,
+    bound_tab: Option<&str>,
+    incognito: bool,
+) -> Result<EngineRoute, String> {
+    let tab = explicit_tab.map(str::trim).filter(|s| !s.is_empty());
+    let tab_is_real = tab.is_some_and(|t| t.starts_with('C'));
+    let tab_is_headless = tab.is_some_and(|t| t.starts_with('H'));
+    let mode = explicit_mode.map(str::trim).filter(|s| !s.is_empty());
+
+    match mode {
+        Some("real") => {
+            if tab_is_headless {
+                return Err(format!(
+                    "mode=\"real\" 与无头标签 {} 冲突；请省略 mode 或传入真实 Chrome 标签（C*）",
+                    tab.unwrap_or_default()
+                ));
+            }
+            return Ok(EngineRoute::Real);
+        }
+        Some("headless") => {
+            if !dual_enabled {
+                return Err(
+                    "无头浏览器已关闭；请在界面打开「无头浏览器」开关后再使用 mode=\"headless\"，或改用真实 Chrome（mode=\"real\"）"
+                        .into(),
+                );
+            }
+            if tab_is_real {
+                return Err(format!(
+                    "mode=\"headless\" 与真实 Chrome 标签 {} 冲突；请省略 mode 或传入无头标签（H*）",
+                    tab.unwrap_or_default()
+                ));
+            }
+            return Ok(EngineRoute::Headless);
+        }
+        _ => {}
+    }
+
+    // Explicit tab prefix always routes straight to its owning engine.
+    if tab_is_real {
+        return Ok(EngineRoute::Real);
+    }
+    if tab_is_headless {
+        if !dual_enabled {
+            return Err(format!(
+                "无头浏览器已关闭，无法操作无头标签 {}；请打开「无头浏览器」开关或切换到真实 Chrome 标签",
+                tab.unwrap_or_default()
+            ));
+        }
+        return Ok(EngineRoute::Headless);
+    }
+
+    if !dual_enabled {
+        return Ok(EngineRoute::Real);
+    }
+
+    if tool == "browser_tabs" {
+        match action {
+            Some("list") => return Ok(EngineRoute::DualList),
+            Some("open") => {
+                if headed_locked || incognito {
+                    return Ok(EngineRoute::Real);
+                }
+                if bound_tab.is_some_and(|t| t.starts_with('C')) && real_connected {
+                    return Ok(EngineRoute::Real);
+                }
+                return Ok(EngineRoute::Headless);
+            }
+            _ => {}
+        }
+    }
+
+    // Follow active tab binding for stateful operations.
+    if let Some(bt) = bound_tab {
+        if bt.starts_with('C') {
+            return Ok(EngineRoute::Real);
+        }
+        if bt.starts_with('H') {
+            return Ok(EngineRoute::Headless);
+        }
+    }
+
+    if headed_locked {
+        return Ok(EngineRoute::Real);
+    }
+    if real_connected && !headless_running {
+        return Ok(EngineRoute::Real);
+    }
+    Ok(EngineRoute::Headless)
+}
+
 pub(crate) fn is_headless_for(owner: &str) -> bool {
     APP.get().is_some_and(|app| {
         ext_ws::prefers_headless_for(app, owner) && !cdp_direct::requires_headed(app, owner)
@@ -1815,12 +1965,45 @@ pub(crate) async fn execute_tool_cancellable(
     if name == "browser_experience" {
         return execute_experience(app, &skey, &checked).await;
     }
-    let headless = ext_ws::prefers_headless_for(app, owner) && !cdp_direct::requires_headed(app, owner);
+
+    let state = app.state::<EngineState>();
+    // Apply pending one-click handoff from headless preview ("切到有头") to this session.
+    if let Some(tid) = cdp_direct::thread_id_for_owner(app, owner) {
+        let pending_real = state.thread_handoffs.lock().unwrap().remove(&tid);
+        if let Some(rt) = pending_real {
+            bind_tab(&state, &skey, &rt, 0);
+        }
+    }
+
+    let dual_enabled = ext_ws::prefers_headless_for(app, owner);
+    let headed_locked = cdp_direct::requires_headed(app, owner);
+    let real_connected = ext_ws::is_connected(app);
+    let headless_running = cdp_direct::current_client(app).is_some();
+    let cur_epoch = headless_running.then(|| cdp_direct::headless_epoch(app));
+    let bound_tab = bound_tab_for(&state, &skey, cur_epoch);
+
     if name == "browser_debug" && checked["kind"].as_str() == Some("status") {
         let mut status = crate::browser::extension_status_summary(app).await;
-        status["headlessPreferred"] = json!(headless);
+        status["dualEngineEnabled"] = json!(dual_enabled);
+        status["headlessPreferred"] = json!(dual_enabled && !headed_locked);
+        status["headlessRunning"] = json!(headless_running);
+        status["activeTab"] = json!(bound_tab);
         return Ok(status);
     }
+
+    let route = decide_browser_engine(
+        dual_enabled,
+        headed_locked,
+        real_connected,
+        headless_running,
+        name,
+        (name == "browser_tabs").then(|| checked["action"].as_str().unwrap_or("list")),
+        checked["mode"].as_str(),
+        checked["tab"].as_str(),
+        bound_tab.as_deref(),
+        checked["incognito"] == true,
+    )?;
+    let headless = matches!(route, EngineRoute::Headless);
 
     let mutating = name == "browser_act"
         || (name == "browser_eval" && checked["view"] == true)
@@ -1830,7 +2013,7 @@ pub(crate) async fn execute_tool_cancellable(
     // Chrome automation runs via isolated CDP inside the tab without taking over the user's
     // physical mouse/keyboard, so OS user input elsewhere MUST NEVER interrupt browser_* tools.
     // Explicit turn cancellation (`cancelled`) still aborts immediately.
-    let lease = if !headless && mutating && !is_background {
+    let lease = if matches!(route, EngineRoute::Real) && mutating && !is_background {
         Some(
             crate::jianlai::acquire_physical_desktop_lock(
                 "chrome",
@@ -1843,11 +2026,17 @@ pub(crate) async fn execute_tool_cancellable(
         None
     };
 
-    let state = app.state::<EngineState>();
     let cancel_ref = cancelled.as_deref();
 
     let mut result = match name {
-        "browser_tabs" => exec_tabs(app, &state, &skey, owner, headless, &checked, cancel_ref, lease).await?,
+        "browser_tabs" => {
+            if matches!(route, EngineRoute::DualList) {
+                drop(lease);
+                exec_tabs_dual_list(app, &state, &skey, owner, &checked, cancel_ref).await?
+            } else {
+                exec_tabs(app, &state, &skey, owner, headless, &checked, cancel_ref, lease).await?
+            }
+        }
         "browser_view" => {
             drop(lease);
             exec_view(app, &state, &skey, owner, headless, &checked, cancel_ref).await?
@@ -1865,6 +2054,15 @@ pub(crate) async fn execute_tool_cancellable(
         _ => return Err(format!("未知浏览器工具：{name}")),
     };
 
+    if headless && real_connected {
+        if let Some(ag) = result.get_mut("authGate").and_then(Value::as_object_mut) {
+            ag.insert(
+                "hint".into(),
+                json!("检测到登录/人机校验拦截（当前为无头浏览器，真实 Chrome 扩展已在线）。严禁绕过验证码；若该站点已在真实 Chrome 登录，可直接调用 browser_tabs(action=\"open\", url=..., mode=\"real\") 切换有头复用登录态，或提示用户在侧栏点击「切到有头」接管控制"),
+            );
+        }
+    }
+
     // Attach site experience hints automatically when first landing on a site.
     if let Some(url) = result["url"].as_str() {
         if let Ok(parsed) = tauri::Url::parse(url) {
@@ -1875,6 +2073,153 @@ pub(crate) async fn execute_tool_cancellable(
         }
     }
     Ok(result)
+}
+
+async fn exec_tabs_dual_list(
+    app: &AppHandle,
+    state: &EngineState,
+    skey: &str,
+    owner: &str,
+    args: &Value,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    let with_view = args["view"].as_bool().unwrap_or(true);
+    let is_background = args["background"].as_bool().unwrap_or(false);
+    let view_opts = ViewOptions {
+        background: is_background,
+        ..ViewOptions::default()
+    };
+    let want_incognito = args["incognito"].as_bool();
+
+    let mut all_tabs: Vec<TabInfo> = Vec::new();
+    let mut real_connected = ext_ws::is_connected(app);
+    let mut incognito_allowed: Option<Value> = None;
+
+    // 1. Collect Real Chrome tabs when the extension is connected (non-fatal if offline).
+    if real_connected {
+        let filter = want_incognito.map_or_else(|| json!({}), |v| json!({ "incognito": v }));
+        match ext_ws::request_cancellable(app, "tabs", filter, cancelled).await {
+            Ok(res) => {
+                if let Ok(real_tabs) = serde_json::from_value::<Vec<TabInfo>>(res["tabs"].clone()) {
+                    all_tabs.extend(real_tabs);
+                }
+                if !res["incognitoAllowed"].is_null() {
+                    incognito_allowed = Some(res["incognitoAllowed"].clone());
+                }
+            }
+            Err(_) => {
+                real_connected = ext_ws::is_connected(app);
+            }
+        }
+    }
+
+    // 2. Collect this session's Headless Chrome tabs ONLY if headless is already running
+    //    (never cold-launch headless just to answer a tab list!).
+    let headless_client = cdp_direct::current_client(app);
+    let headless_running = headless_client.is_some();
+    let cur_epoch = headless_running.then(|| cdp_direct::headless_epoch(app));
+    if let (Some(client), Some(epoch)) = (headless_client, cur_epoch) {
+        if want_incognito != Some(true) {
+            state.active_tabs.lock().unwrap().retain(|_, b| {
+                !(b.tag.starts_with('H') && b.headless_epoch != 0 && b.headless_epoch != epoch)
+            });
+            let preferred = bound_tab_for(state, skey, Some(epoch));
+            let headless_tabs =
+                cdp_direct::list_tabs_for_owner(app, &client, owner, preferred.as_deref());
+            all_tabs.extend(headless_tabs);
+        }
+    }
+
+    if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let prev_url = state.get_snapshot(&format!("{skey}:{q}")).map(|s| s.url);
+        let filtered = filter_tabs_with_query(&all_tabs, q, prev_url.as_deref());
+        if filtered.tabs.len() == 1 && filtered.tabs[0].controllable {
+            let tag = filtered.tabs[0].tag.clone();
+            let is_headless_tab = tag.starts_with('H');
+            let mode_str = if is_headless_tab { "headless" } else { "real" };
+            let tab_mutex = state.lock_for(mode_str, &tag);
+            let guard = tab_mutex.lock().await;
+            if is_headless_tab {
+                let epoch = cur_epoch.unwrap_or(0);
+                bind_tab(state, skey, &tag, epoch);
+                cdp_direct::mark_active_tab(app, owner, &tag);
+            } else {
+                bind_tab(state, skey, &tag, 0);
+            }
+            if let Some(ref old_q) = filtered.rebound_from {
+                state.migrate_snapshot(&format!("{skey}:{old_q}"), &format!("{skey}:{tag}"));
+            }
+            let mut out = json!({
+                "tab": tag,
+                "tabs": compact_tabs(&filtered.tabs),
+                "mode": mode_str,
+                "realConnected": real_connected,
+                "headlessRunning": headless_running,
+            });
+            if let Some(ref old_q) = filtered.rebound_from {
+                out["reboundFrom"] = json!(old_q);
+            }
+            let raw_opt = if with_view {
+                if is_headless_tab {
+                    if let Some(client) = cdp_direct::current_client(app) {
+                        client.view_cancellable(&tag, &view_opts, cancelled).await.ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    ext_ws::request_with_binary_cancellable(
+                        app,
+                        "view",
+                        json!({ "tabTag": tag, "viewOpts": view_opts }),
+                        cancelled,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|(val, bin)| extract_raw_view(val, bin, None))
+                }
+            } else {
+                None
+            };
+            drop(guard);
+            if let Some(mut raw) = raw_opt {
+                if !is_headless_tab {
+                    enrich_headed_raw_view(&mut raw, false, is_background, None);
+                }
+                let (formatted, _) =
+                    format_view_opts_async(app, state, skey, owner, &tag, raw, true, true, false)
+                        .await?;
+                merge_object(&mut out, formatted);
+            }
+            return Ok(out);
+        }
+        let mut out = json!({
+            "tabs": compact_tabs(&filtered.tabs),
+            "mode": "dual",
+            "realConnected": real_connected,
+            "headlessRunning": headless_running,
+        });
+        if let Some(inc) = incognito_allowed {
+            out["incognitoAllowed"] = inc;
+        }
+        if let Some(old_q) = filtered.rebound_from {
+            out["reboundFrom"] = json!(old_q);
+        }
+        if filtered.include_all_tabs {
+            out["allTabs"] = json!(compact_tabs(&all_tabs));
+        }
+        return Ok(out);
+    }
+
+    let mut out = json!({
+        "tabs": compact_tabs(&all_tabs),
+        "mode": "dual",
+        "realConnected": real_connected,
+        "headlessRunning": headless_running,
+    });
+    if let Some(inc) = incognito_allowed {
+        out["incognitoAllowed"] = inc;
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3920,7 +4265,12 @@ fn compact_tabs(tabs: &[TabInfo]) -> Vec<Value> {
             } else {
                 t.url.clone()
             };
-            let mut obj = json!({ "tag": t.tag, "title": t.title, "url": url });
+            let mut obj = json!({
+                "tag": t.tag,
+                "engine": if t.tag.starts_with('H') { "headless" } else { "real" },
+                "title": t.title,
+                "url": url,
+            });
             if t.active { obj["active"] = json!(true); }
             if t.incognito { obj["incognito"] = json!(true); }
             if t.loading { obj["loading"] = json!(true); }
@@ -4057,6 +4407,75 @@ mod tests {
         assert!(!key_matches_thread("t10:/repo", "t1"), "t1 must NOT match t10!");
         assert!(!key_matches_thread("ui:t10:/repo:H1", "t1"));
         assert!(!key_matches_thread("owner:/path/containing/t1/sub", "t1"));
+
+        let sep = std::path::MAIN_SEPARATOR;
+        let root_a = format!("data{sep}tool-results{sep}sess-a");
+        let child_a = format!("{root_a}{sep}agents{sep}c1:/repo");
+        let root_ab = format!("data{sep}tool-results{sep}sess-ab:/repo");
+        assert!(key_matches_thread_or_roots(&format!("{root_a}:/repo"), "t1", std::slice::from_ref(&root_a)));
+        assert!(key_matches_thread_or_roots(&child_a, "t1", std::slice::from_ref(&root_a)));
+        assert!(!key_matches_thread_or_roots(&root_ab, "t1", std::slice::from_ref(&root_a)));
+    }
+
+    #[test]
+    fn dual_engine_routing_supports_smart_selection_and_headed_override() {
+        // 1. Switch OFF (pure headed): never uses headless; rejects explicit headless/H* tab.
+        assert_eq!(
+            decide_browser_engine(false, false, true, false, "browser_tabs", Some("list"), None, None, None, false),
+            Ok(EngineRoute::Real)
+        );
+        assert_eq!(
+            decide_browser_engine(false, false, true, false, "browser_tabs", Some("open"), None, None, None, false),
+            Ok(EngineRoute::Real)
+        );
+        assert!(decide_browser_engine(false, false, true, false, "browser_tabs", Some("open"), Some("headless"), None, None, false).is_err());
+        assert!(decide_browser_engine(false, false, true, false, "browser_view", None, None, Some("H1"), None, false).is_err());
+
+        // 2. Switch ON (dual-engine hybrid):
+        // - list returns DualList (merges Real C* + running Headless H* without cold-starting headless).
+        assert_eq!(
+            decide_browser_engine(true, false, true, false, "browser_tabs", Some("list"), None, None, None, false),
+            Ok(EngineRoute::DualList)
+        );
+        // - open defaults to headless on fresh session, real when already bound to C* or headed_locked or explicit mode=real.
+        assert_eq!(
+            decide_browser_engine(true, false, true, false, "browser_tabs", Some("open"), None, None, None, false),
+            Ok(EngineRoute::Headless)
+        );
+        assert_eq!(
+            decide_browser_engine(true, false, true, false, "browser_tabs", Some("open"), None, None, Some("C3-abc"), false),
+            Ok(EngineRoute::Real)
+        );
+        assert_eq!(
+            decide_browser_engine(true, true, true, true, "browser_tabs", Some("open"), None, None, Some("H1"), false),
+            Ok(EngineRoute::Real)
+        );
+        assert_eq!(
+            decide_browser_engine(true, false, true, true, "browser_tabs", Some("open"), Some("real"), None, Some("H1"), false),
+            Ok(EngineRoute::Real)
+        );
+        // - explicit tab prefix always wins.
+        assert_eq!(
+            decide_browser_engine(true, false, true, true, "browser_view", None, None, Some("C5-xyz"), Some("H1"), false),
+            Ok(EngineRoute::Real)
+        );
+        assert_eq!(
+            decide_browser_engine(true, true, true, true, "browser_view", None, None, Some("H2"), Some("C5-xyz"), false),
+            Ok(EngineRoute::Headless)
+        );
+        // - bound tab affinity keeps real Chrome after switching control.
+        assert_eq!(
+            decide_browser_engine(true, true, true, true, "browser_act", None, None, None, Some("C9-xyz"), false),
+            Ok(EngineRoute::Real)
+        );
+        // - view with no bound tab while real Chrome is connected and headless isn't running routes to Real.
+        assert_eq!(
+            decide_browser_engine(true, false, true, false, "browser_view", None, None, None, None, false),
+            Ok(EngineRoute::Real)
+        );
+        // - conflicting mode and tab prefix is rejected cleanly.
+        assert!(decide_browser_engine(true, false, true, true, "browser_tabs", Some("switch"), Some("real"), Some("H1"), None, false).is_err());
+        assert!(decide_browser_engine(true, false, true, true, "browser_tabs", Some("switch"), Some("headless"), Some("C1-x"), None, false).is_err());
     }
 
     #[test]

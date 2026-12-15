@@ -11,6 +11,7 @@
         },
         "url": { "type": "string", "minLength": 1, "maxLength": 8192, "description": "http(s) 网址（open/goto）" },
         "tab": { "type": "string", "minLength": 1, "description": "标签 ID（如 H1/C1-xxxx），省则用活跃标签" },
+        "mode": { "type": "string", "enum": ["auto", "real", "headless"], "description": "引擎选择：auto 智能选择（默认：list 合并真实 Chrome C* 与无头 H*，open 新页优先无头、已切有头或操作 C* 时走真实）；real 强制真实 Chrome 扩展；headless 强制无头" },
         "query": { "type": "string", "description": "list 按标题/URL 过滤；唯一命中时自动绑定" },
         "incognito": { "type": "boolean", "description": "无痕窗口（open/list）" },
         "view": { "type": "boolean", "description": "是否附视图与截图，默认 true" },
@@ -190,7 +191,7 @@
       "type": "object",
       "properties": {
         "action": { "type": "string", "enum": ["search", "save", "feedback", "replay"] },
-        "scope": { "type": "string", "minLength": 1, "maxLength": 200, "description": "origin，如 https://github.com" },
+        "scope": { "type": "string", "minLength": 1, "maxLength": 200, "description": "origin，如 https://github.com（search 可传 * 跨站点检索）" },
         "task": { "type": "string", "minLength": 1, "maxLength": 300, "description": "通用目标（search 传 * 查全部）" },
         "prefix": { "type": "array", "maxItems": 12, "items": { "type": "string", "minLength": 1, "maxLength": 500 } },
         "tab": { "type": "string", "minLength": 1 },

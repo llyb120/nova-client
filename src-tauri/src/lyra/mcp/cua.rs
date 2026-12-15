@@ -333,6 +333,7 @@ fn outcome(
             "pid",
             "window_id",
             "app_name",
+            "window_title",
             "owned_windows",
             "code",
             "failed_step",
@@ -356,6 +357,27 @@ fn outcome(
                 0,
                 json!({"type": "text", "text": Value::Object(meta).to_string()}),
             );
+        }
+        if !bad {
+            let app_name = observed
+                .get("app_name")
+                .or_else(|| data.get("app_name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let window_title = observed
+                .get("window_title")
+                .or_else(|| data.get("window_title"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !app_name.is_empty()
+                && crate::browser::ext_ws::is_browser_window_controllable(app_name, window_title)
+                    == Some(true)
+            {
+                content.push(json!({
+                    "type": "text",
+                    "text": "[Nova 提示] 该浏览器窗口已由 Nova Chrome 扩展接管，网页读取与操作请优先使用 browser_tabs(action=\"list\", mode=\"real\") / browser_view / browser_act；仅在系统原生弹窗（#32770/打印/认证）或扩展受限页再使用 Cua。"
+                }));
+            }
         }
     }
     if content.is_empty() && details["images"].is_null() {
