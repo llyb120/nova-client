@@ -217,10 +217,6 @@ function PaneColumnItem(props: {
           />
         </header>
 
-        <Show when={activeThreadId() && !isPendingThreadId(activeThreadId())}>
-          <StageRail threadId={activeThreadId()} horizontal columnId={props.columnId} />
-        </Show>
-
         <div
           class={["pane-body", { "has-drop-zone": dropZone() !== null }]}
           onDragOver={handleBodyDragOver}
@@ -250,6 +246,10 @@ function PaneColumnItem(props: {
                 </Show>
               </Show>
             )}
+          </Show>
+
+          <Show when={activeThreadId() && !isPendingThreadId(activeThreadId())}>
+            <StageRail threadId={activeThreadId()} columnId={props.columnId} />
           </Show>
 
           {/* 严格仅左右/居中 3 区落点提示（禁止上下横向分屏） */}
