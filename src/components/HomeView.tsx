@@ -67,6 +67,7 @@ import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
 import { TypewriterText } from "./TypewriterText";
 
 const FateHome = lazy(() => import("./fate/FateHome"));
+const Shinjuku = lazy(() => import("./shinjuku/Shinjuku"));
 
 const LAST_NEW_THREAD_PROJECT_KEY = "fd:lastNewThreadProject";
 const AUTO_MODE_KEY = "fd:newThreadAutoMode";
@@ -943,7 +944,19 @@ export function HomeView() {
       <Show when={isSteinsTheme(state.theme)}><SteinsArt /></Show>
       <Show when={isFateTheme(state.theme)}><Loading><FateHome hasRecent={recent().length > 0} /></Loading></Show>
       <div class="home-center">
-        <Show when={!isFateTheme(state.theme)}>
+        <Show when={state.theme === "shinjuku"}>
+          <Loading>
+            <Shinjuku
+              agentKind={terminalPreset()?.mode ?? agentKind()}
+              model={terminalPreset()?.model ?? model()}
+              peer={effectiveRoaming() ? roamPeerToken() : undefined}
+              automatic={auto()}
+              disabled={busy()}
+              onPick={simpleMode() || auto() || terminalTargetId() !== undefined ? undefined : pickModel}
+            />
+          </Loading>
+        </Show>
+        <Show when={!isFateTheme(state.theme) && state.theme !== "shinjuku"}>
         <header class="home-intro">
           <Show when={!isSteinsTheme(state.theme)} fallback={<SteinsIntro />}>
             <div class="home-theme-row">

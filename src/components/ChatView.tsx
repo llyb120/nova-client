@@ -59,6 +59,7 @@ function fmtSessionCost(n: number, incomplete = false, precisionRef = n): string
 }
 
 const FateHeader = lazy(() => import("./fate/FateHeader"));
+const Shinjuku = lazy(() => import("./shinjuku/Shinjuku"));
 
 export interface ChatViewProps {
   threadId?: string;
@@ -679,6 +680,18 @@ export function ChatView(props: ChatViewProps = {}) {
       <div class="chat-shell">
         <div class="chat-primary">
           <Show when={isSteinsTheme(state.theme)}><SteinsChatHeader /></Show>
+          <Show when={state.theme === "shinjuku"}>
+            <Loading>
+              <Shinjuku
+                thread={threadId()}
+                agentKind={view.agentKind()}
+                model={view.model() || currentMeta()?.model || ""}
+                peer={roamingRole() === "guest" ? view.roamingPeer() : undefined}
+                running={isRunning()}
+                focused={isFocused()}
+              />
+            </Loading>
+          </Show>
           <Show when={isFateTheme(state.theme)}>
             <Loading>
               <FateHeader threadId={threadId() || undefined} title={view.title() || currentMeta()?.title || undefined} />

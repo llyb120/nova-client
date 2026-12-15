@@ -67,6 +67,9 @@
 :root[data-theme="fate-archer"] .workspace-terminal-surface {
   --term-bg:#151014; --term-surface-bg:rgba(21, 16, 20, 0.94); --term-fg:#fff3df; --term-ime-bg:#42272a;
 }
+:root[data-theme="shinjuku"] .workspace-terminal-surface {
+  --term-bg:#0b0d15; --term-surface-bg:rgba(11, 13, 21, 0.86); --term-fg:#f4f3fa; --term-ime-bg:#232e45;
+}
 :root[data-theme="steins-alpha"] .workspace-terminal-surface {
   --term-bg:#fcf5eb; --term-surface-bg:rgba(252, 245, 235, 0.94); --term-fg:#382422; --term-ime-bg:#f2e2d5;
   color-scheme:light;

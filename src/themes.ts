@@ -17,6 +17,7 @@ export type ThemePref =
   | "haibara-light"
   | "fate-saber"
   | "fate-archer"
+  | "shinjuku"
   | SteinsTheme;
 
 export const STEINS_TITLES = {
@@ -35,7 +36,7 @@ export interface ThemeMeta {
 }
 
 export interface ThemeSeries {
-  id: "classic" | "xuandi" | "zhaolie" | "natsume" | "conan" | "steins" | "fate";
+  id: "classic" | "xuandi" | "zhaolie" | "natsume" | "conan" | "steins" | "fate" | "shinjuku";
   title: string;
   note: string;
   themeIds: readonly ThemePref[];
@@ -144,6 +145,7 @@ export const THEMES: readonly ThemeMeta[] = [
   steinsMeta("steins-gate", "dark", "STEINS GATE", "二重奏"),
   { id: "fate-saber", mode: "light", title: "Saber · 遥远的理想乡", eyebrow: "AVALON", shortLabel: "Saber" },
   { id: "fate-archer", mode: "dark", title: "Archer · 无限剑制", eyebrow: "UNLIMITED BLADE WORKS", shortLabel: "Archer" },
+  { id: "shinjuku", mode: "dark", title: "算力回战 · 新宿决战", eyebrow: "SHINJUKU", shortLabel: "算力回战" },
 ];
 
 /** 外观页只选择系列。首页展示 themeIds，隐藏世界线仅通过变动率仪进入。 */
@@ -190,6 +192,12 @@ export const THEME_SERIES: readonly ThemeSeries[] = [
     title: "Fate/stay night",
     note: "Saber · Archer",
     themeIds: ["fate-saber", "fate-archer"],
+  },
+  {
+    id: "shinjuku",
+    title: "算力回战",
+    note: "新宿决战 · 随模型切换",
+    themeIds: ["shinjuku"],
   },
 ];
 
