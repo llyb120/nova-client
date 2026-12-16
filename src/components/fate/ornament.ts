@@ -1,3 +1,4 @@
+import { portrait } from "./portrait";
 import type { Painter } from "./motion";
 
 type Context = CanvasRenderingContext2D;
@@ -115,7 +116,21 @@ function swallow(ctx: Context, t: number, w: number, h: number) {
   ctx.restore();
 }
 
-export function ornament(ctx: Context, scene: "gilgamesh" | "assassin", poem: HTMLElement): Painter {
+// Hold the air and the cloth for the instant before the three cuts, then
+// continue from the same pose. Integrate the eased speed to avoid a time jump.
+export function windTime(t: number) {
+  const phase = t % 8;
+  const start = Math.floor(t / 8) * 7.31;
+  if (phase < .15) return start + phase - phase * phase / .3;
+  if (phase < .64) return start + .075;
+  if (phase < .89) return start + .075 + (phase - .64) ** 2 / .5;
+  return start + phase - .69;
+}
+
+export function ornament(
+  ctx: Context, scene: "gilgamesh" | "assassin", poem: HTMLElement, art: HTMLImageElement, signal: AbortSignal,
+): Painter {
+  const drawPortrait = portrait(art, scene, signal);
   const gold = scene === "gilgamesh";
   const dial = gold ? sunDial() : null;
   let cx = 0, cy = 0, radius = 0;
@@ -127,7 +142,9 @@ export function ornament(ctx: Context, scene: "gilgamesh" | "assassin", poem: HT
       cy = poem.offsetTop + (poem.offsetHeight + padding) / 2;
       radius = .44 * Math.min(poem.offsetWidth, poem.offsetHeight - padding);
     },
-    paint(t, w, h) {
+    paint(clock, w, h) {
+      const t = gold ? clock : windTime(clock);
+      drawPortrait(t);
       ctx.clearRect(0, 0, w, h);
       const count = Math.min(gold ? 96 : 35, Math.ceil(w / (gold ? 12 : 32)));
       ctx.save();
@@ -161,7 +178,7 @@ export function ornament(ctx: Context, scene: "gilgamesh" | "assassin", poem: HT
         ctx.restore();
       }
       if (dial) dial(ctx, t, cx, cy, radius);
-      else swallow(ctx, t, w, h);
+      else swallow(ctx, clock, w, h);
       ctx.restore();
     },
   };

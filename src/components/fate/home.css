@@ -69,7 +69,7 @@
 .fate-film,
 .fate-veil,
 .fate-weather,
-.fate-art,
+:is(.fate-art, .fate-portrait),
 .fate-cloth,
 .fate-cloth canvas {
   position: absolute;
@@ -79,7 +79,7 @@
   inset: 0 0 -14%;
   overflow: hidden;
 }
-.fate-art {
+:is(.fate-art, .fate-portrait) {
   top: 0;
   right: 0;
   width: min(100%, 203cqh);
@@ -270,7 +270,7 @@
   background: linear-gradient(110deg, #68350d, #3a1d0c 58%, #663614);
   box-shadow: inset 0 0 0 1px #cd902f, inset 0 1px 4px #ffe08d5e;
 }
-.fate-home[data-scene="gilgamesh"] .fate-art {
+.fate-home[data-scene="gilgamesh"] :is(.fate-art, .fate-portrait) {
   object-position: 60% 26%;
 }
 .fate-home[data-scene="gilgamesh"] .fate-veil {
@@ -332,7 +332,7 @@
   0%, 12% { background-position: 115% 50%, center; }
   45%, 100% { background-position: -15% 50%, center; }
 }
-.fate-home[data-scene="assassin"] .fate-art {
+.fate-home[data-scene="assassin"] :is(.fate-art, .fate-portrait) {
   object-position: 67% 18%;
 }
 .fate-home[data-scene="assassin"] .fate-veil {
@@ -419,7 +419,7 @@
   .fate-home:not(.fate-gallery) .fate-film {
     inset: 0 0 47%;
   }
-  .fate-home:not(.fate-gallery) .fate-art {
+  .fate-home:not(.fate-gallery) :is(.fate-art, .fate-portrait) {
     object-position: var(--crop) 0%;
     width: 100%;
     mask-image: linear-gradient(black 75%, transparent);
@@ -450,7 +450,7 @@
   .fate-home[data-scene="gilgamesh"]:not(.fate-gallery) .fate-film {
     inset: 0;
   }
-  .fate-home[data-scene="gilgamesh"]:not(.fate-gallery) .fate-art {
+  .fate-home[data-scene="gilgamesh"]:not(.fate-gallery) :is(.fate-art, .fate-portrait) {
     height: 53%;
   }
   .fate-home[data-scene="gilgamesh"] .fate-weather {
@@ -512,7 +512,7 @@
   .fate-home:not(.fate-gallery) .fate-film {
     inset: 0 0 -7%;
   }
-  .fate-home:not(.fate-gallery) .fate-art {
+  .fate-home:not(.fate-gallery) :is(.fate-art, .fate-portrait) {
     width: min(94%, 187cqh);
   }
   .fate-home .fate-poem {

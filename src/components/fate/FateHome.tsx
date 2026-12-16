@@ -29,7 +29,8 @@ export default function FateHome(props: { hasRecent: boolean }) {
       const animation = animate(canvas, false, setting, async (ctx, signal) => {
         if (scene.key === "gilgamesh" || scene.key === "assassin") {
           const { ornament } = await import("./ornament");
-          return ornament(ctx, scene.key, poem);
+          if (signal.aborted) return { paint() {} };
+          return ornament(ctx, scene.key, poem, art, signal);
         }
         const plane = { x: 0, y: 0, w: 0, h: 0, scale: 0 };
         const wind = scene.key === "archer" ? await import("./archer") : null;

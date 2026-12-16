@@ -294,6 +294,8 @@ try {
     ['assassin', 'Assassin', '佐佐木小次郎', '一念通神燕返'],
   ]) {
     assert.ok(!fateArt.has(key + '.webp'), 'Fixed scenes must load on demand');
+    const patch = key === 'gilgamesh' ? 'eyelids.webp' : 'gate.webp';
+    assert.ok(!fateArt.has(patch), 'Only fetch the selected portrait layers');
     await input.fill('保留草稿');
     const choice = page.getByRole('button', { name: role + ' · ' + name });
     await choice.click();
@@ -309,10 +311,25 @@ try {
     await input.fill('');
     const effects = enabled => page.waitForFunction(on => {
       const el = document.querySelector('.fate-weather');
-      return el && (on ? el.width > 0 && el.height > 0 : el.width === 0 && el.height === 0);
+      const layers = document.querySelectorAll('.fate-portrait');
+      return el && (on ? el.width > 0 && el.height > 0 && layers.length === 1
+        : el.width === 0 && el.height === 0 && layers.length === 0);
     }, enabled);
     await effects(true);
+    assert.ok(fateArt.has(patch));
     await shot(key);
+    // Sample the breastplate / ponytail independently of the ambient particles.
+    const body = page.locator('.fate-portrait');
+    const [x,y] = key === 'gilgamesh' ? [1150,505] : [1520,352];
+    const sample = await page.waitForFunction(([x,y]) => {
+      const data = document.querySelector('.fate-portrait').getContext('2d').getImageData(x,y,16,16).data;
+      return data.some(Boolean) && data;
+    }, [x,y]);
+    await page.waitForFunction(({x,y,sample}) => {
+      const data = document.querySelector('.fate-portrait').getContext('2d').getImageData(x,y,16,16).data;
+      return data.some((value,i) => value !== sample[i]);
+    }, {x,y,sample});
+    await sample.dispose();
     await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
     await fateMotion.click();
     await effects(false);
@@ -326,6 +343,7 @@ try {
     for (const [width,height] of [[960,600],[640,470],[800,950],[1440,900]]) {
       await page.setViewportSize({width,height});
       await checkActions();
+      assert.deepEqual(await body.boundingBox(), await painting.boundingBox(), 'Portrait follows the painting crop');
       const fit = await page.evaluate(() => {
         const home = document.querySelector('.home').getBoundingClientRect();
         return [...document.querySelectorAll('.fate-controls button, .fate-verse p')].every(el => {
@@ -344,6 +362,7 @@ try {
     await effects(true);
     await page.evaluate(()=>window.test.setHome(false));
     await page.locator('.fate-banner').waitFor();
+    assert.equal(await body.count(),0);
     assert.equal(await page.locator('.fate-banner small').textContent(), role + '  ⁄  ' + name);
     assert.ok(await page.locator('.fate-banner').evaluate((el,k) => el.style.backgroundImage.includes(k + '.webp'), key));
     await shot(key+'-chat');
