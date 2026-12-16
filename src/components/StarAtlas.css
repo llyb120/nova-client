@@ -35,10 +35,11 @@
 :root[data-theme="ink-dark"] .sky-backdrop[data-atlas] { opacity: 1; }
 :root[data-theme="ink-dark"] .home {
   padding-top: max(68px, 5vh);
-  background: radial-gradient(ellipse 40% 55% at 50% 51%, #09111dea 10%, #0a1320bb 52%, transparent);
+  isolation: isolate;
 }
 
 .atlas-intro {
+  position: relative;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -84,6 +85,11 @@
   color: #111b28;
   box-shadow: inset 0 1px #fff7df88, 0 3px 12px #04080f66;
 }
+:root[data-theme="ink-dark"] .recent {
+  background: #09111ee8;
+  box-shadow: 0 0 28px 12px #09111ee8;
+  border-radius: 10px;
+}
 :root[data-theme="ink-dark"] .recent-label::before {
   content: "";
   width: 6px;
@@ -101,6 +107,8 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .atlas-pole { animation: atlas-pulse 5.5s ease-in-out infinite; }
+  .atlas-outline { animation: atlas-reveal .22s ease-out; }
+  @keyframes atlas-reveal { from { opacity: 0; } }
   @keyframes atlas-pulse { 50% { opacity: .57; } }
 }
 @media (max-height: 740px) {
@@ -121,37 +129,119 @@
   :root[data-theme="ink-dark"] .recent-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-/* 只有星点附近接收悬停，窗口拖动时仍使用上一帧，停手后再同步位置。 */
-.atlas-stars {
-  position: fixed;
+/* 文字的遮光跟随标题，进入观星后整幅天空原位露出。 */
+.atlas-intro::before {
+  content: "";
+  position: absolute;
+  inset: -50% 5% -62%;
+  background: radial-gradient(ellipse, #08101dfc 18%, #09101ee6 39%, transparent 72%);
+  pointer-events: none;
+  z-index: -1;
+}
+.atlas-view {
+  position: absolute;
   inset: 0;
+  color: var(--atlas-brass);
+}
+.atlas-view.is-open ~ .home-center {
+  visibility: hidden;
   pointer-events: none;
 }
-.atlas-star {
+.atlas-field {
   position: absolute;
-  transform: translate(-50%, -50%);
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
+  inset: 0;
+  background: radial-gradient(ellipse at center, #09122177 0%, #0a132127 43%, transparent 71%);
 }
-@media (hover: hover) {
-  :root:not(.is-window-resizing) .atlas-star { pointer-events: auto; }
-  .atlas-star:hover {
-    outline: 1px solid var(--atlas-brass);
-    outline-offset: 3px;
-    box-shadow: 0 0 16px #f1ca7645;
-  }
-  .atlas-star:hover::after {
-    content: attr(data-name);
-    position: absolute;
-    left: 50%;
-    bottom: 26px;
-    transform: translateX(-50%);
-    color: #ffe5b2;
-    font: 13px/1.5 "Songti SC", "Noto Serif CJK SC", "SimSun", serif;
-    letter-spacing: .16em;
-    white-space: nowrap;
-    text-shadow: 0 1px 4px #07101e, 0 0 8px #07101e;
-    pointer-events: none;
-  }
+.atlas-view.is-open .atlas-field { background: transparent; }
+.atlas-toggle {
+  position: absolute;
+  top: 18px;
+  left: 24px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 14px;
+  gap: 8px;
+  border-radius: 18px;
+  border: 1px solid #d9bc8340;
+  background: #0b1421df;
+  color: #e4cea6;
+  font-size: 12px;
+}
+.atlas-toggle:hover { border-color: #d9bc8399; background: #192333; }
+.atlas-toggle time {
+  padding-left: 10px;
+  margin-left: 2px;
+  border-left: 1px solid #d9bc8340;
+  font: 11px var(--mono);
+  color: var(--text-dim);
+}
+.atlas-coordinates {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  white-space: nowrap;
+  padding: 10px 18px;
+  border-radius: 24px;
+  background: #07101de6;
+  border: 1px solid var(--border);
+  color: #b3c2d4;
+  font: 11px var(--mono);
+  pointer-events: none;
+}
+.atlas-coordinates span:first-child {
+  font: 13px "Songti SC", "Noto Serif CJK SC", "SimSun", serif;
+  letter-spacing: 2px;
+  color: var(--atlas-brass);
+}
+.atlas-outline {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: .85;
+}
+.atlas-target {
+  position: fixed;
+  pointer-events: none;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--atlas-brass);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 15px #f1ca7635;
+}
+.atlas-caption {
+  position: absolute;
+  left: 30px;
+  transform: translateY(calc(11px - 50%));
+  padding: 4px 8px;
+  background: #07101de8;
+  border-radius: 5px;
+  font: 14px/1.5 "Songti SC", "Noto Serif CJK SC", "SimSun", serif;
+  color: #ffe5b2;
+  letter-spacing: .1em;
+  white-space: nowrap;
+}
+.atlas-caption.on-left { right: 30px; left: auto; }
+.atlas-caption small {
+  color: #afc0d6;
+  letter-spacing: normal;
+  font: 11px var(--mono);
+  margin-left: 9px;
+}
+.is-window-resizing .atlas-target { display: none; }
+@media (max-height: 740px) {
+  .atlas-toggle { top: 10px; left: 16px; height: 33px; }
+}
+@media (max-width: 600px) {
+  .atlas-toggle { left: 12px; padding-inline: 9px; gap: 3px; }
+  .atlas-toggle time, .atlas-coordinates span:last-child { display: none; }
+  .atlas-coordinates { gap: 10px; }
 }

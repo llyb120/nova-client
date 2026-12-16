@@ -1,7 +1,12 @@
-import { onSettled } from "solid-js";
+import { createSignal, onSettled } from "solid-js";
 import { readBackdropTheme, resolveCanvasBackdropSurface, STAR_MAP_UPDATE_MS } from "../canvasTranscript/base";
+import type { SkyFrame } from "../canvasTranscript/starMap";
 import { mountZhaolieBackdrop } from "../zhaolieBackdrop";
 import { isWindowResizing, WINDOW_RESIZE_SETTLE_MS } from "../windowResize";
+
+// 每扇窗口只有一个天空背景。首页只消费实际贴到屏幕上的那一帧。
+const [visibleSky, setVisibleSky] = createSignal<SkyFrame>();
+export { visibleSky };
 
 /**
  * 全局星野背景：整扇窗口只有这一张画布，压在应用层之下，侧栏（历史会话）也能透出银河。
@@ -18,14 +23,17 @@ export function SkyBackdrop(props: { atlas?: boolean }) {
     const paint = () => {
       if (disposed || document.hidden || isWindowResizing()) return;
       const activeTheme = document.documentElement.dataset.theme;
-      if (activeTheme && activeTheme !== "ink-dark") return;
+      if (activeTheme && activeTheme !== "ink-dark") {
+        setVisibleSky(undefined);
+        return;
+      }
       const canvas = canvasEl;
       const atlas = canvas.hasAttribute("data-atlas");
       const w = window.innerWidth;
       const h = window.innerHeight;
       if (!w || !h) return;
       // 先在离屏构建好目标位图，再原子调整 canvas 尺寸并立即 drawImage，避免尺寸变更瞬间黑闪。
-      const { surface, pixelW, pixelH, dpr } = resolveCanvasBackdropSurface(
+      const { surface, sky, pixelW, pixelH, dpr } = resolveCanvasBackdropSurface(
         w,
         h,
         { ...readBackdropTheme(), atlas },
@@ -42,6 +50,7 @@ export function SkyBackdrop(props: { atlas?: boolean }) {
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.drawImage(surface, 0, 0, pixelW, pixelH, 0, 0, w, h);
+      setVisibleSky(sky);
     };
     paint();
     // 拖动窗口时先让 CSS 拉伸旧位图，停手后再按新尺寸重绘一次，避免连续重建整幅星图。
@@ -63,6 +72,7 @@ export function SkyBackdrop(props: { atlas?: boolean }) {
     }, STAR_MAP_UPDATE_MS);
     return () => {
       disposed = true;
+      setVisibleSky(undefined);
       disposeZhaolie();
       if (resizeTimer !== undefined) window.clearTimeout(resizeTimer);
       window.removeEventListener("resize", onResize);

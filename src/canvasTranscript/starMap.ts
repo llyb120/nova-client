@@ -1,189 +1,42 @@
 import type { BackdropTheme } from "./base";
+import catalog from "./skyCatalog.json";
 
 /**
- * 星图背景：按当前时间（格林尼治恒星时）旋转天球，绘制接近真实星空的效果。
- *
- * 真实感来自三个层次：
- * 1. 星光不是实心圆点——每颗星由「光晕 + 亮核 + 微弱十字芒」的离屏精灵合成，
- *    按星等以多尺度叠加（模拟大气弥散），并按温度上色（蓝白/白/暖黄）。
- * 2. 银河不是几条光带——沿银道面撒数百个大小不一、色温不同、明暗不一的星团，
- *    叠加出云气般的银河，银心方向（人马座）最亮最宽。
- * 3. 会话使用整片天空的实时投影；首页另取几幅局部投影，错开中央工作区。
- *
- * 绘制在会话背景缓存层（文字之下），投影为以当前子午线为中心的球面立体投影
- * （约 160° 广角视场），星空随真实时间自东向西漂移。
+ * 首页和会话共用原版的恒星时和球面立体投影。亮星、暗星、连线、赤道网格和鼠标
+ * 命中位置均由同一时刻的天球坐标得到。只有银河云气使用程序纹理。
  */
-
 const D2R = Math.PI / 180;
 const ATLAS_RAIL = 52;
 const ATLAS_TITLE = 44;
+const CENTER_DEC = 18;
 
-/* ===== 天体坐标数据 ===== */
+interface SkyFigure { name: string; path: string }
 
-interface Star {
-  name?: string;
-  ra: number; // 赤经，小时
-  dec: number; // 赤纬，度
-  mag: number; // 视星等
-}
-
-interface Constellation {
-  /** 中文名 */
+export interface SkyStar {
+  x: number;
+  y: number;
   name: string;
-  /** 名称标注锚点（放在星群附近的空白处） */
-  label: { ra: number; dec: number };
-  stars: Star[];
-  lines: Array<[number, number]>;
+  mag: number;
+  figure?: SkyFigure;
 }
 
-/** J2000 近似坐标，只取构成星座形状的亮星 */
-const CONSTELLATIONS: Constellation[] = [
-  {
-    // 北斗七星（大熊座）
-    name: "北斗七星",
-    label: { ra: 12.2, dec: 51.5 },
-    stars: [
-      { ra: 11.06, dec: 61.75, mag: 1.8, name: "天枢" }, // Dubhe
-      { ra: 11.03, dec: 56.38, mag: 2.4, name: "天璇" }, // Merak
-      { ra: 11.9, dec: 53.69, mag: 2.4, name: "天玑" }, // Phecda
-      { ra: 12.26, dec: 57.03, mag: 3.3, name: "天权" }, // Megrez
-      { ra: 12.9, dec: 55.96, mag: 1.8, name: "玉衡" }, // Alioth
-      { ra: 13.42, dec: 54.93, mag: 2.2, name: "开阳" }, // Mizar
-      { ra: 13.79, dec: 49.31, mag: 1.9, name: "摇光" }, // Alkaid
-    ],
-    lines: [
-      [0, 1], [1, 2], [2, 3], [3, 0], [3, 4], [4, 5], [5, 6],
-    ],
-  },
-  {
-    // 仙后座（W 形）
-    name: "仙后座",
-    label: { ra: 1.05, dec: 64.5 },
-    stars: [
-      { ra: 0.15, dec: 59.15, mag: 2.3, name: "王良一" }, // Caph
-      { ra: 0.68, dec: 56.54, mag: 2.2, name: "王良四" }, // Schedar
-      { ra: 0.95, dec: 60.72, mag: 2.5, name: "策" }, // Gamma Cas
-      { ra: 1.43, dec: 60.24, mag: 2.7, name: "阁道三" }, // Ruchbah
-      { ra: 1.91, dec: 63.67, mag: 3.4, name: "阁道二" }, // Segin
-    ],
-    lines: [
-      [0, 1], [1, 2], [2, 3], [3, 4],
-    ],
-  },
-  {
-    // 猎户座
-    name: "猎户座",
-    label: { ra: 5.55, dec: 3.6 },
-    stars: [
-      { ra: 5.92, dec: 7.41, mag: 0.4, name: "参宿四" }, // Betelgeuse（红超巨星）
-      { ra: 5.42, dec: 6.35, mag: 1.6, name: "参宿五" }, // Bellatrix
-      { ra: 5.68, dec: -1.94, mag: 1.7, name: "参宿一" }, // Alnitak
-      { ra: 5.6, dec: -1.2, mag: 1.7, name: "参宿二" }, // Alnilam
-      { ra: 5.53, dec: -0.3, mag: 2.2, name: "参宿三" }, // Mintaka
-      { ra: 5.8, dec: -9.67, mag: 2.1, name: "参宿六" }, // Saiph
-      { ra: 5.24, dec: -8.2, mag: 0.1, name: "参宿七" }, // Rigel
-    ],
-    lines: [
-      [0, 1], [0, 2], [1, 4], [2, 3], [3, 4], [2, 5], [4, 6], [5, 6],
-    ],
-  },
-  {
-    // 天鹅座（北十字）
-    name: "天鹅座",
-    label: { ra: 20.25, dec: 47.6 },
-    stars: [
-      { ra: 20.69, dec: 45.28, mag: 1.3, name: "天津四" }, // Deneb
-      { ra: 20.62, dec: 40.26, mag: 2.2, name: "天津一" }, // Sadr
-      { ra: 19.75, dec: 45.13, mag: 2.9, name: "天津二" }, // δ Cyg
-      { ra: 20.77, dec: 33.97, mag: 2.5, name: "天津九" }, // ε Cyg
-      { ra: 19.51, dec: 27.96, mag: 3.1, name: "辇道增七" }, // Albireo
-    ],
-    lines: [
-      [0, 1], [1, 2], [1, 3], [1, 4],
-    ],
-  },
-  {
-    // 天蝎座
-    name: "天蝎座",
-    label: { ra: 16.35, dec: -21.3 },
-    stars: [
-      { ra: 16.09, dec: -19.81, mag: 2.6 }, // 房宿三 β Sco
-      { ra: 16.0, dec: -22.62, mag: 2.3 }, // 房宿四 Dschubba
-      { ra: 15.98, dec: -26.11, mag: 2.9 }, // 房宿一 π Sco
-      { ra: 16.35, dec: -25.59, mag: 2.9 }, // 心宿一 σ Sco
-      { ra: 16.49, dec: -26.43, mag: 1.1 }, // 心宿二 Antares（红超巨星）
-      { ra: 16.6, dec: -28.22, mag: 2.8 }, // 心宿三 τ Sco
-      { ra: 16.84, dec: -34.29, mag: 2.3 }, // 尾宿二 ε Sco
-      { ra: 17.56, dec: -37.1, mag: 1.6 }, // 尾宿八 Shaula
-      { ra: 17.51, dec: -37.3, mag: 2.7 }, // 尾宿九 Lesath
-    ],
-    lines: [
-      [0, 1], [1, 2], [1, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8],
-    ],
-  },
-  {
-    // 狮子座（镰刀 + 三角）
-    name: "狮子座",
-    label: { ra: 10.55, dec: 27.8 },
-    stars: [
-      { ra: 9.76, dec: 23.77, mag: 3.0 }, // 轩辕九 ε Leo
-      { ra: 9.88, dec: 26.01, mag: 3.9 }, // 轩辕十 μ Leo
-      { ra: 10.22, dec: 23.42, mag: 3.4 }, // 轩辕十一 ζ Leo
-      { ra: 10.33, dec: 19.84, mag: 2.1 }, // 轩辕十二 Algieba
-      { ra: 10.14, dec: 11.97, mag: 1.4 }, // 轩辕十四 Regulus
-      { ra: 11.24, dec: 15.43, mag: 3.3 }, // 西次相 θ Leo
-      { ra: 11.24, dec: 20.53, mag: 2.6 }, // 西上相 Zosma
-      { ra: 11.82, dec: 14.57, mag: 2.1 }, // 五帝座一 Denebola
-    ],
-    lines: [
-      [0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 5],
-    ],
-  },
-  {
-    // 天琴座
-    name: "天琴座",
-    label: { ra: 18.55, dec: 41.5 },
-    stars: [
-      { ra: 18.62, dec: 38.78, mag: 0.0 }, // 织女星 Vega
-      { ra: 18.74, dec: 33.67, mag: 4.0 }, // 织女二 ε Lyr
-      { ra: 18.75, dec: 37.61, mag: 4.3 }, // 织女一 ζ Lyr
-      { ra: 18.83, dec: 33.36, mag: 3.5 }, // 渐台二 Sheliak
-      { ra: 18.98, dec: 32.69, mag: 3.2 }, // 渐台三 Sulafat
-    ],
-    lines: [
-      [0, 2], [2, 4], [4, 3], [3, 1], [1, 2],
-    ],
-  },
-  {
-    // 天鹰座
-    name: "天鹰座",
-    label: { ra: 19.9, dec: 12.8 },
-    stars: [
-      { ra: 19.85, dec: 8.87, mag: 0.8 }, // 牛郎星 Altair
-      { ra: 19.77, dec: 10.61, mag: 2.7 }, // 河鼓三 Tarazed
-      { ra: 19.92, dec: 6.41, mag: 3.7 }, // 河鼓一 Alshain
-    ],
-    lines: [
-      [1, 0], [0, 2],
-    ],
-  },
-  {
-    // 南十字座
-    name: "南十字座",
-    label: { ra: 12.45, dec: -55 },
-    stars: [
-      { ra: 12.44, dec: -63.1, mag: 0.8 }, // 十字架二 α Cru
-      { ra: 12.79, dec: -59.69, mag: 1.3 }, // 十字架三 β Cru
-      { ra: 12.52, dec: -57.11, mag: 1.6 }, // 十字架一 γ Cru
-      { ra: 12.25, dec: -58.75, mag: 2.8 }, // 十字架四 δ Cru
-    ],
-    lines: [
-      [0, 2], [1, 3],
-    ],
-  },
-];
+export interface SkyFrame {
+  time: number;
+  centerHours: number;
+  centerDec: number;
+  stars: SkyStar[];
+}
 
-const POLARIS: Star = { ra: 2.53, dec: 89.26, mag: 2.0 };
+// 离线 J2000 星表，数据源及再生成步骤见 scripts/build-star-catalog.mjs。
+// 赤经以经度保存，色指数以 0.1 为单位。没有测光数据的折点只连线，不画星。
+type Entry = [number, number, number | null, number, string?];
+const STARS = (catalog.stars as Entry[]).map(([lon, dec, mag, bv, name]) => ({
+  ra: ((lon + 360) % 360) / 15, dec, mag, bv, name,
+}));
+const FIGURES = catalog.figures.map(figure => ({
+  ...figure,
+  ids: [...new Set(figure.paths.flat())],
+})).sort((a, b) => a.rank - b.rank);
 
 /* ===== 伪随机（固定种子，星野可复现） ===== */
 
@@ -283,47 +136,9 @@ const MILKY_CLUMPS: MilkyClump[] = (() => {
   return clumps;
 })();
 
-/**
- * 大裂谷尘埃带的消光权重（0-1）：银心→天鹅一段沿银道的分子云把背后的星光挡掉。
- * 云气层用 destination-out 擦出暗带还不够——那层之上撒的银河带恒星也要同步变稀、
- * 变暗，裂谷才真的"没有星星"，而不是一块贴上去的暗斑。
- */
 function dustCenter(l: number): number {
   return 1.6 * Math.sin(l * D2R * 3) + 0.7 * Math.sin(l * D2R * 11);
 }
-
-function dustLane(l: number, b: number): number {
-  const lw = l > 180 ? l - 360 : l;
-  if (lw < -20 || lw > 95) return 0;
-  const along = Math.min(1, Math.min(lw + 20, 95 - lw) / 15); // 两端收口
-  const center = dustCenter(lw);
-  const width = 1.7 + 0.7 * (1 + Math.sin(lw * D2R * 7));
-  const main = Math.exp(-(((b - center) / width) ** 2));
-  const branch = 0.55 * Math.exp(-(((b - center - 4.5) / 1.6) ** 2));
-  return along * Math.max(main, branch);
-}
-
-/** 银河带里的星场增强：沿银道多撒暗星，让"银河由无数恒星组成"的感觉出来 */
-const MILKY_STARS: Star[] = (() => {
-  const rand = mulberry32(778899);
-  const stars: Star[] = [];
-  const gauss = () => {
-    const u = Math.max(rand(), 1e-9);
-    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * rand());
-  };
-  for (let attempt = 0; stars.length < 1800 && attempt < 9000; attempt++) {
-    const l = rand() * 360;
-    const width = 7 + 6 * Math.exp(-((dlFromCore(l) / 55) ** 2));
-    const b = gauss() * width * 0.8;
-    if (Math.abs(b) > width * 2) continue;
-    const dust = dustLane(l, b);
-    // 尘埃越厚恒星越暗，并按概率直接省掉一部分，接近真实星野的疏密不均。
-    if (dust > 0.45 && rand() < dust) continue;
-    const eq = galacticToEquatorial(l, b);
-    stars.push({ ra: eq.ra, dec: eq.dec, mag: 4.2 + Math.sqrt(rand()) * 2.6 + dust * 1.6 });
-  }
-  return stars;
-})();
 
 /** 银心方向（人马座），银河最亮点的辉光锚点 */
 const GALACTIC_CORE = galacticToEquatorial(0, 0);
@@ -352,21 +167,6 @@ const RIFT_CLUMPS: Array<{ ra: number; dec: number; size: number }> = (() => {
 /** 银河云气低分层复用，避免每 30s 重建分配 */
 let milkyLayer: HTMLCanvasElement | null = null;
 
-/** 全天背景暗星 */
-const FIELD_STARS: Star[] = (() => {
-  const rand = mulberry32(20240521);
-  const stars: Star[] = [];
-  for (let i = 0; i < 1400; i++) {
-    stars.push({
-      ra: rand() * 24,
-      // 等面积采样：赤纬必须按 asin 分布，直接均匀取赤纬会让天球极区在投影里堆成一团。
-      dec: Math.asin(rand() * 2 - 1) / D2R,
-      mag: 3.0 + rand() * 2.6,
-    });
-  }
-  return stars;
-})();
-
 /* ===== 恒星时与投影 ===== */
 
 function siderealDeg(now: number): number {
@@ -386,7 +186,7 @@ interface Projection {
 }
 
 function makeProjection(width: number, height: number, now: number): Projection {
-  const decC = 18 * D2R; // 中心赤纬固定在中北纬天空
+  const decC = CENTER_DEC * D2R; // 中心赤纬固定在中北纬天空
   return {
     cx: width * 0.5,
     cy: height * 0.5,
@@ -408,7 +208,9 @@ function project(p: Projection, star: { ra: number; dec: number }): { x: number;
   const sinD = Math.sin(dec);
   const cosD = Math.cos(dec);
   const denom = 1 + p.sinC * sinD + p.cosC * cosD * Math.cos(dRa);
-  const k = (2 * p.s) / Math.max(denom, 0.02);
+  // 对跖点在投影的无穷远处，不能把它截成画面中心的假星。
+  if (denom < 1e-8) return { x: -1e7, y: -1e7, s: 3 };
+  const k = (2 * p.s) / denom;
   return {
     x: p.cx + k * cosD * Math.sin(dRa),
     y: p.cy - k * (p.cosC * sinD - p.sinC * cosD * Math.cos(dRa)),
@@ -545,8 +347,8 @@ function clumpSpriteFor(level: number): HTMLCanvasElement {
   let s = CLUMP_SPRITES[level];
   if (s) return s;
   // 颜色混合：清透银白 ↔ 冷蓝星云
-  const warm: Rgb = [230, 232, 240];
-  const cool: Rgb = [196, 214, 242];
+  const warm: Rgb = [165, 190, 225];
+  const cool: Rgb = [95, 160, 221];
   const t = level / (CLUMP_COOL_LEVELS - 1);
   s = makeDiscSprite([
     Math.round(warm[0] + (cool[0] - warm[0]) * t),
@@ -594,13 +396,6 @@ function luminanceOf(color: string): number | null {
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
 }
 
-/** 星光色温：随机分配蓝白/白/暖黄，真实星野的颜色分布 */
-function starTint(rand: number): Rgb {
-  if (rand < 0.3) return [198, 214, 255]; // 蓝白（B/A 型）
-  if (rand < 0.62) return [240, 244, 255]; // 白（F/G 型）
-  return [255, 228, 196]; // 暖黄（K/M 型）
-}
-
 /* ===== 主绘制 ===== */
 
 export function paintStarMap(
@@ -609,7 +404,7 @@ export function paintStarMap(
   height: number,
   theme: Pick<BackdropTheme, "bg" | "atlas">,
   now: number,
-): void {
+): SkyFrame | undefined {
   if (width < 80 || height < 80) return;
   const lum = luminanceOf(theme.bg);
   // 仅暗色主题绘制星图：浅色主题直接跳过，零开销也避免任何视觉噪声
@@ -668,247 +463,175 @@ export function paintStarMap(
     m.globalAlpha = 1;
     ctx.save();
     ctx.globalCompositeOperation = "screen";
-    ctx.globalAlpha = theme.atlas ? 0.32 : 0.56;
+    ctx.globalAlpha = theme.atlas ? 0.78 : 0.49;
     ctx.drawImage(milkyLayer, 0, 0, lw, lh, 0, 0, width, height);
     ctx.restore();
   }
 
-  // 亮星带衍射芒、暗星不带；两种各三套色温（精灵缓存见模块级 starSpriteFor）
-  const drawStar = (star: Star, boost = 0) => {
-    const { x, y } = project(proj, star);
-    if (!inView(x, y)) return;
-    // 星等 → 亮度/尺寸：非线性，亮星差异拉开
-    const t = Math.max(0, Math.min(1, (5.6 - star.mag) / 5.6));
-    const size = 3 + 17 * t * t; // 3-20px 的精灵
-    const alpha = Math.min(1, 0.22 + 0.78 * t * t + boost);
-    const bright = star.mag <= 2.3;
-    // 已知红超巨星固定暖色，其余按随机色温
-    const isWarmGiant =
-      Math.abs(star.ra - 5.92) < 0.05 || Math.abs(star.ra - 16.49) < 0.05; // 参宿四 / 心宿二
-    // 色温由天体坐标决定，星星进出视口不会使其他恒星突然变色。
-    const tint = Math.abs(Math.sin(star.ra * 127.1 + star.dec * 311.7) * 43758.5453) % 1;
-    const color: Rgb = isWarmGiant ? [255, 206, 160] : starTint(tint);
-    if (star.mag > 5) {
-      const flux = 10 ** (-0.4 * (star.mag - 5));
-      ctx.globalAlpha = 0.28 * flux;
-      ctx.fillStyle = `rgb(${color.join(",")})`;
-      ctx.fillRect(x - 0.35, y - 0.35, 0.7, 0.7);
-      ctx.globalAlpha = 1;
-      return;
-    }
-    const sprite = starSpriteFor(color, bright);
-    ctx.globalAlpha = alpha;
-    ctx.drawImage(sprite, x - size / 2, y - size / 2, size, size);
-    ctx.globalAlpha = 1;
-  };
+  if (theme.atlas) paintGrid(ctx, proj, width, height);
 
-  // 会话维持原有暗星数量，首页启用完整星场。
-  const fieldCount = theme.atlas ? FIELD_STARS.length : 360;
-  for (let i = 0; i < fieldCount; i++) drawStar(FIELD_STARS[i], theme.atlas ? 0.14 : -0.04);
-  for (const s of MILKY_STARS) drawStar(s);
-
-  if (theme.atlas) {
-    paintAtlas(ctx, width, height, proj.raC);
-    return;
-  }
-
-  // ── 星座连线：极细清透的结构暗示 ────────────────────────────────────────
-  ctx.strokeStyle = "rgba(208,222,248,0.13)";
-  ctx.lineWidth = 0.85;
-  for (const con of CONSTELLATIONS) {
-    const pts = con.stars.map((s) => project(proj, s));
-    ctx.beginPath();
-    for (const [a, b] of con.lines) {
-      const p = pts[a];
-      const q = pts[b];
-      if (!inView(p.x, p.y) && !inView(q.x, q.y)) continue;
-      ctx.moveTo(p.x, p.y);
-      ctx.lineTo(q.x, q.y);
-    }
-    ctx.stroke();
-  }
-
-  // ── 星座主星（压在连线之上）─────────────────────────────────────────────
-  for (const con of CONSTELLATIONS) {
-    for (const s of con.stars) drawStar(s, 0.12);
-  }
-  drawStar(POLARIS, 0.18);
-
-  // ── 星座名称：最后压在所有星点之上，不被云气与亮星盖住 ────────────────
-  {
-    ctx.font =
-      '500 10.5px "Inter Variable","Segoe UI","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif';
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    // 字形下方垫一层紧贴的暗色柔影：银河亮区的雾气冲不淡字，
-    // 又比在整块区域压一层暗板自然。
-    ctx.shadowColor = "rgba(10,12,16,0.9)";
-    ctx.shadowBlur = 5;
-    ctx.fillStyle = "rgba(216,228,250,0.44)";
-    const spaced = ctx as CanvasRenderingContext2D & { letterSpacing?: string };
-    if (spaced.letterSpacing !== undefined) spaced.letterSpacing = "2px";
-    for (const con of CONSTELLATIONS) {
-      const { x, y } = project(proj, con.label);
-      // 会话正文下面只留星点，避免标注与消息文字重叠。
-      if (!inView(x, y) || Math.abs(x - (width + ATLAS_RAIL) / 2) < 484) continue;
-      ctx.fillText(con.name, x, y);
-    }
-    if (spaced.letterSpacing !== undefined) spaced.letterSpacing = "0px";
-    ctx.shadowColor = "transparent";
-    ctx.shadowBlur = 0;
-  }
-}
-
-/** 首页星图。中心是按恒星时转动的 24 小时时环，四周的局部星图单独取景，
- *  保留各自的球面投影和星等差异，让用户编辑草稿时星座和文字始终错开。 */
-function paintAtlas(ctx: CanvasRenderingContext2D, w: number, h: number, sidereal: number) {
-  // 只占用侧栏和标题栏之外的画面；首页中央的列最大宽度为 820px。
-  const width = w - ATLAS_RAIL;
-  const height = h - ATLAS_TITLE;
-  const cx = ATLAS_RAIL + width / 2;
-  const cy = ATLAS_TITLE + height / 2;
-  const r = Math.max(width, height) * .49;
+  // 每颗星每帧只投影一次，包括同时出现在多个星座折线中的公共端点。
+  const points = STARS.map(star => project(proj, star));
   ctx.save();
-  ctx.translate(cx, cy);
-  ctx.lineWidth = .8;
-  ctx.strokeStyle = "rgba(148,188,217,.116)";
-  for (const ratio of [.59, .78, .94, 1, 1.015, 1.22]) {
-    ctx.beginPath();
-    ctx.arc(0, 0, r * ratio, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-  // 指向天极的经线和时环。只旋转刻度位置，时标保持正立。
-  ctx.font = '10px "JetBrains Mono Variable", monospace';
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = "rgba(221,201,164,.54)";
-  ctx.beginPath();
-  for (let i = 0; i < 360; i++) {
-    const a = i * D2R - sidereal;
-    const x = Math.sin(a);
-    const y = -Math.cos(a);
-    const major = i % 15 === 0;
-    const len = major ? 13 : i % 5 === 0 ? 8 : 4;
-    ctx.moveTo(x * (r - len), y * (r - len));
-    ctx.lineTo(x * r, y * r);
-    if (major) {
-      ctx.fillText(`${i / 15}ʰ`, x * (r - 26), y * (r - 26));
+  ctx.lineWidth = .85;
+  const outlines = new Map<number, SkyFigure>();
+  for (const figure of FIGURES) {
+    // 观星时只需高亮这一帧的折线，无需在鼠标移动时重画背景。
+    let pathData = "";
+    ctx.strokeStyle = "#a8cff1";
+    ctx.globalAlpha = (theme.atlas ? 1 : .5) * [0, .37, .21, .11][figure.rank];
+    for (const path of figure.paths) {
+      ctx.beginPath();
+      for (let i = 1; i < path.length; i++) {
+        const a = points[path[i - 1]], b = points[path[i]];
+        if (!inView(a.x, a.y) && !inView(b.x, b.y)) continue;
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        if (theme.atlas) {
+          pathData += `M${a.x.toFixed(1)} ${a.y.toFixed(1)}L${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
+        }
+      }
+      ctx.stroke();
+      // 大熊座第一条路径恰好是北斗七星，单独展示这个常用星群。
+      if (pathData && figure.id === "UMa" && path === figure.paths[0]) {
+        const dipper = { name: "北斗七星", path: pathData };
+        for (const i of path) outlines.set(i, dipper);
+      }
+    }
+    if (pathData) {
+      const outline = { name: figure.name, path: pathData };
+      for (const i of figure.ids) if (!outlines.has(i)) outlines.set(i, outline);
     }
   }
-  ctx.strokeStyle = "rgba(222,195,144,.39)";
-  ctx.stroke();
-  ctx.beginPath();
-  for (let i = 0; i < 24; i++) {
-    const a = i * Math.PI / 12 - sidereal;
-    const x = r * Math.sin(a);
-    const y = -r * Math.cos(a);
-    ctx.moveTo(x * .52, y * .52);
-    ctx.lineTo(x * .94, y * .94);
-    ctx.moveTo(x * 1.015, y * 1.015);
-    ctx.lineTo(x * 1.45, y * 1.45);
+
+  const stars: SkyStar[] = [];
+  for (let i = 0; i < STARS.length; i++) {
+    const { x, y } = points[i];
+    if (!inView(x, y)) continue;
+    const { name, mag, bv } = STARS[i];
+    if (mag === null) continue;
+    const tint = bv < 2 ? 0 : bv < 9 ? 1 : 2;
+    if (mag > 4.2) {
+      // 暗星保留疏密和亮度的差异，避免给数千颗星分别构造渐变。
+      const flux = (6.2 - mag) / 2;
+      ctx.globalAlpha = .22 + .46 * flux;
+      ctx.fillStyle = ["#bcd8fb", "#eff6ff", "#ffe4c3"][tint];
+      const d = .68 + flux * .53;
+      ctx.fillRect(x - d / 2, y - d / 2, d, d);
+    } else {
+      const t = Math.min(1, (4.6 - mag) / 4.8);
+      const r = .7 + t * 1.55;
+      const glow = 3 + 18 * t * t;
+      const sprite = starSpriteFor(STAR_COLORS[tint], mag < 2.3);
+      ctx.globalAlpha = .42 + t * .5;
+      ctx.drawImage(sprite, x - glow, y - glow, glow * 2, glow * 2);
+      ctx.globalAlpha = .55 + t * .45;
+      ctx.fillStyle = ["#d4e9ff", "#f8faff", "#ffdfad"][tint];
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+      if (theme.atlas && (mag < 1 || name === "北极星")) {
+        ctx.globalAlpha = .5;
+        ctx.strokeStyle = "#dfc69b";
+        ctx.beginPath();
+        ctx.arc(x, y, 8, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+    if (theme.atlas && name && x > ATLAS_RAIL && y > ATLAS_TITLE && x < width && y < height) {
+      stars.push({ x, y, name, mag, figure: outlines.get(i) });
+    }
   }
-  ctx.strokeStyle = "rgba(148,188,217,.076)";
-  ctx.stroke();
   ctx.restore();
 
-  for (const plate of atlasLayout(w, h)) drawPlate(ctx, plate);
+  paintLabels(ctx, points, width, height, !!theme.atlas);
+  if (theme.atlas) return { time: now, centerHours: proj.raC / D2R / 15, centerDec: CENTER_DEC, stars };
 }
 
-/** 星点绘制和悬停提示共享同一套像素坐标，不需要在鼠标移动时扫描或重画 Canvas。 */
-export function atlasLayout(w: number, h: number) {
-  const width = w - ATLAS_RAIL;
-  const height = h - ATLAS_TITLE;
-  const margin = (width - 820) / 2;
-  if (margin >= 150 && height >= 520) {
-    const size = Math.min(285, margin * .78, height * .3);
-    const inset = margin * .54;
-    const top = ATLAS_TITLE + height * .255;
-    const bottom = ATLAS_TITLE + height * .71;
-    return [
-      projectPlate("北斗七星", ATLAS_RAIL + inset, top, size, -7),
-      projectPlate("猎户座", w - inset, top + size * .26, size * .88, 18),
-      projectPlate("仙后座", ATLAS_RAIL + inset, bottom, size * .66, -15),
-      projectPlate("天鹅座", w - inset, bottom, size * .75, -20),
-    ];
-  }
-  if (width >= 550 && height >= 400) {
-    // 窄窗不在输入框后画星座，改在字标两侧横排，以给右上角主题切换留出空间。
-    const size = Math.min(180, width * .17, (height - 300) * .39 + 48);
-    const y = ATLAS_TITLE + Math.max(85, Math.min(146, height * .19));
-    return [
-      projectPlate("北斗七星", ATLAS_RAIL + width * .16, y, size, 5, false),
-      projectPlate("仙后座", w - width * .16, y + 5, size * .82, -18, false),
-    ];
-  }
-  return [];
-}
+const STAR_COLORS: Rgb[] = [[152, 199, 255], [219, 235, 255], [255, 202, 133]];
 
-function projectPlate(
-  name: string,
-  cx: number,
-  cy: number,
-  size: number,
-  tilt: number,
-  label = true,
-) {
-  const con = CONSTELLATIONS.find(c => c.name === name)!;
-  const dec = con.label.dec * D2R;
-  const proj = { cx: 0, cy: 0, s: 1, raC: con.label.ra * 15 * D2R, sinC: Math.sin(dec), cosC: Math.cos(dec) };
-  const cos = Math.cos(tilt * D2R), sin = Math.sin(tilt * D2R);
-  const points = con.stars.map(star => {
-    const { x, y } = project(proj, star);
-    return { x: -x * cos - y * sin, y: -x * sin + y * cos, mag: star.mag, name: star.name };
-  });
-  const xs = points.map(p => p.x), ys = points.map(p => p.y);
-  const x0 = Math.min(...xs), y0 = Math.min(...ys);
-  const width = Math.max(...xs) - x0, height = Math.max(...ys) - y0;
-  const scale = size / Math.max(width, height);
-  for (const p of points) {
-    p.x = cx + (p.x - x0 - width / 2) * scale;
-    p.y = cy + (p.y - y0 - height / 2) * scale;
-  }
-  return { points, con, cx, labelY: label ? cy + height * scale / 2 + 27 : null };
-}
-
-function drawPlate(ctx: CanvasRenderingContext2D, plate: ReturnType<typeof projectPlate>) {
-  const { points, con, cx, labelY } = plate;
+/** 曲线与亮星使用同一个投影，金色天赤道上的长刻度间隔一小时赤经。 */
+function paintGrid(ctx: CanvasRenderingContext2D, proj: Projection, w: number, h: number) {
   ctx.save();
+  ctx.lineWidth = .75;
+  ctx.strokeStyle = "rgba(151,193,226,.15)";
+  const trace = (ra: number, dec: number, start: boolean) => {
+    const { x, y } = project(proj, { ra, dec });
+    if (start || x < -30 || x > w + 30 || y < -30 || y > h + 30) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  };
   ctx.beginPath();
-  for (const [i, j] of con.lines) {
-    ctx.moveTo(points[i].x, points[i].y);
-    ctx.lineTo(points[j].x, points[j].y);
+  for (let ra = 0; ra < 24; ra += 2) {
+    for (let dec = -90; dec <= 90; dec += 2) trace(ra, dec, dec === -90);
   }
-  ctx.lineWidth = .85;
-  ctx.strokeStyle = "rgba(162,203,234,.53)";
+  for (let dec = -75; dec <= 75; dec += 15) {
+    if (dec === 0) continue;
+    for (let lon = 0; lon <= 360; lon += 2) trace(lon / 15, dec, lon === 0);
+  }
   ctx.stroke();
-
-  const primary = points.reduce((a, b) => a.mag <= b.mag ? a : b);
-  for (const p of points) {
-    const { x, y, mag } = p;
-    const radius = (4.6 - mag) * .43 + .56;
-    const main = p === primary;
-    const sprite = starSpriteFor(main ? [255,218,155] : [170,206,245], true);
-    const bloom = main ? 22 : radius * 6;
-    ctx.globalAlpha = main ? .85 : .6;
-    ctx.drawImage(sprite, x - bloom, y - bloom, bloom * 2, bloom * 2);
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = main ? "#fff3d4" : "#d0e6f8";
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fill();
-    if (main) {
-      ctx.strokeStyle = "rgba(233,206,156,.55)";
-      ctx.beginPath();
-      ctx.arc(x, y, 8, 0, Math.PI * 2);
-      ctx.stroke();
+  ctx.beginPath();
+  ctx.strokeStyle = "rgba(222,195,144,.37)";
+  ctx.fillStyle = "rgba(232,210,171,.62)";
+  ctx.font = '10px "JetBrains Mono Variable", monospace';
+  ctx.textAlign = "center";
+  for (let lon = 0; lon <= 360; lon++) {
+    const ra = lon / 15;
+    const { x, y, s } = project(proj, { ra, dec: 0 });
+    if (x < -25 || x > w + 25 || y < -25 || y > h + 25) {
+      ctx.moveTo(x, y);
+      continue;
+    }
+    if (lon === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+    const major = lon % 15 === 0;
+    const len = major ? 9 : lon % 5 === 0 ? 5 : 2.5;
+    const below = (px: number) => project(proj, { ra, dec: -px / (s * proj.s * D2R) });
+    const tick = below(len);
+    ctx.lineTo(tick.x, tick.y);
+    ctx.moveTo(x, y);
+    if (major && lon !== 360) {
+      const a = below(21);
+      ctx.fillText(ra + "ʰ", a.x, a.y + 3);
     }
   }
-  if (labelY !== null) {
-    ctx.textAlign = "center";
-    ctx.font = '12px "Songti SC", "Noto Serif CJK SC", "SimSun", serif';
-    ctx.letterSpacing = "3px";
-    ctx.fillStyle = "rgba(198,215,230,.76)";
-    ctx.fillText(con.name, cx, labelY);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function paintLabels(
+  ctx: CanvasRenderingContext2D,
+  points: ReturnType<typeof project>[],
+  width: number,
+  height: number,
+  atlas: boolean,
+) {
+  const labels: { x: number; y: number }[] = [];
+  ctx.save();
+  ctx.font = '12px "Songti SC", "Noto Serif CJK SC", "SimSun", serif';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.letterSpacing = "2px";
+  ctx.shadowColor = "#030a13";
+  ctx.shadowBlur = 5;
+  for (const { id, name, rank, ids, paths } of FIGURES) {
+    if (rank > (atlas ? 2 : 1)) continue;
+    const dipper = id === "UMa";
+    const members = (dipper ? paths[0] : ids).map(i => points[i]);
+    const visible = members.filter(p => p.x > ATLAS_RAIL && p.x < width && p.y > ATLAS_TITLE && p.y < height);
+    if (visible.length < Math.max(2, members.length * .55)) continue;
+    const x = visible.reduce((sum, p) => sum + p.x, 0) / visible.length;
+    if (x < ATLAS_RAIL + 36 || x > width - 36) continue;
+    if (!atlas && Math.abs(x - (width + ATLAS_RAIL) / 2) < 484) continue;
+    const ys = visible.map(p => p.y);
+    for (const y of [Math.max(...ys) + 20, Math.min(...ys) - 20]) {
+      if (y < 74 || y > height - 18) continue;
+      if (labels.some(p => Math.abs(p.x - x) < 89 && Math.abs(p.y - y) < 30)) continue;
+      if (points.some((p, i) => Math.abs(p.x - x) < 32 && Math.abs(p.y - y) < 10 && (STARS[i].mag ?? 6) < 3.5)) continue;
+      ctx.fillStyle = rank === 1 ? "rgba(198,217,233,.78)" : "rgba(178,202,227,.55)";
+      ctx.fillText(dipper ? "北斗七星" : name, x, y);
+      labels.push({ x, y });
+      break;
+    }
   }
   ctx.restore();
 }

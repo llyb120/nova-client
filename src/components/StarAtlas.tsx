@@ -1,8 +1,90 @@
-import { createSignal, For, onSettled } from "solid-js";
-import { atlasLayout } from "../canvasTranscript/starMap";
-import { WINDOW_RESIZE_SETTLE_MS } from "../windowResize";
+import { createSignal, createEffect, Show } from "solid-js";
+import { visibleSky } from "./SkyBackdrop";
 import { HomeThemePicker } from "./ThemePicker";
 import "./StarAtlas.css";
+
+const clock = (time: number) => new Date(time).toLocaleTimeString("zh-CN", {
+  hour: "2-digit", minute: "2-digit", hour12: false,
+});
+
+function hours(value: number) {
+  const minutes = Math.round(value * 60) % 1440;
+  return Math.floor(minutes / 60) + "ʰ " + String(minutes % 60).padStart(2, "0") + "ᵐ";
+}
+
+/** 观星只隐去工作区，保留草稿、附件和控件实例，不改变星图的视场或时间。 */
+export function StarAtlasView() {
+  const [open, setOpen] = createSignal(false);
+  const [pointer, setPointer] = createSignal<{ x: number; y: number }>();
+  const hovered = () => {
+    const at = pointer();
+    if (!at) return;
+    let limit = 1;
+    let nearest;
+    for (const star of visibleSky()?.stars ?? []) {
+      // 亮星的光晕更大。在密集星区按各自的显示大小比较，仍可精确指向相邻的暗星。
+      const radius = Math.max(3, 12 - 2 * Math.max(0, star.mag));
+      const distance = ((star.x - at.x) ** 2 + (star.y - at.y) ** 2) / (radius * radius);
+      if (distance < limit) { nearest = star; limit = distance; }
+    }
+    return nearest;
+  };
+  createEffect(open, active => {
+    if (!active) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) setOpen(false);
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  });
+  return (
+    <div class={["atlas-view", { "is-open": open() }]}>
+      <div
+        class="atlas-field" aria-hidden="true"
+        onPointerMove={event => setPointer({ x: event.clientX, y: event.clientY })}
+        onPointerLeave={() => setPointer(undefined)}
+      >
+        <Show when={hovered()} keyed>
+          {star => (
+            <>
+              <Show when={open() && star.figure}>
+                {figure => (
+                  <svg class="atlas-outline">
+                    <path d={figure().path} fill="none" stroke="currentColor" stroke-width="1.25" />
+                  </svg>
+                )}
+              </Show>
+              <div class="atlas-target" style={{ left: star.x + "px", top: star.y + "px" }}>
+                <div class={["atlas-caption", { "on-left": star.x > window.innerWidth - 280 }]}
+                  style={{ top: Math.max(66 - star.y, Math.min(0, window.innerHeight - star.y - 20)) + "px" }}>
+                  <span>{star.name}</span>
+                  <Show when={open()}><small>{star.figure ? star.figure.name + " · " : ""}视星等 {star.mag.toFixed(2)}</small></Show>
+                </div>
+              </div>
+            </>
+          )}
+        </Show>
+      </div>
+      <button type="button" class="atlas-toggle" aria-pressed={open() ? "true" : "false"}
+        onClick={() => setOpen(!open())} title={open() ? "按 Esc 返回工作区" : "展开当前赤道星图"}>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.6"/>
+          <path d="M12 1v4m0 14v4M1 12h4m14 0h4M14.7 6.6l-1 7.1-6.4 3.7 2.9-7.1z"/>
+        </svg>
+        {open() ? "退出观星" : "观星"}
+        <Show when={visibleSky()}>{frame => <time>{clock(frame().time)}</time>}</Show>
+      </button>
+      <Show when={open() && visibleSky()}>{frame => (
+        <div class="atlas-coordinates">
+          <span>赤道星图</span>
+          <span>中心赤经 {hours(frame().centerHours)}</span>
+          <span>赤纬 +{frame().centerDec}°</span>
+          <span>格林尼治恒星时</span>
+        </div>
+      )}</Show>
+    </div>
+  );
+}
 
 // 刻度是静态路径。旋转的时环和星座由全局星图绘制，输入时不触发重绘。
 const ticks = Array.from({ length: 101 }, (_, i) => {
@@ -13,33 +95,8 @@ const ticks = Array.from({ length: 101 }, (_, i) => {
 }).join("");
 
 export function StarAtlasIntro() {
-  const layout = () => atlasLayout(window.innerWidth, window.innerHeight).flatMap(p => p.points);
-  const [stars, setStars] = createSignal(layout());
-  onSettled(() => {
-    let timer: number | undefined;
-    const resize = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => setStars(layout()), WINDOW_RESIZE_SETTLE_MS + 40);
-    };
-    window.addEventListener("resize", resize);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener("resize", resize);
-    };
-  });
   return (
     <header class="atlas-intro">
-      <div class="atlas-stars" aria-hidden="true">
-        <For each={stars()}>
-          {star => (
-            <span
-              class="atlas-star"
-              style={{ left: star.x + "px", top: star.y + "px" }}
-              data-name={star.name}
-            />
-          )}
-        </For>
-      </div>
       <HomeThemePicker />
       <h1 aria-label="Nova">
         <svg viewBox="-240 0 480 128" fill="none" aria-hidden="true">

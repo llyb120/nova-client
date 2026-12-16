@@ -20,7 +20,7 @@ try {
     import { SessionTabs } from './src/components/SessionTabs';
     import { TitleBar } from './src/components/TitleBar';
     import { Sidebar } from './src/components/Sidebar';
-    import { SkyBackdrop } from './src/components/SkyBackdrop';
+    import { SkyBackdrop, visibleSky } from './src/components/SkyBackdrop';
     import { SettingsModal } from './src/components/SettingsModal';
     import { initTheme, setState, state } from './src/store';
     import { THEMES, THEME_SERIES } from './src/themes';
@@ -53,7 +53,7 @@ try {
       });
     });
     const draft = () => setNewSessionDelegateDraft({ enabled:true, targets:[createBlankTarget(1, {name:'长名称的会话协作者',model:'custom-model'})], stages:[createBlankStage(),createBlankStage(2)] });
-    window.test = { setSplit, setState, setHome:route, setTab, draft, theme: () => state.theme,
+    window.test = { visibleSky, setSplit, setState, setHome:route, setTab, draft, theme: () => state.theme,
       ids: THEME_SERIES.flatMap(s => s.themeIds.concat(s.hiddenTheme || [])), themes: THEMES.map(t=>t.id) };
     render(() => <div class={{ app: true, "app-in-session": !home() }}><SkyBackdrop atlas={home()}/><TitleBar tabs={<SessionTabs/>}/><div class="app-body">
       <Sidebar onOpenSettings={t=>setTab(t || 'general')} onOpenInbox={()=>{}} onOpenUpdate={()=>{}} />
@@ -185,38 +185,83 @@ try {
   assert.equal(await picker.count(),3);
   await theme('ink-dark');
   const atlas = page.locator('.sky-backdrop[data-atlas]');
-  const stars = page.locator('.atlas-star');
+  const observe = page.locator('.atlas-toggle');
   await atlas.waitFor();
-  assert.equal(await stars.count(), 24);
-  const north = page.locator('.atlas-star[data-name="天枢"]');
-  await north.hover();
-  assert.ok((await north.evaluate(node => getComputedStyle(node, '::after').content)).includes('天枢'));
+  // 同一幅星图在两个确定的时刻重绘。校验位图亮点、悬停位置和星座连线共用一帧。
+  const skyAt = async time => {
+    await page.evaluate(time => {
+      window.test.realNow ??= Date.now;
+      Date.now = () => time;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, time);
+    await page.waitForFunction(time => window.test.visibleSky()?.time === time, time);
+    return page.evaluate(() => {
+      const frame = window.test.visibleSky();
+      const {x, y, figure} = frame.stars.find(s => s.name === '天枢');
+      const canvas = document.querySelector('.sky-backdrop');
+      const pixel = canvas.getContext('2d').getImageData(x, y, 1, 1).data;
+      return { x, y, path:figure.path, light:Math.max(...pixel.slice(0,3)), center:frame.centerHours };
+    });
+  };
+  const skyStart = Date.UTC(2026,11,16,11,25);
+  const firstFrame = await skyAt(skyStart);
   await shot('ink-dark-home');
+  await input.fill('保留未发送的草稿');
+  await observe.click();
+  await input.waitFor({state:'hidden'});
+  const verifyStar = async frame => {
+    assert.ok(frame.light > 150, '天枢应落在亮星上');
+    await page.mouse.move(frame.x, frame.y);
+    const label = page.locator('.atlas-caption');
+    await label.waitFor();
+    assert.match(await label.innerText(),/天枢.*北斗七星.*视星等/s);
+    assert.equal(await page.locator('.atlas-outline path').getAttribute('d'), frame.path);
+  };
+  await verifyStar(firstFrame);
+  await shot('ink-dark-map');
+  // 牛郎星与河鼓增八在这个视场中相隔不足 5px，精确落在星心时都能被单独选中。
+  for (const name of ['牛郎星', '河鼓增八']) {
+    const {x,y} = await page.evaluate(name => window.test.visibleSky().stars.find(s => s.name === name), name);
+    await page.mouse.move(x,y);
+    await page.waitForFunction(name => document.querySelector('.atlas-caption span')?.textContent === name, name);
+  }
+  const laterFrame = await skyAt(skyStart + 12 * 3600000);
+  assert.ok(Math.abs((laterFrame.center - firstFrame.center + 24) % 24 - 12.033) < .001);
+  assert.ok(Math.abs(laterFrame.x - firstFrame.x) > 300);
+  assert.notEqual(firstFrame.path,laterFrame.path);
+  await verifyStar(laterFrame);
+  await page.keyboard.press('Escape');
+  await input.waitFor();
+  assert.equal(await input.inputValue(), '保留未发送的草稿');
+  await input.fill('');
+  await page.evaluate(() => {
+    Date.now = window.test.realNow;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
   await page.emulateMedia({reducedMotion:'reduce'});
   assert.equal(await page.locator('.atlas-pole').evaluate(el=>el.getAnimations().length), 0);
-  for (const [width,height,count] of [[1280,720,24],[945,591,12],[640,470,12],[1440,900,24]]) {
+  for (const [width,height] of [[1280,720],[945,591],[640,470],[1440,900]]) {
     await page.setViewportSize({width,height});
-    await page.waitForFunction(count => {
+    await page.waitForFunction(() => {
       const canvas = document.querySelector('.sky-backdrop');
-      const points = [...document.querySelectorAll('.atlas-star')];
-      if (canvas.width !== innerWidth || points.length !== count) return false;
+      if (canvas.width !== innerWidth || canvas.height !== innerHeight) return false;
+      const button = document.querySelector('.atlas-toggle').getBoundingClientRect();
+      const picker = document.querySelector('.home-theme-picker').getBoundingClientRect();
       const input = document.querySelector('.home-composer').getBoundingClientRect();
-      return points.every(el => {
-        const r = el.getBoundingClientRect();
-        return r.bottom < input.top || r.right < input.left || r.left > input.right;
-      });
-    }, count);
+      return button.right < picker.left && Math.max(button.bottom,picker.bottom) < input.top;
+    });
     await checkActions();
   }
   await page.emulateMedia({reducedMotion:'no-preference'});
   await page.evaluate(()=>window.test.setHome(false));
   await atlas.waitFor({state:'detached'});
-  assert.equal(await stars.count(),0);
+  await page.waitForFunction(()=>!window.test.visibleSky());
+  assert.equal(await observe.count(),0);
   await page.evaluate(()=>window.test.setHome(true));
   await atlas.waitFor();
   await picker.first().click();
   await theme('ink-light');
-  assert.equal(await stars.count(),0);
+  assert.equal(await observe.count(),0);
   await gallery();
   assert.equal(await page.locator('.theme-series-card').count(),7);
   assert.equal(await card('natsume').count(),0);
