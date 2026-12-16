@@ -453,7 +453,7 @@ function checkFrames(stats, label) {
   assert.ok(m.frameMaxMs <= limits.frameMaxMs, `${label}: worst frame ${m.frameMaxMs.toFixed(1)}ms > ${limits.frameMaxMs}ms`);
 }
 
-async function run(browser, port, report) {
+async function run(browser, port, report, browserPath) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, reducedMotion: 'reduce' });
   // Fixtures contain no remote images: prevent accidental IPC/provider/network side effects.
   await context.route('**/*', route => new URL(route.request().url()).origin === `http://127.0.0.1:${port}` ? route.continue() : route.abort());
@@ -1113,6 +1113,97 @@ async function run(browser, port, report) {
         await screenshot(`stream-pin-${kind}`);
       }
     });
+    await check('bottom-wheel-fractional-dpi', async () => {
+      // Windows non-integer DPI (e.g. 125%) + fractional container height can make true
+      // physical-pixel max scrollTop exceed integer `scrollHeight - clientHeight` by ~0.6–1px.
+      // Continuing to wheel down at the bottom must never pull scrollTop back up or oscillate.
+      const dsfBrowser = await chromium.launch({
+        executablePath: browserPath,
+        headless: true,
+        args: ['--force-device-scale-factor=1.25'],
+      });
+      try {
+        const dsfPage = await dsfBrowser.newPage({ viewport: { width: 1120, height: 800 } });
+        dsfPage.setDefaultTimeout(10000);
+        await dsfPage.route('**/*', route => new URL(route.request().url()).origin === `http://127.0.0.1:${port}` ? route.continue() : route.abort());
+        await dsfPage.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
+        await dsfPage.waitForFunction(() => window.test?.stats().top !== undefined);
+        await dsfPage.evaluate(() => window.test.load(15));
+        await dsfPage.waitForFunction(() => window.test?.text().includes('answer-end-14'), { timeout: 15000 });
+        await dsfPage.evaluate(async () => { for (let i = 0; i < 8; i++) await new Promise(requestAnimationFrame); });
+        await dsfPage.mouse.move(500, 350);
+        // Install a scrollTop setter & scroll event probe on the real transcript scroller.
+        await dsfPage.evaluate(() => {
+          const host = document.querySelector('.html-transcript');
+          const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+          window.__dsfEvents = [];
+          Object.defineProperty(host, 'scrollTop', {
+            get() { return desc.get.call(this); },
+            set(v) {
+              const before = desc.get.call(this);
+              desc.set.call(this, v);
+              window.__dsfEvents.push({ type: 'set', before, req: v, after: desc.get.call(this) });
+            },
+            configurable: true,
+          });
+          host.addEventListener('scroll', () => {
+            window.__dsfEvents.push({ type: 'scroll', top: desc.get.call(host) });
+          }, { passive: true });
+        });
+        let exercisedExcess = false;
+        const probes = [];
+        // Sweep `margin-bottom` 0..3px on `.html-transcript-space` so every `scrollHeight % 4`
+        // parity is covered at 1.25x DPI regardless of system font metrics.
+        for (const [mt, height, pad] of [['44px', '614.6px', 0], ['44px', '614.6px', 1], ['44px', '614.6px', 2], ['44px', '614.6px', 3]]) {
+          await dsfPage.evaluate(([m, h, p]) => {
+            const el = document.getElementById('fixture');
+            el.style.marginTop = m;
+            el.style.height = h;
+            const space = document.querySelector('.html-transcript-space');
+            space.style.marginBottom = `${p}px`;
+          }, [mt, height, pad]);
+          await dsfPage.waitForTimeout(50);
+          await dsfPage.mouse.wheel(0, -150);
+          await dsfPage.waitForTimeout(50);
+          await dsfPage.mouse.wheel(0, 300);
+          await dsfPage.waitForTimeout(60);
+          await dsfPage.evaluate(() => { window.__dsfEvents.length = 0; });
+          const startTop = await dsfPage.evaluate(() => window.test.scrollTop());
+          for (let i = 0; i < 6; i++) {
+            await dsfPage.mouse.wheel(0, 120);
+            await dsfPage.waitForTimeout(45);
+          }
+          const result = await dsfPage.evaluate(() => {
+            const host = document.querySelector('.html-transcript');
+            const rect = host.getBoundingClientRect();
+            return {
+              events: window.__dsfEvents,
+              stats: window.test.stats(),
+              geom: { dpr: window.devicePixelRatio, sh: host.scrollHeight, ch: host.clientHeight, rH: rect.height, top: host.scrollTop, max: host.scrollHeight - host.clientHeight },
+            };
+          });
+          probes.push({ mt, height, pad, ...result.geom });
+          if (result.geom.top - result.geom.max > 0.5) exercisedExcess = true;
+          const sets = result.events.filter(e => e.type === 'set');
+          const scrolls = result.events.filter(e => e.type === 'scroll');
+          assert.equal(sets.length, 0, `height=${height} pad=${pad}: unexpected scrollTop pull-back during bottom wheel: ${JSON.stringify(result.events)}`);
+          assert.ok(scrolls.length <= 1, `height=${height} pad=${pad}: bottom wheel oscillated (${scrolls.length} scroll events): ${JSON.stringify(result.events)}`);
+          assert.ok(result.stats.top >= startTop - 0.01, `height=${height} pad=${pad}: scrollTop moved backward (${startTop} -> ${result.stats.top})`);
+          assert.equal(result.stats.bottom, true, `height=${height} pad=${pad}: should remain at bottom`);
+          assert.equal(result.stats.stickToBottom, true, `height=${height} pad=${pad}: stickToBottom should remain true`);
+        }
+        assert.ok(exercisedExcess, `fixture did not hit subpixel excess (trueMax > max + 0.5): ${JSON.stringify(probes)}`);
+        // Upward wheel from the true subpixel bottom must still immediately release bottom-stick.
+        const beforeUp = await dsfPage.evaluate(() => window.test.scrollTop());
+        await dsfPage.mouse.wheel(0, -24);
+        await dsfPage.waitForTimeout(80);
+        const afterUp = await dsfPage.evaluate(() => window.test.stats());
+        assert.ok(afterUp.top < beforeUp, `upward wheel from subpixel bottom did not scroll up: ${beforeUp} -> ${afterUp.top}`);
+        assert.equal(afterUp.stickToBottom, false, 'upward wheel from subpixel bottom must release stickToBottom');
+      } finally {
+        await dsfBrowser.close();
+      }
+    });
     assert.deepEqual(errors, [], 'Renderer emitted uncaught browser errors');
     report.passed = report.checks.every(check => check.passed || check.skipped);
   } catch (error) {
@@ -1153,7 +1244,7 @@ try {
       });
       await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
       browser ??= await chromium.launch({ executablePath: browserPath, headless: true });
-      await run(browser, server.address().port, report);
+      await run(browser, server.address().port, report, browserPath);
     } catch (error) {
       report.error = error.stack || String(error);
       console.error(report.error);

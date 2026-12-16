@@ -92,7 +92,7 @@ export function LongMarkdown(props: {
     if (!root) return;
     // A parent jump/search may precede the browser's scroll event. Never undo it.
     if (Math.abs(root.scrollTop - anchorScrollTop) > 1) { rememberAnchor(); return; }
-    const delta = bottom ? root.scrollHeight - root.clientHeight - root.scrollTop
+    const delta = bottom ? Math.max(0, root.scrollHeight - root.clientHeight - root.scrollTop)
       : anchor?.element.isConnected ? anchor.element.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset : 0;
     if (Math.abs(delta) > .5) {
       const event = new CustomEvent<MarkdownAnchorDetail>("markdown-anchor", { bubbles: true, cancelable: true, detail: { delta } });
