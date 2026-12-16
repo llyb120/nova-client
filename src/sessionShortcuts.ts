@@ -44,9 +44,32 @@ export const DEFAULT_BROWSER_SHORTCUT_HINTS: ReadonlyArray<{
 /** 仅暂停页面内快捷键；普通弹窗不能禁用前台 Meteor。 */
 let shortcutCaptureActive = false;
 let shortcutRecordingActive = false;
+const ALT_ALT_CROSS_SOURCE_DEDUPE_MS = 220;
+let lastAltAltSource: "dom" | "native" | null = null;
+let lastAltAltHandledAt = 0;
 
 export function setShortcutCaptureActive(active: boolean) {
   shortcutCaptureActive = active;
+}
+
+export function isShortcutCaptureActive(): boolean {
+  return shortcutCaptureActive || shortcutRecordingActive;
+}
+
+/** 仅对同一次双击 Alt 产生的跨来源重复事件（native Raw Input 与 DOM keyup）去重；同来源连续双击立即放行。 */
+export function claimAltAltTrigger(source: "dom" | "native"): boolean {
+  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+  if (
+    lastAltAltSource !== null &&
+    lastAltAltSource !== source &&
+    now - lastAltAltHandledAt < ALT_ALT_CROSS_SOURCE_DEDUPE_MS
+  ) {
+    lastAltAltSource = null;
+    return false;
+  }
+  lastAltAltSource = source;
+  lastAltAltHandledAt = now;
+  return true;
 }
 
 /** 只有真正录制组合键时才暂停原生 Meteor；false 也用于页面重载后清除残留状态。 */
@@ -345,9 +368,13 @@ export function mountBrowserTabShortcuts(handlers: {
       lastAltTapAt = 0;
       event.preventDefault();
       event.stopPropagation();
-      handlers.onOpenAllSessions();
+      if (claimAltAltTrigger("dom")) {
+        handlers.onOpenAllSessions();
+      }
       return;
     }
+    // 阻止 Windows/WebView2 单击 Alt 弹起后进入隐藏菜单焦点的默认行为，避免吞掉第二次 Alt 或触发 blur。
+    event.preventDefault();
     lastAltTapAt = now;
   };
 

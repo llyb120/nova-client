@@ -445,6 +445,8 @@ export interface SessionTabsProps {
 /** 分屏列独立 Chrome 风格顶部会话标签栏：每列拥有独立标签与项目组，支持跨列拖拽、右键 N+1 横向切屏与一键分屏/合并。 */
 export function SessionTabs(props: SessionTabsProps) {
   let stripRef: HTMLDivElement | undefined;
+  let middleDownTabId: string | null = null;
+  let middleClosedTabId: string | null = null;
   const [canScrollLeft, setCanScrollLeft] = createSignal(false);
   const [canScrollRight, setCanScrollRight] = createSignal(false);
   const [dropTabTarget, setDropTabTarget] = createSignal<{ id: string; after: boolean } | null>(null);
@@ -503,11 +505,23 @@ export function SessionTabs(props: SessionTabsProps) {
 
   onSettled(() => {
     const el = stripRef;
-    if (!el) return;
+    const clearMiddlePress = () => {
+      middleDownTabId = null;
+    };
+    window.addEventListener("mouseup", clearMiddlePress);
+    window.addEventListener("blur", clearMiddlePress);
+    if (!el) {
+      return () => {
+        window.removeEventListener("mouseup", clearMiddlePress);
+        window.removeEventListener("blur", clearMiddlePress);
+      };
+    }
     syncScrollButtons();
     const ro = new ResizeObserver(() => scheduleScrollSync(null));
     ro.observe(el);
     return () => {
+      window.removeEventListener("mouseup", clearMiddlePress);
+      window.removeEventListener("blur", clearMiddlePress);
       if (scrollSyncFrame !== undefined) cancelAnimationFrame(scrollSyncFrame);
       ro.disconnect();
     };
@@ -776,11 +790,28 @@ export function SessionTabs(props: SessionTabsProps) {
             title={hoverTitle() ?? (t().title || "未命名会话")}
             onMouseEnter={() => setHoverTitle(buildTooltip())}
             onMouseDown={(e) => {
+              if (e.button === 1) {
+                // 阻止 Chromium/WebView2 在可横向滚动的 .session-tab-strip 内触发中键自动滚屏而吞掉 auxclick。
+                e.preventDefault();
+                e.stopPropagation();
+                middleDownTabId = tabId;
+                middleClosedTabId = null;
+                return;
+              }
               if (e.button !== 0 || isRenaming()) return;
               if ((e.target as HTMLElement).closest("button, input")) return;
               markThreadSwitchPointerDown();
               if (!active() || !props.focused || props.allColumns) {
                 void activateTab(tabId, { columnId: ownerColOf(tabId) });
+              }
+            }}
+            onMouseUp={(e) => {
+              if (e.button === 1 && middleDownTabId === tabId) {
+                middleDownTabId = null;
+                middleClosedTabId = tabId;
+                e.preventDefault();
+                e.stopPropagation();
+                void closeTab(tabId, { columnId: ownerColOf(tabId) });
               }
             }}
             onClick={(e) => {
@@ -794,6 +825,10 @@ export function SessionTabs(props: SessionTabsProps) {
               if (e.button === 1) {
                 e.preventDefault();
                 e.stopPropagation();
+                if (middleClosedTabId === tabId) {
+                  middleClosedTabId = null;
+                  return;
+                }
                 void closeTab(tabId, { columnId: ownerColOf(tabId) });
               }
             }}

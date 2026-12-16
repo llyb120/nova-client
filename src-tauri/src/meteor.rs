@@ -760,11 +760,18 @@ pub(crate) async fn meteor_paste(app: AppHandle, window: WebviewWindow, capture_
 #[derive(Default)]
 struct DoubleAlt {
     held: [bool; 2],
+    last_down: [Option<u64>; 2],
     pressed: Option<(u32, u64)>,
     previous_up: Option<(u32, u64)>,
 }
 #[cfg(any(windows, test))]
 impl DoubleAlt {
+    const MAX_HOLD_MS: u64 = 350;
+    const MAX_GAP_MS: u64 = 550;
+    /// A real keyboard auto-repeat arrives at most ~1000ms after the prior down; anything older
+    /// means a key-up was lost (e.g. Alt released while an elevated window/UAC/lock screen had focus).
+    const STALE_HELD_MS: u64 = 1200;
+
     fn key(&mut self, vk: u32, down: bool, injected: bool, other_modifiers: bool, now: u64) -> bool {
         let side = match vk {
             0xA4 => 0,
@@ -776,18 +783,31 @@ impl DoubleAlt {
             }
         };
         if injected { self.reset(); return false; }
+        let stale_held = down
+            && self.held[side]
+            && self.last_down[side]
+                .is_none_or(|prev| now.checked_sub(prev).is_none_or(|elapsed| elapsed > Self::STALE_HELD_MS));
+        if stale_held {
+            self.held[side] = false;
+            self.reset();
+        }
         let repeat = down && self.held[side];
         self.held[side] = down;
+        self.last_down[side] = down.then_some(now);
         if other_modifiers { self.reset(); return false; }
         if down {
             if !repeat {
+                let stale_pressed = self.pressed.is_some_and(|(_, started)| {
+                    now.checked_sub(started).is_none_or(|elapsed| elapsed > Self::STALE_HELD_MS)
+                });
+                if stale_pressed { self.reset(); }
                 if self.pressed.is_some() { self.reset(); } else { self.pressed = Some((vk, now)); }
             }
             return false;
         }
         let Some((pressed, started)) = self.pressed.take() else { return false; };
-        if pressed != vk || now.checked_sub(started).is_none_or(|elapsed| elapsed > 350) { self.reset(); return false; }
-        if self.previous_up.take().is_some_and(|(key, previous)| key == vk && now.checked_sub(previous).is_some_and(|elapsed| elapsed <= 500)) { return true; }
+        if pressed != vk || now.checked_sub(started).is_none_or(|elapsed| elapsed > Self::MAX_HOLD_MS) { self.reset(); return false; }
+        if self.previous_up.take().is_some_and(|(key, previous)| key == vk && now.checked_sub(previous).is_some_and(|elapsed| elapsed <= Self::MAX_GAP_MS)) { return true; }
         self.previous_up = Some((vk, now));
         false
     }
@@ -807,8 +827,9 @@ mod platform {
         Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, WPARAM},
         System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
         UI::{
-            Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-                RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD},
+            Input::{GetRawInputData, GetRegisteredRawInputDevices, RegisterRawInputDevices, HRAWINPUT,
+                RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
+                RIM_TYPEKEYBOARD},
             Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, SendInput, SetFocus, INPUT, INPUT_0,
                 INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LMENU},
             WindowsAndMessaging::*,
@@ -979,16 +1000,37 @@ mod platform {
             !fg.is_null() && (fg == hwnd || IsChild(hwnd, fg) != 0)
         }
     }
+    pub(super) fn raw_input_registered(target: HWND) -> bool {
+        let mut count = 0u32;
+        let size = size_of::<RAWINPUTDEVICE>() as u32;
+        unsafe {
+            let _ = GetRegisteredRawInputDevices(std::ptr::null_mut(), &mut count, size);
+            if count == 0 { return false; }
+            let mut devices = vec![RAWINPUTDEVICE::default(); count as usize];
+            let written = GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut count, size);
+            if written == u32::MAX { return false; }
+            devices.into_iter().take(written as usize).any(|d| {
+                d.usUsagePage == 0x01
+                    && d.usUsage == 0x06
+                    && (d.dwFlags & RIDEV_INPUTSINK) != 0
+                    && d.hwndTarget == target
+            })
+        }
+    }
     /// Bring Nova's main window to the foreground (restoring only when minimized so maximized state
-    /// is preserved) and ask the frontend to open and focus the session search modal.
-    fn activate_main_search(app: &AppHandle) {
+    /// is preserved) and ask the frontend to open/toggle the session search modal.
+    fn activate_main_search(app: &AppHandle, already_foreground: bool) {
         let Some(window) = app
             .get_webview_window("main")
             .or_else(|| app.webview_windows().into_values().next())
         else { return; };
+        let label = window.label().to_string();
+        if already_foreground {
+            let _ = app.emit_to(&label, crate::EV_OPEN_SEARCH_SHORTCUT, json!({ "toggle": true }));
+            return;
+        }
         let Ok(hwnd) = window.hwnd() else { return; };
         let hwnd_val = hwnd.0 as usize;
-        let label = window.label().to_string();
         let app_handle = app.clone();
         let _ = window.run_on_main_thread(move || {
             unsafe {
@@ -1015,7 +1057,7 @@ mod platform {
                     }
                 }
             }
-            let _ = app_handle.emit_to(&label, crate::EV_OPEN_SEARCH_SHORTCUT, ());
+            let _ = app_handle.emit_to(&label, crate::EV_OPEN_SEARCH_SHORTCUT, json!({ "toggle": false }));
         });
     }
     fn register(app: &AppHandle, slot: &mut Option<Shortcut>, want: Option<Shortcut>, paste: bool) -> Result<(), String> {
@@ -1060,9 +1102,9 @@ mod platform {
             if !allowed && CAPTURE.lock().unwrap().is_some() { dismiss(app); }
         }
         fn listen(&mut self, on: bool) -> Result<(), String> {
-            if on == self.listening { return Ok(()); }
-            // One keyboard raw-input target per process. tao's default filter only wants focused
-            // device events and Nova never changes it, so nothing claims the registration back.
+            // Re-verify the OS registration on every tick so a third-party/runtime override can never
+            // leave global Alt+Alt silently dead while `self.listening` stays true.
+            if on == self.listening && (!on || raw_input_registered(self.window)) { return Ok(()); }
             let device = RAWINPUTDEVICE {
                 usUsagePage: 0x01, usUsage: 0x06,
                 dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
@@ -1082,11 +1124,14 @@ mod platform {
             // Include left/right mouse buttons so Alt+Click drags never count as a double-Alt tap.
             let modifiers = held(0x01) || held(0x02) || held(0x10) || held(0x11) || held(0x5B) || held(0x5C);
             if self.taps.key(vk, down, injected, modifiers, u64::from(time)) {
-                // When Nova's main window is already foreground, let the frontend Alt+Alt handler
-                // toggle the modal directly (avoids double-triggering and respects in-app modal locks).
-                if CAPTURE.lock().unwrap().is_some() || main_window_is_foreground(app) { return; }
-                grant_foreground();
-                activate_main_search(app);
+                if CAPTURE.lock().unwrap().is_some() { return; }
+                let foreground = main_window_is_foreground(app);
+                if !foreground {
+                    grant_foreground();
+                }
+                // Handle both foreground (toggle) and background (wake & open) via Raw Input so
+                // in-app Alt+Alt also works reliably across Chinese IME, xterm terminals, and WebView2.
+                activate_main_search(app, foreground);
             }
         }
     }
@@ -1444,6 +1489,52 @@ mod tests {
             tap.key(second_key, true, false, false, second_time);
             assert!(!tap.key(second_key, false, false, false, second_time + 60));
         }
+    }
+    #[test]
+    fn double_alt_recovers_after_missed_key_up_under_uipi_or_uac() {
+        let mut tap = DoubleAlt::default();
+        // Alt+Tab into an elevated window / UAC prompt: Alt down arrives, Tab resets, Alt up is lost.
+        assert!(!tap.key(0xA4, true, false, false, 1_000));
+        assert!(!tap.key(0x09, true, false, false, 1_020));
+        // 5 seconds later back in normal desktop: stale `held` must clear so the very first Alt+Alt succeeds.
+        assert!(!tap.key(0xA4, true, false, false, 6_000));
+        assert!(!tap.key(0xA4, false, false, false, 6_060));
+        assert!(!tap.key(0xA4, true, false, false, 6_150));
+        assert!(tap.key(0xA4, false, false, false, 6_210));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn raw_input_registration_probe_detects_live_and_removed_sink() {
+        use std::mem::size_of;
+        use windows_sys::Win32::UI::Input::{
+            RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+        let class = "STATIC".encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let on = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
+        assert_ne!(unsafe { RegisterRawInputDevices(&on, 1, size_of::<RAWINPUTDEVICE>() as u32) }, 0);
+        assert!(platform::raw_input_registered(hwnd));
+        let off = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_REMOVE, hwndTarget: std::ptr::null_mut() };
+        assert_ne!(unsafe { RegisterRawInputDevices(&off, 1, size_of::<RAWINPUTDEVICE>() as u32) }, 0);
+        assert!(!platform::raw_input_registered(hwnd));
+        unsafe { DestroyWindow(hwnd); }
     }
     #[test]
     fn selection_is_bounded_and_accepts_points_or_rectangles() {

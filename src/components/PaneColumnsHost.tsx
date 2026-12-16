@@ -73,6 +73,7 @@ function PaneColumnItem(props: {
   const isTerminal = () => !!activeThreadMeta()?.terminalThread;
 
   const handleActivateFocus = (e?: Event) => {
+    if (e instanceof PointerEvent && e.button === 1) return;
     if (
       e?.target instanceof Element &&
       e.target.closest(".session-tabs-new, .session-tab-close, .session-tab-pin-btn")

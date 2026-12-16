@@ -33,7 +33,13 @@ import {
 } from "./store";
 import { canAccessTheme } from "./themes";
 import { disconnectStarlink, starlinkStatus } from "./starlink/bridge";
-import { mountBrowserTabShortcuts, mountSessionShortcuts, setShortcutRecordingActive } from "./sessionShortcuts";
+import {
+  claimAltAltTrigger,
+  isShortcutCaptureActive,
+  mountBrowserTabShortcuts,
+  mountSessionShortcuts,
+  setShortcutRecordingActive,
+} from "./sessionShortcuts";
 import {
   activeTabRootId,
   activateTab,
@@ -249,8 +255,8 @@ export default function App() {
 
     let disposed = false;
     const unlistens: Array<() => void> = [];
-    const onGlobalShortcut = (event: string, handler: () => void) =>
-      void listen(event, handler).then((remove) => {
+    const onGlobalShortcut = <T = unknown>(event: string, handler: (payload: T) => void) =>
+      void listen<T>(event, (ev) => handler(ev.payload)).then((remove) => {
         if (disposed) remove();
         else unlistens.push(remove);
       });
@@ -258,7 +264,16 @@ export default function App() {
       openNewSessionInColumn(focusedColumnId(), selectedChatText()),
     );
     onGlobalShortcut("session-shortcut:open-unread", () => void openNextUnreadThread());
-    onGlobalShortcut("session-shortcut:open-search", () => openAllSessionsModal("all"));
+    onGlobalShortcut<{ toggle?: boolean } | null>("session-shortcut:open-search", (payload) => {
+      if (payload?.toggle) {
+        if (isShortcutCaptureActive()) return;
+        if (!claimAltAltTrigger("native")) return;
+        toggleAllSessionsModal("all");
+        return;
+      }
+      claimAltAltTrigger("native");
+      openAllSessionsModal("all");
+    });
     return () => {
       disposeWindowResizeGuard();
       disposed = true;

@@ -18,8 +18,8 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetClientRect, GetWindow, GetWindowLongPtrW, IsWindow, IsZoomed, PostMessageW,
     SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, GCLP_HBRBACKGROUND,
-    GWL_STYLE, GW_CHILD, GW_HWNDNEXT, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MINIMIZED,
-    STYLESTRUCT, SWP_NOACTIVATE, SWP_NOZORDER, WM_DESTROY, WM_ERASEBKGND, WM_SIZE,
+    GWL_STYLE, GW_CHILD, GW_HWNDNEXT, SC_KEYMENU, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+    SIZE_MINIMIZED, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOZORDER, WM_DESTROY, WM_ERASEBKGND, WM_SIZE,
     WM_STYLECHANGING, WM_SYSCOMMAND, WS_CLIPCHILDREN,
 };
 
@@ -141,6 +141,11 @@ unsafe extern "system" fn container_subclass_proc(
     _ref_data: usize,
 ) -> LRESULT {
     match msg {
+        WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_KEYMENU as usize && lparam == 0 => {
+            // 无边框窗口没有 Win32 菜单栏；拦截裸 Alt 弹起触发的 SC_KEYMENU（保留 Alt+Space 等 lparam != 0 的系统菜单），
+            // 避免窗口进入隐形菜单焦点状态吞掉后续按键或打断双击 Alt+Alt。
+            return 0;
+        }
         WM_ERASEBKGND => return paint_background(hwnd, wparam as HDC),
         WM_DESTROY => {
             if CONTAINER_SUBCLASSED_HWND.load(Ordering::SeqCst) == hwnd as isize {
@@ -167,6 +172,11 @@ unsafe extern "system" fn main_subclass_proc(
             if !styles.is_null() {
                 (*styles).styleNew |= WS_CLIPCHILDREN;
             }
+        }
+        WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_KEYMENU as usize && lparam == 0 => {
+            // 无边框窗口没有 Win32 菜单栏；拦截裸 Alt 弹起触发的 SC_KEYMENU（保留 Alt+Space 等 lparam != 0 的系统菜单），
+            // 避免窗口进入隐形菜单焦点状态吞掉后续按键或打断双击 Alt+Alt。
+            return 0;
         }
         WM_ERASEBKGND => return paint_background(hwnd, wparam as HDC),
         WM_SIZE if wparam != SIZE_MINIMIZED as usize => {
