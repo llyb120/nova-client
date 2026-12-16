@@ -183,7 +183,7 @@ export function portrait(art: HTMLImageElement, scene: Scene, signal: AbortSigna
     ? new URL("../../assets/fate/eyelids.webp", import.meta.url).href
     : new URL("../../assets/fate/gate.webp", import.meta.url).href;
   let draw: ((wind: number, clock: number) => void) | undefined;
-  const foliage = scene === "assassin" ? createLeaves() : undefined;
+  const foliage = scene === "assassin" ? createLeaves(art) : undefined;
   Promise.all([art.decode(), patch.decode(), foliage]).then(([, , leaves]) => {
     if (signal.aborted) return;
     const canvas = document.createElement("canvas");
