@@ -28,6 +28,15 @@ impl AdvisorRole {
 }
 
 pub(super) fn normalize_targets(targets: &mut [DelegateTarget]) -> Result<(), String> {
+    for target in targets.iter() {
+        if target.runner.cli_mode().is_some() {
+            if target.advisor_role.is_none() || target.terminal_menu_id.trim().is_empty() {
+                return Err("终端 CLI 只能由规划器或验证器通过终端菜单选择".into());
+            }
+        } else if !target.terminal_menu_id.is_empty() {
+            return Err("请选择有效的终端 CLI".into());
+        }
+    }
     if !targets.iter().any(|t| t.advisor_role.is_some()) {
         return Ok(());
     }
@@ -39,7 +48,9 @@ pub(super) fn normalize_targets(targets: &mut [DelegateTarget]) -> Result<(), St
         if seen.contains(&role) {
             return Err(format!("只能配置一个{}", role.name()));
         }
-        if target.mode != DelegateTargetMode::Model || target.model.trim().is_empty() {
+        if target.mode != DelegateTargetMode::Model
+            || (target.runner.cli_mode().is_none() && target.model.trim().is_empty())
+        {
             return Err(format!("请为{}选择模型", role.name()));
         }
         seen.push(role);
@@ -61,6 +72,9 @@ impl DelegateTarget {
         // A reasoning effort is a per-turn choice, not a different model.
         let raw = self.model.trim();
         let (base, account) = match self.runner {
+            DelegateRunnerKind::CodexCli
+            | DelegateRunnerKind::AntigravityCli
+            | DelegateRunnerKind::DevinCli => (None, self.terminal_account_id.trim()),
             DelegateRunnerKind::Lyra => (
                 raw.rsplit_once("/variant/")
                     .filter(|(_, effort)| !effort.is_empty() && !effort.contains('/')),

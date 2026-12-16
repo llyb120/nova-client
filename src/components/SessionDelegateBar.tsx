@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, createStore, For, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import {
+  advisorPicked,
   advisorSlots,
   advisorStages,
   clearNewSessionDelegateDraft,
@@ -24,6 +25,7 @@ import {
   setNewSessionDelegateDraft,
   setSessionDelegateConfig,
   shareAdvisorSession,
+  terminalAdvisorPick,
   shortModelLabel,
   type DelegatePreset,
   type DelegateRunnerKind,
@@ -146,10 +148,12 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   const builtInTemplates = createMemo(() => createBuiltInDelegateTemplates(lyraModels()));
   const savedPresets = createMemo(() => delegateState.presets);
   const advising = () => Boolean(draftState.targets[0]?.advisorRole);
+  const cliMenus = createMemo(() => (state.settings?.terminalMenuItems ?? []).filter((item) => terminalAdvisorPick(item)));
+  const cliFor = (target: DelegateTarget) => cliMenus().find((item) => item.id === target.terminalMenuId);
   const advisorHint = () => {
     if (state.settings?.simpleMode) return "简易模式由中转站统一选模。请先在设置中关闭简易模式。";
     if (shareAdvisorSession(draftState.targets)) return "同一模型，规划和验证共用一段会话，保留上下文。";
-    if (draftState.targets.every((t) => t.model)) return "两个角色各自续聊，验证时主模型会提供方案和测试结果。";
+    if (draftState.targets.every(advisorPicked)) return "两个角色各自续聊，验证时主模型会提供方案和测试结果。";
     return "未指定模型的阶段由主模型负责。已选角色每次都在原会话续聊。";
   };
 
@@ -170,6 +174,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   });
 
   const targetDisplayLabel = (target: DelegateTarget): string => {
+    if (target.terminalMenuId) return `终端 · ${cliFor(target)?.name.trim() || "菜单已移除"}`;
     if (target.mode === "existing_thread") {
       const found = state.threads.find((t) => t.id === target.targetThreadId);
       const title = found?.title?.trim() || target.name?.trim() || "已有会话";
@@ -367,6 +372,8 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
       agyAccountId: model && runner === "antigravity_acp" ? target.agyAccountId : "",
     };
     if (target.advisorRole) {
+      patch.terminalMenuId = undefined;
+      patch.terminalAccountId = undefined;
       patch.reasoningEffort = runner === "antigravity_acp" ? acpVariants(choices).get(model)?.[1] ?? "" : "";
     }
     if (isAutoTargetName(target.name)) {
@@ -482,7 +489,16 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
         setError(advisorHint());
         return null;
       }
-      const targets = cloneTargets(draftState.targets.filter((t) => t.model.trim()));
+      const targets = cloneTargets(draftState.targets.filter(advisorPicked));
+      for (const target of targets) {
+        if (!target.terminalMenuId) continue;
+        const item = cliFor(target);
+        if (!item) {
+          setError(`${target.name}的终端 CLI 已移除，请重新选择`);
+          return null;
+        }
+        Object.assign(target, terminalAdvisorPick(item));
+      }
       if (!targets.length) {
         setError("请至少为规划器或验证器选择一个模型");
         return null;
@@ -897,13 +913,13 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                             <Show when={target.advisorRole}>
                               <div class="sdb-section-head">
                                 <span class="sdb-section-label">{target.name}</span>
-                                <Show when={target.advisorRole === "verifier" && draftState.targets[0]?.model}>
+                                <Show when={target.advisorRole === "verifier" && advisorPicked(draftState.targets[0])}>
                                   <button
                                     type="button"
                                     class="sdb-mini-btn"
                                     onClick={() => {
-                                      const { runner, model, agyAccountId, reasoningEffort } = draftState.targets[0];
-                                      updateTarget(target.id, { runner, model, agyAccountId, reasoningEffort });
+                                      const { runner, model, agyAccountId, reasoningEffort, terminalMenuId, terminalAccountId } = draftState.targets[0];
+                                      updateTarget(target.id, { runner, model, agyAccountId, reasoningEffort, terminalMenuId, terminalAccountId });
                                     }}
                                   >
                                     使用规划器模型
@@ -1015,11 +1031,20 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                                     portal
                                     allowDefault
                                     defaultLabel={advising() ? "由主模型负责" : "跟随默认模型"}
-                                    title={target.advisorRole ? `选择${target.name}模型` : undefined}
+                                    title={target.advisorRole ? `选择${target.name}模型或终端 CLI` : undefined}
                                     prefix="模型"
                                     agentKind={runnerToAgentKind(target.runner)}
                                     agentKinds={availableAgentKinds()}
                                     model={target.model}
+                                    terminalMenus={target.advisorRole ? {
+                                      items: cliMenus(),
+                                      selectedId: target.terminalMenuId,
+                                      onPick: (id) => {
+                                        const item = cliMenus().find((menu) => menu.id === id);
+                                        const pick = item && terminalAdvisorPick(item);
+                                        if (pick) updateTarget(target.id, pick);
+                                      },
+                                    } : undefined}
                                     onPickModel={(kind, model) =>
                                       pickTargetModel(target, kind, model)
                                     }
@@ -1122,7 +1147,14 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                       </For>
                     </div>
 
-                    <Show when={!advising()} fallback={<div class="sdb-reuse-hint">{advisorHint()}</div>}>
+                    <Show when={!advising()} fallback={
+                      <div class="sdb-reuse-hint">
+                        {advisorHint()}
+                        <Show when={draftState.targets.some((t) => t.terminalMenuId)}>
+                          <div>CLI 需要授权时，请打开对应的终端子会话确认。</div>
+                        </Show>
+                      </div>
+                    }>
                       <button
                         type="button"
                         class="sdb-link-btn"

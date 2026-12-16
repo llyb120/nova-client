@@ -4,6 +4,7 @@
 //! commander brief generation & ACP revision deduplication, and the `nova_delegate`
 //! tool engine shared by Antigravity CLI/ACP (via `automation_mcp`) and Lyra (native tool).
 
+use super::terminal_advisors as cli;
 use super::store::{
     clear_session_config_in_file, delete_preset_in_file, get_sticky_thread_in_file,
     list_sticky_threads_for_commander, load_file, prune_sticky_for_session_config_in_file,
@@ -334,6 +335,8 @@ struct RunSignal {
     running: bool,
     cancelled: bool,
     launch_error: Option<String>,
+    // CLI outputs live in the native transcript, not in Thread.items.
+    cli_output: Option<Arc<str>>,
 }
 
 struct DelegatedSessionTrack {
@@ -678,7 +681,7 @@ impl OrchestratorRuntime {
             let store = state.store.lock().unwrap();
             snap.sticky_threads.retain(|_, tid| {
                 store.get(tid).is_some_and(|th| {
-                    !th.terminal_thread
+                    (!th.terminal_thread || cli::managed_child(th))
                         && !th.subagent
                         && !th.employee_thread
                         && !th.experience_thread
@@ -803,7 +806,7 @@ impl OrchestratorRuntime {
             .into_iter()
             .filter(|(_, tid)| {
                 store.get(tid).is_some_and(|th| {
-                    !th.terminal_thread
+                    (!th.terminal_thread || cli::managed_child(th))
                         && !th.subagent
                         && !th.employee_thread
                         && !th.experience_thread
@@ -1303,6 +1306,11 @@ impl OrchestratorRuntime {
         let state = self.app.state::<AppState>();
 
         let advising = matched_target.is_some_and(|t| t.advisor_role.is_some());
+        let cli_config = matched_target.filter(|t| t.runner.cli_mode().is_some())
+            .map(|t| t.cli_config(&state.settings.lock().unwrap().terminal_menu_items))
+            .transpose()?;
+        let cli_mode = cli_config.as_ref().map(|cfg| cfg.mode);
+        let is_cli = cli_mode.is_some();
         let advisor_launch = if advising {
             if state.settings.lock().unwrap().simple_mode {
                 return Err("简易模式由中转站统一选模，请先在设置中关闭简易模式".into());
@@ -1340,7 +1348,7 @@ impl OrchestratorRuntime {
             } else {
                 AgentKind::Lyra
             };
-            if !state.agent_enabled(&target_kind) {
+            if !is_cli && !state.agent_enabled(&target_kind) {
                 return Err(format!(
                     "目标后端「{}」未在 Nova 设置中启用，请先在设置中开启",
                     target_kind.label()
@@ -1353,7 +1361,9 @@ impl OrchestratorRuntime {
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or("");
-            let resolved_model = if advising {
+            let resolved_model = if is_cli {
+                matched_target.map(DelegateTarget::display_model)
+            } else if advising {
                 // Advisors always come from a model picker. Never fuzzy-match a different model.
                 Some(raw_model_query.to_string())
             } else {
@@ -1380,7 +1390,7 @@ impl OrchestratorRuntime {
                         }
                         let store = state.store.lock().unwrap();
                         store.get(tid).is_some_and(|th| {
-                            !th.terminal_thread
+                            cli_config.as_ref().map_or(!th.terminal_thread, |cfg| cli::matches_config(th, cfg))
                                 && !th.subagent
                                 && !th.employee_thread
                                 && !th.experience_thread
@@ -1454,7 +1464,7 @@ impl OrchestratorRuntime {
             if !thread_kind.is_supported() {
                 return Err("该会话后端不可用".into());
             }
-            if !state.agent_enabled(&thread_kind) {
+            if !is_cli && !state.agent_enabled(&thread_kind) {
                 return Err(format!(
                     "目标后端「{}」未在 Nova 设置中启用，请先在设置中开启",
                     thread_kind.label()
@@ -1508,6 +1518,7 @@ impl OrchestratorRuntime {
                 resolved_effort.as_deref(),
                 target_agy_account_id.as_deref(),
                 advising,
+                cli_config.as_ref(),
                 &provisional_alias,
                 &provisional_name,
                 &cmd_tid_str,
@@ -1554,28 +1565,6 @@ impl OrchestratorRuntime {
                 resolve_chain_root_id(&store.threads, cmd_tid)
             });
 
-            let created = crate::create_thread(
-                self.app.clone(),
-                self.app.state(),
-                effective_cwd,
-                Some(target_kind.clone()),
-                resolved_model.clone(),
-                Some(if advising && target_kind == AgentKind::Lyra {
-                    "plan".into()
-                } else {
-                    "build".into()
-                }),
-                resolved_effort.clone(),
-                Some(false),
-                Some(false),
-                None,
-                None,
-                parent_thread_id,
-                None,
-            )
-            .await?;
-
-            let tid = created.id.clone();
             let title_role = if active_config.is_some_and(SessionDelegateConfig::shared_advisor_session) {
                 "规划与验证"
             } else {
@@ -1586,11 +1575,42 @@ impl OrchestratorRuntime {
                 Some(custom) => format!("[指挥·{title_role}] {custom}"),
                 None => format!("[指挥·{title_role}] {}", summarize_title(&raw_prompt)),
             };
+            let created = if let Some(cfg) = cli_config {
+                crate::create_terminal_thread(
+                    self.app.clone(), self.app.state(), effective_cwd,
+                    Some(display_title.clone()), Some(cfg),
+                ).await?
+            } else {
+                crate::create_thread(
+                    self.app.clone(),
+                    self.app.state(),
+                    effective_cwd,
+                    Some(target_kind.clone()),
+                    resolved_model.clone(),
+                    Some(if advising && target_kind == AgentKind::Lyra {
+                        "plan".into()
+                    } else {
+                        "build".into()
+                    }),
+                    resolved_effort.clone(),
+                    Some(false),
+                    Some(false),
+                    None,
+                    None,
+                    parent_thread_id.clone(),
+                    None,
+                )
+                .await?
+            };
+            let tid = created.id.clone();
             {
                 let mut store = state.store.lock().unwrap();
                 if let Some(t) = store.get_mut(&tid) {
                     t.title = display_title;
                     t.title_locked = true;
+                    if is_cli {
+                        t.parent_thread_id = parent_thread_id;
+                    }
                     if target_kind == AgentKind::Antigravity {
                         if let Some(ref acc) = target_agy_account_id {
                             t.acp_account_id = Some(acc.clone());
@@ -1616,6 +1636,7 @@ impl OrchestratorRuntime {
                 running: true,
                 cancelled: false,
                 launch_error: None,
+                cli_output: is_cli.then(|| Arc::from("")),
             });
             self.sessions.lock().unwrap().insert(
                 tid.clone(),
@@ -1657,6 +1678,7 @@ impl OrchestratorRuntime {
         };
 
         drop(advisor_launch);
+        let agent_label = if is_cli { "terminal_cli" } else { effective_kind.as_str() };
 
         // 3. Register in-flight request (honors pre-cancel race).
         if let Some(req_id) = client_request_id.filter(|s| !s.is_empty()) {
@@ -1667,12 +1689,13 @@ impl OrchestratorRuntime {
                     running: false,
                     cancelled: true,
                     launch_error: None,
+                    cli_output: is_cli.then(|| Arc::from("")),
                 });
                 return Ok(json!({
                     "session_id": thread_id,
                     "thread_id": thread_id,
                     "worker": target_alias,
-                    "agent_kind": effective_kind.as_str(),
+                    "agent_kind": agent_label,
                     "model": effective_model,
                     "turns": turns,
                     "status": "cancelled",
@@ -1698,7 +1721,7 @@ impl OrchestratorRuntime {
                 commander_thread_id: cmd_tid_str.clone(),
                 target_alias: target_alias.clone(),
                 target_name: target_name.clone(),
-                agent_kind: effective_kind.as_str().to_string(),
+                agent_kind: agent_label.to_string(),
                 model: effective_model.clone(),
                 thread_id: thread_id.clone(),
                 status: DelegationStatus::Running,
@@ -1776,7 +1799,15 @@ impl OrchestratorRuntime {
                 .is_thread_cancelled(&tid_bg);
 
             let mut launch_error: Option<String> = None;
-            if !cancelled_before_start {
+            let mut cli_output: Option<Arc<str>> = is_cli.then(|| Arc::from(""));
+            if let Some(mode) = cli_mode.filter(|_| !cancelled_before_start) {
+                let cancelled = || rt_bg.in_flight.lock().unwrap().is_thread_cancelled(&tid_bg);
+                match cli::run(&app_bg, &tid_bg, mode, &final_prompt, cancelled).await {
+                    Ok(text) => cli_output = Some(Arc::from(text)),
+                    Err(err) if !cancelled() => launch_error = Some(err),
+                    Err(_) => {}
+                }
+            } else if !cancelled_before_start {
                 let state = app_bg.state::<AppState>();
                 match kind_bg {
                     AgentKind::Lyra => {
@@ -1816,9 +1847,10 @@ impl OrchestratorRuntime {
                 running: false,
                 cancelled: cancelled_flag,
                 launch_error: launch_error.clone(),
+                cli_output: cli_output.clone(),
             });
 
-            let outcome = inspect_thread_turn(&app_bg, &tid_bg, start_item_id);
+            let outcome = inspect_thread_turn(&app_bg, &tid_bg, start_item_id, cli_output.as_deref());
             let (status, err_opt, change_reason) = if cancelled_flag
                 || outcome.stop_reason.as_deref() == Some("cancelled")
             {
@@ -1843,7 +1875,7 @@ impl OrchestratorRuntime {
                     commander_thread_id: cmd_tid_bg.clone(),
                     target_alias: alias_bg.clone(),
                     target_name: name_bg.clone(),
-                    agent_kind: kind_bg.as_str().to_string(),
+                    agent_kind: if is_cli { "terminal_cli" } else { kind_bg.as_str() }.to_string(),
                     model: model_bg,
                     thread_id: tid_bg.clone(),
                     status,
@@ -1924,7 +1956,7 @@ impl OrchestratorRuntime {
                 "session_id": thread_id,
                 "thread_id": thread_id,
                 "worker": target_alias,
-                "agent_kind": effective_kind.as_str(),
+                "agent_kind": agent_label,
                 "model": effective_model,
                 "turns": turns,
                 "background": background,
@@ -1957,6 +1989,7 @@ impl OrchestratorRuntime {
             sig_running,
             sig_cancelled,
             sig_launch_error,
+            sig.cli_output.as_deref(),
             background,
             notify_on_complete,
         );
@@ -2051,6 +2084,7 @@ impl OrchestratorRuntime {
                 sig_running,
                 sig_cancelled,
                 sig_launch_error,
+                sig.cli_output.as_deref(),
                 background,
                 notify_on_complete,
             );
@@ -2067,6 +2101,18 @@ impl OrchestratorRuntime {
             let thread = store
                 .get(&session_id)
                 .ok_or_else(|| format!("委派会话不存在：{session_id}"))?;
+            if cli::managed_child(thread) {
+                let cfg = thread.terminal_config.as_ref().unwrap();
+                let model = cfg.model.clone();
+                let running = crate::is_running(&state, thread);
+                drop(store);
+                let turns = cli::history(&state, &session_id);
+                let output = turns.last().and_then(crate::workspace_terminal::AgyTurn::conclusion).unwrap_or_default();
+                return Ok(self.build_session_report(
+                    &session_id, "", &AgentKind::Lyra, &model, turns.len() as u32, 0, now_ms(),
+                    running, false, None, Some(output), false, false,
+                ));
+            }
             let user_turns = thread
                 .items
                 .iter()
@@ -2089,6 +2135,7 @@ impl OrchestratorRuntime {
             now_ms(),
             false,
             false,
+            None,
             None,
             false,
             false,
@@ -2126,6 +2173,25 @@ impl OrchestratorRuntime {
                 .ok_or_else(|| format!("会话不存在：{session_id}"))?;
             let running = crate::is_running(&state, thread);
 
+            if cli::managed_child(thread) {
+                let title = thread.title.clone();
+                let model = thread.terminal_config.as_ref().map(|c| c.model.clone());
+                drop(store);
+                let turns = cli::history(&state, &session_id);
+                let selected = &turns[turns.len().saturating_sub(last_turns)..];
+                let text = selected.iter().map(|turn| format!("[User]\n{}\n[Assistant]\n{}",
+                    turn.prompt, crate::workspace_terminal::AgyTurn::conclusion(turn).unwrap_or_default())).collect::<Vec<_>>().join("\n\n");
+                let running = running || self.sessions.lock().unwrap().get(&session_id)
+                    .is_some_and(|t| t.signal_tx.borrow().running);
+                if !running { self.mark_result_delivered(&session_id, None); }
+                return Ok(json!({
+                    "session_id": session_id, "thread_id": session_id, "running": running,
+                    "title": title, "model": model, "agent_kind": "terminal_cli",
+                    "turns_returned": selected.len(), "total_turns": turns.len(),
+                    "latest_output": truncate_tail(selected.last().and_then(crate::workspace_terminal::AgyTurn::conclusion).unwrap_or_default(), max_chars),
+                    "content": truncate_tail(&text, max_chars),
+                }));
+            }
             // Group items into turns starting at each Item::User.
             let mut turns: Vec<(String, Vec<String>, usize, Vec<String>)> = Vec::new();
             for item in &thread.items {
@@ -2269,7 +2335,7 @@ impl OrchestratorRuntime {
         let state = self.app.state::<AppState>();
         let kind = {
             let store = state.store.lock().unwrap();
-            store.get(&session_id).map(|t| t.agent_kind.clone())
+            store.get(&session_id).filter(|t| !t.terminal_thread).map(|t| t.agent_kind.clone())
         };
         if let Some(kind) = kind {
             cancel_thread_by_kind(&state, &session_id, &kind).await;
@@ -2303,6 +2369,7 @@ impl OrchestratorRuntime {
         requested_effort: Option<&str>,
         requested_agy_account_id: Option<&str>,
         advising: bool,
+        cli_config: Option<&crate::threads::TerminalSessionConfig>,
         target_alias: &str,
         target_name: &str,
         commander_thread_id: &str,
@@ -2338,7 +2405,11 @@ impl OrchestratorRuntime {
             let thread = store
                 .get_mut(thread_id)
                 .ok_or_else(|| format!("指定的目标会话不存在：{thread_id}"))?;
-            if thread.terminal_thread {
+            if let Some(cfg) = cli_config {
+                if !cli::matches_config(thread, cfg) {
+                    return Err("终端会话与当前规划器或验证器的配置不符".into());
+                }
+            } else if thread.terminal_thread {
                 return Err(
                     "不能通过 nova_delegate 直接驱动终端会话，请省略 session_id 新建 AI 子会话或选择普通对话会话".into(),
                 );
@@ -2355,28 +2426,33 @@ impl OrchestratorRuntime {
                     "该目标会话当前正在执行中（session_id={thread_id}），请先用该 session_id 调用 action=status 等待完成，或调用 action=cancel 取消"
                 ));
             }
-            if let Some(m) = requested_model.filter(|s| !s.is_empty()) {
-                if thread.model.as_deref() != Some(m) {
-                    thread.model = Some(m.to_string());
-                }
-            }
-            if advising {
-                if thread.agent_kind == AgentKind::Lyra {
-                    thread.mode = Some("plan".into());
-                }
-                thread.reasoning_effort = requested_effort.map(str::to_string);
-            } else if let Some(e) = requested_effort.filter(|s| !s.is_empty()) {
-                thread.reasoning_effort = Some(e.to_string());
-            }
-            if thread.agent_kind == AgentKind::Antigravity {
-                if let Some(acc) = requested_agy_account_id.filter(|s| !s.is_empty()) {
-                    thread.acp_account_id = Some(acc.to_string());
-                }
-            }
             let last_id = thread.items.last().map(Item::id).unwrap_or(0);
             let kind = thread.agent_kind.clone();
-            let model = thread.model.clone().unwrap_or_default();
-            store.save_thread(thread_id);
+            let model = if cli_config.is_some() {
+                requested_model.unwrap_or_default().to_owned()
+            } else {
+                if let Some(m) = requested_model.filter(|s| !s.is_empty()) {
+                    if thread.model.as_deref() != Some(m) {
+                        thread.model = Some(m.to_string());
+                    }
+                }
+                if advising {
+                    if thread.agent_kind == AgentKind::Lyra {
+                        thread.mode = Some("plan".into());
+                    }
+                    thread.reasoning_effort = requested_effort.map(str::to_string);
+                } else if let Some(e) = requested_effort.filter(|s| !s.is_empty()) {
+                    thread.reasoning_effort = Some(e.to_string());
+                }
+                if thread.agent_kind == AgentKind::Antigravity {
+                    if let Some(acc) = requested_agy_account_id.filter(|s| !s.is_empty()) {
+                        thread.acp_account_id = Some(acc.to_string());
+                    }
+                }
+                let model = thread.model.clone().unwrap_or_default();
+                store.save_thread(thread_id);
+                model
+            };
             (kind, model, last_id, running)
         };
 
@@ -2440,6 +2516,7 @@ impl OrchestratorRuntime {
             running: true,
             cancelled: false,
             launch_error: None,
+            cli_output: cli_config.map(|_| Arc::from("")),
         });
 
         Ok((
@@ -2548,17 +2625,18 @@ impl OrchestratorRuntime {
         sig_running: bool,
         sig_cancelled: bool,
         sig_launch_error: Option<String>,
+        cli_output: Option<&str>,
         background: bool,
         notify_on_complete: bool,
     ) -> Value {
         let state = self.app.state::<AppState>();
         let running = sig_running
-            || match kind {
+            || (cli_output.is_none() && match kind {
                 AgentKind::Lyra => state.lyra.is_running(thread_id),
                 AgentKind::Antigravity => state.antigravity.is_running(thread_id),
                 _ => false,
-            };
-        let inspected = inspect_thread_turn(&self.app, thread_id, start_item_id);
+            });
+        let inspected = inspect_thread_turn(&self.app, thread_id, start_item_id, cli_output);
         let elapsed_ms = now_ms().saturating_sub(started_ms).max(0);
 
         let (status, summary, error_opt) = if let Some(err) = sig_launch_error {
@@ -2635,7 +2713,7 @@ impl OrchestratorRuntime {
             "session_id": thread_id,
             "thread_id": thread_id,
             "worker": worker_alias,
-            "agent_kind": kind.as_str(),
+            "agent_kind": if cli_output.is_some() { "terminal_cli" } else { kind.as_str() },
             "model": model,
             "turns": turns,
             "background": background,
@@ -3270,7 +3348,7 @@ pub fn build_commander_brief(
             let bound = active_threads.get(&target.session_key())
                 .map(|id| format!("，已绑定 {id}")).unwrap_or_default();
             lines.push(format!("- {}（{}{}）：`nova_delegate(action=\"run\", worker=\"{}\", prompt=\"本轮任务和必要证据\")`",
-                target.name, target.model, bound, target.alias));
+                target.name, target.display_model(), bound, target.alias));
         }
         lines.push("每轮只按 worker 调用，不传 model、session_id 或 new_session。同一模型自动续聊同一会话，切换角色时保留上下文。返回 running 时用 action=status 和返回的 session_id 等待完成，勿重复发起。".into());
         return lines.join("\n");
@@ -3427,7 +3505,13 @@ fn inspect_thread_turn(
     app: &AppHandle,
     thread_id: &str,
     start_item_id: u64,
+    cli_output: Option<&str>,
 ) -> ThreadTurnInspection {
+    if let Some(text) = cli_output {
+        return ThreadTurnInspection {
+            output: text.to_owned(), error: None, stop_reason: None, tool_steps: 0, recent_steps: Vec::new(),
+        };
+    }
     let state = app.state::<AppState>();
     let store = state.store.lock().unwrap();
     let Some(thread) = store.get(thread_id) else {
@@ -3498,6 +3582,10 @@ fn current_step_progress(app: &AppHandle, thread_id: &str, start_item_id: u64) -
 }
 
 async fn cancel_thread_by_kind(state: &AppState, thread_id: &str, kind: &AgentKind) {
+    // The CLI driver observes the in-flight cancellation and interrupts its own PTY.
+    if state.store.lock().unwrap().get(thread_id).is_some_and(|t| t.terminal_thread) {
+        return;
+    }
     match kind {
         AgentKind::Lyra => state.lyra.cancel(thread_id).await,
         AgentKind::Antigravity => state.antigravity.cancel(thread_id).await,
@@ -3517,7 +3605,10 @@ fn extract_session_id_arg(arguments: &Value) -> Option<String> {
 
 fn runner_to_agent_kind(runner: DelegateRunnerKind) -> AgentKind {
     match runner {
-        DelegateRunnerKind::Lyra => AgentKind::Lyra,
+        // Like create_terminal_thread, use Lyra as the storage kind for terminal
+        // threads. Only cli::run drives their PTY, never the Lyra backend.
+        DelegateRunnerKind::Lyra | DelegateRunnerKind::CodexCli
+        | DelegateRunnerKind::AntigravityCli | DelegateRunnerKind::DevinCli => AgentKind::Lyra,
         DelegateRunnerKind::AntigravityAcp => AgentKind::Antigravity,
     }
 }

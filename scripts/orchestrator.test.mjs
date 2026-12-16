@@ -143,6 +143,21 @@ test("advisor picks keep implementation local and restore either optional role",
   assert.equal(shareAdvisorSession(reopened), false);
 });
 
+test("terminal advisors share by CLI, model and account, including the CLI default model", () => {
+  const { advisorSlots, advisorStages, shareAdvisorSession, terminalAdvisorPick } = orchMod;
+  const menu = { id: "c", name: "My CLI", mode: "codex", codexAccountId: "A", command: "ignored" };
+  assert.equal(terminalAdvisorPick({ ...menu, mode: "command" }), undefined);
+  assert.equal(terminalAdvisorPick({ ...menu, mode: undefined }), undefined);
+  const targets = advisorSlots([]).map((t, i) => ({ ...t, ...terminalAdvisorPick({ ...menu, id: "c" + i }) }));
+  assert.equal(targets[0].command, undefined);
+  assert.equal(shareAdvisorSession(targets), true);
+  assert.deepEqual(advisorStages(targets).map(s => s.owner), ["target", "self", "target"]);
+  for (const change of [{ model: "other" }, { codexAccountId: "B" }, { mode: "devin" }]) {
+    Object.assign(targets[1], terminalAdvisorPick({ ...menu, ...change }));
+    assert.equal(shareAdvisorSession(targets), false);
+  }
+});
+
 test("ACP advisors only fold native strength suffixes confirmed by the picker", () => {
   const { advisorSlots, shareAdvisorSession } = orchMod;
   const targets = advisorSlots([], "strong").map((t) => ({ ...t, runner: "antigravity_acp" }));
@@ -870,6 +885,12 @@ async function compileSessionDelegateBundle(dev) {
         lyraEnabled: true,
         antigravityEnabled: true,
         simpleMode: false,
+        terminalMenuItems: [
+          { id: "c", name: "Codex CLI", mode: "codex", codexAccountId: "test-account", model: "gpt-5.4" },
+          { id: "a", name: "反重力 CLI", mode: "antigravity", agyAccountId: "acc-1" },
+          { id: "d", name: "Devin CLI", mode: "devin" },
+          { id: "s", name: "PowerShell", mode: "command" },
+        ],
       },
       antigravityAccounts: {
         accounts: [
@@ -1351,6 +1372,28 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
       await page.locator(".sdb-status-text", { hasText: "规划与验证" }).waitFor();
       const shared = await savedAdvisors();
       assert.equal(shared.targets[0].model, shared.targets[1].model);
+      const selectCli = async (picker, name) => {
+        await picker.click();
+        await page.locator(".sel-group-row", { hasText: "终端" }).click();
+        assert.equal(await page.locator(".sel-item", { hasText: "PowerShell" }).count(), 0);
+        await page.locator(".sel-item", { hasText: name }).click();
+      };
+      await page.locator(".sdb-status-pill").click();
+      await selectCli(picks.first(), "Codex CLI");
+      await page.getByText(/两个角色各自续聊/).waitFor();
+      await page.getByRole("button", { name: "使用规划器模型" }).click();
+      await page.getByText(/规划和验证共用一段会话/).waitFor();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.locator(".sdb-status-text", { hasText: "终端 · Codex CLI" }).waitFor();
+      assert.deepEqual((await savedAdvisors()).targets.map(t => [t.runner, t.terminalMenuId, t.terminalAccountId]),
+        [["codex_cli", "c", "test-account"], ["codex_cli", "c", "test-account"]]);
+      await page.locator(".sdb-status-pill").click();
+      assert.match(await picks.last().innerText(), /Codex CLI/);
+      await selectCli(picks.first(), "反重力 CLI");
+      await selectCli(picks.last(), "Devin CLI");
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.locator(".sdb-modal").waitFor({ state: "detached" });
+      assert.deepEqual((await savedAdvisors()).targets.map(t => t.runner), ["antigravity_cli", "devin_cli"]);
       await page.locator(".sdb-status-pill").click();
       await picks.first().click();
       await page.locator(".sel-item", { hasText: "由主模型负责" }).click();
@@ -2659,14 +2702,17 @@ test("HomeView renders SessionDelegateBar in draft mode, binds config on submit,
       await page.locator(".sel-item", { hasText: "DeepSeek / DeepSeek Chat" }).click();
       await triggerBtn.click();
       await page.getByRole("button", { name: "规划器 → 主模型实现 → 验证器" }).click();
+      await page.locator(".sdb-model-picker-wrap .pill").last().click();
+      await page.locator(".sel-group-row", { hasText: "终端" }).click();
+      await page.locator(".sel-item", { hasText: "Codex CLI" }).click();
       await page.getByRole("button", { name: "保存并启用" }).click();
       await textarea.fill("按规划完成修改和验证");
       await page.locator(".home-composer button.composer-btn.send").click();
       await triggerBtn.waitFor();
       const ds = await page.evaluate(() => window.__homeEvents.optimisticCalls.at(-1));
       assert.equal(ds.model, "deepseek/deepseek-chat");
-      assert.deepEqual(ds.delegateDraft.targets.map((t) => [t.advisorRole, t.model]), [
-        ["planner", "local-codex/gpt-5.4"], ["verifier", "local-codex/gpt-5.4"],
+      assert.deepEqual(ds.delegateDraft.targets.map((t) => [t.advisorRole, t.runner, t.model]), [
+        ["planner", "lyra", "local-codex/gpt-5.4"], ["verifier", "codex_cli", "gpt-5.4"],
       ]);
 
       // 4. Configure again, test quick disable + re-open + submit with Antigravity CLI preset
