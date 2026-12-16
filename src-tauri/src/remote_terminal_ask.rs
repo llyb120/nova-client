@@ -882,6 +882,7 @@ pub(crate) async fn write_callback_to_pty(
         payload.to_string(),
         crate::workspace_terminal::TerminalPromptSubmitMode::Enter,
         false,
+        true,
     )
     .await?;
     Ok(true)
@@ -926,11 +927,13 @@ pub(crate) async fn write_prompt_with_images_to_live_thread(
     let session = terminals
         .live_session_for_thread(thread_id)
         .ok_or("CLI 终端未运行")?;
+    let allow_editor_fast_path = paste_res.pasted_paths.is_empty();
     crate::workspace_terminal::write_prompt_to_session(
         session,
         payload,
         crate::workspace_terminal::TerminalPromptSubmitMode::Enter,
         false,
+        allow_editor_fast_path,
     )
     .await
 }

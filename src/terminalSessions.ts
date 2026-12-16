@@ -75,6 +75,7 @@ export type TerminalPromptSubmitMode = "none" | "enter" | "steer";
 export type TerminalWritePromptOptions = {
   submit: TerminalPromptSubmitMode;
   useBracketedPaste?: boolean;
+  allowEditorFastPath?: boolean;
 };
 
 /** Tests replace only this native IPC boundary, not xterm or the component. */
@@ -113,6 +114,7 @@ export const terminalApi = {
       text,
       submit: options.submit,
       useBracketedPaste: !!options.useBracketedPaste,
+      allowEditorFastPath: options.allowEditorFastPath ?? true,
     }),
   resize: (id: string, cols: number, rows: number) => invoke<void>("terminal_resize", { id, cols, rows }),
   ack: (id: string, bytes: number, viewerId?: number | null) =>
@@ -1363,6 +1365,7 @@ export async function sendTerminalInput(
     submit?: boolean | "steer";
     useTerminalPaste?: boolean;
     skipTx?: boolean;
+    allowEditorFastPath?: boolean | (() => boolean);
     beforeText?: () => Promise<string | null>;
   },
 ): Promise<boolean> {
@@ -1392,6 +1395,10 @@ export async function sendTerminalInput(
     const isWindowsConpty = tab.terminal.options.windowsPty?.backend === "conpty";
     const submitMode: TerminalPromptSubmitMode =
       options?.submit === false ? "none" : options?.submit === "steer" ? "steer" : "enter";
+    const allowEditorFastPath =
+      typeof options?.allowEditorFastPath === "function"
+        ? options.allowEditorFastPath()
+        : (options?.allowEditorFastPath ?? true);
     if (
       !options?.useTerminalPaste &&
       typeof tab.sendPrompt === "function" &&
@@ -1402,6 +1409,7 @@ export async function sendTerminalInput(
       const outcome = await tab.sendPrompt(normalized, {
         submit: submitMode,
         useBracketedPaste,
+        allowEditorFastPath,
       });
       if (outcome === "sent") return ready();
       if (outcome === "error") return false;
@@ -1507,6 +1515,7 @@ export async function sendTerminalKeySteps(
           submit: false,
           useTerminalPaste: false,
           skipTx: true,
+          allowEditorFastPath: false,
         });
         if (!ok) return false;
       }

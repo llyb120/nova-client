@@ -330,7 +330,7 @@ async function assertImeAndInputGuards(id) {
   );
   assert.deepEqual(codexWrites.at(-1).data, [13], 'Codex steer must submit with Enter (0x0d)');
 
-  // 7. Single-IPC writePrompt fast path: 1 IPC call for long multiline prompts, and unknown-command falls back cleanly.
+  // 7. Single-IPC writePrompt fast path: 1 IPC call for long multiline prompts, key-steps disable editor fast path, and unknown-command falls back cleanly.
   const writePromptSummary = await page.evaluate(async (tid) => {
     const calls = [];
     const beforeLegacyWrites = window.termTest.writes.length;
@@ -371,8 +371,10 @@ async function assertImeAndInputGuards(id) {
   assert.equal(writePromptSummary.okFallback, true);
   assert.equal(writePromptSummary.calls.length, 2, 'long prompt + key-step text should each issue exactly 1 writePrompt IPC');
   assert.equal(writePromptSummary.calls[0].options.submit, 'enter');
+  assert.equal(writePromptSummary.calls[0].options.allowEditorFastPath, true);
   assert.equal(writePromptSummary.calls[0].text.split('\n').length, 120);
   assert.equal(writePromptSummary.calls[1].options.submit, 'none');
+  assert.equal(writePromptSummary.calls[1].options.allowEditorFastPath, false);
   assert.equal(writePromptSummary.legacyWriteCountDuringFast, 1, 'only the single 0x33 key-step byte should use legacy terminal_write');
   assert.equal(writePromptSummary.fallbackCombined, '兼容旧主机\r', 'unknown terminal_write_prompt must fall back cleanly');
 }

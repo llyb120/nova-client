@@ -1038,6 +1038,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         sent = await sendTerminalInput(tab, "", {
           submit: submitMode,
           useTerminalPaste: false,
+          allowEditorFastPath: () => pastedImagePaths.length === 0,
           beforeText: async () => {
             let pasted: string[] = [];
             let failed: string[] = nativeImagePaths;
