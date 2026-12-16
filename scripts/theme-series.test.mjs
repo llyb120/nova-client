@@ -332,7 +332,7 @@ try {
     await sample.dispose();
     if (key === 'assassin') {
       // Sample the real blade and the leaf layer at fixed times, independently of RAF speed.
-      const cut = await painting.evaluate(async art => {
+      const cuts = await painting.evaluate(async art => {
         const { createLeaves, windTime } = await import('/src/components/fate/leaves.ts');
         const leaves = await createLeaves();
         const canvas = document.createElement('canvas');
@@ -341,27 +341,49 @@ try {
         const ctx = canvas.getContext('2d', { willReadFrequently:true });
         ctx.drawImage(art,0,0);
         // The bright upper contour bows upwards between the tip and the grip.
+        const band = ctx.getImageData(0,555,canvas.width,60).data;
         const rim = x => {
-          const column = ctx.getImageData(x,555,1,60).data;
-          const row = column.findIndex((v,i) => i%4 === 0 && v > 170);
-          return row < 0 ? NaN : 555 + row / 4;
+          for (let row = 0; row < 60; row++) {
+            // Exclude the pink blossoms above the right end of the highlight.
+            if (band[4 * (row * canvas.width + x)] > 205) return 555 + row;
+          }
+          return NaN;
         };
-        const edge = rim(742);
-        const up = rim(320) > edge + 20 && rim(940) > edge + 5;
+        const up = rim(320) > rim(742) + 20 && rim(940) > rim(742) + 5;
         const frame = t => {
           ctx.clearRect(0,0,canvas.width,canvas.height);
           leaves(ctx,t,windTime(t));
         };
         const ink = (x,y,w,h) => ctx.getImageData(x,y,w,h).data.some((v,i) => i%4 === 3 && v > 170);
-        frame(4.5);
-        const above = ink(723,539,38,21) && !ink(739,565,6,7);
-        frame(4.72);
-        const glint = ctx.getImageData(742,571,1,1).data[2];
-        frame(5.35);
-        const split = ink(676,598,65,85) && ink(765,598,70,85) && !ink(746,600,16,80);
-        return { edge, up, above, glint, split, still: windTime(4.25) === windTime(4.6) };
+        return Array.from({length: 6}, (_,round) => {
+          const t = 8 * round;
+          // Locate the foreground leaf just before contact, excluding faint distant leaves.
+          frame(t + 4.59);
+          const pixels = ctx.getImageData(500,530,450,60).data;
+          let left = 450, right = 0, bottom = 0;
+          for (let i = 3; i < pixels.length; i += 4) {
+            if (pixels[i] <= 230) continue;
+            const col = (i >> 2) % 450;
+            left = Math.min(left, col);
+            right = Math.max(right, col);
+            bottom = Math.floor(i / (4 * 450)) + 530;
+          }
+          const x = 500 + Math.round((left + right) / 2), y = rim(x);
+          const touch = Math.abs(bottom - y) <= 4;
+          frame(t + 4.5);
+          const above = ink(x-19,y-33,38,21) && !ink(x-3,y-4,6,7);
+          frame(t + 4.72);
+          const glint = ctx.getImageData(x-3,y-1,7,5).data.some((v,i,data) =>
+            i%4 === 2 && v > 200 && data[i+1] > 150);
+          frame(t + 5.55);
+          const split = ink(x-100,y+40,95,100) && ink(x+5,y+40,95,100) && !ink(x-3,y+40,6,100);
+          return { x, y, up, touch, above, glint, split, still: windTime(t+4.25) === windTime(t+4.6) };
+        });
       });
-      assert.ok(Math.abs(cut.edge - 570) <= 2 && cut.up && cut.above && cut.glint > 180 && cut.split && cut.still, JSON.stringify(cut));
+      for (const [i, cut] of cuts.entries()) {
+        assert.ok(cut.up && cut.touch && cut.above && cut.glint && cut.split && cut.still, JSON.stringify(cut));
+        if (i) assert.ok(Math.abs(cut.x - cuts[i-1].x) > 55, 'Consecutive contacts should be visibly distinct');
+      }
     }
     await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
     await fateMotion.click();
