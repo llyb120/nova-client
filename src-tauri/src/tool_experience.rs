@@ -270,11 +270,23 @@ fn graph(routes: &[&Entry]) -> Value {
     })).collect::<Vec<_>>(), "routes":routes.iter().map(|e| summary(e)).collect::<Vec<_>>()})
 }
 
-fn read_entries(dir: &Path) -> Result<(fs::File, Vec<Entry>)> {
+// Concurrent tool processes can briefly inherit the descriptor at fork.
+// Explicitly release the lock so a replay can read a just-saved recipe.
+#[derive(Debug)]
+struct StoreLock(fs::File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn read_entries(dir: &Path) -> Result<(StoreLock, Vec<Entry>)> {
     fs::create_dir_all(dir).map_err(err)?;
     // Cross-process lock also covers simultaneous Nova instances; never remove this lock file.
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("store.lock")).map_err(err)?;
     lock.try_lock().map_err(|e| format!("经验库忙，请稍后重试：{e}"))?;
+    let lock = StoreLock(lock);
     let path = dir.join("routes.json");
     let entries: Vec<Entry> = match fs::File::open(&path) {
         Ok(file) => {
@@ -1197,6 +1209,18 @@ pub(crate) fn analyze_session_outcomes_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_block_next_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lock, _) = read_entries(dir.path()).unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(read_entries(dir.path()).is_err());
+        drop(lock);
+        read_entries(dir.path()).unwrap();
+        drop(inherited);
+    }
 
     #[test]
     fn async_save_validates_first_and_persists_in_background() {
