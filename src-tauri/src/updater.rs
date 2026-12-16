@@ -8,6 +8,9 @@
 //! - Linux：`nova-linux-{aarch64|x86_64}-{version}.zip`（内含 `Nova`）
 //!
 //! 仓库：`option_env!("NOVA_GH_REPO")` 或下方默认 `llyb120/nova-client`。
+//!
+//! Release 布局：Windows 使用主 tag（`v*` / `dev-v*`）；Linux/macOS 迟到产物发布到独立 tag
+//! （`linux-v*` / `linux-dev-v*` / `macos-v*` / `macos-dev-v*`），已发布的不可变主 Release 不再追加。
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -249,9 +252,9 @@ fn github_repo() -> &'static str {
     option_env!("NOVA_GH_REPO").unwrap_or("llyb120/nova-client")
 }
 
-fn github_api_latest(channel: &str) -> String {
-    if channel != "release" {
-        // 三个通道各保留 10 个发布，拉取 100 条避免其它通道挤掉目标版本。
+fn github_api_latest_for(channel: &str, platform: &str) -> String {
+    if channel != "release" || !platform.is_empty() {
+        // 各通道各保留 10 个发布；平台 Release 与主 Release 共用列表，拉取 100 条避免被挤掉。
         format!(
             "https://api.github.com/repos/{}/releases?per_page=100",
             github_repo()
@@ -264,6 +267,10 @@ fn github_api_latest(channel: &str) -> String {
     }
 }
 
+fn github_api_latest(channel: &str) -> String {
+    github_api_latest_for(channel, platform_release_prefix())
+}
+
 fn selected_update_channel(app: &AppHandle) -> String {
     crate::settings::Settings::load(&crate::nova_data_dir(app)).update_channel
 }
@@ -272,31 +279,96 @@ fn compiled_update_channel() -> &'static str {
     option_env!("NOVA_BUILD_CHANNEL").unwrap_or("release")
 }
 
-fn select_release(value: Value, channel: &str) -> Option<Value> {
-    if channel == "release" {
-        return Some(value);
+/// 当前平台专属 Release tag 前缀；Windows 沿用主 Release（空前缀）。
+fn platform_release_prefix() -> &'static str {
+    if update_channel().starts_with("nova-linux-") {
+        "linux-"
+    } else if update_channel().starts_with("nova-macos-") {
+        "macos-"
+    } else {
+        ""
     }
-    value
-        .as_array()?
-        .iter()
-        .find(|release| {
-            release["prerelease"].as_bool() == Some(true)
-                && release["draft"].as_bool() != Some(true)
-                && release["tag_name"]
-                    .as_str()
-                    .is_some_and(|tag| tag.starts_with("dev-v"))
-        })
-        .cloned()
+}
+
+/// 解析同渠道 tag 为 `(所属平台前缀, 版本号)`；空前缀为主 Release（兼容历史统一发布）。
+fn parse_release_tag(tag: &str, channel: &str) -> Option<(&'static str, String)> {
+    let channel_prefix = if channel == "develop" { "dev-v" } else { "v" };
+    let tag = tag.trim();
+    let platform = ["linux-", "macos-", ""]
+        .into_iter()
+        .find(|prefix| tag.starts_with(*prefix))?;
+    let version = tag.strip_prefix(platform)?.strip_prefix(channel_prefix)?;
+    (!version.is_empty()).then_some((platform, version.to_string()))
+}
+
+fn parse_release_version(release: &Value) -> Option<String> {
+    let tag = release["tag_name"].as_str()?.trim();
+    ["release", "develop"]
+        .into_iter()
+        .find_map(|channel| parse_release_tag(tag, channel).map(|(_, version)| version))
+}
+
+fn prerelease_matches_channel(release: &Value, channel: &str) -> bool {
+    let is_prerelease = release["prerelease"].as_bool().unwrap_or(false);
+    let is_draft = release["draft"].as_bool().unwrap_or(false);
+    !is_draft && is_prerelease == (channel == "develop")
+}
+
+fn select_release_for_platform(
+    value: Value,
+    channel: &str,
+    platform: &str,
+    asset_prefix: &str,
+) -> Option<Value> {
+    if channel != "develop" && channel != "release" {
+        return None;
+    }
+    let candidates: Vec<&Value> = match &value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![&value],
+        _ => Vec::new(),
+    };
+    let mut best: Option<(&Value, (u64, u64, u64), u8)> = None;
+    for release in candidates {
+        if !prerelease_matches_channel(release, channel) {
+            continue;
+        }
+        let Some(tag) = release["tag_name"].as_str() else {
+            continue;
+        };
+        let Some((owner, version)) = parse_release_tag(tag, channel) else {
+            continue;
+        };
+        // 主 Release 只收 Windows；Linux/macOS 收自己的平台 Release，并兼容旧统一 Release。
+        if !(owner == platform || (owner.is_empty() && !platform.is_empty())) {
+            continue;
+        }
+        let Some(ver) = parse_ver(&version) else {
+            continue;
+        };
+        let want = format!("{asset_prefix}-{version}.zip");
+        if resolve_release_asset(release, &want).is_none() {
+            continue;
+        }
+        // 同版本优先平台专属 Release，其次才是历史统一 Release。
+        let rank = u8::from(owner == platform && !platform.is_empty());
+        let better = match best {
+            None => true,
+            Some((_, best_ver, best_rank)) => (ver, rank) > (best_ver, best_rank),
+        };
+        if better {
+            best = Some((release, ver, rank));
+        }
+    }
+    best.map(|(release, _, _)| release.clone())
+}
+
+fn select_release(value: Value, channel: &str) -> Option<Value> {
+    select_release_for_platform(value, channel, platform_release_prefix(), update_channel())
 }
 
 fn release_version(release: &Value) -> String {
-    release["tag_name"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .trim_start_matches("dev-")
-        .trim_start_matches('v')
-        .to_string()
+    parse_release_version(release).unwrap_or_default()
 }
 
 fn asset_name_for(version: &str) -> String {
@@ -1388,33 +1460,63 @@ async fn request_update_release(
     send_update_get(url, "application/vnd.github+json", user_agent, request_timeout).await
 }
 
-fn release_tag_from_feed(feed: &str, channel: &str) -> Option<String> {
-    feed.split("<entry>").skip(1).find_map(|entry| {
-        let id = entry.split_once("<id>")?.1.split_once("</id>")?.0.trim();
-        let repository_and_tag = id.split_once("Repository/")?.1;
-        let tag = repository_and_tag.split_once('/')?.1.trim();
-        let matches_channel = tag.starts_with(match channel {
-            "develop" => "dev-v",
-            _ => "v",
-        });
-        matches_channel.then(|| tag.to_string())
-    })
+fn release_tags_from_feed_for(feed: &str, channel: &str, platform: &str) -> Vec<String> {
+    let mut ranked: Vec<((u64, u64, u64), u8, String)> = Vec::new();
+    for entry in feed.split("<entry>").skip(1) {
+        let Some(tag) = entry
+            .split_once("<id>")
+            .and_then(|(_, rest)| rest.split_once("</id>"))
+            .map(|(id, _)| id.trim())
+            .and_then(|id| id.split_once("Repository/"))
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map(|(_, tag)| tag.trim().to_string())
+        else {
+            continue;
+        };
+        let Some((owner, version)) = parse_release_tag(&tag, channel) else {
+            continue;
+        };
+        if !(owner == platform || (owner.is_empty() && !platform.is_empty())) {
+            continue;
+        }
+        let Some(ver) = parse_ver(&version) else {
+            continue;
+        };
+        // 平台专属 Release 同版本优先于旧统一 Release。
+        let rank = u8::from(owner == platform && !platform.is_empty());
+        ranked.push((ver, rank, tag));
+    }
+    ranked.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    ranked.into_iter().map(|(_, _, tag)| tag).collect()
 }
 
-fn release_from_tag_with_base(
+fn release_tag_from_feed_for(feed: &str, channel: &str, platform: &str) -> Option<String> {
+    release_tags_from_feed_for(feed, channel, platform).into_iter().next()
+}
+
+fn release_tag_from_feed(feed: &str, channel: &str) -> Option<String> {
+    release_tag_from_feed_for(feed, channel, platform_release_prefix())
+}
+
+
+
+fn release_from_tag_with_base_for(
     base_url: &str,
     repo: &str,
     tag: &str,
     channel: &str,
+    platform: &str,
+    asset_prefix: &str,
 ) -> Option<Value> {
     let tag = tag.trim();
-    let version = tag.trim_start_matches("dev-").trim_start_matches('v');
-    if version.is_empty() {
+    let (owner, version) = parse_release_tag(tag, channel)?;
+    // 与候选筛选一致：主 Release 仅供 Windows；Linux/macOS 只收本平台 tag 或旧统一 tag。
+    if !(owner == platform || (owner.is_empty() && !platform.is_empty())) {
         return None;
     }
     let base = base_url.trim_end_matches('/');
     let download_base = format!("{base}/{repo}/releases/download/{tag}");
-    let zip_asset = asset_name_for(version);
+    let zip_asset = format!("{asset_prefix}-{version}.zip");
     let manifest_asset = nova_delta::MANIFEST_ASSET_NAME;
     Some(json!({
         "tag_name": tag,
@@ -1434,17 +1536,64 @@ fn release_from_tag_with_base(
     }))
 }
 
+fn release_from_tag_with_base(
+    base_url: &str,
+    repo: &str,
+    tag: &str,
+    channel: &str,
+) -> Option<Value> {
+    release_from_tag_with_base_for(
+        base_url,
+        repo,
+        tag,
+        channel,
+        platform_release_prefix(),
+        update_channel(),
+    )
+}
+
 fn release_from_tag(tag: &str, channel: &str) -> Option<Value> {
     release_from_tag_with_base("https://github.com", github_repo(), tag, channel)
 }
 
+/// Atom 只列 tag 不列资产；探测当前架构 ZIP 是否存在，404/410 时继续尝试下一候选。
+async fn release_asset_available(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<bool, String> {
+    let classify = |status: reqwest::StatusCode| match status {
+        reqwest::StatusCode::OK | reqwest::StatusCode::PARTIAL_CONTENT => Some(true),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE => Some(false),
+        _ => None,
+    };
+    let response = client
+        .head(url)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(found) = classify(response.status()) {
+        return Ok(found);
+    }
+    let response = client
+        .get(url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    match classify(response.status()) {
+        Some(found) => Ok(found),
+        None => Err(format!("备用更新源 HTTP {}", response.status())),
+    }
+}
+
 /// GitHub REST API 的匿名额度按出口 IP 共享；额度耗尽返回 403 时改走不计该额度的
-/// Releases 网页/Atom，并按项目固定的资产命名约定构造下载地址。
+/// Releases 网页/Atom，并探测当前架构更新包确实存在后再采用。
 async fn github_web_release(
     client: &reqwest::Client,
     channel: &str,
 ) -> Result<Option<Value>, String> {
-    let tag = if channel != "release" {
+    let platform = platform_release_prefix();
+    if channel != "release" || !platform.is_empty() {
         let response = client
             .get(format!(
                 "https://github.com/{}/releases.atom",
@@ -1457,32 +1606,52 @@ async fn github_web_release(
         if !response.status().is_success() {
             return Err(format!("备用更新源 HTTP {}", response.status()));
         }
-        release_tag_from_feed(
-            &response.text().await.map_err(|error| error.to_string())?,
-            channel,
-        )
-    } else {
-        let response = client
-            .get(format!(
-                "https://github.com/{}/releases/latest",
-                github_repo()
-            ))
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        for tag in release_tags_from_feed_for(&body, channel, platform) {
+            let Some(release) = release_from_tag(&tag, channel) else {
+                continue;
+            };
+            let version = release_version(&release);
+            let Some(zip) = resolve_release_asset(&release, &asset_name_for(&version)) else {
+                continue;
+            };
+            if release_asset_available(client, &zip.url).await? {
+                return Ok(Some(release));
+            }
         }
-        if !response.status().is_success() {
-            return Err(format!("备用更新源 HTTP {}", response.status()));
-        }
-        response
-            .url()
-            .path()
-            .split_once("/releases/tag/")
-            .map(|(_, tag)| tag.to_string())
-    };
+        return Ok(None);
+    }
+    let response = client
+        .get(format!(
+            "https://github.com/{}/releases/latest",
+            github_repo()
+        ))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(format!("备用更新源 HTTP {}", response.status()));
+    }
+    let tag = response
+        .url()
+        .path()
+        .split_once("/releases/tag/")
+        .map(|(_, tag)| tag.to_string());
     Ok(tag.and_then(|tag| release_from_tag(&tag, channel)))
+}
+
+const MAX_RELEASE_PAGES: usize = 5;
+
+fn response_next_link(response: &reqwest::Response) -> Option<String> {
+    let link = response.headers().get(reqwest::header::LINK)?.to_str().ok()?;
+    link.split(',').find_map(|part| {
+        let (url, rest) = part.split_once(';')?;
+        rest.contains("rel=\"next\"")
+            .then(|| url.trim().trim_start_matches('<').trim_end_matches('>').to_string())
+    })
 }
 
 async fn fetch_update_release(
@@ -1501,11 +1670,45 @@ async fn fetch_update_release(
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    let raw = response
+    let mut next_url = response_next_link(&response);
+    let raw: Value = response
         .json()
         .await
         .map_err(|error| format!("更新信息解析失败:{error}"))?;
-    Ok((select_release(raw, channel), client))
+    let mut candidates = match raw {
+        Value::Array(items) => items,
+        other => vec![other],
+    };
+    let mut pages_fetched = 1;
+    // 平台 Release 与主 Release 共用列表接口，有限翻页收集候选后统一选最高可用版本。
+    while let Some(next) = next_url.take() {
+        if pages_fetched >= MAX_RELEASE_PAGES {
+            break;
+        }
+        let Ok((resp, _)) = request_update_release(&next, user_agent, request_timeout).await else {
+            // 后续页失败时保留已收集候选；若一页都没有可用版本，返回明确错误避免误报“无更新”。
+            if select_release(Value::Array(candidates.clone()), channel).is_none() {
+                return Err(format!("更新源分页请求失败:{next}"));
+            }
+            break;
+        };
+        if !resp.status().is_success() {
+            if select_release(Value::Array(candidates.clone()), channel).is_none() {
+                return Err(format!("更新源分页返回 HTTP {}", resp.status()));
+            }
+            break;
+        }
+        next_url = response_next_link(&resp);
+        let Ok(Value::Array(mut page)) = resp.json::<Value>().await else {
+            if select_release(Value::Array(candidates.clone()), channel).is_none() {
+                return Err("更新源分页响应解析失败".to_string());
+            }
+            break;
+        };
+        candidates.append(&mut page);
+        pages_fetched += 1;
+    }
+    Ok((select_release(Value::Array(candidates), channel), client))
 }
 
 async fn fetch_manifest_cached(
@@ -1755,12 +1958,21 @@ async fn resolve_desktop_update_plan(app: &AppHandle) -> Result<UpdatePlan, Stri
     .await
     .map_err(|e| format!("检查更新失败:{e}"))?;
     let current_exe = std::env::current_exe().ok();
+    let compiled_channel = compiled_update_channel();
     let plan = plan_update_for_release(
         release.as_ref(),
         github_repo(),
         &channel,
         &current,
-        |latest, cur| latest != cur || channel != compiled_update_channel(),
+        |latest, cur| {
+            if channel != compiled_channel {
+                return true;
+            }
+            match (parse_ver(latest), parse_ver(cur)) {
+                (Some(latest), Some(cur)) => latest > cur,
+                _ => latest != cur,
+            }
+        },
         |latest, chan| {
             valid_staged(app)
                 .map(|m| m.version == latest && m.channel == chan)
@@ -2735,8 +2947,9 @@ pub fn cleanup_old() {
 #[cfg(test)]
 mod tests {
     use super::{
-        asset_name_for, github_api_latest, release_from_tag, release_tag_from_feed, release_version,
-        select_release, should_retry_update_without_proxy, staged_is_latest_discovered,
+        asset_name_for, github_api_latest_for, github_repo, release_from_tag, release_from_tag_with_base,
+        release_from_tag_with_base_for, release_tag_from_feed_for, release_tags_from_feed_for, release_version,
+        select_release_for_platform, should_retry_update_without_proxy, staged_is_latest_discovered,
     };
     use reqwest::StatusCode;
 
@@ -2747,15 +2960,56 @@ mod tests {
             <entry><id>tag:github.com,2008:Repository/1/v1.2.3</id></entry>
             <entry><id>tag:github.com,2008:Repository/1/pre-v1.2.4</id></entry>
         "#;
+        // Windows (legacy feed test): main channel tags only.
         assert_eq!(
-            release_tag_from_feed(feed, "release").as_deref(),
+            release_tag_from_feed_for(feed, "release", "").as_deref(),
             Some("v1.2.3")
         );
         assert_eq!(
-            release_tag_from_feed(feed, "develop").as_deref(),
+            release_tag_from_feed_for(feed, "develop", "").as_deref(),
             Some("dev-v1.2.5")
         );
-        assert!(release_tag_from_feed("", "develop").is_none());
+        assert!(release_tag_from_feed_for("", "develop", "").is_none());
+
+        // Linux/macOS: platform tags win; legacy unified tags remain compatible.
+        let platform_feed = r#"
+            <entry><id>tag:github.com,2008:Repository/1/v1.2.10</id></entry>
+            <entry><id>tag:github.com,2008:Repository/1/linux-v1.2.5</id></entry>
+            <entry><id>tag:github.com,2008:Repository/1/linux-v1.2.10</id></entry>
+            <entry><id>tag:github.com,2008:Repository/1/macos-v1.3.0</id></entry>
+            <entry><id>tag:github.com,2008:Repository/1/linux-dev-v1.4.0</id></entry>
+        "#;
+        // 同版本平台专属 tag 优先于旧统一 tag；更高版本的平台 tag 胜出。
+        assert_eq!(
+            release_tag_from_feed_for(platform_feed, "release", "linux-").as_deref(),
+            Some("linux-v1.2.10")
+        );
+        assert_eq!(
+            release_tag_from_feed_for(platform_feed, "release", "macos-").as_deref(),
+            Some("macos-v1.3.0")
+        );
+        assert_eq!(
+            release_tag_from_feed_for(platform_feed, "develop", "linux-").as_deref(),
+            Some("linux-dev-v1.4.0")
+        );
+        let legacy_only = r#"
+            <entry><id>tag:github.com,2008:Repository/1/v1.1.0</id></entry>
+        "#;
+        assert_eq!(
+            release_tag_from_feed_for(legacy_only, "release", "linux-").as_deref(),
+            Some("v1.1.0")
+        );
+        // Atom fallback 遍历顺序：数值版本降序，同版本平台专属 tag 在前，旧统一 tag 在后。
+        let both = r#"
+            <entry><id>tag:github.com,2008:Repository/1/v1.2.4</id></entry>
+            <entry><id>tag:github.com,2008:Repository/1/macos-v1.2.4</id></entry>
+            <entry><id>tag:github.com,2008:Repository/1/v1.2.6</id></entry>
+            <entry><id>tag:github.com,2008:Repository/1/linux-v1.2.5</id></entry>
+        "#;
+        assert_eq!(
+            release_tags_from_feed_for(both, "release", "macos-"),
+            vec!["v1.2.6", "macos-v1.2.4", "v1.2.4"]
+        );
     }
 
     #[test]
@@ -2764,29 +3018,30 @@ mod tests {
             {"tag_name": "dev-v1.2.6", "prerelease": true, "draft": true},
             {"tag_name": "dev-v1.2.6", "prerelease": false},
             {"tag_name": "pre-v1.2.4", "prerelease": true},
-            {"tag_name": "v1.2.3", "prerelease": false},
-            {"tag_name": "dev-v1.2.5", "prerelease": true},
+            {"tag_name": "v1.2.3", "prerelease": false,
+             "assets": [
+                 {"name": "nova-1.2.3.zip", "url": "https://example/nova-1.2.3.zip"},
+                 {"name": "nova-linux-x86_64-1.2.3.zip", "url": "https://example/nova-linux-x86_64-1.2.3.zip"}]},
+            {"tag_name": "dev-v1.2.5", "prerelease": true,
+             "assets": [
+                 {"name": "nova-1.2.5.zip", "url": "https://example/nova-1.2.5.zip"},
+                 {"name": "nova-macos-aarch64-1.2.5.zip", "url": "https://example/nova-macos-aarch64-1.2.5.zip"}]},
             {"tag_name": "dev-v1.2.4", "prerelease": true}
         ]);
-        for (channel, tag, version) in [
-            ("release", "v1.2.3", "1.2.3"),
-            ("develop", "dev-v1.2.5", "1.2.5"),
+        for (channel, tag, version, platform, asset_prefix, api_suffix) in [
+            ("release", "v1.2.3", "1.2.3", "", "nova", "/releases/latest"),
+            ("develop", "dev-v1.2.5", "1.2.5", "", "nova", "/releases?per_page=100"),
+            ("release", "v1.2.3", "1.2.3", "linux-", "nova-linux-x86_64", "/releases?per_page=100"),
+            ("develop", "dev-v1.2.5", "1.2.5", "macos-", "nova-macos-aarch64", "/releases?per_page=100"),
         ] {
-            let input = if channel == "release" {
-                releases[3].clone()
-            } else {
-                releases.clone()
-            };
-            let release = select_release(input, channel).unwrap();
+            let release = select_release_for_platform(releases.clone(), channel, platform, asset_prefix).unwrap();
             assert_eq!(release["tag_name"], tag);
             assert_eq!(release_version(&release), version);
-            assert!(github_api_latest(channel).ends_with(if channel == "release" {
-                "/releases/latest"
-            } else {
-                "/releases?per_page=100"
-            }));
-            let fallback = release_from_tag(tag, channel).unwrap();
-            let asset = asset_name_for(version);
+            assert!(github_api_latest_for(channel, platform).ends_with(api_suffix));
+            let fallback = release_from_tag_with_base_for(
+                "https://github.com", github_repo(), tag, channel, platform, asset_prefix,
+            ).unwrap();
+            let asset = format!("{asset_prefix}-{version}.zip");
             assert_eq!(fallback["assets"][0]["name"], asset);
             assert_eq!(fallback["prerelease"], channel != "release");
             assert!(fallback["assets"][0]["browser_download_url"]
@@ -2794,9 +3049,102 @@ mod tests {
                 .unwrap()
                 .ends_with(&format!("/{tag}/{asset}")));
         }
-        assert!(select_release(serde_json::json!([]), "develop").is_none());
-        assert!(select_release(serde_json::json!([releases[2]]), "develop").is_none());
-        assert!(select_release(serde_json::json!([releases[1]]), "develop").is_none());
+        assert!(select_release_for_platform(serde_json::json!([]), "develop", "", "nova").is_none());
+        assert!(select_release_for_platform(serde_json::json!([releases[2]]), "develop", "", "nova").is_none());
+        assert!(select_release_for_platform(serde_json::json!([releases[1]]), "develop", "", "nova").is_none());
+        // 主 Release 的 Windows 资产不能被 Linux 客户端误选，平台 Release 也不能被 Windows 选中。
+        let win_only = serde_json::json!([{"tag_name": "v1.2.3", "prerelease": false,
+            "assets": [{"name": "nova-1.2.3.zip", "url": "https://example/nova-1.2.3.zip"}]}]);
+        assert!(select_release_for_platform(
+            win_only, "release", "linux-", "nova-linux-x86_64"
+        ).is_none());
+        let linux_only = serde_json::json!([{"tag_name": "linux-v1.2.3", "prerelease": false,
+            "assets": [{"name": "nova-linux-x86_64-1.2.3.zip", "url": "https://example/linux.zip"}]}]);
+        assert!(select_release_for_platform(
+            linux_only, "release", "", "nova"
+        ).is_none());
+        assert!(select_release_for_platform(
+            serde_json::json!([{"tag_name": "v1.2.3", "prerelease": false,
+                "assets": [{"name": "nova-macos-aarch64-1.2.3.zip", "url": "https://example/mac.zip"}]}]),
+            "release", "macos-", "nova-macos-aarch64"
+        ).is_some());
+    }
+
+    #[test]
+    fn platform_releases_pick_highest_available_version_and_prefer_dedicated_tag() {
+        let list = serde_json::json!([
+            {"tag_name": "v1.2.7", "prerelease": false, "draft": false,
+             "assets": [{"name": "nova-1.2.7.zip", "url": "https://example/nova-1.2.7.zip"}]},
+            {"tag_name": "macos-v1.2.6", "prerelease": false, "draft": false,
+             "assets": [{"name": "nova-macos-aarch64-1.2.6.zip", "url": "https://example/macos-v1.2.6.zip"}]},
+            {"tag_name": "v1.2.6", "prerelease": false, "draft": false,
+             "assets": [{"name": "nova-macos-x86_64-1.2.6.zip", "url": "https://example/v1.2.6.zip"}]},
+            {"tag_name": "macos-v1.2.5", "prerelease": false, "draft": false,
+             "assets": [
+                 {"name": "nova-macos-aarch64-1.2.5.zip", "url": "https://example/a.zip"},
+                 {"name": "nova-macos-x86_64-1.2.5.zip", "url": "https://example/b.zip"}]},
+            // Same version dedicated wins over legacy unified tag.
+            {"tag_name": "v1.2.4", "prerelease": false, "draft": false,
+             "assets": [{"name": "nova-macos-aarch64-1.2.4.zip", "url": "https://example/v1.2.4.zip"}]},
+            {"tag_name": "macos-v1.2.4", "prerelease": false, "draft": false,
+             "assets": [{"name": "nova-macos-aarch64-1.2.4.zip", "url": "https://example/macos-v1.2.4.zip"}]},
+            // Draft platform release is ignored.
+            {"tag_name": "macos-v9.9.9", "prerelease": false, "draft": true,
+             "assets": [{"name": "nova-macos-aarch64-9.9.9.zip", "url": "https://example/draft.zip"}]},
+            // Wrong channel is ignored.
+            {"tag_name": "macos-dev-v9.9.8", "prerelease": true, "draft": false,
+             "assets": [{"name": "nova-macos-aarch64-9.9.8.zip", "url": "https://example/wrong-channel.zip"}]},
+            // Wrong platform prefix is ignored for arm64.
+            {"tag_name": "linux-v9.9.7", "prerelease": false, "draft": false,
+             "assets": [{"name": "nova-macos-aarch64-9.9.7.zip", "url": "https://example/wrong-platform.zip"}]}
+        ]);
+        let pick = |platform: &str, prefix: &str| {
+            select_release_for_platform(list.clone(), "release", platform, prefix).unwrap()
+        };
+        assert_eq!(pick("", "nova")["tag_name"], "v1.2.7");
+        assert_eq!(pick("macos-", "nova-macos-aarch64")["tag_name"], "macos-v1.2.6");
+        let legacy = pick("macos-", "nova-macos-x86_64");
+        assert_eq!(legacy["tag_name"], "v1.2.6");
+        assert_eq!(release_version(&legacy), "1.2.6");
+        let arm_124 = serde_json::json!([list[4].clone(), list[5].clone()]);
+        assert_eq!(
+            select_release_for_platform(arm_124, "release", "macos-", "nova-macos-aarch64").unwrap()["tag_name"],
+            "macos-v1.2.4"
+        );
+        // Only lower/equal versions available: caller-side comparison decides whether to upgrade.
+        let only_old = serde_json::json!([{"tag_name": "macos-v1.2.5", "prerelease": false,
+            "assets": [{"name": "nova-macos-aarch64-1.2.5.zip", "url": "https://example/old.zip"}]}]);
+        assert_eq!(
+            select_release_for_platform(only_old, "release", "macos-", "nova-macos-aarch64").unwrap()["tag_name"],
+            "macos-v1.2.5"
+        );
+    }
+
+    #[test]
+    fn release_from_tag_rejects_wrong_platform_and_channel_tags() {
+        let linux = release_from_tag_with_base_for(
+            "https://github.com", github_repo(), "linux-v1.2.3", "release", "linux-", "nova-linux-x86_64",
+        ).unwrap();
+        assert_eq!(linux["assets"][0]["name"], "nova-linux-x86_64-1.2.3.zip");
+        assert!(linux["assets"][0]["browser_download_url"]
+            .as_str().unwrap().ends_with("/linux-v1.2.3/nova-linux-x86_64-1.2.3.zip"));
+        // 主 Release 的 tag 仍可被 Linux 用作旧统一发布兼容，但文件名必须是本平台 ZIP。
+        let legacy = release_from_tag_with_base_for(
+            "https://github.com", github_repo(), "v1.2.3", "release", "macos-", "nova-macos-aarch64",
+        ).unwrap();
+        assert_eq!(legacy["assets"][0]["name"], "nova-macos-aarch64-1.2.3.zip");
+        assert!(legacy["assets"][0]["browser_download_url"]
+            .as_str().unwrap().ends_with("/v1.2.3/nova-macos-aarch64-1.2.3.zip"));
+        // 跨平台 tag 与跨渠道 tag 均拒绝。
+        assert!(release_from_tag_with_base_for(
+            "https://github.com", github_repo(), "linux-v1.2.3", "release", "macos-", "nova-macos-aarch64",
+        ).is_none());
+        assert!(release_from_tag_with_base_for(
+            "https://github.com", github_repo(), "linux-v1.2.3", "develop", "linux-", "nova-linux-x86_64",
+        ).is_none());
+        assert!(release_from_tag_with_base_for(
+            "https://github.com", github_repo(), "linux-v1.2.3", "release", "", "nova",
+        ).is_none());
     }
 
     #[test]
@@ -2824,7 +3172,7 @@ mod tests {
 
     use super::{
         fetch_manifest_cached, is_safe_asset_name, plan_update_for_release,
-        release_from_tag_with_base, resolve_release_asset, stage_update_plan, update_channel,
+        resolve_release_asset, stage_update_plan, update_channel,
         validate_staged_exe, LocalExeHashCache, ManifestCache, UpdateInfo, UpdateProgress,
         FALLBACK_PROGRESS_MESSAGE,
     };

@@ -1,7 +1,8 @@
 name: Release
 
-# push 到 master → 预占唯一版本号(draft) → Windows 主包优先构建发布 → macOS/Linux 异步附加到同一 Release
-# Windows 构建失败会自动清理空 draft，不会跳号；macOS/Linux 排队、超时或失败不会阻塞 Windows 发布。
+# push 到 master → 预占唯一版本号(draft) → Windows 主包优先构建发布 → Linux/macOS 各自发布到独立平台 Release
+# 不可变发布下主 Release 发布后不能再追加资产，因此 Linux/macOS 迟到产物使用 linux-${TAG} / macos-${TAG} 独立 Release。
+# Windows 发布不等待 Linux/macOS；macOS/Linux 排队、超时或失败不会阻塞 Windows 发布。
 
 on:
   push:
@@ -300,14 +301,14 @@ jobs:
         shell: bash
         run: echo "built=true" >> "$GITHUB_OUTPUT"
 
-  attach-linux:
-    name: Attach Linux to Release
+  publish-linux:
+    name: Publish Linux Release
     needs: [prepare, publish-windows, build-linux]
-    if: ${{ !cancelled() && needs.publish-windows.result == 'success' && needs.build-linux.outputs.built == 'true' }}
+    if: ${{ always() && !cancelled() && needs.publish-windows.result == 'success' && needs.build-linux.outputs.built == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     concurrency:
-      group: nova-attach-${{ needs.prepare.outputs.tag }}
+      group: nova-publish-linux-${{ needs.prepare.outputs.tag }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -333,7 +334,7 @@ jobs:
         with:
           pattern: Nova-linux-v${{ needs.prepare.outputs.version }}
           path: dist
-      - name: Generate Linux deltas, merge manifest & upload
+      - name: Generate Linux deltas and publish independent Linux Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -342,8 +343,7 @@ jobs:
           VER: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p existing
-          gh release download "$TAG" --repo "$REPO" -p "update-manifest.json" -D existing || true
+          PLATFORM_TAG="linux-${TAG}"
           DELTA_BIN="${CARGO_TARGET_DIR:-crates/nova-delta/target}/release/nova-delta"
           python3 scripts/generate_deltas.py \
             --version "$VER" \
@@ -352,12 +352,31 @@ jobs:
             --out-dir dist/deltas \
             --delta-bin "$DELTA_BIN" \
             --github-repo "$REPO" \
-            --merge-manifest existing/update-manifest.json \
             --max-prev 5 \
             --jobs 4
           test -f dist/deltas/update-manifest.json
+          RELEASE_ID=$(gh api -X POST "repos/${REPO}/releases" \
+            -f tag_name="$PLATFORM_TAG" \
+            -f target_commitish="${GITHUB_SHA}" \
+            -f name="Nova Linux v${VER}" \
+            -F draft=true \
+            -F prerelease=false \
+            --jq '.id')
           mapfile -t FILES < <(find dist -type f \( -name '*.zip' -o -name '*.patch' -o -name 'update-manifest.json' -o -name '*.deb' -o -name '*.AppImage' \) | sort)
-          gh release upload "$TAG" "${FILES[@]}" --repo "$REPO" --clobber
+          for f in "${FILES[@]}"; do
+            NAME=$(basename "$f")
+            echo "Uploading ${NAME} to draft release ${RELEASE_ID} (${PLATFORM_TAG})..."
+            curl --fail-with-body --retry 3 --retry-delay 5 -sS \
+              -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@${f}" \
+              "https://uploads.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${NAME}" >/dev/null
+          done
+          env NOTES="Linux v${VER}" python3 -c 'import json, os; print(json.dumps({"draft": False, "prerelease": False, "make_latest": "false", "body": os.environ["NOTES"]}))' \
+            | gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" --input - --jq '.html_url'
 
   build-macos:
     name: Build (${{ matrix.name }}, addon)
@@ -416,14 +435,14 @@ jobs:
           path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
-  attach-macos:
-    name: Attach macOS to Release
+  publish-macos:
+    name: Publish macOS Release
     needs: [prepare, publish-windows, build-macos]
     if: ${{ always() && !cancelled() && needs.publish-windows.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     concurrency:
-      group: nova-attach-${{ needs.prepare.outputs.tag }}
+      group: nova-publish-macos-${{ needs.prepare.outputs.tag }}
       cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
@@ -468,7 +487,7 @@ jobs:
         name: Build nova-delta
         run: cargo build --release --manifest-path crates/nova-delta/Cargo.toml
       - if: steps.check.outputs.has_files == 'true'
-        name: Generate macOS deltas, merge manifest & upload
+        name: Generate macOS deltas and publish independent macOS Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -478,8 +497,7 @@ jobs:
           ADDON_DIST: ${{ runner.temp }}/addon-dist
         run: |
           set -euo pipefail
-          mkdir -p existing "${ADDON_DIST}/deltas"
-          gh release download "$TAG" --repo "$REPO" -p "update-manifest.json" -D existing || true
+          PLATFORM_TAG="macos-${TAG}"
           DELTA_BIN="${CARGO_TARGET_DIR:-crates/nova-delta/target}/release/nova-delta"
           python3 scripts/generate_deltas.py \
             --version "$VER" \
@@ -488,9 +506,28 @@ jobs:
             --out-dir "${ADDON_DIST}/deltas" \
             --delta-bin "$DELTA_BIN" \
             --github-repo "$REPO" \
-            --merge-manifest existing/update-manifest.json \
             --max-prev 5 \
             --jobs 4
           test -f "${ADDON_DIST}/deltas/update-manifest.json"
+          RELEASE_ID=$(gh api -X POST "repos/${REPO}/releases" \
+            -f tag_name="$PLATFORM_TAG" \
+            -f target_commitish="${GITHUB_SHA}" \
+            -f name="Nova macOS v${VER}" \
+            -F draft=true \
+            -F prerelease=false \
+            --jq '.id')
           mapfile -t FILES < <(find "$ADDON_DIST" -type f \( -name '*.zip' -o -name '*.patch' -o -name 'update-manifest.json' -o -name '*.dmg' \) | sort)
-          gh release upload "$TAG" "${FILES[@]}" --repo "$REPO" --clobber
+          for f in "${FILES[@]}"; do
+            NAME=$(basename "$f")
+            echo "Uploading ${NAME} to draft release ${RELEASE_ID} (${PLATFORM_TAG})..."
+            curl --fail-with-body --retry 3 --retry-delay 5 -sS \
+              -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@${f}" \
+              "https://uploads.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${NAME}" >/dev/null
+          done
+          env NOTES="macOS v${VER}" python3 -c 'import json, os; print(json.dumps({"draft": False, "prerelease": False, "make_latest": "false", "body": os.environ["NOTES"]}))' \
+            | gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" --input - --jq '.html_url'

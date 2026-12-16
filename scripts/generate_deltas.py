@@ -339,25 +339,37 @@ def _github_api_headers(token: str, accept: str = "application/vnd.github+json")
     return headers
 
 
+# Linux/macOS 迟到产物发布在独立 Release（如 linux-v1.2.3），旧版统一 Release 仍作兼容基线。
+PLATFORM_RELEASE_PREFIXES = ("linux-", "macos-")
+
+
+def _parse_release_tag(tag: str, channel: str) -> tuple[str, str] | None:
+    """Return `(platform_prefix, version)` for a same-channel tag; empty prefix is the legacy unified tag."""
+    tag = tag.strip()
+    base = {"release": "v", "develop": "dev-v"}.get(channel)
+    if base is None:
+        return None
+    platform = next((p for p in PLATFORM_RELEASE_PREFIXES if tag.startswith(p)), "")
+    rest = tag[len(platform) :]
+    if not rest.startswith(base):
+        return None
+    version = rest[len(base) :]
+    if not VERSION_RE.match(version):
+        return None
+    return platform, version
+
+
 def match_channel_release(release: dict[str, Any], channel: str, target_version: str) -> str | None:
     """Return release version if `release` is a published non-draft same-channel prior release."""
     if release.get("draft"):
         return None
-    tag = str(release.get("tag_name") or "").strip()
     is_prerelease = bool(release.get("prerelease", False))
-    if channel == "release":
-        if is_prerelease or not tag.startswith("v"):
-            return None
-        version = tag[1:]
-    elif channel == "develop":
-        if not is_prerelease or not tag.startswith("dev-v"):
-            return None
-        version = tag[len("dev-v") :]
-    else:
+    if (channel == "develop") != is_prerelease:
         return None
-
-    if not VERSION_RE.match(version):
+    parsed = _parse_release_tag(str(release.get("tag_name") or ""), channel)
+    if parsed is None:
         return None
+    _, version = parsed
     if parse_version_key(version) >= parse_version_key(target_version):
         return None
     return version
@@ -379,8 +391,13 @@ def discover_prior_releases_github(
     api_base: str | None = None,
     timeout: int = DEFAULT_HTTP_TIMEOUT,
     opener: urllib.request.OpenerDirector | None = None,
+    platform_keys: set[str] | None = None,
 ) -> list[PriorRelease]:
-    """Discover up to `max_prev` recent published same-channel releases via GitHub REST API."""
+    """Discover up to `max_prev` recent published same-channel releases via GitHub REST API.
+
+    Same-version platform Releases (linux-/macos-) are merged per platform key; a dedicated
+    platform Release wins over the legacy unified Release for the same key and version.
+    """
     if max_prev <= 0:
         return []
 
@@ -390,6 +407,7 @@ def discover_prior_releases_github(
     next_url: str | None = f"{base}/repos/{github_repo}/releases?per_page=100"
 
     matched: dict[str, PriorRelease] = {}
+    dedicated_keys: dict[str, set[str]] = {}
     pages_fetched = 0
 
     while next_url and pages_fetched < MAX_GITHUB_PAGES:
@@ -405,9 +423,15 @@ def discover_prior_releases_github(
         for rel in payload:
             if not isinstance(rel, dict):
                 continue
-            version = match_channel_release(rel, channel, target_version)
-            if version is None or version in matched:
+            if rel.get("draft"):
                 continue
+            if (channel == "develop") != bool(rel.get("prerelease", False)):
+                continue
+            parsed = _parse_release_tag(str(rel.get("tag_name") or ""), channel)
+            if parsed is None or match_channel_release(rel, channel, target_version) is None:
+                continue
+            tag_platform, version = parsed
+            dedicated = bool(tag_platform)
 
             expected_assets = {
                 zip_asset_name(spec, version).lower(): spec.key for spec in PLATFORMS
@@ -420,6 +444,12 @@ def discover_prior_releases_github(
                 key = expected_assets.get(name.lower())
                 if key is None:
                     continue
+                if tag_platform and not key.startswith(tag_platform):
+                    continue
+                if not dedicated and key in dedicated_keys.get(version, set()):
+                    continue
+                if key in prior_assets:
+                    continue
                 api_url = str(asset.get("url") or "")
                 browser_url = str(asset.get("browser_download_url") or "")
                 if not api_url and not browser_url:
@@ -429,25 +459,49 @@ def discover_prior_releases_github(
                     api_url=api_url,
                     browser_download_url=browser_url,
                 )
+            if not prior_assets:
+                continue
 
             published_at = str(rel.get("published_at") or rel.get("created_at") or "")
-            matched[version] = PriorRelease(
-                version=version,
-                tag=str(rel.get("tag_name") or ""),
-                published_at=published_at,
-                assets=prior_assets,
+            target = matched.setdefault(
+                version, PriorRelease(version=version, tag=str(rel.get("tag_name") or ""))
             )
+            owned = dedicated_keys.setdefault(version, set())
+            if dedicated:
+                target.tag = str(rel.get("tag_name") or "")
+            for key, src in prior_assets.items():
+                # 同版本同架构优先平台专属 Release；旧统一 Release 仅补齐专属 Release 未覆盖的架构。
+                if dedicated:
+                    owned.add(key)
+                target.assets[key] = src
+            if published_at > target.published_at:
+                target.published_at = published_at
 
-        if len(matched) >= max_prev:
-            break
         next_url = _parse_next_link(link_header)
 
-    ordered = sorted(
-        matched.values(),
-        key=lambda rel: (rel.published_at, parse_version_key(rel.version)),
-        reverse=True,
-    )
-    return ordered[:max_prev]
+    wanted = platform_keys or {spec.key for spec in PLATFORMS}
+    ordered = sorted(matched.values(), key=lambda rel: parse_version_key(rel.version), reverse=True)
+    result: list[PriorRelease] = []
+    counts: dict[str, int] = {}
+    for rel in ordered:
+        assets = {
+            key: src
+            for key, src in rel.assets.items()
+            if key in wanted and counts.get(key, 0) < max_prev
+        }
+        if not assets:
+            continue
+        for key in assets:
+            counts[key] = counts.get(key, 0) + 1
+        result.append(
+            PriorRelease(
+                version=rel.version,
+                tag=rel.tag,
+                published_at=rel.published_at,
+                assets=assets,
+            )
+        )
+    return result
 
 
 def download_prior_asset(
@@ -797,6 +851,7 @@ def generate_deltas(
                     max_prev,
                     api_base=api_base,
                     opener=opener,
+                    platform_keys=set(current_assets),
                 )
             except Exception as exc:
                 log_warn(

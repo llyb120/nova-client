@@ -1012,6 +1012,214 @@ class GenerateDeltasTests(unittest.TestCase):
             )
             self.assertEqual(m4["platforms"], {})
 
+    def test_platform_release_tags_are_prior_baselines(self):
+        cases = [
+            ("release", "linux-v1.2.4", "1.2.4", False),
+            ("release", "macos-v1.2.4", "1.2.4", False),
+            ("develop", "linux-dev-v1.2.4", "1.2.4", True),
+            ("develop", "macos-dev-v1.2.4", "1.2.4", True),
+            ("release", "v1.2.4", "1.2.4", False),
+            ("develop", "dev-v1.2.4", "1.2.4", True),
+        ]
+        for channel, tag, version, prerelease in cases:
+            rel = {"tag_name": tag, "draft": False, "prerelease": prerelease}
+            self.assertEqual(gd.match_channel_release(rel, channel, "1.2.5"), version, tag)
+            self.assertIsNone(gd.match_channel_release(rel, channel, "1.2.4"), tag)
+            self.assertIsNone(gd.match_channel_release({**rel, "draft": True}, channel, "1.2.5"), tag)
+        for tag in ("linux-v1.2.4", "macos-v1.2.4", "linux-dev-v1.2.4", "v1.2.4"):
+            rel = {"tag_name": tag, "draft": False, "prerelease": tag.startswith("linux-dev")}
+            expected_channel = "develop" if "dev-v" in tag else "release"
+            other = "release" if expected_channel == "develop" else "develop"
+            self.assertIsNone(gd.match_channel_release(rel, other, "9.9.9"), tag)
+
+    def test_github_prior_merges_platform_releases_by_platform_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            new_exe = bytes((i * 11 + 3) % 256 for i in range(3000))
+            assets_dir = root / "dist"
+            make_zip(assets_dir / "nova-linux-x86_64-1.2.5.zip", {"Nova": new_exe})
+            make_zip(assets_dir / "nova-macos-aarch64-1.2.5.zip", {"Nova": new_exe})
+            delta_bin = create_fake_delta_bin(root / "bin")
+
+            def zip_bytes(name: str, marker: str) -> bytes:
+                p = root / name
+                make_zip(p, {"Nova": marker.encode() * 30 + new_exe[60:]})
+                return p.read_bytes()
+
+            assets = {
+                "https://api.example/linux-1.2.4": zip_bytes("a.zip", "LIN124"),
+                "https://api.example/macos-1.2.4": zip_bytes("b.zip", "MAC124"),
+                "https://api.example/linux-1.2.3": zip_bytes("c.zip", "LIN123"),
+                "https://api.example/legacy-linux-1.2.2": zip_bytes("d.zip", "LIN122"),
+                "https://api.example/legacy-mac-1.2.2": zip_bytes("e.zip", "MAC122"),
+                "https://api.example/win-1.2.4": zip_bytes("f.zip", "WIN124"),
+            }
+            page1 = [
+                {
+                    "tag_name": "v1.2.4",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-10T08:00:00Z",
+                    "assets": [
+                        {"name": "nova-1.2.4.zip", "url": "https://api.example/win-1.2.4"},
+                        {"name": "nova-linux-x86_64-1.2.4.zip", "url": "https://api.example/legacy-1.2.4"},
+                    ],
+                },
+                {
+                    "tag_name": "linux-v1.2.4",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-10T09:00:00Z",
+                    "assets": [
+                        {"name": "nova-linux-x86_64-1.2.4.zip", "url": "https://api.example/linux-1.2.4"},
+                        {"name": "nova-macos-aarch64-1.2.4.zip", "url": "https://api.example/wrong-scope"},
+                    ],
+                },
+                {
+                    "tag_name": "macos-v1.2.4",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-10T09:30:00Z",
+                    "assets": [
+                        {"name": "nova-macos-aarch64-1.2.4.zip", "url": "https://api.example/macos-1.2.4"},
+                    ],
+                },
+                {
+                    "tag_name": "linux-v1.2.6",
+                    "draft": False,
+                    "prerelease": False,
+                    "assets": [{"name": "nova-linux-x86_64-1.2.6.zip", "url": "https://api.example/future"}],
+                },
+            ]
+            page2 = [
+                {
+                    "tag_name": "v1.2.3",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-09T08:00:00Z",
+                    "assets": [
+                        {"name": "nova-linux-x86_64-1.2.3.zip", "url": "https://api.example/linux-1.2.3"},
+                    ],
+                },
+                {
+                    "tag_name": "v1.2.2",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-08T08:00:00Z",
+                    "assets": [
+                        {"name": "nova-linux-x86_64-1.2.2.zip", "url": "https://api.example/legacy-linux-1.2.2"},
+                        {"name": "nova-macos-aarch64-1.2.2.zip", "url": "https://api.example/legacy-mac-1.2.2"},
+                    ],
+                },
+            ]
+            routes = {
+                "https://api.example/repos/owner/nova/releases?per_page=100": lambda _r: FakeHTTPResponse(
+                    json.dumps(page1).encode(),
+                    headers={"Link": '<https://api.example/repos/owner/nova/releases?per_page=100&page=2>; rel="next"'},
+                ),
+                "https://api.example/repos/owner/nova/releases?per_page=100&page=2": lambda _r: FakeHTTPResponse(
+                    json.dumps(page2).encode()
+                ),
+                **{url: (lambda data: lambda _r: FakeHTTPResponse(data))(data) for url, data in assets.items()},
+            }
+            opener = FakeOpener(routes)
+            manifest = gd.generate_deltas(
+                version="1.2.5",
+                channel="release",
+                assets_dir=assets_dir,
+                out_dir=root / "out",
+                delta_bin=delta_bin,
+                max_prev=5,
+                github_repo="owner/nova",
+                api_base="https://api.example",
+                opener=opener,
+            )
+            linux = manifest["platforms"]["linux-x86_64"]
+            macos = manifest["platforms"]["macos-aarch64"]
+            self.assertEqual([d["fromVersion"] for d in linux["deltas"]], ["1.2.4", "1.2.3", "1.2.2"])
+            self.assertEqual([d["fromVersion"] for d in macos["deltas"]], ["1.2.4", "1.2.2"])
+            self.assertNotIn("windows-x86_64", manifest["platforms"])
+            requested = [req.full_url for req in opener.requests]
+            self.assertIn("https://api.example/linux-1.2.4", requested)
+            self.assertNotIn("https://api.example/legacy-1.2.4", requested)
+            self.assertNotIn("https://api.example/wrong-scope", requested)
+            self.assertNotIn("https://api.example/future", requested)
+
+    def test_prior_quota_is_per_platform(self):
+        def make_releases():
+            out = []
+            # Newer versions only have Linux zips; older unified v1.2.2 carries macOS aarch64.
+            for minor in (5, 4, 3):
+                out.append({
+                    "tag_name": f"linux-v1.2.{minor}",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": f"2026-12-0{minor}T00:00:00Z",
+                    "assets": [{"name": f"nova-linux-x86_64-1.2.{minor}.zip", "url": f"https://api.example/l{minor}"}],
+                })
+            out.append({
+                "tag_name": "v1.2.2",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-02T00:00:00Z",
+                "assets": [
+                    {"name": "nova-linux-x86_64-1.2.2.zip", "url": "https://api.example/l2"},
+                    {"name": "nova-macos-aarch64-1.2.2.zip", "url": "https://api.example/m2"},
+                ],
+            })
+            return out
+
+        opener = FakeOpener({
+            "https://api.example/repos/owner/nova/releases?per_page=100": lambda _r: FakeHTTPResponse(json.dumps(make_releases()).encode()),
+        })
+        priors = gd.discover_prior_releases_github(
+            "owner/nova", "release", "1.2.6", 2,
+            api_base="https://api.example", opener=opener,
+            platform_keys={"linux-x86_64", "macos-aarch64"},
+        )
+        self.assertEqual([p.version for p in priors], ["1.2.5", "1.2.4", "1.2.2"])
+        self.assertIn("linux-x86_64", priors[0].assets)
+        self.assertIn("linux-x86_64", priors[1].assets)
+        self.assertEqual(set(priors[2].assets), {"macos-aarch64"})
+
+    def test_legacy_unified_release_fills_missing_arch_but_not_dedicated_assets(self):
+        # Dedicated macOS Release only carries arm64; unified main Release also has x86_64.
+        releases = [
+            {
+                "tag_name": "v1.2.4",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-10T08:00:00Z",
+                "assets": [
+                    {"name": "nova-1.2.4.zip", "url": "https://api.example/win-1.2.4"},
+                    {"name": "nova-macos-aarch64-1.2.4.zip", "url": "https://api.example/legacy-arm"},
+                    {"name": "nova-macos-x86_64-1.2.4.zip", "url": "https://api.example/legacy-intel"},
+                ],
+            },
+            {
+                "tag_name": "macos-v1.2.4",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-10T09:00:00Z",
+                "assets": [
+                    {"name": "nova-macos-aarch64-1.2.4.zip", "url": "https://api.example/dedicated-arm"},
+                ],
+            },
+        ]
+        opener = FakeOpener({
+            "https://api.example/repos/owner/nova/releases?per_page=100": lambda _r: FakeHTTPResponse(json.dumps(releases).encode()),
+        })
+        priors = gd.discover_prior_releases_github(
+            "owner/nova", "release", "1.2.5", 5,
+            api_base="https://api.example", opener=opener,
+            platform_keys={"macos-aarch64", "macos-x86_64"},
+        )
+        self.assertEqual(len(priors), 1)
+        assets = priors[0].assets
+        self.assertEqual(assets["macos-aarch64"].api_url, "https://api.example/dedicated-arm")
+        self.assertEqual(assets["macos-x86_64"].api_url, "https://api.example/legacy-intel")
+        self.assertNotIn("windows-x86_64", assets)
+
 
 if __name__ == "__main__":
     unittest.main()
