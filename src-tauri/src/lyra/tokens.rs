@@ -104,6 +104,9 @@ impl TokenCounter {
             }
             let result = message["role"] == "toolResult" || message["role"] == "tool";
             if result {
+                for reference in super::builtin_skill::references(message) {
+                    out.tool_results += self.count_text(reference);
+                }
                 out.image_count += detail_image_count as u64;
                 out.images += detail_image_count as u64 * IMAGE_TOKENS;
             }

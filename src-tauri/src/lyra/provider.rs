@@ -1161,6 +1161,16 @@ fn tool_result_images(message: &Value, model: &ResolvedModel, embeds: &[Embed]) 
 }
 // ---------- chat/completions ----------
 
+// String-only tool outputs (Completions, CodeBuddy, Responses) keep the
+// snapshot in the same call. Do not synthesize an extra user turn.
+fn with_skill_references(mut text: String, message: &Value) -> String {
+    for reference in super::builtin_skill::references(message) {
+        text.push_str("\n\n");
+        text.push_str(reference);
+    }
+    text
+}
+
 fn completions_messages(
     system_prompt: &str,
     messages: &[Value],
@@ -1283,7 +1293,7 @@ fn completions_messages(
                 out.push(json!({
                     "role": "tool",
                     "tool_call_id": replay_tool_id(message.get("toolCallId").and_then(Value::as_str).unwrap_or_default()),
-                    "content": text,
+                    "content": with_skill_references(text, message),
                 }));
                 if !images.is_empty() {
                     let header = screenshot_caption(message, &embeds[index]);
@@ -1720,7 +1730,7 @@ fn responses_input(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
                 out.push(json!({
                     "type": "function_call_output",
                     "call_id": message.get("toolCallId").and_then(Value::as_str).unwrap_or_default().split('|').next().unwrap_or_default(),
-                    "output": text,
+                    "output": with_skill_references(text, message),
                 }));
                 if !images.is_empty() {
                     let header = screenshot_caption(message, &embeds[index]);
@@ -3417,10 +3427,15 @@ fn anthropic_messages(messages: &[Value], model: &ResolvedModel) -> Vec<Value> {
             Some("toolResult") => {
                 let is_error = message.get("isError").and_then(Value::as_bool) == Some(true);
                 let (text, images) = tool_result_parts(message, model, &embeds[index]);
+                // Keep references inside the final paired result, before screenshots.
+                // A separate user message would interrupt signed thinking continuation.
+                let mut content = vec![json!({"type":"text", "text":text})];
+                content.extend(super::builtin_skill::references(message)
+                    .map(|reference| json!({"type":"text", "text":reference})));
                 let block = json!({
                     "type": "tool_result",
                     "tool_use_id": replay_tool_id(message.get("toolCallId").and_then(Value::as_str).unwrap_or_default()),
-                    "content": [{ "type": "text", "text": text }],
+                    "content": content,
                     "is_error": is_error,
                 });
                 match out.last_mut().and_then(|m| m["content"].as_array_mut()) {
