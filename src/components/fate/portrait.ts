@@ -147,13 +147,16 @@ export function portrait(art: HTMLImageElement, scene: Scene, signal: AbortSigna
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const paint = scene === "gilgamesh" ? king(ctx, art, patch) : swordsman(ctx, art, patch);
+    // Keep the still visible until the first complete frame, including after GPU recovery.
+    canvas.addEventListener("contextlost", () => canvas.remove(), { signal });
     draw = (t, clock) => {
+      if (ctx.isContextLost?.()) return;
       if (scene === "assassin") ctx.clearRect(0, 0, canvas.width, canvas.height);
       else ctx.clearRect(944, 90, 728, 660);
       paint(t);
       leaves?.(ctx, clock, t);
+      if (!canvas.isConnected) art.after(canvas);
     };
-    art.after(canvas);
     signal.addEventListener("abort", () => {
       draw = undefined;
       canvas.remove();
