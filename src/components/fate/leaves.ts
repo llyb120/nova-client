@@ -28,6 +28,9 @@ behind.lineTo(966, 595);
 behind.quadraticCurveTo(652, 568, 340, 602);
 behind.closePath();
 
+// Keep the last two fifths of the painted edge (x=293..966) clear of contacts.
+const lastContactX = 700;
+
 // A tall window can crop the tip out of the object-fit: cover painting.
 // Check only at the start of a flight so a resize cannot move a falling leaf.
 function visibleTip(canvas: HTMLCanvasElement, view: HTMLElement = canvas) {
@@ -35,7 +38,7 @@ function visibleTip(canvas: HTMLCanvasElement, view: HTMLElement = canvas) {
   const width = canvas.width, visible = view.clientWidth * canvas.height / view.clientHeight;
   if (visible >= width) return 360;
   const anchor = parseFloat(getComputedStyle(view).objectPosition) / 100;
-  return max(360, min(850, (width - visible) * anchor + 48));
+  return max(360, min(lastContactX - 48, (width - visible) * anchor + 48));
 }
 
 // A brief reflection follows the existing curve without covering the leaf.
@@ -75,8 +78,7 @@ export async function createLeaves(art?: HTMLImageElement) {
   sprite.height = h;
   sprite.getContext("2d", { willReadFrequently: true })?.drawImage(texture, 0, 0);
 
-  // Visit the tip, middle and grip end in shuffled order. Never repeat a
-  // region across two groups. Only the landing point moves, not the leaf seam.
+  // Shuffle three regions from the tip to the middle, avoiding repeats across groups.
   const regions = [[0, .23], [.38, .62], [.77, 1]];
   let remaining = new Set(regions);
   let previous: number[] | undefined;
@@ -87,7 +89,7 @@ export async function createLeaves(art?: HTMLImageElement) {
     remaining.delete(previous);
     // The portrait canvas is still detached on its first frame.
     const tip = visibleTip(canvas, art);
-    const x = tip + (925 - tip) * between(previous[0], previous[1]);
+    const x = tip + (lastContactX - tip) * between(previous[0], previous[1]);
     return {
       round, x, size: between(48, 56),
       tilt: Math.atan(slope(x)) - PI / 2 + between(-.16, .16),

@@ -389,12 +389,14 @@ try {
       });
       for (const [i, cut] of cuts.entries()) {
         assert.ok(cut.up && cut.touch && cut.above && cut.glint && cut.split && cut.still, JSON.stringify(cut));
-        if (i && i !== 6) assert.ok(Math.abs(cut.x - cuts[i-1].x) > 45, 'Consecutive contacts should be visibly distinct');
+        // The foreground leaf's pixel bounds can be a few pixels off its center.
+        assert.ok(cut.x <= 704, 'Keep the grip end clear in both wide and narrow layouts');
+        if (i && i !== 6) assert.ok(Math.abs(cut.x - cuts[i-1].x) > (i < 6 ? 40 : 15), 'Consecutive contacts should be visibly distinct');
       }
       for (let i = 0; i < 6; i += 3) {
-        const [tip, middle, grip] = cuts.slice(i, i+3).map(c => c.x).sort((a,b) => a-b);
-        assert.ok(tip < 505 && middle > 550 && middle < 735 && grip > 770,
-          'Each group must reach all three parts of the painted edge: ' + [tip, middle, grip]);
+        const [tip, front, middle] = cuts.slice(i, i+3).map(c => c.x).sort((a,b) => a-b);
+        assert.ok(tip < 450 && front > 480 && front < 580 && middle > 610,
+          'Spread contacts between the tip and the middle: ' + [tip, front, middle]);
       }
       assert.ok(cuts.slice(6).every(c => c.x > 540), 'Keep contacts visible in a narrow window');
     }
