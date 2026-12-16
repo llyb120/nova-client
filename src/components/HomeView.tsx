@@ -33,7 +33,7 @@ import {
   takePendingNewSessionSeed,
   assertBuiltinPrompt,
 } from "../store";
-import { takeNewSessionDelegateDraft } from "../orchestrator";
+import { takeNewSessionDelegateDraft, ensureDelegateSnapshot } from "../orchestrator";
 import { mountSessionShortcuts } from "../sessionShortcuts";
 import { isPasteFilePathsShortcut, resolveClipboardFilePaths } from "../pasteFilePaths";
 import { isSupportedAgentKind, type AgentKind, type Peer } from "../types";
@@ -165,6 +165,11 @@ export function HomeView() {
   let textareaRef: HTMLTextAreaElement | undefined;
   let slashMenuRef: HTMLDivElement | undefined;
   let historyMenuRef: HTMLDivElement | undefined;
+
+  onSettled(() => {
+    // 后端指挥快照可能晚于首次渲染到达；加载完成后由 SessionDelegateBar 的响应式 config 自动刷新继承草稿。
+    void ensureDelegateSnapshot();
+  });
 
   const resizeInput = () => {
     if (!textareaRef) return;

@@ -242,7 +242,10 @@ export function getNewSessionDelegateDraft(): SessionDelegateDraft | null {
   return delegateState.newSessionDraft;
 }
 
+let newSessionDraftWriteEpoch = 0;
+
 export function setNewSessionDelegateDraft(draft: SessionDelegateDraft | null): void {
+  newSessionDraftWriteEpoch += 1;
   const next = draft
     ? {
         enabled: Boolean(draft.enabled),
@@ -284,6 +287,45 @@ export function restoreNewSessionDelegateDraftIfEmpty(
   if (!draft || !draft.enabled || draft.targets.length === 0) return;
   if (delegateState.newSessionDraft) return;
   setNewSessionDelegateDraft(draft);
+}
+
+/** 从已有会话点击「新会话」时复制它启用的规划器/验证器配置；未启用则清空，避免旧草稿泄漏。 */
+export function inheritSessionDelegateDraft(threadId: string | null | undefined): void {
+  if (!threadId) return;
+  const apply = () => {
+    const cfg = getSessionDelegateConfig(threadId);
+    const inherited = cfg?.enabled
+      ? {
+          enabled: true,
+          targets: cloneTargets(cfg.targets.filter((t) => !t.advisorRole || t.model.trim())),
+          stages: cloneStages(cfg.stages),
+        }
+      : null;
+    setNewSessionDelegateDraft(inherited);
+  };
+  apply();
+  // 首次打开应用时指挥快照可能尚未拉回：拉回后若用户还没动过草稿，再补一次继承。
+  if (!delegateState.loaded) {
+    const epoch = newSessionDraftWriteEpoch;
+    void ensureDelegateSnapshot().then(() => {
+      if (newSessionDraftWriteEpoch === epoch) apply();
+    });
+  }
+}
+
+/** 首次启动时快照可能并发拉取：只允许一个请求在飞，后续调用复用同一个 Promise。 */
+let delegateSnapshotInFlight: Promise<void> | null = null;
+
+/** 草稿页（HomeView）显示指挥条前确保后端快照已加载，否则继承的配置会延迟出现。 */
+export async function ensureDelegateSnapshot(): Promise<void> {
+  if (delegateState.loaded) return;
+  if (!delegateSnapshotInFlight) {
+    delegateSnapshotInFlight = refreshDelegateSnapshot()
+      .then(() => undefined)
+      .catch(() => {})
+      .finally(() => { delegateSnapshotInFlight = null; });
+  }
+  await delegateSnapshotInFlight;
 }
 
 export function setPendingThreadDelegateDraft(

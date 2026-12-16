@@ -276,6 +276,127 @@ test("buildBriefIfPending deduplicates by config revision, re-fetches on revisio
   }
 });
 
+test("inheritSessionDelegateDraft copies enabled planner/verifier config and clears stale drafts", () => {
+  const {
+    applyDelegateSnapshot,
+    delegateState,
+    getNewSessionDelegateDraft,
+    inheritSessionDelegateDraft,
+    setSessionDelegateConfig,
+  } = orchMod;
+  const planner = {
+    id: "planner",
+    alias: "planner",
+    name: "规划器",
+    mode: "model",
+    runner: "lyra",
+    model: "local-codex/gpt-5.4",
+    reasoningEffort: "high",
+    agyAccountId: "",
+    targetThreadId: "",
+    roleNote: "plan",
+    reuseSession: true,
+    autoConfirm: false,
+    advisorRole: "planner",
+  };
+  const verifier = { ...planner, id: "verifier", alias: "verifier", name: "验证器", model: "anthropic/claude-sonnet-4", roleNote: "verify", advisorRole: "verifier" };
+  const stages = [
+    { id: "s1", name: "规划", owner: "target", targetAlias: "planner", note: "" },
+    { id: "s2", name: "实现与测试", owner: "self", targetAlias: "", note: "" },
+    { id: "s3", name: "验证", owner: "target", targetAlias: "verifier", note: "" },
+  ];
+  applyDelegateSnapshot({
+    sessions: {
+      "th-advisors": {
+        threadId: "th-advisors",
+        enabled: true,
+        targets: [planner, verifier],
+        stages,
+        revision: 1,
+        updatedAt: 1,
+      },
+    },
+    presets: [],
+    activities: [],
+  });
+
+  inheritSessionDelegateDraft("th-advisors");
+  const draft = getNewSessionDelegateDraft();
+  assert.equal(draft.enabled, true);
+  assert.deepEqual(draft.targets, [planner, verifier]);
+  assert.deepEqual(draft.stages, stages);
+  // Editing the draft must not mutate the source conversation config.
+  draft.targets[0].model = "changed/model";
+  draft.stages[0].name = "changed";
+  assert.equal(delegateState.sessions["th-advisors"].targets[0].model, "local-codex/gpt-5.4");
+  assert.equal(delegateState.sessions["th-advisors"].stages[0].name, "规划");
+
+  // A conversation with planner mode disabled clears the stale draft.
+  inheritSessionDelegateDraft("th-none");
+  assert.equal(getNewSessionDelegateDraft(), null);
+  delegateState.sessions["th-off"] = { ...delegateState.sessions["th-advisors"], threadId: "th-off", enabled: false };
+  inheritSessionDelegateDraft("th-off");
+  assert.equal(getNewSessionDelegateDraft(), null);
+});
+
+test("inheritSessionDelegateDraft waits for a late-arriving snapshot without overwriting user edits", async () => {
+  const planner = {
+    id: "planner", alias: "planner", name: "规划器", mode: "model", runner: "lyra",
+    model: "local-codex/gpt-5.4", reasoningEffort: "high", agyAccountId: "", targetThreadId: "",
+    roleNote: "plan", reuseSession: true, autoConfirm: false, advisorRole: "planner",
+  };
+  const lateSnapshot = () => new Promise((resolve) => setTimeout(() => resolve({
+    sessions: {
+      "th-src": { threadId: "th-src", enabled: true, targets: [planner], stages: [], revision: 1, updatedAt: 1 },
+    },
+    presets: [],
+    activities: [],
+  }), 20));
+  try {
+    const fresh = await loadOrchestratorModule(`inherit-late-${Date.now()}`);
+    globalThis.__unitInvoke = async (cmd) => {
+      if (cmd !== "delegate_snapshot") throw new Error(`unexpected cmd: ${cmd}`);
+      return lateSnapshot();
+    };
+    assert.equal(fresh.delegateState.loaded, false);
+    fresh.inheritSessionDelegateDraft("th-src");
+    assert.equal(fresh.getNewSessionDelegateDraft(), null);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(fresh.delegateState.loaded, true);
+    assert.deepEqual(fresh.getNewSessionDelegateDraft()?.targets.map((t) => t.model), ["local-codex/gpt-5.4"]);
+
+    // If the user already edited the draft while the snapshot was in flight, the late result must not overwrite it.
+    const fresh2 = await loadOrchestratorModule(`inherit-late-edit-${Date.now()}`);
+    fresh2.inheritSessionDelegateDraft("th-src");
+    fresh2.setNewSessionDelegateDraft({ enabled: true, targets: [{ ...planner, model: "user/edited" }], stages: [] });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.deepEqual(fresh2.getNewSessionDelegateDraft()?.targets.map((t) => t.model), ["user/edited"]);
+
+    // Concurrent first loads (HomeView / SessionDelegateBar / inherit) share one in-flight snapshot:
+    // two independent requests with different latencies would let the stale one resolve first and
+    // write null after the newer one already populated sessions.
+    const fresh3 = await loadOrchestratorModule(`inherit-late-race-${Date.now()}`);
+    let calls = 0;
+    globalThis.__unitInvoke = async (cmd) => {
+      if (cmd !== "delegate_snapshot") throw new Error(`unexpected cmd: ${cmd}`);
+      calls += 1;
+      // First request resolves later than the second would have; with coalescing there is only one.
+      return new Promise((resolve) => setTimeout(() => resolve({
+        sessions: { "th-src": { threadId: "th-src", enabled: true, targets: [planner], stages: [], revision: 1, updatedAt: 1 } },
+        presets: [], activities: [],
+      }), 20));
+    };
+    fresh3.inheritSessionDelegateDraft("th-src");
+    void fresh3.ensureDelegateSnapshot();
+    void fresh3.ensureDelegateSnapshot();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(calls, 1, "concurrent first loads must share a single snapshot request");
+    assert.deepEqual(fresh3.getNewSessionDelegateDraft()?.targets.map((t) => t.model), ["local-codex/gpt-5.4"]);
+  } finally {
+    delete globalThis.__unitInvoke;
+  }
+});
+
 test("snapshotSeq race: stale refreshDelegateSnapshot cannot overwrite newer setSessionDelegateConfig revision", async () => {
   const {
     delegateState,

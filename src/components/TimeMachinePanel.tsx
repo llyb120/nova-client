@@ -1,9 +1,11 @@
 import { message } from "@tauri-apps/plugin-dialog";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { api } from "../ipc";
 import { buildTimeNotesPrompt } from "../builtinPrompts";
 import {
+  chatScrollToBottomSignal,
+  chatScrollToBottomThread,
   createThread,
   createThreadViewAccessor,
   ensureHistoryItems,
@@ -24,6 +26,7 @@ import {
   setCachedTimeline,
   setTimeMachinePreview,
 } from "../timeMachineState";
+import { resolveUserScrollStick } from "../scrollStick";
 import type { AgentKind, Item, TimeMachineCheckpoint, TimeMachinePrompt } from "../types";
 import { IconPencil, IconX } from "./icons";
 import { TimeNotesModal } from "./TimeNotesModal";
@@ -59,16 +62,45 @@ export function TimeMachinePanel(props: {
 
   let previewRequest = 0;
   let previewTimer: ReturnType<typeof setTimeout> | undefined;
+  let trackRef: HTMLDivElement | undefined;
+  let followLatest = true;
+  let lastTrackTop = 0;
+  let pinFrame = 0;
+  let expectedTrackTop: number | undefined;
+
+  const pinLatestTrack = () => {
+    cancelAnimationFrame(pinFrame);
+    pinFrame = requestAnimationFrame(() => {
+      pinFrame = 0;
+      const track = trackRef;
+      if (!track) return;
+      track.scrollTop = track.scrollHeight;
+      expectedTrackTop = track.scrollTop;
+      lastTrackTop = track.scrollTop;
+    });
+  };
+
+  const onTrackScroll = () => {
+    const track = trackRef;
+    if (!track) return;
+    const top = track.scrollTop;
+    const max = Math.max(0, track.scrollHeight - track.clientHeight);
+    if (expectedTrackTop !== undefined && Math.abs(top - expectedTrackTop) <= 2) {
+      expectedTrackTop = undefined;
+      lastTrackTop = top;
+      return;
+    }
+    expectedTrackTop = undefined;
+    // 内容缩短时浏览器会把 scrollTop 钳位到新底部；这不是用户上滚，保持原来的跟随状态。
+    const clampedToBottom = lastTrackTop > max && max - top <= 2;
+    if (!clampedToBottom) followLatest = resolveUserScrollStick(lastTrackTop, top, max);
+    lastTrackTop = top;
+  };
 
   createEffect(() => [tid(), timeMachineChangedSignal()] as const, ([threadId]) => {
     setContextMenu(null);
     if (!threadId) return;
     void refreshTimeMachineTimeline(threadId);
-  });
-
-  onCleanup(() => {
-    previewRequest++;
-    if (previewTimer) clearTimeout(previewTimer);
   });
 
   const timelineGraph = createMemo(() => {
@@ -198,6 +230,48 @@ export function TimeMachinePanel(props: {
     };
   });
 
+  // 打开/切换世界线时从最新节点开始；新回复或补载只有在用户未上滚时才继续吸底。
+  let seenThreadId = "";
+  let seenTimelineHeight = -1;
+  createEffect(
+    () => [props.threadId, timelineGraph().height] as const,
+    ([threadId, height]) => {
+      const previousHeight = seenTimelineHeight;
+      const switched = threadId !== seenThreadId;
+      seenThreadId = threadId;
+      if (switched) {
+        followLatest = true;
+        lastTrackTop = 0;
+        pinLatestTrack();
+      } else if (height !== previousHeight && followLatest) {
+        pinLatestTrack();
+      }
+      seenTimelineHeight = height;
+    },
+  );
+
+  onSettled(() => {
+    seenThreadId = props.threadId;
+    seenTimelineHeight = timelineGraph().height;
+    followLatest = true;
+    lastTrackTop = 0;
+    pinLatestTrack();
+  });
+
+  // 主动发送消息（含乐观上屏和编辑重发）总是回到最新，即使用户此前上滚看过历史；
+  // 发送计数是全局的，仅当这次发送属于本面板的会话时才恢复吸底。
+  createEffect(chatScrollToBottomSignal, (tick) => {
+    if (tick === 0 || chatScrollToBottomThread() !== tid()) return;
+    followLatest = true;
+    pinLatestTrack();
+  });
+
+  onCleanup(() => {
+    previewRequest++;
+    if (previewTimer) clearTimeout(previewTimer);
+    cancelAnimationFrame(pinFrame);
+  });
+
   const switchPreview = (threadId: string, items: Item[] | null, checkpointId: string | null) => {
     if (previewTimer) clearTimeout(previewTimer);
     previewTimer = setTimeout(() => {
@@ -260,6 +334,8 @@ export function TimeMachinePanel(props: {
   const returnToCurrentTimeline = () => {
     previewRequest++;
     if (previewTimer) clearTimeout(previewTimer);
+    followLatest = true;
+    pinLatestTrack();
     returnTimeMachineToNow(tid());
   };
 
@@ -377,7 +453,7 @@ export function TimeMachinePanel(props: {
         </div>
       </div>
 
-      <div class="dock-timeline-track">
+      <div ref={trackRef} class="dock-timeline-track" onScroll={onTrackScroll}>
         <div
           class="repo-time-graph"
           style={{ width: `${timelineGraph().width}px`, height: `${timelineGraph().height}px` }}

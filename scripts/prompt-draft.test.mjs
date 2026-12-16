@@ -382,7 +382,7 @@ test("openNewSession inherits terminal menu from the originating terminal sessio
   const start = storeSource.indexOf("export function openNewSession(");
   const end = storeSource.indexOf("/** HomeView 挂载时取走一次继承种子。", start);
   const openNewSession = new Function("deps", `
-    const { state, setState, isFateTheme, drawChapter, isScratch, lastUsed, resolveTerminalMenuId, threadSnapshots, closeThread, setView } = deps;
+    const { state, setState, isFateTheme, drawChapter, isScratch, lastUsed, resolveTerminalMenuId, threadSnapshots, closeThread, setView, inheritSessionDelegateDraft } = deps;
     ${transformSync(storeSource.slice(start, end).replace("export ", ""), { loader: "ts" }).code}
     return openNewSession;
   `);
@@ -418,6 +418,9 @@ test("openNewSession inherits terminal menu from the originating terminal sessio
     threadSnapshots: new Map(),
     closeThread: () => { state.currentId = null; },
     setView: () => {},
+    inheritSessionDelegateDraft: (threadId) => {
+      state.inheritedDelegateFrom = [...(state.inheritedDelegateFrom ?? []), threadId];
+    },
   });
 
   // From terminal preset session -> inherits that session's terminalMenuId + cwd
@@ -444,4 +447,9 @@ test("openNewSession inherits terminal menu from the originating terminal sessio
   assert.equal(state.pendingNewSessionSeed?.cwd, "D:/repo-c");
   assert.equal(state.pendingNewSessionSeed?.terminalMenuId, undefined);
   assert.equal(state.pendingNewSessionSeed?.model, "p/session-model");
+  // Clicking new session from an existing conversation must inherit its planner/delegate config.
+  assert.deepEqual(state.inheritedDelegateFrom, ["t-codex", "t-plain", "t-chat"]);
+  // On the draft page (no current session) the draft is left untouched.
+  invokeOpen();
+  assert.deepEqual(state.inheritedDelegateFrom, ["t-codex", "t-plain", "t-chat"]);
 });

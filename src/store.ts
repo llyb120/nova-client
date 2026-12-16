@@ -74,6 +74,7 @@ import {
   applyDelegateActivityUpdate,
   applyDelegateDraftToThread,
   clearPendingThreadDelegateDraft,
+  inheritSessionDelegateDraft,
   onDelegateActivity,
   onDelegateChanged,
   refreshDelegateSnapshot,
@@ -1196,6 +1197,7 @@ export function openNewSession(quote = "") {
   if (isFateTheme(state.theme)) setState(s => { s.fateChapter = drawChapter(s.fateChapter); });
   const id = state.currentId;
   if (id) {
+    inheritSessionDelegateDraft(id);
     const meta = state.threads.find((thread) => thread.id === id);
     // worktree 会话的 state.cwd 已指向 worktree 工作目录，新会话应留在同一 worktree；
     // 只有 cwd 缺失时才回退到源仓库（后端也会按已知 worktree 目录补齐标注）。
@@ -3137,8 +3139,9 @@ async function deliverPrompt(threadId: string, text: string, images: PromptImage
       images,
       ts: Date.now(),
     } as Item); });
-    bumpChatScrollToBottom();
   }
+  // 当前会话的乐观上屏已触发吸底；发给其它列时也让该列自己的侧栏能响应，但不得带动当前列。
+  bumpChatScrollToBottom(threadId);
 
   // Fire 阶段在暂停后，或已经产出过判断后，仍允许用户从该会话补充提示继续流程。
   // 本轮正常结束时会重新进入自动验收，而不是退化成不受跟踪的普通会话。
@@ -3479,7 +3482,7 @@ export async function startFireRelay(
   persistFireRelayState();
   await refreshThreads();
   // 远程或其它非 Composer 入口启动时，用户可能正在看别的会话；必须发到 rootId。
-  if (state.currentId === rootId) bumpChatScrollToBottom();
+  if (state.currentId === rootId) bumpChatScrollToBottom(rootId);
   setState(s => { s.proposedPlan = null; });
   setState(s => { s.running[rootId] = true; });
   try {
@@ -3504,6 +3507,8 @@ async function handleFireStart(threadId: string, text: string) {
 
 /** ChatView 订阅：发送新提示词时强制滚到底 */
 const [chatScrollToBottomTick, setChatScrollToBottomTick] = createSignal(0);
+/** 最近一次发送滚动针对的会话；世界线侧栏只在自己的会话发送时恢复吸底。 */
+let chatScrollToBottomThreadId: string | null = null;
 
 /** 全局轻提示（非 alert）：showToast 展示数秒后自动消失，不阻断操作；可选附带点击跳转动作。 */
 export interface ToastAction {
@@ -3544,10 +3549,14 @@ export function setTimeMachineEditTarget(
 export function chatScrollToBottomSignal() {
   return chatScrollToBottomTick();
 }
+export function chatScrollToBottomThread() {
+  return chatScrollToBottomThreadId;
+}
 export function timeMachineChangedSignal() {
   return timeMachineChangedTick();
 }
-function bumpChatScrollToBottom() {
+function bumpChatScrollToBottom(threadId: string | null = state.currentId) {
+  chatScrollToBottomThreadId = threadId;
   setChatScrollToBottomTick((n) => n + 1);
 }
 
@@ -3713,7 +3722,7 @@ export async function editUserMessage(itemId: number, text: string, images: Prom
   // 动态导入避免 store ↔ promptQueue 循环依赖。
   const { releasePromptQueue } = await import("./promptQueue");
   releasePromptQueue(id);
-  bumpChatScrollToBottom();
+  bumpChatScrollToBottom(id);
   // 「停止 → 立刻编辑重发」的竞态：后端 cancel 可能尚未完成，truncate 会被
   // 「会话正在运行」校验拒绝，直接抛错会让这次编辑静默丢失（表现为第一次发送失败）。
   // 短暂重试等 cancel 落地，仍失败才抛出。

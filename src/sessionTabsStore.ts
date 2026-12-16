@@ -38,6 +38,7 @@ import {
 } from "./terminalSessions";
 import { chainGroupAnchor, latestFireStage } from "./threadDisplay";
 import { drawChapter } from "./fateSession";
+import { inheritSessionDelegateDraft } from "./orchestrator";
 import { isFateTheme } from "./themes";
 import type { ThreadMeta } from "./types";
 import { isScratch, scratchParent } from "./utils";
@@ -1370,6 +1371,8 @@ export function openNewSessionForProject(cwd: string, columnId?: string | null):
       ? { ...ps, focusedColumnId: targetColId }
       : ps,
   );
+  // 从已有会话在此项目新建时同样继承它的指挥/规划器配置；仅在确有源会话时复制，避免清空草稿页刚编辑的草稿。
+  if (state.currentId) inheritSessionDelegateDraft(state.currentId);
   setState((s) => {
     if (isFateTheme(s.theme)) s.fateChapter = drawChapter(s.fateChapter);
     s.pendingNewSessionSeed = {
