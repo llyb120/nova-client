@@ -619,7 +619,12 @@ fn find_tool_call_args<'a>(messages: &'a [Value], result_mi: usize) -> Option<&'
                 if block.get("type").and_then(Value::as_str) == Some("toolCall")
                     && block.get("id").and_then(Value::as_str) == Some(call_id)
                 {
-                    return block.get("arguments");
+                    let args = block.get("arguments")?;
+                    return if block["name"] == "flow" && args["action"] == "call" {
+                        args.get("args")
+                    } else {
+                        Some(args)
+                    };
                 }
             }
         }
@@ -1892,6 +1897,9 @@ fn responses_body(
         body["store"] = json!(false);
         body["stream"] = json!(true);
         body["parallel_tool_calls"] = json!(true);
+    }
+    if tools.len() == 1 && tools[0].name == "flow" {
+        body["parallel_tool_calls"] = json!(false);
     }
     body
 }

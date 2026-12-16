@@ -1492,8 +1492,9 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             // 每轮重新检查，覆盖切换场景后替换的工具集；元数据仅供调度，调用前剥离。
             // R3 协同升级：对界面工具开放带 `_when` 条件守卫的 `_after` 跨端流水线、`$N.<path>` / `_bind` 绑定，
             // 为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
+            let flow_enabled = flow::enabled(&s.tools);
             for tool in &mut s.tools {
-                let is_screen = screen_tool(tool.name);
+                let is_screen = !flow_enabled && screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
                     if is_screen {
                         // Describe shared scheduling fields once in the system prompt.
@@ -1609,7 +1610,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 let spec_archive = s.archive_dir.clone();
                 let spec_session_id = s.session_id.clone();
                 let spec_parent_cancel = s.cancelled.clone();
-                let mut speculative_open = output_recovery.is_none();
+                let mut speculative_open = !flow_enabled && output_recovery.is_none();
                 let actionable = Arc::new(AtomicBool::new(false));
                 let actionable_flag = actionable.clone();
                 let request = async { stream_chat(
@@ -1619,7 +1620,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     effort.as_deref(),
                     &s.system_prompt,
                     wire_messages,
-                    &s.tools,
+                    flow::visible(&s.tools),
                     Some(&s.session_id),
                     s.cache_key.as_deref(),
                     &s.cancelled,
@@ -1692,7 +1693,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     let mut usage = result.usage.clone();
                     usage["generationMs"] = json!(request_started.elapsed().as_millis() as u64);
                     let (memory, hit, prefix, prefix_hit) = s.context.project_memory_usage(
-                        usage["cacheRead"].as_u64().unwrap_or(0), &s.system_prompt, &s.tools,
+                        usage["cacheRead"].as_u64().unwrap_or(0), &s.system_prompt, flow::visible(&s.tools),
                     );
                     if memory > 0 {
                         usage["memoryTokens"] = json!(memory);
@@ -1872,8 +1873,17 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 return TurnOutcome::default();
             }
             // ponytail: 预算提醒按工具执行前的历史估算，最多晚一轮出现。
-            let notice = if calls.iter().any(|(_, name, _)| name == crate::lyra::scene::TOOL || name == "compress") { None } else { s.context.budget_notice(s.history.items()) };
-            let (mut results, pending_confirmation) = flow.dispatch(s, &calls, &mut speculative, on_event).await;
+            let notice = if calls.iter().any(|(_, name, args)| {
+                let target = if flow_enabled && name == "flow" && args["action"] == "call" {
+                    args["tool"].as_str().unwrap_or_default()
+                } else { name.as_str() };
+                target == crate::lyra::scene::TOOL || target == "compress"
+            }) { None } else { s.context.budget_notice(s.history.items()) };
+            let (mut results, pending_confirmation) = if flow_enabled {
+                flow.dispatch(s, &mut calls, on_event).await
+            } else {
+                run_tools_with_speculative(s, &calls, &mut speculative, on_event).await
+            };
             speculative.abort_all();
             if results.iter().any(|result| result["toolName"] == "change_working_directory"
                 && result["isError"] == false && result["details"]["workingDirectory"].is_string()) {
@@ -2279,6 +2289,165 @@ async fn run_tools(
     run_tools_with_speculative(s, calls, &mut empty, on_event).await.0
 }
 
+// Shared leaf execution. This function has no scheduling, interpolation or
+// speculation. Both schedulers use the same permission and session handling.
+async fn execute_checked(
+    s: &mut Session,
+    call: &(String, String, Value),
+    mut effective_args: Value,
+    standalone: bool,
+    paused_confirmation: &mut Option<crate::lyra::tools::HighRiskAction>,
+    on_event: Sink<'_>,
+) -> ToolOutcome {
+    let (id, name, raw_args) = call;
+    if s.cancelled.load(Ordering::SeqCst) {
+        return text_outcome(CANCELLED_TEXT, true);
+    }
+    let mut outcome = if !s.tools.iter().any(|tool| tool.name == name) {
+        text_outcome(format!("当前会话未授权工具：{name}"), true)
+    } else {
+        let high_risk = if !matches!(s.confirm_policy, ConfirmPolicy::Off) {
+            crate::lyra::tools::detect_high_risk_action(name, &effective_args)
+                .or_else(|| crate::lyra::tools::detect_high_risk_action(name, raw_args))
+        } else {
+            None
+        };
+        if let Some(action) = high_risk {
+            match &mut s.confirm_policy {
+                ConfirmPolicy::Off => {
+                    inject_host_approved_confirmed(&mut effective_args);
+                    call_with_progress(s, id, name, &effective_args, on_event).await
+                }
+                ConfirmPolicy::Ui { allow_session } => {
+                    let approved = if allow_session.load(Ordering::SeqCst) {
+                        Some("session".to_string())
+                    } else {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        on_event(TurnEvent::PermissionRequest {
+                            id: id.clone(),
+                            permission: action.summary.clone(),
+                            metadata: json!({
+                                "tool": action.tool,
+                                "reason": action.reason,
+                                "confirmToken": action.confirm_token,
+                                "arguments": &effective_args,
+                            }),
+                            reply: tx,
+                        });
+                        tokio::select! {
+                            res = rx => res.ok(),
+                            _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => None,
+                        }
+                    };
+                    match approved.as_deref() {
+                        Some("session") => {
+                            allow_session.store(true, Ordering::SeqCst);
+                            inject_host_approved_confirmed(&mut effective_args);
+                            call_with_progress(s, id, name, &effective_args, on_event).await
+                        }
+                        Some("once") => {
+                            inject_host_approved_confirmed(&mut effective_args);
+                            call_with_progress(s, id, name, &effective_args, on_event).await
+                        }
+                        None if s.cancelled.load(Ordering::SeqCst) => {
+                            text_outcome(CANCELLED_TEXT, true)
+                        }
+                        _ => text_outcome(
+                            format!(
+                                "用户拒绝了高风险操作（{}），未执行；请告知用户并等待下一步指示。",
+                                action.reason
+                            ),
+                            true,
+                        ),
+                    }
+                }
+                ConfirmPolicy::McpPause {
+                    allow_session,
+                    approved_token,
+                } => {
+                    if *allow_session {
+                        inject_host_approved_confirmed(&mut effective_args);
+                        call_with_progress(s, id, name, &effective_args, on_event).await
+                    } else if approved_token.as_deref() == Some(action.confirm_token.as_str()) {
+                        *approved_token = None;
+                        inject_host_approved_confirmed(&mut effective_args);
+                        call_with_progress(s, id, name, &effective_args, on_event).await
+                    } else {
+                        *paused_confirmation = Some(action.clone());
+                        text_outcome(
+                            format!(
+                                "高风险操作需要调用方显式确认后才能执行（{}）；confirm_token={}",
+                                action.summary, action.confirm_token
+                            ),
+                            true,
+                        )
+                    }
+                }
+            }
+        } else if name == crate::lyra::scene::TOOL {
+            if !standalone {
+                text_outcome(
+                    "switch_scene 必须单独调用，不能与其他工具合批；本次未切换模型。",
+                    true,
+                )
+            } else {
+                crate::lyra::scene::switch(s, &effective_args)
+            }
+        } else if name == "recall" {
+            recall(s, &effective_args)
+        } else if matches!(
+            name.as_str(),
+            "compress" | "decompress" | "search_context" | "acp_status"
+        ) {
+            acp_tool(s, name, &effective_args)
+        } else {
+            if matches!(s.confirm_policy, ConfirmPolicy::Off) {
+                inject_host_approved_confirmed(&mut effective_args);
+            }
+            call_with_progress(s, id, name, &effective_args, on_event).await
+        }
+    };
+    if name == "change_working_directory" && !outcome.is_error {
+        if let Some(cwd) = outcome
+            .details
+            .as_ref()
+            .and_then(|d| d.get("workingDirectory"))
+            .and_then(Value::as_str)
+        {
+            s.cwd = PathBuf::from(cwd);
+            // 可变段不在缓存前缀里：切目录后立即换成新路径，父子会话都适用。
+            let dynamic =
+                crate::lyra::prompt::replace_working_directory(&s.dynamic_prompt, &s.cwd);
+            s.dynamic_prompt = dynamic;
+            s.mcp.get_mut().close();
+            match crate::lyra::mcp::McpSession::new(s.mcp_config.clone(), s.cwd.clone(), s.read_only) {
+                Ok(next) => *s.mcp.get_mut() = next,
+                // 工具集必须保持不变：删掉 mcp 会让同一模型的前缀在切目录后整体失效。
+                Err(error) => outcome.content.push(json!({"type":"text", "text":format!("工作目录已切换；MCP 重新初始化失败，mcp 工具在修复前不可用：{error}")})),
+            }
+        }
+    }
+    outcome
+}
+
+async fn call_with_progress(
+    s: &Session, id: &str, name: &str, args: &Value, on_event: Sink<'_>,
+) -> ToolOutcome {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let progress = |output: String| { let _ = tx.send(output); };
+    let mut call = std::pin::pin!(call_tool(s, id, name, args, Some(&progress), &[]));
+    let mut emit = |output| on_event(TurnEvent::ToolProgress { id: id.to_owned(), output });
+    loop {
+        tokio::select! {
+            result = &mut call => {
+                while let Ok(output) = rx.try_recv() { emit(output); }
+                return result;
+            }
+            Some(output) = rx.recv() => emit(output),
+        }
+    }
+}
+
 /// 原生调用按依赖就绪即启动，长任务不阻塞无关短链；完成即上报、按原序入史。
 /// 若命中未确认的高风险操作且策略为 `ConfirmPolicy::McpPause`，安全收口剩余项并返回暂停凭证。
 async fn run_tools_with_speculative(
@@ -2307,133 +2476,10 @@ async fn run_tools_with_speculative(
             let mut outcome = match resolve_chained_call(start, calls, &deps, &results, &s.cancelled) {
                 ChainedCallGate::HardBlocked(error) => text_outcome(error, true),
                 ChainedCallGate::Skipped(skip) => skip,
-                ChainedCallGate::Ready(mut effective_args) => {
-                    if !s.tools.iter().any(|tool| tool.name == name) {
-                        text_outcome(format!("当前会话未授权工具：{name}"), true)
-                    } else {
-                        let high_risk = if !matches!(s.confirm_policy, ConfirmPolicy::Off) {
-                            crate::lyra::tools::detect_high_risk_action(name, &effective_args)
-                                .or_else(|| crate::lyra::tools::detect_high_risk_action(name, raw_args))
-                        } else {
-                            None
-                        };
-                        if let Some(action) = high_risk {
-                            match &mut s.confirm_policy {
-                                ConfirmPolicy::Off => {
-                                    inject_host_approved_confirmed(&mut effective_args);
-                                    call_tool(s, id, name, &effective_args, None, &[]).await
-                                }
-                                ConfirmPolicy::Ui { allow_session } => {
-                                    let approved = if allow_session.load(Ordering::SeqCst) {
-                                        Some("session".to_string())
-                                    } else {
-                                        let (tx, rx) = tokio::sync::oneshot::channel();
-                                        on_event(TurnEvent::PermissionRequest {
-                                            id: id.clone(),
-                                            permission: action.summary.clone(),
-                                            metadata: json!({
-                                                "tool": action.tool,
-                                                "reason": action.reason,
-                                                "confirmToken": action.confirm_token,
-                                                "arguments": &effective_args,
-                                            }),
-                                            reply: tx,
-                                        });
-                                        tokio::select! {
-                                            res = rx => res.ok(),
-                                            _ = crate::lyra::provider::wait_cancelled(&s.cancelled) => None,
-                                        }
-                                    };
-                                    match approved.as_deref() {
-                                        Some("session") => {
-                                            allow_session.store(true, Ordering::SeqCst);
-                                            inject_host_approved_confirmed(&mut effective_args);
-                                            call_tool(s, id, name, &effective_args, None, &[]).await
-                                        }
-                                        Some("once") => {
-                                            inject_host_approved_confirmed(&mut effective_args);
-                                            call_tool(s, id, name, &effective_args, None, &[]).await
-                                        }
-                                        None if s.cancelled.load(Ordering::SeqCst) => {
-                                            text_outcome(CANCELLED_TEXT, true)
-                                        }
-                                        _ => text_outcome(
-                                            format!(
-                                                "用户拒绝了高风险操作（{}），未执行；请告知用户并等待下一步指示。",
-                                                action.reason
-                                            ),
-                                            true,
-                                        ),
-                                    }
-                                }
-                                ConfirmPolicy::McpPause {
-                                    allow_session,
-                                    approved_token,
-                                } => {
-                                    if *allow_session {
-                                        inject_host_approved_confirmed(&mut effective_args);
-                                        call_tool(s, id, name, &effective_args, None, &[]).await
-                                    } else if approved_token.as_deref() == Some(action.confirm_token.as_str()) {
-                                        *approved_token = None;
-                                        inject_host_approved_confirmed(&mut effective_args);
-                                        call_tool(s, id, name, &effective_args, None, &[]).await
-                                    } else {
-                                        paused_confirmation = Some(action.clone());
-                                        text_outcome(
-                                            format!(
-                                                "高风险操作需要调用方显式确认后才能执行（{}）；confirm_token={}",
-                                                action.summary, action.confirm_token
-                                            ),
-                                            true,
-                                        )
-                                    }
-                                }
-                            }
-                        } else if name == crate::lyra::scene::TOOL {
-                            if calls.len() != 1 {
-                                text_outcome(
-                                    "switch_scene 必须单独调用，不能与其他工具合批；本次未切换模型。",
-                                    true,
-                                )
-                            } else {
-                                crate::lyra::scene::switch(s, &effective_args)
-                            }
-                        } else if name == "recall" {
-                            recall(s, &effective_args)
-                        } else if matches!(
-                            name.as_str(),
-                            "compress" | "decompress" | "search_context" | "acp_status"
-                        ) {
-                            acp_tool(s, name, &effective_args)
-                        } else {
-                            if matches!(s.confirm_policy, ConfirmPolicy::Off) {
-                                inject_host_approved_confirmed(&mut effective_args);
-                            }
-                            call_tool(s, id, name, &effective_args, None, &[]).await
-                        }
-                    }
-                }
+                ChainedCallGate::Ready(effective_args) => execute_checked(
+                    s, &calls[start], effective_args, calls.len() == 1, &mut paused_confirmation, on_event,
+                ).await,
             };
-            if name == "change_working_directory" && !outcome.is_error {
-                if let Some(cwd) = outcome
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("workingDirectory"))
-                    .and_then(Value::as_str)
-                {
-                    s.cwd = PathBuf::from(cwd);
-                    // 可变段不在缓存前缀里：切目录后立即换成新路径，父子会话都适用。
-                    let dynamic =
-                        crate::lyra::prompt::replace_working_directory(&s.dynamic_prompt, &s.cwd);
-                    s.dynamic_prompt = dynamic;
-                    s.mcp.get_mut().close();
-                    match crate::lyra::mcp::McpSession::new(s.mcp_config.clone(), s.cwd.clone(), s.read_only) {
-                        Ok(next) => *s.mcp.get_mut() = next,
-                        // 工具集必须保持不变：删掉 mcp 会让同一模型的前缀在切目录后整体失效。
-                        Err(error) => outcome.content.push(json!({"type":"text", "text":format!("工作目录已切换；MCP 重新初始化失败，mcp 工具在修复前不可用：{error}")})),
-                    }
-                }
-            }
             append_table_guidance(s, name, &mut outcome);
             note_project_hit(s, name, raw_args, &outcome);
             results[start] = Some(finish(id, name, outcome, on_event));

@@ -7,13 +7,13 @@ fn session(root: &std::path::Path) -> Session {
     s.read_only = false;
     s.shell = Some(crate::lyra::prompt::detect_shell());
     s.tools.extend(tools::tool_set(false, false, false));
+    enable(&mut s.tools, false, false);
     s
 }
 
 async fn invoke(state: &mut State, s: &mut Session, args: Value) -> Value {
-    let mut pool = SpeculativePool::default();
-    let calls = [("test".to_owned(), "flow".to_owned(), args)];
-    let (mut replies, _) = state.dispatch(s, &calls, &mut pool, &mut |_| {}).await;
+    let mut calls = [("test".to_owned(), "flow".to_owned(), args)];
+    let (mut replies, _) = state.dispatch(s, &mut calls, &mut |_| {}).await;
     let result = replies.pop().unwrap();
     s.history.record(result.clone());
     result
@@ -52,7 +52,13 @@ async fn one_provider_tool_round_for_20_native_reads() {
     assert!(out.error.is_none(), "{out:?}");
     assert_eq!(ticks,3);
     assert_eq!(reads,0, "large read batches use one progress card");
-    assert_eq!(bodies.lock().unwrap().len(),2);
+    let requests = bodies.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for raw in requests.iter() {
+        let request: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(request["tools"][0]["function"]["name"], "flow");
+    }
     let results: Vec<_> = s.history.items().iter().filter(|r|r["role"]=="toolResult").collect();
     assert_eq!(results.len(),1);
     assert_eq!(results[0]["details"]["calls"],20);
@@ -122,7 +128,9 @@ async fn restricted_tools_and_invalid_runs_are_rejected() {
     }
     assert!(!root.path().join("BAD").exists());
     s.read_only = true;
-    assert_eq!(invoke(&mut state,&mut s,json!({"code":"return 1"})).await["isError"],true);
+    s.tools = tools::tool_set(true, false, false);
+    enable(&mut s.tools, false, true);
+    assert_eq!(invoke(&mut state,&mut s,json!({"code":"return 1","allow":["write"]})).await["isError"],true);
     assert!(!tools::tool_set(true,false,false).iter().any(|t| t.name=="flow"));
 }
 
@@ -132,12 +140,11 @@ async fn native_confirmation_is_not_an_answer_to_decide() {
     let mut s = session(root.path());
     let mut state = State::default();
     s.confirm_policy = ConfirmPolicy::McpPause {allow_session:false,approved_token:None};
-    let mut pool = SpeculativePool::default();
-    let calls = [("risk".to_owned(),"flow".to_owned(),json!({
+    let mut calls = [("risk".to_owned(),"flow".to_owned(),json!({
         "code":"return await call('browser_act',{confirm:true,steps:[{op:'click'}]})",
         "allow":["browser_act"]
     }))];
-    let (result, pause) = state.dispatch(&mut s,&calls,&mut pool,&mut |_| {}).await;
+    let (result, pause) = state.dispatch(&mut s,&mut calls,&mut |_| {}).await;
     assert!(pause.is_some(),"{result:?}");
     assert!(state.active.is_none());
 }
@@ -218,4 +225,109 @@ fn uncertain_screen_receipts_fail_closed_even_when_transport_succeeds() {
     let ok = json!({"isError":false,"details":{"ok":true,"status":"executed"}});
     assert!(tool_succeeded("browser_act", &ok));
     assert!(!tool_succeeded("bash", &ok));
+}
+
+#[test]
+fn setting_is_opt_in_and_survives_reload_in_both_directions() {
+    use crate::settings::Settings;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_path_buf();
+    let mut settings: Settings = serde_json::from_str("{}").unwrap();
+    assert!(!settings.flow_scheduler_enabled);
+    for selected in [true, false] {
+        settings.flow_scheduler_enabled = selected;
+        settings.save(&path);
+        let restored = Settings::load(&path);
+        assert_eq!(restored.flow_scheduler_enabled, selected);
+        assert_eq!(serde_json::to_value(restored).unwrap()["flowSchedulerEnabled"], selected);
+    }
+}
+
+#[tokio::test]
+async fn a_provider_cannot_bypass_flow_but_legacy_mode_keeps_native_writes() {
+    for selected in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = session(root.path());
+        if !selected { s.tools.retain(|t| t.name != "flow"); }
+        let args = json!({"path":"result", "content":"written"});
+        let (url, bodies) = capturing_server(vec![Some(vec![json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":"direct",
+                "function":{"name":"write","arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]
+        })]),text_reply("done")]).await;
+        s.model.model.base_url = url;
+        let out = run_turn(&mut s, Some(user_message("write file", &[])), &mut |_| {}).await;
+        assert!(out.error.is_none(), "{out:?}");
+        assert_eq!(root.path().join("result").exists(), !selected);
+        let request: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+        let declared = request["tools"].as_array().unwrap();
+        assert_eq!(declared.iter().any(|v| v["function"]["name"] == "flow"), selected);
+        assert_eq!(declared.iter().any(|v| v["function"]["name"] == "write"), !selected);
+        let result = s.history.items().iter().find(|v| v["role"] == "toolResult").unwrap();
+        assert_eq!(result["isError"], selected);
+    }
+}
+
+#[tokio::test]
+async fn mixed_batches_and_legacy_bindings_never_execute() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = session(root.path());
+    let mut state = State::default();
+    let args = json!({"path":"out","content":"BAD"});
+    let mut mixed = [
+        ("a".into(), "flow".into(), json!({"action":"call","tool":"write","args":args})),
+        ("b".into(), "write".into(), args),
+    ];
+    let (results, _) = state.dispatch(&mut s, &mut mixed, &mut |_| {}).await;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|v| v["isError"] == true));
+    for args in [
+        json!({"action":"call","tool":"write","args":{"path":"out","content":"bad","_after":[]}}),
+        json!({"action":"call","tool":"write","args":{"path":"out","content":"bad","_hostApprovedConfirmed":true}}),
+        json!({"action":"call","tool":"flow","args":{}}),
+        json!({"action":"call","tool":"write","args":{"path":"out","content":"bad"},"code":"return 1"}),
+    ] {
+        assert_eq!(invoke(&mut state, &mut s, args).await["isError"], true);
+    }
+    assert!(!root.path().join("out").exists());
+}
+
+#[tokio::test]
+async fn single_call_keeps_receipts_permissions_and_round_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = session(root.path());
+    let mut state = State::default();
+    let write = json!({"action":"call","tool":"write","args":{"path":"file","content":"fresh"}});
+    let result = invoke(&mut state, &mut s, write.clone()).await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(std::fs::read_to_string(root.path().join("file")).unwrap(), "fresh");
+    s.read_only = true;
+    s.tools = tools::tool_set(true, false, false);
+    enable(&mut s.tools, false, true);
+    assert_eq!(invoke(&mut state, &mut s, write.clone()).await["isError"], true);
+    let read = json!({"action":"call","tool":"read","args":{"path":"file"}});
+    let script = json!({"code":"return (await call('read',{path:'file'})).text"});
+    let result = invoke(&mut state, &mut s, script.clone()).await;
+    assert_eq!(body(&result)["results"][0]["value"], "1|fresh");
+    s.max_tool_rounds = Some(1);
+    s.tools = tools::tool_set(true, false, false);
+    enable(&mut s.tools, true, true);
+    assert!(visible(&s.tools)[0].parameters["properties"].get("code").is_none());
+    assert_eq!(invoke(&mut state, &mut s, script).await["isError"], true);
+    let result = invoke(&mut state, &mut s, read).await;
+    assert_eq!(text_content(&result["content"]), "1|fresh");
+    let schema = invoke(&mut state, &mut s, json!({"action":"describe","tool":"read"})).await;
+    assert_eq!(body(&schema)["parameters"]["required"][0], "path");
+}
+
+#[tokio::test]
+async fn single_call_cannot_jump_past_a_pending_decision() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = session(root.path());
+    let mut state = State::default();
+    let first = invoke(&mut state, &mut s, json!({"code":"return await decide('a',1)"})).await;
+    let write = json!({"action":"call","tool":"write","args":{"path":"bad","content":"BAD"}});
+    assert_eq!(invoke(&mut state, &mut s, write).await["isError"], true);
+    assert!(!root.path().join("bad").exists());
+    let resume = json!({"token":body(&first)["token"],"answers":{"a":5}});
+    assert_eq!(body(&invoke(&mut state,&mut s,resume).await)["results"][0]["value"], 5);
 }

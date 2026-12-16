@@ -1,10 +1,11 @@
 //! A Flow lives for one user turn, including its model round trips. Only the
 //! outer call enters model history. Large file reads share one progress card.
 mod engine;
+mod scheduler;
 
 use super::{
-    desktop_taken_over, finish, payload_is_soft_failure, run_tools_with_speculative,
-    screen_tool, text_outcome, Session, Sink, SpeculativePool, StuckLoopDetector,
+    desktop_taken_over, finish, payload_is_soft_failure,
+    screen_tool, text_outcome, Session, Sink, StuckLoopDetector,
     StuckVerdict, Tool, ToolOutcome, TurnEvent,
 };
 use crate::lyra::{history::text_content, tools::{self, HighRiskAction}};
@@ -20,17 +21,54 @@ const MAX_QUESTIONS: usize = 16;
 const MAX_AGE: Duration = Duration::from_secs(15 * 60);
 type Call = (String, String, Value);
 
-pub(crate) fn definition() -> Tool {
-    Tool {
+// Session.tools remains the authority for native capabilities. Only the
+// outer interface is sent to providers, including after scene changes.
+pub(crate) fn enabled(tools: &[Tool]) -> bool {
+    tools.iter().any(|t| t.name == "flow")
+}
+
+pub(crate) fn visible(tools: &[Tool]) -> &[Tool] {
+    tools.iter().find(|t| t.name == "flow").map(std::slice::from_ref).unwrap_or(tools)
+}
+
+pub(crate) fn refresh(tools: &mut [Tool]) {
+    let Some(index) = tools.iter().position(|t| t.name == "flow") else { return };
+    let mut names = Vec::new();
+    let mut signatures = Vec::new();
+    for t in tools.iter().filter(|t| t.name != "flow") {
+        names.push(t.name);
+        let required = t.parameters["required"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).collect::<Vec<_>>();
+        signatures.push(format!("{}({})", t.name, required.join(",")));
+    }
+    let props = &mut tools[index].parameters["properties"];
+    props["tool"] = json!({
+        "type":"string", "enum":names,
+        "description":format!("call / describe 选择能力，括号列出必填参数。{}", signatures.join(" "))
+    });
+    if let Some(allow) = props.get_mut("allow") {
+        let effects: Vec<_> = ["bash","edit","write","browser_act","browser_tabs","browser_eval","run_steps"]
+            .into_iter().filter(|name| names.contains(name)).collect();
+        if effects.is_empty() {
+            props.as_object_mut().unwrap().remove("allow");
+        } else {
+            allow["items"]["enum"] = json!(effects);
+        }
+    }
+}
+
+pub(crate) fn enable(tools: &mut Vec<Tool>, bounded: bool, read_only: bool) {
+    let mut flow = Tool {
         name: "flow",
-        description: "单独调用。对 items 每项执行同一段 JS 异步函数体，默认 [null]。变量 item,index。逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 后 return 精简结果。await decide('同类问题',证据) 挂起并合并，下一次传 token 和 answers:{问题:答案} 恢复。多项和保存的脚本仅限 read、browser_view、browser_tabs(list)、list_windows、get_window_state。单项额外工具须列入 allow。无 Node/网络。".into(),
+        description: "单步、截图或特殊能力用 action=call，tool 和 args 指定工具及参数。未知参数先 describe。连续工作用 run，对 items 每项执行同一段 JS 异步函数体，默认 [null]。变量 item,index。逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 后 return 精简结果。await decide('同类问题',证据) 挂起并合并，下一次传 token 和 answers:{问题:答案} 恢复。多项和保存的脚本仅限 read、browser_view、browser_tabs(list)、list_windows、get_window_state。单项额外工具须列入 allow。无 Node/网络。".into(),
         parameters: json!({
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["run","resume","cancel","list"]},
+                "action":{"type":"string","enum":["run","resume","cancel","list","call","describe"]},
+                "args":{"type":"object","additionalProperties":true,"description":"call 的原生参数对象"},
                 "code":{"type":"string","description":"例 const r=await call('read',{path:item}); return r.ok?r.text.slice(0,100):await decide('缺少文件',item)"},
                 "items":{"type":"array","maxItems":MAX_CALLS,"minItems":1,"items":{}},
-                "allow":{"type":"array","items":{"type":"string","enum":["bash","edit","write","browser_act","browser_tabs","browser_eval","run_steps"]}},
+                "allow":{"type":"array","items":{"type":"string"}},
                 "token":{"type":"string"},
                 "answers":{"type":"object","additionalProperties":true},
                 "saveAs":{"type":"string","description":"全部成功后在本会话当前目录保存只读脚本，禁止硬编码隐私、凭据和旧快照"},
@@ -38,7 +76,19 @@ pub(crate) fn definition() -> Tool {
             },
             "additionalProperties":false
         }),
+    };
+    let props = &mut flow.parameters["properties"];
+    if bounded {
+        // Preserve the host's per-request step budget even for a single script.
+        flow.description = "受限 Flow 每轮只允许一个 call 或 describe。传 tool 和原生参数对象 args。".into();
+        props.as_object_mut().unwrap().retain(|k, _| k == "action" || k == "args");
+        props["action"]["enum"] = json!(["call","describe"]);
+    } else if read_only {
+        props.as_object_mut().unwrap().remove("allow");
+        flow.description = "只读 Flow。用 call 或 describe 选择 tool 和参数 args。批量读取用 run 对 items 每项执行 JS 异步函数体，逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 并 return 摘要。用 await decide(key,证据) 合并提问，传 token 和 answers 恢复。".into();
     }
+    tools.push(flow);
+    refresh(tools);
 }
 
 #[derive(Default)]
@@ -119,7 +169,7 @@ impl Run {
     // Treat even the VM's own messages as untrusted. No recursive Flow,
     // subagents, model-backed retrieval, raw MCP, vault or control-plane tools.
     fn authorize(&mut self, s: &Session, name: &str, args: &Value) -> Result<(), String> {
-        if !s.tools.iter().any(|t| t.name == name) || s.read_only {
+        if !s.tools.iter().any(|t| t.name == name) || (s.read_only && name != "read") {
             return Err(format!("当前会话未授权工具 {name}"));
         }
         let obj = args.as_object().ok_or("工具参数须为对象")?;
@@ -290,8 +340,8 @@ impl State {
         &mut self, s: &mut Session, id: &str, args: &Value, on_event: Sink<'_>,
         pause: &mut Option<HighRiskAction>,
     ) -> Result<ToolOutcome, String> {
-        if s.read_only || !s.tools.iter().any(|t| t.name == "flow") || s.max_tool_rounds.is_some() {
-            return Err("当前模式未开放 Flow".into());
+        if s.max_tool_rounds.is_some() || (s.read_only && args.get("allow").is_some()) {
+            return Err("当前模式未开放此 Flow 操作".into());
         }
         let action = match args.get("action") {
             Some(value) => value.as_str().ok_or("action 应为字符串")?,
@@ -353,7 +403,6 @@ impl State {
             on_event(TurnEvent::ToolProgress {
                 id: id.into(), output: format!("Flow · {} 项 · 已调度 {} 次工具 · {} 次判断", run.count, run.calls, run.rounds),
             });
-            let mut pool = SpeculativePool::default();
             let mut forward = |event| {
                 if compact {
                     match &event {
@@ -371,10 +420,9 @@ impl State {
                 }
                 on_event(event);
             };
-            let (results, confirmation) = tools::FLOW_WAIT_FOR_EXIT.scope((),
-                run_tools_with_speculative(s, &batch, &mut pool, &mut forward)).await;
-            if confirmation.is_some() {
-                *pause = confirmation;
+            let results = tools::FLOW_WAIT_FOR_EXIT.scope((),
+                scheduler::batch(s, &batch, &mut forward, pause)).await;
+            if pause.is_some() {
                 return Err("Flow 已停止，操作需要单独确认".into());
             }
             if results.iter().any(desktop_taken_over) {
@@ -405,34 +453,6 @@ impl State {
         }
     }
 
-    pub(super) async fn dispatch(
-        &mut self, s: &mut Session, calls: &[Call], speculative: &mut SpeculativePool,
-        on_event: Sink<'_>,
-    ) -> (Vec<Value>, Option<HighRiskAction>) {
-        if !calls.iter().any(|(_, name, _)| name == "flow") {
-            if calls.iter().any(|(_, n, _)| n == "change_working_directory" || n == crate::lyra::scene::TOOL) {
-                self.clear();
-            }
-            return run_tools_with_speculative(s, calls, speculative, on_event).await;
-        }
-        speculative.abort_all();
-        let mut results = Vec::new();
-        let mut pause = None;
-        for (id, name, args) in calls {
-            on_event(TurnEvent::ToolStart { id:id.clone(), name:name.clone(), args:args.clone() });
-            let outcome = if calls.len() != 1 || !args.is_object()
-                || args.as_object().is_some_and(|o| o.keys().any(|k| k.starts_with('_')))
-            {
-                text_outcome("flow 必须单独调用，不接受 _after/_when/_bind；本批未执行", true)
-            } else {
-                self.execute(s, id, args, on_event, &mut pause).await
-                    .unwrap_or_else(|e| text_outcome(format!("{e}。请核对已执行步骤，不要重放成功操作。"), true))
-            };
-            let outcome = tools::govern(outcome, name, id, s.archive_dir.as_deref());
-            results.push(finish(id, name, outcome, on_event));
-        }
-        (results, pause)
-    }
 }
 
 #[cfg(test)]

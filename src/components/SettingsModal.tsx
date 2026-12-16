@@ -344,6 +344,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     s?.autoChangeProjectEnabled !== false,
   );
   const [ponytailEnabled, setPonytailEnabled] = createSignal(s?.ponytailEnabled ?? true);
+  const [flowSchedulerEnabled, setFlowSchedulerEnabled] = createSignal(s?.flowSchedulerEnabled ?? false);
   const [effortGovernorEnabled, setEffortGovernorEnabled] = createSignal(s?.effortGovernorEnabled ?? false);
   const [ponytailLevel, setPonytailLevel] = createSignal<"lite" | "full" | "ultra">(
     s?.ponytailLevel === "lite" ? "lite" : s?.ponytailLevel === "ultra" ? "ultra" : "full",
@@ -1472,6 +1473,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     powershellUtf8Enabled: powershellUtf8Enabled(),
     autoChangeProjectEnabled: autoChangeProjectEnabled(),
     ponytailEnabled: ponytailEnabled(),
+    flowSchedulerEnabled: flowSchedulerEnabled(),
     effortGovernorEnabled: effortGovernorEnabled(),
     ponytailLevel: ponytailLevel(),
     checkpointEnabled: checkpointEnabled(),
@@ -3116,6 +3118,20 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
 
           {/* ===== 高级 ===== */}
           <Show when={tab() === "advanced"}>
+            <section class="settings-group">
+              <h3 class="settings-group-title">Lyra 调度</h3>
+              <label class="backend-switch">
+                <input
+                  type="checkbox"
+                  checked={flowSchedulerEnabled()}
+                  onChange={(e) => setFlowSchedulerEnabled(e.currentTarget.checked)}
+                />
+                <span>使用新版调度器</span>
+              </label>
+              <p class="field-hint">
+                开启后，Lyra 和分身只通过 Flow 调用工具，连续执行已确定的步骤，集中处理需要判断的问题。出错时不会切回旧版。保存后从下一条请求生效。
+              </p>
+            </section>
             <section class="settings-group">
               <h3 class="settings-group-title">知识图谱</h3>
               <label class="backend-switch">

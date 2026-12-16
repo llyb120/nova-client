@@ -74,7 +74,6 @@ pub fn tool_set(
         })),
     });
     if !read_only {
-        tools.push(super::turn::flow::definition());
         for desktop in crate::jianlai_tools::definitions() {
             tools.push(super::builtin_skill::entry(desktop));
         }
