@@ -94,7 +94,21 @@ impl Default for OutputHub {
     }
 }
 
+/// The PTY holds a weak reference, so cancelling a turn automatically drops its observer.
+#[derive(Default)]
+pub(crate) struct CliReply {
+    tag: String,
+    text: Mutex<Option<String>>,
+}
+
+impl CliReply {
+    pub(crate) fn take(&self) -> Option<String> {
+        self.text.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 pub(crate) struct Session {
+    reply: Mutex<std::sync::Weak<CliReply>>,
     thread_id: Option<String>,
     cli_kind: Option<TerminalCliKind>,
     alt_screen: bool,
@@ -111,6 +125,20 @@ pub(crate) struct Session {
     redrawing: AtomicBool,
 }
 impl Session {
+    pub(crate) fn watch_reply(&self, tag: String) -> Arc<CliReply> {
+        let reply = Arc::new(CliReply { tag, ..Default::default() });
+        *self.reply.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&reply);
+        reply
+    }
+
+    fn observe_turns(&self, turns: &[AgyTurn]) {
+        let reply = self.reply.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        let Some(reply) = reply else { return };
+        if let Some(turn) = turns.iter().rev().find(|t| t.prompt.trim_start().starts_with(&reply.tag)) {
+            *reply.text.lock().unwrap_or_else(|e| e.into_inner()) = turn.conclusion().map(str::to_owned);
+        }
+    }
+
     pub(crate) fn is_codex(&self) -> bool {
         self.cli_kind == Some(TerminalCliKind::Codex)
     }
@@ -1157,6 +1185,13 @@ pub struct AgyTurn {
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_tokens: Option<u64>,
+}
+
+impl AgyTurn {
+    pub(crate) fn conclusion(&self) -> Option<&str> {
+        self.response.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .or_else(|| self.responses.iter().rev().map(|r| r.text.trim()).find(|s| !s.is_empty()))
+    }
 }
 
 /// Antigravity CLI `title` 状态回调子模式（`nova --agy-state-sink`）：
@@ -5536,6 +5571,7 @@ fn spawn_devin_session_watcher(
                                                 }
                                             }
                                             if last_turns.as_ref() != Some(&wire_tracker.turns) {
+                                                session.observe_turns(&wire_tracker.turns);
                                                 let conv_id = active_devin_id
                                                     .as_deref()
                                                     .or(wire_tracker.session_id.as_deref())
@@ -5754,6 +5790,7 @@ fn spawn_devin_session_watcher(
                                 }
                             }
                             if last_turns.as_ref() != Some(&turns) {
+                                session.observe_turns(&turns);
                                 had_activity = true;
                                 session.touch_activity();
                                 let _ = app.emit(
@@ -6319,6 +6356,7 @@ fn spawn_agy_session_watcher(
                         }
                     }
                     if last_turns.as_ref() != Some(&turns) {
+                        session.observe_turns(&turns);
                         had_activity = true;
                         session.touch_activity();
                         let _ = app.emit(
@@ -6822,6 +6860,7 @@ where
         crate::acp::assign_pid_to_agent_job(pid);
     }
     let session = Arc::new(Session {
+        reply: Mutex::default(),
         thread_id,
         cli_kind,
         alt_screen,
@@ -6929,7 +6968,13 @@ where
                                 }
                             }
                         }
+                        #[cfg(windows)]
+                        let answer_cursor = queried_cursor && hub.subscribers.is_empty();
                         drop(hub);
+                        #[cfg(windows)]
+                        if answer_cursor {
+                            live.finish_cursor_handshake();
+                        }
                         if removed {
                             live.ready.notify_all();
                         }
@@ -7001,6 +7046,43 @@ pub async fn terminal_create(
     allow_resume: Option<bool>,
 ) -> Result<TerminalCreateResult, String> {
     require_main(&webview)?;
+    create_terminal_pty(
+        app, state, manager, id, thread_id, cwd, cols, rows, on_event, init_command, allow_resume, false,
+    ).await
+}
+
+/// Background advisors use the same launch, account isolation, session watchers
+/// and resume logic as the UI. Detach the temporary viewer to avoid backpressure.
+pub(crate) async fn ensure_advisor_pty(app: &AppHandle, tid: &str) -> Result<(), String> {
+    let manager = app.state::<TerminalManager>();
+    if manager.has_live_session_for_thread(tid) {
+        return Ok(());
+    }
+    let created = create_terminal_pty(
+        app.clone(), app.state(), manager.clone(), uuid::Uuid::new_v4().to_string(),
+        Some(tid.to_owned()), None, 120, 36, Channel::new(|_| Ok(())), None, Some(true), true,
+    ).await?;
+    if let (Some(id), Some(viewer)) = (created.session_id, created.viewer_id) {
+        manager.detach_viewer(&id, viewer)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_terminal_pty(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    manager: State<'_, TerminalManager>,
+    id: String,
+    thread_id: Option<String>,
+    cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+    on_event: Channel<TerminalEvent>,
+    init_command: Option<String>,
+    allow_resume: Option<bool>,
+    advisor: bool,
+) -> Result<TerminalCreateResult, String> {
     uuid::Uuid::parse_str(&id).map_err(|_| "无效的终端标识")?;
     let size = size(cols, rows)?;
     let channel_id = Some(on_event.id());
@@ -7012,6 +7094,15 @@ pub async fn terminal_create(
     };
     if let Some(tid) = thread_id.as_deref() {
         if let Some((existing_id, existing_session)) = manager.find_live_session_for_thread(tid) {
+            // Never evict a real UI viewer if it opened the thread during startup.
+            if advisor {
+                return Ok(TerminalCreateResult {
+                    init_command: None, alt_screen: existing_session.alt_screen,
+                    cli_kind: existing_session.cli_kind.map(TerminalCliKind::as_str),
+                    session_id: Some(existing_id), viewer_id: None, reused: true,
+                    primary: false, cols: None, rows: None,
+                });
+            }
             let (cur_cols, cur_rows) = existing_session.current_size();
             let viewer = on_event.clone();
             let target = existing_id.clone();
@@ -7061,6 +7152,9 @@ pub async fn terminal_create(
         }
         None => (None, None, None, None, None),
     };
+    if advisor && !thread_config.as_ref().is_some_and(|cfg| !cfg.mode.is_command()) {
+        return Err("指挥目标必须是受管 CLI 终端".into());
+    }
     let (shell, args, antigravity_path, devin_path, codex_cli_path) = {
         let settings = state.settings.lock().map_err(|e| e.to_string())?;
         let (shell, args) = resolve_shell_and_args(
@@ -7092,6 +7186,7 @@ pub async fn terminal_create(
             on_event,
             cfg,
             allow_resume.unwrap_or(false),
+            advisor,
         )
         .await;
     }
@@ -7226,6 +7321,9 @@ pub async fn terminal_create(
         None
     };
 
+    if advisor && is_direct_agy && has_saved_agy_id && resume_id.is_none() {
+        return Err("无法恢复反重力 CLI 历史，请检查账号及会话记录，或重置指挥会话绑定".into());
+    }
     let orchestrator_context = thread_id
         .as_deref()
         .map(str::trim)
@@ -7343,6 +7441,9 @@ pub async fn terminal_create(
     };
 
     if let Some(program) = direct_devin_program {
+        if advisor && has_saved_devin_id && devin_resume_id.is_none() {
+            return Err("无法恢复 Devin CLI 历史，请检查会话记录，或重置指挥会话绑定".into());
+        }
         let wire_log_path = if thread_id.is_some() {
             let log_dir = state.config_dir.join("terminal-devin-logs");
             let _ = std::fs::create_dir_all(&log_dir);
@@ -9027,9 +9128,11 @@ mod tests {
             .as_deref(),
             Some("agy --log-file \"%NOVA_AGY_LOG_FILE%\" --settings \"%NOVA_AGY_SETTINGS_FILE%\"")
         );
+        // Use the test host's path separator when checking executable recognition.
+        let agy_exe = if cfg!(windows) { r"C:\Tools\agy.exe" } else { "/opt/tools/agy" };
         assert_eq!(
             rewrite_agy_init_command(
-                "  & \"C:\\Tools\\agy.exe\" --model pro\n",
+                &format!("  & \"{agy_exe}\" --model pro\n"),
                 "agy",
                 "$env:NOVA_AGY_LOG_FILE",
                 Some("$env:NOVA_AGY_SETTINGS_FILE"),
@@ -9037,7 +9140,7 @@ mod tests {
                 None
             )
             .as_deref(),
-            Some("  & \"C:\\Tools\\agy.exe\" --resume 11111111-1111-4111-8111-111111111111 --log-file \"$env:NOVA_AGY_LOG_FILE\" --settings \"$env:NOVA_AGY_SETTINGS_FILE\" --model pro\n")
+            Some(format!("  & \"{agy_exe}\" --resume 11111111-1111-4111-8111-111111111111 --log-file \"$env:NOVA_AGY_LOG_FILE\" --settings \"$env:NOVA_AGY_SETTINGS_FILE\" --model pro\n").as_str())
         );
         // Existing resume / continue / log-file / settings flags are respected.
         assert_eq!(
@@ -9060,7 +9163,7 @@ mod tests {
         // 带路径的 agy 改用补丁副本；裸 agy 保留原名，靠 PATH 前置遮蔽。
         assert_eq!(
             rewrite_agy_init_command(
-                "  & \"C:\\Tools\\agy.exe\" --model pro",
+                &format!("  & \"{agy_exe}\" --model pro"),
                 "agy",
                 "$env:NOVA_AGY_LOG_FILE",
                 None,
@@ -11118,6 +11221,73 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             Some(t0),
             t0 + std::time::Duration::from_secs(DEVIN_LOG_DISCOVER_IDLE_SECS)
         ));
+    }
+
+    // Exercise actual PTY delivery with a local byte sink. Simulate the CLI's
+    // structured watcher independently so stale/manual replies cannot pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advisor_runs_two_roles_in_one_pty_and_matches_only_current_turn() {
+        use crate::settings::TerminalMenuMode;
+        use tokio::time::{sleep, timeout, Duration};
+        let manager = TerminalManager::default();
+        for (kind, mode) in [
+            (TerminalCliKind::Codex, TerminalMenuMode::Codex),
+            (TerminalCliKind::Devin, TerminalMenuMode::Devin),
+            (TerminalCliKind::Antigravity, TerminalMenuMode::Antigravity),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("received");
+            let mut command = CommandBuilder::new("sh");
+            command.args(["-c", "stty raw -echo && exec cat > received"]);
+            command.cwd(dir.path());
+            let id = uuid::Uuid::new_v4().to_string();
+            let tid = kind.as_str();
+            start_with_kind(
+                manager.clone(), id.clone(), Some(tid.into()), Some(kind), false, command,
+                size(100, 36).unwrap(), None, false, |_| Ok(()),
+            ).unwrap();
+            manager.detach_viewer(&id, 1).unwrap();
+            let session = manager.get(&id).unwrap();
+            let phase = |p| { manager.set_session_agy_phase(&id, tid, kind, p, None); };
+            phase(AgyAgentPhase::Idle);
+            let mut turns = Vec::new();
+            let mut offset = 0;
+            for (prompt, expected) in [("规划", "the plan"), ("验证", "the verdict")] {
+                let driver = crate::orchestrator::run_on_pty(&manager, tid, mode, prompt, || false);
+                let watcher = async {
+                    let input = loop {
+                        let bytes = std::fs::read(&log).unwrap_or_default();
+                        if bytes.len() > offset && bytes.ends_with(b"\r") {
+                            let text = String::from_utf8_lossy(&bytes[offset..]).into_owned();
+                            if text.contains(prompt) {
+                                offset = bytes.len();
+                                break text;
+                            }
+                        }
+                        sleep(Duration::from_millis(20)).await;
+                    };
+                    assert_eq!(input.starts_with("\x1b[200~"), kind == TerminalCliKind::Codex);
+                    let start = input.find("[Nova 委派 ").unwrap();
+                    let tag = &input[start..=start + input[start..].find(']').unwrap()];
+                    phase(AgyAgentPhase::Working);
+                    session.observe_turns(&turns);
+                    turns.push(AgyTurn { prompt: format!("{tag}\n{prompt}"),
+                        response: Some(expected.into()), ..Default::default() });
+                    turns.push(AgyTurn { prompt: "manual".into(), response: Some("wrong".into()), ..Default::default() });
+                    session.observe_turns(&turns);
+                    phase(AgyAgentPhase::Idle);
+                };
+                let (result, _) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(driver, watcher)
+                }).await.unwrap();
+                assert_eq!(result.unwrap(), expected);
+                assert!(Arc::ptr_eq(&session, &manager.get(&id).unwrap()));
+                assert!(session.reply.lock().unwrap().upgrade().is_none());
+            }
+            assert!(crate::orchestrator::run_on_pty(&manager, tid, mode, "skip", || true).await.is_err());
+            manager.close_all();
+        }
     }
 
     #[test]

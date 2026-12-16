@@ -3,17 +3,19 @@ import { listen } from "@tauri-apps/api/event";
 import { createStore, flush, reconcile } from "solid-js";
 import { splitEffort } from "./modelEfforts";
 import { isAgySlashUiCommand } from "./agyTerminalPrompt";
-import type { ModelChoice } from "./types";
+import type { ModelChoice, TerminalCliKind, TerminalMenuItem } from "./types";
 
 // ======================== Types (Contract B) ========================
 
 export type DelegateTargetMode = "model" | "existing_thread";
-export type DelegateRunnerKind = "lyra" | "antigravity_acp";
+export type DelegateRunnerKind = "lyra" | "antigravity_acp" | `${TerminalCliKind}_cli`;
 export type DelegateStageOwner = "self" | "target";
 export type DelegationStatus = "running" | "completed" | "failed" | "cancelled";
 
 export interface DelegateTarget {
   advisorRole?: "planner" | "verifier";
+  terminalMenuId?: string;
+  terminalAccountId?: string;
   id: string;
   alias: string;
   name: string;
@@ -825,9 +827,29 @@ export function advisorSlots(saved: readonly DelegateTarget[], model = ""): Dele
   });
 }
 
+/** Only managed CLIs expose a readable reply. Never copy arbitrary shell commands into a preset. */
+export function terminalAdvisorPick(item: TerminalMenuItem) {
+  const { mode } = item;
+  if (!item.name.trim() || !item.id.trim() ||
+      (mode !== "codex" && mode !== "devin" && mode !== "antigravity")) return undefined;
+  const account = mode === "codex" ? item.codexAccountId : mode === "antigravity" ? item.agyAccountId : "";
+  return {
+    runner: `${mode}_cli` as const,
+    terminalMenuId: item.id,
+    terminalAccountId: account?.trim() || "",
+    model: item.model?.trim() || "",
+    agyAccountId: "",
+    reasoningEffort: "",
+  };
+}
+
+export function advisorPicked(target: DelegateTarget): boolean {
+  return Boolean(target.terminalMenuId || target.model.trim());
+}
+
 export function advisorStages(targets: readonly DelegateTarget[]): DelegateStage[] {
   const stage = (index: number, name: string, role?: DelegateTarget["advisorRole"]) => {
-    const target = role && targets.find((t) => t.advisorRole === role && t.model.trim());
+    const target = role && targets.find((t) => t.advisorRole === role && advisorPicked(t));
     return createBlankStage(index, {
       name,
       owner: target ? "target" : "self",
@@ -839,6 +861,10 @@ export function advisorStages(targets: readonly DelegateTarget[]): DelegateStage
 
 export function shareAdvisorSession(targets: readonly DelegateTarget[]): boolean {
   const [a, b] = targets;
+  if (a?.terminalMenuId || b?.terminalMenuId) {
+    return Boolean(a?.terminalMenuId && b?.terminalMenuId && a.runner === b.runner &&
+      a.model === b.model && (a.terminalAccountId || "") === (b.terminalAccountId || ""));
+  }
   const modelId = (t: DelegateTarget) => {
     const model = t.model.trim();
     if (t.runner === "antigravity_acp" && t.reasoningEffort && model.endsWith(`-${t.reasoningEffort}`)) {

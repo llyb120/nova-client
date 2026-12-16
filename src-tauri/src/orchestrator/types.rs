@@ -24,6 +24,9 @@ pub enum DelegateRunnerKind {
     #[default]
     Lyra,
     AntigravityAcp,
+    CodexCli,
+    AntigravityCli,
+    DevinCli,
 }
 
 impl DelegateRunnerKind {
@@ -31,6 +34,9 @@ impl DelegateRunnerKind {
         match self {
             Self::Lyra => "lyra",
             Self::AntigravityAcp => "antigravity_acp",
+            Self::CodexCli => "codex_cli",
+            Self::AntigravityCli => "antigravity_cli",
+            Self::DevinCli => "devin_cli",
         }
     }
 }
@@ -71,6 +77,10 @@ pub enum AdvisorRole {
 pub struct DelegateTarget {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advisor_role: Option<AdvisorRole>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub terminal_menu_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub terminal_account_id: String,
     pub id: String,
     pub alias: String,
     pub name: String,
@@ -90,6 +100,8 @@ impl Default for DelegateTarget {
     fn default() -> Self {
         Self {
             advisor_role: None,
+            terminal_menu_id: String::new(),
+            terminal_account_id: String::new(),
             id: String::new(),
             alias: String::new(),
             name: String::new(),
