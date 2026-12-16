@@ -1349,6 +1349,7 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
       // for code, and never offers a fresh session for either advisor.
       await page.locator(".sdb-status-pill").click();
       await page.getByRole("button", { name: "规划器 → 主模型实现 → 验证器" }).click();
+      await page.getByText(/所选角色会收到本轮随消息上传的图片/).waitFor();
       const picks = page.locator(".sdb-model-picker-wrap .pill");
       assert.equal(await picks.count(), 2);
       assert.equal(await freshBtn.count(), 0);

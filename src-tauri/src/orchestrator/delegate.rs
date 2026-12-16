@@ -4,6 +4,7 @@
 //! commander brief generation & ACP revision deduplication, and the `nova_delegate`
 //! tool engine shared by Antigravity CLI/ACP (via `automation_mcp`) and Lyra (native tool).
 
+use super::advisor_images::{AdvisorImages, ImageTurn};
 use super::terminal_advisors as cli;
 use super::store::{
     clear_session_config_in_file, delete_preset_in_file, get_sticky_thread_in_file,
@@ -357,6 +358,7 @@ struct DelegatedSessionTrack {
     active_waiters: usize,
     last_role_note: Option<String>,
     last_self_planning: bool,
+    last_image_turn: Option<ImageTurn>,
     signal_tx: watch::Sender<RunSignal>,
 }
 
@@ -1004,19 +1006,31 @@ impl OrchestratorRuntime {
             }
             "run" => {
                 let mut arguments = arguments;
+                let commander_pty = context_token_header.as_deref().and_then(terminal_context)
+                    .filter(|(_, tid)| Some(*tid) == commander_thread_id.as_deref())
+                    .map(|(pty, _)| pty.to_owned());
+                let mut images = None;
                 if let Some(cfg) = session_config
                     .as_ref()
                     .filter(|c| c.enabled && c.uses_advisors())
                 {
                     super::advisors::prepare_run(&mut arguments, cfg)?;
+                    // A model-supplied commander ID cannot authorize attachment access.
+                    let origin = direct_thread_id.as_deref().map(str::to_owned).or_else(|| {
+                        context_token_header.as_deref().and_then(parse_thread_context_token)
+                    });
+                    if origin.as_deref() == Some(cfg.thread_id.as_str()) {
+                        images = AdvisorImages::snapshot(
+                            &self.app.state::<AppState>(), &cfg.thread_id, commander_pty.as_deref(),
+                        );
+                    }
                 }
                 self.action_run(
                     &arguments,
+                    images,
                     commander_thread_id.as_deref(),
                     session_config.as_ref(),
-                    context_token_header.as_deref().and_then(terminal_context)
-                        .filter(|(_, tid)| Some(*tid) == commander_thread_id.as_deref())
-                        .map(|(pty, _)| pty.to_owned()),
+                    commander_pty,
                     client_request_id.as_deref(),
                     progress_tx,
                     cancelled,
@@ -1180,6 +1194,7 @@ impl OrchestratorRuntime {
     async fn action_run(
         self: &Arc<Self>,
         arguments: &Value,
+        images: Option<AdvisorImages>,
         commander_thread_id: Option<&str>,
         session_config: Option<&SessionDelegateConfig>,
         commander_pty: Option<String>,
@@ -1665,6 +1680,7 @@ impl OrchestratorRuntime {
                     active_waiters: 0,
                     last_role_note: None,
                     last_self_planning: false,
+                    last_image_turn: None,
                     signal_tx: tx.clone(),
                 },
             );
@@ -1749,17 +1765,18 @@ impl OrchestratorRuntime {
         let current_role_note = matched_target
             .map(|t| effective_target_role_note(&t.role_note, current_self_planning))
             .filter(|s| !s.is_empty());
-        let (prev_role_note, prev_self_planning) = {
+        let (prev_role_note, prev_self_planning, last_image_turn) = {
             let mut map = self.sessions.lock().unwrap();
             if let Some(track) = map.get_mut(&thread_id) {
-                let prev = (track.last_role_note.clone(), track.last_self_planning);
+                let prev = (track.last_role_note.clone(), track.last_self_planning, track.last_image_turn);
                 track.last_role_note = current_role_note.clone();
                 track.last_self_planning = current_self_planning;
                 prev
             } else {
-                (None, false)
+                (None, false, None)
             }
         };
+        let (image_turn, images) = AdvisorImages::for_delivery(images, last_image_turn);
         let mut prefix_blocks = Vec::new();
         if let Some(role_block) = build_target_role_prompt_block(
             &target_name,
@@ -1809,7 +1826,7 @@ impl OrchestratorRuntime {
             let mut cli_output: Option<Arc<str>> = is_cli.then(|| Arc::from(""));
             if let Some(mode) = cli_mode.filter(|_| !cancelled_before_start) {
                 let cancelled = || rt_bg.in_flight.lock().unwrap().is_thread_cancelled(&tid_bg);
-                match cli::run(&app_bg, &tid_bg, mode, &final_prompt, cancelled).await {
+                match cli::run(&app_bg, &tid_bg, mode, &final_prompt, images, cancelled).await {
                     Ok(text) => cli_output = Some(Arc::from(text)),
                     Err(err) if !cancelled() => launch_error = Some(err),
                     Err(_) => {}
@@ -1824,13 +1841,13 @@ impl OrchestratorRuntime {
                             auto_confirm_high_risk: Some(auto_confirm),
                             ..Default::default()
                         };
-                        lyra.run_prompt_with_options(tid_bg.clone(), final_prompt, Vec::new(), opts)
+                        lyra.run_prompt_with_options(tid_bg.clone(), final_prompt, images, opts)
                             .await;
                     }
                     AgentKind::Antigravity => {
                         let agy = state.antigravity.clone();
                         if let Some(epoch) = agy.try_reserve_run(&tid_bg) {
-                            agy.run_prompt_reserved(tid_bg.clone(), epoch, final_prompt, Vec::new())
+                            agy.run_prompt_reserved(tid_bg.clone(), epoch, final_prompt, images)
                                 .await;
                         } else {
                             launch_error = Some("Antigravity 会话当前正在运行中".into());
@@ -1849,20 +1866,12 @@ impl OrchestratorRuntime {
                     .unwrap()
                     .is_thread_cancelled(&tid_bg);
 
-            signal_tx.send_replace(RunSignal {
-                generation,
-                running: false,
-                cancelled: cancelled_flag,
-                launch_error: launch_error.clone(),
-                cli_output: cli_output.clone(),
-            });
-
             let outcome = inspect_thread_turn(&app_bg, &tid_bg, start_item_id, cli_output.as_deref());
             let (status, err_opt, change_reason) = if cancelled_flag
                 || outcome.stop_reason.as_deref() == Some("cancelled")
             {
                 (DelegationStatus::Cancelled, None, "activity_cancelled")
-            } else if let Some(err) = launch_error.or(outcome.error.clone()) {
+            } else if let Some(err) = launch_error.clone().or(outcome.error.clone()) {
                 (DelegationStatus::Failed, Some(err), "activity_failed")
             } else if outcome.stop_reason.as_deref() == Some("error") {
                 (
@@ -1873,6 +1882,23 @@ impl OrchestratorRuntime {
             } else {
                 (DelegationStatus::Completed, None, "activity_completed")
             };
+
+            // Mark only successful deliveries before waking a follow-up. A shared
+            // verifier already has the planner's images, but failed turns may retry.
+            if status == DelegationStatus::Completed && image_turn.is_some() {
+                if let Some(track) = rt_bg.sessions.lock().unwrap().get_mut(&tid_bg)
+                    .filter(|track| track.generation == generation)
+                {
+                    track.last_image_turn = image_turn;
+                }
+            }
+            signal_tx.send_replace(RunSignal {
+                generation,
+                running: false,
+                cancelled: cancelled_flag,
+                launch_error,
+                cli_output,
+            });
 
             let finished = now_ms();
             let err_for_cb = err_opt.clone();
@@ -2497,6 +2523,7 @@ impl OrchestratorRuntime {
                 active_waiters: 0,
                 last_role_note: None,
                 last_self_planning: false,
+                last_image_turn: None,
                 signal_tx: tx,
             }
         });
@@ -2510,6 +2537,7 @@ impl OrchestratorRuntime {
             entry.turns = 0;
             entry.last_role_note = None;
             entry.last_self_planning = false;
+            entry.last_image_turn = None;
         }
         entry.activity_started_at = now;
         entry.last_start_item_id = last_item_id;
@@ -2875,6 +2903,7 @@ async fn deliver_background_completion_callback(
                     &pty_id,
                     &session,
                     &message,
+                    &[],
                     || rt.claim_callback_delivery(&driven_thread_id, generation),
                 ).await {
                     Ok(false) => {

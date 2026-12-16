@@ -870,6 +870,7 @@ pub(crate) async fn write_callback_to_pty(
     pty_id: &str,
     session: &Arc<crate::workspace_terminal::Session>,
     payload: &str,
+    image_paths: &[String],
     claim_delivery: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
     let lock = thread_write_lock(thread_id);
@@ -877,14 +878,7 @@ pub(crate) async fn write_callback_to_pty(
     if session.is_closed() || !terminals.pty_is_idle(pty_id) || !claim_delivery() {
         return Ok(false);
     }
-    crate::workspace_terminal::write_prompt_to_session(
-        session.clone(),
-        payload.to_string(),
-        crate::workspace_terminal::TerminalPromptSubmitMode::Enter,
-        false,
-        true,
-    )
-    .await?;
+    write_prompt_with_images_to_session(session.clone(), payload, image_paths, &[]).await?;
     Ok(true)
 }
 
@@ -898,21 +892,26 @@ pub(crate) async fn write_prompt_with_images_to_live_thread(
     native_image_paths: &[String],
     fallback_paths: &[String],
 ) -> Result<(), String> {
-    if !terminals.has_live_session_for_thread(thread_id) {
-        return Err("CLI 终端未运行".into());
-    }
     let lock = thread_write_lock(thread_id);
     let _guard = lock.lock().await;
-    let paste_res = if native_image_paths.is_empty() {
-        crate::workspace_terminal::TerminalAgyImagePasteResult::default()
-    } else {
-        crate::workspace_terminal::paste_agy_images_to_thread(
-            terminals,
-            thread_id,
-            native_image_paths.to_vec(),
-        )
-        .await
-    };
+    let session = terminals
+        .live_session_for_thread(thread_id)
+        .ok_or("CLI 终端未运行")?;
+    write_prompt_with_images_to_session(session, text, native_image_paths, fallback_paths).await
+}
+
+// Keep the paste and submit on the exact same PTY under the caller's write
+// lock. Another viewer can resume the same thread while a paste is in flight.
+async fn write_prompt_with_images_to_session(
+    session: Arc<crate::workspace_terminal::Session>,
+    text: &str,
+    native_image_paths: &[String],
+    fallback_paths: &[String],
+) -> Result<(), String> {
+    let paste_res = crate::workspace_terminal::paste_pty_images(
+        session.clone(),
+        native_image_paths.to_vec(),
+    ).await;
     let mut merged_fallback = paste_res.fallback_paths;
     merged_fallback.extend(fallback_paths.iter().cloned());
     let payload = crate::workspace_terminal::format_agy_prompt_after_image_paste(
@@ -924,9 +923,6 @@ pub(crate) async fn write_prompt_with_images_to_live_thread(
     if !paste_res.pasted_paths.is_empty() {
         sleep(Duration::from_millis(120)).await;
     }
-    let session = terminals
-        .live_session_for_thread(thread_id)
-        .ok_or("CLI 终端未运行")?;
     let allow_editor_fast_path = paste_res.pasted_paths.is_empty();
     crate::workspace_terminal::write_prompt_to_session(
         session,

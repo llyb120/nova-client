@@ -5,6 +5,7 @@
 //! (Antigravity CLI/ACP via MCP or Lyra via native tool) can drive other Nova model sessions
 //! or existing threads directly and iterate on their results.
 
+mod advisor_images;
 mod advisors;
 mod terminal_advisors;
 #[cfg(all(test, unix))]
