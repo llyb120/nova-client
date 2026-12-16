@@ -61,17 +61,17 @@ test("detectPreferredGptModel prefers Codex/GPT-5 coding models and skips image/
   assert.equal(detectPreferredGptModel([]), "");
 });
 
-test("createBuiltInDelegateTemplates exposes 3 crisp GPT templates matching participation-stage presets", () => {
+test("createBuiltInDelegateTemplates keeps existing presets and supports main-model implementation", () => {
   const { createBuiltInDelegateTemplates } = orchMod;
   const templates = createBuiltInDelegateTemplates([
     { value: "local-codex/gpt-5.4", name: "本地 Codex / GPT-5.4" },
     { value: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4" },
   ]);
 
-  assert.equal(templates.length, 3);
+  assert.equal(templates.length, 4);
   assert.deepEqual(
     templates.map((t) => t.name),
-    ["仅规划提示词 → 交给目标", "规划方案 → 交给目标实现 → 验收", "自由指挥"],
+    ["仅规划提示词 → 交给目标", "规划方案 → 交给目标实现 → 验收", "自由指挥", "规划器 → 主模型实现 → 验证器"],
   );
 
   const promptOnly = templates[0].build();
@@ -117,6 +117,43 @@ test("createBuiltInDelegateTemplates exposes 3 crisp GPT templates matching part
     "按当前会话的指令完成工作并返回清晰摘要，支持多轮续聊继续完善。",
   );
   assert.equal(free.stages.length, 0);
+});
+
+test("advisor picks keep implementation local and restore either optional role", () => {
+  const { advisorSlots, advisorStages, shareAdvisorSession, createBuiltInDelegateTemplates } = orchMod;
+  const model = "local-codex/gpt-5.4";
+  const { targets, stages } = createBuiltInDelegateTemplates([{ value: model, name: "GPT 5.4" }])
+    .find((t) => t.id === "advisors").build();
+  assert.deepEqual(targets.map((t) => t.advisorRole), ["planner", "verifier"]);
+  assert.ok(targets.every((t) => t.model === model && t.reuseSession && !t.autoConfirm));
+  assert.deepEqual(stages.map((s) => [s.owner, s.targetAlias]), [
+    ["target", "planner"], ["self", ""], ["target", "verifier"],
+  ]);
+  assert.equal(shareAdvisorSession(targets), true);
+  targets[1].model += "/variant/high";
+  assert.equal(shareAdvisorSession(targets), true);
+  targets[1].model = "another/gpt-5.4";
+  assert.equal(shareAdvisorSession(targets), false);
+  const [planner, verifier] = targets;
+  assert.deepEqual(advisorStages([planner]).map((s) => s.owner), ["target", "self", "self"]);
+  assert.deepEqual(advisorStages([verifier]).map((s) => s.owner), ["self", "self", "target"]);
+  const reopened = advisorSlots([verifier]);
+  assert.equal(reopened[0].model, "");
+  assert.deepEqual(reopened[1], verifier);
+  assert.equal(shareAdvisorSession(reopened), false);
+});
+
+test("ACP advisors only fold native strength suffixes confirmed by the picker", () => {
+  const { advisorSlots, shareAdvisorSession } = orchMod;
+  const targets = advisorSlots([], "strong").map((t) => ({ ...t, runner: "antigravity_acp" }));
+  targets[0].model = "strong-high";
+  assert.equal(shareAdvisorSession(targets), false);
+  targets[0].reasoningEffort = "high";
+  assert.equal(shareAdvisorSession(targets), true);
+  targets[1].model = "strong:xhigh";
+  assert.equal(shareAdvisorSession(targets), true);
+  targets[1].agyAccountId = "account-2";
+  assert.equal(shareAdvisorSession(targets), false);
 });
 
 test("normalizeTargetAlias preserves dots like Rust slugify_alias and trims boundary punctuation", () => {
@@ -1165,6 +1202,51 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
       await page.locator(".sdb-modal").waitFor({ state: "detached" });
       await page.locator(".sdb-status-text", { hasText: "指挥: 会话「后端架构老会话」" }).waitFor();
 
+      // The new template replaces the old worker, keeps the main model responsible
+      // for code, and never offers a fresh session for either advisor.
+      await page.locator(".sdb-status-pill").click();
+      await page.getByRole("button", { name: "规划器 → 主模型实现 → 验证器" }).click();
+      const picks = page.locator(".sdb-model-picker-wrap .pill");
+      assert.equal(await picks.count(), 2);
+      assert.equal(await freshBtn.count(), 0);
+      assert.equal(await page.locator(".sdb-stage-row").count(), 0);
+      await page.getByText(/规划和验证共用一段会话/).waitFor();
+      await picks.last().click();
+      await page.locator(".sel-group-row", { hasText: "Claude Sonnet 4" }).click();
+      await page.locator(".sel-item", { hasText: "Anthropic / Claude Sonnet 4" }).click();
+      await page.getByText(/两个角色各自续聊/).waitFor();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.locator(".sdb-modal").waitFor({ state: "detached" });
+      const savedAdvisors = () => page.evaluate(() => window.__mockDb.sessions["thread-main"]);
+      const split = await savedAdvisors();
+      assert.deepEqual(split.targets.map((t) => [t.advisorRole, t.model]), [
+        ["planner", "local-codex/gpt-5.4"], ["verifier", "anthropic/claude-sonnet-4"],
+      ]);
+      assert.deepEqual(split.stages.map((s) => s.owner), ["target", "self", "target"]);
+      await page.locator(".sdb-status-pill").click();
+      await page.getByRole("button", { name: "使用规划器模型" }).click();
+      await page.getByText(/规划和验证共用一段会话/).waitFor();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.locator(".sdb-status-text", { hasText: "规划与验证" }).waitFor();
+      const shared = await savedAdvisors();
+      assert.equal(shared.targets[0].model, shared.targets[1].model);
+      await page.locator(".sdb-status-pill").click();
+      await picks.first().click();
+      await page.locator(".sel-item", { hasText: "由主模型负责" }).click();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.locator(".sdb-modal").waitFor({ state: "detached" });
+      assert.deepEqual((await savedAdvisors()).targets.map((t) => t.advisorRole), ["verifier"]);
+      await page.locator(".sdb-status-pill").click();
+      assert.equal(await picks.count(), 2);
+      await picks.last().click();
+      await page.locator(".sel-item", { hasText: "由主模型负责" }).click();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.getByRole("alert").filter({ hasText: "请至少为规划器或验证器选择一个模型" }).waitFor();
+      await page.getByRole("button", { name: "自由指挥" }).click();
+      assert.equal(await picks.count(), 1);
+      assert.equal(await freshBtn.count(), 1);
+      await page.getByRole("button", { name: "取消", exact: true }).click();
+
       // 9. Switch across all 3 Nova themes with zero runtime errors
       for (const theme of ["ink-light", "rainbow", "ink-dark"]) {
         await page.evaluate((t) => {
@@ -1237,11 +1319,11 @@ test("legacy orchestrator page removed and in-session delegation wired cleanly",
   // StageRail + CLI /stage wiring checks
   const stageRailTsx = readFileSync(new URL("../src/components/StageRail.tsx", import.meta.url), "utf8");
   const appCss = readFileSync(new URL("../src/app.css", import.meta.url), "utf8");
-  assert.match(chatView, /<StageRail\b/);
-  assert.match(terminalView, /<StageRail\b/);
-  const workspaceCloseIdx = terminalView.indexOf("<StageRail");
-  const terminalBodyIdx = terminalView.indexOf('class="terminal-session-body"');
-  assert.ok(workspaceCloseIdx > terminalBodyIdx, "TerminalSessionView must mount StageRail after terminal-agy-workspace (far right)");
+  const paneHost = readFileSync(new URL("../src/components/PaneColumnsHost.tsx", import.meta.url), "utf8");
+  for (const view of ["ChatView", "TerminalSessionView"]) {
+    const viewIndex = paneHost.indexOf("<" + view);
+    assert.ok(viewIndex >= 0 && paneHost.indexOf("<StageRail") > viewIndex, "The pane hosts StageRail after " + view);
+  }
   assert.match(stageRailTsx, /删除终端会话/);
   assert.match(appCss, /\.stage-rail-item\.running::before/);
   assert.doesNotMatch(appCss.slice(appCss.indexOf(".stage-rail {"), appCss.indexOf(".stage-rail {") + 3200), /backdrop-filter/i);
@@ -1255,6 +1337,7 @@ async function compileTerminalStageBundle(dev) {
     import { render } from "@solidjs/web";
     import { createSignal, flush, Show } from "solid-js";
     import TerminalSessionView from "./src/components/TerminalSessionView";
+    import { StageRail } from "./src/components/StageRail";
     import { applyDelegateSnapshot } from "./src/orchestrator";
     import { setState, state } from "./src/store";
 
@@ -1269,7 +1352,10 @@ async function compileTerminalStageBundle(dev) {
         <div class="app" style="height: 100vh; width: 100vw; display: flex; flex-direction: column;">
           <div class="app-body" style="flex: 1; min-height: 0; display: flex;">
             <Show when={mounted()}>
-              <TerminalSessionView threadId="agy-root" />
+              <div class="pane-body">
+                <TerminalSessionView threadId="agy-root" focused />
+                <StageRail threadId="agy-root" />
+              </div>
             </Show>
           </div>
         </div>
@@ -1392,6 +1478,14 @@ async function compileTerminalStageBundle(dev) {
     };
     export const isSubagentThread = (id = state.currentId) => !!state.threads.find((t) => t.id === id)?.subagent;
     export const markThreadSwitchPointerDown = () => {};
+    export const optimisticHandoffs = new Map();
+    export const isExpanded = () => false;
+    export const toggleExpanded = () => {};
+    export const editUserMessage = async () => {};
+    export const traceThreadSwitchLayoutDone = () => {};
+    export const setTheme = () => {};
+    export const selectThemeSeries = () => {};
+    export const toggleSteinsGate = () => {};
     export const searchReveal = () => null;
     export const setSearchReveal = () => {};
     export const setView = (v) => { setState((s) => { s.view = v; }); };
@@ -1440,6 +1534,9 @@ async function compileTerminalStageBundle(dev) {
     export const closeTerminalTab = async () => {};
     export const createTerminalTab = () => mockTab;
     export const sendTerminalCancel = () => true;
+    export const closeTerminalGroup = async () => {};
+    export const dispatchRemoteTerminalAsk = async () => {};
+    export const dispatchRemoteTerminalSend = async () => {};
     export const dispatchRemoteTerminalCancel = async () => true;
     export const sendTerminalSwarmBoardToggle = async () => true;
     export const sendTerminalKeySteps = async () => true;
@@ -1483,6 +1580,12 @@ async function compileTerminalStageBundle(dev) {
     `,
     store: mockStore,
     terminalSessions: mockTerminalSessions,
+    sessionTabsStore: `
+      export const activateTab = async () => {};
+      export const registerCurrentSessionActions = () => {};
+      export const unregisterCurrentSessionActions = () => {};
+      export const reportThreadCliLive = () => {};
+    `,
     sessionShortcuts: `export const setShortcutCaptureActive = () => {};`,
     ipc: `
       export const fileUriPath = (p) => p;
@@ -1550,7 +1653,7 @@ async function compileTerminalStageBundle(dev) {
             ({ path }) => ({ path, namespace: "mock" }),
           );
           builder.onResolve(
-            { filter: /^(\.\.\/|\.\/src\/|\.\/)(store|terminalSessions|sessionShortcuts|ipc|TitleBar|AntigravityQuotaBadge|CodexQuotaBadge|TerminalAgyHandoffPicker|TerminalCodexHandoffPicker|WorkspaceTerminal)$/ },
+            { filter: /^(\.\.\/|\.\/src\/|\.\/)(store|sessionTabsStore|terminalSessions|sessionShortcuts|ipc|TitleBar|AntigravityQuotaBadge|CodexQuotaBadge|TerminalAgyHandoffPicker|TerminalCodexHandoffPicker|WorkspaceTerminal)$/ },
             ({ path }) => ({
               path: path.replace(/^(\.\.\/|\.\/src\/|\.\/)/, ""),
               namespace: "mock",
@@ -1692,13 +1795,13 @@ test("TerminalSessionView renders far-right StageRail and TerminalComposer inter
 
       await page.addScriptTag({ type: "module", content: bundleCode });
 
-      // 1. Far-right StageRail placement: direct sibling AFTER .terminal-agy-workspace inside .chat-shell
+      // 1. Far-right StageRail placement: mounted after the terminal in PaneColumnsHost
       const rail = page.locator("aside.stage-rail");
       await rail.waitFor();
       const layoutInfo = await page.evaluate(() => {
-        const shell = document.querySelector(".chat-shell");
-        const workspace = document.querySelector(".terminal-agy-workspace");
-        const termBody = document.querySelector(".terminal-session-body");
+        const shell = document.querySelector(".pane-body");
+        const workspace = document.querySelector(".cli-chat-view");
+        const termBody = document.querySelector(".chat-primary");
         const stageRail = document.querySelector("aside.stage-rail");
         const children = Array.from(shell?.children ?? []).map((el) => el.className);
         return {
@@ -1709,11 +1812,11 @@ test("TerminalSessionView renders far-right StageRail and TerminalComposer inter
           railRect: stageRail?.getBoundingClientRect().toJSON(),
         };
       });
-      assert.equal(layoutInfo.railInsideWorkspace, false, "StageRail must sit outside .terminal-agy-workspace");
-      assert.ok(layoutInfo.children.at(-1)?.includes("stage-rail"), "StageRail must be the far-right child of .chat-shell");
+      assert.equal(layoutInfo.railInsideWorkspace, false, "StageRail must sit outside .cli-chat-view");
+      assert.ok(layoutInfo.children.at(-1)?.includes("stage-rail"), "StageRail must be the far-right child of .pane-body");
       assert.ok(
         layoutInfo.railRect.x >= layoutInfo.termRect.x + layoutInfo.termRect.width - 2,
-        "StageRail must be rendered to the right of WorkspaceTerminal",
+        "StageRail must be rendered to the right of the CLI conversation",
       );
 
       // 2. Verify StageRail items, active/unread/running states, and switching
@@ -1863,12 +1966,11 @@ test("TerminalSessionView renders far-right StageRail and TerminalComposer inter
   }
 });
 
-test("Sidebar terminal descendant count warns on cascade delete and store deleteThread closes deleted active descendants", async () => {
-  const sidebarSrc = readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
-  const removeSlice = sidebarSrc.slice(
-    sidebarSrc.indexOf("  const descendantCount ="),
-    sidebarSrc.indexOf("  const [deletingGroup,"),
-  );
+test("Session tabs warn on cascade delete and store deleteThread closes deleted active descendants", async () => {
+  const tabsSrc = readFileSync(new URL("../src/components/SessionTabs.tsx", import.meta.url), "utf8");
+  const graphSrc = readFileSync(new URL("../src/sessionTabsStore.ts", import.meta.url), "utf8");
+  const removeSlice = tabsSrc.slice(tabsSrc.indexOf("  const confirmDeleteSession ="), tabsSrc.indexOf("  const openContextMenu ="));
+  const chainSlice = graphSrc.slice(graphSrc.indexOf("export function chainMembersOf("), graphSrc.indexOf("export function projectKeyForThread("));
   const confirmCalls = [];
   const deletedIds = [];
   const sidebarThreads = [
@@ -1877,12 +1979,13 @@ test("Sidebar terminal descendant count warns on cascade delete and store delete
     { id: "gpt-child", title: "[指挥·GPT-5.4] 实现后端接口", parentThreadId: "agy-root" },
   ];
   const remove = new Function("deps", `
-    const { state, threadOf, confirm, deleteThread } = deps;
+    const { visibleThreads, confirm, deleteThread } = deps;
+    const state = {}, threadGraph = () => ({}), setCtxMenu = () => {};
+    ${transformSync(chainSlice.replace("export ", ""), { loader: "ts" }).code}
     ${transformSync(removeSlice, { loader: "ts" }).code}
-    return { descendantCount, remove };
+    return { chainMembersOf, confirmDeleteSession };
   `)({
-    state: { threads: sidebarThreads },
-    threadOf: (id) => sidebarThreads.find((t) => t.id === id),
+    visibleThreads: () => sidebarThreads,
     confirm: async (msg, opts) => {
       confirmCalls.push({ msg, opts });
       return true;
@@ -1892,8 +1995,8 @@ test("Sidebar terminal descendant count warns on cascade delete and store delete
     },
   });
 
-  assert.equal(remove.descendantCount("agy-root"), 2);
-  await remove.remove("agy-root", "反重力指挥主会话");
+  assert.equal(remove.chainMembersOf(sidebarThreads, "agy-root").length - 1, 2);
+  await remove.confirmDeleteSession(sidebarThreads[0]);
   assert.equal(confirmCalls.length, 1);
   assert.equal(confirmCalls[0].opts.title, "删除终端会话");
   assert.match(confirmCalls[0].msg, /该任务下的 2 个阶段会话也会一起删除/);
@@ -1924,6 +2027,7 @@ test("Sidebar terminal descendant count warns on cascade delete and store delete
   };
   const deleteThreadFn = new Function("deps", `
     const { state, api, closeTerminalGroup, threadSnapshots, closeThread, refreshThreads } = deps;
+    const visiblePaneThreadIds = new Set(), paneLoadRequests = new Map(), paneThreads = {}, paneExpanded = {};
     ${transformSync(deleteSlice.replace("export ", ""), { loader: "ts" }).code}
     return deleteThread;
   `)({
@@ -2153,6 +2257,7 @@ async function compileHomeDelegateBundle(dev) {
           configOptions: [{
             id: "model",
             options: [
+              { value: "deepseek/deepseek-chat", name: "DeepSeek / DeepSeek Chat", description: "" },
               { value: "local-codex/gpt-5.4", name: "本地 Codex / GPT-5.4", description: "" },
               { value: "anthropic/claude-sonnet-4", name: "Anthropic / Claude Sonnet 4", description: "" },
             ],
@@ -2205,7 +2310,6 @@ async function compileHomeDelegateBundle(dev) {
     export const peerBranchKey = (t, f) => t + ":" + f;
     export const refreshAntigravityAccounts = async () => state.antigravityAccounts;
     export const refreshProjects = async () => {};
-    export const setAutoMode = () => {};
     export const toggleSteinsGate = () => {};
     export const selectThemeSeries = () => {};
     export const setTheme = () => {};
@@ -2224,6 +2328,8 @@ async function compileHomeDelegateBundle(dev) {
       setModel: () => {},
     };
     export const setHeadlessBrowserEnabled = (v) => setState((s) => { s.settings.headlessBrowserEnabled = v; });
+    export const sendPromptTo = async () => {};
+    export const setPromptQueuedThreads = () => {};
     export const setAutoMode = (v) => setState((s) => { s.settings.autoMode = v; });
     export const setView = (v) => setState((s) => { s.view = v; });
     export const openThread = async (threadId) => { window.__homeEvents.openedThreads.push(threadId); };
@@ -2262,7 +2368,7 @@ async function compileHomeDelegateBundle(dev) {
   `;
 
   const mockModules = {
-    "@tauri-apps/api/core": `export const invoke = (cmd, args) => window.__mockInvoke(cmd, args ?? {}); export const convertFileSrc = (p) => p;`,
+    "@tauri-apps/api/core": `export class Channel {} export const invoke = (cmd, args) => window.__mockInvoke(cmd, args ?? {}); export const convertFileSrc = (p) => p;`,
     "@tauri-apps/api/event": `export const listen = async (event, handler) => window.__mockListen(event, handler);`,
     "@tauri-apps/plugin-dialog": `export const message = async (msg) => { window.__homeEvents.dialogs.push(String(msg)); }; export const open = async () => null;`,
     store: mockStore,
@@ -2425,6 +2531,22 @@ test("HomeView renders SessionDelegateBar in draft mode, binds config on submit,
         null,
         "draft must be cleared after submit",
       );
+
+      // Saving both advisors must not replace the DeepSeek model picked on Home.
+      await page.locator(".home-composer .sel .pill").click();
+      await page.locator(".sel-group-row", { hasText: "DeepSeek" }).click();
+      await page.locator(".sel-item", { hasText: "DeepSeek / DeepSeek Chat" }).click();
+      await triggerBtn.click();
+      await page.getByRole("button", { name: "规划器 → 主模型实现 → 验证器" }).click();
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await textarea.fill("按规划完成修改和验证");
+      await page.locator(".home-composer button.composer-btn.send").click();
+      await triggerBtn.waitFor();
+      const ds = await page.evaluate(() => window.__homeEvents.optimisticCalls.at(-1));
+      assert.equal(ds.model, "deepseek/deepseek-chat");
+      assert.deepEqual(ds.delegateDraft.targets.map((t) => [t.advisorRole, t.model]), [
+        ["planner", "local-codex/gpt-5.4"], ["verifier", "local-codex/gpt-5.4"],
+      ]);
 
       // 4. Configure again, test quick disable + re-open + submit with Antigravity CLI preset
       await page.getByRole("button", { name: "指挥会话" }).click();

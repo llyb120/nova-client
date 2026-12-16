@@ -1,6 +1,8 @@
 import { createEffect, createMemo, createSignal, createStore, For, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import {
+  advisorSlots,
+  advisorStages,
   clearNewSessionDelegateDraft,
   clearSessionDelegateConfig,
   cloneStages,
@@ -21,6 +23,7 @@ import {
   saveDelegatePreset,
   setNewSessionDelegateDraft,
   setSessionDelegateConfig,
+  shareAdvisorSession,
   shortModelLabel,
   type DelegatePreset,
   type DelegateRunnerKind,
@@ -28,6 +31,7 @@ import {
   type DelegateTarget,
   type DelegateTargetMode,
 } from "../orchestrator";
+import { acpVariants } from "../modelEfforts";
 import { setShortcutCaptureActive } from "../sessionShortcuts";
 import {
   ensureModelOptions,
@@ -141,6 +145,13 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
 
   const builtInTemplates = createMemo(() => createBuiltInDelegateTemplates(lyraModels()));
   const savedPresets = createMemo(() => delegateState.presets);
+  const advising = () => Boolean(draftState.targets[0]?.advisorRole);
+  const advisorHint = () => {
+    if (state.settings?.simpleMode) return "简易模式由中转站统一选模。请先在设置中关闭简易模式。";
+    if (shareAdvisorSession(draftState.targets)) return "同一模型，规划和验证共用一段会话，保留上下文。";
+    if (draftState.targets.every((t) => t.model)) return "两个角色各自续聊，验证时主模型会提供方案和测试结果。";
+    return "未指定模型的阶段由主模型负责。已选角色每次都在原会话续聊。";
+  };
 
   // 可作为「指定已有会话」目标的非终端、非分身会话（排除当前会话自身）
   const eligibleThreads = createMemo(() => {
@@ -176,6 +187,11 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   const primarySummary = createMemo(() => {
     const cfg = config();
     if (!cfg || cfg.targets.length === 0) return "";
+    if (cfg.targets[0].advisorRole) {
+      return shareAdvisorSession(cfg.targets)
+        ? `规划与验证 · ${targetDisplayLabel(cfg.targets[0])}`
+        : cfg.targets.map((t) => `${t.name} · ${targetDisplayLabel(t)}`).join(" / ");
+    }
     const first = targetDisplayLabel(cfg.targets[0]);
     const extra = cfg.targets.length > 1 ? ` +${cfg.targets.length - 1}` : "";
     return `指挥: ${first}${extra}`;
@@ -211,7 +227,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     const existing = config();
     setDraftState((s) => {
       if (existing && existing.targets.length > 0) {
-        s.targets = cloneTargets(existing.targets);
+        s.targets = existing.targets[0].advisorRole ? advisorSlots(existing.targets) : cloneTargets(existing.targets);
         s.stages = cloneStages(existing.stages);
       } else {
         const gptModel = detectPreferredGptModel(lyraModels());
@@ -246,6 +262,17 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     const tpl = builtInTemplates().find((item) => item.id === templateId);
     if (!tpl) return;
     const built = tpl.build();
+    if (tpl.id === "advisors" && advising()) return;
+    if (tpl.id === "advisors" || advising()) {
+      // Keep the role aliases and the generated stage ownership together.
+      setDraftState((s) => {
+        s.targets = built.targets;
+        s.stages = built.stages;
+      });
+      setActivePresetKey(`builtin:${tpl.id}`);
+      setError("");
+      return;
+    }
     const templateTarget = built.targets[0];
     const hasSelfPlanningStage = built.stages.some(
       (st) => st.owner === "self" && PLANNING_STAGE_RE.test(`${st.name} ${st.note}`),
@@ -289,7 +316,9 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   };
 
   const applySavedPreset = (preset: DelegatePreset) => {
-    const targets = preset.targets.length > 0 ? cloneTargets(preset.targets) : [createBlankTarget(1)];
+    const targets = preset.targets[0]?.advisorRole
+      ? advisorSlots(preset.targets)
+      : preset.targets.length > 0 ? cloneTargets(preset.targets) : [createBlankTarget(1)];
     setDraftState((s) => {
       s.targets = targets;
       s.stages = cloneStages(preset.stages);
@@ -335,8 +364,11 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     const patch: Partial<DelegateTarget> = {
       runner,
       model,
-      agyAccountId: runner === "antigravity_acp" ? target.agyAccountId : "",
+      agyAccountId: model && runner === "antigravity_acp" ? target.agyAccountId : "",
     };
+    if (target.advisorRole) {
+      patch.reasoningEffort = runner === "antigravity_acp" ? acpVariants(choices).get(model)?.[1] ?? "" : "";
+    }
     if (isAutoTargetName(target.name)) {
       patch.name = model ? shortModelLabel(model, choices) : runner === "antigravity_acp" ? "反重力" : "GPT";
     }
@@ -445,6 +477,18 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
     targets: DelegateTarget[];
     stages: DelegateStage[];
   } | null => {
+    if (advising()) {
+      if (state.settings?.simpleMode) {
+        setError(advisorHint());
+        return null;
+      }
+      const targets = cloneTargets(draftState.targets.filter((t) => t.model.trim()));
+      if (!targets.length) {
+        setError("请至少为规划器或验证器选择一个模型");
+        return null;
+      }
+      return { targets, stages: advisorStages(targets) };
+    }
     const rawTargets = draftState.targets;
     if (rawTargets.length === 0) {
       setError("请至少配置 1 个指挥目标");
@@ -799,7 +843,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                             type="button"
                             class={[
                               "sdb-preset-chip",
-                              { active: activePresetKey() === `builtin:${tpl.id}` },
+                              { active: tpl.id === "advisors" ? advising() : activePresetKey() === `builtin:${tpl.id}` },
                             ]}
                             title={tpl.subtitle}
                             onClick={() => applyBuiltInTemplate(tpl.id)}
@@ -843,14 +887,31 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                   {/* 2. 目标会话（指挥谁） */}
                   <section class="sdb-section">
                     <div class="sdb-section-head">
-                      <span class="sdb-section-label">目标会话（指挥谁）</span>
+                      <span class="sdb-section-label">{advising() ? "主模型负责实现、测试和修复" : "目标会话（指挥谁）"}</span>
                     </div>
 
                     <div class="sdb-target-list">
                       <For each={draftState.targets}>
                         {(target, idx) => (
                           <div class="sdb-target-card">
-                            <Show when={draftState.targets.length > 1}>
+                            <Show when={target.advisorRole}>
+                              <div class="sdb-section-head">
+                                <span class="sdb-section-label">{target.name}</span>
+                                <Show when={target.advisorRole === "verifier" && draftState.targets[0]?.model}>
+                                  <button
+                                    type="button"
+                                    class="sdb-mini-btn"
+                                    onClick={() => {
+                                      const { runner, model, agyAccountId, reasoningEffort } = draftState.targets[0];
+                                      updateTarget(target.id, { runner, model, agyAccountId, reasoningEffort });
+                                    }}
+                                  >
+                                    使用规划器模型
+                                  </button>
+                                </Show>
+                              </div>
+                            </Show>
+                            <Show when={!advising() && draftState.targets.length > 1}>
                               <div class="sdb-target-multi-row">
                                 <span class="sdb-target-index">#{idx() + 1}</span>
                                 <input
@@ -885,24 +946,26 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                               </div>
                             </Show>
 
-                            <div class="sdb-mode-seg" role="group" aria-label="目标会话类型">
-                              <button
-                                type="button"
-                                class={["sdb-seg-btn", { active: target.mode === "model" }]}
-                                aria-pressed={target.mode === "model" ? "true" : "false"}
-                                onClick={() => switchTargetMode(target, "model")}
-                              >
-                                按模型（新建/复用子会话）
-                              </button>
-                              <button
-                                type="button"
-                                class={["sdb-seg-btn", { active: target.mode === "existing_thread" }]}
-                                aria-pressed={target.mode === "existing_thread" ? "true" : "false"}
-                                onClick={() => switchTargetMode(target, "existing_thread")}
-                              >
-                                指定已有会话
-                              </button>
-                            </div>
+                            <Show when={!advising()}>
+                              <div class="sdb-mode-seg" role="group" aria-label="目标会话类型">
+                                <button
+                                  type="button"
+                                  class={["sdb-seg-btn", { active: target.mode === "model" }]}
+                                  aria-pressed={target.mode === "model" ? "true" : "false"}
+                                  onClick={() => switchTargetMode(target, "model")}
+                                >
+                                  按模型（新建/复用子会话）
+                                </button>
+                                <button
+                                  type="button"
+                                  class={["sdb-seg-btn", { active: target.mode === "existing_thread" }]}
+                                  aria-pressed={target.mode === "existing_thread" ? "true" : "false"}
+                                  onClick={() => switchTargetMode(target, "existing_thread")}
+                                >
+                                  指定已有会话
+                                </button>
+                              </div>
+                            </Show>
 
                             <Show
                               when={target.mode === "model"}
@@ -951,7 +1014,8 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                                   <ModelPicker
                                     portal
                                     allowDefault
-                                    defaultLabel="跟随默认模型"
+                                    defaultLabel={advising() ? "由主模型负责" : "跟随默认模型"}
+                                    title={target.advisorRole ? `选择${target.name}模型` : undefined}
                                     prefix="模型"
                                     agentKind={runnerToAgentKind(target.runner)}
                                     agentKinds={availableAgentKinds()}
@@ -962,7 +1026,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                                   />
                                 </div>
 
-                                <Show when={target.runner === "antigravity_acp"}>
+                                <Show when={target.runner === "antigravity_acp" && (!advising() || target.model)}>
                                   <div class="sdb-inline-field">
                                     <span class="sdb-inline-label">反重力账号</span>
                                     <select
@@ -987,95 +1051,103 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                                   </div>
                                 </Show>
 
-                                <div class="sdb-reuse-block">
-                                  <div class="sdb-reuse-head">
-                                    <span class="sdb-inline-label">多次调用</span>
-                                    <Show
-                                      when={
-                                        !isDraft() &&
-                                        target.reuseSession &&
-                                        hasStickyTargetSession(props.threadId, target.alias)
-                                      }
-                                    >
+                                <Show when={!advising()}>
+                                  <div class="sdb-reuse-block">
+                                    <div class="sdb-reuse-head">
+                                      <span class="sdb-inline-label">多次调用</span>
+                                      <Show
+                                        when={
+                                          !isDraft() &&
+                                          target.reuseSession &&
+                                          hasStickyTargetSession(props.threadId, target.alias)
+                                        }
+                                      >
+                                        <button
+                                          type="button"
+                                          class="sdb-reset-session-btn"
+                                          disabled={resettingSession()}
+                                          title="清除当前绑定的协作子会话，下次调用时重新开启全新会话"
+                                          onClick={() => void handleResetTargetSession(target.alias)}
+                                        >
+                                          {resettingSession() ? "重置中…" : "重开新会话"}
+                                        </button>
+                                      </Show>
+                                    </div>
+                                    <div class="sdb-mode-seg sdb-reuse-seg" role="group" aria-label="多次调用策略">
                                       <button
                                         type="button"
-                                        class="sdb-reset-session-btn"
-                                        disabled={resettingSession()}
-                                        title="清除当前绑定的协作子会话，下次调用时重新开启全新会话"
-                                        onClick={() => void handleResetTargetSession(target.alias)}
+                                        class={["sdb-seg-btn", { active: target.reuseSession }]}
+                                        aria-pressed={target.reuseSession ? "true" : "false"}
+                                        onClick={() =>
+                                          updateTarget(target.id, { reuseSession: true })
+                                        }
                                       >
-                                        {resettingSession() ? "重置中…" : "重开新会话"}
+                                        续聊原会话（推荐）
                                       </button>
-                                    </Show>
+                                      <button
+                                        type="button"
+                                        class={["sdb-seg-btn", { active: !target.reuseSession }]}
+                                        aria-pressed={!target.reuseSession ? "true" : "false"}
+                                        onClick={() =>
+                                          updateTarget(target.id, { reuseSession: false })
+                                        }
+                                      >
+                                        每次开新会话
+                                      </button>
+                                    </div>
+                                    <div class="sdb-reuse-hint">
+                                      {target.reuseSession
+                                        ? "多次调用持续在原会话接着聊，保留上下文"
+                                        : "每次委派独立新建一个子会话"}
+                                    </div>
                                   </div>
-                                  <div class="sdb-mode-seg sdb-reuse-seg" role="group" aria-label="多次调用策略">
-                                    <button
-                                      type="button"
-                                      class={["sdb-seg-btn", { active: target.reuseSession }]}
-                                      aria-pressed={target.reuseSession ? "true" : "false"}
-                                      onClick={() =>
-                                        updateTarget(target.id, { reuseSession: true })
-                                      }
-                                    >
-                                      续聊原会话（推荐）
-                                    </button>
-                                    <button
-                                      type="button"
-                                      class={["sdb-seg-btn", { active: !target.reuseSession }]}
-                                      aria-pressed={!target.reuseSession ? "true" : "false"}
-                                      onClick={() =>
-                                        updateTarget(target.id, { reuseSession: false })
-                                      }
-                                    >
-                                      每次开新会话
-                                    </button>
-                                  </div>
-                                  <div class="sdb-reuse-hint">
-                                    {target.reuseSession
-                                      ? "多次调用持续在原会话接着聊，保留上下文"
-                                      : "每次委派独立新建一个子会话"}
-                                  </div>
-                                </div>
+                                </Show>
                               </div>
                             </Show>
 
-                            <input
-                              type="text"
-                              class="sdb-input sdb-role-input"
-                              aria-label="职责说明"
-                              placeholder="职责说明（可选，例如：负责按方案改代码并跑单测）"
-                              value={target.roleNote}
-                              onInput={(e) =>
-                                updateTarget(target.id, { roleNote: e.currentTarget.value })
-                              }
-                            />
+                            <Show when={!advising()}>
+                              <input
+                                type="text"
+                                class="sdb-input sdb-role-input"
+                                aria-label="职责说明"
+                                placeholder="职责说明（可选，例如：负责按方案改代码并跑单测）"
+                                value={target.roleNote}
+                                onInput={(e) =>
+                                  updateTarget(target.id, { roleNote: e.currentTarget.value })
+                                }
+                              />
+                            </Show>
                           </div>
                         )}
                       </For>
                     </div>
 
-                    <button
-                      type="button"
-                      class="sdb-link-btn"
-                      onClick={addTarget}
-                    >
-                      <IconPlus size={12} />
-                      <span>添加更多协作者</span>
-                    </button>
+                    <Show when={!advising()} fallback={<div class="sdb-reuse-hint">{advisorHint()}</div>}>
+                      <button
+                        type="button"
+                        class="sdb-link-btn"
+                        onClick={addTarget}
+                      >
+                        <IconPlus size={12} />
+                        <span>添加更多协作者</span>
+                      </button>
+                    </Show>
                   </section>
 
                   {/* 3. 参与阶段（可选） */}
                   <section class="sdb-section">
                     <div class="sdb-section-head">
-                      <span class="sdb-section-label">参与阶段（可选，不填则自由发挥）</span>
+                      <span class="sdb-section-label">{advising() ? "规划 → 实现与测试 → 验证" : "参与阶段（可选，不填则自由发挥）"}</span>
                       <div class="sdb-section-actions">
-                        <button
-                          type="button"
-                          class="sdb-mini-btn"
-                          onClick={addStage}
-                        >
-                          + 加一阶段
-                        </button>
+                        <Show when={!advising()}>
+                          <button
+                            type="button"
+                            class="sdb-mini-btn"
+                            onClick={addStage}
+                          >
+                            + 加一阶段
+                          </button>
+                        </Show>
                         <button
                           type="button"
                           class="sdb-mini-btn"
@@ -1124,11 +1196,13 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                     </Show>
 
                     <Show
-                      when={draftState.stages.length > 0}
+                      when={!advising() && draftState.stages.length > 0}
                       fallback={
-                        <div class="sdb-empty-stages">
-                          不填阶段时，当前会话会按需自由驱动目标会话，并根据结果继续推进。
-                        </div>
+                        <Show when={!advising()}>
+                          <div class="sdb-empty-stages">
+                            不填阶段时，当前会话会按需自由驱动目标会话，并根据结果继续推进。
+                          </div>
+                        </Show>
                       }
                     >
                       <div class="sdb-stage-list">

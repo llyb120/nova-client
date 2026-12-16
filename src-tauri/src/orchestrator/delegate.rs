@@ -617,6 +617,8 @@ pub struct OrchestratorRuntime {
     data: Mutex<SessionDelegatesFile>,
     /// Live / recent delegated session state indexed by target `thread_id`.
     sessions: Mutex<HashMap<String, DelegatedSessionTrack>>,
+    /// Serialize only advisor lookup + registration, never the model call or wait.
+    advisor_launch: AsyncMutex<()>,
     /// Request-level cancellation tracking.
     in_flight: Mutex<InFlightDelegateTracker>,
     /// Tracks last injected brief revision per Antigravity ACP thread.
@@ -752,11 +754,11 @@ impl OrchestratorRuntime {
         commander_thread_id: &str,
         alias_or_model: &str,
         driven_thread_id: &str,
-    ) {
-        let _ = self.update(|file| {
+    ) -> Result<(), String> {
+        self.update(|file| {
             set_sticky_thread_in_file(file, commander_thread_id, alias_or_model, driven_thread_id);
             Ok(())
-        });
+        })
     }
 
     pub fn save_preset(&self, input: DelegatePresetInput) -> Result<DelegatePreset, String> {
@@ -998,6 +1000,13 @@ impl OrchestratorRuntime {
                 Ok(self.action_list_sessions(&arguments, commander_thread_id.as_deref()))
             }
             "run" => {
+                let mut arguments = arguments;
+                if let Some(cfg) = session_config
+                    .as_ref()
+                    .filter(|c| c.enabled && c.uses_advisors())
+                {
+                    super::advisors::prepare_run(&mut arguments, cfg)?;
+                }
                 self.action_run(
                     &arguments,
                     commander_thread_id.as_deref(),
@@ -1293,6 +1302,16 @@ impl OrchestratorRuntime {
 
         let state = self.app.state::<AppState>();
 
+        let advising = matched_target.is_some_and(|t| t.advisor_role.is_some());
+        let advisor_launch = if advising {
+            if state.settings.lock().unwrap().simple_mode {
+                return Err("简易模式由中转站统一选模，请先在设置中关闭简易模式".into());
+            }
+            Some(self.advisor_launch.lock().await)
+        } else {
+            None
+        };
+
         // 2. Resolve whether to drive an explicit/configured existing thread, continue a persisted
         //    sticky thread (default unless `reuse_session == false` or `new_session == true`),
         //    or create a fresh child thread.
@@ -1334,10 +1353,15 @@ impl OrchestratorRuntime {
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or("");
-            let resolved_model = resolve_target_model(&state, &target_kind, raw_model_query)?;
+            let resolved_model = if advising {
+                // Advisors always come from a model picker. Never fuzzy-match a different model.
+                Some(raw_model_query.to_string())
+            } else {
+                resolve_target_model(&state, &target_kind, raw_model_query)?
+            };
 
             let (should_persist_sticky, sticky_key) = match matched_target {
-                Some(t) => (t.reuse_session, Some(t.alias.to_ascii_lowercase())),
+                Some(t) => (t.reuse_session, Some(t.session_key())),
                 None => {
                     let key = resolved_model
                         .as_deref()
@@ -1483,6 +1507,7 @@ impl OrchestratorRuntime {
                 model_override.as_deref(),
                 resolved_effort.as_deref(),
                 target_agy_account_id.as_deref(),
+                advising,
                 &provisional_alias,
                 &provisional_name,
                 &cmd_tid_str,
@@ -1492,46 +1517,7 @@ impl OrchestratorRuntime {
         } else {
             is_new_session = true;
             let (target_kind, resolved_model, should_persist_sticky, sticky_key) =
-                match pre_resolved_model_plan.take() {
-                    Some(plan) => plan,
-                    None => {
-                        let kind = if let Some(raw_kind) = agent_kind_arg {
-                            parse_delegate_agent_kind(raw_kind)?
-                        } else if let Some(t) = matched_target {
-                            runner_to_agent_kind(t.runner)
-                        } else {
-                            AgentKind::Lyra
-                        };
-                        if !state.agent_enabled(&kind) {
-                            return Err(format!(
-                                "目标后端「{}」未在 Nova 设置中启用，请先在设置中开启",
-                                kind.label()
-                            ));
-                        }
-                        let raw_q = model_arg
-                            .or_else(|| {
-                                matched_target
-                                    .map(|t| t.model.as_str())
-                                    .filter(|s| !s.is_empty())
-                            })
-                            .unwrap_or("");
-                        let model = resolve_target_model(&state, &kind, raw_q)?;
-                        let (persist, key) = match matched_target {
-                            Some(t) => (t.reuse_session, Some(t.alias.to_ascii_lowercase())),
-                            None => (
-                                true,
-                                Some(
-                                    model
-                                        .as_deref()
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or(kind.as_str())
-                                        .to_ascii_lowercase(),
-                                ),
-                            ),
-                        };
-                        (kind, model, persist, key)
-                    }
-                };
+                pre_resolved_model_plan.take().ok_or("缺少新建委派会话的模型配置")?;
 
             let alias = matched_target
                 .map(|t| t.alias.clone())
@@ -1574,7 +1560,11 @@ impl OrchestratorRuntime {
                 effective_cwd,
                 Some(target_kind.clone()),
                 resolved_model.clone(),
-                Some("build".into()),
+                Some(if advising && target_kind == AgentKind::Lyra {
+                    "plan".into()
+                } else {
+                    "build".into()
+                }),
                 resolved_effort.clone(),
                 Some(false),
                 Some(false),
@@ -1586,10 +1576,15 @@ impl OrchestratorRuntime {
             .await?;
 
             let tid = created.id.clone();
+            let title_role = if active_config.is_some_and(SessionDelegateConfig::shared_advisor_session) {
+                "规划与验证"
+            } else {
+                &name
+            };
             let display_title = match title_arg {
                 Some(custom) if custom.starts_with('[') => custom,
-                Some(custom) => format!("[指挥·{name}] {custom}"),
-                None => format!("[指挥·{name}] {}", summarize_title(&raw_prompt)),
+                Some(custom) => format!("[指挥·{title_role}] {custom}"),
+                None => format!("[指挥·{title_role}] {}", summarize_title(&raw_prompt)),
             };
             {
                 let mut store = state.store.lock().unwrap();
@@ -1608,7 +1603,7 @@ impl OrchestratorRuntime {
 
             if should_persist_sticky {
                 if let (Some(cmd_tid), Some(ref skey)) = (commander_thread_id, &sticky_key) {
-                    self.set_sticky_thread(cmd_tid, skey, &tid);
+                    self.set_sticky_thread(cmd_tid, skey, &tid)?;
                 }
             }
 
@@ -1660,6 +1655,8 @@ impl OrchestratorRuntime {
                 act_started,
             )
         };
+
+        drop(advisor_launch);
 
         // 3. Register in-flight request (honors pre-cancel race).
         if let Some(req_id) = client_request_id.filter(|s| !s.is_empty()) {
@@ -1718,7 +1715,7 @@ impl OrchestratorRuntime {
 
         // 5. Compose prompt with target role_note (first turn OR mid-session分工/角色变更 on sticky
         //    reused sessions) and optional system_prompt.
-        let current_self_planning = active_config.is_some_and(has_self_planning_stage);
+        let current_self_planning = !advising && active_config.is_some_and(has_self_planning_stage);
         let current_role_note = matched_target
             .map(|t| effective_target_role_note(&t.role_note, current_self_planning))
             .filter(|s| !s.is_empty());
@@ -2305,6 +2302,7 @@ impl OrchestratorRuntime {
         requested_model: Option<&str>,
         requested_effort: Option<&str>,
         requested_agy_account_id: Option<&str>,
+        advising: bool,
         target_alias: &str,
         target_name: &str,
         commander_thread_id: &str,
@@ -2328,6 +2326,13 @@ impl OrchestratorRuntime {
         String,
     > {
         let state = self.app.state::<AppState>();
+        // A just-registered advisor may not yet be running in the backend. Reject a
+        // concurrent call before it can change the first turn's model or effort.
+        if advising && self.sessions.lock().unwrap().get(thread_id)
+            .is_some_and(|track| track.signal_tx.borrow().running)
+        {
+            return Err(format!("该目标会话正在执行中（session_id={thread_id}），请用 action=status 等待完成"));
+        }
         let (kind, effective_model, last_item_id, currently_running) = {
             let mut store = state.store.lock().unwrap();
             let thread = store
@@ -2355,7 +2360,12 @@ impl OrchestratorRuntime {
                     thread.model = Some(m.to_string());
                 }
             }
-            if let Some(e) = requested_effort.filter(|s| !s.is_empty()) {
+            if advising {
+                if thread.agent_kind == AgentKind::Lyra {
+                    thread.mode = Some("plan".into());
+                }
+                thread.reasoning_effort = requested_effort.map(str::to_string);
+            } else if let Some(e) = requested_effort.filter(|s| !s.is_empty()) {
                 thread.reasoning_effort = Some(e.to_string());
             }
             if thread.agent_kind == AgentKind::Antigravity {
@@ -2873,6 +2883,7 @@ pub fn runtime(app: &AppHandle) -> Result<Arc<OrchestratorRuntime>, String> {
         path,
         data: Mutex::new(file),
         sessions: Mutex::new(HashMap::new()),
+        advisor_launch: AsyncMutex::new(()),
         in_flight: Mutex::new(InFlightDelegateTracker::default()),
         acp_briefs: AcpBriefTracker::default(),
         commander_callback_locks: Mutex::new(HashMap::new()),
@@ -3016,6 +3027,9 @@ pub(crate) fn stage_owner_label(owner: DelegateStageOwner) -> &'static str {
 }
 
 pub(crate) fn build_stage_enforcement_rule(config: &SessionDelegateConfig) -> Option<String> {
+    if config.uses_advisors() {
+        return Some(config.advisor_rule());
+    }
     if !config
         .stages
         .iter()
@@ -3103,13 +3117,12 @@ fn format_target_json(
         DelegateTargetMode::ExistingThread => {
             (!target.target_thread_id.is_empty()).then(|| target.target_thread_id.clone())
         }
-        DelegateTargetMode::Model => active_sticky
-            .get(&target.alias.to_ascii_lowercase())
-            .cloned(),
+        DelegateTargetMode::Model => active_sticky.get(&target.session_key()).cloned(),
     };
     json!({
         "id": target.id,
         "alias": target.alias,
+        "advisor_role": target.advisor_role,
         "name": target.name,
         "mode": target.mode,
         "runner": target.runner.as_str(),
@@ -3249,6 +3262,18 @@ pub fn build_commander_brief(
             "[会话内指挥配置已更新 · 第 {} 版] 请立即以本条最新分工为准，完全覆盖此前对话中所有旧的阶段约定与协作方式。",
             config.revision
         ));
+    }
+
+    if config.uses_advisors() {
+        lines.push(format!("[会话内指挥协作者] {}", config.advisor_rule()));
+        for target in &config.targets {
+            let bound = active_threads.get(&target.session_key())
+                .map(|id| format!("，已绑定 {id}")).unwrap_or_default();
+            lines.push(format!("- {}（{}{}）：`nova_delegate(action=\"run\", worker=\"{}\", prompt=\"本轮任务和必要证据\")`",
+                target.name, target.model, bound, target.alias));
+        }
+        lines.push("每轮只按 worker 调用，不传 model、session_id 或 new_session。同一模型自动续聊同一会话，切换角色时保留上下文。返回 running 时用 action=status 和返回的 session_id 等待完成，勿重复发起。".into());
+        return lines.join("\n");
     }
 
     if config.stages.is_empty() {
@@ -3748,7 +3773,7 @@ pub fn lyra_delegate_tool_definition() -> Tool {
                 },
                 "worker": {
                     "type": "string",
-                    "description": "当前会话配置的目标别名（如 gpt）；省略且未传 model/session_id 时自动使用主目标"
+                    "description": "目标别名。规划与验证模式按本轮职责指定 planner 或 verifier，由主模型实现，自动续聊，无需传 model 或 session_id。其他模式可省略以使用主目标。"
                 },
                 "agent_kind": {
                     "type": "string",
@@ -3770,7 +3795,7 @@ pub fn lyra_delegate_tool_definition() -> Tool {
                 "new_session": {
                     "type": "boolean",
                     "default": false,
-                    "description": "默认 false，自动续聊同一个目标会话保留上下文；仅当明确需要全新空白会话时设为 true"
+                    "description": "默认 false，自动续聊同一个目标会话保留上下文；规划器和验证器始终续聊，其他目标需要全新会话时才设为 true"
                 },
                 "cwd": {
                     "type": "string",

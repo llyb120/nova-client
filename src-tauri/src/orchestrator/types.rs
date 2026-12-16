@@ -59,9 +59,18 @@ impl DelegationStatus {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorRole {
+    Planner,
+    Verifier,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DelegateTarget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisor_role: Option<AdvisorRole>,
     pub id: String,
     pub alias: String,
     pub name: String,
@@ -80,6 +89,7 @@ pub struct DelegateTarget {
 impl Default for DelegateTarget {
     fn default() -> Self {
         Self {
+            advisor_role: None,
             id: String::new(),
             alias: String::new(),
             name: String::new(),
