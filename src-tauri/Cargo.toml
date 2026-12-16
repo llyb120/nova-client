@@ -9,7 +9,8 @@ name = "nova_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+# Includes the app manifest in Windows test binaries as well as the app.
+tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
 tempfile = "3"
