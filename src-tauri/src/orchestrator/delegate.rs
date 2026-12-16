@@ -1390,7 +1390,7 @@ impl OrchestratorRuntime {
                         }
                         let store = state.store.lock().unwrap();
                         store.get(tid).is_some_and(|th| {
-                            cli_config.as_ref().map_or(!th.terminal_thread, |cfg| cli::matches_config(th, cfg))
+                            cli_config.as_ref().map_or(!th.terminal_thread, |cfg| cli::matches_session(th, cfg))
                                 && !th.subagent
                                 && !th.employee_thread
                                 && !th.experience_thread
@@ -1512,6 +1512,13 @@ impl OrchestratorRuntime {
                     }
                 });
 
+            // Don't let a terminal viewer launch a PTY with stale permissions
+            // while we refresh the saved advisor configuration.
+            let _create_guard = if is_cli {
+                Some(state.terminals.lock_thread_create(&existing_tid).await)
+            } else {
+                None
+            };
             self.prepare_existing_session(
                 &existing_tid,
                 model_override.as_deref(),
@@ -2405,11 +2412,7 @@ impl OrchestratorRuntime {
             let thread = store
                 .get_mut(thread_id)
                 .ok_or_else(|| format!("指定的目标会话不存在：{thread_id}"))?;
-            if let Some(cfg) = cli_config {
-                if !cli::matches_config(thread, cfg) {
-                    return Err("终端会话与当前规划器或验证器的配置不符".into());
-                }
-            } else if thread.terminal_thread {
+            if cli_config.is_none() && thread.terminal_thread {
                 return Err(
                     "不能通过 nova_delegate 直接驱动终端会话，请省略 session_id 新建 AI 子会话或选择普通对话会话".into(),
                 );
@@ -2428,7 +2431,13 @@ impl OrchestratorRuntime {
             }
             let last_id = thread.items.last().map(Item::id).unwrap_or(0);
             let kind = thread.agent_kind.clone();
-            let model = if cli_config.is_some() {
+            let model = if let Some(cfg) = cli_config {
+                let live = state.terminals.has_live_session_for_thread(thread_id);
+                if cli::sync_permissions(thread, cfg, live)? {
+                    store.save_thread(thread_id);
+                    drop(store);
+                    let _ = self.app.emit(EV_THREADS, json!({}));
+                }
                 requested_model.unwrap_or_default().to_owned()
             } else {
                 if let Some(m) = requested_model.filter(|s| !s.is_empty()) {
