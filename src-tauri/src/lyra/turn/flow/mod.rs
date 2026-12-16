@@ -1,5 +1,5 @@
 //! A Flow lives for one user turn, including its model round trips. Only the
-//! outer call enters model history. Native leaves retain normal UI events.
+//! outer call enters model history. Large file reads share one progress card.
 mod engine;
 
 use super::{
@@ -128,7 +128,16 @@ impl Run {
         }
         let passive = matches!(name, "read" | "browser_view" | "list_windows" | "get_window_state")
             || (name == "browser_tabs" && args["action"] == "list" && args.get("query").is_none());
+        if name == "get_window_state" && obj.contains_key("screenshot_out_file") {
+            return Err("Flow 不接受截图写入路径".into());
+        }
+        if name == "browser_view" && obj.get("focusWindow").is_some_and(|v| v != false) {
+            return Err("Flow 观察页面时不得抢焦点".into());
+        }
         if !passive {
+            if self.failed > 0 {
+                return Err("前序工具未通过检查，后续操作已停止，请先核实失败原因".into());
+            }
             if !matches!(name, "bash" | "edit" | "write" | "browser_act" | "browser_tabs" | "browser_eval" | "run_steps")
                 || !self.allow.contains(name)
             {
@@ -195,13 +204,23 @@ impl Run {
                 body["saved"] = json!(false);
             }
         }
-        let mut result = text_outcome(body.to_string(), !ok);
+        // Make oversized archives readable in slices with the native line-based reader.
+        let mut text = body.to_string();
+        if text.len() > crate::lyra::prompt::TOOL_OUTPUT_CONTEXT_MAX_BYTES {
+            text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
+        }
+        let mut result = text_outcome(text, !ok);
         result.details = Some(details);
         Ok(result)
     }
 }
 
 impl State {
+    /// If the model tries to finish with unresolved work, give it one reminder.
+    pub(super) fn pending(&self) -> Option<&str> {
+        self.active.as_ref().map(|r| r.token.as_str())
+    }
+
     pub(super) fn clear(&mut self) {
         self.active = None;
     }
@@ -243,7 +262,17 @@ impl State {
         if s.read_only || !s.tools.iter().any(|t| t.name == "flow") || s.max_tool_rounds.is_some() {
             return Err("当前模式未开放 Flow".into());
         }
-        let action = args["action"].as_str().unwrap_or(if args.get("token").is_some() {"resume"} else {"run"});
+        let action = match args.get("action") {
+            Some(value) => value.as_str().ok_or("action 应为字符串")?,
+            None if args.get("token").is_some() => "resume",
+            None => "run",
+        };
+        if action == "run" && (args.get("token").is_some() || args.get("answers").is_some()) {
+            return Err("恢复请只传 token 和 answers，不能重新启动".into());
+        }
+        if action != "run" && ["code", "use", "saveAs", "allow", "items"].iter().any(|k| args.get(*k).is_some()) {
+            return Err("恢复或取消时不可修改原程序、输入或权限".into());
+        }
         if action == "list" {
             let names: BTreeSet<_> = recipes(s).map(|(name, _)| name).collect();
             return Ok(text_outcome(json!({"recipes":names}).to_string(), false));
@@ -282,12 +311,32 @@ impl State {
             if !s.steer.lock().unwrap().is_empty() {
                 return Err("已收到新指令，停止后续操作".into());
             }
+            // Large, read-only batches should not produce thousands of UI cards.
+            // Keep native tool metrics. Never hide effects, approvals or errors.
+            let compact = run.count > 8 && batch.iter().all(|(_, name, _)| name == "read");
             on_event(TurnEvent::ToolProgress {
                 id: id.into(), output: format!("Flow · {} 项 · 已调度 {} 次工具 · {} 次判断", run.count, run.calls, run.rounds),
             });
             let mut pool = SpeculativePool::default();
+            let mut forward = |event| {
+                if compact {
+                    match &event {
+                        TurnEvent::ToolStart { .. } | TurnEvent::ToolParallel { .. } => return,
+                        TurnEvent::ToolEnd { id, outcome } => {
+                            if outcome["isError"] == false { return; }
+                            if let Some((_, name, args)) = batch.iter().find(|(key, _, _)| key == id) {
+                                on_event(TurnEvent::ToolStart {
+                                    id: id.clone(), name: name.clone(), args: args.clone(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                on_event(event);
+            };
             let (results, confirmation) = tools::FLOW_WAIT_FOR_EXIT.scope((),
-                run_tools_with_speculative(s, &batch, &mut pool, on_event)).await;
+                run_tools_with_speculative(s, &batch, &mut pool, &mut forward)).await;
             if confirmation.is_some() {
                 *pause = confirmation;
                 return Err("Flow 已停止，操作需要单独确认".into());
@@ -307,6 +356,7 @@ impl State {
                 let name = req["name"].as_str().unwrap();
                 let details = &res["details"];
                 let ok = res["isError"] == false && !payload_is_soft_failure(details)
+                    && !matches!(details["status"].as_str(), Some("not_executed" | "skipped" | "requires_foreground" | "running" | "failed" | "cancelled"))
                     && details["skipped"] != true && details["running"] != true
                     && (name != "bash" || details["exitCode"] == 0);
                 if !ok {

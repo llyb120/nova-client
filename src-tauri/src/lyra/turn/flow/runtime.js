@@ -2,11 +2,15 @@
 // We drain the JS job queue between push() and pull(), even across model turns.
 globalThis.__novaFlow = (() => {
   "use strict";
+  // No reason to let a program block a worker on an atomic wait.
+  delete globalThis.Atomics;
+  delete globalThis.SharedArrayBuffer;
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const pending = new Map();
   const questions = new Map();
   let tasks, completed = 0, nextId = 0;
   const requests = [];
+  let orphaned = false;
   const encode = JSON.stringify;
   const decode = JSON.parse;
 
@@ -51,6 +55,7 @@ globalThis.__novaFlow = (() => {
       }).catch(error => {
         task.error = String(error).slice(0, 512) || "script failed";
       }).then(() => {
+        if (busy) orphaned = true;
         task.finished = true;
         completed++;
       });
@@ -79,7 +84,7 @@ globalThis.__novaFlow = (() => {
   }
 
   function pull() {
-    if (tasks.some(t => t.finished) && completed === tasks.length && (pending.size || questions.size)) {
+    if (orphaned) {
       throw Error("unawaited operation");
     }
     if (requests.length) return encode({ requests: requests.splice(0, 8) });
