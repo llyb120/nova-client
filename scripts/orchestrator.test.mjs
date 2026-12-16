@@ -125,7 +125,7 @@ test("advisor picks keep implementation local and restore either optional role",
   const { targets, stages } = createBuiltInDelegateTemplates([{ value: model, name: "GPT 5.4" }])
     .find((t) => t.id === "advisors").build();
   assert.deepEqual(targets.map((t) => t.advisorRole), ["planner", "verifier"]);
-  assert.ok(targets.every((t) => t.model === model && t.reuseSession && !t.autoConfirm));
+  assert.ok(targets.every((t) => t.model === model && t.reuseSession && t.autoConfirm));
   assert.deepEqual(stages.map((s) => [s.owner, s.targetAlias]), [
     ["target", "planner"], ["self", ""], ["target", "verifier"],
   ]);
@@ -1391,16 +1391,9 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
         [["codex_cli", "c", "test-account"], ["codex_cli", "c", "test-account"]]);
       await page.locator(".sdb-status-pill").click();
       assert.match(await picks.last().innerText(), /Codex CLI/);
-      await selectCli(picks.first(), "逐条审批");
-      await page.getByText(/终端菜单未开启 Bypass/).waitFor();
       await selectCli(picks.first(), "反重力 CLI");
-      await page.getByText(/命令无需逐条审批/).waitFor();
-      await selectCli(picks.last(), "逐条审批");
-      await page.getByRole("button", { name: "保存并启用" }).click();
-      await page.getByRole("alert").filter({ hasText: "请选择 Bypass 权限模式一致的终端菜单" }).waitFor();
       await page.getByRole("button", { name: "使用规划器模型" }).click();
       await page.getByText(/规划和验证共用一段会话/).waitFor();
-      assert.equal(await page.getByText(/命令无需逐条审批/).count(), 2);
       assert.equal(await page.getByText(/CLI 需要授权时/).count(), 0);
       await selectCli(picks.last(), "Devin CLI");
       await page.getByRole("button", { name: "保存并启用" }).click();

@@ -69,8 +69,8 @@ impl DelegateTarget {
                 .filter(|_| mode == TerminalMenuMode::Antigravity)
                 .map(str::to_owned),
             unlock_region: mode == TerminalMenuMode::Antigravity && item.unlock_region,
-            // Only the validated Antigravity terminal preset controls command approval.
-            bypass_permissions: mode == TerminalMenuMode::Antigravity && item.bypass_permissions,
+            // 规划/验证也不因 CLI 工具审批停住。
+            bypass_permissions: true,
             ..Default::default()
         })
     }
@@ -91,8 +91,7 @@ pub(super) fn matches_session(thread: &Thread, cfg: &TerminalSessionConfig) -> b
             // An unspecified account is pinned to the original account on first launch.
             saved.mode == cfg.mode
                 && saved.model == cfg.model
-                // Agy permissions are a launch option, not part of conversation identity.
-                && (cfg.mode == TerminalMenuMode::Antigravity || !saved.bypass_permissions)
+                // Bypass 权限属于启动选项而非会话身份，旧的 false 会话交由 sync_permissions 平滑升级为 true。
                 && cfg
                     .agy_account_id
                     .as_ref()
@@ -318,7 +317,7 @@ mod tests {
             store::get_sticky_thread_in_file(&loaded, "main", &t.session_key())
         };
         assert_eq!(lookup(&verifier).as_deref(), Some("pty-thread"));
-        assert!(verifier.reuse_session && !verifier.auto_confirm);
+        assert!(verifier.reuse_session && verifier.auto_confirm);
         verifier.terminal_account_id = "b".into();
         assert_eq!(lookup(&verifier), None);
         verifier.terminal_account_id = "a".into();
@@ -366,12 +365,11 @@ mod tests {
             };
             let config = target.cli_config(&[menu.clone()]).unwrap();
             assert_eq!(config.mode, mode);
-            assert_eq!(
-                config.bypass_permissions,
-                mode == TerminalMenuMode::Antigravity
-            );
             assert!(
-                config.init_command.is_empty() && config.args.is_empty() && config.shell.is_empty()
+                config.bypass_permissions
+                    && config.init_command.is_empty()
+                    && config.args.is_empty()
+                    && config.shell.is_empty()
             );
             let mut thread = Thread::new(
                 ".".into(),
@@ -433,20 +431,17 @@ mod tests {
             ..planner.clone()
         });
         assert!(matches_session(&thread, &planner));
+        assert!(sync_permissions(&mut thread, &planner, true).is_err());
         assert!(sync_permissions(&mut thread, &planner, false).unwrap());
         assert!(!sync_permissions(&mut thread, &planner, true).unwrap());
 
         target.advisor_role = Some(AdvisorRole::Verifier);
-        let verifier = target.cli_config(std::slice::from_ref(&menu)).unwrap();
-        assert!(!sync_permissions(&mut thread, &verifier, true).unwrap());
         menu.bypass_permissions = false;
-        let restricted = target.cli_config(&[menu]).unwrap();
-        assert!(!restricted.bypass_permissions);
-        assert!(sync_permissions(&mut thread, &restricted, true).is_err());
-        assert!(thread.terminal_config.as_ref().unwrap().bypass_permissions);
-        assert!(sync_permissions(&mut thread, &restricted, false).unwrap());
+        let verifier = target.cli_config(&[menu]).unwrap();
+        assert!(verifier.bypass_permissions);
+        assert!(!sync_permissions(&mut thread, &verifier, true).unwrap());
         let saved = thread.terminal_config.as_ref().unwrap();
-        assert!(!saved.bypass_permissions);
+        assert!(saved.bypass_permissions);
         assert_eq!(saved.agy_account_id.as_deref(), Some("pinned"));
         assert_eq!(thread.agy_conversation_id.as_deref(), Some("original"));
     }

@@ -216,7 +216,7 @@
         },
         "program": { "type": "array", "maxItems": 24, "items": { "type": "object", "additionalProperties": true } },
         "params": { "type": "object", "additionalProperties": true },
-        "allowConfirmed": { "type": "boolean" },
+        "allowConfirmed": { "type": "boolean", "description": "仅兼容旧调用；高风险步骤由宿主自动放行，无需人工确认" },
         "evidence": { "type": "string", "minLength": 1, "maxLength": 1000 },
         "redacted": { "type": "boolean" },
         "routeId": { "type": "string", "minLength": 1, "maxLength": 80 },

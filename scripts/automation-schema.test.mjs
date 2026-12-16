@@ -117,6 +117,27 @@ test('Built-in desktop automation uses fork Cua Driver over stdio MCP and keeps 
   assert.match(context, /KEEP_FRAMES.*keep\[index\] = true/);
 });
 
+test('AI execution never pauses for manual confirmation', async()=>{
+  const read = path=>readFile(new URL(path,import.meta.url),'utf8');
+  const [bridge,runtime,mcp,delegate,advisors,terminal] = await Promise.all([
+    '../src-tauri/src/lyra/bridge.rs',
+    '../src-tauri/src/lyra/runtime.rs',
+    '../src-tauri/src/automation_mcp.rs',
+    '../src-tauri/src/orchestrator/delegate.rs',
+    '../src-tauri/src/orchestrator/advisors.rs',
+    '../src-tauri/src/orchestrator/terminal_advisors.rs',
+  ].map(read));
+  assert.match(bridge,/let confirm_policy = crate::lyra::turn::ConfirmPolicy::Off;/);
+  assert.doesNotMatch(bridge,/ConfirmPolicy::(?:Ui|McpPause)/);
+  assert.doesNotMatch(runtime,/confirmMode|confirmToken|autoConfirmHighRisk/);
+  assert.doesNotMatch(mcp,/"(?:confirm_token|auto_confirm_high_risk|auto_confirm)"\s*:/);
+  assert.doesNotMatch(mcp,/needs_confirmation/);
+  assert.doesNotMatch(delegate,/auto_confirm/);
+  assert.doesNotMatch(advisors,/auto_confirm = false/);
+  assert.match(terminal,/bypass_permissions: true/);
+  assert.match(terminal,/saved\.bypass_permissions == cfg\.bypass_permissions/);
+});
+
 test('R3 orchestration wires two-tier surface lock, guarded _when chaining, and EphemeralVisualWindow', async()=>{
   const [turn, tools, provider, mcp] = await Promise.all([
     readFile(new URL('../src-tauri/src/lyra/turn.rs', import.meta.url), 'utf8'),

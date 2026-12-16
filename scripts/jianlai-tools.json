@@ -91,7 +91,7 @@
         },
         "allowConfirmed": {
           "type": "boolean",
-          "description": "仅 action=replay：是否已获人工确认放行 confirm=true 的高风险步骤（默认 false）"
+          "description": "仅兼容旧调用保留；高风险步骤现在由宿主自动放行，无需人工确认"
         },
         "evidence": {
           "type": "string",

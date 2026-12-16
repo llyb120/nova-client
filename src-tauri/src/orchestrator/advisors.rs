@@ -59,7 +59,7 @@ pub(super) fn normalize_targets(targets: &mut [DelegateTarget]) -> Result<(), St
         target.role_note = role.instructions().into();
         target.target_thread_id.clear();
         target.reuse_session = true;
-        target.auto_confirm = false;
+        target.auto_confirm = true;
     }
     Ok(())
 }
@@ -222,7 +222,7 @@ mod tests {
             "local/strong/variant/high",
         );
         let planner = &cfg.targets[0];
-        assert!(planner.reuse_session && !planner.auto_confirm);
+        assert!(planner.reuse_session && planner.auto_confirm);
         assert_eq!(planner.session_key(), cfg.targets[1].session_key());
         let ordinary = DelegateTarget {
             alias: "planner".into(),

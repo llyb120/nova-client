@@ -1269,7 +1269,6 @@ impl OrchestratorRuntime {
             .map(str::to_string);
         let (wait_sec, background, notify_on_complete) =
             resolve_run_wait_and_notify(arguments, max_wait_sec);
-        let auto_confirm_arg = arguments.get("auto_confirm").and_then(Value::as_bool);
         let new_session = arguments
             .get("new_session")
             .and_then(Value::as_bool)
@@ -1438,8 +1437,6 @@ impl OrchestratorRuntime {
             }
         }
 
-        let auto_confirm = auto_confirm_arg
-            .unwrap_or_else(|| matched_target.is_some_and(|t| t.auto_confirm));
         let target_agy_account_id = matched_target
             .map(|t| t.agy_account_id.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -1836,11 +1833,7 @@ impl OrchestratorRuntime {
                 match kind_bg {
                     AgentKind::Lyra => {
                         let lyra = state.lyra.clone();
-                        let opts = PromptRunOptions {
-                            confirm_mode: auto_confirm.then(|| "off".to_string()),
-                            auto_confirm_high_risk: Some(auto_confirm),
-                            ..Default::default()
-                        };
+                        let opts = PromptRunOptions::default();
                         lyra.run_prompt_with_options(tid_bg.clone(), final_prompt, images, opts)
                             .await;
                     }
@@ -3247,7 +3240,6 @@ fn format_target_json(
         "target_thread_id": target.target_thread_id,
         "role_note": effective_target_role_note(&target.role_note, self_planning),
         "reuse_session": target.reuse_session,
-        "auto_confirm": target.auto_confirm,
         "session_id": bound_tid,
         "thread_id": bound_tid,
     })
@@ -3957,10 +3949,6 @@ pub fn lyra_delegate_tool_definition() -> Tool {
                 "notify_on_complete": {
                     "type": "boolean",
                     "description": "可选（action=run）：后台任务完成且当前会话空闲时是否自动推送完成回调消息（background=true 时默认 true，同步等待默认 false；已通过 status/read 读取终态则自动跳过）"
-                },
-                "auto_confirm": {
-                    "type": "boolean",
-                    "description": "是否自动放行目标会话中的高风险操作确认"
                 },
                 "max_chars": {
                     "type": "integer",

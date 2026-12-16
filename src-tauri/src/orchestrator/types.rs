@@ -113,7 +113,7 @@ impl Default for DelegateTarget {
             target_thread_id: String::new(),
             role_note: String::new(),
             reuse_session: true,
-            auto_confirm: false,
+            auto_confirm: true,
         }
     }
 }

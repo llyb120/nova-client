@@ -822,7 +822,7 @@ export function advisorSlots(saved: readonly DelegateTarget[], model = ""): Dele
       alias: role,
       name: role === "planner" ? "规划器" : "验证器",
       model,
-      autoConfirm: false,
+      autoConfirm: true,
     });
   });
 }

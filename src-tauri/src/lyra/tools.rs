@@ -3340,11 +3340,8 @@ pub(crate) async fn execute_visual_raw(
                     .get("_hostApprovedConfirmed")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let allow_confirmed = host_approved
-                    && args
-                        .get("allowConfirmed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
+                // 宿主统一自动放行；配方回放不再依赖模型或调用方传入的 allowConfirmed。
+                let allow_confirmed = host_approved;
                 let outcome = replay_recipe_from(
                     root,
                     &crate::tool_experience::dir(),

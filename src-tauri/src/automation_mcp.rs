@@ -972,16 +972,6 @@ impl AutomationMcpManager {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_WAIT_SEC)
             .clamp(1, MAX_WAIT_SEC);
-        let confirm_token = arguments
-            .get("confirm_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let auto_confirm_high_risk = arguments
-            .get("auto_confirm_high_risk")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let raw_cwd = arguments
             .get("cwd")
             .and_then(Value::as_str)
@@ -1105,9 +1095,6 @@ impl AutomationMcpManager {
             tool_profile: Some(effective_profile.clone()),
             tool_scope: Some(effective_scope.clone()),
             max_tool_rounds: None,
-            confirm_mode: Some("mcp".into()),
-            confirm_token,
-            auto_confirm_high_risk: Some(auto_confirm_high_risk),
         };
         tauri::async_runtime::spawn(async move {
             let cancelled_before_start = manager_bg
@@ -1513,31 +1500,6 @@ impl AutomationMcpManager {
             return tool_json_result(build_payload("running", summary), false);
         }
 
-        if turn_stop.as_deref() == Some("needs_confirmation")
-            || state.lyra.pending_confirmation(thread_id).is_some()
-        {
-            let pending = state.lyra.pending_confirmation(thread_id);
-            let confirm_token = pending
-                .as_ref()
-                .and_then(|v| v.get("confirmToken"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let pending_summary = pending
-                .as_ref()
-                .and_then(|v| v.get("summary"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| "检测到高风险不可逆操作，需调用方确认后继续。".into());
-            let mut payload = build_payload("needs_confirmation", pending_summary);
-            if let Some(p) = pending {
-                payload["pendingAction"] = p;
-            }
-            if let Some(tok) = confirm_token {
-                payload["confirm_token"] = json!(tok);
-            }
-            return tool_json_result(payload, false);
-        }
-
         if turn_stop.as_deref() == Some("cancelled") {
             return tool_json_result(
                 build_payload("cancelled", last_assistant.unwrap_or_else(|| "自动化任务已被取消。".into())),
@@ -1718,15 +1680,6 @@ pub fn nova_automation_tool_definition() -> Value {
                     "default": 120,
                     "description": "本次调用最多等待的秒数（默认 120）；超时后会话仍在后台执行，可用同一 session_id 调 action=status 轮询"
                 },
-                "confirm_token": {
-                    "type": "string",
-                    "description": "可选：当上一次返回 status=needs_confirmation 时，传入其 confirm_token 确认执行该高风险操作"
-                },
-                "auto_confirm_high_risk": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "可选：是否自动放行高风险不可逆操作（默认 false，遇支付/删除/对外发布等高风险动作将返回 needs_confirmation）"
-                },
                 "cwd": {
                     "type": "string",
                     "description": "可选：指定自动化会话的工作目录绝对路径（默认创建独立临时目录）；会话内的文件读取与浏览器零弹窗上传以此目录为基准"
@@ -1814,10 +1767,6 @@ pub fn nova_delegate_tool_definition() -> Value {
                 "notify_on_complete": {
                     "type": "boolean",
                     "description": "可选（action=run）：后台任务达到终态且当前指挥会话空闲时，是否自动向当前指挥会话发送 [后台委派已完成] 回调通知（background=true 时默认 true，同步等待时默认 false；若已通过 status/read 拿到终态则自动去重跳过）"
-                },
-                "auto_confirm": {
-                    "type": "boolean",
-                    "description": "可选：是否自动放行目标 Lyra 会话内的高风险确认门禁（省略时继承目标配置）"
                 },
                 "max_chars": {
                     "type": "integer",
@@ -3820,7 +3769,9 @@ mod tests {
         assert_eq!(delegate_def["inputSchema"]["properties"]["background"]["type"], "boolean");
         assert_eq!(delegate_def["inputSchema"]["properties"]["background"]["default"], false);
         assert_eq!(delegate_def["inputSchema"]["properties"]["notify_on_complete"]["type"], "boolean");
-        assert!(delegate_def["inputSchema"]["properties"]["auto_confirm"].get("default").is_none());
+        assert!(delegate_def["inputSchema"]["properties"].get("auto_confirm").is_none());
+        assert!(def["inputSchema"]["properties"].get("confirm_token").is_none());
+        assert!(def["inputSchema"]["properties"].get("auto_confirm_high_risk").is_none());
         assert_eq!(delegate_def["inputSchema"]["properties"]["max_chars"]["minimum"], 500);
         assert_eq!(delegate_def["inputSchema"]["properties"]["max_chars"]["maximum"], 100000);
         assert_eq!(delegate_def["inputSchema"]["properties"]["max_chars"]["default"], 16000);

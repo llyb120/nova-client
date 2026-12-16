@@ -85,9 +85,6 @@ pub struct PromptRunOptions {
     pub tool_profile: Option<String>,
     pub tool_scope: Option<String>,
     pub max_tool_rounds: Option<usize>,
-    pub confirm_mode: Option<String>,
-    pub confirm_token: Option<String>,
-    pub auto_confirm_high_risk: Option<bool>,
 }
 
 impl LyraRuntime {
@@ -306,15 +303,6 @@ impl LyraRuntime {
         }
         if let Some(max_rounds) = options.max_tool_rounds {
             request["maxToolRounds"] = json!(max_rounds);
-        }
-        if let Some(mode) = options.confirm_mode.filter(|s| !s.is_empty()) {
-            request["confirmMode"] = json!(mode);
-        }
-        if let Some(token) = options.confirm_token.filter(|s| !s.is_empty()) {
-            request["confirmToken"] = json!(token);
-        }
-        if let Some(auto) = options.auto_confirm_high_risk {
-            request["autoConfirmHighRisk"] = json!(auto);
         }
         // 本会话已启用的团队 skill：本地缺失则按需拉一次，已删除/不可解析的优雅跳过。
         let session_team_skills = crate::team_skills::resolve_session_skills(
