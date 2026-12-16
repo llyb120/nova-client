@@ -291,7 +291,7 @@ try {
   await page.evaluate(()=>window.test.setHome(true));
   for (const [key, role, name, verse] of [
     ['gilgamesh', 'Archer', '吉尔伽美什', '谁来承认谁来允许又有谁来背负罪恶王来承认王来允许王来背负整个世界'],
-    ['assassin', 'Assassin', '佐佐木小次郎', '一念通神燕返'],
+    ['assassin', 'Assassin', '佐佐木小次郎', '一念通神燕返「没什么了不起的。只是一时兴起，想斩下飞燕罢了。」'],
   ]) {
     assert.ok(!fateArt.has(key + '.webp'), 'Fixed scenes must load on demand');
     const patch = key === 'gilgamesh' ? 'eyelids.webp' : 'gate.webp';
@@ -330,6 +330,31 @@ try {
       return data.some((value,i) => value !== sample[i]);
     }, {x,y,sample});
     await sample.dispose();
+    if (key === 'assassin') {
+      // Sample the real blade and the leaf layer at fixed times, independently of RAF speed.
+      const cut = await painting.evaluate(async art => {
+        const { maples, windTime } = await import('/src/components/fate/maple.ts');
+        const canvas = document.createElement('canvas');
+        canvas.width = art.naturalWidth;
+        canvas.height = art.naturalHeight;
+        const ctx = canvas.getContext('2d', { willReadFrequently:true });
+        ctx.drawImage(art,0,0);
+        const edge = ctx.getImageData(780,514,1,1).data[0];
+        const frame = t => {
+          ctx.clearRect(0,0,canvas.width,canvas.height);
+          maples(ctx,t,windTime(t));
+        };
+        const ink = (x,y,w,h) => ctx.getImageData(x,y,w,h).data.some((v,i) => i%4 === 3 && v > 170);
+        frame(4.5);
+        const above = ink(775,452,28,32) && !ink(778,510,5,6);
+        frame(4.61);
+        const glint = ctx.getImageData(780,514,1,1).data[2];
+        frame(5.35);
+        const split = ink(650,530,100,115) && ink(825,530,120,115) && !ink(770,520,35,125);
+        return { edge, above, glint, split, still: windTime(4.25) === windTime(4.6) };
+      });
+      assert.ok(cut.edge > 170 && cut.above && cut.glint > 180 && cut.split && cut.still, JSON.stringify(cut));
+    }
     await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
     await fateMotion.click();
     await effects(false);

@@ -1,3 +1,4 @@
+import { windTime } from "./maple";
 import { portrait } from "./portrait";
 import type { Painter } from "./motion";
 
@@ -61,72 +62,6 @@ function sunDial() {
   };
 }
 
-// All three crescents cross the same point at the same instant. The bright
-// edge lasts a fraction of a second, leaving a much slower silver afterimage.
-function swallow(ctx: Context, t: number, w: number, h: number) {
-  const phase = t % 8;
-  if (phase > 2.32) return;
-  const focus = Math.min(w, h * 1.7);
-  ctx.save();
-  ctx.translate(w * .47, h * .51);
-  if (phase < .58) {
-    ctx.globalAlpha = phase / .58;
-    glint(ctx, 0, 0, 2 + phase * 12, "#e1e5ff");
-  } else {
-    const elapsed = phase - .58;
-    const reach = 1 - Math.pow(1 - Math.min(1, elapsed / .16), 3);
-    const fade = Math.pow(1 - elapsed / 1.74, 2);
-    ctx.globalAlpha = fade;
-    ctx.shadowColor = "#807bff";
-    ctx.shadowBlur = 10;
-    const length = reach * focus * .205;
-    for (const angle of [-.27, .92, -1.22]) {
-      ctx.save();
-      ctx.rotate(angle);
-      const bend = length * .2, thickness = (1.3 + 4 * fade) * focus / 1000;
-      const edge = ctx.createLinearGradient(-length, 0, length, 0);
-      edge.addColorStop(0, "#837aff00");
-      edge.addColorStop(.18, "#a9caff");
-      edge.addColorStop(.48, "#ffffff");
-      edge.addColorStop(.75, "#ddcaff");
-      edge.addColorStop(1, "#9a89ff00");
-      ctx.fillStyle = edge;
-      for (const width of [thickness, thickness * .25]) {
-        ctx.beginPath();
-        ctx.moveTo(-length, bend);
-        ctx.quadraticCurveTo(0, -bend - width, length, bend);
-        ctx.quadraticCurveTo(0, -bend + width, -length, bend);
-        ctx.fill();
-        ctx.translate(0, 2 * thickness);
-        ctx.globalAlpha = fade * .55;
-      }
-      ctx.restore();
-    }
-    ctx.globalCompositeOperation = "lighter";
-    const r = focus * .085;
-    const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, r);
-    glow.addColorStop(0, "#effaff");
-    glow.addColorStop(.17, "#789fff70");
-    glow.addColorStop(1, "#444dff00");
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = glow;
-    ctx.fillRect(-r, -r, 2 * r, 2 * r);
-    glint(ctx, 0, 0, focus * (.004 + .012 * fade), "#fff");
-  }
-  ctx.restore();
-}
-
-// Hold the air and the cloth for the instant before the three cuts, then
-// continue from the same pose. Integrate the eased speed to avoid a time jump.
-export function windTime(t: number) {
-  const phase = t % 8;
-  const start = Math.floor(t / 8) * 7.31;
-  if (phase < .15) return start + phase - phase * phase / .3;
-  if (phase < .64) return start + .075;
-  if (phase < .89) return start + .075 + (phase - .64) ** 2 / .5;
-  return start + phase - .69;
-}
-
 export function ornament(
   ctx: Context, scene: "gilgamesh" | "assassin", poem: HTMLElement, art: HTMLImageElement, signal: AbortSignal,
 ): Painter {
@@ -144,9 +79,9 @@ export function ornament(
     },
     paint(clock, w, h) {
       const t = gold ? clock : windTime(clock);
-      drawPortrait(t);
+      drawPortrait(t, clock);
       ctx.clearRect(0, 0, w, h);
-      const count = Math.min(gold ? 96 : 35, Math.ceil(w / (gold ? 12 : 32)));
+      const count = Math.min(gold ? 96 : 16, Math.ceil(w / (gold ? 12 : 32)));
       ctx.save();
       for (let i = 0; i < count; i++) {
         const seed = fraction(i * .61803), depth = .25 + fraction(i * .421);
@@ -178,7 +113,6 @@ export function ornament(
         ctx.restore();
       }
       if (dial) dial(ctx, t, cx, cy, radius);
-      else swallow(ctx, clock, w, h);
       ctx.restore();
     },
   };

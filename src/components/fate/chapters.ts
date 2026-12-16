@@ -69,9 +69,10 @@ const servants = {
   "fate-assassin": {
     key: "assassin", role: "Assassin", name: "佐佐木小次郎", latin: "Sasaki Kojirō",
     art: new URL("../../assets/fate/assassin.webp", import.meta.url).href,
-    crop: 78, byline: 17, face: "82% 0%",
-    alt: "佐佐木小次郎立于月下山门，双燕掠过樱花",
-    poem: "一念通神",
+    crop: 62, byline: 17, face: "82% 0%",
+    alt: "双燕掠过明月，佐佐木小次郎立于山门前，刀锋向上",
+    // UBW 第七集，小次郎谈及燕返。
+    poem: "一念通神\n\n「没什么了不起的。\n只是一时兴起，\n想斩下飞燕罢了。」",
   },
 } as const satisfies Record<Exclude<FateTheme, "fate-saber">, object>;
 

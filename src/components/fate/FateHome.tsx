@@ -129,8 +129,9 @@ export default function FateHome(props: { hasRecent: boolean }) {
         <h1>{entry().role}</h1>
         <div class="fate-name">{entry().latin}</div>
         <div class="fate-verse" aria-live="polite">
-          <For each={entry().poem.split("\n\n")}>{(line) => <p>{line}</p>}</For>
-          <Show when={entry().key === "assassin"}><span class="fate-seal">燕返</span></Show>
+          <For each={entry().poem.split("\n\n")}>{(line, index) => (
+            <p>{line}<Show when={entry().key === "assassin" && index() === 0}><span class="fate-seal">燕返</span></Show></p>
+          )}</For>
         </div>
       </div>
     </div>

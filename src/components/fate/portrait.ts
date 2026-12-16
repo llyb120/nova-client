@@ -1,3 +1,5 @@
+import { maples } from "./maple";
+
 // Local articulated layers. All pivots and masks are in the original 1672 × 941 painting.
 type Context = CanvasRenderingContext2D;
 type Scene = "gilgamesh" | "assassin";
@@ -133,7 +135,7 @@ export function portrait(art: HTMLImageElement, scene: Scene, signal: AbortSigna
   patch.src = scene === "gilgamesh"
     ? new URL("../../assets/fate/eyelids.webp", import.meta.url).href
     : new URL("../../assets/fate/gate.webp", import.meta.url).href;
-  let draw: ((seconds: number) => void) | undefined;
+  let draw: ((wind: number, clock: number) => void) | undefined;
   Promise.all([art.decode(), patch.decode()]).then(() => {
     if (signal.aborted) return;
     const canvas = document.createElement("canvas");
@@ -144,12 +146,11 @@ export function portrait(art: HTMLImageElement, scene: Scene, signal: AbortSigna
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const paint = scene === "gilgamesh" ? king(ctx, art, patch) : swordsman(ctx, art, patch);
-    let previous = -1;
-    draw = t => {
-      if (t === previous) return;
-      previous = t;
-      ctx.clearRect(944, 90, 728, 660);
+    draw = (t, clock) => {
+      if (scene === "assassin") ctx.clearRect(0, 0, canvas.width, canvas.height);
+      else ctx.clearRect(944, 90, 728, 660);
       paint(t);
+      if (scene === "assassin") maples(ctx, clock, t);
     };
     art.after(canvas);
     signal.addEventListener("abort", () => {
@@ -160,5 +161,5 @@ export function portrait(art: HTMLImageElement, scene: Scene, signal: AbortSigna
   }).catch(error => {
     if (!signal.aborted) console.warn("Fate portrait unavailable", error);
   });
-  return (t: number) => draw?.(t);
+  return (t: number, clock: number) => draw?.(t, clock);
 }

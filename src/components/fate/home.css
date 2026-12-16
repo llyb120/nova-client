@@ -333,7 +333,7 @@
   45%, 100% { background-position: -15% 50%, center; }
 }
 .fate-home[data-scene="assassin"] :is(.fate-art, .fate-portrait) {
-  object-position: 67% 18%;
+  object-position: 42% 18%;
 }
 .fate-home[data-scene="assassin"] .fate-veil {
   background: linear-gradient(90deg, #0a0d24a1, #14162d38 29%, transparent 52%);
@@ -352,14 +352,20 @@
   clip-path: none;
   box-shadow: inset -.049em -.026em #e4e4ff, 1px 2px 8px #979dff44;
 }
-[data-scene="assassin"] .fate-verse {
+[data-scene="assassin"] .fate-verse p:first-child {
   display: flex;
+  justify-content: center;
   align-items: center;
-  gap: .55em;
-  font: 500 2.24em/1.5 "Kaiti SC", KaiTi, STKaiti, var(--fate-serif);
-  letter-spacing: .32em;
-  text-indent: .32em;
+  gap: .4em;
+  font: 500 1.95em/1.35 "Kaiti SC", KaiTi, STKaiti, var(--fate-serif);
+  letter-spacing: .24em;
+  text-indent: .24em;
   text-shadow: 0 0 18px #bdcdff85, 0 2px 6px #00051c;
+}
+[data-scene="assassin"] .fate-verse p + p {
+  color: #edeaff;
+  letter-spacing: .1em;
+  text-shadow: 0 1px 6px #05081e, 0 0 16px #060922;
 }
 .fate-seal {
   writing-mode: vertical-rl;
@@ -520,6 +526,9 @@
     top: 0;
     height: 100%;
     padding-top: 39px;
+  }
+  .fate-home[data-scene="assassin"] .fate-poem {
+    width: 39%;
   }
 }
 
