@@ -86,6 +86,7 @@ export default function FateHome(props: { hasRecent: boolean }) {
           class="fate-art"
           alt={entry().alt}
           src={entry().art}
+          decoding="sync"
           draggable={false}
           onLoad={() => measure?.()}
         />

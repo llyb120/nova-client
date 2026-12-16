@@ -318,17 +318,28 @@ export const [state, setState] = createStore<AppStore>({
   codexQuotaErrorByAccount: {},
 });
 
+// 写入期间只保留最后一次选择，旧的 settings:changed 仍可同步其他偏好但不回写过期主题。
+let pendingTheme: ThemePref | undefined;
+
 /**
  * 把主题持久化到后端 settings.json：localStorage 在 WebView2 里是惰性落盘，
  * 自更新重启/异常退出可能丢失最近一次写入（表现为「主题有时没保存」）。
  * 后端 settings.json 由 Rust 同步写盘，作为可靠的真相来源。
  * 只发 patch：整份 setSettings 会跑设置校验/热键重注册，并可能用旧快照盖回其他字段。
  */
-function persistThemeToBackend(theme: ThemePref) {
-  void api.patchUiPreferences({ theme }).catch(error => {
-    // 不回写 state.settings.theme：等后端返回值或 settings:changed，避免 UI 与磁盘不一致。
-    showToast(`保存主题失败：${String(error)}`);
-  });
+async function persistThemeToBackend(theme: ThemePref) {
+  const writing = pendingTheme !== undefined;
+  pendingTheme = theme;
+  if (writing) return;
+  while (pendingTheme !== undefined) {
+    const saving: ThemePref = pendingTheme;
+    try {
+      await api.patchUiPreferences({ theme: saving });
+    } catch (error) {
+      if (pendingTheme === saving) showToast(`保存主题失败：${String(error)}`);
+    }
+    if (pendingTheme === saving) pendingTheme = undefined;
+  }
 }
 
 /** 只改本地：localStorage + DOM + store，不碰后端。 */
@@ -375,7 +386,7 @@ export function setTheme(theme: ThemePref) {
   const effective: ThemePref =
     !canAccessTheme(theme, state.settings?.relayToken) ? "ink-dark" : theme;
   applyThemeLocal(effective);
-  persistThemeToBackend(effective);
+  void persistThemeToBackend(effective);
 }
 
 export interface PaneThreadView {
@@ -4262,9 +4273,10 @@ function applySettingsFromBackend(settings: Settings) {
   const favorites = Array.isArray(settings.modelFavorites) ? settings.modelFavorites : [];
   setModelFavoriteIds(favorites);
   try { localStorage.setItem(MODEL_FAVORITES_KEY, JSON.stringify(favorites)); } catch { /* 存储不可用。 */ }
-  if (isThemePref(settings.theme)) {
+  const selected = pendingTheme ?? settings.theme;
+  if (isThemePref(selected)) {
     // 专属主题可见性同样按当前 token 兜底，避免对端主题在无权时生效。
-    const safeTheme: ThemePref = canAccessTheme(settings.theme, settings.relayToken) ? settings.theme : "ink-dark";
+    const safeTheme: ThemePref = canAccessTheme(selected, settings.relayToken) ? selected : "ink-dark";
     if (safeTheme !== state.theme) applyThemeLocal(safeTheme);
   }
   if (settings.workspaceLayout) applyWorkspaceLayoutFromBackend(settings.workspaceLayout);
@@ -4361,17 +4373,13 @@ export async function initStore() {
       const isDefault = local.widthRatio === null && local.minimap && local.softWrap && local.mode === "files";
       if (!isDefault) void api.patchUiPreferences({ workspaceLayout: local }).catch(() => {});
     }
-    const targetTheme: ThemePref = isThemePref(resolvedSettings.theme)
-      ? resolvedSettings.theme
-      : state.theme;
+    const targetTheme = pendingTheme ?? (isThemePref(resolvedSettings.theme) ? resolvedSettings.theme : state.theme);
     const safeTheme: ThemePref = canAccessTheme(targetTheme, resolvedSettings.relayToken)
       ? targetTheme
       : "ink-dark";
-    if (safeTheme !== state.theme || (isThemePref(resolvedSettings.theme) && safeTheme !== resolvedSettings.theme)) {
-      applyThemeLocal(safeTheme);
-      // 主题被专属可见性降级时还要把降级结果写回后端，否则下次启动仍是非法主题。
-      if (isThemePref(resolvedSettings.theme) && safeTheme !== resolvedSettings.theme) persistThemeToBackend(safeTheme);
-    }
+    if (safeTheme !== state.theme) applyThemeLocal(safeTheme);
+    // 只有专属可见性降级才需写回，旧的启动快照不能覆盖正在保存的主题。
+    if (safeTheme !== targetTheme && isThemePref(resolvedSettings.theme)) void persistThemeToBackend(safeTheme);
     syncSimpleModeServerScenes(state.modelOptions.lyra);
     void ensureModelOptions(initialAgent);
     return { settings: resolvedSettings, initialAgent };
@@ -5079,7 +5087,7 @@ export async function initStore() {
   // 把当前 localStorage 里的偏好迁移上去，使其成为可靠真相来源。
   // Starlink 下绝不迁移：A 机首次连接时带着默认 "ink-dark"，会把目标机主题盖掉。
   if (!isThemePref(settings.theme) && !isStarlinkActive()) {
-    persistThemeToBackend(state.theme);
+    void persistThemeToBackend(state.theme);
   }
 
   // 团队/漫游：settings 一就绪就立刻刷新中转状态并读取本地 presence 缓存；

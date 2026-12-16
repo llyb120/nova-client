@@ -423,10 +423,21 @@ try {
     }, [x, y]);
     await fateMotion.click();
     await effects(true);
-    const portraitCheck = await page.evaluate(() => window.portraitCheck);
+    const portraitCheck = await page.evaluate(() => {
+      const weather = document.querySelector('.fate-weather');
+      const wCtx = weather?.getContext('2d');
+      const wCs = weather ? getComputedStyle(weather) : null;
+      return {
+        ...window.portraitCheck,
+        weatherCpu: !!wCtx?.getContextAttributes?.().willReadFrequently,
+        weatherMask: wCs?.maskImage || wCs?.webkitMaskImage || '',
+      };
+    });
     assert.equal(portraitCheck?.willReadFrequently, true, key + ' portrait canvas must stay CPU-backed (willReadFrequently)');
     assert.equal(portraitCheck?.paintedOnAttach, true, key + ' must attach a painted frame');
     assert.ok(!/intersect/i.test(portraitCheck?.maskComposite ?? ''), key + ' portrait canvas must not trigger mask-composite: intersect');
+    assert.equal(portraitCheck?.weatherCpu, true, key + ' weather canvas must stay CPU-backed (willReadFrequently)');
+    assert.equal(portraitCheck?.weatherMask, 'none', key + ' weather canvas must not trigger a CSS mask RenderPass');
     await page.emulateMedia({reducedMotion:'reduce'});
     await effects(false);
     assert.equal(await page.locator('.fate-poem h1').evaluate(el=>el.getAnimations().length), 0);
@@ -455,10 +466,14 @@ try {
     await page.evaluate(()=>window.test.setHome(false));
     await page.locator('.fate-banner').waitFor();
     assert.equal(await body.count(),0);
+    assert.equal(await page.locator('.fate-banner canvas').evaluate(el => !!el.getContext('2d')?.getContextAttributes?.().willReadFrequently), true, key + ' banner canvas must stay CPU-backed');
     assert.equal(await page.locator('.fate-banner small').textContent(), role + '  ⁄  ' + name);
     assert.ok(await page.locator('.fate-banner').evaluate((el,k) => el.style.backgroundImage.includes(k + '.webp'), key));
     await shot(key+'-chat');
-    await page.evaluate(()=>window.test.setHome(true));
+    assert.equal(await page.evaluate(expected => {
+      window.test.setHome(true);
+      return document.querySelector('.fate-home')?.dataset.scene === expected;
+    }, key), true, key + ' FateHome must mount synchronously when opening a new session');
   }
   await page.reload({waitUntil:'domcontentloaded'});
   await theme('fate-assassin');
@@ -760,6 +775,53 @@ try {
   assert.equal(await stage.count(),0);
   assert.deepEqual(await chatLayout(), originalChat);
   assert.equal(await audioCount(),beforeSound);
+
+  // Hold native replies so an earlier theme's settings:changed arrives after another choice.
+  await page.evaluate(() => window.test.setHome(true));
+  await page.locator('.home').waitFor();
+  await page.evaluate(async () => {
+    const {initStore, setTheme, state} = await import('/src/store.ts');
+    const ipc = window.__TAURI_INTERNALS__, invoke = ipc.invoke;
+    const callbacks = [];
+    ipc.transformCallback = fn => callbacks.push(fn) - 1;
+    window.writes = [];
+    ipc.invoke = async (cmd, args) => {
+      if (cmd === 'plugin:event|listen' && args.event === 'settings:changed') {
+        window.pushSettings = theme => callbacks[args.handler]({payload: {
+          ...state.settings, theme, modelFavorites: [], autoMode: true,
+        }});
+      }
+      if (cmd === 'get_settings') return new Promise(() => {});
+      if (cmd === 'patch_ui_preferences' && args.patch.theme) {
+        return new Promise(resolve => window.writes.push({theme: args.patch.theme, resolve}));
+      }
+      return invoke(cmd, args);
+    };
+    window.test.selectTheme = setTheme;
+    window.test.autoMode = () => state.settings.autoMode;
+    void initStore();
+  });
+  await page.waitForFunction(() => !!window.pushSettings);
+  await page.evaluate(() => {
+    window.test.selectTheme('fate-saber');
+    window.test.selectTheme('fate-gilgamesh');
+    window.test.selectTheme('fate-assassin');
+  });
+  await theme('fate-assassin');
+  await page.evaluate(() => {
+    window.pushSettings('fate-saber');
+    window.writes[0].resolve();
+  });
+  await page.waitForFunction(() => window.writes.length >= 2);
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'fate-assassin');
+  assert.equal(await page.evaluate(() => window.test.autoMode()), true, 'Other settings must still sync');
+  assert.deepEqual(await page.evaluate(() => window.writes.map(w => w.theme)), ['fate-saber','fate-assassin']);
+  await page.evaluate(() => {
+    window.pushSettings('fate-assassin');
+    window.writes[1].resolve();
+  });
+  await page.evaluate(() => window.pushSettings('fate-archer'));
+  await theme('fate-archer');
   assert.deepEqual(errors,[]);
   console.log('Theme series, native home layout, divergence, audio, draft and preference checks passed.');
 } finally {

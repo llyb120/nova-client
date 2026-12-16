@@ -66,7 +66,7 @@ import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
 import { TypewriterText } from "./TypewriterText";
 
-const FateHome = lazy(() => import("./fate/FateHome"));
+import FateHome from "./fate/FateHome";
 const Shinjuku = lazy(() => import("./shinjuku/Shinjuku"));
 
 const LAST_NEW_THREAD_PROJECT_KEY = "fd:lastNewThreadProject";
@@ -947,7 +947,7 @@ export function HomeView() {
   return (
     <main class="home">
       <Show when={isSteinsTheme(state.theme)}><SteinsArt /></Show>
-      <Show when={isFateTheme(state.theme)}><Loading><FateHome hasRecent={recent().length > 0} /></Loading></Show>
+      <Show when={isFateTheme(state.theme)}><FateHome hasRecent={recent().length > 0} /></Show>
       <div class="home-center">
         <Show when={state.theme === "shinjuku"}>
           <Loading>

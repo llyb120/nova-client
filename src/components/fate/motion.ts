@@ -48,15 +48,38 @@ export function animate(
     seconds = 0,
     width = 0,
     height = 0,
+    dpr = 1,
     awake = true,
     quiet = false;
   let timer: number | undefined, painter: Painter | undefined;
-  const ctx = canvas.getContext("2d");
+  let fadeBottom = false;
+  let fadeGradient: CanvasGradient | null = null;
+  // Keep 2D weather/banner canvases CPU-backed so Windows WebView2 / Intel D3D11
+  // never promotes an offscreen GPU canvas RenderPass (which triggers
+  // SkiaOutputSurfaceImpl::BeginPaintRenderPass CHECK(!current_paint_) GPU crashes).
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   const duration = document.documentElement.dataset.theme === "fate-archer" ? 2050 : 2950;
   let start = performance.now();
   const clear = () => ctx?.clearRect(0, 0, width, height);
   function canRun() {
-    return Boolean(painter && !signal.aborted && !document.hidden && awake && !quiet && width && height);
+    return Boolean(painter && ctx && !ctx.isContextLost?.() && !signal.aborted && !document.hidden && awake && !quiet && width && height);
+  }
+  function renderFrame() {
+    if (!painter || !ctx || ctx.isContextLost?.()) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    painter.paint(seconds, width, height);
+    if (fadeGradient) {
+      const y0 = height * 0.76;
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.beginPath();
+      ctx.rect(0, y0, width, height - y0);
+      ctx.clip();
+      ctx.globalCompositeOperation = "destination-in";
+      ctx.fillStyle = fadeGradient;
+      ctx.fillRect(0, y0, width, height - y0);
+      ctx.restore();
+    }
   }
   function pause() {
     if (frame) cancelAnimationFrame(frame);
@@ -76,14 +99,14 @@ export function animate(
     if (!previous || now - previous >= (chat && now - start > duration ? 48 : 32)) {
       if (previous) seconds += Math.min((now - previous) / 1000, 0.125);
       previous = now;
-      painter?.paint(seconds, width, height);
+      renderFrame();
     }
     sync();
   }
   function measure() {
     width = canvas.clientWidth;
     height = canvas.clientHeight;
-    const dpr = Math.min(devicePixelRatio, chat ? 1.65 : 2);
+    dpr = Math.min(devicePixelRatio, chat ? 1.65 : 2);
     const w = Math.round(width * dpr),
       h = Math.round(height * dpr);
     const resized = canvas.width !== w || canvas.height !== h;
@@ -92,8 +115,19 @@ export function animate(
       canvas.height = h;
       ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+    const nextFade = !chat && height > 0 && getComputedStyle(canvas).getPropertyValue("--fate-weather-fade").trim() !== "0";
+    const fadeChanged = nextFade !== fadeBottom;
+    fadeBottom = nextFade;
+    if (fadeBottom && ctx) {
+      const g = ctx.createLinearGradient(0, height * 0.76, 0, height);
+      g.addColorStop(0, "#000");
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      fadeGradient = g;
+    } else {
+      fadeGradient = null;
+    }
     painter?.layout?.();
-    if (resized && canRun()) painter!.paint(seconds, width, height);
+    if ((resized || fadeChanged) && canRun()) renderFrame();
     sync();
   }
   function silent() {
@@ -123,6 +157,7 @@ export function animate(
   if (mode !== "off" && ctx) {
     resize.observe(canvas);
     visibility.observe(canvas);
+    canvas.addEventListener("contextlost", pause, { signal });
     document.addEventListener("visibilitychange", sync, { signal });
     if (chat) {
       scope.addEventListener("wheel", silent, { signal, passive: true });
