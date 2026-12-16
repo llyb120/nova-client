@@ -366,8 +366,30 @@ try {
     await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
     await fateMotion.click();
     await effects(false);
+    // Inspect the portrait layer right as it joins the DOM: must be CPU-backed, already painted, and without dual-mask intersect.
+    await page.evaluate(([x, y]) => {
+      const film = document.querySelector('.fate-film');
+      window.portraitCheck = null;
+      const observer = new MutationObserver(() => {
+        const layer = film.querySelector('.fate-portrait');
+        if (!layer) return;
+        observer.disconnect();
+        const ctx = layer.getContext('2d');
+        const cs = getComputedStyle(layer);
+        window.portraitCheck = {
+          willReadFrequently: !!ctx.getContextAttributes?.().willReadFrequently,
+          paintedOnAttach: ctx.getImageData(x, y, 16, 16).data.some(Boolean),
+          maskComposite: cs.maskComposite || cs.webkitMaskComposite || '',
+        };
+      });
+      observer.observe(film, { childList: true });
+    }, [x, y]);
     await fateMotion.click();
     await effects(true);
+    const portraitCheck = await page.evaluate(() => window.portraitCheck);
+    assert.equal(portraitCheck?.willReadFrequently, true, key + ' portrait canvas must stay CPU-backed (willReadFrequently)');
+    assert.equal(portraitCheck?.paintedOnAttach, true, key + ' must attach a painted frame');
+    assert.ok(!/intersect/i.test(portraitCheck?.maskComposite ?? ''), key + ' portrait canvas must not trigger mask-composite: intersect');
     await page.emulateMedia({reducedMotion:'reduce'});
     await effects(false);
     assert.equal(await page.locator('.fate-poem h1').evaluate(el=>el.getAnimations().length), 0);

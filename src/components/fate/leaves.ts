@@ -51,6 +51,11 @@ export async function createLeaves() {
   texture.src = new URL("../../assets/fate/leaf.webp", import.meta.url).href;
   await texture.decode();
   const { naturalWidth: w, naturalHeight: h } = texture;
+  // Pre-bake into a CPU canvas so the animation loop never crosses GPU/CPU boundaries.
+  const sprite = document.createElement("canvas");
+  sprite.width = w;
+  sprite.height = h;
+  sprite.getContext("2d", { willReadFrequently: true })?.drawImage(texture, 0, 0);
 
   // Project the two sides of the slightly folded leaf around its central vein.
   // The two fragments keep their own part of this same texture after contact.
@@ -66,7 +71,7 @@ export async function createLeaves() {
       ctx.save();
       ctx.transform(cos(roll), sin(pitch) * sin(roll), 0, cos(pitch), 0, 0);
       ctx.globalAlpha *= .76 + .24 * cos(roll - .33);
-      ctx.drawImage(texture, left, top, width, height, left - 47, top - h / 2, width, height);
+      ctx.drawImage(sprite, left, top, width, height, left - 47, top - h / 2, width, height);
       ctx.restore();
     }
   }
@@ -94,9 +99,10 @@ export async function createLeaves() {
       const flutter = (3.5 + side * .66) * drift;
       const travel = side * (38 * part * part + 17 * drift) + 19 * sin(flutter) * part + 12 * age;
       const drop = 85 * age + 19 * age * age + part * (side * 10 + 7 * sin(flutter));
+      const ly = y - 10 + drop;
       ctx.save();
-      if (side < 0) ctx.clip(behind, "evenodd");
-      ctx.translate(x + travel, y - 10 + drop);
+      if (side < 0 && ly > 510 && ly < 660) ctx.clip(behind, "evenodd");
+      ctx.translate(x + travel, ly);
       ctx.rotate(tilt + side * (1.2 * drift + .55 * sin(flutter)) * part);
       ctx.globalAlpha = clamp((cycle - contact - age) / .65);
       leaf(ctx, size, side * 1.2 * sin(flutter) * part, .55 * sin(flutter * .73), side);
@@ -108,9 +114,10 @@ export async function createLeaves() {
   return (ctx: Context, clock: number, wind: number) => {
     for (const [i, start] of [1050, 1500, 536].entries()) {
       const p = (wind / 7.6 + i / 3) % 1;
+      const ly = p * 1030 - 45;
       ctx.save();
-      if (i === 2) ctx.clip(behind, "evenodd");
-      ctx.translate(start + 74 * sin(12 * p + i) - 39 * p, p * 1030 - 45);
+      if (i === 2 && ly > 520 && ly < 640) ctx.clip(behind, "evenodd");
+      ctx.translate(start + 74 * sin(12 * p + i) - 39 * p, ly);
       ctx.rotate(7 * p + sin(16 * p + i));
       ctx.globalAlpha = .66 - .09 * i;
       leaf(ctx, 20 + 4 * i, 1.22 * cos(18 * p + i), .45 * sin(21 * p));
