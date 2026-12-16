@@ -1,11 +1,12 @@
+import type { FateScene } from "./chapters";
+
 const tau = Math.PI * 2,
   mod = (v: number, m: number) => ((v % m) + m) % m;
 export function drawHeader(
   c: CanvasRenderingContext2D,
   w: number,
   h: number,
-  scene: number,
-  chapter: number,
+  scene: FateScene["key"],
   clock: number,
   p: number,
 ) {
@@ -13,6 +14,8 @@ export function drawHeader(
   if (!w || !h) return;
   const burst = Math.min(1, p * 7) * Math.min(1, (1 - p) * 2.35);
   const level = 0.55 + burst * 0.45;
+  const red = scene === "archer";
+  const moon = scene === "assassin";
   const t = clock;
   c.save();
   const count = w < 520 ? 23 : 41;
@@ -23,23 +26,23 @@ export function drawHeader(
     const life = mod(k * 0.277 + t * 0.19, 1);
     const z = 0.35 + 0.65 * v;
     c.save();
-    if (scene === 0) {
+    if (!red) {
       const x = mod(v * w - 28 * speed * t + Math.sin(t + v * 12) * 18, w * 0.7) + w * 0.31;
       const y = mod(f * h + speed * 17 * t + 12 * Math.sin(v * 14 + t * 1.4), h + 18) - 9;
       c.translate(x, y);
       c.globalAlpha = level * (0.25 + 0.7 * Math.sin(life * Math.PI));
-      if (k % 3 === 0 && (chapter === 4 || chapter === 2)) {
+      if (k % 3 === 0 && (scene === "avalon" || scene === "camlann" || moon)) {
         c.rotate(t * speed + f * 16);
         c.scale(z * (w < 600 ? 5 : 8), z * 6 * Math.cos(t + k));
-        c.fillStyle = chapter === 2 ? "#d98942" : k % 2 ? "#ffefde" : "#fff9fe";
+        c.fillStyle = scene === "camlann" ? "#d98942" : moon ? "#f0caff" : k % 2 ? "#ffefde" : "#fff9fe";
         c.beginPath();
         c.moveTo(-1, 0);
         c.quadraticCurveTo(0.22, -1.05, 1, 0);
         c.quadraticCurveTo(0.55, 0.81, -1, 0);
         c.fill();
       } else {
-        c.fillStyle = k % 2 ? "#fffef6" : chapter === 3 ? "#91e8ff" : "#ffda73";
-        c.shadowColor = "#e6ab35";
+        c.fillStyle = k % 2 ? "#fffef6" : scene === "excalibur" ? "#91e8ff" : moon ? "#b6ceff" : "#ffda73";
+        c.shadowColor = moon ? "#9588ff" : "#e6ab35";
         c.shadowBlur = 5;
         if (k % 5 === 0) {
           c.beginPath();
@@ -85,10 +88,10 @@ export function drawHeader(
     const dx = w * (0.27 + 0.81 * (1 - Math.pow(1 - p, 2.1)));
     const g = c.createLinearGradient(dx - w * 0.43, 0, dx, 0);
     g.addColorStop(0, "#fff00000");
-    g.addColorStop(0.85, scene ? "#ff673a" : "#ffd352");
-    g.addColorStop(1, "#fff6d3");
+    g.addColorStop(0.85, red ? "#ff673a" : moon ? "#adabff" : "#ffd352");
+    g.addColorStop(1, moon ? "#f6fcff" : "#fff6d3");
     c.globalAlpha = burst;
-    c.shadowColor = scene ? "#ff4220" : "#ffbc3d";
+    c.shadowColor = red ? "#ff4220" : moon ? "#9b87ff" : "#ffbc3d";
     c.shadowBlur = 6;
     c.fillStyle = g;
     c.fillRect(dx - w * 0.43, h - 4, w * 0.43, 1.6);

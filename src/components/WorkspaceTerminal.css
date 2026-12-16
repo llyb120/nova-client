@@ -67,6 +67,12 @@
 :root[data-theme="fate-archer"] .workspace-terminal-surface {
   --term-bg:#151014; --term-surface-bg:rgba(21, 16, 20, 0.94); --term-fg:#fff3df; --term-ime-bg:#42272a;
 }
+:root[data-theme="fate-gilgamesh"] .workspace-terminal-surface {
+  --term-bg:#170f09; --term-surface-bg:rgba(23, 15, 9, 0.94); --term-fg:#fff3d6; --term-ime-bg:#402d18;
+}
+:root[data-theme="fate-assassin"] .workspace-terminal-surface {
+  --term-bg:#101225; --term-surface-bg:rgba(16, 18, 37, 0.94); --term-fg:#f2f1ff; --term-ime-bg:#2a294c;
+}
 :root[data-theme="shinjuku"] .workspace-terminal-surface {
   --term-bg:#0b0d15; --term-surface-bg:rgba(11, 13, 21, 0.86); --term-fg:#f4f3fa; --term-ime-bg:#232e45;
 }

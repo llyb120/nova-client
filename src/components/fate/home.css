@@ -248,6 +248,140 @@
 [data-scene="archer"] .fate-verse p:last-child {
   color: #ffd6bb;
 }
+/* 同职阶的红、金 Archer 同时可选。王冠与金字在所有底色上都保留。 */
+.fate-home {
+  --gilt: linear-gradient(172deg, #fff3bc 10%, #f1b84c 32%, #fff6bf 46%, #d9912d 54%, #ffe997 72%, #f9c052 88%);
+}
+.fate-controls .home-theme-picker button[data-choice="fate-gilgamesh"] {
+  color: #e9b957;
+}
+:root[data-theme="fate-saber"] .fate-home {
+  --gilt: linear-gradient(170deg, #69400a 10%, #995907 42%, #764208 57%, #9d660f);
+}
+:root[data-theme="fate-saber"] .home-theme-picker [data-choice="fate-gilgamesh"] {
+  color: #955409;
+}
+.fate-controls [data-choice="fate-gilgamesh"] span {
+  font-weight: 700;
+  color: transparent;
+  background: var(--gilt) text;
+}
+:root[data-theme="fate-gilgamesh"] .home-theme-picker button[aria-pressed="true"] {
+  background: linear-gradient(110deg, #68350d, #3a1d0c 58%, #663614);
+  box-shadow: inset 0 0 0 1px #cd902f, inset 0 1px 4px #ffe08d5e;
+}
+.fate-home[data-scene="gilgamesh"] .fate-art {
+  object-position: 60% 26%;
+}
+.fate-home[data-scene="gilgamesh"] .fate-veil {
+  background: linear-gradient(90deg, #190e05a6, #23110380 24%, transparent 49%);
+}
+[data-scene="gilgamesh"] .fate-poem {
+  letter-spacing: .1em;
+  color: #fff0c8;
+}
+[data-scene="gilgamesh"] .fate-poem h1 {
+  padding: 0 .05em .06em;
+  margin-bottom: 0;
+  font-weight: 500;
+  letter-spacing: -.05em;
+  background:
+    linear-gradient(115deg, transparent 40%, #fffce5 50%, transparent 60%) 115% 50% / 340% 100% no-repeat,
+    var(--gilt);
+  background-clip: text;
+  color: transparent;
+  text-shadow: none;
+  filter: drop-shadow(0 2px 0 #763909) drop-shadow(0 0 13px #f3a62d54);
+}
+[data-scene="gilgamesh"] .fate-name {
+  letter-spacing: .42em;
+  text-indent: .42em;
+}
+[data-scene="gilgamesh"] .fate-verse p + p {
+  position: relative;
+  padding-top: 2.2cqh;
+  font-size: 1.19em;
+  font-weight: 700;
+  color: #ffdc85;
+  text-shadow: 0 2px 4px #180700, 0 0 16px #e990304d;
+}
+[data-scene="gilgamesh"] .fate-verse p + p:before,
+[data-scene="gilgamesh"] .fate-verse p + p:after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 90%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, #edbf63 38%, transparent 48% 52%, #edbf63 62%, transparent);
+}
+[data-scene="gilgamesh"] .fate-verse p + p:after {
+  width: .36em;
+  height: .36em;
+  transform: translate(-50%, -50%) rotate(45deg);
+  background: #fff2a7;
+  box-shadow: 0 0 0 2px #5c2c07, 0 0 0 3px #d2922d, 0 0 12px #ffae31;
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-scene="gilgamesh"][data-motion="on"] .fate-poem h1 {
+    animation: fate-gild 7s ease-in-out infinite;
+  }
+}
+@keyframes fate-gild {
+  0%, 12% { background-position: 115% 50%, center; }
+  45%, 100% { background-position: -15% 50%, center; }
+}
+.fate-home[data-scene="assassin"] .fate-art {
+  object-position: 67% 18%;
+}
+.fate-home[data-scene="assassin"] .fate-veil {
+  background: linear-gradient(90deg, #0a0d24a1, #14162d38 29%, transparent 52%);
+}
+[data-scene="assassin"] .fate-poem h1 {
+  font-size: min(8.1cqw, 16cqh);
+  letter-spacing: -.045em;
+  color: #faf8ff;
+  text-shadow: 0 1px 4px #141837, 0 0 25px #9cafff66;
+}
+[data-scene="assassin"] .fate-poem h1:after {
+  width: .23em;
+  height: .23em;
+  border-radius: 50%;
+  background: none;
+  clip-path: none;
+  box-shadow: inset -.049em -.026em #e4e4ff, 1px 2px 8px #979dff44;
+}
+[data-scene="assassin"] .fate-verse {
+  display: flex;
+  align-items: center;
+  gap: .55em;
+  font: 500 2.24em/1.5 "Kaiti SC", KaiTi, STKaiti, var(--fate-serif);
+  letter-spacing: .32em;
+  text-indent: .32em;
+  text-shadow: 0 0 18px #bdcdff85, 0 2px 6px #00051c;
+}
+.fate-seal {
+  writing-mode: vertical-rl;
+  font-size: .35em;
+  line-height: 1.4;
+  letter-spacing: .09em;
+  text-indent: 0;
+  padding: .12em 0;
+  border-radius: 2px;
+  border: 1px solid #ffada8;
+  color: #ffdfd8;
+  background: #8b2530;
+  box-shadow: inset 0 0 0 1px #741523, 0 2px 5px #090e28;
+  text-shadow: none;
+}
+@media (forced-colors: active) {
+  .fate-controls [data-choice="fate-gilgamesh"] span,
+  [data-scene="gilgamesh"] .fate-poem h1 {
+    color: CanvasText;
+    filter: none;
+  }
+}
 .home:has(.fate-gallery) .home-center,
 .fate-gallery :is(.fate-poem, .fate-veil, .fate-controls > *:not(.fate-expand)) {
   display: none;
@@ -277,7 +411,7 @@
   .fate-kicker:after {
     width: 2em;
   }
-  .fate-controls .home-theme-picker svg {
+  .fate-controls .home-theme-picker button:not([data-choice="fate-gilgamesh"]) svg {
     display: none;
   }
 }
@@ -301,7 +435,7 @@
     line-height: 1.45;
     font-size: clamp(12px, 2.15cqh, 19px);
   }
-  .fate-poem h1 {
+  .fate-home .fate-poem h1 {
     font-size: 7cqh;
   }
   .fate-verse {
@@ -309,6 +443,18 @@
   }
   .fate-verse p + p {
     margin-top: 1cqh;
+  }
+}
+/* Keep the gilded dial around the verse below the art in tall windows. */
+@container painting (max-aspect-ratio: 6/5) and (min-height: 336px) {
+  .fate-home[data-scene="gilgamesh"]:not(.fate-gallery) .fate-film {
+    inset: 0;
+  }
+  .fate-home[data-scene="gilgamesh"]:not(.fate-gallery) .fate-art {
+    height: 53%;
+  }
+  .fate-home[data-scene="gilgamesh"] .fate-weather {
+    mask: none;
   }
 }
 @container painting (max-height:440px) {
@@ -341,6 +487,14 @@
     justify-content: safe center;
   }
 }
+@container painting (max-width:610px) {
+  .fate-controls .home-theme-picker button {
+    padding: 5px 7px;
+  }
+  .fate-controls > button {
+    padding: 0 7px;
+  }
+}
 @container painting (max-width:510px) {
   .fate-controls {
     top: 6px;
@@ -366,5 +520,18 @@
     top: 0;
     height: 100%;
     padding-top: 39px;
+  }
+}
+
+@container painting (max-width:410px) {
+  .fate-controls {
+    right: 4px;
+    flex-wrap: wrap;
+  }
+  .fate-controls .home-theme-picker {
+    flex-wrap: nowrap;
+  }
+  .fate-controls .home-theme-picker button {
+    padding: 4px;
   }
 }

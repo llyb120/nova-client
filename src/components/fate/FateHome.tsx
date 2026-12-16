@@ -1,7 +1,7 @@
-import { createEffect, createSignal, For, Show, onSettled } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, onSettled } from "solid-js";
 import { state } from "../../store";
 import { HomeThemePicker } from "../ThemePicker";
-import { chapters, archerPoem, paintings, crops } from "./chapters";
+import { fateScene } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
 import "./home.css";
 
@@ -9,11 +9,9 @@ export default function FateHome(props: { hasRecent: boolean }) {
   const [gallery, setGallery] = createSignal(false);
   const [recent, setRecent] = createSignal(false);
   const mode = useMode();
-  const red = () => state.theme === "fate-archer";
-  const index = () => (red() ? 5 : (state.fateChapter ?? 0));
-  const entry = () =>
-    chapters[index()] ?? { key: "archer", latin: "Emiya", alt: "无限剑制，迎风而立的红色背影", poem: archerPoem };
-  let film!: HTMLDivElement, art!: HTMLImageElement, canvas!: HTMLCanvasElement;
+  const entry = createMemo(() => fateScene(state.theme, state.fateChapter));
+  let film!: HTMLDivElement, art!: HTMLImageElement, canvas!: HTMLCanvasElement, poem!: HTMLDivElement;
+  const ornamentScene = () => entry().key === "gilgamesh" || entry().key === "assassin";
   let measure: (() => void) | undefined;
   onSettled(() => {
     const key = (e: KeyboardEvent) => {
@@ -26,12 +24,16 @@ export default function FateHome(props: { hasRecent: boolean }) {
     return () => window.removeEventListener("keydown", key);
   });
   createEffect(
-    () => [index(), mode()] as const,
-    ([chapter, setting]) => {
+    () => [entry(), ornamentScene() && gallery() ? "off" : mode()] as const,
+    ([scene, setting]) => {
       const animation = animate(canvas, false, setting, async (ctx, signal) => {
+        if (scene.key === "gilgamesh" || scene.key === "assassin") {
+          const { ornament } = await import("./ornament");
+          return ornament(ctx, scene.key, poem);
+        }
         const plane = { x: 0, y: 0, w: 0, h: 0, scale: 0 };
-        const wind = chapter === 5 ? await import("./archer") : null;
-        const weather = chapter === 5 ? null : await import("./saber");
+        const wind = scene.key === "archer" ? await import("./archer") : null;
+        const weather = wind ? null : await import("./saber");
         if (signal.aborted) return { paint() {} };
         const cloth = wind?.createWind(film, art, ctx, plane, signal);
         function layout() {
@@ -55,11 +57,11 @@ export default function FateHome(props: { hasRecent: boolean }) {
             ctx.clearRect(0, 0, w, h);
             if (!plane.scale) return;
             if (cloth) cloth.paint(t, w, h);
-            else weather?.paintSaber(ctx, plane, chapter, t);
+            else if ("chapter" in scene) weather?.paintSaber(ctx, plane, scene.chapter, t);
           },
         };
       });
-      measure = animation.measure;
+      measure = setting === "on" ? animation.measure : undefined;
       return () => {
         measure = undefined;
         animation.dispose();
@@ -74,14 +76,15 @@ export default function FateHome(props: { hasRecent: boolean }) {
     <div
       class={["fate-home", { "fate-gallery": gallery() }]}
       data-scene={entry().key}
-      style={{ "--crop": (crops[index()] ?? 83) + "%" }}
+      data-motion={mode()}
+      style={{ "--crop": entry().crop + "%" }}
     >
       <div ref={film} class="fate-film">
         <img
           ref={art}
           class="fate-art"
           alt={entry().alt}
-          src={paintings[index()]}
+          src={entry().art}
           draggable={false}
           onLoad={() => measure?.()}
         />
@@ -120,12 +123,13 @@ export default function FateHome(props: { hasRecent: boolean }) {
           </svg>
         </button>
       </div>
-      <div class="fate-poem">
+      <div ref={poem} class="fate-poem">
         <div class="fate-kicker">Fate/stay night</div>
-        <h1>{red() ? "Archer" : "Saber"}</h1>
+        <h1>{entry().role}</h1>
         <div class="fate-name">{entry().latin}</div>
         <div class="fate-verse" aria-live="polite">
           <For each={entry().poem.split("\n\n")}>{(line) => <p>{line}</p>}</For>
+          <Show when={entry().key === "assassin"}><span class="fate-seal">燕返</span></Show>
         </div>
       </div>
     </div>

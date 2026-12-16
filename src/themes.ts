@@ -1,5 +1,8 @@
 import { exclusiveNumberForToken } from "./exclusiveIdentity";
 
+const FATE_THEMES = ["fate-saber", "fate-archer", "fate-gilgamesh", "fate-assassin"] as const;
+export type FateTheme = (typeof FATE_THEMES)[number];
+
 /** 界面皮肤标识。新增皮肤在此统一注册，供 store / UI / 终端 / 看板复用。 */
 export type ThemePref =
   | "ink-dark"
@@ -15,8 +18,7 @@ export type ThemePref =
   | "nyanko-dark"
   | "kid-dark"
   | "haibara-light"
-  | "fate-saber"
-  | "fate-archer"
+  | FateTheme
   | "shinjuku"
   | SteinsTheme;
 
@@ -145,6 +147,8 @@ export const THEMES: readonly ThemeMeta[] = [
   steinsMeta("steins-gate", "dark", "STEINS GATE", "二重奏"),
   { id: "fate-saber", mode: "light", title: "Saber · 遥远的理想乡", eyebrow: "AVALON", shortLabel: "Saber" },
   { id: "fate-archer", mode: "dark", title: "Archer · 无限剑制", eyebrow: "UNLIMITED BLADE WORKS", shortLabel: "Archer" },
+  { id: "fate-gilgamesh", mode: "dark", title: "Archer · 吉尔伽美什", eyebrow: "GILGAMESH", shortLabel: "Archer" },
+  { id: "fate-assassin", mode: "dark", title: "Assassin · 佐佐木小次郎", eyebrow: "SASAKI KOJIRO", shortLabel: "Assassin" },
   { id: "shinjuku", mode: "dark", title: "算力回战 · 新宿决战", eyebrow: "SHINJUKU", shortLabel: "算力回战" },
 ];
 
@@ -190,8 +194,8 @@ export const THEME_SERIES: readonly ThemeSeries[] = [
   {
     id: "fate",
     title: "Fate/stay night",
-    note: "Saber · Archer",
-    themeIds: ["fate-saber", "fate-archer"],
+    note: "Saber · 双 Archer · Assassin",
+    themeIds: FATE_THEMES,
   },
   {
     id: "shinjuku",
@@ -244,8 +248,8 @@ export function canAccessTheme(theme: ThemePref, relayToken?: string | null): bo
   return Boolean(num && NYANKO_ALLOWED_NUMBERS.has(num));
 }
 
-export function isFateTheme(theme: ThemePref): boolean {
-  return theme === "fate-saber" || theme === "fate-archer";
+export function isFateTheme(theme: ThemePref): theme is FateTheme {
+  return FATE_THEMES.some(id => id === theme);
 }
 
 export function isSteinsTheme(theme: ThemePref): theme is SteinsTheme {

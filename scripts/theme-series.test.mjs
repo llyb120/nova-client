@@ -247,7 +247,8 @@ try {
   await page.locator('.fate-gallery').waitFor();
   await page.keyboard.press('Escape');
   await input.waitFor();
-  await picker.last().click();
+  assert.equal(await picker.count(), 4);
+  await page.getByRole('button', {name: 'Archer · 无限剑制'}).click();
   await theme('fate-archer');
   await page.locator('.fate-cloth:not([hidden])').waitFor();
   assert.equal(await page.locator('.fate-cloth canvas').count(),2);
@@ -288,6 +289,70 @@ try {
   assert.equal(await page.locator('.fate-cloth').count(),0);
   await shot('archer-chat');
   await page.evaluate(()=>window.test.setHome(true));
+  for (const [key, role, name, verse] of [
+    ['gilgamesh', 'Archer', '吉尔伽美什', '谁来承认谁来允许又有谁来背负罪恶王来承认王来允许王来背负整个世界'],
+    ['assassin', 'Assassin', '佐佐木小次郎', '一念通神燕返'],
+  ]) {
+    assert.ok(!fateArt.has(key + '.webp'), 'Fixed scenes must load on demand');
+    await input.fill('保留草稿');
+    const choice = page.getByRole('button', { name: role + ' · ' + name });
+    await choice.click();
+    await theme('fate-' + key);
+    await page.locator('.fate-home[data-scene="' + key + '"]').waitFor();
+    await painting.evaluate(el => el.decode());
+    assert.ok(fateArt.has(key + '.webp'));
+    assert.equal(await choice.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.fate-poem h1').innerText(), role);
+    assert.equal((await page.locator('.fate-verse').innerText()).replace(/\s/g, ''), verse);
+    assert.equal(await page.locator('.fate-cloth canvas').count(), 0);
+    assert.equal(await input.inputValue(), '保留草稿');
+    await input.fill('');
+    const effects = enabled => page.waitForFunction(on => {
+      const el = document.querySelector('.fate-weather');
+      return el && (on ? el.width > 0 && el.height > 0 : el.width === 0 && el.height === 0);
+    }, enabled);
+    await effects(true);
+    await shot(key);
+    await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
+    await fateMotion.click();
+    await effects(false);
+    await fateMotion.click();
+    await effects(true);
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await effects(false);
+    assert.equal(await page.locator('.fate-poem h1').evaluate(el=>el.getAnimations().length), 0);
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await effects(true);
+    for (const [width,height] of [[960,600],[640,470],[800,950],[1440,900]]) {
+      await page.setViewportSize({width,height});
+      await checkActions();
+      const fit = await page.evaluate(() => {
+        const home = document.querySelector('.home').getBoundingClientRect();
+        return [...document.querySelectorAll('.fate-controls button, .fate-verse p')].every(el => {
+          const r = el.getBoundingClientRect();
+          return r.left >= home.left && r.right <= home.right + 1 && r.width > 0 && r.bottom <= home.bottom;
+        });
+      });
+      assert.ok(fit, key + ' controls and text at ' + width);
+      if (width !== 1440) await shot(key + '-' + width);
+    }
+    await page.locator('.fate-expand').click();
+    await page.locator('.fate-gallery').waitFor();
+    await effects(false);
+    await page.keyboard.press('Escape');
+    await input.waitFor();
+    await effects(true);
+    await page.evaluate(()=>window.test.setHome(false));
+    await page.locator('.fate-banner').waitFor();
+    assert.equal(await page.locator('.fate-banner small').textContent(), role + '  ⁄  ' + name);
+    assert.ok(await page.locator('.fate-banner').evaluate((el,k) => el.style.backgroundImage.includes(k + '.webp'), key));
+    await shot(key+'-chat');
+    await page.evaluate(()=>window.test.setHome(true));
+  }
+  await page.reload({waitUntil:'domcontentloaded'});
+  await theme('fate-assassin');
+  await page.locator('.fate-home[data-scene="assassin"]').waitFor();
+  await page.evaluate(()=>window.test.setState(s => { s.fateChapter=4; }));
   await picker.first().click();
   await theme('fate-saber');
   await page.locator('.fate-home[data-scene="avalon"]').waitFor();

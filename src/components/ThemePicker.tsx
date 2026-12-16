@@ -17,6 +17,14 @@ function WorldlineIcon() {
   );
 }
 
+function CrownIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="m2 6 5.8 4L12 3l4.2 7L22 6l-2.4 10H4.4zM5 18h14v2H5z" />
+    </svg>
+  );
+}
+
 const seriesIcons = {
   classic: IconPrism, xuandi: IconOldSword, zhaolie: IconTwinSwords,
   natsume: IconNyankoCat, conan: IconKidHat, steins: WorldlineIcon, fate: IconTwinSwords,
@@ -59,11 +67,12 @@ export function HomeThemePicker() {
         <For each={choices()}>
           {id => {
             const meta = getThemeMeta(id);
-            const Icon = meta.mode === "dark" ? IconStarlight : id === "rainbow" ? IconPrism : IconBlueprint;
+            const Icon = id === "fate-gilgamesh" ? CrownIcon : meta.mode === "dark" ? IconStarlight : id === "rainbow" ? IconPrism : IconBlueprint;
             return (
-              <button type="button" title={meta.title} aria-pressed={state.theme === id ? "true" : "false"}
+              <button type="button" title={meta.title} data-choice={id}
+                aria-label={series().id === "fate" ? meta.title : undefined} aria-pressed={state.theme === id ? "true" : "false"}
                 onClick={() => { if (state.theme !== id) setTheme(id); }}>
-                <Icon size={14} />{meta.shortLabel}
+                <Icon size={14} /><span>{meta.shortLabel}</span>
               </button>
             );
           }}

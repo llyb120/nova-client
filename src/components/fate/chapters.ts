@@ -1,6 +1,10 @@
-export const chapters = [
+import { isFateTheme, type FateTheme, type ThemePref } from "../../themes";
+
+const chapters = ([
   [
     "caliburn",
+    new URL("../../assets/fate/caliburn.webp", import.meta.url).href,
+    85, 19, "82% 4%",
     "选定之剑",
     "Caliburn",
     "晨光里，少女握住石中的选王之剑",
@@ -8,6 +12,8 @@ export const chapters = [
   ],
   [
     "camelot",
+    new URL("../../assets/fate/camelot.webp", import.meta.url).href,
+    43, 29, "87% 17%",
     "圆桌的空席",
     "Camelot",
     "卡美洛，王独自望向圆桌旁的空席",
@@ -15,6 +21,8 @@ export const chapters = [
   ],
   [
     "camlann",
+    new URL("../../assets/fate/camlann.webp", import.meta.url).href,
+    72, 24, "78% 9%",
     "亚瑟王之死",
     "Camlann",
     "卡姆兰的夕阳下，王独自倚靠在树下",
@@ -22,6 +30,8 @@ export const chapters = [
   ],
   [
     "excalibur",
+    new URL("../../assets/fate/excalibur.webp", import.meta.url).href,
+    58, 28, "78% 14%",
     "最后的敕命",
     "Excalibur",
     "暮色中的湖畔，王将圣剑递向湖光",
@@ -29,30 +39,53 @@ export const chapters = [
   ],
   [
     "avalon",
+    new URL("../../assets/fate/avalon.webp", import.meta.url).href,
+    82, 33, "69% 21%",
     "遥远的理想乡",
     "Last Episode",
     "阿瓦隆的花海里，长发披散的少女含泪微笑",
     "想说的话，明明有那么多。\n\n可那个人越走越近，\n漫长得近乎永恒的岁月，\n竟只够她轻轻地吸一口气。\n\n「欢迎回来，士郎。」",
   ],
-].map(([key, name, latin, alt, poem]) => ({ key, name, latin, alt, poem }));
-export const archerPoem =
-  "「喂，前方可是地狱啊。」\n\n风大得连眼睛也睁不开。\n只消低一低头，\n那抹红色就会消失在视野里。\n\n——再一步。别让他一个人走。";
-export const crops = [85, 43, 72, 58, 82],
-  bylines = [19, 29, 24, 28, 33];
-export const faces = ["82% 4%", "87% 17%", "78% 9%", "78% 14%", "69% 21%"];
+] as const).map(([key, art, crop, byline, face, name, latin, alt, poem], chapter) => ({
+  key, art, crop, byline, face, name, latin, alt, poem, chapter, role: "Saber",
+}));
+
+// 固定角色与 Saber 的五幕独立，首页、会话页和回复头像共用同一个场景。
+const servants = {
+  "fate-archer": {
+    key: "archer", role: "Archer", name: "无限剑制", latin: "Emiya",
+    art: new URL("../../assets/fate/archer.webp", import.meta.url).href,
+    crop: 83, byline: 6, face: "75% 0%",
+    alt: "无限剑制，迎风而立的红色背影",
+    poem: "「喂，前方可是地狱啊。」\n\n风大得连眼睛也睁不开。\n只消低一低头，\n那抹红色就会消失在视野里。\n\n——再一步。别让他一个人走。",
+  },
+  "fate-gilgamesh": {
+    key: "gilgamesh", role: "Archer", name: "吉尔伽美什", latin: "Gilgamesh",
+    art: new URL("../../assets/fate/gilgamesh.webp", import.meta.url).href,
+    crop: 70, byline: 22, face: "73% 8%",
+    alt: "吉尔伽美什身披黄金甲，俯瞰王座下的众生",
+    poem: "谁来承认　谁来允许\n又有谁来背负罪恶\n\n王来承认　王来允许\n王来背负整个世界",
+  },
+  "fate-assassin": {
+    key: "assassin", role: "Assassin", name: "佐佐木小次郎", latin: "Sasaki Kojirō",
+    art: new URL("../../assets/fate/assassin.webp", import.meta.url).href,
+    crop: 78, byline: 17, face: "82% 0%",
+    alt: "佐佐木小次郎立于月下山门，双燕掠过樱花",
+    poem: "一念通神",
+  },
+} as const satisfies Record<Exclude<FateTheme, "fate-saber">, object>;
+
+export function fateScene(theme: ThemePref, chapter: number | null) {
+  if (isFateTheme(theme) && theme !== "fate-saber") return servants[theme];
+  return chapters[chapter ?? 0] ?? chapters[0];
+}
+
+export type FateScene = ReturnType<typeof fateScene>;
+
 export const lights = [
   [1002, 814],
   [190, 90],
   [513, 620],
   [535, 587],
   [606, 564],
-];
-
-export const paintings = [
-  new URL("../../assets/fate/caliburn.webp", import.meta.url).href,
-  new URL("../../assets/fate/camelot.webp", import.meta.url).href,
-  new URL("../../assets/fate/camlann.webp", import.meta.url).href,
-  new URL("../../assets/fate/excalibur.webp", import.meta.url).href,
-  new URL("../../assets/fate/avalon.webp", import.meta.url).href,
-  new URL("../../assets/fate/archer.webp", import.meta.url).href,
 ];

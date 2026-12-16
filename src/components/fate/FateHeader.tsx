@@ -1,17 +1,16 @@
 import { createEffect, createMemo } from "solid-js";
 import { createThreadViewAccessor, state } from "../../store";
-import { chapters, paintings, bylines, faces } from "./chapters";
+import { fateScene } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
 import { drawHeader } from "./banner";
 import "./chat.css";
 
 export default function FateHeader(props: { threadId?: string; title?: string } = {}) {
   const mode = useMode();
-  const red = () => state.theme === "fate-archer";
   const tid = () => props.threadId ?? state.currentId ?? "";
   const view = createThreadViewAccessor(tid);
   // Saber 顶部立绘/章节跟随当前 state.fateChapter：切换会话或分屏不跳变，仅回到新会话页时重新抽取。
-  const index = createMemo(() => (red() ? 5 : (state.fateChapter ?? 0)));
+  const entry = createMemo(() => fateScene(state.theme, state.fateChapter));
   const displayTitle = createMemo(() => {
     const id = tid();
     return (
@@ -24,14 +23,14 @@ export default function FateHeader(props: { threadId?: string; title?: string } 
   let canvas!: HTMLCanvasElement;
   let burst: (() => void) | undefined;
   createEffect(
-    () => [index(), mode()] as const,
-    ([chapter, setting]) => {
+    () => [entry(), mode()] as const,
+    ([scene, setting]) => {
       const scope = canvas.closest<HTMLElement>(".chat-primary")!;
-      scope.style.setProperty("--fate-face", "url(" + paintings[chapter] + ")");
-      scope.style.setProperty("--fate-pos", faces[chapter] ?? "75% 0%");
+      scope.style.setProperty("--fate-face", "url(" + scene.art + ")");
+      scope.style.setProperty("--fate-pos", scene.face);
       const animation = animate(canvas, true, setting, async (ctx) => ({
         paint(t, w, h) {
-          drawHeader(ctx, w, h, chapter === 5 ? 1 : 0, chapter, t, animation.progress());
+          drawHeader(ctx, w, h, scene.key, t, animation.progress());
         },
       }));
       burst = animation.burst;
@@ -58,13 +57,13 @@ export default function FateHeader(props: { threadId?: string; title?: string } 
     <div
       class="fate-banner"
       style={{
-        "background-image": "url(" + paintings[index()] + ")",
-        "background-position": "70% " + (bylines[index()] ?? 6) + "%",
+        "background-image": "url(" + entry().art + ")",
+        "background-position": "70% " + entry().byline + "%",
       }}
     >
       <canvas ref={canvas} aria-hidden="true" />
       <div>
-        <small>{red() ? "Archer  ⁄  无限剑制" : "Saber  ⁄  " + chapters[index()]?.name}</small>
+        <small>{entry().role + "  ⁄  " + entry().name}</small>
         <strong>{displayTitle()}</strong>
       </div>
       <button
