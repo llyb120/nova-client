@@ -61,6 +61,7 @@ import {
   closeTerminalTab,
   createTerminalTab,
   getTerminalGroup,
+  registerTerminalReclaimGuard,
   sendTerminalCancel,
   sendTerminalInput,
   sendTerminalKeySteps,
@@ -1241,6 +1242,16 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
     },
   );
 
+  // 画中画最小化时 xterm 未挂载 DOM（tab.attached 为 false），但当前会话仍在前台展示，
+  // 需保护其不被后台空闲回收器误关。
+  createEffect(
+    () => props.threadId,
+    (tid) => {
+      if (!tid) return;
+      return registerTerminalReclaimGuard((candidateId) => candidateId === tid);
+    },
+  );
+
   const agyBackgroundTasks = createMemo(() =>
     isAgySession()
       ? deriveAgyBackgroundTasks(agyTurns(), {
@@ -1357,12 +1368,17 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
         return completedOnce()
           ? { label: "已完成", tone: "done" }
           : { label: "空闲", tone: "idle" };
-      default:
+      default: {
+        const tabStatus = activeTerminalTab()?.status();
+        if (tabStatus === "error") return { label: "启动失败", tone: "error" };
+        if (tabStatus === "exited") return { label: "已退出", tone: "idle" };
+        if (tabStatus === "starting") return { label: "启动中…", tone: "waiting" };
         return isAgyModelStarting()
           ? { label: "加载模型中…", tone: "waiting" }
           : isDevinSessionStarting() || isCodexSessionStarting()
             ? { label: "启动中…", tone: "waiting" }
             : { label: "空闲", tone: "idle" };
+      }
     }
   };
 
@@ -1756,7 +1772,11 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                 statusSummary={terminalStatusSummary()}
                 agentStateLabel={agentState()?.label}
                 agentStateTone={agentState()?.tone}
-                attention={agyPhase() === "reviewing" || agyPhase() === "error"}
+                attention={
+                  agyPhase() === "reviewing" ||
+                  agyPhase() === "error" ||
+                  activeTerminalTab()?.status() === "error"
+                }
                 fontSize={state.settings?.terminalFontSize ?? 13}
                 hostEl={() => pipHostRef}
                 onTerminalBodyRef={bindTerminalBodyRef}

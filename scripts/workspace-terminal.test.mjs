@@ -491,6 +491,56 @@ async function assertAgyWorldlineLayout() {
   await page.evaluate(()=>window.termTest.revealSearch({threadId:'agy-layout',itemId:100002,query:'第二段结论'}));
   await page.waitForFunction(()=>document.querySelector('[data-item-id="100002"]')?.classList.contains('transcript-search-hit'));
   await page.waitForFunction(()=>!document.querySelector('[data-item-id="100000"]')?.classList.contains('transcript-search-hit'));
+
+  // Minimize PiP (persists default mode = minimized), then open a brand-new CLI session with a forwarded home draft:
+  // PTY must still start headless at desktop dimensions (104x30), settle, and auto-send without ever opening PiP.
+  await pipCard.getByRole('button',{name:'最小化画中画'}).click();
+  await pill.waitFor();
+  const createdBeforeMin = await page.evaluate(() => window.termTest.created.length);
+  const writesBeforeMin = await page.evaluate(() => window.termTest.writes.length);
+  await page.evaluate(() => {
+    window.termTest.seedNewCliDraft('agy-minimized-new', '最小化画中画自动首条消息');
+    window.termTest.switch('agy-minimized-new');
+  });
+  await pill.waitFor();
+  assert.equal(await pipCard.count(), 0, 'new CLI session should stay minimized when PiP default mode is minimized');
+  await page.waitForFunction((n) => window.termTest.created.length === n + 1, createdBeforeMin);
+  await page.waitForFunction(() => window.termTest.status() === 'running');
+  const minCreated = await page.evaluate(() => window.termTest.created.at(-1));
+  assert.equal(minCreated.threadId, 'agy-minimized-new');
+  assert.equal(minCreated.cols, 104, 'headless CLI PTY should start at desktop PiP columns (104)');
+  assert.equal(minCreated.rows, 30, 'headless CLI PTY should start at desktop PiP rows (30)');
+
+  // Feed headless terminal output + backend idle signal -> forwarded prompt must auto-send while PiP remains closed.
+  await page.evaluate((id) => {
+    window.termTest.send(id, { type: 'data', data: Array.from(new TextEncoder().encode('Headless AGY banner ready\r\n')) });
+    window.termTest.emitTauri('terminal:agy-state', { threadId: 'agy-minimized-new', sessionId: id, state: 'idle' });
+  }, minCreated.id);
+  await page.waitForFunction(({ since, id }) => {
+    const text = new TextDecoder().decode(Uint8Array.from(
+      window.termTest.writes.slice(since).filter((w) => w.id === id).flatMap((w) => w.data),
+    ));
+    return text.includes('最小化画中画自动首条消息') && text.endsWith('\r');
+  }, { since: writesBeforeMin, id: minCreated.id });
+  await page.waitForFunction(() => document.querySelector('.terminal-composer-input')?.value === '');
+  assert.equal(await pipCard.count(), 0, 'auto-sending must succeed without opening PiP');
+
+  // Opening PiP afterward must reuse the exact same PTY session and render output buffered while minimized.
+  await pill.locator('.terminal-pip-pill-main').click();
+  await pipCard.waitFor();
+  assert.equal(await page.evaluate(() => window.termTest.created.length), createdBeforeMin + 1, 'opening PiP must reuse the headless PTY');
+  assert.equal(await page.evaluate(() => window.termTest.id()), minCreated.id);
+  await page.waitForFunction(() => window.termTest.buffer().includes('Headless AGY banner ready'));
+
+  // Recreating the tab while minimized (as in resumeCliSession / stopParkedSwarm) must also headless-start the new PTY.
+  await pipCard.getByRole('button', { name: '最小化画中画' }).click();
+  await pill.waitFor();
+  const createdBeforeRecreate = await page.evaluate(() => window.termTest.created.length);
+  await page.evaluate(async () => {
+    await window.termTest.recreateCurrentTab();
+  });
+  await page.waitForFunction((n) => window.termTest.created.length === n + 1, createdBeforeRecreate);
+  await page.waitForFunction(() => window.termTest.status() === 'running');
 }
 try {
   await writeFile(`${name}.html`,`<div id="root"></div><script type="module" src="/${name}.tsx"></script>`);
@@ -500,7 +550,8 @@ import { flush } from 'solid-js';
 import { createSignal, Show } from 'solid-js';
 import WorkspaceTerminal from './src/components/WorkspaceTerminal';
 import TerminalSessionView from './src/components/TerminalSessionView';
-import { getTerminalGroup, terminalApi, closeTerminalTab, sendTerminalCancel, sendTerminalInput, sendTerminalKeySteps } from './src/terminalSessions';
+import { createTerminalTab, getTerminalGroup, terminalApi, closeTerminalTab, sendTerminalCancel, sendTerminalInput, sendTerminalKeySteps } from './src/terminalSessions';
+import { saveSessionDraft, terminalDraftKey } from './src/promptDraft';
 import { api } from './src/ipc';
 import { setSearchReveal, setState } from './src/store';
 import './src/app.css';
@@ -522,6 +573,7 @@ terminalApi.resize=async(id,cols,rows)=>{
 };
 terminalApi.ack=async(id,bytes)=>{acknowledged.push({id,bytes});};
 terminalApi.close=async id=>{closed.push(id);};
+api.getTerminalCliState=async()=>null;
 api.getAgyTerminalTurns=async(tid)=>tid==='agy-layout'?[{
   index:1,
   prompt:'第一行\\n第二行\\n第三行\\n第四行\\n第五行\\n第六行\\n第七行包含 搜索关键字 用于校验展开与高亮',
@@ -537,6 +589,9 @@ flush(() => setState(s => {
   Object.assign(s, {currentId:'a',cwd:'/project/a',theme:'ink-light',items:[]});
   s.threads.push({id:'agy-layout',title:'Antigravity',cwd:'/project/agy-layout',agentKind:'lyra',
     createdAt:1,updatedAt:1,running:false,starred:false,unreadTurns:0,terminalThread:true,
+    terminalConfig:{mode:'antigravity',agyAccountId:'fixture-account',initCommand:'',shell:'',args:[]}});
+  s.threads.push({id:'agy-minimized-new',title:'Antigravity New',cwd:'/project/agy-minimized-new',agentKind:'lyra',
+    createdAt:2,updatedAt:2,running:false,starred:false,unreadTurns:0,terminalThread:true,
     terminalConfig:{mode:'antigravity',agyAccountId:'fixture-account',initCommand:'',shell:'',args:[]}});
 }));
 const [thread,setThread]=createSignal('a');
@@ -565,10 +620,19 @@ window.termTest={created,closed,writes,resized,acknowledged,
  sendCancel:()=>sendTerminalCancel(active()),
  gateResize:()=>{gatedResize=true;},hasResizeGate:id=>resizeGates.has(id),
  releaseResize:id=>{resizeGates.get(id)?.();resizeGates.delete(id);},
- closeAll:async()=>{for(const id of ['a','b','err','gated','init','agy','agy-layout']){const g=getTerminalGroup('thread:'+id);for(const tab of g.tabs())await closeTerminalTab(g,tab);}},
+ seedNewCliDraft:(tid,text)=>{saveSessionDraft(terminalDraftKey(tid),text,[],true);},
+ emitTauri:(event,payload)=>{window.__emitTauriEvent?.(event,payload);},
+ recreateCurrentTab:async()=>{
+  const tid=thread();
+  const g=getTerminalGroup('thread:'+tid);
+  const cur=g.tabs()[0];
+  if(cur)await closeTerminalTab(g,cur);
+  createTerminalTab(g,tid,'/project/'+tid,{allowResume:true,altScreen:true});
+ },
+ closeAll:async()=>{for(const id of ['a','b','err','gated','init','agy','agy-layout','agy-minimized-new']){const g=getTerminalGroup('thread:'+id);for(const tab of g.tabs())await closeTerminalTab(g,tab);}},
 };
 function Fixture(){
- return <div style="display:flex;height:100vh;width:100vw"><div style="flex:1;min-width:0;display:flex"><Show when={open()}><Show when={thread()} keyed>{id=>id==='agy-layout'
+ return <div style="display:flex;height:100vh;width:100vw"><div style="flex:1;min-width:0;display:flex"><Show when={open()}><Show when={thread()} keyed>{id=>id==='agy-layout'||id==='agy-minimized-new'
    ? <TerminalSessionView threadId={id}/>
    : <WorkspaceTerminal threadId={id} cwd={'/project/'+id} initCommand={initCommand()} fontSize={fontSize()}/>}</Show></Show></div></div>;
 }
@@ -585,8 +649,37 @@ render(()=><Fixture/>,document.getElementById('root')!);
   page.setDefaultTimeout(15000);
   await page.addInitScript(()=>{
     let callback=0;
+    const callbacks=new Map();
+    const listeners=new Map();
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__={
+      unregisterListener:(event,eventId)=>{
+        const set=listeners.get(event);
+        if(set)set.delete(eventId);
+      },
+    };
+    window.__emitTauriEvent=(event,payload)=>{
+      const set=listeners.get(event);
+      if(!set)return;
+      for(const id of [...set]){
+        const fn=callbacks.get(id);
+        fn?.({event,id,payload});
+      }
+    };
     window.__TAURI_INTERNALS__={
-      transformCallback:()=>++callback,
+      transformCallback:(fn)=>{const id=++callback;if(typeof fn==='function')callbacks.set(id,fn);return id;},
+      invoke:async(cmd,args)=>{
+        if(cmd==='plugin:event|listen'){
+          let set=listeners.get(args.event);
+          if(!set){set=new Set();listeners.set(args.event,set);}
+          set.add(args.handler);
+          return args.handler;
+        }
+        if(cmd==='plugin:event|unlisten'){
+          listeners.get(args.event)?.delete(args.eventId);
+          return null;
+        }
+        return null;
+      },
       metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}},
     };
   });

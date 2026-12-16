@@ -1702,6 +1702,7 @@ async function compileTerminalStageBundle(dev) {
     export const registerTerminalReclaimGuard = () => () => {};
     export const closeTerminalTab = async () => {};
     export const createTerminalTab = () => mockTab;
+    export const ensureTerminalTabStarted = async () => {};
     export const sendTerminalCancel = () => true;
     export const closeTerminalGroup = async () => {};
     export const dispatchRemoteTerminalAsk = async () => {};

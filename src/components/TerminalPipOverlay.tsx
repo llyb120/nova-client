@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
-import { createTerminalTab, getTerminalGroup } from "../terminalSessions";
+import { createTerminalTab, ensureTerminalTabStarted, getTerminalGroup } from "../terminalSessions";
 import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
 import { IconTerminal } from "./icons";
 import "./TerminalPipOverlay.css";
@@ -200,16 +200,32 @@ export function TerminalPipOverlay(props: {
     ([tid, mode]) => {
       if (mode !== "minimized" || !tid) return;
       const group = getTerminalGroup(`thread:${tid}`);
-      if (group.tabs().length === 0) {
-        try {
-          createTerminalTab(group, tid, untrack(() => props.cwd), {
-            initCommand: untrack(() => props.initCommand),
-            fontSize: untrack(() => props.fontSize),
-            altScreen: untrack(() => props.altScreen),
-            allowResume: true,
-          });
-        } catch { /* error displayed when opened */ }
-      }
+      untrack(() => {
+        if (group.tabs().length === 0) {
+          try {
+            const tab = createTerminalTab(group, tid, props.cwd, {
+              initCommand: props.initCommand,
+              fontSize: props.fontSize,
+              altScreen: props.altScreen,
+              allowResume: true,
+            });
+            void ensureTerminalTabStarted(tab).catch(() => {});
+          } catch { /* error displayed when opened */ }
+        }
+      });
+    },
+  );
+
+  // 最小化态不挂载 WorkspaceTerminal / TerminalSurface，需兜底 headless 启动尚未启动的 tab
+  //（例如最小化态触发「恢复会话 / 停止蜂群」后重建的新 tab），且不在 tabs 置空瞬间抢建以避免与 close 竞态。
+  createEffect(
+    () => {
+      if (props.mode !== "minimized" || !props.threadId) return undefined;
+      return getTerminalGroup(`thread:${props.threadId}`).tabs()[0];
+    },
+    (tab) => {
+      if (!tab || tab.disposed || tab.ready) return;
+      void ensureTerminalTabStarted(tab).catch(() => {});
     },
   );
 

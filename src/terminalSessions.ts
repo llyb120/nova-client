@@ -1573,6 +1573,13 @@ function activeThreadTerminalTab(threadId: string): TerminalTab | undefined {
 /** 启动终端 tab 背后的 PTY（若尚未启动）；允许在未挂载 DOM 时提前 headless 启动。 */
 export function ensureTerminalTabStarted(tab: TerminalTab): Promise<void> {
   if (tab.ready) return tab.ready;
+  if (!tab.attached && !tab.opened) {
+    // 未挂载 DOM 提前 headless 启动时，使用与画中画一致的干净桌面尺寸（104×30），
+    // 避免以 xterm 默认 80×24 启动导致 TUI 排版过窄或后续展开画中画时画面不对齐。
+    if (tab.terminal.cols !== PIP_DEFAULT_COLS || tab.terminal.rows !== PIP_DEFAULT_ROWS) {
+      tab.terminal.resize(PIP_DEFAULT_COLS, PIP_DEFAULT_ROWS);
+    }
+  }
   const channel = new Channel<TerminalEvent>();
   tab.bindTerminalChannel(channel);
   tab.ready = tab.startPty(channel).catch((error) => {
