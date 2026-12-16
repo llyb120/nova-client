@@ -888,6 +888,7 @@ async function compileSessionDelegateBundle(dev) {
         terminalMenuItems: [
           { id: "c", name: "Codex CLI", mode: "codex", codexAccountId: "test-account", model: "gpt-5.4" },
           { id: "a", name: "反重力 CLI", mode: "antigravity", agyAccountId: "acc-1" },
+          { id: "a-ask", name: "逐条审批", mode: "antigravity", agyAccountId: "acc-1", bypassPermissions: false },
           { id: "d", name: "Devin CLI", mode: "devin" },
           { id: "s", name: "PowerShell", mode: "command" },
         ],
@@ -1376,7 +1377,7 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
         await picker.click();
         await page.locator(".sel-group-row", { hasText: "终端" }).click();
         assert.equal(await page.locator(".sel-item", { hasText: "PowerShell" }).count(), 0);
-        await page.locator(".sel-item", { hasText: name }).click();
+        await page.locator(".sel-item", { hasText: new RegExp("^" + name) }).click();
       };
       await page.locator(".sdb-status-pill").click();
       await selectCli(picks.first(), "Codex CLI");
@@ -1389,7 +1390,17 @@ test("SessionDelegateBar works end-to-end across prod & dev bundles and all 3 th
         [["codex_cli", "c", "test-account"], ["codex_cli", "c", "test-account"]]);
       await page.locator(".sdb-status-pill").click();
       assert.match(await picks.last().innerText(), /Codex CLI/);
+      await selectCli(picks.first(), "逐条审批");
+      await page.getByText(/终端菜单未开启 Bypass/).waitFor();
       await selectCli(picks.first(), "反重力 CLI");
+      await page.getByText(/命令无需逐条审批/).waitFor();
+      await selectCli(picks.last(), "逐条审批");
+      await page.getByRole("button", { name: "保存并启用" }).click();
+      await page.getByRole("alert").filter({ hasText: "请选择 Bypass 权限模式一致的终端菜单" }).waitFor();
+      await page.getByRole("button", { name: "使用规划器模型" }).click();
+      await page.getByText(/规划和验证共用一段会话/).waitFor();
+      assert.equal(await page.getByText(/命令无需逐条审批/).count(), 2);
+      assert.equal(await page.getByText(/CLI 需要授权时/).count(), 0);
       await selectCli(picks.last(), "Devin CLI");
       await page.getByRole("button", { name: "保存并启用" }).click();
       await page.locator(".sdb-modal").waitFor({ state: "detached" });

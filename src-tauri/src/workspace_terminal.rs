@@ -533,7 +533,7 @@ pub struct TerminalManager {
     creating_threads: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 impl TerminalManager {
-    async fn lock_thread_create(&self, thread_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock_thread_create(&self, thread_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut gates = self.creating_threads.lock().unwrap_or_else(|e| e.into_inner());
             gates

@@ -150,6 +150,10 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
   const advising = () => Boolean(draftState.targets[0]?.advisorRole);
   const cliMenus = createMemo(() => (state.settings?.terminalMenuItems ?? []).filter((item) => terminalAdvisorPick(item)));
   const cliFor = (target: DelegateTarget) => cliMenus().find((item) => item.id === target.terminalMenuId);
+  const agyBypass = (target: DelegateTarget) => {
+    const menu = cliFor(target);
+    return menu?.mode === "antigravity" && menu.bypassPermissions !== false;
+  };
   const advisorHint = () => {
     if (state.settings?.simpleMode) return "简易模式由中转站统一选模。请先在设置中关闭简易模式。";
     if (shareAdvisorSession(draftState.targets)) return "同一模型，规划和验证共用一段会话，保留上下文。";
@@ -501,6 +505,10 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
       }
       if (!targets.length) {
         setError("请至少为规划器或验证器选择一个模型");
+        return null;
+      }
+      if (shareAdvisorSession(targets) && agyBypass(targets[0]) !== agyBypass(targets[1])) {
+        setError("规划器和验证器共用同一个反重力 CLI 进程，请选择 Bypass 权限模式一致的终端菜单。");
         return null;
       }
       return { targets, stages: advisorStages(targets) };
@@ -1051,6 +1059,14 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                                   />
                                 </div>
 
+                                <Show when={target.runner === "antigravity_cli" && cliFor(target)}>
+                                  <div class="sdb-reuse-hint">
+                                    {agyBypass(target)
+                                      ? "跟随终端菜单的 Bypass 设置，命令无需逐条审批。"
+                                      : "终端菜单未开启 Bypass，命令可能需要审批。"}
+                                  </div>
+                                </Show>
+
                                 <Show when={target.runner === "antigravity_acp" && (!advising() || target.model)}>
                                   <div class="sdb-inline-field">
                                     <span class="sdb-inline-label">反重力账号</span>
@@ -1150,7 +1166,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                     <Show when={!advising()} fallback={
                       <div class="sdb-reuse-hint">
                         {advisorHint()}
-                        <Show when={draftState.targets.some((t) => t.terminalMenuId)}>
+                        <Show when={draftState.targets.some((t) => t.terminalMenuId && !agyBypass(t))}>
                           <div>CLI 需要授权时，请打开对应的终端子会话确认。</div>
                         </Show>
                       </div>
