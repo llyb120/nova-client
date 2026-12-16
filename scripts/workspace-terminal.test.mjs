@@ -329,6 +329,54 @@ async function assertImeAndInputGuards(id) {
     'Codex steer must never send Alt+M',
   );
   assert.deepEqual(codexWrites.at(-1).data, [13], 'Codex steer must submit with Enter (0x0d)');
+
+  // 7. Single-IPC writePrompt fast path: 1 IPC call for long multiline prompts, key-steps disable editor fast path, and unknown-command falls back cleanly.
+  const writePromptSummary = await page.evaluate(async (tid) => {
+    const calls = [];
+    const beforeLegacyWrites = window.termTest.writes.length;
+    const orig = window.termTest.getWritePrompt();
+    try {
+      window.termTest.setWritePrompt(async (id, text, options) => {
+        calls.push({ id, text, options });
+      });
+      const longText = Array.from({ length: 120 }, (_, i) => `line-${i + 1}`).join('\n');
+      const okLong = await window.termTest.sendInput(longText, { submit: true });
+      const okSteps = await window.termTest.sendKeySteps([
+        { kind: 'bytes', bytes: new Uint8Array([0x33]), delayAfterMs: 0 },
+        { kind: 'text', text: '回答第一行\n回答第二行\n回答第三行', delayAfterMs: 0 },
+      ]);
+      const legacyAfterFast = window.termTest.writes.slice(beforeLegacyWrites).filter(w => w.id === tid);
+
+      // Simulate older Starlink host without terminal_write_prompt: must fall back to legacy write.
+      window.termTest.setWritePrompt(async () => {
+        throw new Error('Command terminal_write_prompt not found');
+      });
+      const beforeFallback = window.termTest.writes.length;
+      const okFallback = await window.termTest.sendInput('兼容旧主机', { submit: true });
+      const fallbackWrites = window.termTest.writes.slice(beforeFallback).filter(w => w.id === tid);
+      return {
+        okLong,
+        okSteps,
+        okFallback,
+        calls,
+        legacyWriteCountDuringFast: legacyAfterFast.length,
+        fallbackCombined: new TextDecoder().decode(Uint8Array.from(fallbackWrites.flatMap(w => w.data))),
+      };
+    } finally {
+      window.termTest.setWritePrompt(orig);
+    }
+  }, id);
+  assert.equal(writePromptSummary.okLong, true);
+  assert.equal(writePromptSummary.okSteps, true);
+  assert.equal(writePromptSummary.okFallback, true);
+  assert.equal(writePromptSummary.calls.length, 2, 'long prompt + key-step text should each issue exactly 1 writePrompt IPC');
+  assert.equal(writePromptSummary.calls[0].options.submit, 'enter');
+  assert.equal(writePromptSummary.calls[0].options.allowEditorFastPath, true);
+  assert.equal(writePromptSummary.calls[0].text.split('\n').length, 120);
+  assert.equal(writePromptSummary.calls[1].options.submit, 'none');
+  assert.equal(writePromptSummary.calls[1].options.allowEditorFastPath, false);
+  assert.equal(writePromptSummary.legacyWriteCountDuringFast, 1, 'only the single 0x33 key-step byte should use legacy terminal_write');
+  assert.equal(writePromptSummary.fallbackCombined, '兼容旧主机\r', 'unknown terminal_write_prompt must fall back cleanly');
 }
 async function assertAgyWorldlineLayout() {
   await page.evaluate(()=>{
@@ -452,7 +500,7 @@ import { flush } from 'solid-js';
 import { createSignal, Show } from 'solid-js';
 import WorkspaceTerminal from './src/components/WorkspaceTerminal';
 import TerminalSessionView from './src/components/TerminalSessionView';
-import { getTerminalGroup, terminalApi, closeTerminalTab, sendTerminalCancel, sendTerminalInput } from './src/terminalSessions';
+import { getTerminalGroup, terminalApi, closeTerminalTab, sendTerminalCancel, sendTerminalInput, sendTerminalKeySteps } from './src/terminalSessions';
 import { api } from './src/ipc';
 import { setSearchReveal, setState } from './src/store';
 import './src/app.css';
@@ -511,6 +559,9 @@ window.termTest={created,closed,writes,resized,acknowledged,
  defer:()=>{deferred=true;},fail:()=>{fail=true;},resolve:id=>{pending.get(id)();pending.delete(id);},
  paste:text=>active().terminal.paste(text),
  sendInput:(text,options)=>sendTerminalInput(active(),text,options),
+ sendKeySteps:steps=>sendTerminalKeySteps(active(),steps),
+ getWritePrompt:()=>terminalApi.writePrompt,
+ setWritePrompt:fn=>{terminalApi.writePrompt=fn;},
  sendCancel:()=>sendTerminalCancel(active()),
  gateResize:()=>{gatedResize=true;},hasResizeGate:id=>resizeGates.has(id),
  releaseResize:id=>{resizeGates.get(id)?.();resizeGates.delete(id);},

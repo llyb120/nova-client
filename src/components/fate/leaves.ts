@@ -30,11 +30,11 @@ behind.closePath();
 
 // A tall window can crop the tip out of the object-fit: cover painting.
 // Check only at the start of a flight so a resize cannot move a falling leaf.
-function visibleTip(canvas: HTMLCanvasElement) {
-  if (!canvas.isConnected || !canvas.clientHeight) return 360;
-  const width = canvas.width, visible = canvas.clientWidth * canvas.height / canvas.clientHeight;
+function visibleTip(canvas: HTMLCanvasElement, view: HTMLElement = canvas) {
+  if (!view.isConnected || !view.clientHeight) return 360;
+  const width = canvas.width, visible = view.clientWidth * canvas.height / view.clientHeight;
   if (visible >= width) return 360;
-  const anchor = parseFloat(getComputedStyle(canvas).objectPosition) / 100;
+  const anchor = parseFloat(getComputedStyle(view).objectPosition) / 100;
   return max(360, min(850, (width - visible) * anchor + 48));
 }
 
@@ -64,11 +64,16 @@ function reflection(ctx: Context, contactX: number, t: number) {
   ctx.restore();
 }
 
-export async function createLeaves() {
+export async function createLeaves(art?: HTMLImageElement) {
   const texture = new Image();
   texture.src = new URL("../../assets/fate/leaf.webp", import.meta.url).href;
   await texture.decode();
   const { naturalWidth: w, naturalHeight: h } = texture;
+  // Pre-bake into a CPU canvas so the animation loop never crosses GPU/CPU boundaries.
+  const sprite = document.createElement("canvas");
+  sprite.width = w;
+  sprite.height = h;
+  sprite.getContext("2d", { willReadFrequently: true })?.drawImage(texture, 0, 0);
 
   // Visit the tip, middle and grip end in shuffled order. Never repeat a
   // region across two groups. Only the landing point moves, not the leaf seam.
@@ -80,7 +85,8 @@ export async function createLeaves() {
     const choices = [...remaining].filter(region => region !== previous);
     previous = choices[Math.floor(Math.random() * choices.length)];
     remaining.delete(previous);
-    const tip = visibleTip(canvas);
+    // The portrait canvas is still detached on its first frame.
+    const tip = visibleTip(canvas, art);
     const x = tip + (925 - tip) * between(previous[0], previous[1]);
     return {
       round, x, size: between(48, 56),
@@ -106,7 +112,7 @@ export async function createLeaves() {
       ctx.save();
       ctx.transform(cos(roll), sin(pitch) * sin(roll), 0, cos(pitch), 0, 0);
       ctx.globalAlpha *= .76 + .24 * cos(roll - .33);
-      ctx.drawImage(texture, left, top, width, height, left - 47, top - h / 2, width, height);
+      ctx.drawImage(sprite, left, top, width, height, left - 47, top - h / 2, width, height);
       ctx.restore();
     }
   }
@@ -137,9 +143,10 @@ export async function createLeaves() {
       const spin = (flutter + side * .66) * elapsed;
       const travel = side * (38 * part * part + 17 * elapsed) + 19 * sin(spin) * part + drift * age;
       const drop = 85 * age + 19 * age * age + part * (side * 10 + 7 * sin(spin));
+      const ly = y + drop;
       ctx.save();
-      if (side < 0) ctx.clip(behind, "evenodd");
-      ctx.translate(x + travel, y + drop);
+      if (side < 0 && ly > 510 && ly < 660) ctx.clip(behind, "evenodd");
+      ctx.translate(x + travel, ly);
       ctx.rotate(tilt + side * (1.2 * elapsed + .55 * sin(spin)) * part);
       ctx.globalAlpha = clamp((cycle - contact - age) / .65);
       leaf(ctx, size, side * 1.2 * sin(spin) * part, .55 * sin(spin * .73), side);
@@ -160,9 +167,10 @@ export async function createLeaves() {
       const p = time % 1;
       // Change direction only between passes, while the leaf is off screen.
       const phase = leafPath.phase + Math.floor(time) * 2.4;
+      const ly = p * 1030 - 45;
       ctx.save();
-      if (i === 2) ctx.clip(behind, "evenodd");
-      ctx.translate(leafPath.start + leafPath.swing * sin(12 * p + phase) - 39 * p, p * 1030 - 45);
+      if (i === 2 && ly > 520 && ly < 640) ctx.clip(behind, "evenodd");
+      ctx.translate(leafPath.start + leafPath.swing * sin(12 * p + phase) - 39 * p, ly);
       ctx.rotate(7 * p + sin(16 * p + phase));
       ctx.globalAlpha = .66 - .09 * i;
       leaf(ctx, 20 + 4 * i, 1.22 * cos(18 * p + i), .45 * sin(21 * p));

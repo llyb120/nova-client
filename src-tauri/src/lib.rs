@@ -5730,6 +5730,12 @@ pub fn maybe_run_agy_state_sink() -> bool {
     workspace_terminal::maybe_run_agy_state_sink()
 }
 
+/// Antigravity CLI 外部编辑器快速提示词注入子模式（`nova --agy-prompt-editor <file>`）：
+/// 命中 Nova 暂存的长提示词时直接合并写入临时文件并退出，否则透明透传原编辑器。
+pub fn maybe_run_agy_prompt_editor() -> bool {
+    workspace_terminal::maybe_run_agy_prompt_editor()
+}
+
 /// Antigravity stdio MCP 工具桥子模式（`nova --antigravity-mcp-bridge --socket <path>`）：
 /// 命中则直接运行纯 Rust stdio MCP sidecar 并退出，绝不启动 GUI/WebView。
 pub fn maybe_run_antigravity_mcp_bridge() -> bool {
@@ -6149,6 +6155,7 @@ pub fn run() {
             orchestrator::delegate_reset_target_session,
             workspace_terminal::terminal_create,
             workspace_terminal::terminal_write,
+            workspace_terminal::terminal_write_prompt,
             workspace_terminal::terminal_resize,
             workspace_terminal::terminal_ack,
             workspace_terminal::terminal_attach,

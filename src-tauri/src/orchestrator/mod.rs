@@ -6,6 +6,9 @@
 //! or existing threads directly and iterate on their results.
 
 mod advisors;
+mod terminal_advisors;
+#[cfg(all(test, unix))]
+pub(crate) use terminal_advisors::run_on_pty;
 pub mod delegate;
 pub mod store;
 pub mod types;
@@ -117,6 +120,8 @@ mod tests {
             enabled: true,
             targets: vec![DelegateTarget {
                 advisor_role: None,
+                terminal_menu_id: String::new(),
+                terminal_account_id: String::new(),
                 id: "t1".into(),
                 alias: "GPT".into(),
                 name: "GPT 编码助手".into(),

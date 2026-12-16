@@ -11,7 +11,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Arc, Condvar, Mutex, OnceLock,
     },
 };
@@ -24,6 +24,8 @@ const REPLAY_CHUNK_BYTES: usize = 32 * 1024;
 /// 次级视图积压超过该值说明对端已卡死（Starlink WS 队列快满），直接解除订阅。
 const SECONDARY_MAX_PENDING: usize = 2 * 1024 * 1024;
 const INPUT_LIMIT: usize = 64 * 1024;
+/// 单次 `terminal_write_prompt` 接受的最大提示词长度（2 MiB）。
+const PROMPT_INPUT_LIMIT: usize = 2 * 1024 * 1024;
 const WATCHER_ACTIVE_POLL_MS: u64 = 250;
 const WATCHER_IDLE_POLL_MS: u64 = 1500;
 const WATCHER_IDLE_BACKOFF_TICKS: u32 = 8;
@@ -94,7 +96,45 @@ impl Default for OutputHub {
     }
 }
 
+/// The PTY holds a weak reference, so cancelling a turn automatically drops its observer.
+#[derive(Default)]
+pub(crate) struct CliReply {
+    tag: String,
+    text: Mutex<Option<String>>,
+}
+
+impl CliReply {
+    pub(crate) fn take(&self) -> Option<String> {
+        self.text.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+pub(crate) struct AgyPromptEditorChannel {
+    stage_path: PathBuf,
+    ack_path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl AgyPromptEditorChannel {
+    fn new(stage_path: PathBuf, ack_path: PathBuf) -> Self {
+        Self {
+            stage_path,
+            ack_path,
+            lock: Mutex::new(()),
+        }
+    }
+}
+
+impl Drop for AgyPromptEditorChannel {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.stage_path);
+        let _ = std::fs::remove_file(&self.ack_path);
+        let _ = std::fs::remove_file(agy_prompt_abort_path(&self.stage_path));
+    }
+}
+
 pub(crate) struct Session {
+    reply: Mutex<std::sync::Weak<CliReply>>,
     thread_id: Option<String>,
     cli_kind: Option<TerminalCliKind>,
     alt_screen: bool,
@@ -103,20 +143,62 @@ pub(crate) struct Session {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     last_activity_ms: AtomicI64,
+    last_output_ms: AtomicI64,
+    output_seq: AtomicU64,
     watcher_notify: tokio::sync::Notify,
     output: Mutex<OutputHub>,
     ready: Condvar,
     size: Mutex<(u16, u16)>,
     /// 防并发重复 nudge（`terminal_redraw`）。
     redrawing: AtomicBool,
+    /// Antigravity CLI 外部编辑器快速提示词注入通道（`Ctrl+G` + `--agy-prompt-editor`）。
+    prompt_editor: OnceLock<Arc<AgyPromptEditorChannel>>,
 }
 impl Session {
+    pub(crate) fn watch_reply(&self, tag: String) -> Arc<CliReply> {
+        let reply = Arc::new(CliReply { tag, ..Default::default() });
+        *self.reply.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&reply);
+        reply
+    }
+
+    fn observe_turns(&self, turns: &[AgyTurn]) {
+        let reply = self.reply.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        let Some(reply) = reply else { return };
+        if let Some(turn) = turns.iter().rev().find(|t| t.prompt.trim_start().starts_with(&reply.tag)) {
+            *reply.text.lock().unwrap_or_else(|e| e.into_inner()) = turn.conclusion().map(str::to_owned);
+        }
+    }
+
     pub(crate) fn is_codex(&self) -> bool {
         self.cli_kind == Some(TerminalCliKind::Codex)
+    }
+    pub(crate) fn is_devin(&self) -> bool {
+        self.cli_kind == Some(TerminalCliKind::Devin)
+    }
+    pub(crate) fn is_antigravity(&self) -> bool {
+        self.cli_kind == Some(TerminalCliKind::Antigravity)
+    }
+    fn set_prompt_editor(&self, channel: Arc<AgyPromptEditorChannel>) {
+        let _ = self.prompt_editor.set(channel);
+    }
+    fn prompt_editor(&self) -> Option<Arc<AgyPromptEditorChannel>> {
+        self.prompt_editor.get().cloned()
     }
     fn touch_activity(&self) {
         self.last_activity_ms
             .store(crate::threads::now_ms(), Ordering::Relaxed);
+    }
+    fn touch_output_activity(&self) {
+        let now = crate::threads::now_ms();
+        self.last_activity_ms.store(now, Ordering::Relaxed);
+        self.last_output_ms.store(now, Ordering::Relaxed);
+        self.output_seq.fetch_add(1, Ordering::Relaxed);
+    }
+    fn output_seq(&self) -> u64 {
+        self.output_seq.load(Ordering::Relaxed)
+    }
+    fn last_output_ms(&self) -> i64 {
+        self.last_output_ms.load(Ordering::Relaxed)
     }
     fn touch_input_activity(&self) {
         self.touch_activity();
@@ -977,6 +1059,15 @@ const AGY_SETTINGS_ENV_VAR: &str = "NOVA_AGY_SETTINGS_FILE";
 const AGY_STATE_FILE_ENV_VAR: &str = "NOVA_AGY_STATE_FILE";
 const AGY_TITLE_CMD_ENV_VAR: &str = "NOVA_AGY_TITLE_CMD";
 const AGY_TITLE_EXE_ENV_VAR: &str = "NOVA_AGY_TITLE_EXE";
+const AGY_PROMPT_EDITOR_FLAG: &str = "--agy-prompt-editor";
+const AGY_PROMPT_STAGE_ENV_VAR: &str = "NOVA_AGY_PROMPT_STAGE_FILE";
+const AGY_PROMPT_ACK_ENV_VAR: &str = "NOVA_AGY_PROMPT_ACK_FILE";
+const AGY_PROMPT_ORIG_EDITOR_ENV_VAR: &str = "NOVA_AGY_ORIG_EDITOR";
+const AGY_PROMPT_ORIG_VISUAL_ENV_VAR: &str = "NOVA_AGY_ORIG_VISUAL";
+const AGY_PROMPT_STAGE_MAX_AGE_SECS: u64 = 15;
+const AGY_PROMPT_ABORT_MAX_AGE_SECS: u64 = 5;
+const AGY_PROMPT_EDITOR_MIN_BYTES: usize = 192;
+const AGY_PROMPT_EDITOR_MIN_NEWLINES: usize = 2;
 const DEVIN_WIRE_LOG_ENV_VAR: &str = "CHISEL_ACP_WIRE_LOG";
 pub const EV_TERMINAL_AGY_STATE: &str = "terminal:agy-state";
 pub const EV_TERMINAL_AGY_PROMPTS: &str = "terminal:agy-prompts";
@@ -1159,6 +1250,13 @@ pub struct AgyTurn {
     pub cache_read_tokens: Option<u64>,
 }
 
+impl AgyTurn {
+    pub(crate) fn conclusion(&self) -> Option<&str> {
+        self.response.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .or_else(|| self.responses.iter().rev().map(|r| r.text.trim()).find(|s| !s.is_empty()))
+    }
+}
+
 /// Antigravity CLI `title` 状态回调子模式（`nova --agy-state-sink`）：
 /// 从 stdin 读取 CLI 推送的 JSON 状态快照并原子写入 `NOVA_AGY_STATE_FILE`，不输出任何内容。
 pub fn maybe_run_agy_state_sink() -> bool {
@@ -1196,6 +1294,151 @@ pub fn maybe_run_agy_state_sink() -> bool {
         }
     } else {
         let _ = std::fs::write(&state_path, &buf);
+    }
+    true
+}
+
+fn agy_prompt_abort_path(stage_path: &Path) -> PathBuf {
+    let mut os = stage_path.as_os_str().to_os_string();
+    os.push(".abort");
+    PathBuf::from(os)
+}
+
+fn consume_fresh_agy_prompt_abort(stage_path: &Path) -> bool {
+    let abort_path = agy_prompt_abort_path(stage_path);
+    let Ok(meta) = std::fs::metadata(&abort_path) else {
+        return false;
+    };
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|ts| std::time::SystemTime::now().duration_since(ts).ok())
+        .is_none_or(|age| age.as_secs() <= AGY_PROMPT_ABORT_MAX_AGE_SECS);
+    let _ = std::fs::remove_file(&abort_path);
+    fresh
+}
+
+/// 原子认领并消费一次 Nova 暂存的 `agy` 提示词：仅当暂存文件存在且在有效期（15 秒）内时
+/// 追加写入 `agy` 打开的临时编辑文件并落盘 ack；返回 `Ok(true)` 表示已完成快速注入，
+/// 返回 `Ok(false)` 表示当前属于用户手动触发（应透传给原编辑器）。
+fn try_consume_staged_agy_prompt(
+    target_path: &Path,
+    stage_path: &Path,
+    ack_path: Option<&Path>,
+) -> Result<bool, String> {
+    let meta = match std::fs::metadata(stage_path) {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return Ok(false),
+    };
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|ts| std::time::SystemTime::now().duration_since(ts).ok())
+        .is_none_or(|age| age.as_secs() <= AGY_PROMPT_STAGE_MAX_AGE_SECS);
+    let mut claim_os = stage_path.as_os_str().to_os_string();
+    claim_os.push(format!(".claim.{}", std::process::id()));
+    let claim_path = PathBuf::from(claim_os);
+    if std::fs::rename(stage_path, &claim_path).is_err() {
+        return Ok(false);
+    }
+    if !fresh {
+        let _ = std::fs::remove_file(&claim_path);
+        return Ok(false);
+    }
+    let staged = std::fs::read_to_string(&claim_path)
+        .map_err(|e| format!("读取暂存提示词失败：{e}"))?;
+    let _ = std::fs::remove_file(&claim_path);
+    let existing = std::fs::read_to_string(target_path).unwrap_or_default();
+    let combined = if existing.is_empty() {
+        staged
+    } else {
+        format!("{existing}{staged}")
+    };
+    std::fs::write(target_path, combined.as_bytes())
+        .map_err(|e| format!("写入提示词编辑文件失败：{e}"))?;
+    if let Some(ack) = ack_path {
+        let _ = std::fs::write(ack, b"ok");
+    }
+    Ok(true)
+}
+
+fn resolve_fallback_editor(editor_spec: Option<&str>) -> (String, Vec<String>) {
+    let tokens = editor_spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(AGY_PROMPT_EDITOR_FLAG))
+        .map(split_shell_tokens)
+        .unwrap_or_default();
+    if let Some((first, rest)) = tokens.split_first() {
+        (first.clone(), rest.to_vec())
+    } else if cfg!(windows) {
+        ("notepad.exe".to_string(), Vec::new())
+    } else {
+        ("vi".to_string(), Vec::new())
+    }
+}
+
+fn spawn_fallback_editor(editor_spec: Option<&str>, extra_args: &[std::ffi::OsString]) -> i32 {
+    let (program, preset_args) = resolve_fallback_editor(editor_spec);
+    match std::process::Command::new(&program)
+        .args(&preset_args)
+        .args(extra_args)
+        .status()
+    {
+        Ok(status) => status.code().unwrap_or(0),
+        Err(err) => {
+            eprintln!("[nova] launch fallback editor `{program}` failed: {err}");
+            1
+        }
+    }
+}
+
+/// Antigravity CLI 外部编辑器快速提示词注入子模式（`nova --agy-prompt-editor <file>`）：
+/// - 当 Nova 刚为本会话暂存了长提示词时，将暂存内容原子合并写入 `<file>`、落盘 ack 并立刻退出（百毫秒级）；
+/// - 当用户自己在终端中按 `Ctrl+G` 或 `/open` 时（无暂存文件），透明透传给原 `$EDITOR` / `$VISUAL` / 系统默认编辑器。
+pub fn maybe_run_agy_prompt_editor() -> bool {
+    if !std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == AGY_PROMPT_EDITOR_FLAG)
+    {
+        return false;
+    }
+    let extra_args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+    if let (Some(target_arg), Some(stage_path)) = (
+        extra_args.last(),
+        std::env::var_os(AGY_PROMPT_STAGE_ENV_VAR)
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty()),
+    ) {
+        let ack_path = std::env::var_os(AGY_PROMPT_ACK_ENV_VAR)
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        match try_consume_staged_agy_prompt(Path::new(target_arg), &stage_path, ack_path.as_deref())
+        {
+            Ok(true) => return true,
+            Ok(false) => {
+                // 若主进程刚刚超时撤销了一次 Ctrl+G 注入并改走回退路径，迟到的子进程直接静默退出，
+                // 绝不弹出记事本/外部编辑器打扰用户。
+                if consume_fresh_agy_prompt_abort(&stage_path) {
+                    return true;
+                }
+            }
+            Err(err) => {
+                eprintln!("[nova] agy prompt editor inject failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let orig_editor = std::env::var(AGY_PROMPT_ORIG_EDITOR_ENV_VAR)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var(AGY_PROMPT_ORIG_VISUAL_ENV_VAR)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let code = spawn_fallback_editor(orig_editor.as_deref(), &extra_args);
+    if code != 0 {
+        std::process::exit(code);
     }
     true
 }
@@ -1558,6 +1801,57 @@ fn agy_title_command_value() -> &'static str {
     } else {
         "\"$NOVA_AGY_TITLE_EXE\" --agy-state-sink"
     }
+}
+
+fn agy_has_custom_editor_or_vim_setting(existing_cli_dir: Option<&Path>) -> bool {
+    let Some(cli_dir) = existing_cli_dir else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(cli_dir.join("settings.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let has_editor = val["editor"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_vim = val["vimMode"].as_bool() == Some(true)
+        || val["editorMode"]
+            .as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("vim"));
+    has_editor || has_vim
+}
+
+fn agy_prompt_editor_command_value(exe: &Path) -> String {
+    let raw = exe.to_string_lossy();
+    if cfg!(windows) {
+        format!("\"{raw}\" {AGY_PROMPT_EDITOR_FLAG}")
+    } else {
+        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\" {AGY_PROMPT_EDITOR_FLAG}")
+    }
+}
+
+fn apply_agy_prompt_editor_env(command: &mut CommandBuilder, channel: &AgyPromptEditorChannel) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Ok(orig) = std::env::var("EDITOR") {
+        if !orig.trim().is_empty() && !orig.contains(AGY_PROMPT_EDITOR_FLAG) {
+            command.env(AGY_PROMPT_ORIG_EDITOR_ENV_VAR, orig);
+        }
+    }
+    if let Ok(orig) = std::env::var("VISUAL") {
+        if !orig.trim().is_empty() && !orig.contains(AGY_PROMPT_EDITOR_FLAG) {
+            command.env(AGY_PROMPT_ORIG_VISUAL_ENV_VAR, orig);
+        }
+    }
+    let editor_cmd = agy_prompt_editor_command_value(&exe);
+    command.env("EDITOR", &editor_cmd);
+    command.env("VISUAL", &editor_cmd);
+    command.env(AGY_PROMPT_STAGE_ENV_VAR, &channel.stage_path);
+    command.env(AGY_PROMPT_ACK_ENV_VAR, &channel.ack_path);
 }
 
 fn agy_trusted_workspace_paths(cwd: &Path, existing_cli_dir: Option<&Path>) -> Vec<String> {
@@ -5536,6 +5830,7 @@ fn spawn_devin_session_watcher(
                                                 }
                                             }
                                             if last_turns.as_ref() != Some(&wire_tracker.turns) {
+                                                session.observe_turns(&wire_tracker.turns);
                                                 let conv_id = active_devin_id
                                                     .as_deref()
                                                     .or(wire_tracker.session_id.as_deref())
@@ -5754,6 +6049,7 @@ fn spawn_devin_session_watcher(
                                 }
                             }
                             if last_turns.as_ref() != Some(&turns) {
+                                session.observe_turns(&turns);
                                 had_activity = true;
                                 session.touch_activity();
                                 let _ = app.emit(
@@ -6319,6 +6615,7 @@ fn spawn_agy_session_watcher(
                         }
                     }
                     if last_turns.as_ref() != Some(&turns) {
+                        session.observe_turns(&turns);
                         had_activity = true;
                         session.touch_activity();
                         let _ = app.emit(
@@ -6665,6 +6962,13 @@ fn apply_agy_account_env(command: &mut CommandBuilder, home: &Path) {
     {
         command.env("USERPROFILE", home);
         command.env(crate::antigravity::DISABLE_AUTO_UPDATE_ENV, "true");
+        // 确保临时目录存在，避免隔离 profile 下 `agy` 按 Ctrl+G 创建 jetski-prompt-*.txt 时报目录不存在。
+        let temp_dir = std::env::var_os("TEMP")
+            .or_else(|| std::env::var_os("TMP"))
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| home.join("AppData").join("Local").join("Temp"));
+        let _ = std::fs::create_dir_all(&temp_dir);
     }
     command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true");
     command.env_remove("AGY_ADC_AUTH");
@@ -6822,6 +7126,7 @@ where
         crate::acp::assign_pid_to_agent_job(pid);
     }
     let session = Arc::new(Session {
+        reply: Mutex::default(),
         thread_id,
         cli_kind,
         alt_screen,
@@ -6830,11 +7135,14 @@ where
         killer: Mutex::new(child.clone_killer()),
         pid,
         last_activity_ms: AtomicI64::new(crate::threads::now_ms()),
+        last_output_ms: AtomicI64::new(crate::threads::now_ms()),
+        output_seq: AtomicU64::new(0),
         watcher_notify: tokio::sync::Notify::new(),
         output: Mutex::new(OutputHub::default()),
         ready: Condvar::new(),
         size: Mutex::new((size.cols, size.rows)),
         redrawing: AtomicBool::new(false),
+        prompt_editor: OnceLock::new(),
     });
     sessions.insert(id.clone(), session.clone());
     drop(sessions);
@@ -6929,11 +7237,17 @@ where
                                 }
                             }
                         }
+                        #[cfg(windows)]
+                        let answer_cursor = queried_cursor && hub.subscribers.is_empty();
                         drop(hub);
+                        #[cfg(windows)]
+                        if answer_cursor {
+                            live.finish_cursor_handshake();
+                        }
                         if removed {
                             live.ready.notify_all();
                         }
-                        live.touch_activity();
+                        live.touch_output_activity();
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) if cfg!(unix) && error.raw_os_error() == Some(5) => break,
@@ -7001,6 +7315,43 @@ pub async fn terminal_create(
     allow_resume: Option<bool>,
 ) -> Result<TerminalCreateResult, String> {
     require_main(&webview)?;
+    create_terminal_pty(
+        app, state, manager, id, thread_id, cwd, cols, rows, on_event, init_command, allow_resume, false,
+    ).await
+}
+
+/// Background advisors use the same launch, account isolation, session watchers
+/// and resume logic as the UI. Detach the temporary viewer to avoid backpressure.
+pub(crate) async fn ensure_advisor_pty(app: &AppHandle, tid: &str) -> Result<(), String> {
+    let manager = app.state::<TerminalManager>();
+    if manager.has_live_session_for_thread(tid) {
+        return Ok(());
+    }
+    let created = create_terminal_pty(
+        app.clone(), app.state(), manager.clone(), uuid::Uuid::new_v4().to_string(),
+        Some(tid.to_owned()), None, 120, 36, Channel::new(|_| Ok(())), None, Some(true), true,
+    ).await?;
+    if let (Some(id), Some(viewer)) = (created.session_id, created.viewer_id) {
+        manager.detach_viewer(&id, viewer)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_terminal_pty(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    manager: State<'_, TerminalManager>,
+    id: String,
+    thread_id: Option<String>,
+    cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+    on_event: Channel<TerminalEvent>,
+    init_command: Option<String>,
+    allow_resume: Option<bool>,
+    advisor: bool,
+) -> Result<TerminalCreateResult, String> {
     uuid::Uuid::parse_str(&id).map_err(|_| "无效的终端标识")?;
     let size = size(cols, rows)?;
     let channel_id = Some(on_event.id());
@@ -7012,6 +7363,15 @@ pub async fn terminal_create(
     };
     if let Some(tid) = thread_id.as_deref() {
         if let Some((existing_id, existing_session)) = manager.find_live_session_for_thread(tid) {
+            // Never evict a real UI viewer if it opened the thread during startup.
+            if advisor {
+                return Ok(TerminalCreateResult {
+                    init_command: None, alt_screen: existing_session.alt_screen,
+                    cli_kind: existing_session.cli_kind.map(TerminalCliKind::as_str),
+                    session_id: Some(existing_id), viewer_id: None, reused: true,
+                    primary: false, cols: None, rows: None,
+                });
+            }
             let (cur_cols, cur_rows) = existing_session.current_size();
             let viewer = on_event.clone();
             let target = existing_id.clone();
@@ -7061,6 +7421,9 @@ pub async fn terminal_create(
         }
         None => (None, None, None, None, None),
     };
+    if advisor && !thread_config.as_ref().is_some_and(|cfg| !cfg.mode.is_command()) {
+        return Err("指挥目标必须是受管 CLI 终端".into());
+    }
     let (shell, args, antigravity_path, devin_path, codex_cli_path) = {
         let settings = state.settings.lock().map_err(|e| e.to_string())?;
         let (shell, args) = resolve_shell_and_args(
@@ -7092,6 +7455,7 @@ pub async fn terminal_create(
             on_event,
             cfg,
             allow_resume.unwrap_or(false),
+            advisor,
         )
         .await;
     }
@@ -7226,6 +7590,9 @@ pub async fn terminal_create(
         None
     };
 
+    if advisor && is_direct_agy && has_saved_agy_id && resume_id.is_none() {
+        return Err("无法恢复反重力 CLI 历史，请检查账号及会话记录，或重置指挥会话绑定".into());
+    }
     let orchestrator_context = thread_id
         .as_deref()
         .map(str::trim)
@@ -7258,6 +7625,15 @@ pub async fn terminal_create(
         let model_for_spawn = agy_model.clone();
         let automation_for_spawn = automation_endpoint.clone();
         let orchestrator_ctx_for_spawn = orchestrator_context.clone();
+        let prompt_editor = (!agy_has_custom_editor_or_vim_setting(cli_dir.as_deref())).then(|| {
+            Arc::new(AgyPromptEditorChannel::new(
+                log_dir.join(format!("{id}.prompt.stage")),
+                log_dir.join(format!("{id}.prompt.ack")),
+            ))
+        });
+        let prompt_editor_for_spawn = prompt_editor.clone();
+        let id_for_attach = id.clone();
+        let manager_for_attach = manager_ref.clone();
         let alt_screen = effective_settings.is_some();
         tauri::async_runtime::spawn_blocking(move || {
             let mut command = agy_command(
@@ -7271,6 +7647,9 @@ pub async fn terminal_create(
                 state_for_spawn.as_deref(),
             )?;
             apply_agy_account_env(&mut command, &home);
+            if let Some(ref editor) = prompt_editor_for_spawn {
+                apply_agy_prompt_editor_env(&mut command, editor);
+            }
             if let Some(ref endpoint) = automation_for_spawn {
                 apply_automation_mcp_env(&mut command, endpoint);
             }
@@ -7288,7 +7667,13 @@ pub async fn terminal_create(
                 channel_id,
                 is_remote,
                 move |event| on_event.send(event).map_err(|e| e.to_string()),
-            )
+            )?;
+            if let Some(editor) = prompt_editor_for_spawn {
+                if let Ok(session) = manager_for_attach.get(&id_for_attach) {
+                    session.set_prompt_editor(editor);
+                }
+            }
+            Ok::<(), String>(())
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -7343,6 +7728,9 @@ pub async fn terminal_create(
     };
 
     if let Some(program) = direct_devin_program {
+        if advisor && has_saved_devin_id && devin_resume_id.is_none() {
+            return Err("无法恢复 Devin CLI 历史，请检查会话记录，或重置指挥会话绑定".into());
+        }
         let wire_log_path = if thread_id.is_some() {
             let log_dir = state.config_dir.join("terminal-devin-logs");
             let _ = std::fs::create_dir_all(&log_dir);
@@ -7658,6 +8046,326 @@ pub async fn terminal_write(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalPromptSubmitMode {
+    None,
+    Enter,
+    Steer,
+}
+
+pub(crate) fn should_use_agy_prompt_editor(normalized: &str) -> bool {
+    !normalized.is_empty()
+        && (normalized.len() >= AGY_PROMPT_EDITOR_MIN_BYTES
+            || normalized.bytes().filter(|&b| b == b'\n').count() >= AGY_PROMPT_EDITOR_MIN_NEWLINES)
+}
+
+fn encode_soft_multiline_chunks_fast(text: &str, max_chunk_bytes: usize) -> Vec<Vec<u8>> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_chunk_bytes.max(4);
+    let mut chunks = Vec::new();
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            chunks.push(vec![0x1b, 0x0d]);
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let mut start = 0usize;
+        while start < line.len() {
+            let mut end = (start + limit).min(line.len());
+            while end > start && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start {
+                end = line[start..]
+                    .chars()
+                    .next()
+                    .map(|c| start + c.len_utf8())
+                    .unwrap_or(line.len());
+            }
+            chunks.push(line.as_bytes()[start..end].to_vec());
+            start = end;
+        }
+    }
+    chunks
+}
+
+fn write_bracketed_paste_sync(session: &Session, normalized: &str) -> Result<(), String> {
+    let cleaned = normalized.replace('\x1b', "");
+    let frame = format!("\x1b[200~{cleaned}\x1b[201~");
+    for chunk in frame.as_bytes().chunks(4096) {
+        session.write_bytes(chunk)?;
+    }
+    Ok(())
+}
+
+fn try_paste_via_agy_prompt_editor_sync(
+    session: &Session,
+    channel: &AgyPromptEditorChannel,
+    normalized: &str,
+) -> Result<bool, String> {
+    if session.is_closed() {
+        return Err("终端已关闭".into());
+    }
+    let _guard = channel.lock.lock().unwrap_or_else(|e| e.into_inner());
+    let abort_path = agy_prompt_abort_path(&channel.stage_path);
+    let _ = std::fs::remove_file(&channel.ack_path);
+    let _ = std::fs::remove_file(&abort_path);
+    if let Some(parent) = channel.stage_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut tmp_os = channel.stage_path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    if std::fs::write(&tmp_path, normalized.as_bytes()).is_err()
+        || std::fs::rename(&tmp_path, &channel.stage_path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        if std::fs::write(&channel.stage_path, normalized.as_bytes()).is_err() {
+            return Ok(false);
+        }
+    }
+    struct Cleanup<'a>(&'a Path, &'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+            let _ = std::fs::remove_file(self.1);
+        }
+    }
+    let _cleanup = Cleanup(&channel.stage_path, &channel.ack_path);
+
+    session.write_bytes(&[0x07])?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    let mut acked = false;
+    while std::time::Instant::now() < deadline {
+        if session.is_closed() {
+            return Err("终端已关闭".into());
+        }
+        if channel.ack_path.exists() {
+            acked = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if !acked {
+        // 尝试原子撤回 stage 文件：若已被子进程 rename 认领（NotFound），则再给子进程短暂时间写完 ack，
+        // 避免主进程误判超时后重复注入；若成功撤回，则落盘短时 abort 标记抑制迟到进程弹窗。
+        let removed_unclaimed = std::fs::remove_file(&channel.stage_path).is_ok();
+        if !removed_unclaimed {
+            let grace = std::time::Instant::now() + std::time::Duration::from_millis(600);
+            while std::time::Instant::now() < grace {
+                if session.is_closed() {
+                    return Err("终端已关闭".into());
+                }
+                if channel.ack_path.exists() {
+                    acked = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if !acked {
+            if removed_unclaimed {
+                let _ = std::fs::write(&abort_path, b"abort");
+            }
+            return Ok(false);
+        }
+    }
+
+    // 必须在看到 ack 之后才采样 output_seq：Ctrl+G 触发 TUI 挂起时本身会产生输出，
+    // 这里等待的是子进程退出后 agy 恢复 TUI 并把提示词重绘到输入框的那一帧。
+    let seq_at_ack = session.output_seq();
+    let redraw_deadline = std::time::Instant::now() + std::time::Duration::from_millis(260);
+    let mut saw_resume_output = false;
+    while std::time::Instant::now() < redraw_deadline {
+        if session.is_closed() {
+            return Err("终端已关闭".into());
+        }
+        if session.output_seq() != seq_at_ack {
+            saw_resume_output = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if saw_resume_output {
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
+        while std::time::Instant::now() < settle_deadline {
+            if session.is_closed() {
+                return Err("终端已关闭".into());
+            }
+            let quiet_ms = crate::threads::now_ms()
+                .saturating_sub(session.last_output_ms())
+                .max(0);
+            if quiet_ms >= 45 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }
+    Ok(true)
+}
+
+async fn wait_for_session_idle_settle(
+    session: &Session,
+    min_delay_ms: u64,
+    idle_ms: u64,
+    max_wait_ms: u64,
+) -> Result<(), String> {
+    let start = crate::threads::now_ms();
+    loop {
+        if session.is_closed() {
+            return Err("终端已关闭".into());
+        }
+        let now = crate::threads::now_ms();
+        let elapsed = now.saturating_sub(start).max(0) as u64;
+        if elapsed >= max_wait_ms {
+            return Ok(());
+        }
+        let quiet = now
+            .saturating_sub(session.last_output_ms().max(start))
+            .max(0) as u64;
+        if elapsed >= min_delay_ms && quiet >= idle_ms {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+/// 单次统一向运行中的终端写入完整提示词并可选提交：
+/// - `Codex`：直接走后端单次 4KB 分块 bracketed paste + 输出稳态等待后 Enter；
+/// - `Antigravity`（长文本/多行且具备外部编辑器通道时）：通过 `Ctrl+G` + `--agy-prompt-editor`
+///   百毫秒级原子注入（保留已有草稿前缀，未收到 ack 时自动回退到后端 PTY 分块写入）；
+/// - 其他终端或回退路径：在 Rust 侧以 2KB/4KB 分块直接写 PTY，免除前端数百次 IPC 与 15.6ms 定时器节流。
+pub(crate) async fn write_prompt_to_session(
+    session: Arc<Session>,
+    text: String,
+    submit: TerminalPromptSubmitMode,
+    use_bracketed_paste: bool,
+    allow_editor_fast_path: bool,
+) -> Result<(), String> {
+    if session.is_closed() {
+        return Err("终端已关闭".into());
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.len() > PROMPT_INPUT_LIMIT {
+        return Err("单次终端提示词不能超过 2 MiB".into());
+    }
+
+    let mut used_editor_fast_path = false;
+    if !normalized.is_empty() {
+        if session.is_codex() || (!cfg!(windows) && use_bracketed_paste) {
+            let s = session.clone();
+            let payload = normalized.clone();
+            tauri::async_runtime::spawn_blocking(move || write_bracketed_paste_sync(&s, &payload))
+                .await
+                .map_err(|e| e.to_string())??;
+        } else {
+            if allow_editor_fast_path
+                && submit != TerminalPromptSubmitMode::Steer
+                && session.is_antigravity()
+                && should_use_agy_prompt_editor(&normalized)
+            {
+                if let Some(channel) = session.prompt_editor() {
+                    let s = session.clone();
+                    let payload = normalized.clone();
+                    used_editor_fast_path = tauri::async_runtime::spawn_blocking(move || {
+                        try_paste_via_agy_prompt_editor_sync(&s, &channel, &payload)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??;
+                }
+            }
+            if !used_editor_fast_path {
+                let is_conpty = cfg!(windows);
+                let chunks = encode_soft_multiline_chunks_fast(
+                    &normalized,
+                    if is_conpty { 2048 } else { 4096 },
+                );
+                let total = chunks.len();
+                for (i, chunk) in chunks.into_iter().enumerate() {
+                    if session.is_closed() {
+                        return Err("终端已关闭".into());
+                    }
+                    let is_soft_newline = chunk.as_slice() == [0x1b, 0x0d];
+                    if is_soft_newline && i > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                        if session.is_closed() {
+                            return Err("终端已关闭".into());
+                        }
+                    }
+                    let s = session.clone();
+                    tauri::async_runtime::spawn_blocking(move || s.write_bytes(&chunk))
+                        .await
+                        .map_err(|e| e.to_string())??;
+                    if i + 1 < total {
+                        let pause_ms = if is_soft_newline {
+                            16
+                        } else if is_conpty {
+                            4
+                        } else {
+                            0
+                        };
+                        if pause_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if submit != TerminalPromptSubmitMode::None {
+        if (session.is_devin() || session.is_codex()) && !normalized.is_empty() {
+            wait_for_session_idle_settle(&session, 120, 90, 900).await?;
+        } else if !used_editor_fast_path {
+            let settle_ms = (100 + (normalized.len() / 2000) * 20).min(240) as u64;
+            tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+        }
+        if session.is_closed() {
+            return Err("终端已关闭".into());
+        }
+        let submit_bytes: &'static [u8] =
+            if submit == TerminalPromptSubmitMode::Steer && !session.is_devin() && !session.is_codex()
+            {
+                &[0x1b, 0x6d]
+            } else {
+                &[0x0d]
+            };
+        let s = session.clone();
+        tauri::async_runtime::spawn_blocking(move || s.write_bytes(submit_bytes))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn terminal_write_prompt(
+    webview: Webview,
+    manager: State<'_, TerminalManager>,
+    id: String,
+    text: String,
+    submit: TerminalPromptSubmitMode,
+    use_bracketed_paste: Option<bool>,
+    allow_editor_fast_path: Option<bool>,
+) -> Result<(), String> {
+    require_main(&webview)?;
+    let session = manager.get(&id)?;
+    write_prompt_to_session(
+        session,
+        text,
+        submit,
+        use_bracketed_paste.unwrap_or(false),
+        allow_editor_fast_path.unwrap_or(true),
+    )
+    .await
 }
 #[tauri::command]
 pub async fn terminal_resize(
@@ -9027,9 +9735,11 @@ mod tests {
             .as_deref(),
             Some("agy --log-file \"%NOVA_AGY_LOG_FILE%\" --settings \"%NOVA_AGY_SETTINGS_FILE%\"")
         );
+        // Use the test host's path separator when checking executable recognition.
+        let agy_exe = if cfg!(windows) { r"C:\Tools\agy.exe" } else { "/opt/tools/agy" };
         assert_eq!(
             rewrite_agy_init_command(
-                "  & \"C:\\Tools\\agy.exe\" --model pro\n",
+                &format!("  & \"{agy_exe}\" --model pro\n"),
                 "agy",
                 "$env:NOVA_AGY_LOG_FILE",
                 Some("$env:NOVA_AGY_SETTINGS_FILE"),
@@ -9037,7 +9747,7 @@ mod tests {
                 None
             )
             .as_deref(),
-            Some("  & \"C:\\Tools\\agy.exe\" --resume 11111111-1111-4111-8111-111111111111 --log-file \"$env:NOVA_AGY_LOG_FILE\" --settings \"$env:NOVA_AGY_SETTINGS_FILE\" --model pro\n")
+            Some(format!("  & \"{agy_exe}\" --resume 11111111-1111-4111-8111-111111111111 --log-file \"$env:NOVA_AGY_LOG_FILE\" --settings \"$env:NOVA_AGY_SETTINGS_FILE\" --model pro\n").as_str())
         );
         // Existing resume / continue / log-file / settings flags are respected.
         assert_eq!(
@@ -9060,7 +9770,7 @@ mod tests {
         // 带路径的 agy 改用补丁副本；裸 agy 保留原名，靠 PATH 前置遮蔽。
         assert_eq!(
             rewrite_agy_init_command(
-                "  & \"C:\\Tools\\agy.exe\" --model pro",
+                &format!("  & \"{agy_exe}\" --model pro"),
                 "agy",
                 "$env:NOVA_AGY_LOG_FILE",
                 None,
@@ -11120,6 +11830,73 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         ));
     }
 
+    // Exercise actual PTY delivery with a local byte sink. Simulate the CLI's
+    // structured watcher independently so stale/manual replies cannot pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advisor_runs_two_roles_in_one_pty_and_matches_only_current_turn() {
+        use crate::settings::TerminalMenuMode;
+        use tokio::time::{sleep, timeout, Duration};
+        let manager = TerminalManager::default();
+        for (kind, mode) in [
+            (TerminalCliKind::Codex, TerminalMenuMode::Codex),
+            (TerminalCliKind::Devin, TerminalMenuMode::Devin),
+            (TerminalCliKind::Antigravity, TerminalMenuMode::Antigravity),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("received");
+            let mut command = CommandBuilder::new("sh");
+            command.args(["-c", "stty raw -echo && exec cat > received"]);
+            command.cwd(dir.path());
+            let id = uuid::Uuid::new_v4().to_string();
+            let tid = kind.as_str();
+            start_with_kind(
+                manager.clone(), id.clone(), Some(tid.into()), Some(kind), false, command,
+                size(100, 36).unwrap(), None, false, |_| Ok(()),
+            ).unwrap();
+            manager.detach_viewer(&id, 1).unwrap();
+            let session = manager.get(&id).unwrap();
+            let phase = |p| { manager.set_session_agy_phase(&id, tid, kind, p, None); };
+            phase(AgyAgentPhase::Idle);
+            let mut turns = Vec::new();
+            let mut offset = 0;
+            for (prompt, expected) in [("规划", "the plan"), ("验证", "the verdict")] {
+                let driver = crate::orchestrator::run_on_pty(&manager, tid, mode, prompt, || false);
+                let watcher = async {
+                    let input = loop {
+                        let bytes = std::fs::read(&log).unwrap_or_default();
+                        if bytes.len() > offset && bytes.ends_with(b"\r") {
+                            let text = String::from_utf8_lossy(&bytes[offset..]).into_owned();
+                            if text.contains(prompt) {
+                                offset = bytes.len();
+                                break text;
+                            }
+                        }
+                        sleep(Duration::from_millis(20)).await;
+                    };
+                    assert_eq!(input.starts_with("\x1b[200~"), kind == TerminalCliKind::Codex);
+                    let start = input.find("[Nova 委派 ").unwrap();
+                    let tag = &input[start..=start + input[start..].find(']').unwrap()];
+                    phase(AgyAgentPhase::Working);
+                    session.observe_turns(&turns);
+                    turns.push(AgyTurn { prompt: format!("{tag}\n{prompt}"),
+                        response: Some(expected.into()), ..Default::default() });
+                    turns.push(AgyTurn { prompt: "manual".into(), response: Some("wrong".into()), ..Default::default() });
+                    session.observe_turns(&turns);
+                    phase(AgyAgentPhase::Idle);
+                };
+                let (result, _) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(driver, watcher)
+                }).await.unwrap();
+                assert_eq!(result.unwrap(), expected);
+                assert!(Arc::ptr_eq(&session, &manager.get(&id).unwrap()));
+                assert!(session.reply.lock().unwrap().upgrade().is_none());
+            }
+            assert!(crate::orchestrator::run_on_pty(&manager, tid, mode, "skip", || true).await.is_err());
+            manager.close_all();
+        }
+    }
+
     #[test]
     fn runtime_snapshot_tracks_cli_running_and_task_count() {
         let manager = TerminalManager::default();
@@ -12150,5 +12927,105 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         reconcile_agy_turns_with_live_task_count(&mut timer_later, Some(1));
         assert!(timer_later[0].background_tasks[0].running);
         assert!(!timer_later[0].background_tasks[1].running);
+    }
+
+    #[test]
+    fn agy_prompt_editor_consumes_staged_prompt_preserving_prefix_and_rejects_second_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("jetski-prompt-123.txt");
+        let stage = dir.path().join("session.prompt.stage");
+        let ack = dir.path().join("session.prompt.ack");
+
+        // 无暂存文件时视为用户手动触发，不修改目标文件。
+        std::fs::write(&target, "existing draft").unwrap();
+        assert!(!try_consume_staged_agy_prompt(&target, &stage, Some(&ack)).unwrap());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "existing draft");
+        assert!(!ack.exists());
+
+        // 有新鲜暂存文件时原子认领、保留已有草稿前缀并落盘 ack。
+        std::fs::write(&target, "PREFIX_DRAFT ").unwrap();
+        std::fs::write(&stage, "第一行\n第二行\n第三行").unwrap();
+        assert!(try_consume_staged_agy_prompt(&target, &stage, Some(&ack)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "PREFIX_DRAFT 第一行\n第二行\n第三行"
+        );
+        assert!(ack.exists());
+        assert!(!stage.exists());
+
+        // 同一暂存不会二次消费。
+        assert!(!try_consume_staged_agy_prompt(&target, &stage, Some(&ack)).unwrap());
+    }
+
+    #[test]
+    fn agy_prompt_abort_marker_suppresses_late_editor_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("s.prompt.stage");
+        let abort = agy_prompt_abort_path(&stage);
+        assert!(!consume_fresh_agy_prompt_abort(&stage));
+
+        std::fs::write(&abort, b"abort").unwrap();
+        assert!(consume_fresh_agy_prompt_abort(&stage));
+        assert!(!abort.exists());
+        assert!(!consume_fresh_agy_prompt_abort(&stage));
+    }
+
+    #[test]
+    fn resolve_fallback_editor_parses_quoted_command_and_skips_self_recursion() {
+        let (prog, args) =
+            resolve_fallback_editor(Some(r#""C:\Program Files\Code\code.exe" --wait -n"#));
+        assert_eq!(prog, r#"C:\Program Files\Code\code.exe"#);
+        assert_eq!(args, vec!["--wait", "-n"]);
+
+        // 包含自身 --agy-prompt-editor 标记时必须回退默认编辑器，防止无限递归。
+        let (fallback, fallback_args) =
+            resolve_fallback_editor(Some(r#""D:\Nova\nova.exe" --agy-prompt-editor"#));
+        assert_eq!(fallback, if cfg!(windows) { "notepad.exe" } else { "vi" });
+        assert!(fallback_args.is_empty());
+    }
+
+    #[test]
+    fn agy_has_custom_editor_or_vim_setting_detects_editor_and_vim_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!agy_has_custom_editor_or_vim_setting(None));
+        assert!(!agy_has_custom_editor_or_vim_setting(Some(dir.path())));
+
+        std::fs::write(dir.path().join("settings.json"), r#"{"altScreenMode":"always"}"#).unwrap();
+        assert!(!agy_has_custom_editor_or_vim_setting(Some(dir.path())));
+
+        std::fs::write(dir.path().join("settings.json"), r#"{"editor":"code --wait"}"#).unwrap();
+        assert!(agy_has_custom_editor_or_vim_setting(Some(dir.path())));
+
+        std::fs::write(dir.path().join("settings.json"), r#"{"vimMode":true}"#).unwrap();
+        assert!(agy_has_custom_editor_or_vim_setting(Some(dir.path())));
+
+        std::fs::write(dir.path().join("settings.json"), r#"{"editorMode":"VIM"}"#).unwrap();
+        assert!(agy_has_custom_editor_or_vim_setting(Some(dir.path())));
+    }
+
+    #[test]
+    fn should_use_agy_prompt_editor_and_fast_multiline_chunks_respect_thresholds_and_utf8() {
+        assert!(!should_use_agy_prompt_editor(""));
+        assert!(!should_use_agy_prompt_editor("简短单行提问"));
+        assert!(!should_use_agy_prompt_editor("第一行\n第二行"));
+        assert!(should_use_agy_prompt_editor("第一行\n第二行\n第三行"));
+        assert!(should_use_agy_prompt_editor(&"a".repeat(AGY_PROMPT_EDITOR_MIN_BYTES)));
+
+        let chunks = encode_soft_multiline_chunks_fast("你好世界\r\n第二行\r第三行", 7);
+        assert_eq!(
+            chunks.iter().filter(|c| c.as_slice() == [0x1b, 0x0d]).count(),
+            2
+        );
+        for chunk in &chunks {
+            assert!(chunk.len() <= 7);
+            if chunk.as_slice() != [0x1b, 0x0d] {
+                assert!(std::str::from_utf8(chunk).is_ok());
+            }
+        }
+        let flat: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(
+            String::from_utf8(flat).unwrap(),
+            "你好世界\x1b\r第二行\x1b\r第三行"
+        );
     }
 }

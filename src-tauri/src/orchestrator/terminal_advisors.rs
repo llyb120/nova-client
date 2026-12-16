@@ -1,0 +1,348 @@
+//! A managed CLI advisor owns a normal Nova terminal thread. Only the configured
+//! menu can launch it; no PTY identifier or shell command comes from a model.
+use super::types::{DelegateRunnerKind, DelegateTarget};
+use crate::{
+    remote::remote_terminal_ask,
+    settings::{TerminalMenuItem, TerminalMenuMode},
+    threads::{TerminalSessionConfig, Thread},
+    workspace_terminal::{self as terminal, AgyAgentPhase, AgyTurn},
+    AppState,
+};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager};
+use tokio::time::sleep;
+
+impl DelegateRunnerKind {
+    pub(super) fn cli_mode(self) -> Option<TerminalMenuMode> {
+        match self {
+            Self::CodexCli => Some(TerminalMenuMode::Codex),
+            Self::AntigravityCli => Some(TerminalMenuMode::Antigravity),
+            Self::DevinCli => Some(TerminalMenuMode::Devin),
+            Self::Lyra | Self::AntigravityAcp => None,
+        }
+    }
+}
+
+impl DelegateTarget {
+    pub(super) fn display_model(&self) -> String {
+        if self.runner.cli_mode().is_none() {
+            return self.model.clone();
+        }
+        if self.model.is_empty() {
+            self.runner.as_str().to_owned()
+        } else {
+            format!("{} / {}", self.runner.as_str(), self.model)
+        }
+    }
+
+    pub(super) fn cli_config(
+        &self,
+        menus: &[TerminalMenuItem],
+    ) -> Result<TerminalSessionConfig, String> {
+        let mode = self.runner.cli_mode().ok_or("请选择终端 CLI")?;
+        let item = menus
+            .iter()
+            .find(|item| item.id == self.terminal_menu_id && !item.name.trim().is_empty())
+            .ok_or("终端 CLI 菜单已移除，请重新配置规划器或验证器")?;
+        let account = match mode {
+            TerminalMenuMode::Codex => item.codex_account_id.as_deref(),
+            TerminalMenuMode::Antigravity => item.agy_account_id.as_deref(),
+            _ => None,
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+        if self.advisor_role.is_none()
+            || item.mode != mode
+            || item.model.trim() != self.model
+            || account.unwrap_or_default() != self.terminal_account_id
+        {
+            return Err("终端菜单的 CLI、模型或账号已变更，请重新确认指挥配置".into());
+        }
+        Ok(TerminalSessionConfig {
+            menu_item_id: Some(item.id.clone()),
+            mode,
+            model: self.model.clone(),
+            codex_account_id: account
+                .filter(|_| mode == TerminalMenuMode::Codex)
+                .map(str::to_owned),
+            agy_account_id: account
+                .filter(|_| mode == TerminalMenuMode::Antigravity)
+                .map(str::to_owned),
+            unlock_region: mode == TerminalMenuMode::Antigravity && item.unlock_region,
+            // Planning and review should never grant automatic command approval.
+            bypass_permissions: false,
+            ..Default::default()
+        })
+    }
+}
+
+pub(super) fn managed_child(thread: &Thread) -> bool {
+    thread.terminal_thread
+        && thread.parent_thread_id.is_some()
+        && thread
+            .terminal_config
+            .as_ref()
+            .is_some_and(|cfg| !cfg.mode.is_command() && cfg.menu_item_id.is_some())
+}
+
+pub(super) fn matches_config(thread: &Thread, cfg: &TerminalSessionConfig) -> bool {
+    managed_child(thread)
+        && thread.terminal_config.as_ref().is_some_and(|saved| {
+            // An unspecified account is pinned to the original account on first launch.
+            saved.mode == cfg.mode
+                && saved.model == cfg.model
+                && !saved.bypass_permissions
+                && cfg
+                    .agy_account_id
+                    .as_ref()
+                    .is_none_or(|id| saved.agy_account_id.as_ref() == Some(id))
+                && cfg
+                    .codex_account_id
+                    .as_ref()
+                    .is_none_or(|id| saved.codex_account_id.as_ref() == Some(id))
+        })
+}
+
+const PREFIX: &str = "[Nova 委派 ";
+const TICK: Duration = Duration::from_millis(250);
+
+fn is_advisor_turn(turn: &AgyTurn) -> bool {
+    turn.prompt.trim_start().starts_with(PREFIX)
+}
+
+pub(super) fn history(state: &AppState, tid: &str) -> Vec<AgyTurn> {
+    terminal::agy_turns_for_thread(state, tid)
+        .into_iter()
+        .filter(is_advisor_turn)
+        .collect()
+}
+
+fn tagged_prompt(prompt: &str) -> (String, String) {
+    let tag = format!("{PREFIX}{}]", uuid::Uuid::new_v4());
+    // Keep text out of the terminal's command/key handling, including paste terminators.
+    let clean: String = prompt
+        .replace("\r\n", "\n")
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
+    let payload = format!("{tag}\n{clean}");
+    (tag, payload)
+}
+
+pub(super) async fn run(
+    app: &AppHandle,
+    tid: &str,
+    mode: TerminalMenuMode,
+    prompt: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
+    if cancelled() {
+        return Err("已取消终端委派".into());
+    }
+    terminal::ensure_advisor_pty(app, tid).await?;
+    run_on_pty(
+        &app.state::<AppState>().terminals,
+        tid,
+        mode,
+        prompt,
+        cancelled,
+    )
+    .await
+}
+
+pub(crate) async fn run_on_pty(
+    manager: &terminal::TerminalManager,
+    tid: &str,
+    mode: TerminalMenuMode,
+    prompt: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
+    use AgyAgentPhase::{Error, Idle};
+    let started = Instant::now();
+    let (pty, session) = loop {
+        if cancelled() {
+            return Err("已取消终端委派".into());
+        }
+        if !manager.has_live_session_for_thread(tid) {
+            return Err("终端 CLI 已退出，请打开子会话检查启动配置".into());
+        }
+        if let Some(target) = manager.idle_callback_pty(tid, None) {
+            break target;
+        }
+        if manager.thread_phase(tid) == Some(Error) || started.elapsed().as_secs() >= 45 {
+            return Err("终端 CLI 未就绪，请打开子会话检查登录或项目授权".into());
+        }
+        sleep(TICK).await;
+    };
+    // Let the interactive input widget finish mounting after the first idle event.
+    sleep(Duration::from_millis(320)).await;
+    let (tag, payload) = tagged_prompt(prompt);
+    let reply = session.watch_reply(tag);
+    if !remote_terminal_ask::write_callback_to_pty(manager, tid, &pty, &session, &payload, || {
+        !cancelled()
+    })
+    .await?
+    {
+        return Err("终端 CLI 正忙或已退出，任务未发送".into());
+    }
+
+    let sent = Instant::now();
+    let mut idle_since = None;
+    let mut saw_running = false;
+    loop {
+        sleep(TICK).await;
+        if session.is_closed() {
+            return Err("终端 CLI 在返回结果前退出".into());
+        }
+        if cancelled() {
+            let escapes = if mode == TerminalMenuMode::Devin {
+                2
+            } else {
+                1
+            };
+            let _ = remote_terminal_ask::send_cancel_to_live_thread(manager, tid, escapes).await;
+            return Err("已取消终端委派".into());
+        }
+        match manager.thread_phase(tid) {
+            Some(Error) => return Err("终端 CLI 执行出错，请检查子会话".into()),
+            Some(phase) if phase.is_running() => {
+                saw_running = true;
+                idle_since = None;
+                continue;
+            }
+            Some(Idle) if manager.pty_is_idle(&pty) => {}
+            _ if sent.elapsed().as_secs() < 45 => continue,
+            _ => return Err("无法读取终端 CLI 的执行状态".into()),
+        }
+        let idle = idle_since.get_or_insert_with(Instant::now).elapsed();
+        if idle < TICK {
+            continue;
+        }
+        // Reply and idle notifications may arrive in either order.
+        if let Some(answer) = reply.take() {
+            return Ok(answer);
+        }
+        if idle.as_secs() >= if saw_running { 12 } else { 45 } {
+            return Err("终端 CLI 未返回本轮回复，请检查子会话中的登录、权限或交互提示".into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestrator::{advisors, store, types::*};
+    use serde_json::json;
+
+    #[test]
+    fn terminal_aliases_share_a_saved_binding_only_for_matching_cli_account_and_model() {
+        let mut file = SessionDelegatesFile::default();
+        let view = |id: &str, role: &str| {
+            json!({
+                "runner":"codex_cli", "terminalMenuId":id, "terminalAccountId":"a",
+                "advisorRole":role, "model":"strong", "reuseSession":false,
+            })
+        };
+        let input = serde_json::from_value(json!({
+            "threadId":"main","enabled":true, "stages":[],
+            "targets":[view("one","planner"), view("two","verifier")]
+        }))
+        .unwrap();
+        let cfg = store::set_session_config_in_file(&mut file, input, 1).unwrap();
+        assert!(cfg.shared_advisor_session());
+        let key = cfg.targets[0].session_key();
+        store::set_sticky_thread_in_file(&mut file, "main", &key, "pty-thread");
+        let json = serde_json::to_string(&file).unwrap();
+        let mut loaded: SessionDelegatesFile = serde_json::from_str(&json).unwrap();
+        let mut verifier = loaded.sessions["main"].targets[1].clone();
+        let lookup = |t: &DelegateTarget| {
+            store::get_sticky_thread_in_file(&loaded, "main", &t.session_key())
+        };
+        assert_eq!(lookup(&verifier).as_deref(), Some("pty-thread"));
+        assert!(verifier.reuse_session && !verifier.auto_confirm);
+        verifier.terminal_account_id = "b".into();
+        assert_eq!(lookup(&verifier), None);
+        verifier.terminal_account_id = "a".into();
+        verifier.model = "other".into();
+        assert_eq!(lookup(&verifier), None);
+        verifier.model = "strong".into();
+        verifier.runner = DelegateRunnerKind::DevinCli;
+        assert_eq!(lookup(&verifier), None);
+        assert_eq!(
+            store::reset_sticky_threads_in_file(&mut loaded, "main", Some("verifier")),
+            1
+        );
+        assert_eq!(
+            store::get_sticky_thread_in_file(&loaded, "main", &key),
+            None
+        );
+    }
+
+    #[test]
+    fn cli_defaults_work_but_commands_and_changed_presets_cannot_replace_an_advisor() {
+        for (runner, mode) in [
+            (DelegateRunnerKind::CodexCli, TerminalMenuMode::Codex),
+            (
+                DelegateRunnerKind::AntigravityCli,
+                TerminalMenuMode::Antigravity,
+            ),
+            (DelegateRunnerKind::DevinCli, TerminalMenuMode::Devin),
+        ] {
+            let mut target = DelegateTarget {
+                runner,
+                advisor_role: Some(AdvisorRole::Verifier),
+                terminal_menu_id: "menu".into(),
+                ..Default::default()
+            };
+            advisors::normalize_targets(std::slice::from_mut(&mut target)).unwrap();
+            let mut menu = TerminalMenuItem {
+                id: "menu".into(),
+                name: "My CLI".into(),
+                mode,
+                command: "ignored".into(),
+                shell: "ignored".into(),
+                args: vec!["ignored".into()],
+                bypass_permissions: true,
+                ..Default::default()
+            };
+            let config = target.cli_config(&[menu.clone()]).unwrap();
+            assert_eq!(config.mode, mode);
+            assert!(
+                !config.bypass_permissions
+                    && config.init_command.is_empty()
+                    && config.args.is_empty()
+                    && config.shell.is_empty()
+            );
+            let mut thread = Thread::new(
+                ".".into(),
+                crate::threads::AgentKind::Lyra,
+                None,
+                None,
+                None,
+                false,
+            );
+            thread.terminal_thread = true;
+            thread.terminal_config = Some(config.clone());
+            assert!(!matches_config(&thread, &config));
+            thread.parent_thread_id = Some("main".into());
+            assert!(matches_config(&thread, &config));
+            assert!(target.cli_config(&[]).is_err());
+            menu.model = "other".into();
+            assert!(target.cli_config(&[menu.clone()]).is_err());
+            menu.model.clear();
+            menu.mode = TerminalMenuMode::Command;
+            assert!(target.cli_config(&[menu]).is_err());
+            target.advisor_role = None;
+            assert!(advisors::normalize_targets(&mut [target]).is_err());
+        }
+    }
+
+    #[test]
+    fn each_prompt_is_tagged_and_control_bytes_cannot_reach_the_pty() {
+        let input = "/clear\r\n验证\x1b[201~\x03";
+        let (tag, text) = tagged_prompt(input);
+        assert!(text.starts_with(&tag));
+        assert!(!text.contains(['\x1b', '\x03', '\r']));
+        assert_ne!(tag, tagged_prompt(input).0);
+    }
+}

@@ -868,7 +868,7 @@ pub(crate) async fn write_callback_to_pty(
     terminals: &TerminalManager,
     thread_id: &str,
     pty_id: &str,
-    session: &crate::workspace_terminal::Session,
+    session: &Arc<crate::workspace_terminal::Session>,
     payload: &str,
     claim_delivery: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
@@ -877,31 +877,20 @@ pub(crate) async fn write_callback_to_pty(
     if session.is_closed() || !terminals.pty_is_idle(pty_id) || !claim_delivery() {
         return Ok(false);
     }
-    submit_prompt_with(payload, session.is_codex(), |bytes| session.write_bytes(bytes)).await?;
+    crate::workspace_terminal::write_prompt_to_session(
+        session.clone(),
+        payload.to_string(),
+        crate::workspace_terminal::TerminalPromptSubmitMode::Enter,
+        false,
+        true,
+    )
+    .await?;
     Ok(true)
-}
-
-async fn submit_prompt_with(
-    payload: &str,
-    codex: bool,
-    mut write: impl FnMut(&[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-    if codex {
-        let frame = format!("\x1b[200~{}\x1b[201~", payload.replace('\x1b', ""));
-        for chunk in frame.as_bytes().chunks(4096) {
-            write(chunk)?;
-        }
-    } else {
-        write_text_chunks_with(payload, cfg!(windows), &mut write).await?;
-    }
-    let settle_ms = (100 + (payload.len() / 2000) * 20).min(240) as u64;
-    sleep(Duration::from_millis(settle_ms)).await;
-    write(KEY_ENTER)
 }
 
 /// 将带图片的提示词直写到已运行的反重力 CLI PTY：
 /// 先尝试以原生图片方式粘贴 `native_image_paths`（失败路径自动并入 `fallback_paths` 降级为文本路径），
-/// 再以 ConPTY 安全软换行分块写入正文并发送回车。
+/// 再通过后端单次快速写入正文并发送回车。
 pub(crate) async fn write_prompt_with_images_to_live_thread(
     terminals: &TerminalManager,
     thread_id: &str,
@@ -938,9 +927,14 @@ pub(crate) async fn write_prompt_with_images_to_live_thread(
     let session = terminals
         .live_session_for_thread(thread_id)
         .ok_or("CLI 终端未运行")?;
-    submit_prompt_with(&payload, session.is_codex(), |bytes| {
-        session.write_bytes(bytes)
-    })
+    let allow_editor_fast_path = paste_res.pasted_paths.is_empty();
+    crate::workspace_terminal::write_prompt_to_session(
+        session,
+        payload,
+        crate::workspace_terminal::TerminalPromptSubmitMode::Enter,
+        false,
+        allow_editor_fast_path,
+    )
     .await
 }
 

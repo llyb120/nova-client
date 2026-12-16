@@ -584,6 +584,7 @@ pub(super) async fn launch(
     channel: Channel<TerminalEvent>,
     cfg: &crate::threads::TerminalSessionConfig,
     allow_resume: bool,
+    advisor: bool,
 ) -> Result<TerminalCreateResult, String> {
     let path = state
         .settings
@@ -661,6 +662,9 @@ pub(super) async fn launch(
         None
     };
 
+    if advisor && saved_session_id.is_some() && resume_id.is_none() {
+        return Err("无法恢复 Codex CLI 历史，请检查账号及会话记录，或重置指挥会话绑定".into());
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| format!("创建 Codex 本地连接失败：{e}"))?;
@@ -1870,6 +1874,9 @@ impl Observer {
         }
 
         if update.turns_changed || update.rebound_session {
+            if let Ok(session) = self.manager.get(&self.id) {
+                session.observe_turns(&effective_turns);
+            }
             *self.live_turns.lock().unwrap_or_else(|e| e.into_inner()) = effective_turns.clone();
         }
 

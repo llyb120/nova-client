@@ -286,11 +286,13 @@ async function fallbackDispatchTerminalItem(
     const briefRef: { current: Awaited<ReturnType<typeof prepareTerminalPromptWithDelegateBrief>> | null } = {
       current: null,
     };
+    let pastedImageCount = 0;
     let ok = false;
     try {
       ok = await sendTerminalInput(tab, "", {
         submit: submitMode,
         useTerminalPaste: false,
+        allowEditorFastPath: () => pastedImageCount === 0,
         beforeText: async () => {
           let pasted: string[] = [];
           let failed: string[] = partitioned.nativeImagePaths;
@@ -304,6 +306,7 @@ async function fallbackDispatchTerminalItem(
               failed = partitioned.nativeImagePaths;
             }
           }
+          pastedImageCount = pasted.length;
           if (pasted.length > 0) {
             await new Promise<void>((resolve) => setTimeout(resolve, 120));
           }

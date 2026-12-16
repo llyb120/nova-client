@@ -12,6 +12,7 @@
 //! 完全兼容，两种载体的事件流完全一致。
 
 mod attachments;
+mod builtin_skill;
 pub(crate) mod bridge;
 pub(crate) mod config;
 pub(crate) mod backend_migration;

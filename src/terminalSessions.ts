@@ -71,6 +71,13 @@ export type TerminalRuntimeSnapshotItem = {
   idleMs: number;
   hasChildProcess: boolean;
 };
+export type TerminalPromptSubmitMode = "none" | "enter" | "steer";
+export type TerminalWritePromptOptions = {
+  submit: TerminalPromptSubmitMode;
+  useBracketedPaste?: boolean;
+  allowEditorFastPath?: boolean;
+};
+
 /** Tests replace only this native IPC boundary, not xterm or the component. */
 export const terminalApi = {
   create: (
@@ -101,6 +108,14 @@ export const terminalApi = {
   /** 同尺寸重附着时一次性 nudge，让 TUI 立刻全屏重绘。 */
   redraw: (id: string) => invoke<void>("terminal_redraw", { id }),
   write: (id: string, data: number[]) => invoke<void>("terminal_write", { id, data }),
+  writePrompt: (id: string, text: string, options: TerminalWritePromptOptions) =>
+    invoke<void>("terminal_write_prompt", {
+      id,
+      text,
+      submit: options.submit,
+      useBracketedPaste: !!options.useBracketedPaste,
+      allowEditorFastPath: options.allowEditorFastPath ?? true,
+    }),
   resize: (id: string, cols: number, rows: number) => invoke<void>("terminal_resize", { id, cols, rows }),
   ack: (id: string, bytes: number, viewerId?: number | null) =>
     invoke<void>("terminal_ack", { id, bytes, viewerId: viewerId ?? null }),
@@ -110,6 +125,8 @@ export const terminalApi = {
       checkShellChildren: checkShellChildren ?? [],
     }),
 };
+const defaultTerminalWrite = terminalApi.write;
+const defaultTerminalWritePrompt = terminalApi.writePrompt;
 function terminalGroup() {
   const [tabs, setTabs] = createSignal<TerminalTab[]>([]);
   const [activeId, setActiveId] = createSignal("");
@@ -702,6 +719,10 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       }, 0);
     },
     sendBytes: (_data: Uint8Array) => {},
+    sendPrompt: async (
+      _text: string,
+      _options: TerminalWritePromptOptions,
+    ): Promise<"sent" | "fallback" | "error"> => "fallback",
     setAltScreen(enabled: boolean) {
       if (tab.disposed) return;
       tab.altScreen = enabled;
@@ -934,6 +955,37 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       .finally(() => { tab.queuedInput -= data.length; });
   };
   tab.sendBytes = send;
+  tab.sendPrompt = async (text, opts) => {
+    const canUseBackend =
+      typeof terminalApi.writePrompt === "function" &&
+      (terminalApi.write === defaultTerminalWrite ||
+        terminalApi.writePrompt !== defaultTerminalWritePrompt);
+    if (!canUseBackend) return "fallback";
+    if (tab.disposed || status() === "exited" || status() === "error") return "error";
+    tab.lastActiveAt = Date.now();
+    let outcome: "sent" | "fallback" | "error" = "sent";
+    tab.input = tab.input.then(async () => {
+      await tab.ready;
+      if (tab.disposed || status() === "exited" || status() === "error") {
+        outcome = "error";
+        return;
+      }
+      await terminalApi.writePrompt(tab.id, text, opts);
+      if (!tab.disposed && status() === "running" && error()) setError("");
+    }).catch((err) => {
+      const msg = String(err);
+      // 兼容连接旧版 Starlink 主机（尚未注册 terminal_write_prompt 命令）：静默退回旧版分块写入。
+      if (/terminal_write_prompt/i.test(msg) && /not\s+found|unknown/i.test(msg)) {
+        outcome = "fallback";
+        return;
+      }
+      outcome = "error";
+      tab.writeErrorSeq += 1;
+      if (!tab.disposed && status() !== "exited") setError(msg);
+    });
+    await tab.input;
+    return outcome;
+  };
   terminal.onData((data) => {
     const bytes = new TextEncoder().encode(data);
     // 次视图或回放期间的自动应答会作为裸 ESC 注入目标机 CLI stdin，直接丢弃。
@@ -1313,6 +1365,7 @@ export async function sendTerminalInput(
     submit?: boolean | "steer";
     useTerminalPaste?: boolean;
     skipTx?: boolean;
+    allowEditorFastPath?: boolean | (() => boolean);
     beforeText?: () => Promise<string | null>;
   },
 ): Promise<boolean> {
@@ -1339,9 +1392,30 @@ export async function sendTerminalInput(
       effectiveText = resolved;
     }
     const normalized = effectiveText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const isWindowsConpty = tab.terminal.options.windowsPty?.backend === "conpty";
+    const submitMode: TerminalPromptSubmitMode =
+      options?.submit === false ? "none" : options?.submit === "steer" ? "steer" : "enter";
+    const allowEditorFastPath =
+      typeof options?.allowEditorFastPath === "function"
+        ? options.allowEditorFastPath()
+        : (options?.allowEditorFastPath ?? true);
+    if (
+      !options?.useTerminalPaste &&
+      typeof tab.sendPrompt === "function" &&
+      (normalized.length > 0 || submitMode !== "none")
+    ) {
+      const useBracketedPaste =
+        tab.cliKind === "codex" || (!isWindowsConpty && !!tab.terminal.modes.bracketedPasteMode);
+      const outcome = await tab.sendPrompt(normalized, {
+        submit: submitMode,
+        useBracketedPaste,
+        allowEditorFastPath,
+      });
+      if (outcome === "sent") return ready();
+      if (outcome === "error") return false;
+    }
     const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
     if (normalized.length > 0) {
-      const isWindowsConpty = tab.terminal.options.windowsPty?.backend === "conpty";
       if (tab.cliKind === "codex") {
         const chunks = encodeBracketedPasteChunks(normalized);
         for (let i = 0; i < chunks.length; i++) {
@@ -1441,6 +1515,7 @@ export async function sendTerminalKeySteps(
           submit: false,
           useTerminalPaste: false,
           skipTx: true,
+          allowEditorFastPath: false,
         });
         if (!ok) return false;
       }
