@@ -12,16 +12,18 @@ const report = [];
 const record = name => { report.push({ name, passed: true }); console.log(`PASS ${name}`); };
 try {
   await mkdir(output, { recursive: true });
-  // Guard the real App / WorkspacePanel / Sidebar wiring.
+  // Guard the real pane, terminal creation and workspace wiring.
   const app = await readFile('src/App.tsx', 'utf8');
   assert.doesNotMatch(app, /HomeTerminalPanel|createHomeTerminalState|homeTerminal|toggleTerminal/);
-  assert.match(app, /TerminalSessionView/);
-  assert.match(app, /currentIsTerminal/);
+  assert.match(app, /<PaneColumnsHost/);
+  const panes = await readFile('src/components/PaneColumnsHost.tsx', 'utf8');
+  assert.match(panes, /<TerminalSessionView/);
+  assert.match(panes, /when=\{isTerminal\(\)\}/);
   const panel = await readFile('src/components/WorkspacePanel.tsx', 'utf8');
   assert.doesNotMatch(panel, /WorkspaceTerminal|mode\(\) === "terminal"/);
-  const sidebar = await readFile('src/components/Sidebar.tsx', 'utf8');
-  assert.match(sidebar, /新终端/);
-  assert.match(sidebar, /customTerminalMenus/);
+  const home = await readFile('src/components/HomeView.tsx', 'utf8');
+  assert.match(home, /createTerminalThread\(/);
+  assert.match(home, /terminalMenuItems/);
   const settingsModal = await readFile('src/components/SettingsModal.tsx', 'utf8');
   assert.match(settingsModal, /自定义终端菜单/);
 
@@ -165,10 +167,12 @@ render(()=><Fixture/>,document.getElementById('root')!);
   const light = await sample('ink-light', '#eff3f9', '#c23d46');
   const saber = await sample('fate-saber', '#f7f9ff', '#c23d46');
   const archer = await sample('fate-archer', '#151014', '#ff8299');
+  const gilgamesh = await sample('fate-gilgamesh', '#170f09', '#ff8299');
+  const assassin = await sample('fate-assassin', '#101225', '#ff8299');
   const restored = await sample('ink-dark', '#141821', '#e06c75');
   assert.deepEqual(restored.pixels, dark.pixels);
   assert.equal(await page.evaluate(() => window.homeTest.created.length), 1);
-  await writeFile(path.join(output,'palette-pixels.json'),JSON.stringify({dark,light,saber,archer,restored},null,2));
+  await writeFile(path.join(output,'palette-pixels.json'),JSON.stringify({dark,light,saber,archer,gilgamesh,assassin,restored},null,2));
   record('Ink and Fate terminal pixels match their palettes, with indexed and truecolor preserved on switch and restore');
 
   const stable = await page.evaluate(async () => {

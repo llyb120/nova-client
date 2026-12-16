@@ -247,7 +247,8 @@ try {
   await page.locator('.fate-gallery').waitFor();
   await page.keyboard.press('Escape');
   await input.waitFor();
-  await picker.last().click();
+  assert.equal(await picker.count(), 4);
+  await page.getByRole('button', {name: 'Archer · 无限剑制'}).click();
   await theme('fate-archer');
   await page.locator('.fate-cloth:not([hidden])').waitFor();
   assert.equal(await page.locator('.fate-cloth canvas').count(),2);
@@ -288,6 +289,122 @@ try {
   assert.equal(await page.locator('.fate-cloth').count(),0);
   await shot('archer-chat');
   await page.evaluate(()=>window.test.setHome(true));
+  for (const [key, role, name, verse] of [
+    ['gilgamesh', 'Archer', '吉尔伽美什', '谁来承认谁来允许又有谁来背负罪恶王来承认王来允许王来背负整个世界'],
+    ['assassin', 'Assassin', '佐佐木小次郎', '一念通神燕返「没什么了不起的。只是一时兴起，想斩下飞燕罢了。」'],
+  ]) {
+    assert.ok(!fateArt.has(key + '.webp'), 'Fixed scenes must load on demand');
+    const patch = key === 'gilgamesh' ? 'eyelids.webp' : 'gate.webp';
+    assert.ok(!fateArt.has(patch), 'Only fetch the selected portrait layers');
+    await input.fill('保留草稿');
+    const choice = page.getByRole('button', { name: role + ' · ' + name });
+    await choice.click();
+    await theme('fate-' + key);
+    await page.locator('.fate-home[data-scene="' + key + '"]').waitFor();
+    await painting.evaluate(el => el.decode());
+    assert.ok(fateArt.has(key + '.webp'));
+    assert.equal(await choice.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.fate-poem h1').innerText(), role);
+    assert.equal((await page.locator('.fate-verse').innerText()).replace(/\s/g, ''), verse);
+    assert.equal(await page.locator('.fate-cloth canvas').count(), 0);
+    assert.equal(await input.inputValue(), '保留草稿');
+    await input.fill('');
+    const effects = enabled => page.waitForFunction(on => {
+      const el = document.querySelector('.fate-weather');
+      const layers = document.querySelectorAll('.fate-portrait');
+      return el && (on ? el.width > 0 && el.height > 0 && layers.length === 1
+        : el.width === 0 && el.height === 0 && layers.length === 0);
+    }, enabled);
+    await effects(true);
+    assert.ok(fateArt.has(patch));
+    await shot(key);
+    // Sample the breastplate / ponytail independently of the ambient particles.
+    const body = page.locator('.fate-portrait');
+    const [x,y] = key === 'gilgamesh' ? [1150,505] : [1520,352];
+    const sample = await page.waitForFunction(([x,y]) => {
+      const data = document.querySelector('.fate-portrait').getContext('2d').getImageData(x,y,16,16).data;
+      return data.some(Boolean) && data;
+    }, [x,y]);
+    await page.waitForFunction(({x,y,sample}) => {
+      const data = document.querySelector('.fate-portrait').getContext('2d').getImageData(x,y,16,16).data;
+      return data.some((value,i) => value !== sample[i]);
+    }, {x,y,sample});
+    await sample.dispose();
+    if (key === 'assassin') {
+      // Sample the real blade and the leaf layer at fixed times, independently of RAF speed.
+      const cut = await painting.evaluate(async art => {
+        const { createLeaves, windTime } = await import('/src/components/fate/leaves.ts');
+        const leaves = await createLeaves();
+        const canvas = document.createElement('canvas');
+        canvas.width = art.naturalWidth;
+        canvas.height = art.naturalHeight;
+        const ctx = canvas.getContext('2d', { willReadFrequently:true });
+        ctx.drawImage(art,0,0);
+        // The bright upper contour bows upwards between the tip and the grip.
+        const rim = x => {
+          const column = ctx.getImageData(x,555,1,60).data;
+          const row = column.findIndex((v,i) => i%4 === 0 && v > 170);
+          return row < 0 ? NaN : 555 + row / 4;
+        };
+        const edge = rim(742);
+        const up = rim(320) > edge + 20 && rim(940) > edge + 5;
+        const frame = t => {
+          ctx.clearRect(0,0,canvas.width,canvas.height);
+          leaves(ctx,t,windTime(t));
+        };
+        const ink = (x,y,w,h) => ctx.getImageData(x,y,w,h).data.some((v,i) => i%4 === 3 && v > 170);
+        frame(4.5);
+        const above = ink(723,539,38,21) && !ink(739,565,6,7);
+        frame(4.72);
+        const glint = ctx.getImageData(742,571,1,1).data[2];
+        frame(5.35);
+        const split = ink(676,598,65,85) && ink(765,598,70,85) && !ink(746,600,16,80);
+        return { edge, up, above, glint, split, still: windTime(4.25) === windTime(4.6) };
+      });
+      assert.ok(Math.abs(cut.edge - 570) <= 2 && cut.up && cut.above && cut.glint > 180 && cut.split && cut.still, JSON.stringify(cut));
+    }
+    await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
+    await fateMotion.click();
+    await effects(false);
+    await fateMotion.click();
+    await effects(true);
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await effects(false);
+    assert.equal(await page.locator('.fate-poem h1').evaluate(el=>el.getAnimations().length), 0);
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await effects(true);
+    for (const [width,height] of [[960,600],[640,470],[800,950],[1440,900]]) {
+      await page.setViewportSize({width,height});
+      await checkActions();
+      assert.deepEqual(await body.boundingBox(), await painting.boundingBox(), 'Portrait follows the painting crop');
+      const fit = await page.evaluate(() => {
+        const home = document.querySelector('.home').getBoundingClientRect();
+        return [...document.querySelectorAll('.fate-controls button, .fate-verse p')].every(el => {
+          const r = el.getBoundingClientRect();
+          return r.left >= home.left && r.right <= home.right + 1 && r.width > 0 && r.bottom <= home.bottom;
+        });
+      });
+      assert.ok(fit, key + ' controls and text at ' + width);
+      if (width !== 1440) await shot(key + '-' + width);
+    }
+    await page.locator('.fate-expand').click();
+    await page.locator('.fate-gallery').waitFor();
+    await effects(false);
+    await page.keyboard.press('Escape');
+    await input.waitFor();
+    await effects(true);
+    await page.evaluate(()=>window.test.setHome(false));
+    await page.locator('.fate-banner').waitFor();
+    assert.equal(await body.count(),0);
+    assert.equal(await page.locator('.fate-banner small').textContent(), role + '  ⁄  ' + name);
+    assert.ok(await page.locator('.fate-banner').evaluate((el,k) => el.style.backgroundImage.includes(k + '.webp'), key));
+    await shot(key+'-chat');
+    await page.evaluate(()=>window.test.setHome(true));
+  }
+  await page.reload({waitUntil:'domcontentloaded'});
+  await theme('fate-assassin');
+  await page.locator('.fate-home[data-scene="assassin"]').waitFor();
+  await page.evaluate(()=>window.test.setState(s => { s.fateChapter=4; }));
   await picker.first().click();
   await theme('fate-saber');
   await page.locator('.fate-home[data-scene="avalon"]').waitFor();

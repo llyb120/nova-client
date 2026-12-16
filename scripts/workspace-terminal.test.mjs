@@ -10,6 +10,8 @@ async function assertTerminalTheme(expectedTheme) {
     'ink-dark': { bg: '#141821', fg: '#d6dce8', cursor: '#86a8ff', cssBg: 'rgba(20, 24, 33, 0.86)' },
     'fate-saber': { bg: '#f7f9ff', fg: '#142e54', cursor: '#164d96', cssBg: 'rgba(247, 249, 255, 0.94)' },
     'fate-archer': { bg: '#151014', fg: '#fff3df', cursor: '#ffac7f', cssBg: 'rgba(21, 16, 20, 0.94)' },
+    'fate-gilgamesh': { bg: '#170f09', fg: '#fff3d6', cursor: '#f9ce71', cssBg: 'rgba(23, 15, 9, 0.94)' },
+    'fate-assassin': { bg: '#101225', fg: '#f2f1ff', cursor: '#c4bbff', cssBg: 'rgba(16, 18, 37, 0.94)' },
     'steins-alpha': { bg: '#fcf5eb', fg: '#382422', cursor: '#a13f34', cssBg: 'rgba(252, 245, 235, 0.94)' },
     'steins-beta': { bg: '#0e1b20', fg: '#e5f2e7', cursor: '#91dcc5', cssBg: 'rgba(14, 27, 32, 0.94)' },
     'steins-gate': { bg: '#151620', fg: '#fff4de', cursor: '#f0cb92', cssBg: 'rgba(21, 22, 32, 0.94)' },
@@ -544,7 +546,7 @@ render(()=><Fixture/>,document.getElementById('root')!);
   assert.equal(await page.evaluate(()=>window.termTest.created.length),1);
   assert.equal(await page.evaluate(()=>window.termTest.created[0].cwd),'/project/a');
   assert.ok((await page.getByRole('tabpanel').boundingBox()).height>500);
-  for(const theme of ['ink-light','ink-dark','steins-alpha','steins-beta','steins-gate','fate-saber','fate-archer','ink-light']) {
+  for(const theme of ['ink-light','ink-dark','steins-alpha','steins-beta','steins-gate','fate-saber','fate-archer','fate-gilgamesh','fate-assassin','ink-light']) {
     await page.evaluate(theme=>window.termTest.setTheme(theme),theme);
     await assertTerminalTheme(theme);
   }
@@ -626,6 +628,7 @@ render(()=><Fixture/>,document.getElementById('root')!);
   await page.evaluate(()=>window.termTest.paste('x'.repeat(70000)));
   await page.waitForFunction(()=>window.termTest.writes.reduce((n,w)=>n+w.data.filter(b=>b===120).length,0)===70000);
   assert.ok(await page.evaluate(()=>window.termTest.writes.every(w=>w.data.length<=32768)));
+  const originalViewport=page.viewportSize();
   const beforeResize=await page.evaluate(()=>{
     const test=window.termTest,id=test.id(),{cols,rows}=test.tab(id).terminal;
     return {count:test.resized.length,id,cols,rows};
@@ -706,6 +709,8 @@ render(()=><Fixture/>,document.getElementById('root')!);
   assert.equal(agyCreated.initCommand,'agy');
   assert.equal(agyCreated.allowResume,true);
   await page.waitForFunction(id=>String.fromCharCode(...window.termTest.writes.filter(w=>w.id===id).flatMap(w=>w.data)).includes('agy --resume conv-1 --log-file "%NOVA_AGY_LOG_FILE%"\r'),agyCreated.id);
+  // Restore the 800px viewport before checking the 9.5vh CLI input.
+  await page.setViewportSize(originalViewport);
   await assertAgyWorldlineLayout();
   if(process.env.TEST_SCREENSHOT)await page.screenshot({path:process.env.TEST_SCREENSHOT});
   await page.evaluate(()=>window.termTest.closeAll());
