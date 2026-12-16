@@ -367,6 +367,20 @@
   letter-spacing: .1em;
   text-shadow: 0 1px 6px #05081e, 0 0 16px #060922;
 }
+/* Keep the blade in the gap between the seal and the quotation. */
+@container painting ((aspect-ratio > 6/5) and (max-aspect-ratio: 5/2)) or (max-height: 335px) {
+  .fate-home[data-scene="assassin"] .fate-poem {
+    justify-content: flex-end;
+    padding-bottom: 35cqh;
+  }
+  .fate-home[data-scene="assassin"] .fate-verse p + p {
+    position: absolute;
+    top: 77cqh;
+    left: 0;
+    width: 100%;
+    margin: 0;
+  }
+}
 .fate-seal {
   writing-mode: vertical-rl;
   font-size: .35em;

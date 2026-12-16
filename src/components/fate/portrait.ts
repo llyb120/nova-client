@@ -1,4 +1,4 @@
-import { maples } from "./maple";
+import { createLeaves } from "./leaves";
 
 // Local articulated layers. All pivots and masks are in the original 1672 × 941 painting.
 type Context = CanvasRenderingContext2D;
@@ -136,7 +136,8 @@ export function portrait(art: HTMLImageElement, scene: Scene, signal: AbortSigna
     ? new URL("../../assets/fate/eyelids.webp", import.meta.url).href
     : new URL("../../assets/fate/gate.webp", import.meta.url).href;
   let draw: ((wind: number, clock: number) => void) | undefined;
-  Promise.all([art.decode(), patch.decode()]).then(() => {
+  const foliage = scene === "assassin" ? createLeaves() : undefined;
+  Promise.all([art.decode(), patch.decode(), foliage]).then(([, , leaves]) => {
     if (signal.aborted) return;
     const canvas = document.createElement("canvas");
     canvas.className = "fate-portrait";
@@ -150,7 +151,7 @@ export function portrait(art: HTMLImageElement, scene: Scene, signal: AbortSigna
       if (scene === "assassin") ctx.clearRect(0, 0, canvas.width, canvas.height);
       else ctx.clearRect(944, 90, 728, 660);
       paint(t);
-      if (scene === "assassin") maples(ctx, clock, t);
+      leaves?.(ctx, clock, t);
     };
     art.after(canvas);
     signal.addEventListener("abort", () => {

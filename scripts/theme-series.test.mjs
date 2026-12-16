@@ -333,27 +333,35 @@ try {
     if (key === 'assassin') {
       // Sample the real blade and the leaf layer at fixed times, independently of RAF speed.
       const cut = await painting.evaluate(async art => {
-        const { maples, windTime } = await import('/src/components/fate/maple.ts');
+        const { createLeaves, windTime } = await import('/src/components/fate/leaves.ts');
+        const leaves = await createLeaves();
         const canvas = document.createElement('canvas');
         canvas.width = art.naturalWidth;
         canvas.height = art.naturalHeight;
         const ctx = canvas.getContext('2d', { willReadFrequently:true });
         ctx.drawImage(art,0,0);
-        const edge = ctx.getImageData(780,514,1,1).data[0];
+        // The bright upper contour bows upwards between the tip and the grip.
+        const rim = x => {
+          const column = ctx.getImageData(x,555,1,60).data;
+          const row = column.findIndex((v,i) => i%4 === 0 && v > 170);
+          return row < 0 ? NaN : 555 + row / 4;
+        };
+        const edge = rim(742);
+        const up = rim(320) > edge + 20 && rim(940) > edge + 5;
         const frame = t => {
           ctx.clearRect(0,0,canvas.width,canvas.height);
-          maples(ctx,t,windTime(t));
+          leaves(ctx,t,windTime(t));
         };
         const ink = (x,y,w,h) => ctx.getImageData(x,y,w,h).data.some((v,i) => i%4 === 3 && v > 170);
         frame(4.5);
-        const above = ink(775,452,28,32) && !ink(778,510,5,6);
-        frame(4.61);
-        const glint = ctx.getImageData(780,514,1,1).data[2];
+        const above = ink(723,539,38,21) && !ink(739,565,6,7);
+        frame(4.72);
+        const glint = ctx.getImageData(742,571,1,1).data[2];
         frame(5.35);
-        const split = ink(650,530,100,115) && ink(825,530,120,115) && !ink(770,520,35,125);
-        return { edge, above, glint, split, still: windTime(4.25) === windTime(4.6) };
+        const split = ink(676,598,65,85) && ink(765,598,70,85) && !ink(746,600,16,80);
+        return { edge, up, above, glint, split, still: windTime(4.25) === windTime(4.6) };
       });
-      assert.ok(cut.edge > 170 && cut.above && cut.glint > 180 && cut.split && cut.still, JSON.stringify(cut));
+      assert.ok(Math.abs(cut.edge - 570) <= 2 && cut.up && cut.above && cut.glint > 180 && cut.split && cut.still, JSON.stringify(cut));
     }
     await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
     await fateMotion.click();

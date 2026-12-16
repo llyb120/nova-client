@@ -1,4 +1,4 @@
-import { windTime } from "./maple";
+import { windTime } from "./leaves";
 import { portrait } from "./portrait";
 import type { Painter } from "./motion";
 
