@@ -157,7 +157,15 @@ impl Run {
         if self.rounds > MAX_QUESTIONS || groups.is_empty() || groups.len() > 64 {
             return Err("Flow 提问超限，缩小任务或合并问题".into());
         }
-        self.keys = groups.iter().map(|g| g["key"].as_str().unwrap_or_default().to_owned()).collect();
+        self.keys.clear();
+        for group in groups {
+            let key = group["key"].as_str().ok_or("Flow 缺少问题 key")?;
+            if key.trim().is_empty() || key.chars().count() > 120
+                || !self.keys.insert(key.to_owned()) || !group["samples"].is_array()
+            {
+                return Err("Flow 问题格式错误或重复".into());
+            }
+        }
         self.token = uuid::Uuid::new_v4().to_string();
         out["token"] = json!(self.token);
         out["status"] = json!("needs_decision");
@@ -213,6 +221,29 @@ impl Run {
         result.details = Some(details);
         Ok(result)
     }
+}
+
+// Browser and desktop failures can be carried only in the text part of
+// a successful transport response. Never keep acting on an uncertain receipt.
+fn tool_succeeded(name: &str, result: &Value) -> bool {
+    let details = &result["details"];
+    if result["isError"] != false || payload_is_soft_failure(details) {
+        return false;
+    }
+    if name == "bash" {
+        return details["exitCode"] == 0;
+    }
+    if !screen_tool(name) {
+        return true;
+    }
+    let payload = super::extract_tool_payload(result);
+    [&payload, details].iter().all(|p| {
+        !payload_is_soft_failure(p)
+            && !matches!(p["status"].as_str(), Some("not_executed" | "skipped" | "requires_foreground" | "running" | "failed" | "cancelled"))
+            && p["skipped"] != true && p["running"] != true && p["verified"] != false
+            && p["inputVerification"] != "unconfirmed" && p["rendererFrozen"] != true
+            && p["observationError"].is_null() && p["foregroundChangedDuringCapture"] != true
+    })
 }
 
 impl State {
@@ -306,7 +337,12 @@ impl State {
                 let name = req["name"].as_str().ok_or("工具名须为字符串")?;
                 run.authorize(s, name, &req["args"])?;
                 run.calls += 1;
-                batch.push((format!("{id}-flow-{}", run.calls), name.to_owned(), req["args"].clone()));
+                let mut args = req["args"].clone();
+                // The program reads structured observations, never image bytes.
+                if name == "browser_view" && args.get("screenshot").is_none() && args.get("zoom").is_none() {
+                    args["screenshot"] = json!(false);
+                }
+                batch.push((format!("{id}-flow-{}", run.calls), name.to_owned(), args));
             }
             if !s.steer.lock().unwrap().is_empty() {
                 return Err("已收到新指令，停止后续操作".into());
@@ -355,10 +391,7 @@ impl State {
             for (req, res) in requests.iter().zip(results) {
                 let name = req["name"].as_str().unwrap();
                 let details = &res["details"];
-                let ok = res["isError"] == false && !payload_is_soft_failure(details)
-                    && !matches!(details["status"].as_str(), Some("not_executed" | "skipped" | "requires_foreground" | "running" | "failed" | "cancelled"))
-                    && details["skipped"] != true && details["running"] != true
-                    && (name != "bash" || details["exitCode"] == 0);
+                let ok = tool_succeeded(name, &res);
                 if !ok {
                     run.failed += 1;
                     if screen_tool(name) && tools::detect_high_risk_action(name, &req["args"]).is_some() {

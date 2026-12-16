@@ -1,6 +1,6 @@
 // One context per run. No native callbacks. Only Rust can dispatch a request.
 // We drain the JS job queue between push() and pull(), even across model turns.
-globalThis.__novaFlow = (() => {
+Object.defineProperty(globalThis, "__novaFlow", { value: (() => {
   "use strict";
   // No reason to let a program block a worker on an atomic wait.
   delete globalThis.Atomics;
@@ -101,4 +101,4 @@ globalThis.__novaFlow = (() => {
     return encode({ results: tasks.map(({index, value, error}) => ({index, value, error})) });
   }
   return Object.freeze({ push, pull });
-})();
+})() });

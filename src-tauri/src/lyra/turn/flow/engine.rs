@@ -1,6 +1,6 @@
 //! One isolated QuickJS heap per Flow. No module loader, I/O or host functions.
 //! Rust validates the untrusted JSON mailbox on every exchange.
-use rquickjs::{Context, Runtime};
+use rquickjs::{CatchResultExt, Context, Runtime};
 use serde_json::Value;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, Instant};
@@ -44,9 +44,11 @@ impl Engine {
                 return Err("Flow 输入过大，请缩小读取范围".to_owned());
             }
             vm.ctx.with(|ctx| {
-                ctx.globals().set("__frame", raw)?;
-                ctx.eval::<(), _>("__novaFlow.push(__frame);")
-            }).map_err(|e| format!("Flow 脚本或参数无效: {e}"))?;
+                ctx.globals().set("__frame", raw)
+                    .and_then(|_| ctx.eval::<(), _>("__novaFlow.push(__frame);"))
+                    .catch(&ctx)
+                    .map_err(|e| format!("Flow 脚本或参数无效: {e}").chars().take(512).collect::<String>())
+            })?;
             loop {
                 if Instant::now() >= until || cancelled.load(Ordering::Relaxed) {
                     return Err("Flow 脚本超时或已取消".to_owned());
@@ -55,8 +57,10 @@ impl Engine {
                     break;
                 }
             }
-            let out = vm.ctx.with(|ctx| ctx.eval::<String, _>("__novaFlow.pull()"))
-                .map_err(|e| format!("Flow 未正确结束，请逐个 await call / decide 并 return 简短结果: {e}"))?;
+            let out = vm.ctx.with(|ctx| {
+                ctx.eval::<String, _>("__novaFlow.pull()").catch(&ctx)
+                    .map_err(|e| format!("Flow 未正确结束: {e}").chars().take(512).collect::<String>())
+            })?;
             if out.len() > 1024 * 1024 {
                 return Err("Flow 输出超过 1 MiB，请在脚本中汇总".to_owned());
             }

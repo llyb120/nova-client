@@ -26,10 +26,13 @@ fn body(result: &Value) -> Value {
 #[tokio::test]
 async fn one_provider_tool_round_for_20_native_reads() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("file"), "alpha").unwrap();
+    let paths: Vec<_> = (0..20).map(|i| format!("page-{i}.txt")).collect();
+    for (i, path) in paths.iter().enumerate() {
+        std::fs::write(root.path().join(path), format!("filter-{i}")).unwrap();
+    }
     let args = json!({
-        "items":vec!["file";20],
-        "code":"const r=await call('read',{path:item});return r.text.includes('alpha');"
+        "items":paths,
+        "code":"const r=await call('read',{path:item});return r.ok && r.text==='1|filter-'+index;"
     });
     let (url, bodies) = capturing_server(vec![Some(vec![json!({
         "choices":[{"delta":{"tool_calls":[{"index":0,"id":"flow1",
@@ -201,4 +204,18 @@ async fn interrupt_runaway_javascript() {
         invoke(&mut state, &mut s, json!({"code":"while(true){}"}))).await.unwrap();
     assert_eq!(result["isError"],true);
     assert!(state.active.is_none());
+}
+
+#[test]
+fn uncertain_screen_receipts_fail_closed_even_when_transport_succeeds() {
+    for payload in [
+        json!({"ok":false}), json!({"status":"not_executed"}), json!({"verified":false}),
+        json!({"inputVerification":"unconfirmed"}), json!({"rendererFrozen":true})
+    ] {
+        let result = json!({"isError":false,"content":[{"type":"text","text":payload.to_string()}]});
+        assert!(!tool_succeeded("browser_act", &result), "{result}");
+    }
+    let ok = json!({"isError":false,"details":{"ok":true,"status":"executed"}});
+    assert!(tool_succeeded("browser_act", &ok));
+    assert!(!tool_succeeded("bash", &ok));
 }
