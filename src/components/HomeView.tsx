@@ -41,6 +41,7 @@ import { resolveSimpleModeTarget } from "../simpleMode";
 import { agentLabel, isScratch, threadBadgeInfo } from "../utils";
 import { SteinsArt, SteinsIntro } from "./SteinsHome";
 import { HomeThemePicker } from "./ThemePicker";
+import { StarAtlasIntro } from "./StarAtlas";
 import { getThemeMeta, isFateTheme, isSteinsTheme, isConanTheme, isGujianTheme, isNanyuanTheme, isNyankoTheme, isZhaolieTheme } from "../themes";
 import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
@@ -959,7 +960,8 @@ export function HomeView() {
             />
           </Loading>
         </Show>
-        <Show when={!isFateTheme(state.theme) && state.theme !== "shinjuku"}>
+        <Show when={state.theme === "ink-dark"}><StarAtlasIntro /></Show>
+        <Show when={state.theme !== "ink-dark" && !isFateTheme(state.theme) && state.theme !== "shinjuku"}>
         <header class="home-intro">
           <Show when={!isSteinsTheme(state.theme)} fallback={<SteinsIntro />}>
             <div class="home-theme-row">

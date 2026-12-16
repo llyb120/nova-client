@@ -55,7 +55,7 @@ try {
     const draft = () => setNewSessionDelegateDraft({ enabled:true, targets:[createBlankTarget(1, {name:'长名称的会话协作者',model:'custom-model'})], stages:[createBlankStage(),createBlankStage(2)] });
     window.test = { setSplit, setState, setHome:route, setTab, draft, theme: () => state.theme,
       ids: THEME_SERIES.flatMap(s => s.themeIds.concat(s.hiddenTheme || [])), themes: THEMES.map(t=>t.id) };
-    render(() => <div class={{ app: true, "app-in-session": !home() }}><SkyBackdrop/><TitleBar tabs={<SessionTabs/>}/><div class="app-body">
+    render(() => <div class={{ app: true, "app-in-session": !home() }}><SkyBackdrop atlas={home()}/><TitleBar tabs={<SessionTabs/>}/><div class="app-body">
       <Sidebar onOpenSettings={t=>setTab(t || 'general')} onOpenInbox={()=>{}} onOpenUpdate={()=>{}} />
       <Show when={home()} fallback={<ChatView />}><HomeView /></Show>
       <Show when={split()}><ChatView threadId="id1" focused={false}/></Show>
@@ -183,8 +183,40 @@ try {
   const {themes, ids} = await page.evaluate(() => ({themes:window.test.themes,ids:window.test.ids}));
   assert.deepEqual(ids.sort(), themes.sort());
   assert.equal(await picker.count(),3);
+  await theme('ink-dark');
+  const atlas = page.locator('.sky-backdrop[data-atlas]');
+  const stars = page.locator('.atlas-star');
+  await atlas.waitFor();
+  assert.equal(await stars.count(), 24);
+  const north = page.locator('.atlas-star[data-name="天枢"]');
+  await north.hover();
+  assert.ok((await north.evaluate(node => getComputedStyle(node, '::after').content)).includes('天枢'));
+  await shot('ink-dark-home');
+  await page.emulateMedia({reducedMotion:'reduce'});
+  assert.equal(await page.locator('.atlas-pole').evaluate(el=>el.getAnimations().length), 0);
+  for (const [width,height,count] of [[1280,720,24],[945,591,12],[640,470,12],[1440,900,24]]) {
+    await page.setViewportSize({width,height});
+    await page.waitForFunction(count => {
+      const canvas = document.querySelector('.sky-backdrop');
+      const points = [...document.querySelectorAll('.atlas-star')];
+      if (canvas.width !== innerWidth || points.length !== count) return false;
+      const input = document.querySelector('.home-composer').getBoundingClientRect();
+      return points.every(el => {
+        const r = el.getBoundingClientRect();
+        return r.bottom < input.top || r.right < input.left || r.left > input.right;
+      });
+    }, count);
+    await checkActions();
+  }
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await page.evaluate(()=>window.test.setHome(false));
+  await atlas.waitFor({state:'detached'});
+  assert.equal(await stars.count(),0);
+  await page.evaluate(()=>window.test.setHome(true));
+  await atlas.waitFor();
   await picker.first().click();
   await theme('ink-light');
+  assert.equal(await stars.count(),0);
   await gallery();
   assert.equal(await page.locator('.theme-series-card').count(),7);
   assert.equal(await card('natsume').count(),0);

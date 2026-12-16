@@ -7,7 +7,7 @@ import { isWindowResizing, WINDOW_RESIZE_SETTLE_MS } from "../windowResize";
  * 全局星野背景：整扇窗口只有这一张画布，压在应用层之下，侧栏（历史会话）也能透出银河。
  * 暗色主题才画星图（paintStarMap 按底色亮度自行跳过浅色主题）。
  */
-export function SkyBackdrop() {
+export function SkyBackdrop(props: { atlas?: boolean }) {
   let canvasEl!: HTMLCanvasElement;
   let conanGlCanvasEl!: HTMLCanvasElement;
   let zhaolieCanvasEl!: HTMLCanvasElement;
@@ -20,6 +20,7 @@ export function SkyBackdrop() {
       const activeTheme = document.documentElement.dataset.theme;
       if (activeTheme && activeTheme !== "ink-dark") return;
       const canvas = canvasEl;
+      const atlas = canvas.hasAttribute("data-atlas");
       const w = window.innerWidth;
       const h = window.innerHeight;
       if (!w || !h) return;
@@ -27,10 +28,11 @@ export function SkyBackdrop() {
       const { surface, pixelW, pixelH, dpr } = resolveCanvasBackdropSurface(
         w,
         h,
-        readBackdropTheme(),
+        { ...readBackdropTheme(), atlas },
         Date.now(),
         paint,
-        () => !disposed && !document.hidden,
+        () => !disposed && !document.hidden &&
+          document.documentElement.dataset.theme === activeTheme && canvas.hasAttribute("data-atlas") === atlas,
       );
       if (canvas.width !== pixelW || canvas.height !== pixelH) {
         canvas.width = pixelW;
@@ -55,6 +57,7 @@ export function SkyBackdrop() {
     // 主题切换时立即按新配色重绘，不等低频星图定时器。
     const mo = new MutationObserver(paint);
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    mo.observe(canvasEl, { attributes: true, attributeFilter: ["data-atlas"] });
     const starMapTimer = window.setInterval(() => {
       if (!document.hidden) paint();
     }, STAR_MAP_UPDATE_MS);
@@ -71,7 +74,7 @@ export function SkyBackdrop() {
 
   return (
     <>
-      <canvas ref={canvasEl} class="sky-backdrop" aria-hidden="true" />
+      <canvas ref={canvasEl} class="sky-backdrop" data-atlas={props.atlas ? "" : undefined} aria-hidden="true" />
       <div class="dawn-backdrop" aria-hidden="true" />
       <div class="rainbow-backdrop" aria-hidden="true" />
       <div class="gujian-dark-backdrop" aria-hidden="true" />

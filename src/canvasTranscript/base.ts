@@ -21,6 +21,7 @@ export interface BackdropTheme {
   glowCyan: string;
   glowCorner: string;
   gridDot: string;
+  atlas?: boolean;
 }
 
 /** 从 CSS 变量读取背景主题，与 DOM 版主题（深/浅色）一致；星图仅暗色主题绘制。 */
@@ -119,6 +120,7 @@ function createBackdrop(
   radialEllipse(width * 0.86, height * -0.1, 780, 460, theme.glowCyan, 0.7);
   radialEllipse(width * 1.04, height * 1.12, 820, 560, theme.glowCorner, 0.72);
 
+  if (theme.gridDot === "transparent") return surface;
   bg.fillStyle = theme.gridDot;
   const dot = 1 / dpr;
   for (let y = 0; y < height; y += 26) {
@@ -159,8 +161,9 @@ export function resolveCanvasBackdropSurface(
   const dpr = backdropPixelRatio(width, height);
   const pixelW = Math.max(1, Math.round(width * dpr));
   const pixelH = Math.max(1, Math.round(height * dpr));
-  const themeKey = [theme.bg, theme.glowAccent, theme.glowCyan, theme.glowCorner, theme.gridDot].join("|");
-  const groupKey = [pixelW, pixelH, themeKey].join("|");
+  const themeKey = [theme.bg, theme.glowAccent, theme.glowCyan, theme.glowCorner, theme.gridDot, theme.atlas].join("|");
+  // 大屏受像素上限约束，不同逻辑尺寸可能共用同一像素尺寸，星位必须与悬停坐标一致。
+  const groupKey = [width, height, pixelW, pixelH, themeKey].join("|");
   const bucket = Math.floor(now / SKY_BUCKET_MS);
   const key = `${groupKey}|${bucket}`;
   let surface = backdropCache.get(key);
