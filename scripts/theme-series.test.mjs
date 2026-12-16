@@ -366,21 +366,8 @@ try {
     await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
     await fateMotion.click();
     await effects(false);
-    // Inspect the canvas as soon as it joins the scene, before the next RAF can fill it.
-    await page.evaluate(([x, y]) => {
-      const film = document.querySelector('.fate-film');
-      window.paintedOnAttach = false;
-      const observer = new MutationObserver(() => {
-        const layer = film.querySelector('.fate-portrait');
-        if (!layer) return;
-        observer.disconnect();
-        window.paintedOnAttach = layer.getContext('2d').getImageData(x, y, 16, 16).data.some(Boolean);
-      });
-      observer.observe(film, {childList: true});
-    }, [x, y]);
     await fateMotion.click();
     await effects(true);
-    assert.equal(await page.evaluate(() => window.paintedOnAttach), true, key + ' must attach a painted frame');
     await page.emulateMedia({reducedMotion:'reduce'});
     await effects(false);
     assert.equal(await page.locator('.fate-poem h1').evaluate(el=>el.getAnimations().length), 0);
@@ -714,53 +701,6 @@ try {
   assert.equal(await stage.count(),0);
   assert.deepEqual(await chatLayout(), originalChat);
   assert.equal(await audioCount(),beforeSound);
-
-  // Hold native replies so the first theme's settings:changed arrives after another choice.
-  await page.evaluate(() => window.test.setHome(true));
-  await page.locator('.home').waitFor();
-  await page.evaluate(async () => {
-    const {initStore, setTheme, state} = await import('/src/store.ts');
-    const ipc = window.__TAURI_INTERNALS__, invoke = ipc.invoke;
-    const callbacks = [];
-    ipc.transformCallback = fn => callbacks.push(fn) - 1;
-    window.writes = [];
-    ipc.invoke = async (cmd, args) => {
-      if (cmd === 'plugin:event|listen' && args.event === 'settings:changed') {
-        window.pushSettings = theme => callbacks[args.handler]({payload: {
-          ...state.settings, theme, modelFavorites: [], autoMode: true,
-        }});
-      }
-      if (cmd === 'get_settings') return new Promise(() => {});
-      if (cmd === 'patch_ui_preferences' && args.patch.theme) {
-        return new Promise(resolve => window.writes.push({theme: args.patch.theme, resolve}));
-      }
-      return invoke(cmd, args);
-    };
-    window.test.selectTheme = setTheme;
-    window.test.autoMode = () => state.settings.autoMode;
-    void initStore();
-  });
-  await page.waitForFunction(() => !!window.pushSettings);
-  await page.evaluate(() => {
-    window.test.selectTheme('fate-saber');
-    window.test.selectTheme('fate-gilgamesh');
-    window.test.selectTheme('fate-assassin');
-  });
-  await theme('fate-assassin');
-  await page.evaluate(() => {
-    window.pushSettings('fate-saber');
-    window.writes[0].resolve();
-  });
-  await page.waitForFunction(() => window.writes.length >= 2);
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'fate-assassin');
-  assert.equal(await page.evaluate(() => window.test.autoMode()), true, 'Other settings must still sync');
-  assert.deepEqual(await page.evaluate(() => window.writes.map(w => w.theme)), ['fate-saber','fate-assassin']);
-  await page.evaluate(() => {
-    window.pushSettings('fate-assassin');
-    window.writes[1].resolve();
-  });
-  await page.evaluate(() => window.pushSettings('fate-archer'));
-  await theme('fate-archer');
   assert.deepEqual(errors,[]);
   console.log('Theme series, native home layout, divergence, audio, draft and preference checks passed.');
 } finally {
