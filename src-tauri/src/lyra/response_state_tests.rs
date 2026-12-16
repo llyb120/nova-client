@@ -35,6 +35,8 @@ async fn server(replies: Vec<(u16, String)>) -> (String, tokio::task::JoinHandle
                 bytes.extend_from_slice(&buf[..n]);
                 if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
                     let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+                    // Native CodeBuddy obtains its catalog before the first POST.
+                    if headers.starts_with("get /v3/config ") { break; }
                     let size: usize = headers.lines().find_map(|l| l.strip_prefix("content-length:").map(|s| s.trim().parse().unwrap())).unwrap();
                     if bytes.len() >= end + 4 + size {
                         requests.push(serde_json::from_slice(&bytes[end + 4..end + 4 + size]).unwrap());
@@ -557,4 +559,223 @@ fn client_options_are_retained_for_counting_but_never_forwarded() {
     assert_eq!(model.extra_options["tokenizer"], "o200k_base");
     let body = json!({"messages":[{"role":"user","content":"code \\ \"中文\" <|endoftext|>"}],"tools":[{"schema":{"type":"object"}}]});
     assert!(request_input_budget(&body) >= crate::lyra::tokens::TokenCounter.count_json(&body));
+}
+
+/// Exercise the Lyra turn loop with JSONL resume, tool
+/// scheduling decorators, catalog lookup and the final HTTP serialization.
+#[tokio::test]
+async fn builtin_skill_wire_and_rollout() {
+    for api in ["openai-completions", "openai-responses", "anthropic-messages", "codebuddy"] {
+        let mut replies = Vec::new();
+        if api == "codebuddy" {
+            replies.push((200, json!({"code":0,"data":{"models":[{"id":"m","supportsToolCall":true}]}}).to_string()));
+        }
+        // Exercise a real file read, Chrome twice, then desktop and resume.
+        // Malformed UI actions stop at native validation, before physical input.
+        for (i, (name, args)) in [
+            ("read", json!({"path":"fixture.rs"})),
+            ("", Value::Null),
+            ("browser_act", json!({"steps":[{"op":"wait_until","condition":"screen_change"}]})),
+            ("browser_act", json!({"steps":[{"op":"click","bogus":0}]})),
+            ("run_steps", json!({"steps":[]})),
+            ("", Value::Null),
+            ("", Value::Null),
+        ].into_iter().enumerate() {
+            let id = format!("call_{i}");
+            let done = name.is_empty();
+            let reply = match api {
+                "openai-responses" if done => sse(&[text_response(&id)]),
+                "openai-responses" => {
+                    let item = json!({"type":"function_call","id":format!("fc_{i}"),"call_id":id,
+                        "name":name,"arguments":args.to_string()});
+                    sse(&[json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                        json!({"type":"response.completed","response":{"id":format!("resp_{i}"),"status":"completed","output":[item]}})])
+                }
+                "anthropic-messages" => {
+                    let block = if done { json!({"type":"text","text":"ok"}) }
+                        else { json!({"type":"tool_use","id":id,"name":name,"input":args}) };
+                    sse(&[json!({"type":"message_start","message":{"usage":{"input_tokens":10}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":block}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":if done {"end_turn"} else {"tool_use"}},"usage":{"output_tokens":2}}),
+                        json!({"type":"message_stop"})])
+                }
+                _ => {
+                    let delta = if done { json!({"content":"ok"}) } else {
+                        json!({"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args.to_string()}}]})
+                    };
+                    sse(&[json!({"choices":[{"index":0,"delta":delta,"finish_reason":if done {"stop"} else {"tool_calls"}}],
+                        "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}})]) + "data: [DONE]\n\n"
+                }
+            };
+            replies.push((200, reply));
+        }
+        let (url, captured) = server(replies).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        use crate::lyra::{
+            history::{History, user_message}, rollout::Rollout, tools::tool_set,
+            turn::{run_turn, tests::test_session},
+        };
+        std::fs::write(root.join("fixture.rs"), "fn fixture_entry() {}").unwrap();
+        let id = format!("builtin-skills-{api}");
+        let mut session = test_session(url, root.into());
+        session.model.model.api = api.into();
+        session.session_id = id.clone();
+        session.cache_key = Some(id.clone());
+        session.read_only = false;
+        session.shell = Some(crate::lyra::prompt::detect_shell());
+        session.mcp = tokio::sync::Mutex::new(crate::lyra::mcp::McpSession::new(
+            Default::default(), root.into(), false).unwrap());
+        session.tools.extend(tool_set(false, false, false));
+        // Pre-upgrade rollouts must not acquire a snapshot from old tool names.
+        if api == "openai-completions" {
+            let (mut log, _) = Rollout::open(root, &id, false, None).unwrap();
+            log.append(&user("prior task"));
+            log.append(&json!({"role":"assistant","content":[{"type":"toolCall","id":"old",
+                "name":"chrome_inspect","arguments":{}}]}));
+            log.append(&json!({"role":"toolResult","toolName":"chrome_inspect","toolCallId":"old",
+                "content":[{"type":"text","text":"legacy observation"}]}));
+            log.append(&json!({"role":"assistant","content":[{"type":"text","text":"done"}]}));
+        }
+        for text in ["read fixture.rs", "browser then desktop", "resume"] {
+            let (log, messages) = Rollout::open(root, &id, true, None).unwrap();
+            session.history = History::new(messages, Some(log));
+            let outcome = run_turn(&mut session, Some(user_message(text, &[])), &mut |_| {}).await;
+            assert!(outcome.error.is_none() && !outcome.cancelled, "{api} {outcome:?}");
+            drop(std::mem::take(&mut session.history));
+        }
+        let bodies = captured.await.unwrap();
+        assert_eq!(bodies.len(), 7, "{api}");
+        let field = if api == "openai-responses" { "input" } else { "messages" };
+        let mut prior = Vec::new();
+        for (i, body) in bodies.iter().enumerate() {
+            for key in ["tools", "system", "instructions", "prompt_cache_key"] {
+                assert_eq!(body[key], bodies[0][key], "{api} {i} {key}");
+            }
+            let tools = body["tools"].to_string();
+            assert!(tools.contains("browser_tabs") && tools.contains("run_steps") && tools.contains("_after"));
+            assert!(!tools.contains("containerSelector") && !tools.contains("s00000001:3"));
+            let mut messages = body[field].as_array().unwrap().clone();
+            let wire = body[field].to_string();
+            assert_eq!(wire.matches("Nova built-in skill: chrome").count(), usize::from(i >= 3), "{api} {i}");
+            assert_eq!(wire.matches("Nova built-in skill: cua").count(), usize::from(i >= 5), "{api} {i}");
+            assert_eq!(wire.contains("containerSelector"), i >= 3);
+            assert_eq!(wire.contains("s00000001:3"), i >= 5);
+            if i > 0 { assert!(wire.contains("fixture_entry")); }
+            if api == "openai-completions" { assert!(wire.contains("legacy observation")); }
+            if i == 0 {
+                let ui: Vec<_> = body["tools"].as_array().unwrap().iter().filter(|t| {
+                    let name = t["name"].as_str().or_else(|| t["function"]["name"].as_str()).unwrap();
+                    crate::browser::tools::is_tool(name) || crate::jianlai_tools::is_tool(name)
+                }).collect();
+                assert_eq!(ui.len(), 12);
+                eprintln!("{api} UI tools on wire: {} bytes", serde_json::to_vec(&ui).unwrap().len());
+            }
+            // Anthropic moves its cache breakpoints as the tail grows.
+            if api == "anthropic-messages" {
+                if matches!(i, 3 | 5) {
+                    let blocks = messages.last().unwrap()["content"].as_array().unwrap();
+                    assert_eq!(blocks.len(), 1);
+                    assert_eq!(blocks[0]["type"], "tool_result");
+                    assert_eq!(blocks[0]["tool_use_id"], format!("call_{}", i - 1));
+                    assert!(blocks[0]["content"][1]["text"].as_str().unwrap().starts_with("[Nova built-in skill:"));
+                }
+                for msg in &mut messages {
+                    for block in msg["content"].as_array_mut().unwrap() {
+                        block.as_object_mut().unwrap().remove("cache_control");
+                    }
+                }
+            }
+            assert!(messages.len() > prior.len() && messages.starts_with(&prior), "{api} {i}");
+            prior = messages;
+        }
+    }
+}
+
+#[tokio::test]
+async fn builtin_skill_activation_keeps_responses_checkpoint() {
+    use crate::lyra::{history::user_message, turn::{run_turn, tests::test_session}};
+    let item = json!({"type":"function_call","id":"fc_a","call_id":"call_a",
+        "name":"browser_act","arguments":json!({"steps":[]}).to_string()});
+    let (url, captured) = server(vec![
+        (200, sse(&[json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"id":"resp_skill","status":"completed","output":[item]}})])),
+        (200, sse(&[text_response("resp_done")])),
+    ]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = test_session(url.clone(), dir.path().into());
+    session.model.model = configured(url);
+    session.session_id = "builtin-skill-delta".into();
+    session.read_only = false;
+    session.shell = Some(crate::lyra::prompt::detect_shell());
+    session.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+    let outcome = run_turn(&mut session, Some(user_message("browser", &[])), &mut |_| {}).await;
+    assert!(outcome.error.is_none(), "{outcome:?}");
+    let bodies = captured.await.unwrap();
+    assert_eq!(bodies[1]["tools"], bodies[0]["tools"]);
+    assert_eq!(bodies[1]["previous_response_id"], "resp_skill");
+    let delta = bodies[1]["input"].as_array().unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0]["type"], "function_call_output");
+    assert!(delta[0]["output"].as_str().unwrap().contains("Nova built-in skill: chrome"));
+}
+
+#[tokio::test]
+async fn builtin_skill_claude_keeps_signed_thinking_parallel_results_and_images() {
+    use crate::lyra::{builtin_skill, context::ContextWindow, tools::tool_set};
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tool_set(false, false, false);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let context = ContextWindow::ephemeral(0, 0);
+    for ephemeral in [false, true] {
+        // Capture otherwise identical requests with and without an activation.
+        let (url, captured) = server(vec![(400, r#"{"error":"fixture"}"#.into()); 2]).await;
+        let mut model = test_model("anthropic-messages");
+        model.base_url = url;
+        if ephemeral {
+            model.extra_options.insert("visualWireMode".into(), json!("ephemeral_tail"));
+        }
+        let mut history = vec![user("inspect both tabs"), json!({
+            "role":"assistant","api":model.api,"model":model.id,"provider":model.provider,
+            "content":[
+                {"type":"thinking","thinking":"inspect","thinkingSignature":"sig"},
+                {"type":"thinking","thinkingSignature":"opaque","redacted":true},
+                {"type":"toolCall","id":"c1","name":"browser_view","arguments":{"tab":"H1"}},
+                {"type":"toolCall","id":"c2","name":"browser_view","arguments":{"tab":"H2"}}
+            ]
+        })];
+        for i in 1..=2 {
+            let path = dir.path().join(format!("{i}.png"));
+            xcap::image::RgbaImage::from_pixel(2, 2, xcap::image::Rgba([i, 0, 0, 255])).save(&path).unwrap();
+            history.push(json!({"role":"toolResult","toolName":"browser_view","toolCallId":format!("c{i}"),
+                "content":[{"type":"text","text":format!("view {i}")}],
+                "details":{"images":[{"frameStream":format!("H{i}:vp"),"path":path,"pixelWidth":2,"pixelHeight":2}]}}));
+        }
+        for activate in [false, true] {
+            if activate { builtin_skill::attach(&tools, &[], &mut history[2..]); }
+            let sent = context.prompt_view(&history);
+            let result = stream_chat(&client, &model, "fixture", None, "sys", &sent, &tools,
+                Some("claude-skill-batch"), None, &Arc::new(AtomicBool::new(false)), &mut |_| {}).await;
+            assert!(result.unwrap_err().contains("400"));
+        }
+        let mut bodies = captured.await.unwrap();
+        let messages = bodies[1]["messages"].as_array_mut().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["content"][0], json!({"type":"thinking","thinking":"inspect","signature":"sig"}));
+        assert_eq!(messages[1]["content"][1], json!({"type":"redacted_thinking","data":"opaque"}));
+        let blocks = messages[2]["content"].as_array_mut().unwrap();
+        assert_eq!(blocks[0]["tool_use_id"], "c1");
+        assert_eq!(blocks[1]["tool_use_id"], "c2");
+        assert_eq!(blocks[2..].iter().filter(|b| b["type"] == "image").count(), 2);
+        if ephemeral {
+            assert!(blocks[1]["cache_control"].is_object());
+            assert!(!blocks[2..].iter().any(|b| b["cache_control"].is_object()));
+        }
+        let extra = blocks[1]["content"].as_array_mut().unwrap().pop().unwrap();
+        assert_eq!(extra["text"], history[3]["builtinSkillHints"]["chrome"]);
+        assert!(extra["text"].as_str().unwrap().contains("containerSelector"));
+        // Only the extra nested block may differ, including cache placement and image captions.
+        assert_eq!(bodies[0], bodies[1]);
+    }
 }

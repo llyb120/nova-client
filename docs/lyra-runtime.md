@@ -6,6 +6,16 @@
 
 动态上下文（cwd、计划模式和当轮提醒）仅在新用户轮次和成功切换工作目录后追加；轮中引导、普通工具结果及面板查看都不追加。快照保存在触发消息的元数据里，发给模型时原位展开，不额外增加规范历史中的用户轮次；旧版助手消息上的快照仍按原位置回放。恢复会话、fork 和分身继承同样保留快照。Responses 因此可以继续严格匹配 checkpoint，Chat Completions 仍全量发送并保留已有前缀；实际缓存命中仍由服务商决定。
 
+## Chrome 和 Cua 内置技能
+
+Lyra 只为当前会话允许的工具提供精简声明。Chrome 和 Cua 可以分别直接调用，首次使用无需额外的加载请求。浏览器动作使用 `steps[].op`，Cua 的 `run_steps` 保留原始的 `tool`、`args`、`wait_for`、`expect` 和 `timeout_ms`。桌面操作仍由内置 Cua Driver MCP 执行，`jianlai_experience` 继续处理桌面经验。运行时沿用完整参数校验、依赖守卫、屏幕互斥和操作确认。
+
+首次调用后，Lyra 把操作指引和省略的字段说明写入本批最后一个工具结果的 `builtinSkillHints` 元数据。参数校验失败也能得到参考，条件不满足而跳过的调用不会触发加载。Chrome 返回原生窗口交接时，如当前可使用桌面工具，Lyra 同批附上 Cua 参考。交接兼容旧的 `target="jianlai"` 和新的 `suggestedCall`，不会自动执行操作。
+
+系统提示词和工具表不随技能激活变化。Chat Completions、CodeBuddy 和 Responses 将补充说明附在工具输出文本后，Anthropic 将其作为同一 `tool_result` 中的后续文本块。工具调用 ID、截图顺序和签名思考内容保持原样。快照计入工具结果的 token 预算，保留在会话日志中。恢复或重试时以实际发送的历史去重，压缩移除快照后下次调用才会重新加载。旧会话不会补写历史。升级后固定声明有变化，首次请求可能需要重新建立前缀缓存。
+
+运行 `cargo test --manifest-path src-tauri/Cargo.toml --lib builtin_skill -- --nocapture` 可检查精简声明与补充字段能否还原原始定义，以及四种协议的本地 HTTP 回放、日志恢复、Responses 续接和 Anthropic 截图顺序。这些测试不衡量服务商的实际缓存命中率。
+
 ## 工具派发时机
 
 所有工具（包括 `read`、`polaris` 和 `spawn_agent`）都等本次模型输出结束、运行时采纳工具调用后再派发，不在流式输出期间提前执行。流中的工具参数完成通知仅用于解析，不是执行信号。正常派发仍保留同轮独立工具并发、`_after` 依赖及共享文件/屏幕的顺序约束。

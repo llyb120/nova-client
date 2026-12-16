@@ -75,13 +75,13 @@ pub fn tool_set(
     });
     if !read_only {
         for desktop in crate::jianlai_tools::definitions() {
-            tools.push(Tool { name: desktop["name"].as_str().unwrap(), description: desktop["description"].as_str().unwrap().into(), parameters: schema(desktop["parameters"].clone()) });
+            tools.push(super::builtin_skill::entry(desktop));
         }
         let vault = crate::vault::tool_definition();
         tools.push(Tool { name: "vault", description: vault["description"].as_str().unwrap().into(), parameters: schema(vault["inputSchema"].clone()) });
         tools.push(crate::nova_control::tool_definition());
         for browser in crate::browser::tools::definitions() {
-            tools.push(Tool { name: browser["name"].as_str().unwrap(), description: browser["description"].as_str().unwrap().into(), parameters: schema(browser["parameters"].clone()) });
+            tools.push(super::builtin_skill::entry(browser));
         }
         for definition in crate::image_generation::tool_definitions() {
             tools.push(Tool {
