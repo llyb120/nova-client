@@ -19,20 +19,30 @@ export function windTime(t: number) {
 
 // Follow the highlight in the painting. The contact point, moving glint and
 // occlusion of the far fragment all use the same upper contour.
-const curvature = .00015;
-const rim = (x: number) => 570 + curvature * (x - 692) ** 2;
-const slope = (x: number) => 2 * curvature * (x - 692);
-const behind = new Path2D(`M0 0 H1672 V941 H0Z M293 610 Q309 597 340 592 Q415 582 500 ${rim(500)}`);
-behind.quadraticCurveTo(733, rim(500) + 233 * slope(500), 966, rim(966));
+const curvature = .000165;
+const rim = (x: number) => 569.9 + curvature * (x - 701) ** 2;
+const slope = (x: number) => 2 * curvature * (x - 701);
+const behind = new Path2D(`M0 0 H1672 V941 H0Z M293 610 Q309 597 340 ${rim(340)}`);
+behind.quadraticCurveTo(653, rim(340) + 313 * slope(340), 966, rim(966));
 behind.lineTo(966, 595);
 behind.quadraticCurveTo(652, 568, 340, 602);
 behind.closePath();
+
+// A tall window can crop the tip out of the object-fit: cover painting.
+// Check only at the start of a flight so a resize cannot move a falling leaf.
+function visibleTip(canvas: HTMLCanvasElement) {
+  if (!canvas.isConnected || !canvas.clientHeight) return 360;
+  const width = canvas.width, visible = canvas.clientWidth * canvas.height / canvas.clientHeight;
+  if (visible >= width) return 360;
+  const anchor = parseFloat(getComputedStyle(canvas).objectPosition) / 100;
+  return max(360, min(850, (width - visible) * anchor + 48));
+}
 
 // A brief reflection follows the existing curve without covering the leaf.
 function reflection(ctx: Context, contactX: number, t: number) {
   if (t < 0 || t >= .54) return;
   ctx.save();
-  const x = contactX - 80 * (t / .54) ** 2;
+  const x = contactX + (contactX < 505 ? 80 : -80) * (t / .54) ** 2;
   ctx.translate(x, rim(x) + 1);
   ctx.rotate(Math.atan(slope(x)));
   ctx.globalCompositeOperation = "lighter";
@@ -43,7 +53,7 @@ function reflection(ctx: Context, contactX: number, t: number) {
   light.addColorStop(1, "#7daaff00");
   ctx.fillStyle = light;
   ctx.fillRect(-18, -18, 36, 36);
-  const span = 82 * (1 - exp(-11 * t));
+  const span = min(82 * (1 - exp(-11 * t)), x - 340, 966 - x);
   const bend = span * span * curvature;
   ctx.fillStyle = "#daeaffad";
   ctx.beginPath();
@@ -60,28 +70,34 @@ export async function createLeaves() {
   await texture.decode();
   const { naturalWidth: w, naturalHeight: h } = texture;
 
-  // Pick once per flight. Step around the visible span so successive leaves
-  // cannot land almost on top of each other, even with similar random samples.
-  let position = Math.random();
-  function nextFlight(round: number) {
-    position = (position + between(.24, .76)) % 1;
-    const x = 554 + 334 * position;
+  // Visit the tip, middle and grip end in shuffled order. Never repeat a
+  // region across two groups. Only the landing point moves, not the leaf seam.
+  const regions = [[0, .23], [.38, .62], [.77, 1]];
+  let remaining = new Set(regions);
+  let previous: number[] | undefined;
+  function nextFlight(round: number, canvas: HTMLCanvasElement) {
+    if (!remaining.size) remaining = new Set(regions);
+    const choices = [...remaining].filter(region => region !== previous);
+    previous = choices[Math.floor(Math.random() * choices.length)];
+    remaining.delete(previous);
+    const tip = visibleTip(canvas);
+    const x = tip + (925 - tip) * between(previous[0], previous[1]);
     return {
-      round, x, size: between(48, 56), cut: Math.round(h * between(.4, .6)),
+      round, x, size: between(48, 56),
       tilt: Math.atan(slope(x)) - PI / 2 + between(-.16, .16),
       swing: between(32, 65) * (Math.random() < .5 ? -1 : 1),
       pace: between(1.65, 2.55), flutter: between(2.7, 3.9),
       phase: between(0, 2 * PI), drift: between(-13, 13),
     };
   }
-  let flight = nextFlight(0);
+  let flight: ReturnType<typeof nextFlight>;
 
   // Project the two sides of the slightly folded leaf around its central vein.
   // The two fragments keep their own part of this same texture after contact.
-  function leaf(ctx: Context, length: number, yaw: number, pitch: number, cut = h / 2, fragment = 0) {
+  function leaf(ctx: Context, length: number, yaw: number, pitch: number, fragment = 0) {
     const scale = length / h;
-    const top = fragment > 0 ? cut : 0;
-    const height = fragment < 0 ? cut : h - top;
+    const top = fragment > 0 ? h / 2 : 0;
+    const height = fragment ? h / 2 : h;
     ctx.scale(scale, scale);
     for (const side of [-1, 1]) {
       const roll = yaw + side * .19;
@@ -90,7 +106,7 @@ export async function createLeaves() {
       ctx.save();
       ctx.transform(cos(roll), sin(pitch) * sin(roll), 0, cos(pitch), 0, 0);
       ctx.globalAlpha *= .76 + .24 * cos(roll - .33);
-      ctx.drawImage(texture, left, top, width, height, left - 47, top - cut, width, height);
+      ctx.drawImage(texture, left, top, width, height, left - 47, top - h / 2, width, height);
       ctx.restore();
     }
   }
@@ -98,7 +114,7 @@ export async function createLeaves() {
   function falling(ctx: Context, age: number) {
     // Let the leaf glide broadside onto the edge, then carry the two
     // pieces on with different spin and drag. No outward burst.
-    const { x, size, cut, tilt, swing, pace, flutter, phase, drift } = flight;
+    const { x, size, tilt, swing, pace, flutter, phase, drift } = flight;
     const y = rim(x) - size * .19;
     if (age < 0) {
       const t = age;
@@ -111,7 +127,7 @@ export async function createLeaves() {
       ctx.save();
       ctx.translate(x + dx, y + dy);
       ctx.rotate(tilt + sway * (.86 * sin(pace * t + phase) + .32 * cos(4.3 * t)));
-      leaf(ctx, size, roll, .48 * sin(flutter * t), cut);
+      leaf(ctx, size, roll, .48 * sin(flutter * t));
       ctx.restore();
       return;
     }
@@ -126,7 +142,7 @@ export async function createLeaves() {
       ctx.translate(x + travel, y + drop);
       ctx.rotate(tilt + side * (1.2 * elapsed + .55 * sin(spin)) * part);
       ctx.globalAlpha = clamp((cycle - contact - age) / .65);
-      leaf(ctx, size, side * 1.2 * sin(spin) * part, .55 * sin(spin * .73), cut, side);
+      leaf(ctx, size, side * 1.2 * sin(spin) * part, .55 * sin(spin * .73), side);
       ctx.restore();
     }
     reflection(ctx, x, age);
@@ -138,7 +154,7 @@ export async function createLeaves() {
   }));
   return (ctx: Context, clock: number, wind: number) => {
     const round = Math.floor(clock / cycle);
-    if (round !== flight.round) flight = nextFlight(round);
+    if (round !== flight?.round) flight = nextFlight(round, ctx.canvas);
     for (const [i, leafPath] of distant.entries()) {
       const time = wind / leafPath.period + leafPath.offset;
       const p = time % 1;

@@ -355,20 +355,25 @@ try {
           leaves(ctx,t,windTime(t));
         };
         const ink = (x,y,w,h) => ctx.getImageData(x,y,w,h).data.some((v,i) => i%4 === 3 && v > 170);
-        return Array.from({length: 6}, (_,round) => {
+        const samples = Array.from({length: 9}, (_,round) => {
+          if (round === 6) {
+            // Match the narrow portrait crop, which hides the first 510 artwork pixels.
+            canvas.style.cssText = 'position:fixed;visibility:hidden;width:850px;height:941px;object-fit:cover;object-position:62% 0%';
+            document.body.append(canvas);
+          }
           const t = 8 * round;
           // Locate the foreground leaf just before contact, excluding faint distant leaves.
           frame(t + 4.59);
-          const pixels = ctx.getImageData(500,530,450,60).data;
-          let left = 450, right = 0, bottom = 0;
+          const {data: pixels, width} = ctx.getImageData(305,530,665,80);
+          let left = width, right = 0, bottom = 0;
           for (let i = 3; i < pixels.length; i += 4) {
             if (pixels[i] <= 230) continue;
-            const col = (i >> 2) % 450;
+            const col = (i >> 2) % width;
             left = Math.min(left, col);
             right = Math.max(right, col);
-            bottom = Math.floor(i / (4 * 450)) + 530;
+            bottom = Math.floor(i / (4 * width)) + 530;
           }
-          const x = 500 + Math.round((left + right) / 2), y = rim(x);
+          const x = 305 + Math.round((left + right) / 2), y = rim(x);
           const touch = Math.abs(bottom - y) <= 4;
           frame(t + 4.5);
           const above = ink(x-19,y-33,38,21) && !ink(x-3,y-4,6,7);
@@ -379,11 +384,19 @@ try {
           const split = ink(x-100,y+40,95,100) && ink(x+5,y+40,95,100) && !ink(x-3,y+40,6,100);
           return { x, y, up, touch, above, glint, split, still: windTime(t+4.25) === windTime(t+4.6) };
         });
+        canvas.remove();
+        return samples;
       });
       for (const [i, cut] of cuts.entries()) {
         assert.ok(cut.up && cut.touch && cut.above && cut.glint && cut.split && cut.still, JSON.stringify(cut));
-        if (i) assert.ok(Math.abs(cut.x - cuts[i-1].x) > 55, 'Consecutive contacts should be visibly distinct');
+        if (i && i !== 6) assert.ok(Math.abs(cut.x - cuts[i-1].x) > 45, 'Consecutive contacts should be visibly distinct');
       }
+      for (let i = 0; i < 6; i += 3) {
+        const [tip, middle, grip] = cuts.slice(i, i+3).map(c => c.x).sort((a,b) => a-b);
+        assert.ok(tip < 505 && middle > 550 && middle < 735 && grip > 770,
+          'Each group must reach all three parts of the painted edge: ' + [tip, middle, grip]);
+      }
+      assert.ok(cuts.slice(6).every(c => c.x > 540), 'Keep contacts visible in a narrow window');
     }
     await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
     await fateMotion.click();
