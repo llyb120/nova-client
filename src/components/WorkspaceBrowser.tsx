@@ -1,4 +1,4 @@
-import { cdpConnected } from "../chromeCdp";
+import { cdpConnected, loginSyncId } from "../chromeCdp";
 import { listen } from "@tauri-apps/api/event";
 import { For, createEffect, createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { api } from "../ipc";
@@ -584,7 +584,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   return (
     <div class="browser-view">
       <div class="workspace-toolbar browser-tabbar">
-        <div class="browser-tab-list" role="tablist" aria-label="无头浏览器标签">
+        <div class="browser-tab-list" role="tablist" aria-label="浏览器标签">
           <For each={tabs()}>
             {(tab) => (
               <span class={{ "browser-tab-wrap": true, active: tab.tag === tabTag() }}>
@@ -614,7 +614,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
         </div>
         <button
           aria-label="新建标签页"
-          title="新建标签页（会启动无头浏览器）"
+          title={loginSyncId() ? "新建 Chrome 后台标签，共用所选登录态" : "新建独立无头标签"}
           disabled={creatingTab()}
           onClick={() => void newTab()}
         >
@@ -649,14 +649,14 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
         <button
           class={{ "browser-operate-btn": true, active: !!switchedRealTag() }}
           aria-label="在真实浏览器打开并切换控制"
-          title={!cdpConnected() ? "请先到设置 → 剑来连接 Chrome" : switchedRealTag()
+          title={!cdpConnected() ? "请先到设置 → 剑来连接 Chrome" : tabTag()?.startsWith("CD-") ? "在 Chrome 中显示这个同步标签" : switchedRealTag()
             ? `已切换本会话控制到真实 Chrome（${switchedRealTag()}）；再次点击可重新打开`
             : "在真实 Chrome 打开并切换 AI 控制。CDP 直连使用目标浏览器自己的登录态"}
           disabled={!cdpConnected() || !tabTag() || opening()}
           onClick={() => void openInChrome()}
         >
           <IconBrowser size={14} />
-          {opening() ? "切换中…" : switchedRealTag() ? "已切有头" : "切到有头"}
+          {opening() ? "切换中…" : switchedRealTag() ? "已切有头" : tabTag()?.startsWith("CD-") ? "显示标签" : "切到有头"}
         </button>
         <button aria-label="刷新画面" title="立即刷新画面（并续命实时推流）" onClick={refresh}>
           <IconRefresh size={14} />
@@ -680,7 +680,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
             <div class="browser-hint browser-hint-stack">
               <span>
                 {view() === null
-                  ? "正在连接无头浏览器…"
+                  ? "正在连接浏览器…"
                   : !running()
                     ? "无头浏览器未启动：AI 第一次调用浏览器工具时自动打开，也可以直接新建标签页"
                     : error() || view()?.imageError || (tabs().length === 0 ? "本会话还没有打开过页面：新建一个标签页，或让 AI 用 browser_tabs 打开" : "等待画面…")}

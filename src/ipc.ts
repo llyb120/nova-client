@@ -90,6 +90,7 @@ export interface ChromeCdpStatus {
   connected: boolean;
   cdpConnected: boolean;
   headlessConnected?: boolean;
+  loginSyncId?: string | null;
   primary?: string;
   browsers: { id: string; name: string; allowPrivate: boolean }[];
   groups?: { id: string; name: string; tabs: { tag: string; title: string; incognito: boolean; controlled: boolean }[] }[];
@@ -178,7 +179,7 @@ export const api = {
   removeProject: (cwd: string) => invoke<void>("remove_project", { cwd }),
   scratchDir: () => invoke<string>("scratch_dir"),
   chromeCdp: (
-    operation: "cdp_status" | "cdp_connect" | "cdp_disconnect" | "cdp_select" | "cdp_tabs" | "cdp_focus",
+    operation: "cdp_status" | "cdp_connect" | "cdp_disconnect" | "cdp_select" | "cdp_tabs" | "cdp_focus" | "cdp_sync_login" | "cdp_stop_sync",
     args: { source?: string; endpoint?: string; id?: string; tab?: string; name?: string; allowPrivate?: boolean } = {},
   ) => invoke<ChromeCdpStatus>("chrome_cdp_connection", { operation, args }),
   browserStatus: () => invoke<ChromeCdpStatus>("chrome_browser_ui", { operation: "status", args: {} }),

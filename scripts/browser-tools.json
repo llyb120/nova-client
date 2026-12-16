@@ -11,7 +11,7 @@
         },
         "url": { "type": "string", "minLength": 1, "maxLength": 8192, "description": "http(s) 网址（open/goto）" },
         "tab": { "type": "string", "minLength": 1, "description": "标签 ID（如 H1/CD-xxxx-1），省则用活跃标签" },
-        "mode": { "type": "string", "enum": ["auto", "real", "headless"], "description": "auto 默认按会话和标签选择，未连接 CDP 时仅无头。real 使用用户授权的 Chrome，headless 使用独立无头浏览器。双引擎时新页优先无头。" },
+        "mode": { "type": "string", "enum": ["auto", "real", "headless"], "description": "auto 默认按会话和标签选择，未连接 CDP 时仅无头。real 使用用户授权的 Chrome，headless 使用独立无头浏览器。用户开启登录态同步时，自动新页使用指定 Chrome 的普通后台标签。指定 headless 始终使用独立配置。" },
         "query": { "type": "string", "description": "list 按标题/URL 过滤；唯一命中时自动绑定" },
         "incognito": { "type": "boolean", "description": "打开或列出 Nova 创建的临时无痕页（open/list，需本机连接时单独授权）" },
         "view": { "type": "boolean", "description": "是否附视图与截图，默认 true" },

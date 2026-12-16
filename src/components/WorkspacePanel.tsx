@@ -479,7 +479,7 @@ export default function WorkspacePanel(props: {
       </Show>
       <button aria-pressed={mode() === "git" ? "true" : "false"} onClick={() => { setMode("git"); setBrowse(false); }}>Git 变动</button>
       <Show when={!props.isCliThread && headlessAvailable()}>
-        <button aria-pressed={mode() === "browser" ? "true" : "false"} title="无头浏览器实时画面" onClick={() => { setMode("browser"); setBrowse(false); }}>浏览器</button>
+        <button aria-pressed={mode() === "browser" ? "true" : "false"} title="浏览器实时画面" onClick={() => { setMode("browser"); setBrowse(false); }}>浏览器</button>
       </Show>
       <Show when={!props.isCliThread}>
         <button aria-pressed={mode() === "context" ? "true" : "false"} title="查看模型当前看到的上下文" onClick={() => { setMode("context"); setBrowse(false); }}>上下文</button>

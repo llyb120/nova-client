@@ -31,7 +31,7 @@ try {
   page.on("pageerror", e => errors.push(e.message));
   await page.addInitScript(() => {
     window.calls = [];
-    let browsers = [];
+    let browsers = [], loginSyncId = null;
     window.__TAURI_INTERNALS__ = {
       async invoke(command, { operation, args } = {}) {
         if (command !== "chrome_cdp_connection") return;
@@ -41,9 +41,11 @@ try {
           browsers.push({ id: args.source, name: args.name || args.source, allowPrivate: args.allowPrivate });
         }
         if (operation === "cdp_disconnect") browsers = browsers.filter(b => b.id !== args.id);
+        if (operation === "cdp_sync_login") loginSyncId = args.id;
+        if (operation === "cdp_stop_sync" || (operation === "cdp_disconnect" && loginSyncId === args.id)) loginSyncId = null;
         if (operation === "cdp_select") browsers.sort((a,b) => (a.id === args.id) - (b.id === args.id));
         const groups = operation === "cdp_tabs" ? [{ name: "Second", tabs: [{ tag: "CD-1234-1", title: "Example" }] }] : undefined;
-        return { connected: !!browsers.length, cdpConnected: !!browsers.length, primary: browsers.at(-1)?.id, browsers: [...browsers], groups };
+        return { loginSyncId, connected: !!browsers.length, cdpConnected: !!browsers.length, primary: browsers.at(-1)?.id, browsers: [...browsers], groups };
       },
     };
   });
@@ -65,7 +67,12 @@ try {
   await selector.selectOption("chrome");
   await page.getByLabel("连接名称").fill("Second");
   await click("连接其他实例");
+  await page.getByRole("button", { name: "同步登录态" }).first().click();
+  await page.getByText("登录态同步中", {exact: true}).waitFor();
+  assert.equal(await page.getByRole("button", {name:"同步登录态"}).isDisabled(), true);
   await click("设为默认");
+  await click("停止同步");
+  assert.equal(await page.getByRole("button", { name:"同步登录态" }).count(), 2);
   await click("查看标签");
   await page.getByText("Example").waitFor();
   await click("定位");
@@ -84,7 +91,9 @@ try {
   assert.deepEqual(ops, [
     { operation: "cdp_connect", args: { source: "chromium", endpoint: undefined, name: "First", allowPrivate: true } },
     { operation: "cdp_connect", args: { source: "chrome", endpoint: undefined, name: "Second", allowPrivate: false } },
+    { operation: "cdp_sync_login", args: { id: "chromium" } },
     { operation: "cdp_select", args: { id: "chromium" } },
+    { operation: "cdp_stop_sync", args: { id: "chromium" } },
     { operation: "cdp_tabs", args: {} },
     { operation: "cdp_focus", args: { tab: "CD-1234-1" } },
     { operation: "cdp_disconnect", args: { id: "chrome" } },

@@ -594,10 +594,10 @@ impl CdpClient {
         Self::connect_inner(ws_url, app, None).await
     }
 
-    pub(super) async fn connect_attached(ws_url: &str, allow_private: bool) -> Result<Self, String> {
+    pub(super) async fn connect_attached(ws_url: &str, allow_private: bool, app: Option<AppHandle>) -> Result<Self, String> {
         let mut scope = super::cdp_attached::Scope::default();
         scope.allow_private = allow_private;
-        Self::connect_inner(ws_url, None, Some(scope)).await
+        Self::connect_inner(ws_url, app, Some(scope)).await
     }
 
     pub(super) fn disconnect(&self) {
@@ -5380,12 +5380,12 @@ impl CdpClient {
         Ok(b64)
     }
 
-    pub(crate) async fn stop_idle_screencast(&self) {
+    pub(super) async fn stop_screencast(&self, force: bool) {
         let stop_sid = {
             let mut sc = self.inner.screencast.lock().unwrap();
             match sc.as_ref() {
                 // 侧栏 6s 一次 poll 续期；20s 给足够的容错，避免短暂卡顿就停帧后再重拍。
-                Some(s) if s.last_heartbeat.elapsed() > Duration::from_secs(20) => {
+                Some(s) if force || s.last_heartbeat.elapsed() > Duration::from_secs(20) => {
                     let sid = s.session_id.clone();
                     *sc = None;
                     Some(sid)
@@ -5771,7 +5771,7 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
     match method {
         "Target.targetCreated" | "Target.targetInfoChanged" => {
             let (tag, is_new, opener_tag) = upsert_target_with_meta(inner, &params["targetInfo"]);
-            if is_new && !tag.is_empty() {
+            if inner.attached.is_none() && is_new && !tag.is_empty() {
                 if let (Some(app), Some(opener)) = (&inner.app, opener_tag) {
                     inherit_opener_owner(app, &opener, &tag);
                 }
@@ -6112,6 +6112,11 @@ fn handle_event(inner: &CdpInner, session_id: Option<&str>, method: &str, params
                 }
             };
             if let (Some(app), Some((tab_tag, thread_id))) = (&inner.app, emit_info) {
+                if inner.attached.is_some() && !thread_id.as_deref().is_some_and(|tid| {
+                    super::cdp_attached::login_sync(app).is_some_and(|sync| sync.owns(tid, &tab_tag))
+                }) {
+                    return;
+                }
                 let app = app.clone();
                 let image = format!("data:image/jpeg;base64,{data}");
                 // Offload Tauri IPC emit so the CDP reader task never blocks on UI delivery
@@ -6353,7 +6358,10 @@ pub(super) fn init_headless_at(app: &AppHandle, profile: PathBuf) {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             if let Some(client) = current_client(&reclaimer) {
-                client.stop_idle_screencast().await;
+                client.stop_screencast(false).await;
+            }
+            if let Some(sync) = super::cdp_attached::login_sync(&reclaimer) {
+                sync.client.stop_screencast(false).await;
             }
             if let Some(mgr) = reclaimer.try_state::<HeadlessManager>() {
                 let idle = mgr.last_used.lock().unwrap().elapsed();
@@ -6864,8 +6872,13 @@ pub(crate) enum ManualBrowserAction {
 
 /// 手动模式新建标签页：归属当前会话并通知侧栏。
 pub(crate) async fn open_manual_tab(app: &AppHandle, thread_id: &str, url: Option<&str>) -> Result<TabInfo, String> {
-    let client = ensure_headless(app).await?;
     let target_url = url.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("about:blank");
+    if let Some(sync) = super::cdp_attached::login_sync(app) {
+        let tab = sync.client.open_tab_with_options(target_url, true, false).await?;
+        sync.track(app, thread_id, &tab.tag);
+        return Ok(tab);
+    }
+    let client = ensure_headless(app).await?;
     let tab = client.open_tab(target_url).await?;
     let Some(mgr) = app.try_state::<HeadlessManager>() else {
         return Ok(tab);
@@ -6885,10 +6898,7 @@ pub(crate) async fn open_manual_tab(app: &AppHandle, thread_id: &str, url: Optio
 
 /// 关闭手动模式的标签：只允许关闭本会话自己的标签。
 pub(crate) async fn close_manual_tab(app: &AppHandle, thread_id: &str, tag: &str) -> Result<(), String> {
-    if !session_tags(app, thread_id).contains(tag) {
-        return Err("该标签不属于当前会话".into());
-    }
-    let client = current_client(app).ok_or("无头浏览器未启动")?;
+    let client = super::sidebar_client(app, thread_id, tag)?;
     client.close_tab(tag).await?;
     release_tab(app, tag);
     Ok(())
@@ -7088,7 +7098,7 @@ pub(crate) fn prune_dead_tabs(app: &AppHandle, live_tags: &HashSet<String>) {
         mgr.active_by_thread
             .lock()
             .unwrap()
-            .retain(|_, tag| live_tags.contains(tag));
+            .retain(|_, tag| super::cdp_attached::is_tag(tag) || live_tags.contains(tag));
     }
 }
 

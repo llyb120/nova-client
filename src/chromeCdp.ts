@@ -3,7 +3,10 @@ import { createSignal } from "solid-js";
 export const [cdpConnected, setCdpConnected] = createSignal(false);
 export const [managedRunning, setManagedRunning] = createSignal(false);
 
-export function updateBrowserStatus(status: { cdpConnected: boolean; headlessConnected?: boolean }) {
+export const [loginSyncId, setLoginSyncId] = createSignal<string | null>(null);
+
+export function updateBrowserStatus(status: { cdpConnected: boolean; headlessConnected?: boolean; loginSyncId?: string | null }) {
+  setLoginSyncId(status.loginSyncId ?? null);
   setCdpConnected(status.cdpConnected);
   setManagedRunning(!!status.headlessConnected);
 }

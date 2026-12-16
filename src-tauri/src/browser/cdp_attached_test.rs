@@ -37,6 +37,23 @@ async fn fixture(filename: &str) -> (String, Arc<tokio::sync::Notify>) {
                         "",
                         "<title>Cross-site frame</title><button>cross-site</button>",
                     ),
+                    Some("/sign-in") => (
+                        "Set-Cookie: nova_fixture=active; HttpOnly; Path=/; SameSite=Lax\r\n",
+                        "<title>Signed in</title><script>localStorage.setItem('fixture-account','A')</script>",
+                    ),
+                    Some("/renew") => (
+                        "Set-Cookie: nova_fixture=renewed; HttpOnly; Path=/; SameSite=Lax\r\n",
+                        "<title>Renewed</title><script>localStorage.setItem('fixture-account','B')</script>",
+                    ),
+                    Some("/sign-out") => (
+                        "Set-Cookie: nova_fixture=; HttpOnly; Path=/; Max-Age=0\r\n",
+                        "<title>Signed out</title><script>localStorage.removeItem('fixture-account')</script>",
+                    ),
+                    Some("/account") => ("", if request.contains("nova_fixture=active") {
+                        "<title>Account A</title>"
+                    } else if request.contains("nova_fixture=renewed") {
+                        "<title>Account B</title>"
+                    } else { "<title>Guest</title>" }),
                     Some("/next") => ("", "<title>Next page</title>next"),
                     Some("/file") => (header.as_str(), "fixture"),
                     _ => (
@@ -211,9 +228,122 @@ fn real_chromium_without_extension_through_browser_tools() {
         .await
         .unwrap();
         assert_eq!(second_url["value"], "/next");
+        // A cookie issued by the local fixture is checked on the server. No
+        // credential value is read by Nova, put into a prompt or sent to IPC.
+        let sync_id = &both["primary"];
+        let sync_args = json!({"id":sync_id});
+        let on = command("cdp_sync_login", sync_args.clone()).await;
+        assert_eq!(on["loginSyncId"], *sync_id);
+        assert_eq!(on["primary"], first);
+        assert!(
+            cdp_attached::control(handle, "cdp_sync_login", &json!({"id":first}))
+                .await
+                .is_err()
+        );
+        cdp_direct::bind_thread(handle, "login-thread", "test-cdp");
+        cdp_direct::set_prefer_headless(handle, true);
+        let nav = |tab: Value, path: &str| json!({"action":"goto","tab":tab,"url":format!("{url}/{path}"),"view":false});
+        run("browser_tabs", nav(second_tag.clone(), "sign-in"))
+            .await
+            .unwrap();
+        let shared = run(
+            "browser_tabs",
+            json!({"action":"open","url":format!("{url}/account")}),
+        )
+        .await
+        .unwrap();
+        let shared_tag = shared["tab"].as_str().unwrap();
+        assert_eq!(shared["loginSync"], true);
+        assert_eq!(shared["mode"], "real");
+        assert_eq!(shared["title"], "Account A", "{shared}");
+        assert!(shared["images"][0]["imageId"].is_string());
+        let context = run("browser_eval",json!({"tab":shared_tag,"code":"[document.hidden,localStorage.getItem('fixture-account')]"})).await.unwrap();
+        assert_eq!(context["value"], json!([true, "A"]));
+        let sidebar = crate::browser::sidebar_client(handle, "login-thread", shared_tag).unwrap();
+        assert!(crate::browser::sidebar_client(handle, "other-thread", shared_tag).is_err());
+        assert!(crate::browser::sidebar_client(
+            handle,
+            "login-thread",
+            second_tag.as_str().unwrap()
+        )
+        .is_err());
+        assert!(sidebar
+            .ensure_screencast(shared_tag, Some("login-thread".into()))
+            .await
+            .unwrap()
+            .is_some());
+        let independent = run(
+            "browser_tabs",
+            json!({"action":"open","url":format!("{url}/account"),"mode":"headless"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(independent["title"], "Guest");
+        assert!(independent["tab"].as_str().unwrap().starts_with('H'));
+        cdp_direct::stop_headless(handle);
+        let manual =
+            cdp_direct::open_manual_tab(handle, "login-thread", Some(&format!("{url}/account")))
+                .await
+                .unwrap();
+        // Chrome can initially publish a URL as the tab title. Read the live
+        // document so the assertion covers the result of the first request.
+        let manual_view = run(
+            "browser_eval",
+            json!({"tab":manual.tag,"code":"document.title"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(manual_view["value"], "Account A");
+        cdp_direct::close_manual_tab(handle, "login-thread", &manual.tag)
+            .await
+            .unwrap();
+        run("browser_tabs", nav(shared["tab"].clone(), "renew"))
+            .await
+            .unwrap();
+        let back = run(
+            "browser_tabs",
+            json!({"action":"goto","tab":second_tag,"url":format!("{url}/account")}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(back["title"], "Account B");
+        let updated = run(
+            "browser_eval",
+            json!({"tab":second_tag,"code":"localStorage.getItem('fixture-account')"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["value"], "B");
+        run("browser_tabs", nav(second_tag.clone(), "sign-out"))
+            .await
+            .unwrap();
+        let logged_out = run(
+            "browser_tabs",
+            json!({"action":"goto","tab":shared_tag,"url":format!("{url}/account")}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(logged_out["title"], "Guest");
+        assert_eq!(
+            run(
+                "browser_eval",
+                json!({"tab":shared_tag,"code":"localStorage.getItem('fixture-account') === null"})
+            )
+            .await
+            .unwrap()["value"],
+            true
+        );
+        let off = command("cdp_stop_sync", sync_args.clone()).await;
+        assert!(off["loginSyncId"].is_null());
+        cdp_direct::release_thread(handle, "login-thread");
+        assert!(crate::browser::sidebar_client(handle, "login-thread", shared_tag).is_err());
+        command("cdp_sync_login", sync_args).await;
+        cdp_direct::set_prefer_headless(handle, false);
         let remaining = command("cdp_disconnect", json!({"id":both["primary"]})).await;
         assert_eq!(remaining["browsers"].as_array().unwrap().len(), 1);
         assert_eq!(remaining["primary"], first);
+        assert!(remaining["loginSyncId"].is_null());
+        assert!(cdp_attached::login_sync(handle).is_none());
         assert!(second.0.try_wait().unwrap().is_none());
         assert!(run("browser_view", json!({"tab":second_tag}))
             .await

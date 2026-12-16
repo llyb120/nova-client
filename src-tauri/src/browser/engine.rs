@@ -1832,7 +1832,8 @@ fn decide_browser_engine(
 
 pub(crate) fn is_headless_for(owner: &str) -> bool {
     APP.get().is_some_and(|app| {
-        cdp_attached::current(app).is_none() || (cdp_direct::prefers_headless(app) && !cdp_direct::requires_headed(app, owner))
+        cdp_attached::current(app).is_none() || (cdp_attached::login_sync(app).is_none()
+            && cdp_direct::prefers_headless(app) && !cdp_direct::requires_headed(app, owner))
     })
 }
 
@@ -1858,7 +1859,7 @@ pub(crate) async fn execute_tool_cancellable(
     if cancelled.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err("操作已取消".into());
     }
-    let checked = tools::validate(name, args)?;
+    let mut checked = tools::validate(name, args)?;
     let app = app_handle()?;
     let skey = session_key(root, owner)?;
 
@@ -1887,12 +1888,27 @@ pub(crate) async fn execute_tool_cancellable(
         let mut status = cdp_attached::status(app);
         status["connected"] = json!(real_connected || headless_running);
         status["dualEngineEnabled"] = json!(dual_enabled && real_connected);
-        status["headlessPreferred"] = json!(!real_connected || (dual_enabled && !headed_locked));
+        status["headlessPreferred"] = json!(status["loginSyncId"].is_null() && (!real_connected || (dual_enabled && !headed_locked)));
         status["headlessRunning"] = json!(headless_running);
         status["activeTab"] = json!(bound_tab);
         return Ok(status);
     }
 
+    // Only automatic new pages may use the chosen account. Explicit headless,
+    // private windows, a selected instance and a foreground handoff keep their routes.
+    let sync = if name == "browser_tabs" && checked["action"] == "open"
+        && matches!(checked["mode"].as_str(), None | Some("auto"))
+        && checked["tab"].is_null() && checked["incognito"] != true
+        && checked["background"] != false && !headed_locked
+    {
+        cdp_attached::login_sync(app)
+    } else {
+        None
+    };
+    if sync.is_some() {
+        checked["mode"] = json!("real");
+        checked["background"] = json!(true);
+    }
     let route = decide_browser_engine(
         dual_enabled,
         headed_locked,
@@ -1942,7 +1958,7 @@ pub(crate) async fn execute_tool_cancellable(
                 drop(lease);
                 exec_tabs_combined_list(app, &state, &skey, owner, &checked, cancel_ref, route).await?
             } else {
-                exec_tabs(app, &state, &skey, owner, headless, &checked, cancel_ref, lease).await?
+                exec_tabs(app, &state, &skey, owner, headless, &checked, cancel_ref, lease, sync).await?
             }
         }
         "browser_view" => {
@@ -2128,6 +2144,7 @@ async fn exec_tabs<L>(
     args: &Value,
     cancelled: Option<&AtomicBool>,
     lease: Option<L>,
+    sync: Option<cdp_attached::LoginSync>,
 ) -> Result<Value, String> {
     let action = args["action"].as_str().unwrap_or("list");
     let with_view = args["view"].as_bool().unwrap_or(true);
@@ -2148,6 +2165,8 @@ async fn exec_tabs<L>(
     let _lease = lease;
     let client = if headless {
         cdp_direct::ensure_headless(app).await?
+    } else if let Some(shared) = &sync {
+        shared.client.clone()
     } else if action == "open" {
         match args["tab"].as_str().filter(|t| !t.is_empty()) {
             Some(tag) => cdp_attached::for_tab(app, tag)?,
@@ -2182,6 +2201,14 @@ async fn exec_tabs<L>(
             bind(&tag, true);
             let session_tabs = session_tabs(Some(&tag));
             let mut out = json!({ "tab": tag, "tabs": compact_tabs(&session_tabs) });
+            if let Some(shared) = sync {
+                if let Some(tid) = cdp_direct::thread_id_for_owner(app, owner) {
+                    shared.track(app, &tid, &tag);
+                }
+                out["loginSync"] = json!(true);
+                out["mode"] = json!("real");
+                out["background"] = json!(true);
+            }
             let view_res = if with_view && !url.eq_ignore_ascii_case("about:blank") {
                 Some(client.view_cancellable(&tag, &view_opts, cancelled).await)
             } else {

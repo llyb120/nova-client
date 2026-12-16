@@ -1,4 +1,4 @@
-import { cdpConnected, updateBrowserStatus, chromeCdpGuide, managedRunning, setManagedRunning } from "./chromeCdp";
+import { cdpConnected, updateBrowserStatus, chromeCdpGuide, loginSyncId, managedRunning, setManagedRunning } from "./chromeCdp";
 import { nextRunningThread } from "./nextRunningThread";
 import { listen } from "@tauri-apps/api/event";
 import { message } from "@tauri-apps/plugin-dialog";
@@ -3601,7 +3601,7 @@ export async function sendPromptTo(threadId: string, text: string, images: Promp
   await deliverPrompt(threadId, text, images);
 }
 
-export const headlessAvailable = () => !cdpConnected() || managedRunning() || !!state.settings?.headlessBrowserEnabled;
+export const headlessAvailable = () => !cdpConnected() || !!loginSyncId() || managedRunning() || !!state.settings?.headlessBrowserEnabled;
 
 export async function guideChromeCdpWithJianlai() {
   if (isStarlinkActive()) throw new Error("请在目标机本地设置 Chrome 调试连接");

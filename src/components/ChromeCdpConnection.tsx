@@ -43,7 +43,7 @@ export function ChromeCdpConnection(props: { onGuide: () => Promise<void> }) {
       if (busy() || !status()?.connected) return;
       const prev = status();
       const next = await api.chromeCdp("cdp_status").catch(() => null);
-      if (next && !busy() && prev === status() && next.browsers.length !== prev?.browsers.length) {
+      if (next && !busy() && prev === status() && (next.browsers.length !== prev?.browsers.length || next.loginSyncId !== prev?.loginSyncId)) {
         setStatus(next);
         updateBrowserStatus(next);
       }
@@ -66,6 +66,12 @@ export function ChromeCdpConnection(props: { onGuide: () => Promise<void> }) {
           <button type="button" class="btn secondary" disabled={busy()} onClick={() => void run("cdp_tabs")}>查看标签</button>
         </Show>
       </div>
+      <Show when={status()?.connected}>
+        <p class="field-hint">
+          开启登录态同步后，自动新建的网页和侧栏新标签会在所选 Chrome 的标签栏中后台打开。
+          登录、续期和退出会双向生效。独立无头浏览器和无痕窗口仍保持隔离。停止同步后，已打开的标签保留在 Chrome 中。
+        </p>
+      </Show>
       <For each={status()?.browsers ?? []}>
         {browser => (
           <div class="cdp-actions">
@@ -73,6 +79,14 @@ export function ChromeCdpConnection(props: { onGuide: () => Promise<void> }) {
             <span class="field-hint">{browser.allowPrivate ? "可新建无痕窗口" : "普通网页"}</span>
             <Show when={browser.id !== status()?.primary} fallback={<span class="field-hint">默认连接</span>}>
               <button type="button" class="btn secondary" disabled={busy()} onClick={() => void run("cdp_select", browser.id)}>设为默认</button>
+            </Show>
+            <Show when={status()?.loginSyncId === browser.id} fallback={
+              <button type="button" class="btn secondary" disabled={busy() || !!status()?.loginSyncId}
+                onClick={() => void run("cdp_sync_login", browser.id)}>同步登录态</button>
+            }>
+              <span>登录态同步中</span>
+              <button type="button" class="btn secondary" disabled={busy()}
+                onClick={() => void run("cdp_stop_sync", browser.id)}>停止同步</button>
             </Show>
             <button type="button" class="btn secondary" disabled={busy()} onClick={() => void run("cdp_disconnect", browser.id)}>断开 CDP</button>
           </div>

@@ -3,9 +3,10 @@
 use super::cdp_direct::CdpClient;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
@@ -184,6 +185,60 @@ struct Session {
     name: String,
     port: u16,
     client: CdpClient,
+    // Only new background tabs explicitly opened in this mode enter the sidebar.
+    // Never register the rest of the user's open tabs as Nova-owned.
+    shared_tabs: Option<Arc<Mutex<HashMap<String, String>>>>,
+}
+
+#[derive(Clone)]
+pub(super) struct LoginSync {
+    pub client: CdpClient,
+    owners: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl LoginSync {
+    pub fn track(&self, app: &AppHandle, thread_id: &str, tag: &str) {
+        self.owners
+            .lock()
+            .unwrap()
+            .insert(tag.to_owned(), thread_id.to_owned());
+        super::cdp_direct::mark_active_tab_for_thread(app, thread_id, tag);
+        let _ = app.emit("headless:opened", json!({"threadId":thread_id}));
+    }
+
+    pub fn owns(&self, thread_id: &str, tag: &str) -> bool {
+        self.owners
+            .lock()
+            .unwrap()
+            .get(tag)
+            .is_some_and(|id| id == thread_id)
+            && self.client.has_tab(tag)
+    }
+
+    pub fn tabs(&self, thread_id: &str) -> Vec<super::protocol::TabInfo> {
+        let mut owners = self.owners.lock().unwrap();
+        owners.retain(|tag, _| self.client.has_tab(tag));
+        self.client
+            .list_tabs()
+            .into_iter()
+            .filter(|tab| !tab.incognito && owners.get(&tab.tag).is_some_and(|id| id == thread_id))
+            .collect()
+    }
+
+    pub fn release(&self, thread_id: &str) {
+        self.owners.lock().unwrap().retain(|_, id| id != thread_id);
+    }
+}
+
+/// Keep Chrome's own origin, cookie, partition and storage semantics. No browser
+/// login credentials are exported or serialized to implement synchronization.
+pub(super) fn login_sync(app: &AppHandle) -> Option<LoginSync> {
+    sessions(app).into_iter().find_map(|s| {
+        Some(LoginSync {
+            client: s.client,
+            owners: s.shared_tabs?,
+        })
+    })
 }
 
 #[derive(Default)]
@@ -239,6 +294,7 @@ pub(super) fn status(app: &AppHandle) -> Value {
         "headlessConnected":super::cdp_direct::current_client(app).is_some(),
         "browser":active.last().map(|s| &s.name),
         "primary":active.last().map(|s| &s.id),
+        "loginSyncId":active.iter().find(|s|s.shared_tabs.is_some()).map(|s|&s.id),
         "incognitoAllowed":active.last().is_some_and(|s| s.client.private_allowed()),
         "browsers":browsers
     })
@@ -256,6 +312,7 @@ pub(super) async fn control(
     args: &Value,
 ) -> Result<Value, String> {
     let state = app.state::<Attachment>();
+    let mut stop_preview = None;
     match operation {
         "cdp_status" => return Ok(status(app)),
         "cdp_tabs" => {
@@ -283,6 +340,28 @@ pub(super) async fn control(
             let tag = args["tab"].as_str().ok_or("请选择标签")?;
             for_tab(app, tag)?.select_tab(tag).await?;
             return Ok(status(app));
+        }
+        "cdp_sync_login" | "cdp_stop_sync" => {
+            let _guard = state
+                .connecting
+                .try_lock()
+                .map_err(|_| "正在等待 Chrome 授权")?;
+            let mut list = state.sessions.lock().unwrap();
+            let i = list
+                .iter()
+                .position(|s| args["id"] == s.id && s.client.is_alive())
+                .ok_or("请选择已连接的 Chrome 实例")?;
+            if operation == "cdp_sync_login" {
+                if list
+                    .iter()
+                    .any(|s| s.client.is_alive() && s.shared_tabs.is_some() && args["id"] != s.id)
+                {
+                    return Err("请先取消其他实例的登录态同步".into());
+                }
+                list[i].shared_tabs.get_or_insert_with(Default::default);
+            } else if list[i].shared_tabs.take().is_some() {
+                stop_preview = Some(list[i].client.clone());
+            }
         }
         "cdp_select" | "cdp_disconnect" => {
             let _guard = state
@@ -333,7 +412,11 @@ pub(super) async fn control(
             }
             let client = tokio::time::timeout(
                 Duration::from_secs(60),
-                CdpClient::connect_attached(&endpoint, args["allowPrivate"] == true),
+                CdpClient::connect_attached(
+                    &endpoint,
+                    args["allowPrivate"] == true,
+                    Some(app.clone()),
+                ),
             )
             .await
             .map_err(|_| "等待 Chrome 授权超时，请手动重新连接")?
@@ -355,6 +438,7 @@ pub(super) async fn control(
                 name,
                 port,
                 client: client.clone(),
+                shared_tabs: None,
             });
             let handle = app.clone();
             // Observe socket loss without reconnecting, repeating a prompt or replaying a command.
@@ -366,6 +450,9 @@ pub(super) async fn control(
             });
         }
         _ => return Err("未知 CDP 操作".into()),
+    }
+    if let Some(client) = stop_preview {
+        client.stop_screencast(true).await;
     }
     broadcast(app);
     Ok(status(app))
@@ -519,9 +606,12 @@ mod tests {
                     .is_err()
             );
         });
-        let result =
-            CdpClient::connect_attached(&format!("ws://{addr}/devtools/browser/test-nonce"), false)
-                .await;
+        let result = CdpClient::connect_attached(
+            &format!("ws://{addr}/devtools/browser/test-nonce"),
+            false,
+            None,
+        )
+        .await;
         let err = result.err().expect("403 must end this attempt");
         assert!(!err.contains("test-nonce"));
         server.await.unwrap();

@@ -18,6 +18,19 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
+fn sidebar_client(app: &AppHandle, thread_id: &str, tag: &str) -> Result<cdp_direct::CdpClient, String> {
+    if cdp_attached::is_tag(tag) {
+        return cdp_attached::login_sync(app)
+            .filter(|sync| sync.owns(thread_id, tag))
+            .map(|sync| sync.client)
+            .ok_or_else(|| "同步标签已断开或不属于当前会话".into());
+    }
+    if !cdp_direct::session_tags(app, thread_id).contains(tag) {
+        return Err("该标签不属于当前会话，请刷新面板".into());
+    }
+    cdp_direct::current_client(app).ok_or_else(|| "无头浏览器未启动".into())
+}
+
 /// 侧栏手动操作：把一次点击/拖拽/滚动/键盘/导航送进指定标签。
 /// 一律走 Tauri IPC，所以 Starlink 下自动在目标机上执行（无需额外白名单）。
 #[tauri::command]
@@ -32,13 +45,10 @@ pub async fn headless_browser_control(
         return Err("仅 Nova 主界面可用".into());
     }
     // 防越权：只能操作本会话自己的标签。
-    if !cdp_direct::session_tags(&app, &thread_id).contains(&tab_tag) {
-        return Err("该标签不属于当前会话，请刷新面板".into());
-    }
+    let client = sidebar_client(&app, &thread_id, &tab_tag)?;
     cdp_direct::mark_active_tab_for_thread(&app, &thread_id, &tab_tag);
     let parsed: cdp_direct::ManualBrowserAction =
         serde_json::from_value(action).map_err(|error| format!("无效的操作：{error}"))?;
-    let client = cdp_direct::current_client(&app).ok_or("无头浏览器未启动")?;
     cdp_direct::touch(&app);
     let result = client.manual_control(&tab_tag, &parsed).await?;
     // 只有可能改变标签/导航/标题的动作才需要前端重拉视图；
@@ -117,6 +127,9 @@ pub(crate) fn bind_thread(app: &AppHandle, thread_id: &str, owner: &str) {
 }
 
 pub(crate) fn release_thread(app: &AppHandle, thread_id: &str) {
+    if let Some(sync) = cdp_attached::login_sync(app) {
+        sync.release(thread_id);
+    }
     cdp_direct::release_thread(app, thread_id);
     engine::release_thread(app, thread_id);
 }
@@ -216,21 +229,26 @@ pub async fn headless_browser_view(
     if webview.label() != "main" {
         return Err("仅 Nova 主界面可用".into());
     }
-    if !cdp_direct::prefers_headless(&app) && cdp_direct::current_client(&app).is_none() {
-        return Ok(json!({ "enabled": false }));
+    let sync = cdp_attached::login_sync(&app);
+    let managed = cdp_direct::current_client(&app);
+    if sync.is_none() && managed.is_none() {
+        return Ok(json!({ "enabled": cdp_direct::prefers_headless(&app), "running": false }));
     }
-    let Some(client) = cdp_direct::current_client(&app) else {
-        return Ok(json!({ "enabled": true, "running": false }));
-    };
-    cdp_direct::touch(&app);
-    let all = client.list_tabs();
-    let live: HashSet<String> = all.iter().map(|t| t.tag.clone()).collect();
-    cdp_direct::prune_dead_tabs(&app, &live);
-
-    let owned = thread_id.as_deref().map(|id| cdp_direct::session_tags(&app, id));
+    let mut all = managed.as_ref().map(|c| c.list_tabs()).unwrap_or_default();
+    if managed.is_some() {
+        cdp_direct::touch(&app);
+        let live: HashSet<String> = all.iter().map(|t| t.tag.clone()).collect();
+        cdp_direct::prune_dead_tabs(&app, &live);
+    }
+    if let Some(tid) = thread_id.as_deref() {
+        let owned = cdp_direct::session_tags(&app, tid);
+        all.retain(|t| owned.contains(&t.tag));
+        if let Some(shared) = &sync {
+            all.extend(shared.tabs(tid));
+        }
+    }
     let mut list: Vec<Value> = all
         .into_iter()
-        .filter(|t| owned.as_ref().is_none_or(|set| set.contains(&t.tag)))
         .map(|t| {
             json!({
                 "tag": t.tag,
@@ -263,7 +281,7 @@ pub async fn headless_browser_view(
             "connected": true,
             "tabs": list,
             "tabTag": Value::Null,
-            "notice": "无头使用独立配置，请在此登录。连接 CDP 可使用真实 Chrome 的登录态。",
+            "notice": if sync.is_some() { "已开启登录态同步。新页面将在所选 Chrome 中以后台标签打开。" } else { "无头使用独立配置。可在设置 → 剑来开启登录态同步。" },
         }));
     };
     // Highlight chosen tab in list
@@ -276,6 +294,11 @@ pub async fn headless_browser_view(
         .cloned()
         .unwrap_or(Value::Null);
 
+    let client = if cdp_attached::is_tag(&tag) {
+        sidebar_client(&app, thread_id.as_deref().ok_or("请打开会话")?, &tag)?
+    } else {
+        managed.ok_or("无头浏览器未启动")?
+    };
     let (image, image_error) = match client.ensure_screencast(&tag, thread_id).await {
         Ok(Some(b64)) => (Some(format!("data:image/jpeg;base64,{b64}")), Value::Null),
         Ok(None) => (None, Value::Null),
@@ -297,7 +320,7 @@ pub async fn headless_browser_view(
         "loading": current["loading"],
         "image": image,
         "imageError": image_error,
-        "notice": Value::Null,
+        "notice": cdp_attached::is_tag(&tag).then_some("登录态同步中 · 当前页面是 Chrome 后台标签，账号操作会同步生效"),
         "viewportWidth": viewport_width,
         "viewportHeight": viewport_height,
         "editable": editable,
@@ -326,12 +349,8 @@ async fn open_headless_in_chrome(
     thread_id: Option<String>,
     switch_control: Option<bool>,
 ) -> Result<Value, String> {
-    if let Some(tid) = thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !cdp_direct::session_tags(&app, tid).contains(&tab_tag) {
-            return Err("该标签不属于当前会话".into());
-        }
-    }
-    let client = cdp_direct::current_client(&app).ok_or("无头浏览器未启动")?;
+    let tid = thread_id.as_deref().filter(|id| !id.trim().is_empty()).ok_or("请先打开会话")?;
+    let client = sidebar_client(&app, tid, &tab_tag)?;
     let tab = client
         .list_tabs()
         .into_iter()
@@ -341,9 +360,13 @@ async fn open_headless_in_chrome(
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("只能在真实浏览器打开 HTTP(S) 页面".into());
     }
-    let direct = cdp_attached::current(&app).ok_or(cdp_attached::OFFLINE)?;
-    let opened = direct.open_tab(&url).await?;
-    let real_tag = Some(opened.tag);
+    let real_tag = if cdp_attached::is_tag(&tab_tag) {
+        client.select_tab(&tab_tag).await?;
+        Some(tab_tag.clone())
+    } else {
+        let direct = cdp_attached::current(&app).ok_or(cdp_attached::OFFLINE)?;
+        Some(direct.open_tab(&url).await?.tag)
+    };
     let should_switch = switch_control.unwrap_or(true);
     let mut switched = false;
     if should_switch {
