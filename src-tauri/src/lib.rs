@@ -6149,6 +6149,7 @@ pub fn run() {
             orchestrator::delegate_reset_target_session,
             workspace_terminal::terminal_create,
             workspace_terminal::terminal_write,
+            workspace_terminal::terminal_write_prompt,
             workspace_terminal::terminal_resize,
             workspace_terminal::terminal_ack,
             workspace_terminal::terminal_attach,

@@ -24,6 +24,8 @@ const REPLAY_CHUNK_BYTES: usize = 32 * 1024;
 /// 次级视图积压超过该值说明对端已卡死（Starlink WS 队列快满），直接解除订阅。
 const SECONDARY_MAX_PENDING: usize = 2 * 1024 * 1024;
 const INPUT_LIMIT: usize = 64 * 1024;
+/// 单次 `terminal_write_prompt` 接受的最大提示词长度（2 MiB）。
+const PROMPT_INPUT_LIMIT: usize = 2 * 1024 * 1024;
 const WATCHER_ACTIVE_POLL_MS: u64 = 250;
 const WATCHER_IDLE_POLL_MS: u64 = 1500;
 const WATCHER_IDLE_BACKOFF_TICKS: u32 = 8;
@@ -117,6 +119,7 @@ pub(crate) struct Session {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     last_activity_ms: AtomicI64,
+    last_output_ms: AtomicI64,
     watcher_notify: tokio::sync::Notify,
     output: Mutex<OutputHub>,
     ready: Condvar,
@@ -142,9 +145,20 @@ impl Session {
     pub(crate) fn is_codex(&self) -> bool {
         self.cli_kind == Some(TerminalCliKind::Codex)
     }
+    pub(crate) fn is_devin(&self) -> bool {
+        self.cli_kind == Some(TerminalCliKind::Devin)
+    }
     fn touch_activity(&self) {
         self.last_activity_ms
             .store(crate::threads::now_ms(), Ordering::Relaxed);
+    }
+    fn touch_output_activity(&self) {
+        let now = crate::threads::now_ms();
+        self.last_activity_ms.store(now, Ordering::Relaxed);
+        self.last_output_ms.store(now, Ordering::Relaxed);
+    }
+    fn last_output_ms(&self) -> i64 {
+        self.last_output_ms.load(Ordering::Relaxed)
     }
     fn touch_input_activity(&self) {
         self.touch_activity();
@@ -6869,6 +6883,7 @@ where
         killer: Mutex::new(child.clone_killer()),
         pid,
         last_activity_ms: AtomicI64::new(crate::threads::now_ms()),
+        last_output_ms: AtomicI64::new(crate::threads::now_ms()),
         watcher_notify: tokio::sync::Notify::new(),
         output: Mutex::new(OutputHub::default()),
         ready: Condvar::new(),
@@ -6978,7 +6993,7 @@ where
                         if removed {
                             live.ready.notify_all();
                         }
-                        live.touch_activity();
+                        live.touch_output_activity();
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) if cfg!(unix) && error.raw_os_error() == Some(5) => break,
@@ -7759,6 +7774,190 @@ pub async fn terminal_write(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalPromptSubmitMode {
+    None,
+    Enter,
+    Steer,
+}
+
+fn encode_soft_multiline_chunks_fast(text: &str, max_chunk_bytes: usize) -> Vec<Vec<u8>> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_chunk_bytes.max(4);
+    let mut chunks = Vec::new();
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            chunks.push(vec![0x1b, 0x0d]);
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let mut start = 0usize;
+        while start < line.len() {
+            let mut end = (start + limit).min(line.len());
+            while end > start && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start {
+                end = line[start..]
+                    .chars()
+                    .next()
+                    .map(|c| start + c.len_utf8())
+                    .unwrap_or(line.len());
+            }
+            chunks.push(line.as_bytes()[start..end].to_vec());
+            start = end;
+        }
+    }
+    chunks
+}
+
+fn write_bracketed_paste_sync(session: &Session, normalized: &str) -> Result<(), String> {
+    let cleaned = normalized.replace('\x1b', "");
+    let frame = format!("\x1b[200~{cleaned}\x1b[201~");
+    for chunk in frame.as_bytes().chunks(4096) {
+        session.write_bytes(chunk)?;
+    }
+    Ok(())
+}
+
+async fn wait_for_session_idle_settle(
+    session: &Session,
+    min_delay_ms: u64,
+    idle_ms: u64,
+    max_wait_ms: u64,
+) -> Result<(), String> {
+    let start = crate::threads::now_ms();
+    loop {
+        if session.is_closed() {
+            return Err("终端已关闭".into());
+        }
+        let now = crate::threads::now_ms();
+        let elapsed = now.saturating_sub(start).max(0) as u64;
+        if elapsed >= max_wait_ms {
+            return Ok(());
+        }
+        let quiet = now
+            .saturating_sub(session.last_output_ms().max(start))
+            .max(0) as u64;
+        if elapsed >= min_delay_ms && quiet >= idle_ms {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+/// 单次统一向运行中的终端写入完整提示词并可选提交：
+/// - `Codex`：直接走后端单次 4KB 分块 bracketed paste + 输出稳态等待后 Enter；
+/// - 其他终端：在 Rust 侧以 2KB/4KB 分块直接写 PTY，免除前端数百次 IPC 与 15.6ms 定时器节流。
+pub(crate) async fn write_prompt_to_session(
+    session: Arc<Session>,
+    text: String,
+    submit: TerminalPromptSubmitMode,
+    use_bracketed_paste: bool,
+) -> Result<(), String> {
+    if session.is_closed() {
+        return Err("终端已关闭".into());
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.len() > PROMPT_INPUT_LIMIT {
+        return Err("单次终端提示词不能超过 2 MiB".into());
+    }
+
+    if !normalized.is_empty() {
+        if session.is_codex() || (!cfg!(windows) && use_bracketed_paste) {
+            let s = session.clone();
+            let payload = normalized.clone();
+            tauri::async_runtime::spawn_blocking(move || write_bracketed_paste_sync(&s, &payload))
+                .await
+                .map_err(|e| e.to_string())??;
+        } else {
+            let is_conpty = cfg!(windows);
+            let chunks = encode_soft_multiline_chunks_fast(
+                &normalized,
+                if is_conpty { 2048 } else { 4096 },
+            );
+            let total = chunks.len();
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                if session.is_closed() {
+                    return Err("终端已关闭".into());
+                }
+                let is_soft_newline = chunk.as_slice() == [0x1b, 0x0d];
+                if is_soft_newline && i > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                    if session.is_closed() {
+                        return Err("终端已关闭".into());
+                    }
+                }
+                let s = session.clone();
+                tauri::async_runtime::spawn_blocking(move || s.write_bytes(&chunk))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                if i + 1 < total {
+                    let pause_ms = if is_soft_newline {
+                        16
+                    } else if is_conpty {
+                        4
+                    } else {
+                        0
+                    };
+                    if pause_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    if submit != TerminalPromptSubmitMode::None {
+        if (session.is_devin() || session.is_codex()) && !normalized.is_empty() {
+            wait_for_session_idle_settle(&session, 120, 90, 900).await?;
+        } else {
+            let settle_ms = (100 + (normalized.len() / 2000) * 20).min(240) as u64;
+            tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+        }
+        if session.is_closed() {
+            return Err("终端已关闭".into());
+        }
+        let submit_bytes: &'static [u8] =
+            if submit == TerminalPromptSubmitMode::Steer && !session.is_devin() && !session.is_codex()
+            {
+                &[0x1b, 0x6d]
+            } else {
+                &[0x0d]
+            };
+        let s = session.clone();
+        tauri::async_runtime::spawn_blocking(move || s.write_bytes(submit_bytes))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn terminal_write_prompt(
+    webview: Webview,
+    manager: State<'_, TerminalManager>,
+    id: String,
+    text: String,
+    submit: TerminalPromptSubmitMode,
+    use_bracketed_paste: Option<bool>,
+) -> Result<(), String> {
+    require_main(&webview)?;
+    let session = manager.get(&id)?;
+    write_prompt_to_session(
+        session,
+        text,
+        submit,
+        use_bracketed_paste.unwrap_or(false),
+    )
+    .await
 }
 #[tauri::command]
 pub async fn terminal_resize(
@@ -12320,5 +12519,25 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         reconcile_agy_turns_with_live_task_count(&mut timer_later, Some(1));
         assert!(timer_later[0].background_tasks[0].running);
         assert!(!timer_later[0].background_tasks[1].running);
+    }
+
+    #[test]
+    fn fast_multiline_chunks_respect_utf8_and_soft_newlines() {
+        let chunks = encode_soft_multiline_chunks_fast("你好世界\r\n第二行\r第三行", 7);
+        assert_eq!(
+            chunks.iter().filter(|c| c.as_slice() == [0x1b, 0x0d]).count(),
+            2
+        );
+        for chunk in &chunks {
+            assert!(chunk.len() <= 7);
+            if chunk.as_slice() != [0x1b, 0x0d] {
+                assert!(std::str::from_utf8(chunk).is_ok());
+            }
+        }
+        let flat: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(
+            String::from_utf8(flat).unwrap(),
+            "你好世界\x1b\r第二行\x1b\r第三行"
+        );
     }
 }
