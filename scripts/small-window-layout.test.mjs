@@ -189,6 +189,70 @@ try {
       assert.equal(s.costVisible, true, `${width}px tick#${i}: 费用文本被裁剪不可见 (scroll=${s.statsScroll}, client=${s.statsClient})`);
     }
   }
+  // 真实 .chat-foot（max-width: 960px -> .composer content-box 上限 862px）空间充裕时，
+  // 空闲态和运行态的指标与模型选择器都应留在单行，不得因断点高于 862px 而永远换行。
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await page.setContent(`<style>${css}</style>
+    <div class="chat-foot"><div class="composer">
+      <textarea class="composer-input" rows="3"></textarea>
+      <div class="composer-bar">
+        <div class="composer-bar-controls">
+          <div class="sel wide"><button class="pill"><span class="pill-text">模型: CodeBuddy / DeepSeek-V4.1-Flash · High</span><svg width="10" height="10"></svg></button></div>
+        </div>
+        <span class="composer-run-stats">
+          <span>上下文 23.3K/1M</span>
+          <span class="composer-run-sep">·</span>
+          <span>3.9%</span>
+          <span class="composer-run-sep">·</span>
+          <span id="s-cost" class="chat-tokens composer-session-tokens">23.3k tokens · $0.0034</span>
+        </span>
+        <div class="composer-actions">
+          <span class="composer-stop-slot hidden"><button class="composer-btn stop">■</button></span>
+          <button class="composer-btn send">↑</button>
+        </div>
+      </div>
+    </div></div>`);
+  for (const [label, vpW, expectSingleRow] of [['idle-full', 1200, true], ['idle-medium', 840, true], ['idle-narrow', 680, false]]) {
+    await page.setViewportSize({ width: vpW, height: 800 });
+    const m = await page.evaluate(() => {
+      const ctrl = document.querySelector('.composer-bar-controls').getBoundingClientRect();
+      const stats = document.querySelector('.composer-run-stats');
+      const sr = stats.getBoundingClientRect();
+      const cost = document.querySelector('#s-cost').getBoundingClientRect();
+      const act = document.querySelector('.composer-actions').getBoundingClientRect();
+      return {
+        singleRow: Math.abs((ctrl.top + ctrl.height / 2) - (sr.top + sr.height / 2)) <= 3,
+        actSameRow: Math.abs((ctrl.top + ctrl.height / 2) - (act.top + act.height / 2)) <= 3,
+        costVisible: cost.right <= sr.right + 2,
+      };
+    });
+    assert.equal(m.singleRow, expectSingleRow, `${label} (${vpW}px): singleRow=${m.singleRow}, expected ${expectSingleRow}`);
+    assert.equal(m.actSameRow, true, `${label} (${vpW}px): 操作按钮必须与模型选择器同行`);
+    assert.equal(m.costVisible, true, `${label} (${vpW}px): 费用文本不能被裁剪`);
+  }
+  // 真实 .chat-foot 满宽运行态（含全部 5 项实时指标）同样保持单行且不裁剪费用。
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await page.evaluate(() => {
+    document.querySelector('.composer-run-stats').innerHTML =
+      '<span class="composer-run-dot"></span><span>0:14</span><span class="composer-run-sep">·</span>' +
+      '<span>上下文 159.5K/1M</span><span class="composer-run-sep">·</span><span>≈248 tok/s</span>' +
+      '<span class="composer-run-sep">·</span><span>98.9%</span><span class="composer-run-sep">·</span>' +
+      '<span id="s-cost" class="chat-tokens composer-session-tokens">213.6k tokens · ≥$0.000083</span>';
+    document.querySelector('.composer-stop-slot').classList.remove('hidden');
+  });
+  const runFull = await page.evaluate(() => {
+    const ctrl = document.querySelector('.composer-bar-controls').getBoundingClientRect();
+    const stats = document.querySelector('.composer-run-stats');
+    const sr = stats.getBoundingClientRect();
+    const cost = document.querySelector('#s-cost').getBoundingClientRect();
+    return {
+      singleRow: Math.abs((ctrl.top + ctrl.height / 2) - (sr.top + sr.height / 2)) <= 3,
+      costVisible: cost.right <= sr.right + 2,
+    };
+  });
+  assert.equal(runFull.singleRow, true, '满宽 .chat-foot 运行态应保持单行');
+  assert.equal(runFull.costVisible, true, '满宽 .chat-foot 运行态费用文本不能被裁剪');
+  await page.setViewportSize({ width: 640, height: 470 });
   // 许多后台任务时，标题保持可见，列表而非整个聊天区域滚动。
   await page.setContent(`<style>${css}</style><section class="background-tasks" style="width:260px">
     <div class="background-tasks-head"><span class="background-tasks-title">后台任务</span><span class="background-tasks-count">12 运行中</span><button class="background-tasks-toggle">查看已结束 3</button></div>
