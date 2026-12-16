@@ -3,6 +3,8 @@
 //! 同一文件的读写、会话状态和共享屏幕保留顺序。provider 失败最多重试 3 次（指数退避 +
 //! 抖动，总退避时长与原 5 次一致），上下文超限按出站预算有界恢复，只有实际腾出空间才继续。失败的 assistant 占位从不入史，重试无需回滚。
 
+pub(crate) mod flow;
+
 use crate::lyra::config::Resolved;
 use crate::lyra::context::{ContextWindow, Receipt, Trigger, SUMMARY_OUTPUT_MAX_TOKENS};
 use crate::lyra::history::{now_ms, user_message, History};
@@ -1108,7 +1110,7 @@ fn stalled_visual_result(result: &Value) -> bool {
 fn desktop_taken_over(result: &Value) -> bool {
     result["toolName"]
         .as_str()
-        .is_some_and(crate::jianlai_tools::is_tool)
+        .is_some_and(|name| name == "flow" || crate::jianlai_tools::is_tool(name))
         && result["details"]["status"] == "user_intervened"
 }
 
@@ -1472,6 +1474,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             .then(|| output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()));
         let mut tool_rounds: usize = 0;
         let mut stuck_detector = StuckLoopDetector::default();
+        let mut flow = flow::State::default();
         loop {
             if s.cancelled.load(Ordering::SeqCst) {
                 return s.cancel();
@@ -1483,6 +1486,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 // 新指令可能换方向：立刻回用户原档并重置死循环计数。
                 if let Some(governor) = s.governor.as_mut() { governor.reset(); }
                 stuck_detector.reset();
+                flow.clear();
             }
             // 每轮重新检查，覆盖切换场景后替换的工具集；元数据仅供调度，调用前剥离。
             // R3 协同升级：对界面工具开放带 `_when` 条件守卫的 `_after` 跨端流水线、`$N.<path>` / `_bind` 绑定，
@@ -1855,7 +1859,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             // ponytail: 预算提醒按工具执行前的历史估算，最多晚一轮出现。
             let notice = if calls.iter().any(|(_, name, _)| name == crate::lyra::scene::TOOL || name == "compress") { None } else { s.context.budget_notice(s.history.items()) };
-            let (mut results, pending_confirmation) = run_tools_with_speculative(s, &calls, &mut speculative, on_event).await;
+            let (mut results, pending_confirmation) = flow.dispatch(s, &calls, &mut speculative, on_event).await;
             speculative.abort_all();
             if results.iter().any(|result| result["toolName"] == "change_working_directory"
                 && result["isError"] == false && result["details"]["workingDirectory"].is_string()) {

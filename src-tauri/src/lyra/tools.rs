@@ -74,6 +74,7 @@ pub fn tool_set(
         })),
     });
     if !read_only {
+        tools.push(super::turn::flow::definition());
         for desktop in crate::jianlai_tools::definitions() {
             tools.push(super::builtin_skill::entry(desktop));
         }
@@ -1306,6 +1307,11 @@ pub(super) fn gated_test_job(cwd: &Path, session: &str) -> u64 {
     detach_bash(spawn_bash(cwd, &shell, command, 20, session).unwrap(), None, true)
 }
 
+tokio::task_local! {
+    // A Flow awaits the actual exit status, never a background job receipt.
+    pub(super) static FLOW_WAIT_FOR_EXIT: ();
+}
+
 async fn bash_or_background(
     root: &Path,
     shell: &crate::lyra::prompt::ShellConfig,
@@ -1318,7 +1324,11 @@ async fn bash_or_background(
 ) -> Result<BashDone, String> {
     let mut run = spawn_bash(root, shell, command, timeout_secs, session)?;
     let hard = std::time::Duration::from_secs(run.timeout_secs);
-    let yield_at = hard.min(std::time::Duration::from_secs(BASH_YIELD_SECS));
+    let yield_at = if FLOW_WAIT_FOR_EXIT.try_with(|_| ()).is_ok() {
+        hard
+    } else {
+        hard.min(std::time::Duration::from_secs(BASH_YIELD_SECS))
+    };
     match run.wait_until(yield_at, hard, cancelled, progress).await {
         Wait::Yielded => {
             let timeout_secs = run.timeout_secs;
