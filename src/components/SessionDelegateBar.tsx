@@ -1166,6 +1166,7 @@ export function SessionDelegateBar(props: SessionDelegateBarProps) {
                     <Show when={!advising()} fallback={
                       <div class="sdb-reuse-hint">
                         {advisorHint()}
+                        <div>所选角色会收到本轮随消息上传的图片，共用会话只发送一次。</div>
                         <Show when={draftState.targets.some((t) => t.terminalMenuId && !agyBypass(t))}>
                           <div>CLI 需要授权时，请打开对应的终端子会话确认。</div>
                         </Show>

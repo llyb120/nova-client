@@ -132,7 +132,7 @@ impl SessionDelegateConfig {
         } else {
             "由你自行验证。"
         };
-        format!("{plan}你是主模型，必须亲自实现、运行测试和修复，禁止把实现委派出去。{verify}根据实际证据汇报结果，说明未验证项。")
+        format!("{plan}本轮用户附带的图片由 Nova 随委派转交，同一会话可沿用已收到的图片。你是主模型，必须亲自实现、运行测试和修复，禁止把实现委派出去。{verify}根据实际证据汇报结果，说明未验证项。")
     }
 }
 
@@ -301,6 +301,8 @@ mod tests {
     #[tokio::test]
     async fn lyra_verifier_receives_planner_history_after_binding_reload() {
         use crate::lyra::turn::tests::{capturing_server, text_reply};
+        use crate::orchestrator::advisor_images::AdvisorImages;
+        use crate::threads::{AgentKind, Thread};
         let (url, bodies) = capturing_server(vec![
             text_reply("plan-token"),
             text_reply("revised-plan"),
@@ -313,12 +315,25 @@ mod tests {
         std::fs::create_dir(root.join("alkaid")).unwrap();
         let config = json!({"model":"local/strong","provider":{"local":{
             "api":"openai-completions","options":{"baseURL":url,"apiKey":"test"},
-            "models":{"strong":{"name":"Strong"}}}}});
+            "models":{"strong":{"name":"Strong","modalities":{"input":["text","image"]}}}}}});
         std::fs::write(root.join("alkaid/config.jsonc"), config.to_string()).unwrap();
         let path = root.join("session-delegates.json");
         let mut file = SessionDelegatesFile::default();
         let cfg = configure(&mut file, "local/strong");
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut commander = Thread::new(".".into(), AgentKind::Lyra, None, None, None, false);
+        let screenshots = [0, 255]
+            .into_iter()
+            .map(|color| {
+                let file = root.join(format!("shot-{color}.png"));
+                image::RgbImage::from_pixel(2, 2, image::Rgb([0, color, 0]))
+                    .save(&file)
+                    .unwrap();
+                crate::read_local_attachment(file.to_string_lossy().into_owned()).unwrap()
+            })
+            .collect();
+        commander.push_user("对比截图".into(), screenshots);
+        let mut delivered = None;
         let turns = [0, 0, 1, 1];
         for (i, role) in turns.into_iter().enumerate() {
             let target = &cfg.targets[role];
@@ -335,8 +350,11 @@ mod tests {
                 false,
             );
             let prompt = format!("{}\nrequest-{i}", role_block.unwrap_or_default());
+            let (turn, images) =
+                AdvisorImages::for_delivery(AdvisorImages::from_items(&commander.items), delivered);
+            let parts = crate::lyra::runtime::prompt_parts(&prompt, &images);
             let request = json!({"action":"prompt","cwd":root,"model":target.model,"mode":"plan",
-                "sessionId":previous, "parts":[{"type":"text","text":prompt}]});
+                "sessionId":previous, "parts":parts});
             let mut session = crate::lyra::spawn_prompt(
                 Some(http.clone()),
                 request,
@@ -352,6 +370,7 @@ mod tests {
                 }
             }
             let id = id.expect("Lyra session");
+            delivered = turn.or(delivered);
             if let Some(previous) = previous {
                 assert_eq!(id, previous);
             }
@@ -361,6 +380,9 @@ mod tests {
         }
         let requests = bodies.lock().unwrap();
         assert_eq!(requests.len(), 4);
+        for request in requests.iter() {
+            assert_eq!(request.matches("data:image/png;base64,").count(), 2);
+        }
         assert!(requests[1].contains("plan-token"));
         assert!(requests[2].contains("revised-plan"));
         assert!(requests[2].contains("本轮只负责规划"));

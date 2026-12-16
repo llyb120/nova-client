@@ -1608,7 +1608,7 @@ fn text_content(text: &str) -> Vec<Value> {
     }
 }
 
-fn prompt_parts(text: &str, images: &[PromptImage]) -> Vec<Value> {
+pub(crate) fn prompt_parts(text: &str, images: &[PromptImage]) -> Vec<Value> {
     let mut parts = Vec::new();
     if !text.is_empty() {
         parts.push(json!({ "type": "text", "text": text }));

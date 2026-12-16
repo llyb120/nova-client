@@ -4,7 +4,7 @@ use super::types::{DelegateRunnerKind, DelegateTarget};
 use crate::{
     remote::remote_terminal_ask,
     settings::{TerminalMenuItem, TerminalMenuMode},
-    threads::{TerminalSessionConfig, Thread},
+    threads::{PromptImage, TerminalSessionConfig, Thread},
     workspace_terminal::{self as terminal, AgyAgentPhase, AgyTurn},
     AppState,
 };
@@ -129,7 +129,7 @@ const PREFIX: &str = "[Nova 委派 ";
 const TICK: Duration = Duration::from_millis(250);
 
 fn is_advisor_turn(turn: &AgyTurn) -> bool {
-    turn.prompt.trim_start().starts_with(PREFIX)
+    turn.prompt_after_images().starts_with(PREFIX)
 }
 
 pub(super) fn history(state: &AppState, tid: &str) -> Vec<AgyTurn> {
@@ -151,11 +151,33 @@ fn tagged_prompt(prompt: &str) -> (String, String) {
     (tag, payload)
 }
 
+fn prepare_image_paths(mut images: Vec<PromptImage>) -> Result<Vec<String>, String> {
+    // When both representations exist, use the actual upload, as Lyra/ACP do.
+    for image in &mut images {
+        if image.data.as_ref().is_some_and(|s| !s.is_empty()) {
+            image.uri = None;
+        } else {
+            image.data = None;
+        }
+    }
+    let count = images.len();
+    let paths = terminal::save_remote_terminal_attachments(images)?;
+    if paths.len() != count
+        || paths
+            .iter()
+            .any(|p| p.chars().any(char::is_control) || !std::path::Path::new(p).is_file())
+    {
+        return Err("无法读取本轮截图，请重新附加图片后再委派".into());
+    }
+    Ok(paths)
+}
+
 pub(super) async fn run(
     app: &AppHandle,
     tid: &str,
     mode: TerminalMenuMode,
     prompt: &str,
+    images: Vec<PromptImage>,
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
     if cancelled() {
@@ -167,6 +189,7 @@ pub(super) async fn run(
         tid,
         mode,
         prompt,
+        images,
         cancelled,
     )
     .await
@@ -177,6 +200,7 @@ pub(crate) async fn run_on_pty(
     tid: &str,
     mode: TerminalMenuMode,
     prompt: &str,
+    images: Vec<PromptImage>,
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
     use AgyAgentPhase::{Error, Idle};
@@ -196,13 +220,26 @@ pub(crate) async fn run_on_pty(
         }
         sleep(TICK).await;
     };
+    let paths = if images.is_empty() {
+        Vec::new()
+    } else {
+        tauri::async_runtime::spawn_blocking(move || prepare_image_paths(images))
+            .await
+            .map_err(|err| err.to_string())??
+    };
     // Let the interactive input widget finish mounting after the first idle event.
     sleep(Duration::from_millis(320)).await;
     let (tag, payload) = tagged_prompt(prompt);
     let reply = session.watch_reply(tag);
-    if !remote_terminal_ask::write_callback_to_pty(manager, tid, &pty, &session, &payload, || {
-        !cancelled()
-    })
+    if !remote_terminal_ask::write_callback_to_pty(
+        manager,
+        tid,
+        &pty,
+        &session,
+        &payload,
+        &paths,
+        || !cancelled(),
+    )
     .await?
     {
         return Err("终端 CLI 正忙或已退出，任务未发送".into());
@@ -412,6 +449,24 @@ mod tests {
         assert!(!saved.bypass_permissions);
         assert_eq!(saved.agy_account_id.as_deref(), Some("pinned"));
         assert_eq!(thread.agy_conversation_id.as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn clipboard_images_keep_order_and_distinct_bytes_even_with_the_same_name() {
+        let inputs = serde_json::from_value(json!([
+            {"name":"粘贴的图片","mimeType":"image/png","data":"YWJj"},
+            {"name":"粘贴的图片","mimeType":"image/png","data":"ZGVm"}
+        ]))
+        .unwrap();
+        let paths = prepare_image_paths(inputs).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_ne!(paths[0], paths[1]);
+        for (path, bytes) in paths.iter().zip([b"abc", b"def"]) {
+            assert!(terminal::is_agy_native_image_path(path));
+            assert_eq!(std::fs::read(path).unwrap(), bytes.as_slice());
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(std::path::Path::new(path).parent().unwrap()).unwrap();
+        }
     }
 
     #[test]

@@ -133,8 +133,34 @@ impl Drop for AgyPromptEditorChannel {
     }
 }
 
+/// A terminal commander can forward only files actually pasted through Nova.
+/// Never open a filename supplied by a transcript or scraped from prompt text.
+#[derive(Default)]
+struct TerminalInputImages {
+    pending: Vec<String>,
+    current: Vec<String>,
+    turn: Option<(usize, i64)>,
+}
+
+impl TerminalInputImages {
+    fn observe(&mut self, turn: &AgyTurn) {
+        let key = (turn.index, turn.prompt_timestamp);
+        if self.turn == Some(key) || turn.prompt.starts_with("[后台委派已完成]\n目标：") {
+            return;
+        }
+        self.turn = Some(key);
+        self.current.clear();
+        if !turn.images.is_empty() || turn.prompt_after_images() != turn.prompt.trim_start() {
+            self.current = std::mem::take(&mut self.pending);
+        } else {
+            self.pending.clear();
+        }
+    }
+}
+
 pub(crate) struct Session {
     reply: Mutex<std::sync::Weak<CliReply>>,
+    input_images: Mutex<TerminalInputImages>,
     thread_id: Option<String>,
     cli_kind: Option<TerminalCliKind>,
     alt_screen: bool,
@@ -162,9 +188,12 @@ impl Session {
     }
 
     fn observe_turns(&self, turns: &[AgyTurn]) {
+        if let Some(turn) = turns.last() {
+            self.input_images.lock().unwrap_or_else(|e| e.into_inner()).observe(turn);
+        }
         let reply = self.reply.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
         let Some(reply) = reply else { return };
-        if let Some(turn) = turns.iter().rev().find(|t| t.prompt.trim_start().starts_with(&reply.tag)) {
+        if let Some(turn) = turns.iter().rev().find(|t| t.prompt_after_images().starts_with(&reply.tag)) {
             *reply.text.lock().unwrap_or_else(|e| e.into_inner()) = turn.conclusion().map(str::to_owned);
         }
     }
@@ -842,6 +871,15 @@ impl TerminalManager {
             .cloned()
             .ok_or_else(|| "终端已关闭".into())
     }
+    pub(crate) fn commander_images(&self, tid: &str, pty: &str) -> Option<(usize, i64, Vec<String>)> {
+        let session = self.get(pty).ok()?;
+        if session.thread_id.as_deref() != Some(tid) || session.is_closed() {
+            return None;
+        }
+        let images = session.input_images.lock().ok()?;
+        let (index, ts) = images.turn?;
+        (!images.current.is_empty()).then(|| (index, ts, images.current.clone()))
+    }
     pub fn close_all(&self) {
         let sessions: Vec<_> = self
             .sessions
@@ -1251,6 +1289,24 @@ pub struct AgyTurn {
 }
 
 impl AgyTurn {
+    /// Codex can put image placeholders before the turn tag. Do not match
+    /// tags quoted later in a manual prompt or another turn's response.
+    pub(crate) fn prompt_after_images(&self) -> &str {
+        let mut text = self.prompt.trim_start();
+        loop {
+            if let Some(rest) = text.strip_prefix("[图片]") {
+                text = rest.trim_start();
+            } else if let Some((_, rest)) = text.strip_prefix("[Image #")
+                .and_then(|s| s.split_once(']'))
+                .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                text = rest.trim_start();
+            } else {
+                return text;
+            }
+        }
+    }
+
     pub(crate) fn conclusion(&self) -> Option<&str> {
         self.response.as_deref().map(str::trim).filter(|s| !s.is_empty())
             .or_else(|| self.responses.iter().rev().map(|r| r.text.trim()).find(|s| !s.is_empty()))
@@ -7127,6 +7183,7 @@ where
     }
     let session = Arc::new(Session {
         reply: Mutex::default(),
+        input_images: Mutex::default(),
         thread_id,
         cli_kind,
         alt_screen,
@@ -9111,27 +9168,23 @@ fn paste_agy_images_to_session(
     }
 }
 
-pub(crate) async fn paste_agy_images_to_thread(
-    manager: &TerminalManager,
-    thread_id: &str,
+pub(crate) async fn paste_pty_images(
+    session: Arc<Session>,
     paths: Vec<String>,
 ) -> TerminalAgyImagePasteResult {
     if paths.is_empty() {
         return TerminalAgyImagePasteResult::default();
     }
-    let Some(session) = manager.live_session_for_thread(thread_id) else {
-        return TerminalAgyImagePasteResult {
-            pasted_paths: Vec::new(),
-            fallback_paths: paths,
-        };
-    };
     let fallback_on_panic = paths.clone();
-    tauri::async_runtime::spawn_blocking(move || paste_agy_images_to_session(session, paths))
+    let target = session.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || paste_agy_images_to_session(target, paths))
         .await
         .unwrap_or(TerminalAgyImagePasteResult {
             pasted_paths: Vec::new(),
             fallback_paths: fallback_on_panic,
-        })
+        });
+    session.input_images.lock().unwrap_or_else(|e| e.into_inner()).pending = result.pasted_paths.clone();
+    result
 }
 
 #[tauri::command]
@@ -9146,9 +9199,7 @@ pub async fn terminal_paste_agy_images(
         return Ok(TerminalAgyImagePasteResult::default());
     }
     let session = manager.get(&id)?;
-    tauri::async_runtime::spawn_blocking(move || paste_agy_images_to_session(session, paths))
-        .await
-        .map_err(|e| e.to_string())
+    Ok(paste_pty_images(session, paths).await)
 }
 
 #[tauri::command]
@@ -11830,6 +11881,40 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
         ));
     }
 
+    #[test]
+    fn terminal_commander_uses_pasted_files_only_for_their_own_turn() {
+        let mut input = TerminalInputImages::default();
+        let mut turn = AgyTurn {
+            index: 1,
+            prompt: "look".into(),
+            images: vec!["untrusted/transcript.png".into()],
+            ..Default::default()
+        };
+        input.observe(&turn);
+        assert!(input.current.is_empty());
+        input.pending = vec!["one.png".into(), "two.webp".into()];
+        input.observe(&turn); // A late update from the previous turn.
+        turn.index = 2;
+        input.observe(&turn);
+        assert_eq!(input.current, ["one.png", "two.webp"]);
+        turn.index = 3;
+        turn.prompt = "[后台委派已完成]\n目标：规划器".into();
+        turn.images.clear();
+        input.observe(&turn);
+        assert_eq!(input.current, ["one.png", "two.webp"]);
+        turn.index = 4;
+        turn.prompt = "quote [Nova 委派 old]".into();
+        input.observe(&turn);
+        assert!(input.current.is_empty());
+        assert!(!turn.prompt_after_images().starts_with("[Nova 委派 "));
+        turn.index = 5;
+        turn.prompt = "[图片]\n[Image #2] [Nova 委派 current]".into();
+        input.pending = vec!["new.png".into()];
+        input.observe(&turn);
+        assert_eq!(input.current, ["new.png"]);
+        assert_eq!(turn.prompt_after_images(), "[Nova 委派 current]");
+    }
+
     // Exercise actual PTY delivery with a local byte sink. Simulate the CLI's
     // structured watcher independently so stale/manual replies cannot pass.
     #[cfg(unix)]
@@ -11860,12 +11945,28 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
             phase(AgyAgentPhase::Idle);
             let mut turns = Vec::new();
             let mut offset = 0;
+            let inputs: Vec<crate::threads::PromptImage> = ["first shot.png", "second.webp"]
+                .into_iter().map(|name| {
+                    let path = dir.path().join(name);
+                    std::fs::write(&path, b"mock image").unwrap();
+                    crate::threads::PromptImage {
+                        name: name.into(),
+                        mime_type: crate::lyra::prompt::image_media_type(name).unwrap().into(),
+                        uri: Some(reqwest::Url::from_file_path(path).unwrap().into()),
+                        data: None,
+                        size: None,
+                    }
+                }).collect();
             for (prompt, expected) in [("规划", "the plan"), ("验证", "the verdict")] {
-                let driver = crate::orchestrator::run_on_pty(&manager, tid, mode, prompt, || false);
+                let planning = prompt == "规划";
+                let native = planning && kind != TerminalCliKind::Devin;
+                let images = if planning { inputs.clone() } else { vec![] };
+                let driver = crate::orchestrator::run_on_pty(&manager, tid, mode, prompt, images, || false);
                 let watcher = async {
                     let input = loop {
                         let bytes = std::fs::read(&log).unwrap_or_default();
-                        if bytes.len() > offset && bytes.ends_with(b"\r") {
+                        // ESC + CR is a soft newline, not the final submit.
+                        if bytes.len() > offset && bytes.ends_with(b"\r") && !bytes.ends_with(b"\x1b\r") {
                             let text = String::from_utf8_lossy(&bytes[offset..]).into_owned();
                             if text.contains(prompt) {
                                 offset = bytes.len();
@@ -11874,12 +11975,24 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                         }
                         sleep(Duration::from_millis(20)).await;
                     };
-                    assert_eq!(input.starts_with("\x1b[200~"), kind == TerminalCliKind::Codex);
+                    assert_eq!(input.starts_with("\x1b[200~"), native || kind == TerminalCliKind::Codex);
                     let start = input.find("[Nova 委派 ").unwrap();
+                    if planning {
+                        let a = input.find("first shot.png").unwrap_or_else(|| panic!("{kind:?} {input:?}"));
+                        let b = input.find("second.webp").unwrap_or_else(|| panic!("{kind:?} {input:?}"));
+                        assert!(a < b);
+                        assert_eq!(b < start, native);
+                        assert_eq!(input.matches("first shot.png").count(), 1);
+                        assert_eq!(input.matches("second.webp").count(), 1);
+                        assert_eq!(input.contains("附件文件"), !native);
+                    } else {
+                        assert!(!input.contains("first shot.png") && !input.contains("second.webp"));
+                    }
                     let tag = &input[start..=start + input[start..].find(']').unwrap()];
                     phase(AgyAgentPhase::Working);
                     session.observe_turns(&turns);
-                    turns.push(AgyTurn { prompt: format!("{tag}\n{prompt}"),
+                    let marker = if native && kind == TerminalCliKind::Codex { "[Image #1][Image #2]\n" } else { "" };
+                    turns.push(AgyTurn { prompt: format!("{marker}{tag}\n{prompt}"),
                         response: Some(expected.into()), ..Default::default() });
                     turns.push(AgyTurn { prompt: "manual".into(), response: Some("wrong".into()), ..Default::default() });
                     session.observe_turns(&turns);
@@ -11892,7 +12005,12 @@ I1125 09:59:00.196 manager.go:1190] Full redraw completed (RerenderAll) for conv
                 assert!(Arc::ptr_eq(&session, &manager.get(&id).unwrap()));
                 assert!(session.reply.lock().unwrap().upgrade().is_none());
             }
-            assert!(crate::orchestrator::run_on_pty(&manager, tid, mode, "skip", || true).await.is_err());
+            assert!(crate::orchestrator::run_on_pty(&manager, tid, mode, "skip", inputs.clone(), || true).await.is_err());
+            std::fs::remove_file(dir.path().join("second.webp")).unwrap();
+            let error = crate::orchestrator::run_on_pty(&manager, tid, mode, "missing", inputs, || false)
+                .await.unwrap_err();
+            assert!(error.contains("无法读取本轮截图"));
+            assert_eq!(std::fs::read(&log).unwrap().len(), offset);
             manager.close_all();
         }
     }
