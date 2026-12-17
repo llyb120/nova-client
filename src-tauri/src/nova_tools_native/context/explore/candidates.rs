@@ -123,7 +123,7 @@ impl Workspace {
         &self,
         task: &str,
         explicit: &[String],
-        hits: &[SearchRow],
+        hits: &[Anchor],
         paths: &[String],
         want_tests: bool,
         out: &mut String,
@@ -187,10 +187,13 @@ impl Workspace {
         if !rows.is_empty() {
             out.push_str(heading);
         }
+        let broad = overview(task);
         for (i, row) in rows {
             out.push_str(&row);
             let mut first = true;
-            for &j in catalog.nodes[i].targets.iter().take(3) {
+            let mut targets = catalog.nodes[i].targets.clone();
+            targets.sort_by_key(|&j| std::cmp::Reverse(catalog.nodes[j].rank(broad)));
+            for &j in targets.iter().take(3) {
                 let name = &catalog.nodes[j].sym.name;
                 let prefix = if first { " → " } else { ", " };
                 let bytes = prefix.len() + name.len();
@@ -214,6 +217,7 @@ struct Candidate {
     unique: bool,
     exact: bool,
     anchor: Option<usize>,
+    precise: bool,
     overlap: usize,
     path: bool,
     targets: Vec<usize>,
@@ -236,13 +240,24 @@ impl Candidate {
     }
 
     // Lexicographic evidence tiers: call degree can never buy a higher evidence tier.
-    fn rank(&self, overview: bool) -> (bool, bool, usize, usize) {
-        let base = 2 * usize::from(self.sym.exp) + usize::from(self.sym.depth == 0) + usize::from(self.path);
+    fn rank(&self, overview: bool) -> (bool, bool, usize, usize, usize, bool) {
+        let relevance = if overview {
+            usize::from(self.path)
+        } else {
+            self.overlap
+        };
+        let tie = if overview {
+            self.targets.len().min(12)
+        } else {
+            usize::from(self.path) + usize::from(self.sym.depth == 0)
+        };
         (
             self.exact,
-            self.anchor.is_some(),
-            if overview { 0 } else { self.overlap },
-            self.weight.min(18) + base + if overview { self.overlap.min(2) } else { 0 },
+            self.precise,
+            relevance,
+            self.weight.min(18),
+            tie,
+            self.sym.exp,
         )
     }
 }
@@ -252,7 +267,7 @@ struct Catalog {
     order: Vec<usize>,
 }
 
-fn overview(task: &str) -> bool {
+pub(super) fn overview(task: &str) -> bool {
     let task = task.to_ascii_lowercase();
     [
         "架构",
@@ -270,7 +285,7 @@ fn overview(task: &str) -> bool {
 }
 
 impl Workspace {
-    fn catalog(&self, files: &[String], task: &str, hits: &[SearchRow], want_tests: bool) -> Catalog {
+    fn catalog(&self, files: &[String], task: &str, hits: &[Anchor], want_tests: bool) -> Catalog {
         let broad = overview(task);
         let trace = broad
             || ["调用", "链路", "上下游", "caller", "call chain", "实现"]
@@ -328,11 +343,7 @@ impl Workspace {
         let mut sites = Vec::new();
         for ((file, lines), src) in inputs.iter().zip(&sources) {
             let path = split_code_words(file).iter().any(|w| terms.contains(w));
-            let anchors = hits
-                .iter()
-                .filter(|h| h.file == **file)
-                .map(|h| h.ln)
-                .collect::<Vec<_>>();
+            let anchors = hits.iter().filter(|h| h.file == **file).collect::<Vec<_>>();
             let mut counts = HashMap::new();
             for s in &src.entry.syms {
                 *counts.entry(&s.name).or_insert(0) += 1;
@@ -358,7 +369,10 @@ impl Workspace {
                 {
                     continue;
                 }
-                let anchor = anchors.iter().copied().find(|n| (sym.ln..=sym.end).contains(n));
+                let hit = anchors
+                    .iter()
+                    .filter(|h| (sym.ln..=sym.end).contains(&h.ln))
+                    .max_by_key(|h| h.precise);
                 let overlap = split_code_words(&sym.name)
                     .iter()
                     .filter(|w| terms.contains(*w))
@@ -372,7 +386,8 @@ impl Workspace {
                     sym: sym.clone(),
                     unique: counts[&sym.name] == 1,
                     exact,
-                    anchor,
+                    anchor: hit.map(|h| h.ln),
+                    precise: hit.is_some_and(|h| h.precise),
                     overlap,
                     path,
                     targets: vec![],
@@ -429,13 +444,17 @@ impl Workspace {
 }
 
 fn identifiers(s: &str) -> impl Iterator<Item = &str> {
-    s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+    // Path components and kebab-case words are useful for path/word overlap,
+    // but are not separately named definitions. Keep paired code identifiers.
+    s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/' | '\\'))
+        .filter(|w| !w.is_empty() && !w.contains(['-', '\\']) && w.matches('/').count() <= 1)
+        .flat_map(|w| w.split('/'))
         .filter(|w| !w.is_empty())
 }
 
 /// Preserve explicitly named definitions and a few actual call sites for caller queries.
 /// These are evidence windows, not a claim that dynamic dispatch has been resolved.
-pub(super) fn related_selections(task: &str, candidates: &[Selection], hits: &[SearchRow]) -> Vec<Selection> {
+pub(super) fn related_selections(task: &str, candidates: &[Selection], hits: &[Anchor]) -> Vec<Selection> {
     let names = identifiers(task)
         .filter(|w| w.contains('_') || w.chars().skip(1).any(|c| c.is_ascii_uppercase()))
         .collect::<HashSet<_>>();
@@ -512,16 +531,7 @@ impl Workspace {
             .collect::<Vec<_>>();
         files.sort_by_key(|f| !coarse.contains_key(f));
         let graph = self.catalog(&files, task, &evidence.hits, evidence.want_tests);
-        let mut order = graph.order;
-        if broad {
-            // For an overview, keep all raw hits as windows below. Spend the
-            // additional full-body budget on the connected parts of the named modules.
-            order.sort_by_key(|&i| {
-                let n = &graph.nodes[i];
-                std::cmp::Reverse((n.exact, n.path, n.weight.min(18), n.sym.exp, n.targets.len()))
-            });
-        }
-        for i in order {
+        for i in graph.order {
             let n = &graph.nodes[i];
             let Some(&prefix) = coarse.get(&n.file) else {
                 continue;

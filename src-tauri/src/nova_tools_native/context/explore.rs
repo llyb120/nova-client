@@ -63,10 +63,17 @@ pub(crate) struct Workspace {
     file_cache: Mutex<HashMap<String, Option<Arc<Vec<String>>>>>,
 }
 
+struct Anchor {
+    file: String,
+    ln: usize,
+    text: String,
+    precise: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Evidence {
     task: String,
-    hits: Vec<SearchRow>,
+    hits: Vec<Anchor>,
     want_tests: bool,
 }
 
@@ -1016,7 +1023,7 @@ impl Workspace {
         matches
     }
 
-    fn preflight_exact_anchors(&self, task: &str, keywords: &[String]) -> (String, Vec<SearchRow>) {
+    fn preflight_exact_anchors(&self, task: &str, keywords: &[String]) -> (String, Vec<Anchor>) {
         static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
         let re = TOKEN_RE.get_or_init(|| Regex::new(r"[A-Za-z_.$][A-Za-z0-9_./:-]{2,}").unwrap());
         let mut anchors = Vec::new();
@@ -1040,6 +1047,8 @@ impl Workspace {
                 rest = tail;
             }
         }
+        let explicit_count = anchors.len();
+        let broad = candidates::overview(task);
         let has_non_ascii = !task.is_ascii();
         for m in re.find_iter(task) {
             let raw = m
@@ -1128,7 +1137,18 @@ impl Workspace {
                     row.ln,
                     clip_line(&row.text, 120)
                 ));
-                if hits.len() < 24 { hits.push(row.clone()); }
+                // A frequent inferred module word in an overview is still a
+                // useful site, but is weaker than a literal or a named symbol.
+                if hits.len() < 24 {
+                    hits.push(Anchor {
+                        file: row.file.clone(),
+                        ln: row.ln,
+                        text: row.text.clone(),
+                        precise: !broad || idx < explicit_count || rows.len() < 5
+                            || !needle.bytes().all(|b| b.is_ascii_alphabetic())
+                            || needle.chars().skip(1).any(|c| c.is_ascii_uppercase()),
+                    });
+                }
             }
             if out.len() > 4_000 {
                 break;

@@ -215,6 +215,32 @@ fn huge_symbol_still_returns_the_literal_site_and_bulk_headers_cannot_evict_it()
     assert!(text.len() < 225 * 1024);
 }
 
+#[test]
+fn overview_uses_paths_as_topics_but_respects_explicit_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    put(
+        dir.path(),
+        "src/billing/server.rs",
+        r#"pub fn client() {}
+fn emit() {}
+fn store() {}
+fn route() { emit(); store(); }
+fn check() { panic!("denied"); }
+"#,
+    );
+    let repeated = (0..8)
+        .map(|i| format!("fn note_{i}() {{ /* billing */ }}\n"))
+        .collect::<String>();
+    put(dir.path(), "other.rs", &repeated);
+    let ws = Workspace::open(dir.path(), None, &[]).unwrap();
+    let task = "梳理 D:/work/demo-client 的 billing 整体架构";
+    let overview = ws.briefing(task, &[]);
+    assert_eq!(overview.candidates[0].symbols, ["route"], "{}", overview.text);
+    let precise = ws.briefing(task, &["denied".into()]);
+    assert_eq!(precise.candidates[0].symbols, ["check"], "{}", precise.text);
+    assert!(precise.text.split_once("## 可直接选择").unwrap().1.len() <= 4800);
+}
+
 // Replay the two selector patterns against real source. Neither query supplies function names.
 #[test]
 fn lyra_architecture_returns_implementations_from_whole_files_and_bulk_prefixes() {

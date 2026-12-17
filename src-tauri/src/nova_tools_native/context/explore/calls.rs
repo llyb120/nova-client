@@ -153,27 +153,62 @@ impl Source {
     pub(super) fn calls(&self, file: &str) -> &[Vec<String>] {
         self.calls.get_or_init(|| {
             static CALL: OnceLock<Regex> = OnceLock::new();
-            let re=CALL.get_or_init(||Regex::new(r"(?-u:\b)([a-zA-Z_$][\w$]*(?:(?:::|\.)[a-zA-Z_$][\w$]*)*)\s*\(|<([A-Z][A-Za-z0-9_$]*)[\s/>]").unwrap());
-            let jsx=file.ends_with(".tsx") || file.ends_with(".jsx");
-            self.entry.syms.iter().map(|s| {
-                let mut calls=Vec::new();
-                if !matches!(s.kind.as_str(),"fn"|"method"|"const") || (s.kind=="const" && s.depth!=0) {
-                    return calls;
-                }
-                let Some(lines)=self.code.get(s.ln-1..s.end) else {return calls};
-                for line in lines {
-                    for cap in re.captures_iter(line) {
-                        let Some(m)=cap.get(1).or_else(||cap.get(2).filter(|_|jsx)) else {continue};
-                        let name=m.as_str();
-                        if name.contains('.') && !file.ends_with(".go") && !name.starts_with("self.") && !name.starts_with("this.") {continue;}
-                        if name==s.name || stop_word(name) || line[..m.start()].trim_end().ends_with(['.',':'])
-                            || calls.iter().any(|c|c==name) {continue;}
-                        calls.push(name.into());
-                        if calls.len()>=64 {return calls;}
+            let re = CALL.get_or_init(|| {
+                Regex::new(concat!(
+                    r"(?-u)\b([A-Za-z_$][\w$]*(?:(?:::|\.)[A-Za-z_$][\w$]*)*)\s*\(",
+                    r"|<([A-Z][A-Za-z0-9_$]*)[\s/>]"
+                ))
+                .unwrap()
+            });
+            let jsx = file.ends_with(".tsx") || file.ends_with(".jsx");
+            let go = file.ends_with(".go");
+            self.entry
+                .syms
+                .iter()
+                .map(|s| {
+                    let mut calls = Vec::new();
+                    if !matches!(s.kind.as_str(), "fn" | "method" | "const")
+                        || (s.kind == "const" && s.depth != 0)
+                    {
+                        return calls;
                     }
-                }
-                calls
-            }).collect()
+                    let Some(lines) = self.code.get(s.ln - 1..s.end) else {
+                        return calls;
+                    };
+                    for line in lines {
+                        if !line.contains('(') && !(jsx && line.contains('<')) {
+                            continue;
+                        }
+                        for cap in re.captures_iter(line) {
+                            let Some(m) = cap.get(1).or_else(|| cap.get(2).filter(|_| jsx)) else {
+                                continue;
+                            };
+                            let name = m.as_str();
+                            if name.contains('.')
+                                && !go
+                                && !name.starts_with("self.")
+                                && !name.starts_with("this.")
+                            {
+                                continue;
+                            }
+                            let before = line[..m.start()].trim_end();
+                            if name == s.name
+                                || stop_word(name)
+                                || before.ends_with('.')
+                                || before.ends_with("::")
+                                || calls.iter().any(|c| c == name)
+                            {
+                                continue;
+                            }
+                            calls.push(name.into());
+                            if calls.len() >= 64 {
+                                return calls;
+                            }
+                        }
+                    }
+                    calls
+                })
+                .collect()
         })
     }
 }
