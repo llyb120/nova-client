@@ -29,12 +29,12 @@ Lyra 只为当前会话允许的工具提供精简声明。Chrome 和 Cua 可以
 1. **单轮确定性前置与收尾闭环**
    - **冲突感知投机池 2.0（`SpeculativePool`）**：非恢复轮次流式输出期间，每当只读无副作用工具（`read`、`polaris`、`browser_view(screenshot=false)`、只读 `browser_debug` / 经验检索）参数解析完成且不位于屏障工具之后、与流中前置调用无路径/屏幕冲突，立即后台投机预执行（上限 8 路）；若前置已有同路径 `write("a.txt")`，冲突的 `read("a.txt")` 自动拦下等落盘后再读，互不冲突的 `read("b.txt")` 继续投机并行。
    - **零轮确定性编码预路由（`scene::maybe_pre_enter_coding`）**：当处于 `Lightweight` 起手场景、栈为空、纯文本用户消息（无图片）命中编译器/测试报错特征（如 `error[E`、`panicked at `、`Traceback`、`diff --git `、`error TS`）或当前 `cwd` 下真实存在的仓库源码路径时，首轮采样前直接压栈切入 `Coding` 场景，省去 1 轮 `switch_scene` 往返。
-   - **自反射故障切片（`tools::append_reflexive_error_slices`）**：仅在 `CTF_REFLEXIVE_SLICE` 作用域下，`bash`、`bash_poll` 或事务内 `verify` 非零退出时自动提取指向 `cwd` 内真实源码文件的报错坐标（严格拦截越界路径），去重后附上最多 3 处、每处上下各 12 行带行号原文（总上限 6 KiB），当轮即可直接 `edit`。
+   - **自反射故障切片（`tools::append_reflexive_error_slices`）**：仅在 `CTF_REFLEXIVE_SLICE` 作用域下，`bash`、`bash_poll` 或事务内 `verify` 非零退出时自动剥离 ANSI 控制码、按行过滤 `rg -n` / `Select-String` 等复合命令正常搜索回显，提取指向 `cwd` 内真实源码文件的报错坐标（严格拦截越界路径），去重后附上最多 3 处、每处上下各 12 行带行号原文（总上限 6 KiB），当轮即可直接 `edit`。同时在 `ctf` 模式下对用 shell（`Get-Content` / `sed -n`）代替 `read` 的反模式及连续 6 轮以上无写入的纯只读发散探索通过 `builtinSkillHints` 追加收敛提示，不改写已发历史前缀。
    - **条件终态提交（`_final_if`）**：收尾校验工具可声明 `_final_if: {"when": {...}, "reply": "..."}`（支持 `ok`、`exitCode`、`stdoutContains`、`textContains`、`notTextContains` 及 `${N.path}` 插值）。仅当本批工具全部零报错/零软错误/零跳过且无未决后台任务或分身、断言成立时，直接以 `reply` 作为最终回复收尾，免去尾轮空确认采样。
    - **MCP 单轮自描述与带守卫链式调用**：`mcp(op="call", auto_describe=true, ...)` 同轮拉取 `inputSchema` 完成本地必填项与类型预检后直调 `tools/call`（预检失败返回 `invalid_tool_arguments` 及精确 `inputSchema` 且不发远端调用）；携带非空 `_when` 守卫时允许通过 `_after` 同轮串联 `mcp`。
 
 2. **跨工具瞬态事务流微内核（`ctf_flow`）**
-   - 非只读编码会话提供 `ctf_flow` 屏障工具，单轮内组合执行 `call`、`parallel`、`for_each`、`if`、`retry_until`、`extract`、`set`、`transact_edit`、`assert` 与 `return`（默认配额 32 次底层调用，上限 64）。
+   - 编码会话（含只读计划模式，其中 `transact_edit` 与写子工具受只读门禁严格拦截）提供 `ctf_flow` 屏障工具，单轮内组合执行 `call`、`parallel`、`read_slices`（零进程开销一次读取同一或多文件的多段不连续 `[[start, end]]` 行区间并自动合并重叠段）、`for_each`、`if`、`retry_until`、`extract`、`set`、`transact_edit`、`assert` 与 `return`（默认配额 32 次底层调用，上限 64）。
    - **瞬态内存（Ephemeral Scratchpad）与不可伪造副作用账本（`sideEffectLedger`）**：子步骤大输出仅存于局部变量表（`$var.path` 或 `${var.path}`），不逐条写入 `Session.history`；最终仅入史 1 条含宿主生成的 `sideEffectLedger` 与 `return` 结果的精炼回执。
    - **多文件原子编辑事务（`op="transact_edit"`）**：一次性编辑多个文件并内联运行 `verify` 命令；任一文件块失配或 `verify` 非零退出且 `rollback_on_fail=true`（默认）时，按原始字节精确原子回滚全部已改文件并附带自反射报错源码切片。完整复用 `ConfirmPolicy`、屏幕锁与用户接管中断保护。
 

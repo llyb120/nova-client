@@ -33,7 +33,7 @@ const MAX_LOOP_ITEMS: usize = 128;
 const MAX_RETRY_ATTEMPTS: usize = 16;
 const MAX_PARALLEL_FANOUT: usize = 8;
 
-const FLOW_DESCRIPTION: &str = "跨工具编译态事务流：在单轮内组合执行多步确定性操作（call / parallel / for_each / if / retry_until / extract / set / transact_edit / assert / return）。中间大输出仅留在瞬态变量表（$var.path 或内联 ${var.path} 引用），不塞入对话历史以保护前缀缓存；最终只向历史提交 1 条含真实副作用账本（sideEffectLedger）与 return 结果的精炼回执。多文件联动修改并跑构建/单测优先用 op=\"transact_edit\"（支持失败原子回滚并自动附带报错行源码切片）。遇到高风险确认、用户接管桌面或断言失败时在当前断点安全中断并回传已完成账本。";
+const FLOW_DESCRIPTION: &str = "跨工具编译态事务流（支持『单轮侦察打包』与『单轮原子批改』双模式）：在单轮内组合执行 call / parallel / read_slices / for_each / if / retry_until / extract / set / transact_edit / assert / return。代码审查、排障或跨文件核对时，可用一次 ctf_flow 串联命令输出提取（如 git diff/log → extract）、多文件多段源码读取（op=\"read_slices\"，零进程开销一次读取同一或多个文件的多段 [[起,止]] 行区间）与并行测试，再通过 return 一次性打包回传所需证据；多文件联动修改并跑构建/单测优先用 op=\"transact_edit\"（支持失败原子回滚并自动附带报错源码切片）。中间大输出仅留瞬态变量表（$var.path 或 ${var.path}）不膨胀历史前缀。";
 
 pub fn tool_definition() -> Tool {
     Tool {
@@ -46,7 +46,7 @@ pub fn tool_definition() -> Tool {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 64,
-                    "description": "顺序执行的事务流步骤。支持 op: call(tool,args,save?,allow_error?) | parallel(calls:[{tool,args,save?}],save?) | for_each(in,item,index?,steps) | if(cond,then,else?) | retry_until(steps,until,max_attempts?,delay_ms?) | extract(from,mode:regex_all|regex_first|lines_containing|split_lines|json,pattern?,group?,unique?,save) | set(save,value) | transact_edit(files:[{path,edits}],verify?:{command,timeout?},rollback_on_fail?,save?,allow_error?) | assert(cond,message?) | return(value)。条件 cond 支持 {var,eq|ne|contains|not_contains|matches|gt|gte|lt|lte|exists|empty} 及 {all|any|not}。",
+                    "description": "顺序执行的事务流步骤。支持 op: call(tool,args,save?,allow_error?) | parallel(calls:[{tool,args,save?}],save?) | read_slices(items:[path|{path,ranges?:[[start,end],...],offset?,limit?}],max_bytes?,save?,allow_error?) | for_each(in,item,index?,steps) | if(cond,then,else?) | retry_until(steps,until,max_attempts?,delay_ms?) | extract(from,mode:regex_all|regex_first|lines_containing|split_lines|json,pattern?,group?,unique?,save) | set(save,value) | transact_edit(files:[{path,edits}],verify?:{command,timeout?},rollback_on_fail?,save?,allow_error?) | assert(cond,message?) | return(value)。条件 cond 支持 {var,eq|ne|contains|not_contains|matches|gt|gte|lt|lte|exists|empty} 及 {all|any|not}。",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -55,6 +55,7 @@ pub fn tool_definition() -> Tool {
                                 "enum": [
                                     "call",
                                     "parallel",
+                                    "read_slices",
                                     "for_each",
                                     "if",
                                     "retry_until",
@@ -716,6 +717,302 @@ async fn invoke_single_subtool(
     Ok((scratch, outcome, ok))
 }
 
+const DEFAULT_READ_SLICES_MAX_BYTES: usize = 32 * 1024;
+const HARD_READ_SLICES_MAX_BYTES: usize = 64 * 1024;
+const MAX_SLICES_PER_FILE: usize = 16;
+
+fn run_read_slices(
+    s: &mut Session,
+    flow_call_id: &str,
+    step_path: &str,
+    step: &Value,
+    state: &mut FlowState,
+    on_event: FlowSink<'_>,
+) -> Result<Value, Control> {
+    if s.cancelled.load(Ordering::SeqCst) {
+        return Err(Control::Cancelled);
+    }
+    if !s.tools.iter().any(|t| t.name == "read") {
+        return Err(Control::Trap {
+            step_path: step_path.to_string(),
+            reason: "当前会话未授权 read 工具，不能执行 read_slices".into(),
+            detail: Value::Null,
+        });
+    }
+    let allow_error = step
+        .get("allow_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_bytes = step
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1024, HARD_READ_SLICES_MAX_BYTES))
+        .unwrap_or(DEFAULT_READ_SLICES_MAX_BYTES);
+    let Some(items_raw) = step.get("items").or_else(|| step.get("files")) else {
+        return Err(Control::Trap {
+            step_path: step_path.to_string(),
+            reason: "op=read_slices 缺少 items 数组".into(),
+            detail: Value::Null,
+        });
+    };
+    let items_val = interpolate_vars(items_raw, &state.vars).map_err(|reason| Control::Trap {
+        step_path: step_path.to_string(),
+        reason,
+        detail: Value::Null,
+    })?;
+    let Some(items) = items_val.as_array().filter(|a| !a.is_empty()) else {
+        if allow_error {
+            return Ok(json!({ "ok": true, "filesRead": 0, "truncated": false, "text": "", "files": [] }));
+        }
+        return Err(Control::Trap {
+            step_path: step_path.to_string(),
+            reason: "op=read_slices 的 items 必须是非空数组".into(),
+            detail: Value::Null,
+        });
+    };
+    if items.len() > 32 {
+        return Err(Control::Trap {
+            step_path: step_path.to_string(),
+            reason: "op=read_slices 单次最多读取 32 个文件项".into(),
+            detail: Value::Null,
+        });
+    }
+    let Ok(canon_root) = dunce::canonicalize(&s.cwd) else {
+        return Err(Control::Trap {
+            step_path: step_path.to_string(),
+            reason: "无法解析当前工作目录".into(),
+            detail: Value::Null,
+        });
+    };
+
+    on_event(TurnEvent::ToolProgress {
+        id: flow_call_id.to_string(),
+        output: format!("[flow {step_path}] read_slices ({} files)", items.len()),
+    });
+
+    let mut combined = String::new();
+    let mut file_summaries = Vec::with_capacity(items.len());
+    let mut files_read = 0usize;
+    let mut truncated = false;
+
+    for (idx, item) in items.iter().enumerate() {
+        if state.calls_used >= state.max_calls {
+            return Err(Control::Trap {
+                step_path: format!("{step_path}.items[{idx}]"),
+                reason: format!("已达到本次 flow 的工具调用上限（max_calls={}）", state.max_calls),
+                detail: Value::Null,
+            });
+        }
+        let raw_path = item
+            .as_str()
+            .or_else(|| item.get("path").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let Some(rel_path) = raw_path else {
+            if allow_error {
+                continue;
+            }
+            return Err(Control::Trap {
+                step_path: format!("{step_path}.items[{idx}]"),
+                reason: "read_slices 项缺少有效 path".into(),
+                detail: Value::Null,
+            });
+        };
+
+        let norm_rel = if cfg!(windows) {
+            std::borrow::Cow::Borrowed(rel_path)
+        } else {
+            std::borrow::Cow::Owned(rel_path.replace('\\', "/"))
+        };
+        let resolved = match crate::lyra::read::resolve_read_path(&s.cwd, &norm_rel) {
+            Ok(p) => p,
+            Err(err) => {
+                if allow_error {
+                    file_summaries.push(json!({ "path": rel_path, "ok": false, "error": err }));
+                    continue;
+                }
+                return Err(Control::Trap {
+                    step_path: format!("{step_path}.items[{idx}]"),
+                    reason: err,
+                    detail: json!({ "path": rel_path }),
+                });
+            }
+        };
+        let Ok(canon_file) = dunce::canonicalize(&resolved) else {
+            if allow_error {
+                continue;
+            }
+            return Err(Control::Trap {
+                step_path: format!("{step_path}.items[{idx}]"),
+                reason: format!("无法解析文件路径：{rel_path}"),
+                detail: Value::Null,
+            });
+        };
+        if !canon_file.starts_with(&canon_root) {
+            if allow_error {
+                file_summaries.push(json!({ "path": rel_path, "ok": false, "error": "outside_cwd" }));
+                continue;
+            }
+            return Err(Control::Trap {
+                step_path: format!("{step_path}.items[{idx}]"),
+                reason: format!("read_slices 仅允许读取当前工作目录内文件：{rel_path}"),
+                detail: Value::Null,
+            });
+        }
+
+        state.calls_used += 1;
+        let bytes = match std::fs::read(&canon_file) {
+            Ok(b) if !b.contains(&0) => b,
+            Ok(_) => {
+                if allow_error {
+                    file_summaries.push(json!({ "path": rel_path, "ok": false, "error": "binary_file" }));
+                    continue;
+                }
+                return Err(Control::Trap {
+                    step_path: format!("{step_path}.items[{idx}]"),
+                    reason: format!("read_slices 不支持二进制文件：{rel_path}"),
+                    detail: Value::Null,
+                });
+            }
+            Err(e) => {
+                if allow_error {
+                    file_summaries.push(json!({ "path": rel_path, "ok": false, "error": e.to_string() }));
+                    continue;
+                }
+                return Err(Control::Trap {
+                    step_path: format!("{step_path}.items[{idx}]"),
+                    reason: format!("读取 `{rel_path}` 失败：{e}"),
+                    detail: Value::Null,
+                });
+            }
+        };
+
+        let text = String::from_utf8_lossy(&bytes);
+        let all_lines: Vec<&str> = text.split('\n').collect();
+        let total = all_lines.len().max(1);
+
+        let mut intervals: Vec<(usize, usize)> = Vec::new();
+        if let Some(ranges) = item.get("ranges").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            for r in ranges.iter().take(MAX_SLICES_PER_FILE) {
+                let pair = if let Some(arr) = r.as_array() {
+                    if arr.len() >= 2 {
+                        Some((
+                            arr[0].as_u64().unwrap_or(1) as usize,
+                            arr[1].as_u64().unwrap_or(1) as usize,
+                        ))
+                    } else {
+                        None
+                    }
+                } else if r.is_object() {
+                    let st = r
+                        .get("start")
+                        .or_else(|| r.get("offset"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1) as usize;
+                    let en = r
+                        .get("end")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize)
+                        .unwrap_or_else(|| {
+                            let lim = r.get("limit").and_then(Value::as_u64).unwrap_or(120) as usize;
+                            st.saturating_add(lim.saturating_sub(1))
+                        });
+                    Some((st, en))
+                } else {
+                    None
+                };
+                if let Some((a, b)) = pair {
+                    let st = a.max(1).min(total);
+                    let en = b.max(st).min(total);
+                    intervals.push((st, en));
+                }
+            }
+        } else {
+            let st = item
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(1)
+                .max(1)
+                .min(total);
+            let lim = item
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(200)
+                .max(1);
+            let en = st.saturating_add(lim.saturating_sub(1)).min(total);
+            intervals.push((st, en));
+        }
+
+        if intervals.is_empty() {
+            intervals.push((1, total.min(200)));
+        }
+        intervals.sort_by_key(|&(a, _)| a);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+        for (a, b) in intervals {
+            if let Some(last) = merged.last_mut() {
+                if a <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(b);
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+
+        let display_rel = canon_file
+            .strip_prefix(&canon_root)
+            .unwrap_or(&canon_file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        s.context
+            .record_project_file_hit(&s.cwd, &json!({ "path": display_rel }));
+        files_read += 1;
+
+        let mut file_slice_text = String::new();
+        for &(st, en) in &merged {
+            let header = format!("--- {display_rel}:{st}-{en} (total {total} lines) ---\n");
+            if combined.len() + file_slice_text.len() + header.len() > max_bytes {
+                truncated = true;
+                break;
+            }
+            file_slice_text.push_str(&header);
+            for (offset_idx, raw_line) in all_lines[(st - 1)..en].iter().enumerate() {
+                let row = format!("{}|{}\n", st + offset_idx, raw_line.trim_end_matches('\r'));
+                if combined.len() + file_slice_text.len() + row.len() > max_bytes {
+                    truncated = true;
+                    break;
+                }
+                file_slice_text.push_str(&row);
+            }
+            if truncated {
+                break;
+            }
+        }
+        if !combined.is_empty() && !file_slice_text.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&file_slice_text);
+        file_summaries.push(json!({
+            "path": display_rel,
+            "ok": true,
+            "totalLines": total,
+            "ranges": merged.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+        }));
+        if truncated {
+            break;
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "filesRead": files_read,
+        "truncated": truncated,
+        "text": combined,
+        "files": file_summaries,
+    }))
+}
+
 async fn run_transact_edit(
     s: &mut Session,
     flow_call_id: &str,
@@ -724,10 +1021,13 @@ async fn run_transact_edit(
     state: &mut FlowState,
     on_event: FlowSink<'_>,
 ) -> Result<Value, Control> {
+    if s.cancelled.load(Ordering::SeqCst) {
+        return Err(Control::Cancelled);
+    }
     if s.read_only || s.shell.is_none() {
         return Err(Control::Trap {
             step_path: step_path.to_string(),
-            reason: "当前为只读模式，transact_edit 不可用".into(),
+            reason: "当前为只读/计划模式，transact_edit 不可用".into(),
             detail: Value::Null,
         });
     }
@@ -1365,6 +1665,17 @@ fn execute_block<'a>(
                         state.vars.insert(key.to_string(), arr_val.clone());
                     }
                     state.last_value = arr_val;
+                }
+                "read_slices" => {
+                    match run_read_slices(s, flow_call_id, &step_path, step, state, on_event) {
+                        Ok(rs_val) => {
+                            if let Some(key) = save_key {
+                                state.vars.insert(key.to_string(), rs_val.clone());
+                            }
+                            state.last_value = rs_val;
+                        }
+                        Err(ctrl) => return ctrl,
+                    }
                 }
                 "transact_edit" => {
                     match run_transact_edit(s, flow_call_id, &step_path, step, state, on_event).await
@@ -2088,5 +2399,85 @@ mod tests {
             paused_json["sideEffectLedger"][0]["target"],
             "before_gate.txt"
         );
+    }
+    #[tokio::test]
+    async fn ctf_flow_read_slices_bundles_disjoint_ranges_and_works_in_read_only_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_go: String = (1..=300)
+            .map(|i| format!("func line_{i}() int {{ return {i} }}\n"))
+            .collect();
+        std::fs::write(dir.path().join("service.go"), &big_go).unwrap();
+        std::fs::write(dir.path().join("manifest.txt"), "service.go\n").unwrap();
+
+        let mut s = test_session("http://127.0.0.1:1".into(), dir.path().to_path_buf());
+        s.ctf_enabled = true;
+        s.read_only = true;
+        s.tools
+            .extend(crate::lyra::tools::tool_set(true, false, false));
+        s.tools.push(tool_definition());
+
+        let res = execute(
+            &mut s,
+            "f_recon",
+            &json!({
+                "notes": "只读审查模式下一次打包多段不连续源码区间",
+                "steps": [
+                    {
+                        "op": "read_slices",
+                        "items": [
+                            {
+                                "path": "service.go",
+                                "ranges": [[5, 8], [7, 10], [240, 243]]
+                            }
+                        ],
+                        "save": "slices"
+                    },
+                    {
+                        "op": "return",
+                        "value": {
+                            "filesRead": "$slices.filesRead",
+                            "ranges": "$slices.files.0.ranges",
+                            "code": "$slices.text"
+                        }
+                    }
+                ]
+            }),
+            &mut |_| {},
+        )
+        .await;
+        assert!(!res.outcome.is_error, "{:?}", res.outcome.content);
+        let parsed: Value =
+            serde_json::from_str(res.outcome.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["result"]["filesRead"], 1);
+        // Overlapping [5,8] and [7,10] merged into [5,10], plus disjoint [240,243]!
+        assert_eq!(parsed["result"]["ranges"], json!([[5, 10], [240, 243]]));
+        let code = parsed["result"]["code"].as_str().unwrap();
+        assert!(code.contains("--- service.go:5-10 (total 301 lines) ---"));
+        assert!(code.contains("5|func line_5()"));
+        assert!(code.contains("10|func line_10()"));
+        assert!(!code.contains("50|func line_50()"));
+        assert!(code.contains("242|func line_242()"));
+
+        // Verify read_only strictly blocks `transact_edit` inside `ctf_flow`.
+        let blocked = execute(
+            &mut s,
+            "f_ro_block",
+            &json!({
+                "steps": [{
+                    "op": "transact_edit",
+                    "files": [{
+                        "path": "service.go",
+                        "edits": [{ "oldText": "return 5", "newText": "return 999" }]
+                    }]
+                }]
+            }),
+            &mut |_| {},
+        )
+        .await;
+        assert!(blocked.outcome.is_error);
+        assert!(blocked.outcome.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("只读/计划模式"));
     }
 }
