@@ -147,7 +147,11 @@ impl Trace {
             files if task.single_list && valid_list(&s.cwd, files) => (Origin::Named, None, files.to_vec()),
             _ => return trace,
         };
-        if learned.is_some_and(|r| r.origin != origin || !r.valid()) { return trace; }
+        if learned.is_some_and(|r| r.origin != origin || !r.valid()) {
+            monitor::reason("cooldown");
+            return trace;
+        }
+        monitor::reason(if learned.is_some() { "binding" } else { "observing" });
         trace.pending = Some(Box::new(Candidate {
             origin, source, targets, windows: BTreeMap::new(), rule: learned.cloned(),
             samples: vec![], seen: BTreeSet::new(),
@@ -166,7 +170,7 @@ impl Trace {
         }
         if let Some(c) = &mut self.pending {
             if c.observe(s, calls, results).is_none() {
-                crate::session_diagnostics::record_metric("flow_trace",json!({
+                monitor::metric("flow_trace",json!({
                     "stage":"skip","reason":"unmatched","observed":c.seen.len()
                 }));
                 self.stop();
@@ -178,7 +182,7 @@ impl Trace {
         let mut stats = self.ran?;
         let repeated = stats.repeated.len();
         stats.rule.cooldown = invalid || !stats.ok || repeated * 2 >= stats.items.len();
-        crate::session_diagnostics::record_metric("flow_trace", json!({
+        monitor::metric("flow_trace", json!({
             "stage":"feedback","automatic":stats.items.len(),"repeated":repeated,"cooldown":stats.rule.cooldown
         }));
         Some(stats.rule)
@@ -313,11 +317,11 @@ impl State {
         if !tokio::task::spawn_blocking(move || {
             source.is_none_or(|path| affordable(&cwd,&[path])) && affordable(&cwd,&paths)
         }).await.unwrap_or(false) {
-            crate::session_diagnostics::record_metric("flow_trace",json!({"stage":"skip","reason":"scope_or_size"}));
+            monitor::metric("flow_trace",json!({"stage":"skip","reason":"scope_or_size"}));
             return;
         }
         if candidate.verify(s).await.is_none() {
-            crate::session_diagnostics::record_metric("flow_trace",json!({"stage":"skip","reason":"verification"}));
+            monitor::metric("flow_trace",json!({"stage":"skip","reason":"verification"}));
             return;
         }
         if !ready(s) || Book::for_session(s).as_ref() != Some(&lesson.book) { return; }
@@ -357,7 +361,7 @@ impl State {
             "automatic":details["calls"].as_u64().unwrap_or(0),"replay":observed==0,
             "failed":details["failedItems"],"ok":ok});
         details["trace"] = info.clone();
-        crate::session_diagnostics::record_metric("flow_trace", info);
+        monitor::metric("flow_trace", info);
         let result = finish(&id, "flow", out, on_event);
         s.history.record(result);
         lesson.stop_reads();

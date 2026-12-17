@@ -1,8 +1,10 @@
 //! A Flow lives for one user turn, including its model round trips. Only the
 //! outer call enters model history. Large file reads share one progress card.
 mod engine;
+pub(crate) mod monitor;
 mod learn;
 mod scheduler;
+mod search;
 
 use super::{
     desktop_taken_over, finish, payload_is_soft_failure,
@@ -104,6 +106,7 @@ pub(super) struct State {
     active: Option<Run>,
     lesson: Option<learn::Lesson>,
     single_calls: usize,
+    planner_seen: bool,
 }
 
 struct Run {

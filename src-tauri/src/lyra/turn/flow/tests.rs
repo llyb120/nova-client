@@ -960,3 +960,94 @@ async fn repeated_read_keeps_one_copy_on_wire_and_both_in_history() {
 }
 
 mod trace;
+
+#[tokio::test]
+async fn flow_inspector_tracks_rounds_without_recording_arguments_or_legacy_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("private-source.txt"),"private-payload").unwrap();
+    for enabled in [true,false] {
+        let mut s = learning_session(dir);
+        if !enabled { s.tools.retain(|t|t.name!="flow"); }
+        let tid = uuid::Uuid::new_v4().to_string();
+        s.nova_thread_id = Some(tid.clone());
+        let (url,_) = capturing_server(vec![
+            model_calls(vec![json!({"tool":"read","args":{"path":"private-source.txt"}}),
+                json!({"tool":"read","args":{"path":"absent.txt"}})]),
+            text_reply("private-reply")
+        ]).await;
+        s.model.model.base_url = url;
+        let mut phases = vec![];
+        let result = run_turn(&mut s,Some(user_message("private-prompt",&[])), &mut |event| {
+            if matches!(event,TurnEvent::MessageStart {..}|TurnEvent::ToolStart {..}) {
+                if let Some(view) = monitor::inspect(&tid,0) { phases.push(view["phase"].clone()); }
+            }
+        }).await;
+        assert!(result.error.is_none());
+        if !enabled {
+            assert!(monitor::inspect(&tid,0).is_none() && phases.is_empty());
+            continue;
+        }
+        let view = monitor::inspect(&tid,0).unwrap();
+        assert_eq!(phases,vec![json!("model"),json!("tools"),json!("tools"),json!("model")]);
+        assert_eq!(view["phase"],"ended");
+        assert_eq!(view["models"],2);
+        assert_eq!(view["batches"],1);
+        assert_eq!(view["multi"],1);
+        assert_eq!(view["failed"],1);
+        assert_eq!(view["rows"][1]["parallel"],2);
+        assert_eq!(view["rows"][1]["calls"][1]["status"],"failed");
+        assert!(!view.to_string().contains("private-"));
+        assert!(monitor::inspect("other-session",0).is_none());
+        assert_eq!(monitor::inspect(&tid,view["revision"].as_u64().unwrap()).unwrap()["unchanged"],true);
+    }
+}
+
+#[test]
+fn fold_ordinary_search_and_read_only_when_original_is_still_visible() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let state = State::default();
+    let long = "same source content, byte for byte ".repeat(6);
+    let search = |id: &str, after: &str| {
+        let source = format!("Polaris\n文件清单（1 个文件）：\n- source.rs: 7-9\n\n## {}:7-9\n{long}\n{after}\ntail\n",dir.join("source.rs").display());
+        finish(id,"polaris",text_outcome(source,false),&mut |_|{})
+    };
+    let a = search("p1","before");
+    let b = search("p2","changed");
+    let call = json!({"role":"assistant","content":[{"type":"toolCall","name":"read","id":"r","arguments":{"path":"source.rs","offset":7}}]});
+    let read = finish("r","read",text_outcome(format!("7|{long}\n8|new"),false),&mut |_|{});
+    let mut live = vec![a.clone(),b.clone(),call.clone(),read.clone()];
+    state.fold_evidence(dir,&mut live);
+    assert_eq!(live[0],a);
+    assert!(!text_content(&live[1]["content"]).contains(&long));
+    assert!(text_content(&live[1]["content"]).contains("changed"));
+    assert!(!text_content(&live[3]["content"]).contains(&long));
+    assert!(text_content(&live[3]["content"]).contains("8|new"));
+    let mut reset = vec![a,user_message("new request",&[]),b.clone()];
+    state.fold_evidence(dir,&mut reset);
+    assert_eq!(reset[2],b);
+    let mut evicted = vec![call,read.clone()];
+    state.fold_evidence(dir,&mut evicted);
+    assert_eq!(evicted[1],read);
+}
+
+#[tokio::test]
+async fn independent_search_survives_peer_failure_but_effects_stay_blocked() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = session(root.path());
+    let mut calls = [
+        ("missing".into(),"read".into(),json!({"path":"none"})),
+        ("search".into(),"bash".into(),json!({"command":"rg -n needle notes.txt"})),
+        ("effect".into(),"write".into(),json!({"path":"unsafe","content":"no"})),
+    ];
+    let mut parallel = vec![];
+    let (results,_) = State::default().dispatch(&mut s,&mut calls,&mut |event| {
+        if let TurnEvent::ToolParallel { ids }=event { parallel.push(ids); }
+    }).await;
+    assert_eq!(parallel,vec![vec!["missing".to_owned(),"search".to_owned()]]);
+    // A runner may lack rg. The actual command should still have a receipt.
+    assert_ne!(results[1]["details"]["flowSkipped"],true);
+    assert_eq!(results[2]["details"]["flowSkipped"],true);
+    assert!(!root.path().join("unsafe").exists());
+}

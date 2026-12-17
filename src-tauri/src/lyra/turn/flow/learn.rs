@@ -360,7 +360,7 @@ impl State {
                 parts.push(json!({"type":"text","text":note}));
             }
         }
-        crate::session_diagnostics::record_metric("flow_learn", json!({
+        monitor::metric("flow_learn", json!({
             "kind":"evidence","reads":count,"changed":changed,"missing":missing,"failed":failed
         }));
         for result in results { s.history.record(result); }
@@ -407,7 +407,7 @@ impl State {
         let saved = tokio::task::spawn_blocking(move || lesson.book.update(
             lesson.prior.as_deref(), Some(entry)
         )).await.ok().flatten().is_some();
-        crate::session_diagnostics::record_metric("flow_learn",
+        monitor::metric("flow_learn",
             json!({"kind":"commit","saved":saved,"places":count,"recovered":recovered}));
     }
 }

@@ -6197,6 +6197,7 @@ pub fn run() {
             load_threads,
             get_thread,
             session_diagnostics::export_thread_diagnostics,
+            lyra::turn::flow::monitor::inspect_flow,
             get_thread_view,
             get_thread_items,
             inspect_thread_context,
