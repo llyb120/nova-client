@@ -3930,7 +3930,7 @@ mod tool_tests {
         assert_eq!(super::pending_bash("await-test"), Some(first), "只挑 waitable 的最早任务");
         assert_eq!(super::pending_bash("other-session"), None, "只看本会话");
 
-        let run = super::spawn_bash(root.path(), &shell, "Write-Output awaited-done", 30, "await-test-2").unwrap();
+        let run = super::spawn_bash(root.path(), &shell, "echo awaited-done", 30, "await-test-2").unwrap();
         super::detach_bash(run, None, true);
         let delivered = super::await_pending_bash("await-test-2", None, None, None).await.expect("应交付后台结果");
         assert!(delivered.contains("awaited-done"), "{delivered}");
