@@ -35,6 +35,15 @@ fn concurrent(s: &Session, call: &Call) -> bool {
         && tools::detect_high_risk_action(&call.1, &call.2).is_none()
 }
 
+// Serial queries still go through execute_checked. They do not need a
+// successful peer to run, but never release a later mutation past a failure.
+fn serial_query(s: &Session, call: &Call) -> bool {
+    call.1 == "bash" && !s.read_only && s.max_tool_rounds.is_none()
+        && s.shell.as_ref().is_some_and(|shell| search::observation(
+            &call.2, shell.kind == crate::lyra::prompt::ShellKind::PowerShell, &s.cwd))
+        && tools::detect_high_risk_action(&call.1, &call.2).is_none()
+}
+
 // Extend only a default, blocking advisor call with nothing queued behind it.
 // The native delegate owns completion, progress and cancellation. Never issue
 // another run, manufacture a status response or modify the model's history.
@@ -92,7 +101,7 @@ return {complete:true};"#;
 
 fn use_chain(s:&Session, calls:&[Call]) -> bool {
     calls.len()>1 && !s.read_only && s.max_tool_rounds.is_none()
-        && calls.iter().all(|c| c.1=="bash" && !concurrent(s,c)
+        && calls.iter().all(|c| c.1=="bash" && !concurrent(s,c) && !serial_query(s,c)
             && c.2.get("detach").is_none_or(|d|d==false))
 }
 
@@ -161,7 +170,9 @@ pub(super) async fn batch(
         let pending = &calls[results.len()..];
         let call = &pending[0];
         stopped |= s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty();
-        if stopped || (failed && !concurrent(s,call)) {
+        let isolated = failed && !stopped && !concurrent(s,call) && serial_query(s,call)
+            && !results.iter().any(|v: &Value| v["details"]["jobId"].is_u64() && v["details"]["exitCode"].is_null());
+        if stopped || (failed && !concurrent(s,call) && !isolated) {
             start(call, on_event);
             let (reason,message) = barrier(&results,stopped);
             let mut skipped = text_outcome(message, true);
@@ -206,6 +217,9 @@ pub(super) async fn batch(
             };
             if call.1 == "polaris" { learn::source::enrich(s,&call.2,&mut out).await; }
             let result = complete(s, call, out, on_event);
+            if isolated && result["details"]["exitCode"].is_number() {
+                monitor::metric("flow_isolated",json!({"tool":"bash"}));
+            }
             if wait && tool_succeeded(&call.1,&result) {
                 monitor::metric("flow_chain", json!({"exitCode":0}));
             }

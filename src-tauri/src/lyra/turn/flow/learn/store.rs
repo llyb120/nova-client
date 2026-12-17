@@ -23,6 +23,10 @@ pub(super) struct Entry {
     pub program: Option<Program>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<trace::Rule>,
+    // No paths, commands or prompt content. Only a verified producer →
+    // read relationship in this workspace and tool capability scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_search: Option<bool>,
     pub verified: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<source::Place>,
@@ -58,8 +62,13 @@ impl Book {
         serde_json::from_slice(&data).ok()
     }
 
-    pub fn lookup(&self, request: &Task) -> Option<(Entry, bool)> {
-        let entries = self.read()?;
+    pub fn lookup(&self, request: &Task) -> (Option<(Entry, bool)>,bool) {
+        let entries = self.read().unwrap_or_default();
+        let follow = entries.iter().rev().find_map(|e|e.follow_search).unwrap_or(false);
+        (Self::matching(entries,request),follow)
+    }
+
+    fn matching(entries:Vec<Entry>,request:&Task) -> Option<(Entry, bool)> {
         if let Some(e) = entries.iter().rev().find(|e| e.key == request.key) {
             return Some((e.clone(), true));
         }

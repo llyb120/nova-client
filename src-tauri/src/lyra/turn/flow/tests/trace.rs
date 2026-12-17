@@ -445,3 +445,222 @@ async fn opening_search_expires_on_mismatch_steer_or_explicit_scope() {
         assert!(!s.history.items().iter().any(|v|v["novaLearn"]==true),"{case}");
     }
 }
+
+fn receipt(body:&str,code:i64) -> Value {
+    let mut out=text_outcome(body,code!=0);
+    out.details=Some(json!({"exitCode":code}));
+    finish("search","bash",out,&mut |_|{})
+}
+
+async fn observe(state:&mut State,s:&mut Session,cmd:&str,body:&str,code:i64) {
+    let call=("search".to_owned(),"bash".to_owned(),json!({"command":cmd}));
+    state.observe_batch(s,&[call],&[receipt(body,code)]);
+    state.advance(s,&mut |_|{}).await;
+}
+
+#[tokio::test]
+async fn checked_query_survives_failure_without_unlocking_later_effects() {
+    let root=tempfile::tempdir().unwrap();
+    let mut s=learning_session(root.path());
+    let mut calls=[
+        ("bad".into(),"bash".into(),json!({"command":"exit 7"})),
+        ("query".into(),"bash".into(),json!({"command":"git log --oneline -3 -- doc.txt; echo ---; git status --short"})),
+        ("effect".into(),"bash".into(),json!({"command":"echo unexpected > unsafe"})),
+    ];
+    let (results,_)=State::default().dispatch(&mut s,&mut calls,&mut |_|{}).await;
+    assert_eq!(results[0]["details"]["exitCode"],7);
+    // Even outside a repository the query gets its own actual exit status.
+    assert!(results[1]["details"]["exitCode"].is_number(),"{results:?}");
+    assert_ne!(results[1]["details"]["flowSkipped"],true);
+    assert_eq!(results[2]["details"]["flowSkipped"],true);
+    assert!(!root.path().join("unsafe").exists());
+}
+
+#[tokio::test]
+async fn small_scattered_hits_and_bare_numbered_rows_are_bound_to_live_content() {
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    let mut s=learning_session(dir);
+    std::fs::create_dir(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("docs/a.txt"),format!("needle\n{}needle\nlast-proof","row\n".repeat(105))).unwrap();
+    std::fs::write(dir.join("docs/b.txt"),"needle\nbare-proof").unwrap();
+    let mut state=State::default();
+    assert!(!begin(&mut state,&mut s,"检查资料").await);
+    let cmd="cd .; rg -n needle docs -g '*.txt'";
+    let rows="docs\\a.txt:1:needle\ndocs\\a.txt:107:needle";
+    for _ in 0..2 {observe(&mut state,&mut s,cmd,rows,0).await;}
+    observe(&mut state,&mut s,"rg -n needle docs/b.txt","1:needle",0).await;
+    let runs:Vec<_>=s.history.items().iter().filter(|v|v["toolName"]=="flow").collect();
+    assert_eq!(runs.len(),2);
+    assert!(text_content(&runs[0]["content"]).contains("last-proof"));
+    assert!(text_content(&runs[1]["content"]).contains("bare-proof"));
+}
+
+#[tokio::test]
+async fn diagnostics_only_fill_an_unseen_range_in_a_previously_open_file() {
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    let mut s=learning_session(dir);
+    std::fs::create_dir(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("docs/a.txt"),format!("{}\nproof","line\n".repeat(48))).unwrap();
+    std::fs::write(dir.join("docs/b.txt"),"private").unwrap();
+    let mut state=State::default();
+    assert!(!begin(&mut state,&mut s,"核对异常").await);
+    let call=("x".to_owned(),"read".to_owned(),json!({"path":"docs/a.txt","limit":1}));
+    state.observe_batch(&s,&[call],&[finish("x","read",text_outcome("1|line",false),&mut |_|{})]);
+    let rows="\x1b[31;1mdocs\\a.txt:1:2: known\ndocs/b.txt:1:1: unknown\ndocs/a.txt:50:3: invalid";
+    for _ in 0..2 {observe(&mut state,&mut s,"validate",rows,1).await;}
+    let runs:Vec<_>=s.history.items().iter().filter(|v|v["toolName"]=="flow").collect();
+    assert_eq!(runs.len(),1);
+    assert_eq!(runs[0]["details"]["calls"],1);
+    let text=text_content(&runs[0]["content"]);
+    assert!(text.contains("proof") && !text.contains("private"),"{text}");
+}
+
+#[tokio::test]
+async fn automatic_decisions_group_stale_hits_without_losing_successes_or_blocking_tools() {
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    let mut s=learning_session(dir);
+    for path in ["a.txt","b.txt","c.txt"] {
+        std::fs::write(dir.join(path),if path=="a.txt" {"needle\nkept-proof"} else {"changed"}).unwrap();
+    }
+    let mut state=State::default();
+    assert!(!begin(&mut state,&mut s,"核实这些结果").await);
+    let first=("x".to_owned(),"read".to_owned(),json!({"path":"intro.txt"}));
+    state.observe_batch(&s,&[first],&[finish("x","read",text_outcome("1|intro",false),&mut |_|{})]);
+    observe(&mut state,&mut s,"rg -n needle .","a.txt:1:needle\nb.txt:1:needle\nc.txt:1:needle",0).await;
+    let result=s.history.items().last().unwrap();
+    assert_eq!(result["details"]["status"],"partial");
+    let payload=body(result);
+    assert_eq!(payload["review"][0]["count"],2);
+    assert_eq!(payload["review"].as_array().unwrap().len(),1);
+    assert!(payload.to_string().contains("kept-proof"));
+    assert!(!payload.to_string().contains("changed"));
+    assert!(state.pending().is_none());
+    assert_eq!(invoke(&mut state,&mut s,json!({"action":"call","tool":"read","args":{"path":"b.txt"}})).await["isError"],false);
+}
+
+#[tokio::test]
+async fn learned_dependency_rebinds_to_new_files_and_cools_after_repeated_reads() {
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    for name in ["a","b","c","d"] {
+        std::fs::write(dir.join(format!("{name}.txt")),format!("marker\nproof-{name}")).unwrap();
+    }
+    let mut s=learning_session(dir);
+    let mut state=State::default();
+    assert!(!begin(&mut state,&mut s,"分析日期格式").await);
+    let cmd="rg -n marker .";
+    observe(&mut state,&mut s,cmd,"a.txt:1:marker\nb.txt:1:marker",0).await;
+    assert!(!s.history.items().iter().any(|v|v["novaLearn"]==true));
+    invoke(&mut state,&mut s,json!({"action":"call","tool":"read","args":{"path":"a.txt"}})).await;
+    state.advance(&mut s,&mut |_|{}).await;
+    assert!(text_content(&s.history.items().last().unwrap()["content"]).contains("proof-b"));
+    teach(&mut state,&mut s,"已核对").await;
+
+    let mut warm=learning_session(dir);
+    let mut state=State::default();
+    assert!(!begin(&mut state,&mut warm,"整理图表标题").await);
+    let rows="c.txt:1:marker\nd.txt:1:marker";
+    observe(&mut state,&mut warm,cmd,rows,0).await;
+    let run=warm.history.items().last().unwrap();
+    assert_eq!(run["details"]["trace"]["replay"],true);
+    let text=text_content(&run["content"]);
+    assert!(text.contains("proof-c") && text.contains("proof-d") && !text.contains("proof-b"));
+    invoke(&mut state,&mut warm,json!({"action":"call","tool":"read","args":{"path":"c.txt"}})).await;
+    teach(&mut state,&mut warm,"已检查").await;
+
+    let mut cold=learning_session(dir);
+    let mut state=State::default();
+    assert!(!begin(&mut state,&mut cold,"检查下一批").await);
+    observe(&mut state,&mut cold,cmd,rows,0).await;
+    assert!(!cold.history.items().iter().any(|v|v["toolName"]=="flow"));
+}
+
+
+#[tokio::test]
+async fn broad_or_scoped_results_never_trigger_extra_reads() {
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    let rows=(1..=5).map(|n|{
+        std::fs::write(dir.join(format!("{n}.txt")),"needle").unwrap();
+        format!("{n}.txt:1:needle")
+    }).collect::<Vec<_>>().join("\n");
+    for (question,cmd,text) in [
+        ("整理这些记录","rg -n needle .",rows.as_str()),
+        ("只看 1.txt","rg -n needle .","2.txt:1:needle"),
+        ("只搜索关键词","rg -n needle .","1.txt:1:needle"),
+        ("汇总结果","cd ..; rg -n needle .","1.txt:1:needle"),
+        ("汇总结果","rg -n needle .; git status","1.txt:1:needle"),
+    ] {
+        let mut s=learning_session(dir);
+        let mut state=State::default();
+        assert!(!begin(&mut state,&mut s,question).await);
+        let first=("x".to_owned(),"read".to_owned(),json!({"path":"intro.txt"}));
+        state.observe_batch(&s,&[first],&[finish("x","read",text_outcome("1|intro",false),&mut |_|{})]);
+        observe(&mut state,&mut s,cmd,text,0).await;
+        assert!(!s.history.items().iter().any(|v|v["novaLearn"]==true),"{question} {cmd}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_cannot_follow_a_project_link_outside_the_workspace() {
+    let root=tempfile::tempdir().unwrap();
+    let other=tempfile::tempdir().unwrap();
+    let external=other.path().join("external.txt");
+    std::fs::write(&external,"needle").unwrap();
+    std::os::unix::fs::symlink(external,root.path().join("link.txt")).unwrap();
+    let mut s=learning_session(root.path());
+    let mut state=State::default();
+    assert!(!begin(&mut state,&mut s,"汇总结果").await);
+    observe(&mut state,&mut s,"rg -n needle .","link.txt:1:needle",0).await;
+    assert!(!s.history.items().iter().any(|v|v["novaLearn"]==true));
+}
+
+// Same reactive provider, same evidence and no Flow-specific prompt. Measure
+// actual HTTP requests, including the final answer, with and without learning.
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_search_reduces_provider_rounds_and_preserves_the_sent_prefix() {
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    std::fs::create_dir(dir.join("docs")).unwrap();
+    for (mode,question,expected) in [
+        (0,"检查资料中的约定",6),
+        (1,"检查资料中的约定",3),
+        (2,"整理这组产品说明",2),
+        (0,"整理这组产品说明",6),
+    ] {
+        for name in ["a","b","c","d"] {
+            std::fs::write(dir.join(format!("docs/{name}.txt")),format!("needle\nproof-{name}-{mode}\n")).unwrap();
+        }
+        let mut s=if mode==0 {legacy(dir)} else {learning_session(dir)};
+        let (sent,mut reads)=provider(&mut s,question,move |raw| {
+            let wire:Value=serde_json::from_str(raw).unwrap();
+            let messages=wire["messages"].to_string();
+            if !messages.contains("a.txt:1:needle") {
+                return model_calls(vec![json!({"tool":"bash","args":{"command":"cd .; grep -rn needle docs"}})]);
+            }
+            for name in ["a","b","c","d"] {
+                if !messages.contains(&format!("proof-{name}-{mode}")) {
+                    return model_calls(vec![json!({"tool":"read","args":{"path":format!("docs/{name}.txt")}})]);
+                }
+            }
+            text_reply("complete")
+        }).await;
+        reads.sort();
+        assert_eq!(reads,["docs/a.txt","docs/b.txt","docs/c.txt","docs/d.txt"]);
+        assert_eq!(sent.len(),expected,"mode {mode}");
+        for pair in sent.windows(2) {
+            let prev:Value=serde_json::from_str(&pair[0]).unwrap();
+            let next:Value=serde_json::from_str(&pair[1]).unwrap();
+            assert_eq!(prev["tools"],next["tools"]);
+            assert!(next["messages"].as_array().unwrap().starts_with(prev["messages"].as_array().unwrap()));
+        }
+        if mode==2 {
+            assert!(s.history.items().iter().any(|v|v["details"]["trace"]["replay"]==true));
+        }
+    }
+}

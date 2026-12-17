@@ -265,11 +265,12 @@ impl State {
         }
         let Some(task) = Task::from_user(input) else { return false };
         let Some(book) = Book::for_session(s) else { return false };
-        let Ok((book, task, found)) = tokio::task::spawn_blocking(move || {
+        let Ok((book, task, (found, learned))) = tokio::task::spawn_blocking(move || {
             let hit = book.lookup(&task);
             (book, task, hit)
         }).await else { return false };
         if !ready(s) { return false; }
+        if let Some(follow)=&mut self.follow { follow.learned=learned; }
         let mut lesson = Lesson {
             trace: trace::Trace::new(s, &task, found.as_ref()
                 .filter(|(_, matched)| *matched).and_then(|(entry, _)| entry.trace.as_ref())),
@@ -423,18 +424,20 @@ impl State {
             (rendered == answer && answer.len() <= 8192).then_some(proof));
         let bind = lesson.candidate.as_ref().is_some_and(|p| p.bind_files)
             || trace.as_ref().is_some_and(trace::Rule::bind_files);
+        let follow_search = self.follow.as_ref().and_then(|f| f.feedback())
+            .filter(|enabled| !enabled || !lesson.invalid);
         let asset = if trace.is_some() { "trace" } else if lesson.candidate.is_some() { "program" }
             else if count>0 { "evidence" } else { "steps" };
         let entry = Entry {
             id: uuid::Uuid::new_v4().to_string(), key: lesson.task.key,
             template: if bind { lesson.task.template } else { None },
             terms: lesson.task.terms, steps: lesson.steps, groups: lesson.groups,
-            program: lesson.candidate, verified, places, trace,
+            program: lesson.candidate, verified, places, trace, follow_search,
         };
         let saved = tokio::task::spawn_blocking(move || lesson.book.update(
             lesson.prior.as_deref(), Some(entry)
         )).await.ok().flatten().is_some();
         monitor::metric("flow_learn",
-            json!({"kind":"commit","saved":saved,"asset":asset,"places":count,"recovered":recovered}));
+            json!({"kind":"commit","saved":saved,"asset":asset,"places":count,"recovered":recovered,"followSearch":follow_search}));
     }
 }
