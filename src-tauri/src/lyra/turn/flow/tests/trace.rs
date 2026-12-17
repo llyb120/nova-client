@@ -246,3 +246,73 @@ async fn local_search_needs_an_exact_complete_manifest_and_matching_live_ranges(
         }
     }
 }
+
+#[tokio::test]
+async fn ordinary_reads_finish_short_tails_in_one_automatic_script_and_keep_explicit_limits() {
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    for i in 0..4 {
+        std::fs::write(dir.join(format!("part-{i}.txt")),format!("{}tail-proof-{i}","a\n".repeat(2000))).unwrap();
+    }
+    // Identical reactive model in both modes. Ask for the first missing
+    // piece of evidence, never mention Flow or provide a continuation.
+    let policy=|raw:&str| {
+        let wire:Value=serde_json::from_str(raw).unwrap();
+        let messages=wire["messages"].to_string();
+        if !messages.contains("part-0.txt") {
+            return model_calls((0..4).map(|i|json!({"tool":"read","args":{"path":format!("part-{i}.txt")}})).collect());
+        }
+        for i in 0..4 {
+            if !messages.contains(&format!("tail-proof-{i}")) {
+                return model_calls(vec![json!({"tool":"read","args":{"path":format!("part-{i}.txt"),"offset":2001}})]);
+            }
+        }
+        text_reply("done")
+    };
+    let q="核对报表的最后一项";
+    let (off,reads)=provider(&mut legacy(dir),q,policy).await;
+    assert_eq!(off.len(),6);
+    assert_eq!(reads.len(),8);
+    let mut on=learning_session(dir);
+    let (wire,reads)=provider(&mut on,q,policy).await;
+    assert_eq!(wire.len(),2);
+    assert_eq!(reads.len(),8);
+    assert_eq!(on.history.items().iter().filter(|m|m["toolName"]=="flow").count(),1);
+    for i in 0..4 {
+        assert!(wire[1].contains(&format!("tail-proof-{i}")));
+    }
+    let (wire,reads)=run(&mut learning_session(dir),"check a limited slice",vec![vec![read("part-0.txt")]]).await;
+    assert_eq!(reads.len(),1);
+    assert!(!wire.last().unwrap().contains("tail-proof-0"));
+}
+
+#[tokio::test]
+async fn numbered_search_expands_only_current_verified_in_scope_hits_and_never_repeats() {
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    std::fs::create_dir(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("docs/a.txt"),"alpha\nneedle\nproof-a").unwrap();
+    std::fs::write(dir.join("docs/b.txt"),"beta\nneedle\nproof-b").unwrap();
+    std::fs::write(dir.join("docs/secret.txt"),"needle\nprivate").unwrap();
+    std::fs::write(dir.join("outside.txt"),"needle\nprivate").unwrap();
+    let mut s=learning_session(dir);
+    let mut state=State::default();
+    assert!(!begin(&mut state,&mut s,"核对资料里提到的约定").await);
+    let calls:Vec<Call>=vec![
+        ("x".into(),"read".into(),json!({"path":"intro.txt"})),
+        ("y".into(),"bash".into(),json!({"command":"rg -n needle docs"})),
+    ];
+    let mut out=text_outcome("docs/a.txt:2:needle\ndocs/b.txt:2:needle\ndocs/secret.txt:1:needle\noutside.txt:1:needle\ndocs/../outside.txt:1:needle",false);
+    out.details=Some(json!({"exitCode":0}));
+    let results=vec![finish("x","read",text_outcome("1|guide",false),&mut |_|{}),finish("y","bash",out,&mut |_|{})];
+    for _ in 0..2 {
+        state.lesson.as_mut().unwrap().group(&s,&calls,&results);
+        state.advance(&mut s,&mut |_|{}).await;
+    }
+    let runs:Vec<_>=s.history.items().iter().filter(|v|v["toolName"]=="flow").collect();
+    assert_eq!(runs.len(),1);
+    let reply=text_content(&runs[0]["content"]);
+    assert!(reply.contains("proof-a") && reply.contains("proof-b") && !reply.contains("private"),"{reply}");
+    assert_eq!(runs[0]["details"]["calls"],2);
+    assert_eq!(runs[0]["details"]["trace"]["source"],"follow");
+}

@@ -57,6 +57,7 @@ struct Snapshot {
     decisions: u64,
     reused: u64,
     chained: usize,
+    chains: usize,
     rows: VecDeque<Row>,
 }
 
@@ -186,6 +187,7 @@ pub(super) fn metric(kind: &str, data: Value) {
                 s.phase = if data["worker"] == "planner" { "planning" } else { "verifying" };
             }
             "flow_definitions" => s.definitions += n("definitions"),
+            "flow_script" if data["source"]=="chain" => { s.scripts+=1; s.chains+=1; }
             "flow_chain" => s.chained += 1,
             "flow_decide" => { s.decisions += n("groups"); s.reused += n("reused"); }
             "flow_reuse" => s.reuse = if data["kind"]=="script" { "script" } else { "hint" },
@@ -201,7 +203,8 @@ pub(super) fn metric(kind: &str, data: Value) {
             "flow_trace" if data["stage"]=="execute" => {
                 s.automatic += n("automatic");
                 if data["replay"]==true && data["ok"]==true { s.reuse = "trace"; }
-                s.trace = if data["ok"] != true { "partial" } else if data["replay"]==true { "replay" } else { "executed" };
+                s.trace = if data["ok"] != true { "partial" } else if data["replay"]==true { "replay" }
+                    else if data["source"]=="follow" { "follow" } else { "executed" };
             }
             "flow_trace" if data["stage"]=="skip" => s.trace = match data["reason"].as_str() {
                 Some("scope_or_size") => "scope",

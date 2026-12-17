@@ -12,7 +12,7 @@ type Snapshot = {
   revision: number; phase: string; started: number; finished: number;
   models: number; batches: number; multi: number; scripts: number; automatic: number;
   failed: number; skipped: number; folded: number; bytes: number; definitions: number;
-  trace: string; learn: string; reuse: string; decisions: number; reused: number; chained: number; rows: Round[];
+  trace: string; learn: string; reuse: string; decisions: number; reused: number; chained: number; chains: number; rows: Round[];
 };
 const phase: Record<string,string> = {
   start:"准备调度", model:"等待模型返回", tools:"执行工具", retry:"模型请求重试", waiting:"等待后台任务",
@@ -20,7 +20,7 @@ const phase: Record<string,string> = {
 };
 const trace: Record<string,string> = {
   none:"未识别到可接手的批量读取清单", observing:"正在核对同类读取", binding:"等待当前清单或检索结果",
-  executed:"已接手剩余项", replay:"已自动复用", partial:"部分结果需要核对", cooldown:"规则已降级",
+  follow:"脚本已补齐检索片段或文件尾页", executed:"已接手剩余项", replay:"已自动复用", partial:"部分结果需要核对", cooldown:"规则已降级",
   scope:"路径或大小超出范围", unmatched:"调用或范围与清单不匹配", verification:"回放校验未通过", steered:"收到新指令，已停止续跑",
 };
 const learn: Record<string,string> = {
@@ -102,10 +102,10 @@ export default function WorkspaceFlow(props: { threadId: string }) {
             </div>
             <div class="wf-flex"><span>自动读取 {s().automatic} 项</span><span>失败 {s().failed} · 跳过 {s().skipped}</span></div>
             <div class="wf-note">
-              <div>{trace[s().trace]}</div>
+              <div>{s().chains && s().trace === "none" ? "脚本已接管同批命令" : trace[s().trace]}</div>
               <div>Learn · {reuse[s().reuse]} · {learn[s().learn]}</div>
               <div>Decide · {s().decisions ? s().decisions + " 组判断，复用 " + s().reused + " 组" : s().scripts ? "脚本未请求判断" : "暂无脚本请求判断"}</div>
-              <Show when={s().chained > 0}><div>同批前置命令成功 {s().chained} 次</div></Show>
+              <Show when={s().chains > 0}><div>命令脚本 {s().chains} 次 · 前置成功 {s().chained} 次</div></Show>
             </div>
             <Show when={lastUsage()}>{r => <>
               <div class="wf-flex"><span>最近输入</span><span>{r().input.toLocaleString()} tokens</span></div>

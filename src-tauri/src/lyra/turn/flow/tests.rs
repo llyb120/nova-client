@@ -427,7 +427,16 @@ async fn learn_checks_fourth_member_and_reuses_only_unchanged_groups() {
     assert_eq!(invoke(&mut flow,&mut s,answers).await["isError"],false);
     teach(&mut flow,&mut s,"old\nold\nold\nold\nkeep").await;
     let mut same = learning_session(dir);
-    assert!(begin(&mut State::default(),&mut same,q).await);
+    let tid = uuid::Uuid::new_v4().to_string();
+    same.nova_thread_id = Some(tid.clone());
+    let out = run_turn(&mut same,Some(user_message(q,&[])),&mut |_|{}).await;
+    assert!(out.error.is_none(),"{out:?}");
+    let snapshot = monitor::inspect(&tid,0).unwrap();
+    assert_eq!(snapshot["models"],0);
+    assert_eq!(snapshot["scripts"],1);
+    assert_eq!(snapshot["reuse"],"script");
+    assert_eq!(snapshot["decisions"],2);
+    assert_eq!(snapshot["reused"],2);
     assert_eq!(same.history.items()[2]["details"]["learn"]["reused"],2);
 
     std::fs::write(dir.join("d.txt"), "change").unwrap();
@@ -1147,7 +1156,7 @@ async fn native_chain_waits_past_background_threshold_and_does_not_reissue() {
     };
     let mut calls = [
         ("test".into(),"bash".into(),json!({"command":wait,"timeout":30})),
-        ("next".into(),"write".into(),json!({"path":"result.txt","content":"done"})),
+        ("next".into(),"bash".into(),json!({"command":"echo flow-tail"})),
     ];
     let mut starts = Vec::new();
     let (results,_) = State::default().dispatch(&mut s,&mut calls,&mut |event| {
@@ -1156,6 +1165,11 @@ async fn native_chain_waits_past_background_threshold_and_does_not_reissue() {
     assert_eq!(starts,["test","next"]);
     assert_eq!(results[0]["details"]["exitCode"],0,"{results:?}");
     assert_eq!(results[1]["isError"],false);
-    assert_eq!(std::fs::read_to_string(root.path().join("result.txt")).unwrap(),"done");
+    assert!(text_content(&results[1]["content"]).contains("flow-tail"));
+    calls[0].2=json!({"command":"exit 7"});
+    let (failed,_) = State::default().dispatch(&mut s,&mut calls,&mut |_|{}).await;
+    assert_eq!(failed[0]["details"]["exitCode"],7);
+    assert_eq!(failed[1]["details"]["flowSkipped"],true);
+    assert!(!text_content(&failed[1]["content"]).contains("flow-tail"));
     assert!(tools::FLOW_WAIT_FOR_EXIT.try_with(|_| ()).is_err());
 }

@@ -58,6 +58,91 @@ fn chain_exit(s: &Session, call: &Call, tail: &[Call]) -> bool {
         && tail.iter().any(|next| !concurrent(s,next))
 }
 
+// Yield to the existing host waiter only for an otherwise finished command
+// batch. Do not hold up independent jobs or infer success from a job id.
+fn tail_job(calls: &[Call], results: &[Value]) -> Option<u64> {
+    if calls.len()<2 || calls.len()!=results.len()
+        || calls.iter().any(|(_,name,args)|name!="bash" || !args.get("detach").is_none_or(|d|d==false))
+        || !results[..results.len()-1].iter().all(|r|tool_succeeded("bash",r))
+    { return None; }
+    let last = results.last()?;
+    if last["isError"] != false || !last["details"]["exitCode"].is_null() { return None; }
+    last["details"]["jobId"].as_u64()
+}
+
+pub(in crate::lyra::turn) fn await_chain_tail(s: &Session, calls: &[Call], results: &[Value]) -> bool {
+    let Some(id) = tail_job(calls,results) else { return false };
+    if s.max_tool_rounds.is_some() || s.cancelled.load(Ordering::SeqCst)
+        || !s.steer.lock().unwrap().is_empty()
+        || s.agents.as_ref().is_some_and(|a| a.has_pending() || a.has_ready())
+        || tools::pending_bash_all(&s.session_id) != [id]
+    { return false; }
+    monitor::metric("flow_wait_tail",json!({"calls":calls.len()}));
+    true
+}
+
+// Bind a command script to an ordered, preflighted batch. Only slot numbers
+// and exit classifications enter QuickJS. Never pass command text to eval.
+const CHAIN: &str = r#"
+for (let i=0; i<item; ++i) {
+  const r=await call('slot',{index:i,wait:i+1<item});
+  if (!r.ok || r.exit!==0) return {stop:i};
+}
+return {complete:true};"#;
+
+fn use_chain(s:&Session, calls:&[Call]) -> bool {
+    calls.len()>1 && !s.read_only && s.max_tool_rounds.is_none()
+        && calls.iter().all(|c| c.1=="bash" && !concurrent(s,c)
+            && c.2.get("detach").is_none_or(|d|d==false))
+}
+
+async fn run_chain(s:&mut Session, calls:&[Call], on_event:Sink<'_>,
+    pause:&mut Option<HighRiskAction>) -> Vec<Value>
+{
+    let mut vm = None;
+    let mut frame = json!({"code":CHAIN,"items":[calls.len()]});
+    let mut results = Vec::with_capacity(calls.len());
+    let mut stopped = false;
+    loop {
+        if s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty() || pause.is_some() {
+            stopped=true; break;
+        }
+        let Ok(out) = engine::Engine::step(&mut vm,frame,s.cancelled.clone()).await else {
+            stopped=true; break;
+        };
+        let i = results.len();
+        if out.get("results").is_some() { break; }
+        let request = &out["requests"][0];
+        let wait = i+1<calls.len();
+        if i>=calls.len() || (i>0 && !tool_succeeded("bash",&results[i-1]))
+            || out["requests"].as_array().map(Vec::len)!=Some(1)
+            || request["name"]!="slot" || request["args"]!=json!({"index":i,"wait":wait})
+            || !request["id"].is_u64() || !s.steer.lock().unwrap().is_empty()
+            || s.cancelled.load(Ordering::SeqCst) {
+            stopped=true; break;
+        }
+        if i==0 { monitor::metric("flow_script",json!({"source":"chain","steps":calls.len()})); }
+        let call=&calls[i];
+        start(call,on_event);
+        let execute=Box::pin(execute_checked(s,call,call.2.clone(),false,pause,on_event));
+        let outcome=if wait { tools::FLOW_WAIT_FOR_EXIT.scope((),execute).await } else { execute.await };
+        let result=complete(s,call,outcome,on_event);
+        let ok=tool_succeeded(&call.1,&result);
+        frame=json!({"results":[{"id":request["id"],"value":{"ok":ok,"exit":result["details"]["exitCode"]}}]});
+        if ok && wait { monitor::metric("flow_chain",json!({"exitCode":0})); }
+        results.push(result);
+    }
+    // Never retry a partially executed batch, even on VM failure.
+    for call in &calls[results.len()..] {
+        let (reason,message)=barrier(&results,stopped);
+        start(call,on_event);
+        let mut skipped=text_outcome(message,true);
+        skipped.details=Some(json!({"flowSkipped":true,"flowReason":reason}));
+        results.push(complete(s,call,skipped,on_event));
+    }
+    results
+}
+
 fn barrier(previous: &[Value], stopped: bool) -> (&'static str, &'static str) {
     if stopped { return ("interrupted","任务中断，本项未执行"); }
     if previous.iter().any(|v| v["details"]["jobId"].is_u64() && v["details"]["exitCode"].is_null()) {
@@ -91,8 +176,12 @@ pub(super) async fn batch(
             for item in group { start(item, on_event); }
             on_event(TurnEvent::ToolParallel { ids: group.iter().map(|c| c.0.clone()).collect() });
             let shared: &Session = s;
-            let outputs = join_all(group.iter().map(|(id, name, args)|
-                call_tool(shared, id, name, args, None, &[]))).await;
+            let wait = group.iter().any(|item|chain_exit(shared,item,&pending[n..]));
+            let execute = join_all(group.iter().map(|(id, name, args)|
+                call_tool(shared, id, name, args, None, &[])));
+            let outputs = if wait {
+                tools::FLOW_WAIT_FOR_EXIT.scope((),execute).await
+            } else { execute.await };
             for (item, mut out) in group.iter().zip(outputs) {
                 if item.1 == "polaris" { learn::source::enrich(shared,&item.2,&mut out).await; }
                 let result = complete(shared, item, out, on_event);
@@ -233,7 +322,11 @@ impl State {
         if let Ok(Request::Native(leaves) | Request::Packed(leaves)) = &parsed {
             let packed = matches!(&parsed, Ok(Request::Packed(_)));
             if packed { start(&calls[0], on_event); } else { calls.clone_from_slice(leaves); }
-            let mut results = batch(s, leaves, on_event, &mut pause).await;
+            let mut results = if use_chain(s,leaves) {
+                run_chain(s,leaves,on_event,&mut pause).await
+            } else {
+                batch(s,leaves,on_event,&mut pause).await
+            };
             if s.max_tool_rounds.is_none() {
                 monitor::metric("flow_dispatch",
                     json!({"calls":leaves.len(),"packed":packed,"prefetch":leaves.iter().all(|c|c.0.starts_with("learn_"))}));
@@ -308,6 +401,26 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_only_a_pending_tail_after_real_foreground_success() {
+        let a: Call = ("a".into(),"bash".into(),json!({"command":"test"}));
+        let b: Call = ("b".into(),"bash".into(),json!({"command":"finish"}));
+        let done = json!({"isError":false,"details":{"exitCode":0}});
+        let job = json!({"isError":false,"details":{"jobId":7}});
+        let mut calls = vec![a,b];
+        let results = vec![done.clone(),job.clone()];
+        assert_eq!(tail_job(&calls,&results),Some(7));
+        assert_eq!(tail_job(&calls[1..],&results[1..]),None);
+        assert_eq!(tail_job(&calls,&[job.clone(),job.clone()]),None);
+        assert_eq!(tail_job(&calls,&[done.clone(),done]),None);
+        assert_eq!(tail_job(&calls,&[json!({"isError":true}),job]),None);
+        calls[1].2["detach"] = json!(true);
+        assert_eq!(tail_job(&calls,&results),None);
+        calls[1].2["detach"] = json!(false);
+        calls[0].1 = "read".into();
+        assert_eq!(tail_job(&calls,&results),None);
+    }
 
     #[test]
     fn only_implicit_foreground_advisors_at_end_of_batch_wait_longer() {

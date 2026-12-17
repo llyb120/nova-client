@@ -824,7 +824,14 @@ impl ContextWindow {
         if self.billing_window() == 0 || self.input_budget_exhausted() {
             return false;
         }
-        let used = self.billing_used(&self.prompt_view(canonical));
+        self.should_compact_view(&self.prompt_view(canonical))
+    }
+
+    // Reuse the exact projected input that record_usage anchors. Comparing
+    // a folded request to raw receipts would trigger compaction too early.
+    pub(super) fn should_compact_view(&self, messages: &[Value]) -> bool {
+        if self.billing_window() == 0 || self.input_budget_exhausted() { return false; }
+        let used = self.billing_used(messages);
         if self.acp_enabled {
             return used >= self.acp_emergency_tokens();
         }

@@ -4,6 +4,7 @@ mod engine;
 pub(crate) mod monitor;
 mod learn;
 mod scheduler;
+pub(super) use scheduler::await_chain_tail;
 mod search;
 pub(super) use learn::projection::EvidenceView;
 

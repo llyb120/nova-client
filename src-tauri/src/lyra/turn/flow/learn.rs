@@ -4,6 +4,7 @@ pub(super) mod source;
 pub(super) mod projection;
 mod store;
 mod trace;
+mod follow;
 mod trial;
 
 use super::*;
@@ -99,6 +100,7 @@ pub(super) struct Lesson {
     replaying: bool,
     survey: source::Survey,
     trace: trace::Trace,
+    follow: follow::Follow,
 }
 
 // Fuse consecutive single-step reads only when they cover the requested
@@ -173,6 +175,9 @@ impl Lesson {
     // Keep the boundaries of successful batches across all tool families.
     pub(super) fn group(&mut self, s: &Session, leaves: &[Call], results: &[Value]) {
         self.trace.observe(s, leaves, results);
+        if !self.trace.active() && !self.replaying {
+            self.follow.observe(s,leaves,results,self.task.files.is_empty());
+        }
         if self.groups.len() >= 8 { return; }
         let names: Vec<_> = leaves.iter().zip(results)
             .filter(|(leaf,result)| tool_succeeded(&leaf.1,result))
@@ -250,6 +255,7 @@ impl State {
         }).await else { return false };
         if !ready(s) { return false; }
         let mut lesson = Lesson {
+            follow: follow::Follow::default(),
             trace: trace::Trace::new(s, &task, found.as_ref()
                 .filter(|(_, matched)| *matched).and_then(|(entry, _)| entry.trace.as_ref())),
             book, task, prior: None, replay: None, steps: vec![],
