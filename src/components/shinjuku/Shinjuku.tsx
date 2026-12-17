@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, Show, untrack } from "solid-js";
 import { modelChoices, resolveAvailableModel, sceneModel, state } from "../../store";
-import { mountDuo, type Phase } from "./playback";
+import type { mountDuo, Phase } from "./playback";
 import { teamFor, teams } from "./teams";
 import { Signature } from "./Signature";
 import "./stage.css";
@@ -38,18 +38,16 @@ export default function Shinjuku(props: Props) {
     const { agentKind, model } = target();
     const value = model || resolveAvailableModel(agentKind, "", source());
     const name = modelChoices(agentKind, source()).find((m) => m.value === value)?.name;
-    return teamFor(value, name, agentKind);
+    return teamFor(value, name, agentKind) ?? teams[0];
   });
-  const team = () => selected() ?? teams[0];
 
   let base!: HTMLCanvasElement, overlay!: HTMLCanvasElement;
   let player: ReturnType<typeof mountDuo> | undefined;
-  const scene = createMemo(() => ({ group: team(), thread: props.thread }));
+  const scene = createMemo(() => ({ group: selected(), thread: props.thread }));
   const [status, setStatus] = createSignal<{ scene: ReturnType<typeof scene>; phase: Phase }>();
-  const phase = () => {
-    const current = status();
-    return current?.scene === scene() ? current.phase : "loading";
-  };
+  // 旧画面与标题一起保留，直至新模型的第一帧已经画好。
+  const team = () => status()?.scene.group ?? scene().group;
+  const phase = () => status()?.phase ?? "loading";
   const playing = () => phase() === "playing";
   const focused = () => props.focused !== false;
   let previousThread: string | undefined;
@@ -58,17 +56,28 @@ export default function Shinjuku(props: Props) {
     // 进入会话直接显示双人待机，避免打开历史或从首页发送时重复演出。
     const enter = !chat || previousThread === thread;
     previousThread = thread;
-    player = mountDuo(
-      group,
-      chat,
-      base,
-      overlay,
-      (phase) => setStatus({ scene: current, phase }),
-      enter,
-      untrack(focused),
-    );
-    return () => player?.dispose();
+    // 布局同步挂载。仅在主题启用时加载绘制代码和素材索引。
+    let disposed = false;
+    void import("./playback").then(({ mountDuo }) => {
+      if (disposed) return;
+      player = mountDuo(
+        group, chat, base, overlay,
+        (phase) => setStatus({ scene: current, phase }),
+        enter, untrack(focused),
+      );
+    }).catch((error) => {
+      if (disposed) return;
+      console.warn("算力回战加载失败", error);
+      setStatus({ scene: current, phase: "error" });
+    });
+    return () => {
+      disposed = true;
+      player?.dispose();
+      player = undefined;
+    };
   });
+  // 同宽的会话横幅也可能因角色切换而改变取景位置。
+  createEffect(status, () => player?.layout());
   createEffect(focused, (active) => player?.focus(active));
 
   return (

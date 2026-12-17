@@ -4,7 +4,7 @@
   font-display: swap;
 }
 
-/* 模块异步加载后样式表可能常驻，所有页面规则仍需受当前主题约束。 */
+/* 主题布局与组件同步挂载，所有页面规则仅在主题启用时生效。 */
 :root[data-theme="shinjuku"] {
   :is(.home, .chat) {
     &:has(.sj-stage[data-team="deepseek"]) { --accent: #5de1ff; --sj-deep: #0d81bb; }
@@ -49,11 +49,9 @@
     top: 0;
     right: 0;
     height: 100%;
-    mask-image: url("./ink.svg"), linear-gradient(90deg, #0001, #0009 14%, black 30%);
-    mask-composite: intersect;
+    /* 在 CPU 画布内绘制边缘，避免 WebView2 为动态画布建立遮罩渲染层。 */
     canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   }
-  .sj-stage[data-phase="loading"] .sj-picture { visibility: hidden; }
   .sj-stage::before {
     position: absolute;
     inset: 0;
@@ -82,7 +80,6 @@
     height: var(--sj-height);
     .sj-picture {
       width: min(78cqw, var(--sj-height) * 1.5);
-      mask-size: 100% 100%;
     }
     .sj-caption {
       flex-direction: column;
@@ -314,7 +311,6 @@
     &[data-team="minimax"] { --sj-focus: 5%; }
     &[data-phase="playing"] .sj-picture {
       width: min(45%, 2.38 * var(--sj-banner));
-      mask-image: linear-gradient(90deg, transparent, black 21%);
       canvas { object-position: 50% 34%; }
     }
     &::after { background: linear-gradient(0deg, var(--bg), transparent 26%); }
@@ -403,7 +399,7 @@
   }
   @container sj-home (width < 465px) {
     .home .sj-stage { --sj-height: 71cqw; }
-    .home .sj-stage .sj-picture { width: 100%; mask-image: linear-gradient(0deg,transparent,black 22%); }
+    .home .sj-stage .sj-picture { width: 100%; --sj-bottom-fade: 1; }
     .home .sj-stage .sj-caption { justify-content: flex-end; padding-bottom: 4cqw; }
     .home .sj-brand { display: none; }
     .home .sj-pair { display: none; }
