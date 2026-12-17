@@ -25,6 +25,15 @@ const rand = (i: number) => {
   const n = Math.sin(74.113 * i + 7.2) * 16427.5;
   return n - Math.floor(n);
 };
+// 粒子的起点、方向和速度只由序号决定，六组共用，逐帧只更新位置和亮度。
+const motes = Array.from({ length: 65 }, (_, index) => {
+  const i = index + 1;
+  return { i, q: rand(i + 588), x0: rand(13 * i) * W, y0: rand(i + 10) * 730 };
+});
+const rays = Array.from({ length: 68 }, (_, i) => {
+  const angle = rand(i) * 2 * PI;
+  return { i, vel: rand(i * 4 + 90), phase: rand(i * 11), dx: cos(angle), dy: sin(angle) };
+});
 const clamp = (v: number) => Math.min(1, Math.max(0, v));
 const ease = (v: number) => {
   const x = clamp(v);
@@ -61,19 +70,25 @@ const locks = [
   [653, 119, 774, 183, 708, 229, 834, 203, "#f9ceff"],
 ] as const;
 
+type Surface = HTMLCanvasElement | OffscreenCanvas;
+type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+type ImageSource = HTMLImageElement | ImageBitmap;
+
 // 待机只重绘透明特效层。聊天栏使用小画布，出招时才切回原版画幅。
 export function createPainter(
   team: Team,
-  base: HTMLCanvasElement,
-  overlay: HTMLCanvasElement,
+  base: Surface,
+  overlay: Surface,
   compact: boolean,
 ) {
   const k = teams.indexOf(team),
     tone = team.tone;
-  const B = base.getContext("2d", { alpha: false })!,
-    fx = overlay.getContext("2d")!;
+  const B = base.getContext("2d", { willReadFrequently: true })!,
+    fx = overlay.getContext("2d", { willReadFrequently: true })!;
   let C = fx;
-  function size(ctx: CanvasRenderingContext2D, w: number, quality: ImageSmoothingQuality) {
+  let held: Context | undefined;
+  let cellIndex = -1;
+  function size(ctx: Context, w: number, quality: ImageSmoothingQuality) {
     const cv = ctx.canvas;
     if (cv.width !== w || cv.height !== w / 1.5) {
       cv.width = w;
@@ -83,7 +98,7 @@ export function createPainter(
     ctx.imageSmoothingQuality = quality;
   }
   size(fx, compact ? 450 : 1080, "medium");
-  function pose(img: HTMLImageElement) {
+  function pose(img: ImageSource) {
     const full = k === 1 || k === 2;
     size(B, compact ? 540 : full ? 1536 : 1086, "high");
     if (full) B.drawImage(img, 0, 0, W, H);
@@ -96,6 +111,8 @@ export function createPainter(
         a = w / 1.5;
       B.drawImage(img, (img.width - w) / 2, y + (h - a) / 2, w, a, 0, 0, W, H);
     }
+    held = undefined;
+    cellIndex = -1;
     C = fx;
     fx.clearRect(0, 0, W, H);
   }
@@ -140,11 +157,10 @@ export function createPainter(
   function dust(now: number) {
     C.save();
     C.globalCompositeOperation = "lighter";
-    for (let i = 1; i <= 65; i++) {
-      const q = rand(i + 588),
-        x = rand(13 * i) * W + 15 * sin(now * (q + 1) + i),
-        y = 620 - ((rand(i + 10) * 730 + now * (22 + q * 65) * (k === 0 ? -5 : 1) + 73000) % 730);
-      let a = (0.18 + 0.48 * q) * (0.6 + 0.4 * sin(i + 4 * now));
+    for (const { i, q, x0, y0 } of motes) {
+      const x = x0 + 15 * sin(now * (q + 1) + i),
+        y = 620 - ((y0 + now * (22 + q * 65) * (k === 0 ? -5 : 1) + 73000) % 730);
+      const a = (0.18 + 0.48 * q) * (0.6 + 0.4 * sin(i + 4 * now));
       C.globalAlpha = a;
       if (!k) line(x, y, x - 1.4, y + 12 * q, tone, q + 0.2);
       else {
@@ -420,16 +436,9 @@ export function createPainter(
     C.restore();
   }
 
-  function cinema(el: number, sheets: HTMLImageElement[]) {
-    const times = exposures[k],
-      length = times.length - 1;
-    let j = length - 1;
-    while (j > 0 && el < times[j]) j--;
-    if (C !== B) {
-      fx.clearRect(0, 0, W, H);
-      size(B, 1086, "medium");
-      C = B;
-    }
+  // 同一格通常会停留数次刷新。只在换格时裁切、缩放分镜并绘制上下渐变，
+  // 后续直接复制等尺寸底图。所有动态效果仍按原时间在底图上叠加。
+  function background(j: number, sheets: ImageSource[]) {
     if (k === 0) {
       // DeepSeek 保留两张 4×4 原始分镜和居中裁幅。
       const i = j % 16,
@@ -459,16 +468,43 @@ export function createPainter(
     }
     fade(0, 98, "#02081187", "#09091400");
     fade(470, 130, "#02061100", "#01030c99");
+  }
+
+  function cinema(el: number, sheets: ImageSource[]) {
+    const times = exposures[k],
+      length = times.length - 1;
+    let j = length - 1;
+    while (j > 0 && el < times[j]) j--;
+    if (C !== B) {
+      fx.clearRect(0, 0, W, H);
+      size(B, 1086, "medium");
+      C = B;
+    }
+    if (!held) {
+      const buffer = typeof document === "undefined"
+        ? new OffscreenCanvas(B.canvas.width, B.canvas.height)
+        : document.createElement("canvas");
+      held = buffer.getContext("2d", { alpha: false, willReadFrequently: true })!;
+      size(held, B.canvas.width, "medium");
+    }
+    if (cellIndex !== j) {
+      C = held;
+      background(j, sheets);
+      C = B;
+      cellIndex = j;
+    }
+    B.save();
+    B.resetTransform();
+    B.drawImage(held.canvas, 0, 0);
+    B.restore();
     const pulse = el - times[length - 2],
       unit = el - times[j];
     C.save();
     C.globalCompositeOperation = "lighter";
-    for (let i = 0; i < 68; i++) {
-      const angle = rand(i) * 2 * PI,
-        vel = rand(i * 4 + 90),
-        r = (((el + 0.8) * (0.6 + vel * 1.3) + rand(i * 11)) % 1) ** 2;
-      const x = cos(angle) * r * 710,
-        y = sin(angle) * r * 510,
+    for (const { i, vel, phase, dx, dy } of rays) {
+      const r = (((el + 0.8) * (0.6 + vel * 1.3) + phase) % 1) ** 2;
+      const x = dx * r * 710,
+        y = dy * r * 510,
         stretch = 1 + (j % 16 > 7 ? 0.19 : 0.05) * vel;
       C.globalAlpha = clamp(r * 1.9) * (0.13 + vel * 0.45);
       line(X + x, 279 + y, X + x * stretch, 279 + y * stretch, i % 3 ? tone : "#fff", vel * 1.7 + 0.4);

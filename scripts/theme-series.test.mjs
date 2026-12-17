@@ -922,12 +922,24 @@ try {
   const stage = page.locator('.sj-stage');
   const phase = (family, value) => page.locator(`.sj-stage[data-team="${family}"][data-phase="${value}"]`).waitFor();
   await phase('deepseek','playing');
+  assert.ok(page.workers().some(w => w.url().includes('shinjuku/stage.worker')));
   // 画面只读。唯一的切换入口是 Nova 输入框的原生模型菜单。
   const checkArtwork = async () => {
     assert.equal(await stage.locator('button, input, [role="switch"], [tabindex]').count(), 0);
     assert.equal(await stage.evaluate(el => getComputedStyle(el).pointerEvents), 'none');
     const picture = await stage.locator('.sj-picture').boundingBox();
     assert.ok(picture.width > 100 && picture.height > 50);
+    // WebView2 闪屏回归：动态画布走 CPU，外层不建立 CSS 遮罩渲染层。
+    assert.ok(await stage.evaluate(el => {
+      const [base, fx] = el.querySelectorAll('canvas');
+      const visible = [el, base.parentElement, base, fx].every(node => {
+        const style = getComputedStyle(node);
+        return style.maskImage === 'none' && style.visibility === 'visible';
+      });
+      const cpu = [base, fx].every(c => c.getContext('2d').getContextAttributes().willReadFrequently);
+      const alpha = base.getContext('2d').getImageData(base.width / 2, base.height / 2, 1, 1).data[3];
+      return visible && cpu && alpha === 255;
+    }));
   };
   const pick = async (name) => {
     await page.locator('.home-composer .sel.wide button.pill').click();
@@ -939,7 +951,24 @@ try {
   await shot('shinjuku-home');
   const colors = new Set();
   for (const [index, family] of families.entries()) {
-    if (index) {
+    if (index === 1) {
+      // 延迟新分镜，确保上一帧和标题始终可见，直到新画面准备好。
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      await page.route('**/claude-close.webp', async route => {
+        await gate;
+        await route.continue();
+      }, { times: 1 });
+      try {
+        await Promise.all([page.waitForRequest('**/claude-close.webp'), pick('Claude')]);
+        assert.equal(await stage.getAttribute('data-team'), 'deepseek');
+        await checkArtwork();
+      } finally {
+        release();
+      }
+      await phase(family,'playing');
+      await checkArtwork();
+    } else if (index) {
       await pick(['DeepSeek','Claude','GPT','千问','MiniMax','Gemini'][index]);
       await phase(family,'playing');
     }
@@ -1005,8 +1034,14 @@ try {
   const paneColor = id => page.locator('.chat[data-pane-thread-id="'+id+'"]').evaluate(el => getComputedStyle(el).getPropertyValue('--accent'));
   const right = await paneColor('id1');
   assert.notEqual(await paneColor('id0'), right);
-  await page.evaluate(() => window.test.setState(s => {s.model='qwen3.6-plus';}));
+  // 禁用 Worker 后，分屏会话仍能走同一时间轴并完整出招。
+  await page.evaluate(() => {
+    window.savedWorker = window.Worker;
+    window.Worker = undefined;
+    window.test.setState(s => {s.model='qwen3.6-plus';});
+  });
   await phase('qwen','playing');
+  await page.evaluate(() => { window.Worker = window.savedWorker; delete window.savedWorker; });
   assert.equal(await paneColor('id1'),right);
   await page.evaluate(() => window.test.setSplit(false));
   await page.locator('.chat[data-pane-thread-id="id1"]').waitFor({state:'detached'});
