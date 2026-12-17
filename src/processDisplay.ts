@@ -198,7 +198,7 @@ export function processSummary(items: ProcessItem[]): string {
   return (actions.join("、") || "分析思路") + (failed ? `（${failed} 项失败）` : "") + targets;
 }
 
-export function processLiveLines(items: ProcessItem[], wrap = (text: string) => text.split("\n")): string[] {
+export function processLiveLines(items: ProcessItem[], wrap?: (text: string) => string[]): string[] {
   let lines: string[] = [];
   for (let i = items.length - 1; i >= 0 && lines.length < 2; i--) {
     const item = items[i];
@@ -209,7 +209,18 @@ export function processLiveLines(items: ProcessItem[], wrap = (text: string) => 
     const title = item.type === "tool" ? (item.title || item.kind).replace(/\s+/g, " ").trim() : "";
     const text = item.type === "thought" ? item.text.trimEnd() || "思考中…"
       : `${status} · ${title}${target && !title.includes(target) ? ` · ${target}` : ""}`;
-    lines = [...wrap(text).filter(line => line.trim()).slice(-(2 - lines.length)), ...lines];
+    if (wrap) {
+      lines = [...wrap(text).filter(line => line.trim()).slice(-(2 - lines.length)), ...lines];
+      continue;
+    }
+    // The HTML preview wraps natively. Read from the end instead of splitting the
+    // whole accumulated thought into temporary strings on every stream update.
+    for (let end = text.length; end > 0 && lines.length < 2;) {
+      const start = text.lastIndexOf("\n", end - 1) + 1;
+      const line = text.slice(start, end);
+      if (line.trim()) lines.unshift(line);
+      end = start - 1;
+    }
   }
   return lines;
 }

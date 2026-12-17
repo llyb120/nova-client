@@ -242,6 +242,16 @@ function HtmlUser(props: DetailProps & { item: UserItem; running: boolean; readO
   }>{notice => <div class="ht-system" data-level="background" data-item-id={props.item.id}>{notice()}</div>}</Show>;
 }
 
+// Only two wrapped lines are visible. Drop old text in blocks so wrapping stays
+// stable between appends. The title and the expanded thought keep the full text.
+function previewTail(line: string): string {
+  const block = 512;
+  let start = (Math.floor(line.length / block) - 2) * block;
+  if (start <= 0) return line;
+  if (/[\uDC00-\uDFFF]/.test(line[start])) start--;
+  return line.slice(start);
+}
+
 function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
   // Key by primitive IDs, not processSegments' freshly allocated objects. New deltas retain DOM/focus/scroll.
   const segments = createMemo(() => new Map(processSegments(props.items).map(segment => [segment.id, segment])));
@@ -251,7 +261,7 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
     const items = () => (segment() as Extract<ProcessSegment, { type: "process" }>).items;
     const live = () => props.live && id === ids().at(-1);
     const key = () => `process-${id}`;
-    const lines = () => live() ? processLiveLines(items()) : [processSummary(items())];
+    const lines = createMemo(() => live() ? processLiveLines(items()) : [processSummary(items())]);
     return <Show when={segment().type === "process"} fallback={
       <HtmlItem item={(segment() as Extract<ProcessSegment, { type: "item" }>).item} active={props.live && id === props.items.at(-1)?.id}
         threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />
@@ -265,8 +275,8 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
             {/* At most two source lines suffice: wrap natively, bottom-align and clip to the last two visual lines.
                 Keep the chevron out of line measurement, like Canvas's width-40 text + trailing icon. */}
             <span class="ht-live-preview" title={lines().join("\n")}>
-              <span class="ht-live-lines"><For each={lines()}>{(line, index) => <span class="ht-live-line">{line}
-                <Show when={index() === lines().length - 1}><span class="ht-live-chevron"><IconChevron size={12} open={isExpanded(key(), false, props.threadId)} /></span></Show>
+              <span class="ht-live-lines"><For keyed={false} each={lines()}>{(line, index) => <span class="ht-live-line">{previewTail(line())}
+                <Show when={index === lines().length - 1}><span class="ht-live-chevron"><IconChevron size={12} open={isExpanded(key(), false, props.threadId)} /></span></Show>
               </span>}</For></span>
             </span>
           </Show>
@@ -280,8 +290,8 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
 }
 
 function HtmlItems(props: DetailProps & { items: Item[] }) {
-  const items = createMemo(() => new Map(props.items.map(item => [item.id, item])));
-  return <For each={[...items().keys()]}>{id => <HtmlItem item={items().get(id)!} active={false}
+  // Key by ID, with a separate accessor per row: a streaming sibling must not invalidate every tool icon.
+  return <For each={props.items} keyed={item => item.id}>{item => <HtmlItem item={item()} active={false}
     threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />}</For>;
 }
 
