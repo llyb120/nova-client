@@ -5795,6 +5795,11 @@ pub fn run() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
 
+    // Nova 不消费 tao 的 DeviceEvent。避免前台拖动时 UI 线程为每个原始鼠标包
+    // 额外处理 WM_INPUT 和内部重绘。仅在 setup 前设置，Meteor 随后自行注册键盘。
+    #[cfg(windows)]
+    let builder = builder.device_event_filter(tauri::DeviceEventFilter::Always);
+
     builder
         .setup(move |app| {
             #[cfg(windows)]
