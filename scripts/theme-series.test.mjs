@@ -597,9 +597,22 @@ try {
     };
     // Points just outside either edge of the blade, shaft and rear grip.
     const probes = [[525,678],[577,786],[895,526],[926,589],[1321,327],[1346,377],[1582,200],[1606,251]];
+    // Equal distances from the blade. Count the warm flame cores separately
+    // from the red aura, blue rain and white glints over the whole cycle.
+    const warmPixels = (x,y) => {
+      const block = ctx.getImageData(x-24,y-24,48,48).data;
+      let count = 0;
+      for (let i=0;i<block.length;i+=4) {
+        if (block[i+3] > 80 && block[i+1] > block[i+2]+10) count++;
+      }
+      return count;
+    };
+    let above = 0, below = 0;
     const aura = [0,2.4,3.5,4.06,6.8,8.4].map(t => {
       ctx.clearRect(0,0,1672,941);
       idle(t);
+      above += warmPixels(552,621);
+      below += warmPixels(639,800);
       return probes.map(([x,y]) => {
         const block = ctx.getImageData(x-8,y-8,16,16).data;
         let sum = 0;
@@ -608,7 +621,7 @@ try {
       });
     });
     return {
-      aura,
+      aura, above, below,
       iris: sample(intro,1.61,640,402),
       repeat: sample(intro,10.01,640,402),
       resume: sample(idle,1.61,640,402),
@@ -620,6 +633,7 @@ try {
   assert.ok(light.iris > 125 && light.repeat < 50 && light.resume < 50, 'One close-up: ' + JSON.stringify(light));
   assert.ok(light.tip > light.rest + 60 && light.sky < 50, 'Localised spear light: ' + JSON.stringify(light));
   assert.ok(light.aura.flat().every(level => level > 15), 'Continuous aura: ' + JSON.stringify(light.aura));
+  assert.ok(light.above > light.below + 100, 'Flames should rise above the blade: ' + JSON.stringify(light));
   assert.ok(light.aura[2].some((level,i) => Math.abs(level - light.aura[3][i]) > 20),
     'The aura must move while the rain and charge level are held');
   for (const [width,height] of [[425,710],[640,470],[800,950],[1060,930],[1440,900]]) {
