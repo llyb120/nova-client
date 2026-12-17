@@ -19,28 +19,77 @@ const knot = new Path2D(
   "M160 0 Q206 1 234 11 Q283 25 331 0 T428 0 T525 0 Q575 -22 622 0",
 );
 
-// Asymmetric hooked trails in weapon coordinates. The upper one breaks off
-// before it could cover the eyes. The lower one follows the wet ground.
-const thorns = new Path2D(
-  "M5 0 Q91 -58 189 -75 Q285 -96 345 -153 L322 -123 C416 -212 521 -94 706 -247 " +
-  "Q619 -165 537 -159 L591 -156 C439 -166 368 -90 265 -73 L282 -85 Q122 -69 5 0Z " +
-  "M301 -100 Q373 -123 401 -229 L391 -173 Q451 -267 561 -278 Q444 -252 397 -151Z " +
-  "M22 0 C202 58 255 130 426 115 L403 129 Q525 130 615 91 Q554 134 481 142 " +
-  "L528 147 C379 144 232 118 142 57 Q66 23 22 0Z " +
-  "M493 133 C617 97 704 192 800 149 L779 165 Q899 166 1033 79 " +
-  "Q901 193 701 174 L753 162 Q669 162 596 137 Q556 124 493 133Z " +
-  "M681 8 Q804 -88 900 -48 L869 -49 Q932 -31 1022 -68 Q953 -16 858 -42 Q785 -62 681 8Z",
-);
-const veins = new Path2D(
-  "M15 -9 Q150 -62 245 -79 L258 -85 L260 -83 L293 -96 Q333 -107 381 -147 " +
-  "L388 -164 L394 -162 Q415 -213 475 -245 L509 -267 M384 -152 Q470 -177 523 -157 L589 -185 " +
-  "M67 20 L161 64 Q280 123 387 120 L438 129 L467 124 L484 131 L508 123 Q558 101 628 141 " +
-  "L681 160 L711 155 Q849 198 984 109 M704 0 Q792 -58 853 -43 L875 -39 Q925 -25 983 -55",
-);
 const cycle = 8.4;
 function smooth(t: number, from: number, to: number) {
   const x = min(1, max(0, (t - from) / (to - from)));
   return x * x * (3 - 2 * x);
+}
+
+// A small tile of repeatable, smoothly interpolated noise.
+const grain = Float32Array.from({ length: 4096 }, (_, i) => fract(sin(i * 12.9898) * 43758.5453) - .5);
+function noise(x: number, y: number) {
+  const i = Math.floor(x), j = Math.floor(y);
+  const left = i & 63, right = (i + 1) & 63, top = (j & 63) * 64, bottom = ((j + 1) & 63) * 64;
+  const u = x - i, v = y - j;
+  const a = u * u * (3 - 2 * u), b = v * v * (3 - 2 * v);
+  const lo = grain[top + left] * (1 - a) + grain[top + right] * a;
+  const hi = grain[bottom + left] * (1 - a) + grain[bottom + right] * a;
+  return lo + (hi - lo) * b;
+}
+
+// Work in a narrow strip around the spear. The field and all its buffers
+// stay the same size on a Retina / 4K display as in a small window.
+function createAura() {
+  const strip = document.createElement("canvas");
+  const w = strip.width = 560, h = strip.height = 144;
+  const c = strip.getContext("2d", { willReadFrequently: true })!;
+  const pixels = c.createImageData(w, h);
+  const data = pixels.data;
+  const columns = Array.from({ length: w }, (_, i) => {
+    const x = 3 * (i + .5);
+    const radius = x < 650 ? min(x * .132, 46, 17 + (650 - x) * .24) : 17 - .008 * (x - 650);
+    // The outer plume clears the chin, the open hand and the rear fist.
+    const size = (75 + 39 * smooth(x, 820, 430)) * (.1 + .9 * smooth(x, 0, 285));
+    const grip = smooth(x, 0, 68) * smooth(x, 1650, 1590) * smooth(Math.abs(x - 1438), 28, 73);
+    const upper = size * (.55 + .45 * smooth(x, 180, 415)) * (1 - .96 * pulse(x, 1117, 130));
+    const lower = size * .85 * (1 - .91 * pulse(x, 931, 95));
+    return { x, radius, upper, lower, grip, palm: grip * smooth(Math.abs(x - 933), 16, 50) };
+  });
+
+  return (ctx: Context, seconds: number, strength: number) => {
+    const amplitude = .95 + .47 * strength + .055 * sin(5.2 * seconds);
+    data.fill(0);
+    for (let i = 0; i < w; i++) {
+      const { x, radius, upper, lower, grip, palm } = columns[i];
+      if (!grip) continue;
+      for (let j = 0; j < h; j++) {
+        const y = (j + .5 - h / 2) * 3;
+        const d = Math.abs(y) - radius;
+        const span = amplitude * (y < 0 ? upper : lower);
+        if (d < -4 || d > span * 1.6) continue;
+        // Two streams leave the metal, curl back along the shaft, then thin
+        // into sharp tongues. The rain can stop without freezing the aura.
+        const u = (x - .56 * d) / 41 + 2.32 * seconds + (y < 0 ? 0 : 30);
+        const v = d / 88 - 1.82 * seconds;
+        const curl = noise(u * .52, v * .84);
+        const body = noise(u + curl * 1.84, v + curl * .46);
+        const fringe = noise(2.7 * u + curl * 3 + body * 1.6, v * 2.05);
+        const density = .55 - d / span + (.37 * curl + 1.02 * body + .57 * fringe) * min(1, .29 + d / 24);
+        if (density < -.3) continue;
+        const core = smooth(density, .48, .88);
+        const rim = smooth(Math.abs(density - .24), .16, 0) * smooth(curl + .4 * fringe, -.44, .16);
+        const mask = smooth(d, -4, 5) * (y < 0 ? grip : palm);
+        const k = (j * w + i) * 4;
+        data[k] = 255;
+        data[k + 1] = 2 + 65 * core + 64 * rim;
+        data[k + 2] = 36 + 66 * core + 36 * rim;
+        data[k + 3] = mask * (35 * smooth(density, -.3, .15) + 60 * smooth(density, 0, .24)
+          + 58 * core + 62 * rim);
+      }
+    }
+    c.putImageData(pixels, 0, 0);
+    ctx.drawImage(strip, 0, -216, 1680, 432);
+  };
 }
 
 // Integrate the deceleration and release so each drop resumes where it stopped.
@@ -74,6 +123,7 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
     await gaze.decode().catch(() => {});
   }
   const glow = corona(false), halo = corona(true);
+  const aura = createAura();
   function light(x: number, y: number, rx: number, ry: number, alpha: number, angle = 0, sprite = glow) {
     ctx.save();
     ctx.translate(x, y);
@@ -167,64 +217,35 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
     ctx.globalAlpha = 1;
   }
 
-  function trails(time: number, strength: number, pinch: number) {
-    const spread = (.41 + .59 * strength) * (1 - .94 * pinch);
-    const flicker = sin(5 * time) * .06 + sin(11 * time) * .024;
-    ctx.save();
-    ctx.scale(1, spread * (1 + flicker));
-    const front = 1060 - fract(time * .97) * 1660;
-    const ink = ctx.createLinearGradient(front, 0, front + 570, 0);
-    ink.addColorStop(0, "#b300228a");
-    ink.addColorStop(.34, "#ff003d");
-    ink.addColorStop(.43, "#ffc7bd");
-    ink.addColorStop(.6, "#fa0028");
-    ink.addColorStop(1, "#ba002567");
-    const opacity = (.17 + .77 * strength) * (1 - pinch);
-    ctx.fillStyle = ink;
-    ctx.globalAlpha = opacity;
-    ctx.fill(thorns);
-    light(391, -155, 205, 56, opacity * .72, -.33, halo);
-    light(279, 101, 155, 49, opacity * .65, .26, halo);
-    light(783, 156, 184, 51, opacity * .66, -.26, halo);
-    // Splinters of light travel toward the point, not out of the screen.
-    ctx.lineDashOffset = 1060 * time;
-    ctx.setLineDash([93, 6, 12, 27, 49, 112, 4, 64]);
-    energy(veins, 1.96, opacity, "#ff7e8b");
-    ctx.restore();
-  }
-
-  // Draw the hot core along the engraved knot, over the ridge, then the tip.
-  function charge(time: number, strength: number, pinch: number, strike: number, front: number) {
+  function charge(seconds: number, strength: number, strike: number) {
     ctx.save();
     ctx.translate(tipX, tipY);
     ctx.rotate(angle);
     ctx.globalCompositeOperation = "lighter";
-    const flow = ctx.createLinearGradient(front - 540, 0, front + 680, 0);
-    flow.addColorStop(0, "#fc002a70");
-    flow.addColorStop(.32, "#ff204e");
-    flow.addColorStop(.44, "#fffaf3");
-    flow.addColorStop(.54, "#ff97aa");
-    flow.addColorStop(1, "#ff01333d");
-    energy(shaft, 1.6 + strength * 1.8, .54 + .42 * strength, flow);
-    energy(knot, 2.7 + strength * 2.5, .5 + .47 * strength, flow);
-    energy(bevel, 1.7 + strength * 1.8, .49 + .48 * strength, flow);
-    light(1240, 0, 165, 38, .18 + .37 * strength);
-    light(900, 0, 125, 50, .14 + .27 * strength);
-    light(660, -19, 80, 38, .27 + .45 * strength);
-    light(382, 0, 422, 156, .22 + .48 * strength, 0, halo);
-    light(1030, 0, 348, 68, .17 + .43 * strength, 0, halo);
-    light(front, 0, 232, 48, strength);
-    light(342, 0, 510, 7, .85 * pinch);
-    trails(time, strength, pinch);
+    aura(ctx, seconds, strength);
+
+    // Preserve the facets of the blade under the corona. Ripples of light
+    // follow the metal on both sides of the two hands, all the way to the butt.
+    const flow = ctx.createLinearGradient(0, 0, 1640, 0);
+    for (let i = 0; i <= 32; i++) {
+      const heat = (.5 + .5 * sin(i * .73 + 6 * seconds)) ** 3;
+      flow.addColorStop(i / 32, `rgba(255,224,210,${.18 + heat * .7})`);
+    }
+    energy(shaft, 1.7 + strength, .65 + .24 * strength, flow);
+    energy(knot, 2.1 + strength, .42 + .35 * strength, flow);
+    energy(bevel, 1.8 + strength, .67 + .26 * strength, flow);
+    light(660, -19, 68, 31, .3 + .4 * strength);
+    light(392, 0, 471, 170, .38 + .23 * strength, 0, halo);
+    light(1095, 0, 658, 86, .29 + .18 * strength, 0, halo);
     ctx.restore();
 
     ctx.globalCompositeOperation = "lighter";
-    light(tipX, tipY, 56 + strike * 135, 40 + strike * 97, .4 + .53 * strike);
-    light(tipX, tipY, 82 + strike * 383, 2 + strike * 6, .41 + strike * .58, -.097);
-    light(tipX + 75, 914, 222, 15, .12 + .67 * strike, -.1);
-    light(706, 846, 428, 32, .11 + .49 * strength, -.118);
-    light(1033, 526, 104, 52, .25 * strength, -.37);
-    light(1202, 370, 92, 52, .17 * strength, -.42);
+    light(tipX, tipY, 53 + strike * 82, 47 + strike * 67, .44 + .51 * strike);
+    light(tipX, tipY, 84 + strike * 190, 2 + strike * 4, .37 + .55 * strike, -.097);
+    light(tipX + 75, 914, 222, 15, .2 + .44 * strike, -.1);
+    light(693, 844, 428, 37, .23 + .41 * strength, -.118, halo);
+    light(1033, 526, 104, 52, .13 + .18 * strength, -.37, halo);
+    light(1202, 370, 92, 52, .09 + .14 * strength, -.42, halo);
   }
 
   return (seconds: number) => {
@@ -235,7 +256,6 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
     const pinch = smooth(t, 3.14, 3.72) * smooth(t, 4.61, 4.21);
     const strike = smooth(t, 3.59, 3.79) * smooth(t, 4.79, 4.25);
     const strength = smooth(t, 1.88, 3.43) * smooth(t, 5.66, 4.3);
-    const front = 1372 * (1 - smooth(t, 2.23, 3.76) + smooth(t, 5.63, 6.85));
     const time = rainTime(seconds, t);
     ctx.save();
     ctx.translate(plane.x, plane.y);
@@ -252,7 +272,7 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
       ctx.globalAlpha = 1;
     }
     ctx.save();
-    charge(time + .96 * strength, strength, pinch, strike, front);
+    charge(seconds, strength, strike);
     ctx.restore();
     if (insert) closeup(t, insert);
     rain(time, still);

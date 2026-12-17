@@ -391,7 +391,7 @@
 }
 @container painting (aspect-ratio > 6/5) or (max-height: 335px) {
   .fate-home[data-scene="lancer"] .fate-poem {
-    height: 81%;
+    height: clamp(69%, 49cqw, 81%);
     width: 36%;
     line-height: 1.55;
   }

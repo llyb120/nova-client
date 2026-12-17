@@ -78,8 +78,8 @@ const servants = {
     key: "lancer", role: "Lancer", name: "库丘林", latin: "Cú Chulainn",
     art: new URL("../../assets/fate/lancer.webp", import.meta.url).href,
     crop: 50, byline: 28, face: "81% 17%",
-    alt: "暴雨中的库丘林俯身蓄势，赤色魔力沿枪身涌向枪尖",
-    poem: "刺穿死棘之枪\n\n枪还未动。\n你的心脏，已经被刺穿了。",
+    alt: "暴雨中的库丘林俯身蓄势，赤色魔力环绕整杆长枪",
+    poem: "刺穿死棘之枪\n\n这种事我已经习惯了。\n因为所谓的英雄啊，\n总是会死在不合情理的命令之下。",
   },
 } as const satisfies Record<Exclude<FateTheme, "fate-saber">, object>;
 

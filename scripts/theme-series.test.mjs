@@ -568,6 +568,8 @@ try {
   assert.equal(await input.inputValue(), '保留草稿');
   await input.fill('');
   assert.match(await page.locator('.fate-verse').textContent(), /刺穿死棘之枪Gáe Bolg/);
+  assert.equal(await page.locator('.fate-verse p').last().textContent(),
+    '这种事我已经习惯了。\n因为所谓的英雄啊，\n总是会死在不合情理的命令之下。');
   const charge = on => page.waitForFunction(enabled => {
     const layer = document.querySelector('.fate-weather');
     const transform = document.querySelector('.fate-film')?.style.transform;
@@ -593,7 +595,20 @@ try {
       const [r,,,a] = ctx.getImageData(x,y,1,1).data;
       return r * a / 255;
     };
+    // Points just outside either edge of the blade, shaft and rear grip.
+    const probes = [[525,678],[577,786],[895,526],[926,589],[1321,327],[1346,377],[1582,200],[1606,251]];
+    const aura = [0,2.4,3.5,4.06,6.8,8.4].map(t => {
+      ctx.clearRect(0,0,1672,941);
+      idle(t);
+      return probes.map(([x,y]) => {
+        const block = ctx.getImageData(x-8,y-8,16,16).data;
+        let sum = 0;
+        for (let i=0;i<block.length;i+=4) sum += block[i] * block[i+3];
+        return Math.round(sum / (256 * 255));
+      });
+    });
     return {
+      aura,
       iris: sample(intro,1.61,640,402),
       repeat: sample(intro,10.01,640,402),
       resume: sample(idle,1.61,640,402),
@@ -604,9 +619,17 @@ try {
   });
   assert.ok(light.iris > 125 && light.repeat < 50 && light.resume < 50, 'One close-up: ' + JSON.stringify(light));
   assert.ok(light.tip > light.rest + 60 && light.sky < 50, 'Localised spear light: ' + JSON.stringify(light));
-  for (const [width,height] of [[640,470],[800,950],[1440,900]]) {
+  assert.ok(light.aura.flat().every(level => level > 15), 'Continuous aura: ' + JSON.stringify(light.aura));
+  assert.ok(light.aura[2].some((level,i) => Math.abs(level - light.aura[3][i]) > 20),
+    'The aura must move while the rain and charge level are held');
+  for (const [width,height] of [[425,710],[640,470],[800,950],[1060,930],[1440,900]]) {
     await page.setViewportSize({width,height});
     await checkActions();
+    assert.ok(await page.locator('.fate-verse p').last().evaluate(el => {
+      const text = el.getBoundingClientRect();
+      const dock = document.querySelector('.home-composer').getBoundingClientRect();
+      return text.left >= 0 && text.right <= innerWidth && text.bottom < dock.top;
+    }), 'Lancer quote above the composer at ' + width);
     assert.ok(await painting.evaluate(el => {
       const frame = el.getBoundingClientRect();
       const dock = document.querySelector('.home-composer').getBoundingClientRect();
