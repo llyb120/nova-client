@@ -762,3 +762,52 @@ async fn implicit_reads_do_not_replay_sensitive_paths_or_side_effects() {
         assert!(!dir.join("out").exists());
     }
 }
+
+#[tokio::test]
+async fn generic_batch_hint_keeps_groups_but_no_data_and_never_repeats_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let mut s = learning_session(dir);
+    let mut flow = State::default();
+    let q = "汇总当前排期并创建交接文档";
+    assert!(!begin(&mut flow,&mut s,q).await);
+    std::fs::write(dir.join("schedule.txt"),"Tuesday").unwrap();
+    let mut ops = [
+        ("a".into(),"context_budget".into(),json!({})),
+        ("b".into(),"read".into(),json!({"path":"schedule.txt"})),
+        ("c".into(),"write".into(),json!({"path":"note.txt","content":"HANDOFF-PRIVATE"})),
+    ];
+    let (results,_) = flow.dispatch(&mut s,&mut ops,&mut |_|{}).await;
+    assert!(results.iter().all(|r|r["isError"]==false),"{results:?}");
+    teach(&mut flow,&mut s,"done").await;
+    std::fs::remove_file(dir.join("note.txt")).unwrap();
+    let mut next = learning_session(dir);
+    assert!(!begin(&mut State::default(),&mut next,q).await);
+    let data = text_content(&next.history.items().last().unwrap()["content"]);
+    assert!(data.contains("context_budget + read + write"),"{data}");
+    assert!(!data.contains("note.txt") && !data.contains("HANDOFF-PRIVATE"));
+    assert!(!dir.join("note.txt").exists());
+}
+
+#[tokio::test]
+async fn wide_native_batches_keep_the_parallel_cap_and_each_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = session(root.path());
+    let mut ops = vec![];
+    for i in 0..19 {
+        let file = format!("data-{i}.csv");
+        std::fs::write(root.path().join(&file),format!("{i}")).unwrap();
+        ops.push((i.to_string(),"read".to_string(),json!({"path":file})));
+    }
+    let mut groups = vec![];
+    let mut state = State::default();
+    let (results,_) = state.dispatch(&mut s,&mut ops,&mut |e| {
+        if let TurnEvent::ToolParallel {ids} = e { groups.push(ids.len()); }
+    }).await;
+    assert_eq!(groups, vec![8,8,3]);
+    assert_eq!(results.len(),19);
+    for (i,result) in results.iter().enumerate() {
+        assert_eq!(result["toolCallId"],i.to_string());
+        assert_eq!(text_content(&result["content"]),format!("1|{i}"));
+    }
+}

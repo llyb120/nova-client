@@ -1,5 +1,5 @@
-//! Flow is the only model-facing entry when enabled. There is no fallback
-//! to legacy calls, including partial streams or mixed batches.
+//! Flow dispatches native requests, packed calls and scripts. The model can
+//! use the original tool schemas without entering the legacy scheduler.
 use super::*;
 use super::super::{append_table_guidance, call_tool, execute_checked, note_project_hit};
 use futures_util::future::join_all;
@@ -19,8 +19,8 @@ fn complete(
     finish(id, name, outcome, on_event)
 }
 
-// A model turn may include many independent requests. Only native reads
-// and repository searches can overlap. Commands and mutations remain barriers.
+// A model turn may include many independent requests. Only checked
+// observations can overlap. Commands and mutations remain barriers.
 fn concurrent(call: &Call) -> bool {
     (matches!(call.1.as_str(), "read" | "polaris" | "context_budget" | "list_windows")
         || (super::super::is_speculative_readonly(&call.1,&call.2)
@@ -182,6 +182,7 @@ impl State {
                     json!({"calls":leaves.len(),"packed":packed,"prefetch":leaves.iter().all(|c|c.0.starts_with("learn_"))}));
             }
             if let Some(lesson) = &mut self.lesson {
+                lesson.group(leaves, &results);
                 for (leaf, result) in leaves.iter().zip(&results) { lesson.native(s, leaf, result); }
             }
             if !packed {

@@ -128,9 +128,9 @@ impl Survey {
                 let symbol = &cap[1];
                 let cited = words.contains(symbol);
                 let targeted = contains(ranges, index+1);
-                if (!cited && !(named && targeted)) || sensitive(symbol) { continue; }
-                let score = 8 * cited as usize + 4 * targeted as usize + 2 * named as usize
-                    + usize::from(symbol.contains('_'));
+                if !cited || sensitive(symbol) { continue; }
+                let score = 8 + 4 * targeted as usize + 3 * named as usize
+                    + usize::from(symbol.contains('_')) + usize::from(symbol.len() >= 9);
                 hits.push((score, Place { path:path.to_owned(), symbol:symbol.into(),
                     line:index+1, limit:54, digest:digest.clone() }));
             }
@@ -148,7 +148,8 @@ impl Survey {
         let mut places: Vec<Place> = vec![];
         for (_,place) in hits {
             if places.iter().filter(|p|p.path == place.path).count() >= 4
-                || places.iter().any(|p|p.path == place.path && p.line.abs_diff(place.line) < 28) { continue; }
+                || places.iter().any(|p|p.path == place.path && p.line <= place.line
+                    && place.line-p.line < p.limit.min(28)) { continue; }
             places.push(place);
             if places.len() >= MAX_PLACES { break; }
         }
@@ -182,17 +183,13 @@ fn scan(cwd: &Path, files: &Ranges, mut visit: impl FnMut(&str,&str,&[(usize,usi
 // after a change. Missing or ambiguous symbols require fresh investigation.
 pub(super) fn plan(cwd: PathBuf, places: Vec<Place>) -> (Vec<Value>,usize,usize) {
     let files = places.iter().take(MAX_PLACES).map(|p|(p.path.clone(),vec![])).collect();
-    let mut calls = vec![];
-    let mut changed = 0;
-    let mut missing = places.len();
-    let mut budget = 64 * 1024usize;
+    let mut candidates = vec![];
     scan(&cwd,&files,|path,code,_| {
         let digest = hash(code);
         let lines: Vec<_> = code.lines().collect();
-        for p in places.iter().take(MAX_PLACES).filter(|p|p.path==path) {
+        for (rank,p) in places.iter().take(MAX_PLACES).enumerate().filter(|(_,p)|p.path==path) {
             let line = if p.symbol.is_empty() {
                 let Some(line) = p.line.checked_sub(1).filter(|i|*i<lines.len()) else { continue };
-                if p.digest != digest { changed += 1; }
                 line
             } else if p.digest == digest {
                 let Some(line) = p.line.checked_sub(1).filter(|i|*i < lines.len()) else { continue };
@@ -203,23 +200,33 @@ pub(super) fn plan(cwd: PathBuf, places: Vec<Place>) -> (Vec<Value>,usize,usize)
                     DEF.captures(line).is_some_and(|m|&m[1] == p.symbol.as_str()));
                 let Some((i,_)) = matches.next() else { continue };
                 if matches.next().is_some() { continue; }
-                changed += 1;
                 i
             };
             let mut n = 0usize;
             let mut bytes = 0;
             for row in lines[line..].iter().take(p.limit.min(160)) {
                 let size = row.len()+12;
-                if bytes+size > budget.min(5000) { break; }
+                if bytes+size > 5000 { break; }
                 bytes += size;
                 n += 1;
             }
             if n == 0 { continue; }
-            budget -= bytes;
-            missing -= 1;
-            calls.push(json!({"action":"call","tool":"read","args":{"path":path,"offset":line+1,"limit":n}}));
+            let args = json!({"action":"call","tool":"read","args":{"path":path,"offset":line+1,"limit":n}});
+            candidates.push((rank,bytes,p.digest != digest,args));
         }
     });
+    // Apply the context budget in relevance order, not alphabetical filename order.
+    candidates.sort_by_key(|r|r.0);
+    let mut budget = 64 * 1024usize;
+    let mut calls = vec![];
+    let mut changed = 0;
+    for (_,bytes,moved,args) in candidates {
+        if bytes > budget { continue; }
+        budget -= bytes;
+        changed += usize::from(moved);
+        calls.push(args);
+    }
+    let missing = places.len()-calls.len();
     (calls,changed,missing)
 }
 

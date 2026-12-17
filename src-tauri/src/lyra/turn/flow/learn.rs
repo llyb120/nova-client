@@ -84,6 +84,7 @@ pub(super) struct Lesson {
     prior: Option<String>,
     replay: Option<Program>,
     steps: Vec<String>,
+    groups: Vec<Vec<String>>,
     candidate: Option<Program>,
     output: Option<(String, String)>,
     invalid: bool,
@@ -161,6 +162,16 @@ impl Lesson {
         self.record(trial, rendered);
     }
 
+    // Never copy tool arguments, commands or observations into a task hint.
+    // Keep the boundaries of successful batches across all tool families.
+    pub(super) fn group(&mut self, leaves: &[Call], results: &[Value]) {
+        if self.groups.len() >= 8 { return; }
+        let names: Vec<_> = leaves.iter().zip(results)
+            .filter(|(leaf,result)| tool_succeeded(&leaf.1,result))
+            .map(|(leaf,_)|leaf.1.clone()).take(16).collect();
+        if !names.is_empty() && self.groups.last() != Some(&names) { self.groups.push(names); }
+    }
+
     pub(super) fn observe(&mut self, s: &Session, name: &str, args: &Value, result: &Value) {
         self.survey.observe(s, name, args, result);
     }
@@ -233,7 +244,7 @@ impl State {
         let mut lesson = Lesson {
             book, task, prior: None, replay: None, steps: vec![],
             candidate: None, output: None, invalid: false, recovered: false, reads: None, replaying: false,
-            survey: source::Survey::default(),
+            survey: source::Survey::default(), groups: vec![],
         };
         let Some((entry, matched)) = found else {
             self.lesson = Some(lesson);
@@ -261,11 +272,18 @@ impl State {
         let program = entry.program.filter(|p| matched && (exact || p.bind_files)
             && !lesson.task.files.is_empty() && !sensitive(&p.code) && !p.permits.is_empty());
         let Some(program) = program else {
-            let names: Vec<_> = entry.steps.iter().take(16)
-                .filter_map(|n| s.tools.iter().find(|t| t.name == n.as_str()).map(|t| t.name)).collect();
-            if !names.is_empty() {
+            let named = |n: &String| s.tools.iter().find(|t|t.name == n.as_str()).map(|t| t.name);
+            let steps = if entry.groups.iter().any(|g| g.len()>1) {
+                entry.groups.iter().take(8).map(|group|group.iter().take(16)
+                    .filter_map(named).collect::<Vec<_>>().join(" + "))
+                    .filter(|g|!g.is_empty()).collect::<Vec<_>>().join(" → ")
+            } else {
+                entry.steps.iter().take(16).filter_map(named).collect::<Vec<_>>().join(" → ")
+            };
+            if !steps.is_empty() {
+                let brief: String = steps.chars().take(320).collect();
                 s.history.record(user_message(&format!(
-                    "[Flow Learn] 相似任务曾用 {}。仅供参考，按当前任务重新核验参数和授权。", names.join(" → ")
+                    "[Flow Learn] 相似任务曾用 {brief}。加号表示同轮提交。仅供参考，请按当前任务核验依赖、参数和授权。"
                 ), &[]));
             }
             self.lesson = Some(lesson);
@@ -355,7 +373,8 @@ impl State {
         let entry = Entry {
             id: uuid::Uuid::new_v4().to_string(), key: lesson.task.key,
             template: if bind { lesson.task.template } else { None },
-            terms: lesson.task.terms, steps: lesson.steps, program: lesson.candidate, verified, places,
+            terms: lesson.task.terms, steps: lesson.steps, groups: lesson.groups,
+            program: lesson.candidate, verified, places,
         };
         let saved = tokio::task::spawn_blocking(move || lesson.book.update(
             lesson.prior.as_deref(), Some(entry)

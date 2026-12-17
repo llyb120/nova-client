@@ -18,6 +18,8 @@ pub(super) struct Entry {
     pub template: Option<String>,
     pub terms: BTreeSet<String>,
     pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Vec<String>>,
     pub program: Option<Program>,
     pub verified: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
