@@ -7,6 +7,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod calls;
 mod candidates;
 mod compact;
 
@@ -58,6 +59,7 @@ pub(crate) struct Workspace {
     pub(crate) allowed: HashSet<String>,
     pub(crate) explicit: Vec<String>,
     pub(crate) notes: Vec<String>,
+    sources: Mutex<HashMap<String, Arc<calls::Source>>>,
     file_cache: Mutex<HashMap<String, Option<Arc<Vec<String>>>>>,
 }
 
@@ -556,6 +558,7 @@ impl Workspace {
             allowed,
             explicit,
             notes,
+            sources: Mutex::new(HashMap::new()),
             file_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -2162,7 +2165,9 @@ impl Workspace {
             let Some(sels) = by_file.get(rel) else { continue };
             let needs_scan = sels.iter().any(|s| !s.symbols.is_empty() || s.lines.is_some() || s.start.is_some());
             if needs_scan && !file_entries.contains_key(rel) {
-                file_entries.insert(rel.clone(), scan_source(&lines.join("\n"), rel));
+                let parsed = self.sources.lock().unwrap().get(rel).cloned();
+                let entry = parsed.map(|s| s.entry.clone()).unwrap_or_else(|| scan_source(&lines.join("\n"), rel));
+                file_entries.insert(rel.clone(), entry);
             }
             for sel in sels {
                 let mut added_any = false;
@@ -2299,18 +2304,26 @@ impl Workspace {
         let mut omitted: Vec<(String, usize, usize)> = Vec::new();
         let mut used_bytes = 0usize;
 
+        // File grouping is for rendering only. Allocate bodies before long file heads,
+        // otherwise a prefix from each early file can evict later, higher-value code.
+        let mut blocks = Vec::new();
         for rel in &file_order {
             let Some(lines) = file_lines.get(rel) else { continue };
             let Some(ranges) = primary_ranges.get(rel) else { continue };
             for (s, e) in merge_ranges(ranges.clone()) {
-                let block_bytes: usize =
-                    lines[s - 1..e].iter().map(|l| l.len() + 1).sum::<usize>() + rel.len() + 32;
-                if used_bytes + block_bytes > MAX_ASSEMBLED_BYTES && used_bytes > 0 {
-                    omitted.push((rel.clone(), s, e));
-                } else {
-                    used_bytes += block_bytes;
-                    included_by_file.entry(rel.clone()).or_default().push((s, e));
-                }
+                let head = lines.len() > MAX_FULL_SELECTION_LINES && calls::is_head(s, e);
+                blocks.push((head, rel, s, e));
+            }
+        }
+        blocks.sort_by_key(|b| b.0);
+        for (_, rel, s, e) in blocks {
+            let block_bytes = file_lines[rel][s - 1..e].iter().map(|l| l.len() + 1).sum::<usize>()
+                + rel.len() + 32;
+            if used_bytes + block_bytes > MAX_ASSEMBLED_BYTES && used_bytes > 0 {
+                omitted.push((rel.clone(), s, e));
+            } else {
+                used_bytes += block_bytes;
+                included_by_file.entry(rel.clone()).or_default().push((s, e));
             }
         }
 
@@ -2897,7 +2910,11 @@ impl Workspace {
                     continue;
                 }
                 let span = def.symbol.end.saturating_sub(def.symbol.ln) + 1;
-                if span > MAX_AUTO_DEP_LINES
+                // Keep a long direct callee if the dependency budget admits the whole body.
+                // Merely mentioning its name still uses the compact dependency threshold.
+                let direct_call = matches!(def.symbol.kind.as_str(), "fn" | "method")
+                    && code[m.end()..].trim_start().starts_with('(');
+                if (span > MAX_AUTO_DEP_LINES && !direct_call)
                     || matches!(def.symbol.kind.as_str(), "class" | "impl" | "mod")
                 {
                     continue;
