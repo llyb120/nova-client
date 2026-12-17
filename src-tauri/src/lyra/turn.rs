@@ -3094,12 +3094,20 @@ pub(crate) mod tests {
 
     /// 同 `scripted_server`，另返回收到的请求体（按到达顺序）。
     pub(crate) async fn capturing_server(responses: Vec<Option<Vec<Value>>>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let mut responses = responses.into_iter();
+        responding_server(responses.len(), move |_| responses.next().unwrap()).await
+    }
+
+    // Test-only provider which can choose the next call from the actual request.
+    pub(crate) async fn responding_server(
+        max: usize, mut respond: impl FnMut(&str) -> Option<Vec<Value>> + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let captured = bodies.clone();
         tokio::spawn(async move {
-            for chunks in responses {
+            for _ in 0..max {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buf = [0u8; 8192];
@@ -3124,7 +3132,9 @@ pub(crate) mod tests {
                     }
                     request.extend_from_slice(&buf[..n]);
                 }
-                captured.lock().unwrap().push(String::from_utf8_lossy(&request[body_start..]).into_owned());
+                let body = String::from_utf8_lossy(&request[body_start..]).into_owned();
+                let chunks = respond(&body);
+                captured.lock().unwrap().push(body);
                 let reply = match chunks {
                     Some(chunks) => {
                         let body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n";

@@ -30,6 +30,7 @@ struct Task {
     template: Option<String>,
     terms: BTreeSet<String>,
     files: Vec<String>,
+    single_list: bool,
 }
 
 impl Task {
@@ -76,7 +77,8 @@ impl Task {
         }
         shape.push_str(&text[end..]);
         let template = (!files.is_empty()).then(|| hash(&shape));
-        Some(Self { key: hash(text), template, terms, files })
+        let single_list = shape.matches('\0').count() == 1;
+        Some(Self { key: hash(text), template, terms, files, single_list })
     }
 }
 
