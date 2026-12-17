@@ -2263,10 +2263,18 @@ fn extract_imports(text: &str, file: &str) -> Vec<ImportRef> {
 }
 
 fn scan_source(text: &str, file: &str) -> FileEntry {
+    scan_source_inner(text, file, None)
+}
+
+// Polaris keeps the lexed lines for request-local call hints and selected dependencies.
+// No additional fields in the persistent index, or extra pass over Rust/TS source.
+fn scan_source_inner(text: &str, file: &str, retain: Option<&mut Vec<String>>) -> FileEntry {
     if is_stylesheet(&file.to_ascii_lowercase()) {
         return FileEntry { size: text.len() as u64, modified_ns: 0, total: text.lines().count(), syms: vec![], imports: vec![] };
     }
-    if file.ends_with(".go") { return go::scan(text); }
+    if file.ends_with(".go") {
+        return go::scan(text, retain);
+    }
     let mut lines: Vec<String> = text
         .split('\n')
         .map(|s| s.trim_end_matches('\r').to_string())
@@ -2314,6 +2322,12 @@ fn scan_source(text: &str, file: &str) -> FileEntry {
                 exp: !name.starts_with('_'),
                 name,
             });
+        }
+        if let Some(out) = retain {
+            *out = stripped_depth(&lines, false).0;
+            for line in out {
+                if let Some(i) = line.find('#') { line.truncate(i); }
+            }
         }
         return FileEntry {
             size: text.len() as u64,
@@ -2383,6 +2397,7 @@ fn scan_source(text: &str, file: &str) -> FileEntry {
         if (kind == "prop" || kind == "method")
             && end == i
             && !stripped.trim_end().ends_with(['(', '{'])
+            && !(retain.is_some() && kind == "method" && stripped.contains('{') && stripped.trim_end().ends_with('}'))
         {
             continue;
         }
@@ -2395,6 +2410,9 @@ fn scan_source(text: &str, file: &str) -> FileEntry {
             sig: signature(&lines[i]),
             exp: stripped.starts_with("export") || stripped.starts_with("pub"),
         });
+    }
+    if let Some(out) = retain {
+        *out = code;
     }
     FileEntry {
         size: text.len() as u64,
