@@ -958,3 +958,5 @@ async fn repeated_read_keeps_one_copy_on_wire_and_both_in_history() {
     assert_eq!(next.history.items().iter().filter(|m|m["role"]=="toolResult"
         && text_content(&m["content"]).contains(&marker)).count(),2);
 }
+
+mod trace;

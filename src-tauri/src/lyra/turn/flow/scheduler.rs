@@ -182,7 +182,7 @@ impl State {
                     json!({"calls":leaves.len(),"packed":packed,"prefetch":leaves.iter().all(|c|c.0.starts_with("learn_"))}));
             }
             if let Some(lesson) = &mut self.lesson {
-                lesson.group(leaves, &results);
+                lesson.group(s, leaves, &results);
                 for (leaf, result) in leaves.iter().zip(&results) { lesson.native(s, leaf, result); }
             }
             if !packed {
