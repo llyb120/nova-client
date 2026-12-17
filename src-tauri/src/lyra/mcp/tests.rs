@@ -1414,3 +1414,92 @@ async fn mcp_call_handles_large_wire_response_and_compacts_structured_content_cl
     assert_eq!(imgs.len(), 1);
     assert!(std::path::Path::new(imgs[0]["path"].as_str().unwrap()).is_file());
 }
+
+#[tokio::test]
+async fn auto_describe_is_isolated_to_ctf_and_validates_schema_in_one_call() {
+    // 0. Non-CTF sessions reject `auto_describe` identically to origin/develop.
+    let legacy_fix = Fixture::new("normal", &["lookup"]);
+    let mut legacy_sess = legacy_fix.session(false);
+    let legacy_out = run(
+        &mut legacy_sess,
+        json!({
+            "op": "call",
+            "server": "test",
+            "tool": "lookup",
+            "auto_describe": true,
+            "arguments": { "query": "fast-path" }
+        }),
+    )
+    .await;
+    assert_error(&legacy_out, "invalid_arguments");
+    assert_eq!(legacy_fix.count("tools/call"), 0);
+    assert!(super::tool().parameters["properties"].get("auto_describe").is_none());
+    assert!(super::ctf_tool().parameters["properties"].get("auto_describe").is_some());
+
+    // 1. CTF mode: invalid argument type is caught locally against fetched inputSchema BEFORE tools/call runs.
+    let bad_fix = Fixture::new("normal", &["lookup"]);
+    let mut bad_sess = bad_fix.session(false);
+    bad_sess.set_ctf_enabled(true);
+    let bad_out = run(
+        &mut bad_sess,
+        json!({
+            "op": "call",
+            "server": "test",
+            "tool": "lookup",
+            "auto_describe": true,
+            "arguments": { "query": 999 }
+        }),
+    )
+    .await;
+    assert_error(&bad_out, "invalid_tool_arguments");
+    let bad_val = value(&bad_out);
+    assert!(
+        bad_val["error"]["details"]["inputSchema"].is_object(),
+        "invalid_tool_arguments must return exact inputSchema for immediate correction: {bad_val}"
+    );
+    assert_eq!(
+        bad_fix.count("tools/call"),
+        0,
+        "schema validation failure must never send tools/call over wire"
+    );
+
+    // 2. CTF mode: valid arguments with auto_describe=true complete discovery + validation + call in 1 turn!
+    let ok_fix = Fixture::new("normal", &["lookup"]);
+    let mut ok_sess = ok_fix.session(false);
+    ok_sess.set_ctf_enabled(true);
+    let ok_out = run(
+        &mut ok_sess,
+        json!({
+            "op": "call",
+            "server": "test",
+            "tool": "lookup",
+            "auto_describe": true,
+            "arguments": { "query": "fast-path" }
+        }),
+    )
+    .await;
+    assert!(!ok_out.is_error, "{}", value(&ok_out));
+    assert_eq!(ok_fix.count("tools/call"), 1);
+    // Subsequent standard call without auto_describe reuses the registered describe grant.
+    let follow_out = call(&mut ok_sess, "lookup").await;
+    assert!(!follow_out.is_error, "{}", value(&follow_out));
+    assert_eq!(ok_fix.count("tools/call"), 2);
+
+    // 3. Read-only mode still blocks unauthorized tools even with auto_describe=true.
+    let ro_fix = Fixture::new("normal", &["lookup"]);
+    let mut ro_sess = ro_fix.session(true);
+    ro_sess.set_ctf_enabled(true);
+    let denied = run(
+        &mut ro_sess,
+        json!({
+            "op": "call",
+            "server": "test",
+            "tool": "mutate",
+            "auto_describe": true,
+            "arguments": {}
+        }),
+    )
+    .await;
+    assert_error(&denied, "read_only_denied");
+    assert_eq!(ro_fix.count("tools/call"), 0);
+}

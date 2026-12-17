@@ -605,6 +605,8 @@ export interface Settings {
   effortGovernorEnabled: boolean;
   /** Lyra 只使用 Flow 调度，旧配置默认关闭。 */
   flowSchedulerEnabled?: boolean;
+  /** Lyra 工具调度器模式：default（默认并发与依赖图）/ flow（QuickJS 连续流）/ ctf（编译态事务流）。 */
+  lyraScheduler?: "default" | "flow" | "ctf";
   /** 穿越世界线时间线时是否还原 checkpoint 中的工作目录文件 */
   checkpointEnabled: boolean;
   /** 代码上下文检索模式：无 / FastContext。 */

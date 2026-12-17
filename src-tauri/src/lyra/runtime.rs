@@ -1460,6 +1460,13 @@ fn tool_detail(tool: &str, arguments: Option<&Value>) -> Option<String> {
             _ if arguments.get("token").is_some() => "恢复执行".into(),
             _ => format!("{} 项", arguments["items"].as_array().map_or(1, Vec::len)),
         },
+        "ctf_flow" => arguments
+            .get("notes")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{} 步", arguments["steps"].as_array().map_or(0, Vec::len))),
         "read" | "edit" | "write" | "ls" => arguments.get("path")?.as_str()?.to_string(),
         "grep" | "find" => arguments.get("pattern")?.as_str()?.to_string(),
         "load_skill" => arguments.get("name")?.as_str()?.to_string(),

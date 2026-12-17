@@ -305,7 +305,7 @@ pub(super) fn inspect(id: &str, revision: u64) -> Option<Value> {
 pub(crate) fn inspect_flow(
     state: tauri::State<'_,crate::AppState>, thread_id: String, revision: u64,
 ) -> Option<Value> {
-    if !state.settings.lock().ok()?.flow_scheduler_enabled { return None; }
+    if state.settings.lock().ok()?.effective_lyra_scheduler() != crate::settings::LyraScheduler::Flow { return None; }
     if state.store.lock().ok()?.get(&thread_id).is_none() { return None; }
     inspect(&thread_id,revision)
 }

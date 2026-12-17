@@ -170,6 +170,30 @@ impl ContextCompaction {
     }
 }
 
+/// Lyra 工具调度器：
+/// - `default`：原始原生工具并发 + `_after`/`_when`/`_bind` 依赖图调度（默认）
+/// - `flow`：QuickJS 连续流调度器（兼容旧布尔字段 `flow_scheduler_enabled`）
+/// - `ctf`：编译态事务流（Compiled Transaction Flow）微内核调度器
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LyraScheduler {
+    Flow,
+    Ctf,
+    #[default]
+    #[serde(other)]
+    Default,
+}
+
+impl LyraScheduler {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Flow => "flow",
+            Self::Ctf => "ctf",
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -313,6 +337,9 @@ pub struct Settings {
     /// Route all Lyra tool requests through Flow, including child sessions.
     #[serde(default)]
     pub flow_scheduler_enabled: bool,
+    /// Lyra 调度器模式（default / flow / ctf）；未显式配置时按 flow_scheduler_enabled 兼容回落。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lyra_scheduler: Option<LyraScheduler>,
     /// 穿越世界线时间线时是否还原 checkpoint 中的工作目录文件。
     pub checkpoint_enabled: bool,
     /// 新会话默认模式（统一模式 build / plan，空 = 跟随 agent 默认；旧值 bypass 视同 build）
@@ -453,6 +480,7 @@ impl Default for Settings {
             ponytail_level: default_ponytail_level(),
             effort_governor_enabled: false,
             flow_scheduler_enabled: false,
+            lyra_scheduler: None,
             checkpoint_enabled: false,
             default_mode: String::new(),
             scene_models: SceneModels::default(),
@@ -530,6 +558,22 @@ mod tests {
     #[test]
     fn windows_shell_shim_is_disabled_by_default() {
         assert!(!Settings::default().windows_shell_shim_enabled);
+    }
+
+    #[test]
+    fn lyra_scheduler_defaults_and_preserves_legacy_flow_flag() {
+        let def = Settings::default();
+        assert_eq!(def.effective_lyra_scheduler(), super::LyraScheduler::Default);
+
+        let legacy_flow: Settings = serde_json::from_str(r#"{"flowSchedulerEnabled":true}"#).unwrap();
+        assert_eq!(legacy_flow.effective_lyra_scheduler(), super::LyraScheduler::Flow);
+
+        let explicit_ctf: Settings = serde_json::from_str(r#"{"lyraScheduler":"ctf","flowSchedulerEnabled":false}"#).unwrap();
+        assert_eq!(explicit_ctf.effective_lyra_scheduler(), super::LyraScheduler::Ctf);
+        assert_eq!(serde_json::to_value(&explicit_ctf).unwrap()["lyraScheduler"], "ctf");
+
+        let explicit_default: Settings = serde_json::from_str(r#"{"lyraScheduler":"default","flowSchedulerEnabled":true}"#).unwrap();
+        assert_eq!(explicit_default.effective_lyra_scheduler(), super::LyraScheduler::Default);
     }
 
     #[test]
@@ -1183,6 +1227,15 @@ impl Settings {
         // 暂时隐藏 Antigravity ACP 对话后端，默认关闭；保留 CLI 路径、账号切换、模型探测与用量查询能力。
         settings.antigravity_enabled = false;
         settings
+    }
+
+    /// 解析当前生效的 Lyra 调度器模式（优先使用显式 `lyra_scheduler`，缺省时兼容 `flow_scheduler_enabled`）。
+    pub fn effective_lyra_scheduler(&self) -> LyraScheduler {
+        match self.lyra_scheduler {
+            Some(mode) => mode,
+            None if self.flow_scheduler_enabled => LyraScheduler::Flow,
+            None => LyraScheduler::Default,
+        }
     }
 
     /// 代码上下文检索（polaris）是否注入工具：仅 Fast 模式开启，默认 none = 关。

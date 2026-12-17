@@ -121,6 +121,8 @@ pub struct Session {
     pub stuck_loop_guard: bool,
     /// 高风险不可逆操作分层确认策略。
     pub confirm_policy: ConfirmPolicy,
+    /// 是否启用编译态事务流（CTF）调度器；为 false 时（默认调度器与 Flow 调度器）保持 100% 零副作用隔离。
+    pub ctf_enabled: bool,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -132,7 +134,7 @@ const BACKOFF_BASE_MS: u64 = 886;
 const MAX_CONTEXT_RECOVERIES: usize = 16;
 const OUTPUT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 const OUTPUT_RECOVERY_HINT: &str = "[系统恢复提示] 上一次回复在思考阶段耗尽了输出上限，未返回正文或工具调用。请大幅精简思考，不要试图一次规划全部细节，立即给出简短结论或直接发起下一步最小可执行的工具调用。";
-const CANCELLED_TEXT: &str = "已取消";
+pub(crate) const CANCELLED_TEXT: &str = "已取消";
 /// 用户主动中断时写进模型历史的轮级标记（对齐 Codex 的 `<turn_aborted>`）：说明是主动打断、
 /// 工具可能只执行了一半，原任务仍然有效——否则下一轮会把新消息读成全新任务。
 /// 强杀、应用退出和崩溃恢复都写同一条，所以它是 `pub(crate)`。
@@ -398,7 +400,7 @@ fn tools_conflict(cwd: &Path, left: &(String, String, Value), right: &(String, S
     tools_conflict_with_headless(cwd, left, right, false)
 }
 
-fn tools_conflict_with_headless(
+pub(crate) fn tools_conflict_with_headless(
     cwd: &Path,
     left: &(String, String, Value),
     right: &(String, String, Value),
@@ -576,6 +578,27 @@ pub(crate) fn is_speculative_readonly(name: &str, args: &Value) -> bool {
     }
 }
 
+fn is_speculative_readonly_for(name: &str, args: &Value, ctf_enabled: bool) -> bool {
+    if !ctf_enabled {
+        return is_speculative_readonly(name, args);
+    }
+    if args.get("_final_if").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    if name == "polaris" {
+        let has_after = match args.get("_after") {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(items)) => !items.is_empty(),
+            _ => true,
+        };
+        let has_when_or_bind = args.get("_when").is_some_and(|v| !v.is_null())
+            || args.get("_bind").is_some_and(|v| !v.is_null())
+            || value_contains_step_ref(args);
+        return !has_after && !has_when_or_bind;
+    }
+    is_speculative_readonly(name, args)
+}
+
 /// 二层细粒度表面锁键（`SurfaceLock(domain, target_id)`）：
 /// 供 `background=true`（剑来 `WinBgEngine` / Chrome `agentWindow`）与无头浏览器在不占 `physical_desktop_lock` 的前提下，
 /// 允许跨窗口 / 跨标签真正并行，同时保护同一 `windowId` / `tab` 的并发写操作有序执行。
@@ -659,7 +682,7 @@ pub(crate) fn screen_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// 从 `toolResult` 消息中提取合并后的结构化负载（优先解析 `content[0].text` JSON，并补齐 `details` 元数据）。
-pub(super) fn extract_tool_payload(result: &Value) -> Value {
+pub(crate) fn extract_tool_payload(result: &Value) -> Value {
     let mut map = serde_json::Map::new();
     if let Some(parts) = result.get("content").and_then(Value::as_array) {
         for part in parts {
@@ -789,10 +812,20 @@ fn set_json_target_path(root: &mut Value, target_path: &str, value: Value) -> Re
 }
 
 /// 展开下游工具参数中的 `"$1.<path>"`、内联 `"${1.<path>}"` 以及 `_bind` 类型安全映射，并剥离 `_after` / `_when` / `_bind` 调度元数据。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn interpolate_step_bindings(
     args: &Value,
     results: &[Option<Value>],
     limit: usize,
+) -> Result<Value, String> {
+    interpolate_step_bindings_for(args, results, limit, false)
+}
+
+fn interpolate_step_bindings_for(
+    args: &Value,
+    results: &[Option<Value>],
+    limit: usize,
+    ctf_enabled: bool,
 ) -> Result<Value, String> {
     let payloads: Vec<Option<Value>> = results[..limit]
         .iter()
@@ -870,6 +903,9 @@ pub(crate) fn interpolate_step_bindings(
     let bind_spec = if let Some(obj) = cleaned.as_object_mut() {
         obj.remove("_after");
         obj.remove("_when");
+        if ctf_enabled {
+            obj.remove("_final_if");
+        }
         obj.remove("_bind")
     } else {
         None
@@ -891,10 +927,20 @@ pub(crate) fn interpolate_step_bindings(
 }
 
 /// 校验 `_when` 声明式跨工具守卫（`ok` / `handoff` / `changed` / `urlContains` / `windowContains` / `hasClipboard`）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn evaluate_when_guard(
     when: &Value,
     deps: &[usize],
     results: &[Option<Value>],
+) -> Result<(), (String, Value)> {
+    evaluate_when_guard_for(when, deps, results, false)
+}
+
+fn evaluate_when_guard_for(
+    when: &Value,
+    deps: &[usize],
+    results: &[Option<Value>],
+    ctf_enabled: bool,
 ) -> Result<(), (String, Value)> {
     let Some(when_obj) = when.as_object() else {
         return Err(("_when 必须是 JSON 对象".into(), Value::Null));
@@ -1022,6 +1068,44 @@ pub(crate) fn evaluate_when_guard(
                     return Err((format!("hasClipboard={has_clip} != {want}"), summary));
                 }
             }
+            "exitCode" if ctf_enabled => {
+                let Some(want) = v.as_i64() else {
+                    return Err(("_when.exitCode 必须是整数".into(), summary));
+                };
+                let actual = payload
+                    .get("exitCode")
+                    .and_then(Value::as_i64)
+                    .or_else(|| raw_res.pointer("/details/exitCode").and_then(Value::as_i64));
+                if actual != Some(want) {
+                    return Err((format!("exitCode={actual:?} != {want}"), summary));
+                }
+            }
+            "stdoutContains" | "textContains" if ctf_enabled => {
+                let Some(want) = v.as_str() else {
+                    return Err((format!("_when.{k} 必须是字符串"), summary));
+                };
+                let hay = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::lyra::history::text_content(&raw_res["content"]));
+                if !hay.contains(want) {
+                    return Err((format!("输出不包含 `{want}`"), summary));
+                }
+            }
+            "notTextContains" if ctf_enabled => {
+                let Some(want) = v.as_str() else {
+                    return Err(("_when.notTextContains 必须是字符串".into(), summary));
+                };
+                let hay = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::lyra::history::text_content(&raw_res["content"]));
+                if hay.contains(want) {
+                    return Err((format!("输出命中了禁止子串 `{want}`"), summary));
+                }
+            }
             other => {
                 return Err((format!("不支持的 _when 守卫字段：{other}"), summary));
             }
@@ -1107,14 +1191,18 @@ fn stalled_visual_result(result: &Value) -> bool {
             && result["details"]["delta"]["changed"] != true)
 }
 
-fn desktop_taken_over(result: &Value) -> bool {
+pub(crate) fn desktop_taken_over(result: &Value) -> bool {
     result["toolName"]
         .as_str()
-        .is_some_and(|name| name == "flow" || crate::jianlai_tools::is_tool(name))
+        .is_some_and(|name| {
+            name == "flow"
+                || name == crate::lyra::ctf_flow::TOOL_NAME
+                || crate::jianlai_tools::is_tool(name)
+        })
         && result["details"]["status"] == "user_intervened"
 }
 
-const DESKTOP_PAUSED: &str = "检测到用户接管，已暂停桌面操作。继续后请先重新观察窗口并核对已执行步骤。";
+pub(crate) const DESKTOP_PAUSED: &str = "检测到用户接管，已暂停桌面操作。继续后请先重新观察窗口并核对已执行步骤。";
 
 fn visual_recovery_advice(tool: &str, result: &Value) -> &'static str {
     let payload = extract_tool_payload(result);
@@ -1478,6 +1566,11 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             s.history.record(input);
             if flow.begin(s, on_event).await { return TurnOutcome::default(); }
+            if s.ctf_enabled {
+                if let Some(recorded) = s.history.items().last().cloned() {
+                    let _ = crate::lyra::scene::maybe_pre_enter_coding(s, &recorded);
+                }
+            }
         }
         let mut retries = 0;
         let mut context_recoveries = 0;
@@ -1503,14 +1596,61 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             // R3 协同升级：对界面工具开放带 `_when` 条件守卫的 `_after` 跨端流水线、`$N.<path>` / `_bind` 绑定，
             // 为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
             let flow_enabled = flow::enabled(&s.tools);
+            let ctf_enabled = s.ctf_enabled;
             for tool in &mut s.tools {
                 let is_screen = screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
                     if flow_enabled {
                         // Keep native schemas but never advertise legacy scheduling fields.
-                        properties.retain(|key,_| !matches!(key.as_str(), "_after" | "_when" | "_bind"));
+                        properties.retain(|key,_| !matches!(key.as_str(), "_after" | "_when" | "_bind" | "_final_if"));
+                    } else if !ctf_enabled {
+                        if is_screen {
+                            // Describe shared scheduling fields once in the system prompt.
+                            properties.entry("_after").or_insert_with(|| json!({
+                                "type": "array",
+                                "items": { "type": "integer", "minimum": 1 },
+                                "maxItems": 64
+                            }));
+                            properties.entry("_when").or_insert_with(|| json!({
+                                "type": "object",
+                                "properties": {
+                                    "ok": { "type": "boolean" },
+                                    "handoff": { "type": ["boolean", "string"] },
+                                    "changed": { "type": "boolean" },
+                                    "urlContains": { "type": "string" },
+                                    "windowContains": { "type": "string" },
+                                    "hasClipboard": { "type": "boolean" },
+                                    "from": { "type": "integer", "minimum": 1 }
+                                },
+                                "additionalProperties": false
+                            }));
+                            properties.entry("_bind").or_insert_with(|| json!({
+                                "type": "object",
+                                "additionalProperties": { "type": "string" }
+                            }));
+                        } else {
+                            properties.entry("_after").or_insert_with(|| json!({
+                                "type": "array",
+                                "items": { "type": "integer", "minimum": 1 },
+                                "maxItems": 64,
+                                "description": "可选：必须先成功完成的本轮工具调用序号（从1开始，仅限更早调用）。省略表示独立，可自动并发。依赖界面调用时须配 _when 条件守卫；依赖失败则本项跳过。不传给实际工具。"
+                            }));
+                            properties.entry("_when").or_insert_with(|| json!({
+                                "type": "object",
+                                "properties": {
+                                    "ok": { "type": "boolean" },
+                                    "handoff": { "type": ["boolean", "string"] },
+                                    "changed": { "type": "boolean" },
+                                    "urlContains": { "type": "string" },
+                                    "windowContains": { "type": "string" },
+                                    "hasClipboard": { "type": "boolean" },
+                                    "from": { "type": "integer", "minimum": 1 }
+                                },
+                                "additionalProperties": false,
+                                "description": "可选：前置调用条件守卫；不满足时安全跳过（skipped: precondition_unmet）。"
+                            }));
+                        }
                     } else if is_screen {
-                        // Describe shared scheduling fields once in the system prompt.
                         properties.entry("_after").or_insert_with(|| json!({
                             "type": "array",
                             "items": { "type": "integer", "minimum": 1 },
@@ -1525,6 +1665,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                                 "urlContains": { "type": "string" },
                                 "windowContains": { "type": "string" },
                                 "hasClipboard": { "type": "boolean" },
+                                "exitCode": { "type": "integer" },
+                                "stdoutContains": { "type": "string" },
+                                "textContains": { "type": "string" },
+                                "notTextContains": { "type": "string" },
                                 "from": { "type": "integer", "minimum": 1 }
                             },
                             "additionalProperties": false
@@ -1533,12 +1677,21 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                             "type": "object",
                             "additionalProperties": { "type": "string" }
                         }));
+                        properties.entry("_final_if").or_insert_with(|| json!({
+                            "type": "object",
+                            "properties": {
+                                "when": { "type": "object" },
+                                "reply": { "type": "string", "minLength": 1 }
+                            },
+                            "required": ["when", "reply"],
+                            "additionalProperties": false
+                        }));
                     } else {
                         properties.entry("_after").or_insert_with(|| json!({
                             "type": "array",
                             "items": { "type": "integer", "minimum": 1 },
                             "maxItems": 64,
-                            "description": "可选：必须先成功完成的本轮工具调用序号（从1开始，仅限更早调用）。省略表示独立，可自动并发。依赖界面调用时须配 _when 条件守卫；依赖失败则本项跳过。不传给实际工具。"
+                            "description": "可选：必须先成功完成的本轮工具调用序号（从1开始，仅限更早调用）。省略表示独立，可自动并发。依赖界面或 MCP 调用时须配 _when 条件守卫；依赖失败则本项跳过。不传给实际工具。"
                         }));
                         properties.entry("_when").or_insert_with(|| json!({
                             "type": "object",
@@ -1549,11 +1702,36 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                                 "urlContains": { "type": "string" },
                                 "windowContains": { "type": "string" },
                                 "hasClipboard": { "type": "boolean" },
+                                "exitCode": { "type": "integer" },
+                                "stdoutContains": { "type": "string" },
+                                "textContains": { "type": "string" },
+                                "notTextContains": { "type": "string" },
                                 "from": { "type": "integer", "minimum": 1 }
                             },
                             "additionalProperties": false,
                             "description": "可选：前置调用条件守卫；不满足时安全跳过（skipped: precondition_unmet）。"
                         }));
+                        if !matches!(
+                            tool.name,
+                            "switch_scene"
+                                | "change_working_directory"
+                                | "spawn_agent"
+                                | "interrupt_agent"
+                                | "wait_agent"
+                                | "compress"
+                                | "decompress"
+                        ) {
+                            properties.entry("_final_if").or_insert_with(|| json!({
+                                "type": "object",
+                                "properties": {
+                                    "when": { "type": "object" },
+                                    "reply": { "type": "string", "minLength": 1 }
+                                },
+                                "required": ["when", "reply"],
+                                "additionalProperties": false,
+                                "description": "可选：条件终结契约。仅当本批工具全部零报错执行完毕、无挂起后台任务且输出严格满足非空 when 守卫（如 {\"ok\":true,\"exitCode\":0,\"stdoutContains\":\"test result: ok\"}）时，直接以 reply 作为最终回复收尾，省去尾轮往返；断言不满足时自动作废并交回模型。"
+                            }));
+                        }
                     }
 
                     if matches!(tool.name, "browser_experience" | "jianlai_experience") {
@@ -1644,8 +1822,18 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 let spec_shell = s.shell.clone();
                 let spec_archive = s.archive_dir.clone();
                 let spec_session_id = s.session_id.clone();
+                let spec_summarizer = s.summarizer.clone();
+                let spec_http = http.clone();
                 let spec_parent_cancel = s.cancelled.clone();
+                let spec_ctf = s.ctf_enabled;
+                let spec_owner = spec_archive
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let spec_browser_headless = crate::browser::is_headless_for(&spec_owner);
                 let mut speculative_open = !flow_enabled && output_recovery.is_none();
+                let mut barrier_seen = false;
+                let mut streamed_calls: Vec<(String, String, Value)> = Vec::new();
                 let actionable = Arc::new(AtomicBool::new(false));
                 let actionable_flag = actionable.clone();
                 let request = async { stream_chat(
@@ -1673,14 +1861,46 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                             if !speculative_open || id.is_empty() || spec_parent_cancel.load(Ordering::SeqCst) {
                                 return;
                             }
-                            let authorized = allowed_tools.contains(name.as_str())
-                                && (name == "read" || screen_tool(&name) || spec_shell.is_some());
-                            if !authorized || !is_speculative_readonly(&name, &arguments) {
-                                speculative_open = false;
-                                return;
-                            }
-                            if speculative.runs.len() >= 4 || speculative.runs.contains_key(&id) {
-                                return;
+                            if spec_ctf {
+                                if tool_barrier(&name) {
+                                    barrier_seen = true;
+                                }
+                                let current_tuple = (id.clone(), name.clone(), arguments.clone());
+                                let conflicts_with_prior = barrier_seen
+                                    || streamed_calls.iter().any(|prior| {
+                                        tools_conflict_with_headless(
+                                            &spec_cwd,
+                                            prior,
+                                            &current_tuple,
+                                            spec_browser_headless,
+                                        )
+                                    });
+                                streamed_calls.push(current_tuple);
+                                let authorized = allowed_tools.contains(name.as_str())
+                                    && (matches!(name.as_str(), "read" | "polaris")
+                                        || screen_tool(&name)
+                                        || spec_shell.is_some());
+                                if conflicts_with_prior
+                                    || !authorized
+                                    || !is_speculative_readonly_for(&name, &arguments, true)
+                                {
+                                    return;
+                                }
+                                if speculative.runs.len() >= MAX_CONCURRENT_TOOLS
+                                    || speculative.runs.contains_key(&id)
+                                {
+                                    return;
+                                }
+                            } else {
+                                let authorized = allowed_tools.contains(name.as_str())
+                                    && (name == "read" || screen_tool(&name) || spec_shell.is_some());
+                                if !authorized || !is_speculative_readonly(&name, &arguments) {
+                                    speculative_open = false;
+                                    return;
+                                }
+                                if speculative.runs.len() >= 4 || speculative.runs.contains_key(&id) {
+                                    return;
+                                }
                             }
                             let call_cancel = Arc::new(AtomicBool::new(false));
                             let run_cancel = call_cancel.clone();
@@ -1688,6 +1908,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                             let shell = spec_shell.clone();
                             let archive_dir = spec_archive.clone();
                             let session_id = spec_session_id.clone();
+                            let summarizer = spec_summarizer.clone();
+                            let client = spec_http.clone();
                             let id_clone = id.clone();
                             let handle = tokio::spawn(async move {
                                 let started = std::time::Instant::now();
@@ -1696,20 +1918,39 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                                     obj.remove("_after");
                                     obj.remove("_when");
                                     obj.remove("_bind");
+                                    if spec_ctf {
+                                        obj.remove("_final_if");
+                                    }
                                     obj.remove("_hostApprovedConfirmed");
                                 }
-                                let outcome = execute(
-                                    &cwd,
-                                    &name,
-                                    &clean_args,
-                                    shell.as_ref(),
-                                    archive_dir.as_deref(),
-                                    &id_clone,
-                                    Some(&run_cancel),
-                                    &session_id,
-                                    None,
-                                )
-                                .await;
+                                let outcome = if spec_ctf && name == "polaris" {
+                                    let raw = match crate::lyra::polaris_agent::run(
+                                        &cwd,
+                                        &clean_args,
+                                        &summarizer,
+                                        &client,
+                                        &run_cancel,
+                                    )
+                                    .await
+                                    {
+                                        Ok(text) => text_outcome(text, false),
+                                        Err(error) => text_outcome(error, true),
+                                    };
+                                    crate::lyra::tools::govern(raw, &name, &id_clone, archive_dir.as_deref())
+                                } else {
+                                    execute(
+                                        &cwd,
+                                        &name,
+                                        &clean_args,
+                                        shell.as_ref(),
+                                        archive_dir.as_deref(),
+                                        &id_clone,
+                                        Some(&run_cancel),
+                                        &session_id,
+                                        None,
+                                    )
+                                    .await
+                                };
                                 (outcome, started.elapsed().as_millis() as u64)
                             });
                             speculative.runs.insert(id, SpeculativeRun { handle, cancel: call_cancel });
@@ -1989,6 +2230,16 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             let takeover = results.iter().any(desktop_taken_over);
             super::builtin_skill::attach(&s.tools, &base_messages, &mut results);
+            let final_commit_reply = if s.ctf_enabled
+                && !takeover
+                && pending_confirmation.is_none()
+                && trip_error.is_none()
+                && !idle
+            {
+                try_resolve_final_commit(s, &calls, &results)
+            } else {
+                None
+            };
             for message in results {
                 s.history.record(message);
             }
@@ -2012,6 +2263,38 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             if let Some(reason) = trip_error {
                 crate::lyra::provider::reset_response_state(&s.session_id);
                 return TurnOutcome { cancelled: false, error: Some(reason), pending_confirmation: None };
+            }
+            if let Some(reply_text) = final_commit_reply {
+                let model_label = s
+                    .scenes
+                    .as_ref()
+                    .and_then(|routing| routing.selection())
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{}/{}", s.model.model.provider, s.model.model.id));
+                on_event(TurnEvent::MessageStart {
+                    model: model_label,
+                    effort_only: false,
+                });
+                on_event(TurnEvent::TextDelta(reply_text.clone()));
+                let zero_usage = json!({ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "finalCommit": true });
+                on_event(TurnEvent::MessageEnd { usage: zero_usage.clone() });
+                s.history.record(json!({
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": reply_text }],
+                    "api": s.model.model.api,
+                    "provider": s.model.model.provider,
+                    "model": s.model.model.id,
+                    "usage": zero_usage,
+                    "stopReason": "stop",
+                    "errorMessage": Value::Null,
+                    "timestamp": now_ms(),
+                }));
+                crate::session_diagnostics::record_metric("final_commit", json!({
+                    "toolRounds": tool_rounds + 1,
+                }));
+                on_event(TurnEvent::AnswerBoundary);
+                return TurnOutcome::default();
             }
             tool_rounds += 1;
             if let Some(max_rounds) = s.max_tool_rounds {
@@ -2146,7 +2429,61 @@ fn payload_is_soft_failure(val: &Value) -> bool {
         || matches!(val.get("status").and_then(Value::as_str), Some("needs_review" | "user_intervened"))
 }
 
-fn outcome_is_soft_error(outcome: &ToolOutcome) -> bool {
+fn try_resolve_final_commit(
+    s: &Session,
+    calls: &[(String, String, Value)],
+    results: &[Value],
+) -> Option<String> {
+    if !s.ctf_enabled || calls.is_empty() || calls.len() != results.len() {
+        return None;
+    }
+    if s.cancelled.load(Ordering::SeqCst)
+        || !s.steer.lock().unwrap().is_empty()
+        || crate::lyra::tools::pending_bash(&s.session_id).is_some()
+        || s.agents.as_ref().is_some_and(|a| a.has_pending() || a.has_ready())
+        || crate::lyra::scene::has_pending_resume(s)
+    {
+        return None;
+    }
+    // Every tool call in the batch must succeed cleanly with zero hard/soft errors or skips.
+    for res in results {
+        if res["isError"] == true
+            || res.pointer("/details/skipped") == Some(&json!(true))
+            || payload_is_soft_failure(&extract_tool_payload(res))
+        {
+            return None;
+        }
+    }
+    let opt_results: Vec<Option<Value>> = results.iter().cloned().map(Some).collect();
+    let mut final_reply: Option<String> = None;
+    for (idx, (_, _, args)) in calls.iter().enumerate() {
+        let Some(spec) = args.get("_final_if").filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let when = spec.get("when").filter(|w| w.as_object().is_some_and(|m| !m.is_empty()))?;
+        let reply = spec
+            .get("reply")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty())?;
+        let mut scoped_when = when.clone();
+        if let Some(obj) = scoped_when.as_object_mut() {
+            obj.remove("from");
+        }
+        evaluate_when_guard_for(&scoped_when, &[idx], &opt_results, true).ok()?;
+        let rendered = interpolate_step_bindings_for(&json!({ "reply": reply }), &opt_results, opt_results.len(), true)
+            .ok()?
+            .get("reply")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty())?
+            .to_string();
+        final_reply = Some(rendered);
+    }
+    final_reply
+}
+
+pub(crate) fn outcome_is_soft_error(outcome: &ToolOutcome) -> bool {
     if outcome.is_error {
         return false;
     }
@@ -2226,7 +2563,7 @@ fn skipped_precondition_outcome(detail: &str, upstream: &Value) -> ToolOutcome {
     }
 }
 
-fn inject_host_approved_confirmed(args: &mut Value) {
+pub(crate) fn inject_host_approved_confirmed(args: &mut Value) {
     if let Some(obj) = args.as_object_mut() {
         obj.insert("_hostApprovedConfirmed".into(), json!(true));
     }
@@ -2238,12 +2575,24 @@ enum ChainedCallGate {
     HardBlocked(String),
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_chained_call(
     i: usize,
     calls: &[(String, String, Value)],
     deps: &[Result<Vec<usize>, String>],
     results: &[Option<Value>],
     cancelled: &AtomicBool,
+) -> ChainedCallGate {
+    resolve_chained_call_for(i, calls, deps, results, cancelled, false)
+}
+
+fn resolve_chained_call_for(
+    i: usize,
+    calls: &[(String, String, Value)],
+    deps: &[Result<Vec<usize>, String>],
+    results: &[Option<Value>],
+    cancelled: &AtomicBool,
+    ctf_enabled: bool,
 ) -> ChainedCallGate {
     if cancelled.load(Ordering::SeqCst) {
         return ChainedCallGate::HardBlocked(CANCELLED_TEXT.into());
@@ -2268,29 +2617,42 @@ fn resolve_chained_call(
                 return ChainedCallGate::Skipped(skipped_precondition_outcome("upstream_skipped", &up));
             }
         }
-        if session::is_agent_tool(&calls[d].1) || calls[d].1 == crate::lyra::mcp::TOOL_NAME {
+        if !ctf_enabled
+            && (session::is_agent_tool(&calls[d].1) || calls[d].1 == crate::lyra::mcp::TOOL_NAME)
+        {
             return ChainedCallGate::HardBlocked(
                 "前置界面/agent/MCP 调用需回读结果确认业务成功，本项未执行；不能把工具返回当作任务成功".into(),
+            );
+        }
+        if ctf_enabled && session::is_agent_tool(&calls[d].1) {
+            return ChainedCallGate::HardBlocked(
+                "前置分身调用属异步后台交付，不能用 _after 同批阻塞串联；本项未执行".into(),
             );
         }
     }
 
     let raw_args = &calls[i].2;
-    let has_screen_dep = dep_list.iter().any(|&d| screen_tool(&calls[d].1));
+    let has_guarded_dep = dep_list.iter().any(|&d| {
+        screen_tool(&calls[d].1) || (ctf_enabled && calls[d].1 == crate::lyra::mcp::TOOL_NAME)
+    });
     let when_val = raw_args.get("_when").filter(|v| !v.is_null());
-    if has_screen_dep {
+    if has_guarded_dep {
         let non_empty_when = when_val
             .and_then(Value::as_object)
             .is_some_and(|m| !m.is_empty());
         if !non_empty_when {
             return ChainedCallGate::HardBlocked(
-                "前置界面调用需附带非空 _when 条件守卫（如 {\"handoff\":true} 或 {\"ok\":true}）确认业务状态，否则必须先回读结果；本项未执行".into(),
+                if ctf_enabled {
+                    "前置界面或 MCP 调用需附带非空 _when 条件守卫（如 {\"handoff\":true} 或 {\"ok\":true}）确认业务状态，否则必须先回读结果；本项未执行".into()
+                } else {
+                    "前置界面调用需附带非空 _when 条件守卫（如 {\"handoff\":true} 或 {\"ok\":true}）确认业务状态，否则必须先回读结果；本项未执行".into()
+                },
             );
         }
     }
 
     if let Some(when) = when_val {
-        if let Err((detail, summary)) = evaluate_when_guard(when, dep_list, results) {
+        if let Err((detail, summary)) = evaluate_when_guard_for(when, dep_list, results, ctf_enabled) {
             return ChainedCallGate::Skipped(skipped_precondition_outcome(&detail, &summary));
         }
     }
@@ -2299,7 +2661,7 @@ fn resolve_chained_call(
     if let Some(obj) = sanitized.as_object_mut() {
         obj.remove("_hostApprovedConfirmed");
     }
-    match interpolate_step_bindings(&sanitized, results, i) {
+    match interpolate_step_bindings_for(&sanitized, results, i, ctf_enabled) {
         Ok(effective) => ChainedCallGate::Ready(effective),
         Err(bind_err) => {
             let up = dep_list
@@ -2430,6 +2792,12 @@ async fn execute_checked(
             } else {
                 crate::lyra::scene::switch(s, &effective_args)
             }
+        } else if s.ctf_enabled && name == crate::lyra::ctf_flow::TOOL_NAME {
+            let flow_res = crate::lyra::ctf_flow::execute(s, id, &effective_args, on_event).await;
+            if let Some(act) = flow_res.pending_confirmation {
+                *paused_confirmation = Some(act);
+            }
+            flow_res.outcome
         } else if name == "recall" {
             recall(s, &effective_args)
         } else if matches!(
@@ -2458,7 +2826,10 @@ async fn execute_checked(
             s.dynamic_prompt = dynamic;
             s.mcp.get_mut().close();
             match crate::lyra::mcp::McpSession::new(s.mcp_config.clone(), s.cwd.clone(), s.read_only) {
-                Ok(next) => *s.mcp.get_mut() = next,
+                Ok(mut next) => {
+                    next.set_ctf_enabled(s.ctf_enabled);
+                    *s.mcp.get_mut() = next;
+                }
                 // 工具集必须保持不变：删掉 mcp 会让同一模型的前缀在切目录后整体失效。
                 Err(error) => outcome.content.push(json!({"type":"text", "text":format!("工作目录已切换；MCP 重新初始化失败，mcp 工具在修复前不可用：{error}")})),
             }
@@ -2510,7 +2881,7 @@ async fn run_tools_with_speculative(
                 name: name.clone(),
                 args: raw_args.clone(),
             });
-            let mut outcome = match resolve_chained_call(start, calls, &deps, &results, &s.cancelled) {
+            let mut outcome = match resolve_chained_call_for(start, calls, &deps, &results, &s.cancelled, s.ctf_enabled) {
                 ChainedCallGate::HardBlocked(error) => text_outcome(error, true),
                 ChainedCallGate::Skipped(skip) => skip,
                 ChainedCallGate::Ready(effective_args) => execute_checked(
@@ -2553,7 +2924,7 @@ async fn run_tools_with_speculative(
         let mut batch_speculative: Vec<Option<SpeculativeRun>> = (0..calls.len()).map(|_| None).collect();
         for i in start..end {
             let can_use_spec = deps[i].as_ref().is_ok_and(|d| d.is_empty())
-                && is_speculative_readonly(&calls[i].1, &calls[i].2)
+                && is_speculative_readonly_for(&calls[i].1, &calls[i].2, shared.ctf_enabled)
                 && !(start..i).any(|j| tools_conflict_with_headless(&shared.cwd, &calls[j], &calls[i], browser_headless));
             if can_use_spec {
                 batch_speculative[i] = speculative.take(&calls[i].0);
@@ -2615,7 +2986,7 @@ async fn run_tools_with_speculative(
                     continue;
                 }
 
-                let mut effective_args = match resolve_chained_call(i, calls, &deps, &results, &shared.cancelled) {
+                let mut effective_args = match resolve_chained_call_for(i, calls, &deps, &results, &shared.cancelled, shared.ctf_enabled) {
                     ChainedCallGate::HardBlocked(error) => {
                         on_event(TurnEvent::ToolStart {
                             id: id.clone(),
@@ -2877,6 +3248,9 @@ async fn call_tool(
         object.remove("_after");
         object.remove("_when");
         object.remove("_bind");
+        if s.ctf_enabled {
+            object.remove("_final_if");
+        }
     }
     let args = &args;
     if name == "context_budget" {
@@ -3001,7 +3375,7 @@ async fn call_tool(
         );
         return outcome;
     }
-    let outcome = execute(
+    let exec_fut = execute(
         &s.cwd,
         name,
         args,
@@ -3011,10 +3385,24 @@ async fn call_tool(
         Some(&s.cancelled),
         &s.session_id,
         progress,
-    ).await;
+    );
+    let outcome = if s.ctf_enabled {
+        crate::lyra::tools::CTF_REFLEXIVE_SLICE.scope((), exec_fut).await
+    } else {
+        exec_fut.await
+    };
     let duration_ms = exec_start.elapsed().as_millis() as u64;
     record_tool_metric(name, duration_ms, lock_wait_ms, &outcome, false);
     outcome
+}
+
+pub(crate) async fn call_tool_for_flow(
+    s: &Session,
+    id: &str,
+    name: &str,
+    args: &Value,
+) -> ToolOutcome {
+    call_tool(s, id, name, args, None, &[]).await
 }
 
 fn acp_tool(s: &mut Session, name: &str, args: &Value) -> ToolOutcome {
@@ -3236,6 +3624,7 @@ pub(crate) mod tests {
             max_tool_rounds: None,
             stuck_loop_guard: false,
             confirm_policy: ConfirmPolicy::Off,
+            ctf_enabled: false,
         }
     }
 
@@ -4867,5 +5256,360 @@ pub(crate) mod tests {
         assert_eq!(entries[6]["data"]["tool"], "jianlai_act");
         assert_eq!(entries[6]["data"]["isError"], false);
         assert_eq!(entries[6]["data"]["softError"], true);
+    }
+
+    #[tokio::test]
+    async fn ctf_disabled_preserves_exact_legacy_schemas_and_zero_side_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("src.rs"), "fn broken() {}\n").unwrap();
+        let fail_cmd = if cfg!(windows) {
+            "Write-Error 'error[E0308]: --> src.rs:1:1'; exit 1"
+        } else {
+            "printf 'error[E0308]: --> src.rs:1:1\\n' >&2; exit 1"
+        };
+        let stream = Some(vec![json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "b1",
+                        "function": {
+                            "name": "bash",
+                            "arguments": json!({ "command": fail_cmd, "timeout": 5 }).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })]);
+        let (url, bodies) = capturing_server(vec![stream, text_reply("legacy done")]).await;
+        let mut s = test_session(url, dir.path().to_path_buf());
+        assert!(!s.ctf_enabled);
+        s.read_only = false;
+        s.shell = Some(crate::lyra::prompt::detect_shell());
+        s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+
+        let out = run_turn(&mut s, Some(user_message("run fail", &[])), &mut |_| {}).await;
+        assert!(out.error.is_none());
+
+        // 1. Wire schemas in default mode contain zero CTF fields (`_final_if`, `exitCode` in `_when`, or `ctf_flow`).
+        let req0: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+        let tools_arr = req0["tools"].as_array().unwrap();
+        assert!(!tools_arr.iter().any(|t| t["function"]["name"] == "ctf_flow"));
+        let bash_props = &tools_arr
+            .iter()
+            .find(|t| t["function"]["name"] == "bash")
+            .unwrap()["function"]["parameters"]["properties"];
+        assert!(bash_props.get("_final_if").is_none());
+        assert!(bash_props["_when"]["properties"].get("exitCode").is_none());
+
+        // 2. Bash error output in default mode has zero `[自反射源码切片...]`.
+        let tool_res = s.history.items().iter().find(|m| m["role"] == "toolResult").unwrap();
+        let res_txt = tool_res["content"][0]["text"].as_str().unwrap();
+        assert!(!res_txt.contains("自反射源码切片"), "default mode must not append reflexive slice: {res_txt}");
+
+        // 3. Default `resolve_chained_call` keeps blocking `_after` on `mcp` even when `_when` is provided.
+        let legacy_mcp_chain = resolve_chained_call(
+            1,
+            &[
+                ("c1".into(), "mcp".into(), json!({"op":"describe","server":"s","tool":"t"})),
+                ("c2".into(), "mcp".into(), json!({"op":"call","server":"s","tool":"t","_after":[1],"_when":{"ok":true}})),
+            ],
+            &[Ok(vec![]), Ok(vec![0])],
+            &[Some(json!({"isError":false,"content":[{"type":"text","text":"ok"}]})), None],
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(legacy_mcp_chain, ChainedCallGate::HardBlocked(_)));
+    }
+
+    #[tokio::test]
+    async fn conditional_terminal_commit_final_if_finishes_in_single_llm_request_or_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let verify_cat = if cfg!(windows) {
+            "Get-Content -Raw target.txt"
+        } else {
+            "cat target.txt"
+        };
+        let one_shot_stream = Some(vec![json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "c_write",
+                            "function": {
+                                "name": "write",
+                                "arguments": json!({
+                                    "path": "target.txt",
+                                    "content": "VERIFIED_PAYLOAD"
+                                }).to_string()
+                            }
+                        },
+                        {
+                            "index": 1,
+                            "id": "c_check",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json!({
+                                    "command": verify_cat,
+                                    "timeout": 5,
+                                    "_after": [1],
+                                    "_final_if": {
+                                        "when": {
+                                            "exitCode": 0,
+                                            "stdoutContains": "VERIFIED_PAYLOAD"
+                                        },
+                                        "reply": "单轮写入并实测通过：${2.text}"
+                                    }
+                                }).to_string()
+                            }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30 }
+        })]);
+
+        // Case 1: Guard passes -> 1 single LLM HTTP request total (Round 2 sampling skipped!).
+        let (url_ok, bodies_ok) = capturing_server(vec![
+            one_shot_stream,
+            text_reply("不应触发第二次模型请求"),
+        ])
+        .await;
+        let mut s_ok = test_session(url_ok, dir.path().to_path_buf());
+        s_ok.ctf_enabled = true;
+        s_ok.read_only = false;
+        s_ok.shell = Some(crate::lyra::prompt::detect_shell());
+        s_ok.tools
+            .extend(crate::lyra::tools::tool_set(false, false, false));
+
+        let mut deltas = String::new();
+        let out_ok = run_turn(
+            &mut s_ok,
+            Some(user_message("写文件并校验", &[])),
+            &mut |ev| {
+                if let TurnEvent::TextDelta(t) = ev {
+                    deltas.push_str(&t);
+                }
+            },
+        )
+        .await;
+        assert!(out_ok.error.is_none() && !out_ok.cancelled, "{out_ok:?}");
+        assert_eq!(
+            bodies_ok.lock().unwrap().len(),
+            1,
+            "_final_if 条件满足时必须省掉收尾空确认采样，仅发 1 次 LLM 请求"
+        );
+        assert!(
+            deltas.contains("单轮写入并实测通过：VERIFIED_PAYLOAD"),
+            "missing interpolated terminal reply delta: {deltas}"
+        );
+        let last_msg = s_ok.history.items().last().unwrap();
+        assert_eq!(last_msg["role"], "assistant");
+        assert!(crate::lyra::history::text_content(&last_msg["content"])
+            .contains("单轮写入并实测通过：VERIFIED_PAYLOAD"));
+
+        // Case 2: Guard fails (non-zero exit) -> Never fabricates completion; falls back to Round 2 LLM!
+        let fail_cmd = if cfg!(windows) {
+            "Write-Output 'bad'; exit 1"
+        } else {
+            "printf 'bad'; exit 1"
+        };
+        let failing_stream = Some(vec![json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "c_fail",
+                        "function": {
+                            "name": "bash",
+                            "arguments": json!({
+                                "command": fail_cmd,
+                                "timeout": 5,
+                                "_final_if": {
+                                    "when": { "exitCode": 0 },
+                                    "reply": "绝不允许在失败时提前收尾"
+                                }
+                            }).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })]);
+        let (url_fb, bodies_fb) = capturing_server(vec![
+            failing_stream,
+            text_reply("校验未过，正常回退到第二轮分析报错"),
+        ])
+        .await;
+        let mut s_fb = test_session(url_fb, dir.path().to_path_buf());
+        s_fb.ctf_enabled = true;
+        s_fb.read_only = false;
+        s_fb.shell = Some(crate::lyra::prompt::detect_shell());
+        s_fb.tools
+            .extend(crate::lyra::tools::tool_set(false, false, false));
+
+        let out_fb = run_turn(
+            &mut s_fb,
+            Some(user_message("执行失败命令", &[])),
+            &mut |_| {},
+        )
+        .await;
+        assert!(out_fb.error.is_none());
+        assert_eq!(
+            bodies_fb.lock().unwrap().len(),
+            2,
+            "_final_if 未满足时必须回退进入第 2 轮模型采样"
+        );
+        let hist_str = serde_json::to_string(s_fb.history.items()).unwrap();
+        assert!(!hist_str.contains("绝不允许在失败时提前收尾") || !s_fb.history.items().iter().any(|m| {
+            m["role"] == "assistant" && crate::lyra::history::text_content(&m["content"]).contains("绝不允许在失败时提前收尾")
+        }));
+        assert_eq!(
+            crate::lyra::history::text_content(&s_fb.history.items().last().unwrap()["content"]),
+            "校验未过，正常回退到第二轮分析报错"
+        );
+    }
+
+    #[tokio::test]
+    async fn speculative_pool_v2_continues_non_conflicting_reads_after_earlier_write_and_chains_mcp_when() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mutated.txt"), "old_body").unwrap();
+        std::fs::write(dir.path().join("independent.txt"), "speculative_body").unwrap();
+
+        let mixed_stream = Some(vec![
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "w_mut",
+                            "function": {
+                                "name": "write",
+                                "arguments": json!({"path":"mutated.txt","content":"new_body"}).to_string()
+                            }
+                        }]
+                    }
+                }]
+            }),
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 1,
+                            "id": "r_conflict",
+                            "function": {
+                                "name": "read",
+                                "arguments": json!({"path":"mutated.txt"}).to_string()
+                            }
+                        }]
+                    }
+                }]
+            }),
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 2,
+                            "id": "r_indep",
+                            "function": {
+                                "name": "read",
+                                "arguments": json!({"path":"independent.txt"}).to_string()
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+        ]);
+
+        let (url, _) = capturing_server(vec![mixed_stream, text_reply("done")]).await;
+        let mut s = test_session(url, dir.path().to_path_buf());
+        s.ctf_enabled = true;
+        s.session_id = "spec-v2-metrics".into();
+        s.sessions_root = Some(dir.path().to_path_buf());
+        s.read_only = false;
+        s.shell = Some(crate::lyra::prompt::detect_shell());
+        s.tools
+            .extend(crate::lyra::tools::tool_set(false, false, false));
+
+        let out = crate::session_diagnostics::SESSION
+            .scope(
+                Some((dir.path().to_path_buf(), "spec-v2-metrics".into())),
+                run_turn(&mut s, Some(user_message("mixed write + reads", &[])), &mut |_| {}),
+            )
+            .await;
+        assert!(out.error.is_none());
+
+        let conflict_res = s
+            .history
+            .items()
+            .iter()
+            .find(|m| m["toolCallId"] == "r_conflict")
+            .unwrap();
+        assert!(conflict_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("new_body"));
+
+        let entries =
+            crate::session_diagnostics::read_session_metrics(dir.path(), "spec-v2-metrics");
+        let read_metrics: Vec<&Value> = entries
+            .iter()
+            .filter(|e| e["kind"] == "tool_call" && e["data"]["tool"] == "read")
+            .collect();
+        assert_eq!(read_metrics.len(), 2, "{entries:?}");
+        assert!(
+            read_metrics.iter().any(|e| e["data"]["speculative"] == true),
+            "无冲突的后续 read 必须在流式阶段继续投机预执行: {read_metrics:?}"
+        );
+        assert!(
+            read_metrics.iter().any(|e| e["data"]["speculative"] == false),
+            "与前置 write 冲突的同路径 read 严禁抢跑投机执行: {read_metrics:?}"
+        );
+
+        // Verify `mcp` `_after` chaining in CTF mode requires non-empty `_when` guard.
+        let unguarded_mcp = resolve_chained_call_for(
+            1,
+            &[
+                ("c1".into(), "mcp".into(), json!({"op":"describe","server":"s","tool":"t"})),
+                ("c2".into(), "mcp".into(), json!({"op":"call","server":"s","tool":"t","_after":[1]})),
+            ],
+            &[Ok(vec![]), Ok(vec![0])],
+            &[
+                Some(json!({"isError":false,"content":[{"type":"text","text":"speculative_body"}]})),
+                None,
+            ],
+            &AtomicBool::new(false),
+            true,
+        );
+        assert!(matches!(unguarded_mcp, ChainedCallGate::HardBlocked(_)));
+
+        let guarded_mcp = resolve_chained_call_for(
+            1,
+            &[
+                ("c1".into(), "mcp".into(), json!({"op":"describe","server":"s","tool":"t"})),
+                (
+                    "c2".into(),
+                    "mcp".into(),
+                    json!({
+                        "op": "call",
+                        "server": "s",
+                        "tool": "t",
+                        "_after": [1],
+                        "_when": { "ok": true, "textContains": "speculative_body" }
+                    }),
+                ),
+            ],
+            &[Ok(vec![]), Ok(vec![0])],
+            &[
+                Some(json!({"isError":false,"content":[{"type":"text","text":"speculative_body"}]})),
+                None,
+            ],
+            &AtomicBool::new(false),
+            true,
+        );
+        assert!(matches!(guarded_mcp, ChainedCallGate::Ready(_)));
     }
 }

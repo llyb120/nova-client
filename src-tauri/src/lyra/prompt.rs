@@ -715,7 +715,35 @@ pub(super) const FLOW_SUBAGENTS: &str = r#"
 
 分身仅在已获授权且多个独立任务的并行收益明显时使用。直接调用 spawn_agent，指定 message 的范围、完成标准和约束。只派最少够用的分身，并发上限 6、深度 1。分身继承当前工具权限和调度方式，不能再派分身。无需重复完成已委派的工作。仅有分身未交付且没有其它工作时用 wait_agent。后台命令自动交回，勿轮询。分身失败不自动重派，先核实未完成项。所有结果交回并核实后再宣告完成。"#;
 
+pub(super) const CTF_SUBAGENT_GUIDE: &str = r#"
+
+并行分身（一次性任务；只读 Stage 可回看）：
+- 仅在本轮已开放分身、任务有 ≥2 条互不依赖且可独立验收的工作，并行收益明显大于启动、重复上下文和汇总成本时派。一次检索、简单修改、强依赖或需要频繁交换中间结论的任务自己做；不要为凑并行扩大范围。不开分身不等于串行：互不依赖的工具仍同轮一起发，不要改成一轮一个。
+- 只派最少够用的分身。message 写清目标、约束、负责范围和完成标准，避免重复劳动或多人修改同一文件。确定的独立任务同轮 spawn_agent；父会话继续其它工作，不重复做已派任务。分身继承当前模型、工具和工作目录，并发上限 6、深度 1，不能再派生分身。
+- context 按所需历史选：省略（默认）继承当前可见历史，适合依赖已读正文或已有决定；none 用于任务自洽、不需要父历史；turn:N 只继承到眼前第 N 条 user 及其后、下一条 user 之前的回复（从 1 起）。先数再填；最后一轮或不确定就省略。写错、越界或 0 退回全部历史，不是空白。共享前缀沿用父会话 prompt_cache_key。
+- 要继承同轮 read / polaris 的结果，给 spawn_agent 加 _after 指向这些调用；只带入已返回的结果，不必多等一轮。继承的完整正文视为已读，未失效的同一路径和行段不要重读。
+- 只有本会话成功 spawn_agent 且报告尚未交付、独立工作也已做完，才用 wait_agent；第一次就能等，同批其它工具先执行。bash 的 jobId 不是分身。只有后台命令时不要调 wait_agent 或用 bash_poll 空等：没有别的工作就简述尚待哪项结果，不调用工具。运行时静默等待，结果到达后在同一任务内继续，可被用户补充或取消打断。全部所属后台任务与分身结果都已消费后才能声称整体完成；此前只能汇报阶段进度，不用轮询或 detach 绕过等待与核验。
+- 多分身并行改不同代码模块时可传 isolate="worktree"（各自在独立临时 Git 工作树执行并自动产出补丁路径，零文件锁冲突）及可选 verify_cmd（结束前由运行时自动核验并在未通过时内部自愈，确保交回已过检补丁）。
+- 分身结束即销毁，只交回报告（改动、验证结果和未完成项），探索历史不会回流。确需续做时携带结论重新 spawn_agent，同名须等上一份结束；不需要的用 interrupt_agent 取消。errored / interrupted 不算完成：不要自动重派，先判断自己接手或报告阻塞，不重放已成功操作。后续是否再派仍按同一收益门槛判断；分身不能跨进程重启恢复。"#;
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn scheduler_prompt(options: &SystemPromptOptions, flow: bool) -> (String, String) {
+    scheduler_prompt_for(
+        options,
+        if flow {
+            crate::settings::LyraScheduler::Flow
+        } else {
+            crate::settings::LyraScheduler::Default
+        },
+    )
+}
+
+pub(super) fn scheduler_prompt_for(
+    options: &SystemPromptOptions,
+    scheduler: crate::settings::LyraScheduler,
+) -> (String, String) {
+    let flow = scheduler == crate::settings::LyraScheduler::Flow;
+    let ctf = scheduler == crate::settings::LyraScheduler::Ctf;
     let minimal = options.minimal_scope.as_deref();
     let allow_browser = !options.read_only
         && options.desktop
@@ -758,6 +786,9 @@ pub(super) fn scheduler_prompt(options: &SystemPromptOptions, flow: bool) -> (St
         } else {
             Some("- edit / write: 单文件编辑或写入")
         },
+        (ctf && !read_only && coding_tools).then_some(
+            "- ctf_flow: 跨工具编译态事务流（单轮闭环执行读取/提取/循环/分支/多文件原子编辑 transact_edit + 构建校验，中间输出留瞬态内存不污染历史，仅回传副作用账本与 return 结果）",
+        ),
         // 只读模式外一律列出：这行是 system 的一部分，随档位或关键词变化就会断掉整段前缀。
         // 本模型到底能不能派，写在可变段（subagent_policy_line）。
         (coding_tools && options.subagents).then_some(
@@ -845,9 +876,15 @@ pub(super) fn scheduler_prompt(options: &SystemPromptOptions, flow: bool) -> (St
                 (false, true) => "run_steps(steps)",
                 (false, false) => "批动作接口",
             };
-            format!(
-                "减少模型往返、真正并发：\n- 每轮先找出所有参数已知的工作，一次提交尽可能多的工具调用（运行时最多同时执行 8 项）；只有下一步参数依赖未知结果或工具要求单独调用时才回模型决定，不猜参数、不扩大授权、不为凑批次造工作。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 跨界面工具同轮串联可配 _after + _when 守卫（handoff / urlContains / windowContains / hasClipboard）并用 `$1.路径` 绑定输出；无守卫的跨端/MCP 调用按最新返回推进；同域连续界面步骤直接用 {ui_batch_hint} 批执行。\n- 失败只处理失败分支，不重放成功项。\n- 长任务不空等：编译/测试/下载等预计超过 20 秒的命令，发出那一轮就同轮带上不依赖它的工作（读代码、改别的文件、跑另一组验证），不要等它转后台才想下一步；转后台后先做别的；任务一结束运行时会自动交回结果，不必 bash_poll，不要在中间空等。"
-            )
+            if ctf {
+                format!(
+                    "减少模型往返、真正并发：\n- 每轮先找出所有参数已知的工作，一次提交尽可能多的工具调用（运行时最多同时执行 8 项）；只有下一步参数依赖未知结果或工具要求单独调用时才回模型决定，不猜参数、不扩大授权、不为凑批次造工作。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 跨界面工具同轮串联可配 _after + _when 守卫（handoff / urlContains / windowContains / hasClipboard）并用 `$1.路径` 绑定输出；无守卫的跨端/MCP 调用按最新返回推进；同域连续界面步骤直接用 {ui_batch_hint} 批执行。\n- 多步确定性流水线（读取提取 → 循环批改 → 多文件联动修改 + 编译校验）优先合并进一次 ctf_flow（多文件修改用 op=\"transact_edit\" 配 verify 自动原子回滚与报错切片）；最后一步确定性校验命令可附带 _final_if({{when, reply}})，断言成立时由运行时直接交付回复、免去尾轮空转；MCP 已知服务与工具名时可在 op=\"call\" 传 auto_describe=true 一步校验并调用。\n- 失败只处理失败分支，不重放成功项（bash 非零退出已自动附带报错行源码切片，直接据此 edit，不重复 read）。\n- 长任务不空等：编译/测试/下载等预计超过 20 秒的命令，发出那一轮就同轮带上不依赖它的工作（读代码、改别的文件、跑另一组验证），不要等它转后台才想下一步；转后台后先做别的；任务一结束运行时会自动交回结果，不必 bash_poll，不要在中间空等。"
+                )
+            } else {
+                format!(
+                    "减少模型往返、真正并发：\n- 每轮先找出所有参数已知的工作，一次提交尽可能多的工具调用（运行时最多同时执行 8 项）；只有下一步参数依赖未知结果或工具要求单独调用时才回模型决定，不猜参数、不扩大授权、不为凑批次造工作。\n- 互不依赖的调用分别发出（如多个独立路径同轮并行 read），不要用分号或 && 合成一条串行命令冒充并行。\n- 有顺序要求的步骤也同轮提交，用可选 _after:[序号] 声明必须先成功的本轮调用（从 1 计数，只能引用更早项）；前置失败会跳过后继，无关分支继续。例：第1项长任务、第2项短任务、第3项依赖第2项，则只给第3项 _after:[2]，它在第2项完成后立即启动。\n- 命令或 edit 会改文件时，依赖其结果的读取、验证或后续 edit 必须显式 _after 它；共用输出目录、数据库或其他资源的操作不算独立。\n- 跨界面工具同轮串联可配 _after + _when 守卫（handoff / urlContains / windowContains / hasClipboard）并用 `$1.路径` 绑定输出；无守卫的跨端/MCP 调用按最新返回推进；同域连续界面步骤直接用 {ui_batch_hint} 批执行。\n- 失败只处理失败分支，不重放成功项。\n- 长任务不空等：编译/测试/下载等预计超过 20 秒的命令，发出那一轮就同轮带上不依赖它的工作（读代码、改别的文件、跑另一组验证），不要等它转后台才想下一步；转后台后先做别的；任务一结束运行时会自动交回结果，不必 bash_poll，不要在中间空等。"
+                )
+            }
         },
         // ponytail 开启时其“末尾写跳过项与风险”优先，汇报规则不再禁止这类声明。
         format!(
@@ -989,6 +1026,9 @@ mod tests {
         let (flow, _) = scheduler_prompt(&options, true);
         assert!(flow.contains("直接调用当前可用工具") && flow.contains("await decide"));
         assert!(!flow.contains("_after:") && !flow.contains("一次提交尽可能多的工具调用"));
+        assert!(!prompt.contains("ctf_flow") && !prompt.contains("_final_if") && !flow.contains("ctf_flow"));
+        let (ctf, _) = scheduler_prompt_for(&options, crate::settings::LyraScheduler::Ctf);
+        assert!(ctf.contains("- ctf_flow:") && ctf.contains("_final_if") && ctf.contains("auto_describe=true"));
         assert!(!prompt.contains("你是 Lyra") && !prompt.contains("exec_command"));
         assert!(prompt.contains("‘无风险’声明") && !prompt.contains("Ponytail"));
         assert!(prompt.contains("![图片说明](<图片地址>)") && prompt.contains("绝对路径"));

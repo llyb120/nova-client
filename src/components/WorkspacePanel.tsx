@@ -68,9 +68,13 @@ export default function WorkspacePanel(props: {
   const currentCwd = () => threadCwdOf(props.threadId);
   // 视图选择是全局偏好：在一个会话里切到 Git，别的会话也默认停在 Git。
   // CLI 会话不支持看板/产物/浏览器/上下文，自动就地回落到文件页（不破坏普通会话偏好）。
-  const canFlow = createMemo(() => !!state.settings?.flowSchedulerEnabled && !props.isCliThread
+  const isFlowScheduler = () =>
+    state.settings?.lyraScheduler
+      ? state.settings.lyraScheduler === "flow"
+      : !!state.settings?.flowSchedulerEnabled;
+  const canFlow = createMemo(() => isFlowScheduler() && !props.isCliThread
     && state.threads.some(t => t.id === threadId && t.agentKind === "lyra" && t.roamingRole !== "guest"));
-  createEffect(() => state.settings?.flowSchedulerEnabled, enabled => {
+  createEffect(() => isFlowScheduler(), enabled => {
     if (!enabled && showFlow()) setShowFlow(false);
   });
   const mode = (): WorkspaceMode | "flow" => {

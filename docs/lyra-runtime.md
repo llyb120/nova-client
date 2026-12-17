@@ -16,9 +16,32 @@ Lyra 只为当前会话允许的工具提供精简声明。Chrome 和 Cua 可以
 
 运行 `cargo test --manifest-path src-tauri/Cargo.toml --lib builtin_skill -- --nocapture` 可检查精简声明与补充字段能否还原原始定义，以及四种协议的本地 HTTP 回放、日志恢复、Responses 续接和 Anthropic 截图顺序。这些测试不衡量服务商的实际缓存命中率。
 
-## 工具派发时机
+## 工具派发时机与多调度器（默认 / Flow / 编译态事务流 CTF）
 
-所有工具（包括 `read`、`polaris` 和 `spawn_agent`）都等本次模型输出结束、运行时采纳工具调用后再派发，不在流式输出期间提前执行。流中的工具参数完成通知仅用于解析，不是执行信号。正常派发仍保留同轮独立工具并发、`_after` 依赖及共享文件/屏幕的顺序约束。
+在 **设置 → 高级 → Lyra 调度 → 调度器** 中可按需切换三种调度模式（保存后从下一条请求生效，对其它模式保持 100% 零副作用隔离）：
+
+- **默认调度器（`default`）**：保持原有原生工具列表、同轮独立工具并发、`_after` / `_when` / `_bind` 依赖及共享文件/屏幕顺序约束；流中仅对前缀只读无副作用调用做保守预取（上限 4 路）。
+- **Flow 调度器（`flow`）**：通过 QuickJS 连续流与实时证据折叠调度工具（详见 `docs/lyra-flow.md`）。
+- **编译态事务流（`ctf`，`lyra/ctf_flow.rs`）**：在不破坏 `system_prompt` / 工具表固定缓存前缀与 `prompt_cache_key` 的前提下，启用三层单轮闭环机制；当未选中 `ctf` 时，`system_prompt`、工具 schema、`bash` 报错输出、`mcp`、`scene` 与 `spawn_agent` 均与原有实现逐字节一致。
+
+选中 **编译态事务流（CTF）** 时开放以下三层能力：
+
+1. **单轮确定性前置与收尾闭环**
+   - **冲突感知投机池 2.0（`SpeculativePool`）**：非恢复轮次流式输出期间，每当只读无副作用工具（`read`、`polaris`、`browser_view(screenshot=false)`、只读 `browser_debug` / 经验检索）参数解析完成且不位于屏障工具之后、与流中前置调用无路径/屏幕冲突，立即后台投机预执行（上限 8 路）；若前置已有同路径 `write("a.txt")`，冲突的 `read("a.txt")` 自动拦下等落盘后再读，互不冲突的 `read("b.txt")` 继续投机并行。
+   - **零轮确定性编码预路由（`scene::maybe_pre_enter_coding`）**：当处于 `Lightweight` 起手场景、栈为空、纯文本用户消息（无图片）命中编译器/测试报错特征（如 `error[E`、`panicked at `、`Traceback`、`diff --git `、`error TS`）或当前 `cwd` 下真实存在的仓库源码路径时，首轮采样前直接压栈切入 `Coding` 场景，省去 1 轮 `switch_scene` 往返。
+   - **自反射故障切片（`tools::append_reflexive_error_slices`）**：仅在 `CTF_REFLEXIVE_SLICE` 作用域下，`bash`、`bash_poll` 或事务内 `verify` 非零退出时自动提取指向 `cwd` 内真实源码文件的报错坐标（严格拦截越界路径），去重后附上最多 3 处、每处上下各 12 行带行号原文（总上限 6 KiB），当轮即可直接 `edit`。
+   - **条件终态提交（`_final_if`）**：收尾校验工具可声明 `_final_if: {"when": {...}, "reply": "..."}`（支持 `ok`、`exitCode`、`stdoutContains`、`textContains`、`notTextContains` 及 `${N.path}` 插值）。仅当本批工具全部零报错/零软错误/零跳过且无未决后台任务或分身、断言成立时，直接以 `reply` 作为最终回复收尾，免去尾轮空确认采样。
+   - **MCP 单轮自描述与带守卫链式调用**：`mcp(op="call", auto_describe=true, ...)` 同轮拉取 `inputSchema` 完成本地必填项与类型预检后直调 `tools/call`（预检失败返回 `invalid_tool_arguments` 及精确 `inputSchema` 且不发远端调用）；携带非空 `_when` 守卫时允许通过 `_after` 同轮串联 `mcp`。
+
+2. **跨工具瞬态事务流微内核（`ctf_flow`）**
+   - 非只读编码会话提供 `ctf_flow` 屏障工具，单轮内组合执行 `call`、`parallel`、`for_each`、`if`、`retry_until`、`extract`、`set`、`transact_edit`、`assert` 与 `return`（默认配额 32 次底层调用，上限 64）。
+   - **瞬态内存（Ephemeral Scratchpad）与不可伪造副作用账本（`sideEffectLedger`）**：子步骤大输出仅存于局部变量表（`$var.path` 或 `${var.path}`），不逐条写入 `Session.history`；最终仅入史 1 条含宿主生成的 `sideEffectLedger` 与 `return` 结果的精炼回执。
+   - **多文件原子编辑事务（`op="transact_edit"`）**：一次性编辑多个文件并内联运行 `verify` 命令；任一文件块失配或 `verify` 非零退出且 `rollback_on_fail=true`（默认）时，按原始字节精确原子回滚全部已改文件并附带自反射报错源码切片。完整复用 `ConfirmPolicy`、屏幕锁与用户接管中断保护。
+
+3. **契约自愈与 Worktree 物理隔离分身（`spawn_agent` 扩展）**
+   - CTF 模式下 `spawn_agent` 开放可选 `isolate: "shared" | "worktree"` 与 `verify_cmd`。
+   - `isolate="worktree"` 通过 `git worktree add --detach` 建立独立临时工作树（自动固化父工作区当前已跟踪未提交改动基线），且**仅在分身 `dynamic_prompt` 可变段替换工作目录**，100% 锁定父 `prompt_cache_key`；正常结束时自动导出纯增量 `.patch` 供父会话核验后 `git apply` 合入，并由 RAII `Drop` 自动清理临时目录。
+   - 配置 `verify_cmd` 时，分身完成前自动执行实测验收；非零退出则携带自反射源码切片留在分身内部自愈（最多 2 轮），仍未通过以 `errored` 如实回流。
 
 ## Polaris 检索分析
 
