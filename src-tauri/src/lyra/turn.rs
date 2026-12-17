@@ -1577,6 +1577,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
         let mut output_recovery = s.context.take_output_exhausted(&exhaustion_key(&s.model))
             .then(|| output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()));
         let mut tool_rounds: usize = 0;
+        let mut ctf_explore_streak: usize = 0;
+        let mut ctf_shell_read_hits: usize = 0;
         let mut stuck_detector = StuckLoopDetector::default();
         let mut reminded_flow = String::new();
         loop {
@@ -1589,6 +1591,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 s.history.record(message);
                 // 新指令可能换方向：立刻回用户原档并重置死循环计数。
                 if let Some(governor) = s.governor.as_mut() { governor.reset(); }
+                ctf_explore_streak = 0;
+                ctf_shell_read_hits = 0;
                 stuck_detector.reset();
                 flow.clear();
             }
@@ -2240,6 +2244,21 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             } else {
                 None
             };
+            if s.ctf_enabled
+                && final_commit_reply.is_none()
+                && !takeover
+                && pending_confirmation.is_none()
+                && trip_error.is_none()
+                && !idle
+            {
+                attach_ctf_convergence_and_read_nudge(
+                    s,
+                    &calls,
+                    &mut results,
+                    &mut ctf_explore_streak,
+                    &mut ctf_shell_read_hits,
+                );
+            }
             for message in results {
                 s.history.record(message);
             }
@@ -2432,6 +2451,136 @@ fn payload_is_soft_failure(val: &Value) -> bool {
     val.get("ok").and_then(Value::as_bool) == Some(false)
         || crate::lyra::tools::is_not_executed_error_payload(val)
         || matches!(val.get("status").and_then(Value::as_str), Some("needs_review" | "user_intervened"))
+}
+
+fn is_ctf_shell_file_read_antipattern(cmd: &str) -> bool {
+    static SHELL_READ_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:\bGet-Content\b|\bgc\s+['"$A-Za-z0-9_./\\-]|\[System\.IO\.File\]::ReadAll|\[IO\.File\]::ReadAll|\bsed\s+-n\s+['"]?\d+[,\d]*p|\bawk\s+['"]?NR\s*[<>]=|\bcat\s+-n\s+['"A-Za-z0-9_./\\-])"#,
+        )
+        .unwrap()
+    });
+    let lower = cmd.to_ascii_lowercase();
+    if lower.contains("set-content")
+        || lower.contains("add-content")
+        || lower.contains("out-file")
+        || cmd.contains("<<")
+    {
+        return false;
+    }
+    SHELL_READ_RE.is_match(cmd)
+}
+
+fn ctf_round_had_mutation(calls: &[(String, String, Value)], results: &[Value]) -> bool {
+    for (i, (_, name, args)) in calls.iter().enumerate() {
+        let skipped = results
+            .get(i)
+            .is_some_and(|r| r.pointer("/details/skipped") == Some(&json!(true)));
+        if skipped {
+            continue;
+        }
+        match name.as_str() {
+            "edit" | "write" | "generate_image" | "edit_image" | "nova_control" => return true,
+            "ctf_flow" => {
+                if results
+                    .get(i)
+                    .and_then(|r| r.pointer("/details/sideEffectCount"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+                {
+                    return true;
+                }
+            }
+            "mcp" if args.get("op").and_then(Value::as_str) == Some("call") => return true,
+            _ if is_visual_act_tool(name, args) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn attach_ctf_convergence_and_read_nudge(
+    s: &Session,
+    calls: &[(String, String, Value)],
+    results: &mut [Value],
+    explore_streak: &mut usize,
+    shell_read_hits: &mut usize,
+) {
+    const EXPLORE_SOFT_THRESHOLD: usize = 6;
+    const EXPLORE_HARD_THRESHOLD: usize = 10;
+
+    if results.is_empty() {
+        return;
+    }
+    let has_pending_work = crate::lyra::tools::pending_bash(&s.session_id).is_some()
+        || s.agents.as_ref().is_some_and(|a| a.has_pending() || a.has_ready());
+    if ctf_round_had_mutation(calls, results) {
+        *explore_streak = 0;
+    } else if !has_pending_work {
+        *explore_streak += 1;
+    }
+
+    let used_native_read_or_flow = calls
+        .iter()
+        .any(|(_, name, _)| matches!(name.as_str(), "read" | "ctf_flow" | "polaris"));
+    let shell_read_in_round = !used_native_read_or_flow
+        && calls.iter().any(|(_, name, args)| {
+            name == "bash"
+                && args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_ctf_shell_file_read_antipattern)
+        });
+
+    let mut notes: Vec<String> = Vec::new();
+    if shell_read_in_round {
+        *shell_read_hits += 1;
+        if *shell_read_hits == 1 || (*shell_read_hits >= 3 && (*shell_read_hits - 1) % 2 == 0) {
+            notes.push(
+                "[CTF 调度纠偏] 检测到通过 shell（如 Get-Content / sed -n）读取本地文件行段，这会放弃流式投机预读并付出额外进程启动耗时。后续读取单段文件请直接并发调用 read(path, offset, limit)；读取同一或多个文件的多段不连续行区间请用 ctf_flow 的 op=\"read_slices\" 一次读齐。".into(),
+            );
+        }
+    }
+
+    if *explore_streak == EXPLORE_SOFT_THRESHOLD {
+        notes.push(format!(
+            "[CTF 探索收敛提醒] 已连续只读探索 {} 轮。若主问题的关键证据已核实，请直接收敛输出结论（按例外汇报注明未验证边界即可，勿为低概率边缘假设逐段空转）；若确实还缺必要源码或测试证据，下一轮必须用并行 read（最多 8 路）或单次 ctf_flow(read_slices / parallel) 一次性取齐。",
+            *explore_streak
+        ));
+    } else if *explore_streak >= EXPLORE_HARD_THRESHOLD
+        && (*explore_streak - EXPLORE_HARD_THRESHOLD) % 3 == 0
+    {
+        notes.push(format!(
+            "[CTF 强制收敛提醒] 已连续只读探索 {} 轮。请立即基于当前已证实的证据组织最终答复并如实说明未覆盖范围；除非刚发现推翻既有结论的硬冲突，不要再追加零散探测轮次。",
+            *explore_streak
+        ));
+    }
+
+    if notes.is_empty() {
+        return;
+    }
+
+    crate::session_diagnostics::record_metric(
+        "ctf_convergence_nudge",
+        json!({
+            "exploreStreak": *explore_streak,
+            "shellReadHits": *shell_read_hits,
+            "shellReadInRound": shell_read_in_round,
+        }),
+    );
+
+    if let Some(last) = results.last_mut() {
+        let joined = notes.join("\n");
+        match last.get_mut("builtinSkillHints") {
+            Some(Value::Object(map)) => {
+                map.insert("ctf_nudge".into(), Value::String(joined));
+            }
+            _ => {
+                last["builtinSkillHints"] = json!({ "ctf_nudge": joined });
+            }
+        }
+    }
 }
 
 fn try_resolve_final_commit(
@@ -2798,10 +2947,18 @@ async fn execute_checked(
                 crate::lyra::scene::switch(s, &effective_args)
             }
         } else if s.ctf_enabled && name == crate::lyra::ctf_flow::TOOL_NAME {
+            let started = std::time::Instant::now();
             let flow_res = crate::lyra::ctf_flow::execute(s, id, &effective_args, on_event).await;
             if let Some(act) = flow_res.pending_confirmation {
                 *paused_confirmation = Some(act);
             }
+            record_tool_metric(
+                name,
+                started.elapsed().as_millis() as u64,
+                0,
+                &flow_res.outcome,
+                false,
+            );
             flow_res.outcome
         } else if name == "recall" {
             recall(s, &effective_args)
@@ -5616,5 +5773,106 @@ pub(crate) mod tests {
             true,
         );
         assert!(matches!(guarded_mcp, ChainedCallGate::Ready(_)));
+    }
+    #[tokio::test]
+    async fn ctf_shell_read_antipattern_and_exploration_convergence_nudge_without_mutating_default_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("demo.go"), "package demo\nfunc A() {}\n").unwrap();
+
+        let shell_slice_cmd = if cfg!(windows) {
+            "$p='demo.go'; $a=Get-Content $p; $a[0]"
+        } else {
+            "sed -n '1,2p' demo.go"
+        };
+        let make_bash_round = |idx: usize, cmd: &str| {
+            Some(vec![json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": format!("b{idx}"),
+                            "function": {
+                                "name": "bash",
+                                "arguments": json!({ "command": cmd, "timeout": 5 }).to_string()
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })])
+        };
+
+        // 1. Default mode (`ctf_enabled = false`): 6 consecutive shell-read rounds emit ZERO `ctf_nudge` hints!
+        let mut default_script = Vec::new();
+        for idx in 0..6 {
+            default_script.push(make_bash_round(idx, shell_slice_cmd));
+        }
+        default_script.push(text_reply("default done"));
+        let (url_def, _) = capturing_server(default_script).await;
+        let mut s_def = test_session(url_def, dir.path().to_path_buf());
+        assert!(!s_def.ctf_enabled);
+        s_def.read_only = false;
+        s_def.shell = Some(crate::lyra::prompt::detect_shell());
+        s_def
+            .tools
+            .extend(crate::lyra::tools::tool_set(false, false, false));
+        let out_def = run_turn(&mut s_def, Some(user_message("audit", &[])), &mut |_| {}).await;
+        assert!(out_def.error.is_none());
+        assert!(
+            s_def
+                .history
+                .items()
+                .iter()
+                .all(|m| m["builtinSkillHints"]["ctf_nudge"].is_null()),
+            "非 CTF 模式绝不能注入任何 ctf_nudge"
+        );
+
+        // 2. CTF mode (`ctf_enabled = true`):
+        //    - Round 1 shell-read immediately gets `[CTF 调度纠偏]`
+        //    - Round 6 pure read-only exploration gets `[CTF 探索收敛提醒]` via `builtinSkillHints` (preserving raw tool content!)
+        let harmless_probe = if cfg!(windows) {
+            "Write-Output 'probe'"
+        } else {
+            "printf 'probe'"
+        };
+        let mut ctf_script = vec![make_bash_round(1, shell_slice_cmd)];
+        for idx in 2..=6 {
+            ctf_script.push(make_bash_round(idx, harmless_probe));
+        }
+        ctf_script.push(text_reply("converged review"));
+        let (url_ctf, bodies_ctf) = capturing_server(ctf_script).await;
+        let mut s_ctf = test_session(url_ctf, dir.path().to_path_buf());
+        s_ctf.ctf_enabled = true;
+        s_ctf.session_id = "ctf-nudge-test".into();
+        s_ctf.sessions_root = Some(dir.path().to_path_buf());
+        s_ctf.read_only = false;
+        s_ctf.shell = Some(crate::lyra::prompt::detect_shell());
+        s_ctf
+            .tools
+            .extend(crate::lyra::tools::tool_set(false, false, false));
+
+        let out_ctf = run_turn(&mut s_ctf, Some(user_message("审核提交", &[])), &mut |_| {}).await;
+        assert!(out_ctf.error.is_none());
+
+        let tool_results: Vec<&Value> = s_ctf
+            .history
+            .items()
+            .iter()
+            .filter(|m| m["role"] == "toolResult")
+            .collect();
+        assert_eq!(tool_results.len(), 6);
+        let r1_nudge = tool_results[0]["builtinSkillHints"]["ctf_nudge"]
+            .as_str()
+            .expect("Round 1 shell-read should attach ctf_nudge");
+        assert!(r1_nudge.contains("CTF 调度纠偏") && r1_nudge.contains("read_slices"));
+
+        let r6_nudge = tool_results[5]["builtinSkillHints"]["ctf_nudge"]
+            .as_str()
+            .expect("Round 6 read-only streak should attach convergence nudge");
+        assert!(r6_nudge.contains("CTF 探索收敛提醒") && r6_nudge.contains("连续只读探索 6 轮"));
+
+        // Wire request #7 actually delivered the convergence nudge to the model!
+        let req7 = &bodies_ctf.lock().unwrap()[6];
+        assert!(req7.contains("CTF 探索收敛提醒"));
     }
 }

@@ -1629,21 +1629,48 @@ pub async fn take_finished_bash_all(session: &str) -> Vec<String> {
 
 /// 编译/单测/脚本失败自反射切片（仅 CTF 调度器开启）：从非零退出的命令输出中提取指向当前工作目录内真实源码文件的报错坐标
 ///（最多 3 处不同区间，每处上下各 12 行带行号原文，总上限 6 KiB），使模型拿到报错的当轮即可直接 edit，免去额外的 read 往返。
+fn line_has_diagnostic_anchor(clean_line: &str) -> bool {
+    let lower = clean_line.to_ascii_lowercase();
+    const ANCHORS: &[&str] = &[
+        "error",
+        "fail",
+        "panic",
+        "fatal",
+        "exception",
+        "undefined",
+        "unresolved",
+        "cannot ",
+        "can't ",
+        "invalid ",
+        "mismatch",
+        "syntax",
+        "conflict",
+        "patch does not apply",
+        "build failed",
+        "--- fail",
+        "# [",
+    ];
+    ANCHORS.iter().any(|a| lower.contains(a))
+}
+
 pub(crate) fn append_reflexive_error_slices(root: &Path, text: &mut String) {
     const MAX_SITES: usize = 3;
     const CONTEXT_RADIUS: usize = 12;
     const MAX_TOTAL_BYTES: usize = 6 * 1024;
     const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+    static ANSI_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap()
+    });
     static RUST_LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"-->\s+([^\r\n:]+):(\d+)(?::\d+)?").unwrap()
     });
     static PY_LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"File "([^"\r\n]+)", line (\d+)"#).unwrap()
     });
-    static GENERIC_LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static GENERIC_LINE_LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?m)(?:^|[\s(\[])([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|js|mjs|cjs|jsx|py|go|c|cc|cpp|h|hpp|java|kt|toml|json|vue|svelte))[:(](\d+)(?:[:,]\d+\)?)?",
+            r"(?:^|[\s(\[])([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|js|mjs|cjs|jsx|py|go|c|cc|cpp|h|hpp|java|kt|toml|json|vue|svelte))[:(](\d+)(?:[:,](\d+)\)?($|[:\s\])].*)|(.*))$",
         )
         .unwrap()
     });
@@ -1651,26 +1678,57 @@ pub(crate) fn append_reflexive_error_slices(root: &Path, text: &mut String) {
     let Ok(canon_root) = dunce::canonicalize(root) else {
         return;
     };
+    let clean_full = ANSI_RE.replace_all(text, "");
     let mut raw_hits: Vec<(String, usize)> = Vec::new();
-    for cap in RUST_LOC.captures_iter(text) {
+    for cap in RUST_LOC.captures_iter(&clean_full) {
         if let (Some(p), Some(l)) = (cap.get(1), cap.get(2)) {
             if let Ok(line) = l.as_str().parse::<usize>() {
                 raw_hits.push((p.as_str().trim().to_string(), line));
             }
         }
     }
-    for cap in PY_LOC.captures_iter(text) {
+    for cap in PY_LOC.captures_iter(&clean_full) {
         if let (Some(p), Some(l)) = (cap.get(1), cap.get(2)) {
             if let Ok(line) = l.as_str().parse::<usize>() {
                 raw_hits.push((p.as_str().trim().to_string(), line));
             }
         }
     }
-    for cap in GENERIC_LOC.captures_iter(text) {
-        if let (Some(p), Some(l)) = (cap.get(1), cap.get(2)) {
-            if let Ok(line) = l.as_str().parse::<usize>() {
-                raw_hits.push((p.as_str().trim().to_string(), line));
-            }
+
+    // 逐行过滤通用 `path.ext:line`：严禁将复合命令（如 `rg -n foo; cmd_exit_1`）中的正常搜索命中行误判为报错坐标。
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let clean_lines: Vec<String> = raw_lines
+        .iter()
+        .map(|l| ANSI_RE.replace_all(l, "").into_owned())
+        .collect();
+    for (idx, clean_line) in clean_lines.iter().enumerate() {
+        // Select-String / 高亮 grep 反转色命中标记（`\x1b[7m`）直接跳过。
+        if raw_lines[idx].contains("\x1b[7m") {
+            continue;
+        }
+        let Some(cap) = GENERIC_LINE_LOC.captures(clean_line) else {
+            continue;
+        };
+        let (Some(p), Some(l)) = (cap.get(1), cap.get(2)) else {
+            continue;
+        };
+        let Ok(line) = l.as_str().parse::<usize>() else {
+            continue;
+        };
+        let has_col = cap.get(3).is_some();
+        let tail = cap.get(4).or_else(|| cap.get(5)).map(|m| m.as_str()).unwrap_or("");
+        // `rg -n` / `grep -n` 命中缩进代码行形如 `path.go:118:		if ...`，若本行无报错关键词则判为搜索回显。
+        let looks_like_grep_code_dump =
+            tail.starts_with(":\t") && !line_has_diagnostic_anchor(clean_line);
+        if looks_like_grep_code_dump {
+            continue;
+        }
+        let context_start = idx.saturating_sub(3);
+        let near_diag = clean_lines[context_start..=idx]
+            .iter()
+            .any(|cl| line_has_diagnostic_anchor(cl));
+        if has_col || near_diag {
+            raw_hits.push((p.as_str().trim().to_string(), line));
         }
     }
     if raw_hits.is_empty() {
@@ -1683,7 +1741,12 @@ pub(crate) fn append_reflexive_error_slices(root: &Path, text: &mut String) {
         if seen_windows.len() >= MAX_SITES || line == 0 {
             break;
         }
-        let candidate = Path::new(&raw_path);
+        let norm_path = if cfg!(windows) {
+            raw_path
+        } else {
+            raw_path.replace('\\', "/")
+        };
+        let candidate = Path::new(&norm_path);
         let joined = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else {
@@ -5511,5 +5574,44 @@ mod browser_governance_tests {
             ctf_text.contains("broken_line") && ctf_text.contains("自反射源码切片"),
             "CTF 模式下非零退出 bash 应自动附带报错源码切片: {ctf_text}"
         );
+    }
+    #[test]
+    fn reflexive_error_slicing_ignores_rg_and_select_string_hits_in_compound_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("pkg/gox/parser")).unwrap();
+        std::fs::create_dir_all(cwd.join("pkg/database")).unwrap();
+        std::fs::create_dir_all(cwd.join("services/core/bind")).unwrap();
+        std::fs::create_dir_all(cwd.join("services/v3")).unwrap();
+
+        let dummy_go: String = (1..=300)
+            .map(|i| format!("\t// go line {i}\n"))
+            .collect();
+        std::fs::write(cwd.join("pkg/gox/parser/parser.go"), &dummy_go).unwrap();
+        std::fs::write(cwd.join("pkg/database/databasex.go"), &dummy_go).unwrap();
+        std::fs::write(cwd.join("services/core/bind/attach.go"), &dummy_go).unwrap();
+        std::fs::write(cwd.join("services/v3/store_rank_service_v2.go"), &dummy_go).unwrap();
+
+        // 1. Compound `rg -n` / `Select-String` reverse-video match followed by non-zero exit (`[27]`) -> ZERO slices!
+        let mut rg_no_match = "pkg/gox\\parser\\parser.go:151:\t// 检测文件头的 gox:\x1b[7msmart_scope\x1b[0m 注释\nCommand exited with code 1".to_string();
+        append_reflexive_error_slices(cwd, &mut rg_no_match);
+        assert!(
+            !rg_no_match.contains("自反射源码切片"),
+            "rg / Select-String 命中输出绝不能被误判为报错切片: {rg_no_match}"
+        );
+
+        // 2. Compound `rg -n` code dump followed 6 lines later by git merge-tree conflict (`[81]`) -> ZERO slices on databasex.go!
+        let mut compound_rg_git = "pkg/database/databasex.go:118:\t\tif _db == BigQueryDB {\npkg/database/databasex.go:120:\t\t} else if _db == StatDB {\n5b4f3ce\n100644 a 1\tf.go\n100644 b 2\tf.go\nAuto-merging f.go\nCONFLICT (content): Merge conflict in f.go\nCommand exited with code 1".to_string();
+        append_reflexive_error_slices(cwd, &mut compound_rg_git);
+        assert!(
+            !compound_rg_git.contains("databasex.go:106-130"),
+            "前序 rg 正常代码命中绝不能被后续 git 退出码连坐切片: {compound_rg_git}"
+        );
+
+        // 3. ANSI-colored `git apply --check` error (`[22]`) and `go test` vet error with `line:col:` (`[37]`) -> MUST slice!
+        let mut real_errors = "\x1b[31;1merror: patch failed: services/core/bind/attach.go:285\x1b[0m\nFAIL\tdashboard-backend/services/v3 [build failed]\n# [dashboard-backend/services/v3]\nservices\\v3\\store_rank_service_v2.go:224:3: formatting directive %s\nCommand exited with code 1".to_string();
+        append_reflexive_error_slices(cwd, &mut real_errors);
+        assert!(real_errors.contains("services/core/bind/attach.go:273-297"));
+        assert!(real_errors.contains("services/v3/store_rank_service_v2.go:212-236"));
     }
 }
