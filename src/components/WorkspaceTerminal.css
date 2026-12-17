@@ -73,6 +73,9 @@
 :root[data-theme="fate-assassin"] .workspace-terminal-surface {
   --term-bg:#101225; --term-surface-bg:rgba(16, 18, 37, 0.94); --term-fg:#f2f1ff; --term-ime-bg:#2a294c;
 }
+:root[data-theme="fate-lancer"] .workspace-terminal-surface {
+  --term-bg:#080f20; --term-surface-bg:rgba(8, 15, 32, 0.94); --term-fg:#eef4ff; --term-ime-bg:#283458;
+}
 :root[data-theme="shinjuku"] .workspace-terminal-surface {
   --term-bg:#0b0d15; --term-surface-bg:rgba(11, 13, 21, 0.86); --term-fg:#f4f3fa; --term-ime-bg:#232e45;
 }

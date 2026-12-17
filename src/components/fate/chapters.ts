@@ -74,6 +74,13 @@ const servants = {
     // UBW 第七集，小次郎谈及燕返。
     poem: "一念通神\n\n「没什么了不起的。\n只是一时兴起，\n想斩下飞燕罢了。」",
   },
+  "fate-lancer": {
+    key: "lancer", role: "Lancer", name: "库丘林", latin: "Cú Chulainn",
+    art: new URL("../../assets/fate/lancer.webp", import.meta.url).href,
+    crop: 50, byline: 28, face: "81% 17%",
+    alt: "暴雨中的库丘林俯身蓄势，赤色魔力沿枪身涌向枪尖",
+    poem: "刺穿死棘之枪\n\n枪还未动。\n你的心脏，已经被刺穿了。",
+  },
 } as const satisfies Record<Exclude<FateTheme, "fate-saber">, object>;
 
 export function fateScene(theme: ThemePref, chapter: number | null) {

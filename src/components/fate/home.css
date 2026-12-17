@@ -370,6 +370,83 @@
   letter-spacing: .1em;
   text-shadow: 0 1px 6px #05081e, 0 0 16px #060922;
 }
+/* Gáe Bolg reaches the bottom left corner. Keep the whole diagonal in view. */
+.fate-home[data-scene="lancer"]:not(.fate-gallery) .fate-film {
+  bottom: 0;
+  transform-origin: 30% 80%;
+}
+.fate-home[data-scene="lancer"]:not(.fate-gallery) .fate-art {
+  width: min(100%, 177.68cqh);
+  height: min(100%, 56.28cqw);
+  top: max(0px, 50% - 28.14cqw);
+  object-fit: contain;
+  object-position: 50% 50%;
+  mask-image: linear-gradient(90deg, transparent, black 13%), linear-gradient(black 97.5%, transparent);
+}
+.fate-home[data-scene="lancer"] .fate-weather {
+  --fate-weather-fade: 0;
+}
+.fate-home[data-scene="lancer"] .fate-veil {
+  background: linear-gradient(90deg, #080f20db, #080f2077 26%, transparent 47%);
+  mask-image: linear-gradient(black 52%, transparent 84%);
+}
+@container painting (aspect-ratio > 6/5) or (max-height: 335px) {
+  .fate-home[data-scene="lancer"] .fate-poem {
+    height: 81%;
+    width: 36%;
+    line-height: 1.55;
+  }
+  [data-scene="lancer"] .fate-verse {
+    margin-top: 2cqh;
+  }
+  [data-scene="lancer"] .fate-verse p + p {
+    margin-top: 1.2cqh;
+  }
+}
+@container painting (max-aspect-ratio: 16/9) {
+  .fate-home[data-scene="lancer"]:not(.fate-gallery) .fate-art {
+    mask-image: linear-gradient(transparent, black 8%, black 97.5%, transparent);
+  }
+}
+[data-scene="lancer"] .fate-poem h1 {
+  color: #eff6ff;
+  letter-spacing: -.055em;
+  text-shadow: 0 2px 3px #06112b, 0 0 26px #4379fb66;
+}
+[data-scene="lancer"] .fate-poem h1:after {
+  background: linear-gradient(120deg, #fff, #ff234d 57%, #ffb1be);
+  clip-path: polygon(100% 0, 80% 60%, 69% 50%, 0 100%, 51% 31%, 40% 20%);
+}
+[data-scene="lancer"] .fate-verse p:first-child {
+  color: #ffe6ed;
+  font-size: 1.45em;
+  letter-spacing: .15em;
+  text-indent: .15em;
+  text-shadow: 0 1px 5px #12071a, 0 0 16px #ff2458aa;
+}
+.fate-invocation {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .9em;
+  color: #ff8ba1;
+  font: 600 .52em/1.5 var(--fate-serif);
+  letter-spacing: .28em;
+  text-transform: uppercase;
+}
+.fate-invocation:before, .fate-invocation:after {
+  content: "";
+  width: 2.7em;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, #fc3057);
+}
+.fate-invocation:after {
+  transform: rotate(180deg);
+}
+[data-scene="lancer"] .fate-verse p + p {
+  color: #dce7ff;
+  text-shadow: 0 1px 4px #030915;
+}
 /* Keep the blade in the gap between the seal and the quotation. */
 @container painting ((aspect-ratio > 6/5) and (max-aspect-ratio: 5/2)) or (max-height: 335px) {
   .fate-home[data-scene="assassin"] .fate-poem {
@@ -470,6 +547,14 @@
 }
 /* Keep the gilded dial around the verse below the art in tall windows. */
 @container painting (max-aspect-ratio: 6/5) and (min-height: 336px) {
+  .fate-home[data-scene="lancer"]:not(.fate-gallery) .fate-film {
+    bottom: 47%;
+  }
+  .fate-home[data-scene="lancer"]:not(.fate-gallery) .fate-art {
+    width: min(100%, 94.17cqh);
+    right: max(0px, 50% - 47.085cqh);
+    top: clamp(0px, 53cqh - 56.28cqw, 26.5cqh - 28.14cqw + 24px);
+  }
   .fate-home[data-scene="gilgamesh"]:not(.fate-gallery) .fate-film {
     inset: 0;
   }
@@ -549,7 +634,7 @@
   }
 }
 
-@container painting (max-width:410px) {
+@container painting (max-width:470px) {
   .fate-controls {
     right: 4px;
     flex-wrap: wrap;

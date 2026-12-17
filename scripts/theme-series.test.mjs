@@ -324,7 +324,7 @@ try {
   await page.locator('.fate-gallery').waitFor();
   await page.keyboard.press('Escape');
   await input.waitFor();
-  assert.equal(await picker.count(), 4);
+  assert.equal(await picker.count(), 5);
   await page.getByRole('button', {name: 'Archer · 无限剑制'}).click();
   await theme('fate-archer');
   await page.locator('.fate-cloth:not([hidden])').waitFor();
@@ -555,6 +555,69 @@ try {
   await page.reload({waitUntil:'domcontentloaded'});
   await theme('fate-assassin');
   await page.locator('.fate-home[data-scene="assassin"]').waitFor();
+  assert.ok(!fateArt.has('lancer.webp'), 'Load the spear scene on demand');
+  await input.fill('保留草稿');
+  await page.getByRole('button', {name:'Lancer · 库丘林'}).click();
+  await theme('fate-lancer');
+  await painting.evaluate(el => el.decode());
+  assert.equal(await scene(), 'lancer');
+  assert.equal(await input.inputValue(), '保留草稿');
+  await input.fill('');
+  assert.match(await page.locator('.fate-verse').textContent(), /刺穿死棘之枪Gáe Bolg/);
+  const charge = on => page.waitForFunction(enabled => {
+    const layer = document.querySelector('.fate-weather');
+    const transform = document.querySelector('.fate-film')?.style.transform;
+    return layer && (enabled ? layer.width > 0 && transform?.includes('scale')
+      : layer.width === 0 && transform === '');
+  }, on);
+  await charge(true);
+  await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
+  await shot('lancer');
+  // Sample the point and the dark sky separately to catch full-canvas flashes.
+  const light = await page.evaluate(async () => {
+    const {createSurge} = await import('/src/components/fate/lancer.ts');
+    const canvas = document.createElement('canvas');
+    canvas.width = 1672;
+    canvas.height = 941;
+    const ctx = canvas.getContext('2d',{willReadFrequently:true});
+    const draw = createSurge(document.createElement('div'), ctx, {x:0,y:0,w:1672,h:941,scale:1});
+    const sample = (t,x,y) => {
+      ctx.clearRect(0,0,1672,941);
+      draw(t,1672,941);
+      return ctx.getImageData(x,y,1,1).data[3];
+    };
+    return [sample(0,218,873),sample(2.13,218,873),sample(2.13,240,150)];
+  });
+  assert.ok(light[1] > light[0] + 60 && light[2] < 50, 'Localised spear pulse: ' + light);
+  for (const [width,height] of [[640,470],[800,950],[1440,900]]) {
+    await page.setViewportSize({width,height});
+    await checkActions();
+    assert.ok(await painting.evaluate(el => {
+      const frame = el.getBoundingClientRect();
+      const dock = document.querySelector('.home-composer').getBoundingClientRect();
+      const tipX = frame.left + frame.width * 218/1672;
+      const tipY = frame.top + frame.height * 894/941;
+      return tipX > 0 && tipX < innerWidth && tipY < dock.top;
+    }), 'Gáe Bolg point above the composer at ' + width);
+  }
+  await fateMotion.click();
+  await charge(false);
+  await fateMotion.click();
+  await charge(true);
+  await page.locator('.fate-expand').click();
+  await charge(false);
+  await page.keyboard.press('Escape');
+  await charge(true);
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await charge(false);
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await charge(true);
+  await page.evaluate(()=>window.test.setHome(false));
+  await page.getByText('Lancer  ⁄  库丘林').waitFor();
+  await shot('lancer-chat');
+  await page.reload({waitUntil:'domcontentloaded'});
+  await theme('fate-lancer');
+  await charge(true);
   await page.evaluate(()=>window.test.setState(s => { s.fateChapter=4; }));
   await picker.first().click();
   await theme('fate-saber');
