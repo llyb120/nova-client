@@ -14,7 +14,9 @@ const MAX_PLACES: usize = 20;
 pub(super) struct Survey {
     changed: bool,
     recovered: bool,
-    files: BTreeMap<String, Vec<(usize,usize)>>,
+    files: Ranges,
+    search: Ranges,
+    prior: Ranges,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -43,7 +45,7 @@ fn supported(path: &str) -> bool {
 
 // Normalize paths from native read as well as the current project's Polaris
 // manifest. Never parse free-form prose or generated code as a file list.
-fn relative(cwd: &Path, raw: &str) -> Option<String> {
+pub(super) fn relative(cwd: &Path, raw: &str) -> Option<String> {
     let path = Path::new(raw);
     let relative = if path.is_absolute() { path.strip_prefix(cwd).ok()? } else { path };
     let path = relative.to_str()?.replace('\\', "/");
@@ -88,14 +90,19 @@ impl Survey {
                 let ranges = manifest(&s.cwd, &text_content(&result["content"]));
                 if ranges.is_empty() { return; }
                 self.recovered = true;
-                for path in ranges.into_keys() {
-                    if self.files.len() < MAX_FILES { self.files.entry(path).or_default(); }
+                for (path, spans) in ranges {
+                    if self.search.len() >= MAX_FILES && !self.search.contains_key(&path) { continue; }
+                    let rows = self.search.entry(path).or_default();
+                    rows.extend(spans.into_iter().take(16 - rows.len()));
                 }
             }
             "read" => {
                 let Some(path) = args["path"].as_str().and_then(|v| relative(&s.cwd,v)) else { return };
                 let start = args["offset"].as_u64().unwrap_or(1) as usize;
-                let n = args["limit"].as_u64().unwrap_or(2000).min(2000) as usize;
+                let text = text_content(&result["content"]);
+                let n = text.lines().take(2000).enumerate().take_while(|(i,line)|
+                    line.split_once('|').and_then(|(n,_)| n.parse::<usize>().ok())
+                        == Some(start.saturating_add(*i))).count();
                 self.range(path, start, n);
             }
             // Even when an auxiliary command succeeds we never parse, retain
@@ -112,46 +119,99 @@ impl Survey {
         if ranges.len() < 16 { ranges.push((start, start.saturating_add(n-1))); }
     }
 
-    pub(super) fn restored(&mut self, places: &[Place]) {
-        for place in places { self.files.entry(place.path.clone()).or_default(); }
+    // Only successful host reads enter the prior set. They are context for
+    // this turn, never votes for themselves or a new tool sequence.
+    pub(super) fn prefetched(&mut self, args: &Value, result: &Value) {
+        if !tool_succeeded("read", result) { return; }
+        let (Some(path), Some(start), Some(n)) = (
+            args["path"].as_str(), args["offset"].as_u64(), args["limit"].as_u64(),
+        ) else { return };
+        if start > 0 && n > 0 {
+            self.prior.entry(path.into()).or_default()
+                .push((start as usize, start.saturating_add(n-1) as usize));
+        }
     }
 
     pub(super) fn finish(self, cwd: &Path, answer: &str) -> Vec<Place> {
-        if self.changed || !self.recovered || self.files.is_empty() { return vec![]; }
+        if self.changed || !self.recovered { return vec![]; }
         let words: BTreeSet<_> = IDENT.find_iter(answer).map(|m|m.as_str()).collect();
-        let mut hits = vec![];
-        scan(cwd, &self.files, |path, code, ranges| {
+        let terms = crate::tool_experience::terms(answer);
+        let mut rank_bytes = 1024 * 1024usize;
+        let named = |path: &str| answer.contains(path.rsplit('/').next().unwrap_or(path));
+        // Demand reads and cited files get first access to the scan budget,
+        // even when an earlier search returned a full manifest.
+        let mut files: Vec<_> = self.files.keys().chain(self.search.keys()).chain(self.prior.keys())
+            .collect::<BTreeSet<_>>().into_iter().collect();
+        files.sort_by_key(|p| (!self.files.contains_key(*p), !named(p), !self.search.contains_key(*p)));
+        let mut hits = Vec::new();
+        scan_paths(cwd, files, |path, code| {
+            let direct = self.files.get(path).map(Vec::as_slice).unwrap_or_default();
+            let search = self.search.get(path).map(Vec::as_slice).unwrap_or_default();
+            let prior = self.prior.get(path).map(Vec::as_slice).unwrap_or_default();
             let digest = hash(code);
-            let named = answer.contains(path.rsplit('/').next().unwrap_or(path));
-            for (index, line) in code.lines().enumerate() {
+            let lines: Vec<_> = code.lines().collect();
+            let mention = usize::from(named(path)) * 5;
+            let mut symbols = Vec::new();
+            for (index, line) in lines.iter().enumerate() {
                 let Some(cap) = DEF.captures(line) else { continue };
                 let symbol = &cap[1];
-                let cited = words.contains(symbol);
-                let targeted = contains(ranges, index+1);
-                if !cited || sensitive(symbol) { continue; }
-                let score = 8 + 4 * targeted as usize + 3 * named as usize
-                    + usize::from(symbol.contains('_')) + usize::from(symbol.len() >= 9);
-                hits.push((score, Place { path:path.to_owned(), symbol:symbol.into(),
-                    line:index+1, limit:54, digest:digest.clone() }));
+                if !words.contains(symbol) || sensitive(symbol) { continue; }
+                let line = index + 1;
+                let focus = if contains(direct, line) { 9 }
+                    else if contains(search, line) { 4 }
+                    else if contains(prior, line) { 2 }
+                    else if !search.is_empty() && mention > 0 { 1 }
+                    else { continue };
+                let score = 7 + focus + mention + usize::from(symbol.contains('_'))
+                    + usize::from(symbol.len() >= 9);
+                symbols.push(line);
+                hits.push((score, Place { path:path.into(), symbol:symbol.into(),
+                    line, limit:54, digest:digest.clone() }));
+                if symbols.len() >= 64 { break; }
             }
-            // Tables, documents, logs and other plain text need no language
-            // parser. Replay only the interval the native reader actually saw.
-            for &(start,end) in ranges {
-                if start == 0 || end < start { continue; }
-                hits.push((3 + usize::from(named),Place {
-                    path:path.to_owned(),symbol:String::new(),line:start,
-                    limit:(end-start+1).min(160),digest:digest.clone()
-                }));
+            // For unstructured material, prefer a passage echoed in the final
+            // answer. Store offsets and a digest only, never the matched text.
+            for (ranges, weight) in [(direct, 8), (prior, 2), (search, 1)] {
+                for &(start,end) in ranges {
+                    if start == 0 || start > lines.len() || end < start { continue; }
+                    let end = end.min(lines.len());
+                    if symbols.iter().any(|&n| start <= n && n <= end) { continue; }
+                    if weight == 1 && (mention == 0 || !symbols.is_empty()) { continue; }
+                    let mut best = (0, start);
+                    for (i, row) in lines[start-1..end].iter().enumerate() {
+                        if row.len() > 4096 || row.trim().is_empty() { continue; }
+                        if row.len() > rank_bytes { break; }
+                        rank_bytes -= row.len();
+                        let matches = crate::tool_experience::terms(row)
+                            .intersection(&terms).take(6).count();
+                        if matches > best.0 { best = (matches, start+i); }
+                        if best.0 == 6 { break; }
+                    }
+                    if weight < 8 && mention == 0 && best.0 == 0 { continue; }
+                    let line = if end - start < 64 { start } else { start.max(best.1.saturating_sub(12)) };
+                    let score = weight + mention + best.0;
+                    hits.push((score, Place {
+                        path:path.into(), symbol:String::new(), line,
+                        limit:(end-line+1).min(160), digest:digest.clone(),
+                    }));
+                }
             }
         });
-        hits.sort_by_key(|(score,_)| std::cmp::Reverse(*score));
-        let mut places: Vec<Place> = vec![];
-        for (_,place) in hits {
-            if places.iter().filter(|p|p.path == place.path).count() >= 4
-                || places.iter().any(|p|p.path == place.path && p.line <= place.line
-                    && place.line-p.line < p.limit.min(28)) { continue; }
-            places.push(place);
-            if places.len() >= MAX_PLACES { break; }
+        // Diminishing returns: a fourth snippet from one file must beat the
+        // first useful snippet from a different file by a wide margin.
+        let mut places: Vec<Place> = Vec::new();
+        while places.len() < MAX_PLACES {
+            let next = hits.iter().enumerate().filter_map(|(index,(score,p))| {
+                let mut count = 0;
+                for q in places.iter().filter(|q| q.path == p.path) {
+                    if q.line == p.line || (p.symbol.is_empty() && q.line <= p.line
+                        && p.line-q.line < q.limit.min(28)) { return None; }
+                    count += 1;
+                }
+                (count < 4).then_some(((*score as isize) - 5*count, std::cmp::Reverse(index)))
+            }).max();
+            let Some((_,std::cmp::Reverse(index))) = next else { break };
+            places.push(hits.remove(index).1);
         }
         places
     }
@@ -164,9 +224,13 @@ fn contains(ranges: &[(usize,usize)], line: usize) -> bool {
 // Scan only a bounded set of real source files. Do not follow a project link
 // outside the working tree or trust a path loaded from the local book.
 fn scan(cwd: &Path, files: &Ranges, mut visit: impl FnMut(&str,&str,&[(usize,usize)])) {
+    scan_paths(cwd, files.keys(), |path,code| visit(path,code,&files[path]));
+}
+
+fn scan_paths<'a>(cwd: &Path, files: impl IntoIterator<Item=&'a String>, mut visit: impl FnMut(&str,&str)) {
     let Ok(root) = dunce::canonicalize(cwd) else { return };
     let mut left = MAX_TOTAL;
-    for (path,ranges) in files.iter().take(MAX_FILES) {
+    for path in files.into_iter().take(MAX_FILES) {
         if !supported(path) { continue; }
         let full = root.join(path);
         if dunce::canonicalize(&full).ok().as_ref() != Some(&full) { continue; }
@@ -175,7 +239,7 @@ fn scan(cwd: &Path, files: &Ranges, mut visit: impl FnMut(&str,&str,&[(usize,usi
         let Ok(code) = fs::read_to_string(&full) else { continue };
         if code.len() > left { break; }
         left -= code.len();
-        visit(path,&code,ranges);
+        visit(path,&code);
     }
 }
 
@@ -202,31 +266,53 @@ pub(super) fn plan(cwd: PathBuf, places: Vec<Place>) -> (Vec<Value>,usize,usize)
                 if matches.next().is_some() { continue; }
                 i
             };
-            let mut n = 0usize;
+            let mut sizes = vec![];
             let mut bytes = 0;
             for row in lines[line..].iter().take(p.limit.min(160)) {
                 let size = row.len()+12;
                 if bytes+size > 5000 { break; }
                 bytes += size;
-                n += 1;
+                sizes.push(size);
             }
-            if n == 0 { continue; }
-            let args = json!({"action":"call","tool":"read","args":{"path":path,"offset":line+1,"limit":n}});
-            candidates.push((rank,bytes,p.digest != digest,args));
+            if !sizes.is_empty() {
+                candidates.push((rank, path.to_owned(), line+1, sizes, p.digest != digest));
+            }
         }
     });
-    // Apply the context budget in relevance order, not alphabetical filename order.
+    // Budget unique rows *after* relocation, then join touching windows.
+    // Adjacent symbols keep independent anchors for the next revision.
     candidates.sort_by_key(|r|r.0);
     let mut budget = 64 * 1024usize;
-    let mut calls = vec![];
-    let mut changed = 0;
-    for (_,bytes,moved,args) in candidates {
-        if bytes > budget { continue; }
-        budget -= bytes;
-        changed += usize::from(moved);
-        calls.push(args);
+    let mut rows = BTreeMap::<String,BTreeMap<usize,(usize,bool)>>::new();
+    let mut missing = places.len();
+    for (rank,path,start,sizes,moved) in candidates {
+        let file = rows.entry(path).or_default();
+        let cost: usize = sizes.iter().enumerate().filter_map(|(i,n)|
+            (!file.contains_key(&(start+i))).then_some(*n)).sum();
+        if cost > budget { continue; }
+        missing -= 1;
+        budget -= cost;
+        for i in 0..sizes.len() { file.entry(start+i).or_insert((rank,moved)); }
     }
-    let missing = places.len()-calls.len();
+    let mut spans: Vec<(usize,String,usize,usize,bool)> = Vec::new();
+    for (path,file) in rows {
+        for (line,(rank,moved)) in file {
+            if let Some((prev,p,start,n,changed)) = spans.last_mut() {
+                if *p == path && *start+*n == line {
+                    *prev = (*prev).min(rank);
+                    *n += 1;
+                    *changed |= moved;
+                    continue;
+                }
+            }
+            spans.push((rank,path.clone(),line,1,moved));
+        }
+    }
+    spans.sort_by_key(|s|s.0);
+    let changed = spans.iter().filter(|s|s.4).count();
+    let calls = spans.into_iter().map(|(_,path,start,n,_)|
+        json!({"action":"call","tool":"read","args":{"path":path,"offset":start,"limit":n}})
+    ).collect();
     (calls,changed,missing)
 }
 

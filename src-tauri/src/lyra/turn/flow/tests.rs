@@ -811,3 +811,149 @@ async fn wide_native_batches_keep_the_parallel_cap_and_each_receipt() {
         assert_eq!(text_content(&result["content"]),format!("1|{i}"));
     }
 }
+
+#[tokio::test]
+async fn new_evidence_wins_over_twenty_prefetches_and_a_full_search_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let q = "梳理当前交接方案并核对发布日期";
+    let mut state = State::default();
+    let mut s = learning_session(dir);
+    assert!(!begin(&mut state,&mut s,q).await);
+    let mut ops = Vec::new();
+    for i in 0..20 {
+        let file = format!("area{i}.md");
+        std::fs::write(dir.join(&file),format!("archived material {i}")).unwrap();
+        ops.push((i.to_string(),"read".into(),json!({"path":file})));
+    }
+    let (reads,_) = state.dispatch(&mut s,&mut ops,&mut |_|{}).await;
+    assert_eq!(reads.len(),20);
+    teach(&mut state,&mut s,"archived material").await;
+    let mut s = learning_session(dir);
+    assert!(!begin(&mut state,&mut s,q).await);
+    assert_eq!(s.history.items().last().unwrap()["novaLearn"]["reads"],20);
+    let mut search = "Polaris\n文件清单（24 个文件）：\n".to_string();
+    for i in 0..24 {
+        search.push_str(&format!("- area{i}.md: 1-1\n"));
+    }
+    let result = finish("p","polaris",text_outcome(search,false),&mut |_|{});
+    state.lesson.as_mut().unwrap().native(&s,&("p".into(),"polaris".into(),json!({})),&result);
+    std::fs::write(dir.join("决议.csv"), "项目,版本\n出库,2030-08-12").unwrap();
+    let r = invoke(&mut state,&mut s,json!({"action":"call","tool":"read","args":{"path":"决议.csv"}})).await;
+    assert_eq!(r["isError"],false);
+    teach(&mut state,&mut s,"决议.csv 确认出库发布日期为 2030-08-12").await;
+
+    for _ in 0..2 {
+        let mut next = learning_session(dir);
+        assert!(!begin(&mut state,&mut next,q).await);
+        let receipts: Vec<_> = next.history.items().iter().filter(|m|m["role"]=="toolResult").collect();
+        assert_eq!(receipts.len(),1);
+        assert!(text_content(&receipts[0]["content"]).contains("2030-08-12"));
+        // Simply answering from a prefetch must not replace a good lesson.
+        teach(&mut state,&mut next,"信息已核对").await;
+    }
+}
+
+#[tokio::test]
+async fn long_documents_keep_the_cited_passage_and_read_fresh_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let q = "汇总本季度区域配送约定";
+    let file = dir.join("notes.md");
+    let original = format!("{}沿海地区配送时限为 72 小时\n", "unrelated material\n".repeat(300));
+    std::fs::write(&file,&original).unwrap();
+    let mut state = State::default();
+    let mut s = learning_session(dir);
+    assert!(!begin(&mut state,&mut s,q).await);
+    let _ = invoke(&mut state,&mut s,json!({"action":"call","tool":"read","args":{"path":"notes.md"}})).await;
+    teach(&mut state,&mut s,"沿海地区配送时限为 72 小时").await;
+    std::fs::write(&file,original.replace("72","48")).unwrap();
+    let mut next = learning_session(dir);
+    assert!(!begin(&mut state,&mut next,q).await);
+    let last = next.history.items().last().unwrap();
+    assert_eq!(last["novaLearn"]["changed"],1);
+    assert!(text_content(&last["content"]).contains("301|沿海地区配送时限为 48 小时"));
+}
+
+#[tokio::test]
+async fn adjacent_definitions_share_one_read_but_can_move_apart() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let q = "核对注册和发布的处理条件";
+    let file = dir.join("actions.py");
+    std::fs::write(&file,"def register_item(): pass\ndef publish_item(): pass").unwrap();
+    let mut state = State::default();
+    let mut s = learning_session(dir);
+    assert!(!begin(&mut state,&mut s,q).await);
+    let _ = invoke(&mut state,&mut s,json!({"action":"call","tool":"read","args":{"path":"actions.py"}})).await;
+    teach(&mut state,&mut s,"register_item 和 publish_item 都是空实现").await;
+    let mut next = learning_session(dir);
+    assert!(!begin(&mut state,&mut next,q).await);
+    let receipt = next.history.items().last().unwrap();
+    assert_eq!(receipt["novaLearn"]["reads"],1);
+    assert_eq!(receipt["novaLearn"]["missing"],0);
+    assert!(text_content(&receipt["content"]).contains("2|def publish_item"));
+    std::fs::write(&file,format!("def register_item(): pass\n{}def publish_item(): return 1", "# doc\n".repeat(90))).unwrap();
+    let mut moved = learning_session(dir);
+    assert!(!begin(&mut State::default(),&mut moved,q).await);
+    let last = moved.history.items().last().unwrap();
+    assert_eq!(last["novaLearn"]["reads"],2);
+    assert_eq!(last["novaLearn"]["changed"],2);
+    assert!(text_content(&last["content"]).contains("92|def publish_item(): return 1"));
+}
+
+#[test]
+fn only_visible_identical_ranges_are_folded_in_model_projection() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let state = State::default();
+    let line = "material that should never be returned twice.".repeat(4);
+    let mut seed = finish("host","read",text_outcome(format!("2|{line}\r\n3|previous"),false),&mut |_|{});
+    seed["novaEvidence"] = json!({"path":"notes.md","line":2});
+    let search = format!("## {}:1-3\nleft\n{line}\ncurrent\n\n## other.md:2-2\n{line}\n",dir.join("notes.md").display());
+    let search = finish("p","polaris",text_outcome(search,false),&mut |_|{});
+    let call = json!({"role":"assistant","content":[{"type":"toolCall","name":"read","id":"r","arguments":{"path":"notes.md"}}]});
+    let read = finish("r","read",text_outcome(format!("2|{line}\n3|current"),false),&mut |_|{});
+    let original = vec![seed,search.clone(),call.clone(),read.clone()];
+    let mut view = original.clone();
+    state.fold_evidence(dir,&mut view);
+    let shown = text_content(&view[1]["content"]);
+    assert_eq!(shown.matches(&line).count(),1,"{shown}");
+    assert!(shown.contains("left") && shown.contains("current") && shown.contains("[Flow Learn]"));
+    assert!(text_content(&view[3]["content"]).contains("3|current"));
+    assert!(!text_content(&view[3]["content"]).contains(&line));
+    assert_eq!(original[3],read);
+    let mut trimmed = original[1..].to_vec();
+    state.fold_evidence(dir,&mut trimmed);
+    assert_eq!(trimmed,original[1..]);
+    let mut reset = vec![original[0].clone(),user_message("新问题",&[]),search.clone(),call,read.clone()];
+    state.fold_evidence(dir,&mut reset);
+    assert_eq!(reset[2],search);
+    assert_eq!(reset[4],read);
+}
+
+#[tokio::test]
+async fn repeated_read_keeps_one_copy_on_wire_and_both_in_history() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let q = "根据区域清单汇总状态";
+    let marker = "distinctive-fresh-evidence-".repeat(5);
+    std::fs::write(dir.join("regions.txt"),&marker).unwrap();
+    let mut state = State::default();
+    let mut s = learning_session(dir);
+    assert!(!begin(&mut state,&mut s,q).await);
+    let _ = invoke(&mut state,&mut s,json!({"action":"call","tool":"read","args":{"path":"regions.txt"}})).await;
+    teach(&mut state,&mut s,"清单已核实").await;
+    let (url, bodies) = capturing_server(vec![
+        model_calls(vec![json!({"tool":"read","args":{"path":"regions.txt"}})]), text_reply("accepted")
+    ]).await;
+    let mut next = learning_session(dir);
+    next.model.model.base_url = url;
+    let out = run_turn(&mut next,Some(user_message(q,&[])), &mut |_|{}).await;
+    assert!(out.error.is_none(),"{out:?}");
+    let req = bodies.lock().unwrap();
+    assert_eq!(req.len(),2);
+    assert_eq!(req[1].matches(&marker).count(),1);
+    assert_eq!(next.history.items().iter().filter(|m|m["role"]=="toolResult"
+        && text_content(&m["content"]).contains(&marker)).count(),2);
+}

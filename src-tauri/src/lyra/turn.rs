@@ -1583,7 +1583,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             if s.context.should_compact(s.history.items()) {
                 compact(s, Trigger::Auto, on_event).await;
             }
-            let base_messages = s.context.prompt_view(s.history.items());
+            let mut base_messages = s.context.prompt_view(s.history.items());
+            if flow_enabled {
+                flow.fold_evidence(&s.cwd, &mut base_messages);
+            }
             let recovery_messages = output_recovery.as_ref().map(|_| {
                 let mut copy = base_messages.clone();
                 append_recovery_hint(&mut copy);

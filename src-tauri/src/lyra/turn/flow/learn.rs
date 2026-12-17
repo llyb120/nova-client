@@ -1,6 +1,7 @@
 //! Learn is local to the scheduler. A hit reruns real reads through the same
 //! checked Flow entry. No model call to classify a task or to write a memory.
 pub(super) mod source;
+mod projection;
 mod store;
 mod trial;
 
@@ -255,7 +256,6 @@ impl State {
         if exact && matched && !entry.places.is_empty() && source::allowed(s) {
             let cwd = s.cwd.clone();
             let places = entry.places;
-            lesson.survey.restored(&places);
             let plan = tokio::task::spawn_blocking(move || source::plan(cwd, places)).await;
             if !ready(s) { return false; }
             if let Ok((args, changed, missing)) = plan {
@@ -324,13 +324,26 @@ impl State {
             json!({"type":"toolCall","name":name,"id":id,"arguments":args})).collect();
         s.history.record(json!({"role":"assistant","novaLearn":true,"stopReason":"toolUse",
             "timestamp":now_ms(),"content":content}));
+        // A prefetch is not a decision the model made. Do not teach its
+        // calls back to Learn or promote an old range on every replay.
+        let mut lesson = self.lesson.take();
         let (mut results, _) = Box::pin(self.dispatch(s,&mut calls,on_event)).await;
-        let failed = results.iter().filter(|r|r["isError"]==true).count();
+        let mut index = Vec::new();
+        for ((_,name,args),result) in calls.iter().zip(&mut results) {
+            if name != "read" || !tool_succeeded(name,result) { continue; }
+            if let Some(lesson) = lesson.as_mut() { lesson.survey.prefetched(args,result); }
+            if let (Some(path),Some(line)) = (args["path"].as_str(),args["offset"].as_u64()) {
+                result["novaEvidence"] = json!({"path":path,"line":line});
+                index.push(format!("{path}:{line}"));
+            }
+        }
+        self.lesson = lesson;
+        let failed = results.len()-index.len();
         let count = results.len();
         if let Some(last) = results.last_mut() {
             last["novaLearn"] = json!({"kind":"evidence","reads":count,"changed":changed,"missing":missing,"failed":failed});
             if let Some(parts) = last["content"].as_array_mut() {
-                let note = format!("[Flow Learn] 已按本次任务重新读取 {count} 个资料片段，文件有变化 {changed} 个，缺失 {missing} 个，读取失败 {failed} 个。仅据本次可见原文判断，足够就回答，有缺口只同轮补查缺失项。");
+                let note = format!("[Flow Learn] 同一任务已重读 {count} 段，变化 {changed} 段，未覆盖 {missing} 处，读取失败 {failed} 段。上文原文起点：{}。先用这些原文核对用户要求，覆盖充分就直接回答。有缺口时同轮只补缺项，不必从头检索。最新范围、变化和外部状态仍需核验。",index.join("、"));
                 parts.push(json!({"type":"text","text":note}));
             }
         }
