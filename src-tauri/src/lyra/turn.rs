@@ -1495,9 +1495,12 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             // 为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
             let flow_enabled = flow::enabled(&s.tools);
             for tool in &mut s.tools {
-                let is_screen = !flow_enabled && screen_tool(tool.name);
+                let is_screen = screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
-                    if is_screen {
+                    if flow_enabled {
+                        // Keep native schemas but never advertise legacy scheduling fields.
+                        properties.retain(|key,_| !matches!(key.as_str(), "_after" | "_when" | "_bind"));
+                    } else if is_screen {
                         // Describe shared scheduling fields once in the system prompt.
                         properties.entry("_after").or_insert_with(|| json!({
                             "type": "array",

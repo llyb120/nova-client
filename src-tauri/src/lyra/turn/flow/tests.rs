@@ -56,8 +56,10 @@ async fn one_provider_tool_round_for_20_native_reads() {
     assert_eq!(requests.len(), 2);
     for raw in requests.iter() {
         let request: Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(request["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(request["tools"][0]["function"]["name"], "flow");
+        let tools = request["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|v|v["function"]["name"]=="flow"));
+        assert!(tools.iter().any(|v|v["function"]["name"]=="read"));
+        assert!(tools.iter().all(|v|v["function"]["parameters"]["properties"].get("_after").is_none()));
     }
     let results: Vec<_> = s.history.items().iter().filter(|r|r["role"]=="toolResult").collect();
     assert_eq!(results.len(),1);
@@ -244,7 +246,7 @@ fn setting_is_opt_in_and_survives_reload_in_both_directions() {
 }
 
 #[tokio::test]
-async fn a_provider_cannot_bypass_flow_but_legacy_mode_keeps_native_writes() {
+async fn both_schedulers_accept_native_writes_but_only_legacy_exposes_dependencies() {
     for selected in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let mut s = session(root.path());
@@ -257,25 +259,26 @@ async fn a_provider_cannot_bypass_flow_but_legacy_mode_keeps_native_writes() {
         s.model.model.base_url = url;
         let out = run_turn(&mut s, Some(user_message("write file", &[])), &mut |_| {}).await;
         assert!(out.error.is_none(), "{out:?}");
-        assert_eq!(root.path().join("result").exists(), !selected);
+        assert!(root.path().join("result").exists());
         let request: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
         let declared = request["tools"].as_array().unwrap();
         assert_eq!(declared.iter().any(|v| v["function"]["name"] == "flow"), selected);
-        assert_eq!(declared.iter().any(|v| v["function"]["name"] == "write"), !selected);
+        let write = declared.iter().find(|v| v["function"]["name"] == "write").unwrap();
+        assert_eq!(write["function"]["parameters"]["properties"].get("_after").is_some(), !selected);
         let result = s.history.items().iter().find(|v| v["role"] == "toolResult").unwrap();
-        assert_eq!(result["isError"], selected);
+        assert_eq!(result["isError"], false);
     }
 }
 
 #[tokio::test]
-async fn mixed_batches_and_legacy_bindings_never_execute() {
+async fn malformed_mixed_batches_and_legacy_bindings_never_execute() {
     let root = tempfile::tempdir().unwrap();
     let mut s = session(root.path());
     let mut state = State::default();
     let args = json!({"path":"out","content":"BAD"});
     let mut mixed = [
         ("a".into(), "flow".into(), json!({"action":"call","tool":"write","args":args})),
-        ("b".into(), "write".into(), args),
+        ("b".into(), "write".into(), json!({"path":"out","content":"BAD","_after":[1]})),
     ];
     let (results, _) = state.dispatch(&mut s, &mut mixed, &mut |_| {}).await;
     assert_eq!(results.len(), 2);
@@ -311,7 +314,7 @@ async fn single_call_keeps_receipts_permissions_and_round_limits() {
     s.max_tool_rounds = Some(1);
     s.tools = tools::tool_set(true, false, false);
     enable(&mut s.tools, true, true);
-    assert!(visible(&s.tools)[0].parameters["properties"].get("code").is_none());
+    assert!(visible(&s.tools).iter().find(|t|t.name=="flow").unwrap().parameters["properties"].get("code").is_none());
     assert_eq!(invoke(&mut state, &mut s, script).await["isError"], true);
     let result = invoke(&mut state, &mut s, read).await;
     assert_eq!(text_content(&result["content"]), "1|fresh");
@@ -554,7 +557,7 @@ async fn learn_does_not_commit_partial_cancelled_or_interrupted_turns() {
 
 fn model_calls(calls: Vec<Value>) -> Option<Vec<Value>> {
     let list: Vec<_> = calls.iter().enumerate().map(|(i,a)| json!({
-        "index":i,"id":format!("request{i}"),"function":{"name":"flow","arguments":a.to_string()}
+        "index":i,"id":format!("request{i}"),"function":{"name":a["tool"],"arguments":a["args"].to_string()}
     })).collect();
     Some(vec![json!({"choices":[{"delta":{"tool_calls":list},"finish_reason":"tool_calls"}]})])
 }
@@ -636,4 +639,126 @@ async fn failed_read_keeps_independent_reads_and_prevents_a_following_write() {
     let (results,_) = State::default().dispatch(&mut s,&mut calls,&mut |_|{}).await;
     assert_eq!(results.iter().map(|v|v["isError"]==true).collect::<Vec<_>>(),vec![true,false,true]);
     assert!(!root.path().join("bad").exists());
+}
+
+#[tokio::test]
+async fn native_data_reads_then_conditional_script_share_one_scheduler() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("counts.csv"),"10\n20").unwrap();
+    std::fs::write(dir.join("limit.txt"),"15").unwrap();
+    let mut s = session(dir);
+    let mut state = State::default();
+    let mut inputs = [
+        ("a".into(),"read".into(),json!({"path":"counts.csv"})),
+        ("b".into(),"read".into(),json!({"path":"limit.txt"})),
+    ];
+    let (rows,_) = state.dispatch(&mut s,&mut inputs,&mut |_|{}).await;
+    assert_eq!(rows.len(),2);
+    assert!(rows.iter().all(|r| r["isError"]==false));
+    let question = invoke(&mut state,&mut s,json!({"action":"run","items":[10,20,30],
+        "code":"return item<=15 ? 'low' : await decide('above',item)"})).await;
+    assert_eq!(body(&question)["groups"][0]["count"],2);
+    let (blocked,_) = state.dispatch(&mut s,&mut inputs,&mut |_|{}).await;
+    assert!(blocked.iter().all(|r| r["isError"]==true));
+    let done = invoke(&mut state,&mut s,json!({"action":"resume","token":body(&question)["token"],
+        "answers":{"above":"high"}})).await;
+    assert_eq!(body(&done)["results"][0]["value"],"low");
+    assert_eq!(body(&done)["results"][2]["value"],"high");
+}
+
+#[tokio::test]
+async fn implicit_document_and_table_survey_recovers_and_rereads_before_first_model_call() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let prompt = "按本月结算说明汇总订单金额";
+    std::fs::write(dir.join("结算说明.md"),"use column total").unwrap();
+    std::fs::write(dir.join("orders.csv"),"total\n125").unwrap();
+    let (url,bodies) = capturing_server(vec![
+        model_calls(vec![json!({"tool":"read","args":{"path":"missing.txt"}})]),
+        model_calls(vec![json!({"tool":"read","args":{"path":"结算说明.md"}}),
+            json!({"tool":"read","args":{"path":"orders.csv"}})]),
+        text_reply("125"),text_reply("306")
+    ]).await;
+    let mut s = learning_session(dir);
+    s.model.model.base_url = url.clone();
+    let out = run_turn(&mut s,Some(user_message(prompt,&[])),&mut |_|{}).await;
+    assert!(out.error.is_none(),"{out:?}");
+    assert_eq!(bodies.lock().unwrap().len(),3);
+    std::fs::write(dir.join("orders.csv"),"total\n306").unwrap();
+    let mut next = learning_session(dir);
+    next.model.model.base_url = url;
+    let mut groups = vec![];
+    let out = run_turn(&mut next,Some(user_message(prompt,&[])),&mut |e| {
+        if let TurnEvent::ToolParallel { ids } = e { groups.push(ids.len()); }
+    }).await;
+    assert!(out.error.is_none(),"{out:?}");
+    assert_eq!(groups,vec![2]);
+    let req = bodies.lock().unwrap();
+    assert_eq!(req.len(),4,"three requests on discovery and one on reuse");
+    assert!(req[3].contains("306") && req[3].contains("use column total"));
+    assert!(!req[3].contains("missing.txt"));
+    let evidence = next.history.items().iter().find(|m|m["novaLearn"]["kind"]=="evidence").unwrap();
+    assert_eq!(evidence["novaLearn"]["changed"],1);
+    assert_eq!(evidence["novaLearn"]["failed"],0);
+}
+
+#[tokio::test]
+async fn search_enriches_missing_definitions_and_relocates_them_on_reuse() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let question = "梳理订单校验的实现及调用链";
+    let file = dir.join("orders.rs");
+    std::fs::write(&file,"fn submit_order(){ validate_order(); }\nfn validate_order() { /* v1 */ }").unwrap();
+    let mut s = learning_session(dir);
+    s.tools = tools::tool_set(false,true,false);
+    enable(&mut s.tools,false,false);
+    let mut state = State::default();
+    assert!(!begin(&mut state,&mut s,question).await);
+    let mut out = text_outcome("Polaris\n文件清单（1 个文件）：\n- orders.rs: 1-1\n\nfn submit_order(){ validate_order(); }",false);
+    learn::source::enrich(&s,&json!({}),&mut out).await;
+    assert_eq!(out.details.as_ref().unwrap()["flowDefinitions"],1);
+    let content = text_content(&json!(out.content));
+    assert!(content.contains("2|fn validate_order() { /* v1 */ }"),"{content}");
+    let reply = finish("p","polaris",out,&mut |_|{});
+    state.lesson.as_mut().unwrap().native(&s,&("p".into(),"polaris".into(),json!({})),&reply);
+    teach(&mut state,&mut s,"orders.rs 通过 validate_order 校验。").await;
+    std::fs::write(&file,"// moved\n\n\nfn validate_order() { /* v2 */ }").unwrap();
+    let mut next = learning_session(dir);
+    next.tools = tools::tool_set(false,true,false);
+    enable(&mut next.tools,false,false);
+    assert!(!begin(&mut state,&mut next,question).await);
+    let last = next.history.items().last().unwrap();
+    assert_eq!(last["novaLearn"]["changed"],1,"{last}");
+    assert!(text_content(&last["content"]).contains("4|fn validate_order() { /* v2 */ }"));
+    std::fs::write(&file,"// deleted symbol").unwrap();
+    let mut other = learning_session(dir);
+    other.tools = tools::tool_set(false,true,false);
+    enable(&mut other.tools,false,false);
+    assert!(!begin(&mut State::default(),&mut other,question).await);
+    assert_eq!(other.history.items().len(),1);
+}
+
+#[tokio::test]
+async fn implicit_reads_do_not_replay_sensitive_paths_or_side_effects() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    for (name,write) in [("password.txt",false),(".private.txt",false),("report.txt",true)] {
+        let mut s = learning_session(dir);
+        let mut state = State::default();
+        let q = format!("汇总本周资料 {}",uuid::Uuid::new_v4());
+        std::fs::write(dir.join(name),"data").unwrap();
+        assert!(!begin(&mut state,&mut s,&q).await);
+        let _ = invoke(&mut state,&mut s,json!({"action":"call","tool":"read","args":{"path":name}})).await;
+        if write {
+            let res = invoke(&mut state,&mut s,json!({"action":"call","tool":"write","args":{"path":"out","content":"result"}})).await;
+            assert_eq!(res["isError"],false);
+            std::fs::remove_file(dir.join("out")).unwrap();
+        }
+        teach(&mut state,&mut s,"summary").await;
+        let mut next = learning_session(dir);
+        assert!(!begin(&mut state,&mut next,&q).await);
+        assert!(next.history.items().iter().all(|m|m["role"]!="toolResult"));
+        assert!(!dir.join("out").exists());
+    }
 }

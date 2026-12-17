@@ -20,6 +20,8 @@ pub(super) struct Entry {
     pub steps: Vec<String>,
     pub program: Option<Program>,
     pub verified: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<source::Place>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]

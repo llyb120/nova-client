@@ -1,5 +1,6 @@
 //! Learn is local to the scheduler. A hit reruns real reads through the same
 //! checked Flow entry. No model call to classify a task or to write a memory.
+pub(super) mod source;
 mod store;
 mod trial;
 
@@ -86,8 +87,12 @@ pub(super) struct Lesson {
     candidate: Option<Program>,
     output: Option<(String, String)>,
     invalid: bool,
+    // A later successful call may teach a tool order, never restore permission
+    // to execute a failed script or to skip final verification.
+    recovered: bool,
     reads: Option<Reads>,
     replaying: bool,
+    survey: source::Survey,
 }
 
 // Fuse consecutive single-step reads only when they cover the requested
@@ -112,6 +117,8 @@ impl Lesson {
     pub(super) fn failed(&mut self) {
         self.stop_reads();
         self.invalid = true;
+        self.recovered = false;
+        self.survey.failed();
         self.candidate = None;
         self.output = None;
     }
@@ -150,15 +157,22 @@ impl Lesson {
         if let Some(details) = result.details.as_mut() {
             details["learn"] = json!({"replay":trial.automatic(), "reused":trial.reused});
         }
+        self.recovered = !result.is_error && !trial.steps.is_empty();
         self.record(trial, rendered);
+    }
+
+    pub(super) fn observe(&mut self, s: &Session, name: &str, args: &Value, result: &Value) {
+        self.survey.observe(s, name, args, result);
     }
 
     pub(super) fn native(&mut self, s: &Session, call: &Call, result: &Value) {
         let (_, name, args) = call;
+        self.observe(s, name, args, result);
         if !tool_succeeded(name, result) {
             self.failed();
             return;
         }
+        self.recovered = true;
         if name == "read" && self.steps.is_empty() && !self.invalid {
             let next = self.reads.as_ref().map_or(0, |reads| reads.next);
             if self.task.files.get(next).map(String::as_str) == args["path"].as_str()
@@ -193,7 +207,9 @@ impl Lesson {
         self.stop_reads();
         self.candidate = None;
         self.output = None;
-        if self.steps.len() < 16 { self.steps.push(name.clone()); }
+        if self.steps.len() < 16 && self.steps.last() != Some(name) {
+            self.steps.push(name.clone());
+        }
     }
 }
 
@@ -216,7 +232,8 @@ impl State {
         if !ready(s) { return false; }
         let mut lesson = Lesson {
             book, task, prior: None, replay: None, steps: vec![],
-            candidate: None, output: None, invalid: false, reads: None, replaying: false,
+            candidate: None, output: None, invalid: false, recovered: false, reads: None, replaying: false,
+            survey: source::Survey::default(),
         };
         let Some((entry, matched)) = found else {
             self.lesson = Some(lesson);
@@ -224,6 +241,23 @@ impl State {
         };
         let exact = lesson.task.key == entry.key;
         if matched { lesson.prior = Some(entry.id); }
+        if exact && matched && !entry.places.is_empty() && source::allowed(s) {
+            let cwd = s.cwd.clone();
+            let places = entry.places;
+            lesson.survey.restored(&places);
+            let plan = tokio::task::spawn_blocking(move || source::plan(cwd, places)).await;
+            if !ready(s) { return false; }
+            if let Ok((args, changed, missing)) = plan {
+                if !args.is_empty() {
+                    self.lesson = Some(lesson);
+                    self.prefetch(s, on_event, args, changed, missing).await;
+                    // A survey always needs a model to interpret the current code.
+                    return false;
+                }
+            }
+            self.lesson = Some(lesson);
+            return false;
+        }
         let program = entry.program.filter(|p| matched && (exact || p.bind_files)
             && !lesson.task.files.is_empty() && !sensitive(&p.code) && !p.permits.is_empty());
         let Some(program) = program else {
@@ -263,28 +297,70 @@ impl State {
         true
     }
 
+    async fn prefetch(&mut self, s: &mut Session, on_event: Sink<'_>, args: Vec<Value>,
+        changed: usize, missing: usize)
+    {
+        let mut calls: Vec<Call> = args.into_iter().map(|args|
+            (format!("learn_{}", uuid::Uuid::new_v4().simple()), "flow".into(), args)).collect();
+        let content: Vec<_> = calls.iter().map(|(id,name,args)|
+            json!({"type":"toolCall","name":name,"id":id,"arguments":args})).collect();
+        s.history.record(json!({"role":"assistant","novaLearn":true,"stopReason":"toolUse",
+            "timestamp":now_ms(),"content":content}));
+        let (mut results, _) = Box::pin(self.dispatch(s,&mut calls,on_event)).await;
+        let failed = results.iter().filter(|r|r["isError"]==true).count();
+        let count = results.len();
+        if let Some(last) = results.last_mut() {
+            last["novaLearn"] = json!({"kind":"evidence","reads":count,"changed":changed,"missing":missing,"failed":failed});
+            if let Some(parts) = last["content"].as_array_mut() {
+                let note = format!("[Flow Learn] 已按本次任务重新读取 {count} 个资料片段，文件有变化 {changed} 个，缺失 {missing} 个，读取失败 {failed} 个。仅据本次可见原文判断，足够就回答，有缺口只同轮补查缺失项。");
+                parts.push(json!({"type":"text","text":note}));
+            }
+        }
+        crate::session_diagnostics::record_metric("flow_learn", json!({
+            "kind":"evidence","reads":count,"changed":changed,"missing":missing,"failed":failed
+        }));
+        for result in results { s.history.record(result); }
+    }
+
     pub(in crate::lyra::turn) async fn commit(&mut self, s: &Session) {
         let Some(mut lesson) = self.lesson.take() else { return };
         if let Some(reads) = lesson.reads.take() {
             if reads.next != lesson.task.files.len() { return; }
             lesson.record(reads.trial, reads.rendered);
         }
-        if self.active.is_some() || lesson.invalid || lesson.steps.is_empty() || !ready(s)
+        if self.active.is_some() || lesson.steps.is_empty() || !ready(s)
             || Book::for_session(s).as_ref() != Some(&lesson.book) { return; }
         let Some(last) = s.history.items().last() else { return };
         if last["role"] != "assistant" || last["stopReason"] != "stop" { return; }
         let answer = text_content(&last["content"]);
         if answer.trim().is_empty() { return; }
+        // A corrected exploration may contribute verified source locations,
+        // never a replayable script or a direct answer from a failed turn.
+        let places = if source::allowed(s) && lesson.candidate.is_none() && lesson.task.files.is_empty() {
+            let cwd = s.cwd.clone();
+            let summary = answer.clone();
+            tokio::task::spawn_blocking(move || lesson.survey.finish(&cwd,&summary))
+                .await.unwrap_or_default()
+        } else { Vec::new() };
+        if !ready(s) || (lesson.invalid && !lesson.recovered) { return; }
+        if lesson.invalid || !places.is_empty() {
+            lesson.candidate = None;
+            lesson.output = None;
+        }
+        let count = places.len();
+        let recovered = lesson.invalid;
         let verified = lesson.output.and_then(|(proof, rendered)|
             (rendered == answer && answer.len() <= 8192).then_some(proof));
         let bind = lesson.candidate.as_ref().is_some_and(|p| p.bind_files);
         let entry = Entry {
             id: uuid::Uuid::new_v4().to_string(), key: lesson.task.key,
             template: if bind { lesson.task.template } else { None },
-            terms: lesson.task.terms, steps: lesson.steps, program: lesson.candidate, verified,
+            terms: lesson.task.terms, steps: lesson.steps, program: lesson.candidate, verified, places,
         };
-        let _ = tokio::task::spawn_blocking(move || lesson.book.update(
+        let saved = tokio::task::spawn_blocking(move || lesson.book.update(
             lesson.prior.as_deref(), Some(entry)
-        )).await;
+        )).await.ok().flatten().is_some();
+        crate::session_diagnostics::record_metric("flow_learn",
+            json!({"kind":"commit","saved":saved,"places":count,"recovered":recovered}));
     }
 }

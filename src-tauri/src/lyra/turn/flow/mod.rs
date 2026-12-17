@@ -22,30 +22,29 @@ const MAX_QUESTIONS: usize = 16;
 const MAX_AGE: Duration = Duration::from_secs(15 * 60);
 type Call = (String, String, Value);
 
-// Session.tools remains the authority for native capabilities. Only the
-// outer interface is sent to providers, including after scene changes.
+// Native schemas and the optional scripting tool share one Flow dispatcher.
+// No legacy scheduler fields are exposed, including after scene changes.
 pub(crate) fn enabled(tools: &[Tool]) -> bool {
     tools.iter().any(|t| t.name == "flow")
 }
 
 pub(crate) fn visible(tools: &[Tool]) -> &[Tool] {
-    tools.iter().find(|t| t.name == "flow").map(std::slice::from_ref).unwrap_or(tools)
+    tools
 }
 
 pub(crate) fn refresh(tools: &mut [Tool]) {
     let Some(index) = tools.iter().position(|t| t.name == "flow") else { return };
     let mut names = Vec::new();
-    let mut signatures = Vec::new();
-    for t in tools.iter().filter(|t| t.name != "flow") {
-        names.push(t.name);
-        let required = t.parameters["required"].as_array().into_iter().flatten()
-            .filter_map(Value::as_str).collect::<Vec<_>>();
-        signatures.push(format!("{}({})", t.name, required.join(",")));
+    for t in tools.iter_mut() {
+        if let Some(props) = t.parameters["properties"].as_object_mut() {
+            props.retain(|name,_| !matches!(name.as_str(), "_after" | "_when" | "_bind"));
+        }
+        if t.name != "flow" { names.push(t.name); }
     }
     let props = &mut tools[index].parameters["properties"];
     props["tool"] = json!({
         "type":"string", "enum":names,
-        "description":format!("call / describe 选择能力，括号列出必填参数。{}", signatures.join(" "))
+        "description":"兼容 call / describe。普通任务直接使用对应工具。"
     });
     if let Some(calls) = props.get_mut("calls") {
         let batch: Vec<_> = ["read","bash"].into_iter().filter(|n| names.contains(n)).collect();
@@ -65,7 +64,7 @@ pub(crate) fn refresh(tools: &mut [Tool]) {
 pub(crate) fn enable(tools: &mut Vec<Tool>, bounded: bool, read_only: bool) {
     let mut flow = Tool {
         name: "flow",
-        description: "独立工作同轮发多个 action=call，tool 和 args 指定能力与参数。单请求合批用 action=batch 和 calls。未知参数先 describe。连续工作用 run，对 items 每项执行同一段 JS 异步函数体，默认 [null]。变量 item,index。逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 后 return 精简结果。await decide('同类问题',证据) 挂起并合并，下一次传 token 和 answers:{问题:答案} 恢复。多项和保存的脚本仅限 read、browser_view、browser_tabs(list)、list_windows、get_window_state。单项额外工具须列入 allow。无 Node/网络。".into(),
+        description: "独立工作同轮直接调用多个原生工具。仅支持一次调用时可用 action=batch 和 calls。连续工作用 run，对 items 每项执行同一段 JS 异步函数体，默认 [null]。变量 item,index。逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 后 return 精简结果。await decide('同类问题',证据) 挂起并合并，下一次传 token 和 answers:{问题:答案} 恢复。多项和保存的脚本仅限 read、browser_view、browser_tabs(list)、list_windows、get_window_state。单项额外工具须列入 allow。无 Node/网络。".into(),
         parameters: json!({
             "type":"object",
             "properties":{
@@ -94,7 +93,7 @@ pub(crate) fn enable(tools: &mut Vec<Tool>, bounded: bool, read_only: bool) {
         props["action"]["enum"] = json!(["call","describe"]);
     } else if read_only {
         props.as_object_mut().unwrap().remove("allow");
-        flow.description = "只读 Flow。独立任务同轮多次 call 或一次 batch。用 describe 查询参数。批量读取用 run 对 items 每项执行 JS 异步函数体，逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 并 return 摘要。用 await decide(key,证据) 合并提问，传 token 和 answers 恢复。".into();
+        flow.description = "只读 Flow。独立任务同轮直接调用工具或用 batch。批量读取用 run 对 items 每项执行 JS 异步函数体，逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 并 return 摘要。用 await decide(key,证据) 合并提问，传 token 和 answers 恢复。".into();
     }
     tools.push(flow);
     refresh(tools);
@@ -104,6 +103,7 @@ pub(crate) fn enable(tools: &mut Vec<Tool>, bounded: bool, read_only: bool) {
 pub(super) struct State {
     active: Option<Run>,
     lesson: Option<learn::Lesson>,
+    single_calls: usize,
 }
 
 struct Run {
@@ -315,6 +315,7 @@ impl State {
     pub(super) fn clear(&mut self) {
         self.active = None;
         self.lesson = None;
+        self.single_calls = 0;
     }
 
     fn prepare(&mut self, s: &Session, action: &str, args: &Value) -> Result<(Run, Value), String> {
@@ -479,6 +480,9 @@ impl State {
                 let name = req["name"].as_str().unwrap();
                 let details = &res["details"];
                 let ok = tool_succeeded(name, &res);
+                if let Some(lesson) = &mut self.lesson {
+                    lesson.observe(s, name, &req["args"], &res);
+                }
                 if !ok {
                     run.failed += 1;
                     if screen_tool(name) && tools::detect_high_risk_action(name, &req["args"]).is_some() {

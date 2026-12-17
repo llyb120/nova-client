@@ -1898,8 +1898,8 @@ fn responses_body(
         body["stream"] = json!(true);
         body["parallel_tool_calls"] = json!(true);
     }
-    if tools.len() == 1 && tools[0].name == "flow" {
-        body["parallel_tool_calls"] = json!(tools[0].parameters["properties"].get("calls").is_some());
+    if let Some(flow) = tools.iter().find(|tool| tool.name == "flow") {
+        body["parallel_tool_calls"] = json!(flow.parameters["properties"].get("calls").is_some());
     }
     body
 }

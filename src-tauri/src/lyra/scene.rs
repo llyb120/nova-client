@@ -256,9 +256,10 @@ mod tests {
         install(&mut s);
         let check = |s: &Session, desktop: bool| {
             let interface = flow::visible(&s.tools);
-            assert_eq!(interface.len(), 1);
-            assert_eq!(interface[0].name, "flow");
-            let names = interface[0].parameters["properties"]["tool"]["enum"].as_array().unwrap();
+            assert_eq!(interface.iter().filter(|t| t.name=="flow").count(), 1);
+            assert_eq!(interface.iter().any(|t| t.name=="browser_view"), desktop);
+            let flow = interface.iter().find(|t| t.name=="flow").unwrap();
+            let names = flow.parameters["properties"]["tool"]["enum"].as_array().unwrap();
             assert!(names.iter().any(|v| v == TOOL));
             assert_eq!(names.iter().any(|v| v == "browser_view"), desktop);
         };

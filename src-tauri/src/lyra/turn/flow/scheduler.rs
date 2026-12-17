@@ -22,7 +22,9 @@ fn complete(
 // A model turn may include many independent requests. Only native reads
 // and repository searches can overlap. Commands and mutations remain barriers.
 fn concurrent(call: &Call) -> bool {
-    matches!(call.1.as_str(), "read" | "polaris")
+    (matches!(call.1.as_str(), "read" | "polaris" | "context_budget" | "list_windows")
+        || (super::super::is_speculative_readonly(&call.1,&call.2)
+            && call.2.get("focusWindow").is_none_or(|v| v == false)))
         && tools::detect_high_risk_action(&call.1, &call.2).is_none()
 }
 
@@ -50,14 +52,16 @@ pub(super) async fn batch(
             let shared: &Session = s;
             let outputs = join_all(group.iter().map(|(id, name, args)|
                 call_tool(shared, id, name, args, None, &[]))).await;
-            for (item, out) in group.iter().zip(outputs) {
+            for (item, mut out) in group.iter().zip(outputs) {
+                if item.1 == "polaris" { learn::source::enrich(shared,&item.2,&mut out).await; }
                 let result = complete(shared, item, out, on_event);
                 failed |= !tool_succeeded(&item.1, &result);
                 results.push(result);
             }
         } else {
             start(call, on_event);
-            let out = Box::pin(execute_checked(s, call, call.2.clone(), calls.len() == 1, pause, on_event)).await;
+            let mut out = Box::pin(execute_checked(s, call, call.2.clone(), calls.len() == 1, pause, on_event)).await;
+            if call.1 == "polaris" { learn::source::enrich(s,&call.2,&mut out).await; }
             let result = complete(s, call, out, on_event);
             stopped |= pause.is_some() || desktop_taken_over(&result);
             failed |= !tool_succeeded(&call.1, &result);
@@ -88,9 +92,10 @@ impl State {
         for call in calls {
             if !ids.insert(&call.0) { return Err("本轮工具 ID 重复，未执行".into()); }
             let Request::Native(mut leaf) = self.one(s, call)? else {
-                return Err("只有独立的 flow call 能合批，脚本和恢复须单独提交".into());
+                return Err("独立工具可合批，脚本和恢复须单独提交".into());
             };
-            if !matches!(leaf[0].1.as_str(), "read" | "polaris" | "bash" | "edit" | "write") {
+            if matches!(leaf[0].1.as_str(), "change_working_directory" | "compress" | "decompress"
+                | "wait_agent" | "interrupt_agent" | crate::lyra::scene::TOOL) {
                 return Err("此能力须单独提交，本批未执行".into());
             }
             batch.append(&mut leaf);
@@ -99,8 +104,16 @@ impl State {
     }
 
     fn one(&self, s: &Session, (id, name, args): &Call) -> Result<Request, String> {
-        if !enabled(&s.tools) || name != "flow" {
-            return Err("新版调度器只接受 flow。单步使用 flow 的 action=call、tool 和 args。本次未执行".into());
+        if !enabled(&s.tools) { return Err("Flow 调度未开启".into()); }
+        if name != "flow" {
+            if !s.tools.iter().any(|t| t.name == name.as_str()) {
+                return Err(format!("当前会话未授权工具 {name}"));
+            }
+            if self.active.is_some() { return Err("已有 Flow 等待判断，请先 resume 或 cancel".into()); }
+            if !args.as_object().is_some_and(|obj| obj.keys().all(|key| !key.starts_with('_'))) {
+                return Err("原生调用只接受工具参数，不接受调度或审批字段".into());
+            }
+            return Ok(Request::Native(vec![(id.clone(),name.clone(),args.clone())]));
         }
         let object = args.as_object().ok_or("Flow 参数必须是对象")?;
         if object.keys().any(|k| k.starts_with('_')) {
@@ -163,11 +176,27 @@ impl State {
         if let Ok(Request::Native(leaves) | Request::Packed(leaves)) = &parsed {
             let packed = matches!(&parsed, Ok(Request::Packed(_)));
             if packed { start(&calls[0], on_event); } else { calls.clone_from_slice(leaves); }
-            let results = batch(s, leaves, on_event, &mut pause).await;
+            let mut results = batch(s, leaves, on_event, &mut pause).await;
+            if s.max_tool_rounds.is_none() {
+                crate::session_diagnostics::record_metric("flow_dispatch",
+                    json!({"calls":leaves.len(),"packed":packed,"prefetch":leaves.iter().all(|c|c.0.starts_with("learn_"))}));
+            }
             if let Some(lesson) = &mut self.lesson {
                 for (leaf, result) in leaves.iter().zip(&results) { lesson.native(s, leaf, result); }
             }
-            if !packed { return (results, pause); }
+            if !packed {
+                // Remind a serial model once. Never guess parameters or run a
+                // prospective action that the model hasn't actually requested.
+                if leaves.len() == 1 && !leaves[0].0.starts_with("learn_") && s.max_tool_rounds.is_none() {
+                    self.single_calls += 1;
+                    if self.single_calls == 2 && pause.is_none() {
+                        if let Some(parts) = results[0]["content"].as_array_mut() {
+                            parts.push(json!({"type":"text","text":"[Flow] 证据充分即可回答。仍有多个独立步骤时，请在下轮一次发出所有参数已知的工具调用；需根据结果分支的步骤可用 run。"}));
+                        }
+                    }
+                } else if leaves.len() > 1 && self.single_calls < 2 { self.single_calls = 0; }
+                return (results, pause);
+            }
             let rows: Vec<_> = leaves.iter().zip(&results).enumerate().map(|(index, (leaf, result))| {
                 json!({"index":index, "tool":leaf.1, "ok":tool_succeeded(&leaf.1, result),
                     "text":text_content(&result["content"]), "details":result["details"]})
