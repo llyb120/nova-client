@@ -46,7 +46,7 @@ pub(super) fn receiver(sig: &str) -> Option<(String, String)> {
     Some((cap[1].into(), cap[2].into()))
 }
 
-pub(super) fn scan(text: &str) -> FileEntry {
+pub(super) fn scan(text: &str, retain: Option<&mut Vec<String>>) -> FileEntry {
     static FUNCTION: OnceLock<Regex> = OnceLock::new();
     static DECL: OnceLock<Regex> = OnceLock::new();
     static IMPORT: OnceLock<Regex> = OnceLock::new();
@@ -98,6 +98,7 @@ pub(super) fn scan(text: &str) -> FileEntry {
         }
         i = finish + 1;
     }
+    if let Some(out) = retain { *out = code; }
     FileEntry { size:text.len() as u64, modified_ns:0, total:lines.len(), syms, imports }
 }
 
@@ -133,11 +134,11 @@ mod tests {
     #[test]
     fn go_scanner_keeps_functions_receivers_maps_and_raw_sql() {
         let files = fixture();
-        let entry = scan(files["services/entry.go"].as_str().unwrap());
+        let entry = scan(files["services/entry.go"].as_str().unwrap(), None);
         assert_eq!(entry.syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Table", "Select", "Helper", "GetMetricTableSqlFieldStringBySouce"]);
         assert_eq!((entry.syms[1].ln, entry.syms[1].end), (6, 12));
         assert_eq!((entry.imports[0].name.as_str(), entry.imports[0].from.as_str()), ("sqlstore", "example.test/shop/dao"));
-        let entry = scan(files["dao/metrics.go"].as_str().unwrap());
+        let entry = scan(files["dao/metrics.go"].as_str().unwrap(), None);
         assert_eq!(entry.syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["First", "Second", "metricTableAlineaPconsoleSelectField", "rawSQL", "unused", "Select", "Generic"]);
         assert_eq!((entry.syms[0].ln, entry.syms[0].end), (2,5));
         assert_eq!((entry.syms[2].ln, entry.syms[2].end), (7,10));

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod candidates;
+mod calls;
 mod compact;
 
 const PROJECT_FILE_CACHE_TTL_MS: u64 = 15_000;
@@ -58,11 +59,27 @@ pub(crate) struct Workspace {
     pub(crate) allowed: HashSet<String>,
     pub(crate) explicit: Vec<String>,
     pub(crate) notes: Vec<String>,
+    sources: Mutex<HashMap<String, Arc<calls::Source>>>,
     file_cache: Mutex<HashMap<String, Option<Arc<Vec<String>>>>>,
+}
+
+struct Anchor {
+    file: String,
+    ln: usize,
+    text: String,
+    precise: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Evidence {
+    task: String,
+    hits: Vec<Anchor>,
+    want_tests: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Briefing {
+    pub(crate) evidence: Evidence,
     pub(crate) direct: Option<Selection>,
     pub(crate) candidates: Vec<Selection>,
     pub(crate) related: Vec<Selection>,
@@ -556,6 +573,7 @@ impl Workspace {
             allowed,
             explicit,
             notes,
+            sources: Mutex::new(HashMap::new()),
             file_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -706,6 +724,7 @@ impl Workspace {
         Briefing {
             direct: None,
             related: candidates::related_selections(task, &candidates, &preflight_hits.1),
+            evidence: Evidence { task: task.into(), hits: preflight_hits.1, want_tests },
             candidates,
             text: out,
             preflight_selections,
@@ -1004,7 +1023,7 @@ impl Workspace {
         matches
     }
 
-    fn preflight_exact_anchors(&self, task: &str, keywords: &[String]) -> (String, Vec<SearchRow>) {
+    fn preflight_exact_anchors(&self, task: &str, keywords: &[String]) -> (String, Vec<Anchor>) {
         static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
         let re = TOKEN_RE.get_or_init(|| Regex::new(r"[A-Za-z_.$][A-Za-z0-9_./:-]{2,}").unwrap());
         let mut anchors = Vec::new();
@@ -1015,6 +1034,21 @@ impl Workspace {
                 anchors.push(t.to_string());
             }
         }
+        // Literal error text and identifier pairs are useful even without a path match.
+        for quote in ['"', '`', '“'] {
+            let close = if quote == '“' { '”' } else { quote };
+            let mut rest = task;
+            while let Some((literal, tail)) = rest.split_once(quote).and_then(|(_, s)| s.split_once(close)) {
+                if (3..=100).contains(&literal.len()) && !literal.contains('\n')
+                    && anchors.len() < 8 && seen.insert(literal.to_ascii_lowercase())
+                {
+                    anchors.push(literal.to_string());
+                }
+                rest = tail;
+            }
+        }
+        let explicit_count = anchors.len();
+        let broad = candidates::overview(task);
         let has_non_ascii = !task.is_ascii();
         for m in re.find_iter(task) {
             let raw = m
@@ -1031,6 +1065,16 @@ impl Workspace {
             }
             if CODE_FILE_EXTENSIONS.contains(&raw.to_ascii_lowercase().as_str()) {
                 continue;
+            }
+            if raw.contains('/') && raw.split('/').all(|w| {
+                (w.contains('_') || w.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+                    && w.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            }) {
+                for name in raw.split('/') {
+                    if anchors.len() < 8 && seen.insert(name.to_ascii_lowercase()) {
+                        anchors.push(name.to_string());
+                    }
+                }
             }
             let has_inner_upper = raw.chars().skip(1).any(|c| c.is_ascii_uppercase());
             let has_code_sep = raw.contains(['_', '-', '/', ':']) || m.as_str().starts_with('.');
@@ -1093,7 +1137,18 @@ impl Workspace {
                     row.ln,
                     clip_line(&row.text, 120)
                 ));
-                if hits.len() < 24 { hits.push(row.clone()); }
+                // A frequent inferred module word in an overview is still a
+                // useful site, but is weaker than a literal or a named symbol.
+                if hits.len() < 24 {
+                    hits.push(Anchor {
+                        file: row.file.clone(),
+                        ln: row.ln,
+                        text: row.text.clone(),
+                        precise: !broad || idx < explicit_count || rows.len() < 5
+                            || !needle.bytes().all(|b| b.is_ascii_alphabetic())
+                            || needle.chars().skip(1).any(|c| c.is_ascii_uppercase()),
+                    });
+                }
             }
             if out.len() > 4_000 {
                 break;
@@ -1742,8 +1797,8 @@ impl Workspace {
             return self.outline_config(rel, &lines);
         }
 
-        let joined = lines.join("\n");
-        let entry = scan_source(&joined, rel);
+        let source = self.source(rel, &lines);
+        let entry = &source.entry;
 
         let local_imports: Vec<String> = entry
             .imports
@@ -1771,40 +1826,10 @@ impl Workspace {
             return out;
         }
 
-        // Detect Rust `#[cfg(test)] mod tests` ranges to avoid drowning production symbols in unit tests.
-        let test_ranges: Vec<(usize, usize)> = if !want_tests && rel.ends_with(".rs") {
-            entry
-                .syms
-                .iter()
-                .filter(|s| {
-                    s.kind == "mod"
-                        && (s.name.contains("test")
-                            || lines[s.ln.saturating_sub(4)..s.ln.min(total)]
-                                .iter()
-                                .any(|l| l.contains("#[cfg(test)]")))
-                })
-                .map(|s| (s.ln, s.end))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         let mut shown = 0usize;
-        for sym in &entry.syms {
-            if sym.ln == 0 || sym.end < sym.ln || sym.end > total {
-                continue;
-            }
-            if test_ranges
-                .iter()
-                .any(|&(a, b)| sym.ln >= a && sym.end <= b)
-            {
-                continue;
-            }
-            if !want_tests
-                && rel.ends_with(".rs")
-                && lines[sym.ln.saturating_sub(4)..sym.ln.min(total)]
-                    .iter()
-                    .any(|l| l.contains("#[test]") || l.contains("::test]"))
+        for (idx, sym) in entry.syms.iter().enumerate() {
+            if sym.ln == 0 || sym.end < sym.ln || sym.end > total
+                || (!want_tests && source.tests[idx])
             {
                 continue;
             }
@@ -2094,12 +2119,25 @@ impl Workspace {
         (PathBuf::new(), String::new())
     }
 
-    /// Assemble verified verbatim source from disk with range merging, compact 1-hop deps, and budget safety.
+    pub(crate) fn assemble_focused(
+        &self, selections: &[Selection], extra_notes: &[String], evidence: &Evidence,
+    ) -> Result<Assembled, String> {
+        if evidence.task.is_empty() {
+            return self.assemble(selections, extra_notes, true);
+        }
+        self.assemble_inner(selections, extra_notes, true, Some(evidence))
+    }
+
     pub(crate) fn assemble(
-        &self,
-        selections: &[Selection],
-        extra_notes: &[String],
-        auto_deps: bool,
+        &self, selections: &[Selection], extra_notes: &[String], auto_deps: bool,
+    ) -> Result<Assembled, String> {
+        self.assemble_inner(selections, extra_notes, auto_deps, None)
+    }
+
+    /// Preserve selector ranges separately from inferred bodies and large-file previews.
+    fn assemble_inner(
+        &self, selections: &[Selection], extra_notes: &[String], auto_deps: bool,
+        evidence: Option<&Evidence>,
     ) -> Result<Assembled, String> {
         if selections.is_empty() {
             return Err("Polaris 未确定目标源码范围".into());
@@ -2135,7 +2173,7 @@ impl Workspace {
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
         let mut file_lines: HashMap<String, Arc<Vec<String>>> = HashMap::new();
-        let mut file_entries: HashMap<String, FileEntry> = HashMap::new();
+        let mut file_entries: HashMap<String, Arc<FileEntry>> = HashMap::new();
         for (rel, res) in loaded_vec {
             match res {
                 Ok(lines) => {
@@ -2156,15 +2194,34 @@ impl Workspace {
         let mut primary_ranges: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         let mut symbol_seeds: Vec<(String, Symbol)> = Vec::new();
 
+        let mut previews = HashMap::new();
+        let mut coarse = HashMap::new();
+        let prefix = |sel: &Selection| sel.start == Some(1)
+            && sel.end.is_some_and(|e| (150..=MAX_FULL_SELECTION_LINES).contains(&e))
+            && sel.lines.is_none() && sel.symbols.is_empty();
+        // A single explicit range is always authoritative.
+        let bulk = by_file.iter().filter(|(f, sels)| {
+            file_lines.get(*f).is_some_and(|l| l.len() > MAX_FULL_SELECTION_LINES)
+                && sels.iter().any(|s| prefix(s))
+        }).take(2).count() == 2;
+
         for rel in &file_order {
             let Some(lines) = file_lines.get(rel) else { continue };
             let total = lines.len();
             let Some(sels) = by_file.get(rel) else { continue };
-            let needs_scan = sels.iter().any(|s| !s.symbols.is_empty() || s.lines.is_some() || s.start.is_some());
+            let needs_scan = sels.iter().any(|s| {
+                !s.symbols.is_empty() || s.lines.is_some() || (s.start.is_some() && !(bulk && is_code_file(rel) && prefix(s)))
+            });
             if needs_scan && !file_entries.contains_key(rel) {
-                file_entries.insert(rel.clone(), scan_source(&lines.join("\n"), rel));
+                file_entries.insert(rel.clone(), self.source(rel, lines).entry.clone());
             }
             for sel in sels {
+                if bulk && is_code_file(rel) && prefix(sel) {
+                    let end = sel.end.unwrap().min(total);
+                    if total > MAX_FULL_SELECTION_LINES { coarse.insert(rel.clone(), end); }
+                    previews.entry(rel.clone()).and_modify(|n: &mut usize| *n = (*n).max(end)).or_insert(end);
+                    continue;
+                }
                 let mut added_any = false;
                 if let Some(start) = sel.start {
                     let s = start.max(1).min(total);
@@ -2263,18 +2320,28 @@ impl Workspace {
                             .or_default()
                             .push((1, total));
                     } else {
-                        primary_ranges
-                            .entry(rel.clone())
-                            .or_default()
-                            .push((1, OVERSIZED_FULL_PREVIEW_LINES));
-                        notes.push(format!(
-                            "{rel} 共 {total} 行，整文件选择已截取前 {OVERSIZED_FULL_PREVIEW_LINES} 行；如需后续行段请按范围 read。"
-                        ));
+                        previews.entry(rel.clone()).or_insert(OVERSIZED_FULL_PREVIEW_LINES);
+                        if is_code_file(rel) { coarse.insert(rel.clone(), 0); }
+                        notes.push(format!("{rel} 共 {total} 行，整文件选择仅按预算展示文件头和已定位片段。"));
                     }
                 }
             }
         }
 
+        let focused = evidence.map(|ev| self.focus_sources(ev, &file_order, &coarse)).unwrap_or_default();
+        if !focused.is_empty() {
+            notes.push("大文件已根据预搜索命中和静态调用线索补选正文，优先保留明确选择，文件头按剩余预算展示。".into());
+            for (file, _, _) in &focused {
+                if coarse.get(file) == Some(&0) {
+                    let lines = &file_lines[file];
+                    let src = self.source(file, lines);
+                    let head = src.entry.syms.iter().find(|s| matches!(s.kind.as_str(), "fn" | "method"))
+                        .map_or(40, |s| s.ln.saturating_sub(1).min(40));
+                    if head == 0 { previews.remove(file); } else { previews.insert(file.clone(), head); }
+                }
+            }
+        }
+        let mut implementations = Vec::new();
         if auto_deps {
             add_range_seeds(&file_order, &primary_ranges, &file_entries, &mut symbol_seeds);
         }
@@ -2285,6 +2352,7 @@ impl Workspace {
                 &mut file_lines,
                 &mut file_entries,
                 &mut dep_ranges,
+                &mut implementations,
             );
         }
 
@@ -2299,44 +2367,53 @@ impl Workspace {
         let mut omitted: Vec<(String, usize, usize)> = Vec::new();
         let mut used_bytes = 0usize;
 
-        for rel in &file_order {
-            let Some(lines) = file_lines.get(rel) else { continue };
-            let Some(ranges) = primary_ranges.get(rel) else { continue };
-            for (s, e) in merge_ranges(ranges.clone()) {
-                let block_bytes: usize =
-                    lines[s - 1..e].iter().map(|l| l.len() + 1).sum::<usize>() + rel.len() + 32;
-                if used_bytes + block_bytes > MAX_ASSEMBLED_BYTES && used_bytes > 0 {
-                    omitted.push((rel.clone(), s, e));
-                } else {
-                    used_bytes += block_bytes;
-                    included_by_file.entry(rel.clone()).or_default().push((s, e));
+        let mut primary = Vec::new();
+        let mut headers = Vec::new();
+        let mut helpers = Vec::new();
+        for rel in file_order.iter().chain(&dep_files) {
+            if let Some(ranges) = primary_ranges.remove(rel) {
+                for (s,e) in merge_ranges(ranges) {
+                    let lines = &file_lines[rel];
+                    if block_size(rel, lines, s, e) <= MAX_ASSEMBLED_BYTES {
+                        primary.push((rel.clone(),s,e));
+                    } else {
+                        // One oversized explicit symbol must not either exceed the whole
+                        // budget or disappear. Keep the definition and relevant sites.
+                        let task = evidence.map_or("", |ev| ev.task.as_str());
+                        let focus = compact::Focus::new(task);
+                        for (a,b,_) in focus.windows(lines, s, e, MAX_AUTO_DEPS_BYTES, &[]) {
+                            primary.push((rel.clone(),a,b));
+                        }
+                        omitted.push((rel.clone(),s,e));
+                    }
                 }
             }
-        }
-
-        let mut dep_bytes_used = 0usize;
-        for rel in file_order.iter().chain(dep_files.iter()) {
-            let Some(lines) = file_lines.get(rel) else { continue };
-            let Some(ranges) = dep_ranges.get(rel) else { continue };
-            for (s, e) in merge_ranges(ranges.clone()) {
-                if included_by_file
-                    .get(rel)
-                    .is_some_and(|inc| inc.iter().any(|&(a, b)| s >= a && e <= b))
-                {
-                    continue;
-                }
-                let block_bytes: usize =
-                    lines[s - 1..e].iter().map(|l| l.len() + 1).sum::<usize>() + rel.len() + 32;
-                if dep_bytes_used + block_bytes > MAX_AUTO_DEPS_BYTES
-                    || used_bytes + block_bytes > MAX_ASSEMBLED_BYTES
-                {
-                    continue;
-                }
-                dep_bytes_used += block_bytes;
-                used_bytes += block_bytes;
-                included_by_file.entry(rel.clone()).or_default().push((s, e));
+            if let Some(end) = previews.get(rel) {
+                headers.push((rel.clone(), 1, *end));
+            }
+            if let Some(ranges) = dep_ranges.remove(rel) {
+                helpers.extend(ranges.into_iter().map(|(s,e)| (rel.clone(),s,e)));
             }
         }
+        helpers.sort_by_key(|(_,s,e)| e-s);
+        let mut dep_bytes_used = 0;
+        for (blocks, dependency) in [(primary,false), (implementations,false), (focused,false), (helpers,true), (headers,false)] {
+            for (rel,s,e) in blocks {
+                let Some(lines) = file_lines.get(&rel) else { continue };
+                let included = included_by_file.entry(rel.clone()).or_default();
+                if included.iter().any(|&(a,b)| a <= s && b >= e) { continue; }
+                let bytes = block_size(&rel, lines, s, e);
+                if dependency && dep_bytes_used + bytes > MAX_AUTO_DEPS_BYTES { continue; }
+                if used_bytes + bytes > MAX_ASSEMBLED_BYTES {
+                    if !dependency { omitted.push((rel,s,e)); }
+                    continue;
+                }
+                if dependency { dep_bytes_used += bytes; }
+                used_bytes += bytes;
+                included.push((s,e));
+            }
+        }
+        included_by_file.retain(|_, ranges| !ranges.is_empty());
 
         let mut final_files: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
         for rel in file_order.iter().chain(dep_files.iter()) {
@@ -2457,7 +2534,7 @@ impl Workspace {
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
         let mut file_lines: HashMap<String, Arc<Vec<String>>> = HashMap::new();
-        let mut file_entries: HashMap<String, FileEntry> = HashMap::new();
+        let mut file_entries: HashMap<String, Arc<FileEntry>> = HashMap::new();
         for (rel, res) in loaded_vec {
             match res {
                 Ok(lines) => {
@@ -2483,7 +2560,7 @@ impl Workspace {
             let Some(sels) = by_file.get(rel) else { continue };
             let needs_scan = sels.iter().any(|s| !s.symbols.is_empty() || s.lines.is_some() || s.start.is_some());
             if needs_scan && !file_entries.contains_key(rel) {
-                file_entries.insert(rel.clone(), scan_source(&lines.join("\n"), rel));
+                file_entries.insert(rel.clone(), self.source(rel, lines).entry.clone());
             }
             let preferred = explicit_ranges.entry(rel.clone()).or_default();
             for sel in sels {
@@ -2588,7 +2665,7 @@ impl Workspace {
         add_range_seeds(&file_order, &primary_ranges, &file_entries, &mut seeds);
         let mut deps = HashMap::new();
         if !seeds.is_empty() {
-            self.collect_compact_deps(&seeds, &mut file_lines, &mut file_entries, &mut deps);
+            self.collect_compact_deps(&seeds, &mut file_lines, &mut file_entries, &mut deps, &mut Vec::new());
         }
         let mut final_files: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
         for rel in &file_order {
@@ -2726,8 +2803,9 @@ impl Workspace {
         &self,
         seeds: &[(String, Symbol)],
         file_lines: &mut HashMap<String, Arc<Vec<String>>>,
-        file_entries: &mut HashMap<String, FileEntry>,
+        file_entries: &mut HashMap<String, Arc<FileEntry>>,
         dep_ranges: &mut HashMap<String, Vec<(usize, usize)>>,
+        implementations: &mut Vec<(String, usize, usize)>,
     ) {
         static IDENT_RE: OnceLock<Regex> = OnceLock::new();
         let ident_re = IDENT_RE.get_or_init(|| Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b").unwrap());
@@ -2740,12 +2818,9 @@ impl Workspace {
             if sym.ln == 0 || sym.end > lines.len() || sym.end < sym.ln {
                 continue;
             }
-            let slice = &lines[sym.ln - 1..sym.end];
-            let code = if rel.ends_with(".go") {
-                go::code(&slice.join("\n")).join("\n")
-            } else {
-                stripped_depth(slice, rel.ends_with(".rs")).0.join("\n")
-            };
+            let src = self.source(rel, lines);
+            let Some(body) = src.code.get(sym.ln - 1..sym.end) else { continue };
+            let code = body.join("\n");
             for m in ident_re.find_iter(&code) {
                 let name = m.as_str();
                 if name != sym.name && name.len() >= 3 && !stop_word(&name.to_ascii_lowercase()) {
@@ -2758,13 +2833,14 @@ impl Workspace {
             return;
         }
 
-        // Only scan directly imported files (cap 12) + same-package Go files sharing prefix (cap 12).
+        // Only load directly referenced imports and same-package Go candidates (16 total).
         let mut dep_candidate_files: Vec<String> = Vec::new();
         let mut seen_cand: HashSet<String> = file_entries.keys().cloned().collect();
         for (rel, _, _) in &seed_codes {
             if let Some(entry) = file_entries.get(rel) {
                 for imp in &entry.imports {
-                    if let Some(target) = resolve_specifier(&imp.from, rel, &self.allowed) {
+                    if !wanted_idents.contains(&imp.name) { continue; }
+                    if let Some(target) = calls::import_file(&imp.from, rel, &self.allowed) {
                         if seen_cand.insert(target.clone()) {
                             dep_candidate_files.push(target);
                         }
@@ -2800,14 +2876,13 @@ impl Workspace {
         dep_candidate_files.truncate(16);
 
         if !dep_candidate_files.is_empty() {
-            let scanned: Vec<(String, Arc<Vec<String>>, FileEntry)> = std::thread::scope(|s| {
+            let scanned: Vec<(String, Arc<Vec<String>>, Arc<FileEntry>)> = std::thread::scope(|s| {
                 let handles: Vec<_> = dep_candidate_files
                     .iter()
                     .map(|f| {
                         s.spawn(|| {
                             let lines = self.cached_lines(f).ok()?;
-                            let joined = lines.join("\n");
-                            let entry = scan_source(&joined, f);
+                            let entry = self.source(f, &lines).entry.clone();
                             Some((f.clone(), lines, entry))
                         })
                     })
@@ -2825,8 +2900,7 @@ impl Workspace {
 
         let mut index = IndexView::default();
         for (f, entry) in file_entries.iter() {
-            let arc = Arc::new(entry.clone());
-            index.files.insert(f.clone(), arc);
+            index.files.insert(f.clone(), entry.clone());
             for sym in &entry.syms {
                 if sym.kind != "prop" {
                     index.defs.entry(sym.name.clone()).or_default().push(Definition {
@@ -2837,7 +2911,7 @@ impl Workspace {
             }
             let mut imp_map = HashMap::new();
             for imp in &entry.imports {
-                if let Some(target) = resolve_specifier(&imp.from, f, &self.allowed) {
+                if let Some(target) = calls::import_file(&imp.from, f, &self.allowed) {
                     imp_map.insert(imp.name.clone(), target);
                 }
             }
@@ -2865,11 +2939,11 @@ impl Workspace {
             let mut seen_tokens = HashSet::new();
             for m in ident_re.find_iter(code) {
                 let name = m.as_str();
+                let call = code[m.end()..].trim_start().starts_with('(');
                 if name == sym.name
                     || name.len() < 3
                     || stop_word(&name.to_ascii_lowercase())
-                    || !index.defs.contains_key(name)
-                    || !seen_tokens.insert(name)
+                    || !seen_tokens.insert((name, call))
                 {
                     continue;
                 }
@@ -2886,10 +2960,15 @@ impl Workspace {
                     } else {
                         go::resolve(&index, name, rel, qualifier, &go_module, sym)
                     }
-                } else if before.ends_with('.') {
+                } else if before.trim_end().ends_with('.') || before.trim_end().ends_with("::") {
                     None
                 } else {
-                    resolve_ref(&index, name, rel)
+                    resolve_ref(&index, name, rel).or_else(|| {
+                        let target = index.imports.get(rel)?.get(name)?;
+                        let original = index.files.get(rel)?.imports.iter()
+                            .find(|im| im.name == name)?.orig.as_ref()?;
+                        index.defs.get(original)?.iter().find(|d| &d.file == target && d.symbol.depth == 0)
+                    })
                 };
 
                 let Some(def) = resolved else { continue };
@@ -2897,9 +2976,7 @@ impl Workspace {
                     continue;
                 }
                 let span = def.symbol.end.saturating_sub(def.symbol.ln) + 1;
-                if span > MAX_AUTO_DEP_LINES
-                    || matches!(def.symbol.kind.as_str(), "class" | "impl" | "mod")
-                {
+                if matches!(def.symbol.kind.as_str(), "class" | "impl" | "mod") {
                     continue;
                 }
                 let Some(target_lines) = file_lines.get(&def.file) else { continue };
@@ -2907,10 +2984,24 @@ impl Workspace {
                     continue;
                 }
                 let start = expand_leading_comments(target_lines, def.symbol.ln);
-                dep_ranges
-                    .entry(def.file.clone())
-                    .or_default()
-                    .push((start, def.symbol.end));
+                let direct = call && matches!(def.symbol.kind.as_str(), "fn" | "method");
+                let size = block_size(&def.file, target_lines, start, def.symbol.end);
+                if size > 16 * 1024 {
+                    // A thin entry point delegating to its named implementation (e.g.
+                    // submit -> submit_inner) belongs to the main selection, not the
+                    // 32 KiB helper pool. Do not promote arbitrary large callees.
+                    if direct && sym.end - sym.ln < MAX_AUTO_DEP_LINES && size <= 64 * 1024
+                        && def.file == *rel && name.strip_prefix(&sym.name).is_some_and(|tail| tail.starts_with('_'))
+                        && !implementations.iter().any(|(f,_,_)| f == rel)
+                    {
+                        implementations.push((def.file.clone(), start, def.symbol.end));
+                    }
+                    continue;
+                }
+                if span > MAX_AUTO_DEP_LINES && !direct { continue; }
+                let ranges = dep_ranges.entry(def.file.clone()).or_default();
+                if ranges.contains(&(start, def.symbol.end)) { continue; }
+                ranges.push((start, def.symbol.end));
                 added_for_seed += 1;
                 if added_for_seed >= MAX_AUTO_DEPS_PER_FILE {
                     break;
@@ -2920,10 +3011,14 @@ impl Workspace {
     }
 }
 
+fn block_size(file: &str, lines: &[String], start: usize, end: usize) -> usize {
+    lines[start - 1..end].iter().map(|l| l.len() + 1).sum::<usize>() + file.len() + 32
+}
+
 // A line selection often points into a function. Resolve dependencies only from the selected
 // body, so a narrow range in a huge function does not pull in helpers from unrelated branches.
 fn add_range_seeds(order: &[String], ranges: &HashMap<String, Vec<(usize, usize)>>,
-    entries: &HashMap<String, FileEntry>, seeds: &mut Vec<(String, Symbol)>) {
+    entries: &HashMap<String, Arc<FileEntry>>, seeds: &mut Vec<(String, Symbol)>) {
     for file in order {
         let (Some(entry), Some(rs)) = (entries.get(file), ranges.get(file)) else { continue };
         for (s, e) in merge_ranges(rs.clone()) {

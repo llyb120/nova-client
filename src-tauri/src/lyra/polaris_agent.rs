@@ -894,8 +894,8 @@ pub(crate) async fn run_with_delivery(
 
     // Don't lose explicitly named definitions when the selector only chose their callers.
     for sel in briefing.related {
-        if !accumulated.iter().any(|prior| prior.file == sel.file && (prior.full ||
-            (!sel.symbols.is_empty() && sel.symbols.iter().all(|name| prior.symbols.contains(name))))) {
+        if !accumulated.iter().any(|prior| prior.file == sel.file
+            && !sel.symbols.is_empty() && sel.symbols.iter().all(|name| prior.symbols.contains(name))) {
             accumulated.push(sel);
         }
     }
@@ -947,7 +947,9 @@ pub(crate) async fn run_with_delivery(
         ));
     }
 
-    let assembled = tokio::task::spawn_blocking(move || ws.assemble(&accumulated, &extra_notes, true))
+    let assembled = tokio::task::spawn_blocking(move || {
+        ws.assemble_focused(&accumulated, &extra_notes, &briefing.evidence)
+    })
         .await
         .map_err(|e| format!("Polaris 原文装配失败：{e}"))??;
 
@@ -1140,6 +1142,22 @@ mod tests {
         let args = json!({"task":"分析 polaris_fixture_symbol 的调用方"});
         let text = run(root.path(), &args, &model, &http, &Arc::new(AtomicBool::new(false))).await.unwrap();
         assert!(text.contains("fn polaris_fixture_symbol()") && text.contains("fn invoke()"), "{text}");
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn whole_file_selection_keeps_late_named_source_without_second_request() {
+        let (url, bodies) = capturing_server(vec![text_reply(
+            r#"{"select":[{"file":"entry.rs","full":true}],"done":true}"#
+        )]).await;
+        let (root, model, http) = polaris_fixture(&url, false);
+        let src = format!("const LIMIT: u8 = 3;\n{}fn retry_policy() {{ return; }}\n",
+            "// unrelated\n".repeat(400));
+        std::fs::write(root.path().join("entry.rs"), src).unwrap();
+        let args = json!({"task":"排查 retry_policy 的错误分支"});
+        let text = run(root.path(), &args, &model, &http, &Arc::new(AtomicBool::new(false))).await.unwrap();
+        assert_eq!(text.matches("fn retry_policy()").count(), 1);
+        assert!(text.contains("const LIMIT"));
         assert_eq!(bodies.lock().unwrap().len(), 1);
     }
 
@@ -1412,3 +1430,6 @@ mod tests {
         assert!(!lyra_out.contains("## 检索结论（轻量模型）"));
     }
 }
+
+#[cfg(test)]
+mod retrieval_tests;
