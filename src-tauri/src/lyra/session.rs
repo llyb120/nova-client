@@ -121,7 +121,7 @@ impl ChildSettings {
 }
 
 fn configure_context(context: &mut ContextWindow, system: &str, dynamic: &str, tools: &[Tool], output: u64) {
-    let schema = Value::Array(tools.iter().map(|tool| json!({
+    let schema = Value::Array(super::turn::flow::visible(tools).iter().map(|tool| json!({
         "name": tool.name, "description": tool.description, "parameters": tool.parameters
     })).collect());
     context.configure_tokens(Default::default(), system, dynamic, &schema, output);

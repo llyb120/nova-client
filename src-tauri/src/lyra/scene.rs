@@ -88,6 +88,7 @@ impl Routing {
                 }, "required":["scene","message"], "additionalProperties":false}),
             });
         }
+        super::turn::flow::refresh(&mut tools);
         tools
     }
 
@@ -147,7 +148,7 @@ fn configure(session: &mut Session, changed: bool) {
         session.context.reset_model_usage();
     }
     session.context.set_window(session.model.model.context_window);
-    let tools = json!(session.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>());
+    let tools = json!(super::turn::flow::visible(&session.tools).iter().map(|t| json!({"name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>());
     session.context.configure_tokens(Default::default(), &session.system_prompt, &session.dynamic_prompt, &tools, session.model.model.max_output_tokens);
 }
 
@@ -243,6 +244,30 @@ mod tests {
             targets: vec![(Scene::Coding, vec![Ok(coding)]), (Scene::Computer, vec![Ok(computer)])],
             system_prompt: session.system_prompt.clone(), tools,
         }.install(session);
+    }
+
+    #[test]
+    fn flow_stays_exclusive_and_refreshes_capabilities_on_scene_switch() {
+        use crate::lyra::turn::flow;
+        let mut s = test_session(String::new(), std::env::temp_dir());
+        s.read_only = false;
+        s.tools.extend(crate::lyra::tools::tool_set(false, false, false));
+        flow::enable(&mut s.tools, false, false);
+        install(&mut s);
+        let check = |s: &Session, desktop: bool| {
+            let interface = flow::visible(&s.tools);
+            assert_eq!(interface.iter().filter(|t| t.name=="flow").count(), 1);
+            assert_eq!(interface.iter().any(|t| t.name=="browser_view"), desktop);
+            let flow = interface.iter().find(|t| t.name=="flow").unwrap();
+            let names = flow.parameters["properties"]["tool"]["enum"].as_array().unwrap();
+            assert!(names.iter().any(|v| v == TOOL));
+            assert_eq!(names.iter().any(|v| v == "browser_view"), desktop);
+        };
+        check(&s, false);
+        assert!(!switch(&mut s, &json!({"scene":"computer","message":"observe"})).is_error);
+        check(&s, true);
+        assert!(restore(&mut s));
+        check(&s, false);
     }
 
     #[test]

@@ -310,6 +310,9 @@ pub struct Settings {
     /// 出错/截断/收尾立即回原档。默认关闭。
     #[serde(default)]
     pub effort_governor_enabled: bool,
+    /// Route all Lyra tool requests through Flow, including child sessions.
+    #[serde(default)]
+    pub flow_scheduler_enabled: bool,
     /// 穿越世界线时间线时是否还原 checkpoint 中的工作目录文件。
     pub checkpoint_enabled: bool,
     /// 新会话默认模式（统一模式 build / plan，空 = 跟随 agent 默认；旧值 bypass 视同 build）
@@ -449,6 +452,7 @@ impl Default for Settings {
             ponytail_enabled: true,
             ponytail_level: default_ponytail_level(),
             effort_governor_enabled: false,
+            flow_scheduler_enabled: false,
             checkpoint_enabled: false,
             default_mode: String::new(),
             scene_models: SceneModels::default(),

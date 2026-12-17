@@ -52,7 +52,9 @@ fn install(root: &Path) -> std::io::Result<PathBuf> {
                 .set_permissions(std::fs::Permissions::from_mode(0o700))?;
         }
         // Concurrent sessions may install the same file simultaneously (locked on Windows).
-        if let Err(e) = tmp.persist(&path) {
+        // Publish only after closing the writable descriptor. Another Lyra
+        // session may immediately execute this same binary on Unix.
+        if let Err(e) = tmp.into_temp_path().persist(&path) {
             if !matches() {
                 return Err(e.error);
             }
@@ -123,7 +125,17 @@ impl Driver {
             env: Ok(env),
             connection: None,
         };
-        let mut conn = Connection::spawn_inner(&server, exe.parent().unwrap(), &[], true)?;
+        let spawn = || Connection::spawn_inner(&server, exe.parent().unwrap(), &[], true);
+        let mut conn = match spawn() {
+            // A concurrent fork can briefly retain a writable driver fd.
+            // Retry only before a process exists, never after initialization.
+            #[cfg(unix)]
+            Err(e) if e.code == "spawn_failed" && e.details["ioKind"] == "ExecutableFileBusy" => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                spawn()?
+            }
+            result => result?,
+        };
         let info = conn.initialize().await?.server_info.ok_or_else(protocol)?;
         if info.name != "cua-driver" || info.version.as_deref() != Some(VERSION) {
             return Err(error("version", "Cua Driver 版本不匹配"));

@@ -5,7 +5,7 @@ use crate::lyra::config::{self, Resolved, Roots};
 use crate::lyra::context::ContextWindow;
 use crate::lyra::history::{user_message, History};
 use crate::lyra::prompt::{
-    self, build_system_prompt, expand_skill_command, expand_team_skill_command,
+    self, expand_skill_command, expand_team_skill_command,
     format_session_team_skills_prompt, format_skills_prompt, image_media_type,
     load_agent_instructions, load_skills, merge_usage, SystemPromptOptions,
 };
@@ -639,7 +639,8 @@ async fn handle_prompt(
                 String::new()
             },
         };
-        let (mut system_prompt, mut dynamic_prompt) = build_system_prompt(&prompt_options);
+        let flow = settings.flow_scheduler_enabled;
+        let (mut system_prompt, mut dynamic_prompt) = prompt::scheduler_prompt(&prompt_options, flow);
         if minimal_scope.is_none() {
             dynamic_prompt.push_str(&mcp.discovery_prompt());
         }
@@ -652,7 +653,7 @@ async fn handle_prompt(
         if subagents && minimal_scope.is_none() {
             // 工具定义与 system 不随档位变化；派发策略统一使用共享指南。
             tools.extend(crate::lyra::session::agent_tools());
-            system_prompt.push_str(crate::lyra::prompt::SUBAGENT_GUIDE);
+            system_prompt.push_str(if flow { prompt::FLOW_SUBAGENTS } else { prompt::SUBAGENT_GUIDE });
         }
         if minimal_scope.is_none() {
             if let Some(id) = request.get("novaThreadId").and_then(Value::as_str) {
@@ -701,8 +702,11 @@ async fn handle_prompt(
         if subagents && minimal_scope.is_none() {
             if let Some(line) = prompt::subagent_policy_line(subagent_policy) {
                 dynamic_prompt.push_str("\n\n");
-                dynamic_prompt.push_str(line);
+                dynamic_prompt.push_str(if flow { "本会话未开放分身，禁止派生或调度分身。" } else { line });
             }
+        }
+        if flow {
+            super::turn::flow::enable(&mut tools, max_tool_rounds.is_some(), read_only);
         }
         (system_prompt, dynamic_prompt, tools, acp)
     };
@@ -716,7 +720,7 @@ async fn handle_prompt(
         }
         routing
     });
-    let tool_definitions = json!(tools.iter()
+    let tool_definitions = json!(super::turn::flow::visible(&tools).iter()
         .map(|tool| json!({ "name": tool.name, "description": tool.description, "parameters": tool.parameters }))
         .collect::<Vec<_>>());
     let tool_shape = tool_definitions.to_string();

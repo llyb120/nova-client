@@ -4747,6 +4747,7 @@
     harvest();
     let scrollsDone = 0;
     let emptyStreak = 0;
+    let lastHarvestTop = isDoc ? scrollY : container.scrollTop;
     let reachedEnd = false;
     for (; scrollsDone < maxScrolls && seen.size < maxItems; scrollsDone++) {
       const before = isDoc ? scrollY : container.scrollTop;
@@ -4754,8 +4755,16 @@
         ? Math.max(0, (document.scrollingElement?.scrollHeight || innerHeight) - innerHeight)
         : Math.max(0, container.scrollHeight - container.clientHeight);
       if (before >= maxY - 2 && maxY > 0) { reachedEnd = true; break; }
-      if (isDoc) window.scrollBy({ top: scrollStep, behavior: 'instant' });
-      else container.scrollBy({ top: scrollStep, behavior: 'instant' });
+      // A timed-out render may be replaced by the next scroll. Keep the
+      // retry within one viewport of the last rows we actually collected.
+      let step = scrollStep;
+      if (emptyStreak) {
+        const height = isDoc ? innerHeight : container.clientHeight;
+        const remaining = height - Math.abs(before - lastHarvestTop);
+        step = Math.min(step, Math.max(2, Math.floor(remaining) - 1));
+      }
+      if (isDoc) window.scrollBy({ top: step, behavior: 'instant' });
+      else container.scrollBy({ top: step, behavior: 'instant' });
       await nextFrame();
       let added = harvest();
       const after = isDoc ? scrollY : container.scrollTop;
@@ -4767,6 +4776,7 @@
         if (emptyStreak >= 2) break;
       } else {
         emptyStreak = 0;
+        lastHarvestTop = after;
       }
     }
     return {

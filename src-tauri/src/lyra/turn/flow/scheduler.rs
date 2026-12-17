@@ -1,0 +1,234 @@
+//! Flow dispatches native requests, packed calls and scripts. The model can
+//! use the original tool schemas without entering the legacy scheduler.
+use super::*;
+use super::super::{append_table_guidance, call_tool, execute_checked, note_project_hit};
+use futures_util::future::join_all;
+
+fn start(call: &Call, on_event: Sink<'_>) {
+    on_event(TurnEvent::ToolStart {
+        id: call.0.clone(), name: call.1.clone(), args: call.2.clone(),
+    });
+}
+
+fn complete(
+    s: &Session, call: &Call, mut outcome: ToolOutcome, on_event: Sink<'_>,
+) -> Value {
+    let (id, name, args) = call;
+    append_table_guidance(s, name, &mut outcome);
+    note_project_hit(s, name, args, &outcome);
+    finish(id, name, outcome, on_event)
+}
+
+// A model turn may include many independent requests. Only checked
+// observations can overlap. Commands and mutations remain barriers.
+fn concurrent(call: &Call) -> bool {
+    (matches!(call.1.as_str(), "read" | "polaris" | "context_budget" | "list_windows")
+        || (super::super::is_speculative_readonly(&call.1,&call.2)
+            && call.2.get("focusWindow").is_none_or(|v| v == false)))
+        && tools::detect_high_risk_action(&call.1, &call.2).is_none()
+}
+
+pub(super) async fn batch(
+    s: &mut Session, calls: &[Call], on_event: Sink<'_>, pause: &mut Option<HighRiskAction>,
+) -> Vec<Value> {
+    let mut results = Vec::with_capacity(calls.len());
+    let mut stopped = false;
+    let mut failed = false;
+    while results.len() < calls.len() {
+        let pending = &calls[results.len()..];
+        let call = &pending[0];
+        stopped |= s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty();
+        if stopped || (failed && !concurrent(call)) {
+            start(call, on_event);
+            results.push(complete(s, call, text_outcome("前序步骤失败或任务已中断，本项未执行", true), on_event));
+            continue;
+        }
+        let n = pending.iter().take(super::super::MAX_CONCURRENT_TOOLS)
+            .take_while(|c| concurrent(c)).count();
+        if n >= 2 {
+            let group = &pending[..n];
+            for item in group { start(item, on_event); }
+            on_event(TurnEvent::ToolParallel { ids: group.iter().map(|c| c.0.clone()).collect() });
+            let shared: &Session = s;
+            let outputs = join_all(group.iter().map(|(id, name, args)|
+                call_tool(shared, id, name, args, None, &[]))).await;
+            for (item, mut out) in group.iter().zip(outputs) {
+                if item.1 == "polaris" { learn::source::enrich(shared,&item.2,&mut out).await; }
+                let result = complete(shared, item, out, on_event);
+                failed |= !tool_succeeded(&item.1, &result);
+                results.push(result);
+            }
+        } else {
+            start(call, on_event);
+            let mut out = Box::pin(execute_checked(s, call, call.2.clone(), calls.len() == 1, pause, on_event)).await;
+            if call.1 == "polaris" { learn::source::enrich(s,&call.2,&mut out).await; }
+            let result = complete(s, call, out, on_event);
+            stopped |= pause.is_some() || desktop_taken_over(&result);
+            failed |= !tool_succeeded(&call.1, &result);
+            results.push(result);
+        }
+    }
+    results
+}
+
+const MAX_BATCH: usize = 32;
+
+enum Request {
+    Script,
+    Describe(Value),
+    Native(Vec<Call>),
+    Packed(Vec<Call>),
+}
+
+impl State {
+    // Preflight the entire batch before touching a file, requesting approval,
+    // or starting a process. A malformed sibling cannot cause a partial write.
+    fn parse(&self, s: &Session, calls: &[Call]) -> Result<Request, String> {
+        if calls.is_empty() || calls.len() > MAX_BATCH { return Err("一轮支持 1 到 32 项".into()); }
+        if calls.len() == 1 { return self.one(s, &calls[0]); }
+        if s.max_tool_rounds.is_some() { return Err("受限任务每轮只允许一个请求".into()); }
+        let mut ids = BTreeSet::new();
+        let mut batch = Vec::with_capacity(calls.len());
+        for call in calls {
+            if !ids.insert(&call.0) { return Err("本轮工具 ID 重复，未执行".into()); }
+            let Request::Native(mut leaf) = self.one(s, call)? else {
+                return Err("独立工具可合批，脚本和恢复须单独提交".into());
+            };
+            if matches!(leaf[0].1.as_str(), "change_working_directory" | "compress" | "decompress"
+                | "wait_agent" | "interrupt_agent" | crate::lyra::scene::TOOL) {
+                return Err("此能力须单独提交，本批未执行".into());
+            }
+            batch.append(&mut leaf);
+        }
+        Ok(Request::Native(batch))
+    }
+
+    fn one(&self, s: &Session, (id, name, args): &Call) -> Result<Request, String> {
+        if !enabled(&s.tools) { return Err("Flow 调度未开启".into()); }
+        if name != "flow" {
+            if !s.tools.iter().any(|t| t.name == name.as_str()) {
+                return Err(format!("当前会话未授权工具 {name}"));
+            }
+            if self.active.is_some() { return Err("已有 Flow 等待判断，请先 resume 或 cancel".into()); }
+            if !args.as_object().is_some_and(|obj| obj.keys().all(|key| !key.starts_with('_'))) {
+                return Err("原生调用只接受工具参数，不接受调度或审批字段".into());
+            }
+            return Ok(Request::Native(vec![(id.clone(),name.clone(),args.clone())]));
+        }
+        let object = args.as_object().ok_or("Flow 参数必须是对象")?;
+        if object.keys().any(|k| k.starts_with('_')) {
+            return Err("Flow 不接受旧版调度参数".into());
+        }
+        let action = args["action"].as_str();
+        if action == Some("batch") {
+            let items = args["calls"].as_array().ok_or("batch 需要 calls 数组")?;
+            if s.max_tool_rounds.is_some() || self.active.is_some()
+                || object.len() != 2 || !(1..=MAX_BATCH).contains(&items.len())
+            { return Err("当前状态或参数不支持 batch".into()); }
+            let mut batch = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                if !item.as_object().is_some_and(|o| o.len() == 2) || !item["args"].is_object()
+                    || !matches!(item["tool"].as_str(), Some("read" | "bash"))
+                { return Err("calls 每项只接收 tool=read/bash 和 args 对象".into()); }
+                let mut params = item.clone();
+                params["action"] = json!("call");
+                let leaf = (format!("{id}-batch-{i}"), "flow".into(), params);
+                let Request::Native(mut parsed) = self.one(s, &leaf)? else { unreachable!() };
+                batch.append(&mut parsed);
+            }
+            return Ok(Request::Packed(batch));
+        }
+        if object.contains_key("calls") { return Err("calls 仅供 batch 使用".into()); }
+        if !matches!(action, Some("call" | "describe")) {
+            if args.get("tool").is_some() || args.get("args").is_some() {
+                return Err("单步调用需要 action=call，不能混用脚本参数".into());
+            }
+            return Ok(Request::Script);
+        }
+        if object.keys().any(|k| !matches!(k.as_str(), "action" | "tool" | "args")) {
+            return Err("call / describe 不可与脚本、恢复或授权参数混用".into());
+        }
+        let name = args["tool"].as_str().ok_or("请通过 tool 指定能力名")?;
+        let tool = s.tools.iter().find(|t| t.name == name && name != "flow")
+            .ok_or_else(|| format!("当前会话未授权工具 {name}"))?;
+        if action == Some("describe") {
+            return Ok(Request::Describe(json!({
+                "tool":name, "description":tool.description, "parameters":tool.parameters
+            })));
+        }
+        if self.active.is_some() {
+            return Err("已有 Flow 等待判断，请先 resume 或 cancel".into());
+        }
+        let params = args.get("args").cloned().unwrap_or_else(|| json!({}));
+        if !params.is_object() || params.as_object().unwrap().keys().any(|k| k.starts_with('_')) {
+            return Err("args 必须是原生参数对象，不接受调度或审批字段".into());
+        }
+        Ok(Request::Native(vec![(id.clone(), name.to_owned(), params)]))
+    }
+
+    pub(in crate::lyra::turn) async fn dispatch(
+        &mut self, s: &mut Session, calls: &mut [Call], on_event: Sink<'_>,
+    ) -> (Vec<Value>, Option<HighRiskAction>) {
+        let mut pause = None;
+        let parsed = self.parse(s, calls);
+        // Preserve the model's outer call in history. Downstream accounting,
+        // visual evidence, cwd updates and idle detection use the leaf name.
+        if let Ok(Request::Native(leaves) | Request::Packed(leaves)) = &parsed {
+            let packed = matches!(&parsed, Ok(Request::Packed(_)));
+            if packed { start(&calls[0], on_event); } else { calls.clone_from_slice(leaves); }
+            let mut results = batch(s, leaves, on_event, &mut pause).await;
+            if s.max_tool_rounds.is_none() {
+                crate::session_diagnostics::record_metric("flow_dispatch",
+                    json!({"calls":leaves.len(),"packed":packed,"prefetch":leaves.iter().all(|c|c.0.starts_with("learn_"))}));
+            }
+            if let Some(lesson) = &mut self.lesson {
+                lesson.group(leaves, &results);
+                for (leaf, result) in leaves.iter().zip(&results) { lesson.native(s, leaf, result); }
+            }
+            if !packed {
+                // Remind a serial model once. Never guess parameters or run a
+                // prospective action that the model hasn't actually requested.
+                if leaves.len() == 1 && !leaves[0].0.starts_with("learn_") && s.max_tool_rounds.is_none() {
+                    self.single_calls += 1;
+                    if self.single_calls == 2 && pause.is_none() {
+                        if let Some(parts) = results[0]["content"].as_array_mut() {
+                            parts.push(json!({"type":"text","text":"[Flow] 证据充分即可回答。仍有多个独立步骤时，请在下轮一次发出所有参数已知的工具调用；需根据结果分支的步骤可用 run。"}));
+                        }
+                    }
+                } else if leaves.len() > 1 && self.single_calls < 2 { self.single_calls = 0; }
+                return (results, pause);
+            }
+            let rows: Vec<_> = leaves.iter().zip(&results).enumerate().map(|(index, (leaf, result))| {
+                json!({"index":index, "tool":leaf.1, "ok":tool_succeeded(&leaf.1, result),
+                    "text":text_content(&result["content"]), "details":result["details"]})
+            }).collect();
+            let failed = rows.iter().filter(|v| v["ok"] != true).count();
+            let mut outcome = text_outcome(json!({"results":rows}).to_string(), failed > 0);
+            outcome.details = Some(json!({"calls":leaves.len(),"failedCalls":failed}));
+            let id = &calls[0].0;
+            let out = tools::govern(outcome, "flow", id, s.archive_dir.as_deref());
+            return (vec![finish(id, "flow", out, on_event)], pause);
+        }
+        let mut results = Vec::with_capacity(calls.len());
+        for call in calls.iter() {
+            start(call, on_event);
+            let (id, name, args) = call;
+            let outcome = match &parsed {
+                Err(error) => text_outcome(error.clone(), true),
+                Ok(Request::Describe(info)) => text_outcome(info.to_string(), false),
+                Ok(Request::Script) => self.execute(s, id, args, on_event, &mut pause).await
+                    .unwrap_or_else(|e| text_outcome(format!("{e}。请核对已执行步骤，不要重放成功操作。"), true)),
+                Ok(Request::Native(_) | Request::Packed(_)) => unreachable!(),
+            };
+            if self.active.is_none() {
+                if let Some(lesson) = &mut self.lesson {
+                    if outcome.is_error { lesson.failed(); }
+                    lesson.settled(s).await;
+                }
+            }
+            let outcome = tools::govern(outcome, name, id, s.archive_dir.as_deref());
+            results.push(finish(id, name, outcome, on_event));
+        }
+        (results, pause)
+    }
+}
