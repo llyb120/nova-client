@@ -373,7 +373,6 @@
 /* Gáe Bolg reaches the bottom left corner. Keep the whole diagonal in view. */
 .fate-home[data-scene="lancer"]:not(.fate-gallery) .fate-film {
   bottom: 0;
-  transform-origin: 30% 80%;
 }
 .fate-home[data-scene="lancer"]:not(.fate-gallery) .fate-art {
   width: min(100%, 177.68cqh);

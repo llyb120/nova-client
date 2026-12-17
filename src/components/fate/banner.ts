@@ -15,7 +15,7 @@ export function drawHeader(
   const burst = Math.min(1, p * 7) * Math.min(1, (1 - p) * 2.35);
   const level = 0.55 + burst * 0.45;
   const lance = scene === "lancer";
-  const red = scene === "archer" || lance;
+  const red = scene === "archer";
   const moon = scene === "assassin";
   const t = clock;
   c.save();
@@ -27,7 +27,16 @@ export function drawHeader(
     const life = mod(k * 0.277 + t * 0.19, 1);
     const z = 0.35 + 0.65 * v;
     c.save();
-    if (!red) {
+    if (lance) {
+      const y = mod(f * (h + 24) + speed * 120 * t, h + 24);
+      const x = (.32 + v * .72) * w - .21 * y;
+      c.globalAlpha = (.08 + .2 * z) * level;
+      c.strokeStyle = "#bfdcff";
+      c.beginPath();
+      c.moveTo(x, y);
+      c.lineTo(x + 4 * z, y - 20 * z);
+      c.stroke();
+    } else if (!red) {
       const x = mod(v * w - 28 * speed * t + Math.sin(t + v * 12) * 18, w * 0.7) + w * 0.31;
       const y = mod(f * h + speed * 17 * t + 12 * Math.sin(v * 14 + t * 1.4), h + 18) - 9;
       c.translate(x, y);
@@ -71,10 +80,10 @@ export function drawHeader(
       let len = (k % 4 === 0 ? 12 * z : 3 * z) / zed;
       let g = c.createLinearGradient(-len, 0, 1, 0);
       g.addColorStop(0, "#dd280000");
-      g.addColorStop(0.65, lance ? "#ff123c" : "#ff6026");
-      g.addColorStop(1, lance ? "#ffe5ec" : "#ffecac");
+      g.addColorStop(0.65, "#ff6026");
+      g.addColorStop(1, "#ffecac");
       c.fillStyle = g;
-      c.shadowColor = lance ? "#ff1037" : "#ff520f";
+      c.shadowColor = "#ff520f";
       c.shadowBlur = 6;
       c.beginPath();
       c.moveTo(-len, 0);

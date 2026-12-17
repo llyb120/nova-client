@@ -556,8 +556,12 @@ try {
   await theme('fate-assassin');
   await page.locator('.fate-home[data-scene="assassin"]').waitFor();
   assert.ok(!fateArt.has('lancer.webp'), 'Load the spear scene on demand');
+  assert.ok(!fateArt.has('lancer-gaze.webp'), 'Load the close-up only in the animated scene');
   await input.fill('保留草稿');
-  await page.getByRole('button', {name:'Lancer · 库丘林'}).click();
+  await Promise.all([
+    page.waitForRequest('**/lancer-gaze.webp'),
+    page.getByRole('button', {name:'Lancer · 库丘林'}).click(),
+  ]);
   await theme('fate-lancer');
   await painting.evaluate(el => el.decode());
   assert.equal(await scene(), 'lancer');
@@ -567,28 +571,39 @@ try {
   const charge = on => page.waitForFunction(enabled => {
     const layer = document.querySelector('.fate-weather');
     const transform = document.querySelector('.fate-film')?.style.transform;
-    return layer && (enabled ? layer.width > 0 && transform?.includes('scale')
-      : layer.width === 0 && transform === '');
+    return layer && transform === '' && (enabled ? layer.width > 0 && layer.height > 0
+      : layer.width === 0 && layer.height === 0);
   }, on);
   await charge(true);
   await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
   await shot('lancer');
-  // Sample the point and the dark sky separately to catch full-canvas flashes.
+  // Check each shot against the same point in the following idle cycle.
   const light = await page.evaluate(async () => {
     const {createSurge} = await import('/src/components/fate/lancer.ts');
     const canvas = document.createElement('canvas');
     canvas.width = 1672;
     canvas.height = 941;
     const ctx = canvas.getContext('2d',{willReadFrequently:true});
-    const draw = createSurge(document.createElement('div'), ctx, {x:0,y:0,w:1672,h:941,scale:1});
-    const sample = (t,x,y) => {
+    const plane = {x:0,y:0,w:1672,h:941,scale:1};
+    const intro = await createSurge(ctx, plane, true);
+    const idle = await createSurge(ctx, plane, false);
+    const sample = (draw,t,x,y) => {
       ctx.clearRect(0,0,1672,941);
-      draw(t,1672,941);
-      return ctx.getImageData(x,y,1,1).data[3];
+      draw(t);
+      const [r,,,a] = ctx.getImageData(x,y,1,1).data;
+      return r * a / 255;
     };
-    return [sample(0,218,873),sample(2.13,218,873),sample(2.13,240,150)];
+    return {
+      iris: sample(intro,1.61,640,402),
+      repeat: sample(intro,10.01,640,402),
+      resume: sample(idle,1.61,640,402),
+      rest: sample(intro,0,218,873),
+      tip: sample(intro,3.84,218,873),
+      sky: sample(intro,3.84,240,150),
+    };
   });
-  assert.ok(light[1] > light[0] + 60 && light[2] < 50, 'Localised spear pulse: ' + light);
+  assert.ok(light.iris > 125 && light.repeat < 50 && light.resume < 50, 'One close-up: ' + JSON.stringify(light));
+  assert.ok(light.tip > light.rest + 60 && light.sky < 50, 'Localised spear light: ' + JSON.stringify(light));
   for (const [width,height] of [[640,470],[800,950],[1440,900]]) {
     await page.setViewportSize({width,height});
     await checkActions();

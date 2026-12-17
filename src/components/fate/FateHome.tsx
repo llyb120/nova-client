@@ -11,7 +11,8 @@ export default function FateHome(props: { hasRecent: boolean }) {
   const mode = useMode();
   const entry = createMemo(() => fateScene(state.theme, state.fateChapter));
   let film!: HTMLDivElement, art!: HTMLImageElement, canvas!: HTMLCanvasElement, poem!: HTMLDivElement;
-  const ornamentScene = () => entry().key === "gilgamesh" || entry().key === "assassin" || entry().key === "lancer";
+  const staticGallery = () => entry().key === "gilgamesh" || entry().key === "assassin" || entry().key === "lancer";
+  let introduced = false;
   let measure: (() => void) | undefined;
   onSettled(() => {
     const key = (e: KeyboardEvent) => {
@@ -24,8 +25,9 @@ export default function FateHome(props: { hasRecent: boolean }) {
     return () => window.removeEventListener("keydown", key);
   });
   createEffect(
-    () => [entry(), ornamentScene() && gallery() ? "off" : mode()] as const,
+    () => [entry(), staticGallery() && gallery() ? "off" : mode()] as const,
     ([scene, setting]) => {
+      if (scene.key !== "lancer") introduced = false;
       const animation = animate(canvas, false, setting, async (ctx, signal) => {
         if (scene.key === "gilgamesh" || scene.key === "assassin") {
           const { ornament } = await import("./ornament");
@@ -37,8 +39,10 @@ export default function FateHome(props: { hasRecent: boolean }) {
         const lancer = scene.key === "lancer" ? await import("./lancer") : null;
         const weather = "chapter" in scene ? await import("./saber") : null;
         if (signal.aborted) return { paint() {} };
+        const surge = lancer ? await lancer.createSurge(ctx, plane, !introduced) : null;
+        if (signal.aborted) return { paint() {} };
+        if (surge) introduced = true;
         const cloth = wind?.createWind(film, art, ctx, plane, signal);
-        const surge = lancer?.createSurge(film, ctx, plane);
         function layout() {
           const cs = getComputedStyle(art),
             w = art.clientWidth,
@@ -60,7 +64,7 @@ export default function FateHome(props: { hasRecent: boolean }) {
             ctx.clearRect(0, 0, w, h);
             if (!plane.scale) return;
             if (cloth) cloth.paint(t, w, h);
-            else if (surge) surge(t, w, h);
+            else if (surge) surge(t);
             else if ("chapter" in scene) weather?.paintSaber(ctx, plane, scene.chapter, t);
           },
         };
