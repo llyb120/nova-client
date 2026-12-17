@@ -188,6 +188,87 @@ pub fn fallback(session: &mut Session) -> bool {
     changed
 }
 
+pub fn has_pending_resume(session: &Session) -> bool {
+    session
+        .scenes
+        .as_ref()
+        .is_some_and(|routing| routing.stack.iter().any(|frame| frame.resume.is_some()))
+}
+
+fn has_deterministic_coding_cue(cwd: &std::path::Path, text: &str) -> bool {
+    const STRONG_MARKERS: &[&str] = &[
+        "error[E",
+        "panicked at ",
+        "Traceback (most recent call last):",
+        "diff --git ",
+        "error TS",
+        "cargo test",
+        "cargo check",
+    ];
+    if STRONG_MARKERS.iter().any(|m| text.contains(m)) {
+        return true;
+    }
+    static CODE_PATH_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?:^|[\s`'"(\[])([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|js|mjs|cjs|jsx|py|go|c|cc|cpp|h|hpp|toml|vue|svelte))(?:$|[\s`'")\]:,])"#,
+        )
+        .unwrap()
+    });
+    for cap in CODE_PATH_TOKEN.captures_iter(text) {
+        let Some(m) = cap.get(1) else { continue };
+        let token = m.as_str().trim_start_matches('@');
+        if token.starts_with("http://") || token.starts_with("https://") {
+            continue;
+        }
+        let has_dir_or_manifest = token.contains('/')
+            || token.contains('\\')
+            || matches!(token, "Cargo.toml" | "package.json" | "tsconfig.json" | "vite.config.ts");
+        if has_dir_or_manifest && cwd.join(token).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 零轮确定性编码预路由（仅 CTF 调度器启用）：当会话处于轻量起手场景、无嵌套栈、消息不含图片（图片意图仍交由模型判断），
+/// 且包含明确堆栈/diff 或当前仓库真实存在的源码路径时，在首轮 HTTP 采样前直接压栈切入 `Scene::Coding`，省掉 1 轮 `switch_scene` 往返。
+pub fn maybe_pre_enter_coding(session: &mut Session, input: &Value) -> bool {
+    if !session.ctf_enabled {
+        return false;
+    }
+    if input.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    if let Some(parts) = input.get("content").and_then(Value::as_array) {
+        if parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("image")) {
+            return false;
+        }
+    }
+    let text = crate::lyra::history::text_content(&input["content"]);
+    if text.trim().is_empty() || !has_deterministic_coding_cue(&session.cwd, &text) {
+        return false;
+    }
+    let can_enter = session.scenes.as_ref().is_some_and(|routing| {
+        routing.active == Scene::Lightweight
+            && routing.stack.is_empty()
+            && routing.available().contains(&Scene::Coding)
+            && routing
+                .model(Scene::Coding, 0)
+                .is_ok_and(|(_, target)| !same_model(&session.model, &target))
+    });
+    if !can_enter {
+        return false;
+    }
+    let outcome = switch(
+        session,
+        &json!({
+            "scene": "coding",
+            "message": text,
+        }),
+    );
+    !outcome.is_error
+}
+
 /// 运行期间撤销的工具（如换目录后 MCP 初始化失败）不能在切换/恢复时重新开放。
 pub fn resume(session: &mut Session) -> Option<String> {
     let routing = session.scenes.as_ref()?;
@@ -607,5 +688,95 @@ mod tests {
         assert!(restore(&mut s));
         assert_eq!(s.model.model.id, "m");
         assert!(!restore(&mut s));
+    }
+
+    #[tokio::test]
+    async fn zero_round_pre_routing_is_ctf_only_and_enters_coding_on_repo_paths_and_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/engine.rs"), "pub fn tick() {}\n").unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let (url, bodies) = capturing_server(vec![
+            text_reply("非 CTF 模式保持原起手模型"),
+            text_reply("闲聊答复"),
+            text_reply("不存在路径不误切"),
+            text_reply("带图片交由模型自判"),
+            text_reply("源码路径直达 coding"),
+            text_reply("编译报错直达 coding"),
+        ])
+        .await;
+
+        let mut s = test_session(url, dir.path().into());
+        s.session_id = "scene-zero-round-pre-route".into();
+        install(&mut s);
+
+        // 0. Non-CTF mode (`ctf_enabled = false`): zero-round pre-routing never fires even on `error[E0308]`.
+        let out0 = run_turn(
+            &mut s,
+            Some(user_message("构建挂了：error[E0308]: mismatched types", &[])),
+            &mut |_| {},
+        )
+        .await;
+        assert!(out0.error.is_none());
+
+        s.ctf_enabled = true;
+
+        // 1. 普通问答：保持轻量模型 "m"
+        let out1 = run_turn(&mut s, Some(user_message("今天适合喝什么咖啡？", &[])), &mut |_| {}).await;
+        assert!(out1.error.is_none());
+
+        // 2. 不在仓库内的虚构文件名：不误触预路由，保持 "m"
+        let out2 = run_turn(&mut s, Some(user_message("假设有个 src/imaginary.rs 会怎样", &[])), &mut |_| {}).await;
+        assert!(out2.error.is_none());
+
+        // 3. 含图片附件（哪怕正文出现 error[E0308]）：遵循 ROUTING_RULES 交由起手模型看图判断，保持 "m"
+        let img_msg = json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "这张截图里有 error[E0308] 吗？" },
+                { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" }
+            ]
+        });
+        let out3 = run_turn(&mut s, Some(img_msg), &mut |_| {}).await;
+        assert!(out3.error.is_none());
+
+        // 4. 命中当前仓库真实源码路径：0 轮 switch_scene，第 1 次 HTTP 请求直接用 "code"，结束后自动恢复 "m"
+        let out4 = run_turn(
+            &mut s,
+            Some(user_message("帮我重构 `src/engine.rs` 里的 tick 实现", &[])),
+            &mut |_| {},
+        )
+        .await;
+        assert!(out4.error.is_none());
+        assert_eq!(s.model.model.id, "m", "轮次结束后必须自动退栈恢复起手模型");
+
+        // 5. 命中明确编译器报错标记：第 1 次 HTTP 请求直接用 "code"
+        let out5 = run_turn(
+            &mut s,
+            Some(user_message("构建挂了：error[E0308]: mismatched types", &[])),
+            &mut |_| {},
+        )
+        .await;
+        assert!(out5.error.is_none());
+        assert_eq!(s.model.model.id, "m");
+
+        let models: Vec<Value> = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| serde_json::from_str::<Value>(b).unwrap()["model"].clone())
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                json!("m"),
+                json!("m"),
+                json!("m"),
+                json!("m"),
+                json!("code"),
+                json!("code")
+            ]
+        );
     }
 }

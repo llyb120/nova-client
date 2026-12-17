@@ -237,6 +237,34 @@ pub fn agent_tools() -> Vec<Tool> {
     ]
 }
 
+pub fn ctf_agent_tools() -> Vec<Tool> {
+    let mut tools = agent_tools();
+    if let Some(spawn_tool) = tools.iter_mut().find(|t| t.name == "spawn_agent") {
+        if let Some(props) = spawn_tool
+            .parameters
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            props.insert(
+                "isolate".into(),
+                json!({
+                    "type": "string",
+                    "enum": ["shared", "worktree"],
+                    "description": "Optional workspace mode: \"shared\" (default) uses parent cwd; \"worktree\" runs in a temporary linked git worktree so concurrent writers do not collide and attaches a ready-to-apply patch path."
+                }),
+            );
+            props.insert(
+                "verify_cmd".into(),
+                json!({
+                    "type": "string",
+                    "description": "Optional verification command run automatically before child completion; on non-zero exit the child self-heals up to 2 rounds before reporting."
+                }),
+            );
+        }
+    }
+    tools
+}
+
 impl AgentHandle {
     /// 父 turn 提前收尾的统一入口（用户取消、provider 错误、panic）：封住调度并中断全部分身。
     pub fn cancel_all(&self) {
@@ -451,12 +479,124 @@ fn new_child(name: &str, stage: Option<Stage>) -> Arc<Child> {
     })
 }
 
+#[derive(Default)]
+struct ChildContract {
+    verify_cmd: Option<String>,
+    worktree: Option<IsolatedWorktree>,
+}
+
+struct IsolatedWorktree {
+    repo_root: String,
+    wt_dir: std::path::PathBuf,
+    patch_out: std::path::PathBuf,
+}
+
+impl Drop for IsolatedWorktree {
+    fn drop(&mut self) {
+        let wt_str = self.wt_dir.to_string_lossy().into_owned();
+        let _ = crate::gitwt::remove(&self.repo_root, &wt_str);
+        let _ = std::fs::remove_dir_all(&self.wt_dir);
+    }
+}
+
+fn prepare_isolated_worktree(
+    parent: &Session,
+    task_name: &str,
+    child_session_id: &str,
+) -> Result<IsolatedWorktree, String> {
+    if parent.read_only {
+        return Err("只读模式下不能创建 worktree 隔离分身".into());
+    }
+    let parent_dir = parent.cwd.to_string_lossy().into_owned();
+    let repo_root = crate::gitwt::repo_root(&parent_dir)
+        .map_err(|e| format!("isolate=\"worktree\" 需要当前目录位于 Git 仓库内：{e}"))?;
+    let base_dir = parent
+        .archive_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("nova-agent-worktrees"));
+    let wt_parent = base_dir.join("worktrees");
+    std::fs::create_dir_all(&wt_parent)
+        .map_err(|e| format!("创建隔离工作树父目录失败：{e}"))?;
+    let wt_dir = wt_parent.join(format!("{task_name}-{child_session_id}"));
+    let patch_out = base_dir.join(format!("worktree-{task_name}-{child_session_id}.patch"));
+    let wt_str = wt_dir.to_string_lossy().into_owned();
+    crate::gitwt::run(&repo_root, &["worktree", "add", "--detach", &wt_str, "HEAD"])?;
+
+    // Best-effort carry uncommitted tracked parent edits into the isolated worktree so the child sees live parent context.
+    if let Ok(dirty_patch) = crate::gitwt::run_raw(&repo_root, &["diff", "--binary", "HEAD"]) {
+        if !dirty_patch.trim().is_empty() {
+            let seed_file = wt_parent.join(format!("seed-{child_session_id}.patch"));
+            if std::fs::write(&seed_file, dirty_patch.as_bytes()).is_ok() {
+                let seed_str = seed_file.to_string_lossy().into_owned();
+                let applied = crate::gitwt::run(&wt_str, &["apply", "--whitespace=nowarn", &seed_str]).is_ok();
+                let _ = std::fs::remove_file(&seed_file);
+                if applied {
+                    // 在临时游离工作树上固化父工作区未提交基线，使后续 export_worktree_patch 仅导出分身增量补丁，避免回打主工作区冲突。
+                    let _ = crate::gitwt::run(&wt_str, &["add", "-A"]);
+                    let _ = crate::gitwt::run(
+                        &wt_str,
+                        &[
+                            "-c",
+                            "user.name=nova-worktree",
+                            "-c",
+                            "user.email=nova@local",
+                            "commit",
+                            "-m",
+                            "nova-worktree-parent-dirty-baseline",
+                            "--no-verify",
+                            "--no-gpg-sign",
+                        ],
+                    );
+                }
+            }
+        }
+    }
+    Ok(IsolatedWorktree {
+        repo_root,
+        wt_dir,
+        patch_out,
+    })
+}
+
+fn export_worktree_patch(wt: &IsolatedWorktree) -> Option<(std::path::PathBuf, String)> {
+    let wt_str = wt.wt_dir.to_string_lossy().into_owned();
+    let _ = crate::gitwt::run(&wt_str, &["add", "-N", "."]);
+    let patch = crate::gitwt::run_raw(&wt_str, &["diff", "--binary", "HEAD"]).ok()?;
+    if patch.trim().is_empty() {
+        return None;
+    }
+    let stat = crate::gitwt::run(&wt_str, &["diff", "--stat", "HEAD"]).unwrap_or_default();
+    if let Some(parent) = wt.patch_out.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&wt.patch_out, patch.as_bytes()).ok()?;
+    Some((wt.patch_out.clone(), stat))
+}
+
 fn spawn(
     handle: &AgentHandle,
     parent: &Session,
     args: &Value,
     batch_suffix: &[Value],
 ) -> Result<Value, String> {
+    let (isolate_mode, verify_cmd) = if parent.ctf_enabled {
+        let mode = args.get("isolate").and_then(Value::as_str).unwrap_or("shared");
+        if !matches!(mode, "shared" | "worktree") {
+            return Err("isolate 只能是 \"shared\" 或 \"worktree\"".into());
+        }
+        let cmd = args
+            .get("verify_cmd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if cmd.is_some() && (parent.read_only || parent.shell.is_none()) {
+            return Err("只读模式下不能为分身配置 verify_cmd".into());
+        }
+        (mode, cmd)
+    } else {
+        ("shared", None)
+    };
     let (task_name, message, path, mut agents) = reserve(handle, args)?;
     let context = args.get("context").and_then(Value::as_str).unwrap_or("");
     let view = parent.context.workspace_view(parent.history.items());
@@ -469,7 +609,20 @@ fn spawn(
         .as_ref()
         .and_then(|(app, parent_id)| Stage::new(app, parent_id, task_name, parent.cwd.to_string_lossy().into_owned()));
     let child = new_child(task_name, stage);
-    let session = match child_session(parent, &child, forked) {
+    let worktree = if parent.ctf_enabled && isolate_mode == "worktree" {
+        match prepare_isolated_worktree(parent, task_name, &child.session_id) {
+            Ok(wt) => Some(wt),
+            Err(error) => {
+                if let Some(stage) = &child.stage {
+                    stage.note(format!("隔离工作树初始化失败：{error}"));
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    let mut session = match child_session(parent, &child, forked) {
         Ok(session) => session,
         // 启动就失败：注册表未被占用，Stage 留一条失败记录供回看。
         Err(error) => {
@@ -478,6 +631,16 @@ fn spawn(
             }
             return Err(error);
         }
+    };
+    if let Some(wt) = &worktree {
+        // 仅在可变段更新 cwd，绝不动 system_prompt / tools / cache_key，100% 复用父会话前缀缓存。
+        session.cwd = wt.wt_dir.clone();
+        session.dynamic_prompt =
+            crate::lyra::prompt::replace_working_directory(&session.dynamic_prompt, &wt.wt_dir);
+    }
+    let contract = ChildContract {
+        verify_cmd,
+        worktree,
     };
     // 同名分身此时已结束并被移除，直接占位覆盖。占位即算「在跑」，否则父会话可能在 worker 启动前就认为无事可等。
     child.running.store(true, Ordering::SeqCst);
@@ -488,9 +651,19 @@ fn spawn(
         child,
         session,
         user_message(message, &[]),
+        contract,
         handle.registry.clone(),
     ));
-    Ok(json!({ "path": path, "status": "pending_init", "sessionId": session_id }))
+    if parent.ctf_enabled {
+        Ok(json!({
+            "path": path,
+            "status": "pending_init",
+            "sessionId": session_id,
+            "isolatedWorktree": isolate_mode == "worktree",
+        }))
+    } else {
+        Ok(json!({ "path": path, "status": "pending_init", "sessionId": session_id }))
+    }
 }
 
 /// 子 agent 只继承当前授权快照；system prompt 与工具与父会话完全一致（护缓存），
@@ -514,11 +687,13 @@ fn child_session(
         settings.model.model.max_output_tokens,
     );
     context.copy_project_memory(&parent.context);
-    let mcp = tokio::sync::Mutex::new(crate::lyra::mcp::McpSession::new(
+    let mut mcp_inner = crate::lyra::mcp::McpSession::new(
         settings.mcp_config.clone(),
         settings.cwd.clone(),
         settings.read_only,
-    )?);
+    )?;
+    mcp_inner.set_ctf_enabled(parent.ctf_enabled);
+    let mcp = tokio::sync::Mutex::new(mcp_inner);
     Ok(Session {
         http: settings.http,
         model: settings.model,
@@ -547,16 +722,23 @@ fn child_session(
         max_tool_rounds: parent.max_tool_rounds,
         stuck_loop_guard: parent.stuck_loop_guard,
         confirm_policy: parent.confirm_policy.clone(),
+        ctf_enabled: parent.ctf_enabled,
     })
 }
 
-fn child_loop(child: Arc<Child>, session: Session, task: Value, registry: Arc<Registry>) -> BoxFuture<'static, ()> {
+fn child_loop(
+    child: Arc<Child>,
+    session: Session,
+    task: Value,
+    contract: ChildContract,
+    registry: Arc<Registry>,
+) -> BoxFuture<'static, ()> {
     Box::pin(async move {
         let path = format!("{ROOT}/{}", child.name);
         child.set_status("running", None);
         child.running.store(true, Ordering::SeqCst);
         // run_turn 内部 panic 也要收口：否则分身永远停在 running，父 turn 会一直等下去。
-        let (status, message) = match tokio::spawn(run_child(child.clone(), session, task)).await {
+        let (status, message) = match tokio::spawn(run_child(child.clone(), session, task, contract)).await {
             Ok(finished) => finished,
             Err(error) => ("errored", Some(format!("分身异常退出：{error}"))),
         };
@@ -582,17 +764,132 @@ fn finish_child(child: &Child, registry: &Registry, path: &str, status: &str, me
     registry.changed.notify_waiters();
 }
 
-async fn run_child(child: Arc<Child>, mut session: Session, task: Value) -> (&'static str, Option<String>) {
+async fn run_child(
+    child: Arc<Child>,
+    mut session: Session,
+    task: Value,
+    contract: ChildContract,
+) -> (&'static str, Option<String>) {
+    const MAX_VERIFY_HEAL_ROUNDS: usize = 2;
     if let Some(stage) = &child.stage {
         stage.begin(&task);
     }
     let emit: Emit = child.stage.as_ref().map(Stage::emitter).unwrap_or_else(|| Arc::new(|_| {}));
     let usage = Arc::new(Mutex::new(json!({})));
     let session_id = session.session_id.clone();
-    let outcome = crate::usage::REQUEST_SETTLED.scope(request_usage_sink(&emit, &usage), async {
+    let mut outcome = crate::usage::REQUEST_SETTLED.scope(request_usage_sink(&emit, &usage), async {
         let mut on_event = turn_event_sink(&emit, &session_id, &usage);
         run_turn(&mut session, Some(task), &mut on_event).await
     }).await;
+
+    // 契约自愈门禁（仅 CTF 调度器）：若配置了 verify_cmd，分身声称完成前由运行时实测核验；失败则留在分身内部自愈（最多 2 轮），不把未过检代码当成功交回父会话。
+    let mut verify_gate_error: Option<String> = None;
+    if session.ctf_enabled && !outcome.cancelled && outcome.error.is_none() {
+        if let Some(cmd) = contract.verify_cmd.as_deref() {
+            for attempt in 0..=MAX_VERIFY_HEAL_ROUNDS {
+                if session.cancelled.load(Ordering::SeqCst) {
+                    outcome.cancelled = true;
+                    break;
+                }
+                let mut verify_out = crate::lyra::tools::CTF_REFLEXIVE_SLICE
+                    .scope(
+                        (),
+                        crate::lyra::tools::execute(
+                            &session.cwd,
+                            "bash",
+                            &json!({ "command": cmd, "timeout": 180 }),
+                            session.shell.as_ref(),
+                            session.archive_dir.as_deref(),
+                            &format!("verify-gate-{attempt}"),
+                            Some(&session.cancelled),
+                            &session.session_id,
+                            None,
+                        ),
+                    )
+                    .await;
+                if let Some(job_id) = verify_out
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("jobId"))
+                    .and_then(Value::as_u64)
+                {
+                    loop {
+                        if session.cancelled.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        let polled = crate::lyra::tools::CTF_REFLEXIVE_SLICE
+                            .scope(
+                                (),
+                                crate::lyra::tools::execute(
+                                    &session.cwd,
+                                    "bash_poll",
+                                    &json!({ "job_id": job_id }),
+                                    session.shell.as_ref(),
+                                    session.archive_dir.as_deref(),
+                                    &format!("verify-gate-poll-{attempt}-{job_id}"),
+                                    Some(&session.cancelled),
+                                    &session.session_id,
+                                    None,
+                                ),
+                            )
+                            .await;
+                        let running = polled
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("running"))
+                            .and_then(Value::as_bool)
+                            == Some(true);
+                        if !running {
+                            verify_out = polled;
+                            break;
+                        }
+                    }
+                }
+                if session.cancelled.load(Ordering::SeqCst) {
+                    outcome.cancelled = true;
+                    break;
+                }
+                if !verify_out.is_error {
+                    verify_gate_error = None;
+                    break;
+                }
+                let err_body = verify_out
+                    .content
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if attempt >= MAX_VERIFY_HEAL_ROUNDS {
+                    verify_gate_error = Some(format!(
+                        "分身验收门禁 `{cmd}` 在 {MAX_VERIFY_HEAL_ROUNDS} 轮自愈后仍未通过：\n{err_body}"
+                    ));
+                    break;
+                }
+                let heal_prompt = user_message(
+                    &format!(
+                        "[运行时分身验收门禁未通过（第 {}/{} 次自愈）]\n验收命令 `{cmd}` 退出非零。请直接根据下方报错及自反射源码切片修复并确认，不要把未过检结果交回父会话：\n{err_body}",
+                        attempt + 1,
+                        MAX_VERIFY_HEAL_ROUNDS
+                    ),
+                    &[],
+                );
+                outcome = crate::usage::REQUEST_SETTLED
+                    .scope(request_usage_sink(&emit, &usage), async {
+                        let mut on_event = turn_event_sink(&emit, &session_id, &usage);
+                        run_turn(&mut session, Some(heal_prompt), &mut on_event).await
+                    })
+                    .await;
+                if outcome.cancelled || outcome.error.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(gate_err) = verify_gate_error {
+        outcome.error = Some(gate_err);
+    }
+
     if let Some(stage) = &child.stage {
         stage.finish(&outcome, std::mem::take(&mut *usage.lock().unwrap()));
     }
@@ -600,6 +897,21 @@ async fn run_child(child: Arc<Child>, mut session: Session, task: Value) -> (&'s
         .find(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
         .map(|message| text_content(&message["content"]))
         .filter(|text| !text.is_empty());
+
+    let worktree_note = if session.ctf_enabled && !outcome.cancelled && outcome.error.is_none() {
+        contract.worktree.as_ref().map(|wt| match export_worktree_patch(wt) {
+            Some((patch_path, stat)) => format!(
+                "\n\n[隔离工作树补丁]\npatch: {}\n{}\n（主会话核验后可用 `git apply --3way \"{}\"` 合入主工作区）",
+                patch_path.display(),
+                stat.trim(),
+                patch_path.display()
+            ),
+            None => "\n\n[隔离工作树补丁]\n（本分身未产生文件改动）".to_string(),
+        })
+    } else {
+        None
+    };
+
     match (outcome.cancelled, outcome.error) {
         (true, _) => ("interrupted", last.or(Some("（被中断，没有文字结论）".into()))),
         // 失败必须带回原因，父会话据此决定重派、自己接手或上报；最后输出可辅助定位。
@@ -607,7 +919,13 @@ async fn run_child(child: Arc<Child>, mut session: Session, task: Value) -> (&'s
             Some(last) => format!("{error}\n\n[分身最后输出]\n{last}"),
             None => error,
         })),
-        _ => ("completed", last.or(Some("（分身没有给出文字结论）".into()))),
+        _ => {
+            let mut body = last.unwrap_or_else(|| "（分身没有给出文字结论）".into());
+            if let Some(note) = worktree_note {
+                body.push_str(&note);
+            }
+            ("completed", Some(body))
+        }
     }
 }
 
@@ -1302,5 +1620,161 @@ mod tests {
             !body.contains("LEAKED_BATCH_BODY"),
             "in-flight read must not leak: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn worktree_isolated_subagent_self_heals_verify_cmd_and_exports_clean_patch() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let archive_dir = tempfile::tempdir().unwrap();
+        let repo_str = repo_dir.path().to_string_lossy().into_owned();
+        crate::gitwt::run(&repo_str, &["init"]).unwrap();
+        crate::gitwt::run(&repo_str, &["config", "user.name", "Tester"]).unwrap();
+        crate::gitwt::run(&repo_str, &["config", "user.email", "tester@example.com"]).unwrap();
+        std::fs::write(repo_dir.path().join("lib.rs"), "pub fn ver() -> u32 { 0 }\n").unwrap();
+        std::fs::write(repo_dir.path().join("README.md"), "base\n").unwrap();
+        crate::gitwt::run(&repo_str, &["add", "."]).unwrap();
+        crate::gitwt::run(&repo_str, &["commit", "-m", "init", "--no-gpg-sign"]).unwrap();
+        // 父工作区存在未提交改动：分身工作树应感知它，且导出的补丁只包含分身增量。
+        std::fs::write(repo_dir.path().join("README.md"), "base\ndirty-parent\n").unwrap();
+
+        let first_bad_write = Some(vec![json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "w1",
+                        "function": {
+                            "name": "write",
+                            "arguments": json!({
+                                "path": "lib.rs",
+                                "content": "pub fn ver() -> u32 {\n    1 // broken_v1_wrong_value\n}\n"
+                            }).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })]);
+        let second_good_write = Some(vec![json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "w2",
+                        "function": {
+                            "name": "write",
+                            "arguments": json!({
+                                "path": "lib.rs",
+                                "content": "pub fn ver() -> u32 {\n    2 // verified_v2\n}\n"
+                            }).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })]);
+
+        let (url, bodies) = capturing_server(vec![
+            first_bad_write,
+            text_reply("初版已完成"),
+            second_good_write,
+            text_reply("已根据验收报错自愈并验证通过"),
+        ])
+        .await;
+
+        let mut parent = test_session(url, repo_dir.path().to_path_buf());
+        let handle = isolated_handle();
+        parent.ctf_enabled = true;
+        parent.agents = Some(handle.clone());
+        parent.read_only = false;
+        parent.shell = Some(crate::lyra::prompt::detect_shell());
+        parent.archive_dir = Some(archive_dir.path().to_path_buf());
+        parent.dynamic_prompt = format!("Current working directory: {}", repo_dir.path().display());
+        parent
+            .tools
+            .extend(crate::lyra::tools::tool_set(false, false, false));
+        parent.tools.extend(ctf_agent_tools());
+
+        let verify_cmd = if cfg!(windows) {
+            "if (Select-String -Quiet 'verified_v2' lib.rs) { exit 0 } else { Write-Error '--> lib.rs:2:5'; exit 1 }"
+        } else {
+            "grep -q verified_v2 lib.rs || (printf 'error[E0308]: expected v2\\n  --> lib.rs:2:5\\n' >&2; exit 1)"
+        };
+
+        let spawned = call(
+            &parent,
+            "spawn_agent",
+            &json!({
+                "task_name": "wt_worker",
+                "message": "升级 lib.rs 到 verified_v2",
+                "isolate": "worktree",
+                "verify_cmd": verify_cmd
+            }),
+        )
+        .await;
+        assert!(!spawned.is_error, "{:?}", spawned.content);
+        let spawn_meta: Value =
+            serde_json::from_str(spawned.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(spawn_meta["isolatedWorktree"], true);
+
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(10),
+            handle.await_pending(&AtomicBool::new(false), &Mutex::new(VecDeque::new())),
+        )
+        .await
+        .expect("isolated subagent timed out")
+        .expect("expected subagent result");
+
+        // 1. 父工作区原文件全程未被分身直接污染
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.path().join("lib.rs")).unwrap(),
+            "pub fn ver() -> u32 { 0 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.path().join("README.md")).unwrap(),
+            "base\ndirty-parent\n"
+        );
+
+        // 2. 分身在内部经历了 1 次验收失败自愈后以 completed 交付，且携带导出的补丁
+        let delivered_str = delivered.to_string();
+        assert!(
+            delivered_str.contains("completed"),
+            "unexpected delivered report: {delivered_str}"
+        );
+        assert!(
+            delivered_str.contains("已根据验收报错自愈并验证通过")
+                && delivered_str.contains("[隔离工作树补丁]"),
+            "missing healed report or patch note: {delivered_str}"
+        );
+
+        // 3. 校验前缀缓存键未被破坏，且自愈提示带入了自反射源码切片
+        let reqs = bodies.lock().unwrap();
+        assert_eq!(reqs.len(), 4, "expected 2 initial + 2 self-heal LLM calls");
+        assert!(reqs
+            .iter()
+            .all(|r| r.contains("\"prompt_cache_key\":\"t\"")));
+        assert!(
+            reqs[2].contains("自反射源码切片") && reqs[2].contains("broken_v1_wrong_value"),
+            "self-heal prompt should carry reflexive error slice: {}",
+            reqs[2]
+        );
+
+        // 4. 提取补丁路径并实测可无冲突 git apply 到含未提交改动的主工作区，且临时工作树目录已自动销毁
+        let wt_root = archive_dir.path().join("worktrees");
+        let remaining_entries = std::fs::read_dir(&wt_root)
+            .map(|it| it.count())
+            .unwrap_or(0);
+        assert_eq!(remaining_entries, 0, "IsolatedWorktree Drop must remove temp worktree dir");
+
+        let patch_file = std::fs::read_dir(archive_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("patch"))
+            .expect("exported .patch file must exist");
+        let patch_str = patch_file.to_string_lossy().into_owned();
+        crate::gitwt::run(&repo_str, &["apply", &patch_str]).unwrap();
+        assert!(std::fs::read_to_string(repo_dir.path().join("lib.rs"))
+            .unwrap()
+            .contains("2 // verified_v2"));
     }
 }

@@ -1336,6 +1336,12 @@ pub(super) fn gated_test_job(cwd: &Path, session: &str) -> u64 {
 tokio::task_local! {
     // A Flow awaits the actual exit status, never a background job receipt.
     pub(super) static FLOW_WAIT_FOR_EXIT: ();
+    // Scoped strictly to CTF scheduler turns so default / QuickJS Flow sessions have 0 side effects.
+    pub(crate) static CTF_REFLEXIVE_SLICE: ();
+}
+
+fn ctf_reflexive_enabled() -> bool {
+    CTF_REFLEXIVE_SLICE.try_with(|_| ()).is_ok()
 }
 
 async fn bash_or_background(
@@ -1619,6 +1625,124 @@ pub async fn take_finished_bash_all(session: &str) -> Vec<String> {
         out.push(text);
     }
     out
+}
+
+/// 编译/单测/脚本失败自反射切片（仅 CTF 调度器开启）：从非零退出的命令输出中提取指向当前工作目录内真实源码文件的报错坐标
+///（最多 3 处不同区间，每处上下各 12 行带行号原文，总上限 6 KiB），使模型拿到报错的当轮即可直接 edit，免去额外的 read 往返。
+pub(crate) fn append_reflexive_error_slices(root: &Path, text: &mut String) {
+    const MAX_SITES: usize = 3;
+    const CONTEXT_RADIUS: usize = 12;
+    const MAX_TOTAL_BYTES: usize = 6 * 1024;
+    const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+    static RUST_LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"-->\s+([^\r\n:]+):(\d+)(?::\d+)?").unwrap()
+    });
+    static PY_LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"File "([^"\r\n]+)", line (\d+)"#).unwrap()
+    });
+    static GENERIC_LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?m)(?:^|[\s(\[])([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|js|mjs|cjs|jsx|py|go|c|cc|cpp|h|hpp|java|kt|toml|json|vue|svelte))[:(](\d+)(?:[:,]\d+\)?)?",
+        )
+        .unwrap()
+    });
+
+    let Ok(canon_root) = dunce::canonicalize(root) else {
+        return;
+    };
+    let mut raw_hits: Vec<(String, usize)> = Vec::new();
+    for cap in RUST_LOC.captures_iter(text) {
+        if let (Some(p), Some(l)) = (cap.get(1), cap.get(2)) {
+            if let Ok(line) = l.as_str().parse::<usize>() {
+                raw_hits.push((p.as_str().trim().to_string(), line));
+            }
+        }
+    }
+    for cap in PY_LOC.captures_iter(text) {
+        if let (Some(p), Some(l)) = (cap.get(1), cap.get(2)) {
+            if let Ok(line) = l.as_str().parse::<usize>() {
+                raw_hits.push((p.as_str().trim().to_string(), line));
+            }
+        }
+    }
+    for cap in GENERIC_LOC.captures_iter(text) {
+        if let (Some(p), Some(l)) = (cap.get(1), cap.get(2)) {
+            if let Ok(line) = l.as_str().parse::<usize>() {
+                raw_hits.push((p.as_str().trim().to_string(), line));
+            }
+        }
+    }
+    if raw_hits.is_empty() {
+        return;
+    }
+
+    let mut seen_windows: Vec<(PathBuf, usize)> = Vec::new();
+    let mut block = String::new();
+    for (raw_path, line) in raw_hits {
+        if seen_windows.len() >= MAX_SITES || line == 0 {
+            break;
+        }
+        let candidate = Path::new(&raw_path);
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            canon_root.join(candidate)
+        };
+        let Ok(canon_file) = dunce::canonicalize(&joined) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canon_file) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        if seen_windows.iter().any(|(p, prev_line)| {
+            *p == canon_file && prev_line.abs_diff(line) <= CONTEXT_RADIUS
+        }) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&canon_file) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(source) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let lines: Vec<&str> = source.split('\n').collect();
+        if line > lines.len() {
+            continue;
+        }
+        let start = line.saturating_sub(CONTEXT_RADIUS).max(1);
+        let end = (line + CONTEXT_RADIUS).min(lines.len());
+        let rel = canon_file
+            .strip_prefix(&canon_root)
+            .unwrap_or(&canon_file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut snippet = format!("\n--- {rel}:{start}-{end} (error near line {line}) ---\n");
+        for (idx, content_line) in lines[(start - 1)..end].iter().enumerate() {
+            snippet.push_str(&format!("{}|{}\n", start + idx, content_line.trim_end_matches('\r')));
+        }
+        if block.len() + snippet.len() > MAX_TOTAL_BYTES {
+            break;
+        }
+        seen_windows.push((canon_file, line));
+        block.push_str(&snippet);
+    }
+    if !block.is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("\n[自反射源码切片（报错位置自动预读，可直接据此 edit，无需重复 read）]");
+        text.push_str(&block);
+    }
 }
 
 /// 超时错误：附带已产生的部分输出，便于模型判断现场。
@@ -3650,7 +3774,10 @@ async fn execute_inner(
             let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(120);
             let detach = args.get("detach").and_then(Value::as_bool).unwrap_or(false);
             match bash_or_background(root, shell, command, timeout, session, cancelled, progress, detach).await {
-                Ok(BashDone::Finished { text, code, started_at, ended_at, sections }) => {
+                Ok(BashDone::Finished { mut text, code, started_at, ended_at, sections }) => {
+                    if code != 0 && ctf_reflexive_enabled() {
+                        append_reflexive_error_slices(root, &mut text);
+                    }
                     let mut details = json!({
                         "exitCode":code, "executionStartedAt":started_at, "executionEndedAt":ended_at
                     });
@@ -3676,7 +3803,10 @@ async fn execute_inner(
             match poll_bash(session, id, 0, cancelled).await {
                 Ok(BashPoll::Running(text)) => ToolOutcome::text(text)
                     .with_details(json!({ "jobId": id, "running": true })),
-                Ok(BashPoll::Finished(Ok((text, code, started_at, ended_at)))) => {
+                Ok(BashPoll::Finished(Ok((mut text, code, started_at, ended_at)))) => {
+                    if code != 0 && ctf_reflexive_enabled() {
+                        append_reflexive_error_slices(root, &mut text);
+                    }
                     let mut outcome = ToolOutcome::text(clamp_tool_output_text(&text)).with_details(json!({
                         "exitCode":code, "executionStartedAt":started_at, "executionEndedAt":ended_at
                     }));
@@ -5291,5 +5421,95 @@ mod browser_governance_tests {
         );
         assert_eq!(vparsed["appsTotalCount"], 500);
         assert_eq!(vparsed["previewTruncated"], true);
+    }
+
+    #[tokio::test]
+    async fn reflexive_error_slicing_is_isolated_to_ctf_scope_and_blocks_outside_cwd() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("workspace");
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        let outside_secret = outer.path().join("outside_secret.rs");
+        std::fs::write(&outside_secret, "const SECRET_TOKEN: &str = \"DO_NOT_LEAK\";\n").unwrap();
+
+        let calc_lines: String = (1..=35)
+            .map(|i| {
+                if i == 15 {
+                    "    let broken_line: u32 = \"wrong_type\";\n".to_string()
+                } else {
+                    format!("    let line_{i} = {i};\n")
+                }
+            })
+            .collect();
+        std::fs::write(cwd.join("src/calc.rs"), &calc_lines).unwrap();
+
+        // 1. Direct unit test covering Rust + Python + path-traversal blocking + window dedup.
+        let mut diag = format!(
+            "error[E0308]: mismatched types\n  --> src/calc.rs:15:28\n  --> src/calc.rs:18:5\nFile \"{}\", line 1\n  --> ../outside_secret.rs:1:1\nCommand exited with code 101",
+            outside_secret.display()
+        );
+        append_reflexive_error_slices(&cwd, &mut diag);
+        assert!(diag.contains("[自反射源码切片"));
+        assert!(diag.contains("--- src/calc.rs:3-27 (error near line 15) ---"));
+        assert!(diag.contains("15|    let broken_line: u32 = \"wrong_type\";"));
+        assert_eq!(
+            diag.matches("--- src/calc.rs").count(),
+            1,
+            "相邻重叠行号应合并去重，不重复浪费上下文: {diag}"
+        );
+        assert!(
+            !diag.contains("DO_NOT_LEAK") && !diag.contains("(error near line 1)"),
+            "工作区之外的路径绝对不能被反射读取: {diag}"
+        );
+
+        let shell = crate::lyra::prompt::detect_shell();
+        let cmd = if cfg!(windows) {
+            "Write-Error 'error[E0308]: --> src/calc.rs:15:28'; exit 1"
+        } else {
+            "printf 'error[E0308]: mismatched types\\n  --> src/calc.rs:15:28\\n' >&2; exit 1"
+        };
+
+        // 2. Non-CTF scope (Default / Flow schedulers): MUST NOT attach `[自反射源码切片...]`.
+        let out_default = execute(
+            &cwd,
+            "bash",
+            &json!({ "command": cmd, "timeout": 10 }),
+            Some(&shell),
+            None,
+            "reflex-bash-default",
+            None,
+            "reflex-sess-default",
+            None,
+        )
+        .await;
+        assert!(out_default.is_error);
+        let default_text = out_default.content[0]["text"].as_str().unwrap();
+        assert!(
+            !default_text.contains("自反射源码切片"),
+            "非 CTF 调度器绝不能污染 bash 输出: {default_text}"
+        );
+
+        // 3. CTF scope: attaches reflexive source slice automatically on non-zero exit.
+        let out_ctf = CTF_REFLEXIVE_SLICE
+            .scope(
+                (),
+                execute(
+                    &cwd,
+                    "bash",
+                    &json!({ "command": cmd, "timeout": 10 }),
+                    Some(&shell),
+                    None,
+                    "reflex-bash-ctf",
+                    None,
+                    "reflex-sess-ctf",
+                    None,
+                ),
+            )
+            .await;
+        assert!(out_ctf.is_error);
+        let ctf_text = out_ctf.content[0]["text"].as_str().unwrap();
+        assert!(
+            ctf_text.contains("broken_line") && ctf_text.contains("自反射源码切片"),
+            "CTF 模式下非零退出 bash 应自动附带报错源码切片: {ctf_text}"
+        );
     }
 }
