@@ -306,7 +306,7 @@ async fn numbered_search_expands_only_current_verified_in_scope_hits_and_never_r
     out.details=Some(json!({"exitCode":0}));
     let results=vec![finish("x","read",text_outcome("1|guide",false),&mut |_|{}),finish("y","bash",out,&mut |_|{})];
     for _ in 0..2 {
-        state.lesson.as_mut().unwrap().group(&s,&calls,&results);
+        state.observe_batch(&s,&calls,&results);
         state.advance(&mut s,&mut |_|{}).await;
     }
     let runs:Vec<_>=s.history.items().iter().filter(|v|v["toolName"]=="flow").collect();
@@ -366,5 +366,82 @@ async fn foreground_script_delivers_last_job_before_sampling_again() {
         } else {
             assert!(monitor::inspect(&tid,0).is_none());
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opening_search_then_one_read_continues_without_a_learn_match() {
+    use std::os::unix::fs::PermissionsExt;
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    std::fs::create_dir(dir.join("docs")).unwrap();
+    for k in ["a","b","c","d"] {
+        std::fs::write(dir.join(format!("docs/{k}.txt")),format!("needle\nproof-{k}\n")).unwrap();
+    }
+    // The CI image does not need ripgrep. Emulate exactly this one numbered
+    // search with grep against the actual files, without changing global PATH.
+    let exe=dir.join("search-shell");
+    std::fs::write(&exe,r#"#!/bin/sh
+[ "$1" = "-c" ] && [ "$2" = "rg -n needle docs" ] || exit 2
+exec grep -nH needle docs/*.txt
+"#).unwrap();
+    std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
+    for enabled in [false,true] {
+        let mut s=if enabled {learning_session(dir)} else {legacy(dir)};
+        s.shell.as_mut().unwrap().program=exe.to_string_lossy().into_owned();
+        let (sent,mut reads)=provider(&mut s,"继续",|body| {
+            let request:Value=serde_json::from_str(body).unwrap();
+            let log=request["messages"].to_string();
+            if !log.contains("docs/a.txt:1:needle") {
+                return model_calls(vec![json!({"tool":"bash","args":{"command":"rg -n needle docs"}})]);
+            }
+            for k in ["a","b","c","d"] {
+                if !log.contains(&format!("proof-{k}")) {
+                    return model_calls(vec![json!({"tool":"read","args":{"path":format!("docs/{k}.txt")}})]);
+                }
+            }
+            text_reply("done")
+        }).await;
+        reads.sort();
+        assert_eq!(reads,["docs/a.txt","docs/b.txt","docs/c.txt","docs/d.txt"]);
+        assert_eq!(sent.len(),if enabled {3} else {6});
+        assert!(!sent[1].contains("proof-"),"a search by itself must not start extra reads");
+        assert!(sent.last().unwrap().contains("proof-d"));
+        assert!(!dir.join("sessions/.flow-learn-v1").exists());
+        assert_eq!(s.history.items().iter().filter(|m|m["toolName"]=="flow").count(),
+            if enabled {1} else {0});
+    }
+}
+
+#[tokio::test]
+async fn opening_search_expires_on_mismatch_steer_or_explicit_scope() {
+    for case in ["mismatch","steer","scope","unrelated","expired","limited"] {
+        let root=tempfile::tempdir().unwrap();
+        let dir=root.path();
+        std::fs::write(dir.join("a.txt"),if case=="mismatch" {"changed"} else {"needle"}).unwrap();
+        std::fs::write(dir.join("b.txt"),"needle\nsecond").unwrap();
+        std::fs::write(dir.join("other.txt"),"other").unwrap();
+        let mut s=learning_session(dir);
+        let mut state=State::default();
+        let question=if case=="scope" {"只看 a.txt"} else {"继续"};
+        assert!(!begin(&mut state,&mut s,question).await);
+        let mut receipt=text_outcome("a.txt:1:needle\nb.txt:1:needle",false);
+        receipt.details=Some(json!({"exitCode":0}));
+        let search=("s".into(),"bash".into(),json!({"command":"rg -n needle ."}));
+        state.observe_batch(&s,&[search],&[finish("s","bash",receipt,&mut |_|{})]);
+        state.advance(&mut s,&mut |_|panic!("search alone")).await;
+        if case=="steer" {state.clear();}
+        if case=="expired" || case=="unrelated" {
+            invoke(&mut state,&mut s,json!({"action":"call","tool":"read","args":{"path":"other.txt"}})).await;
+            state.advance(&mut s,&mut |_|panic!("unrelated")).await;
+        }
+        if case!="unrelated" {
+            let mut args=json!({"path":"a.txt"});
+            if case=="limited" {args["limit"]=json!(1);}
+            invoke(&mut state,&mut s,json!({"action":"call","tool":"read","args":args})).await;
+            state.advance(&mut s,&mut |_|panic!("{case}")).await;
+        }
+        assert!(!s.history.items().iter().any(|v|v["novaLearn"]==true),"{case}");
     }
 }

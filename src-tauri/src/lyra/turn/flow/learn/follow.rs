@@ -27,7 +27,9 @@ if(rows.join('\n').length>3000) {
 return {path,text:rows.join('\n')};"#;
 
 #[derive(Default)]
-pub(super) struct Follow {
+pub(in crate::lyra::turn::flow) struct Follow {
+    allow_search:bool,
+    pending_hits:Vec<Value>,
     // Never remember text, commands or decisions across tasks.
     observed:BTreeSet<String>,
     queued:Vec<Value>,
@@ -53,7 +55,20 @@ fn tail(path:&str, args:&Value, text:&str) -> Option<Value> {
 }
 
 impl Follow {
-    pub(super) fn observe(&mut self,s:&Session,calls:&[Call],results:&[Value],allow_search:bool) {
+    pub(super) fn open(input:&Value) -> Option<Box<Self>> {
+        let text=text_content(&input["content"]);
+        if text.trim().is_empty() || text.len()>8192 || sensitive(&text) { return None; }
+        Some(Box::new(Self {allow_search:!Task::paths().is_match(&text),..Self::default()}))
+    }
+
+    pub(in crate::lyra::turn::flow) fn interrupt(&mut self) {
+        self.pending_hits.clear();
+        self.queued.clear();
+        self.observed.clear();
+    }
+
+    pub(super) fn observe(&mut self,s:&Session,calls:&[Call],results:&[Value]) {
+        let pending=std::mem::take(&mut self.pending_hits);
         self.queued.clear();
         if !source::allowed(s) || self.dispatched>=MAX_ITEMS || !ready(s)
             || calls.iter().any(|(id,_,_)|id.starts_with("learn_")) { return; }
@@ -61,23 +76,35 @@ impl Follow {
             self.observed.clear();
             return;
         }
+        let mut confirmed=false;
         for ((_,name,args),result) in calls.iter().zip(results) {
             if name!="read" || !tool_succeeded(name,result) { continue; }
             let Some(path)=args["path"].as_str().and_then(|p|source::relative(&s.cwd,p)) else {continue};
-            if self.observed.len()<128 { self.observed.insert(path.clone()); }
-            if let Some(item)=tail(&path,args,&text_content(&result["content"])) {
-                self.queued.push(item);
+            let text=text_content(&result["content"]);
+            // When search was the opening move, bind its remaining hits only
+            // if the very next read shows the actual matched line.
+            confirmed |= args.as_object().is_some_and(|a|a.len()==1) && pending.iter().any(|hit| {
+                if hit["path"]!=path {return false;}
+                let Some(anchor)=hit["anchor"].as_str() else {return false};
+                let exact=format!("{}|{anchor}",hit["line"]);
+                text.lines().any(|line|line==exact)
+            });
+            if self.observed.len()>=128 { self.queued.clear();return; }
+            if self.observed.insert(path.clone()) {
+                if let Some(item)=tail(&path,args,&text) { self.queued.push(item); }
             }
         }
-        // A search alone is not evidence of a request to inspect source.
-        // Require ordinary native reads in the same exploration first.
-        if self.observed.is_empty() { return; }
+        if confirmed && calls.iter().all(|(_,name,_)|name=="read")
+            && results.iter().all(|r|tool_succeeded("read",r)) {
+            self.queued.extend(pending.into_iter().filter(|hit|
+                hit["path"].as_str().is_some_and(|p|!self.observed.contains(p))));
+        }
         let mut hits:BTreeMap<String,Vec<(usize,String)>>=BTreeMap::new();
         for ((_,name,args),result) in calls.iter().zip(results) {
             if name!="bash" { continue; }
             let ps=s.shell.as_ref().is_some_and(|v|v.kind==crate::lyra::prompt::ShellKind::PowerShell);
             let Some(roots)=search::numbered_roots(args,ps) else { self.queued.clear();return };
-            if !allow_search || !tool_succeeded(name,result) {continue;}
+            if !self.allow_search || !tool_succeeded(name,result) {continue;}
             for row in text_content(&result["content"]).lines().take(120) {
                 let mut fields=row.splitn(3,':');
                 let (Some(raw),Some(no),Some(body))=(fields.next(),fields.next(),fields.next()) else {continue};
@@ -97,7 +124,9 @@ impl Follow {
         for (path,rows) in ranked.into_iter().take(MAX_FILES) {
             let (line,anchor)=&rows[0];
             let offset=line.saturating_sub(8).max(1);
-            self.queued.push(json!({"path":path,"offset":offset,"limit":32,"line":line,"anchor":anchor}));
+            let item=json!({"path":path,"offset":offset,"limit":32,"line":line,"anchor":anchor});
+            if self.observed.is_empty() { self.pending_hits.push(item); }
+            else { self.queued.push(item); }
         }
         self.queued.truncate(MAX_FILES.min(MAX_ITEMS-self.dispatched));
     }
@@ -105,6 +134,7 @@ impl Follow {
     pub(super) async fn advance(&mut self,s:&mut Session,on_event:Sink<'_>) {
         if self.queued.is_empty() {return;}
         let mut items=std::mem::take(&mut self.queued);
+        if !ready(s) || !source::allowed(s) { return; }
         let cwd=s.cwd.clone();
         let Ok(items)=tokio::task::spawn_blocking(move || {
             let Ok(root)=dunce::canonicalize(cwd) else {return vec![]};

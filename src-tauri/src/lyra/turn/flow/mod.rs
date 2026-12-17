@@ -107,6 +107,7 @@ pub(crate) fn enable(tools: &mut Vec<Tool>, bounded: bool, read_only: bool) {
 pub(super) struct State {
     active: Option<Run>,
     lesson: Option<learn::Lesson>,
+    follow: Option<Box<learn::Follow>>,
     single_calls: usize,
     planner_seen: bool,
 }
@@ -320,6 +321,7 @@ impl State {
     pub(super) fn clear(&mut self) {
         self.active = None;
         self.lesson = None;
+        self.follow = None;
         self.single_calls = 0;
     }
 
@@ -376,6 +378,8 @@ impl State {
             return Ok(text_outcome(json!({"recipes":names}).to_string(), false));
         }
         let (mut run, mut frame) = self.prepare(s, action, args)?;
+        // Do not carry a pending search across an explicit program.
+        if let Some(follow) = &mut self.follow { follow.interrupt(); }
         if action == "cancel" {
             self.lesson = None;
             return Ok(text_outcome("已取消等待中的 Flow；已执行的操作保留", false));

@@ -331,10 +331,7 @@ impl State {
                 monitor::metric("flow_dispatch",
                     json!({"calls":leaves.len(),"packed":packed,"prefetch":leaves.iter().all(|c|c.0.starts_with("learn_"))}));
             }
-            if let Some(lesson) = &mut self.lesson {
-                lesson.group(s, leaves, &results);
-                for (leaf, result) in leaves.iter().zip(&results) { lesson.native(s, leaf, result); }
-            }
+            self.observe_batch(s, leaves, &results);
             if !packed {
                 // Follow a configured planner contract early. Do not create a
                 // delegation, alter permissions or inject the hint on replay.

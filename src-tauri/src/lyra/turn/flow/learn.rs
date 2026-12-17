@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use store::{Book, Entry, Program};
 pub(super) use trial::Trial;
+pub(super) use follow::Follow;
 
 fn hash(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
@@ -35,6 +36,13 @@ struct Task {
 }
 
 impl Task {
+    fn paths() -> &'static regex::Regex {
+        static PATHS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        PATHS.get_or_init(|| regex::Regex::new(
+            r"[a-zA-Z0-9_./-]+\.[a-zA-Z][a-zA-Z0-9]{0,11}"
+        ).unwrap())
+    }
+
     fn from_user(msg: &Value) -> Option<Self> {
         let [part] = msg["content"].as_array()?.as_slice() else { return None };
         if msg["role"] != "user" || part["type"] != "text" || part.get("novaAttachment").is_some() {
@@ -52,10 +60,7 @@ impl Task {
         }
         if text.chars().count() < 3 { return None; }
         let terms = crate::tool_experience::terms(text).iter().take(64).map(|t| hash(t)).collect();
-        static PATHS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        let paths = PATHS.get_or_init(|| regex::Regex::new(
-            r"[a-zA-Z0-9_./-]+\.[a-zA-Z][a-zA-Z0-9]{0,11}"
-        ).unwrap());
+        let paths = Self::paths();
         let mut files = Vec::new();
         let mut shape = String::new();
         let mut end = 0;
@@ -100,7 +105,6 @@ pub(super) struct Lesson {
     replaying: bool,
     survey: source::Survey,
     trace: trace::Trace,
-    follow: follow::Follow,
 }
 
 // Fuse consecutive single-step reads only when they cover the requested
@@ -175,9 +179,6 @@ impl Lesson {
     // Keep the boundaries of successful batches across all tool families.
     pub(super) fn group(&mut self, s: &Session, leaves: &[Call], results: &[Value]) {
         self.trace.observe(s, leaves, results);
-        if !self.trace.active() && !self.replaying {
-            self.follow.observe(s,leaves,results,self.task.files.is_empty());
-        }
         if self.groups.len() >= 8 { return; }
         let names: Vec<_> = leaves.iter().zip(results)
             .filter(|(leaf,result)| tool_succeeded(&leaf.1,result))
@@ -245,9 +246,24 @@ fn ready(s: &Session) -> bool {
 }
 
 impl State {
+    pub(super) fn observe_batch(&mut self, s:&Session, leaves:&[Call], results:&[Value]) {
+        if let Some(lesson) = &mut self.lesson {
+            lesson.group(s, leaves, results);
+            for (leaf, result) in leaves.iter().zip(results) { lesson.native(s, leaf, result); }
+            if lesson.trace.active() || lesson.replaying { return; }
+        }
+        if let Some(follow) = &mut self.follow { follow.observe(s, leaves, results); }
+    }
+
     pub(in crate::lyra::turn) async fn begin(&mut self, s: &mut Session, on_event: Sink<'_>) -> bool {
         if !ready(s) { return false; }
-        let Some(task) = s.history.items().last().and_then(Task::from_user) else { return false };
+        let Some(input) = s.history.items().last() else { return false };
+        // Live continuations do not need a reusable prompt, a matching lesson
+        // or a writable book. In particular a short follow-up can use them.
+        if input["role"] == "user" && source::allowed(s) {
+            self.follow = Follow::open(input);
+        }
+        let Some(task) = Task::from_user(input) else { return false };
         let Some(book) = Book::for_session(s) else { return false };
         let Ok((book, task, found)) = tokio::task::spawn_blocking(move || {
             let hit = book.lookup(&task);
@@ -255,7 +271,6 @@ impl State {
         }).await else { return false };
         if !ready(s) { return false; }
         let mut lesson = Lesson {
-            follow: follow::Follow::default(),
             trace: trace::Trace::new(s, &task, found.as_ref()
                 .filter(|(_, matched)| *matched).and_then(|(entry, _)| entry.trace.as_ref())),
             book, task, prior: None, replay: None, steps: vec![],
