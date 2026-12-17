@@ -42,6 +42,13 @@ struct Snapshot {
     started: u64,
     finished: u64,
     models: usize,
+    measured: usize,
+    model_ms: u64,
+    cached_input: u64,
+    total_input: u64,
+    reasoning: u64,
+    cache_incomplete: bool,
+    isolated: u64,
     batches: usize,
     multi: usize,
     scripts: usize,
@@ -86,6 +93,13 @@ impl Snapshot {
                     r.cached = usage["cacheRead"].as_u64().unwrap_or(0);
                     r.input = r.cached.saturating_add(usage["cacheWrite"].as_u64().unwrap_or(0))
                         .saturating_add(usage["input"].as_u64().unwrap_or(0));
+                    self.measured += 1;
+                    self.model_ms = self.model_ms.saturating_add(r.model_ms);
+                    self.reasoning = self.reasoning.saturating_add(usage["reasoning"].as_u64().unwrap_or(0));
+                    self.cached_input = self.cached_input.saturating_add(r.cached);
+                    self.total_input = self.total_input.saturating_add(r.input);
+                    self.cache_incomplete |= usage["cacheUnknown"]==true || usage["usageIncomplete"]==true
+                        || !usage["cacheRead"].is_u64() || !usage["input"].is_u64();
                 }
             }
             TurnEvent::ToolStart { id, name, args } => {
@@ -188,10 +202,14 @@ pub(super) fn metric(kind: &str, data: Value) {
             }
             "flow_definitions" => s.definitions += n("definitions"),
             "flow_script" if data["source"]=="chain" => { s.scripts+=1; s.chains+=1; }
+            "flow_isolated" => s.isolated += 1,
             "flow_chain" => s.chained += 1,
             "flow_decide" => { s.decisions += n("groups"); s.reused += n("reused"); }
             "flow_reuse" => s.reuse = if data["kind"]=="script" { "script" } else { "hint" },
             "flow_learn" if data["kind"]=="evidence" => s.reuse = "prefetch",
+            "flow_learn" if data["saved"]==true && data["followSearch"].is_boolean() => {
+                s.learn = if data["followSearch"]==true { "follow" } else { "cooldown" };
+            }
             "flow_learn" => s.learn = if data["saved"] != true { "unsaved" } else {
                 match data["asset"].as_str() {
                     Some("trace") => "trace",
@@ -209,6 +227,7 @@ pub(super) fn metric(kind: &str, data: Value) {
             "flow_trace" if data["stage"]=="skip" => s.trace = match data["reason"].as_str() {
                 Some("scope_or_size") => "scope",
                 Some("verification") => "verification",
+                Some("broad") => "broad",
                 _ => "unmatched",
             },
             "flow_trace" if data["cooldown"]==true => s.trace = "cooldown",
@@ -276,4 +295,27 @@ pub(crate) fn inspect_flow(
     if !state.settings.lock().ok()?.flow_scheduler_enabled { return None; }
     if state.store.lock().ok()?.get(&thread_id).is_none() { return None; }
     inspect(&thread_id,revision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cumulative_usage_is_token_weighted_and_survives_row_eviction() {
+        let mut s=Snapshot::default();
+        for i in 0..121 {
+            s.row("model",0);
+            s.event(&TurnEvent::MessageEnd{usage:json!({
+                "generationMs":5,"cacheRead":if i==0 {12000} else {0},
+                "input":100,"reasoning":2
+            })});
+        }
+        assert_eq!(s.measured,121);
+        assert_eq!((s.model_ms,s.reasoning),(605,242));
+        assert_eq!((s.cached_input,s.total_input),(12000,24100));
+        assert!(!s.cache_incomplete);
+        s.event(&TurnEvent::MessageEnd{usage:json!({"cacheUnknown":true})});
+        assert!(s.cache_incomplete);
+    }
 }

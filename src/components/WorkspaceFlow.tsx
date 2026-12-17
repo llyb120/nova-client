@@ -10,6 +10,8 @@ type Round = {
 };
 type Snapshot = {
   revision: number; phase: string; started: number; finished: number;
+  measured: number; modelMs: number; reasoning: number; isolated: number;
+  cachedInput: number; totalInput: number; cacheIncomplete: boolean;
   models: number; batches: number; multi: number; scripts: number; automatic: number;
   failed: number; skipped: number; folded: number; bytes: number; definitions: number;
   trace: string; learn: string; reuse: string; decisions: number; reused: number; chained: number; chains: number; rows: Round[];
@@ -20,11 +22,11 @@ const phase: Record<string,string> = {
 };
 const trace: Record<string,string> = {
   none:"未识别到可接手的批量读取清单", observing:"正在核对同类读取", binding:"等待当前清单或检索结果",
-  follow:"脚本已补齐检索片段或文件尾页", executed:"已接手剩余项", replay:"已自动复用", partial:"部分结果需要核对", cooldown:"规则已降级",
-  scope:"路径或大小超出范围", unmatched:"调用或范围与清单不匹配", verification:"回放校验未通过", steered:"收到新指令，已停止续跑",
+  follow:"脚本已补读定位片段或文件尾页", executed:"已接手剩余项", replay:"已自动复用", partial:"部分结果需要核对", cooldown:"规则已降级",
+  broad:"匹配文件过多，保留检索结果供模型选择", scope:"路径或大小超出范围", unmatched:"调用或范围与清单不匹配", verification:"回放校验未通过", steered:"收到新指令，已停止续跑",
 };
 const learn: Record<string,string> = {
-  none:"暂无新记录", steps:"已保存工具步骤", program:"已保存脚本", trace:"已保存读取规则",
+  follow:"已学会从检索结果接续读取", cooldown:"已暂停检索接续复用", none:"暂无新记录", steps:"已保存工具步骤", program:"已保存脚本", trace:"已保存读取规则",
   evidence:"已保存预读位置", unsaved:"未保存", steered:"指令有变，停止学习",
 };
 const reuse: Record<string,string> = {
@@ -101,7 +103,18 @@ export default function WorkspaceFlow(props: { threadId: string }) {
               <span>脚本运行<b>{s().scripts}</b></span>
             </div>
             <div class="wf-flex"><span>自动读取 {s().automatic} 项</span><span>失败 {s().failed} · 跳过 {s().skipped}</span></div>
+            <Show when={s().measured > 0}>
+              <div class="wf-flex"><span>模型用时 {duration(s().modelMs)}</span><span>已统计 {s().measured} 轮</span></div>
+              <Show when={s().totalInput > 0}>
+                <div class="wf-flex">
+                  <span>累计输入 {s().totalInput.toLocaleString()}</span>
+                  <span>缓存命中 {s().cacheIncomplete ? "统计不全" : (100 * s().cachedInput / s().totalInput).toFixed(1) + "%"}</span>
+                </div>
+              </Show>
+              <Show when={s().reasoning > 0}><div>累计推理 {s().reasoning.toLocaleString()} tokens</div></Show>
+            </Show>
             <div class="wf-note">
+              <Show when={s().isolated > 0}><div>前序失败后仍执行了 {s().isolated} 项独立查询</div></Show>
               <div>{s().chains && s().trace === "none" ? "脚本已接管同批命令" : trace[s().trace]}</div>
               <div>Learn · {reuse[s().reuse]} · {learn[s().learn]}</div>
               <div>Decide · {s().decisions ? s().decisions + " 组判断，复用 " + s().reused + " 组" : s().scripts ? "脚本未请求判断" : "暂无脚本请求判断"}</div>
@@ -110,7 +123,7 @@ export default function WorkspaceFlow(props: { threadId: string }) {
             <Show when={lastUsage()}>{r => <>
               <div class="wf-flex"><span>最近输入</span><span>{r().input.toLocaleString()} tokens</span></div>
               <div class="wf-meter" title="输入中缓存读取的比例"><i style={{width: Math.min(100, r().cached / r().input * 100) + "%"}} /></div>
-              <div class="wf-flex"><span>缓存读取 {Math.round(r().cached / r().input * 100)}%</span><span>已补充 {s().definitions} 个定义</span></div>
+              <div class="wf-flex"><span>最近缓存读取 {Math.round(r().cached / r().input * 100)}%</span><span>已补充 {s().definitions} 个定义</span></div>
             </>}</Show>
             <Show when={s().folded > 0}><div>当前请求折叠 {s().folded} 行，减少 {(s().bytes / 1024).toFixed(1)} KiB</div></Show>
           </div>

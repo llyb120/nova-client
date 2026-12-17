@@ -108,6 +108,8 @@ pub(super) struct State {
     active: Option<Run>,
     lesson: Option<learn::Lesson>,
     follow: Option<Box<learn::Follow>>,
+    // Set only on a private host runner. Never accepted from tool arguments.
+    terminal_review: bool,
     single_calls: usize,
     planner_seen: bool,
 }
@@ -266,6 +268,10 @@ impl Run {
         });
         let mut body = details.clone();
         body["results"] = out["results"].clone();
+        if let Some(groups) = out["review"].as_array() {
+            body["review"] = json!(groups);
+            body["next"] = json!("已完成项可直接使用。只判断未决组是否还需核实，无需 resume。");
+        }
         if let Some(name) = &self.save {
             if ok && self.calls > 0 && rows.iter().all(|r| !r["value"].is_null()
                 && r["value"] != false && !payload_is_soft_failure(&r["value"])
@@ -385,6 +391,7 @@ impl State {
             return Ok(text_outcome("已取消等待中的 Flow；已执行的操作保留", false));
         }
         if action == "run" {
+            if self.terminal_review { frame["terminalReview"] = json!(true); }
             if let Some(lesson) = &mut self.lesson {
                 let trial = lesson.start(&run.code, &frame["items"], run.allow.is_empty());
                 if trial.track() { frame["learn"] = json!(true); }
@@ -420,6 +427,15 @@ impl State {
                 return Ok(result);
             }
             let Some(requests) = out["requests"].as_array() else {
+                if self.terminal_review {
+                    if let Some(review) = out["review"].as_array() {
+                        run.rounds += 1;
+                        monitor::metric("flow_decide", json!({"groups":review.len(),
+                            "reused":0,"pending":review.len(),"terminal":true}));
+                    }
+                } else if out.get("review").is_some() {
+                    return Err("非自动流程不能提前结束判断".into());
+                }
                 let mut result = run.finish_run(s, &out)?;
                 if let (Some(lesson), Some(trial)) = (&mut self.lesson, run.trial.take()) {
                     lesson.finish(trial, &out, &mut result);

@@ -10,11 +10,12 @@ Object.defineProperty(globalThis, "__novaFlow", { value: (() => {
   const questions = new Map();
   let tasks, completed = 0, nextId = 0;
   const requests = [];
-  let orphaned = false, learning = false;
+  let orphaned = false, learning = false, terminal = false;
   const encode = JSON.stringify;
   const decode = JSON.parse;
 
-  function start({ code, items, learn }) {
+  function start({ code, items, learn, terminalReview }) {
+    terminal = terminalReview === true;
     learning = learn === true;
     if (tasks) throw Error("Flow already started");
     const program = new AsyncFunction("item", "index", "call", "decide", '"use strict";\n' + code);
@@ -97,6 +98,14 @@ Object.defineProperty(globalThis, "__novaFlow", { value: (() => {
         key, count: group.length,
         samples: group.slice(0, 3).map(({ index, sample }) => ({ index, evidence: decode(sample) }))
       }));
+      // Host continuations end at decide(). Return completed lanes alongside
+      // unresolved groups in this receipt. No synthetic answers or resume.
+      if (terminal) {
+        for (const [key, group] of questions) {
+          for (const lane of group) tasks[lane.index].error = key;
+        }
+        return encode({ review: groups, results: tasks.map(({index, value, error}) => ({index, value, error})) });
+      }
       // Send all members to the host for fingerprinting. Never reuse a decision
       // from just the three display samples, or from missing/oversized evidence.
       if (learning) {

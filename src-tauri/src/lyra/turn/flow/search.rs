@@ -1,7 +1,7 @@
 //! Classify only searches already submitted in the SAME model batch. This
 //! predicate never grants a tool, creates a command or changes its arguments.
 use super::*;
-use std::sync::LazyLock;
+use std::{path::Path,sync::LazyLock};
 use regex::Regex;
 
 // A deliberately small intersection of shell syntaxes. Require complete
@@ -29,8 +29,10 @@ pub(super) fn independent(args: &Value, powershell: bool) -> bool {
         || command.len()>4096 || command.contains(['\r','\n','\0','“','”','‘','’','\u{2028}','\u{2029}']) {
         return false;
     }
-    let Some(mut rest) = command.trim().strip_prefix("rg ") else { return false };
-    rest = rest.trim_start();
+    command.trim().strip_prefix("rg ").is_some_and(|rest|valid_args(rest.trim_start(),powershell))
+}
+
+fn valid_args(mut rest:&str, powershell:bool) -> bool {
     let mut any = false;
     while !rest.is_empty() {
         if let Some(pipe) = rest.strip_prefix('|') {
@@ -51,33 +53,159 @@ pub(super) fn independent(args: &Value, powershell: bool) -> bool {
 }
 
 
-// Only a numbered search with explicit, local roots can produce an automatic
-// context read. Match the whole command, not a substring in an arbitrary shell.
-pub(super) fn numbered_roots(args:&Value, powershell:bool) -> Option<Vec<String>> {
-    if !independent(args,powershell) { return None; }
-    let mut rest=args["command"].as_str()?.trim().strip_prefix("rg ")?.trim_start();
-    let (mut numbered,mut pattern,mut skip)=(false,false,false);
-    let mut roots=Vec::new();
+// A checked, serial observation can still run after a peer fails. This
+// classification never grants speculative/parallel execution. Reject the
+// entire command if any segment is unknown, even after a valid query.
+
+static GIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"^git (?:status|log|show|diff|ls-files|check-ignore|rev-parse)(?: +(?:--|--(?:short|oneline|stat|name-only|no-patch|no-color|decorate|graph|summary|branch|porcelain|cached|ignored)|-[0-9]+|-[vps]|[a-zA-Z0-9_./][a-zA-Z0-9_./-]*))*$"
+).unwrap()
+});
+static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)^get-content +(?:-literalpath +)?[a-z0-9_./][a-z0-9_./-]*(?: +-totalcount +[0-9]+)?(?: *\| *select-object(?: +-skip +[0-9]+)? +-first +[0-9]+)?$"
+).unwrap()
+});
+
+fn in_project(segment: &str, cwd: &Path) -> bool {
+    let Some(raw) = segment
+        .strip_prefix("cd ")
+        .or_else(|| segment.strip_prefix("Set-Location "))
+    else {
+        return false;
+    };
+    let raw = raw.trim();
+    let path = raw
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(raw);
+    if path == "." {
+        return true;
+    }
+    if path.is_empty()
+        || (raw == path && path.contains(' '))
+        || !path
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_-./\\: ".contains(c))
+    {
+        return false;
+    }
+    let actual = cwd.to_string_lossy().replace('\\', "/");
+    let target = path.replace('\\', "/");
+    target == actual || (cfg!(windows) && actual.eq_ignore_ascii_case(&target))
+}
+
+// Some shells prefix every command with a literal cd to the session root.
+// Strip it for analysis only. Do not simulate cd to a different directory.
+fn query<'a>(args: &'a Value, ps: bool, cwd: &Path) -> Option<&'a str> {
+    let cmd = args["command"].as_str()?;
+    if !args
+        .as_object()?
+        .keys()
+        .all(|k| matches!(k.as_str(), "command" | "timeout"))
+        || cmd.len() > 4096
+        || cmd.contains(['\n', '\r', '\0'])
+    {
+        return None;
+    }
+    let cmd = cmd.trim();
+    if let Some((first, rest)) = cmd.split_once(';') {
+        if (ps || first.starts_with("cd ")) && in_project(first.trim(), cwd) {
+            return Some(rest.trim());
+        }
+    }
+    Some(cmd)
+}
+
+fn scan(cmd: &str, ps: bool) -> Option<&str> {
+    let (name, rest) = cmd.split_once(' ')?;
+    if !(name == "rg" || (!ps && name == "grep")) {
+        return None;
+    }
+    // grep has a different flag alphabet. Only the small, common subset
+    // accepted by roots() is eligible for grep.
+    if name == "grep" {
+        roots(rest.trim_start(), true)?;
+    }
+    if cmd.contains(['“','”','‘','’','\u{2028}','\u{2029}']) {return None;}
+    let rest=rest.trim_start();
+    valid_args(rest,ps).then_some(rest)
+}
+
+pub(super) fn observation(args: &Value, ps: bool, cwd: &Path) -> bool {
+    let Some(cmd) = query(args, ps, cwd) else {
+        return false;
+    };
+    let mut count = 0;
+    for segment in cmd.split(';').map(str::trim) {
+        if matches!(segment, "echo ---" | "Write-Output '---'") && count > 0 {
+            continue;
+        }
+        if !(GIT.is_match(segment) || (ps && CONTENT.is_match(segment)) || scan(segment, ps).is_some()) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+fn roots(mut rest: &str, grep: bool) -> Option<Vec<String>> {
+    let (mut numbered, mut pattern, mut skip) = (false, false, false);
+    let mut roots = Vec::new();
     while !rest.is_empty() && !rest.starts_with('|') {
-        let m=ARG.find(rest)?;
-        let word=m.as_str().trim().trim_matches(['"','\'']);
-        rest=&rest[m.end()..];
-        if skip { skip=false; continue; }
+        let m = ARG.find(rest)?;
+        let word = m.as_str().trim().trim_matches(['"', '\'']);
+        rest = &rest[m.end()..];
+        if skip {
+            skip = false;
+            continue;
+        }
         match word {
-            "-n" | "--line-number" => numbered=true,
-            "-g" | "--glob" | "-t" | "--type" => skip=true,
-            "-F" | "-i" | "-S" | "-w" | "--no-heading" | "--with-filename" => (),
+            "-n" | "--line-number" => numbered = true,
+            "-rn" | "-nr" | "-nH" | "-Hn" | "-rnH" if grep => numbered = true,
+            "-r" if grep => (),
+            "-g" | "--glob" | "-t" | "--type" if !grep => skip = true,
+            "-F" | "-i" | "-w" | "-H" | "--with-filename" => (),
+            "-S" | "--no-heading" if !grep => (),
             _ if word.starts_with('-') => return None,
-            _ if !pattern => pattern=true,
+            _ if !pattern => pattern = true,
             _ => {
-                let root=word.trim_end_matches('/').replace('\\',"/");
-                if root=="." { roots.push(String::new()); continue; }
-                if root.split('/').any(|p|p.is_empty() || p.starts_with('.') || p.contains(':')) { return None; }
-                roots.push(root);
+                let root = word.trim_end_matches('/').replace('\\', "/");
+                let root = root.strip_prefix("./").unwrap_or(&root);
+                if root == "." {
+                    roots.push(String::new());
+                    continue;
+                }
+                if root
+                    .split('/')
+                    .any(|p| p.is_empty() || p.starts_with('.') || p.contains(':'))
+                {
+                    return None;
+                }
+                roots.push(root.to_owned());
             }
         }
     }
-    (numbered && pattern && !skip && !roots.is_empty()).then_some(roots)
+    if !numbered || !pattern || skip {
+        return None;
+    }
+    // Without a root rg searches the current directory. Only a result
+    // carrying an explicit relative filename can bind in this case.
+    if roots.is_empty() {
+        if grep {
+            return None;
+        }
+        roots.push(String::new());
+    }
+    Some(roots)
+}
+
+// Never infer provenance for a mixed pipeline or multiple producers.
+pub(super) fn numbered_roots(args: &Value, ps: bool, cwd: &Path) -> Option<Vec<String>> {
+    let cmd = query(args, ps, cwd)?;
+    roots(scan(cmd, ps)?, cmd.starts_with("grep "))
 }
 
 #[cfg(test)]
@@ -99,5 +227,54 @@ mod tests {
         ] { assert!(!independent(&json!({"command":command}),true),"{command}"); }
         assert!(!independent(&json!({"command":"rg x","detach":true}),false));
         assert!(!independent(&json!({"command":"rg x | select -first 2"}),false));
+    }
+}
+
+#[cfg(test)]
+mod queries {
+    use super::*;
+
+    #[test]
+    fn literal_project_cd_and_known_sinks_only() {
+        let cwd=Path::new("D:/work");
+        for cmd in [
+            r#"cd D:/work; rg -n "func Render|type Document" lib/format -g '*.go'"#,
+            r#"Set-Location "D:\work"; rg -n "item" lib/format | Select-Object -First 30"#,
+        ] {
+            let args=json!({"command":cmd});
+            assert_eq!(numbered_roots(&args,true,cwd),Some(vec!["lib/format".to_owned()]));
+            assert!(observation(&args,true,cwd));
+            assert!(!independent(&args,true));
+        }
+        assert_eq!(numbered_roots(&json!({"command":"rg -n name -g '*.md'"}),true,cwd),Some(vec![String::new()]));
+        assert!(numbered_roots(&json!({"command":"grep -rn name docs"}),false,cwd).is_some());
+        for cmd in [
+            "cd D:/other; rg -n a src", "cd ..; rg -n a src", "cd $root; rg -n x src",
+            "rg -n key src; echo ---; git status --short", "git status --short",
+            "rg -n key ../private", "rg -n key src | bash", "rg -n key src; rm x",
+        ] {
+            assert_eq!(numbered_roots(&json!({"command":cmd}),true,cwd),None,"{cmd}");
+        }
+    }
+
+    #[test]
+    fn whole_serial_query_is_checked_before_isolating_it() {
+        let cwd=Path::new("D:/work");
+        for cmd in [
+            "git log --oneline -3 -- services/report.go; echo ---; git status --short",
+            "Get-Content docs/notes.txt | Select-Object -Skip 10 -First 42",
+            "git diff HEAD --stat", "git show abc", "cd D:/work; git status --short",
+        ] {
+            assert!(observation(&json!({"command":cmd}),true,cwd),"{cmd}");
+            assert!(!observation(&json!({"command":cmd,"detach":true}),true,cwd));
+        }
+        for cmd in [
+            "git log --output=file", "git diff --ext-diff", "git log; git reset --hard",
+            "git status > out", "git show $(echo x)", "git status && echo x",
+            "git -c alias.x=!test x", "rg -n key src; write-output bad", "Get-Content doc | Set-Content copy",
+            "git log --oneline; echo ---; git status --short; exit 1",
+        ] {
+            assert!(!observation(&json!({"command":cmd}),true,cwd),"{cmd}");
+        }
     }
 }

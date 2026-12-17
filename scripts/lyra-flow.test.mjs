@@ -153,3 +153,19 @@ test('Learn declines missing and oversized evidence without dropping any questio
   const output = await step({answers:{large:1,empty:2}})
   assert.equal(output.results.length, 42)
 })
+
+test('terminal host decisions deliver successful evidence and group exceptions without a resume', async () => {
+  const step = fixture()
+  const { requests } = await step({
+    terminalReview: true, items: ['a','b','c','d'],
+    code: "const r=await call('read',{path:item});if(r.ok)return r.text;return decide('check',item)"
+  })
+  const out = await step({results: requests.map(({id,args}) =>
+    ({id,value:{ok:args.path==='c',text:'kept'}}))})
+  assert.equal(out.review.length,1)
+  assert.equal(out.review[0].count,3)
+  assert.deepEqual(out.review[0].samples.map(s=>s.evidence),['a','b','d'])
+  assert.equal(out.results[2].value,'kept')
+  assert.equal(out.results.filter(r=>r.error==='check').length,3)
+  assert.equal(out.groups,undefined)
+})
