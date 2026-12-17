@@ -32,6 +32,7 @@ pub(in crate::lyra::turn::flow) struct Follow {
     allow_search: bool,
     pending: Vec<Value>,
     seen: Spans,
+    links: links::Links,
     requested: Spans,
     queued: Vec<Value>,
     dispatched: usize,
@@ -57,7 +58,7 @@ fn local(root: &Path, item: &mut Value) -> Option<()> {
     }
     // Several distant matches in a small document fit more cheaply in
     // one read than multiple overlapping windows plus another model turn.
-    if item["cluster"] == true && meta.len() <= 3072 && item["line"].as_u64()? <= 160 {
+    if item["cluster"] == true && meta.len() <= 3328 && item["line"].as_u64()? <= 160 {
         item["offset"] = json!(1);
         item["limit"] = json!(160);
     }
@@ -180,6 +181,7 @@ impl Follow {
         self.pending.clear();
         self.queued.clear();
         self.seen.clear();
+        self.links = links::Links::default();
         self.requested.clear();
         self.confirmed = false;
         self.learned = false;
@@ -195,7 +197,13 @@ impl Follow {
         self.confirmed.then_some(true)
     }
 
-    fn observe_read(&mut self, cwd: &Path, args: &Value, result: &Value, pending: &[Value]) -> bool {
+    fn observe_read(
+        &mut self,
+        cwd: &Path,
+        args: &Value,
+        result: &Value,
+        pending: &[Value],
+    ) -> bool {
         let Some(path) = args["path"].as_str().and_then(|p| source::relative(cwd, p)) else {
             return false;
         };
@@ -206,12 +214,14 @@ impl Follow {
             .take(2000)
             .enumerate()
             .take_while(|(i, l)| {
-                l.split_once('|').and_then(|(n, _)| n.parse::<usize>().ok()) == Some(start.saturating_add(*i))
+                l.split_once('|').and_then(|(n, _)| n.parse::<usize>().ok())
+                    == Some(start.saturating_add(*i))
             })
             .count();
         if start == 0 || count == 0 || self.seen.len() >= 128 {
             return false;
         }
+        self.links.remember(&text);
         if self.automatic.contains(&path)
             && self.requested.get(&path).is_some_and(|windows| {
                 windows
@@ -243,11 +253,138 @@ impl Follow {
             })
     }
 
+    fn collect(&self, hits: &mut Hits, cwd: &Path, ps: bool, cmd: &str, text: &str) {
+        if ps {
+            if let Some(specs) = powershell::inventory(cmd) {
+                // A bounded tracked-file set must include a file already
+                // opened. Never interpret unframed git status as a list.
+                let Some(paths) = text
+                    .lines()
+                    .take(MAX_FILES + 1)
+                    .map(|line| source::relative(cwd, line))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return;
+                };
+                if paths.len() <= MAX_FILES
+                    && paths.iter().any(|p| self.seen.contains_key(p))
+                    && paths.iter().all(|p| {
+                        specs.iter().any(|s| {
+                            s.strip_suffix('*').map_or(p == *s, |stem| {
+                                p.strip_prefix(stem).is_some_and(|rest| !rest.contains('/'))
+                            })
+                        })
+                    })
+                {
+                    for path in paths {
+                        if !self.seen.contains_key(&path) && !self.requested.contains_key(&path) {
+                            hits.entry(path).or_insert_with(|| vec![(1, None)]);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        let args = json!({"command":cmd});
+        let Some(roots) = search::numbered_roots(&args, ps, cwd) else {
+            return;
+        };
+        let rows: Vec<_> = text
+            .lines()
+            .take(120)
+            .filter_map(|line| hit(cwd, &roots, line))
+            .collect();
+        let count = rows.iter().map(|r| &r.0).collect::<BTreeSet<_>>().len();
+        let focused = if count > MAX_FILES {
+            let keys = search::pattern(&args, ps, cwd).unwrap_or_default();
+            let mut files = self.links.focus(keys, &rows, &self.seen);
+            files.retain(|p| {
+                rows.iter().any(|(path, n, _)| {
+                    p == path
+                        && !covered(&self.seen, path, *n)
+                        && !covered(&self.requested, path, *n)
+                })
+            });
+            let accepted = (1..=MAX_FILES).contains(&files.len());
+            monitor::metric(
+                "flow_trace",
+                json!({
+                    "stage":if accepted {"focus"} else {"skip"},"reason":"broad",
+                    "files":count,"linked":files.len()
+                }),
+            );
+            if !accepted {
+                return;
+            }
+            Some(files)
+        } else {
+            None
+        };
+        for (path, n, anchor) in rows {
+            if focused.as_ref().is_some_and(|files| !files.contains(&path)) {
+                continue;
+            }
+            if !covered(&self.seen, &path, n) && !covered(&self.requested, &path, n) {
+                hits.entry(path).or_default().push((n, Some(anchor)));
+            }
+        }
+    }
+
+    fn content(&mut self, cwd: &Path, cmd: &str, body: &str, pending: &[Value]) -> bool {
+        if !search::CONTENT.is_match(cmd) {
+            return false;
+        }
+        let mut fields = cmd.split('|').next().unwrap().split_whitespace().skip(1);
+        let Some(raw) = fields.find(|w| !w.starts_with('-')) else {
+            return false;
+        };
+        let Some(path) = source::relative(cwd, raw) else {
+            return false;
+        };
+        let mut skip = 0;
+        let mut flags = cmd.split_whitespace();
+        while let Some(flag) = flags.next() {
+            if flag.eq_ignore_ascii_case("-skip") {
+                let Some(n) = flags
+                    .next()
+                    .and_then(|w| w.parse::<usize>().ok())
+                    .filter(|n| *n < 1_000_000)
+                else {
+                    return false;
+                };
+                skip = n;
+            }
+        }
+        let mut args = json!({"path":path});
+        if cmd.contains('|') || cmd.to_ascii_lowercase().contains(" -totalcount ") {
+            args["offset"] = json!(skip + 1);
+        }
+        let numbered = body
+            .lines()
+            .take(2000)
+            .enumerate()
+            .map(|(i, l)| format!("{}|{}", skip + i + 1, l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.observe_read(
+            cwd,
+            &args,
+            &json!({"content":[{"type":"text","text":numbered}]}),
+            pending,
+        )
+    }
+
     pub(super) fn observe(&mut self, s: &Session, calls: &[Call], results: &[Value]) {
         let pending = std::mem::take(&mut self.pending);
         self.queued.clear();
         self.replay = false;
-        if !source::allowed(s) || !ready(s) || calls.iter().any(|(id, _, _)| id.starts_with("learn_")) {
+        if !source::allowed(s)
+            || results
+                .iter()
+                .any(|r| r["details"]["jobId"].is_u64() && r["details"]["exitCode"].is_null())
+            || !ready(s)
+            || calls.iter().any(|(id, _, _)| id.starts_with("learn_"))
+        {
             return;
         }
         if calls
@@ -267,17 +404,6 @@ impl Follow {
             self.queued.clear();
             return;
         }
-        if matched
-            && calls.iter().all(|(_, name, _)| name == "read")
-            && results.iter().all(|r| tool_succeeded("read", r))
-        {
-            self.confirmed = true;
-            self.queued.extend(
-                pending
-                    .into_iter()
-                    .filter(|v| v["path"].as_str().is_some_and(|p| !self.seen.contains_key(p))),
-            );
-        }
         let mut hits = Hits::new();
         let ps = s
             .shell
@@ -293,6 +419,17 @@ impl Follow {
             }
             if result["details"]["flowSkipped"] == true {
                 continue;
+            }
+            if ps {
+                if let Some(parts) = powershell::sections(args, result) {
+                    for &(cmd, body) in &parts {
+                        matched |= self.content(&s.cwd, cmd, body, &pending);
+                    }
+                    for (cmd, body) in parts {
+                        self.collect(&mut hits, &s.cwd, ps, cmd, body);
+                    }
+                    continue;
+                }
             }
             if !tool_succeeded(name, result) {
                 if result["details"]["exitCode"]
@@ -312,31 +449,43 @@ impl Follow {
                 }
                 continue;
             }
-            let Some(roots) = search::numbered_roots(args, ps, &s.cwd) else {
-                if search::observation(args, ps, &s.cwd) {
-                    continue;
-                }
+            if !search::observation(args, ps, &s.cwd) {
+                // A possible mutation invalidates earlier speculative work.
+                // A later, separately checked search still has fresh evidence.
+                hits.clear();
                 self.queued.clear();
-                return;
-            };
-            for row in text_content(&result["content"]).lines().take(120) {
-                let Some((path, n, anchor)) = hit(&s.cwd, &roots, row) else {
-                    continue;
-                };
-                if !covered(&self.seen, &path, n) && !covered(&self.requested, &path, n) {
-                    hits.entry(path).or_default().push((n, Some(anchor)));
-                }
+                matched = false;
+                continue;
             }
+            let cmd = args["command"].as_str().unwrap_or_default();
+            let text = text_content(&result["content"]);
+            if ps && result["details"].get("originalBytes").is_none() {
+                matched |= self.content(&s.cwd, cmd, &text, &pending);
+            }
+            self.collect(&mut hits, &s.cwd, ps, cmd, &text);
         }
-
-        // A broad inventory gives no reliable signal about which files to
-        // open. Keep the original search results and avoid guessing a top N.
+        if matched
+            && calls.iter().zip(results).all(|((_, name, args), r)| {
+                tool_succeeded(name, r)
+                    && (name == "read" || (name == "bash" && search::observation(args, ps, &s.cwd)))
+            })
+        {
+            self.confirmed = true;
+            self.queued.extend(pending.into_iter().filter(|v| {
+                v["path"]
+                    .as_str()
+                    .is_some_and(|p| !self.seen.contains_key(p))
+            }));
+        }
+        hits.retain(|path, rows| {
+            rows.retain(|(n, _)| !covered(&self.seen, path, *n));
+            !rows.is_empty() && !self.queued.iter().any(|v| v["path"] == *path)
+        });
         if hits.len() > MAX_FILES {
-            monitor::metric(
-                "flow_trace",
-                json!({"stage":"skip","reason":"broad","files":hits.len()}),
-            );
-            hits.clear();
+            hits.retain(|path, _| self.seen.contains_key(path));
+            if hits.len() > MAX_FILES {
+                hits.clear();
+            }
         }
         let mut ranked: Vec<_> = hits.into_iter().collect();
         ranked.sort_by_key(|(_, rows)| std::cmp::Reverse(rows.len()));
@@ -344,21 +493,24 @@ impl Follow {
         // dependency can be bound immediately. Otherwise wait one batch
         // for a real native read to verify the relationship.
         let opening = self.seen.is_empty();
-        self.replay = opening && self.learned && !self.partial && (2..=MAX_FILES).contains(&ranked.len());
+        self.replay =
+            opening && self.learned && !self.partial && (2..=MAX_FILES).contains(&ranked.len());
         let wait = opening && ranked.len() > 1 && !self.replay;
         for (path, rows) in ranked.into_iter().take(MAX_FILES) {
             let (line, anchor) = &rows[0];
             let offset = line.saturating_sub(8).max(1);
-            let cluster = anchor.is_some() && rows.iter().any(|(n, _)| n.abs_diff(*line) > 20);
-            let item =
-                json!({"path":path,"offset":offset,"limit":32,"line":line,"anchor":anchor,"cluster":cluster});
+            let cluster = anchor.is_some()
+                && !self.seen.contains_key(&path)
+                && (self.seen.len() >= 2 || rows.iter().any(|(n, _)| n.abs_diff(*line) > 20));
+            let item = json!({"path":path,"offset":offset,"limit":32,"line":line,"anchor":anchor,"cluster":cluster});
             if wait {
                 self.pending.push(item);
             } else {
                 self.queued.push(item);
             }
         }
-        self.queued.truncate(MAX_FILES.min(MAX_ITEMS - self.dispatched));
+        self.queued
+            .truncate(MAX_FILES.min(MAX_ITEMS - self.dispatched));
     }
 
     pub(super) async fn advance(&mut self, s: &mut Session, on_event: Sink<'_>) {

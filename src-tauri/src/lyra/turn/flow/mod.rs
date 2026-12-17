@@ -4,8 +4,10 @@ mod engine;
 pub(crate) mod monitor;
 mod learn;
 mod scheduler;
+mod progress;
 pub(super) use scheduler::await_chain_tail;
 mod search;
+pub(crate) mod powershell;
 pub(super) use learn::projection::EvidenceView;
 
 use super::{
@@ -112,6 +114,7 @@ pub(super) struct State {
     terminal_review: bool,
     single_calls: usize,
     planner_seen: bool,
+    progress: progress::Progress,
 }
 
 struct Run {
@@ -329,6 +332,7 @@ impl State {
         self.lesson = None;
         self.follow = None;
         self.single_calls = 0;
+        self.progress = progress::Progress::default();
     }
 
     fn prepare(&mut self, s: &Session, action: &str, args: &Value) -> Result<(Run, Value), String> {
@@ -492,7 +496,7 @@ impl State {
                 on_event(event);
             };
             let results = tools::FLOW_WAIT_FOR_EXIT.scope((),
-                scheduler::batch(s, &batch, &mut forward, pause)).await;
+                powershell::CAPTURE.scope(Some(false),scheduler::batch(s, &batch, &mut forward, pause))).await;
             if pause.is_some() {
                 return Err("Flow 已停止，操作需要单独确认".into());
             }

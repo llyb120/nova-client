@@ -36,7 +36,7 @@ async fn collect_evidence(s: &mut Session, q: &str) -> (Vec<String>, Vec<String>
     }).await
 }
 
-async fn provider(s: &mut Session, q: &str, respond: impl FnMut(&str) -> Option<Vec<Value>> + Send + 'static)
+pub(super) async fn provider(s: &mut Session, q: &str, respond: impl FnMut(&str) -> Option<Vec<Value>> + Send + 'static)
     -> (Vec<String>, Vec<String>)
 {
     let (url, captured) = crate::lyra::turn::tests::responding_server(10, respond).await;
@@ -58,7 +58,7 @@ fn book(dir: &std::path::Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-fn legacy(dir: &std::path::Path) -> Session {
+pub(super) fn legacy(dir: &std::path::Path) -> Session {
     let mut s = learning_session(dir);
     s.tools = crate::lyra::turn::tests::test_session(String::new(),dir.into()).tools;
     s.tools.extend(tools::tool_set(false, false, false));

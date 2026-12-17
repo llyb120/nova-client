@@ -336,16 +336,24 @@ impl State {
         if let Ok(Request::Native(leaves) | Request::Packed(leaves)) = &parsed {
             let packed = matches!(&parsed, Ok(Request::Packed(_)));
             if packed { start(&calls[0], on_event); } else { calls.clone_from_slice(leaves); }
-            let mut results = if use_chain(s,leaves) {
-                run_chain(s,leaves,on_event,&mut pause).await
-            } else {
+            let mut results = if s.max_tool_rounds.is_some() {
                 batch(s,leaves,on_event,&mut pause).await
+            } else if use_chain(s,leaves) {
+                powershell::CAPTURE.scope(Some(false),run_chain(s,leaves,on_event,&mut pause)).await
+            } else {
+                let grace = leaves.len()==1 && leaves[0].1=="bash"
+                    && !s.agents.as_ref().is_some_and(|a|a.has_ready() || a.has_pending())
+                    && tools::pending_bash(&s.session_id).is_none();
+                powershell::CAPTURE.scope(Some(grace),batch(s,leaves,on_event,&mut pause)).await
             };
             if s.max_tool_rounds.is_none() {
                 monitor::metric("flow_dispatch",
                     json!({"calls":leaves.len(),"packed":packed,"prefetch":leaves.iter().all(|c|c.0.starts_with("learn_"))}));
             }
             self.observe_batch(s, leaves, &results);
+            if pause.is_none() {
+                self.progress.record(s, leaves, &mut results);
+            }
             if !packed {
                 // Follow a configured planner contract early. Do not create a
                 // delegation, alter permissions or inject the hint on replay.
