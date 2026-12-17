@@ -69,7 +69,7 @@ fn dom_evict_count(active_count: usize) -> usize {
     }
 }
 
-fn split_acp_tag(text: &str) -> (&str, &str) {
+pub(super) fn split_acp_tag(text: &str) -> (&str, &str) {
     // ACP tags the first text part before provider normalization.
     let tagged = text.split_once("] ").filter(|(tag, _)| {
         tag.strip_prefix("[m")

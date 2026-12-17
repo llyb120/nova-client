@@ -187,7 +187,9 @@ impl Survey {
                         if matches > best.0 { best = (matches, start+i); }
                         if best.0 == 6 { break; }
                     }
-                    if weight < 8 && mention == 0 && best.0 == 0 { continue; }
+                    // One incidental word or number (for example a day of
+                    // month) is not enough to keep an unrequested old passage.
+                    if weight < 8 && mention == 0 && best.0 < 2 { continue; }
                     let line = if end - start < 64 { start } else { start.max(best.1.saturating_sub(12)) };
                     let score = weight + mention + best.0;
                     hits.push((score, Place {

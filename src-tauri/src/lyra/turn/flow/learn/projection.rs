@@ -1,6 +1,7 @@
 //! Fold duplicate text only in the model's current prompt. Canonical history,
 //! UI receipts, tool payloads and script input always retain the full result.
 use super::*;
+use crate::lyra::history::split_acp_tag;
 use std::path::Path;
 
 type Evidence = BTreeMap<String, BTreeMap<usize, String>>;
@@ -120,7 +121,7 @@ impl State {
             if let (Some(path),Some(start)) = (msg["novaEvidence"]["path"].as_str(),msg["novaEvidence"]["line"].as_u64()) {
                 if msg["toolName"] == "read" {
                     if let Some(body) = msg["content"][0]["text"].as_str() {
-                        remember(&mut seen,path,start as usize,body);
+                        remember(&mut seen,path,start as usize,split_acp_tag(body).1);
                     }
                 }
                 continue;
@@ -136,10 +137,11 @@ impl State {
             };
             for part in msg["content"].as_array_mut().into_iter().flatten() {
                 let Some(text) = part["text"].as_str() else { continue };
-                if let Some((shorter,n)) = fold(text,cwd,path,&seen) {
-                    bytes += text.len()-shorter.len();
+                let (tag,body) = split_acp_tag(text);
+                if let Some((shorter,n)) = fold(body,cwd,path,&seen) {
+                    bytes += body.len()-shorter.len();
                     lines += n;
-                    part["text"] = json!(shorter);
+                    part["text"] = json!(format!("{tag}{shorter}"));
                 }
             }
         }
