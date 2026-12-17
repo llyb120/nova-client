@@ -52,7 +52,7 @@ pub(super) fn relative(cwd: &Path, raw: &str) -> Option<String> {
     supported(&path).then_some(path)
 }
 
-fn manifest(cwd: &Path, text: &str) -> Ranges {
+pub(super) fn manifest(cwd: &Path, text: &str) -> Ranges {
     let mut ranges = Ranges::new();
     let mut lines = text.lines();
     if !lines.by_ref().take(12).any(|l| l.starts_with("文件清单（")) { return ranges; }
@@ -74,7 +74,7 @@ pub(super) fn allowed(s: &Session) -> bool {
     s.tools.iter().any(|tool| tool.name == "read")
 }
 
-fn local(s: &Session, args: &Value) -> bool {
+pub(super) fn local(s: &Session, args: &Value) -> bool {
     if args.get("root").is_none() { return true; }
     let Some(root) = args["root"].as_str() else { return false };
     dunce::canonicalize(s.cwd.join(root)).is_ok_and(|p| Some(p) == dunce::canonicalize(&s.cwd).ok())

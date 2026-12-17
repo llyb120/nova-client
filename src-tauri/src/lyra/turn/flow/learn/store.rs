@@ -21,6 +21,8 @@ pub(super) struct Entry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Vec<String>>,
     pub program: Option<Program>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<trace::Rule>,
     pub verified: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<source::Place>,
@@ -65,7 +67,8 @@ impl Book {
             let mut matches = entries.iter().rev().filter(|e| e.template == request.template);
             if let Some(first) = matches.next() {
                 // Conflicting strategies for the same wording are never auto-selected.
-                let code = |e: &Entry| e.program.as_ref().map(|p| hash(&p.code));
+                let code = |e: &Entry| e.program.as_ref().map(|p| hash(&p.code))
+                    .or_else(|| e.trace.as_ref().map(|rule| hash(&json!(rule).to_string())));
                 let expected = code(first);
                 let unique = matches.all(|e| code(e) == expected);
                 return Some((first.clone(), unique && expected.is_some()));

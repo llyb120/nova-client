@@ -3,6 +3,7 @@
 pub(super) mod source;
 mod projection;
 mod store;
+mod trace;
 mod trial;
 
 use super::*;
@@ -95,6 +96,7 @@ pub(super) struct Lesson {
     reads: Option<Reads>,
     replaying: bool,
     survey: source::Survey,
+    trace: trace::Trace,
 }
 
 // Fuse consecutive single-step reads only when they cover the requested
@@ -107,17 +109,19 @@ struct Reads {
 
 impl Lesson {
     fn stop_reads(&mut self) {
-        if self.reads.take().is_some() { self.steps.push("read".into()); }
+        if self.reads.take().is_some() && self.steps.len() < 16 { self.steps.push("read".into()); }
     }
 
     pub(super) fn start(&mut self, code: &str, items: &Value, passive: bool) -> Trial {
         self.stop_reads();
+        self.trace.stop();
         self.replaying = self.replay.is_some();
         Trial::new(&self.task, code, items, passive, self.replay.take())
     }
 
     pub(super) fn failed(&mut self) {
         self.stop_reads();
+        self.trace.stop();
         self.invalid = true;
         self.recovered = false;
         self.survey.failed();
@@ -165,7 +169,8 @@ impl Lesson {
 
     // Never copy tool arguments, commands or observations into a task hint.
     // Keep the boundaries of successful batches across all tool families.
-    pub(super) fn group(&mut self, leaves: &[Call], results: &[Value]) {
+    pub(super) fn group(&mut self, s: &Session, leaves: &[Call], results: &[Value]) {
+        self.trace.observe(s, leaves, results);
         if self.groups.len() >= 8 { return; }
         let names: Vec<_> = leaves.iter().zip(results)
             .filter(|(leaf,result)| tool_succeeded(&leaf.1,result))
@@ -243,6 +248,8 @@ impl State {
         }).await else { return false };
         if !ready(s) { return false; }
         let mut lesson = Lesson {
+            trace: trace::Trace::new(s, &task, found.as_ref()
+                .filter(|(_, matched)| *matched).and_then(|(entry, _)| entry.trace.as_ref())),
             book, task, prior: None, replay: None, steps: vec![],
             candidate: None, output: None, invalid: false, recovered: false, reads: None, replaying: false,
             survey: source::Survey::default(), groups: vec![],
@@ -253,6 +260,10 @@ impl State {
         };
         let exact = lesson.task.key == entry.key;
         if matched { lesson.prior = Some(entry.id); }
+        if matched && entry.trace.is_some() {
+            self.lesson = Some(lesson);
+            return false;
+        }
         if exact && matched && !entry.places.is_empty() && source::allowed(s) {
             let cwd = s.cwd.clone();
             let places = entry.places;
@@ -367,14 +378,15 @@ impl State {
         if answer.trim().is_empty() { return; }
         // A corrected exploration may contribute verified source locations,
         // never a replayable script or a direct answer from a failed turn.
-        let places = if source::allowed(s) && lesson.candidate.is_none() && lesson.task.files.is_empty() {
+        let trace = lesson.trace.finish(lesson.invalid);
+        let places = if trace.is_none() && source::allowed(s) && lesson.candidate.is_none() && lesson.task.files.is_empty() {
             let cwd = s.cwd.clone();
             let summary = answer.clone();
             tokio::task::spawn_blocking(move || lesson.survey.finish(&cwd,&summary))
                 .await.unwrap_or_default()
         } else { Vec::new() };
         if !ready(s) || (lesson.invalid && !lesson.recovered) { return; }
-        if lesson.invalid || !places.is_empty() {
+        if lesson.invalid || !places.is_empty() || trace.is_some() {
             lesson.candidate = None;
             lesson.output = None;
         }
@@ -382,12 +394,13 @@ impl State {
         let recovered = lesson.invalid;
         let verified = lesson.output.and_then(|(proof, rendered)|
             (rendered == answer && answer.len() <= 8192).then_some(proof));
-        let bind = lesson.candidate.as_ref().is_some_and(|p| p.bind_files);
+        let bind = lesson.candidate.as_ref().is_some_and(|p| p.bind_files)
+            || trace.as_ref().is_some_and(trace::Rule::bind_files);
         let entry = Entry {
             id: uuid::Uuid::new_v4().to_string(), key: lesson.task.key,
             template: if bind { lesson.task.template } else { None },
             terms: lesson.task.terms, steps: lesson.steps, groups: lesson.groups,
-            program: lesson.candidate, verified, places,
+            program: lesson.candidate, verified, places, trace,
         };
         let saved = tokio::task::spawn_blocking(move || lesson.book.update(
             lesson.prior.as_deref(), Some(entry)

@@ -1580,6 +1580,12 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 record_agent_handoff(s, &report);
             }
             let _ = deliver_finished_bash(s, on_event).await;
+            if flow_enabled {
+                flow.advance(s, on_event).await;
+                if s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty() {
+                    continue;
+                }
+            }
             if s.context.should_compact(s.history.items()) {
                 compact(s, Trigger::Auto, on_event).await;
             }
