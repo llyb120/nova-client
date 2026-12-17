@@ -551,3 +551,89 @@ async fn learn_does_not_commit_partial_cancelled_or_interrupted_turns() {
         assert!(!dir.join("sessions/.flow-learn-v1").exists(),"{case}");
     }
 }
+
+fn model_calls(calls: Vec<Value>) -> Option<Vec<Value>> {
+    let list: Vec<_> = calls.iter().enumerate().map(|(i,a)| json!({
+        "index":i,"id":format!("request{i}"),"function":{"name":"flow","arguments":a.to_string()}
+    })).collect();
+    Some(vec![json!({"choices":[{"delta":{"tool_calls":list},"finish_reason":"tool_calls"}]})])
+}
+
+#[tokio::test]
+async fn six_independent_operations_in_one_provider_turn_preserve_order_and_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = session(root.path());
+    let mut calls = vec![];
+    for i in 0..5 {
+        let path = format!("{i}.txt");
+        std::fs::write(root.path().join(&path),format!("content-{i}")).unwrap();
+        calls.push(json!({"action":"call","tool":"read","args":{"path":path}}));
+    }
+    calls.insert(4,json!({"action":"call","tool":"bash","args":{"command":"echo hello"}}));
+    let (url,requests) = capturing_server(vec![model_calls(calls),text_reply("done")]).await;
+    s.model.model.base_url = url;
+    let mut groups = vec![];
+    let out = run_turn(&mut s,Some(user_message("inspect",&[])), &mut |e| {
+        if let TurnEvent::ToolParallel { ids } = e { groups.push(ids.len()); }
+    }).await;
+    assert!(out.error.is_none(),"{out:?}");
+    assert_eq!(groups,vec![4]);
+    let rows: Vec<_> = s.history.items().iter().filter(|m|m["role"]=="toolResult").collect();
+    assert_eq!(rows.len(),6);
+    for (i,row) in rows.iter().enumerate() {
+        assert_eq!(row["toolCallId"],format!("request{i}"));
+        assert_eq!(row["isError"],false,"{row}");
+    }
+    assert!(text_content(&rows[5]["content"]).contains("content-4"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(),2);
+    let req: Value = serde_json::from_str(&requests[1]).unwrap();
+    assert_eq!(req["messages"].as_array().unwrap().iter().filter(|m|m["role"]=="tool").count(),6);
+}
+
+#[tokio::test]
+async fn batch_handles_single_call_clients_and_preflights_every_leaf() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"),"one\ntwo\nthree").unwrap();
+    let mut s = session(root.path());
+    let mut state = State::default();
+    let request = json!({"action":"batch","calls":[
+        {"tool":"read","args":{"path":"a.txt","limit":1}},
+        {"tool":"read","args":{"path":"a.txt","offset":3}}
+    ]});
+    let result = invoke(&mut state,&mut s,request.clone()).await;
+    assert_eq!(result["isError"],false,"{result}");
+    assert_eq!(body(&result)["results"][1]["text"],"3|three");
+    let mut rejected = request.clone();
+    rejected["calls"][1]["args"]["_hostApprovedConfirmed"] = json!(true);
+    assert_eq!(invoke(&mut state,&mut s,rejected).await["isError"],true);
+    let mut invalid = [
+        ("one".into(),"flow".into(),json!({"action":"call","tool":"write","args":{"path":"bad","content":"bad"}})),
+        ("two".into(),"flow".into(),request.clone()),
+    ];
+    let (results,_) = state.dispatch(&mut s,&mut invalid,&mut |_|{}).await;
+    assert_eq!(results.len(),2);
+    assert!(results.iter().all(|v|v["isError"]==true));
+    assert!(!root.path().join("bad").exists());
+    s.max_tool_rounds = Some(1);
+    assert_eq!(invoke(&mut state,&mut s,request).await["isError"],true);
+    invalid[1].2 = invalid[0].2.clone();
+    let (results,_) = state.dispatch(&mut s,&mut invalid,&mut |_|{}).await;
+    assert!(results.iter().all(|v|v["isError"]==true));
+    assert!(!root.path().join("bad").exists());
+}
+
+#[tokio::test]
+async fn failed_read_keeps_independent_reads_and_prevents_a_following_write() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a"),"ok").unwrap();
+    let mut s = session(root.path());
+    let mut calls = [
+        ("one".into(),"flow".into(),json!({"action":"call","tool":"read","args":{"path":"missing"}})),
+        ("two".into(),"flow".into(),json!({"action":"call","tool":"read","args":{"path":"a"}})),
+        ("three".into(),"flow".into(),json!({"action":"call","tool":"write","args":{"path":"bad","content":"bad"}})),
+    ];
+    let (results,_) = State::default().dispatch(&mut s,&mut calls,&mut |_|{}).await;
+    assert_eq!(results.iter().map(|v|v["isError"]==true).collect::<Vec<_>>(),vec![true,false,true]);
+    assert!(!root.path().join("bad").exists());
+}

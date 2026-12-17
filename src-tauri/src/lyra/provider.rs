@@ -1899,7 +1899,7 @@ fn responses_body(
         body["parallel_tool_calls"] = json!(true);
     }
     if tools.len() == 1 && tools[0].name == "flow" {
-        body["parallel_tool_calls"] = json!(false);
+        body["parallel_tool_calls"] = json!(tools[0].parameters["properties"].get("calls").is_some());
     }
     body
 }
@@ -4893,6 +4893,18 @@ mod tests {
         );
         assert_eq!(out[3]["role"], "tool");
         assert_eq!(out[3]["content"], "文件内容");
+    }
+
+    #[test]
+    fn responses_allows_multiple_flow_calls_only_for_unbounded_sessions() {
+        let model = test_model("openai-responses");
+        for bounded in [false, true] {
+            let mut tools = crate::lyra::tools::tool_set(false, false, false);
+            crate::lyra::turn::flow::enable(&mut tools, bounded, false);
+            let visible = crate::lyra::turn::flow::visible(&tools);
+            let body = responses_body(&model, "sys", &[], visible, None, None);
+            assert_eq!(body["parallel_tool_calls"], !bounded);
+        }
     }
 
     #[test]

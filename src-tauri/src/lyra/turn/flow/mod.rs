@@ -47,6 +47,10 @@ pub(crate) fn refresh(tools: &mut [Tool]) {
         "type":"string", "enum":names,
         "description":format!("call / describe 选择能力，括号列出必填参数。{}", signatures.join(" "))
     });
+    if let Some(calls) = props.get_mut("calls") {
+        let batch: Vec<_> = ["read","bash"].into_iter().filter(|n| names.contains(n)).collect();
+        calls["items"]["properties"]["tool"]["enum"] = json!(batch);
+    }
     if let Some(allow) = props.get_mut("allow") {
         let effects: Vec<_> = ["bash","edit","write","browser_act","browser_tabs","browser_eval","run_steps"]
             .into_iter().filter(|name| names.contains(name)).collect();
@@ -61,12 +65,16 @@ pub(crate) fn refresh(tools: &mut [Tool]) {
 pub(crate) fn enable(tools: &mut Vec<Tool>, bounded: bool, read_only: bool) {
     let mut flow = Tool {
         name: "flow",
-        description: "单步、截图或特殊能力用 action=call，tool 和 args 指定工具及参数。未知参数先 describe。连续工作用 run，对 items 每项执行同一段 JS 异步函数体，默认 [null]。变量 item,index。逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 后 return 精简结果。await decide('同类问题',证据) 挂起并合并，下一次传 token 和 answers:{问题:答案} 恢复。多项和保存的脚本仅限 read、browser_view、browser_tabs(list)、list_windows、get_window_state。单项额外工具须列入 allow。无 Node/网络。".into(),
+        description: "独立工作同轮发多个 action=call，tool 和 args 指定能力与参数。单请求合批用 action=batch 和 calls。未知参数先 describe。连续工作用 run，对 items 每项执行同一段 JS 异步函数体，默认 [null]。变量 item,index。逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 后 return 精简结果。await decide('同类问题',证据) 挂起并合并，下一次传 token 和 answers:{问题:答案} 恢复。多项和保存的脚本仅限 read、browser_view、browser_tabs(list)、list_windows、get_window_state。单项额外工具须列入 allow。无 Node/网络。".into(),
         parameters: json!({
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["run","resume","cancel","list","call","describe"]},
+                "action":{"type":"string","enum":["call","batch","describe","run","resume","cancel","list"]},
                 "args":{"type":"object","additionalProperties":true,"description":"call 的原生参数对象"},
+                "calls":{"type":"array","minItems":1,"maxItems":32,
+                    "description":"batch 专用。独立任务一次列齐，如 [{\"tool\":\"read\",\"args\":{\"path\":\"src/a.rs\",\"offset\":1,\"limit\":60}}]",
+                    "items":{"type":"object","required":["tool","args"],"additionalProperties":false,
+                        "properties":{"tool":{"type":"string"},"args":{"type":"object","additionalProperties":true}}}},
                 "code":{"type":"string","description":"例 const r=await call('read',{path:item}); return r.ok?r.text.slice(0,100):await decide('缺少文件',item)"},
                 "items":{"type":"array","maxItems":MAX_CALLS,"minItems":1,"items":{}},
                 "allow":{"type":"array","items":{"type":"string"}},
@@ -86,7 +94,7 @@ pub(crate) fn enable(tools: &mut Vec<Tool>, bounded: bool, read_only: bool) {
         props["action"]["enum"] = json!(["call","describe"]);
     } else if read_only {
         props.as_object_mut().unwrap().remove("allow");
-        flow.description = "只读 Flow。用 call 或 describe 选择 tool 和参数 args。批量读取用 run 对 items 每项执行 JS 异步函数体，逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 并 return 摘要。用 await decide(key,证据) 合并提问，传 token 和 answers 恢复。".into();
+        flow.description = "只读 Flow。独立任务同轮多次 call 或一次 batch。用 describe 查询参数。批量读取用 run 对 items 每项执行 JS 异步函数体，逐个 await call('read',{path:item}) 得 {ok,text,details}，检查 ok 并 return 摘要。用 await decide(key,证据) 合并提问，传 token 和 answers 恢复。".into();
     }
     tools.push(flow);
     refresh(tools);
