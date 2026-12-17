@@ -227,3 +227,56 @@ async fn lone_active_foreground_command_can_finish_across_normal_yield() {
     assert!(tools::pending_bash_all(&s.session_id).is_empty());
     assert!(powershell::CAPTURE.try_with(|_| ()).is_err());
 }
+
+#[tokio::test]
+async fn verified_content_in_a_mixed_query_teaches_only_the_read_relation() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c", "d"] {
+        std::fs::write(
+            root.path().join(format!("{name}.txt")),
+            format!("needle\nproof-{name}"),
+        )
+        .unwrap();
+    }
+    for (cold, pair, question) in [
+        (true, ["a", "b"], "核对前期资料"),
+        (false, ["c", "d"], "整理后续数据"),
+    ] {
+        let mut s = learning_session(root.path());
+        s.shell.as_mut().unwrap().kind = crate::lyra::prompt::ShellKind::PowerShell;
+        let mut state = State::default();
+        assert!(!begin(&mut state, &mut s, question).await);
+        let cmd = (
+            "s".into(),
+            "bash".into(),
+            json!({"command":"rg -n needle ."}),
+        );
+        let text = format!("{}.txt:1:needle\n{}.txt:1:needle", pair[0], pair[1]);
+        state.observe_batch(&s, &[cmd], &[receipt(&text, Value::Null)]);
+        state.advance(&mut s, &mut |_| {}).await;
+        if cold {
+            assert!(!s.history.items().iter().any(|m| m["toolName"] == "flow"));
+            let cmd = (
+                "s".into(),
+                "bash".into(),
+                json!({"command":"Get-Content a.txt; git status --short"}),
+            );
+            let text = "needle\nproof-a\n";
+            state.observe_batch(
+                &s,
+                &[cmd],
+                &[receipt(text, json!([[text.len(), 0], [text.len(), 0]]))],
+            );
+            state.advance(&mut s, &mut |_| {}).await;
+        }
+        let run = s.history.items().last().unwrap();
+        assert_eq!(run["details"]["trace"]["replay"], !cold);
+        assert_eq!(run["details"]["calls"], if cold { 1 } else { 2 });
+        let body = text_content(&run["content"]);
+        assert!(body.contains(&format!("proof-{}", pair[1])));
+        assert!(!body.contains("proof-a"));
+        if cold {
+            teach(&mut state, &mut s, "已核对").await;
+        }
+    }
+}

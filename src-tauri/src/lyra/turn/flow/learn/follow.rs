@@ -285,7 +285,8 @@ impl Follow {
                 return;
             }
         }
-        let Some(roots) = search::numbered_roots(&json!({"command":cmd}), ps, cwd) else {
+        let args = json!({"command":cmd});
+        let Some(roots) = search::numbered_roots(&args, ps, cwd) else {
             return;
         };
         let rows: Vec<_> = text
@@ -295,7 +296,7 @@ impl Follow {
             .collect();
         let count = rows.iter().map(|r| &r.0).collect::<BTreeSet<_>>().len();
         let focused = if count > MAX_FILES {
-            let keys = search::pattern(cmd).unwrap_or_default();
+            let keys = search::pattern(&args, ps, cwd).unwrap_or_default();
             let mut files = self.links.focus(keys, &rows, &self.seen);
             files.retain(|p| {
                 rows.iter().any(|(path, n, _)| {

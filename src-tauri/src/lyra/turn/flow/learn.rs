@@ -414,7 +414,11 @@ impl State {
             tokio::task::spawn_blocking(move || lesson.survey.finish(&cwd,&summary))
                 .await.unwrap_or_default()
         } else { Vec::new() };
-        if !ready(s) || (lesson.invalid && !lesson.recovered) { return; }
+        if !ready(s) { return; }
+        if lesson.invalid && !lesson.recovered {
+            monitor::metric("flow_learn",json!({"kind":"skip","saved":false,"reason":"unrecovered"}));
+            return;
+        }
         if lesson.invalid || !places.is_empty() || trace.is_some() {
             lesson.candidate = None;
             lesson.output = None;

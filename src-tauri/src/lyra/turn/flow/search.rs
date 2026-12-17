@@ -211,6 +211,23 @@ pub(super) fn numbered_roots(args: &Value, ps: bool, cwd: &Path) -> Option<Vec<S
     roots(scan(cmd, ps)?, cmd.starts_with("grep "))
 }
 
+// Extract only the search pattern, never flags, glob values or operands.
+// Used to narrow a broad result using terms from previous native reads.
+pub(super) fn pattern<'a>(args: &'a Value, ps: bool, cwd: &Path) -> Option<&'a str> {
+    let cmd = query(args,ps,cwd)?;
+    let (_,mut rest)=cmd.split_once(' ')?;
+    let mut skip=false;
+    loop {
+        rest=rest.trim_start();
+        let arg=ARG.find(rest)?;
+        let word=arg.as_str().trim().trim_matches(['"', '\'']);
+        rest=&rest[arg.end()..];
+        if skip { skip=false; continue; }
+        if !word.starts_with('-') { return Some(word); }
+        skip=matches!(word,"-t"|"--type"|"-g"|"--glob");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +263,7 @@ mod queries {
         ] {
             let args=json!({"command":cmd});
             assert_eq!(numbered_roots(&args,true,cwd),Some(vec!["lib/format".to_owned()]));
+            assert!(matches!(pattern(&args,true,cwd),Some("func Render|type Document" | "item")));
             assert!(observation(&args,true,cwd));
             assert!(!independent(&args,true));
         }
@@ -279,21 +297,5 @@ mod queries {
         ] {
             assert!(!observation(&json!({"command":cmd}),true,cwd),"{cmd}");
         }
-    }
-}
-
-// Extract only the search pattern, never flags, glob values or operands.
-// Used to narrow a broad result using terms from previous native reads.
-pub(super) fn pattern(cmd:&str) -> Option<&str> {
-    let (_,mut rest)=cmd.split_once(' ')?;
-    let mut skip=false;
-    loop {
-        rest=rest.trim_start();
-        let arg=ARG.find(rest)?;
-        let word=arg.as_str().trim().trim_matches(['"', '\'']);
-        rest=&rest[arg.end()..];
-        if skip { skip=false; continue; }
-        if !word.starts_with('-') { return Some(word); }
-        skip=matches!(word,"-t"|"--type"|"-g"|"--glob");
     }
 }

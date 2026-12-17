@@ -53,6 +53,10 @@ struct Snapshot {
     multi: usize,
     scripts: usize,
     automatic: u64,
+    continuations: u64,
+    incomplete: u64,
+    sections: u64,
+    checkpoints: u64,
     failed: usize,
     skipped: usize,
     folded: u64,
@@ -136,6 +140,9 @@ impl Snapshot {
                 if let Some(r) = self.rows.front_mut() { r.parallel = r.parallel.max(ids.len()); }
             }
             TurnEvent::ToolEnd { id, outcome } => {
+                if let Some(parts) = outcome["details"]["flowSections"].as_array() {
+                    self.sections += parts.len() as u64;
+                }
                 let status = if outcome["details"]["flowSkipped"] == true {
                     self.skipped += 1;
                     match outcome["details"]["flowReason"].as_str() {
@@ -196,6 +203,7 @@ pub(super) fn metric(kind: &str, data: Value) {
     update(|s| {
         let n = |k: &str| data[k].as_u64().unwrap_or(0);
         match kind {
+            "flow_checkpoint" => s.checkpoints += 1,
             "flow_dispatch" => { s.batches += 1; if n("calls") > 1 { s.multi += 1; } }
             "flow_foreground" => {
                 s.phase = if data["worker"] == "planner" { "planning" } else { "verifying" };
@@ -206,6 +214,7 @@ pub(super) fn metric(kind: &str, data: Value) {
             "flow_chain" => s.chained += 1,
             "flow_decide" => { s.decisions += n("groups"); s.reused += n("reused"); }
             "flow_reuse" => s.reuse = if data["kind"]=="script" { "script" } else { "hint" },
+            "flow_learn" if data["reason"]=="unrecovered" => s.learn = "unrecovered",
             "flow_learn" if data["kind"]=="evidence" => s.reuse = "prefetch",
             "flow_learn" if data["saved"]==true && data["followSearch"].is_boolean() => {
                 s.learn = if data["followSearch"]==true { "follow" } else { "cooldown" };
@@ -219,6 +228,10 @@ pub(super) fn metric(kind: &str, data: Value) {
                 }
             },
             "flow_trace" if data["stage"]=="execute" => {
+                if n("automatic") > 0 {
+                    s.continuations += 1;
+                    if data["ok"] != true { s.incomplete += 1; }
+                }
                 s.automatic += n("automatic");
                 if data["replay"]==true && data["ok"]==true { s.reuse = "trace"; }
                 s.trace = if data["ok"] != true { "partial" } else if data["replay"]==true { "replay" }

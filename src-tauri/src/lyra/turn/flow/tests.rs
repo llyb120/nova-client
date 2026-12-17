@@ -1009,6 +1009,8 @@ async fn flow_inspector_tracks_rounds_without_recording_arguments_or_legacy_requ
         assert_eq!(view["batches"],1);
         assert_eq!(view["multi"],1);
         assert_eq!(view["failed"],1);
+        assert_eq!(view["continuations"],0);
+        assert_eq!(view["learn"],"unrecovered");
         assert_eq!(view["rows"][1]["parallel"],2);
         assert_eq!(view["rows"][1]["calls"][1]["status"],"failed");
         assert!(!view.to_string().contains("private-"));
