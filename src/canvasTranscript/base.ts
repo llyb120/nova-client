@@ -3,7 +3,7 @@
  * 热路径只做一次 drawImage。颜色从 CSS 变量解析，与 DOM 版主题（深/浅色）一致。
  */
 
-import { paintStarMap } from "./starMap";
+import { paintStarMap, type SkyFrame } from "./starMap";
 
 /** 星图背景低频更新间隔；恒星位移很小，30 秒步进不会产生可见跳动。 */
 export const STAR_MAP_UPDATE_MS = 30_000;
@@ -13,14 +13,13 @@ export function backdropPixelRatio(width: number, height: number): number {
   return Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(4_000_000 / Math.max(1, width * height)));
 }
 
-const SKY_BUCKET_MS = 30_000;
-
 export interface BackdropTheme {
   bg: string;
   glowAccent: string;
   glowCyan: string;
   glowCorner: string;
   gridDot: string;
+  atlas?: boolean;
 }
 
 /** 从 CSS 变量读取背景主题，与 DOM 版主题（深/浅色）一致；星图仅暗色主题绘制。 */
@@ -36,7 +35,12 @@ export function readBackdropTheme(): BackdropTheme {
   };
 }
 
-const backdropCache = new Map<string, HTMLCanvasElement>();
+// 位图和悬停坐标必须原子更新。切到下一个时间桶时，空闲回调完成前二者都沿用上一帧。
+interface BackdropFrame {
+  surface: HTMLCanvasElement;
+  sky?: SkyFrame;
+}
+const backdropCache = new Map<string, BackdropFrame>();
 const pendingBackdrops = new Set<string>();
 
 type IdleWindow = Window & {
@@ -57,24 +61,24 @@ function backdropBytes(surface: HTMLCanvasElement): number {
 /** Map 保持插入序，从头删就是最旧的那张；至少留一张，避免新旧交替时空窗重建。 */
 function trimBackdropCache(): void {
   let bytes = 0;
-  for (const surface of backdropCache.values()) bytes += backdropBytes(surface);
+  for (const { surface } of backdropCache.values()) bytes += backdropBytes(surface);
   while (
     backdropCache.size > 1 &&
     (bytes > BACKDROP_CACHE_MAX_BYTES || backdropCache.size > BACKDROP_CACHE_MAX_ENTRIES)
   ) {
     const oldestKey = backdropCache.keys().next().value!;
-    bytes -= backdropBytes(backdropCache.get(oldestKey)!);
+    bytes -= backdropBytes(backdropCache.get(oldestKey)!.surface);
     backdropCache.delete(oldestKey);
   }
 }
 
-function cacheBackdrop(groupKey: string, key: string, surface: HTMLCanvasElement): void {
+function cacheBackdrop(groupKey: string, key: string, frame: BackdropFrame): void {
   // 每个尺寸/主题只保留最新恒星时桶，避免旧桶占满小缓存后规律性 miss。
   for (const cachedKey of backdropCache.keys()) {
     if (cachedKey.startsWith(`${groupKey}|`) && cachedKey !== key) backdropCache.delete(cachedKey);
   }
   if (backdropCache.has(key)) backdropCache.delete(key);
-  backdropCache.set(key, surface);
+  backdropCache.set(key, frame);
   trimBackdropCache();
 }
 
@@ -119,6 +123,7 @@ function createBackdrop(
   radialEllipse(width * 0.86, height * -0.1, 780, 460, theme.glowCyan, 0.7);
   radialEllipse(width * 1.04, height * 1.12, 820, 560, theme.glowCorner, 0.72);
 
+  if (theme.gridDot === "transparent") return surface;
   bg.fillStyle = theme.gridDot;
   const dot = 1 / dpr;
   for (let y = 0; y < height; y += 26) {
@@ -136,12 +141,12 @@ function createCompleteBackdrop(
   dpr: number,
   theme: BackdropTheme,
   now: number,
-): HTMLCanvasElement {
+): BackdropFrame {
   const surface = createBackdrop(width, height, pixelW, pixelH, dpr, theme);
   const surfaceCtx = surface.getContext("2d", { alpha: false })!;
   surfaceCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  paintStarMap(surfaceCtx, width, height, theme, now);
-  return surface;
+  const sky = paintStarMap(surfaceCtx, width, height, theme, now);
+  return { surface, sky };
 }
 
 /**
@@ -155,22 +160,23 @@ export function resolveCanvasBackdropSurface(
   now = Date.now(),
   onReady?: () => void,
   canBuild: () => boolean = () => true,
-): { surface: HTMLCanvasElement; pixelW: number; pixelH: number; dpr: number } {
+): BackdropFrame & { pixelW: number; pixelH: number; dpr: number } {
   const dpr = backdropPixelRatio(width, height);
   const pixelW = Math.max(1, Math.round(width * dpr));
   const pixelH = Math.max(1, Math.round(height * dpr));
-  const themeKey = [theme.bg, theme.glowAccent, theme.glowCyan, theme.glowCorner, theme.gridDot].join("|");
-  const groupKey = [pixelW, pixelH, themeKey].join("|");
-  const bucket = Math.floor(now / SKY_BUCKET_MS);
+  const themeKey = [theme.bg, theme.glowAccent, theme.glowCyan, theme.glowCorner, theme.gridDot, theme.atlas].join("|");
+  // 大屏受像素上限约束，不同逻辑尺寸可能共用同一像素尺寸，星位必须与悬停坐标一致。
+  const groupKey = [width, height, pixelW, pixelH, themeKey].join("|");
+  const bucket = Math.floor(now / STAR_MAP_UPDATE_MS);
   const key = `${groupKey}|${bucket}`;
-  let surface = backdropCache.get(key);
-  if (!surface) {
+  let frame = backdropCache.get(key);
+  if (!frame) {
     const previous = [...backdropCache.entries()].find(([cachedKey]) => cachedKey.startsWith(`${groupKey}|`))?.[1];
     if (!previous) {
-      surface = createCompleteBackdrop(width, height, pixelW, pixelH, dpr, theme, now);
-      cacheBackdrop(groupKey, key, surface);
+      frame = createCompleteBackdrop(width, height, pixelW, pixelH, dpr, theme, now);
+      cacheBackdrop(groupKey, key, frame);
     } else {
-      surface = previous;
+      frame = previous;
       if (!pendingBackdrops.has(key)) {
         pendingBackdrops.add(key);
         const build = () => {
@@ -189,7 +195,7 @@ export function resolveCanvasBackdropSurface(
       }
     }
   }
-  return { surface, pixelW, pixelH, dpr };
+  return { ...frame, pixelW, pixelH, dpr };
 }
 
 /**

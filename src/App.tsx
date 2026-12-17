@@ -328,7 +328,7 @@ export default function App() {
       }}
     >
       {/* 全局星野：整扇窗口一张画布，压在应用层之下，暗色主题才出银河 */}
-      <SkyBackdrop />
+      <SkyBackdrop atlas={state.view === "home" && !state.currentId} />
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
 
       <div class="app-workbench">

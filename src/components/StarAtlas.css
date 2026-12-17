@@ -1,0 +1,247 @@
+/* 星图的冷色墨底和暖色黄铜刻线仅用于经典深色，避免影响继承 :root 的其他系列。 */
+:root[data-theme="ink-dark"] {
+  --atlas-brass: #dec390;
+  --bg: #080f1a;
+  --bg-sidebar: #0c1320;
+  --bg-panel: #121e2e;
+  --bg-float: #172435;
+  --bg-input: #0d1725;
+  --bg-hover: rgba(160,193,224,.09);
+  --bg-active: rgba(156,196,234,.15);
+  --border: rgba(177,203,232,.12);
+  --border-light: rgba(177,203,232,.2);
+  --border-strong: rgba(188,214,243,.32);
+  --text: #f0f3f7;
+  --text-dim: #cdd7e2;
+  --text-muted: #a0b1c5;
+  --text-faint: #8597ac;
+  --accent: #a7c9ed;
+  --accent-dim: rgba(147,191,228,.14);
+  --accent-2: #537dac;
+  --grid-dot: transparent;
+  --canvas-glow-accent: rgba(88,138,178,.18);
+  --canvas-glow-cyan: rgba(54,113,132,.09);
+  --canvas-glow-corner: rgba(65,119,154,.15);
+  --sidebar-veil: rgba(11,18,30,.84);
+  --panel-veil: rgba(14,23,36,.92);
+  --composer-veil: rgba(15,26,41,.94);
+  --card-surface: rgba(18,31,47,.76);
+  --card-surface-hover: rgba(27,44,63,.93);
+  --bubble-bg: linear-gradient(120deg, #20344cde, #17293dcc);
+  --bubble-border: #a1c0e147;
+}
+
+:root[data-theme="ink-dark"] .sky-backdrop { opacity: .46; }
+:root[data-theme="ink-dark"] .sky-backdrop[data-atlas] { opacity: 1; }
+:root[data-theme="ink-dark"] .home {
+  padding-top: max(68px, 5vh);
+  isolation: isolate;
+}
+
+.atlas-intro {
+  position: relative;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 6px;
+  color: var(--atlas-brass);
+}
+.atlas-intro h1 { width: min(100%, 53vh, 470px); }
+.atlas-intro h1 svg { display: block; width: 100%; }
+.atlas-intro p {
+  font: 15px/1.5 "Songti SC", "STSong", "Noto Serif CJK SC", "SimSun", serif;
+  letter-spacing: .28em;
+  text-indent: 1em;
+  color: #c5d0db;
+}
+.atlas-intro .home-theme-picker {
+  z-index: 1;
+  position: fixed;
+  right: 24px;
+  top: 62px;
+  background: #0d1724cc;
+  border-color: var(--border-light);
+}
+.atlas-intro .home-theme-picker button[aria-pressed=true] {
+  background: #d8bc821b;
+  box-shadow: inset 0 0 0 1px #d7b98c55;
+  color: #f2d9aa;
+}
+
+:root[data-theme="ink-dark"] :is(.home-composer, .chat-foot .composer) {
+  background: linear-gradient(124deg, #142235f5, #0e1929f5 64%, #101c2cf5);
+  border-color: #91b0ce50;
+  box-shadow: inset 0 1px #d4e9ff0d, 0 14px 44px #02070e5c;
+}
+:root[data-theme="ink-dark"] :is(.home-composer, .chat-foot .composer):focus-within {
+  border-color: #dcc19094;
+  box-shadow: 0 0 0 3px #dabe8809, 0 14px 44px #02070e65;
+}
+:root[data-theme="ink-dark"] .composer-input { caret-color: var(--atlas-brass); }
+:root[data-theme="ink-dark"] .composer-btn.send:enabled {
+  background: linear-gradient(135deg, #ffebbd, #c9a970);
+  color: #111b28;
+  box-shadow: inset 0 1px #fff7df88, 0 3px 12px #04080f66;
+}
+:root[data-theme="ink-dark"] .recent {
+  background: #09111ee8;
+  box-shadow: 0 0 28px 12px #09111ee8;
+  border-radius: 10px;
+}
+:root[data-theme="ink-dark"] .recent-label::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--atlas-brass);
+  transform: rotate(45deg);
+  margin-inline: 2px;
+}
+:root[data-theme="ink-dark"] .recent-count { background: none; padding: 0; color: var(--atlas-brass); }
+:root[data-theme="ink-dark"] .recent-item {
+  border: 1px solid var(--border);
+  box-shadow: none;
+}
+:root[data-theme="ink-dark"] .recent-item:hover { border-color: #d4b88180; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .atlas-pole { animation: atlas-pulse 5.5s ease-in-out infinite; }
+  .atlas-outline { animation: atlas-reveal .22s ease-out; }
+  @keyframes atlas-reveal { from { opacity: 0; } }
+  @keyframes atlas-pulse { 50% { opacity: .57; } }
+}
+@media (max-height: 740px) {
+  :root[data-theme="ink-dark"] .home { padding-block: 58px 16px; }
+  .atlas-intro .home-theme-picker { top: 54px; right: 16px; }
+  .atlas-intro { margin-bottom: 0; gap: 4px; }
+  .atlas-intro h1 { width: min(100%, 43vh); }
+  .atlas-intro p { font-size: 13px; }
+}
+@media (max-height: 600px) {
+  .atlas-intro p { display: none; }
+}
+
+@media (min-width: 860px) and (max-height: 710px) {
+  :root[data-theme="ink-dark"] .recent-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 590px) and (max-width: 760px) {
+  :root[data-theme="ink-dark"] .recent-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* 文字的遮光跟随标题，进入观星后整幅天空原位露出。 */
+.atlas-intro::before {
+  content: "";
+  position: absolute;
+  inset: -50% 5% -62%;
+  background: radial-gradient(ellipse, #08101dfc 18%, #09101ee6 39%, transparent 72%);
+  pointer-events: none;
+  z-index: -1;
+}
+.atlas-view {
+  position: absolute;
+  inset: 0;
+  color: var(--atlas-brass);
+}
+.atlas-view.is-open ~ .home-center {
+  visibility: hidden;
+  pointer-events: none;
+}
+.atlas-field {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at center, #09122177 0%, #0a132127 43%, transparent 71%);
+}
+.atlas-view.is-open .atlas-field { background: transparent; }
+.atlas-toggle {
+  position: absolute;
+  top: 18px;
+  left: 24px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 14px;
+  gap: 8px;
+  border-radius: 18px;
+  border: 1px solid #d9bc8340;
+  background: #0b1421df;
+  color: #e4cea6;
+  font-size: 12px;
+}
+.atlas-toggle:hover { border-color: #d9bc8399; background: #192333; }
+.atlas-toggle time {
+  padding-left: 10px;
+  margin-left: 2px;
+  border-left: 1px solid #d9bc8340;
+  font: 11px var(--mono);
+  color: var(--text-dim);
+}
+.atlas-coordinates {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  white-space: nowrap;
+  padding: 10px 18px;
+  border-radius: 24px;
+  background: #07101de6;
+  border: 1px solid var(--border);
+  color: #b3c2d4;
+  font: 11px var(--mono);
+  pointer-events: none;
+}
+.atlas-coordinates span:first-child {
+  font: 13px "Songti SC", "Noto Serif CJK SC", "SimSun", serif;
+  letter-spacing: 2px;
+  color: var(--atlas-brass);
+}
+.atlas-outline {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: .85;
+}
+.atlas-target {
+  position: fixed;
+  pointer-events: none;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--atlas-brass);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 15px #f1ca7635;
+}
+.atlas-caption {
+  position: absolute;
+  left: 30px;
+  transform: translateY(calc(11px - 50%));
+  padding: 4px 8px;
+  background: #07101de8;
+  border-radius: 5px;
+  font: 14px/1.5 "Songti SC", "Noto Serif CJK SC", "SimSun", serif;
+  color: #ffe5b2;
+  letter-spacing: .1em;
+  white-space: nowrap;
+}
+.atlas-caption.on-left { right: 30px; left: auto; }
+.atlas-caption small {
+  color: #afc0d6;
+  letter-spacing: normal;
+  font: 11px var(--mono);
+  margin-left: 9px;
+}
+.is-window-resizing .atlas-target { display: none; }
+@media (max-height: 740px) {
+  .atlas-toggle { top: 10px; left: 16px; height: 33px; }
+}
+@media (max-width: 600px) {
+  .atlas-toggle { left: 12px; padding-inline: 9px; gap: 3px; }
+  .atlas-toggle time, .atlas-coordinates span:last-child { display: none; }
+  .atlas-coordinates { gap: 10px; }
+}

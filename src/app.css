@@ -118,8 +118,7 @@
 
 /* ===== 深色：曜石星穹（Crisp Obsidian Star Chart） =====
    纯净深邃星曜基底 + 清亮星蓝点缀 + 精密观测仪面层（无整块模糊滤镜，保证 Windows 文字锐利不发虚）。 */
-:root,
-:root[data-theme="ink-dark"] {
+:root {
   color-scheme: dark;
   --bg: #12151b;
   --bg-sidebar: #131720;
@@ -6646,12 +6645,6 @@ button {
   letter-spacing: -0.034em;
   color: var(--text);
   line-height: 1.22;
-}
-:root[data-theme="ink-dark"] .home-title {
-  background: linear-gradient(180deg, #ffffff 0%, #dce5f7 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
 }
 :root[data-theme="rainbow"] .home-title {
   background: linear-gradient(108deg, #151c2c 0%, #3454d1 46%, #704cf2 76%, #0a8ba8 100%);
