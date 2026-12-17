@@ -316,3 +316,55 @@ async fn numbered_search_expands_only_current_verified_in_scope_hits_and_never_r
     assert_eq!(runs[0]["details"]["calls"],2);
     assert_eq!(runs[0]["details"]["trace"]["source"],"follow");
 }
+
+#[tokio::test]
+async fn foreground_script_delivers_last_job_before_sampling_again() {
+    // Keep the second command alive until the host waiter starts. A status-only
+    // model response is necessary on the legacy path and avoidable with Flow.
+    for enabled in [true,false] {
+        let root=tempfile::tempdir().unwrap();
+        let dir=root.path();
+        let mut s=if enabled {learning_session(dir)} else {legacy(dir)};
+        let tid=uuid::Uuid::new_v4().to_string();
+        s.nova_thread_id=Some(tid.clone());
+        let gate=match s.shell.as_ref().unwrap().kind {
+            crate::lyra::prompt::ShellKind::Bash =>
+                "while [ ! -f release ]; do sleep 0.05; done; echo finished-once",
+            crate::lyra::prompt::ShellKind::PowerShell =>
+                "while (!(Test-Path release)) { Start-Sleep -Milliseconds 50 }; Write-Output finished-once",
+        };
+        let mut first=true;
+        let (url,bodies)=crate::lyra::turn::tests::responding_server(5,move |raw| {
+            if std::mem::take(&mut first) {
+                return model_calls(vec![
+                    json!({"tool":"bash","args":{"command":"echo checked"}}),
+                    json!({"tool":"bash","args":{"command":gate,"timeout":30}}),
+                ]);
+            }
+            if raw.contains("[后台命令交付]") {text_reply("done")} else {text_reply("waiting")}
+        }).await;
+        s.model.model.base_url=url;
+        let mut starts=0;
+        let out=run_turn(&mut s,Some(user_message("verify the result",&[])),&mut |event| {
+            match event {
+                TurnEvent::Waiting(Some(_)) => std::fs::write(dir.join("release"),"ok").unwrap(),
+                TurnEvent::ToolStart { .. } => starts+=1,
+                _=>{}
+            }
+        }).await;
+        assert!(out.error.is_none(),"{out:?}");
+        assert_eq!(starts,2);
+        let sent=bodies.lock().unwrap();
+        assert_eq!(sent.len(),if enabled {2} else {3});
+        assert!(sent.last().unwrap().contains("[后台命令交付]"));
+        assert_eq!(s.history.items().iter().filter(|v|v["role"]=="user"
+            && text_content(&v["content"]).contains("finished-once")).count(),1);
+        if enabled {
+            let summary=monitor::inspect(&tid,0).unwrap();
+            assert_eq!(summary["scripts"],1);
+            assert_eq!(summary["chains"],1);
+        } else {
+            assert!(monitor::inspect(&tid,0).is_none());
+        }
+    }
+}
