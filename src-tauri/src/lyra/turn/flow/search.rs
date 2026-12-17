@@ -50,6 +50,36 @@ pub(super) fn independent(args: &Value, powershell: bool) -> bool {
     any
 }
 
+
+// Only a numbered search with explicit, local roots can produce an automatic
+// context read. Match the whole command, not a substring in an arbitrary shell.
+pub(super) fn numbered_roots(args:&Value, powershell:bool) -> Option<Vec<String>> {
+    if !independent(args,powershell) { return None; }
+    let mut rest=args["command"].as_str()?.trim().strip_prefix("rg ")?.trim_start();
+    let (mut numbered,mut pattern,mut skip)=(false,false,false);
+    let mut roots=Vec::new();
+    while !rest.is_empty() && !rest.starts_with('|') {
+        let m=ARG.find(rest)?;
+        let word=m.as_str().trim().trim_matches(['"','\'']);
+        rest=&rest[m.end()..];
+        if skip { skip=false; continue; }
+        match word {
+            "-n" | "--line-number" => numbered=true,
+            "-g" | "--glob" | "-t" | "--type" => skip=true,
+            "-F" | "-i" | "-S" | "-w" | "--no-heading" | "--with-filename" => (),
+            _ if word.starts_with('-') => return None,
+            _ if !pattern => pattern=true,
+            _ => {
+                let root=word.trim_end_matches('/').replace('\\',"/");
+                if root=="." { roots.push(String::new()); continue; }
+                if root.split('/').any(|p|p.is_empty() || p.starts_with('.') || p.contains(':')) { return None; }
+                roots.push(root);
+            }
+        }
+    }
+    (numbered && pattern && !skip && !roots.is_empty()).then_some(roots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

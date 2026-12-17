@@ -23,5 +23,5 @@
 .wf-calls { display:flex; flex-wrap:wrap; gap:5px; color:var(--text-muted); font-size:11px; }
 .wf-calls > span { background:var(--bg-hover); padding:2px 6px; border-radius:5px; overflow-wrap:anywhere; }
 .wf-calls > [data-status=running], .wf-calls > [data-status=decision] { color:var(--wf-tone); background:var(--accent-dim); }
-.wf-calls > [data-status=failed], .wf-calls > [data-status=skipped] { color:var(--red,#d96549); background:color-mix(in srgb, currentColor 9%, transparent); }
+.wf-calls > [data-status=failed], .wf-calls > [data-status=skipped], .wf-calls > [data-status=interrupted], .wf-calls > [data-status=blocked] { color:var(--red,#d96549); background:color-mix(in srgb, currentColor 9%, transparent); }
 .wf-details { padding:4px 7px; line-height:1.85; overflow-wrap:anywhere; }

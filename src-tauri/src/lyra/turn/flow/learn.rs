@@ -1,9 +1,10 @@
 //! Learn is local to the scheduler. A hit reruns real reads through the same
 //! checked Flow entry. No model call to classify a task or to write a memory.
 pub(super) mod source;
-mod projection;
+pub(super) mod projection;
 mod store;
 mod trace;
+mod follow;
 mod trial;
 
 use super::*;
@@ -12,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use store::{Book, Entry, Program};
 pub(super) use trial::Trial;
+pub(super) use follow::Follow;
 
 fn hash(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
@@ -34,6 +36,13 @@ struct Task {
 }
 
 impl Task {
+    fn paths() -> &'static regex::Regex {
+        static PATHS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        PATHS.get_or_init(|| regex::Regex::new(
+            r"[a-zA-Z0-9_./-]+\.[a-zA-Z][a-zA-Z0-9]{0,11}"
+        ).unwrap())
+    }
+
     fn from_user(msg: &Value) -> Option<Self> {
         let [part] = msg["content"].as_array()?.as_slice() else { return None };
         if msg["role"] != "user" || part["type"] != "text" || part.get("novaAttachment").is_some() {
@@ -51,10 +60,7 @@ impl Task {
         }
         if text.chars().count() < 3 { return None; }
         let terms = crate::tool_experience::terms(text).iter().take(64).map(|t| hash(t)).collect();
-        static PATHS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        let paths = PATHS.get_or_init(|| regex::Regex::new(
-            r"[a-zA-Z0-9_./-]+\.[a-zA-Z][a-zA-Z0-9]{0,11}"
-        ).unwrap());
+        let paths = Self::paths();
         let mut files = Vec::new();
         let mut shape = String::new();
         let mut end = 0;
@@ -240,9 +246,24 @@ fn ready(s: &Session) -> bool {
 }
 
 impl State {
+    pub(super) fn observe_batch(&mut self, s:&Session, leaves:&[Call], results:&[Value]) {
+        if let Some(lesson) = &mut self.lesson {
+            lesson.group(s, leaves, results);
+            for (leaf, result) in leaves.iter().zip(results) { lesson.native(s, leaf, result); }
+            if lesson.trace.active() || lesson.replaying { return; }
+        }
+        if let Some(follow) = &mut self.follow { follow.observe(s, leaves, results); }
+    }
+
     pub(in crate::lyra::turn) async fn begin(&mut self, s: &mut Session, on_event: Sink<'_>) -> bool {
         if !ready(s) { return false; }
-        let Some(task) = s.history.items().last().and_then(Task::from_user) else { return false };
+        let Some(input) = s.history.items().last() else { return false };
+        // Live continuations do not need a reusable prompt, a matching lesson
+        // or a writable book. In particular a short follow-up can use them.
+        if input["role"] == "user" && source::allowed(s) {
+            self.follow = Follow::open(input);
+        }
+        let Some(task) = Task::from_user(input) else { return false };
         let Some(book) = Book::for_session(s) else { return false };
         let Ok((book, task, found)) = tokio::task::spawn_blocking(move || {
             let hit = book.lookup(&task);
@@ -294,6 +315,7 @@ impl State {
                 entry.steps.iter().take(16).filter_map(named).collect::<Vec<_>>().join(" → ")
             };
             if !steps.is_empty() {
+                monitor::metric("flow_reuse",json!({"kind":"hint"}));
                 let brief: String = steps.chars().take(320).collect();
                 s.history.record(user_message(&format!(
                     "[Flow Learn] 相似任务曾用 {brief}。加号表示同轮提交。仅供参考，请按当前任务核验依赖、参数和授权。"
@@ -313,6 +335,9 @@ impl State {
         }));
         let mut calls = [(id, "flow".into(), args)];
         let (results, _) = Box::pin(self.dispatch(s, &mut calls, on_event)).await;
+        if results.first().is_some_and(|v|v["isError"]==false) {
+            monitor::metric("flow_reuse",json!({"kind":"script"}));
+        }
         for result in results { s.history.record(result); }
         if !ready(s) || self.active.is_some() { return false; }
         let Some(lesson) = &mut self.lesson else { return false };
@@ -398,6 +423,8 @@ impl State {
             (rendered == answer && answer.len() <= 8192).then_some(proof));
         let bind = lesson.candidate.as_ref().is_some_and(|p| p.bind_files)
             || trace.as_ref().is_some_and(trace::Rule::bind_files);
+        let asset = if trace.is_some() { "trace" } else if lesson.candidate.is_some() { "program" }
+            else if count>0 { "evidence" } else { "steps" };
         let entry = Entry {
             id: uuid::Uuid::new_v4().to_string(), key: lesson.task.key,
             template: if bind { lesson.task.template } else { None },
@@ -408,6 +435,6 @@ impl State {
             lesson.prior.as_deref(), Some(entry)
         )).await.ok().flatten().is_some();
         monitor::metric("flow_learn",
-            json!({"kind":"commit","saved":saved,"places":count,"recovered":recovered}));
+            json!({"kind":"commit","saved":saved,"asset":asset,"places":count,"recovered":recovered}));
     }
 }

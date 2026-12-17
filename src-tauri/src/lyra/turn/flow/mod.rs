@@ -4,7 +4,9 @@ mod engine;
 pub(crate) mod monitor;
 mod learn;
 mod scheduler;
+pub(super) use scheduler::await_chain_tail;
 mod search;
+pub(super) use learn::projection::EvidenceView;
 
 use super::{
     desktop_taken_over, finish, payload_is_soft_failure,
@@ -105,6 +107,7 @@ pub(crate) fn enable(tools: &mut Vec<Tool>, bounded: bool, read_only: bool) {
 pub(super) struct State {
     active: Option<Run>,
     lesson: Option<learn::Lesson>,
+    follow: Option<Box<learn::Follow>>,
     single_calls: usize,
     planner_seen: bool,
 }
@@ -318,6 +321,7 @@ impl State {
     pub(super) fn clear(&mut self) {
         self.active = None;
         self.lesson = None;
+        self.follow = None;
         self.single_calls = 0;
     }
 
@@ -374,6 +378,8 @@ impl State {
             return Ok(text_outcome(json!({"recipes":names}).to_string(), false));
         }
         let (mut run, mut frame) = self.prepare(s, action, args)?;
+        // Do not carry a pending search across an explicit program.
+        if let Some(follow) = &mut self.follow { follow.interrupt(); }
         if action == "cancel" {
             self.lesson = None;
             return Ok(text_outcome("已取消等待中的 Flow；已执行的操作保留", false));
@@ -397,11 +403,17 @@ impl State {
             if out.get("groups").is_some() {
                 run.rounds += 1;
                 if run.rounds > MAX_QUESTIONS { return Err("Flow 提问超限".into()); }
-                if let Some(trial) = &mut run.trial {
-                    if let Some(answers) = trial.decide(&mut out, run.rounds)? {
-                        frame = json!({"answers":answers});
-                        continue;
-                    }
+                let groups = out["groups"].as_array().map_or(0,Vec::len);
+                let answers = if let Some(trial) = &mut run.trial {
+                    trial.decide(&mut out, run.rounds)?
+                } else { None };
+                let pending = out["groups"].as_array().map_or(0,Vec::len);
+                monitor::metric("flow_decide", json!({
+                    "groups":groups, "reused":groups.saturating_sub(pending), "pending":pending
+                }));
+                if let Some(answers) = answers {
+                    frame = json!({"answers":answers});
+                    continue;
                 }
                 let result = run.questions(out)?;
                 self.active = Some(run);

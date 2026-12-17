@@ -1468,6 +1468,10 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
 fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
         let mut flow = flow::State::default();
+        let mut flow_view = None;
+        // An existing transcript (including one from the legacy scheduler)
+        // is never eligible for a new fold. Only newly appended receipts are.
+        let mut published = s.history.items().len();
         if let Some(mut input) = input {
             if input["role"] == "user" && !s.dynamic_prompt.is_empty() {
                 input["dynamicPromptAfter"] = json!(s.dynamic_prompt);
@@ -1591,13 +1595,26 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     continue;
                 }
             }
-            if s.context.should_compact(s.history.items()) {
-                compact(s, Trigger::Auto, on_event).await;
-            }
-            let mut base_messages = s.context.prompt_view(s.history.items());
-            if flow_enabled {
-                flow.fold_evidence(&s.cwd, &mut base_messages);
-            }
+            let base_messages = if flow_enabled {
+                let view = flow_view.get_or_insert_with(flow::EvidenceView::default);
+                let fresh = s.history.items().get(published..).unwrap_or_default();
+                let mut messages = s.context.prompt_view(s.history.items());
+                s.context.with_flow_folds(|ledger| view.project(&s.cwd,&mut messages,fresh,ledger));
+                if s.context.should_compact_view(&messages) {
+                    drop(messages);
+                    compact(s, Trigger::Auto, on_event).await;
+                    messages = s.context.prompt_view(s.history.items());
+                    // Recheck references after compaction without granting another fold.
+                    s.context.with_flow_folds(|ledger| view.project(&s.cwd,&mut messages,&[],ledger));
+                }
+                messages
+            } else {
+                if s.context.should_compact(s.history.items()) {
+                    compact(s, Trigger::Auto, on_event).await;
+                }
+                s.context.prompt_view(s.history.items())
+            };
+            published = s.history.items().len();
             let recovery_messages = output_recovery.as_ref().map(|_| {
                 let mut copy = base_messages.clone();
                 append_recovery_hint(&mut copy);
@@ -1914,7 +1931,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     parts.push(json!({ "type": "text", "text": notice }));
                 }
             }
-            let idle = results.iter().any(|r| r["toolName"] == "wait_agent" && r["isError"] == false)
+            let idle = (flow_enabled && flow::await_chain_tail(s,&calls,&results))
+                || results.iter().any(|r| r["toolName"] == "wait_agent" && r["isError"] == false)
                 || (calls.iter().all(|(_, name, _)| name == "bash_poll")
                     && idle_bash_poll(&calls, &results, &crate::lyra::tools::pending_bash_all(&s.session_id)));
             let mut trip_error: Option<String> = None;

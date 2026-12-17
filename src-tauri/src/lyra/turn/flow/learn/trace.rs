@@ -160,6 +160,7 @@ impl Trace {
     }
 
     pub(super) fn stop(&mut self) { self.pending = None; }
+    pub(super) fn active(&self) -> bool { self.pending.is_some() || self.ran.is_some() }
 
     pub(super) fn observe(&mut self, s: &Session, calls: &[Call], results: &[Value]) {
         if let Some(stats) = &mut self.ran {
@@ -306,6 +307,11 @@ fn group_failures(out: &mut ToolOutcome, items: &[Value]) {
 
 impl State {
     pub(in crate::lyra::turn) async fn advance(&mut self, s: &mut Session, on_event: Sink<'_>) {
+        if self.active.is_none() && !self.lesson.as_ref().is_some_and(|l| l.trace.active() || l.replaying) {
+            if let Some(follow) = &mut self.follow {
+                Box::pin(follow.advance(s,on_event)).await;
+            }
+        }
         let Some(lesson) = &mut self.lesson else { return };
         if !lesson.trace.pending.as_deref().is_some_and(Candidate::ready)
             || self.active.is_some() || !ready(s) || !source::allowed(s)

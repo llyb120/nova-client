@@ -12,25 +12,30 @@ type Snapshot = {
   revision: number; phase: string; started: number; finished: number;
   models: number; batches: number; multi: number; scripts: number; automatic: number;
   failed: number; skipped: number; folded: number; bytes: number; definitions: number;
-  trace: string; learn: string; rows: Round[];
+  trace: string; learn: string; reuse: string; decisions: number; reused: number; chained: number; chains: number; rows: Round[];
 };
 const phase: Record<string,string> = {
   start:"准备调度", model:"等待模型返回", tools:"执行工具", retry:"模型请求重试", waiting:"等待后台任务",
   planning:"等待规划器", verifying:"等待验证器", approval:"等待授权", decision:"等待判断", cancelled:"已取消", ended:"本次请求结束", error:"请求出错", interrupted:"已中断",
 };
 const trace: Record<string,string> = {
-  none:"未发现可自动执行的清单", observing:"正在核对同类读取", binding:"等待当前清单或检索结果",
-  executed:"已接手剩余项", replay:"已自动复用", partial:"部分结果需要核对", cooldown:"规则已降级",
+  none:"未识别到可接手的批量读取清单", observing:"正在核对同类读取", binding:"等待当前清单或检索结果",
+  follow:"脚本已补齐检索片段或文件尾页", executed:"已接手剩余项", replay:"已自动复用", partial:"部分结果需要核对", cooldown:"规则已降级",
   scope:"路径或大小超出范围", unmatched:"调用或范围与清单不匹配", verification:"回放校验未通过", steered:"收到新指令，已停止续跑",
 };
 const learn: Record<string,string> = {
-  none:"未记录保存", prefetch:"已预读", saved:"已保存经验", unsaved:"未保存", steered:"本次未继续学习",
+  none:"暂无新记录", steps:"已保存工具步骤", program:"已保存脚本", trace:"已保存读取规则",
+  evidence:"已保存预读位置", unsaved:"未保存", steered:"指令有变，停止学习",
+};
+const reuse: Record<string,string> = {
+  none:"未复用", hint:"已提示历史步骤", prefetch:"已尝试预读", script:"已启动脚本复用", trace:"已复用读取规则",
 };
 const result: Record<string,string> = {
-  ok:"完成", failed:"失败", skipped:"前序失败或中断，已跳过", running:"执行中", decision:"待判断", stopped:"中断",
+  ok:"完成", failed:"失败", skipped:"前序失败，已跳过", blocked:"前序未结束，已跳过",
+  interrupted:"中断，已跳过", background:"已转后台", running:"执行中", decision:"待判断", stopped:"中断",
 };
 const duration = (ms: number) => ms < 1000 ? Math.max(0,ms) + " ms" : (ms / 1000).toFixed(1) + " 秒";
-const issue = (row: Round) => row.calls.some(c => c.status === "failed" || c.status === "skipped");
+const issue = (row: Round) => row.calls.some(c => ["failed","skipped","blocked","interrupted"].includes(c.status));
 const title = (r: Round) => r.kind === "auto" ? "自动接手" : r.kind === "learn" ? "Learn" : "第 " + r.number + " 轮";
 
 export default function WorkspaceFlow(props: { threadId: string }) {
@@ -96,7 +101,12 @@ export default function WorkspaceFlow(props: { threadId: string }) {
               <span>脚本运行<b>{s().scripts}</b></span>
             </div>
             <div class="wf-flex"><span>自动读取 {s().automatic} 项</span><span>失败 {s().failed} · 跳过 {s().skipped}</span></div>
-            <div class="wf-note">{trace[s().trace]} · {learn[s().learn]}</div>
+            <div class="wf-note">
+              <div>{s().chains && s().trace === "none" ? "脚本已接管同批命令" : trace[s().trace]}</div>
+              <div>Learn · {reuse[s().reuse]} · {learn[s().learn]}</div>
+              <div>Decide · {s().decisions ? s().decisions + " 组判断，复用 " + s().reused + " 组" : s().scripts ? "脚本未请求判断" : "暂无脚本请求判断"}</div>
+              <Show when={s().chains > 0}><div>命令脚本 {s().chains} 次 · 前置成功 {s().chained} 次</div></Show>
+            </div>
             <Show when={lastUsage()}>{r => <>
               <div class="wf-flex"><span>最近输入</span><span>{r().input.toLocaleString()} tokens</span></div>
               <div class="wf-meter" title="输入中缓存读取的比例"><i style={{width: Math.min(100, r().cached / r().input * 100) + "%"}} /></div>

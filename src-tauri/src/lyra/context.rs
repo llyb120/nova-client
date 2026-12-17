@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::future::Future;
+use std::collections::BTreeMap;
+
+// Receipt-chain digest -> byte ranges and original line numbers. No tool
+// output, tool arguments or model content is stored in this index.
+pub(super) type FrozenFolds = BTreeMap<String, Vec<[usize; 4]>>;
 use std::path::{Path, PathBuf};
 
 const COMPACT_RATIO: f64 = 0.85;
@@ -133,6 +138,8 @@ struct State {
     /// 上一次因输出耗尽恢复仍失败的模型配置指纹；下一轮配置未变时直接进入恢复模式，避免「继续」重复耗尽。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_output_exhausted: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    flow_folds: FrozenFolds,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -592,6 +599,13 @@ impl ContextWindow {
         self.fixed.total()
     }
 
+    pub(super) fn with_flow_folds(&mut self, project: impl FnOnce(&mut FrozenFolds)) {
+        let old = self.state.flow_folds.len();
+        project(&mut self.state.flow_folds);
+        // Persist new decisions even when the provider drops the response.
+        if self.state.flow_folds.len() != old { self.save(); }
+    }
+
     pub fn generation(&self) -> u64 {
         self.state.generation
     }
@@ -810,7 +824,14 @@ impl ContextWindow {
         if self.billing_window() == 0 || self.input_budget_exhausted() {
             return false;
         }
-        let used = self.billing_used(&self.prompt_view(canonical));
+        self.should_compact_view(&self.prompt_view(canonical))
+    }
+
+    // Reuse the exact projected input that record_usage anchors. Comparing
+    // a folded request to raw receipts would trigger compaction too early.
+    pub(super) fn should_compact_view(&self, messages: &[Value]) -> bool {
+        if self.billing_window() == 0 || self.input_budget_exhausted() { return false; }
+        let used = self.billing_used(messages);
         if self.acp_enabled {
             return used >= self.acp_emergency_tokens();
         }

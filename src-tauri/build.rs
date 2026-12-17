@@ -97,14 +97,15 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            // tauri-winres links its resource to application binaries, but not
-            // the libtest executable. Tao/rfd also use Common Controls v6 there.
-            // Without activation, Windows loads v5 and aborts before any test
-            // with STATUS_ENTRYPOINT_NOT_FOUND (e.g. TaskDialogIndirect).
-            // Generic link args cover libtest as well as the normal app; leave
-            // the existing Tauri manifest/icon/version resource in place.
-            println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-            println!("cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");
+            // Current tauri-winres passes resource.lib to libtest as well.
+            // It already includes APP_MANIFEST. Asking LINK to embed a second
+            // manifest with ID 1 fails with CVT1100. Keep the fallback only
+            // when the Tauri resource was not produced.
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            if !out.join("resource.lib").is_file() {
+                println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+                println!("cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");
+            }
             // Normal binaries already contain Tauri's RT_MANIFEST resource.
             // Do not generate a second resource with the same ID for them.
             println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");

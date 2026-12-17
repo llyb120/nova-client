@@ -53,6 +53,11 @@ struct Snapshot {
     definitions: u64,
     trace: &'static str,
     learn: &'static str,
+    reuse: &'static str,
+    decisions: u64,
+    reused: u64,
+    chained: usize,
+    chains: usize,
     rows: VecDeque<Row>,
 }
 
@@ -119,10 +124,16 @@ impl Snapshot {
             TurnEvent::ToolEnd { id, outcome } => {
                 let status = if outcome["details"]["flowSkipped"] == true {
                     self.skipped += 1;
-                    "skipped"
+                    match outcome["details"]["flowReason"].as_str() {
+                        Some("pending") => "blocked",
+                        Some("interrupted") => "interrupted",
+                        _ => "skipped",
+                    }
                 } else if outcome["isError"] == true {
                     self.failed += 1;
                     "failed"
+                } else if outcome["details"]["jobId"].is_u64() && outcome["details"]["exitCode"].is_null() {
+                    "background"
                 } else if outcome["details"]["status"] == "needs_decision" {
                     self.phase = "decision";
                     "decision"
@@ -176,11 +187,24 @@ pub(super) fn metric(kind: &str, data: Value) {
                 s.phase = if data["worker"] == "planner" { "planning" } else { "verifying" };
             }
             "flow_definitions" => s.definitions += n("definitions"),
-            "flow_learn" if data["kind"]=="evidence" => s.learn = "prefetch",
-            "flow_learn" => s.learn = if data["saved"]==true { "saved" } else { "unsaved" },
+            "flow_script" if data["source"]=="chain" => { s.scripts+=1; s.chains+=1; }
+            "flow_chain" => s.chained += 1,
+            "flow_decide" => { s.decisions += n("groups"); s.reused += n("reused"); }
+            "flow_reuse" => s.reuse = if data["kind"]=="script" { "script" } else { "hint" },
+            "flow_learn" if data["kind"]=="evidence" => s.reuse = "prefetch",
+            "flow_learn" => s.learn = if data["saved"] != true { "unsaved" } else {
+                match data["asset"].as_str() {
+                    Some("trace") => "trace",
+                    Some("evidence") => "evidence",
+                    Some("program") => "program",
+                    _ => "steps",
+                }
+            },
             "flow_trace" if data["stage"]=="execute" => {
                 s.automatic += n("automatic");
-                s.trace = if data["ok"] != true { "partial" } else if data["replay"]==true { "replay" } else { "executed" };
+                if data["replay"]==true && data["ok"]==true { s.reuse = "trace"; }
+                s.trace = if data["ok"] != true { "partial" } else if data["replay"]==true { "replay" }
+                    else if data["source"]=="follow" { "follow" } else { "executed" };
             }
             "flow_trace" if data["stage"]=="skip" => s.trace = match data["reason"].as_str() {
                 Some("scope_or_size") => "scope",
@@ -210,7 +234,7 @@ impl Drop for Guard {
 }
 
 pub(in crate::lyra::turn) async fn run(s: &mut Session, input: Option<Value>, sink: Sink<'_>) -> TurnOutcome {
-    let mut initial = Snapshot { started: now_ms(), phase:"start", trace:"none", learn:"none", ..Default::default() };
+    let mut initial = Snapshot { started: now_ms(), phase:"start", trace:"none", learn:"none", reuse:"none", ..Default::default() };
     initial.touch();
     let handle = Arc::new(Mutex::new(initial));
     let _guard = Guard(handle.clone());
