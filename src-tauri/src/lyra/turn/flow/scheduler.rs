@@ -50,6 +50,22 @@ fn wait_for_advisor(call: &Call, last: bool, bounded: bool) -> bool {
         && args.get("notify_on_complete").is_none_or(|v| v == false)
 }
 
+// An unresolved command is not a failure. If another non-observation
+// follows, use the script engine's existing await-exit path for this leaf.
+// Standalone, independent and explicitly detached calls retain their policy.
+fn chain_exit(s: &Session, call: &Call, tail: &[Call]) -> bool {
+    call.1 == "bash" && call.2.get("detach").is_none_or(|d| d == false)
+        && tail.iter().any(|next| !concurrent(s,next))
+}
+
+fn barrier(previous: &[Value], stopped: bool) -> (&'static str, &'static str) {
+    if stopped { return ("interrupted","任务中断，本项未执行"); }
+    if previous.iter().any(|v| v["details"]["jobId"].is_u64() && v["details"]["exitCode"].is_null()) {
+        return ("pending","前序命令已转后台，尚无退出状态，本项未执行");
+    }
+    ("failed","前序步骤失败，本项未执行")
+}
+
 pub(super) async fn batch(
     s: &mut Session, calls: &[Call], on_event: Sink<'_>, pause: &mut Option<HighRiskAction>,
 ) -> Vec<Value> {
@@ -62,8 +78,9 @@ pub(super) async fn batch(
         stopped |= s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty();
         if stopped || (failed && !concurrent(s,call)) {
             start(call, on_event);
-            let mut skipped = text_outcome("前序步骤失败或任务已中断，本项未执行", true);
-            skipped.details = Some(json!({"flowSkipped":true}));
+            let (reason,message) = barrier(&results,stopped);
+            let mut skipped = text_outcome(message, true);
+            skipped.details = Some(json!({"flowSkipped":true,"flowReason":reason}));
             results.push(complete(s, call, skipped, on_event));
             continue;
         }
@@ -91,9 +108,18 @@ pub(super) async fn batch(
                     "worker":effective["worker"], "waitSec":FOREGROUND_WAIT_SEC
                 }));
             }
-            let mut out = Box::pin(execute_checked(s, call, effective, calls.len() == 1, pause, on_event)).await;
+            let wait = chain_exit(s,call,&pending[1..]);
+            let execute = Box::pin(execute_checked(s, call, effective, calls.len() == 1, pause, on_event));
+            let mut out = if wait {
+                tools::FLOW_WAIT_FOR_EXIT.scope((),execute).await
+            } else {
+                execute.await
+            };
             if call.1 == "polaris" { learn::source::enrich(s,&call.2,&mut out).await; }
             let result = complete(s, call, out, on_event);
+            if wait && tool_succeeded(&call.1,&result) {
+                monitor::metric("flow_chain", json!({"exitCode":0}));
+            }
             stopped |= pause.is_some() || desktop_taken_over(&result);
             failed |= !tool_succeeded(&call.1, &result);
             results.push(result);

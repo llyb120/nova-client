@@ -5,6 +5,7 @@ pub(crate) mod monitor;
 mod learn;
 mod scheduler;
 mod search;
+pub(super) use learn::projection::EvidenceView;
 
 use super::{
     desktop_taken_over, finish, payload_is_soft_failure,
@@ -397,11 +398,17 @@ impl State {
             if out.get("groups").is_some() {
                 run.rounds += 1;
                 if run.rounds > MAX_QUESTIONS { return Err("Flow 提问超限".into()); }
-                if let Some(trial) = &mut run.trial {
-                    if let Some(answers) = trial.decide(&mut out, run.rounds)? {
-                        frame = json!({"answers":answers});
-                        continue;
-                    }
+                let groups = out["groups"].as_array().map_or(0,Vec::len);
+                let answers = if let Some(trial) = &mut run.trial {
+                    trial.decide(&mut out, run.rounds)?
+                } else { None };
+                let pending = out["groups"].as_array().map_or(0,Vec::len);
+                monitor::metric("flow_decide", json!({
+                    "groups":groups, "reused":groups.saturating_sub(pending), "pending":pending
+                }));
+                if let Some(answers) = answers {
+                    frame = json!({"answers":answers});
+                    continue;
                 }
                 let result = run.questions(out)?;
                 self.active = Some(run);

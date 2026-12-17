@@ -1,7 +1,7 @@
 //! Learn is local to the scheduler. A hit reruns real reads through the same
 //! checked Flow entry. No model call to classify a task or to write a memory.
 pub(super) mod source;
-mod projection;
+pub(super) mod projection;
 mod store;
 mod trace;
 mod trial;
@@ -294,6 +294,7 @@ impl State {
                 entry.steps.iter().take(16).filter_map(named).collect::<Vec<_>>().join(" → ")
             };
             if !steps.is_empty() {
+                monitor::metric("flow_reuse",json!({"kind":"hint"}));
                 let brief: String = steps.chars().take(320).collect();
                 s.history.record(user_message(&format!(
                     "[Flow Learn] 相似任务曾用 {brief}。加号表示同轮提交。仅供参考，请按当前任务核验依赖、参数和授权。"
@@ -313,6 +314,9 @@ impl State {
         }));
         let mut calls = [(id, "flow".into(), args)];
         let (results, _) = Box::pin(self.dispatch(s, &mut calls, on_event)).await;
+        if results.first().is_some_and(|v|v["isError"]==false) {
+            monitor::metric("flow_reuse",json!({"kind":"script"}));
+        }
         for result in results { s.history.record(result); }
         if !ready(s) || self.active.is_some() { return false; }
         let Some(lesson) = &mut self.lesson else { return false };
@@ -398,6 +402,8 @@ impl State {
             (rendered == answer && answer.len() <= 8192).then_some(proof));
         let bind = lesson.candidate.as_ref().is_some_and(|p| p.bind_files)
             || trace.as_ref().is_some_and(trace::Rule::bind_files);
+        let asset = if trace.is_some() { "trace" } else if lesson.candidate.is_some() { "program" }
+            else if count>0 { "evidence" } else { "steps" };
         let entry = Entry {
             id: uuid::Uuid::new_v4().to_string(), key: lesson.task.key,
             template: if bind { lesson.task.template } else { None },
@@ -408,6 +414,6 @@ impl State {
             lesson.prior.as_deref(), Some(entry)
         )).await.ok().flatten().is_some();
         monitor::metric("flow_learn",
-            json!({"kind":"commit","saved":saved,"places":count,"recovered":recovered}));
+            json!({"kind":"commit","saved":saved,"asset":asset,"places":count,"recovered":recovered}));
     }
 }

@@ -1468,6 +1468,10 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
 fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
         let mut flow = flow::State::default();
+        let mut flow_view = None;
+        // An existing transcript (including one from the legacy scheduler)
+        // is never eligible for a new fold. Only newly appended receipts are.
+        let mut published = s.history.items().len();
         if let Some(mut input) = input {
             if input["role"] == "user" && !s.dynamic_prompt.is_empty() {
                 input["dynamicPromptAfter"] = json!(s.dynamic_prompt);
@@ -1596,8 +1600,11 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             let mut base_messages = s.context.prompt_view(s.history.items());
             if flow_enabled {
-                flow.fold_evidence(&s.cwd, &mut base_messages);
+                let view = flow_view.get_or_insert_with(flow::EvidenceView::default);
+                let fresh = s.history.items().get(published..).unwrap_or_default();
+                s.context.with_flow_folds(|ledger| view.project(&s.cwd, &mut base_messages, fresh, ledger));
             }
+            published = s.history.items().len();
             let recovery_messages = output_recovery.as_ref().map(|_| {
                 let mut copy = base_messages.clone();
                 append_recovery_hint(&mut copy);
