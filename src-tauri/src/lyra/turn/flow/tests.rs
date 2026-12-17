@@ -973,6 +973,7 @@ async fn repeated_read_keeps_one_copy_on_wire_and_both_in_history() {
 }
 
 mod trace;
+mod compound;
 
 #[tokio::test]
 async fn flow_inspector_tracks_rounds_without_recording_arguments_or_legacy_requests() {

@@ -5,6 +5,7 @@ pub(super) mod projection;
 mod store;
 mod trace;
 mod follow;
+mod links;
 mod trial;
 
 use super::*;

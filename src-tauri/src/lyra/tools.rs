@@ -983,6 +983,7 @@ struct BashFlags {
 }
 
 struct BashRun {
+    sections: Option<crate::lyra::turn::flow::powershell::Capture>,
     child: tokio::process::Child,
     guard: PidGuard,
     stdout: Arc<std::sync::Mutex<Vec<u8>>>,
@@ -1059,7 +1060,7 @@ impl BashRun {
                     ticks += 1;
                     // 约每秒回传一次输出尾部；长时间无输出时附提示，便于区分编译中/等锁/卡死。
                     if let Some(progress) = progress.filter(|_| ticks % 20 == 0) {
-                        let (total, mut text) = bash_progress_tail([&self.stdout, &self.stderr]);
+                        let (total, mut text) = self.progress_tail();
                         if total != last_total {
                             (last_total, quiet_since) = (total, std::time::Instant::now());
                         }
@@ -1085,7 +1086,17 @@ impl BashRun {
     }
 
     /// 收尾：结束/取消/超时后清理进程树、排空管道并组装结果文本。
-    async fn finish(mut self, wait: Wait) -> Result<(String, i32, u64, u64), String> {
+    async fn finish(self, wait: Wait) -> Result<(String, i32, u64, u64), String> {
+        self.finish_recorded(wait, &mut None).await
+    }
+
+    fn progress_tail(&self) -> (usize, String) {
+        let (total, mut text) = bash_progress_tail([&self.stdout, &self.stderr]);
+        if let Some(capture) = &self.sections { capture.clean(&mut text); }
+        (total, text)
+    }
+
+    async fn finish_recorded(mut self, wait: Wait, sections: &mut Option<Value>) -> Result<(String, i32, u64, u64), String> {
         let ended_at = crate::lyra::history::now_ms();
         let completion = match wait {
             Wait::Exited(result) => {
@@ -1107,7 +1118,14 @@ impl BashRun {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.child.wait()).await;
         }
         drain_bash_pipes(&mut self.read_out, &mut self.read_err).await;
-        let output_stdout = captured_bash_output(&self.stdout);
+        let mut output_stdout = captured_bash_output(&self.stdout);
+        if !matches!(completion, Completion::Exited(_)) {
+            if let Some(capture) = &self.sections {
+                let mut text = String::from_utf8_lossy(&output_stdout).into_owned();
+                capture.clean(&mut text);
+                output_stdout = text.into_bytes();
+            }
+        }
         let output_stderr = captured_bash_output(&self.stderr);
         let status = match completion {
             Completion::Exited(result) => result.map_err(|e| format!("执行命令失败：{e}"))?,
@@ -1122,13 +1140,16 @@ impl BashRun {
         };
         let mut text = String::new();
         text.push_str(&String::from_utf8_lossy(&output_stdout));
+        let mut code = status.code().unwrap_or(-1);
+        if let Some(capture) = &self.sections {
+            *sections = capture.finish(&mut text, &mut code);
+        }
         if !output_stderr.is_empty() {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
             text.push_str(&String::from_utf8_lossy(&output_stderr));
         }
-        let code = status.code().unwrap_or(-1);
         if code != 0 {
             if !text.is_empty() {
                 text.push('\n');
@@ -1177,7 +1198,11 @@ fn spawn_bash(
     use crate::lyra::prompt::ShellKind;
     let effective_root = ensure_usable_work_dir(root);
     let timeout_secs = timeout_secs.clamp(1, 600);
-    let command = apply_powershell_utf8(command.to_string(), shell);
+    let mut command = command.to_owned();
+    let sections = if shell.kind == ShellKind::PowerShell {
+        crate::lyra::turn::flow::powershell::Capture::prepare(&mut command)
+    } else { None };
+    let command = apply_powershell_utf8(command, shell);
     let mut process = match shell.kind {
         ShellKind::PowerShell => {
             let mut p = tokio::process::Command::new(&shell.program);
@@ -1215,6 +1240,7 @@ fn spawn_bash(
     let (output_stdout, read_out) = capture_bash_pipe(child.stdout.take());
     let (output_stderr, read_err) = capture_bash_pipe(child.stderr.take());
     Ok(BashRun {
+        sections,
         child,
         guard,
         stdout: output_stdout,
@@ -1237,6 +1263,7 @@ fn spawn_bash(
 
 enum BashDone {
     Finished {
+        sections: Option<Value>,
         text: String,
         code: i32,
         started_at: u64,
@@ -1321,20 +1348,34 @@ async fn bash_or_background(
     progress: Option<&(dyn Fn(String) + Send + Sync)>,
     detach: bool,
 ) -> Result<BashDone, String> {
-    let mut run = spawn_bash(root, shell, command, timeout_secs, session)?;
+    let mut run = if detach {
+        crate::lyra::turn::flow::powershell::CAPTURE.sync_scope(None, || spawn_bash(root, shell, command, timeout_secs, session))?
+    } else {
+        spawn_bash(root, shell, command, timeout_secs, session)?
+    };
     let hard = std::time::Duration::from_secs(run.timeout_secs);
+    // A lone foreground command can be finishing just as the normal yield
+    // fires. Give an active producer a bounded grace, never restart a command.
+    let grace = !detach && crate::lyra::turn::flow::powershell::CAPTURE.try_with(|single| *single == Some(true)).unwrap_or(false);
     let yield_at = if FLOW_WAIT_FOR_EXIT.try_with(|_| ()).is_ok() {
         hard
     } else {
         hard.min(std::time::Duration::from_secs(BASH_YIELD_SECS))
     };
-    match run.wait_until(yield_at, hard, cancelled, progress).await {
+    let mut wait = run.wait_until(yield_at, hard, cancelled, progress).await;
+    let mut yielded_after = BASH_YIELD_SECS;
+    if grace && matches!(wait, Wait::Yielded) && run.progress_tail().0 > 0 {
+        let left = run.remaining();
+        wait = run.wait_until(left.min(std::time::Duration::from_secs(3)), left, cancelled, progress).await;
+        yielded_after += 3;
+    }
+    match wait {
         Wait::Yielded => {
             let timeout_secs = run.timeout_secs;
-            let (_, tail) = bash_progress_tail([&run.stdout, &run.stderr]);
+            let (_, tail) = run.progress_tail();
             let id = detach_bash(run, cancelled.cloned(), !detach);
             let mut text = format!(
-                "命令超过 {BASH_YIELD_SECS}s 仍未结束，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
+                "命令超过 {yielded_after}s 仍未结束，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
                 if detach {
                     "这是 detach 的长驻任务，本轮不会等它，也不会自动交付结果。"
                 } else {
@@ -1347,14 +1388,11 @@ async fn bash_or_background(
             }
             Ok(BashDone::Background { id, text })
         }
-        wait => run.finish(wait).await.map(|(text, code, started_at, ended_at)| {
-            BashDone::Finished {
-                text,
-                code,
-                started_at,
-                ended_at,
-            }
-        }),
+        wait => {
+            let mut sections = None;
+            let (text, code, started_at, ended_at) = run.finish_recorded(wait, &mut sections).await?;
+            Ok(BashDone::Finished { text, code, started_at, ended_at, sections })
+        }
     }
 }
 
@@ -1393,7 +1431,7 @@ async fn poll_bash(session: &str, id: u64, wait_secs: u64, cancelled: Option<&Ar
             Err(error) => return Ok(BashPoll::Finished(run.finish(Wait::Exited(Err(error))).await)),
             Ok(None) => {}
         }
-        let (_, tail) = bash_progress_tail([&run.stdout, &run.stderr]);
+        let (_, tail) = run.progress_tail();
         let notice = if run.waitable { "结果会自动交回，无需再 poll 或调用 wait_agent。" }
             else { "这是 detach 的长驻任务，不会自动等待或交付。" };
         let mut text = format!("后台任务 {id} 仍在运行。{notice}");
@@ -1422,7 +1460,7 @@ async fn poll_bash(session: &str, id: u64, wait_secs: u64, cancelled: Option<&Ar
     match reason {
         Some(wait) => Ok(BashPoll::Finished(run.finish(wait).await)),
         None => {
-            let (_, tail) = bash_progress_tail([&run.stdout, &run.stderr]);
+            let (_, tail) = run.progress_tail();
             let mut text = format!("后台任务 {id} 仍在运行。它自己会跑完——现在去做别的事，别连续 poll；需要结果时再 poll 一次。");
             if !tail.trim().is_empty() {
                 text.push_str("\n--- 输出尾部 ---\n");
@@ -3612,10 +3650,13 @@ async fn execute_inner(
             let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(120);
             let detach = args.get("detach").and_then(Value::as_bool).unwrap_or(false);
             match bash_or_background(root, shell, command, timeout, session, cancelled, progress, detach).await {
-                Ok(BashDone::Finished { text, code, started_at, ended_at }) => {
-                    let mut outcome = ToolOutcome::text(clamp_tool_output_text(&text)).with_details(json!({
+                Ok(BashDone::Finished { text, code, started_at, ended_at, sections }) => {
+                    let mut details = json!({
                         "exitCode":code, "executionStartedAt":started_at, "executionEndedAt":ended_at
-                    }));
+                    });
+                    let visible = clamp_tool_output_text(&text);
+                    if let Some(rows) = sections.filter(|_| visible == text) { details["flowSections"] = rows; }
+                    let mut outcome = ToolOutcome::text(visible).with_details(details);
                     outcome.is_error = code != 0;
                     outcome
                 }

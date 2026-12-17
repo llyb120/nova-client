@@ -12,7 +12,7 @@ static ARG: LazyLock<Regex> = LazyLock::new(|| Regex::new(
     r#"^(?:"[^"'$\x60;&<>\\]*(?:\\[^"'$\x60;&<>\\][^"'$\x60;&<>\\]*)*"|'[^'"$\x60;&<>]*'|[\p{L}\p{N}_.:/-]+)(?:[ \t]+|$)"#
 ).unwrap());
 static FILTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r"(?i)^(?:select-object|select)[ \t]+-first[ \t]+[1-9][0-9]{0,4}$"
+    r"(?i)^(?:select-object|select)[ \t]+(?:-skip[ \t]+[0-9]{1,6}[ \t]+)?-first[ \t]+[1-9][0-9]{0,4}$"
 ).unwrap());
 
 fn flag(s: &str) -> bool {
@@ -40,7 +40,10 @@ fn valid_args(mut rest:&str, powershell:bool) -> bool {
             let filter = pipe.trim();
             if FILTER.is_match(filter) { return true; }
             let Some(pattern) = filter.strip_prefix("Select-String -Pattern ") else { return false };
-            return !pattern.starts_with('-') && ARG.find(pattern).is_some_and(|m| m.end()==pattern.len());
+            let Some(arg) = ARG.find(pattern) else { return false };
+            let next = pattern[arg.end()..].trim();
+            return !pattern.starts_with('-') && (next.is_empty()
+                || next.strip_prefix('|').is_some_and(|s| FILTER.is_match(s.trim())));
         }
         let Some(token) = ARG.find(rest) else { return false };
         let raw = token.as_str().trim_end();
@@ -57,12 +60,12 @@ fn valid_args(mut rest:&str, powershell:bool) -> bool {
 // classification never grants speculative/parallel execution. Reject the
 // entire command if any segment is unknown, even after a valid query.
 
-static GIT: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static GIT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"^git (?:status|log|show|diff|ls-files|check-ignore|rev-parse)(?: +(?:--|--(?:short|oneline|stat|name-only|no-patch|no-color|decorate|graph|summary|branch|porcelain|cached|ignored)|-[0-9]+|-[vps]|[a-zA-Z0-9_./][a-zA-Z0-9_./-]*))*$"
 ).unwrap()
 });
-static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"(?i)^get-content +(?:-literalpath +)?[a-z0-9_./][a-z0-9_./-]*(?: +-totalcount +[0-9]+)?(?: *\| *select-object(?: +-skip +[0-9]+)? +-first +[0-9]+)?$"
 ).unwrap()
@@ -119,7 +122,7 @@ fn query<'a>(args: &'a Value, ps: bool, cwd: &Path) -> Option<&'a str> {
     Some(cmd)
 }
 
-fn scan(cmd: &str, ps: bool) -> Option<&str> {
+pub(super) fn scan(cmd: &str, ps: bool) -> Option<&str> {
     let (name, rest) = cmd.split_once(' ')?;
     if !(name == "rg" || (!ps && name == "grep")) {
         return None;
@@ -276,5 +279,21 @@ mod queries {
         ] {
             assert!(!observation(&json!({"command":cmd}),true,cwd),"{cmd}");
         }
+    }
+}
+
+// Extract only the search pattern, never flags, glob values or operands.
+// Used to narrow a broad result using terms from previous native reads.
+pub(super) fn pattern(cmd:&str) -> Option<&str> {
+    let (_,mut rest)=cmd.split_once(' ')?;
+    let mut skip=false;
+    loop {
+        rest=rest.trim_start();
+        let arg=ARG.find(rest)?;
+        let word=arg.as_str().trim().trim_matches(['"', '\'']);
+        rest=&rest[arg.end()..];
+        if skip { skip=false; continue; }
+        if !word.starts_with('-') { return Some(word); }
+        skip=matches!(word,"-t"|"--type"|"-g"|"--glob");
     }
 }
