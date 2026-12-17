@@ -329,6 +329,16 @@ window.test={
   jump(index){cancelBottomFollow();handle.scrollToGroup(index);}, bottom(){enableBottomFollow();pinBottom();},
   scroll(delta){handle.scrollBy(delta);}, search(id,query){cancelBottomFollow();handle.revealMatch(id,query);},
   expanded(id){return !!state.expanded['user-text-'+id];},
+  loadToolStream(text){
+    const tools=Array.from({length:4},(_,i)=>({type:'tool',id:i+2,ts:0,kind:'read',title:'Lyra / read · file'+i+'.go',
+      status:'completed',parallel:true,toolCallId:'call-'+i,locations:[],content:[],rawOutput:{durationMs:2}}));
+    replace([{body:[...tools,{type:'thought',id:6,ts:0,text}]}],'tool-stream');
+    toggleExpanded('process-2',true);
+    setSession(s=>({...s,running:true}));
+  },
+  updateToolStream(id,patch){
+    setSession(s=>({...s,groups:s.groups.map(g=>({...g,body:g.body.map(item=>item.id===id?{...item,...patch}:item)}))}));
+  },
   loadThought(text){
     replace([{body:[{type:'thought',id:2,ts:0,text}]}],'thought-preview');
     setSession(s=>({...s,running:true}));
@@ -499,6 +509,38 @@ async function run(browser, port, report, browserPath) {
     if (selectedChecks.some(prefix => prefix.startsWith('scroll-hotpath'))) {
       await check('scroll-hotpath', () => scrollHotpath({ page, context, output, report, check, settle }));
     }
+    await check('streaming-tool-preview', async () => {
+      // The first trim starts between the two halves of this emoji.
+      const text = 'a'.repeat(511) + '😀' + 'b'.repeat(1023);
+      await page.evaluate(text => window.test.loadToolStream(text), text);
+      await settle();
+      const result = await page.evaluate(async text => {
+        const icons = [...document.querySelectorAll('.ht-tool-icon svg')];
+        const last = () => document.querySelector('.ht-live-lines').lastElementChild;
+        const line = last();
+        const start = line.textContent;
+        for (let i = 1; i <= 8; i++) {
+          window.test.updateToolStream(6, {text: text + 'more '.repeat(i * 200) + 'end-' + i});
+          await new Promise(requestAnimationFrame);
+        }
+        return { count: icons.length, stable: icons.every(icon => icon.isConnected), sameLine: line === last(),
+          start, tail: last().textContent, title: document.querySelector('.ht-live-preview').title };
+      }, text);
+      assert.equal(result.count, 4);
+      assert.ok(result.stable && result.sameLine, 'text updates must retain sibling tool icons and preview rows');
+      assert.ok(result.start.startsWith('😀'), 'preview must not split a surrogate pair');
+      assert.ok(result.tail.length <= 1536 && result.tail.endsWith('end-8'), 'long preview must keep a bounded, current suffix');
+      const full = text + 'more '.repeat(1600) + 'end-8';
+      assert.ok(result.title.endsWith(full), 'hover retains the complete source line');
+      await page.evaluate(() => window.test.updateToolStream(2, {status:'failed',title:'read retry failed'}));
+      await settle();
+      const tool = page.locator('.ht-tool[data-item-id="2"]');
+      assert.equal(await tool.getAttribute('data-status'), 'failed');
+      assert.equal(await tool.locator('.ht-tool-title').textContent(), 'read retry failed');
+      await page.locator('.ht-thought-fold').click();
+      await settle();
+      assert.equal(await page.locator('.ht-thought-body .markdown p').textContent(), full);
+    });
     await check('streaming-thought-fold', async () => {
       for (const text of ['thinking preview', 'first line\nthinking preview']) {
         await page.evaluate(text => window.test.loadThought(text), text);
