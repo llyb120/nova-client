@@ -579,16 +579,56 @@ try {
   await charge(true);
   await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
   await shot('lancer');
+  // Queue a burst before the worker can reply. Only the first and last
+  // samples should arrive, at the requested DPR, with no stale insert.
+  const delivery = await page.evaluate(async () => {
+    const {lancerHome} = await import('/src/components/fate/lancerHome.ts');
+    const canvas = document.createElement('canvas');
+    canvas.width = 2006;
+    canvas.height = 1129;
+    const ctx = canvas.getContext('2d',{willReadFrequently:true});
+    ctx.scale(1.5,1.5);
+    const plane = {x:0,y:0,w:1338,h:753,scale:.8};
+    const owner = new AbortController();
+    const draw = await lancerHome(ctx,plane,true,owner.signal);
+    const frames = [];
+    const blit = ctx.drawImage.bind(ctx);
+    const ready = new Promise(resolve => {
+      ctx.drawImage = (bitmap,...args) => {
+        blit(bitmap,...args);
+        if (!(bitmap instanceof ImageBitmap)) return;
+        const red = (x,y) => {
+          const [r,,,a] = ctx.getImageData(Math.round(x*1.2),Math.round(y*1.2),1,1).data;
+          return r*a/255;
+        };
+        frames.push([red(640,402),red(218,873)]);
+        if (frames.length === 2) resolve();
+      };
+    });
+    draw(1.61);
+    draw(2.4);
+    draw(3.84);
+    try {
+      await Promise.race([ready,new Promise((_,reject) =>
+        setTimeout(() => reject(new Error('No Lancer worker frames')),5000))]);
+    } finally {
+      owner.abort();
+    }
+    return frames;
+  });
+  assert.ok(delivery[0][0] > 125 && delivery[1][0] < 50 && delivery[1][1] > 110,
+    'Worker should deliver the eye insert and latest charged point: ' + JSON.stringify(delivery));
   // Check each shot against the same point in the following idle cycle.
   const light = await page.evaluate(async () => {
-    const {createSurge} = await import('/src/components/fate/lancer.ts');
+    const {renderSurge} = await import('/src/components/fate/lancer.ts');
+    const {loadGaze} = await import('/src/components/fate/lancerHome.ts');
     const canvas = document.createElement('canvas');
     canvas.width = 1672;
     canvas.height = 941;
     const ctx = canvas.getContext('2d',{willReadFrequently:true});
     const plane = {x:0,y:0,w:1672,h:941,scale:1};
-    const intro = await createSurge(ctx, plane, true);
-    const idle = await createSurge(ctx, plane, false);
+    const intro = renderSurge(ctx, plane, await loadGaze(true));
+    const idle = renderSurge(ctx, plane, await loadGaze(false));
     const sample = (draw,t,x,y) => {
       ctx.clearRect(0,0,1672,941);
       draw(t);

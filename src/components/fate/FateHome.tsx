@@ -36,10 +36,10 @@ export default function FateHome(props: { hasRecent: boolean }) {
         }
         const plane = { x: 0, y: 0, w: 0, h: 0, scale: 0 };
         const wind = scene.key === "archer" ? await import("./archer") : null;
-        const lancer = scene.key === "lancer" ? await import("./lancer") : null;
+        const lancer = scene.key === "lancer" ? await import("./lancerHome") : null;
         const weather = "chapter" in scene ? await import("./saber") : null;
         if (signal.aborted) return { paint() {} };
-        const surge = lancer ? await lancer.createSurge(ctx, plane, !introduced) : null;
+        const surge = lancer ? await lancer.lancerHome(ctx, plane, !introduced, signal) : null;
         if (signal.aborted) return { paint() {} };
         if (surge) introduced = true;
         const cloth = wind?.createWind(film, art, ctx, plane, signal);
@@ -61,10 +61,10 @@ export default function FateHome(props: { hasRecent: boolean }) {
         return {
           layout,
           paint(t, w, h) {
+            if (surge) return surge(t);
             ctx.clearRect(0, 0, w, h);
             if (!plane.scale) return;
             if (cloth) cloth.paint(t, w, h);
-            else if (surge) surge(t);
             else if ("chapter" in scene) weather?.paintSaber(ctx, plane, scene.chapter, t);
           },
         };

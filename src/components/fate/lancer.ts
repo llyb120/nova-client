@@ -1,6 +1,19 @@
 import type { Plane } from "./motion";
 
-type Context = CanvasRenderingContext2D;
+type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+type Gaze = HTMLImageElement | ImageBitmap | null;
+
+// Use the same CPU-backed renderer in a worker and in the in-page fallback.
+function surface(width: number, height: number): Context {
+  if (typeof document === "undefined") {
+    return new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true })!;
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  return canvas.getContext("2d", { willReadFrequently: true })!;
+}
+
 const { PI, sin, exp, min, max } = Math;
 const fract = (n: number) => n - Math.floor(n);
 const pulse = (t: number, center: number, width: number) => exp(-(((t - center) / width) ** 2));
@@ -40,18 +53,14 @@ function noise(x: number, y: number) {
 // Work in spear coordinates. The narrow strip keeps the cost independent of
 // the display resolution. The point is at x=0 and the open hand at x=933.
 function createAura() {
-  const strip = document.createElement("canvas");
-  const w = strip.width = 576, h = strip.height = 216;
+  const w = 576, h = 216;
+  const c = surface(w, h), strip = c.canvas;
   const step = 3, axis = 116, left = -54;
-  const c = strip.getContext("2d", { willReadFrequently: true })!;
   const pixels = c.createImageData(w, h);
   const data = pixels.data;
   // Blur only at 1/12 scale. This way the red spill follows each moving
   // fold, including the pieces that have already left the blade.
-  const bloom = document.createElement("canvas");
-  bloom.width = w / 4;
-  bloom.height = h / 4;
-  const b = bloom.getContext("2d", { willReadFrequently: true })!;
+  const b = surface(w / 4, h / 4), bloom = b.canvas;
   b.filter = "blur(3.5px)";
   const columns = Array.from({ length: w }, (_, i) => {
     const x = left + step * (i + .5);
@@ -138,9 +147,7 @@ function rainTime(seconds: number, t: number) {
 
 // Reuse the same pair of sprites for direct light and reflections.
 function corona(red: boolean) {
-  const glow = document.createElement("canvas");
-  glow.width = glow.height = 128;
-  const c = glow.getContext("2d", { willReadFrequently: true })!;
+  const c = surface(128, 128), glow = c.canvas;
   const gradient = c.createRadialGradient(64, 64, 0, 64, 64, 64);
   gradient.addColorStop(0, red ? "#ff0a2e" : "#fff8f3");
   gradient.addColorStop(.09, red ? "#ff0126d0" : "#ff9fae");
@@ -152,16 +159,11 @@ function corona(red: boolean) {
   return glow;
 }
 
-export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
-  // The wide shot is always present. A failed insert must never blank it.
-  const gaze = new Image();
-  if (intro) {
-    gaze.src = new URL("../../assets/fate/lancer-gaze.webp", import.meta.url).href;
-    await gaze.decode().catch(() => {});
-  }
+export function renderSurge(ctx: Context, plane: Plane, gaze: Gaze) {
   const glow = corona(false), halo = corona(true);
   const aura = createAura();
-  function light(x: number, y: number, rx: number, ry: number, alpha: number, angle = 0, sprite = glow) {
+  const fx = surface(1, 1), layer = fx.canvas;
+  function light(ctx: Context, x: number, y: number, rx: number, ry: number, alpha: number, angle = 0, sprite = glow) {
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(angle);
@@ -188,6 +190,7 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
   // The eyes are a separate shot, cut along the line of the brow. Keep the
   // weapon in the lower part of the frame, even at maximum aperture.
   function closeup(t: number, open: number) {
+    if (!gaze) return;
     const focus = smooth(t, .68, 1.96);
     const lock = smooth(t, 1.43, 1.54);
     const catchlight = pulse(t, 1.57, .13);
@@ -216,8 +219,8 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
       ctx.arc(0, 0, 38 - 16 * lock, 0, 2 * PI);
       ctx.fill();
       ctx.globalCompositeOperation = "lighter";
-      light(0, 56, 154, 52, .19 + .34 * lock + .38 * catchlight);
-      light(-73 + 124 * lock, 25, 19 + 145 * catchlight, 7, .4 + .55 * catchlight);
+      light(ctx, 0, 56, 154, 52, .19 + .34 * lock + .38 * catchlight);
+      light(ctx, -73 + 124 * lock, 25, 19 + 145 * catchlight, 7, .4 + .55 * catchlight);
       ctx.restore();
     }
     const fade = ctx.createLinearGradient(-1086, 0, -550, 0);
@@ -254,41 +257,83 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
     ctx.globalAlpha = 1;
   }
 
-  function charge(seconds: number, strength: number, strike: number) {
+  function diffuse(ctx: Context, seconds: number, strength: number, strike: number, wave: number, shadeAlpha: number) {
+    if (shadeAlpha) {
+      const shade = ctx.createLinearGradient(20, 0, 820, 0);
+      shade.addColorStop(0, "#03061a00");
+      shade.addColorStop(1, "#020614");
+      ctx.fillStyle = shade;
+      ctx.globalAlpha = shadeAlpha;
+      ctx.fillRect(0, -plane.y / plane.scale, 1672, plane.h / plane.scale + 2 * plane.y / plane.scale);
+      ctx.globalAlpha = 1;
+    }
     ctx.save();
     ctx.translate(tipX, tipY);
     ctx.rotate(angle);
     aura(ctx, seconds, strength, strike);
     ctx.globalCompositeOperation = "lighter";
 
-    // The blade and water pick up the same pulse that reaches the point.
-    // Leave the back of the shaft and its grip in shadow.
+    light(ctx, 1135, 0, 632, 84, .19 + .06 * strength, 0, halo);
+    light(ctx, 521, 0, 724, 321, .14 + .17 * strength, 0, halo);
+    light(ctx, 320, 0, 480, 117, .06 + .16 * strength + .09 * wave);
+    light(ctx, 168, 0, 258, 48, .14 + .55 * strike);
+    light(ctx, 616, -12, 390, 41, .06 + .19 * strength + .15 * wave);
+    ctx.restore();
+    ctx.globalCompositeOperation = "lighter";
+    light(ctx, tipX + 75, 914, 222, 15, .2 + .44 * strike, -.1);
+    light(ctx, 693, 844, 428, 37, .12 + .25 * strength + .32 * wave, -.118, halo);
+    light(ctx, 563, 860, 153, 6, .08 + .31 * wave, -.1);
+  }
+
+  function charge(seconds: number, strength: number, strike: number, shadeAlpha: number) {
     const wave = .5 + noise(seconds * 2.2, seconds * .75);
+    // The aura and bloom have one sample per 3 and 12 painting pixels.
+    // Composite the wide soft lights together before enlarging them once.
+    // Painted edges, highlights, rain and the eye insert stay at full DPR.
+    const matrix = ctx.getTransform();
+    if (matrix.a <= 1) {
+      ctx.save();
+      diffuse(ctx, seconds, strength, strike, wave, shadeAlpha);
+      ctx.restore();
+    } else {
+      const { width, height } = ctx.canvas;
+      const w = Math.ceil(width * .5 / matrix.a), h = Math.ceil(height * .5 / matrix.a);
+      if (layer.width !== w || layer.height !== h) {
+        layer.width = w;
+        layer.height = h;
+      }
+      fx.save();
+      fx.clearRect(0, 0, w, h);
+      fx.scale(w / width, h / height);
+      fx.transform(matrix.a, 0, 0, matrix.d, matrix.e, matrix.f);
+      diffuse(fx, seconds, strength, strike, wave, shadeAlpha);
+      fx.restore();
+      ctx.save();
+      ctx.resetTransform();
+      ctx.drawImage(layer, 0, 0, width, height);
+      ctx.restore();
+    }
+    ctx.save();
+    ctx.translate(tipX, tipY);
+    ctx.rotate(angle);
+    ctx.globalCompositeOperation = "lighter";
     const gleam = .15 + .14 * strength + .15 * wave;
     energy(shaft, 1.5, .14 + .15 * strength, "#ff5266");
     energy(knot, 3.5, gleam, "#ff6998");
     energy(bevel, 2.4, .21 + .35 * gleam, "#ff9fba");
-    light(1135, 0, 632, 84, .19 + .06 * strength, 0, halo);
-    light(521, 0, 724, 321, .14 + .17 * strength, 0, halo);
-    light(320, 0, 480, 117, .06 + .16 * strength + .09 * wave);
-    light(168, 0, 258, 48, .14 + .55 * strike);
-    light(616, -12, 390, 41, .06 + .19 * strength + .15 * wave);
-    light(0, 0, 46 + strike * 87, 41 + strike * 68, .45 + .55 * strike);
+    light(ctx, 0, 0, 46 + strike * 87, 41 + strike * 68, .45 + .55 * strike);
     ctx.restore();
 
     ctx.globalCompositeOperation = "lighter";
-    light(tipX + 75, 914, 222, 15, .2 + .44 * strike, -.1);
-    light(693, 844, 428, 37, .12 + .25 * strength + .32 * wave, -.118, halo);
-    light(563, 860, 153, 6, .08 + .31 * wave, -.1);
-    light(1069, 497, 154, 95, .09 + .13 * strength, -.37, halo);
-    light(1075, 495, 99, 49, .08 + .2 * strength, -.35);
-    light(982, 427, 103, 166, .08 + .18 * strength, -.46, halo);
-    light(1199, 347, 124, 73, .07 + .12 * strength, -.37, halo);
+    light(ctx, 1069, 497, 154, 95, .09 + .13 * strength, -.37, halo);
+    light(ctx, 1075, 495, 99, 49, .08 + .2 * strength, -.35);
+    light(ctx, 982, 427, 103, 166, .08 + .18 * strength, -.46, halo);
+    light(ctx, 1199, 347, 124, 73, .07 + .12 * strength, -.37, halo);
   }
 
   return (seconds: number) => {
     const t = seconds % cycle;
-    const insert = gaze.naturalWidth ? smooth(seconds, .52, .75) * smooth(seconds, 2.16, 1.99) : 0;
+    const insert = gaze ? smooth(seconds, .52, .75) * smooth(seconds, 2.16, 1.99) : 0;
     const lock = smooth(t, .34, 1.55) * smooth(t, 5.32, 4.1);
     const still = smooth(t, .88, 1.58) * smooth(t, 4.58, 4.14);
     const pinch = smooth(t, 3.14, 3.72) * smooth(t, 4.61, 4.21);
@@ -300,25 +345,16 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
     ctx.scale(plane.scale, plane.scale);
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
-    if (lock) {
-      const shade = ctx.createLinearGradient(20, 0, 820, 0);
-      shade.addColorStop(0, "#03061a00");
-      shade.addColorStop(1, "#020614");
-      ctx.fillStyle = shade;
-      ctx.globalAlpha = .37 * lock + .53 * insert;
-      ctx.fillRect(0, -plane.y / plane.scale, 1672, plane.h / plane.scale + 2 * plane.y / plane.scale);
-      ctx.globalAlpha = 1;
-    }
     ctx.save();
-    charge(seconds, strength, strike);
+    charge(seconds, strength, strike, .37 * lock + .53 * insert);
     ctx.restore();
     if (insert) closeup(t, insert);
     rain(time, still);
     if (!insert) {
       const glint = pulse(t, 2.28, .14) + .32 * pinch;
       ctx.globalCompositeOperation = "lighter";
-      light(1172, 314, 16 + 50 * glint, 6, .18 + .32 * lock + .47 * glint, .29);
-      light(1252, 300, 20 + 71 * glint, 7, .21 + .31 * lock + .48 * glint, -.37);
+      light(ctx, 1172, 314, 16 + 50 * glint, 6, .18 + .32 * lock + .47 * glint, .29);
+      light(ctx, 1252, 300, 20 + 71 * glint, 7, .21 + .31 * lock + .48 * glint, -.37);
     }
     ctx.restore();
   };
