@@ -238,7 +238,7 @@ impl Follow {
         let Some(path) = args["path"].as_str().and_then(|p| source::relative(cwd, p)) else {
             return false;
         };
-        let text = text_content(&result["content"]);
+        let text = evidence_text(&result["content"]);
         let start = args["offset"].as_u64().unwrap_or(1) as usize;
         let count = text
             .lines()
@@ -290,7 +290,7 @@ impl Follow {
             return;
         };
         let start = args["offset"].as_u64().unwrap_or(1) as usize;
-        for (i, row) in text_content(&result["content"])
+        for (i, row) in evidence_text(&result["content"])
             .lines()
             .take(2000)
             .enumerate()
@@ -525,7 +525,7 @@ impl Follow {
                     .as_i64()
                     .is_some_and(|code| code != 0)
                 {
-                    for row in text_content(&result["content"]).lines().take(60) {
+                    for row in evidence_text(&result["content"]).lines().take(60) {
                         if let Some((path, n)) = diagnostic(&s.cwd, row) {
                             if self.seen.contains_key(&path)
                                 && !covered(&self.seen, &path, n)
@@ -547,7 +547,7 @@ impl Follow {
                 continue;
             }
             let cmd = args["command"].as_str().unwrap_or_default();
-            let text = text_content(&result["content"]);
+            let text = evidence_text(&result["content"]);
             if ps && result["details"].get("originalBytes").is_none() {
                 matched |= self.content(&s.cwd, cmd, &text, &pending);
             }

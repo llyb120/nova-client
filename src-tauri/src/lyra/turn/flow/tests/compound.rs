@@ -289,16 +289,18 @@ async fn highlighted_matches_are_verified_without_rewriting_receipts() {
     let mut state = State::default();
     begin(&mut state, &mut s, "核对记录").await;
     let cmd = "rg -n marker . | Select-String -Pattern marker";
-    for (name, file, expected) in [
-        ("stable", "marker and marker", true),
-        ("stale", "marker and changed", false),
+    for (name, file, suffix, expected) in [
+        ("stable", "marker and marker", "", true),
+        ("stale", "marker and changed", "", false),
+        ("spaces", "marker and marker  ", "  ", true),
+        ("trimmed", "marker and marker", "  ", false),
     ] {
         std::fs::write(
             root.path().join(format!("{name}.txt")),
             format!("{file}\nproof"),
         )
         .unwrap();
-        let raw = format!("{name}.txt:1:\x1b[7mmarker\x1b[0m and \x1b[7mmarker\x1b[0m\r\n");
+        let raw = format!("{name}.txt:1:\x1b[7mmarker\x1b[0m and \x1b[7mmarker\x1b[0m{suffix}\r\n");
         let result = receipt(&raw, Value::Null);
         let call = ("s".into(), "bash".into(), json!({"command":cmd}));
         state.observe_batch(&s, &[call], std::slice::from_ref(&result));
