@@ -162,6 +162,7 @@ export function TerminalPipOverlay(props: {
   agentStateLabel?: string;
   agentStateTone?: TerminalAgentTone;
   attention?: boolean;
+  focused?: boolean;
   fontSize?: number;
   hostEl: () => HTMLElement | undefined;
   onTerminalBodyRef?: (el: HTMLDivElement | undefined) => void;
@@ -404,7 +405,7 @@ export function TerminalPipOverlay(props: {
             cwd={props.cwd}
             initCommand={props.initCommand}
             altScreen={props.altScreen}
-            autoFocus
+            autoFocus={props.focused !== false}
             freezeFit={false}
             statusSummary={props.statusSummary}
             agentStateLabel={props.agentStateLabel}

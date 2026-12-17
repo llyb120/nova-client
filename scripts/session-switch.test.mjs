@@ -53,8 +53,12 @@ test("worktree 首条提示词按创建结果路由，不因后台建树失败�
       flush: fn => fn(), setState: fn => fn({ running: {} }),
       refreshThreads: noop, refreshProjects: noop, ensureModelOptions: noop,
       sendPromptTo: async (id, text, images) => sent.push({ id, text, images, cwd: latestCwd }),
+      createdThreadPaneBridge: null,
+      threadMetaFromThread: (t, running = false) => ({ ...t, running }),
+      setPaneThreads: noop,
+      buildPaneViewFromThread: (t) => ({ ...t, items: t.items ?? [] }),
     };
-    const createThread = new Function(...Object.keys(deps), `${js(`${start.replace("export ", "")}\n${pending}`)}; return createThread;`)(...Object.values(deps));
+    const createThread = new Function(...Object.keys(deps), `let openThreadRequest = 0; ${js(`${start.replace("export ", "")}\n${pending}`)}; return createThread;`)(...Object.values(deps));
     const draft = { text: "one prompt", images: [] };
     await createThread("repo", "lyra", "", "build", "", false, true, "", "topic", draft);
     await new Promise(setImmediate);

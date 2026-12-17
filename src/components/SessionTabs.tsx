@@ -1381,8 +1381,9 @@ export function SessionTabs(props: SessionTabsProps) {
                   class="ctx-item"
                   onClick={() => {
                     const key = gm().group.key;
+                    const targetColId = gm().ownerColumnId;
                     setGroupCtxMenu(null);
-                    openNewSessionForProject(key, colId());
+                    openNewSessionForProject(key, targetColId);
                   }}
                 >
                   <IconPlus size={13} />
@@ -1393,8 +1394,9 @@ export function SessionTabs(props: SessionTabsProps) {
                   class="ctx-item"
                   onClick={() => {
                     const key = gm().group.key;
+                    const targetColId = gm().ownerColumnId;
                     setGroupCtxMenu(null);
-                    void createTerminalThread(key).catch((e) => showToast(String(e)));
+                    void createTerminalThread(key, undefined, undefined, undefined, targetColId).catch((e) => showToast(String(e)));
                   }}
                 >
                   <IconTerminal size={13} />

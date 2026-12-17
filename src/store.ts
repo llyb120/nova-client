@@ -411,6 +411,57 @@ export interface PaneThreadView {
 export const [paneThreads, setPaneThreads] = createStore<Record<string, PaneThreadView>>({});
 const [paneExpanded, setPaneExpanded] = createStore<Record<string, Record<string, boolean>>>({});
 
+export interface CreatedThreadPaneBridge {
+  /** 在异步建会话开始前捕获本次新建应归属的目标分屏列（显式列 > 来源会话所在列 > 待建会话列 > 当前焦点列）。 */
+  captureTargetColumn(explicitColumnId?: string | null, sourceThreadId?: string | null): string | null;
+  /** 乐观创建占位开始：立即绑定占位 ID 到目标列并展示。 */
+  onPendingThreadStarted(pendingId: string, targetColumnId: string | null): void;
+  /** 真实会话创建落定：立即挂载到目标列标签栏并展开对应项目分组。 */
+  onThreadCreated(
+    meta: ThreadMeta,
+    targetColumnId: string | null,
+    options?: { pendingId?: string | null; activateColumnFocus?: boolean },
+  ): void;
+  /** 乐观创建失败回滚：清理占位 ID 在目标列的绑定，恢复既有标签。 */
+  onPendingThreadFailed(pendingId: string): void;
+}
+
+let createdThreadPaneBridge: CreatedThreadPaneBridge | null = null;
+
+export function registerCreatedThreadPaneBridge(bridge: CreatedThreadPaneBridge | null): void {
+  createdThreadPaneBridge = bridge;
+}
+
+function threadMetaFromThread(t: Thread, running = false): ThreadMeta {
+  return {
+    id: t.id,
+    title: t.title,
+    cwd: t.cwd,
+    agentKind: t.agentKind,
+    model: t.model ?? null,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    running,
+    ephemeral: !!t.ephemeral,
+    starred: !!t.starred,
+    unreadTurns: 0,
+    roamingRole: t.roamingRole ?? null,
+    roamingPeerName: t.roamingPeerName ?? null,
+    worktree: t.worktree ?? null,
+    experienceThread: t.experienceThread,
+    employeeThread: t.employeeThread,
+    subagent: t.subagent,
+    terminalThread: t.terminalThread,
+    terminalConfig: t.terminalConfig ?? null,
+    agyConversationId: t.agyConversationId ?? null,
+    devinSessionId: t.devinSessionId ?? null,
+    codexSessionId: t.codexSessionId ?? null,
+    parentThreadId: t.parentThreadId ?? null,
+    stageSourceThreadId: t.stageSourceThreadId ?? null,
+    teamSkills: t.teamSkills,
+  };
+}
+
 /** 供多列 ChatView / Composer 使用的统一响应式视图读取器。 */
 export function createThreadViewAccessor(threadId: () => string) {
   const isCurrent = () => threadId() === state.currentId;
@@ -1203,25 +1254,49 @@ export function setView(view: AppStore["view"]) {
   setState(s => { s.view = view; });
 }
 
-/** 打开新会话页；若当前在会话中，把工作目录与模型带给 HomeView。 */
-export function openNewSession(quote = "") {
+/** 打开新会话页；若当前在会话中（或显式指定了来源分屏的会话），把工作目录与模型带给 HomeView。 */
+export function openNewSession(quote = "", sourceThreadId?: string | null) {
   if (isFateTheme(state.theme)) setState(s => { s.fateChapter = drawChapter(s.fateChapter); });
-  const id = state.currentId;
-  if (id) {
+  const id = sourceThreadId !== undefined ? sourceThreadId : state.currentId;
+  if (id && !isPendingThreadId(id)) {
     inheritSessionDelegateDraft(id);
+    const isCurrent = id === state.currentId;
+    const pane = !isCurrent ? paneThreads[id] : undefined;
+    const snap = !isCurrent ? threadSnapshots.peek(id) : undefined;
     const meta = state.threads.find((thread) => thread.id === id);
-    // worktree 会话的 state.cwd 已指向 worktree 工作目录，新会话应留在同一 worktree；
+    const sourceCwd = isCurrent
+      ? state.cwd
+      : (pane?.cwd || snap?.cwd || meta?.cwd || "");
+    const sourceTitle = isCurrent
+      ? state.title
+      : (pane?.title || snap?.title || meta?.title || "");
+    const sourceAgentKind = isCurrent
+      ? state.agentKind
+      : (pane?.agentKind || snap?.agentKind || meta?.agentKind || lastUsed.agentKind());
+    const sourceModel = isCurrent
+      ? state.model
+      : (pane?.model || snap?.model || meta?.model || lastUsed.model(sourceAgentKind));
+    const sourceMode = isCurrent
+      ? state.mode
+      : (pane?.mode || snap?.mode || lastUsed.mode(sourceAgentKind));
+    const sourceEffort = isCurrent
+      ? state.reasoningEffort
+      : (pane?.reasoningEffort || snap?.reasoningEffort || lastUsed.reasoningEffort(sourceAgentKind));
+    const sourceRoamingPeer = isCurrent
+      ? state.roamingPeer
+      : (pane?.roamingPeer ?? (snap?.roamingRole === "guest" ? snap.roamingPeer ?? null : null));
+    // worktree 会话的 cwd 已指向 worktree 工作目录，新会话应留在同一 worktree；
     // 只有 cwd 缺失时才回退到源仓库（后端也会按已知 worktree 目录补齐标注）。
-    const cwd = state.cwd || meta?.worktree?.repo || "";
+    const cwd = sourceCwd || meta?.worktree?.repo || "";
     // 临时目录不复用：否则多次「新会话」会把互不相关的任务堆在同一个临时目录里。
     const freshScratch = isScratch(cwd);
-    const agentKind = meta?.terminalThread ? lastUsed.agentKind() : state.agentKind;
+    const agentKind = meta?.terminalThread ? lastUsed.agentKind() : sourceAgentKind;
     const terminalMenuId = meta?.terminalThread
       ? resolveTerminalMenuId(
           {
             terminalThread: meta.terminalThread,
-            terminalConfig: meta.terminalConfig ?? threadSnapshots.get(id)?.terminalConfig ?? null,
-            title: meta.title || state.title,
+            terminalConfig: meta.terminalConfig ?? threadSnapshots.peek(id)?.terminalConfig ?? null,
+            title: meta.title || sourceTitle,
           },
           state.settings?.terminalMenuItems,
         )
@@ -1229,17 +1304,17 @@ export function openNewSession(quote = "") {
     const seed: PendingNewSessionSeed = {
       cwd: freshScratch ? "" : cwd,
       agentKind,
-      model: meta?.terminalThread ? lastUsed.model(agentKind) : state.model,
-      mode: meta?.terminalThread ? lastUsed.mode(agentKind) : state.mode,
-      reasoningEffort: meta?.terminalThread ? lastUsed.reasoningEffort(agentKind) : state.reasoningEffort,
+      model: meta?.terminalThread ? lastUsed.model(agentKind) : sourceModel,
+      mode: meta?.terminalThread ? lastUsed.mode(agentKind) : sourceMode,
+      reasoningEffort: meta?.terminalThread ? lastUsed.reasoningEffort(agentKind) : sourceEffort,
       roam: null,
       freshScratch,
       quote: quote.trim(),
       terminalMenuId,
     };
-    if (meta?.roamingRole === "guest" && state.roamingPeer) {
-      seed.roam = { peerToken: state.roamingPeer, folder: state.cwd };
-      seed.cwd = state.cwd;
+    if (meta?.roamingRole === "guest" && sourceRoamingPeer) {
+      seed.roam = { peerToken: sourceRoamingPeer, folder: sourceCwd };
+      seed.cwd = sourceCwd;
     }
     setState(s => { s.pendingNewSessionSeed = seed; });
   } else {
@@ -1617,9 +1692,12 @@ export async function createRoamingThread(
   worktree = false,
   worktreeBranch = "",
   worktreeBase = "",
+  targetColumnId?: string | null,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
+  const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(targetColumnId) ?? null;
+  const initialCurrentId = state.currentId;
   const t = await api.createRoamingThread(
     peer.token,
     peer.name,
@@ -1634,26 +1712,53 @@ export async function createRoamingThread(
   );
   rememberThreadSnapshot(t);
   if (submittedChapter != null) rememberChapter(t.id, submittedChapter);
-  flush(() => setState(s => {
-    Object.assign(s, {
-      expanded: {},
-      currentId: t.id,
-      items: t.items,
-      plan: (t.plan as PlanEntry[] | null) ?? null,
-      proposedPlan: null,
-      cwd: t.cwd,
-      title: t.title,
-      agentKind: t.agentKind,
-      model: t.model ?? "",
-      mode: t.mode ?? "",
-      reasoningEffort: t.reasoningEffort ?? "",
-      teamSkills: t.teamSkills ?? [],
-      roamingPeer: peer.token,
-      loadingThread: false,
-      threadLoadError: null,
+  const meta = threadMetaFromThread(t, false);
+  const stayFocused = state.currentId === initialCurrentId;
+  if (stayFocused) {
+    ++openThreadRequest;
+    flush(() => {
+      setState(s => {
+        if (!s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        Object.assign(s, {
+          expanded: {},
+          view: "home",
+          currentId: t.id,
+          items: t.items,
+          plan: (t.plan as PlanEntry[] | null) ?? null,
+          proposedPlan: null,
+          cwd: t.cwd,
+          title: t.title,
+          agentKind: t.agentKind,
+          model: t.model ?? "",
+          mode: t.mode ?? "",
+          reasoningEffort: t.reasoningEffort ?? "",
+          teamSkills: t.teamSkills ?? [],
+          roamingPeer: peer.token,
+          loadingThread: false,
+          threadLoadError: null,
+        });
+        s.running[t.id] = false;
+      });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: true,
+      });
     });
-    s.running[t.id] = false;
-  }));
+  } else {
+    flush(() => {
+      setState(s => {
+        if (!s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        s.running[t.id] = false;
+      });
+      setPaneThreads(s => { s[t.id] = { ...buildPaneViewFromThread(t, false), roamingPeer: peer.token }; });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: false,
+      });
+    });
+  }
   reportActivity(true);
   void refreshThreads();
   void ensureModelOptions(t.agentKind);
@@ -1905,7 +2010,11 @@ export async function openThread(id: string) {
   // 分屏场景：若要切换的会话已经在另一列实时渲染，直接做无闪烁交接（零清屏、零丢流）。
   const promotedPane = switching ? paneThreads[id] : undefined;
   const canPromotePane = !!(promotedPane && !promotedPane.loadingThread && !promotedPane.threadLoadError);
-  const keepPreviousLive = !!(switching && previousId && visiblePaneThreadIds.has(previousId));
+  const keepPreviousLive = !!(
+    switching &&
+    previousId &&
+    (visiblePaneThreadIds.has(previousId) || isPendingThreadId(previousId))
+  );
 
   if (switching) {
     rememberCurrentThreadSnapshot();
@@ -2185,9 +2294,12 @@ export async function createThread(
   worktreeBase = "",
   worktreePrompt?: PromptDraft,
   delegateDraft?: SessionDelegateDraft | null,
+  targetColumnId?: string | null,
 ): Promise<string> {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
+  const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(targetColumnId) ?? null;
+  const initialCurrentId = state.currentId;
   let t: Thread;
   try {
     t = await api.createThread(
@@ -2218,25 +2330,52 @@ export async function createThread(
   const storedAgentKind = t.agentKind;
   lastUsed.setMode(storedAgentKind, t.mode ?? "");
   lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
-  flush(() => setState(s => {
-    Object.assign(s, {
-      expanded: {},
-      currentId: t.id,
-      items: t.items,
-      plan: (t.plan as PlanEntry[] | null) ?? null,
-      proposedPlan: null,
-      cwd: t.cwd,
-      title: t.title,
-      agentKind: storedAgentKind,
-      model: t.model ?? "",
-      mode: t.mode ?? "",
-      reasoningEffort: t.reasoningEffort ?? "",
-      teamSkills: t.teamSkills ?? [],
-      loadingThread: false,
-      threadLoadError: null,
+  const meta = threadMetaFromThread(t, false);
+  const stayFocused = state.currentId === initialCurrentId;
+  if (stayFocused) {
+    ++openThreadRequest;
+    flush(() => {
+      setState(s => {
+        if (Array.isArray(s.threads) && !s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        Object.assign(s, {
+          expanded: {},
+          view: "home",
+          currentId: t.id,
+          items: t.items,
+          plan: (t.plan as PlanEntry[] | null) ?? null,
+          proposedPlan: null,
+          cwd: t.cwd,
+          title: t.title,
+          agentKind: storedAgentKind,
+          model: t.model ?? "",
+          mode: t.mode ?? "",
+          reasoningEffort: t.reasoningEffort ?? "",
+          teamSkills: t.teamSkills ?? [],
+          loadingThread: false,
+          threadLoadError: null,
+        });
+        s.running[t.id] = false;
+      });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: true,
+      });
     });
-    s.running[t.id] = false;
-  }));
+  } else {
+    flush(() => {
+      setState(s => {
+        if (Array.isArray(s.threads) && !s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        s.running[t.id] = false;
+      });
+      setPaneThreads(s => { s[t.id] = buildPaneViewFromThread(t, false); });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: false,
+      });
+    });
+  }
   reportActivity(true);
   void refreshThreads();
   void refreshProjects();
@@ -2255,7 +2394,10 @@ export async function createTerminalThread(
   preset?: TerminalMenuItem,
   draft?: PromptDraft,
   delegateDraft?: SessionDelegateDraft | null,
+  targetColumnId?: string | null,
 ): Promise<string> {
+  const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(targetColumnId) ?? null;
+  const initialCurrentId = state.currentId;
   const isAgy = preset?.mode === "antigravity";
   const isDevin = preset?.mode === "devin";
   const isCodex = preset?.mode === "codex";
@@ -2314,46 +2456,55 @@ export async function createTerminalThread(
     }
   }
   const meta: ThreadMeta = {
-    id: t.id,
-    title: t.title,
-    cwd: t.cwd,
-    agentKind: t.agentKind,
-    model: t.model ?? null,
-    createdAt: t.createdAt,
-    updatedAt: t.updatedAt,
-    running: false,
-    ephemeral: !!t.ephemeral,
-    starred: !!t.starred,
-    unreadTurns: 0,
-    worktree: t.worktree ?? null,
+    ...threadMetaFromThread(t, false),
     terminalThread: true,
-    terminalConfig: t.terminalConfig ?? null,
   };
-  flush(() => setState(s => {
-    if (!s.threads.some(item => item.id === t.id)) {
-      s.threads.unshift(meta);
-    }
-    Object.assign(s, {
-      expanded: {},
-      view: "home",
-      currentId: t.id,
-      items: [],
-      plan: null,
-      proposedPlan: null,
-      cwd: t.cwd,
-      title: t.title,
-      agentKind: t.agentKind,
-      model: "",
-      mode: "",
-      reasoningEffort: "",
-      teamSkills: [],
-      roamingPeer: null,
-      loadingThread: false,
-      threadLoadError: null,
-      liveUsage: null,
+  const stayFocused = state.currentId === initialCurrentId;
+  if (stayFocused) {
+    ++openThreadRequest;
+    flush(() => {
+      setState(s => {
+        if (!s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        Object.assign(s, {
+          expanded: {},
+          view: "home",
+          currentId: t.id,
+          items: [],
+          plan: null,
+          proposedPlan: null,
+          cwd: t.cwd,
+          title: t.title,
+          agentKind: t.agentKind,
+          model: "",
+          mode: "",
+          reasoningEffort: "",
+          teamSkills: [],
+          roamingPeer: null,
+          loadingThread: false,
+          threadLoadError: null,
+          liveUsage: null,
+        });
+        s.running[t.id] = false;
+      });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: true,
+      });
     });
-    s.running[t.id] = false;
-  }));
+  } else {
+    flush(() => {
+      setState(s => {
+        if (!s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        s.running[t.id] = false;
+      });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: false,
+      });
+    });
+  }
   reportActivity(true);
   void refreshThreads();
   void refreshProjects();
@@ -2374,6 +2525,8 @@ export async function handoffAgyTerminalThread(
   targetAccountId: string,
   extraNote?: string,
 ): Promise<string> {
+  const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(null, sourceThreadId) ?? null;
+  const initialCurrentId = state.currentId;
   const result = await api.handoffAgyTerminalThread(
     sourceThreadId,
     targetAccountId,
@@ -2386,46 +2539,55 @@ export async function handoffAgyTerminalThread(
   }
   rememberThreadSnapshot(t);
   const meta: ThreadMeta = {
-    id: t.id,
-    title: t.title,
-    cwd: t.cwd,
-    agentKind: t.agentKind,
-    model: t.model ?? null,
-    createdAt: t.createdAt,
-    updatedAt: t.updatedAt,
-    running: false,
-    ephemeral: !!t.ephemeral,
-    starred: !!t.starred,
-    unreadTurns: 0,
-    worktree: t.worktree ?? null,
+    ...threadMetaFromThread(t, false),
     terminalThread: true,
-    terminalConfig: t.terminalConfig ?? null,
   };
-  flush(() => setState(s => {
-    if (!s.threads.some(item => item.id === t.id)) {
-      s.threads.unshift(meta);
-    }
-    Object.assign(s, {
-      expanded: {},
-      view: "home",
-      currentId: t.id,
-      items: [],
-      plan: null,
-      proposedPlan: null,
-      cwd: t.cwd,
-      title: t.title,
-      agentKind: t.agentKind,
-      model: "",
-      mode: "",
-      reasoningEffort: "",
-      teamSkills: [],
-      roamingPeer: null,
-      loadingThread: false,
-      threadLoadError: null,
-      liveUsage: null,
+  const stayFocused = state.currentId === initialCurrentId;
+  if (stayFocused) {
+    ++openThreadRequest;
+    flush(() => {
+      setState(s => {
+        if (!s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        Object.assign(s, {
+          expanded: {},
+          view: "home",
+          currentId: t.id,
+          items: [],
+          plan: null,
+          proposedPlan: null,
+          cwd: t.cwd,
+          title: t.title,
+          agentKind: t.agentKind,
+          model: "",
+          mode: "",
+          reasoningEffort: "",
+          teamSkills: [],
+          roamingPeer: null,
+          loadingThread: false,
+          threadLoadError: null,
+          liveUsage: null,
+        });
+        s.running[t.id] = false;
+      });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: true,
+      });
     });
-    s.running[t.id] = false;
-  }));
+  } else {
+    flush(() => {
+      setState(s => {
+        if (!s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        s.running[t.id] = false;
+      });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: false,
+      });
+    });
+  }
   const targetAcc = state.antigravityAccounts?.accounts.find((acc) => acc.id === targetAccountId);
   const accName = targetAcc?.label?.trim() || targetAcc?.email?.trim() || "新账号";
   const detail = result.turnCount > 0
@@ -2443,6 +2605,8 @@ export async function handoffCodexTerminalThread(
   targetAccountId: string,
   extraNote?: string,
 ): Promise<string> {
+  const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(null, sourceThreadId) ?? null;
+  const initialCurrentId = state.currentId;
   const result = await api.handoffCodexTerminalThread(
     sourceThreadId,
     targetAccountId,
@@ -2455,46 +2619,55 @@ export async function handoffCodexTerminalThread(
   }
   rememberThreadSnapshot(t);
   const meta: ThreadMeta = {
-    id: t.id,
-    title: t.title,
-    cwd: t.cwd,
-    agentKind: t.agentKind,
-    model: t.model ?? null,
-    createdAt: t.createdAt,
-    updatedAt: t.updatedAt,
-    running: false,
-    ephemeral: !!t.ephemeral,
-    starred: !!t.starred,
-    unreadTurns: 0,
-    worktree: t.worktree ?? null,
+    ...threadMetaFromThread(t, false),
     terminalThread: true,
-    terminalConfig: t.terminalConfig ?? null,
   };
-  flush(() => setState(s => {
-    if (!s.threads.some(item => item.id === t.id)) {
-      s.threads.unshift(meta);
-    }
-    Object.assign(s, {
-      expanded: {},
-      view: "home",
-      currentId: t.id,
-      items: [],
-      plan: null,
-      proposedPlan: null,
-      cwd: t.cwd,
-      title: t.title,
-      agentKind: t.agentKind,
-      model: "",
-      mode: "",
-      reasoningEffort: "",
-      teamSkills: [],
-      roamingPeer: null,
-      loadingThread: false,
-      threadLoadError: null,
-      liveUsage: null,
+  const stayFocused = state.currentId === initialCurrentId;
+  if (stayFocused) {
+    ++openThreadRequest;
+    flush(() => {
+      setState(s => {
+        if (!s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        Object.assign(s, {
+          expanded: {},
+          view: "home",
+          currentId: t.id,
+          items: [],
+          plan: null,
+          proposedPlan: null,
+          cwd: t.cwd,
+          title: t.title,
+          agentKind: t.agentKind,
+          model: "",
+          mode: "",
+          reasoningEffort: "",
+          teamSkills: [],
+          roamingPeer: null,
+          loadingThread: false,
+          threadLoadError: null,
+          liveUsage: null,
+        });
+        s.running[t.id] = false;
+      });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: true,
+      });
     });
-    s.running[t.id] = false;
-  }));
+  } else {
+    flush(() => {
+      setState(s => {
+        if (!s.threads.some(item => item.id === t.id)) {
+          s.threads.unshift(meta);
+        }
+        s.running[t.id] = false;
+      });
+      createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+        activateColumnFocus: false,
+      });
+    });
+  }
   const targetAcc = state.codexAccounts?.accounts.find((acc) => acc.id === targetAccountId);
   const accName = targetAcc?.label?.trim() || targetAcc?.email?.trim() || "新账号";
   const detail = result.turnCount > 0
@@ -2599,38 +2772,45 @@ export function createThreadOptimistic(
   ephemeral: boolean,
   autoScene = "",
   delegateDraft?: SessionDelegateDraft | null,
+  targetColumnId?: string | null,
 ): void {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
   const pendingId = PENDING_THREAD_PREFIX + crypto.randomUUID();
+  const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(targetColumnId) ?? null;
   const hasDelegateDraft = Boolean(delegateDraft?.enabled && delegateDraft.targets.length > 0);
   if (hasDelegateDraft) {
     setPendingThreadDelegateDraft(pendingId, delegateDraft);
   }
-  setState(s => { Object.assign(s, {
-    expanded: {},
-    currentId: pendingId,
-    items: [],
-    plan: null,
-    proposedPlan: null,
-    cwd,
-    title: "",
-    agentKind,
-    model,
-    mode,
-    reasoningEffort,
-    teamSkills: [],
-    loadingThread: false,
-    threadLoadError: null,
-  }); });
-  // 用户消息立即上屏，与 deliverPrompt 的乐观项同一约定（负 id 临时项）。
-  setState(s => { s.items[0] = {
-    type: "user",
-    id: -Date.now(),
-    text,
-    images,
-    ts: Date.now(),
-  } as Item; });
+  ++openThreadRequest;
+  flush(() => {
+    setState(s => { Object.assign(s, {
+      expanded: {},
+      view: "home",
+      currentId: pendingId,
+      items: [
+        {
+          type: "user",
+          id: -Date.now(),
+          text,
+          images,
+          ts: Date.now(),
+        } as Item,
+      ],
+      plan: null,
+      proposedPlan: null,
+      cwd,
+      title: "",
+      agentKind,
+      model,
+      mode,
+      reasoningEffort,
+      teamSkills: [],
+      loadingThread: false,
+      threadLoadError: null,
+    }); });
+    createdThreadPaneBridge?.onPendingThreadStarted(pendingId, resolvedTargetColumnId);
+  });
   bumpChatScrollToBottom();
   void (async () => {
     let createdId: string | null = null;
@@ -2661,34 +2841,78 @@ export function createThreadOptimistic(
       const storedAgentKind = t.agentKind;
       lastUsed.setMode(storedAgentKind, t.mode ?? "");
       lastUsed.setReasoningEffort(storedAgentKind, t.reasoningEffort ?? "");
-      // 用户可能已切走：仅在仍停留在该占位会话时才缓存并接管界面，
-      // 避免把刚创建的空快照塞进缓存后直接在后台发消息。
+      const meta = threadMetaFromThread(t, true);
+      // 用户可能已切走（如在分屏另一列继续操作）：仍把新建会话自动挂到发起分屏列并后台续发，不抢占当前焦点列；
+      // 切走后仅写入实时分屏视图，不把尚未发消息的空快照塞进 LRU 缓存。
       if (state.currentId === pendingId) {
         rememberThreadSnapshot(t);
+        ++openThreadRequest;
         optimisticHandoffs.set(t.id, pendingId);
-        flush(() => setState(s => {
-          Object.assign(s, {
-            currentId: t.id,
-            items: t.items,
-            plan: (t.plan as PlanEntry[] | null) ?? null,
-            proposedPlan: null,
-            cwd: t.cwd,
-            title: t.title,
-            agentKind: storedAgentKind,
-            model: t.model ?? "",
-            mode: t.mode ?? "",
-            reasoningEffort: t.reasoningEffort ?? "",
-            teamSkills: t.teamSkills ?? [],
-            loadingThread: false,
-            threadLoadError: null,
+        flush(() => {
+          setState(s => {
+            if (Array.isArray(s.threads) && !s.threads.some(item => item.id === t.id)) {
+              s.threads.unshift(meta);
+            }
+            Object.assign(s, {
+              currentId: t.id,
+              items: t.items,
+              plan: (t.plan as PlanEntry[] | null) ?? null,
+              proposedPlan: null,
+              cwd: t.cwd,
+              title: t.title,
+              agentKind: storedAgentKind,
+              model: t.model ?? "",
+              mode: t.mode ?? "",
+              reasoningEffort: t.reasoningEffort ?? "",
+              teamSkills: t.teamSkills ?? [],
+              loadingThread: false,
+              threadLoadError: null,
+            });
+            s.running[t.id] = true;
           });
-          s.running[t.id] = true;
-        }));
+          if (paneThreads[pendingId]) setPaneThreads(s => { delete s[pendingId]; });
+          if (paneExpanded[pendingId]) setPaneExpanded(s => { delete s[pendingId]; });
+          createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+            pendingId,
+            activateColumnFocus: true,
+          });
+        });
         if (hasDelegateDraft) clearPendingThreadDelegateDraft(pendingId);
         reportActivity(true);
         await sendPromptTo(t.id, text, images);
       } else {
         if (hasDelegateDraft) clearPendingThreadDelegateDraft(pendingId);
+        const pendingView = paneThreads[pendingId];
+        const carriedItems = pendingView?.items.length
+          ? snapshot(pendingView.items)
+          : [{
+              type: "user",
+              id: -Date.now(),
+              text,
+              images,
+              ts: Date.now(),
+            } as Item];
+        flush(() => {
+          setState(s => {
+            if (Array.isArray(s.threads) && !s.threads.some(item => item.id === t.id)) {
+              s.threads.unshift(meta);
+            }
+            s.running[t.id] = true;
+          });
+          setPaneThreads(s => {
+            delete s[pendingId];
+            s[t.id] = {
+              ...buildPaneViewFromThread(t, false),
+              items: carriedItems,
+            };
+          });
+          setPaneExpanded(s => { delete s[pendingId]; });
+          createdThreadPaneBridge?.onThreadCreated(meta, resolvedTargetColumnId, {
+            pendingId,
+            activateColumnFocus: false,
+          });
+        });
+        reportActivity(true);
         // 已切走：后台建好后直接发；走 sendPromptTo 统一拦截 /fire 等
         // 内置命令，running 状态由 deliverPrompt 维护。
         await sendPromptTo(t.id, text, images);
@@ -2698,10 +2922,14 @@ export function createThreadOptimistic(
       void ensureModelOptions(storedAgentKind);
     } catch (error) {
       if (hasDelegateDraft) clearPendingThreadDelegateDraft(pendingId);
+      if (paneThreads[pendingId]) setPaneThreads(s => { delete s[pendingId]; });
+      if (paneExpanded[pendingId]) setPaneExpanded(s => { delete s[pendingId]; });
       if (createdId) {
         const id = createdId;
         setState(s => { s.running[id] = false; });
         optimisticRunningThreads.delete(createdId);
+      } else {
+        createdThreadPaneBridge?.onPendingThreadFailed(pendingId);
       }
       if (state.currentId === pendingId || (createdId && state.currentId === createdId)) {
         rememberPromptDraft(text, images);
@@ -3140,16 +3368,24 @@ async function deliverPrompt(threadId: string, text: string, images: PromptImage
   await assertThreadBackend(threadId);
   rememberPromptDisplay(text, typed);
   // 后端 user 事件到达前先把用户刚发送的内容上屏，避免首轮仍显示“请在下方输入”。
-  // applyUpsert 收到真实 user item 后会移除这个负 id 临时项。
-  const optimisticId = state.currentId === threadId ? -Date.now() : null;
+  // applyUpsert / applyPaneOp 收到真实 user item 后会移除这个负 id 临时项。
+  const isForeground = state.currentId === threadId;
+  const bgPane = !isForeground ? paneThreads[threadId] : undefined;
+  const needsBgOptimistic = !!(bgPane && !bgPane.items.some((item) => item.type === "user" && item.id < 0));
+  const optimisticId = isForeground || needsBgOptimistic ? -Date.now() : null;
   if (optimisticId !== null) {
-    setState(s => { s.items.push({
+    const optimisticItem = {
       type: "user",
       id: optimisticId,
       text,
       images,
       ts: Date.now(),
-    } as Item); });
+    } as Item;
+    if (isForeground) {
+      setState(s => { s.items.push(optimisticItem); });
+    } else if (needsBgOptimistic) {
+      setPaneThreads(s => { s[threadId]?.items.push(optimisticItem); });
+    }
   }
   // 当前会话的乐观上屏已触发吸底；发给其它列时也让该列自己的侧栏能响应，但不得带动当前列。
   bumpChatScrollToBottom(threadId);
@@ -3180,8 +3416,14 @@ async function deliverPrompt(threadId: string, text: string, images: PromptImage
     await api.sendPrompt(threadId, outbound, images);
   } catch (e) {
     optimisticRunningThreads.delete(threadId);
-    if (optimisticId !== null && state.currentId === threadId) {
-      setState(s => { s.items = s.items.filter(item => item.id !== optimisticId); });
+    if (optimisticId !== null) {
+      if (state.currentId === threadId) {
+        setState(s => { s.items = s.items.filter(item => item.id !== optimisticId); });
+      } else if (paneThreads[threadId]) {
+        setPaneThreads(s => {
+          if (s[threadId]) s[threadId].items = s[threadId].items.filter(item => item.id !== optimisticId);
+        });
+      }
     }
     if (resumedFireStep && fireRelaySteps.get(threadId) === resumedFireStep) {
       fireRelaySteps.delete(threadId);

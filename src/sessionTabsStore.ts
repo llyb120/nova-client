@@ -7,6 +7,7 @@ import {
   lastUsed,
   openNewSession,
   openThread,
+  registerCreatedThreadPaneBridge,
   restoreSettled,
   setState,
   setView,
@@ -765,8 +766,36 @@ async function syncFocusedColumnToStore(targetCol: PaneColumn): Promise<void> {
   }
 }
 
+let pendingNewSessionColumnId: string | null = null;
+const pendingThreadColumns = new Map<string, string>();
+let syncedCurrentId: string | null | undefined = undefined;
+
+function projectKeyForCreatedMeta(meta: ThreadMeta, rootId: string): string {
+  const g = untrack(threadGraph);
+  const anchor = (rootId !== meta.id ? g.byId.get(rootId) : undefined) ?? meta;
+  const raw = anchor.worktree?.path
+    ? anchor.worktree.repo
+    : isScratch(anchor.cwd)
+      ? scratchParent(anchor.cwd)
+      : anchor.cwd;
+  return normalizeProjectPath(raw) || "__scratch__";
+}
+
+function resolveValidColumnId(
+  ps: PaneColumnsState,
+  ...candidates: Array<string | null | undefined>
+): string | null {
+  for (const candidate of candidates) {
+    if (candidate && ps.columns.some((c) => c.id === candidate)) {
+      return candidate;
+    }
+  }
+  return ps.columns[0]?.id ?? null;
+}
+
 /** 聚焦指定分屏列，并同步全窗唯一右侧侧边栏与全局焦点会话。 */
 export async function focusColumn(columnId: string): Promise<void> {
+  pendingNewSessionColumnId = null;
   const ps = paneState();
   const target = ps.columns.find((c) => c.id === columnId);
   if (!target) return;
@@ -778,13 +807,18 @@ export async function focusColumn(columnId: string): Promise<void> {
 
 /** 打开全屏新会话页（记录发起列作为新建完成后的归属列，不清空各分屏已打开会话）。 */
 export function openNewSessionInColumn(columnId?: string | null, quote = ""): void {
-  const targetId = columnId ?? focusedColumnId();
-  setPaneState((ps) =>
-    ps.columns.some((c) => c.id === targetId) && ps.focusedColumnId !== targetId
-      ? { ...ps, focusedColumnId: targetId }
-      : ps,
-  );
-  openNewSession(quote);
+  const ps = untrack(paneState);
+  const targetId = resolveValidColumnId(ps, columnId, ps.focusedColumnId);
+  const targetCol = targetId ? ps.columns.find((c) => c.id === targetId) : undefined;
+  const sourceThreadId =
+    targetCol?.activeThreadId && !isPendingThreadId(targetCol.activeThreadId)
+      ? targetCol.activeThreadId
+      : (targetCol?.activeTabId ?? state.currentId);
+  pendingNewSessionColumnId = targetId;
+  if (targetId && ps.focusedColumnId !== targetId) {
+    setPaneState({ ...ps, focusedColumnId: targetId });
+  }
+  openNewSession(quote, sourceThreadId);
 }
 
 /** 新建左右分屏列（可选把指定标签移入新列，或直接在新列打开指定会话/首页）。 */
@@ -794,6 +828,7 @@ export async function splitColumn(options?: {
   moveTabId?: string | null;
   openThreadId?: string | null;
 }): Promise<boolean> {
+  pendingNewSessionColumnId = null;
   const openRootId = options?.openThreadId ? (resolveRootId(options.openThreadId) ?? options.openThreadId) : null;
   const next = splitColumnPure(paneState(), {
     anchorColumnId: options?.anchorColumnId,
@@ -828,6 +863,7 @@ export async function moveTabToColumn(
   targetColumnId: string,
   insertTarget?: { tabId: string; after: boolean },
 ): Promise<boolean> {
+  pendingNewSessionColumnId = null;
   const next = moveTabToColumnPure(paneState(), rootId, targetColumnId, insertTarget);
   if (!next) return false;
   setPaneState(next);
@@ -849,6 +885,7 @@ export async function moveGroupToColumn(
   sourceColumnId: string,
   targetColumnId: string | "new-right",
 ): Promise<boolean> {
+  pendingNewSessionColumnId = null;
   const group = openTabGroups(sourceColumnId).find((g) => g.key === projectKey);
   if (!group || group.tabs.length === 0) return false;
   const tabIds = group.tabs.map((t) => t.id);
@@ -1022,6 +1059,7 @@ export async function activateTab(
   threadId: string,
   options?: { exactThread?: boolean; closeOverlay?: boolean; columnId?: string },
 ): Promise<void> {
+  pendingNewSessionColumnId = null;
   const visible = visibleThreadsList();
   const targetMeta = visible.find((t) => t.id === threadId);
   if (!targetMeta) return;
@@ -1365,14 +1403,19 @@ export function toggleFavoriteProject(path: string): void {
 export function openNewSessionForProject(cwd: string, columnId?: string | null): void {
   const normalized = normalizeProjectPath(cwd);
   const agentKind = lastUsed.agentKind();
-  const targetColId = columnId ?? focusedColumnId();
-  setPaneState((ps) =>
-    ps.columns.some((c) => c.id === targetColId) && ps.focusedColumnId !== targetColId
-      ? { ...ps, focusedColumnId: targetColId }
-      : ps,
-  );
-  // 从已有会话在此项目新建时同样继承它的指挥/规划器配置；仅在确有源会话时复制，避免清空草稿页刚编辑的草稿。
-  if (state.currentId) inheritSessionDelegateDraft(state.currentId);
+  const ps = untrack(paneState);
+  const targetColId = resolveValidColumnId(ps, columnId, ps.focusedColumnId);
+  const targetCol = targetColId ? ps.columns.find((c) => c.id === targetColId) : undefined;
+  const sourceThreadId =
+    targetCol?.activeThreadId && !isPendingThreadId(targetCol.activeThreadId)
+      ? targetCol.activeThreadId
+      : (targetCol?.activeTabId ?? state.currentId);
+  pendingNewSessionColumnId = targetColId;
+  if (targetColId && ps.focusedColumnId !== targetColId) {
+    setPaneState({ ...ps, focusedColumnId: targetColId });
+  }
+  // 从已有会话在此项目新建时同样继承发起分屏的指挥/规划器配置；仅在确有源会话时复制，避免清空草稿页刚编辑的草稿。
+  if (sourceThreadId && !isPendingThreadId(sourceThreadId)) inheritSessionDelegateDraft(sourceThreadId);
   setState((s) => {
     if (isFateTheme(s.theme)) s.fateChapter = drawChapter(s.fateChapter);
     s.pendingNewSessionSeed = {
@@ -1556,12 +1599,107 @@ export function formatElapsedDuration(sinceMs: number | null, nowMs: number): st
   return `${secs}s`;
 }
 
+// ===== Bridge newly created threads to their initiating split column =====
+registerCreatedThreadPaneBridge({
+  captureTargetColumn(explicitColumnId, sourceThreadId) {
+    return untrack(() => {
+      const ps = paneState();
+      if (explicitColumnId && ps.columns.some((c) => c.id === explicitColumnId)) {
+        pendingNewSessionColumnId = null;
+        return explicitColumnId;
+      }
+      if (sourceThreadId) {
+        const g = threadGraph();
+        const rootId = g.rootIdById.get(sourceThreadId) ?? sourceThreadId;
+        const owner = ps.columns.find((c) => c.tabIds.includes(rootId));
+        if (owner) {
+          pendingNewSessionColumnId = null;
+          return owner.id;
+        }
+      }
+      const pendingTarget = pendingNewSessionColumnId;
+      pendingNewSessionColumnId = null;
+      return resolveValidColumnId(ps, pendingTarget, ps.focusedColumnId);
+    });
+  },
+  onPendingThreadStarted(pendingId, targetColumnId) {
+    untrack(() => {
+      const ps = paneState();
+      const colId = resolveValidColumnId(ps, targetColumnId, ps.focusedColumnId);
+      if (!colId) return;
+      pendingThreadColumns.set(pendingId, colId);
+      setPaneState({
+        columns: ps.columns.map((c) =>
+          c.id === colId ? { ...c, activeTabId: null, activeThreadId: pendingId } : c,
+        ),
+        focusedColumnId: colId,
+      });
+    });
+  },
+  onThreadCreated(meta, targetColumnId, options) {
+    untrack(() => {
+      const pendingId = options?.pendingId ?? null;
+      const activateColumnFocus = options?.activateColumnFocus !== false;
+      const pendingColId = pendingId ? (pendingThreadColumns.get(pendingId) ?? null) : null;
+      if (pendingId) pendingThreadColumns.delete(pendingId);
+
+      const g = threadGraph();
+      const rootId = meta.parentThreadId
+        ? (g.rootIdById.get(meta.parentThreadId) ?? g.rootIdById.get(meta.id) ?? meta.id)
+        : meta.id;
+      const ps = paneState();
+      const existingOwner = ps.columns.find((c) => c.tabIds.includes(rootId));
+      const resolvedColId =
+        existingOwner?.id ?? resolveValidColumnId(ps, pendingColId, targetColumnId, ps.focusedColumnId);
+      if (!resolvedColId) return;
+
+      const nextCols = ps.columns.map((c) => {
+        if (c.id === resolvedColId) {
+          const tabIds = c.tabIds.includes(rootId) ? c.tabIds : [...c.tabIds, rootId];
+          return {
+            ...c,
+            tabIds,
+            activeTabId: rootId,
+            activeThreadId: meta.id,
+          };
+        }
+        if (pendingId && c.activeThreadId === pendingId) {
+          const fallback = c.tabIds[0] ?? null;
+          return { ...c, activeTabId: fallback, activeThreadId: fallback };
+        }
+        return c;
+      });
+      const nextFocused = activateColumnFocus ? resolvedColId : ps.focusedColumnId;
+      setPaneState({ columns: nextCols, focusedColumnId: nextFocused });
+      if (activateColumnFocus) {
+        syncedCurrentId = meta.id;
+      }
+      setClosedTabIds((prev) => (prev.includes(rootId) ? prev.filter((id) => id !== rootId) : prev));
+      if (!pinnedTabSet().has(rootId)) {
+        expandTabGroup(projectKeyForCreatedMeta(meta, rootId));
+      }
+    });
+  },
+  onPendingThreadFailed(pendingId) {
+    untrack(() => {
+      pendingThreadColumns.delete(pendingId);
+      const ps = paneState();
+      let changed = false;
+      const nextCols = ps.columns.map((c) => {
+        if (c.activeThreadId !== pendingId) return c;
+        changed = true;
+        const fallback = c.tabIds[0] ?? null;
+        return { ...c, activeTabId: fallback, activeThreadId: fallback };
+      });
+      if (changed) {
+        setPaneState({ ...ps, columns: nextCols });
+      }
+    });
+  },
+});
+
 // ===== Global reactive synchronizers =====
 createRoot(() => {
-  // 仅当 state.currentId 实际完成列同步（或清空为 null）时才推进；
-  // 新建会话在 refreshThreads() 返回前尚未进入 threadGraph，不能提前消耗同步标记，否则新会话会从标签与视图中消失。
-  let syncedCurrentId: string | null | undefined = undefined;
-
   // 1. 同步外部直接调用 openThread/createThread/closeThread 导致的 state.currentId 变化，
   //    并严格等待线程列表加载完成后再清理无效/已删除标签，绝不在启动空列表阶段误清空。
   createEffect(
@@ -1571,14 +1709,18 @@ createRoot(() => {
       const settled = restoreSettled();
       const currentId = state.currentId;
       const currentRoot = currentId ? (g.rootIdById.get(currentId) ?? null) : null;
-      return { ready, settled, byId: g.byId, rootIdById: g.rootIdById, currentId, currentRoot };
+      return { ready, settled, currentId, currentRoot };
     },
-    ({ ready, settled, byId, rootIdById, currentId, currentRoot }) => {
+    ({ ready, settled, currentId, currentRoot }) => {
       // 乐观创建（pending-...）或刚建好尚未进入 state.threads 的新会话：
       // 立即同步焦点列的 activeThreadId，避免分屏列短暂指向旧会话或空值导致新会话闪退消失。
       if (currentId && (isPendingThreadId(currentId) || !currentRoot)) {
         const ps = untrack(paneState);
-        const focusCol = ps.columns.find((c) => c.id === ps.focusedColumnId) ?? ps.columns[0];
+        const boundColId = isPendingThreadId(currentId) ? pendingThreadColumns.get(currentId) : undefined;
+        const focusCol =
+          (boundColId ? ps.columns.find((c) => c.id === boundColId) : undefined) ??
+          ps.columns.find((c) => c.id === ps.focusedColumnId) ??
+          ps.columns[0];
         if (focusCol && focusCol.activeThreadId !== currentId) {
           setPaneState({
             ...ps,
@@ -1600,6 +1742,9 @@ createRoot(() => {
 
       queueMicrotask(() => {
         const ps = untrack(paneState);
+        const gNow = untrack(threadGraph);
+        const byId = gNow.byId;
+        const rootIdById = gNow.rootIdById;
         const liveCurrentId = state.currentId;
         const liveCurrentRoot = liveCurrentId ? (rootIdById.get(liveCurrentId) ?? null) : null;
         const seenAll = new Set<string>();
@@ -1617,11 +1762,14 @@ createRoot(() => {
           }
           let activeTabId = col.activeTabId ? (rootIdById.get(col.activeTabId) ?? null) : null;
           let activeThreadId = col.activeThreadId;
-          // 正在创建/展示中的新会话（含 pending-... 及尚未经 refreshThreads 落入列表的真实 ID）必须保留，严禁误清空。
+          // 正在创建/展示中的新会话（含后台列正在乐观创建的 pending-... 及尚未经 refreshThreads 落入列表的真实 ID）必须保留，严禁误清空。
+          const isTrackedPending =
+            !!activeThreadId && isPendingThreadId(activeThreadId) && pendingThreadColumns.has(activeThreadId);
           const isInFlightNew =
-            !!activeThreadId &&
-            activeThreadId === liveCurrentId &&
-            (isPendingThreadId(activeThreadId) || !byId.has(activeThreadId));
+            isTrackedPending ||
+            (!!activeThreadId &&
+              activeThreadId === liveCurrentId &&
+              (isPendingThreadId(activeThreadId) || !byId.has(activeThreadId)));
 
           if (activeThreadId && !isInFlightNew && !byId.has(activeThreadId)) {
             activeThreadId = null;
@@ -1639,7 +1787,7 @@ createRoot(() => {
             if (r && normalizedIds.includes(r)) activeTabId = r;
             else activeThreadId = null;
           }
-          if (liveCurrentId === null && isPendingThreadId(activeThreadId)) {
+          if (liveCurrentId === null && isPendingThreadId(activeThreadId) && !isTrackedPending) {
             activeTabId = normalizedIds[0] ?? null;
             activeThreadId = activeTabId;
           }
@@ -1656,6 +1804,7 @@ createRoot(() => {
 
         // 当外部绕过 activateTab 直接修改了 state.currentId（如新建会话、Fork、/stage、系统通知跳转），
         // 或新建会话刚刚通过 refreshThreads() 进入 threadGraph 时，补入对应分屏列并激活。
+        let expandedProjectKey: string | null = null;
         if (liveCurrentId && liveCurrentRoot && !isPendingThreadId(liveCurrentId) && syncedCurrentId !== liveCurrentId) {
           const existingOwnerIdx = nextCols.findIndex((c) => c.tabIds.includes(liveCurrentRoot));
           if (existingOwnerIdx >= 0) {
@@ -1683,6 +1832,9 @@ createRoot(() => {
                 : c,
             );
             changed = true;
+            if (!untrack(pinnedTabSet).has(liveCurrentRoot)) {
+              expandedProjectKey = gNow.projectKeyByRootId.get(liveCurrentRoot) ?? null;
+            }
           }
           syncedCurrentId = liveCurrentId;
         }
@@ -1692,7 +1844,8 @@ createRoot(() => {
           const nonEmpty = nextCols.filter(
             (c) =>
               c.tabIds.length > 0 ||
-              (!!c.activeThreadId && c.activeThreadId === liveCurrentId),
+              (!!c.activeThreadId &&
+                (c.activeThreadId === liveCurrentId || pendingThreadColumns.has(c.activeThreadId))),
           );
           if (nonEmpty.length !== nextCols.length && nonEmpty.length > 0) {
             nextCols = normalizeColumnSizes(nonEmpty);
@@ -1707,6 +1860,9 @@ createRoot(() => {
 
         if (changed) {
           setPaneState({ columns: nextCols, focusedColumnId: nextFocused });
+        }
+        if (expandedProjectKey) {
+          expandTabGroup(expandedProjectKey);
         }
 
         const existingPinned = untrack(pinnedTabIds);

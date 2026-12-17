@@ -26,7 +26,7 @@ import {
   refreshSlashCommands,
   resolveAvailableModel,
   roamingPeers,
-  sendPrompt,
+  sendPromptTo,
   setHeadlessBrowserEnabled,
   setAutoMode,
   state,
@@ -653,7 +653,7 @@ export function HomeView() {
           delegateDraft,
         );
       } else if (target) {
-        await createRoamingThread(
+        const roamingId = await createRoamingThread(
           target.peer,
           target.folder,
           agentKind(),
@@ -664,7 +664,7 @@ export function HomeView() {
           branch,
           base,
         );
-        await sendPrompt(prompt, images);
+        await sendPromptTo(roamingId, prompt, images);
       } else if (wtOn) {
         // 先校验 /fire，避免建完 worktree 才因语法错误失败。
         assertBuiltinPrompt(t, images);

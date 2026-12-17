@@ -1777,6 +1777,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
                   agyPhase() === "error" ||
                   activeTerminalTab()?.status() === "error"
                 }
+                focused={isFocused()}
                 fontSize={state.settings?.terminalFontSize ?? 13}
                 hostEl={() => pipHostRef}
                 onTerminalBodyRef={bindTerminalBodyRef}

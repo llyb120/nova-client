@@ -11,7 +11,7 @@ import {
   ensureHistoryItems,
   openThread,
   refreshThreads,
-  sendPrompt,
+  sendPromptTo,
   setTimeMachineEditTarget,
   state,
   timeMachineChangedSignal,
@@ -26,6 +26,7 @@ import {
   setCachedTimeline,
   setTimeMachinePreview,
 } from "../timeMachineState";
+import { columnOfTab, resolveRootId } from "../sessionTabsStore";
 import { resolveUserScrollStick } from "../scrollStick";
 import type { AgentKind, Item, TimeMachineCheckpoint, TimeMachinePrompt } from "../types";
 import { IconPencil, IconX } from "./icons";
@@ -363,9 +364,23 @@ export function TimeMachinePanel(props: {
     const prepared = await api.getTimeMachineTrainingDigest(threadId);
     const meta = state.threads.find((t) => t.id === threadId);
     const cwd = meta?.cwd ?? view.cwd();
+    const targetColId = columnOfTab(resolveRootId(threadId) ?? threadId)?.id ?? null;
     setShowTimeNotes(false);
-    await createThread(cwd, agentKind, model, view.mode(), "", false);
-    await sendPrompt(buildTimeNotesPrompt(skillName, prepared.digestPath, prepared.skillsDir));
+    const createdId = await createThread(
+      cwd,
+      agentKind,
+      model,
+      view.mode(),
+      "",
+      false,
+      false,
+      "",
+      "",
+      undefined,
+      undefined,
+      targetColId,
+    );
+    await sendPromptTo(createdId, buildTimeNotesPrompt(skillName, prepared.digestPath, prepared.skillsDir), []);
   };
 
   const markOutcome = async (node: GraphNode, outcome: string | null) => {

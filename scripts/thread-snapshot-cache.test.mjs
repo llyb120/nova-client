@@ -84,6 +84,7 @@ function createHarness(overrides = {}) {
     paneThreads: {},
     paneExpanded: {},
     visiblePaneThreadIds: new Set(),
+    isPendingThreadId: (id) => !!id && id.startsWith("__pending__"),
     lostStreamOps: new Set(),
     flushPendingPaneDeltas: () => {},
     stashCurrentStateToPane: () => {},
@@ -465,10 +466,18 @@ test("createThreadOptimistic 创建完成前用户已切走时，不缓存空快
     clearPendingThreadDelegateDraft: noop,
     restoreNewSessionDelegateDraftIfEmpty: noop,
     applyDelegateDraftToThread: noop,
+    createdThreadPaneBridge: null,
+    threadMetaFromThread: (t, running = false) => ({ ...t, running }),
+    paneThreads: {},
+    paneExpanded: {},
+    setPaneThreads: noop,
+    setPaneExpanded: noop,
+    buildPaneViewFromThread: (t) => ({ ...t, items: t.items ?? [] }),
+    snapshot: (v) => structuredClone(v),
   };
   const createThreadOptimistic = new Function(
     ...Object.keys(deps),
-    `${js(body.replace("export ", ""))}; return createThreadOptimistic;`,
+    `let openThreadRequest = 0; ${js(body.replace("export ", ""))}; return createThreadOptimistic;`,
   )(...Object.values(deps));
 
   createThreadOptimistic("/repo", "lyra", "m", "build", "", "hello", [], false);
