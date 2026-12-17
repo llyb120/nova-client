@@ -104,7 +104,7 @@ impl Workspace {
                     || sym.end > lines.len()
                     || matches!(sym.kind.as_str(), "prop" | "mod")
                     || (sym.kind == "class" && sym.end - sym.ln >= 200)
-                    || is_test_symbol(&file, &entry, &lines, sym)
+                    || test_ranges(&file, &entry, &lines).iter().any(|&(a, b)| a <= sym.ln && sym.ln <= b)
                 {
                     return None;
                 }
@@ -237,20 +237,19 @@ pub(super) fn related_selections(
     selected
 }
 
-pub(super) fn is_test_symbol(file: &str, entry: &FileEntry, lines: &[String], sym: &Symbol) -> bool {
-    if !file.ends_with(".rs") {
-        return false;
+pub(super) fn test_ranges(file: &str, entry: &FileEntry, lines: &[String]) -> Vec<(usize, usize)> {
+    if !file.ends_with(".rs") { return Vec::new(); }
+    let mut ranges = Vec::new();
+    for sym in &entry.syms {
+        if sym.ln == 0 || sym.ln > lines.len() || sym.end < sym.ln { continue; }
+        if ranges.last().is_some_and(|&(_, end)| sym.ln <= end) { continue; }
+        let attr = lines[sym.ln.saturating_sub(4)..sym.ln].iter().any(|l| {
+            let line = l.trim_start();
+            line.starts_with("#[") && (line.contains("#[test]") || line.contains("::test]") || line.contains("#[cfg(test)]"))
+        });
+        if attr || (sym.kind == "mod" && sym.name.contains("test")) {
+            ranges.push((sym.ln, sym.end));
+        }
     }
-    let has_attr = |s: &Symbol| {
-        lines[s.ln.saturating_sub(4)..s.ln.min(lines.len())]
-            .iter()
-            .any(|l| l.contains("#[test]") || l.contains("::test]") || l.contains("#[cfg(test)]"))
-    };
-    has_attr(sym)
-        || entry.syms.iter().any(|s| {
-            s.kind == "mod"
-                && s.ln <= sym.ln
-                && s.end >= sym.end
-                && (s.name.contains("test") || has_attr(s))
-        })
+    ranges
 }

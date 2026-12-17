@@ -5,6 +5,10 @@ use super::*;
 const MAX_SCAN_BYTES: usize = 3 * 1024 * 1024;
 const MAX_FILES: usize = 32;
 
+pub(super) fn is_head(start: usize, end: usize) -> bool {
+    start == 1 && (150..=MAX_FULL_SELECTION_LINES).contains(&end)
+}
+
 pub(super) struct Source {
     pub(super) entry: FileEntry,
     calls: HashMap<usize, Vec<String>>,
@@ -53,6 +57,7 @@ impl Workspace {
         let mut calls = HashMap::new();
         for sym in &entry.syms {
             if !matches!(sym.kind.as_str(), "fn" | "method" | "const")
+                || (sym.kind == "const" && sym.depth != 0)
                 || sym.ln == 0 || sym.ln > sym.end || sym.end > code.len()
             {
                 continue;
@@ -85,10 +90,11 @@ impl Workspace {
     ) -> Catalog {
         let terms = split_code_words(task).into_iter().filter(|w| !stop_word(w))
             .take(24).collect::<HashSet<_>>();
-        let names = task.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect::<HashSet<_>>();
+        let names = task.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/' | '\\'))
+            .collect::<HashSet<_>>();
         let mut nodes = Vec::new();
         let mut sources = Vec::new();
-        let mut defs = HashMap::new();
+        let mut defs: HashMap<&str, HashMap<String, usize>> = HashMap::new();
         let mut remaining = MAX_SCAN_BYTES;
         for file in files.iter().filter(|f| is_code_file(f)).take(MAX_FILES) {
             if remaining == 0 { break; }
@@ -101,10 +107,12 @@ impl Workspace {
             let mut counts = HashMap::new();
             for s in &src.entry.syms { *counts.entry(s.name.as_str()).or_insert(0usize) += 1; }
             let start = nodes.len();
+            let tests = candidates::test_ranges(file, &src.entry, &lines);
             for sym in &src.entry.syms {
                 if sym.ln == 0 || sym.ln > sym.end || sym.end > lines.len()
                     || matches!(sym.kind.as_str(), "impl" | "mod" | "prop")
-                    || (!want_tests && candidates::is_test_symbol(file, &src.entry, &lines, sym))
+                    || (sym.kind == "const" && sym.depth != 0 && !names.contains(sym.name.as_str()))
+                    || (!want_tests && tests.iter().any(|&(a, b)| a <= sym.ln && sym.ln <= b))
                 {
                     continue;
                 }
@@ -116,7 +124,7 @@ impl Workspace {
                     + 2 * usize::from(sym.exp) + usize::from(sym.depth == 0);
                 let unique = counts[sym.name.as_str()] == 1;
                 if unique && matches!(sym.kind.as_str(), "fn" | "const") {
-                    defs.insert((file.clone(), sym.name.clone()), nodes.len());
+                    defs.entry(file.as_str()).or_default().insert(sym.name.clone(), nodes.len());
                 }
                 nodes.push(Candidate {
                     file: file.clone(), sym: sym.clone(), unique, anchor, score, targets: Vec::new(),
@@ -132,16 +140,17 @@ impl Workspace {
             for imp in &src.entry.imports {
                 if let Some(target) = resolve_specifier(&imp.from, file, &self.allowed) {
                     let original = imp.orig.as_ref().unwrap_or(&imp.name);
-                    if let Some(&i) = defs.get(&(target, original.clone())) {
+                    if let Some(&i) = defs.get(target.as_str()).and_then(|d| d.get(original)) {
                         bindings.insert(imp.name.as_str(), i);
                     }
                 }
             }
+            let local = defs.get(file.as_str());
             for i in range {
                 let Some(calls) = src.calls.get(&nodes[i].sym.ln) else { continue };
                 let mut external = HashSet::new();
                 for name in calls {
-                    let Some(&j) = defs.get(&(file.clone(), name.clone()))
+                    let Some(&j) = local.and_then(|d| d.get(name))
                         .or_else(|| bindings.get(name.as_str())) else { continue };
                     if i == j || nodes[i].targets.contains(&j) { continue; }
                     nodes[i].targets.push(j);
@@ -155,11 +164,29 @@ impl Workspace {
             }
         }
         for (i, n) in nodes.iter_mut().enumerate() { n.score += incoming[i].min(8); }
-        // Favor the functions that connect a public entry to implementation code.
-        // Use the unmodified scores so file ordering cannot amplify cycles.
-        let scores = nodes.iter().map(|n| n.score).collect::<Vec<_>>();
-        for node in &mut nodes {
-            node.score += node.targets.iter().map(|&j| scores[j]).max().unwrap_or(0).min(24) / 3;
+        // Boost both sides of a module boundary, including a wrapper's local implementation.
+        // Compute the bounded bonuses from one snapshot, so cycles cannot amplify scores.
+        let mut boundary = vec![0usize; nodes.len()];
+        let mut bonus = vec![0usize; nodes.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            for &j in &node.targets {
+                bonus[i] = bonus[i].max(nodes[j].score.min(24) / 3);
+                if node.file != nodes[j].file {
+                    boundary[j] = boundary[j].max((node.score / 3).min(10));
+                }
+            }
+        }
+        let mut downstream = boundary.clone();
+        for (i, node) in nodes.iter().enumerate() {
+            if boundary[i] == 0 { continue; }
+            for &j in &node.targets {
+                if nodes[j].file == node.file && nodes[j].targets.len() >= 2 {
+                    downstream[j] = downstream[j].max(boundary[i].saturating_sub(1));
+                }
+            }
+        }
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node.score += bonus[i] + downstream[i];
         }
         let mut order = (0..nodes.len()).collect::<Vec<_>>();
         order.sort_by_key(|&i| std::cmp::Reverse(nodes[i].score));
@@ -174,7 +201,7 @@ impl Workspace {
         &self, task: &str, selections: Vec<Selection>, want_tests: bool,
     ) -> Vec<Selection> {
         let mut files = Vec::new();
-        let mut coarse = HashSet::new();
+        let mut coarse = HashMap::new();
         let mut exact = Vec::new();
         let mut rest = Vec::new();
         let mut broad = HashSet::new();
@@ -183,13 +210,15 @@ impl Workspace {
                 rest.push(sel);
                 continue;
             };
-            let whole = sel.full || (sel.symbols.is_empty() && sel.start.is_none() && sel.lines.is_none());
-            let head = sel.start == Some(1) && sel.end.is_some_and(|n| (150..=350).contains(&n))
+            let whole = sel.symbols.is_empty() && sel.start.is_none() && sel.lines.is_none();
+            let head = sel.start.zip(sel.end).is_some_and(|(s, e)| is_head(s, e))
                 && sel.symbols.is_empty() && sel.lines.is_none();
             if is_code_file(&file) && (want_tests || !is_test_or_fixture_path(&file)) {
                 if !files.contains(&file) { files.push(file.clone()); }
-                if (whole || head) && self.cached_lines(&file).is_ok_and(|l| l.len() > MAX_FULL_SELECTION_LINES) {
-                    coarse.insert(file.clone());
+                if (whole || head) && files.len() <= MAX_FILES
+                    && self.cached_lines(&file).is_ok_and(|l| l.len() > MAX_FULL_SELECTION_LINES)
+                {
+                    coarse.insert(file.clone(), sel.end.unwrap_or(0));
                     if whole { broad.insert(file); }
                 }
             }
@@ -205,25 +234,24 @@ impl Workspace {
         let mut budget = MAX_ASSEMBLED_BYTES * 3 / 5;
         let mut added = HashMap::new();
         let mut first = HashSet::new();
-        let mut order = graph.order;
-        let nodes = &graph.nodes;
-        order.retain(|&i| {
-            let node = &nodes[i];
+        let mut ranked = Vec::new();
+        for i in graph.order {
+            let node = &graph.nodes[i];
             let file = &node.file;
             let sym = &node.sym;
-            if !coarse.contains(file) || !matches!(sym.kind.as_str(), "fn" | "method" | "const" | "type")
-                || (!broad.contains(file) && sym.end <= MAX_FULL_SELECTION_LINES)
+            let Some(&end) = coarse.get(file) else { continue };
+            if !matches!(sym.kind.as_str(), "fn" | "method" | "const" | "type")
+                || (!broad.contains(file) && sym.end <= end)
                 || (node.targets.is_empty() && !task.contains(&sym.name) && !sym.exp)
             {
-                return false;
+                continue;
             }
-            true
-        });
-        // Give each selected file a chance before spending the budget on a second body.
-        let (leaders, more): (Vec<_>, Vec<_>) = order.into_iter()
-            .partition(|&i| first.insert(nodes[i].file.as_str()));
-        for i in leaders.into_iter().chain(more) {
-            let node = &nodes[i];
+            // Prefer distinct modules on near-ties, without crowding out the main chain.
+            let score = node.score + 2 * usize::from(first.insert(file.as_str()));
+            ranked.push((std::cmp::Reverse(score), node));
+        }
+        ranked.sort_by_key(|&(score, _)| score);
+        for (_, node) in ranked {
             let file = &node.file;
             let sym = &node.sym;
             let count = added.entry(file.clone()).or_insert(0usize);
@@ -242,7 +270,8 @@ impl Workspace {
         // Only replace a whole-file preview when the file actually contributed a body.
         // A precise prefix remains a real request and is still included if it fits.
         exact.extend(rest.into_iter().filter(|sel| {
-            sel.start.is_some() || self.normalize_input_path(&sel.file).map_or(true, |f| {
+            sel.start.is_some() || !sel.symbols.is_empty() || sel.lines.is_some()
+                || self.normalize_input_path(&sel.file).map_or(true, |f| {
                 added.get(&f).copied().unwrap_or(0) == 0
             })
         }));

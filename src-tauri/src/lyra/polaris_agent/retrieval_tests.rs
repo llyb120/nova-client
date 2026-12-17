@@ -46,7 +46,7 @@ fn prefer_late_bodies_and_keep_explicit_ranges_and_long_direct_callees() {
 }
 
 #[test]
-fn python_file_fallback_finds_a_late_entry_without_guessing_from_string_literals() {
+fn python_file_fallback_finds_a_late_entry() {
     let dir = tempfile::tempdir().unwrap();
     let src = format!("{}def submit():\n    return deliver()\ndef deliver():\n    return 42\n",
         "# preamble\n".repeat(400));
@@ -89,4 +89,29 @@ fn lyra_architecture_returns_implementations_from_whole_files_and_bulk_prefixes(
                 result.text.lines().take(34).collect::<Vec<_>>().join("\n"));
         }
     }
+}
+
+#[tokio::test]
+async fn bulk_headers_cannot_evict_a_called_implementation_from_the_response() {
+    let (url, bodies) = crate::lyra::turn::tests::capturing_server(vec![
+        crate::lyra::turn::tests::text_reply(
+            r#"{"select":["orders.ts:1-250","billing.ts:1-250","storage.ts:1-250"],"done":true}"#
+        )
+    ]).await;
+    let (dir, model, http) = super::tests::polaris_fixture(&url, false);
+    let header = format!("// {}\n", "x".repeat(430)).repeat(380);
+    for (name, body) in [
+        ("orders", "import { pay } from './billing';\nexport function submit() { return pay(); }"),
+        ("billing", "import { put } from './storage';\nexport function pay() { return put(); }"),
+        ("storage", "export function put() { return persist(); }\nfunction persist() { return 37; }"),
+    ] {
+        fs::write(dir.path().join(format!("{name}.ts")), format!("{header}{body}\n")).unwrap();
+    }
+    let args = json!({"task": "分析 orders、billing、storage 的完整调用链"});
+    let output = run(dir.path(), &args, &model, &http, &Arc::new(AtomicBool::new(false))).await.unwrap();
+    for body in ["return pay();", "return put();", "return persist();", "return 37;"] {
+        assert!(output.contains(body), "missing {body}");
+    }
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+    assert!(output.len() < 225 * 1024, "{}", output.len());
 }

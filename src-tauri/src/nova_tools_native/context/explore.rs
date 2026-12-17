@@ -2304,18 +2304,26 @@ impl Workspace {
         let mut omitted: Vec<(String, usize, usize)> = Vec::new();
         let mut used_bytes = 0usize;
 
+        // File grouping is for rendering only. Allocate bodies before long file heads,
+        // otherwise a prefix from each early file can evict later, higher-value code.
+        let mut blocks = Vec::new();
         for rel in &file_order {
             let Some(lines) = file_lines.get(rel) else { continue };
             let Some(ranges) = primary_ranges.get(rel) else { continue };
             for (s, e) in merge_ranges(ranges.clone()) {
-                let block_bytes: usize =
-                    lines[s - 1..e].iter().map(|l| l.len() + 1).sum::<usize>() + rel.len() + 32;
-                if used_bytes + block_bytes > MAX_ASSEMBLED_BYTES && used_bytes > 0 {
-                    omitted.push((rel.clone(), s, e));
-                } else {
-                    used_bytes += block_bytes;
-                    included_by_file.entry(rel.clone()).or_default().push((s, e));
-                }
+                let head = lines.len() > MAX_FULL_SELECTION_LINES && calls::is_head(s, e);
+                blocks.push((head, rel, s, e));
+            }
+        }
+        blocks.sort_by_key(|b| b.0);
+        for (_, rel, s, e) in blocks {
+            let block_bytes = file_lines[rel][s - 1..e].iter().map(|l| l.len() + 1).sum::<usize>()
+                + rel.len() + 32;
+            if used_bytes + block_bytes > MAX_ASSEMBLED_BYTES && used_bytes > 0 {
+                omitted.push((rel.clone(), s, e));
+            } else {
+                used_bytes += block_bytes;
+                included_by_file.entry(rel.clone()).or_default().push((s, e));
             }
         }
 

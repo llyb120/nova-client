@@ -996,7 +996,7 @@ mod tests {
         }
     }
 
-    fn polaris_fixture(url: &str, toggle: bool) -> (tempfile::TempDir, Resolved, reqwest::Client) {
+    pub(super) fn polaris_fixture(url: &str, toggle: bool) -> (tempfile::TempDir, Resolved, reqwest::Client) {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("entry.rs"), "fn polaris_fixture_symbol() {}\n").unwrap();
         let config = json!({"provider":{"p":{"api":"openai-completions","options":{"baseURL":url},
