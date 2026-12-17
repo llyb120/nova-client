@@ -597,22 +597,32 @@ try {
     };
     // Points just outside either edge of the blade, shaft and rear grip.
     const probes = [[525,678],[577,786],[895,526],[926,589],[1321,327],[1346,377],[1582,200],[1606,251]];
-    // Equal distances from the blade. Count the warm flame cores separately
-    // from the red aura, blue rain and white glints over the whole cycle.
-    const warmPixels = (x,y) => {
-      const block = ctx.getImageData(x-24,y-24,48,48).data;
-      let count = 0;
+    // Sample the two sides of the blade at equal offsets from its centre.
+    // Pink is the bright core, crimson the outer folds. Ignore the blue rain.
+    const colours = (x,y) => {
+      const block = ctx.getImageData(x-32,y-32,64,64).data;
+      let pink = 0, crimson = 0, orange = 0;
       for (let i=0;i<block.length;i+=4) {
-        if (block[i+3] > 80 && block[i+1] > block[i+2]+10) count++;
+        if (block[i]*block[i+3] < 125*255) continue;
+        const g = block[i+1], b = block[i+2];
+        if (b > g+40 && b >= 75) pink++;
+        if (g < 30 && b < 75) crimson++;
+        if (g > b+10) orange++;
       }
-      return count;
+      return {pink,crimson,orange};
     };
-    let above = 0, below = 0;
+    const charged = [];
     const aura = [0,2.4,3.5,4.06,6.8,8.4].map(t => {
       ctx.clearRect(0,0,1672,941);
       idle(t);
-      above += warmPixels(552,621);
-      below += warmPixels(639,800);
+      if (t >= 3.5 && t <= 4.1) {
+        charged.push({
+          core: colours(525,678),
+          upper: colours(552,621),
+          lower: colours(639,800),
+          rear: colours(1321,327),
+        });
+      }
       return probes.map(([x,y]) => {
         const block = ctx.getImageData(x-8,y-8,16,16).data;
         let sum = 0;
@@ -621,7 +631,7 @@ try {
       });
     });
     return {
-      aura, above, below,
+      aura, charged,
       iris: sample(intro,1.61,640,402),
       repeat: sample(intro,10.01,640,402),
       resume: sample(idle,1.61,640,402),
@@ -633,7 +643,13 @@ try {
   assert.ok(light.iris > 125 && light.repeat < 50 && light.resume < 50, 'One close-up: ' + JSON.stringify(light));
   assert.ok(light.tip > light.rest + 60 && light.sky < 50, 'Localised spear light: ' + JSON.stringify(light));
   assert.ok(light.aura.flat().every(level => level > 15), 'Continuous aura: ' + JSON.stringify(light.aura));
-  assert.ok(light.above > light.below + 100, 'Flames should rise above the blade: ' + JSON.stringify(light));
+  for (const {core,upper,lower,rear} of light.charged) {
+    assert.ok(core.pink > rear.pink + 1000, 'The pink core should gather ahead of the hand');
+    assert.ok(upper.crimson > 300 && lower.crimson > 300, 'Crimson aura on both sides of the blade');
+    assert.ok(core.orange + upper.orange + lower.orange < 50, 'No orange fire on the spear');
+  }
+  assert.ok(Math.abs(light.charged[0].lower.crimson - light.charged[1].lower.crimson) > 200,
+    'The outer folds must move independently of the tip flare');
   assert.ok(light.aura[2].some((level,i) => Math.abs(level - light.aura[3][i]) > 20),
     'The aura must move while the rain and charge level are held');
   for (const [width,height] of [[425,710],[640,470],[800,950],[1060,930],[1440,900]]) {

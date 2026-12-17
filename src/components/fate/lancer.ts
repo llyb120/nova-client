@@ -37,74 +37,95 @@ function noise(x: number, y: number) {
   return lo + (hi - lo) * b;
 }
 
-// The strip follows the weapon at a fixed resolution, even on high-DPI displays.
-function createFlame() {
+// Work in spear coordinates. The narrow strip keeps the cost independent of
+// the display resolution. The point is at x=0 and the open hand at x=933.
+function createAura() {
   const strip = document.createElement("canvas");
-  const w = strip.width = 700, h = strip.height = 160;
-  const step = 1680 / w, axis = 100;
+  const w = strip.width = 576, h = strip.height = 216;
+  const step = 3, axis = 116, left = -54;
   const c = strip.getContext("2d", { willReadFrequently: true })!;
   const pixels = c.createImageData(w, h);
   const data = pixels.data;
-  // Integrate the light of each 48px section for reflections on steel and water.
-  const radiance = new Float32Array(w / 20);
+  // Blur only at 1/12 scale. This way the red spill follows each moving
+  // fold, including the pieces that have already left the blade.
+  const bloom = document.createElement("canvas");
+  bloom.width = w / 4;
+  bloom.height = h / 4;
+  const b = bloom.getContext("2d", { willReadFrequently: true })!;
+  b.filter = "blur(3.5px)";
   const columns = Array.from({ length: w }, (_, i) => {
-    const x = step * (i + .5);
-    const radius = x < 650 ? min(x * .132, 46, 17 + (650 - x) * .24) : 17 - .008 * (x - 650);
-    const size = (76 + 60 * smooth(x, 820, 430)) * (.18 + .82 * smooth(x, 0, 300));
-    const grip = smooth(x, 0, 68) * smooth(x, 1650, 1590) * smooth(Math.abs(x - 1438), 28, 73);
-    // Allow for the chin, the open hand and the rear fist.
-    const upper = size * (.6 + .4 * smooth(x, 175, 410)) * (1 - .96 * pulse(x, 1117, 130));
-    const lower = size * .57 * (1 - .91 * pulse(x, 931, 95));
-    return { x, radius, upper, lower, grip, palm: grip * smooth(Math.abs(x - 933), 16, 50) };
+    const x = left + step * (i + .5);
+    const radius = x < 650 ? min(max(0, x * .14), 46, 17 + (650 - x) * .24) : 17 - .008 * (x - 650);
+    const front = smooth(x, 1080, 690);
+    const spread = (34 + 119 * front) * (.26 + .74 * smooth(x, -32, 370));
+    // Keep the eyes and both hands clear of the strongest light.
+    const upper = spread * (1 - .69 * pulse(x, 1117, 98));
+    // At the point, let the lower folds taper into the surface of the water.
+    const water = (936 - tipY - x * sin(angle)) / Math.cos(angle);
+    const lower = min(spread * (.84 - .64 * pulse(x, 932, 92)), (water - radius) * .62);
+    const grip = smooth(x, left, 5) * smooth(x, 1660, 1590) * smooth(Math.abs(x - 1438), 27, 68);
+    const palm = grip * smooth(Math.abs(x - 945), 37, 81);
+    return { x, radius, front, upper, lower, grip, palm };
   });
 
-  return (ctx: Context, seconds: number, strength: number) => {
-    const amplitude = .89 + .39 * strength;
+  return (ctx: Context, seconds: number, strength: number, strike: number) => {
     data.fill(0);
-    radiance.fill(0);
     for (let i = 0; i < w; i++) {
-      const { x, radius, upper, lower, grip, palm } = columns[i];
+      const { x, radius, front, upper, lower, grip, palm } = columns[i];
       if (!grip) continue;
-      const fuel = noise(x / 109, seconds * 1.6);
-      const start = max(0, Math.floor(axis - (radius + amplitude * upper * 1.44) / step));
-      const end = min(h, Math.ceil(axis + (radius + amplitude * lower * 1.44) / step));
-      let light = 0;
+      // A pressure wave runs from the palm into the point. The loose outer
+      // folds stream back along the shaft and break away on either side.
+      const wave = noise(x / 280 + seconds * 2.2, seconds * .75);
+      const surge = smooth(wave, -.28, .4);
+      const size = .82 + strength * .27 + .19 * wave;
+      const start = max(0, Math.floor(axis - (radius + upper * size * 1.5) / step));
+      const end = min(h, Math.ceil(axis + (radius + lower * size * 1.5) / step));
+      const gain = (.24 + .59 * front + .17 * surge) * (.73 + .27 * strength);
+      const u = x / 119 - 2.2 * seconds;
+      const point = smooth(x, 630, 50) * strike;
       for (let j = start; j < end; j++) {
         const y = step * (j + .5 - axis);
         const d = Math.abs(y) - radius;
-        const span = amplitude * (y < 0 ? upper : lower);
-        if (d < -4) continue;
+        const span = (y < 0 ? upper : lower) * size;
+        const r = max(0, d) / span;
+        const side = y < 0 ? 0 : 31;
+        const v = Math.abs(y) / 76 + side - 1.7 * seconds;
+        const roll = noise(u - .38 * r, v);
+        const curl = noise(u * 1.69 + roll * 1.43, v * 1.96 + seconds * .61);
+        const bend = roll * 1.6 + curl * .8;
+        const fold = noise(u * 1.24 + bend - r * .41, v * 1.24 - bend);
+        const wisp = noise(u * 2.5 + fold * 2.1, v * 4.2 + bend * 1.6);
+        const density = .37 - r + .2 * wave +
+          (1.29 * fold + .71 * roll + .54 * wisp) * min(1.24, r * 2.15 + .34);
+        if (density < -.31 && d > 53) continue;
 
-        // Buoyancy carries the upper flames up and away from the blade.
-        // Below, the same flow trails along the underside of the spear.
-        const u = y < 0 ? x - .8 * d : x - d * (1.03 + .012 * d);
-        const lift = d / (1 + d * .0022);
-        const v = y < 0 ? lift - seconds * 142 : 1.6 * lift - seconds * 145 + 1900;
-        const roll = noise(u / 76 + .25 * seconds, v / 54 + .43 * seconds);
-        const eddy = noise(u / 22 + 1.5 * roll, v / 28 - seconds * .64);
-        const flow = u + (roll * 69 + eddy * 25) * min(1, .29 + d / 41);
-        const flame = noise(flow / 37, v / 88 - roll * .39 + eddy * .28);
-        const wisp = noise(flow / 15 + flame * 1.5, v / 47 + eddy * .72);
-        const fleck = noise(flow / 7 + wisp * 1.5, v / 14);
-        const heat = .53 - d / span + .25 * fuel + .24 * roll +
-          (1.02 * flame + .48 * wisp + .27 * fleck) * min(1, .62 + d / 22);
-        if (heat < -.33 && d > 42) continue;
-
-        const hot = smooth(heat, .34, .91);
-        const edge = smooth(d, -4, 4) * (y < 0 ? grip : palm * .78) * smooth(d, span * 1.44, span);
-        light += edge * hot;
+        // Broad red silhouettes, a much softer rose interior and very little
+        // white except at the point. Let the painted metal show through.
+        const core = smooth(density - .62 * r + .26 * surge + .18 * point, .21, .85);
+        const inner = smooth(d, 61, 2) * front * (.46 + .39 * strength);
+        const rose = inner + (1 - inner) * core;
+        const body = smooth(density, -.078, .048);
+        const veil = smooth(density, -.31, .32);
+        const mask = (y < 0 ? grip : palm) * smooth(r, 1.5, 1.1);
+        const steel = .11 + .89 * smooth(d, -radius * .65, 7);
         const k = (j * w + i) * 4;
         data[k] = 255;
-        data[k + 1] = 4 + 152 * hot;
-        data[k + 2] = 26 + 66 * hot * hot;
-        const glow = 32 * smooth(d, 43, 0) + 38 * smooth(heat, -.33, .27);
-        data[k + 3] = edge * (glow + 85 * smooth(heat, .05, .3) + 86 * hot);
+        data[k + 1] = 1 + rose * (44 + 52 * point);
+        data[k + 2] = 17 + rose * (151 + 29 * point);
+        const emission = gain * (46 * veil + 101 * body + 53 * core);
+        const base = (33 + 24 * front * strength) * smooth(d, 53, -8);
+        data[k + 3] = mask * steel * (emission + base);
       }
-      radiance[Math.floor(i / 20)] += light / 240;
     }
     c.putImageData(pixels, 0, 0);
-    ctx.drawImage(strip, 0, -axis * step, w * step, h * step);
-    return radiance;
+    b.clearRect(0, 0, bloom.width, bloom.height);
+    b.drawImage(strip, 0, 0, bloom.width, bloom.height);
+    ctx.drawImage(strip, left, -axis * step, w * step, h * step);
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = .7;
+    ctx.drawImage(bloom, left, -axis * step, w * step, h * step);
+    ctx.restore();
   };
 }
 
@@ -115,7 +136,7 @@ function rainTime(seconds: number, t: number) {
   return seconds - Math.floor(seconds / cycle) * pause - ramp(t - .88, .7) + ramp(t - 4.14, .44);
 }
 
-// Reusable radial sprites avoid per-frame blur filters.
+// Reuse the same pair of sprites for direct light and reflections.
 function corona(red: boolean) {
   const glow = document.createElement("canvas");
   glow.width = glow.height = 128;
@@ -139,7 +160,7 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
     await gaze.decode().catch(() => {});
   }
   const glow = corona(false), halo = corona(true);
-  const flame = createFlame();
+  const aura = createAura();
   function light(x: number, y: number, rx: number, ry: number, alpha: number, angle = 0, sprite = glow) {
     ctx.save();
     ctx.translate(x, y);
@@ -233,60 +254,36 @@ export async function createSurge(ctx: Context, plane: Plane, intro: boolean) {
     ctx.globalAlpha = 1;
   }
 
-  // Embers lift out of the long flames on the blade. Change the ignition
-  // point each time and let the last of the heat fade before recycling.
-  function embers(seconds: number, strength: number) {
-    ctx.strokeStyle = "#ff9059";
-    for (let i = 0; i < 23; i++) {
-      const life = seconds * (.72 + fract(i * .743) * .82) + i * .618;
-      const age = fract(life);
-      const seed = grain[(i * 119 + Math.floor(life)) & 4095];
-      const lift = age * (100 + strength * 45 + 70 * seed);
-      const sway = sin(life * 6 + i) * 13 * age;
-      const x = 553 + seed * 582 + lift * .75 + sway;
-      const y = -57 - lift;
-      const alpha = smooth(age, 0, .24) * smooth(age, 1, .26) * (.48 + .32 * strength);
-      light(x, y, 6, 7, alpha * .55, 0, halo);
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = 1 + fract(i * .39) * 1.45;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x - 2 - sway * .21, y + 3 + seed * 4);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-  }
-
   function charge(seconds: number, strength: number, strike: number) {
     ctx.save();
     ctx.translate(tipX, tipY);
     ctx.rotate(angle);
+    aura(ctx, seconds, strength, strike);
     ctx.globalCompositeOperation = "lighter";
-    const heat = flame(ctx, seconds, strength);
-    embers(seconds, strength);
 
-    const flow = ctx.createLinearGradient(0, 0, 1680, 0);
-    for (let i = 0; i < heat.length; i++) {
-      const glint = smooth(heat[i], .06, .99);
-      flow.addColorStop((i + .5) / heat.length, `rgba(255,216,181,${.14 + .75 * glint})`);
-    }
-    energy(shaft, 1.7 + strength, .65 + .24 * strength, flow);
-    energy(knot, 2.1 + strength, .42 + .35 * strength, flow);
-    energy(bevel, 1.8 + strength, .67 + .26 * strength, flow);
-    const flare = min(1, (heat[6] + heat[8] + heat[10]) / 2.7);
-    light(660, -19, 68, 31, .2 + .31 * strength + .22 * heat[13]);
-    light(392, 0, 471, 170, .24 + .16 * strength + .18 * flare, 0, halo);
-    light(1095, 0, 658, 86, .24 + .14 * strength, 0, halo);
+    // The blade and water pick up the same pulse that reaches the point.
+    // Leave the back of the shaft and its grip in shadow.
+    const wave = .5 + noise(seconds * 2.2, seconds * .75);
+    const gleam = .15 + .14 * strength + .15 * wave;
+    energy(shaft, 1.5, .14 + .15 * strength, "#ff5266");
+    energy(knot, 3.5, gleam, "#ff6998");
+    energy(bevel, 2.4, .21 + .35 * gleam, "#ff9fba");
+    light(1135, 0, 632, 84, .19 + .06 * strength, 0, halo);
+    light(521, 0, 724, 321, .14 + .17 * strength, 0, halo);
+    light(320, 0, 480, 117, .06 + .16 * strength + .09 * wave);
+    light(168, 0, 258, 48, .14 + .55 * strike);
+    light(616, -12, 390, 41, .06 + .19 * strength + .15 * wave);
+    light(0, 0, 46 + strike * 87, 41 + strike * 68, .45 + .55 * strike);
     ctx.restore();
 
     ctx.globalCompositeOperation = "lighter";
-    light(tipX, tipY, 53 + strike * 82, 47 + strike * 67, .44 + .51 * strike);
-    light(tipX, tipY, 74 + strike * 116, 2 + strike * 3, .29 + .51 * strike, -.097);
     light(tipX + 75, 914, 222, 15, .2 + .44 * strike, -.1);
-    light(693, 844, 428, 37, .12 + .25 * strength + .36 * flare, -.118, halo);
-    light(563, 860, 153, 6, .08 + .31 * flare, -.1);
-    light(1033, 526, 104, 52, .13 + .18 * strength, -.37, halo);
-    light(1202, 370, 92, 52, .09 + .14 * strength, -.42, halo);
+    light(693, 844, 428, 37, .12 + .25 * strength + .32 * wave, -.118, halo);
+    light(563, 860, 153, 6, .08 + .31 * wave, -.1);
+    light(1069, 497, 154, 95, .09 + .13 * strength, -.37, halo);
+    light(1075, 495, 99, 49, .08 + .2 * strength, -.35);
+    light(982, 427, 103, 166, .08 + .18 * strength, -.46, halo);
+    light(1199, 347, 124, 73, .07 + .12 * strength, -.37, halo);
   }
 
   return (seconds: number) => {
