@@ -386,6 +386,6 @@ pub(in crate::lyra::turn::flow) async fn enrich(s: &Session, args: &Value, out: 
     let note = format!("\n[Flow] 本轮已从上述项目文件补取 {count} 段被引用的定义片段。按行号核实，证据充分即回答，只同轮补读必要的缺口。\n{extra}");
     out.content.push(json!({"type":"text","text":note}));
     out.details.get_or_insert_with(||json!({}))["flowDefinitions"] = json!(count);
-    crate::session_diagnostics::record_metric("flow_definitions",
+    monitor::metric("flow_definitions",
         json!({"definitions":count,"bytes":extra.len()}));
 }

@@ -20,6 +20,27 @@ fn remember(seen: &mut Evidence, path: &str, start: usize, text: &str) {
     }
 }
 
+// A Polaris response is evidence even when Learn has never seen this task.
+// Require a host manifest and an exact header for a complete source block.
+// Never interpret Markdown headings embedded inside source as new sources.
+fn remember_search(seen: &mut Evidence, cwd: &Path, text: &str) {
+    let ranges = source::manifest(cwd, text);
+    if ranges.is_empty() { return; }
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some((path, span)) = line.strip_prefix("## ").and_then(|l|l.rsplit_once(':')) else { continue };
+        let Some((a,b)) = span.split_once('-') else { continue };
+        let (Ok(a),Ok(b)) = (a.parse::<usize>(),b.parse::<usize>()) else { continue };
+        if a == 0 || b < a || b-a >= 8192 { return; }
+        let Some(path) = source::relative(cwd,path) else { return };
+        if !ranges.get(&path).is_some_and(|v|v.contains(&(a,b))) { return; }
+        let block: Vec<_> = lines.by_ref().take(b-a+1).collect();
+        if block.len()!=b-a+1 { return; }
+        let rows = seen.entry(path).or_default();
+        rows.extend(block.into_iter().enumerate().map(|(i,body)|(a+i,body.to_owned())));
+    }
+}
+
 // Replace only exact runs, keeping changed rows in place. A changed line,
 // missing source, or unrecognized tool format can never be suppressed.
 fn fold(text: &str, cwd: &Path, path: Option<&str>, seen: &Evidence) -> Option<(String,usize)> {
@@ -76,7 +97,7 @@ fn fold(text: &str, cwd: &Path, path: Option<&str>, seen: &Evidence) -> Option<(
             while first.checked_add(take).is_some_and(|n| at(i+take) == Some(n)) {
                 take += 1;
             }
-            let marker = format!("[Flow Learn] 第 {first}–{} 行与上文同文件预读原文一致。\n",first+(take-1));
+            let marker = format!("[Flow Learn] 第 {first}–{} 行与上文同文件原文一致。\n",first+(take-1));
             if lines[i..i+take].iter().map(|l|l.len()).sum::<usize>() > marker.len() {
                 out.push_str(&marker);
                 folded += take;
@@ -99,14 +120,15 @@ impl State {
     pub(in crate::lyra::turn) fn fold_evidence(&self, cwd: &Path, messages: &mut [Value]) {
         // Rebuild from the projected, visible evidence on every request. If
         // compaction has evicted the originals, the next copy stays in full.
-        let Some(first) = messages.iter().position(|m| m["novaEvidence"].is_object()) else { return };
+        let mut remaining = 2 * 1024 * 1024usize;
         let mut seen = Evidence::new();
         let mut paths = BTreeMap::new();
         let (mut lines,mut bytes) = (0,0);
-        for msg in &mut messages[first..] {
+        for msg in messages {
             if msg["role"] == "user" || msg["toolName"] == "change_working_directory" {
                 seen.clear();
                 paths.clear();
+                remaining = 2 * 1024 * 1024;
             }
             if msg["role"] == "assistant" {
                 paths.clear();
@@ -126,7 +148,6 @@ impl State {
                 }
                 continue;
             }
-            if seen.is_empty() { continue; }
             let path = match msg["toolName"].as_str() {
                 Some("read") => {
                     let Some(file) = msg["toolCallId"].as_str().and_then(|id| paths.get(id)) else { continue };
@@ -138,13 +159,25 @@ impl State {
             for part in msg["content"].as_array_mut().into_iter().flatten() {
                 let Some(text) = part["text"].as_str() else { continue };
                 let (tag,body) = split_acp_tag(text);
-                if let Some((shorter,n)) = fold(body,cwd,path,&seen) {
+                let replacement = if seen.is_empty() { None } else { fold(body,cwd,path,&seen) };
+                if body.len() <= remaining {
+                    remaining -= body.len();
+                    if let Some(file) = path {
+                        if let Some((n,_)) = body.lines().next().and_then(numbered) {
+                            remember(&mut seen,file,n,body);
+                        }
+                    } else {
+                        remember_search(&mut seen,cwd,body);
+                    }
+                }
+                if let Some((shorter,n)) = replacement {
                     bytes += body.len()-shorter.len();
                     lines += n;
                     part["text"] = json!(format!("{tag}{shorter}"));
                 }
             }
         }
+        monitor::projection(lines,bytes);
         if lines > 0 {
             crate::session_diagnostics::record_metric("flow_projection",json!({
                 "lines":lines, "bytes":bytes

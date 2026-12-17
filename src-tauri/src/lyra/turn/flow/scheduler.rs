@@ -14,15 +14,22 @@ fn complete(
     s: &Session, call: &Call, mut outcome: ToolOutcome, on_event: Sink<'_>,
 ) -> Value {
     let (id, name, args) = call;
+    if name == "browser_eval" && outcome.is_error
+        && outcome.content.iter().any(|p| p["text"].as_str().is_some_and(|v| v.contains("Illegal return statement")))
+    {
+        outcome.content.push(json!({"type":"text","text":"[Flow] 顶层不能使用 return。请直接提交表达式，或用立即执行的函数包裹多条语句。"}));
+    }
     append_table_guidance(s, name, &mut outcome);
     note_project_hit(s, name, args, &outcome);
     finish(id, name, outcome, on_event)
 }
 
 // A model turn may include many independent requests. Only checked
-// observations can overlap. Commands and mutations remain barriers.
-fn concurrent(call: &Call) -> bool {
-    (matches!(call.1.as_str(), "read" | "polaris" | "context_budget" | "list_windows")
+// observations can overlap. Unrecognized shell programs remain barriers.
+fn concurrent(s: &Session, call: &Call) -> bool {
+    let search = call.1 == "bash" && !s.read_only && s.shell.as_ref().is_some_and(|shell|
+        search::independent(&call.2,shell.kind == crate::lyra::prompt::ShellKind::PowerShell));
+    (search || matches!(call.1.as_str(), "read" | "polaris" | "context_budget" | "list_windows")
         || (super::super::is_speculative_readonly(&call.1,&call.2)
             && call.2.get("focusWindow").is_none_or(|v| v == false)))
         && tools::detect_high_risk_action(&call.1, &call.2).is_none()
@@ -38,13 +45,15 @@ pub(super) async fn batch(
         let pending = &calls[results.len()..];
         let call = &pending[0];
         stopped |= s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty();
-        if stopped || (failed && !concurrent(call)) {
+        if stopped || (failed && !concurrent(s,call)) {
             start(call, on_event);
-            results.push(complete(s, call, text_outcome("前序步骤失败或任务已中断，本项未执行", true), on_event));
+            let mut skipped = text_outcome("前序步骤失败或任务已中断，本项未执行", true);
+            skipped.details = Some(json!({"flowSkipped":true}));
+            results.push(complete(s, call, skipped, on_event));
             continue;
         }
         let n = pending.iter().take(super::super::MAX_CONCURRENT_TOOLS)
-            .take_while(|c| concurrent(c)).count();
+            .take_while(|c| concurrent(s,c)).count();
         if n >= 2 {
             let group = &pending[..n];
             for item in group { start(item, on_event); }
@@ -178,7 +187,7 @@ impl State {
             if packed { start(&calls[0], on_event); } else { calls.clone_from_slice(leaves); }
             let mut results = batch(s, leaves, on_event, &mut pause).await;
             if s.max_tool_rounds.is_none() {
-                crate::session_diagnostics::record_metric("flow_dispatch",
+                monitor::metric("flow_dispatch",
                     json!({"calls":leaves.len(),"packed":packed,"prefetch":leaves.iter().all(|c|c.0.starts_with("learn_"))}));
             }
             if let Some(lesson) = &mut self.lesson {
@@ -186,6 +195,21 @@ impl State {
                 for (leaf, result) in leaves.iter().zip(&results) { lesson.native(s, leaf, result); }
             }
             if !packed {
+                // Follow a configured planner contract early. Do not create a
+                // delegation, alter permissions or inject the hint on replay.
+                self.planner_seen |= leaves.iter().any(|(_,name,args)|
+                    name == "nova_delegate" && args["worker"] == "planner");
+                if !self.planner_seen && pause.is_none() && s.max_tool_rounds.is_none()
+                    && s.dynamic_prompt.contains("worker=\"planner\"")
+                    && s.tools.iter().any(|t| t.name == "nova_delegate")
+                    && leaves.iter().all(|c|!c.0.starts_with("learn_"))
+                    && leaves.iter().zip(&results).any(|(c,r)|tool_succeeded(&c.1,r))
+                {
+                    self.planner_seen = true;
+                    if let Some(parts) = results.last_mut().and_then(|r| r["content"].as_array_mut()) {
+                        parts.push(json!({"type":"text","text":"[Flow] 本会话已配置规划器。下一轮可把目标、已有证据和未决问题一起交给 planner，独立检索同轮提交。不要等完整探索后才规划。"}));
+                    }
+                }
                 // Remind a serial model once. Never guess parameters or run a
                 // prospective action that the model hasn't actually requested.
                 if leaves.len() == 1 && !leaves[0].0.starts_with("learn_") && s.max_tool_rounds.is_none() {

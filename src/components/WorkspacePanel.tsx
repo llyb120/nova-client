@@ -20,6 +20,9 @@ import WorkspaceMemory from "./WorkspaceMemory";
 import WorkspaceBrowser from "./WorkspaceBrowser";
 import "./WorkspacePanel.css";
 
+const WorkspaceFlow = lazy(() => import("./WorkspaceFlow"));
+// Follow focused panes without replacing the user's persisted workspace preference.
+const [showFlow, setShowFlow] = createSignal(false);
 const WorkspaceSheet = lazy(() => import("./WorkspaceSheet"));
 import type { SheetEditor } from "./WorkspaceSheet";
 
@@ -65,15 +68,24 @@ export default function WorkspacePanel(props: {
   const currentCwd = () => threadCwdOf(props.threadId);
   // 视图选择是全局偏好：在一个会话里切到 Git，别的会话也默认停在 Git。
   // CLI 会话不支持看板/产物/浏览器/上下文，自动就地回落到文件页（不破坏普通会话偏好）。
-  const mode = (): WorkspaceMode => {
+  const canFlow = createMemo(() => !!state.settings?.flowSchedulerEnabled && !props.isCliThread
+    && state.threads.some(t => t.id === threadId && t.agentKind === "lyra" && t.roamingRole !== "guest"));
+  createEffect(() => state.settings?.flowSchedulerEnabled, enabled => {
+    if (!enabled && showFlow()) setShowFlow(false);
+  });
+  const mode = (): WorkspaceMode | "flow" => {
+    if (canFlow() && showFlow()) return "flow";
     const m = workspaceLayout.mode;
     if (props.isCliThread && !CLI_SUPPORTED_MODES.has(m)) return "files";
     return m;
   };
-  const setMode = (mode: WorkspaceMode) => setWorkspaceLayout({ mode });
+  const setMode = (mode: WorkspaceMode) => {
+    if (showFlow()) setShowFlow(false);
+    setWorkspaceLayout({ mode });
+  };
   const hideFileChrome = () => {
     const m = mode();
-    return m === "layout" || m === "browser" || m === "context" || m === "memory";
+    return m === "layout" || m === "browser" || m === "context" || m === "memory" || m === "flow";
   };
   // 关掉无头浏览器开关后「浏览器」页不再存在，退回到文件页。
   createEffect(
@@ -469,13 +481,16 @@ export default function WorkspacePanel(props: {
           cancelAnimationFrame(frame); frame = requestAnimationFrame(() => resize(value));
         }} />
     </Show>
-    <nav class="workspace-toolbar workspace-modes" aria-label="文件来源">
+    <nav class={["workspace-toolbar workspace-modes", { "has-flow": canFlow() }]} aria-label="文件来源">
       <Show when={!props.isCliThread}>
         <button aria-pressed={mode() === "layout" ? "true" : "false"} title="本会话的看板：根据会话内容自动更新" onClick={() => { setMode("layout"); setBrowse(false); }}>看板</button>
       </Show>
       <button class="workspace-picker-toggle" aria-pressed={mode() === "files" ? "true" : "false"} onClick={() => { setMode("files"); setBrowse(true); }}>文件</button>
       <Show when={!props.isCliThread}>
         <button aria-pressed={mode() === "artifacts" ? "true" : "false"} onClick={() => { setMode("artifacts"); setBrowse(false); refreshArtifacts(); }}>产物 · {artifacts().length}</button>
+      </Show>
+      <Show when={canFlow()}>
+        <button type="button" aria-pressed={mode() === "flow" ? "true" : "false"} title="查看当前会话的 Flow 调度" onClick={() => { setBrowse(false); setShowFlow(true); }}>Flow</button>
       </Show>
       <button aria-pressed={mode() === "git" ? "true" : "false"} onClick={() => { setMode("git"); setBrowse(false); }}>Git 变动</button>
       <Show when={!props.isCliThread && state.settings?.headlessBrowserEnabled}>
@@ -490,6 +505,13 @@ export default function WorkspacePanel(props: {
       </Show>
       <button class="workspace-panel-close" aria-label="关闭文件面板" title="关闭（未保存草稿保留至应用退出）" disabled={saving()} onClick={async () => { if (await commitSheet()) props.onClose(); }}><IconX size={14} /></button>
     </nav>
+    <Show when={mode() === "flow"}>
+      <Errored fallback={() => <p role="alert">Flow 面板加载失败，请重新打开。</p>}>
+        <Loading fallback={<p role="status">正在加载调度记录…</p>}>
+          <WorkspaceFlow threadId={threadId} />
+        </Loading>
+      </Errored>
+    </Show>
     <Show when={mode() === "layout"}><LayoutPanel threadId={threadId} /></Show>
     <Show when={mode() === "browser"}>
       <Show when={state.settings?.headlessBrowserEnabled} fallback={<p class="workspace-empty">纯有头模式（未启动无头进程）：如需双引擎与侧栏无头预览，请在新会话页打开「无头浏览器」开关</p>}>

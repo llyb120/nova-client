@@ -1449,8 +1449,13 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
         }
         let mut guard = Restore { session: s, completed: false, keep_agents: false, was_cancelled: false };
         let diagnostic_scope = guard.session.sessions_root.clone().map(|root| (root, guard.session.session_id.clone()));
-        let outcome = crate::session_diagnostics::SESSION.scope(diagnostic_scope,
-            run_turn_inner(&mut *guard.session, input, on_event)).await;
+        let outcome = if flow::enabled(&guard.session.tools) && guard.session.nova_thread_id.is_some() {
+            crate::session_diagnostics::SESSION.scope(diagnostic_scope,
+                flow::monitor::run(&mut *guard.session, input, on_event)).await
+        } else {
+            crate::session_diagnostics::SESSION.scope(diagnostic_scope,
+                run_turn_inner(&mut *guard.session, input, on_event)).await
+        };
         guard.completed = true;
         guard.was_cancelled = outcome.cancelled;
         if outcome.error.is_none() && !outcome.cancelled && outcome.pending_confirmation.is_none() {
