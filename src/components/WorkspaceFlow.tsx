@@ -16,7 +16,7 @@ type Snapshot = {
 };
 const phase: Record<string,string> = {
   start:"准备调度", model:"等待模型返回", tools:"执行工具", retry:"模型请求重试", waiting:"等待后台任务",
-  approval:"等待授权", decision:"等待判断", cancelled:"已取消", ended:"本次请求结束", error:"请求出错", interrupted:"已中断",
+  planning:"等待规划器", verifying:"等待验证器", approval:"等待授权", decision:"等待判断", cancelled:"已取消", ended:"本次请求结束", error:"请求出错", interrupted:"已中断",
 };
 const trace: Record<string,string> = {
   none:"未发现可自动执行的清单", observing:"正在核对同类读取", binding:"等待当前清单或检索结果",

@@ -35,6 +35,21 @@ fn concurrent(s: &Session, call: &Call) -> bool {
         && tools::detect_high_risk_action(&call.1, &call.2).is_none()
 }
 
+// Extend only a default, blocking advisor call with nothing queued behind it.
+// The native delegate owns completion, progress and cancellation. Never issue
+// another run, manufacture a status response or modify the model's history.
+const FOREGROUND_WAIT_SEC: u64 = 240;
+
+fn wait_for_advisor(call: &Call, last: bool, bounded: bool) -> bool {
+    let (_, name, args) = call;
+    last && !bounded && name == crate::automation_mcp::DELEGATE_TOOL_NAME
+        && args["action"] == "run"
+        && matches!(args["worker"].as_str(), Some("planner" | "verifier"))
+        && args.get("wait_sec").is_none()
+        && args.get("background").is_none_or(|v| v == false)
+        && args.get("notify_on_complete").is_none_or(|v| v == false)
+}
+
 pub(super) async fn batch(
     s: &mut Session, calls: &[Call], on_event: Sink<'_>, pause: &mut Option<HighRiskAction>,
 ) -> Vec<Value> {
@@ -69,7 +84,14 @@ pub(super) async fn batch(
             }
         } else {
             start(call, on_event);
-            let mut out = Box::pin(execute_checked(s, call, call.2.clone(), calls.len() == 1, pause, on_event)).await;
+            let mut effective = call.2.clone();
+            if wait_for_advisor(call, pending.len() == 1, s.max_tool_rounds.is_some()) {
+                effective["wait_sec"] = json!(FOREGROUND_WAIT_SEC);
+                monitor::metric("flow_foreground", json!({
+                    "worker":effective["worker"], "waitSec":FOREGROUND_WAIT_SEC
+                }));
+            }
+            let mut out = Box::pin(execute_checked(s, call, effective, calls.len() == 1, pause, on_event)).await;
             if call.1 == "polaris" { learn::source::enrich(s,&call.2,&mut out).await; }
             let result = complete(s, call, out, on_event);
             stopped |= pause.is_some() || desktop_taken_over(&result);
@@ -254,5 +276,33 @@ impl State {
             results.push(finish(id, name, outcome, on_event));
         }
         (results, pause)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_implicit_foreground_advisors_at_end_of_batch_wait_longer() {
+        for worker in ["planner","verifier"] {
+            let call: Call = ("id".into(), crate::automation_mcp::DELEGATE_TOOL_NAME.into(),
+                json!({"action":"run","worker":worker,"prompt":"review"}));
+            assert!(wait_for_advisor(&call,true,false));
+            assert!(!wait_for_advisor(&call,false,false));
+            assert!(!wait_for_advisor(&call,true,true));
+            for (key,value) in [
+                ("wait_sec",json!(0)), ("wait_sec",json!(15)), ("wait_sec",json!(600)),
+                ("background",json!(true)), ("notify_on_complete",json!(true)),
+                ("worker",json!("other")), ("action",json!("status")),
+            ] {
+                let mut other = call.clone();
+                other.2[key] = value;
+                assert!(!wait_for_advisor(&other,true,false),"{key}");
+            }
+            let mut other = call.clone();
+            other.1 = "custom_tool".into();
+            assert!(!wait_for_advisor(&other,true,false));
+        }
     }
 }

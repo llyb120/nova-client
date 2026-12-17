@@ -103,6 +103,7 @@ impl Snapshot {
                     }
                     "flow" if args["action"] == "resume" => "flow.resume",
                     "flow" if args["action"] == "batch" => "flow.batch",
+                    "nova_delegate" if args["action"] == "status" => "查询进度",
                     "nova_delegate" if args["worker"] == "planner" => "planner",
                     "nova_delegate" if args["worker"] == "verifier" => "verifier",
                     _ => name.as_str(),
@@ -171,6 +172,9 @@ pub(super) fn metric(kind: &str, data: Value) {
         let n = |k: &str| data[k].as_u64().unwrap_or(0);
         match kind {
             "flow_dispatch" => { s.batches += 1; if n("calls") > 1 { s.multi += 1; } }
+            "flow_foreground" => {
+                s.phase = if data["worker"] == "planner" { "planning" } else { "verifying" };
+            }
             "flow_definitions" => s.definitions += n("definitions"),
             "flow_learn" if data["kind"]=="evidence" => s.learn = "prefetch",
             "flow_learn" => s.learn = if data["saved"]==true { "saved" } else { "unsaved" },
@@ -205,7 +209,7 @@ impl Drop for Guard {
     }
 }
 
-pub(super) async fn run(s: &mut Session, input: Option<Value>, sink: Sink<'_>) -> TurnOutcome {
+pub(in crate::lyra::turn) async fn run(s: &mut Session, input: Option<Value>, sink: Sink<'_>) -> TurnOutcome {
     let mut initial = Snapshot { started: now_ms(), phase:"start", trace:"none", learn:"none", ..Default::default() };
     initial.touch();
     let handle = Arc::new(Mutex::new(initial));
@@ -245,7 +249,7 @@ pub(super) fn inspect(id: &str, revision: u64) -> Option<Value> {
 pub(crate) fn inspect_flow(
     state: tauri::State<'_,crate::AppState>, thread_id: String, revision: u64,
 ) -> Option<Value> {
-    if !state.settings.lock().ok()?.flow_scheduler_enabled
-        || state.store.lock().ok()?.get(&thread_id).is_none() { return None; }
+    if !state.settings.lock().ok()?.flow_scheduler_enabled { return None; }
+    if state.store.lock().ok()?.get(&thread_id).is_none() { return None; }
     inspect(&thread_id,revision)
 }
