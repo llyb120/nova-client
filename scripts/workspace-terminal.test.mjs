@@ -12,6 +12,7 @@ async function assertTerminalTheme(expectedTheme) {
     'fate-archer': { bg: '#151014', fg: '#fff3df', cursor: '#ffac7f', cssBg: 'rgba(21, 16, 20, 0.94)' },
     'fate-gilgamesh': { bg: '#170f09', fg: '#fff3d6', cursor: '#f9ce71', cssBg: 'rgba(23, 15, 9, 0.94)' },
     'fate-assassin': { bg: '#101225', fg: '#f2f1ff', cursor: '#c4bbff', cssBg: 'rgba(16, 18, 37, 0.94)' },
+    'fate-lancer': { bg: '#080f20', fg: '#eef4ff', cursor: '#ff8395', cssBg: 'rgba(8, 15, 32, 0.94)' },
     'steins-alpha': { bg: '#fcf5eb', fg: '#382422', cursor: '#a13f34', cssBg: 'rgba(252, 245, 235, 0.94)' },
     'steins-beta': { bg: '#0e1b20', fg: '#e5f2e7', cursor: '#91dcc5', cssBg: 'rgba(14, 27, 32, 0.94)' },
     'steins-gate': { bg: '#151620', fg: '#fff4de', cursor: '#f0cb92', cssBg: 'rgba(21, 22, 32, 0.94)' },
@@ -690,7 +691,7 @@ render(()=><Fixture/>,document.getElementById('root')!);
   assert.equal(await page.evaluate(()=>window.termTest.created.length),1);
   assert.equal(await page.evaluate(()=>window.termTest.created[0].cwd),'/project/a');
   assert.ok((await page.getByRole('tabpanel').boundingBox()).height>500);
-  for(const theme of ['ink-light','ink-dark','steins-alpha','steins-beta','steins-gate','fate-saber','fate-archer','fate-gilgamesh','fate-assassin','ink-light']) {
+  for(const theme of ['ink-light','ink-dark','steins-alpha','steins-beta','steins-gate','fate-saber','fate-archer','fate-gilgamesh','fate-assassin','fate-lancer','ink-light']) {
     await page.evaluate(theme=>window.termTest.setTheme(theme),theme);
     await assertTerminalTheme(theme);
   }

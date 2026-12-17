@@ -25,6 +25,14 @@ function CrownIcon() {
   );
 }
 
+function LanceIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M22 2 17 15l-2.1-2.2L3.5 22 2 20.5 11.2 9 9 7zM13 10l2 1 4-6z" fill-rule="evenodd" />
+    </svg>
+  );
+}
+
 const seriesIcons = {
   classic: IconPrism, xuandi: IconOldSword, zhaolie: IconTwinSwords,
   natsume: IconNyankoCat, conan: IconKidHat, steins: WorldlineIcon, fate: IconTwinSwords,
@@ -67,7 +75,8 @@ export function HomeThemePicker() {
         <For each={choices()}>
           {id => {
             const meta = getThemeMeta(id);
-            const Icon = id === "fate-gilgamesh" ? CrownIcon : meta.mode === "dark" ? IconStarlight : id === "rainbow" ? IconPrism : IconBlueprint;
+            const Icon = id === "fate-gilgamesh" ? CrownIcon : id === "fate-lancer" ? LanceIcon
+              : meta.mode === "dark" ? IconStarlight : id === "rainbow" ? IconPrism : IconBlueprint;
             return (
               <button type="button" title={meta.title} data-choice={id}
                 aria-label={series().id === "fate" ? meta.title : undefined} aria-pressed={state.theme === id ? "true" : "false"}

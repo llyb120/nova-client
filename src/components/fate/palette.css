@@ -122,6 +122,37 @@
   --fate-gold: #c8c5ff;
   --fate-flare: #aba3ff;
 }
+:root[data-theme="fate-lancer"] {
+  color-scheme: dark;
+  --bg: #080f20;
+  --bg-sidebar: #0b1429;
+  --bg-panel: #111e37;
+  --bg-float: #192a48;
+  --bg-input: #0d192f;
+  --bg-code: #0a1529;
+  --text: #eef4ff;
+  --text-dim: #d5e4ff;
+  --text-muted: #adbfde;
+  --text-faint: #9faecc;
+  --accent: #ff8395;
+  --accent-2: #9fcfff;
+  --on-accent: #240918;
+  --seal: #ff859b;
+  --on-seal: #240918;
+  --blue: #96c5ff;
+  --cyan: #85defd;
+  --red: #ff91a1;
+  --green: #83deca;
+  --violet: #c3b5ff;
+  --yellow: #f8db9c;
+  --tea: #f7bb9c;
+  --amber: #fdb197;
+  --shadow: #01061791;
+  --backdrop: #040a19bd;
+  --inset-hi: inset 0 1px #c4dcff15;
+  --fate-gold: #9bbfff;
+  --fate-flare: #ff224c;
+}
 :root[data-theme^="fate-"] {
   --bg-hover: color-mix(in srgb, var(--accent) 8%, transparent);
   --bg-active: color-mix(in srgb, var(--accent) 15%, transparent);
@@ -212,4 +243,10 @@
 :root[data-theme="fate-assassin"] :is(.composer-btn.send, .new-thread-btn) {
   background: linear-gradient(120deg, #d6e4ff, #baa8f8);
   color: var(--on-accent);
+}
+:root[data-theme="fate-lancer"]
+  :is(.home-theme-picker button[aria-pressed="true"], .composer-btn.send, .new-thread-btn) {
+  color: #fff;
+  background: linear-gradient(115deg, #901533, #c21c40);
+  box-shadow: inset 0 0 0 1px #ff829b7a, 0 0 12px #dc103033;
 }

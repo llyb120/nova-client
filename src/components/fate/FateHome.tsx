@@ -11,7 +11,8 @@ export default function FateHome(props: { hasRecent: boolean }) {
   const mode = useMode();
   const entry = createMemo(() => fateScene(state.theme, state.fateChapter));
   let film!: HTMLDivElement, art!: HTMLImageElement, canvas!: HTMLCanvasElement, poem!: HTMLDivElement;
-  const ornamentScene = () => entry().key === "gilgamesh" || entry().key === "assassin";
+  const staticGallery = () => entry().key === "gilgamesh" || entry().key === "assassin" || entry().key === "lancer";
+  let introduced = false;
   let measure: (() => void) | undefined;
   onSettled(() => {
     const key = (e: KeyboardEvent) => {
@@ -24,8 +25,9 @@ export default function FateHome(props: { hasRecent: boolean }) {
     return () => window.removeEventListener("keydown", key);
   });
   createEffect(
-    () => [entry(), ornamentScene() && gallery() ? "off" : mode()] as const,
+    () => [entry(), staticGallery() && gallery() ? "off" : mode()] as const,
     ([scene, setting]) => {
+      if (scene.key !== "lancer") introduced = false;
       const animation = animate(canvas, false, setting, async (ctx, signal) => {
         if (scene.key === "gilgamesh" || scene.key === "assassin") {
           const { ornament } = await import("./ornament");
@@ -34,8 +36,12 @@ export default function FateHome(props: { hasRecent: boolean }) {
         }
         const plane = { x: 0, y: 0, w: 0, h: 0, scale: 0 };
         const wind = scene.key === "archer" ? await import("./archer") : null;
-        const weather = wind ? null : await import("./saber");
+        const lancer = scene.key === "lancer" ? await import("./lancer") : null;
+        const weather = "chapter" in scene ? await import("./saber") : null;
         if (signal.aborted) return { paint() {} };
+        const surge = lancer ? await lancer.createSurge(ctx, plane, !introduced) : null;
+        if (signal.aborted) return { paint() {} };
+        if (surge) introduced = true;
         const cloth = wind?.createWind(film, art, ctx, plane, signal);
         function layout() {
           const cs = getComputedStyle(art),
@@ -58,6 +64,7 @@ export default function FateHome(props: { hasRecent: boolean }) {
             ctx.clearRect(0, 0, w, h);
             if (!plane.scale) return;
             if (cloth) cloth.paint(t, w, h);
+            else if (surge) surge(t);
             else if ("chapter" in scene) weather?.paintSaber(ctx, plane, scene.chapter, t);
           },
         };
@@ -131,7 +138,11 @@ export default function FateHome(props: { hasRecent: boolean }) {
         <div class="fate-name">{entry().latin}</div>
         <div class="fate-verse" aria-live="polite">
           <For each={entry().poem.split("\n\n")}>{(line, index) => (
-            <p>{line}<Show when={entry().key === "assassin" && index() === 0}><span class="fate-seal">燕返</span></Show></p>
+            <p>
+              {line}
+              <Show when={entry().key === "assassin" && index() === 0}><span class="fate-seal">燕返</span></Show>
+              <Show when={entry().key === "lancer" && index() === 0}><span class="fate-invocation">Gáe Bolg</span></Show>
+            </p>
           )}</For>
         </div>
       </div>

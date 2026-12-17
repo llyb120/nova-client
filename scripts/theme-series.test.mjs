@@ -324,7 +324,7 @@ try {
   await page.locator('.fate-gallery').waitFor();
   await page.keyboard.press('Escape');
   await input.waitFor();
-  assert.equal(await picker.count(), 4);
+  assert.equal(await picker.count(), 5);
   await page.getByRole('button', {name: 'Archer · 无限剑制'}).click();
   await theme('fate-archer');
   await page.locator('.fate-cloth:not([hidden])').waitFor();
@@ -555,6 +555,137 @@ try {
   await page.reload({waitUntil:'domcontentloaded'});
   await theme('fate-assassin');
   await page.locator('.fate-home[data-scene="assassin"]').waitFor();
+  assert.ok(!fateArt.has('lancer.webp'), 'Load the spear scene on demand');
+  assert.ok(!fateArt.has('lancer-gaze.webp'), 'Load the close-up only in the animated scene');
+  await input.fill('保留草稿');
+  await Promise.all([
+    page.waitForRequest('**/lancer-gaze.webp'),
+    page.getByRole('button', {name:'Lancer · 库丘林'}).click(),
+  ]);
+  await theme('fate-lancer');
+  await painting.evaluate(el => el.decode());
+  assert.equal(await scene(), 'lancer');
+  assert.equal(await input.inputValue(), '保留草稿');
+  await input.fill('');
+  assert.match(await page.locator('.fate-verse').textContent(), /刺穿死棘之枪Gáe Bolg/);
+  assert.equal(await page.locator('.fate-verse p').last().textContent(),
+    '这种事我已经习惯了。\n因为所谓的英雄啊，\n总是会死在不合情理的命令之下。');
+  const charge = on => page.waitForFunction(enabled => {
+    const layer = document.querySelector('.fate-weather');
+    const transform = document.querySelector('.fate-film')?.style.transform;
+    return layer && transform === '' && (enabled ? layer.width > 0 && layer.height > 0
+      : layer.width === 0 && layer.height === 0);
+  }, on);
+  await charge(true);
+  await checkContrast(['.composer-bar .pill','.composer-input','.fate-controls>button']);
+  await shot('lancer');
+  // Check each shot against the same point in the following idle cycle.
+  const light = await page.evaluate(async () => {
+    const {createSurge} = await import('/src/components/fate/lancer.ts');
+    const canvas = document.createElement('canvas');
+    canvas.width = 1672;
+    canvas.height = 941;
+    const ctx = canvas.getContext('2d',{willReadFrequently:true});
+    const plane = {x:0,y:0,w:1672,h:941,scale:1};
+    const intro = await createSurge(ctx, plane, true);
+    const idle = await createSurge(ctx, plane, false);
+    const sample = (draw,t,x,y) => {
+      ctx.clearRect(0,0,1672,941);
+      draw(t);
+      const [r,,,a] = ctx.getImageData(x,y,1,1).data;
+      return r * a / 255;
+    };
+    // Points just outside either edge of the blade, shaft and rear grip.
+    const probes = [[525,678],[577,786],[895,526],[926,589],[1321,327],[1346,377],[1582,200],[1606,251]];
+    // Sample the two sides of the blade at equal offsets from its centre.
+    // Pink is the bright core, crimson the outer folds. Ignore the blue rain.
+    const colours = (x,y) => {
+      const block = ctx.getImageData(x-32,y-32,64,64).data;
+      let pink = 0, crimson = 0, orange = 0;
+      for (let i=0;i<block.length;i+=4) {
+        if (block[i]*block[i+3] < 125*255) continue;
+        const g = block[i+1], b = block[i+2];
+        if (b > g+40 && b >= 75) pink++;
+        if (g < 30 && b < 75) crimson++;
+        if (g > b+10) orange++;
+      }
+      return {pink,crimson,orange};
+    };
+    const charged = [];
+    const aura = [0,2.4,3.5,4.06,6.8,8.4].map(t => {
+      ctx.clearRect(0,0,1672,941);
+      idle(t);
+      if (t >= 3.5 && t <= 4.1) {
+        charged.push({
+          core: colours(525,678),
+          upper: colours(552,621),
+          lower: colours(639,800),
+          rear: colours(1321,327),
+        });
+      }
+      return probes.map(([x,y]) => {
+        const block = ctx.getImageData(x-8,y-8,16,16).data;
+        let sum = 0;
+        for (let i=0;i<block.length;i+=4) sum += block[i] * block[i+3];
+        return Math.round(sum / (256 * 255));
+      });
+    });
+    return {
+      aura, charged,
+      iris: sample(intro,1.61,640,402),
+      repeat: sample(intro,10.01,640,402),
+      resume: sample(idle,1.61,640,402),
+      rest: sample(intro,0,218,873),
+      tip: sample(intro,3.84,218,873),
+      sky: sample(intro,3.84,240,150),
+    };
+  });
+  assert.ok(light.iris > 125 && light.repeat < 50 && light.resume < 50, 'One close-up: ' + JSON.stringify(light));
+  assert.ok(light.tip > light.rest + 60 && light.sky < 50, 'Localised spear light: ' + JSON.stringify(light));
+  assert.ok(light.aura.flat().every(level => level > 15), 'Continuous aura: ' + JSON.stringify(light.aura));
+  for (const {core,upper,lower,rear} of light.charged) {
+    assert.ok(core.pink > rear.pink + 1000, 'The pink core should gather ahead of the hand');
+    assert.ok(upper.crimson > 300 && lower.crimson > 300, 'Crimson aura on both sides of the blade');
+    assert.ok(core.orange + upper.orange + lower.orange < 50, 'No orange fire on the spear');
+  }
+  assert.ok(Math.abs(light.charged[0].lower.crimson - light.charged[1].lower.crimson) > 200,
+    'The outer folds must move independently of the tip flare');
+  assert.ok(light.aura[2].some((level,i) => Math.abs(level - light.aura[3][i]) > 20),
+    'The aura must move while the rain and charge level are held');
+  for (const [width,height] of [[425,710],[640,470],[800,950],[1060,930],[1440,900]]) {
+    await page.setViewportSize({width,height});
+    await checkActions();
+    assert.ok(await page.locator('.fate-verse p').last().evaluate(el => {
+      const text = el.getBoundingClientRect();
+      const dock = document.querySelector('.home-composer').getBoundingClientRect();
+      return text.left >= 0 && text.right <= innerWidth && text.bottom < dock.top;
+    }), 'Lancer quote above the composer at ' + width);
+    assert.ok(await painting.evaluate(el => {
+      const frame = el.getBoundingClientRect();
+      const dock = document.querySelector('.home-composer').getBoundingClientRect();
+      const tipX = frame.left + frame.width * 218/1672;
+      const tipY = frame.top + frame.height * 894/941;
+      return tipX > 0 && tipX < innerWidth && tipY < dock.top;
+    }), 'Gáe Bolg point above the composer at ' + width);
+  }
+  await fateMotion.click();
+  await charge(false);
+  await fateMotion.click();
+  await charge(true);
+  await page.locator('.fate-expand').click();
+  await charge(false);
+  await page.keyboard.press('Escape');
+  await charge(true);
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await charge(false);
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await charge(true);
+  await page.evaluate(()=>window.test.setHome(false));
+  await page.getByText('Lancer  ⁄  库丘林').waitFor();
+  await shot('lancer-chat');
+  await page.reload({waitUntil:'domcontentloaded'});
+  await theme('fate-lancer');
+  await charge(true);
   await page.evaluate(()=>window.test.setState(s => { s.fateChapter=4; }));
   await picker.first().click();
   await theme('fate-saber');
