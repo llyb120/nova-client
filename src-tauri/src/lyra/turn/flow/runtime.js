@@ -10,11 +10,12 @@ Object.defineProperty(globalThis, "__novaFlow", { value: (() => {
   const questions = new Map();
   let tasks, completed = 0, nextId = 0;
   const requests = [];
-  let orphaned = false;
+  let orphaned = false, learning = false;
   const encode = JSON.stringify;
   const decode = JSON.parse;
 
-  function start({ code, items }) {
+  function start({ code, items, learn }) {
+    learning = learn === true;
     if (tasks) throw Error("Flow already started");
     const program = new AsyncFunction("item", "index", "call", "decide", '"use strict";\n' + code);
     tasks = items.map((item, index) => {
@@ -30,7 +31,7 @@ Object.defineProperty(globalThis, "__novaFlow", { value: (() => {
       }
       function call(name, args = {}) {
         // Freeze arguments at the call site, before any other lane can mutate them.
-        const request = decode(encode({ id: ++nextId, name, args }));
+        const request = decode(encode({ id: ++nextId, name, args, lane: learning ? index : undefined }));
         return block(resolve => {
           pending.set(request.id, resolve);
           requests.push(request);
@@ -96,6 +97,21 @@ Object.defineProperty(globalThis, "__novaFlow", { value: (() => {
         key, count: group.length,
         samples: group.slice(0, 3).map(({ index, sample }) => ({ index, evidence: decode(sample) }))
       }));
+      // Send all members to the host for fingerprinting. Never reuse a decision
+      // from just the three display samples, or from missing/oversized evidence.
+      if (learning) {
+        let remaining = 96 * 1024;
+        for (const entry of groups) {
+          const group = questions.get(entry.key);
+          if (group.some(x => x.sample === "null" || x.sample === '""')) continue;
+          const proof = group.map(({ index, sample }) => [index, sample]);
+          const size = encode(proof).length;
+          if (size <= remaining) {
+            entry.proof = proof;
+            remaining -= size;
+          }
+        }
+      }
       return encode({ groups, completed, blocked });
     }
     return encode({ results: tasks.map(({index, value, error}) => ({index, value, error})) });

@@ -1,6 +1,7 @@
 //! A Flow lives for one user turn, including its model round trips. Only the
 //! outer call enters model history. Large file reads share one progress card.
 mod engine;
+mod learn;
 mod scheduler;
 
 use super::{
@@ -94,10 +95,12 @@ pub(crate) fn enable(tools: &mut Vec<Tool>, bounded: bool, read_only: bool) {
 #[derive(Default)]
 pub(super) struct State {
     active: Option<Run>,
+    lesson: Option<learn::Lesson>,
 }
 
 struct Run {
     engine: Option<engine::Engine>,
+    trial: Option<learn::Trial>,
     cwd: PathBuf,
     code: String,
     count: usize,
@@ -160,7 +163,7 @@ impl Run {
         }
         let frame = json!({"code":code, "items":items});
         Ok((Self {
-            engine: None, cwd: s.cwd.clone(), code, count, allow, save,
+            engine: None, trial: None, cwd: s.cwd.clone(), code, count, allow, save,
             token: String::new(), keys: BTreeSet::new(), started: Instant::now(),
             calls: 0, actions: 0, failed: 0, rounds: 0, detector: Default::default(),
         }, frame))
@@ -203,8 +206,7 @@ impl Run {
 
     fn questions(&mut self, mut out: Value) -> Result<ToolOutcome, String> {
         let groups = out["groups"].as_array().ok_or("问题格式错误")?;
-        self.rounds += 1;
-        if self.rounds > MAX_QUESTIONS || groups.is_empty() || groups.len() > 64 {
+        if groups.is_empty() || groups.len() > 64 {
             return Err("Flow 提问超限，缩小任务或合并问题".into());
         }
         self.keys.clear();
@@ -236,7 +238,7 @@ impl Run {
         Ok(result)
     }
 
-    fn finish_run(&self, s: &Session, out: Value) -> Result<ToolOutcome, String> {
+    fn finish_run(&self, s: &Session, out: &Value) -> Result<ToolOutcome, String> {
         let rows = out["results"].as_array().ok_or("Flow 没有返回结果")?;
         if rows.len() != self.count {
             return Err("Flow 返回条数不符".into());
@@ -304,6 +306,7 @@ impl State {
 
     pub(super) fn clear(&mut self) {
         self.active = None;
+        self.lesson = None;
     }
 
     fn prepare(&mut self, s: &Session, action: &str, args: &Value) -> Result<(Run, Value), String> {
@@ -360,7 +363,16 @@ impl State {
         }
         let (mut run, mut frame) = self.prepare(s, action, args)?;
         if action == "cancel" {
+            self.lesson = None;
             return Ok(text_outcome("已取消等待中的 Flow；已执行的操作保留", false));
+        }
+        if action == "run" {
+            if let Some(lesson) = &mut self.lesson {
+                run.trial = Some(lesson.start(&run.code, &frame["items"], run.allow.is_empty()));
+                frame["learn"] = json!(true);
+            }
+        } else if let Some(trial) = &mut run.trial {
+            trial.resume(&mut frame);
         }
         loop {
             if s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty()
@@ -368,14 +380,26 @@ impl State {
             {
                 return Err("Flow 已中断，已完成的操作不会自动重放".into());
             }
-            let out = engine::Engine::step(&mut run.engine, frame, s.cancelled.clone()).await?;
+            let mut out = engine::Engine::step(&mut run.engine, frame, s.cancelled.clone()).await?;
             if out.get("groups").is_some() {
+                run.rounds += 1;
+                if run.rounds > MAX_QUESTIONS { return Err("Flow 提问超限".into()); }
+                if let Some(trial) = &mut run.trial {
+                    if let Some(answers) = trial.decide(&mut out, run.rounds)? {
+                        frame = json!({"answers":answers});
+                        continue;
+                    }
+                }
                 let result = run.questions(out)?;
                 self.active = Some(run);
                 return Ok(result);
             }
             let Some(requests) = out["requests"].as_array() else {
-                return run.finish_run(s, out);
+                let mut result = run.finish_run(s, &out)?;
+                if let (Some(lesson), Some(trial)) = (&mut self.lesson, run.trial.take()) {
+                    lesson.finish(trial, &out, &mut result);
+                }
+                return Ok(result);
             };
             if requests.is_empty() || requests.len() > 8 || run.calls + requests.len() > MAX_CALLS
                 || (run.count == 1 && requests.len() != 1)
@@ -391,6 +415,9 @@ impl State {
                 // The program reads structured observations, never image bytes.
                 if name == "browser_view" && args.get("screenshot").is_none() && args.get("zoom").is_none() {
                     args["screenshot"] = json!(false);
+                }
+                if let Some(trial) = &mut run.trial {
+                    trial.observe(s, name, &args, req["lane"].as_u64())?;
                 }
                 batch.push((format!("{id}-flow-{}", run.calls), name.to_owned(), args));
             }
@@ -447,6 +474,9 @@ impl State {
                     }
                 }
                 let text = text_content(&res["content"]);
+                if let Some(trial) = &mut run.trial {
+                    trial.receipt(req["lane"].as_u64(), &text, ok);
+                }
                 replies.push(json!({"id":req["id"],"value":{"ok":ok,"text":text,"details":details}}));
             }
             frame = json!({"results":replies});

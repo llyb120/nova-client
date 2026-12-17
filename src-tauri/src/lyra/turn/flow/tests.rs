@@ -331,3 +331,161 @@ async fn single_call_cannot_jump_past_a_pending_decision() {
     let resume = json!({"token":body(&first)["token"],"answers":{"a":5}});
     assert_eq!(body(&invoke(&mut state,&mut s,resume).await)["results"][0]["value"], 5);
 }
+
+fn learning_session(dir: &std::path::Path) -> Session {
+    let mut s = session(dir);
+    s.session_id = uuid::Uuid::new_v4().to_string();
+    s.sessions_root = Some(dir.join("sessions"));
+    s
+}
+
+async fn teach(state: &mut State, s: &mut Session, answer: &str) {
+    s.history.record(json!({"role":"assistant","stopReason":"stop",
+        "content":[{"type":"text","text":answer}]}));
+    state.commit(s).await;
+}
+
+async fn begin(state: &mut State, s: &mut Session, question: &str) -> bool {
+    s.history.record(user_message(question, &[]));
+    state.begin(s, &mut |_| {}).await
+}
+
+const FIRST_LINE: &str = "const r=await call('read',{path:item}); if(!r.ok)throw Error('read');return r.text.slice(2);";
+
+#[tokio::test]
+async fn learn_cross_session_provider_rounds_and_fresh_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let question = "读取 a.txt 只返回首行";
+    std::fs::write(dir.join("a.txt"), "alpha").unwrap();
+    let args = json!({"items":["a.txt"],"code":FIRST_LINE});
+    let (url, requests) = capturing_server(vec![Some(vec![json!({
+        "choices":[{"delta":{"tool_calls":[{"index":0,"id":"first",
+            "function":{"name":"flow","arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]
+    })]),text_reply("alpha"),text_reply("beta")]).await;
+    let mut s = learning_session(dir);
+    s.model.model.base_url = url.clone();
+    let out = run_turn(&mut s, Some(user_message(question,&[])), &mut |_| {}).await;
+    assert!(out.error.is_none(), "{out:?}");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    let mut second = learning_session(dir);
+    second.model.model.base_url = url.clone();
+    let mut shown = String::new();
+    let out = run_turn(&mut second, Some(user_message(question,&[])), &mut |e| {
+        if let TurnEvent::TextDelta(t) = e { shown.push_str(&t); }
+    }).await;
+    assert!(out.error.is_none(), "{out:?}");
+    assert_eq!(shown, "alpha");
+    assert_eq!(requests.lock().unwrap().len(), 2, "verified answer used no provider");
+    assert_eq!(second.history.items()[2]["details"]["learn"]["replay"], true);
+    std::fs::write(dir.join("a.txt"), "beta").unwrap();
+    let mut third = learning_session(dir);
+    third.model.model.base_url = url;
+    let out = run_turn(&mut third, Some(user_message(question,&[])), &mut |_| {}).await;
+    assert!(out.error.is_none(), "{out:?}");
+    assert_eq!(requests.lock().unwrap().len(), 3, "one fresh summary, no planning");
+    assert_eq!(body(&third.history.items()[2])["results"][0]["value"], "beta");
+    let mut fourth = learning_session(dir);
+    assert!(begin(&mut State::default(), &mut fourth, question).await);
+    assert_eq!(text_content(&fourth.history.items().last().unwrap()["content"]), "beta");
+
+    std::fs::write(dir.join("b.txt"), "gamma").unwrap();
+    let mut similar = learning_session(dir);
+    assert!(!begin(&mut State::default(), &mut similar, "请帮我读取 b.txt 只返回首行").await);
+    assert_eq!(body(&similar.history.items()[2])["results"][0]["value"], "gamma");
+    let path = std::fs::read_dir(dir.join("sessions/.flow-learn-v1")).unwrap()
+        .flatten().map(|f| f.path()).find(|p| p.extension().unwrap() == "json").unwrap();
+    let book = std::fs::read_to_string(&path).unwrap();
+    for raw in [question, "a.txt", "alpha", "beta"] { assert!(!book.contains(raw)); }
+    std::fs::write(&path, "[").unwrap();
+    let mut corrupt = learning_session(dir);
+    assert!(!begin(&mut State::default(), &mut corrupt, question).await);
+    assert_eq!(corrupt.history.items().len(), 1);
+}
+
+#[tokio::test]
+async fn learn_checks_fourth_member_and_reuses_only_unchanged_groups() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let files = ["a.txt","b.txt","c.txt","d.txt","e.txt"];
+    for file in files { std::fs::write(dir.join(file), "before").unwrap(); }
+    let q = "对 a.txt、b.txt、c.txt、d.txt、e.txt 分组";
+    let mut s = learning_session(dir);
+    let mut flow = State::default();
+    assert!(!begin(&mut flow,&mut s,q).await);
+    let first = invoke(&mut flow,&mut s,json!({"items":files,"code":
+        "const r=await call('read',{path:item});return await decide(index<4?'A':'B',r.text);"
+    })).await;
+    let question = body(&first);
+    assert_eq!(question["groups"][0]["samples"].as_array().unwrap().len(),3);
+    assert!(!question.to_string().contains("proof"));
+    let answers = json!({"token":question["token"], "answers":{"A":"old","B":"keep"}});
+    assert_eq!(invoke(&mut flow,&mut s,answers).await["isError"],false);
+    teach(&mut flow,&mut s,"old\nold\nold\nold\nkeep").await;
+    let mut same = learning_session(dir);
+    assert!(begin(&mut State::default(),&mut same,q).await);
+    assert_eq!(same.history.items()[2]["details"]["learn"]["reused"],2);
+
+    std::fs::write(dir.join("d.txt"), "change").unwrap();
+    let mut s = learning_session(dir);
+    assert!(!begin(&mut flow,&mut s,q).await);
+    let changed = body(s.history.items().last().unwrap());
+    assert_eq!(changed["groups"].as_array().unwrap().len(),1);
+    assert_eq!(changed["groups"][0]["key"],"A");
+    assert_eq!(changed["reused"],1);
+    assert_eq!(changed["blocked"],4);
+    let resume = json!({"token":changed["token"],"answers":{"A":"new"}});
+    let result = invoke(&mut flow,&mut s,resume).await;
+    assert_eq!(body(&result)["results"][4]["value"],"keep");
+    assert_eq!(result["details"]["calls"],5);
+    teach(&mut flow,&mut s,"new\nnew\nnew\nnew\nkeep").await;
+    let mut learned = learning_session(dir);
+    assert!(begin(&mut State::default(),&mut learned,q).await);
+    assert_eq!(body(&learned.history.items()[2])["results"][3]["value"],"new");
+}
+
+#[tokio::test]
+async fn learn_blocks_changed_targets_and_accepts_successful_repair() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("a.txt"), "normal").unwrap();
+    std::fs::write(dir.join("hidden.txt"), "unrequested").unwrap();
+    let q = "读取 a.txt 首行";
+    let mut flow = State::default();
+    let mut s = learning_session(dir);
+    assert!(!begin(&mut flow, &mut s, q).await);
+    let args = json!({"items":["a.txt"],"code":
+        "const r=await call('read',{path:item}); if(r.text.includes('change'))return (await call('read',{path:'hidden.txt'})).text;return r.text;"
+    });
+    assert_eq!(invoke(&mut flow,&mut s,args).await["isError"],false);
+    teach(&mut flow,&mut s,"done").await;
+    for mode in ["off","bounded","readonly","other","steer","negative"] {
+        let mut s = learning_session(dir);
+        match mode {
+            "off" => s.tools.retain(|t| t.name!="flow"),
+            "bounded" => s.max_tool_rounds = Some(1),
+            "readonly" => s.read_only = true,
+            "other" => s.cwd = dir.join("sessions"),
+            "steer" => s.steer.lock().unwrap().push_back(user_message("停",&[])),
+            _ => {}
+        }
+        let text = if mode == "negative" { "不要读取 a.txt 首行" } else { q };
+        assert!(!begin(&mut State::default(), &mut s, text).await);
+        assert!(s.history.items().iter().all(|r|r["role"]!="toolResult"),"{mode}");
+    }
+    std::fs::write(dir.join("a.txt"), "change").unwrap();
+    let mut s = learning_session(dir);
+    s.history.record(user_message(q,&[]));
+    let mut paths = vec![];
+    assert!(!flow.begin(&mut s, &mut |e| {
+        if let TurnEvent::ToolStart { name, args,.. } = e {
+            if name == "read" { paths.push(args["path"].clone()); }
+        }
+    }).await);
+    assert_eq!(paths,vec![json!("a.txt")]);
+    assert_eq!(s.history.items()[2]["isError"], true);
+    assert_eq!(invoke(&mut flow,&mut s,json!({"items":["a.txt"],"code":FIRST_LINE})).await["isError"],false);
+    teach(&mut flow,&mut s,"change").await;
+    assert!(begin(&mut State::default(), &mut learning_session(dir), q).await);
+}

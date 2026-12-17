@@ -1462,11 +1462,13 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
 
 fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
+        let mut flow = flow::State::default();
         if let Some(mut input) = input {
             if input["role"] == "user" && !s.dynamic_prompt.is_empty() {
                 input["dynamicPromptAfter"] = json!(s.dynamic_prompt);
             }
             s.history.record(input);
+            if flow.begin(s, on_event).await { return TurnOutcome::default(); }
         }
         let mut retries = 0;
         let mut context_recoveries = 0;
@@ -1474,7 +1476,6 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             .then(|| output_recovery_model(&s.model).unwrap_or_else(|| s.model.clone()));
         let mut tool_rounds: usize = 0;
         let mut stuck_detector = StuckLoopDetector::default();
-        let mut flow = flow::State::default();
         let mut reminded_flow = String::new();
         loop {
             if s.cancelled.load(Ordering::SeqCst) {
@@ -1870,6 +1871,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 if !s.steer.lock().unwrap().is_empty() { continue; }
                 if await_task_results(s, on_event).await { continue; }
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
+                if !stream_failed && text_chars > 0 { flow.commit(s).await; }
                 return TurnOutcome::default();
             }
             // ponytail: 预算提醒按工具执行前的历史估算，最多晚一轮出现。

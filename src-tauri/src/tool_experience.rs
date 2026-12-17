@@ -182,7 +182,7 @@ fn list_ok(v: &[String], required: bool) -> bool {
     (!required || !v.is_empty()) && v.len() <= 12 && v.iter().all(|s| text_ok(s, 500))
 }
 
-fn terms(text: &str) -> BTreeSet<String> {
+pub(crate) fn terms(text: &str) -> BTreeSet<String> {
     let lower = text.to_lowercase();
     let mut result: BTreeSet<String> = lower.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| s.len() > 1).map(str::to_owned).collect();

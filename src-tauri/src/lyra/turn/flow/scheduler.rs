@@ -105,7 +105,11 @@ impl State {
         // visual evidence, cwd updates and idle detection use the leaf name.
         if let Ok(Request::Native(call)) = parsed {
             calls[0] = call;
-            return (batch(s, calls, on_event, &mut pause).await, pause);
+            let results = batch(s, calls, on_event, &mut pause).await;
+            if let Some(lesson) = &mut self.lesson {
+                lesson.native(s, &calls[0], &results[0]);
+            }
+            return (results, pause);
         }
         let mut results = Vec::with_capacity(calls.len());
         for call in calls.iter() {
@@ -118,6 +122,9 @@ impl State {
                     .unwrap_or_else(|e| text_outcome(format!("{e}。请核对已执行步骤，不要重放成功操作。"), true)),
                 Ok(Request::Native(_)) => unreachable!(),
             };
+            if outcome.is_error {
+                if let Some(lesson) = &mut self.lesson { lesson.failed(); }
+            }
             let outcome = tools::govern(outcome, name, id, s.archive_dir.as_deref());
             results.push(finish(id, name, outcome, on_event));
         }
