@@ -9,6 +9,8 @@
 //!    DWM 深浅色模式，并在 `WM_SIZE` 同步调整 `WRY_WEBVIEW` 尺寸（不使用 `SWP_NOREDRAW` / `WM_NCPAINT`
 //!    吞消息，避免最小化还原或最大化时露出未重绘的脏表面背景）。
 
+mod drag;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -17,10 +19,11 @@ use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetClientRect, GetWindow, GetWindowLongPtrW, IsWindow, IsZoomed, PostMessageW,
-    SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, GCLP_HBRBACKGROUND,
-    GWL_STYLE, GW_CHILD, GW_HWNDNEXT, SC_KEYMENU, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SIZE_MINIMIZED, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOZORDER, WM_DESTROY, WM_ERASEBKGND, WM_SIZE,
-    WM_STYLECHANGING, WM_SYSCOMMAND, WS_CLIPCHILDREN,
+    SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos, GCLP_HBRBACKGROUND, GWL_STYLE,
+    GW_CHILD, GW_HWNDNEXT, SC_KEYMENU, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MINIMIZED,
+    STYLESTRUCT, SWP_NOACTIVATE, SWP_NOZORDER, WINDOWPOS, WM_CANCELMODE, WM_DESTROY,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVING, WM_SIZE, WM_STYLECHANGING,
+    WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WS_CLIPCHILDREN,
 };
 
 const MAIN_SUBCLASS_ID: usize = 0x4E4F_5641; // "NOVA"
@@ -166,7 +169,31 @@ unsafe extern "system" fn main_subclass_proc(
     uid_subclass: usize,
     _ref_data: usize,
 ) -> LRESULT {
+    // 仅 main 安装此子类。窗口消息在所属线程串行处理，调用系统过程时允许重入。
+    thread_local! {
+        static DRAG: drag::Drag = const { drag::Drag::new() };
+    }
     match msg {
+        WM_ENTERSIZEMOVE => DRAG.with(drag::Drag::enter),
+        WM_MOVING => DRAG.with(drag::Drag::moving),
+        WM_WINDOWPOSCHANGED if lparam != 0 => {
+            // 此时系统已移动 HWND。让 tao 只分发最终的 Moved，避免每个中间点
+            // 都在拖动循环里触发 Tauri 事件分发和窗口布局保存调度。
+            if DRAG.with(|drag| drag.defer(&*(lparam as *const WINDOWPOS))) {
+                return 0;
+            }
+        }
+        WM_EXITSIZEMOVE | WM_CANCELMODE => {
+            if let Some(mut last) = DRAG.with(drag::Drag::finish) {
+                // 只补通知，不调用 SetWindowPos。同步发送保证栈上副本在处理期间有效。
+                SendMessageW(
+                    hwnd,
+                    WM_WINDOWPOSCHANGED,
+                    0,
+                    (&mut last as *mut WINDOWPOS) as LPARAM,
+                );
+            }
+        }
         WM_STYLECHANGING if wparam == GWL_STYLE as usize => {
             let styles = lparam as *mut STYLESTRUCT;
             if !styles.is_null() {
@@ -199,6 +226,7 @@ unsafe extern "system" fn main_subclass_proc(
             }
         }
         WM_DESTROY => {
+            DRAG.with(drag::Drag::finish);
             let _ = RemoveWindowSubclass(hwnd, Some(main_subclass_proc), uid_subclass);
             let child = CONTAINER_SUBCLASSED_HWND.swap(0, Ordering::SeqCst) as HWND;
             if !child.is_null() && IsWindow(child) != 0 {
@@ -313,6 +341,80 @@ pub fn minimize(window: &tauri::WebviewWindow) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_window_moves_immediately_and_notifies_once_on_exit_or_cancel() {
+        use std::cell::Cell;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowRect, SWP_NOSIZE, WM_MOVE, WS_POPUP,
+        };
+
+        thread_local! {
+            static MOVES: Cell<u32> = const { Cell::new(0) };
+        }
+        unsafe extern "system" fn count_moves(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            _: usize,
+            _: usize,
+        ) -> LRESULT {
+            if msg == WM_MOVE {
+                MOVES.set(MOVES.get() + 1);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+
+        // 隐藏的真实 HWND。用 SetWindowPos 产生系统通知，不碰用户的光标或前台窗口。
+        let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                160,
+                120,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            assert_ne!(SetWindowSubclass(hwnd, Some(count_moves), 1, 0), 0);
+            assert_ne!(
+                SetWindowSubclass(hwnd, Some(main_subclass_proc), MAIN_SUBCLASS_ID, 0),
+                0
+            );
+            let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
+            for end in [WM_EXITSIZEMOVE, WM_CANCELMODE] {
+                MOVES.set(0);
+                SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+                for x in 1..=100 {
+                    let mut rect = RECT {
+                        left: x,
+                        top: 20,
+                        right: x + 160,
+                        bottom: 140,
+                    };
+                    SendMessageW(hwnd, WM_MOVING, 0, (&mut rect as *mut RECT) as LPARAM);
+                    assert_ne!(SetWindowPos(hwnd, null_mut(), x, 20, 0, 0, flags), 0);
+                    assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+                    assert_eq!(rect.left, x);
+                }
+                assert_eq!(MOVES.get(), 0);
+                SendMessageW(hwnd, end, 0, 0);
+                assert_eq!(MOVES.get(), 1);
+                assert_ne!(SetWindowPos(hwnd, null_mut(), 200, 20, 0, 0, flags), 0);
+                assert_eq!(MOVES.get(), 2);
+            }
+            DestroyWindow(hwnd);
+        }
+    }
 
     #[test]
     fn rgb_to_colorref_packs_bgr_order() {
