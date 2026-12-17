@@ -372,6 +372,7 @@ impl State {
         for ((_,name,args),result) in calls.iter().zip(&mut results) {
             if name != "read" || !tool_succeeded(name,result) { continue; }
             if let Some(lesson) = lesson.as_mut() { lesson.survey.prefetched(args,result); }
+            if let Some(follow) = self.follow.as_mut() { follow.prefetched(&s.cwd, args, result); }
             if let (Some(path),Some(line)) = (args["path"].as_str(),args["offset"].as_u64()) {
                 result["novaEvidence"] = json!({"path":path,"line":line});
                 index.push(format!("{path}:{line}"));

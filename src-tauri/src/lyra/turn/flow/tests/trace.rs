@@ -321,7 +321,7 @@ async fn numbered_search_expands_only_current_verified_in_scope_hits_and_never_r
 async fn foreground_script_delivers_last_job_before_sampling_again() {
     // Keep the second command alive until the host waiter starts. A status-only
     // model response is necessary on the legacy path and avoidable with Flow.
-    for enabled in [true,false] {
+    for (enabled,mixed) in [(true,false),(false,false),(true,true),(false,true)] {
         let root=tempfile::tempdir().unwrap();
         let dir=root.path();
         let mut s=if enabled {learning_session(dir)} else {legacy(dir)};
@@ -333,13 +333,16 @@ async fn foreground_script_delivers_last_job_before_sampling_again() {
             crate::lyra::prompt::ShellKind::PowerShell =>
                 "while (!(Test-Path release)) { Start-Sleep -Milliseconds 50 }; Write-Output finished-once",
         };
+        if mixed { std::fs::write(dir.join("notes.txt"),"read-once").unwrap(); }
         let mut first=true;
         let (url,bodies)=crate::lyra::turn::tests::responding_server(5,move |raw| {
             if std::mem::take(&mut first) {
-                return model_calls(vec![
+                let mut calls=vec![
                     json!({"tool":"bash","args":{"command":"echo checked"}}),
                     json!({"tool":"bash","args":{"command":gate,"timeout":30}}),
-                ]);
+                ];
+                if mixed { calls.push(json!({"tool":"read","args":{"path":"notes.txt"}})); }
+                return model_calls(calls);
             }
             if raw.contains("[后台命令交付]") {text_reply("done")} else {text_reply("waiting")}
         }).await;
@@ -353,7 +356,7 @@ async fn foreground_script_delivers_last_job_before_sampling_again() {
             }
         }).await;
         assert!(out.error.is_none(),"{out:?}");
-        assert_eq!(starts,2);
+        assert_eq!(starts,if mixed {3} else {2});
         let sent=bodies.lock().unwrap();
         assert_eq!(sent.len(),if enabled {2} else {3});
         assert!(sent.last().unwrap().contains("[后台命令交付]"));
@@ -361,8 +364,8 @@ async fn foreground_script_delivers_last_job_before_sampling_again() {
             && text_content(&v["content"]).contains("finished-once")).count(),1);
         if enabled {
             let summary=monitor::inspect(&tid,0).unwrap();
-            assert_eq!(summary["scripts"],1);
-            assert_eq!(summary["chains"],1);
+            assert_eq!(summary["scripts"],if mixed {0} else {1});
+            assert_eq!(summary["chains"],if mixed {0} else {1});
         } else {
             assert!(monitor::inspect(&tid,0).is_none());
         }
@@ -661,6 +664,44 @@ async fn ordinary_search_reduces_provider_rounds_and_preserves_the_sent_prefix()
         }
         if mode==2 {
             assert!(s.history.items().iter().any(|v|v["details"]["trace"]["replay"]==true));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_search_collects_distant_windows_before_the_next_request() {
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    let mut lines=vec!["ordinary text with no matches"; 300];
+    let proofs = [(11,"early-proof"), (115,"middle-proof"), (242,"late-proof")];
+    for (i,label) in proofs {
+        lines[i-1]="marker";
+        lines[i]=label;
+    }
+    std::fs::write(dir.join("notes.txt"),lines.join("\n")).unwrap();
+    for on in [false,true,false] {
+        let mut s=if on { learning_session(dir) } else { legacy(dir) };
+        let (sent,reads)=provider(&mut s,"核对资料中的约定", move |raw| {
+            let wire:Value=serde_json::from_str(raw).unwrap();
+            let messages=wire["messages"].to_string();
+            if !messages.contains("11:marker") {
+                return model_calls(vec![json!({"tool":"bash","args":{"command":"grep -n marker notes.txt"}})]);
+            }
+            for (i,label) in proofs {
+                if !messages.contains(label) {
+                    return model_calls(vec![json!({"tool":"read","args":{"path":"notes.txt","offset":i,"limit":4}})]);
+                }
+            }
+            text_reply("complete")
+        }).await;
+        assert_eq!(reads.len(),3);
+        assert_eq!(sent.len(),if on {2} else {5});
+        for pair in sent.windows(2) {
+            let prev:Value=serde_json::from_str(&pair[0]).unwrap();
+            let next:Value=serde_json::from_str(&pair[1]).unwrap();
+            assert_eq!(prev["tools"],next["tools"]);
+            assert!(next["messages"].as_array().unwrap().starts_with(prev["messages"].as_array().unwrap()));
         }
     }
 }
