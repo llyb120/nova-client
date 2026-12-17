@@ -303,7 +303,7 @@ async fn highlighted_matches_are_verified_without_rewriting_receipts() {
         let call = ("s".into(), "bash".into(), json!({"command":cmd}));
         state.observe_batch(&s, &[call], std::slice::from_ref(&result));
         state.advance(&mut s, &mut |_| {}).await;
-        assert_eq!(text_content(&result["content"]), raw);
+        assert_eq!(result["content"][0]["text"], raw);
         let run = s.history.items().last().unwrap();
         assert_eq!(run["details"]["trace"]["ok"], expected);
         assert_eq!(text_content(&run["content"]).contains("proof"), expected);
