@@ -104,7 +104,7 @@ impl Workspace {
                     || sym.end > lines.len()
                     || matches!(sym.kind.as_str(), "prop" | "mod")
                     || (sym.kind == "class" && sym.end - sym.ln >= 200)
-                    || test_ranges(&file, &entry, &lines).iter().any(|&(a, b)| a <= sym.ln && sym.ln <= b)
+                    || is_test_symbol(&file, &entry, &lines, sym)
                 {
                     return None;
                 }
@@ -127,47 +127,105 @@ impl Workspace {
         want_tests: bool,
         out: &mut String,
     ) -> Vec<Selection> {
-        // Reserve space for module paths even when an unrelated file repeats a search term.
         let mut files = Vec::new();
-        for file in explicit.iter()
-            .chain(hits.iter().take(6).map(|h| &h.file))
-            .chain(paths)
+        for file in explicit
+            .iter()
             .chain(hits.iter().map(|h| &h.file))
+            .chain(paths)
         {
-            if !files.contains(file) && (want_tests || !is_test_or_fixture_path(file)) {
-                files.push(file.clone());
+            if files.len() == 12 {
+                break;
+            }
+            if !files.contains(&file) && (want_tests || !is_test_or_fixture_path(file)) {
+                files.push(file);
             }
         }
-        let graph = self.catalog(&files, task, hits, want_tests);
+        let terms = split_code_words(task)
+            .into_iter()
+            .filter(|w| !stop_word(w))
+            .take(16)
+            .collect::<HashSet<_>>();
+        let names = identifiers(task).collect::<HashSet<_>>();
+        let mut ranked = Vec::new();
+        let mut scanned = 0;
+        for file in files {
+            let Ok(lines) = self.cached_lines(file) else {
+                continue;
+            };
+            scanned += lines.iter().map(String::len).sum::<usize>();
+            if scanned > 1024 * 1024 {
+                break;
+            }
+            let entry = scan_source(&lines.join("\n"), file);
+            let mut local = Vec::new();
+            let anchors = hits
+                .iter()
+                .filter(|hit| &hit.file == file)
+                .map(|h| h.ln)
+                .collect::<Vec<_>>();
+            for sym in &entry.syms {
+                if sym.ln == 0
+                    || sym.end < sym.ln
+                    || sym.end > lines.len()
+                    || matches!(sym.kind.as_str(), "impl" | "mod" | "prop")
+                {
+                    continue;
+                }
+                let anchor = anchors
+                    .iter()
+                    .copied()
+                    .find(|n| (sym.ln..=sym.end).contains(n));
+                let exact = sym.name.len() >= 3 && names.contains(sym.name.as_str());
+                let overlap = split_code_words(&sym.name)
+                    .iter()
+                    .filter(|w| terms.contains(*w))
+                    .count();
+                let score = 100 * usize::from(exact)
+                    + 25 * usize::from(anchor.is_some())
+                    + 8 * overlap
+                    + 2 * usize::from(sym.exp)
+                    + usize::from(sym.depth == 0);
+                local.push((score, sym, anchor));
+            }
+            local.sort_by_key(|(score, sym, _)| (std::cmp::Reverse(*score), sym.ln));
+            for (score, sym, anchor) in local
+                .into_iter()
+                .filter(|(_, sym, _)| want_tests || !is_test_symbol(file, &entry, &lines, sym))
+                .take(6)
+            {
+                let mut selection = Selection {
+                    file: file.clone(),
+                    ..Default::default()
+                };
+                if entry.syms.iter().filter(|s| s.name == sym.name).count() == 1 {
+                    selection.symbols.push(sym.name.clone());
+                } else {
+                    selection.start = Some(sym.ln);
+                    selection.end = Some(sym.end);
+                }
+                let mut clue = clip_line(lines[sym.ln - 1].trim(), 100);
+                if let Some(n) = anchor.filter(|&n| n != sym.ln) {
+                    clue.push_str(&format!(" | {n}: {}", clip_line(lines[n - 1].trim(), 88)));
+                }
+                ranked.push((
+                    score,
+                    selection,
+                    format!("{file}:{}-{} {clue}", sym.ln, sym.end),
+                ));
+            }
+        }
+        ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
         let mut selections = Vec::new();
-        let mut per_file = HashMap::new();
         let offset = out.len();
-        for &i in &graph.order {
-            let node = &graph.nodes[i];
-            let file = &node.file;
-            let count = per_file.entry(file).or_insert(0usize);
-            if *count >= 6 { continue; }
-            let Ok(lines) = self.cached_lines(file) else { continue };
-            let sym = &node.sym;
-            let mut clue = clip_line(lines[sym.ln - 1].trim(), 100);
-            if let Some(n) = node.anchor.filter(|&n| n != sym.ln) {
-                clue.push_str(&format!(" | {n}: {}", clip_line(lines[n - 1].trim(), 88)));
-            }
-            if !node.targets.is_empty() {
-                let mut targets = node.targets.clone();
-                targets.sort_by_key(|&j| std::cmp::Reverse(graph.nodes[j].score));
-                let list = targets.iter().take(4).map(|&j| graph.nodes[j].sym.name.as_str())
-                    .collect::<Vec<_>>().join(", ");
-                clue.push_str(&format!(" → {}", clip_line(&list, 100)));
-            }
-            let row = format!("[#{}] {file}:{}-{} {clue}\n", selections.len() + 1, sym.ln, sym.end);
-            if out.len() + row.len() - offset > 4800 || selections.len() == 36 { break; }
+        for (_, sel, clue) in ranked.into_iter().take(36) {
             if selections.is_empty() {
-                out.push_str("\n## 可直接选择的候选定义（→ 为静态调用线索）\n");
+                out.push_str("\n## 可直接选择的候选定义\n");
             }
-            selections.push(node.selection());
-            out.push_str(&row);
-            *count += 1;
+            if out.len() + clue.len() - offset > 4800 {
+                break;
+            }
+            selections.push(sel);
+            out.push_str(&format!("[#{}] {clue}\n", selections.len()));
         }
         selections
     }
@@ -237,19 +295,20 @@ pub(super) fn related_selections(
     selected
 }
 
-pub(super) fn test_ranges(file: &str, entry: &FileEntry, lines: &[String]) -> Vec<(usize, usize)> {
-    if !file.ends_with(".rs") { return Vec::new(); }
-    let mut ranges = Vec::new();
-    for sym in &entry.syms {
-        if sym.ln == 0 || sym.ln > lines.len() || sym.end < sym.ln { continue; }
-        if ranges.last().is_some_and(|&(_, end)| sym.ln <= end) { continue; }
-        let attr = lines[sym.ln.saturating_sub(4)..sym.ln].iter().any(|l| {
-            let line = l.trim_start();
-            line.starts_with("#[") && (line.contains("#[test]") || line.contains("::test]") || line.contains("#[cfg(test)]"))
-        });
-        if attr || (sym.kind == "mod" && sym.name.contains("test")) {
-            ranges.push((sym.ln, sym.end));
-        }
+fn is_test_symbol(file: &str, entry: &FileEntry, lines: &[String], sym: &Symbol) -> bool {
+    if !file.ends_with(".rs") {
+        return false;
     }
-    ranges
+    let has_attr = |s: &Symbol| {
+        lines[s.ln.saturating_sub(4)..s.ln.min(lines.len())]
+            .iter()
+            .any(|l| l.contains("#[test]") || l.contains("::test]") || l.contains("#[cfg(test)]"))
+    };
+    has_attr(sym)
+        || entry.syms.iter().any(|s| {
+            s.kind == "mod"
+                && s.ln <= sym.ln
+                && s.end >= sym.end
+                && (s.name.contains("test") || has_attr(s))
+        })
 }
