@@ -20,7 +20,7 @@ fn flag(s: &str) -> bool {
         |"--no-heading"|"--ignore-case"|"--context"|"--max-count"|"--count"|"--column"|"--hidden"
         |"--no-ignore"|"--smart-case"|"--with-filename"|"--after-context"|"--before-context")
         || s.strip_prefix('-').is_some_and(|v| !v.is_empty()
-            && v.chars().all(|c|"inlwFSsgtABCHmeor0123456789".contains(c)))
+            && v.chars().all(|c|"icnlwFSsgtABCHmeor0123456789".contains(c)))
 }
 
 pub(super) fn independent(args: &Value, powershell: bool) -> bool {
@@ -167,6 +167,12 @@ fn roots(mut rest: &str, grep: bool) -> Option<Vec<String>> {
         }
         match word {
             "-n" | "--line-number" => numbered = true,
+            "-m" | "--max-count" if !grep => {
+                let limit = ARG.find(rest)?;
+                let n = limit.as_str().trim().parse::<usize>().ok()?;
+                if !(1..=10000).contains(&n) { return None; }
+                rest = &rest[limit.end()..];
+            }
             "-rn" | "-nr" | "-nH" | "-Hn" | "-rnH" if grep => numbered = true,
             "-r" if grep => (),
             "-g" | "--glob" | "-t" | "--type" if !grep => skip = true,
@@ -224,7 +230,7 @@ pub(super) fn pattern<'a>(args: &'a Value, ps: bool, cwd: &Path) -> Option<&'a s
         rest=&rest[arg.end()..];
         if skip { skip=false; continue; }
         if !word.starts_with('-') { return Some(word); }
-        skip=matches!(word,"-t"|"--type"|"-g"|"--glob");
+        skip=matches!(word,"-t"|"--type"|"-g"|"--glob"|"-m"|"--max-count");
     }
 }
 
@@ -269,6 +275,10 @@ mod queries {
         }
         assert_eq!(numbered_roots(&json!({"command":"rg -n name -g '*.md'"}),true,cwd),Some(vec![String::new()]));
         assert!(numbered_roots(&json!({"command":"grep -rn name docs"}),false,cwd).is_some());
+        let bounded=json!({"command":"rg --max-count 3 -n key docs"});
+        assert_eq!(numbered_roots(&bounded,true,cwd),Some(vec!["docs".to_owned()]));
+        assert_eq!(pattern(&bounded,true,cwd),Some("key"));
+        assert!(numbered_roots(&json!({"command":"rg -n --max-count x name docs"}),true,cwd).is_none());
         for cmd in [
             "cd D:/other; rg -n a src", "cd ..; rg -n a src", "cd $root; rg -n x src",
             "rg -n key src; echo ---; git status --short", "git status --short",

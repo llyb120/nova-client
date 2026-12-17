@@ -4,7 +4,9 @@ use super::*;
 use std::path::Path;
 
 const MAX_FILES: usize = 4;
-const MAX_ITEMS: usize = 8;
+const MAX_ITEMS: usize = 12;
+const MAX_BATCHES: usize = 8;
+const MAX_WINDOWS: usize = 3;
 const MAX_FILE: u64 = 256 * 1024;
 const COLLECT: &str = r#"
 const {path,offset,limit,line,anchor}=item;
@@ -34,12 +36,18 @@ pub(in crate::lyra::turn::flow) struct Follow {
     seen: Spans,
     links: links::Links,
     requested: Spans,
+    prefetch: BTreeMap<(String, usize), String>,
     queued: Vec<Value>,
     dispatched: usize,
+    batches: usize,
     // Learn a dependency, not a prompt or a file. A confirmed manual
     // read can unlock the same small fan-out on a different live search.
     pub(super) learned: bool,
     confirmed: bool,
+    // A complete native sequence can prove the map without any automatic
+    // execution. Partial or single bounded reads must not widen scope.
+    manual_map: bool,
+    verifying: BTreeSet<String>,
     replay: bool,
     automatic: BTreeSet<String>,
     repeated: BTreeSet<String>,
@@ -72,7 +80,12 @@ fn covered(seen: &Spans, path: &str, line: usize) -> bool {
 
 // Only bind a line that can be checked verbatim against a native read.
 // rg omits the filename when the sole operand is a single file.
-fn hit(cwd: &Path, roots: &[String], row: &str) -> Option<(String, usize, String)> {
+fn hit(
+    cwd: &Path,
+    roots: &[String],
+    row: &str,
+    highlighted: bool,
+) -> Option<(String, usize, String)> {
     let (head, rest) = row.split_once(':')?;
     let (raw, n, body) = if let Ok(n) = head.parse::<usize>() {
         let [file] = roots else {
@@ -88,6 +101,18 @@ fn hit(cwd: &Path, roots: &[String], row: &str) -> Option<(String, usize, String
         (path, number.parse().ok()?, body)
     };
     let path = source::relative(cwd, raw)?;
+    // Select-String decorates matches in its display stream. Match only
+    // paired reverse-video markers in the body, never rewrite the path,
+    // search receipt or source. Other escapes still require exact proof.
+    static MARK: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\x1b\[7m([^\x1b]*)\x1b\[0m").unwrap());
+    let plain;
+    let body = if highlighted && body.contains('\x1b') {
+        plain = MARK.replace_all(body, "$1");
+        plain.as_ref()
+    } else {
+        body
+    };
     if !(1..=1_000_000).contains(&n)
         || body.len() > 400
         || body.trim().is_empty()
@@ -183,18 +208,24 @@ impl Follow {
         self.seen.clear();
         self.links = links::Links::default();
         self.requested.clear();
+        self.prefetch.clear();
         self.confirmed = false;
+        self.manual_map = false;
+        self.verifying.clear();
         self.learned = false;
     }
 
     pub(super) fn feedback(&self) -> Option<bool> {
-        if self.automatic.is_empty() || !self.allow_search {
+        if !self.allow_search {
             return None;
+        }
+        if self.automatic.is_empty() {
+            return (self.manual_map && !self.partial).then_some(true);
         }
         if self.partial || self.repeated.len() * 2 >= self.automatic.len() {
             return Some(false);
         }
-        self.confirmed.then_some(true)
+        (self.confirmed || self.manual_map).then_some(true)
     }
 
     fn observe_read(
@@ -207,7 +238,7 @@ impl Follow {
         let Some(path) = args["path"].as_str().and_then(|p| source::relative(cwd, p)) else {
             return false;
         };
-        let text = text_content(&result["content"]);
+        let text = evidence_text(&result["content"]);
         let start = args["offset"].as_u64().unwrap_or(1) as usize;
         let count = text
             .lines()
@@ -240,17 +271,39 @@ impl Follow {
                 self.queued.push(item);
             }
         }
-        args.as_object().is_some_and(|a| a.len() == 1)
-            && pending.iter().any(|item| {
-                if item["path"] != path {
-                    return false;
-                }
-                let Some(anchor) = item["anchor"].as_str() else {
-                    return false;
-                };
-                let exact = format!("{}|{anchor}", item["line"]);
-                text.lines().take(count).any(|l| l == exact)
-            })
+        pending.iter().any(|item| {
+            if item["path"] != path {
+                return false;
+            }
+            let Some(anchor) = item["anchor"].as_str() else {
+                return false;
+            };
+            let exact = format!("{}|{anchor}", item["line"]);
+            text.lines().take(count).any(|l| l == exact)
+        })
+    }
+
+    // A prefetch can suppress duplicate work, but cannot authorize
+    // further discovery or count as a manual confirmation for Learn.
+    pub(super) fn prefetched(&mut self, cwd: &Path, args: &Value, result: &Value) {
+        let Some(path) = args["path"].as_str().and_then(|p| source::relative(cwd, p)) else {
+            return;
+        };
+        let start = args["offset"].as_u64().unwrap_or(1) as usize;
+        for (i, row) in evidence_text(&result["content"])
+            .lines()
+            .take(2000)
+            .enumerate()
+        {
+            let Some((n, body)) = row.split_once('|') else {
+                break;
+            };
+            let line = start.saturating_add(i);
+            if n.parse::<usize>() != Ok(line) || self.prefetch.len() >= 2048 {
+                break;
+            }
+            self.prefetch.insert((path.clone(), line), hash(body));
+        }
     }
 
     fn collect(&self, hits: &mut Hits, cwd: &Path, ps: bool, cmd: &str, text: &str) {
@@ -289,10 +342,11 @@ impl Follow {
         let Some(roots) = search::numbered_roots(&args, ps, cwd) else {
             return;
         };
+        let highlighted = ps && cmd.contains("Select-String -Pattern ");
         let rows: Vec<_> = text
             .lines()
             .take(120)
-            .filter_map(|line| hit(cwd, &roots, line))
+            .filter_map(|line| hit(cwd, &roots, line, highlighted))
             .collect();
         let count = rows.iter().map(|r| &r.0).collect::<BTreeSet<_>>().len();
         let focused = if count > MAX_FILES {
@@ -321,6 +375,13 @@ impl Follow {
             None
         };
         for (path, n, anchor) in rows {
+            if self
+                .prefetch
+                .get(&(path.clone(), n))
+                .is_some_and(|digest| *digest == hash(&anchor))
+            {
+                continue;
+            }
             if focused.as_ref().is_some_and(|files| !files.contains(&path)) {
                 continue;
             }
@@ -371,11 +432,12 @@ impl Follow {
             &args,
             &json!({"content":[{"type":"text","text":numbered}]}),
             pending,
-        )
+        ) && args.get("offset").is_none()
     }
 
     pub(super) fn observe(&mut self, s: &Session, calls: &[Call], results: &[Value]) {
         let pending = std::mem::take(&mut self.pending);
+        let mut verifying = std::mem::take(&mut self.verifying);
         self.queued.clear();
         self.replay = false;
         if !source::allowed(s)
@@ -395,12 +457,39 @@ impl Follow {
             return;
         }
         let mut matched = false;
+        let prior = verifying.len();
         for ((_, name, args), result) in calls.iter().zip(results) {
-            if name == "read" && tool_succeeded(name, result) {
-                matched |= self.observe_read(&s.cwd, args, result, &pending);
+            if name == "read"
+                && tool_succeeded(name, result)
+                && self.observe_read(&s.cwd, args, result, &pending)
+            {
+                matched |= prior == 0 && args.as_object().is_some_and(|a| a.len() == 1);
+                if let Some(path) = args["path"]
+                    .as_str()
+                    .and_then(|p| source::relative(&s.cwd, p))
+                {
+                    verifying.insert(path);
+                }
             }
         }
-        if self.dispatched >= MAX_ITEMS {
+        // A serial model may consume the map one bounded read at a time.
+        // Carry it only across consecutive, distinct, verified reads. No
+        // automatic expansion from a partial selection or a later batch.
+        if !calls.is_empty()
+            && verifying.len() == prior + calls.len()
+            && calls.len() == results.len()
+        {
+            if pending
+                .iter()
+                .all(|v| v["path"].as_str().is_some_and(|p| verifying.contains(p)))
+            {
+                self.manual_map |= verifying.len() >= 2;
+            } else if !matched {
+                self.verifying = verifying;
+                self.pending = pending.clone();
+            }
+        }
+        if self.dispatched >= MAX_ITEMS || self.batches >= MAX_BATCHES {
             self.queued.clear();
             return;
         }
@@ -436,7 +525,7 @@ impl Follow {
                     .as_i64()
                     .is_some_and(|code| code != 0)
                 {
-                    for row in text_content(&result["content"]).lines().take(60) {
+                    for row in evidence_text(&result["content"]).lines().take(60) {
                         if let Some((path, n)) = diagnostic(&s.cwd, row) {
                             if self.seen.contains_key(&path)
                                 && !covered(&self.seen, &path, n)
@@ -458,13 +547,14 @@ impl Follow {
                 continue;
             }
             let cmd = args["command"].as_str().unwrap_or_default();
-            let text = text_content(&result["content"]);
+            let text = evidence_text(&result["content"]);
             if ps && result["details"].get("originalBytes").is_none() {
                 matched |= self.content(&s.cwd, cmd, &text, &pending);
             }
             self.collect(&mut hits, &s.cwd, ps, cmd, &text);
         }
-        if matched
+        if prior == 0
+            && matched
             && calls.iter().zip(results).all(|((_, name, args), r)| {
                 tool_succeeded(name, r)
                     && (name == "read" || (name == "bash" && search::observation(args, ps, &s.cwd)))
@@ -496,21 +586,58 @@ impl Follow {
         self.replay =
             opening && self.learned && !self.partial && (2..=MAX_FILES).contains(&ranked.len());
         let wait = opening && ranked.len() > 1 && !self.replay;
-        for (path, rows) in ranked.into_iter().take(MAX_FILES) {
-            let (line, anchor) = &rows[0];
-            let offset = line.saturating_sub(8).max(1);
-            let cluster = anchor.is_some()
-                && !self.seen.contains_key(&path)
-                && (self.seen.len() >= 2 || rows.iter().any(|(n, _)| n.abs_diff(*line) > 20));
-            let item = json!({"path":path,"offset":offset,"limit":32,"line":line,"anchor":anchor,"cluster":cluster});
-            if wait {
-                self.pending.push(item);
-            } else {
-                self.queued.push(item);
+        // Fair first pass across files, then fill distant gaps in the
+        // same script. Never use an adjacent line as another search hit.
+        let dest = if wait {
+            &mut self.pending
+        } else {
+            &mut self.queued
+        };
+        let mut extra = Vec::new();
+        for (path, mut rows) in ranked.into_iter().take(MAX_FILES) {
+            rows.sort_by_key(|row| row.0);
+            let cluster = !self.seen.contains_key(&path)
+                && !self.requested.contains_key(&path)
+                && (self.seen.len() >= 2 || rows.last().unwrap().0 - rows[0].0 > 20);
+            let mut end = 0;
+            let mut windows = 0;
+            let spread = rows.last().unwrap().0 - rows[0].0 >= 32;
+            for (line, anchor) in rows {
+                if line <= end {
+                    continue;
+                }
+                // For sparse hits share the context allowance across windows.
+                let (before, size) = if spread { (4, 16) } else { (8, 32) };
+                let mut offset = line.saturating_sub(before).max(end + 1);
+                end = offset + size - 1;
+                for &(a, b) in self
+                    .seen
+                    .get(&path)
+                    .into_iter()
+                    .chain(self.requested.get(&path))
+                    .flatten()
+                {
+                    if b < line {
+                        offset = offset.max(b + 1);
+                    }
+                    if a > line {
+                        end = end.min(a - 1);
+                    }
+                }
+                let item = json!({"path":path,"offset":offset,"limit":end-offset+1,
+                    "line":line,"anchor":anchor,"cluster":cluster && anchor.is_some() && windows==0});
+                if windows == 0 {
+                    dest.push(item);
+                } else {
+                    extra.push(item);
+                }
+                windows += 1;
+                if windows == MAX_WINDOWS {
+                    break;
+                }
             }
         }
-        self.queued
-            .truncate(MAX_FILES.min(MAX_ITEMS - self.dispatched));
+        dest.extend(extra);
     }
 
     pub(super) async fn advance(&mut self, s: &mut Session, on_event: Sink<'_>) {
@@ -522,11 +649,36 @@ impl Follow {
             return;
         }
         let cwd = s.cwd.clone();
+        let budget = MAX_FILES.min(MAX_ITEMS - self.dispatched);
         let Ok(items) = tokio::task::spawn_blocking(move || {
             let Ok(root) = dunce::canonicalize(cwd) else {
                 return vec![];
             };
-            items.retain_mut(|item| local(&root, item).is_some());
+            let mut planned = Spans::new();
+            items.retain_mut(|item| {
+                if local(&root, item).is_none() {
+                    return false;
+                }
+                let path = item["path"].as_str().unwrap().to_owned();
+                let line = item["line"].as_u64().unwrap_or(0) as usize;
+                if covered(&planned, &path, line) {
+                    return false;
+                }
+                let mut start = item["offset"].as_u64().unwrap() as usize;
+                let end = start + item["limit"].as_u64().unwrap() as usize - 1;
+                let spans = planned.entry(path).or_default();
+                if let Some(&(_, last)) = spans.last() {
+                    start = start.max(last + 1);
+                    if start > end {
+                        return false;
+                    }
+                    item["offset"] = json!(start);
+                    item["limit"] = json!(end - start + 1);
+                }
+                spans.push((start, end));
+                true
+            });
+            items.truncate(budget);
             items
         })
         .await
@@ -537,6 +689,7 @@ impl Follow {
             return;
         }
         self.dispatched += items.len();
+        self.batches += 1;
         for item in &items {
             if let Some(p) = item["path"].as_str() {
                 let start = item["offset"].as_u64().unwrap_or(1) as usize;
@@ -585,5 +738,29 @@ impl Follow {
         details["trace"] = info.clone();
         monitor::metric("flow_trace", info);
         s.history.record(finish(&id, "flow", out, on_event));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_only_suppresses_the_same_numbered_evidence() {
+        let cwd = Path::new(".");
+        let mut follow = Follow::default();
+        let args = json!({"path":"notes.txt","offset":10,"limit":30});
+        let result = json!({"content":[{"type":"text","text":"10|marker old\n11|marker next\n"}]});
+        follow.prefetched(cwd, &args, &result);
+        let mut hits = Hits::new();
+        for row in ["10:marker old", "11:marker next"] {
+            follow.collect(&mut hits, cwd, true, "rg -n marker notes.txt", row);
+        }
+        assert!(hits.is_empty() && follow.seen.is_empty());
+        for row in ["10:marker changed", "12:marker new"] {
+            follow.collect(&mut hits, cwd, true, "rg -n marker notes.txt", row);
+        }
+        assert_eq!(hits["notes.txt"].len(), 2);
+        assert_eq!(follow.feedback(), None);
     }
 }

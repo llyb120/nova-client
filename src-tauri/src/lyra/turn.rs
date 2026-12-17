@@ -1903,7 +1903,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 }
                 on_event(TurnEvent::AnswerBoundary);
                 if !s.steer.lock().unwrap().is_empty() { continue; }
-                if await_task_results(s, on_event).await { continue; }
+                if await_task_results(s, on_event, None).await { continue; }
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
                 if !stream_failed && text_chars > 0 { flow.commit(s).await; }
                 return TurnOutcome::default();
@@ -2030,14 +2030,18 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             if idle {
                 // 等待不结束用户任务，也不把「仍在跑」反复交给模型。
-                await_task_results(s, on_event).await;
+                // A mixed batch may still have useful independent work. Allow
+                // one more yield interval, without dropping an in-flight poll.
+                let deadline = (flow_enabled && calls.iter().any(|c| c.1 == "read"))
+                    .then(|| std::time::Instant::now() + Duration::from_secs(10));
+                await_task_results(s, on_event, deadline).await;
             }
         }
     })
 }
 
 /// 只有模型已让出执行时等待；后台结果在下一次采样前批量消费，不打断生成。
-async fn await_task_results(s: &mut Session, on_event: Sink<'_>) -> bool {
+async fn await_task_results(s: &mut Session, on_event: Sink<'_>, deadline: Option<std::time::Instant>) -> bool {
     let mut waiting = None;
     let resume = loop {
         if s.cancelled.load(Ordering::SeqCst) { break false; }
@@ -2051,6 +2055,7 @@ async fn await_task_results(s: &mut Session, on_event: Sink<'_>) -> bool {
             delivered = true;
         }
         if delivered { break true; }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) { break false; }
         let label = match (commands, children) {
             (true, true) => "等待后台命令或分身报告",
             (true, false) => "等待后台命令",

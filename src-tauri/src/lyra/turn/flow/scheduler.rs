@@ -70,13 +70,21 @@ fn chain_exit(s: &Session, call: &Call, tail: &[Call]) -> bool {
 // Yield to the existing host waiter only for an otherwise finished command
 // batch. Do not hold up independent jobs or infer success from a job id.
 fn tail_job(calls: &[Call], results: &[Value]) -> Option<u64> {
-    if calls.len()<2 || calls.len()!=results.len()
-        || calls.iter().any(|(_,name,args)|name!="bash" || !args.get("detach").is_none_or(|d|d==false))
-        || !results[..results.len()-1].iter().all(|r|tool_succeeded("bash",r))
-    { return None; }
-    let last = results.last()?;
-    if last["isError"] != false || !last["details"]["exitCode"].is_null() { return None; }
-    last["details"]["jobId"].as_u64()
+    if calls.len() < 2 || calls.len() != results.len() { return None; }
+    // The final *command* can be followed by independent reads. A barrier,
+    // a failed sibling or any other outstanding job rules out this join.
+    let last = calls.iter().rposition(|c| c.1 == "bash")?;
+    for (i, ((_, name, args), result)) in calls.iter().zip(results).enumerate() {
+        match name.as_str() {
+            "read" if args["path"].is_string() && tool_succeeded(name, result) => (),
+            "bash" if args.get("detach").is_none_or(|d| d == false)
+                && (i == last || tool_succeeded(name, result)) => (),
+            _ => return None,
+        }
+    }
+    let job = &results[last];
+    if job["isError"] != false || !job["details"]["exitCode"].is_null() { return None; }
+    job["details"]["jobId"].as_u64()
 }
 
 pub(in crate::lyra::turn) fn await_chain_tail(s: &Session, calls: &[Call], results: &[Value]) -> bool {
@@ -439,6 +447,15 @@ mod tests {
         calls[1].2["detach"] = json!(false);
         calls[0].1 = "read".into();
         assert_eq!(tail_job(&calls,&results),None);
+        let read: Call = ("r".into(),"read".into(),json!({"path":"notes.txt"}));
+        let ok = json!({"isError":false});
+        let mut mixed = [calls[1].clone(), read.clone()];
+        let pair = [results[1].clone(), ok.clone()];
+        assert_eq!(tail_job(&mixed,&pair),Some(7));
+        assert_eq!(tail_job(&mixed,&[pair[0].clone(),json!({"isError":true})]),None);
+        mixed[0].2["detach"] = json!(true);
+        assert_eq!(tail_job(&mixed,&pair),None);
+        assert_eq!(tail_job(&[read, calls[1].clone()],&[ok,pair[0].clone()]),Some(7));
     }
 
     #[test]

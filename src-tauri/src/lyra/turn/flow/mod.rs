@@ -298,6 +298,17 @@ impl Run {
     }
 }
 
+// A display-oriented trim loses trailing spaces on the last match. Bind
+// source anchors against the original text on both sides of an auto-read.
+fn evidence_text(content: &Value) -> String {
+    if let Some([part]) = content.as_array().map(Vec::as_slice) {
+        if part["type"] == "text" {
+            if let Some(raw) = part["text"].as_str() { return raw.to_owned(); }
+        }
+    }
+    text_content(content)
+}
+
 // Browser and desktop failures can be carried only in the text part of
 // a successful transport response. Never keep acting on an uncertain receipt.
 fn tool_succeeded(name: &str, result: &Value) -> bool {
@@ -524,7 +535,11 @@ impl State {
                         return Err("高风险操作未获准或未完成，Flow 已停止".into());
                     }
                 }
-                let text = text_content(&res["content"]);
+                let text = if self.terminal_review && name == "read" {
+                    evidence_text(&res["content"])
+                } else {
+                    text_content(&res["content"])
+                };
                 if let Some(trial) = &mut run.trial {
                     trial.receipt(req["lane"].as_u64(), &text, ok);
                 }

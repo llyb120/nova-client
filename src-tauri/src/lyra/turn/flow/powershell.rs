@@ -29,6 +29,13 @@ static NATIVE: LazyLock<Regex> = LazyLock::new(|| {
 ).unwrap()
 });
 
+// A literal status report also resets $? to success. Only accept one
+// simple native producer and an optional bounded display filter. Never
+// infer success or failure by matching untrusted stdout.
+static REPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)^(?:[a-z][a-z0-9_.-]* +[a-z0-9_./:\\,-]+(?: +[a-z0-9_./:\\,-]+)*)(?: +2>&1)?(?: *\| *select-object +-(?:first|last) +[1-9][0-9]{0,4})? *; *(?:echo|write-output) +"exit: *\$lastexitcode" *;? *$"#).unwrap()
+});
+
 // After an external command, cleanup cmdlets overwrite $? but leave
 // LASTEXITCODE intact. Keep the cleanup, including its own failure status.
 // Do not insert statements into arbitrary user code or change its quoting.
@@ -79,6 +86,14 @@ pub(super) fn inventory(segment: &str) -> Option<Vec<&str>> {
     Some(specs)
 }
 
+// A sibling inventory may share a command, but its unnumbered names
+// never become read targets. Only the separately framed search can bind.
+static LIST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)^get-childitem +[a-z0-9_][a-z0-9_./-]* +-name +-file *\| *select-object +-first +[1-9][0-9]{0,3}$"
+).unwrap()
+});
+
 fn kind(segment: &str) -> Option<Kind> {
     if search::scan(segment, true).is_some() {
         return Some(Kind::Search);
@@ -92,7 +107,7 @@ fn kind(segment: &str) -> Option<Kind> {
     if search::GIT.is_match(segment) {
         return Some(Kind::Native);
     }
-    if matches!(segment, "echo ---" | "Write-Output '---'") {
+    if LIST.is_match(segment) || matches!(segment, "echo ---" | "Write-Output '---'") {
         return Some(Kind::Cmdlet);
     }
     None
@@ -123,7 +138,7 @@ impl Capture {
         if CAPTURE.try_with(|v| *v).ok().flatten().is_none() || command.len() > 16384 {
             return None;
         }
-        if cleanup_tail(command) {
+        if cleanup_tail(command) || REPORT.is_match(command) {
             command
                 .push_str("\nif (-not $?) { exit 1 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }");
             return None;
@@ -261,8 +276,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_reports_are_literal_and_scoped_to_flow() {
+        for cmd in [
+            r#"tool check ./... 2>&1 | Select-Object -First 20; echo "EXIT:$LASTEXITCODE""#,
+            r#"tool verify 2>&1 | Select-Object -Last 15; Write-Output "Exit: $LASTEXITCODE""#,
+        ] {
+            let mut actual = cmd.to_owned();
+            assert!(Capture::prepare(&mut actual).is_none());
+            assert_eq!(actual, cmd);
+            CAPTURE
+                .scope(Some(false), async { Capture::prepare(&mut actual) })
+                .await;
+            assert!(actual.starts_with(cmd));
+            assert!(actual.ends_with("exit $LASTEXITCODE }"));
+        }
+    }
+
+    #[tokio::test]
     async fn unrecognized_programs_remain_unchanged() {
         for cmd in [
+            r#"tool verify; echo "EXIT:1""#,
+            r#"tool verify; echo "EXIT:$LASTEXITCODE"; echo other"#,
+            r#"tool verify | other cmd; echo "EXIT:$LASTEXITCODE""#,
             "rg -n hit src; Set-Content copy.txt",
             "rg -n a; Get-Content $path",
             "Get-Content file.txt; rg -n x | Invoke-Expression",
