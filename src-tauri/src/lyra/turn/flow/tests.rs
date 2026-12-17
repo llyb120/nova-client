@@ -489,3 +489,65 @@ async fn learn_blocks_changed_targets_and_accepts_successful_repair() {
     teach(&mut flow,&mut s,"change").await;
     assert!(begin(&mut State::default(), &mut learning_session(dir), q).await);
 }
+
+#[tokio::test]
+async fn learn_fuses_independent_native_reads_but_never_replays_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let q = "请逐个查看 a.txt 和 b.txt 的第一行";
+    let mut s = learning_session(dir);
+    let mut flow = State::default();
+    assert!(!begin(&mut flow,&mut s,q).await);
+    for path in ["a.txt","b.txt"] {
+        std::fs::write(dir.join(path), "data\nother").unwrap();
+        let args = json!({"action":"call","tool":"read","args":{"path":path,"limit":1}});
+        assert_eq!(invoke(&mut flow,&mut s,args).await["isError"],false);
+    }
+    teach(&mut flow,&mut s,"model summary").await;
+    let mut s = learning_session(dir);
+    assert!(!begin(&mut flow,&mut s,q).await);
+    assert_eq!(s.history.items()[2]["details"]["calls"],2);
+    assert_eq!(s.history.items()[2]["details"]["learn"]["replay"],true);
+    assert_eq!(body(&s.history.items()[2])["results"].as_array().unwrap().len(),2);
+
+    let q = "写入 data.txt";
+    let mut s = learning_session(dir);
+    let mut flow = State::default();
+    assert!(!begin(&mut flow,&mut s,q).await);
+    let args = json!({"action":"call","tool":"write","args":{"path":"data.txt","content":"first"}});
+    let res = invoke(&mut flow,&mut s,args).await;
+    assert_eq!(res["isError"],false,"{res}");
+    teach(&mut flow,&mut s,"完成").await;
+    std::fs::write(dir.join("data.txt"), "untouched").unwrap();
+    let mut s = learning_session(dir);
+    assert!(!begin(&mut State::default(),&mut s,q).await);
+    assert!(s.history.items().iter().all(|r| r["role"]!="toolResult"));
+    assert!(text_content(&s.history.items().last().unwrap()["content"]).contains("write"));
+    assert_eq!(std::fs::read_to_string(dir.join("data.txt")).unwrap(),"untouched");
+}
+
+#[tokio::test]
+async fn learn_does_not_commit_partial_cancelled_or_interrupted_turns() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("a.txt"), "data").unwrap();
+    let q = "读取 a.txt 并返回首行";
+    for case in ["partial","cancel","steer","soft","empty","attachment"] {
+        let mut flow = State::default();
+        let mut s = learning_session(dir);
+        let mut input = user_message(q,&[]);
+        if case == "attachment" { input["content"][0]["novaAttachment"] = json!({}); }
+        s.history.record(input);
+        assert!(!flow.begin(&mut s, &mut |_| {}).await);
+        let code = match case {
+            "partial" => "await call('read',{path:item});throw Error('failed')",
+            "soft" => "await call('read',{path:item});return {ok:false}",
+            _ => FIRST_LINE,
+        };
+        let _ = invoke(&mut flow,&mut s,json!({"code":code, "items":["a.txt"]})).await;
+        if case == "cancel" { s.cancelled.store(true,Ordering::SeqCst); }
+        if case == "steer" { flow.clear(); }
+        teach(&mut flow,&mut s,if case == "empty" { "" } else { "data" }).await;
+        assert!(!dir.join("sessions/.flow-learn-v1").exists(),"{case}");
+    }
+}

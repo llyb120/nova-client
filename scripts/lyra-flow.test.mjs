@@ -120,3 +120,36 @@ test('documented requests read real files and resume with the documented answer'
   assert.equal((await decide(count)).groups[0].count,2)
   assert.deepEqual((await decide(reply)).results.map(r => r.value), [2,1,2])
 })
+
+test('Learn fingerprints the entire decision group even when the display samples match', async () => {
+  async function check(last) {
+    const step = fixture()
+    const reads = await step({
+      learn: true, items: ['a', 'b', 'c', 'd'],
+      code: "const r=await call('read',{path:item});return await decide('kind',r.text)"
+    })
+    assert.deepEqual(reads.requests.map(r => r.lane), [0, 1, 2, 3])
+    const {groups} = await step({
+      results: reads.requests.map(({id, lane}) => ({id, value:{ok:true,text:lane === 3 ? last : 'same'}}))
+    })
+    return groups[0]
+  }
+  const a = await check('original')
+  const b = await check('changed')
+  assert.deepEqual(a.samples, b.samples)
+  assert.equal(a.proof.length, 4)
+  assert.notDeepEqual(a.proof, b.proof)
+})
+
+test('Learn declines missing and oversized evidence without dropping any questions', async () => {
+  const step = fixture()
+  const {groups, blocked} = await step({
+    learn: true, items: Array(42).fill(0),
+    code: "return index ? await decide('large','a'.repeat(3900)) : await decide('empty')"
+  })
+  assert.equal(blocked, 42)
+  assert.equal(groups.length, 2)
+  assert.ok(groups.every(group => !('proof' in group)))
+  const output = await step({answers:{large:1,empty:2}})
+  assert.equal(output.results.length, 42)
+})

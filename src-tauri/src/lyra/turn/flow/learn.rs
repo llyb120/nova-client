@@ -32,7 +32,9 @@ struct Task {
 impl Task {
     fn from_user(msg: &Value) -> Option<Self> {
         let [part] = msg["content"].as_array()?.as_slice() else { return None };
-        if msg["role"] != "user" || part["type"] != "text" { return None; }
+        if msg["role"] != "user" || part["type"] != "text" || part.get("novaAttachment").is_some() {
+            return None;
+        }
         let mut text = part["text"].as_str()?.trim().trim_end_matches(['。', '！', '？']);
         if text.is_empty() || text.len() > 8192 || sensitive(text)
             || ["上次", "刚才", "之前的", "继续", "上述", "上面", "如前", "不要复用", "重新规划"]
@@ -84,17 +86,47 @@ pub(super) struct Lesson {
     candidate: Option<Program>,
     output: Option<(String, String)>,
     invalid: bool,
+    reads: Option<Reads>,
+    replaying: bool,
+}
+
+// Fuse consecutive single-step reads only when they cover the requested
+// paths in order, with identical ranges and no other work in between.
+struct Reads {
+    trial: Trial,
+    next: usize,
+    rendered: String,
 }
 
 impl Lesson {
+    fn stop_reads(&mut self) {
+        if self.reads.take().is_some() { self.steps.push("read".into()); }
+    }
+
     pub(super) fn start(&mut self, code: &str, items: &Value, passive: bool) -> Trial {
+        self.stop_reads();
+        self.replaying = self.replay.is_some();
         Trial::new(&self.task, code, items, passive, self.replay.take())
     }
 
     pub(super) fn failed(&mut self) {
+        self.stop_reads();
         self.invalid = true;
         self.candidate = None;
         self.output = None;
+    }
+
+    pub(super) async fn settled(&mut self, s: &Session) {
+        if !std::mem::take(&mut self.replaying) || !ready(s)
+            || (!self.invalid && self.candidate.is_some()) { return; }
+        // Also handles failures *after* a decision pause. Drop only the failed
+        // revision and allow the model to teach its replacement this turn.
+        let book = self.book.clone();
+        if let Some(prior) = self.prior.take() {
+            let _ = tokio::task::spawn_blocking(move || book.update(Some(&prior), None)).await;
+        }
+        self.steps.clear();
+        self.invalid = false;
     }
 
     fn record(&mut self, trial: Trial, rendered: String) {
@@ -127,28 +159,48 @@ impl Lesson {
             self.failed();
             return;
         }
-        // Even a regular single-file Flow call can teach a parameterized read.
-        if name == "read" && self.task.files.len() == 1 && args["path"] == self.task.files[0]
-            && args.as_object().is_some_and(|obj| obj.len() == 1)
-        {
-            let code = "const r=await call('read',{path:item});if(!r.ok)throw Error('read');return r.text";
-            let mut trial = self.start(code, &json!(self.task.files), true);
-            let text = text_content(&result["content"]);
-            let _ = trial.observe(s, name, args, Some(0));
-            trial.receipt(Some(0), &text, true);
-            self.record(trial, text);
-        } else {
-            self.candidate = None;
-            self.output = None;
-            if self.steps.len() < 16 { self.steps.push(name.clone()); }
+        if name == "read" && self.steps.is_empty() && !self.invalid {
+            let next = self.reads.as_ref().map_or(0, |reads| reads.next);
+            if self.task.files.get(next).map(String::as_str) == args["path"].as_str()
+                && args["path"].is_string() && args.as_object().is_some_and(|obj|
+                    obj.iter().all(|(k,v)| k == "path" || (matches!(k.as_str(),"limit"|"offset") && v.is_u64())))
+            {
+                let mut params = args.clone();
+                params.as_object_mut().unwrap().remove("path");
+                let code = format!(
+                    "const r=await call('read',{{path:item,...{params}}});if(!r.ok)throw Error('read');return r.text"
+                );
+                let reads = self.reads.get_or_insert_with(|| Reads {
+                    trial: Trial::new(&self.task, &code, &json!(self.task.files), true, None),
+                    next: 0, rendered: String::new(),
+                });
+                if reads.trial.program.code == code {
+                    let text = text_content(&result["content"]);
+                    let lane = Some(next as u64);
+                    let _ = reads.trial.observe(s, name, args, lane);
+                    reads.trial.receipt(lane, &text, true);
+                    // Output has a 1 MiB VM limit. Do not collapse a batch
+                    // that would turn useful single reads into a failed run.
+                    if reads.rendered.len() + text.len() < 128 * 1024 && text.len() <= 8192 {
+                        if next > 0 { reads.rendered.push('\n'); }
+                        reads.rendered.push_str(&text);
+                        reads.next += 1;
+                        return;
+                    }
+                }
+            }
         }
+        self.stop_reads();
+        self.candidate = None;
+        self.output = None;
+        if self.steps.len() < 16 { self.steps.push(name.clone()); }
     }
 }
 
 fn ready(s: &Session) -> bool {
     enabled(&s.tools) && s.sessions_root.is_some() && s.max_tool_rounds.is_none()
         && !s.cancelled.load(Ordering::SeqCst) && s.steer.lock().unwrap().is_empty()
-        && !s.agents.as_ref().is_some_and(|a| a.has_pending())
+        && !s.agents.as_ref().is_some_and(|a| a.has_pending() || a.has_ready())
         && tools::pending_bash(&s.session_id).is_none()
 }
 
@@ -164,7 +216,7 @@ impl State {
         if !ready(s) { return false; }
         let mut lesson = Lesson {
             book, task, prior: None, replay: None, steps: vec![],
-            candidate: None, output: None, invalid: false,
+            candidate: None, output: None, invalid: false, reads: None, replaying: false,
         };
         let Some((entry, matched)) = found else {
             self.lesson = Some(lesson);
@@ -199,23 +251,11 @@ impl State {
         for result in results { s.history.record(result); }
         if !ready(s) || self.active.is_some() { return false; }
         let Some(lesson) = &mut self.lesson else { return false };
-        if lesson.invalid || lesson.candidate.is_none() {
-            // Forget a broken revision once. A fresh successful Flow in this
-            // same turn can take its place. No retry of the broken program.
-            let book = lesson.book.clone();
-            let prior = lesson.prior.take();
-            if prior.is_some() {
-                let _ = tokio::task::spawn_blocking(move || book.update(prior.as_deref(), None)).await;
-            }
-            lesson.steps.clear();
-            lesson.invalid = false;
-            return false;
-        }
         let Some((proof, answer)) = &lesson.output else { return false };
         // Only the literal result of a previously verified computation may skip
         // summarization. Check all fresh input receipts as well as the output.
         if !exact || entry.verified.as_ref() != Some(proof) || !ready(s) { return false; }
-        on_event(TurnEvent::MessageStart { model: "Flow Learn".into(), effort_only: false });
+        // The bridge starts with an empty text buffer. Do not emit a provider turn.
         on_event(TurnEvent::TextDelta(answer.clone()));
         s.history.record(json!({"role":"assistant","novaLearn":true,"stopReason":"stop",
             "content":[{"type":"text","text":answer}],"timestamp":now_ms()}));
@@ -224,7 +264,11 @@ impl State {
     }
 
     pub(in crate::lyra::turn) async fn commit(&mut self, s: &Session) {
-        let Some(lesson) = self.lesson.take() else { return };
+        let Some(mut lesson) = self.lesson.take() else { return };
+        if let Some(reads) = lesson.reads.take() {
+            if reads.next != lesson.task.files.len() { return; }
+            lesson.record(reads.trial, reads.rendered);
+        }
         if self.active.is_some() || lesson.invalid || lesson.steps.is_empty() || !ready(s)
             || Book::for_session(s).as_ref() != Some(&lesson.book) { return; }
         let Some(last) = s.history.items().last() else { return };

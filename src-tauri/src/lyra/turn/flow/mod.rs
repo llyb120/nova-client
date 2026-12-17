@@ -368,8 +368,9 @@ impl State {
         }
         if action == "run" {
             if let Some(lesson) = &mut self.lesson {
-                run.trial = Some(lesson.start(&run.code, &frame["items"], run.allow.is_empty()));
-                frame["learn"] = json!(true);
+                let trial = lesson.start(&run.code, &frame["items"], run.allow.is_empty());
+                if trial.track() { frame["learn"] = json!(true); }
+                run.trial = Some(trial);
             }
         } else if let Some(trial) = &mut run.trial {
             trial.resume(&mut frame);
@@ -427,8 +428,11 @@ impl State {
             // Large, read-only batches should not produce thousands of UI cards.
             // Keep native tool metrics. Never hide effects, approvals or errors.
             let compact = run.count > 8 && batch.iter().all(|(_, name, _)| name == "read");
+            let label = if run.trial.as_ref().is_some_and(learn::Trial::automatic) {
+                "Flow Learn · 自动复用"
+            } else { "Flow" };
             on_event(TurnEvent::ToolProgress {
-                id: id.into(), output: format!("Flow · {} 项 · 已调度 {} 次工具 · {} 次判断", run.count, run.calls, run.rounds),
+                id: id.into(), output: format!("{label} · {} 项 · 已调度 {} 次工具 · {} 次判断", run.count, run.calls, run.rounds),
             });
             let mut forward = |event| {
                 if compact {

@@ -14,6 +14,7 @@ pub(in crate::lyra::turn::flow) struct Trial {
     eligible: bool,
     pending: BTreeMap<String, String>,
     known: BTreeMap<String, Value>,
+    context: String,
 }
 
 fn category(value: &Value) -> bool {
@@ -36,11 +37,13 @@ impl Trial {
             program: Program { code: code.to_owned(), bind_files, ..Default::default() },
             previous, eligible, files: task.files.clone(), steps: vec![], reused: 0,
             seen: Default::default(), receipts: Default::default(),
-            pending: Default::default(), known: Default::default(),
+            pending: Default::default(), known: Default::default(), context: String::new(),
         }
     }
 
-    pub(super) fn automatic(&self) -> bool { self.previous.is_some() }
+    pub(in crate::lyra::turn::flow) fn track(&self) -> bool { self.eligible || self.automatic() }
+
+    pub(in crate::lyra::turn::flow) fn automatic(&self) -> bool { self.previous.is_some() }
 
     fn permit(&self, s: &Session, name: &str, args: &Value, lane: u64) -> Option<String> {
         if name != "read" || !self.eligible { return None; }
@@ -110,7 +113,7 @@ impl Trial {
             let file = if self.program.bind_files { self.files.get(i as usize)? } else { &self.files[0] };
             lanes.push((file, self.receipts.get(&i)?));
         }
-        Some(hash(&json!([round, key, proof, lanes]).to_string()))
+        Some(hash(&json!([round, key, proof, lanes, self.context]).to_string()))
     }
 
     /// Remove private evidence before either the UI or the provider sees it.
@@ -138,7 +141,11 @@ impl Trial {
             blocked += group["count"].as_u64().filter(|&n| n <= MAX_CALLS as u64).ok_or("Flow 分组错误")?;
             groups.push(group);
         }
-        if groups.is_empty() { return Ok(Some(std::mem::take(&mut self.known))); }
+        if groups.is_empty() {
+            let answers = std::mem::take(&mut self.known);
+            self.context = hash(&json!([self.context, answers]).to_string());
+            return Ok(Some(answers));
+        }
         out["blocked"] = json!(blocked);
         out["reused"] = json!(self.reused);
         Ok(None)
@@ -152,6 +159,9 @@ impl Trial {
             }
         }
         answers.extend(std::mem::take(&mut self.known));
+        // Normalize key order so a provider's object insertion order is immaterial.
+        let ordered: BTreeMap<_, _> = answers.iter().collect();
+        self.context = hash(&json!([self.context, ordered]).to_string());
     }
 }
 

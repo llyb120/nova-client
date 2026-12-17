@@ -122,8 +122,11 @@ impl State {
                     .unwrap_or_else(|e| text_outcome(format!("{e}。请核对已执行步骤，不要重放成功操作。"), true)),
                 Ok(Request::Native(_)) => unreachable!(),
             };
-            if outcome.is_error {
-                if let Some(lesson) = &mut self.lesson { lesson.failed(); }
+            if self.active.is_none() {
+                if let Some(lesson) = &mut self.lesson {
+                    if outcome.is_error { lesson.failed(); }
+                    lesson.settled(s).await;
+                }
             }
             let outcome = tools::govern(outcome, name, id, s.archive_dir.as_deref());
             results.push(finish(id, name, outcome, on_event));
