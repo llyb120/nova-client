@@ -133,6 +133,7 @@ function handleMockCommand(cmd, payload) {
     case "get_logs":
     case "get_achievements":
     case "list_slash_commands":
+    case "get_agy_terminal_turns":
     case "list_skills":
     case "list_achievements":
     case "list_scheduled_tasks":
@@ -328,6 +329,14 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
             if (frame.cmd === "headless_browser_control") setTimeout(reply, 650);
             else if (frame.cmd === "headless_browser_view" && frame.payload.tabTag === "tab-1") setTimeout(reply, 250);
             else reply();
+            if (frame.cmd === "terminal_create") {
+              // 合成 PTY 就绪回显，测试不启动任何 CLI 或模型。
+              ws.send({
+                op: "channel", clientId: frame.clientId, index: 0, kind: "json",
+                chId: Number(frame.payload.onEvent.replace("__CHANNEL__:", "")),
+                data: { type: "data", data: [...Buffer.from("PTY READY\r\n")] },
+              });
+            }
           } catch (err) {
             ws.send({
               op: "invoke.res",
@@ -566,9 +575,42 @@ async function testRestoredTabs(page, snapshot) {
   console.log("PASS restored split tabs / drafts / scroll / file edits / Back / browser target / prompt target");
 }
 
+async function testHttpTerminal(page) {
+  // http://localhost 和回环 IP 都是可信来源，无法复现局域网 HTTP 的 Web Crypto 环境。
+  const cli = { ...demoThreadMeta, id: "test-agy", title: "反重力 CLI", terminalThread: true, terminalConfig: { mode: "antigravity" } };
+  const shell = { ...demoThreadMeta, id: "test-shell", title: "普通终端", terminalThread: true, terminalConfig: {} };
+  listedThreads = [cli, shell];
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`http://starlink.test:${relayPort}/starlink/`);
+  assert.deepEqual(await page.evaluate(() => [isSecureContext, typeof crypto.randomUUID, typeof crypto.getRandomValues]),
+    [false, "undefined", "function"]);
+  await page.locator('input[name="token"]').fill(pairingCode);
+  await page.locator('form[action="./login"] button').tap();
+  const ids = new Set();
+  for (const thread of listedThreads) {
+    await page.getByRole("button", { name: "搜索会话", exact: true }).tap();
+    await page.locator(".session-manager-row").filter({ hasText: thread.title }).locator(".session-search-recent-main").tap();
+    if (thread === cli) await page.locator('.terminal-pip-icon-btn[aria-label="放大终端"]').tap();
+    await page.locator(".xterm-rows:visible").filter({ hasText: "PTY READY" }).waitFor();
+    const create = calls.find(([cmd, args]) => cmd === "terminal_create" && args.threadId === thread.id);
+    assert.ok(create, "应创建目标会话的终端");
+    assert.match(create[1].id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    ids.add(create[1].id);
+    assert.equal(await page.locator(".workspace-error").count(), 0);
+    if (thread === cli) await page.getByRole("button", { name: "最小化为状态胶囊" }).tap();
+  }
+  assert.equal(ids.size, 2);
+  assert.equal(await page.evaluate(() => typeof crypto.randomUUID), "undefined");
+  console.log("PASS non-secure HTTP CLI and shell create distinct UUID v4 terminal sessions and receive output");
+}
+
 let hostSocket = await connectHost();
+// 本地测试域只解析到进程内的中转站，避免代理接管该合成站点。
+const noProxy = [process.env.no_proxy || process.env.NO_PROXY, "starlink.test"].filter(Boolean).join(",");
 const browser = await chromium.launch({
   headless: true,
+  args: relayServer ? ["--host-resolver-rules=MAP starlink.test 127.0.0.1"] : [],
+  env: relayServer ? { ...process.env, NO_PROXY: noProxy, no_proxy: noProxy } : undefined,
   executablePath: process.env.TEST_BROWSER || process.env.CHROME_BIN,
   channel: process.env.PLAYWRIGHT_CHANNEL,
 });
@@ -706,7 +748,10 @@ try {
     await page.locator(".sidebar-rail").waitFor();
     assert.equal(await input.inputValue(), "保留草稿\n");
     await snapshot("wide");
-    if (relayServer) await testRestoredTabs(page, snapshot);
+    if (relayServer) {
+      await testRestoredTabs(page, snapshot);
+      await testHttpTerminal(page);
+    }
     if (!relayServer) {
       await page.setViewportSize({width: 390, height: 844});
       await page.getByRole("button", {name:"打开导航", exact:true}).click();
