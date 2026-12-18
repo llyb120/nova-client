@@ -603,10 +603,8 @@ export interface Settings {
   ponytailLevel: "lite" | "full" | "ultra";
   /** Lyra 循环内推理预算：连续低价值长思考自动降档，出错/收尾回原档；默认关闭。 */
   effortGovernorEnabled: boolean;
-  /** Lyra 只使用 Flow 调度，旧配置默认关闭。 */
-  flowSchedulerEnabled?: boolean;
-  /** Lyra 工具调度器模式：default（默认并发与依赖图）/ flow（QuickJS 连续流）/ ctf（编译态事务流）。 */
-  lyraScheduler?: "default" | "flow" | "ctf";
+  /** Lyra 工具调度器。缺省使用原生工具并发与依赖图。 */
+  lyraScheduler?: "default" | "ctf";
   /** 穿越世界线时间线时是否还原 checkpoint 中的工作目录文件 */
   checkpointEnabled: boolean;
   /** 代码上下文检索模式：无 / FastContext。 */

@@ -1,4 +1,5 @@
 use super::*;
+use crate::lyra::history::user_message;
 use crate::lyra::turn::tests::test_session;
 
 fn session(dir: &Path) -> Session {
@@ -77,7 +78,12 @@ fn require_a_correlated_recovery_and_retract_on_counterevidence() {
         false,
         &json!("possible Printf formatting directive"),
     );
-    obs.shell(&mut fixed, "go test -vet=off ./unrelated", true, &json!("ok"));
+    obs.shell(
+        &mut fixed,
+        "go test -vet=off ./unrelated",
+        true,
+        &json!("ok"),
+    );
     assert!(fixed.facts.is_empty());
     obs.shell(&mut fixed, "go test -vet=off ./b", true, &json!("ok"));
     let mut history = Library(vec![fixed]);
@@ -132,7 +138,11 @@ async fn anchored_read_in_same_result_with_no_extra_model_and_learning_across_pa
     for path in ["a.rs", "b.rs", "c.rs", "d.rs"] {
         fs::write(dir.path().join(path), "header\nfn start() {}\nbody\n").unwrap();
     }
-    let (calls, mut results) = batch("bash", json!({"command":"rg -n start ."}), "a.rs:2:fn start() {}");
+    let (calls, mut results) = batch(
+        "bash",
+        json!({"command":"rg -n start ."}),
+        "a.rs:2:fn start() {}",
+    );
     let raw = results[0]["content"].clone();
     guide.observe(&s, &calls, &mut results, true).await;
     assert!(results[0]["builtinSkillHints"]["ctf_evidence"]
@@ -140,7 +150,11 @@ async fn anchored_read_in_same_result_with_no_extra_model_and_learning_across_pa
         .unwrap()
         .contains("3|body"));
     assert_eq!(results[0]["content"], raw);
-    let (calls, mut results) = batch("bash", json!({"command":"rg -n start ."}), "a.rs:2:fn start() {}");
+    let (calls, mut results) = batch(
+        "bash",
+        json!({"command":"rg -n start ."}),
+        "a.rs:2:fn start() {}",
+    );
     guide.observe(&s, &calls, &mut results, true).await;
     assert!(results[0]["builtinSkillHints"].is_null());
     let (calls, mut results) = batch(
@@ -163,7 +177,9 @@ async fn anchored_read_in_same_result_with_no_extra_model_and_learning_across_pa
         "c.rs:2:fn start() {}\nd.rs:2:fn start() {}",
     );
     next.observe(&s, &calls, &mut results, true).await;
-    let evidence = results[0]["builtinSkillHints"]["ctf_evidence"].as_str().unwrap();
+    let evidence = results[0]["builtinSkillHints"]["ctf_evidence"]
+        .as_str()
+        .unwrap();
     assert!(evidence.contains("d.rs") && evidence.contains("c.rs"));
 }
 
@@ -179,10 +195,16 @@ async fn stale_anchors_unsafe_paths_and_restricted_tasks_do_not_expand() {
         ("find it", "rg -n hit .", "../sample.rs:2:hit"),
         ("find it", "rg -n hit src", "sample.rs:2:hit"),
         ("find it", "rg -n hit .; echo ok", "sample.rs:2:hit"),
-        ("find it", "rg -n hit sample.rs; rg -n hit sample.rs", "2:hit"),
+        (
+            "find it",
+            "rg -n hit sample.rs; rg -n hit sample.rs",
+            "2:hit",
+        ),
         ("只搜，不打开", "rg -n hit .", "sample.rs:2:hit"),
     ] {
-        let mut guide = Guide::begin(&s, &mut user_message(task, &[])).await.unwrap();
+        let mut guide = Guide::begin(&s, &mut user_message(task, &[]))
+            .await
+            .unwrap();
         let (calls, mut results) = batch("bash", json!({"command":cmd}), hit);
         guide.observe(&s, &calls, &mut results, true).await;
         assert!(results[0]["builtinSkillHints"].is_null(), "{cmd} {hit}");
@@ -190,7 +212,9 @@ async fn stale_anchors_unsafe_paths_and_restricted_tasks_do_not_expand() {
     assert!(Guide::begin(&s, &mut user_message("不要复用经验", &[]))
         .await
         .is_none());
-    let mut guide = Guide::begin(&s, &mut user_message("find it", &[])).await.unwrap();
+    let mut guide = Guide::begin(&s, &mut user_message("find it", &[]))
+        .await
+        .unwrap();
     guide.current.followed = true;
     let path = guide.path.clone();
     s.cancelled.store(true, Ordering::SeqCst);
@@ -253,7 +277,9 @@ async fn two_sessions_can_break_a_tie_only_inside_a_fresh_search() {
         "other.rs:2:hit\nrelated.rs:2:hit",
     );
     next.observe(&s, &calls, &mut results, true).await;
-    let body = results[0]["builtinSkillHints"]["ctf_evidence"].as_str().unwrap();
+    let body = results[0]["builtinSkillHints"]["ctf_evidence"]
+        .as_str()
+        .unwrap();
     assert!(body.contains("related.rs") && !body.contains("other.rs"));
 }
 
@@ -320,14 +346,15 @@ async fn compound_status_and_stderr_belong_to_their_own_steps() {
     // The same merged output with no process frames proves nothing.
     guide.observe(&s, &calls, &mut results, true).await;
     assert!(guide.current.steps.is_empty());
-    results[0]["details"]["flowSections"] = json!([[0, 1, 3, raw.len()], [3, 0, raw.len(), raw.len()]]);
+    results[0]["details"]["ctfSections"] =
+        json!([[0, 1, 3, raw.len()], [3, 0, raw.len(), raw.len()]]);
     results[0]["details"]["exitCode"] = json!(1);
     results[0]["isError"] = json!(true);
     guide.observe(&s, &calls, &mut results, true).await;
     assert_eq!(guide.current.steps, [Stage::Changes]);
     let cmd = "go test -vet=off ./pkg -run 'TestA|TestB' -count=1; git status --porcelain=v1";
     let (calls, mut results) = batch("bash", json!({"command":cmd}), "ok\n");
-    results[0]["details"]["flowSections"] = json!([[3, 0, 3, 3], [3, 0, 3, 3]]);
+    results[0]["details"]["ctfSections"] = json!([[3, 0, 3, 3], [3, 0, 3, 3]]);
     guide.observe(&s, &calls, &mut results, true).await;
     assert_eq!(guide.current.steps, [Stage::Changes, Stage::Test]);
     assert!(guide.current.facts.contains(&(Fact::Vet, hash("pkg"))));
@@ -336,7 +363,7 @@ async fn compound_status_and_stderr_belong_to_their_own_steps() {
         json!({"command":"rg -n a '*.rs'; rg -n a -g '*.rs'"}),
         "os error 123",
     );
-    results[0]["details"]["flowSections"] = json!([[0, 2, 0, 12], [0, 0, 12, 12]]);
+    results[0]["details"]["ctfSections"] = json!([[0, 2, 0, 12], [0, 0, 12, 12]]);
     guide.observe(&s, &calls, &mut results, true).await;
     assert!(guide.current.facts.iter().any(|(f, _)| *f == Fact::Glob));
     // A later stderr message must never explain an earlier failure.
@@ -345,11 +372,14 @@ async fn compound_status_and_stderr_belong_to_their_own_steps() {
         json!({"command":"go test ./other; git status --porcelain=v1"}),
         error,
     );
-    results[0]["details"]["flowSections"] = json!([[0, 1, 0, 0], [0, 1, 0, error.len()]]);
+    results[0]["details"]["ctfSections"] = json!([[0, 1, 0, 0], [0, 1, 0, error.len()]]);
     guide.observe(&s, &calls, &mut results, true).await;
-    guide
-        .obs
-        .shell(&mut guide.current, "go test -vet=off ./other", true, &json!("ok"));
+    guide.obs.shell(
+        &mut guide.current,
+        "go test -vet=off ./other",
+        true,
+        &json!("ok"),
+    );
     assert!(!guide.current.facts.contains(&(Fact::Vet, hash("other"))));
 }
 
@@ -390,6 +420,8 @@ async fn search_reads_a_window_beyond_256k_without_consuming_a_large_tail() {
         "large.rs:12001:fn dispatch() {",
     );
     g.observe(&s, &calls, &mut results, true).await;
-    let note = results[0]["builtinSkillHints"]["ctf_evidence"].as_str().unwrap();
+    let note = results[0]["builtinSkillHints"]["ctf_evidence"]
+        .as_str()
+        .unwrap();
     assert!(note.contains("12001|fn dispatch() {\n12002|    // 证据") && note.len() < 2400);
 }

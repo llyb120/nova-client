@@ -62,7 +62,9 @@ fn window(reader: impl Read, path: &str, n: usize, anchor: &str) -> Option<(Stri
         if count > 4096 || (input.limit() == 0 && !buf.ends_with(b"\n")) || buf.contains(&0) {
             return None;
         }
-        let row = std::str::from_utf8(&buf).ok()?.trim_end_matches(['\r', '\n']);
+        let row = std::str::from_utf8(&buf)
+            .ok()?
+            .trim_end_matches(['\r', '\n']);
         if line == n && row != anchor {
             return None;
         }
@@ -140,7 +142,10 @@ impl Evidence {
             }
             match name.as_str() {
                 "read" => {
-                    let Some(path) = args["path"].as_str().and_then(|p| source::relative(&s.cwd, p)) else {
+                    let Some(path) = args["path"]
+                        .as_str()
+                        .and_then(|p| source::relative(&s.cwd, p))
+                    else {
                         continue;
                     };
                     if self.opened.len() < 16 {
@@ -180,7 +185,7 @@ impl Evidence {
                         {
                             continue;
                         }
-                        if let Some(hit) = follow::hit(&s.cwd, &roots, row, highlighted) {
+                        if let Some(hit) = search::hit(&s.cwd, &roots, row, highlighted) {
                             if hits.len() < 160 {
                                 hits.push(hit);
                             }
@@ -206,7 +211,8 @@ impl Evidence {
         let linked: BTreeSet<_> = frequency
             .keys()
             .filter(|p| {
-                !self.links.is_empty() && self.opened.iter().any(|q| self.links.contains(&edge(p, q)))
+                !self.links.is_empty()
+                    && self.opened.iter().any(|q| self.links.contains(&edge(p, q)))
             })
             .collect();
         let rank = |p: &String| {

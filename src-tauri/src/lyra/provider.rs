@@ -619,12 +619,7 @@ fn find_tool_call_args<'a>(messages: &'a [Value], result_mi: usize) -> Option<&'
                 if block.get("type").and_then(Value::as_str) == Some("toolCall")
                     && block.get("id").and_then(Value::as_str) == Some(call_id)
                 {
-                    let args = block.get("arguments")?;
-                    return if block["name"] == "flow" && args["action"] == "call" {
-                        args.get("args")
-                    } else {
-                        Some(args)
-                    };
+                    return block.get("arguments");
                 }
             }
         }
@@ -1897,9 +1892,6 @@ fn responses_body(
         body["store"] = json!(false);
         body["stream"] = json!(true);
         body["parallel_tool_calls"] = json!(true);
-    }
-    if let Some(flow) = tools.iter().find(|tool| tool.name == "flow") {
-        body["parallel_tool_calls"] = json!(flow.parameters["properties"].get("calls").is_some());
     }
     body
 }
@@ -4893,18 +4885,6 @@ mod tests {
         );
         assert_eq!(out[3]["role"], "tool");
         assert_eq!(out[3]["content"], "文件内容");
-    }
-
-    #[test]
-    fn responses_allows_multiple_flow_calls_only_for_unbounded_sessions() {
-        let model = test_model("openai-responses");
-        for bounded in [false, true] {
-            let mut tools = crate::lyra::tools::tool_set(false, false, false);
-            crate::lyra::turn::flow::enable(&mut tools, bounded, false);
-            let visible = crate::lyra::turn::flow::visible(&tools);
-            let body = responses_body(&model, "sys", &[], visible, None, None);
-            assert_eq!(body["parallel_tool_calls"], !bounded);
-        }
     }
 
     #[test]

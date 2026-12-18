@@ -3,61 +3,24 @@ import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
 
-test("Advanced Settings exposes 3-way Lyra scheduler (default / flow / ctf) with legacy compatibility and Flow panel isolation", async () => {
-  const [typesSrc, modalSrc, panelSrc, settingsRs, bridgeRs, turnRs] = await Promise.all([
-    readFile(new URL("../src/types.ts", import.meta.url), "utf8"),
+test("Lyra offers only native and CTF scheduling and defaults old settings to native", async () => {
+  const [modal, panel] = await Promise.all([
     readFile(new URL("../src/components/SettingsModal.tsx", import.meta.url), "utf8"),
     readFile(new URL("../src/components/WorkspacePanel.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../src-tauri/src/settings.rs", import.meta.url), "utf8"),
-    readFile(new URL("../src-tauri/src/lyra/bridge.rs", import.meta.url), "utf8"),
-    readFile(new URL("../src-tauri/src/lyra/turn.rs", import.meta.url), "utf8"),
   ]);
-
-  assert.match(typesSrc, /flowSchedulerEnabled\?:\s*boolean;/);
-  assert.match(typesSrc, /lyraScheduler\?:\s*"default"\s*\|\s*"flow"\s*\|\s*"ctf";/);
-
-  // Extract and execute the real initial scheduler resolution expression from SettingsModal.tsx.
-  const sigMatch = modalSrc.match(
-    /const \[lyraScheduler,\s*setLyraScheduler\]\s*=\s*createSignal<"default" \| "flow" \| "ctf">\(([\s\S]*?)\n\s*\);/,
-  );
-  assert.ok(sigMatch, "SettingsModal must define lyraScheduler signal");
-  const resolveInit = new Function("s", `return (${sigMatch[1].trim().replace(/,$/, "")});`);
-  assert.equal(resolveInit(undefined), "default");
-  assert.equal(resolveInit({}), "default");
-  assert.equal(resolveInit({ flowSchedulerEnabled: true }), "flow");
-  assert.equal(resolveInit({ flowSchedulerEnabled: false }), "default");
-  assert.equal(resolveInit({ lyraScheduler: "default", flowSchedulerEnabled: true }), "default");
-  assert.equal(resolveInit({ lyraScheduler: "flow", flowSchedulerEnabled: false }), "flow");
-  assert.equal(resolveInit({ lyraScheduler: "ctf", flowSchedulerEnabled: true }), "ctf");
-
-  // Verify draftSettings persists both fields consistently.
-  assert.match(modalSrc, /flowSchedulerEnabled:\s*lyraScheduler\(\)\s*===\s*"flow",/);
-  assert.match(modalSrc, /lyraScheduler:\s*lyraScheduler\(\),/);
-
-  // Verify Advanced tab markup renders all 3 scheduler options under Lyra 调度.
-  const advSection = modalSrc.split('<Show when={tab() === "advanced"}>')[1];
-  assert.ok(advSection, "Advanced tab section must exist");
-  assert.match(advSection, /<h3 class="settings-group-title">Lyra 调度<\/h3>/);
-  assert.match(advSection, /<option value="default">[^<]*默认调度器[^<]*<\/option>/);
-  assert.match(advSection, /<option value="flow">[^<]*Flow 调度器[^<]*<\/option>/);
-  assert.match(advSection, /<option value="ctf">[^<]*编译态事务流（CTF[^<]*<\/option>/);
-
-  // Extract and execute WorkspacePanel's Flow inspector visibility predicate.
-  const panelMatch = panelSrc.match(/const isFlowScheduler = \(\) =>([\s\S]*?);\n\s*const canFlow/);
-  assert.ok(panelMatch, "WorkspacePanel must define isFlowScheduler()");
-  const checkFlowPanel = new Function("state", `return !!(${panelMatch[1]});`);
-  assert.equal(checkFlowPanel({ settings: {} }), false);
-  assert.equal(checkFlowPanel({ settings: { flowSchedulerEnabled: true } }), true);
-  assert.equal(checkFlowPanel({ settings: { lyraScheduler: "flow", flowSchedulerEnabled: false } }), true);
-  assert.equal(checkFlowPanel({ settings: { lyraScheduler: "ctf", flowSchedulerEnabled: true } }), false);
-  assert.equal(checkFlowPanel({ settings: { lyraScheduler: "default", flowSchedulerEnabled: true } }), false);
-
-  // Verify Rust scheduler routing & zero-side-effect isolation hooks.
-  assert.match(settingsRs, /pub enum LyraScheduler/);
-  assert.match(settingsRs, /pub fn effective_lyra_scheduler\(&self\) -> LyraScheduler/);
-  assert.match(bridgeRs, /let scheduler = settings\.effective_lyra_scheduler\(\);/);
-  assert.match(bridgeRs, /crate::lyra::ctf_flow::tool_definition\(\)/);
-  assert.match(turnRs, /pub ctf_enabled: bool,/);
+  const signal = modal.match(/const \[lyraScheduler, setLyraScheduler\] = createSignal<[^>]+>\(([^)]*)\);/);
+  assert.ok(signal);
+  const init = new Function("s", "return (" + signal[1].trim().replace(/,$/, "") + ");");
+  for (const settings of [undefined, {}, { flowSchedulerEnabled: true }, { lyraScheduler: "flow" },
+    { lyraScheduler: "default" }, { lyraScheduler: "unknown" }]) {
+    assert.equal(init(settings), "default");
+  }
+  assert.equal(init({ lyraScheduler: "ctf", flowSchedulerEnabled: true }), "ctf");
+  const select = modal.match(/<select\s[^>]*value=\{lyraScheduler\(\)\}[\s\S]*?<\/select>/)?.[0];
+  assert.ok(select);
+  assert.deepEqual([...select.matchAll(/<option value="([^"]+)"/g)].map(m => m[1]), ["default", "ctf"]);
+  assert.match(modal, /lyraScheduler:\s*lyraScheduler\(\),/);
+  assert.doesNotMatch(modal + panel, /flowSchedulerEnabled|WorkspaceFlow|inspect_flow/);
 });
 
 test("LyraConfigPanel Solid form hierarchy, model fetch and narrow layout", async (t) => {

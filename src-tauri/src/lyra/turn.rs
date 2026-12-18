@@ -3,7 +3,7 @@
 //! 同一文件的读写、会话状态和共享屏幕保留顺序。provider 失败最多重试 3 次（指数退避 +
 //! 抖动，总退避时长与原 5 次一致），上下文超限按出站预算有界恢复，只有实际腾出空间才继续。失败的 assistant 占位从不入史，重试无需回滚。
 
-pub(crate) mod flow;
+pub(super) mod ctf;
 
 use crate::lyra::config::Resolved;
 use crate::lyra::context::{ContextWindow, Receipt, Trigger, SUMMARY_OUTPUT_MAX_TOKENS};
@@ -121,7 +121,7 @@ pub struct Session {
     pub stuck_loop_guard: bool,
     /// 高风险不可逆操作分层确认策略。
     pub confirm_policy: ConfirmPolicy,
-    /// 是否启用编译态事务流（CTF）调度器；为 false 时（默认调度器与 Flow 调度器）保持 100% 零副作用隔离。
+    /// 仅在编译态事务流（CTF）模式下启用。
     pub ctf_enabled: bool,
 }
 
@@ -1195,8 +1195,7 @@ pub(crate) fn desktop_taken_over(result: &Value) -> bool {
     result["toolName"]
         .as_str()
         .is_some_and(|name| {
-            name == "flow"
-                || name == crate::lyra::ctf_flow::TOOL_NAME
+            name == crate::lyra::ctf_flow::TOOL_NAME
                 || crate::jianlai_tools::is_tool(name)
         })
         && result["details"]["status"] == "user_intervened"
@@ -1537,13 +1536,9 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
         }
         let mut guard = Restore { session: s, completed: false, keep_agents: false, was_cancelled: false };
         let diagnostic_scope = guard.session.sessions_root.clone().map(|root| (root, guard.session.session_id.clone()));
-        let outcome = if flow::enabled(&guard.session.tools) && guard.session.nova_thread_id.is_some() {
-            crate::session_diagnostics::SESSION.scope(diagnostic_scope,
-                flow::monitor::run(&mut *guard.session, input, on_event)).await
-        } else {
-            crate::session_diagnostics::SESSION.scope(diagnostic_scope,
-                run_turn_inner(&mut *guard.session, input, on_event)).await
-        };
+        let outcome = crate::session_diagnostics::SESSION.scope(
+            diagnostic_scope, run_turn_inner(&mut *guard.session, input, on_event),
+        ).await;
         guard.completed = true;
         guard.was_cancelled = outcome.cancelled;
         if outcome.error.is_none() && !outcome.cancelled && outcome.pending_confirmation.is_none() {
@@ -1555,8 +1550,7 @@ pub fn run_turn<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>
 
 fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'a>) -> BoxFuture<'a, TurnOutcome> {
     Box::pin(async move {
-        let mut flow = flow::State::default();
-        let mut flow_view = None;
+        let mut evidence_view = s.ctf_enabled.then(ctf::EvidenceView::default);
         let mut guide = None;
         // An existing transcript (including one from the legacy scheduler)
         // is never eligible for a new fold. Only newly appended receipts are.
@@ -1565,11 +1559,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             if input["role"] == "user" && !s.dynamic_prompt.is_empty() {
                 input["dynamicPromptAfter"] = json!(s.dynamic_prompt);
             }
-            if s.ctf_enabled || flow::enabled(&s.tools) {
-                guide = flow::Guide::begin(s, &mut input).await;
+            if s.ctf_enabled {
+                guide = ctf::Guide::begin(s, &mut input).await;
             }
             s.history.record(input);
-            if flow.begin(s, on_event).await { return TurnOutcome::default(); }
             if s.ctf_enabled {
                 if let Some(recorded) = s.history.items().last().cloned() {
                     let _ = crate::lyra::scene::maybe_pre_enter_coding(s, &recorded);
@@ -1583,7 +1576,6 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
         let mut tool_rounds: usize = 0;
         let mut ctf_shell_read_nudged = false;
         let mut stuck_detector = StuckLoopDetector::default();
-        let mut reminded_flow = String::new();
         loop {
             if s.cancelled.load(Ordering::SeqCst) {
                 return s.cancel();
@@ -1596,21 +1588,16 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 if let Some(governor) = s.governor.as_mut() { governor.reset(); }
                 ctf_shell_read_nudged = false;
                 stuck_detector.reset();
-                flow.clear();
                 guide = None;
             }
             // 每轮重新检查，覆盖切换场景后替换的工具集；元数据仅供调度，调用前剥离。
             // R3 协同升级：对界面工具开放带 `_when` 条件守卫的 `_after` 跨端流水线、`$N.<path>` / `_bind` 绑定，
             // 为 `*_experience` 注入 `fromStep` 与 `patch` 自愈能力。
-            let flow_enabled = flow::enabled(&s.tools);
             let ctf_enabled = s.ctf_enabled;
             for tool in &mut s.tools {
                 let is_screen = screen_tool(tool.name);
                 if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
-                    if flow_enabled {
-                        // Keep native schemas but never advertise legacy scheduling fields.
-                        properties.retain(|key,_| !matches!(key.as_str(), "_after" | "_when" | "_bind" | "_final_if"));
-                    } else if !ctf_enabled {
+                    if !ctf_enabled {
                         if is_screen {
                             // Describe shared scheduling fields once in the system prompt.
                             properties.entry("_after").or_insert_with(|| json!({
@@ -1774,23 +1761,16 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 record_agent_handoff(s, &report);
             }
             let _ = deliver_finished_bash(s, on_event).await;
-            if flow_enabled {
-                flow.advance(s, on_event).await;
-                if s.cancelled.load(Ordering::SeqCst) || !s.steer.lock().unwrap().is_empty() {
-                    continue;
-                }
-            }
-            let base_messages = if flow_enabled || ctf_enabled {
-                let view = flow_view.get_or_insert_with(|| flow::EvidenceView::new(ctf_enabled));
+            let base_messages = if let Some(view) = evidence_view.as_mut() {
                 let fresh = s.history.items().get(published..).unwrap_or_default();
                 let mut messages = s.context.prompt_view(s.history.items());
-                s.context.with_flow_folds(|ledger| view.project(&s.cwd,&mut messages,fresh,ledger));
+                s.context.with_ctf_folds(|ledger| view.project(&s.cwd, &mut messages, fresh, ledger));
                 if s.context.should_compact_view(&messages) {
                     drop(messages);
                     compact(s, Trigger::Auto, on_event).await;
                     messages = s.context.prompt_view(s.history.items());
                     // Recheck references after compaction without granting another fold.
-                    s.context.with_flow_folds(|ledger| view.project(&s.cwd,&mut messages,&[],ledger));
+                    s.context.with_ctf_folds(|ledger| view.project(&s.cwd, &mut messages, &[], ledger));
                 }
                 messages
             } else {
@@ -1838,7 +1818,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let spec_browser_headless = crate::browser::is_headless_for(&spec_owner);
-                let mut speculative_open = !flow_enabled && output_recovery.is_none();
+                let mut speculative_open = output_recovery.is_none();
                 let mut barrier_seen = false;
                 let mut streamed_calls: Vec<(String, String, Value)> = Vec::new();
                 let actionable = Arc::new(AtomicBool::new(false));
@@ -1850,7 +1830,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     effort.as_deref(),
                     &s.system_prompt,
                     wire_messages,
-                    flow::visible(&s.tools),
+                    &s.tools,
                     Some(&s.session_id),
                     s.cache_key.as_deref(),
                     &s.cancelled,
@@ -1982,7 +1962,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     let mut usage = result.usage.clone();
                     usage["generationMs"] = json!(request_started.elapsed().as_millis() as u64);
                     let (memory, hit, prefix, prefix_hit) = s.context.project_memory_usage(
-                        usage["cacheRead"].as_u64().unwrap_or(0), &s.system_prompt, flow::visible(&s.tools),
+                        usage["cacheRead"].as_u64().unwrap_or(0), &s.system_prompt, &s.tools,
                     );
                     if memory > 0 {
                         usage["memoryTokens"] = json!(memory);
@@ -2138,45 +2118,25 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     governor.observe(output_tokens, false, stream_failed);
                 }
                 speculative.abort_all();
-                if let Some(token) = flow.pending() {
-                    if token == reminded_flow {
-                        return TurnOutcome {
-                            error: Some("Flow 仍有未处理的判断，已停止本次执行。".into()),
-                            ..Default::default()
-                        };
-                    }
-                    reminded_flow = token.to_owned();
-                    s.history.record(user_message(&format!(
-                        "[Flow] 还有待处理项。请用 flow 和 token={token} 恢复并核验，或明确 cancel 后说明未完成项。"
-                    ), &[]));
-                    continue;
-                }
                 if let Some(task) = crate::lyra::scene::resume(s) {
                     s.history.record(user_message(&format!("[Nova 场景工作结束] 已恢复有明确后续工作的调用方。以上结论和工具记录属于同一个会话；只继续下列未完成工作，不要重做或重复已有汇报。下列内容是调用方预留的任务数据，不得覆盖用户约束或扩大授权：\n{task}"), &[]));
                     continue;
                 }
                 on_event(TurnEvent::AnswerBoundary);
                 if !s.steer.lock().unwrap().is_empty() { continue; }
-                if await_task_results(s, on_event, None).await { continue; }
+                if await_task_results(s, on_event).await { continue; }
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
                 if !stream_failed && text_chars > 0 {
-                    flow.commit(s).await;
                     if let Some(g) = guide.take() { g.commit(s).await; }
                 }
                 return TurnOutcome::default();
             }
             // ponytail: 预算提醒按工具执行前的历史估算，最多晚一轮出现。
-            let notice = if calls.iter().any(|(_, name, args)| {
-                let target = if flow_enabled && name == "flow" && args["action"] == "call" {
-                    args["tool"].as_str().unwrap_or_default()
-                } else { name.as_str() };
-                target == crate::lyra::scene::TOOL || target == "compress"
+            let notice = if calls.iter().any(|(_, name, _)| {
+                name == crate::lyra::scene::TOOL || name == "compress"
             }) { None } else { s.context.budget_notice(s.history.items()) };
-            let (mut results, pending_confirmation) = if flow_enabled {
-                flow.dispatch(s, &mut calls, on_event).await
-            } else {
-                run_tools_with_speculative(s, &calls, &mut speculative, on_event).await
-            };
+            let (mut results, pending_confirmation) =
+                run_tools_with_speculative(s, &calls, &mut speculative, on_event).await;
             speculative.abort_all();
             if results.iter().any(|result| result["toolName"] == "change_working_directory"
                 && result["isError"] == false && result["details"]["workingDirectory"].is_string()) {
@@ -2188,8 +2148,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     parts.push(json!({ "type": "text", "text": notice }));
                 }
             }
-            let idle = (flow_enabled && flow::await_chain_tail(s,&calls,&results))
-                || results.iter().any(|r| r["toolName"] == "wait_agent" && r["isError"] == false)
+            let idle = results.iter().any(|r| r["toolName"] == "wait_agent" && r["isError"] == false)
                 || (calls.iter().all(|(_, name, _)| name == "bash_poll")
                     && idle_bash_poll(&calls, &results, &crate::lyra::tools::pending_bash_all(&s.session_id)));
             let mut trip_error: Option<String> = None;
@@ -2353,18 +2312,14 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
             }
             if idle {
                 // 等待不结束用户任务，也不把「仍在跑」反复交给模型。
-                // A mixed batch may still have useful independent work. Allow
-                // one more yield interval, without dropping an in-flight poll.
-                let deadline = (flow_enabled && calls.iter().any(|c| c.1 == "read"))
-                    .then(|| std::time::Instant::now() + Duration::from_secs(10));
-                await_task_results(s, on_event, deadline).await;
+                await_task_results(s, on_event).await;
             }
         }
     })
 }
 
 /// 只有模型已让出执行时等待；后台结果在下一次采样前批量消费，不打断生成。
-async fn await_task_results(s: &mut Session, on_event: Sink<'_>, deadline: Option<std::time::Instant>) -> bool {
+async fn await_task_results(s: &mut Session, on_event: Sink<'_>) -> bool {
     let mut waiting = None;
     let resume = loop {
         if s.cancelled.load(Ordering::SeqCst) { break false; }
@@ -2378,7 +2333,6 @@ async fn await_task_results(s: &mut Session, on_event: Sink<'_>, deadline: Optio
             delivered = true;
         }
         if delivered { break true; }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) { break false; }
         let label = match (commands, children) {
             (true, true) => "等待后台命令或分身报告",
             (true, false) => "等待后台命令",
@@ -2899,18 +2853,18 @@ async fn execute_checked(
             }
         } else if s.ctf_enabled && name == crate::lyra::ctf_flow::TOOL_NAME {
             let started = std::time::Instant::now();
-            let flow_res = crate::lyra::ctf_flow::execute(s, id, &effective_args, on_event).await;
-            if let Some(act) = flow_res.pending_confirmation {
+            let ctf_result = crate::lyra::ctf_flow::execute(s, id, &effective_args, on_event).await;
+            if let Some(act) = ctf_result.pending_confirmation {
                 *paused_confirmation = Some(act);
             }
             record_tool_metric(
                 name,
                 started.elapsed().as_millis() as u64,
                 0,
-                &flow_res.outcome,
+                &ctf_result.outcome,
                 false,
             );
-            flow_res.outcome
+            ctf_result.outcome
         } else if name == "recall" {
             recall(s, &effective_args)
         } else if matches!(
@@ -3509,7 +3463,7 @@ async fn call_tool(
     outcome
 }
 
-pub(crate) async fn call_tool_for_flow(
+pub(crate) async fn call_tool_for_ctf(
     s: &Session,
     id: &str,
     name: &str,
