@@ -358,6 +358,7 @@
 }
 :root[data-mobile] .global-right-dock-header { justify-content: space-between; }
 :root[data-mobile] .dock-header-controls { flex: none; }
+:root[data-mobile] .dock-header-controls > .btn,
 :root[data-mobile] .global-right-dock :is(.dock-timeline-btn, .dock-timeline-icon-btn, .session-tabs-tool-btn) {
   min-width: 34px;
   min-height: 34px;

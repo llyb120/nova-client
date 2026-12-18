@@ -252,6 +252,7 @@
 }
 :root[data-mobile] .workspace-panel .workspace-tab > button,
 :root[data-mobile] .workspace-panel .workspace-toolbar > button {
+  min-width: 34px;
   min-height: 36px;
 }
 :root[data-mobile] .workspace-panel .workspace-tab-close {
