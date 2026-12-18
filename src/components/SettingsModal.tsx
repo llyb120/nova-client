@@ -6,7 +6,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
-import { isWebStarlinkMode, pairingEntry } from "../starlink/env";
+import { isWebStarlinkMode, pairingEntry, privateStarlinkHttp } from "../starlink/env";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, getStarlinkPairingCode, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
 import { ThemeGallery } from "./ThemePicker";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
@@ -2083,8 +2083,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
         title: "重新生成配对码", kind: "warning",
       })) return;
       const server = new URL(status.localRelayServer);
-      if (!["https:", "http:"].includes(server.protocol) || server.username || server.password) {
-        throw new Error("请检查团队中转站地址");
+      if ((server.protocol !== "https:" && !privateStarlinkHttp(server)) || server.username || server.password) {
+        throw new Error("请使用 HTTPS 或可信私网的 HTTP 地址（含端口）");
       }
       const token = await getStarlinkPairingCode(regenerate);
       setPairingCopied(false);
@@ -5208,6 +5208,9 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 <img src={qr().dataUrl} alt="Starlink 手机接入二维码" />
                 <span class="field-hint">手机扫码，或在另一台 Nova 的 Starlink 中输入下方长期配对码。请勿分享二维码或配对码。</span>
                 <code class="remote-qr-url">{qr().url}</code>
+                <Show when={qr().url.startsWith("http://")}>
+                  <span class="field-hint">HTTP 未加密，仅限可信局域网或已连接的加密私网。请确认服务端已启用私网模式。</span>
+                </Show>
                 <code class="remote-qr-url pairing-code" aria-label="长期配对码">{qr().code}</code>
                 <div class="pairing-actions">
                   <button type="button" class="btn primary small" disabled={pairingBusy()}

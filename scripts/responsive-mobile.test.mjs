@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { attachWsStream, createStarlinkRelayServer } from "./starlink-web-server.mjs";
@@ -217,11 +218,18 @@ const resources = [];
 const pairingCode = "sl1_" + crypto.randomBytes(16).toString("hex");
 const buildVersion = "mobile-" + Date.now();
 const clients = new Set();
-const baseUrl = `http://127.0.0.1:${relayPort}`;
+const lanIP = process.env.TEST_RELAY_LAN_IP;
+if (lanIP) {
+  assert.ok(!relayServer && net.isIPv4(lanIP) && Object.values(os.networkInterfaces()).flat()
+    .some(n => n.address === lanIP && !n.internal), "Use a local isolated test relay");
+}
+const relayIP = lanIP || "127.0.0.1";
+const baseUrl = `http://${relayIP}:${relayPort}`;
+const sessionCookie = c => c.name === "starlink_token" || c.name.startsWith("starlink_tokensl-lan-");
 
 // 模拟桌面端 Nova Host 接入纯中转站 `/v2/starlink/host`。
 const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, reject) => {
-  const socket = net.connect({ host: "127.0.0.1", port: relayPort });
+  const socket = net.connect({ host: relayIP, port: relayPort });
   const wsKey = crypto.randomBytes(16).toString("base64");
   let headerBuf = Buffer.alloc(0);
   socket.on("error", reject);
@@ -229,7 +237,7 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
   socket.on("connect", () => {
     socket.write([
       `GET /v2/starlink/host HTTP/1.1`,
-      `Host: 127.0.0.1:${relayPort}`,
+      `Host: ${relayIP}:${relayPort}`,
       `Upgrade: websocket`,
       `Connection: Upgrade`,
       `Sec-WebSocket-Key: ${wsKey}`,
@@ -383,9 +391,37 @@ async function testHostIsolation(context) {
     await a.evaluate(() => localStorage.setItem("isolation-probe","A"));
     assert.equal(await b.evaluate(() => localStorage.getItem("isolation-probe")), null);
     assert.ok(urls.every(u => !u.includes(pairingCode) && !u.includes(otherCode) && !/[?&](token|ticket)=/.test(u)));
-    const cookies=(await context.cookies()).filter(c => c.name.endsWith("starlink_token"));
+    const cookies=(await context.cookies()).filter(sessionCookie);
     assert.equal(cookies.length,2);
     assert.ok(cookies.every(c=>c.httpOnly && !c.domain.startsWith(".") && c.value!==pairingCode && c.value!==otherCode));
+    if (lanIP) {
+      for (const tab of [a, b]) {
+        assert.equal((await context.cookies(tab.url())).filter(sessionCookie).length, 1);
+        assert.equal(await tab.evaluate(() => document.cookie.includes("starlink_token")), false);
+      }
+      assert.equal((await context.cookies(entry)).filter(sessionCookie).length, 0);
+      // The paired A page and a third-party page must not use B's credentials.
+      const third = await context.newPage();
+      await third.route("http://third.invalid/", route => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+      await third.goto("http://third.invalid/");
+      for (const tab of [a, third]) {
+        const result = await tab.evaluate(async target => {
+          const check = new URL("../v2/starlink/check", target);
+          const ws = new URL("../v2/starlink/client", target);
+          ws.protocol = "ws:";
+          const readable = await fetch(check, { credentials: "include" }).then(() => true, () => false);
+          const opened = await new Promise(resolve => {
+            const socket = new WebSocket(ws);
+            socket.onopen = () => { socket.close(); resolve(true); };
+            socket.onerror = () => resolve(false);
+          });
+          return [readable, opened];
+        }, b.url());
+        assert.deepEqual(result, [false, false]);
+      }
+      await third.close();
+      console.log("PASS LAN cookie paths, third-party and sibling HTTP / WS rejected");
+    }
     await a.getByRole("button",{name:"打开导航",exact:true}).click();
     await a.locator('.rail-btn[aria-label="设置"]').click();
     await a.locator(".settings-tab").getByText("Starlink",{exact:true}).click();
@@ -409,6 +445,7 @@ async function testHostIsolation(context) {
 let hostSocket = await connectHost();
 const browser = await chromium.launch({
   headless: true,
+  args: lanIP ? ["--no-proxy-server"] : [],
   executablePath: process.env.TEST_BROWSER || process.env.CHROME_BIN,
   channel: process.env.PLAYWRIGHT_CHANNEL,
 });
@@ -455,7 +492,14 @@ try {
     await page.goto(`${baseUrl}/starlink/#token=${pairingCode}`, { waitUntil: "commit" });
     await page.locator(".mobile-bar").waitFor();
     await page.locator(".home-composer").waitFor();
-    if (relayServer) assert.equal(page.url(), baseUrl + "/starlink/");
+    if (lanIP) {
+      const target = new URL(page.url());
+      assert.equal(target.hostname, lanIP);
+      assert.notEqual(target.origin, baseUrl);
+      assert.equal(target.pathname, `/sl-lan-${relayPort}-${target.port}/starlink/`);
+      assert.ok(await page.evaluate(() => !isSecureContext && typeof crypto.randomUUID === "function" &&
+        /^[a-f0-9-]{36}$/.test(crypto.randomUUID())));
+    } else if (relayServer) assert.equal(page.url(), baseUrl + "/starlink/");
     else {
       assert.match(new URL(page.url()).hostname, /^sl-[a-f0-9]{32}\.localhost$/);
       assert.equal(new URL(page.url()).pathname, "/starlink/");
@@ -466,7 +510,7 @@ try {
     assert.deepEqual(await page.evaluate(() => window.novaMountOrder), [".home-composer", ".sky-backdrop"]);
     assert.equal(resources.some(p => /(?:FateHome|Shinjuku)-.*js|\.webp$/i.test(p)), false);
     console.log("PASS composer before sky, no inactive theme assets", resources.length);
-    assert.ok((await context.cookies()).some(c => c.name === "starlink_token" && c.httpOnly));
+    assert.ok((await context.cookies()).some(c => sessionCookie(c) && c.httpOnly));
     assert.equal(await page.evaluate(code => JSON.stringify(localStorage).includes(code), pairingCode), false);
     for (const width of [320, 390]) {
       await page.setViewportSize({ width, height: 844 });
@@ -547,7 +591,7 @@ try {
       await page.locator(".settings-tab").getByText("Starlink", {exact:true}).click();
       await page.getByRole("button", {name:"断开连接", exact:true}).click();
       await page.locator('form[action="./login"]').waitFor();
-      assert.equal((await context.cookies()).some(c => c.name === "starlink_token"), false);
+      assert.equal((await context.cookies()).some(sessionCookie), false);
       const after = calls.length;
       await page.waitForTimeout(1500);
       assert.equal(calls.length, after);

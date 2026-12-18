@@ -23,13 +23,36 @@
 
 ## 中转站要求
 
-使用支持多机隔离的中转站。公网为入口和通配子域配置 DNS 和 HTTPS 证书，例如 `relay.example.com` 与 `*.relay.example.com`。两者指向同一中转站，保留原始 Host（含非默认端口）、对外协议、WebSocket 升级头和相同路径前缀。不要记录 Cookie、请求体、配对头、鉴权头或查询串。生产环境不能直接用 IP 地址代替域名。本地 Chromium 可用 `http://127.0.0.1:8320/starlink/`，浏览器还要能解析 `*.localhost`。
+请同时升级 Nova 和中转站，默认仍使用 HTTPS。浏览器、目标机和中转站需要能经同一网络访问配置的地址。
+
+| 位置 | 电脑里的中转站地址示例 | 手机浏览器入口示例 |
+| --- | --- | --- |
+| 同一可信局域网 | `http://192.168.50.10:8320` | `http://192.168.50.10:8320/starlink/` |
+| 在外面，有加密私网 | `http://100.90.0.10:8320` | 先连接 VPN，再打开 `http://100.90.0.10:8320/starlink/` |
+| 在外面，仅浏览器且没有 VPN | `https://relay.example.com` | `https://relay.example.com/starlink/` |
+
+前两种方式不需要证书或域名。中转站管理员须显式启用私网模式，绑定专用的私网 IP，并指定受信设备的来源地址和应用端口范围。例如中转站和目标机同机时，可在已建好的加密私网中使用以下命令。请替换实际地址，并准备好用户白名单。
+
+```bash
+./relay -addr 100.90.0.10:8320 -users ./users.json \
+  -starlink-lan 100.90.0.10/32,100.90.0.20/32 \
+  -starlink-lan-ports 8321-8384 -starlink-lan-state ./starlink-lan-ports
+```
+
+- 异地可在中转站、电脑和手机上使用 WireGuard 或 Tailscale 等加密私网，仅允许受信设备通过 VPN 访问入口和应用端口。使用实际的 VPN 地址。不要将 HTTP 入口或应用端口映射到公网。手机没有 VPN 或其他受保护的网络路径时，浏览器直连公网仍需 HTTPS。
+- HTTP 没有传输加密或服务器身份验证，监听或篡改链路的人可能获得配对码和电脑控制权。仅限可信网络。私网模式只支持私有 IPv4 或加密私网使用的 `100.64.0.0/10` 地址，不使用系统代理连接 Starlink。来源 IP 改变、换码或中转站重启后，请从入口重新配对。
+- 同一 IP 下每台目标机使用独立应用端口、Cookie 名和路径，按源与客户端地址验证会话。不要在该 IP 上部署不可信服务。保留端口归属目录，避免不同目标复用同一浏览器源。换码会占用新端口。
+- 普通 HTTP 下没有 Service Worker 与 Cache Storage，远程图片改用 WebSocket 和 Blob URL。自动读写剪贴板可能不可用，可手动复制粘贴。不要禁用同源 Referer。
+- 公网 HTTPS 需为入口及通配子域配置 DNS 和证书，例如 `relay.example.com` 与 `*.relay.example.com`。两者指向同一中转站，保留原始 Host、对外协议、WebSocket 升级头和相同路径前缀。不要记录 Cookie、请求体、配对头、鉴权头或查询串。本机调试可用 `http://127.0.0.1:8320/starlink/`，浏览器应能解析 `*.localhost`。
+
 
 - Host 向 `/v2/starlink/host` 发送团队 Bearer、持久设备 ID（`X-Relay-Device`）和独立配对码（`X-Starlink-Pairing`）。只有收到 `host.ready` 且 `pairing: true` 后才接受请求。原生接入端向 `/v2/starlink/client` 发送配对码 Bearer。
-- 公共 `/starlink/` 只提供配对页。二维码将配对码放在 URL 片段中，入口清除片段，再用 POST 提交给 `./login`。返回的随机目标源和 30 秒一次性票据用于向该源 `./claim` 提交表单，换取仅限该源的 HttpOnly 会话 Cookie。票据和配对码均不得放在 HTTP 或 WebSocket 请求网址中。
+- 公共 `/starlink/` 只提供配对页。二维码将配对码放在 URL 片段中，入口清除片段，再用 POST 提交给 `./login`。返回的独立目标源和 30 秒一次性票据用于向该源 `./claim` 提交表单，换取仅限该源的 HttpOnly 会话 Cookie。票据和配对码均不得放在 HTTP 或 WebSocket 请求网址中。
 - 目标机的脚本、主题、Service Worker 和缓存都在该机的独立源中。浏览器按当前页面路径推导 WebSocket 地址，只用同源 Cookie 连接。服务端分配并覆盖 clientId，按连接路由请求和响应。
 - 中转站通过 `web.asset` 向当前在线 Host 按需获取页面与资源，支持压缩、二进制分片和 ETag。发布包使用内嵌产物，开发构建读取 `dist/`。
 
 ### 本地回归
 
 `npm run build` 后运行 `npm run test:starlink-web`。Node 参考服务只供隔离的单设备测试，同一进程固定第一台设备。多机测试使用带独立来源的中转站，将其绑定到回环地址，在临时白名单中只登记测试账号 `mobile-test-token`，再执行 `TEST_RELAY_PORT=18327 TEST_BROWSER=/usr/bin/chromium node scripts/responsive-mobile.test.mjs`（按本机环境替换端口和浏览器）。测试会模拟同版本、同团队身份的两台设备，验证不同网页、主题、数据、缓存与切换。请勿在生产中转站使用测试账号。
+
+在隔离测试机上验证私网模式时，让测试中转站绑定本机私网 IP，只允许该机自身的 `/32` 地址，另外设置 `TEST_RELAY_LAN_IP` 为该地址。测试会检查跨端口 Cookie、第三方页面和跨目标的 HTTP 与 WebSocket 请求。

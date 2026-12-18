@@ -14,6 +14,7 @@ import { createSignal } from "solid-js";
 import {
   clearWebStarlinkSession,
   deriveWebStarlinkBaseUrl,
+  ensureWebUUID,
   isCookieAuthWebHost,
   isTauriRuntime,
   isWebStarlinkMode,
@@ -390,6 +391,7 @@ export async function initStarlinkBridge(): Promise<boolean> {
     clearWebStarlinkSession();
     scrubLaunchTokenFromUrl();
     if (!isCookieAuthWebHost()) return false;
+    ensureWebUUID();
     installWebAssetBridge();
     webStarlinkClient.onStatusChange((status) => mergeStatus(status));
     webStarlinkClient.onRemoteEvent((entry) => dispatchRemoteEvent(entry));
