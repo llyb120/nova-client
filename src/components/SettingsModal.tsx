@@ -6,7 +6,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
-import { isWebStarlinkMode, pairingEntry } from "../starlink/env";
+import { isWebStarlinkMode, openFreshStarlinkPage, pairingEntry, starlinkPageVersion, starlinkVersionMismatch } from "../starlink/env";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, getStarlinkPairingCode, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
 import { ThemeGallery } from "./ThemePicker";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
@@ -4614,6 +4614,13 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   </div>
                   <span class="starlink-card-sub">
                     目标版本：{starlinkStatus().hostVersion || "未知"}
+                    <Show when={isWebStarlinkMode() && starlinkPageVersion}>
+                      <br />
+                      网页版本：{starlinkPageVersion}
+                      <Show when={starlinkVersionMismatch(starlinkStatus().hostVersion)}>
+                        {" "}<button type="button" class="btn small" onClick={openFreshStarlinkPage}>另开网页</button>
+                      </Show>
+                    </Show>
                     <br />
                     中转站：{starlinkStatus().server}
                     <br />

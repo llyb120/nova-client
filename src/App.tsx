@@ -30,6 +30,7 @@ import {
   openNextUnreadThread,
   setTheme,
   setView,
+  showToast,
   state,
   toastPayloadSignal,
   type ToastPayload,
@@ -63,7 +64,7 @@ import {
 import { WebDialogHost } from "./components/WebDialogHost";
 import { IconChevron, IconMenu, IconPanelRight, IconPlus, IconSearch } from "./components/icons";
 import { mobileTabMenu, setMobileTabMenu, mountMobileBack, isMobileViewport, mobileNavOpen, setMobileNavOpen } from "./responsive";
-import { isWebStarlinkMode } from "./starlink/env";
+import { isWebStarlinkMode, openFreshStarlinkPage, starlinkPageVersion, starlinkVersionMismatch } from "./starlink/env";
 import { setWorkspaceLayout, syncWorkspaceOpen } from "./workspaceLayout";
 import { initWindowResizeGuard } from "./windowResize";
 
@@ -259,6 +260,17 @@ function MobileBar() {
 export default function App() {
   let leftBrandEl: HTMLDivElement | undefined;
   useWindowDragRegion(() => leftBrandEl);
+
+  if (isWebStarlinkMode()) {
+    createEffect(() => starlinkStatus().hostVersion, version => {
+      if (starlinkVersionMismatch(version)) {
+        showToast(`网页 ${starlinkPageVersion}，目标机 ${version}`, 15000, {
+          label: "另开网页",
+          onClick: openFreshStarlinkPage,
+        });
+      }
+    });
+  }
 
   const [showSettings, setShowSettings] = createSignal(false);
   const [settingsTab, setSettingsTab] = createSignal<SettingsTab | undefined>(undefined);

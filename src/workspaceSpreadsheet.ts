@@ -1,3 +1,4 @@
+import { newBrowserUuid } from './browserUuid.ts';
 import ExcelJS from 'exceljs';
 import type { IWorkbookData, IWorksheetData, ICellData, IStyleData, IColorStyle } from '@univerjs/core';
 
@@ -73,7 +74,7 @@ export async function importSpreadsheet(data: string, name: string): Promise<IWo
     sheets[id] = sheet;
   }
   if (!Object.keys(sheets).length) throw new Error('工作簿没有可显示的工作表');
-  return { id: crypto.randomUUID(), name, appVersion: '0.25.1', locale: 'zhCN' as IWorkbookData['locale'], styles: {}, sheetOrder: Object.keys(sheets), sheets };
+  return { id: newBrowserUuid(), name, appVersion: '0.25.1', locale: 'zhCN' as IWorkbookData['locale'], styles: {}, sheetOrder: Object.keys(sheets), sheets };
 }
 
 export async function exportSpreadsheet(snapshot: IWorkbookData): Promise<string> {
