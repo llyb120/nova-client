@@ -2459,7 +2459,7 @@ fn payload_is_soft_failure(val: &Value) -> bool {
 fn is_ctf_shell_file_read_antipattern(cmd: &str) -> bool {
     static SHELL_READ_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)(?:\bGet-Content\b|\bgc\s+['"$A-Za-z0-9_./\\-]|\[System\.IO\.File\]::ReadAll|\[IO\.File\]::ReadAll|\bsed\s+-n\s+['"]?\d+[,\d]*p|\bawk\s+['"]?NR\s*[<>]=|\bcat\s+-n\s+['"A-Za-z0-9_./\\-])"#,
+            r#"(?i)(?:\bGet-Content\b|\bgc\s+['"$A-Za-z0-9_./\\-]|\[System\.IO\.File\]::ReadAll|\[IO\.File\]::ReadAll|\bsed\s+-n\s+['"]?\d+[,\d]*p|\bawk\s+['"]?NR\s*[<>]=|\bcat\s+-n\s+['"A-Za-z0-9_./\\-]|\bgit\s+show\s+['"]?HEAD:[^\s'"|;]+|^\s*read\s+-Path\b|[;|]\s*read\s+-Path\b)"#,
         )
         .unwrap()
     });
@@ -2504,7 +2504,7 @@ fn maybe_attach_ctf_shell_read_nudge(
     );
 
     if let Some(last) = results.last_mut() {
-        let note = "[CTF 调度纠偏] 检测到通过 shell（如 Get-Content / sed -n）读取本地文件行段，这会放弃流式投机预读并付出额外进程启动耗时。后续读取单段文件请直接并发调用 read(path, offset, limit)；读取同一文件的多段不连续行区间请传 read(path, ranges=[[start, end], ...]) 一次读齐。";
+        let note = "[CTF 调度纠偏] 检测到在 bash 中用 shell 命令（如 Get-Content / sed -n / git show HEAD:path）直读已知路径的当前工作区文件，这会放弃流式投机预读并增加进程启动耗时。后续读取已知路径的当前工作区文件请直接同轮并发发起独立的 `read` 工具调用（JSON 参数 `{\"path\": \"...\", \"offset\": 1, \"limit\": 200}`，同一文件多段不连续区间传 `{\"path\": \"...\", \"ranges\": [[start, end], ...]}`；注意 `read` 是独立工具而非 bash/PowerShell 命令，`git show` 仅用于读取 `HEAD^1` 等历史提交版本，依赖前序搜索定位的连续命令如 `rg -A` 可正常留在 bash）。";
         match last.get_mut("builtinSkillHints") {
             Some(Value::Object(map)) => {
                 map.insert("ctf_nudge".into(), Value::String(note.into()));
@@ -5812,8 +5812,16 @@ pub(crate) mod tests {
         s_ctf.sessions_root = Some(dir.path().to_path_buf());
         s_ctf.read_only = false;
         s_ctf.shell = Some(crate::lyra::prompt::detect_shell());
-        let mut ctf_tools = crate::lyra::tools::tool_set(false, false, false);
+        let default_tools = crate::lyra::tools::tool_set(false, false, false);
+        let default_bash = default_tools.iter().find(|t| t.name == "bash").unwrap();
+        assert!(!default_bash.description.contains("git show HEAD:path"));
+        let mut ctf_tools = default_tools;
         crate::lyra::tools::upgrade_tools_for_ctf(&mut ctf_tools);
+        let ctf_bash = ctf_tools.iter().find(|t| t.name == "bash").unwrap();
+        assert!(
+            ctf_bash.description.contains("git show HEAD:path")
+                && ctf_bash.description.contains("rg -A")
+        );
         s_ctf.tools.extend(ctf_tools);
 
         let out_ctf = run_turn(&mut s_ctf, Some(user_message("审核提交", &[])), &mut |_| {}).await;
@@ -5827,10 +5835,30 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(tool_results.len(), 11);
 
+        assert!(is_ctf_shell_file_read_antipattern(
+            "git show HEAD:services/game/mobile.go | Select-Object -Skip 322 -First 75"
+        ));
+        assert!(!is_ctf_shell_file_read_antipattern(
+            "rg -n \"func Foo\" -A330 services/v3_source/sensortower.gox.go"
+        ));
+        assert!(is_ctf_shell_file_read_antipattern(
+            "read -Path services/core/bind/attach.go -Offset 200 -Limit 320"
+        ));
+        assert!(!is_ctf_shell_file_read_antipattern(
+            "git show HEAD^1:services/game/mobile.go"
+        ));
+        assert!(!is_ctf_shell_file_read_antipattern(
+            "rg -n \"func Foo\" -A15 services/v3_source/sensortower.gox.go"
+        ));
+
         let r1_nudge = tool_results[0]["builtinSkillHints"]["ctf_nudge"]
             .as_str()
             .expect("Round 1 shell-read should attach single-shot ctf_nudge");
-        assert!(r1_nudge.contains("CTF 调度纠偏") && r1_nudge.contains("ranges="));
+        assert!(
+            r1_nudge.contains("CTF 调度纠偏")
+                && r1_nudge.contains("\"ranges\"")
+                && r1_nudge.contains("独立工具而非 bash/PowerShell 命令")
+        );
 
         for (idx, tr) in tool_results.iter().enumerate().skip(1) {
             assert!(
