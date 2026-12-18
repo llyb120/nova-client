@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_MAX_LINES: usize = 2000;
 const DEFAULT_MAX_BYTES: usize = 50 * 1024;
+const MAX_RANGES_PER_READ: usize = 16;
 
 fn expand_home(input: &str) -> PathBuf {
     let trimmed = input.trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
@@ -164,6 +165,150 @@ fn text_read(
     Ok(json!({ "content": output }))
 }
 
+fn merge_line_ranges(ranges: &[(usize, usize)]) -> Result<Vec<(usize, usize)>, String> {
+    if ranges.len() > MAX_RANGES_PER_READ {
+        return Err(format!(
+            "read ranges 最多支持 {MAX_RANGES_PER_READ} 段区间"
+        ));
+    }
+    let mut sorted = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        if start == 0 || end == 0 {
+            return Err("read ranges 行号必须从 1 开始".into());
+        }
+        if start > end {
+            return Err(format!(
+                "read ranges 区间无效：起始行 {start} 大于结束行 {end}"
+            ));
+        }
+        sorted.push((start, end));
+    }
+    sorted.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    Ok(merged)
+}
+
+fn text_read_ranges(
+    bytes: &[u8],
+    ranges: &[(usize, usize)],
+    line_numbers: bool,
+) -> Result<Value, String> {
+    let merged = merge_line_ranges(ranges)?;
+    let text = String::from_utf8_lossy(bytes);
+    let all_lines: Vec<&str> = text.split('\n').collect();
+    let total = all_lines.len();
+    if merged[0].0 > total {
+        return Err(format!(
+            "Offset {} is beyond end of file ({total} lines total)",
+            merged[0].0
+        ));
+    }
+
+    let mut output = String::new();
+    let mut rendered: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
+    let mut prev_end: Option<usize> = None;
+    let mut emitted_lines = 0usize;
+    let mut content_bytes = 0usize;
+    let mut hit_line_limit = false;
+    let mut hit_byte_limit = false;
+
+    for (r_start, r_end) in merged {
+        if r_start > total {
+            break;
+        }
+        let s_idx = r_start - 1;
+        let target_end = r_end.min(total);
+        let gap = prev_end
+            .map(|pe| format!("\n\n... [lines {}-{} omitted] ...\n\n", pe + 1, r_start - 1))
+            .unwrap_or_default();
+
+        let mut e_idx = s_idx;
+        while e_idx < target_end {
+            if emitted_lines >= DEFAULT_MAX_LINES {
+                hit_line_limit = true;
+                break;
+            }
+            let gap_cost = if e_idx == s_idx { gap.len() } else { 0 };
+            let line_cost = all_lines[e_idx].as_bytes().len() + usize::from(e_idx > s_idx);
+            if content_bytes + gap_cost + line_cost > DEFAULT_MAX_BYTES {
+                if emitted_lines == 0 && e_idx == s_idx {
+                    let size = all_lines[s_idx].len();
+                    return Ok(json!({
+                        "content": format!(
+                            "[Line {} is {}, exceeds {} limit. Use bash to inspect it.]",
+                            s_idx + 1,
+                            format_size(size),
+                            format_size(DEFAULT_MAX_BYTES)
+                        ),
+                        "truncated": true,
+                        "firstLineExceedsLimit": true
+                    }));
+                }
+                hit_byte_limit = true;
+                break;
+            }
+            content_bytes += gap_cost + line_cost;
+            emitted_lines += 1;
+            e_idx += 1;
+        }
+
+        if e_idx > s_idx {
+            output.push_str(&gap);
+            let selected = &all_lines[s_idx..e_idx];
+            if line_numbers {
+                output.push_str(&numbered(selected, s_idx + 1));
+            } else {
+                output.push_str(&selected.join("\n"));
+            }
+            rendered.push((s_idx + 1, e_idx));
+            prev_end = Some(e_idx);
+        }
+
+        if hit_line_limit || hit_byte_limit {
+            break;
+        }
+    }
+
+    let slices_desc = rendered
+        .iter()
+        .map(|(a, b)| format!("{a}-{b}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if hit_byte_limit {
+        output.push_str(&format!(
+            "\n\n[Showing lines {slices_desc} of {total} ({} limit).]",
+            format_size(DEFAULT_MAX_BYTES)
+        ));
+    } else if hit_line_limit {
+        output.push_str(&format!(
+            "\n\n[Showing lines {slices_desc} of {total} ({DEFAULT_MAX_LINES} lines limit).]"
+        ));
+    } else if rendered.len() > 1 || rendered.first().copied() != Some((1, total)) {
+        output.push_str(&format!(
+            "\n\n[Showing lines {slices_desc} of {total} total.]"
+        ));
+    }
+    Ok(json!({ "content": output }))
+}
+
+fn read_image_if_applicable(path: &Path, bytes: Vec<u8>) -> Option<Vec<Value>> {
+    let mime_type = image_mime(path)?;
+    let (bytes, mime_type) = crate::lyra::bridge::fit_image(&bytes).unwrap_or((bytes, mime_type));
+    Some(vec![
+        json!({ "type": "text", "text": format!("Read image file [{mime_type}]") }),
+        json!({ "type": "image", "data": base64::engine::general_purpose::STANDARD.encode(bytes), "mimeType": mime_type }),
+    ])
+}
+
 pub fn read(
     root: &Path,
     path_arg: &str,
@@ -173,15 +318,28 @@ pub fn read(
 ) -> Result<Vec<Value>, String> {
     let path = resolve_read_path(root, path_arg)?;
     let bytes = fs::read(&path).map_err(|e| format!("Failed to read {path_arg}: {e}"))?;
-    if let Some(mime_type) = image_mime(&path) {
-        let (bytes, mime_type) =
-            crate::lyra::bridge::fit_image(&bytes).unwrap_or((bytes, mime_type));
-        return Ok(vec![
-            json!({ "type": "text", "text": format!("Read image file [{mime_type}]") }),
-            json!({ "type": "image", "data": base64::engine::general_purpose::STANDARD.encode(bytes), "mimeType": mime_type }),
-        ]);
+    if let Some(image_blocks) = read_image_if_applicable(&path, bytes.clone()) {
+        return Ok(image_blocks);
     }
     let result = text_read(&bytes, offset, limit, line_numbers)?;
+    Ok(vec![json!({ "type": "text", "text": result["content"] })])
+}
+
+pub fn read_ranges(
+    root: &Path,
+    path_arg: &str,
+    ranges: &[(usize, usize)],
+    line_numbers: bool,
+) -> Result<Vec<Value>, String> {
+    if ranges.is_empty() {
+        return read(root, path_arg, None, None, line_numbers);
+    }
+    let path = resolve_read_path(root, path_arg)?;
+    let bytes = fs::read(&path).map_err(|e| format!("Failed to read {path_arg}: {e}"))?;
+    if let Some(image_blocks) = read_image_if_applicable(&path, bytes.clone()) {
+        return Ok(image_blocks);
+    }
+    let result = text_read_ranges(&bytes, ranges, line_numbers)?;
     Ok(vec![json!({ "type": "text", "text": result["content"] })])
 }
 
@@ -206,6 +364,34 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "a\n").unwrap();
         assert!(read(dir.path(), "a.txt", Some(3), None, true)
+            .unwrap_err()
+            .contains("beyond end"));
+    }
+
+    #[test]
+    fn read_ranges_merges_overlapping_and_adjacent_slices_with_explicit_gap_markers() {
+        let dir = tempdir().unwrap();
+        let body = (1..=30)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.path().join("multi.go"), body).unwrap();
+
+        let out = read_ranges(
+            dir.path(),
+            "multi.go",
+            &[(20, 22), (2, 4), (4, 6), (7, 8)],
+            true,
+        )
+        .unwrap();
+        let text = out[0]["text"].as_str().unwrap();
+        assert!(text.contains("2|line-2\n3|line-3\n4|line-4\n5|line-5\n6|line-6\n7|line-7\n8|line-8"));
+        assert!(text.contains("... [lines 9-19 omitted] ..."));
+        assert!(text.contains("20|line-20\n21|line-21\n22|line-22"));
+        assert!(text.contains("[Showing lines 2-8, 20-22 of 30 total.]"));
+
+        assert!(read_ranges(dir.path(), "multi.go", &[(9, 4)], true).is_err());
+        assert!(read_ranges(dir.path(), "multi.go", &[(50, 60)], true)
             .unwrap_err()
             .contains("beyond end"));
     }
