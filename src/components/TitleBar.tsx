@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { Portal, type JSX } from "@solidjs/web";
 import { disconnectStarlink, starlinkStatus } from "../starlink/bridge";
+import { isWebStarlinkMode } from "../starlink/env";
 import { IconX } from "./icons";
 
 const appWindow = getCurrentWindow();
@@ -101,6 +102,7 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
  * 为任意 44px 顶栏区域（左侧 52px 品牌格、每个分屏列 TitleBar、右侧全局侧栏顶栏）挂载原生窗口拖动与双击最大化。
  */
 export function useWindowDragRegion(getEl: () => HTMLElement | undefined): void {
+  if (isWebStarlinkMode()) return;
   const DRAG_THRESHOLD_PX = 3;
   let dragOrigin: { x: number; y: number } | null = null;
 
@@ -153,7 +155,7 @@ export function useWindowDragRegion(getEl: () => HTMLElement | undefined): void 
 
 /** 窗口级右上角控制区（Starlink 胶囊 + 最小化/最大化/关闭）。挂载于最右分屏顶栏或展开的全局右侧栏顶栏。 */
 export function WindowControls(props: { onOpenStarlinkSettings?: () => void }) {
-  onSettled(() => ensureMaximizedSync());
+  if (!isWebStarlinkMode()) onSettled(() => ensureMaximizedSync());
   return (
     <>
       <Show when={starlinkStatus().active}>
@@ -171,7 +173,7 @@ export function WindowControls(props: { onOpenStarlinkSettings?: () => void }) {
         <button
           type="button"
           class="starlink-pill-off"
-          title="断开 Starlink，返回本机"
+          title={isWebStarlinkMode() ? "断开 Starlink" : "断开 Starlink，返回本机"}
           onClick={() => void disconnectStarlink().catch(() => {})}
         >
           断开

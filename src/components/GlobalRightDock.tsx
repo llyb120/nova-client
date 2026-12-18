@@ -1,3 +1,4 @@
+import { isMobileViewport } from "../responsive";
 import { createEffect, createMemo, createSignal, Errored, lazy, Loading, onCleanup, onSettled, Show } from "solid-js";
 import {
   columnIndexById,
@@ -226,7 +227,9 @@ export function GlobalRightDock(props: GlobalRightDockProps) {
                 <IconFolder size={13} />
               </button>
             </Show>
-            <GlobalTitlebarTools />
+            <Show when={isMobileViewport()} fallback={<GlobalTitlebarTools />}>
+              <button type="button" class="btn secondary small" onClick={closeDock}>返回会话</button>
+            </Show>
             <WindowControls onOpenStarlinkSettings={props.onOpenStarlinkSettings} />
           </div>
         </header>

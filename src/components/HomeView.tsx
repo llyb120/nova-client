@@ -1,3 +1,4 @@
+import { isWebStarlinkMode } from "../starlink/env";
 import { message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, deep, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 
@@ -47,6 +48,7 @@ import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { CodexQuotaBadge } from "./CodexQuotaBadge";
+import { isTouchDevice } from "../responsive";
 import {
   IconAntigravity,
   IconClue,
@@ -54,6 +56,7 @@ import {
   IconFolder,
   IconLogo,
   IconLyra,
+  IconPaperclip,
   IconSend,
   IconTerminalKind,
   IconX,
@@ -929,6 +932,7 @@ export function HomeView() {
       return;
     }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      if (isTouchDevice() && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       // Alt+Enter：在 git worktree 中执行（弹窗填分支名）
       if (e.altKey && !simpleMode()) {
@@ -1252,6 +1256,17 @@ export function HomeView() {
             <div class="composer-actions">
               <Show when={supportsSessionDelegate()}>
                 <SessionDelegateBar draftMode />
+              </Show>
+              <Show when={isWebStarlinkMode()}>
+                <button
+                  type="button"
+                  class="composer-btn attach"
+                  onClick={() => void attach.pickFiles()}
+                  title="添加图片或文件附件"
+                  aria-label="添加附件"
+                >
+                  <IconPaperclip size={15} />
+                </button>
               </Show>
               <button
                 class="composer-btn send"

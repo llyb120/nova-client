@@ -1,3 +1,4 @@
+import { isTouchDevice } from "../responsive";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
@@ -468,6 +469,7 @@ export function TerminalComposer(props: {
         return;
       }
     }
+    if (e.key === "Enter" && isTouchDevice() && !e.metaKey && !e.ctrlKey) return;
     if (props.agy && e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       const firstQueued = props.queuedItems?.[0];

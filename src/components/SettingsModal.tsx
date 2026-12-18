@@ -6,6 +6,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
+import { isWebStarlinkMode } from "../starlink/env";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
 import { ThemeGallery } from "./ThemePicker";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
@@ -1038,7 +1039,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       setAutomationMcpMsg(`复制失败：${String(err)}`);
     }
   };
-  const [remoteQr, setRemoteQr] = createSignal<{ url: string; dataUrl: string } | null>(null);
+  const [remoteQr, setRemoteQr] = createSignal<{ url: string; dataUrl: string; starlink?: boolean } | null>(null);
   const [roamingFolders, setRoamingFolders] = createSignal<string[]>(state.roamingFolders);
   const [roamingFoldersLoading, setRoamingFoldersLoading] = createSignal(false);
   // 用户增删改过行：此后漫游目录只以用户操作为准，不再被外部事件覆盖。
@@ -2063,6 +2064,30 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       await message(String(error), { title: "保存设置失败", kind: "error" });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const openStarlinkQr = async () => {
+    // 只使用已保存的本机配置。禁止把目标机的 token 与本机中转地址拼在一起。
+    const status = starlinkStatus();
+    if (status.active || !status.host.connected || !status.host.enabled) return;
+    try {
+      const server = new URL(status.localRelayServer);
+      if (!["https:", "http:"].includes(server.protocol) || server.username || server.password) {
+        throw new Error("请检查团队中转站地址");
+      }
+      const token = state.settings?.relayToken?.trim();
+      if (!token) throw new Error("请先保存团队 Token");
+      server.pathname = server.pathname.replace(/\/+$/, "") + "/starlink/";
+      server.search = "";
+      // URL 片段不会发往 HTTP 日志，登录页消费后立即移除。
+      const url = server.href.split("#")[0];
+      const dataUrl = await QRCode.toDataURL(url + "#token=" + encodeURIComponent(token), {
+        width: 280, margin: 3, errorCorrectionLevel: "M",
+      });
+      setRemoteQr({ url, dataUrl, starlink: true });
+    } catch (error) {
+      await message(String(error), { title: "无法生成 Starlink 二维码", kind: "error" });
     }
   };
 
@@ -4619,10 +4644,12 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           <Show when={tab() === "starlink"}>
             <section class="settings-group">
               <h3 class="settings-group-title">连接目标机</h3>
+              <Show when={!isWebStarlinkMode()}>
               <p class="settings-group-desc">
                 用本机前端操作另一台 Nova：填对方机器的团队 Token，验证通过后整个界面（会话、文件、终端、设置）都改为操作对方后端。断开后回到本机。
               </p>
 
+              </Show>
               <Show when={starlinkStatus().active}>
                 <div class="starlink-card on">
                   <div class="starlink-card-head">
@@ -4646,6 +4673,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </div>
               </Show>
 
+              <Show when={!isWebStarlinkMode()}>
               <div class="field">
                 <span class="field-label">中转站地址</span>
                 <input
@@ -4686,9 +4714,11 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </button>
                 <Show when={slNotice()}><span class="field-hint" style={{ margin: 0 }}>{slNotice()}</span></Show>
               </div>
+              </Show>
               <Show when={slError()}><p class="starlink-error">{slError()}</p></Show>
             </section>
 
+            <Show when={!isWebStarlinkMode()}>
             <section class="settings-group">
               <h3 class="settings-group-title">本机 Starlink 服务</h3>
               <p class="settings-group-desc">
@@ -4702,7 +4732,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                       checked={starlinkStatus().host.enabled}
                       onChange={(e) => void toggleHostEnabled(e.currentTarget.checked)}
                     />
-                    <span>允许其他 Nova 通过 Starlink 连接本机</span>
+                    <span>允许其他 Nova 或手机浏览器通过 Starlink 连接本机</span>
                   </label>
                   <span class="starlink-card-sub">
                     {(() => {
@@ -4720,8 +4750,17 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                   <br />
                   开关即时保存并立即生效，不需重启；关闭会断掉现有接入。
                 </span>
+                <Show when={!starlinkStatus().active}>
+                  <div>
+                    <button type="button" class="btn secondary small"
+                      disabled={!starlinkStatus().host.connected || !starlinkStatus().host.enabled}
+                      onClick={() => void openStarlinkQr()}>手机扫码接入</button>
+                    <p class="field-hint">需要中转站支持 Starlink Web。二维码包含团队凭据，请仅使用自己的设备扫描。</p>
+                  </div>
+                </Show>
               </div>
             </section>
+            </Show>
           </Show>
 
           {/* ===== Worktree ===== */}
@@ -5194,14 +5233,14 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           <div class="modal-backdrop remote-qr-backdrop" onClick={() => setRemoteQr(null)}>
             <div class="modal remote-qr-modal" onClick={(event) => event.stopPropagation()}>
               <div class="modal-head">
-                <span>远控二维码</span>
+                <span>{qr().starlink ? "Starlink 手机接入" : "远控二维码"}</span>
                 <button class="icon-btn" onClick={() => setRemoteQr(null)}>
                   <IconX size={16} />
                 </button>
               </div>
               <div class="modal-body remote-qr-body">
                 <img src={qr().dataUrl} alt="远控二维码" />
-                <span class="field-hint">使用手机扫码打开中转站远控页面。</span>
+                <span class="field-hint">{qr().starlink ? "请勿分享二维码。若未自动登录，请在手机上输入团队 Token。" : "使用手机扫码打开中转站远控页面。"}</span>
                 <code class="remote-qr-url">{qr().url}</code>
               </div>
             </div>

@@ -1,0 +1,19 @@
+{
+  "name": "Nova Starlink",
+  "short_name": "Nova",
+  "description": "通过 Starlink 在手机或浏览器上直接操控目标机 Nova",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#12151b",
+  "theme_color": "#12151b",
+  "icons": [
+    {
+      "src": "./app-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -115,6 +115,7 @@ pub struct AppState {
     pub active_thread: Mutex<Option<String>>,
     /// 分屏中所有当前可见的会话 id 集合（含焦点列），用于并发推送实时流式更新。
     pub visible_threads: Mutex<HashSet<String>>,
+    starlink_host: Arc<starlink::StarlinkHost>,
     /// 后端可用性检测结果（agent_kind → 是否可用）。
     pub backend_availability: Mutex<HashMap<String, bool>>,
     /// 编辑历史消息后正在后台 restore/fork、等待自动重发的会话。
@@ -134,6 +135,7 @@ impl AppState {
             return true;
         }
         self.visible_threads.lock().unwrap().contains(thread_id)
+            || self.starlink_host.is_thread_active_on_any_client(thread_id)
     }
 
     /// 某后端在设置里是否启用（关闭的后端不参与标题/分享等自动路由）。
@@ -5926,6 +5928,7 @@ pub fn run() {
                 last_activity_ms: Mutex::new(now_ms()),
                 active_thread: Mutex::new(None),
                 visible_threads: Mutex::new(HashSet::new()),
+                starlink_host: app.state::<starlink::StarlinkState>().host.clone(),
                 backend_availability: Mutex::new(HashMap::new()),
                 pending_prompt_restores: Mutex::new(HashSet::new()),
                 time_machine_lock: Mutex::new(()),

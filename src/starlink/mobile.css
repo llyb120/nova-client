@@ -1,0 +1,315 @@
+/* 输入区附件按钮（移动端/桌面端通用） */
+.composer-btn.attach {
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+}
+.composer-btn.attach:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+/* Web Starlink 统一样式弹框（confirm / ask / message） */
+.web-dialog-backdrop { z-index: 160; }
+.web-dialog-modal { width: 420px; max-width: calc(100vw - 32px); }
+.web-dialog-text {
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.web-dialog-modal.tone-error .modal-head { color: var(--red); }
+.web-dialog-modal.tone-warning .modal-head { color: var(--yellow); }
+
+/* 纯浏览器 Web Starlink 外壳：隐藏桌面原生窗口三键 */
+:root[data-web="1"] .titlebar-window-controls {
+  display: none;
+}
+
+/* 首页：移动端允许纵向滚动、紧凑卡片与 16px 防缩放输入框 */
+:root[data-mobile="1"] .home {
+  padding: 16px 12px calc(16px + env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  align-items: flex-start;
+}
+:root[data-mobile="1"] .home-center {
+  gap: 14px;
+  margin: 0 auto;
+  min-height: auto;
+}
+:root[data-mobile="1"] .home-eyebrow {
+  font-size: 10.5px;
+}
+:root[data-mobile="1"] .home-title {
+  font-size: 22px;
+}
+:root[data-mobile="1"] .home-description {
+  font-size: 13px;
+}
+:root[data-mobile="1"] .home-composer {
+  padding: 12px 12px 8px;
+  border-radius: 16px;
+}
+:root[data-mobile="1"] .home-composer .composer-input {
+  font-size: 16px;
+  min-height: 76px;
+  max-height: 32vh;
+}
+:root[data-mobile="1"] .recent {
+  overflow: visible;
+}
+:root[data-mobile="1"] .recent-grid {
+  grid-template-columns: 1fr;
+}
+
+:root[data-mobile="1"] .chat-foot {
+  padding: 6px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+  max-width: 100%;
+}
+:root[data-mobile="1"] .composer {
+  border-radius: 16px;
+  padding: 10px 12px 8px;
+}
+:root[data-mobile="1"] .composer .composer-input {
+  font-size: 16px;
+  min-height: 44px;
+  max-height: 30vh;
+}
+:root[data-mobile="1"] .composer-bar {
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 38px;
+}
+:root[data-mobile="1"] .composer-btn {
+  width: 36px;
+  height: 36px;
+}
+:root[data-mobile="1"] .composer-stop-slot {
+  width: 36px;
+  height: 36px;
+}
+:root[data-mobile="1"] .composer-run-stats {
+  order: 3;
+  flex-basis: 100%;
+  font-size: 11px;
+}
+:root[data-mobile="1"] .app-toast {
+  left: 12px !important;
+  right: 12px;
+  max-width: calc(100vw - 24px);
+}
+
+/* 弹窗与设置页：移动端铺满视口、页签单行横滑 */
+:root[data-mobile="1"] .modal-backdrop {
+  padding: 0;
+  align-items: stretch;
+  justify-content: stretch;
+}
+:root[data-mobile="1"] .modal:not(.web-dialog-modal) {
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: var(--app-height, 100dvh);
+  max-height: var(--app-height, 100dvh);
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+:root[data-mobile="1"] .modal:not(.web-dialog-modal) > .modal-head {
+  padding: calc(12px + env(safe-area-inset-top, 0px)) 16px 12px;
+}
+:root[data-mobile="1"] .modal:not(.web-dialog-modal) > .modal-body {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 16px 20px;
+}
+:root[data-mobile="1"] .modal:not(.web-dialog-modal) > .modal-foot {
+  padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+}
+:root[data-mobile="1"] .web-dialog-backdrop {
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+:root[data-mobile="1"] .settings-modal:has(> .settings-tabs) {
+  display: flex;
+  flex-direction: column;
+}
+:root[data-mobile="1"] .settings-tabs {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 8px 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+:root[data-mobile="1"] .settings-tabs::-webkit-scrollbar { display: none; }
+:root[data-mobile="1"] .settings-tab-group { display: none; }
+:root[data-mobile="1"] .settings-tab {
+  white-space: nowrap;
+  padding: 0 12px;
+  height: 34px;
+}
+:root[data-mobile="1"] .settings-tab.active::before {
+  left: 10px;
+  right: 10px;
+  top: auto;
+  bottom: 2px;
+  width: auto;
+  height: 2.5px;
+}
+:root[data-mobile="1"] .settings-group {
+  padding: 14px;
+  gap: 14px;
+}
+:root[data-mobile="1"] .settings-modal .field-input,
+:root[data-mobile="1"] .remote-dir-bar > .field-input,
+:root[data-mobile="1"] .session-search-input input {
+  font-size: 16px;
+}
+:root[data-mobile="1"] .remote-dir-list {
+  flex: 1;
+  max-height: none;
+}
+:root[data-mobile="1"] .remote-dir-row {
+  min-height: 42px;
+  padding: 8px 10px;
+}
+:root[data-mobile="1"] .remote-dir-enter {
+  height: 30px;
+  padding: 0 12px;
+}
+
+/* 下拉菜单与浮层不溢出窄屏 */
+:root[data-mobile="1"] .sel-menu,
+:root[data-mobile="1"] .slash-menu,
+:root[data-mobile="1"] .ctx-menu,
+:root[data-mobile="1"] .chat-action-list {
+  max-width: calc(100vw - 16px);
+}
+:root[data-mobile="1"] .sel-menu {
+  max-height: 55vh;
+}
+:root[data-mobile="1"] .perm-card {
+  padding: 12px;
+}
+:root[data-mobile="1"] .perm-actions {
+  flex-wrap: wrap;
+}
+:root[data-mobile="1"] .perm-btn {
+  min-height: 36px;
+}
+
+/* 复用桌面版的会话管理器、分屏和右栏。手机只展示焦点列，横向扩展时恢复原布局。 */
+:root[data-mobile] body, :root[data-mobile] #root, :root[data-mobile] .app {
+  height: var(--app-height, 100dvh);
+  min-height: 0;
+  max-height: var(--app-height, 100dvh);
+  min-width: 0;
+}
+:root[data-mobile] #root { position: fixed; inset: var(--app-top, 0px) 0 auto; }
+:root[data-mobile] .app { padding-inline: env(safe-area-inset-left) env(safe-area-inset-right); }
+:root[data-mobile] .app-workbench { height: auto; }
+.mobile-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  background: color-mix(in srgb, var(--bg-panel) 92%, transparent);
+  border-bottom: 1px solid var(--border);
+  padding: calc(4px + env(safe-area-inset-top)) 6px 4px;
+  position: relative;
+  z-index: 33;
+}
+.mobile-bar button, .mobile-host, .mobile-scrim {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text);
+  background: none;
+  border: none;
+  border-radius: 10px;
+  min-width: 42px;
+  min-height: 42px;
+  font-size: 14px;
+}
+.mobile-bar button:active, .mobile-host:active { background: var(--bg-hover); }
+.mobile-bar .mobile-current {
+  flex: 1;
+  min-width: 0;
+  align-items: flex-start;
+  flex-direction: column;
+  padding-inline: 6px;
+  gap: 3px;
+}
+.mobile-current strong, .mobile-host span, .mobile-current small {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mobile-current small, .mobile-host small { display: block; font-size: 11px; color: var(--text-muted); }
+.mobile-current i { margin-right: 5px; }
+.mobile-host { width: 100%; justify-content: flex-start; gap: 10px; text-align: left; padding: 14px; }
+.mobile-host small { margin-top: 4px; }
+.mobile-scrim { position: absolute; inset: 0; background: #0007; z-index: 60; border-radius: 0; }
+:root[data-mobile] .app-left-shell { display: none; }
+:root[data-mobile] .app-left-shell.mobile-open {
+  display: flex;
+  position: absolute;
+  z-index: 61;
+  inset: 0 auto 0 0;
+  width: min(78vw, 288px);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-lg);
+  padding: 4px 10px calc(10px + env(safe-area-inset-bottom));
+  overflow: auto;
+}
+:root[data-mobile] .app-left-shell > .titlebar-side,
+:root[data-mobile] .app-fullview-column > .pane-titlebar,
+:root[data-mobile] .pane-column:not(.is-focused),
+:root[data-mobile] .pane-column-resizer,
+:root[data-mobile] .global-right-dock-resizer,
+:root[data-mobile] :is(.starlink-pill,.starlink-pill-off,.session-tabs-tools,.session-tabs-new,.session-tabs-scroll-btn),
+:root[data-mobile] .session-search-kbd-hint,
+:root[data-mobile] .terminal-composer-hint { display: none; }
+:root[data-mobile] :is(.app-left-shell > .sidebar-shell, .sidebar-rail, .sidebar-rail-group) {
+  display: flex; flex: none; flex-direction: column; width: 100%; height: auto; border: none; background: transparent;
+}
+:root[data-mobile] .sidebar-rail .rail-btn {
+  display: flex; gap: 14px; width: 100%; height: 46px; justify-content: flex-start; padding: 0 14px;
+}
+:root[data-mobile] .sidebar-rail .rail-btn::after { content: attr(aria-label); font-size: 14px; }
+:root[data-mobile] .sidebar-rail-divider { width: 92%; }
+:root[data-mobile] .pane-titlebar { height: 38px; }
+:root[data-mobile] .session-tab-strip { overflow-x: auto; scrollbar-width: none; }
+:root[data-mobile] .session-tab { min-width: 110px; max-width: 210px; }
+:root[data-mobile] .session-tab-close { opacity: 1; }
+:root[data-mobile] .global-right-dock {
+  position: absolute; inset: 0; z-index: 48; width: 100% !important; max-width: 100%; min-width: 0;
+  background: var(--bg); padding-bottom: env(safe-area-inset-bottom);
+}
+:root[data-mobile] .global-right-dock-header { justify-content: space-between; }
+:root[data-mobile] .dock-header-controls { flex: none; }
+:root[data-mobile] .session-search-modal { padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom); }
+:root[data-mobile] .session-manager-tabs { flex-wrap: nowrap; overflow-x: auto; }
+:root[data-mobile] :is(.session-manager-tab,.settings-tab) { flex: none; width: auto; }
+:root[data-mobile] .session-manager-row { flex-wrap: wrap; gap: 6px; }
+:root[data-mobile] .session-manager-actions { opacity: 1; width: 100%; justify-content: flex-end; }
+:root[data-mobile] .session-manager-act { width: 38px; height: 32px; }
+:root[data-mobile] .settings-modal .settings-tabs { width: 100%; }
+:root[data-mobile] .settings-group { overflow-wrap: anywhere; min-width: 0; }
+:root[data-mobile] .settings-modal :is(.field-row,.starlink-card-head,.backend-row,.modal-foot) { flex-wrap: wrap; }
+:root[data-mobile] .composer-bar > * { max-width: 100%; }
+:root[data-mobile] .composer-actions { margin-left: auto; }
+:root[data-mobile] .terminal-pip-expanded-backdrop { padding: 0; }
+:root[data-mobile] .terminal-pip-expanded-dialog { border-radius: 0; }
+:root[data-mobile] .terminal-pip-expanded-dialog .terminal-mobile-keys { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
+:root[data-mobile] :is(.terminal-composer textarea, .composer-input, .sl-connect-input) { font-size: 16px; }

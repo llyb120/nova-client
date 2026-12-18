@@ -6,6 +6,11 @@ on:
     branches: [develop]
     paths:
       - 'src/App.tsx'
+      - 'src/starlink/**'
+      - 'scripts/starlink-web*.mjs'
+      - 'scripts/responsive-mobile.test.mjs'
+      - 'src/responsive.ts'
+      - 'public/starlink-sw.js'
       - 'src/workspaceLayout.ts'
       - 'src/terminalSessions.ts'
       - 'src/components/*Terminal*'
@@ -51,6 +56,7 @@ jobs:
       - run: npm run test:terminal
       - run: node scripts/workspace-panel.test.mjs
       - run: npm run build
+      - run: npm run test:starlink-web
       - uses: actions/upload-artifact@v4
         if: always()
         with:
