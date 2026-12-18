@@ -3,16 +3,20 @@
  *   - 优先使用 Service Worker 拦截 `./__starlink-asset/<encodedPath>`，直接复用现有 Starlink WS `asset` 帧返回图片响应；
  *   - 在不支持 SW 的环境（如局域网明文 HTTP 或首次加载未接管前）自动通过 DOM 图片失败/变更监听无缝回落为 Blob URL 缓存。
  */
+import { publicStarlink } from "./env";
 import { webStarlinkClient } from "./webClient";
 
 const ASSET_MARKER = "__starlink-asset/";
+// A file-backed sandbox has no HTTP base URL. Never request a private path
+// from the network while the authenticated image bridge prepares the Blob.
+const PLACEHOLDER = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=#";
 const MAX_BLOB_CACHE = 128;
 
 const blobUrlCache = new Map<string, string>();
 const inflightBlob = new Map<string, Promise<string>>();
 
 export function extractStarlinkAssetPath(src: string): string | null {
-  if (!src.startsWith("./" + ASSET_MARKER)) return null;
+  if (!src.startsWith("./" + ASSET_MARKER) && !src.startsWith(PLACEHOLDER + ASSET_MARKER)) return null;
   const idx = src.indexOf(ASSET_MARKER);
   if (idx < 0) return null;
   const encoded = src.slice(idx + ASSET_MARKER.length).split(/[?#]/)[0];
@@ -29,7 +33,7 @@ export function webConvertFileSrc(filePath: string): string {
   if (/^(?:data:|blob:|https?:)/i.test(filePath)) return filePath;
   const cached = blobUrlCache.get(filePath);
   if (cached) return cached;
-  return `./${ASSET_MARKER}${encodeURIComponent(filePath)}`;
+  return `${publicStarlink() ? PLACEHOLDER : "./"}${ASSET_MARKER}${encodeURIComponent(filePath)}`;
 }
 
 export function resolveWebAssetBlobUrl(filePath: string): Promise<string> {
@@ -109,8 +113,9 @@ export function installWebAssetBridge(): void {
   installed = true;
 
   // 1) 注册轻量 Service Worker（HTTPS / localhost 下生效），直接拦截 __starlink-asset/
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.addEventListener("message", (event) => {
+  const sw = !publicStarlink() && "serviceWorker" in navigator ? navigator.serviceWorker : undefined;
+  if (sw) {
+    sw.addEventListener("message", (event) => {
       const data = event.data as { type?: string; path?: string } | null;
       const port = event.ports?.[0];
       if (!data || data.type !== "starlink:asset" || typeof data.path !== "string" || !port) return;
@@ -125,7 +130,7 @@ export function installWebAssetBridge(): void {
           port.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
         });
     });
-    void navigator.serviceWorker.register("./starlink-sw.js").catch(() => {
+    void sw.register("./starlink-sw.js").catch(() => {
       // 局域网明文 HTTP 或开发环境未启用 SW 时自动走下方 Blob 回落，无需报错。
     });
   }
@@ -151,7 +156,7 @@ export function installWebAssetBridge(): void {
       }
     });
     const startObserve = () => {
-      if (navigator.serviceWorker?.controller) return;
+      if (sw?.controller) return;
       if (!document.body) return;
       observer.observe(document.body, {
         childList: true,
@@ -161,8 +166,8 @@ export function installWebAssetBridge(): void {
       });
       scanImages(document.body);
     };
-    navigator.serviceWorker?.addEventListener("controllerchange", () => {
-      if (navigator.serviceWorker.controller) observer.disconnect();
+    sw?.addEventListener("controllerchange", () => {
+      if (sw.controller) observer.disconnect();
       else startObserve();
     });
     if (document.body) startObserve();

@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob: 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src ws: blob:; img-src data: blob:; font-src data: blob:; frame-src 'self' about:; worker-src blob:; form-action 'none'; base-uri 'none'">
+<title>Nova · Starlink</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0b1421;color:#ecf3fe;font:16px system-ui,sans-serif}
+main{width:min(400px,100%);padding:24px}h1{font-size:26px;letter-spacing:-.6px;margin:12px 0}small{letter-spacing:3px;color:#9ecbff}
+p{font-size:14px;color:#a7bad3;line-height:1.65}label{display:block;margin:20px 0 8px;font-size:14px}
+input,button{appearance:none;width:100%;border:1px solid #394a60;background:#131f30;color:inherit;font:inherit;border-radius:12px;padding:12px}
+button{margin-top:22px;background:#aed4ff;color:#112135;font-weight:600;cursor:pointer}input:focus-visible,button:focus-visible{outline:2px solid #afdbff}
+#status{min-height:24px;color:#ffd79d}iframe{position:fixed;inset:0;width:100%;height:100%;border:0;background:#0b1421}
+</style>
+</head>
+<body>
+<main>
+<small>NOVA / STARLINK</small>
+<h1>连接电脑</h1>
+<p>使用保存在本机的入口。公网通信加密到中转站，配对码只在本页使用。</p>
+<form autocomplete="off" hidden>
+<label for="server">公网 HTTP 地址</label>
+<input id="server" required type="url" placeholder="http://公网地址:8321" autocapitalize="none" spellcheck="false">
+<label for="code">长期配对码</label>
+<input id="code" required type="password" placeholder="sl1_…" autocomplete="off" autocapitalize="none" spellcheck="false">
+<button id="connect" type="submit">连接</button>
+</form>
+<p id="status" role="status">请在支持脚本的浏览器中单独打开本地文件。</p>
+</main>
+<script>
+"use strict";
+const protocol = "nova.starlink.public.v1";
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const main = document.querySelector("main");
+const form = document.querySelector("form");
+const statusLine = document.querySelector("#status");
+const codeInput = document.querySelector("#code");
+const connect = document.querySelector("#connect");
+// Origin "null" also occurs on arbitrary sandboxed web pages. Require the
+// separately distributed, top-level local file before showing any input.
+const localEntry = location.protocol === "file:" && !location.host && window.top === window && !window.opener && !location.search && !location.hash;
+if (localEntry && crypto.subtle && window.DecompressionStream) {
+  form.hidden = false;
+  statusLine.textContent = "";
+} else {
+  statusLine.textContent = "请用支持 Web Crypto 和 gzip 解压的浏览器单独打开本地文件。不要在网页或预览窗口输入配对码。";
+}
+const join = (...parts) => {
+  const result = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
+  let pos = 0;
+  for (const part of parts) { result.set(part, pos); pos += part.length; }
+  return result;
+};
+
+// Same handshake and record format as nova-server/starlink_public.go.
+// No untrusted markup runs here. Each paired application gets a fresh opaque frame.
+async function handshake(code) {
+  const api = crypto.subtle;
+  const p256 = { name: "ECDH", namedCurve: "P-256" };
+  const key = await api.generateKey(p256, false, ["deriveBits"]);
+  const point = new Uint8Array(await api.exportKey("raw", key.publicKey));
+  const psk = await api.importKey("raw", encoder.encode(code), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = async bytes => new Uint8Array(await api.sign("HMAC", psk, bytes));
+  const hello = join(point, await mac(join(encoder.encode(protocol), point)));
+  return { hello, async finish(reply) {
+    if (reply.length !== 82) throw Error();
+    const remote = reply.slice(0, 65);
+    const peer = await api.importKey("raw", remote, p256, false, []);
+    const secret = await api.deriveBits({ name: "ECDH", public: peer }, key.privateKey, 256);
+    const shared = await api.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
+    const salt = await mac(join(hello, remote));
+    async function direction(label, operation) {
+      const info = encoder.encode(protocol + "/" + label);
+      const aes = await api.deriveKey({ name: "HKDF", hash: "SHA-256", salt, info }, shared,
+        { name: "AES-GCM", length: 256 }, false, [operation]);
+      let counter = 0;
+      return async (type, data) => {
+        if (counter >= 0xffffffff) throw Error();
+        const iv = new Uint8Array(12);
+        new DataView(iv.buffer).setUint32(8, counter++);
+        const header = Uint8Array.of(type);
+        const body = new Uint8Array(await api[operation]({ name: "AES-GCM", iv, additionalData: header }, aes, data));
+        return operation === "encrypt" ? join(header, body) : body;
+      };
+    }
+    const send = await direction("browser", "encrypt");
+    const receive = await direction("relay", "decrypt");
+    if (reply[65] !== 4 || (await receive(4, reply.slice(66))).length) throw Error();
+    return { send, receive };
+  } };
+}
+
+// Consistency check on the authenticated first record, before the frame gets
+// a MessagePort. This label is not a substitute for the full pairing secret.
+async function requireTarget(bytes, code) {
+  const ready = JSON.parse(decoder.decode(bytes));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(code)));
+  const expected = Array.from(digest.slice(0, 8), byte => byte.toString(16).padStart(2, "0")).join("");
+  if (ready.op !== "ready" || ready.targetId !== expected || !ready.clientId) throw Error();
+}
+
+let current;
+function reset(message = "") {
+  const old = current;
+  current = undefined;
+  if (old) {
+    old.ws.onmessage = old.ws.onopen = old.ws.onclose = null;
+    clearTimeout(old.timer);
+    old.ws.close();
+    old.port?.close();
+    old.frame?.remove();
+  }
+  main.hidden = false;
+  codeInput.value = "";
+  statusLine.textContent = message;
+  connect.textContent = "连接";
+}
+
+function start(server, code, retry = 0) {
+  reset();
+  statusLine.textContent = retry ? "连接中断，正在恢复…" : "正在验证连接…";
+  connect.textContent = "取消连接";
+  const ws = new WebSocket(server.replace(/^http:/, "ws:") + "/v2/starlink/public", protocol);
+  const session = current = { ws };
+  const active = () => current === session;
+  const stop = () => { if (active()) reset("连接未通过验证，请检查目标机、地址和配对码。"); };
+  ws.binaryType = "arraybuffer";
+  session.timer = setTimeout(stop, 15000);
+  let pending, channel, incoming = Promise.resolve(), outgoing = Promise.resolve();
+  function send(kind, bytes) {
+    outgoing = outgoing.then(async () => {
+      if (!active() || ws.readyState !== 1) return;
+      const record = await channel.send(kind, bytes);
+      if (active() && ws.readyState === 1) ws.send(record);
+    }).catch(stop);
+  }
+  ws.onopen = async () => {
+    try {
+      if (ws.protocol !== protocol) throw Error();
+      pending = await handshake(code);
+      if (active()) ws.send(pending.hello);
+    } catch { stop(); }
+  };
+  ws.onmessage = event => {
+    incoming = incoming.then(async () => {
+      if (!active()) return;
+      if (!(event.data instanceof ArrayBuffer) || event.data.byteLength > 33554449) throw Error();
+      const record = new Uint8Array(event.data);
+      if (!channel) {
+        channel = await pending.finish(record);
+        pending = undefined;
+        send(4, new Uint8Array());
+        return;
+      }
+      const kind = record[0];
+      const bytes = await channel.receive(kind, record.subarray(1));
+      if (!active() || kind < 1 || kind > 3) throw Error();
+      if (!session.port) {
+        if (kind !== 1) throw Error();
+        await requireTarget(bytes, code);
+        if (!active() || ws.readyState !== WebSocket.OPEN) return;
+        clearTimeout(session.timer);
+        session.timer = setTimeout(stop, 60000);
+        statusLine.textContent = "正在加载目标机的网页…";
+        const ports = new MessageChannel();
+        const port = session.port = ports.port1;
+        const frame = session.frame = document.createElement("iframe");
+        frame.title = "Starlink";
+        frame.sandbox = "allow-scripts allow-downloads allow-forms";
+        frame.referrerPolicy = "no-referrer";
+        frame.hidden = true;
+        frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; script-src &#39;unsafe-inline&#39; blob: &#39;wasm-unsafe-eval&#39;; style-src &#39;unsafe-inline&#39;; connect-src blob:; img-src blob: data:; font-src blob: data:; worker-src blob:; base-uri &#39;none&#39;; form-action &#39;none&#39;"><div id="root"></div><script>(' + isolatedApp.toString() + ')()<\/script>';
+        frame.addEventListener("load", () => {
+          if (active()) frame.contentWindow.postMessage({ server }, "*", [ports.port2]);
+        }, { once: true });
+        port.onmessage = ({data}) => {
+          if (!active()) return;
+          if (data === "logout") return reset();
+          if (data === "error") return reset("无法加载应用，请检查目标机版本后重试。");
+          if (data === "mounted") {
+            clearTimeout(session.timer);
+            main.hidden = true;
+            frame.hidden = false;
+            statusLine.textContent = "";
+            retry = 0;
+          } else if ([1,2,3].includes(data.kind) && data.bytes instanceof Uint8Array && data.bytes.length <= 33554432) {
+            send(data.kind, data.bytes);
+          }
+        };
+        document.body.append(frame);
+      }
+      session.port.postMessage({ kind, bytes }, [bytes.buffer]);
+    }).catch(stop);
+  };
+  ws.onclose = () => {
+    if (!active()) return;
+    if ((!session.port && !retry) || retry >= 3) return stop();
+    clearTimeout(session.timer);
+    session.port?.close();
+    session.frame?.remove();
+    main.hidden = false;
+    statusLine.textContent = "连接中断，正在恢复…";
+    // Start a new authenticated session. Never replay operations from the old connection.
+    session.timer = setTimeout(() => { if (active()) start(server, code, retry + 1); }, 1000 * (retry + 1));
+  };
+}
+
+form.onsubmit = event => {
+  event.preventDefault();
+  if (current) return reset();
+  try {
+    const address = new URL(document.querySelector("#server").value.trim());
+    if (!localEntry || form.hidden || address.protocol !== "http:" || address.username || address.password ||
+        address.search || address.hash || !["/", "/starlink/"].includes(address.pathname)) throw Error();
+    const raw = codeInput.value.trim();
+    const code = raw.startsWith("sl1_") ? raw : new URLSearchParams(new URL(raw).hash.slice(1)).get("token");
+    if (!/^sl1_[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}$/.test(code || "")) {
+      return reset("请使用 Nova 自动生成的完整长期配对码。");
+    }
+    start(address.origin, code);
+  } catch { reset("请用支持 Web Crypto 的浏览器打开本地文件，填写 HTTP 地址和完整配对码。"); }
+};
+connect.onclick = e => { if (current) { e.preventDefault(); reset(); } };
+window.addEventListener("pagehide", () => reset());
+
+// Only this function and a dedicated MessagePort enter the opaque sandbox.
+// It never receives the pairing code, keys, another Host's storage, or a network capability.
+function isolatedApp() {
+  window.addEventListener("message", async event => {
+    if (event.source !== parent || !event.ports[0]) return;
+    const port = event.ports[0];
+    const encode = new TextEncoder();
+    const decode = new TextDecoder();
+    function storage() {
+      const map = new Map();
+      return { get length() { return map.size; }, clear: () => map.clear(),
+        getItem: key => map.get(String(key)) ?? null, key: i => [...map.keys()][i] ?? null,
+        setItem: (k,v) => map.set(String(k),String(v)), removeItem: k => map.delete(String(k)) };
+    }
+    for (const name of ["localStorage","sessionStorage"]) Object.defineProperty(window,name,{value:storage()});
+    let socket, nextID = 1;
+    const events = [], pending = new Map(), waiting = [];
+    const send = (kind, bytes) => port.postMessage({ kind, bytes });
+    function pump() {
+      while (pending.size < 6 && waiting.length) {
+        const item = waiting.shift(), id = nextID++;
+        pending.set(id, item);
+        const name = encode.encode(item.name);
+        const bytes = new Uint8Array(4 + name.length);
+        new DataView(bytes.buffer).setUint32(0,id);
+        bytes.set(name,4);
+        send(3,bytes);
+      }
+    }
+    const request = name => new Promise((resolve,reject) => { waiting.push({ name,resolve,reject }); pump(); });
+    port.onmessage = async ({data: {kind,bytes}}) => {
+      if (kind !== 3) {
+        const msg = { data: kind === 1 ? decode.decode(bytes) : bytes.buffer };
+        if (socket) socket.onmessage?.(msg);
+        else events.push(msg);
+        return;
+      }
+      const id = new DataView(bytes.buffer).getUint32(0), task = pending.get(id);
+      if (!task) return;
+      pending.delete(id);
+      pump();
+      try {
+        if (!bytes[4]) throw Error("missing " + task.name);
+        const body = bytes.subarray(5);
+        if (bytes[4] === 2) {
+          const stream = new Blob([body]).stream().pipeThrough(new DecompressionStream("gzip"));
+          task.resolve(new Uint8Array(await new Response(stream).arrayBuffer()));
+        } else task.resolve(body);
+      } catch (e) { task.reject(e); }
+    };
+    window.__novaPublic = {
+      server: event.data.server,
+      disconnect: () => port.postMessage("logout"),
+      icon: () => {
+        if (!files.has("app-icon.png")) {
+          files.set("app-icon.png",request("app-icon.png").then(bytes => blob(bytes,"image/png")));
+        }
+        return files.get("app-icon.png");
+      },
+      open() {
+        socket = { readyState: 1, close: () => port.postMessage("logout"), send(data) {
+          if (typeof data === "string") send(1,encode.encode(data));
+          else send(2, data instanceof Uint8Array ? data : new Uint8Array(data));
+        } };
+        queueMicrotask(() => { for (const msg of events.splice(0)) socket.onmessage(msg); });
+        return socket;
+      },
+    };
+
+    // Keep Vite's lazy imports. Blob modules cannot resolve relative URLs,
+    // so link static dependencies before importing each requested chunk.
+    const modules = new Map(), files = new Map(), sheets = new Map();
+    const blob = (data,type) => URL.createObjectURL(new Blob([data],{type}));
+    const text = async name => decode.decode(await request("assets/" + name));
+    function file(name) {
+      if (!files.has(name)) {
+        const ext = name.split(".").pop();
+        const mime = { js: "text/javascript", woff: "font/woff", woff2: "font/woff2" }[ext] || "image/" + ext;
+        files.set(name,request("assets/" + name).then(bytes => blob(bytes,mime)));
+      }
+      return files.get(name);
+    }
+    // Images constructed by theme code are resolved only when the theme uses them.
+    const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+    const sources = new WeakMap();
+    Object.defineProperty(HTMLImageElement.prototype,"src",{ ...src, set(value) {
+      sources.set(this,value);
+      if (typeof value !== "string" || !value.startsWith("nova-image:")) return src.set.call(this,value);
+      file(value.slice(11)).then(url => {
+        if (sources.get(this) === value) src.set.call(this,url);
+      }).catch(() => this.dispatchEvent(new Event("error")));
+    } });
+    const styles = [];
+    const cssPlaceholder = name => "var(--nova-" + name.replaceAll(".", "-") + ",none)";
+    function refreshStyles() {
+      const theme = document.documentElement.dataset.theme;
+      if (!theme) return;
+      for (const item of styles) {
+        for (const name of item.assets) {
+          const backdrop = name.match(/^(.+)-backdrop-/);
+          if (backdrop && backdrop[1] !== theme) continue;
+          if (item.name.startsWith("CodexQuotaBadge-") && !theme.startsWith("steins-")) continue;
+          if (item.name.startsWith("app-") && name.startsWith("engineering-sketch-") && theme !== "ink-light") continue;
+          if (/-(cyrillic|vietnamese|greek|latin-ext)/.test(name)) continue;
+          item.assets.delete(name);
+          file(name).then(url => {
+            item.node.textContent = item.node.textContent.replaceAll(cssPlaceholder(name), 'url("' + url + '")');
+          }).catch(() => {});
+        }
+      }
+    }
+    new MutationObserver(refreshStyles).observe(document.documentElement,{attributes:true,attributeFilter:["data-theme"]});
+    async function loadCSS(name) {
+      const node = document.createElement("style");
+      document.head.append(node);
+      const assets = new Set();
+      node.textContent = (await text(name)).replace(/url\(\.\/([\w.-]+)\)/g,(_,path) => {
+        assets.add(path);
+        return cssPlaceholder(path);
+      });
+      styles.push({node,assets,name});
+      refreshStyles();
+    }
+    window.novaPreload = async (load, dependencies = []) => {
+      const styles = [];
+      for (const dep of dependencies) {
+        const name = dep.slice(2);
+        if (name.endsWith(".css")) {
+          if (!sheets.has(name)) sheets.set(name,loadCSS(name));
+          styles.push(sheets.get(name));
+        } else if (name.endsWith(".js")) link(name).catch(() => {});
+      }
+      await Promise.all(styles);
+      return load();
+    };
+    async function moduleURL(name) {
+      let source = await text(name);
+      if (name.startsWith("preload-helper-")) {
+        const exported = source.match(/export\s*\{\s*\w+\s+as\s+(\w+)\s*\}/);
+        if (!exported) throw Error("unsupported preload helper");
+        source = "const preload=globalThis.novaPreload;export {preload as " + exported[1] + "};";
+      }
+      const relative = /(\bfrom|\bimport)\s*["'\x60]\.\/([\w.-]+\.js)["'\x60]/g;
+      const deps = new Map();
+      await Promise.all(Array.from(source.matchAll(relative), async ([,,dep]) => deps.set(dep,await link(dep))));
+      source = source.replace(relative,(_,prefix,dep) => prefix + JSON.stringify(deps.get(dep)))
+        .replace(/\bimport\(\s*["'\x60]\.\/([\w.-]+\.js)["'\x60]\s*\)/g,(_,dep) => "globalThis.novaImport(" + JSON.stringify(dep) + ")");
+      const resources = /new URL\(["'\x60]([\w.-]+)["'\x60],import\.meta\.url\)\.href/g;
+      const urls = new Map();
+      await Promise.all(Array.from(source.matchAll(resources),async ([,dep]) => {
+        const lazy = name.startsWith("App-") && dep.endsWith(".webp");
+        urls.set(dep,lazy ? "nova-image:" + dep : await file(dep));
+      }));
+      return blob(source.replace(resources,(_,dep) => JSON.stringify(urls.get(dep))),"text/javascript");
+    }
+    function link(name) {
+      if (!modules.has(name)) modules.set(name,moduleURL(name));
+      return modules.get(name);
+    }
+    window.novaImport = async name => import(await link(name));
+    try {
+      const index = decode.decode(await request("index.html"));
+      const entry = index.match(/<script[^>]+src="\.\/assets\/([\w.-]+\.js)"/);
+      if (!entry) throw Error("missing application");
+      document.documentElement.dataset.web = "1";
+      await window.novaImport(entry[1]);
+      port.postMessage("mounted");
+    } catch (e) {
+      console.error("Starlink application failed",e);
+      port.postMessage("error");
+    }
+  },{once:true});
+}
+</script>
+</body>
+</html>

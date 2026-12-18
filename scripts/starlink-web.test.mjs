@@ -136,6 +136,20 @@ test("deriveWebStarlinkBaseUrl preserves reverse-proxy subpath prefixes", () => 
   );
 });
 
+test("LAN pairing uses the relay entry port and keeps WS on the selected application port", () => {
+  for (const host of ["192.168.8.3", "10.8.0.2", "172.31.0.2", "100.64.1.2"]) {
+    const site = new URL(`http://${host}:8322/sl-lan-8320-8322/starlink/`);
+    assert.ok(envMod.privateStarlinkHttp(site));
+    assert.equal(envMod.pairingEntry(site.href), `http://${host}:8320/starlink/`);
+    const base = envMod.deriveWebStarlinkBaseUrl(site.origin, site.pathname);
+    assert.equal(mod.buildStarlinkClientWsUrl(base), `ws://${host}:8322/sl-lan-8320-8322/v2/starlink/client`);
+  }
+  for (const host of ["example.com", "192.168.1.2.example.com", "172.32.0.2", "100.128.1.2", "203.0.113.3"]) {
+    assert.equal(envMod.privateStarlinkHttp(new URL(`http://${host}:8320`)), false);
+  }
+  assert.equal(envMod.pairingEntry("http://10.0.0.1:8322/sl-lan-8320-8323/starlink/"), null);
+});
+
 test("WebSocket URLs only carry capabilities, and switching returns to the neutral entry", () => {
   assert.equal(mod.normalizeServerUrl("relay.example.com/"), "https://relay.example.com");
   assert.equal(mod.normalizeServerUrl("http://127.0.0.1:8320///"), "http://127.0.0.1:8320");
