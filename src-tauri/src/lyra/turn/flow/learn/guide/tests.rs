@@ -274,3 +274,25 @@ fn prefer_fewer_rounds_without_sacrificing_validation() {
     let note = book.advice(&query).unwrap();
     assert!(note.contains("符号") && note.contains("测试") && !note.contains("构建"));
 }
+
+#[test]
+fn a_busy_book_never_loses_a_previous_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lessons.json");
+    let lesson = || Lesson {
+        at: now_ms(),
+        ..Default::default()
+    };
+    Library::append(&path, lesson()).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(Library::append(&path, lesson()).is_none());
+    assert_eq!(Library::read(&path).unwrap().0.len(), 1);
+    lock.unlock().unwrap();
+    Library::append(&path, lesson()).unwrap();
+    assert_eq!(Library::read(&path).unwrap().0.len(), 2);
+}

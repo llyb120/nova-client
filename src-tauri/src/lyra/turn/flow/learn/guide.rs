@@ -187,7 +187,24 @@ impl Library {
             .truncate(false)
             .open(path.with_extension("lock"))
             .ok()?;
-        lock.try_lock().ok()?;
+        // A child being launched concurrently can inherit an open file
+        // description until exec. Explicitly release the advisory lock, even
+        // on corrupt input, and tolerate short contention between sessions.
+        for attempt in 0..=5 {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if attempt < 5 => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => return None,
+            }
+        }
+        let saved = Self::replace(dir, path, entry);
+        let _ = lock.unlock();
+        saved
+    }
+
+    fn replace(dir: &Path, path: &Path, entry: Lesson) -> Option<()> {
         let mut book = Self::read(path)?;
         book.0.push(entry);
         let remove = book.0.len().saturating_sub(MAX_LESSONS);
@@ -329,12 +346,9 @@ impl Guide {
             .shell
             .as_ref()
             .is_some_and(|cfg| cfg.kind == crate::lyra::prompt::ShellKind::PowerShell);
-        let caps = s
-            .tools
-            .iter()
-            .map(|t| t.name)
-            .filter(|n| !matches!(*n, "flow" | "ctf_flow"))
-            .collect::<BTreeSet<_>>();
+        // An unrelated tool being added, renamed or lazy-loaded should
+        // not invalidate read/search experience. This is not a replay key.
+        let caps = s.tools.iter().any(|t| t.name == "bash");
         let context = json!([
             s.read_only,
             caps,
