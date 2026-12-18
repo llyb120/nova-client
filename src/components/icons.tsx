@@ -1,5 +1,6 @@
 import type { JSX } from "@solidjs/web";
 import type { TerminalMenuMode, ThreadMeta } from "../types";
+import { publicStarlink } from "../starlink/env";
 import { threadCliKind } from "../utils";
 
 type P = { size?: number; class?: string };
@@ -199,11 +200,14 @@ export const IconPaperclip = (p: P) =>
 export const IconBroadcast = (p: P) =>
   svg(<><circle cx="12" cy="12" r="2" /><path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 16.24a6 6 0 0 1 0-8.49M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14" /></>, p);
 // 首页沿用应用图标（指向 public/app-icon.png 28.9KB，避免 Vite 打包根目录 3MB 原图）；标题栏使用独立矢量标记。
-export const IconLogo = (p: P) =>
-  svg(
-    <image href="./app-icon.png" width="24" height="24" />,
-    p,
-  );
+export const IconLogo = (p: P) => {
+  const launcher = publicStarlink();
+  const load = (element: SVGImageElement) => {
+    if (!launcher) element.setAttribute("href", "./app-icon.png");
+    else void launcher.icon().then(url => element.setAttribute("href", url)).catch(() => {});
+  };
+  return svg(<image ref={load} width="24" height="24" />, p);
+};
 export const IconNovaMark = (p: P) =>
   svg(
     <>

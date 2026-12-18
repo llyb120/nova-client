@@ -32,7 +32,7 @@ export function StarlinkConnectScreen() {
       url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/starlink$/, "") + "/starlink/";
       window.location.assign(url.href);
     } catch {
-      setError("请输入 HTTPS 地址或可信私网的 HTTP 地址（含端口）");
+      setError("公网 HTTP 请用本机保存的 Starlink.html。此处可打开可信私网 HTTP 或 HTTPS 入口。");
     }
   };
 

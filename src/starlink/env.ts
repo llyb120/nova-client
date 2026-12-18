@@ -1,3 +1,14 @@
+/** The offline launcher gives a sandbox just one already authenticated transport. */
+export function publicStarlink() {
+  if (typeof window === "undefined" || window.origin !== "null" || window.parent === window) return;
+  return (window as unknown as { __novaPublic?: {
+    server: string;
+    open: () => import("./webClient").WebSocketLike;
+    disconnect: () => void;
+    icon: () => Promise<string>;
+  } }).__novaPublic;
+}
+
 /** Browser environment and relay entry. Older builds saved credentials under this prefix. */
 export const WEB_STORAGE_PREFIX = "__sl_web:";
 const SESSION_KEY = `${WEB_STORAGE_PREFIX}session`;
@@ -86,6 +97,7 @@ export function ensureWebUUID(): void {
 
 /** Host pages never solicit a second machine's code. Switch via the neutral relay. */
 export function pairingEntry(href: string): string | null {
+  if (publicStarlink()) return null;
   const entry = new URL("./", href);
   const lan = entry.pathname.match(/^\/sl-lan-(\d{4,5})-(\d{4,5})\/starlink\/$/);
   if (lan && privateStarlinkHttp(entry) && entry.port === lan[2] && Number(lan[1]) >= 1024 && Number(lan[1]) <= 65535) {

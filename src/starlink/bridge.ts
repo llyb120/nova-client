@@ -12,6 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createSignal } from "solid-js";
 import {
+  publicStarlink,
   clearWebStarlinkSession,
   deriveWebStarlinkBaseUrl,
   ensureWebUUID,
@@ -161,6 +162,12 @@ export async function connectStarlink(server: string, token: string): Promise<St
 
 export async function disconnectStarlink(): Promise<StarlinkStatus> {
   if (isWebStarlinkMode()) {
+    const launcher = publicStarlink();
+    if (launcher) {
+      starlinkReloading = true;
+      launcher.disconnect();
+      return webStarlinkClient.disconnect();
+    }
     if (isCookieAuthWebHost()) {
       const response = await fetch("./logout", { method: "POST", credentials: "same-origin" }).catch(() => null);
       if (!response?.ok) throw new Error("退出失败，请恢复网络后重试，或清除此站点的 Cookie。");
@@ -390,13 +397,14 @@ export async function initStarlinkBridge(): Promise<boolean> {
   if (!isTauriRuntime()) {
     clearWebStarlinkSession();
     scrubLaunchTokenFromUrl();
-    if (!isCookieAuthWebHost()) return false;
+    const launcher = publicStarlink();
+    if (!launcher && !isCookieAuthWebHost()) return false;
     ensureWebUUID();
     installWebAssetBridge();
     webStarlinkClient.onStatusChange((status) => mergeStatus(status));
     webStarlinkClient.onRemoteEvent((entry) => dispatchRemoteEvent(entry));
     try {
-      const status = await webStarlinkClient.connect(deriveWebStarlinkBaseUrl(location.origin, location.pathname));
+      const status = await webStarlinkClient.connect(launcher?.server ?? deriveWebStarlinkBaseUrl(location.origin, location.pathname));
       if (status.targetId) isolateLocalStorage(status.targetId);
       mergeStatus(status);
       return true;

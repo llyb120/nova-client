@@ -2082,6 +2082,19 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       await message("请选中配对码手动复制。", { title: "无法使用剪贴板", kind: "info" });
     }
   };
+  const savePublicLauncher = async () => {
+    if (isWebStarlinkMode() || starlinkStatus().active) return;
+    try {
+      const path = await saveDialog({ defaultPath: "Starlink.html", filters: [{ name: "HTML", extensions: ["html"] }] });
+      if (!path) return;
+      const { default: html } = await import("../starlink/Starlink.html?raw");
+      const bytes = new TextEncoder().encode(html);
+      await invoke("starlink_write_local_file", { path, dataBase64: btoa(String.fromCharCode(...bytes)) });
+    } catch (error) {
+      await message(String(error), { title: "保存浏览器入口失败", kind: "error" });
+    }
+  };
+
   const openStarlinkQr = async (regenerate = false) => {
     // 只使用已保存的本机配置。禁止把目标机的 token 与本机中转地址拼在一起。
     const status = starlinkStatus();
@@ -2093,7 +2106,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       })) return;
       const server = new URL(status.localRelayServer);
       if ((server.protocol !== "https:" && !privateStarlinkHttp(server)) || server.username || server.password) {
-        throw new Error("请使用 HTTPS 或可信私网的 HTTP 地址（含端口）");
+        throw new Error("扫码页仅支持私网、本机或 HTTPS 地址。公网 HTTP 请保存浏览器入口。");
       }
       const token = await getStarlinkPairingCode(regenerate);
       setPairingCopied(false);
@@ -4730,6 +4743,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                       <button type="button" class="btn secondary small"
                         disabled={!starlinkStatus().host.connected || !starlinkStatus().host.enabled}
                         onClick={() => void openStarlinkQr()}>手机扫码接入</button>
+                      <button type="button" class="btn secondary small" onClick={savePublicLauncher}>保存公网浏览器入口</button>
+                      <p class="field-hint">公网 HTTP 需在中转站启用独立加密入口。将 Starlink.html 安全传到手机，在浏览器打开本地文件，填写公网地址和「手机扫码接入」中的配对码。请勿在公网网页中输入配对码。</p>
                       <p class="field-hint">手机和另一台 Nova 共用长期配对码。关闭服务会断开连接，重新生成配对码可撤销全部配对。</p>
                     </div>
                   </Show>

@@ -1911,7 +1911,7 @@ fn starlink_endpoint(server: &str) -> Result<reqwest::Url, String> {
     if url.scheme() == "http" && (local || (private && url.port().unwrap_or(0) >= 1024 && url.path() == "/")) {
         return Ok(url);
     }
-    Err("公网 Starlink 需要 HTTPS。局域网或加密私网请使用 HTTP 私网 IP 和端口。".into())
+    Err("电脑端请使用本机、可信私网或 HTTPS 地址。公网 HTTP 浏览器请用 Starlink.html 连接独立端口。".into())
 }
 
 async fn open_socket(

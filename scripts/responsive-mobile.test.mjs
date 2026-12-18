@@ -232,7 +232,7 @@ const baseUrl = `http://${relayIP}:${relayPort}`;
 const sessionCookie = c => c.name === "starlink_token" || c.name.startsWith("starlink_tokensl-lan-");
 
 // 模拟桌面端 Nova Host 接入纯中转站 `/v2/starlink/host`。
-const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, reject) => {
+const connectHost = (device = "A", code = pairingCode, delayAsset) => new Promise((resolve, reject) => {
   const socket = net.connect({ host: relayIP, port: relayPort });
   const wsKey = crypto.randomBytes(16).toString("base64");
   let headerBuf = Buffer.alloc(0);
@@ -280,7 +280,7 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
             asset.bytes = Buffer.from(asset.bytes.toString().replace("<head>", '<head><meta name="test-host" content="' + device + '">'));
           }
           if (asset) {
-            ws.send({
+            const send = () => ws.send({
               op: "web.asset.res",
               id: frame.id,
               ok: true,
@@ -290,6 +290,9 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
               version: buildVersion,
               dataBase64: asset.bytes.toString("base64"),
             });
+            const delay = delayAsset?.(frame.path);
+            if (delay) void delay.then(() => { if (!socket.destroyed) send(); });
+            else send();
           } else {
             ws.send({
               op: "web.asset.res",
@@ -446,10 +449,14 @@ async function testHostIsolation(context) {
   }
 }
 
+const publicPort = Number(process.env.TEST_PUBLIC_PORT);
+if (process.env.TEST_PUBLIC_PORT) {
+  assert.ok(!relayServer && Number.isInteger(publicPort) && publicPort > 0 && publicPort <= 65535);
+}
 let hostSocket = await connectHost();
 const browser = await chromium.launch({
   headless: true,
-  args: lanIP ? ["--no-proxy-server"] : [],
+  args: publicPort ? ["--no-proxy-server", "--host-resolver-rules=MAP relay.example 127.0.0.1"] : lanIP ? ["--no-proxy-server"] : [],
   executablePath: process.env.TEST_BROWSER || process.env.CHROME_BIN,
   channel: process.env.PLAYWRIGHT_CHANNEL,
 });
@@ -606,6 +613,10 @@ try {
       assert.equal(calls.length, after);
       console.log("PASS logout stops calls and clears cookie");
       await testHostIsolation(context);
+      if (publicPort) {
+        const { testPublic } = await import("./starlink-public.test.mjs");
+        await testPublic(browser, publicPort, connectHost, pairingCode);
+      }
     }
     assert.deepEqual(pageErrors.filter(msg => !msg.startsWith("[console.error]")), []);
     console.log("PASS Starlink QR / mobile sessions / image / workspace / settings / wide-screen draft");
