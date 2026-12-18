@@ -253,3 +253,24 @@
   flex-direction: column;
   gap: 10px;
 }
+
+:root[data-mobile] .browser-tabbar {
+  flex-wrap: wrap;
+  padding: 4px 8px;
+}
+:root[data-mobile] .browser-tab-list {
+  flex: 1 1 calc(100% - 52px);
+  overscroll-behavior-x: contain;
+}
+:root[data-mobile] .browser-tab-wrap { max-width: min(70vw, 260px); }
+:root[data-mobile] .browser-tab-wrap.active {
+  background: var(--accent-dim);
+  color: var(--accent);
+  border-radius: 8px;
+}
+:root[data-mobile] .browser-tab-wrap .browser-tab { min-width: 0; max-width: none; font-size: 13px; }
+:root[data-mobile] .browser-tabbar > button:first-of-type,
+:root[data-mobile] .browser-tab-wrap .browser-tab-close { width: 42px; font-size: 17px; opacity: 1; }
+:root[data-mobile] .browser-view button { min-height: 40px; padding-inline: 6px; }
+:root[data-mobile] .browser-op-badge:not(.busy) { display: none; }
+:root[data-mobile] .browser-controls { max-height: 46%; overflow-y: auto; }

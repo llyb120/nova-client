@@ -590,7 +590,22 @@ function normalizeInitCommand(command?: string): string {
   return (command ?? "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
 }
 
+// terminal_create 要求完整 UUID。局域网 HTTP 上可能只有 getRandomValues。
+function newTerminalId(): string {
+  const crypto = globalThis.crypto;
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  if (typeof crypto?.getRandomValues !== "function") {
+    throw new Error("浏览器无法安全生成终端标识，请使用 HTTPS 或更新浏览器。");
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // UUID v4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
 function makeTab(threadId: string | null, cwd: string, name: string, options?: CreateTerminalTabOptions) {
+  const id = newTerminalId();
   // A stable label keeps shell OSC title/progress updates out of the tab bar.
   const title = () => name;
   const [status, setStatus] = createSignal<"starting" | "running" | "exited" | "error">("starting");
@@ -625,7 +640,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
   let lastUserDataCompGen = 0;
   const normalizedInit = normalizeInitCommand(options?.initCommand);
   const tab = {
-    id: crypto.randomUUID() as string, threadId, cwd, terminal, fit, host: document.createElement("div"),
+    id, threadId, cwd, terminal, fit, host: document.createElement("div"),
     title, status, setStatus, error, setError, cliReady, setCliReady,
     initCommand: normalizedInit,
     effectiveInitCommand: normalizedInit,

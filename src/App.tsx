@@ -25,6 +25,8 @@ import { selectedChatText } from "./chatSelection";
 import {
   dismissToast,
   initStore,
+  isSubagentThread,
+  isPendingThreadId,
   openNextUnreadThread,
   setTheme,
   setView,
@@ -49,6 +51,7 @@ import {
   closeTab,
   focusedColumnId,
   openAllSessionsModal,
+  openTabIds,
   openNewSessionInColumn,
   paneColumns,
   reopenLastClosedTab,
@@ -57,8 +60,8 @@ import {
   toggleAllSessionsModal,
 } from "./sessionTabsStore";
 import { WebDialogHost } from "./components/WebDialogHost";
-import { IconMenu, IconPanelRight, IconPlus, IconSearch } from "./components/icons";
-import { isMobileViewport, mobileNavOpen, setMobileNavOpen } from "./responsive";
+import { IconChevron, IconMenu, IconPanelRight, IconPlus, IconSearch } from "./components/icons";
+import { mobileTabMenu, setMobileTabMenu, mountMobileBack, isMobileViewport, mobileNavOpen, setMobileNavOpen } from "./responsive";
 import { isWebStarlinkMode } from "./starlink/env";
 import { setWorkspaceLayout, syncWorkspaceOpen } from "./workspaceLayout";
 import { initWindowResizeGuard } from "./windowResize";
@@ -216,8 +219,11 @@ function FullScreenStageView(props: {
 }
 
 function MobileBar() {
+  const current = createMemo(() => state.threads.find(t => t.id === state.currentId));
+  const canOpenWorkspace = () => state.view === "home" && !!state.currentId && !isPendingThreadId(state.currentId)
+    && !isSubagentThread(state.currentId) && current()?.roamingRole !== "guest";
   const title = () => {
-    if (state.currentId) return state.threads.find(t => t.id === state.currentId)?.title || "会话";
+    if (state.view === "home" && state.currentId) return current()?.title || "会话";
     if (state.view === "schedule") return "日程";
     if (state.view !== "home") return "知识图谱";
     return "Nova";
@@ -229,12 +235,13 @@ function MobileBar() {
     <header class="mobile-bar">
       <button type="button" aria-label="打开导航" aria-expanded={mobileNavOpen() ? "true" : "false"}
         onClick={() => setMobileNavOpen(true)}><IconMenu size={19} /></button>
-      <button type="button" class="mobile-current" aria-label="全部会话" onClick={() => openAllSessionsModal("all")}>
-        <strong>{title()}</strong>
-        <small role="status"><i class={`starlink-dot ${starlinkStatus().state}`} />{connection()}</small>
+      <button type="button" class="mobile-current" aria-label={openTabIds().length ? "已打开标签" : "全部会话"}
+        aria-describedby="mobile-tab-title" aria-haspopup="dialog" onClick={() => openAllSessionsModal(openTabIds().length ? "open" : "all")}>
+        <span class="mobile-title"><strong id="mobile-tab-title">{title()}</strong><IconChevron size={15} open /></span>
+        <small role="status"><i class={`starlink-dot ${starlinkStatus().state}`} /><Show when={openTabIds().length}>{openTabIds().length} 个标签 · </Show>{connection()}</small>
       </button>
       <button type="button" aria-label="搜索会话" onClick={() => openAllSessionsModal("all")}><IconSearch size={18} /></button>
-      <Show when={state.currentId}>
+      <Show when={canOpenWorkspace()}>
         <button type="button" aria-label="打开工作区" onClick={() => setWorkspaceLayout({ open: true })}>
           <IconPanelRight size={18} />
         </button>
@@ -266,6 +273,15 @@ export default function App() {
   );
   const [showUpdate, setShowUpdate] = createSignal(false);
   const [showInbox, setShowInbox] = createSignal(false);
+  let dismissMobileWorkspace: (() => void) | undefined;
+  if (isWebStarlinkMode()) mountMobileBack(() => {
+    if (mobileTabMenu()) return () => setMobileTabMenu(null);
+    if (allSessionsOpen()) return closeAllSessionsModal;
+    if (showSettings()) return () => setShowSettings(false);
+    if (showInbox()) return () => setShowInbox(false);
+    if (mobileNavOpen()) return () => setMobileNavOpen(false);
+    if (rightDockDocked()) return dismissMobileWorkspace;
+  });
   createEffect(
     () => state.view === "knowledge" && !state.settings?.knowledgeGraphEnabled,
     disabled => { if (disabled) setView("home"); },
@@ -366,7 +382,7 @@ export default function App() {
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
 
       <Show when={isWebStarlinkMode()}><WebDialogHost /></Show>
-      <Show when={isMobileViewport()}><MobileBar /></Show>
+      <Show when={isMobileViewport() && !rightDockDocked()}><MobileBar /></Show>
       <div class="app-workbench">
         {/* 左侧 52px 贯通窄轨：顶部 44px 承接 Nova 图标 + 下方 Sidebar */}
         <Show when={mobileNavOpen()}>
@@ -411,7 +427,7 @@ export default function App() {
 
         {/* 全窗唯一右侧侧边栏：实时跟随当前焦点分屏（普通聊天 / CLI 均支持） */}
         <Show when={showSplitWorkbench()}>
-          <GlobalRightDock onOpenStarlinkSettings={() => openSettings("starlink")} />
+          <GlobalRightDock onBackReady={dismiss => { dismissMobileWorkspace = dismiss; }} onOpenStarlinkSettings={() => openSettings("starlink")} />
         </Show>
       </div>
 

@@ -38,7 +38,8 @@ import {
 } from "../timeMachineState";
 import type { Item } from "../types";
 import { agentLabel } from "../utils";
-import { HtmlTranscript, type HtmlTranscriptHandle } from "./HtmlTranscript";
+import { isMobileViewport } from "../responsive";
+import { HtmlTranscript, type HtmlTranscriptHandle, type TranscriptPosition } from "./HtmlTranscript";
 import { Composer } from "./Composer";
 import { isFateTheme, isSteinsTheme } from "../themes";
 import { SteinsChatHeader } from "./SteinsHome";
@@ -66,6 +67,8 @@ export interface ChatViewProps {
   threadId?: string;
   focused?: boolean;
 }
+
+const mobilePositions = new Map<string, TranscriptPosition>();
 
 export function ChatView(props: ChatViewProps = {}) {
   const threadId = () => props.threadId ?? state.currentId ?? "";
@@ -352,10 +355,11 @@ export function ChatView(props: ChatViewProps = {}) {
     return () => window.removeEventListener("keydown", handleScrollKey, true);
   });
 
-  // 切换会话时从底部开始；后续尺寸变化由 ResizeObserver 持续对齐。
+  // 保留手机上正在回看的轮次；读到末尾的会话仍随新消息吸底。
   createEffect(threadId, (id, prevId) => {
     if (id !== prevId) {
-      enableBottomFollow();
+      if (untrack(isMobileViewport) && mobilePositions.has(id)) cancelBottomFollow();
+      else enableBottomFollow();
       setActiveTimeIndex(latestTimeIndex());
     }
   });
@@ -699,6 +703,7 @@ export function ChatView(props: ChatViewProps = {}) {
           <div class="chat-body">
             <Show keyed when={!isSubagent() && threadId()}>{(id) => <LayoutBack threadId={id} />}</Show>
             <HtmlTranscript
+              positions={isMobileViewport() ? mobilePositions : undefined}
               ref={(handle) => { transcriptRef = handle; setTranscriptReady(true); scheduleBottomPin(); }}
               threadId={threadId() || null}
               groups={groups()}

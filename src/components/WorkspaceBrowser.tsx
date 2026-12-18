@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { For, createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { api } from "../ipc";
+import { isMobileViewport, watchMobileTab } from "../responsive";
 import { showToast } from "../store";
 import type { HeadlessBrowserAction, HeadlessBrowserView } from "../types";
 import { IconBrowser, IconRefresh } from "./icons";
@@ -43,14 +44,19 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   let picture: HTMLImageElement | undefined;
   // 已按宽度自适应过的画面（标签 + 像素尺寸）；之后保留用户自己的缩放。
   let fitted = "";
+  let tabStrip!: HTMLDivElement;
+  let selectionRevision = 0;
   let tabSignature = "";
+  const typedByTab = new Map<string, string>();
   let timer = 0;
   let disposed = false;
   let busy = false;
   let lastLiveFrameAt = 0;
 
+  const switching = () => !!picked() && picked() !== tabTag();
   const tabs = () => view()?.tabs ?? [];
   const tabTag = () => view()?.tabTag ?? null;
+  watchMobileTab(() => tabStrip, ".browser-tab-wrap.active", () => `${tabs().length}:${tabTag()}`);
   // 无头浏览器只在 AI 真正调浏览器工具时启动；手动新建标签页也能拉起。
   const running = () => view()?.running === true;
   const activeImage = () => {
@@ -93,25 +99,35 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   const poll = async () => {
     if (busy || disposed) return;
     busy = true;
+    const revision = selectionRevision;
     try {
       const prevTag = tabTag();
       const next = await api.headlessBrowserView(props.threadId, picked());
-      if (disposed) return;
+      if (disposed || revision !== selectionRevision) return;
+      if (prevTag !== next.tabTag) {
+        if (operating()) leaveOperating();
+        if (prevTag && typedText()) typedByTab.set(prevTag, typedText());
+        else if (prevTag) typedByTab.delete(prevTag);
+        setTypedText(next.tabTag ? typedByTab.get(next.tabTag) ?? "" : "");
+        addressEditing = false;
+      }
       setView(next);
       setError(next.error ?? "");
       if (!addressEditing) setAddress(next.url ?? "");
-      // 标签被关掉或标签集合变了（agent 开了新页）就回到跟随当前标签，画面不卡在旧页上。
       const list = next.tabs ?? [];
       const signature = list.map(tab => tab.tag).join(",");
-      if (signature !== tabSignature || (picked() && !list.some(tab => tab.tag === picked()))) setPicked(null);
+      // 宽屏保留原来的跟随行为，手机手动选择后仅在该页关闭时回到跟随。
+      if ((!isMobileViewport() && signature !== tabSignature) || (picked() && !list.some(tab => tab.tag === picked()))) setPicked(null);
       tabSignature = signature;
-      // 画面换页/标签消失：必须退出操作模式，否则点击会落到另一个页面。
-      if (operating() && (!next.tabTag || (prevTag && next.tabTag !== prevTag))) leaveOperating();
+      for (const tag of typedByTab.keys()) {
+        if (!list.some(tab => tab.tag === tag)) typedByTab.delete(tag);
+      }
     } catch (reason) {
-      if (!disposed) setError(String(reason));
+      if (!disposed && revision === selectionRevision) setError(String(reason));
     } finally {
       busy = false;
-      schedulePoll();
+      // 在途请求对应旧选项时，立即补取最后一次选择，不能等下一次心跳。
+      schedulePoll(revision !== selectionRevision ? 0 : nextPollDelay());
     }
   };
   const refresh = () => {
@@ -128,7 +144,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
    * 一旦被插队就会变成 move 先到、页面完全收不到拖拽。
    * move 只与紧邻队尾的 move 合并坐标，不抢到前面的动作之前。
    */
-  const queue: HeadlessBrowserAction[] = [];
+  const queue: { tag: string; action: HeadlessBrowserAction }[] = [];
   let pumping = false;
 
   const pump = async () => {
@@ -138,13 +154,12 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
       while (queue.length > 0) {
         const next = queue.shift();
         if (!next) break;
-        const tag = tabTag();
-        if (!tag) break;
+        const { tag, action } = next;
         setSyncPending(count => count + 1);
         try {
-          const state = await api.headlessBrowserControl(props.threadId, tag, next);
+          const state = await api.headlessBrowserControl(props.threadId, tag, action);
           if (disposed) return;
-          if (state) {
+          if (state && tag === tabTag() && !switching()) {
             setView(prev => prev ? { ...prev, ...state } : prev);
             if (typeof state.url === "string" && !addressEditing) setAddress(state.url);
           }
@@ -160,17 +175,18 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   };
 
   const send = (action: HeadlessBrowserAction) => {
-    if (!tabTag()) return;
+    const tag = tabTag();
+    if (!tag || switching()) return;
     if (action.action === "pointer" && action.phase === "move") {
       // 只合并紧邻的队尾 move：既压住高频坐标，又不破坏 down/move/up 顺序。
       const last = queue[queue.length - 1];
-      if (last && last.action === "pointer" && last.phase === "move") {
-        queue[queue.length - 1] = action;
+      if (last?.tag === tag && last.action.action === "pointer" && last.action.phase === "move") {
+        queue[queue.length - 1] = { tag, action };
         return;
       }
       // 队列已满就别再塞 move 了，保里真正有副作用的动作。
       if (queue.length >= MAX_QUEUE) return;
-      queue.push(action);
+      queue.push({ tag, action });
       void pump();
       return;
     }
@@ -178,7 +194,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
       if (action.action !== "click" && action.action !== "type" && action.action !== "press") return;
       queue.shift();
     }
-    queue.push(action);
+    queue.push({ tag, action });
     void pump();
   };
 
@@ -435,18 +451,22 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   // ---------------------------------------------------------------- 标签/导航动作
 
   const select = (tag: string) => {
-    if (tag === tabTag()) return;
+    if (tag === (picked() ?? tabTag())) return;
     leaveOperating();
+    selectionRevision++;
     setPicked(tag);
     fitted = "";
-    refresh();
+    queueMicrotask(refresh);
   };
 
   const newTab = async (url?: string) => {
     if (creatingTab()) return;
+    const revision = selectionRevision;
     setCreatingTab(true);
     try {
       const created = await api.headlessBrowserNewTab(props.threadId, url);
+      if (disposed || revision !== selectionRevision) return;
+      selectionRevision++;
       setSwitchedRealTag(null);
       // 直接切到刚建的标签：否则 poll 会跟回上一个活跃标签。
       if (created?.tag) {
@@ -457,7 +477,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
       } else {
         setPicked(null);
       }
-      refresh();
+      queueMicrotask(refresh);
     } catch (reason) {
       showToast(`新建标签页失败：${String(reason)}`);
     } finally {
@@ -468,9 +488,11 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   const closeTab = async (tag: string) => {
     try {
       await api.headlessBrowserCloseTab(props.threadId, tag);
+      if (disposed) return;
+      selectionRevision++;
       if (tag === tabTag()) leaveOperating();
       if (picked() === tag) setPicked(null);
-      refresh();
+      queueMicrotask(refresh);
     } catch (reason) {
       showToast(`关闭标签页失败：${String(reason)}`);
     }
@@ -582,7 +604,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
   return (
     <div class="browser-view">
       <div class="workspace-toolbar browser-tabbar">
-        <div class="browser-tab-list" role="tablist" aria-label="无头浏览器标签">
+        <div ref={tabStrip} class="browser-tab-list" role="tablist" aria-label="无头浏览器标签">
           <For each={tabs()}>
             {(tab) => (
               <span class={{ "browser-tab-wrap": true, active: tab.tag === tabTag() }}>
@@ -597,7 +619,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
                 </button>
                 <button
                   class="browser-tab-close"
-                  aria-label="关闭标签页"
+                  aria-label={`关闭标签页 ${tab.title || tab.url || tab.tag}`}
                   title="关闭该标签页"
                   onClick={(event) => {
                     event.stopPropagation();
@@ -622,7 +644,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
           class={{ "browser-operate-btn": true, active: operating() }}
           aria-label={operating() ? "退出操作" : "开始操作"}
           title={tabTag() ? (operating() ? "退出操作模式（恢复缩放/平移）" : "开始操作：直接点击、拖动、滚动和输入网页") : "先打开或选中一个标签页"}
-          disabled={!tabTag()}
+          disabled={!tabTag() || switching()}
           onClick={toggleOperating}
         >
           <span class={`browser-op-badge ${syncPending() > 0 ? "busy" : operating() ? "on" : "idle"}`}>
@@ -650,7 +672,7 @@ export default function WorkspaceBrowser(props: { threadId: string }) {
           title={switchedRealTag()
             ? `已切换本会话控制到真实 Chrome（${switchedRealTag()}）；再次点击可重新同步打开`
             : "在真实 Chrome 打开当前页面、回写登录态，并将本会话 AI 控制切换到该有头标签"}
-          disabled={!tabTag() || opening()}
+          disabled={!tabTag() || switching() || opening()}
           onClick={() => void openInChrome()}
         >
           <IconBrowser size={14} />

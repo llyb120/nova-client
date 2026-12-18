@@ -1,6 +1,7 @@
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
+import { isMobileViewport, mobileTabMenu, setMobileTabMenu } from "../responsive";
 import { api } from "../ipc";
 import {
   ALL_COLUMNS_SCOPE,
@@ -455,7 +456,19 @@ export function SessionTabs(props: SessionTabsProps) {
   const [renamingId, setRenamingId] = createSignal<string | null>(null);
   const [renameDraft, setRenameDraft] = createSignal("");
 
-  const [ctxMenu, setCtxMenu] = createSignal<{ x: number; y: number; rootId: string } | null>(null);
+  type TabMenu = { x: number; y: number; rootId: string };
+  const [desktopMenu, setDesktopMenu] = createSignal<TabMenu | null>(null);
+  // 手机通过已打开列表调用焦点列的原菜单，继续复用阶段、分支、分享和导出操作。
+  const ctxMenu = createMemo(() => {
+    const id = mobileTabMenu();
+    return id && props.focused && !props.allColumns && activeTabRootId() === id
+      ? { rootId: id, x: 0, y: 0 }
+      : desktopMenu();
+  });
+  const setCtxMenu = (menu: TabMenu | null) => {
+    if (!menu && mobileTabMenu()) setMobileTabMenu(null);
+    setDesktopMenu(menu);
+  };
   const [groupCtxMenu, setGroupCtxMenu] = createSignal<{ x: number; y: number; groupKey: string } | null>(null);
 
   const colId = () => props.columnId;
@@ -574,12 +587,17 @@ export function SessionTabs(props: SessionTabsProps) {
 
   const startRename = (thread: ThreadMeta) => {
     setCtxMenu(null);
+    if (isMobileViewport()) {
+      const title = window.prompt("重命名会话", thread.title);
+      if (title) void commitRename(thread, title);
+      return;
+    }
     setRenameDraft(thread.title || "");
     setRenamingId(thread.id);
   };
 
-  const commitRename = async (thread: ThreadMeta) => {
-    const next = renameDraft().trim();
+  const commitRename = async (thread: ThreadMeta, title = renameDraft()) => {
+    const next = title.trim();
     setRenamingId(null);
     if (!next || next === thread.title) return;
     try {
@@ -1466,6 +1484,10 @@ export function SessionTabs(props: SessionTabsProps) {
       <Show when={ctxMeta()}>
         {(m) => (
           <Portal>
+            <Show when={mobileTabMenu()}>
+              <button type="button" class="mobile-scrim tab-menu-scrim" aria-label="收起标签操作"
+                onClick={() => setCtxMenu(null)} />
+            </Show>
             <div
               class="ctx-menu tab-ctx-menu"
               style={{ left: `${m().x}px`, top: `${m().y}px` }}
