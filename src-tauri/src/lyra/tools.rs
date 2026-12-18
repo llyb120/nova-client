@@ -1197,7 +1197,14 @@ impl BashRun {
                 output_stdout = text.into_bytes();
             }
         }
-        let output_stderr = captured_bash_output(&self.stderr);
+        let mut output_stderr = captured_bash_output(&self.stderr);
+        if !matches!(completion, Completion::Exited(_)) {
+            if let Some(capture) = &self.sections {
+                let mut text = String::from_utf8_lossy(&output_stderr).into_owned();
+                capture.clean(&mut text);
+                output_stderr = text.into_bytes();
+            }
+        }
         let status = match completion {
             Completion::Exited(result) => result.map_err(|e| format!("执行命令失败：{e}"))?,
             Completion::Cancelled => return Err(cancel_message(&output_stdout, &output_stderr)),
@@ -1213,7 +1220,9 @@ impl BashRun {
         text.push_str(&String::from_utf8_lossy(&output_stdout));
         let mut code = status.code().unwrap_or(-1);
         if let Some(capture) = &self.sections {
-            *sections = capture.finish(&mut text, &mut code);
+            let mut stderr = String::from_utf8_lossy(&output_stderr).into_owned();
+            *sections = capture.finish_streams(&mut text, &mut stderr, &mut code);
+            output_stderr = stderr.into_bytes();
         }
         if !output_stderr.is_empty() {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -1271,8 +1280,7 @@ fn spawn_bash(
     let timeout_secs = timeout_secs.clamp(1, 600);
     let mut command = command.to_owned();
     let sections = if shell.kind == ShellKind::PowerShell && ctf_reflexive_enabled() {
-        crate::lyra::turn::flow::powershell::preserve_report_status(&mut command);
-        None
+        crate::lyra::turn::flow::powershell::Capture::prepare_ctf(&mut command)
     } else if shell.kind == ShellKind::PowerShell {
         crate::lyra::turn::flow::powershell::Capture::prepare(&mut command)
     } else { None };

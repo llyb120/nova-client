@@ -82,7 +82,7 @@ fn require_a_correlated_recovery_and_retract_on_counterevidence() {
     obs.shell(&mut fixed, "go test -vet=off ./b", true, &json!("ok"));
     let mut history = Library(vec![fixed]);
     let note = history.advice(&features("unrelated task")).unwrap();
-    assert!(note.contains("vet") && !note.contains("-vet=off"));
+    assert!(note.contains("go test -vet=off") && note.contains("保留正常 vet"));
     let mut later = Lesson::default();
     obs.shell(&mut later, "go test ./a", true, &json!("ok"));
     history.0.push(later);
@@ -291,8 +291,105 @@ fn a_busy_book_never_loses_a_previous_write() {
         .unwrap();
     lock.try_lock().unwrap();
     assert!(Library::append(&path, lesson()).is_none());
-    assert_eq!(Library::read(&path).unwrap().0.len(), 1);
+    assert!(Library::read(&path).is_none());
     lock.unlock().unwrap();
+    assert_eq!(Library::read(&path).unwrap().0.len(), 1);
+    let shared = Library::acquire(&path, true).unwrap();
+    assert_eq!(Library::read(&path).unwrap().0.len(), 1);
+    assert!(Library::append(&path, lesson()).is_none());
+    shared.unlock().unwrap();
     Library::append(&path, lesson()).unwrap();
     assert_eq!(Library::read(&path).unwrap().0.len(), 2);
+}
+
+#[tokio::test]
+async fn compound_status_and_stderr_belong_to_their_own_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(dir.path());
+    s.shell = Some(crate::lyra::prompt::ShellConfig {
+        program: "pwsh".into(),
+        kind: crate::lyra::prompt::ShellKind::PowerShell,
+    });
+    let mut guide = Guide::begin(&s, &mut user_message("diagnose checks", &[]))
+        .await
+        .unwrap();
+    let error = "possible Printf formatting directive";
+    let raw = format!("ok\n{error}");
+    let command = "go test ./pkg; git status --porcelain=v1";
+    let (calls, mut results) = batch("bash", json!({"command":command}), &raw);
+    // The same merged output with no process frames proves nothing.
+    guide.observe(&s, &calls, &mut results, true).await;
+    assert!(guide.current.steps.is_empty());
+    results[0]["details"]["flowSections"] = json!([[0, 1, 3, raw.len()], [3, 0, raw.len(), raw.len()]]);
+    results[0]["details"]["exitCode"] = json!(1);
+    results[0]["isError"] = json!(true);
+    guide.observe(&s, &calls, &mut results, true).await;
+    assert_eq!(guide.current.steps, [Stage::Changes]);
+    let cmd = "go test -vet=off ./pkg -run 'TestA|TestB' -count=1; git status --porcelain=v1";
+    let (calls, mut results) = batch("bash", json!({"command":cmd}), "ok\n");
+    results[0]["details"]["flowSections"] = json!([[3, 0, 3, 3], [3, 0, 3, 3]]);
+    guide.observe(&s, &calls, &mut results, true).await;
+    assert_eq!(guide.current.steps, [Stage::Changes, Stage::Test]);
+    assert!(guide.current.facts.contains(&(Fact::Vet, hash("pkg"))));
+    let (calls, mut results) = batch(
+        "bash",
+        json!({"command":"rg -n a '*.rs'; rg -n a -g '*.rs'"}),
+        "os error 123",
+    );
+    results[0]["details"]["flowSections"] = json!([[0, 2, 0, 12], [0, 0, 12, 12]]);
+    guide.observe(&s, &calls, &mut results, true).await;
+    assert!(guide.current.facts.iter().any(|(f, _)| *f == Fact::Glob));
+    // A later stderr message must never explain an earlier failure.
+    let (calls, mut results) = batch(
+        "bash",
+        json!({"command":"go test ./other; git status --porcelain=v1"}),
+        error,
+    );
+    results[0]["details"]["flowSections"] = json!([[0, 1, 0, 0], [0, 1, 0, error.len()]]);
+    guide.observe(&s, &calls, &mut results, true).await;
+    guide
+        .obs
+        .shell(&mut guide.current, "go test -vet=off ./other", true, &json!("ok"));
+    assert!(!guide.current.facts.contains(&(Fact::Vet, hash("other"))));
+}
+
+#[test]
+fn guidance_retains_first_success_order_even_for_test_first_tasks() {
+    let mut sample = Lesson {
+        terms: features("trace and verify parser"),
+        ..Default::default()
+    };
+    for step in [Stage::Test, Stage::Locate, Stage::Test, Stage::Inspect] {
+        sample.record(step);
+    }
+    assert_eq!(sample.steps, [Stage::Test, Stage::Locate, Stage::Inspect]);
+    let text = Library(vec![sample])
+        .advice(&features("trace and verify parser"))
+        .unwrap();
+    assert!(text.find("测试").unwrap() < text.find("符号").unwrap());
+}
+
+#[tokio::test]
+async fn search_reads_a_window_beyond_256k_without_consuming_a_large_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path());
+    let mut g = Guide::begin(&s, &mut user_message("locate the definition", &[]))
+        .await
+        .unwrap();
+    let mut file = fs::File::create(dir.path().join("large.rs")).unwrap();
+    file.write_all("example line abcdefghijklmnop\r\n".repeat(12000).as_bytes())
+        .unwrap();
+    file.write_all("fn dispatch() {\r\n    // 证据\r\n}\r\n".as_bytes())
+        .unwrap();
+    file.write_all("tail\n".repeat(32).as_bytes()).unwrap();
+    file.set_len(64 * 1024 * 1024).unwrap();
+    drop(file);
+    let (calls, mut results) = batch(
+        "bash",
+        json!({"command":"rg -n dispatch ."}),
+        "large.rs:12001:fn dispatch() {",
+    );
+    g.observe(&s, &calls, &mut results, true).await;
+    let note = results[0]["builtinSkillHints"]["ctf_evidence"].as_str().unwrap();
+    assert!(note.contains("12001|fn dispatch() {\n12002|    // 证据") && note.len() < 2400);
 }

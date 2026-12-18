@@ -1,6 +1,7 @@
 //! CTF continuation for ordinary native calls. The only candidates are
 //! locations in this batch's authorized, numbered search, never stored paths.
 use super::*;
+use std::io::{BufRead, BufReader};
 
 pub(super) fn edge(a: &str, b: &str) -> String {
     hash(&format!("{}\0{}", a.min(b), a.max(b)))
@@ -13,6 +14,7 @@ pub(super) struct Evidence {
     pending: Vec<Hit>,
     seen: BTreeSet<(String, usize)>,
     used: usize,
+    attempts: usize,
     links: BTreeSet<String>,
     opened: BTreeSet<String>,
 }
@@ -25,31 +27,79 @@ fn slice(root: &Path, hit: &Hit) -> Option<(String, usize, usize)> {
         return None;
     }
     let meta = fs::symlink_metadata(&file).ok()?;
-    if !meta.is_file() || meta.len() > 256 * 1024 {
+    if !meta.is_file() || *n == 0 || *n > 1_000_000 {
         return None;
     }
-    let mut text = String::new();
-    fs::File::open(&file)
-        .ok()?
-        .take(256 * 1024 + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    if text.len() > 256 * 1024 || text.contains('\0') {
+    let file = fs::File::open(&file).ok()?;
+    window(file, path, *n, anchor)
+}
+
+// Bound the work to reach the anchor, not the size of its file. A long
+// prefix is discarded in chunks, and a single minified line cannot grow
+// the buffer. Never publish a partial anchor or split a Unicode character.
+const SCAN_BYTES: u64 = 8 * 1024 * 1024;
+const OUTPUT_BYTES: usize = 2200;
+
+fn window(reader: impl Read, path: &str, n: usize, anchor: &str) -> Option<(String, usize, usize)> {
+    let mut input = BufReader::new(reader).take(SCAN_BYTES);
+    if input.fill_buf().ok()?.contains(&0) {
         return None;
     }
-    let start = n.saturating_sub(6).max(1);
-    let lines = text.lines().skip(start - 1).take(15).collect::<Vec<_>>();
-    if lines.len() < 2 || lines.get(n - start)? != anchor || lines.iter().any(|l| sensitive(l)) {
-        return None;
-    }
-    let mut out = format!("{path}\n");
-    for (i, row) in lines.iter().enumerate() {
-        if row.len() > 480 || out.len() + row.len() > 2100 {
+    let first = n.saturating_sub(10).max(1);
+    for _ in 1..first {
+        if input.skip_until(b'\n').ok()? == 0 {
             return None;
         }
-        out.push_str(&format!("{}|{row}\n", start + i));
     }
-    Some((out, start, start + lines.len()))
+    let mut rows = Vec::new();
+    let mut buf = Vec::new();
+    for line in first..=n + 16 {
+        buf.clear();
+        let count = (&mut input).take(4097).read_until(b'\n', &mut buf).ok()?;
+        if count == 0 {
+            break;
+        }
+        if count > 4096 || (input.limit() == 0 && !buf.ends_with(b"\n")) || buf.contains(&0) {
+            return None;
+        }
+        let row = std::str::from_utf8(&buf).ok()?.trim_end_matches(['\r', '\n']);
+        if line == n && row != anchor {
+            return None;
+        }
+        if sensitive(row) {
+            return None;
+        }
+        rows.push(format!("{line}|{row}\n"));
+    }
+    let target = n - first;
+    if rows.get(target)?.len() > OUTPUT_BYTES / 2 {
+        return None;
+    }
+    let mut start = target;
+    let mut end = target + 1;
+    let mut size = path.len() + 1 + rows[target].len();
+    loop {
+        let old = size;
+        if end < rows.len() && size + rows[end].len() <= OUTPUT_BYTES {
+            size += rows[end].len();
+            end += 1;
+        }
+        if start > 0 && size + rows[start - 1].len() <= OUTPUT_BYTES {
+            start -= 1;
+            size += rows[start].len();
+        }
+        if old == size {
+            break;
+        }
+    }
+    if end - start < 2 {
+        return None;
+    }
+    Some((
+        format!("{path}\n{}", rows[start..end].concat()),
+        first + start,
+        first + end,
+    ))
 }
 
 impl Evidence {
@@ -181,7 +231,8 @@ impl Evidence {
                 rank(p).0 || rank(p).1 || (frequency[p] >= 3 && frequency[p] >= next.2 * 2)
             });
         }
-        hits.truncate(8 - self.used);
+        hits.truncate((8 - self.used).min(12 - self.attempts));
+        self.attempts += hits.len();
         if hits.is_empty() {
             return confirmed;
         }
@@ -216,5 +267,28 @@ impl Evidence {
         );
         results.last_mut().unwrap()["builtinSkillHints"]["ctf_evidence"] = json!(note);
         confirmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_lines_binary_and_scan_limit_never_return_partial_anchors() {
+        let first = "a".repeat(70000);
+        assert!(window(first.as_bytes(), "data.txt", 1, "a").is_none());
+        assert!(window(&b"abc\n\x00\n"[..], "data.txt", 1, "abc").is_none());
+        let before = std::io::repeat(b'a').take(SCAN_BYTES + 1);
+        let mut large = before.chain(&b"\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nhit\nmore"[..]);
+        assert!(window(&mut large, "data.txt", 12, "hit").is_none());
+        assert_eq!(large.get_ref().0.limit(), 1);
+    }
+
+    #[test]
+    fn byte_budget_shrinks_around_the_anchor() {
+        let text = format!("{}\n", "字".repeat(92)).repeat(40);
+        let (body, start, end) = window(text.as_bytes(), "lib.ts", 19, &"字".repeat(92)).unwrap();
+        assert!(start <= 19 && end > 19 && body.len() <= OUTPUT_BYTES && body.contains("19|字"));
     }
 }

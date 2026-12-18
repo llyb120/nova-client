@@ -32,9 +32,9 @@ impl Stage {
     fn describe(self) -> &'static str {
         match self {
             Self::Changes => "确认变更范围与基线",
-            Self::Merge => "核对合并解决差异",
-            Self::Locate => "按符号定位相关实现",
-            Self::Inspect => "合批核对命中片段",
+            Self::Merge => "用 git show --remerge-diff 核对冲突解决差异",
+            Self::Locate => "按符号一次检索关联位置，保留行号",
+            Self::Inspect => "合批核对相关片段，已有上下文足够时跳过补读",
             Self::Test => "核对受影响范围的测试",
             Self::Build => "检查构建",
             Self::Check => "检查静态诊断",
@@ -133,11 +133,9 @@ struct Lesson {
 
 impl Lesson {
     fn record(&mut self, step: Stage) {
+        // Keep first successful occurrences in observed order, not enum order.
         if !self.steps.contains(&step) {
             self.steps.push(step);
-            // Late discovery of a baseline or a lookup belongs before
-            // inspection, not after validation in a reusable recipe.
-            self.steps.sort_by_key(|s| *s as u8);
         }
     }
 
@@ -158,7 +156,47 @@ impl Lesson {
 struct Library(Vec<Lesson>);
 
 impl Library {
+    // Lock a stable sidecar: atomic replacement changes the file identity.
+    fn acquire(path: &Path, shared: bool) -> Option<fs::File> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))
+            .ok()?;
+        // A child being launched concurrently can inherit an open file
+        // description until exec. Explicitly release the advisory lock, even
+        // on corrupt input, and tolerate short contention between sessions.
+        for attempt in 0..=5 {
+            let attempt_lock = if shared {
+                lock.try_lock_shared()
+            } else {
+                lock.try_lock()
+            };
+            match attempt_lock {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if attempt < 5 => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(lock)
+    }
+
     fn read(path: &Path) -> Option<Self> {
+        // No locks, files or directories to create on the cold path.
+        if !path.try_exists().ok()? {
+            return Some(Self::default());
+        }
+        let lock = Self::acquire(path, true)?;
+        let book = Self::read_locked(path);
+        let _ = lock.unlock();
+        book
+    }
+
+    fn read_locked(path: &Path) -> Option<Self> {
         let mut bytes = Vec::new();
         match fs::File::open(path) {
             Ok(f) => {
@@ -180,32 +218,14 @@ impl Library {
     fn append(path: &Path, entry: Lesson) -> Option<()> {
         let dir = path.parent()?;
         fs::create_dir_all(dir).ok()?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_extension("lock"))
-            .ok()?;
-        // A child being launched concurrently can inherit an open file
-        // description until exec. Explicitly release the advisory lock, even
-        // on corrupt input, and tolerate short contention between sessions.
-        for attempt in 0..=5 {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) if attempt < 5 => {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Err(_) => return None,
-            }
-        }
+        let lock = Self::acquire(path, false)?;
         let saved = Self::replace(dir, path, entry);
         let _ = lock.unlock();
         saved
     }
 
     fn replace(dir: &Path, path: &Path, entry: Lesson) -> Option<()> {
-        let mut book = Self::read(path)?;
+        let mut book = Self::read_locked(path)?;
         book.0.push(entry);
         let remove = book.0.len().saturating_sub(MAX_LESSONS);
         book.0.drain(..remove);
@@ -219,8 +239,23 @@ impl Library {
         }
         let mut tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
         tmp.write_all(&bytes).ok()?;
-        tmp.persist(path).ok()?;
-        Some(())
+        // A scanner outside Nova may temporarily hold a Windows handle
+        // without FILE_SHARE_DELETE. Retry the same temp file under lock.
+        for attempt in 0..=4 {
+            match tmp.persist(path) {
+                Ok(_) => return Some(()),
+                Err(e)
+                    if cfg!(windows)
+                        && attempt < 4
+                        && matches!(e.error.raw_os_error(), Some(5 | 32 | 33)) =>
+                {
+                    tmp = e.file;
+                    std::thread::sleep(std::time::Duration::from_millis(2 << attempt));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     // Require independent corroboration before a file association can
@@ -421,7 +456,26 @@ impl Guide {
                     else {
                         continue;
                     };
-                    self.obs.shell(&mut self.current, cmd, ok, &result["content"]);
+                    if self.ps && result["details"].get("flowSections").is_some() {
+                        if let Some(parts) = powershell::observations(cmd, result) {
+                            record_metric(
+                                "scheduler_segments",
+                                json!({"steps":parts.len(),
+                                "failed":parts.iter().filter(|(_,status,_)|*status!=0).count()}),
+                            );
+                            for (part, status, body) in parts {
+                                self.obs
+                                    .framed(&mut self.current, part, status == 0, &Value::String(body));
+                            }
+                        }
+                    } else if let Some(producer) =
+                        self.ps.then(|| powershell::reported_producer(cmd)).flatten()
+                    {
+                        self.obs
+                            .framed(&mut self.current, producer, ok, &result["content"]);
+                    } else {
+                        self.obs.shell(&mut self.current, cmd, ok, &result["content"]);
+                    }
                 }
                 "polaris" if ok => self.current.record(Stage::Locate),
                 "read" if ok => {

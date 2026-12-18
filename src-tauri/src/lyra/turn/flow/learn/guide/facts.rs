@@ -14,10 +14,10 @@ pub(super) enum Fact {
 impl Fact {
     pub(super) fn hint(self) -> &'static str {
         match self {
-            Self::Vet => "本项目曾有 vet 诊断阻断测试，分清静态诊断和测试结果，保留正常检查。",
-            Self::Glob => "此环境曾拒绝通配符路径，rg 可用 -g 指定过滤条件。",
+            Self::Vet => "本项目曾遇到 vet 阻断。若同一诊断仍在，可用 go test -vet=off <目标包> 隔离测试，同时保留正常 vet 检查并单列结果。",
+            Self::Glob => "此环境曾拒绝通配符路径。可用 rg -n -g '*.扩展名' <模式> <目录> 过滤文件。",
             Self::OptionSyntax => "本环境曾有命令行选项不兼容，使用前核对当前版本支持的参数。",
-            Self::Generated => "此项目曾同时出现模板与生成产物，检查源码和构建结果是否一致。",
+            Self::Generated => "遇到生成文件时，先核对模板和生成规则，再分别检查源码构建与产物测试。",
             Self::PairedTests => "本项目实现与测试曾按同名文件配对，可一并定位。",
         }
     }
@@ -103,21 +103,29 @@ impl Observations {
                 }
             }
         }
-        // A compound success says nothing about earlier producers.
+        // Unframed success cannot be attributed to any particular prefix.
         if cmd.contains([';', '\n', '\r', '`']) || cmd.replace("2>&1", "").contains('&') {
             return;
         }
+        self.framed(lesson, cmd, ok, content);
+    }
+
+    pub(super) fn framed(&mut self, lesson: &mut Lesson, command: &str, ok: bool, content: &Value) {
+        let mut cmd = command.trim();
         if let Some((producer, filter)) = cmd.rsplit_once('|') {
             if filter.trim().starts_with("Select-Object ") {
                 cmd = producer.trim();
             }
-            // Only accept pipes within matched single quoted data, never
-            // infer the status of a producer from an arbitrary pipeline.
-            if cmd
-                .split('\'')
-                .enumerate()
-                .any(|(i, v)| i % 2 == 0 && v.contains('|'))
-            {
+            let mut quote = None;
+            for ch in cmd.chars() {
+                match quote {
+                    Some(q) if ch == q => quote = None,
+                    None if matches!(ch, '\'' | '"') => quote = Some(ch),
+                    None if ch == '|' => return,
+                    _ => {}
+                }
+            }
+            if quote.is_some() {
                 return;
             }
         }
