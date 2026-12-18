@@ -1557,12 +1557,16 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
     Box::pin(async move {
         let mut flow = flow::State::default();
         let mut flow_view = None;
+        let mut guide = None;
         // An existing transcript (including one from the legacy scheduler)
         // is never eligible for a new fold. Only newly appended receipts are.
         let mut published = s.history.items().len();
         if let Some(mut input) = input {
             if input["role"] == "user" && !s.dynamic_prompt.is_empty() {
                 input["dynamicPromptAfter"] = json!(s.dynamic_prompt);
+            }
+            if s.ctf_enabled || flow::enabled(&s.tools) {
+                guide = flow::Guide::begin(s, &mut input).await;
             }
             s.history.record(input);
             if flow.begin(s, on_event).await { return TurnOutcome::default(); }
@@ -1593,6 +1597,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 ctf_shell_read_nudged = false;
                 stuck_detector.reset();
                 flow.clear();
+                guide = None;
             }
             // 每轮重新检查，覆盖切换场景后替换的工具集；元数据仅供调度，调用前剥离。
             // R3 协同升级：对界面工具开放带 `_when` 条件守卫的 `_after` 跨端流水线、`$N.<path>` / `_bind` 绑定，
@@ -1775,8 +1780,8 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     continue;
                 }
             }
-            let base_messages = if flow_enabled {
-                let view = flow_view.get_or_insert_with(flow::EvidenceView::default);
+            let base_messages = if flow_enabled || ctf_enabled {
+                let view = flow_view.get_or_insert_with(|| flow::EvidenceView::new(ctf_enabled));
                 let fresh = s.history.items().get(published..).unwrap_or_default();
                 let mut messages = s.context.prompt_view(s.history.items());
                 s.context.with_flow_folds(|ledger| view.project(&s.cwd,&mut messages,fresh,ledger));
@@ -2154,7 +2159,10 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 if !s.steer.lock().unwrap().is_empty() { continue; }
                 if await_task_results(s, on_event, None).await { continue; }
                 if s.cancelled.load(Ordering::SeqCst) { return s.cancel(); }
-                if !stream_failed && text_chars > 0 { flow.commit(s).await; }
+                if !stream_failed && text_chars > 0 {
+                    flow.commit(s).await;
+                    if let Some(g) = guide.take() { g.commit(s).await; }
+                }
                 return TurnOutcome::default();
             }
             // ponytail: 预算提醒按工具执行前的历史估算，最多晚一轮出现。
@@ -2262,6 +2270,15 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                     &mut ctf_shell_read_nudged,
                 );
             }
+            if let Some(g) = guide.as_mut() {
+                if takeover || pending_confirmation.is_some() || trip_error.is_some()
+                    || stream_failed || stuck_warned || calls.iter().any(|c| c.1 == "change_working_directory")
+                {
+                    guide = None;
+                } else if !idle {
+                    g.observe(s, &calls, &mut results, final_commit_reply.is_none()).await;
+                }
+            }
             for message in results {
                 s.history.record(message);
             }
@@ -2315,6 +2332,7 @@ fn run_turn_inner<'a>(s: &'a mut Session, input: Option<Value>, on_event: Sink<'
                 crate::session_diagnostics::record_metric("final_commit", json!({
                     "toolRounds": tool_rounds + 1,
                 }));
+                if let Some(g) = guide.take() { g.commit(s).await; }
                 on_event(TurnEvent::AnswerBoundary);
                 return TurnOutcome::default();
             }

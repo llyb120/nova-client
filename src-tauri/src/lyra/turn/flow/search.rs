@@ -154,7 +154,11 @@ pub(super) fn observation(args: &Value, ps: bool, cwd: &Path) -> bool {
     count > 0
 }
 
-fn roots(mut rest: &str, grep: bool) -> Option<Vec<String>> {
+fn roots(rest: &str, grep: bool) -> Option<Vec<String>> {
+    parse_roots(rest, grep, false)
+}
+
+fn parse_roots(mut rest: &str, grep: bool, context: bool) -> Option<Vec<String>> {
     let (mut numbered, mut pattern, mut skip) = (false, false, false);
     let mut roots = Vec::new();
     while !rest.is_empty() && !rest.starts_with('|') {
@@ -167,6 +171,11 @@ fn roots(mut rest: &str, grep: bool) -> Option<Vec<String>> {
         }
         match word {
             "-n" | "--line-number" => numbered = true,
+            "-A" | "-B" | "-C" | "--context" | "--after-context" | "--before-context" if context && !grep => {
+                let amount = ARG.find(rest)?;
+                if amount.as_str().trim().parse::<u16>().ok()? > 500 {return None;}
+                rest = &rest[amount.end()..];
+            }
             "-m" | "--max-count" if !grep => {
                 let limit = ARG.find(rest)?;
                 let n = limit.as_str().trim().parse::<usize>().ok()?;
@@ -215,6 +224,21 @@ fn roots(mut rest: &str, grep: bool) -> Option<Vec<String>> {
 pub(super) fn numbered_roots(args: &Value, ps: bool, cwd: &Path) -> Option<Vec<String>> {
     let cmd = query(args, ps, cwd)?;
     roots(scan(cmd, ps)?, cmd.starts_with("grep "))
+}
+
+// Receipt analysis only, never used for granting execution. All segments
+// must be literal numbered searches. A compound receipt cannot bind a bare
+// line number to a filename, even if its operands happen to be identical.
+pub(super) fn receipt_roots(args: &Value, ps: bool, cwd: &Path) -> Option<(Vec<String>, bool)> {
+    let cmd = query(args, ps, cwd)?;
+    let compound = cmd.contains(';');
+    let mut paths = Vec::new();
+    for segment in cmd.split(';').map(str::trim) {
+        let rest = scan(segment, ps)?;
+        paths.extend(parse_roots(rest, segment.starts_with("grep "), true)?);
+        if paths.len() > 32 {return None;}
+    }
+    Some((paths, compound))
 }
 
 // Extract only the search pattern, never flags, glob values or operands.

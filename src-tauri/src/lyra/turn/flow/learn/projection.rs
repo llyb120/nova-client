@@ -127,7 +127,7 @@ fn marker(first: usize, last: usize) -> String {
 
 // Persist offsets only. An invalid span cannot introduce arbitrary text,
 // cross a UTF-8 boundary or suppress a partial receipt.
-fn render(body: &str, spans: &[[usize;4]]) -> Option<(String,usize)> {
+fn render(body: &str, spans: &[[usize;4]], ctf: bool) -> Option<(String,usize)> {
     if spans.is_empty() || spans.len() > MAX_SPANS { return None; }
     let mut out = String::with_capacity(body.len());
     let (mut pos,mut count) = (0,0);
@@ -137,7 +137,11 @@ fn render(body: &str, spans: &[[usize;4]]) -> Option<(String,usize)> {
         if last < first || last-first >= raw.len() || raw.lines().count()!=last-first+1
             || (start>0 && !body.get(..start)?.ends_with('\n'))
             || (end<body.len() && !raw.ends_with('\n')) { return None; }
-        out.push_str(&marker(first,last));
+        if ctf {
+            out.push_str(&format!("[CTF Learn] 第 {first}–{last} 行与上文同文件原文一致。\n"));
+        } else {
+            out.push_str(&marker(first,last));
+        }
         count += last-first+1;
         pos = end;
     }
@@ -215,12 +219,17 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>,usize) {
 
 #[derive(Default)]
 pub(in crate::lyra::turn) struct EvidenceView {
+    ctf: bool,
     indexed: Option<String>,
     seen: Evidence,
     used: usize,
 }
 
 impl EvidenceView {
+    pub(in crate::lyra::turn) fn new(ctf: bool) -> Self {
+        Self { ctf, ..Self::default() }
+    }
+
     pub(in crate::lyra::turn) fn project(&mut self, cwd: &Path, messages: &mut [Value],
         fresh: &[Value], ledger: &mut FrozenFolds)
     {
@@ -229,7 +238,7 @@ impl EvidenceView {
         // sources if the previous endpoint was evicted, never from disk files.
         let next = self.indexed.as_ref().and_then(|key| parts[start..].iter()
             .rposition(|p| &p.key==key)).map(|i|start+i+1).unwrap_or_else(|| {
-                *self = Self::default();
+                *self = Self::new(self.ctf);
                 start
             });
         let (mut lines,mut bytes,mut new_lines) = (0,0,0);
@@ -260,16 +269,16 @@ impl EvidenceView {
                     }
                 }
             }
-            if let Some((shorter,n)) = ledger.get(&p.key).and_then(|spans| render(body,spans)) {
+            if let Some((shorter,n)) = ledger.get(&p.key).and_then(|spans| render(body,spans,self.ctf)) {
                 lines += n;
                 bytes += body.len()-shorter.len();
                 if added { new_lines += n; }
                 *value = Value::String(format!("{tag}{shorter}"));
             }
         }
-        monitor::projection(lines,bytes);
+        if !self.ctf { monitor::projection(lines,bytes); }
         if lines > 0 {
-            crate::session_diagnostics::record_metric("flow_projection",json!({
+            crate::session_diagnostics::record_metric(if self.ctf {"ctf_projection"} else {"flow_projection"},json!({
                 "lines":lines, "bytes":bytes, "newLines":new_lines
             }));
         }

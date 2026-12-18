@@ -1270,7 +1270,10 @@ fn spawn_bash(
     let effective_root = ensure_usable_work_dir(root);
     let timeout_secs = timeout_secs.clamp(1, 600);
     let mut command = command.to_owned();
-    let sections = if shell.kind == ShellKind::PowerShell {
+    let sections = if shell.kind == ShellKind::PowerShell && ctf_reflexive_enabled() {
+        crate::lyra::turn::flow::powershell::preserve_ctf_status(&mut command);
+        None
+    } else if shell.kind == ShellKind::PowerShell {
         crate::lyra::turn::flow::powershell::Capture::prepare(&mut command)
     } else { None };
     let command = apply_powershell_utf8(command, shell);

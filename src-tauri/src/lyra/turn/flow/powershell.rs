@@ -33,8 +33,16 @@ static NATIVE: LazyLock<Regex> = LazyLock::new(|| {
 // simple native producer and an optional bounded display filter. Never
 // infer success or failure by matching untrusted stdout.
 static REPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)^(?:[a-z][a-z0-9_.-]* +[a-z0-9_./:\\,-]+(?: +[a-z0-9_./:\\,-]+)*)(?: +2>&1)?(?: *\| *select-object +-(?:first|last) +[1-9][0-9]{0,4})? *; *(?:echo|write-output) +"exit: *\$lastexitcode" *;? *$"#).unwrap()
+    Regex::new(r#"(?i)^[ \t]*(?:\$env:[a-z_][a-z0-9_]* *= *(?:'[a-z0-9_./:-]*'|"[a-z0-9_./:-]*"|[a-z0-9_./:-]+) *; *){0,4}[a-z][a-z0-9_.-]* +[a-z0-9_./:\\,=-]+(?: +[a-z0-9_./:\\,=-]+)*(?: +2>&1)?(?: *\| *select-object +-(?:first|last) +[1-9][0-9]{0,4})? *; *(?:(?:echo|write-output) +)?"exit *[:=] *\$lastexitcode" *;? *$"#).unwrap()
 });
+
+// CTF uses the same process status, never Flow's compound-command framing.
+// Only a literal, terminal status report qualifies. Output can be forged.
+pub(crate) fn preserve_ctf_status(command: &mut String) {
+    if command.len() <= 16384 && REPORT.is_match(command) {
+        command.push_str("\nif ($LASTEXITCODE) { exit $LASTEXITCODE }");
+    }
+}
 
 // After an external command, cleanup cmdlets overwrite $? but leave
 // LASTEXITCODE intact. Keep the cleanup, including its own failure status.
@@ -244,6 +252,24 @@ pub(super) fn sections<'a>(args: &'a Value, result: &'a Value) -> Option<Vec<(&'
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ctf_preserves_literal_exit_reports_without_parsing_stdout() {
+        for mut cmd in [
+            r#"$env:MODE='0'; tool build ./... 2>&1 | Select-Object -First 25; "exit=$LASTEXITCODE""#.to_owned(),
+            r#"tool check; echo "EXIT: $LASTEXITCODE""#.to_owned(),
+        ] {
+            let raw = cmd.clone();
+            preserve_ctf_status(&mut cmd);
+            assert!(cmd.starts_with(&raw) && cmd.ends_with("exit $LASTEXITCODE }"));
+        }
+        for cmd in [r#"echo "exit=1""#, r#"tool verify; "exit=$LASTEXITCODE"; echo done"#,
+            r#"tool check | other cmd; "exit=$LASTEXITCODE""#] {
+            let mut actual = cmd.to_string();
+            preserve_ctf_status(&mut actual);
+            assert_eq!(actual, cmd);
+        }
+    }
+
     #[tokio::test]
     async fn missing_or_partial_frames_never_authorize_a_followup() {
         let mut cmd = "rg -n hello docs; Get-Content index.txt".to_string();
