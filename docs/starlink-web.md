@@ -56,3 +56,5 @@
 `npm run build` 后运行 `npm run test:starlink-web`。Node 参考服务只供隔离的单设备测试，同一进程固定第一台设备。多机测试使用带独立来源的中转站，将其绑定到回环地址，在临时白名单中只登记测试账号 `mobile-test-token`，再执行 `TEST_RELAY_PORT=18327 TEST_BROWSER=/usr/bin/chromium node scripts/responsive-mobile.test.mjs`（按本机环境替换端口和浏览器）。测试会模拟同版本、同团队身份的两台设备，验证不同网页、主题、数据、缓存与切换。请勿在生产中转站使用测试账号。
 
 在隔离测试机上验证私网模式时，让测试中转站绑定本机私网 IP，只允许该机自身的 `/32` 地址，另外设置 `TEST_RELAY_LAN_IP` 为该地址。测试会检查跨端口 Cookie、第三方页面和跨目标的 HTTP 与 WebSocket 请求。
+
+浏览器测试使用真实构建产物和模拟 Host 数据。默认的 Node 回归会以 360 和 390 像素宽度逐项点按会话、工作区、日程和设置标签，模拟软键盘和触摸横滑，再切回 1280 像素检查桌面布局。使用独立 Go 中转站时，增加 `TEST_MOBILE_TABS=1` 运行同一组检查。可设置 `TEST_OUTPUT_DIR` 将测试截图保存在本机临时目录。测试不会执行真实终端命令或访问外部网页。

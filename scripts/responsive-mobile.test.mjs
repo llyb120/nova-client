@@ -9,6 +9,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { tabFixtures, testMobileTabs } from "./starlink-mobile-tabs.mjs";
 import { chromium } from "playwright-core";
 import { attachWsStream, createStarlinkRelayServer } from "./starlink-web-server.mjs";
 
@@ -103,7 +104,10 @@ const demoThreadFull = {
   ],
 };
 
+let tabFixture;
 function handleMockCommand(cmd, payload) {
+  const result = tabFixture?.(cmd, payload);
+  if (result !== undefined) return result;
   switch (cmd) {
     case "get_settings":
       return mockSettings;
@@ -584,6 +588,11 @@ try {
     await page.locator(".sidebar-rail").waitFor();
     assert.equal(await input.inputValue(), "保留草稿\n");
     await snapshot("wide");
+    if (relayServer || process.env.TEST_MOBILE_TABS === "1") {
+      tabFixture = tabFixtures(mockSettings, demoThreadMeta, demoThreadFull);
+      for (const width of [360, 390]) await testMobileTabs(page, width, snapshot);
+      tabFixture = undefined;
+    }
     if (!relayServer) {
       await page.setViewportSize({width: 390, height: 844});
       await page.getByRole("button", {name:"打开导航", exact:true}).click();

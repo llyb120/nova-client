@@ -6,6 +6,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
+import { isMobileViewport } from "../responsive";
 import { isWebStarlinkMode, pairingEntry, privateStarlinkHttp } from "../starlink/env";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, getStarlinkPairingCode, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
 import { ThemeGallery } from "./ThemePicker";
@@ -290,6 +291,14 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   const visibleTabs = () => TABS.filter(t => allowedTab(t.id) && (!props.onboarding || ONBOARDING_STEPS[step()].tabs.includes(t.id)));
   const [selectedTab, setTab] = createSignal<SettingsTab>(untrack(() => props.onboarding ? "lyra" : props.initialTab ?? "general"));
   const tab = () => allowedTab(selectedTab()) ? selectedTab() : "general";
+  let settingsBody!: HTMLDivElement;
+  // 分类共用一个滚动容器，不能把上一个长页面的阅读位置带到新页面。
+  createEffect(() => isMobileViewport() && tab(), current => {
+    if (!current) return;
+    settingsBody.scrollTo(0, 0);
+    settingsBody.parentElement?.querySelector(".settings-tab.active")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  });
   const [terminalShell, setTerminalShell] = createSignal(s?.terminalShell ?? "");
   const [terminalArgs, setTerminalArgs] = createSignal((s?.terminalArgs ?? []).join("\n"));
   const [terminalInitCommand, setTerminalInitCommand] = createSignal(s?.terminalInitCommand ?? "");
@@ -2115,7 +2124,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               : "设置"}
           </span>
           <Show when={!props.onboarding}>
-            <button class="icon-btn" onClick={props.onClose}>
+            <button class="icon-btn" aria-label="关闭设置" onClick={props.onClose}>
               <IconX size={16} />
             </button>
           </Show>
@@ -2141,7 +2150,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           </For>
         </nav>
 
-        <div class="modal-body">
+        <div class="modal-body" ref={settingsBody}>
           <Show when={props.onboarding}>
             <p class="settings-group-desc">
               {step() === 0
@@ -2150,7 +2159,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
             </p>
           </Show>
           <Show when={!props.onboarding && navTab(tab()) === "lyra"}>
-            <div class="theme-seg" role="tablist" aria-label="Lyra 设置" style={{ "margin-bottom": "16px" }}>
+            <div class="theme-seg lyra-tabs" role="tablist" aria-label="Lyra 设置">
               <For each={LYRA_TABS}>
                 {(t) => (
                   <button

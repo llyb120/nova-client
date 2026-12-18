@@ -77,7 +77,7 @@
 :root[data-mobile="1"] .composer .composer-input {
   font-size: 16px;
   min-height: 44px;
-  max-height: 30vh;
+  max-height: clamp(44px, calc(var(--app-height, 100dvh) - 360px), 30vh);
 }
 :root[data-mobile="1"] .composer-bar {
   flex-wrap: wrap;
@@ -105,6 +105,9 @@
 
 /* 弹窗与设置页：移动端铺满视口、页签单行横滑 */
 :root[data-mobile="1"] .modal-backdrop {
+  top: var(--app-top, 0px);
+  bottom: auto;
+  height: var(--app-height, 100dvh);
   padding: 0;
   align-items: stretch;
   justify-content: stretch;
@@ -119,7 +122,9 @@
   border-radius: 0;
 }
 :root[data-mobile="1"] .modal:not(.web-dialog-modal) > .modal-head {
-  padding: calc(12px + env(safe-area-inset-top, 0px)) 16px 12px;
+  padding: calc(6px + env(safe-area-inset-top, 0px)) 12px 6px;
+  min-height: 50px;
+  flex-shrink: 0;
 }
 :root[data-mobile="1"] .modal:not(.web-dialog-modal) > .modal-body {
   flex: 1;
@@ -133,6 +138,12 @@
   align-items: center;
   justify-content: center;
   padding: 16px;
+}
+.settings-modal .lyra-tabs { margin-bottom: 16px; }
+:root[data-mobile] :is(.modal-head, .session-search-input) .icon-btn {
+  flex: none;
+  width: 38px;
+  height: 38px;
 }
 :root[data-mobile="1"] .settings-modal:has(> .settings-tabs) {
   display: flex;
@@ -156,7 +167,7 @@
 :root[data-mobile="1"] .settings-tab {
   white-space: nowrap;
   padding: 0 12px;
-  height: 34px;
+  height: 38px;
 }
 :root[data-mobile="1"] .settings-tab.active::before {
   left: 10px;
@@ -166,6 +177,27 @@
   width: auto;
   height: 2.5px;
 }
+:root[data-mobile] .settings-modal .lyra-tabs[role="tablist"] {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+  margin-bottom: 0;
+}
+:root[data-mobile] .settings-modal .theme-seg[role="tablist"] .theme-seg-btn {
+  padding-inline: 6px;
+  min-height: 36px;
+}
+:root[data-mobile] .terminal-menu-config,
+:root[data-mobile] .terminal-menu-list,
+:root[data-mobile] .terminal-menu-card {
+  grid-template-columns: minmax(0, 1fr);
+}
+:root[data-mobile] .session-shortcut-head {
+  flex-direction: column;
+  align-items: stretch;
+}
+:root[data-mobile] .terminal-menu-head-actions { justify-content: flex-start; }
+:root[data-mobile] .session-shortcut-add { min-height: 36px; }
 :root[data-mobile="1"] .settings-group {
   padding: 14px;
   gap: 14px;
@@ -288,19 +320,55 @@
 }
 :root[data-mobile] .sidebar-rail .rail-btn::after { content: attr(aria-label); font-size: 14px; }
 :root[data-mobile] .sidebar-rail-divider { width: 92%; }
-:root[data-mobile] .pane-titlebar { height: 38px; }
-:root[data-mobile] .session-tab-strip { overflow-x: auto; scrollbar-width: none; }
-:root[data-mobile] .session-tab { min-width: 110px; max-width: 210px; }
-:root[data-mobile] .session-tab-close { opacity: 1; }
+/* 项目分组和每个标签使用同一个最小宽度，横滑时不与相邻分组重叠。 */
+:root[data-mobile] .pane-titlebar { height: 40px; }
+:root[data-mobile] .pane-titlebar:has(.chrome-tab-group) { height: 58px; }
+:root[data-mobile] .session-tab-strip { --tab-min-w: 142px; }
+:root[data-mobile] .session-tabs-drag-fill { flex-basis: 0; }
+:root[data-mobile] .mobile-tab-menu {
+  flex: none;
+  width: 38px;
+  align-self: stretch;
+  color: var(--text);
+}
+:root[data-mobile] .mobile-tab-menu[aria-expanded="true"] { color: var(--accent); }
+:root[data-mobile] :is(.tab-ctx-menu, .group-ctx-menu) {
+  top: calc(var(--app-top, 0px) + 8px) !important;
+  max-height: calc(var(--app-height, 100dvh) - 16px);
+  overscroll-behavior: contain;
+}
+:root[data-mobile] :is(.tab-ctx-menu, .group-ctx-menu) > * { flex-shrink: 0; }
+:root[data-mobile] :is(.tab-ctx-menu, .group-ctx-menu) .ctx-item { min-height: 38px; }
+:root[data-mobile] .session-tab-rename-input { font-size: 16px; }
+:root[data-mobile] .chrome-tab-group:not(.collapsed) .chrome-tab-group-pill { height: 20px; font-size: 11px; }
+:root[data-mobile] .session-tab { height: 36px; }
+:root[data-mobile] .session-tab-close {
+  opacity: 1;
+  pointer-events: auto;
+  right: 0;
+  width: 34px;
+  height: 34px;
+}
+:root[data-mobile] .session-tab:not(.pinned) { padding-right: 35px; }
+:root[data-mobile] .session-tab:not(.pinned) .session-tab-body { padding-right: 0; }
+:root[data-mobile] .session-tab:not(.pinned) > .session-tab-unread { margin-right: 0; }
 :root[data-mobile] .global-right-dock {
   position: absolute; inset: 0; z-index: 48; width: 100% !important; max-width: 100%; min-width: 0;
   background: var(--bg); padding-bottom: env(safe-area-inset-bottom);
 }
 :root[data-mobile] .global-right-dock-header { justify-content: space-between; }
 :root[data-mobile] .dock-header-controls { flex: none; }
+:root[data-mobile] .global-right-dock :is(.dock-timeline-btn, .dock-timeline-icon-btn, .session-tabs-tool-btn) {
+  min-width: 34px;
+  min-height: 34px;
+}
+:root[data-mobile] .workspace-actions > summary { padding: 7px 9px; }
+:root[data-mobile] .workspace-actions > div { max-height: calc(var(--app-height, 100dvh) - 245px); overflow: auto; }
 :root[data-mobile] .session-search-modal { padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom); }
 :root[data-mobile] .session-manager-tabs { flex-wrap: nowrap; overflow-x: auto; }
 :root[data-mobile] :is(.session-manager-tab,.settings-tab) { flex: none; width: auto; }
+:root[data-mobile] .session-search-input { padding-block: 7px; }
+:root[data-mobile] .session-manager-tab { height: 36px; }
 :root[data-mobile] .session-manager-row { flex-wrap: wrap; gap: 6px; }
 :root[data-mobile] .session-manager-actions { opacity: 1; width: 100%; justify-content: flex-end; }
 :root[data-mobile] .session-manager-act { width: 38px; height: 32px; }
@@ -322,4 +390,57 @@
 }
 @media (max-width: 365px) {
   :root[data-mobile] .atlas-intro .home-theme-picker button svg { display: none; }
+}
+
+/* 日程、图谱和剑谱保留桌面操作，窄屏把固定侧栏移到详情上方。 */
+:root[data-mobile] :is(.knowledge-header, .jianpu-header) {
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 14px 16px;
+}
+:root[data-mobile] :is(.knowledge-header-actions, .jianpu-header-actions) {
+  flex-wrap: wrap;
+}
+:root[data-mobile] :is(.knowledge-header, .jianpu-header) button {
+  white-space: nowrap;
+  min-height: 38px;
+}
+:root[data-mobile] .jianpu-body {
+  padding: 0 16px 16px;
+  flex-direction: column;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+:root[data-mobile] .jianpu-list { width: auto; max-height: 35%; }
+:root[data-mobile] .jianpu-detail { flex: none; overflow: visible; }
+:root[data-mobile] :is(.knowledge-toolbar, .sched-toolbar, .stm-modal) input { font-size: 16px; }
+:root[data-mobile] :is(.sched-view-btn, .terminal-mobile-keys > button) { min-height: 36px; }
+:root[data-mobile] .terminal-mobile-keys { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
+
+/* 避免七列日程挤掉任务名和时间；日期栏与网格共用一个横向滚动容器。 */
+:root[data-mobile] .sched-grid-scroll { overflow-x: auto; }
+:root[data-mobile] :is(.sched-week-header, .sched-week-grid) { min-width: 842px; }
+:root[data-mobile] .sched-week-grid .sched-time-gutter,
+:root[data-mobile] .sched-gutter-corner {
+  position: sticky;
+  left: 0;
+  z-index: 11;
+  background: var(--bg-panel);
+}
+:root[data-mobile] .sched-month-grid { grid-template-rows: repeat(6, minmax(min-content, 1fr)); }
+:root[data-mobile] .sched-month-cell { padding: 3px 1px; min-height: 104px; overflow: visible; }
+:root[data-mobile] .sched-month-dow { padding-inline: 0; text-align: center; }
+:root[data-mobile] .sched-month-add-btn { opacity: 1; }
+:root[data-mobile] .sched-month-pill {
+  height: auto;
+  min-height: 34px;
+  padding: 2px;
+  gap: 0;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+:root[data-mobile] .sched-month-pill-name { flex-basis: 100%; text-align: center; }
+:root[data-mobile] :is(.sched-nav-btn, .sched-subtab, .sched-header-new, .sched-filter-chip) {
+  min-width: 36px;
+  min-height: 36px;
 }
