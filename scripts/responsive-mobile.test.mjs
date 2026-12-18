@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { chromium } from "playwright-core";
@@ -575,6 +576,115 @@ async function testRestoredTabs(page, snapshot) {
   console.log("PASS restored split tabs / drafts / scroll / file edits / Back / browser target / prompt target");
 }
 
+// Serve the real worker on a shared HTTPS-equivalent (loopback) origin. Two
+// synthetic Hosts deliberately serve different bytes for the same theme URL.
+async function testThemeCache(browser) {
+  let host = "A", requests = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/starlink/starlink-sw.js") {
+      res.setHeader("Content-Type", "text/javascript");
+      return res.end(fs.readFileSync(path.join(distDir, "starlink-sw.js")));
+    }
+    if (req.url === "/starlink/assets/scene-12345678.css") {
+      requests++;
+      if (!host) return res.writeHead(401, { "Cache-Control": "no-store" }).end();
+      res.setHeader("Cache-Control", "private, no-cache");
+      res.setHeader("Vary", "Cookie, Authorization");
+      res.setHeader("ETag", '"' + host + '"');
+      if (req.headers["if-none-match"] === '"' + host + '"') return res.writeHead(304).end();
+      return res.end(host);
+    }
+    res.setHeader("Content-Type", "text/html");
+    res.end("<!doctype html><title>Starlink</title>");
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const page = await browser.newPage();
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/starlink/`);
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.register("./starlink-sw.js");
+      await navigator.serviceWorker.ready;
+    });
+    await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+    const read = () => page.evaluate(async () => {
+      const res = await fetch("./assets/scene-12345678.css");
+      return [res.status, await res.text()];
+    });
+    assert.deepEqual(await read(), [200, "A"]);
+    assert.deepEqual(await read(), [200, "A"]);
+    host = "";
+    assert.deepEqual(await read(), [401, ""]);
+    host = "B";
+    assert.deepEqual(await read(), [200, "B"]);
+    assert.equal(requests, 4);
+    console.log("PASS private theme cache revalidation, disconnect and Host switch");
+  } finally {
+    await page.close();
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+async function testThemeReload(browser) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let styles = 0, images = 0, modules = 0;
+  const outage = route => route.fulfill({ status: 503, headers: { "Cache-Control": "no-store" } });
+  await page.route(/\/Shinjuku-.*\.css$/, async route => {
+    if (++styles === 1) {
+      await held;
+      return outage(route);
+    }
+    return route.continue();
+  });
+  await page.route(/\/playback-.*\.js(\?.*)?$/, route => ++modules === 1 ? outage(route) : route.continue());
+  await page.route(/\/whale-.*\.webp(\?.*)?$/, route => ++images === 1 ? outage(route) : route.continue());
+  try {
+    await page.goto(`http://starlink.test:${relayPort}/starlink/`);
+    await page.locator('input[name="token"]').fill(pairingCode);
+    await page.locator('form[action="./login"] button').tap();
+    const input = page.locator(".home-composer textarea.composer-input").first();
+    await input.fill("切换期间保留这份草稿");
+    await page.getByRole("button", { name: "打开导航" }).tap();
+    await page.getByRole("button", { name: "外观", exact: true }).tap();
+    const select = name => page.locator(`.theme-series-card[data-series="${name}"]`).tap();
+    const fate = () => page.waitForFunction(() =>
+      document.querySelector(".fate-art")?.naturalWidth > 0 && !document.querySelector(".sj-stage"));
+    const playing = () => page.waitForFunction(() => {
+      const c = document.querySelector(".sj-picture canvas");
+      return !document.querySelector(".fate-home") && c && c.width > 300 &&
+        c.getContext("2d").getImageData(c.width / 2, c.height / 2, 1, 1).data[3] > 0;
+    });
+    const started = page.waitForRequest(/\/Shinjuku-.*\.css$/);
+    await select("shinjuku");
+    await started;
+    await select("fate");
+    await fate();
+    await select("shinjuku");
+    release();
+    await playing();
+    assert.equal(styles, 2, "overlapping mounts share the pending stylesheet and one retry");
+    assert.ok(modules >= 2 && images === 2, "retry both the module and the missing poster");
+    await select("fate");
+    await fate();
+    await select("shinjuku");
+    await playing();
+    assert.equal(styles, 2);
+    assert.deepEqual(await page.locator('.settings-modal [role=alert]:visible, dialog[role=alertdialog]:visible').allTextContents(), []);
+    await page.locator(".settings-modal .modal-head button").tap();
+    assert.equal(await input.inputValue(), "切换期间保留这份草稿");
+    assert.deepEqual(errors, []);
+    console.log("PASS slow theme A → B → A, recover stylesheet, script and poster, switch again with draft intact");
+  } finally {
+    release();
+    await page.close();
+  }
+}
+
 async function testHttpTerminal(page) {
   // http://localhost 和回环 IP 都是可信来源，无法复现局域网 HTTP 的 Web Crypto 环境。
   const cli = { ...demoThreadMeta, id: "test-agy", title: "反重力 CLI", terminalThread: true, terminalConfig: { mode: "antigravity" } };
@@ -751,6 +861,8 @@ try {
     if (relayServer) {
       await testRestoredTabs(page, snapshot);
       await testHttpTerminal(page);
+      await testThemeReload(browser);
+      await testThemeCache(browser);
     }
     if (!relayServer) {
       await page.setViewportSize({width: 390, height: 844});

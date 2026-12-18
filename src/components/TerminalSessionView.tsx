@@ -1,6 +1,7 @@
+import { FateHeader } from "./ThemeScenes";
 import { listen } from "@tauri-apps/api/event";
 import { confirm, message } from "@tauri-apps/plugin-dialog";
-import { createEffect, createMemo, createSignal, For, lazy, Loading, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Loading, onCleanup, onSettled, Show, untrack } from "solid-js";
 import {
   buildAgyAskKeySteps,
   buildAgyAskSkipSteps,
@@ -101,7 +102,6 @@ import "./HtmlTurn.css";
 import WorkspaceTerminal, { type TerminalAgentTone } from "./WorkspaceTerminal";
 import { IconTerminal } from "./icons";
 
-const FateHeader = lazy(() => import("./fate/FateHeader"));
 
 export default function TerminalSessionView(props: { threadId: string; focused?: boolean }) {
   const isFocused = () => props.focused !== false;

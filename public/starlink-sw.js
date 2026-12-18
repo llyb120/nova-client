@@ -1,10 +1,10 @@
 // Nova Starlink 轻量 Service Worker：
 //   1. 拦截 `./__starlink-asset/<encodedPath>` 远程图片请求，经页面 Starlink WS 取回目标机字节；
-//   2. 对带内容哈希的不可变前端构建块（`.../assets/*`）使用浏览器 Cache Storage 做 Cache-First 加速，
+//   2. 对明确允许公开缓存、带内容哈希的不可变前端构建块（`.../assets/*`）使用浏览器 Cache Storage 做 Cache-First 加速，
 //      手机弱网二次打开免拉取；永不缓存 HTML（确保桌面端升级后入口立即刷新）。
 
 const ASSET_MARKER = "__starlink-asset/";
-const STATIC_CACHE_NAME = "nova-starlink-assets-v1";
+const STATIC_CACHE_NAME = "nova-starlink-assets-v2";
 const STATIC_CACHE_MAX_ENTRIES = 200;
 
 self.addEventListener("install", () => {
@@ -65,11 +65,18 @@ async function trimStaticCache(cache) {
 }
 
 async function serveImmutableAsset(request) {
-  const cache = await caches.open(STATIC_CACHE_NAME);
-  const cached = await cache.match(request);
+  // Cache Storage ignores HTTP revalidation. A shared IP can pair with a
+  // different Host at the very same URL, even for a hashed theme asset.
+  // Leave private responses in the HTTP cache so the relay checks the
+  // current session and ETag (304) before the browser reuses the bytes.
+  const cache = await caches.open(STATIC_CACHE_NAME).catch(() => null);
+  if (!cache) return fetch(request);
+  const cached = await cache.match(request).catch(() => undefined);
   if (cached) return cached;
   const response = await fetch(request);
-  if (response && response.ok && response.status === 200) {
+  const policy = (response.headers.get("Cache-Control") || "").toLowerCase().split(",").map(value => value.trim());
+  if (response.status === 200 && policy.includes("public") && policy.includes("immutable") &&
+      !policy.some(value => /^(private|no-store|no-cache|must-revalidate)\b/.test(value))) {
     const clone = response.clone();
     void cache.put(request, clone).then(() => trimStaticCache(cache)).catch(() => {});
   }

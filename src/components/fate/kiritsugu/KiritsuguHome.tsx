@@ -1,9 +1,10 @@
-import { createEffect, createSignal, For, lazy, Loading, onSettled, Show, untrack } from "solid-js";
+import { lazyTheme } from "../../../themeAssets";
+import { createEffect, createSignal, For, Loading, onSettled, Show, untrack } from "solid-js";
 import { chapterAt, names, starts, subtitles, wipes } from "./timing";
 import { mountPlayer } from "./player";
 import "./kiritsugu.css";
 
-const Reader = lazy(() => import("./Reader"));
+const Reader = lazyTheme("Reader", () => import("./Reader"));
 const rates = [1, 1.25, 1.5, 2, 0.75];
 const clock = (t: number) => "0:" + String(Math.floor(t)).padStart(2, "0");
 const scenes = [

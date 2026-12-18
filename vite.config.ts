@@ -60,6 +60,18 @@ export default defineConfig({
         };
       },
     },
+    {
+      // WebKit caches failed module imports. Record the emitted theme URLs for
+      // a retry without preloading artwork or shipping a second copy of code.
+      name: "nova-theme-chunks",
+      apply: "build",
+      transformIndexHtml(_html, { bundle }) {
+        const files = Object.values(bundle ?? {}).flatMap(chunk =>
+          chunk.type === "chunk" && chunk.isDynamicEntry && /[/\\]components[/\\](fate|shinjuku)[/\\]/.test(chunk.facadeModuleId ?? "")
+            ? [chunk.fileName] : []);
+        return [{ tag: "meta", attrs: { name: "nova-theme-chunks", content: files.join(" ") } }];
+      },
+    },
     starlinkTauriShims,
     univerHyphenStub,
     solid({ refresh: false }),

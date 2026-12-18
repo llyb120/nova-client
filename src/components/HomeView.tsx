@@ -1,7 +1,8 @@
+import { FateHome, Shinjuku } from "./ThemeScenes";
 import { effectsReady } from "../themeEffects";
 import { isWebStarlinkMode } from "../starlink/env";
 import { message } from "@tauri-apps/plugin-dialog";
-import { createEffect, createMemo, createSignal, deep, For, lazy, Loading, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, deep, For, Loading, onCleanup, onSettled, Show, untrack } from "solid-js";
 
 import { api } from "../ipc";
 import { latestFireStage } from "../threadDisplay";
@@ -72,8 +73,6 @@ import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
 import { resizeTextareaWithoutCollapse } from "../textareaAutoResize";
 import { TypewriterText } from "./TypewriterText";
 
-const FateHome = lazy(() => import("./fate/FateHome"));
-const Shinjuku = lazy(() => import("./shinjuku/Shinjuku"));
 
 const LAST_NEW_THREAD_PROJECT_KEY = "fd:lastNewThreadProject";
 const AUTO_MODE_KEY = "fd:newThreadAutoMode";

@@ -1,11 +1,19 @@
-import { createEffect, createMemo, createSignal, For, lazy, Loading, Show, onSettled } from "solid-js";
+import { isWebStarlinkMode } from "../../starlink/env";
+import { onStarlinkReconnected } from "../../starlink/bridge";
+import { lazyTheme, themeModule } from "../../themeAssets";
+import { createEffect, createMemo, createSignal, For, Loading, Show, onSettled } from "solid-js";
 import { state } from "../../store";
 import { HomeThemePicker } from "../ThemePicker";
 import { fateScene } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
 import "./home.css";
 
-const KiritsuguHome = lazy(() => import("./kiritsugu/KiritsuguHome"));
+const KiritsuguHome = lazyTheme("KiritsuguHome", () => import("./kiritsugu/KiritsuguHome"));
+
+const loadOrnament = themeModule("ornament", () => import("./ornament"));
+const loadArcher = themeModule("archer", () => import("./archer"));
+const loadLancer = themeModule("lancerHome", () => import("./lancerHome"));
+const loadSaber = themeModule("saber", () => import("./saber"));
 
 export default function FateHome(props: { hasRecent: boolean }) {
   const [gallery, setGallery] = createSignal(false);
@@ -26,21 +34,44 @@ export default function FateHome(props: { hasRecent: boolean }) {
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   });
+  // A failed decode also invalidates the portrait/cloth that reads this image.
+  // Restart both together, and dispose the retry when a different plate wins.
+  const [artRevision, setArtRevision] = createSignal(0);
+  if (isWebStarlinkMode()) createEffect(() => entry().art, src => {
+    let timer: number | undefined;
+    const url = new URL(src);
+    let count = 0;
+    const retry = () => {
+      if (art.src !== url.href || !art.isConnected || !art.complete || art.naturalWidth) return;
+      // Setting the identical failed URL is a no-op in WebKit.
+      url.searchParams.set("theme-retry", String(++count));
+      art.src = url.href;
+      setArtRevision(v => v + 1);
+    };
+    const failed = () => { timer = window.setTimeout(retry, 250); };
+    art.addEventListener("error", failed, { once: true });
+    const off = onStarlinkReconnected(retry);
+    return () => {
+      clearTimeout(timer);
+      off();
+      art.removeEventListener("error", failed);
+    };
+  });
   createEffect(
-    () => [entry(), staticGallery() && gallery() ? "off" : mode()] as const,
+    () => [entry(), staticGallery() && gallery() ? "off" : mode(), artRevision()] as const,
     ([scene, setting]) => {
       if (scene.key !== "lancer") introduced = false;
       if (scene.key === "kiritsugu") return;
       const animation = animate(canvas, false, setting, async (ctx, signal) => {
         if (scene.key === "gilgamesh" || scene.key === "assassin") {
-          const { ornament } = await import("./ornament");
+          const { ornament } = await loadOrnament();
           if (signal.aborted) return { paint() {} };
           return ornament(ctx, scene.key, poem, art, signal);
         }
         const plane = { x: 0, y: 0, w: 0, h: 0, scale: 0 };
-        const wind = scene.key === "archer" ? await import("./archer") : null;
-        const lancer = scene.key === "lancer" ? await import("./lancerHome") : null;
-        const weather = "chapter" in scene ? await import("./saber") : null;
+        const wind = scene.key === "archer" ? await loadArcher() : null;
+        const lancer = scene.key === "lancer" ? await loadLancer() : null;
+        const weather = "chapter" in scene ? await loadSaber() : null;
         if (signal.aborted) return { paint() {} };
         const surge = lancer ? await lancer.lancerHome(ctx, plane, !introduced, signal) : null;
         if (signal.aborted) return { paint() {} };

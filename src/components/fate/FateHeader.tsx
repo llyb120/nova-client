@@ -5,7 +5,7 @@ import { animate, useMode, nextMode, labels } from "./motion";
 import { drawHeader } from "./banner";
 import "./chat.css";
 
-export default function FateHeader(props: { threadId?: string; title?: string } = {}) {
+export default function FateHeader(props: { threadId?: string; title?: string }) {
   const mode = useMode();
   const tid = () => props.threadId ?? state.currentId ?? "";
   const view = createThreadViewAccessor(tid);

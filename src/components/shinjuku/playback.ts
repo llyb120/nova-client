@@ -1,3 +1,4 @@
+import { loadThemeAsset } from "../../themeAssets";
 import { cinema } from "./cinema";
 import { createEdge, loadInk } from "./edge";
 import { createPainter } from "./paint";
@@ -9,10 +10,11 @@ const sources = import.meta.glob<string>("../../assets/shinjuku/*.webp", {
   import: "default",
 });
 
-async function decode(id: string) {
+async function decode(id: string, retry: boolean) {
   const image = new Image();
   image.decoding = "async";
-  image.src = sources[`../../assets/shinjuku/${id}.webp`];
+  const src = sources[`../../assets/shinjuku/${id}.webp`];
+  image.src = retry ? src + "?theme-retry=1" : src;
   await image.decode();
   return image;
 }
@@ -107,16 +109,17 @@ export function mountDuo(
     }
   }
 
+  const loadFrame = (id: string) => loadThemeAsset(retry => decode(id, retry), film.signal);
   async function load() {
     try {
-      const [img] = await Promise.all([decode(team.poster), loadInk()]);
+      const [img] = await Promise.all([loadFrame(team.poster), loadInk()]);
       if (disposed) return;
       poster = img;
       if (!enter || reduced.matches || !focused) return finish();
       const keys = team.id === "deepseek"
         ? ["deepseek-a", "deepseek-b"]
         : ["close", "duet", "lead", "end"].map((name) => team.id + "-" + name);
-      const images = await Promise.all(keys.map(decode));
+      const images = await Promise.all(keys.map(loadFrame));
       if (disposed || film.signal.aborted) return;
       if (!focused || reduced.matches) return finish();
       const draw = await cinema(team, images, film.signal, show, (time) => {

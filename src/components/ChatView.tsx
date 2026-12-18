@@ -1,5 +1,6 @@
+import { Shinjuku, FateHeader } from "./ThemeScenes";
 import { message, save } from "@tauri-apps/plugin-dialog";
-import { createEffect, createMemo, createSignal, flush, For, lazy, onCleanup, onSettled, Show, Loading, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, flush, For, onCleanup, onSettled, Show, Loading, untrack } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { api } from "../ipc";
 import { isStarlinkActive } from "../starlink/bridge";
@@ -44,7 +45,6 @@ import { Composer } from "./Composer";
 import { isFateTheme, isSteinsTheme } from "../themes";
 import { SteinsChatHeader } from "./SteinsHome";
 import { effectsReady } from "../themeEffects";
-const Shinjuku = lazy(() => import("./shinjuku/Shinjuku"));
 import { IconBroadcast } from "./icons";
 import { PermissionCard } from "./PermissionCard";
 import { LayoutBack } from "./LayoutPanel";
@@ -61,7 +61,6 @@ function fmtSessionCost(n: number, incomplete = false, precisionRef = n): string
   return `${prefix}${n.toFixed(ref < 0.0001 ? 6 : ref < 1 ? 4 : 2)}`;
 }
 
-const FateHeader = lazy(() => import("./fate/FateHeader"));
 
 export interface ChatViewProps {
   threadId?: string;
