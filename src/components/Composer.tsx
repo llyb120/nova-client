@@ -80,39 +80,82 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
   let slashMenuRef: HTMLDivElement | undefined;
   let historyMenuRef: HTMLDivElement | undefined;
   let resizeFrame: number | undefined;
+  let resizeForce = false;
+  let measuredLength = 0;
+  let observedWidth = 0;
   let pasteAsPaths = false;
   let pastePathsSeq = 0;
 
-  const flushInputResize = () => {
+  const flushInputResize = (force: boolean) => {
     resizeFrame = undefined;
     if (!textareaRef) return;
+    const el = textareaRef;
+    const length = el.value.length;
     // 输入框为空时清掉行内 height，完全交由 CSS min-height 驱动，避免窗口缩放或分屏拖拽后不同列残留旧像素高度。
-    if (!textareaRef.value) {
-      textareaRef.style.height = "";
+    if (!el.value) {
+      measuredLength = 0;
+      if (el.style.height) el.style.height = "";
       return;
     }
-    textareaRef.style.height = "0px";
-    const style = getComputedStyle(textareaRef);
+    // 不清零重测：没有行内高度时 scrollHeight 本身就是内容高度。不写样式、不让布局失效，
+    // 输入框就不会瞬时变矮——消息视口一时变高会把 scrollTop 钳到新的最大值，之后回不来，
+    // 表现为每按一键上方内容位移一截。
+    const content = el.scrollHeight;
+    if (content > el.clientHeight + 1) {
+      const current = Number.parseFloat(el.style.height) || 0;
+      measuredLength = length;
+      if (current === content) return;
+      const maxH = Number.parseFloat(getComputedStyle(el).maxHeight);
+      const limit = Number.isFinite(maxH) ? maxH : Number.POSITIVE_INFINITY;
+      if (current >= limit) return;
+      el.style.height = `${Math.min(content, limit)}px`;
+      return;
+    }
+    // 内容没溢出：只有衬了行内高度、且文本变短（删字/撤销）或宽度变化时才清空重测一次来收缩。
+    // 变短之后又键入回同样长度时，多留的这点高度由下一次变短或宽度变化校正。
+    if (!el.style.height) return;
+    if (!force && length >= measuredLength) return;
+    measuredLength = length;
+    const style = getComputedStyle(el);
     const minH = Number.parseFloat(style.minHeight) || 0;
     const maxH = Number.parseFloat(style.maxHeight);
     const limit = Number.isFinite(maxH) ? maxH : Number.POSITIVE_INFINITY;
-    const next = textareaRef.scrollHeight;
-    textareaRef.style.height = next <= minH + 1 ? "" : `${Math.min(next, limit)}px`;
+    el.style.height = "";
+    const shrunk = el.scrollHeight;
+    el.style.height = shrunk <= minH + 1 ? "" : `${Math.min(shrunk, limit)}px`;
   };
 
-  const resizeInput = () => {
-    if (resizeFrame === undefined) resizeFrame = requestAnimationFrame(flushInputResize);
+  const resizeInput = (force = false) => {
+    if (force) resizeForce = true;
+    if (resizeFrame !== undefined) return;
+    resizeFrame = requestAnimationFrame(() => {
+      const forced = resizeForce;
+      resizeForce = false;
+      flushInputResize(forced);
+    });
   };
 
-  createEffect(text, resizeInput);
+  createEffect(text, () => resizeInput());
 
   onSettled(() => {
     if (!textareaRef) return;
     const ro = new ResizeObserver(() => {
-      if (textareaRef?.value) resizeInput();
+      if (!textareaRef) return;
+      // 只跟随宽度变化（分屏/缩放改变换行）；高度是本函数自己写的，再测一次就成了逐键抖动。
+      const width = textareaRef.clientWidth;
+      if (width === observedWidth) return;
+      observedWidth = width;
+      resizeInput(true);
     });
+    observedWidth = textareaRef.clientWidth;
     ro.observe(textareaRef);
-    return () => ro.disconnect();
+    // 窗口只改高度时宽度不变，但 max-height 跟着 48vh 变，需要重新量一次。
+    const onWindowResize = () => resizeInput(true);
+    window.addEventListener("resize", onWindowResize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", onWindowResize);
+    };
   });
 
   const insertShortcutText = (snippet: string, mayFocus: boolean): boolean => {
@@ -416,6 +459,8 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
       setSlashStart(null);
       setHistoryOpen(false);
       attach.set(draft?.images ?? []);
+      // 换会话是整段替换：上一个会话留下的行内高度不能靠长度比较自己收回去。
+      resizeInput(true);
     },
   );
 
