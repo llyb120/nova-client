@@ -1,3 +1,4 @@
+import { isTouchDevice } from "../responsive";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
@@ -468,6 +469,7 @@ export function TerminalComposer(props: {
         return;
       }
     }
+    if (e.key === "Enter" && isTouchDevice() && !e.metaKey && !e.ctrlKey) return;
     if (props.agy && e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       const firstQueued = props.queuedItems?.[0];
@@ -836,7 +838,9 @@ export function TerminalComposer(props: {
                 ? "终端草稿 · 核对后点击发送"
                 : props.waitingAsk
                   ? `${cliLabel()} 正在等待上方提问的回答，请在卡片中作答或放大终端响应`
-                  : props.running
+                  : isTouchDevice()
+                    ? props.running ? "输入新消息，点发送加入队列" : `输入内容发送给 ${cliLabel()}，回车换行`
+                    : props.running
                     ? props.swarmParked
                       ? "蜂群成员后台执行中…输入并回车加入队列；输入为空时回车可直接发给协调者"
                       : props.supportsSteer

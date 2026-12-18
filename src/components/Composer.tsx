@@ -1,3 +1,4 @@
+import { isWebStarlinkMode } from "../starlink/env";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { backgroundTasks } from "../backgroundTasks";
 import { api } from "../ipc";
@@ -47,7 +48,8 @@ import { ConfigSelects, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { fmtDuration, fmtTokens } from "./TurnGroup";
-import { IconChevron, IconFile, IconSend, IconStop, IconUndo, IconX } from "./icons";
+import { isTouchDevice } from "../responsive";
+import { IconChevron, IconFile, IconPaperclip, IconSend, IconStop, IconUndo, IconX } from "./icons";
 import { createImageAttachments, ImageAttachmentStrip } from "./ImageAttachmentStrip";
 import { splitEffort, watchAltWheel } from "../modelEfforts";
 import { createNoteFlow } from "./NoteFlow";
@@ -612,6 +614,8 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
       return;
     }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      // 手机/平板软键盘缺少 Shift+Enter，回车默认换行，改由发送按钮或 Ctrl/Cmd+Enter 提交。
+      if (isTouchDevice() && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       const firstQueued = currentQueuedPrompts()[0];
       if (empty() && firstQueued) {
@@ -826,6 +830,8 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
           placeholder={
             !backendAvailable()
               ? `${providerName()}：迁移未完成，在下方模型选择器选择 Lyra 模型即可改绑并保留历史`
+              : isTouchDevice()
+              ? running() ? "输入新消息，点发送加入队列" : `给 ${providerName()} 下达任务，回车换行`
               : running()
               ? supportsSteer()
                 ? `${providerName()} 正在工作…输入并回车加入队列；输入为空时回车可立即引导`
@@ -910,6 +916,17 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
           </span>
         </Show>
         <div class="composer-actions">
+          <Show when={isWebStarlinkMode()}>
+            <button
+              type="button"
+              class="composer-btn attach"
+              onClick={() => void attach.pickFiles()}
+              title="添加图片或文件附件"
+              aria-label="添加附件"
+            >
+              <IconPaperclip size={15} />
+            </button>
+          </Show>
           <span class={["composer-stop-slot", { hidden: !running() }]}>
             <button
               class="composer-btn stop"

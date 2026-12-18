@@ -552,3 +552,10 @@
 .ht-large-markdown .markdown .md-seg > :is(p, ul, ol, blockquote, table, .codeblock) { content-visibility: auto; contain-intrinsic-size: auto 24px; }
 @media (hover: none) { .ht-user-actions { opacity: 1; } .html-turn .codeblock .code-copy { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .ht-spinner { animation: none; } }
+:root[data-mobile="1"] .ht-user { padding: 14px 0 10px; }
+:root[data-mobile="1"] .ht-user-column { max-width: 90%; }
+:root[data-mobile="1"] .ht-user-bubble { padding: 9px 13px; }
+:root[data-mobile] .ht-bubble-wrap { display: flex; flex-direction: column; align-items: flex-end; }
+:root[data-mobile] .ht-user-actions { position: static; order: 1; gap: 6px; margin-top: 2px; opacity: 1; }
+:root[data-mobile] .ht-user-actions button { width: 34px; height: 32px; }
+:root[data-mobile] .ht-user-bubble { max-width: 100%; }

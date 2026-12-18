@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, lazy, onSettled, Show, Loading } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { listen } from "@tauri-apps/api/event";
+import { effectsReady } from "./themeEffects";
 import { SkyBackdrop } from "./components/SkyBackdrop";
 import { ExclusiveChatMark } from "./components/ExclusiveChatMark";
 import { RoamRequestModal } from "./components/RoamRequestModal";
@@ -55,7 +56,11 @@ import {
   switchTabRelative,
   toggleAllSessionsModal,
 } from "./sessionTabsStore";
-import { syncWorkspaceOpen } from "./workspaceLayout";
+import { WebDialogHost } from "./components/WebDialogHost";
+import { IconMenu, IconPanelRight, IconPlus, IconSearch } from "./components/icons";
+import { isMobileViewport, mobileNavOpen, setMobileNavOpen } from "./responsive";
+import { isWebStarlinkMode } from "./starlink/env";
+import { setWorkspaceLayout, syncWorkspaceOpen } from "./workspaceLayout";
 import { initWindowResizeGuard } from "./windowResize";
 
 const KnowledgeGraphView = lazy(() => import("./components/KnowledgeGraphView"));
@@ -210,6 +215,35 @@ function FullScreenStageView(props: {
   );
 }
 
+function MobileBar() {
+  const title = () => {
+    if (state.currentId) return state.threads.find(t => t.id === state.currentId)?.title || "会话";
+    if (state.view === "schedule") return "日程";
+    if (state.view !== "home") return "知识图谱";
+    return "Nova";
+  };
+  const connection = () => starlinkStatus().state === "connected"
+    ? starlinkStatus().hostName || "Starlink"
+    : "正在重连…";
+  return (
+    <header class="mobile-bar">
+      <button type="button" aria-label="打开导航" aria-expanded={mobileNavOpen() ? "true" : "false"}
+        onClick={() => setMobileNavOpen(true)}><IconMenu size={19} /></button>
+      <button type="button" class="mobile-current" aria-label="全部会话" onClick={() => openAllSessionsModal("all")}>
+        <strong>{title()}</strong>
+        <small role="status"><i class={`starlink-dot ${starlinkStatus().state}`} />{connection()}</small>
+      </button>
+      <button type="button" aria-label="搜索会话" onClick={() => openAllSessionsModal("all")}><IconSearch size={18} /></button>
+      <Show when={state.currentId}>
+        <button type="button" aria-label="打开工作区" onClick={() => setWorkspaceLayout({ open: true })}>
+          <IconPanelRight size={18} />
+        </button>
+      </Show>
+      <button type="button" aria-label="新建会话" onClick={() => openNewSessionInColumn(focusedColumnId())}><IconPlus size={21} /></button>
+    </header>
+  );
+}
+
 export default function App() {
   let leftBrandEl: HTMLDivElement | undefined;
   useWindowDragRegion(() => leftBrandEl);
@@ -328,12 +362,26 @@ export default function App() {
       }}
     >
       {/* 全局星野：整扇窗口一张画布，压在应用层之下，暗色主题才出银河 */}
-      <SkyBackdrop atlas={state.view === "home" && !state.currentId} />
+      <Show when={effectsReady()}><SkyBackdrop atlas={state.view === "home" && !state.currentId} /></Show>
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
 
+      <Show when={isWebStarlinkMode()}><WebDialogHost /></Show>
+      <Show when={isMobileViewport()}><MobileBar /></Show>
       <div class="app-workbench">
         {/* 左侧 52px 贯通窄轨：顶部 44px 承接 Nova 图标 + 下方 Sidebar */}
-        <div class="app-left-shell">
+        <Show when={mobileNavOpen()}>
+          <button class="mobile-scrim" type="button" aria-label="收起导航" onClick={() => setMobileNavOpen(false)} />
+        </Show>
+        <div class={["app-left-shell", { "mobile-open": mobileNavOpen() }]}
+          onClick={(e) => {
+            if (mobileNavOpen() && e.target instanceof Element && e.target.closest("button")) setMobileNavOpen(false);
+          }}>
+          <Show when={isMobileViewport()}>
+            <button type="button" class="mobile-host" onClick={() => openSettings("starlink")}>
+              <i class={`starlink-dot ${starlinkStatus().state}`} />
+              <span>{starlinkStatus().hostName || "Starlink"}<small>连接详情与断开</small></span>
+            </button>
+          </Show>
           <div
             ref={(el) => {
               leftBrandEl = el;

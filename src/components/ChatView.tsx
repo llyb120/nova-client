@@ -42,7 +42,8 @@ import { HtmlTranscript, type HtmlTranscriptHandle } from "./HtmlTranscript";
 import { Composer } from "./Composer";
 import { isFateTheme, isSteinsTheme } from "../themes";
 import { SteinsChatHeader } from "./SteinsHome";
-import Shinjuku from "./shinjuku/Shinjuku";
+import { effectsReady } from "../themeEffects";
+const Shinjuku = lazy(() => import("./shinjuku/Shinjuku"));
 import { IconBroadcast } from "./icons";
 import { PermissionCard } from "./PermissionCard";
 import { LayoutBack } from "./LayoutPanel";
@@ -680,17 +681,17 @@ export function ChatView(props: ChatViewProps = {}) {
       <div class="chat-shell">
         <div class="chat-primary">
           <Show when={isSteinsTheme(state.theme)}><SteinsChatHeader /></Show>
-          <Show when={state.theme === "shinjuku"}>
-            <Shinjuku
+          <Show when={effectsReady() && state.theme === "shinjuku"}>
+            <Loading><Shinjuku
               thread={threadId()}
               agentKind={view.agentKind()}
               model={view.model() || currentMeta()?.model || ""}
               peer={roamingRole() === "guest" ? view.roamingPeer() : undefined}
               running={isRunning()}
               focused={isFocused()}
-            />
+            /></Loading>
           </Show>
-          <Show when={isFateTheme(state.theme)}>
+          <Show when={effectsReady() && isFateTheme(state.theme)}>
             <Loading>
               <FateHeader threadId={threadId() || undefined} title={view.title() || currentMeta()?.title || undefined} />
             </Loading>

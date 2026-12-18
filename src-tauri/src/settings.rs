@@ -376,8 +376,8 @@ pub struct Settings {
     /// 是否启用团队 Skills（通过中转站按群组同步；仅在会话通过 /team:<name> 显式启用）。默认开启。
     #[serde(default = "default_true")]
     pub team_skills_enabled: bool,
-    /// 允许其他 Nova 通过 Starlink 连接本机（用本机后端）。默认开启，配了团队 token 即生效。
-    #[serde(default = "default_true")]
+    /// 允许其他 Nova 通过 Starlink 连接本机（用本机后端）。默认关闭。
+    #[serde(default)]
     pub starlink_host_enabled: bool,
     /// 最近一次用过的 Starlink 中转地址（空 = 回退 relay_server）。
     #[serde(default)]
@@ -388,8 +388,6 @@ pub struct Settings {
     /// 新会话页的「自动模式」开关（跨机同步）。
     #[serde(default)]
     pub auto_mode: bool,
-    /// 是否允许 server 端远程查看和控制本机会话；默认关闭。
-    pub remote_control_enabled: bool,
     /// 新建会话模型选择器中收藏的模型，键格式为 `<agentKind>:<modelId>`。
     pub model_favorites: Vec<String>,
     /// 会话快捷键：按键一键切换项目或模型。
@@ -497,11 +495,10 @@ impl Default for Settings {
             relay_token: String::new(),
             relay_groups: String::new(),
             team_skills_enabled: true,
-            starlink_host_enabled: true,
+            starlink_host_enabled: false,
             starlink_server: String::new(),
             workspace_layout: None,
             auto_mode: false,
-            remote_control_enabled: false,
             model_favorites: Vec::new(),
             session_shortcuts: Vec::new(),
             meteor_enabled: true,
@@ -1008,9 +1005,17 @@ mod tests {
 
     #[test]
     fn remote_control_is_disabled_by_default() {
-        assert!(!Settings::default().remote_control_enabled);
-        let settings: Settings = serde_json::from_str(r#"{"relayToken":"configured"}"#).unwrap();
-        assert!(!settings.remote_control_enabled);
+        assert!(!Settings::default().starlink_host_enabled);
+        let settings: Settings = serde_json::from_str(r#"{"relayToken":"configured","remoteControlEnabled":true}"#).unwrap();
+        assert!(!settings.starlink_host_enabled);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        fs::write(path.join("settings.json"), r#"{"starlinkHostEnabled":true,"remoteControlEnabled":true}"#).unwrap();
+        let mut migrated = Settings::load(&path);
+        assert!(!migrated.starlink_host_enabled);
+        migrated.starlink_host_enabled = true;
+        migrated.save(&path);
+        assert!(Settings::load(&path).starlink_host_enabled);
     }
 
     #[test]
@@ -1191,6 +1196,11 @@ impl Settings {
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok())
             .unwrap_or_default();
+        // Legacy builds persisted "true" even when the user never enabled hosting.
+        // Saving once in this version drops the obsolete remoteControlEnabled field.
+        if raw_value.as_ref().is_some_and(|v| v.get("remoteControlEnabled").is_some()) {
+            settings.starlink_host_enabled = false;
+        }
         // polaris 是高级设置项、默认关：旧配置里遗留的检索模式一律迁移回 none，用户需重新显式开启。
         if raw_value
             .as_ref()

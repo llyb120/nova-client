@@ -9,6 +9,7 @@ import WorkspaceGit from "./WorkspaceGit";
 import { api } from "../ipc";
 import { state, ensureHistoryItems, threadCwdOf } from "../store";
 import { isFileDropBlocked, workspaceFileDropTarget } from "../utils";
+import { isMobileViewport } from "../responsive";
 import { workspaceLayout, setWorkspaceLayout, type WorkspaceMode } from "../workspaceLayout";
 import { collectWorkspaceArtifacts } from "../workspaceArtifacts";
 import { localImagePath } from "../transcriptImage";
@@ -104,17 +105,19 @@ export default function WorkspacePanel(props: {
   type Listing = Awaited<ReturnType<typeof api.listWorkspaceDirectory>>;
   const directories = new Map<string, Promise<Listing>>();
   const aliases = new Map<string, string>();
-  const [preview, setPreview] = createSignal<Preview>();
-  const [error, setError] = createSignal("");
+  // 恢复面板时直接提供初始值。Solid 2 不允许在组件构造和销毁期间写入信号。
+  const restored = remembered?.tabs.find(tab => tab.file.path === remembered.activePath);
+  const [preview, setPreview] = createSignal<Preview | undefined>(restored?.file);
+  const [error, setError] = createSignal(restored?.error ?? "");
   const [loading, setLoading] = createSignal(false);
-  const [source, setSource] = createSignal(false);
-  const [editing, setEditing] = createSignal(false);
-  const [draft, setDraft] = createSignal("");
-  const [original, setOriginal] = createSignal("");
+  const [source, setSource] = createSignal(restored?.source ?? false);
+  const [editing, setEditing] = createSignal(restored?.editing ?? false);
+  const [draft, setDraft] = createSignal(restored?.draft ?? "");
+  const [original, setOriginal] = createSignal(restored?.original ?? "");
   const [saving, setSaving] = createSignal(false);
   const [browse, setBrowse] = createSignal(remembered?.browse ?? false);
   const [treeWidth, setTreeWidth] = createSignal(38);
-  const [saved, setSaved] = createSignal(false);
+  const [saved, setSaved] = createSignal(restored?.saved ?? false);
   const [closing, setClosing] = createSignal<string>();
   const dirty = () => (preview()?.text != null || preview()?.kind === "spreadsheet") && draft() !== normalized(original());
   const draftKey = (path: string) => `${props.threadId}\0${path}`;
@@ -200,9 +203,8 @@ export default function WorkspacePanel(props: {
   });
   onCleanup(() => {
     request++; cancelAnimationFrame(frame);
-    snapshot();
     panels.delete(threadId);
-    panels.set(threadId, { tabs: tabs(), activePath: preview()?.path, browse: browse(), expanded: [...expanded()], filter: filter(), artifactFilter: artifactFilter() });
+    panels.set(threadId, { tabs: snapshotTabs(), activePath: preview()?.path, browse: browse(), expanded: [...expanded()], filter: filter(), artifactFilter: artifactFilter() });
     // ponytail: 最多记住 16 个会话的侧栏状态，更早的丢弃；未保存草稿仍由 drafts 兜底。
     while (panels.size > 16) panels.delete(panels.keys().next().value!);
   });
@@ -234,20 +236,24 @@ export default function WorkspacePanel(props: {
   createEffect(() => !state.loadingThread && state.currentId === props.threadId, ready => {
     if (ready) void ensureHistoryItems().then(refreshArtifacts).catch(e => setError(String(e)));
   });
-  const snapshot = () => {
+  const snapshotTabs = () => {
     const file = preview();
-    if (!file) return;
+    if (!file) return tabs();
     const scroll = codeView?.scrollDOM ?? panel.querySelector<HTMLElement>('.workspace-preview');
-    setTabs(all => all.map(tab => tab.file.path === file.path ? {
+    return tabs().map(tab => tab.file.path === file.path ? {
       file, original: original(), draft: draft(), editing: editing(), source: source(), saved: saved(), error: error(),
       scroll: scroll?.scrollTop ?? 0, start: codeView?.state.selection.main.anchor ?? 0, end: codeView?.state.selection.main.head ?? 0,
-    } : tab));
+    } : tab);
   };
+  const snapshot = () => setTabs(snapshotTabs());
   const activate = (tab: FileTab) => {
     flush(() => {
       setPreview(tab.file); setOriginal(tab.original); setDraft(tab.draft); setEditing(tab.editing);
       setSource(tab.source); setSaved(tab.saved); setError(tab.error); setLoading(false);
     });
+    restorePosition(tab);
+  };
+  const restorePosition = (tab: FileTab) => {
     queueMicrotask(() => {
       if (preview()?.path !== tab.file.path) return;
       const scroll = codeView?.scrollDOM ?? panel.querySelector<HTMLElement>('.workspace-preview');
@@ -329,6 +335,7 @@ export default function WorkspacePanel(props: {
   const open = async (path: string, reload = false, line?: number) => {
     if (saving()) return;
     if (!(await commitSheet())) return;
+    if (isMobileViewport()) setBrowse(false);
     snapshot();
     const existing = tabs().find(tab => tab.file.path === (aliases.get(path) ?? path));
     if (existing && !reload) { await selectTab(existing.file.path); revealLine(line); return; }
@@ -429,7 +436,13 @@ export default function WorkspacePanel(props: {
                 e.preventDefault(); setExpanded(old => { const next = new Set(old); if (e.key === 'ArrowRight') next.add(entry.path); else next.delete(entry.path); return next; });
               }
             }}
-            onClick={() => entry.directory ? setExpanded(old => { const next = new Set(old); if (next.has(entry.path)) next.delete(entry.path); else next.add(entry.path); return next; }) : void open(entry.path)}>
+            onClick={() => {
+              if (entry.directory) {
+                setExpanded(old => { const next = new Set(old); if (next.has(entry.path)) next.delete(entry.path); else next.add(entry.path); return next; });
+              } else {
+                void open(entry.path);
+              }
+            }}>
             <span class="workspace-tree-chevron"><Show when={entry.directory}><IconChevron size={14} open={expanded().has(entry.path)} /></Show></span><FileIcon path={entry.path} directory={entry.directory} /><span>{entry.name}</span>
           </button>
           <Show when={entry.directory && expanded().has(entry.path)}><Directory path={entry.path} depth={props.depth + 1} /></Show>
@@ -469,10 +482,7 @@ export default function WorkspacePanel(props: {
     setWidth(next);
     setWorkspaceLayout({ widthRatio: next / available });
   };
-  if (remembered) {
-    const tab = remembered.tabs.find(tab => tab.file.path === remembered.activePath);
-    if (tab) activate(tab);
-  }
+  if (restored) onSettled(() => { restorePosition(restored); });
   return <aside ref={panel} class={["workspace-panel", { "is-dragging": dragging(), "is-embedded": !!props.embedded }]} style={props.embedded ? undefined : { width: `${width()}px` }} aria-label="产物与项目文件"
     onKeyDown={e => { if (!hideFileChrome() && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); e.stopPropagation(); if (mode() !== "git") void save(); } }}>
     <Show when={!props.embedded}>

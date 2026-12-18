@@ -550,12 +550,14 @@ import { render } from '@solidjs/web';
 import { flush } from 'solid-js';
 import { createSignal, Show } from 'solid-js';
 import WorkspaceTerminal from './src/components/WorkspaceTerminal';
+import { initResponsiveLayout } from './src/responsive';
 import TerminalSessionView from './src/components/TerminalSessionView';
 import { createTerminalTab, getTerminalGroup, terminalApi, closeTerminalTab, sendTerminalCancel, sendTerminalInput, sendTerminalKeySteps } from './src/terminalSessions';
 import { saveSessionDraft, terminalDraftKey } from './src/promptDraft';
 import { api } from './src/ipc';
 import { setSearchReveal, setState } from './src/store';
 import './src/app.css';
+initResponsiveLayout();
 const created=[],closed=[],writes=[],resized=[],acknowledged=[];
 const channels=new Map(),pending=new Map();
 let deferred=false,fail=false,gatedResize=false,rewrittenInit=null;
@@ -861,5 +863,23 @@ render(()=><Fixture/>,document.getElementById('root')!);
   await page.evaluate(()=>window.termTest.closeAll());
   await page.waitForFunction(()=>window.termTest.closed.length===window.termTest.created.length);
   assert.deepEqual(errors,[]);
+  // 用无 Tauri 注入的独立手机页面验证每个触控按键实际传给 PTY 的字节。
+  const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  mobile.setDefaultTimeout(10000);
+  mobile.on('pageerror', error => errors.push(error.message));
+  await mobile.goto(page.url(), { waitUntil: 'domcontentloaded' });
+  await mobile.waitForFunction(() => window.termTest?.status() === 'running');
+  const keys = mobile.getByRole('toolbar', { name: '终端快捷按键' });
+  await keys.waitFor();
+  const start = await mobile.evaluate(() => window.termTest.writes.length);
+  for (const name of ['Esc', 'Ctrl+C', 'Tab', '上方向键', '下方向键', '左方向键', '右方向键', 'Enter']) {
+    await keys.getByRole('button', { name, exact: true }).tap();
+  }
+  await mobile.waitForFunction(n => window.termTest.writes.length >= n + 8, start);
+  const actual = await mobile.evaluate(n => window.termTest.writes.slice(n).map(w => w.data), start);
+  assert.deepEqual(actual, [[27], [3], [9], [27,91,65], [27,91,66], [27,91,68], [27,91,67], [13]]);
+  await mobile.close();
+  assert.deepEqual(errors, []);
+  console.log('PASS mobile terminal keys send exact PTY sequences');
   console.log('Workspace terminal: Nova eye-friendly light/dark themes, no horizontal drift, TUI shortcuts, stable OSC titles/tab DOM, footer status, UTF-8, control keys, tabs, hide/remount, wheel after restore, stable scroll on resize, conversation retention, paste, spawn/close races, errors and AGY split layout passed');
 } catch(error) { if(process.env.TEST_SCREENSHOT&&page)await page.screenshot({path:process.env.TEST_SCREENSHOT}).catch(()=>{}); throw error; } finally { await browser?.close();server?.kill();await Promise.all([`${name}.html`,`${name}.tsx`].map(path=>rm(path,{force:true}))); }

@@ -47,19 +47,20 @@ const HELP: &str = r#"Nova Headless Server
   Nova server config show [--show-token]  查看持久配置
   Nova server config set <键> <值>        更新配置（环境变量使用 env.<NAME>）
   Nova server config unset <键>           清空配置
+  Nova server pairing regenerate          重新生成 Starlink 配对码，断开已配对设备
   Nova server update --check              仅检查 Nova 更新
   Nova server update                      下载并安装最新版本
 
 启动参数：
   --relay-server <URL>   本次运行使用的 Relay/Web 地址
-  --token <TOKEN>        本次运行使用的远控 Token
+  --token <TOKEN>        本次运行使用的团队 Token
   --name <NAME>          本次运行显示的设备名
   --proxy <URL>          本次运行的远程同步代理
   --project <DIR>        本次运行的项目白名单，可重复
   --data-dir <DIR>       Nova 数据目录（默认 ~/.nova）
 
 可配置键：
-  relay-server, token, groups, name, proxy, default-mode
+  relay-server, token, starlink-host-enabled, groups, name, proxy, default-mode
   context（none / fast / super，默认 super）
   lyra-enabled（Lyra 跟随系统代理，无单独代理配置）
   devin-path（Devin CLI 终端）, workbuddy-path（仅 Lyra 本地 provider）
@@ -157,6 +158,12 @@ pub fn maybe_run_management_command() -> Option<Result<(), String>> {
         }
         "project" | "projects" => manage_projects(&args[1..]),
         "config" => manage_config(&args[1..]),
+        "pairing" if args.get(1).map(String::as_str) == Some("regenerate") => {
+            crate::starlink::regenerate_pairing(&data_dir()).and_then(|_| notify_runtime()).map(|_| {
+                println!("Starlink 配对码已更新，请从本机数据目录 starlink-pairing 文件读取 code。");
+            })
+        }
+        "pairing" => Err("用法：Nova server pairing regenerate".into()),
         "update" => {
             let check_only = args[1..].iter().any(|arg| arg == "--check");
             crate::updater::run_server_update(check_only)
@@ -284,6 +291,7 @@ fn show_config(show_token: bool) -> Result<(), String> {
         .collect();
     let value = json!({
         "dataDir": dir,
+        "starlinkHostEnabled": settings.starlink_host_enabled,
         "relayServer": settings.relay_server,
         "token": token,
         "groups": settings.relay_groups,
@@ -345,6 +353,7 @@ fn set_config(key: &str, value: &str) -> Result<(), String> {
     } else {
         match key {
             "relay-server" => settings.relay_server = value.into(),
+            "starlink-host-enabled" => settings.starlink_host_enabled = parse_bool(value)?,
             "token" | "relay-token" => settings.relay_token = value.into(),
             "groups" | "relay-groups" => settings.relay_groups = value.into(),
             "name" => server.name = value.into(),
@@ -368,9 +377,6 @@ fn set_config(key: &str, value: &str) -> Result<(), String> {
             unknown => return Err(format!("未知配置键：{unknown}\n\n{HELP}")),
         }
     }
-    settings.remote_control_enabled = true;
-    // 无头模式没有前端，只能靠 Starlink 被远端驱动，因此恒开 host。
-    settings.starlink_host_enabled = true;
     settings.save(&dir);
     save_server_file(&server)?;
     notify_runtime()?;
@@ -507,8 +513,6 @@ pub fn apply_settings(settings: &mut Settings) {
     if !is_headless() {
         return;
     }
-    settings.remote_control_enabled = true;
-    settings.starlink_host_enabled = true;
     if let Ok(value) = std::env::var(ENV_RELAY_SERVER) {
         settings.relay_server = value;
     }

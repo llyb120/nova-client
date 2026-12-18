@@ -5347,8 +5347,13 @@ export async function initStore() {
   void refreshDelegateSnapshot().catch(() => {});
   void refreshRoamingFolders();
 
-  // Starlink 重连恢复：断线期间的事件全丢了，静默重拉一次清单类数据。
+  // 恢复可见分屏的推流与断线期间遗漏的会话内容，不重放用户命令。
   onStarlinkReconnected(() => {
+    reportActivity(true);
+    const visible = visibleThreadIdsForReport() ?? (state.currentId ? [state.currentId] : []);
+    for (const id of visible) {
+      if (!isPendingThreadId(id)) reloadPaneThread(id);
+    }
     void api.getSettings().then(applySettingsFromBackend).catch(() => {});
     void refreshThreads().catch(() => {});
     void refreshProjects().catch(() => {});

@@ -1,4 +1,4 @@
-//! Shared WS transport for relay messages and remote sync. Business IDs/cursors stay unchanged.
+//! Shared WS transport for relay messages. Business IDs/cursors stay unchanged.
 use crate::http_stream::{decode_sse_json, SSE_IDLE_TIMEOUT_SECS, SSE_MAX_EVENT_BYTES};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -289,7 +289,7 @@ mod tests {
                     msg => requests.push(incoming(msg)),
                 }
             }
-            ws.send(Message::Text(json!({"version":2,"op":"remote.device", "response":{"commands":[]}}).to_string().into())).await.unwrap();
+            ws.send(Message::Text(json!({"version":2,"op":"event", "response":{"commands":[]}}).to_string().into())).await.unwrap();
             for request in requests.into_iter().rev() {
                 ws.send(Message::Text(json!({"version":2,"op":"ack", "requestId":request["requestId"], "response":request["data"]}).to_string().into())).await.unwrap();
             }
@@ -305,12 +305,12 @@ mod tests {
         ready_rx.await.unwrap();
         assert!(socket.request(&base, "other-token", json!({})).await.unwrap().is_err());
         let first = json!({"version":2,"op":"send", "data":"one"});
-        let second = json!({"version":2,"op":"remote.sync", "data":"中文".repeat(1024)});
+        let second = json!({"version":2,"op":"send", "data":"中文".repeat(1024)});
         let (a, b) = tokio::join!(socket.request(&base, "test", first.clone()), socket.request(&base, "test", second.clone()));
         assert_eq!(a.unwrap().unwrap()["response"], first["data"]);
         assert_eq!(b.unwrap().unwrap()["response"], second["data"]);
         assert_eq!(events_rx.recv().await.unwrap()["op"], "ready");
-        assert_eq!(events_rx.recv().await.unwrap()["op"], "remote.device");
+        assert_eq!(events_rx.recv().await.unwrap()["op"], "event");
         stop_tx.send(()).unwrap();
         assert!(timeout(Duration::from_secs(3), runner).await.unwrap().unwrap().is_err());
         assert!(!socket.connected(&base, "test"));

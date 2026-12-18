@@ -122,18 +122,31 @@ export function RemoteDirPickerModal() {
                   <Show when={listing()?.entries.length} fallback={<div class="sel-empty">该目录下没有子目录</div>}>
                     <For each={listing()!.entries}>
                       {(entry) => (
-                        <button
-                          type="button"
+                        <div
                           role="option"
                           aria-selected={selected() === entry.path ? "true" : "false"}
                           class={{ "remote-dir-row": true, active: selected() === entry.path }}
                           title={entry.path}
+                          tabindex={0}
                           onClick={() => setSelected(entry.path)}
                           onDblClick={() => void load(entry.path)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") void load(entry.path);
+                          }}
                         >
                           <span class="remote-dir-name">{entry.name}</span>
-                          <span class="remote-dir-open">双击进入</span>
-                        </button>
+                          <button
+                            type="button"
+                            class="remote-dir-enter"
+                            disabled={loading()}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void load(entry.path);
+                            }}
+                          >
+                            进入
+                          </button>
+                        </div>
                       )}
                     </For>
                   </Show>

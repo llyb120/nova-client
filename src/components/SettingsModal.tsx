@@ -6,7 +6,8 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
-import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
+import { isWebStarlinkMode } from "../starlink/env";
+import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, getStarlinkPairingCode, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
 import { ThemeGallery } from "./ThemePicker";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
 import {
@@ -966,9 +967,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     /** 辅助文件原样回传，发布时不会被清空 */
     files: TeamSkillFile[];
   } | null>(null);
-  const [remoteControlEnabled, setRemoteControlEnabled] = createSignal(
-    s?.remoteControlEnabled ?? false,
-  );
   const [automationMcpEnabled, setAutomationMcpEnabled] = createSignal(
     s?.automationMcpSessionsEnabled ?? false,
   );
@@ -1038,7 +1036,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       setAutomationMcpMsg(`复制失败：${String(err)}`);
     }
   };
-  const [remoteQr, setRemoteQr] = createSignal<{ url: string; dataUrl: string } | null>(null);
+  const [remoteQr, setRemoteQr] = createSignal<{ url: string; dataUrl: string; code: string } | null>(null);
   const [roamingFolders, setRoamingFolders] = createSignal<string[]>(state.roamingFolders);
   const [roamingFoldersLoading, setRoamingFoldersLoading] = createSignal(false);
   // 用户增删改过行：此后漫游目录只以用户操作为准，不再被外部事件覆盖。
@@ -1079,7 +1077,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     const server = slServer().trim();
     const token = slToken().trim();
     if (!server) { setSlError("请先填写 Starlink 中转站地址。"); return; }
-    if (!token) { setSlError("请先填写目标机的团队 Token。"); return; }
+    if (!token) { setSlError("请先填写目标机的 Starlink 配对码。"); return; }
     setSlBusy(true);
     setSlError("");
     setSlNotice("正在验证并连接目标机…");
@@ -1511,9 +1509,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     teamSkillsEnabled: teamSkillsEnabled(),
     // Starlink 开关/地址由独立命令即时落盘，设置页只是展示：
     // 激活时保留磁盘原值（否则保存会回滚目标机的配置），否则取本机 host 的实时状态。
-    starlinkHostEnabled: starlinkStatus().active ? (s?.starlinkHostEnabled ?? true) : starlinkStatus().host.enabled,
+    starlinkHostEnabled: starlinkStatus().active ? (s?.starlinkHostEnabled ?? false) : starlinkStatus().host.enabled,
     starlinkServer: starlinkStatus().active ? (s?.starlinkServer ?? "") : starlinkStatus().localStarlinkServer,
-    remoteControlEnabled: remoteControlEnabled(),
     automationMcpSessionsEnabled: automationMcpEnabled(),
     showAutomationMcpSessions: showAutomationMcpSessions(),
     automationMcpPort: Math.min(65535, Math.max(0, Math.floor(Number(automationMcpPort()) || 0))),
@@ -2066,29 +2063,47 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     }
   };
 
-  const openRemoteQr = async () => {
-    const server = relayServer().trim().replace(/\/+$/, "");
-    const token = relayToken().trim();
-    if (!server || !token) {
-      await message("请先填写中转站地址和身份 token。", {
-        title: "无法生成远控二维码",
-        kind: "warning",
-      });
-      return;
-    }
-    // 必须用 /remote/（带尾斜杠）：服务端把 /remote 307 到 /remote/ 时不会保留 query，token 会被丢掉。
-    const url = `${server}/remote/?token=${encodeURIComponent(token)}`;
+  const [pairingBusy, setPairingBusy] = createSignal(false);
+  const [pairingCopied, setPairingCopied] = createSignal(false);
+  const copyPairing = async (code: string) => {
     try {
-      const dataUrl = await QRCode.toDataURL(url, {
-        width: 280,
-        margin: 1,
-        errorCorrectionLevel: "M",
-      });
-      setRemoteQr({ url, dataUrl });
-    } catch (error) {
-      await message(String(error), { title: "生成远控二维码失败", kind: "error" });
+      await navigator.clipboard.writeText(code);
+      setPairingCopied(true);
+    } catch {
+      await message("请选中配对码手动复制。", { title: "无法使用剪贴板", kind: "info" });
     }
   };
+  const openStarlinkQr = async (regenerate = false) => {
+    // 只使用已保存的本机配置。禁止把目标机的 token 与本机中转地址拼在一起。
+    const status = starlinkStatus();
+    if (pairingBusy() || status.active || !status.host.connected || !status.host.enabled) return;
+    setPairingBusy(true);
+    try {
+      if (regenerate && !await confirm("所有已接入的设备会断开，旧二维码和配对码将失效。继续吗？", {
+        title: "重新生成配对码", kind: "warning",
+      })) return;
+      const server = new URL(status.localRelayServer);
+      if (!["https:", "http:"].includes(server.protocol) || server.username || server.password) {
+        throw new Error("请检查团队中转站地址");
+      }
+      const token = await getStarlinkPairingCode(regenerate);
+      setPairingCopied(false);
+      if (regenerate) setRemoteQr(null);
+      server.pathname = server.pathname.replace(/\/+$/, "") + "/starlink/";
+      server.search = "";
+      // URL 片段不会发往 HTTP 日志，登录页消费后立即移除。
+      const url = server.href.split("#")[0];
+      const dataUrl = await QRCode.toDataURL(url + "#token=" + encodeURIComponent(token), {
+        width: 280, margin: 3, errorCorrectionLevel: "M",
+      });
+      setRemoteQr({ url, dataUrl, code: token });
+    } catch (error) {
+      await message(String(error), { title: "无法生成 Starlink 二维码", kind: "error" });
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
 
   return (
     <div class="modal-backdrop">
@@ -4446,33 +4461,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               </div>
             </Show>
 
-            <div class="field">
-              <div class="remote-control-row">
-                <label class="remote-control-toggle">
-                  <input
-                    type="checkbox"
-                    checked={remoteControlEnabled()}
-                    onChange={(event) => setRemoteControlEnabled(event.currentTarget.checked)}
-                  />
-                  <span>允许 server 端远程控制</span>
-                </label>
-                <button
-                  type="button"
-                  class="btn secondary small"
-                  disabled={
-                    !remoteControlEnabled() ||
-                    !relayServer().trim() ||
-                    !relayToken().trim()
-                  }
-                  onClick={() => void openRemoteQr()}
-                >
-                  远控二维码
-                </button>
-              </div>
-              <span class="field-hint">
-                默认关闭。手动开启并保存后，server 端才可查看会话、读取项目文件或发送远程操作。
-              </span>
-            </div>
 
             <div class="field">
               <div class="remote-control-row">
@@ -4619,10 +4607,11 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           <Show when={tab() === "starlink"}>
             <section class="settings-group">
               <h3 class="settings-group-title">连接目标机</h3>
-              <p class="settings-group-desc">
-                用本机前端操作另一台 Nova：填对方机器的团队 Token，验证通过后整个界面（会话、文件、终端、设置）都改为操作对方后端。断开后回到本机。
-              </p>
-
+              <Show when={!isWebStarlinkMode()}>
+                <p class="settings-group-desc">
+                  用本机前端操作另一台 Nova：填对方机器的 Starlink 配对码，验证通过后整个界面（会话、文件、终端、设置）都改为操作对方后端。断开后回到本机。
+                </p>
+              </Show>
               <Show when={starlinkStatus().active}>
                 <div class="starlink-card on">
                   <div class="starlink-card-head">
@@ -4630,7 +4619,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                       <span class={`starlink-dot ${starlinkStatus().state}`} aria-hidden="true" /> Starlink · {starlinkStatus().hostName || "目标机"}
                     </span>
                     <button type="button" class="btn danger small" disabled={slBusy()} onClick={() => void doStarlinkDisconnect()}>
-                      {slBusy() ? "断开中…" : "断开并返回本机"}
+                      {slBusy() ? "断开中…" : isWebStarlinkMode() ? "断开连接" : "断开并返回本机"}
                     </button>
                   </div>
                   <span class="starlink-card-sub">
@@ -4646,82 +4635,94 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 </div>
               </Show>
 
-              <div class="field">
-                <span class="field-label">中转站地址</span>
-                <input
-                  class="field-input"
-                  value={slServer()}
-                  onInput={(e) => setSlServer(e.currentTarget.value)}
-                  placeholder={starlinkStatus().localRelayServer || RELAY_SERVER_PLACEHOLDER}
-                  disabled={slBusy()}
-                />
-                <span class="field-hint">默认与「团队」里的中转站一致；目标机在另一个中转站时才需要改。</span>
-              </div>
-
-              <label class="field">
-                <span class="field-label">目标机团队 Token</span>
-                <div class="relay-token-row">
+              <Show when={!isWebStarlinkMode()}>
+                <div class="field">
+                  <span class="field-label">中转站地址</span>
                   <input
                     class="field-input"
-                    type={slShowToken() ? "text" : "password"}
-                    value={slToken()}
-                    onInput={(e) => setSlToken(e.currentTarget.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter") void doStarlinkConnect(); }}
-                    placeholder="目标机「团队」页里的身份 token"
+                    value={slServer()}
+                    onInput={(e) => setSlServer(e.currentTarget.value)}
+                    placeholder={starlinkStatus().localRelayServer || RELAY_SERVER_PLACEHOLDER}
                     disabled={slBusy()}
-                    autocomplete="off"
                   />
-                  <button type="button" class="btn secondary small" onClick={() => setSlShowToken(!slShowToken())}>
-                    {slShowToken() ? "隐藏" : "显示"}
-                  </button>
+                  <span class="field-hint">默认与「团队」里的中转站一致；目标机在另一个中转站时才需要改。</span>
                 </div>
-                <span class="field-hint">
-                  对方需要在「Starlink」里开启本机服务，并已配置可用的团队 token；两端必须连同一个中转站。
-                </span>
-              </label>
 
-              <div class="starlink-inline">
-                <button type="button" class="btn primary" disabled={slBusy() || !slToken().trim()} onClick={() => void doStarlinkConnect()}>
-                  {slBusy() ? "验证中…" : starlinkStatus().active ? "切换连接" : "验证并连接"}
-                </button>
-                <Show when={slNotice()}><span class="field-hint" style={{ margin: 0 }}>{slNotice()}</span></Show>
-              </div>
+                <label class="field">
+                  <span class="field-label">目标机配对码</span>
+                  <div class="relay-token-row">
+                    <input
+                      class="field-input"
+                      type={slShowToken() ? "text" : "password"}
+                      value={slToken()}
+                      onInput={(e) => setSlToken(e.currentTarget.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") void doStarlinkConnect(); }}
+                      placeholder="目标机「Starlink → 手机扫码接入」中的配对码"
+                      disabled={slBusy()}
+                      autocomplete="off"
+                    />
+                    <button type="button" class="btn secondary small" onClick={() => setSlShowToken(!slShowToken())}>
+                      {slShowToken() ? "隐藏" : "显示"}
+                    </button>
+                  </div>
+                  <span class="field-hint">
+                    对方需要在「Starlink」里开启本机服务，并已配置可用的团队 token；两端必须连同一个中转站。
+                  </span>
+                </label>
+
+                <div class="starlink-inline">
+                  <button type="button" class="btn primary" disabled={slBusy() || !slToken().trim()} onClick={() => void doStarlinkConnect()}>
+                    {slBusy() ? "验证中…" : starlinkStatus().active ? "切换连接" : "验证并连接"}
+                  </button>
+                  <Show when={slNotice()}><span class="field-hint" style={{ margin: 0 }}>{slNotice()}</span></Show>
+                </div>
+              </Show>
               <Show when={slError()}><p class="starlink-error">{slError()}</p></Show>
             </section>
 
-            <section class="settings-group">
-              <h3 class="settings-group-title">本机 Starlink 服务</h3>
-              <p class="settings-group-desc">
-                开启后，其他人用你的团队 Token 就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
-              </p>
-              <div class="starlink-card">
-                <div class="starlink-card-head">
-                  <label class="backend-switch">
-                    <input
-                      type="checkbox"
-                      checked={starlinkStatus().host.enabled}
-                      onChange={(e) => void toggleHostEnabled(e.currentTarget.checked)}
-                    />
-                    <span>允许其他 Nova 通过 Starlink 连接本机</span>
-                  </label>
+            <Show when={!isWebStarlinkMode()}>
+              <section class="settings-group">
+                <h3 class="settings-group-title">本机 Starlink 服务</h3>
+                <p class="settings-group-desc">
+                  关闭时也暂停团队在线、分享和漫游同步。开启后，持有配对码的人就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
+                </p>
+                <div class="starlink-card">
+                  <div class="starlink-card-head">
+                    <label class="backend-switch">
+                      <input
+                        type="checkbox"
+                        checked={starlinkStatus().host.enabled}
+                        onChange={(e) => void toggleHostEnabled(e.currentTarget.checked)}
+                      />
+                      <span>允许其他 Nova 或手机浏览器通过 Starlink 连接本机</span>
+                    </label>
+                    <span class="starlink-card-sub">
+                      {(() => {
+                        const host = starlinkStatus().host;
+                        if (!host.enabled) return "未开启";
+                        if (!host.hasToken) return "未配置团队 token";
+                        if (host.lastError) return `错误：${host.lastError}`;
+                        if (host.connected) return host.clients > 0 ? `已就绪 · ${host.clients} 台接入` : "已就绪 · 等待连接";
+                        return "正在连接中转站…";
+                      })()}
+                    </span>
+                  </div>
                   <span class="starlink-card-sub">
-                    {(() => {
-                      const host = starlinkStatus().host;
-                      if (!host.enabled) return "未开启";
-                      if (!host.hasToken) return "未配置团队 token";
-                      if (host.lastError) return `错误：${host.lastError}`;
-                      if (host.connected) return host.clients > 0 ? `已就绪 · ${host.clients} 台接入` : "已就绪 · 等待连接";
-                      return "正在连接中转站…";
-                    })()}
+                    本机中转站：{starlinkStatus().localRelayServer || "未配置"}
+                    <br />
+                    开关即时保存并立即生效，不需重启；关闭会断掉现有接入。
                   </span>
+                  <Show when={!starlinkStatus().active}>
+                    <div>
+                      <button type="button" class="btn secondary small"
+                        disabled={!starlinkStatus().host.connected || !starlinkStatus().host.enabled}
+                        onClick={() => void openStarlinkQr()}>手机扫码接入</button>
+                      <p class="field-hint">手机和另一台 Nova 共用长期配对码。关闭服务会断开连接，重新生成配对码可撤销全部配对。</p>
+                    </div>
+                  </Show>
                 </div>
-                <span class="starlink-card-sub">
-                  本机中转站：{starlinkStatus().localRelayServer || "未配置"}
-                  <br />
-                  开关即时保存并立即生效，不需重启；关闭会断掉现有接入。
-                </span>
-              </div>
-            </section>
+              </section>
+            </Show>
           </Show>
 
           {/* ===== Worktree ===== */}
@@ -5194,15 +5195,23 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           <div class="modal-backdrop remote-qr-backdrop" onClick={() => setRemoteQr(null)}>
             <div class="modal remote-qr-modal" onClick={(event) => event.stopPropagation()}>
               <div class="modal-head">
-                <span>远控二维码</span>
+                <span>Starlink 配对</span>
                 <button class="icon-btn" onClick={() => setRemoteQr(null)}>
                   <IconX size={16} />
                 </button>
               </div>
               <div class="modal-body remote-qr-body">
-                <img src={qr().dataUrl} alt="远控二维码" />
-                <span class="field-hint">使用手机扫码打开中转站远控页面。</span>
+                <img src={qr().dataUrl} alt="Starlink 手机接入二维码" />
+                <span class="field-hint">手机扫码，或在另一台 Nova 的 Starlink 中输入下方长期配对码。请勿分享二维码或配对码。</span>
                 <code class="remote-qr-url">{qr().url}</code>
+                <code class="remote-qr-url pairing-code" aria-label="长期配对码">{qr().code}</code>
+                <div class="pairing-actions">
+                  <button type="button" class="btn primary small" disabled={pairingBusy()}
+                    onClick={() => void copyPairing(qr().code)}>{pairingCopied() ? "已复制" : "复制配对码"}</button>
+                  <button type="button" class="btn secondary small"
+                    disabled={pairingBusy() || !starlinkStatus().host.connected || !starlinkStatus().host.enabled}
+                    onClick={() => void openStarlinkQr(true)}>重新生成</button>
+                </div>
               </div>
             </div>
           </div>

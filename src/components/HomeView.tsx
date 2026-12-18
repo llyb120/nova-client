@@ -1,5 +1,7 @@
+import { effectsReady } from "../themeEffects";
+import { isWebStarlinkMode } from "../starlink/env";
 import { message } from "@tauri-apps/plugin-dialog";
-import { createEffect, createMemo, createSignal, deep, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, deep, For, lazy, Loading, onCleanup, onSettled, Show, untrack } from "solid-js";
 
 import { api } from "../ipc";
 import { latestFireStage } from "../threadDisplay";
@@ -47,6 +49,7 @@ import { ModelPicker, stepModelEffort } from "./ConfigSelects";
 import { AntigravityAccountPicker } from "./AntigravityAccountPicker";
 import { AntigravityQuotaBadge } from "./AntigravityQuotaBadge";
 import { CodexQuotaBadge } from "./CodexQuotaBadge";
+import { isTouchDevice } from "../responsive";
 import {
   IconAntigravity,
   IconClue,
@@ -54,6 +57,7 @@ import {
   IconFolder,
   IconLogo,
   IconLyra,
+  IconPaperclip,
   IconSend,
   IconTerminalKind,
   IconX,
@@ -67,8 +71,8 @@ import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
 import { TypewriterText } from "./TypewriterText";
 
-import FateHome from "./fate/FateHome";
-import Shinjuku from "./shinjuku/Shinjuku";
+const FateHome = lazy(() => import("./fate/FateHome"));
+const Shinjuku = lazy(() => import("./shinjuku/Shinjuku"));
 
 const LAST_NEW_THREAD_PROJECT_KEY = "fd:lastNewThreadProject";
 const AUTO_MODE_KEY = "fd:newThreadAutoMode";
@@ -565,6 +569,13 @@ export function HomeView() {
   };
 
   const composerPlaceholder = () => {
+    if (isTouchDevice()) {
+      if (auto()) return "描述任务，自动选择项目与模型";
+      if (!simpleMode() && !cwd() && !roam()) return "先选择一个项目目录…";
+      if (terminalTargetId() !== undefined) return "输入内容，点发送打开终端";
+      const target = roam();
+      return target ? `描述任务，将在 ${target.peer.name} 的机器上执行` : "描述任务，回车换行";
+    }
     if (simpleMode()) return "描述任务，Enter 发送 · Shift+Enter 换行";
     if (auto()) return "描述任务，自动选择项目与模型（Enter 发送 · Ctrl+Enter 临时会话）";
     if (terminalTargetId() !== undefined) return cwd()
@@ -929,6 +940,7 @@ export function HomeView() {
       return;
     }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      if (isTouchDevice() && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       // Alt+Enter：在 git worktree 中执行（弹窗填分支名）
       if (e.altKey && !simpleMode()) {
@@ -948,16 +960,16 @@ export function HomeView() {
   return (
     <main class="home">
       <Show when={state.theme === "ink-dark"}><StarAtlasView /></Show>
-      <Show when={isSteinsTheme(state.theme)}><SteinsArt /></Show>
-      <Show when={isFateTheme(state.theme)}><FateHome hasRecent={recent().length > 0} /></Show>
+      <Show when={effectsReady() && isSteinsTheme(state.theme)}><SteinsArt /></Show>
+      <Show when={effectsReady() && isFateTheme(state.theme)}><Loading><FateHome hasRecent={recent().length > 0} /></Loading></Show>
       <div class="home-center">
-        <Show when={state.theme === "shinjuku"}>
-          <Shinjuku
+        <Show when={effectsReady() && state.theme === "shinjuku"}>
+          <Loading><Shinjuku
             agentKind={terminalPreset()?.mode ?? agentKind()}
             model={terminalPreset()?.model ?? model()}
             peer={effectiveRoaming() ? roamPeerToken() : undefined}
             automatic={auto()}
-          />
+          /></Loading>
         </Show>
         <Show when={state.theme === "ink-dark"}><StarAtlasIntro /></Show>
         <Show when={state.theme !== "ink-dark" && !isFateTheme(state.theme) && state.theme !== "shinjuku"}>
@@ -1252,6 +1264,17 @@ export function HomeView() {
             <div class="composer-actions">
               <Show when={supportsSessionDelegate()}>
                 <SessionDelegateBar draftMode />
+              </Show>
+              <Show when={isWebStarlinkMode()}>
+                <button
+                  type="button"
+                  class="composer-btn attach"
+                  onClick={() => void attach.pickFiles()}
+                  title="添加图片或文件附件"
+                  aria-label="添加附件"
+                >
+                  <IconPaperclip size={15} />
+                </button>
               </Show>
               <button
                 class="composer-btn send"

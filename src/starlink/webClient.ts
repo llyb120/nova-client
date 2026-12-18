@@ -1,0 +1,1008 @@
+/**
+ * 纯浏览器 / 手机 PWA 版 Starlink 客户端。
+ *
+ * 与 `src-tauri/src/starlink.rs` 的 `StarlinkClient` 使用完全一致的线协议：
+ *   - 文本帧（< 1024 B）与 gzip 二进制帧（>= 1024 B，上限 32 MiB）
+ *   - `invoke` / `invoke.res`（含 JSON 字符串响应与 raw base64 响应）
+ *   - `subscribe` / `unsubscribe` / `emit` / `event`
+ *   - `channel`（按 index 保序投递给 `WebChannel`）
+ *   - `asset` / `asset.res`（目标机图片读取）
+ *   - 断线指数退避重连 + 手机切回前台/网络恢复即时重连
+ */
+import type { StarlinkStatus } from "./bridge";
+import { defaultWebStarlinkServer, isStarlinkWebProxyHost } from "./env";
+
+/** 与 `@tauri-apps/api/core` 的 `SERIALIZE_TO_IPC_FN` 保持一致，避免强绑定 Tauri 运行时模块。 */
+const SERIALIZE_TO_IPC_FN = "__TAURI_TO_IPC_KEY__";
+
+const MAX_FRAME_BYTES = 32 * 1024 * 1024;
+const COMPRESS_MIN_BYTES = 1024;
+const BINARY_ENVELOPE_MAGIC_0 = 0x4e; // 'N'
+const BINARY_ENVELOPE_MAGIC_1 = 0x56; // 'V'
+const BINARY_ENVELOPE_MAX_HEADER = 64 * 1024;
+const BINARY_BODY_SYMBOL = Symbol("nvBinaryBody");
+const CONNECT_TIMEOUT_MS = 15_000;
+const ASSET_TIMEOUT_MS = 20_000;
+const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10_000];
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export function normalizeServerUrl(input: string, fallbackOrigin = defaultWebStarlinkServer()): string {
+  const trimmed = (input || "").trim();
+  const base = trimmed || fallbackOrigin;
+  if (!base) return "";
+  const withScheme = /^[a-z]+:\/\//i.test(base) ? base : `https://${base}`;
+  return withScheme.replace(/\/+$/, "");
+}
+
+function toWebSocketBase(httpOrWs: string): string {
+  if (httpOrWs.startsWith("https://")) return `wss://${httpOrWs.slice("https://".length)}`;
+  if (httpOrWs.startsWith("http://")) return `ws://${httpOrWs.slice("http://".length)}`;
+  return httpOrWs;
+}
+
+/**
+ * 拼出浏览器建连 `/v2/starlink/client` 的 WebSocket URL。
+ *   - Cookie 鉴权模式（纯中转站托管）：直接连接同源 `/v2/starlink/client`，由浏览器自动携带 `HttpOnly` Cookie，不在 URL 暴露 token。
+ *   - 手动/扫码直连模式：浏览器原生 WebSocket 无法自定义 `Authorization` 请求头，走 query `token`（或内置桥接代理）。
+ */
+export function buildStarlinkClientWsUrl(
+  server: string,
+  token: string,
+  options: {
+    version?: string;
+    proxyOrigin?: string;
+    cookieAuth?: boolean;
+    caps?: string;
+  } = {},
+): string {
+  const normalized = normalizeServerUrl(server);
+  if (!normalized) throw new Error("请先填写 Starlink 中转站地址");
+  const version = options.version || "";
+  const caps = options.caps || "";
+
+  if (options.cookieAuth) {
+    const wsBase = toWebSocketBase(normalized);
+    const params = new URLSearchParams();
+    if (version) params.set("version", version);
+    if (caps) params.set("caps", caps);
+    const qs = params.toString();
+    return qs ? `${wsBase}/v2/starlink/client?${qs}` : `${wsBase}/v2/starlink/client`;
+  }
+
+  const cleanToken = token.trim();
+  if (!cleanToken) throw new Error("请先填写目标机的团队 Token");
+
+  const proxyOrigin = options.proxyOrigin?.trim().replace(/\/+$/, "");
+  if (proxyOrigin) {
+    const wsBase = toWebSocketBase(proxyOrigin);
+    const params = new URLSearchParams({ token: cleanToken, server: normalized });
+    if (version) params.set("version", version);
+    if (caps) params.set("caps", caps);
+    return `${wsBase}/v2/starlink/client?${params.toString()}`;
+  }
+  const wsBase = toWebSocketBase(normalized);
+  const params = new URLSearchParams({ token: cleanToken });
+  if (version) params.set("version", version);
+  if (caps) params.set("caps", caps);
+  return `${wsBase}/v2/starlink/client?${params.toString()}`;
+}
+
+export function encodeBase64Bytes(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    const slice = bytes.subarray(i, Math.min(i + chunk, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export function decodeBase64Bytes(base64: string): Uint8Array {
+  const binary = atob(base64.trim());
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function readStreamWithLimit(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error("Starlink 帧超过 32 MiB");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+export async function encodeStarlinkFrame(
+  frame: Record<string, unknown>,
+  zeroDecompressRoute = false,
+): Promise<string | Uint8Array> {
+  const json = JSON.stringify(frame);
+  const raw = textEncoder.encode(json);
+  if (raw.byteLength > MAX_FRAME_BYTES) {
+    throw new Error("Starlink 帧超过 32 MiB");
+  }
+  if (raw.byteLength < COMPRESS_MIN_BYTES || typeof CompressionStream === "undefined") {
+    return json;
+  }
+  try {
+    const cs = new CompressionStream("gzip");
+    const writer = cs.writable.getWriter();
+    const writePromise = writer.write(raw).then(() => writer.close());
+    const readPromise = readStreamWithLimit(cs.readable, MAX_FRAME_BYTES);
+    const [, compressed] = await Promise.all([writePromise, readPromise]);
+    if (zeroDecompressRoute) {
+      return encodeStarlinkBinaryEnvelope({ op: "_z" }, compressed);
+    }
+    return compressed;
+  } catch {
+    // 浏览器不支持 gzip 流时安全退回纯文本帧（Host 侧同样接受 <=32MiB 文本帧）。
+    return json;
+  }
+}
+
+/** 构造零 Base64 NV 二进制封包：`[2B "NV"][4B headerLen BE][JSON header][binary body]`。 */
+export function encodeStarlinkBinaryEnvelope(
+  header: Record<string, unknown>,
+  body: Uint8Array,
+): Uint8Array {
+  const headerBytes = textEncoder.encode(JSON.stringify(header));
+  if (headerBytes.byteLength === 0 || headerBytes.byteLength > BINARY_ENVELOPE_MAX_HEADER) {
+    throw new Error("Starlink 二进制帧头超限");
+  }
+  const total = 6 + headerBytes.byteLength + body.byteLength;
+  if (total > MAX_FRAME_BYTES) {
+    throw new Error("Starlink 二进制帧超过 32 MiB");
+  }
+  const out = new Uint8Array(total);
+  out[0] = BINARY_ENVELOPE_MAGIC_0;
+  out[1] = BINARY_ENVELOPE_MAGIC_1;
+  const view = new DataView(out.buffer);
+  view.setUint32(2, headerBytes.byteLength, false);
+  out.set(headerBytes, 6);
+  out.set(body, 6 + headerBytes.byteLength);
+  return out;
+}
+
+export function getDecodedBinaryBody(frame: Record<string, unknown>): Uint8Array | undefined {
+  return (frame as Record<symbol, unknown>)[BINARY_BODY_SYMBOL] as Uint8Array | undefined;
+}
+
+export async function decodeStarlinkFrame(data: string | ArrayBuffer | Uint8Array | Blob): Promise<Record<string, unknown>> {
+  if (typeof data === "string") {
+    if (textEncoder.encode(data).byteLength > MAX_FRAME_BYTES) {
+      throw new Error("Starlink 帧超过 32 MiB");
+    }
+    return JSON.parse(data) as Record<string, unknown>;
+  }
+  const bytes = data instanceof Uint8Array
+    ? data
+    : data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : new Uint8Array(await data.arrayBuffer());
+  // NV 二进制直通封包（零 Base64）：`[2B "NV"][4B headerLen BE][JSON header][binary body]`。
+  if (
+    bytes.byteLength >= 6
+    && bytes[0] === BINARY_ENVELOPE_MAGIC_0
+    && bytes[1] === BINARY_ENVELOPE_MAGIC_1
+  ) {
+    if (bytes.byteLength > MAX_FRAME_BYTES) throw new Error("Starlink 二进制帧超过 32 MiB");
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const headerLen = view.getUint32(2, false);
+    if (headerLen === 0 || headerLen > BINARY_ENVELOPE_MAX_HEADER || 6 + headerLen > bytes.byteLength) {
+      throw new Error("Starlink 二进制帧头无效");
+    }
+    const header = JSON.parse(textDecoder.decode(bytes.subarray(6, 6 + headerLen))) as Record<string, unknown>;
+    const body = bytes.subarray(6 + headerLen);
+    if (header.op === "_z") {
+      // 中转站零解压透传封包：body 为完整 gzip-JSON。
+      return decodeStarlinkFrame(body);
+    }
+    Object.defineProperty(header, BINARY_BODY_SYMBOL, {
+      value: body,
+      enumerable: false,
+      configurable: true,
+    });
+    return header;
+  }
+  const isGzip = bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+  if (!isGzip) {
+    if (bytes.byteLength > MAX_FRAME_BYTES) throw new Error("Starlink 帧超过 32 MiB");
+    return JSON.parse(textDecoder.decode(bytes)) as Record<string, unknown>;
+  }
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("当前浏览器不支持 gzip 解压，请升级浏览器版本");
+  }
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  const inputCopy = new Uint8Array(bytes.byteLength);
+  inputCopy.set(bytes);
+  const writePromise = writer.write(inputCopy).then(() => writer.close());
+  const readPromise = readStreamWithLimit(ds.readable, MAX_FRAME_BYTES);
+  const [, raw] = await Promise.all([writePromise, readPromise]);
+  return JSON.parse(textDecoder.decode(raw)) as Record<string, unknown>;
+}
+
+/** 计算与 Rust `target_id` 一致的 16 位十六进制标识（非安全 HTTP 下自动降级为确定性哈希）。 */
+export async function computeTargetId(token: string): Promise<string> {
+  const bytes = textEncoder.encode(token);
+  if (typeof globalThis.crypto?.subtle?.digest === "function") {
+    try {
+      const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+      return Array.from(digest.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+    } catch {
+      // fall through
+    }
+  }
+  // 非 HTTPS 局域网测试环境可能没有 crypto.subtle，退回 64-bit FNV-1a 确定性摘要。
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+function serializeIpcValue(value: unknown): unknown {
+  if (value == null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(serializeIpcValue);
+  const record = value as Record<string, unknown>;
+  const custom = record[SERIALIZE_TO_IPC_FN];
+  if (typeof custom === "function") {
+    return (custom as () => unknown).call(value);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (v !== undefined) out[k] = serializeIpcValue(v);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- WebChannel
+
+type RawChannelDelivery = { message: unknown; index: number };
+type ChannelCallback = (payload: RawChannelDelivery) => void;
+
+const webChannelCallbacks = new Map<number, ChannelCallback>();
+let nextWebChannelId = 1;
+
+export function registerWebChannelCallback(cb: ChannelCallback): number {
+  const id = nextWebChannelId++;
+  webChannelCallbacks.set(id, cb);
+  return id;
+}
+
+export function unregisterWebChannelCallback(id: number): void {
+  webChannelCallbacks.delete(id);
+}
+
+export function dispatchWebChannelFrame(chId: number, payload: RawChannelDelivery): void {
+  const cb = webChannelCallbacks.get(chId);
+  if (!cb) return;
+  try {
+    cb(payload);
+  } catch (error) {
+    console.error("[starlink-web] Channel 回调执行失败", error);
+  }
+}
+
+/** 兼容 `@tauri-apps/api/core` 的 `Channel<T>`：按 index 保序投递远端流消息（终端 PTY 等）。 */
+export class WebChannel<T = unknown> {
+  readonly id: number;
+  private _onmessage: ((response: T) => void) | undefined;
+  private nextIndex = 0;
+  private pending = new Map<number, T>();
+
+  constructor(onmessage?: (response: T) => void) {
+    this._onmessage = onmessage;
+    this.id = registerWebChannelCallback((raw) => {
+      const msg = raw.message as T;
+      const index = Number(raw.index);
+      if (!Number.isSafeInteger(index) || index < this.nextIndex) return;
+      this.pending.set(index, msg);
+      this.flushPending();
+    });
+  }
+
+  dispose(): void {
+    unregisterWebChannelCallback(this.id);
+    this.pending.clear();
+    this._onmessage = undefined;
+  }
+
+  get onmessage(): ((response: T) => void) | undefined {
+    return this._onmessage;
+  }
+
+  set onmessage(handler: ((response: T) => void) | undefined) {
+    this._onmessage = handler;
+    this.flushPending();
+  }
+
+  private flushPending(): void {
+    while (this._onmessage && this.pending.has(this.nextIndex)) {
+      const message = this.pending.get(this.nextIndex)!;
+      this.pending.delete(this.nextIndex++);
+      this._onmessage(message);
+    }
+  }
+
+  [SERIALIZE_TO_IPC_FN](): string {
+    return `__CHANNEL__:${this.id}`;
+  }
+
+  toJSON(): string {
+    return this[SERIALIZE_TO_IPC_FN]();
+  }
+}
+
+// ---------------------------------------------------------------- WebSocket 客户端
+
+type PendingInvoke = {
+  resolve: (value: unknown) => void;
+  reject: (reason?: unknown) => void;
+};
+
+type PendingAsset = {
+  resolve: (value: { mime: string; bytes: Uint8Array }) => void;
+  reject: (reason?: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+export interface WebSocketLike {
+  readonly readyState: number;
+  binaryType: string;
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: string | ArrayBuffer | Uint8Array | Blob }) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
+  send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void;
+  close(code?: number, reason?: string): void;
+}
+
+export type WebSocketFactory = (url: string) => WebSocketLike;
+
+const WS_OPEN = 1;
+
+function mapCloseReason(code?: number, reason?: string): string {
+  if (reason && reason.trim()) return reason.trim();
+  switch (code) {
+    case 4401:
+    case 1008:
+      return "目标机 token 无效或未授权";
+    case 4503:
+      return "目标机不在线或未开启 Starlink";
+    case 4404:
+      return "中转站未提供 Starlink 端点或暂不支持浏览器直连，请升级中转站或使用桥接服务";
+    default:
+      return "Starlink 连接已断开，请检查中转站地址、浏览器鉴权支持与目标机在线状态";
+  }
+}
+
+export type RemoteEventListener = (event: { event: string; id: number; payload: unknown }) => void;
+
+export class WebStarlinkClient {
+  private wsFactory: WebSocketFactory;
+  private socket: WebSocketLike | null = null;
+  private cancelHandshake?: () => void;
+  private generation = 0;
+  private nextRequestId = 1;
+  private sendChain: Promise<void> = Promise.resolve();
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private token = "";
+  private cookieAuth = false;
+  private relayBinary = false;
+  private lifecycleBound = false;
+
+  private statusValue: StarlinkStatus = {
+    active: false,
+    state: "disconnected",
+    server: "",
+    targetId: "",
+    hostName: "",
+    hostVersion: "",
+    lastError: null,
+    localRelayServer: "",
+    localStarlinkServer: "",
+    host: {
+      enabled: false,
+      connected: false,
+      clients: 0,
+      name: "",
+      hasToken: false,
+      lastError: null,
+    },
+  };
+
+  private pendingInvokes = new Map<number, PendingInvoke>();
+  private pendingAssets = new Map<number, PendingAsset>();
+  private subscribedEvents = new Set<string>();
+  private statusListeners = new Set<(status: StarlinkStatus) => void>();
+  private eventListeners = new Set<RemoteEventListener>();
+
+  constructor(wsFactory?: WebSocketFactory) {
+    this.wsFactory = wsFactory ?? ((url) => new WebSocket(url) as unknown as WebSocketLike);
+  }
+
+  getStatus(): StarlinkStatus {
+    return { ...this.statusValue, host: { ...this.statusValue.host } };
+  }
+
+  isActive(): boolean {
+    return this.statusValue.active;
+  }
+
+  isConnected(): boolean {
+    return this.statusValue.active && this.statusValue.state === "connected" && this.socket?.readyState === WS_OPEN;
+  }
+
+  onStatusChange(listener: (status: StarlinkStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => this.statusListeners.delete(listener);
+  }
+
+  onRemoteEvent(listener: RemoteEventListener): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  private emitStatus(): void {
+    const snap = this.getStatus();
+    for (const listener of [...this.statusListeners]) {
+      try {
+        listener(snap);
+      } catch (error) {
+        console.error("[starlink-web] 状态监听失败", error);
+      }
+    }
+  }
+
+  private bindMobileLifecycle(): void {
+    if (this.lifecycleBound || typeof window === "undefined") return;
+    this.lifecycleBound = true;
+    const nudgeReconnect = () => {
+      if (!this.statusValue.active || (!this.token && !this.cookieAuth)) return;
+      if (this.socket) return;
+      this.reconnectAttempt = 0;
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      const generation = this.generation;
+      void this.openSession(generation, false).catch(() => this.scheduleReconnect(generation));
+    };
+    window.addEventListener("online", nudgeReconnect);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") nudgeReconnect();
+      });
+    }
+  }
+
+  async connect(
+    server: string,
+    token: string,
+    options: { cookieAuth?: boolean } = {},
+  ): Promise<StarlinkStatus> {
+    this.bindMobileLifecycle();
+    const normalized = normalizeServerUrl(server);
+    const cookieAuth = options.cookieAuth === true;
+    const cleanToken = token.trim();
+    if (!normalized) throw new Error("请先填写 Starlink 中转站地址");
+    if (!cookieAuth && !cleanToken) throw new Error("请先填写目标机的团队 Token");
+
+    this.shutdownInternal(false);
+    const generation = ++this.generation;
+    this.token = cleanToken;
+    this.cookieAuth = cookieAuth;
+    this.reconnectAttempt = 0;
+    const targetId = cleanToken ? await computeTargetId(cleanToken) : "";
+    if (generation !== this.generation) {
+      throw new Error("连接已取消");
+    }
+
+    this.statusValue = {
+      ...this.statusValue,
+      active: false,
+      state: "connecting",
+      server: normalized,
+      targetId,
+      hostName: "",
+      hostVersion: "",
+      lastError: null,
+      localStarlinkServer: normalized,
+    };
+    this.emitStatus();
+
+    try {
+      await this.openSession(generation, true);
+      return this.getStatus();
+    } catch (error) {
+      if (generation === this.generation) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.shutdownInternal(false);
+        this.statusValue.lastError = message;
+        this.emitStatus();
+      }
+      throw error;
+    }
+  }
+
+  disconnect(): StarlinkStatus {
+    this.shutdownInternal(true);
+    return this.getStatus();
+  }
+
+  private shutdownInternal(emit: boolean): void {
+    this.generation += 1;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.cancelHandshake?.();
+    const ws = this.socket;
+    this.socket = null;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try { ws.close(1000, "disconnect"); } catch { /* ignore */ }
+    }
+    this.token = "";
+    this.cookieAuth = false;
+    this.relayBinary = false;
+    this.subscribedEvents.clear();
+    this.failPending("Starlink 连接已断开");
+    this.statusValue = {
+      ...this.statusValue,
+      active: false,
+      state: "disconnected",
+      hostName: "",
+      hostVersion: "",
+      lastError: null,
+    };
+    if (emit) this.emitStatus();
+  }
+
+  private failPending(message: string): void {
+    const invokes = [...this.pendingInvokes.values()];
+    this.pendingInvokes.clear();
+    for (const item of invokes) item.reject(new Error(message));
+
+    const assets = [...this.pendingAssets.values()];
+    this.pendingAssets.clear();
+    for (const item of assets) {
+      clearTimeout(item.timer);
+      item.reject(new Error(message));
+    }
+  }
+
+  private openSession(generation: number, initial: boolean): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (generation !== this.generation) {
+        reject(new Error("连接已取消"));
+        return;
+      }
+      const proxyOrigin = !this.cookieAuth && isStarlinkWebProxyHost() && typeof window !== "undefined"
+        ? window.location.origin
+        : undefined;
+      let wsUrl: string;
+      try {
+        wsUrl = buildStarlinkClientWsUrl(this.statusValue.server, this.token, {
+          version: typeof __NOVA_APP_VERSION__ !== "undefined" ? __NOVA_APP_VERSION__ : "",
+          proxyOrigin,
+          cookieAuth: this.cookieAuth,
+          caps: "bin,batch",
+        });
+      } catch (error) {
+        reject(error);
+        return;
+      }
+
+      let ws: WebSocketLike;
+      try {
+        ws = this.wsFactory(wsUrl);
+        ws.binaryType = "arraybuffer";
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+
+      this.socket = ws;
+      let handshakeDone = false;
+      let settled = false;
+      let handshakeTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        if (handshakeDone || generation !== this.generation) return;
+        try { ws.close(4000, "handshake timeout"); } catch { /* ignore */ }
+        finishFailure("连接 Starlink 超时，请检查中转站地址与目标机是否在线");
+      }, CONNECT_TIMEOUT_MS);
+
+      const cancel = () => finishFailure("连接已取消");
+      this.cancelHandshake = cancel;
+      const clearHandshakeTimer = () => {
+        if (this.cancelHandshake === cancel) this.cancelHandshake = undefined;
+        if (handshakeTimer !== null) {
+          clearTimeout(handshakeTimer);
+          handshakeTimer = null;
+        }
+      };
+
+      const finishSuccess = () => {
+        if (settled) return;
+        settled = true;
+        clearHandshakeTimer();
+        resolve();
+      };
+
+      const finishFailure = (message: string) => {
+        if (settled) return;
+        settled = true;
+        clearHandshakeTimer();
+        reject(new Error(message));
+      };
+
+      let recvChain: Promise<void> = Promise.resolve();
+      const handleDecodedFrame = async (frame: Record<string, unknown>) => {
+        if (generation !== this.generation || this.socket !== ws) return;
+        if (!handshakeDone) {
+          if (frame.op === "ready") {
+            this.reconnectAttempt = 0;
+            this.relayBinary = frame.binaryEnvelope === true;
+            const hostName = typeof frame.hostName === "string" ? frame.hostName : this.statusValue.hostName;
+            const hostVersion = typeof frame.hostVersion === "string" ? frame.hostVersion : this.statusValue.hostVersion;
+            let targetId = typeof frame.targetId === "string" && frame.targetId.trim()
+              ? frame.targetId.trim()
+              : this.statusValue.targetId;
+            if (!targetId) {
+              targetId = await computeTargetId(`cookie:${this.statusValue.server}:${hostName || "host"}`);
+              if (generation !== this.generation || this.socket !== ws) return;
+            }
+            if (!initial && targetId !== this.statusValue.targetId) {
+              // 同源其他标签页可能已切换账号，禁止继续沿用旧页面的指令、订阅和草稿。
+              this.disconnect();
+              finishFailure("目标机已变更，请重新连接");
+              if (typeof window !== "undefined") window.location.reload();
+              return;
+            }
+            handshakeDone = true;
+            this.statusValue = {
+              ...this.statusValue,
+              active: true,
+              state: "connected",
+              targetId,
+              hostName,
+              hostVersion,
+              lastError: null,
+            };
+            this.resubscribeAll();
+            this.emitStatus();
+            finishSuccess();
+            return;
+          }
+          if (frame.op === "error") {
+            const msg = typeof frame.error === "string" ? frame.error : "目标机拒绝连接";
+            try { ws.close(4401, "denied"); } catch { /* ignore */ }
+            finishFailure(msg);
+            return;
+          }
+          try { ws.close(4002, "unexpected frame"); } catch { /* ignore */ }
+          finishFailure("目标机未返回 Starlink 握手信息");
+          return;
+        }
+        this.handleFrame(frame);
+      };
+
+      ws.onmessage = (event) => {
+        if (generation !== this.generation) return;
+        // 串行化解码与派发：避免大帧异步 gzip 解压被后续小文本帧超车导致流事件乱序。
+        const decodePromise = decodeStarlinkFrame(event.data);
+        recvChain = recvChain
+          .then(() => decodePromise)
+          .then(handleDecodedFrame, (error) => {
+            const msg = error instanceof Error ? error.message : "Starlink 帧解析失败";
+            if (!handshakeDone) {
+              try { ws.close(4002, "bad frame"); } catch { /* ignore */ }
+              finishFailure(msg);
+            } else {
+              console.error("[starlink-web]", msg);
+            }
+          });
+      };
+
+      ws.onerror = () => {
+        // 详细错误会由紧随其后的 onclose 统一收口处理。
+      };
+
+      ws.onclose = (event) => {
+        clearHandshakeTimer();
+        if (generation !== this.generation || this.socket !== ws) return;
+        this.socket = null;
+        const message = mapCloseReason(event?.code, event?.reason);
+        if (!handshakeDone) {
+          if (initial) {
+            finishFailure(message);
+            return;
+          }
+          finishFailure(message);
+        }
+        // 已激活会话断线：拒绝在途请求并进入退避重连。
+        if (this.statusValue.active) {
+          this.statusValue = {
+            ...this.statusValue,
+            state: "reconnecting",
+            lastError: message,
+          };
+          this.failPending("Starlink 连接已中断，执行结果未知，请先确认目标机状态");
+          this.emitStatus();
+          this.scheduleReconnect(generation);
+        }
+      };
+    });
+  }
+
+  private scheduleReconnect(generation: number): void {
+    if (generation !== this.generation || !this.statusValue.active) return;
+    if (this.reconnectTimer !== null) return;
+    const delay = RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (generation !== this.generation || !this.statusValue.active) return;
+      void this.openSession(generation, false).catch((error) => {
+        if (generation !== this.generation || !this.statusValue.active) return;
+        this.statusValue = {
+          ...this.statusValue,
+          state: "reconnecting",
+          lastError: error instanceof Error ? error.message : String(error),
+        };
+        this.emitStatus();
+        this.scheduleReconnect(generation);
+      });
+    }, delay);
+  }
+
+  private sendFrame(frame: Record<string, unknown>): boolean {
+    const ws = this.socket;
+    if (!ws || ws.readyState !== WS_OPEN) return false;
+    // 串行化编码与发送，避免异步压缩导致帧乱序。
+    this.sendChain = this.sendChain
+      .then(async () => {
+        if (this.socket !== ws || ws.readyState !== WS_OPEN) return;
+        const encoded = await encodeStarlinkFrame(frame, this.relayBinary);
+        if (this.socket !== ws || ws.readyState !== WS_OPEN) return;
+        ws.send(encoded);
+      })
+      .catch((error) => {
+        if (this.socket !== ws) return;
+        const id = Number(frame.id);
+        const pending = this.pendingInvokes.get(id) || this.pendingAssets.get(id);
+        if (pending) {
+          this.pendingInvokes.delete(id);
+          this.pendingAssets.delete(id);
+          if ("timer" in pending) clearTimeout(pending.timer);
+          pending.reject(error);
+        } else {
+          ws.close(4001, "send failed");
+        }
+      });
+    return true;
+  }
+
+  private resubscribeAll(): void {
+    for (const event of this.subscribedEvents) {
+      this.sendFrame({ op: "subscribe", event });
+    }
+  }
+
+  subscribe(event: string): void {
+    if (!event) return;
+    const first = !this.subscribedEvents.has(event);
+    this.subscribedEvents.add(event);
+    if (first && this.isConnected()) {
+      this.sendFrame({ op: "subscribe", event });
+    }
+  }
+
+  unsubscribe(event: string): void {
+    if (this.subscribedEvents.delete(event) && this.isConnected()) {
+      this.sendFrame({ op: "unsubscribe", event });
+    }
+  }
+
+  emit(event: string, payload: unknown = null): void {
+    if (this.isConnected()) {
+      this.sendFrame({ op: "emit", event, payload });
+    }
+  }
+
+  invoke<T = unknown>(
+    cmd: string,
+    args?: Record<string, unknown> | Uint8Array | ArrayBuffer | number[],
+    headers?: Record<string, string>,
+  ): Promise<T> {
+    if (!this.isConnected()) {
+      return Promise.reject(new Error("Starlink 正在重连中，未在目标机执行"));
+    }
+    const id = this.nextRequestId++;
+    const frame: Record<string, unknown> = { op: "invoke", id, cmd };
+    if (args instanceof ArrayBuffer) {
+      frame.payload = null;
+      frame.rawBodyBase64 = encodeBase64Bytes(new Uint8Array(args));
+    } else if (args instanceof Uint8Array) {
+      frame.payload = null;
+      frame.rawBodyBase64 = encodeBase64Bytes(args);
+    } else {
+      frame.payload = serializeIpcValue(args ?? {});
+    }
+    if (headers && Object.keys(headers).length > 0) {
+      frame.headers = headers;
+    }
+    return new Promise<T>((resolve, reject) => {
+      this.pendingInvokes.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
+      if (!this.sendFrame(frame)) {
+        this.pendingInvokes.delete(id);
+        reject(new Error("Starlink 正在重连中，未在目标机执行"));
+      }
+    });
+  }
+
+  requestAsset(path: string): Promise<{ mime: string; bytes: Uint8Array }> {
+    if (!this.isConnected()) {
+      return Promise.reject(new Error("Starlink 未连接"));
+    }
+    const id = this.nextRequestId++;
+    return new Promise<{ mime: string; bytes: Uint8Array }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingAssets.delete(id);
+        reject(new Error("读取目标机文件超时"));
+      }, ASSET_TIMEOUT_MS);
+      this.pendingAssets.set(id, { resolve, reject, timer });
+      if (!this.sendFrame({ op: "asset", id, path })) {
+        clearTimeout(timer);
+        this.pendingAssets.delete(id);
+        reject(new Error("Starlink 未连接"));
+      }
+    });
+  }
+
+  private handleFrame(frame: Record<string, unknown>): void {
+    const op = typeof frame.op === "string" ? frame.op : "";
+    switch (op) {
+      case "invoke.res": {
+        const id = Number(frame.id);
+        const pending = this.pendingInvokes.get(id);
+        if (!pending) return;
+        this.pendingInvokes.delete(id);
+        if (frame.ok === true) {
+          if (frame.kind === "raw") {
+            const bin = getDecodedBinaryBody(frame);
+            if (bin) {
+              pending.resolve(bin.slice().buffer);
+            } else {
+              const b64 = typeof frame.dataBase64 === "string" ? frame.dataBase64 : "";
+              pending.resolve(decodeBase64Bytes(b64).buffer);
+            }
+          } else {
+            const rawData = frame.data;
+            if (typeof rawData === "string") {
+              try {
+                pending.resolve(JSON.parse(rawData));
+              } catch {
+                pending.resolve(rawData);
+              }
+            } else {
+              pending.resolve(rawData ?? null);
+            }
+          }
+        } else {
+          const err = frame.error;
+          pending.reject(err != null ? err : "目标机执行失败");
+        }
+        break;
+      }
+      case "asset.res": {
+        const id = Number(frame.id);
+        const pending = this.pendingAssets.get(id);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        this.pendingAssets.delete(id);
+        const bin = getDecodedBinaryBody(frame);
+        if (frame.ok === true && (bin || typeof frame.dataBase64 === "string")) {
+          const mime = typeof frame.mime === "string" ? frame.mime : "application/octet-stream";
+          try {
+            pending.resolve({
+              mime,
+              bytes: bin ? new Uint8Array(bin) : decodeBase64Bytes(String(frame.dataBase64)),
+            });
+          } catch {
+            pending.reject(new Error("目标机返回的图片数据无效"));
+          }
+        } else {
+          pending.reject(new Error(typeof frame.error === "string" ? frame.error : "无法读取目标机文件"));
+        }
+        break;
+      }
+      case "event": {
+        const eventName = typeof frame.event === "string" ? frame.event : "";
+        if (!eventName) return;
+        const entry = { event: eventName, id: Number(frame.id) || 0, payload: frame.payload ?? null };
+        for (const listener of [...this.eventListeners]) {
+          try {
+            listener(entry);
+          } catch (error) {
+            console.error(`[starlink-web] 处理远端事件 ${eventName} 失败`, error);
+          }
+        }
+        break;
+      }
+      case "channel": {
+        this.dispatchChannelItem(frame);
+        break;
+      }
+      case "channel.batch": {
+        if (Array.isArray(frame.items)) {
+          for (const item of frame.items) {
+            if (item && typeof item === "object") {
+              this.dispatchChannelItem(item as Record<string, unknown>);
+            }
+          }
+        }
+        break;
+      }
+      case "error": {
+        const message = typeof frame.error === "string" ? frame.error : "目标机报告错误";
+        this.statusValue = { ...this.statusValue, lastError: message };
+        this.emitStatus();
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private dispatchChannelItem(item: Record<string, unknown>): void {
+    const chId = Number(item.chId);
+    const index = Number(item.index) || 0;
+    let message: unknown = item.data ?? null;
+    if (item.kind === "raw" && typeof item.dataBase64 === "string") {
+      try {
+        message = decodeBase64Bytes(item.dataBase64).buffer;
+      } catch {
+        message = null;
+      }
+    }
+    dispatchWebChannelFrame(chId, { message, index });
+  }
+}
+
+export const webStarlinkClient = new WebStarlinkClient();
+
+declare const __NOVA_APP_VERSION__: string | undefined;

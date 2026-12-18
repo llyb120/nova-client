@@ -644,7 +644,7 @@ export interface Settings {
   relayGroups: string;
   /** 是否启用团队 Skills（通过中转站按群组同步；仅在 /team:<name> 显式使用时生效） */
   teamSkillsEnabled?: boolean;
-  /** 允许其他 Nova 通过 Starlink 连接本机（默认开启，配了团队 token 即生效）。 */
+  /** 允许其他 Nova 通过 Starlink 连接本机（默认关闭）。 */
   starlinkHostEnabled?: boolean;
   /** 最近一次用过的 Starlink 中转地址（空 = 回退 relayServer）。 */
   starlinkServer?: string;
@@ -652,8 +652,6 @@ export interface Settings {
   autoMode?: boolean;
   /** 外观 → 文件侧栏的全局偏好；旧版配置可能没有。 */
   workspaceLayout?: WorkspaceLayoutPrefs | null;
-  /** 是否允许 server 端远程查看和控制本机会话（默认关闭） */
-  remoteControlEnabled: boolean;
   /** 新建会话模型选择器中收藏的模型，键格式为 `<agentKind>:<modelId>` */
   modelFavorites: string[];
   /** 会话快捷键：按键一键切换项目或模型 */

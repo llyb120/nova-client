@@ -794,6 +794,7 @@ function makeTab(threadId: string | null, cwd: string, name: string, options?: C
       tab.attachGen += 1;
       const gen = tab.attachGen;
       let resetPending = !!opts?.resetOnFirstChunk;
+      if (tab.channel && "dispose" in tab.channel && typeof tab.channel.dispose === "function") tab.channel.dispose();
       tab.channel = channel;
       channel.onmessage = (event) => {
         if (tab.disposed || gen !== tab.attachGen) return;
@@ -1313,6 +1314,7 @@ export async function closeTerminalTab(
 ): Promise<void> {
   if (tab.disposed) return;
   tab.disposed = true;
+  if (tab.channel && "dispose" in tab.channel && typeof tab.channel.dispose === "function") tab.channel.dispose();
   if (tab.initTimer !== undefined) {
     clearTimeout(tab.initTimer);
     tab.initTimer = undefined;

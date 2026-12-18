@@ -58,7 +58,7 @@ assert.match(kinds, /"lyra"\s*\|\s*"alkaid" => Some\(AgentKind::Lyra\)/);
 assert.match(kinds, /_ => None/);
 assert.doesNotMatch(kinds, /AgentKind::Legacy/);
 assert.match(relay, /AgentKind::from_str\(agent\.trim\(\)\)/);
-assert.match(remote, /AgentKind::from_str\(&cmd\.agent_kind\)/);
+assert.doesNotMatch(remote, /cmd\.agent_kind/);
 const ui = read('src/components/SettingsModal.tsx');
 assert.doesNotMatch(ui, /setClaudeEnabled|setCodexEnabled|<CliManager|getCliStatuses/);
 const providerUi = read('src/components/LyraConfigPanel.tsx');

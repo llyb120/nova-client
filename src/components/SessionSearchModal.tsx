@@ -1,3 +1,4 @@
+import { isTouchDevice } from "../responsive";
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
@@ -198,6 +199,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
   };
 
   const scheduleInputFocus = () => {
+    if (isTouchDevice()) return;
     cancelPendingFocus();
     const apply = () => {
       if (!inputRef || !inputRef.isConnected) return;
