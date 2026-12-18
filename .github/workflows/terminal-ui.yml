@@ -9,6 +9,7 @@ on:
       - 'src/starlink/**'
       - 'scripts/starlink-web*.mjs'
       - 'scripts/responsive-mobile.test.mjs'
+      - 'scripts/session-switch.test.mjs'
       - 'src/responsive.ts'
       - 'public/starlink-sw.js'
       - 'src/workspaceLayout.ts'
@@ -52,6 +53,7 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run check
+      - run: node --test scripts/session-switch.test.mjs
       - run: node scripts/terminal-home-theme.test.mjs
       - run: npm run test:terminal
       - run: npm run build

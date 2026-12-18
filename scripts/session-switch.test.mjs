@@ -9,8 +9,14 @@ import { taskChains } from "../src/taskChains.ts";
 import { splitEffort } from "../src/modelEfforts.ts";
 
 const store = readFileSync(new URL("../src/store.ts", import.meta.url), "utf8");
-const sidebar = readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");
 const js = (source) => transformSync(source, { loader: "ts", target: "esnext" }).code;
+
+// Composer 和 ChatView 通过当前分屏的访问器读取会话数据。使用真实实现，保留 Solid 依赖跟踪。
+const paneSetup = js(store.slice(store.indexOf("export function createThreadViewAccessor("),
+  store.indexOf("export function threadCwdOf(")).replace("export ", "") + `
+  const threadId = () => state.currentId;
+  const view = createThreadViewAccessor(threadId);
+`);
 
 test("Fate 新会话按权重抽取，连续不重复，旧会话稳定映射", () => {
   let seed = 0x2026;
@@ -75,7 +81,7 @@ test("Composer 带上下文用量重新挂载时先初始化模型依赖，保�
   const declarations = component.body.statements.filter(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(declaration => names.has(declaration.name.getText(file))));
   assert.equal(declarations.length, names.size);
-  const mount = new Function("createMemo", "state", "shownModel", "modelChoices", "splitEffort", `${js(declarations.map(node => node.getText(file)).join("\n"))}; return contextUsage;`);
+  const mount = new Function("createMemo", "state", "shownModel", "modelChoices", "splitEffort", `${paneSetup}\n${js(declarations.map(node => node.getText(file)).join("\n"))}; return contextUsage;`);
   const options = limit => ({ configOptions: [{ id: "model", options: [{ value: "model", _meta: { contextWindow: limit } }] }] });
   for (const guest of [false, true]) for (const used of [null, 0, 128000]) {
     const [state, setState] = createStore({
@@ -109,7 +115,7 @@ test("Composer 上下文缺少用量或模型上限时仍可见，同模型不�
   const names = new Set(["contextUsage", "isGuest", "usesPeerModels", "guestModels", "guestModelSource"]);
   const declarations = component.body.statements.filter(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(declaration => names.has(declaration.name.getText(file))));
-  const mount = new Function("createMemo", "state", "shownModel", "modelChoices", "splitEffort", `${js(declarations.map(node => node.getText(file)).join("\n"))}; return contextUsage;`);
+  const mount = new Function("createMemo", "state", "shownModel", "modelChoices", "splitEffort", `${paneSetup}\n${js(declarations.map(node => node.getText(file)).join("\n"))}; return contextUsage;`);
   const state = { currentId: "thread", threads: [], agentKind: "lyra", items: [], liveUsage: null };
   let model = "provider/model/variant/high", choices = [];
   const usage = mount(fn => fn, state, () => model, () => choices, splitEffort);
@@ -135,7 +141,7 @@ test("会话标题每笔请求立即更新用量与费用，落库时只接替�
     || (ts.isExpressionStatement(node) && node.expression.getText(file).startsWith("createEffect(legacyPartsKey,")));
   assert.equal(declarations.length, names.size + 1);
   const mount = new Function("createMemo", "createSignal", "createEffect", "state", "previewItems", "api", "window",
-    `${js([format, ...declarations].map(node => node.getText(file)).join("\n"))}; return { totalTokens, sessionCost };`);
+    `${paneSetup}\n${js([format, ...declarations].map(node => node.getText(file)).join("\n"))}; return { totalTokens, sessionCost };`);
   const [state, setState] = createStore({ currentId: "first", model: "p/m", items: [{ type: "turn", totalTokens: 100, inputTokens: 90, outputTokens: 10 }], liveUsage: null });
   const [previewItems, setPreviewItems] = createSignal(null);
   const requests = [];
@@ -168,7 +174,7 @@ test("Composer 缓存命中率按当前会话累计，并随进行中用量更�
   const component = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "Composer");
   const declaration = component.body.statements.find(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(item => item.name.getText(file) === "cacheUsage"));
-  const mount = new Function("createMemo", "state", "running", `${js(declaration.getText(file))}; return cacheUsage;`);
+  const mount = new Function("createMemo", "state", "running", `${paneSetup}\n${js(declaration.getText(file))}; return cacheUsage;`);
   const [state, setState] = createStore({ running: false, items: [
     { type: "turn", inputTokens: 1000, cacheReadTokens: 500, cacheWriteTokens: 200 },
     { type: "turn", inputTokens: 100, cacheReadTokens: 90 },
@@ -219,17 +225,18 @@ test("Composer 缓存命中显示在速度之后，结束后仍显示会话累�
   visit(file);
   assert.ok(stats);
   const code = transformSync(`const view = ${stats.getText(file)};`, { loader: "tsx", jsxFactory: "h", jsxFragment: "Fragment", target: "esnext" }).code;
-  const render = new Function("h", "Show", "Fragment", "running", "contextUsage", "cacheUsage", "runElapsed", "tokenSpeed", "waitingForResults", "fmtTokens", "formatContextTokens", `${code}; return view;`);
+  const render = new Function("props", "h", "Show", "Fragment", "running", "contextUsage", "cacheUsage", "runElapsed", "tokenSpeed", "waitingForResults", "fmtTokens", "formatContextTokens", `${code}; return view;`);
   const h = (tag, props, ...children) => typeof tag === "function" ? tag({ ...props, children }) : children.join("");
   const Show = ({ when, children, fallback }) => when ? children.map(child => typeof child === "function" ? child(() => when) : child).join("") : fallback ?? "";
   for (const running of [true, false]) for (const used of [null, 0, 128000]) for (const limit of [null, 1000000]) for (const cached of [false, true]) {
     const usage = { used, limit };
     const cache = cached ? { input: 1000, read: 500, rate: "50.0" } : null;
     const context = `上下文 ${used ?? "—"}/${limit ?? "—"}`;
-    for (const waiting of [false, true]) {
-      const text = render(h, Show, "fragment", () => running, () => usage, () => cache, () => "1:23", () => 35, () => waiting, String, String);
+    for (const waiting of [false, true]) for (const total of [0, 120]) {
+      const sessionUsage = { rawTokens: () => total, tokens: () => total, costText: () => " · $0.50", title: () => "会话用量" };
+      const text = render({ sessionUsage }, h, Show, "fragment", () => running, () => usage, () => cache, () => "1:23", () => 35, () => waiting ? "等待结果" : "", String, String);
       const base = running ? `1:23·${context}·${waiting ? "等待结果" : "≈35 tok/s"}` : context;
-      assert.equal(text, `${base}${cache ? "·50.0%" : running ? "·—%" : ""}`);
+      assert.equal(text, `${base}${cache ? "·50.0%" : running ? "·—%" : ""}${total ? "·120 tokens · $0.50" : ""}`);
     }
   }
 });
@@ -392,7 +399,7 @@ test("队列镜像移除旧 key，清空或挂起后整条链结束", () => {
 
 test("关闭文件标签前提交编辑快照，未保存内容必须确认且保存失败不丢草稿", async t => {
   const workspace = readFileSync(new URL("../src/components/WorkspacePanel.tsx", import.meta.url), "utf8");
-  const actions = workspace.slice(workspace.indexOf("  const snapshot ="), workspace.indexOf("  const revealLine ="));
+  const actions = workspace.slice(workspace.indexOf("  const snapshotTabs ="), workspace.indexOf("  const revealLine ="));
   const mount = (options = {}) => {
     const writes = [];
     const api = { saveWorkspaceFile: async (...args) => {
@@ -497,19 +504,21 @@ test("中转模型预加载等待连接及成员状态提交，覆盖事件与�
   });
 });
 
-test("侧栏链索引只构建一次，重复查询不扫描历史，成环也能结束", () => {
+test("会话列表的任务链索引只构建一次，重复查询不扫描历史，成环也能结束", () => {
+  const tabs = readFileSync(new URL("../src/sessionTabsStore.ts", import.meta.url), "utf8");
+  const graph = tabs.slice(tabs.indexOf("export function isVisibleSessionThread("),
+    tabs.indexOf("export function projectKeyForThread(")).replaceAll("export function", "function");
   let scans = 0;
   const threads = [{ id: "root", parentThreadId: "child" }, { id: "child", parentThreadId: "root" }, ...Array.from({ length: 10000 }, (_, i) => ({ id: `plain-${i}` }))];
-  const state = { get threads() { scans++; return threads; } };
-  const indexSource = sidebar.slice(sidebar.indexOf("  const childrenById ="), sidebar.indexOf("  const threadOf ="));
-  const chainStart = sidebar.indexOf("    const chainThreads =");
-  const chainSource = sidebar.slice(chainStart, sidebar.indexOf("    const running =", chainStart));
+  // 比较数组引用不算扫描，记录实际遍历数。
+  threads[Symbol.iterator] = function () { scans++; return Array.prototype.values.call(this); };
   createRoot((dispose) => {
     try {
-      const chain = new Function("state", "createMemo", "t", `${js(indexSource + chainSource)}; return chainThreads;`)(state, createMemo, threads[0]);
-      assert.deepEqual(chain().map((t) => t.id), ["root", "child"]);
-      const first = chain();
-      for (let i = 0; i < 1000; i++) assert.equal(chain(), first);
+      const members = new Function("state", "createMemo", "createRoot", "isScratch", "normalizeProjectPath",
+        `${js(graph)}; return chainMembersOf;`)({ threads }, createMemo, fn => fn(), () => false, () => "/project");
+      const first = members(threads, "root");
+      assert.deepEqual(first.map(t => t.id), ["root", "child"]);
+      for (let i = 0; i < 1000; i++) assert.equal(members(threads, "root"), first);
       assert.equal(scans, 1);
     } finally { dispose(); }
   });
