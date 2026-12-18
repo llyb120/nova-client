@@ -202,12 +202,73 @@
   }
 }
 
-/* The eye strip and the portrait share a 2×2 sheet with the opening scene. */
+/* The lower-left panel of the first sheet is a close-up of Kiritsugu's eyes.
+   Position from that panel, independent of chat width and split panes. */
 :root[data-theme="fate-kiritsugu"] .fate-banner {
-  background-size: max(100%, 600px) auto;
-  background-repeat: no-repeat;
-  background-color: white;
+  background-color: #15161a;
+  padding: 0 clamp(16px, 3cqw, 54px);
+  border-bottom-color: var(--border);
+  overflow: hidden;
 }
 :root[data-theme="fate-kiritsugu"] .fate-banner:before {
-  background: linear-gradient(90deg, var(--bg) 50%, transparent 69%);
+  background:
+    url(./kiritsugu/dial.svg) left -34px top 40% / 174px no-repeat,
+    radial-gradient(#fff7 .7px, transparent .95px) 0 0 / 4px 4px;
+  opacity: .1;
+  mask-image:linear-gradient(102deg,black,transparent 64%);
+}
+:root[data-theme="fate-kiritsugu"] .fate-banner:after {
+  inset: 0 11% 0 auto;
+  z-index: -1;
+  width: min(36%, 410px);
+  height:100%;
+  transform: none;
+  border:none;
+  box-shadow:none;
+  background:linear-gradient(103deg,#0e0f13b3, transparent 55%, #0e0f1355),
+    var(--fate-face) 0 80% / max(203%, 310px) auto no-repeat;
+  clip-path:polygon(9% 0, 100% 0,91% 100%,0 100%);
+  filter:grayscale(1);
+  opacity:.83;
+}
+:root[data-theme="fate-kiritsugu"] .fate-banner div {text-shadow:none}
+:root[data-theme="fate-kiritsugu"] .fate-banner small {color:var(--text-muted)}
+:root[data-theme="fate-kiritsugu"] .fate-banner .fate-motion {
+  top:50%;
+  transform:translateY(-50%);
+  right:2%;
+  border:0;
+  border-radius: 3px;
+  color:var(--text-muted);
+  background:var(--bg-sidebar);
+}
+:root[data-theme="fate-kiritsugu"] .chat-primary .html-turn > .ht-assistant {
+  padding-top: 27px;
+  background:linear-gradient(90deg,var(--border-light),transparent 86%) 146px 13px / 72% 1px no-repeat;
+  animation:none;
+}
+:root[data-theme="fate-kiritsugu"] .chat-primary .html-turn > .ht-assistant:before {
+  border-radius:2px;
+  border-color:var(--border);
+  background-position:86% 84%;
+  box-shadow:none;
+  animation:none;
+}
+:root[data-theme="fate-kiritsugu"] .chat-primary .html-turn > .ht-assistant:after {
+  content:"KIRITSUGU";
+  top:6px;
+  left:48px;
+  width:auto;
+  height:auto;
+  transform:none;
+  color:var(--text-muted);
+  font: 600 11px/14px var(--fate-serif);
+  letter-spacing:.17em;
+  background:none;
+  animation:none;
+}
+:root[data-theme="fate-kiritsugu"] .ht-user-bubble {
+  background:#292b31;
+  border-radius: 8px 8px 1px 8px;
+  box-shadow:inset 0 0 0 1px #ffffff14;
 }

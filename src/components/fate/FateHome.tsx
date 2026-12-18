@@ -108,6 +108,9 @@ export default function FateHome(props: { hasRecent: boolean }) {
         <Loading><KiritsuguHome cover={entry().art} enabled={mode() === "on"} /></Loading>
       </Show>
       <div class="fate-controls">
+        <Show when={entry().key === "kiritsugu"}>
+          <span class="kiri-brand">Fate<i>/</i>Zero</span>
+        </Show>
         <HomeThemePicker />
         <button
           type="button"
@@ -120,6 +123,11 @@ export default function FateHome(props: { hasRecent: boolean }) {
         </button>
         <Show when={props.hasRecent}>
           <button type="button" class="fate-history" aria-expanded={recent() ? "true" : "false"} onClick={() => setRecent((v) => !v)}>
+            <Show when={entry().key === "kiritsugu"}>
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.6">
+                <path d="M3 5v6h6M3 11a9 9 0 1 1 2 7M12 6v7l4 2" />
+              </svg>
+            </Show>
             最近会话
           </button>
         </Show>

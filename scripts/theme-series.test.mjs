@@ -748,6 +748,39 @@ try {
   await page.waitForFunction(()=>performance.getEntriesByType('resource').some(r=>r.name.endsWith('/castle.webp')));
   await page.waitForTimeout(180);
   assert.equal(await seek.inputValue(),'13.8');
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme),'dark');
+  await checkContrast(['.kiri-acts button[aria-pressed="true"]','.kiri-acts button[aria-pressed="false"] small',
+    '.kiri-reader','.composer-input','.fate-history']);
+  const beforeResize = page.viewportSize();
+  for (const [width,height] of [[1440,900],[880,640],[640,470],[390,844],[340,710]]) {
+    await page.setViewportSize({width,height});
+    await page.evaluate(()=>document.fonts.ready);
+    const fit = await page.evaluate(()=>{
+      const rect = sel => document.querySelector(sel).getBoundingClientRect();
+      const film=rect('.kiri-film'), bar=rect('.kiri-bar'), chapters=rect('.kiri-acts');
+      const top=rect('.fate-controls'), composer=rect('.home-composer');
+      return {
+        width: film.width, height:film.height,
+        side: chapters.left>=film.right-1,
+        fits: top.bottom<=film.top+1 && film.bottom<=bar.top+1 && bar.bottom<=composer.top+1 &&
+          chapters.bottom<=composer.top+1 && top.right<=innerWidth &&
+          [...document.querySelectorAll('.kiri button,.fate-controls button')].every(el=>{
+            const box=el.getBoundingClientRect();
+            return box.width>0 && box.right<=innerWidth+1 && box.left>=0;
+          })
+      };
+    });
+    assert.ok(fit.fits && fit.width>120, 'Kiritsugu controls fit at '+width+'px');
+    assert.ok(Math.abs(fit.width-fit.height*16/9)<1,'Preserve the whole frame');
+    if (width===1440 || width===390) assert.equal(fit.side,width===1440);
+  }
+  await page.setViewportSize(beforeResize);
+  await page.locator('.fate-expand').click();
+  await page.locator('.fate-gallery .kiri-acts button').last().waitFor();
+  await page.keyboard.press('Escape');
+  await input.waitFor();
+  assert.equal(await input.inputValue(),'保留草稿');
+  assert.equal(await seek.inputValue(),'13.8');
   await shot('kiritsugu-castle');
   const readComic = page.locator('.kiri-reader');
   await readComic.click();
@@ -774,6 +807,8 @@ try {
   await page.waitForFunction(()=>document.querySelector('.kiri-seek').valueAsNumber > 13.8);
   await page.evaluate(()=>window.test.setHome(false));
   await page.getByText('Master  ⁄  卫宫切嗣').waitFor();
+  await checkContrast(['.fate-banner strong','.ht-user-bubble','.ht-assistant','.chat-foot .composer-input']);
+  await shot('kiritsugu-chat');
   await page.waitForFunction(c=>!c.isConnected && c.width===0 && c.height===0, reel);
   await page.reload({waitUntil:'domcontentloaded'});
   await theme('fate-kiritsugu');
