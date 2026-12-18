@@ -360,6 +360,9 @@ try {
       const send = await page.locator(".home-composer .composer-btn.send").boundingBox();
       assert.ok(send && send.x >= 0 && send.x + send.width <= width + 1, "发送按钮应落在视口内");
       assert.equal(await page.locator(".titlebar-window-controls").isVisible(), false);
+      const atlas = await page.locator(".atlas-toggle").boundingBox();
+      const themes = await page.locator(".atlas-intro .home-theme-picker").boundingBox();
+      assert.ok(atlas && themes && atlas.x + atlas.width <= themes.x, "观星入口与主题切换不重叠");
       await snapshot("home-" + width);
     }
     await page.getByRole("button", { name: "全部会话", exact: true }).click();

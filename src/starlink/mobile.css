@@ -313,3 +313,13 @@
 :root[data-mobile] .terminal-pip-expanded-dialog { border-radius: 0; }
 :root[data-mobile] .terminal-pip-expanded-dialog .terminal-mobile-keys { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
 :root[data-mobile] :is(.terminal-composer textarea, .composer-input, .sl-connect-input) { font-size: 16px; }
+
+/* 观星和主题切换共用首页顶行。窄屏优先保留文字标签和点击面积。 */
+:root[data-mobile] .atlas-intro .home-theme-picker {
+  top: calc(62px + env(safe-area-inset-top));
+  right: calc(12px + env(safe-area-inset-right));
+  flex-wrap: nowrap;
+}
+@media (max-width: 365px) {
+  :root[data-mobile] .atlas-intro .home-theme-picker button svg { display: none; }
+}

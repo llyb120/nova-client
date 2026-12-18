@@ -1,6 +1,6 @@
 import { createEffect, createSignal, onSettled, Show, untrack } from "solid-js";
 import { isMobileViewport, isTouchDevice } from "../responsive";
-import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, sendTerminalInput, setTerminalGroupFontSize, type TerminalTab } from "../terminalSessions";
+import { attachTerminal, closeTerminalTab, createTerminalTab, getTerminalGroup, sendTerminalKeySteps, setTerminalGroupFontSize, type TerminalTab } from "../terminalSessions";
 import "@xterm/xterm/css/xterm.css";
 import "./WorkspaceTerminal.css";
 
@@ -107,7 +107,11 @@ export default function WorkspaceTerminal(props: {
   const sendQuickKey = (seq: string) => {
     const tab = active();
     if (!tab) return;
-    void sendTerminalInput(tab, seq, { useTerminalPaste: false });
+    // 原样写入单次按键。走提示词发送路径会自动追加回车并触发粘贴模式。
+    if (tab.terminal.modes.applicationCursorKeysMode && seq.startsWith("\x1b[")) {
+      seq = "\x1bO" + seq.slice(2);
+    }
+    void sendTerminalKeySteps(tab, [{ kind: "bytes", bytes: new TextEncoder().encode(seq) }]);
     tab.terminal.focus();
   };
   onSettled(() => { if (!group.tabs().length) add(true); });

@@ -158,14 +158,22 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
   await page.getByRole('textbox', {name:'按文件名搜索项目'}).fill('');
   await page.getByRole('button', {name:'切换目录栏',exact:true}).click();
   await page.getByRole('button', {name:'编辑',exact:true}).click();
-  await page.getByRole('textbox', {name:'文件内容编辑'}).fill('# Edited\n');
+  // CodeMirror 会自行还原浏览器选区；以单次编辑事务替换内容，避免 Edge 的 fill 插在旧文本之前。
+  const replaceEditorText = async text => {
+    await page.getByRole('textbox', {name:'文件内容编辑'}).focus();
+    await page.evaluate(text => {
+      const view = window.testCode();
+      view.dispatch({changes: {from: 0, to: view.state.doc.length, insert: text}, userEvent: 'input.type'});
+    }, text);
+  };
+  await replaceEditorText('# Edited\n');
   assert.equal(await page.evaluate(() => window.testDisk()), '# Hello\r\n', 'typing must not save');
   await page.getByRole('textbox', {name:'文件内容编辑'}).press('Control+s');
   await page.getByRole('button', {name:'已保存',exact:true}).waitFor();
   console.log('saved');
   assert.equal(await page.evaluate(() => window.testDisk()), '# Edited\r\n', 'preserve CRLF');
   assert.equal(await page.getByRole('textbox', {name:'文件内容编辑'}).evaluate(el => el === document.activeElement), true, 'saving retains focus');
-  await page.getByRole('textbox', {name:'文件内容编辑'}).fill('# Draft\n');
+  await replaceEditorText('# Draft\n');
   await page.getByRole('button', {name:'预览',exact:true}).click();
   await page.getByRole('heading', {name:'Draft'}).waitFor();
   await page.getByRole('button', {name:'文件',exact:true}).click();
@@ -174,7 +182,7 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
   assert.deepEqual(await page.evaluate(() => window.testDirectories()), ['', 'src'], 'expand loads only selected directory and reuses root cache');
   await page.getByRole('treeitem', {name:'main.ts',exact:true}).click();
   assert.equal(await page.getByRole('tab').count(), 2);
-  await page.getByRole('textbox', {name:'文件内容编辑'}).fill('const changed = 2;\n');
+  await replaceEditorText('const changed = 2;\n');
   await page.getByRole('tab', {name:/README.md/}).click();
   await page.getByRole('heading', {name:'Draft'}).waitFor();
   await page.getByRole('tab', {name:/main.ts/}).click();
@@ -350,10 +358,11 @@ render(() => <div style="display:flex;height:100vh"><main style="flex:1"><button
       const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
       const ctx = canvas.getContext('2d');
       const rgba = color => {ctx.clearRect(0,0,1,1);ctx.fillStyle=color;ctx.fillRect(0,0,1,1);return [...ctx.getImageData(0,0,1,1).data];};
-      return {selection:rgba(getComputedStyle(el).backgroundColor),panel:rgba(getComputedStyle(document.querySelector('.workspace-panel')).backgroundColor),editor:rgba(getComputedStyle(document.querySelector('.cm-editor')).backgroundColor)};
+      return {selection:rgba(getComputedStyle(el).backgroundColor),panel:rgba(getComputedStyle(document.querySelector('.workspace-panel')).backgroundColor),veil:rgba(getComputedStyle(document.documentElement).getPropertyValue('--panel-veil').trim()),editor:rgba(getComputedStyle(document.querySelector('.cm-editor')).backgroundColor)};
     });
     assert.ok(colors.selection[3] > 40 && colors.selection[3] < 90, `${theme}: selection uses translucent theme accent, not opaque default`);
-    assert.ok(colors.panel[3] > 195 && colors.panel[3] < 225, 'panel retains a subtle backdrop');
+    assert.deepEqual(colors.panel, colors.veil, theme + ': workspace uses the current theme panel backdrop');
+    assert.ok(colors.panel[3] > 195 && colors.panel[3] < 255, 'panel retains a translucent backdrop');
     assert.equal(colors.editor[3], 0, 'editor must not obscure the translucent panel');
     if (process.env.TEST_SCREENSHOT) await page.screenshot({path:process.env.TEST_SCREENSHOT.replace('.png', `-${theme}.png`)});
   }
