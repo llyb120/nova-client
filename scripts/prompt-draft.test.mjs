@@ -279,7 +279,7 @@ test("Composer restores on switch and remount, clears sent drafts, and saves und
     ${transformSync(init, { loader: "ts" }).code}
     const [images, set] = createSignal(initialDraft?.images ?? []);
     const attach = { images, set };
-    const setCursor = () => {}, setSlashStart = () => {}, setHistoryOpen = () => {};
+    const setCursor = () => {}, setSlashStart = () => {}, setHistoryOpen = () => {}, resizeInput = () => {};
     ${transformSync(lifecycle, { loader: "ts" }).code}
     return { text, setText, attach };
   `);

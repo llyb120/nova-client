@@ -1,0 +1,383 @@
+// Regression tests for chat transcript vertical jitter / unexpected scroll displacement:
+// 1. Composer multi-line Backspace / IME shorter commit must not collapse textarea or clamp transcript scrollTop.
+// 2. TerminalComposer multi-line typing/backspacing must not collapse textarea or clamp transcript scrollTop.
+// 3. Viewport growth (panel collapse / composer shrink) while pinned to bottom must keep stickToBottom.
+// 4. LongMarkdown streaming at fractional DPI must not lose bottom-pin from zero-delta scroll echoes or placeholder bounce.
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { access, readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { createServer } from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const require = createRequire(path.join(root, 'node_modules/__chat_jitter_test__.cjs'));
+const { build } = require('esbuild');
+const { transformAsync } = require('@babel/core');
+const solidPlugin = require('@solidjs/babel-plugin');
+const { chromium } = require('playwright-core');
+
+async function resolveBrowser() {
+  const candidates = [
+    process.env.TEST_BROWSER,
+    chromium.executablePath(),
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/opt/google/chrome/chrome',
+    '/opt/microsoft/msedge/msedge',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      await access(candidate, constants.X_OK);
+      return candidate;
+    } catch {}
+  }
+  throw new Error('No Chromium found; set TEST_BROWSER');
+}
+
+const fixtureCode = `
+import { render } from '@solidjs/web';
+import { createSignal, createEffect, Show } from 'solid-js';
+import { HtmlTranscript } from './src/components/HtmlTranscript';
+import { Composer } from './src/components/Composer';
+import { TerminalComposer } from './src/components/TerminalComposer';
+import { state, setState } from './src/store';
+import { resolveUserScrollStick } from './src/scrollStick';
+import './src/app.css';
+import './src/components/WorkspaceTerminal.css';
+
+function mkGroups(count = 20) {
+  return Array.from({ length: count }, (_, i) => ({
+    user: { type: 'user', id: i * 3 + 1, ts: 1000 + i, text: 'user prompt ' + i },
+    body: [{ type: 'assistant', id: i * 3 + 2, ts: 1000 + i, text: 'answer-' + i + ' paragraph text '.repeat(14) + '\\n\\nline2-' + i }],
+    turn: { type: 'turn', id: i * 3 + 3, ts: 1000 + i, durationMs: 1200, stopReason: 'end' },
+  }));
+}
+
+setState(s => {
+  s.currentId = 't1';
+  s.threads = [{ id: 't1', title: 'Test', cwd: 'D:/code', agentKind: 'lyra', model: 'gpt-5', updatedAt: Date.now() }];
+  s.running = {};
+});
+
+const [mode, setMode] = createSignal('chat');
+const [groups, setGroups] = createSignal(mkGroups(20));
+const [running, setRunning] = createSignal(false);
+const [stick, setStick] = createSignal(true);
+const [showPanel, setShowPanel] = createSignal(false);
+let handle;
+let lastScrollTop = 0;
+let userScrollEvents = 0;
+
+window.__jitter = {
+  setMode,
+  setShowPanel,
+  resetUserScrollCount() { userScrollEvents = 0; },
+  userScrollCount() { return userScrollEvents; },
+  startLongMarkdownStream() {
+    const base = Array.from({ length: 120 }, (_, i) => '## Section ' + i + '\\n\\n' + ('Detailed content line 中文测试. '.repeat(12)) + '\\n\\n').join('');
+    const gs = mkGroups(5);
+    gs[4] = {
+      user: { type: 'user', id: 500, ts: 2000, text: 'long stream' },
+      body: [{ type: 'assistant', id: 501, ts: 2000, text: base }],
+    };
+    setGroups(gs);
+    setRunning(true);
+    return base;
+  },
+  appendLastAssistant(text) {
+    setGroups(prev => {
+      const next = prev.slice();
+      const last = next[next.length - 1];
+      next[next.length - 1] = {
+        ...last,
+        turn: undefined,
+        body: [{ ...last.body[0], text }],
+      };
+      return next;
+    });
+  },
+  scrollToBottom() {
+    setStick(true);
+    handle?.scrollToBottom();
+  },
+  stats() {
+    const host = document.querySelector('.html-transcript');
+    const rows = [...host.querySelectorAll('.html-transcript-row[data-group-index]')];
+    const lastRow = rows[rows.length - 1];
+    const hr = host.getBoundingClientRect();
+    const rr = lastRow?.getBoundingClientRect();
+    return {
+      top: handle?.scrollTop(),
+      max: handle?.maxScrollTop(),
+      stick: stick(),
+      isAtBottom: handle?.isAtBottom(),
+      ch: host.clientHeight,
+      sh: host.scrollHeight,
+      rowTop: rr ? rr.top - hr.top : null,
+      overshoot: host.scrollHeight - host.scrollTop - host.clientHeight,
+    };
+  },
+};
+
+render(() => {
+  createEffect(() => {
+    const g = groups();
+    const last = g[g.length - 1];
+    return [g.length, last?.body?.length ?? 0, last?.body?.at(-1)?.text?.length ?? 0];
+  }, () => {
+    queueMicrotask(() => {
+      if (stick()) handle?.scrollToBottom();
+    });
+  });
+
+  return (
+    <main class={["chat", { "cli-chat-view": mode() === "cli" }]} style={{ height: "100vh", width: "100vw" }}>
+      <div class="chat-shell">
+        <div class="chat-primary">
+          <div class="chat-body">
+            <HtmlTranscript
+              ref={h => { handle = h; }}
+              threadId="t1"
+              groups={groups()}
+              permissions={[]}
+              running={running()}
+              loading={false}
+              preview={false}
+              emptyHint="empty"
+              onReturnToCurrent={() => {}}
+              onScroll={(top, max, user) => {
+                if (user) {
+                  userScrollEvents++;
+                  setStick(resolveUserScrollStick(lastScrollTop, top, max));
+                }
+                lastScrollTop = top;
+              }}
+              onBrowseDetail={() => setStick(false)}
+            />
+          </div>
+          <footer class="chat-foot">
+            <Show when={showPanel()}>
+              <div style={{ height: "64px", background: "#222" }}>panel</div>
+            </Show>
+            <Show when={mode() === 'chat'} fallback={
+              <TerminalComposer
+                threadId="t1"
+                agy
+                autoSendState="ready"
+                terminalReady
+                canStop={running()}
+                running={running()}
+                onStop={() => {}}
+                onSend={async () => true}
+              />
+            }>
+              <Composer threadId="t1" focused />
+            </Show>
+          </footer>
+        </div>
+      </div>
+    </main>
+  );
+}, document.getElementById('root'));
+`;
+
+async function solid(source, filename) {
+  const result = await transformAsync(source, {
+    filename,
+    babelrc: false,
+    configFile: false,
+    plugins: [[solidPlugin, { generate: 'dom', hydratable: false, dev: false }]],
+    parserOpts: { plugins: ['jsx', 'typescript'] },
+  });
+  return result.code;
+}
+
+const built = await build({
+  absWorkingDir: root,
+  stdin: { contents: await solid(fixtureCode, path.join(root, 'chat-jitter-fixture.tsx')), resolveDir: root, sourcefile: 'chat-jitter-fixture.tsx', loader: 'ts' },
+  bundle: true,
+  write: false,
+  outdir: path.join(root, '.tmp/chat-jitter-test'),
+  entryNames: 'bundle',
+  platform: 'browser',
+  format: 'esm',
+  target: 'es2022',
+  conditions: ['browser'],
+  define: { 'import.meta.env.DEV': 'false', 'import.meta.env.PROD': 'true' },
+  loader: { '.woff2': 'file', '.woff': 'file', '.ttf': 'file', '.svg': 'file', '.png': 'file', '.webp': 'file', '.avif': 'file' },
+  plugins: [{
+    name: 'solid',
+    setup(b) {
+      b.onLoad({ filter: /\.[jt]sx$/ }, async ({ path: f }) => ({ contents: await solid(await readFile(f, 'utf8'), f), loader: 'ts' }));
+    },
+  }],
+});
+
+const files = new Map(built.outputFiles.map(f => ['/' + path.basename(f.path), f.contents]));
+const server = createServer((req, res) => {
+  const pathname = new URL(req.url, 'http://localhost').pathname;
+  if (pathname === '/') {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end('<!doctype html><html data-theme="ink-dark"><head><meta charset="utf-8"><link rel="stylesheet" href="/bundle.css"><style>html,body,#root{margin:0;width:100%;height:100%;overflow:hidden}</style></head><body><div id="root"></div><script type="module" src="/bundle.js"></script></body></html>');
+  } else if (files.has(pathname)) {
+    res.setHeader('Content-Type', pathname.endsWith('.css') ? 'text/css' : pathname.endsWith('.js') ? 'text/javascript' : 'application/octet-stream');
+    res.end(files.get(pathname));
+  } else { res.statusCode = 404; res.end(); }
+});
+await new Promise(r => server.listen(0, '127.0.0.1', r));
+const port = server.address().port;
+const browserPath = await resolveBrowser();
+const browser = await chromium.launch({
+  executablePath: browserPath,
+  headless: true,
+  args: ['--force-device-scale-factor=1.25'],
+});
+
+try {
+  const page = await browser.newPage({ viewport: { width: 1120, height: 800 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.addInitScript(() => {
+    window.__TAURI_INTERNALS__ = { invoke: async () => null, transformCallback: () => 0, convertFileSrc: (p) => p };
+  });
+  await page.route('**/*', route => new URL(route.request().url()).origin === `http://127.0.0.1:${port}` ? route.continue() : route.abort());
+  await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
+  await page.waitForFunction(() => window.__jitter?.stats().top > 0, null, { timeout: 10000 });
+  const settle = () => page.evaluate(async () => { for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame); });
+  await settle();
+
+  // 1. Composer multi-line Backspace + IME shorter commit must not move transcript text or break stickToBottom.
+  const ta = page.locator('textarea.composer-input');
+  await ta.click();
+  await ta.fill('line1\nline2\nline3\nline4\nline5\nline6 with some extra text');
+  await settle();
+  await page.evaluate(() => window.__jitter.scrollToBottom());
+  await settle();
+  const beforeBackspace = await page.evaluate(() => window.__jitter.stats());
+  await page.evaluate(() => {
+    window.__scrollHits = 0;
+    window.__scrollListener = () => { window.__scrollHits++; };
+    document.querySelector('.html-transcript').addEventListener('scroll', window.__scrollListener, { passive: true });
+  });
+  await ta.press('Backspace');
+  await settle();
+  await ta.press('Backspace');
+  await settle();
+  // Simulate typing pinyin that expands then commits to shorter Hanzi on the same line count.
+  await ta.type('shangxiachouchu');
+  await settle();
+  await ta.evaluate(el => {
+    el.value = el.value.slice(0, -15) + '上下抽搐';
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, data: '上下抽搐', inputType: 'insertCompositionText' }));
+  });
+  await settle();
+  const afterEdit = await page.evaluate(() => {
+    document.querySelector('.html-transcript').removeEventListener('scroll', window.__scrollListener);
+    return { stats: window.__jitter.stats(), hits: window.__scrollHits };
+  });
+  assert.equal(afterEdit.hits, 0, `Composer Backspace/IME caused ${afterEdit.hits} unexpected scroll events`);
+  assert.ok(Math.abs(afterEdit.stats.rowTop - beforeBackspace.rowTop) <= 0.5, `Composer Backspace/IME shifted chat text: ${beforeBackspace.rowTop} -> ${afterEdit.stats.rowTop}`);
+  assert.equal(afterEdit.stats.stick, true, 'Composer Backspace/IME dropped stickToBottom');
+  assert.equal(afterEdit.stats.isAtBottom, true, 'Composer Backspace/IME moved away from bottom');
+
+  // 2. Composer shrinking by one line while pinned to bottom keeps bottom stick cleanly.
+  await ta.evaluate(el => {
+    el.value = 'line1\nline2\nline3\nline4\nline5';
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+  });
+  await settle();
+  const afterShrink = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterShrink.stick, true, 'Composer line shrink dropped stickToBottom');
+  assert.equal(afterShrink.isAtBottom, true, 'Composer line shrink left transcript off-bottom');
+
+  // 3. Panel above composer disappearing while pinned to bottom keeps stickToBottom.
+  await page.evaluate(() => window.__jitter.setShowPanel(true));
+  await settle();
+  await page.evaluate(() => window.__jitter.scrollToBottom());
+  await settle();
+  await page.evaluate(() => window.__jitter.setShowPanel(false));
+  await settle();
+  const afterPanelHide = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterPanelHide.stick, true, 'Panel collapse dropped stickToBottom');
+  assert.equal(afterPanelHide.isAtBottom, true, 'Panel collapse left transcript off-bottom');
+
+  // 4. TerminalComposer multi-line typing and backspacing must not move transcript text.
+  await page.evaluate(() => window.__jitter.setMode('cli'));
+  await settle();
+  const tta = page.locator('textarea.terminal-composer-input');
+  await tta.click();
+  await tta.fill('line1\nline2\nline3\nline4\nline5');
+  await settle();
+  await page.evaluate(() => window.__jitter.scrollToBottom());
+  await settle();
+  const beforeCliType = await page.evaluate(() => window.__jitter.stats());
+  await page.evaluate(() => {
+    window.__scrollHits = 0;
+    window.__scrollListener = () => { window.__scrollHits++; };
+    document.querySelector('.html-transcript').addEventListener('scroll', window.__scrollListener, { passive: true });
+  });
+  await tta.type('abc');
+  await settle();
+  await tta.press('Backspace');
+  await settle();
+  const afterCliType = await page.evaluate(() => {
+    document.querySelector('.html-transcript').removeEventListener('scroll', window.__scrollListener);
+    return { stats: window.__jitter.stats(), hits: window.__scrollHits };
+  });
+  assert.equal(afterCliType.hits, 0, `TerminalComposer typing/backspacing caused ${afterCliType.hits} unexpected scroll events`);
+  assert.ok(Math.abs(afterCliType.stats.rowTop - beforeCliType.rowTop) <= 0.5, `TerminalComposer typing shifted chat text: ${beforeCliType.rowTop} -> ${afterCliType.stats.rowTop}`);
+  assert.equal(afterCliType.stats.stick, true, 'TerminalComposer typing dropped stickToBottom');
+
+  // 5. LongMarkdown streaming at 1.25x DPI keeps stickToBottom and paints cleanly at bottom.
+  await page.evaluate(() => window.__jitter.setMode('chat'));
+  await settle();
+  await page.evaluate(() => window.__jitter.resetUserScrollCount());
+  const base = await page.evaluate(() => window.__jitter.startLongMarkdownStream());
+  await page.waitForTimeout(200);
+  const paintedOvershoots = [];
+  let acc = base;
+  for (let i = 0; i < 16; i++) {
+    acc += `\n\n### Stream burst ${i}\n\n` + 'Streaming long markdown paragraph text 中文内容测试 '.repeat(14);
+    await page.evaluate(t => window.__jitter.appendLastAssistant(t), acc);
+    await page.waitForTimeout(55);
+    const snap = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(() => resolve(window.__jitter.stats()), 0))));
+    paintedOvershoots.push(Math.round(snap.overshoot * 10) / 10);
+  }
+  await page.waitForTimeout(160);
+  const finalLong = await page.evaluate(() => ({
+    stats: window.__jitter.stats(),
+    userScrolls: window.__jitter.userScrollCount(),
+  }));
+  assert.equal(finalLong.userScrolls, 0, `LongMarkdown streaming emitted ${finalLong.userScrolls} false user scroll events`);
+  assert.equal(finalLong.stats.stick, true, 'LongMarkdown streaming lost stickToBottom');
+  assert.equal(finalLong.stats.isAtBottom, true, `LongMarkdown streaming ended off-bottom (overshoot=${finalLong.stats.overshoot})`);
+  assert.ok(Math.max(...paintedOvershoots) <= 2, `LongMarkdown streaming painted off-bottom frames: ${JSON.stringify(paintedOvershoots)}`);
+
+  // 6. Subtle upward scroll (1.5px) right after streaming advances scrollTop must detach stickToBottom cleanly
+  // instead of fighting the user on the next streaming delta due to stale parent lastScrollTop.
+  await page.evaluate(() => {
+    const host = document.querySelector('.html-transcript');
+    host.scrollTop = Math.max(0, host.scrollTop - 1.5);
+  });
+  await settle();
+  const afterSubtleUp = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterSubtleUp.stick, false, 'Subtle upward scroll after streaming failed to detach stickToBottom');
+  const topBeforeNextDelta = afterSubtleUp.top;
+  acc += '\n\nAnother streamed paragraph after user scrolled up slightly.\n\n' + 'More text '.repeat(25);
+  await page.evaluate(t => window.__jitter.appendLastAssistant(t), acc);
+  await page.waitForTimeout(160);
+  await settle();
+  const afterNextDelta = await page.evaluate(() => window.__jitter.stats());
+  assert.equal(afterNextDelta.stick, false, 'Subsequent streaming delta re-pinned stickToBottom');
+  assert.ok(Math.abs(afterNextDelta.top - topBeforeNextDelta) <= 1, `Subsequent streaming delta yanked scrollTop: ${topBeforeNextDelta} -> ${afterNextDelta.top}`);
+
+  assert.deepEqual(errors, [], `Uncaught page errors: ${JSON.stringify(errors)}`);
+  console.log('chat jitter regression checks passed (Composer backspace/IME, TerminalComposer typing, bottom-clamp stick, LongMarkdown 1.25x DPI streaming)');
+} finally {
+  await browser.close();
+  server.close();
+}

@@ -145,7 +145,7 @@ try {
     { spd: '≈248 tok/s', ctx: '上下文 159.5K/1M', cost: '213.6k tokens · ≥$0.000083' },
     { spd: '≈184 tok/s', ctx: '上下文 59.5K/1M', cost: '1.2M tokens · $12.34' },
   ];
-  for (const width of [940, 884, 880, 876, 760, 620]) {
+  for (const width of [940, 884, 880, 876, 760, 620, 500, 460, 440, 400, 360]) {
     const snapshots = await page.evaluate(({ width, ticks }) => {
       const composer = document.querySelector('.composer');
       composer.style.width = `${width}px`;

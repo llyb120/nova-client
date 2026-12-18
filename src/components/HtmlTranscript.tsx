@@ -79,6 +79,9 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   let bottomScrollHeight = -1;
   let bottomClientHeight = -1;
   let lastTop = 0;
+  let lastReportedTop = -1;
+  let lastScrollHeight = 0;
+  let lastClientHeight = 0;
   let expectedTop: number | undefined;
   let threadId = untrack(() => props.threadId);
   let previous: Group[] = [];
@@ -96,13 +99,17 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   const at = (top: number) => heights.at(Math.max(0, top - TOP));
 
   function setTop(top: number) {
-    const limit = Math.max(maxScroll(), host.scrollTop);
+    const sh = host.scrollHeight;
+    const ch = host.clientHeight;
+    const limit = Math.max(Math.max(0, sh - ch), host.scrollTop);
     const next = Math.max(0, Math.min(limit, top));
     const before = host.scrollTop;
     // Even an unchanged scrollTop write can cancel native trackpad momentum in WebKit.
     if (Math.abs(before - next) > .5) host.scrollTop = next;
     const after = host.scrollTop;
     if (after !== before || after !== lastTop) expectedTop = lastTop = after;
+    lastScrollHeight = sh;
+    lastClientHeight = ch;
   }
 
   function pinToBottom(force = false) {
@@ -111,6 +118,8 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     const max = Math.max(0, sh - ch);
     if (host.scrollTop === bottomTop && sh === bottomScrollHeight && ch === bottomClientHeight) {
       if (host.scrollTop !== lastTop) expectedTop = lastTop = host.scrollTop;
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
       return;
     }
     // At non-integer DPI (e.g. Windows 125%/150%/175%) with a fractional viewport height,
@@ -119,6 +128,8 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     // at the bottom, causing every subsequent downward wheel notch to twitch in a loop.
     if (!force && max - host.scrollTop <= 1) {
       if (host.scrollTop !== lastTop) expectedTop = lastTop = host.scrollTop;
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
       return;
     }
     const before = host.scrollTop;
@@ -127,6 +138,8 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     bottomTop = after;
     bottomScrollHeight = sh;
     bottomClientHeight = ch;
+    lastScrollHeight = sh;
+    lastClientHeight = ch;
     if (after !== before || after !== lastTop) expectedTop = lastTop = after;
   }
 
@@ -272,7 +285,10 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     readingAnchor = null;
     markMatch();
     updateWindow(host.scrollTop);
-    if (changed || expectedTop !== undefined) props.onScroll?.(host.scrollTop, maxScroll(), false);
+    if (changed || expectedTop !== undefined || Math.abs(host.scrollTop - lastReportedTop) > 0.01) {
+      lastReportedTop = host.scrollTop;
+      props.onScroll?.(host.scrollTop, maxScroll(), false);
+    }
     if (props.groups.length) traceThreadSwitchLayoutDone(props.threadId, props.groups.length);
     gateCheck?.();
   }
@@ -445,20 +461,39 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
 
   function onScroll() {
     const top = host.scrollTop;
-    // Content shrinking under a programmatic write clamps scrollTop to the new max; that is not a user scroll.
-    const clamped = expectedTop !== undefined && top < expectedTop && maxScroll() - top <= 1;
-    const user = !clamped && (expectedTop === undefined || Math.abs(top - expectedTop) > 1);
+    const sh = host.scrollHeight;
+    const ch = host.clientHeight;
+    const max = Math.max(0, sh - ch);
+    // Content shrinking or viewport growing while pinned to bottom clamps scrollTop
+    // to the new max; that is browser clamping, not a user upward scroll.
+    const unchanged = Math.abs(top - lastTop) <= 0.01;
+    const clamped =
+      (expectedTop !== undefined && top < expectedTop && max - top <= 1.5)
+      || (keepBottom && (sh < lastScrollHeight || ch > lastClientHeight) && top < lastTop && max - top <= 1.5);
+    const user = !unchanged && !clamped && (expectedTop === undefined || Math.abs(top - expectedTop) > 1);
     expectedTop = undefined;
     // Programmatic writes already notified/scheduled their own pass. Native echo
     // must not duplicate that work (keyboard scrolling also gets this event).
-    if (!user) { lastTop = top; return; }
+    if (!user) {
+      lastTop = top;
+      lastScrollHeight = sh;
+      lastClientHeight = ch;
+      if (clamped || Math.abs(top - lastReportedTop) > 0.01) {
+        lastReportedTop = top;
+        props.onScroll?.(top, max, false);
+      }
+      return;
+    }
     bottomDirty = false;
-    keepBottom = resolveUserScrollStick(lastTop, top, maxScroll());
+    keepBottom = resolveUserScrollStick(lastTop, top, max);
     jump = null;
     detailAnchor = readingAnchor = null;
     releaseSearch();
     lastTop = top;
-    props.onScroll?.(top, maxScroll(), user);
+    lastScrollHeight = sh;
+    lastClientHeight = ch;
+    lastReportedTop = top;
+    props.onScroll?.(top, max, user);
     // Coalesce native/keyboard events without mounting DOM in the event handler.
     // Refill before paint, not a frame later: fast wheels can cross the overscan.
     if (!windowQueued) {
@@ -505,6 +540,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       keepBottom = true;
       bottomDirty = true;
       bottomTop = bottomScrollHeight = bottomClientHeight = -1;
+      lastReportedTop = -1;
       jump = focused = null;
       selected = detailAnchor = readingAnchor = match = null;
       highlight?.delete("transcript-search");
@@ -536,7 +572,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         // instead of mounting rows 0..7 at scrollTop=0 and triggering wasted history IPCs.
         if (space) space.style.height = `${heights.total + TOP + BOTTOM}px`;
         if (keepBottom) pinToBottom(true);
-        updateWindow(host.scrollTop, true);
+        updateWindow(host.scrollTop, firstContent);
         const pending = match;
         if (pending?.pending) queueMicrotask(() => {
           if (!disposed && match === pending && pending.pending) revealMatch(pending.itemId, pending.query);
@@ -586,16 +622,18 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       // 只变视口高度（输入框 focus 涨 1px）时不强制重开窗口：滞回足够覆盖，
       // 强制重开会多挂一行、把估算换成实测，滚动条和上方文字跟着跳。
       if (viewportChanged || measurements.size) {
-        // 钉底时必须在本帧内改完高度和滚动位置：推到下一帧会让最新一行先落到折口
-        // 下面、下一帧再被拽回，高速流式时就变成底部持续闪烁。RO 在布局后、绘制前
-        // 触发，直接跑一次 layout 就能赶上同一次绘制。
-        if (keepBottom) { cancelAnimationFrame(frame); layout(); }
+        // 钉底或已挂载行实测高度变化时必须在本帧内改完位置和滚动锚点：推到下一帧会让最新一行
+        // 先落到折口下面或短暂与相邻行重叠/错位，下一帧再拽回，表现为上下闪烁或抽搐。
+        // RO 在布局后、绘制前触发，直接跑一次 layout 就能赶上同一次绘制。
+        if (keepBottom || measurements.size) { cancelAnimationFrame(frame); layout(); }
         else schedule();
       }
     });
     host.style.setProperty("--transcript-gutter", `${host.offsetWidth - host.clientWidth}px`);
     width = space.clientWidth;
     viewHeight = host.clientHeight;
+    lastScrollHeight = host.scrollHeight;
+    lastClientHeight = host.clientHeight;
     observer.observe(host);
     observer.observe(space);
     for (const row of rows.values()) observer.observe(row);

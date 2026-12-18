@@ -163,11 +163,17 @@ export function LongMarkdown(props: {
 
   function sync() {
     const next = chunkMarkdown(props.marked, props.text, model);
-    if (!next.source.startsWith(model.source)) { searchPins.clear(); anchor = undefined; bottom = false; }
+    const append = next.source.startsWith(model.source);
+    if (!append) { searchPins.clear(); anchor = undefined; bottom = false; }
     const changedFiles = markFiles !== !!props.markFiles;
     markFiles = !!props.markFiles;
     model = next;
     const width = host.clientWidth || 700;
+    const smallAppend = ready && append && model.chunks.length - entries.length <= 4;
+    const atBottom = smallAppend && !!root && (root.scrollHeight - root.clientHeight - root.scrollTop <= 2);
+    const rootTop = smallAppend && root ? root.getBoundingClientRect().top - host.getBoundingClientRect().top : 0;
+    const rootHeight = smallAppend ? (root?.clientHeight || window.innerHeight) : 0;
+    let cursor = smallAppend ? entries.reduce((sum, entry) => sum + entry.height, 0) : 0;
     for (let i = 0; i < model.chunks.length; i++) {
       const chunk = model.chunks[i];
       let entry = entries[i];
@@ -179,7 +185,11 @@ export function LongMarkdown(props: {
         const lines = chunk.source.split("\n").reduce((n, line) => n + Math.max(1, Math.ceil(line.length * 8 / width)), 0);
         const height = Math.max(24, lines * 20);
         element.style.height = `${height}px`;
-        entry = { element, chunk, near: false, mounted: false, dirty: true, height, offset: 0, blocks: [] };
+        // 流式追加的新分块若已落在底部或视口缓冲带内，直接标 near=true 同帧挂载真实 DOM，
+        // 避免先以高估占位撑大总高再等下一帧 IO 挂入实测后回弹抽搐。
+        const near = smallAppend && (atBottom || (cursor + height >= rootTop - rootHeight * 2 && cursor <= rootTop + rootHeight * 3));
+        entry = { element, chunk, near, mounted: false, dirty: true, height, offset: 0, blocks: [] };
+        cursor += height;
         entries.push(entry);
         byElement.set(element, entry);
         host.append(element);

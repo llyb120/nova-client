@@ -7359,6 +7359,14 @@ button {
     padding: 0;
     margin: 0;
   }
+  /* 窄分屏运行态下将累计 tokens/费用确定性地放在第二行，避免 tok/s、耗时或费用位数跳动时反复在 1/2 行之间折行顶动上方消息区。 */
+  .composer:not(.terminal-composer) .composer-run-stats:has(.composer-run-dot) .composer-run-sep:has(+ .composer-session-tokens) {
+    display: none;
+  }
+  .composer:not(.terminal-composer) .composer-run-stats:has(.composer-run-dot) .composer-session-tokens {
+    flex: 1 0 100%;
+    transform-origin: left center;
+  }
 }
 .pill svg {
   flex-shrink: 0;

@@ -69,6 +69,7 @@ import { ProjectPicker } from "./ProjectPicker";
 import { SessionDelegateBar } from "./SessionDelegateBar";
 import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
+import { resizeTextareaWithoutCollapse } from "../textareaAutoResize";
 import { TypewriterText } from "./TypewriterText";
 
 const FateHome = lazy(() => import("./fate/FateHome"));
@@ -176,19 +177,13 @@ export function HomeView() {
     void ensureDelegateSnapshot();
   });
 
-  const resizeInput = () => {
+  const resizeState = { measuredLength: 0 };
+  const resizeInput = (force = false) => {
     if (!textareaRef) return;
-    if (!textareaRef.value) {
-      textareaRef.style.height = "";
-      return;
-    }
-    textareaRef.style.height = "0px";
-    const contentH = textareaRef.scrollHeight;
-    const minH = parseFloat(getComputedStyle(textareaRef).minHeight) || 0;
-    textareaRef.style.height = contentH <= minH + 1 ? "" : `${Math.min(contentH, 220)}px`;
+    resizeTextareaWithoutCollapse(textareaRef, resizeState, { force, maxHeight: 220 });
   };
 
-  createEffect(text, () => queueMicrotask(resizeInput));
+  createEffect(text, () => queueMicrotask(() => resizeInput()));
 
   const updateSlashState = (el = textareaRef, allowOpen = false) => {
     if (!el) return;
@@ -716,6 +711,7 @@ export function HomeView() {
       setSlashStart(null);
       setRoam(null);
       attach.clear();
+      resizeState.measuredLength = 0;
       if (textareaRef) textareaRef.style.height = "";
       submittingPrompt = false;
     } catch (error) {

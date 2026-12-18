@@ -55,6 +55,7 @@ import { splitEffort, watchAltWheel } from "../modelEfforts";
 import { createNoteFlow } from "./NoteFlow";
 import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
+import { resizeTextareaWithoutCollapse } from "../textareaAutoResize";
 
 export interface ComposerSessionUsage {
   tokens: () => number;
@@ -81,7 +82,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
   let historyMenuRef: HTMLDivElement | undefined;
   let resizeFrame: number | undefined;
   let resizeForce = false;
-  let measuredLength = 0;
+  const resizeState = { measuredLength: 0 };
   let observedWidth = 0;
   let pasteAsPaths = false;
   let pastePathsSeq = 0;
@@ -89,40 +90,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
   const flushInputResize = (force: boolean) => {
     resizeFrame = undefined;
     if (!textareaRef) return;
-    const el = textareaRef;
-    const length = el.value.length;
-    // 输入框为空时清掉行内 height，完全交由 CSS min-height 驱动，避免窗口缩放或分屏拖拽后不同列残留旧像素高度。
-    if (!el.value) {
-      measuredLength = 0;
-      if (el.style.height) el.style.height = "";
-      return;
-    }
-    // 不清零重测：没有行内高度时 scrollHeight 本身就是内容高度。不写样式、不让布局失效，
-    // 输入框就不会瞬时变矮——消息视口一时变高会把 scrollTop 钳到新的最大值，之后回不来，
-    // 表现为每按一键上方内容位移一截。
-    const content = el.scrollHeight;
-    if (content > el.clientHeight + 1) {
-      const current = Number.parseFloat(el.style.height) || 0;
-      measuredLength = length;
-      if (current === content) return;
-      const maxH = Number.parseFloat(getComputedStyle(el).maxHeight);
-      const limit = Number.isFinite(maxH) ? maxH : Number.POSITIVE_INFINITY;
-      if (current >= limit) return;
-      el.style.height = `${Math.min(content, limit)}px`;
-      return;
-    }
-    // 内容没溢出：只有衬了行内高度、且文本变短（删字/撤销）或宽度变化时才清空重测一次来收缩。
-    // 变短之后又键入回同样长度时，多留的这点高度由下一次变短或宽度变化校正。
-    if (!el.style.height) return;
-    if (!force && length >= measuredLength) return;
-    measuredLength = length;
-    const style = getComputedStyle(el);
-    const minH = Number.parseFloat(style.minHeight) || 0;
-    const maxH = Number.parseFloat(style.maxHeight);
-    const limit = Number.isFinite(maxH) ? maxH : Number.POSITIVE_INFINITY;
-    el.style.height = "";
-    const shrunk = el.scrollHeight;
-    el.style.height = shrunk <= minH + 1 ? "" : `${Math.min(shrunk, limit)}px`;
+    resizeTextareaWithoutCollapse(textareaRef, resizeState, { force });
   };
 
   const resizeInput = (force = false) => {
@@ -482,6 +450,7 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
     setText("");
     setHistoryOpen(false);
     attach.clear();
+    resizeState.measuredLength = 0;
     if (textareaRef) textareaRef.style.height = "";
   };
 

@@ -24,6 +24,7 @@ import { createImageAttachments, fileToAttachment, ImageAttachmentStrip } from "
 import { IconChevron, IconFile, IconPaperclip, IconSend, IconStop, IconTerminal, IconUndo } from "./icons";
 import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { fmtDuration } from "./TurnGroup";
+import { resizeTextareaWithoutCollapse } from "../textareaAutoResize";
 
 const TERMINAL_STAGE_SUGGESTION = {
   id: "nova:stage",
@@ -80,6 +81,9 @@ export function TerminalComposer(props: {
   let disposed = false;
   let textareaRef: HTMLTextAreaElement | undefined;
   let resizeFrame: number | undefined;
+  let resizeForce = false;
+  const resizeState = { measuredLength: 0 };
+  let observedWidth = 0;
   let pasteAsPaths = false;
   let pastePathsSeq = 0;
 
@@ -131,25 +135,46 @@ export function TerminalComposer(props: {
     return () => window.clearTimeout(timer);
   });
 
-  const flushInputResize = () => {
+  const flushInputResize = (force: boolean) => {
     resizeFrame = undefined;
     if (!textareaRef) return;
-    if (!textareaRef.value) {
-      textareaRef.style.height = "";
-      return;
-    }
-    textareaRef.style.height = "0px";
-    const style = getComputedStyle(textareaRef);
-    const minH = Number.parseFloat(style.minHeight) || 44;
-    const nextHeight = Math.min(textareaRef.scrollHeight, 180);
-    textareaRef.style.height = nextHeight <= minH + 1 ? "" : `${nextHeight}px`;
+    resizeTextareaWithoutCollapse(textareaRef, resizeState, {
+      force,
+      maxHeight: 180,
+      fallbackMinHeight: 44,
+    });
   };
 
-  const resizeInput = () => {
-    if (resizeFrame === undefined) resizeFrame = requestAnimationFrame(flushInputResize);
+  const resizeInput = (force = false) => {
+    if (force) resizeForce = true;
+    if (resizeFrame !== undefined) return;
+    resizeFrame = requestAnimationFrame(() => {
+      const forced = resizeForce;
+      resizeForce = false;
+      flushInputResize(forced);
+    });
   };
 
-  createEffect(text, resizeInput);
+  createEffect(text, () => resizeInput());
+
+  onSettled(() => {
+    if (!textareaRef) return;
+    const ro = new ResizeObserver(() => {
+      if (!textareaRef) return;
+      const width = textareaRef.clientWidth;
+      if (width === observedWidth) return;
+      observedWidth = width;
+      resizeInput(true);
+    });
+    observedWidth = textareaRef.clientWidth;
+    ro.observe(textareaRef);
+    const onWindowResize = () => resizeInput(true);
+    window.addEventListener("resize", onWindowResize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", onWindowResize);
+    };
+  });
 
   createEffect(
     () => props.threadId,
@@ -163,7 +188,7 @@ export function TerminalComposer(props: {
       const draft = takeSessionDraft(terminalDraftKey(nextId));
       setText(draft?.text ?? "");
       attach.set(draft?.images ?? []);
-      queueMicrotask(resizeInput);
+      resizeInput(true);
     },
   );
 
@@ -310,6 +335,7 @@ export function TerminalComposer(props: {
   const clearInput = () => {
     setText("");
     attach.clear();
+    resizeState.measuredLength = 0;
     if (textareaRef) textareaRef.style.height = "";
   };
 
