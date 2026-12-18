@@ -5147,13 +5147,12 @@ async fn apply_runtime_settings(
         let relay_endpoint_changed = s.relay_server != settings.relay_server
             || s.relay_token != settings.relay_token;
         let restart_relay = relay_endpoint_changed
-            || s.starlink_host_enabled != settings.starlink_host_enabled
             || s.relay_groups != settings.relay_groups;
         let headless = (s.headless_browser_enabled != settings.headless_browser_enabled)
             .then_some(settings.headless_browser_enabled);
         let simple_mode_changed = s.simple_mode != settings.simple_mode;
         let mcp_visibility_changed = s.show_automation_mcp_sessions != settings.show_automation_mcp_sessions;
-        let refresh_relay_models = settings.starlink_host_enabled && !restart_lyra
+        let refresh_relay_models = !restart_lyra
             && settings.lyra_enabled
             && (relay_endpoint_changed || (simple_mode_changed && settings.simple_mode));
         let automation_mcp_changed = s.automation_mcp_enabled != settings.automation_mcp_enabled
@@ -5168,7 +5167,7 @@ async fn apply_runtime_settings(
             || s.relay_server != settings.relay_server
             || s.relay_token != settings.relay_token
             || s.relay_groups != settings.relay_groups;
-        let team_skills_sync = settings.starlink_host_enabled && settings.team_skills_enabled && !s.team_skills_enabled;
+        let team_skills_sync = settings.team_skills_enabled && !s.team_skills_enabled;
         *s = settings;
         if persist {
             s.save(&state.config_dir);

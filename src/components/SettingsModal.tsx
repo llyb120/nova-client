@@ -4688,7 +4688,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               <section class="settings-group">
                 <h3 class="settings-group-title">本机 Starlink 服务</h3>
                 <p class="settings-group-desc">
-                  关闭时也暂停团队在线、分享和漫游同步。开启后，持有配对码的人就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
+                  开启后，持有配对码的人就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）；关闭仅停用 Starlink 远控，不影响团队在线、分享和漫游同步。
                 </p>
                 <div class="starlink-card">
                   <div class="starlink-card-head">
