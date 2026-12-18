@@ -63,7 +63,7 @@ export default function WorkspaceTerminal(props: {
     const tab = active();
     if (!tab) return "无终端";
     const status = tab.status();
-    if (status === "error") return "启动失败";
+    if (status === "error") return tab.mirror ? "连接失败" : "启动失败";
     if (tab.error()) return "错误";
     if (status === "running" && props.agentStateLabel) return props.agentStateLabel;
     return { starting: "启动中", running: "运行中", exited: "已退出" }[status];
@@ -73,9 +73,9 @@ export default function WorkspaceTerminal(props: {
     fontSize: props.fontSize,
     altScreen: props.altScreen,
   });
-  const add = (allowResume = false) => {
+  const add = (allowResume = false, attachOnly = false) => {
     if (group.tabs().length > 0) return;
-    try { setError(""); createTerminalTab(group, props.threadId ?? null, props.cwd, { ...tabOptions(), allowResume }); }
+    try { setError(""); createTerminalTab(group, props.threadId ?? null, props.cwd, { ...tabOptions(), allowResume, attachOnly }); }
     catch (error) { setError(String(error)); }
   };
   const restart = () => {
@@ -83,7 +83,7 @@ export default function WorkspaceTerminal(props: {
     if (current) {
       void closeTerminalTab(group, current)
         .then(() => {
-          if (!group.tabs().length) add(true);
+          if (!group.tabs().length) add(true, current.mirror);
         })
         .catch(error => setError(String(error)));
     } else {
@@ -135,7 +135,10 @@ export default function WorkspaceTerminal(props: {
         <span title={props.statusSummary || props.initCommand?.trim() || "终端配置可在设置中修改"}>{initSummary()}</span>
         <span class="workspace-terminal-status-actions">
           <Show when={active()?.status() === "exited" || active()?.status() === "error"}>
-            <button type="button" class="workspace-status-btn" aria-label="重启终端" title="重新启动当前终端" onClick={restart}>重启</button>
+            <button type="button" class="workspace-status-btn" aria-label={active()?.mirror ? "重连终端" : "重启终端"}
+              title={active()?.mirror ? "重新连接目标机已有终端" : "重新启动当前终端"} onClick={restart}>
+              {active()?.mirror ? "重连" : "重启"}
+            </button>
           </Show>
           <button type="button" class="workspace-status-btn" aria-label="清空终端显示" disabled={!active()} onClick={() => { active()?.terminal.clear(); active()?.terminal.focus(); }}>清空</button>
         </span>

@@ -5390,8 +5390,7 @@ export async function initStore() {
 
   // 升级（手动/静默）重启后优先恢复升级前正在查看的会话；
   // 普通重启时也按浏览器标签页习惯恢复上次打开的激活标签会话（若用户关闭前停留在首页则保持首页）。
-  void api
-    .takeRestoreThread()
+  void (hostWindowTabs() ? Promise.resolve(null) : api.takeRestoreThread())
     .then(async (id) => {
       if (id && !state.currentId && state.threads.some((t) => t.id === id)) {
         await openThread(id).catch(() => {});

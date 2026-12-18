@@ -1744,7 +1744,7 @@ registerCreatedThreadPaneBridge({
 
 // ===== Global reactive synchronizers =====
 createRoot(() => {
-  if (isTauriRuntime()) {
+  if (isTauriRuntime() && !untrack(hostWindowTabs)) {
     // Publish only the main window’s visible session/terminal IDs, ordered
     // exactly as the tab strips (including pinned tabs and project groups).
     createEffect(() => {

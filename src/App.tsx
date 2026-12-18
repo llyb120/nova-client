@@ -35,7 +35,7 @@ import {
   type ToastPayload,
 } from "./store";
 import { canAccessTheme } from "./themes";
-import { hostWindowTabs } from "./starlink/windowTabs";
+import { hostWindowTabs, hostWindowTabsNotice } from "./starlink/windowTabs";
 import { disconnectStarlink, starlinkStatus } from "./starlink/bridge";
 import {
   claimAltAltTrigger,
@@ -240,7 +240,10 @@ function MobileBar() {
       <button type="button" class="mobile-current" aria-label={showOpenTabs() ? "已打开标签" : "全部会话"}
         aria-describedby="mobile-tab-title" aria-haspopup="dialog" onClick={() => openAllSessionsModal(showOpenTabs() ? "open" : "all")}>
         <span class="mobile-title"><strong id="mobile-tab-title">{title()}</strong><IconChevron size={15} open /></span>
-        <small role="status"><i class={`starlink-dot ${starlinkStatus().state}`} /><Show when={showOpenTabs()}>{openTabIds().length} 个标签 · </Show>{connection()}</small>
+        <small role="status">
+          <i class={`starlink-dot ${starlinkStatus().state}`} />
+          <Show when={showOpenTabs()}>{hostWindowTabsNotice() || `${openTabIds().length} 个标签`} · </Show>{connection()}
+        </small>
       </button>
       <button type="button" aria-label="搜索会话" onClick={() => openAllSessionsModal("all")}><IconSearch size={18} /></button>
       <Show when={canOpenWorkspace()}>

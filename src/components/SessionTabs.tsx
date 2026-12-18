@@ -1,7 +1,7 @@
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { hostWindowTabs } from "../starlink/windowTabs";
+import { hostWindowTabs, hostWindowTabsNotice } from "../starlink/windowTabs";
 import { isMobileViewport, mobileTabMenu, setMobileTabMenu } from "../responsive";
 import { api } from "../ipc";
 import {
@@ -1243,6 +1243,10 @@ export function SessionTabs(props: SessionTabsProps) {
       }}
       onDrop={handleEmptyBarDrop}
     >
+      <Show when={!isMobileViewport() && hostWindowTabsNotice()}>
+        <button type="button" class="btn secondary small" title="查看目标机标签或重新读取"
+          onClick={() => openAllSessionsModal("open")}>{hostWindowTabsNotice()}</button>
+      </Show>
       <Show when={canScrollLeft()}>
         <button
           type="button"

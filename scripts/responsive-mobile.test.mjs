@@ -110,18 +110,27 @@ const restoredThreads = [
 ];
 let listedThreads = [demoThreadMeta];
 let windowTabs = null;
+let failWindowRead = false;
+let liveTerminals = [];
 let invalidateWindowTabs;
 const longHistory = Array.from({ length: 12 }, (_, i) => [
   { id: 3 * i + 1, type: "user", text: `第 ${i + 1} 轮检查` },
   { id: 3 * i + 2, type: "assistant", text: "请保留切换前正在阅读的轮次和段落。".repeat(7) },
   { id: 3 * i + 3, type: "turn", totalTokens: 1200, costUsd: 0.01 },
 ]).flat();
-const threadItems = id => id === restoredThreads[1].id ? longHistory : demoThreadFull.items;
+const threadItems = id => id === "desktop-stage"
+  ? [{ id: 1, type: "user", text: "仅出现在目标机子阶段的内容" }]
+  : id === restoredThreads[1].id ? longHistory : demoThreadFull.items;
 let browserTabs = ["页面一", "页面二", "页面三"].map((title, i) => ({ title, tag: "tab-" + (i + 1) }));
 function handleMockCommand(cmd, payload) {
   switch (cmd) {
     case "get_host_window_tabs":
+      if (failWindowRead) throw new Error("Host read failed");
       return windowTabs;
+    case "terminal_runtime_snapshot":
+      return liveTerminals;
+    case "terminal_attach":
+      return { sessionId: payload.id, viewerId: 7, primary: false, altScreen: false, cols: 80, rows: 24 };
     case "get_settings":
       return mockSettings;
     case "get_status":
@@ -340,12 +349,12 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
             if (frame.cmd === "headless_browser_control") setTimeout(reply, 650);
             else if (frame.cmd === "headless_browser_view" && frame.payload.tabTag === "tab-1") setTimeout(reply, 250);
             else reply();
-            if (frame.cmd === "terminal_create") {
+            if (frame.cmd === "terminal_create" || frame.cmd === "terminal_attach") {
               // 合成 PTY 就绪回显，测试不启动任何 CLI 或模型。
               ws.send({
                 op: "channel", clientId: frame.clientId, index: 0, kind: "json",
                 chId: Number(frame.payload.onEvent.replace("__CHANNEL__:", "")),
-                data: { type: "data", data: [...Buffer.from("PTY READY\r\n")] },
+                data: { type: "data", data: [...Buffer.from(frame.cmd === "terminal_create" ? "PTY READY\r\n" : "HOST PTY\r\n")] },
               });
             }
           } catch (err) {
@@ -436,7 +445,7 @@ async function testHostIsolation(context) {
     await select(a,otherCode);
     assert.equal(new URL(a.url()).origin,origins[1]);
     await verify(a,"B");
-    await b.getByRole("button",{name:"全部会话",exact:true}).click();
+    await b.getByRole("button",{name:"搜索会话",exact:true}).click();
     await b.getByText("Only on machine B",{exact:true}).first().waitFor();
     console.log("PASS two isolated Hosts, same build and account, QR/manual, CSS cache, storage, data and A to B switch");
   } catch (error) {
@@ -449,7 +458,13 @@ async function testHostIsolation(context) {
   }
 }
 
-// Host 提供历史会话和无头页面，打开的会话及分屏来自同一浏览器、同一目标机的本地存储。
+const hostLayout = (source, revision, open, active) => ({
+  version: 1, source, window: "main", revision, current: active?.id ?? null,
+  tabs: open.map(t => ({ rootId: t.id, threadId: t.id, pinned: !!t.pinned })),
+});
+
+// A paired browser may have an old two-column layout for this exact target.
+// Neither a missing desktop nor a failed read may turn those into Host tabs.
 async function testRestoredTabs(page, snapshot) {
   const [a, b, c] = restoredThreads;
   listedThreads = restoredThreads;
@@ -481,7 +496,25 @@ async function testRestoredTabs(page, snapshot) {
     await page.locator(".mobile-tab-main").filter({ hasText: thread.title }).tap();
     await current(thread);
   };
+  await page.locator(".home-composer").waitFor();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await button("目标机未提供窗口标签").waitFor();
+  assert.equal(await page.locator(".session-tab[data-tab-id]").count(), 0);
+  await page.setViewportSize({ width: 360, height: 780 });
+  await tabs.tap();
+  await page.getByText("目标机未提供窗口标签", { exact: true }).waitFor();
+  assert.equal(await page.locator(".mobile-tab-main").count(), 0);
+  assert.equal(await page.locator("[data-pane-thread-id]").count(), 0);
+  failWindowRead = true;
+  await button("重新读取标签").tap();
+  await page.getByText("无法读取目标机标签", { exact: true }).waitFor();
+  assert.equal(await page.locator(".mobile-tab-main").count(), 0);
+  failWindowRead = false;
+  windowTabs = hostLayout("desktop", 1, [a, b, c], b);
+  await button("重新读取标签").tap();
   await current(b);
+  await page.locator(".mobile-tab-main").filter({ hasText: b.title }).tap();
+  console.log("PASS absent or unavailable snapshots never restore phone tabs, retry selects the Host");
   await input.fill("草稿 B");
   const transcript = page.locator(".pane-column.is-focused .html-transcript");
   const readingPosition = () => transcript.evaluate(el => {
@@ -499,7 +532,7 @@ async function testRestoredTabs(page, snapshot) {
   await input.fill("草稿 A");
   await pick(b);
   await page.waitForTimeout(300);
-  assert.deepEqual(await readingPosition(), anchor, "隐藏分屏再显示时应保留阅读位置");
+  assert.deepEqual(await readingPosition(), anchor, "切回目标机标签时应保留阅读位置");
   await pick(c);
   await input.fill("草稿 C");
   await pick(a);
@@ -516,7 +549,7 @@ async function testRestoredTabs(page, snapshot) {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.ok(await editor.evaluate(el => el === document.activeElement && el.getBoundingClientRect().bottom <= innerHeight));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    assert.equal(await page.locator(".pane-column:visible").count(), width === 1280 ? 2 : 1);
+    assert.equal(await page.locator(".pane-column:visible").count(), 1);
   }
   await tabs.tap();
   assert.equal(await page.locator(".mobile-tab-main").count(), 3);
@@ -527,7 +560,9 @@ async function testRestoredTabs(page, snapshot) {
   await page.goBack();
   await page.locator(".tab-ctx-menu").waitFor({ state: "hidden" });
   await tabs.tap();
-  await button("关闭标签 " + a.title).tap();
+  assert.equal(await page.locator(".mobile-tab-close").count(), 0);
+  windowTabs = hostLayout("desktop", 2, [b, c], b);
+  invalidateWindowTabs();
   await page.locator(".mobile-tab-main").filter({hasText:a.title}).waitFor({state:"hidden"});
   await page.goBack();
   await current(b);
@@ -573,7 +608,8 @@ async function testRestoredTabs(page, snapshot) {
   await browserTabs.nth(2).waitFor({ state: "detached" });
   await button("返回会话").tap();
   await tabs.tap();
-  await button("关闭标签 " + b.title).tap();
+  windowTabs = hostLayout("desktop", 3, [c], c);
+  invalidateWindowTabs();
   await page.goBack();
   await current(c);
   assert.equal(await input.inputValue(), "草稿 C");
@@ -582,18 +618,15 @@ async function testRestoredTabs(page, snapshot) {
   for (let i = 0; i < 50 && !calls.some(([cmd]) => cmd === "send_prompt"); i++) await page.waitForTimeout(50);
   assert.equal(calls.find(([cmd]) => cmd === "send_prompt")?.[1].threadId, c.id);
   assert.equal(calls.some(([cmd]) => cmd === "delete_thread"), false);
-  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("fd:sessionTabs"))), [c.id]);
-  console.log("PASS restored split tabs / drafts / scroll / file edits / Back / browser target / prompt target");
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("fd:sessionTabs"))), [a.id, b.id, c.id]);
+  console.log("PASS mirrored tabs / drafts / scroll / file edits / Back / browser target / prompt target");
 }
 
 // A real window is authoritative even when the same phone previously used
 // this target in headless mode. History remains accessible outside the strip.
 async function testHostWindowTabs(page) {
   const [a, b, c] = restoredThreads;
-  const make = (revision, open, active) => ({
-    version: 1, source: "main-1", window: "main", revision, current: active?.id ?? null,
-    tabs: open.map(t => ({ rootId: t.id, threadId: t.id, pinned: t.id === b.id })),
-  });
+  const make = (revision, open, active) => hostLayout("main-1", revision, open.map(t => ({ ...t, pinned: t.id === b.id })), active);
   const update = (revision, open, active) => {
     windowTabs = make(revision, open, active);
     invalidateWindowTabs();
@@ -608,6 +641,8 @@ async function testHostWindowTabs(page) {
     assert.equal(await page.locator(".mobile-tab-close").count(), 0);
   };
   const before = calls.length;
+  const stage = { ...a, id: "desktop-stage", title: "目标机所选阶段", parentThreadId: a.id };
+  listedThreads = [...restoredThreads, stage];
   windowTabs = make(1, [b, a], a);
   await page.reload();
   await current(a);
@@ -624,20 +659,52 @@ async function testHostWindowTabs(page) {
   await page.waitForTimeout(180);
   await expectList(b, c, a);
   assert.equal(await input.inputValue(), "只在手机");
-  update(4, [a, c], c);
-  await expectList(a, c);
+  windowTabs = make(4, [a, c], c);
+  windowTabs.tabs[0].threadId = stage.id;
+  invalidateWindowTabs();
+  await expectList(stage, c);
   await current(c);
   await rows.first().tap();
-  await current(a);
+  await current(stage);
+  await page.locator(".pane-column.is-focused .html-transcript").filter({ hasText: "仅出现在目标机子阶段的内容" }).waitFor();
+  assert.ok(calls.slice(before).some(([cmd, args]) => ["get_thread", "get_thread_view"].includes(cmd) && args.threadId === stage.id));
   update(5, [], null);
   await page.locator(".home-composer").waitFor();
   await show();
   await page.getByText("当前没有已打开的会话标签", { exact: true }).waitFor();
   assert.equal(await page.locator(".mobile-tab-main").count(), 0);
-  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("fd:sessionTabs"))), [c.id]);
-  assert.equal(calls.slice(before).some(([cmd]) => ["starlink_publish_window_tabs", "delete_thread"].includes(cmd)), false);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("fd:sessionTabs"))), [a.id, b.id, c.id]);
+  assert.equal(calls.slice(before).some(([cmd]) => ["starlink_publish_window_tabs", "delete_thread", "create_thread"].includes(cmd)), false);
   windowTabs = null;
+  invalidateWindowTabs();
+  await page.getByText("目标机未提供窗口标签", { exact: true }).waitFor();
   console.log("PASS desktop tabs override phone storage, preserve independent selection, ignore stale revisions and follow close");
+}
+
+async function testMirroredTerminal(page) {
+  const [a] = restoredThreads;
+  const shell = { ...a, id: "desktop-shell", title: "桌面 Bash", terminalThread: true, terminalConfig: {} };
+  listedThreads = [a, shell];
+  windowTabs = hostLayout("desktop-pty", 1, listedThreads, a);
+  const before = calls.length;
+  await page.reload();
+  await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
+  await page.getByRole("button", { name: "已打开标签", exact: true }).tap();
+  await page.locator(".mobile-tab-main").filter({ hasText: shell.title }).tap();
+  // Never attach a neighbouring session or launch a second shell on a miss.
+  await page.locator(".workspace-error").filter({ hasText: "目标机没有可连接" }).waitFor();
+  assert.equal(calls.slice(before).some(([cmd]) => cmd === "terminal_attach"), false);
+  liveTerminals = [
+    { id: "other-pty", threadId: a.id, running: true },
+    { id: "existing-pty", threadId: shell.id, running: false },
+  ];
+  await page.getByRole("button", { name: "重连终端" }).tap();
+  await page.locator(".xterm-rows:visible").filter({ hasText: "HOST PTY" }).waitFor();
+  assert.deepEqual(calls.slice(before).filter(([cmd]) => cmd === "terminal_attach").map(([,args]) => args.id), ["existing-pty"]);
+  assert.equal(calls.slice(before).some(([cmd]) => ["terminal_create", "terminal_close", "create_thread"].includes(cmd)), false);
+  windowTabs = null;
+  liveTerminals = [];
+  console.log("PASS mirrored shell uses attach only, even on a missing PTY and retry");
 }
 
 async function testHttpTerminal(page) {
@@ -745,7 +812,7 @@ try {
       assert.ok(atlas && themes && atlas.x + atlas.width <= themes.x, "观星入口与主题切换不重叠");
       await snapshot("home-" + width);
     }
-    await page.getByRole("button", { name: "全部会话", exact: true }).click();
+    await page.getByRole("button", { name: "搜索会话", exact: true }).click();
     await page.locator(".session-manager-row").first().waitFor();
     await snapshot("sessions");
     await page.locator(".session-manager-row .session-search-recent-main").first().click();
@@ -763,6 +830,7 @@ try {
     if (!relayServer) {
       const prior = calls.length;
       hostSocket.destroy();
+      windowTabs = hostLayout("after-restart", 1, [demoThreadMeta], demoThreadMeta);
       await new Promise(resolve => setTimeout(resolve, 300));
       hostSocket = await connectHost();
       await page.waitForFunction(() => !document.body.innerText.includes("正在重连"));
@@ -770,6 +838,9 @@ try {
         await page.waitForTimeout(100);
       }
       assert.equal(clients.size, 2);
+      await page.locator(".mobile-current").filter({ hasText: "1 个标签" }).waitFor();
+      assert.ok(calls.slice(prior).some(([cmd]) => cmd === "get_host_window_tabs"));
+      windowTabs = null;
       assert.ok(calls.slice(prior).some(([cmd]) => cmd === "report_activity"));
       assert.equal(await input.inputValue(), "保留草稿\n");
       console.log("PASS Host restart with fresh client ID, activity recovery, retained draft");
@@ -816,6 +887,7 @@ try {
     if (relayServer) {
       await testRestoredTabs(page, snapshot);
       await testHostWindowTabs(page);
+      await testMirroredTerminal(page);
       await testHttpTerminal(page);
     }
     if (!relayServer) {

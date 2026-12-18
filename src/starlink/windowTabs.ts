@@ -1,6 +1,5 @@
 import { createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
-import { webStarlinkClient } from "./webClient";
 
 export interface WindowTab {
   rootId: string;
@@ -30,22 +29,44 @@ function validSnapshot(value: WindowTabs): boolean {
 }
 
 // A paired page owns its selection, never the window's set of open tabs.
-// null means a headless/older Host, which has no desktop to follow.
+// Only standalone Nova uses local panes. A connected client never restores
+// its own open-tab list, including while the Host is unavailable.
 const [hostWindowTabs, setHostWindowTabs] = createSignal<WindowTabs | null>(null);
 export { hostWindowTabs };
 
 // Do not let a slow first read hydrate a stale phone layout. revision 0
 // also covers a desktop that is still restoring its main window.
 const waiting: WindowTabs = { version: 1, window: "main", source: "", revision: 0, current: null, tabs: [] };
+const unsupported = { ...waiting };
+const unavailable = { ...waiting };
+export function hostWindowTabsNotice(): string {
+  const snapshot = hostWindowTabs();
+  if (!snapshot || snapshot.revision) return "";
+  if (snapshot === unsupported) return "目标机未提供窗口标签";
+  if (snapshot === unavailable) return "无法读取目标机标签";
+  return "正在读取目标机标签";
+}
+
+export function isHostWindowThread(threadId: string): boolean {
+  return !!hostWindowTabs()?.tabs.some(t => t.threadId === threadId || t.rootId === threadId);
+}
+
+interface WindowReader {
+  target: () => string;
+  read: () => Promise<WindowTabs | null>;
+}
+let reader: WindowReader | undefined;
 let readGeneration = 0;
 
 export function clearHostWindowTabs() {
+  reader = undefined;
   readGeneration++;
   // Logout reloads the document. Keep local writes suppressed until then.
   if (hostWindowTabs()) setHostWindowTabs(waiting);
 }
 
-export async function initHostWindowTabs() {
+export async function initHostWindowTabs(connection: WindowReader) {
+  reader = connection;
   setHostWindowTabs(waiting);
   let timer: number | undefined;
   try {
@@ -55,23 +76,21 @@ export async function initHostWindowTabs() {
     ]);
   } finally {
     clearTimeout(timer);
+    if (reader === connection && hostWindowTabs() === waiting) setHostWindowTabs(unavailable);
   }
 }
 
 export async function refreshHostWindowTabs() {
-  const target = webStarlinkClient.getStatus().targetId;
-  if (!target || !webStarlinkClient.isConnected()) return;
+  const connection = reader;
+  const target = connection?.target();
+  if (!connection || !target) return;
   const generation = ++readGeneration;
-  const snapshot = await webStarlinkClient.invoke<WindowTabs | null>("get_host_window_tabs").catch(() => null);
-  if (generation !== readGeneration || target !== webStarlinkClient.getStatus().targetId ||
-      !webStarlinkClient.isConnected()) return;
-  if (snapshot === null) {
-    // Legacy and headless Hosts do not have a window. A transient error on
-    // an already identified desktop must never enable local persistence.
-    if (hostWindowTabs() === waiting) setHostWindowTabs(null);
+  const snapshot = await connection.read().catch(() => undefined);
+  if (generation !== readGeneration || target !== connection.target()) return;
+  if (!snapshot || !validSnapshot(snapshot)) {
+    setHostWindowTabs(snapshot === null ? unsupported : unavailable);
     return;
   }
-  if (!validSnapshot(snapshot)) return;
   setHostWindowTabs(previous =>
     previous && previous.source === snapshot.source && previous.revision >= snapshot.revision ? previous : snapshot);
 }
