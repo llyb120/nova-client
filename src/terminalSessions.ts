@@ -472,9 +472,9 @@ const BASE_TERMINAL_THEMES = {
 export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
   ...BASE_TERMINAL_THEMES,
   "fate-kiritsugu": {
-    ...BASE_TERMINAL_THEMES["ink-light"],
-    background: "#f8f8f8", foreground: "#171717", cursor: "#222222", cursorAccent: "#ffffff",
-    selectionBackground: "#d7d7d7", selectionInactiveBackground: "#e7e7e7",
+    ...BASE_TERMINAL_THEMES["kid-dark"],
+    background: "#121316", foreground: "#e9e9ea", cursor: "#f4f4f5", cursorAccent: "#121316",
+    selectionBackground: "#464951", selectionInactiveBackground: "#303137",
   },
   "fate-saber": {
     ...BASE_TERMINAL_THEMES["ink-light"],

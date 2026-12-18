@@ -9,7 +9,7 @@ async function assertTerminalTheme(expectedTheme) {
     'ink-light': { bg: '#eff3f9', fg: '#242d3d', cursor: '#365fe0', cssBg: 'rgba(239, 243, 249, 0.86)' },
     'ink-dark': { bg: '#141821', fg: '#d6dce8', cursor: '#86a8ff', cssBg: 'rgba(20, 24, 33, 0.86)' },
     'fate-saber': { bg: '#f7f9ff', fg: '#142e54', cursor: '#164d96', cssBg: 'rgba(247, 249, 255, 0.94)' },
-    'fate-kiritsugu': { bg: '#f8f8f8', fg: '#171717', cursor: '#222222', cssBg: 'rgba(248, 248, 248, 0.94)' },
+    'fate-kiritsugu': { bg: '#121316', fg: '#e9e9ea', cursor: '#f4f4f5', cssBg: 'rgba(18, 19, 22, 0.94)' },
     'fate-archer': { bg: '#151014', fg: '#fff3df', cursor: '#ffac7f', cssBg: 'rgba(21, 16, 20, 0.94)' },
     'fate-gilgamesh': { bg: '#170f09', fg: '#fff3d6', cursor: '#f9ce71', cssBg: 'rgba(23, 15, 9, 0.94)' },
     'fate-assassin': { bg: '#101225', fg: '#f2f1ff', cursor: '#c4bbff', cssBg: 'rgba(16, 18, 37, 0.94)' },

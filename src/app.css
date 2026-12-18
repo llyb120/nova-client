@@ -50,7 +50,6 @@
 :root[data-theme="nanyuan-light"],
 :root[data-theme="zhaolie-light"],
 :root[data-theme="nyanko-light"],
-:root[data-theme="fate-kiritsugu"],
 :root[data-theme="fate-saber"],
 :root[data-theme="haibara-light"] {
   --agent-lyra: #bf623e;
@@ -60,7 +59,6 @@
 }
 /* 冷调云白 / 晴空浅色（ink-light / fate-saber）—— 清晰明快的工程图纸与晴空墨色 */
 :root[data-theme="ink-light"],
-:root[data-theme="fate-kiritsugu"],
 :root[data-theme="fate-saber"] {
   --tab-group-c0: #356be8;
   --tab-group-c1: #0e9aa7;
@@ -1107,7 +1105,6 @@ button {
 :root[data-theme="zhaolie-light"] .window-titlebar,
 :root[data-theme="nyanko-light"] .window-titlebar,
 :root[data-theme="haibara-light"] .window-titlebar,
-:root[data-theme="fate-kiritsugu"] .window-titlebar,
 :root[data-theme="fate-saber"] .window-titlebar,
 :root[data-theme="steins-alpha"] .window-titlebar {
   background: color-mix(in srgb, var(--bg-sidebar) 84%, var(--text) 7%);
@@ -1611,7 +1608,6 @@ button {
 :root[data-theme="zhaolie-light"] .chrome-tab-group-pill,
 :root[data-theme="nyanko-light"] .chrome-tab-group-pill,
 :root[data-theme="haibara-light"] .chrome-tab-group-pill,
-:root[data-theme="fate-kiritsugu"] .chrome-tab-group-pill,
 :root[data-theme="fate-saber"] .chrome-tab-group-pill,
 :root[data-theme="steins-alpha"] .chrome-tab-group-pill {
   background: color-mix(in srgb, var(--group-color, var(--accent)) 14%, var(--bg-panel));
@@ -1629,7 +1625,6 @@ button {
 :root[data-theme="zhaolie-light"] .chrome-tab-group-pill:hover,
 :root[data-theme="nyanko-light"] .chrome-tab-group-pill:hover,
 :root[data-theme="haibara-light"] .chrome-tab-group-pill:hover,
-:root[data-theme="fate-kiritsugu"] .chrome-tab-group-pill:hover,
 :root[data-theme="fate-saber"] .chrome-tab-group-pill:hover,
 :root[data-theme="steins-alpha"] .chrome-tab-group-pill:hover {
   background: color-mix(in srgb, var(--group-color, var(--accent)) 22%, var(--bg-panel));
@@ -14064,7 +14059,6 @@ body.pane-resizing * {
 :root[data-theme="zhaolie-light"] .app-left-shell > .titlebar-side.rail-aligned,
 :root[data-theme="nyanko-light"] .app-left-shell > .titlebar-side.rail-aligned,
 :root[data-theme="haibara-light"] .app-left-shell > .titlebar-side.rail-aligned,
-:root[data-theme="fate-kiritsugu"] .app-left-shell > .titlebar-side.rail-aligned,
 :root[data-theme="fate-saber"] .app-left-shell > .titlebar-side.rail-aligned,
 :root[data-theme="steins-alpha"] .app-left-shell > .titlebar-side.rail-aligned,
 :root[data-theme="ink-light"] .pane-titlebar,
@@ -14074,7 +14068,6 @@ body.pane-resizing * {
 :root[data-theme="zhaolie-light"] .pane-titlebar,
 :root[data-theme="nyanko-light"] .pane-titlebar,
 :root[data-theme="haibara-light"] .pane-titlebar,
-:root[data-theme="fate-kiritsugu"] .pane-titlebar,
 :root[data-theme="fate-saber"] .pane-titlebar,
 :root[data-theme="steins-alpha"] .pane-titlebar,
 :root[data-theme="ink-light"] .global-right-dock-header,
@@ -14084,7 +14077,6 @@ body.pane-resizing * {
 :root[data-theme="zhaolie-light"] .global-right-dock-header,
 :root[data-theme="nyanko-light"] .global-right-dock-header,
 :root[data-theme="haibara-light"] .global-right-dock-header,
-:root[data-theme="fate-kiritsugu"] .global-right-dock-header,
 :root[data-theme="fate-saber"] .global-right-dock-header,
 :root[data-theme="steins-alpha"] .global-right-dock-header {
   background: color-mix(in srgb, var(--bg-sidebar) 84%, var(--text) 7%);
