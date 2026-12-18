@@ -25,6 +25,14 @@ function CrownIcon() {
   );
 }
 
+function MasterIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12 0l2 7-1 2 6-1 4 2-4 1-6-1 1 4-2 10-2-10 1-4-6 1-4-1 4-2 6 1-1-2z" />
+    </svg>
+  );
+}
+
 function LanceIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -76,6 +84,7 @@ export function HomeThemePicker() {
           {id => {
             const meta = getThemeMeta(id);
             const Icon = id === "fate-gilgamesh" ? CrownIcon : id === "fate-lancer" ? LanceIcon
+              : id === "fate-kiritsugu" ? MasterIcon
               : meta.mode === "dark" ? IconStarlight : id === "rainbow" ? IconPrism : IconBlueprint;
             return (
               <button type="button" title={meta.title} data-choice={id}

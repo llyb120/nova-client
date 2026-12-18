@@ -1,3 +1,34 @@
+:root[data-theme="fate-kiritsugu"] {
+  color-scheme: light;
+  --bg: #f8f8f8;
+  --bg-sidebar: #efefef;
+  --bg-panel: #fff;
+  --bg-float: #fff;
+  --bg-input: #f4f4f4;
+  --bg-code: #f1f1f1;
+  --text: #171717;
+  --text-dim: #333;
+  --text-muted: #545454;
+  --text-faint: #676767;
+  --accent: #222;
+  --accent-2: #414141;
+  --on-accent: white;
+  --seal: #303030;
+  --on-seal: white;
+  --blue: #3d5269;
+  --cyan: #2c6163;
+  --red: #9f3535;
+  --green: #2c6643;
+  --violet: #60487a;
+  --yellow: #796027;
+  --tea: #82553a;
+  --amber: #8f5510;
+  --shadow: #0002;
+  --backdrop: #1116;
+  --inset-hi: inset 0 1px #fffc;
+  --fate-gold: #343434;
+  --fate-flare: #888;
+}
 :root[data-theme="fate-saber"] {
   color-scheme: light;
   --bg: #f7f9ff;

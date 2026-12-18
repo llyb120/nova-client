@@ -201,3 +201,13 @@
     margin-top: 2px;
   }
 }
+
+/* The eye strip and the portrait share a 2×2 sheet with the opening scene. */
+:root[data-theme="fate-kiritsugu"] .fate-banner {
+  background-size: max(100%, 600px) auto;
+  background-repeat: no-repeat;
+  background-color: white;
+}
+:root[data-theme="fate-kiritsugu"] .fate-banner:before {
+  background: linear-gradient(90deg, var(--bg) 50%, transparent 69%);
+}

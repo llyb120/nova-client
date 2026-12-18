@@ -28,6 +28,14 @@ export default function FateHeader(props: { threadId?: string; title?: string } 
       const scope = canvas.closest<HTMLElement>(".chat-primary")!;
       scope.style.setProperty("--fate-face", "url(" + scene.art + ")");
       scope.style.setProperty("--fate-pos", scene.face);
+      // The comic uses the first plate for the banner and avatar. Never run the
+      // golden Servant particles (or the home film clock) behind a conversation.
+      if (scene.key === "kiritsugu") {
+        return () => {
+          scope.style.removeProperty("--fate-face");
+          scope.style.removeProperty("--fate-pos");
+        };
+      }
       const animation = animate(canvas, true, setting, async (ctx) => ({
         paint(t, w, h) {
           drawHeader(ctx, w, h, scene.key, t, animation.progress());

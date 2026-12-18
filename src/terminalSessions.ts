@@ -471,6 +471,11 @@ const BASE_TERMINAL_THEMES = {
 
 export const TERMINAL_THEMES: Record<TerminalThemeMode, ITheme> = {
   ...BASE_TERMINAL_THEMES,
+  "fate-kiritsugu": {
+    ...BASE_TERMINAL_THEMES["ink-light"],
+    background: "#f8f8f8", foreground: "#171717", cursor: "#222222", cursorAccent: "#ffffff",
+    selectionBackground: "#d7d7d7", selectionInactiveBackground: "#e7e7e7",
+  },
   "fate-saber": {
     ...BASE_TERMINAL_THEMES["ink-light"],
     background: "#f7f9ff", foreground: "#142e54", cursor: "#164d96", cursorAccent: "#ffffff",
@@ -533,6 +538,7 @@ const TERMINAL_MIN_CONTRAST: Record<TerminalThemeMode, number> = {
   "kid-dark": 3,
   "haibara-light": 4.5,
   "fate-saber": 4.5,
+  "fate-kiritsugu": 4.5,
   "fate-archer": 4.5,
   "fate-gilgamesh": 4.5,
   "fate-assassin": 4.5,

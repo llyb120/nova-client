@@ -51,7 +51,13 @@ const chapters = ([
 }));
 
 // 固定角色与 Saber 的五幕独立，首页、会话页和回复头像共用同一个场景。
-const servants = {
+const fixedScenes = {
+  "fate-kiritsugu": {
+    key: "kiritsugu", role: "Master", name: "卫宫切嗣", latin: "Emiya Kiritsugu",
+    art: new URL("../../assets/fate/kiritsugu/killer.webp", import.meta.url).href,
+    crop: 77, byline: 71, face: "86% 84%",
+    alt: "魔术师杀手，卫宫切嗣", poem: "",
+  },
   "fate-archer": {
     key: "archer", role: "Archer", name: "无限剑制", latin: "Emiya",
     art: new URL("../../assets/fate/archer.webp", import.meta.url).href,
@@ -84,7 +90,7 @@ const servants = {
 } as const satisfies Record<Exclude<FateTheme, "fate-saber">, object>;
 
 export function fateScene(theme: ThemePref, chapter: number | null) {
-  if (isFateTheme(theme) && theme !== "fate-saber") return servants[theme];
+  if (isFateTheme(theme) && theme !== "fate-saber") return fixedScenes[theme];
   return chapters[chapter ?? 0] ?? chapters[0];
 }
 

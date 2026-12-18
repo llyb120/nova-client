@@ -60,6 +60,10 @@
   --term-bg:#faf7fa; --term-surface-bg:rgba(250, 247, 250, 0.86); --term-fg:var(--text); --term-ime-bg:#efe6f0;
   color-scheme:light;
 }
+:root[data-theme="fate-kiritsugu"] .workspace-terminal-surface {
+  --term-bg:#f8f8f8; --term-surface-bg:rgba(248, 248, 248, 0.94); --term-fg:#171717; --term-ime-bg:#e7e7e7;
+  color-scheme:light;
+}
 :root[data-theme="fate-saber"] .workspace-terminal-surface {
   --term-bg:#f7f9ff; --term-surface-bg:rgba(247, 249, 255, 0.94); --term-fg:#142e54; --term-ime-bg:#e4edf9;
   color-scheme:light;

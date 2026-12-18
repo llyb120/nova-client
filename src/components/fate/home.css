@@ -645,3 +645,48 @@
     padding: 4px;
   }
 }
+
+/* Keep all six class choices accessible beside the session controls. */
+@container painting (max-width: 770px) {
+  .fate-controls { right: 6px; flex-wrap: wrap; }
+  .fate-controls .home-theme-picker button { padding-inline: 6px; }
+}
+@container painting (max-width: 490px) {
+  .fate-controls .home-theme-picker { max-width: 100%; flex-wrap: nowrap; overflow-x: auto; }
+  .fate-controls .home-theme-picker button { padding-inline: 3px; flex: none; }
+}
+/* The player controls must stay above the actual composer, including attachments. */
+.fate-home[data-scene="kiritsugu"]:not(.fate-gallery) {
+  position: relative;
+  inset: auto;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+}
+.fate-home[data-scene="kiritsugu"] .fate-poem,
+.fate-home[data-scene="kiritsugu"] .fate-veil {
+  display: none;
+}
+.fate-home[data-scene="kiritsugu"] .fate-film {
+  inset: 54px 15% 8px;
+  background: white;
+}
+.fate-home[data-scene="kiritsugu"] .fate-film .fate-art {
+  top: auto;
+  bottom: 0;
+  width: 200%;
+  height: 200%;
+  max-width: none;
+  object-fit: cover;
+  object-position: 100% 70%;
+  mask: none;
+}
+.fate-home[data-scene="kiritsugu"]:has(.kiri-ready) .fate-film {
+  display: none;
+}
+:root[data-theme="fate-kiritsugu"] .fate-home {
+  --gilt: linear-gradient(170deg, #69400a 10%, #995907 42%, #764208 57%, #9d660f);
+}
+:root[data-theme="fate-kiritsugu"] .home-theme-picker [data-choice="fate-gilgamesh"] {
+  color: #955409;
+}
