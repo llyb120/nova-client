@@ -5244,6 +5244,7 @@ fn start_headless_config_watcher(app: tauri::AppHandle) {
 
             let environment_changed = server::sync_server_environment();
             let dir = app.state::<AppState>().config_dir.clone();
+            app.state::<starlink::StarlinkState>().host.reload_pairing(&dir);
             let mut settings = Settings::load(&dir);
             server::apply_settings(&mut settings);
             if let Err(error) =

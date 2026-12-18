@@ -233,9 +233,9 @@ export function isStarlinkReloading(): boolean {
   return starlinkReloading;
 }
 
-export async function getStarlinkPairingCode(): Promise<string> {
+export async function getStarlinkPairingCode(regenerate = false): Promise<string> {
   if (isWebStarlinkMode() || starlinkStatus().active) throw new Error("配对码仅可在本机查看");
-  return invoke<string>("starlink_pairing_code");
+  return invoke<string>("starlink_pairing_code", { regenerate });
 }
 
 /** 本机是否允许被其他 Nova 接入；命令已落盘，回值里带最新状态。 */

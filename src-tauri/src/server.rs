@@ -47,6 +47,7 @@ const HELP: &str = r#"Nova Headless Server
   Nova server config show [--show-token]  查看持久配置
   Nova server config set <键> <值>        更新配置（环境变量使用 env.<NAME>）
   Nova server config unset <键>           清空配置
+  Nova server pairing regenerate          重新生成 Starlink 配对码，断开已配对设备
   Nova server update --check              仅检查 Nova 更新
   Nova server update                      下载并安装最新版本
 
@@ -157,6 +158,12 @@ pub fn maybe_run_management_command() -> Option<Result<(), String>> {
         }
         "project" | "projects" => manage_projects(&args[1..]),
         "config" => manage_config(&args[1..]),
+        "pairing" if args.get(1).map(String::as_str) == Some("regenerate") => {
+            crate::starlink::regenerate_pairing(&data_dir()).and_then(|_| notify_runtime()).map(|_| {
+                println!("Starlink 配对码已更新，请从本机数据目录 starlink-pairing 文件读取 code。");
+            })
+        }
+        "pairing" => Err("用法：Nova server pairing regenerate".into()),
         "update" => {
             let check_only = args[1..].iter().any(|arg| arg == "--check");
             crate::updater::run_server_update(check_only)

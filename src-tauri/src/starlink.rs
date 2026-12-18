@@ -850,6 +850,59 @@ impl RetiredChannels {
     }
 }
 
+// This file is local to the Host. Never include it in settings broadcasts, team
+// presence, log messages or a URL query. A new relay must not inherit the old secret.
+#[derive(serde::Deserialize, Serialize)]
+struct Pairing {
+    scope: String,
+    code: String,
+}
+
+impl Pairing {
+    fn load(dir: &Path) -> Result<Option<Self>, String> {
+        let bytes = match std::fs::read(dir.join("starlink-pairing")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let pair: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| "无法读取本机 Starlink 配对文件".to_string())?;
+        if pair.code.len() != 36 || !pair.code.starts_with("sl1_")
+            || !pair.code[4..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("本机 Starlink 配对码无效".into());
+        }
+        Ok(Some(pair))
+    }
+
+    fn generate(dir: &Path, scope: String) -> Result<String, String> {
+        let pair = Self { scope, code: format!("sl1_{}", uuid::Uuid::new_v4().simple()) };
+        // NamedTempFile is private (0600 on Unix). Replace atomically before
+        // disconnecting the current Host, so a write failure keeps it usable.
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut file, &pair).map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        file.persist(dir.join("starlink-pairing")).map_err(|e| e.to_string())?;
+        Ok(pair.code)
+    }
+
+    fn for_host(dir: &Path, server: &str, token: &str) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let scope = format!("{:x}", Sha256::digest(format!("{server}\0{token}")));
+        if let Some(pair) = Self::load(dir)? {
+            if pair.scope == scope {
+                return Ok(pair.code);
+            }
+        }
+        Self::generate(dir, scope)
+    }
+}
+
+pub(crate) fn regenerate_pairing(dir: &Path) -> Result<String, String> {
+    let pair = Pairing::load(dir)?.ok_or("请先开启本机 Starlink 服务")?;
+    Pairing::generate(dir, pair.scope)
+}
+
 pub struct StarlinkHost {
     conn: Mutex<Option<HostConn>>,
     pairing: Mutex<Option<String>>,
@@ -886,10 +939,13 @@ impl StarlinkHost {
         }
     }
 
-    // Survive transport retries, never share credentials with the team roster or another Host run.
-    fn pairing_code(&self) -> String {
-        self.pairing.lock().unwrap()
-            .get_or_insert_with(|| format!("sl1_{}", uuid::Uuid::new_v4().simple())).clone()
+    pub(crate) fn reload_pairing(&self, dir: &Path) {
+        let changed = self.pairing.lock().unwrap().as_ref().is_some_and(|code| {
+            Pairing::load(dir).ok().flatten().is_none_or(|pair| &pair.code != code)
+        });
+        if changed {
+            self.notify_config_changed();
+        }
     }
 
     pub fn notify_config_changed(&self) {
@@ -1274,15 +1330,13 @@ impl StarlinkHost {
     }
 
     async fn run(self: &Arc<Self>, app: &AppHandle, server: &str, token: &str, name: &str) -> Result<(), String> {
-        let pairing = self.pairing_code();
-        if crate::server::is_headless() {
-            // Headless users have no QR dialog. Keep the code out of logs and settings events.
+        let pairing = {
+            let mut active = self.pairing.lock().unwrap();
             let state = app.state::<crate::AppState>();
-            let dir = &state.config_dir;
-            let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-            writeln!(file, "{pairing}").map_err(|e| e.to_string())?;
-            file.persist(dir.join("starlink-pairing")).map_err(|e| e.to_string())?;
-        }
+            let code = Pairing::for_host(&state.config_dir, server, token)?;
+            *active = Some(code.clone());
+            code
+        };
         let handshake = open_socket(
             server,
             token,
@@ -2291,9 +2345,6 @@ pub fn start_host(app: AppHandle) {
         let mut attempt = 0usize;
         loop {
             let Some((server, token, name)) = host_config(&app) else {
-                if crate::server::is_headless() {
-                    let _ = std::fs::remove_file(app.state::<crate::AppState>().config_dir.join("starlink-pairing"));
-                }
                 state.set_connected(&app, false, "");
                 {
                     let mut status = state.status.lock().unwrap();
@@ -2373,14 +2424,21 @@ pub fn starlink_disconnect(app: AppHandle) -> StarlinkStatus {
 }
 
 #[tauri::command]
-pub fn starlink_pairing_code(app: AppHandle) -> Result<String, String> {
+pub fn starlink_pairing_code(app: AppHandle, regenerate: Option<bool>) -> Result<String, String> {
     let state = app.state::<StarlinkState>();
     let status = state.host.status(&app);
     if !status.enabled || !status.connected || state.client.is_active() {
         return Err("请先开启本机 Starlink 服务并等待就绪".into());
     }
-    let code = state.host.pairing.lock().unwrap().clone();
-    code.ok_or_else(|| "配对码已失效".into())
+    let active = state.host.pairing.lock().unwrap();
+    let code = active.as_ref().ok_or("配对码已失效")?;
+    if !regenerate.unwrap_or(false) {
+        return Ok(code.clone());
+    }
+    let new_code = regenerate_pairing(&app.state::<crate::AppState>().config_dir)?;
+    drop(active);
+    state.host.notify_config_changed();
+    Ok(new_code)
 }
 
 #[tauri::command]
@@ -2789,16 +2847,36 @@ mod tests {
     }
 
     #[test]
+    fn persistent_pairing_is_private_and_bound_to_relay_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |server, owner| Pairing::for_host(dir.path(), server, owner).unwrap();
+        let code = load("server", "team-credential");
+        assert_eq!(code.len(), 36);
+        assert_eq!(code, load("server", "team-credential"));
+        let file = dir.path().join("starlink-pairing");
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("team-credential"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        let next = regenerate_pairing(dir.path()).unwrap();
+        assert_ne!(code, next);
+        assert_eq!(next, load("server", "team-credential"));
+        let switched = load("server2", "team-credential");
+        assert_ne!(next, switched);
+        assert_ne!(switched, load("server2", "other-team"));
+        std::fs::write(file, b"invalid").unwrap();
+        assert!(Pairing::for_host(dir.path(), "server", "team-credential").is_err());
+    }
+
+    #[test]
     fn disabling_host_drops_both_output_lanes_before_late_callbacks() {
         let host = StarlinkHost::new();
         let (high_tx, mut high_rx) = mpsc::unbounded_channel();
         let (low_tx, mut low_rx) = mpsc::unbounded_channel();
         *host.conn.lock().unwrap() = Some(HostConn { high_tx, low_tx });
-        let code = host.pairing_code();
-        assert_eq!(code, host.pairing_code());
-        assert_eq!(code.len(), 36);
         host.notify_config_changed();
-        assert_ne!(code, host.pairing_code());
         assert!(!host.send("old", json!({"op":"event"})));
         assert!(!host.send_low_msg(None, HostOutMsg::Json(json!({"op":"web.asset.res"}))));
         assert!(high_rx.try_recv().is_err());

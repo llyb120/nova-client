@@ -48,7 +48,7 @@ export function StarlinkConnectScreen(props: { onConnected: () => void }) {
       return;
     }
     if (!cleanToken) {
-      setError("请先填写目标机的Starlink 配对码");
+      setError("请先填写目标机的 Starlink 配对码");
       return;
     }
     setBusy(true);
@@ -109,7 +109,7 @@ export function StarlinkConnectScreen(props: { onConnected: () => void }) {
           </label>
 
           <label class="sl-connect-field">
-            <span class="sl-connect-label">目标机Starlink 配对码</span>
+            <span class="sl-connect-label">目标机 Starlink 配对码</span>
             <div class="sl-connect-token-row">
               <input
                 type={showToken() ? "text" : "password"}
@@ -132,7 +132,7 @@ export function StarlinkConnectScreen(props: { onConnected: () => void }) {
               </button>
             </div>
             <span class="sl-connect-hint">
-              目标电脑需在「设置 → Starlink」中开启本机服务；也可在桌面端直接扫描 Starlink 手机二维码接入。
+              目标电脑需在「设置 → Starlink」中开启本机服务；手机扫码和手动连接使用同一个长期配对码。
             </span>
           </label>
 

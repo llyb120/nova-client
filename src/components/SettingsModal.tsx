@@ -2063,16 +2063,32 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     }
   };
 
-  const openStarlinkQr = async () => {
+  const [pairingBusy, setPairingBusy] = createSignal(false);
+  const [pairingCopied, setPairingCopied] = createSignal(false);
+  const copyPairing = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setPairingCopied(true);
+    } catch {
+      await message("请选中配对码手动复制。", { title: "无法使用剪贴板", kind: "info" });
+    }
+  };
+  const openStarlinkQr = async (regenerate = false) => {
     // 只使用已保存的本机配置。禁止把目标机的 token 与本机中转地址拼在一起。
     const status = starlinkStatus();
-    if (status.active || !status.host.connected || !status.host.enabled) return;
+    if (pairingBusy() || status.active || !status.host.connected || !status.host.enabled) return;
+    setPairingBusy(true);
     try {
+      if (regenerate && !await confirm("所有已接入的设备会断开，旧二维码和配对码将失效。继续吗？", {
+        title: "重新生成配对码", kind: "warning",
+      })) return;
       const server = new URL(status.localRelayServer);
       if (!["https:", "http:"].includes(server.protocol) || server.username || server.password) {
         throw new Error("请检查团队中转站地址");
       }
-      const token = await getStarlinkPairingCode();
+      const token = await getStarlinkPairingCode(regenerate);
+      setPairingCopied(false);
+      if (regenerate) setRemoteQr(null);
       server.pathname = server.pathname.replace(/\/+$/, "") + "/starlink/";
       server.search = "";
       // URL 片段不会发往 HTTP 日志，登录页消费后立即移除。
@@ -2083,6 +2099,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       setRemoteQr({ url, dataUrl, code: token });
     } catch (error) {
       await message(String(error), { title: "无法生成 Starlink 二维码", kind: "error" });
+    } finally {
+      setPairingBusy(false);
     }
   };
 
@@ -4666,7 +4684,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               <section class="settings-group">
                 <h3 class="settings-group-title">本机 Starlink 服务</h3>
                 <p class="settings-group-desc">
-                  关闭时也暂停团队在线、分享和漫游同步。开启后，持有配对码的人 就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
+                  关闭时也暂停团队在线、分享和漫游同步。开启后，持有配对码的人就能用自己的 Nova 前端操作<b>这台</b>电脑的 Nova（会话、文件、终端、模型都在这台机器上跑）。
                 </p>
                 <div class="starlink-card">
                   <div class="starlink-card-head">
@@ -4699,7 +4717,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                       <button type="button" class="btn secondary small"
                         disabled={!starlinkStatus().host.connected || !starlinkStatus().host.enabled}
                         onClick={() => void openStarlinkQr()}>手机扫码接入</button>
-                      <p class="field-hint">需要中转站支持 Starlink Web。请仅使用自己的设备扫描。关闭本机服务会撤销全部配对。</p>
+                      <p class="field-hint">手机和另一台 Nova 共用长期配对码。关闭服务会断开连接，重新生成配对码可撤销全部配对。</p>
                     </div>
                   </Show>
                 </div>
@@ -5177,16 +5195,23 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           <div class="modal-backdrop remote-qr-backdrop" onClick={() => setRemoteQr(null)}>
             <div class="modal remote-qr-modal" onClick={(event) => event.stopPropagation()}>
               <div class="modal-head">
-                <span>Starlink 手机接入</span>
+                <span>Starlink 配对</span>
                 <button class="icon-btn" onClick={() => setRemoteQr(null)}>
                   <IconX size={16} />
                 </button>
               </div>
               <div class="modal-body remote-qr-body">
                 <img src={qr().dataUrl} alt="Starlink 手机接入二维码" />
-                <span class="field-hint">请勿分享二维码或配对码。也可以在另一台设备手动输入下方配对码。</span>
+                <span class="field-hint">手机扫码，或在另一台 Nova 的 Starlink 中输入下方长期配对码。请勿分享二维码或配对码。</span>
                 <code class="remote-qr-url">{qr().url}</code>
-                <code class="remote-qr-url">{qr().code}</code>
+                <code class="remote-qr-url pairing-code" aria-label="长期配对码">{qr().code}</code>
+                <div class="pairing-actions">
+                  <button type="button" class="btn primary small" disabled={pairingBusy()}
+                    onClick={() => void copyPairing(qr().code)}>{pairingCopied() ? "已复制" : "复制配对码"}</button>
+                  <button type="button" class="btn secondary small"
+                    disabled={pairingBusy() || !starlinkStatus().host.connected || !starlinkStatus().host.enabled}
+                    onClick={() => void openStarlinkQr(true)}>重新生成</button>
+                </div>
               </div>
             </div>
           </div>
