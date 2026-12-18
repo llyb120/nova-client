@@ -30,6 +30,28 @@ function same(a: Route, b: Route) {
   return a.target === b.target && a.view === b.view && a.id === b.id;
 }
 
+// 直达、扫码和被动重连时，Chromium 可跳过首次触摸前的 pushState，且不派发 popstate。
+// 支持 CloseWatcher 的浏览器可将 Android 系统返回作为关闭请求。仅在未交互的详情页
+// 使用它；首次真实交互后交回浏览器，不在首页拦截退出，也不取消任何跨文档导航。
+function watchPassiveClose(back: () => void) {
+  type Watcher = new (options: { signal: AbortSignal }) => EventTarget;
+  const CloseWatcher = (window as Window & { CloseWatcher?: Watcher }).CloseWatcher;
+  if (!CloseWatcher || navigator.userActivation?.hasBeenActive !== false) return;
+  const lifetime = new AbortController();
+  const signal = lifetime.signal;
+  const watcher = new CloseWatcher({ signal });
+  const release = () => {
+    if (navigator.userActivation.hasBeenActive) lifetime.abort();
+  };
+  window.addEventListener("pointerup", release, { capture: true, signal });
+  window.addEventListener("keydown", release, { capture: true, signal });
+  watcher.addEventListener("close", () => {
+    lifetime.abort();
+    back();
+  }, { signal });
+  return () => lifetime.abort();
+}
+
 // 浏览器仅保存层级。目标、会话和恢复动作只存在当前文档内，刷新、切换目标后均不可重放。
 export function mountMobileBack(
   read: () => Route,
@@ -140,6 +162,19 @@ export function mountMobileBack(
     schedule();
   };
   createEffect(() => isMobileViewport() ? [read(), top()] : null, schedule);
+  createEffect(() => {
+    if (!isMobileViewport() || !canGoBack()) return;
+    const route = read();
+    if (route.view === "home" && !route.id) return;
+    return !!top();
+  }, overlay => {
+    if (overlay === undefined) return;
+    return watchPassiveClose(() => {
+      const entry = marker();
+      if (!removing && index > 0 && entry?.index === index && entry.layer === overlay &&
+        routes[0]?.target === read().target) history.back();
+    });
+  });
   onSettled(() => {
     window.addEventListener("popstate", pop);
     return () => window.removeEventListener("popstate", pop);

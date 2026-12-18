@@ -755,6 +755,41 @@ async function testMobileProgress(page) {
   console.log("PASS mobile progress / status / live summary / delta / switch / completed / history");
 }
 
+// A browser Back may skip history created before the first interaction. A trusted Escape
+// exercises Chromium's CloseWatcher path (Android system Back still needs device testing).
+async function testPassiveClose(page) {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    // Normal page.evaluate can itself activate the document, hiding the problem.
+    const read = async () => (await cdp.send("Runtime.evaluate", {
+      expression: `({ supported: typeof CloseWatcher === "function", active: navigator.userActivation.hasBeenActive,
+        index: history.state?.novaMobile?.index, home: !!document.querySelector(".home-composer") })`,
+      userGesture: false, returnByValue: true,
+    })).result.value;
+    if (!(await read()).supported) {
+      console.log("SKIP platform close (no CloseWatcher)");
+      return;
+    }
+    const expect = async (index, home) => {
+      for (let i = 0; i < 100; i++) {
+        const state = await read();
+        assert.equal(state.active, false);
+        if (state.index === index && state.home === home) return;
+        await page.waitForTimeout(50);
+      }
+      assert.fail("Unexpected passive mobile route " + JSON.stringify(await read()));
+    };
+    await expect(1, false);
+    await page.keyboard.press("Escape");
+    await expect(0, true);
+    await page.keyboard.press("Escape");
+    await expect(0, true);
+    console.log("PASS unactivated platform close returns to home exactly once");
+  } finally {
+    await cdp.detach();
+  }
+}
+
 async function testMobileHistory(page) {
   const [a, b, c] = restoredThreads;
   listedThreads = restoredThreads;
@@ -764,6 +799,9 @@ async function testMobileHistory(page) {
   // An unrelated preceding document gives us a real boundary, with no external requests.
   const outside = "http://previous.invalid/entry";
   await page.route(outside, route => route.fulfill({ contentType: "text/html", body: "Previous document" }));
+  await page.goto(outside);
+  await page.goto(start);
+  await testPassiveClose(page);
   await page.goto(outside);
   await page.goto(start);
   const btn = name => page.getByRole("button", { name, exact: true });
