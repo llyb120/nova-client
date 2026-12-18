@@ -52,6 +52,7 @@ const mockSettings = {
   headlessBrowserEnabled: false,
   knowledgeGraphEnabled: false,
   lyraEnabled: true,
+  lyraScheduler: "ctf",
   antigravityEnabled: false,
   modelFavorites: [],
   sceneModels: {
@@ -510,6 +511,7 @@ try {
     await page.getByRole("button", { name: "打开工作区", exact: true }).click();
     await page.locator(".global-right-dock .workspace-panel").waitFor();
     const workspace = page.locator(".global-right-dock .workspace-panel");
+    assert.equal(await workspace.getByRole("button", { name: "Flow", exact: true }).count(), 0);
     await workspace.getByRole("button", { name: "文件", exact: true }).click();
     await workspace.getByRole("treeitem", { name: "README.md", exact: true }).click();
     await workspace.getByRole("heading", { name: "Demo Project" }).waitFor();
@@ -522,6 +524,11 @@ try {
     await page.getByRole("button", { name: "打开导航", exact: true }).click();
     await snapshot("nav");
     await page.locator('.rail-btn[aria-label="设置"]').click();
+    await page.locator(".settings-tab").getByText("高级选项", { exact: true }).click();
+    const scheduler = page.locator(".settings-group").filter({ hasText: "Lyra 调度" }).locator("select");
+    await scheduler.waitFor();
+    assert.deepEqual(await scheduler.locator("option").evaluateAll(options => options.map(o => o.value)), ["default", "ctf"]);
+    assert.equal(await scheduler.inputValue(), "ctf");
     await page.locator(".settings-tab").getByText("Starlink", { exact: true }).click();
     await page.locator(".starlink-card.on").waitFor();
     await snapshot("settings");

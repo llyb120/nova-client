@@ -10,7 +10,7 @@
 use crate::lyra::edit as native_edit;
 use crate::lyra::tools::{detect_high_risk_action, HighRiskAction, Tool, ToolOutcome};
 use crate::lyra::turn::{
-    call_tool_for_flow, desktop_taken_over, extract_tool_payload, inject_host_approved_confirmed,
+    call_tool_for_ctf, desktop_taken_over, extract_tool_payload, inject_host_approved_confirmed,
     outcome_is_soft_error, text_outcome, tools_conflict_with_headless, ConfirmPolicy, Session,
     TurnEvent, CANCELLED_TEXT, DESKTOP_PAUSED,
 };
@@ -559,7 +559,6 @@ fn validate_subtool_allowed(s: &Session, tool_name: &str) -> Result<(), String> 
     if matches!(
         tool_name,
         TOOL_NAME
-            | "flow"
             | "switch_scene"
             | "change_working_directory"
             | "spawn_agent"
@@ -569,7 +568,7 @@ fn validate_subtool_allowed(s: &Session, tool_name: &str) -> Result<(), String> 
             | "decompress"
     ) {
         return Err(format!(
-            "工具 `{tool_name}` 涉及会话级上下文/场景/分身拓扑变更，不能嵌套在 flow 内调用"
+            "工具 `{tool_name}` 涉及会话级上下文/场景/分身拓扑变更，不能嵌套在 ctf_flow 内调用"
         ));
     }
     if !s.tools.iter().any(|t| t.name == tool_name) {
@@ -603,7 +602,7 @@ async fn invoke_single_subtool(
         return Err(Control::Trap {
             step_path: step_path.to_string(),
             reason: format!(
-                "已达到本次 flow 的工具调用上限（max_calls={}），请在核对进展后按需继续",
+                "已达到本次 CTF 的工具调用上限（max_calls={}），请在核对进展后按需继续",
                 state.max_calls
             ),
             detail: Value::Null,
@@ -689,11 +688,11 @@ async fn invoke_single_subtool(
     let target_summary = summarize_tool_target(tool_name, &effective_args);
     on_event(TurnEvent::ToolProgress {
         id: flow_call_id.to_string(),
-        output: format!("[flow #{seq} {step_path}] {tool_name} ({target_summary})"),
+        output: format!("[CTF #{seq} {step_path}] {tool_name} ({target_summary})"),
     });
 
     let sub_call_id = format!("{flow_call_id}-f{seq}");
-    let outcome = call_tool_for_flow(s, &sub_call_id, tool_name, &effective_args).await;
+    let outcome = call_tool_for_ctf(s, &sub_call_id, tool_name, &effective_args).await;
     let (scratch, as_msg) = outcome_to_scratch_value(tool_name, &outcome);
     let takeover = desktop_taken_over(&as_msg);
     let ok = scratch["ok"].as_bool().unwrap_or(!outcome.is_error);
@@ -787,7 +786,7 @@ fn run_read_slices(
 
     on_event(TurnEvent::ToolProgress {
         id: flow_call_id.to_string(),
-        output: format!("[flow {step_path}] read_slices ({} files)", items.len()),
+        output: format!("[CTF {step_path}] read_slices ({} files)", items.len()),
     });
 
     let mut combined = String::new();
@@ -799,7 +798,7 @@ fn run_read_slices(
         if state.calls_used >= state.max_calls {
             return Err(Control::Trap {
                 step_path: format!("{step_path}.items[{idx}]"),
-                reason: format!("已达到本次 flow 的工具调用上限（max_calls={}）", state.max_calls),
+                reason: format!("已达到本次 CTF 的工具调用上限（max_calls={}）", state.max_calls),
                 detail: Value::Null,
             });
         }
@@ -1101,7 +1100,7 @@ async fn run_transact_edit(
     if state.calls_used >= state.max_calls {
         return Err(Control::Trap {
             step_path: step_path.to_string(),
-            reason: format!("已达到本次 flow 的工具调用上限（max_calls={}）", state.max_calls),
+            reason: format!("已达到本次 CTF 的工具调用上限（max_calls={}）", state.max_calls),
             detail: Value::Null,
         });
     }
@@ -1111,7 +1110,7 @@ async fn run_transact_edit(
     on_event(TurnEvent::ToolProgress {
         id: flow_call_id.to_string(),
         output: format!(
-            "[flow #{tx_seq} {step_path}] transact_edit ({} files: {})",
+            "[CTF #{tx_seq} {step_path}] transact_edit ({} files: {})",
             file_names.len(),
             file_names.join(", ")
         ),
@@ -1337,7 +1336,7 @@ fn execute_block<'a>(
         if depth > MAX_NESTING_DEPTH {
             return Control::Trap {
                 step_path: prefix,
-                reason: format!("flow 嵌套深度超过上限（{MAX_NESTING_DEPTH}）"),
+                reason: format!("CTF 嵌套深度超过上限（{MAX_NESTING_DEPTH}）"),
                 detail: Value::Null,
             };
         }
@@ -1593,7 +1592,7 @@ fn execute_block<'a>(
                         on_event(TurnEvent::ToolProgress {
                             id: flow_call_id.to_string(),
                             output: format!(
-                                "[flow #{}-#{} {step_path}] parallel ({} calls)",
+                                "[CTF #{}-#{} {step_path}] parallel ({} calls)",
                                 base_seq + 1,
                                 state.calls_used,
                                 prepared.len()
@@ -1606,7 +1605,7 @@ fn execute_block<'a>(
                             let tname_c = tname.clone();
                             let eff_c = eff_a.clone();
                             futs.push(async move {
-                                let out = call_tool_for_flow(shared, &sub_id, &tname_c, &eff_c).await;
+                                let out = call_tool_for_ctf(shared, &sub_id, &tname_c, &eff_c).await;
                                 (j, out)
                             });
                         }
@@ -1910,7 +1909,7 @@ fn execute_block<'a>(
                             .get("message")
                             .map(|m| interpolate_vars(m, &state.vars).unwrap_or_else(|_| m.clone()))
                             .and_then(|v| v.as_str().map(str::to_string))
-                            .unwrap_or_else(|| "flow 断言条件未满足".into());
+                            .unwrap_or_else(|| "CTF 断言条件未满足".into());
                         return Control::Trap {
                             step_path,
                             reason: msg,
@@ -1934,7 +1933,7 @@ fn execute_block<'a>(
                 other => {
                     return Control::Trap {
                         step_path,
-                        reason: format!("不支持的 flow 步骤类型 op=`{other}`"),
+                        reason: format!("不支持的 CTF 步骤类型 op=`{other}`"),
                         detail: Value::Null,
                     };
                 }
@@ -1952,7 +1951,7 @@ pub(crate) async fn execute(
 ) -> FlowRunResult {
     let Some(steps) = args.get("steps").and_then(Value::as_array).filter(|a| !a.is_empty()) else {
         return FlowRunResult {
-            outcome: text_outcome("flow 参数必须包含非空 steps 数组", true),
+            outcome: text_outcome("ctf_flow 参数必须包含非空 steps 数组", true),
             pending_confirmation: None,
         };
     };

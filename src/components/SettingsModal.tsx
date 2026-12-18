@@ -345,16 +345,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     s?.autoChangeProjectEnabled !== false,
   );
   const [ponytailEnabled, setPonytailEnabled] = createSignal(s?.ponytailEnabled ?? true);
-  const [lyraScheduler, setLyraScheduler] = createSignal<"default" | "flow" | "ctf">(
-    s?.lyraScheduler === "ctf"
-      ? "ctf"
-      : s?.lyraScheduler === "flow"
-        ? "flow"
-        : s?.lyraScheduler === "default"
-          ? "default"
-          : s?.flowSchedulerEnabled
-            ? "flow"
-            : "default",
+  const [lyraScheduler, setLyraScheduler] = createSignal<"default" | "ctf">(
+    s?.lyraScheduler === "ctf" ? "ctf" : "default",
   );
   const [effortGovernorEnabled, setEffortGovernorEnabled] = createSignal(s?.effortGovernorEnabled ?? false);
   const [ponytailLevel, setPonytailLevel] = createSignal<"lite" | "full" | "ultra">(
@@ -1481,7 +1473,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
     powershellUtf8Enabled: powershellUtf8Enabled(),
     autoChangeProjectEnabled: autoChangeProjectEnabled(),
     ponytailEnabled: ponytailEnabled(),
-    flowSchedulerEnabled: lyraScheduler() === "flow",
     lyraScheduler: lyraScheduler(),
     effortGovernorEnabled: effortGovernorEnabled(),
     ponytailLevel: ponytailLevel(),
@@ -3151,21 +3142,16 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 <select
                   class="field-input"
                   value={lyraScheduler()}
-                  onChange={(e) => {
-                    const next = e.currentTarget.value;
-                    setLyraScheduler(next === "ctf" ? "ctf" : next === "flow" ? "flow" : "default");
-                  }}
+                  onChange={(e) => setLyraScheduler(e.currentTarget.value === "ctf" ? "ctf" : "default")}
                 >
                   <option value="default">默认调度器（原生工具并发 + 依赖图）</option>
-                  <option value="flow">Flow 调度器（QuickJS 连续流）</option>
-                  <option value="ctf">编译态事务流（CTF 微内核）</option>
+                  <option value="ctf">编译态事务流（CTF）</option>
                 </select>
                 <span class="field-hint">
                   {lyraScheduler() === "ctf"
-                    ? "启用编译态事务流（CTF）：开放单轮跨工具事务微内核 ctf_flow（瞬态内存、副作用账本与多文件原子编辑回滚）、报错源码自反射切片、_final_if 条件终态提交、冲突感知投机池 2.0、MCP 单轮自描述及 Worktree 物理隔离自愈分身。保存后从下一条请求生效。"
-                    : lyraScheduler() === "flow"
-                      ? "开启后，Lyra 和分身通过 Flow 调用工具，连续执行已确定的步骤，集中处理需要判断的问题。出错时不会切回旧版。保存后从下一条请求生效。"
-                      : "使用默认原生工具列表、同轮独立工具并发与 _after/_when/_bind 依赖调度。保存后从下一条请求生效。"}
+                    ? "提前读取互不冲突的文件，自动补充搜索和报错位置附近的代码。支持多文件修改和验证失败回滚。"
+                    : "并发执行独立工具，按依赖顺序执行有先后关系的操作。"}
+                  保存后从下一条请求生效。
                 </span>
               </label>
             </section>

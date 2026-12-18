@@ -157,7 +157,7 @@ pub fn tool_set(
     tools
 }
 
-/// 仅在 `ctf` 调度模式下升级原生 `read` schema（开放多段 `ranges`），对 `default` / `flow` 保持 100% 逐字节零影响。
+/// 仅 CTF 为原生 read 开放多段范围，默认调度器保持原有工具定义。
 pub const CTF_BASH_READ_ROUTING_NOTE: &str = " 读取已知路径的当前工作区文件（无需依赖前序 shell 输出）请直接同轮并发调用独立的 `read` 工具（支持 `ranges` 一次读齐多段行区间且享 0ms 流式投机预读），不要在 bash 中用 `Get-Content` / `cat` / `sed -n` / `git show HEAD:path` 顺手切读；`git show` 仅用于读取 `HEAD^1` 等历史提交版本，依赖前序搜索定位的连续命令（如 `rg -A`）可正常留在 bash。";
 
 pub(crate) fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
@@ -1054,7 +1054,7 @@ struct BashFlags {
 }
 
 struct BashRun {
-    sections: Option<crate::lyra::turn::flow::powershell::Capture>,
+    sections: Option<crate::lyra::turn::ctf::powershell::Capture>,
     child: tokio::process::Child,
     guard: PidGuard,
     stdout: Arc<std::sync::Mutex<Vec<u8>>>,
@@ -1274,15 +1274,14 @@ fn spawn_bash(
     command: &str,
     timeout_secs: u64,
     session: &str,
+    detach: bool,
 ) -> Result<BashRun, String> {
     use crate::lyra::prompt::ShellKind;
     let effective_root = ensure_usable_work_dir(root);
     let timeout_secs = timeout_secs.clamp(1, 600);
     let mut command = command.to_owned();
     let sections = if shell.kind == ShellKind::PowerShell && ctf_reflexive_enabled() {
-        crate::lyra::turn::flow::powershell::Capture::prepare_ctf(&mut command)
-    } else if shell.kind == ShellKind::PowerShell {
-        crate::lyra::turn::flow::powershell::Capture::prepare(&mut command)
+        crate::lyra::turn::ctf::powershell::Capture::prepare(&mut command, detach)
     } else { None };
     let command = apply_powershell_utf8(command, shell);
     let mut process = match shell.kind {
@@ -1412,13 +1411,11 @@ pub(super) fn gated_test_job(cwd: &Path, session: &str) -> u64 {
         crate::lyra::prompt::ShellKind::Bash => "while [ ! -f release ]; do sleep 0.05; done; echo job-verified",
         crate::lyra::prompt::ShellKind::PowerShell => "while (!(Test-Path release)) { Start-Sleep -Milliseconds 50 }; Write-Output job-verified",
     };
-    detach_bash(spawn_bash(cwd, &shell, command, 20, session).unwrap(), None, true)
+    detach_bash(spawn_bash(cwd, &shell, command, 20, session, false).unwrap(), None, true)
 }
 
 tokio::task_local! {
-    // A Flow awaits the actual exit status, never a background job receipt.
-    pub(super) static FLOW_WAIT_FOR_EXIT: ();
-    // Scoped strictly to CTF scheduler turns so default / QuickJS Flow sessions have 0 side effects.
+    // Only CTF captures PowerShell steps and attaches source to diagnostics.
     pub(crate) static CTF_REFLEXIVE_SLICE: ();
 }
 
@@ -1436,34 +1433,17 @@ async fn bash_or_background(
     progress: Option<&(dyn Fn(String) + Send + Sync)>,
     detach: bool,
 ) -> Result<BashDone, String> {
-    let mut run = if detach {
-        crate::lyra::turn::flow::powershell::CAPTURE.sync_scope(None, || spawn_bash(root, shell, command, timeout_secs, session))?
-    } else {
-        spawn_bash(root, shell, command, timeout_secs, session)?
-    };
+    let mut run = spawn_bash(root, shell, command, timeout_secs, session, detach)?;
     let hard = std::time::Duration::from_secs(run.timeout_secs);
-    // A lone foreground command can be finishing just as the normal yield
-    // fires. Give an active producer a bounded grace, never restart a command.
-    let grace = !detach && crate::lyra::turn::flow::powershell::CAPTURE.try_with(|single| *single == Some(true)).unwrap_or(false);
-    let yield_at = if FLOW_WAIT_FOR_EXIT.try_with(|_| ()).is_ok() {
-        hard
-    } else {
-        hard.min(std::time::Duration::from_secs(BASH_YIELD_SECS))
-    };
-    let mut wait = run.wait_until(yield_at, hard, cancelled, progress).await;
-    let mut yielded_after = BASH_YIELD_SECS;
-    if grace && matches!(wait, Wait::Yielded) && run.progress_tail().0 > 0 {
-        let left = run.remaining();
-        wait = run.wait_until(left.min(std::time::Duration::from_secs(3)), left, cancelled, progress).await;
-        yielded_after += 3;
-    }
+    let yield_at = hard.min(std::time::Duration::from_secs(BASH_YIELD_SECS));
+    let wait = run.wait_until(yield_at, hard, cancelled, progress).await;
     match wait {
         Wait::Yielded => {
             let timeout_secs = run.timeout_secs;
             let (_, tail) = run.progress_tail();
             let id = detach_bash(run, cancelled.cloned(), !detach);
             let mut text = format!(
-                "命令超过 {yielded_after}s 仍未结束，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
+                "命令超过 {BASH_YIELD_SECS}s 仍未结束，已转到后台：job_id={id}。{}后台仍受 timeout={timeout_secs}s 限制，到点强杀，会话被取消时同样被杀。",
                 if detach {
                     "这是 detach 的长驻任务，本轮不会等它，也不会自动交付结果。"
                 } else {
@@ -3960,7 +3940,7 @@ async fn execute_inner(
                         "exitCode":code, "executionStartedAt":started_at, "executionEndedAt":ended_at
                     });
                     let visible = clamp_tool_output_text(&text);
-                    if let Some(rows) = sections.filter(|_| visible == text) { details["flowSections"] = rows; }
+                    if let Some(rows) = sections.filter(|_| visible == text) { details["ctfSections"] = rows; }
                     let mut outcome = ToolOutcome::text(visible).with_details(details);
                     outcome.is_error = code != 0;
                     outcome
@@ -4204,7 +4184,7 @@ mod tool_tests {
             "Start-Sleep -Milliseconds 30000; Write-Output never"
         };
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let run = super::spawn_bash(root.path(), &shell, command, 600, "session-a").unwrap();
+        let run = super::spawn_bash(root.path(), &shell, command, 600, "session-a", false).unwrap();
         let id = super::detach_bash(run, Some(cancel.clone()), true);
         assert!(
             matches!(super::poll_bash("session-a", id, 1, None).await.unwrap(), super::BashPoll::Running(_)),
@@ -4230,8 +4210,8 @@ mod tool_tests {
         let shell = crate::lyra::prompt::detect_shell();
         let slow = if shell.kind == crate::lyra::prompt::ShellKind::Bash { "sleep 30" } else { "Start-Sleep -Seconds 30" };
         let owner = "manual-stop-test";
-        let first = super::detach_bash(super::spawn_bash(root.path(), &shell, slow, 60, owner).unwrap(), None, false);
-        let other = super::detach_bash(super::spawn_bash(root.path(), &shell, slow, 60, owner).unwrap(), None, true);
+        let first = super::detach_bash(super::spawn_bash(root.path(), &shell, slow, 60, owner, false).unwrap(), None, false);
+        let other = super::detach_bash(super::spawn_bash(root.path(), &shell, slow, 60, owner, false).unwrap(), None, true);
         assert!(super::cancel_bash_job("other-session", first).is_err());
         assert_eq!(super::pending_bash_all(owner), [other]);
         super::cancel_bash_job(owner, first).unwrap();
@@ -4254,7 +4234,7 @@ mod tool_tests {
         } else {
             "Start-Sleep -Milliseconds 1500; Write-Output background-done"
         };
-        let run = super::spawn_bash(root.path(), &shell, command, 30, "session-a").unwrap();
+        let run = super::spawn_bash(root.path(), &shell, command, 30, "session-a", false).unwrap();
         let id = super::detach_bash(run, None, true);
         assert!(super::poll_bash("session-b", id, 1, None).await.is_err(), "其它会话不能取走 job");
         match super::poll_bash("session-a", id, 1, None).await.unwrap() {
@@ -4281,14 +4261,14 @@ mod tool_tests {
             "Start-Sleep -Milliseconds 5000"
         };
         assert_eq!(super::pending_bash("await-test"), None, "没有任务时不该等待");
-        let run = super::spawn_bash(root.path(), &shell, slong, 30, "await-test").unwrap();
+        let run = super::spawn_bash(root.path(), &shell, slong, 30, "await-test", false).unwrap();
         let first = super::detach_bash(run, None, true);
-        let run = super::spawn_bash(root.path(), &shell, slong, 30, "await-test").unwrap();
+        let run = super::spawn_bash(root.path(), &shell, slong, 30, "await-test", false).unwrap();
         let detached = super::detach_bash(run, None, false);
         assert_eq!(super::pending_bash("await-test"), Some(first), "只挑 waitable 的最早任务");
         assert_eq!(super::pending_bash("other-session"), None, "只看本会话");
 
-        let run = super::spawn_bash(root.path(), &shell, "echo awaited-done", 30, "await-test-2").unwrap();
+        let run = super::spawn_bash(root.path(), &shell, "echo awaited-done", 30, "await-test-2", false).unwrap();
         super::detach_bash(run, None, true);
         let delivered = super::await_pending_bash("await-test-2", None, None, None).await.expect("应交付后台结果");
         assert!(delivered.contains("awaited-done"), "{delivered}");
@@ -4306,8 +4286,8 @@ mod tool_tests {
         let slow = if shell.kind == crate::lyra::prompt::ShellKind::Bash { "sleep 30" } else { "Start-Sleep -Seconds 30" };
         let fast = if shell.kind == crate::lyra::prompt::ShellKind::Bash { "echo FAST_READY" } else { "Write-Output FAST_READY" };
         let owner = "ready-bypasses-slow";
-        let first = super::detach_bash(super::spawn_bash(root.path(), &shell, slow, 60, owner).unwrap(), None, true);
-        let second = super::detach_bash(super::spawn_bash(root.path(), &shell, fast, 60, owner).unwrap(), None, true);
+        let first = super::detach_bash(super::spawn_bash(root.path(), &shell, slow, 60, owner, false).unwrap(), None, true);
+        let second = super::detach_bash(super::spawn_bash(root.path(), &shell, fast, 60, owner, false).unwrap(), None, true);
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(text) = super::take_finished_bash(owner).await { break text; }
@@ -4330,7 +4310,7 @@ mod tool_tests {
         } else {
             "Start-Sleep -Milliseconds 2000"
         };
-        let run = super::spawn_bash(root.path(), &shell, slong, 20, "take-test").unwrap();
+        let run = super::spawn_bash(root.path(), &shell, slong, 20, "take-test", false).unwrap();
         super::detach_bash(run, None, true);
         assert!(super::take_finished_bash("take-test").await.is_none(), "仍在跑时不应交付");
         let mut delivered = None;
@@ -4356,7 +4336,7 @@ mod tool_tests {
         } else {
             "Start-Sleep -Milliseconds 3000"
         };
-        let run = super::spawn_bash(root.path(), &shell, slong, 20, "peek-test").unwrap();
+        let run = super::spawn_bash(root.path(), &shell, slong, 20, "peek-test", false).unwrap();
         let id = super::detach_bash(run, None, true);
         let started = std::time::Instant::now();
         let outcome = super::execute(
@@ -4388,7 +4368,7 @@ mod tool_tests {
         } else {
             "Start-Sleep -Milliseconds 5000"
         };
-        let run = super::spawn_bash(root.path(), &shell, slong, 30, "steer-test").unwrap();
+        let run = super::spawn_bash(root.path(), &shell, slong, 30, "steer-test", false).unwrap();
         let id = super::detach_bash(run, None, true);
         let interrupted = || true;
         assert_eq!(
@@ -4462,7 +4442,7 @@ mod tests {
         cancelled: Option<Arc<AtomicBool>>,
         progress: Option<&(dyn Fn(String) + Send + Sync)>,
     ) -> Result<(String, i32, u64, u64), String> {
-        let mut run = spawn_bash(dir, shell, command, timeout_secs, "test")?;
+        let mut run = spawn_bash(dir, shell, command, timeout_secs, "test", false)?;
         let hard = std::time::Duration::from_secs(run.timeout_secs);
         let wait = run.wait_until(hard, hard, cancelled.as_ref(), progress).await;
         run.finish(wait).await
@@ -5275,7 +5255,7 @@ mod browser_governance_tests {
             crate::lyra::prompt::ShellKind::PowerShell => "Write-Output scratch-ok",
             crate::lyra::prompt::ShellKind::Bash => "echo scratch-ok",
         };
-        let mut run = super::spawn_bash(&scratch, &shell, cmd, 15, "scratch-resume")
+        let mut run = super::spawn_bash(&scratch, &shell, cmd, 15, "scratch-resume", false)
             .expect("spawn_bash must auto-create purged Nova-scratch cwd instead of os error 267");
         assert!(scratch.is_dir(), "purged Nova-scratch directory must be recreated");
         let wait = run
@@ -5646,7 +5626,7 @@ mod browser_governance_tests {
             "printf 'error[E0308]: mismatched types\\n  --> src/calc.rs:15:28\\n' >&2; exit 1"
         };
 
-        // 2. Non-CTF scope (Default / Flow schedulers): MUST NOT attach `[自反射源码切片...]`.
+        // The default scheduler must not attach source slices.
         let out_default = execute(
             &cwd,
             "bash",
@@ -5767,7 +5747,7 @@ mod browser_governance_tests {
         let base_read = base_tools.iter().find(|t| t.name == "read").unwrap();
         assert!(
             base_read.parameters["properties"].get("ranges").is_none(),
-            "default / flow 模式下 read schema 必须逐字节保持原样"
+            "默认调度器下 read schema 必须逐字节保持原样"
         );
 
         let mut ctf_tools = base_tools.clone();
