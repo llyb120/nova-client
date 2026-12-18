@@ -10,7 +10,7 @@
  *   - 断线指数退避重连 + 手机切回前台/网络恢复即时重连
  */
 import type { StarlinkStatus } from "./bridge";
-import { defaultWebStarlinkServer, isStarlinkWebProxyHost } from "./env";
+import { defaultWebStarlinkServer } from "./env";
 
 /** 与 `@tauri-apps/api/core` 的 `SERIALIZE_TO_IPC_FN` 保持一致，避免强绑定 Tauri 运行时模块。 */
 const SERIALIZE_TO_IPC_FN = "__TAURI_TO_IPC_KEY__";
@@ -42,51 +42,24 @@ function toWebSocketBase(httpOrWs: string): string {
   return httpOrWs;
 }
 
-/**
- * 拼出浏览器建连 `/v2/starlink/client` 的 WebSocket URL。
- *   - Cookie 鉴权模式（纯中转站托管）：直接连接同源 `/v2/starlink/client`，由浏览器自动携带 `HttpOnly` Cookie，不在 URL 暴露 token。
- *   - 手动/扫码直连模式：浏览器原生 WebSocket 无法自定义 `Authorization` 请求头，走 query `token`（或内置桥接代理）。
- */
+/** The browser authenticates with its Host-only HttpOnly cookie. */
 export function buildStarlinkClientWsUrl(
   server: string,
-  token: string,
-  options: {
-    version?: string;
-    proxyOrigin?: string;
-    cookieAuth?: boolean;
-    caps?: string;
-  } = {},
+  options: { version?: string; caps?: string } = {},
 ): string {
-  const normalized = normalizeServerUrl(server);
-  if (!normalized) throw new Error("请先填写 Starlink 中转站地址");
-  const version = options.version || "";
-  const caps = options.caps || "";
-
-  if (options.cookieAuth) {
-    const wsBase = toWebSocketBase(normalized);
-    const params = new URLSearchParams();
-    if (version) params.set("version", version);
-    if (caps) params.set("caps", caps);
-    const qs = params.toString();
-    return qs ? `${wsBase}/v2/starlink/client?${qs}` : `${wsBase}/v2/starlink/client`;
+  const url = new URL(normalizeServerUrl(server));
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error("无效的 Starlink 中转站地址");
   }
-
-  const cleanToken = token.trim();
-  if (!cleanToken) throw new Error("请先填写目标机的团队 Token");
-
-  const proxyOrigin = options.proxyOrigin?.trim().replace(/\/+$/, "");
-  if (proxyOrigin) {
-    const wsBase = toWebSocketBase(proxyOrigin);
-    const params = new URLSearchParams({ token: cleanToken, server: normalized });
-    if (version) params.set("version", version);
-    if (caps) params.set("caps", caps);
-    return `${wsBase}/v2/starlink/client?${params.toString()}`;
+  if (typeof window !== "undefined" && url.origin !== window.location.origin) {
+    throw new Error("Starlink 只能连接当前目标机");
   }
-  const wsBase = toWebSocketBase(normalized);
-  const params = new URLSearchParams({ token: cleanToken });
-  if (version) params.set("version", version);
-  if (caps) params.set("caps", caps);
-  return `${wsBase}/v2/starlink/client?${params.toString()}`;
+  const params = new URLSearchParams();
+  if (options.version) params.set("version", options.version);
+  if (options.caps) params.set("caps", options.caps);
+  const query = params.toString();
+  return toWebSocketBase(url.origin) + url.pathname.replace(/\/+$/, "") +
+    "/v2/starlink/client" + (query ? "?" + query : "");
 }
 
 export function encodeBase64Bytes(bytes: Uint8Array): string {
@@ -413,8 +386,6 @@ export class WebStarlinkClient {
   private sendChain: Promise<void> = Promise.resolve();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
-  private token = "";
-  private cookieAuth = false;
   private relayBinary = false;
   private lifecycleBound = false;
 
@@ -485,7 +456,7 @@ export class WebStarlinkClient {
     if (this.lifecycleBound || typeof window === "undefined") return;
     this.lifecycleBound = true;
     const nudgeReconnect = () => {
-      if (!this.statusValue.active || (!this.token && !this.cookieAuth)) return;
+      if (!this.statusValue.active) return;
       if (this.socket) return;
       this.reconnectAttempt = 0;
       if (this.reconnectTimer !== null) {
@@ -503,34 +474,19 @@ export class WebStarlinkClient {
     }
   }
 
-  async connect(
-    server: string,
-    token: string,
-    options: { cookieAuth?: boolean } = {},
-  ): Promise<StarlinkStatus> {
+  async connect(server: string): Promise<StarlinkStatus> {
     this.bindMobileLifecycle();
     const normalized = normalizeServerUrl(server);
-    const cookieAuth = options.cookieAuth === true;
-    const cleanToken = token.trim();
     if (!normalized) throw new Error("请先填写 Starlink 中转站地址");
-    if (!cookieAuth && !cleanToken) throw new Error("请先填写目标机的团队 Token");
-
     this.shutdownInternal(false);
     const generation = ++this.generation;
-    this.token = cleanToken;
-    this.cookieAuth = cookieAuth;
     this.reconnectAttempt = 0;
-    const targetId = cleanToken ? await computeTargetId(cleanToken) : "";
-    if (generation !== this.generation) {
-      throw new Error("连接已取消");
-    }
-
     this.statusValue = {
       ...this.statusValue,
       active: false,
       state: "connecting",
       server: normalized,
-      targetId,
+      targetId: "",
       hostName: "",
       hostVersion: "",
       lastError: null,
@@ -573,8 +529,6 @@ export class WebStarlinkClient {
       ws.onclose = null;
       try { ws.close(1000, "disconnect"); } catch { /* ignore */ }
     }
-    this.token = "";
-    this.cookieAuth = false;
     this.relayBinary = false;
     this.subscribedEvents.clear();
     this.failPending("Starlink 连接已断开");
@@ -608,15 +562,10 @@ export class WebStarlinkClient {
         reject(new Error("连接已取消"));
         return;
       }
-      const proxyOrigin = !this.cookieAuth && isStarlinkWebProxyHost() && typeof window !== "undefined"
-        ? window.location.origin
-        : undefined;
       let wsUrl: string;
       try {
-        wsUrl = buildStarlinkClientWsUrl(this.statusValue.server, this.token, {
+        wsUrl = buildStarlinkClientWsUrl(this.statusValue.server, {
           version: typeof __NOVA_APP_VERSION__ !== "undefined" ? __NOVA_APP_VERSION__ : "",
-          proxyOrigin,
-          cookieAuth: this.cookieAuth,
           caps: "bin,batch",
         });
       } catch (error) {

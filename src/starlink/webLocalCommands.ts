@@ -87,10 +87,7 @@ export async function invokeWebLocalCommand<T = unknown>(
     case "starlink_status":
       return webStarlinkClient.getStatus() as T;
     case "starlink_connect":
-      return (await webStarlinkClient.connect(
-        String(args?.server ?? ""),
-        String(args?.token ?? ""),
-      )) as T;
+      throw new Error("请返回中转站配对页切换目标机");
     case "starlink_disconnect":
       clearWebAssetCache();
       return webStarlinkClient.disconnect() as T;

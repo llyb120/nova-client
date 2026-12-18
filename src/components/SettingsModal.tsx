@@ -6,7 +6,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
-import { isWebStarlinkMode } from "../starlink/env";
+import { isWebStarlinkMode, pairingEntry } from "../starlink/env";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, getStarlinkPairingCode, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
 import { ThemeGallery } from "./ThemePicker";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
@@ -4618,6 +4618,10 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                     <span class="starlink-card-title">
                       <span class={`starlink-dot ${starlinkStatus().state}`} aria-hidden="true" /> Starlink · {starlinkStatus().hostName || "目标机"}
                     </span>
+                    <Show when={isWebStarlinkMode() && pairingEntry(window.location.href)}>
+                      <button type="button" class="btn secondary small"
+                        onClick={() => window.location.assign(pairingEntry(window.location.href)!)}>切换目标机</button>
+                    </Show>
                     <button type="button" class="btn danger small" disabled={slBusy()} onClick={() => void doStarlinkDisconnect()}>
                       {slBusy() ? "断开中…" : isWebStarlinkMode() ? "断开连接" : "断开并返回本机"}
                     </button>

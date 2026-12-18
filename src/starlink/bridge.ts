@@ -13,15 +13,11 @@ import { listen } from "@tauri-apps/api/event";
 import { createSignal } from "solid-js";
 import {
   clearWebStarlinkSession,
-  defaultWebStarlinkServer,
+  deriveWebStarlinkBaseUrl,
   isCookieAuthWebHost,
   isTauriRuntime,
   isWebStarlinkMode,
-  parseWebStarlinkLaunchParams,
-  readWebStarlinkSession,
-  saveWebStarlinkSession,
   scrubLaunchTokenFromUrl,
-  upsertWebStarlinkProfile,
   WEB_STORAGE_PREFIX,
 } from "./env";
 import { clearWebAssetCache, installWebAssetBridge } from "./webAssets";
@@ -74,17 +70,10 @@ export const EMPTY_STATUS: StarlinkStatus = {
 
 const [starlinkStatus, setStarlinkStatus] = createSignal<StarlinkStatus>(EMPTY_STATUS);
 const [webAutoConnectError, setWebAutoConnectError] = createSignal<string | null>(null);
-const [webInitialServer, setWebInitialServer] = createSignal<string>("");
-const [webInitialToken, setWebInitialToken] = createSignal<string>("");
-export { starlinkStatus, webAutoConnectError, webInitialServer, webInitialToken };
+export { starlinkStatus, webAutoConnectError };
 
 export function isStarlinkActive(): boolean {
   return starlinkStatus().active;
-}
-
-let appMountedInWebMode = false;
-export function markWebAppMounted(): void {
-  appMountedInWebMode = true;
 }
 
 const reconnectHandlers = new Set<() => void>();
@@ -158,44 +147,9 @@ export async function refreshStarlinkStatus(): Promise<StarlinkStatus> {
   }
 }
 
-/**
- * 连接目标机：
- * - 桌面 Tauri：连通后整页重载，让 App 与 store 在目标机环境下干净初始化。
- * - 纯浏览器 Web：若还在连接引导页（App 尚未挂载），直接隔离存储并切进主界面，免整页重载；
- *   若已在主界面内切换另一台目标机，则保存凭据后重载以清空所有模块级 store 单例。
- */
-export async function connectStarlink(
-  server: string,
-  token: string,
-  options: { remember?: boolean } = {},
-): Promise<StarlinkStatus> {
-  if (isWebStarlinkMode()) {
-    const targetServer = server.trim() || defaultWebStarlinkServer();
-    const status = await webStarlinkClient.connect(targetServer, token);
-    const remember = options.remember === true;
-    saveWebStarlinkSession({
-      server: status.server,
-      token: token.trim(),
-      remember,
-      hostName: status.hostName,
-    });
-    if (remember && status.targetId) {
-      upsertWebStarlinkProfile({
-        id: status.targetId,
-        server: status.server,
-        token: token.trim(),
-        hostName: status.hostName || status.targetId,
-      });
-    }
-    setWebAutoConnectError(null);
-    if (appMountedInWebMode) {
-      window.location.reload();
-      return status;
-    }
-    if (status.targetId) isolateLocalStorage(status.targetId);
-    mergeStatus(status);
-    return status;
-  }
+/** Native connections keep this machine's front end. Web pairing loads the selected Host's bundle. */
+export async function connectStarlink(server: string, token: string): Promise<StarlinkStatus> {
+  if (isWebStarlinkMode()) throw new Error("请返回中转站配对页切换目标机");
   const status = await invoke<StarlinkStatus>("starlink_connect", { server, token });
   setStarlinkStatus({ ...EMPTY_STATUS, ...status, host: { ...EMPTY_HOST, ...status.host } });
   // 即将切到目标机：pagehide 不得再向目标机（或本机旧视图）发 close/detach。
@@ -215,9 +169,7 @@ export async function disconnectStarlink(): Promise<StarlinkStatus> {
     clearWebAssetCache();
     const status = webStarlinkClient.disconnect();
     setStarlinkStatus({ ...EMPTY_STATUS, ...status, host: { ...EMPTY_HOST, ...status.host } });
-    if (appMountedInWebMode || isCookieAuthWebHost()) {
-      window.location.reload();
-    }
+    window.location.reload();
     return status;
   }
   const status = await invoke<StarlinkStatus>("starlink_disconnect");
@@ -435,76 +387,21 @@ export async function initStarlinkBridge(): Promise<boolean> {
   initialized = true;
 
   if (!isTauriRuntime()) {
+    clearWebStarlinkSession();
+    scrubLaunchTokenFromUrl();
+    if (!isCookieAuthWebHost()) return false;
     installWebAssetBridge();
     webStarlinkClient.onStatusChange((status) => mergeStatus(status));
     webStarlinkClient.onRemoteEvent((entry) => dispatchRemoteEvent(entry));
-
-    const launch = parseWebStarlinkLaunchParams();
-    if (launch.hasToken) scrubLaunchTokenFromUrl();
-    const cookieAuth = isCookieAuthWebHost();
-    const saved = readWebStarlinkSession();
-    // URL 不能把已保存的凭据改发给另一台服务器。
-    const server = cookieAuth ? defaultWebStarlinkServer() :
-      (launch.hasToken ? launch.server || defaultWebStarlinkServer() : saved?.server || defaultWebStarlinkServer());
-    const token = cookieAuth ? "" : launch.token || saved?.token || "";
-    const remember = !launch.hasToken && saved?.remember === true;
-    if (cookieAuth && launch.hasToken) {
-      const result = await fetch("./login", {
-        method: "POST", credentials: "same-origin",
-        headers: { Accept: "application/json", "Content-Type": "application/json" },
-        body: JSON.stringify({ token: launch.token }),
-      }).catch(() => null);
-      if (result?.ok) {
-        window.location.replace("./");
-        return false;
-      }
-      setWebAutoConnectError("登录失败，请重新连接");
+    try {
+      const status = await webStarlinkClient.connect(deriveWebStarlinkBaseUrl(location.origin, location.pathname));
+      if (status.targetId) isolateLocalStorage(status.targetId);
+      mergeStatus(status);
+      return true;
+    } catch (error) {
+      setWebAutoConnectError(error instanceof Error ? error.message : String(error));
       return false;
     }
-
-    setWebInitialServer(server);
-    setWebInitialToken(token);
-
-    if (cookieAuth && !launch.hasToken && server) {
-      try {
-        const status = await webStarlinkClient.connect(defaultWebStarlinkServer() || server, "", {
-          cookieAuth: true,
-        });
-        if (status.targetId) isolateLocalStorage(status.targetId);
-        mergeStatus(status);
-        return true;
-      } catch (error) {
-        setWebAutoConnectError(error instanceof Error ? error.message : String(error));
-        return false;
-      }
-    }
-
-    if (token && server) {
-      try {
-        const status = await webStarlinkClient.connect(server, token);
-        saveWebStarlinkSession({
-          server: status.server,
-          token,
-          remember,
-          hostName: status.hostName,
-        });
-        if (remember && status.targetId) {
-          upsertWebStarlinkProfile({
-            id: status.targetId,
-            server: status.server,
-            token,
-            hostName: status.hostName || status.targetId,
-          });
-        }
-        if (status.targetId) isolateLocalStorage(status.targetId);
-        mergeStatus(status);
-        return true;
-      } catch (error) {
-        setWebAutoConnectError(error instanceof Error ? error.message : String(error));
-        return false;
-      }
-    }
-    return false;
   }
 
   const status = await refreshStarlinkStatus();

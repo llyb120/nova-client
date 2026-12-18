@@ -220,11 +220,12 @@ const clients = new Set();
 const baseUrl = `http://127.0.0.1:${relayPort}`;
 
 // 模拟桌面端 Nova Host 接入纯中转站 `/v2/starlink/host`。
-const connectHost = () => new Promise((resolve, reject) => {
+const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, reject) => {
   const socket = net.connect({ host: "127.0.0.1", port: relayPort });
   const wsKey = crypto.randomBytes(16).toString("base64");
   let headerBuf = Buffer.alloc(0);
   socket.on("error", reject);
+  socket.once("close", () => reject(new Error("Host registration failed")));
   socket.on("connect", () => {
     socket.write([
       `GET /v2/starlink/host HTTP/1.1`,
@@ -234,7 +235,8 @@ const connectHost = () => new Promise((resolve, reject) => {
       `Sec-WebSocket-Key: ${wsKey}`,
       `Sec-WebSocket-Version: 13`,
       `Authorization: Bearer mobile-test-token`,
-      `X-Starlink-Pairing: ${pairingCode}`,
+      `X-Relay-Device: mobile-test-host-${device}`,
+      `X-Starlink-Pairing: ${code}`,
       `X-Relay-Version: ${buildVersion}`,
       `X-Relay-Name-Encoded: ${encodeURIComponent("Office-PC")}`,
       "",
@@ -258,7 +260,13 @@ const connectHost = () => new Promise((resolve, reject) => {
         if (frame.op === "web.asset") {
           resources.push(frame.path);
           webAssetRequested += 1;
-          const asset = readDistWebAsset(frame.path);
+          // Both Hosts use the same build version and URLs but distinct bytes.
+          const asset = frame.path === "assets/shared.css"
+            ? { path: frame.path, immutable: true, mime: "text/css", bytes: Buffer.from(":root{--host:" + device + "}") }
+            : readDistWebAsset(frame.path);
+          if (asset?.path === "index.html") {
+            asset.bytes = Buffer.from(asset.bytes.toString().replace("<head>", '<head><meta name="test-host" content="' + device + '">'));
+          }
           if (asset) {
             ws.send({
               op: "web.asset.res",
@@ -284,7 +292,11 @@ const connectHost = () => new Promise((resolve, reject) => {
         if (frame.op === "invoke") {
           try {
             calls.push([frame.cmd, frame.payload]);
-            const result = handleMockCommand(frame.cmd, frame.payload);
+            const result = device === "B" && frame.cmd === "get_settings"
+              ? { ...mockSettings, theme: "ink-light" }
+              : device === "B" && frame.cmd === "list_threads"
+              ? [{ ...demoThreadMeta, title: "Only on machine B" }]
+              : handleMockCommand(frame.cmd, frame.payload);
             ws.send({
               op: "invoke.res",
               clientId: frame.clientId,
@@ -319,6 +331,81 @@ const connectHost = () => new Promise((resolve, reject) => {
   socket.on("data", onData);
 });
 
+async function testHostIsolation(context) {
+  const otherCode = "sl1_" + crypto.randomBytes(16).toString("hex");
+  const second = await connectHost("B", otherCode);
+  const a = await context.newPage();
+  const b = await context.newPage();
+  const entry = baseUrl + "/starlink/";
+  const urls = [];
+  const diagnostics = [];
+  for (const page of [a,b]) {
+    page.setDefaultTimeout(12000);
+    page.on("response", res => {
+      if (res.status() >= 400 || res.request().isNavigationRequest()) {
+        diagnostics.push([res.status(),new URL(res.url()).pathname]);
+      }
+    });
+    page.on("pageerror", err => diagnostics.push(err.name));
+    page.on("request", req => urls.push(req.url()));
+    page.on("websocket", ws => urls.push(ws.url()));
+  }
+  // A returning browser may restore the last thread instead of showing Home.
+  const ready = page => page.locator(".home-composer:visible, .chat-foot textarea.composer-input:visible").first().waitFor();
+  const select = async (page, code) => {
+    await page.locator('input[name="token"]').fill(code);
+    await page.getByRole("button",{name:"连接目标机"}).click();
+    await ready(page);
+  };
+  const verify = async (page, device) => {
+    assert.equal(await page.locator('meta[name="test-host"]').getAttribute("content"),device);
+    const theme = device === "B" ? "ink-light" : "ink-dark";
+    await page.waitForFunction(t => document.documentElement.dataset.theme === t, theme);
+    const values=await page.evaluate(async () => {
+      const read = async () => {
+        const r=await fetch("./assets/shared.css",{cache:"no-store"});
+        return [r.headers.get("X-Starlink-Cache"),await r.text()];
+      };
+      return [await read(),await read()];
+    });
+    assert.equal(values[1][0],"HIT");
+    for (const [,body] of values) assert.equal(body,":root{--host:"+device+"}");
+  };
+  try {
+    await a.goto(entry+"#token="+pairingCode,{waitUntil:"commit"});
+    await ready(a);
+    await b.goto(entry);
+    await select(b,otherCode);
+    const origins = [a,b].map(p => new URL(p.url()).origin);
+    assert.notEqual(origins[0],origins[1]);
+    await verify(a,"A");
+    await verify(b,"B");
+    await a.evaluate(() => localStorage.setItem("isolation-probe","A"));
+    assert.equal(await b.evaluate(() => localStorage.getItem("isolation-probe")), null);
+    assert.ok(urls.every(u => !u.includes(pairingCode) && !u.includes(otherCode) && !/[?&](token|ticket)=/.test(u)));
+    const cookies=(await context.cookies()).filter(c => c.name.endsWith("starlink_token"));
+    assert.equal(cookies.length,2);
+    assert.ok(cookies.every(c=>c.httpOnly && !c.domain.startsWith(".") && c.value!==pairingCode && c.value!==otherCode));
+    await a.getByRole("button",{name:"打开导航",exact:true}).click();
+    await a.locator('.rail-btn[aria-label="设置"]').click();
+    await a.locator(".settings-tab").getByText("Starlink",{exact:true}).click();
+    await a.getByRole("button",{name:"切换目标机",exact:true}).click();
+    await select(a,otherCode);
+    assert.equal(new URL(a.url()).origin,origins[1]);
+    await verify(a,"B");
+    await b.getByRole("button",{name:"全部会话",exact:true}).click();
+    await b.getByText("Only on machine B",{exact:true}).first().waitFor();
+    console.log("PASS two isolated Hosts, same build and account, QR/manual, CSS cache, storage, data and A to B switch");
+  } catch (error) {
+    console.error("Host isolation", diagnostics);
+    throw error;
+  } finally {
+    await a.close();
+    await b.close();
+    second.destroy();
+  }
+}
+
 let hostSocket = await connectHost();
 const browser = await chromium.launch({
   headless: true,
@@ -336,7 +423,7 @@ try {
   const pageErrors = [];
   const failedUrls = [];
   page.on("response", (res) => {
-    if (res.status() >= 400) failedUrls.push(`${res.status()} ${res.url()}`);
+    if (res.status() >= 400) failedUrls.push(`${res.status()} ${new URL(res.url()).pathname}`);
   });
   page.on("pageerror", (error) => pageErrors.push(error.stack || error.message));
   page.on("console", (msg) => {
@@ -368,7 +455,12 @@ try {
     await page.goto(`${baseUrl}/starlink/#token=${pairingCode}`, { waitUntil: "commit" });
     await page.locator(".mobile-bar").waitFor();
     await page.locator(".home-composer").waitFor();
-    assert.equal(page.url(), baseUrl + "/starlink/");
+    if (relayServer) assert.equal(page.url(), baseUrl + "/starlink/");
+    else {
+      assert.match(new URL(page.url()).hostname, /^sl-[a-f0-9]{32}\.localhost$/);
+      assert.equal(new URL(page.url()).pathname, "/starlink/");
+      assert.ok(!page.url().includes(pairingCode));
+    }
     assert.ok(webAssetRequested > 1);
     await page.waitForFunction(() => document.querySelector(".sky-backdrop")?.width >= innerWidth);
     assert.deepEqual(await page.evaluate(() => window.novaMountOrder), [".home-composer", ".sky-backdrop"]);
@@ -460,6 +552,7 @@ try {
       await page.waitForTimeout(1500);
       assert.equal(calls.length, after);
       console.log("PASS logout stops calls and clears cookie");
+      await testHostIsolation(context);
     }
     assert.deepEqual(pageErrors.filter(msg => !msg.startsWith("[console.error]")), []);
     console.log("PASS Starlink QR / mobile sessions / image / workspace / settings / wide-screen draft");
