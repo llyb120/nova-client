@@ -17,13 +17,13 @@ fn only_visible_identical_ranges_are_folded_in_model_projection() {
     let mut projection = EvidenceView::default();
     let mut ledger = Default::default();
     let line = "material that should never be returned twice.".repeat(4);
-    let mut seed = finish(
+    let first_call = json!({"role":"assistant","content":[{"type":"toolCall","name":"read","id":"host","arguments":{"path":"notes.md","offset":2}}]});
+    let first_read = finish(
         "host",
         "read",
         text_outcome(format!("[m00001] 2|{line}\r\n3|previous"), false),
         &mut |_| {},
     );
-    seed["novaEvidence"] = json!({"path":"notes.md","line":2});
     let search = format!(
         "## {}:1-3\nleft\n{line}\ncurrent\n\n## other.md:2-2\n{line}\n",
         dir.join("notes.md").display()
@@ -36,23 +36,30 @@ fn only_visible_identical_ranges_are_folded_in_model_projection() {
         text_outcome(format!("[m00004] 2|{line}\n3|current"), false),
         &mut |_| {},
     );
-    let original = vec![seed, search.clone(), call.clone(), read.clone()];
+    let original = vec![
+        first_call,
+        first_read,
+        search.clone(),
+        call.clone(),
+        read.clone(),
+    ];
     let mut view = original.clone();
     let fresh = view.clone();
     projection.project(dir, &mut view, &fresh, &mut ledger);
-    let shown = text_content(&view[1]["content"]);
+    let shown = text_content(&view[2]["content"]);
     assert_eq!(shown.matches(&line).count(), 1, "{shown}");
     assert!(shown.contains("left") && shown.contains("current") && shown.contains("[CTF Learn]"));
-    assert!(text_content(&view[3]["content"]).starts_with("[m00004] [CTF Learn]"));
-    assert!(text_content(&view[3]["content"]).contains("3|current"));
-    assert!(!text_content(&view[3]["content"]).contains(&line));
-    assert_eq!(original[3], read);
-    let mut trimmed = original[1..].to_vec();
+    assert!(text_content(&view[4]["content"]).starts_with("[m00004] [CTF Learn]"));
+    assert!(text_content(&view[4]["content"]).contains("3|current"));
+    assert!(!text_content(&view[4]["content"]).contains(&line));
+    assert_eq!(original[4], read);
+    let mut trimmed = original[2..].to_vec();
     let fresh = trimmed.clone();
     projection.project(dir, &mut trimmed, &fresh, &mut ledger);
-    assert_eq!(trimmed, original[1..]);
+    assert_eq!(trimmed, original[2..]);
     let mut reset = vec![
         original[0].clone(),
+        original[1].clone(),
         user_message("新问题", &[]),
         search.clone(),
         call,
@@ -60,8 +67,8 @@ fn only_visible_identical_ranges_are_folded_in_model_projection() {
     ];
     let fresh = reset.clone();
     projection.project(dir, &mut reset, &fresh, &mut ledger);
-    assert_eq!(reset[2], search);
-    assert_eq!(reset[4], read);
+    assert_eq!(reset[3], search);
+    assert_eq!(reset[5], read);
 }
 
 #[test]

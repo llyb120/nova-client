@@ -339,7 +339,6 @@ mod queries {
                 receipt_roots(&args, true, cwd),
                 Some((vec!["lib/format".to_owned()], false))
             );
-
             assert!(observation(&args, true, cwd));
         }
         assert_eq!(
@@ -352,7 +351,14 @@ mod queries {
             receipt_roots(&bounded, true, cwd),
             Some((vec!["docs".to_owned()], false))
         );
-        assert_eq!(pattern(&bounded, true, cwd), Some("key"));
+        assert_eq!(
+            receipt_roots(
+                &json!({"command":"rg -n key docs; rg -n key src"}),
+                true,
+                cwd
+            ),
+            Some((vec!["docs".to_owned(), "src".to_owned()], true))
+        );
         assert!(receipt_roots(
             &json!({"command":"rg -n --max-count x name docs"}),
             true,

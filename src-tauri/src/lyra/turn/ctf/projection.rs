@@ -198,7 +198,6 @@ struct Part {
     part: usize,
     key: String,
     path: Option<String>,
-    seed: Option<usize>,
     fresh: bool,
 }
 
@@ -244,14 +243,11 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>, usize) {
         if msg["role"] != "toolResult" || msg["isError"] != false {
             continue;
         }
-        let seed = msg["novaEvidence"]["line"].as_u64().map(|n| n as usize);
         let path = match msg["toolName"].as_str() {
             Some("read") => {
-                let file = msg["novaEvidence"]["path"].as_str().or_else(|| {
-                    msg["toolCallId"]
-                        .as_str()
-                        .and_then(|id| paths.get(id).copied())
-                });
+                let file = msg["toolCallId"]
+                    .as_str()
+                    .and_then(|id| paths.get(id).copied());
                 let Some(file) = file else { continue };
                 Some(file)
             }
@@ -264,9 +260,17 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>, usize) {
             };
             let (_, body) = split_acp_tag(text);
             let mut digest = Sha256::new();
+            // Keep the null field in the persisted CTF digest format.
             digest.update(
-                serde_json::to_vec(&(&chain, &msg["toolCallId"], &msg["timestamp"], path, seed, j))
-                    .unwrap(),
+                serde_json::to_vec(&(
+                    &chain,
+                    &msg["toolCallId"],
+                    &msg["timestamp"],
+                    path,
+                    Value::Null,
+                    j,
+                ))
+                .unwrap(),
             );
             digest.update(body.as_bytes());
             chain = format!("{:x}", digest.finalize());
@@ -275,7 +279,6 @@ fn collect(messages: &[Value], fresh: &[Value]) -> (Vec<Part>, usize) {
                 part: j,
                 key: chain.clone(),
                 path: path.map(str::to_owned),
-                seed,
                 fresh: new.contains(&i),
             });
         }
@@ -321,7 +324,6 @@ impl EvidenceView {
                 let supported = p.path.is_none() || path.is_some();
                 if supported
                     && p.fresh
-                    && p.seed.is_none()
                     && !self.seen.is_empty()
                     && ledger.len() < MAX_FOLDS
                     && !ledger.contains_key(&p.key)
@@ -335,10 +337,7 @@ impl EvidenceView {
                 if supported && body.len() <= INDEX_BYTES - self.used {
                     self.used += body.len();
                     if let Some(file) = path {
-                        if let Some(n) = p
-                            .seed
-                            .or_else(|| body.lines().next().and_then(numbered).map(|x| x.0))
-                        {
+                        if let Some((n, _)) = body.lines().next().and_then(numbered) {
                             remember(&mut self.seen, &file, n, body);
                         }
                     } else {
