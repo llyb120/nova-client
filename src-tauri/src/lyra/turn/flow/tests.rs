@@ -1122,8 +1122,10 @@ async fn provider_prefix_is_append_only_and_off_preserves_full_receipts() {
     let dir = root.path();
     let line = "exactly the same bytes from earlier.".repeat(9);
     std::fs::write(dir.join("proof.txt"),&line).unwrap();
-    for enabled in [true,false] {
+    for (enabled,ctf) in [(true,false),(false,true),(false,false)] {
+        let optimized = enabled || ctf;
         let mut s = session(dir);
+        s.ctf_enabled = ctf;
         if !enabled { s.tools.retain(|t|t.name!="flow"); }
         let read = |id:&str| Some(vec![json!({
             "choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{
@@ -1143,7 +1145,8 @@ async fn provider_prefix_is_append_only_and_off_preserves_full_receipts() {
             assert_eq!(pair[0]["tools"],pair[1]["tools"]);
         }
         let last = sent[3]["messages"].to_string();
-        assert_eq!(last.matches(&line).count(),if enabled {1} else {3});
+        assert_eq!(last.matches(&line).count(),if optimized {1} else {3});
+        assert_eq!(last.matches("[CTF Learn]").count(),if ctf {2} else {0});
         assert_eq!(last.matches("[Flow Learn]").count(),if enabled {2} else {0});
         assert_eq!(s.history.items().iter().filter(|v|text_content(&v["content"]).contains(&line)).count(),3);
     }
