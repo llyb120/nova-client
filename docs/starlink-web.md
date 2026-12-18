@@ -7,9 +7,15 @@
 3. 点击手机顶栏的会话名或搜索图标打开全部会话。右上角可新建会话或打开当前工作区。手机输入框回车换行，点发送提交。宽屏浏览器保留桌面分屏。
 4. 无头模式执行 `Nova server config set starlink-host-enabled true`，从本机 Nova 数据目录的 `starlink-pairing` 文件读取 `code`。用同一命令设为 `false` 关闭，执行 `Nova server pairing regenerate` 重新生成。
 
+### 同时连接与切换
+
+扫 A 的码就运行 A 提供的网页，手动配对 B 就运行 B 提供的网页。两台机器可以有不同版本、主题和会话。在网页的「设置 → Starlink」点「切换目标机」回到中转站配对页。要同时操作两台机器，在另一个标签页打开中转站的 `/starlink/` 并配对第二台。切换不会撤销第一台的配对。
+
+浏览器只在中转站的公共入口输入配对码。独立托管的页面只用于选择中转站，不再保存配对码或直连另一台机器。请勿在已经打开的目标机页面粘贴其他机器的配对链接。
+
 ## 断开与撤销
 
-- 在手机左侧菜单的连接详情点击「断开连接」，通过 `POST ./logout` 注销当前浏览器。其他设备的独立登录仍然有效。
+- 在手机左侧菜单的连接详情点击「断开连接」，通过 `POST ./logout` 注销当前浏览器对这台机器的登录。其他设备的独立登录仍然有效。
 - 网络中断时保留配对。重连后重新订阅事件、上报可见会话、刷新快照，并重新附着运行中的终端。不缓存或重放操作。
 - 手机扫码、网页手动登录和另一台 Nova 的 Starlink 共用长期配对码。配对码保存在本机独立文件中。关闭本机服务会断开现有接入，重启或重新开启仍可用原码。
 - 在「手机扫码接入」点击「重新生成」并确认，会更新二维码和配对码，断开所有接入。新码在中转站登记后旧码和旧登录全部失效。切换团队身份或中转地址会自动换码。
@@ -17,13 +23,13 @@
 
 ## 中转站要求
 
-需要支持独立配对的中转站。推荐在专用 HTTPS 域名部署，只接受可信主机提供的 Web 前端。反向代理保留 Host、X-Forwarded-Proto、WebSocket Upgrade 及配对头，转发 Web 和 WebSocket 两类路径。不记录凭据、登录请求体或查询串。
+使用支持多机隔离的中转站。公网为入口和通配子域配置 DNS 和 HTTPS 证书，例如 `relay.example.com` 与 `*.relay.example.com`。两者指向同一中转站，保留原始 Host（含非默认端口）、对外协议、WebSocket 升级头和相同路径前缀。不要记录 Cookie、请求体、配对头、鉴权头或查询串。生产环境不能直接用 IP 地址代替域名。本地 Chromium 可用 `http://127.0.0.1:8320/starlink/`，浏览器还要能解析 `*.localhost`。
 
-- Host 向 `/v2/starlink/host` 发送团队 Bearer 和 `X-Starlink-Pairing`（`sl1_` 加 32 位随机十六进制字符）。收到 `host.ready` 且 `pairing: true` 后才接受操作。接入端用配对码或登录 Cookie 连接 `/v2/starlink/client`。中转站必须按连接分配并覆盖 clientId，只转发 invoke、subscribe、unsubscribe、emit、asset，不能允许接入端伪造控制帧。
-- 未登录的 `GET /starlink/` 返回登录表单。二维码把配对码放在 URL 片段中，登录页清除片段并 POST 到相对路径 `./login`，服务写入 HttpOnly Cookie 并跳转回入口。HTML 注入 `<meta name="nova-starlink-auth" content="cookie">`，浏览器禁止缓存入口。
-- 通过 `{"op":"web.asset","id":"req-1","path":"index.html"}` 按需向 Host 请求前端构建。兼容 `web.asset.res` 的 dataBase64、gzip JSON 和协商后的二进制分片。只缓存构建资源，不缓存会话与远程图片。发布包读取内嵌资源，开发模式只读取预构建的 dist。
-- `npm run starlink:web -- --port 8321` 启动本地单主机参考服务，使用测试环境变量 NOVA_STARLINK_TOKEN 指定允许登记的 Host。仅在隔离环境联调，参考服务的 Cookie 直接携带配对码，退出只清理本浏览器的登录，彻底撤销请重新生成配对码。固定上游桥接模式仍需上游支持独立配对，不能让旧站支持新版 Host。
+- Host 向 `/v2/starlink/host` 发送团队 Bearer、持久设备 ID（`X-Relay-Device`）和独立配对码（`X-Starlink-Pairing`）。只有收到 `host.ready` 且 `pairing: true` 后才接受请求。原生接入端向 `/v2/starlink/client` 发送配对码 Bearer。
+- 公共 `/starlink/` 只提供配对页。二维码将配对码放在 URL 片段中，入口清除片段，再用 POST 提交给 `./login`。返回的随机目标源和 30 秒一次性票据用于向该源 `./claim` 提交表单，换取仅限该源的 HttpOnly 会话 Cookie。票据和配对码均不得放在 HTTP 或 WebSocket 请求网址中。
+- 目标机的脚本、主题、Service Worker 和缓存都在该机的独立源中。浏览器按当前页面路径推导 WebSocket 地址，只用同源 Cookie 连接。服务端分配并覆盖 clientId，按连接路由请求和响应。
+- 中转站通过 `web.asset` 向当前在线 Host 按需获取页面与资源，支持压缩、二进制分片和 ETag。发布包使用内嵌产物，开发构建读取 `dist/`。
 
-## 验证
+### 本地回归
 
-执行 `npm run check`、`npm run build`、`npm run test:starlink-web`。可通过 TEST_BROWSER 指定本机 Chrome 或 Edge。测试使用真实构建和模拟 Host。将 TEST_RELAY_PORT 设为回环地址的测试中转端口，白名单仅配置测试账号 mobile-test-token，可额外验证主题切换、断线恢复及退出。Rust 端执行 `cargo test --manifest-path src-tauri/Cargo.toml --lib starlink::`。
+`npm run build` 后运行 `npm run test:starlink-web`。Node 参考服务只供隔离的单设备测试，同一进程固定第一台设备。多机测试使用带独立来源的中转站，将其绑定到回环地址，在临时白名单中只登记测试账号 `mobile-test-token`，再执行 `TEST_RELAY_PORT=18327 TEST_BROWSER=/usr/bin/chromium node scripts/responsive-mobile.test.mjs`（按本机环境替换端口和浏览器）。测试会模拟同版本、同团队身份的两台设备，验证不同网页、主题、数据、缓存与切换。请勿在生产中转站使用测试账号。

@@ -7,7 +7,7 @@ if (new URLSearchParams(window.location.search).get("meteor") === "1") {
   const { default: MeteorOverlay } = await import("./components/MeteorOverlay");
   render(() => <MeteorOverlay />, document.getElementById("root")!);
 } else {
-  const [{ initResponsiveLayout }, { isWebStarlinkMode }, { initStarlinkBridge, markWebAppMounted }] = await Promise.all([
+  const [{ initResponsiveLayout }, { isWebStarlinkMode }, { initStarlinkBridge }] = await Promise.all([
     import("./responsive"),
     import("./starlink/env"),
     import("./starlink/bridge"),
@@ -25,47 +25,37 @@ if (new URLSearchParams(window.location.search).get("meteor") === "1") {
       import("./components/SolidErrorDialog"),
       import("./app.css"),
     ]);
-    await new Promise<void>((resolve) => {
-      let disposeConnect: (() => void) | undefined;
-      disposeConnect = render(
-        () => (
-          <Errored fallback={(error) => <SolidErrorDialog error={error} />}>
-            <StarlinkConnectScreen
-              onConnected={() => {
-                disposeConnect?.();
-                disposeConnect = undefined;
-                resolve();
-              }}
-            />
-            <WebDialogHost />
-          </Errored>
-        ),
-        document.getElementById("root")!,
-      );
-    });
-  }
-
-  if (webMode) markWebAppMounted();
-  const [{ default: App }, { initTheme, migrateLocalModelSelections }, { SolidErrorDialog }] = await Promise.all([
-    import("./App"),
-    import("./store"),
-    import("./components/SolidErrorDialog"),
-    import("./app.css"),
-    ...(webMode ? [import("./starlink/mobile.css")] : []),
-    ...(webMode ? [] : [import("@fontsource-variable/inter"), import("@fontsource-variable/jetbrains-mono")]),
-  ]);
-  if (webMode) {
-    // 移动端/Web 模式异步补载字体，避免首屏阻塞。
-    void import("@fontsource-variable/inter").catch(() => {});
-    void import("@fontsource-variable/jetbrains-mono").catch(() => {});
-  }
-  initTheme();
-  // HomeView reads lastUsed when constructed, before App.onSettled/initStore.
-  await migrateLocalModelSelections();
-  render(() => <Errored fallback={error => <SolidErrorDialog error={error} />}><App /></Errored>, document.getElementById("root")!);
-  if (webMode) {
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      void import("./themeEffects").then(({ startEffects }) => startEffects(true));
-    }));
+    render(
+      () => (
+        <Errored fallback={(error) => <SolidErrorDialog error={error} />}>
+          <StarlinkConnectScreen />
+          <WebDialogHost />
+        </Errored>
+      ),
+      document.getElementById("root")!,
+    );
+  } else {
+    const [{ default: App }, { initTheme, migrateLocalModelSelections }, { SolidErrorDialog }] = await Promise.all([
+      import("./App"),
+      import("./store"),
+      import("./components/SolidErrorDialog"),
+      import("./app.css"),
+      ...(webMode ? [import("./starlink/mobile.css")] : []),
+      ...(webMode ? [] : [import("@fontsource-variable/inter"), import("@fontsource-variable/jetbrains-mono")]),
+    ]);
+    if (webMode) {
+      // 移动端/Web 模式异步补载字体，避免首屏阻塞。
+      void import("@fontsource-variable/inter").catch(() => {});
+      void import("@fontsource-variable/jetbrains-mono").catch(() => {});
+    }
+    initTheme();
+    // HomeView reads lastUsed when constructed, before App.onSettled/initStore.
+    await migrateLocalModelSelections();
+    render(() => <Errored fallback={error => <SolidErrorDialog error={error} />}><App /></Errored>, document.getElementById("root")!);
+    if (webMode) {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        void import("./themeEffects").then(({ startEffects }) => startEffects(true));
+      }));
+    }
   }
 }

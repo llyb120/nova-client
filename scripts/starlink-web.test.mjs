@@ -130,33 +130,23 @@ test("deriveWebStarlinkBaseUrl preserves reverse-proxy subpath prefixes", () => 
   assert.equal(
     mod.buildStarlinkClientWsUrl(
       envMod.deriveWebStarlinkBaseUrl("https://relay.example.com", "/nova/starlink/"),
-      "",
-      { cookieAuth: true, caps: "bin,batch" },
+      { caps: "bin,batch" },
     ),
     "wss://relay.example.com/nova/v2/starlink/client?caps=bin%2Cbatch",
   );
 });
 
-test("normalizeServerUrl and buildStarlinkClientWsUrl support direct, proxy, and cookie-auth modes", () => {
+test("WebSocket URLs only carry capabilities, and switching returns to the neutral entry", () => {
   assert.equal(mod.normalizeServerUrl("relay.example.com/"), "https://relay.example.com");
   assert.equal(mod.normalizeServerUrl("http://127.0.0.1:8320///"), "http://127.0.0.1:8320");
 
-  const direct = mod.buildStarlinkClientWsUrl("https://relay.example.com/", "tok-123", { version: "0.1.807" });
-  assert.equal(direct, "wss://relay.example.com/v2/starlink/client?token=tok-123&version=0.1.807");
-
-  const proxied = mod.buildStarlinkClientWsUrl("https://relay.example.com", "tok-123", {
+  assert.throws(() => mod.buildStarlinkClientWsUrl("https://relay.example.com/?token=secret"));
+  assert.throws(() => mod.buildStarlinkClientWsUrl("https://user:secret@relay.example.com"));
+  const site = "https://sl-" + "c".repeat(32) + ".relay.example.com:8443/nova/starlink/";
+  assert.equal(envMod.pairingEntry(site + "?a=b#token=test"), "https://relay.example.com:8443/nova/starlink/");
+  assert.equal(envMod.pairingEntry("https://relay.example.com/starlink/"), null);
+  const cookieWs = mod.buildStarlinkClientWsUrl("https://relay.example.com", {
     version: "0.1.807",
-    proxyOrigin: "http://192.168.1.5:8321/",
-  });
-  assert.equal(
-    proxied,
-    "ws://192.168.1.5:8321/v2/starlink/client?token=tok-123&server=https%3A%2F%2Frelay.example.com&version=0.1.807",
-  );
-
-  // 纯中转站 Cookie 鉴权模式：URL 中绝不暴露 token，浏览器自动附带同源 HttpOnly Cookie。
-  const cookieWs = mod.buildStarlinkClientWsUrl("https://relay.example.com", "", {
-    version: "0.1.807",
-    cookieAuth: true,
     caps: "bin,batch",
   });
   assert.equal(cookieWs, "wss://relay.example.com/v2/starlink/client?version=0.1.807&caps=bin%2Cbatch");
@@ -273,7 +263,7 @@ test("WebStarlinkClient supports cookie-auth connect and multiplexes invoke, raw
   }
 
   const client = new mod.WebStarlinkClient((url) => new FakeSocket(url));
-  const status = await client.connect("https://relay.test", "", { cookieAuth: true });
+  const status = await client.connect("https://relay.test");
   assert.equal(status.active, true);
   assert.equal(status.state, "connected");
   assert.equal(status.hostName, "office-pc");
@@ -329,6 +319,7 @@ test("pure-relay server relays frontend via Host web.asset with (version, path) 
         Authorization: "Bearer pure-relay-tok",
         "X-Starlink-Pairing": "sl1_0123456789abcdef0123456789abcdef",
         "X-Relay-Version": version,
+        "X-Relay-Device": "test-host",
         "X-Relay-Name-Encoded": encodeURIComponent("Office-PC"),
       },
       {
@@ -397,12 +388,16 @@ test("pure-relay server relays frontend via Host web.asset with (version, path) 
       jsBody: "console.log('v1');",
     });
 
-    // 3) 手机扫码 `/starlink/?token=...` -> 302 相对重定向 ./ 去 token + 种 HttpOnly Cookie。
-    const qrRes = await fetch(`${origin}/starlink/?token=sl1_0123456789abcdef0123456789abcdef`, { redirect: "manual" });
-    assert.equal(qrRes.status, 302);
+    // The QR fragment is consumed locally. Only the POST carries the code.
+    const query = await fetch(`${origin}/starlink/?token=ignored`, { redirect:"manual" });
+    assert.equal(query.status,401);
+    const qrRes = await fetch(`${origin}/starlink/login`, {
+      method:"POST", body:new URLSearchParams({token:"sl1_0123456789abcdef0123456789abcdef"}),redirect:"manual"
+    });
+    assert.equal(qrRes.status, 303);
     assert.equal(qrRes.headers.get("location"), "./");
     const setCookie = qrRes.headers.get("set-cookie") || "";
-    assert.match(setCookie, /starlink_token=sl1_0123456789abcdef0123456789abcdef/);
+    assert.match(setCookie, /starlink_token=[a-f0-9]{64};/);
     assert.match(setCookie, /HttpOnly/i);
     const cookieHeader = setCookie.split(";")[0];
 
@@ -473,6 +468,8 @@ test("pure-relay server relays frontend via Host web.asset with (version, path) 
     const logoutRes = await fetch(`${origin}/starlink/logout`, { method: "POST", headers: { Cookie: cookieHeader } });
     assert.equal(logoutRes.status, 200);
     assert.match(logoutRes.headers.get("set-cookie") || "", /Max-Age=0/);
+    const stale = await fetch(`${origin}/starlink/assets/app.js`, { headers: { Cookie: cookieHeader } });
+    assert.equal(stale.status, 401);
   } finally {
     for (const s of hostSockets) s.destroy();
     relay.closeAllConnections?.();
@@ -529,7 +526,7 @@ test("starlink-web-server bridge mode injects Authorization header on WS upgrade
     assert.match(html, /meta name="nova-starlink-proxy" content="1"/);
 
     const readyFrame = await new Promise((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${webPort}/v2/starlink/client?token=my-secret&version=0.1.807`);
+      const ws = new WebSocket(`ws://127.0.0.1:${webPort}/v2/starlink/client?version=0.1.807`, { headers: { Authorization: "Bearer my-secret" } });
       ws.onmessage = (event) => {
         resolve(JSON.parse(String(event.data)));
         ws.close();
@@ -542,14 +539,14 @@ test("starlink-web-server bridge mode injects Authorization header on WS upgrade
 
     upstreamMode = "401";
     const close401 = await new Promise((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${webPort}/v2/starlink/client?token=bad`);
+      const ws = new WebSocket(`ws://127.0.0.1:${webPort}/v2/starlink/client`, { headers: { Authorization: "Bearer bad" } });
       ws.onclose = (ev) => resolve({ code: ev.code, reason: ev.reason });
     });
     assert.equal(close401.code, 4401);
 
     upstreamMode = "503";
     const close503 = await new Promise((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${webPort}/v2/starlink/client?token=offline`);
+      const ws = new WebSocket(`ws://127.0.0.1:${webPort}/v2/starlink/client`, { headers: { Authorization: "Bearer offline" } });
       ws.onclose = (ev) => resolve({ code: ev.code, reason: ev.reason });
     });
     assert.equal(close503.code, 4503);
@@ -565,7 +562,7 @@ test("starlink-web-server bridge mode injects Authorization header on WS upgrade
 
 test("disconnect cancels a pending handshake immediately", { timeout: 2000 }, async () => {
   const client = new mod.WebStarlinkClient(() => ({ close() {} }));
-  const attempt = client.connect("https://relay.test", "", { cookieAuth: true });
+  const attempt = client.connect("https://relay.test");
   client.disconnect();
   await assert.rejects(attempt, /取消/);
   assert.equal(client.getStatus().state, "disconnected");
@@ -585,7 +582,7 @@ test("reconnect subscribes before resync, rejects in-flight actions and never re
     return ws;
   });
   t.after(() => client.disconnect());
-  await client.connect("https://relay.test", "", { cookieAuth: true });
+  await client.connect("https://relay.test");
   client.subscribe("acp:update");
   const pending = client.invoke("send_prompt", { text: "only once" });
   await new Promise(resolve => setImmediate(resolve));
@@ -621,6 +618,6 @@ test("cookie relay rejects cross-origin form and websocket requests", async t =>
   const same = await fetch(origin + "/starlink/login", {
     method: "POST", headers: { Origin: origin }, body: "token=test", redirect: "manual",
   });
-  assert.equal(same.status, 303);
-  assert.match(same.headers.get("set-cookie"), /HttpOnly/);
+  assert.equal(same.status, 401);
+  assert.equal(same.headers.get("set-cookie"), null);
 });

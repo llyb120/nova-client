@@ -5,12 +5,11 @@
  * 支持两种模式：
  *   1. 纯中转参考模式（默认 / `--relay`，零静态页面部署）：
  *      - `WS /v2/starlink/host`：桌面端 Nova Host 接入，上报 `X-Relay-Version` 与主机名；
- *      - `GET /starlink/*`：未登录时返回极简内置 Token 登录页；鉴权后按 `(targetId, hostVersion, path)` 缓存，
+ *      - `GET /starlink/*`：未登录时返回配对页；鉴权后按 `(targetId, hostVersion, path)` 缓存，
  *        未命中时通过同一条 Host WS 发送 `web.asset` 帧拉取桌面端内嵌前端，并注入 Cookie 鉴权标记；
- *      - `WS /v2/starlink/client`：支持 `HttpOnly Cookie` / `Authorization: Bearer` / `?token=` 三种鉴权。
+ *      - `WS /v2/starlink/client`：浏览器使用 HttpOnly Cookie，原生客户端使用 Bearer。
  *   2. 桥接代理模式（指定 `--upstream <relay>`）：
- *      - 本地静态托管 `dist/`，把浏览器的 `WS /v2/starlink/client?token=...` 转换为
- *        `Authorization: Bearer <token>` 后透传给任意现有中转站。
+ *      - 独立页面跳转至指定上游配对。原生 WS 调试连接通过 Authorization 请求头鉴权。
  *
  * 用法：
  *   node scripts/starlink-web-server.mjs --port 8321
@@ -411,7 +410,7 @@ function renderLoginShell({ error = "", offline = false } = {}) {
     ${banner}
     ${retryBtn}
     <form method="POST" action="./login">
-      <input type="password" name="token" placeholder="粘贴目标机Starlink 配对码" autocomplete="current-password" required />
+      <input type="password" name="token" placeholder="粘贴目标机 Starlink 配对码" autocomplete="current-password" required />
       <button class="btn" type="submit">${offline ? "使用其他配对码" : "连接目标机"}</button>
     </form>
   </main>
@@ -498,6 +497,18 @@ export function createStarlinkRelayServer(options = {}) {
   const mountPath = String(options.mountPath || "/starlink").replace(/\/+$/, "") || "/starlink";
   const cache = new AssetLruCache(Number(options.maxCacheBytes) || DEFAULT_MAX_CACHE_BYTES);
   const hosts = new Map(); // token -> HostSession
+  // Local single-device fixture. Multi-device deployments require separate
+  // browser origins and must use the routed relay.
+  let deviceId = "";
+  let currentCode = "";
+  const sessions = new Map();
+  const revoke = (id) => {
+    const token = sessions.get(id);
+    sessions.delete(id);
+    for (const client of hosts.get(token)?.clients.values() || []) {
+      if (client.session === id) client.ws.close(1000, "logout");
+    }
+  };
   const inflightAssets = new Map(); // `${version}:${assetPath}` -> Promise<Asset>
   const openSockets = new Set();
   let nextClientId = 1;
@@ -555,6 +566,10 @@ export function createStarlinkRelayServer(options = {}) {
     let parsedUrl;
     try { parsedUrl = new URL(req.url, "http://localhost"); }
     catch { res.writeHead(400).end(); return; }
+    if (parsedUrl.searchParams.has("token")) {
+      res.writeHead(401, { "Cache-Control": "no-store" }).end();
+      return;
+    }
     const pathname = parsedUrl.pathname;
 
     if (pathname === "/healthz") {
@@ -592,8 +607,9 @@ export function createStarlinkRelayServer(options = {}) {
 
     const secure = isSecureRequest(req);
 
-    // 登出：清除 HttpOnly Cookie。
+    // 登出：撤销当前会话。
     if (pathname === `${mountPath}/logout` && req.method === "POST") {
+      revoke(parseCookies(req.headers.cookie)[COOKIE_NAME]);
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
         "Set-Cookie": formatAuthCookie("", secure, true),
@@ -617,10 +633,19 @@ export function createStarlinkRelayServer(options = {}) {
         }
         if (!token) {
           res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-          res.end(renderLoginShell({ error: "请输入有效的Starlink 配对码" }));
+          res.end(renderLoginShell({ error: "请输入有效的 Starlink 配对码" }));
           return;
         }
-        const cookie = formatAuthCookie(token, secure, false);
+        if (!hosts.has(token)) {
+          res.writeHead(401, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+          res.end(renderLoginShell({ error: "配对码无效或目标机不在线" }));
+          return;
+        }
+        revoke(parseCookies(req.headers.cookie)[COOKIE_NAME]);
+        if (sessions.size >= 4096) { res.writeHead(503).end(); return; }
+        const id = crypto.randomBytes(32).toString("hex");
+        sessions.set(id, token);
+        const cookie = formatAuthCookie(id, secure, false);
         if (String(req.headers.accept || "").includes("application/json")) {
           res.writeHead(200, {
             "Content-Type": "application/json; charset=utf-8",
@@ -643,21 +668,6 @@ export function createStarlinkRelayServer(options = {}) {
       return;
     }
 
-    // 二维码扫码直连 `/starlink/?token=...`：立即种 HttpOnly Cookie 并 302 去掉地址栏中的 token。
-    const queryToken = (parsedUrl.searchParams.get("token") || "").trim();
-    if (queryToken && (pathname === `${mountPath}/` || pathname === `${mountPath}/index.html`)) {
-      parsedUrl.searchParams.delete("token");
-      const restQuery = parsedUrl.searchParams.toString();
-      const target = restQuery ? `./?${restQuery}` : "./";
-      res.writeHead(302, {
-        Location: target,
-        "Set-Cookie": formatAuthCookie(queryToken, secure, false),
-        "Cache-Control": "no-store",
-      });
-      res.end();
-      return;
-    }
-
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.writeHead(405);
       res.end("Method Not Allowed");
@@ -665,7 +675,7 @@ export function createStarlinkRelayServer(options = {}) {
     }
 
     const cookies = parseCookies(req.headers.cookie);
-    const token = extractBearerToken(req.headers.authorization) || (cookies[COOKIE_NAME] || "").trim();
+    const token = sessions.get(cookies[COOKIE_NAME]);
     const assetPath = normalizeRequestedAssetPath(pathname, `${mountPath}/`);
     const isEntryHtml = assetPath === "index.html";
 
@@ -746,6 +756,16 @@ export function createStarlinkRelayServer(options = {}) {
       if (!/^sl1_[0-9a-f]{32}$/.test(token) || token === owner || owner !== options.hostToken || req.headers.origin) {
         rejectWsUpgradeWithClose(socket, wsKey, 401, "缺少 Host Token");
         return;
+      }
+      const device = String(req.headers["x-relay-device"] || "");
+      if (!device || (deviceId && deviceId !== device)) {
+        rejectWsUpgradeWithClose(socket, wsKey, 403, "本地参考服务仅支持一台设备");
+        return;
+      }
+      deviceId = device;
+      if (currentCode !== token) {
+        sessions.clear();
+        currentCode = token;
       }
       const rawName = String(req.headers["x-relay-name-encoded"] || "");
       let hostName = "Nova Host";
@@ -830,14 +850,11 @@ export function createStarlinkRelayServer(options = {}) {
       return;
     }
 
-    // 2) 浏览器 / 桌面 Client 接入：/v2/starlink/client（同时支持 Bearer、HttpOnly Cookie 与 query token）
+    // 2) 浏览器 / 桌面 Client 接入：/v2/starlink/client（Bearer 或 HttpOnly Cookie）
     if (parsedReq.pathname.endsWith("/v2/starlink/client")) {
       const cookies = parseCookies(req.headers.cookie);
-      const token = (
-        extractBearerToken(req.headers.authorization)
-        || (cookies[COOKIE_NAME] || "").trim()
-        || (parsedReq.searchParams.get("token") || "").trim()
-      );
+      const session = cookies[COOKIE_NAME];
+      const token = extractBearerToken(req.headers.authorization) || sessions.get(session);
       if (!token) {
         rejectWsUpgradeWithClose(socket, wsKey, 401, "目标机 token 无效或未授权");
         return;
@@ -852,6 +869,7 @@ export function createStarlinkRelayServer(options = {}) {
       const clientId = `c-${nextClientId++}`;
       const client = {
         id: clientId,
+        session,
         ws: null,
       };
       client.ws = attachWsStream(socket, head, {
@@ -897,6 +915,7 @@ function normalizeUpstreamUrl(raw) {
   try {
     const parsed = new URL(withScheme);
     if (!["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
     return parsed;
   } catch {
     return null;
@@ -907,7 +926,10 @@ export function createStarlinkWebServer(options = {}) {
   const distDir = path.resolve(
     options.distDir || fileURLToPath(new URL("../dist", import.meta.url)),
   );
-  const defaultUpstream = String(options.upstream || process.env.NOVA_RELAY_SERVER || "").trim().replace(/\/+$/, "");
+  const configured = String(options.upstream || process.env.NOVA_RELAY_SERVER || "").trim();
+  const upstream = normalizeUpstreamUrl(configured);
+  if (configured && !upstream) throw new Error("上游地址无效，请勿在地址中包含凭据或查询参数");
+  const defaultUpstream = upstream?.href.replace(/^ws/, "http").replace(/\/+$/, "") || "";
 
   const server = http.createServer((req, res) => {
     if (!req.url) {
@@ -983,7 +1005,7 @@ export function createStarlinkWebServer(options = {}) {
       return;
     }
     const wsKey = String(req.headers["sec-websocket-key"] || "");
-    const token = (parsedReq.searchParams.get("token") || "").trim();
+    const token = extractBearerToken(req.headers.authorization);
     const serverParam = (parsedReq.searchParams.get("server") || "").trim();
     const version = (parsedReq.searchParams.get("version") || "").trim();
     const upstreamUrl = normalizeUpstreamUrl(defaultUpstream);
@@ -994,7 +1016,7 @@ export function createStarlinkWebServer(options = {}) {
     }
 
     if (!token) {
-      rejectWsUpgradeWithClose(clientSocket, wsKey, 401, "缺少目标机Starlink 配对码");
+      rejectWsUpgradeWithClose(clientSocket, wsKey, 401, "缺少目标机 Starlink 配对码");
       return;
     }
     if (!upstreamUrl) {
@@ -1144,7 +1166,7 @@ if (isMain) {
     : createStarlinkRelayServer({ mountPath: opts.mountPath, hostToken: process.env.NOVA_STARLINK_TOKEN });
   server.listen(opts.port, opts.host, () => {
     if (useProxy) {
-      console.log(`[Nova Starlink Web] 桥接代理模式已启动（上游中转站：${opts.upstream}）：`);
+      console.log(`[Nova Starlink Web] 桥接代理模式已启动（固定上游）：`);
       for (const url of listLanUrls(opts.port, "/")) console.log(`  - ${url}`);
     } else {
       console.log(`[Nova Starlink Relay] 纯中转参考服务已启动（零前端部署，桌面端接入 /v2/starlink/host）：`);
