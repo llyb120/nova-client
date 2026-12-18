@@ -9,7 +9,7 @@ import WorkspaceGit from "./WorkspaceGit";
 import { api } from "../ipc";
 import { state, ensureHistoryItems, threadCwdOf } from "../store";
 import { isFileDropBlocked, workspaceFileDropTarget } from "../utils";
-import { isMobileViewport } from "../responsive";
+import { isMobileViewport, watchMobileTab } from "../responsive";
 import { workspaceLayout, setWorkspaceLayout, type WorkspaceMode } from "../workspaceLayout";
 import { collectWorkspaceArtifacts } from "../workspaceArtifacts";
 import { localImagePath } from "../transcriptImage";
@@ -56,6 +56,9 @@ export default function WorkspacePanel(props: {
   threadId: string;
   request: { path: string; line?: number } | null;
   onClose: () => void;
+  mobileToolsOpen?: boolean;
+  hideMobileTools?: () => void;
+  onBackReady?: (handler: ((back: boolean) => void) | undefined) => void;
   isCliThread?: boolean;
   embedded?: boolean;
   canTimeline?: boolean;
@@ -100,6 +103,8 @@ export default function WorkspacePanel(props: {
   const [original, setOriginal] = createSignal(restored?.original ?? "");
   const [saving, setSaving] = createSignal(false);
   const [browse, setBrowse] = createSignal(remembered?.browse ?? false);
+  const showPicker = () => mode() === "files" && (browse() ||
+    (isMobileViewport() && !preview() && !loading() && !error()));
   const [treeWidth, setTreeWidth] = createSignal(38);
   const [saved, setSaved] = createSignal(restored?.saved ?? false);
   const [closing, setClosing] = createSignal<string>();
@@ -116,7 +121,7 @@ export default function WorkspacePanel(props: {
   const [search, setSearch] = createSignal<Listing>();
   const [searching, setSearching] = createSignal(false);
   const [searchError, setSearchError] = createSignal('');
-  createEffect(() => [filter().trim(), browse()] as const, ([query, browsing]) => {
+  createEffect(() => [filter().trim(), showPicker()] as const, ([query, browsing]) => {
     if (!browsing || !query) { setSearch(undefined); setSearching(false); return; }
     let disposed = false;
     setSearch(undefined); setSearching(true); setSearchError('');
@@ -138,6 +143,20 @@ export default function WorkspacePanel(props: {
     try { await sheetEditor?.flush(); return true; }
     catch (e) { setError(String(e)); return false; }
   };
+  const dismiss = async (back: boolean) => {
+    if (closing()) { setClosing(undefined); return; }
+    if (saving()) return;
+    const actions = panel.querySelector<HTMLDetailsElement>('.workspace-actions[open]');
+    if (actions) { actions.open = false; return; }
+    if (back && showPicker() && preview()) { setBrowse(false); return; }
+    if (await commitSheet()) props.onClose();
+  };
+  props.onBackReady?.(dismiss);
+  onCleanup(() => props.onBackReady?.(undefined));
+
+  let tabStrip!: HTMLDivElement;
+  watchMobileTab(() => tabStrip, ".workspace-tab.active", () => `${tabs().length}:${preview()?.path}`);
+
   // Esc 关闭侧栏：只在没有别的东西处理 Esc（菜单、弹窗、输入法）且不在终端里时生效。
   const onEscape = (e: KeyboardEvent) => {
     if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || saving() || closing()) return;
@@ -249,6 +268,7 @@ export default function WorkspacePanel(props: {
     if (saving()) return;
     if (!(await commitSheet())) return;
     if (mode() === "git") setMode("files");
+    if (isMobileViewport()) setBrowse(false);
     ++request; snapshot();
     const tab = tabs().find(tab => tab.file.path === path);
     if (tab) activate(tab);
@@ -479,7 +499,11 @@ export default function WorkspacePanel(props: {
           cancelAnimationFrame(frame); frame = requestAnimationFrame(() => resize(value));
         }} />
     </Show>
-    <nav class="workspace-toolbar workspace-modes" aria-label="文件来源">
+    <Show when={props.mobileToolsOpen}>
+      <button type="button" class="mobile-tools-scrim" aria-label="收起工具" onClick={props.hideMobileTools} />
+    </Show>
+    <nav class={["workspace-toolbar workspace-modes", { "mobile-tools-open": props.mobileToolsOpen }]} aria-label="文件来源"
+      onClick={e => { if (e.target instanceof Element && e.target.closest("button")) props.hideMobileTools?.(); }}>
       <Show when={!props.isCliThread}>
         <button aria-pressed={mode() === "layout" ? "true" : "false"} title="本会话的看板：根据会话内容自动更新" onClick={() => { setMode("layout"); setBrowse(false); }}>看板</button>
       </Show>
@@ -510,7 +534,7 @@ export default function WorkspacePanel(props: {
     <Show when={mode() === "memory"}><WorkspaceMemory threadId={threadId} /></Show>
     <header class="workspace-toolbar workspace-tabbar" style={{ display: hideFileChrome() ? "none" : undefined }}>
       <span class="workspace-open-label">已打开</span>
-      <div class="workspace-tabs" role="tablist" aria-label="已打开文件" onWheel={e => {
+      <div ref={tabStrip} class="workspace-tabs" role="tablist" aria-label="已打开文件" onWheel={e => {
         const el = e.currentTarget;
         if (el.scrollWidth <= el.clientWidth) return;
         const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
@@ -540,8 +564,8 @@ export default function WorkspacePanel(props: {
     <Show when={mode() === "git"}><WorkspaceGit threadId={threadId} onOpen={(path, line) => { setMode("files"); void open(path, false, line); }} /></Show>
     <div class="workspace-file-view" style={{ display: mode() === "git" || hideFileChrome() ? "none" : undefined }}>
     <div class="workspace-toolbar workspace-location" onContextMenu={e => menu.open(e, preview()?.path ?? currentCwd())}>
-      <button class="workspace-picker-toggle workspace-breadcrumb" aria-label="切换目录栏" aria-expanded={mode() === "files" && browse() ? "true" : "false"} title={preview()?.path ?? currentCwd()} onClick={() => { if (mode() !== "files") { setMode("files"); setBrowse(true); } else setBrowse(v => !v); }}>
-        <IconFolder size={16} /><span class="workspace-breadcrumb-text">{preview()?.path ?? currentCwd()}</span><IconChevron size={14} open={mode() === "files" && browse()} />
+      <button class="workspace-picker-toggle workspace-breadcrumb" aria-label={isMobileViewport() ? "文件" : "切换目录栏"} aria-expanded={showPicker() ? "true" : "false"} title={preview()?.path ?? currentCwd()} onClick={() => { if (mode() !== "files") { setMode("files"); setBrowse(true); } else if (!isMobileViewport() || preview()) setBrowse(v => !v); }}>
+        <IconFolder size={16} /><span class="workspace-breadcrumb-text">{isMobileViewport() ? "文件" : preview()?.path ?? currentCwd()}</span><IconChevron size={14} open={showPicker()} />
       </button>
       <Show when={preview()?.text != null}>
         <button aria-pressed={editing() ? "true" : "false"} onClick={() => { setSource(false); setEditing(v => !v); }}>{editing() ? '预览' : '编辑'}</button>
@@ -567,9 +591,9 @@ export default function WorkspacePanel(props: {
       <button aria-label="刷新文件" title="重新读取当前文件" disabled={saving()} onClick={reload}><IconRefresh size={14} /></button>
     </div>
     <div class="workspace-explorer" style={{ '--tree-width': `${treeWidth()}%` }}>
-    <Show when={mode() === "files" && browse()}>
+    <Show when={showPicker()}>
       <div ref={picker} class="workspace-picker" aria-label="项目目录" onKeyDown={e => {
-        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); panel.querySelector<HTMLButtonElement>('[aria-label="切换目录栏"]')?.focus(); }
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (isMobileViewport()) setBrowse(false); panel.querySelector<HTMLButtonElement>('.workspace-breadcrumb')?.focus(); }
         if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key) && (e.target as HTMLElement).getAttribute('role') === 'treeitem') {
           e.preventDefault(); const rows = [...picker.querySelectorAll<HTMLButtonElement>('[role="treeitem"]')];
           const index = rows.indexOf(e.target as HTMLButtonElement);

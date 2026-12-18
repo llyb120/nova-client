@@ -1,4 +1,4 @@
-import { isTouchDevice } from "../responsive";
+import { isMobileViewport, isTouchDevice, setMobileTabMenu } from "../responsive";
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { JSX } from "@solidjs/web";
@@ -13,6 +13,7 @@ import {
   chainMembersOf,
   closedTabIds,
   closeTab,
+  columnOfTab,
   focusedColumnId,
   isTabOpen,
   isTabPinned,
@@ -35,6 +36,7 @@ import type { ThreadMeta } from "../types";
 import { threadBadgeInfo } from "../utils";
 import {
   IconChevron,
+  IconMoreHorizontal,
   IconPin,
   IconSearch,
   IconSplitRight,
@@ -151,7 +153,8 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
       selectNavElement(selectedNavEl, false);
       return;
     }
-    selectNavElement(items[0], false);
+    const current = items.find(el => el.getAttribute("aria-current") === "true");
+    selectNavElement(current ?? items[0], !!current);
   };
 
   const scheduleNavSync = (resetToFirst = false) => {
@@ -349,12 +352,15 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
   const isMultiProject = createMemo(() => groupedByProject().length > 1);
   const isProjectCollapsed = (key: string) =>
     !allSessionsProjectFilter() && sidebarLayout.collapsedProjects.includes(key);
+  const focusSearch = () => {
+    if (!isTouchDevice()) inputRef?.focus({ preventScroll: true });
+  };
   const toggleProjectCollapse = (key: string) => {
     const paths = sidebarLayout.collapsedProjects;
     setSidebarLayout({
       collapsedProjects: paths.includes(key) ? paths.filter((p) => p !== key) : [...paths, key],
     });
-    inputRef?.focus({ preventScroll: true });
+    focusSearch();
   };
   const toggleGroupExpand = (key: string) => {
     setExpandedGroups((prev) => {
@@ -363,7 +369,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
       else next.add(key);
       return next;
     });
-    inputRef?.focus({ preventScroll: true });
+    focusSearch();
   };
   const allProjectsCollapsed = createMemo(() => {
     const groups = groupedByProject();
@@ -380,7 +386,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
       const merged = new Set([...sidebarLayout.collapsedProjects, ...groupKeys]);
       setSidebarLayout({ collapsedProjects: [...merged] });
     }
-    inputRef?.focus({ preventScroll: true });
+    focusSearch();
   };
 
   const search = (value: string) => {
@@ -445,6 +451,39 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
       { title: thread.terminalThread ? "删除终端会话" : "删除会话", kind: "warning" },
     );
     if (ok) await deleteThread(thread.id);
+  };
+
+  // 使用分屏的实际活动线程，避免点回正在查看的子阶段时跳到根会话。
+  const mobileOpenRow = (t: ThreadMeta) => {
+    const owner = () => columnOfTab(t.id);
+    const target = () => owner()?.activeTabId === t.id ? owner()?.activeThreadId ?? t.id : t.id;
+    const current = () => state.view === "home" && activeTabRootId() === t.id;
+    const project = () => projectKeyForThread(visible(), t);
+    const status = createMemo(() => threadChainStatus(t.id));
+    const title = () => threadById().get(target())?.title || t.title || "未命名会话";
+    return (
+      <div class={["mobile-tab-row", { active: current() }]}>
+        <button type="button" data-search-nav-item="true" class="mobile-tab-main"
+          aria-current={current() ? "true" : undefined} onClick={() => void open(target())}>
+          <ThreadKindIcon thread={t} size={17} />
+          <span>
+            <strong>{title()}</strong>
+            <small>
+              <Show when={current()}>当前 · </Show>
+              <Show when={isTabPinned(t.id)}>已固定 · </Show>
+              {projectShortName(project())} · {t.terminalThread ? "终端" : "会话"}
+              <Show when={status().phaseLabel !== "空闲"}> · {status().phaseLabel}</Show>
+            </small>
+          </span>
+        </button>
+        <Show when={current()}>
+          <button type="button" class="mobile-tab-action" aria-label="当前标签操作" aria-haspopup="menu"
+            onClick={() => { props.onClose(); setMobileTabMenu(t.id); }}><IconMoreHorizontal size={18} /></button>
+        </Show>
+        <button type="button" class="mobile-tab-action mobile-tab-close" aria-label={`关闭标签 ${title()}`}
+          onClick={() => void closeTab(t.id, { force: true })}><IconX size={17} /></button>
+      </div>
+    );
   };
 
   const renderSessionRow = (t: ThreadMeta, showProject: boolean) => {
@@ -525,7 +564,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
           </Show>
           <Show
             when={
-              canAddNewColumn() &&
+              !isMobileViewport() && canAddNewColumn() &&
               openTabIds().length > 0 &&
               (!opened() || canSplitTabToNewColumn(t.id).allowed)
             }
@@ -631,7 +670,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               role="tab"
               aria-selected={activeTab() === "all" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "all" }]}
-              onClick={() => { setActiveTab("all"); inputRef?.focus({ preventScroll: true }); }}
+              onClick={() => { setActiveTab("all"); focusSearch(); }}
             >
               全部 ({allRoots().length})
             </button>
@@ -640,7 +679,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               role="tab"
               aria-selected={activeTab() === "starred" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "starred" }]}
-              onClick={() => { setActiveTab("starred"); inputRef?.focus({ preventScroll: true }); }}
+              onClick={() => { setActiveTab("starred"); focusSearch(); }}
             >
               收藏 ({starredList().length})
             </button>
@@ -649,7 +688,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               role="tab"
               aria-selected={activeTab() === "open" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "open" }]}
-              onClick={() => { setActiveTab("open"); inputRef?.focus({ preventScroll: true }); }}
+              onClick={() => { setActiveTab("open"); focusSearch(); }}
             >
               已打开标签 ({openList().length})
             </button>
@@ -658,7 +697,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               role="tab"
               aria-selected={activeTab() === "running" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "running" }]}
-              onClick={() => { setActiveTab("running"); inputRef?.focus({ preventScroll: true }); }}
+              onClick={() => { setActiveTab("running"); focusSearch(); }}
             >
               运行中 ({runningList().length})
             </button>
@@ -667,7 +706,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               role="tab"
               aria-selected={activeTab() === "unread" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "unread" }]}
-              onClick={() => { setActiveTab("unread"); inputRef?.focus({ preventScroll: true }); }}
+              onClick={() => { setActiveTab("unread"); focusSearch(); }}
             >
               未读 ({unreadList().length})
             </button>
@@ -676,7 +715,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
               role="tab"
               aria-selected={activeTab() === "closed" ? "true" : "false"}
               class={["session-manager-tab", { active: activeTab() === "closed" }]}
-              onClick={() => { setActiveTab("closed"); inputRef?.focus({ preventScroll: true }); }}
+              onClick={() => { setActiveTab("closed"); focusSearch(); }}
             >
               最近关闭 ({closedList().length})
             </button>
@@ -770,7 +809,7 @@ export function SessionSearchModal(props: { onOpen: (id: string) => Promise<void
                 each={openList()}
                 fallback={<div class="session-search-empty">当前没有已打开的会话标签</div>}
               >
-                {(t) => renderSessionRow(t, true)}
+                {(t) => <Show when={isMobileViewport()} fallback={renderSessionRow(t, true)}>{mobileOpenRow(t)}</Show>}
               </For>
             </Show>
 

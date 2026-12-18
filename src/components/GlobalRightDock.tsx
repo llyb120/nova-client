@@ -17,7 +17,7 @@ import { setWorkspaceLayout, workspaceLayout } from "../workspaceLayout";
 import { GlobalTitlebarTools } from "./SessionTabs";
 import { TimeMachinePanel } from "./TimeMachinePanel";
 import { useWindowDragRegion, WindowControls } from "./TitleBar";
-import { IconFolder } from "./icons";
+import { IconChevron, IconChevronLeft, IconFolder } from "./icons";
 
 const WorkspacePanel = lazy(() => import("./WorkspacePanel"));
 
@@ -27,6 +27,7 @@ export { rightDockDocked };
 
 export interface GlobalRightDockProps {
   onOpenStarlinkSettings?: () => void;
+  onBackReady?: (dismiss: () => void) => void;
 }
 
 const MIN_DOCK_WIDTH = 280;
@@ -150,6 +151,18 @@ export function GlobalRightDock(props: GlobalRightDockProps) {
     setWorkspaceLayout({ open: false });
   };
 
+  const [toolsOpen, setToolsOpen] = createSignal(false);
+  const hideTools = () => { setToolsOpen(false); };
+  createEffect(() => [isMobileViewport(), focusedThreadId(), isVisible()] as const, hideTools);
+  let dismissPanel: ((back: boolean) => void) | undefined;
+  const dismiss = (back: boolean) => {
+    if (toolsOpen()) hideTools();
+    else if (rightDockShowTimeline()) setRightDockShowTimeline(false);
+    else if (dismissPanel) dismissPanel(back);
+    else closeDock();
+  };
+  props.onBackReady?.(() => dismiss(true));
+
   let resizeFrame = 0;
   onCleanup(() => { if (resizeFrame) cancelAnimationFrame(resizeFrame); });
   const handleResizePointerDown = (e: PointerEvent) => {
@@ -199,6 +212,11 @@ export function GlobalRightDock(props: GlobalRightDockProps) {
 
         {/* 侧栏专属 44px 顶栏（与主 TitleBar 视觉无缝统一） */}
         <header ref={headerEl} class="global-right-dock-header">
+          <Show when={isMobileViewport()}>
+            <button type="button" class="mobile-return" onClick={() => dismiss(false)}>
+              <IconChevronLeft size={18} />{rightDockShowTimeline() ? "工作区" : "返回会话"}
+            </button>
+          </Show>
           <Show when={attribution()}>
             {(attr) => (
               <div
@@ -229,7 +247,10 @@ export function GlobalRightDock(props: GlobalRightDockProps) {
               </button>
             </Show>
             <Show when={isMobileViewport()} fallback={<GlobalTitlebarTools />}>
-              <button type="button" class="btn secondary small" onClick={closeDock}>返回会话</button>
+              <Show when={!rightDockShowTimeline()}>
+                <button type="button" class="mobile-tools" aria-expanded={toolsOpen() ? "true" : "false"}
+                  onClick={() => setToolsOpen(!toolsOpen())}>工具<IconChevron size={14} open /></button>
+              </Show>
             </Show>
             <WindowControls onOpenStarlinkSettings={props.onOpenStarlinkSettings} />
           </div>
@@ -253,6 +274,9 @@ export function GlobalRightDock(props: GlobalRightDockProps) {
                       <WorkspacePanel
                         threadId={tid}
                         request={fileRequest()}
+                        mobileToolsOpen={toolsOpen()}
+                        hideMobileTools={hideTools}
+                        onBackReady={handler => { dismissPanel = handler; }}
                         isCliThread={isCliThread()}
                         embedded
                         canTimeline={canTimeline()}

@@ -103,6 +103,19 @@ const demoThreadFull = {
   ],
 };
 
+const restoredThreads = [
+  demoThreadMeta,
+  { ...demoThreadMeta, id: "thread-mobile-2", title: "跨分屏恢复 · 很长的标题 " + "分支验收记录".repeat(6) },
+  { ...demoThreadMeta, id: "thread-mobile-3", title: "第三个会话" },
+];
+let listedThreads = [demoThreadMeta];
+const longHistory = Array.from({ length: 12 }, (_, i) => [
+  { id: 3 * i + 1, type: "user", text: `第 ${i + 1} 轮检查` },
+  { id: 3 * i + 2, type: "assistant", text: "请保留切换前正在阅读的轮次和段落。".repeat(7) },
+  { id: 3 * i + 3, type: "turn", totalTokens: 1200, costUsd: 0.01 },
+]).flat();
+const threadItems = id => id === restoredThreads[1].id ? longHistory : demoThreadFull.items;
+let browserTabs = ["页面一", "页面二", "页面三"].map((title, i) => ({ title, tag: "tab-" + (i + 1) }));
 function handleMockCommand(cmd, payload) {
   switch (cmd) {
     case "get_settings":
@@ -131,14 +144,19 @@ function handleMockCommand(cmd, payload) {
     case "list_projects":
       return [{ path: "D:/code/demo-project", name: "demo-project", exists: true }];
     case "list_threads":
-      return [demoThreadMeta];
+      return listedThreads;
     case "load_threads":
       return [[demoThreadMeta], [demoThreadFull]];
     case "get_thread":
     case "get_thread_view":
-      return demoThreadFull;
+      return { ...(listedThreads.find(t => t.id === payload.threadId) ?? demoThreadMeta), items: threadItems(payload.threadId) };
+    case "headless_browser_view":
+      return { running: true, tabs: browserTabs, tabTag: payload.tabTag || "tab-3" };
+    case "headless_browser_close_tab":
+      browserTabs = browserTabs.filter(t => t.tag !== payload.tabTag);
+      return null;
     case "get_thread_items":
-      return demoThreadFull.items;
+      return threadItems(payload.threadId);
     case "get_model_options":
       return {
         models: [{ id: "demo/model-a", name: "Demo Model A", group: "Demo" }],
@@ -163,6 +181,7 @@ function handleMockCommand(cmd, payload) {
     case "list_workspace_directory":
       return {
         entries: [
+          { name: "使用说明与交付记录-第二次验收.md", path: "使用说明与交付记录-第二次验收.md", directory: false },
           { name: "README.md", path: "README.md", directory: false },
           { name: "src", path: "src", directory: true },
         ],
@@ -298,7 +317,7 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
               : device === "B" && frame.cmd === "list_threads"
               ? [{ ...demoThreadMeta, title: "Only on machine B" }]
               : handleMockCommand(frame.cmd, frame.payload);
-            ws.send({
+            const reply = () => ws.send({
               op: "invoke.res",
               clientId: frame.clientId,
               id: frame.id,
@@ -306,6 +325,9 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
               kind: "json",
               data: JSON.stringify(result),
             });
+            if (frame.cmd === "headless_browser_control") setTimeout(reply, 650);
+            else if (frame.cmd === "headless_browser_view" && frame.payload.tabTag === "tab-1") setTimeout(reply, 250);
+            else reply();
           } catch (err) {
             ws.send({
               op: "invoke.res",
@@ -405,6 +427,143 @@ async function testHostIsolation(context) {
     await b.close();
     second.destroy();
   }
+}
+
+// Host 提供历史会话和无头页面，打开的会话及分屏来自同一浏览器、同一目标机的本地存储。
+async function testRestoredTabs(page, snapshot) {
+  const [a, b, c] = restoredThreads;
+  listedThreads = restoredThreads;
+  mockSettings.headlessBrowserEnabled = true;
+  await page.evaluate(([a, b, c]) => {
+    localStorage.setItem("fd:sessionTabs", JSON.stringify([a, b, c]));
+    localStorage.setItem("fd:activeSessionTab", b);
+    localStorage.setItem("fd:paneColumns:v1", JSON.stringify({
+      focusedColumnId: "right",
+      columns: [
+        { id: "left", size: .5, tabIds: [a], activeTabId: a, activeThreadId: a },
+        { id: "right", size: .5, tabIds: [b, c], activeTabId: b, activeThreadId: b },
+      ],
+    }));
+  }, restoredThreads.map(t => t.id));
+  await page.setViewportSize({ width: 360, height: 780 });
+  await page.reload();
+  const button = name => page.getByRole("button", { name, exact: true });
+  const tabs = button("已打开标签");
+  const input = page.locator(".pane-column.is-focused .chat-foot textarea.composer-input");
+  const current = async thread => {
+    await page.locator(`.pane-column.is-focused [data-pane-thread-id="${thread.id}"]`).waitFor();
+    assert.equal(await page.locator(".pane-column:visible").count(), 1);
+    assert.equal(await page.locator(".pane-titlebar:visible").count(), 0);
+    assert.equal(await page.locator(".mobile-title strong").innerText(), thread.title);
+  };
+  const pick = async thread => {
+    await tabs.tap();
+    await page.locator(".mobile-tab-main").filter({ hasText: thread.title }).tap();
+    await current(thread);
+  };
+  await current(b);
+  await input.fill("草稿 B");
+  const transcript = page.locator(".pane-column.is-focused .html-transcript");
+  const readingPosition = () => transcript.evaluate(el => {
+    const top = el.getBoundingClientRect().top;
+    return [...el.querySelectorAll("[data-group-index]")]
+      .map(row => [row.dataset.groupIndex, Math.round(row.getBoundingClientRect().top - top)])
+      .filter(([, inset]) => inset <= 32).at(-1);
+  });
+  await page.waitForFunction(() => document.querySelector(".pane-column.is-focused .html-transcript")?.scrollTop > 1400);
+  await transcript.evaluate(el => { el.scrollTop = 900; });
+  await page.waitForTimeout(300);
+  const anchor = await readingPosition();
+  assert.ok(anchor && Number(anchor[0]) > 0);
+  await pick(a);
+  await input.fill("草稿 A");
+  await pick(b);
+  await page.waitForTimeout(300);
+  assert.deepEqual(await readingPosition(), anchor, "隐藏分屏再显示时应保留阅读位置");
+  await pick(c);
+  await input.fill("草稿 C");
+  await pick(a);
+  assert.equal(await input.inputValue(), "草稿 A");
+  await pick(b);
+  assert.equal(await input.inputValue(), "草稿 B");
+  await page.waitForTimeout(300);
+  assert.deepEqual(await readingPosition(), anchor, "同列切换会话再返回时应保留阅读位置");
+  await input.focus();
+  const editor = await input.elementHandle();
+  for (const [width, height] of [[360, 420], [844, 390], [1280, 800], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(w => innerWidth === w && !!document.documentElement.dataset.mobile === (w !== 1280), width);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.ok(await editor.evaluate(el => el === document.activeElement && el.getBoundingClientRect().bottom <= innerHeight));
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.equal(await page.locator(".pane-column:visible").count(), width === 1280 ? 2 : 1);
+  }
+  await tabs.tap();
+  assert.equal(await page.locator(".mobile-tab-main").count(), 3);
+  assert.ok((await page.locator(".mobile-tab-main[aria-current=true]").innerText()).includes(b.title));
+  await snapshot("restored");
+  await button("当前标签操作").tap();
+  await page.locator(".tab-ctx-menu").waitFor();
+  await page.goBack();
+  await page.locator(".tab-ctx-menu").waitFor({ state: "hidden" });
+  await tabs.tap();
+  await button("关闭标签 " + a.title).tap();
+  await page.locator(".mobile-tab-main").filter({hasText:a.title}).waitFor({state:"hidden"});
+  await page.goBack();
+  await current(b);
+  assert.equal(await input.inputValue(), "草稿 B");
+
+  await button("打开工作区").tap();
+  const workspace = page.locator(".global-right-dock .workspace-panel");
+  const file = async name => {
+    await workspace.getByRole("button", { name: "文件", exact: true }).tap();
+    await workspace.getByRole("treeitem", { name, exact: true }).tap();
+    await workspace.getByRole("tab", { name, selected: true }).waitFor();
+  };
+  await file("README.md");
+  await button("编辑").tap();
+  const code = workspace.locator(".cm-content[contenteditable=true]");
+  await code.focus();
+  await page.keyboard.insertText("项目草稿");
+  await file("使用说明与交付记录-第二次验收.md");
+  await workspace.getByRole("tab", { name: "README.md" }).tap();
+  assert.match(await code.innerText(), /项目草稿/);
+  await button("关闭 README.md").tap();
+  await page.getByRole("alertdialog").waitFor();
+  await page.goBack();
+  await page.getByRole("alertdialog").waitFor({state: "hidden"});
+  await button("工具").tap();
+  await button("浏览器").tap();
+  const browserTabs = workspace.locator(".browser-tab");
+  await browserTabs.nth(2).waitFor();
+  assert.ok(await workspace.getByRole("tab", { name: "页面三", selected: true }).isVisible());
+  // 第一页快照晚到，也不能把最后一次选择覆盖回去。
+  await browserTabs.first().tap();
+  await browserTabs.nth(1).tap();
+  await workspace.getByRole("tab", { name: "页面二", selected: true }).waitFor();
+  await button("开始操作").tap();
+  await button("上滚").tap();
+  await button("下滚").tap();
+  await browserTabs.first().tap();
+  await workspace.getByRole("tab", { name: "页面一", selected: true }).waitFor();
+  for (let i = 0; i < 50 && calls.filter(([cmd]) => cmd === "headless_browser_control").length < 2; i++) await page.waitForTimeout(50);
+  const controls = calls.filter(([cmd]) => cmd === "headless_browser_control");
+  assert.deepEqual(controls.map(([,args]) => [args.threadId, args.tabTag]), [[b.id, "tab-2"], [b.id, "tab-2"]]);
+  await button("关闭标签页 页面一").tap();
+  await browserTabs.nth(2).waitFor({ state: "detached" });
+  await button("返回会话").tap();
+  await tabs.tap();
+  await button("关闭标签 " + b.title).tap();
+  await page.goBack();
+  await current(c);
+  assert.equal(await input.inputValue(), "草稿 C");
+  await input.fill("发送到 C");
+  await page.locator(".pane-column.is-focused .composer-btn.send").tap();
+  for (let i = 0; i < 50 && !calls.some(([cmd]) => cmd === "send_prompt"); i++) await page.waitForTimeout(50);
+  assert.equal(calls.find(([cmd]) => cmd === "send_prompt")?.[1].threadId, c.id);
+  assert.equal(calls.some(([cmd]) => cmd === "delete_thread"), false);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("fd:sessionTabs"))), [c.id]);
+  console.log("PASS restored split tabs / drafts / scroll / file edits / Back / browser target / prompt target");
 }
 
 let hostSocket = await connectHost();
@@ -547,6 +706,7 @@ try {
     await page.locator(".sidebar-rail").waitFor();
     assert.equal(await input.inputValue(), "保留草稿\n");
     await snapshot("wide");
+    if (relayServer) await testRestoredTabs(page, snapshot);
     if (!relayServer) {
       await page.setViewportSize({width: 390, height: 844});
       await page.getByRole("button", {name:"打开导航", exact:true}).click();

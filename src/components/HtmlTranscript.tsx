@@ -11,6 +11,8 @@ import { HtmlTurn } from "./HtmlTurn";
 import type { MarkdownRevealDetail } from "./LongMarkdown";
 import "./HtmlTranscript.css";
 
+export interface TranscriptPosition { index: number; itemId: number; inset: number }
+
 export interface HtmlTranscriptHandle {
   scrollToBottom(): void;
   scrollToGroup(index: number): void;
@@ -35,6 +37,8 @@ interface HtmlTranscriptProps {
   emptyHint: string;
   preview: boolean;
   onReturnToCurrent: () => void;
+  // Only store a small logical anchor when switching away, never a copy of the transcript.
+  positions?: Map<string, TranscriptPosition>;
   onScroll?: (top: number, max: number, user: boolean) => void;
   loadItems?: (ids: number[]) => Promise<void>;
   onBrowseDetail?: () => void;
@@ -238,7 +242,12 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   function syncEstimate(): boolean {
     if (!(viewHeight > 0) || windowLoading()) return false;
     const median = heights.sampleMedian(viewHeight * 4);
-    return median != null && heights.reestimate(median);
+    if (median == null) return false;
+    const index = props.positions && !keepBottom && heights.length ? at(host.scrollTop + 32) : -1;
+    const inset = index >= 0 ? host.scrollTop - offset(index) : 0;
+    if (!heights.reestimate(median)) return false;
+    if (index >= 0 && !readingAnchor) readingAnchor = { index, inset };
+    return true;
   }
 
   function layout() {
@@ -493,10 +502,24 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     return value === undefined ? null : Number(value);
   };
 
+  const groupId = (group?: Group) => group?.user?.id ?? group?.body[0]?.id ?? group?.turn?.id;
+  const rememberPosition = () => {
+    const positions = props.positions;
+    if (!positions || !threadId || !previous.length || props.preview) return;
+    positions.delete(threadId);
+    if (keepBottom) return;
+    const index = at(lastTop + 32);
+    const itemId = groupId(previous[index]);
+    if (itemId == null) return;
+    positions.set(threadId, { index, itemId, inset: lastTop - offset(index) });
+    if (positions.size > 64) positions.delete(positions.keys().next().value!);
+  };
+
   createEffect(() => [props.groups, props.threadId] as const, ([groups, id]) => {
     const handoff = !!id && !!threadId && optimisticHandoffs.get(id) === threadId;
     const firstContent = (id !== threadId && !handoff) || (!previous.length && groups.length > 0);
     if (id !== threadId && !handoff) {
+      rememberPosition();
       heights.reset(groups.length, 240);
       measurements.clear();
       unmeasured.clear();
@@ -535,6 +558,12 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         // Sync space height before pinToBottom so cold/cross-size switches target the real tail
         // instead of mounting rows 0..7 at scrollTop=0 and triggering wasted history IPCs.
         if (space) space.style.height = `${heights.total + TOP + BOTTOM}px`;
+        const saved = firstContent && id && groups.length && !props.preview && props.positions?.get(id);
+        if (saved && groupId(groups[saved.index]) === saved.itemId) {
+          keepBottom = false;
+          readingAnchor = saved;
+          setTop(offset(saved.index) + saved.inset);
+        }
         if (keepBottom) pinToBottom(true);
         updateWindow(host.scrollTop, true);
         const pending = match;
@@ -567,7 +596,8 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
           if (host.style.getPropertyValue("--transcript-gutter") !== gutter) host.style.setProperty("--transcript-gutter", gutter);
         }
       }
-      if (entries.some(entry => entry.target === space) && Math.abs(width - space.clientWidth) >= 1) {
+      // 手机切到另一分屏时隐藏列的宽高都变为 0，不能用零高覆写已测量的历史轮次。
+      if (entries.some(entry => entry.target === space) && space.clientWidth > 0 && Math.abs(width - space.clientWidth) >= 1) {
         const anchor = at(host.scrollTop + 32);
         const inset = host.scrollTop - offset(anchor);
         width = space.clientWidth;
@@ -685,6 +715,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
   });
 
   onCleanup(() => {
+    rememberPosition();
     disposed = true;
     imageGeneration++;
     gateCheck = null;
