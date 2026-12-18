@@ -94,9 +94,12 @@ impl Observations {
             if let Some(target) = segment.trim().strip_prefix("git check-ignore -v ") {
                 if target.len() <= 240
                     && !sensitive(target)
-                    && target.chars().all(|c| c.is_alphanumeric() || "._/-".contains(c))
+                    && target
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "._/-".contains(c))
                     && text_content(content).lines().any(|row| {
-                        row.starts_with(".gitignore:") && row.split_once('\t').is_some_and(|v| v.1 == target)
+                        row.starts_with(".gitignore:")
+                            && row.split_once('\t').is_some_and(|v| v.1 == target)
                     })
                 {
                     self.opened(lesson, target);
@@ -177,7 +180,9 @@ impl Observations {
                     self.glob = None;
                 } else if !filtered && !ok {
                     let output = text_content(content);
-                    if output.contains("os error 123") || output.contains("No such file or directory") {
+                    if output.contains("os error 123")
+                        || output.contains("No such file or directory")
+                    {
                         self.glob = Some(pattern);
                     }
                 }
@@ -213,11 +218,9 @@ impl Observations {
                     self.unsupported = Some((family, hash(flag)));
                 }
             }
-        } else if self
-            .unsupported
-            .as_ref()
-            .is_some_and(|(tool, flag)| *tool == family && !cmd.split_whitespace().any(|w| hash(w) == *flag))
-        {
+        } else if self.unsupported.as_ref().is_some_and(|(tool, flag)| {
+            *tool == family && !cmd.split_whitespace().any(|w| hash(w) == *flag)
+        }) {
             if let Some((exe, flag)) = self.unsupported.take() {
                 lesson
                     .facts

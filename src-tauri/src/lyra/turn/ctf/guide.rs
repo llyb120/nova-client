@@ -1,12 +1,18 @@
-//! Shared **advice**, separate from the executable Flow book. Only closed
-//! vocabularies and digests cross turns. Matching never grants a capability.
-use super::*;
+//! Only closed vocabularies and digests cross turns. A match never grants a capability.
+use super::{
+    evidence_text, hash, powershell, search, sensitive, source, text_content, tool_succeeded, Call,
+    Session,
+};
+use crate::lyra::{history::now_ms, tools};
 use crate::session_diagnostics::record_metric;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
 };
 
 mod decide;
@@ -55,8 +61,12 @@ impl Stage {
             }
             ("rg" | "grep", _) => Some(Self::Locate),
             ("pytest" | "jest" | "vitest", _)
-            | ("go" | "cargo" | "npm" | "pnpm" | "mvn" | "dotnet" | "gradle", "test") => Some(Self::Test),
-            ("go" | "cargo" | "dotnet" | "gradle", "build") | ("mvn", "package") => Some(Self::Build),
+            | ("go" | "cargo" | "npm" | "pnpm" | "mvn" | "dotnet" | "gradle", "test") => {
+                Some(Self::Test)
+            }
+            ("go" | "cargo" | "dotnet" | "gradle", "build") | ("mvn", "package") => {
+                Some(Self::Build)
+            }
             ("go", "vet") | ("cargo", "check" | "clippy") | ("eslint" | "ruff" | "mypy", _) => {
                 Some(Self::Check)
             }
@@ -65,10 +75,45 @@ impl Stage {
     }
 }
 
+fn paths() -> &'static regex::Regex {
+    static PATHS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PATHS.get_or_init(|| regex::Regex::new(r"[a-zA-Z0-9_./-]+\.[a-zA-Z][a-zA-Z0-9]{0,11}").unwrap())
+}
+
+// An explicit file or an instruction narrowing the scope rules out extra reads.
+fn allows_search_context(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let scoped = paths().is_match(text)
+        || [
+            "只查",
+            "只搜",
+            "只看",
+            "只列",
+            "不打开",
+            "别打开",
+            "仅",
+            "不要读",
+            "别读",
+            "不读取",
+            "不要打开",
+            "禁止",
+            "不看",
+            "only ",
+            "do not read",
+            "don't read",
+            "no reads",
+            "do not open",
+            "don't open",
+        ]
+        .iter()
+        .any(|word| lower.contains(word));
+    !scoped
+}
+
 // Normalize the object out of the request. Unknown intents retain hashed
 // terms for similarity instead of requiring a predefined kind of task.
 fn features(text: &str) -> BTreeSet<String> {
-    let text = Task::paths().replace_all(text, " ").to_lowercase();
+    let text = paths().replace_all(text, " ").to_lowercase();
     let mut terms = crate::tool_experience::terms(&text);
     let mut keys = BTreeSet::new();
     for (tag, words) in [
@@ -91,7 +136,10 @@ fn features(text: &str) -> BTreeSet<String> {
                 "trace",
             ][..],
         ),
-        ("verify", &["验证", "检查", "测试", "verify", "check", "test"][..]),
+        (
+            "verify",
+            &["验证", "检查", "测试", "verify", "check", "test"][..],
+        ),
     ] {
         if words.iter().any(|w| terms.contains(*w)) {
             keys.insert(hash(tag));
@@ -285,7 +333,10 @@ impl Library {
             facts.extend(sample.facts.iter().cloned());
         }
         let distinct: BTreeSet<_> = facts.iter().map(|(f, _)| *f).collect();
-        let mut notes = distinct.iter().map(|f| f.hint().to_owned()).collect::<Vec<_>>();
+        let mut notes = distinct
+            .iter()
+            .map(|f| f.hint().to_owned())
+            .collect::<Vec<_>>();
         if let Some(best) = self
             .0
             .iter()
@@ -324,7 +375,6 @@ impl Library {
 pub(in crate::lyra::turn) struct Guide {
     cwd: PathBuf,
     path: PathBuf,
-    ctf: bool,
     ps: bool,
     prior: Library,
     current: Lesson,
@@ -349,7 +399,7 @@ fn eligible(s: &Session) -> bool {
 
 impl Guide {
     pub(in crate::lyra::turn) async fn begin(s: &Session, input: &mut Value) -> Option<Box<Self>> {
-        if !(s.ctf_enabled || enabled(&s.tools)) || !eligible(s) || input["role"] != "user" {
+        if !s.ctf_enabled || !eligible(s) || input["role"] != "user" {
             return None;
         }
         let [part] = input["content"].as_array()?.as_slice() else {
@@ -374,7 +424,7 @@ impl Guide {
             return None;
         }
         let terms = features(text);
-        let allow_extra = s.ctf_enabled && follow::Follow::open(input).is_some_and(|f| f.allow_search);
+        let allow_extra = allows_search_context(text);
         let cwd = s.cwd.clone();
         let root = s.sessions_root.clone()?;
         let ps = s
@@ -393,7 +443,9 @@ impl Guide {
         ]);
         let (path, prior) = tokio::task::spawn_blocking(move || {
             let scope = hash(&json!([fs::canonicalize(cwd).ok()?, context]).to_string());
-            let path = root.join(".scheduler-guide-v1").join(format!("{scope}.json"));
+            let path = root
+                .join(".scheduler-guide-v1")
+                .join(format!("{scope}.json"));
             let prior = Library::read(&path)?;
             Some((path, prior))
         })
@@ -405,7 +457,7 @@ impl Guide {
         let advice = prior.advice(&terms);
         record_metric(
             "scheduler_recall",
-            json!({"mode": if s.ctf_enabled {"ctf"} else {"flow"},
+            json!({"mode":"ctf",
             "lessons":prior.0.len(), "hint":advice.is_some()}),
         );
         if let Some(hint) = advice {
@@ -418,7 +470,6 @@ impl Guide {
         Some(Box::new(Self {
             cwd: s.cwd.clone(),
             path,
-            ctf: s.ctf_enabled,
             ps,
             prior,
             current: Lesson {
@@ -456,7 +507,7 @@ impl Guide {
                     else {
                         continue;
                     };
-                    if self.ps && result["details"].get("flowSections").is_some() {
+                    if self.ps && result["details"].get("ctfSections").is_some() {
                         if let Some(parts) = powershell::observations(cmd, result) {
                             record_metric(
                                 "scheduler_segments",
@@ -464,22 +515,32 @@ impl Guide {
                                 "failed":parts.iter().filter(|(_,status,_)|*status!=0).count()}),
                             );
                             for (part, status, body) in parts {
-                                self.obs
-                                    .framed(&mut self.current, part, status == 0, &Value::String(body));
+                                self.obs.framed(
+                                    &mut self.current,
+                                    part,
+                                    status == 0,
+                                    &Value::String(body),
+                                );
                             }
                         }
-                    } else if let Some(producer) =
-                        self.ps.then(|| powershell::reported_producer(cmd)).flatten()
+                    } else if let Some(producer) = self
+                        .ps
+                        .then(|| powershell::reported_producer(cmd))
+                        .flatten()
                     {
                         self.obs
                             .framed(&mut self.current, producer, ok, &result["content"]);
                     } else {
-                        self.obs.shell(&mut self.current, cmd, ok, &result["content"]);
+                        self.obs
+                            .shell(&mut self.current, cmd, ok, &result["content"]);
                     }
                 }
                 "polaris" if ok => self.current.record(Stage::Locate),
                 "read" if ok => {
-                    let Some(path) = args["path"].as_str().and_then(|p| source::relative(&s.cwd, p)) else {
+                    let Some(path) = args["path"]
+                        .as_str()
+                        .and_then(|p| source::relative(&s.cwd, p))
+                    else {
                         continue;
                     };
                     self.current.record(Stage::Inspect);
@@ -491,7 +552,12 @@ impl Guide {
                     }
                     if let Some((dir, _)) = path.rsplit_once('/') {
                         let key = hash(dir);
-                        if self.prior.0.iter().any(|sample| sample.packages.contains(&key)) {
+                        if self
+                            .prior
+                            .0
+                            .iter()
+                            .any(|sample| sample.packages.contains(&key))
+                        {
                             package = Some(dir.to_owned());
                         }
                     }
@@ -509,9 +575,12 @@ impl Guide {
             ));
             record_metric("scheduler_recall", json!({"kind":"package"}));
         }
-        if self.ctf && self.allow_extra {
+        if self.allow_extra {
             let promoted = self.prior.0.iter().rev().take(8).any(|l| l.followed);
-            self.current.followed |= self.decide.observe(s, calls, results, self.ps, promoted).await;
+            self.current.followed |= self
+                .decide
+                .observe(s, calls, results, self.ps, promoted)
+                .await;
         }
     }
 
@@ -533,7 +602,7 @@ impl Guide {
             return;
         }
         entry.at = now_ms();
-        let mut metric = json!({"mode":if self.ctf {"ctf"} else {"flow"}, "stages":entry.steps.len(),"rounds":entry.rounds,"links":entry.links.len(),
+        let mut metric = json!({"mode":"ctf", "stages":entry.steps.len(),"rounds":entry.rounds,"links":entry.links.len(),
             "facts":entry.facts.len(),"cleared":entry.cleared.len(),"packages":entry.packages.len(),"followed":entry.followed});
         metric["saved"] = json!(matches!(
             tokio::task::spawn_blocking(move || Library::append(&self.path, self.current)).await,

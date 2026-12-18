@@ -1,13 +1,9 @@
 //! Observe a small, literal subset of PowerShell at the process boundary.
 //! Never split a command into processes or grant permission to execute it.
-use super::*;
+use super::search;
 use regex::Regex;
+use serde_json::{json, Value};
 use std::sync::LazyLock;
-
-tokio::task_local! {
-    // Only a lone foreground command may use the short completion grace.
-    pub(crate) static CAPTURE: Option<bool>;
-}
 
 #[derive(Copy, Clone, PartialEq, Debug)]
 enum Kind {
@@ -18,17 +14,6 @@ enum Kind {
     Cmdlet,
 }
 
-static CLEANUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?i)^(?:Pop-Location|Remove-Item +(?:(?:-Path|-LiteralPath) +)?(?:[a-z0-9_./\\-]+|\$[a-z_][a-z0-9_]*)(?: +-Force)?)$"
-).unwrap()
-});
-static NATIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r#"^[a-zA-Z][a-zA-Z0-9_.-]* +(?:[a-zA-Z0-9_.:/=\\,-]+|'[^'\r\n]*'|"[^"$\x60\r\n]*"|2>&1|\|)(?: +(?:[a-zA-Z0-9_.:/=\\,-]+|'[^'\r\n]*'|"[^"$\x60\r\n]*"|2>&1|\|))*$"#
-).unwrap()
-});
-
 // A literal status report also resets $? to success. Only accept one
 // simple native producer and an optional bounded display filter. Never
 // infer success or failure by matching untrusted stdout.
@@ -36,18 +21,18 @@ static REPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)^[ \t]*(?:\$env:[a-z_][a-z0-9_]* *= *(?:'[a-z0-9_./:-]*'|"[a-z0-9_./:-]*"|[a-z0-9_./:-]+) *; *){0,4}[a-z][a-z0-9_.-]* +[a-z0-9_./:\\,=-]+(?: +[a-z0-9_./:\\,=-]+)*(?: +2>&1)?(?: *\| *select-object +-(?:first|last) +[1-9][0-9]{0,4})? *; *(?:(?:echo|write-output) +)?"exit *[:=] *\$lastexitcode" *;? *$"#).unwrap()
 });
 
-// CTF uses the same process status, never Flow's compound-command framing.
 // Only a literal, terminal status report qualifies. Output can be forged.
-pub(crate) fn preserve_report_status(command: &mut String) {
+fn preserve_report_status(command: &mut String) {
     if command.len() <= 16384 && REPORT.is_match(command) {
         // A missing executable leaves LASTEXITCODE unset in a fresh
         // process. The report itself must not turn that into success.
-        command
-            .push_str("\nif ($null -eq $LASTEXITCODE) { exit 1 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }");
+        command.push_str(
+            "\nif ($null -eq $LASTEXITCODE) { exit 1 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+        );
     }
 }
 
-pub(in crate::lyra::turn::flow) fn reported_producer(cmd: &str) -> Option<&str> {
+pub(super) fn reported_producer(cmd: &str) -> Option<&str> {
     if !REPORT.is_match(cmd) {
         return None;
     }
@@ -55,33 +40,8 @@ pub(in crate::lyra::turn::flow) fn reported_producer(cmd: &str) -> Option<&str> 
     Some(cmd.rsplit(';').next()?.trim())
 }
 
-// After an external command, cleanup cmdlets overwrite $? but leave
-// LASTEXITCODE intact. Keep the cleanup, including its own failure status.
-// Do not insert statements into arbitrary user code or change its quoting.
-fn cleanup_tail(cmd: &str) -> bool {
-    let mut parts = cmd
-        .trim_end_matches([';', ' ', '\r', '\n'])
-        .rsplit([';', '\n'])
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
-    let Some(last) = parts.next() else {
-        return false;
-    };
-    if !CLEANUP.is_match(last) {
-        return false;
-    }
-    let Some(previous) = parts.find(|p| !CLEANUP.is_match(p)) else {
-        return false;
-    };
-    NATIVE.is_match(previous)
-        && !previous.split_once(' ').unwrap().0.contains('-')
-        && !cmd.contains(['\0', '`', '“', '”', '‘', '’', '\u{2028}', '\u{2029}'])
-        && !cmd.contains("<#")
-        && !cmd.contains("#>")
-}
-
 // Restrict pathspecs to literal paths or one trailing stem wildcard.
-pub(super) fn inventory(segment: &str) -> Option<Vec<&str>> {
+fn inventory(segment: &str) -> Option<Vec<&str>> {
     let args = segment.strip_prefix("git ls-files ")?.trim_start();
     let specs: Vec<_> = args
         .strip_prefix("-- ")
@@ -132,28 +92,15 @@ fn kind(segment: &str) -> Option<Kind> {
     None
 }
 
-fn segments(command: &str) -> Option<Vec<(&str, Kind)>> {
-    if command.len() > 4096 || command.contains(['\r', '\n', '\0']) {
-        return None;
-    }
-    let parts = command
-        .split(';')
-        .map(|s| Some((s.trim(), kind(s.trim())?)))
-        .collect::<Option<Vec<_>>>()?;
-    ((2..=12).contains(&parts.len())
-        && parts
-            .iter()
-            .any(|(_, k)| *k == Kind::Search || *k == Kind::Content || *k == Kind::Files))
-    .then_some(parts)
-}
-
 // The recognizer only observes a command that has already been authorized.
 // In particular, recognizing a test must never make it a speculative read.
 // Leave expressions, control flow, interpolation, unknown pipelines, and
 // ambiguous quoting entirely to the original shell.
 static ENV: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)^\$env:[a-z_][a-z0-9_]* *= *(?:'[a-z0-9_./:-]*'|"[a-z0-9_./:-]*"|[a-z0-9_./:-]+)$"#)
-        .unwrap()
+    Regex::new(
+        r#"(?i)^\$env:[a-z_][a-z0-9_]* *= *(?:'[a-z0-9_./:-]*'|"[a-z0-9_./:-]*"|[a-z0-9_./:-]+)$"#,
+    )
+    .unwrap()
 });
 static CHECK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -225,7 +172,8 @@ fn learn_kind(part: &str) -> Option<Kind> {
 }
 
 fn learn_parts(command: &str) -> Option<Vec<(&str, Kind)>> {
-    if command.len() > 4096 || command.contains(['\0', '`', '“', '”', '‘', '’', '\u{2028}', '\u{2029}'])
+    if command.len() > 4096
+        || command.contains(['\0', '`', '“', '”', '‘', '’', '\u{2028}', '\u{2029}'])
     {
         return None;
     }
@@ -269,11 +217,11 @@ fn learn_parts(command: &str) -> Option<Vec<(&str, Kind)>> {
 // The subprocess reports byte ranges in two independent pipes. Convert the
 // offsets to the final (stdout, newline if needed, stderr) tool receipt.
 // Never reuse a final process exit code as proof for any individual stage.
-pub(in crate::lyra::turn::flow) fn observations<'a>(
+pub(super) fn observations<'a>(
     command: &'a str,
     result: &'a Value,
 ) -> Option<Vec<(&'a str, i64, String)>> {
-    let rows = result["details"]["flowSections"].as_array()?;
+    let rows = result["details"]["ctfSections"].as_array()?;
     if result["details"].get("originalBytes").is_some() {
         return None;
     }
@@ -288,65 +236,38 @@ pub(in crate::lyra::turn::flow) fn observations<'a>(
         let end = usize::try_from(row[0].as_u64()?).ok()?;
         let mut text = body.get(from..end)?.to_owned();
         from = end;
-        if row.as_array()?.len() == 4 {
-            let a = usize::try_from(row[2].as_u64()?).ok()?;
-            let b = usize::try_from(row[3].as_u64()?).ok()?;
-            if a < b {
-                text.push('\n');
-                text.push_str(body.get(a..b)?);
-            }
-        } else if row.as_array()?.len() != 2 {
+        if row.as_array()?.len() != 4 {
             return None;
+        }
+        let a = usize::try_from(row[2].as_u64()?).ok()?;
+        let b = usize::try_from(row[3].as_u64()?).ok()?;
+        let stderr = body.get(a..b)?;
+        if !stderr.is_empty() {
+            text.push('\n');
+            text.push_str(stderr);
         }
         output.push((producer(part).unwrap_or(part), row[1].as_i64()?, text));
     }
     Some(output)
 }
 
-pub(crate) struct Capture {
-    separate_stderr: bool,
+pub(in crate::lyra) struct Capture {
     tag: String,
     kinds: Vec<Kind>,
 }
 
 impl Capture {
-    pub(crate) fn prepare(command: &mut String) -> Option<Self> {
-        if CAPTURE.try_with(|v| *v).ok().flatten().is_none() || command.len() > 16384 {
-            return None;
-        }
+    pub(in crate::lyra) fn prepare(command: &mut String, detach: bool) -> Option<Self> {
         if REPORT.is_match(command) {
             preserve_report_status(command);
             return None;
         }
-        if cleanup_tail(command) {
-            command.push_str("\nif (-not $?) { exit 1 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }");
+        // Detached commands produce no foreground receipt to learn from.
+        if detach {
             return None;
         }
-        if segments(command).is_some() {
-            Self::instrument(command, false)
-        } else {
-            Self::instrument(command, true)
-        }
-    }
-
-    pub(crate) fn prepare_ctf(command: &mut String) -> Option<Self> {
-        if REPORT.is_match(command) {
-            preserve_report_status(command);
-            return None;
-        }
-        if CAPTURE.try_with(|scope| scope.is_none()).unwrap_or(false) {
-            return None;
-        }
-        Self::instrument(command, true)
-    }
-
-    fn instrument(command: &mut String, separate_stderr: bool) -> Option<Self> {
-        let parts = if separate_stderr {
-            learn_parts(command)?
-        } else {
-            segments(command)?
-        };
-        let tag = format!("__flow_{}_", uuid::Uuid::new_v4().simple());
+        let parts = learn_parts(command)?;
+        let tag = format!("__ctf_{}_", uuid::Uuid::new_v4().simple());
         let mut script = String::new();
         let mut kinds = Vec::new();
         for (i, (part, k)) in parts.into_iter().enumerate() {
@@ -354,51 +275,42 @@ impl Capture {
             // No output, paths, variables or source material from another
             // stage are interpolated into code. Preserve an error even when a
             // subsequent statement succeeds. Status 1 for rg means no match.
-            if separate_stderr && matches!(k, Kind::Native | Kind::Search | Kind::Files) {
+            if matches!(k, Kind::Native | Kind::Search | Kind::Files) {
                 script.push_str("$LASTEXITCODE=$null; ");
             }
             script.push_str(part);
             script.push_str("; $novaStepOK=$?; $novaStepCode=0; ");
-            if separate_stderr && matches!(k, Kind::Native | Kind::Search | Kind::Files) {
+            if matches!(k, Kind::Native | Kind::Search | Kind::Files) {
                 script.push_str("if ($null -eq $LASTEXITCODE) { $novaStepCode=2 } elseif ($LASTEXITCODE) { $novaStepCode=$LASTEXITCODE } elseif (!$novaStepOK) { $novaStepCode=2 }; ");
-            } else if matches!(k, Kind::Native | Kind::Search | Kind::Files) {
-                script.push_str("if ($LASTEXITCODE) { $novaStepCode=$LASTEXITCODE } elseif (!$novaStepOK) { $novaStepCode=2 }; ");
             } else {
                 script.push_str("if (!$novaStepOK) { $novaStepCode=1 }; ");
             }
-            if separate_stderr {
-                script.push_str(&format!(" [Console]::Error.Write('{tag}e{i}#'); "));
-            }
+            script.push_str(&format!(" [Console]::Error.Write('{tag}e{i}#'); "));
             script.push_str(&format!(
                 " [Console]::Out.Write(('{tag}{i}=' + $novaStepCode + '#')); "
             ));
         }
         script.push_str("exit $novaStepCode");
         *command = script;
-        Some(Self {
-            tag,
-            kinds,
-            separate_stderr,
-        })
+        Some(Self { tag, kinds })
     }
 
-    pub(crate) fn clean(&self, text: &mut String) {
+    pub(in crate::lyra) fn clean(&self, text: &mut String) {
         while let Some(start) = text.find(&self.tag) {
-            let end = text[start..].find('#').map_or(text.len(), |n| start + n + 1);
+            let end = text[start..]
+                .find('#')
+                .map_or(text.len(), |n| start + n + 1);
             text.replace_range(start..end, "");
         }
     }
 
-    pub(crate) fn finish_streams(
+    pub(in crate::lyra) fn finish_streams(
         &self,
         stdout: &mut String,
         stderr: &mut String,
         code: &mut i32,
     ) -> Option<Value> {
         let rows = self.finish(stdout, code);
-        if !self.separate_stderr {
-            return rows;
-        }
         let mut clean = String::new();
         let mut ends = Vec::new();
         let mut rest = stderr.as_str();
@@ -416,8 +328,8 @@ impl Capture {
         }
         *stderr = clean;
         let mut rows = rows?;
-        let base =
-            stdout.len() + usize::from(!stderr.is_empty() && !stdout.is_empty() && !stdout.ends_with('\n'));
+        let base = stdout.len()
+            + usize::from(!stderr.is_empty() && !stdout.is_empty() && !stdout.ends_with('\n'));
         let mut last = base;
         for (row, end) in rows.as_array_mut()?.iter_mut().zip(ends) {
             row.as_array_mut()?.extend([json!(last), json!(base + end)]);
@@ -427,7 +339,7 @@ impl Capture {
     }
 
     // Keep byte boundaries in the receipt, not another copy of stdout.
-    pub(crate) fn finish(&self, stdout: &mut String, code: &mut i32) -> Option<Value> {
+    fn finish(&self, stdout: &mut String, code: &mut i32) -> Option<Value> {
         let mut clean = String::new();
         let mut rest = stdout.as_str();
         let mut rows = vec![];
@@ -467,54 +379,27 @@ impl Capture {
     }
 }
 
-pub(super) fn sections<'a>(args: &'a Value, result: &'a Value) -> Option<Vec<(&'a str, &'a str)>> {
-    if args.get("detach").is_some_and(|d| d != false) {
-        return None;
-    }
-    let parts = segments(args["command"].as_str()?)?;
-    let rows = result["details"]["flowSections"].as_array()?;
-    if parts.len() != rows.len() || result["details"].get("originalBytes").is_some() {
-        return None;
-    }
-    let body = result["content"][0]["text"].as_str()?;
-    let mut pos = 0;
-    let mut available = Vec::new();
-    for ((segment, _), row) in parts.into_iter().zip(rows) {
-        let end = usize::try_from(row[0].as_u64()?).ok()?;
-        let text = body.get(pos..end)?;
-        if row[1].as_i64()? == 0 {
-            available.push((segment, text));
-        }
-        pos = end;
-    }
-    Some(available)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn compound_capture_is_opt_in_and_fails_closed() {
+    #[test]
+    fn compound_capture_skips_detached_and_fails_closed() {
         let command = r#"$env:MODE='test'; go test ./pkg -run 'One;Two|Three' 2>&1 | Select-String -Pattern 'ok|FAIL' | Select-Object -First 20; git status --porcelain=v1"#;
         let mut off = command.to_owned();
-        assert!(Capture::prepare(&mut off).is_none());
-        assert_eq!(off, command);
-        assert!(CAPTURE
-            .sync_scope(None, || Capture::prepare_ctf(&mut off))
-            .is_none());
+        assert!(Capture::prepare(&mut off, true).is_none());
         assert_eq!(off, command);
         let mut on = command.to_owned();
-        let capture = Capture::prepare_ctf(&mut on).unwrap();
+        let capture = Capture::prepare(&mut on, false).unwrap();
         assert_eq!(capture.kinds.len(), 3);
-        let mut flow = command.to_owned();
-        assert!(CAPTURE
-            .scope(Some(false), async { Capture::prepare(&mut flow) })
-            .await
-            .is_some());
-        let mut out = format!("{}0=0#ok{}1=0#{}2=0#", capture.tag, capture.tag, capture.tag);
+        let mut out = format!(
+            "{}0=0#ok{}1=0#{}2=0#",
+            capture.tag, capture.tag, capture.tag
+        );
         let mut err = format!("{}e0#{}e1#", capture.tag, capture.tag);
         let mut code = 0;
-        assert!(capture.finish_streams(&mut out, &mut err, &mut code).is_none());
+        assert!(capture
+            .finish_streams(&mut out, &mut err, &mut code)
+            .is_none());
         assert_eq!(out, "ok");
         assert!(err.is_empty());
         for cmd in [
@@ -526,7 +411,7 @@ mod tests {
             "git status; go test ./pkg && echo next",
         ] {
             let mut actual = cmd.to_owned();
-            assert!(Capture::prepare_ctf(&mut actual).is_none(), "{cmd}");
+            assert!(Capture::prepare(&mut actual, false).is_none(), "{cmd}");
             assert_eq!(actual, cmd);
         }
     }
@@ -547,7 +432,7 @@ mod tests {
             .success());
         let raw = "git rev-parse --verify refs/heads/absent; git status --porcelain=v1";
         let mut cmd = raw.to_owned();
-        let cap = Capture::prepare_ctf(&mut cmd).unwrap();
+        let cap = Capture::prepare(&mut cmd, false).unwrap();
         let output = std::process::Command::new(shell.program)
             .current_dir(dir.path())
             .args(["-NoProfile", "-c", &cmd])
@@ -596,8 +481,9 @@ mod tests {
             ("cmd.exe /c exit 0", 0),
             ("nova_nonexistent_binary verify", 1),
         ] {
-            let mut command =
-                format!(r#"$env:MODE='0'; {tool} 2>&1 | Select-Object -First 25; "exit=$LASTEXITCODE""#);
+            let mut command = format!(
+                r#"$env:MODE='0'; {tool} 2>&1 | Select-Object -First 25; "exit=$LASTEXITCODE""#
+            );
             preserve_report_status(&mut command);
             let out = std::process::Command::new(&shell.program)
                 .args(["-NoProfile", "-c", &command])
@@ -607,30 +493,26 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn missing_or_partial_frames_never_authorize_a_followup() {
-        let mut cmd = "rg -n hello docs; Get-Content index.txt".to_string();
-        let original = cmd.clone();
-        assert!(Capture::prepare(&mut cmd).is_none());
-        assert_eq!(cmd, original);
-        let probe = CAPTURE
-            .scope(Some(true), async { Capture::prepare(&mut cmd) })
-            .await
-            .unwrap();
+    #[test]
+    fn truncated_receipts_never_teach_earlier_steps() {
+        let raw = "rg -n hello docs; Get-Content index.txt";
+        let mut cmd = raw.to_string();
+        let probe = Capture::prepare(&mut cmd, false).unwrap();
         let tag = &probe.tag;
-        let mut payload = format!("résultat\n{tag}0=2#ok\n{tag}1=0#");
+        let mut stdout = format!("résultat\n{tag}0=2#ok\n{tag}1=0#");
+        let mut stderr = format!("{tag}e0#{tag}e1#");
         let mut code = 0;
-        let rows = probe.finish(&mut payload, &mut code).unwrap();
-        assert_eq!(payload, "résultat\nok\n");
+        let rows = probe
+            .finish_streams(&mut stdout, &mut stderr, &mut code)
+            .unwrap();
+        assert_eq!(stdout, "résultat\nok\n");
         assert_eq!(code, 2);
-        let args = json!({"command":original});
-        let mut result = json!({"details":{"flowSections":rows},"content":[{"text":payload}]});
-        assert_eq!(
-            sections(&args, &result).unwrap(),
-            vec![("Get-Content index.txt", "ok\n")]
-        );
+        let mut result = json!({"details":{"ctfSections":rows},"content":[{"text":stdout}]});
+        let parts = observations(raw, &result).unwrap();
+        assert_eq!(parts[0].1, 2);
+        assert_eq!(parts[1].2, "ok\n");
         result["details"]["originalBytes"] = json!(1000);
-        assert!(sections(&args, &result).is_none());
+        assert!(observations(raw, &result).is_none());
         let mut partial = format!("partial{tag}0=0#");
         let mut code = 0;
         assert!(probe.finish(&mut partial, &mut code).is_none());
@@ -638,25 +520,8 @@ mod tests {
         assert_eq!(partial, "partial");
     }
 
-    #[tokio::test]
-    async fn status_reports_are_literal_and_scoped_to_flow() {
-        for cmd in [
-            r#"tool check ./... 2>&1 | Select-Object -First 20; echo "EXIT:$LASTEXITCODE""#,
-            r#"tool verify 2>&1 | Select-Object -Last 15; Write-Output "Exit: $LASTEXITCODE""#,
-        ] {
-            let mut actual = cmd.to_owned();
-            assert!(Capture::prepare(&mut actual).is_none());
-            assert_eq!(actual, cmd);
-            CAPTURE
-                .scope(Some(false), async { Capture::prepare(&mut actual) })
-                .await;
-            assert!(actual.starts_with(cmd));
-            assert!(actual.ends_with("exit $LASTEXITCODE }"));
-        }
-    }
-
-    #[tokio::test]
-    async fn unrecognized_programs_remain_unchanged() {
+    #[test]
+    fn unrecognized_programs_remain_unchanged() {
         for cmd in [
             r#"tool verify; echo "EXIT:1""#,
             r#"tool verify; echo "EXIT:$LASTEXITCODE"; echo other"#,
@@ -671,13 +536,7 @@ mod tests {
             "rg -n name src; git diff --output=file",
         ] {
             let mut actual = cmd.to_owned();
-            assert!(
-                CAPTURE
-                    .scope(Some(true), async { Capture::prepare(&mut actual) })
-                    .await
-                    .is_none(),
-                "{cmd}"
-            );
+            assert!(Capture::prepare(&mut actual, false).is_none(), "{cmd}");
             assert_eq!(actual, cmd);
         }
     }

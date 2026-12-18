@@ -594,8 +594,7 @@ async fn handle_prompt(
     let mut mcp_config = crate::lyra::mcp::config_from_root(&config_value)?;
     // 未设 cwd 的 stdio 服务固定在会话初始目录，不随 change_working_directory 漂移。
     mcp_config.pin_cwd(&cwd_path);
-    let scheduler = settings.effective_lyra_scheduler();
-    let flow = scheduler == crate::settings::LyraScheduler::Flow;
+    let scheduler = settings.lyra_scheduler.unwrap_or_default();
     let ctf = scheduler == crate::settings::LyraScheduler::Ctf;
     let mut mcp = crate::lyra::mcp::McpSession::new(
         mcp_config.clone(),
@@ -668,7 +667,6 @@ async fn handle_prompt(
                 crate::lyra::session::agent_tools()
             });
             system_prompt.push_str(match scheduler {
-                crate::settings::LyraScheduler::Flow => prompt::FLOW_SUBAGENTS,
                 crate::settings::LyraScheduler::Ctf => prompt::CTF_SUBAGENT_GUIDE,
                 crate::settings::LyraScheduler::Default => prompt::SUBAGENT_GUIDE,
             });
@@ -724,11 +722,8 @@ async fn handle_prompt(
         if subagents && minimal_scope.is_none() {
             if let Some(line) = prompt::subagent_policy_line(subagent_policy) {
                 dynamic_prompt.push_str("\n\n");
-                dynamic_prompt.push_str(if flow { "本会话未开放分身，禁止派生或调度分身。" } else { line });
+                dynamic_prompt.push_str(line);
             }
-        }
-        if flow {
-            super::turn::flow::enable(&mut tools, max_tool_rounds.is_some(), read_only);
         }
         (system_prompt, dynamic_prompt, tools, acp)
     };
@@ -742,7 +737,7 @@ async fn handle_prompt(
         }
         routing
     });
-    let tool_definitions = json!(super::turn::flow::visible(&tools).iter()
+    let tool_definitions = json!(tools.iter()
         .map(|tool| json!({ "name": tool.name, "description": tool.description, "parameters": tool.parameters }))
         .collect::<Vec<_>>());
     let tool_shape = tool_definitions.to_string();

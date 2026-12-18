@@ -14,7 +14,6 @@ tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
 tempfile = "3"
-rquickjs = { version = "0.11", features = ["parallel"] }
 tauri = { version = "2.12", features = ["unstable", "protocol-asset"] }
 semver = "1"
 tauri-plugin-dialog = "2"

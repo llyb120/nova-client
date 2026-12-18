@@ -138,8 +138,9 @@ struct State {
     /// 上一次因输出耗尽恢复仍失败的模型配置指纹；下一轮配置未变时直接进入恢复模式，避免「继续」重复耗尽。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_output_exhausted: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    flow_folds: FrozenFolds,
+    // Earlier CTF sessions persisted their frozen projection under the shared key.
+    #[serde(default, alias = "flowFolds", skip_serializing_if = "BTreeMap::is_empty")]
+    ctf_folds: FrozenFolds,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -599,11 +600,11 @@ impl ContextWindow {
         self.fixed.total()
     }
 
-    pub(super) fn with_flow_folds(&mut self, project: impl FnOnce(&mut FrozenFolds)) {
-        let old = self.state.flow_folds.len();
-        project(&mut self.state.flow_folds);
+    pub(super) fn with_ctf_folds(&mut self, project: impl FnOnce(&mut FrozenFolds)) {
+        let old = self.state.ctf_folds.len();
+        project(&mut self.state.ctf_folds);
         // Persist new decisions even when the provider drops the response.
-        if self.state.flow_folds.len() != old { self.save(); }
+        if self.state.ctf_folds.len() != old { self.save(); }
     }
 
     pub fn generation(&self) -> u64 {

@@ -1335,8 +1335,7 @@ fn map_tool_call(value: &Value) -> ToolCall {
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| value.get("result").and_then(result_text))
-        .or_else(|| (tool == "flow").then(|| value["aggregated_output"].as_str().map(str::to_owned)).flatten());
+        .or_else(|| value.get("result").and_then(result_text));
     let (ui_content, ui_raw_output) = if is_visual {
         slim_visual_tool_payload(output.as_deref(), result)
     } else {
@@ -1453,13 +1452,6 @@ fn slim_visual_tool_payload(output: Option<&str>, result: Option<Value>) -> (Vec
 fn tool_detail(tool: &str, arguments: Option<&Value>) -> Option<String> {
     let arguments = arguments?;
     let value = match tool {
-        "flow" => match arguments["action"].as_str() {
-            Some("cancel") => "取消".into(),
-            Some("list") => "查看已保存脚本".into(),
-            Some("resume") => "恢复执行".into(),
-            _ if arguments.get("token").is_some() => "恢复执行".into(),
-            _ => format!("{} 项", arguments["items"].as_array().map_or(1, Vec::len)),
-        },
         "ctf_flow" => arguments
             .get("notes")
             .and_then(Value::as_str)
