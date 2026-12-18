@@ -1975,7 +1975,16 @@ export async function ensureHistoryItems(ids?: number[], targetThreadId?: string
           const replacements = new Map<number, Item>();
           for (const item of loaded) {
             const index = positions.get(item.id);
-            if (index == null || current[index] !== originals.get(item.id) || !current[index].deferred) continue;
+            const original = originals.get(item.id);
+            if (
+              index == null ||
+              !original ||
+              !current[index].deferred ||
+              current[index].type !== original.type ||
+              current[index].ts !== original.ts
+            ) {
+              continue;
+            }
             replacements.set(item.id, item);
           }
           // Replace identity so closed group caches/layouts invalidate, too.

@@ -143,6 +143,7 @@ export function LongMarkdown(props: {
       if (!entry.mounted || (entry.dirty && !pin && !focused)) {
         entry.element.innerHTML = props.render(entry.chunk, markFiles);
         entry.element.style.height = "";
+        entry.element.dataset.markdownMounted = "true";
         entry.mounted = true;
         entry.dirty = false;
         sizes?.observe(entry.element, { box: "border-box" });
@@ -152,6 +153,7 @@ export function LongMarkdown(props: {
       sizes?.unobserve(entry.element);
       entry.element.style.height = `${entry.height}px`;
       entry.element.replaceChildren();
+      delete entry.element.dataset.markdownMounted;
       entry.mounted = false;
       entry.blocks = [];
       return "unmounted";

@@ -44,6 +44,18 @@ test('late history does not overwrite a streamed upsert or a different conversat
   }
 });
 
+test('mid-flight reconcile replacing deferred object identity still hydrates matching placeholder',async()=>{
+  const pending=defer();
+  const f=fixture([{id:1,type:'assistant',ts:100,text:'',deferred:true}],()=>pending.promise);
+  const load=f.load([1]);
+  // Simulate Solid reconcile/reload cloning the still-deferred placeholder while getThreadItems is in flight.
+  f.state.items=[{id:1,type:'assistant',ts:100,text:'',deferred:true}];
+  pending.resolve([{id:1,type:'assistant',ts:100,text:'recovered content'}]);
+  await load;
+  assert.equal(f.state.items[0].deferred,undefined);
+  assert.equal(f.state.items[0].text,'recovered content');
+});
+
 test('explicit full-history operations page in bounded batches and retry failures',async()=>{
   const calls=[];let fail=true;
   const f=fixture(Array.from({length:600},(_,id)=>item(id)),async(_,ids)=>{

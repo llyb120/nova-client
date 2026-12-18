@@ -155,8 +155,8 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         }
         if (count) {
           const average = Math.max(24, sum / count);
-          if (end > windowEnd) end = Math.min(heights.length, windowEnd + Math.ceil(Math.max(0, top + height * 2.5 - offset(windowEnd)) / average));
-          if (start < windowStart) start = Math.max(0, windowStart - Math.ceil(Math.max(0, offset(windowStart) - (top - height * 1.5)) / average));
+          if (end > windowEnd) end = Math.max(end, Math.min(heights.length, windowEnd + Math.ceil(Math.max(0, top + height * 2.5 - offset(windowEnd)) / average)));
+          if (start < windowStart) start = Math.min(start, Math.max(0, windowStart - Math.ceil(Math.max(0, offset(windowStart) - (top - height * 1.5)) / average)));
         }
       }
       windowStart = start;
@@ -281,6 +281,14 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     if (!frame && !disposed) frame = requestAnimationFrame(layout);
   }
 
+  function notifyGate() {
+    queueMicrotask(() => {
+      if (disposed) return;
+      flush();
+      gateCheck?.();
+    });
+  }
+
   function initialLayout() {
     if (firstLayoutQueued) return;
     firstLayoutQueued = true;
@@ -295,6 +303,8 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       // Solid 2 batches DOM updates: mount rows before measuring and capturing the image gate.
       flush();
       flush(layout);
+      let passes = 0;
+      while (unmeasured.size && passes++ < 4) flush(layout);
       // Cold images and history still hydrating must contribute their real content before the first
       // content frame; otherwise a switch paints placeholders, then jumps. Only this initial window is
       // awaited (later rows never extend it), and a failed/slow load cannot block a session indefinitely.
@@ -312,6 +322,18 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         return images.length > 0 || live.some(row => row.querySelector('[data-history-loading][aria-busy="true"]'));
       };
       const hasVirtualMarkdown = () => gated.some(row => row.isConnected && row.querySelector('[data-markdown-virtual]'));
+      const hasUnmountedVisibleChunk = () => {
+        const rootRect = host.getBoundingClientRect();
+        for (const row of gated) {
+          if (!row.isConnected) continue;
+          for (const seg of row.querySelectorAll<HTMLElement>("[data-markdown-virtual] .md-seg")) {
+            if (seg.dataset.markdownMounted === "true") continue;
+            const rect = seg.getBoundingClientRect();
+            if (rect.bottom > rootRect.top && rect.top < rootRect.bottom) return true;
+          }
+        }
+        return false;
+      };
       if (!waiting() && !hasVirtualMarkdown()) {
         // Nothing left to settle: the measurement just taken is final, so the offscreen estimate can lock now.
         if (syncEstimate()) {
@@ -322,7 +344,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         return;
       }
       setWindowLoading(true);
-      let finished = false, settleFrame = 0, stableFrames = 0, previousHeight = -1, previousTop = -1;
+      let finished = false, settleFrame = 0, settlePasses = 0, stableFrames = 0, previousHeight = -1, previousTop = -1;
       const finish = () => {
         if (finished || disposed || generation !== imageGeneration) return;
         finished = true;
@@ -354,16 +376,22 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
         stableFrames = top === previousTop && height === previousHeight ? stableFrames + 1 : 0;
         previousTop = top;
         previousHeight = height;
-        if (!waiting() && stableFrames >= 2) finish();
+        settlePasses++;
+        const ready = !waiting() && !hasUnmountedVisibleChunk()
+          && (stableFrames >= 2 || (props.running && settlePasses >= 2));
+        if (ready) finish();
+        else if (!waiting() && hasVirtualMarkdown() && !settleFrame) {
+          settleFrame = requestAnimationFrame(settleMarkdown);
+        }
       };
       // Virtual Markdown replaces estimates after IntersectionObserver delivery; wait for
-      // two unchanged frames, not just mounted rows, before revealing the initial window.
+      // two unchanged frames (or mounted visible chunks while actively streaming) before revealing.
       gateCheck = () => {
-        if (generation !== imageGeneration || waiting()) { stableFrames = 0; return; }
+        if (generation !== imageGeneration || waiting()) { stableFrames = 0; settlePasses = 0; return; }
         if (!hasVirtualMarkdown()) finish();
         else if (!settleFrame) settleFrame = requestAnimationFrame(settleMarkdown);
       };
-      imageTimeout = setTimeout(finish, 10_000);
+      imageTimeout = setTimeout(finish, 2_000);
       gateCheck();
     });
   }
@@ -504,6 +532,9 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     setRevision(value => value + 1);
     untrack(() => {
       if (host) {
+        // Sync space height before pinToBottom so cold/cross-size switches target the real tail
+        // instead of mounting rows 0..7 at scrollTop=0 and triggering wasted history IPCs.
+        if (space) space.style.height = `${heights.total + TOP + BOTTOM}px`;
         if (keepBottom) pinToBottom(true);
         updateWindow(host.scrollTop, true);
         const pending = match;
@@ -697,6 +728,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
       <Show when={props.groups[rowProps.index]}>
         <HtmlTurn group={props.groups[rowProps.index]} running={props.running} readOnly={props.readOnly}
           preview={props.preview} threadId={props.threadId} loadItems={loadRowItems}
+          onHistoryLoadSettled={notifyGate}
           onReturnToCurrent={props.onReturnToCurrent}
           extra={props.renderTurnExtras?.(props.groups[rowProps.index], rowProps.index)}
           onBrowseDetail={() => { if (keepBottom) return; keepBottom = false; props.onBrowseDetail?.(); schedule(); }} />

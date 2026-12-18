@@ -132,12 +132,16 @@ const anchor=()=>{
 function loadItems(ids){
   loadCalls.push([...ids]);const id=session().id;
   if(pendingLoads.has(id))return pendingLoads.get(id).promise;
-  let resolve;
-  const promise=new Promise(done=>resolve=done);
+  let resolve,reject;
+  const promise=new Promise((done,fail)=>{resolve=done;reject=fail;});
   const deferred=new Set(session().groups.flatMap(g=>g.body.filter(item=>item.deferred).map(item=>item.id)));
   pendingLoads.set(id,{promise,release(){
     if(session().id===id){hydrationCount++;setSession(s=>({...s,groups:s.groups.map(g=>g.body.some(item=>deferred.has(item.id))?{...g,body:g.body.map(item=>deferred.has(item.id)?{...item,deferred:false,
       ...(item.type==='tool'?{content:[{type:'content',content:{type:'text',text:'hydrated tool payload deferred-tool-target'}}]}:{text:hydrationLarge?('hydrated **large** thought paragraph\\n\\n').repeat(500):'hydrated **deferred** thought target'})}:item)}:g)}));}
+    pendingLoads.delete(id);resolve();
+  },reject(reason='simulated history load failure'){
+    pendingLoads.delete(id);reject(new Error(reason));
+  },noop(){
     pendingLoads.delete(id);resolve();
   }});return promise;
 }
@@ -237,6 +241,71 @@ window.test={
     if(kind==='above')for(const key of ['turn-9004','process-9001','thought-9001'])toggleExpanded(key,true);
   },
   releaseLoads(){for(const pending of [...pendingLoads.values()])pending.release();},
+  rejectLoads(reason){for(const pending of [...pendingLoads.values()])pending.reject(reason);},
+  noopLoads(){for(const pending of [...pendingLoads.values()])pending.noop();},
+  coldTopDeferred(){
+    loadCalls=[];hydrationCount=0;
+    replace([],'cold-top-deferred',true);
+    return {
+      finish(){
+        const groups=Array.from({length:80},(_,i)=>{
+          const g=group(i,'topdef');
+          if(i<20)g.body=[{...g.body[0],text:'',deferred:true}];
+          return g;
+        });
+        setSession(s=>({...s,groups,loading:false}));
+      },
+    };
+  },
+  coldBottomDeferred(kind){
+    loadCalls=[];hydrationCount=0;
+    replace([],'cold-bottom-deferred-'+kind,true);
+    const groups=Array.from({length:60},(_,i)=>group(i,'botdef'));
+    groups[59]={
+      user:{type:'user',id:88000,ts:0,text:'running-deferred-turn'},
+      body:[
+        {type:'thought',id:88001,ts:0,text:'',deferred:true},
+        {type:'assistant',id:88002,ts:0,text:'live-output'},
+      ],
+    };
+    setTimeout(()=>setSession(s=>({...s,groups,running:true,loading:false})),20);
+  },
+  loadingOverlayProbe(){
+    const root=host().querySelector('.html-transcript');
+    const space=root.querySelector('.html-transcript-space');
+    const loading=root.querySelector('.html-transcript-loading');
+    const rootRect=root.getBoundingClientRect();
+    const loadingRect=loading?.getBoundingClientRect();
+    return {
+      hidden:getComputedStyle(space).visibility==='hidden',
+      scrollTop:Math.round(root.scrollTop),
+      spaceTop:Math.round(space.getBoundingClientRect().top-rootRect.top+root.scrollTop),
+      loadingVisible:!!(loadingRect&&loadingRect.bottom>rootRect.top&&loadingRect.top<rootRect.bottom),
+      loadingTop:loadingRect?Math.round(loadingRect.top-rootRect.top):null,
+      retryText:root.querySelector('[data-history-loading]')?.textContent||'',
+    };
+  },
+  coldStreamingLongMarkdown(){
+    loadCalls=[];hydrationCount=0;
+    replace([],'cold-stream-md',true);
+    const longMd=('## Section\\n\\n'+('Detailed report 中文分析内容 and paragraph. '.repeat(12))+'\\n\\n').repeat(120)+'stream-md-anchor';
+    const groups=Array.from({length:60},(_,i)=>group(i,'strmd'));
+    groups[58]={...groups[58],body:[{...groups[58].body[0],text:longMd}]};
+    groups[59]={
+      user:{type:'user',id:99000,ts:0,text:'running-stream-turn'},
+      body:[{type:'assistant',id:99001,ts:0,text:'streaming start\\n\\n'}],
+    };
+    setTimeout(()=>{
+      setSession(s=>({...s,groups,running:true,loading:false}));
+      let tick=0;
+      stream=setInterval(()=>{
+        tick++;
+        setSession(s=>({...s,groups:s.groups.map((g,i)=>i===s.groups.length-1
+          ?{...g,body:[...g.body,{type:'tool',id:100000+tick,ts:Date.now(),toolCallId:'sc-'+tick,title:'read file_'+tick,kind:'read',status:'completed',locations:[],content:[]},{type:'assistant',id:200000+tick,ts:Date.now(),text:'stream line '+tick}]}
+          :g)}));
+      },20);
+    },20);
+  },
   loadStats(){return {calls:loadCalls,pending:pendingLoads.size,hydrationCount};},
   loadFold(kind='paragraphs'){
     const groups=Array.from({length:12},(_,i)=>group(i));
@@ -1155,6 +1224,49 @@ async function run(browser, port, report, browserPath) {
         await screenshot(`stream-pin-${kind}`);
       }
     });
+    await check('cold-switch-no-top-eager-load', async () => {
+      await page.evaluate(() => { window._topDef = window.test.coldTopDeferred(); });
+      await settle();
+      await page.evaluate(() => { window._topDef.finish(); delete window._topDef; });
+      await waitText('answer-end-79');
+      await settle();
+      const loadStats = await page.evaluate(() => window.test.loadStats());
+      assert.equal(loadStats.calls.length, 0, `Cold switch eagerly requested offscreen top deferred rows: ${JSON.stringify(loadStats.calls)}`);
+    });
+
+    await check('switch-deferred-failure-and-loading-overlay', async () => {
+      for (const mode of ['reject', 'noop']) {
+        await page.evaluate(m => window.test.coldBottomDeferred(m), mode);
+        await page.waitForFunction(() => window.test.loadStats().pending > 0);
+        await page.waitForFunction(() => window.test.loadingOverlayProbe().hidden === true);
+        const whileLoading = await page.evaluate(() => window.test.loadingOverlayProbe());
+        assert.ok(whileLoading.scrollTop > 1000, `Expected scrolled bottom during loading: ${JSON.stringify(whileLoading)}`);
+        assert.ok(whileLoading.loadingVisible && whileLoading.loadingTop >= 16 && whileLoading.loadingTop <= 36,
+          `Loading status must stay inside the viewport instead of scrolling off-screen: ${JSON.stringify(whileLoading)}`);
+        assert.equal(whileLoading.spaceTop, 0, `Sticky loading status must not shift transcript space: ${JSON.stringify(whileLoading)}`);
+        await page.evaluate(m => m === 'reject' ? window.test.rejectLoads('IPC read failed') : window.test.noopLoads(), mode);
+        await page.waitForFunction(() => window.test.loadingOverlayProbe().hidden === false, null, { timeout: 600 });
+        const afterSettled = await page.evaluate(() => window.test.loadingOverlayProbe());
+        assert.equal(afterSettled.hidden, false, `${mode}: transcript stayed hidden after history load settled`);
+        if (mode === 'reject') assert.match(afterSettled.retryText, /加载失败/);
+      }
+    });
+
+    await check('switch-streaming-long-markdown', async () => {
+      await page.evaluate(() => window.test.coldStreamingLongMarkdown());
+      try {
+        await page.waitForFunction(() => {
+          const p = window.test.loadingOverlayProbe();
+          return !p.hidden && p.scrollTop > 10000;
+        }, null, { timeout: 1000 });
+        const coverage = await page.evaluate(() => window.test.scrollCoverage());
+        assert.equal((coverage.emptyChunks || []).length, 0, `Revealed with unmounted visible Markdown chunks: ${JSON.stringify(coverage)}`);
+        assert.ok(coverage.max - coverage.top <= 4, `Streaming LongMarkdown switch did not stay pinned to bottom: ${JSON.stringify(coverage)}`);
+      } finally {
+        await page.evaluate(() => window.test.stopStream());
+      }
+    });
+
     await check('bottom-wheel-fractional-dpi', async () => {
       // Windows non-integer DPI (e.g. 125%) + fractional container height can make true
       // physical-pixel max scrollTop exceed integer `scrollHeight - clientHeight` by ~0.6–1px.

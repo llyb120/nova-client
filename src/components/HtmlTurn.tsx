@@ -27,6 +27,7 @@ type HtmlTurnProps = {
   onBrowseDetail?: () => void;
   onReturnToCurrent: () => void;
   loadItems?: (ids: number[]) => Promise<void>;
+  onHistoryLoadSettled?: () => void;
   extra?: JSX.Element;
 };
 type DetailProps = {
@@ -44,26 +45,39 @@ export function HtmlTurn(props: HtmlTurnProps) {
   const turnOpen = () => isExpanded(turnKey(), body().process.some(item =>
     isExpanded(item.type === "tool" ? `tool-${item.id}` : item.type === "thought" ? `thought-${item.id}` : String(item.id), false, props.threadId)), props.threadId);
   const foldedTurn = () => !!props.group.turn && body().process.length > 0;
-  const deferredIds = createMemo(() => props.group.body.filter(item => item.deferred).map(item => item.id));
+  const deferredIds = createMemo(
+    () => props.group.body.filter(item => item.deferred).map(item => item.id),
+    { equals: (a, b) => a.length === b.length && a.every((id, index) => id === b[index]) },
+  );
   // Deferred tools/thoughts inside a collapsed turn are never painted: show the turn and hydrate them silently,
   // instead of swapping the whole turn for a placeholder (a visible flash when switching sessions).
   // Deferred answers/system text are dropped by splitTurnBody, so they still need the placeholder.
   const deferredHidden = () => foldedTurn() && !turnOpen()
     && props.group.body.every(item => !item.deferred || item.type === "tool" || item.type === "thought");
+  const deferredKey = createMemo(() => `${props.threadId ?? ""}:${deferredIds().join(",")}`);
   const [loadError, setLoadError] = createSignal("");
   const [loading, setLoading] = createSignal(false);
   let loadGeneration = 0;
   onCleanup(() => { loadGeneration++; });
   const load = async () => {
-    if (!props.loadItems || !deferredIds().length) return;
+    const ids = deferredIds();
+    if (!props.loadItems || !ids.length) return;
     const generation = ++loadGeneration;
     setLoadError("");
     setLoading(true);
-    try { await props.loadItems(deferredIds()); }
+    try { await props.loadItems(ids); }
     catch (error) { if (generation === loadGeneration) setLoadError(String(error)); }
-    finally { if (generation === loadGeneration) setLoading(false); }
+    finally {
+      if (generation === loadGeneration) {
+        setLoading(false);
+        props.onHistoryLoadSettled?.();
+      }
+    }
   };
-  createEffect(() => `${props.threadId}:${deferredIds().join(",")}`, () => { void load(); });
+  createEffect(deferredKey, (key, previous) => {
+    if (key === previous) return;
+    void load();
+  });
   const turnLabel = () => {
     const turn = props.group.turn;
     if (!turn) return "";
@@ -257,14 +271,23 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
   const segments = createMemo(() => new Map(processSegments(props.items).map(segment => [segment.id, segment])));
   const ids = createMemo(() => [...segments().keys()]);
   return <For each={ids()}>{id => {
-    const segment = () => segments().get(id)!;
-    const items = () => (segment() as Extract<ProcessSegment, { type: "process" }>).items;
+    const segment = () => segments().get(id);
+    const items = () => {
+      const current = segment();
+      return current?.type === "process" ? current.items : undefined;
+    };
     const live = () => props.live && id === ids().at(-1);
     const key = () => `process-${id}`;
-    const lines = createMemo(() => live() ? processLiveLines(items()) : [processSummary(items())]);
-    return <Show when={segment().type === "process"} fallback={
-      <HtmlItem item={(segment() as Extract<ProcessSegment, { type: "item" }>).item} active={props.live && id === props.items.at(-1)?.id}
-        threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />
+    const lines = createMemo(() => {
+      const current = items();
+      if (!current) return [];
+      return live() ? processLiveLines(current) : [processSummary(current)];
+    });
+    return <Show when={segment()?.type === "process"} fallback={
+      <Show when={segment()?.type === "item"}>
+        <HtmlItem item={(segment() as Extract<ProcessSegment, { type: "item" }>).item} active={props.live && id === props.items.at(-1)?.id}
+          threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />
+      </Show>
     }>
       <div class="ht-process-segment">
         <button type="button" class="ht-fold ht-process-fold" aria-expanded={isExpanded(key(), false, props.threadId) ? "true" : "false"}
@@ -282,7 +305,7 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
           </Show>
         </button>
         <Show when={isExpanded(key(), false, props.threadId)}>
-          <div class="ht-process-items"><HtmlItems items={items()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} /></div>
+          <div class="ht-process-items"><HtmlItems items={items() ?? []} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} /></div>
         </Show>
       </div>
     </Show>;

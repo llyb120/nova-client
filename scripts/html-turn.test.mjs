@@ -145,3 +145,5 @@ console.log('HtmlTurn headless checks passed (folding/search keys, lazy bodies, 
 // 展开状态不能随 live→done 切换丢失（否则流式结束或后续消息出现时展开被收起）
 assert.match(render({ user, body: [thought, tool] }, { 'process-2': true }), /data-item-id="3"/);
 assert.match(render(live, { 'process-2': true }, { running: true }), /TOOL DETAIL/);
+// 运行中含 assistant/system 条目时 HtmlProcess 的 lines memo 不能对非 process 段抛错
+assert.match(render({ user, body: [thought, assistant] }, {}, { running: true }), /final answer/);
