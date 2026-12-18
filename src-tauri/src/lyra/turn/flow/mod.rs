@@ -3,6 +3,7 @@
 mod engine;
 pub(crate) mod monitor;
 mod learn;
+pub(super) use learn::guide::Guide;
 mod scheduler;
 mod progress;
 pub(super) use scheduler::await_chain_tail;

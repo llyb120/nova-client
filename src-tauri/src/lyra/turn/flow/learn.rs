@@ -3,6 +3,7 @@
 pub(super) mod source;
 pub(super) mod projection;
 mod store;
+pub(super) mod guide;
 mod trace;
 mod follow;
 mod links;

@@ -1122,9 +1122,21 @@ async fn provider_prefix_is_append_only_and_off_preserves_full_receipts() {
     let dir = root.path();
     let line = "exactly the same bytes from earlier.".repeat(9);
     std::fs::write(dir.join("proof.txt"),&line).unwrap();
-    for enabled in [true,false] {
-        let mut s = session(dir);
-        if !enabled { s.tools.retain(|t|t.name!="flow"); }
+    for (enabled,ctf) in [(true,false),(false,true),(false,false)] {
+        let optimized = enabled || ctf;
+        let mut s = if enabled {
+            session(dir)
+        } else {
+            let mut s = test_session(String::new(), dir.to_path_buf());
+            s.read_only = false;
+            s.shell = Some(crate::lyra::prompt::detect_shell());
+            s.tools.extend(tools::tool_set(false, false, false));
+            s.ctf_enabled = ctf;
+            if ctf { tools::upgrade_tools_for_ctf(&mut s.tools); }
+            s
+        };
+        let data = tempfile::tempdir().unwrap();
+        s.sessions_root = Some(data.path().to_owned());
         let read = |id:&str| Some(vec![json!({
             "choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{
                 "name":"read","arguments":json!({"path":"proof.txt","limit":match id { "one"=>2, "two"=>3, _=>4 }}).to_string()
@@ -1143,7 +1155,17 @@ async fn provider_prefix_is_append_only_and_off_preserves_full_receipts() {
             assert_eq!(pair[0]["tools"],pair[1]["tools"]);
         }
         let last = sent[3]["messages"].to_string();
-        assert_eq!(last.matches(&line).count(),if enabled {1} else {3});
+        assert_eq!(last.matches(&line).count(),if optimized {1} else {3});
+        if !optimized {
+            assert!(!last.contains("Nova Learn"));
+            assert!(!data.path().join(".scheduler-guide-v1").exists());
+            assert!(!data.path().join(".flow-learn-v1").exists());
+            assert!(!s.tools.iter().any(|t| matches!(t.name,"flow" | "ctf_flow")));
+            assert!(s.tools.iter().find(|t|t.name=="read").unwrap().parameters["properties"].get("ranges").is_none());
+            assert!(s.history.items().iter().all(|m|
+                m["builtinSkillHints"]["ctf_evidence"].is_null() && m["builtinSkillHints"]["learn_package"].is_null()));
+        }
+        assert_eq!(last.matches("[CTF Learn]").count(),if ctf {2} else {0});
         assert_eq!(last.matches("[Flow Learn]").count(),if enabled {2} else {0});
         assert_eq!(s.history.items().iter().filter(|v|text_content(&v["content"]).contains(&line)).count(),3);
     }

@@ -31,7 +31,7 @@ type Hits = BTreeMap<String, Vec<(usize, Option<String>)>>;
 
 #[derive(Default)]
 pub(in crate::lyra::turn::flow) struct Follow {
-    allow_search: bool,
+    pub(super) allow_search: bool,
     pending: Vec<Value>,
     seen: Spans,
     links: links::Links,
@@ -80,7 +80,7 @@ fn covered(seen: &Spans, path: &str, line: usize) -> bool {
 
 // Only bind a line that can be checked verbatim against a native read.
 // rg omits the filename when the sole operand is a single file.
-fn hit(
+pub(super) fn hit(
     cwd: &Path,
     roots: &[String],
     row: &str,
