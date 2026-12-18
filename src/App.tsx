@@ -23,6 +23,7 @@ import { initLayoutEvents } from "./layoutStore";
 import { scenesReady } from "./types";
 import { selectedChatText } from "./chatSelection";
 import {
+  closeThread,
   dismissToast,
   initStore,
   isSubagentThread,
@@ -36,8 +37,8 @@ import {
   type ToastPayload,
 } from "./store";
 import { canAccessTheme } from "./themes";
-import { hostWindowTabs, hostWindowTabsNotice } from "./starlink/windowTabs";
-import { disconnectStarlink, starlinkStatus } from "./starlink/bridge";
+import { hostWindowTabs, hostWindowTabsNotice, isHostWindowThread } from "./starlink/windowTabs";
+import { disconnectStarlink, pendingDirPick, resolveRemoteDirectoryPicker, starlinkStatus } from "./starlink/bridge";
 import {
   claimAltAltTrigger,
   isShortcutCaptureActive,
@@ -49,6 +50,8 @@ import {
   activeTabRootId,
   activateTab,
   allSessionsOpen,
+  allSessionsInitialTab,
+  allSessionsProjectFilter,
   closeAllSessionsModal,
   closeTab,
   focusedColumnId,
@@ -62,8 +65,10 @@ import {
   toggleAllSessionsModal,
 } from "./sessionTabsStore";
 import { WebDialogHost } from "./components/WebDialogHost";
-import { IconChevron, IconMenu, IconPanelRight, IconPlus, IconSearch } from "./components/icons";
-import { mobileTabMenu, setMobileTabMenu, mountMobileBack, isMobileViewport, mobileNavOpen, setMobileNavOpen } from "./responsive";
+import { IconChevron, IconChevronLeft, IconMenu, IconPanelRight, IconPlus, IconSearch } from "./components/icons";
+import { mobileTabMenu, setMobileTabMenu, isMobileViewport, mobileNavOpen, setMobileNavOpen } from "./responsive";
+import { canGoBack, mobileDismiss, mountMobileBack } from "./starlink/mobileHistory";
+import { pendingWebDialog, resolveWebDialog } from "./starlink/webFiles";
 import { isWebStarlinkMode, openFreshStarlinkPage, starlinkPageVersion, starlinkVersionMismatch } from "./starlink/env";
 import { setWorkspaceLayout, syncWorkspaceOpen } from "./workspaceLayout";
 import { initWindowResizeGuard } from "./windowResize";
@@ -236,6 +241,9 @@ function MobileBar() {
     : "正在重连…";
   return (
     <header class="mobile-bar">
+      <Show when={canGoBack()}>
+        <button type="button" aria-label="返回上一页" onClick={() => history.back()}><IconChevronLeft size={19} /></button>
+      </Show>
       <button type="button" aria-label="打开导航" aria-expanded={mobileNavOpen() ? "true" : "false"}
         onClick={() => setMobileNavOpen(true)}><IconMenu size={19} /></button>
       <button type="button" class="mobile-current" aria-label={showOpenTabs() ? "已打开标签" : "全部会话"}
@@ -291,14 +299,43 @@ export default function App() {
   const [showUpdate, setShowUpdate] = createSignal(false);
   const [showInbox, setShowInbox] = createSignal(false);
   let dismissMobileWorkspace: (() => void) | undefined;
-  if (isWebStarlinkMode()) mountMobileBack(() => {
-    if (mobileTabMenu()) return () => setMobileTabMenu(null);
-    if (allSessionsOpen()) return closeAllSessionsModal;
-    if (showSettings()) return () => setShowSettings(false);
-    if (showInbox()) return () => setShowInbox(false);
-    if (mobileNavOpen()) return () => setMobileNavOpen(false);
-    if (rightDockDocked()) return dismissMobileWorkspace;
-  });
+  if (isWebStarlinkMode()) mountMobileBack(
+    () => {
+      const id = state.view === "home" && !isPendingThreadId(state.currentId) ? state.currentId : null;
+      return { target: starlinkStatus().targetId, view: state.view, id, mirrored: !!id && isHostWindowThread(id) };
+    },
+    () => {
+      const dialog = pendingWebDialog();
+      if (dialog) return { dismiss: () => resolveWebDialog(dialog.kind === "message") };
+      if (pendingDirPick()) return { dismiss: () => resolveRemoteDirectoryPicker(null) };
+      const picker = mobileDismiss("popup");
+      if (picker) return { dismiss: picker };
+      if (showUpdate()) return { dismiss: () => setShowUpdate(false) };
+      if (mobileTabMenu()) return { dismiss: () => setMobileTabMenu(null) };
+      if (allSessionsOpen()) {
+        const tab = allSessionsInitialTab(), filter = allSessionsProjectFilter();
+        return { dismiss: closeAllSessionsModal, reopen: () => openAllSessionsModal(tab, filter) };
+      }
+      if (showSettings()) return { dismiss: () => setShowSettings(false) };
+      if (showInbox()) return { dismiss: () => setShowInbox(false) };
+      if (mobileNavOpen()) return { dismiss: () => setMobileNavOpen(false), reopen: () => setMobileNavOpen(true) };
+      if (rightDockDocked() && dismissMobileWorkspace) return { dismiss: dismissMobileWorkspace };
+      const content = mobileDismiss("content");
+      if (content) return { dismiss: content };
+    },
+    route => {
+      if (!route.id) return true;
+      const thread = state.threads.find(t => t.id === route.id);
+      return !!thread && (!(route.mirrored || thread.terminalThread) || isHostWindowThread(route.id));
+    },
+    route => {
+      if (route.id) void activateTab(route.id, { exactThread: true }).catch(error => showToast(String(error)));
+      else {
+        setView(route.view);
+        if (route.view === "home" && state.currentId) closeThread();
+      }
+    },
+  );
   createEffect(
     () => state.view === "knowledge" && !state.settings?.knowledgeGraphEnabled,
     disabled => { if (disabled) setView("home"); },

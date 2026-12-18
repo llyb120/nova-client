@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { Shinjuku, FateHeader } from "./ThemeScenes";
 import { message, save } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, flush, For, onCleanup, onSettled, Show, Loading, untrack } from "solid-js";
@@ -391,6 +392,7 @@ export function ChatView(props: ChatViewProps = {}) {
   });
 
   const [showShare, setShowShare] = createSignal(false);
+  useMobileDismiss(showShare, () => setShowShare(false));
 
   const currentMeta = createMemo(() => {
     const id = threadId();

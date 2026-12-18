@@ -559,3 +559,6 @@
 :root[data-mobile] .ht-user-actions { position: static; order: 1; gap: 6px; margin-top: 2px; opacity: 1; }
 :root[data-mobile] .ht-user-actions button { width: 34px; height: 32px; }
 :root[data-mobile] .ht-user-bubble { max-width: 100%; }
+
+:root[data-mobile] .html-turn :is(.ht-turn-fold, .ht-process-fold) { min-height: 40px; justify-content: center; }
+.ht-progress-label { align-self: flex-start; font-weight: 600; color: var(--canvas-text, var(--text)); }

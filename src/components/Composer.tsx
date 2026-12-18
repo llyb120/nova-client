@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { isWebStarlinkMode } from "../starlink/env";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { backgroundTasks } from "../backgroundTasks";
@@ -350,6 +351,8 @@ export function Composer(props: { threadId?: string; focused?: boolean; sessionU
     const kind = view.agentKind();
     return getSlashSuggestions(kind, state.slashCommands[kind], query);
   });
+  useMobileDismiss(() => slashQuery() !== null, () => setSlashStart(null), "content");
+  useMobileDismiss(historyOpen, () => setHistoryOpen(false), "content");
 
   createEffect(() => [slashSuggestions().length, activeSlashIndex()] as const, ([count, index]) => {
     if (index >= count) setActiveSlashIndex(Math.max(0, count - 1));

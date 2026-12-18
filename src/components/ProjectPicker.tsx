@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
@@ -38,6 +39,7 @@ export function ProjectPicker(props: {
   portal?: boolean;
 }) {
   const [opened, setOpened] = createSignal(false);
+  useMobileDismiss(opened, () => setOpened(false));
   const [query, setQuery] = createSignal("");
   const [placeDown, setPlaceDown] = createSignal(false);
   const [coords, setCoords] = createSignal<{

@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { FateHeader } from "./ThemeScenes";
 import { listen } from "@tauri-apps/api/event";
 import { confirm, message } from "@tauri-apps/plugin-dialog";
@@ -234,6 +235,7 @@ export default function TerminalSessionView(props: { threadId: string; focused?:
       return resolved;
     });
   };
+  useMobileDismiss(() => isFocused() && isCliSession() && pipMode() === "expanded", () => setPipMode("pip"), "content");
   const [agyTurns, setAgyTurns] = createSignal<AgyTurn[]>([]);
   const [turnsLoadedThreadId, setTurnsLoadedThreadId] = createSignal<string | null>(null);
   let transcriptRef: HtmlTranscriptHandle | undefined;

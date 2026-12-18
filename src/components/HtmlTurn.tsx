@@ -4,6 +4,7 @@ import { fileUriPath } from "../ipc";
 import { createHtmlPromptImage } from "../createHtmlPromptImage";
 import { backgroundDeliveryNotice, processLiveLines, processSegments, processSummary, splitTurnBody } from "../processDisplay";
 import type { ProcessSegment } from "../processDisplay";
+import { isMobileViewport } from "../responsive";
 import { promptDisplayOf } from "../promptDisplay";
 import { editUserMessage, isExpanded, state, toggleExpanded } from "../store";
 import type { Item, ToolContent, ToolItem, UserItem } from "../types";
@@ -21,6 +22,7 @@ import "./HtmlTurn.css";
 type HtmlTurnProps = {
   group: Group;
   running: boolean;
+  latest?: boolean;
   readOnly?: boolean;
   preview: boolean;
   threadId: string | null;
@@ -78,11 +80,13 @@ export function HtmlTurn(props: HtmlTurnProps) {
     if (key === previous) return;
     void load();
   });
+  // 只在已经过 splitTurnBody 过滤的展示项上判断，不从原始事件或工具内容提取摘要。
   const turnLabel = () => {
     const turn = props.group.turn;
     if (!turn) return "";
     const rate = turnAvgTokensPerSec(turn);
-    return ["已处理", fmtDuration(turn.durationMs), turn.totalTokens ? `· ${fmtTokens(turn.totalTokens)} tokens` : "",
+    const label = isMobileViewport() && body().process.some(item => item.type === "thought") ? "思考过程 · 已处理" : "已处理";
+    return [label, fmtDuration(turn.durationMs), turn.totalTokens ? `· ${fmtTokens(turn.totalTokens)} tokens` : "",
       rate != null ? `· 平均输出 ${fmtTokens(rate)} tok/s` : ""].filter(Boolean).join(" ");
   };
 
@@ -116,7 +120,10 @@ export function HtmlTurn(props: HtmlTurnProps) {
       {/* A closed finished process mounts no item/Markdown/tool bodies. */}
       <Show when={!foldedTurn() || turnOpen()}>
         <div class={{ "ht-turn-process": foldedTurn() }}>
-          <HtmlProcess items={body().process} live={active()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
+          <Show when={isMobileViewport() && props.latest && active() && props.group.user && !body().process.length}>
+            <div class="ht-thinking" role="status">处理中…</div>
+          </Show>
+          <HtmlProcess items={body().process} live={active()} finished={foldedTurn()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
         </div>
       </Show>
       <HtmlItems items={body().conclusion} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={fileMenu.open} />
@@ -266,7 +273,7 @@ function previewTail(line: string): string {
   return line.slice(start);
 }
 
-function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
+function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean; finished: boolean }) {
   // Key by primitive IDs, not processSegments' freshly allocated objects. New deltas retain DOM/focus/scroll.
   const segments = createMemo(() => new Map(processSegments(props.items).map(segment => [segment.id, segment])));
   const ids = createMemo(() => [...segments().keys()]);
@@ -277,11 +284,15 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
       return current?.type === "process" ? current.items : undefined;
     };
     const live = () => props.live && id === ids().at(-1);
+    const mobileThought = () => isMobileViewport() && items()?.some(item => item.type === "thought");
     const key = () => `process-${id}`;
+    const expanded = () => isExpanded(key(), false, props.threadId);
     const lines = createMemo(() => {
       const current = items();
       if (!current) return [];
-      return live() ? processLiveLines(current) : [processSummary(current)];
+      if (live()) return processLiveLines(current);
+      if (mobileThought() && current.every(item => item.type === "thought")) return ["思考过程"];
+      return [(mobileThought() ? "思考过程 · " : "") + processSummary(current)];
     });
     return <Show when={segment()?.type === "process"} fallback={
       <Show when={segment()?.type === "item"}>
@@ -290,31 +301,36 @@ function HtmlProcess(props: DetailProps & { items: Item[]; live: boolean }) {
       </Show>
     }>
       <div class="ht-process-segment">
-        <button type="button" class="ht-fold ht-process-fold" aria-expanded={isExpanded(key(), false, props.threadId) ? "true" : "false"}
-          onClick={() => { props.onBrowseDetail?.(); toggleExpanded(key(), undefined, props.threadId); }}>
-          <Show when={live()} fallback={
-            <span class="ht-process-line" title={lines()[0]}><span>{lines()[0]}</span><IconChevron size={12} open={isExpanded(key(), false, props.threadId)} /></span>
-          }>
-            {/* At most two source lines suffice: wrap natively, bottom-align and clip to the last two visual lines.
-                Keep the chevron out of line measurement, like Canvas's width-40 text + trailing icon. */}
-            <span class="ht-live-preview" title={lines().join("\n")}>
-              <span class="ht-live-lines"><For keyed={false} each={lines()}>{(line, index) => <span class="ht-live-line">{previewTail(line())}
-                <Show when={index === lines().length - 1}><span class="ht-live-chevron"><IconChevron size={12} open={isExpanded(key(), false, props.threadId)} /></span></Show>
-              </span>}</For></span>
-            </span>
-          </Show>
-        </button>
-        <Show when={isExpanded(key(), false, props.threadId)}>
-          <div class="ht-process-items"><HtmlItems items={items() ?? []} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} /></div>
+        {/* 手机上的整轮入口或实时分组只需展开一次。工具详情仍按原来的方式按需打开。 */}
+        <Show when={!mobileThought() || !props.finished}>
+          <button type="button" class="ht-fold ht-process-fold" aria-expanded={expanded() ? "true" : "false"}
+            onClick={() => { props.onBrowseDetail?.(); toggleExpanded(key(), undefined, props.threadId); }}>
+            <Show when={live() && !(mobileThought() && expanded())} fallback={
+              <span class="ht-process-line"><span title={lines()[0]}>{live() ? "思考过程" : lines()[0]}</span><IconChevron size={12} open={expanded()} /></span>
+            }>
+              <Show when={mobileThought()}><span class="ht-progress-label">思考过程</span></Show>
+              {/* At most two source lines suffice: wrap natively, bottom-align and clip to the last two visual lines.
+                  Keep the chevron out of line measurement, like Canvas's width-40 text + trailing icon. */}
+              <span class="ht-live-preview" title={lines().join("\n")}>
+                <span class="ht-live-lines"><For keyed={false} each={lines()}>{(line, index) => <span class="ht-live-line">{previewTail(line())}
+                  <Show when={index === lines().length - 1}><span class="ht-live-chevron"><IconChevron size={12} open={expanded()} /></span></Show>
+                </span>}</For></span>
+              </span>
+            </Show>
+          </button>
+        </Show>
+        <Show when={(mobileThought() && props.finished) || expanded()}>
+          <div class="ht-process-items"><HtmlItems items={items() ?? []} inlineThought={mobileThought()} live={live()} threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} /></div>
         </Show>
       </div>
     </Show>;
   }}</For>;
 }
 
-function HtmlItems(props: DetailProps & { items: Item[] }) {
+function HtmlItems(props: DetailProps & { items: Item[]; inlineThought?: boolean; live?: boolean }) {
   // Key by ID, with a separate accessor per row: a streaming sibling must not invalidate every tool icon.
-  return <For each={props.items} keyed={item => item.id}>{item => <HtmlItem item={item()} active={false}
+  return <For each={props.items} keyed={item => item.id}>{item => <HtmlItem item={item()} inlineThought={props.inlineThought}
+    active={!!props.inlineThought && !!props.live && item().type === "thought" && item().id === props.items.at(-1)?.id}
     threadId={props.threadId} onBrowseDetail={props.onBrowseDetail} onFileMenu={props.onFileMenu} />}</For>;
 }
 
@@ -336,7 +352,7 @@ function systemNoticeKind(item: Item, text: string): "quota" | "notice" | undefi
   return undefined;
 }
 
-function HtmlItem(props: DetailProps & { item: Item; active: boolean }) {
+function HtmlItem(props: DetailProps & { item: Item; active: boolean; inlineThought?: boolean }) {
   const text = () => "text" in props.item ? props.item.text : "";
   const noticeKind = () => systemNoticeKind(props.item, text());
   const thoughtKey = () => `thought-${props.item.id}`;
@@ -348,11 +364,13 @@ function HtmlItem(props: DetailProps & { item: Item; active: boolean }) {
     <Match when={props.item.type === "thought" && !!text().trim() && text().trim() !== "None"}>
       <div class="ht-thought" data-item-id={props.item.id}>
         <Show when={text() !== "思考中…"} fallback={<div class="ht-thinking" role="status">● 思考中…</div>}>
-          <button type="button" class="ht-fold ht-thought-fold" aria-expanded={thoughtOpen() ? "true" : "false"}
-            onClick={() => { props.onBrowseDetail?.(); toggleExpanded(thoughtKey(), !thoughtOpen(), props.threadId); }}>
-            <IconChevron size={12} open={thoughtOpen()} /><span>思考过程</span>
-          </button>
-          <Show when={thoughtOpen()}><div class={["ht-thought-body", { "ht-large-markdown": text().length > 32_768 }]}><Markdown text={text()} markFiles live={props.active} virtual /></div></Show>
+          <Show when={!props.inlineThought}>
+            <button type="button" class="ht-fold ht-thought-fold" aria-expanded={thoughtOpen() ? "true" : "false"}
+              onClick={() => { props.onBrowseDetail?.(); toggleExpanded(thoughtKey(), !thoughtOpen(), props.threadId); }}>
+              <IconChevron size={12} open={thoughtOpen()} /><span>思考过程</span>
+            </button>
+          </Show>
+          <Show when={props.inlineThought || thoughtOpen()}><div class={["ht-thought-body", { "ht-large-markdown": text().length > 32_768 }]}><Markdown text={text()} markFiles live={props.active} virtual /></div></Show>
         </Show>
       </div>
     </Match>
