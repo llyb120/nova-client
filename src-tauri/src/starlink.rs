@@ -66,6 +66,7 @@ const LOCAL_ONLY_COMMANDS: &[&str] = &[
     "starlink_connect",
     "starlink_disconnect",
     "starlink_set_host_enabled",
+    "starlink_pairing_code",
     "starlink_subscribe",
     "starlink_unsubscribe",
     "starlink_emit",
@@ -851,6 +852,7 @@ impl RetiredChannels {
 
 pub struct StarlinkHost {
     conn: Mutex<Option<HostConn>>,
+    pairing: Mutex<Option<String>>,
     notify: tokio::sync::Notify,
     batch_notify: tokio::sync::Notify,
     relay_binary: AtomicBool,
@@ -869,6 +871,7 @@ impl StarlinkHost {
     fn new() -> Self {
         Self {
             conn: Mutex::new(None),
+            pairing: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
             batch_notify: tokio::sync::Notify::new(),
             relay_binary: AtomicBool::new(false),
@@ -883,7 +886,16 @@ impl StarlinkHost {
         }
     }
 
+    // Survive transport retries, never share credentials with the team roster or another Host run.
+    fn pairing_code(&self) -> String {
+        self.pairing.lock().unwrap()
+            .get_or_insert_with(|| format!("sl1_{}", uuid::Uuid::new_v4().simple())).clone()
+    }
+
     pub fn notify_config_changed(&self) {
+        self.pairing.lock().unwrap().take();
+        // Block late callbacks immediately, even before the socket task observes Notify.
+        self.conn.lock().unwrap().take();
         self.notify.notify_one();
     }
 
@@ -1262,7 +1274,16 @@ impl StarlinkHost {
     }
 
     async fn run(self: &Arc<Self>, app: &AppHandle, server: &str, token: &str, name: &str) -> Result<(), String> {
-        let socket = open_socket(
+        let pairing = self.pairing_code();
+        if crate::server::is_headless() {
+            // Headless users have no QR dialog. Keep the code out of logs and settings events.
+            let state = app.state::<crate::AppState>();
+            let dir = &state.config_dir;
+            let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+            writeln!(file, "{pairing}").map_err(|e| e.to_string())?;
+            file.persist(dir.join("starlink-pairing")).map_err(|e| e.to_string())?;
+        }
+        let handshake = open_socket(
             server,
             token,
             "/v2/starlink/host",
@@ -1273,14 +1294,23 @@ impl StarlinkHost {
                     app.state::<crate::AppState>().relay.device_id().to_string(),
                 ),
                 ("X-Relay-Version", starlink_host_version(app)),
+                ("X-Starlink-Pairing", pairing),
             ],
-        )
-        .await?;
+        );
+        let socket = tokio::select! {
+            biased;
+            _ = self.notify.notified() => return Ok(()),
+            result = handshake => result?,
+        };
         let (high_tx, mut high_rx) = mpsc::unbounded_channel::<HostOutMsg>();
         let (low_tx, mut low_rx) = mpsc::unbounded_channel::<HostOutMsg>();
         self.relay_binary.store(false, Ordering::Relaxed);
         *self.conn.lock().unwrap() = Some(HostConn { high_tx, low_tx });
-        let result = self.socket_loop(app, socket, &mut high_rx, &mut low_rx).await;
+        let result = tokio::select! {
+            biased;
+            _ = self.notify.notified() => Ok(()),
+            result = self.socket_loop(app, socket, &mut high_rx, &mut low_rx) => result,
+        };
         *self.conn.lock().unwrap() = None;
         self.relay_binary.store(false, Ordering::Relaxed);
         self.clients.lock().unwrap().clear();
@@ -1314,14 +1344,13 @@ impl StarlinkHost {
         low_rx: &mut mpsc::UnboundedReceiver<HostOutMsg>,
     ) -> Result<(), String> {
         let (mut sink, mut stream) = socket.split();
+        let mut paired_relay = false;
         let mut batch_armed = false;
         let batch_timer = tokio::time::sleep(CHANNEL_BATCH_WINDOW);
         tokio::pin!(batch_timer);
         loop {
             tokio::select! {
                 biased;
-                // 开关/token/地址变更时立刻打断：无论握手是否完成都要能立刻断开。
-                _ = self.notify.notified() => return Ok(()),
                 message = stream.next() => {
                     let message = message.ok_or("Starlink 连接已关闭")?.map_err(|error| error.to_string())?;
                     match message {
@@ -1332,6 +1361,16 @@ impl StarlinkHost {
                             let decoded = decode_ws_envelope(message)?;
                             let frame = decoded.frame;
                             let binary = decoded.binary;
+                            if !paired_relay {
+                                if frame["op"] != "host.ready" || frame["pairing"] != true {
+                                    return Err("中转站不支持独立配对码，请升级中转站".into());
+                                }
+                                paired_relay = true;
+                            }
+                            if matches!(frame["op"].as_str(), Some("invoke" | "subscribe" | "unsubscribe" | "emit" | "asset")) {
+                                let Some(id) = frame["clientId"].as_str() else { continue };
+                                if !self.clients.lock().unwrap().contains_key(id) { continue; }
+                            }
                             match frame.get("op").and_then(Value::as_str).unwrap_or_default() {
                                 "host.ready" => {
                                     let name = frame.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -1810,6 +1849,7 @@ async fn open_socket(
         return Err("请先填写中转站地址".into());
     }
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -1835,7 +1875,7 @@ fn map_handshake_error(error: String) -> String {
         .and_then(|rest| rest.trim().parse::<u16>().ok())
     {
         return match status {
-            401 => "目标机 token 无效或未授权".to_string(),
+            401 => "凭据无效或配对已撤销".to_string(),
             503 => "目标机不在线或未开启 Starlink".to_string(),
             404 | 405 | 426 | 501 => "中转站未提供 Starlink 端点，请升级中转站".to_string(),
             other => format!("连接 Starlink 失败：HTTP {other}"),
@@ -2251,6 +2291,9 @@ pub fn start_host(app: AppHandle) {
         let mut attempt = 0usize;
         loop {
             let Some((server, token, name)) = host_config(&app) else {
+                if crate::server::is_headless() {
+                    let _ = std::fs::remove_file(app.state::<crate::AppState>().config_dir.join("starlink-pairing"));
+                }
                 state.set_connected(&app, false, "");
                 {
                     let mut status = state.status.lock().unwrap();
@@ -2261,7 +2304,10 @@ pub fn start_host(app: AppHandle) {
                 continue;
             };
             match state.run(&app, &server, &token, &name).await {
-                Ok(()) => attempt = 0,
+                Ok(()) => {
+                    attempt = 0;
+                    continue;
+                }
                 Err(error) => {
                     state.set_error(&app, error);
                     attempt += 1;
@@ -2289,7 +2335,7 @@ pub async fn starlink_connect(app: AppHandle, server: String, token: String) -> 
         return Err("请先填写 Starlink 中转站地址".into());
     }
     if token.is_empty() {
-        return Err("请先填写目标机的团队 Token".into());
+        return Err("请先填写目标机的 Starlink 配对码".into());
     }
     let client = app.state::<StarlinkState>().client.clone();
     let status = client.connect(&app, server.clone(), token).await?;
@@ -2327,6 +2373,17 @@ pub fn starlink_disconnect(app: AppHandle) -> StarlinkStatus {
 }
 
 #[tauri::command]
+pub fn starlink_pairing_code(app: AppHandle) -> Result<String, String> {
+    let state = app.state::<StarlinkState>();
+    let status = state.host.status(&app);
+    if !status.enabled || !status.connected || state.client.is_active() {
+        return Err("请先开启本机 Starlink 服务并等待就绪".into());
+    }
+    let code = state.host.pairing.lock().unwrap().clone();
+    code.ok_or_else(|| "配对码已失效".into())
+}
+
+#[tauri::command]
 pub fn starlink_set_host_enabled(app: AppHandle, enabled: bool) -> Result<StarlinkStatus, String> {
     let state = app.state::<StarlinkState>();
     {
@@ -2341,12 +2398,12 @@ pub fn starlink_set_host_enabled(app: AppHandle, enabled: bool) -> Result<Starli
                 Some(settings.clone())
             }
         };
-        // 本机 state.settings 与前端保持同步：开关属于 settings 的一部分。
         if let Some(updated) = changed {
+            state.host.notify_config_changed();
+            app_state.relay.restart();
             let _ = app.emit("settings:changed", &updated);
         }
     }
-    state.host.notify_config_changed();
     Ok(state.client.status(&app))
 }
 
@@ -2604,6 +2661,7 @@ mod tests {
     fn local_only_commands_stay_on_the_frontend_machine() {
         for cmd in [
             "starlink_status",
+            "starlink_pairing_code",
             "start_window_drag",
             "clipboard_image",
             "read_local_attachment",
@@ -2654,7 +2712,7 @@ mod tests {
 
     #[test]
     fn handshake_errors_are_explained() {
-        assert_eq!(map_handshake_error("WS 握手返回 HTTP 401".into()), "目标机 token 无效或未授权");
+        assert_eq!(map_handshake_error("WS 握手返回 HTTP 401".into()), "凭据无效或配对已撤销");
         assert_eq!(map_handshake_error("WS 握手返回 HTTP 503".into()), "目标机不在线或未开启 Starlink");
     }
 
@@ -2728,6 +2786,23 @@ mod tests {
         let (out, enc) = maybe_gzip_asset("image/png", png.clone());
         assert_eq!(enc, "");
         assert_eq!(out, png);
+    }
+
+    #[test]
+    fn disabling_host_drops_both_output_lanes_before_late_callbacks() {
+        let host = StarlinkHost::new();
+        let (high_tx, mut high_rx) = mpsc::unbounded_channel();
+        let (low_tx, mut low_rx) = mpsc::unbounded_channel();
+        *host.conn.lock().unwrap() = Some(HostConn { high_tx, low_tx });
+        let code = host.pairing_code();
+        assert_eq!(code, host.pairing_code());
+        assert_eq!(code.len(), 36);
+        host.notify_config_changed();
+        assert_ne!(code, host.pairing_code());
+        assert!(!host.send("old", json!({"op":"event"})));
+        assert!(!host.send_low_msg(None, HostOutMsg::Json(json!({"op":"web.asset.res"}))));
+        assert!(high_rx.try_recv().is_err());
+        assert!(low_rx.try_recv().is_err());
     }
 
     #[test]

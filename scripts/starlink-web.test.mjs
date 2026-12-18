@@ -327,6 +327,7 @@ test("pure-relay server relays frontend via Host web.asset with (version, path) 
       "/v2/starlink/host",
       {
         Authorization: "Bearer pure-relay-tok",
+        "X-Starlink-Pairing": "sl1_0123456789abcdef0123456789abcdef",
         "X-Relay-Version": version,
         "X-Relay-Name-Encoded": encodeURIComponent("Office-PC"),
       },
@@ -397,11 +398,11 @@ test("pure-relay server relays frontend via Host web.asset with (version, path) 
     });
 
     // 3) 手机扫码 `/starlink/?token=...` -> 302 相对重定向 ./ 去 token + 种 HttpOnly Cookie。
-    const qrRes = await fetch(`${origin}/starlink/?token=pure-relay-tok`, { redirect: "manual" });
+    const qrRes = await fetch(`${origin}/starlink/?token=sl1_0123456789abcdef0123456789abcdef`, { redirect: "manual" });
     assert.equal(qrRes.status, 302);
     assert.equal(qrRes.headers.get("location"), "./");
     const setCookie = qrRes.headers.get("set-cookie") || "";
-    assert.match(setCookie, /starlink_token=pure-relay-tok/);
+    assert.match(setCookie, /starlink_token=sl1_0123456789abcdef0123456789abcdef/);
     assert.match(setCookie, /HttpOnly/i);
     const cookieHeader = setCookie.split(";")[0];
 
@@ -447,7 +448,7 @@ test("pure-relay server relays frontend via Host web.asset with (version, path) 
     assert.equal(receivedFrames[0]?.op, "ready");
     assert.equal(receivedFrames[0]?.hostName, "Office-PC");
     assert.equal(receivedFrames[0]?.hostVersion, "0.1.807");
-    assert.equal(receivedFrames[0]?.targetId, crypto.createHash("sha256").update("pure-relay-tok").digest("hex").slice(0, 16));
+    assert.equal(receivedFrames[0]?.targetId, crypto.createHash("sha256").update("sl1_0123456789abcdef0123456789abcdef").digest("hex").slice(0, 16));
 
     clientConn.ws.send({ op: "invoke", id: 1, cmd: "ping_host", payload: {} });
     await new Promise((r) => setTimeout(r, 30));

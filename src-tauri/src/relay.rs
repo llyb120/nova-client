@@ -184,7 +184,8 @@ pub struct RelayManager {
     /// guest 侧：每个漫游会话最近一次主动请求重同步的时间，做节流避免缺口风暴。
     last_resync: StdMutex<HashMap<String, Instant>>,
     /// 顺序发送队列：所有出站消息走单一 worker，保证 host->guest 的流式增量按序到达
-    out_tx: StdMutex<Option<mpsc::UnboundedSender<(String, String, Value)>>>,
+    generation: tokio::sync::watch::Sender<u64>,
+    out_tx: StdMutex<Option<mpsc::UnboundedSender<(u64, (String, String, Value))>>>,
     loop_handle: StdMutex<Option<JoinHandle<()>>>,
 }
 
@@ -228,6 +229,7 @@ impl RelayManager {
             out_seq: StdMutex::new(HashMap::new()),
             in_seq: StdMutex::new(HashMap::new()),
             last_resync: StdMutex::new(HashMap::new()),
+            generation: tokio::sync::watch::channel(0).0,
             out_tx: StdMutex::new(Some(out_tx)),
             loop_handle: StdMutex::new(None),
         });
@@ -238,7 +240,15 @@ impl RelayManager {
         tauri::async_runtime::spawn(async move {
             let mut rx = out_rx;
             let mut last_flush: Option<Instant> = None;
-            while let Some(first) = rx.recv().await {
+            let mut deferred = None;
+            loop {
+                let next = match deferred.take() {
+                    Some(item) => Some(item),
+                    None => rx.recv().await,
+                };
+                let Some((epoch, first)) = next else { break };
+                let mut changed = worker.generation.subscribe();
+                if *changed.borrow() != epoch { continue; }
                 // 流式窗口：空闲后的第一条立即发（首字零延迟），之后两次发送至少间隔 OUT_WINDOW，
                 // 窗口内的增量积压后合批；非 roaming.update（提示词/控制消息）不等待。
                 if first.1 == "roaming.update" {
@@ -250,7 +260,11 @@ impl RelayManager {
                 let mut batch = vec![first];
                 while batch.len() < 512 {
                     match rx.try_recv() {
-                        Ok(m) => batch.push(m),
+                        Ok((generation, m)) if generation == epoch => batch.push(m),
+                        Ok(next) => {
+                            deferred = Some(next);
+                            break;
+                        }
                         Err(_) => break,
                     }
                 }
@@ -258,7 +272,11 @@ impl RelayManager {
                     // 在最终合并后的出站消息上分配每会话单调序号：roaming.update 自增，
                     // roaming.snapshot 标记当前序号作为基准（guest 收到快照后从此续号）。
                     worker.assign_out_seq(&kind, &mut data);
-                    worker.send_with_retry(&to, &kind, data).await;
+                    tokio::select! {
+                        biased;
+                        _ = changed.changed() => break,
+                        _ = worker.send_with_retry(&to, &kind, data) => {}
+                    }
                 }
             }
         });
@@ -276,7 +294,10 @@ impl RelayManager {
     /// 把一条出站消息放进顺序队列
     fn enqueue(&self, to: String, kind: &str, data: Value) {
         if let Some(tx) = self.out_tx.lock().unwrap().as_ref() {
-            let _ = tx.send((to, kind.to_string(), data));
+            let epoch = *self.generation.borrow();
+            if self.enabled() {
+                let _ = tx.send((epoch, (to, kind.to_string(), data)));
+            }
         }
     }
 
@@ -284,8 +305,8 @@ impl RelayManager {
         let state = self.app.state::<AppState>();
         let s = state.settings.lock().unwrap();
         let token = s.relay_token.trim().to_string();
-        // token 是总开关：填了 token 就启用；server 留空回退到默认地址。
-        if token.is_empty() {
+        // A stored team token alone must never start presence, folder uploads or retries.
+        if !s.starlink_host_enabled || token.is_empty() {
             return None;
         }
         let server = resolve_relay_server(&s.relay_server);
@@ -341,11 +362,15 @@ impl RelayManager {
 
     /// 启动/重启连接（设置变化或首启时调用）
     pub fn restart(self: &Arc<Self>) {
+        self.generation.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        self.clear_v2();
+        self.v2_ready.notify_waiters();
         if let Some(h) = self.loop_handle.lock().unwrap().take() {
             h.abort();
         }
         self.set_connected(false);
         self.emit_status();
+        if !self.enabled() { return; }
         let me = self.clone();
         let handle = tauri::async_runtime::spawn(async move {
             me.run_loop().await;
@@ -426,7 +451,7 @@ impl RelayManager {
             .header("X-Relay-Version", self.app.package_info().version.to_string())
             .header("Accept", "text/event-stream")
             .header("Accept-Encoding", "identity")
-            .header("X-Nova-SSE-Topics", "relay,remote")
+            .header("X-Nova-SSE-Topics", "relay")
             // 大事件逐条 gzip+base64，避免整条 SSE gzip 被反向代理缓冲。
             .header("X-Nova-SSE-Encoding", "gzip-base64")
             .header("Cache-Control", "no-cache");
@@ -490,11 +515,6 @@ impl RelayManager {
     }
 
     fn on_v2_frame(&self, frame: Value) {
-        // WS 和兼容主 SSE 共用远控事件；command id/revision 去重保护传输切换窗口。
-        if matches!(frame["op"].as_str(), Some("device" | "remote.device")) {
-            crate::remote::publish_main_sse(frame);
-            return;
-        }
         match frame["op"].as_str().unwrap_or_default() {
             "ready" => {
                 if let Some(last_seq) = frame["lastSeq"].as_i64() {
@@ -543,7 +563,6 @@ impl RelayManager {
                 *self.peers.lock().unwrap() = peers.clone();
                 let _ = self.app.emit(EV_RELAY_PEERS, peers);
             }
-            "remote.device" => crate::remote::publish_main_sse(env.data),
             "share" => self.on_share(&env),
             // 服务端（或另一台机器）广播 skill 变更：静默重同步，斜杠候选由前端事件刷新。
             "skills.changed" | "team_skills.changed" => {
@@ -663,6 +682,7 @@ impl RelayManager {
         kind: &str,
         data: Value,
     ) -> Result<Value, String> {
+        if !self.enabled() { return Err("中转连接未启用".into()); }
         self.wait_v2_ready().await?;
         self.send_v2(message_id, to, kind, data).await
     }
@@ -921,6 +941,7 @@ impl RelayManager {
 
     /// 上报本机「允许漫游」的目录列表
     pub fn publish_folders(&self) {
+        let mut changed = self.generation.subscribe();
         let Some((server, token, name)) = self.cfg() else {
             return;
         };
@@ -960,7 +981,7 @@ impl RelayManager {
             return;
         };
         tauri::async_runtime::spawn(async move {
-            let _ = http
+            let upload = http
                 .post(format!("{server}/v2/folders"))
                 .header("Authorization", format!("Bearer {token}"))
                 .header("X-Relay-Name-Encoded", urlencode(&name))
@@ -970,8 +991,12 @@ impl RelayManager {
                 .header("Content-Encoding", "gzip")
                 .body(body)
                 .timeout(Duration::from_secs(15))
-                .send()
-                .await;
+                .send();
+            tokio::select! {
+                biased;
+                _ = changed.changed() => {},
+                _ = upload => {},
+            }
         });
     }
 

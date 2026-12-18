@@ -373,8 +373,8 @@ function injectMetaTags(html, tags) {
 
 function renderLoginShell({ error = "", offline = false } = {}) {
   const subtitle = offline
-    ? "目标桌面端 Nova 当前不在线或未开启 Starlink 服务。确认桌面端在线后点击重试，或更换 Token。"
-    : "输入目标电脑 Nova「设置 → 团队 / Starlink」中的团队 Token，即可免部署直接中转进入桌面端界面。";
+    ? "目标桌面端 Nova 当前不在线或未开启 Starlink 服务。确认桌面端在线后点击重试，或更换配对码。"
+    : "输入目标电脑 Nova「设置 → Starlink → 手机扫码接入」中的配对码，即可免部署直接中转进入桌面端界面。";
   const banner = error
     ? `<p class="err">${escapeHtml(error)}</p>`
     : "";
@@ -411,8 +411,8 @@ function renderLoginShell({ error = "", offline = false } = {}) {
     ${banner}
     ${retryBtn}
     <form method="POST" action="./login">
-      <input type="password" name="token" placeholder="粘贴目标机团队 Token" autocomplete="current-password" required />
-      <button class="btn" type="submit">${offline ? "切换 Token 连接" : "连接目标机"}</button>
+      <input type="password" name="token" placeholder="粘贴目标机Starlink 配对码" autocomplete="current-password" required />
+      <button class="btn" type="submit">${offline ? "使用其他配对码" : "连接目标机"}</button>
     </form>
   </main>
   <script>
@@ -617,7 +617,7 @@ export function createStarlinkRelayServer(options = {}) {
         }
         if (!token) {
           res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-          res.end(renderLoginShell({ error: "请输入有效的团队 Token" }));
+          res.end(renderLoginShell({ error: "请输入有效的Starlink 配对码" }));
           return;
         }
         const cookie = formatAuthCookie(token, secure, false);
@@ -741,8 +741,9 @@ export function createStarlinkRelayServer(options = {}) {
 
     // 1) 桌面端 Host 接入：/v2/starlink/host
     if (parsedReq.pathname === "/v2/starlink/host") {
-      const token = extractBearerToken(req.headers.authorization);
-      if (!token || token !== options.hostToken || req.headers.origin) {
+      const owner = extractBearerToken(req.headers.authorization);
+      const token = String(req.headers["x-starlink-pairing"] || "");
+      if (!/^sl1_[0-9a-f]{32}$/.test(token) || token === owner || owner !== options.hostToken || req.headers.origin) {
         rejectWsUpgradeWithClose(socket, wsKey, 401, "缺少 Host Token");
         return;
       }
@@ -754,7 +755,8 @@ export function createStarlinkRelayServer(options = {}) {
       const version = String(req.headers["x-relay-version"] || "dev").trim() || "dev";
 
       // 同 token 新 Host 上线时平滑替换旧连接。
-      const prev = hosts.get(token);
+      const prev = hosts.values().next().value;
+      if (prev) hosts.delete(prev.token);
       if (prev) {
         for (const [, pending] of prev.pendingWebAssets) {
           clearTimeout(pending.timer);
@@ -824,7 +826,7 @@ export function createStarlinkRelayServer(options = {}) {
         },
       });
       hosts.set(token, host);
-      host.ws.send({ op: "host.ready", name: host.name });
+      host.ws.send({ op: "host.ready", name: host.name, pairing: true });
       return;
     }
 
@@ -992,7 +994,7 @@ export function createStarlinkWebServer(options = {}) {
     }
 
     if (!token) {
-      rejectWsUpgradeWithClose(clientSocket, wsKey, 401, "缺少目标机团队 Token");
+      rejectWsUpgradeWithClose(clientSocket, wsKey, 401, "缺少目标机Starlink 配对码");
       return;
     }
     if (!upstreamUrl) {

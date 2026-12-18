@@ -63,4 +63,9 @@ if (new URLSearchParams(window.location.search).get("meteor") === "1") {
   // HomeView reads lastUsed when constructed, before App.onSettled/initStore.
   await migrateLocalModelSelections();
   render(() => <Errored fallback={error => <SolidErrorDialog error={error} />}><App /></Errored>, document.getElementById("root")!);
+  if (webMode) {
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      void import("./themeEffects").then(({ startEffects }) => startEffects(true));
+    }));
+  }
 }

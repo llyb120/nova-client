@@ -90,7 +90,7 @@ export function OnboardingWizard(props: {
 
       setStatusText("校验通过，正在拉取服务端模型…");
       // 后端 server-support 预设从磁盘上的 settings.json 读取中转地址与 token，需先落盘；
-      // 保持 simpleMode 与 remoteControlEnabled 为原值，直到模型拉取和校验全部成功再一起提交。
+      // 保持 simpleMode 为原值，直到模型拉取和校验全部成功再一起提交。
       const preSettings: Settings = {
         ...snapshot(base),
         relayServer: server,
@@ -107,11 +107,10 @@ export function OnboardingWizard(props: {
       const lyraOpts = await api.getModelOptions("lyra", true).catch(() => null);
       const selected = selectServerSceneModels(providerId, fetchedModels);
 
-      setStatusText("正在自动配置场景模型并开启远程控制…");
+      setStatusText("正在自动配置场景模型…");
       const finalSettings: Settings = {
         ...preSettings,
         simpleMode: true,
-        remoteControlEnabled: true,
         sceneModels: {
           lightweight: [selected.lightweight],
           coding: [selected.coding],
@@ -218,7 +217,6 @@ export function OnboardingWizard(props: {
                 <p class="onboarding-mode-sub">面向普通用户 · 填写地址和 Token 即可开箱使用</p>
                 <ul class="onboarding-mode-list">
                   <li>自动连接团队中转站并配置服务端模型</li>
-                  <li>自动开启远程控制</li>
                   <li>简化界面：无需选择模型与项目，会话按时间展示</li>
                 </ul>
               </button>
@@ -243,7 +241,7 @@ export function OnboardingWizard(props: {
 
           <Show when={props.step === "simple"}>
             <p class="settings-group-desc">
-              请填写团队管理员提供的中转服务地址和个人 Token。校验通过后会自动拉取服务端模型、开启远程控制并启用简易模式。
+              请填写团队管理员提供的中转服务地址和个人 Token。校验通过后会自动拉取服务端模型并启用简易模式。
             </p>
             <label class="field">
               <span class="field-label">中转服务地址（URL）</span>
@@ -291,7 +289,7 @@ export function OnboardingWizard(props: {
           <Show when={props.step === "chrome"}>
             <div class="onboarding-summary">
               <div>✓ 已启用简易模式（会话按时间展示）</div>
-              <div>✓ 已连接团队中转站并自动开启远程控制</div>
+              <div>✓ 已连接团队中转站</div>
               <div>✓ 已自动配置场景模型：{configuredModelName() || "服务端默认模型"}</div>
             </div>
             <div class="onboarding-chrome-box">

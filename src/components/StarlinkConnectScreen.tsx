@@ -48,7 +48,7 @@ export function StarlinkConnectScreen(props: { onConnected: () => void }) {
       return;
     }
     if (!cleanToken) {
-      setError("请先填写目标机的团队 Token");
+      setError("请先填写目标机的Starlink 配对码");
       return;
     }
     setBusy(true);
@@ -109,14 +109,14 @@ export function StarlinkConnectScreen(props: { onConnected: () => void }) {
           </label>
 
           <label class="sl-connect-field">
-            <span class="sl-connect-label">目标机团队 Token</span>
+            <span class="sl-connect-label">目标机Starlink 配对码</span>
             <div class="sl-connect-token-row">
               <input
                 type={showToken() ? "text" : "password"}
                 class="sl-connect-input"
                 value={token()}
                 onInput={(e) => setToken(e.currentTarget.value)}
-                placeholder="目标机「设置 → 团队」里的身份 token"
+                placeholder="目标机「Starlink → 手机扫码接入」中的配对码"
                 autocomplete="off"
                 autocapitalize="off"
                 spellcheck={false}

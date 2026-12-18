@@ -1,6 +1,7 @@
+import { effectsReady } from "../themeEffects";
 import { isWebStarlinkMode } from "../starlink/env";
 import { message } from "@tauri-apps/plugin-dialog";
-import { createEffect, createMemo, createSignal, deep, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, deep, For, lazy, Loading, onCleanup, onSettled, Show, untrack } from "solid-js";
 
 import { api } from "../ipc";
 import { latestFireStage } from "../threadDisplay";
@@ -70,8 +71,8 @@ import { fitSlashMenuHeight } from "./slashMenuLayout";
 import { getSlashSuggestions, type SlashSuggestion } from "./slashSuggestions";
 import { TypewriterText } from "./TypewriterText";
 
-import FateHome from "./fate/FateHome";
-import Shinjuku from "./shinjuku/Shinjuku";
+const FateHome = lazy(() => import("./fate/FateHome"));
+const Shinjuku = lazy(() => import("./shinjuku/Shinjuku"));
 
 const LAST_NEW_THREAD_PROJECT_KEY = "fd:lastNewThreadProject";
 const AUTO_MODE_KEY = "fd:newThreadAutoMode";
@@ -959,16 +960,16 @@ export function HomeView() {
   return (
     <main class="home">
       <Show when={state.theme === "ink-dark"}><StarAtlasView /></Show>
-      <Show when={isSteinsTheme(state.theme)}><SteinsArt /></Show>
-      <Show when={isFateTheme(state.theme)}><FateHome hasRecent={recent().length > 0} /></Show>
+      <Show when={effectsReady() && isSteinsTheme(state.theme)}><SteinsArt /></Show>
+      <Show when={effectsReady() && isFateTheme(state.theme)}><Loading><FateHome hasRecent={recent().length > 0} /></Loading></Show>
       <div class="home-center">
-        <Show when={state.theme === "shinjuku"}>
-          <Shinjuku
+        <Show when={effectsReady() && state.theme === "shinjuku"}>
+          <Loading><Shinjuku
             agentKind={terminalPreset()?.mode ?? agentKind()}
             model={terminalPreset()?.model ?? model()}
             peer={effectiveRoaming() ? roamPeerToken() : undefined}
             automatic={auto()}
-          />
+          /></Loading>
         </Show>
         <Show when={state.theme === "ink-dark"}><StarAtlasIntro /></Show>
         <Show when={state.theme !== "ink-dark" && !isFateTheme(state.theme) && state.theme !== "shinjuku"}>

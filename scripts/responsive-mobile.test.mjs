@@ -209,13 +209,18 @@ const calls = [];
 let assetRequested = 0;
 let webAssetRequested = 0;
 
-const relayServer = createStarlinkRelayServer({ hostToken: "mobile-test-token" });
-await new Promise((resolve) => relayServer.listen(0, "127.0.0.1", resolve));
-const relayPort = relayServer.address().port;
+// Optional loopback Go relay with a dedicated test account.
+const relayServer = process.env.TEST_RELAY_PORT ? null : createStarlinkRelayServer({ hostToken: "mobile-test-token" });
+if (relayServer) await new Promise((resolve) => relayServer.listen(0, "127.0.0.1", resolve));
+const relayPort = relayServer?.address().port ?? Number(process.env.TEST_RELAY_PORT);
+const resources = [];
+const pairingCode = "sl1_" + crypto.randomBytes(16).toString("hex");
+const buildVersion = "mobile-" + Date.now();
+const clients = new Set();
 const baseUrl = `http://127.0.0.1:${relayPort}`;
 
 // 模拟桌面端 Nova Host 接入纯中转站 `/v2/starlink/host`。
-const hostSocket = await new Promise((resolve, reject) => {
+const connectHost = () => new Promise((resolve, reject) => {
   const socket = net.connect({ host: "127.0.0.1", port: relayPort });
   const wsKey = crypto.randomBytes(16).toString("base64");
   let headerBuf = Buffer.alloc(0);
@@ -229,7 +234,8 @@ const hostSocket = await new Promise((resolve, reject) => {
       `Sec-WebSocket-Key: ${wsKey}`,
       `Sec-WebSocket-Version: 13`,
       `Authorization: Bearer mobile-test-token`,
-      `X-Relay-Version: 0.1.807`,
+      `X-Starlink-Pairing: ${pairingCode}`,
+      `X-Relay-Version: ${buildVersion}`,
       `X-Relay-Name-Encoded: ${encodeURIComponent("Office-PC")}`,
       "",
       "",
@@ -248,7 +254,9 @@ const hostSocket = await new Promise((resolve, reject) => {
           resolve(socket);
           return;
         }
+        if (frame.op === "client.open") clients.add(frame.clientId);
         if (frame.op === "web.asset") {
+          resources.push(frame.path);
           webAssetRequested += 1;
           const asset = readDistWebAsset(frame.path);
           if (asset) {
@@ -259,7 +267,7 @@ const hostSocket = await new Promise((resolve, reject) => {
               path: asset.path,
               mime: asset.mime,
               immutable: asset.immutable,
-              version: "0.1.807",
+              version: buildVersion,
               dataBase64: asset.bytes.toString("base64"),
             });
           } else {
@@ -311,6 +319,7 @@ const hostSocket = await new Promise((resolve, reject) => {
   socket.on("data", onData);
 });
 
+let hostSocket = await connectHost();
 const browser = await chromium.launch({
   headless: true,
   executablePath: process.env.TEST_BROWSER || process.env.CHROME_BIN,
@@ -347,14 +356,26 @@ try {
   };
   try {
     // 从新文档扫码，避免同页 hash 导航跳过登录壳初始化。
+    await page.addInitScript(() => {
+      const order = window.novaMountOrder = [];
+      new MutationObserver(() => {
+        for (const selector of [".home-composer", ".sky-backdrop"]) {
+          if (document.querySelector(selector) && !order.includes(selector)) order.push(selector);
+        }
+      }).observe(document, {childList: true, subtree: true});
+    });
     await page.goto("about:blank");
-    await page.goto(`${baseUrl}/starlink/#token=mobile-test-token`, { waitUntil: "commit" });
+    await page.goto(`${baseUrl}/starlink/#token=${pairingCode}`, { waitUntil: "commit" });
     await page.locator(".mobile-bar").waitFor();
     await page.locator(".home-composer").waitFor();
     assert.equal(page.url(), baseUrl + "/starlink/");
     assert.ok(webAssetRequested > 1);
+    await page.waitForFunction(() => document.querySelector(".sky-backdrop")?.width >= innerWidth);
+    assert.deepEqual(await page.evaluate(() => window.novaMountOrder), [".home-composer", ".sky-backdrop"]);
+    assert.equal(resources.some(p => /(?:FateHome|Shinjuku)-.*js|\.webp$/i.test(p)), false);
+    console.log("PASS composer before sky, no inactive theme assets", resources.length);
     assert.ok((await context.cookies()).some(c => c.name === "starlink_token" && c.httpOnly));
-    assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("mobile-test-token")), false);
+    assert.equal(await page.evaluate(code => JSON.stringify(localStorage).includes(code), pairingCode), false);
     for (const width of [320, 390]) {
       await page.setViewportSize({ width, height: 844 });
       const send = await page.locator(".home-composer .composer-btn.send").boundingBox();
@@ -380,6 +401,20 @@ try {
     const actions = await page.locator(".ht-user-actions").first().boundingBox();
     assert.ok(actions && actions.x >= 0 && actions.x + actions.width <= 390);
     await snapshot("chat");
+    if (!relayServer) {
+      const prior = calls.length;
+      hostSocket.destroy();
+      await new Promise(resolve => setTimeout(resolve, 300));
+      hostSocket = await connectHost();
+      await page.waitForFunction(() => !document.body.innerText.includes("正在重连"));
+      for (let i = 0; i < 60 && !calls.slice(prior).some(([cmd]) => cmd === "report_activity"); i++) {
+        await page.waitForTimeout(100);
+      }
+      assert.equal(clients.size, 2);
+      assert.ok(calls.slice(prior).some(([cmd]) => cmd === "report_activity"));
+      assert.equal(await input.inputValue(), "保留草稿\n");
+      console.log("PASS Host restart with fresh client ID, activity recovery, retained draft");
+    }
     await page.getByRole("button", { name: "打开工作区", exact: true }).click();
     await page.locator(".global-right-dock .workspace-panel").waitFor();
     const workspace = page.locator(".global-right-dock .workspace-panel");
@@ -398,12 +433,34 @@ try {
     await page.locator(".settings-tab").getByText("Starlink", { exact: true }).click();
     await page.locator(".starlink-card.on").waitFor();
     await snapshot("settings");
+    if (!relayServer) {
+      await page.locator(".settings-tab").getByText("外观", { exact: true }).click();
+      await page.locator('.theme-series-card[data-series="shinjuku"]').click();
+      await page.locator('.sj-stage[data-phase="idle"], .sj-stage[data-phase="playing"]').first().waitFor({state:"attached"});
+      assert.ok(resources.some(p => /Shinjuku-.*js/.test(p)) && resources.some(p => p.endsWith(".webp")));
+      await page.locator('.theme-series-card[data-series="classic"]').click();
+      await page.locator(".sj-stage").waitFor({state:"detached"});
+      console.log("PASS switching to Shinjuku loads artwork and renders the stage on demand");
+    }
     await page.locator(".settings-modal > .modal-head button").click();
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.locator(".mobile-bar").waitFor({ state: "hidden" });
     await page.locator(".sidebar-rail").waitFor();
     assert.equal(await input.inputValue(), "保留草稿\n");
     await snapshot("wide");
+    if (!relayServer) {
+      await page.setViewportSize({width: 390, height: 844});
+      await page.getByRole("button", {name:"打开导航", exact:true}).click();
+      await page.locator('.rail-btn[aria-label="设置"]').click();
+      await page.locator(".settings-tab").getByText("Starlink", {exact:true}).click();
+      await page.getByRole("button", {name:"断开连接", exact:true}).click();
+      await page.locator('form[action="./login"]').waitFor();
+      assert.equal((await context.cookies()).some(c => c.name === "starlink_token"), false);
+      const after = calls.length;
+      await page.waitForTimeout(1500);
+      assert.equal(calls.length, after);
+      console.log("PASS logout stops calls and clears cookie");
+    }
     assert.deepEqual(pageErrors.filter(msg => !msg.startsWith("[console.error]")), []);
     console.log("PASS Starlink QR / mobile sessions / image / workspace / settings / wide-screen draft");
   } catch (error) {
@@ -415,6 +472,6 @@ try {
 } finally {
   await browser.close();
   hostSocket.destroy();
-  relayServer.closeAllConnections();
-  relayServer.close();
+  relayServer?.closeAllConnections();
+  relayServer?.close();
 }

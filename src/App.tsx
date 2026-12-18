@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, lazy, onSettled, Show, Loading } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { listen } from "@tauri-apps/api/event";
+import { effectsReady } from "./themeEffects";
 import { SkyBackdrop } from "./components/SkyBackdrop";
 import { ExclusiveChatMark } from "./components/ExclusiveChatMark";
 import { RoamRequestModal } from "./components/RoamRequestModal";
@@ -361,7 +362,7 @@ export default function App() {
       }}
     >
       {/* 全局星野：整扇窗口一张画布，压在应用层之下，暗色主题才出银河 */}
-      <SkyBackdrop atlas={state.view === "home" && !state.currentId} />
+      <Show when={effectsReady()}><SkyBackdrop atlas={state.view === "home" && !state.currentId} /></Show>
       <ExclusiveChatMark token={state.settings?.relayToken || ""} />
 
       <Show when={isWebStarlinkMode()}><WebDialogHost /></Show>

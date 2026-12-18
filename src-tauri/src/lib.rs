@@ -122,8 +122,6 @@ pub struct AppState {
     pub pending_prompt_restores: Mutex<HashSet<String>>,
     /// 仓库世界线的创建/恢复互斥；同一进程内禁止两个恢复事务交叉写文件。
     pub time_machine_lock: Mutex<()>,
-    /// 网页远控尚待处理的权限请求（requestKey -> 原始事件）。
-    pub remote_permissions: Mutex<HashMap<String, Value>>,
     /// 有会话运行时阻止系统因空闲自动休眠；最后一个会话结束后自动释放。
     pub sleep_inhibitor: sleep_inhibitor::SleepInhibitor,
 }
@@ -5149,12 +5147,13 @@ async fn apply_runtime_settings(
         let relay_endpoint_changed = s.relay_server != settings.relay_server
             || s.relay_token != settings.relay_token;
         let restart_relay = relay_endpoint_changed
+            || s.starlink_host_enabled != settings.starlink_host_enabled
             || s.relay_groups != settings.relay_groups;
         let headless = (s.headless_browser_enabled != settings.headless_browser_enabled)
             .then_some(settings.headless_browser_enabled);
         let simple_mode_changed = s.simple_mode != settings.simple_mode;
         let mcp_visibility_changed = s.show_automation_mcp_sessions != settings.show_automation_mcp_sessions;
-        let refresh_relay_models = !restart_lyra
+        let refresh_relay_models = settings.starlink_host_enabled && !restart_lyra
             && settings.lyra_enabled
             && (relay_endpoint_changed || (simple_mode_changed && settings.simple_mode));
         let automation_mcp_changed = s.automation_mcp_enabled != settings.automation_mcp_enabled
@@ -5169,7 +5168,7 @@ async fn apply_runtime_settings(
             || s.relay_server != settings.relay_server
             || s.relay_token != settings.relay_token
             || s.relay_groups != settings.relay_groups;
-        let team_skills_sync = settings.team_skills_enabled && !s.team_skills_enabled;
+        let team_skills_sync = settings.starlink_host_enabled && settings.team_skills_enabled && !s.team_skills_enabled;
         *s = settings;
         if persist {
             s.save(&state.config_dir);
@@ -5646,42 +5645,6 @@ fn register_roaming_forwarders(app: &tauri::AppHandle, relay: Arc<RelayManager>)
     });
 }
 
-/// 权限请求原本只存在于 WebView 的临时状态。Server 没有 WebView，因此在核心状态中保留
-/// 一份待审批事件，随远程快照同步给 Nova Web，并在审批完成后删除。
-fn register_remote_permission_capture(app: &tauri::AppHandle) {
-    let capture_app = app.clone();
-    app.listen(acp::EV_PERMISSION, move |event| {
-        let Ok(value) = serde_json::from_str::<Value>(event.payload()) else {
-            return;
-        };
-        let Some(key) = value["requestKey"].as_str().map(str::to_string) else {
-            return;
-        };
-        capture_app
-            .state::<AppState>()
-            .remote_permissions
-            .lock()
-            .unwrap()
-            .insert(key, value);
-    });
-
-    let resolve_app = app.clone();
-    app.listen(acp::EV_PERMISSION_RESOLVED, move |event| {
-        let Ok(value) = serde_json::from_str::<Value>(event.payload()) else {
-            return;
-        };
-        let Some(key) = value["requestKey"].as_str() else {
-            return;
-        };
-        resolve_app
-            .state::<AppState>()
-            .remote_permissions
-            .lock()
-            .unwrap()
-            .remove(key);
-    });
-}
-
 pub const fn nova_data_dir_name() -> &'static str {
     data_dir_name(cfg!(debug_assertions))
 }
@@ -5932,7 +5895,6 @@ pub fn run() {
                 backend_availability: Mutex::new(HashMap::new()),
                 pending_prompt_restores: Mutex::new(HashSet::new()),
                 time_machine_lock: Mutex::new(()),
-                remote_permissions: Mutex::new(HashMap::new()),
                 sleep_inhibitor: sleep_inhibitor::SleepInhibitor::new(),
             });
             automation_mcp.sync_from_settings(&initial_automation_settings);
@@ -6045,13 +6007,10 @@ pub fn run() {
             // 漫游 host：把本机被漫游会话的更新/轮次/权限事件转发给 guest
             register_experience_trails(app.handle());
             register_roaming_forwarders(app.handle(), relay.clone());
-            register_remote_permission_capture(app.handle());
             // 连接中转站（未配置 token 时内部直接返回）
             relay.restart();
             // Starlink 本机 host：开关打开且配了团队 token 时连中转站等远端接入。
             starlink::start_host(app.handle().clone());
-            // server 侧远程会话：空闲只做命令长轮询；运行中按全量 + 增量同步。
-            remote::start(app.handle().clone());
             layout::start(app.handle().clone());
             schedule::start(app.handle());
             orchestrator::start(app.handle());
@@ -6359,6 +6318,7 @@ pub fn run() {
             starlink::starlink_connect,
             starlink::starlink_disconnect,
             starlink::starlink_set_host_enabled,
+            starlink::starlink_pairing_code,
             starlink::starlink_subscribe,
             starlink::starlink_unsubscribe,
             starlink::starlink_emit,
