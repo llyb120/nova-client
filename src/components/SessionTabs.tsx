@@ -1,7 +1,6 @@
 import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { isMobileViewport } from "../responsive";
 import { api } from "../ipc";
 import {
   ALL_COLUMNS_SCOPE,
@@ -68,7 +67,6 @@ import {
   IconFolder,
   IconGitBranch,
   IconLayers,
-  IconMoreHorizontal,
   IconPanelRight,
   IconPencil,
   IconPin,
@@ -551,7 +549,7 @@ export function SessionTabs(props: SessionTabsProps) {
         e.target instanceof Element
           ? e.target
           : ((e.target as Node | null)?.parentElement ?? null);
-      if (ctxMenu() && !target?.closest(".tab-ctx-menu, .mobile-tab-menu")) {
+      if (ctxMenu() && !target?.closest(".tab-ctx-menu")) {
         setCtxMenu(null);
       }
       if (groupCtxMenu() && !target?.closest(".group-ctx-menu")) {
@@ -788,7 +786,7 @@ export function SessionTabs(props: SessionTabsProps) {
             role="tab"
             aria-selected={active() ? "true" : "false"}
             tabindex={active() ? 0 : -1}
-            draggable={!isMobileViewport() && !isRenaming() ? "true" : "false"}
+            draggable={!isRenaming() ? "true" : "false"}
             title={hoverTitle() ?? (t().title || "未命名会话")}
             onMouseEnter={() => setHoverTitle(buildTooltip())}
             onMouseDown={(e) => {
@@ -1131,7 +1129,7 @@ export function SessionTabs(props: SessionTabsProps) {
         <button
           type="button"
           class="chrome-tab-group-pill"
-          draggable={isMobileViewport() ? "false" : "true"}
+          draggable="true"
           aria-expanded={!collapsed() ? "true" : "false"}
           title={`${groupName} (${groupTabIds().length})\n${groupKey}\n${collapsed() ? "点击展开分组" : "点击折叠分组"} · 拖动可调整顺序或跨屏移动 · 右键更多操作`}
           onClick={() => toggleTabGroupCollapsed(groupKey)}
@@ -1285,17 +1283,6 @@ export function SessionTabs(props: SessionTabsProps) {
 
       {/* 留白拖动区：支持拖动与双击最大化窗口，也接受跨列拖拽落点 */}
       <div class="session-tabs-drag-fill" aria-hidden="true" />
-
-      {/* 触摸浏览器的长按不一定触发 contextmenu，提供同一套标签操作。 */}
-      <Show when={isMobileViewport() && props.focused && colActiveTabId()}>
-        {active => (
-          <button type="button" class="mobile-tab-menu" aria-label="当前标签操作"
-            aria-haspopup="menu" aria-expanded={ctxMenu() ? "true" : "false"}
-            onClick={e => ctxMenu() ? closePopovers() : openContextMenu(e, active())}>
-            <IconMoreHorizontal size={18} />
-          </button>
-        )}
-      </Show>
 
       {/* 全局快捷动作（仅最右分屏且全局右侧栏未展开时显示） */}
       <Show when={props.showGlobalTools}>

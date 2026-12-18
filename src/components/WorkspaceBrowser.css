@@ -253,25 +253,3 @@
   flex-direction: column;
   gap: 10px;
 }
-
-/* 工具按钮原先会把整条标签列表挤到只剩一个关闭键。 */
-:root[data-mobile] .workspace-panel .browser-tabbar {
-  flex-wrap: wrap;
-  justify-content: space-between;
-}
-:root[data-mobile] .browser-tab-list:not(:empty) { flex: 0 0 100%; }
-:root[data-mobile] .workspace-panel .browser-tabbar > button {
-  margin: 0;
-  padding-inline: 4px;
-  min-width: 32px;
-}
-:root[data-mobile] .browser-tab-wrap { max-width: 168px; }
-:root[data-mobile] .workspace-panel .browser-tab-wrap button { min-height: 36px; }
-:root[data-mobile] .workspace-panel .browser-tab-close { width: 34px; opacity: 1; }
-:root[data-mobile] .browser-controls {
-  max-height: min(45%, 220px);
-  overflow: auto;
-}
-:root[data-mobile] .browser-controls-row { flex-shrink: 0; }
-:root[data-mobile] .browser-controls .browser-text-input { height: 36px; font-size: 16px; }
-:root[data-mobile] .browser-controls-row > button { min-height: 36px; }

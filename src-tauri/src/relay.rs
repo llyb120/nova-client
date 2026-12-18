@@ -305,8 +305,8 @@ impl RelayManager {
         let state = self.app.state::<AppState>();
         let s = state.settings.lock().unwrap();
         let token = s.relay_token.trim().to_string();
-        // A stored team token alone must never start presence, folder uploads or retries.
-        if !s.starlink_host_enabled || token.is_empty() {
+        // token 是总开关：填了团队 token 就启用在线名单、分组与漫游同步，不依赖 Starlink 远控开关。
+        if token.is_empty() {
             return None;
         }
         let server = resolve_relay_server(&s.relay_server);

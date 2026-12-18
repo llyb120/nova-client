@@ -469,12 +469,6 @@ pub(crate) async fn refresh(http: &reqwest::Client, nova_root: &Path, config: &V
     let mut errors = Vec::new();
     for (id, provider) in providers {
         let Some(preset) = preset_of(provider) else { continue };
-        // Never probe the relay in the background when the user has disabled Starlink.
-        // "Fetch models" uses force and remains a user-initiated operation.
-        if !force && preset.id == "server-support"
-            && !crate::settings::Settings::load(&nova_root.to_path_buf()).starlink_host_enabled {
-            continue;
-        }
         let local;
         let provider = if let Some(source) = local_source(preset.id) {
             local = match resolve_local(provider, source, &env, nova_root) {

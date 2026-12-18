@@ -1893,27 +1893,6 @@ fn valid_event_name(event: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'/' | b':' | b'_'))
 }
 
-// Validate the normalized endpoint before adding either the Host pairing
-// header or the native client's Bearer. HTTP is direct, never via a proxy.
-fn starlink_endpoint(server: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(server).map_err(|_| "无效的 Starlink 地址")?;
-    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
-        return Err("Starlink 地址不能包含凭据、查询参数或片段".into());
-    }
-    if url.scheme() == "https" {
-        return Ok(url);
-    }
-    let host = url.host_str().unwrap_or_default();
-    let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    let private = host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
-        ip.is_private() || matches!(ip.octets(), [100, 64..=127, _, _])
-    });
-    if url.scheme() == "http" && (local || (private && url.port().unwrap_or(0) >= 1024 && url.path() == "/")) {
-        return Ok(url);
-    }
-    Err("电脑端请使用本机、可信私网或 HTTPS 地址。公网 HTTP 浏览器请用 Starlink.html 连接独立端口。".into())
-}
-
 async fn open_socket(
     server: &str,
     token: &str,
@@ -1923,23 +1902,20 @@ async fn open_socket(
     if server.trim().is_empty() {
         return Err("请先填写中转站地址".into());
     }
-    let endpoint = starlink_endpoint(server)?;
-    let direct = endpoint.scheme() == "http";
-    let builder = reqwest::Client::builder();
-    let client = if direct { builder.no_proxy() } else { builder };
-    let client = client.redirect(reqwest::redirect::Policy::none())
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .build()
         .map_err(|error| error.to_string())?;
     let mut request = client
-        .get(format!("{}{path}", endpoint.as_str().trim_end_matches('/')))
+        .get(format!("{}{path}", server.trim_end_matches('/')))
         .header("Authorization", format!("Bearer {token}"));
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    match crate::relay_socket::upgrade_with_proxy(request, !direct).await {
+    match crate::relay_socket::upgrade(request).await {
         Ok(Some(socket)) => Ok(socket),
         Ok(None) => Err("中转站未提供 Starlink 端点，请升级中转站".into()),
         Err(error) => Err(map_handshake_error(error)),
@@ -2482,7 +2458,6 @@ pub fn starlink_set_host_enabled(app: AppHandle, enabled: bool) -> Result<Starli
         };
         if let Some(updated) = changed {
             state.host.notify_config_changed();
-            app_state.relay.restart();
             let _ = app.emit("settings:changed", &updated);
         }
     }
@@ -2790,19 +2765,6 @@ mod tests {
         // Unix 绝对路径不能把开头的斜杠吃掉
         assert_eq!(decode_asset_path("//tmp/x.png"), "/tmp/x.png");
         assert_eq!(decode_asset_path("/bad%2"), "bad%2");
-    }
-
-    #[test]
-    fn starlink_http_requires_an_explicit_private_endpoint() {
-        for good in ["http://localhost:8320", "http://127.0.0.1:8320", "http://192.168.0.2:8320",
-                     "http://10.1.1.1:8320", "http://100.100.1.2:8320", "https://relay.example.com/nova"] {
-            assert!(starlink_endpoint(good).is_ok(), "{good}");
-        }
-        for bad in ["http://relay.example.com", "http://203.0.113.42:8320", "http://100.128.0.1:8320",
-                    "http://10.1.1.1.example.com:8320", "http://10.1.1.1:8320/path", "http://10.1.1.1",
-                    "https://user@example.com", "https://example.com?token=bad", "https://example.com/#secret"] {
-            assert!(starlink_endpoint(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]
