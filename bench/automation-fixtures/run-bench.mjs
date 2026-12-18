@@ -126,10 +126,14 @@ async function launchHeadlessCdp(chromeBin, runtimeSource) {
     { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
   );
 
+  // Drain Chrome's stderr pipe even on a noisy runner. Keep only the tail for startup errors.
+  let diagnostics = "";
+  proc.stderr.setEncoding("utf8");
+  proc.stderr.on("data", chunk => { diagnostics = (diagnostics + chunk).slice(-2048); });
   const portFile = path.join(userDataDir, "DevToolsActivePort");
   let wsUrl = null;
-  const deadline = Date.now() + 10000;
-  while (Date.now() < deadline) {
+  const deadline = Date.now() + (process.env.CI ? 30000 : 10000);
+  while (Date.now() < deadline && proc.exitCode === null && proc.signalCode === null) {
     try {
       const raw = await fs.readFile(portFile, "utf8");
       const [portLine, pathLine] = raw.trim().split(/\r?\n/);
@@ -141,8 +145,11 @@ async function launchHeadlessCdp(chromeBin, runtimeSource) {
     await new Promise((r) => setTimeout(r, 50));
   }
   if (!wsUrl) {
+    const reason = proc.exitCode !== null || proc.signalCode !== null
+      ? `Headless Chrome exited before DevToolsActivePort (${proc.exitCode ?? proc.signalCode})`
+      : "Timed out waiting for Headless Chrome DevToolsActivePort";
     proc.kill();
-    throw new Error("Timed out waiting for Headless Chrome DevToolsActivePort");
+    throw new Error(`${reason}\n${diagnostics.trim()}`);
   }
 
   const ws = new WebSocket(wsUrl);
