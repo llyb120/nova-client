@@ -18,32 +18,31 @@
 
 .kiri {
   position: absolute;
-  inset: 55px 2% 6px;
+  inset: clamp(52px, 12cqh, 96px) 0 12px;
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto;
-  gap: 6px;
+  grid-template-columns: minmax(0, 1fr) clamp(176px, 21cqw, 345px);
+  grid-template-rows: minmax(0, 1fr) clamp(38px, 7.5cqh, 58px);
+  column-gap: clamp(16px, 2.6cqw, 48px);
   font:
-    12px Kiri-book,
+    14px Kiri-book,
     var(--fate-serif);
   color: var(--text);
-  container: reel / size;
 }
 .kiri-stage {
   position: relative;
-  min-height: 0;
   display: grid;
   place-items: center;
   container-type: size;
+  min-height: 0;
+  background: transparent;
 }
 .kiri-film {
   display: block;
   width: min(100cqw, 177.77778cqh);
+  background: #0a0b0c;
   aspect-ratio: 16/9;
   border: 0;
-  outline: 2px solid currentColor;
-  outline-offset: -1px;
   padding: 0;
-  background: white;
   color: inherit;
   cursor: pointer;
 }
@@ -51,7 +50,6 @@
   opacity: 1;
   cursor: default;
 }
-/* Keep the last painted frame until the reader chunk is mounted. */
 .kiri-stage:has(.kiri-page) .kiri-film,
 .kiri-main[hidden] {
   display: none;
@@ -67,6 +65,14 @@
 .kiri-ready:not(.kiri-night) canvas,
 .kiri:not(.kiri-night) .kiri-page {
   filter: grayscale(1);
+}
+.kiri-book .kiri-stage {
+  background: #fafafa;
+  color: #101010;
+}
+.kiri-night .kiri-stage {
+  color: #edf3ff;
+  background: #090f20;
 }
 .kiri-page {
   position: absolute;
@@ -95,19 +101,147 @@
 .kiri-clean .script {
   display: none;
 }
+
+/* Chapter index. The reticle is static, independent of the playback clock. */
+.kiri-index {
+  container: index / size;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  grid-row: 1 / 3;
+  grid-column: 2;
+}
+.kiri-title {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  isolation: isolate;
+  height: 27%;
+  padding: 0 0 3% 4%;
+}
+.kiri-title:before {
+  position: absolute;
+  content: "";
+  inset: -4% -7% 0 15%;
+  background: url(./dial.svg) no-repeat right center / contain;
+  opacity: 0.26;
+  z-index: -1;
+}
+.kiri-title strong {
+  font:
+    min(18cqw, 10cqh)/1.1 Kiri-ink,
+    Kiri-book,
+    serif;
+  letter-spacing: 0.035em;
+  transform: rotate(-4deg);
+  transform-origin: left;
+  color: white;
+  text-shadow: 0 2px 6px #000;
+}
+.kiri-title span {
+  font:
+    clamp(11px, 4.9cqw, 16px)/1 Kiri-nar,
+    sans-serif;
+  letter-spacing: 0.27em;
+  color: var(--text-dim);
+}
+.kiri-acts {
+  display: grid;
+  grid-template-rows: repeat(6, minmax(0, 1fr));
+  flex: 1;
+  min-height: 0;
+}
+.kiri-acts button {
+  display: flex;
+  position: relative;
+  align-items: center;
+  gap: 7%;
+  padding: 0 7%;
+  text-align: left;
+  background: none;
+  color: var(--text-muted);
+  font:
+    clamp(14px, 6cqw, 21px)/1.4 Kiri-book,
+    var(--fate-serif);
+  letter-spacing: 0.06em;
+  transition: color 0.12s;
+}
+.kiri-acts button + button {
+  border-top: 1px solid var(--border);
+}
+.kiri-acts button:hover,
+.kiri-acts button:focus-visible {
+  color: white;
+  background: var(--bg-hover);
+}
+.kiri-acts b {
+  min-width: 23%;
+  font:
+    min(13cqw, 7.5cqh)/1 Kiri-print,
+    serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.05em;
+  transform: skew(-8deg);
+  color: var(--text-faint);
+}
+.kiri-acts small {
+  display: block;
+  margin-top: 3px;
+  font:
+    clamp(10px, 4.1cqw, 14px)/1.2 Kiri-nar,
+    sans-serif;
+  letter-spacing: 0.17em;
+  color: var(--text-faint);
+}
+.kiri-acts button[aria-pressed="true"] {
+  color: #111216;
+  border-color: transparent;
+  background: #efefef;
+  clip-path: polygon(4% 2px, 100% 2px, 96% calc(100% - 2px), 0 calc(100% - 2px));
+}
+.kiri-acts button[aria-pressed="true"] :is(small, b) {
+  color: inherit;
+}
+.kiri-acts button[aria-pressed="true"]:after {
+  content: "";
+  position: absolute;
+  right: 10%;
+  width: 8px;
+  height: 10px;
+  background: currentColor;
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
+}
+.kiri-acts button[aria-pressed="true"] + button {
+  border-color: transparent;
+}
+.kiri-acts button:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: -4px;
+}
+@container index (max-height: 440px) {
+  .kiri-title {
+    height: 23%;
+    gap: 4px;
+  }
+  .kiri-acts small {
+    display: none;
+  }
+}
 .kiri-bar,
-.kiri-acts,
 .kiri-tools,
 .kiri-main,
 .kiri-steps {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: clamp(6px, 1cqw, 16px);
 }
 .kiri-bar {
   justify-content: space-between;
-  gap: 10px;
+  gap: 14px;
+  min-width: 0;
 }
 .kiri-main {
   flex: 1;
@@ -115,48 +249,51 @@
 }
 .kiri-clock {
   font:
-    14px Kiri-nar,
+    15px Kiri-nar,
     sans-serif;
   font-variant-numeric: tabular-nums;
+  letter-spacing: 0.05em;
   white-space: nowrap;
 }
 .kiri-bar button {
   display: inline-flex;
-  gap: 4px;
+  gap: 7px;
   align-items: center;
   justify-content: center;
   flex: none;
-  height: 28px;
+  height: 32px;
   min-width: 24px;
-  padding: 0 4px;
-  font: inherit;
+  padding: 0 3px;
+  font: 500 13px var(--sans);
   border: 0;
   background: none;
-  color: inherit;
+  color: var(--text-muted);
   cursor: pointer;
   white-space: nowrap;
 }
 .kiri-bar button:disabled {
-  opacity: 0.48;
+  opacity: 0.44;
   cursor: default;
 }
 .kiri-bar button:hover:not(:disabled) {
+  color: white;
   background: var(--bg-hover);
+}
+.kiri-bar .kiri-reader {
+  color: var(--text);
+  font-size: 13px;
 }
 .kiri-bar .kiri-play,
 .kiri-bar .kiri-play:hover:not(:disabled) {
-  background: var(--text);
-  color: var(--bg);
-  min-width: 34px;
-  height: 24px;
-  clip-path: polygon(10% 0, 100% 0, 90% 100%, 0 100%);
+  color: white;
+  padding: 0 3px 0 0;
 }
 .kiri-bar svg {
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.7;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -164,12 +301,12 @@
   flex: 1;
   padding: 0;
   margin: 0 4px;
-  min-width: 40px;
-  height: 20px;
+  min-width: 36px;
+  height: 22px;
   cursor: pointer;
-  accent-color: var(--text);
+  color: var(--text);
   appearance: none;
-  background: linear-gradient(currentColor, currentColor) center / 100% 1px no-repeat;
+  background: linear-gradient(#62656b, #62656b) center / 100% 2px no-repeat;
   border: none;
 }
 .kiri-seek::-webkit-slider-thumb {
@@ -179,78 +316,199 @@
   transform: rotate(45deg);
   background: currentColor;
 }
-.kiri-acts {
-  gap: 3px;
+.kiri-tools {
+  border-left: 1px solid var(--border-light);
+  padding-left: 12px;
 }
-.kiri-acts button {
-  font: 15px Kiri-nar;
-  opacity: 0.75;
+.kiri-steps {
+  flex: 1;
+  justify-content: space-around;
 }
-.kiri-acts span {
-  font: 12px Kiri-book;
-}
-.kiri-acts button[aria-pressed="true"] {
-  box-shadow: inset 0 -2px currentColor;
-  opacity: 1;
-}
-.kiri-night .kiri-stage {
-  color: #edf3ff;
-  background: #090f20;
-}
+/* A full-width preview keeps a compact chapter selector on the transport. */
 .fate-gallery .kiri {
-  inset: 4px 1%;
+  inset: 8px 2% 2px;
+  grid-template-columns: minmax(0, 1fr) min(26cqw, 360px);
+  gap: 0 22px;
 }
-.fate-gallery:has(.kiri) .fate-expand {
-  opacity: 0.65;
+.fate-gallery .kiri-stage {
+  grid-column: 1 / -1;
 }
-.fate-gallery:has(.kiri) .fate-expand:hover {
-  opacity: 1;
+.fate-gallery .kiri-index {
+  grid-area: 2 / 2 / 3 / 3;
 }
-@container reel (width < 970px) {
-  .kiri-acts button[aria-pressed="false"] span {
+.fate-gallery .kiri-title {
+  display: none;
+}
+.fate-gallery .kiri-acts {
+  grid-template: 1fr / repeat(6, 1fr);
+  align-items: center;
+}
+.fate-gallery .kiri-acts button {
+  justify-content: center;
+  padding: 0;
+  height: 28px;
+  border: 0;
+}
+.fate-gallery .kiri-acts b {
+  font:
+    16px Kiri-nar,
+    sans-serif;
+  letter-spacing: 0.05em;
+  transform: none;
+}
+.fate-gallery .kiri-acts span,
+.fate-gallery .kiri-acts button[aria-pressed="true"]:after {
+  display: none;
+}
+.fate-home[data-scene="kiritsugu"].fate-gallery .fate-controls .fate-expand {
+  color: white;
+  background: #16171be6;
+}
+@container painting (width < 610px) or (aspect-ratio < 6/5) {
+  .fate-home:not(.fate-gallery) .kiri {
+    inset: 88px 0 10px;
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) 44px clamp(60px, 22cqh, 160px);
+  }
+  .fate-home:not(.fate-gallery) .kiri-index {
+    grid-column: 1;
+    grid-row: 3;
+  }
+  .kiri-title {
     display: none;
-  }
-}
-@container reel (width < 685px) {
-  .kiri-bar {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    gap: 0;
-  }
-  .kiri-main {
-    grid-column: 1 / -1;
   }
   .kiri-acts {
-    justify-content: space-between;
-    gap: 0;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(2, 1fr);
+    gap: 4px;
   }
-  .kiri-tools,
-  .kiri-steps {
-    gap: 0;
+  .kiri-acts button {
+    gap: 8px;
+    justify-content: center;
+    padding: 0;
+    border: 0;
+    font-size: clamp(12px, 3cqw, 16px);
   }
-}
-@container reel (width < 388px) {
-  .kiri-acts button span {
+  .kiri-acts b {
+    font-size: clamp(15px, 4cqw, 24px);
+    min-width: auto;
+  }
+  .kiri-acts small,
+  .kiri-acts button[aria-pressed="true"]:after {
     display: none;
   }
-  .kiri-bar button {
-    padding: 0 2px;
-    min-width: 20px;
+}
+@container painting (aspect-ratio < 4/5) and (min-height:470px) {
+  .fate-home:not(.fate-gallery) .kiri:not(.kiri-book) {
+    grid-template-rows: clamp(62px, 15cqh, 128px) minmax(0, 1fr) 44px 25cqh;
+  }
+  .fate-home:not(.fate-gallery) .kiri:not(.kiri-book) .kiri-index {
+    display: contents;
+  }
+  .fate-home:not(.fate-gallery) .kiri:not(.kiri-book) .kiri-title {
+    grid-row: 1;
+    display: flex;
+    height: 100%;
+    padding: 0 0 0 3%;
+    gap: 3px;
+  }
+  .kiri-title strong {
+    font-size: clamp(30px, 8cqw, 45px);
+  }
+  .kiri-title span {
     font-size: 11px;
   }
+  .kiri-title:before {
+    inset: 0;
+  }
+  .fate-home:not(.fate-gallery) .kiri:not(.kiri-book) .kiri-acts {
+    grid-row: 4;
+    grid-template: repeat(3, 1fr) / repeat(2, 1fr);
+  }
 }
-@container painting (max-width: 580px) {
+@container painting (610px <= width < 710px) and (aspect-ratio >= 6/5) {
   .fate-home:not(.fate-gallery) .kiri {
     top: 88px;
   }
 }
-@container painting (max-height: 215px) {
-  .kiri-bar {
-    gap: 1px;
-    display: flex;
+@container painting (width < 710px) {
+  .fate-gallery .kiri {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) 36px 32px;
   }
-  .kiri-bar .kiri-acts,
+  .fate-gallery .kiri-index {
+    grid-area: 3 / 1 / 4 / 2;
+  }
+}
+@container painting (width < 550px) {
   .kiri-clock {
+    display: none;
+  }
+  .kiri-bar {
+    gap: 4px;
+  }
+  .kiri-bar button {
+    padding: 0 2px;
+    font-size: 12px;
+    gap: 3px;
+  }
+  .kiri-tools {
+    border: 0;
+    padding: 0;
+  }
+  .kiri-tools,
+  .kiri-steps,
+  .kiri-main {
+    gap: 3px;
+  }
+  .kiri-steps button {
+    font-size: 11px;
+  }
+  .kiri-bar .kiri-reader {
+    font-size: 12px;
+  }
+}
+@container painting (height < 300px) or ((width < 710px) and (height < 415px)) {
+  .fate-home:not(.fate-gallery) .kiri {
+    inset: 81px 0 6px;
+    grid-template-rows: minmax(0, 1fr) 36px 28px;
+  }
+  .fate-home:not(.fate-gallery) .kiri-index {
+    grid-area: 3 / 1 / 4 / -1;
+  }
+  .kiri-acts {
+    grid-template: 1fr / repeat(6, 1fr);
+  }
+  .kiri-acts span,
+  .kiri-title,
+  .kiri-acts button[aria-pressed="true"]:after {
+    display: none;
+  }
+  .kiri-acts button {
+    justify-content: center;
+    border: 0;
+  }
+  .kiri-acts b {
+    font-size: 15px;
+  }
+  .kiri-bar,
+  .kiri-stage {
+    grid-column: 1/-1;
+  }
+}
+@container painting (height < 415px) and (min-width: 500px) {
+  .fate-home:not(.fate-gallery) .kiri {
+    top: 52px;
+  }
+}
+@container painting (width < 350px) {
+  .kiri-reader svg {
+    display: none;
+  }
+  .kiri-tools {
+    margin-left: auto;
+  }
+  .kiri-chapter {
     display: none;
   }
 }

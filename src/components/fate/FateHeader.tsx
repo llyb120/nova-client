@@ -65,7 +65,7 @@ export default function FateHeader(props: { threadId?: string; title?: string } 
     <div
       class="fate-banner"
       style={{
-        "background-image": "url(" + entry().art + ")",
+        "background-image": entry().key === "kiritsugu" ? undefined : "url(" + entry().art + ")",
         "background-position": "70% " + entry().byline + "%",
       }}
     >

@@ -132,6 +132,15 @@ export default function WorkspacePanel(props: {
   let request = 0;
   let frame = 0;
   let panel!: HTMLElement;
+  // 切换工作区或从文件树打开长文件名时，连同关闭按钮一起滚入可见区域。
+  createEffect(() => isMobileViewport() && mode(), current => {
+    if (current) panel.querySelector('.workspace-modes [aria-pressed="true"]')
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  });
+  createEffect(() => isMobileViewport() && !hideFileChrome() && preview()?.path, path => {
+    if (path) panel.querySelector(".workspace-tab.active")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  });
   let codeView: EditorView | undefined;
   let sheetEditor: SheetEditor | undefined;
   const commitSheet = async () => {

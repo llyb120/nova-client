@@ -61,8 +61,8 @@
   color-scheme:light;
 }
 :root[data-theme="fate-kiritsugu"] .workspace-terminal-surface {
-  --term-bg:#f8f8f8; --term-surface-bg:rgba(248, 248, 248, 0.94); --term-fg:#171717; --term-ime-bg:#e7e7e7;
-  color-scheme:light;
+  --term-bg:#121316; --term-surface-bg:rgba(18, 19, 22, 0.94); --term-fg:#e9e9ea; --term-ime-bg:#303137;
+  color-scheme:dark;
 }
 :root[data-theme="fate-saber"] .workspace-terminal-surface {
   --term-bg:#f7f9ff; --term-surface-bg:rgba(247, 249, 255, 0.94); --term-fg:#142e54; --term-ime-bg:#e4edf9;

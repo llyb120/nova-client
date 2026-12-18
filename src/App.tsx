@@ -219,7 +219,8 @@ function MobileBar() {
   const title = () => {
     if (state.currentId) return state.threads.find(t => t.id === state.currentId)?.title || "会话";
     if (state.view === "schedule") return "日程";
-    if (state.view !== "home") return "知识图谱";
+    if (state.view === "jianpu") return "剑谱";
+    if (state.view === "knowledge") return "知识图谱";
     return "Nova";
   };
   const connection = () => starlinkStatus().state === "connected"

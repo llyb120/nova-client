@@ -1,20 +1,17 @@
 // Static layouts are loaded only when the reader is opened. The markup is
 // generated exclusively from fixed panel coordinates and captions, never a prompt.
-import { names } from "./timing";
+import { names, subtitles } from "./timing";
 type Crop = { box?: number[]; fit?: boolean; x?: number; y?: number; z?: number; line?: number; bg?: string };
 const parts = [
   [
-    "THE MAGUS KILLER",
     ["切嗣衔着烟，望向远处。", "他把一枚起源弹送进枪膛。", "准星之外，他还在想那个愿望。", "他端起了枪。"],
     ["烟还没燃尽，目标就出现了。", "一枚起源弹。", "救下多数人，舍弃少数人。", "「我啊，曾经想成为正义的伙伴。」"],
   ],
   [
-    "TIME ALTER",
     ["肯尼斯唤出月灵髓液。", "水银刃沿着长廊追向切嗣。", "切嗣在奔跑中念出咒语。", "他俯身加速，险险掠过刃下。"],
     ["爱因兹贝伦城。肯尼斯展开了月灵髓液。", "身后的石柱，被水银齐齐削断。", "「固有时制御——」", "「二倍速！」"],
   ],
   [
-    "THE GEAS",
     [
       "切嗣把自我强制证文递给肯尼斯。",
       "肯尼斯用令咒命令迪卢木多自尽。",
@@ -29,7 +26,6 @@ const parts = [
     ],
   ],
   [
-    "THE GRAIL",
     [
       "圣杯化作爱丽丝菲尔的模样。",
       "她微笑着望向切嗣。",
@@ -44,12 +40,10 @@ const parts = [
     ],
   ],
   [
-    "COMMAND SPELL",
     ["切嗣举起刻有令咒的右手。", "Saber 惊愕地阻止他。", "第二道命令迫使她举起圣剑。", "剑光贯穿了圣杯。"],
     ["「以令咒命之。Saber，破坏圣杯。」", "「住手，切嗣！」", "「再以令咒命之——」", "「Saber，毁掉圣杯！」"],
   ],
   [
-    "ONE LIFE",
     [
       "切嗣走进燃烧的冬木市。",
       "他搬开断木，发现了一只小手。",
@@ -64,7 +58,6 @@ const parts = [
     ],
   ],
   [
-    "UNDER THE MOON",
     ["月光下，切嗣与士郎并肩坐在缘侧。", "士郎转头，向父亲许下约定。", "切嗣终于安心地笑了。"],
     ["「我啊，曾经想成为正义的伙伴。」", "「那就由我替你实现吧！」", "「啊……那我就放心了。」"],
   ],
@@ -146,7 +139,7 @@ export function layout(page: number, frame: number, tall: boolean, prefix: strin
       i +
       '" aria-label="' +
       (frame < 0 ? "放大第" + (i + 1) + "格。" : "下一格。") +
-      parts[page][1][i] +
+      parts[page][0][i] +
       '"/>';
   }
   function text(
@@ -371,7 +364,7 @@ export function layout(page: number, frame: number, tall: boolean, prefix: strin
         text(8, 75, num(page + 1), 59, "print") +
           stroke("M106 23V86", 2) +
           text(138, 78, names[page], 65, "ink") +
-          text(788, 74, parts[page][0], 25, "nar", "end", "currentColor", 'letter-spacing="2.5"'),
+          text(788, 74, subtitles[page], 25, "nar", "end", "currentColor", 'letter-spacing="2.5"'),
       );
     }
     switch (page) {
@@ -473,7 +466,7 @@ export function layout(page: number, frame: number, tall: boolean, prefix: strin
     const x = (w - imageW) / 2,
       y = (h - imageH) / 2 - (tall ? 25 : 43);
     panel(frame, rect(x, y, x + imageW, y + imageH), { line: night() ? 2 : 4 });
-    const sentence = parts[page][2][frame];
+    const sentence = parts[page][1][frame];
     if (tall) {
       copy(text(w * 0.5, y - 105, names[page], 70, "ink", "middle"));
       const lines = sentence.length > 18 ? sentence.replace(/([，。])(.{6,})$/, "$1|$2").split("|") : [sentence];

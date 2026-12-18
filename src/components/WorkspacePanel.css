@@ -230,6 +230,7 @@
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
+  margin-right: 44px;
   gap: 4px;
   padding: 6px 8px;
 }
@@ -237,11 +238,27 @@
 :root[data-mobile="1"] .workspace-panel .workspace-modes > button {
   flex: 0 0 auto;
   padding-inline: 10px;
-  min-height: 32px;
+  min-height: 36px;
 }
+/* 让关闭键处在滚动条之外，不遮挡最右侧的时间线标签。 */
 :root[data-mobile="1"] .workspace-panel .workspace-modes > .workspace-panel-close {
-  flex: 0 0 34px;
-  margin-left: auto;
+  position: absolute;
+  right: 4px;
+  top: 6px;
+  width: 36px;
+}
+:root[data-mobile] .workspace-panel .workspace-tab > button,
+:root[data-mobile] .workspace-panel .workspace-toolbar > button {
+  min-width: 34px;
+  min-height: 36px;
+}
+:root[data-mobile] .workspace-panel .workspace-tab-close {
+  flex: none;
+  width: 34px;
+  margin: 0;
+}
+:root[data-mobile] .workspace-panel .workspace-toolbar input {
+  font-size: 16px;
 }
 :root[data-mobile="1"] .workspace-explorer {
   position: relative;

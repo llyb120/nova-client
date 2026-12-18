@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, lazy, Loading, onSettled, Show, untrack } from "solid-js";
-import { chapterAt, names, starts, wipes } from "./timing";
+import { chapterAt, names, starts, subtitles, wipes } from "./timing";
 import { mountPlayer } from "./player";
 import "./kiritsugu.css";
 
@@ -169,6 +169,31 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
           </Loading>
         </Show>
       </div>
+      <aside class="kiri-index" aria-label="分镜目录">
+        <div class="kiri-title">
+          <strong>{bonus() ? names[6] : "卫宫切嗣"}</strong>
+          <span>{bonus() ? subtitles[6] : "EMIYA KIRITSUGU"}</span>
+        </div>
+        <div class="kiri-acts">
+          <For each={names.slice(0, 6)}>
+            {(name, i) => (
+              <button
+                type="button"
+                title={name}
+                aria-label={name}
+                aria-pressed={page() === i() ? "true" : "false"}
+                onClick={() => goTo(i())}
+              >
+                <b>0{i() + 1}</b>
+                <span>
+                  {name}
+                  <small>{subtitles[i()]}</small>
+                </span>
+              </button>
+            )}
+          </For>
+        </div>
+      </aside>
       <div class="kiri-bar">
         <div class="kiri-main" hidden={book()}>
           <button
@@ -210,29 +235,12 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
             </svg>
           </button>
         </div>
-        <Show
-          when={frame() >= 0}
-          fallback={
-            <div class="kiri-acts">
-              <Show when={!bonus()} fallback={<span>月下的约定</span>}>
-                <For each={names.slice(0, 6)}>
-                  {(name, i) => (
-                    <button
-                      type="button"
-                      title={name}
-                      aria-label={name}
-                      aria-pressed={page() === i() ? "true" : "false"}
-                      onClick={() => goTo(i())}
-                    >
-                      0{i() + 1}
-                      <span>{name}</span>
-                    </button>
-                  )}
-                </For>
-              </Show>
-            </div>
-          }
-        >
+        <Show when={book() && frame() < 0}>
+          <span class="kiri-chapter">
+            {bonus() ? "EX" : "0" + (page() + 1)}　{names[page()]}
+          </span>
+        </Show>
+        <Show when={frame() >= 0}>
           <div class="kiri-steps">
             <button type="button" disabled={!page() && !frame()} onClick={() => step(-1)}>
               ← 上一格
@@ -267,6 +275,9 @@ export default function KiritsuguHome(props: { cover: string; enabled: boolean }
             </svg>
           </button>
           <button type="button" class="kiri-reader" disabled={book() && !player} onClick={reader}>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d={book() ? "M5 3L20 12 5 21Z" : "M2 4h20v16H2zM13 4l-3 16M12 12h10"} />
+            </svg>
             {book() ? "播放分镜" : "阅读漫画"}
           </button>
         </div>

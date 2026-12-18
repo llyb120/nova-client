@@ -150,7 +150,7 @@ export const THEMES: readonly ThemeMeta[] = [
   { id: "fate-gilgamesh", mode: "dark", title: "Archer · 吉尔伽美什", eyebrow: "GILGAMESH", shortLabel: "Archer" },
   { id: "fate-assassin", mode: "dark", title: "Assassin · 佐佐木小次郎", eyebrow: "SASAKI KOJIRO", shortLabel: "Assassin" },
   { id: "fate-lancer", mode: "dark", title: "Lancer · 库丘林", eyebrow: "GÁE BOLG", shortLabel: "Lancer" },
-  { id: "fate-kiritsugu", mode: "light", title: "Master · 卫宫切嗣", eyebrow: "EMIYA KIRITSUGU", shortLabel: "Master" },
+  { id: "fate-kiritsugu", mode: "dark", title: "Master · 卫宫切嗣", eyebrow: "EMIYA KIRITSUGU", shortLabel: "Master" },
   { id: "shinjuku", mode: "dark", title: "算力回战 · 新宿决战", eyebrow: "SHINJUKU", shortLabel: "算力回战" },
 ];
 

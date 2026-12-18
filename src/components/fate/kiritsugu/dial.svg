@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-128 -128 256 256" fill="none" stroke="white">
+  <circle r="103" stroke-width=".6"/>
+  <circle r="99" stroke-width=".8"/>
+  <circle r="92" stroke-width="6" pathLength="60" stroke-dasharray=".12 .88" transform="rotate(-.36)"/>
+  <circle r="93" stroke-width="12" pathLength="12" stroke-dasharray=".04 .96" transform="rotate(-.6)"/>
+  <circle r="57" stroke-width=".8"/>
+  <circle r="49" stroke-width=".8" stroke-dasharray="1.5 3"/>
+  <circle r="18" stroke-width="1.5"/>
+  <circle r="5" fill="white"/>
+  <path d="M-128 0h44m168 0h44M0-128v44m0 168v44M-60 0h49m22 0h49M0-60v49m0 22v49"/>
+  <path d="M-105-105 105 105M-105 105 105-105" stroke-width=".6"/>
+  <path d="M-78 0-93 0M93 0H78M0-78V-93M0 78V93" stroke-width="3"/>
+  <g fill="white" stroke="none" text-anchor="middle" font-size="13" font-family="serif">
+    <text y="-67">XII</text><text x="36" y="-57">I</text>
+    <text x="63" y="-31">II</text><text x="72" y="5">III</text>
+    <text x="63" y="41">IV</text><text x="36" y="67">V</text>
+    <text y="77">VI</text><text x="-36" y="67">VII</text>
+    <text x="-63" y="41">VIII</text><text x="-72" y="5">IX</text>
+    <text x="-63" y="-31">X</text><text x="-36" y="-57">XI</text>
+    <path d="M2-2 43-50 8-3 0 2-37-28-1-4Z"/>
+  </g>
+</svg>
