@@ -152,7 +152,7 @@ export default function JianpuView() {
         </For>
       </aside>
       <section class="jianpu-detail">
-        <Show when={detail()} fallback={<p class="jianpu-empty">选择一段剑谱查看详情。</p>}>{d => <>
+        <Show when={detail()} fallback={<p class="jianpu-empty">选择左侧的一段剑谱查看。</p>}>{d => <>
           <div class="jianpu-actions">
             <button class="btn primary" disabled={busy() || !d().steps} onClick={() => void learn(d().id)}>{d().state === "recorded" ? "交给 AI 学习" : "重新学习"}</button>
             <Show when={d().learnThread}>{thread => <button class="btn" onClick={() => void openThread(thread())}>打开整理会话</button>}</Show>

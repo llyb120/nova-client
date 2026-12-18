@@ -10,7 +10,7 @@
  *   - 断线指数退避重连 + 手机切回前台/网络恢复即时重连
  */
 import type { StarlinkStatus } from "./bridge";
-import { defaultWebStarlinkServer, publicStarlink } from "./env";
+import { defaultWebStarlinkServer } from "./env";
 
 /** 与 `@tauri-apps/api/core` 的 `SERIALIZE_TO_IPC_FN` 保持一致，避免强绑定 Tauri 运行时模块。 */
 const SERIALIZE_TO_IPC_FN = "__TAURI_TO_IPC_KEY__";
@@ -562,12 +562,20 @@ export class WebStarlinkClient {
         reject(new Error("连接已取消"));
         return;
       }
-      let ws: WebSocketLike;
+      let wsUrl: string;
       try {
-        ws = publicStarlink()?.open() ?? this.wsFactory(buildStarlinkClientWsUrl(this.statusValue.server, {
+        wsUrl = buildStarlinkClientWsUrl(this.statusValue.server, {
           version: typeof __NOVA_APP_VERSION__ !== "undefined" ? __NOVA_APP_VERSION__ : "",
           caps: "bin,batch",
-        }));
+        });
+      } catch (error) {
+        reject(error);
+        return;
+      }
+
+      let ws: WebSocketLike;
+      try {
+        ws = this.wsFactory(wsUrl);
         ws.binaryType = "arraybuffer";
       } catch (error) {
         reject(error instanceof Error ? error : new Error(String(error)));

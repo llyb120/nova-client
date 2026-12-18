@@ -6,8 +6,7 @@ import { confirm, message, open as openDialog, save as saveDialog } from "@tauri
 import * as QRCode from "qrcode";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, snapshot, untrack } from "solid-js";
 import { api } from "../ipc";
-import { isMobileViewport } from "../responsive";
-import { isWebStarlinkMode, pairingEntry, privateStarlinkHttp } from "../starlink/env";
+import { isWebStarlinkMode, pairingEntry } from "../starlink/env";
 import { connectStarlink, disconnectStarlink, isStarlinkActive, refreshStarlinkStatus, getStarlinkPairingCode, setStarlinkHostEnabled, starlinkStatus } from "../starlink/bridge";
 import { ThemeGallery } from "./ThemePicker";
 import AppearanceLayoutSettings from './AppearanceLayoutSettings';
@@ -291,14 +290,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
   const visibleTabs = () => TABS.filter(t => allowedTab(t.id) && (!props.onboarding || ONBOARDING_STEPS[step()].tabs.includes(t.id)));
   const [selectedTab, setTab] = createSignal<SettingsTab>(untrack(() => props.onboarding ? "lyra" : props.initialTab ?? "general"));
   const tab = () => allowedTab(selectedTab()) ? selectedTab() : "general";
-  let settingsBody!: HTMLDivElement;
-  // 分类共用一个滚动容器，不能把上一个长页面的阅读位置带到新页面。
-  createEffect(() => isMobileViewport() && tab(), current => {
-    if (!current) return;
-    settingsBody.scrollTo(0, 0);
-    settingsBody.parentElement?.querySelector(".settings-tab.active")
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  });
   const [terminalShell, setTerminalShell] = createSignal(s?.terminalShell ?? "");
   const [terminalArgs, setTerminalArgs] = createSignal((s?.terminalArgs ?? []).join("\n"));
   const [terminalInitCommand, setTerminalInitCommand] = createSignal(s?.terminalInitCommand ?? "");
@@ -2082,23 +2073,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
       await message("请选中配对码手动复制。", { title: "无法使用剪贴板", kind: "info" });
     }
   };
-  const savePublicLauncher = async () => {
-    if (isWebStarlinkMode() || starlinkStatus().active) return;
-    try {
-      const path = await saveDialog({ defaultPath: "Starlink.html", filters: [{ name: "HTML", extensions: ["html"] }] });
-      if (!path) return;
-      const { default: html } = await import("../starlink/Starlink.html?raw");
-      const bytes = new TextEncoder().encode(html);
-      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-      const checksum = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
-      await invoke("starlink_write_local_file", { path, dataBase64: btoa(String.fromCharCode(...bytes)) });
-      await message("请通过可信渠道传输此文件。打开前用可信工具计算文件的 SHA-256，与本机显示的值核对。\n\n" + checksum,
-        { title: "已保存公网浏览器入口", kind: "info" });
-    } catch (error) {
-      await message(String(error), { title: "保存浏览器入口失败", kind: "error" });
-    }
-  };
-
   const openStarlinkQr = async (regenerate = false) => {
     // 只使用已保存的本机配置。禁止把目标机的 token 与本机中转地址拼在一起。
     const status = starlinkStatus();
@@ -2109,8 +2083,8 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
         title: "重新生成配对码", kind: "warning",
       })) return;
       const server = new URL(status.localRelayServer);
-      if ((server.protocol !== "https:" && !privateStarlinkHttp(server)) || server.username || server.password) {
-        throw new Error("扫码页仅支持私网、本机或 HTTPS 地址。公网 HTTP 请保存浏览器入口。");
+      if (!["https:", "http:"].includes(server.protocol) || server.username || server.password) {
+        throw new Error("请检查团队中转站地址");
       }
       const token = await getStarlinkPairingCode(regenerate);
       setPairingCopied(false);
@@ -2141,7 +2115,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
               : "设置"}
           </span>
           <Show when={!props.onboarding}>
-            <button class="icon-btn" aria-label="关闭设置" onClick={props.onClose}>
+            <button class="icon-btn" onClick={props.onClose}>
               <IconX size={16} />
             </button>
           </Show>
@@ -2167,7 +2141,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
           </For>
         </nav>
 
-        <div class="modal-body" ref={settingsBody}>
+        <div class="modal-body">
           <Show when={props.onboarding}>
             <p class="settings-group-desc">
               {step() === 0
@@ -2176,7 +2150,7 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
             </p>
           </Show>
           <Show when={!props.onboarding && navTab(tab()) === "lyra"}>
-            <div class="theme-seg lyra-tabs" role="tablist" aria-label="Lyra 设置">
+            <div class="theme-seg" role="tablist" aria-label="Lyra 设置" style={{ "margin-bottom": "16px" }}>
               <For each={LYRA_TABS}>
                 {(t) => (
                   <button
@@ -4747,8 +4721,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                       <button type="button" class="btn secondary small"
                         disabled={!starlinkStatus().host.connected || !starlinkStatus().host.enabled}
                         onClick={() => void openStarlinkQr()}>手机扫码接入</button>
-                      <button type="button" class="btn secondary small" onClick={savePublicLauncher}>保存公网浏览器入口</button>
-                      <p class="field-hint">公网 HTTP 需在中转站启用独立加密入口。将 Starlink.html 安全传到手机，在浏览器打开本地文件，填写公网地址和「手机扫码接入」中的配对码。请勿在公网网页中输入配对码。</p>
                       <p class="field-hint">手机和另一台 Nova 共用长期配对码。关闭服务会断开连接，重新生成配对码可撤销全部配对。</p>
                     </div>
                   </Show>
@@ -5236,9 +5208,6 @@ export function SettingsModal(props: { onClose: () => void; initialTab?: Setting
                 <img src={qr().dataUrl} alt="Starlink 手机接入二维码" />
                 <span class="field-hint">手机扫码，或在另一台 Nova 的 Starlink 中输入下方长期配对码。请勿分享二维码或配对码。</span>
                 <code class="remote-qr-url">{qr().url}</code>
-                <Show when={qr().url.startsWith("http://")}>
-                  <span class="field-hint">HTTP 未加密，仅限可信局域网或已连接的加密私网。请确认服务端已启用私网模式。</span>
-                </Show>
                 <code class="remote-qr-url pairing-code" aria-label="长期配对码">{qr().code}</code>
                 <div class="pairing-actions">
                   <button type="button" class="btn primary small" disabled={pairingBusy()}

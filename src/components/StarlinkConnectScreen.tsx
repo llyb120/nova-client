@@ -1,6 +1,6 @@
 import { createSignal, Show } from "solid-js";
 import { disconnectStarlink, webAutoConnectError } from "../starlink/bridge";
-import { defaultWebStarlinkServer, isCookieAuthWebHost, privateStarlinkHttp } from "../starlink/env";
+import { defaultWebStarlinkServer, isCookieAuthWebHost } from "../starlink/env";
 import { IconNovaMark } from "./icons";
 import "./StarlinkConnectScreen.css";
 
@@ -26,13 +26,13 @@ export function StarlinkConnectScreen() {
     try {
       const url = new URL(server().trim());
       if (url.username || url.password || url.search || url.hash ||
-          (url.protocol !== "https:" && !privateStarlinkHttp(url))) {
+          (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
         throw new Error();
       }
       url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/starlink$/, "") + "/starlink/";
       window.location.assign(url.href);
     } catch {
-      setError("公网 HTTP 请用本机保存的 Starlink.html。此处可打开可信私网 HTTP 或 HTTPS 入口。");
+      setError("请输入有效的 HTTPS 中转站地址");
     }
   };
 
@@ -68,7 +68,7 @@ export function StarlinkConnectScreen() {
               autocapitalize="off"
               spellcheck={false}
             />
-            <span class="sl-connect-hint">仅在可信局域网或加密私网使用 HTTP。连接后，在中转站配对页输入配对码。</span>
+            <span class="sl-connect-hint">请在中转站配对页输入配对码。连接后将加载目标机提供的界面。</span>
           </label>
           <Show when={error()}><div class="sl-connect-error" role="alert">{error()}</div></Show>
           <button type="submit" class="btn primary sl-connect-submit" disabled={!server().trim()}>前往配对</button>
