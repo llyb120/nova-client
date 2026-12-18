@@ -33,7 +33,7 @@ const MAX_LOOP_ITEMS: usize = 128;
 const MAX_RETRY_ATTEMPTS: usize = 16;
 const MAX_PARALLEL_FANOUT: usize = 8;
 
-const FLOW_DESCRIPTION: &str = "跨工具编译态事务流（支持『单轮侦察打包』与『单轮原子批改』双模式）：在单轮内组合执行 call / parallel / read_slices / for_each / if / retry_until / extract / set / transact_edit / assert / return。代码审查、排障或跨文件核对时，可用一次 ctf_flow 串联命令输出提取（如 git diff/log → extract）、多文件多段源码读取（op=\"read_slices\"，零进程开销一次读取同一或多个文件的多段 [[起,止]] 行区间）与并行测试，再通过 return 一次性打包回传所需证据；多文件联动修改并跑构建/单测优先用 op=\"transact_edit\"（支持失败原子回滚并自动附带报错源码切片）。中间大输出仅留瞬态变量表（$var.path 或 ${var.path}）不膨胀历史前缀。";
+const FLOW_DESCRIPTION: &str = "跨工具编译态事务流：在单轮微内核内闭环执行 call / parallel / read_slices / for_each / if / retry_until / extract / set / transact_edit / assert / return。适合把多步确定性流水线（命令或检索输出提取 → 循环/条件批处理 → 多文件联动修改 + 构建测试校验）合并进单轮完成；多文件联动修改并跑构建/单测优先用 op=\"transact_edit\"（失败自动按原始字节原子回滚并附带报错源码切片）。中间大输出仅留瞬态变量表（$var.path 或 ${var.path}）不膨胀历史前缀，仅回传副作用账本与 return 结果。";
 
 pub fn tool_definition() -> Tool {
     Tool {

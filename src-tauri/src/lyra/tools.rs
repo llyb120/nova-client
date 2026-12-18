@@ -17,6 +17,7 @@ static POLARIS_TOOL: std::sync::LazyLock<Value> = std::sync::LazyLock::new(||
     serde_json::from_str(include_str!("../../../scripts/polaris-tool.json")).expect("bundled Polaris definition"));
 
 const READ_DESCRIPTION: &str = "读取文件内容。支持 offset（起始行，1 起始）与 limit（行数）分段读取；返回 `行号|内容` 格式的带行号文本与 hasMore/nextOffset 等分段信息。图片文件（png/jpg/gif/webp/bmp）直接返回图像：看本地图片用本工具，不要打开后截屏。";
+const CTF_READ_DESCRIPTION: &str = "读取文件内容。支持 offset（起始行，1 起始）与 limit（行数）单段读取，或传 ranges（如 [[1, 40], [180, 230]]）一次零进程开销读取同一文件的多段不连续行区间（自动排序合并重叠段）；返回 `行号|内容` 格式的带行号文本与分段信息。图片文件（png/jpg/gif/webp/bmp）直接返回图像：看本地图片用本工具，不要打开后截屏。";
 const BASH_DESCRIPTION: &str = "在 shell 中执行命令并返回 stdout/stderr。命令在会话工作目录下运行；长任务请设置 timeout（秒，默认 120，最大 600）。超过 10 秒仍未结束的命令会转到后台并返回 jobId，且不阻塞：发出那一轮就同轮带上不依赖它的短活，拿到 jobId 后先做别的。jobId 是命令不是分身，不要为它调用 wait_agent 或用 bash_poll 空等。没有其它工作时简述进度，不调用工具；运行时会在原任务内等结果、再续做。detach=true 表示长驻服务，不等待也不交付。（后台仍受 timeout 总时长限制，会话取消时一并终止）。编译/测试/安装等长命令不要接 Select-String/grep/findstr 等过滤管道：会吞掉进度和“等待文件锁”等提示，运行中界面只能看到空白；先用 cargo check 等快速检查确认能编译，测试按模块名过滤（如 cargo test --lib 模块名）。SSE/流式端点禁止用 Invoke-WebRequest(...).Content 等缓冲完整响应的方式探测，须有界读取流。列文件优先 `rg --files`、搜内容优先 `rg`（Windows/PowerShell 下同样在 PATH 上），比 `grep -r` / `Get-ChildItem -Recurse` 对仓库根递归快得多。";
 const BASH_POLL_DESCRIPTION: &str = "立即查看后台任务是否已结束，不会等待。可交付任务仍在跑就不要再调：本轮若只有 bash_poll 且任务仍运行，运行时在同一任务内静默等待，不产生模型请求；结果到达后继续本任务，不另开一轮。已结束则返回输出与退出码。detach 的长驻任务只返回当前输出，不会自动交回。记录在 timeout 后再保留 60 秒。";
 const EDIT_DESCRIPTION: &str = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.";
@@ -154,6 +155,69 @@ pub fn tool_set(
     }
 
     tools
+}
+
+/// 仅在 `ctf` 调度模式下升级原生 `read` schema（开放多段 `ranges`），对 `default` / `flow` 保持 100% 逐字节零影响。
+pub fn upgrade_tools_for_ctf(tools: &mut [Tool]) {
+    if let Some(read_tool) = tools.iter_mut().find(|t| t.name == "read") {
+        read_tool.description = CTF_READ_DESCRIPTION.into();
+        read_tool.parameters["properties"]["ranges"] = json!({
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "description": "可选：一次读取同一文件的多段不连续行区间（1 起始闭区间 [[start, end], ...]，重叠或相邻区间自动合并；传入非空 ranges 时优先于 offset/limit）",
+            "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": { "type": "integer", "minimum": 1 }
+            }
+        });
+    }
+}
+
+fn parse_ctf_read_ranges(args: &Value) -> Result<Option<Vec<(usize, usize)>>, String> {
+    let Some(raw) = args.get("ranges") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = raw.as_array() else {
+        return Err("read ranges 必须是 [[start, end], ...] 数组".into());
+    };
+    if arr.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let pair = if let Some(pair_arr) = item.as_array() {
+            if pair_arr.len() != 2 {
+                return Err(format!(
+                    "read ranges[{idx}] 必须是长度为 2 的 [start, end] 整数数组"
+                ));
+            }
+            let Some(s) = pair_arr[0].as_u64() else {
+                return Err(format!("read ranges[{idx}][0] 必须是正整数行号"));
+            };
+            let Some(e) = pair_arr[1].as_u64() else {
+                return Err(format!("read ranges[{idx}][1] 必须是正整数行号"));
+            };
+            (s as usize, e as usize)
+        } else if let Some(obj) = item.as_object() {
+            let Some(s) = obj.get("start").and_then(Value::as_u64) else {
+                return Err(format!("read ranges[{idx}] 缺少正整数 start"));
+            };
+            let Some(e) = obj.get("end").and_then(Value::as_u64) else {
+                return Err(format!("read ranges[{idx}] 缺少正整数 end"));
+            };
+            (s as usize, e as usize)
+        } else {
+            return Err(format!("read ranges[{idx}] 必须是 [start, end] 数组"));
+        };
+        out.push(pair);
+    }
+    Ok(Some(out))
 }
 
 /// 工具执行结果：内容块列表 + details（归档信息等）。
@@ -1717,10 +1781,9 @@ pub(crate) fn append_reflexive_error_slices(root: &Path, text: &mut String) {
         };
         let has_col = cap.get(3).is_some();
         let tail = cap.get(4).or_else(|| cap.get(5)).map(|m| m.as_str()).unwrap_or("");
-        // `rg -n` / `grep -n` 命中缩进代码行形如 `path.go:118:		if ...`，若本行无报错关键词则判为搜索回显。
-        let looks_like_grep_code_dump =
-            tail.starts_with(":\t") && !line_has_diagnostic_anchor(clean_line);
-        if looks_like_grep_code_dump {
+        // `rg -n` / `grep -n` 命中缩进代码行形如 `path.go:1219:		logging.ErrorF(..., err)`：
+        // 真实编译器 / linter / git 诊断绝不会输出 `path:line:	` 格式，无条件跳过以避免代码内含 `Error`/`err` 时误切片。
+        if tail.starts_with(":\t") {
             continue;
         }
         let context_start = idx.saturating_sub(3);
@@ -3810,11 +3873,20 @@ async fn execute_inner(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
+            let ctf_ranges = if ctf_reflexive_enabled() {
+                match parse_ctf_read_ranges(args) {
+                    Ok(ranges) => ranges,
+                    Err(error) => return ToolOutcome::error(error),
+                }
+            } else {
+                None
+            };
             let root = root.to_path_buf();
             let path = path.to_string();
             let numbered = true;
-            match tokio::task::spawn_blocking(move || {
-                native_read::read(&root, &path, offset, limit, numbered)
+            match tokio::task::spawn_blocking(move || match ctf_ranges {
+                Some(ranges) => native_read::read_ranges(&root, &path, &ranges, numbered),
+                None => native_read::read(&root, &path, offset, limit, numbered),
             })
             .await
             {
@@ -5608,10 +5680,85 @@ mod browser_governance_tests {
             "前序 rg 正常代码命中绝不能被后续 git 退出码连坐切片: {compound_rg_git}"
         );
 
-        // 3. ANSI-colored `git apply --check` error (`[22]`) and `go test` vet error with `line:col:` (`[37]`) -> MUST slice!
+        // 3. Compound `rg -n` matching indented code line that itself contains `logging.ErrorF(..., err)` (`[69]`) -> ZERO slices!
+        std::fs::write(
+            cwd.join("services/intelligence_chatbi_top_games_server.go"),
+            &dummy_go,
+        )
+        .unwrap();
+        let mut rg_with_error_ident = "services/intelligence_chatbi_top_games_server.go:121:\t\tlogging.ErrorF(c.context, \"[GetChatBiTopGames] err: %v\", err, result)\nCommand exited with code 1".to_string();
+        append_reflexive_error_slices(cwd, &mut rg_with_error_ident);
+        assert!(
+            !rg_with_error_ident.contains("自反射源码切片"),
+            "含 ErrorF/err 标识符的 rg `:\t` 代码回显绝不能误切片: {rg_with_error_ident}"
+        );
+
+        // 4. ANSI-colored `git apply --check` error (`[22]`) and `go test` vet error with `line:col:` (`[37]`) -> MUST slice!
         let mut real_errors = "\x1b[31;1merror: patch failed: services/core/bind/attach.go:285\x1b[0m\nFAIL\tdashboard-backend/services/v3 [build failed]\n# [dashboard-backend/services/v3]\nservices\\v3\\store_rank_service_v2.go:224:3: formatting directive %s\nCommand exited with code 1".to_string();
         append_reflexive_error_slices(cwd, &mut real_errors);
         assert!(real_errors.contains("services/core/bind/attach.go:273-297"));
         assert!(real_errors.contains("services/v3/store_rank_service_v2.go:212-236"));
+    }
+
+    #[tokio::test]
+    async fn ctf_read_ranges_schema_and_execution_are_strictly_isolated_from_default_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = (1..=40)
+            .map(|i| format!("row_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("sample.rs"), body).unwrap();
+
+        let base_tools = tool_set(true, false, false);
+        let base_read = base_tools.iter().find(|t| t.name == "read").unwrap();
+        assert!(
+            base_read.parameters["properties"].get("ranges").is_none(),
+            "default / flow 模式下 read schema 必须逐字节保持原样"
+        );
+
+        let mut ctf_tools = base_tools.clone();
+        upgrade_tools_for_ctf(&mut ctf_tools);
+        let ctf_read = ctf_tools.iter().find(|t| t.name == "read").unwrap();
+        assert!(ctf_read.parameters["properties"].get("ranges").is_some());
+
+        // Outside CTF_REFLEXIVE_SLICE: `ranges` is ignored, falling back to standard read.
+        let out_default = execute(
+            dir.path(),
+            "read",
+            &json!({ "path": "sample.rs", "offset": 2, "limit": 2, "ranges": [[10, 12], [30, 32]] }),
+            None,
+            None,
+            "r-def",
+            None,
+            "sess-def",
+            None,
+        )
+        .await;
+        assert!(!out_default.is_error);
+        let def_text = out_default.content[0]["text"].as_str().unwrap();
+        assert!(def_text.contains("2|row_2") && !def_text.contains("30|row_30"));
+
+        // Inside CTF_REFLEXIVE_SLICE: `ranges` reads and merges multiple disjoint slices in one shot.
+        let out_ctf = CTF_REFLEXIVE_SLICE
+            .scope(
+                (),
+                execute(
+                    dir.path(),
+                    "read",
+                    &json!({ "path": "sample.rs", "ranges": [[10, 12], [11, 13], [30, 31]] }),
+                    None,
+                    None,
+                    "r-ctf",
+                    None,
+                    "sess-ctf",
+                    None,
+                ),
+            )
+            .await;
+        assert!(!out_ctf.is_error);
+        let ctf_text = out_ctf.content[0]["text"].as_str().unwrap();
+        assert!(ctf_text.contains("10|row_10\n11|row_11\n12|row_12\n13|row_13"));
+        assert!(ctf_text.contains("... [lines 14-29 omitted] ..."));
+        assert!(ctf_text.contains("30|row_30\n31|row_31"));
     }
 }
