@@ -1,11 +1,9 @@
-import { createEffect, createMemo, createSignal, For, lazy, Loading, Show, onSettled } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, onSettled } from "solid-js";
 import { state } from "../../store";
 import { HomeThemePicker } from "../ThemePicker";
 import { fateScene } from "./chapters";
 import { animate, useMode, nextMode, labels } from "./motion";
 import "./home.css";
-
-const KiritsuguHome = lazy(() => import("./kiritsugu/KiritsuguHome"));
 
 export default function FateHome(props: { hasRecent: boolean }) {
   const [gallery, setGallery] = createSignal(false);
@@ -30,7 +28,6 @@ export default function FateHome(props: { hasRecent: boolean }) {
     () => [entry(), staticGallery() && gallery() ? "off" : mode()] as const,
     ([scene, setting]) => {
       if (scene.key !== "lancer") introduced = false;
-      if (scene.key === "kiritsugu") return;
       const animation = animate(canvas, false, setting, async (ctx, signal) => {
         if (scene.key === "gilgamesh" || scene.key === "assassin") {
           const { ornament } = await import("./ornament");
@@ -104,9 +101,6 @@ export default function FateHome(props: { hasRecent: boolean }) {
         <div class="fate-veil" />
         <canvas ref={canvas} class="fate-weather" aria-hidden="true" />
       </div>
-      <Show when={entry().key === "kiritsugu"}>
-        <Loading><KiritsuguHome cover={entry().art} enabled={mode() === "on"} /></Loading>
-      </Show>
       <div class="fate-controls">
         <HomeThemePicker />
         <button
