@@ -1,6 +1,5 @@
 import { confirm, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
-import { isMobileViewport } from "../responsive";
 import { openThread, setView, showToast, state } from "../store";
 import {
   addLocalDays,
@@ -265,10 +264,6 @@ export default function ScheduleView() {
     if (!gridScrollRef) return;
     const targetHour = Math.max(0, new Date().getHours() - 1);
     gridScrollRef.scrollTop = targetHour * HOUR_HEIGHT;
-    if (isMobileViewport()) {
-      const today = gridScrollRef.querySelector<HTMLElement>(".sched-day-head.today");
-      if (today) gridScrollRef.scrollLeft = today.offsetLeft - (gridScrollRef.clientWidth - today.offsetWidth) / 2;
-    }
   };
 
   onSettled(() => {

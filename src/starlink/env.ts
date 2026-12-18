@@ -1,14 +1,3 @@
-/** The offline launcher gives a sandbox just one already authenticated transport. */
-export function publicStarlink() {
-  if (typeof window === "undefined" || window.origin !== "null" || window.parent === window) return;
-  return (window as unknown as { __novaPublic?: {
-    server: string;
-    open: () => import("./webClient").WebSocketLike;
-    disconnect: () => void;
-    icon: () => Promise<string>;
-  } }).__novaPublic;
-}
-
 /** Browser environment and relay entry. Older builds saved credentials under this prefix. */
 export const WEB_STORAGE_PREFIX = "__sl_web:";
 const SESSION_KEY = `${WEB_STORAGE_PREFIX}session`;
@@ -71,40 +60,9 @@ export function defaultWebStarlinkServer(): string {
   return "";
 }
 
-/** For QR links and the standalone launcher. The relay independently checks
- * its listener and the peer IP. A private-looking URL is not authentication. */
-export function privateStarlinkHttp(url: URL): boolean {
-  if (url.protocol !== "http:" || url.username || url.password) return false;
-  if (["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) return true;
-  if (!/^\d+\.\d+\.\d+\.\d+$/.test(url.hostname) || Number(url.port) < 1024) return false;
-  const [a, b] = url.hostname.split(".").map(Number);
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
-}
-
-// HTTP origins lack Crypto.randomUUID. Use the browser's CSPRNG for IDs in
-// the composer, terminal and spreadsheet instead of a Math.random fallback.
-export function ensureWebUUID(): void {
-  if (typeof crypto.randomUUID === "function") return;
-  Object.defineProperty(crypto, "randomUUID", { configurable: true, value: () => {
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
-    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
-  } });
-}
-
 /** Host pages never solicit a second machine's code. Switch via the neutral relay. */
 export function pairingEntry(href: string): string | null {
-  if (publicStarlink()) return null;
   const entry = new URL("./", href);
-  const lan = entry.pathname.match(/^\/sl-lan-(\d{4,5})-(\d{4,5})\/starlink\/$/);
-  if (lan && privateStarlinkHttp(entry) && entry.port === lan[2] && Number(lan[1]) >= 1024 && Number(lan[1]) <= 65535) {
-    entry.port = lan[1];
-    entry.pathname = "/starlink/";
-    return entry.href;
-  }
   if (!/^sl-[a-f0-9]{32}\./.test(entry.hostname)) return null;
   entry.hostname = entry.hostname.slice(entry.hostname.indexOf(".") + 1);
   return entry.href;

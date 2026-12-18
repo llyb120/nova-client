@@ -160,13 +160,6 @@ fn decode_message(message: Message) -> Result<Value, String> {
 /// Keep reqwest's system proxy and TLS validation; tunnel plain WS through HTTP proxies
 /// because forwarding Upgrade as an ordinary HTTP request can strip the upgrade headers.
 pub async fn upgrade(request: reqwest::RequestBuilder) -> Result<Option<WebSocketStream<reqwest::Upgraded>>, String> {
-    upgrade_with_proxy(request, true).await
-}
-
-pub(crate) async fn upgrade_with_proxy(
-    request: reqwest::RequestBuilder,
-    allow_system_proxy: bool,
-) -> Result<Option<WebSocketStream<reqwest::Upgraded>>, String> {
     let key = generate_key();
     let (client, request) = request.version(reqwest::Version::HTTP_11)
         .header("Connection", "Upgrade").header("Upgrade", "websocket")
@@ -177,7 +170,7 @@ pub(crate) async fn upgrade_with_proxy(
     let mut config = WebSocketConfig::default();
     config.max_message_size = Some(SSE_MAX_EVENT_BYTES);
     config.max_frame_size = Some(SSE_MAX_EVENT_BYTES);
-    if allow_system_proxy && request.url().scheme() == "http"
+    if request.url().scheme() == "http"
         && hyper_util::client::proxy::matcher::Matcher::from_system().intercept(&uri)
             .is_some_and(|proxy| matches!(proxy.uri().scheme_str(), Some("http" | "https"))) {
         return upgrade_via_proxy(client, request, config).await;
