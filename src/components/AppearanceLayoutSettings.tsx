@@ -1,4 +1,5 @@
 import { createSignal, onSettled, Show } from 'solid-js';
+import { isWebStarlinkMode } from '../starlink/env';
 import { api } from '../ipc';
 import { isStarlinkActive, starlinkStatus } from '../starlink/bridge';
 import { defaultWorkspaceLayout, setWorkspaceLayout, workspaceLayout } from '../workspaceLayout';
@@ -13,7 +14,7 @@ export default function AppearanceLayoutSettings() {
     const layout = await api.getWindowLayout();
     setWindowLayout(layout); setWidth(layout.width); setHeight(layout.height);
   };
-  onSettled(() => { void refresh().catch(error => setError(String(error))); });
+  onSettled(() => { if (!isWebStarlinkMode()) void refresh().catch(error => setError(String(error))); });
   const apply = async (patch: Parameters<typeof api.setWindowLayout>[0]) => {
     setBusy(true); setError('');
     try {
@@ -49,6 +50,7 @@ export default function AppearanceLayoutSettings() {
         <input class="appearance-range" aria-label="侧栏宽度比例" type="range" min="20" max="70" step="1" value={(workspaceLayout.widthRatio ?? .4) * 100} onInput={e => setWorkspaceLayout({widthRatio:Number(e.currentTarget.value) / 100})} />
       </div>
     </section>
+    <Show when={!isWebStarlinkMode()}>
     <section class="settings-group">
       <h3 class="settings-group-title">窗口布局</h3>
       <Show when={isStarlinkActive()}>
@@ -86,5 +88,6 @@ export default function AppearanceLayoutSettings() {
       </div>
       <Show when={error()}><span role="alert" class="field-hint">{error()}</span></Show>
     </section>
+    </Show>
   </>;
 }

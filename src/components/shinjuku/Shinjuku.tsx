@@ -1,9 +1,14 @@
 import { createEffect, createMemo, createSignal, Show, untrack } from "solid-js";
+import { onStarlinkReconnected } from "../../starlink/bridge";
+import { isWebStarlinkMode } from "../../starlink/env";
+import { themeModule } from "../../themeAssets";
 import { modelChoices, resolveAvailableModel, sceneModel, state } from "../../store";
 import type { mountDuo, Phase } from "./playback";
 import { teamFor, teams } from "./teams";
 import { Signature } from "./Signature";
 import "./stage.css";
+
+const loadPlayback = themeModule("playback", () => import("./playback"));
 
 interface Props {
   agentKind: string;
@@ -43,11 +48,15 @@ export default function Shinjuku(props: Props) {
 
   let base!: HTMLCanvasElement, overlay!: HTMLCanvasElement;
   let player: ReturnType<typeof mountDuo> | undefined;
-  const scene = createMemo(() => ({ group: selected(), thread: props.thread }));
+  const [revision, retry] = createSignal(0);
+  const scene = createMemo(() => ({ group: selected(), thread: props.thread, revision: revision() }));
   const [status, setStatus] = createSignal<{ scene: ReturnType<typeof scene>; phase: Phase }>();
   // 旧画面与标题一起保留，直至新模型的第一帧已经画好。
   const team = () => status()?.scene.group ?? scene().group;
   const phase = () => status()?.phase ?? "loading";
+  if (isWebStarlinkMode()) createEffect(phase, current => {
+    if (current === "error") return onStarlinkReconnected(() => retry(v => v + 1));
+  });
   const playing = () => phase() === "playing";
   const focused = () => props.focused !== false;
   let previousThread: string | undefined;
@@ -58,7 +67,7 @@ export default function Shinjuku(props: Props) {
     previousThread = thread;
     // 布局同步挂载。仅在主题启用时加载绘制代码和素材索引。
     let disposed = false;
-    void import("./playback").then(({ mountDuo }) => {
+    void loadPlayback().then(({ mountDuo }) => {
       if (disposed) return;
       player = mountDuo(
         group, chat, base, overlay,
