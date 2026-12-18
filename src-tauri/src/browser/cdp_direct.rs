@@ -26,6 +26,11 @@ const RETRY_AFTER: Duration = Duration::from_secs(15);
 const TABS_PER_SESSION: usize = 6;
 const IDLE_RECLAIM: Duration = Duration::from_secs(15 * 60);
 const COOKIE_RESYNC_AFTER: Duration = Duration::from_secs(60);
+const COOKIE_RETRY_AFTER_ERR: Duration = Duration::from_secs(10);
+const COOKIE_COLD_SYNC_BUDGET: Duration = Duration::from_secs(8);
+const COOKIE_NAV_SYNC_BUDGET: Duration = Duration::from_secs(4);
+const COOKIE_BG_SYNC_BUDGET: Duration = Duration::from_secs(6);
+const COOKIE_IMPORT_CHUNK: usize = 500;
 const STORAGE_RESYNC_AFTER: Duration = Duration::from_secs(300);
 const DEVTOOLS_LIMIT: usize = 500;
 const XHR_META_LIMIT: usize = 100;
@@ -1177,6 +1182,7 @@ impl CdpClient {
 
     async fn navigate_with_preload(&self, sid: &str, href: &str) -> Result<(), String> {
         let preload_id = if let Some(app) = self.inner.app.as_ref() {
+            ensure_cookies_for_navigation(app, self, href).await;
             if let Some(script) = prepare_origin_storage_preload_script(app, href).await {
                 self.call(
                     "Page.addScriptToEvaluateOnNewDocument",
@@ -5239,26 +5245,40 @@ impl CdpClient {
         Ok(res["cookies"].as_array().cloned().unwrap_or_default())
     }
 
-    pub(crate) async fn import_cookies(&self, cookies: &[Value]) -> Result<usize, String> {
+    pub(crate) async fn import_cookies(
+        &self,
+        cookies: &[Value],
+        priority_host: Option<&str>,
+    ) -> Result<usize, String> {
         if cookies.is_empty() {
             return Ok(0);
         }
         let existing = self.export_cookies().await.unwrap_or_default();
         let same: HashMap<String, String> = existing
             .iter()
-            .map(|c| (cookie_key(c), c["value"].as_str().unwrap_or_default().to_string()))
+            .map(|c| (cookie_key(c), cookie_fingerprint(c)))
             .collect();
-        let params: Vec<Value> = cookies
+        let mut prioritized: Vec<(u8, Value)> = cookies
             .iter()
-            .filter(|c| same.get(&cookie_key(c)).map(String::as_str) != Some(c["value"].as_str().unwrap_or_default()))
-            .filter_map(cookie_param)
+            .filter(|c| same.get(&cookie_key(c)).map(String::as_str) != Some(cookie_fingerprint(c).as_str()))
+            .filter_map(|c| {
+                let param = cookie_param(c)?;
+                let prio = priority_host
+                    .map(|h| cookie_host_priority(c["domain"].as_str().unwrap_or_default(), h))
+                    .unwrap_or(2);
+                Some((prio, param))
+            })
             .collect();
-        if params.is_empty() {
+        if prioritized.is_empty() {
             return Ok(0);
         }
+        if priority_host.is_some() {
+            prioritized.sort_by_key(|(prio, _)| *prio);
+        }
+        let params: Vec<Value> = prioritized.into_iter().map(|(_, p)| p).collect();
         let mut imported = 0usize;
         let mut last_err: Option<String> = None;
-        for chunk in params.chunks(200) {
+        for chunk in params.chunks(COOKIE_IMPORT_CHUNK) {
             match self.set_cookies_resilient(chunk).await {
                 Ok(n) => imported += n,
                 Err(err) => {
@@ -6291,6 +6311,7 @@ pub(crate) struct HeadlessManager {
     failure: Mutex<Option<(String, Instant)>>,
     cookies_from_disk: Mutex<bool>,
     last_cookie_sync: Mutex<Option<Instant>>,
+    last_cookie_sync_attempt: Mutex<Option<Instant>>,
     synced_storage_origins: Mutex<HashMap<String, Instant>>,
     notice: Mutex<Option<String>>,
     threads: Mutex<HashMap<String, Vec<String>>>,
@@ -6314,6 +6335,7 @@ pub(crate) fn init_headless(app: &AppHandle) {
         failure: Mutex::new(None),
         cookies_from_disk: Mutex::new(false),
         last_cookie_sync: Mutex::new(None),
+        last_cookie_sync_attempt: Mutex::new(None),
         synced_storage_origins: Mutex::new(HashMap::new()),
         notice: Mutex::new(None),
         threads: Mutex::new(HashMap::new()),
@@ -6381,6 +6403,7 @@ pub(crate) fn stop_headless(app: &AppHandle) {
     mgr.active_by_thread.lock().unwrap().clear();
     *mgr.failure.lock().unwrap() = None;
     *mgr.last_cookie_sync.lock().unwrap() = None;
+    *mgr.last_cookie_sync_attempt.lock().unwrap() = None;
     mgr.synced_storage_origins.lock().unwrap().clear();
     *mgr.notice.lock().unwrap() = None;
 }
@@ -6843,7 +6866,7 @@ pub(crate) async fn open_manual_tab(app: &AppHandle, thread_id: &str, url: Optio
     if !crate::browser::ext_ws::prefers_headless(app) {
         return Err("请先开启无头浏览器开关".into());
     }
-    let client = ensure_headless(app).await?;
+    let client = ensure_headless_for_url(app, url).await?;
     let target_url = url.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("about:blank");
     let tab = client.open_tab(target_url).await?;
     let Some(mgr) = app.try_state::<HeadlessManager>() else {
@@ -6880,15 +6903,25 @@ pub(crate) async fn dismiss_headless_cursor(app: &AppHandle, tag: Option<&str>) 
 }
 
 pub(crate) async fn ensure_headless(app: &AppHandle) -> Result<CdpClient, String> {
+    ensure_headless_for_url(app, None).await
+}
+
+pub(crate) async fn ensure_headless_for_url(
+    app: &AppHandle,
+    target_url: Option<&str>,
+) -> Result<CdpClient, String> {
+    let priority_host = target_url
+        .and_then(|raw| normalized_url(raw).ok())
+        .and_then(|u| u.host_str().map(str::to_string));
     touch(app);
     if let Some(c) = current_client(app) {
-        maybe_resync_cookies(app, &c).await;
+        maybe_resync_cookies(app, &c, priority_host.as_deref()).await;
         return Ok(c);
     }
     let mgr = app.state::<HeadlessManager>();
     let _lock = mgr.start.lock().await;
     if let Some(c) = current_client(app) {
-        maybe_resync_cookies(app, &c).await;
+        maybe_resync_cookies(app, &c, priority_host.as_deref()).await;
         return Ok(c);
     }
     if let Some((err, at)) = mgr.failure.lock().unwrap().as_ref() {
@@ -6905,14 +6938,15 @@ pub(crate) async fn ensure_headless(app: &AppHandle) -> Result<CdpClient, String
     mgr.active_by_thread.lock().unwrap().clear();
     match launch_headless(app, &mgr).await {
         Ok(client) => {
-            *mgr.client.lock().unwrap() = Some(client.clone());
-            mgr.epoch.fetch_add(1, Ordering::Release);
             *mgr.failure.lock().unwrap() = None;
             *mgr.last_cookie_sync.lock().unwrap() = None;
+            *mgr.last_cookie_sync_attempt.lock().unwrap() = None;
             mgr.synced_storage_origins.lock().unwrap().clear();
-            // Wait (bounded 2s) for real Chrome login-cookie sync BEFORE returning so the very first
-            // navigation already carries up-to-date cookies even when Windows locks Chrome's Cookies DB.
-            sync_cookies_bounded(app, &client, Duration::from_secs(2)).await;
+            // Wait (bounded 8s) for real Chrome login-cookie sync BEFORE publishing `mgr.client` so
+            // neither the first navigation nor concurrent callers race onto an un-synced instance.
+            sync_cookies_bounded(app, &client, COOKIE_COLD_SYNC_BUDGET, priority_host.as_deref()).await;
+            *mgr.client.lock().unwrap() = Some(client.clone());
+            mgr.epoch.fetch_add(1, Ordering::Release);
             Ok(client)
         }
         Err(err) => {
@@ -6924,30 +6958,102 @@ pub(crate) async fn ensure_headless(app: &AppHandle) -> Result<CdpClient, String
     }
 }
 
-async fn maybe_resync_cookies(app: &AppHandle, client: &CdpClient) {
-    if !crate::browser::ext_ws::is_connected(app) {
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CookieSyncAction {
+    Skip,
+    SyncBlocking,
+    SyncBackground,
+}
+
+fn decide_cookie_sync_action(
+    last_success: Option<Instant>,
+    last_attempt: Option<Instant>,
+    now: Instant,
+    for_navigation: bool,
+) -> CookieSyncAction {
+    if last_attempt.is_some_and(|at| now.saturating_duration_since(at) < COOKIE_RETRY_AFTER_ERR) {
+        return CookieSyncAction::Skip;
     }
-    let needs_sync = app.try_state::<HeadlessManager>().is_some_and(|mgr| {
-        mgr.last_cookie_sync
-            .lock()
-            .unwrap()
-            .is_none_or(|at| at.elapsed() >= COOKIE_RESYNC_AFTER)
-    });
-    if needs_sync {
-        // Run periodic 60s cookie resync asynchronously in background so hot-path tool calls never stall!
-        if let Some(mgr) = app.try_state::<HeadlessManager>() {
-            *mgr.last_cookie_sync.lock().unwrap() = Some(Instant::now());
+    match last_success {
+        None => CookieSyncAction::SyncBlocking,
+        Some(ok_at) if now.saturating_duration_since(ok_at) >= COOKIE_RESYNC_AFTER => {
+            if for_navigation {
+                CookieSyncAction::SyncBlocking
+            } else {
+                CookieSyncAction::SyncBackground
+            }
         }
-        let app = app.clone();
-        let client = client.clone();
-        tauri::async_runtime::spawn(async move {
-            sync_cookies_bounded(&app, &client, Duration::from_secs(3)).await;
-        });
+        Some(_) => CookieSyncAction::Skip,
     }
 }
 
-async fn sync_cookies_bounded(app: &AppHandle, headless: &CdpClient, budget: Duration) {
+async fn maybe_resync_cookies(app: &AppHandle, client: &CdpClient, priority_host: Option<&str>) {
+    if !crate::browser::ext_ws::is_connected(app) {
+        return;
+    }
+    let action = app
+        .try_state::<HeadlessManager>()
+        .map(|mgr| {
+            let last_ok = *mgr.last_cookie_sync.lock().unwrap();
+            let last_try = *mgr.last_cookie_sync_attempt.lock().unwrap();
+            decide_cookie_sync_action(last_ok, last_try, Instant::now(), false)
+        })
+        .unwrap_or(CookieSyncAction::Skip);
+    match action {
+        CookieSyncAction::Skip => {}
+        CookieSyncAction::SyncBlocking => {
+            sync_cookies_bounded(app, client, COOKIE_NAV_SYNC_BUDGET, priority_host).await;
+        }
+        CookieSyncAction::SyncBackground => {
+            if let Some(mgr) = app.try_state::<HeadlessManager>() {
+                *mgr.last_cookie_sync_attempt.lock().unwrap() = Some(Instant::now());
+            }
+            let app = app.clone();
+            let client = client.clone();
+            let host = priority_host.map(str::to_string);
+            tauri::async_runtime::spawn(async move {
+                sync_cookies_bounded(&app, &client, COOKIE_BG_SYNC_BUDGET, host.as_deref()).await;
+            });
+        }
+    }
+}
+
+async fn ensure_cookies_for_navigation(app: &AppHandle, client: &CdpClient, href: &str) {
+    let Ok(parsed) = tauri::Url::parse(href) else { return };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return;
+    }
+    if !crate::browser::ext_ws::is_connected(app) {
+        return;
+    }
+    let priority_host = parsed.host_str().map(str::to_string);
+    let (action, never_synced) = app
+        .try_state::<HeadlessManager>()
+        .map(|mgr| {
+            let last_ok = *mgr.last_cookie_sync.lock().unwrap();
+            let last_try = *mgr.last_cookie_sync_attempt.lock().unwrap();
+            (
+                decide_cookie_sync_action(last_ok, last_try, Instant::now(), true),
+                last_ok.is_none(),
+            )
+        })
+        .unwrap_or((CookieSyncAction::Skip, false));
+    if matches!(action, CookieSyncAction::SyncBlocking) {
+        let budget = if never_synced {
+            COOKIE_COLD_SYNC_BUDGET
+        } else {
+            COOKIE_NAV_SYNC_BUDGET
+        };
+        sync_cookies_bounded(app, client, budget, priority_host.as_deref()).await;
+    }
+}
+
+async fn sync_cookies_bounded(
+    app: &AppHandle,
+    headless: &CdpClient,
+    budget: Duration,
+    priority_host: Option<&str>,
+) {
     let Some(mgr) = app.try_state::<HeadlessManager>() else { return };
     let _guard = mgr.cookie_sync.lock().await;
     let disk_cookies = *mgr.cookies_from_disk.lock().unwrap();
@@ -6959,7 +7065,8 @@ async fn sync_cookies_bounded(app: &AppHandle, headless: &CdpClient, budget: Dur
         };
         return;
     }
-    let res = match tokio::time::timeout(budget, sync_cookies_from_real(app, headless)).await {
+    *mgr.last_cookie_sync_attempt.lock().unwrap() = Some(Instant::now());
+    let res = match tokio::time::timeout(budget, sync_cookies_from_real(app, headless, priority_host)).await {
         Ok(r) => r,
         Err(_) => Err("同步真实 Chrome 登录态超时".into()),
     };
@@ -6983,19 +7090,33 @@ async fn sync_cookies_bounded(app: &AppHandle, headless: &CdpClient, budget: Dur
     *mgr.notice.lock().unwrap() = notice;
 }
 
-async fn sync_cookies_from_real(app: &AppHandle, headless: &CdpClient) -> Result<usize, String> {
+async fn sync_cookies_from_real(
+    app: &AppHandle,
+    headless: &CdpClient,
+    priority_host: Option<&str>,
+) -> Result<usize, String> {
     let cookies = crate::browser::ext_ws::export_cookies(app).await?;
-    headless.import_cookies(&cookies).await
+    headless.import_cookies(&cookies, priority_host).await
 }
 
+#[cfg(test)]
 fn build_origin_storage_preload_script(origin: &str, pairs: &[Vec<String>]) -> Option<String> {
-    if pairs.is_empty() {
+    build_origin_storage_preload_script_full(origin, pairs, &[])
+}
+
+fn build_origin_storage_preload_script_full(
+    origin: &str,
+    local_pairs: &[Vec<String>],
+    session_pairs: &[Vec<String>],
+) -> Option<String> {
+    if local_pairs.is_empty() && session_pairs.is_empty() {
         return None;
     }
     let origin_json = serde_json::to_string(origin).ok()?;
-    let pairs_json = serde_json::to_string(pairs).ok()?;
+    let local_json = serde_json::to_string(local_pairs).ok()?;
+    let session_json = serde_json::to_string(session_pairs).ok()?;
     Some(format!(
-        "(()=>{{try{{if(location.origin!=={origin_json})return;const pairs={pairs_json};for(const p of pairs){{if(Array.isArray(p)&&p.length===2&&typeof p[0]==='string'&&typeof p[1]==='string'){{try{{localStorage.setItem(p[0],p[1]);}}catch{{}}}}}}}}catch{{}}}})();"
+        "(()=>{{try{{if(location.origin!=={origin_json})return;for(const p of {local_json}){{if(Array.isArray(p)&&p.length===2&&typeof p[0]==='string'&&typeof p[1]==='string'){{try{{localStorage.setItem(p[0],p[1]);}}catch{{}}}}}}for(const p of {session_json}){{if(Array.isArray(p)&&p.length===2&&typeof p[0]==='string'&&typeof p[1]==='string'){{try{{sessionStorage.setItem(p[0],p[1]);}}catch{{}}}}}}}}catch{{}}}})();"
     ))
 }
 
@@ -7018,14 +7139,14 @@ async fn prepare_origin_storage_preload_script(app: &AppHandle, href: &str) -> O
             return None;
         }
     }
-    let pairs = tokio::time::timeout(
-        Duration::from_millis(1500),
-        crate::browser::ext_ws::export_origin_storage(app, &origin),
+    let snap = tokio::time::timeout(
+        Duration::from_millis(2000),
+        crate::browser::ext_ws::export_origin_storage_snapshot(app, &origin),
     )
     .await
     .ok()?
     .ok()?;
-    let script = build_origin_storage_preload_script(&origin, &pairs)?;
+    let script = build_origin_storage_preload_script_full(&origin, &snap.local, &snap.session)?;
     mgr.synced_storage_origins
         .lock()
         .unwrap()
@@ -7082,11 +7203,12 @@ async fn launch_headless(app: &AppHandle, mgr: &HeadlessManager) -> Result<CdpCl
     let chrome = crate::browser::ext_ws::find_chrome()
         .ok_or("未找到 Google Chrome：无头浏览器需要本机安装 Chrome")?;
     let profile = mgr.profile.clone();
+    let chrome_for_seed = chrome.clone();
     // Run filesystem profile seeding off the async runtime thread so Tokio workers never block!
     let (copied, cookies_from_disk, warnings) = tokio::task::spawn_blocking(move || {
         let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
         cleanup_stale_seed_tmp(&profile);
-        seed_profile(&profile)
+        seed_profile_for_exe(&chrome_for_seed, &profile)
     })
     .await
     .map_err(|e| format!("初始化无头配置目录失败：{e}"))?;
@@ -7182,24 +7304,132 @@ pub(crate) fn prune_dead_tabs(app: &AppHandle, live_tags: &HashSet<String>) {
     }
 }
 
+fn normalize_partition_key(raw: &Value) -> Option<Value> {
+    match raw {
+        Value::Object(obj) => {
+            let site = obj
+                .get("topLevelSite")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let cross = obj
+                .get("hasCrossSiteAncestor")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(json!({
+                "topLevelSite": site,
+                "hasCrossSiteAncestor": cross,
+            }))
+        }
+        Value::String(s) => {
+            let site = s.trim();
+            if site.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "topLevelSite": site,
+                "hasCrossSiteAncestor": false,
+            }))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn cookie_key(cookie: &Value) -> String {
+    let part = cookie
+        .get("partitionKey")
+        .filter(|v| !v.is_null())
+        .and_then(normalize_partition_key)
+        .map(|pk| {
+            format!(
+                "{}:{}",
+                pk["topLevelSite"].as_str().unwrap_or_default(),
+                pk["hasCrossSiteAncestor"].as_bool().unwrap_or(false)
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "{}\u{1}{}\u{1}{}",
+        "{}\u{1}{}\u{1}{}\u{1}{}",
         cookie["name"].as_str().unwrap_or_default(),
         cookie["domain"].as_str().unwrap_or_default(),
-        cookie["path"].as_str().unwrap_or_default()
+        cookie["path"].as_str().unwrap_or_default(),
+        part
     )
 }
 
-pub(crate) fn cookie_param(cookie: &Value) -> Option<Value> {
-    if cookie.get("partitionKey").is_some_and(|k| !k.is_null()) {
-        return None;
+fn cookie_fingerprint(cookie: &Value) -> String {
+    let exp = cookie["expires"]
+        .as_f64()
+        .filter(|e| *e > 0.0)
+        .map(|e| e.round() as i64)
+        .unwrap_or(-1);
+    format!(
+        "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
+        cookie["value"].as_str().unwrap_or_default(),
+        cookie["secure"] == true,
+        cookie["httpOnly"] == true,
+        cookie["sameSite"].as_str().unwrap_or_default(),
+        cookie["sourceScheme"].as_str().unwrap_or_default(),
+        cookie["sourcePort"].as_i64().unwrap_or(0),
+        exp
+    )
+}
+
+fn registrable_tail(host: &str) -> Option<&str> {
+    let trimmed = host.trim().trim_start_matches('.').trim_end_matches('.');
+    let mut dots = trimmed.rmatch_indices('.');
+    let _last = dots.next()?;
+    match dots.next() {
+        Some((idx, _)) => Some(&trimmed[idx + 1..]),
+        None => Some(trimmed),
     }
+}
+
+fn is_sso_or_auth_domain(domain: &str) -> bool {
+    let clean = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    clean.split('.').any(|label| {
+        matches!(
+            label,
+            "sso" | "oauth" | "auth" | "login" | "signin" | "passport" | "account" | "accounts" | "idp" | "cas" | "iam" | "tai"
+        )
+    })
+}
+
+fn cookie_host_priority(cookie_domain: &str, target_host: &str) -> u8 {
+    let cd = cookie_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let th = target_host.trim().trim_start_matches('.').to_ascii_lowercase();
+    if cd.is_empty() || th.is_empty() {
+        return 2;
+    }
+    if th == cd || th.ends_with(&format!(".{cd}")) {
+        return 0;
+    }
+    if let (Some(ct), Some(tt)) = (registrable_tail(&cd), registrable_tail(&th)) {
+        if ct == tt {
+            return 1;
+        }
+    }
+    if is_sso_or_auth_domain(&cd) {
+        return 1;
+    }
+    2
+}
+
+pub(crate) fn cookie_param(cookie: &Value) -> Option<Value> {
     let name = cookie["name"].as_str().filter(|n| !n.is_empty())?;
     let value = cookie["value"].as_str()?;
     let domain = cookie["domain"].as_str().filter(|d| !d.is_empty())?;
     let secure = cookie["secure"] == true;
     let path = cookie["path"].as_str().filter(|p| !p.is_empty()).unwrap_or("/");
+    let partition_key = match cookie.get("partitionKey") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            if !secure {
+                return None;
+            }
+            Some(normalize_partition_key(raw)?)
+        }
+    };
     if name.starts_with("__Secure-") && !secure {
         return None;
     }
@@ -7213,6 +7443,8 @@ pub(crate) fn cookie_param(cookie: &Value) -> Option<Value> {
     if domain.starts_with('.') {
         param["domain"] = json!(domain);
     } else {
+        // Keep `http://` when `secure == false` so Chrome does not silently upgrade `secure`
+        // to `true`, while `sourceScheme` below still preserves HTTPS origin for Schemeful Same-Site.
         let scheme = if secure { "https" } else { "http" };
         param["url"] = json!(format!("{scheme}://{domain}{path}"));
     }
@@ -7220,6 +7452,20 @@ pub(crate) fn cookie_param(cookie: &Value) -> Option<Value> {
         if ss != "None" || secure {
             param["sameSite"] = json!(ss);
         }
+    }
+    if let Some(src_scheme) = cookie["sourceScheme"]
+        .as_str()
+        .filter(|v| matches!(*v, "Secure" | "NonSecure"))
+    {
+        if src_scheme != "NonSecure" || !secure {
+            param["sourceScheme"] = json!(src_scheme);
+        }
+    }
+    if let Some(port) = cookie["sourcePort"].as_i64().filter(|p| (1..=65535).contains(p)) {
+        param["sourcePort"] = json!(port);
+    }
+    if let Some(pk) = partition_key {
+        param["partitionKey"] = pk;
     }
     if let Some(exp) = cookie["expires"].as_f64().filter(|e| *e > 0.0) {
         param["expires"] = json!(exp);
@@ -7241,8 +7487,31 @@ fn cleanup_stale_seed_tmp(profile: &Path) {
     }
 }
 
-fn seed_profile(target: &Path) -> (usize, bool, Vec<String>) {
-    let Some(source) = chrome_user_data_dir() else {
+fn detect_source_profile_name(source: &Path) -> String {
+    let local_state = source.join("Local State");
+    if let Ok(raw) = std::fs::read_to_string(&local_state) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(name) = val
+                .pointer("/profile/last_used")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && *s != "."
+                        && *s != ".."
+                        && !s.contains(['/', '\\', '\0'])
+                        && source.join(s).is_dir()
+                })
+            {
+                return name.to_string();
+            }
+        }
+    }
+    "Default".to_string()
+}
+
+fn seed_profile_for_exe(chrome_exe: &Path, target: &Path) -> (usize, bool, Vec<String>) {
+    let Some(source) = browser_user_data_dir_for_exe(chrome_exe).or_else(chrome_user_data_dir) else {
         return (0, false, vec!["未找到本机 Chrome 用户目录：无头浏览器将不带本机登录态".into()]);
     };
     seed_profile_from(&source, target)
@@ -7250,38 +7519,60 @@ fn seed_profile(target: &Path) -> (usize, bool, Vec<String>) {
 
 fn seed_profile_from(source: &Path, target: &Path) -> (usize, bool, Vec<String>) {
     let mut copied = 0;
-    let mut cookies = false;
+    let mut modern_cookies_copied = false;
+    let mut legacy_cookies_copied = false;
     let mut warnings = Vec::new();
-    // Skip `Default/IndexedDB` (often hundreds of MB to multi-GB on active profiles);
+    let src_profile = detect_source_profile_name(source);
+    let has_modern_cookies_src = source.join(&src_profile).join("Network").join("Cookies").exists();
+
+    let local_state_src = source.join("Local State");
+    if local_state_src.exists() {
+        let (ok, w) = copy_path_best_effort(&local_state_src, &target.join("Local State"), "Local State");
+        warnings.extend(w);
+        if ok {
+            copied += 1;
+        }
+    }
+
+    // Skip `IndexedDB` (often hundreds of MB to multi-GB on active profiles);
     // Cookies + Local/Session Storage + live origin_storage_export cover auth without multi-second cold start.
-    let entries: [&[&str]; 10] = [
-        &["Local State"],
-        &["Default", "Cookies"],
-        &["Default", "Cookies-journal"],
-        &["Default", "Cookies-wal"],
-        &["Default", "Network", "Cookies"],
-        &["Default", "Network", "Cookies-journal"],
-        &["Default", "Network", "Cookies-wal"],
-        &["Default", "Local Storage"],
-        &["Default", "Session Storage"],
-        &["Default", "Web Data"],
+    let profile_entries: [&[&str]; 9] = [
+        &["Cookies"],
+        &["Cookies-journal"],
+        &["Cookies-wal"],
+        &["Network", "Cookies"],
+        &["Network", "Cookies-journal"],
+        &["Network", "Cookies-wal"],
+        &["Local Storage"],
+        &["Session Storage"],
+        &["Web Data"],
     ];
-    for parts in entries {
-        let from = parts.iter().fold(source.to_path_buf(), |p, part| p.join(part));
+    for parts in profile_entries {
+        let from = parts
+            .iter()
+            .fold(source.join(&src_profile), |p, part| p.join(part));
         if !from.exists() {
             continue;
         }
-        let to = parts.iter().fold(target.to_path_buf(), |p, part| p.join(part));
-        let label = parts.join("/");
+        // Headless Chrome always opens the `Default` profile inside its isolated `--user-data-dir`.
+        let to = parts
+            .iter()
+            .fold(target.join("Default"), |p, part| p.join(part));
+        let label = format!("{src_profile}/{}", parts.join("/"));
         let (ok, dir_warnings) = copy_path_best_effort(&from, &to, &label);
         warnings.extend(dir_warnings);
         if ok {
             copied += 1;
-            if parts.last() == Some(&"Cookies") {
-                cookies = true;
+            if parts == ["Network", "Cookies"] {
+                modern_cookies_copied = true;
+            } else if parts == ["Cookies"] {
+                legacy_cookies_copied = true;
             }
         }
     }
+    // When Chrome 96+ `Network/Cookies` exists, an obsolete leftover `Cookies` file MUST NOT
+    // mark disk cookies as fresh if `Network/Cookies` failed (e.g. Windows exclusive lock).
+    let cookies = modern_cookies_copied || (!has_modern_cookies_src && legacy_cookies_copied);
     (copied, cookies, warnings)
 }
 
@@ -7384,6 +7675,48 @@ fn copy_path_best_effort(from: &Path, to: &Path, label: &str) -> (bool, Vec<Stri
     }
 }
 
+fn browser_user_data_dir_for_exe(chrome_exe: &Path) -> Option<PathBuf> {
+    let low = chrome_exe.to_string_lossy().to_ascii_lowercase();
+    #[cfg(windows)]
+    {
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        let dir = if low.contains("msedge") || low.contains("microsoft\\edge") || low.contains("microsoft/edge") {
+            base.join("Microsoft").join("Edge").join("User Data")
+        } else if low.contains("chromium") {
+            base.join("Chromium").join("User Data")
+        } else {
+            base.join("Google").join("Chrome").join("User Data")
+        };
+        dir.exists().then_some(dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let base = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
+        let dir = if low.contains("microsoft edge") {
+            base.join("Microsoft Edge")
+        } else if low.contains("chrome canary") {
+            base.join("Google/Chrome Canary")
+        } else if low.contains("chromium") {
+            base.join("Chromium")
+        } else {
+            base.join("Google/Chrome")
+        };
+        dir.exists().then_some(dir)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = PathBuf::from(std::env::var_os("HOME")?).join(".config");
+        let dir = if low.contains("edge") {
+            base.join("microsoft-edge")
+        } else if low.contains("chromium") {
+            base.join("chromium")
+        } else {
+            base.join("google-chrome")
+        };
+        dir.exists().then_some(dir)
+    }
+}
+
 fn chrome_user_data_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -7434,6 +7767,101 @@ mod tests {
             "name": "sid", "value": "1", "domain": ".intlgame.com", "path": "/", "secure": true, "sameSite": "None"
         })).expect("secure SameSite=None cookie");
         assert_eq!(secure_none["sameSite"], "None");
+
+        // Preserve CHIPS partitionKey + sourceScheme + sourcePort (rejecting invalid non-secure partitioned cookie).
+        let partitioned = cookie_param(&json!({
+            "name": "tai_sso", "value": "tok", "domain": "tai.it.tencent.com", "path": "/",
+            "secure": true, "httpOnly": true, "sameSite": "None",
+            "sourceScheme": "Secure", "sourcePort": 443,
+            "partitionKey": { "topLevelSite": "https://woa.com", "hasCrossSiteAncestor": true }
+        })).expect("valid partitioned cookie must be preserved");
+        assert_eq!(partitioned["partitionKey"]["topLevelSite"], "https://woa.com");
+        assert_eq!(partitioned["partitionKey"]["hasCrossSiteAncestor"], true);
+        assert_eq!(partitioned["sourceScheme"], "Secure");
+        assert_eq!(partitioned["sourcePort"], 443);
+
+        assert!(cookie_param(&json!({
+            "name": "bad_part", "value": "tok", "domain": "tai.it.tencent.com", "path": "/",
+            "secure": false, "partitionKey": { "topLevelSite": "https://woa.com", "hasCrossSiteAncestor": true }
+        })).is_none());
+
+        // Non-secure cookie originating from HTTPS preserves sourceScheme=Secure while keeping http:// url so Chrome does not flip secure=true.
+        let https_nonsecure = cookie_param(&json!({
+            "name": "oa_ticket", "value": "abc", "domain": "iwiki.woa.com", "path": "/",
+            "secure": false, "httpOnly": true, "sameSite": "Lax", "sourceScheme": "Secure", "sourcePort": 443
+        })).expect("https-origin non-secure cookie");
+        assert_eq!(https_nonsecure["url"], "http://iwiki.woa.com/");
+        assert_eq!(https_nonsecure["secure"], false);
+        assert_eq!(https_nonsecure["sourceScheme"], "Secure");
+        assert_eq!(https_nonsecure["sourcePort"], 443);
+
+        // Partitioned and unpartitioned cookies with same (name, domain, path) have distinct cookie_key.
+        let k_unpart = cookie_key(&json!({"name": "sid", "domain": "tai.it.tencent.com", "path": "/"}));
+        let k_part = cookie_key(&json!({
+            "name": "sid", "domain": "tai.it.tencent.com", "path": "/",
+            "partitionKey": { "topLevelSite": "https://woa.com", "hasCrossSiteAncestor": true }
+        }));
+        assert_ne!(k_unpart, k_part);
+    }
+
+    #[test]
+    fn cookie_priority_and_sync_scheduling_favor_target_and_sso_domains() {
+        assert_eq!(cookie_host_priority("iwiki.woa.com", "iwiki.woa.com"), 0);
+        assert_eq!(cookie_host_priority(".woa.com", "iwiki.woa.com"), 0);
+        assert_eq!(cookie_host_priority("docs.woa.com", "iwiki.woa.com"), 1);
+        assert_eq!(cookie_host_priority("tai.it.tencent.com", "iwiki.woa.com"), 1);
+        assert_eq!(cookie_host_priority(".sso.corp.example", "iwiki.woa.com"), 1);
+        assert_eq!(cookie_host_priority(".unrelated.org", "iwiki.woa.com"), 2);
+
+        let t0 = Instant::now();
+        // Never synced -> blocking sync immediately.
+        assert_eq!(decide_cookie_sync_action(None, None, t0, true), CookieSyncAction::SyncBlocking);
+        assert_eq!(decide_cookie_sync_action(None, None, t0, false), CookieSyncAction::SyncBlocking);
+        // Recent failure attempt (< 10s) -> skip backoff; after 10s -> retry blocking.
+        assert_eq!(decide_cookie_sync_action(None, Some(t0), t0 + Duration::from_secs(3), true), CookieSyncAction::Skip);
+        assert_eq!(decide_cookie_sync_action(None, Some(t0), t0 + COOKIE_RETRY_AFTER_ERR, true), CookieSyncAction::SyncBlocking);
+        // Fresh success (< 60s) -> skip; stale (>= 60s) -> blocking on nav, background on hot-path.
+        assert_eq!(decide_cookie_sync_action(Some(t0), Some(t0), t0 + Duration::from_secs(30), true), CookieSyncAction::Skip);
+        assert_eq!(decide_cookie_sync_action(Some(t0), Some(t0), t0 + COOKIE_RESYNC_AFTER, true), CookieSyncAction::SyncBlocking);
+        assert_eq!(decide_cookie_sync_action(Some(t0), Some(t0), t0 + COOKIE_RESYNC_AFTER, false), CookieSyncAction::SyncBackground);
+    }
+
+    #[test]
+    fn seed_profile_uses_last_used_profile_and_avoids_legacy_cookie_false_positive() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("Local State"),
+            r#"{"profile":{"last_used":"Profile 1"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(src.path().join("Profile 1/Network")).unwrap();
+        std::fs::write(src.path().join("Profile 1/Network/Cookies"), b"work-cookies").unwrap();
+        std::fs::create_dir_all(src.path().join("Default/Network")).unwrap();
+        std::fs::write(src.path().join("Default/Network/Cookies"), b"personal-cookies").unwrap();
+
+        let (copied, has_cookies, warnings) = seed_profile_from(src.path(), dst.path());
+        assert!(has_cookies);
+        assert!(copied >= 2);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            std::fs::read(dst.path().join("Default/Network/Cookies")).unwrap(),
+            b"work-cookies",
+            "must seed active Profile 1 cookies into headless Default profile"
+        );
+
+        // If modern Network/Cookies exists and fails to copy, a legacy Default/Cookies MUST NOT flip has_cookies=true!
+        let src2 = tempfile::tempdir().unwrap();
+        let dst2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src2.path().join("Default/Network")).unwrap();
+        std::fs::write(src2.path().join("Default/Cookies"), b"obsolete-legacy").unwrap();
+        std::fs::write(src2.path().join("Default/Network/Cookies"), b"locked-modern").unwrap();
+        // Pre-create a directory at the target file path so std::fs::copy deterministically fails for Network/Cookies.
+        std::fs::create_dir_all(dst2.path().join("Default/Network/Cookies")).unwrap();
+
+        let (_copied2, has_cookies2, warnings2) = seed_profile_from(src2.path(), dst2.path());
+        assert!(!has_cookies2, "legacy Cookies copy must NOT mask failed Network/Cookies copy");
+        assert!(!warnings2.is_empty(), "failed Network/Cookies copy must produce a warning");
     }
 
     #[test]
@@ -7473,6 +7901,16 @@ mod tests {
         .expect("script");
         assert!(script.contains("http://cp.intlgame.com"));
         assert!(script.contains("localStorage.setItem"));
+
+        let sess_only = build_origin_storage_preload_script_full(
+            "https://iwiki.woa.com",
+            &[],
+            &[vec!["oauth_state".into(), "xyz".into()]],
+        )
+        .expect("sessionStorage-only preload script");
+        assert!(sess_only.contains("https://iwiki.woa.com"));
+        assert!(sess_only.contains("sessionStorage.setItem"));
+        assert!(sess_only.contains("oauth_state"));
     }
 
     #[tokio::test]

@@ -1988,6 +1988,9 @@ pub(crate) async fn execute_tool_cancellable(
         status["headlessPreferred"] = json!(dual_enabled && !headed_locked);
         status["headlessRunning"] = json!(headless_running);
         status["activeTab"] = json!(bound_tab);
+        if let Some(notice) = cdp_direct::notice(app) {
+            status["headlessNotice"] = json!(notice);
+        }
         return Ok(status);
     }
 
@@ -2250,7 +2253,8 @@ async fn exec_tabs<L>(
     let guard = tab_mutex.lock().await;
 
     if headless {
-        let client = cdp_direct::ensure_headless(app).await?;
+        let url_hint = matches!(action, "open" | "goto").then(|| args["url"].as_str()).flatten();
+        let client = cdp_direct::ensure_headless_for_url(app, url_hint).await?;
         let epoch = cdp_direct::headless_epoch(app);
         match action {
             "list" => {
@@ -2318,6 +2322,9 @@ async fn exec_tabs<L>(
                         Err(e) => out["viewError"] = json!(e),
                     }
                 }
+                if let Some(notice) = cdp_direct::notice(app) {
+                    out["authSyncWarning"] = json!(notice);
+                }
                 Ok(out)
             }
             "goto" | "switch" | "close" | "back" | "forward" | "reload" => {
@@ -2365,6 +2372,9 @@ async fn exec_tabs<L>(
                                 }
                                 Err(e) => out["viewError"] = json!(e),
                             }
+                        }
+                        if let Some(notice) = cdp_direct::notice(app) {
+                            out["authSyncWarning"] = json!(notice);
                         }
                         return Ok(out);
                     }
@@ -2428,6 +2438,11 @@ async fn exec_tabs<L>(
                             merge_object(&mut out, formatted);
                         }
                         Err(e) => out["viewError"] = json!(e),
+                    }
+                }
+                if matches!(action, "goto" | "reload") {
+                    if let Some(notice) = cdp_direct::notice(app) {
+                        out["authSyncWarning"] = json!(notice);
                     }
                 }
                 Ok(out)
@@ -2718,6 +2733,11 @@ async fn exec_view(
         formatted["nativeOverlays"] = json!(view_overlays);
         if let Some(h) = view_handoff {
             formatted["handoff"] = h;
+        }
+    }
+    if headless {
+        if let Some(notice) = cdp_direct::notice(app) {
+            formatted["authSyncWarning"] = json!(notice);
         }
     }
     Ok(formatted)

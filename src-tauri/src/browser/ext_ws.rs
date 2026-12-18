@@ -1,4 +1,4 @@
-//! Persistent local WebSocket bridge for the Nova Chrome extension (v0.2.23+).
+//! Persistent local WebSocket bridge for the Nova Chrome extension (v0.2.24+).
 //! Full-duplex WebSocket frames (JSON + optional binary JPEG frames), cooperative cancel
 //! propagation, semver upgrade verification, and connection-status event emission.
 use crate::browser::protocol::{runtime_hash as proto_runtime_hash, stamped_page_runtime};
@@ -397,6 +397,26 @@ impl ExtBridge {
         *primary = Some(chosen_id.clone());
         let c = clients.get(&chosen_id)?;
         Some((chosen_id, c.conn_id, c.browser, c.tx.clone()))
+    }
+
+    fn ordered_clients(&self) -> Vec<(String, u64, &'static str, mpsc::UnboundedSender<String>)> {
+        let primary = self.primary_client();
+        let primary_id = primary.as_ref().map(|(id, _, _, _)| id.clone());
+        let mut out = Vec::new();
+        if let Some(p) = primary {
+            out.push(p);
+        }
+        let clients = self.clients.lock().unwrap();
+        let mut rest: Vec<_> = clients
+            .iter()
+            .filter(|(id, _)| primary_id.as_deref() != Some(id.as_str()))
+            .map(|(id, c)| (id.clone(), c.conn_id, c.browser, c.tx.clone(), c.connected_at))
+            .collect();
+        rest.sort_by_key(|(_, _, _, _, at)| *at);
+        for (id, conn_id, browser, tx, _) in rest {
+            out.push((id, conn_id, browser, tx));
+        }
+        out
     }
 
     fn session_prefer(&self, owner: &str) -> bool {
@@ -830,15 +850,13 @@ pub(crate) async fn request_with_binary_notified(
     Ok((reply.value, reply.binary))
 }
 
-pub(crate) async fn export_cookies(app: &AppHandle) -> Result<Vec<Value>, String> {
-    let res = request(app, "cookies_export", json!({})).await?;
-    Ok(res["cookies"].as_array().cloned().unwrap_or_default())
+pub(crate) struct OriginStorageSnapshot {
+    pub(crate) local: Vec<Vec<String>>,
+    pub(crate) session: Vec<Vec<String>>,
 }
 
-pub(crate) async fn export_origin_storage(app: &AppHandle, origin: &str) -> Result<Vec<Vec<String>>, String> {
-    let res = request(app, "origin_storage_export", json!({ "origin": origin })).await?;
-    let pairs = res["pairs"]
-        .as_array()
+fn parse_storage_pairs(val: &Value) -> Vec<Vec<String>> {
+    val.as_array()
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| {
@@ -853,8 +871,100 @@ pub(crate) async fn export_origin_storage(app: &AppHandle, origin: &str) -> Resu
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    Ok(pairs)
+        .unwrap_or_default()
+}
+
+pub(crate) async fn export_cookies(app: &AppHandle) -> Result<Vec<Value>, String> {
+    let state = bridge(app);
+    let clients = state.ordered_clients();
+    if clients.is_empty() {
+        let res = request(app, "cookies_export", json!({})).await?;
+        return Ok(res["cookies"].as_array().cloned().unwrap_or_default());
+    }
+    if clients.len() == 1 {
+        let (_, conn_id, _, tx) = &clients[0];
+        let res = state
+            .call_client(*conn_id, tx, "cookies_export", json!({}), Duration::from_secs(10), None)
+            .await?;
+        return Ok(res["cookies"].as_array().cloned().unwrap_or_default());
+    }
+    let futs = clients.iter().map(|(_, conn_id, _, tx)| {
+        let st = state.clone();
+        let conn_id = *conn_id;
+        let tx = tx.clone();
+        async move {
+            st.call_client(conn_id, &tx, "cookies_export", json!({}), Duration::from_secs(10), None)
+                .await
+        }
+    });
+    let results = futures_util::future::join_all(futs).await;
+    let mut merged = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut any_ok = false;
+    let mut last_err: Option<String> = None;
+    for res in results {
+        match res {
+            Ok(val) => {
+                any_ok = true;
+                if let Some(arr) = val["cookies"].as_array() {
+                    for cookie in arr {
+                        let key = crate::browser::cdp_direct::cookie_key(cookie);
+                        if seen.insert(key) {
+                            merged.push(cookie.clone());
+                        }
+                    }
+                }
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if any_ok {
+        Ok(merged)
+    } else {
+        Err(last_err.unwrap_or_else(|| "导出真实浏览器 Cookie 失败".into()))
+    }
+}
+
+pub(crate) async fn export_origin_storage_snapshot(
+    app: &AppHandle,
+    origin: &str,
+) -> Result<OriginStorageSnapshot, String> {
+    let state = bridge(app);
+    let clients = state.ordered_clients();
+    let args = json!({ "origin": origin });
+    if clients.is_empty() {
+        let res = request(app, "origin_storage_export", args).await?;
+        return Ok(OriginStorageSnapshot {
+            local: parse_storage_pairs(&res["pairs"]),
+            session: parse_storage_pairs(&res["sessionPairs"]),
+        });
+    }
+    let mut any_ok = false;
+    let mut last_err: Option<String> = None;
+    for (_, conn_id, _, tx) in clients {
+        match state
+            .call_client(conn_id, &tx, "origin_storage_export", args.clone(), Duration::from_secs(2), None)
+            .await
+        {
+            Ok(res) => {
+                any_ok = true;
+                let local = parse_storage_pairs(&res["pairs"]);
+                let session = parse_storage_pairs(&res["sessionPairs"]);
+                if !local.is_empty() || !session.is_empty() {
+                    return Ok(OriginStorageSnapshot { local, session });
+                }
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if any_ok {
+        Ok(OriginStorageSnapshot {
+            local: Vec::new(),
+            session: Vec::new(),
+        })
+    } else {
+        Err(last_err.unwrap_or_else(|| "导出真实浏览器站点存储失败".into()))
+    }
 }
 
 pub(crate) async fn import_cookies(app: &AppHandle, cookies: &[Value]) -> Result<usize, String> {
@@ -2056,24 +2166,25 @@ mod tests {
 
     #[test]
     fn semver_version_is_older_never_downgrades_newer_builds() {
-        assert_eq!(bundled_version().as_deref(), Some("0.2.23"));
-        assert!(version_is_older(None, Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.22"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.21"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.20"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.19"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.18"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.17"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.16"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.15"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.14"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.13"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.12"), Some("0.2.23")));
-        assert!(version_is_older(Some("0.2.9"), Some("0.2.23")));
-        assert!(!version_is_older(Some("0.2.23"), Some("0.2.23")));
-        assert!(!version_is_older(Some("0.2.24"), Some("0.2.23")));
-        assert!(!version_is_older(Some("0.10.0"), Some("0.2.23")));
-        assert!(!version_is_older(Some("1.0.0"), Some("0.2.23")));
+        assert_eq!(bundled_version().as_deref(), Some("0.2.24"));
+        assert!(version_is_older(None, Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.23"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.22"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.21"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.20"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.19"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.18"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.17"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.16"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.15"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.14"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.13"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.12"), Some("0.2.24")));
+        assert!(version_is_older(Some("0.2.9"), Some("0.2.24")));
+        assert!(!version_is_older(Some("0.2.24"), Some("0.2.24")));
+        assert!(!version_is_older(Some("0.2.25"), Some("0.2.24")));
+        assert!(!version_is_older(Some("0.10.0"), Some("0.2.24")));
+        assert!(!version_is_older(Some("1.0.0"), Some("0.2.24")));
         assert!(!version_is_older(Some("0.2.19"), None));
     }
 
@@ -2400,23 +2511,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("nova-chrome");
 
-        // 1. Fresh directory writes bundled 0.2.23 files cleanly.
-        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.23")).unwrap();
+        // 1. Fresh directory writes bundled 0.2.24 files cleanly.
+        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.24")).unwrap();
         let m1: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m1["version"], "0.2.23");
+        assert_eq!(m1["version"], "0.2.24");
 
-        // 2. Older disk version ("0.2.20") IS upgraded to bundled "0.2.23".
+        // 2. Older disk version ("0.2.20") IS upgraded to bundled "0.2.24".
         std::fs::write(dir.join("manifest.json"), r#"{"version":"0.2.20"}"#).unwrap();
         std::fs::write(dir.join("worker.js"), "// old worker").unwrap();
-        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.23")).unwrap();
+        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.24")).unwrap();
         let m2: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m2["version"], "0.2.23");
-        assert!(std::fs::read_to_string(dir.join("worker.js")).unwrap().contains("v0.2.23"));
+        assert_eq!(m2["version"], "0.2.24");
+        assert!(std::fs::read_to_string(dir.join("worker.js")).unwrap().contains("v0.2.24"));
 
-        // 3. Newer unpacked build on disk ("0.2.99") MUST NOT be overwritten by an older Nova binary ("0.2.23")!
+        // 3. Newer unpacked build on disk ("0.2.99") MUST NOT be overwritten by an older Nova binary ("0.2.24")!
         std::fs::write(dir.join("manifest.json"), r#"{"version":"0.2.99"}"#).unwrap();
         std::fs::write(dir.join("worker.js"), "// future v0.2.99 worker").unwrap();
-        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.23")).unwrap();
+        release_extension_with_files(&dir, &EXTENSION_FILES, Some("0.2.24")).unwrap();
         let m3: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(m3["version"], "0.2.99", "older Nova build must never downgrade newer manifest.json on disk");
         assert_eq!(std::fs::read_to_string(dir.join("worker.js")).unwrap(), "// future v0.2.99 worker");

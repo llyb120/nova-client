@@ -3516,9 +3516,9 @@ test('findOverlayClosePoint recognizes sole unlabeled top-right close SVG/i on p
   assert.deepEqual(Array.from((await bootPageRuntime(domNested)).overlayState().closePoint || []), [1386, 171], 'nested span>button>svg close icon must fall back to clickable inner button');
 });
 
-test('v0.2.23 manifest + status fallback, about:blank open parity, and hello reloadedFor 120s TTL + clear on !newer', async () => {
+test('v0.2.24 manifest + status fallback, about:blank open parity, and hello reloadedFor 120s TTL + clear on !newer', async () => {
   const manifest = JSON.parse(await readFile(new URL('./manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.2.23');
+  assert.equal(manifest.version, '0.2.24');
 
   const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
   let reloadCount = 0;
@@ -3548,7 +3548,7 @@ test('v0.2.23 manifest + status fallback, about:blank open parity, and hello rel
   const { scope, chrome } = createHarness({
     WebSocket: HelloWS,
     fetch: async url => {
-      if (url === 'http://127.0.0.1:47653/health') return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.23' }) };
+      if (url === 'http://127.0.0.1:47653/health') return { ok: true, json: async () => ({ ok: true, app: 'nova', version: '0.2.24' }) };
       throw new TypeError('refused');
     },
   });
@@ -3572,34 +3572,34 @@ test('v0.2.23 manifest + status fallback, about:blank open parity, and hello rel
   runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
   await new Promise(r => globalThis.setTimeout(r, 30));
 
-  // 1. Fallback status version when getManifest() omits version is 0.2.23, and open("about:blank" / "ABOUT:BLANK") works!
+  // 1. Fallback status version when getManifest() omits version is 0.2.24, and open("about:blank" / "ABOUT:BLANK") works!
   myVer = '';
   const stFallback = await scope.__exec('status', {});
-  assert.equal(stFallback.version, '0.2.23');
+  assert.equal(stFallback.version, '0.2.24');
   const blank1 = await scope.__exec('open', { url: 'about:blank' });
   assert.ok(blank1.tabTag, 'open(about:blank) must succeed');
   const blank2 = await scope.__exec('open', { url: 'ABOUT:BLANK' });
   assert.ok(blank2.tabTag, 'open(ABOUT:BLANK) must succeed case-insensitively');
 
-  // 2. First hello with newer version (0.2.19 -> 0.2.23) stores { from, to, at } and reloads once!
+  // 2. First hello with newer version (0.2.19 -> 0.2.24) stores { from, to, at } and reloads once!
   myVer = '0.2.19';
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.23', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.24', binaryFrames: true }) });
   assert.equal(reloadCount, 1);
-  assert.deepEqual({ ...localStore.reloadedFor }, { from: '0.2.19', to: '0.2.23', at: 1_000_000 });
+  assert.deepEqual({ ...localStore.reloadedFor }, { from: '0.2.19', to: '0.2.24', at: 1_000_000 });
 
   // 3. Immediate reconnect within 120s TTL (e.g. custom-path unpacked extension still at 0.2.19) does NOT loop!
   nowMs += 500;
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.23', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.24', binaryFrames: true }) });
   assert.equal(reloadCount, 1, 'must suppress duplicate reload within 120s TTL');
 
   // 4. After 120_000ms TTL expires, reload is allowed again!
   nowMs += 120_000;
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.23', binaryFrames: true }) });
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.24', binaryFrames: true }) });
   assert.equal(reloadCount, 2, 'must re-allow reload after 120s TTL expires');
 
   // 5. Connecting when !newer(msg.version, myVer) clears reloadedFor so branch switches never permanently lock out reload!
-  myVer = '0.2.23';
-  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.23', binaryFrames: true }) });
+  myVer = '0.2.24';
+  await wsInstance.onmessage({ data: JSON.stringify({ type: 'hello', version: '0.2.24', binaryFrames: true }) });
   assert.equal(localStore.reloadedFor ?? null, null, 'reloadedFor must be cleared when !newer(msg.version, myVer)');
 });
 
@@ -5339,4 +5339,62 @@ test('page_runtime.js checkExpect and waitUntilInPage inspect same-origin iframe
   assert.equal(rtTxt.checkExpect({ text: 'SUPER_SECRET_PWD' }).ok, false, 'password input value must NEVER match text predicate');
   assert.equal(rtTxt.checkExpect({ goneText: '流水线名称/创建人' }).ok, true, 'input placeholder must NOT block goneText');
 });
+
+test('cookies_export and origin_storage_export are read-only and export both localStorage and sessionStorage', async () => {
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const contentSrc = await readFile(new URL('./content.js', import.meta.url), 'utf8');
+
+  // 1. content.js exports both localStorage (pairs) and sessionStorage (sessionPairs).
+  const listeners = [];
+  const mkStore = map => ({
+    get length() { return Object.keys(map).length; },
+    key: i => Object.keys(map)[i] ?? null,
+    getItem: k => (k in map ? map[k] : null),
+  });
+  const contentScope = {
+    window: null,
+    location: { origin: 'https://iwiki.woa.com' },
+    localStorage: mkStore({ ls_token: 'L1' }),
+    sessionStorage: mkStore({ ss_token: 'S1' }),
+    chrome: { runtime: { onMessage: { addListener: fn => listeners.push(fn) } } },
+  };
+  contentScope.window = contentScope;
+  contentScope.top = contentScope;
+  runInNewContext(contentSrc, contentScope);
+  assert.equal(listeners.length, 1);
+  let contentReply = null;
+  listeners[0]({ type: 'nova-storage-export' }, {}, r => { contentReply = r; });
+  assert.equal(contentReply?.ok, true);
+  assert.deepEqual(Array.from(contentReply.pairs, p => Array.from(p)), [['ls_token', 'L1']]);
+  assert.deepEqual(Array.from(contentReply.sessionPairs, p => Array.from(p)), [['ss_token', 'S1']]);
+
+  // 2. worker.js READONLY_OPS includes cookies_export & origin_storage_export, and origin_storage_export returns sessionPairs via both messaging and CDP fallback.
+  let sendMessageResult = { ok: true, pairs: [['a', '1']], sessionPairs: [['b', '2']] };
+  const { scope } = createHarness({
+    tabs: {
+      query: async () => [{ id: 11, windowId: 5, url: 'https://iwiki.woa.com/p/123', title: 'iWiki', active: true, status: 'complete', groupId: -1, incognito: false }],
+      sendMessage: async () => {
+        if (sendMessageResult instanceof Error) throw sendMessageResult;
+        return sendMessageResult;
+      },
+    },
+    onCdp: async (method, params) => {
+      if (method === 'Runtime.evaluate' && String(params?.expression || '').includes('sessionStorage')) {
+        return { result: { value: JSON.stringify({ pairs: [['fb_l', '1']], sessionPairs: [['fb_s', '2']] }) } };
+      }
+      return undefined;
+    },
+  });
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__readonly = READONLY_OPS;', scope);
+  assert.equal(scope.__readonly.has('cookies_export'), true, 'cookies_export must not queue behind cmdQueue');
+  assert.equal(scope.__readonly.has('origin_storage_export'), true, 'origin_storage_export must not queue behind cmdQueue');
+
+  const viaMsg = await scope.__exec('origin_storage_export', { origin: 'https://iwiki.woa.com' });
+  assert.deepEqual(JSON.parse(JSON.stringify(viaMsg)), { pairs: [['a', '1']], sessionPairs: [['b', '2']] });
+
+  sendMessageResult = new Error('no content script');
+  const viaCdp = await scope.__exec('origin_storage_export', { origin: 'https://iwiki.woa.com' });
+  assert.deepEqual(JSON.parse(JSON.stringify(viaCdp)), { pairs: [['fb_l', '1']], sessionPairs: [['fb_s', '2']] });
+});
+
 
