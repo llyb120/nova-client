@@ -755,6 +755,98 @@ async function testMobileProgress(page) {
   console.log("PASS mobile progress / status / live summary / delta / switch / completed / history");
 }
 
+async function testMobileHistory(page) {
+  const [a, b, c] = restoredThreads;
+  listedThreads = restoredThreads;
+  windowTabs = hostLayout("back", 1, listedThreads, a);
+  const before = calls.length;
+  const start = page.url();
+  // An unrelated preceding document gives us a real boundary, with no external requests.
+  const outside = "http://previous.invalid/entry";
+  await page.route(outside, route => route.fulfill({ contentType: "text/html", body: "Previous document" }));
+  await page.goto(outside);
+  await page.goto(start);
+  const btn = name => page.getByRole("button", { name, exact: true });
+  const active = t => page.locator(`[data-pane-thread-id="${t.id}"]`).waitFor();
+  const input = page.locator(".chat-foot textarea.composer-input");
+  const select = async t => {
+    await btn("已打开标签").tap();
+    await page.locator(".mobile-tab-main").filter({ hasText: t.title }).tap();
+    await active(t);
+  };
+  const home = page.locator(".home-composer");
+  await active(a);
+  await input.fill("/");
+  await page.locator(".slash-menu").waitFor();
+  await page.goBack();
+  await page.locator(".slash-menu").waitFor({ state: "hidden" });
+  await active(a);
+  assert.equal(await input.inputValue(), "/");
+  await input.fill("甲的草稿");
+  await select(b);
+  await input.fill("乙的草稿");
+  await page.setViewportSize({ width: 960, height: 820 });
+  await page.locator(".mobile-bar").waitFor({ state: "detached" });
+  await page.setViewportSize({ width: 360, height: 780 });
+  await btn("打开导航").tap();
+  const drawer = page.locator(".mobile-scrim");
+  await drawer.waitFor();
+  const length = await page.evaluate(() => history.length);
+  for (let i = 0; i < 2; i++) {
+    await page.goBack();
+    await drawer.waitFor({ state: "hidden" });
+    await active(b);
+    await page.goForward();
+    await drawer.waitFor();
+  }
+  assert.equal(await page.evaluate(() => history.length), length);
+  await page.goBack();
+  await drawer.waitFor({ state: "hidden" });
+  await page.goBack();
+  await active(a);
+  assert.equal(await input.inputValue(), "甲的草稿");
+  await page.goForward();
+  await active(b);
+  assert.equal(await input.inputValue(), "乙的草稿");
+  await select(b); // selecting the same tab closes the list, without another detail entry
+  await page.waitForFunction(() => !history.state?.novaMobile?.layer);
+  await btn("返回上一页").tap();
+  await active(a);
+  await select(b);
+  await select(c);
+  windowTabs = hostLayout("back", 2, [a, c], c);
+  invalidateWindowTabs();
+  await btn("已打开标签").tap();
+  await page.locator(".mobile-tab-main").filter({ hasText: b.title }).waitFor({ state: "hidden" });
+  await page.goBack();
+  await page.locator(".mobile-tab-main").first().waitFor({ state: "hidden" });
+  await page.goBack();
+  await active(a);
+  await page.goForward();
+  await active(c);
+  await page.goBack();
+  await active(a);
+  assert.equal(page.url(), start);
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(history.state)), /thread-mobile|草稿/);
+  await page.goBack();
+  await home.waitFor();
+  await page.goForward();
+  await active(a);
+  assert.equal(await input.inputValue(), "甲的草稿");
+  await select(c);
+  await btn("搜索会话").tap();
+  await page.reload();
+  await active(c);
+  await page.goBack();
+  await home.waitFor();
+  await page.goBack();
+  await page.getByText("Previous document").waitFor();
+  assert.equal(calls.slice(before).some(([cmd]) => ["delete_thread", "terminal_close", "send_prompt", "create_thread"].includes(cmd)), false);
+  await page.goto(start);
+  await active(c);
+  console.log("PASS real popstate / Back & Forward / no-op / drafts / closed Host tab / reload / root exits");
+}
+
 async function testMirroredTerminal(page) {
   const [a] = restoredThreads;
   const shell = { ...a, id: "desktop-shell", title: "桌面 Bash", terminalThread: true, terminalConfig: {} };
@@ -773,6 +865,10 @@ async function testMirroredTerminal(page) {
     { id: "existing-pty", threadId: shell.id, running: false },
   ];
   await page.getByRole("button", { name: "重连终端" }).tap();
+  await page.locator(".xterm-rows:visible").filter({ hasText: "HOST PTY" }).waitFor();
+  await page.goBack();
+  await page.locator(`[data-pane-thread-id="${a.id}"]`).waitFor();
+  await page.goForward();
   await page.locator(".xterm-rows:visible").filter({ hasText: "HOST PTY" }).waitFor();
   assert.deepEqual(calls.slice(before).filter(([cmd]) => cmd === "terminal_attach").map(([,args]) => args.id), ["existing-pty"]);
   assert.equal(calls.slice(before).some(([cmd]) => ["terminal_create", "terminal_close", "create_thread"].includes(cmd)), false);
@@ -963,7 +1059,14 @@ async function testHttpTerminal(page) {
     assert.match(create[1].id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     ids.add(create[1].id);
     assert.equal(await page.locator(".workspace-error").count(), 0);
-    if (thread === cli) await page.getByRole("button", { name: "最小化为状态胶囊" }).tap();
+    if (thread === cli) {
+      await page.goBack();
+      await page.locator('.terminal-pip-icon-btn[aria-label="放大终端"]').tap();
+      await page.getByRole("button", { name: "最小化为状态胶囊" }).tap();
+      await page.waitForFunction(() => !history.state?.novaMobile?.layer);
+      await page.goBack();
+      await page.locator(".home-composer").waitFor();
+    }
   }
   assert.equal(ids.size, 2);
   assert.equal(await page.evaluate(() => typeof crypto.randomUUID), "undefined");
@@ -1122,6 +1225,7 @@ try {
       await testRestoredTabs(page, snapshot);
       await testHostWindowTabs(page);
       await testMobileProgress(page);
+      await testMobileHistory(page);
       await testMirroredTerminal(page);
       await testHttpTerminal(page);
       await testHttpContent(page);

@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onSettled } from "solid-js";
+import { createEffect, createSignal } from "solid-js";
 import { isWebStarlinkMode } from "./starlink/env";
 
 // 小尺寸的原生桌面窗口继续使用 Nova 的分屏布局。
@@ -68,37 +68,5 @@ export function watchMobileTab(getStrip: () => HTMLElement, selector: string, se
     const observer = new ResizeObserver(() => revealTab(strip, selector));
     observer.observe(strip);
     return () => observer.disconnect();
-  });
-}
-
-// 同一文档内只为浮层保留一个返回位置。层间切换、关闭标签都不把会话历史写入 URL。
-export function mountMobileBack(getDismiss: () => (() => void) | undefined) {
-  const marker = "novaMobileOverlay";
-  let dismiss: (() => void) | undefined;
-  let removing = false;
-  let pushed = false;
-  const sync = () => {
-    if (removing) return;
-    if (dismiss && !pushed) {
-      if (!history.state?.[marker]) history.pushState({ ...history.state, [marker]: true }, "");
-      pushed = true;
-    } else if (!dismiss && pushed && history.state?.[marker]) {
-      removing = true;
-      history.back();
-    }
-  };
-  const pop = () => {
-    if (!removing && pushed && !history.state?.[marker]) dismiss?.();
-    pushed = false;
-    removing = false;
-    queueMicrotask(sync);
-  };
-  createEffect(() => isMobileViewport() ? getDismiss() : undefined, (next) => {
-    dismiss = next;
-    sync();
-  });
-  onSettled(() => {
-    window.addEventListener("popstate", pop);
-    return () => window.removeEventListener("popstate", pop);
   });
 }

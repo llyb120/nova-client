@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { isTouchDevice } from "../responsive";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
@@ -282,6 +283,7 @@ export function TerminalComposer(props: {
     if (!query) return [];
     return "stage".startsWith(query) ? [TERMINAL_STAGE_SUGGESTION] : [];
   });
+  useMobileDismiss(() => slashSuggestions().length > 0, () => setSlashStart(null), "content");
 
   createEffect(
     () => props.threadId,

@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { FateHome, Shinjuku } from "./ThemeScenes";
 import { effectsReady } from "../themeEffects";
 import { isWebStarlinkMode } from "../starlink/env";
@@ -212,6 +213,8 @@ export function HomeView() {
     return getSlashSuggestions(agentKind(), state.slashCommands[agentKind()], query);
   });
   const [historyOpen, setHistoryOpen] = createSignal(false);
+  useMobileDismiss(() => slashQuery() !== null, () => setSlashStart(null), "content");
+  useMobileDismiss(historyOpen, () => setHistoryOpen(false), "content");
   const [activeHistoryIndex, setActiveHistoryIndex] = createSignal(0);
 
   createEffect(() => [promptHistory().length, activeHistoryIndex(), historyOpen()] as const, ([count, index, open]) => {

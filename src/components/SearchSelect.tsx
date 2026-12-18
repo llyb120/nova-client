@@ -1,3 +1,4 @@
+import { useMobileDismiss } from "../starlink/mobileHistory";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { modelFavoriteIds, toggleModelFavorite } from "../store";
@@ -66,6 +67,10 @@ export function SearchSelect(props: {
   const [query, setQuery] = createSignal("");
   /** 二级面板当前进入的模型名（展示它的完整模型）；null 表示停在模型名列表 */
   const [drill, setDrill] = createSignal<string | null>(null);
+  useMobileDismiss(opened, () => {
+    if (drill()) setDrill(null);
+    else setOpened(false);
+  });
   /** 键盘光标在可见模型列里的位置；-1 表示尚未用键盘移动 */
   const [cursor, setCursor] = createSignal(-1);
   /** 弹层方向：空间不足时向下翻转 / 右对齐，避免溢出窗口 */
