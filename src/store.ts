@@ -1,3 +1,4 @@
+import { newBrowserUuid } from "./browserUuid";
 import { nextRunningThread } from "./nextRunningThread";
 import { listen } from "@tauri-apps/api/event";
 import { message } from "@tauri-apps/plugin-dialog";
@@ -2786,7 +2787,7 @@ export function createThreadOptimistic(
 ): void {
   if (!isSupportedAgentKind(agentKind)) throw new Error(`不支持的后端：${agentKind || "未指定"}，迁移未完成`);
   const submittedChapter = state.fateChapter;
-  const pendingId = PENDING_THREAD_PREFIX + crypto.randomUUID();
+  const pendingId = PENDING_THREAD_PREFIX + newBrowserUuid();
   const resolvedTargetColumnId = createdThreadPaneBridge?.captureTargetColumn(targetColumnId) ?? null;
   const hasDelegateDraft = Boolean(delegateDraft?.enabled && delegateDraft.targets.length > 0);
   if (hasDelegateDraft) {

@@ -27,6 +27,22 @@ export function isCookieAuthWebHost(): boolean {
   return meta?.trim().toLowerCase() === "cookie";
 }
 
+declare const __NOVA_APP_VERSION__: string | undefined;
+
+// 仅 Cookie 配对页由 Host 分发。同一目标升级后 WebSocket 可重连，已执行的 JS 仍是旧版。
+export const starlinkPageVersion = typeof __NOVA_APP_VERSION__ === "string" ? __NOVA_APP_VERSION__ : "";
+
+export function starlinkVersionMismatch(hostVersion: string): boolean {
+  const release = /^\d+\.\d+\.\d+$/;
+  return isWebStarlinkMode() && isCookieAuthWebHost()
+    && release.test(starlinkPageVersion) && release.test(hostVersion) && starlinkPageVersion !== hostVersion;
+}
+
+// 保留当前页的编辑器和草稿。新页使用同源 Cookie，不复制配对参数或片段。
+export function openFreshStarlinkPage() {
+  window.open(window.location.origin + window.location.pathname, "_blank", "noopener,noreferrer");
+}
+
 /**
  * 根据浏览器当前页面位置推导同源中转站根地址：
  *   - `https://host/starlink/` → `https://host`

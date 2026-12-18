@@ -109,6 +109,7 @@ const restoredThreads = [
   { ...demoThreadMeta, id: "thread-mobile-2", title: "跨分屏恢复 · 很长的标题 " + "分支验收记录".repeat(6) },
   { ...demoThreadMeta, id: "thread-mobile-3", title: "第三个会话" },
 ];
+let workbookData;
 let listedThreads = [demoThreadMeta];
 let windowTabs = null;
 let failWindowRead = false;
@@ -162,6 +163,8 @@ function handleMockCommand(cmd, payload) {
       return listedThreads;
     case "load_threads":
       return [[demoThreadMeta], [demoThreadFull]];
+    case "create_thread":
+      return { ...demoThreadMeta, id: "http-new", items: [] };
     case "get_thread":
     case "get_thread_view":
       return { ...(listedThreads.find(t => t.id === payload.threadId) ?? demoThreadMeta), items: threadItems(payload.threadId) };
@@ -197,12 +200,14 @@ function handleMockCommand(cmd, payload) {
       return {
         entries: [
           { name: "使用说明与交付记录-第二次验收.md", path: "使用说明与交付记录-第二次验收.md", directory: false },
+          ...(workbookData ? [{ name: "fixture.xlsx", path: "fixture.xlsx", directory: false }] : []),
           { name: "README.md", path: "README.md", directory: false },
           { name: "src", path: "src", directory: true },
         ],
         truncated: false,
       };
     case "preview_workspace_file":
+      if (payload.path === "fixture.xlsx") return { path: payload.path, kind: "spreadsheet", text: null, data: workbookData, size: Buffer.byteLength(workbookData, "base64") };
       return {
         path: payload?.path || "README.md",
         kind: "markdown",
@@ -255,7 +260,7 @@ const clients = new Set();
 const baseUrl = `http://127.0.0.1:${relayPort}`;
 
 // 模拟桌面端 Nova Host 接入纯中转站 `/v2/starlink/host`。
-const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, reject) => {
+const connectHost = (device = "A", code = pairingCode, version = buildVersion) => new Promise((resolve, reject) => {
   const socket = net.connect({ host: "127.0.0.1", port: relayPort });
   const wsKey = crypto.randomBytes(16).toString("base64");
   let headerBuf = Buffer.alloc(0);
@@ -272,7 +277,7 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
       `Authorization: Bearer mobile-test-token`,
       `X-Relay-Device: mobile-test-host-${device}`,
       `X-Starlink-Pairing: ${code}`,
-      `X-Relay-Version: ${buildVersion}`,
+      `X-Relay-Version: ${version}`,
       `X-Relay-Name-Encoded: ${encodeURIComponent("Office-PC")}`,
       "",
       "",
@@ -310,7 +315,7 @@ const connectHost = (device = "A", code = pairingCode) => new Promise((resolve, 
               path: asset.path,
               mime: asset.mime,
               immutable: asset.immutable,
-              version: buildVersion,
+              version,
               dataBase64: asset.bytes.toString("base64"),
             });
           } else {
@@ -817,6 +822,57 @@ async function testThemeReload(browser) {
   }
 }
 
+async function testPageUpgrade(page) {
+  await page.getByRole("button", { name: "新建会话", exact: true }).tap();
+  const input = page.locator(".home-composer textarea.composer-input").first();
+  const draft = "换版不应刷新或自动发送";
+  await input.fill(draft);
+  await page.evaluate(() => history.replaceState(null, "", "?test=1#probe"));
+  const prior = calls.length;
+  hostSocket.destroy();
+  hostSocket = await connectHost("A", pairingCode, "9.99.999");
+  const notice = page.locator(".app-toast").filter({ hasText: "9.99.999" });
+  await notice.waitFor({ timeout: 10000 });
+  const action = await notice.locator(".app-toast-action").boundingBox();
+  assert.ok(action && action.x >= 0 && action.x + action.width <= page.viewportSize().width);
+  assert.equal(await input.inputValue(), draft);
+  const [fresh] = await Promise.all([page.waitForEvent("popup"), notice.tap()]);
+  try {
+    await fresh.locator(".home-composer").first().waitFor();
+    assert.equal(fresh.url(), new URL("/starlink/", page.url()).href);
+    assert.equal(await fresh.evaluate(() => !!window.opener), false);
+    assert.equal(await input.inputValue(), draft);
+    assert.ok(!calls.slice(prior).some(([cmd]) => cmd === "send_prompt"));
+  } finally {
+    await fresh.close();
+  }
+  console.log("PASS Host version change offers a fresh page without refreshing or submitting the old draft");
+}
+
+async function testHttpContent(page) {
+  const { default: ExcelJS } = await import("exceljs");
+  const workbook = new ExcelJS.Workbook();
+  workbook.addWorksheet("测试").getCell("A1").value = "Starlink";
+  workbookData = (await workbook.xlsx.writeBuffer()).toString("base64");
+  const before = calls.length;
+  await page.getByRole("button", { name: "新建会话", exact: true }).tap();
+  const input = page.locator(".home-composer textarea.composer-input").first();
+  await input.fill("HTTP 新会话");
+  await page.locator(".home-composer .composer-btn.send").first().tap();
+  for (let i = 0; i < 80 && !calls.slice(before).some(([cmd]) => cmd === "send_prompt"); i++) await page.waitForTimeout(50);
+  assert.equal(calls.slice(before).find(([cmd]) => cmd === "send_prompt")?.[1].threadId, "http-new");
+  await page.getByRole("button", { name: "打开工作区", exact: true }).tap();
+  const workspace = page.locator(".global-right-dock .workspace-panel");
+  await workspace.getByRole("button", { name: "文件", exact: true }).tap();
+  await workspace.getByRole("treeitem", { name: "fixture.xlsx", exact: true }).tap();
+  await workspace.locator(".workspace-sheet-host, .workspace-error").first().waitFor();
+  assert.deepEqual(await workspace.locator(".workspace-error").allTextContents(), []);
+  await workspace.locator(".workspace-sheet-host canvas").first().waitFor({ state: "attached" });
+  assert.equal(await page.evaluate(() => typeof crypto.randomUUID), "undefined");
+  await page.getByText("返回会话", { exact: true }).tap();
+  console.log("PASS HTTP creates a chat and imports an XLSX without randomUUID");
+}
+
 async function testHttpTerminal(page) {
   // http://localhost 和回环 IP 都是可信来源，无法复现局域网 HTTP 的 Web Crypto 环境。
   const cli = { ...demoThreadMeta, id: "test-agy", title: "反重力 CLI", terminalThread: true, terminalConfig: { mode: "antigravity" } };
@@ -999,8 +1055,10 @@ try {
       await testHostWindowTabs(page);
       await testMirroredTerminal(page);
       await testHttpTerminal(page);
+      await testHttpContent(page);
       await testThemeReload(browser);
       await testThemeCache(browser);
+      await testPageUpgrade(page);
     }
     if (!relayServer) {
       await page.setViewportSize({width: 390, height: 844});

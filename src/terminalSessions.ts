@@ -1,3 +1,4 @@
+import { newBrowserUuid } from "./browserUuid";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Terminal, type ITheme } from "@xterm/xterm";
@@ -592,22 +593,8 @@ function normalizeInitCommand(command?: string): string {
   return (command ?? "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
 }
 
-// terminal_create 要求完整 UUID。局域网 HTTP 上可能只有 getRandomValues。
-function newTerminalId(): string {
-  const crypto = globalThis.crypto;
-  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
-  if (typeof crypto?.getRandomValues !== "function") {
-    throw new Error("浏览器无法安全生成终端标识，请使用 HTTPS 或更新浏览器。");
-  }
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6] & 0x0f) | 0x40; // UUID v4
-  bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
-  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
-}
-
 function makeTab(threadId: string | null, cwd: string, name: string, options?: CreateTerminalTabOptions) {
-  const id = newTerminalId();
+  const id = newBrowserUuid();
   // Freeze intent before any asynchronous lookup. A disappearing desktop tab
   // must never turn a view request into a command to spawn a replacement.
   const mirror = !!options?.attachOnly || (!!threadId && untrack(() => isHostWindowThread(threadId)));
