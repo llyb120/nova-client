@@ -25,14 +25,13 @@ export function StarlinkConnectScreen() {
   const openEntry = () => {
     try {
       const url = new URL(server().trim());
-      if (url.username || url.password || url.search || url.hash ||
-          (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
+      if (url.username || url.password || url.search || url.hash || !["https:", "http:"].includes(url.protocol)) {
         throw new Error();
       }
       url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/starlink$/, "") + "/starlink/";
       window.location.assign(url.href);
     } catch {
-      setError("请输入有效的 HTTPS 中转站地址");
+      setError("请输入有效的中转站地址（http:// 或 https://）");
     }
   };
 

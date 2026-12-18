@@ -2458,7 +2458,6 @@ pub fn starlink_set_host_enabled(app: AppHandle, enabled: bool) -> Result<Starli
         };
         if let Some(updated) = changed {
             state.host.notify_config_changed();
-            app_state.relay.restart();
             let _ = app.emit("settings:changed", &updated);
         }
     }
