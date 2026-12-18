@@ -115,12 +115,15 @@ let windowTabs = null;
 let failWindowRead = false;
 let liveTerminals = [];
 let invalidateWindowTabs;
+let progressItems;
+let emitProgress;
 const longHistory = Array.from({ length: 12 }, (_, i) => [
   { id: 3 * i + 1, type: "user", text: `第 ${i + 1} 轮检查` },
   { id: 3 * i + 2, type: "assistant", text: "请保留切换前正在阅读的轮次和段落。".repeat(7) },
   { id: 3 * i + 3, type: "turn", totalTokens: 1200, costUsd: 0.01 },
 ]).flat();
-const threadItems = id => id === "desktop-stage"
+const threadItems = id => id === "progress" ? progressItems
+  : id === "desktop-stage"
   ? [{ id: 1, type: "user", text: "仅出现在目标机子阶段的内容" }]
   : id === restoredThreads[1].id ? longHistory : demoThreadFull.items;
 let browserTabs = ["页面一", "页面二", "页面三"].map((title, i) => ({ title, tag: "tab-" + (i + 1) }));
@@ -333,6 +336,7 @@ const connectHost = (device = "A", code = pairingCode, version = buildVersion) =
           try {
             calls.push([frame.cmd, frame.payload]);
             if (frame.cmd === "get_host_window_tabs" && device === "A") {
+              emitProgress = (event, payload) => ws.send({ op: "event", event, payload, clientId: frame.clientId });
               invalidateWindowTabs = () => ws.send({
                 op: "event", event: "window-tabs:changed", clientId: frame.clientId, id: 1,
                 // Untrusted event data must never replace the Host's reply.
@@ -685,6 +689,70 @@ async function testHostWindowTabs(page) {
   invalidateWindowTabs();
   await page.getByText("目标机未提供窗口标签", { exact: true }).waitFor();
   console.log("PASS desktop tabs override phone storage, preserve independent selection, ignore stale revisions and follow close");
+}
+
+// Only normal transcript items already shown in Nova. No provider or raw event payloads.
+async function testMobileProgress(page) {
+  const live = { ...demoThreadMeta, id: "progress", title: "进度示例", running: true };
+  const other = restoredThreads[2];
+  listedThreads = [live, other];
+  windowTabs = hostLayout("progress-demo", 1, listedThreads, live);
+  const items = [{ id: 1, type: "user", text: "检查目录" }];
+  progressItems = items;
+  await page.reload();
+  const turn = page.locator(".html-turn").last();
+  const body = turn.locator(".ht-thought-body");
+  const fold = turn.locator(".ht-process-fold");
+  await turn.getByRole("status").filter({ hasText: "处理中…" }).waitFor();
+  const emit = op => emitProgress("acp:update", { threadId: live.id, op });
+  const thought = { id: 2, type: "thought", text: "思考中…" };
+  items.push(thought);
+  emit({ t: "upsert", item: thought });
+  await fold.filter({ hasText: "思考中…" }).waitFor();
+  const summary = "进度摘要：已核对目录。";
+  thought.text = summary;
+  emit({ t: "upsert", item: thought });
+  await fold.filter({ hasText: "思考过程" }).filter({ hasText: summary }).waitFor();
+  await fold.tap();
+  await body.filter({ hasText: summary }).waitFor();
+  const delta = "已核对第二项。";
+  thought.text += delta;
+  emit({ t: "delta", itemId: thought.id, text: delta });
+  await body.filter({ hasText: delta }).waitFor();
+  await fold.tap();
+  await body.waitFor({ state: "hidden" });
+  const select = async t => {
+    await page.getByRole("button", { name: "已打开标签", exact: true }).tap();
+    await page.locator(".mobile-tab-main").filter({ hasText: t.title }).tap();
+    await page.locator(`[data-pane-thread-id="${t.id}"]`).waitFor();
+  };
+  await select(other);
+  thought.text += "切换后继续。";
+  await select(live);
+  await turn.locator(".ht-live-preview").filter({ hasText: "切换后继续。" }).waitFor();
+  for (const item of [
+    { id: 3, type: "tool", kind: "read", title: "检查文件", toolCallId: "test", status: "completed", locations: [], content: [] },
+    { id: 4, type: "assistant", text: "检查完成。" },
+    { id: 5, type: "turn", durationMs: 2300 },
+  ]) {
+    items.push(item);
+    emit({ t: "upsert", item });
+  }
+  live.running = false;
+  emitProgress("acp:turn", { threadId: live.id, running: false });
+  for (const history of [false, true]) {
+    if (history) await page.reload();
+    const finished = turn.locator(".ht-turn-fold").filter({ hasText: "思考过程" });
+    await finished.waitFor();
+    assert.equal(await body.count(), 0);
+    await finished.tap();
+    await body.filter({ hasText: summary }).waitFor();
+    await finished.tap();
+    await body.waitFor({ state: "hidden" });
+    await turn.locator(".ht-assistant").filter({ hasText: "检查完成。" }).waitFor();
+  }
+  progressItems = undefined;
+  console.log("PASS mobile progress / status / live summary / delta / switch / completed / history");
 }
 
 async function testMirroredTerminal(page) {
@@ -1053,6 +1121,7 @@ try {
     if (relayServer) {
       await testRestoredTabs(page, snapshot);
       await testHostWindowTabs(page);
+      await testMobileProgress(page);
       await testMirroredTerminal(page);
       await testHttpTerminal(page);
       await testHttpContent(page);

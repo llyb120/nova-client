@@ -795,7 +795,7 @@ export function HtmlTranscript(props: HtmlTranscriptProps) {
     return <div ref={element} class="html-transcript-row" data-group-index={rowProps.index}
       style={{ transform: `translateY(${(revision(), offset(rowProps.index))}px)` }}>
       <Show when={props.groups[rowProps.index]}>
-        <HtmlTurn group={props.groups[rowProps.index]} running={props.running} readOnly={props.readOnly}
+        <HtmlTurn group={props.groups[rowProps.index]} latest={rowProps.index === props.groups.length - 1} running={props.running} readOnly={props.readOnly}
           preview={props.preview} threadId={props.threadId} loadItems={loadRowItems}
           onHistoryLoadSettled={notifyGate}
           onReturnToCurrent={props.onReturnToCurrent}
