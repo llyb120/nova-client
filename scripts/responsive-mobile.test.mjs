@@ -895,6 +895,32 @@ async function testMobileHistory(page) {
   console.log("PASS real popstate / Back & Forward / no-op / drafts / closed Host tab / reload / root exits");
 }
 
+async function testTerminalSettings(page) {
+  await page.locator(".settings-tab").getByText("通用", { exact: true }).tap();
+  const group = page.locator(".terminal-settings");
+  await group.getByRole("button", { name: "添加菜单" }).tap();
+  const field = label => group.getByLabel(label, { exact: true }).last();
+  await field("自定义终端菜单名称").fill("演示终端".repeat(12));
+  await field("自定义终端执行命令").fill("echo " + "long-command".repeat(24));
+  await group.locator("summary").last().tap();
+  const shell = field("自定义终端 Shell");
+  await shell.fill("/path/".repeat(30));
+  for (const width of [390, 320, 360]) {
+    await page.setViewportSize({ width, height: 780 });
+    assert.deepEqual(await page.locator(".settings-modal .modal-body, .terminal-settings, .terminal-menu-config, .terminal-menu-card")
+      .evaluateAll(els => els.filter(el => el.scrollWidth > el.clientWidth).map(el => el.className)), []);
+  }
+  await shell.focus();
+  await page.setViewportSize({ width: 360, height: 462 });
+  await page.waitForFunction(() => {
+    const el = document.querySelector(".terminal-settings .field-input:focus")?.getBoundingClientRect();
+    const foot = document.querySelector(".settings-modal .modal-foot").getBoundingClientRect();
+    return el && el.bottom <= foot.top + 1 && foot.bottom <= innerHeight + 1;
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  console.log("PASS narrow terminal presets, long fields and keyboard resize");
+}
+
 async function testCloseHostTab(page) {
   const [a, b, c] = restoredThreads;
   const before = calls.length;
@@ -1291,6 +1317,7 @@ try {
     await page.getByRole("button", { name: "打开导航", exact: true }).click();
     await snapshot("nav");
     await page.locator('.rail-btn[aria-label="设置"]').click();
+    if (relayServer) await testTerminalSettings(page);
     await page.locator(".settings-tab").getByText("高级选项", { exact: true }).click();
     const scheduler = page.locator(".settings-group").filter({ hasText: "Lyra 调度" }).locator("select");
     await scheduler.waitFor();

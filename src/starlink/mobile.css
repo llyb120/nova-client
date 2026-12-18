@@ -415,3 +415,37 @@
 :root[data-mobile] .terminal-mobile-keys > button { padding: 0; min-width: 0; height: 42px; }
 :root[data-mobile] .workspace-code .cm-scroller { font-size: 16px; }
 :root[data-mobile] .workspace-minimap { display: none; }
+
+/* Settings > General > Terminal. The desktop action group has a fixed
+   intrinsic width. Keep it off the description's line on phones. */
+:root[data-mobile] .terminal-menu-config,
+:root[data-mobile] .terminal-menu-config :is(.terminal-menu-list, .terminal-menu-card, .terminal-menu-advanced-body,
+    .terminal-menu-agy-box, .terminal-menu-agy-model) {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+:root[data-mobile] .terminal-menu-config :is(.session-shortcut-head, .terminal-menu-card-head, .terminal-menu-agy-model-row) {
+  flex-direction: column;
+  align-items: stretch;
+}
+:root[data-mobile] .terminal-menu-config :is(.terminal-menu-head-actions, .terminal-menu-mode-row) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+:root[data-mobile] .terminal-menu-config :is(.btn, .terminal-menu-mode-btn) {
+  min-width: 0;
+  min-height: 42px;
+  height: auto;
+  padding: 6px;
+  white-space: normal;
+  justify-content: center;
+}
+:root[data-mobile] .terminal-menu-card-actions { justify-content: flex-end; }
+:root[data-mobile] .terminal-menu-card-actions .icon-btn { width: 42px; height: 42px; }
+:root[data-mobile] .terminal-menu-config .field-input {
+  min-width: 0;
+  width: 100%;
+  flex: none;
+  scroll-margin-block: 12px;
+}
+:root[data-mobile] .terminal-menu-advanced summary { padding: 10px 0; }
